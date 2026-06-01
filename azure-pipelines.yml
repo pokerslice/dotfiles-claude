@@ -1,0 +1,56 @@
+# CI for dotfiles-claude — Requirement #263
+# Runs requirement-tagged BATS tests on every pull request. On release (main),
+# writes verification results back onto the component's Requirement Deliveries.
+
+pr:
+  branches:
+    include:
+      - main
+
+trigger:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: verify
+    displayName: Run requirement-tagged tests
+    jobs:
+      - job: bats
+        displayName: bats tests/requirements
+        steps:
+          - checkout: self
+          - bash: |
+              set -euo pipefail
+              git clone --depth 1 https://github.com/bats-core/bats-core.git "$AGENT_TEMPDIRECTORY/bats"
+              "$AGENT_TEMPDIRECTORY/bats/bin/bats" --formatter tap tests/requirements/ | tee test-results.tap
+            displayName: Install bats and run tagged tests
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'test-results.tap'
+            condition: always()
+
+  # Release stage: on main, write verification outcome back to the Requirement
+  # Deliveries for component dotfiles-claude. Requires $(System.AccessToken) or a
+  # PAT with work-item write scope, exposed as AZURE_DEVOPS_EXT_PAT.
+  - stage: record_verification
+    displayName: Record verification on Requirement Deliveries
+    dependsOn: verify
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: writeback
+        displayName: Update RD VerificationResult/VerificationDate
+        steps:
+          - bash: |
+              set -euo pipefail
+              # TODO(devops): for each RD under an Approved Requirement of component
+              # dotfiles-claude, PATCH Custom.VerificationResult=Pass,
+              # Custom.VerificationMethod="Automated Test", Custom.VerificationDate=now
+              # via the AzDO REST API using AZURE_DEVOPS_EXT_PAT. Documented here as the
+              # release step; wiring requires the PAT/service-connection to be configured.
+              echo "RD write-back step — see docs/work-item-schema.md (Verification)."
+            displayName: Write verification results (requires PAT)
