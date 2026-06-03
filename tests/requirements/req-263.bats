@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# @verifies REQ-263
 # REQ-263 — "CI SHALL run requirement-tagged tests on pull requests and record verification on the RD."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 PIPE="${REPO_ROOT}/azure-pipelines.yml"

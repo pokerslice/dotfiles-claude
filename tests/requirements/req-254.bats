@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# @verifies REQ-254
 # REQ-254 — "Each specialist agent SHALL have a defined consumption contract."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env bats
-# REQ-257 — "Tracking formats (PROGRESS, exec-plan) SHALL be reproducible templates."
+# @verifies REQ-257
+# REQ-257 — "Tracking formats (PROGRESS, exec-plan) SHALL be reproducible templates
+#            that mirror the Requirement/Story split."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 PROGRESS="${REPO_ROOT}/templates/progress.md"
 EXECPLAN="${REPO_ROOT}/templates/exec-plan.md"
@@ -11,9 +13,9 @@ EXECPLAN="${REPO_ROOT}/templates/exec-plan.md"
   done
 }
 
-@test "REQ-257: exec-plan template exists with the documented sections" {
+@test "REQ-257: exec-plan template separates Requirements from Stories" {
   [ -f "$EXECPLAN" ]
-  for k in "Backlog" "Acceptance" "Verify" "Routing"; do
+  for k in "Requirements" "Behavior" "Stories" "Satisfies" "Verify" "Routing"; do
     grep -qF "$k" "$EXECPLAN" || { echo "exec-plan template missing: $k"; return 1; }
   done
 }

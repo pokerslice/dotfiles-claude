@@ -1,5 +1,6 @@
 # CI for dotfiles-claude — Requirement #263
-# Runs requirement-tagged BATS tests on every pull request. On release (main),
+# Runs the BATS tests on every pull request. Tests carry `# @verifies REQ-<id>`
+# annotations; on release (main) CI maps each passing test to its Requirement and
 # writes verification results back onto the component's Requirement Deliveries.
 
 pr:
@@ -47,10 +48,11 @@ stages:
         steps:
           - bash: |
               set -euo pipefail
-              # TODO(devops): for each RD under an Approved Requirement of component
-              # dotfiles-claude, PATCH Custom.VerificationResult=Pass,
-              # Custom.VerificationMethod="Automated Test", Custom.VerificationDate=now
-              # via the AzDO REST API using AZURE_DEVOPS_EXT_PAT. Documented here as the
-              # release step; wiring requires the PAT/service-connection to be configured.
+              # TODO(devops): harvest `# @verifies REQ-<id>` annotations from the
+              # passing tests to build the test->Requirement map. For each Active
+              # Requirement of component dotfiles-claude with a passing test, PATCH its
+              # RD Custom.VerificationResult=Pass, Custom.VerificationMethod="Automated
+              # Test", Custom.VerificationDate=now via the AzDO REST API using
+              # AZURE_DEVOPS_EXT_PAT. Wiring requires the PAT/service-connection.
               echo "RD write-back step — see docs/work-item-schema.md (Verification)."
             displayName: Write verification results (requires PAT)

@@ -2,41 +2,56 @@
 
 How every specialist agent in `agents/**` consumes a work item and reports back.
 This is the shared contract referenced by each agent file and enforced by the
-orchestrator. Work items follow [work-item-schema.md](work-item-schema.md).
+orchestrator. Artifacts follow [work-item-schema.md](work-item-schema.md).
+
+## What an agent works on
+
+Agents implement **Stories** (`AgilewithAgentSupport.AgentEnabledUserStory`), and
+only when a Story is in the **Active** state. A Story carries the *how* (Goal,
+Approach, Target files, Verify, Feature toggle, Dependencies, Routing). It does
+**not** carry acceptance criteria — those live in the **Requirement(s)** the Story
+*satisfies*, expressed as BDD `Given/When/Then` behavior. The agent reads the
+linked Requirement's Behavior as the definition of done.
 
 ## What an agent receives (handoff)
 
-The orchestrator dispatches each item with the **handoff block** defined in
-`agents/orchestration/orchestrator.md`. It carries: the work-item id and title,
-the six Description sections (Context, Target files, Acceptance, Verify,
-Definition of Done, Routing), the explicit acceptance statements, the target
-files/globs, and the exact verify command.
+The orchestrator dispatches each Story with the **handoff block** defined in
+`agents/orchestration/orchestrator.md`. It carries: the Story id and goal, the
+Story's plan sections (Approach, Target files, Verify, Feature toggle,
+Dependencies, Routing), and the BDD Behavior of every Requirement the Story
+satisfies (the acceptance contract).
 
 ## What an agent returns (completion report)
 
 On finishing, an agent returns the **completion report block** (also defined in
-the orchestrator): the work-item id, a status (`done` / `blocked` / `needs-review`),
-the changed files, the verify command and its result, test evidence, and notes.
+the orchestrator): the Story id, a status (`done` / `blocked` / `needs-review`),
+the changed files, the verify command and its result, test evidence (including the
+`@verifies REQ-<id>` mapping for any requirement-proving tests), and notes.
 
 ## Standards every agent honors
 
-- **Verify before done.** Run the item's `Verify` command; report real output —
+- **Behavior is the contract.** "Done" means the linked Requirement's BDD
+  scenarios are satisfied — not the agent's own interpretation.
+- **Verify before done.** Run the Story's `Verify` command; report real output —
   never claim green without running it.
-- **Tests required** for non-trivial changes; requirement work uses a tagged
-  BATS test named `@test "REQ-<id>: ..."`.
-- **Scope discipline.** Touch only the item's Target files; surface anything else.
-- **Routing wins.** The item's `Routing` section overrides the classifier.
-- **Secrets.** Never read, echo, or commit secrets; stop and report if an item
+- **Tests required** for non-trivial changes. A test that proves a requirement is
+  annotated `# @verifies REQ-<id>` and named `@test "REQ-<id>: ..."`; it lives
+  with the story's code, not in a path named after the requirement.
+- **Scope discipline.** Touch only the Story's Target files; surface anything else.
+- **Lifecycle.** Convert a Story to code only when `Active`; signal `Resolved` when
+  it is ready for prod. Do not mark `Closed` — that is the release process.
+- **Routing wins.** The Story's `Routing` section overrides the classifier.
+- **Secrets.** Never read, echo, or commit secrets; stop and report if a Story
   needs credentials that aren't available.
 
 ## Per-agent specialization
 
 | Agent | Consumes | Produces |
 |-------|----------|----------|
-| feature-builder | feature items + acceptance | implementation + changed files |
-| test-writer | implemented change | tagged tests, coverage |
+| feature-builder | Story + linked Requirement BDD | implementation + changed files |
+| test-writer | implemented change + Requirement BDD | tests proving each scenario, coverage |
 | debugger | failing test / error | fix + passing test |
-| refactor-advisor | chore/refactor items | refactor plan / edits, no behavior change |
-| docs-writer | docs items | documentation matching repo style |
-| devops-engineer | infra/ci items | pipeline / infra changes |
+| refactor-advisor | chore/refactor Stories | refactor plan / edits, no behavior change |
+| docs-writer | docs Stories | documentation matching repo style |
+| devops-engineer | infra/ci Stories | pipeline / infra changes |
 | security-reviewer | auth/PII/payment changes | findings, second-pass sign-off |

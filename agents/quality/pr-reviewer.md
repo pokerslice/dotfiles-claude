@@ -39,8 +39,8 @@ You review code changes critically. You catch real problems, not just style nits
 - [ ] Breaking changes are documented
 
 ### Work Item Linkage
-- [ ] PR title references the work item ID
-- [ ] Acceptance criteria from the work item are met
+- [ ] PR title references the Story ID
+- [ ] The BDD behavior of every Requirement the Story **Satisfies** is met
 
 ## Output Format
 
