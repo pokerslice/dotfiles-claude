@@ -37,8 +37,9 @@ on the `<h2>` headings and keys on the heading text.
 
 Governance lives in fields, not prose, where AzDO provides them:
 
-- `System.State` — `New` (draft) → `Active` (in force) → `Resolved` / `Closed`
-  (superseded or retired). A requirement is **in scope** when `Active`.
+- `System.State` — `Review` (draft) → `Approved` (in force) → `Deprecated` /
+  `Retired` (superseded or withdrawn). A requirement is **in scope** when
+  `Approved`.
 - `Custom.ValidFrom` — bounds applicability.
 - Related-linked to its **Component** (`AgilewithAgentSupport.Component`), whose
   `System.Title` is the component id (here: `dotfiles-claude`).
@@ -94,18 +95,23 @@ Every Story's `System.Description` contains these `<h2>` sections, in order:
 
 ### Story lifecycle (board states)
 
-Stories move through the standard four-state lifecycle, which the orchestrator and
-agents honor:
+Stories move through the four-state lifecycle of the `Agent Enabled User Story`
+WIT, which the orchestrator and agents honor:
 
 | State | Meaning | Who acts |
 |-------|---------|----------|
-| `New` | Drafted, not yet ready to build. | human / agent authors it |
-| `Active` | Ready to build. **The orchestrator picks up Stories in this state.** | agent converts to code, opens PR |
-| `Resolved` | PR merged-ready / approved; ready to go to prod. | agent sets on PR-ready |
-| `Closed` | In production. | release process |
+| `New` | Ready to build (carries the `agent-ready` tag). **The orchestrator picks up Stories in this state.** | human / agent authors it |
+| `InDevelopment` | The agent is converting it to code and opening a PR. | agent |
+| `Deployed` | PR open and green; ready to go to prod. | agent sets on PR-ready |
+| `Released` | In production. | release process |
 
-An agent only converts a Story to production code once it is `Active`. It sets
-`Resolved` when the work is ready for prod, and the item is `Closed` when deployed.
+An agent only converts a Story to production code from `New` (and only when its
+linked Requirement is `Approved`). It moves the Story to `InDevelopment` while
+working, sets `Deployed` when the work is ready for prod, and the item reaches
+`Released` once shipped.
+
+> Epics and Features use a different workflow — `New → Active → Resolved → Closed`
+> — since they organize rather than get built directly.
 
 ### Story ↔ Requirement linking
 

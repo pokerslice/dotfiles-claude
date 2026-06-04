@@ -7,7 +7,7 @@ orchestrator. Artifacts follow [work-item-schema.md](work-item-schema.md).
 ## What an agent works on
 
 Agents implement **Stories** (`AgilewithAgentSupport.AgentEnabledUserStory`), and
-only when a Story is in the **Active** state. A Story carries the *how* (Goal,
+only when a Story is in the **New** state (ready, tagged `agent-ready`). A Story carries the *how* (Goal,
 Approach, Target files, Verify, Feature toggle, Dependencies, Routing). It does
 **not** carry acceptance criteria — those live in the **Requirement(s)** the Story
 *satisfies*, expressed as BDD `Given/When/Then` behavior. The agent reads the
@@ -38,8 +38,9 @@ the changed files, the verify command and its result, test evidence (including t
   annotated `# @verifies REQ-<id>` and named `@test "REQ-<id>: ..."`; it lives
   with the story's code, not in a path named after the requirement.
 - **Scope discipline.** Touch only the Story's Target files; surface anything else.
-- **Lifecycle.** Convert a Story to code only when `Active`; signal `Resolved` when
-  it is ready for prod. Do not mark `Closed` — that is the release process.
+- **Lifecycle.** Pick up a Story from `New` (its linked Requirement must be
+  `Approved`); move it to `InDevelopment` while working and `Deployed` when it is
+  ready for prod. Do not mark `Released` — that is the release process.
 - **Routing wins.** The Story's `Routing` section overrides the classifier.
 - **Secrets.** Never read, echo, or commit secrets; stop and report if a Story
   needs credentials that aren't available.

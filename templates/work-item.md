@@ -5,8 +5,9 @@
   acceptance criteria — it links to the Requirement(s) whose Behavior defines
   "done". Copy the block for the level you are authoring.
 
-  Lifecycle (all levels): New -> Active -> Resolved -> Closed.
-  The orchestrator picks up STORIES in the Active state.
+  Lifecycle: Stories use New -> InDevelopment -> Deployed -> Released;
+  Epics and Features use New -> Active -> Resolved -> Closed.
+  The orchestrator picks up STORIES that are New and tagged agent-ready.
 -->
 
 # --- Epic (AgilewithAgentSupport.AgentEnabledEpic) ---

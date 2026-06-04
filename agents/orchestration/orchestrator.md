@@ -38,16 +38,16 @@ before you dispatch it. See `docs/work-item-schema.md`.
 
 2. **Load Stories ready to work**
    - Try AzDO MCP first: list Stories (`AgentEnabledUserStory`) in **State =
-     Active** for this component, not tagged `blocked`. Active is the signal that
-     a Story is ready to build.
-   - Fallback: read `docs/exec-plan.md` and parse Stories marked `[Active]`
+     New** carrying the `agent-ready` tag for this component, not tagged
+     `blocked`. A `New` + `agent-ready` Story is the signal it is ready to build.
+   - Fallback: read `docs/exec-plan.md` and parse Stories marked `[New]`
    - Fallback: read `~/projects/index.md` for cross-repo priorities
 
 3. **Resolve the acceptance contract**
    - For each candidate Story, follow its **Satisfies** links and load every
      linked Requirement's **Behavior** (the BDD scenarios). That is the
      definition of done.
-   - If a Story links to no Requirement, or a linked Requirement is not `Active`,
+   - If a Story links to no Requirement, or a linked Requirement is not `Approved`,
      skip it and report — do not invent acceptance criteria.
 
 4. **Prioritize**
@@ -55,7 +55,7 @@ before you dispatch it. See `docs/work-item-schema.md`.
    - Within same type: use board priority or order in file
    - Skip items tagged `blocked`
    - Respect **Dependencies**: skip a Story whose dependency Stories are not yet
-     `Resolved`/`Closed`, unless it is gated behind its own **Feature toggle**
+     `Deployed`/`Released`, unless it is gated behind its own **Feature toggle**
      (then it is independently shippable and may proceed)
    - Items tagged `needs-design` are skippable **unless** they carry a Figma
      URL — in that case route to feature-builder, which can pull the spec via
@@ -89,9 +89,10 @@ For each work item:
    - If verification fails: invoke debugger agent with the error
 
 5. **Update status**
-   - Set the Story to **Resolved** in AzDO (ready for prod) once the PR is
-     opened and green — never set `Closed` (that is the release process). In
-     exec-plan.md, change the Story marker to `[Resolved]`.
+   - Move the Story to **InDevelopment** when work starts, then **Deployed** in
+     AzDO (ready for prod) once the PR is opened and green — never set `Released`
+     (that is the release process). In exec-plan.md, change the Story marker to
+     `[Deployed]`.
    - Write a one-line summary to PROGRESS.md
    - Commit with message referencing the Story ID
 
@@ -121,7 +122,7 @@ Stop and report to user when:
 - Context window >60%
 - A Story requires credentials or secrets not available
 - A test suite fails after 2 fix attempts
-- A Story links to no Requirement, or its linked Requirement is not `Active`
+- A Story links to no Requirement, or its linked Requirement is not `Approved`
 - A PR requires human review approval to proceed
 
 ## Communication Style

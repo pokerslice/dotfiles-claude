@@ -22,14 +22,17 @@ WIT reference names below are verified against the live KjellDev process.
 - **Component** (`AgilewithAgentSupport.Component`) — `System.Title` *is* the
   component id → here `dotfiles-claude`.
 - **Agent Enabled Requirement** (`AgilewithAgentSupport.AgentEnabledRequirement`) —
-  business-level, technology-agnostic. `System.State = Active` to be in scope;
-  `Custom.ValidFrom` bounds applicability; linked to the Component. Holds
-  **Context + Behavior (BDD) + Governance** only — no paths, commands, or agents.
+  business-level, technology-agnostic. `System.State = Approved` to be in scope
+  (workflow `Review → Approved → Deprecated → Retired`); `Custom.ValidFrom` bounds
+  applicability; linked to the Component. Holds **Context + Behavior (BDD) +
+  Governance** only — no paths, commands, or agents.
 - **Agent Enabled Epic / Feature / User Story**
   (`AgilewithAgentSupport.AgentEnabledEpic` / `…Feature` / `…UserStory`) — the
   delivery hierarchy. The **Story** is the worked unit (~1 PR), carries the plan,
-  and links to the Requirement(s) it **Satisfies**. Lifecycle New → Active →
-  Resolved → Closed; the orchestrator picks up Stories in **Active**.
+  and links to the Requirement(s) it **Satisfies**. Stories run
+  `New → InDevelopment → Deployed → Released`; Epics/Features run
+  `New → Active → Resolved → Closed`. The orchestrator picks up Stories that are
+  **New** and tagged `agent-ready`.
 - **Agent Requirement Delivery** (`AgilewithAgentSupport.AgentRequirementDelivery`)
   — child of a Requirement; `Custom.ComponentIDs`, `Custom.VerificationMethod`,
   `Custom.VerificationResult`, `Custom.VerificationDate`.
@@ -71,12 +74,12 @@ All route to **feature-builder** because the dispatch targets for `chore`/`docs`
 1. **Pre-flight (post-restart):** `get_me` + `list_projects`; confirm KjellDev has the
    Requirement/RD/Component WITs + `Custom.*` fields and the `dotfiles-claude` Component.
    **If the WITs/fields are absent → stop and report; do not create generic items.**
-2. **Create backlog:** create the 5 Requirements (`State=Active`, `Custom.ValidFrom=today`,
+2. **Create backlog:** create the Requirements (`State=Approved`, `Custom.ValidFrom=today`,
    linked to Component `dotfiles-claude`) + a Requirement Delivery child each
    (`Custom.VerificationMethod="Automated Test"`), and a delivering Story per
-   Requirement (`State=New`, **Satisfies**-linked to the Requirement).
+   Requirement (`State=New`, `agent-ready`, **Satisfies**-linked to the Requirement).
 3. **Pilot (item A), then pause:** orchestrator → feature-builder writes the schema +
    template → author the `@verifies REQ-<A-id>` BATS test → `bats` green → open PR on
-   `feat/work-item-schema` → set the Story `Resolved`, set RD
+   `feat/work-item-schema` → set the Story `Deployed`, set RD
    `Custom.VerificationResult=Pass`, `Custom.VerificationDate=now` → **pause for
    review** before items B–E.
