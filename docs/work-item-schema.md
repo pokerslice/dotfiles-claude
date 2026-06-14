@@ -130,30 +130,61 @@ section) rather than blocking B on A. This keeps Stories independently shippable
 
 ## 3. Verification & the Requirement Delivery
 
-WIT: **Agent Requirement Delivery** (`AgilewithAgentSupport.AgentRequirementDelivery`)
-— child of a Requirement, reflecting the latest release for a component. Carries
-`Custom.ComponentIDs`, `Custom.VerificationMethod` (picklist: `Automated Test`,
-`Code Review`, `Demonstration`, `Inspection`, `Manual Test`),
-`Custom.VerificationResult`, `Custom.VerificationDate`.
+WIT: **Agent Requirement Delivery** (`AgilewithAgentSupport.AgentRequirementDelivery`).
+One RD per Requirement per component. It is a **current-state** record — it reflects
+the *latest* release and is overwritten each release. (AzDO retains prior revisions,
+but the RD is not a usable history log; per-release history would need a separate
+record.)
 
-**The test file lives with the delivering Story's code, not in a path named after
-the requirement.** This keeps the Requirement free of implementation detail. The
-test→requirement mapping is carried *in the test*, by annotation, so the RD can
-still be updated automatically:
+### Links — the component ↔ requirement spine
+
+- **RD → Requirement**: `System.Parent` (Hierarchy). The RD is a child of the
+  Requirement it verifies.
+- **RD → Component**: a direct `System.LinkTypes.Related` link to the Component is
+  the **structural source of truth**, mirrored by `Custom.targetComponentID` (the
+  component id, e.g. `dotfiles-claude`) as a denormalized field for board/query.
+
+An RD's component **must** match its parent Requirement's component (the Requirement
+also carries its own `Related` link to that Component).
+
+### Fields — one canonical field per concept
+
+| Concept | Field | Notes |
+|---|---|---|
+| Component (denormalized) | `Custom.targetComponentID` | = the Component's `System.Title` / id |
+| **Release version** | `Custom.VerificationVersion` | the **component release** this RD reflects (SemVer tag preferred, else pipeline build number). Always the latest, since the RD is overwritten. |
+| Verification method | `Custom.VerificationMethod` | picklist: `Automated Test`, `Code Review`, `Demonstration`, `Inspection`, `Manual Test` |
+| Verification result | `Custom.VerificationResult` | `Pass` / `Fail` — aligns with State (`Released` ≈ Pass, `Failing` ≈ Fail) |
+| Verification date | `Custom.VerificationDate` | when the result was recorded |
+| Evidence | `Custom.PipelineUrl`, `Custom.PipelineId` | the CI run that produced the result |
+
+State: `Unreleased → Released → Failing → Retired`.
+
+**Do not use** on the RD (overlapping/legacy — kept out of the contract):
+`Custom.ComponentIDs` (picklist; can't include new components),
+`Custom.targetComponentName`, `Custom.CorrelationId`, `Custom.Version`,
+`Custom.LatestVersion`, `Custom.LastVerified` (duplicate of `VerificationDate`).
+
+### How the RD is filled
+
+The test file lives with the delivering Story's code, not in a path named after the
+requirement. The test→requirement mapping is carried *in the test*, by annotation:
 
 ```
 # @verifies REQ-<requirement-id>
 @test "REQ-<requirement-id>: <scenario assertion>" { ... }
 ```
 
-A small manifest (the `@verifies` annotations, harvested across the suite) maps
-each passing test to the Requirement(s) it proves. On release, CI reads that
-mapping and writes `VerificationMethod = Automated Test`, `VerificationResult`,
-and `VerificationDate` onto the RD for each verified Requirement of the component.
+A small manifest (the `@verifies` annotations, harvested across the suite) maps each
+passing test to the Requirement(s) it proves. On release, CI writes onto each
+verified Requirement's RD: `VerificationMethod`, `VerificationResult`,
+`VerificationDate`, `VerificationVersion` (the release version), `targetComponentID`,
+and the `PipelineUrl` / `PipelineId` evidence — and ensures the RD → Component
+`Related` link exists.
 
 This repo uses **BATS** (TAP output, which `parse_test_results.sh` supports). The
-runner and file layout are implementation details of a Story and may change
-without touching any Requirement.
+runner and file layout are implementation details of a Story and may change without
+touching any Requirement.
 
 ---
 
@@ -163,9 +194,9 @@ without touching any Requirement.
 
 ## Notes / known gaps
 
-- `Custom.ComponentIDs` is a process-managed picklist; a new Component's id is not
-  selectable until the picklist includes it. The field is redundant
-  (human-readable) — the RD → Requirement → Component hierarchy is the source of
-  truth.
+- The RD reflects only the **latest** release (overwritten each release); it is not
+  a per-release history log. Capturing release history would need a separate record.
+- `Custom.VerificationVersion` always shows the latest released version for the same
+  reason — there is no older-version trail on the RD.
 - The CI write-back step (`azure-pipelines.yml`, `record_verification` stage) is
   documented but needs a PAT / service connection wired before it can PATCH RDs.
