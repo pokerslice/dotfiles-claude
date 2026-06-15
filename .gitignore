@@ -42,3 +42,5 @@ Thumbs.db
 # Claude Code runtime state (machine-specific, not portable)
 .last-cleanup
 mcp-needs-auth-cache.json
+.last-update-result.json
+ide/

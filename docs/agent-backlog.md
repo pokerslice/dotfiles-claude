@@ -15,28 +15,36 @@ requirement model used in the `Req Test` policy-as-code system.
 
 ## Model mapping
 
-The requirement model (from `Req Test`):
+The model separates the durable **what** (Requirement) from the disposable **how**
+(Epic → Feature → Story). Full schema: [`work-item-schema.md`](work-item-schema.md).
+WIT reference names below are verified against the live KjellDev process.
 
-- **Component** WIT — `System.Title` *is* the component id → here `dotfiles-claude`.
-- **Requirement** WIT — `System.State = Approved` to be in scope; `Custom.ValidFrom`
-  bounds applicability; linked to the Component.
-- **Requirement Delivery** (child of Requirement) — `Custom.ComponentIDs`,
-  `Custom.TargetApplicability = Applicable`, `Custom.DeliveryState`,
-  `Custom.VerificationMethod`, `Custom.VerificationResult`, `Custom.VerifiedOn`.
-- **Verification** — a requirement-tagged test emitting `requirement_id` + result.
-  This repo uses **BATS** (emits **TAP**, a format `parse_test_results.sh` supports).
-  Test naming: `@test "REQ-<workItemId>: <assertion>"`.
+- **Component** (`AgilewithAgentSupport.Component`) — `System.Title` *is* the
+  component id → here `dotfiles-claude`.
+- **Agent Enabled Requirement** (`AgilewithAgentSupport.AgentEnabledRequirement`) —
+  business-level, technology-agnostic. `System.State = Approved` to be in scope
+  (workflow `Review → Approved → Deprecated → Retired`); `Custom.ValidFrom` bounds
+  applicability; linked to the Component. Holds **Context + Behavior (BDD) +
+  Governance** only — no paths, commands, or agents.
+- **Agent Enabled Epic / Feature / User Story**
+  (`AgilewithAgentSupport.AgentEnabledEpic` / `…Feature` / `…UserStory`) — the
+  delivery hierarchy. The **Story** is the worked unit (~1 PR), carries the plan,
+  and links to the Requirement(s) it **Satisfies**. Stories run
+  `New → InDevelopment → Deployed → Released`; Epics/Features run
+  `New → Active → Resolved → Closed`. The orchestrator picks up Stories that are
+  **New** and tagged `agent-ready`.
+- **Agent Requirement Delivery** (`AgilewithAgentSupport.AgentRequirementDelivery`)
+  — child of a Requirement; `Custom.ComponentIDs`, `Custom.VerificationMethod`,
+  `Custom.VerificationResult`, `Custom.VerificationDate`.
+- **Verification** — the executable test lives with the delivering Story's code and
+  is annotated `# @verifies REQ-<id>`; CI maps passing tests to Requirements and
+  writes back the RD. This repo uses **BATS** (emits **TAP**, supported by
+  `parse_test_results.sh`).
 
-### Work-item Description template (every Requirement)
+### Description templates
 
-```
-## Context        — why this requirement exists
-## Target files   — explicit paths / globs the change lands in
-## Acceptance      — verifiable statements (one per assertion in the tagged test)
-## Verify          — exact command, e.g. `bats tests/requirements/req-<id>.bats`
-## Definition of Done — tagged test green; PR opened on feat branch; RD set Pass/VerifiedOn
-## Routing         — explicit specialist agent (overrides classifier)
-```
+- Requirement → `templates/requirement.md` (Context / Behavior / Governance).
+- Epic / Feature / Story → `templates/work-item.md`.
 
 Tags: `agent-ops`, `agent-ready`, `verify:test`.
 
@@ -66,10 +74,12 @@ All route to **feature-builder** because the dispatch targets for `chore`/`docs`
 1. **Pre-flight (post-restart):** `get_me` + `list_projects`; confirm KjellDev has the
    Requirement/RD/Component WITs + `Custom.*` fields and the `dotfiles-claude` Component.
    **If the WITs/fields are absent → stop and report; do not create generic items.**
-2. **Create backlog:** create the 5 Requirements (State=Approved, ValidFrom=today, linked
-   to Component `dotfiles-claude`) + a Requirement Delivery child each
-   (`TargetApplicability=Applicable`, `DeliveryState=Planned`, `VerificationMethod=Test`).
+2. **Create backlog:** create the Requirements (`State=Approved`, `Custom.ValidFrom=today`,
+   linked to Component `dotfiles-claude`) + a Requirement Delivery child each
+   (`Custom.VerificationMethod="Automated Test"`), and a delivering Story per
+   Requirement (`State=New`, `agent-ready`, **Satisfies**-linked to the Requirement).
 3. **Pilot (item A), then pause:** orchestrator → feature-builder writes the schema +
-   template → author `tests/requirements/req-<A-id>.bats` → `bats` green → open PR on
-   `feat/work-item-schema` → set RD `VerificationResult=Pass`, `VerifiedOn=now`,
-   `DeliveryState=Verified` → **pause for review** before items B–E.
+   template → author the `@verifies REQ-<A-id>` BATS test → `bats` green → open PR on
+   `feat/work-item-schema` → set the Story `Deployed`, set RD
+   `Custom.VerificationResult=Pass`, `Custom.VerificationDate=now` → **pause for
+   review** before items B–E.

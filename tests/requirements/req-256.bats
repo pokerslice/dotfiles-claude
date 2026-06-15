@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# @verifies REQ-256
 # REQ-256 — "The orchestrator SHALL route only to agents that exist."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 ORCH="${REPO_ROOT}/agents/orchestration/orchestrator.md"

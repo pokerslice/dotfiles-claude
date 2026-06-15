@@ -3,8 +3,8 @@ name: feature-builder
 description: >
   Invoke for implementing new features, user stories, or functional requirements.
   Trigger phrases: "build", "implement", "add feature", "create endpoint",
-  "new component". Expects a work item title and acceptance criteria.
-  Pairs with test-writer after implementation.
+  "new component". Expects a Story plus the BDD behavior of the Requirement(s)
+  it satisfies. Pairs with test-writer after implementation.
 model: claude-opus-4-5
 tools:
   - Bash

@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# @verifies REQ-255
 # REQ-255 — "The orchestrator SHALL define a structured item->agent handoff and completion report."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 ORCH="${REPO_ROOT}/agents/orchestration/orchestrator.md"
