@@ -1,0 +1,44 @@
+# Secrets — never commit these
+settings.json
+.mcp.json
+*.token
+*.key
+*.pem
+credentials.json
+auth.json
+secrets/
+.env
+secrets.env
+
+# Claude Code runtime — machine-specific, not portable
+cache/
+backups/
+file-history/
+history.jsonl
+paste-cache/
+plugins/
+projects/
+shell-snapshots/
+plans/
+session-env/
+transcripts/
+sessions/
+todos/
+*.log
+clipboard/
+project_clones/
+.temp/
+
+# Local state created when Claude Code runs inside the repo itself
+.claude/
+
+# Staging dir for one-off downloads (zip extractions, etc.)
+downloads/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude Code runtime state (machine-specific, not portable)
+.last-cleanup
+mcp-needs-auth-cache.json
