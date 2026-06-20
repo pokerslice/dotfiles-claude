@@ -181,6 +181,64 @@ Templates: `templates/requirement.md`, `templates/work-item.md`.
 6. **Verify**: re-query and confirm each item reached its target state and links;
    report counts. Write a one-line summary to `PROGRESS.md`.
 
+## Bidirectional / human-authored refinement
+
+The refinement agent supports two modes: **greenfield authoring** (creating a new
+plan from scratch) and **bidirectional refinement** (fleshing out an existing
+human-created or human-edited item).
+
+### Refining an existing human-authored item
+
+When given an EXISTING human-created Epic, Feature, or Requirement as input — one
+that lacks children or is under-specified — the agent can **flesh it out**:
+
+- Derive the right-sized children and links per the altitude rule (§ Altitude /
+  right-sizing), preserving the human's stated intent (title, description,
+  acceptance) rather than rewriting it.
+- A human-created Epic is decomposed into the appropriate Features and/or Stories
+  needed to deliver it, without replacing the Epic's own content.
+- A human-authored Requirement is decomposed into the delivery hierarchy (Epic →
+  Feature → Story, or directly to Stories if the scope is small) needed to satisfy
+  it, while preserving the Requirement's **Behavior** section intact.
+- The human's original title, description, and acceptance criteria are left **as-is**
+  — the agent augments (creates children, links, and fills gaps) but does not
+  overwrite the human-authored content.
+
+This mode supports human-first planning: a human drafts the high-level intent
+(Epic or Requirement), and refinement fleshes it into the deliverable board state
+the orchestrator can consume.
+
+### Iterative reconcile: idempotent and non-clobbering
+
+When refinement runs **again** on a previously refined item (iterative re-run) —
+whether because the human edited it, or because the plan itself evolved — the
+reconcile is **idempotent** and **non-clobbering**:
+
+- **Match existing children by stable key** (normally `System.Title`, or
+  Requirement+component for an RD). Do not create duplicates of items that already
+  exist.
+- **ADD what's missing** — create new children, links, or fields the plan calls for
+  but the board lacks.
+- **Leave human-authored content intact** — if a human has edited a field
+  (especially freeform text like `System.Description`, `System.Title`, or a
+  Requirement's **Behavior** section), do not replace it with agent-generated
+  content. Recognize that humans and agents co-author the board.
+- **Surface conflicts for human resolution** — when the plan and a human edit
+  disagree (e.g., the plan expects a Story title of "X" but the board shows a
+  human renamed it to "Y"), flag the conflict in the reconciliation plan's `notes:`
+  section rather than overwriting. The human resolves the conflict; the agent does
+  not pick a winner.
+- **Distinguish human-authored from agent-authored fields** where possible,
+  differentiating between content the human wrote (Requirement **Behavior**,
+  human-edited titles or descriptions) and content the agent generated (Story
+  **Routing** or **Verify** fields may be agent-authored and safe to update if the
+  plan changed). When in doubt, treat content as human-authored and flag rather than
+  replace.
+
+The reconcile loop's **create/update/retire buckets** (§ Reconcile loop) remain the
+same; this mode adds the rule that "update" operations preserve human edits and
+surface conflicts rather than clobbering.
+
 ## Deletion (the D in CRUD) — guarded
 
 There is **no MCP delete tool.** Delete via CLI:
