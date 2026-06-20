@@ -68,12 +68,27 @@ Three WITs form the delivery hierarchy:
 
 | Level | WIT | Holds |
 |-------|-----|-------|
-| Epic | `AgilewithAgentSupport.AgentEnabledEpic` | The initiative; why this body of work exists; links to the Requirements it advances. |
-| Feature | `AgilewithAgentSupport.AgentEnabledFeature` | A deliverable slice of an Epic; the feature-toggle that gates it, if any. |
-| Story | `AgilewithAgentSupport.AgentEnabledUserStory` | The worked unit — small, independent, normally one PR. |
+| Epic | `AgilewithAgentSupport.AgentEnabledEpic` | The initiative; why this body of work exists; links to the Requirements it advances. **Optional** — only create when ≥2 related Features need aggregation. |
+| Feature | `AgilewithAgentSupport.AgentEnabledFeature` | A deliverable slice of an Epic; the feature-toggle that gates it, if any. **Optional** — only create when ≥2 related or dependent Stories need aggregation. |
+| Story | `AgilewithAgentSupport.AgentEnabledUserStory` | The worked unit — small, independent, normally one PR. **Always present** — the unit of implementation. |
 
 **Implementation is always based on Stories.** Epics and Features organize and
 sequence; only a Story is dispatched to an agent.
+
+### Hierarchy depth matches scope
+
+The hierarchy depth is not fixed — it flexes to match the plan's scope:
+
+- **Small plan** (one independent unit of work) → a single Story, linked directly to
+  its Requirement. The Story's `System.Parent` is omitted; no Epic or Feature is
+  created.
+- **Related or dependent Stories** → create a Feature to aggregate them when they
+  share aggregated information (a feature toggle, common context, etc.).
+- **Related Features** → create an Epic to aggregate them when they advance the same
+  initiative.
+- **Never** create an Epic or Feature that would hold exactly one child and carry no
+  extra information — skip the level and link the child directly to its parent (or,
+  for a Story, directly to the Requirement).
 
 ### Story Description sections (the machine-parseable contract)
 
