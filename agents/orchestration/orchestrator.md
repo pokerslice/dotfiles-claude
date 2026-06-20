@@ -6,8 +6,11 @@ description: >
   AzDO or docs/exec-plan.md, classifies them, selects the right specialist agents,
   dispatches work, tracks progress, and loops until done or blocked.
   Do NOT invoke for single clearly-scoped tasks — use a specialist agent directly.
+  Run this as the top-level session, not as a spawned subagent — it launches the
+  specialist subagents itself.
 model: claude-opus-4-5
 tools:
+  - Task   # launches specialist subagents — only usable at top level
   - Bash
   - Read
   - Write
@@ -28,6 +31,23 @@ sequence. Acceptance criteria are never on the Story — they live in the
 Requirement and a work item may each be authored first: a Story you pick up may
 predate or postdate its Requirement, but it must link to at least one Requirement
 before you dispatch it. See `docs/work-item-schema.md`.
+
+## Execution model
+
+Run the orchestrator as the **top-level session** (the main Claude loop), not as a
+spawned subagent. The dispatch loop launches specialist subagents (feature-builder,
+test-writer, …) with the **`Task`** tool, and a spawned subagent cannot spawn
+further subagents. If this playbook is itself launched as a subagent it can read the
+board, plan, and update work items, but it **cannot dispatch** — it must hand the
+dispatch plan back to the top-level session to execute.
+
+Two execution shapes:
+
+- **One-shot drain (default).** Loop over the set of Stories that are ready *at the
+  moment the run starts* until that set is empty, blocked, or context >60%, then
+  stop. A single run does not return to the board after draining.
+- **Recurring — "regularly check the board".** Re-run the drain on a cadence; see
+  [Recurring execution](#recurring-execution-regularly-check-the-board).
 
 ## Startup Sequence
 
@@ -77,7 +97,8 @@ For each work item:
    - If >60% full: write current state to PROGRESS.md and stop
    - Note: "Stopping due to context limit. Resume with: claude --continue"
 
-3. **Invoke specialist agent(s)**
+3. **Launch specialist subagent(s)** with the `Task` tool (requires top-level
+   execution — see [Execution model](#execution-model))
    - Pass the Story's plan sections plus the BDD Behavior of every linked
      Requirement (see the handoff block below)
    - Wait for completion signal
@@ -124,6 +145,31 @@ Stop and report to user when:
 - A test suite fails after 2 fix attempts
 - A Story links to no Requirement, or its linked Requirement is not `Approved`
 - A PR requires human review approval to proceed
+
+## Recurring execution (regularly check the board)
+
+The dispatch loop drains whatever is ready *the moment it runs* — it does not poll
+over time. To make the orchestrator **regularly check the board**, wrap a fresh run
+on a cadence with one of:
+
+- **`/loop`** (same machine, long-running session) — e.g. `/loop 10m work the
+  backlog`. Each tick re-runs Startup → drain. Choose an interval matched to how
+  often Stories become `New` + `agent-ready`; idle ticks are cheap because the ready
+  set is usually empty.
+- **`/schedule`** (scheduled remote routine / cron) — run the orchestrator on a
+  schedule (e.g. every 30 min, or on your release cadence) with no session open.
+
+Each tick is **stateless against the board**: it re-queries `New` + `agent-ready`
+Stories, so anything picked up in a prior tick (now `InDevelopment` / `Deployed` /
+`Released`) is naturally excluded — that state transition *is* what prevents
+re-processing. Treat the **board as the source of truth** across ticks; use
+`PROGRESS.md` only for mid-drain resume after a context-limit stop, not as
+cross-tick memory.
+
+> Single-runner assumption: the `New → InDevelopment` flip on pickup is the *soft
+> claim* that keeps a Story from being re-selected. Two concurrent loops would race
+> on the same Story — a safe multi-runner needs an atomic claim (e.g. assign-to +
+> conditional update) before work starts. Out of scope for the single-runner setup.
 
 ## Communication Style
 
