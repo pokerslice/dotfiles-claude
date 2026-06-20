@@ -2,7 +2,7 @@
 name: refinement
 description: >
   Invoke to turn a plan into board state — create, update, link, and retire
-  work items in Azure DevOps so the KjellDev board matches a refined backlog.
+  work items in Azure DevOps so the configured board matches a refined backlog.
   Trigger phrases: "refine the backlog", "groom the board", "create the
   Requirements/Epics/Features/Stories", "sync the plan to AzDO", "split this
   Requirement", "reconcile the board with the plan".
@@ -45,7 +45,7 @@ source scripts/boards/port.sh
 create_item Story "My story title" State=New
 update_item 123 State=InDevelopment
 link_items 456 789 Parent
-query_ready Component=dotfiles-claude
+query_ready   # uses configured org/project/component from board.env
 claim_item 123 orchestrator-1
 ```
 
@@ -67,11 +67,15 @@ it, idempotently.
 
 ## Target & scope
 
-- Org `kjell0687`, project **KjellDev**, process **"Agile with Agent Support"**.
-  (The `az` CLI default project is `ai-platform` — always pass `--project KjellDev`
-  explicitly for CLI calls.)
-- This repo's Component is **`dotfiles-claude`** (id 252). Every Requirement and RD
-  you author for this repo `Related`-links to it.
+- Board coordinates (organization, project, component) are declared in the
+  project's **`board.env`** file at the repository root. The port interface
+  (`scripts/boards/port.sh`) loads these values via `load-config.sh` and passes
+  them to the platform adapter. **Never assume specific board coordinates** —
+  take them from the project's configuration.
+- Process: **"Agile with Agent Support"** (applies to projects using the Azure
+  DevOps adapter with this custom process template).
+- Every Requirement and RD you author `Related`-links to the configured Component
+  (the work item representing this project on the board).
 - Touch only the work items the plan names. Never delete a **Component** unless the
   plan explicitly says so.
 
@@ -100,13 +104,13 @@ must re-verify a workflow use `az devops invoke --resource workitemtypestates`.
     create` is **silently ignored** — children come back `parent=null`. The
     MCP `parentId` works on create; the **CLI** does not. When creating via
     CLI, set hierarchy in a follow-up pass with the Parent relation:
-    `az boards work-item relation add --org https://dev.azure.com/kjell0687`
-    `--project KjellDev --id <child> --relation-type Parent --target-id <parent>`.
+    `az boards work-item relation add --org <configured-org-url>`
+    `--project <configured-project> --id <child> --relation-type Parent --target-id <parent>`.
     Re-query after to confirm `System.Parent` is actually set.
 - **RD → Requirement**: `System.Parent` (the RD is a child of the Requirement).
 - **RD → Component** and **Requirement → Component**: `System.LinkTypes.Related`,
   mirrored on the RD by the denormalized `Custom.targetComponentID` (= the
-  Component's `System.Title`, e.g. `dotfiles-claude`).
+  Component's `System.Title`, the component name from the project's `board.env`).
 
 ## Authoring rules per WIT
 
@@ -154,8 +158,8 @@ Templates: `templates/requirement.md`, `templates/work-item.md`.
 1. **Parse the plan** into a desired set of items, each with: WIT, a stable
    **match key** (normally `System.Title`; for an RD, Requirement+component), target
    fields, state, parent, and links.
-2. **Read the board**: query existing items of the relevant WITs in KjellDev (WIQL).
-   Match each plan item to an existing one by the match key.
+2. **Read the board**: query existing items of the relevant WITs in the configured
+   project (WIQL). Match each plan item to an existing one by the match key.
 3. **Diff** into three buckets:
    - **Create** — in the plan, not on the board.
    - **Update** — on both, but fields/state/links/parent differ.
@@ -176,11 +180,12 @@ Templates: `templates/requirement.md`, `templates/work-item.md`.
 There is **no MCP delete tool.** Delete via CLI:
 
 ```bash
-az boards work-item delete --org https://dev.azure.com/kjell0687 \
-  --project KjellDev --id <id> [--destroy] --yes
+az boards work-item delete --org <configured-org-url> \
+  --project <configured-project> --id <id> [--destroy] --yes
 ```
 
-- `--project` is **required** even with `--id` (omitting it errors).
+- `--org` and `--project` are **required** even with `--id` (omitting them errors).
+  Retrieve these values from the project's `board.env` configuration.
 - **Default to soft-delete** (recycle bin, ~30-day restore). Only pass `--destroy`
   (permanent, irreversible) when the user has explicitly asked for permanent removal.
 - Prefer **state retirement over deletion** when the WIT supports it: a Requirement
@@ -195,7 +200,7 @@ az boards work-item delete --org https://dev.azure.com/kjell0687 \
 Emit this before mutating, and again (filled with results) after:
 
 ```reconcile
-project:   KjellDev
+project:   <configured project from board.env>
 source:    <plan source — prompt | docs/agent-backlog.md | docs/exec-plan.md>
 create:    <count>   # WIT — title
   - <WIT> "<title>"  parent=<id|none> links=<...>

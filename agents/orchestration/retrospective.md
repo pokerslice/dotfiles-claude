@@ -95,7 +95,7 @@ az boards work-item delete --id 42 --yes
 This failed with "project required." The agent retried with:
 
 ```bash
-az boards work-item delete --project KjellDev --id 42 --yes
+az boards work-item delete --project <configured-project> --id 42 --yes
 ```
 
 This succeeded.

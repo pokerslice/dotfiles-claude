@@ -68,8 +68,9 @@ Two execution shapes:
 
 2. **Load Stories ready to work**
    - Try AzDO MCP first: list Stories (`AgentEnabledUserStory`) in **State =
-     New** carrying the `agent-ready` tag for this component, not tagged
-     `blocked`. A `New` + `agent-ready` Story is the signal it is ready to build.
+     New** carrying the `agent-ready` tag for the configured component (from
+     `board.env`), not tagged `blocked`. A `New` + `agent-ready` Story is the
+     signal it is ready to build.
    - Fallback: read `docs/exec-plan.md` and parse Stories marked `[New]`
    - Fallback: read `~/projects/index.md` for cross-repo priorities
 
