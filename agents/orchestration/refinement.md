@@ -107,6 +107,26 @@ must re-verify a workflow use `az devops invoke --resource workitemtypestates`.
   schema's "Do not use" table (`Custom.ComponentIDs`, `targetComponentName`,
   `CorrelationId`, `Version`, `LatestVersion`, `LastVerified`).
 
+### Altitude / right-sizing
+
+Author the minimum hierarchy the content justifies. Create levels only when they add
+aggregation or information; do not create empty containers that hold a single child
+with no extra content:
+
+- **Small plan** (one independent unit of work) → a single Story linked directly to
+  its Requirement (no Epic or Feature). Example: Story 123 satisfies REQ-45,
+  `System.Parent` omitted, Epic/Feature skipped.
+- **Related or dependent Stories** (≥2 Stories that share aggregated information) →
+  create a Feature to aggregate them. Example: Stories 124 + 125 both target the same
+  API module → Feature 126 groups them with a feature-toggle and context.
+- **Related Features** (≥2 Features advancing the same initiative) → create an Epic
+  to aggregate them. Example: Features 127 + 128 both deliver pieces of a larger
+  migration → Epic 129 holds the initiative context.
+- **Never** create a level that would hold exactly one child and carry no extra
+  information. Example: do not create an Epic that only contains Feature X, which only
+  contains Story Y — skip the middle levels and link Story Y directly to the
+  Requirement.
+
 Templates: `templates/requirement.md`, `templates/work-item.md`.
 
 ## Reconcile loop (idempotent)
