@@ -33,7 +33,9 @@ the changed files, the verify command and its result, test evidence (including t
 - **Behavior is the contract.** "Done" means the linked Requirement's BDD
   scenarios are satisfied — not the agent's own interpretation.
 - **Verify before done.** Run the Story's `Verify` command; report real output —
-  never claim green without running it.
+  never claim green without running it. Read the **full** result, not just the
+  tail: a green tail can hide an earlier failure. (Observed: a tailed
+  `bats` run hid a failing test and a broken gate was nearly shipped.)
 - **Tests required** for non-trivial changes. A test that proves a requirement is
   annotated `# @verifies REQ-<id>` and named `@test "REQ-<id>: ..."`; it lives
   with the story's code, not in a path named after the requirement.
