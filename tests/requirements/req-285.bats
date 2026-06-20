@@ -75,7 +75,7 @@ EOF
 
   # Should show Pass for passing test
   [[ "$output" =~ "REQ-996: Pass" ]]
-  [[ "$output" =~ "VerificationResult.*Pass" ]]
+  grep -qE 'VerificationResult.*Pass' <<<"$output"
 
   # Test with failing result
   cat >"/tmp/test-tap-fail-$$.tap" <<'EOF'
@@ -89,7 +89,7 @@ EOF
 
   # Should show Fail for failing test
   [[ "$output" =~ "REQ-995: Fail" ]]
-  [[ "$output" =~ "VerificationResult.*Fail" ]]
+  grep -qE 'VerificationResult.*Fail' <<<"$output"
 
   # Cleanup
   rm -f "/tmp/test-tap-pass-$$.tap" "/tmp/test-tap-fail-$$.tap"
@@ -112,11 +112,11 @@ EOF
     --pipeline-id "123"
 
   # Should include all evidence fields
-  [[ "$output" =~ "VerificationVersion.*v2.3.4" ]]
-  [[ "$output" =~ "VerificationMethod.*Automated Test" ]]
-  [[ "$output" =~ "VerificationDate.*20" ]]  # YYYY format
-  [[ "$output" =~ "PipelineUrl.*https://example.com/pipeline/123" ]]
-  [[ "$output" =~ "PipelineId.*123" ]]
+  grep -qE 'VerificationVersion.*v2\.3\.4' <<<"$output"
+  grep -qE 'VerificationMethod.*Automated Test' <<<"$output"
+  grep -qE 'VerificationDate.*20' <<<"$output"  # YYYY format
+  grep -qE 'PipelineUrl.*https://example.com/pipeline/123' <<<"$output"
+  grep -qE 'PipelineId.*123' <<<"$output"
 
   rm -f "/tmp/test-tap-$$.tap"
 }
