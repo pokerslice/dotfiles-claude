@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Claude Code dotfiles auto-sync
 # Add this to your ~/.zshrc or ~/.bashrc
 
@@ -22,13 +23,11 @@ claude() {
   local REAL_DIR
   REAL_DIR="$(realpath "$CLAUDE_DIR" 2>/dev/null || readlink -f "$CLAUDE_DIR")"
   if [ -d "$REAL_DIR/.git" ]; then
-    cd "$REAL_DIR"
-    if ! git diff --quiet || ! git diff --staged --quiet; then
+    if ! git -C "$REAL_DIR" diff --quiet || ! git -C "$REAL_DIR" diff --staged --quiet; then
       echo "[dotfiles-claude] Saving config changes..."
-      git add -A
-      git commit -m "chore: auto-sync $(date '+%Y-%m-%d %H:%M')" --quiet
-      git push --quiet 2>/dev/null || echo "[dotfiles-claude] Push failed (offline?), changes committed locally"
+      git -C "$REAL_DIR" add -A
+      git -C "$REAL_DIR" commit -m "chore: auto-sync $(date '+%Y-%m-%d %H:%M')" --quiet
+      git -C "$REAL_DIR" push --quiet 2>/dev/null || echo "[dotfiles-claude] Push failed (offline?), changes committed locally"
     fi
-    cd - > /dev/null
   fi
 }

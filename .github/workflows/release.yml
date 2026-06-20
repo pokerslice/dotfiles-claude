@@ -1,0 +1,50 @@
+name: release
+
+# On merge to main: run the full quality gate, then auto-cut a SemVer release
+# derived from the conventional commits since the last tag. No release is created
+# when there are no releasable commits (only docs/chore/etc.).
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write   # create tags and GitHub Releases
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # need full history + tags to compute the next version
+
+      - name: Compute next version
+        id: ver
+        run: |
+          version="$(bash scripts/next-version.sh)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Next version: $version"
+
+      - name: Tag and publish release
+        if: steps.ver.outputs.version != 'none'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ steps.ver.outputs.version }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$version" -m "$version"
+          git push origin "$version"
+          gh release create "$version" --title "$version" --generate-notes
+
+      - name: No release needed
+        if: steps.ver.outputs.version == 'none'
+        run: echo "No releasable commits since the last tag — skipping release."
