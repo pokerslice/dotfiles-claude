@@ -76,6 +76,13 @@ must re-verify a workflow use `az devops invoke --resource workitemtypestates`.
   satisfies link type exists.
 - **Epic→Feature→Story**: hierarchy via `parentId` on create (Story.parent=Feature,
   Feature.parent=Epic).
+  - **Gotcha:** setting `System.Parent` as a *field* on `az boards work-item
+    create` is **silently ignored** — children come back `parent=null`. The
+    MCP `parentId` works on create; the **CLI** does not. When creating via
+    CLI, set hierarchy in a follow-up pass with the Parent relation:
+    `az boards work-item relation add --org https://dev.azure.com/kjell0687`
+    `--project KjellDev --id <child> --relation-type Parent --target-id <parent>`.
+    Re-query after to confirm `System.Parent` is actually set.
 - **RD → Requirement**: `System.Parent` (the RD is a child of the Requirement).
 - **RD → Component** and **Requirement → Component**: `System.LinkTypes.Related`,
   mirrored on the RD by the denormalized `Custom.targetComponentID` (= the

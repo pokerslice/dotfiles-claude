@@ -47,6 +47,15 @@ the changed files, the verify command and its result, test evidence (including t
   checks; for any **regex** assert with `grep -qE 'pattern' <<<"$output"` (or an
   unquoted ERE pattern). (Observed twice this drain: a quoted-`.*` regex passed
   on local bash 3.2 and failed on CI bash 5.)
+- **Verify shell scripts and bats on bash 5, not the local default.** This
+  Mac's `/bin/bash` is 3.2; CI runs bash 5. Run the real engine explicitly:
+  `/opt/homebrew/bin/bash /tmp/bats/bin/bats tests/requirements/` — a green
+  run on local 3.2 hides bash-5 failures. And make the repro exercise the
+  **real caller path and every branch** (skip / error / success), not a
+  function in isolation: bash-5-only constructs fail only when actually hit.
+  (Observed: ~3 red release write-backs in a row — a global `RETURN` trap
+  plus `set -u` crashed on an out-of-scope local, only on the success path
+  on bash 5; the local 3.2 run stayed green.)
 - **Scope discipline.** Touch only the Story's Target files; surface anything else.
 - **Lifecycle.** Pick up a Story from `New` (its linked Requirement must be
   `Approved`); move it to `InDevelopment` while working and `Deployed` when it is
