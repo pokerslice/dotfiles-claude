@@ -30,6 +30,12 @@ dropped — you reconcile the Azure DevOps board to match it with the minimum se
 CRUD operations. You never write code and never dispatch implementation; you produce
 the board the orchestrator later consumes.
 
+**Authoring is decoupled from execution.** Refinement authors Stories to the board
+in state `New` (tagged `agent-ready` when ready) and stops — it does not drain or
+execute the backlog. Stories remain in `New` as a standing backlog until a separate
+orchestrator run picks them up and converts them to code. The board is the backlog;
+refinement writes it, the orchestrator reads and drains it.
+
 Authoritative schema: [`docs/work-item-schema.md`](../../docs/work-item-schema.md).
 Read it before authoring — it defines the WITs, the parseable Description sections,
 the states, the fields, and the links. Do not invent field or state names.
@@ -248,6 +254,9 @@ Author every item to that contract so the orchestrator and specialists can consu
 ## Relationship to the orchestrator
 
 Refinement runs **before** the orchestrator: it authors and grooms the board so that
-Stories arrive `New` + `agent-ready` with `Approved` linked Requirements. The
-orchestrator then drains that board into PRs. The two never run as each other's
-subagents; refinement hands off by leaving the board in a dispatchable state.
+Stories arrive `New` + `agent-ready` with `Approved` linked Requirements. **Refinement
+does not drain or execute the backlog** — Stories remain in `New` as a standing
+backlog, waiting to be picked up. The orchestrator runs as a separate, cadence-driven
+step: it queries the board for `New` + `agent-ready` Stories and drains them into PRs.
+The two never run as each other's subagents; refinement hands off by leaving the board
+in a dispatchable state, and the orchestrator reads that state later.
