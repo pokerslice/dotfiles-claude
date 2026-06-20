@@ -1,0 +1,152 @@
+# Board Port Interface
+
+A platform-neutral contract for work-item operations. Agents call the port, never
+a vendor API directly; the port dispatches to the active platform's adapter.
+
+## Platform selection
+
+The environment variable `BOARD_PLATFORM` selects the adapter:
+
+```sh
+BOARD_PLATFORM=azuredevops  # default
+```
+
+Adapters live at `scripts/boards/<platform>.sh`. The dispatcher
+(`scripts/boards/port.sh`) sources the selected adapter and delegates all
+operations to it.
+
+**Supported platforms:**
+
+- `azuredevops` (default) — Azure DevOps REST API
+
+JIRA and GitHub adapters are deferred; this contract is designed to accommodate
+them when needed.
+
+---
+
+## Operation set
+
+Every adapter must expose the following shell functions. The dispatcher
+(`port.sh`) delegates to them by name.
+
+### create_item
+
+Create a new work item.
+
+```sh
+create_item <type> <title> [field=value ...]
+# type   — work item type (Story, Requirement, etc.)
+# title  — System.Title
+# fields — optional key=value pairs for additional fields
+
+# Returns: work item ID on stdout
+# Exit: 0 success, 1 skip (e.g., dry-run), 2 error
+```
+
+### update_item
+
+Update fields or state on an existing work item.
+
+```sh
+update_item <id> [field=value ...]
+# id     — work item ID
+# fields — key=value pairs (e.g., State=InDevelopment)
+
+# Exit: 0 success, 1 skip (404 not found), 2 error
+```
+
+### link_items
+
+Create a relationship between two work items.
+
+```sh
+link_items <from_id> <to_id> <link_type>
+# from_id   — source work item ID
+# to_id     — target work item ID
+# link_type — relationship type:
+#             - Parent      (from is parent of to)
+#             - Child       (from is child of to)
+#             - Related     (bidirectional)
+#             - Satisfies   (from satisfies to)
+
+# Exit: 0 success, 1 skip (404), 2 error
+```
+
+### query_ready
+
+Query for Stories ready to be claimed by an agent.
+
+```sh
+query_ready [filter ...]
+# filter — optional key=value filters (e.g., Component=dotfiles-claude)
+
+# Returns: newline-separated list of work item IDs on stdout
+#          Each ID represents a Story that is:
+#            - State = New
+#            - Tagged agent-ready
+#            - Linked to an Approved Requirement
+# Exit: 0 success (empty list is valid), 1 skip, 2 error
+```
+
+### claim_item
+
+Atomically claim a work item for processing. Prevents concurrent agents from
+picking the same item (REQ-337 concurrency hook).
+
+```sh
+claim_item <id> <owner>
+# id    — work item ID
+# owner — claiming agent identifier (e.g., hostname, agent-id)
+
+# Exit: 0 success (claimed), 1 already-claimed, 2 error
+```
+
+The adapter must implement atomic claim semantics. For Azure DevOps, this means
+a conditional PATCH that fails if the item is no longer in `New` state or is
+already assigned.
+
+---
+
+## Error handling and resilience
+
+Adapters implement the `classify_http_status` pattern proven in the Azure DevOps
+adapter:
+
+| Status | Outcome | Exit code |
+|--------|---------|-----------|
+| 200, 201, 204 | Success | 0 |
+| 404 | Skip (not found) | 1 |
+| 401, 403 | Auth failure | 2 |
+| 5xx | Server error | 2 |
+| Other | Unexpected | 2 |
+
+**404 = skip, not fail.** Missing work items are logged and skipped; the release
+does not fail because a single item was deleted.
+
+### Dry-run mode
+
+When credentials are absent (e.g., `AZURE_DEVOPS_EXT_PAT` unset for the AzDO
+adapter), operations log intended actions and return success. This keeps CI
+green without requiring secrets.
+
+---
+
+## Record verification
+
+The existing `record_verification` function (used by `scripts/record-verification.sh`)
+is a specialized update operation. It remains in the Azure DevOps adapter for
+now; the port interface may absorb it once the full adapter is complete
+(Story 330).
+
+---
+
+## Adapter implementation checklist
+
+To add a new platform adapter:
+
+1. Create `scripts/boards/<platform>.sh`
+2. Implement all five functions: `create_item`, `update_item`, `link_items`,
+   `query_ready`, `claim_item`
+3. Follow the exit-code contract (0/1/2)
+4. Support dry-run when credentials are absent
+5. Add tests in `tests/requirements/`
