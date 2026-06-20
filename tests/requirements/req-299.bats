@@ -140,3 +140,88 @@ EOF
   [ "$status" -eq 0 ]
   grep -qE 'DRY-RUN' <<<"$output"
 }
+
+@test "REQ-299: INTEGRATION - all 404s exit 0 (skip) not 1 (error)" {
+  # This is the bug that shipped in v0.4.0 and v0.4.1
+  # Stub curl to always return 404, verify the script exits 0
+  cd "$REPO_ROOT" || exit 1
+
+  local stubdir
+  stubdir="$(mktemp -d)"
+
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && : >"$out"
+printf '%s' "${STUB_HTTP_CODE:-404}"
+SH
+  chmod +x "$stubdir/curl"
+
+  # Create TAP file with a requirement
+  cat >"$stubdir/test.tap" <<'EOF'
+1..1
+ok 1 REQ-285: test scenario
+EOF
+
+  # Run with stubbed curl (all 404s)
+  PATH="$stubdir:$PATH" STUB_HTTP_CODE=404 AZURE_DEVOPS_EXT_PAT=dummy \
+    run bash scripts/record-verification.sh \
+      --version v0.0.0-test \
+      --platform azuredevops \
+      --method "Automated Test" \
+      --pipeline-url x \
+      --pipeline-id 1 \
+      --test-results "$stubdir/test.tap"
+
+  # MUST exit 0 (all skips, no errors)
+  [ "$status" -eq 0 ]
+
+  # Should show skip summary
+  grep -qE 'skipped' <<<"$output"
+
+  # Cleanup
+  rm -rf "$stubdir"
+}
+
+@test "REQ-299: INTEGRATION - 401 errors exit non-zero" {
+  # Verify genuine errors still fail the script
+  cd "$REPO_ROOT" || exit 1
+
+  local stubdir
+  stubdir="$(mktemp -d)"
+
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && : >"$out"
+printf '%s' "${STUB_HTTP_CODE:-401}"
+SH
+  chmod +x "$stubdir/curl"
+
+  # Create TAP file with a requirement
+  cat >"$stubdir/test.tap" <<'EOF'
+1..1
+ok 1 REQ-285: test scenario
+EOF
+
+  # Run with stubbed curl (all 401s)
+  PATH="$stubdir:$PATH" STUB_HTTP_CODE=401 AZURE_DEVOPS_EXT_PAT=dummy \
+    run bash scripts/record-verification.sh \
+      --version v0.0.0-test \
+      --platform azuredevops \
+      --method "Automated Test" \
+      --pipeline-url x \
+      --pipeline-id 1 \
+      --test-results "$stubdir/test.tap"
+
+  # MUST exit non-zero (genuine error)
+  [ "$status" -ne 0 ]
+
+  # Should show error summary
+  grep -qE 'error' <<<"$output"
+
+  # Cleanup
+  rm -rf "$stubdir"
+}
