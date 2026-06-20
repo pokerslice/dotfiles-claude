@@ -34,6 +34,26 @@ Authoritative schema: [`docs/work-item-schema.md`](../../docs/work-item-schema.m
 Read it before authoring — it defines the WITs, the parseable Description sections,
 the states, the fields, and the links. Do not invent field or state names.
 
+## Board access via the port
+
+All board operations — create, update, link, query — go through the platform-neutral
+port interface (`scripts/boards/port.sh`). Source the port and call its functions
+rather than invoking `az boards` or the azure-devops MCP directly:
+
+```sh
+source scripts/boards/port.sh
+create_item Story "My story title" State=New
+update_item 123 State=InDevelopment
+link_items 456 789 Parent
+query_ready Component=dotfiles-claude
+claim_item 123 orchestrator-1
+```
+
+The port dispatches to the active platform adapter (`BOARD_PLATFORM`; defaults to
+`azuredevops`). This isolates vendor details so JIRA or GitHub adapters can be swapped
+in later without touching the agent. The `az` CLI and azure-devops MCP remain as a
+fallback only if the port lacks a needed operation.
+
 ## Inputs (the plan)
 
 A "plan" is any of, in priority order:
