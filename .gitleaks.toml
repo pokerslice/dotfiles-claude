@@ -1,0 +1,12 @@
+# gitleaks config for dotfiles-claude.
+# Extends the built-in rules and allowlists the intentional placeholder files so
+# the secret scan stays green while still catching any real secret that slips in.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documented example/placeholder files — never contain real secrets"
+paths = [
+  '''secrets\.env\.example''',
+  '''settings\.example\.json''',
+]

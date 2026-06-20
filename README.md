@@ -70,3 +70,38 @@ The orchestrator reads in this order:
 See `.gitignore` — specifically:
 - `settings.json` (contains your PAT)
 - Claude runtime dirs (`cache/`, `sessions/`, `transcripts/`, etc.)
+
+## Quality gate & releases
+
+CI runs on every PR (`.github/workflows/ci.yml`) and gates merges on four checks:
+
+| Check | What it guards |
+|-------|----------------|
+| ShellCheck | `setup.sh`, `shell-sync.sh`, `scripts/*.sh` are correct, portable bash |
+| Config & agent lint (`scripts/validate-config.sh`) | example JSON parses; every agent has `name` + `description` frontmatter |
+| BATS (`tests/requirements/`) | the requirement-tagged behaviour tests pass |
+| gitleaks | no secret ever lands in the shared repo (example files allowlisted in `.gitleaks.toml`) |
+
+### Releases (automatic, on merge to `main`)
+
+`.github/workflows/release.yml` re-runs the quality gate, then cuts a release whose
+version is derived from the **conventional commits** since the last tag
+(`scripts/next-version.sh`):
+
+- `feat:` → minor · `fix:`/`perf:` → patch · `type!:` or `BREAKING CHANGE` → major
+- docs/chore/refactor-only merges → **no release**
+- the first ever release is pinned to `v0.1.0`
+
+The result is a git tag plus a GitHub Release with auto-generated notes. Nothing is
+published until a PR is merged to `main`, so merging is the release approval.
+
+### Installing a released version
+
+```bash
+git clone --branch vX.Y.Z --depth 1 \
+  git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
+cd ~/git/dotfiles-claude && bash setup.sh
+```
+
+> Azure DevOps (`azure-pipelines.yml`) is retained only for the requirement-delivery
+> verification write-back; GitHub Actions owns quality and releases.
