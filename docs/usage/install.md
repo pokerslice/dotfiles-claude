@@ -1,0 +1,149 @@
+# Install and Setup
+
+How to install dotfiles-claude and make it your global agent/skill set.
+
+## What this repo does
+
+dotfiles-claude is a set of Claude Code agents, orchestration logic, and board integration scripts that turn Claude into a backlog-draining system. When installed, it:
+
+- Provides global agents (orchestrator, refinement, feature-builder, test-writer, etc.) that operate across all your projects.
+- Integrates with Azure DevOps (or other boards via adapters) to read, claim, and update work items.
+- Verifies delivered Requirements by harvesting `@verifies REQ-NNN` annotations from passing tests and stamping evidence on Requirement Deliveries.
+
+## Install model: clone the repo as ~/.claude per person
+
+Each person clones the repo and symlinks it to `~/.claude`, making the repo's agents and skills the global set for that machine.
+
+This is a **per-person install**, not a per-project install. Once installed, the agents are available in every Claude Code session on that machine.
+
+### 1. Clone the repo
+
+```sh
+git clone git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
+cd ~/git/dotfiles-claude
+```
+
+Replace `YOUR-USERNAME` with your GitHub username (or the org that hosts your fork).
+
+### 2. Run setup.sh
+
+```sh
+bash setup.sh
+```
+
+This script:
+
+1. **Backs up any existing `~/.claude`** to `~/.claude.backup.<timestamp>` (so you can restore your prior local skills/agents if needed).
+2. **Symlinks `~/.claude` → the cloned repo**, making the repo's agents and skills the global set.
+3. **Creates `settings.json` from `settings.example.json`** (if it doesn't already exist).
+4. **Creates `secrets.env` from `secrets.env.example`** (if it doesn't already exist) and sets it to `chmod 600`.
+
+After running `setup.sh`, your `~/.claude` points to the repo. Any changes you make to agent files or scripts in the repo are immediately live.
+
+### 3. Fill in secrets (PAT)
+
+Edit `~/.claude/secrets.env` and set your Azure DevOps Personal Access Token (PAT):
+
+```sh
+# secrets.env
+export AZURE_DEVOPS_EXT_PAT=your-pat-here
+export AZURE_DEVOPS_AUTH_METHOD=pat
+```
+
+**Why `AZURE_DEVOPS_AUTH_METHOD=pat`?** The Azure DevOps MCP server requires this environment variable to be set alongside the PAT, or it silently ignores the token and fails auth. This is a known gotcha documented in `~/.claude/memory/azdo-mcp-auth-pat.md`.
+
+**Never commit `secrets.env` or `settings.json`.** These files are gitignored. Your PAT stays local.
+
+### 4. Create a per-project board.env
+
+Each project that uses the board integration needs a `board.env` file at its repository root. Copy the template:
+
+```sh
+# In your project directory (not in dotfiles-claude)
+cp ~/.claude/templates/board.env.example ./board.env
+```
+
+Edit `board.env` and fill in your board coordinates:
+
+```sh
+# board.env
+BOARD_PLATFORM=azuredevops
+AZDO_ORG=your-org
+AZDO_PROJECT=YourProject
+AZDO_COMPONENT=your-component
+AZDO_COMPONENT_ID=123
+```
+
+- `AZDO_ORG` — your Azure DevOps organization name (from `dev.azure.com/<org>`).
+- `AZDO_PROJECT` — the project name.
+- `AZDO_COMPONENT` — the component name (the work item representing this project on the board).
+- `AZDO_COMPONENT_ID` — the work item ID of the component.
+
+**`board.env` is NOT a secret.** It contains only project identifiers, not credentials. Commit it to the project repo so everyone on the team shares the same board coordinates.
+
+## Updating via git pull
+
+To pick up new agents, scripts, or docs from the upstream repo:
+
+```sh
+cd ~/git/dotfiles-claude
+git pull
+```
+
+Because `~/.claude` is a symlink to the repo, the update is immediately live. No need to re-run `setup.sh`.
+
+## Restoring prior local skills/agents
+
+If you had local agents or skills in `~/.claude` before running `setup.sh`, they were backed up to `~/.claude.backup.<timestamp>`. To restore them:
+
+1. Unlink the symlink:
+   ```sh
+   rm ~/.claude
+   ```
+
+2. Restore the backup:
+   ```sh
+   mv ~/.claude.backup.<timestamp> ~/.claude
+   ```
+
+You can also cherry-pick specific agents or skills from the backup into the repo if you want to merge them.
+
+## Per-project setup (optional)
+
+If a project has its own `.claude/CLAUDE.md` file (project-specific instructions), Claude Code will read both:
+
+1. `~/.claude/CLAUDE.md` (global instructions from this repo)
+2. `<project>/.claude/CLAUDE.md` (project-specific instructions)
+
+The project-level file can override or extend the global one. See `~/.claude/templates/project-claude.md` for a starter template.
+
+## What happens in a Claude Code session
+
+When you start a Claude Code session:
+
+1. Claude loads `~/.claude/CLAUDE.md` (the global instructions).
+2. If the project has `.claude/CLAUDE.md`, Claude loads that too.
+3. If you invoke an agent (e.g., "work the backlog"), Claude reads the agent's playbook from `~/.claude/agents/orchestration/orchestrator.md`.
+4. The agent sources board configuration from the project's `board.env` (via `scripts/boards/load-config.sh`).
+5. The agent uses the board port (`scripts/boards/port.sh`) to interact with Azure DevOps (or other platforms).
+
+Everything operates on the **current project's board coordinates**, not a hardcoded default. The agents are global, but the board they target is per-project.
+
+## Multi-person setup
+
+When multiple people work the same board, each person:
+
+1. Clones the repo and runs `setup.sh` on their own machine.
+2. Sets their own PAT in `~/.claude/secrets.env`.
+3. Uses the same `board.env` (committed to the project repo) so everyone targets the same board.
+
+Each person's PAT is their own; the board coordinates are shared.
+
+See [parallel-multi.md](parallel-multi.md) for the atomic claim protocol and assignment-aware selection that makes this safe.
+
+## Related
+
+- [Parallel workflow (single person)](parallel-single.md) — the basics when you're the only runner
+- [Parallel workflow (multiple people)](parallel-multi.md) — atomic claim and assignment-aware selection for teams
+- [Board flow](board-flow.md) — the full plan → refinement → orchestrator → release loop
+- [Project integration](project-integration.md) — layer verification onto existing ACA requirement-test pipelines

@@ -3,6 +3,8 @@
 Personal Claude Code configuration — agents, orchestration, and global standards.
 Lives at `~/.claude` via symlink.
 
+See **[Team adoption and usage docs](docs/usage/README.md)** for install, workflows, and project integration guides.
+
 ## Structure
 
 ```
