@@ -15,7 +15,14 @@ set -euo pipefail
 # Locate repo root relative to this script
 BOARD_PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Platform selection (default: azuredevops)
+# Load per-project board configuration (fail closed if missing)
+# shellcheck source=/dev/null
+if ! source "${BOARD_PORT_DIR}/load-config.sh"; then
+  # load-config.sh already printed error, just propagate failure
+  exit 1
+fi
+
+# Platform selection (from config, default: azuredevops)
 BOARD_PLATFORM="${BOARD_PLATFORM:-azuredevops}"
 
 # Source the selected adapter
