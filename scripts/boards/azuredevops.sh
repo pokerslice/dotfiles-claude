@@ -80,7 +80,7 @@ http_patch() {
 
   local response_file
   response_file="$(mktemp)"
-  trap 'rm -f "$response_file"' RETURN
+  trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status
   http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
@@ -148,7 +148,7 @@ record_verification() {
   local relations_url="${azdo_base_url}/wit/workitems/${req_work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local relations_file
   relations_file="$(mktemp)"
-  trap 'rm -f "$relations_file"' RETURN
+  trap 'rm -f "${relations_file:-}"' RETURN
 
   local rc=0
   http_get "$relations_url" "$relations_file" "requirement $req_id lookup" || rc=$?
@@ -252,7 +252,7 @@ record_verification() {
   local rd_relations_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local rd_relations_file
   rd_relations_file="$(mktemp)"
-  trap 'rm -f "$rd_relations_file"' RETURN
+  trap 'rm -f "${rd_relations_file:-}"' RETURN
 
   rc=0
   http_get "$rd_relations_url" "$rd_relations_file" "RD $rd_id relations lookup" || rc=$?
