@@ -1,0 +1,36 @@
+name: detect-candidates
+
+# Scheduled board scan to identify triage candidates.
+# This workflow is READ-ONLY: it queries the board and reports findings
+# but NEVER mutates any work items.
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    # Allow manual trigger for testing
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan board for candidates
+        env:
+          AZURE_DEVOPS_EXT_PAT: ${{ secrets.AZURE_DEVOPS_PAT }}
+          BOARD_PLATFORM: azuredevops
+        run: |
+          # Run the detector and capture output for summary
+          bash scripts/detect-candidates.sh | tee /tmp/report.txt
+
+          # Publish to GitHub step summary
+          {
+            echo '```'
+            cat /tmp/report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

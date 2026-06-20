@@ -738,3 +738,116 @@ _adapter_claim_item() {
       ;;
   esac
 }
+
+# -----------------------------------------------------------------------------
+# Read-only query functions (REQ-352, REQ-353)
+# -----------------------------------------------------------------------------
+
+# _adapter_query — execute a WIQL query (read-only)
+# Usage: _adapter_query <wiql>
+# Returns: JSON response on stdout (caller parses)
+# Exit: 0 success, 1 skip, 2 error
+_adapter_query() {
+  _check_config || return 2
+
+  local wiql="$1"
+
+  # DRY-RUN: if PAT is not set, log intended query and return empty result
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would query: ${wiql:0:80}..." >&2
+    echo '{"workItems": []}'
+    return 0
+  fi
+
+  # LIVE mode: execute WIQL query
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+
+  local query_payload
+  query_payload="$(jq -n --arg q "$wiql" '{query: $q}')"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "${response_file:-}"' RETURN
+
+  local http_status
+  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+    -X POST \
+    -u :"${AZURE_DEVOPS_EXT_PAT}" \
+    -H "Content-Type: application/json" \
+    -d "$query_payload" \
+    "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+
+  local rc=0
+  classify_http_status "$http_status" "WIQL query" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+
+  cat "$response_file"
+}
+
+# _adapter_get_item — get a single work item with fields (read-only)
+# Usage: _adapter_get_item <id>
+# Returns: JSON response on stdout
+# Exit: 0 success, 1 skip (404), 2 error
+_adapter_get_item() {
+  _check_config || return 2
+
+  local work_item_id="$1"
+
+  # DRY-RUN: if PAT is not set, return stub
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would get work item $work_item_id" >&2
+    echo '{"id": '"$work_item_id"', "fields": {}}'
+    return 0
+  fi
+
+  # LIVE mode: fetch work item
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local get_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "${response_file:-}"' RETURN
+
+  local rc=0
+  http_get "$get_url" "$response_file" "get work item $work_item_id" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+
+  cat "$response_file"
+}
+
+# _adapter_get_relations — get relations for a work item (read-only)
+# Usage: _adapter_get_relations <id>
+# Returns: JSON array of relations on stdout
+# Exit: 0 success, 1 skip (404), 2 error
+_adapter_get_relations() {
+  _check_config || return 2
+
+  local work_item_id="$1"
+
+  # DRY-RUN: if PAT is not set, return empty relations
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would get relations for work item $work_item_id" >&2
+    echo '[]'
+    return 0
+  fi
+
+  # LIVE mode: fetch work item with relations
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local get_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "${response_file:-}"' RETURN
+
+  local rc=0
+  http_get "$get_url" "$response_file" "get relations for $work_item_id" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+
+  jq -r '.relations // []' "$response_file"
+}

@@ -108,3 +108,43 @@ query_stale_claims() {
   fi
   _adapter_query_stale_claims "$@"
 }
+
+# -----------------------------------------------------------------------------
+# Read-only query functions (REQ-352, REQ-353)
+# -----------------------------------------------------------------------------
+
+# query — execute a WIQL query (read-only)
+# Usage: query <wiql>
+# Returns: JSON response on stdout (caller parses)
+# Exit: 0 success, 1 skip, 2 error
+query() {
+  if ! declare -F _adapter_query >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_query" >&2
+    return 2
+  fi
+  _adapter_query "$@"
+}
+
+# get_item — get a single work item with fields (read-only)
+# Usage: get_item <id>
+# Returns: JSON response on stdout
+# Exit: 0 success, 1 skip (404), 2 error
+get_item() {
+  if ! declare -F _adapter_get_item >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_get_item" >&2
+    return 2
+  fi
+  _adapter_get_item "$@"
+}
+
+# get_relations — get relations for a work item (read-only)
+# Usage: get_relations <id>
+# Returns: JSON array of relations on stdout
+# Exit: 0 success, 1 skip (404), 2 error
+get_relations() {
+  if ! declare -F _adapter_get_relations >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_get_relations" >&2
+    return 2
+  fi
+  _adapter_get_relations "$@"
+}
