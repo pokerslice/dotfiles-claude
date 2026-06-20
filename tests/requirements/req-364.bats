@@ -3,6 +3,14 @@
 # REQ-364 — "Board access fails closed when configuration is missing"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
+# Neutralize ambient board env so "missing config" scenarios are genuinely missing.
+# The release write-back harvests results by running bats with BOARD_PLATFORM and
+# AZURE_DEVOPS_EXT_PAT exported; without this, env-precedence would fill the very
+# vars these tests expect to be absent (false failures only in that context).
+setup() {
+  unset BOARD_PLATFORM AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID BOARD_CONFIG AZURE_DEVOPS_EXT_PAT
+}
+
 @test "REQ-364: load-config.sh errors when board.env does not exist" {
   cd "$REPO_ROOT" || exit 1
 
