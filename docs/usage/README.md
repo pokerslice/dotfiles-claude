@@ -1,0 +1,95 @@
+# Usage Guide: Team Adoption and Workflows
+
+This guide shows how to adopt and use dotfiles-claude as a team, from install through daily backlog work.
+
+## Quickstart path
+
+1. **[Install](install.md)** — clone the repo, run `setup.sh`, fill secrets (PAT), create a per-project `board.env`.
+2. **[Board flow](board-flow.md)** — understand the plan → refinement → orchestrator → release loop, and how the board is the source of truth.
+3. **[Single-person parallel workflow](parallel-single.md)** — work multiple Stories in parallel when you're the only person draining the board.
+4. **[Multi-person parallel workflow](parallel-multi.md)** — atomic claim and assignment-aware selection for teams, stale-claim reclamation.
+5. **[Project integration](project-integration.md)** — layer verification onto existing ACA requirement-test pipelines (Java/JUnit, .NET/xUnit, React/Jest).
+6. **[Feedback](feedback.md)** — gather feedback efficiently via board work items (dogfood the pipeline).
+
+## Topics
+
+### [Install and Setup](install.md)
+
+How to install dotfiles-claude and make it your global agent/skill set. Covers:
+
+- Clone the repo as `~/.claude` per person.
+- Run `setup.sh` (backs up existing `~/.claude`, symlinks the repo).
+- Fill secrets (PAT) in `secrets.env`.
+- Create a per-project `board.env` from the template.
+- Update via `git pull`.
+- Restore prior local skills/agents from backup.
+
+### [Board Flow: How the Board is the Source of Truth](board-flow.md)
+
+The board is not just a tracking tool — it is the backlog. Work items flow through the plan → refinement → orchestrator → release loop. Covers:
+
+- The work-item model: Requirement → Epic → Feature → Story → RD.
+- Right-sizing: hierarchy depth matches scope.
+- The loop: plan → refinement → orchestrator → release.
+- How human or agent board edits are picked up (detector, bidirectional refinement, orchestrator drain, release write-back).
+
+### [Single-Person Parallel Workflow](parallel-single.md)
+
+How to work multiple Stories in parallel when you're the only person draining the board. Covers:
+
+- The board is your backlog.
+- Two-step process: refine, then drain.
+- Priority-driven cross-plan selection.
+- Claim-before-work even solo.
+- State lifecycle: New → InDevelopment → Deployed → Released.
+- Parent roll-up at end-of-drain.
+
+### [Multi-Person / Multi-Runner Parallel Workflow](parallel-multi.md)
+
+How to work the same board when multiple people or runners are draining it in parallel. Covers:
+
+- The board is shared, claims are atomic.
+- Runner-id convention.
+- Assignment-aware selection (skip Stories assigned to others).
+- Stale-claim reclamation (default 60 min).
+- Per-person credentials and shared `board.env`.
+- Recurring drains and CI runners.
+
+### [Project Integration: Layer Verification onto Existing Pipelines](project-integration.md)
+
+How to integrate Java, .NET, or React projects with the board verification loop, without changing your existing build/deploy pipeline. Covers:
+
+- Add a `board.env` to the project root.
+- Write requirement tests carrying `# @verifies REQ-<id>` annotations.
+- Add a `record-verification` step to your release pipeline.
+- Stack-specific notes: Java (JUnit), .NET (xUnit), React (Jest).
+- Board-agnostic port (`BOARD_PLATFORM` selects adapter).
+
+### [Feedback via Board Work Items](feedback.md)
+
+The efficient feedback loop is the board. File bugs and feature requests as work items, and they flow through the same refinement → orchestrator → release pipeline. Covers:
+
+- Why file feedback on the board?
+- What to file as a work item (Requirement vs Story).
+- How to file via the CLI (`az boards work-item create`).
+- How to file via the board UI.
+- What happens next (detector → refinement → orchestrator → release).
+
+## Additional resources
+
+- [Work-item schema](../work-item-schema.md) — authoritative WIT/field/state definitions.
+- [Agent conventions](../agent-conventions.md) — shared contract for specialist agents.
+- [Board port interface](../board-port.md) — platform-neutral board operations.
+- [Top-level README](../../README.md) — repo structure, setup, quality gate, releases.
+
+## Team adoption checklist
+
+- [ ] Each person clones the repo and runs `setup.sh`.
+- [ ] Each person sets their PAT in `~/.claude/secrets.env` (with `AZURE_DEVOPS_AUTH_METHOD=pat`).
+- [ ] The team creates a shared `board.env` at the project root and commits it.
+- [ ] The team defines the work-item model (Requirement → Epic → Feature → Story → RD) for their projects.
+- [ ] The team configures the release pipeline to run `scripts/record-verification.sh` on every release.
+- [ ] The team starts filing feedback as board work items (dogfood the pipeline).
+- [ ] The team schedules the orchestrator to regularly check the board (`/loop` or cron).
+
+When all checklist items are done, the team is draining the board autonomously.
