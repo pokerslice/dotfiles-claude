@@ -36,6 +36,13 @@ the changed files, the verify command and its result, test evidence (including t
   never claim green without running it. Read the **full** result, not just the
   tail: a green tail can hide an earlier failure. (Observed: a tailed
   `bats` run hid a failing test and a broken gate was nearly shipped.)
+- **A fully green suite is the bar — never report done with a red suite.** Any
+  `not ok` in `bats tests/requirements/` is **blocking**. There is no such thing
+  as a "pre-existing / unrelated / not blocking" failure: the agent must fix it
+  or **stop and escalate** — never wave it through and report `done`. A partial
+  pass ("154/157, complete") is **not** complete. (Observed: a specialist
+  reported done with 3 red tests labelled "pre-existing"; they were real
+  regressions it had introduced when a script began requiring config.)
 - **Tests required** for non-trivial changes. A test that proves a requirement is
   annotated `# @verifies REQ-<id>` and named `@test "REQ-<id>: ..."`; it lives
   with the story's code, not in a path named after the requirement.
@@ -56,6 +63,20 @@ the changed files, the verify command and its result, test evidence (including t
   (Observed: ~3 red release write-backs in a row — a global `RETURN` trap
   plus `set -u` crashed on an out-of-scope local, only on the success path
   on bash 5; the local 3.2 run stayed green.)
+- **Tests must be hermetic against the release write-back's environment.** The
+  release write-back harvests results with `BOARD_PLATFORM` and
+  `AZURE_DEVOPS_EXT_PAT` **exported**. Two consequences: (1) any requirement test
+  asserting "missing config / missing credential" behaviour must **neutralize
+  ambient env in `setup()`** (`unset BOARD_PLATFORM AZURE_DEVOPS_EXT_PAT` etc.) —
+  otherwise env-precedence backfills the var the test meant to omit and the
+  fail-closed assertion silently inverts. (2) Verification must run the suite
+  **under the write-back's environment** (those vars set), not only a clean/local
+  shell — a green PR gate run in a clean env can still produce a **false Fail**
+  stamped on the board. (Observed: REQ-364's "fail closed when config missing"
+  passed locally and at the gate but the write-back marked its Requirement
+  Delivery **Failing**, because ambient `BOARD_PLATFORM` leaked into the
+  missing-var board.env; fixed by a `setup()` that unsets ambient board/credential
+  env.)
 - **Scope discipline.** Touch only the Story's Target files; surface anything else.
 - **Lifecycle.** Pick up a Story from `New` (its linked Requirement must be
   `Approved`); move it to `InDevelopment` while working and `Deployed` when it is
