@@ -83,7 +83,7 @@ Two execution shapes:
 
 ## Dispatch Loop
 
-For each work item:
+For each work item (at end-of-drain: roll up parent states and invoke retrospective):
 
 1. **Classify** the item:
    - `feature` → needs feature-builder + test-writer
@@ -119,7 +119,30 @@ For each work item:
 
 6. **Loop** to next Story
 
-7. **End-of-drain retrospective**
+7. **Parent state roll-up**
+   - When the dispatch loop ends (ready set is empty, blocked, or context >60%),
+     for each Story whose state was updated this drain, recompute its parent
+     Feature's state by evaluating all the Feature's child Stories, then recompute
+     the Feature's parent Epic from all its child Features
+   - Roll-up is bottom-up (Story → Feature → Epic) and uses the mapping below
+   - Perform the state transitions via `update_work_item` — Epics and Features
+     are never dispatched, only rolled up from their children
+   - Cross-reference [Update status](#update-status) (step 5) for Story state
+     transitions
+
+   **Parent state mapping:**
+
+   | Condition over a parent's children                           | Parent state |
+   |--------------------------------------------------------------|--------------|
+   | All children Released (Story) / Closed (Feature)             | Closed       |
+   | All children Deployed+ but not all Released                  | Resolved     |
+   | At least one child past New (not all Deployed)               | Active       |
+   | All children New                                             | New          |
+
+   Story states: New → InDevelopment → Deployed → Released. Parent
+   (Epic/Feature) states: New → Active → Resolved → Closed.
+
+8. **End-of-drain retrospective**
    - When the dispatch loop ends (ready set is empty, blocked, or context >60%) AND
      at least one Story was completed this drain, invoke the **retrospective**
      agent to analyze the session and propose agent/skill improvements
