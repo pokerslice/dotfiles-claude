@@ -150,18 +150,23 @@ record_verification() {
   relations_file="$(mktemp)"
   trap 'rm -f "$relations_file"' RETURN
 
-  if ! http_get "$relations_url" "$relations_file" "requirement $req_id lookup"; then
-    local get_status=$?
-    if [ "$get_status" -eq 1 ]; then
-      # Skip - requirement not found on board
+  local rc=0
+  http_get "$relations_url" "$relations_file" "requirement $req_id lookup" || rc=$?
+  case "$rc" in
+    0)
+      # Success, continue
+      ;;
+    1)
+      # 404 - skip, non-fatal
       SKIP_COUNT=$((SKIP_COUNT + 1))
       return 0
-    else
-      # Error - auth/connectivity issue
+      ;;
+    *)
+      # Error - record but do not abort
       ERROR_COUNT=$((ERROR_COUNT + 1))
-      return 1
-    fi
-  fi
+      return 0
+      ;;
+  esac
 
   local relations_response
   relations_response="$(cat "$relations_file")"
@@ -224,18 +229,23 @@ record_verification() {
 
   # PATCH the RD work item
   local update_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}"
-  if ! http_patch "$update_url" "$patch_doc" "RD $rd_id update"; then
-    local patch_status=$?
-    if [ "$patch_status" -eq 1 ]; then
-      # Skip - RD disappeared between lookup and update
+  rc=0
+  http_patch "$update_url" "$patch_doc" "RD $rd_id update" || rc=$?
+  case "$rc" in
+    0)
+      # Success, continue
+      ;;
+    1)
+      # 404 - RD disappeared between lookup and update, skip non-fatal
       SKIP_COUNT=$((SKIP_COUNT + 1))
       return 0
-    else
-      # Error
+      ;;
+    *)
+      # Error - record but do not abort
       ERROR_COUNT=$((ERROR_COUNT + 1))
-      return 1
-    fi
-  fi
+      return 0
+      ;;
+  esac
 
   # Ensure the RD → Component Related link exists
   # Check existing relations
@@ -244,7 +254,9 @@ record_verification() {
   rd_relations_file="$(mktemp)"
   trap 'rm -f "$rd_relations_file"' RETURN
 
-  if ! http_get "$rd_relations_url" "$rd_relations_file" "RD $rd_id relations lookup"; then
+  rc=0
+  http_get "$rd_relations_url" "$rd_relations_file" "RD $rd_id relations lookup" || rc=$?
+  if [ "$rc" -ne 0 ]; then
     # Already updated the RD fields, just log warning about link
     echo "  WARN: Could not verify component link for RD $rd_id" >&2
     return 0
