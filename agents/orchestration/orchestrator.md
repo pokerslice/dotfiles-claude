@@ -119,6 +119,17 @@ For each work item:
 
 6. **Loop** to next Story
 
+7. **End-of-drain retrospective**
+   - When the dispatch loop ends (ready set is empty, blocked, or context >60%) AND
+     at least one Story was completed this drain, invoke the **retrospective**
+     agent to analyze the session and propose agent/skill improvements
+   - If zero Stories were completed, skip the retrospective — there is no
+     implementation evidence to analyze
+   - Pass the drain context: session transcript, git/PR diffs, PROGRESS.md, and
+     completed work items
+   - The retrospective is a leaf agent; the orchestrator invokes it the same way
+     it dispatches specialists
+
 ## PROGRESS.md Format
 
 ```markdown
@@ -195,6 +206,7 @@ this table.
 | docs | docs-writer |
 | infra/ci | devops-engineer |
 | security | security-reviewer |
+| end-of-drain review | retrospective |
 
 ## Story → Agent Handoff
 
