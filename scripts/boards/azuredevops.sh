@@ -2,7 +2,10 @@
 # azuredevops.sh — Azure DevOps board platform adapter for verification recording.
 #
 # Implements the record_verification interface for updating Requirement Delivery
-# work items in Azure DevOps (org: kjell0687, project: KjellDev).
+# work items in Azure DevOps.
+#
+# Configuration: sources board.env via load-config.sh for org/project/component.
+# No hardcoded defaults — fails closed when config is missing (checked on first use).
 #
 # DRY-RUN mode: when AZURE_DEVOPS_EXT_PAT is unset/empty, logs intended updates
 # without making API calls. Keeps CI green without requiring secrets.
@@ -15,12 +18,18 @@ set -euo pipefail
 SKIP_COUNT=0
 ERROR_COUNT=0
 
-# Azure DevOps configuration
-AZDO_ORG="${AZDO_ORG:-kjell0687}"
-AZDO_PROJECT="${AZDO_PROJECT:-KjellDev}"
-AZDO_COMPONENT="${AZDO_COMPONENT:-dotfiles-claude}"
-AZDO_COMPONENT_ID="${AZDO_COMPONENT_ID:-252}"  # Component work item ID for dotfiles-claude
+# Azure DevOps API version
 AZDO_API_VERSION="7.1"
+
+# _check_config — verify required config is loaded (called by functions that need it)
+_check_config() {
+  if [ -z "${AZDO_ORG:-}" ] || [ -z "${AZDO_PROJECT:-}" ] || [ -z "${AZDO_COMPONENT:-}" ] || [ -z "${AZDO_COMPONENT_ID:-}" ]; then
+    echo "ERROR: Azure DevOps configuration not loaded." >&2
+    echo "Board adapters require configuration from board.env (loaded via load-config.sh)." >&2
+    echo "Expected variables: AZDO_ORG, AZDO_PROJECT, AZDO_COMPONENT, AZDO_COMPONENT_ID" >&2
+    return 2
+  fi
+}
 
 # classify_http_status — determine outcome for an HTTP status code
 # Returns: 0 (success), 1 (skip/not-found), 2 (error)
@@ -96,6 +105,8 @@ http_patch() {
 # record_verification — update a requirement's RD with verification results
 # Arguments: req_id result version method date pipeline_url pipeline_id
 record_verification() {
+  _check_config || return 2
+
   local req_id="$1"
   local result="$2"          # Pass or Fail
   local version="$3"         # e.g., v1.2.3
@@ -317,6 +328,8 @@ get_exit_status() {
 # Returns: work item ID on stdout
 # Exit: 0 success, 1 skip (dry-run), 2 error
 _adapter_create_item() {
+  _check_config || return 2
+
   local wit="$1"
   local title="$2"
   shift 2
@@ -428,6 +441,8 @@ _adapter_create_item() {
 # Usage: _adapter_update_item <id> [--state <s>] [--field k=v ...]
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_update_item() {
+  _check_config || return 2
+
   local work_item_id="$1"
   shift
 
@@ -493,6 +508,8 @@ _adapter_update_item() {
 # Link types: parent, related
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_link_items() {
+  _check_config || return 2
+
   local from_id="$1"
   local to_id="$2"
   local link_type="$3"
@@ -540,6 +557,8 @@ _adapter_link_items() {
 # Returns: newline-separated work item IDs on stdout
 # Exit: 0 success (empty list is valid), 1 skip, 2 error
 _adapter_query_ready() {
+  _check_config || return 2
+
   # DRY-RUN: if PAT is not set, log intended query and return
   if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
     echo "  [DRY-RUN] Would query for ready Stories (WorkItemType='Agent Enabled User Story', State=New, tag:agent-ready)"
@@ -581,6 +600,8 @@ _adapter_query_ready() {
 # Usage: _adapter_claim_item <id> <owner>
 # Exit: 0 success (claimed), 1 already-claimed, 2 error
 _adapter_claim_item() {
+  _check_config || return 2
+
   local work_item_id="$1"
   local owner="$2"
 

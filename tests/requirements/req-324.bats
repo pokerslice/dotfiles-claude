@@ -4,6 +4,13 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
+  # Set up minimal config for the adapter (from repo's board.env)
+  export AZDO_ORG=kjell0687
+  export AZDO_PROJECT=KjellDev
+  export AZDO_COMPONENT=dotfiles-claude
+  export AZDO_COMPONENT_ID=252
+  export BOARD_PLATFORM=azuredevops
+
   # Source the adapter to test its functions
   # shellcheck source=/dev/null
   source "${REPO_ROOT}/scripts/boards/azuredevops.sh"

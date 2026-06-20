@@ -15,6 +15,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 
+# Load per-project board configuration (fail closed if missing)
+# shellcheck source=/dev/null
+if ! source "${REPO_ROOT}/scripts/boards/load-config.sh"; then
+  # load-config.sh already printed error, just propagate failure
+  exit 1
+fi
+
 # Defaults
 VERSION="${VERIFICATION_VERSION:-}"
 TEST_RESULTS="${TEST_RESULTS_FILE:-}"

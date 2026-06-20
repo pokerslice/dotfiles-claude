@@ -56,6 +56,10 @@ This pulls config on claude start and pushes any changes on exit.
 mkdir -p your-repo/.claude
 cp ~/.claude/templates/project-claude.md your-repo/.claude/CLAUDE.md
 # Edit the file — fill in stack, work item source, test command
+
+# If this project uses the board integration (write-back to Azure DevOps):
+cp ~/.claude/templates/board.env.example your-repo/board.env
+# Edit board.env — fill in your org, project, component, and component ID
 ```
 
 ## Work item sources
