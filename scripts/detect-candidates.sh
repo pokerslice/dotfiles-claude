@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# detect-candidates.sh — Read-only board scanner for triage candidates.
+#
+# Scans the board and reports three categories:
+#   REFINE: work items needing refinement (childless Epics/Features,
+#           Approved Requirements with no delivering Story,
+#           Stories that are New but not agent-ready)
+#   IMPLEMENT: Stories ready for implementation (New + agent-ready + linked to Approved Requirement)
+#   COVERAGE-GAP: Requirements with no delivering Story or no passing RD
+#
+# This script is READ-ONLY. It performs NO create/update/link/claim operations
+# and issues NO POST/PATCH requests to mutate the board.
+#
+# Exit: 0 on clean scan (or dry-run), non-zero on errors
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Source board port (loads config and adapter)
+# shellcheck source=/dev/null
+if ! source "${SCRIPT_DIR}/boards/port.sh" 2>/dev/null; then
+  # Config loading failed - check if it's a credential issue
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "detect-candidates: no credential, skipping" >&2
+    exit 0
+  fi
+  echo "detect-candidates: board config load failed" >&2
+  exit 1
+fi
+
+# Check for PAT - if missing, log and exit cleanly
+if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  echo "detect-candidates: no credential, skipping" >&2
+  exit 0
+fi
+
+# -----------------------------------------------------------------------------
+# Report accumulators
+# -----------------------------------------------------------------------------
+declare -a REFINE_ITEMS=()
+declare -a IMPLEMENT_ITEMS=()
+declare -a COVERAGE_GAP_ITEMS=()
+
+# -----------------------------------------------------------------------------
+# Helper: check if item has children (Hierarchy-Forward relations)
+# -----------------------------------------------------------------------------
+has_children() {
+  local item_json="$1"
+  local child_count
+  child_count="$(echo "$item_json" | jq '[.relations[]? | select(.rel == "System.LinkTypes.Hierarchy-Forward")] | length')"
+  [ "$child_count" -gt 0 ]
+}
+
+# -----------------------------------------------------------------------------
+# Helper: check if item has an agent-ready tag
+# -----------------------------------------------------------------------------
+is_agent_ready() {
+  local item_json="$1"
+  local tags
+  tags="$(echo "$item_json" | jq -r '.fields."System.Tags" // ""')"
+  [[ "$tags" == *"agent-ready"* ]]
+}
+
+# -----------------------------------------------------------------------------
+# Helper: get linked Requirement ID (Satisfies relation for Story)
+# -----------------------------------------------------------------------------
+get_linked_requirement_id() {
+  local item_json="$1"
+  # Stories link to Requirements via "Satisfies" (System.LinkTypes.Dependency-Forward)
+  # or as a child of Requirement (Hierarchy-Reverse to parent)
+  echo "$item_json" | jq -r '
+    .relations[]?
+    | select(.rel == "System.LinkTypes.Hierarchy-Reverse")
+    | .url
+    | split("/")[-1]
+  ' | head -n1
+}
+
+# -----------------------------------------------------------------------------
+# Helper: check if Requirement is Approved
+# -----------------------------------------------------------------------------
+is_requirement_approved() {
+  local req_id="$1"
+  local req_json
+  req_json="$(get_item "$req_id" 2>/dev/null)" || return 1
+  local state
+  state="$(echo "$req_json" | jq -r '.fields."System.State" // ""')"
+  [ "$state" = "Approved" ]
+}
+
+# -----------------------------------------------------------------------------
+# Helper: check if Requirement has a delivering Story
+# -----------------------------------------------------------------------------
+has_delivering_story() {
+  local req_json="$1"
+  # Look for child Stories (Hierarchy-Forward relations)
+  local story_count
+  story_count="$(echo "$req_json" | jq '[.relations[]? | select(.rel == "System.LinkTypes.Hierarchy-Forward")] | length')"
+  [ "$story_count" -gt 0 ]
+}
+
+# -----------------------------------------------------------------------------
+# Helper: check if Requirement has a passing RD
+# -----------------------------------------------------------------------------
+has_passing_rd() {
+  local req_json="$1"
+  # Look for child RDs with Released state
+  local children
+  children="$(echo "$req_json" | jq -r '
+    .relations[]?
+    | select(.rel == "System.LinkTypes.Hierarchy-Forward")
+    | .url
+    | split("/")[-1]
+  ')"
+
+  while IFS= read -r child_id; do
+    [ -z "$child_id" ] && continue
+    local child_json
+    child_json="$(get_item "$child_id" 2>/dev/null)" || continue
+    local wit
+    wit="$(echo "$child_json" | jq -r '.fields."System.WorkItemType" // ""')"
+    if [ "$wit" = "Agent Requirement Delivery" ]; then
+      local state
+      state="$(echo "$child_json" | jq -r '.fields."System.State" // ""')"
+      if [ "$state" = "Released" ]; then
+        return 0
+      fi
+    fi
+  done <<< "$children"
+
+  return 1
+}
+
+# -----------------------------------------------------------------------------
+# Scan: Refinement candidates
+# -----------------------------------------------------------------------------
+scan_refinement_candidates() {
+  echo "Scanning refinement candidates..." >&2
+
+  # 1. Epics/Features with no children
+  local wiql="SELECT [System.Id] FROM WorkItems WHERE ([System.WorkItemType] = 'Epic' OR [System.WorkItemType] = 'Feature') AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  local result
+  result="$(query "$wiql")" || return 0
+
+  local ids
+  ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
+
+  while IFS= read -r id; do
+    [ -z "$id" ] && continue
+    local item_json
+    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    if ! has_children "$item_json"; then
+      local title
+      title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
+      local wit
+      wit="$(echo "$item_json" | jq -r '.fields."System.WorkItemType" // ""')"
+      REFINE_ITEMS+=("$id|$wit|$title|No children")
+    fi
+  done <<< "$ids"
+
+  # 2. Approved Requirements with no delivering Story
+  wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Requirement' AND [System.State] = 'Approved' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  result="$(query "$wiql")" || return 0
+  ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
+
+  while IFS= read -r id; do
+    [ -z "$id" ] && continue
+    local item_json
+    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    if ! has_delivering_story "$item_json"; then
+      local title
+      title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
+      REFINE_ITEMS+=("$id|Requirement|$title|No delivering Story")
+    fi
+  done <<< "$ids"
+
+  # 3. Stories that are New but NOT agent-ready
+  wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Agent Enabled User Story' AND [System.State] = 'New' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  result="$(query "$wiql")" || return 0
+  ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
+
+  while IFS= read -r id; do
+    [ -z "$id" ] && continue
+    local item_json
+    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    if ! is_agent_ready "$item_json"; then
+      local title
+      title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
+      REFINE_ITEMS+=("$id|Story|$title|Not agent-ready")
+    fi
+  done <<< "$ids"
+}
+
+# -----------------------------------------------------------------------------
+# Scan: Implementation candidates
+# -----------------------------------------------------------------------------
+scan_implementation_candidates() {
+  echo "Scanning implementation candidates..." >&2
+
+  # New + agent-ready Stories with an Approved linked Requirement
+  local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Agent Enabled User Story' AND [System.State] = 'New' AND [System.Tags] CONTAINS 'agent-ready' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  local result
+  result="$(query "$wiql")" || return 0
+
+  local ids
+  ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
+
+  while IFS= read -r id; do
+    [ -z "$id" ] && continue
+    local item_json
+    item_json="$(get_item "$id" 2>/dev/null)" || continue
+
+    local req_id
+    req_id="$(get_linked_requirement_id "$item_json")"
+
+    if [ -n "$req_id" ]; then
+      if is_requirement_approved "$req_id"; then
+        local title
+        title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
+        IMPLEMENT_ITEMS+=("$id|Story|$title|Linked to Approved REQ-$req_id")
+      fi
+    fi
+  done <<< "$ids"
+}
+
+# -----------------------------------------------------------------------------
+# Scan: Coverage gaps
+# -----------------------------------------------------------------------------
+scan_coverage_gaps() {
+  echo "Scanning coverage gaps..." >&2
+
+  # Requirements linked to our component with no delivering Story or no passing RD
+  local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Requirement' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  local result
+  result="$(query "$wiql")" || return 0
+
+  local ids
+  ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
+
+  while IFS= read -r id; do
+    [ -z "$id" ] && continue
+    local item_json
+    item_json="$(get_item "$id" 2>/dev/null)" || continue
+
+    local title
+    title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
+    local state
+    state="$(echo "$item_json" | jq -r '.fields."System.State" // ""')"
+
+    # Skip if Requirement is still in early states (not yet approved)
+    if [ "$state" = "New" ] || [ "$state" = "Draft" ]; then
+      continue
+    fi
+
+    local gap_reason=""
+
+    if ! has_delivering_story "$item_json"; then
+      gap_reason="No delivering Story"
+    elif ! has_passing_rd "$item_json"; then
+      gap_reason="No passing RD"
+    fi
+
+    if [ -n "$gap_reason" ]; then
+      COVERAGE_GAP_ITEMS+=("$id|Requirement|$title|$gap_reason")
+    fi
+  done <<< "$ids"
+}
+
+# -----------------------------------------------------------------------------
+# Output report
+# -----------------------------------------------------------------------------
+print_report() {
+  echo ""
+  echo "========================================================================"
+  echo "BOARD TRIAGE REPORT"
+  echo "Component: ${AZDO_COMPONENT}"
+  echo "Generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "========================================================================"
+  echo ""
+
+  echo "## REFINE"
+  echo "Items needing refinement before implementation."
+  echo ""
+  if [ ${#REFINE_ITEMS[@]} -eq 0 ]; then
+    echo "(none)"
+  else
+    printf "%-8s %-15s %-50s %s\n" "ID" "TYPE" "TITLE" "REASON"
+    printf "%-8s %-15s %-50s %s\n" "--------" "---------------" "--------------------------------------------------" "--------------------"
+    for item in "${REFINE_ITEMS[@]}"; do
+      IFS='|' read -r id wit title reason <<< "$item"
+      printf "%-8s %-15s %-50s %s\n" "$id" "$wit" "${title:0:50}" "$reason"
+    done
+  fi
+  echo ""
+
+  echo "## IMPLEMENT"
+  echo "Stories ready for agent implementation."
+  echo ""
+  if [ ${#IMPLEMENT_ITEMS[@]} -eq 0 ]; then
+    echo "(none)"
+  else
+    printf "%-8s %-15s %-50s %s\n" "ID" "TYPE" "TITLE" "REASON"
+    printf "%-8s %-15s %-50s %s\n" "--------" "---------------" "--------------------------------------------------" "--------------------"
+    for item in "${IMPLEMENT_ITEMS[@]}"; do
+      IFS='|' read -r id wit title reason <<< "$item"
+      printf "%-8s %-15s %-50s %s\n" "$id" "$wit" "${title:0:50}" "$reason"
+    done
+  fi
+  echo ""
+
+  echo "## COVERAGE-GAP"
+  echo "Requirements missing test coverage."
+  echo ""
+  if [ ${#COVERAGE_GAP_ITEMS[@]} -eq 0 ]; then
+    echo "(none)"
+  else
+    printf "%-8s %-15s %-50s %s\n" "ID" "TYPE" "TITLE" "REASON"
+    printf "%-8s %-15s %-50s %s\n" "--------" "---------------" "--------------------------------------------------" "--------------------"
+    for item in "${COVERAGE_GAP_ITEMS[@]}"; do
+      IFS='|' read -r id wit title reason <<< "$item"
+      printf "%-8s %-15s %-50s %s\n" "$id" "$wit" "${title:0:50}" "$reason"
+    done
+  fi
+  echo ""
+
+  echo "========================================================================"
+  echo "SUMMARY: ${#REFINE_ITEMS[@]} refine, ${#IMPLEMENT_ITEMS[@]} implement, ${#COVERAGE_GAP_ITEMS[@]} coverage gaps"
+  echo "========================================================================"
+}
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+main() {
+  scan_refinement_candidates
+  scan_implementation_candidates
+  scan_coverage_gaps
+  print_report
+}
+
+main "$@"
