@@ -51,6 +51,12 @@ further subagents. If this playbook is itself launched as a subagent it can read
 board, plan, and update work items, but it **cannot dispatch** — it must hand the
 dispatch plan back to the top-level session to execute.
 
+**Authoring is decoupled from execution.** The refinement agent authors Stories to
+the board in state `New` (tagged `agent-ready` when ready) and stops — it does not
+drain or execute the backlog. The orchestrator runs as a separate step, over a
+standing backlog. A run drains `New` + `agent-ready` Stories across **all plans**
+(the board is the unified backlog, not per-plan), selecting by priority.
+
 Two execution shapes:
 
 - **One-shot drain (default).** Loop over the set of Stories that are ready *at the
@@ -82,8 +88,14 @@ Two execution shapes:
      skip it and report — do not invent acceptance criteria.
 
 4. **Prioritize**
-   - Order: Bugs > Features > Chores > Docs
-   - Within same type: use board priority or order in file
+   - Select the **highest-priority ready Story across all plans**, not per-plan.
+     The board is a unified backlog; a drain selects from the full set of `New` +
+     `agent-ready` Stories (with `Approved` linked Requirements) regardless of
+     which plan or refinement session authored them.
+   - Order by `Microsoft.VSTS.Common.Priority` (field present on all WITs in the
+     Agile process; lower number = higher priority: `1` is highest), then by id
+     or age when priorities match.
+   - Secondary order within same priority: Bugs > Features > Chores > Docs
    - Skip items tagged `blocked`
    - Respect **Dependencies**: skip a Story whose dependency Stories are not yet
      `Deployed`/`Released`, unless it is gated behind its own **Feature toggle**
