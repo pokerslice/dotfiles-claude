@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# port.sh — Platform-neutral board-port dispatcher.
+#
+# Selects the active board adapter via BOARD_PLATFORM (default: azuredevops)
+# and delegates all operations to it. This file contains NO vendor-specific
+# logic; all platform details live in the adapters.
+#
+# Usage: source this file, then call the port functions.
+#   source scripts/boards/port.sh
+#   create_item Story "My story title" State=New
+#
+# See docs/board-port.md for the full interface contract.
+set -euo pipefail
+
+# Locate repo root relative to this script
+BOARD_PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Platform selection (default: azuredevops)
+BOARD_PLATFORM="${BOARD_PLATFORM:-azuredevops}"
+
+# Source the selected adapter
+_adapter_path="${BOARD_PORT_DIR}/${BOARD_PLATFORM}.sh"
+if [ ! -f "$_adapter_path" ]; then
+  echo "Error: Board adapter not found: $_adapter_path" >&2
+  echo "Set BOARD_PLATFORM to one of: $(find "$BOARD_PORT_DIR" -maxdepth 1 -name '*.sh' ! -name 'port.sh' -exec basename {} .sh \; | tr '\n' ' ')" >&2
+  exit 1
+fi
+
+# shellcheck source=/dev/null
+source "$_adapter_path"
+
+# -----------------------------------------------------------------------------
+# Port interface — delegates to adapter functions
+# -----------------------------------------------------------------------------
+
+# create_item — create a new work item
+# Usage: create_item <type> <title> [field=value ...]
+# Returns: work item ID on stdout
+# Exit: 0 success, 1 skip, 2 error
+create_item() {
+  if ! declare -F _adapter_create_item >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_create_item" >&2
+    return 2
+  fi
+  _adapter_create_item "$@"
+}
+
+# update_item — update fields/state on an existing work item
+# Usage: update_item <id> [field=value ...]
+# Exit: 0 success, 1 skip (404), 2 error
+update_item() {
+  if ! declare -F _adapter_update_item >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_update_item" >&2
+    return 2
+  fi
+  _adapter_update_item "$@"
+}
+
+# link_items — create a relationship between two work items
+# Usage: link_items <from_id> <to_id> <link_type>
+# Exit: 0 success, 1 skip (404), 2 error
+link_items() {
+  if ! declare -F _adapter_link_items >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_link_items" >&2
+    return 2
+  fi
+  _adapter_link_items "$@"
+}
+
+# query_ready — query for Stories ready to be claimed
+# Usage: query_ready [filter ...]
+# Returns: newline-separated work item IDs on stdout
+# Exit: 0 success, 1 skip, 2 error
+query_ready() {
+  if ! declare -F _adapter_query_ready >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_query_ready" >&2
+    return 2
+  fi
+  _adapter_query_ready "$@"
+}
+
+# claim_item — atomically claim a work item for processing
+# Usage: claim_item <id> <owner>
+# Exit: 0 success (claimed), 1 already-claimed, 2 error
+claim_item() {
+  if ! declare -F _adapter_claim_item >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_claim_item" >&2
+    return 2
+  fi
+  _adapter_claim_item "$@"
+}
