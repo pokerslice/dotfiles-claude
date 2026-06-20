@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 #
-# @verifies REQ-253
-# REQ-253 — "The process SHALL provide a documented, machine-parseable schema that
+# @verifies REQ-304
+# REQ-304 — "The process SHALL provide a documented, machine-parseable schema that
 #            separates business-level Requirements from the work-item hierarchy."
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
 # Under test: docs/work-item-schema.md + templates/requirement.md + templates/work-item.md
@@ -14,40 +14,40 @@ WI_TPL="${REPO_ROOT}/templates/work-item.md"
 REQ_SECTIONS=("Context" "Behavior" "Governance")
 STORY_SECTIONS=("Goal" "Satisfies" "Approach" "Target files" "Verify" "Feature toggle" "Dependencies" "Routing")
 
-@test "REQ-253: docs/work-item-schema.md exists" {
+@test "REQ-304: docs/work-item-schema.md exists" {
   [ -f "$SCHEMA" ]
 }
 
-@test "REQ-253: requirement and work-item templates exist" {
+@test "REQ-304: requirement and work-item templates exist" {
   [ -f "$REQ_TPL" ]
   [ -f "$WI_TPL" ]
 }
 
-@test "REQ-253: schema documents the three Requirement sections" {
+@test "REQ-304: schema documents the three Requirement sections" {
   for s in "${REQ_SECTIONS[@]}"; do
     grep -qF "$s" "$SCHEMA" || { echo "missing requirement section in schema: $s"; return 1; }
   done
 }
 
-@test "REQ-253: schema documents the Story sections" {
+@test "REQ-304: schema documents the Story sections" {
   for s in "${STORY_SECTIONS[@]}"; do
     grep -qF "$s" "$SCHEMA" || { echo "missing story section in schema: $s"; return 1; }
   done
 }
 
-@test "REQ-253: requirement template contains the three sections as headings" {
+@test "REQ-304: requirement template contains the three sections as headings" {
   for s in "${REQ_SECTIONS[@]}"; do
     grep -qE "^## ${s}\$" "$REQ_TPL" || { echo "missing heading in requirement template: ## $s"; return 1; }
   done
 }
 
-@test "REQ-253: work-item template contains all Story sections as headings" {
+@test "REQ-304: work-item template contains all Story sections as headings" {
   for s in "${STORY_SECTIONS[@]}"; do
     grep -qE "^## ${s}\$" "$WI_TPL" || { echo "missing heading in work-item template: ## $s"; return 1; }
   done
 }
 
-@test "REQ-253: a Requirement carries no implementation specifics" {
+@test "REQ-304: a Requirement carries no implementation specifics" {
   # Business-level Requirement template must not name files, commands, or agents.
   ! grep -qE '^## (Target files|Verify|Routing)\$' "$REQ_TPL"
 }
