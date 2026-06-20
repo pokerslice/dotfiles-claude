@@ -38,3 +38,27 @@ ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
   grep -qE "Prioritize" <<<"$content"
   grep -A 10 "Prioritize" <<<"$content" | grep -qE "Microsoft\.VSTS\.Common\.Priority|highest-priority"
 }
+
+# -----------------------------------------------------------------------------
+# Assignment-aware selection (added for REQ-338 — assignment across people)
+# -----------------------------------------------------------------------------
+
+@test "REQ-338: orchestrator.md documents assignment-aware selection" {
+  content=$(cat "$ORCHESTRATOR")
+  grep -qE "Assignment-aware selection|assignment across people" <<<"$content"
+}
+
+@test "REQ-338: orchestrator.md documents skipping Stories assigned to a different owner" {
+  content=$(cat "$ORCHESTRATOR")
+  grep -qE "assigned to a different owner.*skipped|skip.*different owner" <<<"$content"
+}
+
+@test "REQ-338: orchestrator.md documents unassigned Stories may be picked up by any runner" {
+  content=$(cat "$ORCHESTRATOR")
+  grep -qE "Unassigned Stories.*any runner|unassigned.*picked up" <<<"$content"
+}
+
+@test "REQ-338: orchestrator.md documents Stories assigned to current runner are eligible" {
+  content=$(cat "$ORCHESTRATOR")
+  grep -qE "assigned to the current runner.*eligible|assigned to.*runner.*eligible" <<<"$content"
+}

@@ -596,6 +596,63 @@ _adapter_query_ready() {
   jq -r '.workItems[]?.id // empty' "$response_file"
 }
 
+# _adapter_query_stale_claims — find Stories with stale claims
+# Usage: _adapter_query_stale_claims <minutes>
+# Returns: newline-separated work item IDs on stdout
+# Exit: 0 success (empty list is valid), 1 skip, 2 error
+_adapter_query_stale_claims() {
+  _check_config || return 2
+
+  local threshold_minutes="${1:-60}"
+
+  # DRY-RUN: if PAT is not set, log intended query and return
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would query for stale claims (State=InDevelopment, ChangedDate > ${threshold_minutes}m ago)"
+    return 0
+  fi
+
+  # LIVE mode: execute WIQL query
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+
+  # Calculate the threshold date (WIQL uses @Today - N for days, but we need minutes)
+  # WIQL doesn't support minute-level offsets directly, so we compute an ISO date in the shell
+  local threshold_date
+  if date --version >/dev/null 2>&1; then
+    # GNU date
+    threshold_date="$(date -u -d "${threshold_minutes} minutes ago" +%Y-%m-%dT%H:%M:%SZ)"
+  else
+    # BSD date (macOS)
+    threshold_date="$(date -u -v-"${threshold_minutes}"M +%Y-%m-%dT%H:%M:%SZ)"
+  fi
+
+  # WIQL query for Stories in InDevelopment with ChangedDate older than threshold
+  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Agent Enabled User Story' AND [System.State] = 'InDevelopment' AND [System.ChangedDate] < '${threshold_date}' ORDER BY [System.Id]"
+
+  local query_payload
+  query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "${response_file:-}"' RETURN
+
+  local http_status
+  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+    -X POST \
+    -u :"${AZURE_DEVOPS_EXT_PAT}" \
+    -H "Content-Type: application/json" \
+    -d "$query_payload" \
+    "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+
+  local rc=0
+  classify_http_status "$http_status" "query stale claims" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+
+  # Extract work item IDs from response
+  jq -r '.workItems[]?.id // empty' "$response_file"
+}
+
 # _adapter_claim_item — atomically claim a work item
 # Usage: _adapter_claim_item <id> <owner>
 # Exit: 0 success (claimed), 1 already-claimed, 2 error

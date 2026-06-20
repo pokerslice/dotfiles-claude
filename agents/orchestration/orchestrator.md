@@ -226,10 +226,68 @@ re-processing. Treat the **board as the source of truth** across ticks; use
 `PROGRESS.md` only for mid-drain resume after a context-limit stop, not as
 cross-tick memory.
 
-> Single-runner assumption: the `New → InDevelopment` flip on pickup is the *soft
-> claim* that keeps a Story from being re-selected. Two concurrent loops would race
-> on the same Story — a safe multi-runner needs an atomic claim (e.g. assign-to +
-> conditional update) before work starts. Out of scope for the single-runner setup.
+### Atomic claim protocol (REQ-337)
+
+Before working a selected Story, the orchestrator **must claim it atomically** via
+the board port:
+
+```sh
+scripts/boards/port.sh claim_item <story-id> <runner-id>
+```
+
+- **Exit 0 (claimed)**: proceed with dispatch.
+- **Exit 1 (already-claimed)**: another runner won the race — skip to the next
+  ready Story.
+- **Exit 2 (error)**: log and treat as blocked.
+
+The claim flips `State: New → InDevelopment` and sets `System.AssignedTo` to the
+runner in a single conditional PATCH (JSON-Patch `test` on revision). If another
+runner or the board UI modified the item concurrently, the PATCH fails with HTTP
+409 and the claim returns `already-claimed`.
+
+**Runner-id convention:** use a stable identifier that distinguishes concurrent
+runners — e.g. `$(hostname)-$$` (hostname + PID), a CI job ID, or a user-provided
+session tag. The runner-id is written to `System.AssignedTo` and can be used to
+identify abandoned claims (see below).
+
+### Stale-claim detection and reclamation
+
+A claim becomes **stale** when its runner stops without finishing (crash, timeout,
+context-limit exit). The board port exposes `query_stale_claims <minutes>` to find
+Stories stuck in `InDevelopment` whose `System.ChangedDate` is older than the
+threshold.
+
+**Reclamation policy:** A periodic supervisor (or the start of a new drain) may
+call `query_stale_claims` and, for each stale Story, call
+`update_item <id> --state New` to return it to the ready pool. The default
+threshold is **60 minutes** — any Story unchanged in `InDevelopment` for longer
+is considered abandoned. Adjust via `STALE_CLAIM_THRESHOLD_MINUTES` if your
+typical Story takes longer.
+
+```sh
+# Example: reclaim all claims stale beyond 60 min
+for id in $(scripts/boards/port.sh query_stale_claims 60); do
+  scripts/boards/port.sh update_item "$id" --state New
+done
+```
+
+### Assignment-aware selection (REQ-338 — assignment across people)
+
+When selecting the next ready Story from the board, the orchestrator **honors
+ownership**:
+- **Unassigned Stories** may be picked up by any runner.
+- **Stories assigned to the current runner** (or its queue) are eligible.
+- **Stories assigned to a different owner** are **skipped** — they belong to
+  another runner or a human.
+
+The claim primitive (`claim_item`) sets `System.AssignedTo` on success, so after
+claiming, a Story is effectively owned. If a runner starts a drain and sees a
+Story already assigned to someone else (state still `New` but `AssignedTo` set),
+it skips that Story even though it is technically claimable — respecting explicit
+human or queue assignment.
+
+> The previous "soft claim" model assumed single-runner operation. With multiple
+> runners or people, the atomic claim protocol above replaces that assumption.
 
 ## Communication Style
 

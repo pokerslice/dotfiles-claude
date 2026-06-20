@@ -96,3 +96,15 @@ claim_item() {
   fi
   _adapter_claim_item "$@"
 }
+
+# query_stale_claims — find Stories with stale claims (stuck in InDevelopment)
+# Usage: query_stale_claims [minutes]
+# Returns: newline-separated work item IDs on stdout
+# Exit: 0 success (empty list is valid), 1 skip, 2 error
+query_stale_claims() {
+  if ! declare -F _adapter_query_stale_claims >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_query_stale_claims" >&2
+    return 2
+  fi
+  _adapter_query_stale_claims "$@"
+}
