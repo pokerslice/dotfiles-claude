@@ -184,6 +184,15 @@ Brief status lines while working:
 [refinement] Done. Board reconciled.
 ```
 
+## Conventions
+
+This agent sits upstream of the shared consumption contract in
+[`docs/agent-conventions.md`](../../docs/agent-conventions.md): it does not consume
+a Story handoff or emit a completion report, it **produces and grooms the board**
+those conventions operate on — authoring Requirements with BDD Behavior, and Stories
+with the parseable sections and `New` + `agent-ready` state the specialists expect.
+Author every item to that contract so the orchestrator and specialists can consume it.
+
 ## Relationship to the orchestrator
 
 Refinement runs **before** the orchestrator: it authors and grooms the board so that
