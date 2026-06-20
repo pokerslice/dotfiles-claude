@@ -105,6 +105,23 @@ The adapter must implement atomic claim semantics. For Azure DevOps, this means
 a conditional PATCH that fails if the item is no longer in `New` state or is
 already assigned.
 
+### query_stale_claims
+
+Query for Stories with stale claims (stuck in `InDevelopment` beyond a threshold).
+Used to detect abandoned work that can be reclaimed.
+
+```sh
+query_stale_claims [minutes]
+# minutes — threshold in minutes (default: 60)
+#           Stories unchanged in InDevelopment longer than this are stale
+
+# Returns: newline-separated list of work item IDs on stdout
+# Exit: 0 success (empty list is valid), 1 skip, 2 error
+```
+
+Reclamation: call `update_item <id> --state New` to return a stale Story to the
+ready pool so another runner can claim it.
+
 ---
 
 ## Error handling and resilience
@@ -145,8 +162,8 @@ now; the port interface may absorb it once the full adapter is complete
 To add a new platform adapter:
 
 1. Create `scripts/boards/<platform>.sh`
-2. Implement all five functions: `create_item`, `update_item`, `link_items`,
-   `query_ready`, `claim_item`
+2. Implement all six functions: `create_item`, `update_item`, `link_items`,
+   `query_ready`, `claim_item`, `query_stale_claims`
 3. Follow the exit-code contract (0/1/2)
 4. Support dry-run when credentials are absent
 5. Add tests in `tests/requirements/`
