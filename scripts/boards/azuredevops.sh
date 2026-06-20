@@ -6,7 +6,14 @@
 #
 # DRY-RUN mode: when AZURE_DEVOPS_EXT_PAT is unset/empty, logs intended updates
 # without making API calls. Keeps CI green without requiring secrets.
+#
+# Resilience: HTTP 404 (missing work item or RD) is logged and skipped, not fatal.
+# Genuine errors (auth/connectivity/5xx) still fail the script.
 set -euo pipefail
+
+# Track outcomes across the run
+SKIP_COUNT=0
+ERROR_COUNT=0
 
 # Azure DevOps configuration
 AZDO_ORG="${AZDO_ORG:-kjell0687}"
@@ -14,6 +21,77 @@ AZDO_PROJECT="${AZDO_PROJECT:-KjellDev}"
 AZDO_COMPONENT="${AZDO_COMPONENT:-dotfiles-claude}"
 AZDO_COMPONENT_ID="${AZDO_COMPONENT_ID:-252}"  # Component work item ID for dotfiles-claude
 AZDO_API_VERSION="7.1"
+
+# classify_http_status — determine outcome for an HTTP status code
+# Returns: 0 (success), 1 (skip/not-found), 2 (error)
+classify_http_status() {
+  local status="$1"
+  local context="${2:-request}"
+
+  case "$status" in
+    200|201|204)
+      # Success
+      return 0
+      ;;
+    404)
+      # Not found - skip, don't fail
+      echo "  WARN: $context returned 404 (not found), skipping" >&2
+      return 1
+      ;;
+    401|403)
+      # Auth failure - hard error
+      echo "  ERROR: $context returned $status (authentication/authorization failure)" >&2
+      return 2
+      ;;
+    5*)
+      # Server error - hard error
+      echo "  ERROR: $context returned $status (server error)" >&2
+      return 2
+      ;;
+    *)
+      # Other client errors - hard error
+      echo "  ERROR: $context returned $status (unexpected status)" >&2
+      return 2
+      ;;
+  esac
+}
+
+# http_get — wrapper for GET requests with status classification
+# Usage: http_get <url> <output_file> <context_description>
+# Returns: 0 (success), 1 (skip), 2 (error)
+http_get() {
+  local url="$1"
+  local output_file="$2"
+  local context="$3"
+
+  local http_status
+  http_status="$(curl -s -w '%{http_code}' -o "$output_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$url")"
+
+  classify_http_status "$http_status" "$context"
+}
+
+# http_patch — wrapper for PATCH requests with status classification
+# Usage: http_patch <url> <json_data> <context_description>
+# Returns: 0 (success), 1 (skip), 2 (error)
+http_patch() {
+  local url="$1"
+  local data="$2"
+  local context="$3"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "$response_file"' RETURN
+
+  local http_status
+  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+    -X PATCH \
+    -u :"${AZURE_DEVOPS_EXT_PAT}" \
+    -H "Content-Type: application/json-patch+json" \
+    -d "$data" \
+    "$url")"
+
+  classify_http_status "$http_status" "$context"
+}
 
 # record_verification — update a requirement's RD with verification results
 # Arguments: req_id result version method date pipeline_url pipeline_id
@@ -68,8 +146,25 @@ record_verification() {
 
   # Query for child work items (RDs) of the requirement
   local relations_url="${azdo_base_url}/wit/workitems/${req_work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
+  local relations_file
+  relations_file="$(mktemp)"
+  trap 'rm -f "$relations_file"' RETURN
+
+  if ! http_get "$relations_url" "$relations_file" "requirement $req_id lookup"; then
+    local get_status=$?
+    if [ "$get_status" -eq 1 ]; then
+      # Skip - requirement not found on board
+      SKIP_COUNT=$((SKIP_COUNT + 1))
+      return 0
+    else
+      # Error - auth/connectivity issue
+      ERROR_COUNT=$((ERROR_COUNT + 1))
+      return 1
+    fi
+  fi
+
   local relations_response
-  relations_response="$(curl -sSf -u :"${AZURE_DEVOPS_EXT_PAT}" "$relations_url")"
+  relations_response="$(cat "$relations_file")"
 
   # Extract child work item IDs (rel="System.LinkTypes.Hierarchy-Forward")
   # and find the one that is an RD (filter by work item type)
@@ -81,18 +176,29 @@ record_verification() {
   ' | while read -r child_id; do
     # Check if this child is an RD
     local child_url="${azdo_base_url}/wit/workitems/${child_id}?api-version=${AZDO_API_VERSION}"
-    local child_response
-    child_response="$(curl -sSf -u :"${AZURE_DEVOPS_EXT_PAT}" "$child_url")"
-    local work_item_type
-    work_item_type="$(echo "$child_response" | jq -r '.fields."System.WorkItemType"')"
-    if [ "$work_item_type" = "Agent Requirement Delivery" ]; then
-      echo "$child_id"
-      break
+    local child_file
+    child_file="$(mktemp)"
+
+    # Use http_get wrapper for resilient status handling
+    local http_status
+    http_status="$(curl -s -w '%{http_code}' -o "$child_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$child_url")"
+
+    if [ "$http_status" = "200" ]; then
+      local work_item_type
+      work_item_type="$(jq -r '.fields."System.WorkItemType"' "$child_file")"
+      rm -f "$child_file"
+      if [ "$work_item_type" = "Agent Requirement Delivery" ]; then
+        echo "$child_id"
+        break
+      fi
+    else
+      rm -f "$child_file"
     fi
   done | head -n1)"
 
   if [ -z "$rd_id" ]; then
-    echo "  Warning: No RD found for $req_id (work item $req_work_item_id), skipping" >&2
+    echo "  WARN: No RD found for $req_id (work item $req_work_item_id), skipping" >&2
+    SKIP_COUNT=$((SKIP_COUNT + 1))
     return 0
   fi
 
@@ -118,17 +224,34 @@ record_verification() {
 
   # PATCH the RD work item
   local update_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}"
-  curl -sSf -X PATCH \
-    -u :"${AZURE_DEVOPS_EXT_PAT}" \
-    -H "Content-Type: application/json-patch+json" \
-    -d "$patch_doc" \
-    "$update_url" >/dev/null
+  if ! http_patch "$update_url" "$patch_doc" "RD $rd_id update"; then
+    local patch_status=$?
+    if [ "$patch_status" -eq 1 ]; then
+      # Skip - RD disappeared between lookup and update
+      SKIP_COUNT=$((SKIP_COUNT + 1))
+      return 0
+    else
+      # Error
+      ERROR_COUNT=$((ERROR_COUNT + 1))
+      return 1
+    fi
+  fi
 
   # Ensure the RD → Component Related link exists
   # Check existing relations
   local rd_relations_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
+  local rd_relations_file
+  rd_relations_file="$(mktemp)"
+  trap 'rm -f "$rd_relations_file"' RETURN
+
+  if ! http_get "$rd_relations_url" "$rd_relations_file" "RD $rd_id relations lookup"; then
+    # Already updated the RD fields, just log warning about link
+    echo "  WARN: Could not verify component link for RD $rd_id" >&2
+    return 0
+  fi
+
   local rd_relations
-  rd_relations="$(curl -sSf -u :"${AZURE_DEVOPS_EXT_PAT}" "$rd_relations_url")"
+  rd_relations="$(cat "$rd_relations_file")"
 
   # Check if Related link to component already exists
   local has_component_link
@@ -150,12 +273,25 @@ record_verification() {
       }}
     ]'
 
-    curl -sSf -X PATCH \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
-      -H "Content-Type: application/json-patch+json" \
-      -d "$link_patch" \
-      "$update_url" >/dev/null
+    if ! http_patch "$update_url" "$link_patch" "RD $rd_id component link"; then
+      # Non-fatal - RD already updated
+      echo "  WARN: Could not add component link to RD $rd_id" >&2
+    fi
   fi
 
   echo "  Updated RD $rd_id for $req_id: $result"
+}
+
+# get_exit_status — determine overall script exit status
+# Returns 0 if only skips occurred, non-zero if any errors occurred
+get_exit_status() {
+  if [ "$ERROR_COUNT" -gt 0 ]; then
+    echo "SUMMARY: $ERROR_COUNT error(s), $SKIP_COUNT skipped" >&2
+    return 1
+  elif [ "$SKIP_COUNT" -gt 0 ]; then
+    echo "SUMMARY: $SKIP_COUNT missing requirement(s) skipped, no errors" >&2
+    return 0
+  else
+    return 0
+  fi
 }
