@@ -145,11 +145,14 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
 8. **End-of-drain retrospective**
    - When the dispatch loop ends (ready set is empty, blocked, or context >60%) AND
      at least one Story was completed this drain, invoke the **retrospective**
-     agent to analyze the session and propose agent/skill improvements
+     agent to analyze the session and propose improvements
    - If zero Stories were completed, skip the retrospective — there is no
      implementation evidence to analyze
    - Pass the drain context: session transcript, git/PR diffs, PROGRESS.md, and
      completed work items
+   - The retrospective produces a single **consolidated follow-up PR** per drain
+     (when non-empty), bundling agent/skill/documentation/process improvements
+     surfaced during the drain
    - The retrospective is a leaf agent; the orchestrator invokes it the same way
      it dispatches specialists
 
