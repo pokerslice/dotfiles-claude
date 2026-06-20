@@ -307,3 +307,356 @@ get_exit_status() {
     return 0
   fi
 }
+
+# -----------------------------------------------------------------------------
+# Board port adapter functions (REQ-324)
+# -----------------------------------------------------------------------------
+
+# _adapter_create_item — create a new work item
+# Usage: _adapter_create_item <type> <title> [--field k=v ...] [--parent <id>] [--description-html <s>]
+# Returns: work item ID on stdout
+# Exit: 0 success, 1 skip (dry-run), 2 error
+_adapter_create_item() {
+  local wit="$1"
+  local title="$2"
+  shift 2
+
+  local parent_id=""
+  local description_html=""
+  local -a fields=()
+
+  # Parse optional arguments
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --field)
+        fields+=("$2")
+        shift 2
+        ;;
+      --parent)
+        parent_id="$2"
+        shift 2
+        ;;
+      --description-html)
+        description_html="$2"
+        shift 2
+        ;;
+      *)
+        echo "Error: Unknown argument to _adapter_create_item: $1" >&2
+        return 2
+        ;;
+    esac
+  done
+
+  # DRY-RUN: if PAT is not set, log intended creation and return
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would create work item:"
+    echo "    Type: $wit"
+    echo "    Title: $title"
+    [ -n "$description_html" ] && echo "    Description: $description_html"
+    for field in "${fields[@]}"; do
+      echo "    Field: $field"
+    done
+    [ -n "$parent_id" ] && echo "    Parent: $parent_id"
+    return 0
+  fi
+
+  # LIVE mode: build JSON PATCH document
+  local patch_doc='[
+    {"op": "add", "path": "/fields/System.Title", "value": "'"${title//\"/\\\"}"'"}
+  '
+
+  # Add description if provided
+  if [ -n "$description_html" ]; then
+    patch_doc+=',{"op": "add", "path": "/fields/System.Description", "value": "'"${description_html//\"/\\\"}"'"}'
+  fi
+
+  # Add custom fields
+  for field in "${fields[@]}"; do
+    local key="${field%%=*}"
+    local value="${field#*=}"
+    patch_doc+=',{"op": "add", "path": "/fields/'"$key"'", "value": "'"${value//\"/\\\"}"'"}'
+  done
+
+  patch_doc+=']'
+
+  # Create the work item
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local create_url="${azdo_base_url}/wit/workitems/\$${wit}?api-version=${AZDO_API_VERSION}"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "${response_file:-}"' RETURN
+
+  local http_status
+  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+    -X POST \
+    -u :"${AZURE_DEVOPS_EXT_PAT}" \
+    -H "Content-Type: application/json-patch+json" \
+    -d "$patch_doc" \
+    "$create_url")"
+
+  local rc=0
+  classify_http_status "$http_status" "create work item $wit" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+
+  # Extract work item ID
+  local work_item_id
+  work_item_id="$(jq -r '.id' "$response_file")"
+
+  # If parent link requested, add it
+  if [ -n "$parent_id" ]; then
+    local parent_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${parent_id}"
+    local link_patch='[
+      {"op": "add", "path": "/relations/-", "value": {
+        "rel": "System.LinkTypes.Hierarchy-Reverse",
+        "url": "'"$parent_url"'"
+      }}
+    ]'
+
+    local update_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
+    if ! http_patch "$update_url" "$link_patch" "add parent link to $work_item_id"; then
+      echo "  WARN: Created work item $work_item_id but could not link to parent $parent_id" >&2
+    fi
+  fi
+
+  echo "$work_item_id"
+}
+
+# _adapter_update_item — update fields/state on an existing work item
+# Usage: _adapter_update_item <id> [--state <s>] [--field k=v ...]
+# Exit: 0 success, 1 skip (404), 2 error
+_adapter_update_item() {
+  local work_item_id="$1"
+  shift
+
+  local state=""
+  local -a fields=()
+
+  # Parse optional arguments
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --state)
+        state="$2"
+        shift 2
+        ;;
+      --field)
+        fields+=("$2")
+        shift 2
+        ;;
+      *)
+        echo "Error: Unknown argument to _adapter_update_item: $1" >&2
+        return 2
+        ;;
+    esac
+  done
+
+  # DRY-RUN: if PAT is not set, log intended update and return
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would update work item $work_item_id:"
+    [ -n "$state" ] && echo "    System.State: $state"
+    for field in "${fields[@]}"; do
+      echo "    Field: $field"
+    done
+    return 0
+  fi
+
+  # LIVE mode: build JSON PATCH document
+  local patch_doc='['
+  local need_comma=false
+
+  if [ -n "$state" ]; then
+    patch_doc+='{"op": "add", "path": "/fields/System.State", "value": "'"$state"'"}'
+    need_comma=true
+  fi
+
+  for field in "${fields[@]}"; do
+    local key="${field%%=*}"
+    local value="${field#*=}"
+    [ "$need_comma" = true ] && patch_doc+=','
+    patch_doc+='{"op": "add", "path": "/fields/'"$key"'", "value": "'"${value//\"/\\\"}"'"}'
+    need_comma=true
+  done
+
+  patch_doc+=']'
+
+  # Update the work item
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local update_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
+
+  http_patch "$update_url" "$patch_doc" "update work item $work_item_id"
+}
+
+# _adapter_link_items — create a relationship between two work items
+# Usage: _adapter_link_items <from_id> <to_id> <link_type>
+# Link types: parent, related
+# Exit: 0 success, 1 skip (404), 2 error
+_adapter_link_items() {
+  local from_id="$1"
+  local to_id="$2"
+  local link_type="$3"
+
+  # Map port link types to AzDO relationship types
+  local rel_type
+  case "${link_type,,}" in
+    parent)
+      rel_type="System.LinkTypes.Hierarchy-Forward"
+      ;;
+    related)
+      rel_type="System.LinkTypes.Related"
+      ;;
+    *)
+      echo "Error: Unsupported link type: $link_type" >&2
+      return 2
+      ;;
+  esac
+
+  # DRY-RUN: if PAT is not set, log intended link and return
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would link work items:"
+    echo "    From: $from_id"
+    echo "    To: $to_id"
+    echo "    Type: $link_type ($rel_type)"
+    return 0
+  fi
+
+  # LIVE mode: add the link
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local target_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${to_id}"
+
+  local link_patch='[
+    {"op": "add", "path": "/relations/-", "value": {
+      "rel": "'"$rel_type"'",
+      "url": "'"$target_url"'"
+    }}
+  ]'
+
+  local update_url="${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}"
+  http_patch "$update_url" "$link_patch" "link work items $from_id -> $to_id"
+}
+
+# _adapter_query_ready — query for Stories ready to be claimed
+# Returns: newline-separated work item IDs on stdout
+# Exit: 0 success (empty list is valid), 1 skip, 2 error
+_adapter_query_ready() {
+  # DRY-RUN: if PAT is not set, log intended query and return
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would query for ready Stories (WorkItemType='Agent Enabled User Story', State=New, tag:agent-ready)"
+    return 0
+  fi
+
+  # LIVE mode: execute WIQL query
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+
+  # WIQL query for Stories that are New and tagged agent-ready
+  local wiql_query='SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '\''Agent Enabled User Story'\'' AND [System.State] = '\''New'\'' AND [System.Tags] CONTAINS '\''agent-ready'\'' ORDER BY [System.Id]'
+
+  local query_payload
+  query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "${response_file:-}"' RETURN
+
+  local http_status
+  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+    -X POST \
+    -u :"${AZURE_DEVOPS_EXT_PAT}" \
+    -H "Content-Type: application/json" \
+    -d "$query_payload" \
+    "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+
+  local rc=0
+  classify_http_status "$http_status" "query ready stories" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+
+  # Extract work item IDs from response
+  jq -r '.workItems[]?.id // empty' "$response_file"
+}
+
+# _adapter_claim_item — atomically claim a work item
+# Usage: _adapter_claim_item <id> <owner>
+# Exit: 0 success (claimed), 1 already-claimed, 2 error
+_adapter_claim_item() {
+  local work_item_id="$1"
+  local owner="$2"
+
+  # DRY-RUN: if PAT is not set, log intended claim and return
+  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "  [DRY-RUN] Would claim work item $work_item_id for $owner"
+    return 0
+  fi
+
+  # LIVE mode: read current state and revision
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local get_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
+
+  local response_file
+  response_file="$(mktemp)"
+  trap 'rm -f "${response_file:-}"' RETURN
+
+  local rc=0
+  http_get "$get_url" "$response_file" "read work item $work_item_id for claim" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+
+  # Extract current state and revision
+  local current_state
+  local current_rev
+  current_state="$(jq -r '.fields."System.State"' "$response_file")"
+  current_rev="$(jq -r '.rev' "$response_file")"
+
+  # Check if already claimed (state != New)
+  if [ "$current_state" != "New" ]; then
+    echo "already-claimed"
+    return 1
+  fi
+
+  # Attempt atomic claim using JSON-Patch test operation
+  local claim_patch='[
+    {"op": "test", "path": "/rev", "value": '"$current_rev"'},
+    {"op": "add", "path": "/fields/System.State", "value": "InDevelopment"},
+    {"op": "add", "path": "/fields/System.AssignedTo", "value": "'"$owner"'"}
+  ]'
+
+  local update_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
+
+  local claim_response_file
+  claim_response_file="$(mktemp)"
+  trap 'rm -f "${claim_response_file:-}"' RETURN
+
+  local http_status
+  http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
+    -X PATCH \
+    -u :"${AZURE_DEVOPS_EXT_PAT}" \
+    -H "Content-Type: application/json-patch+json" \
+    -d "$claim_patch" \
+    "$update_url")"
+
+  # Check result
+  case "$http_status" in
+    200|204)
+      # Success - claimed
+      echo "claimed"
+      return 0
+      ;;
+    409)
+      # Conflict - revision changed, item was claimed concurrently
+      echo "already-claimed"
+      return 1
+      ;;
+    404)
+      # Not found - skip
+      echo "  WARN: Work item $work_item_id not found during claim" >&2
+      return 1
+      ;;
+    *)
+      # Other error
+      classify_http_status "$http_status" "claim work item $work_item_id"
+      ;;
+  esac
+}
