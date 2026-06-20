@@ -95,6 +95,24 @@ version is derived from the **conventional commits** since the last tag
 The result is a git tag plus a GitHub Release with auto-generated notes. Nothing is
 published until a PR is merged to `main`, so merging is the release approval.
 
+After publishing a release, the workflow records verification evidence on each
+delivered requirement's delivery record. It:
+
+1. Runs the requirement-tagged test suite (`tests/requirements/`)
+2. Maps each `@verifies REQ-NNN` annotation to its test result (Pass/Fail)
+3. Updates each requirement's delivery record with:
+   - Verification result (Pass/Fail)
+   - Verification method (Automated Test)
+   - Verification version (the released version tag)
+   - Verification date (release date)
+   - Pipeline evidence (GitHub Actions run URL and ID)
+
+The write-back is **board-platform-agnostic** (`BOARD_PLATFORM=azuredevops` today;
+JIRA/GitHub adapters can be added later) and runs via `scripts/record-verification.sh`.
+For Azure DevOps it requires a repo secret **`AZURE_DEVOPS_PAT`** with work-item write
+scope. Until the secret is configured, the write-back runs in safe dry-run mode (logs
+intended updates, exits 0, does not fail the release).
+
 ### Installing a released version
 
 ```bash
@@ -102,6 +120,3 @@ git clone --branch vX.Y.Z --depth 1 \
   git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
 cd ~/git/dotfiles-claude && bash setup.sh
 ```
-
-> Azure DevOps (`azure-pipelines.yml`) is retained only for the requirement-delivery
-> verification write-back; GitHub Actions owns quality and releases.

@@ -45,6 +45,28 @@ jobs:
           git push origin "$version"
           gh release create "$version" --title "$version" --generate-notes
 
+      - name: Record verification on requirement deliveries
+        if: steps.ver.outputs.version != 'none'
+        env:
+          AZURE_DEVOPS_EXT_PAT: ${{ secrets.AZURE_DEVOPS_PAT }}
+          BOARD_PLATFORM: azuredevops
+        run: |
+          version="${{ steps.ver.outputs.version }}"
+          pipeline_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          pipeline_id="${{ github.run_id }}"
+
+          # Install bats to run requirement tests
+          git clone --depth 1 https://github.com/bats-core/bats-core.git /tmp/bats
+          export PATH="/tmp/bats/bin:$PATH"
+
+          # Run verification write-back (safe dry-run if AZURE_DEVOPS_PAT secret not set)
+          bash scripts/record-verification.sh \
+            --version "$version" \
+            --platform azuredevops \
+            --method "Automated Test" \
+            --pipeline-url "$pipeline_url" \
+            --pipeline-id "$pipeline_id"
+
       - name: No release needed
         if: steps.ver.outputs.version == 'none'
         run: echo "No releasable commits since the last tag — skipping release."
