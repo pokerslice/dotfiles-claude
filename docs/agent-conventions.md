@@ -39,6 +39,14 @@ the changed files, the verify command and its result, test evidence (including t
 - **Tests required** for non-trivial changes. A test that proves a requirement is
   annotated `# @verifies REQ-<id>` and named `@test "REQ-<id>: ..."`; it lives
   with the story's code, not in a path named after the requirement.
+- **Match bats regexes on the engine, not the local shell.** The local `bats`
+  runs on the host shell (macOS ships bash 3.2); CI runs bash 5. In bash 5 a
+  **quoted** RHS on `[[ "$x" =~ "re" ]]` is matched **literally** — so `.*`,
+  `+`, anchors, etc. silently never match, yet bash 3.2 may let it pass. Result:
+  green locally, red in CI. Rule: use `[[ =~ ]]` only for **literal** substring
+  checks; for any **regex** assert with `grep -qE 'pattern' <<<"$output"` (or an
+  unquoted ERE pattern). (Observed twice this drain: a quoted-`.*` regex passed
+  on local bash 3.2 and failed on CI bash 5.)
 - **Scope discipline.** Touch only the Story's Target files; surface anything else.
 - **Lifecycle.** Pick up a Story from `New` (its linked Requirement must be
   `Approved`); move it to `InDevelopment` while working and `Deployed` when it is
