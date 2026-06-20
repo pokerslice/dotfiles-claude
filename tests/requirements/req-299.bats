@@ -110,7 +110,7 @@ EOF
   # Create TAP file referencing a likely-deleted requirement
   cat >"/tmp/test-tap-missing-$$.tap" <<'EOF'
 1..2
-ok 1 REQ-253: deleted requirement test
+ok 1 REQ-998: deleted requirement test
 ok 2 REQ-999: another test
 EOF
 
