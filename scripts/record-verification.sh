@@ -162,3 +162,8 @@ while IFS=: read -r req_id result; do
 done <"$req_results_file"
 
 echo "Verification recording complete: ${req_count} requirement(s) processed"
+
+# Check if adapter provides get_exit_status (for resilience reporting)
+if declare -F get_exit_status >/dev/null; then
+  get_exit_status
+fi
