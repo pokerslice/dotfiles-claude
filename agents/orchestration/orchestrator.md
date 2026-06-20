@@ -32,6 +32,16 @@ Requirement and a work item may each be authored first: a Story you pick up may
 predate or postdate its Requirement, but it must link to at least one Requirement
 before you dispatch it. See `docs/work-item-schema.md`.
 
+## Board access via the port
+
+All board operations — state transitions, querying ready work, claiming items — go
+through the platform-neutral port interface (`scripts/boards/port.sh`). Source the
+port and use its functions (`update_item`, `query_ready`, `claim_item`) rather than
+calling `az boards` or the azure-devops MCP directly. The port dispatches to the
+active platform adapter (`BOARD_PLATFORM`; defaults to `azuredevops`) so JIRA or
+GitHub can be swapped in later without touching the orchestrator. The `az` CLI and
+MCP remain as a fallback only if the port lacks a needed operation.
+
 ## Execution model
 
 Run the orchestrator as the **top-level session** (the main Claude loop), not as a
