@@ -158,6 +158,36 @@ Tag it appropriately, and the scheduled detector will flag it as a REFINE candid
 
 See [feedback.md](feedback.md) for exact commands and the board UI path.
 
+## Planning a new Feature while a drain is running
+
+You don't interrupt the drain — **authoring is decoupled from execution**, so you plan
+in a *separate* session while the first Feature keeps draining.
+
+A Claude Code session is a single conversation loop: when one session is acting as the
+orchestrator, it's busy dispatching specialists and waiting on them. To plan at the same
+time, open a **second session** in the same repo and run **plan → refinement** there to
+author the new Feature onto the board. The two sessions never talk to each other — they
+talk to the board.
+
+This is safe by construction:
+
+- **Refinement creates, it doesn't claim.** Planning only adds `New` items; it never
+  touches the Stories the running drain already claimed (`claim_item` / `InDevelopment`),
+  so there's no race.
+- **One-shot drain semantics.** The running orchestrator drains the set that was ready
+  *when it started*. Items you add mid-drain wait for the **next** drain or a concurrent
+  runner — they're never yanked in half-finished. (See
+  [parallel-multi.md](parallel-multi.md).)
+- **The detector** will surface your new Feature as a REFINE/IMPLEMENT candidate on its
+  next scheduled run, so it gets triaged even if you do nothing else.
+
+If you just want to capture intent without an agent, file the Feature/Requirement
+directly as board work items (`az boards work-item create` or the board UI, per
+[feedback.md](feedback.md)) — refinement refines it later and the next drain executes it.
+
+Rule of thumb: **one session executes (orchestrator), another plans (refinement) — the
+board is the hand-off.** It's the same pattern as two people working in parallel.
+
 ## Related
 
 - [Parallel workflow (single person)](parallel-single.md) — the basics when you're the only runner
