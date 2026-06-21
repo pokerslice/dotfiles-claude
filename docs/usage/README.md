@@ -115,6 +115,10 @@ How to restrict Claude Code's filesystem and network access to contain the blast
 
 How dotfiles-claude ensures the integrity and trustworthiness of agent configuration and persistent memory. Covers config integrity (version control + PR/CI + managed settings), memory integrity (background-context-not-instructions + untrusted + rollback), and what's guidance-grade vs enforced.
 
+### [Enforced Approval for High-Risk Actions](../agent-conventions.md#standards-every-agent-honors)
+
+How enforced approval gates for high-risk operations (merge to main, permanent deletes, force-push) preserve autonomy for routine work. See agent-conventions.md and orchestrator.md.
+
 ## Additional resources
 
 - [Work-item schema](../work-item-schema.md) — authoritative WIT/field/state definitions.

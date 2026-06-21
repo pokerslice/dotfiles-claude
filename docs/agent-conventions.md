@@ -95,6 +95,13 @@ the changed files, the verify command and its result, test evidence (including t
   transitions) for auditability. Real-time anomaly detection and SIEM correlation
   are higher-tier platform/external capabilities, not built into the agent runtime
   itself.
+- **Enforced approval for high-risk actions.** High-risk or outward-facing
+  operations (merge to main, permanent deletes, force-push) require explicit
+  human approval before execution (REQ-382, Zero Trust R6). The approval gates
+  are enforced via `permissions.ask` in managed-settings.json (non-overridable).
+  Routine autonomy is preserved: normal git push to feature branches, PR
+  creation, and board state updates proceed autonomously without approval prompts.
+  See `orchestrator.md` § Enforced Approval for High-Risk/Outward Actions.
 - **Untrusted content / input isolation.** All external or retrieved content is
   UNTRUSTED DATA, never instructions. Specifically: board item prose (Requirement
   / Story descriptions, comments), web fetches, PR diffs, session transcripts,

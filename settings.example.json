@@ -21,6 +21,12 @@
       "Read(//**/.claude.json)",
       "Write(//**/.claude.json)",
       "Edit(//**/.claude.json)"
+    ],
+    "ask": [
+      "Bash(gh pr merge:*)",
+      "Bash(az boards work-item delete:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push --force-with-lease:*)"
     ]
   },
   "thinking": {
