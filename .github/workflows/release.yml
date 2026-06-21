@@ -56,7 +56,7 @@ jobs:
           pipeline_id="${{ github.run_id }}"
 
           # Install bats to run requirement tests
-          git clone --depth 1 https://github.com/bats-core/bats-core.git /tmp/bats
+          git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
           export PATH="/tmp/bats/bin:$PATH"
 
           # Run verification write-back (safe dry-run if AZURE_DEVOPS_PAT secret not set)

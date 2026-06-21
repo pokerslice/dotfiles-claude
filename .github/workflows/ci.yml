@@ -25,7 +25,7 @@ jobs:
 
       - name: Install bats
         run: |
-          git clone --depth 1 https://github.com/bats-core/bats-core.git /tmp/bats
+          git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
           echo "/tmp/bats/bin" >> "$GITHUB_PATH"
 
       - name: BATS requirement tests
