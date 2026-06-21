@@ -75,6 +75,16 @@ The efficient feedback loop is the board. File bugs and feature requests as work
 - How to file via the board UI.
 - What happens next (detector → refinement → orchestrator → release).
 
+### [Governance: Centrally-Enforced Managed Settings](governance.md)
+
+How to deploy non-overridable security policy for Claude Code in enterprise or team environments. Covers:
+
+- What managed settings are and how they override user/project settings.
+- OS-level deployment paths (macOS, Linux/WSL, Windows).
+- The enforced policy: mandatory credential-file denies, bypass mode disabled, MCP servers restricted, marketplace sources restricted.
+- How to deploy the template via MDM (Jamf, Intune, Group Policy, Ansible).
+- Stricter options (allowManagedPermissionRulesOnly, strictPluginOnlyCustomization) and why they're not enabled by default.
+
 ## Additional resources
 
 - [Work-item schema](../work-item-schema.md) — authoritative WIT/field/state definitions.

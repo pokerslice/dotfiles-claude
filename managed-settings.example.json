@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(sudo:*)",
+      "Read(secrets.env)",
+      "Write(secrets.env)",
+      "Edit(secrets.env)",
+      "Read(//**/.ssh/**)",
+      "Write(//**/.ssh/**)",
+      "Edit(//**/.ssh/**)",
+      "Read(//**/.aws/**)",
+      "Write(//**/.aws/**)",
+      "Edit(//**/.aws/**)",
+      "Read(//**/.claude.json)",
+      "Write(//**/.claude.json)",
+      "Edit(//**/.claude.json)"
+    ],
+    "disableBypassPermissionsMode": "disable"
+  },
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [
+    "azure-devops"
+  ],
+  "strictKnownMarketplaces": true
+}
