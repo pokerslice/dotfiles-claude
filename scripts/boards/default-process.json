@@ -1,0 +1,34 @@
+{
+  "workItemTypes": {
+    "story": "Agent Enabled User Story",
+    "requirement": "Agent Enabled Requirement",
+    "requirementDelivery": "Agent Requirement Delivery",
+    "epic": "Agent Enabled Epic",
+    "feature": "Agent Enabled Feature",
+    "component": "Component"
+  },
+  "fields": {
+    "targetComponentId": "Custom.targetComponentID",
+    "verificationResult": "Custom.VerificationResult",
+    "verificationMethod": "Custom.VerificationMethod",
+    "verificationDate": "Custom.VerificationDate",
+    "verificationVersion": "Custom.VerificationVersion",
+    "pipelineUrl": "Custom.PipelineUrl",
+    "pipelineId": "Custom.PipelineId",
+    "componentId": "Custom.componentID",
+    "validFrom": "Custom.ValidFrom"
+  },
+  "states": {
+    "storyReady": "New",
+    "storyInProgress": "InDevelopment",
+    "storyDeployed": "Deployed",
+    "storyReleased": "Released",
+    "requirementDraft": "Draft",
+    "requirementReview": "Review",
+    "requirementApproved": "Approved",
+    "rdUnreleased": "Unreleased",
+    "rdReleased": "Released",
+    "rdFailing": "Failing"
+  },
+  "readyTag": "agent-ready"
+}

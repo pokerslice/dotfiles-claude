@@ -19,6 +19,56 @@ for f in ./*.example.json; do
   fi
 done
 
+echo "== Process profiles =="
+# Validate default profile
+f="scripts/boards/default-process.json"
+if [ -f "$f" ]; then
+  if jq empty "$f" >/dev/null 2>&1; then
+    # Check required keys
+    missing_keys=()
+    for key in workItemTypes fields states readyTag; do
+      if ! jq -e ".$key" "$f" >/dev/null 2>&1; then
+        missing_keys+=("$key")
+      fi
+    done
+    if [ ${#missing_keys[@]} -eq 0 ]; then
+      echo "ok:   $f"
+    else
+      echo "FAIL: $f missing keys: ${missing_keys[*]}"
+      fail=1
+    fi
+  else
+    echo "FAIL: $f is not valid JSON"
+    fail=1
+  fi
+else
+  echo "FAIL: $f not found"
+  fail=1
+fi
+
+# Validate repo-specific profile if present
+if [ -f "board-process.json" ]; then
+  f="board-process.json"
+  if jq empty "$f" >/dev/null 2>&1; then
+    # Check required keys
+    missing_keys=()
+    for key in workItemTypes fields states readyTag; do
+      if ! jq -e ".$key" "$f" >/dev/null 2>&1; then
+        missing_keys+=("$key")
+      fi
+    done
+    if [ ${#missing_keys[@]} -eq 0 ]; then
+      echo "ok:   $f"
+    else
+      echo "FAIL: $f missing keys: ${missing_keys[*]}"
+      fail=1
+    fi
+  else
+    echo "FAIL: $f is not valid JSON"
+    fail=1
+  fi
+fi
+
 echo "== Agent frontmatter =="
 while IFS= read -r -d '' f; do
   ferr=0

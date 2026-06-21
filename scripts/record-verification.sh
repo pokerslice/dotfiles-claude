@@ -22,6 +22,13 @@ if ! source "${REPO_ROOT}/scripts/boards/load-config.sh"; then
   exit 1
 fi
 
+# Load process profile (WIT types, fields, states)
+# shellcheck source=/dev/null
+if ! source "${REPO_ROOT}/scripts/boards/load-process.sh"; then
+  echo "ERROR: Failed to load board process profile" >&2
+  exit 1
+fi
+
 # Defaults
 VERSION="${VERIFICATION_VERSION:-}"
 TEST_RESULTS="${TEST_RESULTS_FILE:-}"

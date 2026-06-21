@@ -16,6 +16,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Load process profile first (needed by port.sh)
+# shellcheck source=/dev/null
+if ! source "${SCRIPT_DIR}/boards/load-process.sh"; then
+  echo "detect-candidates: process profile load failed" >&2
+  exit 1
+fi
+
 # Source board port (loads config and adapter)
 # shellcheck source=/dev/null
 if ! source "${SCRIPT_DIR}/boards/port.sh" 2>/dev/null; then
@@ -58,7 +65,7 @@ is_agent_ready() {
   local item_json="$1"
   local tags
   tags="$(echo "$item_json" | jq -r '.fields."System.Tags" // ""')"
-  [[ "$tags" == *"agent-ready"* ]]
+  [[ "$tags" == *"$READY_TAG"* ]]
 }
 
 # -----------------------------------------------------------------------------
@@ -85,7 +92,7 @@ is_requirement_approved() {
   req_json="$(get_item "$req_id" 2>/dev/null)" || return 1
   local state
   state="$(echo "$req_json" | jq -r '.fields."System.State" // ""')"
-  [ "$state" = "Approved" ]
+  [ "$state" = "$STATE_REQ_APPROVED" ]
 }
 
 # -----------------------------------------------------------------------------
@@ -119,10 +126,10 @@ has_passing_rd() {
     child_json="$(get_item "$child_id" 2>/dev/null)" || continue
     local wit
     wit="$(echo "$child_json" | jq -r '.fields."System.WorkItemType" // ""')"
-    if [ "$wit" = "Agent Requirement Delivery" ]; then
+    if [ "$wit" = "$WIT_RD" ]; then
       local state
       state="$(echo "$child_json" | jq -r '.fields."System.State" // ""')"
-      if [ "$state" = "Released" ]; then
+      if [ "$state" = "$STATE_RD_RELEASED" ]; then
         return 0
       fi
     fi
@@ -138,7 +145,7 @@ scan_refinement_candidates() {
   echo "Scanning refinement candidates..." >&2
 
   # 1. Epics/Features with no children
-  local wiql="SELECT [System.Id] FROM WorkItems WHERE ([System.WorkItemType] = 'Epic' OR [System.WorkItemType] = 'Feature') AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  local wiql="SELECT [System.Id] FROM WorkItems WHERE ([System.WorkItemType] = '$WIT_EPIC' OR [System.WorkItemType] = '$WIT_FEATURE') AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
   local result
   result="$(query "$wiql")" || return 0
 
@@ -159,7 +166,7 @@ scan_refinement_candidates() {
   done <<< "$ids"
 
   # 2. Approved Requirements with no delivering Story
-  wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Requirement' AND [System.State] = 'Approved' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_REQUIREMENT' AND [System.State] = '$STATE_REQ_APPROVED' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
   result="$(query "$wiql")" || return 0
   ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
 
@@ -175,7 +182,7 @@ scan_refinement_candidates() {
   done <<< "$ids"
 
   # 3. Stories that are New but NOT agent-ready
-  wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Agent Enabled User Story' AND [System.State] = 'New' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
   result="$(query "$wiql")" || return 0
   ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
 
@@ -198,7 +205,7 @@ scan_implementation_candidates() {
   echo "Scanning implementation candidates..." >&2
 
   # New + agent-ready Stories with an Approved linked Requirement
-  local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Agent Enabled User Story' AND [System.State] = 'New' AND [System.Tags] CONTAINS 'agent-ready' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [System.Tags] CONTAINS '$READY_TAG' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
   local result
   result="$(query "$wiql")" || return 0
 
@@ -230,7 +237,7 @@ scan_coverage_gaps() {
   echo "Scanning coverage gaps..." >&2
 
   # Requirements linked to our component with no delivering Story or no passing RD
-  local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Requirement' AND [Custom.componentID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
+  local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_REQUIREMENT' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
   local result
   result="$(query "$wiql")" || return 0
 
@@ -248,7 +255,7 @@ scan_coverage_gaps() {
     state="$(echo "$item_json" | jq -r '.fields."System.State" // ""')"
 
     # Skip if Requirement is still in early states (not yet approved)
-    if [ "$state" = "New" ] || [ "$state" = "Draft" ]; then
+    if [ "$state" = "$STATE_STORY_READY" ] || [ "$state" = "$STATE_REQ_DRAFT" ]; then
       continue
     fi
 

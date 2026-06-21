@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# load-process.sh — Load per-project board process profile and fail closed when missing/incomplete.
+#
+# Resolves a process profile JSON containing work item types, custom fields, states, and tags
+# specific to the project's process template (e.g., Agile-with-Agent-Support).
+#
+# Resolution order:
+#   1. $BOARD_PROFILE if set (explicit path)
+#   2. board-process.json at git repo root (git rev-parse --show-toplevel)
+#   3. scripts/boards/default-process.json (shipped default for this project)
+#
+# FAIL CLOSED: If a referenced profile file is missing or required keys are absent,
+# prints a clear error and returns non-zero.
+#
+# Exports shell variables for use by board adapters:
+#   WIT_STORY, WIT_REQUIREMENT, WIT_RD, WIT_EPIC, WIT_FEATURE, WIT_COMPONENT
+#   FIELD_TARGET_COMPONENT_ID, FIELD_RESULT, FIELD_METHOD, FIELD_DATE, FIELD_VERSION,
+#   FIELD_PIPELINE_URL, FIELD_PIPELINE_ID, FIELD_COMPONENT_ID, FIELD_VALID_FROM
+#   STATE_STORY_READY, STATE_STORY_IN_PROGRESS, STATE_STORY_DEPLOYED, STATE_STORY_RELEASED,
+#   STATE_REQ_DRAFT, STATE_REQ_REVIEW, STATE_REQ_APPROVED,
+#   STATE_RD_UNRELEASED, STATE_RD_RELEASED, STATE_RD_FAILING
+#   READY_TAG
+#
+# Usage: source this file before calling board adapters.
+set -euo pipefail
+
+# Resolve process profile file location
+_process_profile_file="${BOARD_PROFILE:-}"
+
+if [ -z "$_process_profile_file" ]; then
+  # Try to find git repo root for board-process.json
+  if git rev-parse --show-toplevel >/dev/null 2>&1; then
+    _git_root="$(git rev-parse --show-toplevel)"
+    if [ -f "${_git_root}/board-process.json" ]; then
+      _process_profile_file="${_git_root}/board-process.json"
+    fi
+  fi
+fi
+
+# Fallback to shipped default
+if [ -z "$_process_profile_file" ]; then
+  # Find the default profile relative to this script
+  _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  _process_profile_file="${_script_dir}/default-process.json"
+fi
+
+# Check if profile file exists
+if [ ! -f "$_process_profile_file" ]; then
+  echo "ERROR: Board process profile not found: $_process_profile_file" >&2
+  echo "" >&2
+  echo "Board operations require a process profile JSON containing work item types," >&2
+  echo "custom field names, states, and tags for your Azure DevOps process template." >&2
+  echo "" >&2
+  echo "Create board-process.json at your project root to override the default," >&2
+  echo "or set BOARD_PROFILE=/path/to/profile.json to use a custom location." >&2
+  return 1
+fi
+
+# Validate JSON format
+if ! jq empty "$_process_profile_file" >/dev/null 2>&1; then
+  echo "ERROR: Board process profile is not valid JSON: $_process_profile_file" >&2
+  return 1
+fi
+
+# Extract and validate required keys
+_missing_keys=()
+
+# Work Item Types
+if ! jq -e '.workItemTypes.story' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("workItemTypes.story")
+fi
+if ! jq -e '.workItemTypes.requirement' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("workItemTypes.requirement")
+fi
+if ! jq -e '.workItemTypes.requirementDelivery' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("workItemTypes.requirementDelivery")
+fi
+if ! jq -e '.workItemTypes.epic' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("workItemTypes.epic")
+fi
+if ! jq -e '.workItemTypes.feature' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("workItemTypes.feature")
+fi
+if ! jq -e '.workItemTypes.component' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("workItemTypes.component")
+fi
+
+# Fields
+if ! jq -e '.fields.targetComponentId' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.targetComponentId")
+fi
+if ! jq -e '.fields.verificationResult' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.verificationResult")
+fi
+if ! jq -e '.fields.verificationMethod' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.verificationMethod")
+fi
+if ! jq -e '.fields.verificationDate' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.verificationDate")
+fi
+if ! jq -e '.fields.verificationVersion' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.verificationVersion")
+fi
+if ! jq -e '.fields.pipelineUrl' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.pipelineUrl")
+fi
+if ! jq -e '.fields.pipelineId' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.pipelineId")
+fi
+if ! jq -e '.fields.componentId' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.componentId")
+fi
+if ! jq -e '.fields.validFrom' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("fields.validFrom")
+fi
+
+# States
+if ! jq -e '.states.storyReady' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.storyReady")
+fi
+if ! jq -e '.states.storyInProgress' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.storyInProgress")
+fi
+if ! jq -e '.states.storyDeployed' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.storyDeployed")
+fi
+if ! jq -e '.states.storyReleased' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.storyReleased")
+fi
+if ! jq -e '.states.requirementDraft' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.requirementDraft")
+fi
+if ! jq -e '.states.requirementReview' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.requirementReview")
+fi
+if ! jq -e '.states.requirementApproved' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.requirementApproved")
+fi
+if ! jq -e '.states.rdUnreleased' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.rdUnreleased")
+fi
+if ! jq -e '.states.rdReleased' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.rdReleased")
+fi
+if ! jq -e '.states.rdFailing' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("states.rdFailing")
+fi
+
+# Ready tag
+if ! jq -e '.readyTag' "$_process_profile_file" >/dev/null 2>&1; then
+  _missing_keys+=("readyTag")
+fi
+
+# Check for missing keys
+if [ ${#_missing_keys[@]} -gt 0 ]; then
+  echo "ERROR: Board process profile is incomplete: $_process_profile_file" >&2
+  echo "" >&2
+  echo "Missing required keys:" >&2
+  for key in "${_missing_keys[@]}"; do
+    echo "  - $key" >&2
+  done
+  echo "" >&2
+  echo "See scripts/boards/default-process.json for the required schema." >&2
+  return 1
+fi
+
+# Export all variables from the profile
+export WIT_STORY
+WIT_STORY="$(jq -r '.workItemTypes.story' "$_process_profile_file")"
+export WIT_REQUIREMENT
+WIT_REQUIREMENT="$(jq -r '.workItemTypes.requirement' "$_process_profile_file")"
+export WIT_RD
+WIT_RD="$(jq -r '.workItemTypes.requirementDelivery' "$_process_profile_file")"
+export WIT_EPIC
+WIT_EPIC="$(jq -r '.workItemTypes.epic' "$_process_profile_file")"
+export WIT_FEATURE
+WIT_FEATURE="$(jq -r '.workItemTypes.feature' "$_process_profile_file")"
+export WIT_COMPONENT
+WIT_COMPONENT="$(jq -r '.workItemTypes.component' "$_process_profile_file")"
+
+export FIELD_TARGET_COMPONENT_ID
+FIELD_TARGET_COMPONENT_ID="$(jq -r '.fields.targetComponentId' "$_process_profile_file")"
+export FIELD_RESULT
+FIELD_RESULT="$(jq -r '.fields.verificationResult' "$_process_profile_file")"
+export FIELD_METHOD
+FIELD_METHOD="$(jq -r '.fields.verificationMethod' "$_process_profile_file")"
+export FIELD_DATE
+FIELD_DATE="$(jq -r '.fields.verificationDate' "$_process_profile_file")"
+export FIELD_VERSION
+FIELD_VERSION="$(jq -r '.fields.verificationVersion' "$_process_profile_file")"
+export FIELD_PIPELINE_URL
+FIELD_PIPELINE_URL="$(jq -r '.fields.pipelineUrl' "$_process_profile_file")"
+export FIELD_PIPELINE_ID
+FIELD_PIPELINE_ID="$(jq -r '.fields.pipelineId' "$_process_profile_file")"
+export FIELD_COMPONENT_ID
+FIELD_COMPONENT_ID="$(jq -r '.fields.componentId' "$_process_profile_file")"
+export FIELD_VALID_FROM
+FIELD_VALID_FROM="$(jq -r '.fields.validFrom' "$_process_profile_file")"
+
+export STATE_STORY_READY
+STATE_STORY_READY="$(jq -r '.states.storyReady' "$_process_profile_file")"
+export STATE_STORY_IN_PROGRESS
+STATE_STORY_IN_PROGRESS="$(jq -r '.states.storyInProgress' "$_process_profile_file")"
+export STATE_STORY_DEPLOYED
+STATE_STORY_DEPLOYED="$(jq -r '.states.storyDeployed' "$_process_profile_file")"
+export STATE_STORY_RELEASED
+STATE_STORY_RELEASED="$(jq -r '.states.storyReleased' "$_process_profile_file")"
+export STATE_REQ_DRAFT
+STATE_REQ_DRAFT="$(jq -r '.states.requirementDraft' "$_process_profile_file")"
+export STATE_REQ_REVIEW
+STATE_REQ_REVIEW="$(jq -r '.states.requirementReview' "$_process_profile_file")"
+export STATE_REQ_APPROVED
+STATE_REQ_APPROVED="$(jq -r '.states.requirementApproved' "$_process_profile_file")"
+export STATE_RD_UNRELEASED
+STATE_RD_UNRELEASED="$(jq -r '.states.rdUnreleased' "$_process_profile_file")"
+export STATE_RD_RELEASED
+STATE_RD_RELEASED="$(jq -r '.states.rdReleased' "$_process_profile_file")"
+export STATE_RD_FAILING
+STATE_RD_FAILING="$(jq -r '.states.rdFailing' "$_process_profile_file")"
+
+export READY_TAG
+READY_TAG="$(jq -r '.readyTag' "$_process_profile_file")"
+
+# Profile loaded successfully
+unset _process_profile_file _git_root _script_dir _missing_keys
