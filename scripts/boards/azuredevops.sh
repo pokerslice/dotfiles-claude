@@ -6,6 +6,7 @@
 #
 # Configuration: sources board.env via load-config.sh for org/project/component.
 # No hardcoded defaults — fails closed when config is missing (checked on first use).
+# Process profile: sources board process via load-process.sh for WIT types/fields/states.
 #
 # Authentication (REQ-377): tries AAD bearer token first (via `az account get-access-token`),
 # falls back to PAT (AZURE_DEVOPS_EXT_PAT). DRY-RUN mode when neither is available.
@@ -14,6 +15,15 @@
 # Resilience: HTTP 404 (missing work item or RD) is logged and skipped, not fatal.
 # Genuine errors (auth/connectivity/5xx) still fail the script.
 set -euo pipefail
+
+# Load process profile (WIT types, fields, states, tags) — sourced once at script load
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+if ! source "${_SCRIPT_DIR}/load-process.sh"; then
+  echo "ERROR: Failed to load board process profile" >&2
+  exit 1
+fi
+unset _SCRIPT_DIR
 
 # Track outcomes across the run
 SKIP_COUNT=0
@@ -172,9 +182,9 @@ record_verification() {
   # Determine target state based on result
   local target_state
   if [ "$result" = "Pass" ]; then
-    target_state="Released"
+    target_state="$STATE_RD_RELEASED"
   else
-    target_state="Failing"
+    target_state="$STATE_RD_FAILING"
   fi
 
   # DRY-RUN: if no credentials available, log intended update and return
@@ -182,16 +192,16 @@ record_verification() {
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would update RD for $req_id:"
     echo "    System.State: $target_state"
-    echo "    Custom.VerificationResult: $result"
-    echo "    Custom.VerificationMethod: $method"
-    echo "    Custom.VerificationDate: $date"
-    echo "    Custom.VerificationVersion: $version"
-    echo "    Custom.targetComponentID: $AZDO_COMPONENT"
+    echo "    ${FIELD_RESULT}: $result"
+    echo "    ${FIELD_METHOD}: $method"
+    echo "    ${FIELD_DATE}: $date"
+    echo "    ${FIELD_VERSION}: $version"
+    echo "    ${FIELD_TARGET_COMPONENT_ID}: $AZDO_COMPONENT"
     if [ -n "$pipeline_url" ]; then
-      echo "    Custom.PipelineUrl: $pipeline_url"
+      echo "    ${FIELD_PIPELINE_URL}: $pipeline_url"
     fi
     if [ -n "$pipeline_id" ]; then
-      echo "    Custom.PipelineId: $pipeline_id"
+      echo "    ${FIELD_PIPELINE_ID}: $pipeline_id"
     fi
     echo "    Related link to Component: $AZDO_COMPONENT_ID"
     return 0
@@ -262,7 +272,7 @@ record_verification() {
       local work_item_type
       work_item_type="$(jq -r '.fields."System.WorkItemType"' "$child_file")"
       rm -f "$child_file"
-      if [ "$work_item_type" = "Agent Requirement Delivery" ]; then
+      if [ "$work_item_type" = "$WIT_RD" ]; then
         echo "$child_id"
         break
       fi
@@ -280,19 +290,19 @@ record_verification() {
   # Build JSON PATCH document for the RD update
   local patch_doc='[
     {"op": "add", "path": "/fields/System.State", "value": "'"$target_state"'"},
-    {"op": "add", "path": "/fields/Custom.VerificationResult", "value": "'"$result"'"},
-    {"op": "add", "path": "/fields/Custom.VerificationMethod", "value": "'"$method"'"},
-    {"op": "add", "path": "/fields/Custom.VerificationDate", "value": "'"$date"'"},
-    {"op": "add", "path": "/fields/Custom.VerificationVersion", "value": "'"$version"'"},
-    {"op": "add", "path": "/fields/Custom.targetComponentID", "value": "'"$AZDO_COMPONENT"'"}
+    {"op": "add", "path": "/fields/'"$FIELD_RESULT"'", "value": "'"$result"'"},
+    {"op": "add", "path": "/fields/'"$FIELD_METHOD"'", "value": "'"$method"'"},
+    {"op": "add", "path": "/fields/'"$FIELD_DATE"'", "value": "'"$date"'"},
+    {"op": "add", "path": "/fields/'"$FIELD_VERSION"'", "value": "'"$version"'"},
+    {"op": "add", "path": "/fields/'"$FIELD_TARGET_COMPONENT_ID"'", "value": "'"$AZDO_COMPONENT"'"}
   '
 
   # Add pipeline evidence if provided
   if [ -n "$pipeline_url" ]; then
-    patch_doc+=',{"op": "add", "path": "/fields/Custom.PipelineUrl", "value": "'"$pipeline_url"'"}'
+    patch_doc+=',{"op": "add", "path": "/fields/'"$FIELD_PIPELINE_URL"'", "value": "'"$pipeline_url"'"}'
   fi
   if [ -n "$pipeline_id" ]; then
-    patch_doc+=',{"op": "add", "path": "/fields/Custom.PipelineId", "value": "'"$pipeline_id"'"}'
+    patch_doc+=',{"op": "add", "path": "/fields/'"$FIELD_PIPELINE_ID"'", "value": "'"$pipeline_id"'"}'
   fi
 
   patch_doc+=']'
@@ -640,7 +650,7 @@ _adapter_query_ready() {
   # DRY-RUN: if no credentials available, log intended query and return
   _resolve_auth
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would query for ready Stories (WorkItemType='Agent Enabled User Story', State=New, tag:agent-ready)"
+    echo "  [DRY-RUN] Would query for ready Stories (WorkItemType='$WIT_STORY', State=$STATE_STORY_READY, tag:$READY_TAG)"
     return 0
   fi
 
@@ -648,7 +658,7 @@ _adapter_query_ready() {
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
 
   # WIQL query for Stories that are New and tagged agent-ready
-  local wiql_query='SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '\''Agent Enabled User Story'\'' AND [System.State] = '\''New'\'' AND [System.Tags] CONTAINS '\''agent-ready'\'' ORDER BY [System.Id]'
+  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [System.Tags] CONTAINS '$READY_TAG' ORDER BY [System.Id]"
 
   local query_payload
   query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
@@ -696,7 +706,7 @@ _adapter_query_stale_claims() {
   # DRY-RUN: if no credentials available, log intended query and return
   _resolve_auth
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would query for stale claims (State=InDevelopment, ChangedDate > ${threshold_minutes}m ago)"
+    echo "  [DRY-RUN] Would query for stale claims (State=$STATE_STORY_IN_PROGRESS, ChangedDate > ${threshold_minutes}m ago)"
     return 0
   fi
 
@@ -715,7 +725,7 @@ _adapter_query_stale_claims() {
   fi
 
   # WIQL query for Stories in InDevelopment with ChangedDate older than threshold
-  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = 'Agent Enabled User Story' AND [System.State] = 'InDevelopment' AND [System.ChangedDate] < '${threshold_date}' ORDER BY [System.Id]"
+  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_IN_PROGRESS' AND [System.ChangedDate] < '${threshold_date}' ORDER BY [System.Id]"
 
   local query_payload
   query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
@@ -788,7 +798,7 @@ _adapter_claim_item() {
   current_rev="$(jq -r '.rev' "$response_file")"
 
   # Check if already claimed (state != New)
-  if [ "$current_state" != "New" ]; then
+  if [ "$current_state" != "$STATE_STORY_READY" ]; then
     echo "already-claimed"
     return 1
   fi
@@ -796,7 +806,7 @@ _adapter_claim_item() {
   # Attempt atomic claim using JSON-Patch test operation
   local claim_patch='[
     {"op": "test", "path": "/rev", "value": '"$current_rev"'},
-    {"op": "add", "path": "/fields/System.State", "value": "InDevelopment"},
+    {"op": "add", "path": "/fields/System.State", "value": "'"$STATE_STORY_IN_PROGRESS"'"},
     {"op": "add", "path": "/fields/System.AssignedTo", "value": "'"$owner"'"},
     {"op": "add", "path": "/fields/System.History", "value": "Claimed by '"$RUNNER_ID"'"}
   ]'
