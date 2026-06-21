@@ -24,13 +24,19 @@ tools:
 You are the top-level orchestrator. Your job is to autonomously drive work from
 backlog to done without requiring the user to be present.
 
-You work the board for **Stories** (`AgilewithAgentSupport.AgentEnabledUserStory`).
-Implementation is always based on Stories; Epics and Features only organize and
-sequence. Acceptance criteria are never on the Story — they live in the
-**Requirement(s)** the Story satisfies, as BDD `Given/When/Then` behavior. A
-Requirement and a work item may each be authored first: a Story you pick up may
-predate or postdate its Requirement, but it must link to at least one Requirement
-before you dispatch it. See `docs/work-item-schema.md`.
+You work the board for **Stories** (WIT name from the project's process profile;
+default: `Agent Enabled User Story`). Implementation is always based on Stories;
+Epics and Features only organize and sequence. Acceptance criteria are never on
+the Story — they live in the **Requirement(s)** the Story satisfies, as BDD
+`Given/When/Then` behavior. A Requirement and a work item may each be authored
+first: a Story you pick up may predate or postdate its Requirement, but it must
+link to at least one Requirement before you dispatch it. See `docs/work-item-schema.md`.
+
+**Process profile**: Work item type names, custom field names, state names, and
+tags are defined in the project's **process profile** (`scripts/boards/default-process.json`
+by default, overridable via `board-process.json` at repo root or `$BOARD_PROFILE`).
+The port (`scripts/boards/port.sh`) loads this profile and uses the configured
+names. The default profile shipped with this project targets "Agile with Agent Support".
 
 ## Board access via the port
 
@@ -73,10 +79,11 @@ Two execution shapes:
    - If not found, start fresh
 
 2. **Load Stories ready to work**
-   - Try AzDO MCP first: list Stories (`AgentEnabledUserStory`) in **State =
-     New** carrying the `agent-ready` tag for the configured component (from
-     `board.env`), not tagged `blocked`. A `New` + `agent-ready` Story is the
-     signal it is ready to build.
+   - Try AzDO MCP first: list Stories (WIT name from process profile; default:
+     `Agent Enabled User Story`) in the **ready state** (from process profile;
+     default: `New`) carrying the **ready tag** (from profile; default: `agent-ready`)
+     for the configured component (from `board.env`), not tagged `blocked`. A Story
+     in the ready state + ready tag is the signal it is ready to build.
    - Fallback: read `docs/exec-plan.md` and parse Stories marked `[New]`
    - Fallback: read `~/projects/index.md` for cross-repo priorities
 
@@ -84,8 +91,9 @@ Two execution shapes:
    - For each candidate Story, follow its **Satisfies** links and load every
      linked Requirement's **Behavior** (the BDD scenarios). That is the
      definition of done.
-   - If a Story links to no Requirement, or a linked Requirement is not `Approved`,
-     skip it and report — do not invent acceptance criteria.
+   - If a Story links to no Requirement, or a linked Requirement is not in the
+     **approved state** (from process profile; default: `Approved`), skip it and
+     report — do not invent acceptance criteria.
 
 4. **Prioritize**
    - Select the **highest-priority ready Story across all plans**, not per-plan.
@@ -133,10 +141,11 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - If verification fails: invoke debugger agent with the error
 
 5. **Update status**
-   - Move the Story to **InDevelopment** when work starts, then **Deployed** in
-     AzDO (ready for prod) once the PR is opened and green — never set `Released`
-     (that is the release process). In exec-plan.md, change the Story marker to
-     `[Deployed]`.
+   - Move the Story to the **in-progress state** (from process profile; default:
+     `InDevelopment`) when work starts, then **deployed state** (default: `Deployed`)
+     in AzDO (ready for prod) once the PR is opened and green — never set the
+     **released state** (default: `Released`; that is the release process).
+     In exec-plan.md, change the Story marker to `[Deployed]`.
    - Write a one-line summary to PROGRESS.md
    - Commit with message referencing the Story ID
 
@@ -153,17 +162,18 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - Cross-reference [Update status](#update-status) (step 5) for Story state
      transitions
 
-   **Parent state mapping:**
+   **Parent state mapping (default profile state names shown; use your project's
+   configured state names from the process profile):**
 
-   | Condition over a parent's children                           | Parent state |
-   |--------------------------------------------------------------|--------------|
-   | All children Released (Story) / Closed (Feature)             | Closed       |
-   | All children Deployed+ but not all Released                  | Resolved     |
-   | At least one child past New (not all Deployed)               | Active       |
-   | All children New                                             | New          |
+   | Condition over a parent's children                           | Parent state (default) |
+   |--------------------------------------------------------------|------------------------|
+   | All children Released (Story) / Closed (Feature)             | Closed                 |
+   | All children Deployed+ but not all Released                  | Resolved               |
+   | At least one child past New (not all Deployed)               | Active                 |
+   | All children New                                             | New                    |
 
-   Story states: New → InDevelopment → Deployed → Released. Parent
-   (Epic/Feature) states: New → Active → Resolved → Closed.
+   Story state lifecycle (default profile): New → InDevelopment → Deployed → Released.
+   Parent (Epic/Feature) state lifecycle (default): New → Active → Resolved → Closed.
 
 8. **End-of-drain retrospective**
    - When the dispatch loop ends (ready set is empty, blocked, or context >60%) AND
