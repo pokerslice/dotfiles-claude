@@ -175,10 +175,15 @@ also carries its own `Related` link to that Component).
 
 State: `Unreleased → Released → Failing → Retired`.
 
-**Do not use** on the RD (overlapping/legacy — kept out of the contract):
-`Custom.ComponentIDs` (picklist; can't include new components),
+**Removed from the process** (minimal-process trim, 2026-06-21 — Epic 430): every custom
+WIT previously carried the same ~60 shared `Custom.*` fields. The unused ones were detached,
+leaving only the fields above. Gone from the RD include `Custom.ComponentIDs`,
 `Custom.targetComponentName`, `Custom.CorrelationId`, `Custom.Version`,
-`Custom.LatestVersion`, `Custom.LastVerified` (duplicate of `VerificationDate`).
+`Custom.LatestVersion`, `Custom.LastVerified`. After the trim: the **RD** keeps the 7 fields
+above; the **Requirement** keeps `targetComponentID` + `ValidFrom`; the **Component** keeps
+`targetComponentID` + `ComponentOwner` + `BusinessApplication` + `RepoUrl`; and **Epic /
+Feature / Story** carry **no** custom fields (System.* only). See
+`docs/azdo-optimization-plan.md`.
 
 ### How the RD is filled
 
