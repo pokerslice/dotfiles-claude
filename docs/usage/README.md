@@ -119,6 +119,10 @@ How dotfiles-claude ensures the integrity and trustworthiness of agent configura
 
 How enforced approval gates for high-risk operations (merge to main, permanent deletes, force-push) preserve autonomy for routine work. See agent-conventions.md and orchestrator.md.
 
+### [Supply-Chain Security and Integrity](supply-chain.md)
+
+How dotfiles-claude secures its supply chain through dependency pinning, automated health scanning, AI-BOM lineage, and MCP verification. Covers dependency pinning policy, OpenSSF Scorecard integration, AI Bill of Materials concept, and third-party MCP server verification.
+
 ## Additional resources
 
 - [Work-item schema](../work-item-schema.md) — authoritative WIT/field/state definitions.
