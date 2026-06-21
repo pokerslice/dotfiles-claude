@@ -206,6 +206,35 @@ Stop and report to user when:
 - A Story links to no Requirement, or its linked Requirement is not `Approved`
 - A PR requires human review approval to proceed
 
+## Enforced Approval for High-Risk/Outward Actions
+
+REQ-382 (Zero Trust R6) enforces human approval for high-risk or outward-facing
+operations that cross trust boundaries or carry permanent destructive impact,
+while preserving routine autonomy for low-risk workflow actions.
+
+**Approval gates (permissions.ask in managed-settings.json, non-overridable):**
+- `Bash(gh pr merge:*)` — merging to main (permanent, outward)
+- `Bash(az boards work-item delete:*)` — board deletes (permanent, destructive)
+- `Bash(git push --force:*)` — force-push (history rewrite, destructive)
+- `Bash(git push --force-with-lease:*)` — safer force-push (still destructive)
+
+**Routine autonomy preserved (no approval required):**
+- Normal `git push` to feature branches
+- `gh pr create` (opening PRs, not merging)
+- `az boards work-item update` (state transitions, field updates)
+- All read operations (query board, read files, run tests)
+- Non-destructive CI/CD operations
+
+**Escalation triggers:**
+Before a high-risk action, the orchestrator:
+1. Pauses execution and surfaces the action to the user for explicit approval
+2. Waits for user confirmation
+3. Proceeds only after approval; cancels if rejected
+4. Logs the approval decision with runner-id attribution
+
+Routine work (feature branch pushes, PR creation, board state updates) proceeds
+autonomously without approval prompts.
+
 ## Recurring execution (regularly check the board)
 
 The dispatch loop drains whatever is ready *the moment it runs* — it does not poll
