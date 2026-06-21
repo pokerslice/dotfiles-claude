@@ -232,7 +232,7 @@ Before working a selected Story, the orchestrator **must claim it atomically** v
 the board port:
 
 ```sh
-scripts/boards/port.sh claim_item <story-id> <runner-id>
+scripts/boards/port.sh claim_item <story-id> [runner-id]
 ```
 
 - **Exit 0 (claimed)**: proceed with dispatch.
@@ -245,10 +245,15 @@ runner in a single conditional PATCH (JSON-Patch `test` on revision). If another
 runner or the board UI modified the item concurrently, the PATCH fails with HTTP
 409 and the claim returns `already-claimed`.
 
-**Runner-id convention:** use a stable identifier that distinguishes concurrent
-runners — e.g. `$(hostname)-$$` (hostname + PID), a CI job ID, or a user-provided
-session tag. The runner-id is written to `System.AssignedTo` and can be used to
-identify abandoned claims (see below).
+**Runner identity (`RUNNER_ID`):** The adapter defaults the runner identity to
+`${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}` — an environment override,
+Claude session ID if present, or hostname-PID as fallback. Set `export RUNNER_ID=<unique>`
+per session to override (e.g., `alice-mbp` or a CI job ID). If `claim_item` is
+called without an explicit owner argument, it uses `RUNNER_ID` as the owner.
+Subagents launched during a drain **inherit** the session's `RUNNER_ID` (no
+per-subagent identity). The runner-id is written to `System.AssignedTo` and recorded
+in `System.History` for attribution. Note: today all runners share one AzDO auth
+identity (PAT or AAD token); see Zero Trust Epic 376 for true per-identity auth.
 
 ### Stale-claim detection and reclamation
 

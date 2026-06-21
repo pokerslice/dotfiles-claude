@@ -3,6 +3,11 @@
 # REQ-285 — "Release records verification evidence on each delivered requirement"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
+setup() {
+  # Prevent live AAD token acquisition (hermetic test safety)
+  export AZDO_DISABLE_AAD=1
+}
+
 @test "REQ-285: record-verification.sh exists and is executable" {
   [ -f "${REPO_ROOT}/scripts/record-verification.sh" ]
   [ -x "${REPO_ROOT}/scripts/record-verification.sh" ]

@@ -9,6 +9,9 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 # vars these tests expect to be absent (false failures only in that context).
 setup() {
   unset BOARD_PLATFORM AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID BOARD_CONFIG AZURE_DEVOPS_EXT_PAT
+
+  # Prevent live AAD token acquisition (hermetic test safety)
+  export AZDO_DISABLE_AAD=1
 }
 
 @test "REQ-364: load-config.sh errors when board.env does not exist" {

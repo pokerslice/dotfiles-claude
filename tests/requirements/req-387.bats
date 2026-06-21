@@ -8,6 +8,11 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 USAGE_DIR="${REPO_ROOT}/docs/usage"
 
+setup() {
+  # Prevent live AAD token acquisition (hermetic test safety)
+  export AZDO_DISABLE_AAD=1
+}
+
 # -----------------------------------------------------------------------------
 # Story 391: Single-person parallel workflow doc
 # -----------------------------------------------------------------------------

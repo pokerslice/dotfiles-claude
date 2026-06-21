@@ -3,6 +3,11 @@
 # REQ-363 — "Board targeting comes from per-project configuration"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
+setup() {
+  # Prevent live AAD token acquisition (hermetic test safety)
+  export AZDO_DISABLE_AAD=1
+}
+
 @test "REQ-363: load-config.sh exists" {
   [ -f "${REPO_ROOT}/scripts/boards/load-config.sh" ]
 }
