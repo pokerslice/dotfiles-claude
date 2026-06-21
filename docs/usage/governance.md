@@ -143,8 +143,84 @@ del "C:\Program Files\ClaudeCode\managed-settings.json"
 
 Users' `~/.claude/settings.json` will remain intact and will take effect once the managed settings are removed.
 
+## Acceptable and prohibited agent actions
+
+This section documents what agents may and may not do, regardless of user or project settings. These rules are the baseline for all agent activity; stricter project-specific rules may be layered on top.
+
+### Acceptable agent actions
+
+Agents are permitted to:
+
+- **Read and write code** — create, edit, and delete source files, tests, configuration, and documentation within the project scope.
+- **Run tests and verification** — invoke test frameworks, linters, formatters, and other quality tools.
+- **Open PRs and commit changes** — create commits, push branches, and open pull requests for review (subject to pre-commit hooks and signing requirements).
+- **Query and update the board** — read work items, claim items (via atomic assignment), update state and fields, and write verification evidence to Requirement Deliveries.
+- **Invoke approved MCP servers** — connect to MCP servers on the `allowedMcpServers` list (e.g., `azure-devops`) for board operations and external integrations.
+- **Install project dependencies** — run `npm install`, `pip install`, `cargo build`, etc., to satisfy project build requirements.
+- **Read public documentation and configuration** — access README, docs/, CI config, and other non-sensitive project files.
+
+### Prohibited agent actions
+
+Agents are prohibited from:
+
+- **Accessing credential files** — reading, writing, or editing `secrets.env`, `~/.ssh/**`, `~/.aws/**`, `~/.claude.json`, or any file matched by the managed `permissions.deny` list.
+- **Running privileged commands** — invoking `sudo`, `su`, or any command that escalates privileges (blocked by `Bash(sudo:*)` deny rule).
+- **Bypassing permission prompts** — using `--dangerously-skip-permissions` or enabling bypass mode (blocked by `permissions.disableBypassPermissionsMode: "disable"`).
+- **Connecting to unapproved MCP servers** — loading MCP servers not on the `allowedMcpServers` list (blocked by `allowManagedMcpServersOnly: true`).
+- **Installing untrusted plugins** — downloading plugins or extensions from sources not in `strictKnownMarketplaces` (blocked by `strictKnownMarketplaces: true`).
+- **Modifying managed settings** — editing or removing `managed-settings.json` from the OS-level path (file is owned by root or deployed via MDM; not writable by agents or users).
+- **Force-pushing to main/master** — running `git push --force` on protected branches (should be blocked by branch protection rules; agents should never attempt this).
+- **Skipping hooks or signing** — using `--no-verify`, `--no-gpg-sign`, or other flags to bypass pre-commit hooks or commit signing requirements.
+
+Violations of these prohibitions may indicate prompt injection, misconfiguration, or a compromised agent session. See [incident-response.md](incident-response.md) for the containment and recovery procedure.
+
+## Shadow AI policy
+
+**Use the sanctioned configuration.** The dotfiles-claude agent configuration is the organization's approved AI tooling for board-driven development. Do not use unmanaged or shadow AI tools alongside or in place of this system.
+
+### What is shadow AI?
+
+Shadow AI is the use of AI tools or services that are:
+
+- **Not approved** by the organization's security or engineering leadership.
+- **Not governed** by the managed settings, deny-list, or observability infrastructure.
+- **Not traceable** via the board audit trail or OpenTelemetry traces.
+
+Examples of shadow AI that violate this policy:
+
+- **Personal ChatGPT accounts** used to generate code or work item descriptions for board items, bypassing the agent runtime's deny-list and observability.
+- **Unapproved LLM plugins** or editor extensions that access the repository or board outside the dotfiles-claude configuration.
+- **Locally-modified agent scripts** (`~/.claude/agents/*`) that disable managed settings, bypass permission prompts, or exfiltrate data.
+- **Third-party MCP servers** not on the `allowedMcpServers` list, connected via local settings overrides.
+
+### Why is shadow AI prohibited?
+
+Shadow AI creates ungoverned risk:
+
+- **No deny-list enforcement** — personal LLM accounts or unapproved tools do not honor the managed `permissions.deny` rules, so they may read or leak credential files.
+- **No attribution** — actions taken via shadow AI are not stamped with `RUNNER_ID` or logged in `System.History`, so incidents cannot be traced.
+- **No observability** — telemetry traces do not capture shadow AI tool calls, so forensics and anomaly detection are blind.
+- **Supply-chain risk** — unapproved plugins or MCP servers may be malicious, outdated, or poorly vetted.
+
+### Enforcement
+
+If you need an AI capability not provided by the sanctioned dotfiles-claude configuration:
+
+1. **File a Requirement** on the board (see [feedback.md](feedback.md)) requesting the new capability.
+2. **Wait for approval and delivery** via the normal refinement → orchestrator → release pipeline.
+3. **Do not install or use unapproved tools** in the meantime.
+
+Violations of the shadow AI policy may result in:
+
+- Revocation of board access (PAT revoked).
+- Removal from the runner roster.
+- Escalation to security or compliance teams.
+
+If you discover someone using shadow AI (e.g., a teammate sharing LLM-generated code that bypassed the agent runtime), report it to your team lead or security contact. Do not attempt to investigate or remediate on your own — follow the [incident-response.md](incident-response.md) runbook.
+
 ## Related
 
 - [Install and setup](install.md) — per-user settings and PAT configuration
 - [settings.example.json](../../settings.example.json) — user-level deny-list posture (the base policy this builds on)
 - [Agent conventions](../agent-conventions.md) — shared contract for specialist agents
+- [Incident response](incident-response.md) — containment and recovery for agent compromise or security events

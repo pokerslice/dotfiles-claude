@@ -88,6 +88,18 @@ How to deploy non-overridable security policy for Claude Code in enterprise or t
 - The enforced policy: mandatory credential-file denies, bypass mode disabled, MCP servers restricted, marketplace sources restricted.
 - How to deploy the template via MDM (Jamf, Intune, Group Policy, Ansible).
 - Stricter options (allowManagedPermissionRulesOnly, strictPluginOnlyCustomization) and why they're not enabled by default.
+- Acceptable and prohibited agent actions.
+- Shadow AI policy (use the sanctioned config; no unmanaged side installs).
+
+### [Incident Response: Agent Compromise or Security Event](incident-response.md)
+
+Actionable runbook for responding to a suspected agent compromise or security incident. Covers:
+
+- Detection signals (unauthorized board updates, credential-file access attempts, anomalous tool invocations).
+- Immediate containment (revoke/rotate PAT, sign out az/kill tokens, disable the runner, stop scheduled workflows, reclaim active claims).
+- Scope assessment (review board History attribution, git/PR history, telemetry traces).
+- Recovery (revert commits, roll back board state, restore from backup, re-run verification tests).
+- Postmortem template and prevention checklist.
 
 ### [Sandboxing: Blast-Radius Containment](sandboxing.md)
 
