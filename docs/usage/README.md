@@ -75,6 +75,10 @@ The efficient feedback loop is the board. File bugs and feature requests as work
 - How to file via the board UI.
 - What happens next (detector → refinement → orchestrator → release).
 
+### [Observability and Audit Logging](observability.md)
+
+How to enable and interpret agent activity observability for security, debugging, and traceability. Covers enabling Claude Code OpenTelemetry, what gets captured (tool calls, timing, attribution via RUNNER_ID and System.History), and what's deferred to platform/external SIEM.
+
 ### [Governance: Centrally-Enforced Managed Settings](governance.md)
 
 How to deploy non-overridable security policy for Claude Code in enterprise or team environments. Covers:
