@@ -85,6 +85,16 @@ How to deploy non-overridable security policy for Claude Code in enterprise or t
 - How to deploy the template via MDM (Jamf, Intune, Group Policy, Ansible).
 - Stricter options (allowManagedPermissionRulesOnly, strictPluginOnlyCustomization) and why they're not enabled by default.
 
+### [Sandboxing: Blast-Radius Containment](sandboxing.md)
+
+How to restrict Claude Code's filesystem and network access to contain the blast radius if an agent is compromised or makes a mistake. Covers:
+
+- What sandboxing does (filesystem + network isolation).
+- Filesystem and network allowlists.
+- How the workflow's hosts (Azure DevOps, GitHub, GitHub CDN) are covered.
+- The autonomy caveat (incomplete allowlists break runs).
+- Managed enforcement options (allowManagedDomainsOnly, allowManagedReadPathsOnly).
+
 ## Additional resources
 
 - [Work-item schema](../work-item-schema.md) — authoritative WIT/field/state definitions.
