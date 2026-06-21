@@ -99,6 +99,10 @@ How to restrict Claude Code's filesystem and network access to contain the blast
 - The autonomy caveat (incomplete allowlists break runs).
 - Managed enforcement options (allowManagedDomainsOnly, allowManagedReadPathsOnly).
 
+### [Config and Memory Integrity](integrity.md)
+
+How dotfiles-claude ensures the integrity and trustworthiness of agent configuration and persistent memory. Covers config integrity (version control + PR/CI + managed settings), memory integrity (background-context-not-instructions + untrusted + rollback), and what's guidance-grade vs enforced.
+
 ## Additional resources
 
 - [Work-item schema](../work-item-schema.md) — authoritative WIT/field/state definitions.
