@@ -15,7 +15,7 @@
     "verificationVersion": "Custom.VerificationVersion",
     "pipelineUrl": "Custom.PipelineUrl",
     "pipelineId": "Custom.PipelineId",
-    "componentId": "Custom.componentID",
+    "componentId": "Custom.targetComponentID",
     "validFrom": "Custom.ValidFrom"
   },
   "states": {

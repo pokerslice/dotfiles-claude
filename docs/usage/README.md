@@ -75,6 +75,19 @@ The efficient feedback loop is the board. File bugs and feature requests as work
 - How to file via the board UI.
 - What happens next (detector → refinement → orchestrator → release).
 
+### [Team Boards: One Board per Team via Area Path](team-boards.md)
+
+How to give each team its own board in a shared project by mapping team → Area Path, without
+forking the process or the agent backlog. Covers the Area-Path-as-team rule, adding a team,
+authoring items into a team's area, cross-team rollups, and how team scoping combines with
+component filtering.
+
+### [Component Filtering: The Cross-Cutting "What" Axis](component-filtering.md)
+
+How to filter boards and backlogs by component (a CMDB CI), treated as a cross-cutting dimension
+via `Custom.targetComponentID` rather than Area Path. Covers saved queries, board filters/columns,
+the optional `comp:<id>` tag, and combining the team (who) and component (what) axes.
+
 ### [Observability and Audit Logging](observability.md)
 
 How to enable and interpret agent activity observability for security, debugging, and traceability. Covers enabling Claude Code OpenTelemetry, what gets captured (tool calls, timing, attribution via RUNNER_ID and System.History), and what's deferred to platform/external SIEM.
