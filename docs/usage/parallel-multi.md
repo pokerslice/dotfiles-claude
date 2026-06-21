@@ -22,13 +22,35 @@ If two runners select the same Story and call `claim_item` simultaneously, **onl
 
 ## Runner-id convention
 
-Each runner needs a stable identifier so you can tell who claimed a Story. Use:
+Each runner needs a stable identifier so you can tell who claimed a Story. The
+adapter defaults the runner identity to:
 
-- **Hostname + PID**: `$(hostname)-$$` (distinguishes concurrent processes on the same or different machines)
-- **CI job ID**: `${{ github.run_id }}` (GitHub Actions), `$BUILD_BUILDID` (Azure Pipelines)
-- **User-provided session tag**: `--runner-id kjell-laptop` (manual override)
+```
+${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}
+```
 
-The runner-id is written to `System.AssignedTo` when the claim succeeds, so the board UI shows who is working each Story.
+This resolves in priority order:
+1. **`RUNNER_ID`** environment variable (explicit override)
+2. **`CLAUDE_SESSION_ID`** (set by Claude when available)
+3. **`hostname-PID`** (fallback: distinguishes concurrent processes)
+
+Set `export RUNNER_ID=<unique>` per session to override:
+
+- **Manual session**: `export RUNNER_ID=kjell-laptop` (distinguishes your local runs)
+- **CI job ID**: `export RUNNER_ID=${{ github.run_id }}` (GitHub Actions) or `export RUNNER_ID=$BUILD_BUILDID` (Azure Pipelines)
+
+The runner-id is written to `System.AssignedTo` when the claim succeeds, so the
+board UI shows who is working each Story. It is also recorded in `System.History`
+for all create/update/claim operations, making mutations attributable to the session.
+
+**Subagent inheritance:** When the orchestrator launches specialist subagents
+during a drain, those subagents **inherit** the session's `RUNNER_ID` — there is
+no per-subagent identity. All work in a drain is attributed to the top-level runner.
+
+**Logical vs. physical identity:** Today, all runners share one AzDO authentication
+identity (PAT or AAD token). `RUNNER_ID` is a **logical** session identifier for
+attribution and claim tracking. See Zero Trust Epic 376 for true per-identity auth
+(unique credentials per runner).
 
 ## Assignment-aware selection
 

@@ -13,6 +13,9 @@ setup() {
   unset AZDO_COMPONENT
   unset AZDO_COMPONENT_ID
 
+  # Prevent live AAD token acquisition (hermetic test safety)
+  export AZDO_DISABLE_AAD=1
+
   # Create temp directory for stubs
   STUBDIR="$(mktemp -d)"
   export STUBDIR

@@ -7,8 +7,9 @@
 # Configuration: sources board.env via load-config.sh for org/project/component.
 # No hardcoded defaults — fails closed when config is missing (checked on first use).
 #
-# DRY-RUN mode: when AZURE_DEVOPS_EXT_PAT is unset/empty, logs intended updates
-# without making API calls. Keeps CI green without requiring secrets.
+# Authentication (REQ-377): tries AAD bearer token first (via `az account get-access-token`),
+# falls back to PAT (AZURE_DEVOPS_EXT_PAT). DRY-RUN mode when neither is available.
+# Set AZDO_DISABLE_AAD=1 to skip AAD and use only PAT (useful for hermetic tests).
 #
 # Resilience: HTTP 404 (missing work item or RD) is logged and skipped, not fatal.
 # Genuine errors (auth/connectivity/5xx) still fail the script.
@@ -21,6 +22,40 @@ ERROR_COUNT=0
 # Azure DevOps API version
 AZDO_API_VERSION="7.1"
 
+# Authentication cache (resolved once per run)
+_AZDO_AUTH_HEADER=""
+
+# Runner identity (for attribution and claim ownership)
+RUNNER_ID="${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}"
+
+# _resolve_auth — resolve authentication header (once per run)
+# Returns: sets _AZDO_AUTH_HEADER to either "Authorization: Bearer <token>", "PAT", or "DRY-RUN"
+# Exit: 0 always (DRY-RUN when no credentials available)
+_resolve_auth() {
+  # Already resolved
+  [ -n "$_AZDO_AUTH_HEADER" ] && return 0
+
+  # Try AAD bearer token first (unless explicitly disabled)
+  if [ "${AZDO_DISABLE_AAD:-}" != "1" ] && command -v az >/dev/null 2>&1; then
+    local aad_token
+    aad_token="$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv 2>/dev/null || true)"
+    if [ -n "$aad_token" ]; then
+      _AZDO_AUTH_HEADER="Authorization: Bearer $aad_token"
+      return 0
+    fi
+  fi
+
+  # Fallback to PAT (basic auth, no header needed — will use -u :PAT)
+  if [ -n "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    _AZDO_AUTH_HEADER="PAT"
+    return 0
+  fi
+
+  # DRY-RUN: no credentials available
+  _AZDO_AUTH_HEADER="DRY-RUN"
+  return 0
+}
+
 # _check_config — verify required config is loaded (called by functions that need it)
 _check_config() {
   if [ -z "${AZDO_ORG:-}" ] || [ -z "${AZDO_PROJECT:-}" ] || [ -z "${AZDO_COMPONENT:-}" ] || [ -z "${AZDO_COMPONENT_ID:-}" ]; then
@@ -29,6 +64,8 @@ _check_config() {
     echo "Expected variables: AZDO_ORG, AZDO_PROJECT, AZDO_COMPONENT, AZDO_COMPONENT_ID" >&2
     return 2
   fi
+  # Resolve auth on first config check
+  _resolve_auth
 }
 
 # classify_http_status — determine outcome for an HTTP status code
@@ -74,7 +111,13 @@ http_get() {
   local context="$3"
 
   local http_status
-  http_status="$(curl -s -w '%{http_code}' -o "$output_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$url")"
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    # PAT basic auth
+    http_status="$(curl -s -w '%{http_code}' -o "$output_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$url")"
+  else
+    # AAD bearer token
+    http_status="$(curl -s -w '%{http_code}' -o "$output_file" -H "$_AZDO_AUTH_HEADER" "$url")"
+  fi
 
   classify_http_status "$http_status" "$context"
 }
@@ -92,12 +135,23 @@ http_patch() {
   trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status
-  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-    -X PATCH \
-    -u :"${AZURE_DEVOPS_EXT_PAT}" \
-    -H "Content-Type: application/json-patch+json" \
-    -d "$data" \
-    "$url")"
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    # PAT basic auth
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X PATCH \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: application/json-patch+json" \
+      -d "$data" \
+      "$url")"
+  else
+    # AAD bearer token
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X PATCH \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: application/json-patch+json" \
+      -d "$data" \
+      "$url")"
+  fi
 
   classify_http_status "$http_status" "$context"
 }
@@ -123,8 +177,9 @@ record_verification() {
     target_state="Failing"
   fi
 
-  # DRY-RUN: if PAT is not set, log intended update and return
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended update and return
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would update RD for $req_id:"
     echo "    System.State: $target_state"
     echo "    Custom.VerificationResult: $result"
@@ -197,7 +252,11 @@ record_verification() {
 
     # Use http_get wrapper for resilient status handling
     local http_status
-    http_status="$(curl -s -w '%{http_code}' -o "$child_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$child_url")"
+    if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+      http_status="$(curl -s -w '%{http_code}' -o "$child_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$child_url")"
+    else
+      http_status="$(curl -s -w '%{http_code}' -o "$child_file" -H "$_AZDO_AUTH_HEADER" "$child_url")"
+    fi
 
     if [ "$http_status" = "200" ]; then
       local work_item_type
@@ -360,8 +419,9 @@ _adapter_create_item() {
     esac
   done
 
-  # DRY-RUN: if PAT is not set, log intended creation and return
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended creation and return
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would create work item:"
     echo "    Type: $wit"
     echo "    Title: $title"
@@ -390,6 +450,9 @@ _adapter_create_item() {
     patch_doc+=',{"op": "add", "path": "/fields/'"$key"'", "value": "'"${value//\"/\\\"}"'"}'
   done
 
+  # Add System.History attribution
+  patch_doc+=',{"op": "add", "path": "/fields/System.History", "value": "Created by '"$RUNNER_ID"'"}'
+
   patch_doc+=']'
 
   # Create the work item
@@ -401,12 +464,21 @@ _adapter_create_item() {
   trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status
-  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-    -X POST \
-    -u :"${AZURE_DEVOPS_EXT_PAT}" \
-    -H "Content-Type: application/json-patch+json" \
-    -d "$patch_doc" \
-    "$create_url")"
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: application/json-patch+json" \
+      -d "$patch_doc" \
+      "$create_url")"
+  else
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: application/json-patch+json" \
+      -d "$patch_doc" \
+      "$create_url")"
+  fi
 
   local rc=0
   classify_http_status "$http_status" "create work item $wit" || rc=$?
@@ -467,8 +539,9 @@ _adapter_update_item() {
     esac
   done
 
-  # DRY-RUN: if PAT is not set, log intended update and return
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended update and return
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would update work item $work_item_id:"
     [ -n "$state" ] && echo "    System.State: $state"
     for field in "${fields[@]}"; do
@@ -493,6 +566,10 @@ _adapter_update_item() {
     patch_doc+='{"op": "add", "path": "/fields/'"$key"'", "value": "'"${value//\"/\\\"}"'"}'
     need_comma=true
   done
+
+  # Add System.History attribution
+  [ "$need_comma" = true ] && patch_doc+=','
+  patch_doc+='{"op": "add", "path": "/fields/System.History", "value": "Updated by '"$RUNNER_ID"'"}'
 
   patch_doc+=']'
 
@@ -529,8 +606,9 @@ _adapter_link_items() {
       ;;
   esac
 
-  # DRY-RUN: if PAT is not set, log intended link and return
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended link and return
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would link work items:"
     echo "    From: $from_id"
     echo "    To: $to_id"
@@ -559,8 +637,9 @@ _adapter_link_items() {
 _adapter_query_ready() {
   _check_config || return 2
 
-  # DRY-RUN: if PAT is not set, log intended query and return
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended query and return
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would query for ready Stories (WorkItemType='Agent Enabled User Story', State=New, tag:agent-ready)"
     return 0
   fi
@@ -579,12 +658,21 @@ _adapter_query_ready() {
   trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status
-  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-    -X POST \
-    -u :"${AZURE_DEVOPS_EXT_PAT}" \
-    -H "Content-Type: application/json" \
-    -d "$query_payload" \
-    "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: application/json" \
+      -d "$query_payload" \
+      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  else
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: application/json" \
+      -d "$query_payload" \
+      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  fi
 
   local rc=0
   classify_http_status "$http_status" "query ready stories" || rc=$?
@@ -605,8 +693,9 @@ _adapter_query_stale_claims() {
 
   local threshold_minutes="${1:-60}"
 
-  # DRY-RUN: if PAT is not set, log intended query and return
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended query and return
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would query for stale claims (State=InDevelopment, ChangedDate > ${threshold_minutes}m ago)"
     return 0
   fi
@@ -636,12 +725,21 @@ _adapter_query_stale_claims() {
   trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status
-  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-    -X POST \
-    -u :"${AZURE_DEVOPS_EXT_PAT}" \
-    -H "Content-Type: application/json" \
-    -d "$query_payload" \
-    "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: application/json" \
+      -d "$query_payload" \
+      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  else
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: application/json" \
+      -d "$query_payload" \
+      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  fi
 
   local rc=0
   classify_http_status "$http_status" "query stale claims" || rc=$?
@@ -654,16 +752,17 @@ _adapter_query_stale_claims() {
 }
 
 # _adapter_claim_item — atomically claim a work item
-# Usage: _adapter_claim_item <id> <owner>
+# Usage: _adapter_claim_item <id> [owner]
 # Exit: 0 success (claimed), 1 already-claimed, 2 error
 _adapter_claim_item() {
   _check_config || return 2
 
   local work_item_id="$1"
-  local owner="$2"
+  local owner="${2:-$RUNNER_ID}"  # Default to RUNNER_ID if not supplied
 
-  # DRY-RUN: if PAT is not set, log intended claim and return
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended claim and return
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would claim work item $work_item_id for $owner"
     return 0
   fi
@@ -698,7 +797,8 @@ _adapter_claim_item() {
   local claim_patch='[
     {"op": "test", "path": "/rev", "value": '"$current_rev"'},
     {"op": "add", "path": "/fields/System.State", "value": "InDevelopment"},
-    {"op": "add", "path": "/fields/System.AssignedTo", "value": "'"$owner"'"}
+    {"op": "add", "path": "/fields/System.AssignedTo", "value": "'"$owner"'"},
+    {"op": "add", "path": "/fields/System.History", "value": "Claimed by '"$RUNNER_ID"'"}
   ]'
 
   local update_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
@@ -708,12 +808,21 @@ _adapter_claim_item() {
   trap 'rm -f "${claim_response_file:-}"' RETURN
 
   local http_status
-  http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
-    -X PATCH \
-    -u :"${AZURE_DEVOPS_EXT_PAT}" \
-    -H "Content-Type: application/json-patch+json" \
-    -d "$claim_patch" \
-    "$update_url")"
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
+      -X PATCH \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: application/json-patch+json" \
+      -d "$claim_patch" \
+      "$update_url")"
+  else
+    http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
+      -X PATCH \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: application/json-patch+json" \
+      -d "$claim_patch" \
+      "$update_url")"
+  fi
 
   # Check result
   case "$http_status" in
@@ -752,8 +861,9 @@ _adapter_query() {
 
   local wiql="$1"
 
-  # DRY-RUN: if PAT is not set, log intended query and return empty result
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, log intended query and return empty result
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would query: ${wiql:0:80}..." >&2
     echo '{"workItems": []}'
     return 0
@@ -770,12 +880,21 @@ _adapter_query() {
   trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status
-  http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-    -X POST \
-    -u :"${AZURE_DEVOPS_EXT_PAT}" \
-    -H "Content-Type: application/json" \
-    -d "$query_payload" \
-    "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: application/json" \
+      -d "$query_payload" \
+      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  else
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: application/json" \
+      -d "$query_payload" \
+      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+  fi
 
   local rc=0
   classify_http_status "$http_status" "WIQL query" || rc=$?
@@ -795,8 +914,9 @@ _adapter_get_item() {
 
   local work_item_id="$1"
 
-  # DRY-RUN: if PAT is not set, return stub
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, return stub
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would get work item $work_item_id" >&2
     echo '{"id": '"$work_item_id"', "fields": {}}'
     return 0
@@ -828,8 +948,9 @@ _adapter_get_relations() {
 
   local work_item_id="$1"
 
-  # DRY-RUN: if PAT is not set, return empty relations
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  # DRY-RUN: if no credentials available, return empty relations
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would get relations for work item $work_item_id" >&2
     echo '[]'
     return 0

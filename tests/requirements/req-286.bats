@@ -3,6 +3,11 @@
 # REQ-286 — "Verification recording is board-platform-agnostic"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
+setup() {
+  # Prevent live AAD token acquisition (hermetic test safety)
+  export AZDO_DISABLE_AAD=1
+}
+
 @test "REQ-286: record-verification.sh contains no platform-specific logic" {
   # Should not contain Azure DevOps specific identifiers
   ! grep -qE "(dev\.azure\.com|az boards|AZURE_DEVOPS)" "${REPO_ROOT}/scripts/record-verification.sh"

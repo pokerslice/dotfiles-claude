@@ -11,6 +11,9 @@ setup() {
   export AZDO_COMPONENT_ID=252
   export BOARD_PLATFORM=azuredevops
 
+  # Prevent live AAD token acquisition (hermetic test safety)
+  export AZDO_DISABLE_AAD=1
+
   # Source the adapter to test its functions
   # shellcheck source=/dev/null
   source "${REPO_ROOT}/scripts/boards/azuredevops.sh"
