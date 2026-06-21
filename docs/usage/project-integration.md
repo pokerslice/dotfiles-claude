@@ -7,8 +7,9 @@ How to integrate Java, .NET, or React projects with the board verification loop,
 Azure Container Apps (ACA) projects already have build/test/deploy pipelines. To plug into the Requirements-to-Release verification loop, you **layer on** a verification write-back step rather than replacing anything:
 
 1. **Add a `board.env`** to the project root (org, project, component).
-2. **Write requirement tests** carrying `# @verifies REQ-<id>` annotations (or the stack's comment equivalent).
-3. **Add a `record-verification` step** to your release pipeline that maps passing `@verifies` tests → Requirement Deliveries on the board.
+2. **(Optional) Configure a custom process profile** if your Azure DevOps process uses different work item type names, custom field names, or state names than the shipped default.
+3. **Write requirement tests** carrying `# @verifies REQ-<id>` annotations (or the stack's comment equivalent).
+4. **Add a `record-verification` step** to your release pipeline that maps passing `@verifies` tests → Requirement Deliveries on the board.
 
 The existing ACA build/deploy stays unchanged. The board write-back is an additive, post-release step.
 
@@ -36,7 +37,82 @@ AZDO_COMPONENT_ID=456
 
 **Commit `board.env` to the repo.** It is not a secret; it only contains project identifiers. The PAT stays in environment variables or CI secrets.
 
-## 2. Write requirement tests with @verifies annotations
+## 2. (Optional) Configure a custom process profile
+
+The board scripts use a **process profile** to define work item type names, custom
+field names, state names, and tags for your Azure DevOps process template. The
+**default profile** (`scripts/boards/default-process.json`) targets the "Agile with
+Agent Support" custom process used by this project.
+
+If your project uses a **different Azure DevOps process** (e.g., standard Agile,
+Scrum, CMMI, or a custom template with different WIT/field/state names), create a
+**`board-process.json`** file at your repository root to override the default:
+
+```sh
+# Copy the default profile as a starting template
+cp scripts/boards/default-process.json board-process.json
+```
+
+Edit `board-process.json` to match your process:
+
+```json
+{
+  "workItemTypes": {
+    "story": "User Story",
+    "requirement": "Requirement",
+    "requirementDelivery": "Requirement Delivery",
+    "epic": "Epic",
+    "feature": "Feature",
+    "component": "Component"
+  },
+  "fields": {
+    "targetComponentId": "Custom.TargetComponent",
+    "verificationResult": "Custom.Result",
+    "verificationMethod": "Custom.Method",
+    "verificationDate": "Custom.Date",
+    "verificationVersion": "Custom.Version",
+    "pipelineUrl": "Custom.PipelineUrl",
+    "pipelineId": "Custom.PipelineId",
+    "componentId": "Custom.ComponentID",
+    "validFrom": "Custom.ValidFrom"
+  },
+  "states": {
+    "storyReady": "New",
+    "storyInProgress": "Active",
+    "storyDeployed": "Resolved",
+    "storyReleased": "Closed",
+    "requirementDraft": "Draft",
+    "requirementReview": "Review",
+    "requirementApproved": "Approved",
+    "rdUnreleased": "New",
+    "rdReleased": "Closed",
+    "rdFailing": "Failed"
+  },
+  "readyTag": "ready"
+}
+```
+
+**Alternatively**, set `BOARD_PROFILE=/path/to/your-profile.json` to use a profile
+from a different location.
+
+**Resolution order:**
+1. `$BOARD_PROFILE` (explicit path, if set)
+2. `board-process.json` at repository root (project-specific override)
+3. `scripts/boards/default-process.json` (shipped default for this project)
+
+**When to create a custom profile:**
+- Your Azure DevOps project uses a different process template (standard Agile, Scrum, etc.)
+- Your custom process uses different work item type names or custom field names
+- Your state workflow differs from the default (e.g., different state names or transitions)
+- You want to use a different ready tag (default: `agent-ready`)
+
+**When to keep the default:**
+- Your project uses the "Agile with Agent Support" custom process (this project's process)
+- You are setting up a NEW project and can import the same process template
+
+See `scripts/boards/default-process.json` for the full schema and required keys.
+
+## 3. Write requirement tests with @verifies annotations
 
 Requirement tests prove that a Requirement's BDD behavior is satisfied. They carry a special comment annotation that maps the test to the Requirement:
 
@@ -113,7 +189,7 @@ test('REQ-125: Dashboard shows user greeting after login', async () => {
 
 Harvest from Jest's JSON output. The `@verifies` annotation in the test file maps to the test's `name` or `title`.
 
-## 3. Add a record-verification step to your release pipeline
+## 4. Add a record-verification step to your release pipeline
 
 After the release is tagged and deployed, run `scripts/record-verification.sh` to harvest `@verifies` annotations and write verification evidence to the board.
 

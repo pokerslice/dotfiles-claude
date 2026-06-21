@@ -78,23 +78,39 @@ it, idempotently.
   (`scripts/boards/port.sh`) loads these values via `load-config.sh` and passes
   them to the platform adapter. **Never assume specific board coordinates** —
   take them from the project's configuration.
-- Process: **"Agile with Agent Support"** (applies to projects using the Azure
-  DevOps adapter with this custom process template).
+- **Process profile**: Work item type names, custom field names, state names, and
+  tags are defined in the project's **process profile** (`scripts/boards/default-process.json`
+  by default, overridable via `board-process.json` at repo root or `$BOARD_PROFILE`).
+  The port loads this profile via `load-process.sh` and exports shell variables
+  (e.g., `WIT_STORY`, `FIELD_RESULT`, `STATE_STORY_READY`) that the board adapters
+  use. **Never hardcode WIT/field/state names** — use the profile's configured values.
+  The default profile shipped with this project targets the "Agile with Agent Support"
+  custom process template.
 - Every Requirement and RD you author `Related`-links to the configured Component
   (the work item representing this project on the board).
 - Touch only the work items the plan names. Never delete a **Component** unless the
   plan explicitly says so.
 
-## WIT cheat-sheet (verified live — trust this, not `get_project_details`)
+## WIT cheat-sheet (default profile values — verify against your project's profile)
 
-| Plan concept | WIT (display / ref) | State workflow | In scope when |
+The work item types, states, and tags used by refinement come from the project's
+**process profile** (see § Target & scope). The table below shows the **default
+profile's values** (`scripts/boards/default-process.json`) as an example; if your
+project uses a different Azure DevOps process or overrides the profile, the actual
+names may differ.
+
+| Plan concept | WIT (example: default profile) | State workflow (example) | In scope when (example) |
 |---|---|---|---|
-| Requirement (the *what*) | `Agent Enabled Requirement` / `AgilewithAgentSupport.AgentEnabledRequirement` | `Review → Approved → Deprecated → Retired` | `Approved` |
-| Epic | `Agent Enabled Epic` / `…AgentEnabledEpic` | `New → Active → Resolved → Closed` | — |
-| Feature | `Agent Enabled Feature` / `…AgentEnabledFeature` | `New → Active → Resolved → Closed` | — |
-| Story (the worked unit) | `Agent Enabled User Story` / `…AgentEnabledUserStory` | `New → InDevelopment → Deployed → Released` | `New` + `agent-ready` |
-| Requirement Delivery | `Agent Requirement Delivery` / `…AgentRequirementDelivery` | `Unreleased → Released → Failing → Retired` | — |
-| Component (CMDB CI) | `Component` / `…Component` | `New → Active → Resolved → Closed` | — |
+| Requirement (the *what*) | `Agent Enabled Requirement` | `Draft → Review → Approved → Deprecated → Retired` | `Approved` |
+| Epic | `Agent Enabled Epic` | `New → Active → Resolved → Closed` | — |
+| Feature | `Agent Enabled Feature` | `New → Active → Resolved → Closed` | — |
+| Story (the worked unit) | `Agent Enabled User Story` | `New → InDevelopment → Deployed → Released` | `New` + tag from profile (default: `agent-ready`) |
+| Requirement Delivery | `Agent Requirement Delivery` | `Unreleased → Released → Failing → Retired` | — |
+| Component (CMDB CI) | `Component` | `New → Active → Resolved → Closed` | — |
+
+**To see your project's actual WIT/state/tag names**, inspect the loaded process
+profile (`scripts/boards/default-process.json` or the override at `board-process.json`
+/ `$BOARD_PROFILE`).
 
 Direct state jumps on create/update are allowed. `get_project_details` reports a
 WRONG generic New/Active/Resolved/Closed set for these WITs — never trust it; if you
@@ -122,18 +138,21 @@ must re-verify a workflow use `az devops invoke --resource workitemtypestates`.
 
 - **Requirement**: `System.Description` is HTML with exactly three `<h2>` sections in
   order — **Context**, **Behavior** (BDD `Given/When/Then` — this *is* the acceptance
-  contract), **Governance**. No file paths, commands, or agent names. Set
-  `Custom.ValidFrom`. `Related`-link the Component.
+  contract), **Governance**. No file paths, commands, or agent names. Set the
+  `validFrom` field from the process profile (default profile: `Custom.ValidFrom`).
+  `Related`-link the Component.
 - **Story**: `System.Description` has the eight `<h2>` sections in order — Goal,
   Satisfies, Approach, Target files, Verify, Feature toggle, Dependencies, Routing.
-  Do **not** restate acceptance criteria; link the Requirement instead. Tag
-  `agent-ready` only when it is genuinely ready to build.
+  Do **not** restate acceptance criteria; link the Requirement instead. Tag with the
+  `readyTag` from the process profile (default: `agent-ready`) only when genuinely
+  ready to build.
 - **RD**: one per Requirement per component, current-state. Use only the canonical
-  fields — `Custom.targetComponentID`, `Custom.VerificationVersion` (release version),
+  **custom fields from the process profile** (default profile field names:
+  `Custom.targetComponentID`, `Custom.VerificationVersion` (release version),
   `Custom.VerificationMethod` (picklist: `Automated Test`, `Code Review`,
   `Demonstration`, `Inspection`, `Manual Test`), `Custom.VerificationResult`
   (`Pass`/`Fail`), `Custom.VerificationDate`, `Custom.PipelineUrl`,
-  `Custom.PipelineId`. Do **not** set the legacy/overlapping fields listed in the
+  `Custom.PipelineId`). Do **not** set the legacy/overlapping fields listed in the
   schema's "Do not use" table (`Custom.ComponentIDs`, `targetComponentName`,
   `CorrelationId`, `Version`, `LatestVersion`, `LastVerified`).
 
