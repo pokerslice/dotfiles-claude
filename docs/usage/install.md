@@ -54,7 +54,27 @@ export AZURE_DEVOPS_AUTH_METHOD=pat
 
 **Never commit `secrets.env` or `settings.json`.** These files are gitignored. Your PAT stays local.
 
-### 4. Create a per-project board.env
+### 4. Permissions & deny-by-default
+
+The `settings.example.json` implements a **pragmatic deny-list posture** balancing autonomy with safety:
+
+- **Broad allow list** — `Bash(*)`, `Read(*)`, `Write(*)`, `Edit(*)`, `MultiEdit(*)` — preserving unattended agent autonomy.
+- **Deny dangerous operations** — `permissions.deny` blocks clearly-risky patterns that agents never legitimately need:
+  - `Bash(sudo:*)` — privileged commands.
+  - Credential files — `secrets.env`, `~/.ssh/**`, `~/.aws/**`, `~/.claude.json` — blocking read/write/edit to prevent prompt-injected agents from exfiltrating secrets.
+- **No bypass allowed** — `skipDangerousModePermissionPrompt` is removed; every dangerous operation prompts.
+
+**What's NOT denied:** workflow-essential tools — `git`, `gh`, `az`, `bats`, `shellcheck`, `jq`, `curl`, `rm -f`, `find`, `sed`, `python3`, `ruby` — remain allowed. This is a deny-list approach, not a curated allowlist.
+
+**To adopt this posture in your live `settings.json`:**
+
+1. Copy `permissions.deny` from `settings.example.json` to your `~/.claude/settings.json`.
+2. Remove `skipDangerousModePermissionPrompt` if present.
+3. Restart Claude Code to reload settings.
+
+**Managed settings (team/Enterprise enforcement):** For centrally-enforced permissions, set `managedSettings` and `allowManagedPermissionRulesOnly` in settings. This makes permission rules non-overridable by individual users. This capability exists in Claude Code but is not configured by default in this repo (deferred to team/org policy).
+
+### 5. Create a per-project board.env
 
 Each project that uses the board integration needs a `board.env` file at its repository root. Copy the template:
 

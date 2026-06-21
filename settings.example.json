@@ -7,13 +7,26 @@
       "Edit(*)",
       "MultiEdit(*)"
     ],
-    "deny": []
+    "deny": [
+      "Bash(sudo:*)",
+      "Read(secrets.env)",
+      "Write(secrets.env)",
+      "Edit(secrets.env)",
+      "Read(//**/.ssh/**)",
+      "Write(//**/.ssh/**)",
+      "Edit(//**/.ssh/**)",
+      "Read(//**/.aws/**)",
+      "Write(//**/.aws/**)",
+      "Edit(//**/.aws/**)",
+      "Read(//**/.claude.json)",
+      "Write(//**/.claude.json)",
+      "Edit(//**/.claude.json)"
+    ]
   },
   "thinking": {
     "enabled": true
   },
   "model": "opus",
-  "skipDangerousModePermissionPrompt": true,
   "enabledPlugins": {
     "frontend-design@claude-plugins-official": true,
     "andrej-karpathy-skills@karpathy-skills": true
