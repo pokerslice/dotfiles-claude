@@ -18,9 +18,40 @@ operations to it.
 **Supported platforms:**
 
 - `azuredevops` (default) — Azure DevOps REST API
+- `github` — GitHub Issues + Projects v2 (via the `gh` CLI / GraphQL)
 
-JIRA and GitHub adapters are deferred; this contract is designed to accommodate
-them when needed.
+JIRA adapter is deferred; this contract is designed to accommodate it when needed.
+
+### GitHub adapter (`github`)
+
+Config lives in `board.env` (`GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_PROJECT_ID`,
+`GH_FIELD_*` ids); see `templates/board.env.github.example`. Process names come from
+`scripts/boards/github-process.json` (selected automatically when `BOARD_PLATFORM=github`).
+
+Mapping:
+
+| Port concept | GitHub mechanism |
+|---|---|
+| work item id | **issue number** (per `GITHUB_REPO`) |
+| type (Requirement/Epic/Feature/Story) | native org **Issue Types** |
+| state / priority | Project v2 **State** (single-select) + **Priority** (number) fields |
+| tags (`agent-ready`, `blocked`) | labels |
+| Parent/Child | native **sub-issues** |
+| Satisfies | the Project v2 **Satisfies** text field (`#<n>` refs) |
+| Related | a cross-reference comment |
+
+**Auth / dry-run:** uses the `gh` CLI's token; DRY-RUN when `gh` is absent /
+unauthenticated or `BOARD_DRY_RUN=1`.
+
+**Claim caveat (REQ-337):** GitHub has no conditional write, so `claim_item` is
+*best-effort* — it verifies `State == ready` (and honours existing assignment), then
+flips to `InDevelopment` + assigns + comments. Correct for a single runner, small
+race window for a few. True fleet-scale atomic claims need an external authority
+(e.g. a Firestore transactional lock) swapped in behind the claim; the function is
+structured for that.
+
+Raw `query` (WIQL) is **not supported** on GitHub — it warns and returns an empty
+set; use the structured operations (`query_ready` / `get_item` / `get_relations`).
 
 ---
 

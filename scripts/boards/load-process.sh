@@ -37,11 +37,16 @@ if [ -z "$_process_profile_file" ]; then
   fi
 fi
 
-# Fallback to shipped default
+# Fallback to the shipped default for the active platform. BOARD_PLATFORM is set
+# by load-config.sh (sourced by port.sh before the adapter sources this file).
 if [ -z "$_process_profile_file" ]; then
   # Find the default profile relative to this script
   _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  _process_profile_file="${_script_dir}/default-process.json"
+  if [ "${BOARD_PLATFORM:-azuredevops}" = "github" ] && [ -f "${_script_dir}/github-process.json" ]; then
+    _process_profile_file="${_script_dir}/github-process.json"
+  else
+    _process_profile_file="${_script_dir}/default-process.json"
+  fi
 fi
 
 # Check if profile file exists

@@ -1,0 +1,35 @@
+{
+  "_comment": "GitHub process profile. workItemTypes map to org Issue Type names; states map to the 'State' single-select field options on the Project v2 board. Used when BOARD_PLATFORM=github.",
+  "workItemTypes": {
+    "story": "Story",
+    "requirement": "Requirement",
+    "requirementDelivery": "Requirement Delivery",
+    "epic": "Epic",
+    "feature": "Feature",
+    "component": "Component"
+  },
+  "fields": {
+    "targetComponentId": "Verification",
+    "verificationResult": "Verification",
+    "verificationMethod": "Verification",
+    "verificationDate": "Verification",
+    "verificationVersion": "Verification",
+    "pipelineUrl": "Verification",
+    "pipelineId": "Verification",
+    "componentId": "Verification",
+    "validFrom": "Verification"
+  },
+  "states": {
+    "storyReady": "New",
+    "storyInProgress": "InDevelopment",
+    "storyDeployed": "Deployed",
+    "storyReleased": "Released",
+    "requirementDraft": "Draft",
+    "requirementReview": "Review",
+    "requirementApproved": "Approved",
+    "rdUnreleased": "Deployed",
+    "rdReleased": "Released",
+    "rdFailing": "Active"
+  },
+  "readyTag": "agent-ready"
+}
