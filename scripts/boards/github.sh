@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016
+# (GraphQL query/mutation strings are intentionally single-quoted: `gh api graphql`
+#  receives them literally and substitutes $variables via -f/-F, so the shell must
+#  NOT expand them. This file-wide disable silences SC2016 for those literals.)
+# github.sh — GitHub Issues + Projects v2 board adapter.
+#
+# Implements the board-port contract (see docs/board-port.md) against GitHub:
+#   - work items     → Issues (org Issue Types: Requirement/Epic/Feature/Story)
+#   - state/priority → Project v2 single-select "State" + number "Priority" fields
+#   - hierarchy      → native sub-issues (Epic ⊃ Feature ⊃ Story)
+#   - Satisfies link → the "Satisfies" Project v2 text field (Story → Requirement)
+#   - tags           → labels (agent-ready / blocked / needs-design)
+#
+# A work-item ID is the **issue number** (per GITHUB_REPO). Field reads/writes
+# resolve the issue to its Project v2 item id on demand.
+#
+# Config: sources board.env via load-config.sh (GITHUB_OWNER, GITHUB_REPO,
+# GITHUB_PROJECT_ID, GH_FIELD_*). Process names from load-process.sh.
+#
+# Auth: uses the `gh` CLI's logged-in token. DRY-RUN when `gh` is absent / not
+# authenticated, or when BOARD_DRY_RUN=1 — operations log intended actions and
+# succeed, keeping CI green without secrets (parity with the AzDO adapter).
+#
+# Claim atomicity (REQ-337): GitHub has no conditional write, so claim_item is
+# best-effort (verify State==ready, then flip + assign + comment). This is correct
+# for a single runner and small-race-window for a few. True fleet-scale atomic
+# claims need an external authority (e.g. a Firestore transactional lock); the
+# claim is structured so that authority can be swapped into _gh_try_lock later.
+set -euo pipefail
+
+# Load process profile (WIT types, states, ready tag) — sourced once at load.
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+if ! source "${_SCRIPT_DIR}/load-process.sh"; then
+  echo "ERROR: Failed to load board process profile" >&2
+  exit 1
+fi
+unset _SCRIPT_DIR
+
+RUNNER_ID="${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}"
+
+# Resolved once per run: LIVE or DRY-RUN
+_GH_MODE=""
+# Cache of State single-select option ids (name -> id). The companion scalar flag
+# avoids testing an empty associative array under `set -u` (which throws unbound).
+declare -gA _GH_STATE_OPT
+_GH_STATE_OPT_LOADED=""
+
+# _gh_resolve_auth — decide LIVE vs DRY-RUN (once)
+_gh_resolve_auth() {
+  [ -n "$_GH_MODE" ] && return 0
+  if [ "${BOARD_DRY_RUN:-}" = "1" ]; then _GH_MODE="DRY-RUN"; return 0; fi
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    _GH_MODE="LIVE"
+  else
+    _GH_MODE="DRY-RUN"
+  fi
+  return 0
+}
+
+# _gh_check_config — verify GitHub config is loaded, then resolve auth
+_gh_check_config() {
+  if [ -z "${GITHUB_OWNER:-}" ] || [ -z "${GITHUB_REPO:-}" ] || [ -z "${GITHUB_PROJECT_ID:-}" ]; then
+    echo "ERROR: GitHub board configuration not loaded." >&2
+    echo "Board adapters require config from board.env (loaded via load-config.sh)." >&2
+    echo "Expected: GITHUB_OWNER, GITHUB_REPO, GITHUB_PROJECT_ID (+ GH_FIELD_* ids)." >&2
+    return 2
+  fi
+  _gh_resolve_auth
+}
+
+# _gh_gql — run a GraphQL query/mutation. Classifies "not found" as skip(1).
+# Usage: _gh_gql <output_file> <context> -f query='...' [-f/-F var=val ...]
+_gh_gql() {
+  local out_file="$1" context="$2"; shift 2
+  local err_file; err_file="$(mktemp)"
+  if gh api graphql "$@" >"$out_file" 2>"$err_file"; then
+    rm -f "$err_file"; return 0
+  fi
+  if grep -qiE "could not resolve to|NOT_FOUND|Could not resolve a node" "$err_file"; then
+    echo "  WARN: $context — not found, skipping" >&2
+    rm -f "$err_file"; return 1
+  fi
+  echo "  ERROR: $context — GraphQL call failed:" >&2
+  sed 's/^/    /' "$err_file" >&2
+  rm -f "$err_file"; return 2
+}
+
+# _gh_load_state_opts — populate _GH_STATE_OPT (name -> option id) once
+_gh_load_state_opts() {
+  [ -n "$_GH_STATE_OPT_LOADED" ] && return 0
+  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local rc=0
+  _gh_gql "$f" "load State options" \
+    -f query='query($p:ID!){node(id:$p){... on ProjectV2{field(name:"State"){... on ProjectV2SingleSelectField{options{id name}}}}}}' \
+    -f p="$GITHUB_PROJECT_ID" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  local name id
+  while IFS=$'\t' read -r name id; do
+    [ -n "$name" ] && _GH_STATE_OPT["$name"]="$id"
+  done < <(jq -r '.data.node.field.options[]? | "\(.name)\t\(.id)"' "$f")
+  _GH_STATE_OPT_LOADED=1
+}
+
+# _gh_issue_node — issue number -> issue node id (skip 1 if missing)
+_gh_issue_node() {
+  local num="$1" f rc=0
+  f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "lookup issue #$num" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id}}}' \
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  local id; id="$(jq -r '.data.repository.issue.id // empty' "$f")"
+  [ -z "$id" ] && { echo "  WARN: issue #$num not found" >&2; return 1; }
+  echo "$id"
+}
+
+# _gh_item_id — issue number -> Project v2 item id, adding it to the project if absent
+_gh_item_id() {
+  local num="$1" f rc=0
+  f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "resolve project item for #$num" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id projectItems(first:20){nodes{id project{id}}}}}}' \
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  local issue_node; issue_node="$(jq -r '.data.repository.issue.id // empty' "$f")"
+  [ -z "$issue_node" ] && { echo "  WARN: issue #$num not found" >&2; return 1; }
+  local item; item="$(jq -r --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue.projectItems.nodes[]? | select(.project.id==$p) | .id' "$f" | head -n1)"
+  if [ -z "$item" ]; then
+    local af; af="$(mktemp)"
+    _gh_gql "$af" "add #$num to project" \
+      -f query='mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}' \
+      -f p="$GITHUB_PROJECT_ID" -f c="$issue_node" || { rm -f "$af"; return 2; }
+    item="$(jq -r '.data.addProjectV2ItemById.item.id' "$af")"; rm -f "$af"
+  fi
+  echo "$item"
+}
+
+# _gh_set_text / _gh_set_number / _gh_set_state — write a Project v2 field value
+_gh_set_text() {  # <item_id> <field_id> <value>
+  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "set text field" \
+    -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}' \
+    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -f v="$3"
+}
+_gh_set_number() {  # <item_id> <field_id> <number>
+  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "set number field" \
+    -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:Float!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{number:$v}}){projectV2Item{id}}}' \
+    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -F v="$3"
+}
+_gh_set_state() {  # <item_id> <state_name>
+  _gh_load_state_opts || return 2
+  local oid="${_GH_STATE_OPT[$2]:-}"
+  if [ -z "$oid" ]; then echo "  ERROR: unknown State option '$2'" >&2; return 2; fi
+  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "set State=$2" \
+    -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){projectV2Item{id}}}' \
+    -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$GH_FIELD_STATE_ID" -f o="$oid"
+}
+
+# _gh_apply_field — map a port "Key=Value" field onto the right Project v2 field
+_gh_apply_field() {  # <item_id> <key=value>
+  local item="$1" key="${2%%=*}" val="${2#*=}"
+  case "$key" in
+    State)        _gh_set_state  "$item" "$val" ;;
+    Priority)     _gh_set_number "$item" "$GH_FIELD_PRIORITY_ID" "$val" ;;
+    Satisfies)    _gh_set_text   "$item" "$GH_FIELD_SATISFIES_ID" "$val" ;;
+    Verification) _gh_set_text   "$item" "$GH_FIELD_VERIFICATION_ID" "$val" ;;
+    *) echo "  WARN: unmapped field '$key' ignored (github adapter)" >&2; return 0 ;;
+  esac
+}
+
+# -----------------------------------------------------------------------------
+# Board port adapter functions
+# -----------------------------------------------------------------------------
+
+# _adapter_create_item <type> <title> [--field k=v ...] [--parent <id>]
+#   [--description-html <s> | --body <s>] [--label <l> ...]
+# Returns: issue number on stdout. Exit: 0 success, 1 skip (dry-run), 2 error.
+_adapter_create_item() {
+  _gh_check_config || return 2
+  local wit="$1" title="$2"; shift 2
+  local parent="" body="" ; local -a fields=() labels=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --field) fields+=("$2"); shift 2 ;;
+      --parent) parent="$2"; shift 2 ;;
+      --description-html|--body) body="$2"; shift 2 ;;
+      --label) labels+=("$2"); shift 2 ;;
+      *) echo "Error: unknown arg to create_item: $1" >&2; return 2 ;;
+    esac
+  done
+
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would create issue:"
+    echo "    Type: $wit"; echo "    Title: $title"
+    [ -n "$body" ] && echo "    Body: ${body:0:60}"
+    [ ${#labels[@]} -gt 0 ] && echo "    Labels: ${labels[*]}"
+    for f in "${fields[@]}"; do echo "    Field: $f"; done
+    [ -n "$parent" ] && echo "    Parent: #$parent"
+    return 0
+  fi
+
+  # Create the issue (REST; carries the native issue Type).
+  local -a args=(repos/"$GITHUB_OWNER"/"$GITHUB_REPO"/issues -f title="$title" -f type="$wit")
+  [ -n "$body" ] && args+=(-f body="$body")
+  local l; for l in "${labels[@]}"; do args+=(-f "labels[]=$l"); done
+  local resp; resp="$(mktemp)"; trap 'rm -f "${resp:-}"' RETURN
+  if ! gh api "${args[@]}" >"$resp" 2>/dev/null; then
+    echo "  ERROR: failed to create issue (type='$wit')" >&2; return 2
+  fi
+  local num; num="$(jq -r '.number' "$resp")"
+
+  # Add to project + apply fields.
+  local item; item="$(_gh_item_id "$num")" || { echo "$num"; return 0; }
+  local f; for f in "${fields[@]}"; do _gh_apply_field "$item" "$f" || true; done
+
+  # Parent → native sub-issue.
+  if [ -n "$parent" ]; then _adapter_link_items "$parent" "$num" Parent || \
+    echo "  WARN: created #$num but could not link under parent #$parent" >&2; fi
+
+  echo "$num"
+}
+
+# _adapter_update_item <id> [--state <s>] [--field k=v ...]
+# Exit: 0 success, 1 skip (404), 2 error.
+_adapter_update_item() {
+  _gh_check_config || return 2
+  local num="$1"; shift
+  local state=""; local -a fields=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --state) state="$2"; shift 2 ;;
+      --field) fields+=("$2"); shift 2 ;;
+      *) echo "Error: unknown arg to update_item: $1" >&2; return 2 ;;
+    esac
+  done
+
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would update #$num:"
+    [ -n "$state" ] && echo "    State: $state"
+    for f in "${fields[@]}"; do echo "    Field: $f"; done
+    return 0
+  fi
+
+  local item rc=0; item="$(_gh_item_id "$num")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  [ -n "$state" ] && { _gh_set_state "$item" "$state" || return 2; }
+  local f; for f in "${fields[@]}"; do _gh_apply_field "$item" "$f" || return 2; done
+  return 0
+}
+
+# _adapter_link_items <from_id> <to_id> <link_type>
+# Parent (from parent-of to) / Child (from child-of to) → sub-issues.
+# Satisfies (from satisfies to) → from's Satisfies field. Related → cross-ref comment.
+# Exit: 0 success, 1 skip (404), 2 error.
+_adapter_link_items() {
+  _gh_check_config || return 2
+  local from="$1" to="$2" type="$3"
+
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would link #$from -> #$to ($type)"; return 0
+  fi
+
+  case "${type,,}" in
+    parent|child)
+      # sub-issue parent is the "from" for Parent, the "to" for Child
+      local parent_num child_num
+      if [ "${type,,}" = "parent" ]; then parent_num="$from"; child_num="$to"; else parent_num="$to"; child_num="$from"; fi
+      local pnode cnode rc=0
+      pnode="$(_gh_issue_node "$parent_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
+      cnode="$(_gh_issue_node "$child_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
+      local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+      _gh_gql "$f" "add sub-issue #$child_num under #$parent_num" \
+        -f query='mutation($p:ID!,$c:ID!){addSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
+        -f p="$pnode" -f c="$cnode"
+      ;;
+    satisfies)
+      # Record on the "from" (Story) item's Satisfies field; append if present.
+      local item rc=0; item="$(_gh_item_id "$from")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
+      local cur f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+      _gh_gql "$f" "read Satisfies for #$from" \
+        -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){projectItems(first:20){nodes{fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
+        -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$from" || true
+      cur="$(jq -r '[.data.repository.issue.projectItems.nodes[]?.fieldValueByName?.text // empty] | first // ""' "$f" 2>/dev/null || echo "")"
+      local ref="#$to"
+      if [ -n "$cur" ] && ! printf '%s' "$cur" | grep -qw "$ref"; then ref="$cur $ref"; elif [ -n "$cur" ]; then ref="$cur"; fi
+      _gh_set_text "$item" "$GH_FIELD_SATISFIES_ID" "$ref"
+      ;;
+    related)
+      gh issue comment "$from" --repo "$GITHUB_OWNER/$GITHUB_REPO" --body "Related to #$to" >/dev/null 2>&1 \
+        || { echo "  ERROR: could not add related cross-ref #$from -> #$to" >&2; return 2; }
+      ;;
+    *)
+      echo "Error: unsupported link type: $type" >&2; return 2 ;;
+  esac
+}
+
+# _adapter_query_ready [filter ...]
+# Stories with State=storyReady + agent-ready label, not blocked. Issue numbers,
+# ordered by Priority asc (lower = higher). Exit: 0 (empty ok), 1 skip, 2 error.
+_adapter_query_ready() {
+  _gh_check_config || return 2
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would query ready Stories (type='$WIT_STORY', State=$STATE_STORY_READY, label:$READY_TAG)" >&2
+    return 0
+  fi
+  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local rc=0
+  _gh_gql "$f" "query ready stories" \
+    -f query='query($p:ID!){node(id:$p){... on ProjectV2{items(first:100){nodes{
+      state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+      prio: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
+      content{... on Issue{number issueType{name} labels(first:30){nodes{name}}}}
+    }}}}}' \
+    -f p="$GITHUB_PROJECT_ID" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  jq -r --arg wit "$WIT_STORY" --arg ready "$STATE_STORY_READY" --arg tag "$READY_TAG" '
+    [ .data.node.items.nodes[]?
+      | select(.content.issueType.name == $wit)
+      | select(.state.name == $ready)
+      | { n: .content.number,
+          p: (.prio.number // 9999),
+          labels: [ .content.labels.nodes[]?.name ] }
+      | select(.labels | index($tag))
+      | select(.labels | index("blocked") | not) ]
+    | sort_by(.p) | .[] | .n' "$f"
+}
+
+# _adapter_claim_item <id> [owner]
+# Best-effort claim: verify State==ready (and not owned by another), then flip to
+# InDevelopment + assign + comment. Exit: 0 claimed, 1 already-claimed, 2 error.
+_adapter_claim_item() {
+  _gh_check_config || return 2
+  local num="$1" owner="${2:-$RUNNER_ID}"
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would claim #$num for $owner"; return 0
+  fi
+
+  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "read #$num for claim" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
+      assignees(first:5){nodes{login}}
+      projectItems(first:20){nodes{project{id} state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}' \
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+
+  local cur_state; cur_state="$(jq -r --arg p "$GITHUB_PROJECT_ID" '[.data.repository.issue.projectItems.nodes[]? | select(.project.id==$p) | .state.name // ""] | first // ""' "$f")"
+  if [ "$cur_state" != "$STATE_STORY_READY" ]; then echo "already-claimed"; return 1; fi
+
+  # Respect explicit assignment to a different owner (REQ-338).
+  local viewer; viewer="$(gh api user -q .login 2>/dev/null || echo "")"
+  local assignees; assignees="$(jq -r '[.data.repository.issue.assignees.nodes[]?.login] | join(",")' "$f")"
+  if [ -n "$assignees" ] && [ -n "$viewer" ] && ! printf '%s' "$assignees" | grep -qw "$viewer"; then
+    echo "already-claimed"; return 1
+  fi
+
+  # Flip State → InDevelopment (the lock signal), assign viewer, stamp attribution.
+  local item; item="$(_gh_item_id "$num")" || return 2
+  _gh_set_state "$item" "$STATE_STORY_IN_PROGRESS" || return 2
+  if [ -n "$viewer" ]; then
+    gh issue edit "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --add-assignee "$viewer" >/dev/null 2>&1 || true
+  fi
+  gh issue comment "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --body "Claimed by $RUNNER_ID" >/dev/null 2>&1 || true
+  echo "claimed"; return 0
+}
+
+# _adapter_query_stale_claims [minutes]
+# Items in storyInProgress whose project-item updatedAt is older than threshold.
+# Exit: 0 (empty ok), 1 skip, 2 error.
+_adapter_query_stale_claims() {
+  _gh_check_config || return 2
+  local minutes="${1:-60}"
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would query stale claims (State=$STATE_STORY_IN_PROGRESS, >${minutes}m)" >&2
+    return 0
+  fi
+  local cutoff
+  if date --version >/dev/null 2>&1; then cutoff="$(date -u -d "${minutes} minutes ago" +%Y-%m-%dT%H:%M:%SZ)"
+  else cutoff="$(date -u -v-"${minutes}"M +%Y-%m-%dT%H:%M:%SZ)"; fi
+
+  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "query stale claims" \
+    -f query='query($p:ID!){node(id:$p){... on ProjectV2{items(first:100){nodes{
+      updatedAt
+      state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+      content{... on Issue{number}}}}}}}' \
+    -f p="$GITHUB_PROJECT_ID" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  jq -r --arg s "$STATE_STORY_IN_PROGRESS" --arg cut "$cutoff" '
+    .data.node.items.nodes[]?
+    | select(.state.name == $s) | select(.updatedAt < $cut)
+    | .content.number // empty' "$f"
+}
+
+# _adapter_query <wiql>  — WIQL is Azure-DevOps-specific; not supported on GitHub.
+# Returns an empty result set and warns, so callers degrade gracefully. Use the
+# structured functions (query_ready / get_item / get_relations) instead.
+_adapter_query() {
+  _gh_check_config || return 2
+  echo "  WARN: github adapter does not support raw WIQL queries; use query_ready/get_item/get_relations" >&2
+  echo '{"workItems": []}'
+  return 0
+}
+
+# _adapter_get_item <id> — issue + its Project v2 field values as one JSON object.
+# Exit: 0 success, 1 skip (404), 2 error.
+_adapter_get_item() {
+  _gh_check_config || return 2
+  local num="$1"
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then echo '{"number": '"$num"', "fields": {}}'; return 0; fi
+  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "get #$num" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
+      number title body state issueType{name}
+      labels(first:30){nodes{name}} assignees(first:5){nodes{login}}
+      projectItems(first:20){nodes{project{id}
+        st: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+        pr: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
+        sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  jq --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue as $i
+    | ($i.projectItems.nodes[]? | select(.project.id==$p)) as $pi
+    | { number: $i.number, title: $i.title, state: $i.state, type: $i.issueType.name,
+        labels: [ $i.labels.nodes[]?.name ], assignees: [ $i.assignees.nodes[]?.login ],
+        fields: { State: ($pi.st.name // null), Priority: ($pi.pr.number // null), Satisfies: ($pi.sa.text // null) },
+        body: $i.body }' "$f"
+}
+
+# _adapter_get_relations <id> — parent + sub-issues + Satisfies, as a JSON array.
+# Exit: 0 success, 1 skip (404), 2 error.
+_adapter_get_relations() {
+  _gh_check_config || return 2
+  local num="$1"
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then echo '[]'; return 0; fi
+  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "get relations for #$num" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
+      parent{number}
+      subIssues(first:50){nodes{number}}
+      projectItems(first:20){nodes{project{id} sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  jq --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue as $i
+    | ($i.projectItems.nodes[]? | select(.project.id==$p)) as $pi
+    | ( ( if $i.parent then [{type:"Parent", number:$i.parent.number}] else [] end )
+      + [ $i.subIssues.nodes[]? | {type:"Child", number:.number} ]
+      + ( ($pi.sa.text // "") | [ scan("#([0-9]+)") ] | map({type:"Satisfies", number:(.[0]|tonumber)}) ) )' "$f"
+}
