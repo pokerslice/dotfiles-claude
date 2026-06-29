@@ -360,7 +360,9 @@ _adapter_claim_item() {
   # Flip State → InDevelopment (the lock signal), assign viewer, stamp attribution.
   local item; item="$(_gh_item_id "$num")" || return 2
   _gh_set_state "$item" "$STATE_STORY_IN_PROGRESS" || return 2
-  [ -n "$viewer" ] && gh issue edit "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --add-assignee "$viewer" >/dev/null 2>&1 || true
+  if [ -n "$viewer" ]; then
+    gh issue edit "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --add-assignee "$viewer" >/dev/null 2>&1 || true
+  fi
   gh issue comment "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --body "Claimed by $RUNNER_ID" >/dev/null 2>&1 || true
   echo "claimed"; return 0
 }
