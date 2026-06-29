@@ -4,7 +4,7 @@ description: >
   Invoke after feature-builder completes, or when asked to add tests, improve
   coverage, or write tests for existing code. Trigger phrases: "write tests",
   "add coverage", "test this". Enforces the project's existing test patterns.
-model: claude-sonnet-4-5
+model: claude-sonnet-4-6
 tools:
   - Bash
   - Read

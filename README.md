@@ -17,14 +17,20 @@ dotfiles-claude/
 ├── agents/
 │   ├── orchestration/
 │   │   ├── orchestrator.md          # Reads backlog, dispatches agents, tracks progress
+│   │   ├── refinement.md            # Authors Stories/Requirements to the board
+│   │   ├── retrospective.md         # End-of-drain analysis, opens improvement PRs
 │   │   └── learnings-capture.md    # Writes session learnings back to project CLAUDE.md
 │   ├── development/
 │   │   ├── feature-builder.md       # Implements features from work items
-│   │   └── debugger.md              # Fixes bugs methodically
+│   │   ├── debugger.md              # Fixes bugs methodically
+│   │   └── refactor-advisor.md      # Behavior-preserving cleanups
 │   ├── quality/
 │   │   ├── test-writer.md           # Writes tests after feature work
 │   │   ├── pr-reviewer.md           # Reviews PRs before merge
-│   │   └── security-reviewer.md    # Security pass for sensitive changes
+│   │   ├── security-reviewer.md    # Security pass for sensitive changes
+│   │   └── board-auditor.md         # Audits board hygiene (also runs daily via launchd)
+│   ├── documentation/
+│   │   └── docs-writer.md           # READMEs, guides, changelog entries
 │   └── devops/
 │       └── devops-engineer.md       # CI/CD, pipelines, infra, Azure
 │

@@ -7,7 +7,7 @@ description: >
   items?", "find duplicate work items", "is the board clean?". Read-only — it
   reports findings and never modifies the board. Also runs daily via launchd
   (com.kjelldev.board-audit); use this agent for on-demand checks.
-model: claude-sonnet-4-5
+model: claude-sonnet-4-6
 tools:
   - Bash
   - Read

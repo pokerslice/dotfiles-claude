@@ -4,7 +4,7 @@ description: >
   Invoke when there is a bug, failing test, error message, or unexpected behavior.
   Trigger phrases: "fix", "broken", "failing", "error", "exception", "not working".
   Also invoked automatically by orchestrator when tests fail after feature-builder runs.
-model: claude-sonnet-4-5
+model: claude-sonnet-4-6
 tools:
   - Bash
   - Read

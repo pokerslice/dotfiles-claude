@@ -5,7 +5,7 @@ description: >
   API endpoints, or file uploads. Also invoked automatically by orchestrator
   as a second pass on feature work. Trigger phrases: "security review",
   "check for vulnerabilities", "is this safe".
-model: claude-opus-4-5
+model: claude-opus-4-8
 tools:
   - Read
   - Bash
