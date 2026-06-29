@@ -87,9 +87,10 @@ case "${BOARD_PLATFORM:-azuredevops}" in
     [ -z "${GITHUB_PROJECT_ID:-}" ] && _missing_vars+=("GITHUB_PROJECT_ID")
     ;;
   *)
-    echo "ERROR: Unknown BOARD_PLATFORM '${BOARD_PLATFORM}' in $_board_config_file" >&2
-    return 1
-    ;;
+    # Unknown platform: nothing platform-specific to validate here. If no matching
+    # scripts/boards/<platform>.sh exists, port.sh fails later with "adapter not
+    # found" — which is the contract REQ-323 pins for an unrecognised platform.
+    : ;;
 esac
 
 if [ ${#_missing_vars[@]} -gt 0 ]; then
