@@ -172,6 +172,40 @@ _gh_apply_field() {  # <item_id> <key=value>
   esac
 }
 
+# _gh_fetch_all_items — page through ALL project items and emit a single JSON
+# array of their nodes. Projects v2 caps a page at 100; query_ready /
+# query_stale_claims MUST paginate or they silently truncate on a board with
+# >100 items. Each node carries the fields both consumers need (State, Priority,
+# updatedAt, content number/type/labels). Echoes the array on stdout; exit 2 on error.
+_gh_fetch_all_items() {
+  local after="" f all="[]" page hasNext cursor rc
+  local q='query($p:ID!,$after:String){node(id:$p){... on ProjectV2{items(first:100,after:$after){
+    pageInfo{hasNextPage endCursor}
+    nodes{
+      updatedAt
+      state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+      prio: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
+      content{... on Issue{number issueType{name} labels(first:30){nodes{name}}}}
+    }}}}}'
+  while :; do
+    f="$(mktemp)"; rc=0
+    if [ -z "$after" ]; then
+      _gh_gql "$f" "list project items" -f query="$q" -f p="$GITHUB_PROJECT_ID" || rc=$?
+    else
+      _gh_gql "$f" "list project items" -f query="$q" -f p="$GITHUB_PROJECT_ID" -f after="$after" || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then rm -f "$f"; return 2; fi
+    page="$(jq -c '.data.node.items.nodes // []' "$f")"
+    all="$(jq -c -n --argjson a "$all" --argjson b "$page" '$a + $b')"
+    hasNext="$(jq -r '.data.node.items.pageInfo.hasNextPage' "$f")"
+    cursor="$(jq -r '.data.node.items.pageInfo.endCursor' "$f")"
+    rm -f "$f"
+    [ "$hasNext" = "true" ] || break
+    after="$cursor"
+  done
+  printf '%s' "$all"
+}
+
 # -----------------------------------------------------------------------------
 # Board port adapter functions
 # -----------------------------------------------------------------------------
@@ -307,18 +341,11 @@ _adapter_query_ready() {
     echo "  [DRY-RUN] Would query ready Stories (type='$WIT_STORY', State=$STATE_STORY_READY, label:$READY_TAG)" >&2
     return 0
   fi
-  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
-  local rc=0
-  _gh_gql "$f" "query ready stories" \
-    -f query='query($p:ID!){node(id:$p){... on ProjectV2{items(first:100){nodes{
-      state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
-      prio: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
-      content{... on Issue{number issueType{name} labels(first:30){nodes{name}}}}
-    }}}}}' \
-    -f p="$GITHUB_PROJECT_ID" || rc=$?
+  local items rc=0
+  items="$(_gh_fetch_all_items)" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq -r --arg wit "$WIT_STORY" --arg ready "$STATE_STORY_READY" --arg tag "$READY_TAG" '
-    [ .data.node.items.nodes[]?
+  printf '%s' "$items" | jq -r --arg wit "$WIT_STORY" --arg ready "$STATE_STORY_READY" --arg tag "$READY_TAG" '
+    [ .[]
       | select(.content.issueType.name == $wit)
       | select(.state.name == $ready)
       | { n: .content.number,
@@ -326,7 +353,7 @@ _adapter_query_ready() {
           labels: [ .content.labels.nodes[]?.name ] }
       | select(.labels | index($tag))
       | select(.labels | index("blocked") | not) ]
-    | sort_by(.p) | .[] | .n' "$f"
+    | sort_by(.p) | .[] | .n'
 }
 
 # _adapter_claim_item <id> [owner]
@@ -381,18 +408,13 @@ _adapter_query_stale_claims() {
   if date --version >/dev/null 2>&1; then cutoff="$(date -u -d "${minutes} minutes ago" +%Y-%m-%dT%H:%M:%SZ)"
   else cutoff="$(date -u -v-"${minutes}"M +%Y-%m-%dT%H:%M:%SZ)"; fi
 
-  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
-  _gh_gql "$f" "query stale claims" \
-    -f query='query($p:ID!){node(id:$p){... on ProjectV2{items(first:100){nodes{
-      updatedAt
-      state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
-      content{... on Issue{number}}}}}}}' \
-    -f p="$GITHUB_PROJECT_ID" || rc=$?
+  local items rc=0
+  items="$(_gh_fetch_all_items)" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq -r --arg s "$STATE_STORY_IN_PROGRESS" --arg cut "$cutoff" '
-    .data.node.items.nodes[]?
+  printf '%s' "$items" | jq -r --arg s "$STATE_STORY_IN_PROGRESS" --arg cut "$cutoff" '
+    .[]
     | select(.state.name == $s) | select(.updatedAt < $cut)
-    | .content.number // empty' "$f"
+    | .content.number // empty'
 }
 
 # _adapter_query <wiql>  — WIQL is Azure-DevOps-specific; not supported on GitHub.
