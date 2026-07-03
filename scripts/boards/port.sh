@@ -148,3 +148,23 @@ get_relations() {
   fi
   _adapter_get_relations "$@"
 }
+
+# -----------------------------------------------------------------------------
+# CLI dispatch — active ONLY when the file is executed, not when sourced.
+# The documented path is `source port.sh` then call a function. But executing
+# `port.sh <cmd> [args]` used to silently source-and-exit (arg ignored, exit 0,
+# no dispatch), which read as "empty result" rather than "wrong invocation" and
+# caused a false-positive in board-setup verification. Dispatch or fail loudly —
+# never a silent no-op.
+_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  _cmd="${1:-}"; shift || true
+  if [ -n "$_cmd" ] && case " $_PORT_PUBLIC_FNS " in *" $_cmd "*) true ;; *) false ;; esac; then
+    "$_cmd" "$@"
+  else
+    echo "usage: port.sh <command> [args...]" >&2
+    echo "commands: $_PORT_PUBLIC_FNS" >&2
+    echo "(or 'source port.sh' and call the function directly)" >&2
+    exit 64  # EX_USAGE
+  fi
+fi
