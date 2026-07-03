@@ -982,3 +982,64 @@ _adapter_get_relations() {
 
   jq -r '.relations // []' "$response_file"
 }
+
+# _adapter_list_items <wit> [state] — enumerate existing items of a type (optionally
+# filtered by state) in the configured project, for plan-matching. Runs a flat WIQL
+# query for the ids, then a batch GET for titles+states. Returns a JSON array of
+# {id, title, state}. Exit: 0 success (empty array valid), 1 skip, 2 error.
+_adapter_list_items() {
+  _check_config || return 2
+  local wit="$1" state="${2:-}"
+
+  local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = '${wit}'"
+  [ -n "$state" ] && wiql="${wiql} AND [System.State] = '${state}'"
+
+  local qresp rc=0
+  qresp="$(_adapter_query "$wiql")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+
+  local ids; ids="$(printf '%s' "$qresp" | jq -r '[.workItems[]?.id] | join(",")')"
+  [ -z "$ids" ] && { echo '[]'; return 0; }   # covers DRY-RUN (empty) and no matches
+
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local batch_url="${azdo_base_url}/wit/workitems?ids=${ids}&fields=System.Id,System.Title,System.State&api-version=${AZDO_API_VERSION}"
+  local f rc2=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  http_get "$batch_url" "$f" "list_items batch get" || rc2=$?
+  [ "$rc2" -ne 0 ] && return "$rc2"
+  jq -c '[.value[]? | {id: .id, title: .fields["System.Title"], state: .fields["System.State"]}]' "$f"
+}
+
+# _adapter_delete_item <id> [--destroy] — retire an item the plan dropped.
+# Default: soft-delete to the recycle bin (~30-day restore). With --destroy:
+# permanent, irreversible. Exit: 0 success, 1 skip (404), 2 error.
+_adapter_delete_item() {
+  _check_config || return 2
+  local id="$1"; shift || true
+  local destroy=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --destroy) destroy=1; shift ;;
+      *) echo "Error: unknown arg to delete_item: $1" >&2; return 2 ;;
+    esac
+  done
+
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    if [ -n "$destroy" ]; then echo "  [DRY-RUN] Would DELETE work item ${id} (permanent, destroy=true)" >&2
+    else echo "  [DRY-RUN] Would delete work item ${id} (recycle bin, restorable)" >&2; fi
+    return 0
+  fi
+
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local del_url="${azdo_base_url}/wit/workitems/${id}?api-version=${AZDO_API_VERSION}"
+  [ -n "$destroy" ] && del_url="${del_url}&destroy=true"
+
+  local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
+  local http_status
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -u :"${AZURE_DEVOPS_EXT_PAT}" "$del_url")"
+  else
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -H "$_AZDO_AUTH_HEADER" "$del_url")"
+  fi
+  classify_http_status "$http_status" "delete work item ${id}"
+}

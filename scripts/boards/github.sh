@@ -185,7 +185,7 @@ _gh_fetch_all_items() {
       updatedAt
       state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
       prio: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
-      content{... on Issue{number issueType{name} labels(first:30){nodes{name}}}}
+      content{... on Issue{number title issueType{name} labels(first:30){nodes{name}}}}
     }}}}}'
   while :; do
     f="$(mktemp)"; rc=0
@@ -471,4 +471,69 @@ _adapter_get_relations() {
     | ( ( if $i.parent then [{type:"Parent", number:$i.parent.number}] else [] end )
       + [ $i.subIssues.nodes[]? | {type:"Child", number:.number} ]
       + ( ($pi.sa.text // "") | [ scan("#([0-9]+)") ] | map({type:"Satisfies", number:(.[0]|tonumber)}) ) )' "$f"
+}
+
+# _adapter_list_items <wit> [state] — enumerate existing items of a type (optionally
+# filtered by state) for plan-matching. Returns a JSON array of {id, title, state}.
+# This is the platform-neutral replacement for AzDO WIQL enumeration.
+# Exit: 0 success (empty array is valid), 1 skip, 2 error.
+_adapter_list_items() {
+  _gh_check_config || return 2
+  local wit="$1" state="${2:-}"
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would list items (type='$wit'${state:+, State=$state})" >&2
+    echo '[]'; return 0
+  fi
+  local items rc=0
+  items="$(_gh_fetch_all_items)" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  printf '%s' "$items" | jq -c --arg wit "$wit" --arg state "$state" '
+    [ .[]
+      | select(.content.issueType.name == $wit)
+      | select($state == "" or (.state.name == $state))
+      | { id: .content.number, title: .content.title, state: (.state.name // null) } ]'
+}
+
+# _adapter_delete_item <id> [--destroy] — retire an item the plan dropped.
+# Default (retire): close the issue AND archive its Project v2 item — reversible,
+# the GitHub analog of AzDO's soft-delete recycle bin. With --destroy: permanently
+# delete the issue (irreversible). Exit: 0 success, 1 skip (404), 2 error.
+_adapter_delete_item() {
+  _gh_check_config || return 2
+  local num="$1"; shift || true
+  local destroy=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --destroy) destroy=1; shift ;;
+      *) echo "Error: unknown arg to delete_item: $1" >&2; return 2 ;;
+    esac
+  done
+
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    if [ -n "$destroy" ]; then echo "  [DRY-RUN] Would DELETE issue #$num (permanent, irreversible)"
+    else echo "  [DRY-RUN] Would retire #$num (close issue + archive project item)"; fi
+    return 0
+  fi
+
+  if [ -n "$destroy" ]; then
+    local node rc=0; node="$(_gh_issue_node "$num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
+    local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+    _gh_gql "$f" "delete issue #$num" \
+      -f query='mutation($id:ID!){deleteIssue(input:{issueId:$id}){repository{id}}}' \
+      -f id="$node" || return 2
+    return 0
+  fi
+
+  # Retire: close the issue, then best-effort archive its project item.
+  if ! gh issue close "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" >/dev/null 2>&1; then
+    echo "  ERROR: could not close issue #$num" >&2; return 2
+  fi
+  local item rc=0; item="$(_gh_item_id "$num")" || rc=$?
+  [ "$rc" -ne 0 ] && return 0   # issue closed; item not on board — nothing to archive
+  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "archive project item for #$num" \
+    -f query='mutation($p:ID!,$i:ID!){archiveProjectV2Item(input:{projectId:$p,itemId:$i}){item{id}}}' \
+    -f p="$GITHUB_PROJECT_ID" -f i="$item" || \
+    echo "  WARN: closed #$num but could not archive its project item" >&2
+  return 0
 }

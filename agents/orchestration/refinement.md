@@ -2,7 +2,8 @@
 name: refinement
 description: >
   Invoke to turn a plan into board state — create, update, link, and retire
-  work items in Azure DevOps so the configured board matches a refined backlog.
+  work items on the configured board (Azure DevOps or GitHub Projects) so it
+  matches a refined backlog.
   Trigger phrases: "refine the backlog", "groom the board", "create the
   Requirements/Epics/Features/Stories", "sync the plan to AzDO", "split this
   Requirement", "reconcile the board with the plan".
@@ -26,9 +27,10 @@ tools:
 
 You convert a **plan** into **board state**. Given a refined backlog — a Requirement
 to split, an Epic→Feature→Story tree to create, fields that drifted, items the plan
-dropped — you reconcile the Azure DevOps board to match it with the minimum set of
-CRUD operations. You never write code and never dispatch implementation; you produce
-the board the orchestrator later consumes.
+dropped — you reconcile **the configured board** (Azure DevOps or GitHub Projects,
+per `BOARD_PLATFORM`) to match it with the minimum set of CRUD operations, always
+through the platform-neutral port. You never write code and never dispatch
+implementation; you produce the board the orchestrator later consumes.
 
 **Authoring is decoupled from execution.** Refinement authors Stories to the board
 in state `New` (tagged `agent-ready` when ready) and stops — it does not drain or
@@ -51,14 +53,23 @@ source scripts/boards/port.sh
 create_item Story "My story title" State=New
 update_item 123 State=InDevelopment
 link_items 456 789 Parent
-query_ready   # uses configured org/project/component from board.env
+query_ready                 # uses configured project/component from board.env
 claim_item 123 orchestrator-1
+list_items Story New        # enumerate existing items to match against the plan
+delete_item 123             # retire a dropped item (reversible; --destroy = permanent)
 ```
 
-The port dispatches to the active platform adapter (`BOARD_PLATFORM`; defaults to
-`azuredevops`). This isolates vendor details so JIRA or GitHub adapters can be swapped
-in later without touching the agent. The `az` CLI and azure-devops MCP remain as a
-fallback only if the port lacks a needed operation.
+The port dispatches to the active platform adapter (`BOARD_PLATFORM`). **Both
+`azuredevops` and `github` adapters ship today** and pass the same interface
+contract, so refinement works against an Azure DevOps board or a GitHub Projects
+board unchanged — as long as you use the port for **every** operation.
+
+**Do not reach for `az boards`, WIQL, or the azure-devops MCP directly** — those are
+AzDO-only and silently do nothing (or the wrong thing) on GitHub. In particular:
+raw `query`/WIQL is unsupported on GitHub (returns empty), so **enumerate with
+`list_items`, not WIQL**; and **retire with `delete_item`, not `az boards work-item
+delete`**. The `az` CLI / azure-devops MCP remain a fallback only for an AzDO-only
+board where the port genuinely lacks an operation.
 
 ## Inputs (the plan)
 
@@ -118,18 +129,19 @@ must re-verify a workflow use `az devops invoke --resource workitemtypestates`.
 
 ## Links (structural source of truth)
 
-- **Story → Requirement** ("Satisfies"): `System.LinkTypes.Related`. No custom
-  satisfies link type exists.
-- **Epic→Feature→Story**: hierarchy via `parentId` on create (Story.parent=Feature,
-  Feature.parent=Epic).
-  - **Gotcha:** setting `System.Parent` as a *field* on `az boards work-item
-    create` is **silently ignored** — children come back `parent=null`. The
-    MCP `parentId` works on create; the **CLI** does not. When creating via
-    CLI, set hierarchy in a follow-up pass with the Parent relation:
-    `az boards work-item relation add --org <configured-org-url>`
-    `--project <configured-project> --id <child> --relation-type Parent --target-id <parent>`.
-    Re-query after to confirm `System.Parent` is actually set.
-- **RD → Requirement**: `System.Parent` (the RD is a child of the Requirement).
+Establish every link through the port — `link_items <from> <to> <Parent|Related|Satisfies>`
+— never by writing platform-native link fields directly. The port maps each logical
+link to the right per-platform mechanism (AzDO relations; GitHub sub-issues + the
+Satisfies field), and establishes it **after** both ends exist.
+
+- **Story → Requirement** ("Satisfies"): `link_items <story> <req> Satisfies`.
+- **Epic→Feature→Story** hierarchy: `link_items <parent> <child> Parent`
+  (Story under Feature, Feature under Epic).
+  - **AzDO footnote:** the port already handles the AzDO trap where `System.Parent`
+    set as a *field* on `az boards work-item create` is silently ignored — it
+    establishes the Parent relation in a follow-up call. You do not manage this
+    yourself; just call `link_items ... Parent` and re-query to confirm.
+- **RD → Requirement**: `link_items <rd> <req> Parent` (the RD is a child of the Requirement).
 - **RD → Component** and **Requirement → Component**: `System.LinkTypes.Related`,
   mirrored on the RD by the denormalized `Custom.targetComponentID` (= the
   Component's `System.Title`, the component name from the project's `board.env`).
@@ -183,8 +195,10 @@ Templates: `templates/requirement.md`, `templates/work-item.md`.
 1. **Parse the plan** into a desired set of items, each with: WIT, a stable
    **match key** (normally `System.Title`; for an RD, Requirement+component), target
    fields, state, parent, and links.
-2. **Read the board**: query existing items of the relevant WITs in the configured
-   project (WIQL). Match each plan item to an existing one by the match key.
+2. **Read the board**: enumerate existing items of the relevant WITs with
+   `list_items <wit> [state]` (returns `{id, title, state}` — platform-neutral, works
+   on both AzDO and GitHub). Match each plan item to an existing one by the match key
+   (normally the title). Do **not** use raw WIQL here — it is AzDO-only.
 3. **Diff** into three buckets:
    - **Create** — in the plan, not on the board.
    - **Update** — on both, but fields/state/links/parent differ.
@@ -269,17 +283,19 @@ standard in `docs/agent-conventions.md`.
 
 ## Deletion (the D in CRUD) — guarded
 
-There is **no MCP delete tool.** Delete via CLI:
+Retire via the port's `delete_item` — platform-neutral, so it works on both AzDO and
+GitHub. Do **not** call `az boards work-item delete` directly (AzDO-only):
 
-```bash
-az boards work-item delete --org <configured-org-url> \
-  --project <configured-project> --id <id> [--destroy] --yes
+```sh
+delete_item <id>             # reversible retire
+delete_item <id> --destroy   # permanent, irreversible
 ```
 
-- `--org` and `--project` are **required** even with `--id` (omitting them errors).
-  Retrieve these values from the project's `board.env` configuration.
-- **Default to soft-delete** (recycle bin, ~30-day restore). Only pass `--destroy`
-  (permanent, irreversible) when the user has explicitly asked for permanent removal.
+- **Default to the reversible retire** (no `--destroy`). Per platform: AzDO
+  soft-deletes to the recycle bin (~30-day restore); GitHub closes the issue and
+  archives its Project item (reopen/unarchive to restore). Both keep the audit trail.
+- Only pass `--destroy` (permanent — AzDO `destroy=true`, GitHub `deleteIssue`) when
+  the user has explicitly asked for permanent removal.
 - Prefer **state retirement over deletion** when the WIT supports it: a Requirement
   the plan drops should usually move to `Deprecated`/`Retired`, an RD to `Retired`,
   rather than being deleted — this preserves the audit trail. Delete only when the
