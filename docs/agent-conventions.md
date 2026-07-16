@@ -50,6 +50,22 @@ the changed files, the verify command and its result, test evidence (including t
   files committed** — every file in my target set is in the diff and `git status`
   is clean. (Observed: a PR shipped a new helper without its call-sites and
   "fixed" nothing.)
+- **CHANGELOG before the PR (delivery gate precondition).** The
+  `require-changelog.yml` gate fails any PR that closes a delivery issue
+  (Story/Feature/Bug/Task) and touches `lib/**`, `firestore.*`, or
+  `cloud_functions/**` unless the PR edits `CHANGELOG.md` (or carries a justified
+  `no-changelog` label). If your diff touches those paths, add the CHANGELOG entry
+  in the same change — never let CI red be the thing that reminds you. (Observed
+  2026-07-16: #814 touched `firestore.rules`, forgot the entry, and only added it
+  after the gate failed.)
+- **A `Closes #N` PR must satisfy the issue's WHOLE declared scope.** If an issue
+  bundles a client change with a trust-boundary guard (Firestore rules/indexes,
+  auth, payments, PII, prod config) — often as an "if …, also add a rules guard"
+  clause — a UI-only PR does NOT complete it. Do not attach the closing keyword to a
+  PR that ships only part of the scope; the trust-boundary half stays tracked (as a
+  separate `security-path` Story, per refinement). (Observed 2026-07-16: #770
+  `Closes #562` shipped the client toggle but not the `firestore.rules` create-path
+  guard, which had to ship separately in #814.)
 - **Behavior is the contract.** "Done" means the linked Requirement's BDD
   scenarios are satisfied — not the agent's own interpretation.
 - **Verify before done.** Run the Story's `Verify` command; report real output —

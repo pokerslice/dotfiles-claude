@@ -118,6 +118,36 @@ with an empty `Satisfies`, failing the check at merge and forcing a last-minute
 - **A real user-facing feature** → it has a Requirement; author or link it. "It's
   small" is not a reason to skip the Requirement.
 
+## Split trust-boundary scope into its own tracked item
+
+Board rule (2026-07-16): **when an item's scope mixes a client-facing change with a
+trust-boundary/security-path change, they are TWO deliverables — author them as two
+linked items, never one.** A single issue that says "hide the Cash tab *and* (if
+creation must be blocked) add a firestore.rules guard" hides the security half inside
+an optional-sounding clause; the client PR then ships and the issue looks done while
+the rules guard is never written. This recurs — it bit #562 (client toggle shipped in
+#770, the `cash_games_enabled` rules guard was deferred to #814), #458 (#447 gated 11
+self-write paths but missed the *creation* paths + rules tests → a whole follow-up
+issue), and #772/#793 (admin write paths shipped ungated by `isNotDisabled()`, caught
+only by a later security review).
+
+When refining or splitting any item, scan its body for trust-boundary work —
+**Firestore rules/indexes, auth, payments, PII, the data layer, CI/release, or prod
+config** — especially phrased as a conditional afterthought ("if …, also add a rules
+guard"). If present:
+
+- **Author it as a separate Story** tagged `security-path`, `Satisfies`-linked to the
+  relevant security Requirement, `Related` to the client Story. The client Story and
+  the security Story each close independently; neither auto-closes the issue on behalf
+  of the other.
+- **State the enforcement layer explicitly in each body** — client (UI hide/gate) vs.
+  rules (trust-boundary enforcement) — so a client PR can never be mistaken for
+  completing the security scope.
+- **Never leave the rules guard as an "if needed" clause inside the client Story.** If
+  the product decision (enforce-at-rules vs. client-only) is genuinely open, surface it
+  as an open question for a human to decide *during refinement* — do not defer it into
+  the delivery body where it gets dropped.
+
 ## Target & scope
 
 - Board coordinates (organization, project, component) are declared in the
