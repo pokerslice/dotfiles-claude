@@ -30,6 +30,26 @@ the changed files, the verify command and its result, test evidence (including t
 
 ## Standards every agent honors
 
+- **Worktree isolation (file-mutating agents).** When dispatched with
+  `isolation: worktree`, your workspace is your assigned **worktree** under
+  `.claude/worktrees/agent-<id>/` — NOT the main repo. Before any edit or commit:
+  (1) operate only within your worktree; never use absolute paths under the main
+  repo root (`/…/turrar/lib/…`) — use worktree-relative paths or paths under your
+  worktree; (2) verify isolation — `git rev-parse --show-toplevel` MUST return your
+  worktree and `git branch --show-current` MUST return your assigned branch; if
+  either shows the main repo or a foreign branch, **STOP and report** — do not
+  commit; (3) never `cd` into or edit the **main working tree** — a developer IDE
+  (IntelliJ/VS Code) watches it and will auto-revert/format your edits. (Observed
+  2026-07-07: half of a 9-way parallel drain committed into the shared main tree,
+  leaking one Story's file into 3 unrelated PRs and losing edits to IDE reverts.)
+- **Pre-PR self-verification (before opening the PR).** Confirm all three:
+  (1) **on my branch/worktree** — toplevel == my worktree, current branch == mine;
+  (2) **diff is exactly my scope** — `git diff --name-only origin/main...HEAD`
+  contains ONLY files I intended; if a file from another Story appears (e.g. a
+  stray `navigation_helpers.dart`), STOP — do not open the PR; (3) **all intended
+  files committed** — every file in my target set is in the diff and `git status`
+  is clean. (Observed: a PR shipped a new helper without its call-sites and
+  "fixed" nothing.)
 - **Behavior is the contract.** "Done" means the linked Requirement's BDD
   scenarios are satisfied — not the agent's own interpretation.
 - **Verify before done.** Run the Story's `Verify` command; report real output —

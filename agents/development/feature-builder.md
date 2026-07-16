@@ -81,6 +81,9 @@ Before signaling done:
 - [ ] No secrets or credentials in code
 - [ ] No TODO comments left behind without a linked work item
 - [ ] Imports are clean (no unused imports)
+- [ ] **Review is a property of the change, not the path.** If the change touches a trust boundary or ships to prod (Firestore rules/indexes, auth, payments, PII, CI/release, prod config), it is NOT done until an independent pr-reviewer/security-reviewer pass has run. Do not self-certify — set `review_required: yes` in the handoff so the orchestrator dispatches it.
+- [ ] User-facing/behavioral change → a CHANGELOG entry is part of "done", not an afterthought.
+- [ ] **All required CI gates pass — run them before opening the PR.** NEVER open a PR with a red gate (analyze, test, CHANGELOG, etc.). If you add CI/emulator wiring, run it once and confirm it starts (e.g. an auth-emulator job needs the `auth` block in `firebase.json`). A failure counts as "pre-existing" ONLY if you have run the same test on current `main` and shown it fails identically there — otherwise it is introduced and you must fix it. **"Flaky" is not a valid disposition** — reproduce and fix, or quarantine with a linked WI; never wave a red suite through. (2026-07-07: #574 opened with an emulator job referencing config it never added; #566 opened red and mislabelled introduced timer-leak failures "pre-existing flaky" — they pass on `main`.)
 
 ## Conventions
 This agent follows the shared consumption contract in

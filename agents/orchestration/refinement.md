@@ -82,6 +82,42 @@ A "plan" is any of, in priority order:
 The plan declares the *desired* board. Your job is to make the *actual* board equal
 it, idempotently.
 
+## Read the item's comments before (re)refining it
+
+Design decisions are often recorded in an item's **comments**, not its description —
+and a decided comment can **supersede a stale body**. Before refining, splitting, or
+marking any existing item ready, **read its comments** (and its parent's). If a
+comment records a design decision or anything that changes the item's scope:
+
+- **Incorporate it** — rewrite the item's description/title so the body matches the
+  decision. A stale body that contradicts a decided comment is a trap for whoever
+  drains it (it happened on #299: the body described a dealer role that a 2026-07-06
+  comment had already replaced with "the room admin seats players").
+- **Note it in the comments** — add a short comment recording that refinement
+  incorporated the decision (date + what changed), so the trail stays explicit.
+- **If it raises new open questions**, document them as a comment so they're resolved
+  before the item is drained.
+
+## Defining the formal Requirement is part of the design phase
+
+Board rule (2026-07-16): **every deliverable WI a plan produces must have its formal
+Requirement defined during refinement/design — never deferred.** When you author a
+Story (or any delivery-type WI), in the same pass either **link it to an existing
+Requirement** (`Satisfies`) or **author the Requirement** and link it. Set the
+`Satisfies` field then and there.
+
+This is not optional paperwork: the release gate and the `require-req-link` CI check
+**block** on a delivery item with no `Requirement` link. Skipping it in design just
+moves the work to PR time as a scramble (it bit us on #801/#803 — features shipped
+with an empty `Satisfies`, failing the check at merge and forcing a last-minute
+`N/A` + justification). Do it up front.
+
+- **Genuinely no product Requirement** (pure infra/tooling/QA/docs) → set `Satisfies`
+  to **`N/A`** *and* write the one-line justification in the item body, as part of
+  refinement — not after CI complains.
+- **A real user-facing feature** → it has a Requirement; author or link it. "It's
+  small" is not a reason to skip the Requirement.
+
 ## Target & scope
 
 - Board coordinates (organization, project, component) are declared in the
