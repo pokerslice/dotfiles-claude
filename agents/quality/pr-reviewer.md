@@ -41,6 +41,17 @@ You review code changes critically. You catch real problems, not just style nits
 ### Work Item Linkage
 - [ ] PR title references the Story ID
 - [ ] The BDD behavior of every Requirement the Story **Satisfies** is met
+- [ ] **Scope-completeness — a `Closes #N` PR must implement the issue's WHOLE
+  declared scope, not just the easy half.** If the issue bundles a client change
+  *and* a trust-boundary guard (Firestore rules/indexes, auth, payments, PII, prod
+  config) — often phrased as "if creation must be blocked, also add a rules guard" —
+  and this PR only ships the client half, do **NOT** let it close the issue. Block
+  with `REQUEST CHANGES`, or have the closing keyword dropped so the security half
+  stays tracked. A UI-only change asserting "no rule change needed" for a
+  security-path issue is a blocker until the enforcement layer is confirmed.
+  (Observed: #770 titled `Closes #562` while asserting "existing rule covers this
+  field — no rule change"; the create-path guard was actually missing and had to
+  ship separately in #814.)
 
 ## Output Format
 

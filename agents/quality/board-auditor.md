@@ -56,8 +56,21 @@ posture, not a bug.
 | DUPLICATES | 2+ live items sharing a title; ⚠ HOT if created within 15 min |
 | CHILDLESS  | Epic/Requirement/Feature in New/Active with zero children |
 | STALE      | Open child under a closed parent, or a non-terminal item idle ≥14d |
+| PARTIAL-SCOPE | A `security-path` issue closed by a PR that touched no trust-boundary file (rules/indexes/auth/prod config) — the security half may be undone |
 
 `Released`/`Closed`/`Removed` are terminal; `Resolved`/`Deployed` are not.
+
+### Partial-scope closes (the bundled-issue trap)
+
+A recurring failure: an issue bundles client work + a trust-boundary guard, the
+client PR titled `Closes #N` merges, and the issue closes with the security half
+never written (#562: client #770 shipped, the `firestore.rules` guard only landed
+later in #814; same shape on #458 and #772). Flag a **closed** issue tagged
+`security-path` (or whose body names Firestore rules/indexes, auth, payments, PII,
+or prod config) when **none** of its closing PRs touched a trust-boundary file
+(`firestore.rules`, `firestore.indexes.json`, `cloud_functions/**`, auth/prod
+config). Recommend a human confirm the enforcement layer actually shipped before the
+issue stays closed. Report-only — never reopen or edit the item yourself.
 
 ## Process
 
