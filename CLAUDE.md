@@ -11,6 +11,14 @@
 2. **docs/exec-plan.md** — per-repo backlog for projects not on AzDO
 3. **~/projects/index.md** — cross-repo priority index
 
+## When to orchestrate (risk/obligation, not size)
+The line between doing work inline in the main session and routing it through the orchestrator is **risk and obligation, never diff-size**. Orchestrate (classify → dispatch specialist → track → independent pr-reviewer/security-reviewer pass → PR) whenever **any** of these holds, *even for a one-line change*:
+- it is a **tracked WI drain** — a drain carries review, docs/CHANGELOG, and traceability obligations regardless of how small the edit is;
+- it **touches a trust/risk boundary** — Firestore rules/indexes, auth, payments, PII, the data layer, CI/release, prod config;
+- it **ships to prod**.
+
+Work inline only when it is *none* of the above: exploration/analysis, answering questions, board/process ops (labels, positioning, sub-issue surgery), directly-requested doc tweaks, reversible local scaffolding. Do not over-correct into orchestrating non-WI, non-shipping trivia — that is process theater. The orchestrator's value on a trivial change is not the code-writing; it is the wrapper (review, docs, follow-up tracking), which is worth as much on a 1-line change as a 100-line one.
+
 ## Orchestration Protocol
 When asked to "work the backlog", "start the sprint", or similar:
 1. Read work items from the active source (see above)

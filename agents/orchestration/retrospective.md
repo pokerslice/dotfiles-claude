@@ -2,7 +2,11 @@
 name: retrospective
 description: >
   Invoke at the end of a plan drain to analyze what went wrong and propose
-  improvements to the agent/skill set. Trigger phrases: "run the retrospective",
+  improvements to the agent/skill set. ALSO invoke after any change that shipped
+  OUTSIDE the orchestrator (an inline drain, a hand-authored PR, a hotfix) —
+  work that skips the dispatch loop also skips the retrospective, so that class
+  of change (the one most likely to have bypassed review) must be retrospected
+  explicitly. Trigger phrases: "run the retrospective",
   "analyze the session", "what could we do better?", "review the plan execution".
   This is a leaf agent — it reads evidence, finds patterns, and opens PRs to fix
   the root causes in agent/skill files. It does NOT dispatch subagents.

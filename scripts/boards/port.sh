@@ -148,3 +148,48 @@ get_relations() {
   fi
   _adapter_get_relations "$@"
 }
+
+# list_items — enumerate existing items of a type for plan-matching (read-only)
+# Usage: list_items <wit> [state]
+# Returns: JSON array of {id, title, state} on stdout
+# Exit: 0 success (empty array is valid), 1 skip, 2 error
+list_items() {
+  if ! declare -F _adapter_list_items >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_list_items" >&2
+    return 2
+  fi
+  _adapter_list_items "$@"
+}
+
+# delete_item — retire an item the plan dropped (guarded; caller confirms first)
+# Usage: delete_item <id> [--destroy]
+#   default   — reversible retire (AzDO recycle bin; GitHub close + archive)
+#   --destroy — permanent, irreversible
+# Exit: 0 success, 1 skip (404), 2 error
+delete_item() {
+  if ! declare -F _adapter_delete_item >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_delete_item" >&2
+    return 2
+  fi
+  _adapter_delete_item "$@"
+}
+
+# -----------------------------------------------------------------------------
+# CLI dispatch — active ONLY when the file is executed, not when sourced.
+# The documented path is `source port.sh` then call a function. But executing
+# `port.sh <cmd> [args]` used to silently source-and-exit (arg ignored, exit 0,
+# no dispatch), which read as "empty result" rather than "wrong invocation" and
+# caused a false-positive in board-setup verification. Dispatch or fail loudly —
+# never a silent no-op.
+_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations list_items delete_item"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  _cmd="${1:-}"; shift || true
+  if [ -n "$_cmd" ] && case " $_PORT_PUBLIC_FNS " in *" $_cmd "*) true ;; *) false ;; esac; then
+    "$_cmd" "$@"
+  else
+    echo "usage: port.sh <command> [args...]" >&2
+    echo "commands: $_PORT_PUBLIC_FNS" >&2
+    echo "(or 'source port.sh' and call the function directly)" >&2
+    exit 64  # EX_USAGE
+  fi
+fi
