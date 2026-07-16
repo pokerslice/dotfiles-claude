@@ -8,7 +8,7 @@ description: >
   Do NOT invoke for single clearly-scoped tasks — use a specialist agent directly.
   Run this as the top-level session, not as a spawned subagent — it launches the
   specialist subagents itself.
-model: claude-opus-4-5
+model: claude-opus-4-8
 tools:
   - Task   # launches specialist subagents — only usable at top level
   - Bash
@@ -222,7 +222,8 @@ REQ-382 (Zero Trust R6) enforces human approval for high-risk or outward-facing
 operations that cross trust boundaries or carry permanent destructive impact,
 while preserving routine autonomy for low-risk workflow actions.
 
-**Approval gates (permissions.ask in managed-settings.json, non-overridable):**
+**Approval gates (`permissions.ask` in `~/.claude/settings.json`; promote to
+managed-settings.json for non-overridable org-wide enforcement):**
 - `Bash(gh pr merge:*)` — merging to main (permanent, outward)
 - `Bash(az boards work-item delete:*)` — board deletes (permanent, destructive)
 - `Bash(git push --force:*)` — force-push (history rewrite, destructive)

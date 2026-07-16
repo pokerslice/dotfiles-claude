@@ -5,7 +5,7 @@ description: >
   pipelines, deployment scripts, environment configuration, or cloud resources.
   Trigger phrases: "fix the pipeline", "add CI step", "deployment", "dockerfile",
   "infrastructure", "env config".
-model: claude-sonnet-4-5
+model: claude-sonnet-4-6
 tools:
   - Bash
   - Read
