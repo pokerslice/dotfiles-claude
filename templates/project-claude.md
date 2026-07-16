@@ -12,6 +12,20 @@
 <!-- AzDO team name and current iteration path if applicable -->
 <!-- e.g. team=Payments iteration="Payments\Sprint 12" -->
 
+## Auth (Azure DevOps)
+<!-- Default: short-lived AAD tokens from `az login` — do NOT use a PAT. -->
+<!-- The board scripts call `az account get-access-token`; just keep `az login` current. -->
+<!-- A PAT is a CI-only legacy fallback (secret variable), never a local file. -->
+<!-- If a tool asks for a PAT locally, the fix is `az login`, not creating a PAT. -->
+
+## Repo Hosting & Git
+<!-- Where the CODE lives — this changes which git/PR tooling to use: -->
+<!-- GitHub:  use `gh` CLI for PRs; git auth via gh/ssh. -->
+<!-- Azure DevOps (dev.azure.com/<org>/<project>/_git/<repo>): -->
+<!--   - PRs: `az repos pr create` (NOT `gh pr create`). -->
+<!--   - git push/clone auth: Git Credential Manager does AAD/OAuth — no PAT. -->
+<!--   - This overrides the global "prefer gh CLI" default for this repo. -->
+
 ## Test Command
 <!-- e.g. npm test, dotnet test, pytest -->
 

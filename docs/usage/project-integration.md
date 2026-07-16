@@ -13,6 +13,46 @@ Azure Container Apps (ACA) projects already have build/test/deploy pipelines. To
 
 The existing ACA build/deploy stays unchanged. The board write-back is an additive, post-release step.
 
+## Authentication: short-lived AAD by default (do not reach for a PAT)
+
+**You almost never need a PAT.** The board scripts authenticate with a
+**short-lived AAD token** acquired from your `az login` session, and only fall
+back to a static PAT when no `az` session exists. This is the zero-trust
+direction the tooling already took (REQ-377); the board-audit path refuses a PAT
+outright.
+
+| Context | Use | Setup |
+|---|---|---|
+| **Local / agent work** | Short-lived AAD token | `az login` — that's it. No credential in any file. |
+| **CI/CD (preferred)** | Workload-identity service connection (OIDC) | Pipeline gets short-lived AAD tokens; no stored secret. |
+| **CI/CD (legacy fallback)** | PAT as a secret variable | Only if OIDC unavailable. Never in a committed file. |
+
+How it resolves (`scripts/boards/azuredevops.sh:_resolve_auth`):
+
+1. Try AAD: `az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798`
+   (the resource GUID is the same for every Azure DevOps org — nothing to configure).
+2. Else use `AZURE_DEVOPS_EXT_PAT` if set (PAT basic auth).
+3. Else DRY-RUN (logs intended writes, exits 0).
+
+**If a tool or agent asks you for a PAT during local work, the fix is `az login`,
+not minting a PAT.** A stale `AZDO_PAT=` line in a project `.env` is a common
+trap: nothing reads it, but its presence trains both you and the agent to reach
+for a PAT. Delete it.
+
+## Code hosted on Azure DevOps (not just the board)
+
+The board write-back above works the same whether your **code** lives in GitHub
+or Azure DevOps. But when the **repo itself** is on Azure DevOps
+(`dev.azure.com/<org>/<project>/_git/<repo>`), two more things change — and they
+do **not** need a PAT either:
+
+- **PRs:** use `az repos pr create`, not `gh pr create`. This overrides the
+  global "prefer `gh` CLI" default for that repo — note it in the project
+  `CLAUDE.md` so agents don't reach for `gh`.
+- **git push / clone:** Git Credential Manager handles `dev.azure.com` via
+  AAD/OAuth (check: `git config --get credential.<https://dev.azure.com>.helper`).
+  No PAT, no `gh`. Keep `az login` current and GCM does the rest.
+
 ## 1. Add a board.env
 
 Copy the template to the project root:
