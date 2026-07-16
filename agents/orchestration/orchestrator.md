@@ -181,6 +181,15 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - **Issue-link check.** Confirm `gh pr view <n> --json closingIssuesReferences`
      actually resolves the Story's issue — a `Fixes #N` that didn't register closes
      nothing.
+   - **Scope-completeness check.** A `Closes #N` PR must implement the issue's WHOLE
+     declared scope. If the issue bundles a client change and a trust-boundary guard
+     (Firestore rules/indexes, auth, payments, PII, prod config) but the PR touches
+     no trust-boundary file, do NOT let it close the issue: either the security half
+     is missing, or it belongs in a separate `security-path` Story that must stay
+     tracked. Drop the closing keyword / hold the merge until the enforcement layer
+     is confirmed. (2026-07-16: #770 `Closes #562` shipped the client toggle only;
+     the `firestore.rules` create-path guard was missing and shipped separately in
+     #814 — the issue could have closed with the security half undone.)
    - **A red PR is NOT acceptable — reject it.** If any required CI gate is failing,
      do not advance status and do not merge. If the agent dispositions failures as
      "pre-existing" or "flaky", **verify the claim**: run the named tests on current
