@@ -5,7 +5,11 @@ description: >
   or autonomously execute a list of work items. This agent reads work items from
   AzDO or docs/exec-plan.md, classifies them, selects the right specialist agents,
   dispatches work, tracks progress, and loops until done or blocked.
-  Do NOT invoke for single clearly-scoped tasks — use a specialist agent directly.
+  Route by RISK/OBLIGATION, not diff-size: invoke for ANY (a) tracked-WI drain,
+  (b) trust-boundary change (Firestore rules/indexes, auth, payments, PII, data
+  layer, CI/release, prod config), or (c) prod-shipping change — even a one-line
+  one. Use a specialist directly (or inline) ONLY for untracked, non-shipping,
+  non-trust-boundary edits: local scratch, a doc typo, an exploratory read.
   Run this as the top-level session, not as a spawned subagent — it launches the
   specialist subagents itself.
 model: claude-opus-4-5
@@ -132,12 +136,58 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    execution — see [Execution model](#execution-model))
    - Pass the Story's plan sections plus the BDD Behavior of every linked
      Requirement (see the handoff block below)
+   - **Parallel-safety — parallelize ONLY over disjoint file sets.** Before
+     dispatching a batch concurrently, compute the union of each Story's
+     `target_files`. Two ready Stories whose target sets **overlap** (same file, or
+     same feature dir such as `lib/screens/tournament/`) are a **conflict pair** —
+     dispatch them **serially**, never in the same parallel batch. Worktrees isolate
+     the filesystem but NOT logical merge conflicts. Parallel batches are for Stories
+     in **different** features/dirs.
+   - **Restructuring goes first, alone.** A WI that renames/moves/deletes files or
+     rewrites imports across many files is a **conflict-generator for every other
+     `lib/` change** — it edits import sites everywhere. Drain and **MERGE** all
+     restructuring WIs BEFORE draining content/logic WIs; then content branches off the
+     restructured `main`. Never mix a rename/move into the same parallel batch as content
+     changes. (2026-07-07 drain #2: renames #572 + moves #603 merged and left the held
+     content PRs #566/#567 CONFLICTING — zero contamination, pure integration-order fail.)
+     Also enable the repo's *"automatically update head branches"* / a **merge queue** so
+     each PR is rebased+retested against latest `main` before merge. When a held PR is
+     already stale/conflicted against a restructured `main`, prefer **close + re-drain off
+     current `main`** over untangling a fragile rebase. See memory [[restructuring-first-drain-ordering]].
+   - **Serial ≠ stacked. MERGE the first, THEN branch the second off updated `main`.**
+     Do NOT open PR #2 with PR #1's branch as its base: (a) `Fixes #N` does not register
+     into a non-default base (closes=[] — bit #570/#643), and (b) a squash-merge of the
+     base strands the stack and forces a manual `git rebase --onto main <old-base>`
+     (bit #603/#642, and #627/#631 in drain #1). Stack only if #2 genuinely cannot
+     proceed without #1's unmerged code; then after #1 squash-merges, `rebase --onto main`
+     and re-point PR #2's base to `main` before re-verifying its Fixes link.
+   - **Worktree isolation is mandatory for file-mutating agents.** Dispatch with
+     `isolation: worktree`; the handoff MUST carry `workspace` (worktree abs path)
+     and `branch`. Agents operate ONLY within their worktree and never touch the
+     main working tree (a developer IDE watches it and reverts edits). See
+     `docs/agent-conventions.md` § Worktree isolation. (2026-07-07: a 9-way parallel
+     drain that skipped this went 4 clean / 5 broken from shared-tree contamination.)
    - Wait for completion signal
 
 4. **Verify**
    - Check that tests pass: run the project test command
    - Check that the code compiles/lints
    - Confirm a requirement-proving test is annotated `# @verifies REQ-<id>`
+   - **Changed-file scope reconciliation.** Compare the PR's changed-file set
+     (`gh pr view <n> --json files`) against the Story's declared `target_files`.
+     Any file outside the declared scope is a **contamination signal** — block the
+     PR, do not advance status, and re-dispatch clean. (Would have caught
+     `lib/navigation_helpers.dart` appearing in a `.github/` board-tooling PR.)
+   - **Issue-link check.** Confirm `gh pr view <n> --json closingIssuesReferences`
+     actually resolves the Story's issue — a `Fixes #N` that didn't register closes
+     nothing.
+   - **A red PR is NOT acceptable — reject it.** If any required CI gate is failing,
+     do not advance status and do not merge. If the agent dispositions failures as
+     "pre-existing" or "flaky", **verify the claim**: run the named tests on current
+     `main`. If they pass on `main`, the failures are **introduced** → re-dispatch to
+     debugger to fix. (2026-07-07: #574 shipped a red auth-emulator job it never ran;
+     #566 mislabelled introduced timer-leak failures "pre-existing flaky" — green on `main`.)
+   - Do not trust the agent's self-report — verify against GitHub.
    - If verification fails: invoke debugger agent with the error
 
 5. **Update status**
@@ -267,22 +317,52 @@ cross-tick memory.
 
 ### Atomic claim protocol (REQ-337)
 
-Before working a selected Story, the orchestrator **must claim it atomically** via
-the board port:
+Before working a selected Story, the orchestrator **must claim it atomically**, and
+**dispatch is conditional on winning the claim**. The claim is a compare-and-swap:
+exactly one runner can win, everyone else backs off. The primitive differs by board
+backend — but the invariant is the same: **the claim is the FIRST side effect and it
+GATES dispatch.** Never "decide to work, then mark it claimed later" — that is the
+check-then-act race that double-worked #803 (two sessions both read `agent-ready`,
+both dispatched, and the collision only surfaced as a merge conflict; see the
+retrospective note below and [[claim-before-dispatch]]).
+
+**GitHub Projects backend (the live board).** GitHub has **no conditional field
+write** (the board port's `claim_item` is best-effort there — see
+[[github-planning-board]]). Use **label removal as the CAS**: removing a label is
+atomic server-side, so the runner that successfully removes `agent-ready` holds the
+lock; every other runner gets HTTP 404 and loses:
 
 ```sh
-scripts/boards/port.sh claim_item <story-id> [runner-id]
+R=pokerslice/turrar                       # repo the issue lives in
+N=<issue-number>
+if gh api -X DELETE "repos/$R/issues/$N/labels/agent-ready" >/dev/null 2>&1; then
+  # WON — this runner owns the item. Only now record ownership + dispatch:
+  #   • Delivery State → InDevelopment (field PVTSSF_lADOBCAkm84BcBCvzhWtD84,
+  #     option 0950f7a3) via updateProjectV2ItemFieldValue on the item's PVTI_… id
+  #   • assign the directing person (see [[assign-drain-director]])
+  #   • THEN dispatch the specialist
+else
+  # LOST (404 = label already gone) — another runner claimed it first. SKIP; do
+  # NOT dispatch. Also skip if the issue is already InDevelopment, already has an
+  # assignee, or already has an open linked PR (belt-and-suspenders).
+fi
 ```
+
+Removing `agent-ready` is the lock; setting InDevelopment + assignee are follow-ups
+that *record* ownership, not the lock itself. When fanning out over several ready
+Stories in one run, claim each (win the CAS) **before** its own dispatch — do not
+pre-select a batch and dispatch them all, or two of them may have been claimed by a
+concurrent session between selection and dispatch.
+
+**AzDO backend.** `scripts/boards/port.sh claim_item <story-id> [runner-id]` — a
+single conditional JSON-Patch (`test` on revision) that flips `State: New →
+InDevelopment` and sets `System.AssignedTo`; a concurrent modification fails with
+HTTP 409 = already-claimed.
 
 - **Exit 0 (claimed)**: proceed with dispatch.
 - **Exit 1 (already-claimed)**: another runner won the race — skip to the next
   ready Story.
 - **Exit 2 (error)**: log and treat as blocked.
-
-The claim flips `State: New → InDevelopment` and sets `System.AssignedTo` to the
-runner in a single conditional PATCH (JSON-Patch `test` on revision). If another
-runner or the board UI modified the item concurrently, the PATCH fails with HTTP
-409 and the claim returns `already-claimed`.
 
 **Runner identity (`RUNNER_ID`):** The adapter defaults the runner identity to
 `${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}` — an environment override,
@@ -302,11 +382,18 @@ Stories stuck in `InDevelopment` whose `System.ChangedDate` is older than the
 threshold.
 
 **Reclamation policy:** A periodic supervisor (or the start of a new drain) may
-call `query_stale_claims` and, for each stale Story, call
-`update_item <id> --state New` to return it to the ready pool. The default
-threshold is **60 minutes** — any Story unchanged in `InDevelopment` for longer
-is considered abandoned. Adjust via `STALE_CLAIM_THRESHOLD_MINUTES` if your
+call `query_stale_claims` and, for each stale Story, return it to the ready pool.
+The default threshold is **60 minutes** — any Story unchanged in `InDevelopment` for
+longer is considered abandoned. Adjust via `STALE_CLAIM_THRESHOLD_MINUTES` if your
 typical Story takes longer.
+
+> **GitHub backend:** a stale claim is an issue in `Delivery State: InDevelopment`
+> with **no open linked PR** whose item hasn't changed in the threshold window.
+> Reclaiming it means BOTH reverting Delivery State → New AND **re-adding the
+> `agent-ready` label** (`gh api -X POST repos/$R/issues/$N/labels -f
+> labels[]=agent-ready`) — the label is the CAS token, so an item reverted to New
+> *without* it can never be re-claimed. Clear the assignee too so it isn't skipped
+> by assignment-aware selection.
 
 ```sh
 # Example: reclaim all claims stale beyond 60 min

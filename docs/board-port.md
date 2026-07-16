@@ -153,6 +153,42 @@ query_stale_claims [minutes]
 Reclamation: call `update_item <id> --state New` to return a stale Story to the
 ready pool so another runner can claim it.
 
+### list_items
+
+Enumerate existing items of a work-item type (optionally filtered by state) in the
+configured project. This is the platform-neutral way to read the board for
+plan-matching — use it instead of a raw `query` (WIQL), which is AzDO-specific and
+unsupported on GitHub.
+
+```sh
+list_items <wit> [state]
+# wit   — work item type (Story, Requirement, Epic, ...)
+# state — optional state filter (e.g. New, Approved)
+
+# Returns: JSON array of {id, title, state} on stdout
+# Exit: 0 success (empty array is valid), 1 skip, 2 error
+```
+
+### delete_item
+
+Retire an item the plan dropped. **Guarded** — callers confirm before invoking (see
+the refinement agent). Default is a reversible retire; `--destroy` is permanent.
+
+```sh
+delete_item <id> [--destroy]
+# default    — reversible retire:
+#              AzDO   → soft-delete to the recycle bin (~30-day restore)
+#              GitHub → close the issue + archive its Project v2 item
+# --destroy  — permanent, irreversible:
+#              AzDO   → destroy=true (no recycle bin)
+#              GitHub → deleteIssue
+
+# Exit: 0 success, 1 skip (404), 2 error
+```
+
+Retire semantics differ per platform by necessity (GitHub has no recycle bin), but
+both defaults are reversible and both `--destroy` paths are permanent.
+
 ---
 
 ## Error handling and resilience
@@ -193,8 +229,9 @@ now; the port interface may absorb it once the full adapter is complete
 To add a new platform adapter:
 
 1. Create `scripts/boards/<platform>.sh`
-2. Implement all six functions: `create_item`, `update_item`, `link_items`,
-   `query_ready`, `claim_item`, `query_stale_claims`
+2. Implement the full function set: `create_item`, `update_item`, `link_items`,
+   `query_ready`, `claim_item`, `query_stale_claims`, `query`, `get_item`,
+   `get_relations`, `list_items`, `delete_item`
 3. Follow the exit-code contract (0/1/2)
 4. Support dry-run when credentials are absent
 5. Add tests in `tests/requirements/`
