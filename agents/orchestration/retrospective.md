@@ -147,14 +147,26 @@ When one or more findings are **actionable** (attributable to an agent, skill,
 documentation, or process file), open a **single consolidated follow-up PR**
 bundling all improvements from this drain:
 
-1. **Create a branch** — `fix/retrospective-<plan-or-epic>`
+1. **Create a branch off the current default branch** —
+   `fix/retrospective-<plan-or-epic>`, branched from an up-to-date `origin/main`
+   (`git fetch origin && git checkout -b <branch> origin/main`), **never** off an
+   intermediate/stacked branch. A retrospective's fix PR is a
+   leaf change: it targets `main` directly. Basing it on a still-open stacked
+   branch is how the fix silently fails to land (see § Verify the fix landed).
 2. **Make all edits** — for each actionable finding, apply the smallest change
    that addresses it. May span multiple files:
    - Agent or skill files (e.g., `agents/orchestration/refinement.md`)
    - Documentation (e.g., `docs/agent-conventions.md`)
    - Process or gotcha files (e.g., `docs/dev-gotchas.md`)
 3. **Commit** — conventional commit: `fix(meta): retrospective improvements from <plan>`
-4. **Open the PR** — `gh pr create` with:
+4. **Open the PR against `main` — confirm the base first.** Run
+   `gh pr create --base main ...` explicitly; do NOT rely on the default base,
+   which can resolve to whatever branch you happened to fork from. Before opening,
+   assert the base is the default branch: `gh repo view --json defaultBranchRef`
+   and pass that value to `--base`. A retrospective fix PR must NEVER target an
+   intermediate/stacked branch — doing so merges the fix into a branch that may
+   never reach `main` (state=MERGED but content absent from `origin/main`).
+   `gh pr create` with:
    - Title: `fix(meta): retrospective improvements from <plan or Epic>`
    - Body: the findings block, followed by a bulleted summary of each bundled change
    - Link to the plan's Epic (if known) via `Relates to Epic #<id>`
@@ -171,6 +183,29 @@ touch-up (e.g., it requires significant refactoring, new architecture, or
 cross-cutting changes), do NOT include it in the follow-up PR. Instead, file it
 as a **new Requirement or Story** and note it in the findings as "filed as
 REQ-XXX" or "filed as STORY-YYY".
+
+### Verify the fix landed (post-merge)
+
+A PR reading **state=MERGED is not proof the fix reached `main`.** A PR merged
+into an intermediate/stacked base branch merges cleanly, closes, and reports
+MERGED while `origin/main` still has none of the change. After the follow-up
+PR merges, **verify the content is actually on the default branch** before
+reporting the retrospective complete:
+
+```bash
+git fetch origin
+# for each file the PR changed, confirm a load-bearing line is present on main:
+git show origin/main:agents/orchestration/refinement.md | grep -q '<sentinel phrase>' \
+  && echo LANDED || echo 'NOT ON MAIN — fix did not land'
+```
+
+If the content is not on `origin/main`, the retrospective is **not done**: the
+fix must be re-landed with a PR whose base is `main` (cherry-pick the commits
+cleanly onto current `main` if the original branch is tangled), and the tangled
+intermediate/stacked branches deleted. Trusting the PR's MERGED badge here is
+the exact false-completion that stranded the retro-#562 fixes off `main`
+(PRs #54/#55 merged into intermediate branches; `main` had none of the fixes
+until a re-land PR #56 targeting `main` cherry-picked them).
 
 ### No-findings outcome
 

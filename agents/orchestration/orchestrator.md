@@ -161,6 +161,24 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      (bit #603/#642, and #627/#631 in drain #1). Stack only if #2 genuinely cannot
      proceed without #1's unmerged code; then after #1 squash-merges, `rebase --onto main`
      and re-point PR #2's base to `main` before re-verifying its Fixes link.
+   - **"Merged" is not "landed" — verify the content reached `main`.** A PR whose
+     base is an intermediate/stacked branch merges cleanly and reads **state=MERGED**
+     while `origin/main` still has none of the change. Never trust the MERGED badge as
+     proof of delivery: after a merge meant to land on `main`, confirm the content is
+     actually on the default branch — `git fetch && git show origin/main:<path> |
+     grep -q '<sentinel>'` — before advancing status or closing the drain. If it is
+     absent, re-land with a PR based on `main` (cherry-pick the commits onto current
+     `main`) and delete the tangled branches. (2026-07-16: the retro-#562 fixes read
+     MERGED via #54/#55 but were merged into intermediate branches; `main` had none of
+     them until re-land PR #56 targeting `main` cherry-picked them cleanly.)
+   - **Merging a stale-based branch UP to `main` silently reverts newer main work.**
+     A branch forked off an old `main` carries an old snapshot of every file; merging
+     it up undoes commits that landed after the fork. Before merging any branch to
+     `main`, rebase onto (or merge-tree against) current `origin/main` and inspect the
+     result; prefer a **merge queue / auto-update-head** or a fresh cherry-pick onto
+     current `main` over merging a stale-based branch. (2026-07-16: `feat/board-port-
+     list-delete` predated the #49/#50 model-pin bumps; merging it up would have
+     reverted them — caught only by a manual merge-tree check.)
    - **Worktree isolation is mandatory for file-mutating agents.** Dispatch with
      `isolation: worktree`; the handoff MUST carry `workspace` (worktree abs path)
      and `branch`. Agents operate ONLY within their worktree and never touch the

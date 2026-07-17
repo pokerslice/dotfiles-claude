@@ -66,6 +66,36 @@ the changed files, the verify command and its result, test evidence (including t
   separate `security-path` Story, per refinement). (Observed 2026-07-16: #770
   `Closes #562` shipped the client toggle but not the `firestore.rules` create-path
   guard, which had to ship separately in #814.)
+- **A fix targets the default branch, and "merged" ≠ "landed".** Two members of
+  the same false-completion family as scope-completeness — the change *looks* done
+  but isn't:
+  - **Merge-target discipline.** A leaf/fix PR (a retrospective's own fix PR, a
+    hotfix, any change meant to reach production) targets **`main`** (the default
+    branch), never an intermediate/stacked branch. Open it with an explicit
+    `gh pr create --base main` and confirm the base first
+    (`gh repo view --json defaultBranchRef`). Basing a leaf fix on a still-open
+    stacked branch merges it into a branch that may never reach `main`.
+  - **Post-merge landing verification.** A PR reading **state=MERGED does not
+    prove the content is on `origin/main`** — a PR merged into an intermediate
+    base merges cleanly and reads MERGED while `main` has none of it. After a
+    merge meant to land on the default branch, VERIFY the file content is present
+    on `origin/main` (`git fetch && git show origin/main:<path> | grep -q
+    '<sentinel>'`), not just that the PR closed. If it is absent, the work is NOT
+    done — re-land with a PR based on `main`.
+  (Observed 2026-07-16: the retro-#562 fixes were committed onto branches whose
+  PRs #54/#55 were based on intermediate stacked branches, not `main`. Both read
+  state=MERGED, yet `origin/main` contained none of the six agent-doc fixes; a
+  re-land PR #56 targeting `main` had to cherry-pick them cleanly. "PR merged"
+  had been trusted as "content on main.")
+- **Before merging a branch UP to `main`, check it does not silently revert newer
+  main work.** A branch forked off a stale `main` carries an old snapshot of every
+  file; merging it up can quietly undo commits that landed on `main` after the fork.
+  Rebase onto (or merge-tree against) current `origin/main` and inspect the result
+  before merging — prefer a **merge queue / auto-update-head** or a fresh
+  cherry-pick onto current `main` over merging a stale-based branch. (Observed
+  2026-07-16: `feat/board-port-list-delete` was based on a `main` predating the
+  #49/#50 model-pin bumps; merging it up would have reverted them — caught only by
+  a manual merge-tree conflict check.)
 - **Behavior is the contract.** "Done" means the linked Requirement's BDD
   scenarios are satisfied — not the agent's own interpretation.
 - **Verify before done.** Run the Story's `Verify` command; report real output —
