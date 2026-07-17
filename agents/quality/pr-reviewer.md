@@ -52,6 +52,15 @@ You review code changes critically. You catch real problems, not just style nits
   (Observed: #770 titled `Closes #562` while asserting "existing rule covers this
   field — no rule change"; the create-path guard was actually missing and had to
   ship separately in #814.)
+- [ ] **Base branch is `main` (the default branch), not an intermediate/stacked
+  branch** — unless this PR genuinely stacks on unmerged code. Check
+  `gh pr view <n> --json baseRefName`. A leaf/fix PR (retrospective fix, hotfix,
+  anything meant to reach production) based on a still-open branch merges into a
+  branch that may never reach `main`: state=MERGED, content absent from
+  `origin/main`. If the base is a non-default branch and there is no real stack
+  reason, block with `REQUEST CHANGES` and have it retargeted to `main`.
+  (Observed 2026-07-16: retro-#562 fixes shipped via #54/#55 based on intermediate
+  branches; both read MERGED yet `main` had none of them until re-land PR #56.)
 
 ## Output Format
 
