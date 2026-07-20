@@ -127,6 +127,12 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - `docs` → needs docs-writer
    - `infra/ci` → needs devops-engineer
    - `security` → needs security-reviewer (always add as second pass)
+   - **Review passes must leave a durable PR artifact.** Whichever
+     reviewer(s) run (pr-reviewer, and security-reviewer for trust-boundary
+     work), require them to post their verdict as a GitHub **review object**
+     (`gh pr review --approve/--request-changes --body`) -- not merely into
+     the transcript. A review that exists only in a session log is unprovable
+     from the PR and is treated as not-run at merge time.
 
 2. **Check context window**
    - If >60% full: write current state to PROGRESS.md and stop
@@ -199,6 +205,16 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - **Issue-link check.** Confirm `gh pr view <n> --json closingIssuesReferences`
      actually resolves the Story's issue — a `Fixes #N` that didn't register closes
      nothing.
+   - **Review-artifact check -- review must be provable from the PR, not the
+     transcript.** Before advancing status or merging, confirm the required
+     review pass left a durable review object on the PR:
+     `gh pr view <n> --json reviews -q '.reviews | length'` must be `>= 1` (and
+     for trust-boundary work, a security-reviewer verdict must be among them).
+     If it is `0`, the review either did not run or was dropped into a transcript
+     -- re-dispatch the reviewer to post its verdict (`gh pr review`) before merge.
+     Do NOT merge a PR that carries zero review objects. (2026-07-14->21
+     retrospective: 0 of 74 merged PRs were reviewable from history because the
+     review passes posted nothing to the PR record.)
    - **Scope-completeness check.** A `Closes #N` PR must implement the issue's WHOLE
      declared scope. If the issue bundles a client change and a trust-boundary guard
      (Firestore rules/indexes, auth, payments, PII, prod config) but the PR touches

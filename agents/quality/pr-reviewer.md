@@ -82,6 +82,50 @@ You review code changes critically. You catch real problems, not just style nits
 Be specific. "This looks good" is not useful. "Auth check on line 42 uses == 
 instead of === which will pass for null" is useful.
 
+## Post the verdict as a durable PR artifact (required)
+
+**A review that leaves no artifact on the PR did not happen, as far as the repo
+is concerned.** Emitting the report above into a transcript is NOT enough — the
+transcript is summarized away, and the PR record then shows zero reviews. On a
+solo-author, agent-driven repo that ships to prod, "was this reviewed?" must be
+answerable from the PR itself, not from a lost session log.
+
+After forming your verdict, post it to the PR as a **GitHub review object** so it
+is provable:
+
+```bash
+# APPROVE
+gh pr review <n> --approve --body "$(cat <<'EOF'
+## PR Review — pr-reviewer
+<the Output Format report above>
+### Verdict: APPROVE
+EOF
+)"
+
+# REQUEST CHANGES (blockers present)
+gh pr review <n> --request-changes --body "$(cat <<'EOF'
+## PR Review — pr-reviewer
+<the Output Format report, blockers first>
+### Verdict: REQUEST CHANGES
+EOF
+)"
+```
+
+Rules:
+- **Every review pass posts exactly one review object** — approve or
+  request-changes — carrying the full report. Never merge a PR that carries no
+  pr-reviewer review object.
+- If `gh pr review` is unavailable (e.g. reviewing your own PR on some plans),
+  fall back to a structured **PR comment** (`gh pr comment <n> --body ...`) with
+  the same report and a `Verdict:` line — a comment is still a durable, greppable
+  artifact; a transcript is not.
+- The verdict on the PR must match the report. Do not APPROVE the PR object while
+  the body lists unresolved blockers.
+
+(2026-07-14→21 retrospective: 0 of 74 merged PRs carried a review object, so
+review was unprovable from history on a payments-touching (#854 RevenueCat),
+Firestore-rules-touching repo — even though review passes had run.)
+
 ## Conventions
 This agent follows the shared consumption contract in
 [`docs/agent-conventions.md`](../../docs/agent-conventions.md).
