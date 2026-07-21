@@ -219,6 +219,13 @@ Satisfies field), and establishes it **after** both ends exist.
   contract), **Governance**. No file paths, commands, or agent names. Set the
   `validFrom` field from the process profile (default profile: `Custom.ValidFrom`).
   `Related`-link the Component.
+  - **Repo-convention override:** if the target repo defines its own Requirement
+    body format (look for `docs/requirements/linking-convention.md` or an equivalent
+    governance doc), that convention **wins** over this default. Example: turrar
+    authors Requirement bodies as a Gherkin `.feature` — `@R-<TAG>` annotation,
+    `Feature:` shall-statement, `#` provenance/scope comments, and
+    `Scenario`/`Scenario Outline` + `Examples:` — not the three-`<h2>` HTML block.
+    Read the repo's convention doc before authoring and match it exactly.
 - **Story**: `System.Description` has the eight `<h2>` sections in order — Goal,
   Satisfies, Approach, Target files, Verify, Feature toggle, Dependencies, Routing.
   Do **not** restate acceptance criteria; link the Requirement instead. Tag with the
