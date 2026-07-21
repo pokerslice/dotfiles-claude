@@ -202,14 +202,30 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - **Post the orchestrated-drain marker (proof, not a label).** For any PR that
      closes a tracked issue AND touches product source (`lib/`, `functions/`,
      `cloud_functions/`, `firestore.rules`, `firestore.indexes.json`), post a marker
-     comment `<!-- orchestrated-drain -->` naming the specialist dispatched and the
-     independent pr-reviewer/security-reviewer passes that ran. This marker — NOT the
-     `orchestrated` label — is what silences the `inline-drain-detector` CI. The label
-     is self-certifiable (a human can hand-apply it after the fact to wave through an
-     inline drain — that is exactly how #859 slipped past); the marker is only posted
-     by this Verify step, so its presence is machine-checkable proof the work actually
-     went through the orchestrator. Do NOT post the marker for a PR that did not go
-     through the dispatch loop.
+     comment `<!-- orchestrated-drain -->`. As of the #859 follow-through, the
+     `inline-drain-detector` **verifies the marker's evidence** — it is no longer
+     enough to post the bare tag. The marker body MUST carry, per the canonical
+     format in **`docs/design-docs/orchestration-marker.md`** (in the turrar repo):
+     ```
+     <!-- orchestrated-drain -->
+     **Orchestrated-drain artifact** — <one-line summary>.
+     - specialist: <agent-type> — <what was built>
+     - pr-reviewer: <verdict>
+     - security-reviewer: <verdict>   ← REQUIRED when the PR touches a trust boundary
+       (firestore.rules / indexes / storage.rules / cloud_functions / functions /
+        lib/**{auth,entitlement,consent,payment,billing})
+     ```
+     The check requires: the specialist named, a `pr-reviewer:` verdict always, and a
+     `security-reviewer:` verdict for trust-boundary paths — else it posts an
+     "incomplete-evidence" warning. This marker — NOT the `orchestrated` label — is
+     what silences the check. The label is self-certifiable (a human can hand-apply it
+     after the fact to wave through an inline drain — exactly how #859 slipped past).
+     The marker with its evidence block is only posted by this Verify step, so it is
+     the machine-checkable trail that the work went through specialist → independent
+     pr-reviewer → (security-reviewer when trust-boundary). Post it ONLY when that
+     genuinely happened; never for a PR that skipped the dispatch loop. (Residual
+     honesty: the marker is still author-postable text — the only non-fakeable path is
+     a bot-authored `drain.yml` PR; this evidence bar is the accepted "middle".)
    - **Scope-completeness check.** A `Closes #N` PR must implement the issue's WHOLE
      declared scope. If the issue bundles a client change and a trust-boundary guard
      (Firestore rules/indexes, auth, payments, PII, prod config) but the PR touches
