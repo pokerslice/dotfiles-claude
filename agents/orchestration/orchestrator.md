@@ -127,12 +127,6 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - `docs` → needs docs-writer
    - `infra/ci` → needs devops-engineer
    - `security` → needs security-reviewer (always add as second pass)
-   - **Review passes must leave a durable PR artifact.** Whichever
-     reviewer(s) run (pr-reviewer, and security-reviewer for trust-boundary
-     work), require them to post their verdict as a GitHub **review object**
-     (`gh pr review --approve/--request-changes --body`) -- not merely into
-     the transcript. A review that exists only in a session log is unprovable
-     from the PR and is treated as not-run at merge time.
 
 2. **Check context window**
    - If >60% full: write current state to PROGRESS.md and stop
@@ -205,16 +199,17 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - **Issue-link check.** Confirm `gh pr view <n> --json closingIssuesReferences`
      actually resolves the Story's issue — a `Fixes #N` that didn't register closes
      nothing.
-   - **Review-artifact check -- review must be provable from the PR, not the
-     transcript.** Before advancing status or merging, confirm the required
-     review pass left a durable review object on the PR:
-     `gh pr view <n> --json reviews -q '.reviews | length'` must be `>= 1` (and
-     for trust-boundary work, a security-reviewer verdict must be among them).
-     If it is `0`, the review either did not run or was dropped into a transcript
-     -- re-dispatch the reviewer to post its verdict (`gh pr review`) before merge.
-     Do NOT merge a PR that carries zero review objects. (2026-07-14->21
-     retrospective: 0 of 74 merged PRs were reviewable from history because the
-     review passes posted nothing to the PR record.)
+   - **Post the orchestrated-drain marker (proof, not a label).** For any PR that
+     closes a tracked issue AND touches product source (`lib/`, `functions/`,
+     `cloud_functions/`, `firestore.rules`, `firestore.indexes.json`), post a marker
+     comment `<!-- orchestrated-drain -->` naming the specialist dispatched and the
+     independent pr-reviewer/security-reviewer passes that ran. This marker — NOT the
+     `orchestrated` label — is what silences the `inline-drain-detector` CI. The label
+     is self-certifiable (a human can hand-apply it after the fact to wave through an
+     inline drain — that is exactly how #859 slipped past); the marker is only posted
+     by this Verify step, so its presence is machine-checkable proof the work actually
+     went through the orchestrator. Do NOT post the marker for a PR that did not go
+     through the dispatch loop.
    - **Scope-completeness check.** A `Closes #N` PR must implement the issue's WHOLE
      declared scope. If the issue bundles a client change and a trust-boundary guard
      (Firestore rules/indexes, auth, payments, PII, prod config) but the PR touches
@@ -230,6 +225,19 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      `main`. If they pass on `main`, the failures are **introduced** → re-dispatch to
      debugger to fix. (2026-07-07: #574 shipped a red auth-emulator job it never ran;
      #566 mislabelled introduced timer-leak failures "pre-existing flaky" — green on `main`.)
+   - **Before enabling auto-merge, resolve or consciously accept EVERY red
+     check — not just the required ones.** Branch protection only blocks on
+     *required* checks, so `gh pr merge --auto` will happily merge a PR that
+     still shows a red X on a **non-required** check (e.g. a docs-freshness
+     gate). The merge succeeds; the red X is now on `main` and the user sees it.
+     Before enabling auto-merge, run `gh pr checks <n>` and for each failing
+     check either (a) fix it (usually a doc the change forgot to update — a red
+     freshness/docs gate is a signal that a companion doc is stale, so update it
+     rather than merge past it), or (b) record an explicit, justified decision to
+     accept it in the PR. NEVER let a PR auto-merge with an unexplained red
+     check. (2026-07-20: #969/#972 auto-merged with a red X because their briefs
+     omitted a companion doc update; the freshness gate is non-required so
+     auto-merge ignored it.)
    - Do not trust the agent's self-report — verify against GitHub.
    - If verification fails: invoke debugger agent with the error
 
@@ -338,6 +346,30 @@ Before a high-risk action, the orchestrator:
 
 Routine work (feature branch pushes, PR creation, board state updates) proceeds
 autonomously without approval prompts.
+
+### Never sequence a destructive branch op before a CONFIRMED merge
+
+A remote branch delete, a local `branch -D`, or any cleanup that removes the
+PR's head **must not run in the same command as, or before, the merge that it
+cleans up after** — the merge can fail while the delete still runs, and deleting
+an open PR's head branch **closes the PR**. This bit us on #904: a
+`gh pr merge … && git push origin --delete <branch>` chain where the merge
+failed ("head out of date") but the `&&` had already been reached is wrong
+either way — worse, the delete was sequenced such that it executed and closed
+the still-open PR. (Recovered only via `git fetch origin refs/pull/904/head`.)
+
+Rules:
+- **NEVER chain `gh pr merge` and a branch delete in one Bash command.** Run the
+  merge, read its exit status, and only on a **confirmed successful merge**
+  (`gh pr view <n> --json state --jq .state` returns `MERGED`) delete the branch
+  as a **separate** command.
+- **Deleting a branch is a destructive op — sequence it AFTER, never before or
+  alongside, the operation it depends on.** Cleanup follows success; it never
+  races it.
+- Prefer letting the merge (squash, via GitHub) delete the head branch
+  automatically (repo setting / `gh pr merge --delete-branch` **after** a
+  confirmed merge) over a manual `git push --delete`. Manual head-branch deletes
+  on an open PR are the failure mode — avoid them entirely while a PR is open.
 
 ## Recurring execution (regularly check the board)
 

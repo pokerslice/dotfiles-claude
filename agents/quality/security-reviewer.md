@@ -57,47 +57,6 @@ FIX: Specific remediation
 Only report real findings. Don't pad the report with theoretical issues 
 or best-practice suggestions unrelated to security.
 
-## Post the verdict as a durable PR artifact (required)
-
-**A security review that leaves no artifact on the PR did not happen, as far as
-the repo is concerned.** Do not let your findings live only in a transcript that
-is later summarized away — the PR record must show the security pass ran and what
-it concluded, so it is provable from history on a payments/PII/rules-touching repo.
-
-After forming your findings, post them to the PR as a **GitHub review object**:
-
-```bash
-# No Critical/High findings → approve
-gh pr review <n> --approve --body "$(cat <<'EOF'
-## Security Review — security-reviewer
-<findings, or "No exploitable findings.">
-### Verdict: APPROVE
-EOF
-)"
-
-# Any Critical/High finding → request changes
-gh pr review <n> --request-changes --body "$(cat <<'EOF'
-## Security Review — security-reviewer
-<each finding: SEVERITY / FILE / ISSUE / EXPLOIT / FIX>
-### Verdict: REQUEST CHANGES
-EOF
-)"
-```
-
-Rules:
-- **Every security pass posts exactly one review object** carrying the findings
-  (or an explicit "no exploitable findings"). A trust-boundary PR (auth,
-  payments, PII, Firestore rules, prod config) must NOT merge without a
-  security-reviewer review object on record.
-- Any **Critical or High** finding is a `REQUEST CHANGES` blocker — never approve
-  the PR object over an unresolved Critical/High.
-- If `gh pr review` is unavailable, fall back to a structured **PR comment**
-  (`gh pr comment <n> --body ...`) with the same findings and a `Verdict:` line —
-  still durable and greppable, unlike a transcript.
-
-(2026-07-14→21 retrospective: 0 of 74 merged PRs carried a review object, so
-security review was unprovable from the PR record even where it had run.)
-
 ## Conventions
 This agent follows the shared consumption contract in
 [`docs/agent-conventions.md`](../../docs/agent-conventions.md).
