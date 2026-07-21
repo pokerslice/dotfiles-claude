@@ -101,10 +101,21 @@ comment records a design decision or anything that changes the item's scope:
 ## Defining the formal Requirement is part of the design phase
 
 Board rule (2026-07-16): **every deliverable WI a plan produces must have its formal
-Requirement defined during refinement/design — never deferred.** When you author a
+Requirement defined during refinement/design — never deferred.** When you place a
 Story (or any delivery-type WI), in the same pass either **link it to an existing
-Requirement** (`Satisfies`) or **author the Requirement** and link it. Set the
-`Satisfies` field then and there.
+Requirement** (`Satisfies`) or ensure the Requirement it needs has been **authored**,
+then link it. Set the `Satisfies` field then and there.
+
+**Requirement CONTENT is owned by the `requirements` agent, not you.** The
+`requirements` agent authors the atomic `shall` statement and the Screenplay-Gherkin
+acceptance (actors → tasks → questions) — that is a design act, not a board-sync act.
+Your job is the **board write**: take an authored Requirement spec (its `@R-<TAG>`,
+title, and body) and create the issue, set its type, add it to the project, and set
+the `Satisfies` links on the delivery items. **Do not compose Requirement bodies from
+scratch.** If a plan needs a Requirement that doesn't exist yet, **request it from the
+`requirements` agent** (or hand the gap back to whoever is driving) rather than
+inventing the acceptance yourself — divergent, refinement-authored acceptance is
+exactly the drift the split prevents.
 
 This is not optional paperwork: the release gate and the `require-req-link` CI check
 **block** on a delivery item with no `Requirement` link. Skipping it in design just
@@ -115,8 +126,9 @@ with an empty `Satisfies`, failing the check at merge and forcing a last-minute
 - **Genuinely no product Requirement** (pure infra/tooling/QA/docs) → set `Satisfies`
   to **`N/A`** *and* write the one-line justification in the item body, as part of
   refinement — not after CI complains.
-- **A real user-facing feature** → it has a Requirement; author or link it. "It's
-  small" is not a reason to skip the Requirement.
+- **A real user-facing feature** → it has a Requirement; ensure the `requirements`
+  agent has authored it, then link it. "It's small" is not a reason to skip the
+  Requirement.
 
 ## Split trust-boundary scope into its own tracked item
 
@@ -214,18 +226,23 @@ Satisfies field), and establishes it **after** both ends exist.
 
 ## Authoring rules per WIT
 
-- **Requirement**: `System.Description` is HTML with exactly three `<h2>` sections in
-  order — **Context**, **Behavior** (BDD `Given/When/Then` — this *is* the acceptance
-  contract), **Governance**. No file paths, commands, or agent names. Set the
-  `validFrom` field from the process profile (default profile: `Custom.ValidFrom`).
-  `Related`-link the Component.
+- **Requirement**: the **`requirements` agent authors the content** (the `shall`
+  statement and the Screenplay-Gherkin/BDD Behavior — actors → tasks → questions);
+  you perform the board write from its authored spec. When you commit that spec:
+  `System.Description` is HTML with exactly three `<h2>` sections in order —
+  **Context**, **Behavior** (the authored `Given/When/Then` — this *is* the
+  acceptance contract), **Governance**. No file paths, commands, or agent names. Set
+  the `validFrom` field from the process profile (default profile:
+  `Custom.ValidFrom`). `Related`-link the Component. Do not re-word or re-derive the
+  Behavior — commit what the `requirements` agent authored.
   - **Repo-convention override:** if the target repo defines its own Requirement
     body format (look for `docs/requirements/linking-convention.md` or an equivalent
     governance doc), that convention **wins** over this default. Example: turrar
     authors Requirement bodies as a Gherkin `.feature` — `@R-<TAG>` annotation,
     `Feature:` shall-statement, `#` provenance/scope comments, and
     `Scenario`/`Scenario Outline` + `Examples:` — not the three-`<h2>` HTML block.
-    Read the repo's convention doc before authoring and match it exactly.
+    Read the repo's convention doc before writing and match it exactly; the
+    `requirements` agent authors *to* that format, and you preserve it verbatim.
 - **Story**: `System.Description` has the eight `<h2>` sections in order — Goal,
   Satisfies, Approach, Target files, Verify, Feature toggle, Dependencies, Routing.
   Do **not** restate acceptance criteria; link the Requirement instead. Tag with the
