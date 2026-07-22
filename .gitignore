@@ -1,5 +1,6 @@
 # Secrets — never commit these
-settings.json
+# NOTE: settings.json IS tracked (no secrets belong in it — keep those in
+# .mcp.json / secrets.env, which stay ignored below).
 .mcp.json
 *.token
 *.key
