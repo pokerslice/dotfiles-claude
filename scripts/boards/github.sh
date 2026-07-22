@@ -92,14 +92,20 @@ _gh_load_state_opts() {
   [ -n "$_GH_STATE_OPT_LOADED" ] && return 0
   local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
   local rc=0
+  # Load options from the single-select field GH_FIELD_STATE_ID points at (by node
+  # id — NOT by field(name:"State"), which does not exist on this board: the real
+  # fields are "Status" (kanban) and "Delivery State" (RD governance), and the
+  # port's "State" maps to the latter via GH_FIELD_STATE_ID. Looking up a
+  # nonexistent "State" field returned no options, so every State= set silently
+  # failed. Resolving by the configured field id keeps loader and writer in sync.
   _gh_gql "$f" "load State options" \
-    -f query='query($p:ID!){node(id:$p){... on ProjectV2{field(name:"State"){... on ProjectV2SingleSelectField{options{id name}}}}}}' \
-    -f p="$GITHUB_PROJECT_ID" || rc=$?
+    -f query='query($f:ID!){node(id:$f){... on ProjectV2SingleSelectField{options{id name}}}}' \
+    -f f="$GH_FIELD_STATE_ID" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
   local name id
   while IFS=$'\t' read -r name id; do
     [ -n "$name" ] && _GH_STATE_OPT["$name"]="$id"
-  done < <(jq -r '.data.node.field.options[]? | "\(.name)\t\(.id)"' "$f")
+  done < <(jq -r '.data.node.options[]? | "\(.name)\t\(.id)"' "$f")
   _GH_STATE_OPT_LOADED=1
 }
 
@@ -183,7 +189,7 @@ _gh_fetch_all_items() {
     pageInfo{hasNextPage endCursor}
     nodes{
       updatedAt
-      state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+      state: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
       prio: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
       content{... on Issue{number title issueType{name} labels(first:30){nodes{name}}}}
     }}}}}'
@@ -370,7 +376,7 @@ _adapter_claim_item() {
   _gh_gql "$f" "read #$num for claim" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
       assignees(first:5){nodes{login}}
-      projectItems(first:20){nodes{project{id} state: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}' \
+      projectItems(first:20){nodes{project{id} state: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
 
@@ -439,7 +445,7 @@ _adapter_get_item() {
       number title body state issueType{name}
       labels(first:30){nodes{name}} assignees(first:5){nodes{login}}
       projectItems(first:20){nodes{project{id}
-        st: fieldValueByName(name:"State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+        st: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
         pr: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
         sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
