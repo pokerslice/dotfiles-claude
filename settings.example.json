@@ -66,6 +66,19 @@
         "codeload.github.com"
       ]
     }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Task|Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_CONFIG_DIR/hooks/block-orchestrator-subagent.sh"
+          }
+        ]
+      }
+    ]
   }
 }
 
