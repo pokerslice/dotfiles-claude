@@ -97,6 +97,50 @@ manifest (a Play rejection class). This checklist run before the tag would have
 surfaced all four up front.)
 
 
+## Server auto-deploys on merge — stage client behind it, never bundle
+
+Merging to `main` **auto-deploys the server half to prod** with no ordering
+control: `firestore.rules` / `firestore.indexes.json`
+(`firestore-rules-deploy.yml`) and `cloud_functions/**` (`functions-deploy.yml`)
+go live on `testcsv-790c5` the instant they land. Two prerequisites a
+data-dependent change also needs are **not** sequenced by CI:
+
+- **Composite index builds are async** — a merged index is accepted immediately
+  but can take minutes-to-hours to finish building; a dependent client query
+  returns `failed-precondition` until it shows **Enabled** in the prod console.
+- **Backfills are manual** (`backfill.yml`, `workflow_dispatch`) — a newly
+  denormalized field is empty on existing docs until the backfill runs on prod.
+
+Therefore, for any fix that changes rules/indexes/CF **and** client behavior:
+
+- **Do NOT author it as one PR.** A combined PR ships the client the instant the
+  server merges — before the index builds and before the backfill runs. Split it
+  into **separately releasable units** from the start: a server PR and a client
+  PR. This is mandatory, not stylistic (see `docs/design-docs/ci-flows.md` § 1d
+  and `docs/design-docs/members-only-room-discovery.md` § Rollout in the turrar
+  repo).
+- **Order:** merge server PR → confirm the composite index is **Enabled** in
+  prod → run the prod backfill (dry-run → apply) → only then ship the client.
+
+## Cutting a release is a prod-shipping change — route it, don't wing it
+
+Release-cutting (especially a hotfix under incident pressure) is a
+prod-shipping, trust-boundary-adjacent action. It gets an **independent
+pr-review and security-review** pass before the tag is pushed — never
+self-approve a release. If `main` has diverged past the last release tag with
+un-hardened work, do **not** release the binary from `main`; cut a **client-only
+hotfix off the last release tag** using the documented
+`docs/release/hotfix.md` runbook in the turrar repo (scoped 3-way apply of only
+the client delta + matching unit tests; exclude server changes that deploy via
+`main` and any test-infra the tag predates). Do not reinvent that technique live.
+
+(2026-07-23 retrospective: #1123/#1124 bundled the `visible_uids` client switch
+with rules + CF + backfill in one PR. Server auto-deployed on merge; because
+`main` had diverged 107 commits past `v1.3.1+787`, the client had to be re-cut as
+a hotfix off the tag under pressure. Two separately-releasable units up front, and
+a pre-existing hotfix runbook, would have avoided the scramble.)
+
+
 ## Conventions
 This agent follows the shared consumption contract in
 [`docs/agent-conventions.md`](../../docs/agent-conventions.md).
