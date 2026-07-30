@@ -7,7 +7,8 @@ description: >
   pattern — actors, abilities, tasks, questions — sharing the actor+task vocabulary
   the `requirements` agent used in the Requirement's acceptance, so the two stay in
   sync. Enforces the project's existing test patterns for plain unit tests.
-model: claude-sonnet-4-6
+model: sonnet
+effort: medium
 tools:
   - Bash
   - Read

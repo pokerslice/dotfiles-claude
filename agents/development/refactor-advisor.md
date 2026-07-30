@@ -4,7 +4,8 @@ description: >
   Invoke for chore/refactor work items: restructuring, deduplication, renaming,
   dependency tidy-ups, and code-quality cleanups that must NOT change behavior.
   Trigger phrases: "refactor", "clean up", "simplify", "deduplicate", "tidy".
-model: claude-sonnet-4-6
+model: sonnet
+effort: medium
 tools:
   - Bash
   - Read

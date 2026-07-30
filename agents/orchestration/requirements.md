@@ -12,7 +12,8 @@ description: >
   Requirement does this satisfy?", "define the behaviour for …", "spec this as a
   Requirement". Invoke it before `refinement` places items and before
   `feature-builder`/`test-writer` build them.
-model: claude-opus-4-8
+model: opus
+effort: high
 tools:
   - Read
   - Write

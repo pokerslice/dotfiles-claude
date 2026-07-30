@@ -11,7 +11,8 @@ description: >
   review", "how healthy are our tests?", "is this actually tested?", "score our
   Screenplay adoption", "QA maturity". Distinct from `pr-reviewer` (line-level
   correctness on a diff) and `retrospective` (process/agent improvements).
-model: claude-opus-4-8
+model: opus
+effort: high
 tools:
   - Read
   - Bash

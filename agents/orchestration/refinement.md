@@ -10,7 +10,8 @@ description: >
   This is the board-authoring counterpart to the orchestrator: the orchestrator
   READS the board and dispatches code work; refinement WRITES the board. Do NOT
   use it to implement Stories or touch code — it only does CRUD on work items.
-model: claude-opus-4-8
+model: opus
+effort: medium
 tools:
   - Read
   - Write

@@ -4,7 +4,8 @@ description: >
   Invoke for docs work items: READMEs, guides, reference docs, changelog entries,
   and inline documentation. Trigger phrases: "document", "write docs", "update
   README", "add a guide".
-model: claude-sonnet-4-6
+model: sonnet
+effort: low
 tools:
   - Bash
   - Read
