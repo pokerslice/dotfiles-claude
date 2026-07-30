@@ -106,10 +106,34 @@ while IFS= read -r -d '' f; do
   fi
 done < <(find agents -name '*.md' -print0)
 
+# These agents are installed into EVERY project, so a bare "#1282" in an agent
+# file is not merely unhelpful elsewhere — it silently resolves to a DIFFERENT
+# issue in whatever repo the agent is running in. Portable instructions must not
+# carry issue numbers from one project. Keep the lesson, drop the number (or
+# fully qualify it as owner/repo#N); the project-specific incident log belongs in
+# that project's own .claude/CLAUDE.md. Fenced code blocks are exempt so worked
+# examples can still show "#123 Fix login timeout".
+echo "== Portable agents: no project-specific issue refs =="
+refs=0
+while IFS= read -r -d '' f; do
+  hits="$(awk 'BEGIN{fence=0} /^[[:space:]]*```/{fence=!fence; next} !fence && /(^|[^A-Za-z0-9_\/])#[0-9]{2,}/{print NR": "$0}' "$f")"
+  if [ -n "$hits" ]; then
+    while IFS= read -r h; do
+      echo "FAIL: $f:$h"
+    done <<<"$hits"
+    refs=1
+  fi
+done < <(find agents templates -name '*.md' -print0)
+if [ "$refs" -eq 0 ]; then
+  echo "ok:   no bare issue refs in agents/ or templates/"
+else
+  echo "      ^ portable agent files must not cite another project's issue numbers."
+  fail=1
+fi
+
 # The README agent tree drifts out of sync every time an agent is added — it has
-# now been hand-reconciled twice (a50d497, and again after requirements.md and
-# qa-critique.md were added without a README entry). Make the drift a CI failure
-# so the reconciliation stops depending on someone noticing.
+# been hand-reconciled twice already. Make the drift a CI failure so the
+# reconciliation stops depending on someone noticing.
 echo "== README agent tree =="
 readme_agents="$(sed -n '/^├── agents\//,/^└── templates/p' README.md \
   | grep -oE '[a-z-]+\.md' | sort -u)"

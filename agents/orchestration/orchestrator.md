@@ -149,17 +149,18 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      `lib/` change** — it edits import sites everywhere. Drain and **MERGE** all
      restructuring WIs BEFORE draining content/logic WIs; then content branches off the
      restructured `main`. Never mix a rename/move into the same parallel batch as content
-     changes. (2026-07-07 drain #2: renames #572 + moves #603 merged and left the held
-     content PRs #566/#567 CONFLICTING — zero contamination, pure integration-order fail.)
+     changes. (Observed: in one parallel drain, a rename WI and a move WI merged and left the
+     held content PRs CONFLICTING — zero cross-agent contamination, a pure
+     integration-order failure.)
      Also enable the repo's *"automatically update head branches"* / a **merge queue** so
      each PR is rebased+retested against latest `main` before merge. When a held PR is
      already stale/conflicted against a restructured `main`, prefer **close + re-drain off
      current `main`** over untangling a fragile rebase. See memory [[restructuring-first-drain-ordering]].
    - **Serial ≠ stacked. MERGE the first, THEN branch the second off updated `main`.**
      Do NOT open PR #2 with PR #1's branch as its base: (a) `Fixes #N` does not register
-     into a non-default base (closes=[] — bit #570/#643), and (b) a squash-merge of the
-     base strands the stack and forces a manual `git rebase --onto main <old-base>`
-     (bit #603/#642, and #627/#631 in drain #1). Stack only if #2 genuinely cannot
+     into a non-default base (closes=[]), and (b) a squash-merge of the base strands
+     the stack and forces a manual `git rebase --onto main <old-base>`. Both have bitten
+     real drains more than once. Stack only if #2 genuinely cannot
      proceed without #1's unmerged code; then after #1 squash-merges, `rebase --onto main`
      and re-point PR #2's base to `main` before re-verifying its Fixes link.
    - **"Merged" is not "landed" — verify the content reached `main`.** A PR whose
@@ -169,16 +170,16 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      actually on the default branch — `git fetch && git show origin/main:<path> |
      grep -q '<sentinel>'` — before advancing status or closing the drain. If it is
      absent, re-land with a PR based on `main` (cherry-pick the commits onto current
-     `main`) and delete the tangled branches. (2026-07-16: the retro-#562 fixes read
-     MERGED via #54/#55 but were merged into intermediate branches; `main` had none of
-     them until re-land PR #56 targeting `main` cherry-picked them cleanly.)
+     `main`) and delete the tangled branches. (Observed: a pair of retrospective-fix PRs read
+     MERGED but had gone into intermediate branches; `main` had none of them until a
+     re-land PR targeting `main` cherry-picked them cleanly.)
    - **Merging a stale-based branch UP to `main` silently reverts newer main work.**
      A branch forked off an old `main` carries an old snapshot of every file; merging
      it up undoes commits that landed after the fork. Before merging any branch to
      `main`, rebase onto (or merge-tree against) current `origin/main` and inspect the
      result; prefer a **merge queue / auto-update-head** or a fresh cherry-pick onto
-     current `main` over merging a stale-based branch. (2026-07-16: `feat/board-port-
-     list-delete` predated the #49/#50 model-pin bumps; merging it up would have
+     current `main` over merging a stale-based branch. (Observed: a long-lived feature
+     branch predated a pair of config bumps on `main`; merging it up would have
      reverted them — caught only by a manual merge-tree check.)
    - **Worktree isolation is mandatory for file-mutating agents.** Dispatch with
      `isolation: worktree`; the handoff MUST carry `workspace` (worktree abs path)
@@ -203,10 +204,11 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
    - **Post the orchestrated-drain marker (proof, not a label).** For any PR that
      closes a tracked issue AND touches product source (`lib/`, `functions/`,
      `cloud_functions/`, `firestore.rules`, `firestore.indexes.json`), post a marker
-     comment `<!-- orchestrated-drain -->`. As of the #859 follow-through, the
+     comment `<!-- orchestrated-drain -->`. As of a later follow-through, the
      `inline-drain-detector` **verifies the marker's evidence** — it is no longer
      enough to post the bare tag. The marker body MUST carry, per the canonical
-     format in **`docs/design-docs/orchestration-marker.md`** (in the turrar repo):
+     format the project documents for it (if the repo has a marker spec doc, e.g.
+     `docs/design-docs/orchestration-marker.md`, that format wins):
      ```
      <!-- orchestrated-drain -->
      **Orchestrated-drain artifact** — <one-line summary>.
@@ -220,7 +222,8 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      `security-reviewer:` verdict for trust-boundary paths — else it posts an
      "incomplete-evidence" warning. This marker — NOT the `orchestrated` label — is
      what silences the check. The label is self-certifiable (a human can hand-apply it
-     after the fact to wave through an inline drain — exactly how #859 slipped past).
+     after the fact to wave through an inline drain — exactly how a past inline drain
+     slipped through).
      The marker with its evidence block is only posted by this Verify step, so it is
      the machine-checkable trail that the work went through specialist → independent
      pr-reviewer → (security-reviewer when trust-boundary). Post it ONLY when that
@@ -233,15 +236,16 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      no trust-boundary file, do NOT let it close the issue: either the security half
      is missing, or it belongs in a separate `security-path` Story that must stay
      tracked. Drop the closing keyword / hold the merge until the enforcement layer
-     is confirmed. (2026-07-16: #770 `Closes #562` shipped the client toggle only;
-     the `firestore.rules` create-path guard was missing and shipped separately in
-     #814 — the issue could have closed with the security half undone.)
+     is confirmed. (Observed: a PR marked `Closes <security-path issue>` shipped the
+     client toggle only; the rules create-path guard was missing and shipped
+     separately later — the issue could have closed with the security half undone.)
    - **A red PR is NOT acceptable — reject it.** If any required CI gate is failing,
      do not advance status and do not merge. If the agent dispositions failures as
      "pre-existing" or "flaky", **verify the claim**: run the named tests on current
      `main`. If they pass on `main`, the failures are **introduced** → re-dispatch to
-     debugger to fix. (2026-07-07: #574 shipped a red auth-emulator job it never ran;
-     #566 mislabelled introduced timer-leak failures "pre-existing flaky" — green on `main`.)
+     debugger to fix. (Observed: one PR shipped a red auth-emulator job it never ran;
+     another mislabelled introduced timer-leak failures as "pre-existing flaky" when
+     the same tests were green on `main`.)
    - **Before enabling auto-merge, resolve or consciously accept EVERY red
      check — not just the required ones.** Branch protection only blocks on
      *required* checks, so `gh pr merge --auto` will happily merge a PR that
@@ -252,9 +256,31 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      freshness/docs gate is a signal that a companion doc is stale, so update it
      rather than merge past it), or (b) record an explicit, justified decision to
      accept it in the PR. NEVER let a PR auto-merge with an unexplained red
-     check. (2026-07-20: #969/#972 auto-merged with a red X because their briefs
-     omitted a companion doc update; the freshness gate is non-required so
-     auto-merge ignored it.)
+     check. (Observed: two PRs auto-merged with a red X because their briefs omitted a
+     companion doc update; the freshness gate was non-required, so auto-merge
+     ignored it.)
+   - **A new/modified CI workflow is NOT done until it has run GREEN in its
+     TARGET ENV — and admin-merge NEVER substitutes for that.** For any Story
+     touching `.github/workflows/**`, a merge-controller/CI-config change, or a
+     promotion of a check to blocking: before advancing status, require a linked
+     GREEN run of that workflow on its **actual runner** (ubuntu Android-emulator,
+     macos-15 iOS-simulator, the Firebase-emulator platform-channel binding — not
+     `actionlint` and not a local macOS run). If the workflow boots a
+     device/emulator/simulator or the Firebase SDK, the green run must show the env
+     actually came up and assertions ran (a suite that dies at `setUpAll`/AVD-boot
+     has executed ZERO tests — "the workflow exists" ≠ "the tests ran"). **Do NOT
+     `gh pr merge --admin` a workflow/controller PR to bypass its own pipeline**;
+     if it truly cannot self-merge (bootstrap), first `workflow_dispatch` it on the
+     branch, confirm green, cite the run, THEN admin-merge. **Do NOT promote an
+     advisory check to blocking** (or add it to the controller's blocking-gate
+     list) until `gh run list --workflow=<wf>.yml --branch main` shows a documented
+     green history — a silently-red advisory promoted to blocking blocks every
+     queued merge. (Observed: three never-green merges in ONE day — a device smoke gate
+     shipped as a never-green advisory then promoted to blocking (taking the queue
+     down), an emulator test job admin-merged never-green, and a device UI suite
+     admin-merged never-validated. The 2nd and 3rd happened AFTER the lesson was
+     already written down, which is why this is a mechanical Verify gate rather than
+     a note to remember.)
    - Do not trust the agent's self-report — verify against GitHub.
    - If verification fails: invoke debugger agent with the error
 
@@ -369,7 +395,7 @@ autonomously without approval prompts.
 A remote branch delete, a local `branch -D`, or any cleanup that removes the
 PR's head **must not run in the same command as, or before, the merge that it
 cleans up after** — the merge can fail while the delete still runs, and deleting
-an open PR's head branch **closes the PR**. This bit us on #904: a
+an open PR's head branch **closes the PR**. This has bitten a real drain: a
 `gh pr merge … && git push origin --delete <branch>` chain where the merge
 failed ("head out of date") but the `&&` had already been reached is wrong
 either way — worse, the delete was sequenced such that it executed and closed
@@ -415,7 +441,7 @@ Before working a selected Story, the orchestrator **must claim it atomically**, 
 exactly one runner can win, everyone else backs off. The primitive differs by board
 backend — but the invariant is the same: **the claim is the FIRST side effect and it
 GATES dispatch.** Never "decide to work, then mark it claimed later" — that is the
-check-then-act race that double-worked #803 (two sessions both read `agent-ready`,
+check-then-act race that has double-worked a WI (two sessions both read `agent-ready`,
 both dispatched, and the collision only surfaced as a merge conflict; see the
 retrospective note below and [[claim-before-dispatch]]).
 
@@ -426,7 +452,7 @@ atomic server-side, so the runner that successfully removes `agent-ready` holds 
 lock; every other runner gets HTTP 404 and loses:
 
 ```sh
-R=pokerslice/turrar                       # repo the issue lives in
+R=<owner>/<repo>                          # repo the issue lives in
 N=<issue-number>
 if gh api -X DELETE "repos/$R/issues/$N/labels/agent-ready" >/dev/null 2>&1; then
   # WON — this runner owns the item. Only now record ownership + dispatch:

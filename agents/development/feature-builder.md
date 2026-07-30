@@ -83,8 +83,8 @@ Before signaling done:
 - [ ] No TODO comments left behind without a linked work item
 - [ ] Imports are clean (no unused imports)
 - [ ] **Review is a property of the change, not the path.** If the change touches a trust boundary or ships to prod (Firestore rules/indexes, auth, payments, PII, CI/release, prod config), it is NOT done until an independent pr-reviewer/security-reviewer pass has run. Do not self-certify — set `review_required: yes` in the handoff so the orchestrator dispatches it.
-- [ ] **CHANGELOG entry is a delivery precondition, not an afterthought — add it BEFORE opening the PR.** The `require-changelog.yml` gate FAILS any PR that closes a delivery issue (Story/Feature/Bug/Task) and touches `lib/**`, `firestore.*`, or `cloud_functions/**` unless it edits `CHANGELOG.md` (or carries the justified `no-changelog` label). If your diff touches any of those paths, write the CHANGELOG entry in the same commit as the change — do not wait for CI to red before remembering it. (2026-07-16: #814's rules guard touched `firestore.rules`, forgot the entry, and only added it after the gate failed.)
-- [ ] **All required CI gates pass — run them before opening the PR.** NEVER open a PR with a red gate (analyze, test, CHANGELOG, etc.). If you add CI/emulator wiring, run it once and confirm it starts (e.g. an auth-emulator job needs the `auth` block in `firebase.json`). A failure counts as "pre-existing" ONLY if you have run the same test on current `main` and shown it fails identically there — otherwise it is introduced and you must fix it. **"Flaky" is not a valid disposition** — reproduce and fix, or quarantine with a linked WI; never wave a red suite through. (2026-07-07: #574 opened with an emulator job referencing config it never added; #566 opened red and mislabelled introduced timer-leak failures "pre-existing flaky" — they pass on `main`.)
+- [ ] **CHANGELOG entry is a delivery precondition, not an afterthought — add it BEFORE opening the PR.** The `require-changelog.yml` gate FAILS any PR that closes a delivery issue (Story/Feature/Bug/Task) and touches `lib/**`, `firestore.*`, or `cloud_functions/**` unless it edits `CHANGELOG.md` (or carries the justified `no-changelog` label). If your diff touches any of those paths, write the CHANGELOG entry in the same commit as the change — do not wait for CI to red before remembering it. (Observed: a rules-guard PR touched the rules file, forgot the entry, and only added it after the gate failed.)
+- [ ] **All required CI gates pass — run them before opening the PR.** NEVER open a PR with a red gate (analyze, test, CHANGELOG, etc.). If you add CI/emulator wiring, run it once and confirm it starts (e.g. an auth-emulator job needs the `auth` block in `firebase.json`). A failure counts as "pre-existing" ONLY if you have run the same test on current `main` and shown it fails identically there — otherwise it is introduced and you must fix it. **"Flaky" is not a valid disposition** — reproduce and fix, or quarantine with a linked WI; never wave a red suite through. (Observed: one PR opened with an emulator job referencing config it never added; another opened red and mislabelled introduced timer-leak failures as "pre-existing flaky" when they passed on `main`.)
 - [ ] **Backend region/storage is declared WITH the feature, not after it
   breaks.** Any new or changed Cloud Function or storage target (bucket,
   Firestore/GCS region) MUST name its region via the repo's single-source
@@ -93,8 +93,8 @@ Before signaling done:
   opening the PR. A function that omits its region or points at a bucket that
   does not exist is a broken-on-ship defect, not a follow-up. If the repo has
   no region constants module or `region_guard` yet, flag that in the handoff
-  rather than hardcoding a region. (2026-07-14->21 retrospective: in one day
-  #883/#892/#894 all shipped broken on region/storage -- notify in the wrong
+  rather than hardcoding a region. (Observed: in one day, three changes
+  all shipped broken on region/storage -- notify in the wrong
   region, prod storageBucket pointed at a nonexistent bucket, a new CF whose
   region wasn't single-sourced -- and the region doc + guard had to be written
   reactively the same day.)

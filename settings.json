@@ -7,32 +7,15 @@
       "Edit(*)",
       "MultiEdit(*)"
     ],
+    "deny": [],
     "ask": [
       "Bash(gh pr merge:*)",
       "Bash(az boards work-item delete:*)",
       "Bash(git push --force:*)",
       "Bash(git push --force-with-lease:*)"
-    ],
-    "deny": []
+    ]
   },
-  "model": "opus",
-  "enabledPlugins": {
-    "frontend-design@claude-plugins-official": true,
-    "andrej-karpathy-skills@karpathy-skills": true
-  },
-  "extraKnownMarketplaces": {
-    "karpathy-skills": {
-      "source": {
-        "source": "github",
-        "repo": "forrestchang/andrej-karpathy-skills"
-      }
-    }
-  },
-  "skipDangerousModePermissionPrompt": true,
-  "thinking": {
-    "enabled": true
-  },
-  "tui": "fullscreen",
+  "model": "opus[1m]",
   "hooks": {
     "PreToolUse": [
       {
@@ -45,5 +28,24 @@
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "frontend-design@claude-plugins-official": true,
+    "andrej-karpathy-skills@karpathy-skills": true
+  },
+  "extraKnownMarketplaces": {
+    "karpathy-skills": {
+      "source": {
+        "source": "github",
+        "repo": "forrestchang/andrej-karpathy-skills"
+      }
+    }
+  },
+  "effortLevel": "high",
+  "tui": "fullscreen",
+  "skipDangerousModePermissionPrompt": true,
+  "skipWorkflowUsageWarning": true,
+  "thinking": {
+    "enabled": true
   }
 }
