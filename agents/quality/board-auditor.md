@@ -67,9 +67,9 @@ A recurring failure: an issue bundles client work + a trust-boundary guard, the
 client PR titled `Closes #N` merges, and the issue closes with the security half
 never written (observed repeatedly: the client PR shipped and the rules guard only
 landed later, in a separate issue). Flag a **closed** issue tagged
-`security-path` (or whose body names Firestore rules/indexes, auth, payments, PII,
+`security-path` (or whose body names data-access rules/policies, auth, payments, PII,
 or prod config) when **none** of its closing PRs touched a trust-boundary file
-(`firestore.rules`, `firestore.indexes.json`, `cloud_functions/**`, auth/prod
+(the project's data-access rules/policies, server-side handlers, auth or prod
 config). Recommend a human confirm the enforcement layer actually shipped before the
 issue stays closed. Report-only — never reopen or edit the item yourself.
 

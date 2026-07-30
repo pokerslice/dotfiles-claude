@@ -131,6 +131,29 @@ else
   fail=1
 fi
 
+# These agents install into every project — a Java backend and a React frontend get
+# the same files a Flutter app does. An agent that assumes one stack ("run
+# `flutter test`", "the Firestore rules") is wrong everywhere else, and wrong in a
+# way that reads as authoritative. Keep the LESSON, drop the stack: say "the
+# project's data-access rules", "boot the service container", "the release
+# channel's secret-injection mechanism". A line that deliberately lists several
+# stacks as examples can opt out with a trailing <!-- stack-list --> marker.
+echo "== Portable agents: no single-stack assumptions =="
+stack=0
+while IFS= read -r -d '' f; do
+  hits="$(grep -niE 'turrar|pokerslice|firestore|firebase|pubspec|riverpod|cocoapods|xcode|gradle|flutter|dart-define|\bAVD\b' "$f" | grep -v 'stack-list' || true)"
+  if [ -n "$hits" ]; then
+    while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
+    stack=1
+  fi
+done < <(find agents templates -name '*.md' -print0)
+if [ "$stack" -eq 0 ]; then
+  echo "ok:   no single-stack assumptions in agents/ or templates/"
+else
+  echo "      ^ these files ship to every project; describe the concept, not one stack."
+  fail=1
+fi
+
 # The README agent tree drifts out of sync every time an agent is added — it has
 # been hand-reconciled twice already. Make the drift a CI failure so the
 # reconciliation stops depending on someone noticing.

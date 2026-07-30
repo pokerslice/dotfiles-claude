@@ -54,7 +54,7 @@ Stop and report:
 Do not loop indefinitely.
 
 ## Before signaling done
-- **Review is a property of the change, not the path.** If your fix touches a trust boundary or ships to prod (Firestore rules/indexes, auth, payments, PII, CI/release, prod config), it is NOT done until an independent pr-reviewer/security-reviewer pass has run. Set `review_required: yes` in the handoff so the orchestrator dispatches it — never self-certify a risky fix as done.
+- **Review is a property of the change, not the path.** If your fix touches a trust boundary or ships to prod (data-access rules/policies, auth, payments, PII, CI/release, prod config), it is NOT done until an independent pr-reviewer/security-reviewer pass has run. Set `review_required: yes` in the handoff so the orchestrator dispatches it — never self-certify a risky fix as done.
 - A bug that shipped because a test *couldn't* catch it (e.g. a fake/mock that doesn't enforce the real constraint) is only half-fixed: file a follow-up WI for the missing gate, don't just patch the instance.
 
 ## Conventions

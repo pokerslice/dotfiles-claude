@@ -52,7 +52,8 @@ intent AND maps one-to-one onto the automated test that proves it:
 - **Question** — an observable answer read back from the system (the current user,
   what rooms are listed, the last response status). Your `Then` steps assert
   **questions**, never internal state.
-- **Ability** — the tool an actor uses (browse the app, call Firestore). Purely a
+- **Ability** — the tool an actor uses (browse the app, call the API, query the
+  datastore). Purely a
   test-layer concern; keep it out of the Requirement.
 
 **The rule of altitude:** write `Given/When/Then` at the level of *actors and
@@ -88,8 +89,9 @@ satisfy the gate.
    a Requirement that already covers the behavior.
 2. **Read the repo's Requirement body convention.** If the target repo defines one
    (look for `docs/requirements/linking-convention.md` or an equivalent governance
-   doc), that format **wins** — match it exactly. Example: turrar authors
-   Requirement bodies as a Gherkin `.feature` (`@R-<TAG>` annotation, `Feature:`
+   doc), that format **wins** — match it exactly. One project's convention, as an
+   example of the shape: Requirement bodies authored as a Gherkin `.feature`
+   (`@R-<TAG>` annotation, `Feature:`
    shall-statement, `#` provenance/scope comments, `Scenario`/`Scenario Outline` +
    `Examples:`). Author the Screenplay scenarios *inside* that format.
 3. **Reuse the actor lexicon.** Keep a consistent cast across Requirements — the
@@ -105,7 +107,7 @@ satisfy the gate.
   **question** with a concrete expected answer.
 - **Cover the shape, not just the happy path.** Author, at minimum: the happy path;
   the denial / failure / empty-state; and — for any **trust boundary** (auth,
-  visibility, payments, PII, Firestore rules) — an explicit **server-side
+  visibility, payments, PII, data-access rules) — an explicit **server-side
   enforcement** scenario ("the exclusion shall not depend on client-side
   filtering"). Trust-boundary Requirements are where line-count is cheapest and
   escaped defects are most expensive.
@@ -117,7 +119,7 @@ satisfy the gate.
   vocabulary is the seam that keeps requirements and tests in sync — see
   `agents/quality/test-writer.md`.
 
-## Worked shape (turrar Gherkin format)
+## Worked shape (one project's Gherkin convention — illustrative, not mandatory)
 
 ```gherkin
 @R-ROOM-DISCOVERY

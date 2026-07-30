@@ -43,49 +43,46 @@ When the names match, a scenario reads the same in the spec and the test, and
 is missing or unclear, that is a requirement gap — flag it back to the
 `requirements` agent rather than inventing divergent names in the test layer.
 
-## The five Screenplay building blocks (as you implement them in Dart)
+## The five Screenplay building blocks
+
+The pattern is language-agnostic — it works the same in Dart, Java, TypeScript, Python
+or Go. Only the binding syntax changes. <!-- stack-list -->
 
 - **Actor** — a named participant that holds abilities and performs tasks:
   `actor.attemptsTo(task1, task2, …)`. One actor per role; reuse by name within a
   scenario so state doesn't leak.
-- **Ability** — a thin wrapper around a tool the actor uses. In turrar these
-  replace the `TurrarWorld` God-object's responsibilities:
-  - `BrowseTheApp(WidgetTester)` — pump, find, tap, and the `pumpUntil` polling
-    helper (NavigationScreen streams never idle, so `pumpAndSettle` times out —
-    keep the poll-until-finder helper, but as an ability, not a World method).
-  - `UseFirestore(FirebaseFirestore)` — reads/writes for setup and questions.
-  - `Authenticate(FirebaseAuth)` — sign-in/out; the process-wide singleton
-    clean-start logic lives here.
-  - `ManageFixtures(runId)` — creates and tears down per-scenario fixture data
-    (the old `PokerroomFixtures` + `pokerroomsByName` map).
-- **Interaction** — one low-level action (`Tap`, `EnterText`, `Launch`, `SignOut`).
+- **Ability** — a thin wrapper around one tool the actor uses. Abilities are what
+  replace a `World`/context God-object: instead of one class holding every client,
+  each ability owns exactly one. Typical set, whatever the stack:
+  - drive the UI (a widget tester, a browser driver, an HTTP client)
+  - talk to the datastore for setup and questions
+  - authenticate (sign in/out, hold the session)
+  - manage per-scenario fixture data and tear it down
+- **Interaction** — one low-level action (`Tap`, `EnterText`, `Get`, `SignOut`).
   Built from abilities; the smallest reusable unit.
 - **Task** — a domain-language composition of interactions (`SignIn.as(user)`,
-  `CreateRoom.named(...)`, `JoinTournament`). Tasks are what step handlers dispatch.
-- **Question** — an observable read (`CurrentUser`, `ListedRooms`,
-  `Visible(finder)`) used in assertions:
-  `actor.asksFor(ListedRooms)` / `Ensure.that(...)`.
+  `CreateOrder.for(customer)`). Tasks are what step handlers dispatch.
+- **Question** — an observable read (`CurrentUser`, `ListedItems`, `Visible(x)`)
+  used in assertions: `actor.asksFor(ListedItems)` / `Ensure.that(...)`.
 
-## turrar: the World→Screenplay migration
+If the project documents its own Screenplay conventions (e.g. a
+`docs/**/screenplay-*.md`), that document is authoritative for naming, base types
+and migration state — read it first and match it exactly.
 
-turrar's integration BDD suite (`integration_test/`) currently runs on a
-`StepRegistry` of regex→`(tester, world, args)` handlers plus the `TurrarWorld`
-God-object. Migrate it:
+### Migrating an existing World/context suite
 
-1. **Scaffold** the base types under `integration_test/screenplay/` — `Actor`,
-   `Ability`, `Interaction`, `Task`, `Question` (and an `Ensure`/assert helper).
-   (If the scaffold Story hasn't landed yet, build against it; it is tracked
-   separately — do not silently re-invent it in an unrelated PR.)
-2. **Decompose `TurrarWorld`** into abilities (above). Delete the God-object once no
-   step references it; do not leave it as dead weight.
-3. **Thin the step handlers.** A handler resolves the scenario's actor and
-   dispatches a task: `await player.attemptsTo(SignIn.withCredentials(...))`. No
-   Firebase/fixture/widget mechanics inline in the handler — those live in
-   interactions and abilities.
-4. **Keep scenarios green throughout.** Migrate feature-by-feature (auth first),
-   running `flutter test integration_test/bdd_test.dart --flavor dev` after each so
-   a refactor never ships a red or skipped suite. A migration that greens by
-   *skipping* scenarios is not done.
+Suites that predate Screenplay usually pass one God-object through every step. Migrate
+it in this order, and note that a project migrating this way should track its own
+migration state in its own docs, not here:
+
+1. **Scaffold** the base types additively — nothing wired yet.
+2. **Decompose the God-object** into abilities, one tool each. Delete it once no step
+   references it; leaving it "for now" means both APIs stay alive and new steps keep
+   being written against the old one.
+3. **Thin the step handlers** to: resolve the actor, dispatch a task. No client,
+   fixture or UI mechanics inline in a handler.
+4. **Keep the suite green feature-by-feature.** A migration that greens by *skipping*
+   scenarios is not done — the scenario count before and after must match.
 
 ## Process
 
@@ -110,7 +107,7 @@ God-object. Migrate it:
 
 - Private/internal functions directly — test through the actor's observable
   behaviour (questions).
-- Framework code (that Flutter routing or the Firestore SDK works).
+- Framework or third-party SDK code (that the router, ORM or HTTP client works).
 - Trivial getters/setters with no logic.
 - Do **not** wrap a pure unit test in Screenplay ceremony — actors/abilities are
   for behaviour that has a participant and a system-under-test, not for asserting
