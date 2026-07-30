@@ -4,7 +4,8 @@ description: >
   Invoke when asked to review a PR, check a diff, or before opening a pull request.
   Trigger phrases: "review this PR", "check my changes", "ready to merge?".
   Also runs automatically as a final pass before orchestrator opens a PR.
-model: claude-sonnet-4-6
+model: sonnet
+effort: xhigh
 tools:
   - Bash
   - Read

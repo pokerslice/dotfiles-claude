@@ -5,7 +5,8 @@ description: >
   Trigger phrases: "build", "implement", "add feature", "create endpoint",
   "new component". Expects a Story plus the BDD behavior of the Requirement(s)
   it satisfies. Pairs with test-writer after implementation.
-model: claude-opus-4-8
+model: opus
+effort: high
 tools:
   - Bash
   - Read

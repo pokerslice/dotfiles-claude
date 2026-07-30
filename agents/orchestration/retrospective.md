@@ -10,7 +10,8 @@ description: >
   "analyze the session", "what could we do better?", "review the plan execution".
   This is a leaf agent — it reads evidence, finds patterns, and opens PRs to fix
   the root causes in agent/skill files. It does NOT dispatch subagents.
-model: claude-opus-4-8
+model: opus
+effort: high
 tools:
   - Read
   - Bash   # for git/gh CLI to open improvement PRs

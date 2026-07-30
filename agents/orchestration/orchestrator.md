@@ -12,7 +12,8 @@ description: >
   non-trust-boundary edits: local scratch, a doc typo, an exploratory read.
   Run this as the top-level session, not as a spawned subagent — it launches the
   specialist subagents itself.
-model: claude-opus-4-8
+model: opus
+effort: high
 tools:
   - Task   # launches specialist subagents — only usable at top level
   - Bash

@@ -6,7 +6,8 @@ description: >
   gotchas, patterns, and conventions discovered during work and writes them
   to the project's .claude/CLAUDE.md while context is fresh.
   Do NOT use for general documentation — only for AI-workflow learnings.
-model: claude-sonnet-4-6
+model: sonnet
+effort: low
 tools:
   - Read
   - Write
