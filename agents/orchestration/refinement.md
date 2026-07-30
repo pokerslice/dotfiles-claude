@@ -92,8 +92,8 @@ comment records a design decision or anything that changes the item's scope:
 
 - **Incorporate it** — rewrite the item's description/title so the body matches the
   decision. A stale body that contradicts a decided comment is a trap for whoever
-  drains it (it happened on #299: the body described a dealer role that a 2026-07-06
-  comment had already replaced with "the room admin seats players").
+  drains it (observed: an item's body described a role that a later comment had
+  already replaced with a different one).
 - **Note it in the comments** — add a short comment recording that refinement
   incorporated the decision (date + what changed), so the trail stays explicit.
 - **If it raises new open questions**, document them as a comment so they're resolved
@@ -120,9 +120,9 @@ exactly the drift the split prevents.
 
 This is not optional paperwork: the release gate and the `require-req-link` CI check
 **block** on a delivery item with no `Requirement` link. Skipping it in design just
-moves the work to PR time as a scramble (it bit us on #801/#803 — features shipped
-with an empty `Satisfies`, failing the check at merge and forcing a last-minute
-`N/A` + justification). Do it up front.
+moves the work to PR time as a scramble (observed: features shipped with an empty
+`Satisfies`, failing the check at merge and forcing a last-minute `N/A` +
+justification). Do it up front.
 
 - **Genuinely no product Requirement** (pure infra/tooling/QA/docs) → set `Satisfies`
   to **`N/A`** *and* write the one-line justification in the item body, as part of
@@ -138,11 +138,11 @@ trust-boundary/security-path change, they are TWO deliverables — author them a
 linked items, never one.** A single issue that says "hide the Cash tab *and* (if
 creation must be blocked) add a firestore.rules guard" hides the security half inside
 an optional-sounding clause; the client PR then ships and the issue looks done while
-the rules guard is never written. This recurs — it bit #562 (client toggle shipped in
-#770, the `cash_games_enabled` rules guard was deferred to #814), #458 (#447 gated 11
-self-write paths but missed the *creation* paths + rules tests → a whole follow-up
-issue), and #772/#793 (admin write paths shipped ungated by `isNotDisabled()`, caught
-only by a later security review).
+the rules guard is never written. This recurs. Observed shapes: a client toggle
+shipped while its rules guard was deferred to a separate later issue; a guard that
+covered self-write paths but missed the *creation* paths and the rules tests,
+spawning a whole follow-up issue; and admin write paths that shipped ungated by a
+disabled-account check, caught only by a later security review.
 
 When refining or splitting any item, scan its body for trust-boundary work —
 **Firestore rules/indexes, auth, payments, PII, the data layer, CI/release, or prod

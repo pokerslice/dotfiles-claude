@@ -204,9 +204,9 @@ If the content is not on `origin/main`, the retrospective is **not done**: the
 fix must be re-landed with a PR whose base is `main` (cherry-pick the commits
 cleanly onto current `main` if the original branch is tangled), and the tangled
 intermediate/stacked branches deleted. Trusting the PR's MERGED badge here is
-the exact false-completion that stranded the retro-#562 fixes off `main`
-(PRs #54/#55 merged into intermediate branches; `main` had none of the fixes
-until a re-land PR #56 targeting `main` cherry-picked them).
+the exact false-completion that has stranded retrospective fixes off `main`
+(observed: two PRs merged into intermediate branches; `main` had none of the fixes
+until a re-land PR targeting `main` cherry-picked them).
 
 ### No-findings outcome
 

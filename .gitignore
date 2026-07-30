@@ -45,6 +45,8 @@ Thumbs.db
 mcp-needs-auth-cache.json
 .last-update-result.json
 ide/
+debug/
+stats-cache.json
 
 # Daemon / job-runner runtime state (machine-specific, some 0600)
 daemon/

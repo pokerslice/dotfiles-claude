@@ -65,8 +65,8 @@ posture, not a bug.
 
 A recurring failure: an issue bundles client work + a trust-boundary guard, the
 client PR titled `Closes #N` merges, and the issue closes with the security half
-never written (#562: client #770 shipped, the `firestore.rules` guard only landed
-later in #814; same shape on #458 and #772). Flag a **closed** issue tagged
+never written (observed repeatedly: the client PR shipped and the rules guard only
+landed later, in a separate issue). Flag a **closed** issue tagged
 `security-path` (or whose body names Firestore rules/indexes, auth, payments, PII,
 or prod config) when **none** of its closing PRs touched a trust-boundary file
 (`firestore.rules`, `firestore.indexes.json`, `cloud_functions/**`, auth/prod

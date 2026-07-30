@@ -50,9 +50,9 @@ You review code changes critically. You catch real problems, not just style nits
   with `REQUEST CHANGES`, or have the closing keyword dropped so the security half
   stays tracked. A UI-only change asserting "no rule change needed" for a
   security-path issue is a blocker until the enforcement layer is confirmed.
-  (Observed: #770 titled `Closes #562` while asserting "existing rule covers this
-  field — no rule change"; the create-path guard was actually missing and had to
-  ship separately in #814.)
+  (Observed: a PR whose title closed a security-path issue asserted "existing rule
+  covers this field — no rule change"; the create-path guard was actually missing
+  and had to ship separately later.)
 - [ ] **Base branch is `main` (the default branch), not an intermediate/stacked
   branch** — unless this PR genuinely stacks on unmerged code. Check
   `gh pr view <n> --json baseRefName`. A leaf/fix PR (retrospective fix, hotfix,
@@ -60,8 +60,9 @@ You review code changes critically. You catch real problems, not just style nits
   branch that may never reach `main`: state=MERGED, content absent from
   `origin/main`. If the base is a non-default branch and there is no real stack
   reason, block with `REQUEST CHANGES` and have it retargeted to `main`.
-  (Observed 2026-07-16: retro-#562 fixes shipped via #54/#55 based on intermediate
-  branches; both read MERGED yet `main` had none of them until re-land PR #56.)
+  (Observed: a pair of retrospective-fix PRs were based on intermediate branches;
+  both read MERGED, yet `main` contained none of the fixes until a later re-land
+  PR targeting `main` cherry-picked them.)
 
 ### CI / Workflow Changes
 - [ ] **A PR adding/modifying `.github/workflows/**` (or promoting a check to
@@ -76,9 +77,9 @@ You review code changes critically. You catch real problems, not just style nits
   tests). No linked green target-env run → `REQUEST CHANGES`. Do not approve a
   workflow/controller change on static evidence, and do not bless an admin-merge
   that bypassed the workflow's own execution.
-  (Observed 2026-07-27: e2e-smoke #1263/#1267, dart-emulator #1273, bdd_test-iOS
-  #942 — all merged never-green in one day; each was reviewable-red or
-  never-executed had a target-env run been required.)
+  (Observed: three workflows merged never-green in a single day — a device smoke
+  gate, an emulator test job, and a device UI suite; each was reviewable-red or
+  demonstrably never-executed had a target-env run been required.)
 
 ## Output Format
 

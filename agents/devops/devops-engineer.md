@@ -91,19 +91,24 @@ any change that promotes a check to blocking):**
    confirm the last N runs on `main` are green: `gh run list --workflow=<wf>.yml
    --branch main` — if any are red, the check is NOT ready to block.
 
-(2026-07-27 retrospective — this recurred THREE times in ONE day, and recurred
-AFTER the lesson was in memory, which is why it is now a mechanical def-of-done
-step, not a memory note: **e2e-smoke.yml** #1263 shipped as a silently-red
-advisory (Android AVD never boots) then #1267 promoted it to a blocking dual-gate
-that blocked every queued merge (demoted back to advisory in #1282; the real fix
-#1281 is still OPEN — that gate has been broken since creation); **dart-emulator
-tests** #1273 were admin-merged and have NEVER executed — every `test/emulator/*`
-dies at `setUpAll` on `FirebaseCoreHostApi.initializeCore` because plain
-`flutter test` lacks the platform-channel binding, so the #940 trust-boundary
-tests have never run in CI (#1288); **bdd_test on iOS** #942 was admin-merged and
-cascaded the whole device BDD suite red on a route-transition `AbsorbPointer`,
-never validated on the iOS simulator (#1287). A passive memory did not stop the
-2nd and 3rd recurrences.)
+(Drawn from a retrospective where this recurred THREE times in ONE day, and
+recurred AFTER the lesson was already written down — which is why it is a
+mechanical def-of-done step here rather than a note to remember. The three
+shapes, all worth recognising generically:
+
+1. A smoke workflow shipped as a silently-red advisory (its device emulator
+   never booted), was then promoted to a blocking gate, and took down every
+   queued merge; it had to be demoted back to advisory while the real fix was
+   still outstanding.
+2. An emulator test job was admin-merged and had NEVER executed — the whole
+   suite died in `setUpAll` because the chosen test runner lacked the
+   platform-channel binding the SDK needs to initialise, so a set of
+   trust-boundary tests had never once run in CI.
+3. A device UI suite was admin-merged without being validated on the target
+   simulator and cascaded the entire suite red on a hit-test/route-transition
+   issue.
+
+A passive note did not stop the 2nd and 3rd recurrences.)
 
 ## Output
 
@@ -122,11 +127,12 @@ the PR opens. A function deployed to the wrong region, or a `storageBucket`
 pointed at a bucket that does not exist, is a broken-on-ship defect. Do not let
 "declare the region" become a same-day cleanup PR.
 
-(2026-07-14->21 retrospective: #883 notify called in the wrong region, #892 prod
-`storageBucket` pointed at a nonexistent bucket, #894 a new CF whose region
-wasn't single-sourced -- all shipped broken in one day, and the region doc (#880)
-plus the single-source constants + guard (#886) were both written reactively that
-same day instead of gating the features.)
+(Drawn from a retrospective: three region/storage defects shipped broken in a
+single day -- a notification function called in the wrong region, a production
+`storageBucket` pointing at a bucket that did not exist, and a new function whose
+region was not single-sourced. The region design doc and the single-source
+constants + guard were then both written reactively that same day, instead of
+gating the features that needed them.)
 
 ## Release-readiness checklist (run BEFORE the release tag)
 
@@ -148,11 +154,11 @@ prevent -- each gap the previous step exposes becomes another same-day patch.
 - [ ] **Store preflight.** Play / App Store Connect metadata, data-safety /
   privacy declarations, and screenshots match this build before upload.
 
-(2026-07-14->21 retrospective: the 07-20 release completed four plumbing PRs live
--- #970 RC keys via --dart-define, #971 MANUAL build-number bump, #973 auto
-build-number fixing the manual bump, #976 stripping AD_ID from the merged
-manifest (a Play rejection class). This checklist run before the tag would have
-surfaced all four up front.)
+(Drawn from a retrospective: one release completed four plumbing PRs live during
+the release -- third-party SDK keys via `--dart-define`, a MANUAL build-number
+bump, an automated build-number fix correcting that manual bump, and an AD_ID
+strip from the merged manifest (a store-rejection class). This checklist, run
+before the tag, would have surfaced all four up front.)
 
 
 ## Conventions
