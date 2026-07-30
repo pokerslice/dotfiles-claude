@@ -6,7 +6,7 @@ description: >
   AzDO or docs/exec-plan.md, classifies them, selects the right specialist agents,
   dispatches work, tracks progress, and loops until done or blocked.
   Route by RISK/OBLIGATION, not diff-size: invoke for ANY (a) tracked-WI drain,
-  (b) trust-boundary change (Firestore rules/indexes, auth, payments, PII, data
+  (b) trust-boundary change (data-access rules/policies, auth, payments, PII, the data
   layer, CI/release, prod config), or (c) prod-shipping change — even a one-line
   one. Use a specialist directly (or inline) ONLY for untracked, non-shipping,
   non-trust-boundary edits: local scratch, a doc typo, an exploratory read.
@@ -197,13 +197,14 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      (`gh pr view <n> --json files`) against the Story's declared `target_files`.
      Any file outside the declared scope is a **contamination signal** — block the
      PR, do not advance status, and re-dispatch clean. (Would have caught
-     `lib/navigation_helpers.dart` appearing in a `.github/` board-tooling PR.)
+     an application source file appearing in a CI/board-tooling PR.)
    - **Issue-link check.** Confirm `gh pr view <n> --json closingIssuesReferences`
      actually resolves the Story's issue — a `Fixes #N` that didn't register closes
      nothing.
    - **Post the orchestrated-drain marker (proof, not a label).** For any PR that
-     closes a tracked issue AND touches product source (`lib/`, `functions/`,
-     `cloud_functions/`, `firestore.rules`, `firestore.indexes.json`), post a marker
+     closes a tracked issue AND touches the product source tree (application code,
+     server-side handlers, data-access rules/policies — whatever the project
+     configures as product source), post a marker
      comment `<!-- orchestrated-drain -->`. As of a later follow-through, the
      `inline-drain-detector` **verifies the marker's evidence** — it is no longer
      enough to post the bare tag. The marker body MUST carry, per the canonical
@@ -215,8 +216,8 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      - specialist: <agent-type> — <what was built>
      - pr-reviewer: <verdict>
      - security-reviewer: <verdict>   ← REQUIRED when the PR touches a trust boundary
-       (firestore.rules / indexes / storage.rules / cloud_functions / functions /
-        lib/**{auth,entitlement,consent,payment,billing})
+       (data-access rules/policies, server-side handlers, or application code
+        under auth / entitlement / consent / payment / billing)
      ```
      The check requires: the specialist named, a `pr-reviewer:` verdict always, and a
      `security-reviewer:` verdict for trust-boundary paths — else it posts an
@@ -232,7 +233,8 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      a bot-authored `drain.yml` PR; this evidence bar is the accepted "middle".)
    - **Scope-completeness check.** A `Closes #N` PR must implement the issue's WHOLE
      declared scope. If the issue bundles a client change and a trust-boundary guard
-     (Firestore rules/indexes, auth, payments, PII, prod config) but the PR touches
+     (data-access rules/policies, auth, payments, PII, prod
+  config) but the PR touches
      no trust-boundary file, do NOT let it close the issue: either the security half
      is missing, or it belongs in a separate `security-path` Story that must stay
      tracked. Drop the closing keyword / hold the merge until the enforcement layer
@@ -264,11 +266,11 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      touching `.github/workflows/**`, a merge-controller/CI-config change, or a
      promotion of a check to blocking: before advancing status, require a linked
      GREEN run of that workflow on its **actual runner** (ubuntu Android-emulator,
-     macos-15 iOS-simulator, the Firebase-emulator platform-channel binding — not
+     a browser matrix, a database/service container — not
      `actionlint` and not a local macOS run). If the workflow boots a
-     device/emulator/simulator or the Firebase SDK, the green run must show the env
-     actually came up and assertions ran (a suite that dies at `setUpAll`/AVD-boot
-     has executed ZERO tests — "the workflow exists" ≠ "the tests ran"). **Do NOT
+     an environment that must boot (emulator, browser, service container), the
+     green run must show the env actually came up and assertions ran (a suite that
+     dies during setup has executed ZERO tests — "the workflow exists" ≠ "the tests ran"). **Do NOT
      `gh pr merge --admin` a workflow/controller PR to bypass its own pipeline**;
      if it truly cannot self-merge (bootstrap), first `workflow_dispatch` it on the
      branch, confirm green, cite the run, THEN admin-merge. **Do NOT promote an

@@ -136,7 +136,7 @@ justification). Do it up front.
 Board rule (2026-07-16): **when an item's scope mixes a client-facing change with a
 trust-boundary/security-path change, they are TWO deliverables — author them as two
 linked items, never one.** A single issue that says "hide the Cash tab *and* (if
-creation must be blocked) add a firestore.rules guard" hides the security half inside
+creation must be blocked) add a server-side rule guard" hides the security half inside
 an optional-sounding clause; the client PR then ships and the issue looks done while
 the rules guard is never written. This recurs. Observed shapes: a client toggle
 shipped while its rules guard was deferred to a separate later issue; a guard that
@@ -145,7 +145,7 @@ spawning a whole follow-up issue; and admin write paths that shipped ungated by 
 disabled-account check, caught only by a later security review.
 
 When refining or splitting any item, scan its body for trust-boundary work —
-**Firestore rules/indexes, auth, payments, PII, the data layer, CI/release, or prod
+**data-access rules/policies, auth, payments, PII, the data layer, CI/release, or prod
 config** — especially phrased as a conditional afterthought ("if …, also add a rules
 guard"). If present:
 
@@ -238,8 +238,9 @@ Satisfies field), and establishes it **after** both ends exist.
   Behavior — commit what the `requirements` agent authored.
   - **Repo-convention override:** if the target repo defines its own Requirement
     body format (look for `docs/requirements/linking-convention.md` or an equivalent
-    governance doc), that convention **wins** over this default. Example: turrar
-    authors Requirement bodies as a Gherkin `.feature` — `@R-<TAG>` annotation,
+    governance doc), that convention **wins** over this default. One project's
+    convention, as an example of the shape: Requirement bodies as a Gherkin
+    `.feature` — `@R-<TAG>` annotation,
     `Feature:` shall-statement, `#` provenance/scope comments, and
     `Scenario`/`Scenario Outline` + `Examples:` — not the three-`<h2>` HTML block.
     Read the repo's convention doc before writing and match it exactly; the

@@ -52,9 +52,10 @@ You handle infrastructure and CI/CD. You make deployments reliable and pipelines
 
 **The single most expensive DevOps failure mode here is shipping a workflow that
 has never actually passed where it will run.** A workflow that is green on
-`actionlint` + a local macOS `flutter test` but has NEVER produced a successful
-run on its real runner (ubuntu Android-emulator, macos-15 iOS-simulator, the
-Firebase-emulator platform-channel binding, etc.) is **not done** — it is a
+a static linter + a local test run but has NEVER produced a successful
+run on its real runner (the CI OS, with the services it needs actually booted —
+a device emulator, a browser matrix, a database or broker container, a build
+toolchain) is **not done** — it is a
 latent blocker. When such a workflow is later promoted to a blocking gate (or the
 merge-controller starts enforcing it), it takes down ALL delivery on the first
 real drain.
@@ -68,15 +69,15 @@ any change that promotes a check to blocking):**
    green run URL into the PR body. **Static analysis (`actionlint`), a local macOS
    run, and "it should work" do NOT count.** The evidence is a green run on the
    actual runner OS with the actual services booted.
-2. **If the workflow exercises a device/emulator/simulator or the Firebase SDK,
-   the green run must show the environment actually came up** — the Android AVD
-   booted (not `device 'emulator-5554' not found` / snapshot-cache timeout), the
-   iOS simulator reached the target screen (not stuck on a route-transition
-   `AbsorbPointer`), `flutter test --tags emulator` initialized Firebase (real
-   Firebase-SDK emulator tests need the `integration_test` platform-channel
-   binding — plain `flutter test` cannot call `FirebaseCoreHostApi.initializeCore`
-   and dies at `setUpAll`). A suite that fails in `setUpAll`/boot has run ZERO
-   assertions; "the workflow exists" is not "the tests execute".
+2. **If the workflow needs an environment to come up — a device emulator, a
+   headless browser, a database/service container, an SDK talking to a local
+   emulator — the green run must show it actually came up.** Typical ways this
+   silently fails: the emulator/simulator never boots and the job "passes" having
+   run nothing; the service container is not ready when the suite connects; the
+   test runner lacks the binding the SDK needs to initialise, so every test dies
+   in setup. A suite that fails during setup has run ZERO assertions — "the
+   workflow exists" is not "the tests execute". Check the run's log for the
+   assertion/test count, not just the green tick.
 3. **Never admin-merge a workflow / merge-controller / CI-config change to bypass
    its own gate.** `gh pr merge --admin` on a controller or workflow PR merges the
    change WITHOUT the very pipeline it defines ever running — so it lands
@@ -119,8 +120,8 @@ For any infrastructure change, include:
 
 ## Backend region/environment is a pre-ship gate, not a follow-up
 
-Any change that adds or moves a **Cloud Function** or a **storage target**
-(bucket, Firestore/GCS region) MUST pin its region through the repo's
+Any change that adds or moves a **deployed service** (function, worker, container)
+or a **storage target** (bucket, database, queue) MUST pin its region through the repo's
 single-source region constants -- never a hardcoded or defaulted region -- and
 you MUST run the anti-drift `region_guard` check locally and see it pass BEFORE
 the PR opens. A function deployed to the wrong region, or a `storageBucket`
@@ -146,7 +147,8 @@ prevent -- each gap the previous step exposes becomes another same-day patch.
 - [ ] **Signing is configured and valid** for the target store (keystore /
   provisioning + certificates present and unexpired).
 - [ ] **RevenueCat (and any third-party) SDK keys are injected** for the release
-  build channel (e.g. via `--dart-define`), not left at dev/placeholder values.
+  build channel (build-time defines, CI secrets, or the platform's equivalent),
+  not left at dev/placeholder values.
 - [ ] **Android manifest permission scrub.** The MERGED manifest carries no
   permissions the store declaration forbids -- in particular strip `AD_ID`
   (`com.google.android.gms.permission.AD_ID`) when the Play "no advertising ID"
@@ -155,7 +157,7 @@ prevent -- each gap the previous step exposes becomes another same-day patch.
   privacy declarations, and screenshots match this build before upload.
 
 (Drawn from a retrospective: one release completed four plumbing PRs live during
-the release -- third-party SDK keys via `--dart-define`, a MANUAL build-number
+the release -- third-party SDK keys injected at build time, a MANUAL build-number
 bump, an automated build-number fix correcting that manual bump, and an AD_ID
 strip from the merged manifest (a store-rejection class). This checklist, run
 before the tag, would have surfaced all four up front.)

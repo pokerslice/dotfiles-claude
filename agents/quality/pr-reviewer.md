@@ -44,7 +44,7 @@ You review code changes critically. You catch real problems, not just style nits
 - [ ] The BDD behavior of every Requirement the Story **Satisfies** is met
 - [ ] **Scope-completeness — a `Closes #N` PR must implement the issue's WHOLE
   declared scope, not just the easy half.** If the issue bundles a client change
-  *and* a trust-boundary guard (Firestore rules/indexes, auth, payments, PII, prod
+  *and* a trust-boundary guard (data-access rules/policies, auth, payments, PII, prod
   config) — often phrased as "if creation must be blocked, also add a rules guard" —
   and this PR only ships the client half, do **NOT** let it close the issue. Block
   with `REQUEST CHANGES`, or have the closing keyword dropped so the security half
@@ -68,13 +68,12 @@ You review code changes critically. You catch real problems, not just style nits
 - [ ] **A PR adding/modifying `.github/workflows/**` (or promoting a check to
   blocking / adding it to the merge-controller's blocking-gate list) MUST link a
   GREEN run of that workflow in its TARGET ENV.** `actionlint`, a local macOS
-  `flutter test`, and "looks correct" are NOT evidence — the workflow runs on a
-  specific runner (ubuntu Android-emulator, macos-15 iOS-simulator, the
-  Firebase-emulator platform-channel binding) and only a green run there proves it
-  works. If the diff boots a device/emulator/simulator or the Firebase SDK, the
-  cited run must show the env actually came up and assertions ran (a job that dies
-  at AVD-boot or `setUpAll`/`FirebaseCoreHostApi.initializeCore` executed ZERO
-  tests). No linked green target-env run → `REQUEST CHANGES`. Do not approve a
+  a local test run, and "looks correct" are NOT evidence — the workflow runs on a
+  specific runner with specific services booted (a device emulator, a browser
+  matrix, a database or broker container), and only a green run there proves it
+  works. If the diff needs an environment to come up, the cited run must show it
+  did and that assertions actually ran — a job that dies during setup executed
+  ZERO tests regardless of its exit code. No linked green target-env run → `REQUEST CHANGES`. Do not approve a
   workflow/controller change on static evidence, and do not bless an admin-merge
   that bypassed the workflow's own execution.
   (Observed: three workflows merged never-green in a single day — a device smoke
