@@ -255,6 +255,27 @@ For each work item (at end-of-drain: roll up parent states and invoke retrospect
      check. (2026-07-20: #969/#972 auto-merged with a red X because their briefs
      omitted a companion doc update; the freshness gate is non-required so
      auto-merge ignored it.)
+   - **A new/modified CI workflow is NOT done until it has run GREEN in its
+     TARGET ENV — and admin-merge NEVER substitutes for that.** For any Story
+     touching `.github/workflows/**`, a merge-controller/CI-config change, or a
+     promotion of a check to blocking: before advancing status, require a linked
+     GREEN run of that workflow on its **actual runner** (ubuntu Android-emulator,
+     macos-15 iOS-simulator, the Firebase-emulator platform-channel binding — not
+     `actionlint` and not a local macOS run). If the workflow boots a
+     device/emulator/simulator or the Firebase SDK, the green run must show the env
+     actually came up and assertions ran (a suite that dies at `setUpAll`/AVD-boot
+     has executed ZERO tests — "the workflow exists" ≠ "the tests ran"). **Do NOT
+     `gh pr merge --admin` a workflow/controller PR to bypass its own pipeline**;
+     if it truly cannot self-merge (bootstrap), first `workflow_dispatch` it on the
+     branch, confirm green, cite the run, THEN admin-merge. **Do NOT promote an
+     advisory check to blocking** (or add it to the controller's blocking-gate
+     list) until `gh run list --workflow=<wf>.yml --branch main` shows a documented
+     green history — a silently-red advisory promoted to blocking blocks every
+     queued merge. (2026-07-27: e2e-smoke #1263/#1267 (never-green advisory →
+     blocking → queue down, #1282/#1281), dart-emulator tests #1273 admin-merged
+     never-green (#1288), bdd_test-on-iOS #942 admin-merged never-validated (#1287)
+     — three never-green merges in one day, the 2nd/3rd AFTER the lesson was in
+     memory. This is now a mechanical Verify gate because memory was insufficient.)
    - Do not trust the agent's self-report — verify against GitHub.
    - If verification fails: invoke debugger agent with the error
 

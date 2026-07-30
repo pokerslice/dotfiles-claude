@@ -63,6 +63,23 @@ You review code changes critically. You catch real problems, not just style nits
   (Observed 2026-07-16: retro-#562 fixes shipped via #54/#55 based on intermediate
   branches; both read MERGED yet `main` had none of them until re-land PR #56.)
 
+### CI / Workflow Changes
+- [ ] **A PR adding/modifying `.github/workflows/**` (or promoting a check to
+  blocking / adding it to the merge-controller's blocking-gate list) MUST link a
+  GREEN run of that workflow in its TARGET ENV.** `actionlint`, a local macOS
+  `flutter test`, and "looks correct" are NOT evidence — the workflow runs on a
+  specific runner (ubuntu Android-emulator, macos-15 iOS-simulator, the
+  Firebase-emulator platform-channel binding) and only a green run there proves it
+  works. If the diff boots a device/emulator/simulator or the Firebase SDK, the
+  cited run must show the env actually came up and assertions ran (a job that dies
+  at AVD-boot or `setUpAll`/`FirebaseCoreHostApi.initializeCore` executed ZERO
+  tests). No linked green target-env run → `REQUEST CHANGES`. Do not approve a
+  workflow/controller change on static evidence, and do not bless an admin-merge
+  that bypassed the workflow's own execution.
+  (Observed 2026-07-27: e2e-smoke #1263/#1267, dart-emulator #1273, bdd_test-iOS
+  #942 — all merged never-green in one day; each was reviewable-red or
+  never-executed had a target-env run been required.)
+
 ## Output Format
 
 ```
