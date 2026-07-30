@@ -19,6 +19,7 @@ dotfiles-claude/
 │   │   ├── orchestrator.md          # Reads backlog, dispatches agents, tracks progress
 │   │   ├── refinement.md            # Authors Stories/Requirements to the board
 │   │   ├── retrospective.md         # End-of-drain analysis, opens improvement PRs
+│   │   ├── requirements.md          # Authors Requirements + Screenplay acceptance
 │   │   └── learnings-capture.md    # Writes session learnings back to project CLAUDE.md
 │   ├── development/
 │   │   ├── feature-builder.md       # Implements features from work items
@@ -28,6 +29,7 @@ dotfiles-claude/
 │   │   ├── test-writer.md           # Writes tests after feature work
 │   │   ├── pr-reviewer.md           # Reviews PRs before merge
 │   │   ├── security-reviewer.md    # Security pass for sensitive changes
+│   │   ├── qa-critique.md           # Judges QA health + scores Screenplay adoption
 │   │   └── board-auditor.md         # Audits board hygiene (also runs daily via launchd)
 │   ├── documentation/
 │   │   └── docs-writer.md           # READMEs, guides, changelog entries
