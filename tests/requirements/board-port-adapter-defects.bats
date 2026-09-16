@@ -276,6 +276,11 @@ SH
   grep -qiE 'DRY-RUN.*comment' <<<"$output"
 }
 
+@test "REQ-509(c): docs/board-port.md documents the add_comment operation" {
+  grep -qE '^### add_comment' docs/board-port.md
+  grep -qE 'add_comment <id> <text>' docs/board-port.md
+}
+
 # -----------------------------------------------------------------------------
 # (d) claim_item's owner is identity-validated by AzDO; a 400 must explain why,
 #     not surface as a generic "unexpected status" error.
@@ -323,6 +328,14 @@ SH
   grep -qE -- '--field' <<<"$output"
 }
 
+@test "REQ-509(e): docs/board-port.md update_item snippet documents --state/--field, not the stale field=value form" {
+  run grep -A4 '^update_item <id>' docs/board-port.md
+  [ "$status" -eq 0 ]
+  grep -qE -- '--state' <<<"$output"
+  grep -qE -- '--field' <<<"$output"
+  ! grep -qE '\[field=value' <<<"$output"
+}
+
 # -----------------------------------------------------------------------------
 # (f) port.sh must fail with an actionable message under a non-bash shell,
 #     not a confusing bash-internals error.
@@ -333,4 +346,8 @@ SH
   run env BOARD_CONFIG="$AZ_CFG" zsh -c 'source scripts/boards/port.sh'
   [ "$status" -eq 64 ]
   grep -qi 'requires bash' <<<"$output"
+}
+
+@test "REQ-509(f): docs/board-port.md documents the bash requirement" {
+  grep -qi 'requires bash' docs/board-port.md
 }
