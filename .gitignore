@@ -57,3 +57,9 @@ tasks/
 image-cache/
 usage-data/
 chrome/
+daemon-auth-status.json
+daemon-auth-cooldown
+telemetry/
+
+# GitHub PR-status cache (machine-specific runtime artifact)
+gh-pr-status-cache.json
