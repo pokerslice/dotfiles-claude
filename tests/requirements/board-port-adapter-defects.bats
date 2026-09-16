@@ -1,0 +1,336 @@
+#!/usr/bin/env bats
+# @verifies REQ-509
+# Regression coverage for the board-port AzDO adapter defects found during v2
+# refinement (Story 517): (a) unencoded WIT in create_item's URL + silent curl
+# failure, (b) JSON payloads built by naive string concatenation, (c) no
+# add_comment operation in the port, (d) claim_item's AssignedTo identity
+# validation surfacing as an unhelpful generic error, (e) port.sh's stale
+# update_item usage doc, (f) port.sh's confusing failure under a non-bash shell.
+#
+# Hermetic: curl/az are stubbed on PATH; no live network calls.
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+
+setup() {
+  cd "$REPO_ROOT" || exit 1
+
+  # Config for direct _adapter_* function tests (source azuredevops.sh below).
+  export AZDO_ORG=dummy-org
+  export AZDO_PROJECT=DummyProject
+  export AZDO_COMPONENT=dummy
+  export AZDO_COMPONENT_ID=1
+  export BOARD_PLATFORM=azuredevops
+  export AZDO_DISABLE_AAD=1
+  unset AZURE_DEVOPS_EXT_PAT
+  unset RUNNER_ID CLAUDE_SESSION_ID
+
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/scripts/boards/azuredevops.sh"
+
+  # board.env fixtures for full port.sh dispatch tests.
+  AZ_CFG="$(mktemp)"
+  cat >"$AZ_CFG" <<EOF
+BOARD_PLATFORM=azuredevops
+AZDO_ORG=dummy-org
+AZDO_PROJECT=DummyProject
+AZDO_COMPONENT=dummy
+AZDO_COMPONENT_ID=1
+EOF
+
+  GH_CFG="$(mktemp)"
+  cat >"$GH_CFG" <<EOF
+BOARD_PLATFORM=github
+GITHUB_OWNER=pokerslice
+GITHUB_REPO=turrar
+GITHUB_PROJECT_ID=PVT_dummy
+GH_FIELD_STATE_ID=PVTSSF_dummy
+GH_FIELD_PRIORITY_ID=PVTF_dummyP
+GH_FIELD_SATISFIES_ID=PVTF_dummyS
+GH_FIELD_VERIFICATION_ID=PVTF_dummyV
+EOF
+}
+
+teardown() {
+  rm -f "${AZ_CFG:-}" "${GH_CFG:-}"
+}
+
+# -----------------------------------------------------------------------------
+# (a) create_item URL-encodes the work-item type; curl failures are diagnosed,
+#     never a silent bare exit.
+# -----------------------------------------------------------------------------
+
+@test "REQ-509(a): create_item with a spaced work-item type never puts a literal space in the request URL" {
+  local stubdir; stubdir="$(mktemp -d)"
+  local url_file; url_file="$(mktemp)"
+
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+printf '%s' "\${@: -1}" > "$url_file"
+out=""; prev=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
+[ -n "\$out" ] && echo '{"id": 321}' > "\$out"
+printf '%s' "201"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_create_item "Agent Enabled User Story" "Test Story"
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "321" ]
+  run grep -qF ' ' "$url_file"
+  [ "$status" -ne 0 ]   # no literal space reached curl's URL argument
+  run grep -qE '(%20|Agent%20Enabled)' "$url_file"
+  [ "$status" -eq 0 ]   # the space was percent-encoded, not dropped
+
+  rm -rf "$stubdir"; rm -f "$url_file"
+}
+
+@test "REQ-509(a): create_item surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+  local stubdir; stubdir="$(mktemp -d)"
+
+  # Simulate a curl-level failure (e.g. CURLE_URL_MALFORMAT): curl still
+  # prints the -w placeholder but exits non-zero, as real curl does.
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 3
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_create_item "Agent Enabled User Story" "Test Story"
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+# -----------------------------------------------------------------------------
+# (b) JSON payloads are built with jq, not string concatenation — a description
+#     with newlines/quotes must round-trip as valid JSON.
+# -----------------------------------------------------------------------------
+
+@test "REQ-509(b): create_item produces a valid JSON payload for a description containing newlines and quotes" {
+  local stubdir; stubdir="$(mktemp -d)"
+  local payload_file; payload_file="$(mktemp)"
+
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+prev=""; body=""
+for a in "\$@"; do
+  [ "\$prev" = "-d" ] && body="\$a"
+  prev="\$a"
+done
+printf '%s' "\$body" > "$payload_file"
+out=""; prev=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
+[ -n "\$out" ] && echo '{"id": 42}' > "\$out"
+printf '%s' "201"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  local desc
+  desc=$'Line one with "quotes"\nLine two\ttabbed\nLine three'
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_create_item "Story" "Title" --description-html "$desc"
+
+  [ "$status" -eq 0 ]
+
+  run jq -e . "$payload_file"
+  [ "$status" -eq 0 ]
+
+  run jq -r '.[] | select(.path=="/fields/System.Description") | .value' "$payload_file"
+  [ "$output" = "$desc" ]
+
+  rm -rf "$stubdir"; rm -f "$payload_file"
+}
+
+@test "REQ-509(b): update_item produces a valid JSON payload for a field value containing a newline" {
+  local stubdir; stubdir="$(mktemp -d)"
+  local payload_file; payload_file="$(mktemp)"
+
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+prev=""; body=""
+for a in "\$@"; do
+  [ "\$prev" = "-d" ] && body="\$a"
+  prev="\$a"
+done
+printf '%s' "\$body" > "$payload_file"
+out=""; prev=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
+[ -n "\$out" ] && echo '{}' > "\$out"
+printf '%s' "200"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  local val
+  val=$'multi\nline "value"'
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_update_item 123 --field "Custom.Notes=$val"
+
+  [ "$status" -eq 0 ]
+  run jq -e . "$payload_file"
+  [ "$status" -eq 0 ]
+  run jq -r '.[] | select(.path=="/fields/Custom.Notes") | .value' "$payload_file"
+  [ "$output" = "$val" ]
+
+  rm -rf "$stubdir"; rm -f "$payload_file"
+}
+
+# -----------------------------------------------------------------------------
+# (c) add_comment — new port operation.
+# -----------------------------------------------------------------------------
+
+@test "REQ-509(c): port.sh exposes add_comment and dispatches to the adapter" {
+  run env BOARD_CONFIG="$AZ_CFG" AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT= bash -c '
+    source scripts/boards/port.sh
+    declare -F add_comment >/dev/null && echo ADD_COMMENT_EXPOSED
+  '
+  [ "$status" -eq 0 ]
+  grep -q 'ADD_COMMENT_EXPOSED' <<<"$output"
+}
+
+@test "REQ-509(c): add_comment on an adapter that doesn't implement it returns 2 (not-implemented), never fakes success" {
+  run env BOARD_CONFIG="$AZ_CFG" AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT= bash -c '
+    source scripts/boards/port.sh
+    unset -f _adapter_add_comment
+    add_comment 1 "hello"
+  '
+  [ "$status" -eq 2 ]
+  grep -qi 'does not implement' <<<"$output"
+}
+
+@test "REQ-509(c): azdo add_comment posts to the comments API with a jq-escaped text body" {
+  local stubdir; stubdir="$(mktemp -d)"
+  local payload_file; payload_file="$(mktemp)"
+  local url_file; url_file="$(mktemp)"
+
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+prev=""; body=""
+for a in "\$@"; do
+  [ "\$prev" = "-d" ] && body="\$a"
+  prev="\$a"
+done
+printf '%s' "\$body" > "$payload_file"
+printf '%s' "\${@: -1}" > "$url_file"
+out=""; prev=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
+[ -n "\$out" ] && echo '{"id": 1}' > "\$out"
+printf '%s' "200"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_add_comment 517 'Deciding to supersede X in favor of Y with "quotes"'
+
+  [ "$status" -eq 0 ]
+
+  run grep -qE '/comments' "$url_file"
+  [ "$status" -eq 0 ]
+  run grep -qE 'api-version=7\.1-preview\.3' "$url_file"
+  [ "$status" -eq 0 ]
+
+  run jq -e . "$payload_file"
+  [ "$status" -eq 0 ]
+  run jq -r '.text' "$payload_file"
+  [ "$output" = 'Deciding to supersede X in favor of Y with "quotes"' ]
+
+  rm -rf "$stubdir"; rm -f "$payload_file" "$url_file"
+}
+
+@test "REQ-509(c): github add_comment posts via gh issue comment (dry-run logs intent)" {
+  run env BOARD_CONFIG="$GH_CFG" BOARD_DRY_RUN=1 bash -c \
+    'source scripts/boards/port.sh; add_comment 42 "hello from the port"'
+  [ "$status" -eq 0 ]
+  grep -qiE 'DRY-RUN.*comment' <<<"$output"
+}
+
+# -----------------------------------------------------------------------------
+# (d) claim_item's owner is identity-validated by AzDO; a 400 must explain why,
+#     not surface as a generic "unexpected status" error.
+# -----------------------------------------------------------------------------
+
+@test "REQ-509(d): claim_item surfaces an identity-requirement diagnostic on HTTP 400 (AssignedTo rejected)" {
+  local stubdir; stubdir="$(mktemp -d)"
+
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+is_patch=false
+for a in "$@"; do [[ "$a" == *"PATCH"* ]] && is_patch=true; done
+if [ -n "$out" ]; then
+  if [ "$is_patch" = true ]; then
+    echo '{"message":"TF401349: An identity that is not a member of the project could not be found."}' > "$out"
+    printf '%s' "400"
+  else
+    echo '{"id": 900, "rev": 1, "fields": {"System.State": "New"}}' > "$out"
+    printf '%s' "200"
+  fi
+fi
+SH
+  chmod +x "$stubdir/curl"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_claim_item 900 "orchestrator-1"
+
+  [ "$status" -eq 2 ]
+  grep -qiE 'identity' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+# -----------------------------------------------------------------------------
+# (e) port.sh's update_item usage doc must match the adapter's real --state /
+#     --field form, not the stale positional field=value form.
+# -----------------------------------------------------------------------------
+
+@test "REQ-509(e): port.sh update_item usage comment documents --state/--field, not the stale field=value form" {
+  run grep -A2 '^# update_item —' scripts/boards/port.sh
+  [ "$status" -eq 0 ]
+  grep -qE -- '--state' <<<"$output"
+  grep -qE -- '--field' <<<"$output"
+}
+
+# -----------------------------------------------------------------------------
+# (f) port.sh must fail with an actionable message under a non-bash shell,
+#     not a confusing bash-internals error.
+# -----------------------------------------------------------------------------
+
+@test "REQ-509(f): port.sh sourced under zsh fails with an actionable 'requires bash' message" {
+  if ! command -v zsh >/dev/null 2>&1; then skip "zsh not available on this host"; fi
+  run env BOARD_CONFIG="$AZ_CFG" zsh -c 'source scripts/boards/port.sh'
+  [ "$status" -eq 64 ]
+  grep -qi 'requires bash' <<<"$output"
+}
