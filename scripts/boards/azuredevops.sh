@@ -112,6 +112,23 @@ classify_http_status() {
   esac
 }
 
+# _azdo_add_op — build a single JSON-Patch "add" op with a string value,
+# properly escaped via jq (--arg) instead of naive string concatenation. Naive
+# concatenation only escaped double-quotes, so a literal newline, tab, or
+# backslash in a title/description/field value produced invalid JSON and a
+# rejected request.
+# Usage: _azdo_add_op <path> <value>
+_azdo_add_op() {
+  jq -n -c --arg p "$1" --arg v "$2" '{op: "add", path: $p, value: $v}'
+}
+
+# _azdo_join_ops — combine one JSON object per argument into a JSON array.
+# Usage: _azdo_join_ops "$op1" "$op2" ...
+_azdo_join_ops() {
+  local IFS=$'\n'
+  printf '%s\n' "$@" | jq -s -c '.'
+}
+
 # http_get — wrapper for GET requests with status classification
 # Usage: http_get <url> <output_file> <context_description>
 # Returns: 0 (success), 1 (skip), 2 (error)
@@ -443,51 +460,68 @@ _adapter_create_item() {
     return 0
   fi
 
-  # LIVE mode: build JSON PATCH document
-  local patch_doc='[
-    {"op": "add", "path": "/fields/System.Title", "value": "'"${title//\"/\\\"}"'"}
-  '
+  # LIVE mode: build JSON PATCH document via jq (values are safely escaped —
+  # newlines, quotes, backslashes in a title/description/field all round-trip).
+  local -a _ops=()
+  _ops+=("$(_azdo_add_op "/fields/System.Title" "$title")")
 
   # Add description if provided
   if [ -n "$description_html" ]; then
-    patch_doc+=',{"op": "add", "path": "/fields/System.Description", "value": "'"${description_html//\"/\\\"}"'"}'
+    _ops+=("$(_azdo_add_op "/fields/System.Description" "$description_html")")
   fi
 
   # Add custom fields
   for field in "${fields[@]}"; do
     local key="${field%%=*}"
     local value="${field#*=}"
-    patch_doc+=',{"op": "add", "path": "/fields/'"$key"'", "value": "'"${value//\"/\\\"}"'"}'
+    _ops+=("$(_azdo_add_op "/fields/$key" "$value")")
   done
 
   # Add System.History attribution
-  patch_doc+=',{"op": "add", "path": "/fields/System.History", "value": "Created by '"$RUNNER_ID"'"}'
+  _ops+=("$(_azdo_add_op "/fields/System.History" "Created by $RUNNER_ID")")
 
-  patch_doc+=']'
+  local patch_doc
+  patch_doc="$(_azdo_join_ops "${_ops[@]}")"
 
-  # Create the work item
+  # Create the work item. The work-item type is percent-encoded: every custom
+  # type in this process has a space in its display name ("Agent Enabled
+  # Requirement"), and an unencoded space makes the URL malformed — curl
+  # rejects it locally (CURLE_URL_MALFORMAT, exit 3) before any request is
+  # sent, so the item is silently never created.
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
-  local create_url="${azdo_base_url}/wit/workitems/\$${wit}?api-version=${AZDO_API_VERSION}"
+  local wit_encoded
+  wit_encoded="$(jq -rn --arg s "$wit" '$s | @uri')"
+  local create_url="${azdo_base_url}/wit/workitems/\$${wit_encoded}?api-version=${AZDO_API_VERSION}"
 
   local response_file
   response_file="$(mktemp)"
   trap 'rm -f "${response_file:-}"' RETURN
 
-  local http_status
+  # curl's own exit status (as opposed to the HTTP status captured via -w)
+  # must be checked explicitly: under `set -e`, an unguarded failing command
+  # substitution assignment (`http_status="$(curl ...)"`) aborts the function
+  # immediately with no diagnostic — a silent bare exit rather than a
+  # reported error.
+  local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
     http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
       -X POST \
       -u :"${AZURE_DEVOPS_EXT_PAT}" \
       -H "Content-Type: application/json-patch+json" \
       -d "$patch_doc" \
-      "$create_url")"
+      "$create_url")" || curl_rc=$?
   else
     http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
       -X POST \
       -H "$_AZDO_AUTH_HEADER" \
       -H "Content-Type: application/json-patch+json" \
       -d "$patch_doc" \
-      "$create_url")"
+      "$create_url")" || curl_rc=$?
+  fi
+
+  if [ "$curl_rc" -ne 0 ]; then
+    echo "  ERROR: curl failed while creating work item (type='$wit', curl exit $curl_rc); request did not complete: $create_url" >&2
+    return 2
   fi
 
   local rc=0
@@ -560,28 +594,25 @@ _adapter_update_item() {
     return 0
   fi
 
-  # LIVE mode: build JSON PATCH document
-  local patch_doc='['
-  local need_comma=false
+  # LIVE mode: build JSON PATCH document via jq (values are safely escaped —
+  # see _azdo_add_op).
+  local -a _ops=()
 
   if [ -n "$state" ]; then
-    patch_doc+='{"op": "add", "path": "/fields/System.State", "value": "'"$state"'"}'
-    need_comma=true
+    _ops+=("$(_azdo_add_op "/fields/System.State" "$state")")
   fi
 
   for field in "${fields[@]}"; do
     local key="${field%%=*}"
     local value="${field#*=}"
-    [ "$need_comma" = true ] && patch_doc+=','
-    patch_doc+='{"op": "add", "path": "/fields/'"$key"'", "value": "'"${value//\"/\\\"}"'"}'
-    need_comma=true
+    _ops+=("$(_azdo_add_op "/fields/$key" "$value")")
   done
 
   # Add System.History attribution
-  [ "$need_comma" = true ] && patch_doc+=','
-  patch_doc+='{"op": "add", "path": "/fields/System.History", "value": "Updated by '"$RUNNER_ID"'"}'
+  _ops+=("$(_azdo_add_op "/fields/System.History" "Updated by $RUNNER_ID")")
 
-  patch_doc+=']'
+  local patch_doc
+  patch_doc="$(_azdo_join_ops "${_ops[@]}")"
 
   # Update the work item
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
@@ -763,6 +794,13 @@ _adapter_query_stale_claims() {
 
 # _adapter_claim_item — atomically claim a work item
 # Usage: _adapter_claim_item <id> [owner]
+# NOTE: <owner> is written to System.AssignedTo, which Azure DevOps identity-
+# validates server-side — it MUST be a resolvable platform identity (a project
+# member's email/UPN or display name). An arbitrary runner id (e.g.
+# "orchestrator-1", "drain-run-42") is rejected with HTTP 400. Attribution for
+# non-identity runner ids is recorded separately via System.History ("Claimed
+# by $RUNNER_ID"); pass a valid AzDO identity as <owner>, or omit it to default
+# to RUNNER_ID (which itself must then be a resolvable identity to succeed).
 # Exit: 0 success (claimed), 1 already-claimed, 2 error
 _adapter_claim_item() {
   _check_config || return 2
@@ -850,6 +888,13 @@ _adapter_claim_item() {
       # Not found - skip
       echo "  WARN: Work item $work_item_id not found during claim" >&2
       return 1
+      ;;
+    400)
+      # Bad request - almost always System.AssignedTo rejecting a non-identity
+      # owner value. AzDO identity-validates AssignedTo server-side, so this
+      # is a common, fixable misuse rather than a generic error.
+      echo "  ERROR: claim work item $work_item_id returned 400 (bad request) — Azure DevOps identity-validates System.AssignedTo, so owner '$owner' must be a resolvable platform identity (project member email/UPN or display name), not an arbitrary runner id" >&2
+      return 2
       ;;
     *)
       # Other error
@@ -1042,4 +1087,51 @@ _adapter_delete_item() {
     http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -H "$_AZDO_AUTH_HEADER" "$del_url")"
   fi
   classify_http_status "$http_status" "delete work item ${id}"
+}
+
+# _adapter_add_comment <id> <text> — add a discussion comment to a work item,
+# via the Azure DevOps work-item comments REST API (api-version
+# 7.1-preview.3 — comments are not yet GA on the main wit API surface).
+# Exit: 0 success, 1 skip (404), 2 error.
+_adapter_add_comment() {
+  _check_config || return 2
+  local work_item_id="$1"
+  local text="$2"
+
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would add comment to work item $work_item_id:"
+    echo "    $text"
+    return 0
+  fi
+
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local comment_url="${azdo_base_url}/wit/workItems/${work_item_id}/comments?api-version=7.1-preview.3"
+  local payload
+  payload="$(jq -n --arg t "$text" '{text: $t}')"
+
+  local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
+  local http_status curl_rc=0
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: application/json" \
+      -d "$payload" \
+      "$comment_url")" || curl_rc=$?
+  else
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+      -X POST \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: application/json" \
+      -d "$payload" \
+      "$comment_url")" || curl_rc=$?
+  fi
+
+  if [ "$curl_rc" -ne 0 ]; then
+    echo "  ERROR: curl failed while adding comment to work item $work_item_id (curl exit $curl_rc)" >&2
+    return 2
+  fi
+
+  classify_http_status "$http_status" "add comment to work item $work_item_id"
 }

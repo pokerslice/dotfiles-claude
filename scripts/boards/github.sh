@@ -338,6 +338,23 @@ _adapter_link_items() {
   esac
 }
 
+# _adapter_add_comment <id> <text> — add a comment to an issue.
+# Exit: 0 success, 1 skip (404), 2 error.
+_adapter_add_comment() {
+  _gh_check_config || return 2
+  local num="$1" text="$2"
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would add comment to #$num:"
+    echo "    ${text:0:60}"
+    return 0
+  fi
+  if gh issue comment "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --body "$text" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "  ERROR: could not add comment to #$num (issue missing or gh call failed)" >&2
+  return 2
+}
+
 # _adapter_query_ready [filter ...]
 # Stories with State=storyReady + agent-ready label, not blocked. Issue numbers,
 # ordered by Priority asc (lower = higher). Exit: 0 (empty ok), 1 skip, 2 error.
