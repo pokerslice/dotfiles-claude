@@ -15,6 +15,11 @@ Adapters live at `scripts/boards/<platform>.sh`. The dispatcher
 (`scripts/boards/port.sh`) sources the selected adapter and delegates all
 operations to it.
 
+**Requires bash.** `port.sh` (and every adapter) uses `BASH_SOURCE` and other
+bashisms throughout, so it must be sourced or executed from bash — `source
+scripts/boards/port.sh` under zsh or dash exits 64 with an actionable "port.sh
+requires bash" message rather than a confusing internals error.
+
 **Supported platforms:**
 
 - `azuredevops` (default) — Azure DevOps REST API
@@ -39,6 +44,7 @@ Mapping:
 | Parent/Child | native **sub-issues** |
 | Satisfies | the Project v2 **Satisfies** text field (`#<n>` refs) |
 | Related | a cross-reference comment |
+| add_comment | `gh issue comment` |
 
 **Auth / dry-run:** uses the `gh` CLI's token; DRY-RUN when `gh` is absent /
 unauthenticated or `BOARD_DRY_RUN=1`.
@@ -79,9 +85,10 @@ create_item <type> <title> [field=value ...]
 Update fields or state on an existing work item.
 
 ```sh
-update_item <id> [field=value ...]
-# id     — work item ID
-# fields — key=value pairs (e.g., State=InDevelopment)
+update_item <id> [--state <s>] [--field k=v ...]
+# id      — work item ID
+# --state — new System.State value (e.g., InDevelopment)
+# --field — repeatable key=value pairs for additional fields
 
 # Exit: 0 success, 1 skip (404 not found), 2 error
 ```
@@ -127,7 +134,7 @@ picking the same item (REQ-337 concurrency hook).
 ```sh
 claim_item <id> <owner>
 # id    — work item ID
-# owner — claiming agent identifier (e.g., hostname, agent-id)
+# owner — claiming agent identifier
 
 # Exit: 0 success (claimed), 1 already-claimed, 2 error
 ```
@@ -135,6 +142,15 @@ claim_item <id> <owner>
 The adapter must implement atomic claim semantics. For Azure DevOps, this means
 a conditional PATCH that fails if the item is no longer in `New` state or is
 already assigned.
+
+**AzDO owner semantics:** `owner` is written to `System.AssignedTo`, which
+Azure DevOps identity-validates server-side — it must be a resolvable platform
+identity (a project member's email/UPN or display name), **not** an arbitrary
+runner id like `"orchestrator-1"` or a hostname. A non-identity owner is
+rejected with HTTP 400; the adapter surfaces this as an explicit diagnostic
+(exit 2) explaining the identity requirement rather than a generic error.
+Attribution for non-identity runner ids is recorded separately via
+`System.History` ("Claimed by `$RUNNER_ID`"), which has no such restriction.
 
 ### query_stale_claims
 
@@ -189,6 +205,32 @@ delete_item <id> [--destroy]
 Retire semantics differ per platform by necessity (GitHub has no recycle bin), but
 both defaults are reversible and both `--destroy` paths are permanent.
 
+### add_comment
+
+Add a discussion comment to a work item — for recording a decision (e.g. a
+supersession) without reaching for platform-specific API access.
+
+```sh
+add_comment <id> <text>
+# id   — work item ID
+# text — comment body
+
+# Exit: 0 success, 1 skip (404), 2 error — INCLUDING "not implemented" on an
+#       adapter that cannot express comments on its platform. The port never
+#       fakes success for an operation it can't perform; callers must treat
+#       exit 2 from add_comment as "not supported here", not a transient error.
+```
+
+- **AzDO** — implemented via the work-item comments REST API
+  (`api-version=7.1-preview.3`); the text is passed through `jq --arg` so
+  quotes/newlines round-trip.
+- **GitHub** — implemented via `gh issue comment`.
+
+An adapter that omits `_adapter_add_comment` entirely gets the standard
+"Adapter does not implement _adapter_add_comment" dispatch error (exit 2) from
+`port.sh` — this is the "not supported on this platform" outcome referenced
+above, not a bug.
+
 ---
 
 ## Error handling and resilience
@@ -231,7 +273,9 @@ To add a new platform adapter:
 1. Create `scripts/boards/<platform>.sh`
 2. Implement the full function set: `create_item`, `update_item`, `link_items`,
    `query_ready`, `claim_item`, `query_stale_claims`, `query`, `get_item`,
-   `get_relations`, `list_items`, `delete_item`
+   `get_relations`, `list_items`, `delete_item`, `add_comment` (or omit the
+   last to get the standard "not implemented" exit-2 if the platform truly
+   cannot express it)
 3. Follow the exit-code contract (0/1/2)
 4. Support dry-run when credentials are absent
 5. Add tests in `tests/requirements/`

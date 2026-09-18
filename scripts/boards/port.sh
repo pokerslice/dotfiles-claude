@@ -10,6 +10,16 @@
 #   create_item Story "My story title" State=New
 #
 # See docs/board-port.md for the full interface contract.
+
+# Must run under bash — BASH_SOURCE plus the bashisms throughout this file and
+# the adapters (associative arrays, [[ ]], etc.) are undefined in zsh/dash and
+# previously failed with a confusing bash-internals error (e.g. "BASH_SOURCE:
+# parameter not set") instead of an actionable message.
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "port.sh requires bash (run with bash or from a bash shell)" >&2
+  exit 64  # EX_USAGE
+fi
+
 set -euo pipefail
 
 # Locate repo root relative to this script
@@ -53,7 +63,7 @@ create_item() {
 }
 
 # update_item — update fields/state on an existing work item
-# Usage: update_item <id> [field=value ...]
+# Usage: update_item <id> [--state <s>] [--field k=v ...]
 # Exit: 0 success, 1 skip (404), 2 error
 update_item() {
   if ! declare -F _adapter_update_item >/dev/null; then
@@ -174,6 +184,20 @@ delete_item() {
   _adapter_delete_item "$@"
 }
 
+# add_comment — add a discussion comment to a work item
+# Usage: add_comment <id> <text>
+# An adapter that cannot express comments on its platform returns 2 (not
+# implemented) rather than faking success — the port never silently drops a
+# write it cannot perform.
+# Exit: 0 success, 1 skip (404), 2 error (or not-implemented)
+add_comment() {
+  if ! declare -F _adapter_add_comment >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_add_comment" >&2
+    return 2
+  fi
+  _adapter_add_comment "$@"
+}
+
 # -----------------------------------------------------------------------------
 # CLI dispatch — active ONLY when the file is executed, not when sourced.
 # The documented path is `source port.sh` then call a function. But executing
@@ -181,7 +205,7 @@ delete_item() {
 # no dispatch), which read as "empty result" rather than "wrong invocation" and
 # caused a false-positive in board-setup verification. Dispatch or fail loudly —
 # never a silent no-op.
-_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations list_items delete_item"
+_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations list_items delete_item add_comment"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   _cmd="${1:-}"; shift || true
   if [ -n "$_cmd" ] && case " $_PORT_PUBLIC_FNS " in *" $_cmd "*) true ;; *) false ;; esac; then
