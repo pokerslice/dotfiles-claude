@@ -50,6 +50,29 @@ bad()  { failures+=("$1"); fail=1; echo "FAIL: $1" >&2; }
 # --check are pure by construction rather than by remembering to guard.
 do_apply() { [ "$MODE" = apply ]; }
 
+# Set when --dry-run *would* have replaced a ~/.claude symlink with a real
+# directory but didn't. Without this, every later existence test still resolves
+# through the old symlink into the repo working tree and reports nonsense
+# ("templates exists and is not a symlink" — it's the repo's own templates/).
+VIRTUAL_MIGRATION=0
+# Paths the virtual migration *would* have moved into ~/.claude, so dry-run can
+# still answer "will this file exist by the time we get here?" correctly.
+VIRTUAL_MIGRATED_PATHS=()
+
+# Would this ~/.claude-relative path exist at this point of a real run?
+runtime_path_present() {
+  local rel="$1"
+  if [ "$VIRTUAL_MIGRATION" -eq 0 ]; then
+    [ -f "$CLAUDE_DIR/$rel" ]
+    return
+  fi
+  local p
+  for p in ${VIRTUAL_MIGRATED_PATHS+"${VIRTUAL_MIGRATED_PATHS[@]}"}; do
+    [ "$p" = "$rel" ] && return 0
+  done
+  return 1
+}
+
 # ── Projection map ────────────────────────────────────────────────────────────
 # "<link path relative to ~/.claude>|<target path relative to repo>"
 projections() {
@@ -108,6 +131,8 @@ migrate_from_symlink() {
   if do_apply; then
     rm "$CLAUDE_DIR"
     mkdir -p "$CLAUDE_DIR"
+  else
+    VIRTUAL_MIGRATION=1
   fi
 
   for path in "${runtime[@]}"; do
@@ -115,6 +140,8 @@ migrate_from_symlink() {
     if do_apply; then
       mkdir -p "$CLAUDE_DIR/$(dirname "$path")"
       mv "$REPO_DIR/$path" "$CLAUDE_DIR/$path"
+    else
+      VIRTUAL_MIGRATED_PATHS+=("$path")
     fi
   done
   say ""
@@ -123,6 +150,12 @@ migrate_from_symlink() {
 # ── Step B: projection symlinks ───────────────────────────────────────────────
 link_to() {
   local link="$1" target="$2"
+  # After a virtual (dry-run) migration the runtime dir doesn't exist yet, so
+  # inspecting $link would follow the stale symlink into the repo.
+  if [ "$VIRTUAL_MIGRATION" -eq 1 ]; then
+    act "link $link → $target"
+    return 0
+  fi
   if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
     ok "$link → $target"
     return 0
@@ -163,7 +196,7 @@ GENERATED_NOTE='by install.sh — edit home/settings.base.json (shared) or ~/.cl
 
 seed_machine_settings() {
   local machine="$CLAUDE_DIR/settings.machine.json"
-  [ -f "$machine" ] && return 0
+  runtime_path_present "settings.machine.json" && return 0
   act "seed $machine from home/settings.machine.example.json (minus _comment)"
   if do_apply; then
     jq 'del(._comment)' "$REPO_DIR/home/settings.machine.example.json" >"$machine"
@@ -189,6 +222,14 @@ generate_settings() {
   local out="$CLAUDE_DIR/settings.json"
   local rendered
   rendered="$(render_settings)"
+
+  # Post virtual migration the runtime dir is empty by definition — don't
+  # inspect $out, it would resolve through the stale symlink into the repo.
+  if [ "$VIRTUAL_MIGRATION" -eq 1 ]; then
+    act "write $out (merge of home/settings.base.json + settings.machine.json)"
+    say ""
+    return 0
+  fi
 
   if [ -L "$out" ]; then
     act "remove symlinked $out (generated settings must be a real file)"
@@ -219,8 +260,14 @@ generate_settings() {
 seed_secrets() {
   say "== Secrets =="
   local secrets="$CLAUDE_DIR/secrets.env"
-  if [ -f "$secrets" ]; then
+  if runtime_path_present "secrets.env"; then
     ok "$secrets exists (not overwritten)"
+    # Content is never touched, but the mode is a security property --check
+    # asserts, so repair it here rather than reporting an unfixable failure.
+    if [ -f "$secrets" ] && [ "$(perms "$secrets")" != "600" ]; then
+      act "chmod 600 $secrets"
+      do_apply && chmod 600 "$secrets"
+    fi
   else
     act "seed $secrets from secrets.env.example (chmod 600)"
     if do_apply; then
