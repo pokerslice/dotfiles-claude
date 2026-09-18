@@ -9,7 +9,7 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 SETTINGS="${REPO_ROOT}/settings.example.json"
 MANAGED_SETTINGS="${REPO_ROOT}/managed-settings.example.json"
-ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
 
 @test "REQ-382: settings.example.json is valid JSON" {

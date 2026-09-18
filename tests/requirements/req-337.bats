@@ -3,11 +3,11 @@
 # @verifies REQ-337
 # REQ-337 — "Concurrent runners claim work atomically without races"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: agents/orchestration/orchestrator.md, scripts/boards/port.sh,
+# Under test: home/agents/orchestration/orchestrator.md, scripts/boards/port.sh,
 #             scripts/boards/azuredevops.sh
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 
 setup() {
   # Unset ambient credentials to ensure hermetic testing

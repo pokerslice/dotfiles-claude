@@ -1,7 +1,11 @@
 # dotfiles-claude
 
 Personal Claude Code configuration — agents, orchestration, and global standards.
-Lives at `~/.claude` via symlink.
+
+This repo is the **source** tree; `~/.claude` is the **runtime** tree. `scripts/install.sh`
+projects the authored config under `home/` into a real `~/.claude` directory via symlinks.
+Runtime state (sessions, history, telemetry, caches) lives only in `~/.claude` and never
+enters git.
 
 See **[Team adoption and usage docs](docs/usage/README.md)** for install, workflows, and project integration guides.
 
@@ -9,56 +13,92 @@ See **[Team adoption and usage docs](docs/usage/README.md)** for install, workfl
 
 ```
 dotfiles-claude/
-├── CLAUDE.md                        # Global instructions for every project
-├── settings.example.json            # MCP and permissions template (copy to settings.json)
-├── shell-sync.sh                    # Auto pull/push wrapper for your shell
-├── setup.sh                         # One-time machine setup
+├── home/                            # projection boundary — ONLY this ships to ~/.claude
+│   ├── CLAUDE.md                    # Global instructions for every project
+│   ├── settings.base.json           # Shared settings (no machine-local keys)
+│   ├── settings.machine.example.json # Seed for the untracked ~/.claude/settings.machine.json
+│   ├── agents/
+│   │   ├── orchestration/
+│   │   │   ├── orchestrator.md      # Reads backlog, dispatches agents, tracks progress
+│   │   │   ├── refinement.md        # Authors Stories/Requirements to the board
+│   │   │   ├── retrospective.md     # End-of-drain analysis, opens improvement PRs
+│   │   │   ├── requirements.md      # Authors Requirements + Screenplay acceptance
+│   │   │   └── learnings-capture.md # Writes session learnings back to project CLAUDE.md
+│   │   ├── development/
+│   │   │   ├── feature-builder.md   # Implements features from work items
+│   │   │   ├── debugger.md          # Fixes bugs methodically
+│   │   │   └── refactor-advisor.md  # Behavior-preserving cleanups
+│   │   ├── quality/
+│   │   │   ├── test-writer.md       # Writes tests after feature work
+│   │   │   ├── pr-reviewer.md       # Reviews PRs before merge
+│   │   │   ├── security-reviewer.md # Security pass for sensitive changes
+│   │   │   ├── qa-critique.md       # Judges QA health + scores Screenplay adoption
+│   │   │   └── board-auditor.md     # Audits board hygiene
+│   │   ├── documentation/
+│   │   │   └── docs-writer.md       # READMEs, guides, changelog entries
+│   │   └── devops/
+│   │       └── devops-engineer.md   # CI/CD, pipelines, infra, Azure
+│   ├── hooks/                       # PreToolUse/SessionStart hooks
+│   └── skills/                      # One directory per skill, linked individually
 │
-├── agents/
-│   ├── orchestration/
-│   │   ├── orchestrator.md          # Reads backlog, dispatches agents, tracks progress
-│   │   ├── refinement.md            # Authors Stories/Requirements to the board
-│   │   ├── retrospective.md         # End-of-drain analysis, opens improvement PRs
-│   │   ├── requirements.md          # Authors Requirements + Screenplay acceptance
-│   │   └── learnings-capture.md    # Writes session learnings back to project CLAUDE.md
-│   ├── development/
-│   │   ├── feature-builder.md       # Implements features from work items
-│   │   ├── debugger.md              # Fixes bugs methodically
-│   │   └── refactor-advisor.md      # Behavior-preserving cleanups
-│   ├── quality/
-│   │   ├── test-writer.md           # Writes tests after feature work
-│   │   ├── pr-reviewer.md           # Reviews PRs before merge
-│   │   ├── security-reviewer.md    # Security pass for sensitive changes
-│   │   ├── qa-critique.md           # Judges QA health + scores Screenplay adoption
-│   │   └── board-auditor.md         # Audits board hygiene (also runs daily via launchd)
-│   ├── documentation/
-│   │   └── docs-writer.md           # READMEs, guides, changelog entries
-│   └── devops/
-│       └── devops-engineer.md       # CI/CD, pipelines, infra, Azure
+├── scripts/
+│   ├── install.sh                   # Projects home/ into ~/.claude (--dry-run, --check)
+│   ├── validate-config.sh           # Config + agent linter (CI gate)
+│   └── boards/                      # Board port + adapters → ~/.claude/boards
+│
+├── tests/
+│   ├── requirements/                # Requirement-tagged BATS suites
+│   └── harness/                     # Harness tests (install.sh, hooks)
 │
 └── templates/
     ├── project-claude.md            # Starter .claude/CLAUDE.md for new repos
     └── projects-index.md            # Cross-repo priority index for orchestrator
 ```
 
+Transitional root symlinks (`agents`, `skills`, `hooks`, `CLAUDE.md`, `settings.json`) point
+into `home/` so a machine whose `~/.claude` is still the old whole-repo symlink keeps working
+until `install.sh` has run. They are removed once every machine is migrated.
+
 ## Setup (new machine)
 
 ```bash
 git clone git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
 cd ~/git/dotfiles-claude
-bash setup.sh
+bash scripts/install.sh
 ```
 
-Then edit `~/.claude/settings.json` with your AzDO credentials.
+`install.sh` is idempotent and self-verifying:
 
-## Auto-sync (optional)
+| Command | Effect |
+|---------|--------|
+| `bash scripts/install.sh` | Applies the projection (migrating a legacy `~/.claude` symlink on first run) |
+| `bash scripts/install.sh --dry-run` | Prints every action, changes nothing |
+| `bash scripts/install.sh --check` | Verifies links, generated settings and source-tree purity; non-zero exit on drift |
+| `bash scripts/install.sh --no-mcp` | Skips MCP server registration |
 
-Add to `~/.zshrc`:
+Then edit `~/.claude/secrets.env` with your AzDO credentials and re-run to register MCP servers.
+
+### Settings layering
+
+`~/.claude/settings.json` is **generated, never edited and never committed**:
+
+```
+home/settings.base.json  +  ~/.claude/settings.machine.json  →  ~/.claude/settings.json
+   (shared, tracked)          (machine-local, untracked)           (generated)
+```
+
+Machine-local keys (`model`, `effortLevel`, `tui`) live **only** in the overlay — seeded from
+`home/settings.machine.example.json` on first install. Shared settings (permissions, hooks,
+plugins) go in `settings.base.json`. On conflict the machine overlay wins.
+
+## Sync across machines
+
+Plain git — there is no auto-commit wrapper:
+
 ```bash
-source ~/git/dotfiles-claude/shell-sync.sh
+cd ~/git/dotfiles-claude && git pull
+bash scripts/install.sh      # only needed when the projection map changed
 ```
-
-This pulls config on claude start and pushes any changes on exit.
 
 ## New project setup
 
@@ -81,9 +121,10 @@ The orchestrator reads in this order:
 
 ## What NOT to commit
 
-See `.gitignore` — specifically:
-- `settings.json` (contains your PAT)
-- Claude runtime dirs (`cache/`, `sessions/`, `transcripts/`, etc.)
+Nothing runtime — the source/runtime split makes that structural rather than a rule to
+remember. `~/.claude/settings.json`, `~/.claude/settings.machine.json` and
+`~/.claude/secrets.env` live outside the repo entirely; see `.gitignore` for the leftovers
+still produced inside the tree.
 
 ## Quality gate & releases
 
@@ -91,9 +132,9 @@ CI runs on every PR (`.github/workflows/ci.yml`) and gates merges on four checks
 
 | Check | What it guards |
 |-------|----------------|
-| ShellCheck | `setup.sh`, `shell-sync.sh`, `scripts/*.sh` are correct, portable bash |
+| ShellCheck | `scripts/*.sh` (incl. `install.sh`) and the deprecated `setup.sh`/`shell-sync.sh` are correct, portable bash |
 | Config & agent lint (`scripts/validate-config.sh`) | example JSON parses; every agent has `name` + `description` frontmatter |
-| BATS (`tests/requirements/`) | the requirement-tagged behaviour tests pass |
+| BATS (`tests/requirements/`, `tests/harness/`) | the requirement-tagged behaviour tests and the harness tests pass |
 | gitleaks | no secret ever lands in the shared repo (example files allowlisted in `.gitleaks.toml`) |
 
 ### Releases (automatic, on merge to `main`)
@@ -132,5 +173,5 @@ intended updates, exits 0, does not fail the release).
 ```bash
 git clone --branch vX.Y.Z --depth 1 \
   git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
-cd ~/git/dotfiles-claude && bash setup.sh
+cd ~/git/dotfiles-claude && bash scripts/install.sh
 ```

@@ -4,6 +4,13 @@
 
 set -e
 
+# DEPRECATED — superseded by scripts/install.sh. This script makes ~/.claude a
+# symlink to the repo, which is precisely the source/runtime coupling the new
+# install removes. Kept only until every machine has migrated; deleted next phase.
+echo "⚠ setup.sh is DEPRECATED — run 'bash scripts/install.sh' instead." >&2
+echo "  install.sh projects home/ into a real ~/.claude and keeps runtime state out of git." >&2
+echo "" >&2
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_DIR="$HOME/.claude"
 

@@ -11,6 +11,6 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
   local missing=0
   while IFS= read -r f; do
     grep -qF "agent-conventions.md" "$f" || { echo "no conventions link: $f"; missing=1; }
-  done < <(find "${REPO_ROOT}/agents" -name '*.md')
+  done < <(find "${REPO_ROOT}/home/agents" -name '*.md')
   [ "$missing" -eq 0 ]
 }

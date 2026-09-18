@@ -12,7 +12,9 @@ cd "$ROOT" || exit 1
 fail=0
 
 echo "== JSON =="
-for f in ./*.example.json; do
+# Examples live at the repo root (legacy) and under home/ (projected config).
+for f in ./*.example.json home/*.example.json home/settings.base.json; do
+  [ -e "$f" ] || continue
   if jq empty "$f" >/dev/null 2>&1; then
     echo "ok:   $f"
   else
@@ -104,7 +106,7 @@ while IFS= read -r -d '' f; do
   else
     fail=1
   fi
-done < <(find agents -name '*.md' -print0)
+done < <(find home/agents -name '*.md' -print0)
 
 # These agents are installed into EVERY project, so a bare "#1282" in an agent
 # file is not merely unhelpful elsewhere — it silently resolves to a DIFFERENT
@@ -123,9 +125,9 @@ while IFS= read -r -d '' f; do
     done <<<"$hits"
     refs=1
   fi
-done < <(find agents templates -name '*.md' -print0)
+done < <(find home/agents templates -name '*.md' -print0)
 if [ "$refs" -eq 0 ]; then
-  echo "ok:   no bare issue refs in agents/ or templates/"
+  echo "ok:   no bare issue refs in home/agents/ or templates/"
 else
   echo "      ^ portable agent files must not cite another project's issue numbers."
   fail=1
@@ -146,9 +148,9 @@ while IFS= read -r -d '' f; do
     while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
     stack=1
   fi
-done < <(find agents templates -name '*.md' -print0)
+done < <(find home/agents templates -name '*.md' -print0)
 if [ "$stack" -eq 0 ]; then
-  echo "ok:   no single-stack assumptions in agents/ or templates/"
+  echo "ok:   no single-stack assumptions in home/agents/ or templates/"
 else
   echo "      ^ these files ship to every project; describe the concept, not one stack."
   fail=1
@@ -158,14 +160,16 @@ fi
 # been hand-reconciled twice already. Make the drift a CI failure so the
 # reconciliation stops depending on someone noticing.
 echo "== README agent tree =="
-readme_agents="$(sed -n '/^├── agents\//,/^└── templates/p' README.md \
+# The range is bounded to the agents subtree inside home/ (agents/ … hooks/) so
+# the .md files listed elsewhere in the tree (docs/, templates/) can't leak in.
+readme_agents="$(sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' README.md \
   | grep -oE '[a-z-]+\.md' | sort -u)"
-disk_agents="$(find agents -name '*.md' -exec basename {} \; | sort -u)"
+disk_agents="$(find home/agents -name '*.md' -exec basename {} \; | sort -u)"
 if [ "$readme_agents" = "$disk_agents" ]; then
   echo "ok:   README lists all $(wc -l <<<"$disk_agents" | tr -d ' ') agents"
 else
   while IFS= read -r a; do
-    [ -n "$a" ] && echo "FAIL: agents/**/$a exists on disk but is missing from the README tree"
+    [ -n "$a" ] && echo "FAIL: home/agents/**/$a exists on disk but is missing from the README tree"
   done < <(comm -23 <(echo "$disk_agents") <(echo "$readme_agents"))
   while IFS= read -r a; do
     [ -n "$a" ] && echo "FAIL: README tree lists $a, which does not exist on disk"

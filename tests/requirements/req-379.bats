@@ -3,13 +3,13 @@
 # @verifies REQ-379
 # REQ-379 — "Untrusted content is isolated from agent instructions"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: docs/agent-conventions.md, agents/orchestration/{refinement,orchestrator,retrospective}.md
+# Under test: docs/agent-conventions.md, home/agents/orchestration/{refinement,orchestrator,retrospective}.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
-REFINEMENT="${REPO_ROOT}/agents/orchestration/refinement.md"
-ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
-RETROSPECTIVE="${REPO_ROOT}/agents/orchestration/retrospective.md"
+REFINEMENT="${REPO_ROOT}/home/agents/orchestration/refinement.md"
+ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+RETROSPECTIVE="${REPO_ROOT}/home/agents/orchestration/retrospective.md"
 
 @test "REQ-379: agent-conventions.md documents untrusted-content standard" {
   content=$(cat "$CONVENTIONS")

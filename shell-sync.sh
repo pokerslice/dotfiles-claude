@@ -1,6 +1,11 @@
 # shellcheck shell=bash
 # Claude Code dotfiles auto-sync
-# Add this to your ~/.zshrc or ~/.bashrc
+#
+# DEPRECATED — do NOT source this. Auto-committing the whole ~/.claude tree is how
+# runtime state (sessions, telemetry, caches) leaked toward the shared repo. Sync is
+# now plain 'git pull' plus 'bash scripts/install.sh' when the projection map changes.
+# Remove the 'source .../shell-sync.sh' line from your shell rc. Deleted next phase.
+echo "⚠ shell-sync.sh is DEPRECATED — remove it from your shell rc; use 'git pull' + 'bash scripts/install.sh'." >&2
 
 # Wraps the `claude` command to auto-pull on start and auto-push on exit
 claude() {

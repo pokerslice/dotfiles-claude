@@ -2,7 +2,7 @@
 # @verifies REQ-306
 # REQ-306 — "The orchestrator SHALL define a structured item->agent handoff and completion report."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCH="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+ORCH="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 
 @test "REQ-306: orchestrator.md exists" {
   [ -f "$ORCH" ]

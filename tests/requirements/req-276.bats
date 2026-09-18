@@ -3,26 +3,26 @@
 # REQ-276 — "Retrospective identifies repetitions and avoidable errors from evidence."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
-@test "REQ-276: agents/orchestration/retrospective.md exists" {
-  [ -f "${REPO_ROOT}/agents/orchestration/retrospective.md" ]
+@test "REQ-276: home/agents/orchestration/retrospective.md exists" {
+  [ -f "${REPO_ROOT}/home/agents/orchestration/retrospective.md" ]
 }
 
 @test "REQ-276: retrospective references session transcript as evidence source" {
-  grep -qi "session transcript" "${REPO_ROOT}/agents/orchestration/retrospective.md"
+  grep -qi "session transcript" "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
 }
 
 @test "REQ-276: retrospective references git/PR diff as evidence source" {
-  grep -qi "git.*diff\|PR.*diff\|commits.*pull requests" "${REPO_ROOT}/agents/orchestration/retrospective.md"
+  grep -qi "git.*diff\|PR.*diff\|commits.*pull requests" "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
 }
 
 @test "REQ-276: retrospective references work items and PROGRESS as evidence source" {
-  grep -qi "work.items.*PROGRESS\|PROGRESS.md" "${REPO_ROOT}/agents/orchestration/retrospective.md"
+  grep -qi "work.items.*PROGRESS\|PROGRESS.md" "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
 }
 
 @test "REQ-276: retrospective documents detecting repetitions" {
-  grep -qi "repetition" "${REPO_ROOT}/agents/orchestration/retrospective.md"
+  grep -qi "repetition" "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
 }
 
 @test "REQ-276: retrospective documents detecting avoidable errors" {
-  grep -qi "avoidable.error" "${REPO_ROOT}/agents/orchestration/retrospective.md"
+  grep -qi "avoidable.error" "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
 }

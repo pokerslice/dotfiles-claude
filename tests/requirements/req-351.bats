@@ -3,10 +3,10 @@
 # @verifies REQ-351
 # REQ-351 — "Refinement refines human-authored items bidirectionally"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: agents/orchestration/refinement.md
+# Under test: home/agents/orchestration/refinement.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-REFINEMENT="${REPO_ROOT}/agents/orchestration/refinement.md"
+REFINEMENT="${REPO_ROOT}/home/agents/orchestration/refinement.md"
 
 @test "REQ-351: refinement.md documents refining existing human-authored Epic into children" {
   content=$(cat "$REFINEMENT")

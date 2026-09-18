@@ -2,7 +2,7 @@
 # @verifies REQ-307
 # REQ-307 — "The orchestrator SHALL route only to agents that exist."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCH="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+ORCH="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 
 @test "REQ-307: a Dispatch Table section exists" {
   grep -qE '^## Dispatch Table' "$ORCH"
@@ -21,7 +21,7 @@ ORCH="${REPO_ROOT}/agents/orchestration/orchestrator.md"
   [ -n "$agents" ]
   while IFS= read -r a; do
     [ -z "$a" ] && continue
-    found="$(find "${REPO_ROOT}/agents" -name "${a}.md")"
+    found="$(find "${REPO_ROOT}/home/agents" -name "${a}.md")"
     [ -n "$found" ] || { echo "routed agent has no file: ${a}"; return 1; }
   done <<< "$agents"
 }

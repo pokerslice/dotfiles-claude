@@ -1,0 +1,6 @@
+{
+  "_comment": "Machine-local settings overlay. scripts/install.sh copies this file to ~/.claude/settings.machine.json on first run (the _comment key is stripped when seeding) and then deep-merges it over home/settings.base.json to produce ~/.claude/settings.json. The generated settings.json and your ~/.claude/settings.machine.json are machine-local and must NEVER be committed — only this example is tracked. Keys that differ per machine (model, effortLevel, tui) live ONLY here, never in settings.base.json.",
+  "model": "claude-fable-5[1m]",
+  "effortLevel": "high",
+  "tui": "fullscreen"
+}
