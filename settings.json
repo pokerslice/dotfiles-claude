@@ -1,1 +1,65 @@
-home/settings.base.json
+{
+  "permissions": {
+    "allow": [
+      "Bash(*)",
+      "Read(*)",
+      "Write(*)",
+      "Edit(*)",
+      "MultiEdit(*)"
+    ],
+    "deny": [
+      "Bash(sudo:*)",
+      "Read(//**/.claude/secrets.env)",
+      "Write(//**/.claude/secrets.env)",
+      "Edit(//**/.claude/secrets.env)",
+      "Read(secrets.env)",
+      "Write(secrets.env)",
+      "Edit(secrets.env)",
+      "Read(//**/.ssh/**)",
+      "Write(//**/.ssh/**)",
+      "Edit(//**/.ssh/**)",
+      "Read(//**/.aws/**)",
+      "Write(//**/.aws/**)",
+      "Edit(//**/.aws/**)",
+      "Read(//**/.claude.json)",
+      "Write(//**/.claude.json)",
+      "Edit(//**/.claude.json)"
+    ],
+    "ask": [
+      "Bash(gh pr merge:*)",
+      "Bash(az boards work-item delete:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push --force-with-lease:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Task|Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_CONFIG_DIR/hooks/block-orchestrator-subagent.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "enabledPlugins": {
+    "frontend-design@claude-plugins-official": true,
+    "andrej-karpathy-skills@karpathy-skills": true
+  },
+  "extraKnownMarketplaces": {
+    "karpathy-skills": {
+      "source": {
+        "source": "github",
+        "repo": "forrestchang/andrej-karpathy-skills"
+      }
+    }
+  },
+  "skipDangerousModePermissionPrompt": true,
+  "skipWorkflowUsageWarning": true,
+  "thinking": {
+    "enabled": true
+  }
+}

@@ -16,6 +16,10 @@ setup() {
   export HOME="$FAKE_HOME"
   SCRATCH_REPO="$(mktemp -d)"; SCRATCH_REPO="$(cd -P "$SCRATCH_REPO" && pwd)"
   git clone -q --no-hardlinks "$REPO_ROOT" "$SCRATCH_REPO"
+  # git clone copies COMMITTED state, so without this the suite would exercise
+  # HEAD's installer rather than the one being edited — a working-tree fix would
+  # still read as red, and a working-tree regression as green.
+  cp "$REPO_ROOT/scripts/install.sh" "$SCRATCH_REPO/scripts/install.sh"
 }
 
 teardown() {

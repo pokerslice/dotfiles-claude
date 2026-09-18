@@ -87,9 +87,35 @@ home/settings.base.json  +  ~/.claude/settings.machine.json  →  ~/.claude/sett
    (shared, tracked)          (machine-local, untracked)           (generated)
 ```
 
-Machine-local keys (`model`, `effortLevel`, `tui`) live **only** in the overlay — seeded from
-`home/settings.machine.example.json` on first install. Shared settings (permissions, hooks,
-plugins) go in `settings.base.json`. On conflict the machine overlay wins.
+The overlay is untracked and unreviewed, so it is confined to an **allowlist**: only
+`model`, `effortLevel`, `tui` and `statusLine` are honoured, seeded from
+`home/settings.machine.example.json` on first install. Any other key is dropped with a
+warning naming it — the overlay can never weaken `permissions.deny`/`ask` or replace the
+hooks block. Shared policy (permissions, hooks, plugins) lives in `settings.base.json` where
+it is reviewed, and `validate-config.sh` gates its security content in CI. The overlay is
+settings only: **no secrets** — those belong in `~/.claude/secrets.env` (mode 0600).
+
+`install.sh --check` re-renders the merge and compares it against the installed file, so a
+hand-edit of `~/.claude/settings.json` is caught even if it keeps the `_generated` marker.
+
+The repo-root `settings.json` is a transitional **real-file copy** of `settings.base.json`,
+not a symlink: until `install.sh` has run, `~/.claude` is still the whole-repo symlink, and a
+settings write through it would otherwise land in the tracked base. CI asserts the two stay
+byte-identical — resync with `cp home/settings.base.json settings.json`.
+
+### MCP credentials
+
+`install.sh` registers the Azure DevOps MCP server with the PAT **by reference**
+(`"AZURE_DEVOPS_PAT": "${AZURE_DEVOPS_PAT}"`), never by value, so the token appears neither in
+the process table nor in `~/.claude.json`; `~/.claude/secrets.env` stays the only copy. The
+variable must therefore be present in the environment Claude Code launches in:
+
+```bash
+# in your shell rc
+set -a; . ~/.claude/secrets.env; set +a
+```
+
+The server package is version-pinned rather than floating on `latest`.
 
 ## Sync across machines
 

@@ -4,6 +4,8 @@
 #   2. every agent definition has YAML frontmatter with at least name + description
 #   3. any model:/effort: value an agent declares is one the loader accepts
 #   4. the README agent tree lists exactly the agents that exist on disk
+#   5. the shipped permission source (home/settings.base.json) still carries its
+#      security content, and the transitional root settings.json copy matches it
 # Exits non-zero (and lists each problem) if anything fails. Used by CI.
 set -uo pipefail
 
@@ -22,6 +24,91 @@ for f in ./*.example.json home/*.example.json home/settings.base.json; do
     fail=1
   fi
 done
+
+# home/settings.base.json is the file every machine installs its permissions
+# from, so its security content is a gate, not a convention. The root
+# settings.json is a transitional REAL-FILE copy (never a symlink: ~/.claude is
+# still the whole-repo symlink until install.sh has run, and Claude Code writes
+# settings.json through it — a symlink would let a routine settings write land
+# in the tracked base and be committed by the next `git add -A`).
+echo "== Shipped settings (home/settings.base.json) =="
+base="home/settings.base.json"
+if [ ! -f "$base" ]; then
+  echo "FAIL: $base not found"
+  fail=1
+else
+  # Machine-local keys must never appear in the shared base — they belong in
+  # the untracked ~/.claude/settings.machine.json overlay.
+  for key in model effortLevel tui; do
+    if jq -e "has(\"$key\")" "$base" >/dev/null 2>&1; then
+      echo "FAIL: $base contains machine-local key '$key' (belongs in settings.machine.json)"
+      fail=1
+    fi
+  done
+
+  if [ "$(jq '.permissions.deny | length' "$base" 2>/dev/null || echo 0)" -gt 0 ]; then
+    echo "ok:   $base permissions.deny is non-empty"
+  else
+    echo "FAIL: $base permissions.deny is empty — the shipped config would deny nothing"
+    fail=1
+  fi
+
+  # Each of these guards a specific class: privilege escalation, and read/write
+  # of credential stores. Losing one silently is the failure mode worth gating.
+  while IFS= read -r want; do
+    if jq -e --arg w "$want" '.permissions.deny | index($w)' "$base" >/dev/null 2>&1; then
+      echo "ok:   $base denies $want"
+    else
+      echo "FAIL: $base is missing required deny entry: $want"
+      fail=1
+    fi
+  done <<'DENY'
+Bash(sudo:*)
+Read(//**/.claude/secrets.env)
+Write(//**/.claude/secrets.env)
+Edit(//**/.claude/secrets.env)
+Read(//**/.ssh/**)
+Read(//**/.aws/**)
+Read(//**/.claude.json)
+DENY
+
+  while IFS= read -r want; do
+    if jq -e --arg w "$want" '.permissions.ask | index($w)' "$base" >/dev/null 2>&1; then
+      echo "ok:   $base asks before $want"
+    else
+      echo "FAIL: $base is missing required ask entry: $want"
+      fail=1
+    fi
+  done <<'ASK'
+Bash(gh pr merge:*)
+Bash(az boards work-item delete:*)
+Bash(git push --force:*)
+Bash(git push --force-with-lease:*)
+ASK
+
+  if jq -e '.hooks.PreToolUse | type == "array" and length > 0' "$base" >/dev/null 2>&1; then
+    echo "ok:   $base defines a hooks.PreToolUse block"
+  else
+    echo "FAIL: $base has no hooks.PreToolUse block — the shipped hooks would not run"
+    fail=1
+  fi
+fi
+
+echo "== Transitional root settings.json mirrors the base =="
+if [ -L "settings.json" ]; then
+  echo "FAIL: settings.json is a symlink — it must be a real file, or a settings write"
+  echo "      through the still-symlinked ~/.claude lands in the tracked base"
+  fail=1
+elif [ ! -f "settings.json" ]; then
+  echo "FAIL: settings.json not found"
+  fail=1
+elif cmp -s "settings.json" "$base"; then
+  echo "ok:   settings.json is byte-identical to $base"
+else
+  echo "FAIL: settings.json and $base have drifted apart"
+  echo "      resync with: cp $base settings.json"
+  fail=1
+fi
 
 echo "== Process profiles =="
 # Validate default profile

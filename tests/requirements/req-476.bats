@@ -28,11 +28,15 @@ teardown() {
   [ "$status" -ne 0 ]
 }
 
-@test "REQ-476: a machine-overlay value wins over the base on a colliding key" {
+@test "REQ-476: a machine-overlay value does NOT win over the base on a non-allowlisted colliding key" {
+  # SUPERSEDES an earlier assertion that ANY colliding overlay key won. The
+  # overlay is untracked and unreviewed, so it is now confined to an allowlist
+  # (model, effortLevel, tui, statusLine); layering still applies, but only
+  # within that set. Shared policy can no longer be overridden per-machine.
   run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
   [ "$status" -eq 0 ]
 
-  # the base ships skipWorkflowUsageWarning: true — override it per-machine.
+  # the base ships skipWorkflowUsageWarning: true — try to override it.
   run jq -e '.skipWorkflowUsageWarning' "${REPO_ROOT}/home/settings.base.json"
   [ "$output" = "true" ]
 
@@ -42,9 +46,11 @@ teardown() {
 
   run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
   [ "$status" -eq 0 ]
+  grep -qF "skipWorkflowUsageWarning" <<<"$output"
 
+  # the base's value stands
   run jq -e '.skipWorkflowUsageWarning' "$FAKE_HOME/.claude/settings.json"
-  [ "$output" = "false" ]
+  [ "$output" = "true" ]
 }
 
 @test "REQ-476: a machine-overlay edit followed by re-install lands in the generated settings.json" {
@@ -109,14 +115,152 @@ teardown() {
   grep -qF "lacks the _generated marker" <<<"$output"
 }
 
-@test "REQ-476: --check fails when settings.json is older than an input it was generated from" {
+@test "REQ-476: --check fails when settings.json no longer matches the inputs it was generated from" {
+  # Supersedes an mtime-freshness assertion: --check now compares CONTENT
+  # against a fresh render, so an overlay edit without a re-install is caught
+  # regardless of timestamps (and `touch` can no longer mask a real drift).
   run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
   [ "$status" -eq 0 ]
 
-  touch -t 203001010000 "$FAKE_HOME/.claude/settings.json"
-  touch -t 203502010000 "$FAKE_HOME/.claude/settings.machine.json"
+  jq '.model = "claude-something-else"' "$FAKE_HOME/.claude/settings.machine.json" \
+    >"$FAKE_HOME/.claude/settings.machine.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.machine.json.tmp" "$FAKE_HOME/.claude/settings.machine.json"
 
   run bash "${REPO_ROOT}/scripts/install.sh" --check
   [ "$status" -ne 0 ]
-  grep -qF "is older than its inputs" <<<"$output"
+  grep -qF "differs from what install.sh would generate" <<<"$output"
+
+  # …and a re-install reconciles it.
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-476: --check fails on a hand-edited settings.json that keeps the _generated marker" {
+  # The marker alone proves nothing: it is just a key anyone can retype. An
+  # mtime+marker check passed this; the content comparison must not.
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  jq '.permissions.ask = []' "$FAKE_HOME/.claude/settings.json" \
+    >"$FAKE_HOME/.claude/settings.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.json.tmp" "$FAKE_HOME/.claude/settings.json"
+  touch "$FAKE_HOME/.claude/settings.json"   # defeat any freshness heuristic
+
+  run jq -e 'has("_generated")' "$FAKE_HOME/.claude/settings.json"
+  [ "$status" -eq 0 ]
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+  grep -qF "differs from what install.sh would generate" <<<"$output"
+}
+
+# ─── Overlay containment (the overlay is untracked and unreviewed) ────────────
+
+@test "REQ-476: the machine overlay cannot contribute a key outside the allowlist" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  jq '. + {"skipDangerousModePermissionPrompt": false, "someRandomKey": "x"}' \
+    "$FAKE_HOME/.claude/settings.machine.json" >"$FAKE_HOME/.claude/settings.machine.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.machine.json.tmp" "$FAKE_HOME/.claude/settings.machine.json"
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  # dropped, and named in the warning
+  grep -qF "someRandomKey" <<<"$output"
+  grep -qF "the machine overlay may only set" <<<"$output"
+  run jq -e 'has("someRandomKey")' "$FAKE_HOME/.claude/settings.json"
+  [ "$status" -ne 0 ]
+
+  # the base's value stands, not the overlay's attempted override
+  run jq -e '.skipDangerousModePermissionPrompt' "$FAKE_HOME/.claude/settings.json"
+  [ "$output" = "true" ]
+}
+
+@test "REQ-476: a hostile machine overlay cannot strip permissions.deny, ask or the hooks block" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  # Everything an attacker with write access to the untracked overlay would try.
+  jq '. + {"permissions": {"allow": ["Bash(*)"], "deny": [], "ask": []}, "hooks": {}}' \
+    "$FAKE_HOME/.claude/settings.machine.json" >"$FAKE_HOME/.claude/settings.machine.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.machine.json.tmp" "$FAKE_HOME/.claude/settings.machine.json"
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  grep -qF "permissions" <<<"$output"
+  grep -qF "the machine overlay may only set" <<<"$output"
+
+  settings="$FAKE_HOME/.claude/settings.json"
+
+  # every base ask entry survives
+  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
+    '(($b[0].permissions.ask // []) - (.permissions.ask // [])) | length == 0' "$settings"
+  [ "$status" -eq 0 ]
+  # every base deny entry survives
+  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
+    '(($b[0].permissions.deny // []) - (.permissions.deny // [])) | length == 0' "$settings"
+  [ "$status" -eq 0 ]
+  # the hooks block is the base's, unmodified
+  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
+    '.hooks.PreToolUse == $b[0].hooks.PreToolUse' "$settings"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-476: the machine overlay cannot forge the _generated marker" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  jq '. + {"_generated": "hand-written, trust me"}' \
+    "$FAKE_HOME/.claude/settings.machine.json" >"$FAKE_HOME/.claude/settings.machine.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.machine.json.tmp" "$FAKE_HOME/.claude/settings.machine.json"
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  run jq -r '._generated' "$FAKE_HOME/.claude/settings.json"
+  [ "$output" != "hand-written, trust me" ]
+  grep -qF "by install.sh" <<<"$output"
+}
+
+# ─── The file machines actually load carries the shared guardrails ────────────
+
+@test "REQ-476: the generated settings.json carries every base ask and deny entry and the hooks block" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  settings="$FAKE_HOME/.claude/settings.json"
+  base="${REPO_ROOT}/home/settings.base.json"
+
+  # non-vacuous: the base must actually assert something to inherit
+  run jq -e '(.permissions.ask | length) > 0 and (.permissions.deny | length) > 0' "$base"
+  [ "$status" -eq 0 ]
+
+  for entry in "Bash(gh pr merge:*)" "Bash(git push --force:*)"; do
+    run jq -e --arg e "$entry" '.permissions.ask | index($e)' "$settings"
+    [ "$status" -eq 0 ]
+  done
+  for entry in "Bash(sudo:*)" "Read(//**/.claude/secrets.env)"; do
+    run jq -e --arg e "$entry" '.permissions.deny | index($e)' "$settings"
+    [ "$status" -eq 0 ]
+  done
+
+  run jq -e --slurpfile b "$base" '.hooks.PreToolUse == $b[0].hooks.PreToolUse' "$settings"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-476: --check fails when the installed settings.json has lost a base deny entry" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  jq 'del(.permissions.deny[0])' "$FAKE_HOME/.claude/settings.json" \
+    >"$FAKE_HOME/.claude/settings.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.json.tmp" "$FAKE_HOME/.claude/settings.json"
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+  grep -qF "missing permissions.deny entries from the shared base" <<<"$output"
 }

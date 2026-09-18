@@ -7,7 +7,24 @@
       "Edit(*)",
       "MultiEdit(*)"
     ],
-    "deny": [],
+    "deny": [
+      "Bash(sudo:*)",
+      "Read(//**/.claude/secrets.env)",
+      "Write(//**/.claude/secrets.env)",
+      "Edit(//**/.claude/secrets.env)",
+      "Read(secrets.env)",
+      "Write(secrets.env)",
+      "Edit(secrets.env)",
+      "Read(//**/.ssh/**)",
+      "Write(//**/.ssh/**)",
+      "Edit(//**/.ssh/**)",
+      "Read(//**/.aws/**)",
+      "Write(//**/.aws/**)",
+      "Edit(//**/.aws/**)",
+      "Read(//**/.claude.json)",
+      "Write(//**/.claude.json)",
+      "Edit(//**/.claude.json)"
+    ],
     "ask": [
       "Bash(gh pr merge:*)",
       "Bash(az boards work-item delete:*)",

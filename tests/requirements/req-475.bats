@@ -141,3 +141,44 @@ seed_pre_phase1_fixtures() {
   [ "$status" -eq 0 ]
   grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
 }
+
+@test "REQ-475: migration moves runtime entries whose names contain tabs, spaces and quotes" {
+  # git quotes/escapes such paths in its default (non -z) porcelain output, so a
+  # newline/tab/quote/non-ASCII name parsed from that output no longer matches
+  # the file on disk: the entry was silently skipped and the runtime file stayed
+  # in the repo while install.sh reported success. NUL-delimited output fixes it.
+  mkdir -p "$SCRATCH_REPO/telemetry"
+  printf 'tabbed\n'   >"$SCRATCH_REPO/telemetry/$(printf 'tab\tname').log"
+  printf 'spaced\n'   >"$SCRATCH_REPO/telemetry/two words.log"
+  printf 'quoted\n'   >"$SCRATCH_REPO/telemetry/quote\"name.log"
+  printf 'accented\n' >"$SCRATCH_REPO/telemetry/café.log"
+  ln -s "$SCRATCH_REPO" "$FAKE_HOME/.claude"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  # every awkward name arrived intact…
+  [ "$(cat "$FAKE_HOME/.claude/telemetry/$(printf 'tab\tname').log")" = "tabbed" ]
+  [ "$(cat "$FAKE_HOME/.claude/telemetry/two words.log")" = "spaced" ]
+  [ "$(cat "$FAKE_HOME/.claude/telemetry/quote\"name.log")" = "quoted" ]
+  [ "$(cat "$FAKE_HOME/.claude/telemetry/café.log")" = "accented" ]
+
+  # …and nothing was left behind in the source tree.
+  [ ! -e "$SCRATCH_REPO/telemetry" ]
+  run git -C "$SCRATCH_REPO" status --porcelain=v1 -z --ignored=matching --untracked-files=normal
+  [ "$status" -eq 0 ]
+  ! grep -qa '!!' <<<"$output"
+}
+
+@test "REQ-475: migration survives core.quotePath escaping of non-ASCII names" {
+  # core.quotePath=true is the default and escapes non-ASCII in non -z output.
+  git -C "$SCRATCH_REPO" config core.quotePath true
+  mkdir -p "$SCRATCH_REPO/telemetry"
+  printf 'accented\n' >"$SCRATCH_REPO/telemetry/café.log"
+  ln -s "$SCRATCH_REPO" "$FAKE_HOME/.claude"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FAKE_HOME/.claude/telemetry/café.log")" = "accented" ]
+  [ ! -e "$SCRATCH_REPO/telemetry" ]
+}
