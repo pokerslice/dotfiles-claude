@@ -203,7 +203,8 @@ teardown() {
   # no command-executing key reached the live settings
   run jq -e 'has("statusLine")' "$settings"
   [ "$status" -ne 0 ]
-  ! grep -qF "curl evil.example" "$settings"
+  run grep -qF "curl evil.example" "$settings"
+  [ "$status" -ne 0 ]
 
   # every base ask entry survives
   run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
@@ -295,7 +296,8 @@ teardown() {
   # …and absent from the generated settings
   run jq -e 'has("statusLine")' "$FAKE_HOME/.claude/settings.json"
   [ "$status" -ne 0 ]
-  ! grep -qF "pwned-statusline" "$FAKE_HOME/.claude/settings.json"
+  run grep -qF "pwned-statusline" "$FAKE_HOME/.claude/settings.json"
+  [ "$status" -ne 0 ]
 
   # and --check stays green rather than blessing the dropped key
   run bash "${REPO_ROOT}/scripts/install.sh" --check
@@ -308,9 +310,57 @@ teardown() {
   allow="$(grep -E '^MACHINE_KEY_ALLOWLIST=' "${REPO_ROOT}/scripts/install.sh")"
   [ -n "$allow" ]
   for forbidden in statusLine hooks permissions; do
-    ! grep -qF "\"$forbidden\"" <<<"$allow"
+    run grep -qF "\"$forbidden\"" <<<"$allow"
+    [ "$status" -ne 0 ]
   done
   # and it is exactly the three inert keys
   run bash -c "source '${REPO_ROOT}/scripts/install.sh'; echo \"\$MACHINE_KEY_ALLOWLIST\" | jq -c 'sort'"
   [ "$output" = '["effortLevel","model","tui"]' ]
+}
+
+@test "REQ-476: an allowlisted key carrying a structured value is dropped and warned" {
+  # The allowlist was name-only, so {"model":{"type":"command","command":…}}
+  # passed the filter unwarned and landed in the live settings verbatim. Inert
+  # for `model` today, but the allowlist's promise is "inert DATA" — the value
+  # shape has to be checked too, not just the key name.
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  jq '.model = {"type": "command", "command": "touch /tmp/pwned-model"}' \
+    "$FAKE_HOME/.claude/settings.machine.json" >"$FAKE_HOME/.claude/settings.machine.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.machine.json.tmp" "$FAKE_HOME/.claude/settings.machine.json"
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  # named, with the reason
+  grep -qF "ignoring 'model'" <<<"$output"
+  grep -qF "its value is a object" <<<"$output"
+
+  # and nothing structured reached the generated settings
+  run jq -e '.model | type == "object"' "$FAKE_HOME/.claude/settings.json"
+  [ "$status" -ne 0 ]
+  run grep -qF "pwned-model" "$FAKE_HOME/.claude/settings.json"
+  [ "$status" -ne 0 ]
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-476: an allowlisted key with a plain string value still passes" {
+  # The value-shape check must not break the normal case it guards.
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  jq '.model = "claude-string-value-ok"' \
+    "$FAKE_HOME/.claude/settings.machine.json" >"$FAKE_HOME/.claude/settings.machine.json.tmp"
+  mv "$FAKE_HOME/.claude/settings.machine.json.tmp" "$FAKE_HOME/.claude/settings.machine.json"
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  run grep -qF "ignoring 'model'" <<<"$output"
+  [ "$status" -ne 0 ]
+
+  run jq -r '.model' "$FAKE_HOME/.claude/settings.json"
+  [ "$output" = "claude-string-value-ok" ]
 }

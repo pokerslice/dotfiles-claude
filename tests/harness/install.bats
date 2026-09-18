@@ -163,7 +163,8 @@ EOF2
   run jq -r '.mcpServers."azure-devops".env.AZURE_DEVOPS_PAT' "$FAKE_HOME/.claude.json"
   [ "$output" = '${AZURE_DEVOPS_PAT}' ]
   # the secret appears nowhere in the written config
-  ! grep -qF "$secret" "$FAKE_HOME/.claude.json"
+  run grep -qF "$secret" "$FAKE_HOME/.claude.json"
+  [ "$status" -ne 0 ]
   # and the package is version-pinned rather than floating on latest
   run jq -r '.mcpServers."azure-devops".args | join(" ")' "$FAKE_HOME/.claude.json"
   grep -qE '@[0-9]+\.[0-9]+\.[0-9]+' <<<"$output"
@@ -274,8 +275,19 @@ EOF2
   # `set -a; . ~/.claude/secrets.env; set +a` in a shell rc re-creates the very
   # execution sink the parser removed, at every shell start, and exports every
   # secret to every child process. scripts/secret-env.sh replaced it.
-  ! grep -rnE '(set -a;?[[:space:]]*)?\.[[:space:]]+[^[:space:]]*secrets\.env' \
-      "${REPO_ROOT}/README.md" "${REPO_ROOT}/scripts/install.sh"
+  #
+  # Uses `run` + status rather than a bare `! grep`: bash exempts !-inverted
+  # commands from set -e, so the bare form could never fail the test — appending
+  # the sourcing line to README.md left it green.
+  #
+  # The docs deliberately QUOTE the bad recipe in order to forbid it, so a bare
+  # pattern match would flag our own prohibitions. Drop lines that negate it and
+  # assert on what remains: any surviving hit is guidance to actually do it.
+  run bash -c "grep -rnE '(set -a;?[[:space:]]*)?\.[[:space:]]+[^[:space:]]*secrets\.env' \
+                 '${REPO_ROOT}/README.md' '${REPO_ROOT}/scripts/install.sh' '${REPO_ROOT}/docs' \
+               | grep -vEi 'do([[:space:]]|\*)*not|don.t|never|without|instead of'"
+  [ "$status" -ne 0 ]
+
   grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
   grep -qF 'secret-env.sh' "${REPO_ROOT}/scripts/install.sh"
 }

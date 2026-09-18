@@ -75,7 +75,9 @@ seed_pre_phase1_fixtures() {
 
   run git -C "$SCRATCH_REPO" status --porcelain=v1 --ignored=matching --untracked-files=normal
   [ "$status" -eq 0 ]
-  ! grep -qE '^!! ' <<<"$output"
+  entries="$output"
+  run grep -qE '^!! ' <<<"$entries"
+  [ "$status" -ne 0 ]
 }
 
 @test "REQ-475: de-symlink migration warns on a plain-untracked entry and does not move it" {
@@ -167,7 +169,9 @@ seed_pre_phase1_fixtures() {
   [ ! -e "$SCRATCH_REPO/telemetry" ]
   run git -C "$SCRATCH_REPO" status --porcelain=v1 -z --ignored=matching --untracked-files=normal
   [ "$status" -eq 0 ]
-  ! grep -qa '!!' <<<"$output"
+  entries="$output"
+  run grep -qa '!!' <<<"$entries"
+  [ "$status" -ne 0 ]
 }
 
 @test "REQ-475: migration survives core.quotePath escaping of non-ASCII names" {

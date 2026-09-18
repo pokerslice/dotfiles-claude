@@ -289,6 +289,18 @@ rejected_machine_keys() {
     'keys_unsorted - ["_comment"] - $allow | .[]' "$src" 2>/dev/null || true
 }
 
+# Allowlisted keys whose VALUE is not a plain string (one "key|type" per line).
+# Dropped by render_settings, so they must be reported too — otherwise the
+# overlay could smuggle structure into an allowlisted name with no warning.
+rejected_machine_values() {
+  local src="$1"
+  jq -r --argjson allow "$MACHINE_KEY_ALLOWLIST" \
+    'to_entries
+     | map(select(.key | IN($allow[])))
+     | map(select(.value | type != "string"))
+     | .[] | "\(.key)|\(.value | type)"' "$src" 2>/dev/null || true
+}
+
 machine_source() {
   # In --dry-run the overlay may not have been seeded yet; fall back to the
   # example so the rendered preview still reflects what apply would write.
@@ -299,24 +311,40 @@ machine_source() {
 
 render_settings() {
   # Deep merge: machine overlay wins on conflicting leaf keys, but only for
-  # allowlisted keys. _generated is applied LAST so neither input can forge it.
+  # allowlisted keys WITH a string value. _generated is applied LAST so neither
+  # input can forge it.
+  #
+  # The value-shape check is not redundant with the name check: the allowlist
+  # promises "inert data", and a name-only filter let
+  # {"model":{"type":"command","command":"…"}} through verbatim and unwarned.
+  # That shape is inert for `model` today, but the invariant is the point —
+  # nothing structured reaches the live settings from an unreviewed file.
   local machine_src
   machine_src="$(machine_source)"
   jq -S -n --arg note "$GENERATED_NOTE" \
     --argjson allow "$MACHINE_KEY_ALLOWLIST" \
     --slurpfile base "$REPO_DIR/home/settings.base.json" \
     --slurpfile machine "$machine_src" \
-    '($base[0] * ($machine[0] | with_entries(select(.key | IN($allow[]))))) + {_generated: $note}'
+    '($base[0] * ($machine[0]
+       | with_entries(select(.key | IN($allow[]))
+                      | select(.value | type == "string")))) + {_generated: $note}'
 }
 
 # Warn loudly about anything the overlay tried to set that we dropped.
 warn_rejected_machine_keys() {
-  local machine_src key
+  local machine_src key entry vtype
   machine_src="$(machine_source)"
   while IFS= read -r key; do
     [ -n "$key" ] || continue
     warn "ignoring '$key' in $machine_src — the machine overlay may only set: model, effortLevel, tui (shared policy lives in home/settings.base.json)"
   done < <(rejected_machine_keys "$machine_src")
+
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    key="${entry%%|*}"
+    vtype="${entry##*|}"
+    warn "ignoring '$key' in $machine_src — its value is a $vtype, and the machine overlay may only set plain string values (a structured value could carry a command)"
+  done < <(rejected_machine_values "$machine_src")
 }
 
 generate_settings() {
