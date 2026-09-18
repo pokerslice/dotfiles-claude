@@ -701,12 +701,24 @@ check_link() {
 }
 
 # stat(1) is not portable between BSD (macOS) and GNU (CI) — normalise here.
+# `stat -f` means "custom FORMAT" on BSD but "filesystem status" on GNU, where
+# it takes no FORMAT argument at all: GNU stat then treats the format string
+# as an extra FILE operand, fails to stat it, but still prints filesystem
+# info for the real file to STDOUT before exiting non-zero. `2>/dev/null`
+# only silences stderr, so that stray stdout used to survive into the `||`
+# fallback's output and corrupt it (e.g. a real "600" mode became a
+# multi-line blob with "600" appended at the end, never comparing equal to
+# "600"). Only trust an attempt's stdout when that same attempt succeeded.
 mtime() {
   [ -e "$1" ] || { echo 0; return; }
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"
+  local out
+  out="$(stat -c %Y "$1" 2>/dev/null)" && { printf '%s\n' "$out"; return; }
+  stat -f %m "$1"
 }
 perms() {
-  stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+  local out
+  out="$(stat -c '%a' "$1" 2>/dev/null)" && { printf '%s\n' "$out"; return; }
+  stat -f '%Lp' "$1"
 }
 
 # ── Deprecation notice ────────────────────────────────────────────────────────
