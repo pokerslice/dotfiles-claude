@@ -85,6 +85,22 @@ templates|templates
 MAP
 }
 
+# Runtime entries are exactly the git-ignored ones. Ask git rather than
+# maintaining a hand-written list that drifts from .gitignore.
+#
+# --ignored=matching REQUIRES --untracked-files=all|normal: pairing it with
+# =no makes git exit 128 with "Unsupported combination of ignored and
+# untracked-files arguments" and print nothing. Both callers go through this
+# one function so that invariant is stated once and cannot drift between them
+# — a previous copy in --check used =no, and because the error was swallowed
+# the purity check silently passed no matter what was in the tree.
+#
+# stderr is folded into stdout and the exit status is propagated: callers must
+# treat a failed probe as a failure, never as "nothing found".
+runtime_entries() {
+  git -C "$REPO_DIR" status --porcelain=v1 --ignored=matching --untracked-files=normal 2>&1
+}
+
 # ── Step A: de-symlink migration (one-time) ───────────────────────────────────
 # Historically ~/.claude WAS a symlink to this repo, so runtime state landed in
 # the working tree. Move it out, then make ~/.claude a real directory.
@@ -102,27 +118,35 @@ migrate_from_symlink() {
     return 1
   fi
 
+  # Probe BEFORE announcing any action: a failed probe is not "no runtime state
+  # to move". Proceeding would replace the symlink with an empty directory and
+  # strand every runtime file inside the repo.
+  local entries entries_rc=0
+  entries="$(runtime_entries)" || entries_rc=$?
+  if [ "$entries_rc" -ne 0 ]; then
+    bad "cannot enumerate runtime entries — git status failed (exit $entries_rc): $entries. Refusing to migrate."
+    return 1
+  fi
+
   say "== De-symlink migration =="
   act "rm $CLAUDE_DIR (symlink → $REPO_DIR)"
   act "mkdir $CLAUDE_DIR"
 
-  # Runtime entries are exactly the git-ignored ones. Ask git rather than
-  # maintaining a hand-written list that drifts from .gitignore.
   local -a runtime=() untracked=()
-  local line status path
+  local line entry_status path
   while IFS= read -r line; do
-    status="${line:0:2}"
+    entry_status="${line:0:2}"
     path="${line:3}"
     path="${path%/}"
     [ -n "$path" ] || continue
     case "$path" in
       .DS_Store|*/.DS_Store) continue ;;
     esac
-    case "$status" in
+    case "$entry_status" in
       '!!') runtime+=("$path") ;;
       '??') untracked+=("$path") ;;
     esac
-  done < <(git -C "$REPO_DIR" status --porcelain=v1 --ignored=matching --untracked-files=normal 2>/dev/null || true)
+  done <<<"$entries"
 
   for path in "${untracked[@]}"; do
     warn "untracked '$path' left in the repo tree — commit it or add it to .gitignore, then re-run"
@@ -371,23 +395,31 @@ check_projection() {
     fi
   fi
 
-  # Source-tree purity: no git-ignored runtime entries left in the repo root.
+  # Source-tree purity: no git-ignored runtime entries left in the repo tree.
+  # Only '!!' (ignored) entries count — a plain-untracked '??' file is the
+  # user's business, not runtime leakage, and must not fail the check.
   local -a stragglers=()
-  local line path status
-  while IFS= read -r line; do
-    status="${line:0:2}"
-    path="${line:3}"
-    path="${path%/}"
-    [ -n "$path" ] || continue
-    case "$path" in
-      .DS_Store|*/.DS_Store) continue ;;
-    esac
-    [ "$status" = '!!' ] && stragglers+=("$path")
-  done < <(git -C "$REPO_DIR" status --porcelain=v1 --ignored=matching --untracked-files=no 2>/dev/null || true)
-  if [ ${#stragglers[@]} -eq 0 ]; then
-    ok "no runtime (git-ignored) entries inside the repo tree"
+  local purity_out purity_rc=0
+  purity_out="$(runtime_entries)" || purity_rc=$?
+  if [ "$purity_rc" -ne 0 ]; then
+    bad "could not inspect the repo tree for runtime entries — git status failed (exit $purity_rc): $purity_out"
   else
-    bad "runtime entries still inside the repo tree: ${stragglers[*]}"
+    local line path entry_status
+    while IFS= read -r line; do
+      entry_status="${line:0:2}"
+      path="${line:3}"
+      path="${path%/}"
+      [ -n "$path" ] || continue
+      case "$path" in
+        .DS_Store|*/.DS_Store) continue ;;
+      esac
+      [ "$entry_status" = '!!' ] && stragglers+=("$path")
+    done <<<"$purity_out"
+    if [ ${#stragglers[@]} -eq 0 ]; then
+      ok "no runtime (git-ignored) entries inside the repo tree"
+    else
+      bad "runtime entries still inside the repo tree: ${stragglers[*]}"
+    fi
   fi
 
   # secrets.env must not be world/group readable.

@@ -22,6 +22,11 @@ setup() {
   export HOME="$FAKE_HOME"
   SCRATCH_REPO="$(mktemp -d)"; SCRATCH_REPO="$(cd -P "$SCRATCH_REPO" && pwd)"
   git clone -q --no-hardlinks "$REPO_ROOT" "$SCRATCH_REPO"
+  # git clone copies COMMITTED state, so without this the suite would silently
+  # exercise HEAD's installer rather than the one being edited — a fix in the
+  # working tree would still show as red (and a regression as green) until it
+  # was committed. Test what's on disk now.
+  cp "$REPO_ROOT/scripts/install.sh" "$SCRATCH_REPO/scripts/install.sh"
 }
 
 teardown() {
@@ -95,25 +100,24 @@ seed_pre_phase1_fixtures() {
 }
 
 @test "REQ-475: --check fails when a git-ignored runtime entry is present in the repo root" {
-  # KNOWN DEFECT (reported, not fixed here — see the test-writer completion
-  # report for AB#498): check_projection's source-tree-purity probe runs
+  # Regression guard for a vacuous check: this probe used to run
   #   git status --porcelain=v1 --ignored=matching --untracked-files=no
-  # which git itself rejects — "fatal: Unsupported combination of ignored and
-  # untracked-files arguments" (git requires --untracked-files=all|normal
-  # with --ignored=matching). The 2>/dev/null || true around it swallows that
-  # fatal error, so the while-read loop always sees zero lines and this check
-  # unconditionally prints "ok: no runtime (git-ignored) entries inside the
-  # repo tree" — it can never actually catch a leaked runtime entry. Skipped
-  # (rather than left red) so the suite stays green while the defect is
-  # tracked; un-skip once install.sh's check_projection is fixed to use
-  # --untracked-files=normal (matching migrate_from_symlink's own working
-  # invocation of the same git command).
-  skip "install.sh bug: --check's runtime-entry-in-repo-root probe is vacuous (git rejects --ignored=matching with --untracked-files=no)"
+  # which git rejects ("Unsupported combination of ignored and untracked-files
+  # arguments", exit 128, no output). The 2>/dev/null || true around it
+  # swallowed the fatal, so the loop saw zero lines and --check unconditionally
+  # reported "ok: no runtime (git-ignored) entries inside the repo tree" no
+  # matter what was in the tree. Prove the FAIL can actually fire.
 
   # A normal (non-symlink-migration) install, then a runtime entry reappears
   # inside the source tree — e.g. Claude Code ran with cwd set to the repo.
   run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
   [ "$status" -eq 0 ]
+
+  # Clean tree first: --check must pass before the leak is introduced, so a
+  # failure below is attributable to the leak and not to ambient state.
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  [ "$status" -eq 0 ]
+  grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
 
   mkdir -p "$SCRATCH_REPO/telemetry"
   printf 'oops\n' >"$SCRATCH_REPO/telemetry/leak.txt"
@@ -122,4 +126,18 @@ seed_pre_phase1_fixtures() {
   [ "$status" -ne 0 ]
   grep -qF "FAIL: runtime entries still inside the repo tree" <<<"$output"
   grep -qF "telemetry" <<<"$output"
+}
+
+@test "REQ-475: --check does not fail on a plain-untracked (non-ignored) file" {
+  # The probe must filter to '!!' entries. --untracked-files=normal also emits
+  # '??' lines; counting those would make --check fail on any ordinary
+  # work-in-progress file, which is the user's business, not runtime leakage.
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  printf 'not gitignored, not committed either\n' >"$SCRATCH_REPO/adhoc-untracked.txt"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  [ "$status" -eq 0 ]
+  grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
 }
