@@ -168,3 +168,114 @@ EOF2
   run jq -r '.mcpServers."azure-devops".args | join(" ")' "$FAKE_HOME/.claude.json"
   grep -qE '@[0-9]+\.[0-9]+\.[0-9]+' <<<"$output"
 }
+
+@test "the pinned MCP package version actually resolves on npm" {
+  # A pin that does not exist is NOT "safely pinned": npx fails E404 so the
+  # server is dead on arrival, and the unpublished version is a supply-chain
+  # slot someone else can later claim. The first pin shipped here (0.1.44) was
+  # never published, so "is it pinned" was not a strong enough assertion.
+  command -v npm >/dev/null 2>&1 || skip "npm not on PATH"
+
+  pkg="$(grep -E "^AZDO_MCP_PKG=" "${REPO_ROOT}/scripts/install.sh" | cut -d"'" -f2)"
+  [ -n "$pkg" ]
+  # an exact version, not a range or a dist-tag
+  grep -qE '@[0-9]+\.[0-9]+\.[0-9]+$' <<<"$pkg"
+
+  # HOME is a fresh temp dir here, so npm has a cold cache and may emit notices
+  # on stdout alongside the version. Match the version as a LINE rather than
+  # comparing whole output — an earlier exact-equality form was flaky for
+  # exactly this reason, and a flaky supply-chain assertion is worthless.
+  run npm view "$pkg" version
+  if [ "$status" -ne 0 ]; then
+    # Distinguish "this version does not exist" (a real failure) from "npm is
+    # unreachable" (skip, never a silent pass).
+    if grep -qiE 'E404|404 Not Found|no match(ing)? version' <<<"$output"; then
+      echo "pinned package does not exist on npm: $pkg"
+      echo "$output"
+      return 1
+    fi
+    skip "npm unreachable (offline?)"
+  fi
+  grep -qxF "${pkg##*@}" <<<"$output"
+}
+
+@test "read_env_value handles trailing comments, indentation and CRLF" {
+  # These three were documented in the parser's comment but not implemented:
+  # an unquoted trailing comment leaked into the value, a leading tab/space
+  # stopped the key from matching, and a CRLF file glued \r onto every value —
+  # which would have been sent as part of the PAT.
+  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  f="$FAKE_HOME/env-fidelity"
+  printf 'PLAIN=abc # trailing note\r\n'          >"$f"
+  printf '\tINDENTED=tabbed\r\n'                 >>"$f"
+  printf '  SPACED=leading-spaces\n'             >>"$f"
+  printf 'HASHY=tok#not-a-comment\n'             >>"$f"
+  printf 'QUOTED="abc" # after the quotes\n'     >>"$f"
+  printf 'EMPTY=\n'                              >>"$f"
+
+  read_one() {
+    bash -c "source '${REPO_ROOT}/scripts/install.sh'; read_env_value '$f' '$1'"
+  }
+
+  [ "$(read_one PLAIN)"    = "abc" ]
+  [ "$(read_one INDENTED)" = "tabbed" ]
+  [ "$(read_one SPACED)"   = "leading-spaces" ]
+  # a '#' not preceded by whitespace belongs to the value — tokens contain them
+  [ "$(read_one HASHY)"    = "tok#not-a-comment" ]
+  [ "$(read_one QUOTED)"   = "abc" ]
+  [ "$(read_one EMPTY)"    = "" ]
+}
+
+@test "secret-env.sh prints exactly one value and never executes the file" {
+  f="$FAKE_HOME/secrets-under-test"
+  canary="$FAKE_HOME/secret-env-pwned"
+  cat >"$f" <<EOF2
+# comment line
+
+export AZURE_DEVOPS_ORG_URL="https://dev.azure.com/example"
+AZURE_DEVOPS_PAT=\$(touch "$canary")
+BACKTICK=\`touch "$canary"\`
+PLAIN=value # note
+EOF2
+
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" AZURE_DEVOPS_ORG_URL
+  [ "$status" -eq 0 ]
+  [ "$output" = "https://dev.azure.com/example" ]
+
+  # injection payloads are returned as inert text, not run
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" AZURE_DEVOPS_PAT
+  [ "$status" -eq 0 ]
+  [ ! -e "$canary" ]
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" BACKTICK
+  [ "$status" -eq 0 ]
+  [ ! -e "$canary" ]
+
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" PLAIN
+  [ "$output" = "value" ]
+
+  # exactly one line of output — nothing else leaks
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" PLAIN
+  [ "${#lines[@]}" -eq 1 ]
+}
+
+@test "secret-env.sh exits non-zero for a missing key, a missing file and bad usage" {
+  f="$FAKE_HOME/secrets-small"
+  printf 'PRESENT=1\n' >"$f"
+
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" ABSENT
+  [ "$status" -eq 3 ]
+  run env SECRETS_FILE="$FAKE_HOME/nope" bash "${REPO_ROOT}/scripts/secret-env.sh" PRESENT
+  [ "$status" -eq 2 ]
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh"
+  [ "$status" -eq 1 ]
+}
+
+@test "no shipped guidance tells the user to source secrets.env" {
+  # `set -a; . ~/.claude/secrets.env; set +a` in a shell rc re-creates the very
+  # execution sink the parser removed, at every shell start, and exports every
+  # secret to every child process. scripts/secret-env.sh replaced it.
+  ! grep -rnE '(set -a;?[[:space:]]*)?\.[[:space:]]+[^[:space:]]*secrets\.env' \
+      "${REPO_ROOT}/README.md" "${REPO_ROOT}/scripts/install.sh"
+  grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
+  grep -qF 'secret-env.sh' "${REPO_ROOT}/scripts/install.sh"
+}

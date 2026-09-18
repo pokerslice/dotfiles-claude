@@ -39,6 +39,13 @@ if [ ! -f "$base" ]; then
 else
   # Machine-local keys must never appear in the shared base — they belong in
   # the untracked ~/.claude/settings.machine.json overlay.
+  #
+  # statusLine is deliberately NOT in this list. It is command-executing
+  # ({"type":"command","command":…}), so it is barred from the OVERLAY (see
+  # MACHINE_KEY_ALLOWLIST in install.sh) but perfectly fine here, where it is
+  # tracked and reviewed. The two lists are not complements: the overlay's is
+  # "inert data a machine may vary", this one is "machine-varying keys that must
+  # not be shared".
   for key in model effortLevel tui; do
     if jq -e "has(\"$key\")" "$base" >/dev/null 2>&1; then
       echo "FAIL: $base contains machine-local key '$key' (belongs in settings.machine.json)"
@@ -53,8 +60,11 @@ else
     fail=1
   fi
 
-  # Each of these guards a specific class: privilege escalation, and read/write
-  # of credential stores. Losing one silently is the failure mode worth gating.
+  # EVERY deny entry is enumerated, not a sample. A partial list meant the
+  # un-listed rules (all the Write/Edit sides of .ssh/.aws/.claude.json, and the
+  # relative secrets.env rules) could be dropped silently while the gate stayed
+  # green — exfiltration is a Read problem, but tampering is a Write one and was
+  # ungated. Add the entry here whenever you add it to the base.
   while IFS= read -r want; do
     if jq -e --arg w "$want" '.permissions.deny | index($w)' "$base" >/dev/null 2>&1; then
       echo "ok:   $base denies $want"
@@ -67,9 +77,18 @@ Bash(sudo:*)
 Read(//**/.claude/secrets.env)
 Write(//**/.claude/secrets.env)
 Edit(//**/.claude/secrets.env)
+Read(secrets.env)
+Write(secrets.env)
+Edit(secrets.env)
 Read(//**/.ssh/**)
+Write(//**/.ssh/**)
+Edit(//**/.ssh/**)
 Read(//**/.aws/**)
+Write(//**/.aws/**)
+Edit(//**/.aws/**)
 Read(//**/.claude.json)
+Write(//**/.claude.json)
+Edit(//**/.claude.json)
 DENY
 
   while IFS= read -r want; do
@@ -106,7 +125,10 @@ elif cmp -s "settings.json" "$base"; then
   echo "ok:   settings.json is byte-identical to $base"
 else
   echo "FAIL: settings.json and $base have drifted apart"
-  echo "      resync with: cp $base settings.json"
+  echo "      fix with: cp $base settings.json"
+  echo "      NEVER copy the other direction — the root settings.json is the file a"
+  echo "      still-symlinked ~/.claude writes through, so copying it back would import"
+  echo "      runtime mutations (and any weakened permissions) into the tracked base."
   fail=1
 fi
 

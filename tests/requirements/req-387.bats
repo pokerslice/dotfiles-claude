@@ -163,9 +163,16 @@ setup() {
   [ -f "${USAGE_DIR}/install.md" ]
 }
 
-@test "REQ-387: install.md documents clone and setup.sh installation" {
+@test "REQ-387: install.md documents the clone-and-install flow and flags the retired setup.sh" {
+  # SUPERSEDES an assertion that the page teaches `bash setup.sh`. setup.sh is
+  # now retired and inert — it made ~/.claude a symlink to the repo, passed the
+  # PAT in argv, ran npx unpinned and sourced secrets.env — so teaching it is
+  # the defect. The requirement ("install.md tells a new machine how to
+  # install") is unchanged; only the command it must name has.
   content=$(cat "${USAGE_DIR}/install.md")
-  grep -qE "git clone.*setup.sh|bash setup.sh" <<<"$content"
+  grep -qE "git clone" <<<"$content"
+  grep -qE "scripts/install\.sh" <<<"$content"
+  grep -qiE "deprecated|retired" <<<"$content"
 }
 
 @test "REQ-387: install.md documents filling secrets (PAT) in secrets.env" {

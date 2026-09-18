@@ -88,12 +88,17 @@ home/settings.base.json  +  ~/.claude/settings.machine.json  →  ~/.claude/sett
 ```
 
 The overlay is untracked and unreviewed, so it is confined to an **allowlist**: only
-`model`, `effortLevel`, `tui` and `statusLine` are honoured, seeded from
+`model`, `effortLevel` and `tui` are honoured, seeded from
 `home/settings.machine.example.json` on first install. Any other key is dropped with a
 warning naming it — the overlay can never weaken `permissions.deny`/`ask` or replace the
 hooks block. Shared policy (permissions, hooks, plugins) lives in `settings.base.json` where
 it is reviewed, and `validate-config.sh` gates its security content in CI. The overlay is
 settings only: **no secrets** — those belong in `~/.claude/secrets.env` (mode 0600).
+
+Every allowlisted key must be inert **data**. Settings that name a command Claude Code
+executes — `hooks`, and `statusLine` (`{"type":"command","command":…}`) — are deliberately
+excluded: allowing one would make an unreviewed, untracked file a remote-code-execution
+path. Set those in the tracked, reviewed `settings.base.json` instead.
 
 `install.sh --check` re-renders the merge and compares it against the installed file, so a
 hand-edit of `~/.claude/settings.json` is caught even if it keeps the `_generated` marker.
@@ -111,11 +116,18 @@ the process table nor in `~/.claude.json`; `~/.claude/secrets.env` stays the onl
 variable must therefore be present in the environment Claude Code launches in:
 
 ```bash
-# in your shell rc
-set -a; . ~/.claude/secrets.env; set +a
+# in your shell rc — exports just this one variable
+export AZURE_DEVOPS_PAT="$(bash ~/git/dotfiles-claude/scripts/secret-env.sh AZURE_DEVOPS_PAT)"
 ```
 
-The server package is version-pinned rather than floating on `latest`.
+`scripts/secret-env.sh` **parses** `~/.claude/secrets.env` and prints one requested value.
+Do **not** use `set -a; . ~/.claude/secrets.env; set +a`: sourcing *executes* the file at
+every shell start — turning a config file into an arbitrary-code-execution sink — and exports
+every secret in it to every process the shell spawns.
+
+The server package is pinned to an exact version rather than floating on `latest`; the pin is
+checked to actually resolve on npm, since an unresolvable pin is a broken server and a
+reserved supply-chain slot rather than a safe one.
 
 ## Sync across machines
 

