@@ -173,4 +173,32 @@ else
   fail=1
 fi
 
+# scripts/record-verification.sh's TAP parser only recognizes a requirement ID
+# when it is the test name's leading token immediately followed by a colon —
+# "^(ok|not ok) N REQ-NNN:". A name like "REQ-509(a): ..." references REQ-509
+# but doesn't match, so the parser's fallback silently records that requirement
+# as Fail even when the test passed (AB#519: a fully green 14-test suite
+# false-failed REQ-509 in the v0.28.2 release write-back this way). Catch the
+# mismatch at lint time instead of in a release run.
+# REQ_BATS_DIR is overridable so tests can point this check at a fixture
+# directory without touching the real tests/requirements/ tree.
+echo "== Test-name @verifies contract (record-verification.sh parser) =="
+req_bats_dir="${REQ_BATS_DIR:-tests/requirements}"
+name_contract=0
+while IFS= read -r -d '' f; do
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    if grep -qE 'REQ-[0-9]+' <<<"$name" && ! grep -qE '^REQ-[0-9]+:' <<<"$name"; then
+      echo "FAIL: $f: test name \"$name\" references a requirement but does not lead with 'REQ-NNN:'"
+      echo "      record-verification.sh's parser only matches '^(ok|not ok) N REQ-NNN:' and will silently record this requirement as Fail even when the test passes"
+      name_contract=1
+    fi
+  done < <(grep -oE '@test "[^"]*"' "$f" | sed -E 's/^@test "//; s/"$//')
+done < <(find "$req_bats_dir" -name '*.bats' -print0 2>/dev/null)
+if [ "$name_contract" -eq 0 ]; then
+  echo "ok:   all @verifies test names lead with 'REQ-NNN:' as record-verification.sh's parser requires"
+else
+  fail=1
+fi
+
 exit "$fail"

@@ -58,7 +58,7 @@ teardown() {
 #     never a silent bare exit.
 # -----------------------------------------------------------------------------
 
-@test "REQ-509(a): create_item with a spaced work-item type never puts a literal space in the request URL" {
+@test "REQ-509: (a) create_item with a spaced work-item type never puts a literal space in the request URL" {
   local stubdir; stubdir="$(mktemp -d)"
   local url_file; url_file="$(mktemp)"
 
@@ -90,7 +90,7 @@ SH
   rm -rf "$stubdir"; rm -f "$url_file"
 }
 
-@test "REQ-509(a): create_item surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+@test "REQ-509: (a) create_item surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
   local stubdir; stubdir="$(mktemp -d)"
 
   # Simulate a curl-level failure (e.g. CURLE_URL_MALFORMAT): curl still
@@ -122,7 +122,7 @@ SH
 #     with newlines/quotes must round-trip as valid JSON.
 # -----------------------------------------------------------------------------
 
-@test "REQ-509(b): create_item produces a valid JSON payload for a description containing newlines and quotes" {
+@test "REQ-509: (b) create_item produces a valid JSON payload for a description containing newlines and quotes" {
   local stubdir; stubdir="$(mktemp -d)"
   local payload_file; payload_file="$(mktemp)"
 
@@ -163,7 +163,7 @@ SH
   rm -rf "$stubdir"; rm -f "$payload_file"
 }
 
-@test "REQ-509(b): update_item produces a valid JSON payload for a field value containing a newline" {
+@test "REQ-509: (b) update_item produces a valid JSON payload for a field value containing a newline" {
   local stubdir; stubdir="$(mktemp -d)"
   local payload_file; payload_file="$(mktemp)"
 
@@ -206,7 +206,7 @@ SH
 # (c) add_comment — new port operation.
 # -----------------------------------------------------------------------------
 
-@test "REQ-509(c): port.sh exposes add_comment and dispatches to the adapter" {
+@test "REQ-509: (c) port.sh exposes add_comment and dispatches to the adapter" {
   run env BOARD_CONFIG="$AZ_CFG" AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT= bash -c '
     source scripts/boards/port.sh
     declare -F add_comment >/dev/null && echo ADD_COMMENT_EXPOSED
@@ -215,7 +215,7 @@ SH
   grep -q 'ADD_COMMENT_EXPOSED' <<<"$output"
 }
 
-@test "REQ-509(c): add_comment on an adapter that doesn't implement it returns 2 (not-implemented), never fakes success" {
+@test "REQ-509: (c) add_comment on an adapter that doesn't implement it returns 2 (not-implemented), never fakes success" {
   run env BOARD_CONFIG="$AZ_CFG" AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT= bash -c '
     source scripts/boards/port.sh
     unset -f _adapter_add_comment
@@ -225,7 +225,7 @@ SH
   grep -qi 'does not implement' <<<"$output"
 }
 
-@test "REQ-509(c): azdo add_comment posts to the comments API with a jq-escaped text body" {
+@test "REQ-509: (c) azdo add_comment posts to the comments API with a jq-escaped text body" {
   local stubdir; stubdir="$(mktemp -d)"
   local payload_file; payload_file="$(mktemp)"
   local url_file; url_file="$(mktemp)"
@@ -269,14 +269,14 @@ SH
   rm -rf "$stubdir"; rm -f "$payload_file" "$url_file"
 }
 
-@test "REQ-509(c): github add_comment posts via gh issue comment (dry-run logs intent)" {
+@test "REQ-509: (c) github add_comment posts via gh issue comment (dry-run logs intent)" {
   run env BOARD_CONFIG="$GH_CFG" BOARD_DRY_RUN=1 bash -c \
     'source scripts/boards/port.sh; add_comment 42 "hello from the port"'
   [ "$status" -eq 0 ]
   grep -qiE 'DRY-RUN.*comment' <<<"$output"
 }
 
-@test "REQ-509(c): docs/board-port.md documents the add_comment operation" {
+@test "REQ-509: (c) docs/board-port.md documents the add_comment operation" {
   grep -qE '^### add_comment' docs/board-port.md
   grep -qE 'add_comment <id> <text>' docs/board-port.md
 }
@@ -286,7 +286,7 @@ SH
 #     not surface as a generic "unexpected status" error.
 # -----------------------------------------------------------------------------
 
-@test "REQ-509(d): claim_item surfaces an identity-requirement diagnostic on HTTP 400 (AssignedTo rejected)" {
+@test "REQ-509: (d) claim_item surfaces an identity-requirement diagnostic on HTTP 400 (AssignedTo rejected)" {
   local stubdir; stubdir="$(mktemp -d)"
 
   cat >"$stubdir/curl" <<'SH'
@@ -321,14 +321,14 @@ SH
 #     --field form, not the stale positional field=value form.
 # -----------------------------------------------------------------------------
 
-@test "REQ-509(e): port.sh update_item usage comment documents --state/--field, not the stale field=value form" {
+@test "REQ-509: (e) port.sh update_item usage comment documents --state/--field, not the stale field=value form" {
   run grep -A2 '^# update_item —' scripts/boards/port.sh
   [ "$status" -eq 0 ]
   grep -qE -- '--state' <<<"$output"
   grep -qE -- '--field' <<<"$output"
 }
 
-@test "REQ-509(e): docs/board-port.md update_item snippet documents --state/--field, not the stale field=value form" {
+@test "REQ-509: (e) docs/board-port.md update_item snippet documents --state/--field, not the stale field=value form" {
   run grep -A4 '^update_item <id>' docs/board-port.md
   [ "$status" -eq 0 ]
   grep -qE -- '--state' <<<"$output"
@@ -341,13 +341,13 @@ SH
 #     not a confusing bash-internals error.
 # -----------------------------------------------------------------------------
 
-@test "REQ-509(f): port.sh sourced under zsh fails with an actionable 'requires bash' message" {
+@test "REQ-509: (f) port.sh sourced under zsh fails with an actionable 'requires bash' message" {
   if ! command -v zsh >/dev/null 2>&1; then skip "zsh not available on this host"; fi
   run env BOARD_CONFIG="$AZ_CFG" zsh -c 'source scripts/boards/port.sh'
   [ "$status" -eq 64 ]
   grep -qi 'requires bash' <<<"$output"
 }
 
-@test "REQ-509(f): docs/board-port.md documents the bash requirement" {
+@test "REQ-509: (f) docs/board-port.md documents the bash requirement" {
   grep -qi 'requires bash' docs/board-port.md
 }
