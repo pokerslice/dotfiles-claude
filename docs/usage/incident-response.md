@@ -19,9 +19,27 @@ If observability is enabled (see [observability.md](observability.md)), your SIE
 
 Take these actions immediately to stop further damage. Do not wait for a full investigation.
 
-### 1. Revoke and rotate the Azure DevOps PAT
+### 1a. Compromised service principal (primary path, AB#522)
 
-The PAT is the agent's credential for board updates. Revoke it to cut off write access to the board.
+CI's board credential is a federated Entra service principal (`dotfiles-claude-ci`, no
+stored secret) rather than a PAT. If that identity is suspected compromised (leaked
+`client-id`/`tenant-id`, a hijacked federated-credential subject, unexpected board writes
+attributed to the CI runner identity):
+
+1. In Entra ID, delete the service principal's federated credential (or the whole app
+   registration) — this immediately invalidates every future OIDC token exchange; nothing
+   to "revoke" like a bearer token since none is ever issued to a caller you don't control.
+2. In Azure DevOps, remove the service principal's org entitlement (Organization Settings →
+   Users) so even a still-valid token can no longer authenticate to the org.
+3. Re-provision (new federated credential, new org entitlement) only after the investigation
+   confirms the compromise vector — do not just re-add the same subject.
+
+### 1b. Revoke and rotate the Azure DevOps PAT (legacy fallback)
+
+The PAT is only used as a fallback where the `az` CLI / OIDC path above is unavailable — see
+1a first if the CI service principal is what's suspected compromised. If a PAT is still in
+use anywhere (a machine's `secrets.env`, an old CI secret), revoke it to cut off write access
+to the board.
 
 ```bash
 # Revoke the PAT via Azure DevOps UI

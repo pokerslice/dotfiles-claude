@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write   # create tags and GitHub Releases
+  contents: read
 
 concurrency:
   group: release
@@ -21,8 +21,11 @@ jobs:
   release:
     needs: quality
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create tags and GitHub Releases
+      id-token: write   # OIDC federation to Azure AD (azure/login) for board write-back
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0   # need full history + tags to compute the next version
 
@@ -45,21 +48,53 @@ jobs:
           git push origin "$version"
           gh release create "$version" --title "$version" --generate-notes
 
+      - name: Azure login (OIDC)
+        if: steps.ver.outputs.version != 'none'
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Verify board credential
+        if: steps.ver.outputs.version != 'none'
+        run: |
+          # azure/login can succeed while token acquisition for the AzDO
+          # resource still fails silently (wrong federation subject, missing
+          # org entitlement, etc). If that happens, record-verification.sh's
+          # adapter falls back to DRY-RUN — the release still publishes, but
+          # is never actually marked verified on the board. Fail loudly here
+          # instead of letting that pass silently.
+          t="$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv)"
+          echo "::add-mask::$t"
+          if [ -z "$t" ]; then
+            echo "ERROR: failed to acquire an AzDO access token after azure/login succeeded." >&2
+            exit 1
+          fi
+
       - name: Record verification on requirement deliveries
         if: steps.ver.outputs.version != 'none'
         env:
-          AZURE_DEVOPS_EXT_PAT: ${{ secrets.AZURE_DEVOPS_PAT }}
           BOARD_PLATFORM: azuredevops
         run: |
           version="${{ steps.ver.outputs.version }}"
           pipeline_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           pipeline_id="${{ github.run_id }}"
 
-          # Install bats to run requirement tests
+          # Install bats to run requirement tests. Clone the tag (REQ-383
+          # requires the --branch <tag> form here), then verify the checked-out
+          # commit is exactly the SHA resolved once for v1.11.0 — belt-and-
+          # suspenders against the tag ref ever being force-moved upstream.
           git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
+          bats_sha="$(git -C /tmp/bats rev-parse HEAD)"
+          expected_sha="5da66876b8b619235aee1eb3e54954eaca88059b" # bats-core v1.11.0
+          if [ "$bats_sha" != "$expected_sha" ]; then
+            echo "ERROR: bats-core v1.11.0 resolved to $bats_sha, expected $expected_sha (tag moved?)" >&2
+            exit 1
+          fi
           export PATH="/tmp/bats/bin:$PATH"
 
-          # Run verification write-back (safe dry-run if AZURE_DEVOPS_PAT secret not set)
+          # Run verification write-back (safe dry-run if no AAD/PAT credential is available)
           bash scripts/record-verification.sh \
             --version "$version" \
             --platform azuredevops \

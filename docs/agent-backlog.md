@@ -70,7 +70,9 @@ All route to **feature-builder** because the dispatch targets for `chore`/`docs`
 
 ## Execution phases
 
-0. **(done)** AzDO MCP auth fixed (`AZURE_DEVOPS_AUTH_METHOD=pat`). Requires Claude restart.
+0. **(done, historical)** AzDO MCP auth fixed (`AZURE_DEVOPS_AUTH_METHOD=pat`). Requires Claude restart.
+   Superseded by AB#522: the MCP now uses `AZURE_DEVOPS_AUTH_METHOD=azure-cli` (`az login`),
+   with the PAT kept only as a legacy fallback.
 1. **Pre-flight (post-restart):** `get_me` + `list_projects`; confirm KjellDev has the
    Requirement/RD/Component WITs + `Custom.*` fields and the `dotfiles-claude` Component.
    **If the WITs/fields are absent → stop and report; do not create generic items.**

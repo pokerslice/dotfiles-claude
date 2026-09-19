@@ -145,7 +145,7 @@ On every release (merge to main), the release workflow:
 
 The write-back is **board-platform-agnostic** (`BOARD_PLATFORM=azuredevops` today; JIRA/GitHub adapters can be added later) and runs via `scripts/record-verification.sh`.
 
-Until the `AZURE_DEVOPS_PAT` secret is configured, the write-back runs in safe dry-run mode (logs intended updates, exits 0, does not fail the release).
+CI authenticates via GitHub OIDC federation (`azure/login`, no stored secret) as the primary path (AB#522); the `AZURE_DEVOPS_PAT` secret is a legacy fallback only. Until either credential is available, the write-back runs in safe dry-run mode (logs intended updates, exits 0, does not fail the release).
 
 ## Feedback enters the same pipeline
 

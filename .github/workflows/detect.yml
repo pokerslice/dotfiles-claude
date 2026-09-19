@@ -17,12 +17,40 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # OIDC federation to Azure AD (azure/login) for board reads
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Azure login (OIDC)
+        # The federated credential subject only matches refs/heads/main, so a
+        # workflow_dispatch from any other branch (e.g. a pre-merge federation
+        # test) will fail login with AADSTS70021. That's expected here: this
+        # step must not hard-fail the job, so detect-candidates.sh's own
+        # graceful "no credential -> skip, exit 0" path can still run.
+        continue-on-error: true
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Verify board credential
+        # Legitimate skip path: on non-main refs (see above) or if the SP
+        # genuinely has no AzDO entitlement, there is no token to fetch — that
+        # is not a failure for this read-only scan, so this step tolerates it.
+        continue-on-error: true
+        run: |
+          t="$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv)"
+          echo "::add-mask::$t"
+          if [ -z "$t" ]; then
+            echo "no AzDO access token acquired — detect-candidates.sh will dry-run/skip" >&2
+            exit 1
+          fi
 
       - name: Scan board for candidates
         env:
-          AZURE_DEVOPS_EXT_PAT: ${{ secrets.AZURE_DEVOPS_PAT }}
           BOARD_PLATFORM: azuredevops
         run: |
           # Run the detector and capture output for summary
