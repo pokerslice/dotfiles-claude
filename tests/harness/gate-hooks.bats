@@ -1083,3 +1083,52 @@ log_lines() {
   [ "$status" -eq 0 ]
   [ "$output" = "git|-C|/tmp/x y/repo|commit|-m|a && b|" ]
 }
+
+@test "REQ-480: a very large command is judged promptly, and still judged correctly" {
+  # The scanner used to append one character at a time, which is quadratic: a
+  # 60 KB heredoc write took ~32s end to end. Past the hook timeout a killed
+  # hook is a SILENT fail-open on exactly the largest commands, so this bound is
+  # a correctness property, not a performance nicety. Deliberately generous —
+  # it asserts "not quadratic", not a micro-benchmark.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  big="$(head -c 100000 /dev/zero | tr '\0' 'x')"
+
+  cmd="$(printf 'cat > %s/notes.md <<EOF\n%s\nEOF\n' "$WORK" "$big")"
+  start=$SECONDS
+  run guard "$R" "$cmd"
+  [ $((SECONDS - start)) -lt 5 ]
+  [ "$status" -eq 0 ]          # a heredoc write is not a git command
+
+  # …and a large GIT command on the default branch is still denied, not lost.
+  big2="$(head -c 60000 /dev/zero | tr '\0' 'y')"
+  start=$SECONDS
+  run guard "$R" "git commit -m \"$big2\""
+  [ $((SECONDS - start)) -lt 5 ]
+  [ "$status" -eq 2 ]
+}
+
+@test "the scanner consumes runs, and consuming them changes no token" {
+  # Differential guard: the run-based scan must agree with a per-character
+  # reference on every quoting shape, in all three states, including tokens
+  # longer than one scan window.
+  ref="$WORK/ref.sh"
+  sed 's/^HOOK_SCAN_CHUNK=.*/HOOK_SCAN_CHUNK=1/' "${REPO_ROOT}/home/hooks/lib.sh" >"$ref"
+
+  pad="$(head -c 2000 /dev/zero | tr '\0' 'y')"
+  while IFS= read -r probe; do
+    [ -n "$probe" ] || continue
+    a="$(bash -c ". '$ref'; hook_tokenize \"\$1\"; printf '%s|' \${HOOK_TOKENS[@]+\"\${HOOK_TOKENS[@]}\"}" _ "$probe")"
+    b="$(bash -c ". '${REPO_ROOT}/home/hooks/lib.sh'; hook_tokenize \"\$1\"; printf '%s|' \${HOOK_TOKENS[@]+\"\${HOOK_TOKENS[@]}\"}" _ "$probe")"
+    [ "$a" = "$b" ] || { echo "window-size changed tokenization of: $probe"; echo "  chunk=1: $a"; echo "  default: $b"; return 1; }
+  done <<EOF
+git -C "/tmp/x y/repo" commit -m wip
+FOO="a; b" git commit -m x
+FOO=a\\ b git commit
+git commit -m 'single quoted; value'
+git commit -m "escaped \\" quote" && git push
+git commit -m $pad end
+git commit -m "$pad" end
+git commit -m '$pad' end
+EOF
+}

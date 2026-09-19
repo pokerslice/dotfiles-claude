@@ -292,8 +292,35 @@ hook_truncate() {
 #                       index, which is what keeps the evidence log faithful.
 HOOK_TOKENS=()
 HOOK_TOKEN_STARTS=()
+# How much of the remaining input each run-scan looks at. Big enough that
+# ordinary commands finish in one or two windows, small enough that the pattern
+# match inside one stays cheap.
+HOOK_SCAN_CHUNK=512
 hook_tokenize() {
   local s="$1" n i=0 ch nxt prev q="" cur="" started=0 start=0
+  local rest run
+  # Ordinary characters are consumed in RUNS, not one at a time. Appending per
+  # character re-copies the accumulating token on every step, which is quadratic:
+  # a 60 KB command (an ordinary heredoc write) took 32s, and past the hook
+  # timeout a killed hook is a SILENT fail-open on exactly the largest commands.
+  # Each run stops at every character that has its own case arm in the state it
+  # is scanned in — no more, no less — so the runs change only the speed, never
+  # a decision.
+  #
+  # The run is taken from a bounded WINDOW rather than the whole remainder.
+  # ${rest%%[…]*} strips the longest matching suffix, which bash finds by trying
+  # successively shorter suffixes — on a 100 KB token with no delimiter until the
+  # end, that is quadratic all over again (measured: 1.70s at 100 KB with an
+  # unbounded window, 0.11s with this one). A window merely splits a long run
+  # into several appends; the stop positions, and therefore every token, are
+  # identical.
+  # The class is expanded QUOTED below — ["$UNQ_DELIMS"] — so every character in
+  # it is literal and the backslash needs no doubling. Unquoted, a lone
+  # backslash inside the class escapes the next character instead of joining it,
+  # and a backslash then stops being a delimiter at all (verified).
+  local UNQ_DELIMS DQ_DELIMS
+  UNQ_DELIMS=$' \t\n'";&|\\\"'"
+  DQ_DELIMS='\"'
   HOOK_TOKENS=()
   HOOK_TOKEN_STARTS=()
   n=${#s}
@@ -301,18 +328,24 @@ hook_tokenize() {
     ch="${s:i:1}"
 
     if [ "$q" = "'" ]; then
-      if [ "$ch" = "'" ]; then q=""; else cur="$cur$ch"; fi
-      i=$((i + 1))
+      if [ "$ch" = "'" ]; then
+        q=""; i=$((i + 1))
+      else
+        rest="${s:i:$HOOK_SCAN_CHUNK}"; run="${rest%%\'*}"
+        [ -n "$run" ] || run="$ch"
+        cur="$cur$run"; i=$((i + ${#run}))
+      fi
       continue
     fi
 
     if [ -n "$q" ]; then           # inside double quotes
       case "$ch" in
-        \\) i=$((i + 1)); cur="$cur${s:i:1}" ;;
-        '"') q="" ;;
-        *) cur="$cur$ch" ;;
+        \\) i=$((i + 1)); cur="$cur${s:i:1}"; i=$((i + 1)); continue ;;
+        '"') q=""; i=$((i + 1)); continue ;;
       esac
-      i=$((i + 1))
+      rest="${s:i:$HOOK_SCAN_CHUNK}"; run="${rest%%["$DQ_DELIMS"]*}"
+      [ -n "$run" ] || run="$ch"
+      cur="$cur$run"; i=$((i + ${#run}))
       continue
     fi
 
@@ -365,7 +398,9 @@ hook_tokenize() {
         ;;
       *)
         [ "$started" -eq 1 ] || { start=$i; started=1; }
-        cur="$cur$ch"; i=$((i + 1))
+        rest="${s:i:$HOOK_SCAN_CHUNK}"; run="${rest%%["$UNQ_DELIMS"]*}"
+        [ -n "$run" ] || run="$ch"
+        cur="$cur$run"; i=$((i + ${#run}))
         continue
         ;;
     esac
