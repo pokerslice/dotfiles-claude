@@ -16,7 +16,18 @@ secrets.env
 # checkout that is still the old whole-repo symlink.
 settings.machine.json
 
-# Claude Code runtime — machine-specific, not portable
+# Claude Code runtime — machine-specific, not portable.
+#
+# These stay ignored until EVERY machine has migrated off the old whole-repo
+# symlink (bash scripts/install.sh). On a still-symlinked machine, ~/.claude
+# IS this repo's working tree, so Claude Code is actively writing every one of
+# these paths straight into the git tree today — un-ignoring any of them turns
+# it from a git-ignored ('!!') entry into a plain-untracked ('??') one, and
+# scripts/install.sh's de-symlink migration only WARNS on '??' (it does not
+# move it), so --check would report a false-clean tree while runtime state —
+# including backups/.claude.json.backup.* (full ~/.claude.json copies with
+# PAT/key material) — sits stranded in the repo. This whole block is deleted
+# in Phase 7, together with the transitional root settings.json.
 cache/
 backups/
 file-history/
@@ -35,15 +46,8 @@ clipboard/
 project_clones/
 .temp/
 
-# Local state created when Claude Code runs inside the repo itself
-.claude/
-
 # Staging dir for one-off downloads (zip extractions, etc.)
 downloads/
-
-# OS
-.DS_Store
-Thumbs.db
 
 # Claude Code runtime state (machine-specific, not portable)
 .last-cleanup
@@ -68,3 +72,10 @@ telemetry/
 
 # GitHub PR-status cache (machine-specific runtime artifact)
 gh-pr-status-cache.json
+
+# Local state created when Claude Code runs inside the repo itself
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db

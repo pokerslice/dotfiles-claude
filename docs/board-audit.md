@@ -17,7 +17,7 @@ It reads the board from [`board.env`](../board.env), pulls all model work items
 batched call, and prints a grouped, report-only summary.
 
 Agents call the same command via the **`board-auditor`** subagent
-([`agents/quality/board-auditor.md`](../agents/quality/board-auditor.md)) —
+([`agents/quality/board-auditor.md`](../home/agents/quality/board-auditor.md)) —
 trigger phrases like "audit the board" / "is the board clean?".
 
 ## The checks
