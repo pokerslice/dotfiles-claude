@@ -227,3 +227,18 @@ agent_session_runs() {  # agent_session_runs <cwd> <command>
   run agent_session_runs "$R" 'git checkout trunk config.json && git commit -am "restore"'
   [ "$status" -eq 0 ]
 }
+
+@test "REQ-480: an env prefix whose value is backslash-escaped does not change the gate decision" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run agent_session_runs "$R" 'GIT_AUTHOR_NAME=Jane\ Doe git commit -m wip'
+  [ "$status" -eq 2 ]
+
+  run agent_session_runs "$R" 'GIT_AUTHOR_NAME=Jane\ Doe git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  git -C "$R" switch -q -c feat/thing
+  run agent_session_runs "$R" 'GIT_AUTHOR_NAME=Jane\ Doe git commit -m wip'
+  [ "$status" -eq 0 ]
+}

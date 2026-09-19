@@ -275,9 +275,19 @@ hook_truncate() {
 # Sets two globals rather than returning a tuple:
 #   HOOK_ENV_NAMES — the assignment names, space separated, in order
 #   HOOK_ENV_REST  — the command with those assignments removed
-# Escapes (backslash-quoting) are deliberately not modelled: this is a token
-# scanner, not a shell, and anything it cannot classify it leaves in REST, which
-# is the conservative direction for both callers.
+# Backslash escaping IS modelled. Not modelling it was the same total bypass one
+# notch down: `FOO=a\ b git commit` ended the value at the ESCAPED space, so REST
+# became `b git commit …`, the leader was never `git`, and the whole segment was
+# skipped — verified exit 0 on the default branch, no log line. An earlier
+# revision of this comment called that a deliberate "known limit"; it was a bug.
+#
+# Outside quotes and inside DOUBLE quotes, a backslash consumes the character
+# after it. Inside SINGLE quotes it does not: POSIX makes a backslash literal
+# there and only `'` closes the string, so consuming a pair would swallow the
+# closing quote and run the value to end of line — the same fail-open again.
+# (Inside double quotes POSIX escapes only $ ` " \; consuming any pair is a
+# deliberate simplification. It can only make the value longer, never end it
+# early, so it cannot lose the command that follows.)
 hook_scan_env_prefix() {
   local s="$1" names="" name i q ch
   HOOK_ENV_NAMES=""
@@ -290,10 +300,16 @@ hook_scan_env_prefix() {
     q=""
     while [ "$i" -lt "${#s}" ]; do
       ch="${s:i:1}"
-      if [ -n "$q" ]; then
-        [ "$ch" = "$q" ] && q=""
+      if [ "$q" = "'" ]; then
+        [ "$ch" = "'" ] && q=""
+      elif [ -n "$q" ]; then
+        case "$ch" in
+          \\) i=$((i + 2)); continue ;;
+          '"') q="" ;;
+        esac
       else
         case "$ch" in
+          \\) i=$((i + 2)); continue ;;
           '"'|"'") q="$ch" ;;
           ' '|'	') break ;;
         esac

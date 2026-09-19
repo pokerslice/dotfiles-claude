@@ -934,3 +934,61 @@ log_lines() {
     [ "$status" -eq 0 ] || { echo "missing deny entry: $entry"; return 1; }
   done
 }
+
+@test "REQ-480: a BACKSLASH-ESCAPED space in an env prefix does not disable the guard" {
+  # Third instance of the same class: the scanner had no arm for '\', so the
+  # escaped space ended the value early, REST became 'b git commit …', the
+  # leader was not 'git', and the segment was skipped — verified exit 0 with no
+  # log entry. An earlier comment called this a deliberate limit; it was a bug.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in \
+    'FOO=a\ b git commit -m wip' \
+    'GIT_AUTHOR_NAME=Jane\ Doe git commit -m wip' \
+    'FOO=a\ b git push origin trunk' \
+    'GIT_AUTHOR_NAME=Jane\ Doe git push'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  git -C "$R" switch -q -c feat/thing
+  for cmd in \
+    'FOO=a\ b git commit -m wip' \
+    'FOO=a\ b git push -u origin feat/thing'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-480: an ESCAPED BACKSLASH ends the value, so the command that follows is not git" {
+  # 'FOO=a\\ b git commit' assigns 'a\' and then runs `b` with 'git commit' as
+  # ITS arguments — no commit happens, so an allowance is the correct decision,
+  # not a bypass. Asserting the decision, not the scanner's internals.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'FOO=a\\ b git commit -m wip'
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+
+  # …and a single-quoted value ending in a literal backslash still hands the
+  # command over intact, so it is judged.
+  run guard "$R" "FOO='a\\' git commit -m wip"
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-479: a backslash-escaped credential value is redacted whole" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'TOKEN=se\ cret git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  run grep -c "cret" "$LOG"
+  [ "$status" -ne 0 ]
+  run jq -r '.detail' "$LOG"
+  [ "$output" = "TOKEN=[redacted] git push origin trunk" ]
+}
