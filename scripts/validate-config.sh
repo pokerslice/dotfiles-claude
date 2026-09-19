@@ -1,21 +1,57 @@
 #!/usr/bin/env bash
 # validate-config.sh — lint the shareable config so a release can't ship broken files.
-#   1. every *.json example parses as JSON
-#   2. every agent definition has YAML frontmatter with at least name + description
+#   1. every *.json example (and .claude/gate.json) parses as JSON
+#   2. every agent definition, and every skill, has YAML frontmatter with at
+#      least name + description
 #   3. any model:/effort: value an agent declares is one the loader accepts
-#   4. the README agent tree lists exactly the agents that exist on disk
+#   4. the README agent tree lists exactly the agents that exist on disk, and the
+#      generated component inventory between the components: markers is current
 #   5. the shipped permission source (home/settings.base.json) still carries its
-#      security content, and the transitional root settings.json copy matches it
+#      security content and no machine-local keys, and the transitional root
+#      settings.json copy matches it
+#   6. every agent the dispatch tables route to exists on disk
+#   7. home/CLAUDE.md stays under its line cap — the shrink is one-way
+#   8. every hook is executable, syntactically valid and shellcheck-clean
+#
+# Why the last four are gates rather than conventions: every governance rule in
+# this harness is either a gate at the moment of action or an invariant about
+# the harness's own configuration, and an invariant nobody checks decays exactly
+# like the prose it replaced. The observed decay modes are all listed above —
+# guidance documents growing back after a shrink, dispatch tables naming agents
+# that no longer exist, enforcement scripts present but not executable,
+# machine-local keys creeping back into shared settings.
+#
 # Exits non-zero (and lists each problem) if anything fails. Used by CI.
+#
+# Usage: validate-config.sh [--fix]
+#   --fix   rewrite the generated README component inventory in place instead of
+#           only reporting that it has drifted.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 fail=0
+fix=0
+
+# home/CLAUDE.md is read in full at the start of every session in every project,
+# so its length is a budget, not a preference. Phase 3 shrank it from prose
+# governance to a pointer list; this cap is what stops it growing back.
+CLAUDE_MD_MAX_LINES=60
+
+for arg in "$@"; do
+  case "$arg" in
+    --fix) fix=1 ;;
+    -h|--help) sed -n '2,28p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
 
 echo "== JSON =="
 # Examples live at the repo root (legacy) and under home/ (projected config).
-for f in ./*.example.json home/*.example.json home/settings.base.json; do
+# .claude/gate.json is the repo's own protected-path declaration: the gate fails
+# OPEN when it cannot parse it, so a typo there silently disables the gate
+# rather than announcing itself. That makes its syntax a CI concern.
+for f in ./*.example.json home/*.example.json home/settings.base.json .claude/gate.json; do
   [ -e "$f" ] || continue
   if jq empty "$f" >/dev/null 2>&1; then
     echo "ok:   $f"
@@ -217,6 +253,43 @@ while IFS= read -r -d '' f; do
   fi
 done < <(find home/agents -name '*.md' -print0)
 
+# A skill without frontmatter is invisible: Claude Code discovers skills by
+# their name/description, so a SKILL.md missing either is installed, inert, and
+# silently never invoked — the same failure as a dispatch table naming an agent
+# that does not exist, one level down. Phase 4 moves processes out of CLAUDE.md
+# and into skills, which makes this the load-bearing check for all of them.
+echo "== Skill frontmatter =="
+skills_found=0
+while IFS= read -r -d '' f; do
+  skills_found=$((skills_found + 1))
+  serr=0
+  if [ "$(head -n1 "$f")" != "---" ]; then
+    echo "FAIL: $f missing opening '---' frontmatter fence"
+    serr=1
+  fi
+  fm="$(awk 'NR==1 && $0=="---"{infm=1; next} infm && /^---[[:space:]]*$/{exit} infm{print}' "$f")"
+  for key in name description; do
+    if ! grep -qE "^${key}:" <<<"$fm"; then
+      echo "FAIL: $f frontmatter missing '${key}:'"
+      serr=1
+    fi
+  done
+  if [ "$serr" -eq 0 ]; then
+    echo "ok:   $f"
+  else
+    fail=1
+  fi
+done < <(find home/skills -name 'SKILL.md' -print0 2>/dev/null)
+# Every skill directory must actually contain a SKILL.md, or it projects into
+# ~/.claude/skills as a directory Claude Code cannot see.
+while IFS= read -r -d '' d; do
+  if [ ! -f "$d/SKILL.md" ]; then
+    echo "FAIL: $d has no SKILL.md — it would install as an undiscoverable skill"
+    fail=1
+  fi
+done < <(find home/skills -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+[ "$skills_found" -gt 0 ] || echo "note: no skills found under home/skills/"
+
 # These agents are installed into EVERY project, so a bare "#1282" in an agent
 # file is not merely unhelpful elsewhere — it silently resolves to a DIFFERENT
 # issue in whatever repo the agent is running in. Portable instructions must not
@@ -224,7 +297,12 @@ done < <(find home/agents -name '*.md' -print0)
 # fully qualify it as owner/repo#N); the project-specific incident log belongs in
 # that project's own .claude/CLAUDE.md. Fenced code blocks are exempt so worked
 # examples can still show "#123 Fix login timeout".
-echo "== Portable agents: no project-specific issue refs =="
+#
+# The scan covers everything that ships to a project — agents, skills, hooks and
+# the global CLAUDE.md — not just agents/: a rule that only holds for the subset
+# of the harness that existed when the rule was written is not an invariant.
+PORTABLE_PATHS=(home/agents home/skills home/hooks home/CLAUDE.md templates)
+echo "== Portable config: no project-specific issue refs =="
 refs=0
 while IFS= read -r -d '' f; do
   hits="$(awk 'BEGIN{fence=0} /^[[:space:]]*```/{fence=!fence; next} !fence && /(^|[^A-Za-z0-9_\/])#[0-9]{2,}/{print NR": "$0}' "$f")"
@@ -234,11 +312,11 @@ while IFS= read -r -d '' f; do
     done <<<"$hits"
     refs=1
   fi
-done < <(find home/agents templates -name '*.md' -print0)
+done < <(find "${PORTABLE_PATHS[@]}" -type f \( -name '*.md' -o -name '*.sh' \) -print0)
 if [ "$refs" -eq 0 ]; then
-  echo "ok:   no bare issue refs in home/agents/ or templates/"
+  echo "ok:   no bare issue refs in ${PORTABLE_PATHS[*]}"
 else
-  echo "      ^ portable agent files must not cite another project's issue numbers."
+  echo "      ^ portable config must not cite another project's issue numbers."
   fail=1
 fi
 
@@ -249,7 +327,7 @@ fi
 # project's data-access rules", "boot the service container", "the release
 # channel's secret-injection mechanism". A line that deliberately lists several
 # stacks as examples can opt out with a trailing <!-- stack-list --> marker.
-echo "== Portable agents: no single-stack assumptions =="
+echo "== Portable config: no single-stack assumptions =="
 stack=0
 while IFS= read -r -d '' f; do
   hits="$(grep -niE 'turrar|pokerslice|firestore|firebase|pubspec|riverpod|cocoapods|xcode|gradle|flutter|dart-define|\bAVD\b' "$f" | grep -v 'stack-list' || true)"
@@ -257,9 +335,9 @@ while IFS= read -r -d '' f; do
     while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
     stack=1
   fi
-done < <(find home/agents templates -name '*.md' -print0)
+done < <(find "${PORTABLE_PATHS[@]}" -type f \( -name '*.md' -o -name '*.sh' \) -print0)
 if [ "$stack" -eq 0 ]; then
-  echo "ok:   no single-stack assumptions in home/agents/ or templates/"
+  echo "ok:   no single-stack assumptions in ${PORTABLE_PATHS[*]}"
 else
   echo "      ^ these files ship to every project; describe the concept, not one stack."
   fail=1
@@ -283,6 +361,180 @@ else
   while IFS= read -r a; do
     [ -n "$a" ] && echo "FAIL: README tree lists $a, which does not exist on disk"
   done < <(comm -13 <(echo "$disk_agents") <(echo "$readme_agents"))
+  fail=1
+fi
+
+# The README's component inventory is GENERATED between markers. A hand-kept
+# list of what ships is a list that is wrong within two PRs; regenerating it and
+# failing on the diff makes "the docs describe the harness" an invariant instead
+# of an intention. Run `bash scripts/validate-config.sh --fix` to resync.
+# shellcheck disable=SC2016  # the backticks here are markdown, not substitution
+render_components() {
+  local f d
+  printf '<!-- components:begin -->\n'
+  printf '<!-- Generated by `bash scripts/validate-config.sh --fix`. Do not edit by hand. -->\n'
+  printf '\n**Agents** (`home/agents/`) — dispatched by classification\n\n'
+  while IFS= read -r f; do
+    printf -- '- `%s`\n' "${f#home/agents/}"
+  done < <(find home/agents -name '*.md' | LC_ALL=C sort)
+  printf '\n**Hooks** (`home/hooks/`) — governance mechanisms, wired in `settings.base.json`\n\n'
+  while IFS= read -r f; do
+    printf -- '- `%s`\n' "${f#home/hooks/}"
+  done < <(find home/hooks -name '*.sh' | LC_ALL=C sort)
+  printf '\n**Skills** (`home/skills/`) — processes, invoked by name\n\n'
+  while IFS= read -r d; do
+    printf -- '- `%s`\n' "${d#home/skills/}"
+  done < <(find home/skills -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort)
+  printf '<!-- components:end -->\n'
+}
+
+echo "== README component inventory (generated) =="
+if ! grep -qx '<!-- components:begin -->' README.md || ! grep -qx '<!-- components:end -->' README.md; then
+  echo "FAIL: README.md is missing the <!-- components:begin --> / <!-- components:end --> markers"
+  fail=1
+else
+  current_block="$(awk '/^<!-- components:begin -->$/{f=1} f{print} /^<!-- components:end -->$/{if (f) exit}' README.md)"
+  expected_block="$(render_components)"
+  if [ "$current_block" = "$expected_block" ]; then
+    echo "ok:   README component inventory is current"
+  elif [ "$fix" -eq 1 ]; then
+    tmp_block="$(mktemp)"
+    tmp_readme="$(mktemp)"
+    printf '%s\n' "$expected_block" >"$tmp_block"
+    awk -v blockfile="$tmp_block" '
+      /^<!-- components:begin -->$/ { while ((getline line < blockfile) > 0) print line; skip=1; next }
+      /^<!-- components:end -->$/   { skip=0; next }
+      !skip { print }
+    ' README.md >"$tmp_readme" && mv "$tmp_readme" README.md
+    rm -f "$tmp_block"
+    echo "ok:   README component inventory regenerated (--fix)"
+  else
+    echo "FAIL: the README component inventory has drifted from the tree:"
+    diff <(printf '%s\n' "$current_block") <(printf '%s\n' "$expected_block") \
+      | sed 's/^/      /'
+    echo "      fix with: bash scripts/validate-config.sh --fix"
+    fail=1
+  fi
+fi
+
+# A dispatch table naming an agent that does not exist routes work into a void:
+# the orchestrator reports a dispatch, nothing runs, and the failure looks like
+# a silent no-op rather than a missing file. Both tables that name agents are
+# checked — the orchestrator's classification table and the per-agent
+# specialization table in the shared consumption contract.
+echo "== Dispatch tables route only to agents that exist =="
+dispatch_names="$(
+  {
+    awk -F'|' '/^\| *Classification *\| *Agent\(s\) *\|/ {f=1; next}
+               f && /^\|/ {print $3}
+               f && !/^\|/ {exit}' home/agents/orchestration/orchestrator.md
+    awk -F'|' '/^\| *Agent *\| *Consumes *\| *Produces *\|/ {f=1; next}
+               f && /^\|/ {print $2}
+               f && !/^\|/ {exit}' docs/agent-conventions.md
+  } | tr ',' '\n' | tr -d ' `' | grep -vE '^-*$' | LC_ALL=C sort -u
+)"
+if [ -z "$dispatch_names" ]; then
+  echo "FAIL: found no dispatch table to validate — the extraction has drifted from the tables"
+  fail=1
+else
+  dispatch_missing=0
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    if [ -n "$(find home/agents -name "${a}.md" -print -quit)" ]; then
+      echo "ok:   dispatch target $a"
+    else
+      echo "FAIL: dispatch tables route to '$a', which has no file under home/agents/"
+      dispatch_missing=1
+    fi
+  done <<<"$dispatch_names"
+  [ "$dispatch_missing" -eq 0 ] || fail=1
+fi
+
+# home/CLAUDE.md is read in full at the start of every session in every project.
+# Phase 3 replaced its prose governance with mechanisms (the hooks) and shrank it
+# to a pointer list; without a cap it grows straight back, because adding "one
+# more paragraph" is always locally reasonable.
+echo "== home/CLAUDE.md line cap =="
+if [ ! -f home/CLAUDE.md ]; then
+  echo "FAIL: home/CLAUDE.md not found"
+  fail=1
+else
+  claude_md_lines="$(wc -l <home/CLAUDE.md | tr -d ' ')"
+  if [ "$claude_md_lines" -le "$CLAUDE_MD_MAX_LINES" ]; then
+    echo "ok:   home/CLAUDE.md is $claude_md_lines lines (cap $CLAUDE_MD_MAX_LINES)"
+  else
+    echo "FAIL: home/CLAUDE.md is $claude_md_lines lines, over its $CLAUDE_MD_MAX_LINES-line cap"
+    echo "      Governance belongs in a mechanism (a hook, a validator check, a skill), not in"
+    echo "      more prose here. Name the mechanism that replaces what you were about to add."
+    fail=1
+  fi
+fi
+
+# A hook that is present but not executable is worse than a missing hook: the
+# settings block advertises the protection, and nothing enforces it. Same for one
+# that is present, executable and syntactically broken — Claude Code sees a
+# non-zero exit or none at all, and the failure mode is silent.
+echo "== Hooks are executable, syntactically valid and shellcheck-clean =="
+hooks_found=0
+while IFS= read -r -d '' f; do
+  hooks_found=$((hooks_found + 1))
+  herr=0
+  if [ ! -x "$f" ]; then
+    echo "FAIL: $f is not executable — the hook would be wired up but never run"
+    herr=1
+  fi
+  if ! bash -n "$f" 2>/dev/null; then
+    echo "FAIL: $f is not valid bash:"
+    bash -n "$f" 2>&1 | sed 's/^/      /'
+    herr=1
+  fi
+  if command -v shellcheck >/dev/null 2>&1; then
+    if ! sc_out="$(shellcheck "$f" 2>&1)"; then
+      echo "FAIL: $f is not shellcheck-clean:"
+      printf '%s\n' "$sc_out" | sed 's/^/      /'
+      herr=1
+    fi
+  fi
+  [ "$herr" -eq 0 ] && echo "ok:   $f"
+  [ "$herr" -eq 0 ] || fail=1
+done < <(find home/hooks -name '*.sh' -print0)
+if [ "$hooks_found" -eq 0 ]; then
+  echo "FAIL: no hooks found under home/hooks/ — the governance mechanisms are gone"
+  fail=1
+fi
+command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck not installed; hook lint skipped locally (CI runs it)"
+
+# Every hook the shipped settings wire up must exist and be executable, and every
+# hook that exists should be wired up — an unreferenced hook is a mechanism
+# nobody is running.
+echo "== Shipped hooks are wired into home/settings.base.json =="
+wired="$(jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' home/settings.base.json 2>/dev/null \
+  | sed 's#.*/##' | LC_ALL=C sort -u)"
+on_disk="$(find home/hooks -name '*.sh' -exec basename {} \; | grep -v '^lib.sh$' | LC_ALL=C sort -u)"
+if [ "$wired" = "$on_disk" ]; then
+  echo "ok:   settings.base.json wires up exactly the hooks in home/hooks/"
+else
+  while IFS= read -r h; do
+    [ -n "$h" ] && echo "FAIL: home/hooks/$h exists but no settings.base.json hook entry runs it"
+  done < <(comm -23 <(printf '%s\n' "$on_disk") <(printf '%s\n' "$wired"))
+  while IFS= read -r h; do
+    [ -n "$h" ] && echo "FAIL: settings.base.json runs '$h', which is not in home/hooks/"
+  done < <(comm -13 <(printf '%s\n' "$on_disk") <(printf '%s\n' "$wired"))
+  fail=1
+fi
+
+# This repo's own protected-path declaration. The gate fails open on a
+# declaration it cannot understand, so "well-formed" has to be checked here or
+# nowhere.
+echo "== Gate configuration (.claude/gate.json) =="
+if [ ! -f .claude/gate.json ]; then
+  echo "FAIL: .claude/gate.json not found — this repo would declare no protected paths"
+  fail=1
+elif jq -e '(.protected | type == "array") and (.protected | length > 0)
+            and (.protected | map(type == "string") | all)' .claude/gate.json >/dev/null 2>&1; then
+  echo "ok:   .claude/gate.json declares $(jq '.protected | length' .claude/gate.json) protected path patterns"
+else
+  echo "FAIL: .claude/gate.json needs a non-empty 'protected' array of glob strings"
   fail=1
 fi
 

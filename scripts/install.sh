@@ -132,11 +132,20 @@ collect_runtime_entries() {
     # etc.), not runtime state — it belongs to the checkout, not the user's
     # ~/.claude. It is git-ignored (see .gitignore) purely so a still-symlinked
     # legacy checkout can never commit it, which otherwise makes it
-    # indistinguishable from genuine runtime leakage here. Exclude only the
-    # exact root entry; a nested foo/.claude is out of scope.
+    # indistinguishable from genuine runtime leakage here. Exclude the root
+    # entry and anything under it; a nested foo/.claude is out of scope.
+    #
+    # The 'anything under it' half is load-bearing since Phase 3: .gitignore now
+    # says '.claude/*' with a '!.claude/gate.json' exception (the protected-path
+    # declaration has to be tracked), and git reports the ignored CHILDREN
+    # individually rather than collapsing them into one '.claude/' entry. Matching
+    # only the exact root would make every project-local .claude file — and the
+    # per-worktree wi-context.json marker — read as runtime leakage.
     path="${rec:3}"
     path="${path%/}"
-    [ "$path" = ".claude" ] && continue
+    case "$path" in
+      .claude|.claude/*) continue ;;
+    esac
     RUNTIME_ENTRIES+=("$rec")
   done <"$out"
   rm -f "$out" "$err"
