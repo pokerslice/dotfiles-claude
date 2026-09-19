@@ -115,15 +115,18 @@ byte-identical — resync with `cp home/settings.base.json settings.json`.
 
 ### MCP credentials
 
-`install.sh` registers the Azure DevOps MCP server with the PAT **by reference**
-(`"AZURE_DEVOPS_PAT": "${AZURE_DEVOPS_PAT}"`), never by value, so the token appears neither in
-the process table nor in `~/.claude.json`; `~/.claude/secrets.env` stays the only copy. The
-variable must therefore be present in the environment Claude Code launches in:
+`install.sh` registers the Azure DevOps MCP server with `AZURE_DEVOPS_AUTH_METHOD=azure-cli`
+(AB#522): the server authenticates using your locally logged-in `az` CLI session rather than a
+stored token, so there is no secret in the registration JSON, the process table, or
+`~/.claude.json` at all. The prerequisite is an active session:
 
 ```bash
-# in your shell rc — exports just this one variable
-export AZURE_DEVOPS_PAT="$(bash ~/git/dotfiles-claude/scripts/secret-env.sh AZURE_DEVOPS_PAT)"
+az login
 ```
+
+Sessions are cached under `~/.azure` and persist across shells and terminal restarts, so this
+is a one-time step per machine (until the token expires). `install.sh` warns — but does not
+fail — if no session is detected at registration time.
 
 `scripts/secret-env.sh` **parses** `~/.claude/secrets.env` and prints one requested value.
 Do **not** use `set -a; . ~/.claude/secrets.env; set +a`: sourcing *executes* the file at
@@ -207,9 +210,14 @@ delivered requirement's delivery record. It:
 
 The write-back is **board-platform-agnostic** (`BOARD_PLATFORM=azuredevops` today;
 JIRA/GitHub adapters can be added later) and runs via `scripts/record-verification.sh`.
-For Azure DevOps it requires a repo secret **`AZURE_DEVOPS_PAT`** with work-item write
-scope. Until the secret is configured, the write-back runs in safe dry-run mode (logs
-intended updates, exits 0, does not fail the release).
+For Azure DevOps, the `release` and `detect-candidates` workflows authenticate via GitHub
+OIDC federation (`azure/login@v2` using the `AZURE_CLIENT_ID`/`AZURE_TENANT_ID` repo
+variables, no secret) to a federated Entra service principal scoped to work-item write
+access — see `scripts/boards/azuredevops.sh`'s `_resolve_auth` (AB#522). The repo secret
+**`AZURE_DEVOPS_PAT`** is retired as of the first green OIDC release run; it is kept only
+as a legacy fallback for the board adapter where the `az` CLI is unavailable. Until either
+credential is available, the write-back runs in safe dry-run mode (logs intended updates,
+exits 0, does not fail the release).
 
 ### Installing a released version
 

@@ -16,6 +16,19 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# _has_credential — mirror scripts/boards/azuredevops.sh's _resolve_auth probe:
+# proceed if either an AAD bearer token is obtainable via the logged-in az CLI
+# session, or the legacy PAT fallback is set. Neither present -> dry-run/skip.
+_has_credential() {
+  if [ "${AZDO_DISABLE_AAD:-}" != "1" ] && command -v az >/dev/null 2>&1; then
+    if az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 \
+        --query accessToken -o tsv >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  [ -n "${AZURE_DEVOPS_EXT_PAT:-}" ]
+}
+
 # Load process profile first (needed by port.sh)
 # shellcheck source=/dev/null
 if ! source "${SCRIPT_DIR}/boards/load-process.sh"; then
@@ -27,7 +40,7 @@ fi
 # shellcheck source=/dev/null
 if ! source "${SCRIPT_DIR}/boards/port.sh" 2>/dev/null; then
   # Config loading failed - check if it's a credential issue
-  if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+  if ! _has_credential; then
     echo "detect-candidates: no credential, skipping" >&2
     exit 0
   fi
@@ -35,8 +48,8 @@ if ! source "${SCRIPT_DIR}/boards/port.sh" 2>/dev/null; then
   exit 1
 fi
 
-# Check for PAT - if missing, log and exit cleanly
-if [ -z "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+# Check for credentials (AAD session or legacy PAT) - if neither, log and exit cleanly
+if ! _has_credential; then
   echo "detect-candidates: no credential, skipping" >&2
   exit 0
 fi

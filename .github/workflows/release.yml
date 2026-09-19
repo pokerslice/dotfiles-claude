@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write   # create tags and GitHub Releases
+  id-token: write   # OIDC federation to Azure AD (azure/login) for board write-back
 
 concurrency:
   group: release
@@ -45,10 +46,17 @@ jobs:
           git push origin "$version"
           gh release create "$version" --title "$version" --generate-notes
 
+      - name: Azure login (OIDC)
+        if: steps.ver.outputs.version != 'none'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
       - name: Record verification on requirement deliveries
         if: steps.ver.outputs.version != 'none'
         env:
-          AZURE_DEVOPS_EXT_PAT: ${{ secrets.AZURE_DEVOPS_PAT }}
           BOARD_PLATFORM: azuredevops
         run: |
           version="${{ steps.ver.outputs.version }}"
@@ -59,7 +67,7 @@ jobs:
           git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
           export PATH="/tmp/bats/bin:$PATH"
 
-          # Run verification write-back (safe dry-run if AZURE_DEVOPS_PAT secret not set)
+          # Run verification write-back (safe dry-run if no AAD/PAT credential is available)
           bash scripts/record-verification.sh \
             --version "$version" \
             --platform azuredevops \

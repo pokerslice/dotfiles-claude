@@ -141,7 +141,11 @@ EOF
   [ "$status" -ne 0 ]
 }
 
-@test "install.sh registers the MCP server without writing the PAT into the config" {
+@test "install.sh registers the MCP server without writing any secret into the config" {
+  # AB#522: the azure-devops MCP now authenticates via a locally logged-in
+  # `az` CLI session (AZURE_DEVOPS_AUTH_METHOD=azure-cli) instead of a
+  # by-reference PAT — there is no secret to keep out of the config anymore,
+  # but the assertion that none appears still holds.
   command -v claude >/dev/null 2>&1 || skip "claude CLI not on PATH"
   bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
 
@@ -159,9 +163,11 @@ EOF2
   # registered at all…
   run jq -e '.mcpServers."azure-devops"' "$FAKE_HOME/.claude.json"
   [ "$status" -eq 0 ]
-  # …by reference, never by value
-  run jq -r '.mcpServers."azure-devops".env.AZURE_DEVOPS_PAT' "$FAKE_HOME/.claude.json"
-  [ "$output" = '${AZURE_DEVOPS_PAT}' ]
+  # …with azure-cli auth, no PAT key at all
+  run jq -r '.mcpServers."azure-devops".env.AZURE_DEVOPS_AUTH_METHOD' "$FAKE_HOME/.claude.json"
+  [ "$output" = 'azure-cli' ]
+  run jq -e '.mcpServers."azure-devops".env.AZURE_DEVOPS_PAT' "$FAKE_HOME/.claude.json"
+  [ "$status" -ne 0 ]
   # the secret appears nowhere in the written config
   run grep -qF "$secret" "$FAKE_HOME/.claude.json"
   [ "$status" -ne 0 ]
@@ -288,6 +294,9 @@ EOF2
                | grep -vEi 'do([[:space:]]|\*)*not|don.t|never|without|instead of'"
   [ "$status" -ne 0 ]
 
+  # AB#522: install.sh's azure-devops MCP registration no longer exports any
+  # secret (AZURE_DEVOPS_AUTH_METHOD=azure-cli needs none), so install.sh no
+  # longer has a reason to point at secret-env.sh. The tool itself, and its
+  # general-purpose documentation, still stand for other secrets (e.g. FIGMA_PAT).
   grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
-  grep -qF 'secret-env.sh' "${REPO_ROOT}/scripts/install.sh"
 }

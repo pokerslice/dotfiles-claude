@@ -495,7 +495,7 @@ register_mcp() {
   # --dry-run must not read or act on secrets at all: announce and stop. This
   # keeps dry-run pure even without --no-mcp.
   if ! do_apply; then
-    act "register azure-devops MCP (user scope, $AZDO_MCP_PKG) if secrets.env carries a PAT"
+    act "register azure-devops MCP (user scope, $AZDO_MCP_PKG) using the azure-cli session"
     say ""
     return 0
   fi
@@ -507,45 +507,47 @@ register_mcp() {
     return 0
   fi
 
-  local pat org project
-  pat="$(read_env_value "$secrets" AZURE_DEVOPS_PAT)"
+  local org project
   org="$(read_env_value "$secrets" AZURE_DEVOPS_ORG_URL)"
   project="$(read_env_value "$secrets" AZURE_DEVOPS_DEFAULT_PROJECT)"
 
-  case "$pat" in
-    ""|YOUR-PAT-TOKEN-HERE)
-      warn "AZURE_DEVOPS_PAT not set in secrets.env — skipping azure-devops MCP"
-      say ""
-      return 0
-      ;;
-  esac
+  if [ -z "$org" ] || [ -z "$project" ]; then
+    warn "AZURE_DEVOPS_ORG_URL/AZURE_DEVOPS_DEFAULT_PROJECT not set in secrets.env — skipping azure-devops MCP"
+    say ""
+    return 0
+  fi
+
+  # Prerequisite is now an authenticated az CLI session, not a stored PAT.
+  # Warn (don't fail install) if none is present — the MCP server will simply
+  # be unable to authenticate until the user runs `az login`.
+  if command -v az >/dev/null 2>&1 && az account show >/dev/null 2>&1; then
+    : # az CLI session present
+  else
+    warn "no active 'az login' session detected — azure-devops MCP will be registered but cannot authenticate until you run 'az login'"
+  fi
 
   act "register azure-devops MCP (user scope, $AZDO_MCP_PKG)"
   # Idempotent: drop any prior user-scope registration, then add.
   claude mcp remove azure-devops --scope user >/dev/null 2>&1 || true
 
-  # The PAT is registered BY REFERENCE ("${AZURE_DEVOPS_PAT}"), never by value.
-  # `claude mcp add -e AZURE_DEVOPS_PAT=<secret>` put the token in argv, where
-  # every user on the box can read it out of the process table, and then stored
-  # it in plaintext in ~/.claude.json. With the reference form the secret
-  # appears in neither: Claude Code expands ${VAR} from the environment when it
-  # launches the server, so ~/.claude/secrets.env (0600) stays the only copy.
-  # AZURE_DEVOPS_AUTH_METHOD=pat is required — without it the server ignores the
-  # PAT and falls back to interactive auth, which fails headless.
+  # No secret is registered at all: AZURE_DEVOPS_AUTH_METHOD=azure-cli tells
+  # the MCP server to authenticate using the locally logged-in `az` CLI
+  # session (device-code/browser login once, cached token thereafter), the
+  # same mechanism CI uses via OIDC federation (see .github/workflows/*.yml
+  # and scripts/boards/azuredevops.sh's _resolve_auth). There is nothing here
+  # to leak into argv or ~/.claude.json.
   local mcp_json
   mcp_json="$(jq -n --arg pkg "$AZDO_MCP_PKG" --arg org "$org" --arg project "$project" \
     '{command:"npx", args:["-y",$pkg], env:{
         AZURE_DEVOPS_ORG_URL:$org,
-        AZURE_DEVOPS_PAT:"${AZURE_DEVOPS_PAT}",
         AZURE_DEVOPS_DEFAULT_PROJECT:$project,
-        AZURE_DEVOPS_AUTH_METHOD:"pat"}}')"
+        AZURE_DEVOPS_AUTH_METHOD:"azure-cli"}}')"
   if claude mcp add-json azure-devops --scope user "$mcp_json" >/dev/null 2>&1; then
-    ok "azure-devops MCP registered (PAT by reference, not by value)"
-    say "  NOTE: AZURE_DEVOPS_PAT must be present in the environment Claude Code"
-    say "  launches in, or the server cannot authenticate. Add to your shell rc:"
-    say "      export AZURE_DEVOPS_PAT=\"\$(bash $REPO_DIR/scripts/secret-env.sh AZURE_DEVOPS_PAT)\""
-    say "  (Do NOT use 'set -a; . ~/.claude/secrets.env' — that executes the file"
-    say "   at every shell start and exports every key to every process.)"
+    ok "azure-devops MCP registered (azure-cli auth, no stored secret)"
+    say "  NOTE: keep an active 'az login' session in the environment Claude Code"
+    say "  launches in, or the server cannot authenticate. Run:"
+    say "      az login"
+    say "  Sessions persist across shells once logged in (cached under ~/.azure)."
   else
     bad "claude mcp add-json failed for azure-devops — register it by hand"
   fi
