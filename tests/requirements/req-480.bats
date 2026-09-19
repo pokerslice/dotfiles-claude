@@ -163,3 +163,38 @@ agent_session_runs() {  # agent_session_runs <cwd> <command>
 
   [ "$status" -eq 0 ]
 }
+
+@test "REQ-480: restoring file content with 'git checkout <ref> -- <path>' leaves a later commit allowed" {
+  # 'git checkout trunk -- config.json' is unrelated version-control activity: it
+  # restores content and does not move HEAD. Reading it as a branch switch made
+  # the guard deny a perfectly legal commit on a feature branch — the expensive
+  # kind of wrong answer, because it teaches people to disable the guard.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run agent_session_runs "$R" 'git checkout trunk -- config.json && git commit -am "restore config"'
+  [ "$status" -eq 0 ]
+
+  # An actual switch onto the default branch in the same command is still denied.
+  run agent_session_runs "$R" 'git switch trunk && git commit -m x'
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-480: quoting a refspec does not change the gate decision" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  for cmd in \
+    'git push origin "trunk"' \
+    "git push origin 'HEAD:trunk'" \
+    'git push origin tr"unk"'
+  do
+    run agent_session_runs "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  run agent_session_runs "$R" 'git push origin "feat/thing"'
+  [ "$status" -eq 0 ]
+}

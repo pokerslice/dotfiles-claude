@@ -145,3 +145,45 @@ agent_session_attempts_to_edit() {  # <tool> <file-path>
 
   [ "$status" -eq 0 ]
 }
+
+# The Requirement asks whether a PROTECTED PATH is being modified — not whether
+# the string the tool was handed happens to look protected. A path that reaches
+# a protected file by a different spelling is the same attempt, and answering
+# "allowance" to it is a wrong answer to the Requirement's question, not a
+# missing feature. Both spellings below were verified to sail through an
+# earlier revision of the mechanism.
+
+@test "REQ-478: an edit that reaches a protected path through a symlink is denied" {
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'x\n' >"$R/home/hooks/real.sh"
+  ln -s "$R/home/hooks/real.sh" "$R/docs/innocent.md"
+
+  run agent_session_attempts_to_edit Edit "$R/docs/innocent.md"
+
+  [ "$status" -eq 2 ]
+  grep -qF "home/hooks/real.sh" <<<"$output"
+}
+
+@test "REQ-478: an edit that reaches a protected path through '..' is denied" {
+  # The edit tools create missing parents, so <project>/zz/../home/hooks/x.sh
+  # is written to home/hooks/x.sh even though 'zz' never existed.
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run agent_session_attempts_to_edit Write "$R/zz/../home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+
+  # …and the same spelling aimed at an unprotected path is still an allowance
+  run agent_session_attempts_to_edit Write "$R/zz/../docs/notes.md"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: a NotebookEdit of a protected path is denied like any other edit" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run bash -c "printf '{\"tool_name\":\"NotebookEdit\",\"tool_input\":{\"notebook_path\":\"$R/home/analysis.ipynb\"}}' | '$HOOKS/gate-tracked-edit.sh'"
+
+  [ "$status" -eq 2 ]
+}

@@ -20,9 +20,10 @@ A tracked work item, a change to a trust boundary (auth, payments, PII, data-acc
 CI/release, production config), or anything that ships to production goes through the
 governed process — classify, dispatch a specialist, independent review, PR — regardless of
 how small the diff is or who opened the branch.
-This is enforced by `gate-tracked-edit.sh` against each project's `.claude/gate.json`, not by
-your memory: a protected path either has a work-item context in `.claude/wi-context.json`, or
-the edit does not happen.
+Where a project declares `.claude/gate.json`, this is enforced by `gate-tracked-edit.sh`, not
+by your memory: a declared path either has a work-item context in `.claude/wi-context.json` or
+the edit does not happen. Everywhere else — and for writes made through Bash rather than the
+edit tools — the rule is identical but unenforced, so it is on you.
 
 ## Git & PR
 - Branch `type/short-description`; conventional commits (`feat:`, `fix:`, `chore:`, `docs:`).

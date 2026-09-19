@@ -565,3 +565,274 @@ log_lines() {
   [ "$status" -eq 0 ]
   grep -qF "wi-context.json" <<<"$output"
 }
+
+# ---------------------------------------------------------------------------
+# Review round 2 — regressions for defects found by independent review. Each
+# case below was a VERIFIED bypass or false positive against the first
+# revision of these hooks, not a hypothetical.
+# ---------------------------------------------------------------------------
+
+@test "REQ-478: a symlink whose LEAF points at a protected file is judged as that file" {
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'x\n' >"$R/home/hooks/real.sh"
+  ln -s "$R/home/hooks/real.sh" "$R/docs/innocent.md"
+
+  run gate Edit "$R/docs/innocent.md"
+  [ "$status" -eq 2 ]
+  grep -qF "home/hooks/real.sh" <<<"$output"
+}
+
+@test "REQ-478: a symlink from OUTSIDE the project into a protected path is judged as that path" {
+  # The shape that matters: ~/.claude/CLAUDE.md is a symlink into the repo's
+  # home/CLAUDE.md, so editing the runtime alias edits the protected source.
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'y\n' >"$R/home/CLAUDE.md"
+  mkdir -p "$FAKE_HOME/.claude"
+  ln -s "$R/home/CLAUDE.md" "$FAKE_HOME/.claude/CLAUDE.md"
+
+  run gate Edit "$FAKE_HOME/.claude/CLAUDE.md"
+  [ "$status" -eq 2 ]
+  grep -qF "home/CLAUDE.md" <<<"$output"
+}
+
+@test "REQ-478: '..' through a non-existent directory is collapsed before matching" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run gate Write "$R/zz/../home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+
+  run gate Write "$R/zz/../docs/notes.md"
+  [ "$status" -eq 0 ]
+
+  run gate Write "$R/./home/./hooks/../hooks/x.sh"
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-478: a path that cannot be resolved at all fails CLOSED" {
+  R="$WORK/gated"
+  mkproject "$R"
+  ln -s "$R/docs/loop-b" "$R/docs/loop-a"
+  ln -s "$R/docs/loop-a" "$R/docs/loop-b"
+
+  run gate Edit "$R/docs/loop-a"
+  [ "$status" -eq 2 ]
+  grep -qF "could not be safely resolved" <<<"$output"
+}
+
+@test "REQ-478: a NotebookEdit is gated like any other edit" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run bash -c "printf '{\"tool_name\":\"NotebookEdit\",\"tool_input\":{\"notebook_path\":\"$R/home/a.ipynb\"}}' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 2 ]
+
+  run jq -e 'select(.path == "home/a.ipynb") | .event == "deny"' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: the settings wire NotebookEdit into the gate's matcher" {
+  run jq -e '[.hooks.PreToolUse[] | select(.hooks[].command | test("gate-tracked-edit"))]
+             | .[0].matcher | test("NotebookEdit")' "${REPO_ROOT}/home/settings.base.json"
+  [ "$status" -eq 0 ]
+}
+
+@test "the hooks contain no bash 4+ construct (macOS /bin/bash is 3.2 and fails OPEN on one)" {
+  run grep -rnE '^[^#]*(declare|local|typeset)[[:space:]]+-[A-Za-z]*A|^[^#]*(mapfile|readarray)[[:space:]]' \
+    "${REPO_ROOT}/home/hooks"
+  [ "$status" -ne 0 ]
+}
+
+@test "REQ-480: the guard still denies under bash 3.2, where a bash 4 construct would fail open" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  [ -x /bin/bash ] || skip "no /bin/bash on this platform"
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git commit -m x\"}}' | ( cd '$R' && /bin/bash '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}' | ( cd '$R' && /bin/bash '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: 'git checkout <ref> -- <pathspec>' is a content restore, not a branch switch" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run guard "$R" 'git checkout trunk -- config.json && git commit -am "restore"'
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+
+  # without the pathspec separator it is a switch, and still denied
+  run guard "$R" 'git checkout trunk && git commit -m x'
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-480: quotes around a refspec do not change the decision" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  for cmd in \
+    'git push origin "trunk"' \
+    "git push origin 'HEAD:trunk'" \
+    'git push origin tr"unk"' \
+    'git push "--all" origin'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  run guard "$R" 'git push origin "feat/thing"'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: an explicit override is honored by the branch guard and recorded" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git commit -m x\"}}' | ( cd '$R' && CLAUDE_GATE_OVERRIDE=1 '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 0 ]
+
+  run jq -e 'select(.hook == "guard-default-branch") | .event == "override"' "$LOG"
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 1 ]
+}
+
+@test "REQ-479: without jq the hooks allow, say so loudly, and still record the fault" {
+  # Verified failure: with jq off PATH every hook exited 0 with no stderr and no
+  # log line — governance silently absent. The fallback record is built without
+  # jq, from static strings only.
+  BIN="$WORK/bin"
+  mkdir -p "$BIN"
+  for t in bash date mkdir git cat readlink dirname basename ls chmod grep sed wc tr head env; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$BIN/$t"
+  done
+  [ ! -e "$BIN/jq" ]
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run bash -c "printf '{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$R/home/hooks/x.sh\"}}' | env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 0 ]
+  grep -qF "jq is not on PATH" <<<"$output"
+  grep -qF "INERT" <<<"$output"
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git commit -m x\"}}' | ( cd '$R' && env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 0 ]
+  grep -qF "INERT" <<<"$output"
+
+  run bash -c "printf '{}' | ( cd '$R' && env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/session-context.sh' )"
+  [ "$status" -eq 0 ]
+  grep -qF "INERT" <<<"$output"
+
+  # two fault records (the SessionStart advisory only warns), still valid JSONL
+  [ "$(log_lines)" -eq 2 ]
+  run jq -e -s 'length == 2 and all(.[]; .event == "fault" and (.reason | test("jq")))' "$LOG"
+  [ "$status" -eq 0 ]
+  run bash -c "ls -l '$LOG' | cut -c1-10"
+  [ "$output" = "-rw-------" ]
+}
+
+@test "REQ-479: the evidence log is created private (0600)" {
+  R="$WORK/gated"
+  mkproject "$R"
+  gate Edit "$R/home/hooks/x.sh" || true
+
+  run bash -c "ls -l '$LOG' | cut -c1-10"
+  [ "$output" = "-rw-------" ]
+}
+
+@test "REQ-479: a leading credential env-assignment is redacted from the recorded command" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'GITHUB_TOKEN=ghp_SUPERSECRETVALUE git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  run grep -c "ghp_SUPERSECRETVALUE" "$LOG"
+  [ "$status" -ne 0 ]
+  run jq -r '.detail' "$LOG"
+  grep -qF "GITHUB_TOKEN=[redacted]" <<<"$output"
+  grep -qF "git push origin trunk" <<<"$output"
+}
+
+@test "REQ-479: an oversized command is truncated so every record stays one line" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  big="$(head -c 9000 /dev/zero | tr '\0' 'A')"
+
+  run guard "$R" "git push origin trunk # $big"
+  [ "$status" -eq 2 ]
+
+  [ "$(log_lines)" -eq 1 ]
+  run bash -c "awk '{ if (length(\$0) > m) m = length(\$0) } END { print m }' '$LOG'"
+  [ "$output" -lt 4096 ]
+  run jq -r '.detail' "$LOG"
+  grep -qF "...[truncated]" <<<"$output"
+}
+
+@test "REQ-479: writing the work-item marker is itself recorded" {
+  # The marker is the one file the gate never blocks — writing one is how a
+  # session grants itself protected-path access. Leaving that the quietest path
+  # in the system would make forging a marker cheaper than the logged override.
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run gate Write "$R/.claude/wi-context.json"
+  [ "$status" -eq 0 ]
+
+  run jq -e 'select(.path == ".claude/wi-context.json") | .event == "context"' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "session-context announces an active override FIRST and stops asserting enforcement" {
+  R="$WORK/gated"
+  mkproject "$R"
+  git -C "$R" switch -q -c feat/current
+
+  run bash -c "printf '{\"cwd\":\"$R\"}' | CLAUDE_GATE_OVERRIDE=1 '$HOOKS/session-context.sh'"
+  [ "$status" -eq 0 ]
+  grep -qF "CLAUDE_GATE_OVERRIDE=1 is set" <<<"$output"
+  grep -qF "BYPASSED" <<<"$output"
+  grep -qF "gate-log.jsonl" <<<"$output"
+  # the override banner is the first note, not a footnote
+  first="$(grep -m1 '^- ' <<<"$output")"
+  grep -qF "CLAUDE_GATE_OVERRIDE=1" <<<"$first"
+  # and nothing claims the gate is still enforcing
+  run grep -cF "will be denied" <<<"$output"
+  [ "$status" -ne 0 ]
+}
+
+@test "session-context on the default branch does not claim commits are refused while overridden" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run session "$R"
+  grep -qF "refused by guard-default-branch.sh" <<<"$output"
+
+  run bash -c "printf '{\"cwd\":\"$R\"}' | CLAUDE_GATE_OVERRIDE=1 '$HOOKS/session-context.sh'"
+  [ "$status" -eq 0 ]
+  run grep -cF "refused by guard-default-branch.sh" <<<"$output"
+  [ "$status" -ne 0 ]
+}
+
+@test "the shipped settings deny edit-tool writes to the governance layer's own state" {
+  # One ungated Edit of the generated settings.json, an installed hook, or the
+  # evidence log would disable every gate here — and the log that would have
+  # recorded it.
+  for entry in \
+    'Write(//**/.claude/settings.json)' \
+    'Edit(//**/.claude/settings.json)' \
+    'Write(//**/.claude/hooks/**)' \
+    'Edit(//**/.claude/hooks/**)' \
+    'Write(//**/.claude/gate-log.jsonl)' \
+    'Edit(//**/.claude/gate-log.jsonl)'
+  do
+    run jq -e --arg e "$entry" '.permissions.deny | index($e)' "${REPO_ROOT}/home/settings.base.json"
+    [ "$status" -eq 0 ] || { echo "missing deny entry: $entry"; return 1; }
+  done
+}

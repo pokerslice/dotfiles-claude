@@ -19,6 +19,14 @@ HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 . "$HOOK_DIR/lib.sh"
 
 input="$(cat 2>/dev/null || true)"
+
+# Without jq nothing below can read its inputs, and — far more importantly —
+# neither gate runs at all. Say so and stop; never imply enforcement is active.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "session-context: jq is not on PATH — the tracked-edit gate and the default-branch guard are INERT this session." >&2
+  exit 0
+fi
+
 cwd="$(hook_json_str "$input" '.cwd')"
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 
@@ -27,10 +35,20 @@ top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || exit 0
 
 notes=()
 
+# An overridden gate is a gate that is not running. Announcing it FIRST, and
+# withholding every note that would otherwise assert enforcement, is the whole
+# point: a session that believes it is protected while it is not is worse off
+# than one that knows it is unprotected.
+override=0
+if [ "${CLAUDE_GATE_OVERRIDE:-}" = "1" ]; then
+  override=1
+  notes+=("CLAUDE_GATE_OVERRIDE=1 is set — tracked-edit gate and default-branch guard are BYPASSED this session; bypasses are recorded in ~/.claude/gate-log.jsonl.")
+fi
+
 branch="$(hook_current_branch "$top")" || branch=""
 default="$(hook_default_branch "$top")" || default=""
 
-if [ -n "$branch" ] && [ -n "$default" ] && [ "$branch" = "$default" ]; then
+if [ -n "$branch" ] && [ -n "$default" ] && [ "$branch" = "$default" ] && [ "$override" -eq 0 ]; then
   notes+=("on '$branch', the default branch — commits here are refused by guard-default-branch.sh; branch before you start.")
 fi
 
@@ -51,9 +69,11 @@ gate="$top/.claude/gate.json"
 marker="$top/.claude/wi-context.json"
 if [ -f "$gate" ]; then
   if [ ! -f "$marker" ]; then
-    notes+=("no .claude/wi-context.json — edits to this project's protected paths will be denied until you record the work item you are draining.")
+    [ "$override" -eq 1 ] || \
+      notes+=("no .claude/wi-context.json — edits to this project's protected paths will be denied until you record the work item you are draining.")
   elif ! jq -e 'type == "object" and (.id? | type == "string") and (.id | length > 0)' "$marker" >/dev/null 2>&1; then
-    notes+=(".claude/wi-context.json is present but has no work-item id — protected-path edits will be denied.")
+    [ "$override" -eq 1 ] || \
+      notes+=(".claude/wi-context.json is present but has no work-item id — protected-path edits will be denied.")
   else
     wi_id="$(jq -r '.id' "$marker" 2>/dev/null)"
     wi_branch="$(jq -r '.branch // empty' "$marker" 2>/dev/null)"

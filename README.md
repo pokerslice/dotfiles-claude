@@ -17,28 +17,10 @@ dotfiles-claude/
 │   ├── CLAUDE.md                    # Global instructions for every project
 │   ├── settings.base.json           # Shared settings (no machine-local keys)
 │   ├── settings.machine.example.json # Seed for the untracked ~/.claude/settings.machine.json
-│   ├── agents/
-│   │   ├── orchestration/
-│   │   │   ├── orchestrator.md      # Reads backlog, dispatches agents, tracks progress
-│   │   │   ├── refinement.md        # Authors Stories/Requirements to the board
-│   │   │   ├── retrospective.md     # End-of-drain analysis, opens improvement PRs
-│   │   │   ├── requirements.md      # Authors Requirements + Screenplay acceptance
-│   │   │   └── learnings-capture.md # Writes session learnings back to project CLAUDE.md
-│   │   ├── development/
-│   │   │   ├── feature-builder.md   # Implements features from work items
-│   │   │   ├── debugger.md          # Fixes bugs methodically
-│   │   │   └── refactor-advisor.md  # Behavior-preserving cleanups
-│   │   ├── quality/
-│   │   │   ├── test-writer.md       # Writes tests after feature work
-│   │   │   ├── pr-reviewer.md       # Reviews PRs before merge
-│   │   │   ├── security-reviewer.md # Security pass for sensitive changes
-│   │   │   ├── qa-critique.md       # Judges QA health + scores Screenplay adoption
-│   │   │   └── board-auditor.md     # Audits board hygiene
-│   │   ├── documentation/
-│   │   │   └── docs-writer.md       # READMEs, guides, changelog entries
-│   │   └── devops/
-│   │       └── devops-engineer.md   # CI/CD, pipelines, infra, Azure
-│   ├── hooks/                       # PreToolUse/SessionStart hooks
+│   ├── agents/                      # orchestration/ development/ quality/
+│   │                                #   documentation/ devops/ — see the
+│   │                                #   generated inventory below
+│   ├── hooks/                       # PreToolUse/SessionStart governance hooks
 │   └── skills/                      # One directory per skill, linked individually
 │
 ├── scripts/
@@ -212,9 +194,10 @@ part of tracked work, in a **tracked** `.claude/gate.json`:
 { "protected": ["lib/**", "scripts/**", ".github/**"] }
 ```
 
-`hooks/gate-tracked-edit.sh` then refuses (exit 2) any `Edit`/`Write`/`MultiEdit`
-of a matching path unless the same git toplevel carries a work-item context in
-`.claude/wi-context.json` (per worktree, deliberately **not** tracked):
+`hooks/gate-tracked-edit.sh` then refuses (exit 2) any
+`Edit`/`Write`/`MultiEdit`/`NotebookEdit` of a matching path unless the same git
+toplevel carries a work-item context in `.claude/wi-context.json` (per worktree,
+deliberately **not** tracked):
 
 ```json
 { "id": "AB#500", "title": "…", "branch": "feat/…" }
@@ -227,11 +210,29 @@ not gated at all, and a `gate.json` the hook cannot parse fails **open** (a gate
 that bricks a session on a typo is a gate that gets deleted) — with the fault
 recorded. `CLAUDE_GATE_OVERRIDE=1` allows a single gated edit and records it.
 
-Denials, overrides and faults — never routine allowances — are appended as one
-JSON object per line to `~/.claude/gate-log.jsonl`, outside any repo. That log is
-the only unbiased signal for where the governed process is fighting the work
-rather than protecting it, and an override that leaves no trace turns the gate
-back into prose within a week.
+The edited path is resolved the way the kernel would — symlinks followed to the
+last component, `..` collapsed — so an alias of a protected file (`~/.claude/CLAUDE.md`,
+or `repo/zz/../home/x`) is judged as the file it actually writes.
+
+Denials, overrides, faults and work-item-marker writes — never routine allowances
+— are appended as one JSON object per line to `~/.claude/gate-log.jsonl` (mode
+0600, outside any repo). That log is the only unbiased signal for where the
+governed process is fighting the work rather than protecting it, and an override
+that leaves no trace turns the gate back into prose within a week.
+
+#### What this gate does and does not stop
+
+It is **defence-in-depth against drift, not a sandbox**. Treat every line below
+as a known, deliberate limit rather than a bug to report:
+
+| Not stopped | Why |
+|---|---|
+| Writes made through the **Bash tool** (`printf > lib/x`, `sed -i`, `tee`) | Only the edit tools are gated. Gating writes inside arbitrary shell is a false-positive machine, and a gate people disable protects nothing. |
+| **Token-parse evasion** in the branch guard — `eval`, `xargs`, command substitution, a refspec form outside the fixed set | The guard tokenizes; it does not implement a shell grammar. Every unrecognised shape fails **open**, by design. |
+| **Truncating or deleting the evidence log** with Bash (`rm`, `>`) | Append-only is a convention here, not an enforced property. `Write`/`Edit` of the log, the installed hooks and the generated `settings.json` are denied in `settings.base.json`, which closes the edit-tool half only. |
+| Redirecting the log by changing **`HOME`** | There is deliberately no dedicated env override of the log path, but `HOME` still moves it — loudly, since it moves the whole runtime tree. |
+| Anything at all when **jq is missing** from `PATH` | The hooks cannot parse their input, so they allow. They say so on stderr and write a jq-free `fault` line; `install.sh --check` and `validate-config.sh` both fail when jq is absent. |
+| A project that declares **no `gate.json`** | Not gated at all — opting in is per project, on purpose. |
 
 ## Work item sources
 

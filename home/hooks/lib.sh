@@ -4,11 +4,62 @@
 # Sourced, not executed (running it is a harmless no-op, which keeps the
 # "every hook is executable" invariant in scripts/validate-config.sh simple).
 #
+# PORTABILITY: these hooks run under whatever `bash` the session's PATH resolves
+# first, which on macOS is /bin/bash 3.2 whenever Homebrew is not on PATH. A
+# bash-4-only construct does not fail loudly there — `declare -A` aborts the
+# hook, and with it the governance, silently allowing the tool call. So: no
+# associative arrays, no mapfile/readarray, no ${var^^}, and every array
+# expansion uses the ${arr[@]+"${arr[@]}"} form, because bash 3.2 treats
+# "${empty[@]}" under `set -u` as an unbound variable. validate-config.sh greps
+# for the forbidden constructs; this comment is why.
+#
 # Design rules every helper here obeys:
 #   * Never abort the caller. A hook that crashes on its own helper is a hook
-#     that wedges every session, so helpers return non-zero instead of exiting
-#     and swallow tool errors.
+#     that wedges every session, so helpers return non-zero instead of exiting.
 #   * Never let bookkeeping change a decision. hook_log_event always returns 0.
+
+# --- jq availability --------------------------------------------------------
+#
+# Every hook parses its stdin with jq. Without jq the hooks cannot read the tool
+# call at all, so they allow everything — and the evidence log, which is also
+# built with jq, cannot even record that it happened. That is a silent, total
+# loss of governance, so it gets a loud warning and a jq-free log line.
+
+# hook_log_raw_fault <hook> — append a fault record WITHOUT jq. Only static
+# strings and a timestamp are interpolated, so hand-escaping is trivially safe;
+# nothing from the tool call reaches this line.
+hook_log_raw_fault() {
+  local hook="$1" log dir ts
+  [ -n "${HOME:-}" ] || return 0
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || ts="1970-01-01T00:00:00Z"
+  log="$HOME/.claude/gate-log.jsonl"
+  dir="${log%/*}"  # pure bash: the log helpers must not need coreutils on PATH
+  # The umask has to cover the APPEND, not just the mkdir: this is usually the
+  # call that creates the log, and a redirection outside the subshell would
+  # create it 0644.
+  {
+    (
+      umask 077
+      mkdir -p "$dir" &&
+        printf '{"ts":"%s","event":"fault","hook":"%s","reason":"jq is not on PATH — governance hooks are INERT"}\n' \
+          "$ts" "$hook" >>"$log"
+    )
+  } 2>/dev/null || true
+  return 0
+}
+
+# hook_require_jq <hook> — returns non-zero when jq is missing, after warning on
+# stderr and recording the fault. Callers then exit 0 (fail open, but loudly).
+hook_require_jq() {
+  local hook="$1"
+  command -v jq >/dev/null 2>&1 && return 0
+  echo "WARNING: $hook cannot run: jq is not on PATH (PATH=${PATH:-unset})." >&2
+  echo "         The tracked-edit gate and the default-branch guard are INERT for this" >&2
+  echo "         session — protected paths and the default branch are NOT being enforced." >&2
+  echo "         Install jq, or start the session from a shell whose PATH includes it." >&2
+  hook_log_raw_fault "$hook"
+  return 1
+}
 
 # Extract one field from a JSON document. Prints nothing (and still returns 0)
 # when the document is unparseable or the field is absent, so callers can treat
@@ -17,28 +68,76 @@ hook_json_str() {
   printf '%s' "$1" | jq -r "$2 // empty" 2>/dev/null || true
 }
 
-# Absolutise a path WITHOUT requiring it to exist — a Write hook fires before
-# the file (or its parent directories) exist. Resolves the deepest existing
-# ancestor physically so that /tmp/x and /private/tmp/x compare equal on macOS.
+# Strip every quote character from a shell token. Detection here is token-based,
+# not a shell grammar, so `git push origin "main"` must reduce to the same thing
+# as `git push origin main` or the guard is bypassed by adding quotes.
+hook_unquote() {
+  local s="$1"
+  s="${s//\"/}"
+  s="${s//\'/}"
+  printf '%s' "$s"
+}
+
+# Fully resolve a path the way the kernel would, WITHOUT requiring it to exist —
+# a Write hook fires before the file, or even its parent directories, exist.
+#
+# Resolution is per component, left to right: every existing component that is a
+# symlink is followed (bounded, restart-based, so a link's target is itself
+# resolved), and '.'/'..' are collapsed against the already-resolved prefix.
+# Both halves are load-bearing:
+#   * A symlink ALIAS of a protected file is the file. ~/.claude/CLAUDE.md is a
+#     link to home/CLAUDE.md, and resolving only the ancestors let an edit of the
+#     alias sail past the gate.
+#   * '..' through a NON-EXISTENT directory is collapsed by the write itself
+#     (Write creates missing parents, so <repo>/zz/../home/hooks/lib.sh lands in
+#     home/hooks), so the gate has to collapse it too or the glob never matches.
+# Returns 2 when resolution is genuinely ambiguous (symlink loop, unreadable
+# link). Callers DENY on 2: that is attacker-shaped input, not a config typo.
 hook_abs_path() {
-  local p="$1" d b
+  local p="$1" out seg target i n hops=0 restarted
   [ -n "$p" ] || return 1
   case "$p" in
     /*) ;;
     *) p="$PWD/$p" ;;
   esac
-  d="$(dirname -- "$p")"
-  b="$(basename -- "$p")"
-  while [ ! -d "$d" ]; do
-    case "$d" in
-      /|.) break ;;
-    esac
-    b="$(basename -- "$d")/$b"
-    d="$(dirname -- "$d")"
+
+  while :; do
+    local segs=()
+    local oldifs="$IFS"
+    IFS='/'
+    read -r -a segs <<<"$p"
+    IFS="$oldifs"
+
+    out=""
+    restarted=0
+    for (( i = 0; i < ${#segs[@]}; i++ )); do
+      seg="${segs[i]}"
+      case "$seg" in
+        ''|'.') continue ;;
+        '..') out="${out%/*}"; continue ;;
+      esac
+      out="$out/$seg"
+      if [ -L "$out" ]; then
+        hops=$((hops + 1))
+        [ "$hops" -le 32 ] || return 2
+        target="$(readlink -- "$out" 2>/dev/null)" || return 2
+        [ -n "$target" ] || return 2
+        case "$target" in
+          /*) p="$target" ;;
+          *) p="${out%/*}/$target" ;;
+        esac
+        for (( n = i + 1; n < ${#segs[@]}; n++ )); do
+          p="$p/${segs[n]}"
+        done
+        restarted=1
+        break
+      fi
+    done
+    [ "$restarted" -eq 1 ] || break
   done
-  [ -d "$d" ] || return 1
-  d="$(cd -P -- "$d" 2>/dev/null && pwd)" || return 1
-  printf '%s/%s' "${d%/}" "$b"
+
+  [ -n "$out" ] || out="/"
+  printf '%s' "$out"
 }
 
 # The git toplevel that OWNS a path. In a linked worktree this is the worktree
@@ -133,11 +232,42 @@ hook_current_branch() {
   git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null
 }
 
-# Append one gate-evidence record. Denials, overrides and faults only — routine
-# allowances are deliberately NOT recorded, or the log's signal (where is the
-# governed process fighting the work?) drowns in noise.
+# Longest field values written to the evidence log. A record has to be ONE
+# write(2): concurrent hooks append to the same file, and an oversized line gets
+# split by the kernel, interleaving with — and destroying — neighbouring
+# records, including other sessions' denials.
+HOOK_LOG_FIELD_MAX=1000
+HOOK_LOG_DETAIL_MAX=2000
+
+hook_truncate() {
+  local s="$1" max="$2"
+  if [ "${#s}" -gt "$max" ]; then
+    printf '%s...[truncated]' "${s:0:$max}"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+# Leading `NAME=VALUE ` prefixes are how a credential reaches a command
+# (`GITHUB_TOKEN=ghp_… git push …`), and the log is a durable file. Keep the
+# names — they are the interesting part for a retrospective — and drop the
+# values.
+hook_redact_env() {
+  local s="$1" redacted="" name
+  while [[ "$s" =~ ^([A-Za-z_][A-Za-z0-9_]*)=[^[:space:]]*[[:space:]]+(.*)$ ]]; do
+    name="${BASH_REMATCH[1]}"
+    s="${BASH_REMATCH[2]}"
+    redacted="$redacted$name=[redacted] "
+  done
+  printf '%s%s' "$redacted" "$s"
+}
+
+# Append one gate-evidence record. Denials, overrides, faults and work-item
+# context writes only — routine allowances are deliberately NOT recorded, or the
+# log's signal (where is the governed process fighting the work?) drowns in
+# noise.
 #
-# hook_log_event <deny|override|fault> <hook> <project> <path> <reason> [detail]
+# hook_log_event <deny|override|fault|context> <hook> <project> <path> <reason> [detail]
 #
 # ALWAYS returns 0, and every failure mode is swallowed: the evidence log is
 # bookkeeping, and bookkeeping must never be able to change a gate decision.
@@ -146,7 +276,12 @@ hook_log_event() {
   local log dir line
   [ -n "${HOME:-}" ] || return 0
   log="$HOME/.claude/gate-log.jsonl"
-  dir="$(dirname -- "$log")"
+  dir="${log%/*}"  # pure bash: the log helpers must not need coreutils on PATH
+
+  path="$(hook_truncate "$path" "$HOOK_LOG_FIELD_MAX")"
+  reason="$(hook_truncate "$reason" "$HOOK_LOG_FIELD_MAX")"
+  detail="$(hook_truncate "$(hook_redact_env "$detail")" "$HOOK_LOG_DETAIL_MAX")"
+
   line="$(jq -nc \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg event "$event" \
@@ -158,6 +293,25 @@ hook_log_event() {
     '{ts:$ts, event:$event, hook:$hook, project:$project, path:$path, reason:$reason, detail:$detail}
      | if .detail == "" then del(.detail) else . end' 2>/dev/null)" || return 0
   [ -n "$line" ] || return 0
-  { mkdir -p "$dir" && printf '%s\n' "$line" >>"$log"; } 2>/dev/null || true
+
+  # The log records denials and overrides and can quote a command line, so it is
+  # created private and kept private — a world-readable audit trail is its own
+  # disclosure.
+  {
+    ( umask 077; mkdir -p "$dir" )
+    if [ ! -e "$log" ]; then
+      ( umask 077; : >>"$log" )
+    fi
+    printf '%s\n' "$line" >>"$log"
+  } 2>/dev/null || true
+  # '-rw-------' → type + owner triple (4 chars) then six dashes for group and
+  # other. Anything wider (including a log that predates this check) is narrowed
+  # once, here. The trailing * tolerates an ACL '+' suffix.
+  if [ -f "$log" ]; then
+    case "$(ls -l "$log" 2>/dev/null)" in
+      ????------*) : ;;
+      *) chmod 600 "$log" 2>/dev/null || true ;;
+    esac
+  fi
   return 0
 }

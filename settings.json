@@ -23,7 +23,13 @@
       "Edit(//**/.aws/**)",
       "Read(//**/.claude.json)",
       "Write(//**/.claude.json)",
-      "Edit(//**/.claude.json)"
+      "Edit(//**/.claude.json)",
+      "Write(//**/.claude/settings.json)",
+      "Edit(//**/.claude/settings.json)",
+      "Write(//**/.claude/hooks/**)",
+      "Edit(//**/.claude/hooks/**)",
+      "Write(//**/.claude/gate-log.jsonl)",
+      "Edit(//**/.claude/gate-log.jsonl)"
     ],
     "ask": [
       "Bash(gh pr merge:*)",
@@ -44,7 +50,7 @@
         ]
       },
       {
-        "matcher": "Edit|Write|MultiEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",

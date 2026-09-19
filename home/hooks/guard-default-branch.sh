@@ -31,6 +31,9 @@ HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 . "$HOOK_DIR/lib.sh"
 
 input="$(cat)"
+
+hook_require_jq guard-default-branch || exit 0
+
 cmd="$(hook_json_str "$input" '.tool_input.command')"
 [ -n "$cmd" ] || exit 0
 
@@ -47,8 +50,15 @@ deny() {
 
 # Destination ref of a push refspec: '+src:dst' → dst, 'name' → name,
 # ':name' (delete) → name. 'HEAD' resolves to the checked-out branch.
+#
+# Quotes are stripped from BOTH halves before anything is compared: the parser
+# is token-based, so `git push origin "main"`, `'HEAD:main'` and `ma"in"` all
+# reach the same ref as the unquoted form, and any of them would otherwise walk
+# straight past the comparison.
 refspec_dst() {
-  local r="${1#+}" dst
+  local r dst
+  r="$(hook_unquote "$1")"
+  r="${r#+}"
   if [[ "$r" == *:* ]]; then
     dst="${r##*:}"
   else
@@ -71,7 +81,15 @@ normalized="${normalized//&/$'\n'}"
 
 cwd="$PWD"
 branch=""
-declare -A assumed=()
+# The branch an earlier `git switch`/`checkout` in this same command line would
+# leave us on, and the toplevel it applies to. Deliberately two scalars rather
+# than an associative array: `declare -A` is bash 4+, and on macOS's /bin/bash
+# 3.2 it aborts the hook — which fails OPEN and silently. A command line that
+# switches branches in two different repositories keeps only the later one; that
+# degrades to judging the earlier repo by its real branch, which is the safe
+# direction.
+assumed_top=""
+assumed_branch=""
 
 while IFS= read -r segment; do
   [ -n "${segment//[[:space:]]/}" ] || continue
@@ -93,9 +111,7 @@ while IFS= read -r segment; do
   # Track `cd` so a `cd other-repo && git commit` is judged against the repo it
   # would actually commit in.
   if [ "$leader" = "cd" ]; then
-    target="${words[i + 1]:-}"
-    target="${target%\"}"; target="${target#\"}"
-    target="${target%\'}"; target="${target#\'}"
+    target="$(hook_unquote "${words[i + 1]:-}")"
     case "$target" in
       ''|-|~*|'$'*) continue ;;
       /*) : ;;
@@ -116,7 +132,7 @@ while IFS= read -r segment; do
   while [ "$j" -lt "${#words[@]}" ]; do
     case "${words[j]}" in
       -C)
-        target="${words[j + 1]:-}"
+        target="$(hook_unquote "${words[j + 1]:-}")"
         case "$target" in
           /*) : ;;
           '') target="$gitdir" ;;
@@ -149,13 +165,24 @@ while IFS= read -r segment; do
   # otherwise be judged against the branch the checkout is on now rather than
   # the one it is about to be on. Remember the branch a switch/checkout earlier
   # in the same command would leave us on.
+  #
+  # `git checkout <ref> -- <pathspec>` is NOT a branch switch — it restores file
+  # content and leaves HEAD alone. Treating it as one denied a perfectly legal
+  # commit on a feature branch (`git checkout trunk -- config.json && git commit
+  # -am …`), which is the expensive kind of false positive: it teaches people to
+  # disable the guard. `git switch` has no pathspec form, so it is unaffected.
   if [ "$sub" = "switch" ] || [ "$sub" = "checkout" ]; then
-    for w in "${args[@]}"; do
-      [ "$w" = "--" ] && break
+    if [ "$sub" = "checkout" ]; then
+      for w in ${args[@]+"${args[@]}"}; do
+        [ "$(hook_unquote "$w")" = "--" ] && continue 2
+      done
+    fi
+    for w in ${args[@]+"${args[@]}"}; do
       case "$w" in
         -*) continue ;;
       esac
-      assumed["$top"]="$w"
+      assumed_top="$top"
+      assumed_branch="$(hook_unquote "$w")"
       break
     done
     continue
@@ -163,7 +190,10 @@ while IFS= read -r segment; do
 
   default="$(hook_default_branch "$top")" || continue
   [ -n "$default" ] || continue
-  branch="${assumed["$top"]:-}"
+  branch=""
+  if [ -n "$assumed_top" ] && [ "$assumed_top" = "$top" ]; then
+    branch="$assumed_branch"
+  fi
   if [ -z "$branch" ]; then
     branch="$(hook_current_branch "$top")" || continue   # detached HEAD → allow
   fi
@@ -183,8 +213,8 @@ Every change belongs on a branch that can become a reviewable proposal."
   # push
   push_everything=0
   positional=()
-  for w in "${args[@]}"; do
-    case "$w" in
+  for w in ${args[@]+"${args[@]}"}; do
+    case "$(hook_unquote "$w")" in
       --all|--mirror) push_everything=1 ;;
       -*) : ;;
       *) positional+=("$w") ;;
@@ -214,7 +244,7 @@ Every change belongs on a branch that can become a reviewable proposal."
     continue
   fi
 
-  for r in "${refspecs[@]}"; do
+  for r in ${refspecs[@]+"${refspecs[@]}"}; do
     dst="$(refspec_dst "$r")"
     [ -n "$dst" ] || continue
     if [ "$dst" = "$default" ]; then

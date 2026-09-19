@@ -567,6 +567,16 @@ register_mcp() {
 check_projection() {
   say "== Check =="
 
+  # The projected hooks parse their stdin with jq. Without it they cannot read a
+  # tool call at all, so they allow everything — and their evidence log, also
+  # built with jq, cannot record that they did. A harness whose gates are inert
+  # is not an installed harness, so this is a failure, not a warning.
+  if command -v jq >/dev/null 2>&1; then
+    ok "jq is available — the governance hooks can run"
+  else
+    bad "jq is not on PATH — the projected hooks would be INERT (every gate allows, nothing is logged)"
+  fi
+
   if [ -L "$CLAUDE_DIR" ]; then
     bad "$CLAUDE_DIR is a symlink — run 'bash scripts/install.sh' to migrate it to a real directory"
   elif [ -d "$CLAUDE_DIR" ]; then

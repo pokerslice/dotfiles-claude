@@ -46,6 +46,17 @@ for arg in "$@"; do
   esac
 done
 
+# jq is not a convenience here: every governance hook parses its stdin with it,
+# and without jq on PATH the hooks allow everything AND cannot record that they
+# did. Treat a missing jq as a broken harness, not a missing nicety.
+echo "== Prerequisites =="
+if command -v jq >/dev/null 2>&1; then
+  echo "ok:   jq is available ($(jq --version 2>/dev/null))"
+else
+  echo "FAIL: jq is not on PATH — the governance hooks would be inert and this linter cannot run"
+  fail=1
+fi
+
 echo "== JSON =="
 # Examples live at the repo root (legacy) and under home/ (projected config).
 # .claude/gate.json is the repo's own protected-path declaration: the gate fails
@@ -101,6 +112,11 @@ else
   # relative secrets.env rules) could be dropped silently while the gate stayed
   # green — exfiltration is a Read problem, but tampering is a Write one and was
   # ungated. Add the entry here whenever you add it to the base.
+  #
+  # The last six entries protect the governance layer's own state: the generated
+  # settings.json (which wires the hooks up), the installed hooks themselves, and
+  # the evidence log. Without them a single ungated Edit disables every gate in
+  # this repo, and the log that would have recorded it.
   while IFS= read -r want; do
     if jq -e --arg w "$want" '.permissions.deny | index($w)' "$base" >/dev/null 2>&1; then
       echo "ok:   $base denies $want"
@@ -125,6 +141,12 @@ Edit(//**/.aws/**)
 Read(//**/.claude.json)
 Write(//**/.claude.json)
 Edit(//**/.claude.json)
+Write(//**/.claude/settings.json)
+Edit(//**/.claude/settings.json)
+Write(//**/.claude/hooks/**)
+Edit(//**/.claude/hooks/**)
+Write(//**/.claude/gate-log.jsonl)
+Edit(//**/.claude/gate-log.jsonl)
 DENY
 
   while IFS= read -r want; do
@@ -343,25 +365,19 @@ else
   fail=1
 fi
 
-# The README agent tree drifts out of sync every time an agent is added — it has
-# been hand-reconciled twice already. Make the drift a CI failure so the
-# reconciliation stops depending on someone noticing.
-echo "== README agent tree =="
-# The range is bounded to the agents subtree inside home/ (agents/ … hooks/) so
-# the .md files listed elsewhere in the tree (docs/, templates/) can't leak in.
-readme_agents="$(sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' README.md \
-  | grep -oE '[a-z-]+\.md' | sort -u)"
-disk_agents="$(find home/agents -name '*.md' -exec basename {} \; | sort -u)"
-if [ "$readme_agents" = "$disk_agents" ]; then
-  echo "ok:   README lists all $(wc -l <<<"$disk_agents" | tr -d ' ') agents"
-else
-  while IFS= read -r a; do
-    [ -n "$a" ] && echo "FAIL: home/agents/**/$a exists on disk but is missing from the README tree"
-  done < <(comm -23 <(echo "$disk_agents") <(echo "$readme_agents"))
-  while IFS= read -r a; do
-    [ -n "$a" ] && echo "FAIL: README tree lists $a, which does not exist on disk"
-  done < <(comm -13 <(echo "$disk_agents") <(echo "$readme_agents"))
+# The hand-written README agent tree was reconciled with disk by this script
+# until the generated component inventory below took over: that inventory covers
+# agents, hooks AND skills, is regenerated rather than hand-kept, and fails the
+# same way on drift. Two hand-maintained inventories of the same thing is one
+# too many, so the tree no longer lists individual agents — and this check must
+# not come back, or the ASCII art becomes a second source of truth again.
+echo "== README agent tree (superseded by the generated inventory) =="
+if sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' README.md | grep -qE '[a-z-]+\.md'; then
+  echo "FAIL: the README structure tree lists individual agent files again."
+  echo "      Agents are enumerated by the generated component inventory; keep the tree structural."
   fail=1
+else
+  echo "ok:   README structure tree stays structural; agents come from the generated inventory"
 fi
 
 # The README's component inventory is GENERATED between markers. A hand-kept
@@ -494,6 +510,30 @@ while IFS= read -r -d '' f; do
       printf '%s\n' "$sc_out" | sed 's/^/      /'
       herr=1
     fi
+  fi
+  # bash 4+ constructs are the worst kind of bug in a hook: they are not syntax
+  # errors, so `bash -n` passes, and they abort at RUNTIME. An aborted hook exits
+  # non-zero-but-not-2, which Claude Code treats as "allow" — so the whole
+  # governance layer fails open, silently, on any machine whose PATH resolves
+  # bash before Homebrew's (macOS /bin/bash is 3.2). Verified: `declare -A` in
+  # guard-default-branch.sh disabled the default-branch guard entirely there.
+  # Each alternative is anchored with ^[^#]* so a line that merely DOCUMENTS the
+  # forbidden construct (this very check's rationale, in home/hooks/lib.sh) is
+  # not itself a violation.
+  if bash4="$(grep -nE '^[^#]*(declare|local|typeset)[[:space:]]+-[A-Za-z]*A|^[^#]*(mapfile|readarray)[[:space:]]|^[^#]*\$\{[A-Za-z_][A-Za-z0-9_]*\^\^|^[^#]*\$\{[A-Za-z_][A-Za-z0-9_]*,,' "$f")"; then
+    echo "FAIL: $f uses a bash 4+ construct — hooks must run on bash 3.2 (macOS /bin/bash):"
+    printf '%s\n' "$bash4" | sed 's/^/      /'
+    echo "      (associative arrays, mapfile/readarray and \${x^^}/\${x,,} abort at runtime there,"
+    echo "       and an aborted hook fails OPEN. Use scalars, read -a, and tr instead.)"
+    herr=1
+  fi
+  # "${arr[@]}" on an EMPTY array is an unbound-variable fatal under `set -u` on
+  # bash 3.2 — same silent fail-open. The ${arr[@]+"${arr[@]}"} form is safe.
+  if unsafe="$(grep -nE 'in[[:space:]]+"\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\}"' "$f")"; then
+    echo "FAIL: $f expands \"\${arr[@]}\" directly; on bash 3.2 with 'set -u' an empty array is fatal:"
+    printf '%s\n' "$unsafe" | sed 's/^/      /'
+    echo "      use \${arr[@]+\"\${arr[@]}\"} instead."
+    herr=1
   fi
   [ "$herr" -eq 0 ] && echo "ok:   $f"
   [ "$herr" -eq 0 ] || fail=1
