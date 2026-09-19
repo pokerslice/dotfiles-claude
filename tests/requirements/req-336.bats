@@ -3,11 +3,11 @@
 # @verifies REQ-336
 # REQ-336 — "Authoring is decoupled from execution (a standing backlog)."
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: agents/orchestration/refinement.md, agents/orchestration/orchestrator.md
+# Under test: home/agents/orchestration/refinement.md, home/agents/orchestration/orchestrator.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-REFINEMENT="${REPO_ROOT}/agents/orchestration/refinement.md"
-ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+REFINEMENT="${REPO_ROOT}/home/agents/orchestration/refinement.md"
+ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 
 @test "REQ-336: refinement.md states authoring is decoupled from execution" {
   content=$(cat "$REFINEMENT")

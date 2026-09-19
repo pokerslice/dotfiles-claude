@@ -11,6 +11,11 @@ secrets/
 .env
 secrets.env
 
+# Machine-local settings overlay. It normally lives in ~/.claude, outside the
+# repo entirely, but ignore it here too so it can never be committed from a
+# checkout that is still the old whole-repo symlink.
+settings.machine.json
+
 # Claude Code runtime — machine-specific, not portable
 cache/
 backups/

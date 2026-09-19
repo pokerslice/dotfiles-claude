@@ -1,33 +1,20 @@
 # shellcheck shell=bash
-# Claude Code dotfiles auto-sync
-# Add this to your ~/.zshrc or ~/.bashrc
+# Claude Code dotfiles auto-sync — DEPRECATED, now a no-op.
+#
+# This used to define a claude() wrapper that pulled on start and, on exit,
+# `git add -A && git commit && git push` of the whole ~/.claude tree. That is
+# retired: it pushed straight to the default branch, bypassing the PR review
+# this repo's governance requires, and it is how runtime state (sessions,
+# telemetry, caches) came close to being published to the shared repo.
+#
+# Sourcing this file now does NOTHING — deliberately. A stale
+# 'source .../shell-sync.sh' line left in a shell rc must degrade to a no-op
+# rather than silently keeping the auto-push behaviour alive. The wrapper body
+# is deleted rather than guarded so it cannot be resurrected by accident; git
+# history has it if anyone needs to look.
+#
+# Sync is now: git pull, plus 'bash scripts/install.sh' when the projection map
+# changed. Remove the source line from your shell rc. This file is deleted in
+# the next phase.
 
-# Wraps the `claude` command to auto-pull on start and auto-push on exit
-claude() {
-  local CLAUDE_DIR="$HOME/.claude"
-
-  # Pull latest config before starting
-  if [ -d "$CLAUDE_DIR/.git" ] || [ -L "$CLAUDE_DIR" ]; then
-    local REAL_DIR
-    REAL_DIR="$(realpath "$CLAUDE_DIR" 2>/dev/null || readlink -f "$CLAUDE_DIR")"
-    if [ -d "$REAL_DIR/.git" ]; then
-      echo "[dotfiles-claude] Pulling latest config..."
-      git -C "$REAL_DIR" pull --quiet --rebase 2>/dev/null || true
-    fi
-  fi
-
-  # Run claude with all original arguments
-  command claude "$@"
-
-  # Push any config changes made during the session
-  local REAL_DIR
-  REAL_DIR="$(realpath "$CLAUDE_DIR" 2>/dev/null || readlink -f "$CLAUDE_DIR")"
-  if [ -d "$REAL_DIR/.git" ]; then
-    if ! git -C "$REAL_DIR" diff --quiet || ! git -C "$REAL_DIR" diff --staged --quiet; then
-      echo "[dotfiles-claude] Saving config changes..."
-      git -C "$REAL_DIR" add -A
-      git -C "$REAL_DIR" commit -m "chore: auto-sync $(date '+%Y-%m-%d %H:%M')" --quiet
-      git -C "$REAL_DIR" push --quiet 2>/dev/null || echo "[dotfiles-claude] Push failed (offline?), changes committed locally"
-    fi
-  fi
-}
+echo "⚠ shell-sync.sh is DEPRECATED and now does nothing — remove it from your shell rc; use 'git pull' + 'bash scripts/install.sh'." >&2

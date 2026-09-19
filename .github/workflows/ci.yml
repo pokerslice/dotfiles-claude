@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0   # full history so gitleaks can scan past commits
 
       - name: ShellCheck
-        run: shellcheck setup.sh shell-sync.sh $(find scripts -name '*.sh')
+        run: shellcheck setup.sh shell-sync.sh $(find scripts home/hooks -name '*.sh')
 
       - name: Validate config & agents
         run: bash scripts/validate-config.sh
@@ -30,6 +30,9 @@ jobs:
 
       - name: BATS requirement tests
         run: bats tests/requirements/
+
+      - name: BATS harness tests
+        run: bats tests/harness/
 
       - name: Secret scan (gitleaks)
         run: |

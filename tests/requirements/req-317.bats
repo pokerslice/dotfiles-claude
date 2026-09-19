@@ -3,11 +3,11 @@
 # @verifies REQ-317
 # REQ-317 — "Each drain ends with a single consolidated follow-up PR for improvements"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: agents/orchestration/retrospective.md, orchestrator.md
+# Under test: home/agents/orchestration/retrospective.md, orchestrator.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-RETROSPECTIVE="${REPO_ROOT}/agents/orchestration/retrospective.md"
-ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+RETROSPECTIVE="${REPO_ROOT}/home/agents/orchestration/retrospective.md"
+ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 
 @test "REQ-317: retrospective.md documents ONE consolidated follow-up PR per drain" {
   content=$(cat "$RETROSPECTIVE")

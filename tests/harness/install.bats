@@ -1,0 +1,293 @@
+#!/usr/bin/env bats
+# Smoke coverage for scripts/install.sh — the minimum that must hold for the
+# source/runtime split to be usable. Full coverage (de-symlink migration
+# fixtures, --check failure modes, settings backup) is authored separately.
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+
+setup() {
+  FAKE_HOME="$(mktemp -d)"
+  export HOME="$FAKE_HOME"
+}
+
+teardown() {
+  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+}
+
+@test "install.sh --dry-run changes nothing" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --dry-run --no-mcp
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_HOME/.claude" ]
+}
+
+@test "install.sh projects home/ into a real ~/.claude directory" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  [ -d "$FAKE_HOME/.claude" ]
+  [ ! -L "$FAKE_HOME/.claude" ]
+  [ -L "$FAKE_HOME/.claude/agents" ]
+  [ -L "$FAKE_HOME/.claude/CLAUDE.md" ]
+  [ -L "$FAKE_HOME/.claude/boards" ]
+  [ -f "$FAKE_HOME/.claude/agents/orchestration/orchestrator.md" ]
+}
+
+@test "install.sh generates settings.json from base plus machine overlay" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  settings="$FAKE_HOME/.claude/settings.json"
+  [ -f "$settings" ]
+  [ ! -L "$settings" ]
+  run jq -e '.["_generated"]' "$settings"
+  [ "$status" -eq 0 ]
+
+  # machine-local key comes from the overlay…
+  run jq -e '.model' "$settings"
+  [ "$status" -eq 0 ]
+
+  # …and the shared guardrails come from the base. `.permissions` alone was a
+  # vacuous assertion: an empty deny/ask would satisfy it. Check the actual
+  # content the base ships, so gutted permissions fail here.
+  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
+    '((($b[0].permissions.ask  // []) - (.permissions.ask  // [])) | length == 0)
+     and ((($b[0].permissions.deny // []) - (.permissions.deny // [])) | length == 0)
+     and (.hooks.PreToolUse == $b[0].hooks.PreToolUse)' "$settings"
+  [ "$status" -eq 0 ]
+
+  # and the base genuinely asserts something, so the above cannot pass trivially
+  run jq -e '(.permissions.ask | length) > 0 and (.permissions.deny | length) > 0
+             and (.hooks.PreToolUse | length) > 0' "${REPO_ROOT}/home/settings.base.json"
+  [ "$status" -eq 0 ]
+
+  # the overlay-only keys must not exist in the tracked base
+  run jq -e 'has("model") or has("effortLevel") or has("tui")' "${REPO_ROOT}/home/settings.base.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "the transitional root settings.json is a real file identical to home/settings.base.json" {
+  # NOT a symlink: until install.sh has run, ~/.claude is still the whole-repo
+  # symlink, so Claude Code writing settings.json would follow the link and
+  # rewrite the TRACKED base — which the next `git add -A` would commit.
+  [ ! -L "${REPO_ROOT}/settings.json" ]
+  [ -f "${REPO_ROOT}/settings.json" ]
+  cmp "${REPO_ROOT}/settings.json" "${REPO_ROOT}/home/settings.base.json"
+}
+
+@test "install.sh --dry-run is pure even without --no-mcp" {
+  # Dry-run must not read secrets or touch the MCP registry. Previously it
+  # sourced secrets.env before checking the mode, so a config file became an
+  # execution sink on a supposedly read-only run.
+  run bash "${REPO_ROOT}/scripts/install.sh" --dry-run
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_HOME/.claude" ]
+}
+
+@test "install.sh never executes the contents of secrets.env" {
+  # `. secrets.env` runs the file. Parse it instead: a command substitution in
+  # a value must be inert text, never executed.
+  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  canary="$FAKE_HOME/pwned"
+  cat >"$FAKE_HOME/.claude/secrets.env" <<EOF
+# a comment
+AZURE_DEVOPS_ORG_URL=https://dev.azure.com/example
+AZURE_DEVOPS_PAT=\$(touch "$canary")
+EOF
+  chmod 600 "$FAKE_HOME/.claude/secrets.env"
+
+  run bash "${REPO_ROOT}/scripts/install.sh"
+  [ "$status" -eq 0 ]
+  [ ! -e "$canary" ]
+}
+
+@test "install.sh reads secrets.env values without expansion or quote artifacts" {
+  # Exercise the parser directly: quoting, comments, blank lines, 'export',
+  # and last-assignment-wins must all behave, with no shell expansion.
+  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  cat >"$FAKE_HOME/.claude/secrets.env" <<'EOF'
+
+# leading comment
+export AZURE_DEVOPS_ORG_URL="https://dev.azure.com/quoted"
+AZURE_DEVOPS_DEFAULT_PROJECT='SingleQuoted'
+AZURE_DEVOPS_PAT=first
+AZURE_DEVOPS_PAT=$HOME-not-expanded
+EOF
+  chmod 600 "$FAKE_HOME/.claude/secrets.env"
+
+  # install.sh only runs its main block when executed, so it can be sourced here
+  # to exercise the parser directly.
+  run bash -c "source '${REPO_ROOT}/scripts/install.sh'
+               read_env_value '$FAKE_HOME/.claude/secrets.env' AZURE_DEVOPS_ORG_URL
+               echo
+               read_env_value '$FAKE_HOME/.claude/secrets.env' AZURE_DEVOPS_DEFAULT_PROJECT
+               echo
+               read_env_value '$FAKE_HOME/.claude/secrets.env' AZURE_DEVOPS_PAT"
+  [ "${lines[0]}" = "https://dev.azure.com/quoted" ]
+  [ "${lines[1]}" = "SingleQuoted" ]
+  [ "${lines[2]}" = '$HOME-not-expanded' ]
+}
+
+@test "install.sh is idempotent and --check passes afterwards" {
+  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  before="$(cd "$FAKE_HOME/.claude" && find . | sort && cat settings.json)"
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  after="$(cd "$FAKE_HOME/.claude" && find . | sort && cat settings.json)"
+  [ "$before" = "$after" ]
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  [ "$status" -eq 0 ]
+}
+
+@test "install.sh --check fails on an uninstalled HOME" {
+  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+}
+
+@test "install.sh registers the MCP server without writing the PAT into the config" {
+  command -v claude >/dev/null 2>&1 || skip "claude CLI not on PATH"
+  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+
+  secret='SUPERSECRET-PAT-VALUE-do-not-store'
+  cat >"$FAKE_HOME/.claude/secrets.env" <<EOF2
+AZURE_DEVOPS_ORG_URL=https://dev.azure.com/example
+AZURE_DEVOPS_DEFAULT_PROJECT=Example
+AZURE_DEVOPS_PAT=$secret
+EOF2
+  chmod 600 "$FAKE_HOME/.claude/secrets.env"
+
+  run bash "${REPO_ROOT}/scripts/install.sh"
+  [ "$status" -eq 0 ]
+
+  # registered at all…
+  run jq -e '.mcpServers."azure-devops"' "$FAKE_HOME/.claude.json"
+  [ "$status" -eq 0 ]
+  # …by reference, never by value
+  run jq -r '.mcpServers."azure-devops".env.AZURE_DEVOPS_PAT' "$FAKE_HOME/.claude.json"
+  [ "$output" = '${AZURE_DEVOPS_PAT}' ]
+  # the secret appears nowhere in the written config
+  run grep -qF "$secret" "$FAKE_HOME/.claude.json"
+  [ "$status" -ne 0 ]
+  # and the package is version-pinned rather than floating on latest
+  run jq -r '.mcpServers."azure-devops".args | join(" ")' "$FAKE_HOME/.claude.json"
+  grep -qE '@[0-9]+\.[0-9]+\.[0-9]+' <<<"$output"
+}
+
+@test "the pinned MCP package version actually resolves on npm" {
+  # A pin that does not exist is NOT "safely pinned": npx fails E404 so the
+  # server is dead on arrival, and the unpublished version is a supply-chain
+  # slot someone else can later claim. The first pin shipped here (0.1.44) was
+  # never published, so "is it pinned" was not a strong enough assertion.
+  command -v npm >/dev/null 2>&1 || skip "npm not on PATH"
+
+  pkg="$(grep -E "^AZDO_MCP_PKG=" "${REPO_ROOT}/scripts/install.sh" | cut -d"'" -f2)"
+  [ -n "$pkg" ]
+  # an exact version, not a range or a dist-tag
+  grep -qE '@[0-9]+\.[0-9]+\.[0-9]+$' <<<"$pkg"
+
+  # HOME is a fresh temp dir here, so npm has a cold cache and may emit notices
+  # on stdout alongside the version. Match the version as a LINE rather than
+  # comparing whole output — an earlier exact-equality form was flaky for
+  # exactly this reason, and a flaky supply-chain assertion is worthless.
+  run npm view "$pkg" version
+  if [ "$status" -ne 0 ]; then
+    # Distinguish "this version does not exist" (a real failure) from "npm is
+    # unreachable" (skip, never a silent pass).
+    if grep -qiE 'E404|404 Not Found|no match(ing)? version' <<<"$output"; then
+      echo "pinned package does not exist on npm: $pkg"
+      echo "$output"
+      return 1
+    fi
+    skip "npm unreachable (offline?)"
+  fi
+  grep -qxF "${pkg##*@}" <<<"$output"
+}
+
+@test "read_env_value handles trailing comments, indentation and CRLF" {
+  # These three were documented in the parser's comment but not implemented:
+  # an unquoted trailing comment leaked into the value, a leading tab/space
+  # stopped the key from matching, and a CRLF file glued \r onto every value —
+  # which would have been sent as part of the PAT.
+  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  f="$FAKE_HOME/env-fidelity"
+  printf 'PLAIN=abc # trailing note\r\n'          >"$f"
+  printf '\tINDENTED=tabbed\r\n'                 >>"$f"
+  printf '  SPACED=leading-spaces\n'             >>"$f"
+  printf 'HASHY=tok#not-a-comment\n'             >>"$f"
+  printf 'QUOTED="abc" # after the quotes\n'     >>"$f"
+  printf 'EMPTY=\n'                              >>"$f"
+
+  read_one() {
+    bash -c "source '${REPO_ROOT}/scripts/install.sh'; read_env_value '$f' '$1'"
+  }
+
+  [ "$(read_one PLAIN)"    = "abc" ]
+  [ "$(read_one INDENTED)" = "tabbed" ]
+  [ "$(read_one SPACED)"   = "leading-spaces" ]
+  # a '#' not preceded by whitespace belongs to the value — tokens contain them
+  [ "$(read_one HASHY)"    = "tok#not-a-comment" ]
+  [ "$(read_one QUOTED)"   = "abc" ]
+  [ "$(read_one EMPTY)"    = "" ]
+}
+
+@test "secret-env.sh prints exactly one value and never executes the file" {
+  f="$FAKE_HOME/secrets-under-test"
+  canary="$FAKE_HOME/secret-env-pwned"
+  cat >"$f" <<EOF2
+# comment line
+
+export AZURE_DEVOPS_ORG_URL="https://dev.azure.com/example"
+AZURE_DEVOPS_PAT=\$(touch "$canary")
+BACKTICK=\`touch "$canary"\`
+PLAIN=value # note
+EOF2
+
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" AZURE_DEVOPS_ORG_URL
+  [ "$status" -eq 0 ]
+  [ "$output" = "https://dev.azure.com/example" ]
+
+  # injection payloads are returned as inert text, not run
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" AZURE_DEVOPS_PAT
+  [ "$status" -eq 0 ]
+  [ ! -e "$canary" ]
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" BACKTICK
+  [ "$status" -eq 0 ]
+  [ ! -e "$canary" ]
+
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" PLAIN
+  [ "$output" = "value" ]
+
+  # exactly one line of output — nothing else leaks
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" PLAIN
+  [ "${#lines[@]}" -eq 1 ]
+}
+
+@test "secret-env.sh exits non-zero for a missing key, a missing file and bad usage" {
+  f="$FAKE_HOME/secrets-small"
+  printf 'PRESENT=1\n' >"$f"
+
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh" ABSENT
+  [ "$status" -eq 3 ]
+  run env SECRETS_FILE="$FAKE_HOME/nope" bash "${REPO_ROOT}/scripts/secret-env.sh" PRESENT
+  [ "$status" -eq 2 ]
+  run env SECRETS_FILE="$f" bash "${REPO_ROOT}/scripts/secret-env.sh"
+  [ "$status" -eq 1 ]
+}
+
+@test "no shipped guidance tells the user to source secrets.env" {
+  # `set -a; . ~/.claude/secrets.env; set +a` in a shell rc re-creates the very
+  # execution sink the parser removed, at every shell start, and exports every
+  # secret to every child process. scripts/secret-env.sh replaced it.
+  #
+  # Uses `run` + status rather than a bare `! grep`: bash exempts !-inverted
+  # commands from set -e, so the bare form could never fail the test — appending
+  # the sourcing line to README.md left it green.
+  #
+  # The docs deliberately QUOTE the bad recipe in order to forbid it, so a bare
+  # pattern match would flag our own prohibitions. Drop lines that negate it and
+  # assert on what remains: any surviving hit is guidance to actually do it.
+  run bash -c "grep -rnE '(set -a;?[[:space:]]*)?\.[[:space:]]+[^[:space:]]*secrets\.env' \
+                 '${REPO_ROOT}/README.md' '${REPO_ROOT}/scripts/install.sh' '${REPO_ROOT}/docs' \
+               | grep -vEi 'do([[:space:]]|\*)*not|don.t|never|without|instead of'"
+  [ "$status" -ne 0 ]
+
+  grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
+  grep -qF 'secret-env.sh' "${REPO_ROOT}/scripts/install.sh"
+}

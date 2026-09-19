@@ -3,10 +3,10 @@
 # @verifies REQ-338
 # REQ-338 — "Work is prioritized (assignment across people is a later story)."
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: agents/orchestration/orchestrator.md
+# Under test: home/agents/orchestration/orchestrator.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 
 @test "REQ-338: orchestrator.md documents selecting highest-priority ready Story" {
   content=$(cat "$ORCHESTRATOR")

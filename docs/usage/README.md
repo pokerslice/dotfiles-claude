@@ -4,7 +4,7 @@ This guide shows how to adopt and use dotfiles-claude as a team, from install th
 
 ## Quickstart path
 
-1. **[Install](install.md)** — clone the repo, run `setup.sh`, fill secrets (PAT), create a per-project `board.env`.
+1. **[Install](install.md)** — clone the repo, run `scripts/install.sh`, fill secrets (PAT), create a per-project `board.env`.
 2. **[Board flow](board-flow.md)** — understand the plan → refinement → orchestrator → release loop, and how the board is the source of truth.
 3. **[Single-person parallel workflow](parallel-single.md)** — work multiple Stories in parallel when you're the only person draining the board.
 4. **[Multi-person parallel workflow](parallel-multi.md)** — atomic claim and assignment-aware selection for teams, stale-claim reclamation.
@@ -18,7 +18,7 @@ This guide shows how to adopt and use dotfiles-claude as a team, from install th
 How to install dotfiles-claude and make it your global agent/skill set. Covers:
 
 - Clone the repo as `~/.claude` per person.
-- Run `setup.sh` (backs up existing `~/.claude`, symlinks the repo).
+- Run `bash scripts/install.sh` (makes `~/.claude` a real directory and symlinks the authored config under `home/` into it; migrates a legacy whole-repo symlink on first run).
 - Fill secrets (PAT) in `secrets.env`.
 - Create a per-project `board.env` from the template.
 - Update via `git pull`.
@@ -145,7 +145,7 @@ How dotfiles-claude secures its supply chain through dependency pinning, automat
 
 ## Team adoption checklist
 
-- [ ] Each person clones the repo and runs `setup.sh`.
+- [ ] Each person clones the repo and runs `bash scripts/install.sh`.
 - [ ] Each person sets their PAT in `~/.claude/secrets.env` (with `AZURE_DEVOPS_AUTH_METHOD=pat`).
 - [ ] The team creates a shared `board.env` at the project root and commits it.
 - [ ] The team defines the work-item model (Requirement → Epic → Feature → Story → RD) for their projects.

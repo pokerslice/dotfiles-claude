@@ -1,5 +1,17 @@
 # Install and Setup
 
+> **⚠ DEPRECATED — this page describes the retired `setup.sh` flow.**
+>
+> Install with **`bash scripts/install.sh`** instead. `setup.sh` is now inert (it prints a
+> pointer and exits): it made `~/.claude` a symlink to the repo, passed your PAT in argv where
+> the process table exposes it, installed npx packages unpinned, and sourced `secrets.env`.
+> `install.sh` projects `home/` into a real `~/.claude` directory, generates `settings.json`
+> from a reviewed base plus a machine overlay, and is idempotent and self-verifying
+> (`--dry-run`, `--check`).
+>
+> See the **[repo README](../../README.md)** for the current install, settings-layering and
+> MCP-credential instructions. This page is rewritten in the Phase 7 doc purge.
+
 How to install dotfiles-claude and make it your global agent/skill set.
 
 ## What this repo does

@@ -3,10 +3,10 @@
 # @verifies REQ-294
 # REQ-294 — "Parent work items reflect their children's rolled-up state."
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: agents/orchestration/orchestrator.md
+# Under test: home/agents/orchestration/orchestrator.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCHESTRATOR="${REPO_ROOT}/agents/orchestration/orchestrator.md"
+ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 
 @test "REQ-294: orchestrator.md documents parent state roll-up at end-of-drain" {
   content=$(cat "$ORCHESTRATOR")
