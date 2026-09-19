@@ -55,10 +55,14 @@ dotfiles-claude/
     └── projects-index.md            # Cross-repo priority index for orchestrator
 ```
 
-The repo-root `settings.json` is still a transitional real-file copy of
-`home/settings.base.json` — see below — so a machine whose `~/.claude` is still the old
-whole-repo symlink keeps working until `install.sh` has run there. It is removed once every
-machine is migrated (Phase 7).
+The transitional root `agents`, `hooks`, `skills` and `CLAUDE.md` symlinks are gone as of
+Phase 2. A machine still on the old whole-repo symlink (`~/.claude` → this repo) now has a
+**degraded harness**: hooks and agent discovery no longer resolve, because those paths only
+exist under `home/` now. That machine **must run `bash scripts/install.sh`** before further
+use. The repo-root `settings.json` is kept a little longer, purely so a `git pull` on such a
+machine doesn't leave Claude Code without settings entirely — it is a transitional real-file
+copy of `home/settings.base.json` (see below) and it, too, is removed once every machine is
+migrated (Phase 7).
 
 ## Setup (new machine)
 

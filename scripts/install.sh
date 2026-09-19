@@ -191,7 +191,7 @@ migrate_from_symlink() {
   done
 
   for path in ${untracked[@]+"${untracked[@]}"}; do
-    warn "untracked '$path' left in the repo tree — commit it or add it to .gitignore, then re-run"
+    warn "untracked '$path' left in the repo tree — add it to .gitignore or move it out of the tree by hand, then re-run"
   done
 
   if do_apply; then
