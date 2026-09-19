@@ -146,7 +146,7 @@ How dotfiles-claude secures its supply chain through dependency pinning, automat
 ## Team adoption checklist
 
 - [ ] Each person clones the repo and runs `bash scripts/install.sh`.
-- [ ] Each person sets their PAT in `~/.claude/secrets.env` (with `AZURE_DEVOPS_AUTH_METHOD=pat`).
+- [ ] Each person runs `az login` (MCP auth is `AZURE_DEVOPS_AUTH_METHOD=azure-cli`; a PAT in `~/.claude/secrets.env` is only a legacy fallback where `az` is unavailable).
 - [ ] The team creates a shared `board.env` at the project root and commits it.
 - [ ] The team defines the work-item model (Requirement → Epic → Feature → Story → RD) for their projects.
 - [ ] The team configures the release pipeline to run `scripts/record-verification.sh` on every release.

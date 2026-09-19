@@ -128,6 +128,12 @@ Sessions are cached under `~/.azure` and persist across shells and terminal rest
 is a one-time step per machine (until the token expires). `install.sh` warns — but does not
 fail — if no session is detected at registration time.
 
+Trade-off worth naming: azure-cli auth means the MCP acts with **your full Azure DevOps
+identity**, not a narrowly scoped PAT — whatever your `az login` account can do in AzDO, the
+MCP can do too. That's an acceptable simplification for a single-user machine; revisit
+(reintroduce a scoped PAT or a per-purpose service principal) if this org ever gains more
+users sharing the same install.
+
 `scripts/secret-env.sh` **parses** `~/.claude/secrets.env` and prints one requested value.
 Do **not** use `set -a; . ~/.claude/secrets.env; set +a`: sourcing *executes* the file at
 every shell start — turning a config file into an arbitrary-code-execution sink — and exports
@@ -212,12 +218,14 @@ The write-back is **board-platform-agnostic** (`BOARD_PLATFORM=azuredevops` toda
 JIRA/GitHub adapters can be added later) and runs via `scripts/record-verification.sh`.
 For Azure DevOps, the `release` and `detect-candidates` workflows authenticate via GitHub
 OIDC federation (`azure/login@v2` using the `AZURE_CLIENT_ID`/`AZURE_TENANT_ID` repo
-variables, no secret) to a federated Entra service principal scoped to work-item write
-access — see `scripts/boards/azuredevops.sh`'s `_resolve_auth` (AB#522). The repo secret
-**`AZURE_DEVOPS_PAT`** is retired as of the first green OIDC release run; it is kept only
-as a legacy fallback for the board adapter where the `az` CLI is unavailable. Until either
-credential is available, the write-back runs in safe dry-run mode (logs intended updates,
-exits 0, does not fail the release).
+variables, no secret) to a federated Entra service principal that is a Reader on the AzDO
+org plus work-item write on the KjellDev area path only — no code or pipeline rights — see
+`scripts/boards/azuredevops.sh`'s `_resolve_auth` (AB#522). The repo secret
+**`AZURE_DEVOPS_PAT`** still exists today; it will be deleted once OIDC has a documented
+green run history on `main` release traffic, and is kept only as a legacy fallback for the
+board adapter where the `az` CLI is unavailable in the meantime. Until either credential is
+available, the write-back runs in safe dry-run mode (logs intended updates, exits 0, does
+not fail the release).
 
 ### Installing a released version
 

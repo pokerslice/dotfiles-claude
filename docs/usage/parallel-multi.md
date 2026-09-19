@@ -91,16 +91,17 @@ Adjust the threshold via `STALE_CLAIM_THRESHOLD_MINUTES` if your typical Story t
 
 Each person has their own:
 
-1. **Credential** (`AZURE_DEVOPS_EXT_PAT`) — set in their environment or `~/.claude/secrets.env`. Never commit this.
+1. **Credential** — an `az login` session (`AZURE_DEVOPS_AUTH_METHOD=azure-cli`, AB#522). A
+   PAT (`AZURE_DEVOPS_EXT_PAT`) in their environment or `~/.claude/secrets.env` is only a
+   legacy fallback where `az` is unavailable — never commit either.
 2. **`board.env`** — the per-project board configuration (org, project, component). This file is **not secret** and is committed to the repo, so everyone shares the same board coordinates.
 
 ```sh
-# In your shell or ~/.zshrc
-export AZURE_DEVOPS_EXT_PAT=your-personal-pat-here
-export AZURE_DEVOPS_AUTH_METHOD=pat
+# On each machine, once (or whenever the cached session expires):
+az login
 ```
 
-All runners targeting the same board must have the same `board.env` (same `AZDO_ORG`, `AZDO_PROJECT`, `AZDO_COMPONENT`). Their PATs may differ (each person uses their own), but they all read and write the same work items.
+All runners targeting the same board must have the same `board.env` (same `AZDO_ORG`, `AZDO_PROJECT`, `AZDO_COMPONENT`). Their credentials (each person's own `az login` identity, or legacy PAT) may differ, but they all read and write the same work items.
 
 ## Example: two people working in parallel
 

@@ -421,8 +421,9 @@ Stop and report when:
   entry maps to — ask rather than guess and create a duplicate.
 - A required field/state/picklist value isn't valid for the WIT (re-verify; don't
   force).
-- The AzDO MCP fails auth — it needs `AZURE_DEVOPS_AUTH_METHOD=pat` set alongside
-  the PAT, or it silently ignores the token.
+- The AzDO MCP fails auth — it needs `AZURE_DEVOPS_AUTH_METHOD=azure-cli` with an active
+  `az login` session (or, as a legacy fallback, `AZURE_DEVOPS_AUTH_METHOD=pat` set alongside
+  the PAT) — without the matching auth-method value it silently ignores the credential.
 
 ## Communication style
 
