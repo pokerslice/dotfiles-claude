@@ -120,7 +120,7 @@ collect_runtime_entries() {
     rm -f "$out" "$err"
     return "$rc"
   fi
-  local rec skip=0
+  local rec skip=0 path
   while IFS= read -r -d '' rec; do
     if [ "$skip" -eq 1 ]; then skip=0; continue; fi
     # Rename/copy entries emit a second record (the original path); consume it
@@ -128,6 +128,15 @@ collect_runtime_entries() {
     case "${rec:0:2}" in
       R*|C*|*R|*C) skip=1 ;;
     esac
+    # The repo root's own .claude/ is project-scope config (settings.local.json
+    # etc.), not runtime state — it belongs to the checkout, not the user's
+    # ~/.claude. It is git-ignored (see .gitignore) purely so a still-symlinked
+    # legacy checkout can never commit it, which otherwise makes it
+    # indistinguishable from genuine runtime leakage here. Exclude only the
+    # exact root entry; a nested foo/.claude is out of scope.
+    path="${rec:3}"
+    path="${path%/}"
+    [ "$path" = ".claude" ] && continue
     RUNTIME_ENTRIES+=("$rec")
   done <"$out"
   rm -f "$out" "$err"

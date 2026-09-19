@@ -186,3 +186,60 @@ seed_pre_phase1_fixtures() {
   [ "$(cat "$FAKE_HOME/.claude/telemetry/café.log")" = "accented" ]
   [ ! -e "$SCRATCH_REPO/telemetry" ]
 }
+
+# ---------------------------------------------------------------------------
+# Project-local .claude/ (AB#521): the repo root's own .claude/ directory
+# (settings.local.json etc.) is project-scope config, not runtime state. It
+# must be left in the repo tree — not migrated, not flagged by --check —
+# while genuine git-ignored runtime entries elsewhere still migrate/fail as
+# before.
+# ---------------------------------------------------------------------------
+
+@test "REQ-475: de-symlink migration leaves a project-local .claude/ in the repo tree" {
+  mkdir -p "$SCRATCH_REPO/.claude" "$SCRATCH_REPO/telemetry"
+  printf '{"foo":"bar"}\n' >"$SCRATCH_REPO/.claude/settings.local.json"
+  printf 'telemetry-payload\n' >"$SCRATCH_REPO/telemetry/foo.txt"
+  ln -s "$SCRATCH_REPO" "$FAKE_HOME/.claude"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  # project-local .claude/ stays in the repo, untouched — not swept into runtime
+  [ -f "$SCRATCH_REPO/.claude/settings.local.json" ]
+  [ "$(cat "$SCRATCH_REPO/.claude/settings.local.json")" = '{"foo":"bar"}' ]
+
+  # a genuine runtime entry elsewhere still migrates as before
+  [ "$(cat "$FAKE_HOME/.claude/telemetry/foo.txt")" = "telemetry-payload" ]
+  [ ! -e "$SCRATCH_REPO/telemetry" ]
+}
+
+@test "REQ-475: --check passes with a project-local .claude/ directory present" {
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  mkdir -p "$SCRATCH_REPO/.claude"
+  printf '{"foo":"bar"}\n' >"$SCRATCH_REPO/.claude/settings.local.json"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  [ "$status" -eq 0 ]
+  grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
+}
+
+@test "REQ-475: --check still fails on a genuine runtime leak even with .claude/ present" {
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  mkdir -p "$SCRATCH_REPO/.claude" "$SCRATCH_REPO/telemetry"
+  printf '{"foo":"bar"}\n' >"$SCRATCH_REPO/.claude/settings.local.json"
+  printf 'oops\n' >"$SCRATCH_REPO/telemetry/leak.txt"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+  # Exact match on the FAIL line's straggler list: telemetry must be named and
+  # .claude must not, distinguishing this from the .claude substring that
+  # appears naturally in every other line of --check output (e.g. "$CLAUDE_DIR
+  # is a real directory"), which a bare substring grep for '.claude' can't
+  # tell apart.
+  fail_line="$(grep -F 'FAIL: runtime entries still inside the repo tree' <<<"$output")"
+  [ "$fail_line" = "FAIL: runtime entries still inside the repo tree: telemetry" ]
+}
