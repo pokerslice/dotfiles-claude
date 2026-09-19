@@ -93,20 +93,29 @@ assumed_branch=""
 
 while IFS= read -r segment; do
   [ -n "${segment//[[:space:]]/}" ] || continue
-  read -r -a words <<<"$segment"
-  [ "${#words[@]}" -gt 0 ] || continue
 
-  # Skip leading environment assignments and transparent wrappers.
-  i=0
-  while [ "$i" -lt "${#words[@]}" ]; do
-    case "${words[i]}" in
-      *=*|env|command|nohup|time) i=$((i + 1)) ;;
+  # Strip leading environment assignments and transparent wrappers BEFORE
+  # tokenizing. Splitting on whitespace first is what let
+  # `GIT_AUTHOR_NAME="Jane Doe" git commit` through: the word after `FOO="a` is
+  # not an assignment, so the old scan stopped there, the leader was never
+  # `git`, and the entire segment was skipped — a total bypass of the guard by
+  # adding a quoted env var. hook_scan_env_prefix is quote-aware, so the value
+  # is consumed as one token however much whitespace it contains.
+  body="$segment"
+  while :; do
+    hook_scan_env_prefix "$body"
+    body="$HOOK_ENV_REST"
+    case "$body" in
+      'env '*|'command '*|'nohup '*|'time '*) body="${body#* }" ;;
       *) break ;;
     esac
   done
-  [ "$i" -lt "${#words[@]}" ] || continue
 
-  leader="$(basename -- "${words[i]}")"
+  read -r -a words <<<"$body"
+  [ "${#words[@]}" -gt 0 ] || continue
+  i=0
+
+  leader="$(basename -- "$(hook_unquote "${words[i]}")")"
 
   # Track `cd` so a `cd other-repo && git commit` is judged against the repo it
   # would actually commit in.
@@ -166,16 +175,38 @@ while IFS= read -r segment; do
   # the one it is about to be on. Remember the branch a switch/checkout earlier
   # in the same command would leave us on.
   #
-  # `git checkout <ref> -- <pathspec>` is NOT a branch switch — it restores file
-  # content and leaves HEAD alone. Treating it as one denied a perfectly legal
-  # commit on a feature branch (`git checkout trunk -- config.json && git commit
-  # -am …`), which is the expensive kind of false positive: it teaches people to
-  # disable the guard. `git switch` has no pathspec form, so it is unaffected.
+  # `git checkout` in its RESTORE form is not a branch switch — it rewrites file
+  # content and leaves HEAD alone. Treating it as a switch denied a perfectly
+  # legal commit on a feature branch (`git checkout trunk -- config.json && git
+  # commit -am …`), which is the expensive kind of false positive: it teaches
+  # people to disable the guard.
+  #
+  # Two restore shapes, both verified against git 2.50.1:
+  #   git checkout <ref> -- <path>   an explicit pathspec separator
+  #   git checkout <ref> <path>      no separator, and it still only restores —
+  #                                  a branch switch takes exactly ONE positional
+  #                                  ref, so a second positional means restore.
+  # `git switch` has no pathspec form, so it is unaffected by either rule.
   if [ "$sub" = "switch" ] || [ "$sub" = "checkout" ]; then
-    if [ "$sub" = "checkout" ]; then
+    # -b/-B/-c/-C create a branch, so the command is unambiguously a switch and
+    # its extra positional is a start-point, not a pathspec.
+    creates=0
+    for w in ${args[@]+"${args[@]}"}; do
+      case "$(hook_unquote "$w")" in
+        -b|-B|-c|-C) creates=1 ;;
+      esac
+    done
+    if [ "$sub" = "checkout" ] && [ "$creates" -eq 0 ]; then
+      positionals=0
       for w in ${args[@]+"${args[@]}"}; do
-        [ "$(hook_unquote "$w")" = "--" ] && continue 2
+        w="$(hook_unquote "$w")"
+        [ "$w" = "--" ] && continue 2
+        case "$w" in
+          -*) continue ;;
+        esac
+        positionals=$((positionals + 1))
       done
+      [ "$positionals" -le 1 ] || continue
     fi
     for w in ${args[@]+"${args[@]}"}; do
       case "$w" in

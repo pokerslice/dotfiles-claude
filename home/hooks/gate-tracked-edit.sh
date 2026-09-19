@@ -58,12 +58,12 @@ file="$(hook_json_str "$input" '.tool_input.file_path')"
 abs="$(hook_abs_path "$file")"
 resolve_rc=$?
 if [ "$resolve_rc" -eq 2 ]; then
-  # Symlink loop or unreadable link: the path cannot be resolved, so it cannot
-  # be judged. Unlike a typo'd gate.json this is attacker-shaped input, not an
-  # operator mistake, so it fails CLOSED.
+  # An embedded newline, a symlink loop, or an unreadable link: the path cannot
+  # be resolved, so it cannot be judged. Unlike a typo'd gate.json this is
+  # attacker-shaped input, not an operator mistake, so it fails CLOSED.
   hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
-    "path could not be safely resolved (symlink loop or unreadable link) — failing closed" "$tool"
-  echo "BLOCKED: '$file' could not be safely resolved (symlink loop or unreadable link), so the tracked-edit gate cannot judge it. Edit the real path instead." >&2
+    "path could not be safely resolved (embedded newline, symlink loop, or unreadable link) — failing closed" "$tool"
+  echo "BLOCKED: '$file' could not be safely resolved (embedded newline, symlink loop, or unreadable link), so the tracked-edit gate cannot judge it. Edit the real path instead." >&2
   exit 2
 fi
 [ "$resolve_rc" -eq 0 ] || exit 0

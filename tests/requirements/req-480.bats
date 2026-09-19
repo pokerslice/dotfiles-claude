@@ -198,3 +198,32 @@ agent_session_runs() {  # agent_session_runs <cwd> <command>
   run agent_session_runs "$R" 'git push origin "feat/thing"'
   [ "$status" -eq 0 ]
 }
+
+@test "REQ-480: an environment prefix on the command does not change the gate decision" {
+  # 'Commits work' is the Task the Requirement asks about, however the command
+  # spells it. A quoted env assignment ahead of it (GIT_AUTHOR_NAME="Jane Doe")
+  # is the same Task, and answering 'allowance' to it is a wrong answer.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run agent_session_runs "$R" 'GIT_AUTHOR_NAME="Jane Doe" git commit -m wip'
+  [ "$status" -eq 2 ]
+
+  run agent_session_runs "$R" 'GIT_AUTHOR_NAME="Jane Doe" git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  git -C "$R" switch -q -c feat/thing
+  run agent_session_runs "$R" 'GIT_AUTHOR_NAME="Jane Doe" git commit -m wip'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: restoring file content without a '--' separator is still unrelated activity" {
+  # git 2.50.1: 'git checkout trunk config.json' restores the file and never
+  # moves HEAD — a branch switch takes exactly one positional ref.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run agent_session_runs "$R" 'git checkout trunk config.json && git commit -am "restore"'
+  [ "$status" -eq 0 ]
+}

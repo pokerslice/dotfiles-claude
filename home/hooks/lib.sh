@@ -96,6 +96,13 @@ hook_unquote() {
 hook_abs_path() {
   local p="$1" out seg target i n hops=0 restarted
   [ -n "$p" ] || return 1
+  # A newline in the path would be eaten by the `read` below, which splits on
+  # the first line only: the tail silently disappears and a protected path
+  # reduces to an unprotected prefix. Nothing legitimate needs it, so it fails
+  # closed rather than resolving a path the caller never asked for.
+  case "$p" in
+    *$'\n'*) return 2 ;;
+  esac
   case "$p" in
     /*) ;;
     *) p="$PWD/$p" ;;
@@ -236,8 +243,14 @@ hook_current_branch() {
 # write(2): concurrent hooks append to the same file, and an oversized line gets
 # split by the kernel, interleaving with — and destroying — neighbouring
 # records, including other sessions' denials.
-HOOK_LOG_FIELD_MAX=1000
-HOOK_LOG_DETAIL_MAX=2000
+#
+# The numbers are measured, not guessed: a concurrency stress showed corruption
+# above ~2 KB records and none at or below 1904 bytes. These caps keep a full
+# record near 1.5 KB. Worst-case JSON escaping (a detail that is all quotes) can
+# still expand the line, which is why the caps sit well under the observed
+# threshold rather than at it.
+HOOK_LOG_FIELD_MAX=300
+HOOK_LOG_DETAIL_MAX=500
 
 hook_truncate() {
   local s="$1" max="$2"
@@ -248,18 +261,69 @@ hook_truncate() {
   fi
 }
 
+# Scan the leading `NAME=VALUE` assignments off the front of a command string,
+# QUOTE-AWARE: the value may contain whitespace as long as it is quoted, so
+# `GIT_AUTHOR_NAME="Jane Doe" git commit` is one assignment followed by `git
+# commit`, not three words of noise.
+#
+# Splitting that string on whitespace instead is the bug this function exists to
+# kill. It broke two things at once: the default-branch guard skipped the whole
+# segment (the word after `FOO="a` is not an assignment, so the scan stopped and
+# the leader was never `git` — a verified, total bypass), and the evidence log
+# redacted only the first half of the credential.
+#
+# Sets two globals rather than returning a tuple:
+#   HOOK_ENV_NAMES — the assignment names, space separated, in order
+#   HOOK_ENV_REST  — the command with those assignments removed
+# Escapes (backslash-quoting) are deliberately not modelled: this is a token
+# scanner, not a shell, and anything it cannot classify it leaves in REST, which
+# is the conservative direction for both callers.
+hook_scan_env_prefix() {
+  local s="$1" names="" name i q ch
+  HOOK_ENV_NAMES=""
+  HOOK_ENV_REST="$s"
+  while :; do
+    while [ "${s:0:1}" = " " ] || [ "${s:0:1}" = "	" ]; do s="${s:1}"; done
+    [[ "$s" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]] || break
+    name="${BASH_REMATCH[1]}"
+    i=$(( ${#name} + 1 ))
+    q=""
+    while [ "$i" -lt "${#s}" ]; do
+      ch="${s:i:1}"
+      if [ -n "$q" ]; then
+        [ "$ch" = "$q" ] && q=""
+      else
+        case "$ch" in
+          '"'|"'") q="$ch" ;;
+          ' '|'	') break ;;
+        esac
+      fi
+      i=$((i + 1))
+    done
+    names="$names$name "
+    s="${s:i}"
+    HOOK_ENV_NAMES="$names"
+    HOOK_ENV_REST="$s"
+  done
+  while [ "${HOOK_ENV_REST:0:1}" = " " ] || [ "${HOOK_ENV_REST:0:1}" = "	" ]; do
+    HOOK_ENV_REST="${HOOK_ENV_REST:1}"
+  done
+  return 0
+}
+
 # Leading `NAME=VALUE ` prefixes are how a credential reaches a command
 # (`GITHUB_TOKEN=ghp_… git push …`), and the log is a durable file. Keep the
 # names — they are the interesting part for a retrospective — and drop the
-# values.
+# values, whether or not the value is quoted.
 hook_redact_env() {
-  local s="$1" redacted="" name
-  while [[ "$s" =~ ^([A-Za-z_][A-Za-z0-9_]*)=[^[:space:]]*[[:space:]]+(.*)$ ]]; do
-    name="${BASH_REMATCH[1]}"
-    s="${BASH_REMATCH[2]}"
-    redacted="$redacted$name=[redacted] "
+  local out="" n
+  local names=()
+  hook_scan_env_prefix "$1"
+  read -r -a names <<<"$HOOK_ENV_NAMES"
+  for n in ${names[@]+"${names[@]}"}; do
+    out="$out$n=[redacted] "
   done
-  printf '%s%s' "$redacted" "$s"
+  printf '%s%s' "$out" "$HOOK_ENV_REST"
 }
 
 # Append one gate-evidence record. Denials, overrides, faults and work-item
@@ -278,9 +342,19 @@ hook_log_event() {
   log="$HOME/.claude/gate-log.jsonl"
   dir="${log%/*}"  # pure bash: the log helpers must not need coreutils on PATH
 
+  # Truncate BEFORE redacting: redaction scans character by character, so
+  # running it across a multi-megabyte command line first is quadratic for no
+  # benefit. Cutting first is also safe — the credential prefix is at the FRONT,
+  # so it is always inside the retained slice, and a value cut mid-token loses
+  # its closing whitespace, which makes the scanner consume (and redact) the
+  # remainder rather than less of it.
+  project="$(hook_truncate "$project" "$HOOK_LOG_FIELD_MAX")"
   path="$(hook_truncate "$path" "$HOOK_LOG_FIELD_MAX")"
   reason="$(hook_truncate "$reason" "$HOOK_LOG_FIELD_MAX")"
-  detail="$(hook_truncate "$(hook_redact_env "$detail")" "$HOOK_LOG_DETAIL_MAX")"
+  detail="$(hook_redact_env "$(hook_truncate "$detail" "$HOOK_LOG_DETAIL_MAX")")"
+  # Redaction can lengthen the string (NAME=[redacted] is longer than NAME=v),
+  # so clamp once more. This one is cheap: the input is already ≤ the cap.
+  detail="$(hook_truncate "$detail" "$HOOK_LOG_DETAIL_MAX")"
 
   line="$(jq -nc \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

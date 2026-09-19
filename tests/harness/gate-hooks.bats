@@ -658,7 +658,7 @@ log_lines() {
   [ "$status" -eq 0 ]
 }
 
-@test "REQ-480: 'git checkout <ref> -- <pathspec>' is a content restore, not a branch switch" {
+@test "REQ-480: 'git checkout <ref> <pathspec>' is a content restore, not a branch switch" {
   R="$WORK/trunkrepo"
   mkrepo_default "$R" trunk
   git -C "$R" switch -q -c feat/thing
@@ -667,9 +667,84 @@ log_lines() {
   [ "$status" -eq 0 ]
   [ "$(log_lines)" -eq 0 ]
 
-  # without the pathspec separator it is a switch, and still denied
+  # Without the separator it is STILL a restore: verified against git 2.50.1,
+  # `git checkout trunk config.json` rewrites the file and never moves HEAD,
+  # because a branch switch takes exactly ONE positional ref. An earlier note
+  # here called that shape ambiguous — it is not.
+  run guard "$R" 'git checkout trunk config.json && git commit -am "restore"'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'git checkout trunk a.txt b.txt && git commit -am "restore"'
+  [ "$status" -eq 0 ]
+
+  # One positional ref and no pathspec IS a switch, and is denied.
   run guard "$R" 'git checkout trunk && git commit -m x'
   [ "$status" -eq 2 ]
+
+  # -b/-B/-c/-C create a branch, so a second positional is a start-point and the
+  # command is unambiguously a switch onto the NEW branch.
+  run guard "$R" 'git checkout -b feat/other trunk && git commit -m x'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: a leading env assignment with a QUOTED, whitespace-bearing value does not disable the guard" {
+  # Verified total bypass: whitespace tokenization split `FOO="a b"` into two
+  # words, the leading-assignment scan stopped at the second, the segment's
+  # leader was therefore never 'git', and the entire command was skipped.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in \
+    'GIT_AUTHOR_NAME="Jane Doe" git commit -m wip' \
+    'EDITOR="code --wait" git commit' \
+    'GIT_AUTHOR_NAME="Jane Doe" GIT_COMMITTER_NAME="Jane Doe" git commit -m wip' \
+    "GIT_AUTHOR_NAME='Jane Doe' git push origin trunk" \
+    'GIT_AUTHOR_NAME="Jane Doe" git push' \
+    'env GIT_AUTHOR_NAME="Jane Doe" git commit -m wip'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  git -C "$R" switch -q -c feat/thing
+  for cmd in \
+    'GIT_AUTHOR_NAME="Jane Doe" git commit -m wip' \
+    'EDITOR="code --wait" git commit' \
+    'GIT_AUTHOR_NAME="Jane Doe" git push -u origin feat/thing'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-478: a file_path containing a newline fails CLOSED" {
+  # `read` splits on the first line, so the tail of such a path silently
+  # vanished and a protected path reduced to an unprotected prefix.
+  R="$WORK/gated"
+  mkproject "$R"
+  json="$(jq -Rn --arg p "$R/home/hooks/x.sh
+/tmp/decoy" '{tool_name:"Edit", tool_input:{file_path:$p}}')"
+
+  run bash -c "printf '%s' '$json' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 2 ]
+  grep -qF "could not be safely resolved" <<<"$output"
+
+  run jq -e 'select(.event == "deny") | .reason | test("newline")' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-479: a QUOTED credential value is redacted whole" {
+  # The old regex stopped the value at the first whitespace, so
+  # GIT_TOKEN="a b" logged `GIT_TOKEN=[redacted] b"` — half the secret, kept.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'GIT_TOKEN="sec ret" AWS_KEY='"'"'x y z'"'"' git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  run grep -cE "sec ret|x y z" "$LOG"
+  [ "$status" -ne 0 ]
+  run jq -r '.detail' "$LOG"
+  grep -qF "GIT_TOKEN=[redacted] AWS_KEY=[redacted] git push origin trunk" <<<"$output"
 }
 
 @test "REQ-480: quotes around a refspec do not change the decision" {
@@ -760,19 +835,42 @@ log_lines() {
   grep -qF "git push origin trunk" <<<"$output"
 }
 
-@test "REQ-479: an oversized command is truncated so every record stays one line" {
+@test "REQ-479: an oversized command is truncated so every record stays one atomic write" {
+  # 1904 bytes is the measured ceiling: a concurrency stress showed zero
+  # corruption at or below it and splicing above ~2 KB. The caps are set so even
+  # a worst-case record — one whose every character has to be JSON-escaped —
+  # stays under it.
   R="$WORK/trunkrepo"
   mkrepo_default "$R" trunk
   big="$(head -c 9000 /dev/zero | tr '\0' 'A')"
+  quotes="$(head -c 9000 /dev/zero | tr '\0' '"')"
 
   run guard "$R" "git push origin trunk # $big"
   [ "$status" -eq 2 ]
+  run guard "$R" "git push origin trunk $quotes"
+  [ "$status" -eq 2 ]
 
-  [ "$(log_lines)" -eq 1 ]
+  [ "$(log_lines)" -eq 2 ]
   run bash -c "awk '{ if (length(\$0) > m) m = length(\$0) } END { print m }' '$LOG'"
-  [ "$output" -lt 4096 ]
+  [ "$output" -lt 1904 ]
   run jq -r '.detail' "$LOG"
   grep -qF "...[truncated]" <<<"$output"
+}
+
+@test "REQ-479: 50 concurrent hooks each leave exactly one intact record" {
+  R="$WORK/gated"
+  mkproject "$R"
+  pad="$(head -c 4000 /dev/zero | tr '\0' 'Z')"
+
+  for n in $(seq 1 50); do
+    ( gate Edit "$R/home/f$(printf '%03d' "$n")-$pad.sh" >/dev/null 2>&1 || true ) &
+  done
+  wait
+
+  [ "$(log_lines)" -eq 50 ]
+  run jq -e -s 'length == 50 and all(.[]; .event == "deny" and .hook == "gate-tracked-edit")' "$LOG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.path' "$LOG" | sort -u | wc -l | tr -d ' ')" -eq 50 ]
 }
 
 @test "REQ-479: writing the work-item marker is itself recorded" {
