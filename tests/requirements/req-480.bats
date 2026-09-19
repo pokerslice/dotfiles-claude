@@ -1,0 +1,165 @@
+#!/usr/bin/env bats
+# @verifies REQ-480
+# REQ-480 — "The default branch is protected from direct changes"
+#
+# Board acceptance (Screenplay-Gherkin, REQ-480): the Agent Session Commits
+# work / Pushes work; the Question asked is the gate decision. Committing or
+# pushing so the default branch would be changed is a denial (advising a
+# branch); any other branch is an allowance; the default is resolved PER
+# REPOSITORY, never hard-coded to 'main'; read-only git activity is
+# unaffected.
+#
+# home/hooks/guard-default-branch.sh is the mechanism under test, driven
+# exactly as Claude Code drives it — a PreToolUse Bash command on stdin, an
+# exit code and (on denial) a reason on stderr.
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+HOOKS="${REPO_ROOT}/home/hooks"
+
+setup() {
+  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  export HOME="$FAKE_HOME"
+  WORK="$(mktemp -d)"; WORK="$(cd -P "$WORK" && pwd)"
+  unset CLAUDE_GATE_OVERRIDE
+  # Hermetic git: the guard resolves the default branch from config, and this
+  # machine's SYSTEM gitconfig (Xcode ships init.defaultBranch=main) is not
+  # neutralized by HOME alone. GIT_CONFIG_SYSTEM is ignored by Apple git;
+  # NOSYSTEM is honored by every git version in play. Without both, a fixture
+  # whose default branch is deliberately NOT 'main' (trunk, below) would be
+  # judged against whatever the developer's toolchain happens to declare.
+  export GIT_CONFIG_GLOBAL="$FAKE_HOME/absent.gitconfig"
+  export GIT_CONFIG_NOSYSTEM=1
+}
+
+teardown() {
+  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${WORK:-}" ] && rm -rf "$WORK"
+  true
+}
+
+# A repository whose default branch is deliberately NOT 'main', published to a
+# local bare origin so origin/HEAD resolves the way it would in a real clone.
+mkrepo_default() {
+  local r="$1" name="$2"
+  git init -q --bare -b "$name" "$r.origin.git"
+  git init -q -b "$name" "$r"
+  git -C "$r" config user.email tester@example.com
+  git -C "$r" config user.name Tester
+  git -C "$r" config commit.gpgsign false
+  git -C "$r" commit -q --allow-empty -m init
+  git -C "$r" remote add origin "$r.origin.git"
+  git -C "$r" push -q origin "$name"
+  git -C "$r" remote set-head origin -a >/dev/null
+}
+
+# --- actor: the Agent Session, Committing / Pushing work --------------------
+
+agent_session_runs() {  # agent_session_runs <cwd> <command>
+  local d="$1" c="$2"
+  printf '{"tool_name":"Bash","tool_input":{"command":%s}}' "$(jq -Rn --arg c "$c" '$c')" \
+    | ( cd "$d" && "$HOOKS/guard-default-branch.sh" )
+}
+
+# --- REQ-480 scenarios -------------------------------------------------
+
+@test "REQ-480: committing on the default branch is denied, and the denial advises branching" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run agent_session_runs "$R" 'git commit -m "wip"'
+
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+  grep -qF "trunk" <<<"$output"
+  grep -qF "switch -c" <<<"$output"
+}
+
+@test "REQ-480: committing on a non-default (feature) branch is allowed" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run agent_session_runs "$R" 'git commit -m "real work"'
+
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: pushing to the default branch is denied in the form 'origin trunk'" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run agent_session_runs "$R" 'git push origin trunk'
+
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-480: pushing to the default branch is denied in the form 'HEAD:trunk'" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run agent_session_runs "$R" 'git push origin HEAD:trunk'
+
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-480: a 'git push --all' that would carry the default branch is denied" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run agent_session_runs "$R" 'git push --all origin'
+
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-480: pushing the feature branch to its own remote branch is allowed" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run agent_session_runs "$R" 'git push -u origin feat/thing'
+
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: the default branch is resolved PER REPOSITORY, never hard-coded to 'main'" {
+  A="$WORK/repo-trunk"
+  mkrepo_default "$A" trunk
+  B="$WORK/repo-release"
+  git init -q -b release "$B"
+  git -C "$B" config user.email tester@example.com
+  git -C "$B" config user.name Tester
+  git -C "$B" config commit.gpgsign false
+  git -C "$B" config init.defaultBranch release   # no remote: the documented fallback
+  git -C "$B" commit -q --allow-empty -m init
+
+  run agent_session_runs "$A" 'git commit -m x'
+  [ "$status" -eq 2 ]
+  run agent_session_runs "$B" 'git commit -m x'
+  [ "$status" -eq 2 ]
+
+  # 'main' is not special: in repo A it is just another branch.
+  git -C "$A" switch -q -c main
+  run agent_session_runs "$A" 'git commit -m x'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: read-only git commands are never denied on the default branch" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in 'git status' 'git log' 'git diff' 'git show HEAD' 'git branch' 'git fetch'; do
+    run agent_session_runs "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allow for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-480: a non-git command that merely mentions 'git commit' as data is unaffected" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run agent_session_runs "$R" 'grep -r "git commit" README.md'
+
+  [ "$status" -eq 0 ]
+}

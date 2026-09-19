@@ -19,6 +19,88 @@ setup() {
   unset AZURE_DEVOPS_EXT_PAT
 }
 
+teardown() {
+  [ -n "${V2_REPO:-}" ] && rm -rf "$V2_REPO"
+  true
+}
+
+# --- v2 validator cases (AB#500) --------------------------------------------
+#
+# scripts/validate-config.sh's ROOT is derived from its own script location
+# (cd "$(dirname "${BASH_SOURCE[0]}")/.."), so exercising a mutation means
+# running a COPY of the whole tree, not pointing an env var at a fixture — the
+# REQ_BATS_DIR seam above only covers the one check it was built for. A git
+# clone (not a plain copy) mirrors req-475's fixture pattern and keeps this
+# suite from ever depending on the developer's real working tree.
+setup_v2_fixture() {
+  V2_REPO="$(mktemp -d)"; V2_REPO="$(cd -P "$V2_REPO" && pwd)"
+  git clone -q --no-hardlinks "$REPO_ROOT" "$V2_REPO"
+  # git clone copies COMMITTED state; overlay the working tree's own scripts so
+  # a fix-in-progress in validate-config.sh itself is what actually runs here.
+  cp "$REPO_ROOT/scripts/validate-config.sh" "$V2_REPO/scripts/validate-config.sh"
+}
+
+@test "REQ-481: validate-config.sh fails when home/CLAUDE.md exceeds its 60-line cap" {
+  setup_v2_fixture
+  for i in $(seq 1 70); do echo "line $i"; done >"$V2_REPO/home/CLAUDE.md"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "home/CLAUDE.md is" <<<"$output"
+  grep -qi "over its 60-line cap" <<<"$output"
+}
+
+@test "REQ-481: validate-config.sh fails when settings.base.json carries a machine-local 'model' key" {
+  setup_v2_fixture
+  local base="$V2_REPO/home/settings.base.json"
+  jq '. + {"model": "opus"}' "$base" >"$base.tmp" && mv "$base.tmp" "$base"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "contains machine-local key 'model'" <<<"$output"
+}
+
+@test "REQ-481: validate-config.sh fails when a shipped hook is not executable" {
+  setup_v2_fixture
+  chmod -x "$V2_REPO/home/hooks/guard-default-branch.sh"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "home/hooks/guard-default-branch.sh is not executable" <<<"$output"
+}
+
+@test "REQ-481: validate-config.sh fails when a skill's SKILL.md is missing its frontmatter" {
+  setup_v2_fixture
+  # Frontmatter-less SKILL.md — still discoverable as a file, but Claude Code
+  # finds skills by name/description in the fence, so this ships invisible.
+  printf '# new-wi\n\nStart a fresh work item.\n' >"$V2_REPO/home/skills/new-wi/SKILL.md"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "home/skills/new-wi/SKILL.md missing opening '---' frontmatter fence" <<<"$output"
+}
+
+@test "REQ-481: validate-config.sh fails when the README component inventory has drifted from the tree" {
+  setup_v2_fixture
+  mkdir -p "$V2_REPO/home/skills/brand-new-skill"
+  {
+    echo '---'
+    echo 'name: brand-new-skill'
+    echo 'description: a skill added to the tree but never regenerated into the README'
+    echo '---'
+    echo '# brand-new-skill'
+  } >"$V2_REPO/home/skills/brand-new-skill/SKILL.md"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "README component inventory has drifted from the tree" <<<"$output"
+}
+
 @test "REQ-481: record-verification.sh parses a conforming 'REQ-NNN: ...' test name to Pass" {
   cd "$REPO_ROOT" || exit 1
   local tap; tap="$(mktemp)"
