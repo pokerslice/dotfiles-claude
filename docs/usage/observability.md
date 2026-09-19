@@ -113,6 +113,6 @@ Board updates carry `System.History` with the runner identity and timestamp. To 
 ## Additional resources
 
 - [Agent conventions](../agent-conventions.md) — the observability/audit-logging standard all agents honor.
-- [Orchestrator](../../agents/orchestration/orchestrator.md) — runner identity, claim protocol, `System.History` attribution.
+- [Orchestrator](../../home/agents/orchestration/orchestrator.md) — runner identity, claim protocol, `System.History` attribution.
 - [Governance](governance.md) — centrally-enforced deny-list and managed settings.
 - [Work-item schema](../work-item-schema.md) — `System.History` field definition.

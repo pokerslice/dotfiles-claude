@@ -16,55 +16,18 @@ secrets.env
 # checkout that is still the old whole-repo symlink.
 settings.machine.json
 
-# Claude Code runtime — machine-specific, not portable
-cache/
-backups/
-file-history/
-history.jsonl
-paste-cache/
-plugins/
+# Runtime fixtures the de-symlink migration (scripts/install.sh, exercised by
+# tests/requirements/req-475.bats) still has to move out of a checkout whose
+# ~/.claude used to BE this repo (machine-2 has not migrated yet). Keep these
+# three — the migration tests assert on them by name — but no more: everything
+# else Claude Code writes at runtime never touches the git tree post-Phase-1.
+telemetry/
 projects/
-shell-snapshots/
-plans/
-session-env/
-transcripts/
-sessions/
-todos/
-*.log
-clipboard/
-project_clones/
-.temp/
+history.jsonl
 
 # Local state created when Claude Code runs inside the repo itself
 .claude/
 
-# Staging dir for one-off downloads (zip extractions, etc.)
-downloads/
-
 # OS
 .DS_Store
 Thumbs.db
-
-# Claude Code runtime state (machine-specific, not portable)
-.last-cleanup
-mcp-needs-auth-cache.json
-.last-update-result.json
-ide/
-debug/
-stats-cache.json
-
-# Daemon / job-runner runtime state (machine-specific, some 0600)
-daemon/
-daemon.lock
-daemon.status.json
-jobs/
-tasks/
-image-cache/
-usage-data/
-chrome/
-daemon-auth-status.json
-daemon-auth-cooldown
-telemetry/
-
-# GitHub PR-status cache (machine-specific runtime artifact)
-gh-pr-status-cache.json

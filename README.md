@@ -55,9 +55,10 @@ dotfiles-claude/
     └── projects-index.md            # Cross-repo priority index for orchestrator
 ```
 
-Transitional root symlinks (`agents`, `skills`, `hooks`, `CLAUDE.md`, `settings.json`) point
-into `home/` so a machine whose `~/.claude` is still the old whole-repo symlink keeps working
-until `install.sh` has run. They are removed once every machine is migrated.
+The repo-root `settings.json` is still a transitional real-file copy of
+`home/settings.base.json` — see below — so a machine whose `~/.claude` is still the old
+whole-repo symlink keeps working until `install.sh` has run there. It is removed once every
+machine is migrated (Phase 7).
 
 ## Setup (new machine)
 
