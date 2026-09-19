@@ -992,3 +992,94 @@ log_lines() {
   run jq -r '.detail' "$LOG"
   [ "$output" = "TOKEN=[redacted] git push origin trunk" ]
 }
+
+# ---------------------------------------------------------------------------
+# Review round 5 — the fourth instance of the token-boundary class, at path
+# arguments, and the generalization that retires the class: one quote- and
+# backslash-aware scanner (hook_tokenize) feeds every parsing site.
+# ---------------------------------------------------------------------------
+
+@test "REQ-480: a repository path containing a space is judged, however the command names it" {
+  # Verified bypasses: `git -C "/tmp/x y/repo" commit` and
+  # `cd "/tmp/x y" && git commit` both exited 0 with no log entry, because
+  # whitespace tokenization turned the quoted path into fragments, the leader
+  # was never 'git', and the whole command was skipped.
+  mkdir -p "$WORK/x y"
+  R="$WORK/x y/repo"
+  mkrepo_default "$R" trunk
+  OUTSIDE="$WORK"          # judge from a cwd that is NOT the repo
+
+  for cmd in \
+    "git -C \"$R\" commit -m wip" \
+    "cd \"$R\" && git commit -m wip" \
+    "cd \"$WORK/x y\" && cd repo && git commit -m wip" \
+    "cd $WORK/x\\ y/repo && git commit -m wip" \
+    "git --git-dir=\"$R/.git\" commit -m wip" \
+    "git --work-tree=\"$R\" --git-dir=\"$R/.git\" commit -m wip" \
+    "git -C \"$R\" push origin trunk" \
+    "git -C '$R' push"
+  do
+    run guard "$OUTSIDE" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  git -C "$R" switch -q -c feat/thing
+  for cmd in \
+    "git -C \"$R\" commit -m wip" \
+    "cd \"$R\" && git commit -m wip" \
+    "cd $WORK/x\\ y/repo && git commit -m wip" \
+    "git --git-dir=\"$R/.git\" commit -m wip" \
+    "git -C \"$R\" push -u origin feat/thing"
+  do
+    run guard "$OUTSIDE" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-480: a shell operator inside a quoted value does not split the command" {
+  # `FOO="a; b" git commit` used to be cut at the quoted ';', leaving a second
+  # fragment whose leader was not git — the same skip, one layer up from the
+  # token scanner.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'FOO="a; b" git commit -m x'
+  [ "$status" -eq 2 ]
+  run guard "$R" 'git commit -m "message with && and ; in it"'
+  [ "$status" -eq 2 ]
+
+  # …and the converse: a quoted operator inside a NON-git command must not
+  # manufacture a git command out of the tail. This was a live false positive.
+  run guard "$R" 'echo "x && git commit"'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'echo "deploy; git push origin trunk"'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: a redirection before the command, or between git and its subcommand, is seen through" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" "> $WORK/out git commit -m x"
+  [ "$status" -eq 2 ]
+  run guard "$R" "git 2>&1 commit -m x"
+  [ "$status" -eq 2 ]
+  run guard "$R" "git commit -m x > $WORK/out 2>&1"
+  [ "$status" -eq 2 ]
+  run guard "$R" "git status > $WORK/out 2>&1"
+  [ "$status" -eq 0 ]
+}
+
+@test "the command scanner tokenizes like a shell, and is the only one" {
+  # Guards the generalization itself: one scanner, and no caller re-parsing.
+  run grep -c "read -r -a words" "${REPO_ROOT}/home/hooks/guard-default-branch.sh"
+  [ "$status" -ne 0 ]
+  run grep -rc "hook_unquote" "${REPO_ROOT}/home/hooks"
+  [ "$status" -ne 0 ]
+
+  run bash -c ". '${REPO_ROOT}/home/hooks/lib.sh'
+    hook_tokenize 'git -C \"/tmp/x y/repo\" commit -m \"a && b\"'
+    printf '%s|' \"\${HOOK_TOKENS[@]}\""
+  [ "$status" -eq 0 ]
+  [ "$output" = "git|-C|/tmp/x y/repo|commit|-m|a && b|" ]
+}

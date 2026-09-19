@@ -242,3 +242,22 @@ agent_session_runs() {  # agent_session_runs <cwd> <command>
   run agent_session_runs "$R" 'GIT_AUTHOR_NAME=Jane\ Doe git commit -m wip'
   [ "$status" -eq 0 ]
 }
+
+@test "REQ-480: a repository whose path contains a space is still protected" {
+  # The Question is the gate decision for THIS repository; how the command
+  # spells the path to it — quoted, escaped, via -C, via cd — cannot change
+  # the answer.
+  mkdir -p "$WORK/x y"
+  R="$WORK/x y/repo"
+  mkrepo_default "$R" trunk
+
+  run agent_session_runs "$WORK" "git -C \"$R\" commit -m wip"
+  [ "$status" -eq 2 ]
+
+  run agent_session_runs "$WORK" "cd \"$R\" && git commit -m wip"
+  [ "$status" -eq 2 ]
+
+  git -C "$R" switch -q -c feat/thing
+  run agent_session_runs "$WORK" "git -C \"$R\" commit -m wip"
+  [ "$status" -eq 0 ]
+}

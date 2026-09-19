@@ -68,16 +68,6 @@ hook_json_str() {
   printf '%s' "$1" | jq -r "$2 // empty" 2>/dev/null || true
 }
 
-# Strip every quote character from a shell token. Detection here is token-based,
-# not a shell grammar, so `git push origin "main"` must reduce to the same thing
-# as `git push origin main` or the guard is bypassed by adding quotes.
-hook_unquote() {
-  local s="$1"
-  s="${s//\"/}"
-  s="${s//\'/}"
-  printf '%s' "$s"
-}
-
 # Fully resolve a path the way the kernel would, WITHOUT requiring it to exist —
 # a Write hook fires before the file, or even its parent directories, exist.
 #
@@ -261,69 +251,158 @@ hook_truncate() {
   fi
 }
 
-# Scan the leading `NAME=VALUE` assignments off the front of a command string,
-# QUOTE-AWARE: the value may contain whitespace as long as it is quoted, so
-# `GIT_AUTHOR_NAME="Jane Doe" git commit` is one assignment followed by `git
-# commit`, not three words of noise.
+# THE command-line scanner. Every hook that has to understand a shell command
+# goes through this one function; there is deliberately no second implementation
+# to drift out of sync with it.
 #
-# Splitting that string on whitespace instead is the bug this function exists to
-# kill. It broke two things at once: the default-branch guard skipped the whole
-# segment (the word after `FOO="a` is not an assignment, so the scan stopped and
-# the leader was never `git` — a verified, total bypass), and the evidence log
-# redacted only the first half of the credential.
+# Four review rounds found the same defect class four times, each at a different
+# token boundary, and each time the consequence was identical — the guard's
+# leading token was not `git`, so the entire command was skipped and a commit or
+# push to the default branch sailed through, unlogged:
+#   FOO="a b" git commit          quoted whitespace in an env value
+#   FOO=a\ b git commit           backslash-escaped whitespace
+#   git -C "/path with space" …   quoted whitespace in a path argument
+#   cd "/path with space" && …    the same, one command earlier
+# Splitting on whitespace cannot be made safe by adding another special case to
+# its callers, so the splitting itself is the thing that had to go.
 #
-# Sets two globals rather than returning a tuple:
+# Scanning rules (POSIX word splitting, minus expansion):
+#   * outside quotes      backslash consumes the next character; " and ' open a
+#                         quoted run; unquoted whitespace ends a token
+#   * inside " … "        backslash consumes the next character; " closes
+#   * inside ' … '        everything is literal, including backslash; ' closes
+#   The double-quote rule is a simplification (POSIX escapes only $ ` " \ and a
+#   newline there). It can only make a token longer, never end one early, so it
+#   cannot lose the command that follows — the failure direction that matters.
+#   Inside single quotes the backslash is deliberately NOT special: treating it
+#   as an escape would swallow the closing quote and run the token to end of
+#   line, which is the same fail-open one step sideways.
+#
+# Tokens come back QUOTE-REMOVED, the way a shell hands argv to a program, so no
+# caller needs to unquote anything afterwards. Unquoted `&&`, `||`, `;`, `|`,
+# `&` and newlines are emitted as their own tokens: they are how a caller finds
+# command boundaries, and finding them HERE is what keeps a `;` inside a quoted
+# value from splitting a command in half. A `&` immediately after a redirection
+# (`2>&1`) is not an operator and stays part of its token.
+#
+# Sets two parallel arrays (bash 3.2: no associative arrays, no mapfile):
+#   HOOK_TOKENS       — the tokens, quote-removed
+#   HOOK_TOKEN_STARTS — each token's offset in the input, so a caller can
+#                       recover the ORIGINAL text (quotes and all) from a token
+#                       index, which is what keeps the evidence log faithful.
+HOOK_TOKENS=()
+HOOK_TOKEN_STARTS=()
+hook_tokenize() {
+  local s="$1" n i=0 ch nxt prev q="" cur="" started=0 start=0
+  HOOK_TOKENS=()
+  HOOK_TOKEN_STARTS=()
+  n=${#s}
+  while [ "$i" -lt "$n" ]; do
+    ch="${s:i:1}"
+
+    if [ "$q" = "'" ]; then
+      if [ "$ch" = "'" ]; then q=""; else cur="$cur$ch"; fi
+      i=$((i + 1))
+      continue
+    fi
+
+    if [ -n "$q" ]; then           # inside double quotes
+      case "$ch" in
+        \\) i=$((i + 1)); cur="$cur${s:i:1}" ;;
+        '"') q="" ;;
+        *) cur="$cur$ch" ;;
+      esac
+      i=$((i + 1))
+      continue
+    fi
+
+    case "$ch" in
+      \\)
+        [ "$started" -eq 1 ] || { start=$i; started=1; }
+        i=$((i + 1)); cur="$cur${s:i:1}"; i=$((i + 1))
+        continue
+        ;;
+      '"'|"'")
+        [ "$started" -eq 1 ] || { start=$i; started=1; }
+        q="$ch"; i=$((i + 1))
+        continue
+        ;;
+      ' '|'	')
+        if [ "$started" -eq 1 ]; then
+          HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start"); cur=""; started=0
+        fi
+        i=$((i + 1))
+        continue
+        ;;
+      ';'|'&'|'|'|'
+')
+        # `2>&1` and `1>&2`: the & belongs to the redirection, not to the shell.
+        if [ "$ch" = '&' ] && [ "$i" -gt 0 ]; then
+          prev="${s:i-1:1}"
+          case "$prev" in
+            '>'|'<')
+              [ "$started" -eq 1 ] || { start=$i; started=1; }
+              cur="$cur$ch"; i=$((i + 1)); continue
+              ;;
+          esac
+        fi
+        if [ "$started" -eq 1 ]; then
+          HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start"); cur=""; started=0
+        fi
+        nxt="${s:i+1:1}"
+        case "$ch$nxt" in
+          '&&'|'||')
+            HOOK_TOKENS+=("$ch$nxt"); HOOK_TOKEN_STARTS+=("$i"); i=$((i + 2)) ;;
+          *)
+            case "$ch" in
+              '
+') HOOK_TOKENS+=(";") ;;
+              *) HOOK_TOKENS+=("$ch") ;;
+            esac
+            HOOK_TOKEN_STARTS+=("$i"); i=$((i + 1)) ;;
+        esac
+        continue
+        ;;
+      *)
+        [ "$started" -eq 1 ] || { start=$i; started=1; }
+        cur="$cur$ch"; i=$((i + 1))
+        continue
+        ;;
+    esac
+  done
+  if [ "$started" -eq 1 ]; then
+    HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start")
+  fi
+  return 0
+}
+
+# Name the leading `NAME=VALUE` assignments of a command and return the rest of
+# it. A thin reading of hook_tokenize — not a second scanner — so it inherits
+# every quoting rule above for free.
+#
+# Sets:
 #   HOOK_ENV_NAMES — the assignment names, space separated, in order
-#   HOOK_ENV_REST  — the command with those assignments removed
-# Backslash escaping IS modelled. Not modelling it was the same total bypass one
-# notch down: `FOO=a\ b git commit` ended the value at the ESCAPED space, so REST
-# became `b git commit …`, the leader was never `git`, and the whole segment was
-# skipped — verified exit 0 on the default branch, no log line. An earlier
-# revision of this comment called that a deliberate "known limit"; it was a bug.
-#
-# Outside quotes and inside DOUBLE quotes, a backslash consumes the character
-# after it. Inside SINGLE quotes it does not: POSIX makes a backslash literal
-# there and only `'` closes the string, so consuming a pair would swallow the
-# closing quote and run the value to end of line — the same fail-open again.
-# (Inside double quotes POSIX escapes only $ ` " \; consuming any pair is a
-# deliberate simplification. It can only make the value longer, never end it
-# early, so it cannot lose the command that follows.)
+#   HOOK_ENV_REST  — the command with those assignments removed, sliced from the
+#                    ORIGINAL string so the remainder keeps its own quoting
 hook_scan_env_prefix() {
-  local s="$1" names="" name i q ch
+  local s="$1" names="" i count
   HOOK_ENV_NAMES=""
   HOOK_ENV_REST="$s"
-  while :; do
-    while [ "${s:0:1}" = " " ] || [ "${s:0:1}" = "	" ]; do s="${s:1}"; done
-    [[ "$s" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]] || break
-    name="${BASH_REMATCH[1]}"
-    i=$(( ${#name} + 1 ))
-    q=""
-    while [ "$i" -lt "${#s}" ]; do
-      ch="${s:i:1}"
-      if [ "$q" = "'" ]; then
-        [ "$ch" = "'" ] && q=""
-      elif [ -n "$q" ]; then
-        case "$ch" in
-          \\) i=$((i + 2)); continue ;;
-          '"') q="" ;;
-        esac
-      else
-        case "$ch" in
-          \\) i=$((i + 2)); continue ;;
-          '"'|"'") q="$ch" ;;
-          ' '|'	') break ;;
-        esac
-      fi
-      i=$((i + 1))
-    done
-    names="$names$name "
-    s="${s:i}"
-    HOOK_ENV_NAMES="$names"
-    HOOK_ENV_REST="$s"
+  hook_tokenize "$s"
+  count=${#HOOK_TOKENS[@]}
+  [ "$count" -gt 0 ] || return 0
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    [[ "${HOOK_TOKENS[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || break
+    names="$names${HOOK_TOKENS[i]%%=*} "
+    i=$((i + 1))
   done
-  while [ "${HOOK_ENV_REST:0:1}" = " " ] || [ "${HOOK_ENV_REST:0:1}" = "	" ]; do
-    HOOK_ENV_REST="${HOOK_ENV_REST:1}"
-  done
+  HOOK_ENV_NAMES="$names"
+  if [ "$i" -ge "$count" ]; then
+    HOOK_ENV_REST=""
+  else
+    HOOK_ENV_REST="${s:${HOOK_TOKEN_STARTS[i]}}"
+  fi
   return 0
 }
 
