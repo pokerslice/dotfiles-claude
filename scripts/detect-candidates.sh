@@ -62,24 +62,32 @@ if ! _has_credential; then
   exit 0
 fi
 
-# Every scan below is a `query` call guarded with `|| return 0`, which turns any
-# query problem into "this category found nothing". That is the right shape for
-# a partial failure and the wrong shape entirely for a platform whose `query`
-# answers "nothing matched" when it means "I cannot query": the report would be
-# a clean, empty board that was never scanned. A false all-clear is worse than
-# an error, because nobody goes looking after one.
+# Every scan below is a `query` call. A platform whose `query` answers
+# "nothing matched" when it means "I cannot query" (UNSUPPORTED, exit 2) would
+# otherwise converge on a clean, empty report the board was never actually
+# read to produce — a false all-clear, worse than an error, because nobody
+# goes looking after one. UNSUPPORTED is therefore FATAL for the whole scan
+# (see _refuse_if_query_unsupported below), not a per-category skip: every
+# category issues the same kind of query, so if the platform can't answer one
+# it can't answer any of them. A genuine per-query FAILED (exit 3) stays a
+# per-category skip, same as before — that is a partial failure, not a
+# blanket "this platform cannot be queried this way".
 #
-# So ask the contract's deviation register — the same register that documents
-# the defect for humans — and refuse rather than produce a reassuring lie.
-# shellcheck source=/dev/null
-source "${SCRIPT_DIR}/boards/contract.sh"
-if board_deviation_registered "${BOARD_PLATFORM:-azuredevops}" query; then
-  echo "detect-candidates: refusing to scan — the '${BOARD_PLATFORM:-azuredevops}' adapter's" >&2
-  echo "  'query' operation is a registered deviation (see 'Known deviations' in" >&2
-  echo "  docs/board-port.md). Every category below is a query, so a scan here would" >&2
-  echo "  report an empty board it never actually read." >&2
+# (This used to be a single upfront check against the contract's
+# known-deviations register — board_deviation_registered("$BOARD_PLATFORM",
+# query) — but that register only tracks bugs, not "this platform genuinely
+# has no free-form query language", so fixing AB#526's github lying-success
+# bug silently disabled the guard for github without anyone touching this
+# file. Checking the adapter's actual exit code at each call site instead
+# doesn't depend on a doc table staying in sync with adapter behaviour.)
+_refuse_if_query_unsupported() {
+  local rc="$1"
+  [ "$rc" -eq 2 ] || return 0
+  echo "detect-candidates: refusing to report — the '${BOARD_PLATFORM:-azuredevops}' adapter's" >&2
+  echo "  'query' operation is UNSUPPORTED (exit 2). A scan here would report a board it" >&2
+  echo "  never actually read." >&2
   exit 3
-fi
+}
 
 # -----------------------------------------------------------------------------
 # Report accumulators
@@ -186,8 +194,10 @@ scan_refinement_candidates() {
 
   # 1. Epics/Features with no children
   local wiql="SELECT [System.Id] FROM WorkItems WHERE ([System.WorkItemType] = '$WIT_EPIC' OR [System.WorkItemType] = '$WIT_FEATURE') AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
-  local result
-  result="$(query "$wiql")" || return 0
+  local result rc=0
+  result="$(query "$wiql")" || rc=$?
+  _refuse_if_query_unsupported "$rc"
+  [ "$rc" -ne 0 ] && return 0
 
   local ids
   ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
@@ -207,7 +217,9 @@ scan_refinement_candidates() {
 
   # 2. Approved Requirements with no delivering Story
   wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_REQUIREMENT' AND [System.State] = '$STATE_REQ_APPROVED' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
-  result="$(query "$wiql")" || return 0
+  result="$(query "$wiql")" || rc=$?
+  _refuse_if_query_unsupported "$rc"
+  [ "$rc" -ne 0 ] && return 0
   ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
 
   while IFS= read -r id; do
@@ -223,7 +235,9 @@ scan_refinement_candidates() {
 
   # 3. Stories that are New but NOT agent-ready
   wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
-  result="$(query "$wiql")" || return 0
+  result="$(query "$wiql")" || rc=$?
+  _refuse_if_query_unsupported "$rc"
+  [ "$rc" -ne 0 ] && return 0
   ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
 
   while IFS= read -r id; do
@@ -246,8 +260,10 @@ scan_implementation_candidates() {
 
   # New + agent-ready Stories with an Approved linked Requirement
   local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [System.Tags] CONTAINS '$READY_TAG' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
-  local result
-  result="$(query "$wiql")" || return 0
+  local result rc=0
+  result="$(query "$wiql")" || rc=$?
+  _refuse_if_query_unsupported "$rc"
+  [ "$rc" -ne 0 ] && return 0
 
   local ids
   ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
@@ -278,8 +294,10 @@ scan_coverage_gaps() {
 
   # Requirements linked to our component with no delivering Story or no passing RD
   local wiql="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_REQUIREMENT' AND [$FIELD_COMPONENT_ID] = '${AZDO_COMPONENT}' ORDER BY [System.Id]"
-  local result
-  result="$(query "$wiql")" || return 0
+  local result rc=0
+  result="$(query "$wiql")" || rc=$?
+  _refuse_if_query_unsupported "$rc"
+  [ "$rc" -ne 0 ] && return 0
 
   local ids
   ids="$(echo "$result" | jq -r '.workItems[]?.id // empty')"
