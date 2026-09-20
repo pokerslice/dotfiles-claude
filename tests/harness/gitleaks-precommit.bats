@@ -29,7 +29,14 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 FIXTURE_PAT="iK2ZWeqhFWCEPyYngFb51yBMWXaSCrUZoL8g5ubbbPIa84yRnBUb"
 FIXTURE_EXT_PAT="L2m69I7wDdQGnMo6sFSYnvCeqmkfCXIxmEYupOYzBneBDtnhP0NR"
 FIXTURE_FORGE_PAT="vQ24rzYyoBezVQAa3DnIgwYbxTxaqK0jcBlreWjzRU0x5PKEkF24"
-FIXTURE_FIGD_PAT="figd_NxakieS4p6rwz5rktNRWihS7hyJPlJtG7A2oOFmJwbbY"
+# figma-pat-native (below) has no FIGMA_PAT-adjacency requirement by design
+# (AB#523 security review round 2: the figd_ prefix is self-identifying), so
+# this literal value is itself a real match for that rule wherever it's
+# committed — including right here. gitleaks:allow is gitleaks' own inline
+# escape hatch for exactly this (verified it suppresses the finding); an
+# anchored .gitleaks.toml allowlist entry would be the wrong tool since this
+# is one specific string on one specific line, not a whole file.
+FIXTURE_FIGD_PAT="figd_NxakieS4p6rwz5rktNRWihS7hyJPlJtG7A2oOFmJwbbY" # gitleaks:allow
 
 setup() {
   TMP="$(mktemp -d)"
@@ -124,6 +131,22 @@ teardown() {
   fixture="$TMP/fixture-figd"
   mkdir -p "$fixture"
   printf 'FIGMA_PAT=%s\n' "$FIXTURE_FIGD_PAT" >"$fixture/leak.env"
+  run gitleaks detect --no-git --source "$fixture" --config "${REPO_ROOT}/.gitleaks.toml" --no-banner -v
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"figma-pat-native"* ]]
+}
+
+# security review round 2: figma-pat-native was loosened to drop the
+# FIGMA_PAT-adjacency requirement entirely — the figd_ prefix is
+# self-identifying, so a bare token in a script/JSON/fetch() call with no
+# identifier anywhere nearby is still the likeliest real-leak shape, and
+# adjacency-only would have missed exactly that.
+@test "AB#523 (round 2): real .gitleaks.toml rule fires for a bare figd_ token with NO FIGMA_PAT adjacency" {
+  command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed locally"
+  fixture="$TMP/fixture-figd-bare"
+  mkdir -p "$fixture"
+  printf 'const client = new FigmaAPI(fetch("https://api.figma.com/v1/me", {headers:{"X-Figma-Token": "%s"}}));\n' \
+    "$FIXTURE_FIGD_PAT" >"$fixture/app.js"
   run gitleaks detect --no-git --source "$fixture" --config "${REPO_ROOT}/.gitleaks.toml" --no-banner -v
   [ "$status" -ne 0 ]
   [[ "$output" == *"figma-pat-native"* ]]

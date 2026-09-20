@@ -59,13 +59,21 @@ keywords = [
 # underscore/hyphen break the alnum-only run, so they need their own shape.
 # No default gitleaks rule backs this up (verified: a figd_-shaped fixture
 # next to FIGMA_PAT= produces zero findings against `useDefault` alone).
+#
+# Deliberately NOT keyed on FIGMA_PAT adjacency (unlike the rule above): the
+# `figd_` prefix is self-identifying — Figma reserves it, nothing else emits
+# it — so a bare figd_ token sitting in a script, a JSON blob, or a fetch()
+# call is already the likeliest real-leak shape whether or not an
+# `=`/`:`-style identifier is anywhere nearby. Requiring adjacency would have
+# missed exactly that case. Verified clean against this repo's own history
+# and working tree with the adjacency requirement dropped.
 [[rules]]
 id = "figma-pat-native"
 description = "Figma personal access token (native figd_ shape)"
-regex = '''(?i)\bFIGMA_PAT['"]?\s*[:=]\s*['"]?(figd_[A-Za-z0-9_-]{40,})['"]?'''
+regex = '''\b(figd_[A-Za-z0-9_-]{40,})\b'''
 secretGroup = 1
 keywords = [
-  "figma_pat",
+  "figd_",
 ]
 
 # Paths are ANCHORED (^...$) against the path gitleaks reports: an unanchored

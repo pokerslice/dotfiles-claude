@@ -1,0 +1,14 @@
+# gitleaks fingerprint allowlist — for HISTORICAL findings that cannot be
+# fixed by editing the current working tree (the history scan replays every
+# past commit's snapshot verbatim, gitleaks:allow inline comments included).
+#
+# AB#523 round 2: figma-pat-native was loosened to drop its FIGMA_PAT-adjacency
+# requirement (the figd_ prefix is self-identifying — see .gitleaks.toml). That
+# rule change makes the fixture literal in commit 593676b's version of
+# tests/harness/gitleaks-precommit.bats retroactively match, even though the
+# CURRENT working-tree version of that same line now carries a
+# `# gitleaks:allow` comment (which only suppresses a live scan of the current
+# file content, not a historical commit's snapshot). This is a known-safe,
+# non-real bats test fixture (a `random`-generated placeholder, not a real
+# Figma token) — not something a history rewrite is warranted for.
+593676b5b651a932ec1245fae2839fd7bd86f753:tests/harness/gitleaks-precommit.bats:figma-pat-native:32

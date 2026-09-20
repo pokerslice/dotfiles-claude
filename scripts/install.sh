@@ -804,13 +804,23 @@ GIT_HOOKS_DIR="scripts/git-hooks"
 # "no real hook", and silently repoint (and thereby stop) a real Husky
 # install. An absolute path, or a `~`-prefixed one, is used as given (matching
 # git's own resolution rules); anything else is joined onto $REPO_DIR.
+# Quoted "~/"* below, deliberately: an UNQUOTED ~/* case pattern is
+# tilde-expanded by bash itself at parse time (into the current user's own
+# home dir, e.g. /Users/alice/*), never the literal two-character string
+# "~/" — so it silently never matched and was unreachable dead code behind
+# the /* arm above. Quoting suppresses expansion, which is exactly what a
+# case PATTERN meant to match a literal leading tilde needs; the trailing
+# glob (*) stays unquoted so it still matches as a wildcard. shellcheck's
+# SC2088 ("tilde does not expand in quotes") is the general-purpose warning
+# for this shape and is a false positive here — non-expansion is the point.
+# shellcheck disable=SC2088
 resolve_hookspath() {
   local dir="$1"
   case "$dir" in
     '') return 1 ;;
     /*) printf '%s\n' "$dir" ;;
     "~")   printf '%s\n' "$HOME" ;;
-    ~/*)   printf '%s\n' "$HOME/${dir#\~/}" ;;
+    "~/"*) printf '%s\n' "$HOME/${dir#\~/}" ;;
     *)     printf '%s\n' "$REPO_DIR/$dir" ;;
   esac
 }
