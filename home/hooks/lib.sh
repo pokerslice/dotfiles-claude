@@ -321,17 +321,30 @@ hook_tokenize() {
   local UNQ_DELIMS DQ_DELIMS
   UNQ_DELIMS=$' \t\n'";&|\\\"'"
   DQ_DELIMS='\"'
+  # Every read below is taken from a sliding WINDOW, never from the whole input.
+  # ${s:i:N} costs O(i) in bash — it walks the string to reach the offset — so a
+  # command with many tokens pays that walk once per token and goes quadratic on
+  # token COUNT even when every token is short. A dense 60 KB heredoc (2300
+  # lines, so 2300 boundaries) spent 12.3s that way. Re-anchoring the window
+  # every HOOK_SCAN_CHUNK bytes makes each read O(chunk) and the re-anchoring
+  # itself O(n/chunk) walks.
+  local win wbase=0 j winsz=$(( HOOK_SCAN_CHUNK * 2 ))
   HOOK_TOKENS=()
   HOOK_TOKEN_STARTS=()
   n=${#s}
+  win="${s:0:$winsz}"
   while [ "$i" -lt "$n" ]; do
-    ch="${s:i:1}"
+    j=$((i - wbase))
+    if [ "$j" -ge "$HOOK_SCAN_CHUNK" ]; then
+      wbase=$i; win="${s:wbase:$winsz}"; j=0
+    fi
+    ch="${win:j:1}"
 
     if [ "$q" = "'" ]; then
       if [ "$ch" = "'" ]; then
         q=""; i=$((i + 1))
       else
-        rest="${s:i:$HOOK_SCAN_CHUNK}"; run="${rest%%\'*}"
+        rest="${win:j:$HOOK_SCAN_CHUNK}"; run="${rest%%\'*}"
         [ -n "$run" ] || run="$ch"
         cur="$cur$run"; i=$((i + ${#run}))
       fi
@@ -340,10 +353,10 @@ hook_tokenize() {
 
     if [ -n "$q" ]; then           # inside double quotes
       case "$ch" in
-        \\) i=$((i + 1)); cur="$cur${s:i:1}"; i=$((i + 1)); continue ;;
+        \\) i=$((i + 1)); cur="$cur${win:j+1:1}"; i=$((i + 1)); continue ;;
         '"') q=""; i=$((i + 1)); continue ;;
       esac
-      rest="${s:i:$HOOK_SCAN_CHUNK}"; run="${rest%%["$DQ_DELIMS"]*}"
+      rest="${win:j:$HOOK_SCAN_CHUNK}"; run="${rest%%["$DQ_DELIMS"]*}"
       [ -n "$run" ] || run="$ch"
       cur="$cur$run"; i=$((i + ${#run}))
       continue
@@ -352,7 +365,7 @@ hook_tokenize() {
     case "$ch" in
       \\)
         [ "$started" -eq 1 ] || { start=$i; started=1; }
-        i=$((i + 1)); cur="$cur${s:i:1}"; i=$((i + 1))
+        i=$((i + 1)); cur="$cur${win:j+1:1}"; i=$((i + 1))
         continue
         ;;
       '"'|"'")
@@ -371,7 +384,7 @@ hook_tokenize() {
 ')
         # `2>&1` and `1>&2`: the & belongs to the redirection, not to the shell.
         if [ "$ch" = '&' ] && [ "$i" -gt 0 ]; then
-          prev="${s:i-1:1}"
+          if [ "$j" -gt 0 ]; then prev="${win:j-1:1}"; else prev="${s:i-1:1}"; fi
           case "$prev" in
             '>'|'<')
               [ "$started" -eq 1 ] || { start=$i; started=1; }
@@ -382,7 +395,7 @@ hook_tokenize() {
         if [ "$started" -eq 1 ]; then
           HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start"); cur=""; started=0
         fi
-        nxt="${s:i+1:1}"
+        nxt="${win:j+1:1}"
         case "$ch$nxt" in
           '&&'|'||')
             HOOK_TOKENS+=("$ch$nxt"); HOOK_TOKEN_STARTS+=("$i"); i=$((i + 2)) ;;
@@ -398,7 +411,7 @@ hook_tokenize() {
         ;;
       *)
         [ "$started" -eq 1 ] || { start=$i; started=1; }
-        rest="${s:i:$HOOK_SCAN_CHUNK}"; run="${rest%%["$UNQ_DELIMS"]*}"
+        rest="${win:j:$HOOK_SCAN_CHUNK}"; run="${rest%%["$UNQ_DELIMS"]*}"
         [ -n "$run" ] || run="$ch"
         cur="$cur$run"; i=$((i + ${#run}))
         continue

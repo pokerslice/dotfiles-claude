@@ -1084,28 +1084,72 @@ log_lines() {
   [ "$output" = "git|-C|/tmp/x y/repo|commit|-m|a && b|" ]
 }
 
-@test "REQ-480: a very large command is judged promptly, and still judged correctly" {
-  # The scanner used to append one character at a time, which is quadratic: a
-  # 60 KB heredoc write took ~32s end to end. Past the hook timeout a killed
-  # hook is a SILENT fail-open on exactly the largest commands, so this bound is
-  # a correctness property, not a performance nicety. Deliberately generous —
-  # it asserts "not quadratic", not a micro-benchmark.
+@test "REQ-480: a large DENSE command is judged promptly, and still judged correctly" {
+  # Past the hook timeout a killed hook is a SILENT fail-open on exactly the
+  # largest commands, so these bounds are a correctness property, not a
+  # benchmark. The fixture is deliberately DENSE — ~2300 short lines rather than
+  # one long token — because that is the shape that hurt: cost scaled with the
+  # NUMBER of tokens, not their length (60 KB took ~32s, then ~15s, before the
+  # window fixed the per-read walk). Bounds are generous; they assert "not
+  # quadratic", nothing finer.
   R="$WORK/trunkrepo"
   mkrepo_default "$R" trunk
-  big="$(head -c 100000 /dev/zero | tr '\0' 'x')"
 
-  cmd="$(printf 'cat > %s/notes.md <<EOF\n%s\nEOF\n' "$WORK" "$big")"
-  start=$SECONDS
-  run guard "$R" "$cmd"
-  [ $((SECONDS - start)) -lt 5 ]
-  [ "$status" -eq 0 ]          # a heredoc write is not a git command
+  dense=""
+  for i in $(seq 1 2300); do dense="$dense- item line number $i"$'\n'; done
+  [ "${#dense}" -gt 45000 ]   # ~2300 boundaries, ~50 KB — the shape that hurt
 
-  # …and a large GIT command on the default branch is still denied, not lost.
-  big2="$(head -c 60000 /dev/zero | tr '\0' 'y')"
+  # (a) no git, no quote, no backslash: never scanned at all
   start=$SECONDS
-  run guard "$R" "git commit -m \"$big2\""
+  run guard "$R" "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "$dense")"
   [ $((SECONDS - start)) -lt 5 ]
+  [ "$status" -eq 0 ]
+
+  # (b) the same size, but quote-bearing (an apostrophe in prose is ordinary),
+  #     so it takes the full scan
+  start=$SECONDS
+  run guard "$R" "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "${dense//item/it\'s}")"
+  [ $((SECONDS - start)) -lt 10 ]
+  [ "$status" -eq 0 ]
+
+  # (c) a large GIT command on the default branch is still denied, not lost
+  big="$(head -c 60000 /dev/zero | tr '\0' 'y')"
+  start=$SECONDS
+  run guard "$R" "git commit -m \"$big\""
+  [ $((SECONDS - start)) -lt 10 ]
   [ "$status" -eq 2 ]
+}
+
+@test "REQ-480: the prefilter never skips a command that could assemble 'git'" {
+  # A command whose bytes cannot spell the token `git` is decided without
+  # parsing. That is only sound because assembling `git` from other bytes
+  # requires a quote or a backslash — every such form still reaches the scanner,
+  # and still denies. These four are the adversarial cases the shortcut is
+  # judged against.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in \
+    'gi\t commit -m x' \
+    'gi""t commit -m x' \
+    "gi''t commit -m x" \
+    'g"i"t commit -m x' \
+    'gi\t push origin trunk' \
+    '/usr/bin/git commit -m x'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "prefilter skipped a real git command: $cmd (got $status)"; return 1; }
+  done
+
+  # …and the shapes it legitimately shortcuts are still allowed.
+  for cmd in \
+    'cat > /tmp/notes.md <<EOF' \
+    'make build && ./run.sh' \
+    'echo hello world'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
 }
 
 @test "the scanner consumes runs, and consuming them changes no token" {

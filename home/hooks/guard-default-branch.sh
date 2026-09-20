@@ -159,7 +159,10 @@ judge_command() {
   done
   [ "$i" -lt "$n" ] || return 0
 
-  leader="$(basename -- "${words[i]}")"
+  # Same answer as `basename -- "$w"` for a command name, without the fork. One
+  # fork per command sounds free until a 2300-line heredoc is 2301 commands and
+  # the forks alone cost 4.7s of a session's time.
+  leader="${words[i]##*/}"
 
   # Track `cd` so a `cd other-repo && git commit` is judged against the repo it
   # would actually commit in.
@@ -328,6 +331,23 @@ Every change belongs on a branch that can become a reviewable proposal."
   done
   return 0
 }
+
+# O(n) prefilter: a command that cannot possibly run git never gets scanned.
+#
+# The only thing this guard can deny is `git commit` or `git push`, so a command
+# whose text cannot assemble the token `git` is decidable without parsing it.
+# Without a quote or a backslash there is no way to build that token except from
+# the literal bytes g-i-t, so the presence of any of those four byte classes is
+# a sound over-approximation — it can only cause extra scanning, never a miss.
+# The adversarial forms are all covered because every one of them needs a quote
+# or a backslash to exist at all: gi\t, gi""t, gi''t, g"i"t (all pinned by test).
+#
+# This is what keeps the residual superlinear scan off the common path: a large
+# heredoc write, the shape that hurt, exits here in microseconds.
+case "$cmd" in
+  *git*|*\\*|*\"*|*\'*) ;;
+  *) exit 0 ;;
+esac
 
 # One scan of the whole line; operator tokens are the command boundaries.
 hook_tokenize "$cmd"
