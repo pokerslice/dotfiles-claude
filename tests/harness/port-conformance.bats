@@ -40,6 +40,13 @@ PORT="${BOARDS}/port.sh"
 # An id no board has, for probing read/write paths without mutating anything.
 PROBE_ID=999999999
 
+# How many adapters must be discovered. Every check below loops over the
+# adapters found by their @port-adapter marker, which means deleting one
+# marker would empty EVERY loop and pass EVERY check — the suite would go green
+# by checking nothing. The floor converts that into a failure. Decommissioning
+# an adapter is a deliberate act, and lowering this number is part of it.
+CONFORMANCE_ADAPTER_FLOOR=3
+
 setup() {
   cd "$REPO_ROOT" || exit 1
   # shellcheck source=/dev/null
@@ -133,15 +140,30 @@ conformance_announce_rule() {
   return 0
 }
 
-# conformance_rotation_rule <adapter-file> <contract-doc> — REQ-524: a
-# credential-rotation obligation is reported when, and only when, the declared
-# capability is token-fallback. Returns 0 conformant, 1 violating.
+# conformance_rotation_rule <adapter-file> <contract-doc> — REQ-524: an adapter
+# that can fall back to a stored credential must carry a STATED rotation
+# obligation.
+#
+# Keyed on @auth-fallback-var, NOT on @auth-capability. Keying it on the
+# capability reads as obviously right and is exactly backwards: `azuredevops`
+# declares `federated` and still reads AZURE_DEVOPS_EXT_PAT, so a
+# capability-keyed rule exempts the one adapter in this repo that actually holds
+# a rotatable long-lived secret — and an expired one is precisely what silently
+# broke write-back in 2026-09. The capability names the PRIMARY path; the
+# fallback variable is the thing that has to be rotated.
+# Returns 0 conformant, 1 violating.
+# The obligation must be stated in the adapter's OWN row of the authority
+# table, not merely somewhere in the document. A whole-document grep for the
+# platform and the word "rotation" on one line passed against an unrelated row
+# of the deviation register — it was green while the authority table said
+# nothing at all about rotating that adapter's PAT.
 conformance_rotation_rule() {
-  local adapter="$1" doc="$2" cap platform
-  cap="$(board_adapter_declaration "$adapter" auth-capability)" || return 1
-  [ "$cap" = "token-fallback" ] || return 0
+  local adapter="$1" doc="$2" fallback platform row
+  fallback="$(board_adapter_declaration "$adapter" auth-fallback-var)" || return 1
+  [ "$fallback" != "none" ] || return 0
   platform="$(basename "$adapter" .sh)"
-  grep -qiE "${platform}.*rotation|rotation.*${platform}" "$doc" || return 1
+  row="$(BOARD_CONTRACT_DOC="$doc" board_authority_row "$platform" 2>/dev/null)" || return 1
+  grep -qi 'rotation' <<<"$row" || return 1
   return 0
 }
 
@@ -400,6 +422,84 @@ EOF
   [ "$(jq -r --arg id "$id" '.items[$id].assignedTo' "$MOCK_BOARD_STATE")" = "first-runner" ]
 }
 
+@test "REQ-509: two runners racing for one item produce exactly one claim" {
+  # Sequential claiming (above) passes even on an adapter with no mutual
+  # exclusion at all, because the second call sees the first one's write. This
+  # is the test that distinguishes a real compare-and-set from a hopeful one:
+  # both claims read the board at the same time. Repeated, because a race that
+  # is lost one time in ten is still lost.
+  conformance_requires_lane
+  conformance_requires_reference
+  local round winners=0 losers=0
+  for round in 1 2 3 4 5 6 7 8; do
+    rm -f "$MOCK_BOARD_STATE"
+    local id; id="$(conformance_seed_story)"
+    local rc_a="${BATS_TEST_TMPDIR}/a.rc" rc_b="${BATS_TEST_TMPDIR}/b.rc"
+
+    # `|| rc=$?` and not a bare call: bats runs tests under `set -e`, so the
+    # LOSING claim's non-zero exit would kill its own subshell before it could
+    # record the exit code, and the test would fail on a missing file instead
+    # of reporting the race.
+    ( rc=0; env BOARD_PLATFORM=mock bash "$PORT" claim_item "$id" runner-A >/dev/null 2>&1 || rc=$?
+      echo "$rc" >"$rc_a" ) &
+    ( rc=0; env BOARD_PLATFORM=mock bash "$PORT" claim_item "$id" runner-B >/dev/null 2>&1 || rc=$?
+      echo "$rc" >"$rc_b" ) &
+    wait
+
+    local a b won=0
+    a="$(cat "$rc_a")"; b="$(cat "$rc_b")"
+    [ "$a" -eq 0 ] && won=$((won + 1))
+    [ "$b" -eq 0 ] && won=$((won + 1))
+    [ "$won" -eq 1 ] || {
+      echo "round $round: $won runners were told they had claimed item $id (A=$a B=$b)"
+      echo "PERFORMED must mean the claim is held, and it cannot be held twice."
+      return 1
+    }
+    winners=$((winners + won))
+    [ "$a" -eq 1 ] || [ "$b" -eq 1 ] || {
+      echo "round $round: the losing runner did not get DECLINED (A=$a B=$b)"
+      return 1
+    }
+    losers=$((losers + 1))
+
+    # The board must agree with whoever was told they won.
+    local owner; owner="$(jq -r --arg id "$id" '.items[$id].assignedTo' "$MOCK_BOARD_STATE")"
+    [ "$owner" = "runner-A" ] || [ "$owner" = "runner-B" ]
+  done
+  [ "$winners" -eq 8 ]
+  [ "$losers" -eq 8 ]
+}
+
+@test "REQ-509: a write to one item does not erase a concurrent write to another" {
+  # The adapter rewrites the WHOLE board on every write, so a read taken
+  # outside the lock makes one operation's snapshot overwrite another's
+  # committed change — silently, with both reporting PERFORMED. Different
+  # items, so nothing here is contended: the only thing under test is whether
+  # the read is inside the critical section.
+  conformance_requires_lane
+  conformance_requires_reference
+  local round
+  for round in 1 2 3 4 5; do
+    rm -f "$MOCK_BOARD_STATE"
+    local one two
+    one="$(conformance_seed_story)"
+    two="$(conformance_seed_story)"
+
+    ( env BOARD_PLATFORM=mock bash "$PORT" add_comment "$one" "comment-on-one" >/dev/null 2>&1 ) &
+    ( env BOARD_PLATFORM=mock bash "$PORT" add_comment "$two" "comment-on-two" >/dev/null 2>&1 ) &
+    wait
+
+    local c1 c2
+    c1="$(jq -r --arg id "$one" '[.items[$id].comments[] | select(. == "comment-on-one")] | length' "$MOCK_BOARD_STATE")"
+    c2="$(jq -r --arg id "$two" '[.items[$id].comments[] | select(. == "comment-on-two")] | length' "$MOCK_BOARD_STATE")"
+    [ "$c1" -eq 1 ] && [ "$c2" -eq 1 ] || {
+      echo "round $round: a concurrent write was lost (item $one: $c1, item $two: $c2)"
+      echo "Both operations reported PERFORMED; one of them was not."
+      return 1
+    }
+  done
+}
+
 @test "REQ-509: add_comment and delete_item report success only when the board changed" {
   conformance_requires_lane
   conformance_requires_reference
@@ -494,6 +594,51 @@ EOF
   conformance_announce_rule "$status" "$output"
 }
 
+@test "REQ-509: a NEW adapter may not declare the transitional legacy-exit2 vocabulary" {
+  # The companion meta-test. `legacy-exit2` collapses FAILED onto the exit code
+  # reserved for UNSUPPORTED; the two adapters that predate contract 1.0.0 keep
+  # it, and it is closed to everything added since. A transitional allowance
+  # nobody enforces is just the new convention, so the gate is negative-
+  # controlled here in both directions.
+  local dst="${BATS_TEST_TMPDIR}/legacy"
+  mkdir -p "$dst"
+  cat >"$dst/newplat.sh" <<'EOF'
+#!/usr/bin/env bash
+# @port-adapter: newplat
+# @port-contract: 1.0.0
+# @auth-capability: user-session
+# @auth-least-authority: read and write work items in the configured project
+# @auth-fallback-var: none
+# @failure-vocabulary: legacy-exit2
+EOF
+
+  [ "$(board_adapter_declaration "$dst/newplat.sh" failure-vocabulary)" = "legacy-exit2" ]
+
+  # validate-config is the gate that holds the allowlist. Run it against a tree
+  # where the new adapter exists, and require it to name the offender.
+  local sandbox="${BATS_TEST_TMPDIR}/tree"
+  mkdir -p "$sandbox"
+  cp -R "${REPO_ROOT}/scripts" "${REPO_ROOT}/docs" "${REPO_ROOT}/home" \
+        "${REPO_ROOT}/tests" "${REPO_ROOT}/templates" "$sandbox/" 2>/dev/null || true
+  cp "${REPO_ROOT}/README.md" "${REPO_ROOT}/settings.json" "$sandbox/" 2>/dev/null || true
+  mkdir -p "$sandbox/.claude"
+  cp "${REPO_ROOT}/.claude/gate.json" "$sandbox/.claude/" 2>/dev/null || true
+
+  # Baseline: the untouched copy's adapter-declaration section is clean.
+  run bash "$sandbox/scripts/validate-config.sh"
+  local baseline_status="$status"
+  ! grep -q "declares the transitional" <<<"$output"
+
+  cp "$dst/newplat.sh" "$sandbox/scripts/boards/newplat.sh"
+  run bash "$sandbox/scripts/validate-config.sh"
+  [ "$status" -ne 0 ]
+  grep -q "newplat.sh declares the transitional" <<<"$output" \
+    || { echo "validate-config did not reject a new legacy-exit2 adapter"; echo "$output"; return 1; }
+  # And the two that predate the contract are still allowed, in the same run.
+  ! grep -qE "(azuredevops|github)\.sh declares the transitional" <<<"$output"
+  echo "baseline validate-config status was $baseline_status"
+}
+
 # --- authority (REQ-524) — offline, so every adapter, every lane -------------
 
 @test "REQ-524: every adapter declares exactly one auth capability, within the enum" {
@@ -508,7 +653,7 @@ EOF
       *) echo "$adapter declares auth capability '$cap', which is not one of: $BOARD_AUTH_CAPABILITIES"; return 1 ;;
     esac
   done < <(board_adapter_files)
-  [ "$n" -ge 3 ]
+  [ "$n" -ge "$CONFORMANCE_ADAPTER_FLOOR" ]
 }
 
 @test "REQ-524: an adapter that declares no auth capability is rejected" {
@@ -526,36 +671,47 @@ EOF
 }
 
 @test "REQ-524: every adapter states the least authority its operations require" {
-  local adapter least
+  local adapter least n=0
   while IFS= read -r adapter; do
+    n=$((n + 1))
     least="$(board_adapter_declaration "$adapter" auth-least-authority)" \
       || { echo "$adapter declares no @auth-least-authority"; return 1; }
     # "none" is only honest for an adapter that touches no platform.
     [ "${#least}" -ge 10 ] || { echo "$adapter's least-authority statement is not a statement: '$least'"; return 1; }
   done < <(board_adapter_files)
+  [ "$n" -ge "$CONFORMANCE_ADAPTER_FLOOR" ]
 }
 
 @test "REQ-524: every adapter declares the contract version it answers to, and it is current" {
   local adapter declared major
   major="$(board_contract_major)"
+  local n=0
   while IFS= read -r adapter; do
+    n=$((n + 1))
     declared="$(board_adapter_declaration "$adapter" port-contract)" \
       || { echo "$adapter declares no @port-contract"; return 1; }
     [ "${declared%%.*}" = "$major" ] \
       || { echo "$adapter declares contract ${declared}, but the contract is at major ${major}"; return 1; }
   done < <(board_adapter_files)
+  [ "$n" -ge "$CONFORMANCE_ADAPTER_FLOOR" ]
 }
 
-@test "REQ-524: a token-fallback adapter must carry a stated rotation obligation" {
-  local adapter
+@test "REQ-524: an adapter with a credential fallback must carry a stated rotation obligation" {
+  local adapter fallback n=0 with_fallback=0
   while IFS= read -r adapter; do
+    n=$((n + 1))
+    fallback="$(board_adapter_declaration "$adapter" auth-fallback-var)"
+    [ "$fallback" != "none" ] && with_fallback=$((with_fallback + 1))
     conformance_rotation_rule "$adapter" docs/board-port.md \
-      || { echo "$(basename "$adapter" .sh) declares token-fallback, but no rotation obligation is stated for it in docs/board-port.md"; return 1; }
+      || { echo "$(basename "$adapter" .sh) can fall back to \$$fallback, but docs/board-port.md states no rotation obligation for it"; return 1; }
   done < <(board_adapter_files)
+  [ "$n" -ge "$CONFORMANCE_ADAPTER_FLOOR" ]
+  # azuredevops holds a real fallback PAT, so the loop above is a live positive
+  # instance, not a rule waiting for one. The capability-keyed version of this
+  # rule exempted exactly this adapter.
+  [ "$with_fallback" -ge 1 ]
 
-  # No adapter declares token-fallback today, so the loop above proves nothing
-  # on its own. These two fixtures prove the rule has teeth: it must reject the
-  # undocumented one and accept the documented one.
+  # Both directions, on fixtures, so the rule is shown to reject as well as accept.
   local dst="${BATS_TEST_TMPDIR}/tf"; mkdir -p "$dst"
   cat >"$dst/tf.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -566,19 +722,53 @@ EOF
 # @auth-fallback-var: TF_API_TOKEN
 # @failure-vocabulary: strict
 EOF
-  printf 'A contract with nothing to say about credentials.\n' >"$dst/silent-doc.md"
-  printf 'The tf adapter needs a credential-rotation runbook.\n' >"$dst/stated-doc.md"
+  # Fixture contracts: same anchored authority table, one stating the
+  # obligation for `tf` and one silent about it.
+  cat >"$dst/silent-doc.md" <<'EOF'
+<!-- contract:authority:begin -->
+
+| Adapter | Capability | Ambient identity | Fallback | Rotation obligation | Least authority |
+|---|---|---|---|---|---|
+| `tf` | `token-fallback` | none | `TF_API_TOKEN` | | read and write issues |
+| `fed` | `federated` | a platform session | `FED_LEGACY_PAT` | | read and write work items |
+
+<!-- contract:authority:end -->
+EOF
+  cat >"$dst/stated-doc.md" <<'EOF'
+<!-- contract:authority:begin -->
+
+| Adapter | Capability | Ambient identity | Fallback | Rotation obligation | Least authority |
+|---|---|---|---|---|---|
+| `tf` | `token-fallback` | none | `TF_API_TOKEN` | **Yes.** Scope it narrowly, expire it short, and rotation is on that schedule. | read and write issues |
+
+<!-- contract:authority:end -->
+EOF
 
   ! conformance_rotation_rule "$dst/tf.sh" "$dst/silent-doc.md"
   conformance_rotation_rule "$dst/tf.sh" "$dst/stated-doc.md"
 
-  # And a non-token-fallback adapter carries no such obligation.
+  # A `federated` adapter that nonetheless reads a credential is STILL obliged —
+  # this is the case the capability-keyed rule let through.
+  cat >"$dst/fed.sh" <<'EOF'
+#!/usr/bin/env bash
+# @port-adapter: fed
+# @port-contract: 1.0.0
+# @auth-capability: federated
+# @auth-least-authority: read and write work items in the configured project
+# @auth-fallback-var: FED_LEGACY_PAT
+# @failure-vocabulary: strict
+EOF
+  ! conformance_rotation_rule "$dst/fed.sh" "$dst/silent-doc.md"
+
+  # And an adapter with nothing stored carries no obligation.
+  [ "$(board_adapter_declaration "${BOARDS}/mock.sh" auth-fallback-var)" = "none" ]
   conformance_rotation_rule "${BOARDS}/mock.sh" "$dst/silent-doc.md"
 }
 
 @test "REQ-524: no adapter reads a credential it has not declared as its fallback" {
-  local adapter declared hits
+  local adapter declared hits n=0
   while IFS= read -r adapter; do
+    n=$((n + 1))
     declared="$(board_adapter_declaration "$adapter" auth-fallback-var)" \
       || { echo "$adapter declares no @auth-fallback-var"; return 1; }
     # Every credential-shaped environment variable the source consults.
@@ -593,6 +783,7 @@ EOF
       }
     done
   done < <(board_adapter_files)
+  [ "$n" -ge "$CONFORMANCE_ADAPTER_FLOOR" ]
 }
 
 @test "REQ-524: no committed configuration names a credential" {
@@ -626,16 +817,29 @@ EOF
   ln -sf "$(command -v hostname)" "$stripped/hostname" 2>/dev/null || true
   ln -sf "$(command -v id)" "$stripped/id" 2>/dev/null || true
 
-  # A tripwire in place of curl: any HTTP call at all leaves a trace. `az` and
-  # `gh` are simply absent, so an adapter that tried to use one would exit
-  # non-zero and fail the "exits clean" assertion below.
-  tripwire="${BATS_TEST_TMPDIR}/platform-call-made"
-  cat >"$stripped/curl" <<EOF
+  # Tripwires for every egress an adapter could plausibly reach for. Relying on
+  # these tools being ABSENT would be wrong twice over: `gh` ships in
+  # /usr/bin on GitHub's ubuntu runners, so the stripped PATH would not hide it
+  # there, and an adapter that shelled out to python3 or nc would sail past a
+  # curl-only check. Each stub records its argv and fails.
+  tripwire="${BATS_TEST_TMPDIR}/platform-calls.log"
+  local tool
+  for tool in curl gh az python3 nc wget; do
+    cat >"$stripped/$tool" <<EOF
 #!/bin/sh
-echo "curl \$*" >>"$tripwire"
+echo "$tool \$*" >>"$tripwire"
 exit 1
 EOF
-  chmod +x "$stripped/curl"
+    chmod +x "$stripped/$tool"
+  done
+
+  # Two of those invocations are legitimate and expected: resolving authority
+  # is how an adapter DISCOVERS it has none. Asking the platform "who am I"
+  # is not a board call; everything else on this PATH is.
+  conformance_board_calls() {
+    [ -f "$tripwire" ] || return 0
+    grep -vE '^az account get-access-token|^gh auth status' "$tripwire" || true
+  }
 
   local checked=0
   while IFS= read -r adapter; do
@@ -672,9 +876,10 @@ EOF
     grep -qiE 'would ' <<<"$output" \
       || { echo "$platform did not report the intended write as an intention: $output"; return 1; }
     [ ! -f "$state" ] || { echo "$platform mutated the board in no-write mode"; return 1; }
-    [ ! -f "$tripwire" ] || { echo "$platform made a platform call with no identity: $(cat "$tripwire")"; return 1; }
+    local calls; calls="$(conformance_board_calls)"
+    [ -z "$calls" ] || { echo "$platform made a board call with no identity: $calls"; return 1; }
   done < <(board_adapter_files)
-  [ "$checked" -ge 3 ]
+  [ "$checked" -ge "$CONFORMANCE_ADAPTER_FLOOR" ]
 }
 
 @test "REQ-524: the reference adapter names the absence of identity as the reason" {
@@ -697,8 +902,9 @@ EOF
 }
 
 @test "REQ-524: authority resolution never prompts and never waits for input" {
-  local adapter platform
+  local adapter platform n=0
   while IFS= read -r adapter; do
+    n=$((n + 1))
     platform="$(basename "$adapter" .sh)"
     local cfg="${BATS_TEST_TMPDIR}/${platform}-np.env"
     conformance_write_config "$platform" "$cfg"
@@ -715,6 +921,7 @@ EOF
     run grep -niE 'password:|passphrase|enter your token|\[y/n\]' "$out"
     [ "$status" -ne 0 ] || { echo "$platform prompted for a credential: $output"; return 1; }
   done < <(board_adapter_files)
+  [ "$n" -ge "$CONFORMANCE_ADAPTER_FLOOR" ]
 }
 
 @test "REQ-524: a rejected identity is a reported failure, not a silent no-write" {

@@ -49,13 +49,22 @@ if ! source "${SCRIPT_DIR}/boards/port.sh" 2>/dev/null; then
   exit 1
 fi
 
+# KNOWN BOARD-PORT BYPASS (AB#514 review). This script reaches around the port
+# in three places: it reads the adapter's private resolved-auth variable, builds
+# platform API URLs itself, and curls them. The port has no operation for the
+# batched relation walk the audit needs, and the audit is scheduled to be
+# retired with the board-audit cron in Phase 6c, so each site is MARKED rather
+# than rewritten. Marked, not hidden: validate-config.sh's gate has to be able
+# to see the violations that are already here, or its silence about new ones
+# means nothing. Each marker names why the site exists and what retires it.
+#
 # Zero-trust: refuse any static PAT outright, then require a short-lived AAD
 # token. _resolve_auth tries AAD (az) first; with no PAT present its only other
 # outcomes are DRY-RUN — both of which we treat as "no AAD" and fail closed.
 unset AZURE_DEVOPS_EXT_PAT 2>/dev/null || true
 export AZDO_DISABLE_AAD=0
 _resolve_auth
-case "${_AZDO_AUTH_HEADER:-}" in
+case "${_AZDO_AUTH_HEADER:-}" in  # board-port-access-ok: reads the adapter's resolved auth state; retired with the audit in Phase 6c
   Authorization:\ Bearer\ *) : ;;  # good — short-lived AAD token
   *)
     echo "board-audit: no AAD token (run 'az login'); refusing PAT fallback (zero-trust). Aborting." >&2
@@ -92,11 +101,11 @@ fi
 #      children = list of Hierarchy-Forward target ids
 #    This replaces 1-call-per-item (which was minutes under launchd throttling).
 # -----------------------------------------------------------------------------
-azdo_base="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+azdo_base="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"  # board-port-access-ok: batched relation walk the port has no operation for; retired with the audit in Phase 6c
 
 # auth_curl — run curl with the AAD bearer token resolved above (AAD-only).
 auth_curl() {
-  curl -s -H "$_AZDO_AUTH_HEADER" "$@"
+  curl -s -H "$_AZDO_AUTH_HEADER" "$@"  # board-port-access-ok: same bypass as azdo_base above; retired with the audit in Phase 6c
 }
 
 records_file="$(mktemp)"

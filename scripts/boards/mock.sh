@@ -139,30 +139,112 @@ _mock_read() {
   _mock_empty_state
 }
 
-# _mock_write — replace the state atomically. A claim is atomic because this is:
-# the whole board is rewritten to a temp file and moved into place under a lock
-# taken with mkdir (portable; no flock on macOS).
-_mock_write() {
-  local json="$1"
-  local dir lock tmp waited=0
+# -----------------------------------------------------------------------------
+# Board lock
+#
+# Every mutating operation is a read-decide-write cycle over the WHOLE state
+# file, so the lock must be held across all three steps, not just the write.
+# Taking it inside the write was the original mistake and it was not academic:
+# two concurrent claim_item calls both read "unclaimed", both decided they had
+# won, and both reported PERFORMED — and two concurrent writes to DIFFERENT
+# items silently lost one of them, because the second process rewrote the whole
+# board from a snapshot taken before the first one's write.
+#
+# That matters more here than in any other adapter. The reference adapter is
+# the oracle the port's claim semantics are demonstrated against; a mock that
+# fakes atomicity teaches every future adapter the wrong lesson.
+#
+# mkdir is the primitive (portable; no flock on macOS). The holder records its
+# pid and acquisition time inside the lock directory so a lock left behind by a
+# killed process can be taken over instead of wedging the board forever.
+# -----------------------------------------------------------------------------
+
+# How long a lock may be held before another process may take it over. A mock
+# board operation is a handful of jq calls; anything near this is a dead holder.
+MOCK_LOCK_STALE_SECONDS="${MOCK_LOCK_STALE_SECONDS:-30}"
+_MOCK_LOCK_HELD=""
+
+# _mock_break_stale_lock <lock-dir> — take over a lock whose holder is gone or
+# has held it implausibly long. Returns 0 when it broke one (caller retries).
+# The lock is MOVED aside before removal, so only one of several waiters can
+# win the takeover — two processes rm -rf'ing the same lock would both then
+# "acquire" it.
+_mock_break_stale_lock() {
+  local lock="$1" pid acquired now age
+  pid="$(cat "$lock/pid" 2>/dev/null || true)"
+  acquired="$(cat "$lock/acquired" 2>/dev/null || true)"
+
+  # A lock with no metadata yet is one being taken RIGHT NOW, not a stale one.
+  [ -n "$pid" ] || [ -n "$acquired" ] || return 1
+
+  local stale=""
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    stale="holder pid $pid is gone"
+  elif [ -n "$acquired" ]; then
+    now="$(date +%s)"
+    age=$((now - acquired))
+    if [ "$age" -gt "$MOCK_LOCK_STALE_SECONDS" ]; then
+      stale="held for ${age}s (limit ${MOCK_LOCK_STALE_SECONDS}s)"
+    fi
+  fi
+  [ -n "$stale" ] || return 1
+
+  if mv "$lock" "${lock}.stale.$$" 2>/dev/null; then
+    rm -rf "${lock}.stale.$$"
+    echo "  WARN: took over a stale mock board lock — $stale" >&2
+    return 0
+  fi
+  return 1
+}
+
+# _mock_lock — take the board lock. Re-entrant within one process so a helper
+# may be called from an already-locked operation.
+# Exit: 0 held · 3 could not be taken.
+_mock_lock() {
+  [ -n "$_MOCK_LOCK_HELD" ] && return 0
+  local lock dir waited=0
   dir="$(dirname "$MOCK_BOARD_STATE")"
   mkdir -p "$dir" 2>/dev/null || true
   lock="${MOCK_BOARD_STATE}.lock"
   while ! mkdir "$lock" 2>/dev/null; do
+    _mock_break_stale_lock "$lock" && continue
     waited=$((waited + 1))
-    if [ "$waited" -gt 100 ]; then
+    if [ "$waited" -gt 400 ]; then
       echo "  ERROR: could not take the mock board lock ($lock)" >&2
       return 3
     fi
     sleep 0.05
   done
+  printf '%s\n' "$$" >"$lock/pid" 2>/dev/null || true
+  date +%s >"$lock/acquired" 2>/dev/null || true
+  _MOCK_LOCK_HELD="$lock"
+  return 0
+}
+
+# _mock_unlock — release the board lock if this process holds it.
+_mock_unlock() {
+  [ -n "$_MOCK_LOCK_HELD" ] || return 0
+  rm -f "${_MOCK_LOCK_HELD}/pid" "${_MOCK_LOCK_HELD}/acquired" 2>/dev/null || true
+  rmdir "$_MOCK_LOCK_HELD" 2>/dev/null || true
+  _MOCK_LOCK_HELD=""
+  return 0
+}
+
+# _mock_write — replace the state. The caller must already hold the lock: the
+# decision this write records was made from a read that has to be inside the
+# same critical section. Writing is a rename, so a reader never sees a
+# half-written board.
+_mock_write() {
+  local json="$1" tmp
+  if [ -z "$_MOCK_LOCK_HELD" ]; then
+    echo "  ERROR: internal: _mock_write called without the board lock held" >&2
+    return 3
+  fi
   tmp="${MOCK_BOARD_STATE}.tmp.$$"
   if printf '%s\n' "$json" >"$tmp" && mv "$tmp" "$MOCK_BOARD_STATE"; then
-    rmdir "$lock"
     return 0
   fi
   rm -f "$tmp"
-  rmdir "$lock"
   echo "  ERROR: could not write mock board state: $MOCK_BOARD_STATE" >&2
   return 3
 }
@@ -205,6 +287,35 @@ _mock_split_fields() {
         fields: ($f | del(.["State"]) | del(.["System.State"]) | del(.["Tags"]) | del(.["System.Tags"])) }'
 }
 
+# _mock_need_value <operation> <flag> [value ...] — a two-token flag must have
+# its second token. Call as: _mock_need_value <op> "$@" from the case arm.
+#
+# Without this, `--field` with nothing after it expands "$2" under `set -u`,
+# which aborts the shell: exit 1. In the outcome vocabulary this adapter
+# declares, 1 is DECLINED — a benign, expected non-performance that a drain is
+# entitled to step over. A crash must never be reported as a routine skip, so
+# malformed input is FAILED (3), named.
+_mock_need_value() {
+  local op="$1" flag="$2"
+  if [ "$#" -lt 3 ]; then
+    echo "  ERROR: $op: $flag requires a value" >&2
+    return 3
+  fi
+  return 0
+}
+
+# _mock_check_type <state-json> <item-type> — the board must host the type. A
+# type the board does not host is a provisioning failure, not a skip: the board
+# cannot host the workflow, and the caller must hear about it.
+_mock_check_type() {
+  local state="$1" want="$2"
+  if ! printf '%s' "$state" | jq -e --arg t "$want" '.board.itemTypes | index($t) != null' >/dev/null; then
+    echo "  ERROR: board is not provisioned for item type '$want'" >&2
+    echo "         provisioned types: $(printf '%s' "$state" | jq -r '.board.itemTypes | join(", ")')" >&2
+    return 3
+  fi
+}
+
 # _mock_check_state <state-json> <state-name> — the board must host the state.
 _mock_check_state() {
   local state="$1" want="$2"
@@ -232,26 +343,20 @@ _adapter_create_item() {
   local parent="" body="" fields=()
   while [ $# -gt 0 ]; do
     case "$1" in
-      --field) fields+=("$2"); shift 2 ;;
-      --parent) parent="$2"; shift 2 ;;
-      --description-html|--body) body="$2"; shift 2 ;;
+      --field) _mock_need_value "create_item" "$@" || return 3; fields+=("$2"); shift 2 ;;
+      --parent) _mock_need_value "create_item" "$@" || return 3; parent="$2"; shift 2 ;;
+      --description-html|--body) _mock_need_value "create_item" "$@" || return 3; body="$2"; shift 2 ;;
       *) echo "  ERROR: unknown argument to create_item: $1" >&2; return 3 ;;
     esac
   done
 
-  # A type the board does not host is a provisioning failure, not a skip: the
-  # board cannot host the workflow, and the caller must hear about it.
-  local state; state="$(_mock_read)" || return 3
-  if ! printf '%s' "$state" | jq -e --arg t "$wit" '.board.itemTypes | index($t) != null' >/dev/null; then
-    echo "  ERROR: board is not provisioned for item type '$wit'" >&2
-    echo "         provisioned types: $(printf '%s' "$state" | jq -r '.board.itemTypes | join(", ")')" >&2
-    return 3
-  fi
-
-  local id
-  id="$(printf '%s' "$state" | jq -r '.nextId')"
-
+  local state id
+  # No-write mode previews without taking the lock: nothing is written, and the
+  # state path may not even be writable (that is what "no identity" means here).
   if _mock_is_dry_run; then
+    state="$(_mock_read)" || return 3
+    _mock_check_type "$state" "$wit" || return 3
+    id="$(printf '%s' "$state" | jq -r '.nextId')"
     echo "  [DRY-RUN] Would create work item:"
     echo "    Type: $wit"
     echo "    Title: $title"
@@ -261,6 +366,14 @@ _adapter_create_item() {
     echo "$id"
     return 0
   fi
+
+  # Live: the id this item gets is decided from the same snapshot that is
+  # written back, so two concurrent creates cannot be handed the same one.
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  state="$(_mock_read)" || return 3
+  _mock_check_type "$state" "$wit" || return 3
+  id="$(printf '%s' "$state" | jq -r '.nextId')"
 
   local fjson split
   fjson="$(_mock_fields_json ${fields[@]+"${fields[@]}"})" || return 3
@@ -297,8 +410,8 @@ _adapter_update_item() {
   local new_state="" fields=()
   while [ $# -gt 0 ]; do
     case "$1" in
-      --state) new_state="$2"; shift 2 ;;
-      --field) fields+=("$2"); shift 2 ;;
+      --state) _mock_need_value "update_item" "$@" || return 3; new_state="$2"; shift 2 ;;
+      --field) _mock_need_value "update_item" "$@" || return 3; fields+=("$2"); shift 2 ;;
       *) echo "  ERROR: unknown argument to update_item: $1" >&2; return 3 ;;
     esac
   done
@@ -310,6 +423,8 @@ _adapter_update_item() {
     return 0
   fi
 
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: update_item $id — not found, skipping" >&2
@@ -350,6 +465,8 @@ _adapter_link_items() {
     return 0
   fi
 
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
   local state; state="$(_mock_read)" || return 3
   local missing=""
   printf '%s' "$state" | jq -e --arg id "$from" '.items[$id] != null' >/dev/null || missing="$from"
@@ -398,8 +515,11 @@ _adapter_query_ready() {
   printf '%s' "$state" | jq -r "${args[@]}" "$jqf | .[] | .id" || return 3
 }
 
-# _adapter_claim_item <id> [owner] — atomic: the whole board is rewritten under
-# a lock, so two runners cannot both win.
+# _adapter_claim_item <id> [owner] — a genuine compare-and-set: the board lock
+# is held across the read, the claimability test and the write, so of two
+# runners racing for one item exactly one gets PERFORMED and the other gets
+# DECLINED. Holding the lock only around the write would let both read
+# "unclaimed" and both report success.
 # 0 PERFORMED · 1 DECLINED (already claimed / not ready) · 3 FAILED.
 _adapter_claim_item() {
   local id="${1:-}" owner="${2:-$RUNNER_ID}"
@@ -410,6 +530,8 @@ _adapter_claim_item() {
     return 0
   fi
 
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: claim_item $id — not found, skipping" >&2
@@ -526,6 +648,8 @@ _adapter_delete_item() {
     return 0
   fi
 
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: delete_item $id — not found, skipping" >&2
@@ -556,6 +680,11 @@ _adapter_add_comment() {
     return 0
   fi
 
+  # The lock spans the read too: a comment is appended to a snapshot of the
+  # WHOLE board, so an unlocked read would let a concurrent write to a
+  # different item be overwritten by this one's stale copy of it.
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: add_comment $id — not found, skipping" >&2

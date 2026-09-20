@@ -154,6 +154,58 @@ board_contract_config_keys() {
   return 0
 }
 
+# board_authority_row <platform> — one platform's row from the contract's
+# per-adapter authority table. Callers that need to check WHAT the contract
+# says about an adapter's authority must read that adapter's row, not the
+# document: "rotation" appears in several places in the contract, so a
+# whole-document grep is satisfied by any of them and proves nothing about the
+# adapter in question. (Observed: the first version of the rotation rule passed
+# because an unrelated row in the deviation register mentioned both the
+# platform and the word.)
+board_authority_row() {
+  local platform="$1" row
+  row="$(_board_contract_table authority | awk -F'|' -v p="$platform" '
+    { name = $2; gsub(/[` \t]/, "", name); if (name == p) { print; exit } }')"
+  if [ -z "$row" ]; then
+    echo "contract.sh: no authority row for platform '$platform'" >&2
+    return 1
+  fi
+  printf '%s\n' "$row"
+}
+
+# board_deviation_registered <platform> <operation>
+# True when the contract's known-deviations register says this operation is not
+# trustworthy on this platform.
+#
+# The register exists so a documented defect is something callers can ACT on
+# rather than something they have to remember. `scripts/detect-candidates.sh`
+# is the case that motivated it: it issues five `query` calls, each with
+# `|| return 0`, so on a platform whose `query` answers "nothing matched" when
+# it means "I cannot query", it reports a clean empty board that was never
+# queried — a false all-clear is worse than an error, because nobody
+# investigates it.
+#
+# Only rows naming a SPECIFIC operation match. A row whose operation cell is
+# `all` or `*(auth)*` is a cross-cutting caveat (the exit-code collapse, the
+# silent credential fallback); treating those as "every operation is broken"
+# would stop every caller on both real adapters.
+board_deviation_registered() {
+  local platform="$1" op="$2" row adapters operation
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    adapters="$(printf '%s\n' "$row" | _board_contract_cell 1)"
+    operation="$(printf '%s\n' "$row" | _board_contract_cell 2)"
+    case "$operation" in
+      all|'(auth)'|'') continue ;;
+    esac
+    [ "$operation" = "$op" ] || continue
+    case ",$(printf '%s' "$adapters" | tr -d ' '),"  in
+      *",${platform},"*) return 0 ;;
+    esac
+  done < <(_board_contract_table deviations)
+  return 1
+}
+
 # board_adapter_files — every adapter source, discovered by its @port-adapter
 # marker. Nothing enumerates adapters by name: a platform added later is checked
 # by every caller of this function without being listed anywhere.
@@ -196,22 +248,34 @@ _board_adapter_path() {
 # adapter — asking an adapter what authority it provides must not require
 # executing it, and must work for an adapter whose platform is not configured.
 # Keys: port-adapter, port-contract, auth-capability, auth-least-authority,
-#       failure-vocabulary.
+#       auth-fallback-var, failure-vocabulary.
+#
+# A key declared TWICE is an error, not a first-match-wins. A declaration that
+# says two things is not a declaration: with first-match-wins, an adapter could
+# carry `@auth-capability: federated` above `@auth-capability: token-fallback`
+# and every check would read the reassuring one while the credential path in
+# force was the other. The same goes for two different least-authority
+# statements, or two fallback variables.
 board_adapter_declaration() {
-  local ref="$1" key="$2" file value
+  local ref="$1" key="$2" file matches count
   file="$(_board_adapter_path "$ref")" || return 1
-  value="$(awk -v k="# @${key}:" '
+  matches="$(awk -v k="# @${key}:" '
     index($0, k) == 1 {
       sub(/^# @[A-Za-z0-9_-]+:[[:space:]]*/, "")
       sub(/[[:space:]]+$/, "")
       print
-      exit
     }' "$file")"
-  if [ -z "$value" ]; then
+  if [ -z "$matches" ]; then
     echo "contract.sh: $file declares no '@${key}'" >&2
     return 1
   fi
-  printf '%s\n' "$value"
+  count="$(printf '%s\n' "$matches" | grep -c .)"
+  if [ "$count" -gt 1 ]; then
+    echo "contract.sh: $file declares '@${key}' $count times — a declaration that says two things is not a declaration:" >&2
+    printf '%s\n' "$matches" | sed 's/^/  /' >&2
+    return 1
+  fi
+  printf '%s\n' "$matches"
 }
 
 # board_adapter_declares_operation <platform-or-path> <operation>

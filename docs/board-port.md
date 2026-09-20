@@ -216,16 +216,39 @@ cannot write the state path", which is a genuine `user-session` — a fourth
 `none`/`offline` value would have described the platform rather than the class of
 authority, which is what the enum is for.
 
-`token-fallback`, and only `token-fallback`, tells a caller that a
-credential-rotation runbook is required.
+**`@auth-capability` names the PRIMARY path; `@auth-fallback-var` carries the
+rotation obligation. The two are not alternatives.** An adapter that resolves a
+federated identity first and a long-lived credential second is `federated` *and*
+has a credential to rotate, and reading the rotation obligation off the
+capability alone gets that exactly backwards: it exempts the one adapter in this
+repo that actually holds a rotatable secret. So the obligation is keyed on the
+fallback variable, not the capability —
+
+> **an adapter whose `@auth-fallback-var` is anything other than `none` needs a
+> credential-rotation runbook, whatever its declared capability.**
+
+`token-fallback` says something narrower and still useful: that the platform has
+*no* federated or session path at all, so the credential is not a fallback but
+the only way in.
 
 ### Per-adapter authority
 
-| Adapter | Capability | Ambient identity | Fallback | Least authority |
-|---|---|---|---|---|
-| `azuredevops` | `federated` | AAD access token from the invoking `az` session or the CI workload identity (`az account get-access-token`) | `AZURE_DEVOPS_EXT_PAT`, scoped and expiring | Work Items read & write on the configured project. No repository, build, release or service-connection scope. |
-| `github` | `user-session` | the `gh` CLI's logged-in session; under GitHub Actions that is the workflow's own per-repository token, so automation needs no stored secret either | none | Issues read & write and Projects v2 read & write on the configured repository and project. No admin, no org-wide write, no packages. |
-| `mock` | `user-session` | the invoking OS user's write access to the state file | none | Write access to `$MOCK_BOARD_STATE` (default `.claude/mock-board.json`) and nothing else. It makes no network call. |
+The table between the anchors is machine-readable:
+`board_authority_row <platform>` returns a platform's row, and the conformance
+suite requires the **Rotation obligation** cell of any adapter with a fallback
+credential to state one. Checking the document as a whole is not enough — the
+word "rotation" appears in several places here, and a rule satisfied by any of
+them would pass while this table said nothing.
+
+<!-- contract:authority:begin -->
+
+| Adapter | Capability | Ambient identity | Fallback | Rotation obligation | Least authority |
+|---|---|---|---|---|---|
+| `azuredevops` | `federated` | AAD access token from the invoking `az` session or the CI workload identity (`az account get-access-token`) | `AZURE_DEVOPS_EXT_PAT`, scoped and expiring | **Yes.** The `azuredevops` fallback PAT is long-lived, expires, and carries a rotation obligation: it must be scoped to Work Items (read & write), given the shortest workable expiry, rotated on that schedule, and removed entirely once federation covers every caller. An expired one is what silently broke write-back in 2026-09. | Work Items read & write on the configured project. No repository, build, release or service-connection scope. |
+| `github` | `user-session` | the `gh` CLI's logged-in session; under GitHub Actions that is the workflow's own per-repository token, so automation needs no stored secret either | none | None — nothing stored to rotate. | Issues read & write and Projects v2 read & write on the configured repository and project. No admin, no org-wide write, no packages. |
+| `mock` | `user-session` | the invoking OS user's write access to the state file | none | None — nothing stored to rotate. | Write access to `$MOCK_BOARD_STATE` (default `.claude/mock-board.json`) and nothing else. It makes no network call. |
+
+<!-- contract:authority:end -->
 
 With no identity, every adapter enters announced no-write mode: it prints a
 `DRY-RUN` line per intended write, exits `0`, and mutates nothing. `BOARD_DRY_RUN=1`
@@ -349,7 +372,10 @@ claim_item <id> [owner]
 ```
 
 The adapter must make the claim as atomic as its platform allows, and must
-document where that falls short.
+document where that falls short. **Atomicity is a property of the whole
+compare-and-set — read, claimability test, write — not of the write at the end
+of it.** An adapter that serialises only its write still lets two runners read
+"unclaimed", both decide they have won, and both report PERFORMED.
 
 - **Azure DevOps** — a conditional PATCH that fails if the item has left the
   ready state or is already assigned.
@@ -357,7 +383,12 @@ document where that falls short.
   adapter verifies the state, then flips and assigns. Correct for a single
   runner, small race window for a few; fleet-scale atomicity needs an external
   transactional lock, and the function is structured for one to be swapped in.
-- **mock** — atomic: the state file is rewritten in one `mv`.
+- **mock** — atomic: a board lock (a `mkdir` on the state path, with
+  pid-and-age stale takeover) is held across the read, the test and the write,
+  and the write itself is a rename so a reader never sees a half-written board.
+  Both halves are load bearing, and the reference adapter is where that is
+  demonstrated — the conformance suite races two claims on one item and
+  requires exactly one PERFORMED.
 
 **Owner identity (Azure DevOps).** `owner` is written to `System.AssignedTo`,
 which Azure DevOps identity-validates server-side, so it must be a resolvable
@@ -551,12 +582,28 @@ Observed non-conformance in the adapters this contract was written around.
 These are documented, not waived: the conformance suite reports them, each
 carries a tracked work item, and none of them is permitted in a new adapter.
 
+The table between the anchors is machine-readable, and it is read at runtime,
+not just by people: `board_deviation_registered <platform> <operation>` answers
+from it, so a caller can refuse to run rather than trust an operation this
+document says is broken.
+
+<!-- contract:deviations:begin -->
+
 | Adapter | Operation | Contract requires | Observed | Disposition |
 |---|---|---|---|---|
-| `github` | `query` | UNSUPPORTED (`2`) — GitHub has no WIQL | exits `0` with `{"workItems": []}` and a warning | **AB#526.** Real defect: a caller cannot distinguish "no matches" from "cannot query". Fails the live-lane conformance run. Fixing it is a behaviour change and out of AB#514's formalize-only scope. |
+| `github` | `query` | UNSUPPORTED (`2`) — GitHub has no WIQL | exits `0` with `{"workItems": []}` and a warning | **AB#526.** Real defect: a caller cannot distinguish "no matches" from "cannot query". **Blast radius:** `scripts/detect-candidates.sh` issues five `query` calls, each with `|| return 0`, so on a github-configured board it would report a clean, empty board that was never actually queried — a false all-clear, not an error. It now refuses to run against any platform whose `query` is registered here. Fails the live-lane conformance run. Fixing the adapter is a behaviour change and out of AB#514's formalize-only scope. |
 | `azuredevops`, `github` | all | FAILED is `3` | FAILED collapses onto `2`, so FAILED and UNSUPPORTED are indistinguishable | Declared `@failure-vocabulary: legacy-exit2`. Permitted only for these two by `validate-config.sh`; a new adapter declaring it fails the gate. |
 | `azuredevops` | *(auth)* | a fallback credential run announces the fallback and its rotation obligation (REQ-524 clause 4) | `_resolve_auth` selects the PAT silently | **AB#527.** Declared `@auth-capability: federated`; the announcement is a behaviour change, out of formalize-only scope. |
 | `azuredevops` | `create_item` | an operation either performs or reports an outcome | aborts with `fields[@]: unbound variable` on bash 3.2 under `set -u` when no `--field` is given | **AB#528.** A robustness defect rather than a contract deviation, found while building the conformance suite. Not reachable on bash 4.4+; it is the same empty-array hazard `validate-config.sh` already gates for hooks. |
+
+<!-- contract:deviations:end -->
+
+A row whose **Operation** cell names a specific operation marks that operation
+as not trustworthy on that platform, and `board_deviation_registered` reports
+it. A row whose Operation cell is `all` or `*(auth)*` is a cross-cutting
+caveat — `all` here means "this applies across the adapter", not "every
+operation is broken" — and is deliberately **not** matched by the lookup, so
+registering the exit-code collapse does not stop every caller on both adapters.
 
 ---
 

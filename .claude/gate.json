@@ -2,6 +2,7 @@
   "protected": [
     "home/**",
     "scripts/**",
-    ".github/**"
+    ".github/**",
+    "board.env"
   ]
 }

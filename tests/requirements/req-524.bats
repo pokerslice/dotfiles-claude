@@ -66,16 +66,22 @@ run_conformance() {
 }
 
 @test "REQ-524: every adapter states the least authority its operations require" {
-  local adapter least
+  local adapter least n=0
   while IFS= read -r adapter; do
+    n=$((n + 1))
     least="$(board_adapter_declaration "$adapter" auth-least-authority)"
     [ "${#least}" -ge 10 ] || { echo "$adapter states no least authority"; return 1; }
   done < <(board_adapter_files)
+  # Discovery is by marker, so a stripped marker would empty this loop and pass
+  # it. The floor is what turns that into a failure. Decommissioning an adapter
+  # means lowering it deliberately.
+  [ "$n" -ge 3 ]
 }
 
 @test "REQ-524: no adapter reads a credential it has not declared as its fallback" {
-  local adapter declared hits v
+  local adapter declared hits v n=0
   while IFS= read -r adapter; do
+    n=$((n + 1))
     declared="$(board_adapter_declaration "$adapter" auth-fallback-var)"
     hits="$(grep -oE '\$\{?[A-Z][A-Z0-9_]*(PAT|TOKEN|SECRET|PASSWORD|KEY)[A-Z0-9_]*' "$adapter" \
       | sed 's/^\${\{0,1\}//' | LC_ALL=C sort -u || true)"
@@ -84,21 +90,31 @@ run_conformance() {
         || { echo "$adapter reads \$$v but declares fallback '$declared'"; return 1; }
     done
   done < <(board_adapter_files)
+  [ "$n" -ge 3 ]
 }
 
-@test "REQ-524: the declared capability tells a caller whether a rotation runbook is needed" {
-  # token-fallback, and only token-fallback, carries the obligation. No adapter
-  # declares it today; the conformance suite proves the rule rejects one that
-  # declares it without stating the obligation.
-  local adapter cap
+@test "REQ-524: an adapter that can fall back to a credential declares a rotation obligation" {
+  # Keyed on @auth-fallback-var, not @auth-capability. `azuredevops` declares
+  # `federated` AND reads AZURE_DEVOPS_EXT_PAT: a capability-keyed rule exempts
+  # the one adapter here that actually holds a rotatable secret, which is the
+  # inversion this test exists to prevent.
+  # Read the adapter's OWN row of the authority table. A whole-document grep
+  # for the platform and "rotation" on one line is satisfied by an unrelated
+  # row of the deviation register, and was.
+  local adapter fallback row n=0 with_fallback=0
   while IFS= read -r adapter; do
-    cap="$(board_adapter_declaration "$adapter" auth-capability)"
-    if [ "$cap" = "token-fallback" ]; then
-      grep -qiE "$(basename "$adapter" .sh).*rotation|rotation.*$(basename "$adapter" .sh)" docs/board-port.md \
-        || { echo "$adapter declares token-fallback with no stated rotation obligation"; return 1; }
-    fi
+    n=$((n + 1))
+    fallback="$(board_adapter_declaration "$adapter" auth-fallback-var)"
+    [ "$fallback" = "none" ] && continue
+    with_fallback=$((with_fallback + 1))
+    row="$(board_authority_row "$(basename "$adapter" .sh)")" \
+      || { echo "$adapter has no row in the contract's authority table"; return 1; }
+    grep -qi 'rotation' <<<"$row" \
+      || { echo "$adapter falls back to \$$fallback, but its authority row states no rotation obligation"; return 1; }
   done < <(board_adapter_files)
-  run_conformance 'token-fallback adapter must carry a stated rotation obligation'
+  [ "$n" -ge 3 ]
+  [ "$with_fallback" -ge 1 ]   # a live positive instance, not a dormant rule
+  run_conformance 'credential fallback must carry a stated rotation obligation'
 }
 
 @test "REQ-524: with no identity the run completes, writes nothing, and says why" {
