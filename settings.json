@@ -95,7 +95,6 @@
       }
     }
   },
-  "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
   "thinking": {
     "enabled": true
