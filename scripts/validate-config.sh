@@ -659,6 +659,21 @@ else
     fail=1
   fi
 
+  # The deviation register is read at RUNTIME (board_deviation_registered), so
+  # a broken anchor here does not merely lose documentation — it turns every
+  # caller that consults it back into the unguarded version it used to be, and
+  # does so silently. Floored like every other enumeration in this section.
+  dev_rows="$(board_deviation_rows 2>&1)" || dev_rows=""
+  dev_row_count="$(printf '%s\n' "$dev_rows" | grep -c '^|' || true)"
+  if [ "$dev_row_count" -lt 1 ]; then
+    echo "FAIL: the known-deviations register parsed to $dev_row_count rows"
+    echo "      Callers read this register to decide whether to refuse to run; an"
+    echo "      unparseable one makes every such guard stop guarding without saying so."
+    fail=1
+  else
+    echo "ok:   the known-deviations register parses ($dev_row_count rows)"
+  fi
+
   echo "== Board port: document, dispatcher and adapters agree on the operation set =="
   OPERATION_FLOOR=10
   doc_ops="$(board_contract_operations 2>&1 | LC_ALL=C sort)" || doc_ops=""

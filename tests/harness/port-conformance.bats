@@ -500,6 +500,79 @@ EOF
   done
 }
 
+@test "REQ-509: a lock whose holder died before recording itself is still recoverable" {
+  # The metadata (pid, acquisition time) is written a moment AFTER mkdir wins
+  # the lock, so a holder killed in that window leaves a lock with no metadata
+  # at all. Treating "no metadata" as "being taken right now" would make that
+  # lock immortal: every later operation spins its whole timeout and fails,
+  # permanently, until someone deletes the directory by hand. The lock
+  # directory's own mtime closes that window.
+  conformance_requires_lane
+  conformance_requires_reference
+  local id; id="$(conformance_seed_story)"
+  local lock="${MOCK_BOARD_STATE}.lock"
+
+  # A metadata-free lock, backdated past the staleness limit.
+  mkdir -p "$lock"
+  [ -z "$(ls -A "$lock")" ]          # genuinely no pid, no acquired
+  touch -t 200001010000 "$lock"      # far older than any staleness limit
+
+  run env BOARD_PLATFORM=mock bash "$PORT" add_comment "$id" "after a metadata-free stale lock"
+  [ "$status" -eq 0 ] || { echo "a metadata-free stale lock wedged the board: $output"; return 1; }
+  grep -qi 'stale' <<<"$output" || { echo "the takeover happened without saying so: $output"; return 1; }
+  [ "$(jq -r --arg id "$id" \
+      '[.items[$id].comments[] | select(. == "after a metadata-free stale lock")] | length' \
+      "$MOCK_BOARD_STATE")" -eq 1 ]
+
+  # A FRESH metadata-free lock is not stale, and must still be respected —
+  # otherwise the fix would trade an immortal lock for no lock at all.
+  mkdir -p "$lock"
+  run env BOARD_PLATFORM=mock MOCK_LOCK_STALE_SECONDS=3600 \
+    bash -c 'source "$0"; _mock_break_stale_lock "$1"' "${BOARDS}/mock.sh" "$lock"
+  [ "$status" -ne 0 ] || { echo "a lock taken moments ago was treated as stale"; return 1; }
+  rmdir "$lock"
+}
+
+@test "REQ-509: a caller cannot silently stop consulting the deviation register" {
+  # board_deviation_registered feeds a refuse-to-run guard, so it is the one
+  # enumeration whose failure mode is a boolean. If an unparseable register
+  # answered "nothing is registered", the guard would keep reporting success
+  # while no longer guarding anything.
+  [ "$(board_deviation_registered github query; echo $?)" -eq 0 ]
+  [ "$(board_deviation_registered azuredevops query; echo $?)" -ne 0 ]
+
+  # With the anchors renamed, the register cannot be read — and the answer must
+  # become "registered" (refuse), not "clear".
+  local broken="${BATS_TEST_TMPDIR}/broken-contract.md"
+  sed 's|contract:deviations:begin|contract:BROKEN:begin|; s|contract:deviations:end|contract:BROKEN:end|' \
+    docs/board-port.md >"$broken"
+
+  run env BOARD_CONTRACT_DOC="$broken" bash -c \
+    'source scripts/boards/contract.sh; board_deviation_rows'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"floor"* ]]
+
+  run env BOARD_CONTRACT_DOC="$broken" bash -c \
+    'source scripts/boards/contract.sh; board_deviation_registered azuredevops query'
+  [ "$status" -eq 0 ] || { echo "an unreadable register answered 'not registered'"; return 1; }
+  [[ "$output" == *"REGISTERED"* ]]
+
+  # And the static gate refuses to pass a tree whose register cannot be parsed.
+  local sandbox="${BATS_TEST_TMPDIR}/devtree"
+  mkdir -p "$sandbox"
+  cp -R "${REPO_ROOT}/scripts" "${REPO_ROOT}/docs" "${REPO_ROOT}/home" \
+        "${REPO_ROOT}/tests" "${REPO_ROOT}/templates" "$sandbox/" 2>/dev/null || true
+  cp "${REPO_ROOT}/README.md" "${REPO_ROOT}/settings.json" "$sandbox/" 2>/dev/null || true
+  mkdir -p "$sandbox/.claude"
+  cp "${REPO_ROOT}/.claude/gate.json" "$sandbox/.claude/" 2>/dev/null || true
+  cp "$broken" "$sandbox/docs/board-port.md"
+
+  run bash "$sandbox/scripts/validate-config.sh"
+  [ "$status" -ne 0 ]
+  grep -q "known-deviations register parsed to 0 rows" <<<"$output" \
+    || { echo "validate-config did not fail on an unparseable register"; echo "$output"; return 1; }
+}
+
 @test "REQ-509: add_comment and delete_item report success only when the board changed" {
   conformance_requires_lane
   conformance_requires_reference

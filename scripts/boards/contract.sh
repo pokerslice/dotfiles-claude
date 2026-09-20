@@ -190,7 +190,17 @@ board_authority_row() {
 # silent credential fallback); treating those as "every operation is broken"
 # would stop every caller on both real adapters.
 board_deviation_registered() {
-  local platform="$1" op="$2" row adapters operation
+  local platform="$1" op="$2" row adapters operation rows
+  # FAIL CLOSED. Every other enumeration here fails loudly when it cannot parse
+  # its source; this one is consumed as a boolean, so a parse failure would
+  # quietly become "nothing is registered" and the guard it feeds would stop
+  # guarding while still reporting success. An unreadable register means the
+  # answer is unknown, and for a safety check unknown is "assume registered".
+  if ! rows="$(board_deviation_rows)"; then
+    echo "contract.sh: cannot read the deviation register — treating '$platform/$op' as" >&2
+    echo "             REGISTERED. A guard that cannot read its register must refuse, not proceed." >&2
+    return 0
+  fi
   while IFS= read -r row; do
     [ -n "$row" ] || continue
     adapters="$(printf '%s\n' "$row" | _board_contract_cell 1)"
@@ -202,8 +212,26 @@ board_deviation_registered() {
     case ",$(printf '%s' "$adapters" | tr -d ' '),"  in
       *",${platform},"*) return 0 ;;
     esac
-  done < <(_board_contract_table deviations)
+  done <<<"$rows"
   return 1
+}
+
+# board_deviation_rows — the rows of the known-deviations register, failing
+# loudly when the table parses to nothing. The document has entries; a parse
+# yielding zero rows is a broken anchor, not an empty register. Emptying the
+# register for real (every deviation fixed) is a deliberate edit that also
+# lowers this floor.
+BOARD_DEVIATION_FLOOR="${BOARD_DEVIATION_FLOOR:-1}"
+board_deviation_rows() {
+  local rows count
+  rows="$(_board_contract_table deviations)" || return 1
+  count="$(printf '%s\n' "$rows" | grep -c '^|' || true)"
+  if [ "$count" -lt "$BOARD_DEVIATION_FLOOR" ]; then
+    echo "contract.sh: parsed $count rows from the deviation register (floor $BOARD_DEVIATION_FLOOR)" >&2
+    echo "             — expected a table between <!-- contract:deviations:begin --> and :end" >&2
+    return 1
+  fi
+  printf '%s\n' "$rows"
 }
 
 # board_adapter_files — every adapter source, discovered by its @port-adapter

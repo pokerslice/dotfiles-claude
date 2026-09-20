@@ -164,27 +164,54 @@ _mock_read() {
 MOCK_LOCK_STALE_SECONDS="${MOCK_LOCK_STALE_SECONDS:-30}"
 _MOCK_LOCK_HELD=""
 
+# _mock_mtime <path> — modification time in epoch seconds. BSD stat (macOS) and
+# GNU stat (CI) spell this differently and neither accepts the other's flag, so
+# try both rather than assume a platform.
+_mock_mtime() {
+  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo ""
+}
+
 # _mock_break_stale_lock <lock-dir> — take over a lock whose holder is gone or
 # has held it implausibly long. Returns 0 when it broke one (caller retries).
 # The lock is MOVED aside before removal, so only one of several waiters can
 # win the takeover — two processes rm -rf'ing the same lock would both then
 # "acquire" it.
+#
+# Staleness is decided from three signals, in order of precision:
+#   1. the recorded pid is gone;
+#   2. the recorded acquisition time is too old;
+#   3. failing both, the lock DIRECTORY's own mtime is too old.
+#
+# (3) is not a nicety. The metadata is written a moment AFTER mkdir succeeds,
+# so a holder killed in that window leaves a lock with no pid and no acquired
+# file — and a rule that treats "no metadata" as "being taken right now" would
+# call that lock fresh forever. Every later call would spin its full timeout and
+# exit 3, permanently, with no way back except deleting the directory by hand.
+# The directory's mtime exists from the instant mkdir returns, so there is no
+# window it cannot see.
 _mock_break_stale_lock() {
-  local lock="$1" pid acquired now age
+  local lock="$1" pid acquired now age dir_mtime
   pid="$(cat "$lock/pid" 2>/dev/null || true)"
   acquired="$(cat "$lock/acquired" 2>/dev/null || true)"
-
-  # A lock with no metadata yet is one being taken RIGHT NOW, not a stale one.
-  [ -n "$pid" ] || [ -n "$acquired" ] || return 1
+  now="$(date +%s)"
 
   local stale=""
   if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
     stale="holder pid $pid is gone"
   elif [ -n "$acquired" ]; then
-    now="$(date +%s)"
     age=$((now - acquired))
     if [ "$age" -gt "$MOCK_LOCK_STALE_SECONDS" ]; then
       stale="held for ${age}s (limit ${MOCK_LOCK_STALE_SECONDS}s)"
+    fi
+  else
+    # No metadata: either a lock being taken this instant, or one whose holder
+    # died before it could write any. The directory's own age tells them apart.
+    dir_mtime="$(_mock_mtime "$lock")"
+    if [ -n "$dir_mtime" ]; then
+      age=$((now - dir_mtime))
+      if [ "$age" -gt "$MOCK_LOCK_STALE_SECONDS" ]; then
+        stale="no holder metadata and the lock is ${age}s old (limit ${MOCK_LOCK_STALE_SECONDS}s)"
+      fi
     fi
   fi
   [ -n "$stale" ] || return 1
@@ -197,8 +224,14 @@ _mock_break_stale_lock() {
   return 1
 }
 
-# _mock_lock — take the board lock. Re-entrant within one process so a helper
-# may be called from an already-locked operation.
+# _mock_lock — take the board lock.
+#
+# **NOT re-entrant.** Never call a locked helper from a locked operation: the
+# early return below hands back "held" without nesting, and the first
+# _mock_unlock then releases the lock while the outer operation is still inside
+# its critical section. Every mutating operation takes the lock once, at the top
+# of its own read-decide-write cycle. A violation shows up loudly rather than
+# silently — _mock_write refuses to run without the lock held.
 # Exit: 0 held · 3 could not be taken.
 _mock_lock() {
   [ -n "$_MOCK_LOCK_HELD" ] && return 0
@@ -211,12 +244,21 @@ _mock_lock() {
     waited=$((waited + 1))
     if [ "$waited" -gt 400 ]; then
       echo "  ERROR: could not take the mock board lock ($lock)" >&2
+      echo "         If no other board operation is running, the lock is wedged:" >&2
+      echo "         remove $lock and retry." >&2
       return 3
     fi
     sleep 0.05
   done
-  printf '%s\n' "$$" >"$lock/pid" 2>/dev/null || true
-  date +%s >"$lock/acquired" 2>/dev/null || true
+  # Metadata makes takeover precise (exact holder, exact age); the directory's
+  # own mtime is the backstop when it cannot be written, so a failure here
+  # degrades the diagnosis rather than wedging the board. Say so instead of
+  # discarding it.
+  if ! printf '%s\n' "$$" >"$lock/pid" 2>/dev/null ||
+     ! date +%s >"$lock/acquired" 2>/dev/null; then
+    echo "  WARN: could not record board-lock holder metadata in $lock" >&2
+    echo "        (stale-lock takeover falls back to the lock's own age)" >&2
+  fi
   _MOCK_LOCK_HELD="$lock"
   return 0
 }
