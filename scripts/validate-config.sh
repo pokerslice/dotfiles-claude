@@ -163,10 +163,22 @@ DENY
     fi
   done <<'ASK'
 Bash(gh pr merge:*)
+Bash(bash scripts/forge/port.sh land_proposal:*)
+Bash(bash ./scripts/forge/port.sh land_proposal:*)
+Bash(scripts/forge/port.sh land_proposal:*)
+Bash(./scripts/forge/port.sh land_proposal:*)
 Bash(az boards work-item delete:*)
 Bash(git push --force:*)
 Bash(git push --force-with-lease:*)
 ASK
+  # The four forge entries are not decoration. `Bash(gh pr merge:*)` asks before
+  # a merge spelled the vendor's way — but the forge port spells the SAME
+  # action `port.sh land_proposal`, which that pattern does not match. Routing
+  # merges through the port would otherwise have silently removed the prompt
+  # that guards the default branch, and guard-default-branch.sh does not see it
+  # either (it judges git commands, and this one is a bash invocation). Every
+  # spelling is listed because permission matching is prefix-based on the
+  # literal command string.
 
   if jq -e '.hooks.PreToolUse | type == "array" and length > 0' "$base" >/dev/null 2>&1; then
     echo "ok:   $base defines a hooks.PreToolUse block"
@@ -961,6 +973,189 @@ else
   echo "      ^ board access belongs behind the port (scripts/boards/port.sh). Adding a"
   echo "        platform must not mean editing every caller. If a line is a legitimate"
   echo "        exception, mark it with a 'board-port-access-ok' comment and say why."
+  fail=1
+fi
+
+# -----------------------------------------------------------------------------
+# Forge port (docs/forge-port.md, scripts/forge/)
+#
+# The board was made pluggable and the code host was not: the harness reached
+# for one vendor's CLI directly from its processes and specialists, which is the
+# same coupling the board port exists to prevent, in the one place it was never
+# applied. These checks are what stop it growing back — a contract that is not
+# versioned drifts silently, and an adapter boundary nobody scans is a
+# convention rather than a boundary.
+# -----------------------------------------------------------------------------
+
+echo "== Forge port contract (docs/forge-port.md) =="
+forge_doc="docs/forge-port.md"
+forge_port="scripts/forge/port.sh"
+if [ ! -f "$forge_doc" ]; then
+  echo "FAIL: $forge_doc not found — the forge port's contract is normative and must exist"
+  fail=1
+elif [ ! -f "$forge_port" ]; then
+  echo "FAIL: $forge_port not found"
+  fail=1
+else
+  # A contract without a version cannot show that it changed.
+  forge_doc_version="$(grep -m1 '^Contract-Version:' "$forge_doc" | awk '{print $2}')"
+  if [ -z "$forge_doc_version" ]; then
+    echo "FAIL: $forge_doc declares no 'Contract-Version:' line"
+    fail=1
+  else
+    echo "ok:   $forge_doc declares Contract-Version: $forge_doc_version"
+    forge_port_version="$(grep -m1 '^FORGE_CONTRACT_VERSION=' "$forge_port" | cut -d'"' -f2)"
+    if [ "$forge_doc_version" = "$forge_port_version" ]; then
+      echo "ok:   $forge_port implements contract version $forge_port_version"
+    else
+      echo "FAIL: $forge_port implements '$forge_port_version' but $forge_doc declares '$forge_doc_version'"
+      fail=1
+    fi
+  fi
+
+  # REQ-524: the contract states where authority comes from, per platform.
+  if grep -qx '## Authorization' "$forge_doc"; then
+    for want in 'federated' 'user-session' 'token-fallback'; do
+      if ! grep -q "$want" "$forge_doc"; then
+        echo "FAIL: $forge_doc § Authorization does not declare the '$want' auth capability"
+        fail=1
+      fi
+    done
+    echo "ok:   $forge_doc has an Authorization section declaring all three auth capabilities"
+  else
+    echo "FAIL: $forge_doc has no '## Authorization' section (REQ-524: every port contract declares how authority is obtained)"
+    fail=1
+  fi
+
+  # The capability table is machine-read by the conformance suite; its markers
+  # and the dispatcher's key registry must agree, or the suite silently checks
+  # a different set than the contract declares.
+  if grep -qx '## Capability declaration' "$forge_doc" \
+     && grep -qx '<!-- capabilities:begin -->' "$forge_doc" \
+     && grep -qx '<!-- capabilities:end -->' "$forge_doc" \
+     && grep -qx '<!-- operations:begin -->' "$forge_doc" \
+     && grep -qx '<!-- operations:end -->' "$forge_doc"; then
+    doc_caps="$(awk '/^<!-- capabilities:begin -->$/ {f=1; next}
+                     /^<!-- capabilities:end -->$/   {f=0}
+                     f && /^\| `/ {split($0, a, "`"); print a[2]}' "$forge_doc" | LC_ALL=C sort | tr '\n' ' ')"
+    port_caps="$(grep -m1 '^_FORGE_CAPABILITY_KEYS=' "$forge_port" | cut -d'"' -f2 | tr ' ' '\n' | grep -v '^$' | LC_ALL=C sort | tr '\n' ' ')"
+    if [ -z "$doc_caps" ]; then
+      echo "FAIL: $forge_doc declares no capability keys between its capability markers"
+      fail=1
+    elif [ "$doc_caps" = "$port_caps" ]; then
+      echo "ok:   capability keys agree between $forge_doc and $forge_port"
+    else
+      echo "FAIL: capability keys differ between contract and dispatcher"
+      echo "      $forge_doc: $doc_caps"
+      echo "      $forge_port: $port_caps"
+      fail=1
+    fi
+  else
+    echo "FAIL: $forge_doc is missing its '## Capability declaration' section or the operations/capabilities markers the conformance suite enumerates from"
+    fail=1
+  fi
+fi
+
+# REQ-524: configuration carries coordinates, never credentials. Committed
+# config is the one place a credential must never be able to live, because a
+# place a credential CAN live is a place one eventually gets committed.
+echo "== Forge config carries no credential =="
+forge_cred_vars='FORGE_TOKEN|FORGE_PAT|GH_TOKEN|GITHUB_TOKEN|AZURE_DEVOPS_EXT_PAT|AZURE_DEVOPS_PAT'
+forge_cred=0
+for f in forge.env templates/forge.env*.example; do
+  [ -e "$f" ] || continue
+  if grep -qE "^[[:space:]]*(export[[:space:]]+)?(${forge_cred_vars})=" "$f"; then
+    echo "FAIL: $f assigns a credential variable — forge config is coordinates only"
+    forge_cred=1
+  else
+    echo "ok:   $f carries no credential"
+  fi
+done
+# The vendor-neutral parts of the port must not read a credential at all; only
+# the two adapters with a declared fallback may name one, and load-config.sh
+# names them solely to refuse them.
+for f in scripts/forge/port.sh scripts/forge/mock.sh scripts/forge/lib.sh; do
+  [ -e "$f" ] || continue
+  if grep -qE "\\\$\{?(${forge_cred_vars})" "$f"; then
+    echo "FAIL: $f reads a credential environment variable — only an adapter's declared fallback path may"
+    forge_cred=1
+  fi
+done
+[ "$forge_cred" -eq 0 ] || fail=1
+
+# The exit criterion of the forge port: no platform-specific code-host access
+# outside the adapters. The allowlist below is the calibration against today's
+# tree — each entry names the story that deletes the file, so the list can only
+# shrink. An entry whose file no longer matches is itself a failure, which is
+# what stops the allowlist outliving the debt it records.
+echo "== Forge port: no code-host access outside scripts/forge/ =="
+# Separators are [[:space:]]+ rather than a single space so `gh   pr  merge` and
+# a line-wrapped invocation are caught too; `gh api repos/…` is matched in its
+# quoted and leading-slash spellings; `az devops invoke --area git` is the raw
+# REST route into the code host that `az repos` would otherwise hide.
+forge_access_re='\bgh[[:space:]]+(pr|run|repo|release|workflow)[[:space:]]+[a-z-]+'
+# `[^|;&]*` between `api` and the route, because flags — and flags carrying
+# values — sit between them: `gh api -X PUT repos/o/r/pulls/1/merge` is exactly
+# the reach into the code host this scan exists to catch, and an "api then
+# route" pattern walked straight past it.
+forge_access_re="${forge_access_re}"'|\bgh[[:space:]]+api[^|;&]*[[:space:]"'"'"'/]repos/'
+forge_access_re="${forge_access_re}"'|\bgh[[:space:]]+api[[:space:]]+graphql'
+forge_access_re="${forge_access_re}"'|\baz[[:space:]]+repos[[:space:]]+[a-z-]+'
+forge_access_re="${forge_access_re}"'|\baz[[:space:]]+devops[[:space:]]+invoke[^\n]*--area[[:space:]]+git'
+
+# TRANSITIONAL: file → the story that removes this call site. This list can only
+# shrink; an entry whose file no longer matches is a failure below.
+forge_access_allow=(
+  "home/agents/orchestration/orchestrator.md"   # Story 502 (Phase 5) retires the orchestrator agent
+  "home/agents/orchestration/retrospective.md"  # Story 504 (Phase 6b) replaces it with the /retro skill
+  "home/agents/quality/pr-reviewer.md"          # Story 502 (Phase 5) consolidates the specialist agents
+  "home/agents/devops/devops-engineer.md"       # Story 502 (Phase 5) consolidates the specialist agents
+)
+# STRUCTURAL: operations the forge contract does not cover, so there is nothing
+# to route them through. These do NOT shrink — they change only if the contract
+# grows an operation for them.
+forge_access_out_of_scope=(
+  ".github/workflows/release.yml"               # `gh release create` — the contract (v1.0.0) has no release operation
+)
+forge_access=0
+forge_allow_hit=()
+while IFS= read -r -d '' f; do
+  case "$f" in
+    scripts/forge/*) continue ;;                # the adapters ARE the sanctioned route
+    scripts/boards/*) continue ;;               # the BOARD port's own adapters: work-item access, a different sanctioned boundary
+    scripts/validate-config.sh) continue ;;     # this file carries the scan pattern itself
+  esac
+  for oos in "${forge_access_out_of_scope[@]}"; do
+    [ "$f" = "$oos" ] && continue 2
+  done
+  n="$(grep -cE "$forge_access_re" "$f" 2>/dev/null || true)"
+  [ "${n:-0}" -eq 0 ] && continue
+  allowed=0
+  for a in "${forge_access_allow[@]}"; do
+    [ "$f" = "$a" ] && { allowed=1; forge_allow_hit+=("$a"); break; }
+  done
+  if [ "$allowed" -eq 1 ]; then
+    echo "ok:   $f — $n allowlisted call site(s) awaiting the story that deletes the file"
+  else
+    echo "FAIL: $f reaches a code host directly ($n call site(s)); route it through scripts/forge/port.sh"
+    grep -nE "$forge_access_re" "$f" | sed 's/^/      /'
+    forge_access=1
+  fi
+done < <(find scripts home .github/workflows -type f \
+           \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
+for a in "${forge_access_allow[@]}"; do
+  still=0
+  for h in "${forge_allow_hit[@]:-}"; do
+    [ "$h" = "$a" ] && still=1
+  done
+  if [ "$still" -eq 0 ]; then
+    echo "FAIL: allowlist entry '$a' no longer reaches a code host (or no longer exists) — delete the entry"
+    forge_access=1
+  fi
+done
+if [ "$forge_access" -eq 0 ]; then
+  echo "ok:   no unallowlisted code-host access outside scripts/forge/"
+else
   fail=1
 fi
 

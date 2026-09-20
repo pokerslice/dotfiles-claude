@@ -26,13 +26,14 @@ dotfiles-claude/
 ├── scripts/
 │   ├── install.sh                   # Projects home/ into ~/.claude (--dry-run, --check)
 │   ├── validate-config.sh           # Config + agent linter (CI gate)
-│   └── boards/                      # Board port, adapters, contract parser and
+│   ├── boards/                      # Board port, adapters, contract parser and
 │                                    #   board-structure schema → ~/.claude/boards
+│   └── forge/                       # Forge port + adapters (code hosts)
 │
 ├── tests/
 │   ├── requirements/                # Requirement-tagged BATS suites
 │   └── harness/                     # Harness tests (install.sh, hooks, and the
-│                                    #   board-port adapter conformance suite)
+│                                    #   board-port and forge-port conformance suites)
 │
 └── templates/
     ├── project-claude.md            # Starter .claude/CLAUDE.md for new repos
@@ -244,6 +245,46 @@ The orchestrator reads in this order:
 2. **`docs/exec-plan.md`** in the current repo
 3. **`~/projects/index.md`** for cross-repo priority
 
+## Platform ports
+
+Two hexagonal ports keep the harness off any one vendor. Callers use the port;
+only the adapters know a platform.
+
+| Port | Contract | Dispatcher | Config | Adapters |
+|---|---|---|---|---|
+| Board (work items) | [`docs/board-port.md`](docs/board-port.md) | `scripts/boards/port.sh` | `board.env` | `azuredevops`, `github` |
+| Forge (code host) | [`docs/forge-port.md`](docs/forge-port.md) | `scripts/forge/port.sh` | `forge.env` | `github`, `azuredevops`, `mock` |
+
+The forge port covers the whole delivery surface — open a branch, propose a
+change, read the checks, read the reviews, land or enqueue — plus a **capability
+declaration** the board port does not need: code hosts differ between licence
+tiers of the same vendor, so what a platform can do is an answer the adapter
+resolves from the platform's own metadata, never a table of vendor names.
+Callers ask before relying on a feature, and the port refuses to pass an
+undeclared capability through.
+
+```sh
+bash scripts/forge/port.sh get_capability --all
+bash scripts/forge/port.sh propose_change <branch> --base main --title T --body-file B
+```
+
+`--base` is required and has no default: stating the target branch before
+proposing is a port operation, not a convention. `land_proposal` is the only
+sanctioned route onto a default branch, so it reads the checks and the reviews
+first and **refuses to land a change that is not green** (exit `3`) unless the
+platform itself enforces required checks — there is no override flag — and every
+spelling of the command is listed under `permissions.ask`, because
+`Bash(gh pr merge:*)` does not match a port invocation.
+
+The `mock` adapter is offline
+and file-backed, so a complete propose → checks → land cycle is rehearsable with
+no network and no credentials — which is what the pull-request-gating
+conformance run exercises:
+
+```sh
+FORGE_CONFORMANCE_ADAPTER=mock bats tests/harness/forge-conformance.bats
+```
+
 ## What NOT to commit
 
 Nothing runtime — the source/runtime split makes that structural rather than a rule to
@@ -258,7 +299,7 @@ CI runs on every PR (`.github/workflows/ci.yml`) and gates merges on four checks
 | Check | What it guards |
 |-------|----------------|
 | ShellCheck | `scripts/*.sh` (incl. `install.sh`) and the deprecated `setup.sh`/`shell-sync.sh` are correct, portable bash |
-| Config & harness lint (`scripts/validate-config.sh`) | JSON parses; agents and skills carry `name` + `description`; dispatch tables route only to agents that exist; no machine-local keys in the shared settings; `home/CLAUDE.md` under its line cap; every hook executable, valid and shellcheck-clean; the generated README component inventory current |
+| Config & harness lint (`scripts/validate-config.sh`) | JSON parses; agents and skills carry `name` + `description`; dispatch tables route only to agents that exist; no machine-local keys in the shared settings; `home/CLAUDE.md` under its line cap; every hook executable, valid and shellcheck-clean; the generated README component inventory current; the forge contract is versioned and its capability keys match the dispatcher; no code-host access outside `scripts/forge/` |
 | BATS (`tests/requirements/`, `tests/harness/`) | the requirement-tagged behaviour tests and the harness tests pass |
 | gitleaks | no secret ever lands in the shared repo (example files allowlisted in `.gitleaks.toml`) |
 
