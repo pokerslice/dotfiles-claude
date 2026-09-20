@@ -13,7 +13,7 @@ All agent files (`agents/**/*.md`), configuration templates (`settings.example.j
 - **ShellCheck** — validates shell scripts are correct and portable
 - **Config and agent lint** — ensures JSON parses and every agent has `name` + `description` frontmatter
 - **BATS requirement tests** — verifies behavior against requirement specifications
-- **gitleaks** — prevents secrets from landing in the repo
+- **gitleaks** — prevents secrets from landing in the repo, both in CI (a history scan plus a working-tree scan) and locally via a `pre-commit` hook that scans staged changes before a commit is even made (`scripts/git-hooks/`, wired by `scripts/install.sh`)
 
 This means configuration changes are reviewed, tested, and auditable via git history.
 

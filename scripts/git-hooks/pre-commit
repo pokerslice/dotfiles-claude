@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# scripts/git-hooks/pre-commit — secret-scan backstop before a commit leaves
+# this machine (AB#523).
+#
+# This is a REAL git hook, invoked by git itself via `core.hooksPath` (see
+# scripts/install.sh's install_git_hooks), NOT a Claude Code PreToolUse hook —
+# it protects `git commit` run from a plain shell, which the governance hooks
+# in home/hooks/*.sh never see because they gate the Bash *tool call*, not the
+# git plumbing underneath it. A commit made outside Claude Code (or with
+# --no-verify… see below) is exactly the gap this closes.
+#
+# `git config core.hooksPath` is set LOCALLY (this repo's .git/config), never
+# globally: a global hooksPath would silently apply gitleaks — and this
+# repo's specific AzDO/Figma PAT rule — to every other repo on the machine.
+# It also survives the "still-symlinked ~/.claude" legacy state install.sh
+# migrates away from (see migrate_from_symlink): this hook lives in the repo's
+# own working tree and is wired through the repo's own git config, so it works
+# whether or not ~/.claude has been migrated to the projection model yet.
+#
+# Runs `gitleaks protect --staged`, which sees exactly what is about to be
+# committed — untracked/staged content the CI history scan
+# (`gitleaks detect --source .` in ci.yml) cannot, since that only replays
+# committed history. This is a local backstop, not a replacement for CI: CI
+# additionally runs a `--no-git` working-tree pass for defense in depth.
+#
+# Degrades OPEN and LOUD when gitleaks isn't installed — mirrors
+# home/hooks/lib.sh's hook_require_jq: a missing scanner must never silently
+# block every commit on this machine, but it must never pass unnoticed either.
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+CONFIG="$REPO_ROOT/.gitleaks.toml"
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "WARNING: pre-commit secret scan SKIPPED — gitleaks is not on PATH." >&2
+  echo "         Install it (e.g. 'brew install gitleaks') so commits are scanned" >&2
+  echo "         locally before they leave this machine. CI still scans on push," >&2
+  echo "         but that is after the secret has already left the repo." >&2
+  exit 0
+fi
+
+if [ ! -f "$CONFIG" ]; then
+  echo "WARNING: pre-commit secret scan SKIPPED — $CONFIG not found." >&2
+  exit 0
+fi
+
+if ! gitleaks protect --staged --source "$REPO_ROOT" --config "$CONFIG" --redact --no-banner; then
+  {
+    echo ""
+    echo "COMMIT BLOCKED: gitleaks found what looks like a secret in the staged"
+    echo "changes (see above). Remove it from the diff before committing."
+    echo ""
+    echo "If this is a genuine false positive, add an ANCHORED allowlist entry"
+    echo "to $CONFIG (^exact/path\$, never a bare substring) — do not bypass"
+    echo "this hook with 'git commit --no-verify'."
+  } >&2
+  exit 1
+fi
+
+exit 0

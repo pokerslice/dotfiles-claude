@@ -356,3 +356,58 @@ EOF2
   # general-purpose documentation, still stand for other secrets (e.g. FIGMA_PAT).
   grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
 }
+
+@test "AB#523: install.sh wires core.hooksPath to scripts/git-hooks for THIS repo" {
+  # install.sh's own working tree IS the repo it configures git hooks for — this
+  # is deliberately not scoped by $HOME/$FAKE_HOME like the rest of this file,
+  # because core.hooksPath lives in the checkout's own .git/config, not under
+  # ~/.claude. Idempotent, so re-running (as every test in this file does) just
+  # re-asserts the same value.
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  run git -C "${REPO_ROOT}" config --local --get core.hooksPath
+  [ "$status" -eq 0 ]
+  [ "$output" = "scripts/git-hooks" ]
+
+  [ -x "${REPO_ROOT}/scripts/git-hooks/pre-commit" ]
+}
+
+@test "AB#523: install.sh --check reports the git-hooks wiring" {
+  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  echo "$output"
+  [[ "$output" == *"core.hooksPath is scripts/git-hooks"* ]]
+  [[ "$output" == *"scripts/git-hooks/pre-commit is executable"* ]]
+}
+
+@test "AB#523: hookspath_has_real_hook distinguishes stock hooks from a real custom one" {
+  # A unit test against the helper, NOT a full install.sh run: a full run that
+  # deliberately points core.hooksPath at a throwaway dir and then has to
+  # restore it is one aborted assertion away from leaving the REAL repo's own
+  # git config pointed at a directory teardown() is about to delete. Sourcing
+  # (see install.sh's own "Run main only when executed" comment) calls the
+  # helper directly with no such risk.
+  # shellcheck disable=SC1090
+  source "${REPO_ROOT}/scripts/install.sh"
+
+  run hookspath_has_real_hook ""
+  [ "$status" -ne 0 ]
+
+  run hookspath_has_real_hook "$FAKE_HOME/does-not-exist"
+  [ "$status" -ne 0 ]
+
+  local stock="$FAKE_HOME/stock-hooks"
+  mkdir -p "$stock"
+  printf '' >"$stock/pre-commit.sample"
+  run hookspath_has_real_hook "$stock"
+  [ "$status" -ne 0 ]
+
+  local custom="$FAKE_HOME/custom-hooks"
+  mkdir -p "$custom"
+  printf '#!/bin/sh\nexit 0\n' >"$custom/pre-commit"
+  chmod +x "$custom/pre-commit"
+  run hookspath_has_real_hook "$custom"
+  [ "$status" -eq 0 ]
+}

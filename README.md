@@ -302,7 +302,7 @@ CI runs on every PR (`.github/workflows/ci.yml`) and gates merges on four checks
 | ShellCheck | `scripts/*.sh` (incl. `install.sh`) and the deprecated `setup.sh`/`shell-sync.sh` are correct, portable bash |
 | Config & harness lint (`scripts/validate-config.sh`) | JSON parses; agents and skills carry `name` + `description`; dispatch tables route only to agents that exist; no machine-local keys in the shared settings; `home/CLAUDE.md` under its line cap; every hook executable, valid and shellcheck-clean; the generated README component inventory current; the forge contract is versioned and its capability keys match the dispatcher; no code-host access outside `scripts/forge/` |
 | BATS (`tests/requirements/`, `tests/harness/`) | the requirement-tagged behaviour tests and the harness tests pass |
-| gitleaks | no secret ever lands in the shared repo (example files allowlisted in `.gitleaks.toml`) |
+| gitleaks | no secret ever lands in the shared repo — a history scan plus a `--no-git` working-tree scan (example files anchored-allowlisted in `.gitleaks.toml`); a local `pre-commit` hook (`scripts/git-hooks/`, wired by `install.sh` via `core.hooksPath`) runs the same scan on staged changes before a commit ever leaves the machine |
 
 ### Releases (automatic, on merge to `main`)
 

@@ -688,6 +688,8 @@ check_projection() {
     fi
   fi
 
+  check_git_hooks
+
   say ""
   if [ "$fail" -ne 0 ]; then
     say "check FAILED (${#failures[@]} problem(s)):"
@@ -779,6 +781,94 @@ perms() {
   stat -f '%Lp' "$1"
 }
 
+# ── Step F: git hooks (secret-scan pre-commit, AB#523) ───────────────────────
+# `core.hooksPath` is set LOCAL to this repo's own .git/config, never
+# globally (`git config --global`): a global hooksPath would silently point
+# EVERY repo on the machine at this repo's gitleaks rule and .gitleaks.toml,
+# which is specific to dotfiles-claude's own secrets (AzDO/Figma PATs). Local
+# scope also means this survives the source/runtime split cleanly: the hook
+# script lives in the repo's own working tree (scripts/git-hooks/pre-commit,
+# tracked by git, same as any other script here) and is wired through the
+# repo's own git config — neither depends on $CLAUDE_DIR at all, so it works
+# whether or not ~/.claude has been migrated off the legacy whole-repo symlink
+# yet. That is the property AB#523 asked for: "the only control that helps a
+# still-symlinked machine."
+GIT_HOOKS_DIR="scripts/git-hooks"
+
+# A pre-existing core.hooksPath is only a real conflict if the directory it
+# names contains an actual hook (a file NOT ending .sample — those are git's
+# own inert templates, installed by every `git init`/worktree add and present
+# whether or not anyone ever customised them). Treating "hooksPath is set" by
+# itself as a conflict would hard-fail install.sh on the common case where it
+# is explicitly pinned to git's own stock hooks dir (observed in the wild: git
+# itself, or another tool, can set core.hooksPath=<repo>/.git/hooks verbatim,
+# which is functionally identical to unset). Only a directory holding a real
+# hook script is something a human deliberately set up and install.sh must not
+# silently override.
+hookspath_has_real_hook() {
+  local dir="$1" f
+  [ -n "$dir" ] || return 1
+  [ -d "$dir" ] || return 1
+  for f in "$dir"/*; do
+    [ -e "$f" ] || continue
+    case "$f" in
+      *.sample) continue ;;
+    esac
+    return 0
+  done
+  return 1
+}
+
+install_git_hooks() {
+  say "== Git hooks (secret-scan pre-commit) =="
+  local want="$GIT_HOOKS_DIR" got
+  got="$(git -C "$REPO_DIR" config --local --get core.hooksPath 2>/dev/null || true)"
+  if [ "$got" = "$want" ]; then
+    ok "core.hooksPath already set to $want"
+  elif [ -n "$got" ] && hookspath_has_real_hook "$got"; then
+    bad "core.hooksPath is already '$got' and holds a real hook — this repo has a custom git-hooks setup; resolve by hand, then re-run"
+  else
+    if [ -n "$got" ]; then
+      say "  (core.hooksPath was '$got', which holds no real hook — safe to repoint)"
+    fi
+    act "git config --local core.hooksPath $want"
+    do_apply && git -C "$REPO_DIR" config --local core.hooksPath "$want"
+  fi
+
+  if [ -x "$REPO_DIR/$want/pre-commit" ]; then
+    ok "$want/pre-commit is executable"
+  else
+    bad "$want/pre-commit is missing or not executable"
+  fi
+
+  if command -v gitleaks >/dev/null 2>&1; then
+    ok "gitleaks is available — the pre-commit scan is active"
+  else
+    warn "gitleaks is not on PATH — the pre-commit hook will WARN and let commits through unscanned until it is installed (e.g. 'brew install gitleaks')"
+  fi
+  say ""
+}
+
+check_git_hooks() {
+  local want="$GIT_HOOKS_DIR" got
+  got="$(git -C "$REPO_DIR" config --local --get core.hooksPath 2>/dev/null || true)"
+  if [ "$got" = "$want" ]; then
+    ok "core.hooksPath is $want"
+  else
+    bad "core.hooksPath is '$got' (expected $want) — run 'bash scripts/install.sh'"
+  fi
+  if [ -x "$REPO_DIR/$want/pre-commit" ]; then
+    ok "$want/pre-commit is executable"
+  else
+    bad "$want/pre-commit is missing or not executable"
+  fi
+  if command -v gitleaks >/dev/null 2>&1; then
+    ok "gitleaks is available — the pre-commit scan is active"
+  else
+    warn "gitleaks is not on PATH — pre-commit secret scanning is inert on this machine until it is installed"
+  fi
+}
+
 # ── Deprecation notice ────────────────────────────────────────────────────────
 # We never edit the user's shell rc — just tell them what to remove.
 deprecation_notice() {
@@ -810,6 +900,7 @@ main() {
   generate_settings
   seed_secrets
   register_mcp
+  install_git_hooks
   deprecation_notice
 
   if [ "$fail" -ne 0 ]; then

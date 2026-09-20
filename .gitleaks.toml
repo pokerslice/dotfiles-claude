@@ -4,9 +4,35 @@
 [extend]
 useDefault = true
 
+# AB#523: none of gitleaks' default rules fire on an Azure DevOps (or Figma)
+# PAT sitting next to its own env-var identifier. generic-api-key requires a
+# key/api/token/secret/... word immediately adjacent, and "AZURE_DEVOPS_PAT"
+# contains none of those; the PAT's own shape (a 52-char base62-ish string) is
+# otherwise indistinguishable from a hex digest or base64 blob. Keying on the
+# identifier this repo actually uses (see secrets.env.example, forge.env) closes
+# that gap without turning into a bare-entropy rule that flags every hash in
+# tests/. Tuned against the live tree: sha1/sha256 hex in tests/ and base64 in
+# fixtures do not carry AZURE_DEVOPS_PAT=/FIGMA_PAT= next to them, so they don't
+# match; `gitleaks detect --config .gitleaks.toml` (history) and
+# `--no-git` (working tree) both come back clean on this repo as of writing.
+[[rules]]
+id = "azdo-figma-pat"
+description = "Azure DevOps / Figma personal access token assigned to its own identifier"
+regex = '''(?i)(AZURE_DEVOPS_PAT|FIGMA_PAT)\s*[:=]\s*['"]?([A-Za-z0-9]{52})['"]?'''
+secretGroup = 2
+keywords = [
+  "azure_devops_pat",
+  "figma_pat",
+]
+
+# Paths are ANCHORED (^...$) against the path gitleaks reports, which is
+# relative to --source: an unanchored substring match would also allowlist
+# e.g. some-other-dir/secrets.env.example or a future
+# vendor/thing/settings.example.json that is not this repo's documented
+# placeholder. Only the exact root-level files are ever exempt.
 [allowlist]
 description = "Documented example/placeholder files — never contain real secrets"
 paths = [
-  '''secrets\.env\.example''',
-  '''settings\.example\.json''',
+  '''^secrets\.env\.example$''',
+  '''^settings\.example\.json$''',
 ]
