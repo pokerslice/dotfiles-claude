@@ -351,3 +351,113 @@ SH
 @test "REQ-509: (f) docs/board-port.md documents the bash requirement" {
   grep -qi 'requires bash' docs/board-port.md
 }
+
+# -----------------------------------------------------------------------------
+# (g) query_stale_claims (AB#525) — WIQL comparisons against a full date-TIME
+#     literal (as opposed to a date-only literal) are rejected by AzDO with
+#     HTTP 400 unless the request opts in to time precision. The captured
+#     response body below is the real AzDO error, recorded live against
+#     kjell0687/KjellDev on 2026-09-20:
+#       {"...","message":"You cannot supply a time with the date when running
+#       a query using date precision. The error is caused by
+#       «[System.ChangedDate] < '2026-09-20T14:50:03Z'».", ...}
+# -----------------------------------------------------------------------------
+
+@test "REQ-509: (g) query_stale_claims sends timePrecision=true so AzDO accepts the ChangedDate/time comparison" {
+  local stubdir; stubdir="$(mktemp -d)"
+  local url_file; url_file="$(mktemp)"
+
+  # Recorded-fixture stub: behaves exactly like the real AzDO wit/wiql
+  # endpoint did on 2026-09-20 — 400 with the captured
+  # VssPropertyValidationException body when timePrecision=true is absent from
+  # the query string, 200 with a captured-shaped result when present. This
+  # reproduces the live 400 (AB#525) whenever the adapter regresses the URL,
+  # rather than merely asserting today's implementation detail.
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+url="\${@: -1}"
+printf '%s' "\$url" > "$url_file"
+out=""; prev=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
+if [[ "\$url" == *"timePrecision=true"* ]]; then
+  [ -n "\$out" ] && echo '{"queryType":"flat","queryResultType":"workItem","workItems":[{"id":457,"url":"https://dev.azure.com/kjell0687/_apis/wit/workItems/457"}]}' > "\$out"
+  printf '%s' "200"
+else
+  [ -n "\$out" ] && echo '{"\$id":"1","innerException":null,"message":"You cannot supply a time with the date when running a query using date precision. The error is caused by «[System.ChangedDate] < '"'"'2026-09-20T14:50:03Z'"'"'».","typeName":"Microsoft.VisualStudio.Services.Common.VssPropertyValidationException, Microsoft.VisualStudio.Services.Common","typeKey":"VssPropertyValidationException","errorCode":0,"eventId":3000}' > "\$out"
+  printf '%s' "400"
+fi
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_query_stale_claims 60
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "457" ]
+
+  run grep -qF 'timePrecision=true' "$url_file"
+  [ "$status" -eq 0 ]
+
+  rm -rf "$stubdir"; rm -f "$url_file"
+}
+
+@test "REQ-509: (g) query_stale_claims surfaces the real AzDO 400 diagnostic and exits non-zero, never a success-lie" {
+  local stubdir; stubdir="$(mktemp -d)"
+
+  # Simulates a regression back to the pre-fix request shape (no
+  # timePrecision=true): AzDO rejects it every time, and the adapter must
+  # report that as a hard failure — never exit 0 with an empty/partial list.
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo '{"message":"You cannot supply a time with the date when running a query using date precision. The error is caused by «[System.ChangedDate] < '"'"'2026-09-20T14:50:03Z'"'"'».","typeKey":"VssPropertyValidationException"}' > "$out"
+printf '%s' "400"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_query_stale_claims 60
+
+  [ "$status" -eq 2 ]
+  [ "$status" -ne 0 ]
+  [ -z "$output" ] || grep -qi '400' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (g) port.sh query_stale_claims exits non-zero end-to-end on a 400, not just the adapter function" {
+  local stubdir; stubdir="$(mktemp -d)"
+
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo '{"message":"You cannot supply a time with the date when running a query using date precision.","typeKey":"VssPropertyValidationException"}' > "$out"
+printf '%s' "400"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy BOARD_CONFIG="$AZ_CFG" \
+    run bash scripts/boards/port.sh query_stale_claims 60
+
+  [ "$status" -eq 2 ]
+  [ "$status" -ne 0 ]
+
+  rm -rf "$stubdir"
+}
