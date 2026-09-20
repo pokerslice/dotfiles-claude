@@ -163,10 +163,22 @@ DENY
     fi
   done <<'ASK'
 Bash(gh pr merge:*)
+Bash(bash scripts/forge/port.sh land_proposal:*)
+Bash(bash ./scripts/forge/port.sh land_proposal:*)
+Bash(scripts/forge/port.sh land_proposal:*)
+Bash(./scripts/forge/port.sh land_proposal:*)
 Bash(az boards work-item delete:*)
 Bash(git push --force:*)
 Bash(git push --force-with-lease:*)
 ASK
+  # The four forge entries are not decoration. `Bash(gh pr merge:*)` asks before
+  # a merge spelled the vendor's way — but the forge port spells the SAME
+  # action `port.sh land_proposal`, which that pattern does not match. Routing
+  # merges through the port would otherwise have silently removed the prompt
+  # that guards the default branch, and guard-default-branch.sh does not see it
+  # either (it judges git commands, and this one is a bash invocation). Every
+  # spelling is listed because permission matching is prefix-based on the
+  # literal command string.
 
   if jq -e '.hooks.PreToolUse | type == "array" and length > 0' "$base" >/dev/null 2>&1; then
     echo "ok:   $base defines a hooks.PreToolUse block"
@@ -1077,21 +1089,41 @@ done
 # shrink. An entry whose file no longer matches is itself a failure, which is
 # what stops the allowlist outliving the debt it records.
 echo "== Forge port: no code-host access outside scripts/forge/ =="
-forge_access_re='\bgh (pr|run|repo|release|workflow) [a-z-]+|\bgh api repos/|\baz repos [a-z-]+'
-# file → the story that removes this call site
+# Separators are [[:space:]]+ rather than a single space so `gh   pr  merge` and
+# a line-wrapped invocation are caught too; `gh api repos/…` is matched in its
+# quoted and leading-slash spellings; `az devops invoke --area git` is the raw
+# REST route into the code host that `az repos` would otherwise hide.
+forge_access_re='\bgh[[:space:]]+(pr|run|repo|release|workflow)[[:space:]]+[a-z-]+'
+forge_access_re="${forge_access_re}"'|\bgh[[:space:]]+api[[:space:]]+["'"'"']?/?repos/'
+forge_access_re="${forge_access_re}"'|\bgh[[:space:]]+api[[:space:]]+graphql'
+forge_access_re="${forge_access_re}"'|\baz[[:space:]]+repos[[:space:]]+[a-z-]+'
+forge_access_re="${forge_access_re}"'|\baz[[:space:]]+devops[[:space:]]+invoke[^\n]*--area[[:space:]]+git'
+
+# TRANSITIONAL: file → the story that removes this call site. This list can only
+# shrink; an entry whose file no longer matches is a failure below.
 forge_access_allow=(
   "home/agents/orchestration/orchestrator.md"   # Story 502 (Phase 5) retires the orchestrator agent
   "home/agents/orchestration/retrospective.md"  # Story 504 (Phase 6b) replaces it with the /retro skill
   "home/agents/quality/pr-reviewer.md"          # Story 502 (Phase 5) consolidates the specialist agents
   "home/agents/devops/devops-engineer.md"       # Story 502 (Phase 5) consolidates the specialist agents
 )
+# STRUCTURAL: operations the forge contract does not cover, so there is nothing
+# to route them through. These do NOT shrink — they change only if the contract
+# grows an operation for them.
+forge_access_out_of_scope=(
+  ".github/workflows/release.yml"               # `gh release create` — the contract (v1.0.0) has no release operation
+)
 forge_access=0
 forge_allow_hit=()
 while IFS= read -r -d '' f; do
   case "$f" in
     scripts/forge/*) continue ;;                # the adapters ARE the sanctioned route
+    scripts/boards/*) continue ;;               # the BOARD port's own adapters: work-item access, a different sanctioned boundary
     scripts/validate-config.sh) continue ;;     # this file carries the scan pattern itself
   esac
+  for oos in "${forge_access_out_of_scope[@]}"; do
+    [ "$f" = "$oos" ] && continue 2
+  done
   n="$(grep -cE "$forge_access_re" "$f" 2>/dev/null || true)"
   [ "${n:-0}" -eq 0 ] && continue
   allowed=0
@@ -1105,7 +1137,8 @@ while IFS= read -r -d '' f; do
     grep -nE "$forge_access_re" "$f" | sed 's/^/      /'
     forge_access=1
   fi
-done < <(find scripts home -type f \( -name '*.sh' -o -name '*.md' \) -print0 2>/dev/null)
+done < <(find scripts home .github/workflows -type f \
+           \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
 for a in "${forge_access_allow[@]}"; do
   still=0
   for h in "${forge_allow_hit[@]:-}"; do

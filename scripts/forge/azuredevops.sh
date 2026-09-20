@@ -21,8 +21,10 @@ _FAZ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_FAZ_DIR}/lib.sh"
 unset _FAZ_DIR
 
-_FAZ_MODE=""        # LIVE | NO-WRITE, resolved once
+_FAZ_MODE=""        # LIVE | NO-WRITE | REJECTED, resolved once
 _FAZ_REPO_JSON=""   # cached repository resource
+_FAZ_IDENTITY=""    # what the rejected identity WAS, for the diagnostic
+_FAZ_REJECT_REASON=""
 
 _faz_org_url() {
   echo "https://dev.azure.com/${FORGE_AZDO_ORG}"
@@ -33,6 +35,12 @@ _faz_args() {
   _faz_common=(--organization "$(_faz_org_url)" --project "$FORGE_AZDO_PROJECT")
 }
 
+# _faz_resolve — decide LIVE / NO-WRITE / REJECTED once, from ambient identity.
+#
+# Same three-way split as the GitHub adapter, for the same reason: an az session
+# that EXISTS but no longer authenticates is a rejection, and folding it into
+# no-write is how an expired credential produces a run that reports success
+# while every write is refused.
 _faz_resolve() {
   [ -n "$_FAZ_MODE" ] && return 0
   if [ "${FORGE_DRY_RUN:-}" = "1" ]; then
@@ -54,6 +62,14 @@ _faz_resolve() {
     _forge_announce "operating on a fallback credential (AZURE_DEVOPS_EXT_PAT) — it carries a rotation obligation"
     return 0
   fi
+  # `az account show` failed. If az nonetheless has a stored account, a session
+  # EXISTS and is unusable — expired or revoked, not absent.
+  if [ -n "$(az account list --output tsv 2>/dev/null || true)" ]; then
+    _FAZ_MODE="REJECTED"
+    _FAZ_IDENTITY="the stored az session for ${FORGE_AZDO_ORG}"
+    _FAZ_REJECT_REASON="az has an account on file but cannot produce a usable token (expired or revoked)"
+    return 0
+  fi
   _FAZ_MODE="NO-WRITE"
   _forge_announce "no-write mode: no az session and no fallback credential (run 'az login')"
   return 0
@@ -62,6 +78,63 @@ _faz_resolve() {
 _faz_nowrite() {
   _faz_resolve
   [ "$_FAZ_MODE" = "NO-WRITE" ]
+}
+
+# _faz_guard — every operation calls this first; a rejected identity is a hard
+# failure naming the identity and the remedy, never a silent downgrade.
+_faz_guard() {
+  _faz_resolve
+  if [ "$_FAZ_MODE" = "REJECTED" ]; then
+    _forge_reject_identity "$_FAZ_IDENTITY" "$_FAZ_REJECT_REASON" "az login"
+    return 1
+  fi
+  return 0
+}
+
+# _adapter_is_nowrite — lets the port resolve no-write mode before asking any
+# capability question. A REJECTED identity is deliberately not no-write.
+_adapter_is_nowrite() {
+  _faz_nowrite
+}
+
+# _faz_assert_scope — the pull-request reads are ORG-scoped by the CLI's own
+# design: `az repos pr show` and `az repos pr policy list` accept only --id,
+# --org and --detect (verified against azure-cli 2.78.0 — they reject --project
+# and --repository). So an id belonging to ANOTHER project in the same
+# organisation is answered happily, while land_proposal IS repo-scoped — which
+# means the verdicts the port gates on and the thing it lands could describe
+# two different pull requests.
+#
+# The scope the CLI will not take is therefore enforced here, against the
+# platform's own answer, and loudly.
+_faz_assert_scope() {
+  local pr_json="$1" id="$2" repo project
+  repo="$(jq -r '.repository.name // ""' <<<"$pr_json")"
+  project="$(jq -r '.repository.project.name // ""' <<<"$pr_json")"
+  if [ "$repo" != "$FORGE_AZDO_REPO" ] || [ "$project" != "$FORGE_AZDO_PROJECT" ]; then
+    echo "ERROR: proposal $id belongs to ${project:-<unknown>}/${repo:-<unknown>}, not the configured ${FORGE_AZDO_PROJECT}/${FORGE_AZDO_REPO}." >&2
+    echo "       Azure DevOps pull-request ids are organisation-wide; refusing to answer about another repository." >&2
+    return 1
+  fi
+  return 0
+}
+
+# _faz_pr_show — the scoped read every other read is built on.
+# --detect false matters: with detection left on, az can silently adopt an
+# organisation inferred from the local git remote instead of the configured one.
+_faz_pr_show() {
+  local id="$1" out rc=0
+  out="$(az repos pr show --id "$id" --organization "$(_faz_org_url)" --detect false -o json 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if grep -qiE 'TF400813|401|expired|not authorized|invalid personal access token' <<<"$out"; then
+      _forge_reject_identity "the az / Azure DevOps identity" "the platform rejected it" "az login"
+      return 1
+    fi
+    echo "ERROR: could not read proposal $id: $out" >&2
+    return 1
+  fi
+  _faz_assert_scope "$out" "$id" || return 1
+  printf '%s' "$out"
 }
 
 # _faz_repo — the repository resource, fetched once: the metadata capability
@@ -123,6 +196,7 @@ _faz_policy_types() {
 # -----------------------------------------------------------------------------
 
 _adapter_create_branch() {
+  _faz_guard || return $?
   local name="$1" from="${2:-}"
   local remote="${FORGE_REMOTE:-origin}"
   if _faz_nowrite; then
@@ -151,18 +225,35 @@ _adapter_create_branch() {
 }
 
 _adapter_propose_change() {
+  _faz_guard || return $?
   local branch="$1" base="$2" title="$3" body_file="$4"
   if _faz_nowrite; then
     _forge_nowrite_intent "propose '$branch' onto '$base'" "title: $title"
     echo "DRYRUN-PROPOSAL"
     return 0
   fi
-  _faz_args
-  local out rc=0
-  out="$(az repos pr create --repository "$FORGE_AZDO_REPO" \
-          --source-branch "$branch" --target-branch "$base" \
-          --title "$title" --description "$(cat "$body_file")" \
-          "${_faz_common[@]}" -o json 2>&1)" || rc=$?
+  # The body goes through a request file, not through argv.
+  #
+  # `--description "$(cat "$body_file")"` put the entire proposal body on a
+  # command line — world-readable in the process table on a shared host, and
+  # subject to ARG_MAX — and command substitution silently strips its trailing
+  # newlines, so the same body proposed here and on GitHub (--body-file, byte
+  # exact) would not be the same text. jq --rawfile preserves the file verbatim,
+  # and this is the same --in-file path the completion below already uses.
+  local body rc=0 out
+  body="$(mktemp)"
+  if ! jq -n --rawfile d "$body_file" --arg t "$title" \
+        --arg s "refs/heads/${branch}" --arg g "refs/heads/${base}" \
+        '{sourceRefName:$s, targetRefName:$g, title:$t, description:$d}' >"$body"; then
+    rm -f "$body"
+    echo "ERROR: could not build the proposal request body from $body_file" >&2
+    return 1
+  fi
+  out="$(az devops invoke --area git --resource pullrequests \
+          --route-parameters project="$FORGE_AZDO_PROJECT" repositoryId="$FORGE_AZDO_REPO" \
+          --http-method POST --in-file "$body" --api-version 7.1 \
+          --organization "$(_faz_org_url)" -o json 2>&1)" || rc=$?
+  rm -f "$body"
   if [ "$rc" -ne 0 ]; then
     echo "ERROR: could not propose '$branch' onto '$base': $out" >&2
     return 1
@@ -177,15 +268,12 @@ _adapter_propose_change() {
 }
 
 _adapter_get_proposal() {
+  _faz_guard || return $?
   local id="$1"
   _faz_nowrite && { _forge_nowrite_read_refusal get_proposal; return $?; }
-  _faz_args
   local out rc=0
-  out="$(az repos pr show --id "$id" --organization "$(_faz_org_url)" -o json 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "ERROR: could not read proposal $id: $out" >&2
-    return 1
-  fi
+  out="$(_faz_pr_show "$id")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
   # Platform vocabulary (active/completed/abandoned) → contract vocabulary.
   jq '{id: (.pullRequestId|tostring), title: .title,
        source_branch: (.sourceRefName | sub("^refs/heads/"; "")),
@@ -198,11 +286,15 @@ _adapter_get_proposal() {
 }
 
 _adapter_get_checks() {
+  _faz_guard || return $?
   local id="$1"
   _faz_nowrite && { _forge_nowrite_read_refusal get_checks; return $?; }
-  _faz_args
   local out rc=0
-  out="$(az repos pr policy list --id "$id" --organization "$(_faz_org_url)" -o json 2>&1)" || rc=$?
+  # Scope first: the policy-list read below is org-scoped and carries nothing
+  # identifying the repository, so the proposal is resolved and checked against
+  # the configured repository BEFORE its policy evaluations are believed.
+  _faz_pr_show "$id" >/dev/null || return 1
+  out="$(az repos pr policy list --id "$id" --organization "$(_faz_org_url)" --detect false -o json 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ] || ! jq empty <<<"$out" >/dev/null 2>&1; then
     echo "ERROR: could not read checks for proposal $id: $out" >&2
     return 1
@@ -226,14 +318,12 @@ _adapter_get_checks() {
 }
 
 _adapter_get_reviews() {
+  _faz_guard || return $?
   local id="$1"
   _faz_nowrite && { _forge_nowrite_read_refusal get_reviews; return $?; }
   local out rc=0
-  out="$(az repos pr show --id "$id" --organization "$(_faz_org_url)" -o json 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "ERROR: could not read reviews for proposal $id: $out" >&2
-    return 1
-  fi
+  out="$(_faz_pr_show "$id")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
   # Azure DevOps vote scale → contract verdicts.
   #   10 approved · 5 approved with suggestions · 0 no vote
   #   -5 waiting for author · -10 rejected
@@ -252,6 +342,7 @@ _adapter_get_reviews() {
 }
 
 _adapter_land_proposal() {
+  _faz_guard || return $?
   local id="$1" strategy="$2" enqueue="$3"
   if _faz_nowrite; then
     local what="land"; [ "$enqueue" = "1" ] && what="enqueue"
@@ -266,6 +357,11 @@ _adapter_land_proposal() {
     echo "ERROR: Azure DevOps Repos offers no merge queue to enqueue into — not supported on this platform" >&2
     return 2
   fi
+  # The completion below is repo-scoped by its route parameters while the reads
+  # are org-scoped, so confirm the id really belongs to the configured
+  # repository before landing it — otherwise a verdict read about one pull
+  # request could authorise a landing of another.
+  _faz_pr_show "$id" >/dev/null || return 1
   local merge_strategy
   case "$strategy" in
     squash) merge_strategy="squash" ;;
@@ -305,6 +401,7 @@ _faz_merge_strategy_policy() {
 }
 
 _adapter_get_capability() {
+  _faz_guard || return $?
   local key="$1"
   if _faz_nowrite; then
     _forge_announce "capability '$key' declared unavailable — reason: no-identity"
@@ -342,9 +439,18 @@ _adapter_get_capability() {
         echo "false"
       fi ;;
     auto_merge_on_green)
-      # Auto-complete without a blocking check policy is not "on green" — it
-      # completes immediately. So the answer is the conjunction of the client
-      # exposing auto-complete and the branch actually enforcing checks.
+      # Two parts, and only the second is a platform answer — say so plainly
+      # rather than dressing the first up as one:
+      #
+      #  (a) --auto-complete is a CLIENT-VERSION probe, not a subscription or
+      #      tenant check. Azure DevOps exposes no server-side toggle for
+      #      auto-complete, so there is nothing to ask the platform about; what
+      #      can vary is whether the installed az exposes the flag.
+      #  (b) whether the branch actually enforces checks IS a platform answer,
+      #      and it is the part that makes auto-complete mean "on green" rather
+      #      than "complete immediately".
+      #
+      # The conjunction is what the capability claims, so both are required.
       local has_autocomplete="false" enforced
       if az repos pr update --help 2>/dev/null | grep -q -- '--auto-complete'; then
         has_autocomplete="true"

@@ -30,14 +30,22 @@ _FGH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_FGH_DIR}/lib.sh"
 unset _FGH_DIR
 
-_FGH_MODE=""         # LIVE | NO-WRITE, resolved once
+_FGH_MODE=""         # LIVE | NO-WRITE | REJECTED, resolved once
 _FGH_REPO_JSON=""    # cached repository resource
+_FGH_IDENTITY=""     # what the rejected identity WAS, for the diagnostic
+_FGH_REJECT_REASON=""
 
 _fgh_slug() {
   echo "${FORGE_GITHUB_OWNER}/${FORGE_GITHUB_REPO}"
 }
 
-# _fgh_resolve — decide LIVE vs NO-WRITE once, from ambient identity only.
+# _fgh_resolve — decide LIVE / NO-WRITE / REJECTED once, from ambient identity.
+#
+# The three-way split is the whole point. Treating "a credential exists and the
+# platform refuses it" as no-write is the 2026-09 incident verbatim: a
+# credential expired, and runs kept reporting success while every write was
+# rejected. No-write is reserved for GENUINELY no credential; a credential that
+# is present and unusable is a hard failure that names itself.
 _fgh_resolve() {
   [ -n "$_FGH_MODE" ] && return 0
   if [ "${FORGE_DRY_RUN:-}" = "1" ]; then
@@ -50,18 +58,54 @@ _fgh_resolve() {
     _forge_announce "no-write mode: the gh CLI is not installed, so no platform identity exists"
     return 0
   fi
-  if ! gh auth status >/dev/null 2>&1; then
-    _FGH_MODE="NO-WRITE"
-    _forge_announce "no-write mode: gh reports no authenticated identity (run 'gh auth login')"
+
+  local status_out=""
+  if status_out="$(gh auth status 2>&1)"; then
+    _FGH_MODE="LIVE"
     return 0
   fi
-  _FGH_MODE="LIVE"
+
+  # gh could not authenticate. Was there anything to authenticate WITH?
+  if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ] || [ -n "${GH_ENTERPRISE_TOKEN:-}" ]; then
+    _FGH_MODE="REJECTED"
+    _FGH_IDENTITY="the token supplied in the environment (GH_TOKEN/GITHUB_TOKEN/GH_ENTERPRISE_TOKEN)"
+    _FGH_REJECT_REASON="the platform rejected it — invalid, expired or revoked"
+    return 0
+  fi
+  # gh naming a configured host/account that failed means a stored credential
+  # exists and is unusable — also a rejection, not an absence.
+  if grep -qiE 'authentication failed|invalid|expired|revoked|bad credentials|requires authentication' <<<"$status_out"; then
+    _FGH_MODE="REJECTED"
+    _FGH_IDENTITY="the stored gh credential for $(_fgh_slug)"
+    _FGH_REJECT_REASON="gh reports it is no longer accepted: $(head -n 3 <<<"$status_out" | tr '\n' ' ')"
+    return 0
+  fi
+  _FGH_MODE="NO-WRITE"
+  _forge_announce "no-write mode: gh reports no authenticated identity at all (run 'gh auth login')"
   return 0
 }
 
 _fgh_nowrite() {
   _fgh_resolve
   [ "$_FGH_MODE" = "NO-WRITE" ]
+}
+
+# _fgh_guard — every operation calls this first. A rejected identity fails hard,
+# names the identity and the remedy, and is never silently downgraded.
+_fgh_guard() {
+  _fgh_resolve
+  if [ "$_FGH_MODE" = "REJECTED" ]; then
+    _forge_reject_identity "$_FGH_IDENTITY" "$_FGH_REJECT_REASON" \
+      "gh auth login  (or refresh the token supplied in the environment)"
+    return 1
+  fi
+  return 0
+}
+
+# _adapter_is_nowrite — lets the port resolve no-write mode before it asks any
+# capability question. A REJECTED identity is deliberately not no-write.
+_adapter_is_nowrite() {
+  _fgh_nowrite
 }
 
 # _fgh_repo — the repository resource, fetched once. This is the metadata every
@@ -97,6 +141,7 @@ _fgh_default_branch() {
 # -----------------------------------------------------------------------------
 
 _adapter_create_branch() {
+  _fgh_guard || return $?
   local name="$1" from="${2:-}"
   local remote="${FORGE_REMOTE:-origin}"
   if _fgh_nowrite; then
@@ -125,6 +170,7 @@ _adapter_create_branch() {
 }
 
 _adapter_propose_change() {
+  _fgh_guard || return $?
   local branch="$1" base="$2" title="$3" body_file="$4"
   if _fgh_nowrite; then
     _forge_nowrite_intent "propose '$branch' onto '$base'" "title: $title"
@@ -149,6 +195,7 @@ _adapter_propose_change() {
 }
 
 _adapter_get_proposal() {
+  _fgh_guard || return $?
   local id="$1"
   _fgh_nowrite && { _forge_nowrite_read_refusal get_proposal; return $?; }
   local out rc=0
@@ -169,6 +216,7 @@ _adapter_get_proposal() {
 }
 
 _adapter_get_checks() {
+  _fgh_guard || return $?
   local id="$1"
   _fgh_nowrite && { _forge_nowrite_read_refusal get_checks; return $?; }
   local out rc=0
@@ -199,6 +247,7 @@ _adapter_get_checks() {
 }
 
 _adapter_get_reviews() {
+  _fgh_guard || return $?
   local id="$1"
   _fgh_nowrite && { _forge_nowrite_read_refusal get_reviews; return $?; }
   local out rc=0
@@ -228,6 +277,7 @@ _adapter_get_reviews() {
 }
 
 _adapter_land_proposal() {
+  _fgh_guard || return $?
   local id="$1" strategy="$2" enqueue="$3"
   if _fgh_nowrite; then
     local what="land"; [ "$enqueue" = "1" ] && what="enqueue"
@@ -274,6 +324,7 @@ _fgh_merge_queue() {
 }
 
 _adapter_get_capability() {
+  _fgh_guard || return $?
   local key="$1"
   if _fgh_nowrite; then
     # No identity means the platform has answered nothing. Fail closed so no

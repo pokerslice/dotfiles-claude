@@ -28,7 +28,7 @@ source "${FORGE_PORT_DIR}/lib.sh"
 
 # The contract version this dispatcher implements. Must match the
 # Contract-Version line in docs/forge-port.md (validate-config.sh gates it).
-FORGE_CONTRACT_VERSION="1.0.0"
+FORGE_CONTRACT_VERSION="1.1.0"
 
 # The operations the contract declares. The normative list is the heading set in
 # docs/forge-port.md § Operation set; this registry is what the CLI dispatches,
@@ -55,28 +55,61 @@ if ! source "${FORGE_PORT_DIR}/load-config.sh"; then
   exit 65
 fi
 
-# The platform name is interpolated into a path, so it is validated before it is
-# used as one: a config value is untrusted input, and "../../something" must be
-# an unknown platform rather than a traversal.
-if ! printf '%s' "${FORGE_PLATFORM}" | grep -qE '^[a-z0-9][a-z0-9_-]*$'; then
-  echo "ERROR: FORGE_PLATFORM='${FORGE_PLATFORM}' is not a valid platform name" >&2
+# The platform name is interpolated into a path AND that path is then SOURCED,
+# so the value is validated as a whole STRING before either happens.
+#
+# It is a `[[ =~ ]]` match and not a grep for a specific reason: grep matches
+# line by line, so a value containing a newline — FORGE_PLATFORM=$'../../evil\nmock'
+# — satisfies a grep-based anchor check on its SECOND line while the FIRST line
+# is what gets interpolated into the path and sourced. That is arbitrary code
+# execution from a config value. Bash's `=~` anchors against the entire string,
+# newline included, and rejects it.
+if ! [[ "${FORGE_PLATFORM}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+  echo "ERROR: FORGE_PLATFORM is not a valid platform name" >&2
+  printf "       received: %q\n" "${FORGE_PLATFORM}" >&2
   echo "       Available platforms: $(_forge_available_platforms)" >&2
   exit 65
 fi
 
-# Fail closed on a platform with no adapter: GitLab is specified by the contract
-# but deliberately unimplemented, and "no adapter" must announce itself rather
-# than degrade into a default.
-_forge_adapter_path="${FORGE_PORT_DIR}/${FORGE_PLATFORM}.sh"
-if [ ! -f "$_forge_adapter_path" ]; then
+# Fail closed on a platform we do not ship an adapter for: GitLab is specified by
+# the contract but deliberately unimplemented, and "no adapter" must announce
+# itself rather than degrade into a default.
+#
+# Membership in the enumerated set, NOT merely "a file exists at that path": the
+# two differ whenever something else can put a .sh file in this directory, and
+# the enumerated set is also what the error message offers the user, so checking
+# anything else lets the two disagree.
+_forge_platform_known=0
+for _forge_p in $(_forge_available_platforms); do
+  [ "$_forge_p" = "$FORGE_PLATFORM" ] && _forge_platform_known=1
+done
+unset _forge_p
+if [ "$_forge_platform_known" -ne 1 ]; then
   echo "ERROR: No forge adapter for FORGE_PLATFORM='${FORGE_PLATFORM}'" >&2
   echo "       Available platforms: $(_forge_available_platforms)" >&2
   echo "       See docs/forge-port.md for what an adapter must answer." >&2
   exit 65
 fi
+unset _forge_platform_known
+_forge_adapter_path="${FORGE_PORT_DIR}/${FORGE_PLATFORM}.sh"
 
 # shellcheck source=/dev/null
 source "$_forge_adapter_path"
+
+# _forge_need_value — a flag that takes a value must HAVE one.
+#
+# The previous form, `shift 2 || true`, swallowed the failed shift when the
+# value was missing: $# never reached 0, the while loop saw the same trailing
+# flag forever and the port span at 100% CPU instead of reporting a usage error.
+# A truncated argv is a mistake, not a hang.
+_forge_need_value() {
+  local flag="$1" have="$2"
+  if [ "$have" -lt 2 ]; then
+    echo "ERROR: $flag requires a value" >&2
+    return 64
+  fi
+  return 0
+}
 
 # _forge_require_adapter — the reserved "not supported on this platform" outcome
 _forge_require_adapter() {
@@ -98,7 +131,7 @@ create_branch() {
   local name="" from=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --from) from="${2:-}"; shift 2 || true ;;
+      --from) _forge_need_value --from $# || return 64; from="$2"; shift 2 ;;
       --from=*) from="${1#--from=}"; shift ;;
       -*) echo "usage: create_branch <name> [--from <ref>]" >&2; return 64 ;;
       *) if [ -z "$name" ]; then name="$1"; shift; else
@@ -122,11 +155,11 @@ propose_change() {
   local branch="" base="" title="" body_file=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --base) base="${2:-}"; shift 2 || true ;;
+      --base) _forge_need_value --base $# || return 64; base="$2"; shift 2 ;;
       --base=*) base="${1#--base=}"; shift ;;
-      --title) title="${2:-}"; shift 2 || true ;;
+      --title) _forge_need_value --title $# || return 64; title="$2"; shift 2 ;;
       --title=*) title="${1#--title=}"; shift ;;
-      --body-file) body_file="${2:-}"; shift 2 || true ;;
+      --body-file) _forge_need_value --body-file $# || return 64; body_file="$2"; shift 2 ;;
       --body-file=*) body_file="${1#--body-file=}"; shift ;;
       -*) echo "usage: propose_change <branch> --base <b> --title <t> --body-file <f>" >&2; return 64 ;;
       *) if [ -z "$branch" ]; then branch="$1"; shift; else
@@ -203,12 +236,8 @@ get_capability() {
     local first=1
     for k in $_FORGE_CAPABILITY_KEYS; do
       v=""
-      v="$(_adapter_get_capability "$k")" || rc=$?
+      v="$(_forge_capability_answer "$k")" || rc=$?
       [ "$rc" -ne 0 ] && return "$rc"
-      case "$v" in true|false) ;; *)
-        echo "ERROR: adapter '${FORGE_PLATFORM}' answered '$v' for capability '$k' (expected true/false)" >&2
-        return 1 ;;
-      esac
       [ "$first" -eq 1 ] || out="${out},"
       out="${out}\"${k}\":${v}"
       first=0
@@ -223,7 +252,26 @@ get_capability() {
        echo "keys: $_FORGE_CAPABILITY_KEYS" >&2
        return 64 ;;
   esac
-  _adapter_get_capability "$key"
+  _forge_capability_answer "$key"
+}
+
+# _forge_capability_answer — ask the adapter for ONE key and validate the answer.
+#
+# Both the single-key and the --all path go through here. They used to differ:
+# only --all validated, while the single-key path passed the adapter's raw
+# output straight back — and the single-key path is the one land_proposal gates
+# on, so an adapter answering "yes" (or an error string, or nothing) was read as
+# "not true" and silently degraded the gate instead of failing it.
+_forge_capability_answer() {
+  local key="$1" v rc=0
+  v="$(_adapter_get_capability "$key")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  case "$v" in
+    true|false) ;;
+    *) echo "ERROR: adapter '${FORGE_PLATFORM}' answered '$v' for capability '$key' (expected true/false)" >&2
+       return 1 ;;
+  esac
+  echo "$v"
 }
 
 # get_auth_capability — exactly one of federated | user-session | token-fallback
@@ -258,17 +306,28 @@ get_required_authority() {
 
 # land_proposal <id> --strategy squash|rebase [--enqueue]
 #
-# Capability-gated AT THE PORT BOUNDARY (docs/forge-port.md § Capability
-# gating). An undeclared capability is never passed through to the adapter:
-# the port picks a declared alternative and says so, or reports that it cannot
-# proceed (exit 2) without making any platform call. Enforcing it here rather
-# than in each caller is what makes "no caller attempts an undeclared
-# capability" a property of the system instead of a convention.
+# This is the only sanctioned route by which a change lands on a default branch,
+# so it carries two gates, both at the PORT boundary:
+#
+# 1. Landability (docs/forge-port.md § Landing gate). The port reads the checks
+#    and the reviews first and REFUSES to land a proposal that is failing,
+#    pending, or has changes requested — unless the platform declares
+#    required_checks_enforcement, in which case the platform itself is the
+#    authority and the port says so and delegates. There is no override flag:
+#    a silent bypass is how a red merge happens, and an override nobody sees is
+#    the same thing with extra steps.
+# 2. Capability (docs/forge-port.md § Capability gating). An undeclared
+#    capability is never passed through to the adapter: the port picks a
+#    declared alternative and says so, or reports that it cannot proceed
+#    (exit 2) without making any platform call.
+#
+# Enforcing both here rather than in each caller is what makes them properties
+# of the system instead of conventions.
 land_proposal() {
   local id="" strategy="" enqueue=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --strategy) strategy="${2:-}"; shift 2 || true ;;
+      --strategy) _forge_need_value --strategy $# || return 64; strategy="$2"; shift 2 ;;
       --strategy=*) strategy="${1#--strategy=}"; shift ;;
       --enqueue) enqueue=1; shift ;;
       -*) echo "usage: land_proposal <id> --strategy squash|rebase [--enqueue]" >&2; return 64 ;;
@@ -290,6 +349,71 @@ land_proposal() {
 
   local substituted="false" rc=0
   local want other declared
+
+  # No-write mode is resolved FIRST, before any capability question.
+  #
+  # It used to fall through to the capability gate, where an adapter that
+  # fail-closes every capability to false (which is the correct no-identity
+  # answer) made the port report exit 2 — the code RESERVED for "not supported
+  # on this platform" — with the message "neither squash nor rebase is
+  # declared". Both were false: the platform supports both, and the real reason
+  # was that nobody had asked it. A no-write run announces its intention and
+  # succeeds; it does not borrow the not-supported outcome to say so.
+  if declare -F _adapter_is_nowrite >/dev/null && _adapter_is_nowrite; then
+    local nowrite_requested="land"
+    [ "$enqueue" -eq 1 ] && nowrite_requested="enqueue"
+    _forge_announce "no-write mode: capabilities were not resolved and nothing will be landed"
+    _adapter_land_proposal "$id" "$strategy" "$enqueue" || return $?
+    printf '{"id":"%s","outcome":"dry-run","strategy":"%s","requested":"%s","substituted":false}\n' \
+      "$id" "$strategy" "$nowrite_requested"
+    return 0
+  fi
+
+  # --- Landability gate -------------------------------------------------------
+  local enforced="false"
+  enforced="$(get_capability required_checks_enforcement)" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+
+  local check_verdict="unreadable" review_verdict="unreadable" blocked=""
+  local checks_json reviews_json crc=0 rrc=0
+  checks_json="$(get_checks "$id")" || crc=$?
+  [ "$crc" -eq 0 ] && check_verdict="$(jq -r '.verdict // "unreadable"' <<<"$checks_json" 2>/dev/null || echo unreadable)"
+  reviews_json="$(get_reviews "$id")" || rrc=$?
+  [ "$rrc" -eq 0 ] && review_verdict="$(jq -r '.verdict // "unreadable"' <<<"$reviews_json" 2>/dev/null || echo unreadable)"
+
+  case "$check_verdict" in
+    failing|pending) blocked="checks are ${check_verdict}" ;;
+    unreadable)      blocked="the checks could not be read" ;;
+    # 'none' means the platform reports no checks for this proposal. That is a
+    # property of the repository, not a red signal, so it is announced and
+    # allowed — required_checks_enforcement is the mechanism that makes checks
+    # mandatory, and it is asked about separately.
+    none) _forge_announce "the platform reports no checks on proposal ${id}" ;;
+  esac
+  if [ "$review_verdict" = "changes_requested" ]; then
+    blocked="${blocked:+$blocked; }a reviewer requested changes"
+  elif [ "$review_verdict" = "unreadable" ]; then
+    blocked="${blocked:+$blocked; }the reviews could not be read"
+  fi
+
+  if [ -n "$blocked" ]; then
+    if [ "$enforced" = "true" ]; then
+      # Explicit, announced delegation: the platform enforces required checks on
+      # the target branch, so it — not this port — is the authority on whether
+      # the merge may proceed, and it will refuse if it must.
+      _forge_announce "proposal ${id} is not green (${blocked}), but this platform declares required-checks enforcement"
+      _forge_announce "delegating the decision to the platform, which will refuse the merge if its own rules say so"
+    else
+      echo "ERROR: refusing to land proposal ${id}: ${blocked}." >&2
+      echo "       checks=${check_verdict} reviews=${review_verdict}" >&2
+      echo "       This platform does not declare required-checks enforcement on the target branch," >&2
+      echo "       so nothing but this refusal stands between a red change and the default branch." >&2
+      echo "       Fix the change, or get the enforcement declared — there is no override flag." >&2
+      return 3
+    fi
+  fi
+
+  # --- Capability gate --------------------------------------------------------
   want="strategy_${strategy}"
   if [ "$strategy" = "squash" ]; then other="rebase"; else other="squash"; fi
 

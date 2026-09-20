@@ -269,7 +269,14 @@ bash scripts/forge/port.sh propose_change <branch> --base main --title T --body-
 ```
 
 `--base` is required and has no default: stating the target branch before
-proposing is a port operation, not a convention. The `mock` adapter is offline
+proposing is a port operation, not a convention. `land_proposal` is the only
+sanctioned route onto a default branch, so it reads the checks and the reviews
+first and **refuses to land a change that is not green** (exit `3`) unless the
+platform itself enforces required checks — there is no override flag — and every
+spelling of the command is listed under `permissions.ask`, because
+`Bash(gh pr merge:*)` does not match a port invocation.
+
+The `mock` adapter is offline
 and file-backed, so a complete propose → checks → land cycle is rehearsable with
 no network and no credentials — which is what the pull-request-gating
 conformance run exercises:

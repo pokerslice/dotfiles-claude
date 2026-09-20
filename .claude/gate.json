@@ -3,6 +3,7 @@
     "home/**",
     "scripts/**",
     ".github/**",
-    "board.env"
+    "board.env",
+    "forge.env"
   ]
 }

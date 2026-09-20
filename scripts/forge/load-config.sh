@@ -53,38 +53,87 @@ if [ ! -f "$_forge_config_file" ]; then
   return 65
 fi
 
-# Environment variables take precedence over the file (12-factor: an explicitly
-# set env var wins; the file fills in the rest). Capture pre-set values, source,
-# then restore. The list spans every platform's keys; only the active
-# platform's are validated below.
-_forge_cfg_vars="FORGE_PLATFORM FORGE_REMOTE \
+# forge.env is PARSED, never sourced.
+#
+# Sourcing made this file executable code, and put every check downstream of
+# execution: a `$(curl …)` in a value, or a credential assignment that the
+# later grep was meant to catch, had already run by the time anything looked at
+# it. The loader now reads the file as data, accepts ONLY the keys below, and
+# performs no expansion or substitution on their values. An unrecognised key —
+# a credential name included — stops the load before anything is set.
+#
+# Consequence worth stating plainly: forge.env is data, not code. It remains a
+# security-relevant file (it names the repository changes are proposed to and
+# landed on), but a malicious one can no longer execute anything.
+_FORGE_ALLOWED_KEYS="FORGE_PLATFORM FORGE_REMOTE \
   FORGE_GITHUB_OWNER FORGE_GITHUB_REPO \
   FORGE_AZDO_ORG FORGE_AZDO_PROJECT FORGE_AZDO_REPO \
   FORGE_MOCK_STATE"
-for _fv in $_forge_cfg_vars; do
-  eval "_forge_pre_${_fv}=\${${_fv}:-}"
-done
-# shellcheck source=/dev/null
-source "$_forge_config_file"
-for _fv in $_forge_cfg_vars; do
-  eval "_forge_p=\${_forge_pre_${_fv}}"
-  [ -n "${_forge_p}" ] && eval "${_fv}=\${_forge_pre_${_fv}}"
-  unset "_forge_pre_${_fv}"
-done
-unset _fv _forge_p _forge_cfg_vars
 
-# A credential in forge.env is a contract violation, not a convenience. Catch it
-# at load time: the file is committed config, and a credential that can live
-# there will eventually be committed there (REQ-524 governance, incident 3).
-for _fv in FORGE_TOKEN FORGE_PAT GH_TOKEN GITHUB_TOKEN AZURE_DEVOPS_EXT_PAT; do
-  if grep -qE "^[[:space:]]*(export[[:space:]]+)?${_fv}=" "$_forge_config_file" 2>/dev/null; then
-    echo "ERROR: $_forge_config_file assigns '$_fv' — forge configuration must never carry a credential." >&2
-    echo "       Authority is resolved at runtime from ambient identity; see docs/forge-port.md § Authorization." >&2
-    unset _fv
+# Reported specifically rather than as a generic unknown key: a credential in
+# committed config is the condition that makes a committed credential possible
+# at all (REQ-524 governance, incident 3).
+_FORGE_CREDENTIAL_KEYS="FORGE_TOKEN FORGE_PAT FORGE_SECRET \
+  GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN \
+  AZURE_DEVOPS_EXT_PAT AZURE_DEVOPS_PAT AZURE_CLIENT_SECRET"
+
+_forge_lineno=0
+while IFS= read -r _forge_line || [ -n "$_forge_line" ]; do
+  _forge_lineno=$((_forge_lineno + 1))
+  # strip a trailing CR (a file edited on Windows), then surrounding whitespace
+  _forge_line="${_forge_line%$'\r'}"
+  _forge_line="${_forge_line#"${_forge_line%%[![:space:]]*}"}"
+  _forge_line="${_forge_line%"${_forge_line##*[![:space:]]}"}"
+  case "$_forge_line" in ''|'#'*) continue ;; esac
+
+  # `export KEY=value` and `declare -x KEY=value` are accepted spellings of an
+  # assignment; anything else on a line is not an assignment at all.
+  case "$_forge_line" in
+    'export '*)     _forge_line="${_forge_line#export }" ;;
+    'declare -x '*) _forge_line="${_forge_line#declare -x }" ;;
+    'readonly '*)   _forge_line="${_forge_line#readonly }" ;;
+  esac
+
+  _forge_key="${_forge_line%%=*}"
+  if [ "$_forge_key" = "$_forge_line" ]; then
+    echo "ERROR: $_forge_config_file line $_forge_lineno is not a KEY=value assignment:" >&2
+    echo "       $_forge_line" >&2
+    echo "       forge.env is configuration data, not a shell script." >&2
     return 65
   fi
-done
-unset _fv
+  _forge_val="${_forge_line#*=}"
+
+  case " $_FORGE_CREDENTIAL_KEYS " in
+    *" $_forge_key "*)
+      echo "ERROR: $_forge_config_file assigns '$_forge_key' — forge configuration must never carry a credential." >&2
+      echo "       Authority is resolved at runtime from ambient identity; see docs/forge-port.md § Authorization." >&2
+      return 65 ;;
+  esac
+  case " $_FORGE_ALLOWED_KEYS " in
+    *" $_forge_key "*) ;;
+    *) echo "ERROR: $_forge_config_file line $_forge_lineno sets unknown key '$_forge_key'." >&2
+       echo "       Accepted keys: $_FORGE_ALLOWED_KEYS" >&2
+       return 65 ;;
+  esac
+
+  # Strip one layer of matching quotes; otherwise drop an unquoted trailing
+  # comment. No expansion happens either way — the value is taken literally.
+  case "$_forge_val" in
+    '"'*'"') _forge_val="${_forge_val#\"}"; _forge_val="${_forge_val%\"}" ;;
+    "'"*"'") _forge_val="${_forge_val#\'}"; _forge_val="${_forge_val%\'}" ;;
+    *)
+      case "$_forge_val" in *' #'*) _forge_val="${_forge_val%% #*}" ;; esac
+      _forge_val="${_forge_val%"${_forge_val##*[![:space:]]}"}" ;;
+  esac
+
+  # An explicitly set environment variable wins; the file fills in the rest
+  # (12-factor). printf -v assigns without eval.
+  eval "_forge_existing=\${${_forge_key}:-}"
+  if [ -z "$_forge_existing" ]; then
+    printf -v "$_forge_key" '%s' "$_forge_val"
+  fi
+done <"$_forge_config_file"
+unset _forge_line _forge_key _forge_val _forge_lineno _forge_existing
 
 _forge_missing_vars=()
 [ -z "${FORGE_PLATFORM:-}" ] && _forge_missing_vars+=("FORGE_PLATFORM")

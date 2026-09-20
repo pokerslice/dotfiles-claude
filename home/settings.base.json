@@ -33,6 +33,10 @@
     ],
     "ask": [
       "Bash(gh pr merge:*)",
+      "Bash(bash scripts/forge/port.sh land_proposal:*)",
+      "Bash(bash ./scripts/forge/port.sh land_proposal:*)",
+      "Bash(scripts/forge/port.sh land_proposal:*)",
+      "Bash(./scripts/forge/port.sh land_proposal:*)",
       "Bash(az boards work-item delete:*)",
       "Bash(git push --force:*)",
       "Bash(git push --force-with-lease:*)"

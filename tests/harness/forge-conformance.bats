@@ -359,10 +359,121 @@ with_timeout() {
   mock_only "needs the simulated platform's stored state"
   mock_seed
 
-  run bash "$PORT" land_proposal 9999 --strategy squash
+  # A proposal that is green but already merged: it passes the landing gate and
+  # the capability gate, reaches the platform, and the platform refuses. The
+  # port must report that refusal, not a success.
+  mock_patch '.branches = ["main","feat/twice"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/twice --base main --title "T" --body-file "$TMP/body.md")"
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 0 ]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+
+  run bash "$PORT" land_proposal "$id" --strategy squash
   [ "$status" -ne 0 ]
   [ "$status" -ne 2 ]
-  [ "$(jq -r '.proposals | length' "$FORGE_MOCK_STATE")" -eq 0 ]
+  # grep -v would pass on any OTHER line; the assertion is that the success
+  # payload is absent from the output entirely.
+  ! echo "$output" | grep -qi '"outcome"'
+}
+
+@test "REQ-511: a proposal that is not green is refused, and nothing is landed" {
+  mock_only "needs controlled check and review verdicts"
+  mock_seed
+  # A tier with NO required-checks enforcement: nothing but the port stands
+  # between a red change and the default branch.
+  mock_patch '.account.plan = "free" | .branches = ["main","feat/red"]
+              | .seed_checks  = [{"name":"ci","verdict":"failing"}]
+              | .seed_reviews = [{"reviewer":"r","verdict":"changes_requested"}]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/red --base main --title "T" --body-file "$TMP/body.md")"
+  [ "$(bash "$PORT" get_capability required_checks_enforcement)" = "false" ]
+  mock_reset_attempts
+
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  # 3 is "refused", NOT 2 ("not supported"): the platform could land it; the
+  # port would not.
+  [ "$status" -eq 3 ]
+  echo "$output" | grep -qi "refusing to land"
+  echo "$output" | grep -q "checks=failing"
+  echo "$output" | grep -q "reviews=changes_requested"
+
+  ops="$(mock_attempt_ops)"
+  echo "calls reaching the platform: $ops"
+  [[ "$ops" != *"land"* ]]
+  [[ "$ops" != *"enqueue"* ]]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+}
+
+@test "REQ-511: a platform that enforces required checks is delegated to, and enforces" {
+  mock_only "needs a platform that actually applies its declared protection"
+  mock_seed
+  # A tier that DOES enforce required checks: the port announces the delegation
+  # instead of refusing, and the platform then refuses the red merge itself.
+  mock_patch '.branches = ["main","feat/red2"]
+              | .seed_checks = [{"name":"ci","verdict":"failing"}]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/red2 --base main --title "T" --body-file "$TMP/body.md")"
+  [ "$(bash "$PORT" get_capability required_checks_enforcement)" = "true" ]
+
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -ne 0 ]
+  echo "$output" | grep -qi "declares required-checks enforcement"
+  echo "$output" | grep -qi "delegating the decision to the platform"
+  # The delegation is only sound because the platform really does refuse: a
+  # reference platform that advertised protection it did not apply would make
+  # this path pass while a red change merged.
+  echo "$output" | grep -qi "refused by branch protection"
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+}
+
+@test "REQ-511: an unreadable verdict is not a green one" {
+  mock_only "needs a proposal whose verdicts cannot be read"
+  mock_seed
+  mock_patch '.account.plan = "free"'
+  run bash "$PORT" land_proposal 4242 --strategy squash
+  [ "$status" -eq 3 ]
+  echo "$output" | grep -qi "could not be read"
+}
+
+@test "REQ-511: a capability answer that is neither true nor false is rejected, not read as false" {
+  # The single-key path is the one land_proposal gates on. Only --all used to
+  # validate, so an adapter answering "yes" was read as 'not true' and silently
+  # degraded the gate instead of failing it.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_capability() { echo yes; }; get_capability strategy_squash"
+  [ "$status" -ne 0 ]
+  echo "$output" | grep -qi "expected true/false"
+
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_capability() { echo yes; }; get_capability --all"
+  [ "$status" -ne 0 ]
+  echo "$output" | grep -qi "expected true/false"
+}
+
+@test "REQ-511: a flag with no value is a usage error, not a hang" {
+  # `shift 2 || true` on a truncated argv never reached the end of the argument
+  # list and spun at 100% CPU. Every flag that takes a value is covered; a
+  # status of 124 here would mean it blocked again.
+  run with_timeout 15 bash "$PORT" create_branch x --from
+  [ "$status" -eq 64 ]
+  run with_timeout 15 bash "$PORT" propose_change x --base
+  [ "$status" -eq 64 ]
+  run with_timeout 15 bash "$PORT" propose_change x --base main --title
+  [ "$status" -eq 64 ]
+  run with_timeout 15 bash "$PORT" propose_change x --base main --title T --body-file
+  [ "$status" -eq 64 ]
+  run with_timeout 15 bash "$PORT" land_proposal 1 --strategy
+  [ "$status" -eq 64 ]
+}
+
+@test "REQ-511: a platform name is validated as a whole string, newlines included" {
+  # A grep-based guard matches LINE by line, so a multi-line value passes on its
+  # second line while the first is what gets sourced — arbitrary code execution
+  # from a config value.
+  printf '#!/usr/bin/env bash\ntouch "%s/PWNED"\n' "$TMP" >"$TMP/evil.sh"
+  run env FORGE_PLATFORM="$(printf '../../%s/evil\nmock' "${TMP#/}")" bash "$PORT" get_capability strategy_squash
+  [ "$status" -eq 65 ]
+  echo "$output" | grep -qi "not a valid platform name"
+  [ ! -e "$TMP/PWNED" ]
 }
 
 @test "REQ-511: selecting a code host with no adapter fails closed and names the available platforms" {
@@ -476,6 +587,76 @@ with_timeout() {
   # Nothing reached the platform at all.
   ops="$(mock_attempt_ops)"
   [[ "$ops" != *"create_branch"* ]]
+}
+
+@test "REQ-524: a rejected identity is a hard failure, never a no-write run" {
+  mock_only "a rejected identity is simulated offline"
+  mock_seed
+  mock_patch '.branches = ["main","feat/rej"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/rej --base main --title "T" --body-file "$TMP/body.md")"
+  mock_reset_attempts
+
+  # This is the regression pin for the 2026-09 incident: a credential that the
+  # platform refuses used to be indistinguishable from no credential, so runs
+  # exited 0 while every write was rejected.
+  for op in "get_checks $id" "get_proposal $id" "get_capability strategy_squash"; do
+    # shellcheck disable=SC2086
+    run env FORGE_MOCK_IDENTITY_REJECTED=1 bash "$PORT" $op
+    [ "$status" -ne 0 ]   # not a success
+    [ "$status" -ne 2 ]   # not "unsupported" either — it is a failure
+    echo "$output" | grep -qi "identity rejected"
+    echo "$output" | grep -qi "this is a failure, not a no-write run"
+  done
+
+  # A write is refused too, and nothing is written.
+  run env FORGE_MOCK_IDENTITY_REJECTED=1 bash "$PORT" create_branch feat/nope
+  [ "$status" -ne 0 ]
+  [ "$(jq -r '[.branches[] | select(. == "feat/nope")] | length' "$FORGE_MOCK_STATE")" -eq 0 ]
+
+  # And rejection outranks an absent identity when both are signalled: the
+  # failure must not be masked by the safe mode.
+  run env FORGE_MOCK_IDENTITY_REJECTED=1 FORGE_MOCK_NO_IDENTITY=1 bash "$PORT" create_branch feat/nope2
+  [ "$status" -ne 0 ]
+  echo "$output" | grep -qi "identity rejected"
+  ! echo "$output" | grep -qi "DRYRUN-"
+}
+
+@test "REQ-524: landing in no-write mode reports a dry-run, not a missing capability" {
+  mock_only "needs a controlled absence of identity"
+  mock_seed
+  mock_patch '.branches = ["main","feat/nw2"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/nw2 --base main --title "T" --body-file "$TMP/body.md")"
+  mock_reset_attempts
+
+  run env FORGE_DRY_RUN=1 bash "$PORT" land_proposal "$id" --strategy squash
+  # Exit 2 here would be the RESERVED not-supported code, and the message would
+  # claim the platform declares no merge strategy — both false. The real reason
+  # is that nobody asked the platform anything.
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.outcome' <<<"$(payload)")" = "dry-run" ]
+  echo "$output" | grep -qi "no-write"
+  ! echo "$output" | grep -qi "neither squash nor rebase"
+
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+  ops="$(mock_attempt_ops)"
+  [[ "$ops" != *"land"* ]]
+}
+
+@test "REQ-524: configuration is parsed as data — an unknown key stops the load" {
+  # forge.env used to be SOURCED, which put every check downstream of execution.
+  printf 'FORGE_PLATFORM=mock\nEVIL=$(touch %s/PWNED)\n' "$TMP" >"$TMP/evil.env"
+  run env FORGE_CONFIG="$TMP/evil.env" bash "$PORT" get_auth_capability
+  [ "$status" -eq 65 ]
+  echo "$output" | grep -qi "unknown key"
+  [ ! -e "$TMP/PWNED" ]
+
+  # A value is taken literally: no expansion, no substitution.
+  printf 'FORGE_PLATFORM=mock\nFORGE_REMOTE=$(touch %s/PWNED2)\n' "$TMP" >"$TMP/subst.env"
+  run env FORGE_CONFIG="$TMP/subst.env" bash "$PORT" get_auth_capability
+  [ "$status" -eq 0 ]
+  [ ! -e "$TMP/PWNED2" ]
 }
 
 @test "REQ-524: a non-interactive run never prompts and never blocks on input" {

@@ -31,7 +31,15 @@
 # Auth: the mock has no credentials by construction. It declares
 # $FORGE_MOCK_AUTH_CAPABILITY (default user-session) so the auth contract can be
 # exercised for all three classes offline. FORGE_DRY_RUN=1 or
-# FORGE_MOCK_NO_IDENTITY=1 puts it in the announced no-write mode.
+# FORGE_MOCK_NO_IDENTITY=1 puts it in the announced no-write mode;
+# FORGE_MOCK_IDENTITY_REJECTED=1 simulates an identity the platform REFUSES,
+# which must stay a hard failure and must never degrade into no-write.
+#
+# KNOWN LIMITATION (for Phase 4c): the state file is rewritten read-then-write
+# with no locking, so two concurrent runs against the same state can interleave.
+# The simulated platform models licence gating and branch protection, not
+# concurrency; an integration queue that needs to rehearse racing landings needs
+# a lock here first.
 set -euo pipefail
 
 _MOCK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -128,10 +136,45 @@ _mockapi_record() {
   _mock_update '.attempts += [{"op":$op,"detail":$d}]' --arg op "$op" --arg d "$detail"
 }
 
+# _mock_identity_rejected — an identity EXISTS and the platform refuses it.
+# Distinct from no-identity by construction, because conflating the two is the
+# 2026-09 incident: an expired credential made every run "succeed" while the
+# writes were rejected.
+_mock_identity_rejected() {
+  [ "${FORGE_MOCK_IDENTITY_REJECTED:-}" = "1" ]
+}
+
 _mock_nowrite() {
+  # A rejected identity is never no-write: it is a failure, and it must stay
+  # distinguishable from "nobody was logged in".
+  _mock_identity_rejected && return 1
   [ "${FORGE_DRY_RUN:-}" = "1" ] && return 0
   [ "${FORGE_MOCK_NO_IDENTITY:-}" = "1" ] && return 0
   return 1
+}
+
+# _mockapi_auth — the simulated platform's own authorization check. A rejected
+# identity is refused HERE, at the service, so a test asserting on the platform
+# call log sees the refusal rather than a successful call.
+_mockapi_auth() {
+  if _mock_identity_rejected; then
+    echo "  mock-platform: 401 — the supplied identity was rejected (expired or revoked)" >&2
+    return 77
+  fi
+  return 0
+}
+
+# _mock_guard_identity — the adapter's mapping of that refusal onto the
+# contract: a hard failure naming the identity and the remedy. Never exit 0 and
+# never the reserved exit 2.
+_mock_guard_identity() {
+  if _mock_identity_rejected; then
+    _forge_reject_identity "the mock platform identity" \
+      "the platform rejected it (expired or revoked)" \
+      "unset FORGE_MOCK_IDENTITY_REJECTED (stands in for re-authenticating)"
+    return 1
+  fi
+  return 0
 }
 
 # _mockapi_plan_offers <feature> — the service's own licence gating.
@@ -158,6 +201,7 @@ _mockapi_plan_offers() {
 
 # _mockapi_repo — the repository resource (settings the account can actually use)
 _mockapi_repo() {
+  _mockapi_auth || return $?
   _mockapi_record repo ""
   local auto_merge="false"
   # A real service does not expose auto-merge on an account whose plan has no
@@ -175,6 +219,7 @@ _mockapi_repo() {
 # _mockapi_merge_queue — the merge-queue resource. Refuses (non-zero) when the
 # account's plan does not include it, the way a real service refuses.
 _mockapi_merge_queue() {
+  _mockapi_auth || return $?
   _mockapi_record merge_queue ""
   if ! _mockapi_plan_offers merge_queue; then
     echo "  mock-platform: merge queue is not available on this plan/visibility" >&2
@@ -186,6 +231,7 @@ _mockapi_merge_queue() {
 
 # _mockapi_protection — the branch-protection resource
 _mockapi_protection() {
+  _mockapi_auth || return $?
   _mockapi_record protection ""
   if ! _mockapi_plan_offers branch_protection; then
     echo "  mock-platform: branch protection is not available on this plan/visibility" >&2
@@ -195,6 +241,7 @@ _mockapi_protection() {
 }
 
 _mockapi_create_branch() {
+  _mockapi_auth || return $?
   local name="$1" from="$2"
   _mockapi_record create_branch "$name from $from"
   local exists
@@ -214,6 +261,7 @@ _mockapi_create_branch() {
 }
 
 _mockapi_propose_change() {
+  _mockapi_auth || return $?
   local branch="$1" base="$2" title="$3" body="$4"
   _mockapi_record propose_change "$branch -> $base"
   local have
@@ -241,6 +289,7 @@ _mockapi_propose_change() {
 }
 
 _mockapi_proposal() {
+  _mockapi_auth || return $?
   local id="$1"
   _mockapi_record get_proposal "$id"
   local found
@@ -253,6 +302,7 @@ _mockapi_proposal() {
 }
 
 _mockapi_land() {
+  _mockapi_auth || return $?
   local id="$1" strategy="$2" enqueue="$3"
   if [ "$enqueue" = "1" ]; then
     _mockapi_record enqueue "$id strategy=$strategy"
@@ -269,6 +319,23 @@ _mockapi_land() {
     echo "  mock-platform: proposal $id is '$state', not open — refusing to land" >&2
     return 1
   fi
+  # A platform that DECLARES required-checks enforcement must ENFORCE it.
+  # Without this the simulation advertised protection it did not apply, so a
+  # red merge would land here and the port's delegation path — the one that
+  # hands the decision to the platform precisely because the platform enforces
+  # it — would be tested against a platform that enforces nothing. That is the
+  # bug class Phase 4c exists to catch, so the reference platform must not be
+  # the thing that hides it.
+  if _mockapi_plan_offers branch_protection \
+     && [ "$(_mock_jq -r '.settings.required_status_checks | length')" -gt 0 ]; then
+    local red
+    red="$(_mock_jq -r --arg id "$id" \
+      '[.proposals[$id].checks[]? | select(.verdict == "failing" or .verdict == "pending")] | length')"
+    if [ "${red:-0}" -gt 0 ]; then
+      echo "  mock-platform: required status checks are not satisfied on proposal $id — merge refused by branch protection" >&2
+      return 1
+    fi
+  fi
   local new_state="merged"
   [ "$enqueue" = "1" ] && new_state="enqueued"
   _mock_update '.proposals[$id].state = $st | .proposals[$id].strategy = $s' \
@@ -280,6 +347,7 @@ _mockapi_land() {
 # -----------------------------------------------------------------------------
 
 _adapter_create_branch() {
+  _mock_guard_identity || return $?
   local name="$1" from="${2:-}"
   _mock_init || return 1
   if _mock_nowrite; then
@@ -292,6 +360,7 @@ _adapter_create_branch() {
 }
 
 _adapter_propose_change() {
+  _mock_guard_identity || return $?
   local branch="$1" base="$2" title="$3" body_file="$4"
   _mock_init || return 1
   if _mock_nowrite; then
@@ -304,6 +373,7 @@ _adapter_propose_change() {
 }
 
 _adapter_get_proposal() {
+  _mock_guard_identity || return $?
   local id="$1"
   _mock_init || return 1
   _mock_nowrite && { _forge_nowrite_read_refusal get_proposal; return $?; }
@@ -317,6 +387,7 @@ _adapter_get_proposal() {
 }
 
 _adapter_get_checks() {
+  _mock_guard_identity || return $?
   local id="$1"
   _mock_init || return 1
   _mock_nowrite && { _forge_nowrite_read_refusal get_checks; return $?; }
@@ -335,6 +406,7 @@ _adapter_get_checks() {
 }
 
 _adapter_get_reviews() {
+  _mock_guard_identity || return $?
   local id="$1"
   _mock_init || return 1
   _mock_nowrite && { _forge_nowrite_read_refusal get_reviews; return $?; }
@@ -353,6 +425,7 @@ _adapter_get_reviews() {
 }
 
 _adapter_land_proposal() {
+  _mock_guard_identity || return $?
   local id="$1" strategy="$2" enqueue="$3"
   _mock_init || return 1
   if _mock_nowrite; then
@@ -367,6 +440,7 @@ _adapter_land_proposal() {
 # There is no branch here on plan or vendor name: the plan gating lives in the
 # service, and this half only reads its answers.
 _adapter_get_capability() {
+  _mock_guard_identity || return $?
   local key="$1"
   _mock_init || return 1
   if _mock_nowrite; then
@@ -413,6 +487,14 @@ _adapter_get_capability() {
       echo "ERROR: mock adapter cannot answer capability '$key'" >&2
       return 1 ;;
   esac
+}
+
+# _adapter_is_nowrite — lets the port resolve no-write mode BEFORE it starts
+# asking capability questions, so a no-write run reports an announced intention
+# instead of borrowing the reserved "not supported on this platform" outcome to
+# explain that nobody asked the platform anything.
+_adapter_is_nowrite() {
+  _mock_nowrite
 }
 
 _adapter_get_auth_capability() {

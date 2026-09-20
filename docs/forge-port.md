@@ -1,6 +1,6 @@
 # Forge Port Interface
 
-Contract-Version: 1.0.0
+Contract-Version: 1.1.0
 
 A platform-neutral contract for code-host ("forge") operations: open a branch,
 propose a change, read the checks, read the reviews, land or enqueue it. Callers
@@ -74,9 +74,21 @@ repository's own board is Azure DevOps while its code is on GitHub. Sharing
 variable names would make `board.env` and `forge.env` collide in any shell that
 loaded both.
 
+**`forge.env` is parsed, never sourced.** The loader reads it as data: it
+accepts only the keys in the tables above, performs no expansion or command
+substitution on values, and stops the load on any other key. A `forge.env` is
+therefore configuration, not a shell script — it cannot execute anything.
+
+It is still a **security-relevant file**: it names the repository that changes
+are proposed to and landed on, so an unnoticed edit redirects a proposal. This
+repository lists `forge.env` in `.claude/gate.json`, so editing it requires an
+active work-item context like any other governed path.
+
 **Configuration carries coordinates, never credentials** (REQ-524). No token,
 key or password appears in `forge.env`, and no adapter reads one from
-configuration. Where authority comes from instead is the next section.
+configuration. A credential-shaped key (`GH_TOKEN`, `AZURE_DEVOPS_EXT_PAT`, …)
+is rejected by name, before anything is set. Where authority comes from instead
+is the next section.
 
 ## Authorization
 
@@ -133,9 +145,29 @@ With no identity available, the port runs in an **announced no-write mode**:
   closed and no caller will attempt the feature.
 
 Every no-write run names the mode and gives absence of identity as the reason.
-A **rejected** identity (expired, revoked, insufficiently authorised) is a hard
-failure naming the identity and how to restore it — it is never quietly
-downgraded into no-write mode.
+
+### A rejected identity is not a missing one
+
+A **rejected** identity — one that exists and the platform refuses (expired,
+revoked, insufficiently authorised) — is a **hard failure** naming the identity
+and how to restore it. It is never downgraded into no-write mode.
+
+This distinction is the contract's response to the 2026-09 incident: a
+long-lived credential expired, and because "cannot authenticate" was treated as
+"no credential", every run kept exiting 0 while the platform rejected every
+write. So each adapter resolves **three** states, not two:
+
+| State | Condition | Behaviour |
+|---|---|---|
+| `LIVE` | an identity exists and works | operate |
+| `NO-WRITE` | genuinely no credential at all | announced no-write mode, exit 0 |
+| `REJECTED` | a credential exists and the platform refuses it | hard non-zero failure naming the identity and the remedy |
+
+`REJECTED` is detected from the presence of something to authenticate *with* —
+an environment token, a stored `gh` host, an `az` account on file — combined
+with a failure to authenticate. Adapters must implement all three; an adapter
+that maps rejection onto no-write is non-conforming, and the conformance suite
+pins this (`FORGE_MOCK_IDENTITY_REJECTED=1` on the reference adapter).
 
 ## Exit vocabulary
 
@@ -143,9 +175,15 @@ downgraded into no-write mode.
 |---|---|
 | `0` | success — the operation was performed (or announced, in no-write mode) |
 | `2` | **not supported on this platform** — reserved; never used for a failure |
-| `64` | usage error — missing or invalid arguments (e.g. `propose_change` without `--base`) |
-| `65` | configuration error — no `forge.env`, unknown platform, missing adapter (fail closed) |
+| `3` | **refused** — the port declined to act because the change is not landable (see the landing gate); nothing was attempted |
+| `64` | usage error — missing or invalid arguments (e.g. `propose_change` without `--base`, or a flag with no value) |
+| `65` | configuration error — no `forge.env`, an unknown or malformed platform, an unknown config key, a credential in config (fail closed) |
 | any other non-zero | failure — the operation was attempted and did not succeed |
+
+Exit `3` is distinct from `2` on purpose: `2` says *the platform cannot do this*,
+`3` says *the platform could, and the port would not*. Conflating them tells a
+caller to go look for a missing feature when the real answer is "your change is
+red".
 
 Exit `2` is reserved in the same way the board port reserves it: it means "this
 platform cannot express this operation", and an adapter must return it rather
@@ -267,14 +305,28 @@ land_proposal <id> --strategy squash|rebase [--enqueue]
 
 # Returns on stdout:
 #   {"id":…,"outcome":…,"strategy":…,"requested":…,"substituted":true|false}
-#   outcome ∈ landed | enqueued
-# Exit: 0 success, 2 the platform declares no way to do this, 64 usage,
-#       non-zero failure
+#   outcome ∈ landed | enqueued | dry-run
+#   requested ∈ land | enqueue   (the route the caller asked for)
+# Exit: 0 success, 2 the platform declares no way to do this,
+#       3 refused — the change is not landable, 64 usage, non-zero failure
 ```
 
-This operation is **capability-gated at the port boundary** — see
-"Capability gating" below. The port will not pass an undeclared capability
-through to an adapter.
+`dry-run` is the no-write outcome: the intention is announced, nothing is
+landed, and the exit is `0`. No-write is resolved **before** any capability
+question, because an adapter with no identity correctly fail-closes every
+capability to `false`, and reading that as "this platform supports no merge
+strategy" would report exit `2` — the *not-supported* code — for a platform
+that supports both.
+
+This operation carries two gates, both at the port boundary: the **landing
+gate** immediately below, and **capability gating** further down. Neither can
+be skipped by a caller, and there is no override flag.
+
+**This is the only sanctioned route onto a default branch**, so it is also a
+permission-gated command: `home/settings.base.json` lists every spelling of
+`port.sh land_proposal` under `permissions.ask`. `Bash(gh pr merge:*)` does not
+match a port invocation, so without those entries routing merges through the
+port would have quietly removed the prompt that guarded them.
 
 ### get_capability
 
@@ -376,6 +428,21 @@ The merge-queue answer is the platform's own catalogue, not an assumption about
 Azure DevOps. If Azure DevOps ships a merge queue, the same query starts
 answering `true` with no change to this adapter.
 
+Only the second half of `auto_merge_on_green` is a platform answer: Azure DevOps
+exposes no server-side toggle for auto-complete, so the first half is a
+client-version probe of the installed `az`. The adapter says so rather than
+dressing it up as metadata.
+
+**Scope note.** Azure DevOps pull-request ids are *organisation-wide*, and
+`az repos pr show` / `az repos pr policy list` accept only `--id` and `--org`
+(verified against azure-cli 2.78.0 — they reject `--project`/`--repository`),
+while completion is repo-scoped. Left alone, the port could read verdicts about
+one pull request and land another. The adapter therefore resolves every id
+through one scoped read that asserts `repository.name` and
+`repository.project.name` against the configured coordinates and fails loudly on
+a mismatch, and passes `--detect false` so `az` cannot silently adopt an
+organisation inferred from the local git remote.
+
 **`mock`** — the state file separates the *simulated platform* from the
 *adapter*. Functions named `_mockapi_*` stand in for the remote service: they
 apply the licence/visibility gating a real service applies, and may refuse a
@@ -385,6 +452,55 @@ the simulated service (the stand-in for the vendor's servers), never in the
 capability logic. This is what makes the licence-dependent scenario provable:
 two state files differing **only** in `account.plan` — or only in
 `account.visibility` — produce different capability sets.
+
+The simulated platform also **enforces what it declares**: when the account's
+tier offers branch protection and required checks are configured, it refuses to
+merge a proposal whose checks are failing or pending, exactly as a real service
+would. A reference platform that advertised protection it did not apply would
+hide the red-merge bug class the integration queue exists to catch.
+
+Test knobs (reference adapter only): `FORGE_MOCK_STATE`,
+`FORGE_MOCK_AUTH_CAPABILITY`, `FORGE_MOCK_NO_IDENTITY=1` (no credential at all)
+and `FORGE_MOCK_IDENTITY_REJECTED=1` (a credential the platform refuses — a hard
+failure, never no-write).
+
+Known limitation, relevant to the integration queue: the state file is
+read-then-written without locking, so the reference platform models licence
+gating and branch protection but **not** concurrency. Rehearsing racing landings
+needs a lock added here first.
+
+## The landing gate
+
+> Extends REQ-480: the default branch is protected from direct changes, and this
+> port is the only sanctioned route by which a change lands on one.
+
+Before landing anything, `land_proposal` **reads the state of the change** and
+refuses to proceed when it is not landable:
+
+| Condition | Outcome |
+|---|---|
+| checks `failing` or `pending` | refused, exit `3` |
+| reviews `changes_requested` | refused, exit `3` |
+| checks or reviews could not be read | refused, exit `3` — an unreadable verdict is not a green one |
+| checks `none` (the platform reports no checks) | announced, allowed — "no CI configured" is a repository property, not a red signal; `required_checks_enforcement` is the separate question of whether checks are mandatory |
+| everything green | proceeds to the capability gate |
+
+**The single exception is explicit delegation.** When the platform declares
+`required_checks_enforcement` on the target branch, the platform itself is the
+authority on whether the merge may proceed — it will refuse a merge its own
+rules forbid. In that case the port announces, in full, that the change is not
+green and that it is handing the decision to the platform, and proceeds. The
+platform then refuses, and that refusal is the caller's error.
+
+There is deliberately **no override flag**. A silent bypass is how a red change
+reaches a default branch, and an override nobody can see is the same thing with
+an extra step. A change that must land despite a red signal is a human decision
+made through the platform, not a switch on this command.
+
+Both branches are covered in the conformance suite, and the reference platform
+*enforces* the protection it declares — so the delegation path is tested against
+something that actually refuses, rather than something that merely claims it
+would.
 
 ## Capability gating at the port boundary
 
@@ -451,4 +567,5 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
+| 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |
