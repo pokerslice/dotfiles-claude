@@ -964,4 +964,162 @@ else
   fail=1
 fi
 
+# -----------------------------------------------------------------------------
+# Forge port (docs/forge-port.md, scripts/forge/)
+#
+# The board was made pluggable and the code host was not: the harness reached
+# for one vendor's CLI directly from its processes and specialists, which is the
+# same coupling the board port exists to prevent, in the one place it was never
+# applied. These checks are what stop it growing back — a contract that is not
+# versioned drifts silently, and an adapter boundary nobody scans is a
+# convention rather than a boundary.
+# -----------------------------------------------------------------------------
+
+echo "== Forge port contract (docs/forge-port.md) =="
+forge_doc="docs/forge-port.md"
+forge_port="scripts/forge/port.sh"
+if [ ! -f "$forge_doc" ]; then
+  echo "FAIL: $forge_doc not found — the forge port's contract is normative and must exist"
+  fail=1
+elif [ ! -f "$forge_port" ]; then
+  echo "FAIL: $forge_port not found"
+  fail=1
+else
+  # A contract without a version cannot show that it changed.
+  forge_doc_version="$(grep -m1 '^Contract-Version:' "$forge_doc" | awk '{print $2}')"
+  if [ -z "$forge_doc_version" ]; then
+    echo "FAIL: $forge_doc declares no 'Contract-Version:' line"
+    fail=1
+  else
+    echo "ok:   $forge_doc declares Contract-Version: $forge_doc_version"
+    forge_port_version="$(grep -m1 '^FORGE_CONTRACT_VERSION=' "$forge_port" | cut -d'"' -f2)"
+    if [ "$forge_doc_version" = "$forge_port_version" ]; then
+      echo "ok:   $forge_port implements contract version $forge_port_version"
+    else
+      echo "FAIL: $forge_port implements '$forge_port_version' but $forge_doc declares '$forge_doc_version'"
+      fail=1
+    fi
+  fi
+
+  # REQ-524: the contract states where authority comes from, per platform.
+  if grep -qx '## Authorization' "$forge_doc"; then
+    for want in 'federated' 'user-session' 'token-fallback'; do
+      if ! grep -q "$want" "$forge_doc"; then
+        echo "FAIL: $forge_doc § Authorization does not declare the '$want' auth capability"
+        fail=1
+      fi
+    done
+    echo "ok:   $forge_doc has an Authorization section declaring all three auth capabilities"
+  else
+    echo "FAIL: $forge_doc has no '## Authorization' section (REQ-524: every port contract declares how authority is obtained)"
+    fail=1
+  fi
+
+  # The capability table is machine-read by the conformance suite; its markers
+  # and the dispatcher's key registry must agree, or the suite silently checks
+  # a different set than the contract declares.
+  if grep -qx '## Capability declaration' "$forge_doc" \
+     && grep -qx '<!-- capabilities:begin -->' "$forge_doc" \
+     && grep -qx '<!-- capabilities:end -->' "$forge_doc" \
+     && grep -qx '<!-- operations:begin -->' "$forge_doc" \
+     && grep -qx '<!-- operations:end -->' "$forge_doc"; then
+    doc_caps="$(awk '/^<!-- capabilities:begin -->$/ {f=1; next}
+                     /^<!-- capabilities:end -->$/   {f=0}
+                     f && /^\| `/ {split($0, a, "`"); print a[2]}' "$forge_doc" | LC_ALL=C sort | tr '\n' ' ')"
+    port_caps="$(grep -m1 '^_FORGE_CAPABILITY_KEYS=' "$forge_port" | cut -d'"' -f2 | tr ' ' '\n' | grep -v '^$' | LC_ALL=C sort | tr '\n' ' ')"
+    if [ -z "$doc_caps" ]; then
+      echo "FAIL: $forge_doc declares no capability keys between its capability markers"
+      fail=1
+    elif [ "$doc_caps" = "$port_caps" ]; then
+      echo "ok:   capability keys agree between $forge_doc and $forge_port"
+    else
+      echo "FAIL: capability keys differ between contract and dispatcher"
+      echo "      $forge_doc: $doc_caps"
+      echo "      $forge_port: $port_caps"
+      fail=1
+    fi
+  else
+    echo "FAIL: $forge_doc is missing its '## Capability declaration' section or the operations/capabilities markers the conformance suite enumerates from"
+    fail=1
+  fi
+fi
+
+# REQ-524: configuration carries coordinates, never credentials. Committed
+# config is the one place a credential must never be able to live, because a
+# place a credential CAN live is a place one eventually gets committed.
+echo "== Forge config carries no credential =="
+forge_cred_vars='FORGE_TOKEN|FORGE_PAT|GH_TOKEN|GITHUB_TOKEN|AZURE_DEVOPS_EXT_PAT|AZURE_DEVOPS_PAT'
+forge_cred=0
+for f in forge.env templates/forge.env*.example; do
+  [ -e "$f" ] || continue
+  if grep -qE "^[[:space:]]*(export[[:space:]]+)?(${forge_cred_vars})=" "$f"; then
+    echo "FAIL: $f assigns a credential variable — forge config is coordinates only"
+    forge_cred=1
+  else
+    echo "ok:   $f carries no credential"
+  fi
+done
+# The vendor-neutral parts of the port must not read a credential at all; only
+# the two adapters with a declared fallback may name one, and load-config.sh
+# names them solely to refuse them.
+for f in scripts/forge/port.sh scripts/forge/mock.sh scripts/forge/lib.sh; do
+  [ -e "$f" ] || continue
+  if grep -qE "\\\$\{?(${forge_cred_vars})" "$f"; then
+    echo "FAIL: $f reads a credential environment variable — only an adapter's declared fallback path may"
+    forge_cred=1
+  fi
+done
+[ "$forge_cred" -eq 0 ] || fail=1
+
+# The exit criterion of the forge port: no platform-specific code-host access
+# outside the adapters. The allowlist below is the calibration against today's
+# tree — each entry names the story that deletes the file, so the list can only
+# shrink. An entry whose file no longer matches is itself a failure, which is
+# what stops the allowlist outliving the debt it records.
+echo "== Forge port: no code-host access outside scripts/forge/ =="
+forge_access_re='\bgh (pr|run|repo|release|workflow) [a-z-]+|\bgh api repos/|\baz repos [a-z-]+'
+# file → the story that removes this call site
+forge_access_allow=(
+  "home/agents/orchestration/orchestrator.md"   # Story 502 (Phase 5) retires the orchestrator agent
+  "home/agents/orchestration/retrospective.md"  # Story 504 (Phase 6b) replaces it with the /retro skill
+  "home/agents/quality/pr-reviewer.md"          # Story 502 (Phase 5) consolidates the specialist agents
+  "home/agents/devops/devops-engineer.md"       # Story 502 (Phase 5) consolidates the specialist agents
+)
+forge_access=0
+forge_allow_hit=()
+while IFS= read -r -d '' f; do
+  case "$f" in
+    scripts/forge/*) continue ;;                # the adapters ARE the sanctioned route
+    scripts/validate-config.sh) continue ;;     # this file carries the scan pattern itself
+  esac
+  n="$(grep -cE "$forge_access_re" "$f" 2>/dev/null || true)"
+  [ "${n:-0}" -eq 0 ] && continue
+  allowed=0
+  for a in "${forge_access_allow[@]}"; do
+    [ "$f" = "$a" ] && { allowed=1; forge_allow_hit+=("$a"); break; }
+  done
+  if [ "$allowed" -eq 1 ]; then
+    echo "ok:   $f — $n allowlisted call site(s) awaiting the story that deletes the file"
+  else
+    echo "FAIL: $f reaches a code host directly ($n call site(s)); route it through scripts/forge/port.sh"
+    grep -nE "$forge_access_re" "$f" | sed 's/^/      /'
+    forge_access=1
+  fi
+done < <(find scripts home -type f \( -name '*.sh' -o -name '*.md' \) -print0 2>/dev/null)
+for a in "${forge_access_allow[@]}"; do
+  still=0
+  for h in "${forge_allow_hit[@]:-}"; do
+    [ "$h" = "$a" ] && still=1
+  done
+  if [ "$still" -eq 0 ]; then
+    echo "FAIL: allowlist entry '$a' no longer reaches a code host (or no longer exists) — delete the entry"
+    forge_access=1
+  fi
+done
+if [ "$forge_access" -eq 0 ]; then
+  echo "ok:   no unallowlisted code-host access outside scripts/forge/"
+else
+  fail=1
+fi
+
 exit "$fail"
