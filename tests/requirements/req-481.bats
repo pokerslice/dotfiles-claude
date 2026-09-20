@@ -143,6 +143,56 @@ EOF
   rm -f "$tap"
 }
 
+# --- AB#533: a TAP skip is not verification evidence ------------------------
+#
+# bats emits "ok N REQ-NNN: name # skip reason" for a `skip` call. Before this
+# fix, record-verification.sh's regex matched the leading "ok" and ignored the
+# "# skip" directive entirely, so a skipped test recorded Released/Pass on the
+# board — asymmetric with the "genuinely didn't run" case above, which
+# correctly falls back to Fail. That made it possible to neutralize any
+# requirement's verification into a clean Pass just by adding `skip`.
+#
+# A skip must roll to Fail unless another, non-skipped test for the same
+# REQ-NNN passes; a skip must never be silently absorbed into a Pass.
+@test "REQ-481: record-verification.sh records a requirement whose only test is skipped as Fail, not Pass" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..1
+ok 1 REQ-533: (a) a skipped test # skip AB#534 waiver pending
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-533: Fail" ]]
+  ! [[ "$output" =~ "REQ-533: Pass" ]]
+
+  rm -f "$tap"
+}
+
+@test "REQ-481: record-verification.sh records Pass when a requirement has a real pass alongside a skip, but surfaces the skip" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..2
+ok 1 REQ-380: (a) the real assertion that actually verifies the requirement
+ok 2 REQ-380: (b) a waived case # skip AB#534 waiver pending
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -eq 0 ]
+  # The real pass still decides the requirement's outcome...
+  [[ "$output" =~ "REQ-380: Pass" ]]
+  # ...but the skip must not vanish: it is named, and its count is in the summary.
+  [[ "$output" =~ "WARNING: 1 skipped test(s)" ]]
+  grep -qF "REQ-380: ok 2 REQ-380: (b) a waived case # skip AB#534 waiver pending" <<<"$output"
+  [[ "$output" =~ "1 skipped test(s) ignored as evidence" ]]
+
+  rm -f "$tap"
+}
+
 @test "REQ-481: validate-config.sh rejects a test name that references a requirement without a leading 'REQ-NNN:'" {
   cd "$REPO_ROOT" || exit 1
   local fixture_dir; fixture_dir="$(mktemp -d)"

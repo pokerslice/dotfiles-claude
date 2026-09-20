@@ -81,7 +81,9 @@ fi
 # Use temp files instead of associative arrays (Bash 3.2 compatible)
 req_ids_file="$(mktemp)"
 req_results_file="$(mktemp)"
-trap 'rm -f "$req_ids_file" "$req_results_file"' EXIT
+skipped_reqs_file="$(mktemp)"
+skipped_lines_file="$(mktemp)"
+trap 'rm -f "$req_ids_file" "$req_results_file" "$skipped_reqs_file" "$skipped_lines_file"' EXIT
 
 # If test results file is provided, parse it; otherwise run the tests
 if [ -n "$TEST_RESULTS" ] && [ -f "$TEST_RESULTS" ]; then
@@ -96,12 +98,32 @@ else
 fi
 
 # Parse TAP output to map test results
-# TAP format: "ok 1 REQ-XXX: ..." or "not ok 1 REQ-XXX: ..."
+# TAP format: "ok 1 REQ-XXX: ..." or "not ok 1 REQ-XXX: ..." with an optional
+# trailing TAP directive "# skip <reason>" (bats emits this for `skip` calls,
+# always on an "ok" line, but the directive is honored regardless of ok/not-ok
+# per the TAP spec).
+#
+# A skip is NOT verification evidence: it means the test never ran the checks
+# it names, so it must never roll a requirement to Pass. Per requirement:
+#   - a skip line alone contributes neither Pass nor Fail
+#   - if every line seen for a requirement is a skip (or the requirement is
+#     absent entirely), it defaults to Fail (see the skipped-fallback below)
+#   - if a requirement also has a real "ok" line, that Pass stands, but the
+#     skip is still surfaced (see the WARNING block after the loop) so a
+#     waived/skipped test can never launder into a silent, unqualified Pass
 # Extract all REQ-NNN identifiers from test names and their pass/fail status
 while IFS= read -r line; do
-  if [[ "$line" =~ ^(ok|not\ ok)\ [0-9]+\ (REQ-[0-9]+): ]]; then
+  if [[ "$line" =~ ^(ok|not\ ok)\ [0-9]+\ (REQ-[0-9]+):(.*)$ ]]; then
     result="${BASH_REMATCH[1]}"
     req_id="${BASH_REMATCH[2]}"
+    rest="${BASH_REMATCH[3]}"
+
+    if [[ "$rest" =~ \#[[:space:]]*[Ss][Kk][Ii][Pp]([[:space:]]|$) ]]; then
+      # Skip directive: record for visibility, but do not touch Pass/Fail here.
+      echo "$req_id" >>"$skipped_reqs_file"
+      echo "${req_id}: ${line}" >>"$skipped_lines_file"
+      continue
+    fi
 
     # Track per-requirement: if any test fails, the requirement fails
     if [ "$result" = "ok" ]; then
@@ -120,6 +142,34 @@ while IFS= read -r line; do
     fi
   fi
 done <<<"$tap_output"
+
+# A requirement whose only TAP lines were skips has no verification evidence
+# at all -- default it to Fail here, the same way an entirely-absent
+# requirement defaults to Fail below. This must run before the @verifies
+# fallback so a skip-only requirement can't be mistaken for "never ran".
+if [ -s "$skipped_reqs_file" ]; then
+  while IFS= read -r req_id; do
+    [ -n "$req_id" ] || continue
+    if ! grep -q "^${req_id}:" "$req_results_file" 2>/dev/null; then
+      echo "${req_id}:Fail" >>"$req_results_file"
+    fi
+  done < <(sort -u "$skipped_reqs_file")
+fi
+
+# Surface every skip -- even ones alongside a real Pass -- so a waived test
+# can't disappear into a clean-looking release. Never silent.
+skipped_count=0
+if [ -s "$skipped_lines_file" ]; then
+  skipped_count="$(sort -u "$skipped_lines_file" | wc -l | tr -d '[:space:]')"
+  {
+    echo ""
+    echo "WARNING: ${skipped_count} skipped test(s) found in TAP output. A TAP skip is not verification evidence and never counts toward a Pass:"
+    while IFS= read -r skipped_line; do
+      echo "  ${skipped_line}"
+    done < <(sort -u "$skipped_lines_file")
+    echo ""
+  } >&2
+fi
 
 # Also harvest @verifies annotations directly from test files to catch requirements
 # that have tests defined but weren't in the TAP output (e.g., skipped tests)
@@ -175,7 +225,11 @@ while IFS=: read -r req_id result; do
   req_count=$((req_count + 1))
 done <"$req_results_file"
 
-echo "Verification recording complete: ${req_count} requirement(s) processed"
+if [ "$skipped_count" -gt 0 ]; then
+  echo "Verification recording complete: ${req_count} requirement(s) processed (${skipped_count} skipped test(s) ignored as evidence -- see WARNING above)"
+else
+  echo "Verification recording complete: ${req_count} requirement(s) processed"
+fi
 
 # Check if adapter provides get_exit_status (for resilience reporting)
 if declare -F get_exit_status >/dev/null; then
