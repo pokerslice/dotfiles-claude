@@ -127,9 +127,15 @@ only if the drain heartbeats (below).
 PR). Heartbeats advance the item's changed-date, which is what makes a shorter
 threshold safe. Without them, a low threshold is a hijack.
 
-**Never reclaim a claim you cannot prove is someone else's, and never your own:**
+**Never reclaim a claim you cannot prove is someone else's, and never your own.**
+Capture the query into a variable first — piping or process-substituting
+straight into the `while` loop discards `query_stale_claims`'s exit code, so a
+board error (anything other than 0) silently reads as "no stale claims"
+instead of the STOP this operation's contract requires:
 
 ```sh
+stale_claims="$(bash "$BOARD" query_stale_claims "${STALE_CLAIM_THRESHOLD_MINUTES:-240}")" \
+  || { echo "STOP: query_stale_claims failed (exit $?), cannot verify stale claims" >&2; exit 2; }
 while IFS= read -r id; do
   [[ "$id" =~ ^[0-9]+$ ]] || continue                     # banner text is not an id
   item="$(bash "$BOARD" get_item "$id")" || continue
@@ -137,7 +143,7 @@ while IFS= read -r id; do
   grep -qF "$RUNNER_ID" <<<"$hist" && continue            # our own live claim
   [ -n "$hist" ] || continue                              # unattributed: propose, never auto-reset
   printf '%s\t%s\n' "$id" "$hist"                         # PROPOSE only
-done < <(bash "$BOARD" query_stale_claims "${STALE_CLAIM_THRESHOLD_MINUTES:-240}")
+done <<<"$stale_claims"
 ```
 
 **Resets are proposed in preflight and executed only after the §1 approval**,

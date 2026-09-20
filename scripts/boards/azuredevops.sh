@@ -775,6 +775,12 @@ _adapter_query_stale_claims() {
   local query_payload
   query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
 
+  # timePrecision=true is REQUIRED whenever the WIQL includes a full
+  # date-TIME literal (as opposed to a date-only literal): without it AzDO
+  # rejects the query with HTTP 400 VssPropertyValidationException ("You
+  # cannot supply a time with the date when running a query using date
+  # precision"), because WIQL date comparisons default to day precision.
+  # query_ready's WIQL has no date/time comparison so it doesn't need this.
   local response_file
   response_file="$(mktemp)"
   trap 'rm -f "${response_file:-}"' RETURN
@@ -786,14 +792,14 @@ _adapter_query_stale_claims() {
       -u :"${AZURE_DEVOPS_EXT_PAT}" \
       -H "Content-Type: application/json" \
       -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+      "${azdo_base_url}/wit/wiql?timePrecision=true&api-version=${AZDO_API_VERSION}")"
   else
     http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
       -X POST \
       -H "$_AZDO_AUTH_HEADER" \
       -H "Content-Type: application/json" \
       -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
+      "${azdo_base_url}/wit/wiql?timePrecision=true&api-version=${AZDO_API_VERSION}")"
   fi
 
   local rc=0
