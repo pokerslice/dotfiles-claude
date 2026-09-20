@@ -62,6 +62,33 @@ teardown() {
   [ "$status" -ne 0 ]
 }
 
+@test "AB#535: generated settings.json hook commands expand to executable files with CLAUDE_CONFIG_DIR unset" {
+  # The regression: every hook command was wired as "$CLAUDE_CONFIG_DIR/hooks/...".
+  # CLAUDE_CONFIG_DIR is unset in the real hook execution environment, so the
+  # command actually expanded to "/hooks/foo.sh" -> sh exit 127 -> Claude Code
+  # treats that as non-blocking -> every governance hook failed open, silently.
+  # This test simulates the real hook env (HOME set, CLAUDE_CONFIG_DIR
+  # deliberately unset) and asserts every wired command actually resolves to an
+  # executable file, exactly as Claude Code itself would try to run it.
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  settings="$FAKE_HOME/.claude/settings.json"
+  [ -f "$settings" ]
+
+  mapfile -t hook_cmds < <(jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' "$settings")
+  [ "${#hook_cmds[@]}" -gt 0 ]
+
+  for cmd in "${hook_cmds[@]}"; do
+    # No shell metacharacters expected in these commands; a plain expand+test
+    # is sufficient and avoids re-implementing a shell.
+    run env -u CLAUDE_CONFIG_DIR HOME="$FAKE_HOME" sh -c "test -x \"$cmd\""
+    if [ "$status" -ne 0 ]; then
+      echo "hook command did not resolve to an executable with CLAUDE_CONFIG_DIR unset: $cmd"
+    fi
+    [ "$status" -eq 0 ]
+  done
+}
+
 @test "the transitional root settings.json is a real file identical to home/settings.base.json" {
   # NOT a symlink: until install.sh has run, ~/.claude is still the whole-repo
   # symlink, so Claude Code writing settings.json would follow the link and

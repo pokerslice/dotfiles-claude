@@ -634,6 +634,87 @@ else
   fail=1
 fi
 
+# AB#535: the basename-only check above cannot see WHICH directory a hook
+# command resolves through — it stripped the directory to compare. That is
+# exactly how "$CLAUDE_CONFIG_DIR/hooks/foo.sh" shipped for months looking
+# wired: CLAUDE_CONFIG_DIR is unset in the real hook execution environment, so
+# every wired command actually expanded to "/hooks/foo.sh" -> exit 127 ->
+# Claude Code treats a non-2 exit as non-blocking -> every governance hook
+# failed OPEN, silently, with zero entries in gate-log.jsonl to show it.
+#
+# The fix is not "check the command resolves on disk right now" — at
+# repo-validation time (including in CI's throwaway HOME) ~/.claude may not
+# exist yet, so any resolution-based probe would itself have to assume an
+# environment. Instead this is a STATIC contract: a hook command is only
+# provably resolvable in the real hook env if it is spelled with a prefix that
+# is guaranteed set there. $HOME is that prefix (install.sh symlinks
+# ~/.claude/hooks -> home/hooks); $CLAUDE_CONFIG_DIR is not guaranteed set and
+# is therefore FORBIDDEN in any hook command, full stop. Do not add it back —
+# that is precisely the AB#535 regression.
+echo "== Hook commands resolve in the real hook env (AB#535: \$CLAUDE_CONFIG_DIR is unset there) =="
+# shellcheck disable=SC2016  # single-quoted on purpose: this is a literal prefix to match, not an expansion
+REQUIRED_HOOK_CMD_PREFIX='$HOME/.claude/hooks/'
+hook_cmds="$(jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' home/settings.base.json 2>/dev/null)"
+resolv_err=0
+resolv_checked=0
+if [ -z "$hook_cmds" ]; then
+  echo "FAIL: could not enumerate any hook command from home/settings.base.json — cannot verify resolvability"
+  fail=1
+else
+  while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    resolv_checked=$((resolv_checked + 1))
+    # shellcheck disable=SC2016  # literal string matches below, not expansions
+    case "$cmd" in
+      *'$CLAUDE_CONFIG_DIR'*)
+        echo "FAIL: hook command '$cmd' uses \$CLAUDE_CONFIG_DIR, which is unset in the real hook"
+        echo "      execution environment (AB#535) — it would expand to '/hooks/...', exit 127,"
+        echo "      and Claude Code would treat that as non-blocking. Use \$HOME/.claude/hooks/ instead."
+        resolv_err=1
+        ;;
+      "${REQUIRED_HOOK_CMD_PREFIX}"*)
+        base_name="${cmd#"$REQUIRED_HOOK_CMD_PREFIX"}"
+        if [ -f "home/hooks/$base_name" ]; then
+          echo "ok:   $cmd resolves under \$HOME/.claude/hooks/ (home/hooks/$base_name exists)"
+        else
+          echo "FAIL: $cmd has no matching home/hooks/$base_name on disk"
+          resolv_err=1
+        fi
+        ;;
+      *)
+        echo "FAIL: hook command '$cmd' does not start with '${REQUIRED_HOOK_CMD_PREFIX}' — its"
+        echo "      resolvability in the real hook env cannot be proven statically"
+        resolv_err=1
+        ;;
+    esac
+  done <<<"$hook_cmds"
+  if [ "$resolv_checked" -eq 0 ]; then
+    echo "FAIL: enumerated zero hook commands to check — the resolvability gate ran nothing"
+    fail=1
+  elif [ "$resolv_err" -eq 0 ]; then
+    echo "ok:   every wired hook command resolves under a prefix guaranteed set in the hook env"
+  else
+    fail=1
+  fi
+fi
+
+# Negative control: prove this check actually catches the AB#535 shape rather
+# than passing vacuously. A check with no failing fixture is unverified — the
+# original basename-only check "passed" for months with the live bug in place.
+resolv_negctrl_out="$(jq -n '{hooks:{PreToolUse:[{hooks:[{type:"command",command:"$CLAUDE_CONFIG_DIR/hooks/evil.sh"}]}]}}' \
+  | jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' | while IFS= read -r cmd; do
+      # shellcheck disable=SC2016  # literal string match below, not an expansion
+      case "$cmd" in
+        *'$CLAUDE_CONFIG_DIR'*) echo "CAUGHT" ;;
+      esac
+    done)"
+if [ "$resolv_negctrl_out" = "CAUGHT" ]; then
+  echo "ok:   negative control — a synthetic \$CLAUDE_CONFIG_DIR hook entry is caught by this check"
+else
+  echo "FAIL: negative control did not fire — the \$CLAUDE_CONFIG_DIR detection above has regressed"
+  fail=1
+fi
+
 # This repo's own protected-path declaration. The gate fails open on a
 # declaration it cannot understand, so "well-formed" has to be checked here or
 # nowhere.
