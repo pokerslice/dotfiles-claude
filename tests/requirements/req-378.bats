@@ -15,8 +15,7 @@
 # docs/usage/install.md's now-stale "creates settings.json from
 # settings.example.json" claim). It is used below ONLY for the
 # skipDangerousModePermissionPrompt assertion, as the spec-compliant
-# reference — see the AB#520 KNOWN GAP test for why that control cannot be
-# asserted against the installed source today.
+# reference.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 SETTINGS="${REPO_ROOT}/home/settings.base.json"
@@ -26,23 +25,25 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
   jq empty "$SETTINGS"
 }
 
-@test "REQ-378: settings.example.json (reference template, NOT the installed source — see AB#520 gap test) does NOT contain skipDangerousModePermissionPrompt" {
+@test "REQ-378: settings.example.json (reference template, NOT the installed source) does NOT contain skipDangerousModePermissionPrompt" {
   jq -e 'has("skipDangerousModePermissionPrompt") | not' "$TEMPLATE"
 }
 
-# AB#520 KNOWN GAP: home/settings.base.json — the file actually installed to
-# every machine since AB#498's source/runtime split — sets
-# skipDangerousModePermissionPrompt=true, which skips the dangerous-mode
-# permission prompt on every machine that runs install.sh. This directly
-# contradicts docs/usage/install.md line ~77 ("No bypass allowed —
-# skipDangerousModePermissionPrompt is removed; every dangerous operation
-# prompts") and REQ-378's deny-by-default acceptance criteria. This test
-# intentionally documents the CURRENT (insecure) state rather than the
-# desired one, so this suite reports the true installed posture instead of a
-# false green. TODO(follow-up WI): once home/settings.base.json drops the
-# key, delete this test and restore an assertion of `| not` here.
-@test "REQ-378: KNOWN GAP — home/settings.base.json currently SKIPS the dangerous-mode permission prompt (AB#520, contradicts docs/usage/install.md)" {
-  jq -e '.skipDangerousModePermissionPrompt == true' "$SETTINGS"
+# AB#520 security re-review found home/settings.base.json — the file actually
+# installed to every machine since AB#498's source/runtime split — set
+# skipDangerousModePermissionPrompt=true, skipping the dangerous-mode
+# permission prompt on every machine that runs install.sh. This contradicted
+# docs/usage/install.md ("No bypass allowed — skipDangerousModePermissionPrompt
+# is removed; every dangerous operation prompts") and REQ-378's deny-by-default
+# acceptance criteria. This assertion is written COMPLIANT (no skip/waiver):
+# AB#532 (devops-engineer, in flight) removes the key from
+# home/settings.base.json and lands before this PR merges. Until that lands
+# and this branch is rebased onto main, this specific test is expected to be
+# RED locally — see the completion report for the rebase-timing note. Do not
+# weaken this back to an inverted "documents the gap" assertion; the fix is a
+# one-line diff already in progress, not a standing waiver.
+@test "REQ-378: home/settings.base.json does NOT contain skipDangerousModePermissionPrompt (AB#520; landed by AB#532)" {
+  jq -e 'has("skipDangerousModePermissionPrompt") | not' "$SETTINGS"
 }
 
 @test "REQ-378: permissions.deny is a non-empty array" {
