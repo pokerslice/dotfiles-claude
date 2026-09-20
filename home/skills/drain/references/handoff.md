@@ -67,6 +67,12 @@ esac
 
 # 2. every path-shaped argument stays inside the worktree. `bats ../../etc/x` and
 #    `bats /tmp/attacker.bats` are both well-formed and both out of scope.
+#
+#    THE ORDER IS LOAD-BEARING. `$vc` is deliberately unquoted here to split it
+#    into arguments, which also subjects it to PATHNAME EXPANSION — safe ONLY
+#    because step 1 has already rejected * ? and [ , so nothing is left for the
+#    shell to expand. Move this loop above step 1, or drop the glob characters
+#    from that reject class, and this line starts globbing the worktree.
 for arg in $vc; do
   case "$arg" in
     -*) continue ;;                       # a flag, not a path

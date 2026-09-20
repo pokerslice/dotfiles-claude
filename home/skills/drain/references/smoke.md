@@ -18,7 +18,7 @@ together are the coverage; neither alone is.
   proposal instead of contacting a host. The forge port contract owns the name of
   its platform selector — set it the way that contract documents, mirroring
   `BOARD_PLATFORM`.
-- `jq` on PATH. Without it the governance hooks are inert and step 5's assertion
+- `jq` on PATH. Without it the governance hooks are inert and step 7's override assertion
   is vacuous — it would pass because nothing was ever enforced.
 
 ## 1. Build the scratch repo
@@ -30,14 +30,22 @@ git commit -q --allow-empty -m "root"
 git branch -M main
 mkdir -p .claude
 printf 'BOARD_PLATFORM=mock\nOPERATOR_ID=%s\n' "${OPERATOR_ID:-smoke@example.invalid}" > board.env
-printf '{"protected":["src/**"],"verify_allowlist":["grep"]}\n' > .claude/gate.json
-mkdir -p src && printf 'seed\n' > src/seed.txt
+printf '{"protected":["src/**",".claude/gate.json"],"verify_allowlist":["grep"]}\n' > .claude/gate.json
+mkdir -p src/core && printf 'seed\n' > src/core/seed.txt
 git add -A && git commit -q -m "chore: scratch fixture"
 ```
 
-Three deliberate choices in that fixture:
-- **`protected: ["src/**"]`** — the toy items must edit a protected path, so the
-  run exercises the marker → gate interaction instead of trivially avoiding it.
+Four deliberate choices in that fixture:
+- **`protected: ["src/**", ".claude/gate.json"]`** — the toy items must edit a
+  protected path, so the run exercises the marker → gate interaction instead of
+  trivially avoiding it; and the gate protects itself (`change-flow.md`
+  § Protect the gate file itself).
+- **The target file sits at `src/core/seed.txt`, two levels deep, on purpose.**
+  A fixture file at `src/seed.txt` would pass even against a *broken* trigger:
+  an unquoted `$globs` makes the shell expand `src/**` to its depth-1 entries,
+  which happens to include `src/seed.txt`, so the assertion succeeds for the
+  wrong reason and the suite certifies a trigger that misses everything deeper.
+  Depth ≥ 2 is what makes step 6's protected-path assertion meaningful.
 - **`verify_allowlist: ["grep"]`** — step 3 runs `--auto`, and a headless drain
   refuses to execute any `verify_command` that is not allowlisted. Without this
   key both items are correctly BLOCKED and the run proves nothing about the
@@ -52,14 +60,14 @@ released, or that the second item gets a fresh worktree and a fresh marker.
 
 ```sh
 B=~/.claude/boards/port.sh
-bash "$B" create_item Story "Add a greeting to src/seed.txt" State=New
-bash "$B" create_item Story "Record the greeting's origin in src/seed.txt" State=New
+bash "$B" create_item Story "Add a greeting to src/core/seed.txt" State=New
+bash "$B" create_item Story "Record the greeting's origin in src/core/seed.txt" State=New
 bash "$B" query_ready          # expect both ids
 jq . .claude/mock-board.json   # expect both items, state New
 ```
 
 Give each item a `Verify` command that actually runs in the scratch repo and
-matches the allowlist prefix above — `grep -q hello src/seed.txt`. A smoke run
+matches the allowlist prefix above — `grep -q hello src/core/seed.txt`. A smoke run
 whose verify step is unrunnable proves nothing about the verify step, and one
 whose verify step is un-allowlisted never reaches it.
 
@@ -99,7 +107,29 @@ bash "$FORGE" get_proposal <id>   # per proposal recorded by the mock adapter
 Check each one's **base is `main`**. A proposal based on the previous item's
 branch is the "merged ≠ landed" failure reproducing itself in miniature.
 
-## 6. Assert zero gate overrides
+## 6. Assert the protected-path trigger fired
+
+Both toy items edit `src/core/seed.txt`, which `src/**` protects — so the drain
+must have run `security-reviewer` for each. Re-run the trigger by hand over the
+item's branch and confirm it agrees:
+
+```sh
+. ~/.claude/hooks/lib.sh
+globs=()
+while IFS= read -r g; do
+  [ -n "$g" ] && globs+=("$g")
+done < <(git show "main:.claude/gate.json" | jq -r '.protected[]? | select(type == "string")')
+git diff --name-only --no-renames main...<item-branch> | while IFS= read -r f; do
+  hook_path_matches "$f" "${globs[@]}" && echo "protected: $f"
+done
+```
+
+**Expected: `protected: src/core/seed.txt`,** and a `security-reviewer` verdict
+recorded for both items. Run this from **inside the worktree** — that is the cwd
+where a mis-quoted `$globs` would be pathname-expanded and silently report
+nothing, and the depth-2 fixture path is what exposes it.
+
+## 7. Assert zero gate overrides
 
 ```sh
 grep -c '"event":"override"' ~/.claude/gate-log.jsonl
@@ -117,7 +147,7 @@ succeeded because the gate was switched off. Also scan for `"event":"deny"`
 records from this run — a deny that was later worked around is the same defect
 one step earlier.
 
-## 7. Assert the worktrees were cleaned up
+## 8. Assert the worktrees were cleaned up
 
 ```sh
 git worktree list                              # expect only the scratch repo itself
@@ -127,7 +157,7 @@ find . -name wi-context.json                   # expect no matches
 A surviving marker is a live grant of protected-path access to whatever session
 opens that worktree next.
 
-## 8. Tear down
+## 9. Tear down
 
 ```sh
 cd / && rm -rf "$(dirname "$smoke")"

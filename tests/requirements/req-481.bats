@@ -264,5 +264,21 @@ EOF
   run bash "$V2_REPO/scripts/validate-config.sh"
 
   [ "$status" -ne 0 ]
-  grep -qF "does not list '.claude/gate.json' in 'protected'" <<<"$output"
+  grep -qF "declares no pattern covering '.claude/gate.json'" <<<"$output"
+}
+
+# The check asks whether a declared glob MATCHES the file, not whether a literal
+# string is present. A repo protecting the broader '.claude/**' is strictly
+# safer than one protecting the single file, so a linter that rejected it would
+# be rewarding a narrower config.
+@test "REQ-481: a broader '.claude/**' satisfies the gate self-protection check" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq '.protected = ((.protected - [".claude/gate.json"]) + [".claude/**"])' "$gate" >"$gate.tmp" \
+    && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -eq 0 ]
+  grep -qF ".claude/gate.json protects itself" <<<"$output"
 }

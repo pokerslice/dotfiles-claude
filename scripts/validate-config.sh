@@ -657,13 +657,36 @@ fi
 # logging, and protected_touched=0 on its own diff. Self-protection is safe:
 # gate-tracked-edit.sh exempts the wi-context marker BEFORE it tests the globs,
 # so a project can always still acquire the context that lets it edit its gate.
+#
+# The test is "does any declared glob MATCH the file", not "is the literal
+# string present": '.claude/gate.json', '.claude/*' and '.claude/**' all protect
+# it, and failing the broader ones would push a repo to NARROW its config to
+# satisfy this linter — a check that rewards weakening is worse than no check.
+# The gate's own matcher decides, so this check and the hook can never disagree
+# about what a glob covers. Note the array-with-count-guard form: an unquoted
+# expansion here would be pathname-expanded by the shell before the matcher saw
+# it, which is exactly the bug this pattern exists to avoid.
 if [ -f .claude/gate.json ]; then
-  if jq -e '[.protected[]? | select(type == "string")] | index(".claude/gate.json")' \
-       .claude/gate.json >/dev/null 2>&1; then
+  gate_globs=()
+  while IFS= read -r g; do
+    [ -n "$g" ] && gate_globs+=("$g")
+  done < <(jq -r '.protected[]? | select(type == "string")' .claude/gate.json 2>/dev/null)
+
+  if [ -f home/hooks/lib.sh ]; then
+    # shellcheck source=/dev/null
+    . home/hooks/lib.sh
+  fi
+
+  if ! declare -F hook_path_matches >/dev/null 2>&1; then
+    echo "FAIL: home/hooks/lib.sh did not provide hook_path_matches — cannot judge gate self-protection"
+    fail=1
+  elif [ "${#gate_globs[@]}" -gt 0 ] \
+       && hook_path_matches ".claude/gate.json" "${gate_globs[@]}"; then
     echo "ok:   .claude/gate.json protects itself"
   else
-    echo "FAIL: .claude/gate.json does not list '.claude/gate.json' in 'protected' —"
-    echo "      an ungated commit could empty it and silently disarm every other entry"
+    echo "FAIL: .claude/gate.json declares no pattern covering '.claude/gate.json' —"
+    echo "      an ungated commit could empty it and silently disarm every other entry."
+    echo "      Add '.claude/gate.json' (or a broader '.claude/**') to 'protected'."
     fail=1
   fi
 fi

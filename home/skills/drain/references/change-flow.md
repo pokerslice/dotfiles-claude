@@ -98,32 +98,54 @@ declare -F hook_path_matches >/dev/null \
 git -C "$WS" rev-parse --verify --quiet "$base^{commit}" >/dev/null \
   || { echo "[drain] base '$base' does not resolve to a commit — STOP"; exit 1; }
 
-# 3. globs = base's gate.json UNION the branch's (widen-only)
-globs="$(
+# 3. globs = base's gate.json UNION the branch's (widen-only), as an ARRAY —
+#    read one per line, never held in a single word-split string.
+globs=()
+while IFS= read -r g; do
+  [ -n "$g" ] && globs+=("$g")
+done < <(
   { git -C "$WS" show "$base:.claude/gate.json" 2>/dev/null || true
     cat "$WS/.claude/gate.json" 2>/dev/null || true
   } | jq -r '.protected[]? | select(type == "string")' 2>/dev/null | sort -u
-)"
+)
 
 # 4. the diff itself must succeed; a failed diff is never "no files"
 changed="$(git -C "$WS" diff --name-only --no-renames "$base"...HEAD)" \
   || { echo "[drain] could not compute the diff — STOP"; exit 1; }
 
 touched=0
-if [ -n "$globs" ]; then
+if [ "${#globs[@]}" -gt 0 ]; then
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    if hook_path_matches "$f" $globs; then touched=1; break; fi   # unquoted: one glob per word
+    if hook_path_matches "$f" "${globs[@]}"; then touched=1; break; fi
   done <<<"$changed"
 fi
 [ "$touched" -eq 1 ] && echo "security-reviewer REQUIRED"
 ```
 
 `--no-renames` is load-bearing: with rename detection on, a file moved *into* a
-protected path can be reported as its old path and escape the trigger. `$globs`
-is deliberately unquoted so each glob becomes one argument — protected globs
-never contain whitespace. Genuinely no `gate.json` on either side means no
-protected paths, and the trigger is correctly silent.
+protected path can be reported as its old path and escape the trigger.
+
+**The array in step 3 is not style — an unquoted `$globs` is a live bug.** Word
+splitting is only half of what the shell does to an unquoted expansion; the other
+half is **pathname expansion**, and a protected glob is by construction a
+pattern the shell is willing to expand. Run from the worktree, `home/**` never
+reaches the matcher at all: the shell replaces it with the depth-1 entries that
+happen to exist (`home/agents`, `home/CLAUDE.md`, …), so a changed file one level
+deeper — `home/hooks/gate-tracked-edit.sh`, or this very skill — matches nothing
+and the trigger reports `touched=0`. It silently "works" only for files exactly
+one level deep, and only from a cwd where the pattern happens to expand.
+Quoting the array expansion is what makes the glob arrive intact.
+
+The irony is worth keeping: this section's whole premise is that the trigger must
+reuse the gate's own matcher so the semantics cannot drift. That principle was
+right — and the drift still happened one layer out, at the **call site**, where
+the globs were mangled before the matcher ever saw them. Reusing the right
+function is not enough if you hand it the wrong arguments; copy
+`gate-tracked-edit.sh`'s array-building pattern too, not just its matcher.
+
+Genuinely no `gate.json` on either side means no protected paths, and the trigger
+is correctly silent.
 
 **Every step above fails LOUD.** The three `STOP`s exist because each failure
 mode's natural result is `touched=0` — "no security review needed" — which is
