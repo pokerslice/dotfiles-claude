@@ -1,7 +1,36 @@
-# Board Port Interface
+# Board Port — normative interface contract
 
 A platform-neutral contract for work-item operations. Agents call the port, never
 a vendor API directly; the port dispatches to the active platform's adapter.
+
+This document is **normative**. It is the single source of truth for which
+operations exist, what each one takes, what it returns, and which outcomes it may
+report. The adapter-conformance suite (`tests/harness/port-conformance.bats`)
+**enumerates the operations from this document**, not from a list of its own, so
+declaring an operation here and implementing it nowhere fails immediately. The
+static checks in `scripts/validate-config.sh` bind this document to the
+dispatcher and to the adapters on disk.
+
+Satisfies REQ-509 (normative port contract + conformance suite) and carries the
+adapter clauses of REQ-524 (authority resolved at runtime from ambient identity).
+
+## Contract version
+
+Contract version: 1.0.0
+
+The version is a property of *this document*: the operation set, the argument
+shapes, the outcome vocabulary and the configuration contract below. A change to
+any of them is a change to the version.
+
+- **Patch** — wording, examples, clarification that changes no obligation.
+- **Minor** — an operation added, or an obligation relaxed, in a way that leaves
+  every conforming adapter still conforming.
+- **Major** — an operation removed or renamed, an argument shape changed, or an
+  outcome's meaning changed. Every adapter must be revisited.
+
+Each adapter declares the contract version it was written against (see
+[Adapter declaration](#adapter-declaration)); the conformance suite fails an
+adapter whose declared major version differs from this document's.
 
 ## Platform selection
 
@@ -13,72 +42,278 @@ BOARD_PLATFORM=azuredevops  # default
 
 Adapters live at `scripts/boards/<platform>.sh`. The dispatcher
 (`scripts/boards/port.sh`) sources the selected adapter and delegates all
-operations to it.
+operations to it. Selecting a platform with no adapter fails closed, naming the
+platforms that do have one.
 
 **Requires bash.** `port.sh` (and every adapter) uses `BASH_SOURCE` and other
 bashisms throughout, so it must be sourced or executed from bash — `source
 scripts/boards/port.sh` under zsh or dash exits 64 with an actionable "port.sh
 requires bash" message rather than a confusing internals error.
 
-**Supported platforms:**
+**No platform-specific board access may exist outside `scripts/boards/`.** A
+caller that reaches `az boards`, `dev.azure.com`, or `gh issue` directly has
+bypassed the port and re-introduced the per-platform special-casing the port
+exists to prevent. `validate-config.sh` scans for this.
 
-- `azuredevops` (default) — Azure DevOps REST API
-- `github` — GitHub Issues + Projects v2 (via the `gh` CLI / GraphQL)
+## Supported platforms
 
-JIRA adapter is deferred; this contract is designed to accommodate it when needed.
+| Platform | Adapter | Status |
+|---|---|---|
+| `azuredevops` | `scripts/boards/azuredevops.sh` | supported (default) |
+| `github` | `scripts/boards/github.sh` | supported |
+| `mock` | `scripts/boards/mock.sh` | reference adapter — offline, file-backed, no credentials |
+| `jira` | *(none)* | **specified, not implemented** — see `docs/board-setup/jira.md` |
 
-### GitHub adapter (`github`)
+The absence of a JIRA adapter is not the absence of a JIRA specification. Its
+board-structure mapping and setup definition exist and are complete enough to
+build the adapter from; only the adapter is missing.
 
-Config lives in `board.env` (`GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_PROJECT_ID`,
-`GH_FIELD_*` ids); see `templates/board.env.github.example`. Process names come from
-`scripts/boards/github-process.json` (selected automatically when `BOARD_PLATFORM=github`).
+The `mock` adapter is the reference target of the conformance suite. It is the
+one adapter whose state the suite can inspect directly, so it is where
+"success implies the operation was performed" is verified by observation rather
+than by trust.
 
-Mapping:
+---
 
-| Port concept | GitHub mechanism |
-|---|---|
-| work item id | **issue number** (per `GITHUB_REPO`) |
-| type (Requirement/Epic/Feature/Story) | native org **Issue Types** |
-| state / priority | Project v2 **State** (single-select) + **Priority** (number) fields |
-| tags (`agent-ready`, `blocked`) | labels |
-| Parent/Child | native **sub-issues** |
-| Satisfies | the Project v2 **Satisfies** text field (`#<n>` refs) |
-| Related | a cross-reference comment |
-| add_comment | `gh issue comment` |
+## Outcome vocabulary
 
-**Auth / dry-run:** uses the `gh` CLI's token; DRY-RUN when `gh` is absent /
-unauthenticated or `BOARD_DRY_RUN=1`.
+Every port operation reports exactly one outcome, as a process exit status.
+This vocabulary is pinned; an adapter may not invent codes or reuse these for
+other meanings.
 
-**Claim caveat (REQ-337):** GitHub has no conditional write, so `claim_item` is
-*best-effort* — it verifies `State == ready` (and honours existing assignment), then
-flips to `InDevelopment` + assigns + comments. Correct for a single runner, small
-race window for a few. True fleet-scale atomic claims need an external authority
-(e.g. a Firestore transactional lock) swapped in behind the claim; the function is
-structured for that.
+| Exit | Outcome | Meaning |
+|---|---|---|
+| `0` | **PERFORMED** | The operation was carried out, or (for reads) the answer on stdout is the board's answer. An empty result is a PERFORMED read, not a failure. |
+| `1` | **DECLINED** | The operation was deliberately not carried out for a declared, expected reason — the target does not exist, a claim is already held, or the run is in announced no-write mode. The caller may proceed. |
+| `2` | **UNSUPPORTED** | *Reserved.* This platform cannot express this operation. Not an error, not a success: the caller decides whether to proceed without it. Never returned for any other reason. |
+| `3` | **FAILED** | A genuine failure — rejected identity, server error, malformed input, a write the platform refused. The caller must not treat the board as updated. |
+| `64` | **USAGE** | The port itself was invoked wrongly (`EX_USAGE`): no command, unknown command, wrong shell. |
 
-Raw `query` (WIQL) is **not supported** on GitHub — it warns and returns an empty
-set; use the structured operations (`query_ready` / `get_item` / `get_relations`).
+Three obligations follow from the table and are asserted by the conformance
+suite:
+
+1. **An adapter must never report PERFORMED without performing the operation.**
+   Returning `0` with an empty result *and* a message saying the platform cannot
+   do this is the specific violation this clause exists to forbid: that is
+   UNSUPPORTED, and it must exit `2`.
+2. **UNSUPPORTED is distinguishable from FAILED.** A caller must be able to tell
+   "this board cannot do that" from "that went wrong" without parsing prose.
+3. **DECLINED is not FAILED.** A missing work item is skipped and logged; a
+   release does not fail because one item was deleted.
+
+### Not-implemented is UNSUPPORTED
+
+An adapter that omits an operation's `_adapter_<operation>` function entirely
+gets the dispatcher's standard diagnostic and exit `2`:
+
+```
+Error: Adapter <platform> does not implement _adapter_<operation>
+```
+
+This is the intended way to decline an operation a platform cannot express. It
+is a first-class outcome, not a bug — but it is also the *only* way: an adapter
+may not stub the function out and return `0`.
+
+### Failure-vocabulary declaration
+
+`azuredevops.sh` and `github.sh` predate this contract and return `2` for
+genuine failures as well as for not-implemented, so on those two adapters
+FAILED and UNSUPPORTED are not yet distinguishable. That is a declared,
+bounded deviation, not a silent one: every adapter declares
+`@failure-vocabulary` as either
+
+- `strict` — FAILED is `3`, UNSUPPORTED is `2`, as the table above requires; or
+- `legacy-exit2` — transitional; FAILED collapses onto `2`.
+
+`validate-config.sh` permits `legacy-exit2` only for the two adapters that
+predate contract 1.0.0 and fails any new adapter that declares it. The
+conformance suite runs the full outcome assertions against `strict` adapters and
+reports an explicit, named skip for the collapsed assertion on `legacy-exit2`
+ones — a visible gap rather than a quiet pass. See
+[Known deviations](#known-deviations).
+
+---
+
+## Authority (REQ-524)
+
+How an adapter obtains authority is part of this contract, not an implementation
+detail of any one adapter. Adapters act on a trust boundary: they write the
+system of record for requirements, delivery and release evidence.
+
+### Normative clauses
+
+1. **Configuration carries coordinates, never credentials.** `board.env`, every
+   committed example and every template names the platform, organisation,
+   project and item identifiers. It never contains, and never needs to contain,
+   a token, key or password. It states where authority comes from instead.
+2. **Authority is resolved at runtime from the invoking actor's ambient
+   identity.** A person authenticates through a platform-native sign-in session;
+   automation authenticates through a per-repository federated workload identity
+   where the platform supports federation. The reference implementation is
+   `azuredevops.sh`'s `_resolve_auth`.
+3. **Ambient identity outranks a stored credential.** Where both exist, the
+   ambient identity is used.
+4. **A fallback credential is announced.** Only where federation does not exist
+   may an adapter fall back to a scoped, expiring credential supplied by the
+   environment, and the run must report both that it is on a fallback credential
+   and that the credential carries a rotation obligation.
+5. **No identity fails safe, and says so.** With no identity at all the run
+   completes without error, performs no writes, reports every intended write as
+   an intention, and names the no-write mode and the absence of identity as its
+   reason. The board is unchanged.
+6. **Resolution never becomes a prompt.** No credential prompt is presented, the
+   run never waits for input, and no shared or borrowed identity is used.
+7. **A rejected identity is a reported failure, never a silent skip.** An
+   expired, revoked or insufficiently-authorised identity produces a FAILED
+   outcome that names the rejection, states which identity was used, and says
+   how to restore it. It must not degrade into the no-write mode of clause 5 —
+   that conflation is precisely the 2026-09 incident this clause exists for.
+8. **Every adapter declares its authority class and its least authority.** See
+   below. An adapter that takes authority from configuration, that prompts, or
+   that declares no capability, is rejected by the conformance suite.
+
+### Adapter declaration
+
+The declaration mechanism is a **required comment header block** in the adapter
+source. It is machine-readable, it cannot change the adapter's runtime
+behaviour, and it is readable by `scripts/boards/contract.sh` without sourcing
+(and therefore without executing) the adapter:
+
+```sh
+# @port-adapter: <platform>
+# @port-contract: <version this adapter was written against>
+# @auth-capability: federated | user-session | token-fallback
+# @auth-least-authority: <the least set of platform permissions its operations require>
+# @auth-fallback-var: <the ONE environment variable its announced fallback reads> | none
+# @failure-vocabulary: strict | legacy-exit2
+```
+
+`@auth-fallback-var` is what makes clause 1 checkable. Configuration carries no
+credentials, so the only place a credential may come from is the environment,
+and an adapter may read exactly one such variable — the one it declares. The
+conformance suite reads every adapter's source and fails any credential-shaped
+variable it consults that is not its declared fallback; `none` means the adapter
+reads no credential at all.
+
+`@port-adapter` is also what *identifies* a file as an adapter: the conformance
+suite and `validate-config.sh` discover adapters by this marker, so a platform
+added later is checked without being enumerated by hand anywhere. A file in
+`scripts/boards/` without the marker (`port.sh`, `load-config.sh`,
+`contract.sh`, …) is not an adapter and is not checked as one.
+
+Query it with:
+
+```sh
+source scripts/boards/contract.sh
+board_adapter_declaration github auth-capability     # -> user-session
+board_adapter_declaration github auth-least-authority
+```
+
+`@auth-capability` takes exactly one of REQ-524's three values. The enum was
+**not** extended for the offline reference adapter: `mock`'s ambient identity is
+the invoking OS user, and its "no identity available" state is "the invoking user
+cannot write the state path", which is a genuine `user-session` — a fourth
+`none`/`offline` value would have described the platform rather than the class of
+authority, which is what the enum is for.
+
+**`@auth-capability` names the PRIMARY path; `@auth-fallback-var` carries the
+rotation obligation. The two are not alternatives.** An adapter that resolves a
+federated identity first and a long-lived credential second is `federated` *and*
+has a credential to rotate, and reading the rotation obligation off the
+capability alone gets that exactly backwards: it exempts the one adapter in this
+repo that actually holds a rotatable secret. So the obligation is keyed on the
+fallback variable, not the capability —
+
+> **an adapter whose `@auth-fallback-var` is anything other than `none` needs a
+> credential-rotation runbook, whatever its declared capability.**
+
+`token-fallback` says something narrower and still useful: that the platform has
+*no* federated or session path at all, so the credential is not a fallback but
+the only way in.
+
+### Per-adapter authority
+
+The table between the anchors is machine-readable:
+`board_authority_row <platform>` returns a platform's row, and the conformance
+suite requires the **Rotation obligation** cell of any adapter with a fallback
+credential to state one. Checking the document as a whole is not enough — the
+word "rotation" appears in several places here, and a rule satisfied by any of
+them would pass while this table said nothing.
+
+<!-- contract:authority:begin -->
+
+| Adapter | Capability | Ambient identity | Fallback | Rotation obligation | Least authority |
+|---|---|---|---|---|---|
+| `azuredevops` | `federated` | AAD access token from the invoking `az` session or the CI workload identity (`az account get-access-token`) | `AZURE_DEVOPS_EXT_PAT`, scoped and expiring | **Yes.** The `azuredevops` fallback PAT is long-lived, expires, and carries a rotation obligation: it must be scoped to Work Items (read & write), given the shortest workable expiry, rotated on that schedule, and removed entirely once federation covers every caller. An expired one is what silently broke write-back in 2026-09. | Work Items read & write on the configured project. No repository, build, release or service-connection scope. |
+| `github` | `user-session` | the `gh` CLI's logged-in session; under GitHub Actions that is the workflow's own per-repository token, so automation needs no stored secret either | none | None — nothing stored to rotate. | Issues read & write and Projects v2 read & write on the configured repository and project. No admin, no org-wide write, no packages. |
+| `mock` | `user-session` | the invoking OS user's write access to the state file | none | None — nothing stored to rotate. | Write access to `$MOCK_BOARD_STATE` (default `.claude/mock-board.json`) and nothing else. It makes no network call. |
+
+<!-- contract:authority:end -->
+
+With no identity, every adapter enters announced no-write mode: it prints a
+`DRY-RUN` line per intended write, exits `0`, and mutates nothing. `BOARD_DRY_RUN=1`
+forces that mode explicitly.
 
 ---
 
 ## Operation set
 
-Every adapter must expose the following shell functions. The dispatcher
-(`port.sh`) delegates to them by name.
+Every adapter must answer every operation below, either by performing its
+declared behaviour or by reporting UNSUPPORTED. The dispatcher exposes each one
+as a shell function of the same name and delegates to `_adapter_<name>`.
+
+The table between the anchors below is the **machine-readable enumeration** that
+the conformance suite and `validate-config.sh` parse. Every row must have a
+matching `### <operation>` section, and the set must equal the dispatcher's
+`_PORT_PUBLIC_FNS`.
+
+<!-- contract:operations:begin -->
+
+| Operation | Arguments | Output on stdout | PERFORMED means |
+|---|---|---|---|
+| `create_item` | `<type> <title> [--field k=v ...] [--parent <id>] [--description-html <s>]` | the new work-item id | an item of that type exists on the board with that title |
+| `update_item` | `<id> [--state <s>] [--field k=v ...]` | *(none)* | the item's state and/or fields hold the supplied values |
+| `link_items` | `<from_id> <to_id> <link_type>` | *(none)* | the relationship exists on the board |
+| `query_ready` | `[filter ...]` | newline-separated work-item ids | the list is the board's current ready set (empty is a valid answer) |
+| `claim_item` | `<id> [owner]` | *(none)* | the item is now held by `owner` and by no one else |
+| `query_stale_claims` | `[minutes]` | newline-separated work-item ids | the list is the board's current stale set (empty is a valid answer) |
+| `query` | `<wiql>` | JSON result set | the query ran on the board and the result is its answer |
+| `get_item` | `<id>` | JSON object for the item | the object is the board's current record |
+| `get_relations` | `<id>` | JSON array of relations | the array is the board's current relation set |
+| `list_items` | `<wit> [state]` | JSON array of `{id,title,state}` | the array is the board's current item set for that type |
+| `delete_item` | `<id> [--destroy]` | *(none)* | the item is retired (reversibly) or destroyed (irreversibly) |
+| `add_comment` | `<id> <text>` | *(none)* | the comment is on the item's discussion |
+
+<!-- contract:operations:end -->
+
+Twelve operations: the eleven named when this contract was commissioned, plus
+`add_comment`, which landed with the adapter-defect fixes (AB#517) before this
+document was written. The set is not "eleven plus one special case" — it is
+twelve, and the conformance suite makes no distinction between them.
 
 ### create_item
 
 Create a new work item.
 
 ```sh
-create_item <type> <title> [field=value ...]
-# type   — work item type (Story, Requirement, etc.)
-# title  — System.Title
-# fields — optional key=value pairs for additional fields
-
-# Returns: work item ID on stdout
-# Exit: 0 success, 1 skip (e.g., dry-run), 2 error
+create_item <type> <title> [--field k=v ...] [--parent <id>] [--description-html <s>]
+# type     — work item type (Story, Requirement, ...), as named by the platform's
+#            process profile (scripts/boards/*-process.json)
+# title    — the item's title
+# --field  — repeatable key=value pairs for additional fields
+# --parent — create the item as a child of this item
+#
+# stdout: the new work-item id
+# 0 PERFORMED · 2 UNSUPPORTED · 3 FAILED
 ```
+
+An adapter may accept further platform-specific options (GitHub's `--label`,
+for example). Portable callers must not depend on them, and an unrecognised
+option is FAILED, not silently ignored.
+
+A type the board does not host is FAILED, not DECLINED: the board is not
+provisioned for the workflow, and `scripts/boards/check-board-readiness.sh`
+exists to say so before a drain finds out mid-flight.
 
 ### update_item
 
@@ -86,11 +321,10 @@ Update fields or state on an existing work item.
 
 ```sh
 update_item <id> [--state <s>] [--field k=v ...]
-# id      — work item ID
-# --state — new System.State value (e.g., InDevelopment)
-# --field — repeatable key=value pairs for additional fields
-
-# Exit: 0 success, 1 skip (404 not found), 2 error
+# --state — new state value (e.g. InDevelopment)
+# --field — repeatable key=value pairs
+#
+# 0 PERFORMED · 1 DECLINED (item not found) · 2 UNSUPPORTED · 3 FAILED
 ```
 
 ### link_items
@@ -99,16 +333,16 @@ Create a relationship between two work items.
 
 ```sh
 link_items <from_id> <to_id> <link_type>
-# from_id   — source work item ID
-# to_id     — target work item ID
-# link_type — relationship type:
-#             - Parent      (from is parent of to)
-#             - Child       (from is child of to)
-#             - Related     (bidirectional)
-#             - Satisfies   (from satisfies to)
-
-# Exit: 0 success, 1 skip (404), 2 error
+# link_type — Parent    (from is parent of to)
+#             Child     (from is child of to)
+#             Related   (bidirectional)
+#             Satisfies (from satisfies to)
+#
+# 0 PERFORMED · 1 DECLINED (either end not found) · 2 UNSUPPORTED · 3 FAILED
 ```
+
+An unknown `link_type` is FAILED — the caller asked for a relationship the
+contract does not define.
 
 ### query_ready
 
@@ -116,166 +350,313 @@ Query for Stories ready to be claimed by an agent.
 
 ```sh
 query_ready [filter ...]
-# filter — optional key=value filters (e.g., Component=dotfiles-claude)
-
-# Returns: newline-separated list of work item IDs on stdout
-#          Each ID represents a Story that is:
-#            - State = New
-#            - Tagged agent-ready
-#            - Linked to an Approved Requirement
-# Exit: 0 success (empty list is valid), 1 skip, 2 error
+# filter — optional key=value filters (e.g. Component=dotfiles-claude)
+#
+# stdout: newline-separated work-item ids, each a Story that is
+#           - in the ready state, and
+#           - carrying the readiness marker, and
+#           - linked to an approved Requirement
+# 0 PERFORMED (empty list is valid) · 2 UNSUPPORTED · 3 FAILED
 ```
 
 ### claim_item
 
-Atomically claim a work item for processing. Prevents concurrent agents from
-picking the same item (REQ-337 concurrency hook).
+Claim a work item for processing, so two runners cannot pick the same one.
 
 ```sh
-claim_item <id> <owner>
-# id    — work item ID
-# owner — claiming agent identifier
-
-# Exit: 0 success (claimed), 1 already-claimed, 2 error
+claim_item <id> [owner]
+# owner — claiming actor identifier; defaults to the adapter's runner identity
+#
+# 0 PERFORMED (claimed) · 1 DECLINED (already claimed, or not in the ready state)
+# 2 UNSUPPORTED · 3 FAILED
 ```
 
-The adapter must implement atomic claim semantics. For Azure DevOps, this means
-a conditional PATCH that fails if the item is no longer in `New` state or is
-already assigned.
+The adapter must make the claim as atomic as its platform allows, and must
+document where that falls short. **Atomicity is a property of the whole
+compare-and-set — read, claimability test, write — not of the write at the end
+of it.** An adapter that serialises only its write still lets two runners read
+"unclaimed", both decide they have won, and both report PERFORMED.
 
-**AzDO owner semantics:** `owner` is written to `System.AssignedTo`, which
-Azure DevOps identity-validates server-side — it must be a resolvable platform
-identity (a project member's email/UPN or display name), **not** an arbitrary
-runner id like `"orchestrator-1"` or a hostname. A non-identity owner is
-rejected with HTTP 400; the adapter surfaces this as an explicit diagnostic
-(exit 2) explaining the identity requirement rather than a generic error.
-Attribution for non-identity runner ids is recorded separately via
-`System.History` ("Claimed by `$RUNNER_ID`"), which has no such restriction.
+- **Azure DevOps** — a conditional PATCH that fails if the item has left the
+  ready state or is already assigned.
+- **GitHub** — best-effort (REQ-337): GitHub has no conditional write, so the
+  adapter verifies the state, then flips and assigns. Correct for a single
+  runner, small race window for a few; fleet-scale atomicity needs an external
+  transactional lock, and the function is structured for one to be swapped in.
+- **mock** — atomic: a board lock (a `mkdir` on the state path, with
+  pid-and-age stale takeover) is held across the read, the test and the write,
+  and the write itself is a rename so a reader never sees a half-written board.
+  Both halves are load bearing, and the reference adapter is where that is
+  demonstrated — the conformance suite races two claims on one item and
+  requires exactly one PERFORMED.
+
+**Owner identity (Azure DevOps).** `owner` is written to `System.AssignedTo`,
+which Azure DevOps identity-validates server-side, so it must be a resolvable
+platform identity (a project member's email/UPN or display name) — **not** an
+arbitrary runner id such as `orchestrator-1` or a hostname. A non-identity owner
+is rejected by the platform and surfaced as an explicit diagnostic naming the
+identity requirement. Attribution for non-identity runner ids is recorded
+separately in the item's history, which carries no such restriction.
 
 ### query_stale_claims
 
-Query for Stories with stale claims (stuck in `InDevelopment` beyond a threshold).
-Used to detect abandoned work that can be reclaimed.
+Find Stories whose claim has gone stale — stuck in the in-progress state beyond a
+threshold — so abandoned work can be reclaimed.
 
 ```sh
 query_stale_claims [minutes]
-# minutes — threshold in minutes (default: 60)
-#           Stories unchanged in InDevelopment longer than this are stale
-
-# Returns: newline-separated list of work item IDs on stdout
-# Exit: 0 success (empty list is valid), 1 skip, 2 error
+# minutes — staleness threshold, default 60
+#
+# stdout: newline-separated work-item ids
+# 0 PERFORMED (empty list is valid) · 2 UNSUPPORTED · 3 FAILED
 ```
 
-Reclamation: call `update_item <id> --state New` to return a stale Story to the
-ready pool so another runner can claim it.
+Reclamation is `update_item <id> --state <ready state>`, which returns the Story
+to the ready pool.
+
+### query
+
+Execute a free-form query in the platform's own query language (WIQL on Azure
+DevOps). Read-only.
+
+```sh
+query <wiql>
+#
+# stdout: the platform's JSON result set
+# 0 PERFORMED · 2 UNSUPPORTED · 3 FAILED
+```
+
+This is the one operation that is deliberately *not* platform-neutral, and the
+one most platforms cannot express. **A platform with no free-form query language
+must return UNSUPPORTED.** Returning an empty result set with exit `0` is the
+violation named in obligation 1 above: the caller cannot distinguish "nothing
+matched" from "this board cannot be queried that way", and silently treats the
+board as empty. Portable callers use `query_ready`, `list_items`, `get_item` and
+`get_relations` instead.
+
+### get_item
+
+Fetch a single work item with its fields. Read-only.
+
+```sh
+get_item <id>
+#
+# stdout: a JSON object — the board's record for the item
+# 0 PERFORMED · 1 DECLINED (not found) · 2 UNSUPPORTED · 3 FAILED
+```
+
+### get_relations
+
+Fetch an item's relations. Read-only.
+
+```sh
+get_relations <id>
+#
+# stdout: a JSON array of relations
+# 0 PERFORMED · 1 DECLINED (not found) · 2 UNSUPPORTED · 3 FAILED
+```
 
 ### list_items
 
-Enumerate existing items of a work-item type (optionally filtered by state) in the
-configured project. This is the platform-neutral way to read the board for
-plan-matching — use it instead of a raw `query` (WIQL), which is AzDO-specific and
-unsupported on GitHub.
+Enumerate existing items of a type, optionally filtered by state. Read-only.
+This is the platform-neutral way to read the board for plan-matching; use it
+rather than `query`.
 
 ```sh
 list_items <wit> [state]
-# wit   — work item type (Story, Requirement, Epic, ...)
-# state — optional state filter (e.g. New, Approved)
-
-# Returns: JSON array of {id, title, state} on stdout
-# Exit: 0 success (empty array is valid), 1 skip, 2 error
+#
+# stdout: a JSON array of {id, title, state}
+# 0 PERFORMED (empty array is valid) · 2 UNSUPPORTED · 3 FAILED
 ```
 
 ### delete_item
 
-Retire an item the plan dropped. **Guarded** — callers confirm before invoking (see
-the refinement agent). Default is a reversible retire; `--destroy` is permanent.
+Retire an item the plan dropped. **Guarded**: destructive operations are not
+reachable by accident. The default is a reversible retire; `--destroy` is
+permanent and callers must confirm before invoking it.
 
 ```sh
 delete_item <id> [--destroy]
 # default    — reversible retire:
 #              AzDO   → soft-delete to the recycle bin (~30-day restore)
 #              GitHub → close the issue + archive its Project v2 item
-# --destroy  — permanent, irreversible:
-#              AzDO   → destroy=true (no recycle bin)
-#              GitHub → deleteIssue
-
-# Exit: 0 success, 1 skip (404), 2 error
+#              mock   → mark retired; the record stays in the state file
+# --destroy  — permanent, irreversible
+#
+# 0 PERFORMED · 1 DECLINED (not found) · 2 UNSUPPORTED · 3 FAILED
 ```
 
-Retire semantics differ per platform by necessity (GitHub has no recycle bin), but
-both defaults are reversible and both `--destroy` paths are permanent.
+Retire semantics differ per platform by necessity (GitHub has no recycle bin),
+but every default is reversible and every `--destroy` is permanent.
 
 ### add_comment
 
-Add a discussion comment to a work item — for recording a decision (e.g. a
+Add a discussion comment to a work item — for recording a decision (for example a
 supersession) without reaching for platform-specific API access.
 
 ```sh
 add_comment <id> <text>
-# id   — work item ID
-# text — comment body
-
-# Exit: 0 success, 1 skip (404), 2 error — INCLUDING "not implemented" on an
-#       adapter that cannot express comments on its platform. The port never
-#       fakes success for an operation it can't perform; callers must treat
-#       exit 2 from add_comment as "not supported here", not a transient error.
+#
+# 0 PERFORMED · 1 DECLINED (not found) · 2 UNSUPPORTED · 3 FAILED
 ```
 
-- **AzDO** — implemented via the work-item comments REST API
-  (`api-version=7.1-preview.3`); the text is passed through `jq --arg` so
-  quotes/newlines round-trip.
-- **GitHub** — implemented via `gh issue comment`.
+- **Azure DevOps** — the work-item comments REST API
+  (`api-version=7.1-preview.3`); text passes through `jq --arg`, so quotes and
+  newlines round-trip.
+- **GitHub** — `gh issue comment`.
+- **mock** — appended to the item's `comments` array.
 
-An adapter that omits `_adapter_add_comment` entirely gets the standard
-"Adapter does not implement _adapter_add_comment" dispatch error (exit 2) from
-`port.sh` — this is the "not supported on this platform" outcome referenced
-above, not a bug.
+---
+
+## Configuration contract
+
+Each platform requires the configuration below in `board.env` (resolved by
+`scripts/boards/load-config.sh` from `$BOARD_CONFIG`, the repo root, or the
+current directory; missing config fails closed). **Every key below is a
+coordinate. None of them is a credential**, and `validate-config.sh` fails any
+committed config, example or template that carries credential-shaped material.
+
+The table between the anchors is machine-readable: the conformance suite builds
+its fixture configuration from it, and `validate-config.sh` checks it against
+`load-config.sh`'s own required-variable list.
+
+<!-- contract:config:begin -->
+
+| Platform | Required keys | Optional keys |
+|---|---|---|
+| `azuredevops` | `AZDO_ORG`, `AZDO_PROJECT`, `AZDO_COMPONENT`, `AZDO_COMPONENT_ID` | `AZDO_DISABLE_AAD` |
+| `github` | `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_PROJECT_ID` | `GITHUB_PROJECT_NUMBER`, `GH_FIELD_STATE_ID`, `GH_FIELD_PRIORITY_ID`, `GH_FIELD_SATISFIES_ID`, `GH_FIELD_VERIFICATION_ID` |
+| `mock` | *(none)* | `MOCK_BOARD_STATE` |
+
+<!-- contract:config:end -->
+
+`BOARD_PLATFORM` is required for every platform and so is not repeated per row.
+
+Environment knobs that apply to every adapter:
+
+| Variable | Effect |
+|---|---|
+| `BOARD_PLATFORM` | selects the adapter (default `azuredevops`) |
+| `BOARD_CONFIG` | explicit path to `board.env` |
+| `BOARD_DRY_RUN=1` | forces announced no-write mode |
+| `BOARD_PROFILE` | explicit path to a process profile JSON |
+| `RUNNER_ID` | attribution for claims where the platform allows a non-identity string |
+
+## Board structure
+
+An adapter that speaks a platform's API is only half of portability; the other
+half is the board providing the item types, states, fields and readiness marker
+the workflow needs. That requirement is declared platform-neutrally in
+`scripts/boards/board-structure.schema.json`, each platform maps onto it in its
+process profile, and `scripts/boards/check-board-readiness.sh` reports what a
+board is missing. See `docs/board-setup/` for per-platform provisioning.
 
 ---
 
 ## Error handling and resilience
 
-Adapters implement the `classify_http_status` pattern proven in the Azure DevOps
-adapter:
+Adapters that speak HTTP classify status codes as follows (the
+`classify_http_status` pattern in the Azure DevOps adapter):
 
-| Status | Outcome | Exit code |
-|--------|---------|-----------|
-| 200, 201, 204 | Success | 0 |
-| 404 | Skip (not found) | 1 |
-| 401, 403 | Auth failure | 2 |
-| 5xx | Server error | 2 |
-| Other | Unexpected | 2 |
+| Status | Outcome |
+|---|---|
+| 200, 201, 204 | PERFORMED |
+| 404 | DECLINED (not found) |
+| 401, 403 | FAILED — rejected identity; names the identity and the remedy (REQ-524 clause 7) |
+| 5xx | FAILED |
+| other | FAILED |
 
-**404 = skip, not fail.** Missing work items are logged and skipped; the release
-does not fail because a single item was deleted.
+**404 is DECLINED, not FAILED.** Missing work items are logged and skipped; a
+release does not fail because a single item was deleted.
 
-### Dry-run mode
-
-When credentials are absent (e.g., `AZURE_DEVOPS_EXT_PAT` unset for the AzDO
-adapter), operations log intended actions and return success. This keeps CI
-green without requiring secrets.
+**401/403 is FAILED, never no-write.** A rejected identity must not be mapped
+onto the no-write mode a *missing* identity produces. The two look similar from
+inside an adapter and are opposites from outside it: one is a legitimate
+credential-free run, the other is a silent loss of write-back.
 
 ---
+
+## Known deviations
+
+Observed non-conformance in the adapters this contract was written around.
+These are documented, not waived: the conformance suite reports them, each
+carries a tracked work item, and none of them is permitted in a new adapter.
+
+The table between the anchors is machine-readable, and it is read at runtime,
+not just by people: `board_deviation_registered <platform> <operation>` answers
+from it, so a caller can refuse to run rather than trust an operation this
+document says is broken.
+
+<!-- contract:deviations:begin -->
+
+| Adapter | Operation | Contract requires | Observed | Disposition |
+|---|---|---|---|---|
+| `github` | `query` | UNSUPPORTED (`2`) — GitHub has no WIQL | exits `0` with `{"workItems": []}` and a warning | **AB#526.** Real defect: a caller cannot distinguish "no matches" from "cannot query". **Blast radius:** `scripts/detect-candidates.sh` issues five `query` calls, each with `|| return 0`, so on a github-configured board it would report a clean, empty board that was never actually queried — a false all-clear, not an error. It now refuses to run against any platform whose `query` is registered here. Fails the live-lane conformance run. Fixing the adapter is a behaviour change and out of AB#514's formalize-only scope. |
+| `azuredevops`, `github` | all | FAILED is `3` | FAILED collapses onto `2`, so FAILED and UNSUPPORTED are indistinguishable | Declared `@failure-vocabulary: legacy-exit2`. Permitted only for these two by `validate-config.sh`; a new adapter declaring it fails the gate. |
+| `azuredevops` | *(auth)* | a fallback credential run announces the fallback and its rotation obligation (REQ-524 clause 4) | `_resolve_auth` selects the PAT silently | **AB#527.** Declared `@auth-capability: federated`; the announcement is a behaviour change, out of formalize-only scope. |
+| `azuredevops` | `create_item` | an operation either performs or reports an outcome | aborts with `fields[@]: unbound variable` on bash 3.2 under `set -u` when no `--field` is given | **AB#528.** A robustness defect rather than a contract deviation, found while building the conformance suite. Not reachable on bash 4.4+; it is the same empty-array hazard `validate-config.sh` already gates for hooks. |
+
+<!-- contract:deviations:end -->
+
+A row whose **Operation** cell names a specific operation marks that operation
+as not trustworthy on that platform, and `board_deviation_registered` reports
+it. A row whose Operation cell is `all` or `*(auth)*` is a cross-cutting
+caveat — `all` here means "this applies across the adapter", not "every
+operation is broken" — and is deliberately **not** matched by the lookup, so
+registering the exit-code collapse does not stop every caller on both adapters.
+
+---
+
+## Adding a platform
+
+1. Create `scripts/boards/<platform>.sh` with the declaration header block from
+   [Adapter declaration](#adapter-declaration). The `@port-adapter` marker is
+   what enrolls it in every check below — nothing else enumerates adapters.
+2. Implement `_adapter_<operation>` for every operation in the table above, or
+   omit the function to report UNSUPPORTED. Never stub one out to return `0`.
+3. Follow the outcome vocabulary. Declare `@failure-vocabulary: strict`;
+   `legacy-exit2` is closed to new adapters.
+4. Resolve authority per the [Authority](#authority-req-524) clauses, and
+   degrade to announced no-write when there is no identity.
+5. Add the platform's required configuration to the configuration-contract table
+   above and to `load-config.sh`; they are checked against each other.
+6. Add a process profile (`scripts/boards/<platform>-process.json`) that
+   validates against `board-structure.schema.json`, and a setup definition at
+   `docs/board-setup/<platform>.md`. `validate-config.sh` requires both for
+   every supported platform.
+7. Run the conformance suite against it:
+
+   ```sh
+   BOARD_CONFORMANCE_ADAPTER=<platform> bats tests/harness/port-conformance.bats
+   ```
+
+## Running the conformance suite
+
+The reference run gates every pull request — CI's `bats tests/harness/` picks it
+up, and it needs no credentials and no network:
+
+```sh
+bats tests/harness/port-conformance.bats                       # mock, the default
+BOARD_CONFORMANCE_ADAPTER=mock bats tests/harness/port-conformance.bats
+```
+
+The live lane runs the same suite against a real board and is **skipped by
+default**. It mutates the board it points at, so point it at a scratch project:
+
+```sh
+PORT_CONFORMANCE_LIVE=1 BOARD_CONFORMANCE_ADAPTER=azuredevops \
+  BOARD_CONFIG=/path/to/scratch-board.env bats tests/harness/port-conformance.bats
+
+PORT_CONFORMANCE_LIVE=1 BOARD_CONFORMANCE_ADAPTER=github \
+  BOARD_CONFIG=/path/to/scratch-board.env bats tests/harness/port-conformance.bats
+```
+
+The declaration and authority assertions run against **every** adapter on every
+invocation, including the live ones — they are offline checks, so they need no
+guard.
 
 ## Record verification
 
-The existing `record_verification` function (used by `scripts/record-verification.sh`)
-is a specialized update operation. It remains in the Azure DevOps adapter for
-now; the port interface may absorb it once the full adapter is complete
-(Story 330).
-
----
-
-## Adapter implementation checklist
-
-To add a new platform adapter:
-
-1. Create `scripts/boards/<platform>.sh`
-2. Implement the full function set: `create_item`, `update_item`, `link_items`,
-   `query_ready`, `claim_item`, `query_stale_claims`, `query`, `get_item`,
-   `get_relations`, `list_items`, `delete_item`, `add_comment` (or omit the
-   last to get the standard "not implemented" exit-2 if the platform truly
-   cannot express it)
-3. Follow the exit-code contract (0/1/2)
-4. Support dry-run when credentials are absent
-5. Add tests in `tests/requirements/`
+`record_verification` (used by `scripts/record-verification.sh`) is a
+specialized update operation. It remains in the Azure DevOps adapter and is not
+part of the port's operation set at contract 1.0.0.

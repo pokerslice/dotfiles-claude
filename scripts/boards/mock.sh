@@ -1,0 +1,739 @@
+#!/usr/bin/env bash
+# mock.sh — reference board adapter. File-backed, offline, credential-free.
+#
+# @port-adapter: mock
+# @port-contract: 1.0.0
+# @auth-capability: user-session
+# @auth-least-authority: write access to $MOCK_BOARD_STATE (default .claude/mock-board.json) and nothing else; makes no network call
+# @auth-fallback-var: none
+# @failure-vocabulary: strict
+#
+# This is the contract's reference target (docs/board-port.md). It exists so
+# that conformance is runnable with no credentials, no network and no live
+# board, and — because its whole state is one inspectable JSON file — so that
+# "the operation was PERFORMED" can be verified by observation instead of taken
+# on trust. It is the only adapter where the suite can prove the difference
+# between doing the work and reporting that the work was done.
+#
+# State: $MOCK_BOARD_STATE, default .claude/mock-board.json at the project
+# toplevel (git-ignored via .claude/*). It carries both the items and a `board`
+# block describing what the board is provisioned with, so a deficient board is
+# a fixture rather than a thought experiment (see check-board-readiness.sh).
+#
+# Authority (REQ-524): the ambient identity is the invoking OS user, and the
+# authority is that user's write access to the state path. No credential is read
+# from configuration or environment, nothing is prompted for, and when the state
+# path cannot be written the adapter announces no-write mode and mutates
+# nothing. BOARD_DRY_RUN=1 forces that mode.
+#
+# Outcome vocabulary: strict — 0 PERFORMED, 1 DECLINED, 2 UNSUPPORTED, 3 FAILED.
+set -euo pipefail
+
+_MOCK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+if ! source "${_MOCK_DIR}/load-process.sh"; then
+  echo "ERROR: Failed to load board process profile" >&2
+  exit 1
+fi
+
+RUNNER_ID="${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}"
+
+# Resolve the state path once: $MOCK_BOARD_STATE, else .claude/mock-board.json
+# at the git toplevel, else in the working directory.
+_mock_default_state() {
+  local root
+  if root="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$root" ]; then
+    printf '%s\n' "${root}/.claude/mock-board.json"
+  else
+    printf '%s\n' "./.claude/mock-board.json"
+  fi
+}
+MOCK_BOARD_STATE="${MOCK_BOARD_STATE:-$(_mock_default_state)}"
+
+# LIVE or DRY-RUN, resolved once per run.
+_MOCK_MODE=""
+_MOCK_NOAUTH_REASON=""
+_MOCK_ANNOUNCED=""
+
+# An empty board, provisioned with the process profile's own vocabulary — a
+# fresh mock board satisfies the board-structure declaration by construction.
+_mock_empty_state() {
+  jq -n \
+    --arg story "$WIT_STORY" --arg req "$WIT_REQUIREMENT" --arg rd "$WIT_RD" \
+    --arg epic "$WIT_EPIC" --arg feature "$WIT_FEATURE" \
+    --arg ready "$STATE_STORY_READY" --arg prog "$STATE_STORY_IN_PROGRESS" \
+    --arg dep "$STATE_STORY_DEPLOYED" --arg rel "$STATE_STORY_RELEASED" \
+    --arg draft "$STATE_REQ_DRAFT" --arg review "$STATE_REQ_REVIEW" --arg appr "$STATE_REQ_APPROVED" \
+    --arg tag "$READY_TAG" \
+    --arg fresult "$FIELD_RESULT" --arg fmethod "$FIELD_METHOD" --arg fdate "$FIELD_DATE" \
+    --arg fversion "$FIELD_VERSION" --arg fcomponent "$FIELD_TARGET_COMPONENT_ID" \
+    '{
+       nextId: 1,
+       items: {},
+       relations: [],
+       board: {
+         itemTypes: [$story, $req, $rd, $epic, $feature],
+         states: [$ready, $prog, $dep, $rel, $draft, $review, $appr],
+         fields: [$fresult, $fmethod, $fdate, $fversion, $fcomponent],
+         readyTag: $tag
+       }
+     }'
+}
+
+# _mock_state_writable — can the invoking user write the state path? This IS the
+# adapter's identity check: no token, no session, just the ambient OS user's
+# authority over the one resource this board lives in.
+_mock_state_writable() {
+  if [ -e "$MOCK_BOARD_STATE" ]; then
+    [ -w "$MOCK_BOARD_STATE" ]
+  else
+    local dir; dir="$(dirname "$MOCK_BOARD_STATE")"
+    [ -d "$dir" ] && [ -w "$dir" ] || { [ ! -d "$dir" ] && [ -w "$(dirname "$dir")" ]; }
+  fi
+}
+
+# _mock_resolve_auth — LIVE or announced no-write. Never prompts, never blocks.
+_mock_resolve_auth() {
+  [ -n "$_MOCK_MODE" ] && return 0
+  if [ "${BOARD_DRY_RUN:-}" = "1" ]; then
+    _MOCK_MODE="DRY-RUN"
+    _MOCK_NOAUTH_REASON="BOARD_DRY_RUN=1 forces no-write mode"
+  elif _mock_state_writable; then
+    _MOCK_MODE="LIVE"
+  else
+    _MOCK_MODE="DRY-RUN"
+    _MOCK_NOAUTH_REASON="no identity: user '$(id -un 2>/dev/null || echo unknown)' cannot write $MOCK_BOARD_STATE"
+  fi
+  return 0
+}
+
+# _mock_announce_dry_run — say the no-write mode and its reason, once. REQ-524
+# clause 5: the run must NAME the mode and give the absence of identity as the
+# reason, not merely decline to write.
+_mock_announce_dry_run() {
+  [ -n "$_MOCK_ANNOUNCED" ] && return 0
+  _MOCK_ANNOUNCED=1
+  echo "  [DRY-RUN] mock board is in no-write mode — $_MOCK_NOAUTH_REASON"
+  echo "  [DRY-RUN] every write below is an intention; the board is unchanged"
+}
+
+# _mock_is_dry_run — true in no-write mode, announcing it on the way past.
+_mock_is_dry_run() {
+  _mock_resolve_auth
+  [ "$_MOCK_MODE" = "DRY-RUN" ] || return 1
+  _mock_announce_dry_run
+  return 0
+}
+
+# _mock_read — the state as JSON on stdout, materialising an empty board on
+# first use. Reads never require write authority.
+_mock_read() {
+  if [ -f "$MOCK_BOARD_STATE" ]; then
+    if ! jq -e . "$MOCK_BOARD_STATE" >/dev/null 2>&1; then
+      echo "  ERROR: mock board state is not valid JSON: $MOCK_BOARD_STATE" >&2
+      return 3
+    fi
+    cat "$MOCK_BOARD_STATE"
+    return 0
+  fi
+  _mock_empty_state
+}
+
+# -----------------------------------------------------------------------------
+# Board lock
+#
+# Every mutating operation is a read-decide-write cycle over the WHOLE state
+# file, so the lock must be held across all three steps, not just the write.
+# Taking it inside the write was the original mistake and it was not academic:
+# two concurrent claim_item calls both read "unclaimed", both decided they had
+# won, and both reported PERFORMED — and two concurrent writes to DIFFERENT
+# items silently lost one of them, because the second process rewrote the whole
+# board from a snapshot taken before the first one's write.
+#
+# That matters more here than in any other adapter. The reference adapter is
+# the oracle the port's claim semantics are demonstrated against; a mock that
+# fakes atomicity teaches every future adapter the wrong lesson.
+#
+# mkdir is the primitive (portable; no flock on macOS). The holder records its
+# pid and acquisition time inside the lock directory so a lock left behind by a
+# killed process can be taken over instead of wedging the board forever.
+# -----------------------------------------------------------------------------
+
+# How long a lock may be held before another process may take it over. A mock
+# board operation is a handful of jq calls; anything near this is a dead holder.
+MOCK_LOCK_STALE_SECONDS="${MOCK_LOCK_STALE_SECONDS:-30}"
+_MOCK_LOCK_HELD=""
+
+# _mock_mtime <path> — modification time in epoch seconds. BSD stat (macOS) and
+# GNU stat (CI) spell this differently and neither accepts the other's flag, so
+# try both rather than assume a platform.
+_mock_mtime() {
+  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo ""
+}
+
+# _mock_break_stale_lock <lock-dir> — take over a lock whose holder is gone or
+# has held it implausibly long. Returns 0 when it broke one (caller retries).
+# The lock is MOVED aside before removal, so only one of several waiters can
+# win the takeover — two processes rm -rf'ing the same lock would both then
+# "acquire" it.
+#
+# Staleness is decided from three signals, in order of precision:
+#   1. the recorded pid is gone;
+#   2. the recorded acquisition time is too old;
+#   3. failing both, the lock DIRECTORY's own mtime is too old.
+#
+# (3) is not a nicety. The metadata is written a moment AFTER mkdir succeeds,
+# so a holder killed in that window leaves a lock with no pid and no acquired
+# file — and a rule that treats "no metadata" as "being taken right now" would
+# call that lock fresh forever. Every later call would spin its full timeout and
+# exit 3, permanently, with no way back except deleting the directory by hand.
+# The directory's mtime exists from the instant mkdir returns, so there is no
+# window it cannot see.
+_mock_break_stale_lock() {
+  local lock="$1" pid acquired now age dir_mtime
+  pid="$(cat "$lock/pid" 2>/dev/null || true)"
+  acquired="$(cat "$lock/acquired" 2>/dev/null || true)"
+  now="$(date +%s)"
+
+  local stale=""
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    stale="holder pid $pid is gone"
+  elif [ -n "$acquired" ]; then
+    age=$((now - acquired))
+    if [ "$age" -gt "$MOCK_LOCK_STALE_SECONDS" ]; then
+      stale="held for ${age}s (limit ${MOCK_LOCK_STALE_SECONDS}s)"
+    fi
+  else
+    # No metadata: either a lock being taken this instant, or one whose holder
+    # died before it could write any. The directory's own age tells them apart.
+    dir_mtime="$(_mock_mtime "$lock")"
+    if [ -n "$dir_mtime" ]; then
+      age=$((now - dir_mtime))
+      if [ "$age" -gt "$MOCK_LOCK_STALE_SECONDS" ]; then
+        stale="no holder metadata and the lock is ${age}s old (limit ${MOCK_LOCK_STALE_SECONDS}s)"
+      fi
+    fi
+  fi
+  [ -n "$stale" ] || return 1
+
+  if mv "$lock" "${lock}.stale.$$" 2>/dev/null; then
+    rm -rf "${lock}.stale.$$"
+    echo "  WARN: took over a stale mock board lock — $stale" >&2
+    return 0
+  fi
+  return 1
+}
+
+# _mock_lock — take the board lock.
+#
+# **NOT re-entrant.** Never call a locked helper from a locked operation: the
+# early return below hands back "held" without nesting, and the first
+# _mock_unlock then releases the lock while the outer operation is still inside
+# its critical section. Every mutating operation takes the lock once, at the top
+# of its own read-decide-write cycle. A violation shows up loudly rather than
+# silently — _mock_write refuses to run without the lock held.
+# Exit: 0 held · 3 could not be taken.
+_mock_lock() {
+  [ -n "$_MOCK_LOCK_HELD" ] && return 0
+  local lock dir waited=0
+  dir="$(dirname "$MOCK_BOARD_STATE")"
+  mkdir -p "$dir" 2>/dev/null || true
+  lock="${MOCK_BOARD_STATE}.lock"
+  while ! mkdir "$lock" 2>/dev/null; do
+    _mock_break_stale_lock "$lock" && continue
+    waited=$((waited + 1))
+    if [ "$waited" -gt 400 ]; then
+      echo "  ERROR: could not take the mock board lock ($lock)" >&2
+      echo "         If no other board operation is running, the lock is wedged:" >&2
+      echo "         remove $lock and retry." >&2
+      return 3
+    fi
+    sleep 0.05
+  done
+  # Metadata makes takeover precise (exact holder, exact age); the directory's
+  # own mtime is the backstop when it cannot be written, so a failure here
+  # degrades the diagnosis rather than wedging the board. Say so instead of
+  # discarding it.
+  if ! printf '%s\n' "$$" >"$lock/pid" 2>/dev/null ||
+     ! date +%s >"$lock/acquired" 2>/dev/null; then
+    echo "  WARN: could not record board-lock holder metadata in $lock" >&2
+    echo "        (stale-lock takeover falls back to the lock's own age)" >&2
+  fi
+  _MOCK_LOCK_HELD="$lock"
+  return 0
+}
+
+# _mock_unlock — release the board lock if this process holds it.
+_mock_unlock() {
+  [ -n "$_MOCK_LOCK_HELD" ] || return 0
+  rm -f "${_MOCK_LOCK_HELD}/pid" "${_MOCK_LOCK_HELD}/acquired" 2>/dev/null || true
+  rmdir "$_MOCK_LOCK_HELD" 2>/dev/null || true
+  _MOCK_LOCK_HELD=""
+  return 0
+}
+
+# _mock_write — replace the state. The caller must already hold the lock: the
+# decision this write records was made from a read that has to be inside the
+# same critical section. Writing is a rename, so a reader never sees a
+# half-written board.
+_mock_write() {
+  local json="$1" tmp
+  if [ -z "$_MOCK_LOCK_HELD" ]; then
+    echo "  ERROR: internal: _mock_write called without the board lock held" >&2
+    return 3
+  fi
+  tmp="${MOCK_BOARD_STATE}.tmp.$$"
+  if printf '%s\n' "$json" >"$tmp" && mv "$tmp" "$MOCK_BOARD_STATE"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "  ERROR: could not write mock board state: $MOCK_BOARD_STATE" >&2
+  return 3
+}
+
+# _mock_item_exists <id>
+_mock_item_exists() {
+  local id="$1" state
+  state="$(_mock_read)" || return 3
+  printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null 2>&1
+}
+
+# _mock_now — an ISO-8601 UTC timestamp.
+_mock_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# _mock_fields_json <k=v>... — key/value pairs as a JSON object.
+_mock_fields_json() {
+  local out='{}' pair k v
+  for pair in "$@"; do
+    case "$pair" in
+      *=*) k="${pair%%=*}"; v="${pair#*=}" ;;
+      *) echo "  ERROR: field must be key=value, got '$pair'" >&2; return 3 ;;
+    esac
+    out="$(printf '%s' "$out" | jq -c --arg k "$k" --arg v "$v" '.[$k] = $v')"
+  done
+  printf '%s' "$out"
+}
+
+# _mock_split_fields <fields-json> — separate the two field keys every platform
+# treats as first-class item properties rather than custom fields, so that
+# `--field State=...` / `--field Tags=a,b` behave here as they do on a real
+# board. Emits {state, tags, fields}.
+_mock_split_fields() {
+  printf '%s' "$1" | jq -c '
+    . as $f
+    | (($f["State"] // $f["System.State"]) // null) as $s
+    | (($f["Tags"]  // $f["System.Tags"])  // null) as $t
+    | { state: $s,
+        tags: (if $t == null then null
+               else ($t | split(",") | map(sub("^ +";"") | sub(" +$";"")) | map(select(. != ""))) end),
+        fields: ($f | del(.["State"]) | del(.["System.State"]) | del(.["Tags"]) | del(.["System.Tags"])) }'
+}
+
+# _mock_need_value <operation> <flag> [value ...] — a two-token flag must have
+# its second token. Call as: _mock_need_value <op> "$@" from the case arm.
+#
+# Without this, `--field` with nothing after it expands "$2" under `set -u`,
+# which aborts the shell: exit 1. In the outcome vocabulary this adapter
+# declares, 1 is DECLINED — a benign, expected non-performance that a drain is
+# entitled to step over. A crash must never be reported as a routine skip, so
+# malformed input is FAILED (3), named.
+_mock_need_value() {
+  local op="$1" flag="$2"
+  if [ "$#" -lt 3 ]; then
+    echo "  ERROR: $op: $flag requires a value" >&2
+    return 3
+  fi
+  return 0
+}
+
+# _mock_check_type <state-json> <item-type> — the board must host the type. A
+# type the board does not host is a provisioning failure, not a skip: the board
+# cannot host the workflow, and the caller must hear about it.
+_mock_check_type() {
+  local state="$1" want="$2"
+  if ! printf '%s' "$state" | jq -e --arg t "$want" '.board.itemTypes | index($t) != null' >/dev/null; then
+    echo "  ERROR: board is not provisioned for item type '$want'" >&2
+    echo "         provisioned types: $(printf '%s' "$state" | jq -r '.board.itemTypes | join(", ")')" >&2
+    return 3
+  fi
+}
+
+# _mock_check_state <state-json> <state-name> — the board must host the state.
+_mock_check_state() {
+  local state="$1" want="$2"
+  if [ -z "$want" ] || [ "$want" = "null" ]; then return 0; fi
+  if ! printf '%s' "$state" | jq -e --arg s "$want" '.board.states | index($s) != null' >/dev/null; then
+    echo "  ERROR: board has no state '$want'" >&2
+    echo "         provisioned states: $(printf '%s' "$state" | jq -r '.board.states | join(", ")')" >&2
+    return 3
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# Port operations
+# -----------------------------------------------------------------------------
+
+# _adapter_create_item <type> <title> [--field k=v] [--parent <id>] [--description-html <s>]
+# stdout: the new id. 0 PERFORMED · 3 FAILED (unknown type / bad argument).
+_adapter_create_item() {
+  local wit="${1:-}" title="${2:-}"
+  if [ -z "$wit" ] || [ -z "$title" ]; then
+    echo "  ERROR: create_item requires <type> <title>" >&2
+    return 3
+  fi
+  shift 2
+  local parent="" body="" fields=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --field) _mock_need_value "create_item" "$@" || return 3; fields+=("$2"); shift 2 ;;
+      --parent) _mock_need_value "create_item" "$@" || return 3; parent="$2"; shift 2 ;;
+      --description-html|--body) _mock_need_value "create_item" "$@" || return 3; body="$2"; shift 2 ;;
+      *) echo "  ERROR: unknown argument to create_item: $1" >&2; return 3 ;;
+    esac
+  done
+
+  local state id
+  # No-write mode previews without taking the lock: nothing is written, and the
+  # state path may not even be writable (that is what "no identity" means here).
+  if _mock_is_dry_run; then
+    state="$(_mock_read)" || return 3
+    _mock_check_type "$state" "$wit" || return 3
+    id="$(printf '%s' "$state" | jq -r '.nextId')"
+    echo "  [DRY-RUN] Would create work item:"
+    echo "    Type: $wit"
+    echo "    Title: $title"
+    [ -n "$body" ] && echo "    Description: $body"
+    local f; for f in ${fields[@]+"${fields[@]}"}; do echo "    Field: $f"; done
+    [ -n "$parent" ] && echo "    Parent: $parent"
+    echo "$id"
+    return 0
+  fi
+
+  # Live: the id this item gets is decided from the same snapshot that is
+  # written back, so two concurrent creates cannot be handed the same one.
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  state="$(_mock_read)" || return 3
+  _mock_check_type "$state" "$wit" || return 3
+  id="$(printf '%s' "$state" | jq -r '.nextId')"
+
+  local fjson split
+  fjson="$(_mock_fields_json ${fields[@]+"${fields[@]}"})" || return 3
+  split="$(_mock_split_fields "$fjson")" || return 3
+  _mock_check_state "$state" "$(printf '%s' "$split" | jq -r '.state // ""')" || return 3
+
+  local next
+  next="$(printf '%s' "$state" | jq -c \
+    --arg id "$id" --arg t "$wit" --arg title "$title" --arg body "$body" \
+    --arg now "$(_mock_now)" --argjson s "$split" '
+      .items[$id] = {
+        id: ($id | tonumber), type: $t, title: $title, description: $body,
+        state: $s.state, tags: ($s.tags // []), assignedTo: null,
+        fields: $s.fields, comments: [],
+        changed: $now, retired: false
+      }
+      | .nextId = (.nextId + 1)')" || return 3
+
+  if [ -n "$parent" ]; then
+    next="$(printf '%s' "$next" | jq -c --arg p "$parent" --arg c "$id" \
+      '.relations += [{from: ($p|tonumber), to: ($c|tonumber), type: "Parent"}]')" || return 3
+  fi
+
+  _mock_write "$next" || return 3
+  echo "$id"
+}
+
+# _adapter_update_item <id> [--state <s>] [--field k=v ...]
+# 0 PERFORMED · 1 DECLINED (not found) · 3 FAILED.
+_adapter_update_item() {
+  local id="${1:-}"
+  [ -n "$id" ] || { echo "  ERROR: update_item requires <id>" >&2; return 3; }
+  shift
+  local new_state="" fields=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --state) _mock_need_value "update_item" "$@" || return 3; new_state="$2"; shift 2 ;;
+      --field) _mock_need_value "update_item" "$@" || return 3; fields+=("$2"); shift 2 ;;
+      *) echo "  ERROR: unknown argument to update_item: $1" >&2; return 3 ;;
+    esac
+  done
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would update $id:"
+    [ -n "$new_state" ] && echo "    State: $new_state"
+    local f; for f in ${fields[@]+"${fields[@]}"}; do echo "    Field: $f"; done
+    return 0
+  fi
+
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: update_item $id — not found, skipping" >&2
+    return 1
+  fi
+  local fjson split
+  fjson="$(_mock_fields_json ${fields[@]+"${fields[@]}"})" || return 3
+  split="$(_mock_split_fields "$fjson")" || return 3
+  # --state and a `--field State=` mean the same thing; the explicit flag wins.
+  [ -z "$new_state" ] && new_state="$(printf '%s' "$split" | jq -r '.state // ""')"
+  _mock_check_state "$state" "$new_state" || return 3
+
+  local next
+  next="$(printf '%s' "$state" | jq -c --arg id "$id" --arg s "$new_state" \
+    --argjson sp "$split" --arg now "$(_mock_now)" '
+      .items[$id].fields = (.items[$id].fields + $sp.fields)
+      | (if $sp.tags != null then .items[$id].tags = $sp.tags else . end)
+      | (if $s != "" then .items[$id].state = $s else . end)
+      | .items[$id].changed = $now')" || return 3
+  _mock_write "$next"
+}
+
+# _adapter_link_items <from> <to> <Parent|Child|Related|Satisfies>
+# 0 PERFORMED · 1 DECLINED (either end missing) · 3 FAILED (unknown link type).
+_adapter_link_items() {
+  local from="${1:-}" to="${2:-}" type="${3:-}"
+  if [ -z "$from" ] || [ -z "$to" ] || [ -z "$type" ]; then
+    echo "  ERROR: link_items requires <from_id> <to_id> <link_type>" >&2
+    return 3
+  fi
+  case "$type" in
+    Parent|Child|Related|Satisfies) ;;
+    *) echo "  ERROR: unknown link type '$type' (Parent|Child|Related|Satisfies)" >&2; return 3 ;;
+  esac
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would link $from -> $to ($type)"
+    return 0
+  fi
+
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  local state; state="$(_mock_read)" || return 3
+  local missing=""
+  printf '%s' "$state" | jq -e --arg id "$from" '.items[$id] != null' >/dev/null || missing="$from"
+  printf '%s' "$state" | jq -e --arg id "$to" '.items[$id] != null' >/dev/null || missing="${missing:+$missing }$to"
+  if [ -n "$missing" ]; then
+    echo "  WARN: link_items — item(s) not found: $missing, skipping" >&2
+    return 1
+  fi
+
+  local next
+  next="$(printf '%s' "$state" | jq -c --arg f "$from" --arg t "$to" --arg ty "$type" '
+    .relations += [{from: ($f|tonumber), to: ($t|tonumber), type: $ty}]')" || return 3
+  _mock_write "$next"
+}
+
+# _adapter_query_ready [k=v ...] — ready Stories: ready state + readiness marker.
+# stdout: newline-separated ids. 0 PERFORMED (empty is valid) · 3 FAILED.
+_adapter_query_ready() {
+  # shellcheck disable=SC2016  # a jq program: $wit/$ready/$tag are jq --arg names, not shell vars
+  local state filter jqf='[ .items[] | select(.type == $wit) | select(.state == $ready)
+      | select(.tags | index($tag) != null) | select(.retired != true) ]'
+  state="$(_mock_read)" || return 3
+  # A board that hosts neither the ready state nor the readiness marker has no
+  # ready set to report. Answering "nothing is ready" would be a false statement
+  # about the board rather than an empty result, so this is FAILED.
+  if ! printf '%s' "$state" | jq -e --arg s "$STATE_STORY_READY" '.board.states | index($s) != null' >/dev/null; then
+    echo "  ERROR: board has no ready state '$STATE_STORY_READY' — it cannot express readiness" >&2
+    return 3
+  fi
+  if ! printf '%s' "$state" | jq -e --arg t "$READY_TAG" '.board.readyTag == $t' >/dev/null; then
+    echo "  ERROR: board has no readiness marker '$READY_TAG' — it cannot express readiness" >&2
+    return 3
+  fi
+  local args=(--arg wit "$WIT_STORY" --arg ready "$STATE_STORY_READY" --arg tag "$READY_TAG")
+  local i=0 k v
+  for filter in "$@"; do
+    case "$filter" in
+      *=*) k="${filter%%=*}"; v="${filter#*=}" ;;
+      *) echo "  ERROR: query_ready filter must be key=value, got '$filter'" >&2; return 3 ;;
+    esac
+    args+=(--arg "k$i" "$k" --arg "v$i" "$v")
+    jqf="$jqf | map(select(.fields[\$k$i] == \$v$i))"
+    i=$((i + 1))
+  done
+  if [ "${_MOCK_DEBUG:-}" = "1" ]; then echo "  [mock] query_ready filter: $jqf" >&2; fi
+  printf '%s' "$state" | jq -r "${args[@]}" "$jqf | .[] | .id" || return 3
+}
+
+# _adapter_claim_item <id> [owner] — a genuine compare-and-set: the board lock
+# is held across the read, the claimability test and the write, so of two
+# runners racing for one item exactly one gets PERFORMED and the other gets
+# DECLINED. Holding the lock only around the write would let both read
+# "unclaimed" and both report success.
+# 0 PERFORMED · 1 DECLINED (already claimed / not ready) · 3 FAILED.
+_adapter_claim_item() {
+  local id="${1:-}" owner="${2:-$RUNNER_ID}"
+  [ -n "$id" ] || { echo "  ERROR: claim_item requires <id>" >&2; return 3; }
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would claim $id for $owner"
+    return 0
+  fi
+
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: claim_item $id — not found, skipping" >&2
+    return 1
+  fi
+  if ! printf '%s' "$state" | jq -e --arg id "$id" --arg ready "$STATE_STORY_READY" \
+      '.items[$id].state == $ready and (.items[$id].assignedTo == null)' >/dev/null; then
+    echo "  INFO: $id is not claimable (state=$(printf '%s' "$state" | jq -r --arg id "$id" '.items[$id].state // "none"'), owner=$(printf '%s' "$state" | jq -r --arg id "$id" '.items[$id].assignedTo // "none"'))" >&2
+    return 1
+  fi
+
+  local next
+  next="$(printf '%s' "$state" | jq -c --arg id "$id" --arg o "$owner" \
+    --arg prog "$STATE_STORY_IN_PROGRESS" --arg now "$(_mock_now)" --arg runner "$RUNNER_ID" '
+      .items[$id].assignedTo = $o
+      | .items[$id].state = $prog
+      | .items[$id].changed = $now
+      | .items[$id].comments += ["Claimed by \($runner)"]')" || return 3
+  _mock_write "$next"
+}
+
+# _adapter_query_stale_claims [minutes] — items in progress, unchanged for longer
+# than the threshold. 0 PERFORMED (empty is valid) · 3 FAILED.
+_adapter_query_stale_claims() {
+  local minutes="${1:-60}"
+  case "$minutes" in
+    ''|*[!0-9]*) echo "  ERROR: query_stale_claims takes a whole number of minutes, got '$minutes'" >&2; return 3 ;;
+  esac
+  local state cutoff
+  state="$(_mock_read)" || return 3
+  cutoff="$(jq -rn --argjson m "$minutes" 'now - ($m * 60) | todate')"
+  printf '%s' "$state" | jq -r --arg prog "$STATE_STORY_IN_PROGRESS" --arg cutoff "$cutoff" '
+    .items[] | select(.state == $prog) | select(.changed < $cutoff) | .id' || return 3
+}
+
+# _adapter_query <wiql> — UNSUPPORTED. WIQL is Azure DevOps' query language and
+# a file-backed board has no free-form query language of its own. This is the
+# contract's reserved outcome, deliberately exercised by the reference adapter:
+# returning an empty result set with exit 0 (as a "harmless" stub would) is
+# exactly the "success without performing" violation the contract forbids.
+# 2 UNSUPPORTED, always.
+_adapter_query() {
+  echo "  UNSUPPORTED: the mock board has no free-form query language;" >&2
+  echo "               use query_ready / list_items / get_item / get_relations" >&2
+  return 2
+}
+
+# _adapter_get_item <id> — the board's record for one item.
+# 0 PERFORMED · 1 DECLINED (not found) · 3 FAILED.
+_adapter_get_item() {
+  local id="${1:-}"
+  [ -n "$id" ] || { echo "  ERROR: get_item requires <id>" >&2; return 3; }
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: get_item $id — not found, skipping" >&2
+    return 1
+  fi
+  printf '%s' "$state" | jq -c --arg id "$id" '.items[$id]'
+}
+
+# _adapter_get_relations <id> — every relation with this item at either end.
+# 0 PERFORMED · 1 DECLINED (not found) · 3 FAILED.
+_adapter_get_relations() {
+  local id="${1:-}"
+  [ -n "$id" ] || { echo "  ERROR: get_relations requires <id>" >&2; return 3; }
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: get_relations $id — not found, skipping" >&2
+    return 1
+  fi
+  printf '%s' "$state" | jq -c --arg id "$id" '
+    [ .relations[]
+      | select((.from | tostring) == $id or (.to | tostring) == $id)
+      | if (.from | tostring) == $id
+        then {type: .type, id: .to}
+        else {type: (if .type == "Parent" then "Child" elif .type == "Child" then "Parent" else .type end), id: .from}
+        end ]'
+}
+
+# _adapter_list_items <wit> [state] — items of a type, optionally by state.
+# 0 PERFORMED (empty array is valid) · 3 FAILED (type the board does not host).
+_adapter_list_items() {
+  local wit="${1:-}" want_state="${2:-}"
+  [ -n "$wit" ] || { echo "  ERROR: list_items requires <wit>" >&2; return 3; }
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg t "$wit" '.board.itemTypes | index($t) != null' >/dev/null; then
+    echo "  ERROR: board is not provisioned for item type '$wit'" >&2
+    return 3
+  fi
+  printf '%s' "$state" | jq -c --arg t "$wit" --arg s "$want_state" '
+    [ .items[] | select(.type == $t) | select(.retired != true)
+      | select($s == "" or .state == $s)
+      | {id: .id, title: .title, state: .state} ]'
+}
+
+# _adapter_delete_item <id> [--destroy] — retire (reversible; the record stays,
+# flagged) or destroy (the record is removed).
+# 0 PERFORMED · 1 DECLINED (not found) · 3 FAILED.
+_adapter_delete_item() {
+  local id="${1:-}"
+  [ -n "$id" ] || { echo "  ERROR: delete_item requires <id>" >&2; return 3; }
+  shift
+  local destroy=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --destroy) destroy=1; shift ;;
+      *) echo "  ERROR: unknown argument to delete_item: $1" >&2; return 3 ;;
+    esac
+  done
+
+  if _mock_is_dry_run; then
+    if [ -n "$destroy" ]; then echo "  [DRY-RUN] Would DESTROY $id (permanent, irreversible)"
+    else echo "  [DRY-RUN] Would retire $id (reversible)"; fi
+    return 0
+  fi
+
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: delete_item $id — not found, skipping" >&2
+    return 1
+  fi
+
+  local next
+  if [ -n "$destroy" ]; then
+    next="$(printf '%s' "$state" | jq -c --arg id "$id" 'del(.items[$id])')" || return 3
+  else
+    next="$(printf '%s' "$state" | jq -c --arg id "$id" --arg now "$(_mock_now)" \
+      '.items[$id].retired = true | .items[$id].changed = $now')" || return 3
+  fi
+  _mock_write "$next"
+}
+
+# _adapter_add_comment <id> <text>
+# 0 PERFORMED · 1 DECLINED (not found) · 3 FAILED.
+_adapter_add_comment() {
+  local id="${1:-}" text="${2:-}"
+  if [ -z "$id" ] || [ $# -lt 2 ]; then
+    echo "  ERROR: add_comment requires <id> <text>" >&2
+    return 3
+  fi
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would comment on $id: $text"
+    return 0
+  fi
+
+  # The lock spans the read too: a comment is appended to a snapshot of the
+  # WHOLE board, so an unlocked read would let a concurrent write to a
+  # different item be overwritten by this one's stale copy of it.
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: add_comment $id — not found, skipping" >&2
+    return 1
+  fi
+  local next
+  next="$(printf '%s' "$state" | jq -c --arg id "$id" --arg t "$text" --arg now "$(_mock_now)" \
+    '.items[$id].comments += [$t] | .items[$id].changed = $now')" || return 3
+  _mock_write "$next"
+}

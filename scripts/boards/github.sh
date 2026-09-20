@@ -5,6 +5,23 @@
 #  NOT expand them. This file-wide disable silences SC2016 for those literals.)
 # github.sh — GitHub Issues + Projects v2 board adapter.
 #
+# @port-adapter: github
+# @port-contract: 1.0.0
+# @auth-capability: user-session
+# @auth-least-authority: Issues read & write and Projects v2 read & write on the configured repository and project; no admin, no org-wide write, no packages
+# @auth-fallback-var: none
+# @failure-vocabulary: legacy-exit2
+#
+# The block above is this adapter's machine-readable declaration against
+# contract 1.0.0 (docs/board-port.md). It is what identifies this file as an
+# adapter to the conformance suite and to validate-config.sh, and it is read
+# WITHOUT sourcing — asking an adapter what authority it provides must not
+# require executing it. `user-session` is the `gh` CLI's logged-in session;
+# under GitHub Actions that is the workflow's own per-repository token, so
+# automation needs no stored secret either. `legacy-exit2` records that this
+# adapter predates the contract and still collapses FAILED onto exit 2; it is
+# closed to new adapters.
+#
 # Implements the board-port contract (see docs/board-port.md) against GitHub:
 #   - work items     → Issues (org Issue Types: Requirement/Epic/Feature/Story)
 #   - state/priority → Project v2 single-select "State" + number "Priority" fields

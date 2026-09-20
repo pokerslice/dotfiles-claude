@@ -19,10 +19,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # _has_credential — mirror scripts/boards/azuredevops.sh's _resolve_auth probe:
 # proceed if either an AAD bearer token is obtainable via the logged-in az CLI
 # session, or the legacy PAT fallback is set. Neither present -> dry-run/skip.
+#
+# KNOWN BOARD-PORT BYPASS (AB#514 review). "Mirror" is precisely the problem:
+# this is a hand-copy of the adapter's identity resolution living outside
+# scripts/boards/, so it is platform-specific and it drifts from the adapter in
+# silence — it still names the credential fallback the adapter is moving away
+# from. The port has no "do I have authority" operation to call instead. This
+# script's scheduled runner is parked, so the site is MARKED rather than
+# rewritten — visible to the gate, not invisible to it.
 _has_credential() {
   if [ "${AZDO_DISABLE_AAD:-}" != "1" ] && command -v az >/dev/null 2>&1; then
-    if az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 \
-        --query accessToken -o tsv >/dev/null 2>&1; then
+    local _t  # board-port-access-ok (next line): hand-copy of the adapter's identity probe; parked script (AB#514 review)
+    if _t="$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv 2>/dev/null)" && [ -n "$_t" ]; then  # board-port-access-ok: see above
       return 0
     fi
   fi
@@ -52,6 +60,25 @@ fi
 if ! _has_credential; then
   echo "detect-candidates: no credential, skipping" >&2
   exit 0
+fi
+
+# Every scan below is a `query` call guarded with `|| return 0`, which turns any
+# query problem into "this category found nothing". That is the right shape for
+# a partial failure and the wrong shape entirely for a platform whose `query`
+# answers "nothing matched" when it means "I cannot query": the report would be
+# a clean, empty board that was never scanned. A false all-clear is worse than
+# an error, because nobody goes looking after one.
+#
+# So ask the contract's deviation register — the same register that documents
+# the defect for humans — and refuse rather than produce a reassuring lie.
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/boards/contract.sh"
+if board_deviation_registered "${BOARD_PLATFORM:-azuredevops}" query; then
+  echo "detect-candidates: refusing to scan — the '${BOARD_PLATFORM:-azuredevops}' adapter's" >&2
+  echo "  'query' operation is a registered deviation (see 'Known deviations' in" >&2
+  echo "  docs/board-port.md). Every category below is a query, so a scan here would" >&2
+  echo "  report an empty board it never actually read." >&2
+  exit 3
 fi
 
 # -----------------------------------------------------------------------------

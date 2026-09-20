@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/kjelltillstrand/dotfiles-claude/scripts/boards/board-structure.schema.json",
+  "title": "Board structure declaration",
+  "description": "What the harness's workflow requires a board to provide, stated without any platform's vocabulary, and how a platform maps onto it.\n\nThe KEYS below are the neutral declaration: the item types, states, fields and readiness marker the workflow depends on. The VALUES are one platform's names for them — a process profile (scripts/boards/<platform>-process.json, or board-process.json at a project root) is exactly such a mapping. An element the workflow needs is a key here; a board that cannot host it cannot host the workflow, which is what scripts/boards/check-board-readiness.sh reports.\n\nSatisfies REQ-510. Validated by scripts/boards/validate-board-structure.sh, which is wired into scripts/validate-config.sh.",
+  "type": "object",
+  "required": ["workItemTypes", "fields", "states", "readyTag"],
+  "additionalProperties": false,
+  "properties": {
+    "_comment": {
+      "type": "string",
+      "description": "Free-text note about this mapping. Carries no meaning for the harness."
+    },
+    "workItemTypes": {
+      "type": "object",
+      "description": "The item types the requirement-and-delivery hierarchy needs. Every role must have a named counterpart on the platform.",
+      "required": [
+        "story",
+        "requirement",
+        "requirementDelivery",
+        "epic",
+        "feature",
+        "component"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "story": {
+          "$ref": "#/$defs/platformName",
+          "description": "A unit of work an agent can claim and deliver end to end."
+        },
+        "requirement": {
+          "$ref": "#/$defs/platformName",
+          "description": "A durable statement of required behaviour, which delivery is measured against."
+        },
+        "requirementDelivery": {
+          "$ref": "#/$defs/platformName",
+          "description": "The per-release record of whether a requirement is verified — the carrier of release evidence."
+        },
+        "epic": {
+          "$ref": "#/$defs/platformName",
+          "description": "The outermost grouping of the delivery hierarchy."
+        },
+        "feature": {
+          "$ref": "#/$defs/platformName",
+          "description": "The grouping between epic and story."
+        },
+        "component": {
+          "$ref": "#/$defs/platformName",
+          "description": "The deliverable a story and its evidence belong to, so one board can host several."
+        }
+      }
+    },
+    "states": {
+      "type": "object",
+      "description": "The workflow states the harness drives items through. A platform whose board cannot express one of these cannot host the workflow: the drain has nowhere to move the item to.",
+      "required": [
+        "storyReady",
+        "storyInProgress",
+        "storyDeployed",
+        "storyReleased",
+        "requirementDraft",
+        "requirementReview",
+        "requirementApproved",
+        "rdUnreleased",
+        "rdReleased",
+        "rdFailing"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "storyReady": {
+          "$ref": "#/$defs/platformName",
+          "description": "Available to be claimed. With the readiness marker, this is what query_ready selects."
+        },
+        "storyInProgress": {
+          "$ref": "#/$defs/platformName",
+          "description": "Claimed and being worked. What claim_item moves an item to, and what query_stale_claims looks at."
+        },
+        "storyDeployed": {
+          "$ref": "#/$defs/platformName",
+          "description": "Merged and deployed, not yet released."
+        },
+        "storyReleased": {
+          "$ref": "#/$defs/platformName",
+          "description": "Shipped in a release."
+        },
+        "requirementDraft": {
+          "$ref": "#/$defs/platformName",
+          "description": "Being written; not yet a basis for delivery."
+        },
+        "requirementReview": {
+          "$ref": "#/$defs/platformName",
+          "description": "Under review."
+        },
+        "requirementApproved": {
+          "$ref": "#/$defs/platformName",
+          "description": "Approved. Only an approved requirement makes a story ready."
+        },
+        "rdUnreleased": {
+          "$ref": "#/$defs/platformName",
+          "description": "Delivery record exists, evidence not yet released."
+        },
+        "rdReleased": {
+          "$ref": "#/$defs/platformName",
+          "description": "Delivery record released with verified evidence."
+        },
+        "rdFailing": {
+          "$ref": "#/$defs/platformName",
+          "description": "Delivery record whose verification failed — the state that must not be silently skipped."
+        }
+      }
+    },
+    "fields": {
+      "type": "object",
+      "description": "The fields that carry verification evidence and component identity. A platform may host several of these roles on ONE field; that is a legal mapping, but it must be declared in fieldCollapse so it reads as a stated compromise rather than a copy-paste error.",
+      "required": [
+        "targetComponentId",
+        "verificationResult",
+        "verificationMethod",
+        "verificationDate",
+        "verificationVersion",
+        "pipelineUrl",
+        "pipelineId",
+        "componentId",
+        "validFrom"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "targetComponentId": {
+          "$ref": "#/$defs/platformName",
+          "description": "Which component a delivery record is about."
+        },
+        "verificationResult": {
+          "$ref": "#/$defs/platformName",
+          "description": "Pass or Fail for the requirement in this release."
+        },
+        "verificationMethod": {
+          "$ref": "#/$defs/platformName",
+          "description": "How it was verified (automated test, demonstration, inspection, analysis)."
+        },
+        "verificationDate": {
+          "$ref": "#/$defs/platformName",
+          "description": "When it was verified."
+        },
+        "verificationVersion": {
+          "$ref": "#/$defs/platformName",
+          "description": "The release version the evidence belongs to."
+        },
+        "pipelineUrl": {
+          "$ref": "#/$defs/platformName",
+          "description": "Link to the run that produced the evidence."
+        },
+        "pipelineId": {
+          "$ref": "#/$defs/platformName",
+          "description": "Identifier of that run."
+        },
+        "componentId": {
+          "$ref": "#/$defs/platformName",
+          "description": "Component identity on the item itself, for filtering one board by deliverable."
+        },
+        "validFrom": {
+          "$ref": "#/$defs/platformName",
+          "description": "When a requirement's current wording took effect."
+        }
+      }
+    },
+    "readyTag": {
+      "$ref": "#/$defs/platformName",
+      "description": "The readiness marker: the label, tag or flag that says a story is offered for autonomous delivery. Without it every story in the ready state would be claimable, and readiness would stop being a decision."
+    },
+    "fieldCollapse": {
+      "type": "object",
+      "description": "Declares, deliberately, that one platform field hosts several neutral field roles.\n\nNot every platform gives the workflow nine places to record evidence. GitHub's Projects v2 board carries one 'Verification' field, so every verification role maps onto it; the Azure DevOps profile hosts targetComponentId and componentId on one custom field. Both are honest compromises, and both are indistinguishable from a mapping mistake unless they are stated. Each key is the platform field name; its value lists every neutral field role that lands on it (two or more). validate-board-structure.sh fails a profile that collapses roles without declaring the collapse here, and fails a declaration that does not match the mapping.",
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 2,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "targetComponentId",
+            "verificationResult",
+            "verificationMethod",
+            "verificationDate",
+            "verificationVersion",
+            "pipelineUrl",
+            "pipelineId",
+            "componentId",
+            "validFrom"
+          ]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "platformName": {
+      "type": "string",
+      "minLength": 1,
+      "description": "This platform's name for the element — a work-item type name, a state name, a field reference name, or a label."
+    }
+  }
+}
