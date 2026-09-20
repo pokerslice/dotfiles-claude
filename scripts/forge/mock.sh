@@ -70,7 +70,7 @@ _mock_state_path() {
 _mock_seed() {
   cat <<'JSON'
 {
-  "contract_version": "1.0.0",
+  "contract_version": "1.2.0",
   "account": { "plan": "team", "visibility": "private" },
   "settings": {
     "allow_squash_merge": true,
@@ -78,7 +78,7 @@ _mock_seed() {
     "allow_auto_merge": true,
     "merge_queue_configured": true,
     "max_entries_to_merge": 5,
-    "required_status_checks": ["ci"]
+    "required_status_checks": { "*": ["ci"] }
   },
   "default_branch": "main",
   "branches": ["main"],
@@ -229,15 +229,28 @@ _mockapi_merge_queue() {
              maximum_entries_to_merge: .settings.max_entries_to_merge}'
 }
 
-# _mockapi_protection — the branch-protection resource
+# _mockapi_protection <branch> — the branch-protection resource FOR A BRANCH.
+#
+# Per-branch, because that is how real platforms work and because a simulated
+# platform that answered one protection for every branch made the "protected
+# main, unprotected release/1.2" divergence structurally untestable — the suite
+# could not have caught the port applying main's answer to another target.
+# settings.required_status_checks maps branch -> checks, with "*" as the
+# fallback for branches not named.
 _mockapi_protection() {
   _mockapi_auth || return $?
-  _mockapi_record protection ""
+  local branch="${1:-}"
+  [ -z "$branch" ] && branch="$(_mock_jq -r '.default_branch')"
+  _mockapi_record protection "$branch"
   if ! _mockapi_plan_offers branch_protection; then
     echo "  mock-platform: branch protection is not available on this plan/visibility" >&2
     return 1
   fi
-  _mock_jq '{required_status_checks: .settings.required_status_checks}'
+  _mock_jq --arg b "$branch" \
+    '{branch: $b,
+      required_status_checks: (.settings.required_status_checks[$b]
+                               // .settings.required_status_checks["*"]
+                               // [])}'
 }
 
 _mockapi_create_branch() {
@@ -326,13 +339,19 @@ _mockapi_land() {
   # it — would be tested against a platform that enforces nothing. That is the
   # bug class Phase 4c exists to catch, so the reference platform must not be
   # the thing that hides it.
-  if _mockapi_plan_offers branch_protection \
-     && [ "$(_mock_jq -r '.settings.required_status_checks | length')" -gt 0 ]; then
+  # Protection is enforced for the branch being merged INTO, not for the
+  # repository's default branch.
+  local landing_target
+  landing_target="$(_mock_jq -r --arg id "$id" '.proposals[$id].target_branch // ""')"
+  local required
+  required="$(_mock_jq -r --arg b "$landing_target" \
+    '(.settings.required_status_checks[$b] // .settings.required_status_checks["*"] // []) | length')"
+  if _mockapi_plan_offers branch_protection && [ "${required:-0}" -gt 0 ]; then
     local red
     red="$(_mock_jq -r --arg id "$id" \
       '[.proposals[$id].checks[]? | select(.verdict == "failing" or .verdict == "pending")] | length')"
     if [ "${red:-0}" -gt 0 ]; then
-      echo "  mock-platform: required status checks are not satisfied on proposal $id — merge refused by branch protection" >&2
+      echo "  mock-platform: required status checks are not satisfied on proposal $id — merge into '$landing_target' refused by branch protection" >&2
       return 1
     fi
   fi
@@ -466,7 +485,10 @@ _adapter_get_capability() {
       [ "$rc" -ne 0 ] && return "$rc"
       jq -r '.allow_auto_merge' <<<"$repo" ;;
     required_checks_enforcement)
-      if protection="$(_mockapi_protection 2>/dev/null)"; then
+      # The CAPABILITY answers for the default branch (a property of the
+      # repository); the landing gate asks per-branch via
+      # _adapter_enforcement_for_branch.
+      if protection="$(_mockapi_protection "$(_mock_jq -r '.default_branch')" 2>/dev/null)"; then
         jq -r 'if (.required_status_checks | length) > 0 then true else false end' <<<"$protection"
       else
         echo "false"
@@ -495,6 +517,22 @@ _adapter_get_capability() {
 # explain that nobody asked the platform anything.
 _adapter_is_nowrite() {
   _mock_nowrite
+}
+
+# _adapter_enforcement_for_branch — per-branch, from the simulated platform's
+# protection resource for THAT branch.
+_adapter_enforcement_for_branch() {
+  _mock_guard_identity || return $?
+  _mock_init || return 1
+  # Fail closed with no identity: the landing gate must refuse rather than
+  # waive on an answer that was never obtained.
+  if _mock_nowrite; then echo "false"; return 0; fi
+  local protection
+  if protection="$(_mockapi_protection "$1" 2>/dev/null)"; then
+    jq -r 'if (.required_status_checks | length) > 0 then true else false end' <<<"$protection"
+  else
+    echo "false"
+  fi
 }
 
 _adapter_get_auth_capability() {

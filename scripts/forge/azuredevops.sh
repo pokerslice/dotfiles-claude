@@ -167,17 +167,47 @@ _faz_default_branch() {
   jq -r '.defaultBranch // "refs/heads/main" | sub("^refs/heads/"; "")' <<<"$repo"
 }
 
-# _faz_branch_policies — policy configurations in force on the default branch
+# _faz_branch_policies [branch] — policy configurations in force on a branch
+# (default: the repository's default branch). Policies are per-branch on Azure
+# DevOps exactly as protection is per-branch on GitHub, so the branch is a
+# parameter: a project can require builds on main and require nothing on
+# release/1.2.
 _faz_branch_policies() {
-  local repo rc=0
+  local branch="${1:-}" repo rc=0
   repo="$(_faz_repo)" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  local repo_id branch
+  local repo_id
   repo_id="$(jq -r '.id' <<<"$repo")"
-  branch="$(_faz_default_branch)" || return 1
+  [ -z "$branch" ] && { branch="$(_faz_default_branch)" || return 1; }
   _faz_args
   az repos policy list --repository-id "$repo_id" --branch "$branch" \
     "${_faz_common[@]}" -o json 2>/dev/null
+}
+
+# _faz_enforcement_for_branch — is there an enabled, BLOCKING build/status
+# policy on this branch? Blocking is the part that matters: a non-blocking
+# policy reports a result and lets the merge through anyway.
+_faz_enforcement_for_branch() {
+  local branch="$1" pol
+  if [ -z "$branch" ]; then
+    echo "ERROR: enforcement query needs a branch" >&2
+    return 1
+  fi
+  if pol="$(_faz_branch_policies "$branch")"; then
+    jq -r 'if (map(select(((.type.displayName // "") | test("build|status"; "i"))
+                          and (.isEnabled // false) and (.isBlocking // false))) | length) > 0
+           then true else false end' <<<"$pol"
+  else
+    echo "false"
+  fi
+}
+
+_adapter_enforcement_for_branch() {
+  _faz_guard || return $?
+  # Fail closed with no identity: the landing gate must refuse rather than
+  # waive on an answer that was never obtained.
+  if _faz_nowrite; then echo "false"; return 0; fi
+  _faz_enforcement_for_branch "$1"
 }
 
 # _faz_policy_types — the policy types this PROJECT offers. Asking the platform
@@ -424,13 +454,12 @@ _adapter_get_capability() {
         jq -r 'if ((.settings.allowRebase // false) or (.settings.allowRebaseMerge // false)) then true else false end' <<<"$strat"
       fi ;;
     required_checks_enforcement)
-      if pol="$(_faz_branch_policies)"; then
-        jq -r 'if (map(select(((.type.displayName // "") | test("build|status"; "i"))
-                              and (.isEnabled // false) and (.isBlocking // false))) | length) > 0
-               then true else false end' <<<"$pol"
-      else
-        echo "false"
-      fi ;;
+      # The CAPABILITY answers for the default branch, because a capability
+      # declaration is a property of the repository. The landing gate asks
+      # per-branch instead, through _adapter_enforcement_for_branch.
+      local default_branch
+      default_branch="$(_faz_default_branch)" || return 1
+      _faz_enforcement_for_branch "$default_branch" ;;
     native_merge_queue|batched_merging)
       if types="$(_faz_policy_types)"; then
         jq -r 'if ((.value // []) | map(select((.displayName // "") | test("merge queue|merge train"; "i"))) | length) > 0

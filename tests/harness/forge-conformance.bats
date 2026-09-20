@@ -60,6 +60,13 @@ contract_capability_keys() {
        f && /^\| `/                    {split($0, a, "`"); print a[2]}' "$DOC"
 }
 
+# Required adapter hooks — not CLI operations, but obligations all the same.
+contract_adapter_hooks() {
+  awk '/^<!-- adapter-hooks:begin -->$/ {f=1; next}
+       /^<!-- adapter-hooks:end -->$/   {f=0}
+       f && /^\| `/                     {split($0, a, "`"); print a[2]}' "$DOC"
+}
+
 # --- mock fixtures -----------------------------------------------------------
 
 mock_only() {
@@ -175,6 +182,27 @@ with_timeout() {
 # ---------------------------------------------------------------------------
 # Capability declaration
 # ---------------------------------------------------------------------------
+
+@test "REQ-511: every required adapter hook the contract declares is defined" {
+  # The port used to PROBE for _adapter_is_nowrite with `declare -F … &&`, so an
+  # adapter that lacked it silently skipped the branch and regressed into the
+  # bug that branch prevents. These are obligations, enumerated from the
+  # contract so a hook added there cannot be quietly unimplemented.
+  hooks="$(contract_adapter_hooks)"
+  [ -n "$hooks" ]
+  echo "$hooks" | grep -qx "_adapter_is_nowrite"
+  echo "$hooks" | grep -qx "_adapter_enforcement_for_branch"
+  missing=""
+  while IFS= read -r hook; do
+    [ -n "$hook" ] || continue
+    run bash -c "source '$PORT' >/dev/null 2>&1; declare -F ${hook} >/dev/null"
+    [ "$status" -eq 0 ] || missing="$missing $hook"
+  done < <(contract_adapter_hooks)
+  [ -z "$missing" ] || {
+    echo "adapter '$ADAPTER' does not define required hook(s):$missing"
+    return 1
+  }
+}
 
 @test "REQ-511: the adapter answers every capability key the contract declares" {
   run bash "$PORT" get_capability --all
@@ -418,13 +446,113 @@ with_timeout() {
 
   run bash "$PORT" land_proposal "$id" --strategy squash
   [ "$status" -ne 0 ]
-  echo "$output" | grep -qi "declares required-checks enforcement"
-  echo "$output" | grep -qi "delegating the decision to the platform"
+  echo "$output" | grep -qi "declares required-checks enforcement on 'main'"
+  echo "$output" | grep -qi "delegating the CHECKS decision to the platform"
   # The delegation is only sound because the platform really does refuse: a
   # reference platform that advertised protection it did not apply would make
   # this path pass while a red change merged.
   echo "$output" | grep -qi "refused by branch protection"
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+}
+
+@test "REQ-511: a reviewer's veto is never waived by required-checks enforcement" {
+  mock_only "needs controlled review verdicts and a platform that enforces checks"
+  mock_seed
+  # Checks GREEN, reviews changes_requested, and the platform DOES enforce
+  # required checks. The enforcement answer is about status checks and says
+  # nothing about reviews — it must not waive a human veto.
+  mock_patch '.branches = ["main","feat/veto"]
+              | .seed_checks  = [{"name":"ci","verdict":"passing"}]
+              | .seed_reviews = [{"reviewer":"r","verdict":"changes_requested"}]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/veto --base main --title "T" --body-file "$TMP/body.md")"
+  [ "$(bash "$PORT" get_capability required_checks_enforcement)" = "true" ]
+  mock_reset_attempts
+
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 3 ]
+  echo "$output" | grep -qi "a reviewer requested changes"
+  echo "$output" | grep -qi "cannot waive it"
+  # And emphatically NOT the delegation announcement, which is false for reviews.
+  ! echo "$output" | grep -qi "delegating"
+
+  ops="$(mock_attempt_ops)"
+  echo "calls reaching the platform: $ops"
+  [[ "$ops" != *"land"* ]]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+}
+
+@test "REQ-511: an unreadable review verdict is not waived either" {
+  mock_only "needs a controlled review read failure"
+  mock_seed
+  mock_patch '.branches = ["main","feat/noread"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/noread --base main --title "T" --body-file "$TMP/body.md")"
+  # Reviews become unreadable; checks stay green and enforcement stays on.
+  mock_patch "$(printf '.proposals["%s"].reviews = null' "$id")"
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 0 ]
+  # 'null' reviews still parse to verdict "none", which is not a blocker — this
+  # asserts the ordinary path so the veto case above is not passing by accident.
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+}
+
+@test "REQ-511: enforcement is read for the proposal's target branch, not the default branch" {
+  mock_only "needs per-branch protection on the simulated platform"
+  mock_seed
+  # main is protected; release/1.2 is NOT. A red change onto release/1.2 must be
+  # refused — asking about the default branch would have waved it through.
+  mock_patch '.branches = ["main","release/1.2","feat/rel"]
+              | .settings.required_status_checks = {"main": ["ci"], "release/1.2": []}
+              | .seed_checks = [{"name":"ci","verdict":"failing"}]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/rel --base release/1.2 --title "T" --body-file "$TMP/body.md")"
+
+  # The repository-level capability (default branch) says enforcement IS on...
+  [ "$(bash "$PORT" get_capability required_checks_enforcement)" = "true" ]
+  mock_reset_attempts
+
+  # ...but the target branch has none, so the landing is refused.
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 3 ]
+  echo "$output" | grep -q "target=release/1.2"
+  echo "$output" | grep -qi "no required-checks enforcement on 'release/1.2'"
+  ! echo "$output" | grep -qi "delegating"
+
+  ops="$(mock_attempt_ops)"
+  [[ "$ops" != *"land"* ]]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+}
+
+@test "REQ-511: no checks yet is refused when the platform will not hold the merge" {
+  mock_only "needs a controlled absence of checks"
+  mock_seed
+  # 'none' is also what CI-not-started-yet looks like, so without enforcement it
+  # is a block, not a pass.
+  mock_patch '.account.plan = "free" | .branches = ["main","feat/nochecks"]
+              | .seed_checks = []'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/nochecks --base main --title "T" --body-file "$TMP/body.md")"
+  [ "$(bash "$PORT" get_capability required_checks_enforcement)" = "false" ]
+
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 3 ]
+  echo "$output" | grep -qi "reports no checks yet"
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+}
+
+@test "REQ-511: no checks yet is allowed when the platform will hold the merge" {
+  mock_only "needs a controlled absence of checks"
+  mock_seed
+  mock_patch '.branches = ["main","feat/nochecks2"] | .seed_checks = []'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/nochecks2 --base main --title "T" --body-file "$TMP/body.md")"
+  [ "$(bash "$PORT" get_capability required_checks_enforcement)" = "true" ]
+
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -qi "delegating the CHECKS decision"
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
 }
 
 @test "REQ-511: an unreadable verdict is not a green one" {

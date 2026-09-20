@@ -323,6 +323,37 @@ _fgh_merge_queue() {
   jq '.data.repository.mergeQueue' <<<"$out"
 }
 
+# _fgh_enforcement_for_branch — does the platform enforce required status checks
+# on THIS branch? Enforcement is a per-branch property: a repository can protect
+# main and leave release/1.2 open, so asking about the default branch and
+# applying the answer to a different target is simply the wrong question.
+_fgh_enforcement_for_branch() {
+  local branch="$1" prot rules
+  if [ -z "$branch" ]; then
+    echo "ERROR: enforcement query needs a branch" >&2
+    return 1
+  fi
+  if prot="$(gh api "repos/$(_fgh_slug)/branches/${branch}/protection" 2>/dev/null)" \
+     && jq -e '.required_status_checks != null' <<<"$prot" >/dev/null 2>&1; then
+    echo "true"
+    return 0
+  fi
+  if rules="$(gh api "repos/$(_fgh_slug)/rules/branches/${branch}" 2>/dev/null)" \
+     && jq -e 'map(select(.type == "required_status_checks")) | length > 0' <<<"$rules" >/dev/null 2>&1; then
+    echo "true"
+    return 0
+  fi
+  echo "false"
+}
+
+_adapter_enforcement_for_branch() {
+  _fgh_guard || return $?
+  # No identity means the platform answered nothing; fail closed, so the
+  # landing gate refuses rather than waiving on an answer nobody obtained.
+  if _fgh_nowrite; then echo "false"; return 0; fi
+  _fgh_enforcement_for_branch "$1"
+}
+
 _adapter_get_capability() {
   _fgh_guard || return $?
   local key="$1"
@@ -349,18 +380,12 @@ _adapter_get_capability() {
       [ "$rc" -ne 0 ] && return "$rc"
       jq -r 'if .allow_auto_merge then true else false end' <<<"$repo" ;;
     required_checks_enforcement)
+      # The CAPABILITY answers for the default branch, because a capability
+      # declaration is a property of the repository. The landing gate asks
+      # per-branch instead, through _adapter_enforcement_for_branch.
       branch="$(_fgh_default_branch)" || rc=$?
       [ "$rc" -ne 0 ] && return "$rc"
-      local prot rules
-      if prot="$(gh api "repos/$(_fgh_slug)/branches/${branch}/protection" 2>/dev/null)" \
-         && jq -e '.required_status_checks != null' <<<"$prot" >/dev/null 2>&1; then
-        echo "true"
-      elif rules="$(gh api "repos/$(_fgh_slug)/rules/branches/${branch}" 2>/dev/null)" \
-         && jq -e 'map(select(.type == "required_status_checks")) | length > 0' <<<"$rules" >/dev/null 2>&1; then
-        echo "true"
-      else
-        echo "false"
-      fi ;;
+      _fgh_enforcement_for_branch "$branch" ;;
     native_merge_queue)
       if _fgh_merge_queue >/dev/null 2>&1; then echo "true"; else echo "false"; fi ;;
     batched_merging)

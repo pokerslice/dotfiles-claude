@@ -1,6 +1,6 @@
 # Forge Port Interface
 
-Contract-Version: 1.1.0
+Contract-Version: 1.2.0
 
 A platform-neutral contract for code-host ("forge") operations: open a branch,
 propose a change, read the checks, read the reviews, land or enqueue it. Callers
@@ -364,6 +364,26 @@ get_required_authority
 
 <!-- operations:end -->
 
+## Required adapter hooks
+
+These are **not** CLI operations — no caller invokes them — but every adapter
+must define them, because the port asks them questions it cannot answer itself.
+They are listed here rather than left implicit for a concrete reason: the port
+originally *probed* for `_adapter_is_nowrite` with `declare -F … &&`, so an
+adapter that simply lacked it silently skipped the no-write branch and fell
+back into the bug that branch exists to prevent. A missing obligation must fail
+loudly, so the port now requires them (exit `2` when absent) and the conformance
+suite enumerates this list and asserts every adapter defines each one.
+
+<!-- adapter-hooks:begin -->
+
+| Hook | Question it answers |
+|---|---|
+| `_adapter_is_nowrite` | Is this adapter in no-write mode right now? (A **rejected** identity is not no-write.) |
+| `_adapter_enforcement_for_branch` | Does the platform enforce required status checks on *this* branch? Prints `true`/`false`. |
+
+<!-- adapter-hooks:end -->
+
 ## Capability declaration
 
 A harness that infers capability from the vendor's name will confidently use a
@@ -474,33 +494,74 @@ needs a lock added here first.
 > Extends REQ-480: the default branch is protected from direct changes, and this
 > port is the only sanctioned route by which a change lands on one.
 
-Before landing anything, `land_proposal` **reads the state of the change** and
-refuses to proceed when it is not landable:
+Before landing anything, `land_proposal` reads the proposal, then its checks and
+its reviews, and refuses to proceed when it is not landable.
+
+**The two verdicts are gated separately**, because only one of them is something
+a checks answer can speak to.
+
+### Review verdicts — never waived
 
 | Condition | Outcome |
 |---|---|
-| checks `failing` or `pending` | refused, exit `3` |
-| reviews `changes_requested` | refused, exit `3` |
-| checks or reviews could not be read | refused, exit `3` — an unreadable verdict is not a green one |
-| checks `none` (the platform reports no checks) | announced, allowed — "no CI configured" is a repository property, not a red signal; `required_checks_enforcement` is the separate question of whether checks are mandatory |
-| everything green | proceeds to the capability gate |
+| reviews `changes_requested` | **refused, exit `3` — unconditionally** |
+| reviews could not be read | **refused, exit `3` — unconditionally** |
+| reviews `approved`, `pending` or `none` | not a blocker — the contract does not require an approval to land |
 
-**The single exception is explicit delegation.** When the platform declares
-`required_checks_enforcement` on the target branch, the platform itself is the
-authority on whether the merge may proceed — it will refuse a merge its own
-rules forbid. In that case the port announces, in full, that the change is not
-green and that it is handing the decision to the platform, and proceeds. The
-platform then refuses, and that refusal is the caller's error.
+A review verdict is a **human decision**, and no machine answer waives it.
+`required_checks_enforcement` describes *status checks*: GitHub's
+`required_status_checks` says nothing whatsoever about
+`required_pull_request_reviews`, and on most well-governed repositories a merge
+with changes requested succeeds. Waiving a reviewer's veto on the strength of a
+checks answer silently replaces a human decision with a machine one, and
+announces a delegation that is false for reviews. If a platform's review
+enforcement ever needs consulting, that is its own capability — not this one.
+
+### Check verdicts — waivable only by the platform that will enforce them
+
+| Condition | Outcome |
+|---|---|
+| checks `failing` or `pending` | refused, exit `3`, unless enforcement is declared for the target branch |
+| checks could not be read | refused, exit `3`, unless enforcement is declared — an unreadable verdict is not a green one |
+| checks `none` | refused, exit `3`, unless enforcement is declared |
+| checks `passing` | proceeds to the capability gate |
+
+`none` is a block, not a pass. It is what "no CI configured" looks like — and
+equally what "CI has not started yet" looks like on a branch pushed seconds ago,
+since GitHub maps no-checks-reported onto `none` for both. So it is waivable
+only by a platform that will hold the merge until checks arrive, which is
+exactly the enforcement question.
+
+**The single exception is explicit delegation, and it covers checks only.**
+When the platform declares enforcement **for the branch being landed onto**, the
+platform is the authority on whether the checks permit the merge and will refuse
+if they do not. The port announces, in full, that the change is not green on
+checks and that it is handing the *checks* decision to the platform, then
+proceeds.
+
+### Enforcement is asked per branch
+
+Enforcement is a property of a **branch**, not of a repository: a project can
+protect `main` and leave `release/1.2` open. The gate therefore resolves the
+proposal's **target branch** and asks about *that* branch, through the required
+adapter hook `_adapter_enforcement_for_branch`. The `required_checks_enforcement`
+*capability* still answers for the default branch, because a capability
+declaration describes the repository — the two are different questions, and the
+gate must not substitute one for the other.
+
+If the proposal cannot be read at all, its target branch is unknown and the
+landing is refused (exit `3`): nothing about its state is known, so nothing
+about it is safe to assume.
 
 There is deliberately **no override flag**. A silent bypass is how a red change
-reaches a default branch, and an override nobody can see is the same thing with
-an extra step. A change that must land despite a red signal is a human decision
-made through the platform, not a switch on this command.
+reaches a protected branch, and an override nobody can see is the same thing
+with an extra step. A change that must land despite a red signal is a human
+decision made through the platform, not a switch on this command.
 
-Both branches are covered in the conformance suite, and the reference platform
-*enforces* the protection it declares — so the delegation path is tested against
-something that actually refuses, rather than something that merely claims it
-would.
+Every branch above is covered in the conformance suite, and the reference
+platform *enforces per branch* the protection it declares — so the delegation
+path is tested against something that actually refuses rather than something
+that merely claims it would.
 
 ## Capability gating at the port boundary
 
@@ -554,18 +615,23 @@ To add a platform adapter:
 1. Create `scripts/forge/<platform>.sh`.
 2. Implement `_adapter_<operation>` for every operation in the operation set, or
    omit it deliberately and accept the reserved exit `2`.
-3. Resolve every capability key from the platform's own answers. A table keyed
+3. Implement **every required adapter hook** (see that section). These are not
+   optional and there is no graceful degradation: the port requires them and the
+   conformance suite asserts them.
+4. Resolve every capability key from the platform's own answers. A table keyed
    by vendor name is a review rejection.
-4. Declare exactly one auth capability and a non-empty least-authority set.
-5. Take authority from ambient identity only; never read a credential from
-   configuration; never prompt.
-6. Add the platform's required coordinates to `scripts/forge/load-config.sh` and
+5. Declare exactly one auth capability and a non-empty least-authority set.
+6. Take authority from ambient identity only; never read a credential from
+   configuration; never prompt. Resolve three identity states, not two — a
+   rejected credential is a failure, not a no-write run.
+7. Add the platform's required coordinates to `scripts/forge/load-config.sh` and
    to the configuration table above.
-7. Run the conformance suite against it.
+8. Run the conformance suite against it.
 
 ## Version history
 
 | Version | Change |
 |---|---|
+| 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |

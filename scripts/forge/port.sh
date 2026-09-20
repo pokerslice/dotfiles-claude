@@ -28,7 +28,7 @@ source "${FORGE_PORT_DIR}/lib.sh"
 
 # The contract version this dispatcher implements. Must match the
 # Contract-Version line in docs/forge-port.md (validate-config.sh gates it).
-FORGE_CONTRACT_VERSION="1.1.0"
+FORGE_CONTRACT_VERSION="1.2.0"
 
 # The operations the contract declares. The normative list is the heading set in
 # docs/forge-port.md § Operation set; this registry is what the CLI dispatches,
@@ -359,7 +359,13 @@ land_proposal() {
   # declared". Both were false: the platform supports both, and the real reason
   # was that nobody had asked it. A no-write run announces its intention and
   # succeeds; it does not borrow the not-supported outcome to say so.
-  if declare -F _adapter_is_nowrite >/dev/null && _adapter_is_nowrite; then
+  # The hook is REQUIRED, not probed. `declare -F … &&` silently skipped this
+  # whole branch for an adapter that lacked the function, putting it straight
+  # back into the bug above — a missing obligation must fail loudly, not
+  # degrade quietly. The conformance suite enumerates the required hooks from
+  # the contract and asserts every adapter defines them.
+  _forge_require_adapter _adapter_is_nowrite || return $?
+  if _adapter_is_nowrite; then
     local nowrite_requested="land"
     [ "$enqueue" -eq 1 ] && nowrite_requested="enqueue"
     _forge_announce "no-write mode: capabilities were not resolved and nothing will be landed"
@@ -370,44 +376,91 @@ land_proposal() {
   fi
 
   # --- Landability gate -------------------------------------------------------
-  local enforced="false"
-  enforced="$(get_capability required_checks_enforcement)" || rc=$?
-  [ "$rc" -ne 0 ] && return "$rc"
+  #
+  # The proposal is read first, for its TARGET branch. Enforcement used to be
+  # asked about the repository's DEFAULT branch and then applied to whatever
+  # branch the proposal actually targets — so a red change onto release/1.2 was
+  # waved through on main's protection. Enforcement is a property of a branch,
+  # so it is asked about the branch being landed onto.
+  local prop_json prc=0 target=""
+  prop_json="$(get_proposal "$id")" || prc=$?
+  if [ "$prc" -ne 0 ]; then
+    echo "ERROR: refusing to land proposal ${id}: the proposal could not be read." >&2
+    echo "       Nothing about its state is known, so nothing about it is safe to assume." >&2
+    return 3
+  fi
+  target="$(jq -r '.target_branch // ""' <<<"$prop_json" 2>/dev/null || echo "")"
+  if [ -z "$target" ]; then
+    echo "ERROR: refusing to land proposal ${id}: its target branch could not be determined." >&2
+    return 3
+  fi
 
-  local check_verdict="unreadable" review_verdict="unreadable" blocked=""
+  _forge_require_adapter _adapter_enforcement_for_branch || return $?
+  local enforced="false"
+  enforced="$(_adapter_enforcement_for_branch "$target")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  case "$enforced" in
+    true|false) ;;
+    *) echo "ERROR: adapter '${FORGE_PLATFORM}' answered '$enforced' for enforcement on '${target}' (expected true/false)" >&2
+       return 1 ;;
+  esac
+
+  local check_verdict="unreadable" review_verdict="unreadable"
+  local blocked_checks="" blocked_reviews=""
   local checks_json reviews_json crc=0 rrc=0
   checks_json="$(get_checks "$id")" || crc=$?
   [ "$crc" -eq 0 ] && check_verdict="$(jq -r '.verdict // "unreadable"' <<<"$checks_json" 2>/dev/null || echo unreadable)"
   reviews_json="$(get_reviews "$id")" || rrc=$?
   [ "$rrc" -eq 0 ] && review_verdict="$(jq -r '.verdict // "unreadable"' <<<"$reviews_json" 2>/dev/null || echo unreadable)"
 
+  # Two separate verdicts, because only ONE of them is something a
+  # required-checks answer can speak to.
   case "$check_verdict" in
-    failing|pending) blocked="checks are ${check_verdict}" ;;
-    unreadable)      blocked="the checks could not be read" ;;
-    # 'none' means the platform reports no checks for this proposal. That is a
-    # property of the repository, not a red signal, so it is announced and
-    # allowed — required_checks_enforcement is the mechanism that makes checks
-    # mandatory, and it is asked about separately.
-    none) _forge_announce "the platform reports no checks on proposal ${id}" ;;
+    failing|pending) blocked_checks="checks are ${check_verdict}" ;;
+    unreadable)      blocked_checks="the checks could not be read" ;;
+    # 'none' is also what "CI has not started yet" looks like — a branch pushed
+    # seconds ago reports no checks, and GitHub maps no-checks-reported onto
+    # none. It is therefore a block like any other: waivable only by a platform
+    # that will hold the merge until checks arrive.
+    none)            blocked_checks="the platform reports no checks yet" ;;
   esac
   if [ "$review_verdict" = "changes_requested" ]; then
-    blocked="${blocked:+$blocked; }a reviewer requested changes"
+    blocked_reviews="a reviewer requested changes"
   elif [ "$review_verdict" = "unreadable" ]; then
-    blocked="${blocked:+$blocked; }the reviews could not be read"
+    blocked_reviews="the reviews could not be read"
   fi
 
-  if [ -n "$blocked" ]; then
+  # A HUMAN VETO IS NEVER WAIVED BY A MACHINE-CHECKS ANSWER.
+  #
+  # required_checks_enforcement answers a question about status checks —
+  # GitHub's required_status_checks says nothing whatsoever about
+  # required_pull_request_reviews, and on most well-governed repositories a
+  # merge with changes requested succeeds. Waiving the reviewer's veto on the
+  # strength of a checks answer silently overrode a human decision with a
+  # machine one, and announced a delegation that was false for reviews.
+  # If a platform's review enforcement ever needs to be consulted, that is its
+  # own capability, not this one.
+  if [ -n "$blocked_reviews" ]; then
+    echo "ERROR: refusing to land proposal ${id}: ${blocked_reviews}." >&2
+    echo "       checks=${check_verdict} reviews=${review_verdict} target=${target}" >&2
+    echo "       A review verdict is a human decision; required-checks enforcement does not" >&2
+    echo "       speak to it and cannot waive it. Resolve the review — there is no override flag." >&2
+    return 3
+  fi
+
+  if [ -n "$blocked_checks" ]; then
     if [ "$enforced" = "true" ]; then
-      # Explicit, announced delegation: the platform enforces required checks on
-      # the target branch, so it — not this port — is the authority on whether
-      # the merge may proceed, and it will refuse if it must.
-      _forge_announce "proposal ${id} is not green (${blocked}), but this platform declares required-checks enforcement"
-      _forge_announce "delegating the decision to the platform, which will refuse the merge if its own rules say so"
+      # Explicit, announced delegation — and ONLY about checks. The platform
+      # enforces required checks on this target branch, so it is the authority
+      # on whether the checks permit the merge, and it will refuse if they
+      # do not.
+      _forge_announce "proposal ${id} is not green on checks (${blocked_checks}), but the platform declares required-checks enforcement on '${target}'"
+      _forge_announce "delegating the CHECKS decision to the platform, which will refuse the merge if its own check rules say so"
     else
-      echo "ERROR: refusing to land proposal ${id}: ${blocked}." >&2
-      echo "       checks=${check_verdict} reviews=${review_verdict}" >&2
-      echo "       This platform does not declare required-checks enforcement on the target branch," >&2
-      echo "       so nothing but this refusal stands between a red change and the default branch." >&2
+      echo "ERROR: refusing to land proposal ${id}: ${blocked_checks}." >&2
+      echo "       checks=${check_verdict} reviews=${review_verdict} target=${target}" >&2
+      echo "       The platform declares no required-checks enforcement on '${target}'," >&2
+      echo "       so nothing but this refusal stands between a red change and that branch." >&2
       echo "       Fix the change, or get the enforcement declared — there is no override flag." >&2
       return 3
     fi

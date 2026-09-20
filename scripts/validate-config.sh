@@ -1094,7 +1094,11 @@ echo "== Forge port: no code-host access outside scripts/forge/ =="
 # quoted and leading-slash spellings; `az devops invoke --area git` is the raw
 # REST route into the code host that `az repos` would otherwise hide.
 forge_access_re='\bgh[[:space:]]+(pr|run|repo|release|workflow)[[:space:]]+[a-z-]+'
-forge_access_re="${forge_access_re}"'|\bgh[[:space:]]+api[[:space:]]+["'"'"']?/?repos/'
+# `[^|;&]*` between `api` and the route, because flags — and flags carrying
+# values — sit between them: `gh api -X PUT repos/o/r/pulls/1/merge` is exactly
+# the reach into the code host this scan exists to catch, and an "api then
+# route" pattern walked straight past it.
+forge_access_re="${forge_access_re}"'|\bgh[[:space:]]+api[^|;&]*[[:space:]"'"'"'/]repos/'
 forge_access_re="${forge_access_re}"'|\bgh[[:space:]]+api[[:space:]]+graphql'
 forge_access_re="${forge_access_re}"'|\baz[[:space:]]+repos[[:space:]]+[a-z-]+'
 forge_access_re="${forge_access_re}"'|\baz[[:space:]]+devops[[:space:]]+invoke[^\n]*--area[[:space:]]+git'
