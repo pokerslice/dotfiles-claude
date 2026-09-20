@@ -159,9 +159,9 @@ org-wide write, no packages.
   window for a few. Fleet-scale atomicity needs an external transactional lock.
 - **`query` is unsupported.** GitHub has no WIQL. Per the contract that must be
   reported as UNSUPPORTED (exit 2); the adapter currently returns an empty
-  result set with exit 0, which is a registered deviation — see "Known
-  deviations" in `docs/board-port.md`. Use `query_ready`, `list_items`,
-  `get_item` and `get_relations`.
+  result set with exit 0, which is a registered deviation tracked as **AB#526**
+  — see "Known deviations" in `docs/board-port.md`. Use `query_ready`,
+  `list_items`, `get_item` and `get_relations`.
 
 ## 9. Verify
 

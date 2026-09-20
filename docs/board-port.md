@@ -548,14 +548,15 @@ credential-free run, the other is a silent loss of write-back.
 ## Known deviations
 
 Observed non-conformance in the adapters this contract was written around.
-These are documented, not waived: the conformance suite reports them, and none
-of them is permitted in a new adapter.
+These are documented, not waived: the conformance suite reports them, each
+carries a tracked work item, and none of them is permitted in a new adapter.
 
 | Adapter | Operation | Contract requires | Observed | Disposition |
 |---|---|---|---|---|
-| `github` | `query` | UNSUPPORTED (`2`) — GitHub has no WIQL | exits `0` with `{"workItems": []}` and a warning | Real defect: a caller cannot distinguish "no matches" from "cannot query". Fails the live-lane conformance run. Fixing it is a behaviour change and out of AB#514's formalize-only scope. |
+| `github` | `query` | UNSUPPORTED (`2`) — GitHub has no WIQL | exits `0` with `{"workItems": []}` and a warning | **AB#526.** Real defect: a caller cannot distinguish "no matches" from "cannot query". Fails the live-lane conformance run. Fixing it is a behaviour change and out of AB#514's formalize-only scope. |
 | `azuredevops`, `github` | all | FAILED is `3` | FAILED collapses onto `2`, so FAILED and UNSUPPORTED are indistinguishable | Declared `@failure-vocabulary: legacy-exit2`. Permitted only for these two by `validate-config.sh`; a new adapter declaring it fails the gate. |
-| `azuredevops` | *(auth)* | a fallback credential run announces the fallback and its rotation obligation (REQ-524 clause 4) | `_resolve_auth` selects the PAT silently | Declared `@auth-capability: federated`; the announcement is a behaviour change, out of formalize-only scope. |
+| `azuredevops` | *(auth)* | a fallback credential run announces the fallback and its rotation obligation (REQ-524 clause 4) | `_resolve_auth` selects the PAT silently | **AB#527.** Declared `@auth-capability: federated`; the announcement is a behaviour change, out of formalize-only scope. |
+| `azuredevops` | `create_item` | an operation either performs or reports an outcome | aborts with `fields[@]: unbound variable` on bash 3.2 under `set -u` when no `--field` is given | **AB#528.** A robustness defect rather than a contract deviation, found while building the conformance suite. Not reachable on bash 4.4+; it is the same empty-array hazard `validate-config.sh` already gates for hooks. |
 
 ---
 
