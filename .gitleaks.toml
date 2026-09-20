@@ -8,28 +8,80 @@ useDefault = true
 # PAT sitting next to its own env-var identifier. generic-api-key requires a
 # key/api/token/secret/... word immediately adjacent, and "AZURE_DEVOPS_PAT"
 # contains none of those; the PAT's own shape (a 52-char base62-ish string) is
-# otherwise indistinguishable from a hex digest or base64 blob. Keying on the
-# identifier this repo actually uses (see secrets.env.example, forge.env) closes
-# that gap without turning into a bare-entropy rule that flags every hash in
-# tests/. Tuned against the live tree: sha1/sha256 hex in tests/ and base64 in
-# fixtures do not carry AZURE_DEVOPS_PAT=/FIGMA_PAT= next to them, so they don't
-# match; `gitleaks detect --config .gitleaks.toml` (history) and
-# `--no-git` (working tree) both come back clean on this repo as of writing.
+# otherwise indistinguishable from a hex digest or base64 blob. Keying on every
+# identifier this repo actually uses closes that gap without turning into a
+# bare-entropy rule that flags every hash in tests/:
+#   - AZURE_DEVOPS_PAT (secrets.env.example) and its CI-secret-variable sibling
+#     AZURE_DEVOPS_EXT_PAT (templates/board.env.example — literally
+#     instructs `export AZURE_DEVOPS_EXT_PAT=<pat>`, and board.env itself is
+#     committed, so this identifier sits in a real, non-gitignored file);
+#   - FIGMA_PAT (secrets.env.example) and FORGE_PAT (docs/forge-port.md's
+#     fallback-credential vocabulary, scripts/validate-config.sh's
+#     forge_cred_vars).
+# The identifier arm accepts an optional surrounding quote before the
+# separator (['"]?\s*[:=]\s*) so a JSON-quoted key — {"AZURE_DEVOPS_PAT": "…"}
+# — still matches; plain shell/dotenv (`KEY=value`) and TOML/INI (`KEY: value`
+# or `KEY = value`) all match too. KNOWN GAP, not silently overclaimed: a YAML
+# block scalar (`AZURE_DEVOPS_PAT: |` with the value indented on the FOLLOWING
+# line) does not match this identifier-adjacency shape and is not caught by
+# this rule — nothing in this repo's tracked config uses that form today.
+#
+# Leading \b is load-bearing, not decorative: without it the identifier arm
+# matches as a SUBSTRING of a longer one — e.g. a test fixture variable named
+# `FIXTURE_FORGE_PAT` would trip the FORGE_PAT arm (found the hard way: this
+# repo's own gitleaks-precommit.bats did exactly that until \b was added).
+# \b requires the character immediately before the identifier to be a
+# non-word character (or start-of-string), so `export FORGE_PAT=` matches but
+# `FIXTURE_FORGE_PAT=` does not.
+#
+# Tuned against the live tree: sha1/sha256 hex in tests/ and base64 in
+# fixtures do not carry any of these identifiers next to them, so they don't
+# match; `gitleaks detect --config .gitleaks.toml` (history) and `--no-git`
+# (working tree, run from the repo root — see gitleaks-precommit.bats for why
+# that matters to the allowlist below) both come back clean on this repo as of
+# writing. Verified stable across gitleaks 8.18.4 (CI's pin) and 8.30.1
+# (locally installed) — 18+ fixtures, identical results on both, including
+# keywords/secretGroup semantics.
 [[rules]]
 id = "azdo-figma-pat"
-description = "Azure DevOps / Figma personal access token assigned to its own identifier"
-regex = '''(?i)(AZURE_DEVOPS_PAT|FIGMA_PAT)\s*[:=]\s*['"]?([A-Za-z0-9]{52})['"]?'''
+description = "Azure DevOps / Figma / forge personal access token assigned to its own identifier"
+regex = '''(?i)\b(AZURE_DEVOPS(?:_EXT)?_PAT|FIGMA_PAT|FORGE_PAT)['"]?\s*[:=]\s*['"]?([A-Za-z0-9]{52})['"]?'''
 secretGroup = 2
 keywords = [
   "azure_devops_pat",
+  "azure_devops_ext_pat",
+  "figma_pat",
+  "forge_pat",
+]
+
+# generic-52-char-alnum above intentionally does NOT match a real Figma
+# token: Figma's own PATs are `figd_` + 40+ chars of [A-Za-z0-9_-] — the
+# underscore/hyphen break the alnum-only run, so they need their own shape.
+# No default gitleaks rule backs this up (verified: a figd_-shaped fixture
+# next to FIGMA_PAT= produces zero findings against `useDefault` alone).
+[[rules]]
+id = "figma-pat-native"
+description = "Figma personal access token (native figd_ shape)"
+regex = '''(?i)\bFIGMA_PAT['"]?\s*[:=]\s*['"]?(figd_[A-Za-z0-9_-]{40,})['"]?'''
+secretGroup = 1
+keywords = [
   "figma_pat",
 ]
 
-# Paths are ANCHORED (^...$) against the path gitleaks reports, which is
-# relative to --source: an unanchored substring match would also allowlist
-# e.g. some-other-dir/secrets.env.example or a future
-# vendor/thing/settings.example.json that is not this repo's documented
-# placeholder. Only the exact root-level files are ever exempt.
+# Paths are ANCHORED (^...$) against the path gitleaks reports: an unanchored
+# substring match would also allowlist e.g. some-other-dir/secrets.env.example
+# or a future vendor/thing/settings.example.json that is not this repo's
+# documented placeholder. Only the exact root-level files are ever exempt.
+#
+# Anchoring is only correct when gitleaks reports paths RELATIVE to the repo
+# root — i.e. every invocation (CI, the pre-commit hook, tests) must run with
+# --source . from the repo root, never an absolute --source path. An absolute
+# source makes gitleaks report absolute paths, which never match `^...$` here,
+# silently disabling this allowlist. board.env and forge.env are deliberately
+# NOT listed here (or in .gitignore — see scripts/validate-config.sh's
+# board.env/forge.env credential-scan loop instead): they are tracked
+# on purpose (REQ-524, coordinates only, never a credential), so a real PAT
+# accidentally landing in either must still be caught, not exempted.
 [allowlist]
 description = "Documented example/placeholder files — never contain real secrets"
 paths = [

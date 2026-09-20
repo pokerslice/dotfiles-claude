@@ -17,9 +17,19 @@
 #      which in ci.yml runs BEFORE gitleaks is downloaded.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
-# A syntactically-valid 52-char AzDO-PAT-shaped fixture. Not a real credential
-# — generated for this test file.
+# Syntactically-valid, RANDOM-looking fixtures. Not real credentials.
+#
+# Random, not sequential/low-complexity (e.g. "abc...XYZ"): gitleaks has a
+# built-in low-entropy/low-complexity suppression heuristic that silently
+# drops sequential-alphabet-shaped strings even when a rule's regex matches —
+# verified the hard way while building this file (a `figd_AbCdEfGh...` fixture
+# vacuously passed the "no leak" assertion for the wrong reason: gitleaks
+# never reported it at all, rule or no rule). Every fixture below was
+# generated with Python's `random`, not typed by hand.
 FIXTURE_PAT="iK2ZWeqhFWCEPyYngFb51yBMWXaSCrUZoL8g5ubbbPIa84yRnBUb"
+FIXTURE_EXT_PAT="L2m69I7wDdQGnMo6sFSYnvCeqmkfCXIxmEYupOYzBneBDtnhP0NR"
+FIXTURE_FORGE_PAT="vQ24rzYyoBezVQAa3DnIgwYbxTxaqK0jcBlreWjzRU0x5PKEkF24"
+FIXTURE_FIGD_PAT="figd_NxakieS4p6rwz5rktNRWihS7hyJPlJtG7A2oOFmJwbbY"
 
 setup() {
   TMP="$(mktemp -d)"
@@ -69,6 +79,56 @@ teardown() {
   [[ "$output" == *"azdo-figma-pat"* ]]
 }
 
+# security review B1: AZURE_DEVOPS_EXT_PAT (the CI-secret-variable identifier
+# templates/board.env.example literally instructs `export AZURE_DEVOPS_EXT_PAT=<pat>`)
+# tripped no rule before this fix.
+@test "AB#523 (B1): real .gitleaks.toml rule fires for AZURE_DEVOPS_EXT_PAT" {
+  command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed locally"
+  fixture="$TMP/fixture-ext"
+  mkdir -p "$fixture"
+  printf 'export AZURE_DEVOPS_EXT_PAT=%s\n' "$FIXTURE_EXT_PAT" >"$fixture/leak.env"
+  run gitleaks detect --no-git --source "$fixture" --config "${REPO_ROOT}/.gitleaks.toml" --no-banner -v
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"azdo-figma-pat"* ]]
+}
+
+@test "AB#523 (B1): real .gitleaks.toml rule fires for FORGE_PAT" {
+  command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed locally"
+  fixture="$TMP/fixture-forge"
+  mkdir -p "$fixture"
+  printf 'FORGE_PAT=%s\n' "$FIXTURE_FORGE_PAT" >"$fixture/leak.env"
+  run gitleaks detect --no-git --source "$fixture" --config "${REPO_ROOT}/.gitleaks.toml" --no-banner -v
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"azdo-figma-pat"* ]]
+}
+
+# security review A1: a JSON-quoted key ({"AZURE_DEVOPS_PAT": "<pat>"}) never
+# fired before this fix — the closing quote before the colon wasn't accounted
+# for in the identifier arm.
+@test "AB#523 (A1): real .gitleaks.toml rule fires for a JSON-quoted key" {
+  command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed locally"
+  fixture="$TMP/fixture-json"
+  mkdir -p "$fixture"
+  printf '{"AZURE_DEVOPS_PAT": "%s"}\n' "$FIXTURE_PAT" >"$fixture/leak.json"
+  run gitleaks detect --no-git --source "$fixture" --config "${REPO_ROOT}/.gitleaks.toml" --no-banner -v
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"azdo-figma-pat"* ]]
+}
+
+# security review B2: a REAL Figma token (figd_ + 40+ [A-Za-z0-9_-]) is a
+# different shape from the generic 52-char-alnum rule above — the underscore
+# breaks the alnum-only run, so azdo-figma-pat alone never catches it, and no
+# default gitleaks rule backs it up either. figma-pat-native is the fix.
+@test "AB#523 (B2): real .gitleaks.toml rule fires for a native figd_-shaped Figma token" {
+  command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed locally"
+  fixture="$TMP/fixture-figd"
+  mkdir -p "$fixture"
+  printf 'FIGMA_PAT=%s\n' "$FIXTURE_FIGD_PAT" >"$fixture/leak.env"
+  run gitleaks detect --no-git --source "$fixture" --config "${REPO_ROOT}/.gitleaks.toml" --no-banner -v
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"figma-pat-native"* ]]
+}
+
 @test "AB#523: real .gitleaks.toml rule does not false-positive on the documented placeholder shape" {
   command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed locally"
   fixture="$TMP/fixture-clean"
@@ -79,10 +139,19 @@ teardown() {
 }
 
 @test "AB#523: real .gitleaks.toml stays clean against this repo's own tree (history + working tree)" {
+  # security review L4: `cd` + `--source .` (relative), NOT an absolute
+  # --source path. An absolute path makes gitleaks report absolute file
+  # paths, which the anchored allowlist (`^secrets\.env\.example$` etc.)
+  # never matches — silently disabling it — and this run also then mirrors
+  # ci.yml's own invocations exactly, rather than a similar-but-different one.
+  # A populated real secrets.env would still legitimately fail this test if
+  # one exists inside the repo tree (the still-symlinked legacy layout can put
+  # one there); that is gitleaks doing its job, not a bug in this test.
   command -v gitleaks >/dev/null 2>&1 || skip "gitleaks not installed locally"
-  run gitleaks detect --source "${REPO_ROOT}" --config "${REPO_ROOT}/.gitleaks.toml" --redact --no-banner
+  cd "${REPO_ROOT}" || return 1
+  run gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
   [ "$status" -eq 0 ]
-  run gitleaks detect --no-git --source "${REPO_ROOT}" --config "${REPO_ROOT}/.gitleaks.toml" --redact --no-banner
+  run gitleaks detect --no-git --source . --config .gitleaks.toml --redact --no-banner
   [ "$status" -eq 0 ]
 }
 

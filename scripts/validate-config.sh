@@ -615,6 +615,24 @@ if [ "$hooks_found" -eq 0 ]; then
 fi
 command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck not installed; hook lint skipped locally (CI runs it)"
 
+# scripts/git-hooks/pre-commit is a REAL git hook (wired via `core.hooksPath`
+# by install.sh), not one of the home/hooks/ Claude Code PreToolUse hooks
+# above, so it's deliberately outside that loop's wiring-count check — but its
+# executable bit is exactly as load-bearing: git silently does not run a
+# hook file that isn't executable, so a commit-time `chmod -x` (or a checkout
+# that drops the bit) makes the secret-scan backstop inert with no error from
+# git at all. This is also, plainly: tracked tree code that runs automatically
+# on every commit git makes in this repo once install.sh has wired it up —
+# see docs/usage/integrity.md for that property stated for a reviewer, not
+# just asserted here for CI.
+echo "== git pre-commit hook is executable =="
+if [ -x scripts/git-hooks/pre-commit ]; then
+  echo "ok:   scripts/git-hooks/pre-commit is executable"
+else
+  echo "FAIL: scripts/git-hooks/pre-commit is missing or not executable — git silently runs nothing in its place"
+  fail=1
+fi
+
 # Every hook the shipped settings wire up must exist and be executable, and every
 # hook that exists should be wired up — an unreferenced hook is a mechanism
 # nobody is running.
@@ -1393,6 +1411,30 @@ for f in scripts/forge/port.sh scripts/forge/mock.sh scripts/forge/lib.sh; do
   fi
 done
 [ "$forge_cred" -eq 0 ] || fail=1
+
+# AB#523 security review: board.env (and its template) is committed the same
+# way forge.env is — coordinates only, per REQ-524 — but wasn't on this
+# credential-scan surface, so a real AZURE_DEVOPS_(EXT_)PAT landing in it
+# would pass this check even though it's a real, non-gitignored, tracked
+# file. Gitignoring board.env/templates/board.env.example was considered and
+# rejected: both are committed BY DESIGN (coordinates, never a credential —
+# REQ-524's own contract), and a .gitignore entry has no effect on a path git
+# already tracks anyway, so it would be a no-op that reads as a fix. The real
+# defenses are (1) this lint, independent of gitleaks, and (2) .gitleaks.toml's
+# azdo-figma-pat rule, which is keyed on these same identifiers regardless of
+# which file they show up in.
+echo "== Board config carries no credential =="
+board_cred=0
+for f in board.env templates/board.env*.example; do
+  [ -e "$f" ] || continue
+  if grep -qE "^[[:space:]]*(export[[:space:]]+)?(${forge_cred_vars})=" "$f"; then
+    echo "FAIL: $f assigns a credential variable — board config is coordinates only"
+    board_cred=1
+  else
+    echo "ok:   $f carries no credential"
+  fi
+done
+[ "$board_cred" -eq 0 ] || fail=1
 
 # The exit criterion of the forge port: no platform-specific code-host access
 # outside the adapters. The allowlist below is the calibration against today's

@@ -795,9 +795,30 @@ perms() {
 # still-symlinked machine."
 GIT_HOOKS_DIR="scripts/git-hooks"
 
-# A pre-existing core.hooksPath is only a real conflict if the directory it
-# names contains an actual hook (a file NOT ending .sample — those are git's
-# own inert templates, installed by every `git init`/worktree add and present
+# git resolves a RELATIVE core.hooksPath against the repository's top-level
+# working directory ($REPO_DIR) — never the caller's cwd. Getting this wrong
+# is a real clobber, not a theoretical one: security review reproduced it by
+# invoking install.sh from /tmp against a repo with core.hooksPath=.husky —
+# resolving ".husky" against /tmp (cwd) instead of $REPO_DIR made
+# hookspath_has_real_hook look at a directory that doesn't exist there, judge
+# "no real hook", and silently repoint (and thereby stop) a real Husky
+# install. An absolute path, or a `~`-prefixed one, is used as given (matching
+# git's own resolution rules); anything else is joined onto $REPO_DIR.
+resolve_hookspath() {
+  local dir="$1"
+  case "$dir" in
+    '') return 1 ;;
+    /*) printf '%s\n' "$dir" ;;
+    "~")   printf '%s\n' "$HOME" ;;
+    ~/*)   printf '%s\n' "$HOME/${dir#\~/}" ;;
+    *)     printf '%s\n' "$REPO_DIR/$dir" ;;
+  esac
+}
+
+# A pre-existing core.hooksPath (or git's own default hooks dir, when unset —
+# see install_git_hooks) is only a real conflict if the directory it names
+# contains an actual hook (a file NOT ending .sample — those are git's own
+# inert templates, installed by every `git init`/worktree add and present
 # whether or not anyone ever customised them). Treating "hooksPath is set" by
 # itself as a conflict would hard-fail install.sh on the common case where it
 # is explicitly pinned to git's own stock hooks dir (observed in the wild: git
@@ -806,8 +827,8 @@ GIT_HOOKS_DIR="scripts/git-hooks"
 # hook script is something a human deliberately set up and install.sh must not
 # silently override.
 hookspath_has_real_hook() {
-  local dir="$1" f
-  [ -n "$dir" ] || return 1
+  local dir f
+  dir="$(resolve_hookspath "$1")" || return 1
   [ -d "$dir" ] || return 1
   for f in "$dir"/*; do
     [ -e "$f" ] || continue
@@ -819,20 +840,53 @@ hookspath_has_real_hook() {
   return 1
 }
 
+# Names the real (non-.sample) hooks in a hookspath dir, one per line — used
+# to tell a human WHAT would be shadowed, not just that something would be.
+list_real_hooks() {
+  local dir f
+  dir="$(resolve_hookspath "$1")" || return 0
+  [ -d "$dir" ] || return 0
+  for f in "$dir"/*; do
+    [ -e "$f" ] || continue
+    case "$f" in
+      *.sample) continue ;;
+    esac
+    printf '%s\n' "$f"
+  done
+}
+
 install_git_hooks() {
   say "== Git hooks (secret-scan pre-commit) =="
   local want="$GIT_HOOKS_DIR" got
   got="$(git -C "$REPO_DIR" config --local --get core.hooksPath 2>/dev/null || true)"
   if [ "$got" = "$want" ]; then
     ok "core.hooksPath already set to $want"
-  elif [ -n "$got" ] && hookspath_has_real_hook "$got"; then
-    bad "core.hooksPath is already '$got' and holds a real hook — this repo has a custom git-hooks setup; resolve by hand, then re-run"
-  else
-    if [ -n "$got" ]; then
+  elif [ -n "$got" ]; then
+    if hookspath_has_real_hook "$got"; then
+      bad "core.hooksPath is already '$got' and holds a real hook — this repo has a custom git-hooks setup; resolve by hand, then re-run"
+      say "  shadowed: $(list_real_hooks "$got" | tr '\n' ' ')"
+    else
       say "  (core.hooksPath was '$got', which holds no real hook — safe to repoint)"
+      act "git config --local core.hooksPath $want"
+      do_apply && git -C "$REPO_DIR" config --local core.hooksPath "$want"
     fi
-    act "git config --local core.hooksPath $want"
-    do_apply && git -C "$REPO_DIR" config --local core.hooksPath "$want"
+  else
+    # UNSET is not "nothing to lose": git falls back to its own hooks dir
+    # (normally <repo>/.git/hooks; `--git-path` resolves the worktree-correct
+    # location), and commit signing, git-lfs's own hook, or another scanner
+    # may already live there. Repointing core.hooksPath would silently stop
+    # all of them running — same failure as the explicit-custom-value case
+    # above, just reached from the other branch, so it gets the same
+    # "resolve by hand" treatment rather than a silent override.
+    local default_hooks
+    default_hooks="$(git -C "$REPO_DIR" rev-parse --git-path hooks 2>/dev/null || true)"
+    if [ -n "$default_hooks" ] && hookspath_has_real_hook "$default_hooks"; then
+      bad "core.hooksPath is unset, but $default_hooks already holds a real hook — repointing it to $want would silently stop that hook running; move it under $want/ (or resolve by hand), then re-run"
+      say "  shadowed: $(list_real_hooks "$default_hooks" | tr '\n' ' ')"
+    else
+      act "git config --local core.hooksPath $want"
+      do_apply && git -C "$REPO_DIR" config --local core.hooksPath "$want"
+    fi
   fi
 
   if [ -x "$REPO_DIR/$want/pre-commit" ]; then

@@ -13,9 +13,11 @@ All agent files (`agents/**/*.md`), configuration templates (`settings.example.j
 - **ShellCheck** — validates shell scripts are correct and portable
 - **Config and agent lint** — ensures JSON parses and every agent has `name` + `description` frontmatter
 - **BATS requirement tests** — verifies behavior against requirement specifications
-- **gitleaks** — prevents secrets from landing in the repo, both in CI (a history scan plus a working-tree scan) and locally via a `pre-commit` hook that scans staged changes before a commit is even made (`scripts/git-hooks/`, wired by `scripts/install.sh`)
+- **gitleaks** — prevents secrets from landing in the repo, both in CI (a history scan plus a working-tree scan) and locally via a `pre-commit` hook that scans staged changes before a commit is even made (`scripts/git-hooks/pre-commit`, wired by `scripts/install.sh`)
 
 This means configuration changes are reviewed, tested, and auditable via git history.
+
+**`scripts/git-hooks/pre-commit` is tracked tree code that executes automatically on every commit** this repo's own `git` makes, once `install.sh` has pointed `core.hooksPath` at it — stated plainly here for a reviewer, not just asserted in the script's own comments. That auto-execution property is exactly what makes it useful as a secret-scan backstop, and exactly why its content is reviewed like any other change: it is not sandboxed, and it runs with the same permissions as the `git commit` invoking it. `scripts/validate-config.sh` asserts its executable bit stays set (a `chmod -x` — or a checkout that drops the bit — makes git silently run nothing in its place, with no error).
 
 ### Managed settings (non-overridable)
 

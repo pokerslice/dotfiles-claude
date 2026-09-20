@@ -44,7 +44,29 @@ if [ ! -f "$CONFIG" ]; then
   exit 0
 fi
 
-if ! gitleaks protect --staged --source "$REPO_ROOT" --config "$CONFIG" --redact --no-banner; then
+# `cd` + `--source .` (not `--source "$REPO_ROOT"`): .gitleaks.toml's allowlist
+# paths are ANCHORED (^exact/path$) against what gitleaks reports, which is
+# relative to --source. An absolute --source makes gitleaks report absolute
+# paths, silently disabling that allowlist — the same failure mode documented
+# in .gitleaks.toml's own header, and in ci.yml's invocations, which this
+# mirrors exactly on purpose.
+cd "$REPO_ROOT" || exit 0
+
+status=0
+output="$(gitleaks protect --staged --source . --config "$CONFIG" --redact --no-banner 2>&1)" || status=$?
+
+[ "$status" -eq 0 ] && exit 0
+
+printf '%s\n' "$output" >&2
+
+# Distinguish "ran fine, found a leak" from "gitleaks itself failed" by TEXT,
+# not exit code: verified empirically (gitleaks 8.18.4 and 8.30.1 both) that a
+# malformed .gitleaks.toml exits 1 — the SAME code as a real leak — so exit
+# code alone cannot tell them apart. A completed scan always prints its own
+# "leaks found: N" summary line, whether clean or dirty; a scanner error (bad
+# config, bad flags, internal panic) exits before ever reaching it, so that
+# line's presence is the reliable signal.
+if printf '%s' "$output" | grep -qi 'leaks found:'; then
   {
     echo ""
     echo "COMMIT BLOCKED: gitleaks found what looks like a secret in the staged"
@@ -54,7 +76,19 @@ if ! gitleaks protect --staged --source "$REPO_ROOT" --config "$CONFIG" --redact
     echo "to $CONFIG (^exact/path\$, never a bare substring) — do not bypass"
     echo "this hook with 'git commit --no-verify'."
   } >&2
-  exit 1
+else
+  # Deliberately fails CLOSED here, unlike the missing-binary/missing-config
+  # cases above: those are "the control isn't available", this is "the
+  # control ran and errored" — treating an error as "assume clean" would make
+  # a broken config a silent bypass, exactly what this hook exists to
+  # prevent. Fix the scanner/config, don't rerun blind.
+  {
+    echo ""
+    echo "COMMIT BLOCKED: gitleaks itself failed (exit $status) rather than reporting"
+    echo "clean or a leak (see its output above) — this usually means $CONFIG (or"
+    echo "this invocation) is broken, not that your changes are safe. Run:"
+    echo "    gitleaks protect --staged --source . --config $CONFIG -v"
+    echo "from $REPO_ROOT to see the real error, fix it, and retry."
+  } >&2
 fi
-
-exit 0
+exit 1
