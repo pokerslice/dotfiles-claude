@@ -88,7 +88,11 @@ _mock_state_writable() {
     [ -w "$MOCK_BOARD_STATE" ]
   else
     local dir; dir="$(dirname "$MOCK_BOARD_STATE")"
-    [ -d "$dir" ] && [ -w "$dir" ] || { [ ! -d "$dir" ] && [ -w "$(dirname "$dir")" ]; }
+    if [ -d "$dir" ]; then
+      [ -w "$dir" ]
+    else
+      [ -w "$(dirname "$dir")" ]
+    fi
   fi
 }
 
