@@ -463,22 +463,63 @@ fi
 # table in each file is read, and only up to its first non-table line — so a
 # migration-mapping table naming FUTURE agents (which by definition are not yet
 # on disk) sits below it without failing this check.
+#
+# Emptiness is checked PER FILE, not on the union. A header renamed to
+# '| Classification | Agents |' still leaves the other files' names in the union,
+# so a union-only check reports success while silently validating nothing in the
+# file that drifted — the check would decay exactly like the prose it replaced.
+# An extractor that finds no table in a file it was pointed at has drifted, and
+# that is a failure in itself.
 echo "== Dispatch tables route only to agents that exist =="
-dispatch_names="$(
-  {
-    awk -F'|' '/^\| *Classification *\| *Agent\(s\) *\|/ {f=1; next}
-               f && /^\|/ {print $3}
-               f && !/^\|/ {exit}' home/agents/orchestration/orchestrator.md
-    awk -F'|' '/^\| *Agent *\| *Consumes *\| *Produces *\|/ {f=1; next}
-               f && /^\|/ {print $2}
-               f && !/^\|/ {exit}' docs/agent-conventions.md
-    while IFS= read -r -d '' dispatch_md; do
-      awk -F'|' '/^\| *Classification *\| *Agent\(s\) *\|/ {f=1; next}
-                 f && /^\|/ {print $3}
-                 f && !/^\|/ {exit}' "$dispatch_md"
-    done < <(find home/skills -name 'dispatch.md' -print0 2>/dev/null)
-  } | tr ',' '\n' | tr -d ' `' | grep -vE '^-*$' | LC_ALL=C sort -u
-)"
+dispatch_tmp="$(mktemp)"
+dispatch_drift=0
+
+# The two table shapes, as separate literal awk programs: passing these regexes
+# through `awk -v` would make them dynamic regexes, where the backslash escapes
+# are consumed at string-assignment time and the match silently stops working.
+_extract_classification_table() {
+  awk -F'|' '/^\| *Classification *\| *Agent\(s\) *\|/ {f=1; next}
+             f && /^\|/ {print $3}
+             f && !/^\|/ {exit}' "$1"
+}
+_extract_consumes_table() {
+  awk -F'|' '/^\| *Agent *\| *Consumes *\| *Produces *\|/ {f=1; next}
+             f && /^\|/ {print $2}
+             f && !/^\|/ {exit}' "$1"
+}
+
+# _record_dispatch <file> <raw-column-text>
+_record_dispatch() {
+  local label="$1" raw="$2" names
+  names="$(printf '%s\n' "$raw" | tr ',' '\n' | tr -d ' `' | grep -vE '^-*$' | grep -v '^$')"
+  if [ -z "$names" ]; then
+    echo "FAIL: $label has no parsable dispatch table — its header has drifted from"
+    echo "      what this check extracts, so nothing in it is being validated"
+    dispatch_drift=1
+    return
+  fi
+  printf '%s\n' "$names" >>"$dispatch_tmp"
+}
+
+for df in home/agents/orchestration/orchestrator.md docs/agent-conventions.md; do
+  if [ ! -f "$df" ]; then
+    echo "FAIL: dispatch source $df not found"
+    dispatch_drift=1
+  fi
+done
+[ -f home/agents/orchestration/orchestrator.md ] && _record_dispatch \
+  home/agents/orchestration/orchestrator.md \
+  "$(_extract_classification_table home/agents/orchestration/orchestrator.md)"
+[ -f docs/agent-conventions.md ] && _record_dispatch \
+  docs/agent-conventions.md \
+  "$(_extract_consumes_table docs/agent-conventions.md)"
+while IFS= read -r -d '' dispatch_md; do
+  _record_dispatch "$dispatch_md" "$(_extract_classification_table "$dispatch_md")"
+done < <(find home/skills -name 'dispatch.md' -print0 2>/dev/null)
+
+dispatch_names="$(LC_ALL=C sort -u "$dispatch_tmp")"
+rm -f "$dispatch_tmp"
+[ "$dispatch_drift" -eq 0 ] || fail=1
 if [ -z "$dispatch_names" ]; then
   echo "FAIL: found no dispatch table to validate — the extraction has drifted from the tables"
   fail=1
@@ -606,6 +647,24 @@ elif jq -e '(.protected | type == "array") and (.protected | length > 0)
 else
   echo "FAIL: .claude/gate.json needs a non-empty 'protected' array of glob strings"
   fail=1
+fi
+
+# verify_allowlist is OPTIONAL (absent = no headless drain may run a verify
+# command here, which is the safe default). But a malformed one is worse than a
+# missing one: /drain's headless check reads it with `.verify_allowlist[]? |
+# select(type=="string")`, so a string-instead-of-array or a list with a
+# non-string entry silently yields FEWER allowed prefixes — never an error. The
+# allowlist would appear to be in force while authorizing nothing, or worse,
+# appear absent and block every item.
+if [ -f .claude/gate.json ] && jq -e 'has("verify_allowlist")' .claude/gate.json >/dev/null 2>&1; then
+  if jq -e '(.verify_allowlist | type == "array") and (.verify_allowlist | length > 0)
+            and (.verify_allowlist | map(type == "string" and length > 0) | all)' \
+       .claude/gate.json >/dev/null 2>&1; then
+    echo "ok:   .claude/gate.json declares $(jq '.verify_allowlist | length' .claude/gate.json) verify_allowlist prefixes"
+  else
+    echo "FAIL: .claude/gate.json 'verify_allowlist' must be a non-empty array of non-empty strings"
+    fail=1
+  fi
 fi
 
 # scripts/record-verification.sh's TAP parser only recognizes a requirement ID

@@ -5,5 +5,12 @@
     ".github/**",
     "board.env",
     "forge.env"
+  ],
+  "verify_allowlist": [
+    "bats",
+    "/opt/homebrew/bin/bash /opt/homebrew/bin/bats",
+    "shellcheck",
+    "bash scripts/validate-config.sh",
+    "/opt/homebrew/bin/bash scripts/validate-config.sh"
   ]
 }

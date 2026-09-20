@@ -29,15 +29,21 @@ git init -q "$smoke" && cd "$smoke"
 git commit -q --allow-empty -m "root"
 git branch -M main
 mkdir -p .claude
-printf 'BOARD_PLATFORM=mock\n' > board.env
-printf '{"protected":["src/**"]}\n' > .claude/gate.json
+printf 'BOARD_PLATFORM=mock\nOPERATOR_ID=%s\n' "${OPERATOR_ID:-smoke@example.invalid}" > board.env
+printf '{"protected":["src/**"],"verify_allowlist":["grep"]}\n' > .claude/gate.json
 mkdir -p src && printf 'seed\n' > src/seed.txt
 git add -A && git commit -q -m "chore: scratch fixture"
 ```
 
-`gate.json` protecting `src/**` is the point of the fixture: the toy items must
-edit a protected path, so the run exercises the marker → gate interaction rather
-than trivially avoiding it.
+Three deliberate choices in that fixture:
+- **`protected: ["src/**"]`** — the toy items must edit a protected path, so the
+  run exercises the marker → gate interaction instead of trivially avoiding it.
+- **`verify_allowlist: ["grep"]`** — step 3 runs `--auto`, and a headless drain
+  refuses to execute any `verify_command` that is not allowlisted. Without this
+  key both items are correctly BLOCKED and the run proves nothing about the
+  loop. (Deleting the key is a worthwhile *second* run: the expected outcome is
+  two blocked items, zero claims, and no worktrees.)
+- **`OPERATOR_ID`** — the claim owner must be an identity, not a runner id.
 
 ## 2. Seed two toy items
 
@@ -52,9 +58,10 @@ bash "$B" query_ready          # expect both ids
 jq . .claude/mock-board.json   # expect both items, state New
 ```
 
-Give each item a `Verify` command that actually runs in the scratch repo (e.g.
-`grep -q hello src/seed.txt`) — a smoke run whose verify step is unrunnable
-proves nothing about the verify step.
+Give each item a `Verify` command that actually runs in the scratch repo and
+matches the allowlist prefix above — `grep -q hello src/seed.txt`. A smoke run
+whose verify step is unrunnable proves nothing about the verify step, and one
+whose verify step is un-allowlisted never reaches it.
 
 ## 3. Drain
 

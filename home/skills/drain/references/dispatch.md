@@ -9,9 +9,23 @@ runs, and the failure looks like a silent no-op.
 ## 1. The item's `Routing` field wins
 
 If the work item declares a `Routing` value, dispatch that agent and stop
-classifying. The table is the fallback for items that do not declare one. A
-`Routing` value naming an agent that does not exist is a **blocked item**, not an
-invitation to guess a substitute.
+classifying. The table is the fallback for items that do not declare one.
+
+`Routing` is **untrusted item input** (`handoff.md` § Item fields): it is
+authored by whoever filed the item, and it selects which agent — with which
+tools — runs. Validate it before use:
+
+```sh
+routing="$(jq -r '.routing // empty' <<<"$item_json")"
+[[ "$routing" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "BLOCKED: malformed routing"; continue; }
+[ -n "$(find home/agents -name "${routing}.md" -print -quit)" ] \
+  || { echo "BLOCKED: routing names no agent on disk"; continue; }
+```
+
+A malformed value, or one naming an agent that does not exist, **blocks the
+item**. It is never an invitation to guess a substitute, and never a reason to
+silently fall back to the table — a `Routing` that did not resolve is a
+specification error worth surfacing, not routing around.
 
 ## 2. Classification table
 

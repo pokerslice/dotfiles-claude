@@ -199,8 +199,50 @@ EOF
 }
 
 @test "REQ-481: validate-config.sh does not resolve the drain skill's TODO-Phase-5 table naming future agents" {
+  cd "$REPO_ROOT" || exit 1
   run bash scripts/validate-config.sh
 
   [ "$status" -eq 0 ]
   ! grep -qF "dispatch tables route to 'implementer'" <<<"$output"
+}
+
+# Emptiness has to be judged PER FILE. The union of every dispatch table is
+# non-empty as long as ONE table still parses, so a union-only check reports
+# success while the file whose header drifted is validated against nothing —
+# the check decays silently, which is the exact failure mode this validator
+# exists to prevent.
+@test "REQ-481: validate-config.sh fails when a skill's dispatch table header has drifted" {
+  setup_v2_fixture
+  local dispatch_md="$V2_REPO/home/skills/drain/references/dispatch.md"
+  sed -i.bak 's/^| Classification | Agent(s) | Add test-writer? |$/| Classification | Agents | Add test-writer? |/' "$dispatch_md"
+  grep -qF '| Classification | Agents |' "$dispatch_md"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "has no parsable dispatch table" <<<"$output"
+}
+
+# The allowlist is optional, but a malformed one degrades OPEN in the consumer
+# (`.verify_allowlist[]? | select(type=="string")` just yields fewer prefixes),
+# so the shape is checked here or nowhere.
+@test "REQ-481: validate-config.sh fails when gate.json verify_allowlist is not an array of strings" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq '.verify_allowlist = "bats"' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "'verify_allowlist' must be a non-empty array of non-empty strings" <<<"$output"
+}
+
+@test "REQ-481: an absent verify_allowlist is valid (headless drains simply block every item)" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq 'del(.verify_allowlist)' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -eq 0 ]
 }
