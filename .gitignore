@@ -57,6 +57,12 @@ ide/
 debug/
 stats-cache.json
 
+# Gate evidence log (home/hooks/lib.sh). It belongs in ~/.claude, outside every
+# repo — this entry only matters on a machine still running the legacy
+# whole-repo symlink, where ~/.claude IS this tree and the hooks would otherwise
+# write session evidence straight into it.
+gate-log.jsonl
+
 # Daemon / job-runner runtime state (machine-specific, some 0600)
 daemon/
 daemon.lock
@@ -73,8 +79,18 @@ telemetry/
 # GitHub PR-status cache (machine-specific runtime artifact)
 gh-pr-status-cache.json
 
-# Local state created when Claude Code runs inside the repo itself
-.claude/
+# Local state created when Claude Code runs inside the repo itself.
+#
+# Written as '.claude/*' rather than '.claude/' so ONE file can be excepted:
+# .claude/gate.json is this repo's protected-path declaration, read by
+# home/hooks/gate-tracked-edit.sh. It is shared policy and must be tracked and
+# reviewed — an untracked gate.json protects only the machine that happens to
+# have a copy. The exception is deliberately narrow: .claude/wi-context.json is
+# per-session, per-worktree state and stays ignored, as does everything else
+# Claude Code drops in here (a directory matched by '.claude/*' is not
+# descended into, so nested runtime state stays ignored too).
+.claude/*
+!.claude/gate.json
 
 # OS
 .DS_Store

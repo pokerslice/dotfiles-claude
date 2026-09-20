@@ -1,0 +1,1178 @@
+#!/usr/bin/env bats
+# @verifies REQ-478
+# @verifies REQ-479
+# @verifies REQ-480
+#
+# Fixture-level coverage of the Phase 3 governance hooks. Each case is a piece
+# of hook-contract JSON on stdin and an exit code out: 0 allows the tool call,
+# 2 denies it with the reason on stderr.
+#
+# REQ-478 — edits to protected paths require an active work-item context
+# REQ-479 — every gate decision that blocks or bypasses work leaves evidence
+# REQ-480 — the default branch is protected from direct changes
+#
+# The requirement-tagged suites under tests/requirements/ are authored
+# separately; these are the mechanism's own fixtures.
+
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+HOOKS="${REPO_ROOT}/home/hooks"
+
+setup() {
+  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  export HOME="$FAKE_HOME"
+  WORK="$(mktemp -d)"; WORK="$(cd -P "$WORK" && pwd)"
+  # The override is an environment knob; a leaked one would silently turn every
+  # denial assertion into a vacuous pass.
+  unset CLAUDE_GATE_OVERRIDE
+  # Hermetic git: the guard resolves the default branch from config, and this
+  # machine's SYSTEM gitconfig (Xcode ships one setting init.defaultBranch=main)
+  # is not neutralized by HOME alone. Without this the fixtures assert against
+  # whatever the developer's toolchain happens to declare.
+  # (GIT_CONFIG_SYSTEM is not enough — Apple git ignores it; NOSYSTEM is honored
+  # by every git version in play.)
+  export GIT_CONFIG_GLOBAL="$FAKE_HOME/absent.gitconfig"
+  export GIT_CONFIG_NOSYSTEM=1
+  LOG="$FAKE_HOME/.claude/gate-log.jsonl"
+}
+
+teardown() {
+  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${WORK:-}" ] && rm -rf "$WORK"
+  true
+}
+
+# --- fixtures ---------------------------------------------------------------
+
+# A git project that declares protected paths, with one tracked commit so
+# worktrees can be added from it.
+mkproject() {
+  local r="$1"
+  mkdir -p "$r/.claude" "$r/home/hooks" "$r/scripts" "$r/docs"
+  git init -q "$r"
+  git -C "$r" config user.email tester@example.com
+  git -C "$r" config user.name Tester
+  git -C "$r" config commit.gpgsign false
+  printf '{"protected":["home/**","scripts/**",".github/**"]}\n' >"$r/.claude/gate.json"
+  printf 'x\n' >"$r/docs/readme.md"
+  git -C "$r" add -f .claude/gate.json docs/readme.md
+  git -C "$r" commit -q -m "fixture"
+}
+
+mkmarker() {
+  printf '{"id":"AB#500","branch":"%s"}\n' "${2:-feat/x}" >"$1/.claude/wi-context.json"
+}
+
+# A repository whose default branch is deliberately NOT 'main', published to a
+# local bare origin so origin/HEAD resolves the same way it does in a real clone.
+mkrepo_default() {
+  local r="$1" name="$2"
+  git init -q --bare -b "$name" "$r.origin.git"
+  git init -q -b "$name" "$r"
+  git -C "$r" config user.email tester@example.com
+  git -C "$r" config user.name Tester
+  git -C "$r" config commit.gpgsign false
+  git -C "$r" commit -q --allow-empty -m init
+  git -C "$r" remote add origin "$r.origin.git"
+  git -C "$r" push -q origin "$name"
+  git -C "$r" remote set-head origin -a >/dev/null
+}
+
+# --- hook drivers -----------------------------------------------------------
+
+gate() {  # gate <tool> <file-path>
+  printf '{"tool_name":"%s","tool_input":{"file_path":"%s"}}' "$1" "$2" \
+    | "$HOOKS/gate-tracked-edit.sh"
+}
+
+guard() {  # guard <cwd> <command>
+  local d="$1" c="$2"
+  printf '{"tool_name":"Bash","tool_input":{"command":%s}}' "$(jq -Rn --arg c "$c" '$c')" \
+    | ( cd "$d" && "$HOOKS/guard-default-branch.sh" )
+}
+
+session() {  # session <cwd>
+  printf '{"cwd":"%s","source":"startup"}' "$1" | "$HOOKS/session-context.sh"
+}
+
+log_lines() {
+  [ -f "$LOG" ] || { echo 0; return; }
+  wc -l <"$LOG" | tr -d ' '
+}
+
+# --- REQ-478: the protected-path gate ---------------------------------------
+
+@test "REQ-478: a project that declares no protected paths is not gated" {
+  R="$WORK/plain"
+  mkproject "$R"
+  rm "$R/.claude/gate.json"
+
+  run gate Edit "$R/home/hooks/anything.sh"
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+}
+
+@test "REQ-478: a protected edit without work-item context is denied and says how to get one" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+  grep -qF ".claude/wi-context.json" <<<"$output"
+  grep -qF "CLAUDE_GATE_OVERRIDE=1" <<<"$output"
+}
+
+@test "REQ-478: a protected edit with an active work-item context is allowed" {
+  R="$WORK/gated"
+  mkproject "$R"
+  mkmarker "$R"
+
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+
+  run gate Write "$R/scripts/new-thing.sh"
+  [ "$status" -eq 0 ]
+
+  run gate MultiEdit "$R/.github/workflows/ci.yml"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: a marker without a work-item id does not authorize the edit" {
+  R="$WORK/gated"
+  mkproject "$R"
+  printf '{"note":"I am working on something"}\n' >"$R/.claude/wi-context.json"
+
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-478: paths outside the protected set are never gated" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run gate Edit "$R/docs/readme.md"
+  [ "$status" -eq 0 ]
+  run gate Write "$R/README.md"
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+}
+
+@test "REQ-478: '**' protects nested paths but a single '*' does not cross a directory boundary" {
+  R="$WORK/globs"
+  mkproject "$R"
+  printf '{"protected":["scripts/*.sh"]}\n' >"$R/.claude/gate.json"
+
+  run gate Edit "$R/scripts/top.sh"
+  [ "$status" -eq 2 ]
+
+  mkdir -p "$R/scripts/boards"
+  run gate Edit "$R/scripts/boards/nested.sh"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: an inherited worktree without its own marker is a fresh checkpoint, not an inherited permission" {
+  R="$WORK/main-tree"
+  mkproject "$R"
+  mkmarker "$R"               # the ORIGINAL session's context, in the main tree
+
+  WT="$WORK/inherited"
+  git -C "$R" worktree add -q -b feat/inherited "$WT"
+  [ -f "$WT/.claude/gate.json" ]       # gate.json is tracked, so it travels
+  [ ! -f "$WT/.claude/wi-context.json" ]  # the marker does not
+
+  run gate Edit "$WT/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+}
+
+@test "REQ-478: a work-item context in one project does not authorize an edit in another" {
+  A="$WORK/project-a"
+  B="$WORK/project-b"
+  mkproject "$A"
+  mkproject "$B"
+  mkmarker "$A"
+
+  run gate Edit "$A/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+
+  run gate Edit "$B/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-478: the gate fails OPEN on a gate.json it cannot parse, and records the fault" {
+  R="$WORK/broken"
+  mkproject "$R"
+  printf '{"protected": [ , ]\n' >"$R/.claude/gate.json"
+
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+
+  run jq -e 'select(.event == "fault") | .reason' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: a gate.json without a 'protected' array fails open and records the fault" {
+  R="$WORK/shapeless"
+  mkproject "$R"
+  printf '{"paths":["home/**"]}\n' >"$R/.claude/gate.json"
+
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+  run grep -c '"event":"fault"' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: an explicit override allows the edit" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run env CLAUDE_GATE_OVERRIDE=1 bash -c \
+    "printf '{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$R/home/hooks/x.sh\"}}' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: the marker file itself is never gated, so a fully protected project can still acquire context" {
+  R="$WORK/allprotected"
+  mkproject "$R"
+  printf '{"protected":["**"]}\n' >"$R/.claude/gate.json"
+
+  run gate Write "$R/.claude/wi-context.json"
+  [ "$status" -eq 0 ]
+
+  run gate Write "$R/docs/readme.md"
+  [ "$status" -eq 2 ]
+}
+
+# --- REQ-479: the gate evidence log -----------------------------------------
+
+@test "REQ-479: denials, overrides and faults are recorded; routine allowances are not" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  gate Edit "$R/docs/readme.md" || true          # allowance: unprotected path
+  [ "$(log_lines)" -eq 0 ]
+
+  mkmarker "$R"
+  gate Edit "$R/home/hooks/x.sh" || true         # allowance: context present
+  [ "$(log_lines)" -eq 0 ]
+
+  rm "$R/.claude/wi-context.json"
+  gate Edit "$R/home/hooks/x.sh" || true         # denial
+  CLAUDE_GATE_OVERRIDE=1 gate Edit "$R/home/hooks/x.sh" || true  # override
+  printf 'not json\n' >"$R/.claude/gate.json"
+  gate Edit "$R/home/hooks/x.sh" || true         # fault
+
+  [ "$(log_lines)" -eq 3 ]
+  run grep -c '"event":"deny"' "$LOG";     [ "$output" = "1" ]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "1" ]
+  run grep -c '"event":"fault"' "$LOG";    [ "$output" = "1" ]
+}
+
+@test "REQ-479: every entry is one parseable JSON object naming when, which project, which path and why" {
+  R="$WORK/gated"
+  mkproject "$R"
+  gate Edit "$R/home/hooks/x.sh" || true
+
+  run jq -e --arg p "$R" '
+    (.ts | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+    and (.project == $p)
+    and (.path == "home/hooks/x.sh")
+    and (.reason | length > 0)
+    and (.event == "deny")' "$LOG"
+  [ "$status" -eq 0 ]
+
+  # one object per line, so the log is append-only and streamable
+  [ "$(wc -l <"$LOG" | tr -d ' ')" -eq 1 ]
+}
+
+@test "REQ-479: entries survive the session that produced them and keep their order" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  gate Edit "$R/home/hooks/first.sh" || true
+  gate Edit "$R/scripts/second.sh" || true
+  gate Edit "$R/home/hooks/third.sh" || true
+
+  run jq -rs '[.[].path] | join(",")' "$LOG"
+  [ "$output" = "home/hooks/first.sh,scripts/second.sh,home/hooks/third.sh" ]
+}
+
+@test "REQ-479: a gate-log that cannot be written never changes the decision" {
+  R="$WORK/gated"
+  mkproject "$R"
+  # An unwritable log, in the most total way available: the path is a directory,
+  # so no append can ever succeed regardless of the user's privileges.
+  mkdir -p "$LOG"
+
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+
+  run gate Edit "$R/docs/readme.md"
+  [ "$status" -eq 0 ]
+
+  run env CLAUDE_GATE_OVERRIDE=1 bash -c \
+    "printf '{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$R/home/hooks/x.sh\"}}' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-479: branch-guard denials are recorded in the same evidence log" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'git commit -m "wip"'
+  [ "$status" -eq 2 ]
+
+  run jq -e 'select(.hook == "guard-default-branch") | (.event == "deny") and (.detail | length > 0)' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+# --- REQ-480: the default-branch guard --------------------------------------
+
+@test "REQ-480: committing on the default branch is refused, and the denial advises branching" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'git commit -m "wip"'
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+  grep -qF "trunk" <<<"$output"
+  grep -qF "switch -c" <<<"$output"
+}
+
+@test "REQ-480: the default branch is resolved per repository, never hard-coded" {
+  # Two repos, two different default branch names, neither of them 'main'.
+  A="$WORK/repo-trunk"
+  mkrepo_default "$A" trunk
+  B="$WORK/repo-release"
+  git init -q -b release "$B"
+  git -C "$B" config user.email tester@example.com
+  git -C "$B" config user.name Tester
+  git -C "$B" config commit.gpgsign false
+  git -C "$B" config init.defaultBranch release   # no remote: the documented fallback
+  git -C "$B" commit -q --allow-empty -m init
+
+  run guard "$A" 'git commit -m x'
+  [ "$status" -eq 2 ]
+  run guard "$B" 'git commit -m x'
+  [ "$status" -eq 2 ]
+
+  # …and 'main' is not special: in repo A it is just another branch.
+  git -C "$A" switch -q -c main
+  run guard "$A" 'git commit -m x'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: committing on a non-default branch is allowed" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run guard "$R" 'git commit -m "real work"'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'git commit --amend --no-edit'
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+}
+
+@test "REQ-480: a push that would land on the default branch is refused in every spelling" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  for cmd in \
+    'git push origin trunk' \
+    'git push origin HEAD:trunk' \
+    'git push --force origin feat/thing:trunk' \
+    'git push origin +trunk' \
+    'git push origin :trunk' \
+    'git push origin refs/heads/trunk' \
+    'git push --all origin' \
+    'git push --mirror origin'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-480: a bare 'git push' is refused on the default branch and allowed on a feature branch" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'git push'
+  [ "$status" -eq 2 ]
+
+  git -C "$R" switch -q -c feat/thing
+  run guard "$R" 'git push'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'git push -u origin feat/thing'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'git push origin HEAD'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'git push origin v1.2.3'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: read-only git is never denied, even on the default branch" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in \
+    'git status' \
+    'git log --oneline -20' \
+    'git diff HEAD~1' \
+    'git show HEAD' \
+    'git branch -a' \
+    'git fetch origin' \
+    'git rev-parse --abbrev-ref HEAD' \
+    'git add -A' \
+    'git stash list'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+  [ "$(log_lines)" -eq 0 ]
+}
+
+@test "REQ-480: a non-git command that merely mentions committing is not denied" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'echo "git commit -m nope"'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'grep -rn "git push origin trunk" docs/'
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+}
+
+@test "REQ-480: a switch onto the default branch earlier in the same command is accounted for" {
+  # The hook runs BEFORE the command, so judging 'git switch trunk && git commit'
+  # by the branch currently checked out would wave it straight through.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run guard "$R" 'git switch trunk && git commit -m x'
+  [ "$status" -eq 2 ]
+
+  run guard "$R" 'git switch -c feat/other && git commit -m x'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: a commit in another repository reached by cd is judged against THAT repository" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  OTHER="$WORK/elsewhere"
+  mkrepo_default "$OTHER" develop
+  git -C "$OTHER" switch -q -c feat/safe
+
+  run guard "$OTHER" "cd $R && git commit -m x"
+  [ "$status" -eq 2 ]
+  run guard "$R" "cd $OTHER && git commit -m x"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: a repository whose default branch cannot be determined is not guessed at" {
+  R="$WORK/nodefault"
+  git init -q -b odd "$R"
+  git -C "$R" config user.email tester@example.com
+  git -C "$R" config user.name Tester
+  git -C "$R" config commit.gpgsign false
+  git -C "$R" config --unset init.defaultBranch 2>/dev/null || true
+  # No origin and no repo-local init.defaultBranch: guessing here would deny
+  # legitimate work in every local-only repo.
+  if [ -z "$(git -C "$R" config --get init.defaultBranch)" ]; then
+    run guard "$R" 'git commit -m x'
+    [ "$status" -eq 0 ]
+  else
+    skip "ambient init.defaultBranch is set in this environment"
+  fi
+}
+
+# --- SessionStart advisories ------------------------------------------------
+
+@test "session-context exits 0 and stays silent outside a git repository" {
+  run session "$WORK"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "session-context nudges about the default branch and a dirty tree, and changes nothing" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  printf 'scratch\n' >"$R/untracked.txt"
+
+  before_head="$(git -C "$R" rev-parse HEAD)"
+  before_status="$(git -C "$R" status --porcelain)"
+
+  run session "$R"
+  [ "$status" -eq 0 ]
+  grep -qF "default branch" <<<"$output"
+  grep -qF "dirty" <<<"$output"
+
+  [ "$(git -C "$R" rev-parse HEAD)" = "$before_head" ]
+  [ "$(git -C "$R" status --porcelain)" = "$before_status" ]
+}
+
+@test "session-context nudges when a gated project has no work-item marker, and when the marker is stale" {
+  R="$WORK/gated"
+  mkproject "$R"
+  git -C "$R" switch -q -c feat/current
+
+  run session "$R"
+  [ "$status" -eq 0 ]
+  grep -qF "wi-context.json" <<<"$output"
+
+  mkmarker "$R" feat/somewhere-else
+  run session "$R"
+  [ "$status" -eq 0 ]
+  grep -qF "stale marker" <<<"$output"
+
+  mkmarker "$R" feat/current
+  run session "$R"
+  [ "$status" -eq 0 ]
+  grep -qF "work-item context: AB#500" <<<"$output"
+}
+
+@test "session-context reports being behind the upstream it already knows about, without fetching" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" branch --set-upstream-to=origin/trunk trunk >/dev/null 2>&1
+
+  # advance origin from a second clone, then fetch ONCE here, in the fixture
+  C="$WORK/second"
+  git clone -q "$R.origin.git" "$C"
+  git -C "$C" config user.email tester@example.com
+  git -C "$C" config user.name Tester
+  git -C "$C" config commit.gpgsign false
+  git -C "$C" commit -q --allow-empty -m "later work"
+  git -C "$C" push -q origin trunk
+  git -C "$R" fetch -q origin
+
+  run session "$R"
+  [ "$status" -eq 0 ]
+  grep -qF "behind" <<<"$output"
+
+  # and the hook itself must not have moved the checkout forward
+  [ "$(git -C "$R" rev-list --count 'HEAD..origin/trunk')" -eq 1 ]
+}
+
+@test "session-context survives malformed stdin and a marker that is not JSON" {
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'definitely not json\n' >"$R/.claude/wi-context.json"
+
+  run bash -c "printf 'not json at all' | (cd '$R' && '$HOOKS/session-context.sh')"
+  [ "$status" -eq 0 ]
+  grep -qF "wi-context.json" <<<"$output"
+}
+
+# ---------------------------------------------------------------------------
+# Review round 2 — regressions for defects found by independent review. Each
+# case below was a VERIFIED bypass or false positive against the first
+# revision of these hooks, not a hypothetical.
+# ---------------------------------------------------------------------------
+
+@test "REQ-478: a symlink whose LEAF points at a protected file is judged as that file" {
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'x\n' >"$R/home/hooks/real.sh"
+  ln -s "$R/home/hooks/real.sh" "$R/docs/innocent.md"
+
+  run gate Edit "$R/docs/innocent.md"
+  [ "$status" -eq 2 ]
+  grep -qF "home/hooks/real.sh" <<<"$output"
+}
+
+@test "REQ-478: a symlink from OUTSIDE the project into a protected path is judged as that path" {
+  # The shape that matters: ~/.claude/CLAUDE.md is a symlink into the repo's
+  # home/CLAUDE.md, so editing the runtime alias edits the protected source.
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'y\n' >"$R/home/CLAUDE.md"
+  mkdir -p "$FAKE_HOME/.claude"
+  ln -s "$R/home/CLAUDE.md" "$FAKE_HOME/.claude/CLAUDE.md"
+
+  run gate Edit "$FAKE_HOME/.claude/CLAUDE.md"
+  [ "$status" -eq 2 ]
+  grep -qF "home/CLAUDE.md" <<<"$output"
+}
+
+@test "REQ-478: '..' through a non-existent directory is collapsed before matching" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run gate Write "$R/zz/../home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+
+  run gate Write "$R/zz/../docs/notes.md"
+  [ "$status" -eq 0 ]
+
+  run gate Write "$R/./home/./hooks/../hooks/x.sh"
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-478: a path that cannot be resolved at all fails CLOSED" {
+  R="$WORK/gated"
+  mkproject "$R"
+  ln -s "$R/docs/loop-b" "$R/docs/loop-a"
+  ln -s "$R/docs/loop-a" "$R/docs/loop-b"
+
+  run gate Edit "$R/docs/loop-a"
+  [ "$status" -eq 2 ]
+  grep -qF "could not be safely resolved" <<<"$output"
+}
+
+@test "REQ-478: a NotebookEdit is gated like any other edit" {
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run bash -c "printf '{\"tool_name\":\"NotebookEdit\",\"tool_input\":{\"notebook_path\":\"$R/home/a.ipynb\"}}' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 2 ]
+
+  run jq -e 'select(.path == "home/a.ipynb") | .event == "deny"' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-478: the settings wire NotebookEdit into the gate's matcher" {
+  run jq -e '[.hooks.PreToolUse[] | select(.hooks[].command | test("gate-tracked-edit"))]
+             | .[0].matcher | test("NotebookEdit")' "${REPO_ROOT}/home/settings.base.json"
+  [ "$status" -eq 0 ]
+}
+
+@test "the hooks contain no bash 4+ construct (macOS /bin/bash is 3.2 and fails OPEN on one)" {
+  run grep -rnE '^[^#]*(declare|local|typeset)[[:space:]]+-[A-Za-z]*A|^[^#]*(mapfile|readarray)[[:space:]]' \
+    "${REPO_ROOT}/home/hooks"
+  [ "$status" -ne 0 ]
+}
+
+@test "REQ-480: the guard still denies under bash 3.2, where a bash 4 construct would fail open" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  [ -x /bin/bash ] || skip "no /bin/bash on this platform"
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git commit -m x\"}}' | ( cd '$R' && /bin/bash '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}' | ( cd '$R' && /bin/bash '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: 'git checkout <ref> <pathspec>' is a content restore, not a branch switch" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  run guard "$R" 'git checkout trunk -- config.json && git commit -am "restore"'
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+
+  # Without the separator it is STILL a restore: verified against git 2.50.1,
+  # `git checkout trunk config.json` rewrites the file and never moves HEAD,
+  # because a branch switch takes exactly ONE positional ref. An earlier note
+  # here called that shape ambiguous — it is not.
+  run guard "$R" 'git checkout trunk config.json && git commit -am "restore"'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'git checkout trunk a.txt b.txt && git commit -am "restore"'
+  [ "$status" -eq 0 ]
+
+  # One positional ref and no pathspec IS a switch, and is denied.
+  run guard "$R" 'git checkout trunk && git commit -m x'
+  [ "$status" -eq 2 ]
+
+  # -b/-B/-c/-C create a branch, so a second positional is a start-point and the
+  # command is unambiguously a switch onto the NEW branch.
+  run guard "$R" 'git checkout -b feat/other trunk && git commit -m x'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: a leading env assignment with a QUOTED, whitespace-bearing value does not disable the guard" {
+  # Verified total bypass: whitespace tokenization split `FOO="a b"` into two
+  # words, the leading-assignment scan stopped at the second, the segment's
+  # leader was therefore never 'git', and the entire command was skipped.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in \
+    'GIT_AUTHOR_NAME="Jane Doe" git commit -m wip' \
+    'EDITOR="code --wait" git commit' \
+    'GIT_AUTHOR_NAME="Jane Doe" GIT_COMMITTER_NAME="Jane Doe" git commit -m wip' \
+    "GIT_AUTHOR_NAME='Jane Doe' git push origin trunk" \
+    'GIT_AUTHOR_NAME="Jane Doe" git push' \
+    'env GIT_AUTHOR_NAME="Jane Doe" git commit -m wip'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  git -C "$R" switch -q -c feat/thing
+  for cmd in \
+    'GIT_AUTHOR_NAME="Jane Doe" git commit -m wip' \
+    'EDITOR="code --wait" git commit' \
+    'GIT_AUTHOR_NAME="Jane Doe" git push -u origin feat/thing'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-478: a file_path containing a newline fails CLOSED" {
+  # `read` splits on the first line, so the tail of such a path silently
+  # vanished and a protected path reduced to an unprotected prefix.
+  R="$WORK/gated"
+  mkproject "$R"
+  json="$(jq -Rn --arg p "$R/home/hooks/x.sh
+/tmp/decoy" '{tool_name:"Edit", tool_input:{file_path:$p}}')"
+
+  run bash -c "printf '%s' '$json' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 2 ]
+  grep -qF "could not be safely resolved" <<<"$output"
+
+  run jq -e 'select(.event == "deny") | .reason | test("newline")' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-479: a QUOTED credential value is redacted whole" {
+  # The old regex stopped the value at the first whitespace, so
+  # GIT_TOKEN="a b" logged `GIT_TOKEN=[redacted] b"` — half the secret, kept.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'GIT_TOKEN="sec ret" AWS_KEY='"'"'x y z'"'"' git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  run grep -cE "sec ret|x y z" "$LOG"
+  [ "$status" -ne 0 ]
+  run jq -r '.detail' "$LOG"
+  grep -qF "GIT_TOKEN=[redacted] AWS_KEY=[redacted] git push origin trunk" <<<"$output"
+}
+
+@test "REQ-480: quotes around a refspec do not change the decision" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  git -C "$R" switch -q -c feat/thing
+
+  for cmd in \
+    'git push origin "trunk"' \
+    "git push origin 'HEAD:trunk'" \
+    'git push origin tr"unk"' \
+    'git push "--all" origin'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  run guard "$R" 'git push origin "feat/thing"'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: an explicit override is honored by the branch guard and recorded" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git commit -m x\"}}' | ( cd '$R' && CLAUDE_GATE_OVERRIDE=1 '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 0 ]
+
+  run jq -e 'select(.hook == "guard-default-branch") | .event == "override"' "$LOG"
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 1 ]
+}
+
+@test "REQ-479: without jq the hooks allow, say so loudly, and still record the fault" {
+  # Verified failure: with jq off PATH every hook exited 0 with no stderr and no
+  # log line — governance silently absent. The fallback record is built without
+  # jq, from static strings only.
+  BIN="$WORK/bin"
+  mkdir -p "$BIN"
+  for t in bash date mkdir git cat readlink dirname basename ls chmod grep sed wc tr head env; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$BIN/$t"
+  done
+  [ ! -e "$BIN/jq" ]
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run bash -c "printf '{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$R/home/hooks/x.sh\"}}' | env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 0 ]
+  grep -qF "jq is not on PATH" <<<"$output"
+  grep -qF "INERT" <<<"$output"
+
+  run bash -c "printf '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git commit -m x\"}}' | ( cd '$R' && env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/guard-default-branch.sh' )"
+  [ "$status" -eq 0 ]
+  grep -qF "INERT" <<<"$output"
+
+  run bash -c "printf '{}' | ( cd '$R' && env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/session-context.sh' )"
+  [ "$status" -eq 0 ]
+  grep -qF "INERT" <<<"$output"
+
+  # two fault records (the SessionStart advisory only warns), still valid JSONL
+  [ "$(log_lines)" -eq 2 ]
+  run jq -e -s 'length == 2 and all(.[]; .event == "fault" and (.reason | test("jq")))' "$LOG"
+  [ "$status" -eq 0 ]
+  run bash -c "ls -l '$LOG' | cut -c1-10"
+  [ "$output" = "-rw-------" ]
+}
+
+@test "REQ-479: the evidence log is created private (0600)" {
+  R="$WORK/gated"
+  mkproject "$R"
+  gate Edit "$R/home/hooks/x.sh" || true
+
+  run bash -c "ls -l '$LOG' | cut -c1-10"
+  [ "$output" = "-rw-------" ]
+}
+
+@test "REQ-479: a leading credential env-assignment is redacted from the recorded command" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'GITHUB_TOKEN=ghp_SUPERSECRETVALUE git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  run grep -c "ghp_SUPERSECRETVALUE" "$LOG"
+  [ "$status" -ne 0 ]
+  run jq -r '.detail' "$LOG"
+  grep -qF "GITHUB_TOKEN=[redacted]" <<<"$output"
+  grep -qF "git push origin trunk" <<<"$output"
+}
+
+@test "REQ-479: an oversized command is truncated so every record stays one atomic write" {
+  # 1904 bytes is the measured ceiling: a concurrency stress showed zero
+  # corruption at or below it and splicing above ~2 KB. The caps are set so even
+  # a worst-case record — one whose every character has to be JSON-escaped —
+  # stays under it.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+  big="$(head -c 9000 /dev/zero | tr '\0' 'A')"
+  quotes="$(head -c 9000 /dev/zero | tr '\0' '"')"
+
+  run guard "$R" "git push origin trunk # $big"
+  [ "$status" -eq 2 ]
+  run guard "$R" "git push origin trunk $quotes"
+  [ "$status" -eq 2 ]
+
+  [ "$(log_lines)" -eq 2 ]
+  run bash -c "awk '{ if (length(\$0) > m) m = length(\$0) } END { print m }' '$LOG'"
+  [ "$output" -lt 1904 ]
+  run jq -r '.detail' "$LOG"
+  grep -qF "...[truncated]" <<<"$output"
+}
+
+@test "REQ-479: 50 concurrent hooks each leave exactly one intact record" {
+  R="$WORK/gated"
+  mkproject "$R"
+  pad="$(head -c 4000 /dev/zero | tr '\0' 'Z')"
+
+  for n in $(seq 1 50); do
+    ( gate Edit "$R/home/f$(printf '%03d' "$n")-$pad.sh" >/dev/null 2>&1 || true ) &
+  done
+  wait
+
+  [ "$(log_lines)" -eq 50 ]
+  run jq -e -s 'length == 50 and all(.[]; .event == "deny" and .hook == "gate-tracked-edit")' "$LOG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.path' "$LOG" | sort -u | wc -l | tr -d ' ')" -eq 50 ]
+}
+
+@test "REQ-479: writing the work-item marker is itself recorded" {
+  # The marker is the one file the gate never blocks — writing one is how a
+  # session grants itself protected-path access. Leaving that the quietest path
+  # in the system would make forging a marker cheaper than the logged override.
+  R="$WORK/gated"
+  mkproject "$R"
+
+  run gate Write "$R/.claude/wi-context.json"
+  [ "$status" -eq 0 ]
+
+  run jq -e 'select(.path == ".claude/wi-context.json") | .event == "context"' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "session-context announces an active override FIRST and stops asserting enforcement" {
+  R="$WORK/gated"
+  mkproject "$R"
+  git -C "$R" switch -q -c feat/current
+
+  run bash -c "printf '{\"cwd\":\"$R\"}' | CLAUDE_GATE_OVERRIDE=1 '$HOOKS/session-context.sh'"
+  [ "$status" -eq 0 ]
+  grep -qF "CLAUDE_GATE_OVERRIDE=1 is set" <<<"$output"
+  grep -qF "BYPASSED" <<<"$output"
+  grep -qF "gate-log.jsonl" <<<"$output"
+  # the override banner is the first note, not a footnote
+  first="$(grep -m1 '^- ' <<<"$output")"
+  grep -qF "CLAUDE_GATE_OVERRIDE=1" <<<"$first"
+  # and nothing claims the gate is still enforcing
+  run grep -cF "will be denied" <<<"$output"
+  [ "$status" -ne 0 ]
+}
+
+@test "session-context on the default branch does not claim commits are refused while overridden" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run session "$R"
+  grep -qF "refused by guard-default-branch.sh" <<<"$output"
+
+  run bash -c "printf '{\"cwd\":\"$R\"}' | CLAUDE_GATE_OVERRIDE=1 '$HOOKS/session-context.sh'"
+  [ "$status" -eq 0 ]
+  run grep -cF "refused by guard-default-branch.sh" <<<"$output"
+  [ "$status" -ne 0 ]
+}
+
+@test "the shipped settings deny edit-tool writes to the governance layer's own state" {
+  # One ungated Edit of the generated settings.json, an installed hook, or the
+  # evidence log would disable every gate here — and the log that would have
+  # recorded it.
+  for entry in \
+    'Write(//**/.claude/settings.json)' \
+    'Edit(//**/.claude/settings.json)' \
+    'Write(//**/.claude/hooks/**)' \
+    'Edit(//**/.claude/hooks/**)' \
+    'Write(//**/.claude/gate-log.jsonl)' \
+    'Edit(//**/.claude/gate-log.jsonl)'
+  do
+    run jq -e --arg e "$entry" '.permissions.deny | index($e)' "${REPO_ROOT}/home/settings.base.json"
+    [ "$status" -eq 0 ] || { echo "missing deny entry: $entry"; return 1; }
+  done
+}
+
+@test "REQ-480: a BACKSLASH-ESCAPED space in an env prefix does not disable the guard" {
+  # Third instance of the same class: the scanner had no arm for '\', so the
+  # escaped space ended the value early, REST became 'b git commit …', the
+  # leader was not 'git', and the segment was skipped — verified exit 0 with no
+  # log entry. An earlier comment called this a deliberate limit; it was a bug.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in \
+    'FOO=a\ b git commit -m wip' \
+    'GIT_AUTHOR_NAME=Jane\ Doe git commit -m wip' \
+    'FOO=a\ b git push origin trunk' \
+    'GIT_AUTHOR_NAME=Jane\ Doe git push'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  git -C "$R" switch -q -c feat/thing
+  for cmd in \
+    'FOO=a\ b git commit -m wip' \
+    'FOO=a\ b git push -u origin feat/thing'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-480: an ESCAPED BACKSLASH ends the value, so the command that follows is not git" {
+  # 'FOO=a\\ b git commit' assigns 'a\' and then runs `b` with 'git commit' as
+  # ITS arguments — no commit happens, so an allowance is the correct decision,
+  # not a bypass. Asserting the decision, not the scanner's internals.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'FOO=a\\ b git commit -m wip'
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+
+  # …and a single-quoted value ending in a literal backslash still hands the
+  # command over intact, so it is judged.
+  run guard "$R" "FOO='a\\' git commit -m wip"
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-479: a backslash-escaped credential value is redacted whole" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'TOKEN=se\ cret git push origin trunk'
+  [ "$status" -eq 2 ]
+
+  run grep -c "cret" "$LOG"
+  [ "$status" -ne 0 ]
+  run jq -r '.detail' "$LOG"
+  [ "$output" = "TOKEN=[redacted] git push origin trunk" ]
+}
+
+# ---------------------------------------------------------------------------
+# Review round 5 — the fourth instance of the token-boundary class, at path
+# arguments, and the generalization that retires the class: one quote- and
+# backslash-aware scanner (hook_tokenize) feeds every parsing site.
+# ---------------------------------------------------------------------------
+
+@test "REQ-480: a repository path containing a space is judged, however the command names it" {
+  # Verified bypasses: `git -C "/tmp/x y/repo" commit` and
+  # `cd "/tmp/x y" && git commit` both exited 0 with no log entry, because
+  # whitespace tokenization turned the quoted path into fragments, the leader
+  # was never 'git', and the whole command was skipped.
+  mkdir -p "$WORK/x y"
+  R="$WORK/x y/repo"
+  mkrepo_default "$R" trunk
+  OUTSIDE="$WORK"          # judge from a cwd that is NOT the repo
+
+  for cmd in \
+    "git -C \"$R\" commit -m wip" \
+    "cd \"$R\" && git commit -m wip" \
+    "cd \"$WORK/x y\" && cd repo && git commit -m wip" \
+    "cd $WORK/x\\ y/repo && git commit -m wip" \
+    "git --git-dir=\"$R/.git\" commit -m wip" \
+    "git --work-tree=\"$R\" --git-dir=\"$R/.git\" commit -m wip" \
+    "git -C \"$R\" push origin trunk" \
+    "git -C '$R' push"
+  do
+    run guard "$OUTSIDE" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected denial for: $cmd (got $status)"; return 1; }
+  done
+
+  git -C "$R" switch -q -c feat/thing
+  for cmd in \
+    "git -C \"$R\" commit -m wip" \
+    "cd \"$R\" && git commit -m wip" \
+    "cd $WORK/x\\ y/repo && git commit -m wip" \
+    "git --git-dir=\"$R/.git\" commit -m wip" \
+    "git -C \"$R\" push -u origin feat/thing"
+  do
+    run guard "$OUTSIDE" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "REQ-480: a shell operator inside a quoted value does not split the command" {
+  # `FOO="a; b" git commit` used to be cut at the quoted ';', leaving a second
+  # fragment whose leader was not git — the same skip, one layer up from the
+  # token scanner.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" 'FOO="a; b" git commit -m x'
+  [ "$status" -eq 2 ]
+  run guard "$R" 'git commit -m "message with && and ; in it"'
+  [ "$status" -eq 2 ]
+
+  # …and the converse: a quoted operator inside a NON-git command must not
+  # manufacture a git command out of the tail. This was a live false positive.
+  run guard "$R" 'echo "x && git commit"'
+  [ "$status" -eq 0 ]
+  run guard "$R" 'echo "deploy; git push origin trunk"'
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: a redirection before the command, or between git and its subcommand, is seen through" {
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  run guard "$R" "> $WORK/out git commit -m x"
+  [ "$status" -eq 2 ]
+  run guard "$R" "git 2>&1 commit -m x"
+  [ "$status" -eq 2 ]
+  run guard "$R" "git commit -m x > $WORK/out 2>&1"
+  [ "$status" -eq 2 ]
+  run guard "$R" "git status > $WORK/out 2>&1"
+  [ "$status" -eq 0 ]
+}
+
+@test "the command scanner tokenizes like a shell, and is the only one" {
+  # Guards the generalization itself: one scanner, and no caller re-parsing.
+  run grep -c "read -r -a words" "${REPO_ROOT}/home/hooks/guard-default-branch.sh"
+  [ "$status" -ne 0 ]
+  run grep -rc "hook_unquote" "${REPO_ROOT}/home/hooks"
+  [ "$status" -ne 0 ]
+
+  run bash -c ". '${REPO_ROOT}/home/hooks/lib.sh'
+    hook_tokenize 'git -C \"/tmp/x y/repo\" commit -m \"a && b\"'
+    printf '%s|' \"\${HOOK_TOKENS[@]}\""
+  [ "$status" -eq 0 ]
+  [ "$output" = "git|-C|/tmp/x y/repo|commit|-m|a && b|" ]
+}
+
+@test "REQ-480: a large DENSE command is judged promptly, and still judged correctly" {
+  # Past the hook timeout a killed hook is a SILENT fail-open on exactly the
+  # largest commands, so these bounds are a correctness property, not a
+  # benchmark. The fixture is deliberately DENSE — ~2300 short lines rather than
+  # one long token — because that is the shape that hurt: cost scaled with the
+  # NUMBER of tokens, not their length (60 KB took ~32s, then ~15s, before the
+  # window fixed the per-read walk). Bounds are generous; they assert "not
+  # quadratic", nothing finer.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  dense=""
+  for i in $(seq 1 2300); do dense="$dense- item line number $i"$'\n'; done
+  [ "${#dense}" -gt 45000 ]   # ~2300 boundaries, ~50 KB — the shape that hurt
+
+  # (a) no git, no quote, no backslash: never scanned at all
+  start=$SECONDS
+  run guard "$R" "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "$dense")"
+  [ $((SECONDS - start)) -lt 5 ]
+  [ "$status" -eq 0 ]
+
+  # (b) the same size, but quote-bearing (an apostrophe in prose is ordinary),
+  #     so it takes the full scan
+  start=$SECONDS
+  run guard "$R" "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "${dense//item/it\'s}")"
+  [ $((SECONDS - start)) -lt 10 ]
+  [ "$status" -eq 0 ]
+
+  # (c) a large GIT command on the default branch is still denied, not lost
+  big="$(head -c 60000 /dev/zero | tr '\0' 'y')"
+  start=$SECONDS
+  run guard "$R" "git commit -m \"$big\""
+  [ $((SECONDS - start)) -lt 10 ]
+  [ "$status" -eq 2 ]
+}
+
+@test "REQ-480: the prefilter never skips a command that could assemble 'git'" {
+  # A command whose bytes cannot spell the token `git` is decided without
+  # parsing. That is only sound because assembling `git` from other bytes
+  # requires a quote or a backslash — every such form still reaches the scanner,
+  # and still denies. These four are the adversarial cases the shortcut is
+  # judged against.
+  R="$WORK/trunkrepo"
+  mkrepo_default "$R" trunk
+
+  for cmd in \
+    'gi\t commit -m x' \
+    'gi""t commit -m x' \
+    "gi''t commit -m x" \
+    'g"i"t commit -m x' \
+    'gi\t push origin trunk' \
+    '/usr/bin/git commit -m x'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 2 ] || { echo "prefilter skipped a real git command: $cmd (got $status)"; return 1; }
+  done
+
+  # …and the shapes it legitimately shortcuts are still allowed.
+  for cmd in \
+    'cat > /tmp/notes.md <<EOF' \
+    'make build && ./run.sh' \
+    'echo hello world'
+  do
+    run guard "$R" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allowance for: $cmd (got $status)"; return 1; }
+  done
+}
+
+@test "the scanner consumes runs, and consuming them changes no token" {
+  # Differential guard: the run-based scan must agree with a per-character
+  # reference on every quoting shape, in all three states, including tokens
+  # longer than one scan window.
+  ref="$WORK/ref.sh"
+  sed 's/^HOOK_SCAN_CHUNK=.*/HOOK_SCAN_CHUNK=1/' "${REPO_ROOT}/home/hooks/lib.sh" >"$ref"
+
+  pad="$(head -c 2000 /dev/zero | tr '\0' 'y')"
+  while IFS= read -r probe; do
+    [ -n "$probe" ] || continue
+    a="$(bash -c ". '$ref'; hook_tokenize \"\$1\"; printf '%s|' \${HOOK_TOKENS[@]+\"\${HOOK_TOKENS[@]}\"}" _ "$probe")"
+    b="$(bash -c ". '${REPO_ROOT}/home/hooks/lib.sh'; hook_tokenize \"\$1\"; printf '%s|' \${HOOK_TOKENS[@]+\"\${HOOK_TOKENS[@]}\"}" _ "$probe")"
+    [ "$a" = "$b" ] || { echo "window-size changed tokenization of: $probe"; echo "  chunk=1: $a"; echo "  default: $b"; return 1; }
+  done <<EOF
+git -C "/tmp/x y/repo" commit -m wip
+FOO="a; b" git commit -m x
+FOO=a\\ b git commit
+git commit -m 'single quoted; value'
+git commit -m "escaped \\" quote" && git push
+git commit -m $pad end
+git commit -m "$pad" end
+git commit -m '$pad' end
+EOF
+}
