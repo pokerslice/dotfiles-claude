@@ -26,8 +26,13 @@ _FAZ_REPO_JSON=""   # cached repository resource
 _FAZ_IDENTITY=""    # what the rejected identity WAS, for the diagnostic
 _FAZ_REJECT_REASON=""
 
+# The organisation URL for Azure DevOps REPOS, used only by `az repos` and
+# `az devops invoke --area git` below. The board-access scan matches the host
+# because the BOARD's adapter reaches work items through the same hostname;
+# nothing here touches a work item, and scripts/forge/ is the sanctioned
+# boundary for code-host access.
 _faz_org_url() {
-  echo "https://dev.azure.com/${FORGE_AZDO_ORG}"
+  echo "https://dev.azure.com/${FORGE_AZDO_ORG}"  # board-port-access-ok: code host, not board
 }
 
 _faz_common=()

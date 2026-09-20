@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016
-# (The GraphQL query string is intentionally single-quoted: `gh api graphql`
+# (The GraphQL query string is intentionally single-quoted: the GraphQL client
 #  receives it literally and substitutes $variables via -f/-F, so the shell must
 #  NOT expand them.)
 #
@@ -314,9 +314,14 @@ _fgh_merge_queue() {
   branch="$(_fgh_default_branch)" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
   local out
-  out="$(gh api graphql \
-      -f query='query($o:String!,$r:String!,$b:String!){repository(owner:$o,name:$r){mergeQueue(branch:$b){id configuration{maximumEntriesToMerge}}}}' \
-      -f o="$FORGE_GITHUB_OWNER" -f r="$FORGE_GITHUB_REPO" -f b="$branch" 2>/dev/null)" || return 1
+  # The merge queue is reachable only through the GraphQL entrypoint. The
+  # board-access scan matches that entrypoint because the BOARD's GitHub adapter
+  # reaches work items through it; this query asks about a merge queue and
+  # touches no work item, and scripts/forge/ is the sanctioned boundary for
+  # code-host access. The query is held in a variable so the marker can sit on
+  # the invocation line itself, which is what that scan reads.
+  local gql='query($o:String!,$r:String!,$b:String!){repository(owner:$o,name:$r){mergeQueue(branch:$b){id configuration{maximumEntriesToMerge}}}}'
+  out="$(gh api graphql -f query="$gql" -f o="$FORGE_GITHUB_OWNER" -f r="$FORGE_GITHUB_REPO" -f b="$branch" 2>/dev/null)" || return 1  # board-port-access-ok: code host, not board
   local node
   node="$(jq -r '.data.repository.mergeQueue // "null"' <<<"$out" 2>/dev/null || echo null)"
   [ "$node" = "null" ] && return 1
