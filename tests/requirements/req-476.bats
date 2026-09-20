@@ -163,7 +163,7 @@ teardown() {
   run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
   [ "$status" -eq 0 ]
 
-  jq '. + {"skipDangerousModePermissionPrompt": false, "someRandomKey": "x"}' \
+  jq '. + {"skipWorkflowUsageWarning": false, "someRandomKey": "x"}' \
     "$FAKE_HOME/.claude/settings.machine.json" >"$FAKE_HOME/.claude/settings.machine.json.tmp"
   mv "$FAKE_HOME/.claude/settings.machine.json.tmp" "$FAKE_HOME/.claude/settings.machine.json"
 
@@ -177,7 +177,7 @@ teardown() {
   [ "$status" -ne 0 ]
 
   # the base's value stands, not the overlay's attempted override
-  run jq -e '.skipDangerousModePermissionPrompt' "$FAKE_HOME/.claude/settings.json"
+  run jq -e '.skipWorkflowUsageWarning' "$FAKE_HOME/.claude/settings.json"
   [ "$output" = "true" ]
 }
 
