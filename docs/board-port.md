@@ -600,7 +600,6 @@ not the table itself.
 |---|---|---|---|---|
 | `azuredevops`, `github` | all | FAILED is `3` | FAILED collapses onto `2`, so FAILED and UNSUPPORTED are indistinguishable | Declared `@failure-vocabulary: legacy-exit2`. Permitted only for these two by `validate-config.sh`; a new adapter declaring it fails the gate. |
 | `azuredevops` | *(auth)* | a fallback credential run announces the fallback and its rotation obligation (REQ-524 clause 4) | `_resolve_auth` selects the PAT silently | **AB#527.** Declared `@auth-capability: federated`; the announcement is a behaviour change, out of formalize-only scope. |
-| `azuredevops` | `create_item` | an operation either performs or reports an outcome | aborts with `fields[@]: unbound variable` on bash 3.2 under `set -u` when no `--field` is given | **AB#528.** A robustness defect rather than a contract deviation, found while building the conformance suite. Not reachable on bash 4.4+; it is the same empty-array hazard `validate-config.sh` already gates for hooks. |
 
 <!-- contract:deviations:end -->
 

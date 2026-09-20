@@ -467,7 +467,7 @@ _adapter_create_item() {
     echo "    Type: $wit"
     echo "    Title: $title"
     [ -n "$description_html" ] && echo "    Description: $description_html"
-    for field in "${fields[@]}"; do
+    for field in ${fields[@]+"${fields[@]}"}; do
       echo "    Field: $field"
     done
     [ -n "$parent_id" ] && echo "    Parent: $parent_id"
@@ -485,7 +485,7 @@ _adapter_create_item() {
   fi
 
   # Add custom fields
-  for field in "${fields[@]}"; do
+  for field in ${fields[@]+"${fields[@]}"}; do
     local key="${field%%=*}"
     local value="${field#*=}"
     _ops+=("$(_azdo_add_op "/fields/$key" "$value")")
@@ -602,7 +602,7 @@ _adapter_update_item() {
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would update work item $work_item_id:"
     [ -n "$state" ] && echo "    System.State: $state"
-    for field in "${fields[@]}"; do
+    for field in ${fields[@]+"${fields[@]}"}; do
       echo "    Field: $field"
     done
     return 0
@@ -616,7 +616,7 @@ _adapter_update_item() {
     _ops+=("$(_azdo_add_op "/fields/System.State" "$state")")
   fi
 
-  for field in "${fields[@]}"; do
+  for field in ${fields[@]+"${fields[@]}"}; do
     local key="${field%%=*}"
     local value="${field#*=}"
     _ops+=("$(_azdo_add_op "/fields/$key" "$value")")
