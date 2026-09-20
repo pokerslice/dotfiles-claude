@@ -8,20 +8,37 @@
 #   - settings.example.json (sandbox enabled, filesystem + network allowlists)
 #     — CONSUMER-TEMPLATE-ONLY EVIDENCE. Since AB#498's source/runtime split,
 #     install.sh renders ~/.claude/settings.json from home/settings.base.json
-#     + the machine overlay, NOT from settings.example.json. Every
-#     `$SETTINGS`-scoped assertion below proves the template documents a
-#     sandbox posture a user could adopt manually — it does NOT prove any
-#     installed machine is sandboxed. See the waived assertion below (AB#534)
-#     for what actually ships.
-#   - home/settings.base.json — the actual installed source; used for the
-#     one assertion that legitimately holds there (autonomy preserved) and
-#     for the compliant-polarity assertion, waived pending AB#534, that
-#     states what REQ-380 actually requires of it.
+#     + the machine overlay, NOT from settings.example.json. These assertions
+#     prove the template documents a sandbox posture a user could adopt
+#     manually — they do NOT prove any installed machine is sandboxed. See
+#     the waived assertion below (AB#534) for what actually ships.
+#   - home/settings.base.json — the actual installed source; used for a
+#     regression check (autonomy preserved) and for the ONE assertion that
+#     states what REQ-380 actually requires of it (compliant polarity,
+#     waived pending AB#534).
 #   - managed-settings.example.json — a separate, still-directly-deployed
 #     governance artifact (`cp managed-settings.example.json
 #     /path/to/deployment/package/` per docs/usage/governance.md); untouched
-#     by the source/runtime split, so its assertions are unchanged.
-#   - docs/usage/sandboxing.md (documentation; unchanged)
+#     by the source/runtime split.
+#   - docs/usage/sandboxing.md (documentation).
+#
+# EVIDENCE-HARVEST NOTE (AB#520 round 3, both PR reviews on 82f2e72):
+# record-verification.sh's TAP parser attributes a Pass/Fail to REQ-380 from
+# EVERY test name that leads with "REQ-380:" — it doesn't distinguish "this
+# test proves REQ-380's acceptance criterion (sandboxed execution)" from
+# "this test happens to live in the REQ-380 file". With 21 of 22 REQ-380:
+# tests passing (everything except the one waived, compliant-polarity
+# assertion against the installed source), the harvest rolled REQ-380 up to
+# Pass regardless of the waiver — re-stamping Released/Pass over the manual
+# Failing downgrade. Only tests that assert the actual installed source's
+# sandbox posture may carry the "REQ-380:" evidence prefix; every
+# template/governance/doc test below is deliberately renamed to drop it (per
+# validate-config.sh's contract, a name may carry NO "REQ-NNN" substring at
+# all, or it must lead with "REQ-NNN:" — a name that references a
+# requirement without leading with its id is treated as a lint failure, not
+# as safely-unprefixed). This leaves exactly one "REQ-380:"-prefixed test in
+# this file — the waived one — so the rollup is honestly Fail until AB#534
+# lands and the skip is removed.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 SETTINGS="${REPO_ROOT}/settings.example.json"
@@ -29,56 +46,56 @@ BASE="${REPO_ROOT}/home/settings.base.json"
 MANAGED="${REPO_ROOT}/managed-settings.example.json"
 SANDBOX_DOC="${REPO_ROOT}/docs/usage/sandboxing.md"
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) is valid JSON" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json is valid JSON" {
   jq empty "$SETTINGS"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) has sandbox.enabled set to true" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json has sandbox.enabled set to true" {
   jq -e '.sandbox.enabled == true' "$SETTINGS"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) has sandbox.filesystem section" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json has sandbox.filesystem section" {
   jq -e '.sandbox.filesystem | type == "object"' "$SETTINGS"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) sandbox.filesystem.allowRead is a non-empty array" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json sandbox.filesystem.allowRead is a non-empty array" {
   jq -e '.sandbox.filesystem.allowRead | length > 0' "$SETTINGS"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) sandbox.filesystem.allowWrite is a non-empty array" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json sandbox.filesystem.allowWrite is a non-empty array" {
   jq -e '.sandbox.filesystem.allowWrite | length > 0' "$SETTINGS"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) has sandbox.network.allowedDomains" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json has sandbox.network.allowedDomains" {
   jq -e '.sandbox.network.allowedDomains | type == "array"' "$SETTINGS"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) network allowlist contains dev.azure.com" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains dev.azure.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^dev\.azure\.com$' <<<"$domains"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) network allowlist contains github.com" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains github.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^github\.com$' <<<"$domains"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) network allowlist contains raw.githubusercontent.com" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains raw.githubusercontent.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^raw\.githubusercontent\.com$' <<<"$domains"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) network allowlist contains objects.githubusercontent.com" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains objects.githubusercontent.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^objects\.githubusercontent\.com$' <<<"$domains"
 }
 
-@test "REQ-380: settings.example.json (consumer-template-only — see AB#534) network allowlist contains codeload.github.com" {
+@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains codeload.github.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^codeload\.github\.com$' <<<"$domains"
 }
 
-@test "REQ-380: home/settings.base.json permissions block is still present (autonomy preserved)" {
+@test "base regression (not sandbox-verification evidence): home/settings.base.json permissions block is still present (autonomy preserved)" {
   jq -e '.permissions.allow | length > 0' "$BASE"
   jq -e '.permissions.deny | length > 0' "$BASE"
 }
@@ -108,40 +125,40 @@ SANDBOX_DOC="${REPO_ROOT}/docs/usage/sandboxing.md"
   jq -e '.sandbox.enabled == true' "$BASE"
 }
 
-@test "REQ-380: managed-settings.example.json is valid JSON" {
+@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json is valid JSON" {
   jq empty "$MANAGED"
 }
 
-@test "REQ-380: managed-settings.example.json has sandbox.enabled set to true" {
+@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.enabled set to true" {
   jq -e '.sandbox.enabled == true' "$MANAGED"
 }
 
-@test "REQ-380: managed-settings.example.json has sandbox.network.allowedDomains" {
+@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.network.allowedDomains" {
   jq -e '.sandbox.network.allowedDomains | type == "array"' "$MANAGED"
 }
 
-@test "REQ-380: managed-settings.example.json network allowlist contains dev.azure.com" {
+@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains dev.azure.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$MANAGED")
   grep -qE '^dev\.azure\.com$' <<<"$domains"
 }
 
-@test "REQ-380: managed-settings.example.json network allowlist contains github.com" {
+@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains github.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$MANAGED")
   grep -qE '^github\.com$' <<<"$domains"
 }
 
-@test "REQ-380: docs/usage/sandboxing.md exists" {
+@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md exists" {
   [ -f "$SANDBOX_DOC" ]
 }
 
-@test "REQ-380: docs/usage/sandboxing.md documents filesystem isolation" {
+@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md documents filesystem isolation" {
   grep -qE 'filesystem.*isolation|Filesystem isolation' "$SANDBOX_DOC"
 }
 
-@test "REQ-380: docs/usage/sandboxing.md documents network isolation" {
+@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md documents network isolation" {
   grep -qE 'network.*isolation|Network isolation' "$SANDBOX_DOC"
 }
 
-@test "REQ-380: docs/usage/sandboxing.md documents blast-radius containment" {
+@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md documents blast-radius containment" {
   grep -qE 'blast.radius|blast-radius' "$SANDBOX_DOC"
 }
