@@ -4,6 +4,11 @@ How every specialist agent in `agents/**` consumes a work item and reports back.
 This is the shared contract referenced by each agent file and enforced by the
 orchestrator. Artifacts follow [work-item-schema.md](work-item-schema.md).
 
+> **Moved:** the handoff / completion-report block contract and the portable
+> standards below now live in `home/skills/drain/references/handoff.md`, which is
+> what `/drain` dispatches against. This file stays intact for the orchestrator's
+> parallel run and retires with it.
+
 ## What an agent works on
 
 Agents implement **Stories** (`AgilewithAgentSupport.AgentEnabledUserStory`), and

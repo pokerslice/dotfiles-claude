@@ -71,5 +71,5 @@ Branch = `main`, HEAD = `<sha>`, working tree clean — "ready for the next work
 - **Not automatic clearing.** This skill can't invoke `/clear`. Recommended ritual
   after a WI merges: **`/clear`** (reset context) then **`/new-wi`** (land on main).
 - **Landing only.** It deliberately does NOT pick or start the next work item. Once
-  you're on a clean main, ask to "work the backlog" / "pick up the next WI" to hand
-  off to the orchestrator.
+  you're on a clean main, ask to "work the backlog" / "pick up the next WI" — that
+  is `/drain`, which runs this procedure as its own preflight step.

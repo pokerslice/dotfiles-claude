@@ -451,10 +451,18 @@ else
 fi
 
 # A dispatch table naming an agent that does not exist routes work into a void:
-# the orchestrator reports a dispatch, nothing runs, and the failure looks like
-# a silent no-op rather than a missing file. Both tables that name agents are
-# checked — the orchestrator's classification table and the per-agent
-# specialization table in the shared consumption contract.
+# the caller reports a dispatch, nothing runs, and the failure looks like a
+# silent no-op rather than a missing file. Every table that names agents is
+# checked — the orchestrator's classification table, the per-agent
+# specialization table in the shared consumption contract, and (since the drain
+# skill took over the loop) every skill's references/dispatch.md.
+#
+# Skill dispatch tables are discovered rather than listed: a skill that adds its
+# own routing table must be covered the day it lands, not the day someone
+# remembers to add it here. Only the leading '| Classification | Agent(s) |'
+# table in each file is read, and only up to its first non-table line — so a
+# migration-mapping table naming FUTURE agents (which by definition are not yet
+# on disk) sits below it without failing this check.
 echo "== Dispatch tables route only to agents that exist =="
 dispatch_names="$(
   {
@@ -464,6 +472,11 @@ dispatch_names="$(
     awk -F'|' '/^\| *Agent *\| *Consumes *\| *Produces *\|/ {f=1; next}
                f && /^\|/ {print $2}
                f && !/^\|/ {exit}' docs/agent-conventions.md
+    while IFS= read -r -d '' dispatch_md; do
+      awk -F'|' '/^\| *Classification *\| *Agent\(s\) *\|/ {f=1; next}
+                 f && /^\|/ {print $3}
+                 f && !/^\|/ {exit}' "$dispatch_md"
+    done < <(find home/skills -name 'dispatch.md' -print0 2>/dev/null)
   } | tr ',' '\n' | tr -d ' `' | grep -vE '^-*$' | LC_ALL=C sort -u
 )"
 if [ -z "$dispatch_names" ]; then
