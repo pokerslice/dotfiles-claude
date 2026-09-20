@@ -63,15 +63,23 @@ if ! _has_credential; then
 fi
 
 # Every scan below is a `query` call. A platform whose `query` answers
-# "nothing matched" when it means "I cannot query" (UNSUPPORTED, exit 2) would
-# otherwise converge on a clean, empty report the board was never actually
-# read to produce — a false all-clear, worse than an error, because nobody
-# goes looking after one. UNSUPPORTED is therefore FATAL for the whole scan
-# (see _refuse_if_query_unsupported below), not a per-category skip: every
+# "nothing matched" when it means "I cannot query" (exit 2) would otherwise
+# converge on a clean, empty report the board was never actually read to
+# produce — a false all-clear, worse than an error, because nobody goes
+# looking after one. Exit 2 is therefore FATAL for the whole scan (see
+# _refuse_if_query_unsupported below), not a per-category skip: every
 # category issues the same kind of query, so if the platform can't answer one
-# it can't answer any of them. A genuine per-query FAILED (exit 3) stays a
-# per-category skip, same as before — that is a partial failure, not a
-# blanket "this platform cannot be queried this way".
+# it can't answer any of them.
+#
+# Exit 2 is not only UNSUPPORTED: both adapters shipping today (azuredevops,
+# github) declare `@failure-vocabulary: legacy-exit2`, which collapses FAILED
+# onto the same exit 2 (see docs/board-port.md "Known deviations"). The
+# refusal message below names both outcomes, so an expired-token or
+# 5xx-during-query debugging session isn't told the board has no query
+# language. The `[ "$rc" -ne 0 ] && return 0` per-category skip further down
+# exists for a genuine FAILED (exit 3) from some future
+# `@failure-vocabulary: strict` adapter — it does not fire for either adapter
+# shipping today, since legacy-exit2 never lets a real 3 reach this function.
 #
 # (This used to be a single upfront check against the contract's
 # known-deviations register — board_deviation_registered("$BOARD_PLATFORM",
@@ -83,9 +91,10 @@ fi
 _refuse_if_query_unsupported() {
   local rc="$1"
   [ "$rc" -eq 2 ] || return 0
-  echo "detect-candidates: refusing to report — the '${BOARD_PLATFORM:-azuredevops}' adapter's" >&2
-  echo "  'query' operation is UNSUPPORTED (exit 2). A scan here would report a board it" >&2
-  echo "  never actually read." >&2
+  echo "detect-candidates: refusing to report — the '${BOARD_PLATFORM:-azuredevops}' adapter" >&2
+  echo "  cannot answer 'query' (exit 2 — UNSUPPORTED or FAILED; this adapter declares" >&2
+  echo "  @failure-vocabulary: legacy-exit2, which collapses them). A scan here would" >&2
+  echo "  report a board it never actually read." >&2
   exit 3
 }
 

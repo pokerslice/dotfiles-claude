@@ -582,10 +582,17 @@ Observed non-conformance in the adapters this contract was written around.
 These are documented, not waived: the conformance suite reports them, each
 carries a tracked work item, and none of them is permitted in a new adapter.
 
-The table between the anchors is machine-readable, and it is read at runtime,
-not just by people: `board_deviation_registered <platform> <operation>` answers
-from it, so a caller can refuse to run rather than trust an operation this
-document says is broken.
+The table between the anchors is machine-readable: `validate-config.sh` parses
+it (gating on parseability, not on content) so a broken anchor or a mangled
+row fails CI rather than silently documenting nothing. It is human and CI
+documentation, not a runtime gate — no caller consults it to decide whether to
+proceed. `scripts/detect-candidates.sh`'s AB#526 postmortem is why: its
+refusal used to be one upfront call to `board_deviation_registered`, keyed to
+this table, and fixing the github adapter's registered defect silently deleted
+the row the guard depended on and disabled it for every platform without
+anyone touching the caller. Runtime refusal now lives at each call site,
+checking the adapter's actual exit code — the thing this table describes,
+not the table itself.
 
 <!-- contract:deviations:begin -->
 
