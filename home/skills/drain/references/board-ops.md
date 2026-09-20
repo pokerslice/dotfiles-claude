@@ -1,0 +1,182 @@
+# Board operations — modes, identities, claims, write-back
+
+Everything the drain does to the **work-item source**. All of it goes through
+the board port (`$BOARD`); the drain never calls a board CLI or MCP tool
+directly. Port results: **0** success, **1** skip/already-claimed, anything else
+STOP (see SKILL.md § Ports).
+
+## Modes
+
+Resolve in order; first hit wins.
+
+| Condition | Mode | Claim mechanism | Write-back |
+|---|---|---|---|
+| `board.env` at repo root | **board** | `claim_item` (compare-and-set) | `update_item` + `add_comment` |
+| else `docs/exec-plan.md` | **file** | Story heading state word | heading state word + PR URL |
+| else | **ephemeral** | in-session only | session summary |
+
+**Ephemeral mode is invalid for any repo with a non-empty `.claude/gate.json`.**
+Check before choosing it:
+```sh
+jq -e '(.protected // []) | length > 0' .claude/gate.json >/dev/null 2>&1 && echo "ephemeral FORBIDDEN"
+```
+Protected-path edits are authorized by a marker whose `id` must point at
+something a reviewer can later read. An in-session-only id points at nothing, so
+the marker becomes an unauditable self-grant — exactly what the edit gate exists
+to prevent. STOP and ask the operator for a `board.env` or a `docs/exec-plan.md`.
+
+When ephemeral **is** permitted (no gate.json, or an empty `protected` array),
+every synthesized id must be announced as synthetic in the §1 batch summary
+(e.g. `EPH-1 (session-local, not tracked anywhere)`), so nobody reads it as a
+real work item later.
+
+## File mode: use the template's literal state words
+
+`templates/exec-plan.md` defines Story headings as
+`### [New] STORY-<id>: <goal>` with states `New | InDevelopment | Deployed |
+Released`. The drain uses **those exact words**, never a shorthand token:
+
+| Step | Heading becomes |
+|---|---|
+| 2a claim | `[InDevelopment]` |
+| 2g write-back | `[Deployed]` |
+| §3 blocked, released | `[New]` |
+
+`Released` is the release process's, never the drain's. Commit the claim flip
+before working, so a crash leaves the claim visible in git.
+
+## Identities
+
+Two identities, different jobs. Conflating them is an HTTP 400.
+
+- **`OPERATOR_ID`** — the claim owner. Must be a **resolvable platform
+  identity** (a project member's email/UPN or display name), because the board
+  writes it to the assignment field and validates it server-side. Read it from
+  `board.env` (`OPERATOR_ID=…`), else the environment. **Missing ⇒ STOP**; do not
+  fall back to the runner id.
+- **`RUNNER_ID`** — `${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}`. The
+  session's identity, used for the marker, telemetry, and history attribution
+  only. A value like `host-84485` is **not** a platform identity and is rejected
+  as a claim owner with HTTP 400. Subagents inherit it.
+
+```sh
+bash "$BOARD" claim_item "$id" "$OPERATOR_ID"   # owner = identity
+# attribution for the runner is recorded separately in the item's history
+```
+
+## Live-board check
+
+The AzDO and GitHub adapters both degrade to **DRY-RUN** when credentials are
+absent, and DRY-RUN **returns exit 0** for claims and write-backs that never
+happened. A drain that trusts that exit code claims phantom items, writes
+markers for them, and reports a batch it never did. Probe once in preflight:
+
+```sh
+# probe_id: the FIRST id from query_ready (already validated ^[0-9]+$). If the
+# ready list is empty there is nothing to drain, so the batch ends here anyway —
+# never invent an id, and never probe with an id you are about to claim's
+# neighbour on the assumption it exists.
+probe_id="$(bash "$BOARD" query_ready | grep -m1 -E '^[0-9]+$')" || true
+[ -n "$probe_id" ] || { echo "no ready items — nothing to drain"; exit 0; }
+
+probe="$(bash "$BOARD" get_item "$probe_id" 2>&1)" || true
+grep -q 'DRY-RUN' <<<"$probe" && echo "board is in DRY-RUN — systemic blocker"
+jq -e '.id // .number' <<<"$probe" >/dev/null 2>&1 \
+  || echo "board did not return a parsable item — systemic blocker"
+```
+
+**The identity key is per-adapter.** The port returns the platform's own
+document: AzDO items carry `.id`, GitHub issues carry `.number`. Test for the
+key your adapter actually returns (the `.id // .number` above covers both
+shipped adapters) — a jq path that is simply absent on your platform fails the
+probe every time, which reads as "board is down" and stops every drain.
+
+A DRY-RUN or unauthenticated board is a **systemic blocker** (SKILL.md § 3): the
+drain stops, having claimed nothing. It is never a degraded mode to continue in.
+
+## Selection
+
+```sh
+bash "$BOARD" query_ready
+```
+**Validate every id before it reaches another command.** In DRY-RUN, and on some
+error paths, adapters print human banner text on stdout; unvalidated, that text
+becomes arguments to `update_item`:
+```sh
+[[ "$id" =~ ^[0-9]+$ ]] || continue
+```
+Apply the same filter to `query_stale_claims` output.
+
+## Reclamation
+
+A claim goes stale when its runner dies mid-item. Reclaiming means returning the
+item to the ready pool — which, done wrongly, **steals an item from a drain that
+is still working it**.
+
+**Threshold.** `STALE_CLAIM_THRESHOLD_MINUTES`, default **240** (4 hours).
+Rationale, because the number is a safety property and not a preference: the
+drain only touches the board at claim, dispatch, and PR. Between them sit
+implementation, a full suite run, and two review passes — a routine quiet phase
+of one to two hours on a non-trivial item. The orchestrator's old 60-minute
+default is *shorter than a normal quiet phase*, so it reclaims live work rather
+than dead work. 240 sits clear of the longest plausible quiet phase. Lower it
+only if the drain heartbeats (below).
+
+**Heartbeat.** Add a comment at each transition
+(`add_comment "$id" "[drain] claimed by $RUNNER_ID"`, again at dispatch and at
+PR). Heartbeats advance the item's changed-date, which is what makes a shorter
+threshold safe. Without them, a low threshold is a hijack.
+
+**Never reclaim a claim you cannot prove is someone else's, and never your own:**
+
+```sh
+while IFS= read -r id; do
+  [[ "$id" =~ ^[0-9]+$ ]] || continue                     # banner text is not an id
+  item="$(bash "$BOARD" get_item "$id")" || continue
+  hist="$(jq -r '.fields["System.History"] // ""' <<<"$item")"
+  grep -qF "$RUNNER_ID" <<<"$hist" && continue            # our own live claim
+  [ -n "$hist" ] || continue                              # unattributed: propose, never auto-reset
+  printf '%s\t%s\n' "$id" "$hist"                         # PROPOSE only
+done < <(bash "$BOARD" query_stale_claims "${STALE_CLAIM_THRESHOLD_MINUTES:-240}")
+```
+
+**Resets are proposed in preflight and executed only after the §1 approval**,
+listed there by id and current owner. Only then:
+```sh
+bash "$BOARD" update_item "$id" --state New
+```
+
+**Under `--auto` a reset is never executed, only reported.** `--auto` skips the
+§1 gate, and the gate is precisely where a reset is authorized — so a headless
+run that reclaimed would be taking items off other runners with nobody having
+approved it. Report the proposed resets in the run's summary and leave them
+claimed; a human runs the drain interactively to release them.
+
+## Confirming a claim
+
+`claim_item` exit 0 is not proof the claim landed (DRY-RUN above). Re-read the
+item and confirm **both** that it moved to the in-progress state and that it is
+attributed to this drain, before writing the marker:
+
+```sh
+item="$(bash "$BOARD" get_item "$id")"
+state="$(jq -r '.fields["System.State"] // .state // empty' <<<"$item")"
+[ "$state" = "InDevelopment" ] || echo "claim did not land — do NOT write the marker"
+jq -r '.fields["System.History"] // ""' <<<"$item" | grep -qF "$RUNNER_ID" \
+  || echo "claim is not attributed to this runner — do NOT write the marker"
+```
+
+`InDevelopment` is the process profile's `states.storyInProgress`; read the
+profile rather than hard-coding it on a board that renames its states. The JSON
+paths above are the AzDO shape — the port returns the platform's own document,
+so adjust the path per adapter, never the rule.
+
+## Write-back
+
+Both halves, always — a state without a PR URL is an item nobody can audit:
+```sh
+bash "$BOARD" update_item "$id" --state Deployed
+bash "$BOARD" add_comment  "$id" "<PR URL>"
+```
+Then confirm the same way as the claim (re-read; reject DRY-RUN). `Deployed` is
+`states.storyDeployed`. Never set `Released` — that is the release process's.

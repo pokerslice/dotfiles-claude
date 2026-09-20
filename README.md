@@ -85,6 +85,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 
 **Skills** (`home/skills/`) — processes, invoked by name
 
+- `drain`
 - `new-wi`
 <!-- components:end -->
 

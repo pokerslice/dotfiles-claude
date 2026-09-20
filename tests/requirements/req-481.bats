@@ -38,6 +38,12 @@ setup_v2_fixture() {
   # git clone copies COMMITTED state; overlay the working tree's own scripts so
   # a fix-in-progress in validate-config.sh itself is what actually runs here.
   cp "$REPO_ROOT/scripts/validate-config.sh" "$V2_REPO/scripts/validate-config.sh"
+  # .claude/gate.json is an INPUT to that script (protected-path and allowlist
+  # checks), so it needs the same treatment: without it, a gate.json fix that is
+  # staged-but-uncommitted makes these cases assert against the OLD declaration,
+  # and the suite's result depends on commit ordering rather than on the code.
+  mkdir -p "$V2_REPO/.claude"
+  cp "$REPO_ROOT/.claude/gate.json" "$V2_REPO/.claude/gate.json"
 }
 
 @test "REQ-481: validate-config.sh fails when home/CLAUDE.md exceeds its 60-line cap" {
@@ -177,4 +183,102 @@ EOF
   [ "$status" -eq 0 ]
 
   rm -rf "$fixture_dir"
+}
+
+# --- skill dispatch-table validation (AB#501) -------------------------------
+#
+# validate-config.sh discovers every home/skills/*/references/dispatch.md by
+# find (not a hardcoded list) and checks that the leading
+# "| Classification | Agent(s) |" table routes only to agents that exist under
+# home/agents/. A second table with a different header — the drain skill's own
+# TODO-Phase-5 roster-merge mapping, which by definition names future agents
+# not yet on disk — sits below the first and must NOT be resolved.
+@test "REQ-481: validate-config.sh fails when a skill's dispatch table routes to an agent that does not exist" {
+  setup_v2_fixture
+  local dispatch_md="$V2_REPO/home/skills/drain/references/dispatch.md"
+  sed -i.bak 's/| feature | feature-builder, test-writer | Always.*/| feature | ghost-writer, test-writer | Always -- new behavior needs proving tests. |/' "$dispatch_md"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "dispatch tables route to 'ghost-writer', which has no file under home/agents/" <<<"$output"
+}
+
+@test "REQ-481: validate-config.sh does not resolve the drain skill's TODO-Phase-5 table naming future agents" {
+  cd "$REPO_ROOT" || exit 1
+  run bash scripts/validate-config.sh
+
+  [ "$status" -eq 0 ]
+  ! grep -qF "dispatch tables route to 'implementer'" <<<"$output"
+}
+
+# Emptiness has to be judged PER FILE. The union of every dispatch table is
+# non-empty as long as ONE table still parses, so a union-only check reports
+# success while the file whose header drifted is validated against nothing —
+# the check decays silently, which is the exact failure mode this validator
+# exists to prevent.
+@test "REQ-481: validate-config.sh fails when a skill's dispatch table header has drifted" {
+  setup_v2_fixture
+  local dispatch_md="$V2_REPO/home/skills/drain/references/dispatch.md"
+  sed -i.bak 's/^| Classification | Agent(s) | Add test-writer? |$/| Classification | Agents | Add test-writer? |/' "$dispatch_md"
+  grep -qF '| Classification | Agents |' "$dispatch_md"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "has no parsable dispatch table" <<<"$output"
+}
+
+# The allowlist is optional, but a malformed one degrades OPEN in the consumer
+# (`.verify_allowlist[]? | select(type=="string")` just yields fewer prefixes),
+# so the shape is checked here or nowhere.
+@test "REQ-481: validate-config.sh fails when gate.json verify_allowlist is not an array of strings" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq '.verify_allowlist = "bats"' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "'verify_allowlist' must be a non-empty array of non-empty strings" <<<"$output"
+}
+
+@test "REQ-481: an absent verify_allowlist is valid (headless drains simply block every item)" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq 'del(.verify_allowlist)' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -eq 0 ]
+}
+
+# A protected-path list that does not protect itself is advisory: one ungated
+# commit emptying it disarms every other entry, and the drain's security trigger
+# would then report "nothing protected" about that very diff.
+@test "REQ-481: validate-config.sh fails when gate.json does not protect itself" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq '.protected = (.protected - [".claude/gate.json"])' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "declares no pattern covering '.claude/gate.json'" <<<"$output"
+}
+
+# The check asks whether a declared glob MATCHES the file, not whether a literal
+# string is present. A repo protecting the broader '.claude/**' is strictly
+# safer than one protecting the single file, so a linter that rejected it would
+# be rewarding a narrower config.
+@test "REQ-481: a broader '.claude/**' satisfies the gate self-protection check" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq '.protected = ((.protected - [".claude/gate.json"]) + [".claude/**"])' "$gate" >"$gate.tmp" \
+    && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -eq 0 ]
+  grep -qF ".claude/gate.json protects itself" <<<"$output"
 }

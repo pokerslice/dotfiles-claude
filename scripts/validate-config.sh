@@ -451,21 +451,75 @@ else
 fi
 
 # A dispatch table naming an agent that does not exist routes work into a void:
-# the orchestrator reports a dispatch, nothing runs, and the failure looks like
-# a silent no-op rather than a missing file. Both tables that name agents are
-# checked — the orchestrator's classification table and the per-agent
-# specialization table in the shared consumption contract.
+# the caller reports a dispatch, nothing runs, and the failure looks like a
+# silent no-op rather than a missing file. Every table that names agents is
+# checked — the orchestrator's classification table, the per-agent
+# specialization table in the shared consumption contract, and (since the drain
+# skill took over the loop) every skill's references/dispatch.md.
+#
+# Skill dispatch tables are discovered rather than listed: a skill that adds its
+# own routing table must be covered the day it lands, not the day someone
+# remembers to add it here. Only the leading '| Classification | Agent(s) |'
+# table in each file is read, and only up to its first non-table line — so a
+# migration-mapping table naming FUTURE agents (which by definition are not yet
+# on disk) sits below it without failing this check.
+#
+# Emptiness is checked PER FILE, not on the union. A header renamed to
+# '| Classification | Agents |' still leaves the other files' names in the union,
+# so a union-only check reports success while silently validating nothing in the
+# file that drifted — the check would decay exactly like the prose it replaced.
+# An extractor that finds no table in a file it was pointed at has drifted, and
+# that is a failure in itself.
 echo "== Dispatch tables route only to agents that exist =="
-dispatch_names="$(
-  {
-    awk -F'|' '/^\| *Classification *\| *Agent\(s\) *\|/ {f=1; next}
-               f && /^\|/ {print $3}
-               f && !/^\|/ {exit}' home/agents/orchestration/orchestrator.md
-    awk -F'|' '/^\| *Agent *\| *Consumes *\| *Produces *\|/ {f=1; next}
-               f && /^\|/ {print $2}
-               f && !/^\|/ {exit}' docs/agent-conventions.md
-  } | tr ',' '\n' | tr -d ' `' | grep -vE '^-*$' | LC_ALL=C sort -u
-)"
+dispatch_tmp="$(mktemp)"
+dispatch_drift=0
+
+# The two table shapes, as separate literal awk programs: passing these regexes
+# through `awk -v` would make them dynamic regexes, where the backslash escapes
+# are consumed at string-assignment time and the match silently stops working.
+_extract_classification_table() {
+  awk -F'|' '/^\| *Classification *\| *Agent\(s\) *\|/ {f=1; next}
+             f && /^\|/ {print $3}
+             f && !/^\|/ {exit}' "$1"
+}
+_extract_consumes_table() {
+  awk -F'|' '/^\| *Agent *\| *Consumes *\| *Produces *\|/ {f=1; next}
+             f && /^\|/ {print $2}
+             f && !/^\|/ {exit}' "$1"
+}
+
+# _record_dispatch <file> <raw-column-text>
+_record_dispatch() {
+  local label="$1" raw="$2" names
+  names="$(printf '%s\n' "$raw" | tr ',' '\n' | tr -d ' `' | grep -vE '^-*$' | grep -v '^$')"
+  if [ -z "$names" ]; then
+    echo "FAIL: $label has no parsable dispatch table — its header has drifted from"
+    echo "      what this check extracts, so nothing in it is being validated"
+    dispatch_drift=1
+    return
+  fi
+  printf '%s\n' "$names" >>"$dispatch_tmp"
+}
+
+for df in home/agents/orchestration/orchestrator.md docs/agent-conventions.md; do
+  if [ ! -f "$df" ]; then
+    echo "FAIL: dispatch source $df not found"
+    dispatch_drift=1
+  fi
+done
+[ -f home/agents/orchestration/orchestrator.md ] && _record_dispatch \
+  home/agents/orchestration/orchestrator.md \
+  "$(_extract_classification_table home/agents/orchestration/orchestrator.md)"
+[ -f docs/agent-conventions.md ] && _record_dispatch \
+  docs/agent-conventions.md \
+  "$(_extract_consumes_table docs/agent-conventions.md)"
+while IFS= read -r -d '' dispatch_md; do
+  _record_dispatch "$dispatch_md" "$(_extract_classification_table "$dispatch_md")"
+done < <(find home/skills -name 'dispatch.md' -print0 2>/dev/null)
+
+dispatch_names="$(LC_ALL=C sort -u "$dispatch_tmp")"
+rm -f "$dispatch_tmp"
+[ "$dispatch_drift" -eq 0 ] || fail=1
 if [ -z "$dispatch_names" ]; then
   echo "FAIL: found no dispatch table to validate — the extraction has drifted from the tables"
   fail=1
@@ -593,6 +647,66 @@ elif jq -e '(.protected | type == "array") and (.protected | length > 0)
 else
   echo "FAIL: .claude/gate.json needs a non-empty 'protected' array of glob strings"
   fail=1
+fi
+
+# A protected-path list that does not protect ITSELF is advisory. One ungated
+# commit setting {"protected":[]} disarms every other entry, and — because the
+# drain's security-reviewer trigger also reads a gate.json — that same commit
+# can report "nothing protected" about the very diff that disarmed the gate.
+# Verified: a branch emptying gate.json and editing a hook got zero gating, zero
+# logging, and protected_touched=0 on its own diff. Self-protection is safe:
+# gate-tracked-edit.sh exempts the wi-context marker BEFORE it tests the globs,
+# so a project can always still acquire the context that lets it edit its gate.
+#
+# The test is "does any declared glob MATCH the file", not "is the literal
+# string present": '.claude/gate.json', '.claude/*' and '.claude/**' all protect
+# it, and failing the broader ones would push a repo to NARROW its config to
+# satisfy this linter — a check that rewards weakening is worse than no check.
+# The gate's own matcher decides, so this check and the hook can never disagree
+# about what a glob covers. Note the array-with-count-guard form: an unquoted
+# expansion here would be pathname-expanded by the shell before the matcher saw
+# it, which is exactly the bug this pattern exists to avoid.
+if [ -f .claude/gate.json ]; then
+  gate_globs=()
+  while IFS= read -r g; do
+    [ -n "$g" ] && gate_globs+=("$g")
+  done < <(jq -r '.protected[]? | select(type == "string")' .claude/gate.json 2>/dev/null)
+
+  if [ -f home/hooks/lib.sh ]; then
+    # shellcheck source=/dev/null
+    . home/hooks/lib.sh
+  fi
+
+  if ! declare -F hook_path_matches >/dev/null 2>&1; then
+    echo "FAIL: home/hooks/lib.sh did not provide hook_path_matches — cannot judge gate self-protection"
+    fail=1
+  elif [ "${#gate_globs[@]}" -gt 0 ] \
+       && hook_path_matches ".claude/gate.json" "${gate_globs[@]}"; then
+    echo "ok:   .claude/gate.json protects itself"
+  else
+    echo "FAIL: .claude/gate.json declares no pattern covering '.claude/gate.json' —"
+    echo "      an ungated commit could empty it and silently disarm every other entry."
+    echo "      Add '.claude/gate.json' (or a broader '.claude/**') to 'protected'."
+    fail=1
+  fi
+fi
+
+# verify_allowlist is OPTIONAL (absent = no headless drain may run a verify
+# command here, which is the safe default). But a malformed one is worse than a
+# missing one: /drain's headless check reads it with `.verify_allowlist[]? |
+# select(type=="string")`, so a string-instead-of-array or a list with a
+# non-string entry silently yields FEWER allowed prefixes — never an error. The
+# allowlist would appear to be in force while authorizing nothing, or worse,
+# appear absent and block every item.
+if [ -f .claude/gate.json ] && jq -e 'has("verify_allowlist")' .claude/gate.json >/dev/null 2>&1; then
+  if jq -e '(.verify_allowlist | type == "array") and (.verify_allowlist | length > 0)
+            and (.verify_allowlist | map(type == "string" and length > 0) | all)' \
+       .claude/gate.json >/dev/null 2>&1; then
+    echo "ok:   .claude/gate.json declares $(jq '.verify_allowlist | length' .claude/gate.json) verify_allowlist prefixes"
+  else
+    echo "FAIL: .claude/gate.json 'verify_allowlist' must be a non-empty array of non-empty strings"
+    fail=1
+  fi
 fi
 
 # scripts/record-verification.sh's TAP parser only recognizes a requirement ID

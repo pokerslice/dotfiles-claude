@@ -4,6 +4,14 @@
     "scripts/**",
     ".github/**",
     "board.env",
-    "forge.env"
+    "forge.env",
+    ".claude/gate.json"
+  ],
+  "verify_allowlist": [
+    "bats",
+    "/opt/homebrew/bin/bash /opt/homebrew/bin/bats",
+    "shellcheck",
+    "bash scripts/validate-config.sh",
+    "/opt/homebrew/bin/bash scripts/validate-config.sh"
   ]
 }
