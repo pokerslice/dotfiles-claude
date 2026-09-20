@@ -4,7 +4,8 @@
     "scripts/**",
     ".github/**",
     "board.env",
-    "forge.env"
+    "forge.env",
+    ".claude/gate.json"
   ],
   "verify_allowlist": [
     "bats",

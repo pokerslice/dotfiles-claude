@@ -38,6 +38,12 @@ setup_v2_fixture() {
   # git clone copies COMMITTED state; overlay the working tree's own scripts so
   # a fix-in-progress in validate-config.sh itself is what actually runs here.
   cp "$REPO_ROOT/scripts/validate-config.sh" "$V2_REPO/scripts/validate-config.sh"
+  # .claude/gate.json is an INPUT to that script (protected-path and allowlist
+  # checks), so it needs the same treatment: without it, a gate.json fix that is
+  # staged-but-uncommitted makes these cases assert against the OLD declaration,
+  # and the suite's result depends on commit ordering rather than on the code.
+  mkdir -p "$V2_REPO/.claude"
+  cp "$REPO_ROOT/.claude/gate.json" "$V2_REPO/.claude/gate.json"
 }
 
 @test "REQ-481: validate-config.sh fails when home/CLAUDE.md exceeds its 60-line cap" {
@@ -245,4 +251,18 @@ EOF
   run bash "$V2_REPO/scripts/validate-config.sh"
 
   [ "$status" -eq 0 ]
+}
+
+# A protected-path list that does not protect itself is advisory: one ungated
+# commit emptying it disarms every other entry, and the drain's security trigger
+# would then report "nothing protected" about that very diff.
+@test "REQ-481: validate-config.sh fails when gate.json does not protect itself" {
+  setup_v2_fixture
+  local gate="$V2_REPO/.claude/gate.json"
+  jq '.protected = (.protected - [".claude/gate.json"])' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "does not list '.claude/gate.json' in 'protected'" <<<"$output"
 }

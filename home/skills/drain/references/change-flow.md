@@ -78,16 +78,43 @@ Whether `security-reviewer` runs is decided **mechanically**, using the gate's
 own glob code — a hand-rolled matcher drifts from the gate, and the direction it
 drifts is "fewer security reviews".
 
+**A branch may widen the rules it is judged by, never narrow them.** The globs
+come from the **base's** `gate.json` unioned with the branch's — because the
+branch's copy is itself editable *by the change under review*. A commit that
+sets `{"protected": []}` and edits a hook would otherwise be judged by its own
+emptied rules and report "nothing protected" about the very diff that disarmed
+the gate.
+
 ```sh
-. ~/.claude/hooks/lib.sh                      # hook_path_matches, same code the gate runs
-gate="$WS/.claude/gate.json"
+# 1. the helper must actually be loaded — a missing lib.sh exits 127 and would
+#    otherwise leave touched=0, i.e. "no security review needed", silently.
+. ~/.claude/hooks/lib.sh 2>/dev/null || true
+declare -F hook_path_matches >/dev/null \
+  || { echo "[drain] hook_path_matches unavailable — STOP, cannot judge protected paths"; exit 1; }
+
+# 2. the base must name a real commit. init.defaultBranch can name a branch that
+#    does not exist locally, and `git diff nonexistent...HEAD` yields no files —
+#    an empty diff reads identically to a clean one.
+git -C "$WS" rev-parse --verify --quiet "$base^{commit}" >/dev/null \
+  || { echo "[drain] base '$base' does not resolve to a commit — STOP"; exit 1; }
+
+# 3. globs = base's gate.json UNION the branch's (widen-only)
+globs="$(
+  { git -C "$WS" show "$base:.claude/gate.json" 2>/dev/null || true
+    cat "$WS/.claude/gate.json" 2>/dev/null || true
+  } | jq -r '.protected[]? | select(type == "string")' 2>/dev/null | sort -u
+)"
+
+# 4. the diff itself must succeed; a failed diff is never "no files"
+changed="$(git -C "$WS" diff --name-only --no-renames "$base"...HEAD)" \
+  || { echo "[drain] could not compute the diff — STOP"; exit 1; }
+
 touched=0
-if [ -f "$gate" ]; then
-  globs="$(jq -r '.protected[]? | select(type == "string")' "$gate")"
+if [ -n "$globs" ]; then
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     if hook_path_matches "$f" $globs; then touched=1; break; fi   # unquoted: one glob per word
-  done < <(git -C "$WS" diff --name-only --no-renames "$base"...HEAD)
+  done <<<"$changed"
 fi
 [ "$touched" -eq 1 ] && echo "security-reviewer REQUIRED"
 ```
@@ -95,8 +122,27 @@ fi
 `--no-renames` is load-bearing: with rename detection on, a file moved *into* a
 protected path can be reported as its old path and escape the trigger. `$globs`
 is deliberately unquoted so each glob becomes one argument — protected globs
-never contain whitespace. No `gate.json` means no protected paths, and the
-trigger is correctly silent.
+never contain whitespace. Genuinely no `gate.json` on either side means no
+protected paths, and the trigger is correctly silent.
+
+**Every step above fails LOUD.** The three `STOP`s exist because each failure
+mode's natural result is `touched=0` — "no security review needed" — which is
+the one wrong answer that looks like a right one.
+
+### Protect the gate file itself
+
+The same reasoning applies one level down: `.claude/gate.json` must appear in
+its own `protected` list, or a single ungated commit can empty it. This is safe
+— `gate-tracked-edit.sh` exempts the marker *before* it tests the globs, so a
+project can always still acquire the context that lets it edit its own gate:
+
+```json
+{ "protected": ["home/**", "scripts/**", ".github/**", ".claude/gate.json"] }
+```
+
+**`/onboard-project` must seed every new project's `gate.json` this way**, and
+any repo adopting the drain should add the entry: a protected-path list that
+does not protect itself is advisory.
 
 ## Publishing
 

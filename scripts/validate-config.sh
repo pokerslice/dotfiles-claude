@@ -649,6 +649,25 @@ else
   fail=1
 fi
 
+# A protected-path list that does not protect ITSELF is advisory. One ungated
+# commit setting {"protected":[]} disarms every other entry, and — because the
+# drain's security-reviewer trigger also reads a gate.json — that same commit
+# can report "nothing protected" about the very diff that disarmed the gate.
+# Verified: a branch emptying gate.json and editing a hook got zero gating, zero
+# logging, and protected_touched=0 on its own diff. Self-protection is safe:
+# gate-tracked-edit.sh exempts the wi-context marker BEFORE it tests the globs,
+# so a project can always still acquire the context that lets it edit its gate.
+if [ -f .claude/gate.json ]; then
+  if jq -e '[.protected[]? | select(type == "string")] | index(".claude/gate.json")' \
+       .claude/gate.json >/dev/null 2>&1; then
+    echo "ok:   .claude/gate.json protects itself"
+  else
+    echo "FAIL: .claude/gate.json does not list '.claude/gate.json' in 'protected' —"
+    echo "      an ungated commit could empty it and silently disarm every other entry"
+    fail=1
+  fi
+fi
+
 # verify_allowlist is OPTIONAL (absent = no headless drain may run a verify
 # command here, which is the safe default). But a malformed one is worse than a
 # missing one: /drain's headless check reads it with `.verify_allowlist[]? |

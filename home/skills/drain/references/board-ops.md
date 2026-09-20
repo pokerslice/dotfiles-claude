@@ -72,10 +72,24 @@ happened. A drain that trusts that exit code claims phantom items, writes
 markers for them, and reports a batch it never did. Probe once in preflight:
 
 ```sh
-probe="$(bash "$BOARD" get_item "$known_id" 2>&1)" || true
+# probe_id: the FIRST id from query_ready (already validated ^[0-9]+$). If the
+# ready list is empty there is nothing to drain, so the batch ends here anyway —
+# never invent an id, and never probe with an id you are about to claim's
+# neighbour on the assumption it exists.
+probe_id="$(bash "$BOARD" query_ready | grep -m1 -E '^[0-9]+$')" || true
+[ -n "$probe_id" ] || { echo "no ready items — nothing to drain"; exit 0; }
+
+probe="$(bash "$BOARD" get_item "$probe_id" 2>&1)" || true
 grep -q 'DRY-RUN' <<<"$probe" && echo "board is in DRY-RUN — systemic blocker"
-jq -e '.id' <<<"$probe" >/dev/null 2>&1 || echo "board did not return an item — systemic blocker"
+jq -e '.id // .number' <<<"$probe" >/dev/null 2>&1 \
+  || echo "board did not return a parsable item — systemic blocker"
 ```
+
+**The identity key is per-adapter.** The port returns the platform's own
+document: AzDO items carry `.id`, GitHub issues carry `.number`. Test for the
+key your adapter actually returns (the `.id // .number` above covers both
+shipped adapters) — a jq path that is simply absent on your platform fails the
+probe every time, which reads as "board is down" and stops every drain.
 
 A DRY-RUN or unauthenticated board is a **systemic blocker** (SKILL.md § 3): the
 drain stops, having claimed nothing. It is never a degraded mode to continue in.
@@ -131,6 +145,12 @@ listed there by id and current owner. Only then:
 ```sh
 bash "$BOARD" update_item "$id" --state New
 ```
+
+**Under `--auto` a reset is never executed, only reported.** `--auto` skips the
+§1 gate, and the gate is precisely where a reset is authorized — so a headless
+run that reclaimed would be taking items off other runners with nobody having
+approved it. Report the proposed resets in the run's summary and leave them
+claimed; a human runs the drain interactively to release them.
 
 ## Confirming a claim
 
