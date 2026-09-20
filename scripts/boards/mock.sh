@@ -172,7 +172,15 @@ _MOCK_LOCK_HELD=""
 # GNU stat (CI) spell this differently and neither accepts the other's flag, so
 # try both rather than assume a platform.
 _mock_mtime() {
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo ""
+  # GNU first: BSD stat rejects -c loudly, but GNU stat ACCEPTS -f %m (filesystem
+  # status) and "succeeds" with non-epoch text — so the BSD-first order silently
+  # returns garbage on Linux. Validate numeric either way.
+  local m
+  m="$(stat -c %Y "$1" 2>/dev/null)" || m="$(stat -f %m "$1" 2>/dev/null)" || m=""
+  case "$m" in
+    ''|*[!0-9]*) echo "" ;;
+    *) echo "$m" ;;
+  esac
 }
 
 # _mock_break_stale_lock <lock-dir> — take over a lock whose holder is gone or
