@@ -322,6 +322,7 @@ board_adapter_declares_operation() {
 # differently from its key (azure-devops.md for `azuredevops`) must not fall
 # through a check silently.
 # Emits "<platform><TAB><path>" per definition.
+# shellcheck disable=SC2120  # the $1 override exists for test fixtures; production callers use the default
 board_setup_definitions() {
   local dir="${1:-${BOARD_CONTRACT_REPO_ROOT}/docs/board-setup}" f key
   [ -d "$dir" ] || { echo "contract.sh: no setup-definition directory: $dir" >&2; return 1; }
