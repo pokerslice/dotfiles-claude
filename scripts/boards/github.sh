@@ -457,14 +457,15 @@ _adapter_query_stale_claims() {
     | .content.number // empty'
 }
 
-# _adapter_query <wiql>  — WIQL is Azure-DevOps-specific; not supported on GitHub.
-# Returns an empty result set and warns, so callers degrade gracefully. Use the
-# structured functions (query_ready / get_item / get_relations) instead.
+# _adapter_query <wiql> — UNSUPPORTED. WIQL is Azure DevOps' query language and
+# GitHub has no free-form query language of its own. Returning an empty result
+# set with exit 0 (as this used to do) is exactly the "success without
+# performing" violation the contract forbids: a caller cannot tell "no matches"
+# from "cannot query" (AB#526). 2 UNSUPPORTED, always.
 _adapter_query() {
-  _gh_check_config || return 2
-  echo "  WARN: github adapter does not support raw WIQL queries; use query_ready/get_item/get_relations" >&2
-  echo '{"workItems": []}'
-  return 0
+  echo "  UNSUPPORTED: the github adapter has no free-form query language;" >&2
+  echo "               WIQL is Azure DevOps-specific — use query_ready / get_item / get_relations" >&2
+  return 2
 }
 
 # _adapter_get_item <id> — issue + its Project v2 field values as one JSON object.
