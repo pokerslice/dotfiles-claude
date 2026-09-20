@@ -203,12 +203,13 @@ the git protocol, not a host API, and `guard-default-branch.sh` already allows
 pushes to non-default branches while denying pushes at the default branch. So
 this is not a raw-CLI fallback; it is the layer the port does not own.
 
-**`create_branch` is not part of this path.** `create_branch <name> [--from
-<ref>]` makes a branch **at the host** from an existing ref — for when a remote
-ref must exist before any local commits. The drain's branch is created locally by
-`EnterWorktree` and published by step 3. Call one or the other, never both:
-`create_branch` followed by a push of a locally-created branch of the same name
-is how you get a non-fast-forward rejection mid-drain.
+**`create_branch` is not part of this path — it would fail.** `create_branch
+<name> [--from <ref>]` creates a branch from an existing ref *and* publishes it:
+the adapters implement it as `git checkout -b "$name" "$from"` followed by
+`git push -u`. It is for starting a branch that does not exist yet. The drain's
+branch already exists — `EnterWorktree` made it and the specialist committed to
+it — so `create_branch` hits its own `ERROR: branch already exists` guard and
+aborts the item. Publish with step 3; never call both.
 
 **`--body-file`, not an inline body.** The body carries item prose, which is
 untrusted; a file keeps it out of argv entirely. `--base` is required by the

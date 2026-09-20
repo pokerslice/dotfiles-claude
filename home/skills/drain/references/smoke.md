@@ -12,28 +12,39 @@ together are the coverage; neither alone is.
 
 ## Preconditions
 
-- The mock board adapter is installed (`BOARD_PLATFORM=mock`, state in
-  `.claude/mock-board.json`, all port operations, no credentials).
-- The forge port resolves to its mock adapter, so `propose_change` records a
-  proposal instead of contacting a host. The forge port contract owns the name of
-  its platform selector — set it the way that contract documents, mirroring
-  `BOARD_PLATFORM`.
+- The **mock board adapter**: `BOARD_PLATFORM=mock` in `board.env`, state in
+  `.claude/mock-board.json` at the git toplevel (override: `MOCK_BOARD_STATE`).
+  Offline, credential-free; it provisions itself from the active process profile
+  on first use. Reference: `templates/board.env.mock.example`.
+- The **mock forge adapter**: `FORGE_PLATFORM=mock` in a separate **`forge.env`**
+  (the forge port has its own config file — it is *not* set in `board.env`),
+  state in `.claude/mock-forge.json` (override: `FORGE_MOCK_STATE`). The mock
+  needs no coordinates. Reference: `templates/forge.env.example`.
 - `jq` on PATH. Without it the governance hooks are inert and step 7's override assertion
   is vacuous — it would pass because nothing was ever enforced.
 
 ## 1. Build the scratch repo
 
 ```sh
-smoke="$(mktemp -d)/drain-smoke"
-git init -q "$smoke" && cd "$smoke"
+smoke="$(mktemp -d)"
+git init -q --bare "$smoke/origin.git"          # a REAL remote to push to
+git init -q "$smoke/repo" && cd "$smoke/repo"
 git commit -q --allow-empty -m "root"
 git branch -M main
+git remote add origin "$smoke/origin.git"
+git push -q -u origin main
 mkdir -p .claude
 printf 'BOARD_PLATFORM=mock\nOPERATOR_ID=%s\n' "${OPERATOR_ID:-smoke@example.invalid}" > board.env
+printf 'FORGE_PLATFORM=mock\n' > forge.env
 printf '{"protected":["src/**",".claude/gate.json"],"verify_allowlist":["grep"]}\n' > .claude/gate.json
 mkdir -p src/core && printf 'seed\n' > src/core/seed.txt
 git add -A && git commit -q -m "chore: scratch fixture"
 ```
+
+The **bare `origin.git` is not decoration**: the drain's publish step is a real
+`git push -u origin "$branch"` (`change-flow.md` § Publishing), and a fixture
+with no remote would skip the one step that proves branches actually leave the
+worktree. Push failures are a real drain failure mode; keep them reachable.
 
 Four deliberate choices in that fixture:
 - **`protected: ["src/**", ".claude/gate.json"]`** — the toy items must edit a
@@ -99,13 +110,29 @@ jq -r '.items[] | .comments[]?' .claude/mock-board.json   # expect a proposal UR
 
 ## 5. Assert the proposals exist
 
-Each item must have produced one proposal through the forge port, based on the
+Each item must have produced one proposal through the forge port, targeting the
 default branch:
 ```sh
-bash "$FORGE" get_proposal <id>   # per proposal recorded by the mock adapter
+bash "$FORGE" get_proposal <id> | jq -r '.id, .source_branch, .target_branch, .state, .url'
 ```
-Check each one's **base is `main`**. A proposal based on the previous item's
-branch is the "merged ≠ landed" failure reproducing itself in miniature.
+**Every proposal's `target_branch` must be `main`.** One based on the previous
+item's branch is the "merged ≠ landed" failure reproducing itself in miniature.
+
+> **Known divergence — the mock's branch registry.** The mock forge simulates a
+> platform, and that simulated platform has no connection to your local git
+> remote: pushing to `origin.git` does not tell it the branch exists, and
+> `propose_change` then fails with `source branch does not exist`. Register the
+> branch in the mock's state before proposing — the same seeding the conformance
+> suite does:
+> ```sh
+> jq '.branches += ["<branch>"]' .claude/mock-forge.json > .claude/mock-forge.tmp \
+>   && mv .claude/mock-forge.tmp .claude/mock-forge.json
+> ```
+> Do **not** substitute `create_branch` for the push: on a real adapter it runs
+> `git checkout -b` and **fails outright if the branch already exists**, which it
+> always does in the drain (the worktree created it). This seeding step is the
+> one place the rehearsal is not the real path — note it in the result, and do
+> not let it migrate into `change-flow.md`.
 
 ## 6. Assert the protected-path trigger fired
 

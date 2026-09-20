@@ -25,10 +25,10 @@ each by schema before use; `handoff.md` § Item fields defines how.
 **Ports.** `$BOARD` = `~/.claude/boards/port.sh` · `$FORGE` =
 `scripts/forge/port.sh`, else `~/.claude/forge/port.sh`. Their only documented
 domain results are **0** (success) and **1** (skip / already-claimed). **Any
-other outcome — 2 unsupported, 64/65 usage or fail-closed config, 127 missing,
-or the port absent — means STOP and hand that step to the operator.** Never
-substitute a raw code-host or board CLI: sanitization and capability checks live
-in the port. (The forge port ships with AB#515; the rule is general.)
+other outcome — **2** (not supported on this platform), 64/65 usage or
+fail-closed config, 127 missing, or the port absent — means STOP and hand that
+step to the operator.** Never substitute a raw code-host or board CLI:
+sanitization and capability checks live in the port.
 
 References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) ·
 `board-ops.md` (modes, claims) · `change-flow.md` (branch, marker, PR) · `smoke.md`.
