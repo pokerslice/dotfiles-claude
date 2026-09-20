@@ -26,11 +26,13 @@ dotfiles-claude/
 ├── scripts/
 │   ├── install.sh                   # Projects home/ into ~/.claude (--dry-run, --check)
 │   ├── validate-config.sh           # Config + agent linter (CI gate)
-│   └── boards/                      # Board port + adapters → ~/.claude/boards
+│   └── boards/                      # Board port, adapters, contract parser and
+│                                    #   board-structure schema → ~/.claude/boards
 │
 ├── tests/
 │   ├── requirements/                # Requirement-tagged BATS suites
-│   └── harness/                     # Harness tests (install.sh, hooks)
+│   └── harness/                     # Harness tests (install.sh, hooks, and the
+│                                    #   board-port adapter conformance suite)
 │
 └── templates/
     ├── project-claude.md            # Starter .claude/CLAUDE.md for new repos

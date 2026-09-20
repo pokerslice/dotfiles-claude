@@ -31,5 +31,18 @@
     "rdReleased": "Released",
     "rdFailing": "Active"
   },
-  "readyTag": "agent-ready"
+  "readyTag": "agent-ready",
+  "fieldCollapse": {
+    "Verification": [
+      "componentId",
+      "pipelineId",
+      "pipelineUrl",
+      "targetComponentId",
+      "validFrom",
+      "verificationDate",
+      "verificationMethod",
+      "verificationResult",
+      "verificationVersion"
+    ]
+  }
 }

@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 # azuredevops.sh — Azure DevOps board platform adapter for verification recording.
 #
+# @port-adapter: azuredevops
+# @port-contract: 1.0.0
+# @auth-capability: federated
+# @auth-least-authority: Work Items read & write on the configured Azure DevOps project; no repository, build, release or service-connection scope
+# @auth-fallback-var: AZURE_DEVOPS_EXT_PAT
+# @failure-vocabulary: legacy-exit2
+#
+# The block above is this adapter's machine-readable declaration against
+# contract 1.0.0 (docs/board-port.md). It is what identifies this file as an
+# adapter to the conformance suite and to validate-config.sh, and it is read
+# WITHOUT sourcing — asking an adapter what authority it provides must not
+# require executing it. `legacy-exit2` records that this adapter predates the
+# contract and still collapses FAILED onto exit 2; it is closed to new adapters.
+#
 # Implements the record_verification interface for updating Requirement Delivery
 # work items in Azure DevOps.
 #

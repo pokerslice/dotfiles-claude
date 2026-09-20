@@ -30,5 +30,8 @@
     "rdReleased": "Released",
     "rdFailing": "Failing"
   },
-  "readyTag": "agent-ready"
+  "readyTag": "agent-ready",
+  "fieldCollapse": {
+    "Custom.targetComponentID": ["componentId", "targetComponentId"]
+  }
 }

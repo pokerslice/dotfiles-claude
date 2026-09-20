@@ -1,0 +1,148 @@
+#!/usr/bin/env bats
+# @verifies REQ-510
+# REQ-510 — "The board process the workflow needs is declaratively specified per platform"
+#
+# The requirements-lane record for the board-structure declaration
+# (scripts/boards/board-structure.schema.json), its per-platform mappings and
+# the readiness check. The fuller behavioural coverage lives in the
+# adapter-conformance suite (tests/harness/port-conformance.bats).
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+
+# The mapping content of the shipped profiles, as it stood when the neutral
+# declaration was introduced (AB#514). The declaration must accept these
+# UNCHANGED — that is the guard that formalizing the board structure did not
+# quietly redefine the workflow. `fieldCollapse` is excluded from the hash: it
+# is an added STATEMENT about the mapping, not a change to it.
+#
+# If you are changing a mapping on purpose, update the hash in the same commit.
+# That is the point: a workflow change should be a visible line in a diff.
+DEFAULT_PROFILE_SHA=9b734a3a5f0b9c74b022239d2bda5f32a2766101
+GITHUB_PROFILE_SHA=563d7172d71caaf7f99500cb551f34c50e178e93
+
+setup() {
+  cd "$REPO_ROOT" || exit 1
+  # shellcheck source=/dev/null
+  source scripts/boards/contract.sh
+}
+
+profile_sha() {
+  jq -S '{workItemTypes, fields, states, readyTag}' "$1" | shasum | cut -d' ' -f1
+}
+
+@test "REQ-510: the board's needs are declared without any platform's vocabulary" {
+  local schema=scripts/boards/board-structure.schema.json
+  jq -e . "$schema" >/dev/null
+  # It states item types, states, fields and the readiness marker...
+  jq -e '.properties | has("workItemTypes") and has("states") and has("fields") and has("readyTag")' "$schema" >/dev/null
+  # ...as neutral ROLES. No platform's own names appear among them.
+  local keys
+  keys="$(jq -r '.properties.workItemTypes.properties, .properties.states.properties, .properties.fields.properties
+                 | keys[]' "$schema")"
+  ! grep -qiE 'azure|azdo|custom\.|github|projectv2|jira|customfield' <<<"$keys"
+  [ "$(wc -l <<<"$keys" | tr -d ' ')" -ge 25 ]
+}
+
+@test "REQ-510: the shipped process profiles validate against the declaration, unchanged" {
+  run bash scripts/boards/validate-board-structure.sh \
+    scripts/boards/default-process.json scripts/boards/github-process.json
+  [ "$status" -eq 0 ]
+  [ "$(profile_sha scripts/boards/default-process.json)" = "$DEFAULT_PROFILE_SHA" ]
+  [ "$(profile_sha scripts/boards/github-process.json)" = "$GITHUB_PROFILE_SHA" ]
+}
+
+@test "REQ-510: an incomplete or invented mapping is rejected before it is used, naming the element" {
+  local bad="${BATS_TEST_TMPDIR}/bad.json"
+
+  jq 'del(.workItemTypes.requirementDelivery)' scripts/boards/default-process.json >"$bad"
+  run bash scripts/boards/validate-board-structure.sh "$bad"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"requirementDelivery"* ]]
+
+  jq '.fields.somethingInvented = "X"' scripts/boards/default-process.json >"$bad"
+  run bash scripts/boards/validate-board-structure.sh "$bad"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"somethingInvented"* ]]
+}
+
+@test "REQ-510: one platform field hosting several roles is stated, not inferred" {
+  # GitHub's Projects v2 board has one Verification field; the profile must say
+  # so explicitly, or the mapping is indistinguishable from a copy-paste error.
+  jq -e '.fieldCollapse.Verification | length == 9' scripts/boards/github-process.json >/dev/null
+  local bad="${BATS_TEST_TMPDIR}/nodecl.json"
+  jq 'del(.fieldCollapse)' scripts/boards/github-process.json >"$bad"
+  run bash scripts/boards/validate-board-structure.sh "$bad"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"without declaring the collapse"* ]]
+}
+
+@test "REQ-510: each supported platform has both a mapping and a setup definition" {
+  local n=0 platform
+  while IFS= read -r platform; do
+    [ "$platform" = "mock" ] && continue
+    n=$((n + 1))
+    local profile="scripts/boards/${platform}-process.json"
+    [ "$platform" = "azuredevops" ] && profile="scripts/boards/default-process.json"
+    [ -f "$profile" ] || { echo "$platform has no board-structure mapping"; return 1; }
+    board_setup_definition "$platform" >/dev/null \
+      || { echo "$platform has no setup definition"; return 1; }
+  done < <(board_adapter_platforms)
+  [ "$n" -ge 2 ]
+}
+
+@test "REQ-510: a deferred platform is specified even though no adapter exists" {
+  [ ! -f scripts/boards/jira.sh ]
+  local doc
+  doc="$(board_setup_definition jira)"
+  # Enough to determine what that platform must provide: types, states, fields,
+  # the readiness marker, and how authority is obtained.
+  grep -qi 'issue type' "$doc"
+  grep -qi 'Verification Result' "$doc"
+  grep -qi 'agent-ready' "$doc"
+  grep -qi 'token-fallback' "$doc"
+}
+
+@test "REQ-510: a board that lacks a required element fails the readiness check, and the report names it" {
+  local cfg="${BATS_TEST_TMPDIR}/board.env"
+  printf 'BOARD_PLATFORM=mock\n' >"$cfg"
+
+  # A conforming board passes...
+  run env BOARD_CONFIG="$cfg" MOCK_BOARD_STATE="${BATS_TEST_TMPDIR}/good.json" \
+    bash scripts/boards/check-board-readiness.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"READY"* ]]
+
+  # ...and one provisioned without the delivery-record type and without the
+  # readiness marker fails, naming both.
+  local bad="${BATS_TEST_TMPDIR}/bad-board.json"
+  jq -n '{nextId: 1, items: {}, relations: [],
+          board: {itemTypes: ["Agent Enabled User Story", "Agent Enabled Requirement",
+                              "Agent Enabled Epic", "Agent Enabled Feature"],
+                  states: ["New", "InDevelopment", "Deployed", "Released",
+                           "Draft", "Review", "Approved"],
+                  fields: [], readyTag: "none"}}' >"$bad"
+  run env BOARD_CONFIG="$cfg" MOCK_BOARD_STATE="$bad" \
+    bash scripts/boards/check-board-readiness.sh
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"NOT READY"* ]]
+  [[ "$output" == *"Agent Requirement Delivery"* ]]
+  [[ "$output" == *"readiness marker"* ]]
+}
+
+@test "REQ-510: the declaration and the workflow cannot drift apart" {
+  # Every element the adapters actually depend on (load-process.sh exports one
+  # shell variable per element) must be a role in the neutral declaration. An
+  # element the workflow uses but the declaration omits is a configuration
+  # failure, not a documentation gap.
+  local schema=scripts/boards/board-structure.schema.json roles
+  roles="$(jq -r '.properties.workItemTypes.properties, .properties.states.properties, .properties.fields.properties
+                  | keys[]' "$schema" | LC_ALL=C sort -u)"
+  local used
+  used="$(grep -oE "jq -r '\.(workItemTypes|states|fields)\.[a-zA-Z]+'" scripts/boards/load-process.sh \
+    | sed -E "s/.*\.(workItemTypes|states|fields)\.([a-zA-Z]+)'/\2/" | LC_ALL=C sort -u)"
+  [ -n "$used" ]
+  local r
+  for r in $used; do
+    grep -qx "$r" <<<"$roles" \
+      || { echo "load-process.sh depends on '$r', which the board-structure declaration does not define"; return 1; }
+  done
+}

@@ -12,6 +12,11 @@
 #   6. every agent the dispatch tables route to exists on disk
 #   7. home/CLAUDE.md stays under its line cap — the shrink is one-way
 #   8. every hook is executable, syntactically valid and shellcheck-clean
+#   9. the board port still hangs together: the contract document, port.sh and
+#      the adapters agree on the operation set and the configuration contract,
+#      every adapter declares its authority (REQ-524), every supported platform
+#      has both a board-structure mapping and a setup definition (REQ-510), and
+#      no platform-specific board access exists outside scripts/boards/
 #
 # Why the last four are gates rather than conventions: every governance rule in
 # this harness is either a gate at the moment of action or an invariant about
@@ -41,7 +46,7 @@ CLAUDE_MD_MAX_LINES=60
 for arg in "$@"; do
   case "$arg" in
     --fix) fix=1 ;;
-    -h|--help) sed -n '2,28p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -603,6 +608,258 @@ done < <(find "$req_bats_dir" -name '*.bats' -print0 2>/dev/null)
 if [ "$name_contract" -eq 0 ]; then
   echo "ok:   all @verifies test names lead with 'REQ-NNN:' as record-verification.sh's parser requires"
 else
+  fail=1
+fi
+
+# =============================================================================
+# Board port contract (AB#514 — REQ-509, REQ-510, REQ-524)
+# =============================================================================
+#
+# Self-contained section: everything below reads scripts/boards/contract.sh and
+# touches no variable defined above except $fail. The conformance suite proves
+# the adapters BEHAVE; these are the static properties a behavioural suite
+# cannot see — that the contract document, the dispatcher, the adapters, the
+# process profiles and the setup definitions all still describe the same port.
+# Each one has a decay mode that has already happened somewhere in this repo:
+# a document that stops matching the code, a platform added with half its
+# supporting files, a caller reaching a vendor API directly.
+
+echo "== Board port: contract document =="
+if [ ! -f scripts/boards/contract.sh ]; then
+  echo "FAIL: scripts/boards/contract.sh not found — the contract cannot be parsed"
+  fail=1
+else
+  # shellcheck source=/dev/null
+  source scripts/boards/contract.sh
+
+  contract_version="$(board_contract_version 2>&1)"
+  if printf '%s' "$contract_version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "ok:   docs/board-port.md declares contract version $contract_version"
+  else
+    echo "FAIL: docs/board-port.md declares no parseable contract version"
+    echo "      a contract with no version cannot be changed visibly: $contract_version"
+    fail=1
+  fi
+
+  # REQ-524 static hook: the contract must carry an authority section, or the
+  # adapter declarations below are obligations with nothing to point at.
+  if grep -qE '^## Authority' docs/board-port.md &&
+     grep -qi 'never from stored credentials\|coordinates, never credentials' docs/board-port.md; then
+    echo "ok:   docs/board-port.md carries an authority section"
+  else
+    echo "FAIL: docs/board-port.md has no authority section (REQ-524 requires one)"
+    fail=1
+  fi
+
+  # shellcheck disable=SC2016  # the backticks are markdown in the grep pattern, not substitution
+  if grep -qiE 'exit 2|`2`' docs/board-port.md && grep -qi 'UNSUPPORTED' docs/board-port.md; then
+    echo "ok:   docs/board-port.md reserves an outcome for 'not supported on this platform'"
+  else
+    echo "FAIL: docs/board-port.md does not reserve an outcome for 'not supported on this platform'"
+    fail=1
+  fi
+
+  echo "== Board port: document, dispatcher and adapters agree on the operation set =="
+  doc_ops="$(board_contract_operations 2>/dev/null | LC_ALL=C sort)"
+  port_ops="$(board_port_public_operations 2>/dev/null | LC_ALL=C sort)"
+  if [ -z "$doc_ops" ] || [ -z "$port_ops" ]; then
+    echo "FAIL: could not enumerate the operation set from the contract and/or port.sh"
+    fail=1
+  elif [ "$doc_ops" = "$port_ops" ]; then
+    echo "ok:   docs/board-port.md and port.sh declare the same $(printf '%s\n' "$doc_ops" | wc -l | tr -d ' ') operations"
+  else
+    echo "FAIL: the contract document and port.sh disagree on the operation set:"
+    diff <(printf '%s\n' "$doc_ops") <(printf '%s\n' "$port_ops") | sed 's/^/      /'
+    echo "      (< only in docs/board-port.md, > only in port.sh)"
+    fail=1
+  fi
+
+  # Every operation the document declares must have its own section. A row with
+  # no section is a name with no declared semantics, which is how two adapters
+  # end up implementing it differently.
+  op_sections=0
+  for op in $doc_ops; do
+    if ! grep -qE "^### \`?${op}\`?$" docs/board-port.md; then
+      echo "FAIL: operation '$op' is in the contract's table but has no '### $op' section"
+      op_sections=1
+    fi
+  done
+  [ "$op_sections" -eq 0 ] && echo "ok:   every declared operation has its own section"
+  [ "$op_sections" -eq 0 ] || fail=1
+
+  echo "== Board port: adapter declarations =="
+  adapters="$(board_adapter_files 2>/dev/null)"
+  if [ -z "$adapters" ]; then
+    echo "FAIL: no board adapter carries a '# @port-adapter:' declaration"
+    fail=1
+  fi
+  contract_major="${contract_version%%.*}"
+  # legacy-exit2 collapses FAILED onto the exit code reserved for UNSUPPORTED.
+  # The two adapters that predate contract 1.0.0 may keep it; it is closed to
+  # every adapter added afterwards, or the deviation becomes the convention.
+  LEGACY_VOCAB_ALLOWED="azuredevops github"
+  while IFS= read -r adapter; do
+    [ -n "$adapter" ] || continue
+    platform="$(basename "$adapter" .sh)"
+    aerr=0
+
+    cap="$(board_adapter_declaration "$adapter" auth-capability 2>/dev/null)"
+    # shellcheck disable=SC2194  # matching a constant SET against a variable pattern is the point
+    case " federated user-session token-fallback " in
+      *" $cap "*) ;;
+      *) echo "FAIL: $adapter declares auth capability '$cap' (expected federated|user-session|token-fallback)"; aerr=1 ;;
+    esac
+
+    least="$(board_adapter_declaration "$adapter" auth-least-authority 2>/dev/null)"
+    if [ "${#least}" -lt 10 ]; then
+      echo "FAIL: $adapter states no least authority — a caller cannot tell what to grant it"
+      aerr=1
+    fi
+
+    fallback="$(board_adapter_declaration "$adapter" auth-fallback-var 2>/dev/null)"
+    if [ -z "$fallback" ]; then
+      echo "FAIL: $adapter declares no @auth-fallback-var (use 'none' when it reads no credential)"
+      aerr=1
+    else
+      # Configuration carries coordinates, never credentials; the environment is
+      # the only place a credential may come from, and only the declared one.
+      creds="$(grep -oE '\$\{?[A-Z][A-Z0-9_]*(PAT|TOKEN|SECRET|PASSWORD|KEY)[A-Z0-9_]*' "$adapter" \
+        | sed 's/^\${\{0,1\}//' | LC_ALL=C sort -u)"
+      for c in $creds; do
+        if [ "$c" != "$fallback" ]; then
+          echo "FAIL: $adapter reads credential-shaped \$$c but declares its fallback as '$fallback'"
+          aerr=1
+        fi
+      done
+    fi
+
+    declared_contract="$(board_adapter_declaration "$adapter" port-contract 2>/dev/null)"
+    if [ "${declared_contract%%.*}" != "$contract_major" ]; then
+      echo "FAIL: $adapter answers to contract '$declared_contract', but the contract is at major $contract_major"
+      aerr=1
+    fi
+
+    vocab="$(board_adapter_declaration "$adapter" failure-vocabulary 2>/dev/null)"
+    case "$vocab" in
+      strict) ;;
+      legacy-exit2)
+        case " $LEGACY_VOCAB_ALLOWED " in
+          *" $platform "*) ;;
+          *) echo "FAIL: $adapter declares the transitional '@failure-vocabulary: legacy-exit2'"
+             echo "      Only the adapters that predate contract 1.0.0 ($LEGACY_VOCAB_ALLOWED) may."
+             echo "      A new adapter must distinguish FAILED (3) from UNSUPPORTED (2)."
+             aerr=1 ;;
+        esac ;;
+      *) echo "FAIL: $adapter declares failure vocabulary '$vocab' (expected strict|legacy-exit2)"; aerr=1 ;;
+    esac
+
+    # Implemented-or-UNSUPPORTED is a behavioural property the conformance suite
+    # asserts; here we only require that the adapter is not missing operations
+    # silently while claiming to be complete.
+    missing_ops=""
+    for op in $doc_ops; do
+      board_adapter_declares_operation "$adapter" "$op" || missing_ops="${missing_ops:+$missing_ops }$op"
+    done
+    if [ -n "$missing_ops" ]; then
+      echo "note: $platform does not implement: $missing_ops (reported as UNSUPPORTED — exit 2)"
+    fi
+
+    [ "$aerr" -eq 0 ] && echo "ok:   $adapter declaration ($cap, $vocab, contract $declared_contract)"
+    [ "$aerr" -eq 0 ] || fail=1
+  done <<<"$adapters"
+
+  echo "== Board port: every supported platform has a mapping and a setup definition =="
+  # REQ-510: an adapter without a board-structure mapping, or without a
+  # followable setup definition, is a platform that only its author can use.
+  while IFS= read -r adapter; do
+    [ -n "$adapter" ] || continue
+    platform="$(basename "$adapter" .sh)"
+    # The reference adapter provisions its own board on first use; it has no
+    # board to set up and no operator to instruct.
+    [ "$platform" = "mock" ] && continue
+    perr=0
+    profile="scripts/boards/${platform}-process.json"
+    [ "$platform" = "azuredevops" ] && profile="scripts/boards/default-process.json"
+    if [ -f "$profile" ]; then
+      if ! bash scripts/boards/validate-board-structure.sh "$profile" >/dev/null 2>&1; then
+        echo "FAIL: $profile does not satisfy the board-structure declaration:"
+        bash scripts/boards/validate-board-structure.sh "$profile" 2>&1 | sed 's/^/      /'
+        perr=1
+      fi
+    else
+      echo "FAIL: platform '$platform' has an adapter but no board-structure mapping ($profile)"
+      perr=1
+    fi
+    if ! setup="$(board_setup_definition "$platform" 2>/dev/null)"; then
+      echo "FAIL: platform '$platform' has an adapter but no setup definition declaring 'Platform: $platform' under docs/board-setup/"
+      perr=1
+    fi
+    [ "$perr" -eq 0 ] && echo "ok:   $platform has a mapping ($profile) and a setup definition ($setup)"
+    [ "$perr" -eq 0 ] || fail=1
+  done <<<"$adapters"
+
+  # The configuration contract in the document and load-config.sh's own
+  # per-platform validation are two statements of the same fact. When they
+  # drift, an operator follows the document and the port still fails closed.
+  echo "== Board port: the documented configuration matches load-config.sh =="
+  cfg_err=0
+  while IFS= read -r platform; do
+    [ -n "$platform" ] || continue
+    # The keys load-config.sh actually requires for this platform.
+    from_code="$(awk -v p="$platform" '
+      $0 ~ "^[[:space:]]*"p"\\)" {inblock = 1; next}
+      inblock && /^[[:space:]]*;;/ {exit}
+      inblock {
+        while (match($0, /_missing_vars\+=\("[A-Z_]+"\)/)) {
+          k = substr($0, RSTART, RLENGTH)
+          gsub(/.*\("|"\).*/, "", k)
+          print k
+          $0 = substr($0, RSTART + RLENGTH)
+        }
+      }' scripts/boards/load-config.sh | LC_ALL=C sort -u)"
+    from_doc="$(board_contract_config_keys "$platform" required 2>/dev/null | LC_ALL=C sort -u)"
+    if [ "$from_code" != "$from_doc" ]; then
+      echo "FAIL: platform '$platform' — the contract's configuration table and load-config.sh disagree:"
+      diff <(printf '%s\n' "$from_doc") <(printf '%s\n' "$from_code") | sed 's/^/      /'
+      echo "      (< only in docs/board-port.md, > only in load-config.sh)"
+      cfg_err=1
+    fi
+  done < <(board_contract_platforms 2>/dev/null)
+  [ "$cfg_err" -eq 0 ] && echo "ok:   the documented configuration contract matches load-config.sh"
+  [ "$cfg_err" -eq 0 ] || fail=1
+fi
+
+# REQ-509 scenario 1: "no platform-specific board access shall exist outside an
+# adapter". A caller that reaches the vendor API directly re-creates, one script
+# at a time, exactly the per-platform special-casing the port was built to
+# remove — and it does so invisibly, because it still works.
+#
+# Scope: executable shell, not prose. An agent or usage document that talks
+# about the port necessarily NAMES the thing the port replaces — every current
+# markdown hit is a prohibition ("do not reach for `az boards`"), a permission
+# rule, or a worked example of what went wrong. A grep cannot tell an
+# instruction from a prohibition, and a check with a dozen standing false
+# positives is a check nobody reads. Executable board access is what this
+# catches, and it is calibrated to zero false positives on the current tree.
+echo "== Board port: no platform-specific board access outside scripts/boards/ =="
+leak=0
+while IFS= read -r -d '' f; do
+  case "$f" in
+    ./scripts/boards/*|./scripts/validate-config.sh) continue ;;
+  esac
+  hits="$(grep -nE 'az boards|dev\.azure\.com/[^ "]*/_apis/wit|gh (issue|project) (create|edit|close|delete|comment|item-edit)' "$f" \
+    | grep -v 'board-port-access-ok' || true)"
+  if [ -n "$hits" ]; then
+    while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
+    leak=1
+  fi
+done < <(find ./scripts ./home ./setup.sh ./shell-sync.sh -type f -name '*.sh' -print0)
+if [ "$leak" -eq 0 ]; then
+  echo "ok:   every board interaction outside scripts/boards/ goes through the port"
+else
+  echo "      ^ board access belongs behind the port (scripts/boards/port.sh). Adding a"
+  echo "        platform must not mean editing every caller. If a line is a legitimate"
+  echo "        exception, mark it with a 'board-port-access-ok' comment and say why."
   fail=1
 fi
 
