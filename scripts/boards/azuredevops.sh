@@ -23,8 +23,10 @@
 # Process profile: sources board process via load-process.sh for WIT types/fields/states.
 #
 # Authentication (REQ-377): tries AAD bearer token first (via `az account get-access-token`),
-# falls back to PAT (AZURE_DEVOPS_EXT_PAT). DRY-RUN mode when neither is available.
-# Set AZDO_DISABLE_AAD=1 to skip AAD and use only PAT (useful for hermetic tests).
+# falls back to PAT (AZURE_DEVOPS_EXT_PAT), announcing the fallback and its rotation
+# obligation on stderr the moment it is selected (REQ-524 clause 4). DRY-RUN mode when
+# neither is available. Set AZDO_DISABLE_AAD=1 to skip AAD and use only PAT (useful for
+# hermetic tests).
 #
 # Resilience: HTTP 404 (missing work item or RD) is logged and skipped, not fatal.
 # Genuine errors (auth/connectivity/5xx) still fail the script.
@@ -69,8 +71,11 @@ _resolve_auth() {
     fi
   fi
 
-  # Fallback to PAT (basic auth, no header needed — will use -u :PAT)
+  # Fallback to PAT (basic auth, no header needed — will use -u :PAT).
+  # REQ-524 clause 4: a legacy credential is used only as an ANNOUNCED
+  # fallback carrying a stated rotation obligation — never silently.
   if [ -n "${AZURE_DEVOPS_EXT_PAT:-}" ]; then
+    echo "NOTICE: using the legacy AZURE_DEVOPS_EXT_PAT fallback — this credential carries a rotation obligation (docs/board-port.md § Authority (REQ-524), clause 4)." >&2
     _AZDO_AUTH_HEADER="PAT"
     return 0
   fi

@@ -10,6 +10,11 @@
 #
 # Adapters are enumerated dynamically from their @port-adapter declarations —
 # a platform added later is covered by these tests without being listed here.
+#
+# `run --separate-stderr` (bats >= 1.5) is used below to keep the PAT-mode
+# fallback NOTICE (AB#527) out of $output for assertions that read stdout.
+bats_require_minimum_version 1.5.0
+
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
@@ -115,6 +120,79 @@ run_conformance() {
   [ "$n" -ge 3 ]
   [ "$with_fallback" -ge 1 ]   # a live positive instance, not a dormant rule
   run_conformance 'credential fallback must carry a stated rotation obligation'
+}
+
+# -----------------------------------------------------------------------------
+# Clause 4 (AB#527): a legacy credential is used only as an ANNOUNCED fallback.
+# `_resolve_auth` used to select AZURE_DEVOPS_EXT_PAT silently; these are the
+# behavioural, hermetic counterpart to the declaration-only checks above.
+# -----------------------------------------------------------------------------
+
+@test "REQ-524: a fallback credential run announces the fallback and its rotation obligation (PAT mode)" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo '{"id": 1}' > "$out"
+printf '%s' "200"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
+    AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 BOARD_PLATFORM=azuredevops \
+    AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT=dummy \
+    run --separate-stderr bash -c 'source scripts/boards/azuredevops.sh; _adapter_get_item 1'
+
+  # The operation still succeeds under the fallback...
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"id": 1}' ]
+  # ...and the fallback and its rotation obligation are both stated, on stderr.
+  grep -qi 'NOTICE' <<<"$stderr"
+  grep -q 'AZURE_DEVOPS_EXT_PAT' <<<"$stderr"
+  grep -qi 'rotation' <<<"$stderr"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-524: an ambient-identity run does not announce the legacy PAT fallback (AAD mode)" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo '{"id": 1}' > "$out"
+printf '%s' "200"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+if [[ "$*" == *"get-access-token"* ]]; then
+  echo "fake-aad-token"
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  # Ambient identity wins even though a (would-be) fallback credential is also
+  # present: clause 3, and the negative half of clause 4's announcement.
+  PATH="$stubdir:$PATH" AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
+    AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 BOARD_PLATFORM=azuredevops \
+    AZURE_DEVOPS_EXT_PAT=dummy-should-not-be-announced \
+    run --separate-stderr bash -c 'unset AZDO_DISABLE_AAD; source scripts/boards/azuredevops.sh; _adapter_get_item 1'
+
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"id": 1}' ]
+  ! grep -qi 'NOTICE' <<<"$stderr"
+  ! grep -q 'AZURE_DEVOPS_EXT_PAT' <<<"$stderr"
+
+  rm -rf "$stubdir"
 }
 
 @test "REQ-524: with no identity the run completes, writes nothing, and says why" {
