@@ -221,3 +221,25 @@ If any of this cannot run — the port is missing, exits 2 (unsupported), 64/65
 (usage or fail-closed config), or 127 — **STOP and hand the PR step to the
 operator.** Do not substitute the code host's own CLI: sanitization and the
 capability check live in the port, and a raw call ships an unsanitized title.
+
+## Verification tiers (AB#540)
+
+Full 30-minute local bars per fix round do not scale: the item's own measured
+baseline put ~25 full runs in one batch down to this policy alone. A fix
+round driven by a 2e finding re-verifies only the file(s) tied to the
+finding (SKILL.md § 2e); the full bar stays mandatory at 2d's first pass and
+again at 2f, immediately before push — a red bar at 2f means back to 2c-2e,
+never a silent patch on top of an already-reviewed diff.
+
+**Why 2f still runs the full bar even though landing is gated.** Since the
+`protect-main` ruleset (PR required, `quality` a required status check, no
+bypass actors, squash-only), a red PR can no longer merge — but 2f runs
+*before* the PR exists. Catching red there, in the worktree, is strictly
+cheaper than opening a PR, waiting on the required check, and finding out on
+GitHub's dime; the ruleset is the mechanical backstop for landing, not a
+substitute for verifying before publishing.
+
+**AB#529 coordination.** AB#529 (verification staggering across concurrent
+worktrees) is not implemented by this policy — when it lands, the fix-round
+scope and the "full bar at 2d/2f" rule above are the two points that may need
+reconciling with whatever staggering scheme it introduces.

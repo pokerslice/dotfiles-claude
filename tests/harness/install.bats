@@ -3,6 +3,7 @@
 # source/runtime split to be usable. Full coverage (de-symlink migration
 # fixtures, --check failure modes, settings backup) is authored separately.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+load '../lib/fixture-repo'
 
 setup() {
   FAKE_HOME="$(mktemp -d)"
@@ -16,7 +17,7 @@ teardown() {
   # cleanup runs and leave scratch state (or, in RELHOOK_TEST_DIR's case, a
   # throwaway directory under the real checkout) behind. Unset/empty in every
   # other test in this file, so this is a no-op for them.
-  [ -n "${SCRATCH_REPO:-}" ] && rm -rf "$SCRATCH_REPO"
+  [ -n "${SCRATCH_PARENT:-}" ] && rm -rf "$SCRATCH_PARENT"
   [ -n "${RELHOOK_TEST_DIR:-}" ] && rm -rf "$RELHOOK_TEST_DIR"
   true
 }
@@ -30,14 +31,17 @@ teardown() {
 # tree files under active development are overlaid on top of the clone's
 # committed state, same rationale as req-474.bats: a fix-in-progress must
 # read as green, and a working-tree regression must read as red.
+# AB#540: the clone+overlay is identical for every caller of this (same
+# commit, same install.sh/pre-commit/.gitleaks.toml overlay), so it is built
+# ONCE in setup_file (below, alongside the hooksPath snapshot) and each call
+# here is just a cheap copy of that template — see tests/lib/fixture-repo.bash.
+# AB#540/L1: fresh child name under a just-created mktemp dir, not
+# `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing the
+# directory and fixture_repo_copy recreating it.
 make_scratch_repo() {
-  SCRATCH_REPO="$(mktemp -d)"; SCRATCH_REPO="$(cd -P "$SCRATCH_REPO" && pwd)"
-  git clone -q --no-hardlinks "$REPO_ROOT" "$SCRATCH_REPO"
-  cp "$REPO_ROOT/scripts/install.sh" "$SCRATCH_REPO/scripts/install.sh"
-  mkdir -p "$SCRATCH_REPO/scripts/git-hooks"
-  cp "$REPO_ROOT/scripts/git-hooks/pre-commit" "$SCRATCH_REPO/scripts/git-hooks/pre-commit"
-  chmod +x "$SCRATCH_REPO/scripts/git-hooks/pre-commit"
-  cp "$REPO_ROOT/.gitleaks.toml" "$SCRATCH_REPO/.gitleaks.toml"
+  SCRATCH_PARENT="$(mktemp -d)"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
+  SCRATCH_REPO="$SCRATCH_PARENT/repo"
+  fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
 }
 
 # ── AB#523 round 3: the file-level core.hooksPath safety net ────────────────
@@ -86,7 +90,20 @@ hookspath_snapshot_restore() {
 }
 
 setup_file() {
+  # AB#540/M3: roughly a dozen tests below run install.sh's main() straight
+  # against the real checkout's .git/config (that is the whole reason the
+  # snapshot/restore above exists), which is only safe run SERIALLY relative
+  # to each other. `bats --jobs` fans tests out within a file by default —
+  # the CLI's --no-parallelize-within-files is the primary guard (see
+  # ci.yml), but this file also sets the singular bats variable itself
+  # (belt-and-braces): a future invocation that forgets the flag, or a
+  # per-invocation override, still can't race this file's own real-checkout
+  # writes against each other.
+  export BATS_NO_PARALLELIZE_WITHIN_FILE=1
   hookspath_snapshot_capture "${REPO_ROOT}" "$HOOKSPATH_SNAPSHOT_FILE"
+  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
+    "scripts/install.sh" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
+  chmod +x "${BATS_FILE_TMPDIR}/template/scripts/git-hooks/pre-commit"
 }
 
 teardown_file() {

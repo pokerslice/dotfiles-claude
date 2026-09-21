@@ -13,6 +13,7 @@
 #   2. scripts/validate-config.sh mechanically rejects a nonconforming test
 #      name before it ever reaches a release run.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+load '../lib/fixture-repo'
 
 setup() {
   export AZDO_DISABLE_AAD=1
@@ -20,7 +21,7 @@ setup() {
 }
 
 teardown() {
-  [ -n "${V2_REPO:-}" ] && rm -rf "$V2_REPO"
+  [ -n "${V2_PARENT:-}" ] && rm -rf "$V2_PARENT"
   true
 }
 
@@ -32,18 +33,22 @@ teardown() {
 # REQ_BATS_DIR seam above only covers the one check it was built for. A git
 # clone (not a plain copy) mirrors req-475's fixture pattern and keeps this
 # suite from ever depending on the developer's real working tree.
+#
+# AB#540: the clone is identical for every test that calls this (same commit,
+# same validate-config.sh/gate.json overlay), so it is built ONCE in
+# setup_file (below) and each call here is just a cheap copy of that template.
+setup_file() {
+  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
+    "scripts/validate-config.sh" ".claude/gate.json"
+}
+
+# AB#540/L1: fresh child name under a just-created mktemp dir, not
+# `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing the
+# directory and fixture_repo_copy recreating it.
 setup_v2_fixture() {
-  V2_REPO="$(mktemp -d)"; V2_REPO="$(cd -P "$V2_REPO" && pwd)"
-  git clone -q --no-hardlinks "$REPO_ROOT" "$V2_REPO"
-  # git clone copies COMMITTED state; overlay the working tree's own scripts so
-  # a fix-in-progress in validate-config.sh itself is what actually runs here.
-  cp "$REPO_ROOT/scripts/validate-config.sh" "$V2_REPO/scripts/validate-config.sh"
-  # .claude/gate.json is an INPUT to that script (protected-path and allowlist
-  # checks), so it needs the same treatment: without it, a gate.json fix that is
-  # staged-but-uncommitted makes these cases assert against the OLD declaration,
-  # and the suite's result depends on commit ordering rather than on the code.
-  mkdir -p "$V2_REPO/.claude"
-  cp "$REPO_ROOT/.claude/gate.json" "$V2_REPO/.claude/gate.json"
+  V2_PARENT="$(mktemp -d)"; V2_PARENT="$(cd -P "$V2_PARENT" && pwd)"
+  V2_REPO="$V2_PARENT/repo"
+  fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$V2_REPO"
 }
 
 @test "REQ-481: validate-config.sh fails when home/CLAUDE.md exceeds its 60-line cap" {

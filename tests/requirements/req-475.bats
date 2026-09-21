@@ -10,6 +10,19 @@
 # projects/, history.jsonl, secrets.env — can be fabricated and inspected
 # without touching anything real.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+load '../lib/fixture-repo'
+
+# AB#540: the clone (walking/copying this repo's whole object store) is
+# identical for every test in this file — same REPO_ROOT commit, same
+# scripts/install.sh overlay — so it is built ONCE here rather than
+# per-test. git clone copies COMMITTED state, so the install.sh overlay
+# below still applies: without it the suite would silently exercise HEAD's
+# installer rather than the one being edited — a fix in the working tree
+# would read as red (and a regression as green) until it was committed.
+# Test what's on disk now.
+setup_file() {
+  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" "scripts/install.sh"
+}
 
 setup() {
   # Canonicalised (cd -P) so REPO_DIR's plain `pwd` inside install.sh and the
@@ -20,18 +33,17 @@ setup() {
   # fact pointing at the repo. See the defect note in the completion report.
   FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
-  SCRATCH_REPO="$(mktemp -d)"; SCRATCH_REPO="$(cd -P "$SCRATCH_REPO" && pwd)"
-  git clone -q --no-hardlinks "$REPO_ROOT" "$SCRATCH_REPO"
-  # git clone copies COMMITTED state, so without this the suite would silently
-  # exercise HEAD's installer rather than the one being edited — a fix in the
-  # working tree would still show as red (and a regression as green) until it
-  # was committed. Test what's on disk now.
-  cp "$REPO_ROOT/scripts/install.sh" "$SCRATCH_REPO/scripts/install.sh"
+  # AB#540/L1: fresh child name under a just-created mktemp dir, not
+  # `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing
+  # the directory and fixture_repo_copy recreating it.
+  SCRATCH_PARENT="$(mktemp -d)"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
+  SCRATCH_REPO="$SCRATCH_PARENT/repo"
+  fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
 }
 
 teardown() {
   [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
-  [ -n "${SCRATCH_REPO:-}" ] && rm -rf "$SCRATCH_REPO"
+  [ -n "${SCRATCH_PARENT:-}" ] && rm -rf "$SCRATCH_PARENT"
 }
 
 # Fabricate the runtime fixtures a pre-Phase-1 checkout would have accumulated:
