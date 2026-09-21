@@ -28,11 +28,25 @@ jobs:
           git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
           echo "/tmp/bats/bin" >> "$GITHUB_PATH"
 
+      # AB#540: bats --jobs needs GNU parallel (or rush) on PATH or it silently
+      # falls back to serial execution — install it explicitly rather than
+      # hoping the runner image already carries it.
+      - name: Install GNU parallel (for bats --jobs)
+        run: sudo apt-get update && sudo apt-get install -y parallel
+
+      # AB#540: --jobs parallelizes ACROSS files by default (the real win here,
+      # per-file fixture templates); --no-parallelize-within-files keeps it
+      # from also fanning out tests INSIDE a single file, which the shared-
+      # state audit (see PROGRESS.md / the work-item report) found unsafe for
+      # at least one file (tests/harness/install.bats: roughly a dozen
+      # pre-existing tests run install.sh's main() straight against the real
+      # checkout, which is fine serially but races if run concurrently with
+      # each other).
       - name: BATS requirement tests
-        run: bats tests/requirements/
+        run: bats --jobs "$(nproc)" --no-parallelize-within-files tests/requirements/
 
       - name: BATS harness tests
-        run: bats tests/harness/
+        run: bats --jobs "$(nproc)" --no-parallelize-within-files tests/harness/
 
       - name: Secret scan (gitleaks, history)
         run: |
