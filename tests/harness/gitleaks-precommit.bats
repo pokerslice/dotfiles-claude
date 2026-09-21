@@ -191,6 +191,7 @@ EOF
   chmod +x "$TMP/stubbin/gitleaks"
 }
 
+# @falsifies hook:git-pre-commit
 @test "pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak" {
   stub_gitleaks 1
   printf 'AZURE_DEVOPS_PAT=%s\n' "$FIXTURE_PAT" >"$SCRATCH/leak.env"

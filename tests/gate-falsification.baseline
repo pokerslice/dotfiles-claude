@@ -1,0 +1,68 @@
+# tests/gate-falsification.baseline
+#
+# REQ-543 (AB#546) B2: the ratchet AND the work-item ledger for
+# tests/gate-falsification.manifest's `allowlisted` entries, in one file.
+#
+# Format: `<gate-id>|<AB#>`, one per line; blank lines and '#' comments
+# ignored. <gate-id> spellings match the manifest exactly.
+#
+# What this file is FOR (two jobs, one file, by design — a second, separate
+# file would just be a second place for the same review discipline to be
+# skipped):
+#
+#   1. RATCHET. A `covered` gate on the manifest never touches this file. An
+#      `allowlisted` gate DOES: the meta-check in scripts/validate-config.sh
+#      requires the manifest's exact `<gate-id>|<AB#>` pair to also appear
+#      here, or the gate fails — a same-commit "add a new gate AND allowlist
+#      it with a made-up AB#" no longer passes by default. Extending the
+#      allowlist means touching TWO files with the SAME pair, which is what
+#      makes the exemption a visible, deliberate diff line instead of a
+#      manifest-only default. (This does not stop a determined single commit
+#      from editing both files — nothing mechanical does, the same limit the
+#      existing forge_access_allow/board-access-scan allowlists in
+#      validate-config.sh already accept — but it does stop the DEFAULT,
+#      accidental or lazy case: a new gate with no allowlist entry here is
+#      BLOCKING, full stop.)
+#   2. LEDGER. Every AB# here must be a work item refinement has actually
+#      filed for this exact back-fill — this file is what a reviewer (or a
+#      future audit) checks an allowlisted AB# against, since a config gate
+#      has no business making a live board/`az`/`gh` call to verify it (that
+#      would itself be exactly the kind of out-of-port access
+#      docs/board-port.md and docs/forge-port.md exist to forbid). Refinement
+#      maintains this file: filing the back-fill Story adds the line here in
+#      the SAME PR that adds the allowlist entry to the manifest.
+#
+# SHRINKS ONLY, like the manifest allowlist it mirrors: when a gate here gets
+# a real falsification artifact and moves to `covered` in the manifest, DELETE
+# its line here in the same change. A baseline pair whose gate is no longer
+# allowlisted is itself a failure (below) — that is what stops this file
+# outliving the debt it records, the same discipline
+# scripts/validate-config.sh already applies to forge_access_allow and the
+# board-access scan.
+#
+# AB#547 and AB#548 are filed (confirmed by the coordinator dispatching
+# AB#546); AB#547 back-fills the one hook gap, AB#548 back-fills the section
+# gaps. Splitting AB#548 into one Story per section (or per small cluster) is
+# refinement's call, not this gate's.
+
+hook:block-orchestrator-subagent|AB#547
+
+section:Prerequisites|AB#548
+section:JSON|AB#548
+section:Transitional root settings.json mirrors the base|AB#548
+section:Process profiles|AB#548
+section:Agent frontmatter|AB#548
+section:Portable config: no project-specific issue refs|AB#548
+section:Portable config: no single-stack assumptions|AB#548
+section:README agent tree (superseded by the generated inventory)|AB#548
+section:git pre-commit hook is executable|AB#548
+section:Shipped hooks are wired into home/settings.base.json|AB#548
+section:Test-name TAP-comment contract (record-verification.sh parser)|AB#548
+section:Board port: document, dispatcher and adapters agree on the operation set|AB#548
+section:Board port: every supported platform has a mapping and a setup definition|AB#548
+section:Board port: the documented configuration matches load-config.sh|AB#548
+section:Board port: no platform-specific board access outside scripts/boards/|AB#548
+section:Forge port contract (docs/forge-port.md)|AB#548
+section:Forge config carries no credential|AB#548
+section:Board config carries no credential|AB#548
+section:Forge port: no code-host access outside scripts/forge/|AB#548

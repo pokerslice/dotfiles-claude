@@ -1,0 +1,123 @@
+# tests/gate-falsification.manifest
+#
+# REQ-543: every enforcement mechanism must carry a falsification artifact — a
+# fixture, mutation or differential that makes the gate FAIL — and a passing
+# run alone is never accepted as evidence that the gate has teeth.
+#
+# SCOPE ("enforcement mechanism" here): each hook in home/hooks/*.sh
+# (excluding lib.sh, a library, not a gate), the real git pre-commit hook
+# (scripts/git-hooks/pre-commit — AB#523's gitleaks backstop), and each named
+# gate SECTION in scripts/validate-config.sh (an `echo "== ... =="` line, at
+# any indent — see the meta-check's own comment for why "at any indent"
+# matters). This is a manifest, not a bare naming convention, because the
+# falsification evidence that already exists for these gates is spread across
+# two RUNNABLE shapes — an in-file self-test that executes right next to the
+# checker function it verifies (the :783-style `ok:`/`FAIL: ... control`
+# convention), and a bats test that mutates a sandboxed copy of the tree /
+# feeds an adversarial fixture and asserts the gate fires — and no single
+# grep pattern recognizes both without rewriting the ones that already exist.
+#
+# DOMAIN BOUNDARY (B4, honestly stated rather than overclaimed): this manifest
+# — and the "hook, gate, conformance assertion" language in
+# docs/agent-conventions.md and the drain handoff — covers home/hooks/*.sh,
+# scripts/git-hooks/pre-commit, and scripts/validate-config.sh's own gate
+# sections. It does NOT yet enumerate .github/workflows/*.yml step-level
+# gates (e.g. the bats/shellcheck/validate-config CI steps themselves, or a
+# future required-check). Those are real trust-boundary enforcement this
+# meta-check cannot see today. Closing that gap needs either (a) a YAML-aware
+# discovery pass over .github/workflows/ added to this meta-check, or (b) an
+# explicit CI-gate ledger analogous to this one — refinement's call, tracked
+# as debt, not silently assumed covered. Do not read "every enforcement
+# mechanism" in the docs as "every CI step" until that gap is closed.
+#
+# scripts/validate-config.sh's "Falsification manifest is current" gate reads
+# this file MECHANICALLY, and verifies each `covered` line points at a REAL,
+# SPECIFIC, ALREADY-RUNNING control — not just that some string exists in some
+# file (that dodge — point evidence at this file, quote the gate's own
+# `== ... ==` header back as the anchor, go green with zero falsification —
+# was caught in review and is now a hard rejection). Specifically:
+#   - every gate id it discovers must appear here EXACTLY ONCE, as either
+#     `covered` or `allowlisted` — a gate with no line is a FAIL.
+#   - `covered` lines: the anchor must NOT overlap the gate's own title text
+#     (self-header ban) and must be at least 20 characters (no generic
+#     one-word anchors); when evidence is scripts/validate-config.sh itself,
+#     the anchor must land on a line that IS an executed `ok:`/`FAIL: ...
+#     control` assertion; when evidence is a bats file, the anchor must be a
+#     real `@test "..."` name AND that test must carry its own
+#     `# @falsifies <gate-id>` tag in the 3 lines above it.
+#   - `allowlisted` lines must name a back-fill work item (AB#NNN) AND that
+#     exact `<gate-id>|<AB#>` pair must also appear in
+#     tests/gate-falsification.baseline — see that file's header for why a
+#     same-commit manifest-only allowlist is not enough (B2).
+#   - a manifest line naming a gate id that no longer exists is itself a
+#     FAIL — this is what stops the manifest (and the allowlist inside it)
+#     outliving the gates it describes, the same discipline the board- and
+#     forge-port access allowlists already use in validate-config.sh.
+#
+# Format (pipe-separated, exactly 4 fields; blank lines and '#' comments
+# ignored):
+#   <gate-id>|covered|<evidence-file>|<anchor text>
+#   <gate-id>|allowlisted|<AB#NNN>|<one-line reason>
+#
+# <gate-id> spellings:
+#   hook:<basename without .sh>              — for home/hooks/*.sh, and
+#                                                hook:git-pre-commit for the
+#                                                real git hook
+#   section:<exact "== ... ==" inner text>    — for scripts/validate-config.sh
+#
+# Coverage today (see the meta-check's own `ok: every discovered gate (N
+# covered, M allowlisted)` line for the authoritative, current count — it is
+# NOT hand-maintained here, because a hand count next to a live list is
+# exactly the kind of anti-drift artifact that goes stale the next time a gate
+# is added and nobody remembers to update the header comment too).
+# ---------------------------------------------------------------------------
+
+# --- hooks (home/hooks/*.sh, excluding lib.sh) + the real git pre-commit hook
+
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|a protected edit without work-item context is denied and says how to get one
+hook:guard-default-branch|covered|tests/harness/gate-hooks.bats|committing on the default branch is refused, and the denial advises branching
+hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
+hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
+hook:block-orchestrator-subagent|allowlisted|AB#547|zero test references this hook anywhere in tests/; back-fill a fixture that dispatches the orchestrator to a subagent and asserts the block fires
+
+# --- scripts/validate-config.sh gate sections
+
+section:Prerequisites|allowlisted|AB#548|no fixture removes jq from PATH and confirms the gate reports it missing
+section:JSON|allowlisted|AB#548|no fixture writes a syntactically invalid example JSON file and confirms the gate rejects it
+section:Shipped settings (home/settings.base.json)|covered|tests/requirements/req-481.bats|validate-config.sh fails when settings.base.json carries a machine-local 'model' key
+section:Transitional root settings.json mirrors the base|allowlisted|AB#548|no fixture desyncs settings.json from home/settings.base.json and confirms the mismatch is caught
+section:Process profiles|allowlisted|AB#548|req-425.bats only asserts validate-config.sh passes on the shipped default-process.json; no fixture breaks it and confirms the gate catches that
+section:Agent frontmatter|allowlisted|AB#548|no fixture strips an agent's frontmatter and confirms the gate rejects it
+section:Skill frontmatter|covered|tests/requirements/req-481.bats|validate-config.sh fails when a skill's SKILL.md is missing its frontmatter
+section:Portable config: no project-specific issue refs|allowlisted|AB#548|no fixture reintroduces a project-specific issue reference and confirms the scan catches it
+section:Portable config: no single-stack assumptions|allowlisted|AB#548|no fixture reintroduces a single-stack assumption and confirms the scan catches it
+section:README agent tree (superseded by the generated inventory)|allowlisted|AB#548|no fixture desyncs the README agent tree and confirms the gate catches it
+section:README component inventory (generated)|covered|tests/requirements/req-481.bats|validate-config.sh fails when the README component inventory has drifted from the tree
+section:Dispatch tables route only to agents that exist|covered|tests/requirements/req-481.bats|validate-config.sh fails when a skill's dispatch table routes to an agent that does not exist
+section:home/CLAUDE.md line cap|covered|tests/requirements/req-481.bats|validate-config.sh fails when home/CLAUDE.md exceeds its 60-line cap
+section:Hooks are executable, syntactically valid and shellcheck-clean|covered|tests/requirements/req-481.bats|validate-config.sh fails when a shipped hook is not executable
+section:git pre-commit hook is executable|allowlisted|AB#548|no fixture chmods scripts/git-hooks/pre-commit non-executable and confirms the gate catches it
+section:Shipped hooks are wired into home/settings.base.json|allowlisted|AB#548|no fixture adds an unwired hook or an entry for a missing hook and confirms the comm-based check catches it
+section:Hook commands resolve in the real hook env (AB#535: \$CLAUDE_CONFIG_DIR is unset there)|covered|scripts/validate-config.sh|negative control — a synthetic \$CLAUDE_CONFIG_DIR hook entry is caught by classify_hook_cmd
+section:Gate configuration (.claude/gate.json)|covered|tests/requirements/req-481.bats|validate-config.sh fails when gate.json verify_allowlist is not an array of strings
+section:Test-name @verifies contract (record-verification.sh parser)|covered|tests/requirements/req-481.bats|validate-config.sh fails when an @test name under tests/requirements contains a hash character
+section:Test-name TAP-comment contract (record-verification.sh parser)|allowlisted|AB#548|no fixture violates the TAP-comment contract and confirms the gate catches it
+section:Board/forge adapters parse under the local /bin/bash (bash-3.2 class gate)|covered|scripts/validate-config.sh|negative control — /bin/bash (3.x) rejects an apostrophe-in-comment-inside-\$(...) fixture, confirming the gate above has teeth here
+section:Board port: contract document|covered|tests/harness/port-conformance.bats|REQ-509: a caller cannot silently stop consulting the deviation register
+section:Board port: document, dispatcher and adapters agree on the operation set|allowlisted|AB#548|no fixture desyncs the declared operation set between the contract, the dispatcher and an adapter and confirms the gate catches it
+section:Board port: adapter declarations|covered|tests/harness/port-conformance.bats|REQ-509: a NEW adapter may not declare the transitional legacy-exit2 vocabulary
+section:Board port: every supported platform has a mapping and a setup definition|allowlisted|AB#548|no fixture removes a platform's mapping or setup definition and confirms the gate catches it
+section:Board port: the documented configuration matches load-config.sh|allowlisted|AB#548|no fixture desyncs the documented configuration contract from load-config.sh and confirms the gate catches it
+section:Board port: no platform-specific board access outside scripts/boards/|allowlisted|AB#548|req-509.bats reimplements the same scan pattern independently rather than mutating the tree and re-running validate-config.sh, so a regression in the gate's own scan would not be caught
+section:Forge port contract (docs/forge-port.md)|allowlisted|AB#548|no fixture desyncs docs/forge-port.md's Contract-Version from scripts/forge/port.sh's FORGE_CONTRACT_VERSION and confirms the gate catches it
+section:Forge config carries no credential|allowlisted|AB#548|no fixture adds a credential-shaped assignment to forge.env and confirms the gate catches it
+section:Board config carries no credential|allowlisted|AB#548|no fixture adds a credential-shaped assignment to board.env and confirms the gate catches it
+section:Forge port: no code-host access outside scripts/forge/|allowlisted|AB#548|no fixture reintroduces a direct code-host call outside scripts/forge/ and confirms the gate catches it
+
+# --- the meta-check itself (REQ-543 recursion) — covered by its own embedded
+# self-tests: the checker function (gate_falsification_check) is exercised
+# against SYNTHETIC gate/manifest/baseline fixtures, one per failure arm (see
+# scripts/validate-config.sh's "Recursive negative controls" comment), and
+# the section fails the build if any arm stops firing for its stated reason.
+
+section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist) all fired for their stated reason

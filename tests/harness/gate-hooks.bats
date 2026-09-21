@@ -111,6 +111,7 @@ log_lines() {
   [ "$(log_lines)" -eq 0 ]
 }
 
+# @falsifies hook:gate-tracked-edit
 @test "REQ-478: a protected edit without work-item context is denied and says how to get one" {
   R="$WORK/gated"
   mkproject "$R"
@@ -328,6 +329,7 @@ log_lines() {
 
 # --- REQ-480: the default-branch guard --------------------------------------
 
+# @falsifies hook:guard-default-branch
 @test "REQ-480: committing on the default branch is refused, and the denial advises branching" {
   R="$WORK/trunkrepo"
   mkrepo_default "$R" trunk
@@ -513,6 +515,7 @@ log_lines() {
   [ "$(git -C "$R" status --porcelain)" = "$before_status" ]
 }
 
+# @falsifies hook:session-context
 @test "session-context nudges when a gated project has no work-item marker, and when the marker is stale" {
   R="$WORK/gated"
   mkproject "$R"

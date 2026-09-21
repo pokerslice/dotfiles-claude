@@ -112,6 +112,15 @@ the changed files, the verify command and its result, test evidence (including t
   never claim green without running it. Read the **full** result, not just the
   tail: a green tail can hide an earlier failure. (Observed: a tailed
   `bats` run hid a failing test and a broken gate was nearly shipped.)
+- **A test or gate is not evidence until it has been shown to fail.** A green
+  run alone never proves detection — it is equally consistent with "the gate
+  works" and "the gate never runs" and "the gate always says ok". Attach the
+  **falsifying** run — a negative control, a mutation, or a window/differential
+  probe that makes the gate FAIL — alongside the green run, not instead of it.
+  (Observed: seven checks reached review passing on green alone with zero
+  ability to actually catch the defect they claimed to guard against; every one
+  was caught only by a reviewer improvising a countermeasure no convention
+  required.)
 - **A fully green suite is the bar — never report done with a red suite.** Any
   `not ok` in `bats tests/requirements/` is **blocking**. There is no such thing
   as a "pre-existing / unrelated / not blocking" failure: the agent must fix it

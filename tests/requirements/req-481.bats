@@ -39,7 +39,10 @@ teardown() {
 # setup_file (below) and each call here is just a cheap copy of that template.
 setup_file() {
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
-    "scripts/validate-config.sh" ".claude/gate.json"
+    "scripts/validate-config.sh" ".claude/gate.json" \
+    "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
+    "tests/harness/gate-hooks.bats" "tests/harness/gitleaks-precommit.bats" \
+    "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats"
 }
 
 # AB#540/L1: fresh child name under a just-created mktemp dir, not
@@ -51,6 +54,7 @@ setup_v2_fixture() {
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$V2_REPO"
 }
 
+# @falsifies section:home/CLAUDE.md line cap
 @test "REQ-481: validate-config.sh fails when home/CLAUDE.md exceeds its 60-line cap" {
   setup_v2_fixture
   for i in $(seq 1 70); do echo "line $i"; done >"$V2_REPO/home/CLAUDE.md"
@@ -62,6 +66,7 @@ setup_v2_fixture() {
   grep -qi "over its 60-line cap" <<<"$output"
 }
 
+# @falsifies section:Shipped settings (home/settings.base.json)
 @test "REQ-481: validate-config.sh fails when settings.base.json carries a machine-local 'model' key" {
   setup_v2_fixture
   local base="$V2_REPO/home/settings.base.json"
@@ -73,6 +78,7 @@ setup_v2_fixture() {
   grep -qF "contains machine-local key 'model'" <<<"$output"
 }
 
+# @falsifies section:Hooks are executable, syntactically valid and shellcheck-clean
 @test "REQ-481: validate-config.sh fails when a shipped hook is not executable" {
   setup_v2_fixture
   chmod -x "$V2_REPO/home/hooks/guard-default-branch.sh"
@@ -83,6 +89,7 @@ setup_v2_fixture() {
   grep -qF "home/hooks/guard-default-branch.sh is not executable" <<<"$output"
 }
 
+# @falsifies section:Skill frontmatter
 @test "REQ-481: validate-config.sh fails when a skill's SKILL.md is missing its frontmatter" {
   setup_v2_fixture
   # Frontmatter-less SKILL.md — still discoverable as a file, but Claude Code
@@ -95,6 +102,7 @@ setup_v2_fixture() {
   grep -qF "home/skills/new-wi/SKILL.md missing opening '---' frontmatter fence" <<<"$output"
 }
 
+# @falsifies section:README component inventory (generated)
 @test "REQ-481: validate-config.sh fails when the README component inventory has drifted from the tree" {
   setup_v2_fixture
   mkdir -p "$V2_REPO/home/skills/brand-new-skill"
@@ -330,6 +338,7 @@ EOF
   rm -f "$tap"
 }
 
+# @falsifies section:Test-name @verifies contract (record-verification.sh parser)
 @test "REQ-481: validate-config.sh fails when an @test name under tests/requirements contains a hash character" {
   cd "$REPO_ROOT" || exit 1
   local fixture_dir; fixture_dir="$(mktemp -d)"
@@ -399,6 +408,7 @@ EOF
 # home/agents/. A second table with a different header — the drain skill's own
 # TODO-Phase-5 roster-merge mapping, which by definition names future agents
 # not yet on disk — sits below the first and must NOT be resolved.
+# @falsifies section:Dispatch tables route only to agents that exist
 @test "REQ-481: validate-config.sh fails when a skill's dispatch table routes to an agent that does not exist" {
   setup_v2_fixture
   local dispatch_md="$V2_REPO/home/skills/drain/references/dispatch.md"
@@ -438,6 +448,7 @@ EOF
 # The allowlist is optional, but a malformed one degrades OPEN in the consumer
 # (`.verify_allowlist[]? | select(type=="string")` just yields fewer prefixes),
 # so the shape is checked here or nowhere.
+# @falsifies section:Gate configuration (.claude/gate.json)
 @test "REQ-481: validate-config.sh fails when gate.json verify_allowlist is not an array of strings" {
   setup_v2_fixture
   local gate="$V2_REPO/.claude/gate.json"
