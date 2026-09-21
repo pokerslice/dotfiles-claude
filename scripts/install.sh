@@ -337,15 +337,33 @@ render_settings() {
   # {"model":{"type":"command","command":"…"}} through verbatim and unwarned.
   # That shape is inert for `model` today, but the invariant is the point —
   # nothing structured reaches the live settings from an unreviewed file.
+  # AB#535 follow-up: the SOURCE files (home/settings.base.json, the
+  # transitional root settings.json) keep the literal "$HOME/..." spelling —
+  # not because it is meaningful there (it is never shell-expanded; jq treats
+  # it as an inert string) but because two other invariants depend on that
+  # byte-for-byte spelling: (1) the "the transitional root settings.json is a
+  # real file identical to home/settings.base.json" check is a byte-identity
+  # cmp between the two source files, and (2) an unmigrated machine's live
+  # ~/.claude/settings.json IS that root file (pre-install.sh, ~/.claude is a
+  # whole-repo symlink), so it has to keep working read literally too.
+  # Absolutization therefore happens HERE, at render time, on the merged
+  # output only — never upstream in the sources.
+  #
+  # ltrimstr, not sub/gsub: a regex replacement would treat backslashes and
+  # "&" in $HOME specially and could mangle the path; ltrimstr is a literal
+  # string strip.
   local machine_src
   machine_src="$(machine_source)"
   jq -S -n --arg note "$GENERATED_NOTE" \
+    --arg home "$HOME" \
     --argjson allow "$MACHINE_KEY_ALLOWLIST" \
     --slurpfile base "$REPO_DIR/home/settings.base.json" \
     --slurpfile machine "$machine_src" \
-    '($base[0] * ($machine[0]
+    '(($base[0] * ($machine[0]
        | with_entries(select(.key | IN($allow[]))
-                      | select(.value | type == "string")))) + {_generated: $note}'
+                      | select(.value | type == "string")))) + {_generated: $note})
+     | (.hooks[]?[]?.hooks[]?.command) |=
+         (if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end)'
 }
 
 # Warn loudly about anything the overlay tried to set that we dropped.
@@ -704,7 +722,17 @@ check_rendered_policy() {
     ok "$out carries every permissions.deny entry from the shared base"
   fi
 
-  if jq -e --slurpfile b "$base" '.hooks.PreToolUse == $b[0].hooks.PreToolUse' "$out" >/dev/null 2>&1; then
+  # AB#535: render_settings absolutizes "$HOME/..."-spelled hook commands at
+  # render time; the base source keeps the literal $HOME spelling on purpose
+  # (see render_settings). Rewrite the base's commands the same way before
+  # comparing, so this stays a "same hooks" check rather than a
+  # "same spelling" check that would fail on every correctly-rendered file.
+  # shellcheck disable=SC2016  # literal $HOME/ prefix inside a jq string, not a shell expansion
+  if jq -e --slurpfile b "$base" --arg home "$HOME" \
+    '.hooks.PreToolUse == ($b[0].hooks.PreToolUse
+       | map(.hooks |= map(.command |=
+           (if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end))))' \
+    "$out" >/dev/null 2>&1; then
     ok "$out carries the shared hooks.PreToolUse block"
   else
     bad "$out does not carry the shared hooks.PreToolUse block from home/settings.base.json"
