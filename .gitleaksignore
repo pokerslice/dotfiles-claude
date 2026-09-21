@@ -17,4 +17,4 @@
 # Re-run `gitleaks detect --source . --config .gitleaks.toml -v` after any
 # rebase of this branch and update the SHA below from its reported
 # Fingerprint if the history scan goes red again for this exact line.
-e3b270d846a4b772a80cf78f110b2bd08a3ddd25:tests/harness/gitleaks-precommit.bats:figma-pat-native:32
+d63ae9823421736c1c3c522a28c1bd3b22a552b0:tests/harness/gitleaks-precommit.bats:figma-pat-native:32
