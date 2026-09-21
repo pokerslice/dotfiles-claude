@@ -582,16 +582,22 @@ Observed non-conformance in the adapters this contract was written around.
 These are documented, not waived: the conformance suite reports them, each
 carries a tracked work item, and none of them is permitted in a new adapter.
 
-The table between the anchors is machine-readable, and it is read at runtime,
-not just by people: `board_deviation_registered <platform> <operation>` answers
-from it, so a caller can refuse to run rather than trust an operation this
-document says is broken.
+The table between the anchors is machine-readable: `validate-config.sh` parses
+it (gating on parseability, not on content) so a broken anchor or a mangled
+row fails CI rather than silently documenting nothing. It is human and CI
+documentation, not a runtime gate — no caller consults it to decide whether to
+proceed. `scripts/detect-candidates.sh`'s AB#526 postmortem is why: its
+refusal used to be one upfront call to `board_deviation_registered`, keyed to
+this table, and fixing the github adapter's registered defect silently deleted
+the row the guard depended on and disabled it for every platform without
+anyone touching the caller. Runtime refusal now lives at each call site,
+checking the adapter's actual exit code — the thing this table describes,
+not the table itself.
 
 <!-- contract:deviations:begin -->
 
 | Adapter | Operation | Contract requires | Observed | Disposition |
 |---|---|---|---|---|
-| `github` | `query` | UNSUPPORTED (`2`) — GitHub has no WIQL | exits `0` with `{"workItems": []}` and a warning | **AB#526.** Real defect: a caller cannot distinguish "no matches" from "cannot query". **Blast radius:** `scripts/detect-candidates.sh` issues five `query` calls, each with `|| return 0`, so on a github-configured board it would report a clean, empty board that was never actually queried — a false all-clear, not an error. It now refuses to run against any platform whose `query` is registered here. Fails the live-lane conformance run. Fixing the adapter is a behaviour change and out of AB#514's formalize-only scope. |
 | `azuredevops`, `github` | all | FAILED is `3` | FAILED collapses onto `2`, so FAILED and UNSUPPORTED are indistinguishable | Declared `@failure-vocabulary: legacy-exit2`. Permitted only for these two by `validate-config.sh`; a new adapter declaring it fails the gate. |
 | `azuredevops` | *(auth)* | a fallback credential run announces the fallback and its rotation obligation (REQ-524 clause 4) | `_resolve_auth` selects the PAT silently | **AB#527.** Declared `@auth-capability: federated`; the announcement is a behaviour change, out of formalize-only scope. |
 | `azuredevops` | `create_item` | an operation either performs or reports an outcome | aborts with `fields[@]: unbound variable` on bash 3.2 under `set -u` when no `--field` is given | **AB#528.** A robustness defect rather than a contract deviation, found while building the conformance suite. Not reachable on bash 4.4+; it is the same empty-array hazard `validate-config.sh` already gates for hooks. |

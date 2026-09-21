@@ -534,12 +534,17 @@ EOF
 }
 
 @test "REQ-509: a caller cannot silently stop consulting the deviation register" {
-  # board_deviation_registered feeds a refuse-to-run guard, so it is the one
-  # enumeration whose failure mode is a boolean. If an unparseable register
-  # answered "nothing is registered", the guard would keep reporting success
-  # while no longer guarding anything.
-  [ "$(board_deviation_registered github query; echo $?)" -eq 0 ]
-  [ "$(board_deviation_registered azuredevops query; echo $?)" -ne 0 ]
+  # board_deviation_registered is documentation, not a runtime gate (no
+  # production caller consults it — see docs/board-port.md "Known
+  # deviations"), but it is still the one enumeration whose failure mode is a
+  # boolean, so it still has to fail closed: if an unparseable register
+  # answered "nothing is registered" instead of "unknown, assume registered",
+  # anything that DOES consult it (the conformance suite, future tooling)
+  # would silently stop guarding.
+  # azuredevops/create_item (AB#528) is a real registered row; github/query was
+  # fixed under AB#526 and its row removed, so it is now a confirmed-clear case.
+  [ "$(board_deviation_registered azuredevops create_item; echo $?)" -eq 0 ]
+  [ "$(board_deviation_registered github query; echo $?)" -ne 0 ]
 
   # With the anchors renamed, the register cannot be read — and the answer must
   # become "registered" (refuse), not "clear".

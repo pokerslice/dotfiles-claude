@@ -61,11 +61,13 @@ setup() {
   grep -qE 'DRY-RUN.*claim.*5.*alice' <<<"$output"
 }
 
-@test "github: query (raw WIQL) is unsupported — warns and returns empty set" {
+@test "github: query (raw WIQL) is UNSUPPORTED — exits 2 and names the limitation, never a lying empty success" {
   run _adapter_query "SELECT [System.Id] FROM WorkItems"
-  [ "$status" -eq 0 ]
-  grep -qE 'does not support raw WIQL' <<<"$output"
-  grep -qE 'workItems' <<<"$output"
+  [ "$status" -eq 2 ]
+  grep -qE 'UNSUPPORTED' <<<"$output"
+  grep -qiE 'WIQL' <<<"$output"
+  # A caller must not be able to mistake this for a successful empty result.
+  [[ "$output" != *'"workItems": []'* ]]
 }
 
 @test "github: _gh_check_config fails (exit 2) when GITHUB_PROJECT_ID is unset" {

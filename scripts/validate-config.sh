@@ -785,16 +785,21 @@ else
     fail=1
   fi
 
-  # The deviation register is read at RUNTIME (board_deviation_registered), so
-  # a broken anchor here does not merely lose documentation — it turns every
-  # caller that consults it back into the unguarded version it used to be, and
-  # does so silently. Floored like every other enumeration in this section.
+  # The deviation register is human and CI documentation, not a runtime gate —
+  # no production caller consults it to decide whether to proceed (that used
+  # to be scripts/detect-candidates.sh's job; it now checks the adapter's
+  # actual exit code at each call site instead, precisely because coupling a
+  # caller's fail-closed behaviour to this table was the AB#526 trust defect:
+  # fixing a registered adapter bug silently deleted its row and disabled the
+  # guard for every platform, unnoticed). Gated here on parseability, not
+  # content, same as every other enumeration in this section: a broken anchor
+  # is a CI failure, not a silently empty table.
   dev_rows="$(board_deviation_rows 2>&1)" || dev_rows=""
   dev_row_count="$(printf '%s\n' "$dev_rows" | grep -c '^|' || true)"
   if [ "$dev_row_count" -lt 1 ]; then
     echo "FAIL: the known-deviations register parsed to $dev_row_count rows"
-    echo "      Callers read this register to decide whether to refuse to run; an"
-    echo "      unparseable one makes every such guard stop guarding without saying so."
+    echo "      This register is documentation of tracked defects, not a runtime gate;"
+    echo "      an unparseable one loses that documentation silently rather than failing."
     fail=1
   else
     echo "ok:   the known-deviations register parses ($dev_row_count rows)"

@@ -177,13 +177,17 @@ board_authority_row() {
 # True when the contract's known-deviations register says this operation is not
 # trustworthy on this platform.
 #
-# The register exists so a documented defect is something callers can ACT on
-# rather than something they have to remember. `scripts/detect-candidates.sh`
-# is the case that motivated it: it issues five `query` calls, each with
-# `|| return 0`, so on a platform whose `query` answers "nothing matched" when
-# it means "I cannot query", it reports a clean empty board that was never
-# queried — a false all-clear is worse than an error, because nobody
-# investigates it.
+# This is a query over documentation, not a runtime gate: nothing in
+# production calls it today. `scripts/detect-candidates.sh` used to be its one
+# caller — a single upfront check gating five `query` calls that each had
+# `|| return 0` — but that coupled the caller's fail-closed behaviour to a doc
+# table staying in sync with adapter behaviour, and it didn't: fixing the
+# github adapter's registered AB#526 defect deleted the row the guard
+# depended on and silently disabled the guard for every platform, not just
+# github, without anyone touching detect-candidates.sh. It now checks the
+# adapter's actual exit code at each call site instead. Kept here for the
+# conformance suite and any future tooling that wants to cross-reference a
+# documented defect, not as something a caller should gate on.
 #
 # Only rows naming a SPECIFIC operation match. A row whose operation cell is
 # `all` or `*(auth)*` is a cross-cutting caveat (the exit-code collapse, the

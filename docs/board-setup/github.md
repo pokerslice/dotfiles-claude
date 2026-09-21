@@ -157,10 +157,8 @@ org-wide write, no packages.
 - **Claims are best-effort.** GitHub has no conditional write, so `claim_item`
   verifies the state and then writes. Correct for one runner, a small race
   window for a few. Fleet-scale atomicity needs an external transactional lock.
-- **`query` is unsupported.** GitHub has no WIQL. Per the contract that must be
-  reported as UNSUPPORTED (exit 2); the adapter currently returns an empty
-  result set with exit 0, which is a registered deviation tracked as **AB#526**
-  — see "Known deviations" in `docs/board-port.md`. Use `query_ready`,
+- **`query` is unsupported.** GitHub has no WIQL. Per the contract this is
+  reported as UNSUPPORTED (exit 2), naming the limitation. Use `query_ready`,
   `list_items`, `get_item` and `get_relations`.
 
 ## 9. Verify

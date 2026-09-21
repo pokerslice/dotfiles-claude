@@ -209,6 +209,36 @@ SH
   grep -qE '200.*Story.*Test Story.*Approved' <<<"$output"
 }
 
+@test "REQ-352: a board whose 'query' is UNSUPPORTED (github) refuses with exit 3, never a clean report" {
+  # AB#526 regression: _has_credential never consults BOARD_PLATFORM, so a
+  # credentialed run against a github-configured board used to reach the five
+  # WIQL scans anyway. Before this fix each one silently swallowed query's
+  # UNSUPPORTED (exit 2) into "found nothing", so the script printed a clean,
+  # empty TRIAGE REPORT and exited 0 — a false all-clear for a board it never
+  # actually read. This guard was previously covered only by an AB#514 upfront
+  # check against the known-deviations register, which went untested and was
+  # silently disabled the moment AB#526 fixed the underlying adapter bug (the
+  # register no longer has a 'query' row for any platform). This test covers
+  # the guard directly against adapter behaviour, not a doc table.
+  cat >"$STUBDIR/github-board.env" <<'EOF'
+BOARD_PLATFORM=github
+GITHUB_OWNER=pokerslice
+GITHUB_REPO=turrar
+GITHUB_PROJECT_ID=PVT_dummy
+AZDO_COMPONENT=test-component
+AZDO_COMPONENT_ID=999
+EOF
+
+  AZURE_DEVOPS_EXT_PAT=dummy BOARD_CONFIG="$STUBDIR/github-board.env" \
+    run bash "${REPO_ROOT}/scripts/detect-candidates.sh"
+
+  [ "$status" -eq 3 ]
+  grep -qE "refusing to report.*'github'" <<<"$output"
+  grep -qE "'query'.*UNSUPPORTED" <<<"$output"
+  ! grep -qE 'BOARD TRIAGE REPORT' <<<"$output"
+  ! grep -qE 'SUMMARY: [0-9]+ refine' <<<"$output"
+}
+
 @test "REQ-352: detect.yml exists and is scheduled (cron)" {
   [ -f "${REPO_ROOT}/.github/workflows/detect.yml" ]
   grep -qE 'cron:' "${REPO_ROOT}/.github/workflows/detect.yml"
