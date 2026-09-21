@@ -355,7 +355,7 @@ record_verification() {
     child_file="$(mktemp)"
 
     # KNOWN SILENT-EXIT (tracked: AB#542) — curl rc uncaptured here; the
-    # AB#517 capture pattern lands with AB#542's curl-invocation rework
+    # AB#517 capture pattern lands with the AB#542 curl-invocation rework
     # (PAT-in-argv), which touches these same lines.
     local http_status
     if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
@@ -909,7 +909,7 @@ _adapter_claim_item() {
   trap 'rm -f "${claim_response_file:-}"' RETURN
 
   # KNOWN SILENT-EXIT (tracked: AB#542) — curl rc uncaptured here; the
-  # AB#517 capture pattern lands with AB#542's curl-invocation rework
+  # AB#517 capture pattern lands with the AB#542 curl-invocation rework
   # (PAT-in-argv), which touches these same lines.
   local http_status
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then

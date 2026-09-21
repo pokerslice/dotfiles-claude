@@ -948,6 +948,73 @@ else
 fi
 
 # =============================================================================
+# Board/forge adapters parse under /bin/bash (AB#518 round 2)
+# =============================================================================
+#
+# AB#518's second review round shipped a fix whose own follow-up commit broke
+# bash 3.2 parsing: an apostrophe inside a `#` comment, sitting inside a
+# $(...) command substitution, desyncs bash 3.2's lexer — it opens what the
+# 3.2 parser reads as an unterminated string, paren-matching drifts, and the
+# reported syntax error lands many lines away from the real defect (this
+# repo's case: the possessive was in record_verification(), the error
+# surfaced in _adapter_link_items()). `shellcheck` does not catch this (it
+# parses with its own bash-5-class grammar) and neither does CI (Ubuntu ships
+# bash 5 as /bin/bash) — bats and shellcheck were all green while the file
+# would not even source on a real macOS shell. `bash -n` against whatever
+# `bash` resolves to on PATH (the hooks check above) doesn't catch it either
+# for the same reason if a Homebrew bash 5+ sits ahead of /bin/bash on PATH.
+# The only thing that reproduces it is asking /bin/bash itself — the actual
+# interpreter macOS runs when nothing overrides PATH — to parse the file.
+echo "== Board/forge adapters parse under the local /bin/bash (bash-3.2 class gate) =="
+bash32_parse=0
+if [ -x /bin/bash ]; then
+  while IFS= read -r -d '' f; do
+    if ! bash32_err="$(/bin/bash -n "$f" 2>&1)"; then
+      echo "FAIL: $f does not parse under /bin/bash:"
+      printf '%s\n' "$bash32_err" | sed 's/^/      /'
+      bash32_parse=1
+    fi
+  done < <(find scripts/boards scripts/forge -maxdepth 1 -name '*.sh' -print0)
+  if [ "$bash32_parse" -eq 0 ]; then
+    echo "ok:   every scripts/boards/*.sh and scripts/forge/*.sh file parses under /bin/bash"
+  else
+    fail=1
+  fi
+
+  # Negative control: prove this gate actually catches the defect class it
+  # claims to, rather than passing vacuously on every machine. An apostrophe
+  # inside a `#` comment inside a $(...) substitution is exactly AB#518's
+  # shape. This is only a meaningful assertion where /bin/bash really is
+  # 3.x (macOS) — on Linux, /bin/bash is bash 5+ and the construct is valid
+  # there, so asserting rejection would itself be a false test; note and
+  # skip instead of faking a result.
+  if /bin/bash --version 2>/dev/null | head -1 | grep -qE 'version 3\.'; then
+    neg_fixture="$(mktemp)"
+    cat >"$neg_fixture" <<'FIXTURE'
+#!/usr/bin/env bash
+foo() {
+  local x
+  x="$(echo hi
+    # a comment with an apostrophe's mark, inside a command substitution
+    echo bye)"
+}
+FIXTURE
+    if /bin/bash -n "$neg_fixture" 2>/dev/null; then
+      echo "FAIL: negative control — /bin/bash accepted an apostrophe-in-comment-inside-\$(...) fixture; the bash-3.2 parse gate above cannot be trusted to catch AB#518's defect class on this machine"
+      fail=1
+    else
+      echo "ok:   negative control — /bin/bash (3.x) rejects an apostrophe-in-comment-inside-\$(...) fixture, confirming the gate above has teeth here"
+    fi
+    rm -f "$neg_fixture"
+  else
+    bash32_ver="$(/bin/bash --version 2>/dev/null | head -1)"
+    echo "note: /bin/bash here is not 3.x ($bash32_ver) — the parse gate above is real but degrades to a no-op for this specific defect class on this machine; CI (Ubuntu, bash 5) cannot catch it either. Run this locally on macOS before committing to scripts/boards/ or scripts/forge/."
+  fi
+else
+  echo "note: /bin/bash not found on this machine — the bash-3.2 parse gate is skipped (has no teeth here regardless)"
+fi
+
+# =============================================================================
 # Board port contract (AB#514 — REQ-509, REQ-510, REQ-524)
 # =============================================================================
 #
