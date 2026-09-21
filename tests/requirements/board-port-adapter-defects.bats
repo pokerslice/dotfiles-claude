@@ -15,7 +15,9 @@
 #
 # (i) PAT-mode runs now print a REQ-524 fallback NOTICE on stderr (AB#527);
 #     `run --separate-stderr` (bats >= 1.5) keeps that out of $output for the
-#     tests that assert an exact stdout value.
+#     tests that assert an exact stdout value. Defensive use — on a test that
+#     doesn't strictly need it — is also fine; it costs nothing and guards
+#     against a future assertion tightening into one that would.
 #
 # (j) AB#518 — the AB#517 curl-exit-capture pattern (declare-then-assign with
 #     `|| curl_rc=$?`, so a curl-level failure under `set -e` is a diagnosed

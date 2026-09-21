@@ -354,7 +354,9 @@ record_verification() {
     local child_file
     child_file="$(mktemp)"
 
-    # Use http_get wrapper for resilient status handling
+    # KNOWN SILENT-EXIT (tracked: AB#542) — curl rc uncaptured here; the
+    # AB#517 capture pattern lands with AB#542's curl-invocation rework
+    # (PAT-in-argv), which touches these same lines.
     local http_status
     if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
       http_status="$(curl -s -w '%{http_code}' -o "$child_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$child_url")"
@@ -906,6 +908,9 @@ _adapter_claim_item() {
   claim_response_file="$(mktemp)"
   trap 'rm -f "${claim_response_file:-}"' RETURN
 
+  # KNOWN SILENT-EXIT (tracked: AB#542) — curl rc uncaptured here; the
+  # AB#517 capture pattern lands with AB#542's curl-invocation rework
+  # (PAT-in-argv), which touches these same lines.
   local http_status
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
     http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
