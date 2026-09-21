@@ -5,7 +5,11 @@
 # failure, (b) JSON payloads built by naive string concatenation, (c) no
 # add_comment operation in the port, (d) claim_item's AssignedTo identity
 # validation surfacing as an unhelpful generic error, (e) port.sh's stale
-# update_item usage doc, (f) port.sh's confusing failure under a non-bash shell.
+# update_item usage doc, (f) port.sh's confusing failure under a non-bash shell,
+# (g) query_stale_claims' date-only WIQL literal rejected by AzDO without
+# timePrecision=true (AB#525), (h) create_item/update_item aborting with
+# 'fields[@]: unbound variable' under bash 3.2 + set -u when no --field is
+# given (AB#528).
 #
 # Hermetic: curl/az are stubbed on PATH; no live network calls.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
@@ -460,4 +464,85 @@ SH
   [ "$status" -ne 0 ]
 
   rm -rf "$stubdir"
+}
+
+# -----------------------------------------------------------------------------
+# (h) create_item/update_item must not abort under bash 3.2 + `set -u` when no
+#     --field is given. `"${fields[@]}"` on a declared-but-empty array is a
+#     fatal "unbound variable" on bash 3.2 (fixed on 4.4+); macOS ships 3.2 as
+#     /bin/bash, so this is the shell a real run hits, not a lab-only shell.
+#     These tests run the adapter explicitly under /bin/bash rather than
+#     whatever bash the bats harness itself uses (Homebrew bash 5 does not
+#     reproduce the bug at all).
+# -----------------------------------------------------------------------------
+
+@test "REQ-509: (h) create_item with no --field does not abort with 'unbound variable' under bash 3.2" {
+  [ -x /bin/bash ] || skip "no /bin/bash on this platform"
+
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo '{"id":42}' > "$out"
+printf '%s' "201"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
+    AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 BOARD_PLATFORM=azuredevops \
+    AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT=dummy \
+    run /bin/bash -c 'source scripts/boards/azuredevops.sh; _adapter_create_item "Bug" "Test title"'
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "42" ]
+  ! grep -qi 'unbound variable' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (h) update_item with no --field does not abort with 'unbound variable' under bash 3.2" {
+  [ -x /bin/bash ] || skip "no /bin/bash on this platform"
+
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo '{"id":42}' > "$out"
+printf '%s' "200"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
+    AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 BOARD_PLATFORM=azuredevops \
+    AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT=dummy \
+    run /bin/bash -c 'source scripts/boards/azuredevops.sh; _adapter_update_item 42 --state Active'
+
+  [ "$status" -eq 0 ]
+  ! grep -qi 'unbound variable' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (h) create_item DRY-RUN with no --field does not abort with 'unbound variable' under bash 3.2" {
+  [ -x /bin/bash ] || skip "no /bin/bash on this platform"
+
+  AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject AZDO_COMPONENT=dummy \
+    AZDO_COMPONENT_ID=1 BOARD_PLATFORM=azuredevops AZDO_DISABLE_AAD=1 \
+    run /bin/bash -c 'unset AZURE_DEVOPS_EXT_PAT; source scripts/boards/azuredevops.sh; _adapter_create_item "Bug" "Test title"'
+
+  [ "$status" -eq 0 ]
+  ! grep -qi 'unbound variable' <<<"$output"
+  grep -qi 'DRY-RUN' <<<"$output"
 }
