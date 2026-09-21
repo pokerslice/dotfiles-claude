@@ -79,11 +79,10 @@ fi
 
 # Harvest @verifies annotations and build requirement→result map
 # Use temp files instead of associative arrays (Bash 3.2 compatible)
-req_ids_file="$(mktemp)"
 req_results_file="$(mktemp)"
 skipped_reqs_file="$(mktemp)"
 skipped_lines_file="$(mktemp)"
-trap 'rm -f "$req_ids_file" "$req_results_file" "$skipped_reqs_file" "$skipped_lines_file"' EXIT
+trap 'rm -f "$req_results_file" "$skipped_reqs_file" "$skipped_lines_file"' EXIT
 
 # If test results file is provided, parse it; otherwise run the tests
 if [ -n "$TEST_RESULTS" ] && [ -f "$TEST_RESULTS" ]; then
@@ -99,17 +98,31 @@ fi
 
 # Parse TAP output to map test results
 # TAP format: "ok 1 REQ-XXX: ..." or "not ok 1 REQ-XXX: ..." with an optional
-# trailing TAP directive "# skip <reason>" (bats emits this for `skip` calls,
-# always on an "ok" line, but the directive is honored regardless of ok/not-ok
-# per the TAP spec).
+# trailing TAP directive "# skip <reason>" (or "# SKIP:", "# skipped",
+# "# skip_ci", etc). Per the TAP spec, a *genuine* skip is ALWAYS emitted on
+# an "ok" line -- bats never emits "not ok ... # skip". A "not ok" line that
+# happens to carry a skip-shaped comment is therefore not a real skip: it is
+# either a forged directive or a test description that merely mentions the
+# word, and in both cases the actual result -- a reported failure -- is the
+# only safe reading. The directive is honored ONLY on "ok" lines; on "not ok"
+# it is ignored and the line is scored as an ordinary failure below.
 #
-# A skip is NOT verification evidence: it means the test never ran the checks
-# it names, so it must never roll a requirement to Pass. Per requirement:
-#   - a skip line alone contributes neither Pass nor Fail
-#   - if every line seen for a requirement is a skip (or the requirement is
-#     absent entirely), it defaults to Fail (see the skipped-fallback below)
+# TAP's other "not real evidence" directive is "# TODO ..." (an ok-line that
+# is expected-to-fail-but-didn't, or a not-yet-implemented case some
+# producers mark this way instead of skip). Explicit decision: TODO is
+# treated exactly like SKIP here, on "ok" lines only. It has the identical
+# evidence-laundering shape -- an "ok" line that isn't actually confirming
+# the requirement -- so giving it different (i.e. Pass) treatment would just
+# reopen the same hole this fix closes under a different directive name.
+#
+# A skip/TODO is NOT verification evidence: it means the test never ran the
+# checks it names, so it must never roll a requirement to Pass. Per
+# requirement:
+#   - a skip/TODO line alone contributes neither Pass nor Fail
+#   - if every line seen for a requirement is a skip/TODO (or the requirement
+#     is absent entirely), it defaults to Fail (see the skipped-fallback below)
 #   - if a requirement also has a real "ok" line, that Pass stands, but the
-#     skip is still surfaced (see the WARNING block after the loop) so a
+#     skip/TODO is still surfaced (see the WARNING block after the loop) so a
 #     waived/skipped test can never launder into a silent, unqualified Pass
 # Extract all REQ-NNN identifiers from test names and their pass/fail status
 while IFS= read -r line; do
@@ -118,10 +131,14 @@ while IFS= read -r line; do
     req_id="${BASH_REMATCH[2]}"
     rest="${BASH_REMATCH[3]}"
 
-    if [[ "$rest" =~ \#[[:space:]]*[Ss][Kk][Ii][Pp]([[:space:]]|$) ]]; then
-      # Skip directive: record for visibility, but do not touch Pass/Fail here.
+    if [ "$result" = "ok" ] && [[ "$rest" =~ \#[[:space:]]*([Ss][Kk][Ii][Pp]|[Tt][Oo][Dd][Oo])[^[:space:]]*([[:space:]]|$) ]]; then
+      # SKIP or TODO directive on an "ok" line: record for visibility, but do
+      # not touch Pass/Fail here. (A "not ok ... # skip"/"# TODO" falls
+      # through to the ordinary failure branch below -- see the comment
+      # block above.)
+      clean_line="$(printf '%s' "$line" | tr -d '\000-\010\013-\037')"
       echo "$req_id" >>"$skipped_reqs_file"
-      echo "${req_id}: ${line}" >>"$skipped_lines_file"
+      echo "${req_id}: ${clean_line}" >>"$skipped_lines_file"
       continue
     fi
 
@@ -143,10 +160,12 @@ while IFS= read -r line; do
   fi
 done <<<"$tap_output"
 
-# A requirement whose only TAP lines were skips has no verification evidence
-# at all -- default it to Fail here, the same way an entirely-absent
-# requirement defaults to Fail below. This must run before the @verifies
-# fallback so a skip-only requirement can't be mistaken for "never ran".
+# A requirement whose only TAP lines were skips/TODOs has no verification
+# evidence at all -- default it to Fail here, the same way an entirely-absent
+# requirement defaults to Fail below. (This runs before the @verifies
+# fallback below, but the ordering isn't load-bearing: both loops only ever
+# insert a Fail entry when the requirement is still absent, so running them
+# in either order reaches the same result.)
 if [ -s "$skipped_reqs_file" ]; then
   while IFS= read -r req_id; do
     [ -n "$req_id" ] || continue
@@ -156,14 +175,14 @@ if [ -s "$skipped_reqs_file" ]; then
   done < <(sort -u "$skipped_reqs_file")
 fi
 
-# Surface every skip -- even ones alongside a real Pass -- so a waived test
-# can't disappear into a clean-looking release. Never silent.
+# Surface every skip/TODO -- even ones alongside a real Pass -- so a waived
+# test can't disappear into a clean-looking release. Never silent.
 skipped_count=0
 if [ -s "$skipped_lines_file" ]; then
   skipped_count="$(sort -u "$skipped_lines_file" | wc -l | tr -d '[:space:]')"
   {
     echo ""
-    echo "WARNING: ${skipped_count} skipped test(s) found in TAP output. A TAP skip is not verification evidence and never counts toward a Pass:"
+    echo "WARNING: ${skipped_count} skipped/TODO test(s) found in TAP output. A TAP SKIP or TODO directive is not verification evidence and never counts toward a Pass:"
     while IFS= read -r skipped_line; do
       echo "  ${skipped_line}"
     done < <(sort -u "$skipped_lines_file")
@@ -226,7 +245,7 @@ while IFS=: read -r req_id result; do
 done <"$req_results_file"
 
 if [ "$skipped_count" -gt 0 ]; then
-  echo "Verification recording complete: ${req_count} requirement(s) processed (${skipped_count} skipped test(s) ignored as evidence -- see WARNING above)"
+  echo "Verification recording complete: ${req_count} requirement(s) processed (${skipped_count} skipped/TODO test(s) ignored as evidence -- see WARNING above)"
 else
   echo "Verification recording complete: ${req_count} requirement(s) processed"
 fi

@@ -186,11 +186,162 @@ EOF
   # The real pass still decides the requirement's outcome...
   [[ "$output" =~ "REQ-380: Pass" ]]
   # ...but the skip must not vanish: it is named, and its count is in the summary.
-  [[ "$output" =~ "WARNING: 1 skipped test(s)" ]]
+  [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
   grep -qF "REQ-380: ok 2 REQ-380: (b) a waived case # skip AB#534 waiver pending" <<<"$output"
-  [[ "$output" =~ "1 skipped test(s) ignored as evidence" ]]
+  [[ "$output" =~ "1 skipped/TODO test(s) ignored as evidence" ]]
 
   rm -f "$tap"
+}
+
+# A genuine TAP skip is ALWAYS emitted on an "ok" line (bats never produces
+# "not ok ... # skip"). An earlier version of this fix gated the skip check
+# on the trailing directive alone, so a "not ok ... # skip" line -- a forged
+# directive, or a test description that merely mentions the word -- was
+# treated as no-evidence-at-all instead of a failure, and a passing sibling
+# for the same requirement then rolled it to Pass. This is a hard regression
+# against pre-AB#533 behavior (the same fixture recorded Fail on main), so it
+# is pinned here explicitly: a "not ok" line is a failure regardless of any
+# trailing '# skip'-shaped comment.
+@test "REQ-481: record-verification.sh records Fail when a 'not ok' line carries a skip-shaped comment, even with a passing sibling" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..2
+ok 1 REQ-538: (a) a passing sibling
+not ok 2 REQ-538: (b) a genuine failure # skip forged-or-accidental
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-538: Fail" ]]
+  ! [[ "$output" =~ "REQ-538: Pass" ]]
+
+  rm -f "$tap"
+}
+
+# The same fixture and outcome, but with the failing/skip-shaped line arriving
+# BEFORE the passing one in the TAP stream — result ordering must not change
+# the outcome. (Fail already wins regardless of arrival order for ordinary
+# failures; this pins that the skip-shaped 'not ok' is no exception.)
+@test "REQ-481: record-verification.sh records Fail when the failing not-ok/skip-shaped line arrives before the passing sibling" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..2
+not ok 1 REQ-539: (a) a genuine failure # skip forged-or-accidental
+ok 2 REQ-539: (b) a passing sibling
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-539: Fail" ]]
+  ! [[ "$output" =~ "REQ-539: Pass" ]]
+
+  rm -f "$tap"
+}
+
+# TAP consumers treat any "# <word>..." directive whose word starts with
+# "skip" (case-insensitive) as a skip, not just the bare "# skip" bats emits —
+# "# SKIP:", "# skipped", "# skip_ci" and similar all appear in the wild via
+# --test-results-fed TAP from other producers (a documented downstream seam:
+# docs/usage/project-integration.md:290). Each of these three, alone, must
+# still roll its requirement to Fail (no evidence) and be named in the
+# WARNING, exactly like the bare form.
+@test "REQ-481: record-verification.sh recognizes widened skip-directive spellings (SKIP:, skipped, skip_ci)" {
+  cd "$REPO_ROOT" || exit 1
+
+  local tap; tap="$(mktemp)"
+  printf '1..1\nok 1 REQ-901: (a) widened form colon-suffixed # SKIP: reason here\n' >"$tap"
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-901: Fail" ]]
+  [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
+  rm -f "$tap"
+
+  tap="$(mktemp)"
+  printf '1..1\nok 1 REQ-902: (a) widened form past-tense # skipped for now\n' >"$tap"
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-902: Fail" ]]
+  [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
+  rm -f "$tap"
+
+  tap="$(mktemp)"
+  printf '1..1\nok 1 REQ-903: (a) widened form underscore-suffixed # skip_ci flaky\n' >"$tap"
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-903: Fail" ]]
+  [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
+  rm -f "$tap"
+}
+
+# Explicit decision (not an oversight): "# TODO ..." is TAP's other
+# not-real-evidence directive, and it has the identical evidence-laundering
+# shape as SKIP -- an "ok" line that doesn't actually confirm the
+# requirement. It is treated exactly like SKIP here: no evidence on its own,
+# rolls a skip-only requirement to Fail, and is surfaced (never silently
+# absorbed) when it rides alongside a real pass. Only honored on "ok" lines,
+# for the same forged/accidental-"not ok" reason as SKIP.
+@test "REQ-481: record-verification.sh treats a TODO directive exactly like a skip directive" {
+  cd "$REPO_ROOT" || exit 1
+
+  # TODO-only requirement: no evidence -> Fail, surfaced.
+  local tap; tap="$(mktemp)"
+  printf '1..1\nok 1 REQ-950: (a) not yet implemented # TODO implement me\n' >"$tap"
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-950: Fail" ]]
+  ! [[ "$output" =~ "REQ-950: Pass" ]]
+  [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
+  rm -f "$tap"
+
+  # TODO alongside a real pass: the pass decides, but the TODO is surfaced.
+  tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..2
+ok 1 REQ-951: (a) real assertion
+ok 2 REQ-951: (b) todo case # TODO implement me
+EOF
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-951: Pass" ]]
+  [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
+  rm -f "$tap"
+
+  # A "not ok ... # TODO" is a reported failure, not a TODO -- same
+  # forged/accidental-directive reasoning as the SKIP case.
+  tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..2
+ok 1 REQ-952: (a) a passing sibling
+not ok 2 REQ-952: (b) a genuine failure # TODO fix later
+EOF
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-952: Fail" ]]
+  ! [[ "$output" =~ "REQ-952: Pass" ]]
+  rm -f "$tap"
+}
+
+@test "REQ-481: validate-config.sh fails when an @test name under tests/requirements contains a hash character" {
+  cd "$REPO_ROOT" || exit 1
+  local fixture_dir; fixture_dir="$(mktemp -d)"
+  local at="@"
+  {
+    echo '#!/usr/bin/env bats'
+    echo "${at}test \"REQ-1: a name with a literal # skip in it\" {"
+    echo "  true"
+    echo "}"
+  } >"$fixture_dir/bad-hash.bats"
+
+  REQ_BATS_DIR="$fixture_dir" run bash scripts/validate-config.sh
+
+  [ "$status" -ne 0 ]
+  grep -qF "contains '#', which TAP renders as a comment/directive" <<<"$output"
+
+  rm -rf "$fixture_dir"
 }
 
 @test "REQ-481: validate-config.sh rejects a test name that references a requirement without a leading 'REQ-NNN:'" {
