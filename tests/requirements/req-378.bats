@@ -42,7 +42,7 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
 # RED locally — see the completion report for the rebase-timing note. Do not
 # weaken this back to an inverted "documents the gap" assertion; the fix is a
 # one-line diff already in progress, not a standing waiver.
-@test "REQ-378: home/settings.base.json does NOT contain skipDangerousModePermissionPrompt (AB#520; landed by AB#532)" {
+@test "REQ-378: home/settings.base.json does NOT contain skipDangerousModePermissionPrompt (AB-520; landed by AB-532)" {
   jq -e 'has("skipDangerousModePermissionPrompt") | not' "$SETTINGS"
 }
 

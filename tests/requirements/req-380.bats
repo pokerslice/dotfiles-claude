@@ -37,8 +37,24 @@
 # all, or it must lead with "REQ-NNN:" — a name that references a
 # requirement without leading with its id is treated as a lint failure, not
 # as safely-unprefixed). This leaves exactly one "REQ-380:"-prefixed test in
-# this file — the waived one — so the rollup is honestly Fail until AB#534
-# lands and the skip is removed.
+# this file — the waived one.
+#
+# ROUND 4 UPDATE (AB#533 landed, main @ 0f5737b): the mechanism above is now
+# actually correct at the harvest level, not just structurally cleaner. Under
+# the PRE-AB#533 parser, a bats skip line ("ok N REQ-380: ... # skip ...")
+# still matched the parser's bare "^(ok|not ok) N REQ-NNN:" regex — it could
+# not tell a skip from a genuine pass — so even with the prefix-stripping
+# above, this file's lone remaining REQ-380 evidence line (the skip) still
+# rolled up to Pass. That was reported as a live gap in the AB#520 round-3
+# report, not silently assumed fixed. AB#533 changed the rule: a skip now
+# contributes NEITHER Pass nor Fail on its own, so a requirement whose only
+# evidence is skip(s) falls through to the same Fail default as a requirement
+# with no evidence at all — while the skip is still surfaced via a stderr
+# WARNING (naming the test and reason) so the waiver stays visible rather
+# than disappearing into a clean release. With that landed, this file's
+# single "REQ-380:"-prefixed test (the AB-534-waived skip) now genuinely
+# rolls REQ-380 up to Fail, honestly, until AB#534 ports sandbox.* into
+# home/settings.base.json and the skip line is deleted.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 SETTINGS="${REPO_ROOT}/settings.example.json"
@@ -46,51 +62,51 @@ BASE="${REPO_ROOT}/home/settings.base.json"
 MANAGED="${REPO_ROOT}/managed-settings.example.json"
 SANDBOX_DOC="${REPO_ROOT}/docs/usage/sandboxing.md"
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json is valid JSON" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json is valid JSON" {
   jq empty "$SETTINGS"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json has sandbox.enabled set to true" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json has sandbox.enabled set to true" {
   jq -e '.sandbox.enabled == true' "$SETTINGS"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json has sandbox.filesystem section" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json has sandbox.filesystem section" {
   jq -e '.sandbox.filesystem | type == "object"' "$SETTINGS"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json sandbox.filesystem.allowRead is a non-empty array" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json sandbox.filesystem.allowRead is a non-empty array" {
   jq -e '.sandbox.filesystem.allowRead | length > 0' "$SETTINGS"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json sandbox.filesystem.allowWrite is a non-empty array" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json sandbox.filesystem.allowWrite is a non-empty array" {
   jq -e '.sandbox.filesystem.allowWrite | length > 0' "$SETTINGS"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json has sandbox.network.allowedDomains" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json has sandbox.network.allowedDomains" {
   jq -e '.sandbox.network.allowedDomains | type == "array"' "$SETTINGS"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains dev.azure.com" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json network allowlist contains dev.azure.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^dev\.azure\.com$' <<<"$domains"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains github.com" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json network allowlist contains github.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^github\.com$' <<<"$domains"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains raw.githubusercontent.com" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json network allowlist contains raw.githubusercontent.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^raw\.githubusercontent\.com$' <<<"$domains"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains objects.githubusercontent.com" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json network allowlist contains objects.githubusercontent.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^objects\.githubusercontent\.com$' <<<"$domains"
 }
 
-@test "template (AB#534 — not sandbox-verification evidence): settings.example.json network allowlist contains codeload.github.com" {
+@test "template (AB-534 — not sandbox-verification evidence): settings.example.json network allowlist contains codeload.github.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$SETTINGS")
   grep -qE '^codeload\.github\.com$' <<<"$domains"
 }
@@ -120,29 +136,29 @@ SANDBOX_DOC="${REPO_ROOT}/docs/usage/sandboxing.md"
 # ~/.claude/gate-log.jsonl) — out of scope for this evidence re-base. Do not
 # resolve the skip here; when AB#534 lands, remove the skip line so this
 # assertion runs and passes.
-@test "REQ-380: home/settings.base.json has sandbox.enabled set to true (AB#520; remediation AB#534)" {
+@test "REQ-380: home/settings.base.json has sandbox.enabled set to true (AB-520; remediation AB-534)" {
   skip "WAIVED: no sandbox in installed source — remediation AB#534"
   jq -e '.sandbox.enabled == true' "$BASE"
 }
 
-@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json is valid JSON" {
+@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json is valid JSON" {
   jq empty "$MANAGED"
 }
 
-@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.enabled set to true" {
+@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.enabled set to true" {
   jq -e '.sandbox.enabled == true' "$MANAGED"
 }
 
-@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.network.allowedDomains" {
+@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.network.allowedDomains" {
   jq -e '.sandbox.network.allowedDomains | type == "array"' "$MANAGED"
 }
 
-@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains dev.azure.com" {
+@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains dev.azure.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$MANAGED")
   grep -qE '^dev\.azure\.com$' <<<"$domains"
 }
 
-@test "governance (AB#534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains github.com" {
+@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains github.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$MANAGED")
   grep -qE '^github\.com$' <<<"$domains"
 }
