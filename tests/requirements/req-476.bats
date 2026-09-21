@@ -214,9 +214,14 @@ teardown() {
   run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
     '(($b[0].permissions.deny // []) - (.permissions.deny // [])) | length == 0' "$settings"
   [ "$status" -eq 0 ]
-  # the hooks block is the base's, unmodified
-  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
-    '.hooks.PreToolUse == $b[0].hooks.PreToolUse' "$settings"
+  # the hooks block is the base's, unmodified — modulo render-time
+  # absolutization (AB#535): install.sh substitutes the real $HOME into hook
+  # commands when generating, so compare against the base with the same
+  # substitution applied, not byte-for-byte.
+  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" --arg home "$FAKE_HOME" \
+    '.hooks.PreToolUse == ($b[0].hooks.PreToolUse
+       | map(.hooks |= map(.command |= (if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end))))' \
+    "$settings"
   [ "$status" -eq 0 ]
 }
 
@@ -258,7 +263,11 @@ teardown() {
     [ "$status" -eq 0 ]
   done
 
-  run jq -e --slurpfile b "$base" '.hooks.PreToolUse == $b[0].hooks.PreToolUse' "$settings"
+  # base comparison modulo render-time absolutization (AB#535) — see above
+  run jq -e --slurpfile b "$base" --arg home "$FAKE_HOME" \
+    '.hooks.PreToolUse == ($b[0].hooks.PreToolUse
+       | map(.hooks |= map(.command |= (if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end))))' \
+    "$settings"
   [ "$status" -eq 0 ]
 }
 
