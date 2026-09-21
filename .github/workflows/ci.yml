@@ -45,6 +45,15 @@ jobs:
       # dozen pre-existing tests run install.sh's main() straight against the
       # real checkout — fine serially, races against each other).
       #
+      # Shared-state audit summary (full per-file table: commit 9ce7a12's
+      # message, not a separate doc): real-tree WRITERS are serialized —
+      # req-286.bats/req-323.bats get their own step below, install.bats's
+      # intra-file races are contained by --no-parallelize-within-files plus
+      # its own BATS_NO_PARALLELIZE_WITHIN_FILE export. Every other file
+      # writes only under its own BATS_TEST_TMPDIR/mktemp fixture, or only
+      # reads the real tree, so both across- and within-file parallelism are
+      # safe for it once the two writers above are pulled out.
+      #
       # AB#540 M3 (re-audit for ACROSS-file mode): req-286.bats and
       # req-323.bats each write throwaway adapter stubs directly into the
       # REAL scripts/boards/ (e.g. req-286.bats:40/72/105, req-323.bats:
