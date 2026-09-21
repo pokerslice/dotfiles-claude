@@ -7,7 +7,7 @@
 #
 # Usage: source this file, then call the port functions.
 #   source scripts/boards/port.sh
-#   create_item Story "My story title" State=New
+#   create_item Story "My story title" --field State=New
 #
 # See docs/board-port.md for the full interface contract.
 
@@ -51,7 +51,7 @@ source "$_adapter_path"
 # -----------------------------------------------------------------------------
 
 # create_item — create a new work item
-# Usage: create_item <type> <title> [field=value ...]
+# Usage: create_item <type> <title> [--field k=v ...] [--parent <id>] [--description-html <s>]
 # Returns: work item ID on stdout
 # Exit: 0 success, 1 skip, 2 error
 create_item() {

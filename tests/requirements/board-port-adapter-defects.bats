@@ -15,7 +15,19 @@
 #
 # (i) PAT-mode runs now print a REQ-524 fallback NOTICE on stderr (AB#527);
 #     `run --separate-stderr` (bats >= 1.5) keeps that out of $output for the
-#     tests that assert an exact stdout value.
+#     tests that assert an exact stdout value. Defensive use — on a test that
+#     doesn't strictly need it — is also fine; it costs nothing and guards
+#     against a future assertion tightening into one that would.
+#
+# (j) AB#518 — the AB#517 curl-exit-capture pattern (declare-then-assign with
+#     `|| curl_rc=$?`, so a curl-level failure under `set -e` is a diagnosed
+#     error, never a silent bare exit) extended to the sites AB#517 missed:
+#     http_get, http_patch, _adapter_query_ready, _adapter_query_stale_claims,
+#     _adapter_delete_item, _adapter_query. Also: a shared http_post wrapper
+#     (DRYs the add_comment POST boilerplate and is reused by the three POST
+#     query/comment sites above), a dead `local IFS` removed from
+#     _azdo_join_ops, and a guard against double-encoding the WIT type in
+#     create_item's @uri-encoded URL.
 bats_require_minimum_version 1.5.0
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
@@ -560,4 +572,260 @@ SH
   [ "$status" -eq 0 ]
   ! grep -qi 'unbound variable' <<<"$output"
   grep -qi 'DRY-RUN' <<<"$output"
+}
+
+# -----------------------------------------------------------------------------
+# (j) AB#518 — curl-exit-capture at the sites AB#517 missed, a shared
+#     http_post wrapper, a dead IFS local removed, and a WIT @uri
+#     double-encoding guard. See docblock note (j) above.
+# -----------------------------------------------------------------------------
+
+@test "REQ-509: (j) http_get surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 6
+SH
+  chmod +x "$stubdir/curl"
+
+  local outfile; outfile="$(mktemp)"
+  AZURE_DEVOPS_EXT_PAT=dummy
+  _AZDO_AUTH_HEADER=PAT
+  PATH="$stubdir:$PATH" run http_get "https://example.invalid/x" "$outfile" "test get"
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"; rm -f "$outfile"
+}
+
+@test "REQ-509: (j) http_patch surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 6
+SH
+  chmod +x "$stubdir/curl"
+
+  AZURE_DEVOPS_EXT_PAT=dummy
+  _AZDO_AUTH_HEADER=PAT
+  PATH="$stubdir:$PATH" run http_patch "https://example.invalid/x" '{"a":1}' "test patch"
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (j) query_ready surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 6
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_query_ready
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (j) query_stale_claims surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 6
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_query_stale_claims 60
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (j) delete_item surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 6
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_delete_item 900
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (j) query (WIQL passthrough) surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 6
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_query "SELECT [System.Id] FROM WorkItems"
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"
+}
+
+@test "REQ-509: (j) http_post exists as a shared POST wrapper and diagnoses a curl-level failure" {
+  declare -F http_post >/dev/null
+
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"$stubdir/curl" <<'SH'
+#!/bin/bash
+printf '%s' "000"
+exit 6
+SH
+  chmod +x "$stubdir/curl"
+
+  local outfile; outfile="$(mktemp)"
+  AZURE_DEVOPS_EXT_PAT=dummy
+  _AZDO_AUTH_HEADER=PAT
+  PATH="$stubdir:$PATH" run http_post "https://example.invalid/x" "application/json" '{"a":1}' "$outfile" "test post"
+
+  [ "$status" -eq 2 ]
+  [ -n "$output" ]
+  grep -qiE 'curl.*fail|error.*curl' <<<"$output"
+
+  rm -rf "$stubdir"; rm -f "$outfile"
+}
+
+@test "REQ-509: (j) add_comment is implemented via the shared http_post wrapper, not a duplicated curl call" {
+  run declare -f _adapter_add_comment
+  [ "$status" -eq 0 ]
+  grep -q 'http_post' <<<"$output"
+  ! grep -q 'curl -s' <<<"$output"
+}
+
+@test "REQ-509: (j) add_comment still posts to the comments API correctly after the http_post refactor" {
+  local stubdir; stubdir="$(mktemp -d)"
+  local payload_file; payload_file="$(mktemp)"
+  local url_file; url_file="$(mktemp)"
+
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+prev=""; body=""
+for a in "\$@"; do
+  [ "\$prev" = "-d" ] && body="\$a"
+  prev="\$a"
+done
+printf '%s' "\$body" > "$payload_file"
+printf '%s' "\${@: -1}" > "$url_file"
+out=""; prev=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
+[ -n "\$out" ] && echo '{"id": 1}' > "\$out"
+printf '%s' "200"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run _adapter_add_comment 517 'hello again'
+
+  [ "$status" -eq 0 ]
+  run grep -qE '/comments' "$url_file"
+  [ "$status" -eq 0 ]
+  run jq -r '.text' "$payload_file"
+  [ "$output" = 'hello again' ]
+
+  rm -rf "$stubdir"; rm -f "$payload_file" "$url_file"
+}
+
+@test "REQ-509: (j) _azdo_join_ops joins ops into a JSON array regardless of the caller's IFS" {
+  IFS=", "
+  run _azdo_join_ops '{"op":"add"}' '{"op":"remove"}'
+  [ "$status" -eq 0 ]
+  run jq -e . <<<"$output"
+  [ "$status" -eq 0 ]
+  run jq -r 'length' <<<"$output"
+  [ "$output" = "2" ]
+}
+
+@test "REQ-509: (j) create_item does not double-encode a work-item type that already contains a percent sign" {
+  local stubdir; stubdir="$(mktemp -d)"
+  local url_file; url_file="$(mktemp)"
+
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+printf '%s' "\${@: -1}" > "$url_file"
+out=""; prev=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
+[ -n "\$out" ] && echo '{"id": 654}' > "\$out"
+printf '%s' "201"
+SH
+  chmod +x "$stubdir/curl"
+  cat >"$stubdir/az" <<'SH'
+#!/bin/bash
+exit 1
+SH
+  chmod +x "$stubdir/az"
+
+  PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    run --separate-stderr _adapter_create_item "50% Done" "Test title"
+
+  [ "$status" -eq 0 ]
+
+  # Encoded once: the literal "%" becomes "%25". Double-encoded, it would be
+  # "%2525" instead — assert the single-encoding form is present and the
+  # double-encoding form is absent.
+  run grep -qF '50%25' "$url_file"
+  [ "$status" -eq 0 ]
+  run grep -qF '%2525' "$url_file"
+  [ "$status" -ne 0 ]
+
+  rm -rf "$stubdir"; rm -f "$url_file"
 }

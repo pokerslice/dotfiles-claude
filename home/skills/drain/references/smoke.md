@@ -71,11 +71,21 @@ released, or that the second item gets a fresh worktree and a fresh marker.
 
 ```sh
 B=~/.claude/boards/port.sh
-bash "$B" create_item Story "Add a greeting to src/core/seed.txt" State=New
-bash "$B" create_item Story "Record the greeting's origin in src/core/seed.txt" State=New
+bash "$B" create_item "Agent Enabled User Story" "Add a greeting to src/core/seed.txt" \
+  --field State=New --field Tags=agent-ready
+bash "$B" create_item "Agent Enabled User Story" "Record the greeting's origin in src/core/seed.txt" \
+  --field State=New --field Tags=agent-ready
 bash "$B" query_ready          # expect both ids
 jq . .claude/mock-board.json   # expect both items, state New
 ```
+
+The work-item type is `"Agent Enabled User Story"`, not `Story` — that's the
+process profile's real name for the type (`scripts/boards/default-process.json`
+§ `workItemTypes.story`), and the mock adapter rejects an unrecognized type
+outright. `query_ready` also requires the readiness marker: it filters on
+`state == New` **and** `tags` containing the profile's `readyTag`
+(`agent-ready`) — `--field State=New` alone leaves an item that is New but not
+ready, and `query_ready` reports it as not-ready rather than a failure.
 
 Give each item a `Verify` command that actually runs in the scratch repo and
 matches the allowlist prefix above — `grep -q hello src/core/seed.txt`. A smoke run
