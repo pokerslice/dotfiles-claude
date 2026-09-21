@@ -1590,59 +1590,178 @@ fi
 # (checked, not trusted — see below) or as a named debt on a shrinking
 # allowlist.
 #
-# tests/gate-falsification.manifest is the single source of truth; see its
-# header for the full format and the have/lack split. What follows is the
-# mechanical reader.
+# Review round: the first cut of this gate verified only that an "anchor"
+# string appeared SOMEWHERE in a named file — which a `covered` entry could
+# satisfy by pointing at scripts/validate-config.sh and quoting the gate's
+# OWN `== ... ==` header back as the anchor. Zero falsification, green.
+# Everything below this comment exists to close exactly that hole:
+#   1. a self-header dodge is rejected outright — an anchor that IS (or
+#      contains, or is contained by) the gate's own title text is refused,
+#      whatever it points at;
+#   2. an anchor shorter than MIN_ANCHOR_LEN is refused — a generic prefix
+#      like "ok:" would otherwise match every control-assertion line in the
+#      file and prove nothing about THIS gate specifically;
+#   3. evidence in scripts/validate-config.sh must land the anchor on a line
+#      that is ITSELF an executed ok:/FAIL: control assertion (the
+#      classify_hook_cmd/bash-3.2 convention), not a comment or a header;
+#   4. evidence in a bats file must be an actual `@test "..."` line, AND that
+#      test must carry its own `# @falsifies <gate-id>` tag in the 3 lines
+#      above it — the tag states the test's FALSIFICATION purpose in a form
+#      this check can verify, rather than inferring it from prose.
+# This is a STATIC, structural check, not a dynamic one: it does not re-run
+# every bats test or re-execute every validate-config.sh control in
+# isolation here (that would mean sandboxing dozens of controls inside this
+# gate) — it verifies the SHAPE that proves a real, already-executing
+# assertion is there, and requires the tag that names its purpose.
+#
+# tests/gate-falsification.manifest is the single source of truth for what is
+# covered vs allowlisted; tests/gate-falsification.baseline is the reviewed
+# ratchet AND the work-item ledger for allowlist entries (see its header). A
+# new gate arriving pre-allowlisted with a same-commit AB# is blocked unless
+# that exact `<gate-id>|<AB#>` pair is ALSO present in the baseline — making
+# the exemption a second, explicit, reviewable line, not a manifest default.
 # -----------------------------------------------------------------------------
 
 echo "== Enforcement gates carry a falsification artifact (REQ-543) =="
 FALSIFICATION_MANIFEST="tests/gate-falsification.manifest"
+FALSIFICATION_BASELINE="tests/gate-falsification.baseline"
+MIN_ANCHOR_LEN=20
 
-# gate_falsification_check <gates-file> <manifest-file>
+# gate_title <gate-id> — strip the hook:/section: prefix, for the self-header
+# anchor ban below.
+gate_title() {
+  case "$1" in
+    hook:*) printf '%s' "${1#hook:}" ;;
+    section:*) printf '%s' "${1#section:}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# gate_falsification_check <gates-file> <manifest-file> <baseline-file>
 #   <gates-file>    newline-separated gate ids to require coverage for
-#   <manifest-file> the pipe-separated manifest (see the header comment in
-#                   tests/gate-falsification.manifest for the format)
+#   <manifest-file> the pipe-separated manifest (see its header for format)
+#   <baseline-file> the reviewed baseline/ledger of allowlisted <gate-id>|<AB#>
+#                   pairs (see its header)
 #
-# THE SINGLE SOURCE OF TRUTH for "is this set of gates fully covered by this
-# manifest", used by BOTH the real check below AND its own recursive negative
-# control. A control that re-implements this logic inline instead of calling
-# the real function can stay green after the real function regresses — that
-# is the exact AB#535 shape, and sharing one function forecloses it here too.
+# THE SINGLE SOURCE OF TRUTH for "is this set of gates fully, honestly
+# covered by this manifest", used by BOTH the real check below AND its own
+# recursive negative controls. A control that re-implements this logic
+# inline instead of calling the real function can stay green after the real
+# function regresses — that is the exact AB#535 shape, and sharing one
+# function forecloses it here too.
 #
-# Prints ok:/FAIL: lines to stdout; returns 0 if every gate is covered
-# (present exactly once, as 'covered' with a verifiable evidence anchor, or
-# 'allowlisted' with a work-item id) and the manifest names no gate that
-# doesn't exist. Returns 1 otherwise.
+# Prints ok:/FAIL: lines to stdout; returns 0 only if every discovered gate
+# has exactly one well-formed manifest entry, every 'covered' entry's anchor
+# is a real, specific, executed control assertion (not a header quote, not a
+# generic prefix), every 'allowlisted' entry is a reviewed baseline pair, and
+# the baseline carries no stale pairs. Returns 1 otherwise.
 gate_falsification_check() {
-  local gates_file="$1" manifest_file="$2"
+  local gates_file="$1" manifest_file="$2" baseline_file="$3"
   local rc=0
-  local gid mstatus evidence anchor
+  local gid mstatus evidence anchor extra title norm_title norm_anchor
 
   if [ ! -f "$manifest_file" ]; then
     echo "FAIL: falsification manifest '$manifest_file' not found"
     return 1
   fi
+  if [ ! -f "$baseline_file" ]; then
+    echo "FAIL: falsification baseline/ledger '$baseline_file' not found"
+    return 1
+  fi
 
-  # Every manifest line must be well-formed and, if it claims coverage, the
-  # evidence it points at must actually exist — a manifest is only as honest
-  # as the check that reads it back.
-  while IFS='|' read -r gid mstatus evidence anchor; do
+  while IFS='|' read -r gid mstatus evidence anchor extra; do
     case "$gid" in ''|'#'*) continue ;; esac
+
+    # S-F4: a covered/allowlisted line with an empty field (or a stray 5th
+    # field from an extra '|') is malformed — grep -qF "" against anything
+    # matches everything, so an empty anchor must never be treated as "found".
+    if [ -z "$mstatus" ] || [ -z "$evidence" ] || [ -z "$anchor" ]; then
+      echo "FAIL: $gid — manifest line has an empty status, evidence or anchor field"
+      rc=1
+      continue
+    fi
+    if [ -n "$extra" ]; then
+      echo "FAIL: $gid — manifest line has more than 4 fields (stray '|' in evidence or anchor?)"
+      rc=1
+      continue
+    fi
+
+    title="$(gate_title "$gid")"
     case "$mstatus" in
       covered)
-        if [ ! -f "$evidence" ]; then
+        # Self-header dodge: normalize both sides (lowercase; strip leading/
+        # trailing '=' decoration and whitespace; collapse internal runs of
+        # whitespace) and compare for EQUALITY, not loose substring
+        # containment — containment alone false-positives on a hook whose
+        # bare id (e.g. "session-context") legitimately appears as one word
+        # inside a real, long, descriptive anchor sentence. What the dodge
+        # actually looks like is the anchor BEING the gate's own
+        # `== title ==` header line, or the bare title, verbatim (up to case
+        # and `==` decoration) — not merely mentioning it.
+        norm_title="$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]' \
+          | sed -E 's/^[=[:space:]]+//; s/[=[:space:]]+$//; s/[[:space:]]+/ /g')"
+        norm_anchor="$(printf '%s' "$anchor" | tr '[:upper:]' '[:lower:]' \
+          | sed -E 's/^[=[:space:]]+//; s/[=[:space:]]+$//; s/[[:space:]]+/ /g')"
+        if [ "$norm_anchor" = "$norm_title" ]; then
+          echo "FAIL: $gid — anchor '$anchor' IS the gate's own header/title text (up to case and '=='"
+          echo "      decoration) — that is the self-header dodge (point evidence at this file, quote its"
+          echo "      own == ... == line back as the anchor), not a control. Point at a real assertion."
+          rc=1
+        elif [ "${#anchor}" -lt "$MIN_ANCHOR_LEN" ]; then
+          echo "FAIL: $gid — anchor '$anchor' is shorter than $MIN_ANCHOR_LEN chars — too generic to"
+          echo "      prove this control, specifically, ran (a short prefix like 'ok:' matches every"
+          echo "      control-assertion line in the file)"
+          rc=1
+        elif [ ! -f "$evidence" ]; then
           echo "FAIL: $gid — manifest evidence file '$evidence' does not exist"
           rc=1
-        elif ! grep -qF "$anchor" "$evidence" 2>/dev/null; then
-          echo "FAIL: $gid — manifest anchor text not found in $evidence: $anchor"
-          rc=1
+        elif [ "$evidence" = "scripts/validate-config.sh" ]; then
+          # In-file self-test (classify_hook_cmd / bash-3.2 / this
+          # meta-check's own recursive controls): the anchor must sit on a
+          # line that IS an executed ok:/FAIL: control assertion, not prose
+          # or a section header that merely mentions it.
+          if grep -nE '^[[:space:]]*echo "(ok|FAIL):.*[Cc]ontrol' "$evidence" | grep -qF -- "$anchor"; then
+            echo "ok:   $gid — covered ($evidence: $anchor)"
+          else
+            echo "FAIL: $gid — anchor is not on an executed ok:/FAIL: control-assertion line in"
+            echo "      $evidence: $anchor"
+            rc=1
+          fi
         else
-          echo "ok:   $gid — covered ($evidence: $anchor)"
+          # A bats-based control: the anchor must be the test's own name (a
+          # line containing '@test "'), and that test must carry an
+          # '@falsifies <gate-id>' tag within the 3 lines above it.
+          local test_line
+          test_line="$(grep -nF -- '@test "' "$evidence" | grep -F -- "$anchor" | head -1 | cut -d: -f1)"
+          if [ -z "$test_line" ]; then
+            echo "FAIL: $gid — no @test line in $evidence matches anchor: $anchor"
+            rc=1
+          elif [ "$test_line" -le 3 ]; then
+            echo "FAIL: $gid — @test at $evidence:$test_line has no room above it for an @falsifies tag"
+            rc=1
+          elif sed -n "$((test_line - 3)),$((test_line - 1))p" "$evidence" | grep -qF -- "@falsifies $gid"; then
+            echo "ok:   $gid — covered ($evidence:$test_line, @falsifies tag present: $anchor)"
+          else
+            echo "FAIL: $gid — @test at $evidence:$test_line has no '@falsifies $gid' tag in the 3 lines"
+            echo "      above it — a test name matching the anchor is not enough; the tag states its"
+            echo "      falsification purpose in a form this check can verify"
+            rc=1
+          fi
         fi
         ;;
       allowlisted)
         case "$evidence" in
-          AB\#[0-9]*) echo "ok:   $gid — allowlisted, back-fill $evidence" ;;
+          AB\#[0-9]*)
+            if grep -qF -- "${gid}|${evidence}" "$baseline_file" 2>/dev/null; then
+              echo "ok:   $gid — allowlisted, back-fill $evidence (reviewed baseline entry)"
+            else
+              echo "FAIL: $gid — allowlisted to $evidence, but '$gid|$evidence' is not a reviewed baseline entry"
+              echo "      in $baseline_file. A new allowlist exemption is a conscious, reviewed act: add"
+              echo "      that exact line to the baseline in the same change, not just the manifest — a"
+              echo "      same-commit allowlist with a fabricated work-item id must not pass by default."
+              rc=1
+            fi
+            ;;
           *) echo "FAIL: $gid — allowlisted without a work-item id (got '$evidence')"; rc=1 ;;
         esac
         ;;
@@ -1687,20 +1806,44 @@ gate_falsification_check() {
     rc=1
   done < <(comm -13 <(printf '%s\n' "$discovered_ids") <(printf '%s\n' "$manifest_ids"))
 
+  # B2 ratchet, the other direction: a baseline pair whose gate is no longer
+  # allowlisted (covered now, or the gate is gone) is stale. The baseline
+  # must shrink in step with the manifest, or it becomes a second place a
+  # dead exemption can hide.
+  local allowlisted_pairs baseline_pairs
+  allowlisted_pairs="$(grep -v '^[[:space:]]*#' "$manifest_file" | grep -v '^[[:space:]]*$' \
+    | awk -F'|' '$2 == "allowlisted" { print $1 "|" $3 }' | LC_ALL=C sort -u)"
+  baseline_pairs="$(grep -v '^[[:space:]]*#' "$baseline_file" | grep -v '^[[:space:]]*$' | LC_ALL=C sort -u)"
+  while IFS= read -r pair; do
+    [ -n "$pair" ] || continue
+    echo "FAIL: $baseline_file entry '$pair' is stale — that gate is no longer allowlisted there"
+    echo "      (covered now, or removed); delete the baseline line"
+    rc=1
+  done < <(comm -13 <(printf '%s\n' "$allowlisted_pairs") <(printf '%s\n' "$baseline_pairs"))
+
   return "$rc"
 }
 
-# Discover today's real gates: every home/hooks/*.sh except lib.sh, and every
-# named `== ... ==` section in THIS script (grepped from its own source, so a
-# new section that ships without a manifest line fails this gate the same run
-# it was added — there is no separate step to "remember" to register it).
+# Discover today's real gates: every home/hooks/*.sh except lib.sh, the real
+# git pre-commit hook (scripts/git-hooks/pre-commit — a different mechanism
+# than the home/hooks/ Claude Code hooks, but the same class of trust-boundary
+# enforcement: AB#523's gitleaks backstop), and every named `== ... ==`
+# section in THIS script — grepped from its own source with a
+# WHITESPACE-TOLERANT anchor (a prior `^echo "== .* =="$` pattern silently
+# missed 4 indented sections inside the board-port contract's else-branch:
+# validate-config.sh's own "adapter declarations" and "operation set" checks
+# were invisible to this gate) — so a new section that ships without a
+# manifest line fails this gate the same run it was added.
 real_gates="$(mktemp)"
 find home/hooks -name '*.sh' ! -name 'lib.sh' -exec basename {} .sh \; \
   | sed 's/^/hook:/' >>"$real_gates"
-grep -E '^echo "== .* =="$' "${BASH_SOURCE[0]}" \
-  | sed -E 's/^echo "== (.*) =="$/section:\1/' >>"$real_gates"
+if [ -f scripts/git-hooks/pre-commit ]; then
+  echo "hook:git-pre-commit" >>"$real_gates"
+fi
+grep -E '^[[:space:]]*echo "== .* =="$' "${BASH_SOURCE[0]}" \
+  | sed -E 's/^[[:space:]]*echo "== (.*) =="$/section:\1/' >>"$real_gates"
 
-if gfc_out="$(gate_falsification_check "$real_gates" "$FALSIFICATION_MANIFEST")"; then
+if gfc_out="$(gate_falsification_check "$real_gates" "$FALSIFICATION_MANIFEST" "$FALSIFICATION_BASELINE")"; then
   covered_n="$(printf '%s\n' "$gfc_out" | grep -c '^ok:.*— covered')"
   allow_n="$(printf '%s\n' "$gfc_out" | grep -c '^ok:.*— allowlisted')"
   printf '%s\n' "$gfc_out"
@@ -1711,26 +1854,80 @@ else
 fi
 rm -f "$real_gates"
 
-# Recursive negative control (REQ-543 requires the meta-check to falsify
-# itself too): build a SYNTHETIC gate list carrying one gate id the synthetic
-# manifest never mentions, and a synthetic manifest that is otherwise
-# well-formed. gate_falsification_check must reject it, naming the orphan
-# gate — if it doesn't, the coverage requirement above is unverified, exactly
-# the shape REQ-543 exists to close off.
-fixture_gates="$(mktemp)"
-fixture_manifest="$(mktemp)"
-printf 'section:fixture gate with no control\n' >"$fixture_gates"
-printf '# fixture manifest deliberately omits the gate above\n' >"$fixture_manifest"
-if fixture_out="$(gate_falsification_check "$fixture_gates" "$fixture_manifest")"; then
-  echo "FAIL: recursive negative control did not fire — gate_falsification_check accepted a gate with no manifest entry"
-  fail=1
-elif grep -qF "gate 'section:fixture gate with no control' has no entry" <<<"$fixture_out"; then
-  echo "ok:   recursive negative control — a gate with no manifest entry is flagged, not silently passed"
+# Recursive negative controls (REQ-543 requires the meta-check to falsify
+# itself too; S-F5: one fixture per failure ARM, not just one — a regression
+# that made any single arm always pass would sail through with only one
+# control here). Each fixture is a SYNTHETIC gates/manifest/baseline triple
+# gate_falsification_check must reject, for the SPECIFIC stated reason.
+meta_fixture_all_ok=1
+meta_fixture_check() {
+  local desc="$1" gates_content="$2" manifest_content="$3" baseline_content="$4" want="$5"
+  local gf mf bf out
+  gf="$(mktemp)"; mf="$(mktemp)"; bf="$(mktemp)"
+  printf '%s' "$gates_content" >"$gf"
+  printf '%s' "$manifest_content" >"$mf"
+  printf '%s' "$baseline_content" >"$bf"
+  if out="$(gate_falsification_check "$gf" "$mf" "$bf")"; then
+    echo "FAIL: recursive negative control ($desc) did not fire — a bad fixture was accepted"
+    fail=1
+    meta_fixture_all_ok=0
+  elif grep -qF -- "$want" <<<"$out"; then
+    echo "ok:   recursive negative control ($desc) — fired for the right reason"
+  else
+    echo "FAIL: recursive negative control ($desc) fired, but not for the expected reason:"
+    printf '%s\n' "$out" | sed 's/^/      /'
+    fail=1
+    meta_fixture_all_ok=0
+  fi
+  rm -f "$gf" "$mf" "$bf"
+}
+
+meta_fixture_check "orphan gate" \
+  "section:fixture gate with no control
+" \
+  "# fixture manifest deliberately omits the gate above
+" \
+  "# empty baseline
+" \
+  "has no entry in"
+
+meta_fixture_check "self-header dodge" \
+  "section:a very long fixture gate title for the self header test
+" \
+  "section:a very long fixture gate title for the self header test|covered|scripts/validate-config.sh|a very long fixture gate title for the self header test
+" \
+  "# empty baseline
+" \
+  "self-header dodge"
+
+meta_fixture_check "dead manifest entry" \
+  "" \
+  "section:a gate that does not exist|allowlisted|AB#1|debt fixture, not a real allowlist
+" \
+  "section:a gate that does not exist|AB#1
+" \
+  "which no longer exists"
+
+meta_fixture_check "allowlisted without a reviewed baseline entry" \
+  "section:brand new gate
+" \
+  "section:brand new gate|allowlisted|AB#99999|fabricated exemption, no baseline line
+" \
+  "# empty baseline — deliberately missing the AB#99999 pair above
+" \
+  "not a reviewed baseline entry"
+
+# This gate section is itself listed as `covered` in
+# tests/gate-falsification.manifest, so its own coverage must satisfy the
+# same rule it enforces: the anchor must land on a literal, executed
+# ok:/FAIL: control-assertion line — not on the four meta_fixture_check
+# CALLS above (those are parameterized; "the orphan-gate fixture ran" is not
+# literal source text anywhere) but on this single, unconditional line that
+# summarizes whether every arm above actually fired for its stated reason.
+if [ "$meta_fixture_all_ok" -eq 1 ]; then
+  echo "ok:   negative control — the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist) all fired for their stated reason"
 else
-  echo "FAIL: recursive negative control fired for the wrong reason:"
-  printf '%s\n' "$fixture_out" | sed 's/^/      /'
-  fail=1
+  echo "FAIL: negative control — at least one of the falsification meta-check's own recursive fixtures did not fire for its stated reason (see above)"
 fi
-rm -f "$fixture_gates" "$fixture_manifest"
 
 exit "$fail"

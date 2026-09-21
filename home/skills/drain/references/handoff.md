@@ -157,11 +157,18 @@ notes:          <anything the drain must know>
 
 `status: done` with `verify_result: fail` is not a valid report. So is a report
 whose `changed_files` exceed the handoff's `target_files` — see scope discipline.
-For a new or modified enforcement mechanism (hook, CI gate, conformance
-assertion), `verify_result: pass` on the green run alone is not sufficient
-evidence — `notes` must also point at the falsifying run (see
-`docs/agent-conventions.md` § Standards, "a test or gate is not evidence until
-it has been shown to fail").
+For a new or modified enforcement mechanism (a hook, a validate-config.sh
+gate section, or a bats conformance assertion), `verify_result: pass` on the
+green run alone is not sufficient evidence — `notes` must also point at the
+falsifying run (see `docs/agent-conventions.md` § Standards, "a test or gate
+is not evidence until it has been shown to fail"). This repo's
+mechanically-checked scope for that rule today is `home/hooks/*.sh`,
+`scripts/git-hooks/pre-commit`, and named `== ... ==` sections in
+`scripts/validate-config.sh` — see `tests/gate-falsification.manifest`'s
+header for the exact boundary. `.github/workflows/*.yml` step-level gates are
+real enforcement too but are NOT yet in that mechanically-checked set; treat
+the rule as applying to them by convention, not by an automated backstop,
+until that gap is closed.
 
 ## Standards every specialist honors
 

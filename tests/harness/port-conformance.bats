@@ -533,6 +533,7 @@ EOF
   rmdir "$lock"
 }
 
+# @falsifies section:Board port: contract document
 @test "REQ-509: a caller cannot silently stop consulting the deviation register" {
   # board_deviation_registered is documentation, not a runtime gate (no
   # production caller consults it — see docs/board-port.md "Known
@@ -689,6 +690,7 @@ EOF
   conformance_announce_rule "$status" "$output"
 }
 
+# @falsifies section:Board port: adapter declarations
 @test "REQ-509: a NEW adapter may not declare the transitional legacy-exit2 vocabulary" {
   # The companion meta-test. `legacy-exit2` collapses FAILED onto the exit code
   # reserved for UNSUPPORTED; the two adapters that predate contract 1.0.0 keep
