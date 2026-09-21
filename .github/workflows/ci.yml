@@ -28,22 +28,54 @@ jobs:
           git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
           echo "/tmp/bats/bin" >> "$GITHUB_PATH"
 
-      # AB#540: bats --jobs needs GNU parallel (or rush) on PATH or it silently
-      # falls back to serial execution — install it explicitly rather than
-      # hoping the runner image already carries it.
+      # AB#540: bats --jobs needs GNU parallel (or rush) on PATH. Without it,
+      # bats 1.11.0 does NOT quietly fall back to serial — it dies loud:
+      # "Executed 0 instead of expected N tests", exit 1 (verified locally).
+      # That's fail-closed, which is the right failure mode, but it means
+      # dropping this step silently breaks CI rather than merely slowing it
+      # down — install it explicitly rather than hoping the runner image
+      # already carries it.
       - name: Install GNU parallel (for bats --jobs)
         run: sudo apt-get update && sudo apt-get install -y parallel
 
       # AB#540: --jobs parallelizes ACROSS files by default (the real win here,
       # per-file fixture templates); --no-parallelize-within-files keeps it
       # from also fanning out tests INSIDE a single file, which the shared-
-      # state audit (see PROGRESS.md / the work-item report) found unsafe for
-      # at least one file (tests/harness/install.bats: roughly a dozen
-      # pre-existing tests run install.sh's main() straight against the real
-      # checkout, which is fine serially but races if run concurrently with
-      # each other).
+      # state audit found unsafe for tests/harness/install.bats (roughly a
+      # dozen pre-existing tests run install.sh's main() straight against the
+      # real checkout — fine serially, races against each other).
+      #
+      # AB#540 M3 (re-audit for ACROSS-file mode): req-286.bats and
+      # req-323.bats each write throwaway adapter stubs directly into the
+      # REAL scripts/boards/ (e.g. req-286.bats:40/72/105, req-323.bats:
+      # 103/139) and remove them at the end of the same test — safe run
+      # alone or serially against each other, but not concurrently with any
+      # file that reads that same real directory while a stub can transiently
+      # exist there: req-477.bats snapshots real-tree `git status` before/
+      # after install.sh and asserts no diff; req-524.bats:216 globs
+      # `scripts/boards/*.sh`; req-425.bats and req-481.bats both drive
+      # `validate-config.sh` (which walks the real `scripts/boards/`) either
+      # directly or via a real-tree clone. Any of those overlapping in time
+      # with an in-flight stub write/removal is the intermittent
+      # fail-closed-red flake pattern that teaches people to "just re-run
+      # it". Neither adapter-resolution script (record-verification.sh's
+      # REPO_ROOT, port.sh's BOARD_PORT_DIR) accepts a search-path override
+      # without editing scripts/boards/ logic, which is out of scope here —
+      # so req-286.bats/req-323.bats run in their own SERIAL step, excluded
+      # from the parallel bulk run below. GitHub Actions steps execute one at
+      # a time, so this fully removes the overlap; every other file audited
+      # in this round writes only under its own BATS_TEST_TMPDIR/mktemp
+      # fixture and is safe under both across- and within-file parallelism
+      # once req-286/req-323 are pulled out.
+      - name: BATS requirement tests (real-tree board-adapter writers, serial)
+        run: bats tests/requirements/req-286.bats tests/requirements/req-323.bats
+
       - name: BATS requirement tests
-        run: bats --jobs "$(nproc)" --no-parallelize-within-files tests/requirements/
+        run: |
+          files=$(find tests/requirements -name '*.bats' \
+            ! -name 'req-286.bats' ! -name 'req-323.bats' | sort)
+          # shellcheck disable=SC2086
+          bats --jobs "$(nproc)" --no-parallelize-within-files $files
 
       - name: BATS harness tests
         run: bats --jobs "$(nproc)" --no-parallelize-within-files tests/harness/
