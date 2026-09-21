@@ -157,6 +157,11 @@ notes:          <anything the drain must know>
 
 `status: done` with `verify_result: fail` is not a valid report. So is a report
 whose `changed_files` exceed the handoff's `target_files` — see scope discipline.
+For a new or modified enforcement mechanism (hook, CI gate, conformance
+assertion), `verify_result: pass` on the green run alone is not sufficient
+evidence — `notes` must also point at the falsifying run (see
+`docs/agent-conventions.md` § Standards, "a test or gate is not evidence until
+it has been shown to fail").
 
 ## Standards every specialist honors
 

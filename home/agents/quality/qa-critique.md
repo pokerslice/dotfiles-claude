@@ -107,7 +107,7 @@ screenplay_maturity: L<n.n> — <one-line justification with evidence>
 next_level_move: <the single highest-value change to advance a level>
 findings:
   - severity: high | medium | low
-    area:     proven-vs-covered | pyramid | gate-integrity | trust-boundary | flake | traceability | escaped-defect
+    area:     proven-vs-covered | pyramid | gate-integrity | trust-boundary | flake | traceability | escaped-defect | no-true-positive | green-by-coincidence
     finding:  <one line>
     evidence: <file:line / gate name / metric>
     fix:      <the smallest concrete remedy; who should do it — test-writer / refinement / feature-builder>
