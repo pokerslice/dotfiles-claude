@@ -3,16 +3,46 @@
 # @verifies REQ-378
 # REQ-378 — "Zero Trust deny-by-default (Story 404, Epic 376)"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: settings.example.json (deny-list posture, no skip-dangerous bypass)
+#
+# Under test: home/settings.base.json — since AB#498's source/runtime split
+# this is the file install.sh actually renders into every machine's
+# ~/.claude/settings.json (merged with the machine overlay). It is the
+# INSTALLED source of truth for REQ-378's deny-by-default acceptance, and is
+# used for every structural assertion below.
+#
+# settings.example.json is a separate, no-longer-installed reference
+# template (install.sh has not consumed it since the AB#498 split; see
+# docs/usage/install.md's now-stale "creates settings.json from
+# settings.example.json" claim). It is used below ONLY for the
+# skipDangerousModePermissionPrompt assertion, as the spec-compliant
+# reference.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-SETTINGS="${REPO_ROOT}/settings.example.json"
+SETTINGS="${REPO_ROOT}/home/settings.base.json"
+TEMPLATE="${REPO_ROOT}/settings.example.json"
 
-@test "REQ-378: settings.example.json is valid JSON" {
+@test "REQ-378: home/settings.base.json is valid JSON" {
   jq empty "$SETTINGS"
 }
 
-@test "REQ-378: settings.example.json does NOT contain skipDangerousModePermissionPrompt" {
+@test "REQ-378: settings.example.json (reference template, NOT the installed source) does NOT contain skipDangerousModePermissionPrompt" {
+  jq -e 'has("skipDangerousModePermissionPrompt") | not' "$TEMPLATE"
+}
+
+# AB#520 security re-review found home/settings.base.json — the file actually
+# installed to every machine since AB#498's source/runtime split — set
+# skipDangerousModePermissionPrompt=true, skipping the dangerous-mode
+# permission prompt on every machine that runs install.sh. This contradicted
+# docs/usage/install.md ("No bypass allowed — skipDangerousModePermissionPrompt
+# is removed; every dangerous operation prompts") and REQ-378's deny-by-default
+# acceptance criteria. This assertion is written COMPLIANT (no skip/waiver):
+# AB#532 (devops-engineer, in flight) removes the key from
+# home/settings.base.json and lands before this PR merges. Until that lands
+# and this branch is rebased onto main, this specific test is expected to be
+# RED locally — see the completion report for the rebase-timing note. Do not
+# weaken this back to an inverted "documents the gap" assertion; the fix is a
+# one-line diff already in progress, not a standing waiver.
+@test "REQ-378: home/settings.base.json does NOT contain skipDangerousModePermissionPrompt (AB-520; landed by AB-532)" {
   jq -e 'has("skipDangerousModePermissionPrompt") | not' "$SETTINGS"
 }
 

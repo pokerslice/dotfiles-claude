@@ -3,16 +3,21 @@
 # @verifies REQ-382
 # REQ-382 — "Zero Trust R6 — enforced human approval for high-risk/outward actions (Story 415, Epic 376)"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: settings.example.json, managed-settings.example.json (approval gates),
-#             orchestrator.md, agent-conventions.md (approval documentation)
+# Under test: home/settings.base.json (AB#520: the installed source since
+#             AB#498's source/runtime split; superset of the old
+#             settings.example.json ask-list, plus the land_proposal entries),
+#             managed-settings.example.json (approval gates; separate,
+#             still-directly-deployed governance artifact, unaffected by the
+#             source/runtime split), orchestrator.md, agent-conventions.md
+#             (approval documentation)
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-SETTINGS="${REPO_ROOT}/settings.example.json"
+SETTINGS="${REPO_ROOT}/home/settings.base.json"
 MANAGED_SETTINGS="${REPO_ROOT}/managed-settings.example.json"
 ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
 CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
 
-@test "REQ-382: settings.example.json is valid JSON" {
+@test "REQ-382: home/settings.base.json is valid JSON" {
   jq empty "$SETTINGS"
 }
 
@@ -20,26 +25,26 @@ CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
   jq empty "$MANAGED_SETTINGS"
 }
 
-@test "REQ-382: settings.example.json permissions.ask is a non-empty array" {
+@test "REQ-382: home/settings.base.json permissions.ask is a non-empty array" {
   jq -e '.permissions.ask | length > 0' "$SETTINGS"
 }
 
-@test "REQ-382: settings.example.json ask list includes gh pr merge" {
+@test "REQ-382: home/settings.base.json ask list includes gh pr merge" {
   ask_list=$(jq -r '.permissions.ask[]' "$SETTINGS")
   grep -qE 'gh pr merge' <<<"$ask_list"
 }
 
-@test "REQ-382: settings.example.json ask list includes az boards work-item delete" {
+@test "REQ-382: home/settings.base.json ask list includes az boards work-item delete" {
   ask_list=$(jq -r '.permissions.ask[]' "$SETTINGS")
   grep -qE 'az boards work-item delete' <<<"$ask_list"
 }
 
-@test "REQ-382: settings.example.json ask list includes git push --force" {
+@test "REQ-382: home/settings.base.json ask list includes git push --force" {
   ask_list=$(jq -r '.permissions.ask[]' "$SETTINGS")
   grep -qE 'git push --force' <<<"$ask_list"
 }
 
-@test "REQ-382: settings.example.json ask list includes git push --force-with-lease" {
+@test "REQ-382: home/settings.base.json ask list includes git push --force-with-lease" {
   ask_list=$(jq -r '.permissions.ask[]' "$SETTINGS")
   grep -qE 'git push --force-with-lease' <<<"$ask_list"
 }
@@ -94,7 +99,7 @@ CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
   grep -qE 'REQ-382' "$CONVENTIONS"
 }
 
-@test "REQ-382: settings.example.json allow/deny blocks are intact (autonomy preserved)" {
+@test "REQ-382: home/settings.base.json allow/deny blocks are intact (autonomy preserved)" {
   allow_list=$(jq -r '.permissions.allow[]' "$SETTINGS")
   grep -qE '^Bash\(\*\)$' <<<"$allow_list"
   grep -qE '^Read\(\*\)$' <<<"$allow_list"
