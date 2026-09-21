@@ -121,13 +121,19 @@ returns in a ```completion-report``` block.
 Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
 
 **AB#540 fix-round tier:** a fix round driven by a 2e finding re-verifies only
-the impacted test files plus `bash scripts/validate-config.sh` — not the full
-bar. The full bar is mandatory at 2d's first pass and again at 2f, immediately
-before publishing; CI remains the landing arbiter regardless. (Coordinate with
-AB#529 — verification staggering across concurrent worktrees — when it lands;
-not implemented here.)
+the file(s) verifying the linked requirement, plus every `tests/**` file
+naming any changed script — grep-derivable, not self-assessed — plus `bash
+scripts/validate-config.sh`. Not the full bar. The full bar is mandatory at
+2d's first pass and again at 2f, immediately before publishing. CI on the PR
+is advisory; the mechanical backstop is `release.yml`'s `needs: quality`,
+which blocks publishing, not landing — main currently carries no branch
+protection or required status check. (Coordinate with AB#529 — verification
+staggering across concurrent worktrees — when it lands; not implemented
+here.)
 
 ### 2f. Publish the branch, then propose
+Run the full bar; green before push. A red bar at 2f re-opens 2c-2e for the
+resulting fix — never patch past it straight onto the branch being published.
 In this order — push first, propose second; `propose_change` cannot see commits
 that exist only in the worktree. Exact commands and the `--base` derivation
 ladder: `change-flow.md` § Publishing. `--base` is **required** and never empty:
