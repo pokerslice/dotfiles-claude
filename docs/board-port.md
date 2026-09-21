@@ -599,7 +599,6 @@ not the table itself.
 | Adapter | Operation | Contract requires | Observed | Disposition |
 |---|---|---|---|---|
 | `azuredevops`, `github` | all | FAILED is `3` | FAILED collapses onto `2`, so FAILED and UNSUPPORTED are indistinguishable | Declared `@failure-vocabulary: legacy-exit2`. Permitted only for these two by `validate-config.sh`; a new adapter declaring it fails the gate. |
-| `azuredevops` | *(auth)* | a fallback credential run announces the fallback and its rotation obligation (REQ-524 clause 4) | `_resolve_auth` selects the PAT silently | **AB#527.** Declared `@auth-capability: federated`; the announcement is a behaviour change, out of formalize-only scope. |
 
 <!-- contract:deviations:end -->
 

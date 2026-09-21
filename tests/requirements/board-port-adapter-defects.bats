@@ -12,6 +12,12 @@
 # given (AB#528).
 #
 # Hermetic: curl/az are stubbed on PATH; no live network calls.
+#
+# (i) PAT-mode runs now print a REQ-524 fallback NOTICE on stderr (AB#527);
+#     `run --separate-stderr` (bats >= 1.5) keeps that out of $output for the
+#     tests that assert an exact stdout value.
+bats_require_minimum_version 1.5.0
+
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
@@ -81,11 +87,14 @@ exit 1
 SH
   chmod +x "$stubdir/az"
 
+  # --separate-stderr: PAT mode now prints the REQ-524 fallback NOTICE on
+  # stderr, which `run` would otherwise merge into $output ahead of "321".
   PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
-    run _adapter_create_item "Agent Enabled User Story" "Test Story"
+    run --separate-stderr _adapter_create_item "Agent Enabled User Story" "Test Story"
 
   [ "$status" -eq 0 ]
   [ "$output" = "321" ]
+  grep -qi 'NOTICE.*AZURE_DEVOPS_EXT_PAT.*rotation' <<<"$stderr"
   run grep -qF ' ' "$url_file"
   [ "$status" -ne 0 ]   # no literal space reached curl's URL argument
   run grep -qE '(%20|Agent%20Enabled)' "$url_file"
@@ -398,11 +407,14 @@ exit 1
 SH
   chmod +x "$stubdir/az"
 
+  # --separate-stderr: PAT mode now prints the REQ-524 fallback NOTICE on
+  # stderr, which `run` would otherwise merge into $output ahead of "457".
   PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
-    run _adapter_query_stale_claims 60
+    run --separate-stderr _adapter_query_stale_claims 60
 
   [ "$status" -eq 0 ]
   [ "$output" = "457" ]
+  grep -qi 'NOTICE.*AZURE_DEVOPS_EXT_PAT.*rotation' <<<"$stderr"
 
   run grep -qF 'timePrecision=true' "$url_file"
   [ "$status" -eq 0 ]
@@ -494,14 +506,17 @@ exit 1
 SH
   chmod +x "$stubdir/az"
 
+  # --separate-stderr: PAT mode now prints the REQ-524 fallback NOTICE on
+  # stderr, which `run` would otherwise merge into $output ahead of "42".
   PATH="$stubdir:$PATH" AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
     AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 BOARD_PLATFORM=azuredevops \
     AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT=dummy \
-    run /bin/bash -c 'source scripts/boards/azuredevops.sh; _adapter_create_item "Bug" "Test title"'
+    run --separate-stderr /bin/bash -c 'source scripts/boards/azuredevops.sh; _adapter_create_item "Bug" "Test title"'
 
   [ "$status" -eq 0 ]
   [ "$output" = "42" ]
   ! grep -qi 'unbound variable' <<<"$output"
+  grep -qi 'NOTICE.*AZURE_DEVOPS_EXT_PAT.*rotation' <<<"$stderr"
 
   rm -rf "$stubdir"
 }
