@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0   # full history so gitleaks can scan past commits
 
       - name: ShellCheck
-        run: shellcheck setup.sh shell-sync.sh $(find scripts home/hooks -name '*.sh')
+        run: shellcheck setup.sh shell-sync.sh scripts/git-hooks/pre-commit $(find scripts home/hooks -name '*.sh')
 
       - name: Validate config & agents
         run: bash scripts/validate-config.sh
@@ -34,9 +34,17 @@ jobs:
       - name: BATS harness tests
         run: bats tests/harness/
 
-      - name: Secret scan (gitleaks)
+      - name: Secret scan (gitleaks, history)
         run: |
           ver=8.18.4
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" \
             | tar -xz -C /tmp gitleaks
           /tmp/gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
+
+      # AB#523: the history scan above replays committed history only, so it
+      # cannot see anything the local pre-commit hook (scripts/git-hooks/pre-commit)
+      # is the sole line of defense for on a machine where gitleaks isn't
+      # installed or the hook was bypassed. --no-git scans the checked-out
+      # working tree instead, closing that gap for CI's own copy of the repo.
+      - name: Secret scan (gitleaks, working tree)
+        run: /tmp/gitleaks detect --no-git --source . --config .gitleaks.toml --redact --no-banner

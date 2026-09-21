@@ -11,6 +11,86 @@ setup() {
 
 teardown() {
   [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  # AB#523's git-hooks tests use these — cleaned up here (not just at the end
+  # of each test body) so a failed assertion mid-test can never abort before
+  # cleanup runs and leave scratch state (or, in RELHOOK_TEST_DIR's case, a
+  # throwaway directory under the real checkout) behind. Unset/empty in every
+  # other test in this file, so this is a no-op for them.
+  [ -n "${SCRATCH_REPO:-}" ] && rm -rf "$SCRATCH_REPO"
+  [ -n "${RELHOOK_TEST_DIR:-}" ] && rm -rf "$RELHOOK_TEST_DIR"
+  true
+}
+
+# AB#523: a throwaway clone of this repo, exactly like req-474/req-475's
+# pattern — install.sh's git-hooks step runs `git config --local
+# core.hooksPath` against $REPO_DIR, so exercising it against the real
+# checkout (as an earlier version of these tests did) mutates the developer's
+# own .git/config as a side effect of running the test suite. A clone gives
+# install.sh a real (but disposable) git repo to configure instead. Working
+# tree files under active development are overlaid on top of the clone's
+# committed state, same rationale as req-474.bats: a fix-in-progress must
+# read as green, and a working-tree regression must read as red.
+make_scratch_repo() {
+  SCRATCH_REPO="$(mktemp -d)"; SCRATCH_REPO="$(cd -P "$SCRATCH_REPO" && pwd)"
+  git clone -q --no-hardlinks "$REPO_ROOT" "$SCRATCH_REPO"
+  cp "$REPO_ROOT/scripts/install.sh" "$SCRATCH_REPO/scripts/install.sh"
+  mkdir -p "$SCRATCH_REPO/scripts/git-hooks"
+  cp "$REPO_ROOT/scripts/git-hooks/pre-commit" "$SCRATCH_REPO/scripts/git-hooks/pre-commit"
+  chmod +x "$SCRATCH_REPO/scripts/git-hooks/pre-commit"
+  cp "$REPO_ROOT/.gitleaks.toml" "$SCRATCH_REPO/.gitleaks.toml"
+}
+
+# ── AB#523 round 3: the file-level core.hooksPath safety net ────────────────
+# PR review round 2 reproduced the residual side effect: make_scratch_repo
+# (above) covers the tests written FOR AB#523, but roughly a dozen
+# PRE-EXISTING tests below (predating AB#523 entirely) run install.sh's
+# main() straight against $REPO_ROOT — the real, reviewed checkout — with only
+# $HOME faked. Since AB#523 made install_git_hooks unconditional in main(),
+# every one of those runs sets core.hooksPath=scripts/git-hooks on the real
+# checkout's own .git/config as a side effect of running this test FILE, full
+# stop, independent of anything AB#523-specific added below. Rewriting every
+# pre-existing test to use a scratch clone was rejected as the wrong scope for
+# a security round-3 patch (more churn/risk than the finding warrants); the
+# cheapest robust fix is a file-level snapshot/restore around the whole run.
+#
+# setup_file/teardown_file run ONCE per file (not per test) in bats — exactly
+# the right scope for "this file's tests, collectively, must not leave the
+# reviewed checkout's git config different from how they found it". The
+# actual capture/restore logic is factored into two functions, both taking
+# the repo root AND the snapshot file as explicit arguments (not read from a
+# shared global), so this file's own proof test (below) can exercise them
+# standalone against a scratch repo without racing setup_file/teardown_file's
+# own snapshot file.
+HOOKSPATH_SNAPSHOT_FILE="${BATS_RUN_TMPDIR:-${TMPDIR:-/tmp}}/ab523-install-bats-hookspath.snapshot"
+
+hookspath_snapshot_capture() {
+  local root="$1" file="$2" val
+  if val="$(git -C "$root" config --local --get core.hooksPath 2>/dev/null)"; then
+    printf 'set\n%s\n' "$val" >"$file"
+  else
+    printf 'unset\n' >"$file"
+  fi
+}
+
+hookspath_snapshot_restore() {
+  local root="$1" file="$2" state val
+  [ -f "$file" ] || return 0
+  state="$(sed -n '1p' "$file")"
+  if [ "$state" = "set" ]; then
+    val="$(sed -n '2p' "$file")"
+    git -C "$root" config --local core.hooksPath "$val"
+  else
+    git -C "$root" config --local --unset core.hooksPath 2>/dev/null || true
+  fi
+  rm -f "$file"
+}
+
+setup_file() {
+  hookspath_snapshot_capture "${REPO_ROOT}" "$HOOKSPATH_SNAPSHOT_FILE"
+}
+
+teardown_file() {
+  hookspath_snapshot_restore "${REPO_ROOT}" "$HOOKSPATH_SNAPSHOT_FILE"
 }
 
 @test "install.sh --dry-run changes nothing" {
@@ -355,4 +435,176 @@ EOF2
   # longer has a reason to point at secret-env.sh. The tool itself, and its
   # general-purpose documentation, still stand for other secrets (e.g. FIGMA_PAT).
   grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
+}
+
+@test "AB#523 (round 3): the hooksPath snapshot/restore functions round-trip a SET value (real checkout, non-destructively)" {
+  # Exercises the exact functions setup_file/teardown_file use, against the
+  # REAL checkout — safe to do because the restore step below puts it back to
+  # the value this same test captured first, so an aborted assertion leaves
+  # the checkout at either its original value or a value install.sh itself
+  # would have produced anyway (never a corrupted or arbitrary one).
+  local before after snap
+  before="$(git -C "${REPO_ROOT}" config --local --get core.hooksPath 2>/dev/null || true)"
+  [ -n "$before" ] || skip "core.hooksPath is currently unset on this checkout — see the UNSET-path test (scratch repo) for that case"
+
+  snap="$(mktemp)"
+  hookspath_snapshot_capture "${REPO_ROOT}" "$snap"
+
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  # sanity: the mutation this test guards against actually happens
+  run git -C "${REPO_ROOT}" config --local --get core.hooksPath
+  [ "$status" -eq 0 ]
+  [ "$output" = "scripts/git-hooks" ]
+
+  hookspath_snapshot_restore "${REPO_ROOT}" "$snap"
+
+  after="$(git -C "${REPO_ROOT}" config --local --get core.hooksPath 2>/dev/null || true)"
+  [ "$after" = "$before" ]
+}
+
+@test "AB#523 (round 3): the hooksPath snapshot/restore functions round-trip an UNSET value (scratch repo)" {
+  # The UNSET half of the invariant PR review asked to prove — done against a
+  # scratch clone, never the real checkout, since deliberately unsetting
+  # core.hooksPath there first would be exactly the kind of real-repo
+  # destructive setup this file's own A2 fix (make_scratch_repo) exists to
+  # avoid.
+  make_scratch_repo
+  git -C "$SCRATCH_REPO" config --local --unset core.hooksPath 2>/dev/null || true
+
+  local snap
+  snap="$(mktemp)"
+  hookspath_snapshot_capture "$SCRATCH_REPO" "$snap"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$status" -eq 0 ]
+  [ "$output" = "scripts/git-hooks" ]
+
+  hookspath_snapshot_restore "$SCRATCH_REPO" "$snap"
+
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$status" -ne 0 ]
+}
+
+@test "AB#523: install.sh wires core.hooksPath to scripts/git-hooks" {
+  # Runs against a throwaway clone (make_scratch_repo), NOT the real checkout:
+  # an earlier version of this test ran install.sh straight against $REPO_ROOT,
+  # which mutates the developer's own .git/config as a side effect of running
+  # the test suite — exactly what security review flagged (A2). A clone gives
+  # install.sh a real git repo to configure without that blast radius.
+  make_scratch_repo
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$status" -eq 0 ]
+  [ "$output" = "scripts/git-hooks" ]
+
+  [ -x "$SCRATCH_REPO/scripts/git-hooks/pre-commit" ]
+}
+
+@test "AB#523: install.sh --check reports the git-hooks wiring" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "$output"
+  [[ "$output" == *"core.hooksPath is scripts/git-hooks"* ]]
+  [[ "$output" == *"scripts/git-hooks/pre-commit is executable"* ]]
+}
+
+@test "AB#523: install.sh names the shadowed hook and refuses to clobber a real pre-existing one" {
+  # B3: an unset core.hooksPath is not "nothing to lose" — git's own default
+  # hooks dir may already hold a real hook (Husky, commit signing, git-lfs,
+  # another scanner). install.sh must refuse to repoint over it, and name what
+  # it would have shadowed.
+  make_scratch_repo
+  mkdir -p "$SCRATCH_REPO/.git/hooks"
+  printf '#!/bin/sh\nexit 0\n' >"$SCRATCH_REPO/.git/hooks/pre-commit"
+  chmod +x "$SCRATCH_REPO/.git/hooks/pre-commit"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"already holds a real hook"* ]]
+  [[ "$output" == *"pre-commit"* ]]
+
+  # untouched: still unset, the pre-existing hook still there
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$status" -ne 0 ]
+  [ -x "$SCRATCH_REPO/.git/hooks/pre-commit" ]
+}
+
+@test "AB#523: hookspath_has_real_hook distinguishes stock hooks from a real custom one" {
+  # A unit test against the helper, NOT a full install.sh run: a full run that
+  # deliberately points core.hooksPath at a throwaway dir and then has to
+  # restore it is one aborted assertion away from leaving a mutated git config
+  # behind. Sourcing (see install.sh's own "Run main only when executed"
+  # comment) calls the helper directly with no such risk. Sourced against the
+  # REAL install.sh (not a clone) purely to get its function definitions —
+  # this test never invokes install.sh's own git-config-writing code path.
+  # shellcheck disable=SC1090
+  source "${REPO_ROOT}/scripts/install.sh"
+
+  run hookspath_has_real_hook ""
+  [ "$status" -ne 0 ]
+
+  run hookspath_has_real_hook "$FAKE_HOME/does-not-exist"
+  [ "$status" -ne 0 ]
+
+  local stock="$FAKE_HOME/stock-hooks"
+  mkdir -p "$stock"
+  printf '' >"$stock/pre-commit.sample"
+  run hookspath_has_real_hook "$stock"
+  [ "$status" -ne 0 ]
+
+  local custom="$FAKE_HOME/custom-hooks"
+  mkdir -p "$custom"
+  printf '#!/bin/sh\nexit 0\n' >"$custom/pre-commit"
+  chmod +x "$custom/pre-commit"
+  run hookspath_has_real_hook "$custom"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB#523: hookspath_has_real_hook resolves a RELATIVE hooksPath against \$REPO_DIR, not the caller's cwd" {
+  # security review's reproduced clobber: core.hooksPath=.husky, judged from
+  # cwd=/tmp instead of $REPO_DIR, read as "no real hook" and got silently
+  # repointed. This is the regression test for that exact shape — the blind
+  # spot was that every OTHER case here only ever fed an absolute path.
+  # shellcheck disable=SC1090
+  source "${REPO_ROOT}/scripts/install.sh"
+
+  RELHOOK_TEST_DIR="$REPO_DIR/.bats-relhook-test"
+  mkdir -p "$RELHOOK_TEST_DIR"
+  printf '#!/bin/sh\nexit 0\n' >"$RELHOOK_TEST_DIR/pre-commit"
+  chmod +x "$RELHOOK_TEST_DIR/pre-commit"
+
+  # `run` executes this in a subshell, so the `cd` can't leak into the rest of
+  # the test (or leave the test process somewhere unexpected on failure).
+  check_from_wrong_cwd() {
+    cd "$FAKE_HOME" || return 2
+    hookspath_has_real_hook ".bats-relhook-test"
+  }
+  run check_from_wrong_cwd
+  [ "$status" -eq 0 ]
+
+  # same relative name, but nothing there — must NOT report a real hook just
+  # because the string happens to match something under the wrong root.
+  run hookspath_has_real_hook ".bats-relhook-test-does-not-exist"
+  [ "$status" -ne 0 ]
+
+  # security review round 2: the `~/*` case pattern was unquoted, so bash
+  # tilde-expanded it at PARSE time into this session's own home dir — never
+  # the literal string "~/" — making the arm unreachable dead code behind the
+  # absolute-path (/*) arm above it. Quoting fixed it; this is the regression
+  # test for the git-documented `core.hooksPath=~/mydir` spelling specifically
+  # (distinct from the plain-relative case above, which never touched that
+  # code path at all).
+  mkdir -p "$FAKE_HOME/tilde-hooks"
+  printf '#!/bin/sh\nexit 0\n' >"$FAKE_HOME/tilde-hooks/pre-commit"
+  chmod +x "$FAKE_HOME/tilde-hooks/pre-commit"
+  run hookspath_has_real_hook '~/tilde-hooks'
+  [ "$status" -eq 0 ]
 }
