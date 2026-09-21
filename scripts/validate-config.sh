@@ -634,6 +634,169 @@ else
   fail=1
 fi
 
+# AB#535: the basename-only check above cannot see WHICH directory a hook
+# command resolves through — it stripped the directory to compare. That is
+# exactly how "$CLAUDE_CONFIG_DIR/hooks/foo.sh" shipped for months looking
+# wired: CLAUDE_CONFIG_DIR is unset in the real hook execution environment, so
+# every wired command actually expanded to "/hooks/foo.sh" -> exit 127 ->
+# Claude Code treats a non-2 exit as non-blocking -> every governance hook
+# failed OPEN, silently, with zero entries in gate-log.jsonl to show it.
+#
+# The fix is not "check the command resolves on disk right now" — at
+# repo-validation time (including in CI's throwaway HOME) ~/.claude may not
+# exist yet, so any resolution-based probe would itself have to assume an
+# environment. Instead this is a STATIC contract: a hook command is only
+# provably resolvable in the real hook env if it is spelled with a prefix that
+# is guaranteed set there. $HOME is that prefix (install.sh symlinks
+# ~/.claude/hooks -> home/hooks); $CLAUDE_CONFIG_DIR is not guaranteed set and
+# is therefore FORBIDDEN in any hook command, full stop. Do not add it back —
+# that is precisely the AB#535 regression.
+echo "== Hook commands resolve in the real hook env (AB#535: \$CLAUDE_CONFIG_DIR is unset there) =="
+# shellcheck disable=SC2016  # single-quoted on purpose: this is a literal prefix to match, not an expansion
+REQUIRED_HOOK_CMD_PREFIX='$HOME/.claude/hooks/'
+
+# classify_hook_cmd is the SINGLE source of truth for "is this hook command
+# provably resolvable in the real hook env", used by BOTH the real check below
+# AND its negative controls. A negative control that re-implements the case
+# pattern inline instead of calling the real function can stay green after the
+# real function's forbidden-var arm is deleted — that shape shipped once
+# already (AB#535) and is exactly what a shared function forecloses: deleting
+# the arm here breaks the control too, because there is only one arm to delete.
+#
+# Return codes:
+#   0  ok — $HOME/.claude/hooks/-prefixed, a plain .sh basename, file exists
+#   1  forbidden — contains the literal string $CLAUDE_CONFIG_DIR
+#   2  unprefixed — does not start with $HOME/.claude/hooks/ at all
+#   3  bad name — prefixed, but the remainder is empty, has a path separator or
+#      other non-plain-filename character, contains "..", or isn't a .sh file
+#      (AB#535 follow-up: "$HOME/.claude/hooks/../../tools/x.sh" passed the
+#      prefix+existence checks that shipped first — the remainder must be
+#      constrained to a plain filename, not just checked for existence)
+#   4  missing — prefixed, a well-formed plain .sh basename, but no matching
+#      file under home/hooks/
+classify_hook_cmd() {
+  local cmd="$1" base_name
+  # shellcheck disable=SC2016  # literal string match below, not an expansion
+  case "$cmd" in
+    *'$CLAUDE_CONFIG_DIR'*) return 1 ;;
+    "${REQUIRED_HOOK_CMD_PREFIX}"*)
+      base_name="${cmd#"$REQUIRED_HOOK_CMD_PREFIX"}"
+      case "$base_name" in
+        # empty, contains anything other than a plain filename character, or
+        # contains ".." anywhere (belt-and-suspenders with the character class,
+        # which already rejects "/" and so already blocks traversal — kept
+        # explicit because "no shell metacharacters" alone is not "no ..").
+        ''|*[!A-Za-z0-9._-]*|*..*) return 3 ;;
+        *.sh)
+          if [ -f "home/hooks/$base_name" ]; then
+            return 0
+          else
+            return 4
+          fi
+          ;;
+        *) return 3 ;;
+      esac
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+resolv_err=0
+resolv_checked=0
+# AB#535 follow-up: the example settings ship a hook command too and had zero
+# coverage from this gate — a drift there is invisible until someone actually
+# runs the example. Check every settings file that wires hook commands, not
+# just the shipped base.
+for settings_file in home/settings.base.json settings.json settings.example.json; do
+  if [ ! -f "$settings_file" ]; then
+    echo "FAIL: $settings_file not found — cannot verify hook command resolvability"
+    fail=1
+    continue
+  fi
+  hook_cmds="$(jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' "$settings_file" 2>/dev/null)"
+  if [ -z "$hook_cmds" ]; then
+    echo "FAIL: could not enumerate any hook command from $settings_file — cannot verify resolvability"
+    fail=1
+    continue
+  fi
+  while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    resolv_checked=$((resolv_checked + 1))
+    classify_hook_cmd "$cmd"
+    case "$?" in
+      0)
+        echo "ok:   $settings_file: $cmd resolves under \$HOME/.claude/hooks/"
+        ;;
+      1)
+        echo "FAIL: $settings_file: hook command '$cmd' uses \$CLAUDE_CONFIG_DIR, which is unset in the real hook"
+        echo "      execution environment (AB#535) — it would expand to '/hooks/...', exit 127,"
+        echo "      and Claude Code would treat that as non-blocking. Use \$HOME/.claude/hooks/ instead."
+        resolv_err=1
+        ;;
+      2)
+        echo "FAIL: $settings_file: hook command '$cmd' does not start with '${REQUIRED_HOOK_CMD_PREFIX}' — its"
+        echo "      resolvability in the real hook env cannot be proven statically"
+        resolv_err=1
+        ;;
+      3)
+        # shellcheck disable=SC2016  # literal $HOME/.../NAME.sh below, not an expansion
+        printf 'FAIL: %s: hook command '"'"'%s'"'"' does not resolve to a plain $HOME/.claude/hooks/NAME.sh\n' \
+          "$settings_file" "$cmd"
+        echo "      filename (no path separators, no '..', must end in .sh) — its resolvability"
+        echo "      in the real hook env cannot be proven statically"
+        resolv_err=1
+        ;;
+      4)
+        echo "FAIL: $settings_file: $cmd has no matching home/hooks/${cmd#"$REQUIRED_HOOK_CMD_PREFIX"} on disk"
+        resolv_err=1
+        ;;
+    esac
+  done <<<"$hook_cmds"
+done
+if [ "$resolv_checked" -eq 0 ]; then
+  echo "FAIL: enumerated zero hook commands to check — the resolvability gate ran nothing"
+  fail=1
+elif [ "$resolv_err" -eq 0 ]; then
+  echo "ok:   every wired hook command (base, root and example settings) resolves under a prefix guaranteed set in the hook env"
+else
+  fail=1
+fi
+
+# Negative controls: prove classify_hook_cmd actually catches the AB#535 shape
+# (a $CLAUDE_CONFIG_DIR command) and the traversal follow-up (a well-prefixed
+# command whose remainder escapes home/hooks/ via "..") rather than passing
+# vacuously. A check with no failing fixture is unverified — the original
+# basename-only check "passed" for months with the live bug in place, and the
+# first fix's prefix+existence check "passed" a traversal payload end to end.
+# Also assert a real good command classifies as ok (0) — a control that only
+# ever tests failure cases cannot tell "detects evil" from "rejects everything".
+# shellcheck disable=SC2016  # literal prefix, not an expansion
+if classify_hook_cmd '$CLAUDE_CONFIG_DIR/hooks/evil.sh'; then
+  echo "FAIL: negative control did not fire — the \$CLAUDE_CONFIG_DIR detection in classify_hook_cmd has regressed"
+  fail=1
+elif [ "$?" -eq 1 ]; then
+  echo "ok:   negative control — a synthetic \$CLAUDE_CONFIG_DIR hook entry is caught by classify_hook_cmd (1)"
+else
+  echo "FAIL: negative control fired with the wrong code — the \$CLAUDE_CONFIG_DIR detection in classify_hook_cmd has regressed"
+  fail=1
+fi
+
+# shellcheck disable=SC2016  # literal prefix, not an expansion
+if classify_hook_cmd '$HOME/.claude/hooks/../../tools/x.sh'; then
+  echo "FAIL: negative control did not fire — classify_hook_cmd accepted a directory-traversal hook command"
+  fail=1
+else
+  echo "ok:   negative control — a \$HOME/.claude/hooks/ traversal payload is rejected by classify_hook_cmd"
+fi
+
+# shellcheck disable=SC2016  # literal prefix, not an expansion
+if classify_hook_cmd '$HOME/.claude/hooks/session-context.sh'; then
+  echo "ok:   positive control — a real, well-formed hook command classifies as ok (0)"
+else
+  echo "FAIL: positive control failed — classify_hook_cmd rejected a known-good hook command"
+  fail=1
+fi
+
 # This repo's own protected-path declaration. The gate fails open on a
 # declaration it cannot understand, so "well-formed" has to be checked here or
 # nowhere.

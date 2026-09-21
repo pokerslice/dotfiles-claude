@@ -46,10 +46,21 @@ teardown() {
   # …and the shared guardrails come from the base. `.permissions` alone was a
   # vacuous assertion: an empty deny/ask would satisfy it. Check the actual
   # content the base ships, so gutted permissions fail here.
-  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" \
+  #
+  # AB#535: install.sh absolutizes "$HOME/..."-spelled hook commands at render
+  # time (source files keep the literal $HOME spelling on purpose — see
+  # render_settings's comment), so a byte-for-byte .hooks.PreToolUse compare
+  # against the base would now legitimately fail. Rewrite the base's hook
+  # commands the same way before comparing, so this assertion still proves
+  # "same hooks, same config" without re-testing the absolutization itself
+  # (that is the AB#535 test's job, below).
+  # shellcheck disable=SC2016  # literal $HOME/ prefix inside a jq string, not a shell expansion
+  run jq -e --slurpfile b "${REPO_ROOT}/home/settings.base.json" --arg home "$FAKE_HOME" \
     '((($b[0].permissions.ask  // []) - (.permissions.ask  // [])) | length == 0)
      and ((($b[0].permissions.deny // []) - (.permissions.deny // [])) | length == 0)
-     and (.hooks.PreToolUse == $b[0].hooks.PreToolUse)' "$settings"
+     and (.hooks.PreToolUse == ($b[0].hooks.PreToolUse
+          | map(.hooks |= map(.command |=
+              (if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end)))))' "$settings"
   [ "$status" -eq 0 ]
 
   # and the base genuinely asserts something, so the above cannot pass trivially
@@ -60,6 +71,51 @@ teardown() {
   # the overlay-only keys must not exist in the tracked base
   run jq -e 'has("model") or has("effortLevel") or has("tui")' "${REPO_ROOT}/home/settings.base.json"
   [ "$status" -ne 0 ]
+}
+
+@test "AB#535: generated settings.json hook commands expand to executable files with CLAUDE_CONFIG_DIR unset" {
+  # The regression: every hook command was wired as "$CLAUDE_CONFIG_DIR/hooks/...".
+  # CLAUDE_CONFIG_DIR is unset in the real hook execution environment, so the
+  # command actually expanded to "/hooks/foo.sh" -> sh exit 127 -> Claude Code
+  # treats that as non-blocking -> every governance hook failed open, silently.
+  # This test simulates the real hook env (HOME set, CLAUDE_CONFIG_DIR
+  # deliberately unset) and asserts every wired command actually resolves to an
+  # executable file, exactly as Claude Code itself would try to run it.
+  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ]
+  settings="$FAKE_HOME/.claude/settings.json"
+  [ -f "$settings" ]
+
+  mapfile -t hook_cmds < <(jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' "$settings")
+  [ "${#hook_cmds[@]}" -gt 0 ]
+
+  # render_settings absolutizes at render time: sources keep the literal
+  # "$HOME/..." spelling, but the GENERATED settings.json must carry the real
+  # path so a shell that never expands $HOME (a non-interactive `sh -c` with a
+  # bare, unquoted-in-JSON string, or anything reading the command verbatim)
+  # still resolves it. Assert every generated command starts with the real
+  # fake-HOME, proving absolutization actually ran rather than the test above
+  # merely tolerating either spelling.
+  for cmd in "${hook_cmds[@]}"; do
+    case "$cmd" in
+      "$FAKE_HOME"/*) : ;;
+      *) echo "generated hook command was not absolutized to \$HOME: $cmd" ; return 1 ;;
+    esac
+  done
+
+  for cmd in "${hook_cmds[@]}"; do
+    # No shell metacharacters expected in these commands; a plain expand+test
+    # is sufficient and avoids re-implementing a shell. This is now enforced,
+    # not just assumed: scripts/validate-config.sh's classify_hook_cmd
+    # constrains the post-prefix remainder to a plain $HOME/.claude/hooks/NAME.sh
+    # filename (no path separators, no "..", no other shell metacharacters) —
+    # see AB#535's traversal follow-up.
+    run env -u CLAUDE_CONFIG_DIR HOME="$FAKE_HOME" sh -c "test -x \"$cmd\""
+    if [ "$status" -ne 0 ]; then
+      echo "hook command did not resolve to an executable with CLAUDE_CONFIG_DIR unset: $cmd"
+    fi
+    [ "$status" -eq 0 ]
+  done
 }
 
 @test "the transitional root settings.json is a real file identical to home/settings.base.json" {
