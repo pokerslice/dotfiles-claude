@@ -35,11 +35,13 @@
 # FORGE_MOCK_IDENTITY_REJECTED=1 simulates an identity the platform REFUSES,
 # which must stay a hard failure and must never degrade into no-write.
 #
-# KNOWN LIMITATION (for Phase 4c): the state file is rewritten read-then-write
-# with no locking, so two concurrent runs against the same state can interleave.
-# The simulated platform models licence gating and branch protection, not
-# concurrency; an integration queue that needs to rehearse racing landings needs
-# a lock here first.
+# KNOWN LIMITATION: the state file is rewritten read-then-write with no
+# locking, so two concurrent runs against the same state can interleave. The
+# simulated platform models licence gating, branch protection and a branch tip
+# that MOVES when something merges into it — but not concurrency. The
+# integration queue (scripts/forge/queue.sh) holds its own mkdir lock around
+# its own state, which is what makes parallel enqueues safe; rehearsing racing
+# LANDINGS against this simulated platform still needs a lock added here first.
 set -euo pipefail
 
 _MOCK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -82,6 +84,8 @@ _mock_seed() {
   },
   "default_branch": "main",
   "branches": ["main"],
+  "branch_tips": { "main": "tip-0" },
+  "next_tip": 1,
   "seed_checks": [ { "name": "ci", "verdict": "passing" } ],
   "seed_reviews": [ { "reviewer": "reviewer-1", "verdict": "approved" } ],
   "next_id": 1,
@@ -253,6 +257,38 @@ _mockapi_protection() {
                                // [])}'
 }
 
+# _mockapi_branch_tip <branch> — WHAT THE BRANCH POINTS AT RIGHT NOW.
+#
+# Added for the integration queue (REQ-512). A merge MOVES the branch it merges
+# into, and "the gates ran against what actually merges" is only provable
+# against a platform where that is true: without a moving tip, a result gated
+# against yesterday's base is indistinguishable from one gated against today's,
+# and the staleness check the queue exists to perform would be asserted against
+# a constant. Tips are opaque tokens, not hashes — the simulated platform has no
+# object store, and pretending otherwise would be the kind of fake answer this
+# adapter refuses everywhere else.
+_mockapi_branch_tip() {
+  _mockapi_auth || return $?
+  local branch="$1"
+  _mockapi_record branch_tip "$branch"
+  local tip
+  tip="$(_mock_jq -r --arg b "$branch" '.branch_tips[$b] // ""')"
+  if [ -z "$tip" ]; then
+    echo "  mock-platform: no such branch: $branch" >&2
+    return 1
+  fi
+  echo "$tip"
+}
+
+# _mockapi_advance_branch <branch> — move a branch to a fresh tip, the way any
+# merge into it would.
+_mockapi_advance_branch() {
+  local branch="$1" next
+  next="$(_mock_jq -r '.next_tip')"
+  _mock_update '.branch_tips[$b] = ("tip-" + ($n | tostring)) | .next_tip = (.next_tip + 1)' \
+    --arg b "$branch" --argjson n "$next"
+}
+
 _mockapi_create_branch() {
   _mockapi_auth || return $?
   local name="$1" from="$2"
@@ -269,7 +305,8 @@ _mockapi_create_branch() {
     echo "  mock-platform: base ref does not exist: $from" >&2
     return 1
   fi
-  _mock_update '.branches += [$n]' --arg n "$name" || return 1
+  _mock_update '.branches += [$n] | .branch_tips[$n] = (.branch_tips[$f] // "tip-0")' \
+    --arg n "$name" --arg f "$from" || return 1
   echo "$name"
 }
 
@@ -358,7 +395,14 @@ _mockapi_land() {
   local new_state="merged"
   [ "$enqueue" = "1" ] && new_state="enqueued"
   _mock_update '.proposals[$id].state = $st | .proposals[$id].strategy = $s' \
-    --arg id "$id" --arg st "$new_state" --arg s "$strategy"
+    --arg id "$id" --arg st "$new_state" --arg s "$strategy" || return 1
+  # A merge MOVES the target branch. An enqueue does not: the change is sitting
+  # in the platform's queue, and a simulated platform that advanced the branch
+  # on enqueue would be claiming a merge that has not happened.
+  if [ "$enqueue" != "1" ] && [ -n "$landing_target" ]; then
+    _mockapi_advance_branch "$landing_target"
+  fi
+  return 0
 }
 
 # -----------------------------------------------------------------------------

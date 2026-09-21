@@ -37,6 +37,10 @@
       "Bash(bash ./scripts/forge/port.sh land_proposal:*)",
       "Bash(scripts/forge/port.sh land_proposal:*)",
       "Bash(./scripts/forge/port.sh land_proposal:*)",
+      "Bash(bash scripts/forge/queue.sh integrate:*)",
+      "Bash(bash ./scripts/forge/queue.sh integrate:*)",
+      "Bash(scripts/forge/queue.sh integrate:*)",
+      "Bash(./scripts/forge/queue.sh integrate:*)",
       "Bash(az boards work-item delete:*)",
       "Bash(git push --force:*)",
       "Bash(git push --force-with-lease:*)"

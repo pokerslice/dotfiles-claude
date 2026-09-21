@@ -185,16 +185,18 @@ git -C "$WS" push -u origin "$branch"
 # 4. propose, with an explicit base and the body in a FILE
 bash "$FORGE" propose_change "$branch" --base "$base" --title "$title" --body-file "$body_file"
 
-# 5. gates green before landing
+# 5. read the gates (the queue reads them too — this is for the operator)
 bash "$FORGE" get_checks  "$proposal_id"
 bash "$FORGE" get_reviews "$proposal_id"
 
-# 6. land the way the platform actually supports
-if bash "$FORGE" get_capability merge_queue; then
-  bash "$FORGE" land_proposal "$proposal_id" --strategy squash --enqueue
-else
-  bash "$FORGE" land_proposal "$proposal_id" --strategy squash
-fi
+# 6. OFFER the change to the integration queue. It refuses a change whose
+#    mandatory review is not satisfied, and says why.
+bash "$QUEUE" enqueue "$proposal_id" --work-item "AB#${id}"
+
+# 7. integrate. The queue negotiates its own mode from the platform's declared
+#    capabilities, and reports the one in effect.
+export FORGE_QUEUE_GATE='bash scripts/validate-config.sh && bats tests/'
+bash "$QUEUE" integrate
 ```
 
 **Why step 3 is plain `git` and not a port call.** The forge port abstracts the
@@ -221,6 +223,88 @@ If any of this cannot run — the port is missing, exits 2 (unsupported), 64/65
 (usage or fail-closed config), or 127 — **STOP and hand the PR step to the
 operator.** Do not substitute the code host's own CLI: sanitization and the
 capability check live in the port, and a raw call ships an unsanitized title.
+
+## The integration queue (AB#516 / REQ-512)
+
+`$QUEUE` = `scripts/forge/queue.sh`, else `~/.claude/forge/queue.sh`. It is not
+an adapter and not a port operation: it sits **above** the forge port and calls
+it. Steps 6–7 replace what used to be a direct landing call, and the port's
+landing operation is now called only from inside the queue —
+`validate-config.sh` § *Integration queue: nothing lands outside it* fails the
+build on any other call site.
+
+**Why the drain can no longer land directly.** The port's landing gate makes
+*one* landing safe. It gates the proposal's **own head**, which is a statement
+about a base that may have moved since — and with parallel dispatch it usually
+has. Only the queue gates the **prospective merged result**: base tip + every
+change in the unit, rebuilt at integration time. A pass recorded against a base
+that has since advanced is discarded and re-gated, not reused.
+
+```sh
+bash "$QUEUE" status     # queued changes, their order, the mode in effect
+bash "$QUEUE" mode       # just the negotiated mode
+bash "$QUEUE" outcomes   # the integration ledger: merged / enqueued / rejected
+```
+
+`status` answers **while `integrate` is running** — readers never take the
+queue's writer lock — so a stalled integration is inspectable rather than
+opaque.
+
+### Modes, negotiated from declared capabilities
+
+| The platform declares | Mode |
+|---|---|
+| a native merge queue that batches | `native-batched` |
+| a native merge queue that does not batch | `harness-batched` |
+| no native merge queue | `harness-batched` |
+| batching disabled (`FORGE_QUEUE_BATCHING=off`) or unsafe | `serialized` |
+
+Never inferred from the vendor's name; always read from
+`get_capability native_merge_queue` / `batched_merging`, and **always
+announced**. An undeclared native queue is never attempted. The modes differ
+only in how many changes share one gate execution — never in *whether* the
+gates run.
+
+### Configuration (environment only)
+
+`forge.env` is parsed as data and accepts coordinate keys only, so none of
+these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
+
+- **`FORGE_QUEUE_GATE` — required.** The project's mandatory bar, run with the
+  working directory set to the prospective merged tree. Unset ⇒ the queue
+  **refuses to integrate** (exit 65): a queue with no gate is a merge bypass.
+- `FORGE_QUEUE_BATCHING=off` forces `serialized`. `FORGE_QUEUE_MAX_BATCH`
+  caps a harness batch (default 8). `FORGE_QUEUE_STRATEGY` defaults to squash.
+
+**`export` it, then invoke bare.** `home/settings.base.json` asks before every
+spelling of `queue.sh integrate`, and permission matching is prefix-based on
+the literal command string — `FORGE_QUEUE_GATE=… bash …/queue.sh integrate`
+does not match those entries and would skip the prompt.
+
+### Exit codes, and what the drain does with them
+
+| Exit | Meaning | Drain action |
+|---|---|---|
+| `0` | everything queued was integrated | write back as delivered (§ 2g) |
+| `3` | `enqueue` refused the change | the reason is on stderr; back to 2c |
+| `4` | integration finished with **ejections** | read `outcomes`; every `rejected` id is **NOT delivered** |
+| `64`/`65` | usage / no gate declared | STOP and hand the step to the operator |
+
+**An ejected change is never written back as delivered.** The queue records
+`{"outcome":"rejected","reason":…}` against the work item id and deliberately
+does not touch the board itself — a forge-side component reaching into the
+board port is the boundary violation both contracts exist to forbid. The drain
+reads `outcomes` and writes the rejection, and the reason, back to the source.
+
+### When a batch fails
+
+The queue narrows the batch (halving, re-gating) until the offender is a single
+change, ejects **only** that change, and the rest stay queued and keep going.
+If every narrowed subset passes on its own, the failure is an interaction
+between changes and there is no single offender: the queue says so and
+**degrades to serialized**, which localizes it to the change that actually
+cannot go on top. That degradation is announced and written into the queue
+state — never left for a reader to infer from behaviour.
 
 ## Verification tiers (AB#540)
 

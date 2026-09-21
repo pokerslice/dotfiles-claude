@@ -167,18 +167,31 @@ Bash(bash scripts/forge/port.sh land_proposal:*)
 Bash(bash ./scripts/forge/port.sh land_proposal:*)
 Bash(scripts/forge/port.sh land_proposal:*)
 Bash(./scripts/forge/port.sh land_proposal:*)
+Bash(bash scripts/forge/queue.sh integrate:*)
+Bash(bash ./scripts/forge/queue.sh integrate:*)
+Bash(scripts/forge/queue.sh integrate:*)
+Bash(./scripts/forge/queue.sh integrate:*)
 Bash(az boards work-item delete:*)
 Bash(git push --force:*)
 Bash(git push --force-with-lease:*)
 ASK
-  # The four forge entries are not decoration. `Bash(gh pr merge:*)` asks before
-  # a merge spelled the vendor's way — but the forge port spells the SAME
+  # The eight forge entries are not decoration. `Bash(gh pr merge:*)` asks
+  # before a merge spelled the vendor's way — but the forge port spells the SAME
   # action `port.sh land_proposal`, which that pattern does not match. Routing
   # merges through the port would otherwise have silently removed the prompt
   # that guards the default branch, and guard-default-branch.sh does not see it
   # either (it judges git commands, and this one is a bash invocation). Every
   # spelling is listed because permission matching is prefix-based on the
   # literal command string.
+  #
+  # AB#516 adds the same four spellings for `queue.sh integrate`, for exactly
+  # the same reason one layer up: the integration queue calls the port's
+  # landing operation IN-PROCESS (it sources port.sh), so a merge driven by the
+  # queue never produces a `port.sh land_proposal` command string for the
+  # permission system to match. Without these entries, moving the drain onto
+  # the queue would have removed the prompt a second time — the identical
+  # regression, in the identical place, one refactor later. `enqueue` is
+  # deliberately NOT listed: offering a change merges nothing.
 
   if jq -e '.hooks.PreToolUse | type == "array" and length > 0' "$base" >/dev/null 2>&1; then
     echo "ok:   $base defines a hooks.PreToolUse block"
@@ -1575,6 +1588,43 @@ for a in "${forge_access_allow[@]}"; do
 done
 if [ "$forge_access" -eq 0 ]; then
   echo "ok:   no unallowlisted code-host access outside scripts/forge/"
+else
+  fail=1
+fi
+
+# -----------------------------------------------------------------------------
+# REQ-512 (AB#516): the integration queue is the only route onto a default
+# branch. The port's landing gate makes ONE landing safe; it cannot make a
+# landing safe against a base that moved after the proposal went green, because
+# it gates the proposal's own head. Only the queue gates the PROSPECTIVE MERGED
+# RESULT, so a landing call from anywhere else is a bypass by construction — not
+# of a policy, of the one invariant the queue exists to hold.
+#
+# The queue's own behaviour is proved in tests/harness/integration-queue.bats;
+# this static scan is what stops a NEW call site from quietly reintroducing the
+# direct route the queue replaced. It is deliberately a call-site pattern and
+# not a bare word, so prose that NAMES the operation (this comment, the
+# contract, a reference doc explaining what the queue calls) is not a finding.
+# -----------------------------------------------------------------------------
+echo "== Integration queue: nothing lands outside it =="
+queue_bypass_re='(port\.sh|FORGE"?\}?)[[:space:]]+land_proposal'
+queue_bypass=0
+while IFS= read -r -d '' f; do
+  case "$f" in
+    scripts/forge/*) continue ;;              # the port itself, and the queue that calls it
+    scripts/validate-config.sh) continue ;;   # this file carries the scan pattern and the permission entries
+  esac
+  n="$(grep -cE "$queue_bypass_re" "$f" 2>/dev/null || true)"
+  [ "${n:-0}" -eq 0 ] && continue
+  echo "FAIL: $f lands a change outside the integration queue ($n call site(s))"
+  grep -nE "$queue_bypass_re" "$f" | sed 's/^/      /'
+  echo "      Offer the change to scripts/forge/queue.sh instead — see"
+  echo "      home/skills/drain/references/change-flow.md § Publishing."
+  queue_bypass=1
+done < <(find scripts home .github/workflows -type f \
+           \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
+if [ "$queue_bypass" -eq 0 ]; then
+  echo "ok:   no landing call site outside the integration queue"
 else
   fail=1
 fi

@@ -113,6 +113,7 @@ section:Forge port contract (docs/forge-port.md)|allowlisted|AB#548|no fixture d
 section:Forge config carries no credential|allowlisted|AB#548|no fixture adds a credential-shaped assignment to forge.env and confirms the gate catches it
 section:Board config carries no credential|allowlisted|AB#548|no fixture adds a credential-shaped assignment to board.env and confirms the gate catches it
 section:Forge port: no code-host access outside scripts/forge/|allowlisted|AB#548|no fixture reintroduces a direct code-host call outside scripts/forge/ and confirms the gate catches it
+section:Integration queue: nothing lands outside it|covered|tests/harness/integration-queue.bats|REQ-512: validate-config.sh fails when a change is landed outside the queue
 
 # --- the meta-check itself (REQ-543 recursion) — covered by its own embedded
 # self-tests: the checker function (gate_falsification_check) is exercised
