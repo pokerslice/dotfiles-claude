@@ -257,31 +257,24 @@ _mockapi_protection() {
                                // [])}'
 }
 
-# _mockapi_branch_tip <branch> — WHAT THE BRANCH POINTS AT RIGHT NOW.
-#
-# Added for the integration queue (REQ-512). A merge MOVES the branch it merges
-# into, and "the gates ran against what actually merges" is only provable
-# against a platform where that is true: without a moving tip, a result gated
-# against yesterday's base is indistinguishable from one gated against today's,
-# and the staleness check the queue exists to perform would be asserted against
-# a constant. Tips are opaque tokens, not hashes — the simulated platform has no
-# object store, and pretending otherwise would be the kind of fake answer this
-# adapter refuses everywhere else.
-_mockapi_branch_tip() {
-  _mockapi_auth || return $?
-  local branch="$1"
-  _mockapi_record branch_tip "$branch"
-  local tip
-  tip="$(_mock_jq -r --arg b "$branch" '.branch_tips[$b] // ""')"
-  if [ -z "$tip" ]; then
-    echo "  mock-platform: no such branch: $branch" >&2
-    return 1
-  fi
-  echo "$tip"
-}
-
-# _mockapi_advance_branch <branch> — move a branch to a fresh tip, the way any
+# _mockapi_advance_branch <branch> — MOVE A BRANCH TO A FRESH TIP, the way any
 # merge into it would.
+#
+# Added for the integration queue (REQ-512). "The gates ran against what
+# actually merges" is only provable against a platform where a merge moves the
+# branch it merged into: without that, a result gated against yesterday's base
+# is indistinguishable from one gated against today's, and the staleness check
+# the queue exists to perform would be asserted against a constant. Tips are
+# opaque tokens, not hashes — the simulated platform has no object store, and
+# pretending otherwise would be the kind of fake answer this adapter refuses
+# everywhere else.
+#
+# There is deliberately no READ accessor here. `branch_tip` is not an operation
+# in docs/forge-port.md, and an adapter-private reader that no adapter entry
+# point calls is dead code wearing a contract's clothes; the queue resolves a
+# base tip through git (or through FORGE_QUEUE_BASE_TIP), never through the
+# forge port. Should the port ever gain that operation, it arrives with a
+# contract entry and a conformance test, not as an orphan function.
 _mockapi_advance_branch() {
   local branch="$1" next
   next="$(_mock_jq -r '.next_tip')"

@@ -34,7 +34,7 @@ setup() {
   # A knob leaked in from the invoking shell turns these assertions vacuous.
   unset FORGE_DRY_RUN FORGE_MOCK_NO_IDENTITY FORGE_MOCK_IDENTITY_REJECTED
   unset FORGE_MOCK_AUTH_CAPABILITY FORGE_QUEUE_BATCHING FORGE_QUEUE_MAX_BATCH
-  unset FORGE_QUEUE_STRATEGY FORGE_QUEUE_MAX_ROUNDS
+  unset FORGE_QUEUE_STRATEGY FORGE_QUEUE_MAX_ROUNDS FORGE_QUEUE_LOCK_TRIES
 
   printf 'FORGE_PLATFORM=mock\n' >"$TMP/forge.env"
   export FORGE_CONFIG="$TMP/forge.env"
@@ -51,6 +51,13 @@ setup() {
   export FORGE_QUEUE_BASE_TIP="$TMP/tip.sh"
   export FORGE_QUEUE_MERGE_BUILDER="$TMP/build.sh"
   export FORGE_QUEUE_GATE="$TMP/gate.sh"
+
+  # The gate runs under a scrubbed environment (`env -i` + an allowlist), so
+  # the stub gate's own knobs have to be NAMED to reach it — which is the
+  # contract an operator's real gate uses too. Anything not listed here is
+  # gone, and "REQ-512: the gate does not inherit the caller's environment"
+  # below is what keeps that honest.
+  export FORGE_QUEUE_GATE_ENV="GATE_LOG STATUS_LOG STATUS_PROBE POISON POISON_INTERACTION ADVANCE_ONCE FORGE_MOCK_STATE FORGE_CONFIG FORGE_PLATFORM"
 }
 
 teardown() {
@@ -122,8 +129,11 @@ EOF
 
 # --- fixtures ----------------------------------------------------------------
 
+# mock_patch [jq-args...] <filter> — edit the simulated platform's record.
+# Extra jq arguments are passed through, so a fixture can bind an id it only
+# learns at runtime (--arg id "$ids") instead of splicing it into the filter.
 mock_patch() {
-  jq "$1" "$FORGE_MOCK_STATE" >"$TMP/patch.json"
+  jq "$@" "$FORGE_MOCK_STATE" >"$TMP/patch.json"
   mv "$TMP/patch.json" "$FORGE_MOCK_STATE"
 }
 
@@ -159,7 +169,10 @@ enqueue_all() {
 }
 
 gate_executions() {
-  grep -c . "$GATE_LOG" 2>/dev/null || echo 0
+  # `grep -c` exits 1 on a zero count, so a `|| echo 0` fallback printed BOTH
+  # grep's 0 and the fallback's — an unusable "0\n0" exactly when the count
+  # being asserted was zero, i.e. in every "the gate never ran" assertion.
+  awk 'END {print NR}' "$GATE_LOG"
 }
 
 queue_json() {
@@ -329,19 +342,36 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
 # ---------------------------------------------------------------------------
 # Eligibility — the queue is not a way around a gate
 # ---------------------------------------------------------------------------
+#
+# The bar MIRRORS the port's landing gate (docs/forge-port.md § The landing
+# gate), because that gate is the platform truth and is what will actually
+# refuse: `changes_requested` and an unreadable review are refused here,
+# `none`/`pending`/`approved` are accepted here, exactly as they are there.
+# Inventing a stricter code-host bar in the queue would refuse every change in
+# a repository whose ruleset requires zero approving reviews — this one's does
+# — while claiming to enforce a review nobody configured.
 
-@test "REQ-512: a change that has not satisfied its mandatory review is refused, with the reason" {
+@test "REQ-512: a change with no code-host approval is accepted and integrated, like the landing gate accepts it" {
   mock_seed
+  # No native queue, so the change really MERGES here rather than being handed
+  # to a platform queue — "accepted" is asserted all the way to the outcome.
+  fixture_no_native_queue
+  # NO review of any kind on the platform: the verdict is `none`, which is what
+  # every change in a zero-required-approvals repository reports.
   mock_patch '.seed_reviews = []'
   ids="$(propose_changes 1)"
 
   run bash "$QUEUE" enqueue $ids --work-item "AB#901"
-  [ "$status" -eq 3 ]
-  grep -q "refusing to queue proposal" <<<"$output"
-  grep -q "mandatory review is not satisfied" <<<"$output"
-  grep -q "not a way around a gate" <<<"$output"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(queue_json | jq -r '.depth')" -eq 1 ]
 
-  [ "$(queue_json | jq -r '.depth')" -eq 0 ]
+  # …and it integrates, gates and all — the acceptance is not a paper one.
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(gate_executions)" -eq 1 ]
+  [ "$(outcome_for $ids)" = "merged" ]
 }
 
 @test "REQ-512: a change whose reviewer requested changes is refused by name" {
@@ -351,7 +381,25 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
 
   run bash "$QUEUE" enqueue $ids
   [ "$status" -eq 3 ]
+  grep -q "refusing to queue proposal" <<<"$output"
   grep -q "a reviewer requested changes" <<<"$output"
+  grep -q "not a way around a gate" <<<"$output"
+  [ "$(queue_json | jq -r '.depth')" -eq 0 ]
+}
+
+@test "REQ-512: a change whose review cannot be read is refused — an unreadable review is not an approval" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  # The platform's record for this proposal is shaped so that the review
+  # verdict cannot be computed: get_reviews FAILS rather than answering. The
+  # queue must treat that as a refusal, never as a silent pass.
+  mock_patch '.proposals |= with_entries(.value.reviews = "unreadable-by-construction")'
+
+  run bash "$QUEUE" enqueue $ids
+  echo "$output"
+  [ "$status" -eq 3 ]
+  grep -q "refusing to queue proposal" <<<"$output"
+  grep -q "could not be read" <<<"$output"
   [ "$(queue_json | jq -r '.depth')" -eq 0 ]
 }
 
@@ -502,6 +550,293 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
 }
 
 # ---------------------------------------------------------------------------
+# What the gate WAS, and what it could see
+# ---------------------------------------------------------------------------
+
+@test "REQ-512: the gate command is announced before it runs and recorded with its result" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  # Announced VERBATIM, before the first execution. "the gates ran" is not a
+  # checkable claim unless a reader can see which command that was.
+  grep -qF "mandatory gate: ${FORGE_QUEUE_GATE}" <<<"$output"
+  # Both overridden seams are named as overrides, so a stubbed builder can
+  # never masquerade as the built-in one.
+  grep -qF "built by an OVERRIDE" <<<"$output"
+  grep -qF "$FORGE_QUEUE_MERGE_BUILDER" <<<"$output"
+  grep -qF "resolved by an OVERRIDE" <<<"$output"
+  grep -qF "$FORGE_QUEUE_BASE_TIP" <<<"$output"
+
+  # …and written down with the result, not only shouted at a terminal nobody
+  # kept.
+  run jq -r '.gate_runs[0]' "$FORGE_QUEUE_STATE"
+  echo "$output"
+  [ "$(jq -r '.gate_runs[0].gate' "$FORGE_QUEUE_STATE")" = "$FORGE_QUEUE_GATE" ]
+  [ "$(jq -r '.gate_runs[0].builder' "$FORGE_QUEUE_STATE")" = "$FORGE_QUEUE_MERGE_BUILDER" ]
+  [ "$(jq -r '.gate_runs[0].tip_source' "$FORGE_QUEUE_STATE")" = "$FORGE_QUEUE_BASE_TIP" ]
+  [ "$(jq -r '.gate_runs[0].verdict' "$FORGE_QUEUE_STATE")" = "pass" ]
+}
+
+@test "REQ-512: the gate does not inherit the caller's environment" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+
+  # The gate EXECUTES code from changes nobody has merged yet. A credential in
+  # the drain's environment must not be part of what that code can read.
+  cat >"$TMP/canary-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'canary=%s\n' "${FORGE_TOKEN_CANARY:-absent}" >>"$GATE_LOG"
+printf 'named=%s\n' "${DELIBERATELY_PASSED:-absent}" >>"$GATE_LOG"
+EOF
+  chmod +x "$TMP/canary-gate.sh"
+
+  FORGE_TOKEN_CANARY="super-secret" \
+  DELIBERATELY_PASSED="on-purpose" \
+  FORGE_QUEUE_GATE_ENV="GATE_LOG DELIBERATELY_PASSED" \
+  FORGE_QUEUE_GATE="$TMP/canary-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "gate log:"; cat "$GATE_LOG"
+  # The unnamed variable did not survive the scrub…
+  grep -qx "canary=absent" "$GATE_LOG"
+  ! grep -q "super-secret" "$GATE_LOG"
+  # …and the one an operator NAMED did, because a gate that can see nothing
+  # can do nothing.
+  grep -qx "named=on-purpose" "$GATE_LOG"
+}
+
+# ---------------------------------------------------------------------------
+# Unit selection is queue ORDER, not a filter over the whole queue
+# ---------------------------------------------------------------------------
+
+@test "REQ-512: a unit stops at the first entry targeting a different branch" {
+  mock_seed
+  fixture_native_batching
+  bash "$PORT" create_branch release --from main >/dev/null
+  echo body >"$TMP/body.md"
+
+  # Offered in this order: A->main, B->release, C->main, D->main.
+  local i ids=""
+  for i in 1 2 3 4; do
+    bash "$PORT" create_branch "feat/m${i}" --from main >/dev/null
+  done
+  a="$(bash "$PORT" propose_change feat/m1 --base main    --title a --body-file "$TMP/body.md")"
+  b="$(bash "$PORT" propose_change feat/m2 --base release --title b --body-file "$TMP/body.md")"
+  c="$(bash "$PORT" propose_change feat/m3 --base main    --title c --body-file "$TMP/body.md")"
+  d="$(bash "$PORT" propose_change feat/m4 --base main    --title d --body-file "$TMP/body.md")"
+  enqueue_all "$a" "$b" "$c" "$d"
+
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "gate log:"; cat "$GATE_LOG"
+  # The FIRST unit is [A] alone. C and D also target main, but B — offered
+  # before them — does not, and taking C and D first would quietly reorder the
+  # queue around the change that was offered second.
+  [ "$(cut -d'|' -f1 "$GATE_LOG" | head -1)" = "$a" ]
+  [ "$(cut -d'|' -f2 "$GATE_LOG" | head -1)" = "main" ]
+  # Nothing starves: B is next, then C and D batch together behind it.
+  [ "$(cut -d'|' -f1 "$GATE_LOG" | sed -n 2p)" = "$b" ]
+  [ "$(cut -d'|' -f1 "$GATE_LOG" | sed -n 3p)" = "$c $d" ]
+  [ "$(bash "$QUEUE" outcomes | jq '[.[] | select(.outcome == "merged" or .outcome == "enqueued")] | length')" -eq 4 ]
+}
+
+# ---------------------------------------------------------------------------
+# The proposal can change under the queue between gating and landing
+# ---------------------------------------------------------------------------
+
+@test "REQ-512: a proposal retargeted after it was gated is ejected, not landed" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  bash "$PORT" create_branch release --from main >/dev/null
+  mock_patch '.attempts = []'
+  # Retargeted on the platform AFTER it was queued: what the queue gated (a
+  # merge onto main) is not what merging it would now do.
+  mock_patch --arg id "$ids" '.proposals[$id].target_branch = "release"'
+
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  grep -q "EJECTED ${ids}" <<<"$output"
+  grep -q "retargeted from 'main' to 'release'" <<<"$output"
+
+  [ "$(outcome_for $ids)" = "rejected" ]
+  # Nothing was landed, and the gate DID run — this is a refusal at the last
+  # step, not a queue that never got there.
+  [ "$(gate_executions)" -eq 1 ]
+  ops="$(mock_attempt_ops)"
+  echo "calls reaching the platform: $ops"
+  ! grep -q 'land' <<<"$ops"
+}
+
+@test "REQ-512: a proposal that stopped being open after it was gated is ejected, not landed" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+  # Somebody merged (or closed) it by hand while it sat in the queue.
+  mock_patch --arg id "$ids" '.proposals[$id].state = "merged"'
+
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  grep -q "EJECTED ${ids}" <<<"$output"
+  grep -q "not open, since it was queued" <<<"$output"
+
+  [ "$(outcome_for $ids)" = "rejected" ]
+  ops="$(mock_attempt_ops)"
+  echo "calls reaching the platform: $ops"
+  ! grep -q 'land' <<<"$ops"
+}
+
+# ---------------------------------------------------------------------------
+# One queue per REPOSITORY, not per worktree
+# ---------------------------------------------------------------------------
+
+@test "REQ-512: parallel runners in linked worktrees share one queue, and integrate as one unit" {
+  mock_seed
+  fixture_native_batching
+  # The default state path is the thing under test, so the override goes away.
+  unset FORGE_QUEUE_STATE
+
+  local repo="$TMP/wt-repo"
+  git init -q -b main "$repo"
+  git -C "$repo" config user.email queue@example.invalid
+  git -C "$repo" config user.name queue
+  echo base >"$repo/base.txt"
+  git -C "$repo" add -A && git -C "$repo" commit -qm base
+  git -C "$repo" worktree add -q -b wt-a "$TMP/wt-a" main
+  git -C "$repo" worktree add -q -b wt-b "$TMP/wt-b" main
+
+  ids="$(propose_changes 2)"
+  # shellcheck disable=SC2086
+  set -- $ids
+
+  # Two runners, two worktrees, one change each — the Phase 4c case.
+  run bash -c "cd '$TMP/wt-a' && bash '$QUEUE' enqueue '$1' --work-item AB#901"
+  echo "$output"; [ "$status" -eq 0 ]
+  run bash -c "cd '$TMP/wt-b' && bash '$QUEUE' enqueue '$2' --work-item AB#902"
+  echo "$output"; [ "$status" -eq 0 ]
+
+  # ONE state file, in the main checkout, for the whole repository. Two files
+  # would mean two private queues that never batch and never block each other.
+  local found
+  found="$(find "$repo" "$TMP/wt-a" "$TMP/wt-b" -name 'integration-queue.json' 2>/dev/null | wc -l | tr -d ' ')"
+  echo "state files found: $found"
+  find "$repo" "$TMP/wt-a" "$TMP/wt-b" -name 'integration-queue.json' 2>/dev/null
+  [ "$found" -eq 1 ]
+  [ -f "$repo/.claude/integration-queue.json" ]
+
+  # …and the second runner can SEE the first runner's change: depth 2 read
+  # from the other worktree.
+  run bash -c "cd '$TMP/wt-b' && bash '$QUEUE' status"
+  echo "$output"
+  [ "$(jq -r '.depth' <<<"$output")" -eq 2 ]
+
+  # One integration, from either worktree, gates both as ONE unit — which is
+  # the whole economy of a shared queue.
+  run bash -c "cd '$TMP/wt-a' && bash '$QUEUE' integrate"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  echo "gate log:"; cat "$GATE_LOG"
+  [ "$(gate_executions)" -eq 1 ]
+  for id in $ids; do
+    grep -qw "$id" <<<"$(cut -d'|' -f1 "$GATE_LOG" | head -1)"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# The writer lock, and the state file it protects
+# ---------------------------------------------------------------------------
+
+@test "REQ-512: a runner that cannot take the lock is told WHO holds it, and how to wait longer" {
+  mock_seed
+  ids="$(propose_changes 1)"
+
+  # A lock left by another runner, with the owner record that runner writes.
+  mkdir -p "${FORGE_QUEUE_STATE}.lock"
+  printf 'pid=4242 host=other-machine since=2026-09-21T00:00:00Z\n' \
+    >"${FORGE_QUEUE_STATE}.lock/owner"
+
+  FORGE_QUEUE_LOCK_TRIES=2 run bash "$QUEUE" enqueue $ids
+  echo "$output"
+  [ "$status" -ne 0 ]
+  grep -q "held by another runner" <<<"$output"
+  # WHO. "Something holds it" is indistinguishable from "a crash left a
+  # directory behind", and those have opposite remedies.
+  grep -q "pid=4242" <<<"$output"
+  grep -q "other-machine" <<<"$output"
+  # …and the budget is named, because the normal reason to wait longer is that
+  # the holder is running a slow gate, not that anything is wrong.
+  grep -q "FORGE_QUEUE_LOCK_TRIES" <<<"$output"
+}
+
+@test "REQ-512: taking the lock does not discard the caller's own EXIT trap" {
+  # queue.sh is sourced by other harness code; a sourced library that
+  # overwrites its caller's EXIT trap silently disables that caller's cleanup.
+  run bash -c "
+    source '$QUEUE' >/dev/null 2>&1
+    trap 'echo CALLER-CLEANUP-RAN' EXIT
+    _queue_lock
+    echo \"locked=\$_QUEUE_LOCK_DIR\"
+  "
+  echo "$output"
+  [ "$status" -eq 0 ]
+  grep -q "CALLER-CLEANUP-RAN" <<<"$output"
+  # …and the queue's own cleanup still ran too: the lock is gone.
+  [ ! -d "${FORGE_QUEUE_STATE}.lock" ]
+}
+
+@test "REQ-512: a symlinked state file is refused rather than written through" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  local victim="$TMP/somebody-elses-file"
+  printf 'do not truncate me\n' >"$victim"
+  rm -f "$FORGE_QUEUE_STATE"
+  ln -s "$victim" "$FORGE_QUEUE_STATE"
+
+  run bash "$QUEUE" enqueue $ids
+  echo "$output"
+  [ "$status" -ne 0 ]
+  grep -q "symbolic link" <<<"$output"
+  # The file the link pointed at is untouched.
+  [ "$(cat "$victim")" = "do not truncate me" ]
+}
+
+@test "REQ-512: values read back out of the state file are re-validated before use" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # The state file is a file: another process writes it, and an operator can
+  # edit it. Validating only at the door validates the wrong copy.
+  mock_patch '.attempts = []'
+  jq '.entries[0].source_branch = "--upload-pack=touch /tmp/pwned"' "$FORGE_QUEUE_STATE" >"$TMP/poisoned"
+  mv "$TMP/poisoned" "$FORGE_QUEUE_STATE"
+
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -ne 0 ]
+  grep -q "unusable ref" <<<"$output"
+  [ "$(gate_executions)" -eq 0 ]
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+}
+
+# ---------------------------------------------------------------------------
 # Observability
 # ---------------------------------------------------------------------------
 
@@ -604,12 +939,18 @@ git_branch_with() {
   git -C "$GITREPO" checkout -q main
 }
 
+# The builder takes COMMIT IDS, never branch names — a clone rewrites the
+# source's refs/heads/* into refs/remotes/origin/*, so a name resolved inside
+# the clone can point somewhere else entirely. These helpers resolve in the
+# real fixture repository, which is where the queue resolves too.
+git_sha() { git -C "$GITREPO" rev-parse "$1"; }
+
 @test "REQ-512: the default builder really produces base plus every change in the unit" {
   git_fixture
   git_branch_with feat/one one.txt hello
   git_branch_with feat/two two.txt world
 
-  run bash -c "cd '$GITREPO' && source '$QUEUE' >/dev/null 2>&1; _queue_git_build '$TMP/w' main feat/one feat/two"
+  run bash -c "cd '$GITREPO' && source '$QUEUE' >/dev/null 2>&1; _queue_git_build '$TMP/w' $(git_sha main) $(git_sha feat/one) $(git_sha feat/two)"
   echo "$output"
   [ "$status" -eq 0 ]
   tree="$(tail -1 <<<"$output")"
@@ -626,11 +967,110 @@ git_branch_with() {
   git_branch_with feat/one shared.txt mine
   git_branch_with feat/two shared.txt yours
 
-  run bash -c "cd '$GITREPO' && source '$QUEUE' >/dev/null 2>&1; _queue_git_build '$TMP/w' main feat/one feat/two"
+  run bash -c "cd '$GITREPO' && source '$QUEUE' >/dev/null 2>&1; _queue_git_build '$TMP/w' $(git_sha main) $(git_sha feat/one) $(git_sha feat/two)"
   echo "$output"
   # 3 is the queue's "this set does not combine" code — distinct from a gate
   # failure, because the remedy is a rebase, not a fix.
   [ "$status" -eq 3 ]
+}
+
+# A repository whose LOCAL main and origin/main have diverged, with a stale
+# remote-tracking ref on top — i.e. every checkout that has been worked in for
+# more than five minutes.
+#
+#   origin/main : A ──> C          (pushed by someone else)
+#   local  main : A ──> B          (a local commit, never pushed)
+#   refs/remotes/origin/main       (still at A until something fetches)
+#
+# What merges is C + the change. Anything that gates B + the change, or A + the
+# change, is gating a tree that will never exist.
+git_divergent_fixture() {
+  UPSTREAM="$TMP/upstream.git"
+  GITREPO="$TMP/local"
+  local seed="$TMP/seed"
+  git init -q --bare -b main "$UPSTREAM"
+  git init -q -b main "$seed"
+  git -C "$seed" config user.email queue@example.invalid
+  git -C "$seed" config user.name queue
+  echo A >"$seed/base.txt"
+  git -C "$seed" add -A && git -C "$seed" commit -qm A
+  git -C "$seed" remote add origin "$UPSTREAM"
+  git -C "$seed" push -q origin main
+
+  git clone -q "$UPSTREAM" "$GITREPO"
+  git -C "$GITREPO" config user.email queue@example.invalid
+  git -C "$GITREPO" config user.name queue
+
+  # The change being integrated, branched from A.
+  git -C "$GITREPO" checkout -q -b feat/x main
+  echo change >"$GITREPO/x.txt"
+  git -C "$GITREPO" add -A && git -C "$GITREPO" commit -qm x
+  git -C "$GITREPO" checkout -q main
+
+  # B: local-only, never pushed.
+  echo B >>"$GITREPO/base.txt"
+  git -C "$GITREPO" add -A && git -C "$GITREPO" commit -qm B
+
+  # C: pushed to origin by somebody else. This checkout has not fetched it, so
+  # its refs/remotes/origin/main still says A.
+  echo C >"$seed/origin-only.txt"
+  git -C "$seed" add -A && git -C "$seed" commit -qm C
+  git -C "$seed" push -q origin main
+}
+
+@test "REQ-512: the default base tip and the default builder agree, and gate what origin will merge into" {
+  git_divergent_fixture
+  # BOTH defaults, together: no tip stub, no builder stub. This is the pair
+  # that ships.
+  unset FORGE_QUEUE_BASE_TIP FORGE_QUEUE_MERGE_BUILDER
+  export FORGE_QUEUE_STATE="$TMP/queue.json"
+  cat >"$FORGE_QUEUE_STATE" <<JSON
+{"version":1,"mode":"","mode_reason":"","batching":"auto","batching_reason":"",
+ "entries":[{"id":"p1","work_item":"AB#901","source_branch":"feat/x",
+             "target_branch":"main","strategy":"squash","state":"queued","enqueued_at":"now"}],
+ "outcomes":[],"gate_runs":[]}
+JSON
+
+  # The gate reports the tree it was handed: its HEAD's parents and its files.
+  cat >"$TMP/reporting-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+{ echo "tip=$FORGE_QUEUE_GATED_TIP"
+  echo "parents=$(git rev-list --parents -n 1 HEAD)"
+  echo "base=$(tr '\n' ',' <base.txt)"
+  ls
+} >"$REPORT"
+EOF
+  chmod +x "$TMP/reporting-gate.sh"
+  export FORGE_QUEUE_GATE="bash $TMP/reporting-gate.sh"
+  export REPORT="$TMP/report.txt"
+  export FORGE_QUEUE_GATE_ENV="REPORT"
+
+  local origin_main local_main
+  # What origin/main REALLY is — read from the upstream, not from this
+  # checkout's opinion of it.
+  origin_main="$(git -C "$UPSTREAM" rev-parse main)"
+  local_main="$(git -C "$GITREPO" rev-parse refs/heads/main)"
+  [ "$origin_main" != "$local_main" ]
+
+  run bash -c "cd '$GITREPO' && source '$QUEUE' >/dev/null 2>&1; _queue_gate_set unit main p1"
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "gate report:"; cat "$REPORT"
+  # 1. The tip the queue recorded is origin/main's commit — it FETCHED to find
+  #    it, because this checkout's remote-tracking ref was two commits stale.
+  grep -qx "tip=${origin_main}" "$REPORT"
+  # 2. The tree the gate actually ran in is a merge whose FIRST parent is that
+  #    same commit — not the local branch that happens to share the name.
+  grep -qE "^parents=[0-9a-f]+ ${origin_main}( |\$)" "$REPORT"
+  # 3. And by content, which survives any refactor of the ids: origin's
+  #    commit is in the tree, the local-only commit's content is NOT, and the
+  #    change being integrated is.
+  grep -qx "origin-only.txt" "$REPORT"
+  grep -qx "x.txt" "$REPORT"
+  grep -qx "base=A," "$REPORT"
+  # …and the recorded tip is the one the state file kept, too.
+  [ "$(jq -r '.gate_runs[0].base_tip' "$FORGE_QUEUE_STATE")" = "$origin_main" ]
 }
 
 # ---------------------------------------------------------------------------
@@ -650,25 +1090,62 @@ setup_file() {
     "home/settings.base.json" "settings.json" \
     "home/skills/drain/SKILL.md" "home/skills/drain/references/change-flow.md" \
     "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
-    "tests/harness/integration-queue.bats"
+    "tests/harness/integration-queue.bats" "tests/harness/forge-conformance.bats"
 }
 
-# @falsifies section:Integration queue: nothing lands outside it
-@test "REQ-512: validate-config.sh fails when a change is landed outside the queue" {
-  local parent sandbox
+# plant_and_validate <relative-path> <content> — plant one bypass spelling in a
+# fresh sandbox and report what validate-config.sh did about it. Prints the
+# run's output; returns its exit status.
+plant_and_validate() {
+  local rel="$1" content="$2" parent sandbox rc=0
   parent="$(mktemp -d)"
   sandbox="$parent/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$sandbox"
-
-  # A landing call site planted where the drain's publishing step used to have
-  # one. The gate is real only if THIS makes it red.
-  printf '\n```sh\nbash "$FORGE" land_proposal "$proposal_id" --strategy squash\n```\n' \
-    >>"$sandbox/home/skills/drain/references/change-flow.md"
-
-  run bash "$sandbox/scripts/validate-config.sh"
+  mkdir -p "$(dirname "$sandbox/$rel")"
+  printf '%s\n' "$content" >>"$sandbox/$rel"
+  bash "$sandbox/scripts/validate-config.sh" 2>&1 || rc=$?
   rm -rf "$parent"
+  return "$rc"
+}
 
-  [ "$status" -ne 0 ]
-  grep -qF "lands a change outside the integration queue" <<<"$output"
-  grep -qF "change-flow.md" <<<"$output"
+# ONE fixture per SPELLING, because the gate is only evidence for the shapes it
+# has actually been shown to catch. The first cut of this test planted the CLI
+# spelling alone, and a scan that caught only that would have passed it while
+# missing the sourced call — the very idiom queue.sh itself uses — and every
+# call site under tests/ and templates/, which it did not even look at.
+#
+# @falsifies section:Integration queue: nothing lands outside it
+@test "REQ-512: validate-config.sh fails when a change is landed outside the queue" {
+  local rel content out rc
+
+  # The four rows are: where it is planted | how it is spelled.
+  while IFS='|' read -r rel content; do
+    [ -n "$rel" ] || continue
+    rc=0
+    out="$(plant_and_validate "$rel" "$content")" || rc=$?
+    echo "--- planted in ${rel}: ${content}"
+    echo "$out" | grep -E "lands a change outside|^ok:   no landing call site" || true
+    [ "$rc" -ne 0 ]
+    grep -qF "lands a change outside the integration queue" <<<"$out"
+    grep -qF "$rel" <<<"$out"
+  done <<'FIXTURES'
+home/skills/drain/references/change-flow.md|bash "$FORGE" land_proposal "$proposal_id" --strategy squash
+home/skills/drain/references/change-flow.md|land_proposal "$proposal_id" --strategy squash
+scripts/drain-publish.sh|bash "${FORGE_PORT}" land_proposal "$proposal_id" --strategy squash
+tests/harness/planted-bypass.bats|  run bash "$PORT" land_proposal "$id" --strategy squash
+templates/publish-step.sh|bash ./scripts/forge/port.sh land_proposal "$1" --strategy squash
+FIXTURES
+}
+
+# The SOURCED spelling is the one worth spelling out on its own: the path and
+# the call are on DIFFERENT LINES, so a pattern that requires both on one line
+# reports "ok" over a file that lands changes outside the queue.
+@test "REQ-512: validate-config.sh fails on a sourced port with a bare landing call" {
+  local out rc=0
+  out="$(plant_and_validate "scripts/drain-publish.sh" \
+    "$(printf 'source scripts/forge/port.sh\nland_proposal "$proposal_id" --strategy squash\n')")" || rc=$?
+  echo "$out" | grep -E "lands a change outside|^ok:   no landing call site" || true
+  [ "$rc" -ne 0 ]
+  grep -qF "lands a change outside the integration queue" <<<"$out"
+  grep -qF "scripts/drain-publish.sh" <<<"$out"
 }

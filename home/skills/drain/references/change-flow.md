@@ -189,14 +189,15 @@ bash "$FORGE" propose_change "$branch" --base "$base" --title "$title" --body-fi
 bash "$FORGE" get_checks  "$proposal_id"
 bash "$FORGE" get_reviews "$proposal_id"
 
-# 6. OFFER the change to the integration queue. It refuses a change whose
-#    mandatory review is not satisfied, and says why.
-bash "$QUEUE" enqueue "$proposal_id" --work-item "AB#${id}"
+# 6. OFFER the change to the integration queue. It refuses a reviewer's veto,
+#    and a review it cannot read, and says which.
+bash scripts/forge/queue.sh enqueue "$proposal_id" --work-item "AB#${id}"
 
 # 7. integrate. The queue negotiates its own mode from the platform's declared
-#    capabilities, and reports the one in effect.
+#    capabilities, and reports the one in effect. Export the gate FIRST — the
+#    command below is spelled exactly as the permission entry expects.
 export FORGE_QUEUE_GATE='bash scripts/validate-config.sh && bats tests/'
-bash "$QUEUE" integrate
+bash scripts/forge/queue.sh integrate
 ```
 
 **Why step 3 is plain `git` and not a port call.** The forge port abstracts the
@@ -226,12 +227,15 @@ capability check live in the port, and a raw call ships an unsanitized title.
 
 ## The integration queue (AB#516 / REQ-512)
 
-`$QUEUE` = `scripts/forge/queue.sh`, else `~/.claude/forge/queue.sh`. It is not
-an adapter and not a port operation: it sits **above** the forge port and calls
-it. Steps 6–7 replace what used to be a direct landing call, and the port's
-landing operation is now called only from inside the queue —
-`validate-config.sh` § *Integration queue: nothing lands outside it* fails the
-build on any other call site.
+`scripts/forge/queue.sh`, in the repository being changed. It is not an adapter
+and not a port operation: it sits **above** the forge port and calls it, and it
+has **no `~/.claude` fallback** — unlike a port, it runs the *project's own*
+mandatory gate, so a copy from somewhere else would be gating the wrong thing.
+Steps 6–7 replace what used to be a direct landing call, and the port's landing
+operation is now called only from inside the queue — `validate-config.sh`
+§ *Integration queue: nothing lands outside it* fails the build on any other
+call site, whether it spells the call with a path, with a variable, or by
+sourcing the port and calling `land_proposal` bare.
 
 **Why the drain can no longer land directly.** The port's landing gate makes
 *one* landing safe. It gates the proposal's **own head**, which is a statement
@@ -241,14 +245,46 @@ change in the unit, rebuilt at integration time. A pass recorded against a base
 that has since advanced is discarded and re-gated, not reused.
 
 ```sh
-bash "$QUEUE" status     # queued changes, their order, the mode in effect
-bash "$QUEUE" mode       # just the negotiated mode
-bash "$QUEUE" outcomes   # the integration ledger: merged / enqueued / rejected
+bash scripts/forge/queue.sh status     # queued changes, order, mode in effect
+bash scripts/forge/queue.sh mode       # just the negotiated mode
+bash scripts/forge/queue.sh outcomes   # the ledger: merged / enqueued / rejected
 ```
 
 `status` answers **while `integrate` is running** — readers never take the
 queue's writer lock — so a stalled integration is inspectable rather than
 opaque.
+
+**One queue per repository, not per worktree.** The state file lives beside the
+**common** git directory (`<main checkout>/.claude/integration-queue.json`), so
+every linked worktree of the same repository offers changes to the *same* queue
+and contends for the *same* writer lock. That is the point: N parallel runners
+in N worktrees are what batching is for, and a per-worktree file would give
+each of them a private queue that batches with nobody.
+
+**What the base is resolved against.** Before each gate execution the queue
+runs `git fetch origin` and resolves the base and every source branch to
+**commit ids**, which is what the builder is handed. `origin/<base>` wins over
+a local branch of the same name: what merges is what the code host has, not
+what this checkout has not pushed yet.
+
+### Eligibility: the same bar the landing gate applies
+
+`enqueue` refuses a proposal whose review verdict is `changes_requested`, and
+one whose reviews **cannot be read** — the two refusals `land_proposal` makes
+(`docs/forge-port.md` § The landing gate). `none`, `pending` and `approved` are
+accepted, exactly as the port accepts them. The queue deliberately does **not**
+invent a stricter code-host bar: on a repository whose ruleset requires zero
+approving reviews every change reports `none`, and refusing those would block
+everything while enforcing a review nobody configured. The mandatory review in
+this process is the **local 2e battery** that runs before the change is
+proposed at all.
+
+### The proposal can change while it waits
+
+A queued proposal is re-read at landing time. If it was **retargeted** to a
+different branch, or is no longer **open**, it is ejected with that reason
+rather than landed: everything the gate proved is a statement about this change
+going onto *that* base, and both are the code host's to change after the fact.
 
 ### Modes, negotiated from declared capabilities
 
@@ -273,13 +309,27 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
 - **`FORGE_QUEUE_GATE` — required.** The project's mandatory bar, run with the
   working directory set to the prospective merged tree. Unset ⇒ the queue
   **refuses to integrate** (exit 65): a queue with no gate is a merge bypass.
+  It is **announced verbatim** before it first runs and recorded with every
+  gate result, so "the gates ran" stays a checkable claim.
+- **`FORGE_QUEUE_GATE_ENV`** — names of extra variables the gate may see. The
+  gate runs under `env -i` plus an allowlist (`PATH`, `HOME`, `TMPDIR`, the
+  locale, `FORGE_QUEUE_*`), because it **executes code from changes nobody has
+  merged yet**: the drain's forge credential is not part of what that code can
+  read unless an operator names it here. This is a scrub, not a sandbox — queue
+  only changes you would be willing to run.
 - `FORGE_QUEUE_BATCHING=off` forces `serialized`. `FORGE_QUEUE_MAX_BATCH`
   caps a harness batch (default 8). `FORGE_QUEUE_STRATEGY` defaults to squash.
+- `FORGE_QUEUE_STATE` overrides the state file's location.
+  `FORGE_QUEUE_LOCK_TRIES` (default 3000 ≈ 10 min, 0.2s apart) is how long a
+  second runner waits for the writer lock — the lock is held across a whole
+  gate execution, so raise it when the gate is slow rather than treating
+  contention as a failure. A refusal names the holder's pid and host.
 
 **`export` it, then invoke bare.** `home/settings.base.json` asks before every
-spelling of `queue.sh integrate`, and permission matching is prefix-based on
-the literal command string — `FORGE_QUEUE_GATE=… bash …/queue.sh integrate`
-does not match those entries and would skip the prompt.
+spelling of `bash scripts/forge/queue.sh integrate`, and permission matching is
+prefix-based on the literal command string — `FORGE_QUEUE_GATE=… bash
+scripts/forge/queue.sh integrate` does not match those entries and would skip
+the prompt.
 
 ### Exit codes, and what the drain does with them
 
@@ -298,8 +348,14 @@ reads `outcomes` and writes the rejection, and the reason, back to the source.
 
 ### When a batch fails
 
-The queue narrows the batch (halving, re-gating) until the offender is a single
-change, ejects **only** that change, and the rest stay queued and keep going.
+The queue takes units in **queue order**: up to `FORGE_QUEUE_MAX_BATCH`
+*consecutive* entries from the head that share the head's target branch,
+stopping at the first entry targeting anything else. `[A→main, B→release,
+C→main]` integrates `[A]`, then `[B]`, then `[C]` — never `[A, C]` ahead of the
+change that was offered before them.
+
+The queue narrows a failing batch (halving, re-gating) until the offender is a
+single change, ejects **only** that change, and the rest stay queued and keep going.
 If every narrowed subset passes on its own, the failure is an interaction
 between changes and there is no single offender: the queue says so and
 **degrades to serialized**, which localizes it to the change that actually

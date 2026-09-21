@@ -334,10 +334,16 @@ and gates the *prospective merged result* before invoking this operation.
 This operation gates the proposal's **own head**, which is a claim about a base
 that may have moved since — so it makes one landing safe, not many parallel
 ones. `scripts/validate-config.sh` § *Integration queue: nothing lands outside
-it* fails the build on any other call site, and the same four permission
-spellings exist for `queue.sh integrate`, because the queue calls this function
-in-process and no `port.sh land_proposal` command string is ever produced for
-the permission system to match. The queue is documented in
+it* fails the build on any other call site — spelled with a path, with a
+variable, or by sourcing this file and calling `land_proposal` bare — and the
+same four permission spellings exist for `bash scripts/forge/queue.sh
+integrate`, because the queue calls this function in-process and no `port.sh
+land_proposal` command string is ever produced for the permission system to
+match. The queue's **eligibility check mirrors the landing gate below** rather
+than inventing a stricter bar: it refuses `changes_requested` and an unreadable
+review, and accepts `none`/`pending`/`approved`, because this gate is the
+platform truth and accepting what it will refuse only defers the refusal until
+after a gate execution has been spent. The queue is documented in
 `home/skills/drain/references/change-flow.md` § The integration queue; it is a
 *caller*, not part of this contract, which is why it adds no operation here.
 
@@ -501,7 +507,11 @@ The simulated platform also models a branch **tip that moves when something
 merges into it** (AB#516). Without that, "the gates ran against what will
 actually merge" would be asserted against a constant: a result gated against a
 base the queue had already left would be indistinguishable from a fresh one,
-and the staleness check would be untestable.
+and the staleness check would be untestable. There is deliberately no
+`branch_tip` **read** operation — it is not in this contract, and the queue
+resolves a base tip through git (or through `FORGE_QUEUE_BASE_TIP`), never
+through the port. Adding one would mean a contract entry and a conformance
+test, not an adapter-private function nothing calls.
 
 Known limitation: the state file is read-then-written without locking, so the
 reference platform models licence gating, branch protection and a moving branch

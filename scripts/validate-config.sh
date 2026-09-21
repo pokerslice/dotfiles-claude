@@ -1605,14 +1605,48 @@ fi
 # direct route the queue replaced. It is deliberately a call-site pattern and
 # not a bare word, so prose that NAMES the operation (this comment, the
 # contract, a reference doc explaining what the queue calls) is not a finding.
+#
+# TWO spellings are matched, because a bypass has two shapes and the first cut
+# of this gate caught only one of them:
+#
+#   1. INVOKED:  `port.sh land_proposal`, `"$FORGE" land_proposal`,
+#      `"${FORGE_PORT}" land_proposal`, `"$PORT" land_proposal` — a path or
+#      ANY variable holding one, followed by the operation. The variable's
+#      name is not evidence: a bypass does not have to call its handle
+#      `$FORGE`, and matching only FORGE-ish names caught the polite spelling
+#      and missed the rest.
+#   2. SOURCED:  `source scripts/forge/port.sh` on one line and a bare
+#      `land_proposal "$id" …` on another. This is the idiom queue.sh itself
+#      uses, so it is not hypothetical — it is the cheapest possible bypass,
+#      and a pattern that required a path on the same line missed it entirely.
+#      Matched as a call in command position (line start, or after ; & | ( { or
+#      then/else/do), which is why `_adapter_land_proposal`, the function
+#      definition, and backticked prose are not findings.
+#
+# The exemptions are LITERAL FILENAMES, not a directory prefix. `scripts/forge/*`
+# exempted every adapter present and every one ever added — including any
+# adapter that decided to call the port's landing operation directly, which is
+# precisely the bypass. Only the three files that legitimately hold the string
+# are named.
 # -----------------------------------------------------------------------------
 echo "== Integration queue: nothing lands outside it =="
-queue_bypass_re='(port\.sh|FORGE"?\}?)[[:space:]]+land_proposal'
+queue_bypass_re='((port\.sh|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?)[[:space:]]+land_proposal)|((^|[;&|({]|[[:space:]](then|else|do))[[:space:]]*land_proposal[[:space:]])'
 queue_bypass=0
 while IFS= read -r -d '' f; do
   case "$f" in
-    scripts/forge/*) continue ;;              # the port itself, and the queue that calls it
-    scripts/validate-config.sh) continue ;;   # this file carries the scan pattern and the permission entries
+    # The port that DEFINES the operation, and the queue that is the one
+    # legitimate caller of it.
+    scripts/forge/port.sh|scripts/forge/queue.sh) continue ;;
+    # This file carries the scan pattern and the permission-entry strings.
+    scripts/validate-config.sh) continue ;;
+    # The queue's own suite PLANTS these spellings to prove this gate fails on
+    # them (tests/gate-falsification.manifest). A gate that fired on its own
+    # falsification fixtures could never be falsified.
+    tests/harness/integration-queue.bats) continue ;;
+    # The port's conformance suite CERTIFIES land_proposal, so it has to call
+    # it: that is the one place where a direct call is the point rather than a
+    # bypass. Named as a file, not waved through as a directory.
+    tests/harness/forge-conformance.bats) continue ;;
   esac
   n="$(grep -cE "$queue_bypass_re" "$f" 2>/dev/null || true)"
   [ "${n:-0}" -eq 0 ] && continue
@@ -1621,8 +1655,12 @@ while IFS= read -r -d '' f; do
   echo "      Offer the change to scripts/forge/queue.sh instead — see"
   echo "      home/skills/drain/references/change-flow.md § Publishing."
   queue_bypass=1
-done < <(find scripts home .github/workflows -type f \
-           \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
+# `tests` and `templates` are scanned too: a bypass planted in a test helper or
+# shipped in a project template reaches a default branch exactly as fast as one
+# in scripts/, and leaving them out left two open doors.
+done < <(find scripts home tests templates .github/workflows -type f \
+           \( -name '*.sh' -o -name '*.bash' -o -name '*.bats' -o -name '*.md' \
+              -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
 if [ "$queue_bypass" -eq 0 ]; then
   echo "ok:   no landing call site outside the integration queue"
 else
