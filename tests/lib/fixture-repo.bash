@@ -14,7 +14,13 @@
 # Usage, from a *.bats file's setup_file()/setup():
 #   load '../lib/fixture-repo'
 #   setup_file() { fixture_repo_build_template "$REPO_ROOT" "$BATS_FILE_TMPDIR/template" "scripts/install.sh"; }
-#   setup()      { fixture_repo_copy "$BATS_FILE_TMPDIR/template" "$SCRATCH_REPO"; }
+#   setup()      {
+#     local parent; parent="$(mktemp -d)"
+#     SCRATCH_REPO="$parent/repo"   # never independently created/removed — no
+#                                   # mktemp-then-rmdir TOCTOU window for
+#                                   # something else to occupy the name first
+#     fixture_repo_copy "$BATS_FILE_TMPDIR/template" "$SCRATCH_REPO"
+#   }
 #
 # Tests that mutate the fixture (git config, file writes, moves) each get
 # their own copy — that mutation is the point of the test — but sourcing all
@@ -42,19 +48,27 @@ fixture_repo_build_template() {
 
 # fixture_repo_copy TEMPLATE_DIR DEST_DIR
 #
-# DEST_DIR must not already exist (its parent must). Prefers a copy-on-write
-# duplicate — APFS clonefile (macOS `cp -c`) or a filesystem-level reflink
-# (`cp --reflink=auto`, Linux btrfs/xfs) — and falls back to a plain
-# recursive copy everywhere else. Either way the result is a fully
-# independent directory: mutating it (git config, file writes) never touches
-# the template.
+# DEST_DIR must not already exist (its parent must, and must not be shared
+# with anything concurrent — see the mktemp-child-dir usage note above).
+# Prefers a copy-on-write duplicate — APFS clonefile (macOS `cp -c`) or a
+# filesystem-level reflink (`cp --reflink=auto`, Linux btrfs/xfs) — and falls
+# back to a plain recursive copy everywhere else. Either way the result is a
+# fully independent directory: mutating it (git config, file writes) never
+# touches the template. Each attempt is torn down before the next: a `cp -c`
+# that fails partway still creates DEST_DIR, and `cp -R` into an
+# already-existing directory nests the source one level deeper
+# (DEST_DIR/basename(TEMPLATE_DIR)) instead of populating it — leaving that
+# behind would make the failure invisible instead of loud.
 fixture_repo_copy() {
   local template_dir="$1" dest_dir="$2"
+  rm -rf "$dest_dir"
   if cp -c -R "$template_dir" "$dest_dir" 2>/dev/null; then
     return 0
   fi
+  rm -rf "$dest_dir"
   if cp --reflink=auto -a "$template_dir" "$dest_dir" 2>/dev/null; then
     return 0
   fi
+  rm -rf "$dest_dir"
   cp -a "$template_dir" "$dest_dir"
 }

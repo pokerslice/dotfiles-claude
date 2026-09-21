@@ -21,7 +21,7 @@ setup() {
 }
 
 teardown() {
-  [ -n "${V2_REPO:-}" ] && rm -rf "$V2_REPO"
+  [ -n "${V2_PARENT:-}" ] && rm -rf "$V2_PARENT"
   true
 }
 
@@ -42,9 +42,12 @@ setup_file() {
     "scripts/validate-config.sh" ".claude/gate.json"
 }
 
+# AB#540/L1: fresh child name under a just-created mktemp dir, not
+# `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing the
+# directory and fixture_repo_copy recreating it.
 setup_v2_fixture() {
-  V2_REPO="$(mktemp -d)"; V2_REPO="$(cd -P "$V2_REPO" && pwd)"
-  rmdir "$V2_REPO"
+  V2_PARENT="$(mktemp -d)"; V2_PARENT="$(cd -P "$V2_PARENT" && pwd)"
+  V2_REPO="$V2_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$V2_REPO"
 }
 

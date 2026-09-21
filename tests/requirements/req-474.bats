@@ -22,14 +22,18 @@ setup() {
   # plain `pwd` REPO_DIR even when the symlink legitimately points at the repo.
   FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
-  SCRATCH_REPO="$(mktemp -d)"; SCRATCH_REPO="$(cd -P "$SCRATCH_REPO" && pwd)"
-  rmdir "$SCRATCH_REPO"
+  # AB#540/L1: a fresh, never-shared child name under a just-created mktemp
+  # dir, not `mktemp -d` followed by `rmdir` — the latter has a TOCTOU window
+  # between removing the directory and fixture_repo_copy recreating it where
+  # something else could occupy the name first.
+  SCRATCH_PARENT="$(mktemp -d)"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
+  SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
 }
 
 teardown() {
   [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
-  [ -n "${SCRATCH_REPO:-}" ] && rm -rf "$SCRATCH_REPO"
+  [ -n "${SCRATCH_PARENT:-}" ] && rm -rf "$SCRATCH_PARENT"
   [ -n "${ELSEWHERE:-}" ] && rm -rf "$ELSEWHERE"
   true
 }
