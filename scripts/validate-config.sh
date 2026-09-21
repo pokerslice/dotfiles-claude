@@ -1579,4 +1579,158 @@ else
   fail=1
 fi
 
+# -----------------------------------------------------------------------------
+# REQ-543 (AB#546): a gate — hook or validate-config.sh section — is not
+# evidence that anything is enforced until something has been shown to make it
+# FAIL. Seven "passes that proved nothing" reached review before this was a
+# gate itself: a check with no failing fixture cannot tell "detects the bad
+# shape" from "never runs" from "runs and always says ok". This section is
+# the mechanical backstop — it does not write falsification artifacts, it
+# only proves every enforcement mechanism HAS one, either as real evidence
+# (checked, not trusted — see below) or as a named debt on a shrinking
+# allowlist.
+#
+# tests/gate-falsification.manifest is the single source of truth; see its
+# header for the full format and the have/lack split. What follows is the
+# mechanical reader.
+# -----------------------------------------------------------------------------
+
+echo "== Enforcement gates carry a falsification artifact (REQ-543) =="
+FALSIFICATION_MANIFEST="tests/gate-falsification.manifest"
+
+# gate_falsification_check <gates-file> <manifest-file>
+#   <gates-file>    newline-separated gate ids to require coverage for
+#   <manifest-file> the pipe-separated manifest (see the header comment in
+#                   tests/gate-falsification.manifest for the format)
+#
+# THE SINGLE SOURCE OF TRUTH for "is this set of gates fully covered by this
+# manifest", used by BOTH the real check below AND its own recursive negative
+# control. A control that re-implements this logic inline instead of calling
+# the real function can stay green after the real function regresses — that
+# is the exact AB#535 shape, and sharing one function forecloses it here too.
+#
+# Prints ok:/FAIL: lines to stdout; returns 0 if every gate is covered
+# (present exactly once, as 'covered' with a verifiable evidence anchor, or
+# 'allowlisted' with a work-item id) and the manifest names no gate that
+# doesn't exist. Returns 1 otherwise.
+gate_falsification_check() {
+  local gates_file="$1" manifest_file="$2"
+  local rc=0
+  local gid mstatus evidence anchor
+
+  if [ ! -f "$manifest_file" ]; then
+    echo "FAIL: falsification manifest '$manifest_file' not found"
+    return 1
+  fi
+
+  # Every manifest line must be well-formed and, if it claims coverage, the
+  # evidence it points at must actually exist — a manifest is only as honest
+  # as the check that reads it back.
+  while IFS='|' read -r gid mstatus evidence anchor; do
+    case "$gid" in ''|'#'*) continue ;; esac
+    case "$mstatus" in
+      covered)
+        if [ ! -f "$evidence" ]; then
+          echo "FAIL: $gid — manifest evidence file '$evidence' does not exist"
+          rc=1
+        elif ! grep -qF "$anchor" "$evidence" 2>/dev/null; then
+          echo "FAIL: $gid — manifest anchor text not found in $evidence: $anchor"
+          rc=1
+        else
+          echo "ok:   $gid — covered ($evidence: $anchor)"
+        fi
+        ;;
+      allowlisted)
+        case "$evidence" in
+          AB\#[0-9]*) echo "ok:   $gid — allowlisted, back-fill $evidence" ;;
+          *) echo "FAIL: $gid — allowlisted without a work-item id (got '$evidence')"; rc=1 ;;
+        esac
+        ;;
+      *)
+        echo "FAIL: $gid — manifest status '$mstatus' is neither 'covered' nor 'allowlisted'"
+        rc=1
+        ;;
+    esac
+  done < "$manifest_file"
+
+  # Duplicate gate ids in the manifest are as much a lie as a missing one: the
+  # second line silently shadows whichever line record-verification-style
+  # tooling reads first.
+  local dupes
+  dupes="$(grep -v '^[[:space:]]*#' "$manifest_file" | grep -v '^[[:space:]]*$' \
+    | cut -d'|' -f1 | LC_ALL=C sort | LC_ALL=C uniq -d)"
+  if [ -n "$dupes" ]; then
+    while IFS= read -r d; do
+      [ -n "$d" ] && echo "FAIL: gate id '$d' appears more than once in $manifest_file"
+    done <<<"$dupes"
+    rc=1
+  fi
+
+  # Every gate this run discovered must appear in the manifest exactly once,
+  # and every manifest entry must name a gate that still exists — the same
+  # two-sided discipline the board- and forge-port access allowlists already
+  # use above (an unmatched allowlist entry is itself a failure).
+  local manifest_ids discovered_ids
+  manifest_ids="$(grep -v '^[[:space:]]*#' "$manifest_file" | grep -v '^[[:space:]]*$' \
+    | cut -d'|' -f1 | LC_ALL=C sort -u)"
+  discovered_ids="$(LC_ALL=C sort -u "$gates_file")"
+
+  while IFS= read -r gid; do
+    [ -n "$gid" ] || continue
+    echo "FAIL: gate '$gid' has no entry in $manifest_file — neither covered nor allowlisted"
+    rc=1
+  done < <(comm -23 <(printf '%s\n' "$discovered_ids") <(printf '%s\n' "$manifest_ids"))
+
+  while IFS= read -r gid; do
+    [ -n "$gid" ] || continue
+    echo "FAIL: $manifest_file names gate '$gid', which no longer exists — delete the entry"
+    rc=1
+  done < <(comm -13 <(printf '%s\n' "$discovered_ids") <(printf '%s\n' "$manifest_ids"))
+
+  return "$rc"
+}
+
+# Discover today's real gates: every home/hooks/*.sh except lib.sh, and every
+# named `== ... ==` section in THIS script (grepped from its own source, so a
+# new section that ships without a manifest line fails this gate the same run
+# it was added — there is no separate step to "remember" to register it).
+real_gates="$(mktemp)"
+find home/hooks -name '*.sh' ! -name 'lib.sh' -exec basename {} .sh \; \
+  | sed 's/^/hook:/' >>"$real_gates"
+grep -E '^echo "== .* =="$' "${BASH_SOURCE[0]}" \
+  | sed -E 's/^echo "== (.*) =="$/section:\1/' >>"$real_gates"
+
+if gfc_out="$(gate_falsification_check "$real_gates" "$FALSIFICATION_MANIFEST")"; then
+  covered_n="$(printf '%s\n' "$gfc_out" | grep -c '^ok:.*— covered')"
+  allow_n="$(printf '%s\n' "$gfc_out" | grep -c '^ok:.*— allowlisted')"
+  printf '%s\n' "$gfc_out"
+  echo "ok:   every discovered gate ($covered_n covered, $allow_n allowlisted) has a falsification-manifest entry"
+else
+  printf '%s\n' "$gfc_out"
+  fail=1
+fi
+rm -f "$real_gates"
+
+# Recursive negative control (REQ-543 requires the meta-check to falsify
+# itself too): build a SYNTHETIC gate list carrying one gate id the synthetic
+# manifest never mentions, and a synthetic manifest that is otherwise
+# well-formed. gate_falsification_check must reject it, naming the orphan
+# gate — if it doesn't, the coverage requirement above is unverified, exactly
+# the shape REQ-543 exists to close off.
+fixture_gates="$(mktemp)"
+fixture_manifest="$(mktemp)"
+printf 'section:fixture gate with no control\n' >"$fixture_gates"
+printf '# fixture manifest deliberately omits the gate above\n' >"$fixture_manifest"
+if fixture_out="$(gate_falsification_check "$fixture_gates" "$fixture_manifest")"; then
+  echo "FAIL: recursive negative control did not fire — gate_falsification_check accepted a gate with no manifest entry"
+  fail=1
+elif grep -qF "gate 'section:fixture gate with no control' has no entry" <<<"$fixture_out"; then
+  echo "ok:   recursive negative control — a gate with no manifest entry is flagged, not silently passed"
+else
+  echo "FAIL: recursive negative control fired for the wrong reason:"
+  printf '%s\n' "$fixture_out" | sed 's/^/      /'
+  fail=1
+fi
+rm -f "$fixture_gates" "$fixture_manifest"
+
 exit "$fail"
