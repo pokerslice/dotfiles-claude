@@ -51,8 +51,8 @@ rather than invoking `az boards` or the azure-devops MCP directly:
 
 ```sh
 source scripts/boards/port.sh
-create_item Story "My story title" State=New
-update_item 123 State=InDevelopment
+create_item Story "My story title" --field State=New
+update_item 123 --state InDevelopment
 link_items 456 789 Parent
 query_ready                 # uses configured project/component from board.env
 claim_item 123 orchestrator-1

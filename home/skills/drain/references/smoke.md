@@ -71,8 +71,8 @@ released, or that the second item gets a fresh worktree and a fresh marker.
 
 ```sh
 B=~/.claude/boards/port.sh
-bash "$B" create_item Story "Add a greeting to src/core/seed.txt" State=New
-bash "$B" create_item Story "Record the greeting's origin in src/core/seed.txt" State=New
+bash "$B" create_item Story "Add a greeting to src/core/seed.txt" --field State=New
+bash "$B" create_item Story "Record the greeting's origin in src/core/seed.txt" --field State=New
 bash "$B" query_ready          # expect both ids
 jq . .claude/mock-board.json   # expect both items, state New
 ```

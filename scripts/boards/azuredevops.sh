@@ -144,25 +144,35 @@ _azdo_add_op() {
 # _azdo_join_ops — combine one JSON object per argument into a JSON array.
 # Usage: _azdo_join_ops "$op1" "$op2" ...
 _azdo_join_ops() {
-  local IFS=$'\n'
   printf '%s\n' "$@" | jq -s -c '.'
 }
 
 # http_get — wrapper for GET requests with status classification
 # Usage: http_get <url> <output_file> <context_description>
 # Returns: 0 (success), 1 (skip), 2 (error)
+#
+# curl's own exit status (as opposed to the HTTP status captured via -w) is
+# checked explicitly: under `set -e`, an unguarded failing command
+# substitution assignment (`http_status="$(curl ...)"`) aborts the function
+# immediately with no diagnostic — a silent bare exit rather than a reported
+# error (see _adapter_create_item for the fuller rationale).
 http_get() {
   local url="$1"
   local output_file="$2"
   local context="$3"
 
-  local http_status
+  local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
     # PAT basic auth
-    http_status="$(curl -s -w '%{http_code}' -o "$output_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$url")"
+    http_status="$(curl -s -w '%{http_code}' -o "$output_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$url")" || curl_rc=$?
   else
     # AAD bearer token
-    http_status="$(curl -s -w '%{http_code}' -o "$output_file" -H "$_AZDO_AUTH_HEADER" "$url")"
+    http_status="$(curl -s -w '%{http_code}' -o "$output_file" -H "$_AZDO_AUTH_HEADER" "$url")" || curl_rc=$?
+  fi
+
+  if [ "$curl_rc" -ne 0 ]; then
+    echo "  ERROR: curl failed during GET for $context (curl exit $curl_rc); request did not complete: $url" >&2
+    return 2
   fi
 
   classify_http_status "$http_status" "$context"
@@ -171,6 +181,8 @@ http_get() {
 # http_patch — wrapper for PATCH requests with status classification
 # Usage: http_patch <url> <json_data> <context_description>
 # Returns: 0 (success), 1 (skip), 2 (error)
+#
+# curl's own exit status is checked explicitly — see http_get above.
 http_patch() {
   local url="$1"
   local data="$2"
@@ -180,7 +192,7 @@ http_patch() {
   response_file="$(mktemp)"
   trap 'rm -f "${response_file:-}"' RETURN
 
-  local http_status
+  local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
     # PAT basic auth
     http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
@@ -188,7 +200,7 @@ http_patch() {
       -u :"${AZURE_DEVOPS_EXT_PAT}" \
       -H "Content-Type: application/json-patch+json" \
       -d "$data" \
-      "$url")"
+      "$url")" || curl_rc=$?
   else
     # AAD bearer token
     http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
@@ -196,7 +208,53 @@ http_patch() {
       -H "$_AZDO_AUTH_HEADER" \
       -H "Content-Type: application/json-patch+json" \
       -d "$data" \
-      "$url")"
+      "$url")" || curl_rc=$?
+  fi
+
+  if [ "$curl_rc" -ne 0 ]; then
+    echo "  ERROR: curl failed during PATCH for $context (curl exit $curl_rc); request did not complete: $url" >&2
+    return 2
+  fi
+
+  classify_http_status "$http_status" "$context"
+}
+
+# http_post — wrapper for POST requests with status classification
+# Usage: http_post <url> <content_type> <json_data> <output_file> <context_description>
+# Returns: 0 (success), 1 (skip), 2 (error)
+#
+# curl's own exit status is checked explicitly — see http_get above. Shared
+# by every POST call site in this adapter (WIQL queries, add_comment) so the
+# capture-and-diagnose logic exists exactly once.
+http_post() {
+  local url="$1"
+  local content_type="$2"
+  local data="$3"
+  local output_file="$4"
+  local context="$5"
+
+  local http_status curl_rc=0
+  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
+    # PAT basic auth
+    http_status="$(curl -s -w '%{http_code}' -o "$output_file" \
+      -X POST \
+      -u :"${AZURE_DEVOPS_EXT_PAT}" \
+      -H "Content-Type: $content_type" \
+      -d "$data" \
+      "$url")" || curl_rc=$?
+  else
+    # AAD bearer token
+    http_status="$(curl -s -w '%{http_code}' -o "$output_file" \
+      -X POST \
+      -H "$_AZDO_AUTH_HEADER" \
+      -H "Content-Type: $content_type" \
+      -d "$data" \
+      "$url")" || curl_rc=$?
+  fi
+
+  if [ "$curl_rc" -ne 0 ]; then
+    echo "  ERROR: curl failed during POST for $context (curl exit $curl_rc); request did not complete: $url" >&2
+    return 2
   fi
 
   classify_http_status "$http_status" "$context"
@@ -717,25 +775,9 @@ _adapter_query_ready() {
   response_file="$(mktemp)"
   trap 'rm -f "${response_file:-}"' RETURN
 
-  local http_status
-  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
-      -H "Content-Type: application/json" \
-      -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
-  else
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -H "$_AZDO_AUTH_HEADER" \
-      -H "Content-Type: application/json" \
-      -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
-  fi
-
   local rc=0
-  classify_http_status "$http_status" "query ready stories" || rc=$?
+  http_post "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}" \
+    "application/json" "$query_payload" "$response_file" "query ready stories" || rc=$?
   if [ "$rc" -ne 0 ]; then
     return "$rc"
   fi
@@ -790,25 +832,9 @@ _adapter_query_stale_claims() {
   response_file="$(mktemp)"
   trap 'rm -f "${response_file:-}"' RETURN
 
-  local http_status
-  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
-      -H "Content-Type: application/json" \
-      -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?timePrecision=true&api-version=${AZDO_API_VERSION}")"
-  else
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -H "$_AZDO_AUTH_HEADER" \
-      -H "Content-Type: application/json" \
-      -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?timePrecision=true&api-version=${AZDO_API_VERSION}")"
-  fi
-
   local rc=0
-  classify_http_status "$http_status" "query stale claims" || rc=$?
+  http_post "${azdo_base_url}/wit/wiql?timePrecision=true&api-version=${AZDO_API_VERSION}" \
+    "application/json" "$query_payload" "$response_file" "query stale claims" || rc=$?
   if [ "$rc" -ne 0 ]; then
     return "$rc"
   fi
@@ -959,25 +985,9 @@ _adapter_query() {
   response_file="$(mktemp)"
   trap 'rm -f "${response_file:-}"' RETURN
 
-  local http_status
-  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
-      -H "Content-Type: application/json" \
-      -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
-  else
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -H "$_AZDO_AUTH_HEADER" \
-      -H "Content-Type: application/json" \
-      -d "$query_payload" \
-      "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}")"
-  fi
-
   local rc=0
-  classify_http_status "$http_status" "WIQL query" || rc=$?
+  http_post "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}" \
+    "application/json" "$query_payload" "$response_file" "WIQL query" || rc=$?
   if [ "$rc" -ne 0 ]; then
     return "$rc"
   fi
@@ -1105,12 +1115,18 @@ _adapter_delete_item() {
   [ -n "$destroy" ] && del_url="${del_url}&destroy=true"
 
   local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
-  local http_status
+  local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -u :"${AZURE_DEVOPS_EXT_PAT}" "$del_url")"
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -u :"${AZURE_DEVOPS_EXT_PAT}" "$del_url")" || curl_rc=$?
   else
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -H "$_AZDO_AUTH_HEADER" "$del_url")"
+    http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -H "$_AZDO_AUTH_HEADER" "$del_url")" || curl_rc=$?
   fi
+
+  if [ "$curl_rc" -ne 0 ]; then
+    echo "  ERROR: curl failed while deleting work item ${id} (curl exit $curl_rc); request did not complete: $del_url" >&2
+    return 2
+  fi
+
   classify_http_status "$http_status" "delete work item ${id}"
 }
 
@@ -1136,27 +1152,5 @@ _adapter_add_comment() {
   payload="$(jq -n --arg t "$text" '{text: $t}')"
 
   local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
-  local http_status curl_rc=0
-  if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
-      -H "Content-Type: application/json" \
-      -d "$payload" \
-      "$comment_url")" || curl_rc=$?
-  else
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
-      -X POST \
-      -H "$_AZDO_AUTH_HEADER" \
-      -H "Content-Type: application/json" \
-      -d "$payload" \
-      "$comment_url")" || curl_rc=$?
-  fi
-
-  if [ "$curl_rc" -ne 0 ]; then
-    echo "  ERROR: curl failed while adding comment to work item $work_item_id (curl exit $curl_rc)" >&2
-    return 2
-  fi
-
-  classify_http_status "$http_status" "add comment to work item $work_item_id"
+  http_post "$comment_url" "application/json" "$payload" "$response_file" "add comment to work item $work_item_id"
 }
