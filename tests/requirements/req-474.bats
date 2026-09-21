@@ -6,6 +6,14 @@
 # fixtures that delete or replace a projection target can't touch anything
 # real.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+load '../lib/fixture-repo'
+
+# AB#540: built once per file (see tests/lib/fixture-repo.bash) instead of
+# git-cloning per test; the install.sh overlay still applies, so a
+# working-tree fix reads as green and a working-tree regression as red.
+setup_file() {
+  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" "scripts/install.sh"
+}
 
 setup() {
   # Canonicalise (cd -P): mktemp hands back /var/folders/... and macOS' /var
@@ -15,11 +23,8 @@ setup() {
   FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
   SCRATCH_REPO="$(mktemp -d)"; SCRATCH_REPO="$(cd -P "$SCRATCH_REPO" && pwd)"
-  git clone -q --no-hardlinks "$REPO_ROOT" "$SCRATCH_REPO"
-  # git clone copies COMMITTED state, so without this the suite would exercise
-  # HEAD's installer rather than the one being edited — a working-tree fix would
-  # still read as red, and a working-tree regression as green.
-  cp "$REPO_ROOT/scripts/install.sh" "$SCRATCH_REPO/scripts/install.sh"
+  rmdir "$SCRATCH_REPO"
+  fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
 }
 
 teardown() {
