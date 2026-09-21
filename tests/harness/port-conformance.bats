@@ -541,10 +541,27 @@ EOF
   # answered "nothing is registered" instead of "unknown, assume registered",
   # anything that DOES consult it (the conformance suite, future tooling)
   # would silently stop guarding.
-  # azuredevops/create_item (AB#528) is a real registered row; github/query was
-  # fixed under AB#526 and its row removed, so it is now a confirmed-clear case.
-  [ "$(board_deviation_registered azuredevops create_item; echo $?)" -eq 0 ]
+  # The positive case uses a FIXTURE register, not the live one: every live
+  # operation-specific row is a tracked defect that eventually gets fixed and
+  # removed (github/query went with AB#526, azuredevops/create_item with
+  # AB#528), so a test pinned to a live row breaks each time a bug is fixed —
+  # the churn AB#537 exists to end. The fixture row is permanent by design.
+  local fixture="${BATS_TEST_TMPDIR}/fixture-contract.md"
+  cat >"$fixture" <<'FIXTURE'
+<!-- contract:deviations:begin -->
+
+| Adapter | Operation | Contract requires | Observed | Disposition |
+|---|---|---|---|---|
+| `mock` | frobnicate | a permanent fixture row | this row never ships in the real register | Test fixture only (AB#537); the operation does not exist. |
+
+<!-- contract:deviations:end -->
+FIXTURE
+  run env BOARD_CONTRACT_DOC="$fixture" bash -c \
+    'source scripts/boards/contract.sh; board_deviation_registered mock frobnicate'
+  [ "$status" -eq 0 ] || { echo "a genuinely registered fixture row answered 'clear'"; return 1; }
+  # Confirmed-clear cases against the LIVE register: both fixed rows stay gone.
   [ "$(board_deviation_registered github query; echo $?)" -ne 0 ]
+  [ "$(board_deviation_registered azuredevops create_item; echo $?)" -ne 0 ]
 
   # With the anchors renamed, the register cannot be read — and the answer must
   # become "registered" (refuse), not "clear".
