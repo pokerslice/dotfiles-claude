@@ -900,6 +900,35 @@ else
   fail=1
 fi
 
+# TAP puts everything after the first '#' on a result line into a comment,
+# and a genuine SKIP or TODO directive ("# skip ...", "# TODO ...") lives
+# there too. bats emits the test's own name verbatim before that '#', so a
+# test whose NAME itself contains '#' produces a TAP line
+# record-verification.sh's parser cannot safely tell apart from a real
+# directive (AB#533) — the parser alone has no way to distinguish
+# "description that happens to end in '# skip'" from "this test was actually
+# skipped" (and without this lint, that ambiguity runs the other way too: a
+# passing test merely described with a literal '# skip' in its name would be
+# spuriously scored as unverified). Forbid the character at the source
+# instead of trying to out-parse it downstream.
+echo "== Test-name TAP-comment contract (record-verification.sh parser) =="
+hash_contract=0
+while IFS= read -r -d '' f; do
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    if [[ "$name" == *"#"* ]]; then
+      echo "FAIL: $f: test name \"$name\" contains '#', which TAP renders as a comment/directive"
+      echo "      record-verification.sh cannot distinguish a name ending in '# skip'-shaped text from a genuine skip directive"
+      hash_contract=1
+    fi
+  done < <(grep -oE '@test "[^"]*"' "$f" | sed -E 's/^@test "//; s/"$//')
+done < <(find "$req_bats_dir" -name '*.bats' -print0 2>/dev/null)
+if [ "$hash_contract" -eq 0 ]; then
+  echo "ok:   no @verifies test name under $req_bats_dir contains '#'"
+else
+  fail=1
+fi
+
 # =============================================================================
 # Board port contract (AB#514 — REQ-509, REQ-510, REQ-524)
 # =============================================================================
