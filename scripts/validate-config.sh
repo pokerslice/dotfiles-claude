@@ -1620,8 +1620,15 @@ fi
 #      uses, so it is not hypothetical — it is the cheapest possible bypass,
 #      and a pattern that required a path on the same line missed it entirely.
 #      Matched as a call in command position (line start, or after ; & | ( { or
-#      then/else/do), which is why `_adapter_land_proposal`, the function
-#      definition, and backticked prose are not findings.
+#      then/else/do — those three at line start as well as mid-line, since a
+#      wrapped `if` puts `then` in column one), which is why
+#      `_adapter_land_proposal`, the function definition, and backticked prose
+#      are not findings.
+#
+# Residual, documented rather than chased: this matches SPELLINGS, so a call
+# assembled at runtime — `eval "land_proposal $id …"` — is invisible to it. A
+# pattern that tried to catch arbitrary string construction would match prose
+# and stop being trusted, which is worse than a named gap.
 #
 # The exemptions are LITERAL FILENAMES, not a directory prefix. `scripts/forge/*`
 # exempted every adapter present and every one ever added — including any
@@ -1630,7 +1637,7 @@ fi
 # are named.
 # -----------------------------------------------------------------------------
 echo "== Integration queue: nothing lands outside it =="
-queue_bypass_re='((port\.sh|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?)[[:space:]]+land_proposal)|((^|[;&|({]|[[:space:]](then|else|do))[[:space:]]*land_proposal[[:space:]])'
+queue_bypass_re='((port\.sh|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?)[[:space:]]+land_proposal)|((^|[;&|({]|(^|[[:space:]])(then|else|do))[[:space:]]*land_proposal[[:space:]])'
 queue_bypass=0
 while IFS= read -r -d '' f; do
   case "$f" in

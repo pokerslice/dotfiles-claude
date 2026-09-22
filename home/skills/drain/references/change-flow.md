@@ -313,10 +313,17 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
   gate result, so "the gates ran" stays a checkable claim.
 - **`FORGE_QUEUE_GATE_ENV`** — names of extra variables the gate may see. The
   gate runs under `env -i` plus an allowlist (`PATH`, `HOME`, `TMPDIR`, the
-  locale, `FORGE_QUEUE_*`), because it **executes code from changes nobody has
-  merged yet**: the drain's forge credential is not part of what that code can
-  read unless an operator names it here. This is a scrub, not a sandbox — queue
-  only changes you would be willing to run.
+  locale, `FORGE_QUEUE_*` except `FORGE_QUEUE_STATE`), because it **executes
+  code from changes nobody has merged yet**. Be precise about what that buys:
+  - **removed** — every exported variable not on the allowlist: API tokens,
+    `SSH_AUTH_SOCK`, whatever the drain or your shell exported.
+  - **not removed** — the gate runs **as your user, with your `$HOME`** and a
+    working `PATH`. **File-backed credentials remain reachable**: `gh` and `az`
+    find their own config and keyring (`gh auth status` succeeds under the
+    scrub), `~/.ssh` is readable, so is `~/.claude/secrets.env`.
+
+  It is a **scrub, not a sandbox** — queue only changes you would be willing to
+  run.
 - `FORGE_QUEUE_BATCHING=off` forces `serialized`. `FORGE_QUEUE_MAX_BATCH`
   caps a harness batch (default 8). `FORGE_QUEUE_STRATEGY` defaults to squash.
 - `FORGE_QUEUE_STATE` overrides the state file's location.
@@ -330,6 +337,18 @@ spelling of `bash scripts/forge/queue.sh integrate`, and permission matching is
 prefix-based on the literal command string — `FORGE_QUEUE_GATE=… bash
 scripts/forge/queue.sh integrate` does not match those entries and would skip
 the prompt.
+
+**Residual, stated because the instruction above creates it.** Exporting the
+gate is what keeps the invocation promptable — and it is also what moves the
+gate *definition* outside the string anyone is prompted about. So: **the gate
+command is chosen by whoever exports it, unprompted.** The ask entry covers the
+*invocation*, not the gate; approving the prompt is not approval of the bar
+that will run. What exists today is an **after-the-fact audit record** — the
+queue announces the resolved gate verbatim before it first runs and writes it
+into `gate_runs[].gate` — so a wrong or empty bar is *detectable afterwards*,
+not *prevented beforehand*. The real fix is a default gate read from a
+**tracked artifact** in the repository rather than from the environment;
+filed as follow-up work: *tracked queue-gate artifact*.
 
 ### Exit codes, and what the drain does with them
 

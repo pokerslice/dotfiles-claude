@@ -57,7 +57,12 @@ setup() {
   # contract an operator's real gate uses too. Anything not listed here is
   # gone, and "REQ-512: the gate does not inherit the caller's environment"
   # below is what keeps that honest.
-  export FORGE_QUEUE_GATE_ENV="GATE_LOG STATUS_LOG STATUS_PROBE POISON POISON_INTERACTION ADVANCE_ONCE FORGE_MOCK_STATE FORGE_CONFIG FORGE_PLATFORM"
+  #
+  # FORGE_QUEUE_STATE is named here EXPLICITLY: it is excluded from the
+  # automatic FORGE_QUEUE_* forwarding (the gate has no business knowing where
+  # the ledger judging it lives), and the STATUS_PROBE gate needs it to read
+  # the queue mid-run. Naming it is exactly the escape hatch's purpose.
+  export FORGE_QUEUE_GATE_ENV="GATE_LOG STATUS_LOG STATUS_PROBE POISON POISON_INTERACTION ADVANCE_ONCE MOVE_AFTER_FIRST_READ FORGE_MOCK_STATE FORGE_CONFIG FORGE_PLATFORM FORGE_QUEUE_STATE"
 }
 
 teardown() {
@@ -117,6 +122,22 @@ for bad in ${POISON:-}; do
 done
 exit 0
 EOF
+
+  # A base tip that MOVES between the first reading and the next one — the
+  # window between "read the tip" and "build the tree on it". It prints the
+  # current tip, then (once) advances the branch, so the NEXT resolution
+  # answers differently.
+  cat >"$TMP/tip-moves-after-first-read.sh" <<'EOF'
+#!/usr/bin/env bash
+jq -r --arg b "$1" '.branch_tips[$b] // "none"' "$FORGE_MOCK_STATE"
+if [ -n "${MOVE_AFTER_FIRST_READ:-}" ] && [ ! -f "$MOVE_AFTER_FIRST_READ" ]; then
+  : >"$MOVE_AFTER_FIRST_READ"
+  tmp="$(mktemp)"
+  jq --arg b "$1" '.branch_tips[$b] = "tip-moved"' "$FORGE_MOCK_STATE" >"$tmp" \
+    && mv "$tmp" "$FORGE_MOCK_STATE"
+fi
+EOF
+  chmod +x "$TMP/tip-moves-after-first-read.sh"
 
   cat >"$TMP/failing-gate.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -337,6 +358,76 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
   [ "$(gate_executions)" -eq 2 ]
   [ "$(cut -d'|' -f3 "$GATE_LOG" | head -1)" = "tip-0" ]
   [ "$(cut -d'|' -f3 "$GATE_LOG" | tail -1)" = "tip-hijacked" ]
+}
+
+@test "REQ-512: the staleness check compares against the tip the unit was actually gated on" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+
+  # The tip moves once, in the window between a reading and the build that
+  # follows it. A queue that took its own reading BEFORE the build and compared
+  # against that would be comparing a tip nothing was ever gated on.
+  export FORGE_QUEUE_BASE_TIP="$TMP/tip-moves-after-first-read.sh"
+  MOVE_AFTER_FIRST_READ="$TMP/moved" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "gate log:"; cat "$GATE_LOG"
+  gated="$(cut -d'|' -f3 "$GATE_LOG" | head -1)"
+  echo "the first gate execution actually ran against: $gated"
+
+  # THE operand. The base the queue reports having left must be the base the
+  # gate ran on — not some other reading taken around the same time.
+  grep -q "advanced from ${gated} to " <<<"$output"
+  # Concretely, here: the build resolved the tip FIRST, so it gated tip-0 and
+  # the reading after it saw tip-moved.
+  [ "$gated" = "tip-0" ]
+  grep -q "advanced from tip-0 to tip-moved" <<<"$output"
+  # …and the ledger's record of that execution agrees with both.
+  [ "$(jq -r '.gate_runs[0].base_tip' "$FORGE_QUEUE_STATE")" = "$gated" ]
+}
+
+@test "REQ-512: a fetch that failed is recorded against the gate run, not only announced" {
+  git_fixture
+  # A real repository with an `origin` that cannot be reached: the fetch FAILS,
+  # rather than having nothing to do. Base resolution then uses refs that may
+  # already be behind, and the run says so — in the ledger, where a reader
+  # looking at the result afterwards can still see it.
+  git -C "$GITREPO" remote add origin "$TMP/does-not-exist.git"
+  git_branch_with feat/one one.txt hello
+  unset FORGE_QUEUE_BASE_TIP FORGE_QUEUE_MERGE_BUILDER
+  export FORGE_QUEUE_STATE="$TMP/queue.json"
+  cat >"$FORGE_QUEUE_STATE" <<JSON
+{"version":1,"mode":"","mode_reason":"","batching":"auto","batching_reason":"",
+ "entries":[{"id":"p1","work_item":"AB#901","source_branch":"feat/one",
+             "target_branch":"main","strategy":"squash","state":"queued","enqueued_at":"now"}],
+ "outcomes":[],"gate_runs":[]}
+JSON
+  export FORGE_QUEUE_GATE="true"
+
+  run bash -c "cd '$GITREPO' && source '$QUEUE' >/dev/null 2>&1; _queue_gate_set unit main p1"
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  grep -q "could not fetch 'origin'" <<<"$output"
+  grep -q "base_tip_stale: true" <<<"$output"
+  [ "$(jq -r '.gate_runs[0].base_tip_stale' "$FORGE_QUEUE_STATE")" = "true" ]
+  [ "$(jq -r '.gate_runs[0].verdict' "$FORGE_QUEUE_STATE")" = "pass" ]
+}
+
+@test "REQ-512: a run whose fetch succeeded is NOT recorded as stale" {
+  # The negative half: base_tip_stale must distinguish, or it says nothing.
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+
+  run bash "$QUEUE" integrate
+  [ "$status" -eq 0 ]
+  ! grep -q "could not fetch" <<<"$output"
+  [ "$(jq -r '.gate_runs[0].base_tip_stale' "$FORGE_QUEUE_STATE")" = "false" ]
 }
 
 # ---------------------------------------------------------------------------
@@ -595,6 +686,7 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
 #!/usr/bin/env bash
 printf 'canary=%s\n' "${FORGE_TOKEN_CANARY:-absent}" >>"$GATE_LOG"
 printf 'named=%s\n' "${DELIBERATELY_PASSED:-absent}" >>"$GATE_LOG"
+printf 'state=%s\n' "${FORGE_QUEUE_STATE:-absent}" >>"$GATE_LOG"
 EOF
   chmod +x "$TMP/canary-gate.sh"
 
@@ -613,6 +705,11 @@ EOF
   # …and the one an operator NAMED did, because a gate that can see nothing
   # can do nothing.
   grep -qx "named=on-purpose" "$GATE_LOG"
+  # FORGE_QUEUE_* is forwarded wholesale EXCEPT the ledger's own path: the gate
+  # is the thing being judged, and it is not handed the file holding the
+  # verdict. (Unnamed here — the suite's default GATE_ENV names it, because the
+  # status-probe gate genuinely needs it.)
+  grep -qx "state=absent" "$GATE_LOG"
 }
 
 # ---------------------------------------------------------------------------
@@ -1112,7 +1209,9 @@ plant_and_validate() {
 # has actually been shown to catch. The first cut of this test planted the CLI
 # spelling alone, and a scan that caught only that would have passed it while
 # missing the sourced call — the very idiom queue.sh itself uses — and every
-# call site under tests/ and templates/, which it did not even look at.
+# call site under tests/ and templates/, which it did not even look at. The
+# last row is `then` in COLUMN ONE, which a wrapped `if` produces and which the
+# mid-line-only version of this pattern walked straight past.
 #
 # @falsifies section:Integration queue: nothing lands outside it
 @test "REQ-512: validate-config.sh fails when a change is landed outside the queue" {
@@ -1134,6 +1233,7 @@ home/skills/drain/references/change-flow.md|land_proposal "$proposal_id" --strat
 scripts/drain-publish.sh|bash "${FORGE_PORT}" land_proposal "$proposal_id" --strategy squash
 tests/harness/planted-bypass.bats|  run bash "$PORT" land_proposal "$id" --strategy squash
 templates/publish-step.sh|bash ./scripts/forge/port.sh land_proposal "$1" --strategy squash
+scripts/drain-publish.sh|then land_proposal "$proposal_id" --strategy squash
 FIXTURES
 }
 

@@ -55,11 +55,25 @@
 # Second residual, of the same kind: the gate EXECUTES the merged result, which
 # means code from every change in the unit runs locally before anyone has
 # merged it. That is inherent — a gate that does not run the code proves
-# nothing — so it is bounded rather than denied: the gate runs under a scrubbed
-# environment (`env -i` plus the allowlist below), in a throwaway clone, and
-# never sees the caller's credentials unless an operator names them in
-# FORGE_QUEUE_GATE_ENV. It is NOT a sandbox. Queue only changes you would be
-# willing to run.
+# nothing — so it is bounded rather than denied, and the bound is stated
+# exactly, because a scrub oversold as a sandbox is worse than no scrub:
+#
+#   WHAT THE SCRUB REMOVES: every exported variable that is not on the
+#   allowlist below — API tokens, SSH_AUTH_SOCK, and anything else the drain
+#   or the operator's shell happened to export.
+#   WHAT IT DOES NOT: the gate runs AS YOUR USER, with YOUR $HOME and a working
+#   PATH, in a throwaway clone. FILE-BACKED CREDENTIALS REMAIN REACHABLE —
+#   `gh` and `az` find their own config and keyring, ~/.ssh is readable,
+#   ~/.claude/secrets.env is readable — and `gh auth status` succeeds under the
+#   scrub. So does anything else your user can do.
+#
+# It is a scrub, NOT a sandbox. Queue only changes you would be willing to run.
+#
+# Third residual, static rather than runtime: validate-config.sh's anti-bypass
+# scan matches call-site SPELLINGS, so a landing constructed at runtime —
+# `eval "land_proposal $id …"`, or a command assembled from fragments — is
+# invisible to it. Documented rather than chased: a pattern that tried to catch
+# arbitrary string construction would match prose and never be trusted.
 #
 # ---------------------------------------------------------------------------
 # ELIGIBILITY
@@ -391,6 +405,8 @@ _queue_lock() {
   done
   printf 'pid=%s host=%s since=%s\n' "$$" "$(hostname 2>/dev/null || echo '?')" "$(_queue_now)" \
     >"${lock}/owner" 2>/dev/null || true
+  # A fetch-failure flag belongs to THIS run, not to whatever the last one did.
+  rm -f "$(_queue_stale_marker)" 2>/dev/null || true
   _QUEUE_LOCK_DIR="$lock"
   _queue_trap_add '_queue_unlock'
   return 0
@@ -398,6 +414,7 @@ _queue_lock() {
 
 _queue_unlock() {
   if [ -n "$_QUEUE_LOCK_DIR" ]; then
+    rm -f "$(_queue_stale_marker)" 2>/dev/null || true
     rm -f "${_QUEUE_LOCK_DIR}/owner" 2>/dev/null || true
     rmdir "$_QUEUE_LOCK_DIR" 2>/dev/null || true
     _QUEUE_LOCK_DIR=""
@@ -553,12 +570,30 @@ _queue_repo_root() {
 # perfectly alive. A repository with no `origin` (every git fixture in the
 # tests, and a genuinely local repository) is not an error — there is simply
 # nothing to fetch.
+#
+# A fetch that FAILS (offline, credential expired, remote down) is a different
+# thing from one that had nothing to do, and it is RECORDED as well as
+# announced: the run continues against refs that may already be behind, so the
+# gate result is weaker than it looks, and an announcement that scrolled past
+# is not a record. The failure rides into every gate-run object of that run as
+# `base_tip_stale`, where a reader looking at the ledger afterwards can see it.
+#
+# The flag is a FILE, not a shell variable: _queue_fetch runs inside
+# `tip="$(_queue_base_tip …)"`, i.e. in a command-substitution subshell, so a
+# variable set there dies with it. Its lifetime is one locked run — cleared
+# when the writer lock is taken, removed when it is released.
+_queue_stale_marker() {
+  printf '%s.fetch-stale\n' "$(_queue_state_path)"
+}
+
 _queue_fetch() {
   local repo
   repo="$(_queue_repo_root)" || return 0
   git -C "$repo" remote get-url origin >/dev/null 2>&1 || return 0
   if ! git -C "$repo" fetch --quiet origin >/dev/null 2>&1; then
+    : >"$(_queue_stale_marker)" 2>/dev/null || true
     _queue_announce "WARNING: could not fetch 'origin' — base resolution is using refs that may already be stale"
+    _queue_announce "this run's gate results are recorded with base_tip_stale: true"
   fi
   return 0
 }
@@ -703,6 +738,10 @@ _queue_announce_gate() {
 # environment — the forge credential the drain was run with, board tokens,
 # whatever the operator's shell exports — is simply absent.
 #
+# What it does NOT do is make the gate safe: it still runs as this user, with
+# this $HOME and a working PATH, so gh/az config and keyrings, ~/.ssh and
+# anything else file-backed remain reachable. See the residual at the top.
+#
 # FORGE_QUEUE_GATE_ENV is the deliberate escape hatch, and it is a list of
 # NAMES: an operator whose gate needs a variable says which one, rather than
 # handing over the whole environment by default.
@@ -721,6 +760,12 @@ _queue_gate_env() {
     *) _QUEUE_GATE_ENV+=("PATH=/usr/bin:/bin:/usr/sbin:/sbin") ;;
   esac
   for n in ${!FORGE_QUEUE_*}; do
+    case "$n" in
+      # The ledger's location is not the gate's business. The gate is code the
+      # queue is JUDGING; handing it the path of the file that records the
+      # verdict is handing the defendant the minutes of the trial.
+      FORGE_QUEUE_STATE) continue ;;
+    esac
     eval "_QUEUE_GATE_ENV+=(\"${n}=\${${n}}\")"
   done
   for n in ${FORGE_QUEUE_GATE_ENV:-}; do
@@ -826,6 +871,11 @@ _queue_gate_set() {
   if [ "$rc" -eq 0 ]; then verdict="pass"; else verdict="fail"; fi
   _queue_record_gate "$purpose" "$ids" "$base" "$tip" "$verdict"
   if [ "$rc" -eq 0 ]; then
+    # The GATED TIP goes back to the caller on stdout. The staleness check must
+    # compare the base's tip now against the base this tree was actually built
+    # on — not against a separate reading taken before the build, which can
+    # already have been overtaken by the time the build resolved it.
+    printf '%s\n' "$tip"
     return 0
   fi
   return 1
@@ -836,16 +886,24 @@ _queue_gate_set() {
 # after the fact, and a run gated by `true` is indistinguishable from a run
 # gated by the project's bar. The two seams are recorded when — and only when —
 # they were overridden, so their absence means the built-in was used.
+#
+# `base_tip_stale` says the fetch FAILED for this run, so the base tip above is
+# whatever was already local and may be behind the code host. The result is
+# weaker than it looks, and a warning that scrolled past in a terminal is not a
+# record — the ledger has to be able to say so afterwards.
 _queue_record_gate() {
-  local purpose="$1" ids="$2" base="$3" tip="$4" verdict="$5"
+  local purpose="$1" ids="$2" base="$3" tip="$4" verdict="$5" stale=false
+  [ -f "$(_queue_stale_marker)" ] && stale=true
   _queue_update '.gate_runs += [
-      {purpose:$p, unit:$u, base:$b, base_tip:$t, verdict:$v, gate:$g, at:$at}
+      {purpose:$p, unit:$u, base:$b, base_tip:$t, verdict:$v, gate:$g,
+       base_tip_stale:$stale, at:$at}
       + (if $builder == "" then {} else {builder:$builder} end)
       + (if $tipsrc  == "" then {} else {tip_source:$tipsrc} end)
     ]' \
     --arg p "$purpose" --arg u "$ids" --arg b "$base" --arg t "$tip" \
     --arg v "$verdict" --arg at "$(_queue_now)" \
     --arg g "${FORGE_QUEUE_GATE:-}" \
+    --argjson stale "$stale" \
     --arg builder "${FORGE_QUEUE_MERGE_BUILDER:-}" \
     --arg tipsrc "${FORGE_QUEUE_BASE_TIP:-}"
 }
@@ -927,14 +985,17 @@ _queue_attribute() {
 
   _queue_announce "batch of ${n} failed — narrowing to attribute it (${#left[@]} then ${#right[@]})"
 
+  # >/dev/null: a passing gate prints the tip it gated on, and attribution is
+  # called from integrate's own stdout path — that JSON result is the caller's
+  # machine-readable answer and nothing else may land in it.
   rc=0
-  _queue_gate_set attribution "$base" "${left[@]}" || rc=$?
+  _queue_gate_set attribution "$base" "${left[@]}" >/dev/null || rc=$?
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${left[@]}"
     return 0
   fi
   rc=0
-  _queue_gate_set attribution "$base" "${right[@]}" || rc=$?
+  _queue_gate_set attribution "$base" "${right[@]}" >/dev/null || rc=$?
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${right[@]}"
     return 0
@@ -1254,7 +1315,11 @@ integrate() {
     local base="$_QUEUE_UNIT_BASE"
     local -a unit=()
     local u
+    # Word-split on purpose, GLOB-split never: `set -f` around it so an id that
+    # somehow contained a `*` could not expand against the working directory.
+    set -f
     for u in $_QUEUE_UNIT_IDS; do unit+=("$u"); done
+    set +f
 
     # Everything about this unit came out of a FILE that another process wrote
     # and an operator can edit, so it is re-validated before any of it reaches
@@ -1268,11 +1333,14 @@ integrate() {
 
     _queue_mark integrating "${unit[@]}"
 
-    local tip_before
-    tip_before="$(_queue_base_tip "$base")" || { _queue_unlock; return 1; }
-
+    # The gated tip comes OUT of the gate run. Taking a separate reading before
+    # it and comparing against that compared the wrong operand: the base can
+    # move between that reading and the one the build resolves, and then the
+    # check is about a tip nothing was ever gated on — reporting a stale base
+    # for a unit that was gated on the current one, and re-gating for nothing.
     rc=0
-    _queue_gate_set unit "$base" "${unit[@]}" || rc=$?
+    local gated_tip=""
+    gated_tip="$(_queue_gate_set unit "$base" "${unit[@]}")" || rc=$?
 
     if [ "$rc" -ne 0 ]; then
       _queue_mark queued "${unit[@]}"
@@ -1288,8 +1356,8 @@ integrate() {
     # that is not what will merge. It is discarded, not reused.
     local tip_after
     tip_after="$(_queue_base_tip "$base")" || { _queue_unlock; return 1; }
-    if [ "$tip_after" != "$tip_before" ]; then
-      _queue_announce "'${base}' advanced from ${tip_before} to ${tip_after} while [${_QUEUE_UNIT_IDS}] was gating"
+    if [ "$tip_after" != "$gated_tip" ]; then
+      _queue_announce "'${base}' advanced from ${gated_tip} to ${tip_after} while [${_QUEUE_UNIT_IDS}] was gating"
       _queue_announce "that result was against a stale base and is NOT sufficient to merge — re-gating against the new base"
       _queue_mark queued "${unit[@]}"
       continue
