@@ -209,7 +209,9 @@ bash scripts/forge/queue.sh enqueue "$proposal_id" --work-item "AB#${id}"
 
 # 7. integrate. The queue negotiates its own mode from the platform's declared
 #    capabilities, and reports the one in effect. Export the gate FIRST — the
-#    command below is spelled exactly as the permission entry expects.
+#    command below is spelled exactly as the permission entry expects. The bar
+#    must be host-valid and must not run the queue's own suite with the gate in
+#    env — see § Configuration, "The gate must be HOST-VALID and NON-SELF-REFERENTIAL".
 export FORGE_QUEUE_GATE='bash scripts/validate-config.sh && bats tests/'
 bash scripts/forge/queue.sh integrate
 ```
@@ -338,13 +340,39 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
 
   It is a **scrub, not a sandbox** — queue only changes you would be willing to
   run.
+- **The gate must be HOST-VALID and NON-SELF-REFERENTIAL.** It runs on the
+  machine performing the integration and its exit status is taken at face
+  value — a gate that cannot run reads as a change that failed the bar and is
+  ejected as a **false negative**. Two ways this bit in the AB#516 dogfood:
+  - **Host tooling the gate assumes exists.** `bats --jobs N` needs GNU
+    `parallel`; on a host without it, bats fails closed (0 tests, exit 1) and
+    the change is ejected as if the gate found a real failure. Do not put
+    parallelism the host may lack into the gate.
+  - **The queue's own suite, with the real gate in env.** The allowlist above
+    passes `FORGE_QUEUE_*` through, so `FORGE_QUEUE_GATE` is visible to whatever
+    the gate executes. A gate of `bats tests/` therefore re-runs
+    `tests/harness/integration-queue.bats`, which re-invokes the queue *with the
+    real gate inherited* — nested integrations, each running the full bar. Scope
+    the gate so it does not execute the queue's own tests, or unset
+    `FORGE_QUEUE_GATE` for that suite. (The env-leak itself is filed as a
+    queue-code follow-up; this note keeps the operator's gate out of the trap
+    meanwhile.)
 - `FORGE_QUEUE_BATCHING=off` forces `serialized`. `FORGE_QUEUE_MAX_BATCH`
   caps a harness batch (default 8). `FORGE_QUEUE_STRATEGY` defaults to squash.
 - `FORGE_QUEUE_STATE` overrides the state file's location.
   `FORGE_QUEUE_LOCK_TRIES` (default 3000 ≈ 10 min, 0.2s apart) is how long a
   second runner waits for the writer lock — the lock is held across a whole
   gate execution, so raise it when the gate is slow rather than treating
-  contention as a failure. A refusal names the holder's pid and host.
+  contention as a failure. A refusal names the holder's pid and host; if that
+  holder is **dead**, remove the lock as the message says. A subtler case has
+  bitten (AB#516): a background `integrate` can **outlive the session that
+  launched it** — the shell keeps running, re-parented — and go on holding the
+  lock while nobody drives it; the lock's release trap never fires because the
+  process is still alive. Then the holder pid is **live but orphaned**: confirm
+  it belongs to an ended session, terminate it, and only then remove the lock.
+  A stale holder is not always a dead one — this is the queue-lock analogue of
+  the stale-worktree-claim class `parallel.md` § One writer per workspace
+  governs for the marker.
 
 **`export` it, then invoke bare.** `home/settings.base.json` asks before every
 spelling of `bash scripts/forge/queue.sh integrate`, and permission matching is
