@@ -23,7 +23,10 @@ a mechanism (`gate-tracked-edit.sh`, `guard-default-branch.sh`,
 each by schema before use; `handoff.md` § Item fields defines how.
 
 **Ports.** `$BOARD` = `~/.claude/boards/port.sh` · `$FORGE` =
-`scripts/forge/port.sh`, else `~/.claude/forge/port.sh`. Domain results: **0**
+`scripts/forge/port.sh`, else `~/.claude/forge/port.sh`. The **integration
+queue** — `bash scripts/forge/queue.sh` — is not a port and has no fallback
+ladder: it ships **in the repo being changed**, because it runs that repo's own
+mandatory gate. It is the **only** route onto a default branch. Domain results: **0**
 success, **1** skip/already-claimed. Anything else — **2** unsupported,
 64/65 usage/fail-closed config, 127 missing, or the port absent — **STOP and
 hand the step to the operator.** Never substitute a raw code-host/board CLI:
@@ -119,17 +122,26 @@ is mechanically gated: main requires a PR and a green `quality` check (repo
 ruleset); `release.yml`'s `needs: quality` additionally blocks publishing.
 Rationale and AB#529 coordination: `change-flow.md` § Verification tiers.
 
-### 2f. Publish the branch, then propose
+### 2f. Publish, propose, then ENQUEUE — never land directly
 Run the full bar; green before push. A red bar re-opens 2c-2e for the fix —
 never a silent patch onto the branch being published. Push first, propose
 second; `propose_change` cannot see commits that exist only in the worktree.
-Exact commands and the `--base` derivation ladder: `change-flow.md` §
-Publishing. `--base` is **required** and never empty — an unset `origin/HEAD`
-must STOP the step, not silently produce `--base ""`.
+Then **enqueue** the proposal and run `bash scripts/forge/queue.sh integrate`:
+it negotiates its mode from the platform's declared capabilities and gates the
+**prospective merged result**, not the proposal head. Export
+`FORGE_QUEUE_GATE` first and invoke the command **exactly** as spelled here —
+permission matching is prefix-based on the literal string. Nothing else may
+land — `validate-config.sh` fails the build on any other call site. Commands,
+modes and the queue's configuration: `change-flow.md` §§ Publishing, The
+integration queue. `--base` is **required** and never empty — an unset
+`origin/HEAD` must STOP the step, not silently produce `--base ""`.
 
 ### 2g. Write back, then tear down
 Board state **and** the PR URL go back to the source; then remove the marker and
 `ExitWorktree` (`board-ops.md` § Write-back). Not done until the source says so.
+**Read `bash scripts/forge/queue.sh outcomes` first**: integration exits **4**
+when it ejected a change, and an ejected item is written back as **rejected,
+with the reason** — never delivered.
 
 ## 3. Loop
 

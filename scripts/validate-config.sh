@@ -167,18 +167,31 @@ Bash(bash scripts/forge/port.sh land_proposal:*)
 Bash(bash ./scripts/forge/port.sh land_proposal:*)
 Bash(scripts/forge/port.sh land_proposal:*)
 Bash(./scripts/forge/port.sh land_proposal:*)
+Bash(bash scripts/forge/queue.sh integrate:*)
+Bash(bash ./scripts/forge/queue.sh integrate:*)
+Bash(scripts/forge/queue.sh integrate:*)
+Bash(./scripts/forge/queue.sh integrate:*)
 Bash(az boards work-item delete:*)
 Bash(git push --force:*)
 Bash(git push --force-with-lease:*)
 ASK
-  # The four forge entries are not decoration. `Bash(gh pr merge:*)` asks before
-  # a merge spelled the vendor's way — but the forge port spells the SAME
+  # The eight forge entries are not decoration. `Bash(gh pr merge:*)` asks
+  # before a merge spelled the vendor's way — but the forge port spells the SAME
   # action `port.sh land_proposal`, which that pattern does not match. Routing
   # merges through the port would otherwise have silently removed the prompt
   # that guards the default branch, and guard-default-branch.sh does not see it
   # either (it judges git commands, and this one is a bash invocation). Every
   # spelling is listed because permission matching is prefix-based on the
   # literal command string.
+  #
+  # AB#516 adds the same four spellings for `queue.sh integrate`, for exactly
+  # the same reason one layer up: the integration queue calls the port's
+  # landing operation IN-PROCESS (it sources port.sh), so a merge driven by the
+  # queue never produces a `port.sh land_proposal` command string for the
+  # permission system to match. Without these entries, moving the drain onto
+  # the queue would have removed the prompt a second time — the identical
+  # regression, in the identical place, one refactor later. `enqueue` is
+  # deliberately NOT listed: offering a change merges nothing.
 
   if jq -e '.hooks.PreToolUse | type == "array" and length > 0' "$base" >/dev/null 2>&1; then
     echo "ok:   $base defines a hooks.PreToolUse block"
@@ -1575,6 +1588,88 @@ for a in "${forge_access_allow[@]}"; do
 done
 if [ "$forge_access" -eq 0 ]; then
   echo "ok:   no unallowlisted code-host access outside scripts/forge/"
+else
+  fail=1
+fi
+
+# -----------------------------------------------------------------------------
+# REQ-512 (AB#516): the integration queue is the only route onto a default
+# branch. The port's landing gate makes ONE landing safe; it cannot make a
+# landing safe against a base that moved after the proposal went green, because
+# it gates the proposal's own head. Only the queue gates the PROSPECTIVE MERGED
+# RESULT, so a landing call from anywhere else is a bypass by construction — not
+# of a policy, of the one invariant the queue exists to hold.
+#
+# The queue's own behaviour is proved in tests/harness/integration-queue.bats;
+# this static scan is what stops a NEW call site from quietly reintroducing the
+# direct route the queue replaced. It is deliberately a call-site pattern and
+# not a bare word, so prose that NAMES the operation (this comment, the
+# contract, a reference doc explaining what the queue calls) is not a finding.
+#
+# TWO spellings are matched, because a bypass has two shapes and the first cut
+# of this gate caught only one of them:
+#
+#   1. INVOKED:  `port.sh land_proposal`, `"$FORGE" land_proposal`,
+#      `"${FORGE_PORT}" land_proposal`, `"$PORT" land_proposal` — a path or
+#      ANY variable holding one, followed by the operation. The variable's
+#      name is not evidence: a bypass does not have to call its handle
+#      `$FORGE`, and matching only FORGE-ish names caught the polite spelling
+#      and missed the rest.
+#   2. SOURCED:  `source scripts/forge/port.sh` on one line and a bare
+#      `land_proposal "$id" …` on another. This is the idiom queue.sh itself
+#      uses, so it is not hypothetical — it is the cheapest possible bypass,
+#      and a pattern that required a path on the same line missed it entirely.
+#      Matched as a call in command position (line start, or after ; & | ( { or
+#      then/else/do — those three at line start as well as mid-line, since a
+#      wrapped `if` puts `then` in column one), which is why
+#      `_adapter_land_proposal`, the function definition, and backticked prose
+#      are not findings.
+#
+# Residual, documented rather than chased: this matches SPELLINGS, so a call
+# assembled at runtime — `eval "land_proposal $id …"` — is invisible to it. A
+# pattern that tried to catch arbitrary string construction would match prose
+# and stop being trusted, which is worse than a named gap.
+#
+# The exemptions are LITERAL FILENAMES, not a directory prefix. `scripts/forge/*`
+# exempted every adapter present and every one ever added — including any
+# adapter that decided to call the port's landing operation directly, which is
+# precisely the bypass. Only the three files that legitimately hold the string
+# are named.
+# -----------------------------------------------------------------------------
+echo "== Integration queue: nothing lands outside it =="
+queue_bypass_re='((port\.sh|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?)[[:space:]]+land_proposal)|((^|[;&|({]|(^|[[:space:]])(then|else|do))[[:space:]]*land_proposal[[:space:]])'
+queue_bypass=0
+while IFS= read -r -d '' f; do
+  case "$f" in
+    # The port that DEFINES the operation, and the queue that is the one
+    # legitimate caller of it.
+    scripts/forge/port.sh|scripts/forge/queue.sh) continue ;;
+    # This file carries the scan pattern and the permission-entry strings.
+    scripts/validate-config.sh) continue ;;
+    # The queue's own suite PLANTS these spellings to prove this gate fails on
+    # them (tests/gate-falsification.manifest). A gate that fired on its own
+    # falsification fixtures could never be falsified.
+    tests/harness/integration-queue.bats) continue ;;
+    # The port's conformance suite CERTIFIES land_proposal, so it has to call
+    # it: that is the one place where a direct call is the point rather than a
+    # bypass. Named as a file, not waved through as a directory.
+    tests/harness/forge-conformance.bats) continue ;;
+  esac
+  n="$(grep -cE "$queue_bypass_re" "$f" 2>/dev/null || true)"
+  [ "${n:-0}" -eq 0 ] && continue
+  echo "FAIL: $f lands a change outside the integration queue ($n call site(s))"
+  grep -nE "$queue_bypass_re" "$f" | sed 's/^/      /'
+  echo "      Offer the change to scripts/forge/queue.sh instead — see"
+  echo "      home/skills/drain/references/change-flow.md § Publishing."
+  queue_bypass=1
+# `tests` and `templates` are scanned too: a bypass planted in a test helper or
+# shipped in a project template reaches a default branch exactly as fast as one
+# in scripts/, and leaving them out left two open doors.
+done < <(find scripts home tests templates .github/workflows -type f \
+           \( -name '*.sh' -o -name '*.bash' -o -name '*.bats' -o -name '*.md' \
+              -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
+if [ "$queue_bypass" -eq 0 ]; then
+  echo "ok:   no landing call site outside the integration queue"
 else
   fail=1
 fi

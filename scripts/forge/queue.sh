@@ -1,0 +1,1440 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016
+# (jq filters are intentionally single-quoted: `$id`, `$st`, `$r` etc. are jq
+#  variables bound with --arg/--argjson, so the SHELL must not expand them.)
+#
+# queue.sh — the integration queue: the only route by which a change reaches a
+# default branch.
+#
+# This is NOT a forge adapter and NOT a port operation. It sits one layer ABOVE
+# scripts/forge/port.sh and calls it, the way the drain used to call
+# land_proposal directly. The port makes a *single* landing safe; the queue
+# makes *many parallel* landings safe, which is a different problem:
+#
+#   - a proposal that was green three hours ago was green against a base that
+#     has since moved, and that result says nothing about what will merge now;
+#   - N agents producing N changes in parallel must not cost N full gate runs
+#     when they can be gated as one unit;
+#   - and when a unit fails, the change that caused it must be identified and
+#     removed, not the whole unit discarded.
+#
+# ---------------------------------------------------------------------------
+# THE ONE INVARIANT
+# ---------------------------------------------------------------------------
+# Every mandatory gate executes against the PROSPECTIVE MERGED RESULT — base
+# tip + every change in the unit — exactly once per merged unit, in every mode.
+# A pass recorded against a stale base is discarded, not reused. There is no
+# mode, flag or degradation that merges without it: the modes differ only in
+# how many changes share one execution, never in whether the execution happens.
+#
+# ---------------------------------------------------------------------------
+# MODE NEGOTIATION (never assumed, always reported)
+# ---------------------------------------------------------------------------
+# The mode is derived from the forge port's CAPABILITY DECLARATIONS
+# (docs/forge-port.md § Capability declaration) — never from the platform's
+# name, and never from a feature nobody declared:
+#
+#   batching disabled or unsafe                     -> serialized
+#   native_merge_queue && batched_merging           -> native-batched
+#   otherwise (native queue that cannot batch, or
+#   no native queue at all)                         -> harness-batched
+#
+# The resolved mode and its REASON are announced on every run and recorded in
+# the queue state. Silent degradation is the failure this file exists to
+# prevent, so a degradation (attribution gave up, batching turned out unsafe)
+# is announced and written down, never inferred by a reader from behaviour.
+#
+# `native-batched` hands the gated unit to the platform's own queue; the
+# harness still executes the mandatory gates for that unit first, because the
+# platform's required checks are the platform's list, not ours, and "the queue
+# ran something" is not the same claim as "our mandatory gates ran". Residual,
+# stated rather than hidden: a native queue may re-batch the unit with entries
+# from elsewhere, so in that mode the platform's own required-checks
+# enforcement is what covers the train it actually builds.
+#
+# Second residual, of the same kind: the gate EXECUTES the merged result, which
+# means code from every change in the unit runs locally before anyone has
+# merged it. That is inherent — a gate that does not run the code proves
+# nothing — so it is bounded rather than denied, and the bound is stated
+# exactly, because a scrub oversold as a sandbox is worse than no scrub:
+#
+#   WHAT THE SCRUB REMOVES: every exported variable that is not on the
+#   allowlist below — API tokens, SSH_AUTH_SOCK, and anything else the drain
+#   or the operator's shell happened to export.
+#   WHAT IT DOES NOT: the gate runs AS YOUR USER, with YOUR $HOME and a working
+#   PATH, in a throwaway clone. FILE-BACKED CREDENTIALS REMAIN REACHABLE —
+#   `gh` and `az` find their own config and keyring, ~/.ssh is readable,
+#   ~/.claude/secrets.env is readable — and `gh auth status` succeeds under the
+#   scrub. So does anything else your user can do.
+#
+# It is a scrub, NOT a sandbox. Queue only changes you would be willing to run.
+#
+# Third residual, static rather than runtime: validate-config.sh's anti-bypass
+# scan matches call-site SPELLINGS, so a landing constructed at runtime —
+# `eval "land_proposal $id …"`, or a command assembled from fragments — is
+# invisible to it. Documented rather than chased: a pattern that tried to catch
+# arbitrary string construction would match prose and never be trusted.
+#
+# ---------------------------------------------------------------------------
+# ELIGIBILITY
+# ---------------------------------------------------------------------------
+# `enqueue` refuses a change whose review verdict is `changes_requested`, and
+# one whose reviews cannot be read — the same two refusals the port's landing
+# gate makes, because the landing gate is the platform truth and a queue that
+# accepted what the port will refuse would only defer the failure to the point
+# where the unit has already been gated. The bar is therefore MIRRORED, not
+# invented: `none`, `pending` and `approved` are accepted here exactly as
+# land_proposal accepts them (docs/forge-port.md § The landing gate). The
+# mandatory review in this process is the local 2e battery that runs before a
+# change is proposed at all; inventing a stricter code-host bar here would
+# refuse every change in a repository whose ruleset — like this one's —
+# requires zero approving reviews.
+#
+# ---------------------------------------------------------------------------
+# CONFIGURATION (environment only — never forge.env)
+# ---------------------------------------------------------------------------
+# forge.env is parsed as data and accepts only the coordinate keys in
+# load-config.sh, so none of these can be set there. That is deliberate: the
+# gate command is *executed*, and executable configuration does not belong in
+# a committed file the port treats as data.
+#
+#   FORGE_QUEUE_GATE          REQUIRED. The mandatory gate command, run with
+#                             cwd = the prospective merged tree. Unset means
+#                             fail closed: a queue with no gate is a bypass.
+#                             It is ANNOUNCED verbatim before it first runs and
+#                             recorded with every gate result, so "which command
+#                             was the gate" is never a question a reader has to
+#                             reconstruct.
+#   FORGE_QUEUE_GATE_ENV      extra variable NAMES (space separated) to pass
+#                             through the environment scrub to the gate. The
+#                             gate otherwise sees only PATH, HOME, TMPDIR, the
+#                             locale and FORGE_QUEUE_*.
+#   FORGE_QUEUE_STATE         queue state file. Default: `.claude/` beside the
+#                             COMMON git directory — i.e. the main checkout's
+#                             <repo>/.claude/integration-queue.json, shared by
+#                             every linked worktree of that repository. It must
+#                             be common: N parallel runners in N worktrees are
+#                             the case this queue exists for, and a per-worktree
+#                             state file would give each of them a private queue
+#                             that batches and locks against nobody.
+#   FORGE_QUEUE_LOCK_TRIES    writer-lock attempts, 0.2s apart (default 3000 =
+#                             ~10 minutes). The wait must outlast a realistic
+#                             gate: the lock is held for the whole of one, and
+#                             a second runner that gave up after ten seconds
+#                             would fail every time the first one was working.
+#   FORGE_QUEUE_BATCHING      auto (default) | off
+#   FORGE_QUEUE_MAX_BATCH     max entries per harness batch (default 8)
+#   FORGE_QUEUE_STRATEGY      squash (default) | rebase
+#   FORGE_QUEUE_MERGE_BUILDER command building the prospective merged tree;
+#                             default is the built-in git builder below.
+#                             Announced when set.
+#   FORGE_QUEUE_BASE_TIP      command printing the base branch's current tip;
+#                             default is `git rev-parse` on the base ref, after
+#                             a fetch. Announced when set.
+#
+# The gate is invoked with FORGE_QUEUE_UNIT (space-separated proposal ids),
+# FORGE_QUEUE_BASE (target branch) and FORGE_QUEUE_GATED_TIP (the base tip the
+# result was built on) exported, so a gate can report what it gated.
+#
+# ---------------------------------------------------------------------------
+# WHAT "THE BASE" IS RESOLVED TO, AND WHERE
+# ---------------------------------------------------------------------------
+# Once per gate execution, in the REAL repository and after `git fetch origin`,
+# the base branch and every source branch are resolved to COMMIT IDS. Those ids
+# — never the names — are what the builder is handed. Two reasons, both learned
+# the hard way:
+#
+#   - a `git clone` remaps the source repository's local refs/heads/* onto the
+#     clone's refs/remotes/origin/*, so a builder that re-resolved "main" in
+#     the clone could merge onto a DIFFERENT commit than the one the staleness
+#     check recorded, while both reported the same branch name;
+#   - without the fetch, nothing the queue reads can ever move, so the
+#     staleness check compares a local ref to itself and is dead code that
+#     looks alive.
+#
+# Exit vocabulary (mirrors docs/forge-port.md § Exit vocabulary):
+#   0   success
+#   3   refused — the queue declined to accept or to merge; nothing was landed
+#   4   integration finished with at least one change ejected
+#   64  usage error
+#   65  configuration error (fail closed)
+#   other non-zero: failure
+
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "queue.sh requires bash (run with bash or from a bash shell)" >&2
+  exit 64  # EX_USAGE
+fi
+
+set -euo pipefail
+
+_QUEUE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The port is SOURCED, so the queue calls the same gated functions a CLI caller
+# would — the landing gate, the capability gate and the no-write resolution all
+# still run. The queue adds a gate, it never routes around one.
+# shellcheck source=/dev/null
+source "${_QUEUE_DIR}/port.sh"
+
+_QUEUE_PUBLIC_FNS="enqueue status mode integrate outcomes"
+_QUEUE_STATE_VERSION=1
+
+# -----------------------------------------------------------------------------
+# Announcements
+# -----------------------------------------------------------------------------
+
+# _queue_announce — the operator-visible channel, same discipline as
+# _forge_announce: always stderr, so it never contaminates the machine-readable
+# stdout a caller parses.
+_queue_announce() {
+  echo "  queue[${FORGE_PLATFORM:-?}]: $*" >&2
+}
+
+_queue_now() {
+  date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# -----------------------------------------------------------------------------
+# State
+# -----------------------------------------------------------------------------
+#
+# The queue's state is the harness's, not the platform's, so it lives in a file
+# next to the other drain state. It is written atomically (mktemp in the
+# DESTINATION directory + mv, so the rename is same-filesystem and therefore
+# atomic) so a READER never needs the lock — which is what makes `status`
+# answerable while `integrate` is mid-run, holding the lock and rewriting the
+# file.
+#
+# It is anchored to the COMMON git directory, not to `--show-toplevel`: the
+# toplevel of a linked worktree is the worktree, so anchoring there gave every
+# parallel runner its own queue file and its own lock — N private queues that
+# never batch against each other and never block each other, which is the exact
+# failure this component exists to prevent, silently.
+
+# _queue_common_dir — the git directory SHARED by every worktree of this
+# repository, absolute. --path-format is git >= 2.31; the fallback covers older
+# git (and bash 3.2, which is why it is plain string work).
+_queue_common_dir() {
+  local d
+  if d="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+     && [ -n "$d" ] && [ "${d#/}" != "$d" ]; then
+    printf '%s\n' "$d"
+    return 0
+  fi
+  d="$(git rev-parse --git-common-dir 2>/dev/null)" || return 1
+  [ -n "$d" ] || return 1
+  case "$d" in
+    /*) ;;
+    *) d="$(cd "$d" 2>/dev/null && pwd)" || return 1 ;;
+  esac
+  printf '%s\n' "$d"
+}
+
+_queue_state_path() {
+  if [ -n "${FORGE_QUEUE_STATE:-}" ]; then
+    echo "$FORGE_QUEUE_STATE"
+    return 0
+  fi
+  local common
+  if common="$(_queue_common_dir)" && [ -n "$common" ]; then
+    case "$common" in
+      # The ordinary case: <main-checkout>/.git — put the state beside the
+      # other drain state in the main checkout, where it is git-ignored and
+      # every linked worktree resolves to the same path.
+      */.git) echo "$(dirname "$common")/.claude/integration-queue.json" ;;
+      # A bare or relocated git directory has no checkout to sit beside, so
+      # the state lives inside it rather than in some guessed parent.
+      *) echo "${common}/integration-queue.json" ;;
+    esac
+    return 0
+  fi
+  echo "./.claude/integration-queue.json"
+}
+
+# _queue_write_state <file> — replace the state file atomically. The temp file
+# is created IN the destination directory so the rename cannot cross a
+# filesystem boundary (mv across devices is copy-then-unlink: not atomic, and a
+# reader can see a half-written queue).
+_queue_write_state() {
+  local f="$1" tmp
+  tmp="$(mktemp "${f}.XXXXXX")" || return 1
+  if cat >"$tmp"; then
+    mv "$tmp" "$f"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+_queue_seed() {
+  cat <<JSON
+{
+  "version": ${_QUEUE_STATE_VERSION},
+  "mode": "",
+  "mode_reason": "",
+  "batching": "auto",
+  "batching_reason": "",
+  "entries": [],
+  "outcomes": [],
+  "gate_runs": []
+}
+JSON
+}
+
+_queue_init() {
+  local f; f="$(_queue_state_path)"
+  # A symlinked state file is refused outright. The queue writes this path, and
+  # writing through a symlink writes wherever the symlink points — which is how
+  # a world-writable temp directory turns "the queue keeps its own state" into
+  # "the queue truncates a file someone else chose".
+  if [ -L "$f" ]; then
+    echo "ERROR: the integration queue state file is a symbolic link: $f" >&2
+    echo "       Refusing to write through it. Remove the link, or point" >&2
+    echo "       FORGE_QUEUE_STATE at a real file." >&2
+    return 1
+  fi
+  if [ ! -f "$f" ]; then
+    mkdir -p "$(dirname "$f")"
+    # Seeded atomically, like every other write: `integrate` takes the lock
+    # before this runs, but `status` and `outcomes` deliberately do not, so two
+    # readers arriving at an empty queue must not be able to observe a
+    # half-written seed.
+    _queue_seed | _queue_write_state "$f" || return 1
+  fi
+  if ! jq empty "$f" >/dev/null 2>&1; then
+    echo "ERROR: integration queue state is not valid JSON: $f" >&2
+    return 1
+  fi
+  return 0
+}
+
+_queue_jq() {
+  local f; f="$(_queue_state_path)"
+  jq "$@" "$f"
+}
+
+_queue_update() {
+  local filter="$1"; shift
+  local f tmp
+  f="$(_queue_state_path)"
+  tmp="$(mktemp "${f}.XXXXXX")" || return 1
+  if jq "$@" "$filter" "$f" >"$tmp"; then
+    mv "$tmp" "$f"
+    return 0
+  fi
+  rm -f "$tmp"
+  echo "ERROR: integration queue state update failed" >&2
+  return 1
+}
+
+# -----------------------------------------------------------------------------
+# Lock
+# -----------------------------------------------------------------------------
+#
+# Phase 4c ships alongside parallel dispatch, so two runners WILL offer changes
+# at the same time. `mkdir` is the atomic primitive available on every platform
+# this runs on (no flock on macOS). WRITERS take it; readers never do.
+#
+# The holder writes WHO it is into <lock>/owner, because the only useful thing
+# to say about a lock you cannot get is who has it: "held by another runner" is
+# indistinguishable from "a crashed run left a directory behind", and an
+# operator told the former about the latter waits forever.
+#
+# The wait budget is deliberately long (see FORGE_QUEUE_LOCK_TRIES): the lock
+# is held across a whole gate execution, so a budget shorter than a realistic
+# gate makes contention — the normal case this component is for — read as a
+# hard failure.
+
+_QUEUE_LOCK_DIR=""
+
+# _queue_trap_cmd <signal> — the handler currently installed for <signal>, or
+# empty. `trap -p` prints a re-inputtable `trap -- '<cmd>' SIG`, so it is
+# re-parsed by the shell rather than unquoted by hand: a handler containing
+# quotes would otherwise come back mangled.
+_queue_trap_cmd() {
+  local out
+  out="$(trap -p "$1" 2>/dev/null)" || return 0
+  [ -n "$out" ] || return 0
+  ( eval "set -- $out" >/dev/null 2>&1 || exit 0; printf '%s' "${3:-}" )
+}
+
+# _queue_trap_add <command> — install <command> for EXIT/INT/TERM WITHOUT
+# discarding a handler the caller already had. queue.sh can be sourced (the
+# tests do it, and so would any harness reusing these functions), and a
+# sourced library that overwrites its caller's EXIT trap silently disables
+# whatever cleanup that caller was relying on.
+_queue_trap_add() {
+  local cmd="$1" sig existing
+  for sig in EXIT INT TERM; do
+    existing="$(_queue_trap_cmd "$sig")"
+    # shellcheck disable=SC2064
+    # (the handler is COMPOSED here, from the caller's existing one and ours —
+    #  expanding at install time is the whole mechanism, not an accident.)
+    if [ -n "$existing" ] && [ "$existing" != "$cmd" ]; then
+      case "$existing" in
+        *"$cmd"*) trap "$existing" "$sig" ;;
+        *) trap "${cmd}; ${existing}" "$sig" ;;
+      esac
+    else
+      trap "$cmd" "$sig"
+    fi
+  done
+}
+
+_queue_lock() {
+  local f lock tries i owner
+  f="$(_queue_state_path)"
+  lock="${f}.lock"
+  tries="${FORGE_QUEUE_LOCK_TRIES:-3000}"
+  case "$tries" in
+    ''|*[!0-9]*) echo "ERROR: FORGE_QUEUE_LOCK_TRIES must be a positive integer" >&2; return 1 ;;
+  esac
+  mkdir -p "$(dirname "$f")"
+  i=0
+  while ! mkdir "$lock" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge "$tries" ]; then
+      owner="$(cat "${lock}/owner" 2>/dev/null || true)"
+      echo "ERROR: the integration queue is held by another runner: $lock" >&2
+      echo "       Holder: ${owner:-unrecorded (the lock has no owner file)}" >&2
+      echo "       Waited ${i} attempts (~$((i / 5))s). The lock is held for a whole gate" >&2
+      echo "       execution, so raise FORGE_QUEUE_LOCK_TRIES if that gate is simply slow." >&2
+      echo "       If that holder is not running, remove it: rm -rf '$lock'" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+  printf 'pid=%s host=%s since=%s\n' "$$" "$(hostname 2>/dev/null || echo '?')" "$(_queue_now)" \
+    >"${lock}/owner" 2>/dev/null || true
+  # A fetch-failure flag belongs to THIS run, not to whatever the last one did.
+  rm -f "$(_queue_stale_marker)" 2>/dev/null || true
+  _QUEUE_LOCK_DIR="$lock"
+  _queue_trap_add '_queue_unlock'
+  return 0
+}
+
+_queue_unlock() {
+  if [ -n "$_QUEUE_LOCK_DIR" ]; then
+    rm -f "$(_queue_stale_marker)" 2>/dev/null || true
+    rm -f "${_QUEUE_LOCK_DIR}/owner" 2>/dev/null || true
+    rmdir "$_QUEUE_LOCK_DIR" 2>/dev/null || true
+    _QUEUE_LOCK_DIR=""
+  fi
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# Entry helpers
+# -----------------------------------------------------------------------------
+
+# _queue_valid_id — proposal ids are split on whitespace when a unit is passed
+# around, and they are interpolated into git and jq arguments. Constrain them
+# at the door rather than trusting every downstream use.
+_queue_valid_id() {
+  case "$1" in
+    ""|-*|*[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# _queue_valid_ref — the same door, for a branch name. Branch names reach `git
+# rev-parse` and `git merge`, so `--upload-pack=…` and `..` are excluded along
+# with everything outside the character set.
+_queue_valid_ref() {
+  case "$1" in
+    ""|-*|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# _queue_valid_strategy — squash|rebase, checked wherever it is USED and not
+# only where it is accepted. The strategy is read back out of a state file that
+# another process wrote and that an operator can edit; validating only at the
+# door means validating the wrong copy.
+_queue_valid_strategy() {
+  case "$1" in
+    squash|rebase) return 0 ;;
+  esac
+  return 1
+}
+
+# _queue_check_readback <kind> <value> — everything read back from the state
+# file is re-validated before use, with the same predicates that guarded it on
+# the way in.
+_queue_check_readback() {
+  local kind="$1" value="$2" ok=0
+  case "$kind" in
+    id)       _queue_valid_id "$value" || ok=1 ;;
+    ref)      _queue_valid_ref "$value" || ok=1 ;;
+    strategy) _queue_valid_strategy "$value" || ok=1 ;;
+  esac
+  if [ "$ok" -ne 0 ]; then
+    echo "ERROR: the queue state holds an unusable ${kind}: '${value}'" >&2
+    echo "       Refusing to act on it. Inspect $(_queue_state_path)." >&2
+    return 1
+  fi
+  return 0
+}
+
+_queue_field() {
+  local id="$1" field="$2"
+  _queue_jq -r --arg id "$id" --arg f "$field" \
+    '(.entries[] | select(.id == $id) | .[$f]) // ""'
+}
+
+_queue_ids_json() {
+  printf '%s\n' "$@" | jq -R . | jq -s .
+}
+
+_queue_mark() {
+  local st="$1"; shift
+  local ids_json; ids_json="$(_queue_ids_json "$@")"
+  # `.id as $i` first: inside `$ids | index(...)` the input is the ARRAY, so a
+  # bare `.id` there indexes the array with the string "id" and jq errors out.
+  _queue_update '.entries = [.entries[] | .id as $i
+                             | if ($ids | index($i)) then .state = $st else . end]' \
+    --argjson ids "$ids_json" --arg st "$st"
+}
+
+# -----------------------------------------------------------------------------
+# Mode negotiation
+# -----------------------------------------------------------------------------
+
+# _queue_resolve_mode — prints "<mode>|<reason>".
+#
+# Capabilities are ASKED, never assumed: an undeclared native queue is simply
+# never attempted, and the declared alternative is used and reported instead.
+_queue_resolve_mode() {
+  local batching native batched rc=0
+  batching="$(_queue_jq -r '.batching')"
+  if [ "${FORGE_QUEUE_BATCHING:-auto}" = "off" ]; then
+    echo "serialized|batching is disabled by configuration (FORGE_QUEUE_BATCHING=off)"
+    return 0
+  fi
+  if [ "$batching" = "unsafe" ]; then
+    echo "serialized|batching is unsafe here: $(_queue_jq -r '.batching_reason')"
+    return 0
+  fi
+
+  native="$(get_capability native_merge_queue)" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  batched="$(get_capability batched_merging)" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+
+  if [ "$native" = "true" ] && [ "$batched" = "true" ]; then
+    echo "native-batched|the platform declares a native merge queue that batches"
+  elif [ "$native" = "true" ]; then
+    echo "harness-batched|the platform declares a native merge queue that does not batch; the harness batches and gates the unit itself"
+  else
+    echo "harness-batched|the platform declares no native merge queue; the harness batches and gates the unit itself"
+  fi
+  return 0
+}
+
+_queue_set_mode() {
+  local answer mode reason rc=0
+  answer="$(_queue_resolve_mode)" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  mode="${answer%%|*}"
+  reason="${answer#*|}"
+  _queue_update '.mode = $m | .mode_reason = $r' --arg m "$mode" --arg r "$reason" || return 1
+  _queue_announce "mode in effect: ${mode} — ${reason}"
+  echo "$mode"
+}
+
+# _queue_degrade — batching stops here, EXPLICITLY. Called when a failing batch
+# cannot be attributed to a single change; the queue serializes until it can be.
+_queue_degrade() {
+  local reason="$1"
+  _queue_update '.batching = "unsafe" | .batching_reason = $r | .mode = "serialized"
+                 | .mode_reason = ("degraded to serialized: " + $r)' --arg r "$reason" || return 1
+  _queue_announce "DEGRADED to serialized — ${reason}"
+  _queue_announce "this degradation is reported, not inferred: batching stays off until $(_queue_state_path) is reset by hand"
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# The prospective merged result
+# -----------------------------------------------------------------------------
+
+_queue_repo_root() {
+  local repo
+  repo="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  [ -n "$repo" ] || return 1
+  printf '%s\n' "$repo"
+}
+
+# _queue_fetch — bring the remote-tracking refs up to date before anything is
+# resolved. Without it the queue only ever sees what was local when the
+# worktree was last touched: "the base moved while we gated" could not be
+# observed, and the staleness check would be structurally dead while looking
+# perfectly alive. A repository with no `origin` (every git fixture in the
+# tests, and a genuinely local repository) is not an error — there is simply
+# nothing to fetch.
+#
+# A fetch that FAILS (offline, credential expired, remote down) is a different
+# thing from one that had nothing to do, and it is RECORDED as well as
+# announced: the run continues against refs that may already be behind, so the
+# gate result is weaker than it looks, and an announcement that scrolled past
+# is not a record. The failure rides into every gate-run object of that run as
+# `base_tip_stale`, where a reader looking at the ledger afterwards can see it.
+#
+# The flag is a FILE, not a shell variable: _queue_fetch runs inside
+# `tip="$(_queue_base_tip …)"`, i.e. in a command-substitution subshell, so a
+# variable set there dies with it. Its lifetime is one locked run — cleared
+# when the writer lock is taken, removed when it is released.
+_queue_stale_marker() {
+  printf '%s.fetch-stale\n' "$(_queue_state_path)"
+}
+
+_queue_fetch() {
+  local repo
+  repo="$(_queue_repo_root)" || return 0
+  git -C "$repo" remote get-url origin >/dev/null 2>&1 || return 0
+  if ! git -C "$repo" fetch --quiet origin >/dev/null 2>&1; then
+    : >"$(_queue_stale_marker)" 2>/dev/null || true
+    _queue_announce "WARNING: could not fetch 'origin' — base resolution is using refs that may already be stale"
+    _queue_announce "this run's gate results are recorded with base_tip_stale: true"
+  fi
+  return 0
+}
+
+# _queue_resolve_commit <name> — resolve a branch name to a COMMIT ID in the
+# REAL repository. Remote-tracking first: the base that matters is the one the
+# code host will merge into, not whatever this checkout's local branch happens
+# to point at.
+_queue_resolve_commit() {
+  local n="${1#origin/}" repo c
+  repo="$(_queue_repo_root)" || return 1
+  for c in "refs/remotes/origin/${n}" "refs/heads/${n}" "${n}"; do
+    if git -C "$repo" rev-parse --verify --quiet "${c}^{commit}" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# _queue_git_build <workdir> <base-commit> <source-commit>... — the default
+# builder.
+#
+# Prints the path of a tree holding base + every source merged in. A throwaway
+# `git clone --shared` rather than `git worktree add`, because a clone leaves no
+# registry entry behind in the real repository: removing the directory is the
+# whole cleanup, even when the run is killed mid-gate.
+#
+# EVERY ARGUMENT IS A COMMIT ID, resolved by the caller in the real repository.
+# Nothing here resolves a NAME: `git clone` rewrites the source's local
+# refs/heads/* into the clone's refs/remotes/origin/*, so "main" in this clone
+# and "main" in the real repository are two different questions with two
+# possible answers — and the one recorded as the gated tip was the other one.
+# `--shared` points the clone's object store at the real repository's, so every
+# commit that exists there is readable here whether or not a ref names it.
+#
+# Exit: 0 built, 3 the set does not combine (conflict), non-zero failure.
+_queue_git_build() {
+  local work="$1" base="$2"; shift 2
+  local repo tree src
+  repo="$(_queue_repo_root)" || {
+    echo "ERROR: no git repository here — cannot build the prospective merged result" >&2
+    return 1
+  }
+  for src in "$base" "$@"; do
+    if ! git -C "$repo" rev-parse --verify --quiet "${src}^{commit}" >/dev/null 2>&1; then
+      echo "ERROR: '${src}' is not a commit in ${repo} — the builder is given resolved" >&2
+      echo "       commit ids, never branch names (see § WHAT \"THE BASE\" IS RESOLVED TO)." >&2
+      return 1
+    fi
+  done
+  tree="${work}/tree"
+  if ! git clone --quiet --shared --no-tags "$repo" "$tree" >/dev/null 2>&1; then
+    echo "ERROR: could not clone '$repo' to build the prospective merged result" >&2
+    return 1
+  fi
+  git -C "$tree" config user.email "integration-queue@localhost"
+  git -C "$tree" config user.name "integration queue"
+  git -C "$tree" checkout --quiet --detach "$base" || return 1
+  for src in "$@"; do
+    if ! git -C "$tree" merge --no-ff --no-edit --quiet "$src" >/dev/null 2>&1; then
+      git -C "$tree" merge --abort >/dev/null 2>&1 || true
+      return 3
+    fi
+  done
+  printf '%s\n' "$tree"
+  return 0
+}
+
+_queue_build() {
+  local work="$1"; shift
+  if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
+    bash -c "${FORGE_QUEUE_MERGE_BUILDER} \"\$@\"" queue-merge-builder "$work" "$@"
+    return $?
+  fi
+  _queue_git_build "$work" "$@"
+}
+
+# _queue_base_tip <branch> — the identity of what the base is RIGHT NOW.
+# Comparing this before and after the gate is what stops a pass against a stale
+# base from being treated as a pass against what will actually merge, so it
+# FETCHES first: a value that cannot change cannot detect a change.
+_queue_base_tip() {
+  local base="$1" sha
+  if [ -n "${FORGE_QUEUE_BASE_TIP:-}" ]; then
+    bash -c "${FORGE_QUEUE_BASE_TIP} \"\$@\"" queue-base-tip "$base"
+    return $?
+  fi
+  _queue_repo_root >/dev/null || {
+    echo "ERROR: cannot resolve the tip of '$base' without a git repository" >&2
+    return 1
+  }
+  _queue_fetch
+  if ! sha="$(_queue_resolve_commit "$base")"; then
+    echo "ERROR: no such branch: $base" >&2
+    return 1
+  fi
+  printf '%s\n' "$sha"
+}
+
+# -----------------------------------------------------------------------------
+# The mandatory gate
+# -----------------------------------------------------------------------------
+
+_queue_gate_declared() {
+  if [ -z "${FORGE_QUEUE_GATE:-}" ]; then
+    echo "ERROR: no mandatory gate is declared (FORGE_QUEUE_GATE is unset)." >&2
+    echo "       A queue that merges without executing a gate is a merge bypass," >&2
+    echo "       so this fails closed rather than integrating unguarded." >&2
+    echo "       Set FORGE_QUEUE_GATE to the project's mandatory verification command." >&2
+    return 65
+  fi
+  return 0
+}
+
+# _queue_announce_gate — say WHAT is about to be executed, once per run, before
+# it runs.
+#
+# The gate is an arbitrary command out of the environment, and the queue's
+# entire claim is "the mandatory gates ran". A run that names neither the
+# command nor its overridden seams leaves a reader unable to tell a real bar
+# from `true` — the announcement is cheap and the ambiguity is not.
+_QUEUE_GATE_ANNOUNCED=0
+_queue_announce_gate() {
+  [ "$_QUEUE_GATE_ANNOUNCED" -eq 1 ] && return 0
+  _QUEUE_GATE_ANNOUNCED=1
+  _queue_announce "mandatory gate: ${FORGE_QUEUE_GATE}"
+  if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
+    _queue_announce "the prospective merged result is built by an OVERRIDE, not the built-in git builder: ${FORGE_QUEUE_MERGE_BUILDER}"
+  fi
+  if [ -n "${FORGE_QUEUE_BASE_TIP:-}" ]; then
+    _queue_announce "the base tip is resolved by an OVERRIDE, not by git: ${FORGE_QUEUE_BASE_TIP}"
+  fi
+  return 0
+}
+
+# _queue_gate_env — the environment the gate is allowed to see.
+#
+# The gate executes the merged result's own code, and that code has not been
+# reviewed by anyone yet. It therefore starts from NOTHING (`env -i`) and gets
+# back only what a build plausibly needs: PATH, HOME, TMPDIR, the locale, and
+# the queue's own FORGE_QUEUE_* variables. Everything else in the caller's
+# environment — the forge credential the drain was run with, board tokens,
+# whatever the operator's shell exports — is simply absent.
+#
+# What it does NOT do is make the gate safe: it still runs as this user, with
+# this $HOME and a working PATH, so gh/az config and keyrings, ~/.ssh and
+# anything else file-backed remain reachable. See the residual at the top.
+#
+# FORGE_QUEUE_GATE_ENV is the deliberate escape hatch, and it is a list of
+# NAMES: an operator whose gate needs a variable says which one, rather than
+# handing over the whole environment by default.
+_QUEUE_GATE_ENV=()
+_queue_gate_env() {
+  _QUEUE_GATE_ENV=()
+  local n v
+  for n in PATH HOME TMPDIR LANG LC_ALL; do
+    eval "v=\"\${${n}+set}\""
+    [ "$v" = "set" ] || continue
+    eval "_QUEUE_GATE_ENV+=(\"${n}=\${${n}}\")"
+  done
+  # env -i without a PATH cannot find `bash`, let alone the gate's own tools.
+  case " ${_QUEUE_GATE_ENV[*]} " in
+    *" PATH="*) ;;
+    *) _QUEUE_GATE_ENV+=("PATH=/usr/bin:/bin:/usr/sbin:/sbin") ;;
+  esac
+  for n in ${!FORGE_QUEUE_*}; do
+    case "$n" in
+      # The ledger's location is not the gate's business. The gate is code the
+      # queue is JUDGING; handing it the path of the file that records the
+      # verdict is handing the defendant the minutes of the trial.
+      FORGE_QUEUE_STATE) continue ;;
+    esac
+    eval "_QUEUE_GATE_ENV+=(\"${n}=\${${n}}\")"
+  done
+  for n in ${FORGE_QUEUE_GATE_ENV:-}; do
+    case "$n" in
+      ''|*[!A-Za-z0-9_]*|[0-9]*)
+        echo "ERROR: FORGE_QUEUE_GATE_ENV holds something that is not a variable name: '${n}'" >&2
+        return 1 ;;
+    esac
+    eval "v=\"\${${n}+set}\""
+    [ "$v" = "set" ] || continue
+    eval "_QUEUE_GATE_ENV+=(\"${n}=\${${n}}\")"
+  done
+  return 0
+}
+
+# _queue_gate_set <purpose> <base> <id>... — build the prospective merged result
+# for exactly this set and execute the mandatory gates against it, ONCE.
+#
+# Exit: 0 passed, 1 failed, 3 the set does not combine.
+# _queue_unit_usable <base> <id>... — every value this unit contributes to a
+# git or jq invocation, re-checked against the predicate that guarded it at the
+# door. Called before the unit is touched, and again inside _queue_gate_set
+# (attribution re-enters there directly).
+_queue_unit_usable() {
+  local base="$1"; shift
+  local id src
+  _queue_check_readback ref "$base" || return 1
+  for id in "$@"; do
+    _queue_check_readback id "$id" || return 1
+    src="$(_queue_field "$id" source_branch)"
+    if [ -z "$src" ]; then
+      echo "ERROR: queue entry '$id' has no source branch recorded" >&2
+      return 1
+    fi
+    _queue_check_readback ref "$src" || return 1
+  done
+  return 0
+}
+
+_queue_gate_set() {
+  local purpose="$1" base="$2"; shift 2
+  local work tree tip rc=0 verdict ids
+  local -a srcs=()
+  local id src
+
+  _queue_unit_usable "$base" "$@" || return 1
+  for id in "$@"; do
+    srcs+=("$(_queue_field "$id" source_branch)")
+  done
+  ids="$*"
+
+  # ONE resolution, here, in the real repository — see § WHAT "THE BASE" IS
+  # RESOLVED TO. `tip` is what the staleness check compares and what the
+  # builder is handed, so they cannot disagree about which commit was gated.
+  tip="$(_queue_base_tip "$base")" || return 1
+  local -a build_args=()
+  if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
+    # An override owns materialisation end to end, names included: resolving
+    # against this repository on its behalf would assume its sources live here.
+    build_args=("$base" "${srcs[@]}")
+  else
+    build_args=("$tip")
+    for src in "${srcs[@]}"; do
+      local src_sha
+      if ! src_sha="$(_queue_resolve_commit "$src")"; then
+        echo "ERROR: branch '$src' does not resolve to a commit in this repository" >&2
+        return 1
+      fi
+      build_args+=("$src_sha")
+    done
+  fi
+
+  work="$(mktemp -d)"
+  rc=0
+  tree="$(_queue_build "$work" "${build_args[@]}")" || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    rm -rf "$work"
+    _queue_record_gate "$purpose" "$ids" "$base" "$tip" "unmergeable"
+    _queue_announce "unit [${ids}] does not combine onto '${base}'"
+    return 3
+  fi
+  if [ "$rc" -ne 0 ] || [ -z "$tree" ] || [ ! -d "$tree" ]; then
+    rm -rf "$work"
+    echo "ERROR: could not build the prospective merged result for [${ids}] onto '${base}'" >&2
+    return 1
+  fi
+
+  _queue_announce_gate
+  _queue_announce "gating [${ids}] against the prospective merge of '${base}'@${tip} (${purpose})"
+  _queue_gate_env || { rm -rf "$work"; return 1; }
+  rc=0
+  (
+    cd "$tree" || exit 1
+    env -i "${_QUEUE_GATE_ENV[@]}" \
+      FORGE_QUEUE_UNIT="$ids" \
+      FORGE_QUEUE_BASE="$base" \
+      FORGE_QUEUE_GATED_TIP="$tip" \
+      FORGE_QUEUE_TREE="$tree" \
+      bash -c "${FORGE_QUEUE_GATE}"
+  ) || rc=$?
+  rm -rf "$work"
+
+  if [ "$rc" -eq 0 ]; then verdict="pass"; else verdict="fail"; fi
+  _queue_record_gate "$purpose" "$ids" "$base" "$tip" "$verdict"
+  if [ "$rc" -eq 0 ]; then
+    # The GATED TIP goes back to the caller on stdout. The staleness check must
+    # compare the base's tip now against the base this tree was actually built
+    # on — not against a separate reading taken before the build, which can
+    # already have been overtaken by the time the build resolved it.
+    printf '%s\n' "$tip"
+    return 0
+  fi
+  return 1
+}
+
+# _queue_record_gate — the ledger entry. It records the gate COMMAND, not just
+# that "a gate" ran: without it the ledger's central claim is unfalsifiable
+# after the fact, and a run gated by `true` is indistinguishable from a run
+# gated by the project's bar. The two seams are recorded when — and only when —
+# they were overridden, so their absence means the built-in was used.
+#
+# `base_tip_stale` says the fetch FAILED for this run, so the base tip above is
+# whatever was already local and may be behind the code host. The result is
+# weaker than it looks, and a warning that scrolled past in a terminal is not a
+# record — the ledger has to be able to say so afterwards.
+_queue_record_gate() {
+  local purpose="$1" ids="$2" base="$3" tip="$4" verdict="$5" stale=false
+  [ -f "$(_queue_stale_marker)" ] && stale=true
+  _queue_update '.gate_runs += [
+      {purpose:$p, unit:$u, base:$b, base_tip:$t, verdict:$v, gate:$g,
+       base_tip_stale:$stale, at:$at}
+      + (if $builder == "" then {} else {builder:$builder} end)
+      + (if $tipsrc  == "" then {} else {tip_source:$tipsrc} end)
+    ]' \
+    --arg p "$purpose" --arg u "$ids" --arg b "$base" --arg t "$tip" \
+    --arg v "$verdict" --arg at "$(_queue_now)" \
+    --arg g "${FORGE_QUEUE_GATE:-}" \
+    --argjson stale "$stale" \
+    --arg builder "${FORGE_QUEUE_MERGE_BUILDER:-}" \
+    --arg tipsrc "${FORGE_QUEUE_BASE_TIP:-}"
+}
+
+# -----------------------------------------------------------------------------
+# Outcomes
+# -----------------------------------------------------------------------------
+
+# _queue_eject — the offender leaves; the innocents stay queued.
+#
+# The work item is deliberately NOT recorded as delivered: the record says
+# integration REJECTED it, and why. The queue does not talk to the board — the
+# drain reads this ledger and writes it back (change-flow.md § Publishing) —
+# because a forge-side component reaching into the board port would be exactly
+# the boundary violation both contracts exist to forbid.
+_queue_eject() {
+  local id="$1" reason="$2" wi
+  wi="$(_queue_field "$id" work_item)"
+  _queue_update '
+      .entries  = [.entries[] | select(.id != $id)]
+    | .outcomes += [{id:$id, work_item:$wi, outcome:"rejected", reason:$r, at:$at}]' \
+    --arg id "$id" --arg wi "$wi" --arg r "$reason" --arg at "$(_queue_now)" || return 1
+  _queue_announce "EJECTED ${id}${wi:+ (${wi})} — ${reason}"
+  _queue_announce "${wi:-that change} is NOT delivered: integration rejected it. Record the rejection and the reason against the work item."
+  jq -n --arg id "$id" --arg wi "$wi" --arg r "$reason" \
+    '{id:$id, work_item:$wi, outcome:"rejected", reason:$r}'
+  return 0
+}
+
+_queue_finish() {
+  local id="$1" outcome="$2" detail="$3" wi
+  wi="$(_queue_field "$id" work_item)"
+  _queue_update '
+      .entries  = [.entries[] | select(.id != $id)]
+    | .outcomes += [{id:$id, work_item:$wi, outcome:$o, reason:$r, at:$at}]' \
+    --arg id "$id" --arg wi "$wi" --arg o "$outcome" --arg r "$detail" \
+    --arg at "$(_queue_now)" || return 1
+  _queue_announce "${outcome} ${id}${wi:+ (${wi})} — ${detail}"
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# Attribution
+# -----------------------------------------------------------------------------
+
+# _queue_attribute <base> <failure-code> <id>... — a unit failed; find the
+# offender.
+#
+# Narrow by halving and re-gating each half against the same base. A single
+# entry that fails IS the offender. When every narrowed subset passes on its
+# own, the failure is an interaction between changes and no single offender
+# exists: that is stated and the queue degrades to serialized, which localizes
+# the interaction to the change that actually cannot go on top.
+#
+# <failure-code> is the code that condemned the CURRENT set (1 gate red, 3 the
+# set does not combine), so the ejection record names the real reason rather
+# than assuming one.
+_queue_attribute() {
+  local base="$1" code="$2"; shift 2
+  local n=$#
+  local rc=0 id
+
+  if [ "$n" -eq 1 ]; then
+    if [ "$code" -eq 3 ]; then
+      _queue_eject "$1" "it does not combine onto '${base}' — rebase it onto the current base and offer it again" >/dev/null
+    else
+      _queue_eject "$1" "the mandatory gates failed against the prospective merged result" >/dev/null
+    fi
+    return 0
+  fi
+
+  local half=$(( n / 2 ))
+  local -a left=() right=()
+  local i=1
+  for id in "$@"; do
+    if [ "$i" -le "$half" ]; then left+=("$id"); else right+=("$id"); fi
+    i=$((i + 1))
+  done
+
+  _queue_announce "batch of ${n} failed — narrowing to attribute it (${#left[@]} then ${#right[@]})"
+
+  # >/dev/null: a passing gate prints the tip it gated on, and attribution is
+  # called from integrate's own stdout path — that JSON result is the caller's
+  # machine-readable answer and nothing else may land in it.
+  rc=0
+  _queue_gate_set attribution "$base" "${left[@]}" >/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    _queue_attribute "$base" "$rc" "${left[@]}"
+    return 0
+  fi
+  rc=0
+  _queue_gate_set attribution "$base" "${right[@]}" >/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    _queue_attribute "$base" "$rc" "${right[@]}"
+    return 0
+  fi
+
+  _queue_degrade "the failing batch could not be attributed to one change — every narrowed subset passed on its own, so the failure is an interaction between changes"
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# Landing
+# -----------------------------------------------------------------------------
+
+# _queue_land_entry <id> <mode> <base> — land one member of a gated unit.
+#
+# It RE-READS the proposal first. Everything the gate proved is a statement
+# about a specific change going onto a specific base, and both of those are the
+# code host's to change after the change was queued: a proposal retargeted from
+# `main` to `release` between enqueue and landing would be merged, on the
+# strength of a gate run against a base it is no longer going anywhere near.
+# Neither refusal is a crash — the entry is ejected with the reason, like any
+# other change the queue declines to merge.
+#
+# A refusal that belongs to the queue rather than to the port prints
+# `refused:<reason>` on stdout and returns 3; the caller ejects with that
+# reason verbatim.
+_queue_land_entry() {
+  local id="$1" mode="$2" base="$3" strategy out rc=0
+  local prop state target
+
+  # No-write mode is resolved first, exactly as the port resolves it first in
+  # land_proposal: a run with no platform identity cannot READ (a read is not
+  # fakeable, so the port refuses it), and it will not WRITE either. There is
+  # no retarget to protect against when nothing is going to merge, and turning
+  # "we cannot re-read this" into an ejection would report a change as
+  # REJECTED BY INTEGRATION because the operator had no credential.
+  if _adapter_is_nowrite; then
+    prop=""
+  else
+    prop="$(get_proposal "$id")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf 'refused:%s\n' "the proposal could not be re-read at landing time, so what it would merge into is unknown"
+      return 3
+    fi
+    state="$(jq -r '.state // ""' <<<"$prop" 2>/dev/null || echo "")"
+    target="$(jq -r '.target_branch // ""' <<<"$prop" 2>/dev/null || echo "")"
+    if [ "$state" != "open" ]; then
+      printf 'refused:%s\n' "it is '${state:-unknown}' on the platform, not open, since it was queued"
+      return 3
+    fi
+    if [ "$target" != "$base" ]; then
+      printf 'refused:%s\n' "it was retargeted from '${base}' to '${target:-unknown}' after it was gated, so the gate result is about a base it is no longer merging into"
+      return 3
+    fi
+  fi
+
+  strategy="$(_queue_field "$id" strategy)"
+  [ -n "$strategy" ] || strategy="squash"
+  _queue_check_readback strategy "$strategy" || return 1
+  local -a args=("$id" --strategy "$strategy")
+  if [ "$mode" = "native-batched" ]; then
+    args+=(--enqueue)
+  fi
+  out="$(land_proposal "${args[@]}")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return "$rc"
+  fi
+  printf '%s\n' "$out"
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# Unit selection
+# -----------------------------------------------------------------------------
+
+_QUEUE_UNIT_IDS=""
+_QUEUE_UNIT_BASE=""
+
+# _queue_next_unit <mode> <max> — the next unit to integrate, in queue order.
+#
+# Serialized takes one. A batching mode takes up to <max> entries from the head
+# of the queue that share the HEAD ENTRY'S TARGET BRANCH AND ARE CONSECUTIVE —
+# the run STOPS at the first entry targeting anything else.
+#
+# Consecutive is load-bearing, not a detail. Selecting every matching entry
+# wherever it sits would reorder the queue: [A→main, B→release, C→main] would
+# integrate A and C as one unit while B, which was offered first, waited behind
+# them. The next round makes B the head and integrates it, so nothing starves;
+# what is preserved is that the queue is a QUEUE, and that the order in which
+# changes were offered is the order in which they are taken.
+_queue_next_unit() {
+  local mode="$1" max="$2"
+  [ "$mode" = "serialized" ] && max=1
+  _QUEUE_UNIT_BASE="$(_queue_jq -r '.entries[0].target_branch // ""')"
+  [ -n "$_QUEUE_UNIT_BASE" ] || { _QUEUE_UNIT_IDS=""; return 1; }
+  _QUEUE_UNIT_IDS="$(_queue_jq -r --arg b "$_QUEUE_UNIT_BASE" --argjson max "$max" \
+    '.entries as $e
+     | [$e[].target_branch] as $t
+     | (([range(0; ($e | length)) | select($t[.] != $b)] | first) // ($e | length)) as $stop
+     | [$e[0:$stop][].id] | .[0:$max] | join(" ")')"
+  [ -n "$_QUEUE_UNIT_IDS" ] || return 1
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# Public operations
+# -----------------------------------------------------------------------------
+
+# enqueue <proposal-id> [--work-item <id>] [--strategy squash|rebase]
+#
+# ELIGIBILITY IS CHECKED HERE, against the same bar the port's landing gate
+# applies (§ ELIGIBILITY): a reviewer's veto, and a review that cannot be read,
+# are refused with the reason. Accepting what land_proposal will refuse would
+# not be permissive, it would be dishonest — the change would be queued, gated
+# as part of a unit, and then rejected at the last step having consumed a gate
+# execution and delayed everyone behind it.
+enqueue() {
+  local id="" work_item="" strategy="${FORGE_QUEUE_STRATEGY:-squash}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --work-item) _forge_need_value --work-item $# || return 64; work_item="$2"; shift 2 ;;
+      --work-item=*) work_item="${1#--work-item=}"; shift ;;
+      --strategy) _forge_need_value --strategy $# || return 64; strategy="$2"; shift 2 ;;
+      --strategy=*) strategy="${1#--strategy=}"; shift ;;
+      -*) echo "usage: queue.sh enqueue <proposal-id> [--work-item <id>] [--strategy squash|rebase]" >&2; return 64 ;;
+      *) if [ -z "$id" ]; then id="$1"; shift; else
+           echo "usage: queue.sh enqueue <proposal-id> [--work-item <id>] [--strategy squash|rebase]" >&2; return 64
+         fi ;;
+    esac
+  done
+  if [ -z "$id" ]; then
+    echo "usage: queue.sh enqueue <proposal-id> [--work-item <id>] [--strategy squash|rebase]" >&2
+    return 64
+  fi
+  if ! _queue_valid_id "$id"; then
+    echo "ERROR: '$id' is not a valid proposal id (expected [A-Za-z0-9._/-]+)" >&2
+    return 64
+  fi
+  if ! _queue_valid_strategy "$strategy"; then
+    echo "ERROR: unknown merge strategy '$strategy' (expected squash|rebase)" >&2
+    return 64
+  fi
+
+  # The lock comes FIRST: _queue_init may create the state file, and a seed
+  # write racing an enqueue would discard it.
+  _queue_lock || return 1
+  _queue_init || { _queue_unlock; return 1; }
+
+  local rc=0 refusal=""
+
+  local already
+  already="$(_queue_jq -r --arg id "$id" '[.entries[] | select(.id == $id)] | length')"
+  if [ "$already" != "0" ]; then
+    refusal="it is already in the queue"
+  fi
+
+  local prop="" state="" target="" src_branch=""
+  if [ -z "$refusal" ]; then
+    rc=0
+    prop="$(get_proposal "$id")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      refusal="the proposal could not be read, so nothing about it is known"
+    else
+      state="$(jq -r '.state // ""' <<<"$prop")"
+      target="$(jq -r '.target_branch // ""' <<<"$prop")"
+      src_branch="$(jq -r '.source_branch // ""' <<<"$prop")"
+      if [ "$state" != "open" ]; then
+        refusal="the proposal is '${state:-unknown}', not open"
+      elif [ -z "$target" ] || [ -z "$src_branch" ]; then
+        refusal="its source or target branch could not be determined"
+      fi
+    fi
+  fi
+
+  if [ -z "$refusal" ]; then
+    rc=0
+    local reviews="" verdict=""
+    reviews="$(get_reviews "$id")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      refusal="its mandatory review could not be read, and an unreadable review is not an approval"
+    else
+      verdict="$(jq -r '.verdict // "unreadable"' <<<"$reviews")"
+      # MIRRORS the port's landing gate, deliberately — see § ELIGIBILITY.
+      # `none` and `pending` are accepted here for the same reason
+      # land_proposal accepts them: a repository whose ruleset requires zero
+      # approving reviews reports `none` for every change, and a queue that
+      # refused those would refuse everything while claiming to enforce a
+      # review nobody configured. The two verdicts the port refuses, this
+      # refuses.
+      case "$verdict" in
+        approved|none|pending) ;;
+        changes_requested) refusal="a reviewer requested changes" ;;
+        unreadable) refusal="its review verdict could not be read, and an unreadable review is not an approval" ;;
+        *) refusal="its review verdict '${verdict}' is not one this queue understands, and an unrecognised verdict is not an approval" ;;
+      esac
+    fi
+  fi
+
+  if [ -n "$refusal" ]; then
+    _queue_unlock
+    echo "ERROR: refusing to queue proposal ${id}: ${refusal}." >&2
+    echo "       The integration queue is not a way around a gate; it is the gate." >&2
+    echo "       Resolve it and offer the change again — there is no override flag." >&2
+    return 3
+  fi
+
+  _queue_update '.entries += [{id:$id, work_item:$wi, source_branch:$s, target_branch:$b,
+                               strategy:$st, state:"queued", enqueued_at:$at}]' \
+    --arg id "$id" --arg wi "$work_item" --arg s "$src_branch" --arg b "$target" \
+    --arg st "$strategy" --arg at "$(_queue_now)" || { _queue_unlock; return 1; }
+
+  local position
+  position="$(_queue_jq -r '.entries | length')"
+  _queue_unlock
+  _queue_announce "queued ${id}${work_item:+ (${work_item})} onto '${target}' at position ${position}"
+  jq -n --arg id "$id" --arg wi "$work_item" --arg b "$target" --argjson p "$position" \
+    '{id:$id, work_item:$wi, target_branch:$b, position:$p, state:"queued"}'
+  return 0
+}
+
+# status — what is queued, in what order, and under which mode. Readable WHILE
+# integration is running: readers never take the lock and the state file is
+# replaced atomically, so this answers mid-run rather than blocking on it.
+status() {
+  _queue_init || return 1
+  local mode="" reason="" rc=0 in_flight
+  # The RECORDED mode is authoritative only while an integration is in flight —
+  # that is the mode actually in effect, degradations included. Once the run is
+  # over, reporting the recorded value would answer a question about the past
+  # with the confidence of the present, so the mode is resolved fresh.
+  in_flight="$(_queue_jq -r '[.entries[] | select(.state == "integrating")] | length')"
+  if [ "$in_flight" != "0" ]; then
+    mode="$(_queue_jq -r '.mode')"
+    reason="$(_queue_jq -r '.mode_reason')"
+  fi
+  if [ -z "$mode" ]; then
+    local answer
+    answer="$(_queue_resolve_mode)" || rc=$?
+    [ "$rc" -ne 0 ] && return "$rc"
+    mode="${answer%%|*}"
+    reason="${answer#*|}"
+  fi
+  _queue_jq --arg m "$mode" --arg r "$reason" \
+    '{mode: $m,
+      mode_reason: $r,
+      batching: .batching,
+      batching_reason: .batching_reason,
+      depth: (.entries | length),
+      entries: [.entries | to_entries[] | {position: (.key + 1)} + (.value | {id, work_item, target_branch, state})],
+      gate_executions: (.gate_runs | length)}'
+}
+
+# mode — the negotiated mode, on stdout; the reason on stderr.
+mode() {
+  _queue_init || return 1
+  local answer rc=0
+  answer="$(_queue_resolve_mode)" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  _queue_announce "mode in effect: ${answer%%|*} — ${answer#*|}"
+  echo "${answer%%|*}"
+}
+
+# outcomes — the integration ledger: what merged, what was handed to a native
+# queue, and what integration rejected (and why).
+outcomes() {
+  _queue_init || return 1
+  _queue_jq '.outcomes'
+}
+
+# integrate — drain the queue.
+integrate() {
+  local max_batch="${FORGE_QUEUE_MAX_BATCH:-8}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --max) _forge_need_value --max $# || return 64; max_batch="$2"; shift 2 ;;
+      --max=*) max_batch="${1#--max=}"; shift ;;
+      *) echo "usage: queue.sh integrate [--max <n>]" >&2; return 64 ;;
+    esac
+  done
+  case "$max_batch" in
+    ''|*[!0-9]*) echo "ERROR: --max must be a positive integer" >&2; return 64 ;;
+  esac
+  [ "$max_batch" -ge 1 ] || { echo "ERROR: --max must be at least 1" >&2; return 64; }
+
+  _queue_gate_declared || return $?
+  _queue_lock || return 1
+  _queue_init || { _queue_unlock; return 1; }
+
+  local mode rc=0 ejected=0 landed=0 dry_run=0 rounds=0 max_rounds="${FORGE_QUEUE_MAX_ROUNDS:-200}"
+
+  # No-write is resolved and ANNOUNCED before anything runs, for the same
+  # reason the port resolves it first: a run that gates honestly and lands
+  # nothing must not look like a run that landed everything.
+  _forge_require_adapter _adapter_is_nowrite || { _queue_unlock; return $?; }
+  if _adapter_is_nowrite; then
+    _queue_announce "the forge adapter is in no-write mode — the mandatory gates will run, and NOTHING will be landed"
+  fi
+
+  mode="$(_queue_set_mode)" || { _queue_unlock; return 1; }
+
+  while :; do
+    rounds=$((rounds + 1))
+    if [ "$rounds" -gt "$max_rounds" ]; then
+      echo "ERROR: the integration queue made no progress in ${max_rounds} rounds — stopping" >&2
+      _queue_unlock
+      return 1
+    fi
+
+    # Re-read the mode every round: attribution may have degraded it, and a
+    # degraded mode that only took effect on the NEXT run would be exactly the
+    # silent-degradation failure this file exists to prevent.
+    mode="$(_queue_jq -r '.mode')"
+
+    if ! _queue_next_unit "$mode" "$max_batch"; then
+      break
+    fi
+    local base="$_QUEUE_UNIT_BASE"
+    local -a unit=()
+    local u
+    # Word-split on purpose, GLOB-split never: `set -f` around it so an id that
+    # somehow contained a `*` could not expand against the working directory.
+    set -f
+    for u in $_QUEUE_UNIT_IDS; do unit+=("$u"); done
+    set +f
+
+    # Everything about this unit came out of a FILE that another process wrote
+    # and an operator can edit, so it is re-validated before any of it reaches
+    # git. A bad value stops the run: ejecting the entry instead would record
+    # "integration rejected your change" for what is actually a corrupt queue.
+    if ! _queue_unit_usable "$base" "${unit[@]}"; then
+      _queue_mark queued "${unit[@]}"
+      _queue_unlock
+      return 1
+    fi
+
+    _queue_mark integrating "${unit[@]}"
+
+    # The gated tip comes OUT of the gate run. Taking a separate reading before
+    # it and comparing against that compared the wrong operand: the base can
+    # move between that reading and the one the build resolves, and then the
+    # check is about a tip nothing was ever gated on — reporting a stale base
+    # for a unit that was gated on the current one, and re-gating for nothing.
+    rc=0
+    local gated_tip=""
+    gated_tip="$(_queue_gate_set unit "$base" "${unit[@]}")" || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+      _queue_mark queued "${unit[@]}"
+      local before_depth after_depth
+      before_depth="$(_queue_jq -r '.entries | length')"
+      _queue_attribute "$base" "$rc" "${unit[@]}"
+      after_depth="$(_queue_jq -r '.entries | length')"
+      ejected=$((ejected + before_depth - after_depth))
+      continue
+    fi
+
+    # A pass against a base that has since moved is a pass against something
+    # that is not what will merge. It is discarded, not reused.
+    local tip_after
+    tip_after="$(_queue_base_tip "$base")" || { _queue_unlock; return 1; }
+    if [ "$tip_after" != "$gated_tip" ]; then
+      _queue_announce "'${base}' advanced from ${gated_tip} to ${tip_after} while [${_QUEUE_UNIT_IDS}] was gating"
+      _queue_announce "that result was against a stale base and is NOT sufficient to merge — re-gating against the new base"
+      _queue_mark queued "${unit[@]}"
+      continue
+    fi
+
+    # The unit passed against what will actually merge. Land its members in
+    # queue order — one gate execution, N merges, which is what batching buys.
+    local failed=0 id out
+    for id in "${unit[@]}"; do
+      rc=0
+      out="$(_queue_land_entry "$id" "$mode" "$base")" || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        # A refusal the QUEUE made (the proposal changed under it) carries its
+        # own reason; anything else is the port declining, and says so.
+        local land_reason
+        case "$out" in
+          refused:*) land_reason="${out#refused:}" ;;
+          *) land_reason="the forge port refused to land it (exit ${rc}) after it passed the mandatory gates" ;;
+        esac
+        _queue_eject "$id" "$land_reason" >/dev/null
+        ejected=$((ejected + 1))
+        failed=1
+        break
+      fi
+      # The port's own outcome vocabulary is carried through verbatim. Reading
+      # `dry-run` as `merged` would be the exact failure the forge contract was
+      # written to prevent — reporting a landing that never happened — and a
+      # no-write run is precisely when nothing has happened.
+      local outcome
+      outcome="$(jq -r '.outcome // "landed"' <<<"$out" 2>/dev/null || echo landed)"
+      case "$outcome" in
+        enqueued)
+          _queue_finish "$id" "enqueued" "handed to the platform's native merge queue after passing the mandatory gates"
+          landed=$((landed + 1)) ;;
+        dry-run)
+          _queue_finish "$id" "dry-run" "no-write mode: the mandatory gates ran, and NOTHING was landed"
+          dry_run=$((dry_run + 1)) ;;
+        *)
+          _queue_finish "$id" "merged" "landed on '${base}' after the mandatory gates passed against the prospective merged result"
+          landed=$((landed + 1)) ;;
+      esac
+    done
+    if [ "$failed" -eq 1 ]; then
+      # The rest of the unit keeps its place but loses its gate result: the
+      # content it was gated with is no longer what would merge.
+      _queue_mark queued "${unit[@]}"
+    fi
+  done
+
+  _queue_unlock
+  local remaining
+  remaining="$(_queue_jq -r '.entries | length')"
+  _queue_announce "integration finished in mode '${mode}': ${landed} landed, ${dry_run} announced-only (no-write), ${ejected} ejected, ${remaining} still queued"
+  jq -n --arg m "$mode" --argjson l "$landed" --argjson d "$dry_run" \
+        --argjson e "$ejected" --argjson r "$remaining" \
+    '{mode:$m, landed:$l, dry_run:$d, ejected:$e, queued:$r}'
+  # An ejection is not a crash, but it is NOT success either: the caller has a
+  # work item to write back as rejected, and a 0 here would let it skip that.
+  if [ "$ejected" -gt 0 ]; then
+    return 4
+  fi
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# CLI dispatch — active ONLY when executed, not when sourced (same reasoning as
+# port.sh: an executed file that silently sources-and-exits reads as an empty
+# result rather than a wrong invocation).
+# -----------------------------------------------------------------------------
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  _qcmd="${1:-}"; shift || true
+  if [ -n "$_qcmd" ] && case " $_QUEUE_PUBLIC_FNS " in *" $_qcmd "*) true ;; *) false ;; esac; then
+    "$_qcmd" "$@"
+  else
+    echo "usage: queue.sh <command> [args...]" >&2
+    echo "commands: $_QUEUE_PUBLIC_FNS" >&2
+    echo "contract: docs/forge-port.md (v${FORGE_CONTRACT_VERSION}) — the queue calls that port" >&2
+    exit 64  # EX_USAGE
+  fi
+fi
