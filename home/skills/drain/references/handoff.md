@@ -192,6 +192,11 @@ work item source is.
   contamination signal: STOP, do not open the PR; (3) **everything intended is
   committed** — every target file is in the diff and `git status` is clean.
   (Observed: a PR shipped a new helper without its call sites and fixed nothing.)
+  Step (2) has a **mechanism** — `bash scripts/drain/check-scope.sh --worktree
+  "$WS" --base "$base" --item "AB#<id>" --conflict-map "$map"` compares the
+  diff against the declared surface with the gate's own matcher. Run it; do not
+  eyeball the list. Exit 3 = excess (stop), 65 = could not compare (also stop —
+  it is never "clean"). `parallel.md` § The declared surface is checked.
 - **A fully green suite is the bar.** Any failure in the project's test suite is
   **blocking**. There is no "pre-existing / unrelated / not blocking" failure: a
   failure counts as pre-existing ONLY if you ran the same test on the current
@@ -224,7 +229,11 @@ work item source is.
   annotated `# @verifies REQ-<id>` and named `@test "REQ-<id>: ..."`, and lives
   with the story's code.
 - **Scope discipline.** Touch only the item's target files; surface anything else
-  as a new item rather than working it.
+  as a new item rather than working it. Under parallel dispatch this is not just
+  hygiene: the declared surface is what bought the item its track, so reaching
+  outside it can mean writing a file another track is writing. It is checked
+  mechanically before the proposal (`check-scope.sh`, above), and an excess that
+  intersects another track stops that track too.
 - **Secrets.** Never read, echo, or commit secrets. If the work needs a
   credential you do not have, stop and report.
 - **High-risk actions stay human-approved.** Landing to the default branch,

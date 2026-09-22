@@ -45,8 +45,13 @@ jq -e 'type == "object" and (.id | type == "string") and (.id | length > 0)' \
   "$WS/.claude/wi-context.json" >/dev/null || exit 1
 ```
 
-The hook requires only a non-empty string `.id`; the rest is for a human reading
-a stalled worktree. **Never write the marker to `$(git rev-parse
+The hook requires a non-empty string `.id` — and, since AB#529, **`runner` is
+enforced too**: with it set, `gate-tracked-edit.sh` admits edits only from a
+session whose `RUNNER_ID` matches, and denies every other actor (including one
+with no `RUNNER_ID` at all) by name. So `RUNNER_ID` must be exported in the
+session that writes the marker, or the drain locks itself out of its own
+worktree. `title` and `branch` remain for a human reading a stalled worktree.
+The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
 --show-toplevel)`** without `-C "$WS"`: run from the wrong cwd, that plants a
 live protected-path grant at the main checkout, where no drain is watching it.
 
@@ -126,6 +131,11 @@ fi
 `--no-renames` is load-bearing: with rename detection on, a file moved *into* a
 protected path can be reported as its old path and escape the trigger.
 
+`scripts/drain/check-scope.sh` answers a *different* question with the *same*
+two ingredients — this matcher and this `--no-renames` diff — so that "inside
+the declared surface" and "touches a protected path" can never drift apart:
+one glob implementation, one diff shape, two questions.
+
 **The array in step 3 is not style — an unquoted `$globs` is a live bug.** Word
 splitting is only half of what the shell does to an unquoted expansion; the other
 half is **pathname expansion**, and a protected glob is by construction a
@@ -176,8 +186,12 @@ an empty or stale branch.
 # 1. everything committed in the worktree
 [ -z "$(git -C "$WS" status --porcelain)" ] || exit 1
 
-# 2. the diff is exactly this item's scope
-git -C "$WS" diff --name-only --no-renames "$base"...HEAD
+# 2. the diff is exactly this item's scope — CHECKED against the surface this
+#    item declared, not eyeballed. Exit 3 = excess (the item stops here, and so
+#    does any in-flight track the excess intersects); 65 = the comparison could
+#    not be made, which is never the same answer as "clean".
+bash scripts/drain/check-scope.sh --worktree "$WS" --base "$base" \
+  --item "AB#${id}" --conflict-map "$map"
 
 # 3. publish the local branch (plain git — see the note below)
 git -C "$WS" push -u origin "$branch"
@@ -398,7 +412,30 @@ cheaper than opening a PR, waiting on the required check, and finding out on
 GitHub's dime; the ruleset is the mechanical backstop for landing, not a
 substitute for verifying before publishing.
 
-**AB#529 coordination.** AB#529 (verification staggering across concurrent
-worktrees) is not implemented by this policy — when it lands, the fix-round
-scope and the "full bar at 2d/2f" rule above are the two points that may need
-reconciling with whatever staggering scheme it introduces.
+### Staggering across concurrent tracks (AB#529)
+
+Parallel dispatch (`parallel.md`) reconciles with the policy above in one
+sentence: **concurrency may delay a verification run; it may never substitute a
+narrower one.**
+
+Concretely, nothing above changes when tracks run concurrently. Each item's bar
+is exactly what it would be in a serial drain — the full bar at 2d's first
+pass, the fix-round tier for a round driven by a 2e finding, the full bar again
+at 2f immediately before push. Staggering is a decision about *when* those runs
+execute: when several tracks would start a heavy bar at the same moment, run
+them one after another rather than together. A queued run is still that item's
+whole bar when it starts.
+
+Two things this does **not** license, because both were the cheap
+mis-readings waiting to happen:
+
+- **"The other track just ran the full bar, so this item can run the tier."**
+  No. The tier is scoped to a *finding in this item*, never to what another
+  worktree proved about a different diff on a different base.
+- **"Several tracks are in flight, so run the narrow bar and let the
+  integration queue catch the rest."** No. The queue gates the *prospective
+  merged result* — a different question from "is this item green" — and its
+  existence is why 2f's bar is cheap to run *before* the proposal exists, not a
+  reason to skip it.
+
+This closes the coordination note this section used to carry.

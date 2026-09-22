@@ -33,7 +33,8 @@ hand the step to the operator.** Never substitute a raw code-host/board CLI:
 sanitization and capability checks live in the port.
 
 References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) ·
-`board-ops.md` (modes, claims) · `change-flow.md` (branch, marker, PR) · `smoke.md`.
+`board-ops.md` (modes, claims) · `change-flow.md` (branch, marker, PR) ·
+`parallel.md` (tracks, seams, one writer) · `smoke.md`.
 
 ## 0. Preflight
 
@@ -68,8 +69,19 @@ is the habit this replaces.
   run **stops here having claimed nothing**.
 - **Scope discovered mid-batch is a new item for a FUTURE batch**, never
   worked under the current approval.
+- **The parallel plan is part of THIS approval** (`bash
+  scripts/drain/plan-tracks.sh`): tracks and their items, the parallelism,
+  shared tails, seams, derived surfaces needing approval, items serialized
+  conservatively. Exit **3** = no map ⇒ one serial track, announced. Nothing is
+  claimed or dispatched before it (`parallel.md`).
 
-## 2. Per item
+## 2. Per item, in its track
+
+Tracks run **concurrently**; items within a track run **in order**, each from a
+base holding the previous one's committed result. Every item gets the whole of
+2a–2g — own worktree, marker, review battery, never a reused verdict — and each
+worktree has **one writer**, named by the marker's `runner`: anyone else
+(reviewers included) reads and never writes (`parallel.md`).
 
 ### 2a. Claim, then confirm the claim
 Claim with the board's **operator identity**, not the runner id (`board-ops.md`
@@ -120,21 +132,26 @@ derivable, not self-assessed — plus `bash scripts/validate-config.sh`. Not
 the full bar; the full bar runs at 2d's first pass and again at 2f. Landing
 is mechanically gated: main requires a PR and a green `quality` check (repo
 ruleset); `release.yml`'s `needs: quality` additionally blocks publishing.
-Rationale and AB#529 coordination: `change-flow.md` § Verification tiers.
+Concurrency may **delay** a bar, never narrow one: `change-flow.md`
+§ Verification tiers.
 
-### 2f. Publish, propose, then ENQUEUE — never land directly
-Run the full bar; green before push. A red bar re-opens 2c-2e for the fix —
-never a silent patch onto the branch being published. Push first, propose
-second; `propose_change` cannot see commits that exist only in the worktree.
-Then **enqueue** the proposal and run `bash scripts/forge/queue.sh integrate`:
-it negotiates its mode from the platform's declared capabilities and gates the
-**prospective merged result**, not the proposal head. Export
-`FORGE_QUEUE_GATE` first and invoke the command **exactly** as spelled here —
-permission matching is prefix-based on the literal string. Nothing else may
-land — `validate-config.sh` fails the build on any other call site. Commands,
-modes and the queue's configuration: `change-flow.md` §§ Publishing, The
-integration queue. `--base` is **required** and never empty — an unset
-`origin/HEAD` must STOP the step, not silently produce `--base ""`.
+### 2f. Check the scope, publish, propose, then ENQUEUE — never land directly
+Prove the diff is inside the surface that bought this item its track: `bash
+scripts/drain/check-scope.sh --worktree "$WS" --base "$base" --item "AB#${id}"
+--conflict-map "$map"`. **3** = excess ⇒ back to 2c, never onward to the
+proposal — and any in-flight track the excess intersects stops too; **65** =
+could not compare, which is never "clean". Then the full bar; green before push. A red bar
+re-opens 2c-2e for the fix — never a silent patch onto the branch being
+published. Push first, propose second; `propose_change` cannot see commits that
+exist only in the worktree. Then **enqueue** the proposal and run `bash
+scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's
+declared capabilities and gates the **prospective merged result**, not the
+proposal head. Export `FORGE_QUEUE_GATE` first and invoke the command
+**exactly** as spelled here — permission matching is prefix-based on the literal
+string. Nothing else may land — `validate-config.sh` fails the build on any
+other call site. Commands, modes and the queue's configuration: `change-flow.md`
+§§ Publishing, The integration queue. `--base` is **required** and never empty —
+an unset `origin/HEAD` must STOP the step, not silently produce `--base ""`.
 
 ### 2g. Write back, then tear down
 Board state **and** the PR URL go back to the source; then remove the marker and
@@ -145,15 +162,17 @@ with the reason** — never delivered.
 
 ## 3. Loop
 
-Next item, until the batch is exhausted or a **systemic** blocker appears: a
-DRY-RUN/unreachable board, a red base branch, an unusable port, or the same
-failure twice.
+Next item in each track, until the batch is exhausted or a **systemic** blocker
+appears: a DRY-RUN/unreachable board, a red base branch, an unusable port, or
+the same failure twice. Systemic stops **every** track.
 
-A single blocked item is not systemic. Release it cleanly, **always in this
-order**: `rm "$WS/.claude/wi-context.json"`, `ExitWorktree`, then return the
-item (`update_item "$id" --state New`, or heading back to `[New]`), and
-record why — a surviving marker is a live grant for the next worktree there.
-Announce each transition, e.g. `[drain] AB#501 → debugger`.
+A single blocked item is not systemic — the other tracks continue. Release it
+cleanly, **always in this order**: `rm "$WS/.claude/wi-context.json"`,
+`ExitWorktree`, then return the item (`update_item "$id" --state New`, or
+heading back to `[New]`), and record why — a surviving marker is a live grant
+for the next worktree there. Announce each transition with its track — e.g.
+`[drain] track-2 AB#501 → debugger` — and how many tracks run concurrently: a
+live view is a mirror, the board is the record (`parallel.md` § Observability).
 
 ## 4. Close the batch with `/retro`
 

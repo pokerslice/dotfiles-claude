@@ -102,7 +102,7 @@ section:Hook commands resolve in the real hook env (AB#535: \$CLAUDE_CONFIG_DIR 
 section:Gate configuration (.claude/gate.json)|covered|tests/requirements/req-481.bats|validate-config.sh fails when gate.json verify_allowlist is not an array of strings
 section:Test-name @verifies contract (record-verification.sh parser)|covered|tests/requirements/req-481.bats|validate-config.sh fails when an @test name under tests/requirements contains a hash character
 section:Test-name TAP-comment contract (record-verification.sh parser)|allowlisted|AB#548|no fixture violates the TAP-comment contract and confirms the gate catches it
-section:Board/forge adapters parse under the local /bin/bash (bash-3.2 class gate)|covered|scripts/validate-config.sh|negative control — /bin/bash (3.x) rejects an apostrophe-in-comment-inside-\$(...) fixture, confirming the gate above has teeth here
+section:Shipped scripts parse under the local /bin/bash (bash-3.2 class gate)|covered|scripts/validate-config.sh|negative control — /bin/bash (3.x) rejects an apostrophe-in-comment-inside-\$(...) fixture, confirming the gate above has teeth here
 section:Board port: contract document|covered|tests/harness/port-conformance.bats|REQ-509: a caller cannot silently stop consulting the deviation register
 section:Board port: document, dispatcher and adapters agree on the operation set|allowlisted|AB#548|no fixture desyncs the declared operation set between the contract, the dispatcher and an adapter and confirms the gate catches it
 section:Board port: adapter declarations|covered|tests/harness/port-conformance.bats|REQ-509: a NEW adapter may not declare the transitional legacy-exit2 vocabulary
