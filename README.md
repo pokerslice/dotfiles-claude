@@ -28,7 +28,11 @@ dotfiles-claude/
 │   ├── validate-config.sh           # Config + agent linter (CI gate)
 │   ├── boards/                      # Board port, adapters, contract parser and
 │                                    #   board-structure schema → ~/.claude/boards
-│   └── forge/                       # Forge port + adapters (code hosts)
+│   ├── drain/                       # Drain-loop mechanics: the conflict map that
+│                                    #   assigns items to parallel tracks, and the
+│                                    #   declared-surface scope check
+│   └── forge/                       # Forge port + adapters (code hosts) and the
+│                                    #   integration queue (the only route to main)
 │
 ├── tests/
 │   ├── requirements/                # Requirement-tagged BATS suites
