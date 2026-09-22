@@ -125,6 +125,7 @@ naming both identities, when they differ. In effect:
 | marker `runner` | `RUNNER_ID` | outcome |
 |---|---|---|
 | absent | anything | admitted (every pre-AB#529 marker still works) |
+| `""` (present, empty) | anything | admitted as legacy — an empty string names nobody, and whoever can write the marker can already write any `runner` |
 | set | same | admitted — this is the workspace's writer |
 | set | different | **denied**, naming holder and actor |
 | set | unset | **denied** — an actor that cannot say who it is is not the holder |
