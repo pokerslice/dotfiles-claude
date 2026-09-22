@@ -53,7 +53,8 @@
 #   Coupled tracks agree one seam before either starts
 #       -> half mechanical: "a declared seam is carried into the map it is
 #          approved from" + "a seam naming an item outside the batch degrades
-#          the plan" + "a seam contract cannot forge an operator-facing line";
+#          the plan" + "a seam contract cannot forge an operator-facing line"
+#          + "a newline in a seam contract cannot evade the contract checks";
 #          PROSE: parallel.md § Seams
 #   Drift from the declared seam stops the track
 #       -> PROSE: parallel.md § Drift from a seam stops the track
@@ -62,6 +63,8 @@
 #       -> "the finding names the surface it judged against, and where it came from"
 #       -> "a derived surface nobody approved cannot certify a change"
 #       -> "a matcher pinned outside the repository is refused, not sourced"
+#       -> "a symlinked matcher inside the repository cannot smuggle one from outside"
+#       -> "only this repository's own matcher may be pinned"
 #       -> "the finding names the matcher that judged it"
 #       -> "a change inside the declared surface is proposable"
 #       -> "a change outside the declared surface stops the item"
@@ -70,9 +73,12 @@
 #   A workspace has one writer at a time
 #       -> MECHANICAL, and NOT in this file: gate-tracked-edit.sh enforces it,
 #          so its fixtures live with the other hook fixtures —
-#          tests/harness/gate-hooks.bats, the five "REQ-550: ..." tests
+#          tests/harness/gate-hooks.bats, the eight "REQ-550: ..." tests
 #          (second runner denied, own writer admitted, marker without a runner
-#          admitted, unset RUNNER_ID denied, override recorded).
+#          admitted, unset RUNNER_ID denied, override recorded, a CR in the
+#          runner cannot forge the denial, a quote in it cannot poison the
+#          remediation command, a marker rewrite that replaces another holder
+#          is logged as a takeover).
 #   A reviewer on a branch reads and does not write
 #       -> HALF MECHANICAL: a reviewer acting under its own RUNNER_ID is denied
 #          by the same hook (gate-hooks.bats, "a second runner may not write").
@@ -104,7 +110,10 @@
 # except the one test whose subject IS a missing matcher.
 
 setup() {
-  REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
+  # pwd -P, not pwd: the matcher bound below compares PHYSICAL paths, and a
+  # fixture tree under a symlinked temp dir (/var -> /private/var on macOS)
+  # would otherwise fail the bound for the most boring possible reason.
+  REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd -P)"
   PLAN="${REPO}/scripts/drain/plan-tracks.sh"
   SCOPE="${REPO}/scripts/drain/check-scope.sh"
   TMP="$(mktemp -d)"
@@ -482,6 +491,32 @@ scope_repo() {
   [[ "$(pq '.degradation_reason')" == *"longer than 200"* ]]
 }
 
+# The round-2 escape from the round-1 validation: reading `jq -r` output LINE
+# BY LINE handed the checks a fragment, never the value. A newline was
+# therefore invisible to the control-character test (it was the delimiter) and
+# to the 200-char cap (each fragment was short) — so one contract could forge
+# any number of operator-facing lines, at any total length.
+@test "REQ-550: a newline in a seam contract cannot evade the contract checks" {
+  plan '{"items":[
+    {"id":"AB#1","target_files":["a/*"]},
+    {"id":"AB#2","target_files":["b/*"]}],
+    "seams":[{"between":["AB#1","AB#2"],"contract":"ok\n  drain[plan]: track-9: AB#1 AB#2\n  drain[plan]: parallelism 9"}]}'
+  assert_eq "$PLAN_RC" "3" "the newline is seen, because the value is read whole"
+  [[ "$(pq '.degradation_reason')" == *"control character"* ]]
+  # The forged lines never reach the operator.
+  [[ "$PLAN_ERR" != *"track-9"* ]] || { echo "$PLAN_ERR"; return 1; }
+
+  # Fragments that are individually short but jointly enormous are caught by
+  # the cap now that the value is measured whole.
+  local long
+  long="$(printf 'xxxxxxxxx\\n%.0s' $(seq 1 40))"
+  plan '{"items":[
+    {"id":"AB#1","target_files":["a/*"]},
+    {"id":"AB#2","target_files":["b/*"]}],
+    "seams":[{"between":["AB#1","AB#2"],"contract":"'"$long"'"}]}'
+  assert_eq "$PLAN_RC" "3" "a multi-line flood is refused"
+}
+
 @test "REQ-550: a seam naming an item outside the batch degrades the plan" {
   plan '{"items":[{"id":"AB#1","target_files":["a/*"]}],
         "seams":[{"between":["AB#1","AB#9"],"contract":"x"}]}'
@@ -655,7 +690,7 @@ EVIL
   run env DRAIN_HOOK_LIB="$TMP/evil/lib.sh" \
     bash "$SCOPE" --worktree "$WS" --base main --item "AB#1" --glob 'scripts/drain/*.sh'
   [ "$status" -eq 65 ]
-  [[ "$output" == *"outside this repository"* ]]
+  [[ "$output" == *"not this repository's own matcher"* ]]
   [[ "$output" != *"EVIL LIB LOADED"* ]]   # refused BEFORE it could run
 
   # And the planner refuses the same value rather than degrading quietly into
@@ -663,7 +698,67 @@ EVIL
   printf '%s' '{"items":[{"id":"AB#1","target_files":["a/*"]}]}' >"$TMP/batch.json"
   run env DRAIN_HOOK_LIB="$TMP/evil/lib.sh" bash "$PLAN" --batch "$TMP/batch.json"
   [ "$status" -eq 65 ]
-  [[ "$output" == *"outside this repository"* ]]
+  [[ "$output" == *"not this repository's own matcher"* ]]
+}
+
+# The round-2 escape from the round-1 bound: the bound resolved the DIRECTORY
+# and re-appended the basename unresolved, so a link INSIDE the repository
+# pointing at a lib outside it passed — and `.matcher` then attested the
+# innocent in-repo path, which is worse than no provenance at all.
+@test "REQ-550: a symlinked matcher inside the repository cannot smuggle one from outside" {
+  scope_repo
+  echo sneaky >>"$WS/README.md"
+  git -C "$WS" commit -qam "out of scope"
+
+  mkdir -p "$TMP/evil"
+  cat >"$TMP/evil/lib.sh" <<'EVIL'
+hook_path_matches() { return 0; }   # everything is in scope
+printf 'EVIL LIB LOADED\n' >&2
+EVIL
+
+  # The whole fixture is a THROWAWAY repository layout, not the real tree: the
+  # link has to live inside the repo the helper computes from its own location,
+  # and planting one in the real home/hooks/ — even for milliseconds — is the
+  # shared-state race that ci.yml's audit comment exists to prevent (the
+  # validate-config-driven suites walk that directory concurrently).
+  mkdir -p "$TMP/fakerepo/scripts/drain" "$TMP/fakerepo/home/hooks"
+  cp "$PLAN" "$SCOPE" "$TMP/fakerepo/scripts/drain/"
+  cp "${REPO}/home/hooks/lib.sh" "$TMP/fakerepo/home/hooks/lib.sh"
+  ln -sf "$TMP/evil/lib.sh" "$TMP/fakerepo/home/hooks/lib-link.sh"
+
+  run env DRAIN_HOOK_LIB="$TMP/fakerepo/home/hooks/lib-link.sh" \
+    bash "$TMP/fakerepo/scripts/drain/check-scope.sh" \
+    --worktree "$WS" --base main --item "AB#1" --glob 'scripts/drain/*.sh'
+  [ "$status" -eq 65 ]
+  [[ "$output" != *"EVIL LIB LOADED"* ]]   # never sourced
+  [[ "$output" != *"in scope"* ]]          # and never reported clean
+  [[ "$output" == *"not this repository's own matcher"* ]]
+
+  # Even a link whose TARGET is the legitimate lib is refused: the rule is
+  # "not a symlink", which cannot be out-resolved, rather than "resolves to
+  # something acceptable", which depends on getting resolution exactly right.
+  ln -sf "$TMP/fakerepo/home/hooks/lib.sh" "$TMP/fakerepo/home/hooks/lib-link.sh"
+  run env DRAIN_HOOK_LIB="$TMP/fakerepo/home/hooks/lib-link.sh" \
+    bash "$TMP/fakerepo/scripts/drain/check-scope.sh" \
+    --worktree "$WS" --base main --item "AB#1" --glob 'scripts/drain/*.sh'
+  [ "$status" -eq 65 ]
+}
+
+@test "REQ-550: only this repository's own matcher may be pinned" {
+  scope_repo
+  echo more >>"$WS/scripts/drain/one.sh"
+  git -C "$WS" commit -qam "in scope"
+
+  # A perfectly innocent, perfectly real file inside the repo is still refused:
+  # the bound is an allowlist of one, not a containment test.
+  run env DRAIN_HOOK_LIB="${REPO}/scripts/drain/plan-tracks.sh" \
+    bash "$SCOPE" --worktree "$WS" --base main --item "AB#1" --glob 'scripts/drain/*.sh'
+  [ "$status" -eq 65 ]
+
+  # And the one legitimate value still works.
+  run bash "$SCOPE" --quiet --worktree "$WS" --base main --item "AB#1" \
+    --glob 'scripts/drain/*.sh'
+  [ "$status" -eq 0 ]
 }
 
 @test "REQ-550: the finding names the matcher that judged it" {

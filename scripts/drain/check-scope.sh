@@ -205,14 +205,15 @@ done
 # DRAIN_HOOK_LIB is SOURCED by the loader, so a value pointing anywhere is code
 # execution AND a complete bypass of this check: a lib defining
 # `hook_path_matches() { return 0; }` makes every changed file "inside the
-# surface". The loader refuses a value outside this repository (rc 2); that
+# surface". The loader refuses anything but this repository's own
+# home/hooks/lib.sh, and refuses that path if it is a symlink (rc 2); that
 # refusal is reported here rather than quietly falling back, and the matcher
 # that DID load is announced and reported in the finding.
 _scope_matcher_rc=0
 _plan_load_matcher || _scope_matcher_rc=$?
 case "$_scope_matcher_rc" in
   0) _scope_announce "matcher: ${_PLAN_MATCHER}" ;;
-  2) _scope_stop "DRAIN_HOOK_LIB ('${DRAIN_HOOK_LIB:-}') is outside this repository — refusing to source it as the matcher" ;;
+  2) _scope_stop "DRAIN_HOOK_LIB ('${DRAIN_HOOK_LIB:-}') is not this repository's own matcher (only <repo>/home/hooks/lib.sh, not a symlink) — refusing to source it" ;;
   *) _scope_stop "hook_path_matches is unavailable — the gate's own glob matcher could not be loaded" ;;
 esac
 

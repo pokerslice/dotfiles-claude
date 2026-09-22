@@ -149,9 +149,10 @@ _plan_usage() {
 # that merely defines `hook_path_matches() { return 0; }` turns the scope check
 # into a rubber stamp and the conflict map into "nothing ever overlaps". So:
 #
-#   1. DRAIN_HOOK_LIB is honoured ONLY for a path inside this repository (it
-#      exists so a test, or a checkout being drained, can pin the matcher to
-#      its own copy — not so an environment variable can inject code);
+#   1. DRAIN_HOOK_LIB is honoured ONLY for THE one path it exists to name:
+#      <this repository>/home/hooks/lib.sh, exactly. It exists so a test, or a
+#      checkout being drained, can pin the matcher to its own copy — not so an
+#      environment variable can choose what code gets sourced;
 #   2. a REJECTED value is a refusal (return 2), never a silent fall-through to
 #      the next candidate — an ignored override reads as success and is exactly
 #      the bypass this bound exists to close;
@@ -159,20 +160,34 @@ _plan_usage() {
 #   4. the path actually loaded is ANNOUNCED and reported in the output, so
 #      "which matcher judged this" is answerable after the fact.
 #
+# WHY EXACT EQUALITY AND NOT "somewhere under the repo". The first version of
+# this bound resolved the DIRECTORY with `pwd -P` and then re-appended the
+# basename UNRESOLVED. A symlink at that final component — a file inside the
+# repository pointing at an attacker's lib outside it — passed the bound and
+# was sourced, and the `.matcher` field then attested the innocent in-repo
+# path. Two lessons, both encoded below: resolve the WHOLE path, not the
+# directory; and prefer an allowlist of one to a containment test, because a
+# containment test is only ever as good as the resolution that feeds it.
+# A symlinked final component is refused outright rather than followed: there
+# is no legitimate reason for this specific file to be a link, and refusing is
+# a rule that cannot be out-resolved.
+#
 # Returns: 0 loaded (path in $_PLAN_MATCHER) · 1 no candidate defines the
-# function · 2 DRAIN_HOOK_LIB was set to a path outside this repository.
+# function · 2 DRAIN_HOOK_LIB named anything other than this repository's own
+# home/hooks/lib.sh.
 _PLAN_MATCHER=""
 
 _plan_load_matcher() {
-  local candidate real repo
+  local candidate real repo dir
   repo="$(cd "$_PLAN_REPO" 2>/dev/null && pwd -P)" || repo="$_PLAN_REPO"
 
   if [ -n "${DRAIN_HOOK_LIB:-}" ]; then
-    real="$(cd "$(dirname "$DRAIN_HOOK_LIB")" 2>/dev/null && pwd -P)/$(basename "$DRAIN_HOOK_LIB")"
-    case "$real" in
-      "$repo"/*) ;;
-      *) return 2 ;;
-    esac
+    # A link at the final component is refused, not resolved.
+    [ ! -L "$DRAIN_HOOK_LIB" ] || return 2
+    dir="$(cd "$(dirname "$DRAIN_HOOK_LIB")" 2>/dev/null && pwd -P)" || return 2
+    [ -n "$dir" ] || return 2
+    real="${dir}/$(basename "$DRAIN_HOOK_LIB")"
+    [ "$real" = "${repo}/home/hooks/lib.sh" ] || return 2
   fi
 
   for candidate in \
@@ -293,6 +308,13 @@ _plan_globs_overlap() {
 # confined to, or nothing. A glob only counts as a tail when it IS a tail
 # pattern or is a single path matched by one: `tests/**` is not a tail just
 # because a tail lives under it.
+#
+# NO CASE FOLDING HERE, deliberately — the asymmetry is the point. Everywhere
+# else folding NARROWS the answer (more pairs look overlapping, fewer tracks,
+# safe). Here it would WIDEN a carve-out: folding would make `Readme.md` match
+# the `README.md` tail and buy a separate track. The overlap test upstream has
+# already folded and found the collision, so an unfolded miss here simply
+# leaves the two items in one track — the conservative outcome.
 _plan_tail_pattern() {
   local g="$1" t
   while IFS= read -r t; do
@@ -554,14 +576,23 @@ printf '%s' "$_plan_seams" \
              and (.between | map(type == "string") | all)
              and (.contract // "" | type == "string") and (.contract // "" | length > 0)) | all)' \
   >/dev/null 2>&1 || _plan_degrade "a declared seam is malformed (needs two item ids and a contract)"
-while IFS= read -r _contract; do
+#
+# NUL-delimited, and the reason is the bug it fixes: reading `jq -r` output
+# line by line hands the checks below a LINE FRAGMENT, not the value. A
+# contract containing a newline was therefore never seen whole — each fragment
+# passed the control-character test (the newline was the delimiter, not part of
+# the fragment) and the 200-char cap (each fragment was short), so a single
+# contract could forge as many operator-facing lines as it liked, at any
+# length. `jq -j` + `read -d ''` delimits on a byte that cannot occur inside a
+# JSON string, so what is validated is exactly what will be printed.
+while IFS= read -r -d '' _contract; do
   [ -n "$_contract" ] || continue
   [ "${#_contract}" -le 200 ] \
     || _plan_degrade "a declared seam's contract is longer than 200 characters"
   case "$_contract" in
     *[[:cntrl:]]*) _plan_degrade "a declared seam's contract contains a control character" ;;
   esac
-done < <(printf '%s' "$_plan_seams" | jq -r '.[].contract')
+done < <(printf '%s' "$_plan_seams" | jq -j '.[].contract + "\u0000"')
 while IFS= read -r _sid; do
   [ -n "$_sid" ] || continue
   # Validate the SHAPE before the message below prints it: an id is untrusted
@@ -584,8 +615,8 @@ _plan_load_matcher || _plan_matcher_rc=$?
 case "$_plan_matcher_rc" in
   0) _plan_announce "matcher: ${_PLAN_MATCHER}" ;;
   2)
-    echo "plan-tracks.sh: DRAIN_HOOK_LIB ('${DRAIN_HOOK_LIB:-}') is outside this repository — refusing to source it" >&2
-    echo "plan-tracks.sh: the matcher may only be pinned to a file inside ${_PLAN_REPO}" >&2
+    echo "plan-tracks.sh: DRAIN_HOOK_LIB ('${DRAIN_HOOK_LIB:-}') is not this repository's own matcher — refusing to source it" >&2
+    echo "plan-tracks.sh: the only value accepted is ${_PLAN_REPO}/home/hooks/lib.sh (and it may not be a symlink)" >&2
     exit 65
     ;;
   *) _plan_degrade "hook_path_matches is unavailable — the gate's own glob matcher could not be loaded" ;;

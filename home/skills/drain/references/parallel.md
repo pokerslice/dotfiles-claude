@@ -144,9 +144,23 @@ A second actor that finds a different `runner` does **not** edit, does not
 stops and reports. The marker is also the protected-path grant, so removing
 someone else's marker both steals the workspace and disarms their gate.
 
+**Export a STABLE `RUNNER_ID`, not a per-session one.** Where `RUNNER_ID` is
+not exported, the board port derives one from hostname and **PID**. A marker
+written with a PID-derived id therefore stops matching the moment that session
+ends: the same human, in the same worktree, the next morning, is a *different*
+runner and is denied. That is the rule working as specified — a new session is
+a new writer — but the friction is avoidable, and the fix is one line in the
+shell profile: export a stable per-runner id. Two remedies when you meet it:
+export `RUNNER_ID` to the id the denial names (after checking nobody else is
+live there), or release the worktree the way the drain does and reclaim it.
+*Follow-up work: a stable runner identity, so this cannot happen by default.*
+
 **Bounds, stated rather than implied.** The hook gates the *edit tools*. A
 write made through the shell, and a rewrite of the marker itself, are outside
-it — as they are for every other rule this hook carries. Taking over a
+it — as they are for every other rule this hook carries. A marker rewrite that
+replaces a different holder is at least **recorded as such** in the gate log
+("REPLACING HOLDER …"), so a silent takeover leaves evidence even though it is
+not blocked. Taking over a
 genuinely abandoned worktree is a release (remove the marker, `ExitWorktree`)
 followed by a fresh claim, not a second marker written beside the first; the
 `CLAUDE_GATE_OVERRIDE=1` escape hatch exists for the case that does not fit,
