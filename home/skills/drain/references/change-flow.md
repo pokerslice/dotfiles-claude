@@ -45,8 +45,13 @@ jq -e 'type == "object" and (.id | type == "string") and (.id | length > 0)' \
   "$WS/.claude/wi-context.json" >/dev/null || exit 1
 ```
 
-The hook requires only a non-empty string `.id`; the rest is for a human reading
-a stalled worktree. **Never write the marker to `$(git rev-parse
+The hook requires a non-empty string `.id` — and, since AB#529, **`runner` is
+enforced too**: with it set, `gate-tracked-edit.sh` admits edits only from a
+session whose `RUNNER_ID` matches, and denies every other actor (including one
+with no `RUNNER_ID` at all) by name. So `RUNNER_ID` must be exported in the
+session that writes the marker, or the drain locks itself out of its own
+worktree. `title` and `branch` remain for a human reading a stalled worktree.
+The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
 --show-toplevel)`** without `-C "$WS"`: run from the wrong cwd, that plants a
 live protected-path grant at the main checkout, where no drain is watching it.
 

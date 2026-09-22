@@ -138,9 +138,9 @@ Concurrency may **delay** a bar, never narrow one: `change-flow.md`
 ### 2f. Check the scope, publish, propose, then ENQUEUE — never land directly
 Prove the diff is inside the surface that bought this item its track: `bash
 scripts/drain/check-scope.sh --worktree "$WS" --base "$base" --item "AB#${id}"
---conflict-map "$map"`. **3** = excess ⇒ the item stops before it is proposed,
-and any in-flight track the excess intersects stops too; **65** = could not
-compare, which is never "clean". Then the full bar; green before push. A red bar
+--conflict-map "$map"`. **3** = excess ⇒ back to 2c, never onward to the
+proposal — and any in-flight track the excess intersects stops too; **65** =
+could not compare, which is never "clean". Then the full bar; green before push. A red bar
 re-opens 2c-2e for the fix — never a silent patch onto the branch being
 published. Push first, propose second; `propose_change` cannot see commits that
 exist only in the worktree. Then **enqueue** the proposal and run `bash

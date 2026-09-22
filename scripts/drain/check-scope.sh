@@ -38,11 +38,15 @@
 #                  [--glob G]... [--surface-file F]
 #                  [--conflict-map M] [--item ID] [--quiet]
 #
-# The surface comes from --glob/--surface-file, or from the conflict map's
-# entry for --item. Passing the map additionally answers the second half of
-# the question: WHICH other tracks an excess intersects.
+# The surface comes from the conflict map's entry for --item, OR from
+# --glob/--surface-file — never both: the map is the record of what was
+# approved, and a glob that could quietly replace it is a second, unrecorded
+# plan. Passing the map additionally answers the second half of the question:
+# WHICH other tracks an excess intersects.
 #
-# stdout: the finding, as JSON. stderr: the operator-facing summary.
+# stdout: the finding, as JSON — including the `surface` judged against,
+# its `surface_source` and the `matcher` that judged it, so the verdict stays
+# checkable after the run. stderr: the operator-facing summary.
 #
 # Exit codes:
 #   0   every changed file is inside the declared surface
@@ -94,13 +98,14 @@ _scope_base=""
 _scope_map=""
 _scope_item=""
 _scope_surface_file=""
+_scope_surface_source=""
 _scope_globs=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --worktree) [ "$#" -ge 2 ] || _scope_usage; _scope_ws="$2"; shift 2 ;;
     --base) [ "$#" -ge 2 ] || _scope_usage; _scope_base="$2"; shift 2 ;;
-    --glob) [ "$#" -ge 2 ] || _scope_usage; _scope_globs+=("$2"); shift 2 ;;
+    --glob) [ "$#" -ge 2 ] || _scope_usage; _scope_globs+=("$2"); _scope_surface_source="--glob"; shift 2 ;;
     --surface-file) [ "$#" -ge 2 ] || _scope_usage; _scope_surface_file="$2"; shift 2 ;;
     --conflict-map) [ "$#" -ge 2 ] || _scope_usage; _scope_map="$2"; shift 2 ;;
     --item) [ "$#" -ge 2 ] || _scope_usage; _scope_item="$2"; shift 2 ;;
@@ -138,6 +143,7 @@ git -C "$_scope_ws" rev-parse --verify --quiet "${_scope_base}^{commit}" >/dev/n
 
 if [ -n "$_scope_surface_file" ]; then
   [ -f "$_scope_surface_file" ] || _scope_stop "surface file '$_scope_surface_file' not found"
+  _scope_surface_source="--surface-file"
   while IFS= read -r _g; do
     [ -n "$_g" ] || continue
     case "$_g" in '#'*) continue ;; esac
@@ -149,21 +155,42 @@ if [ -n "$_scope_map" ]; then
   [ -f "$_scope_map" ] || _scope_stop "conflict map '$_scope_map' not found"
   jq -e . "$_scope_map" >/dev/null 2>&1 || _scope_stop "conflict map '$_scope_map' is not valid JSON"
   [ -n "$_scope_item" ] || _scope_stop "--conflict-map needs --item to know whose surface to use"
+
+  # THE MAP IS THE RECORD. A --glob beside a --conflict-map used to win
+  # silently, which means the surface that was approved at the batch gate could
+  # be replaced, at the moment of checking, by a wider one nobody saw — and the
+  # output named neither. Refuse the combination outright instead of choosing a
+  # precedence: whoever needs a different surface is describing a different
+  # plan, and that belongs in the map.
+  [ "${#_scope_globs[@]}" -eq 0 ] \
+    || _scope_stop "--glob/--surface-file cannot be combined with --conflict-map; the map is the record of the approved surface"
+  [ -z "$_scope_surface_file" ] \
+    || _scope_stop "--surface-file cannot be combined with --conflict-map; the map is the record of the approved surface"
+
   jq -e --arg id "$_scope_item" '[.items[]? | select(.id == $id)] | length == 1' "$_scope_map" \
     >/dev/null 2>&1 || _scope_stop "the conflict map has no entry for '$_scope_item'"
-  # A surface the map itself recorded as undeclared or derived-without-approval
-  # never bought a track; it also cannot certify a diff.
+
+  # A surface the map recorded as undeclared, or as DERIVED WITHOUT APPROVAL,
+  # never bought a track — and it cannot certify a diff either. Checking only
+  # the first case (the original defect here) let a derivation nobody approved
+  # act as the authority on what this item was allowed to touch.
   _scope_origin="$(jq -r --arg id "$_scope_item" \
     '.items[] | select(.id == $id) | .origin' "$_scope_map")"
   [ "$_scope_origin" != "undeclared" ] \
     || _scope_stop "'$_scope_item' has no declared file surface in the conflict map"
-  if [ "${#_scope_globs[@]}" -eq 0 ]; then
-    while IFS= read -r _g; do
-      [ -n "$_g" ] || continue
-      _scope_globs+=("$_g")
-    done < <(jq -r --arg id "$_scope_item" \
-              '.items[] | select(.id == $id) | .surface[]?' "$_scope_map")
+  if [ "$_scope_origin" = "derived" ]; then
+    jq -e --arg id "$_scope_item" \
+      '.items[] | select(.id == $id) | .derivation_approved == true' "$_scope_map" \
+      >/dev/null 2>&1 \
+      || _scope_stop "'$_scope_item' has a DERIVED file surface whose derivation is not marked approved — it cannot certify this change"
   fi
+
+  _scope_surface_source="conflict-map"
+  while IFS= read -r _g; do
+    [ -n "$_g" ] || continue
+    _scope_globs+=("$_g")
+  done < <(jq -r --arg id "$_scope_item" \
+            '.items[] | select(.id == $id) | .surface[]?' "$_scope_map")
 fi
 
 [ "${#_scope_globs[@]}" -gt 0 ] \
@@ -174,8 +201,20 @@ for _g in "${_scope_globs[@]}"; do
 done
 
 # --- the matcher -------------------------------------------------------------
-_plan_load_matcher \
-  || _scope_stop "hook_path_matches is unavailable — the gate's own glob matcher could not be loaded"
+#
+# DRAIN_HOOK_LIB is SOURCED by the loader, so a value pointing anywhere is code
+# execution AND a complete bypass of this check: a lib defining
+# `hook_path_matches() { return 0; }` makes every changed file "inside the
+# surface". The loader refuses a value outside this repository (rc 2); that
+# refusal is reported here rather than quietly falling back, and the matcher
+# that DID load is announced and reported in the finding.
+_scope_matcher_rc=0
+_plan_load_matcher || _scope_matcher_rc=$?
+case "$_scope_matcher_rc" in
+  0) _scope_announce "matcher: ${_PLAN_MATCHER}" ;;
+  2) _scope_stop "DRAIN_HOOK_LIB ('${DRAIN_HOOK_LIB:-}') is outside this repository — refusing to source it as the matcher" ;;
+  *) _scope_stop "hook_path_matches is unavailable — the gate's own glob matcher could not be loaded" ;;
+esac
 
 # --- the diff ----------------------------------------------------------------
 #
@@ -243,12 +282,23 @@ if [ -n "$_scope_map" ] && [ "$_scope_excess_n" -gt 0 ]; then
   done < <(jq -r '.items[]?.id' "$_scope_map")
 fi
 
+# The finding names the SURFACE it judged against and where that surface came
+# from. Without those two fields "within_surface: true" is unfalsifiable after
+# the fact — it could have been judged against the approved map or against
+# whatever glob the invocation happened to carry, and a reader cannot tell.
+_scope_surface_json="$(printf '%s\n' "${_scope_globs[@]}" \
+  | jq -Rsc 'split("\n") | map(select(length > 0))')"
+
 jq -n --arg item "${_scope_item:-unnamed}" --arg base "$_scope_base" \
       --arg worktree "$_scope_ws_abs" \
+      --arg matcher "${_PLAN_MATCHER:-}" \
+      --arg surface_source "${_scope_surface_source:-unspecified}" \
+      --argjson surface "$_scope_surface_json" \
       --argjson changed "$_scope_n" \
       --argjson excess "$_scope_excess_json" \
       --slurpfile intersects "$_scope_tmp/intersects" \
-  '{item:$item, base:$base, worktree:$worktree, changed:$changed,
+  '{item:$item, base:$base, worktree:$worktree, matcher:$matcher,
+    surface:$surface, surface_source:$surface_source, changed:$changed,
     within_surface: ($excess | length == 0),
     excess:$excess, intersects:$intersects}'
 

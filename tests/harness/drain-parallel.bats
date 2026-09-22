@@ -20,6 +20,10 @@
 #       -> "the track assignment is computed from the declared surfaces"
 #   The relation between two items' surfaces decides their tracks (Outline)
 #       -> "the relation between two surfaces decides their tracks"
+#       -> "a '**/' glob cannot buy a track it does not deserve" (the disjointness
+#          proof itself: a reproduced false-disjoint, plus the two rules it keeps)
+#       -> "surfaces that differ only in case are not disjoint"
+#       -> "a duplicated glob does not change the surface"
 #   An unknown surface costs parallelism, never safety
 #       -> "an undeclared surface is worked serially, and the operator is told why"
 #       -> "a declared surface with an unusable glob is serialized, not interpreted"
@@ -43,21 +47,37 @@
 #          PROSE: parallel.md § Inside a track
 #   A shared tail is announced as an expected rebase, not discovered as a conflict
 #       -> "a shared tail is flagged as an expected rebase point, naming who meets there"
+#       -> "trust-boundary files are not shared tails"
+#       -> "a non-default shared-tail list is announced and recorded in the map"
+#       -> "a shared-tails file with an unusable pattern fails closed"
 #   Coupled tracks agree one seam before either starts
 #       -> half mechanical: "a declared seam is carried into the map it is
 #          approved from" + "a seam naming an item outside the batch degrades
-#          the plan"; PROSE: parallel.md § Seams
+#          the plan" + "a seam contract cannot forge an operator-facing line";
+#          PROSE: parallel.md § Seams
 #   Drift from the declared seam stops the track
 #       -> PROSE: parallel.md § Drift from a seam stops the track
 #   Actual scope is checked against the declared surface
+#       -> "a glob cannot silently replace the surface the map recorded"
+#       -> "the finding names the surface it judged against, and where it came from"
+#       -> "a derived surface nobody approved cannot certify a change"
+#       -> "a matcher pinned outside the repository is refused, not sourced"
+#       -> "the finding names the matcher that judged it"
 #       -> "a change inside the declared surface is proposable"
 #       -> "a change outside the declared surface stops the item"
 #       -> "a file moved into the declared surface is excess where it came from"
 #       -> "excess that reaches into another track names that track too"
 #   A workspace has one writer at a time
-#       -> PROSE: parallel.md § One writer per workspace
+#       -> MECHANICAL, and NOT in this file: gate-tracked-edit.sh enforces it,
+#          so its fixtures live with the other hook fixtures —
+#          tests/harness/gate-hooks.bats, the five "REQ-550: ..." tests
+#          (second runner denied, own writer admitted, marker without a runner
+#          admitted, unset RUNNER_ID denied, override recorded).
 #   A reviewer on a branch reads and does not write
-#       -> PROSE: parallel.md § The reviewer reads, and does not write
+#       -> HALF MECHANICAL: a reviewer acting under its own RUNNER_ID is denied
+#          by the same hook (gate-hooks.bats, "a second runner may not write").
+#          That a reviewer must not adopt the writer's id, and must send
+#          findings back instead, is PROSE: parallel.md § The reviewer reads.
 #   Parallel dispatch never parallelizes landing
 #       -> PROSE: parallel.md § Landing is never parallel (the mechanism is
 #          AB#516's integration queue, proven in tests/harness/integration-queue.bats)
@@ -276,7 +296,10 @@ scope_repo() {
     "derived" "it is still recorded as derived"
   assert_eq "$(pq '[.pairs[] | select(.derived == true)] | length')" "1" \
     "the pair records that a derivation is load-bearing here"
-  [[ "$(printf '%s' "$PLAN_JSON" | jq -r '.pairs[0].reason')" == *"approved by the operator"* ]]
+  # The wording is deliberate and asserted: the script sees a FIELD in the
+  # batch, not a human approving anything, and the reason must not claim more
+  # than the script can know.
+  [[ "$(printf '%s' "$PLAN_JSON" | jq -r '.pairs[0].reason')" == *"marked approved in the batch"* ]]
 }
 
 # Scenario: A conflict map that cannot be computed yields a serial drain.
@@ -336,6 +359,50 @@ scope_repo() {
   assert_eq "$(pq '.serial')" "true" "and the collision costs the parallelism"
 }
 
+# A tail BUYS parallelism: adding one dissolves a real collision. That is the
+# widening direction, so it must be impossible to do invisibly — the source is
+# named in the map and announced, and the DEFAULT list is what a reader is
+# entitled to assume when it says "default".
+@test "REQ-550: a non-default shared-tail list is announced and recorded in the map" {
+  plan '{"items":[
+    {"id":"AB#1","target_files":["a/*","docs/inventory.md"]},
+    {"id":"AB#2","target_files":["b/*","docs/inventory.md"]}]}'
+  assert_eq "$(pq '.shared_tails_source')" "default" "the default list says so"
+  assert_eq "$(pq '.serial')" "true" "and docs/inventory.md is NOT a tail under it"
+
+  printf '# a wider list\ndocs/inventory.md\n' >"$TMP/tails"
+  DRAIN_SHARED_TAILS_FILE="$TMP/tails" plan '{"items":[
+    {"id":"AB#1","target_files":["a/*","docs/inventory.md"]},
+    {"id":"AB#2","target_files":["b/*","docs/inventory.md"]}]}'
+  assert_eq "$(pq '.parallelism')" "2" "the added tail bought the parallelism"
+  assert_eq "$(pq '.shared_tails_source')" "$TMP/tails" "and the map names what bought it"
+  [[ "$PLAN_ERR" == *"NON-DEFAULT shared-tail list"* ]] || { echo "$PLAN_ERR"; return 1; }
+}
+
+# Trust-boundary files are NOT tails: two items editing the gate's own
+# configuration is the case where losing a track is the cheap outcome.
+@test "REQ-550: trust-boundary files are not shared tails" {
+  local f
+  for f in .claude/gate.json scripts/validate-config.sh tests/gate-falsification.manifest; do
+    plan "{\"items\":[
+      {\"id\":\"AB#1\",\"target_files\":[\"a/*\",\"${f}\"]},
+      {\"id\":\"AB#2\",\"target_files\":[\"b/*\",\"${f}\"]}]}"
+    assert_eq "$(relation_of AB#1 AB#2)" "overlap" "'${f}' must collide, not flag"
+    assert_eq "$(pq '.serial')" "true" "'${f}' costs the track"
+  done
+}
+
+@test "REQ-550: a shared-tails file with an unusable pattern fails closed" {
+  printf '../../etc/passwd\n' >"$TMP/tails"
+  PLAN_RC=0
+  printf '%s' '{"items":[{"id":"AB#1","target_files":["a/*"]}]}' >"$TMP/batch.json"
+  DRAIN_SHARED_TAILS_FILE="$TMP/tails" bash "$PLAN" --batch "$TMP/batch.json" \
+    >"$TMP/plan.json" 2>"$TMP/plan.err" || PLAN_RC=$?
+  PLAN_JSON="$(cat "$TMP/plan.json")"; PLAN_ERR="$(cat "$TMP/plan.err")"
+  assert_eq "$PLAN_RC" "65" "a configuration error is not a silently wider list"
+  [[ "$PLAN_ERR" == *"unusable pattern"* ]]
+}
+
 # Scenario: Coupled tracks agree one seam before either starts — the half that
 # is mechanical: the seam is carried INTO the map the operator approves.
 @test "REQ-550: a declared seam is carried into the map it is approved from" {
@@ -347,6 +414,72 @@ scope_repo() {
   assert_eq "$(pq '.seams[0].between | join(",")')" "AB#1,AB#2" "the seam names both sides"
   [[ "$(pq '.seams[0].contract')" == *"enqueue"* ]]
   [[ "$PLAN_ERR" == *"seam:"* ]] || { echo "$PLAN_ERR"; return 1; }
+}
+
+# The reproduced glob exploit. `**/` compiles to an OPTIONAL separator, so
+# `data**/x.sh` matches `datax.sh` — which `*ax.sh` matches too. A suffix rule
+# that assumed the separator was always there "proved" these disjoint and would
+# have put two writers on the same file.
+@test "REQ-550: a '**/' glob cannot buy a track it does not deserve" {
+  plan '{"items":[
+    {"id":"AB#1","target_files":["data**/x.sh"]},
+    {"id":"AB#2","target_files":["*ax.sh"]}]}'
+  assert_eq "$(relation_of AB#1 AB#2)" "overlap" "datax.sh matches both"
+  assert_eq "$(track_of AB#1)" "$(track_of AB#2)" "so they share a track"
+
+  # The two disjointness rules the header advertises still hold — the fix
+  # narrows the suffix claim, it does not abandon it.
+  plan '{"items":[
+    {"id":"AB#1","target_files":["tests/**/*.bats"]},
+    {"id":"AB#2","target_files":["tests/**/*.sh"]}]}'
+  assert_eq "$(relation_of AB#1 AB#2)" "disjoint" "incompatible literal suffixes"
+  plan '{"items":[
+    {"id":"AB#1","target_files":["scripts/drain/*"]},
+    {"id":"AB#2","target_files":["scripts/forge/*"]}]}'
+  assert_eq "$(relation_of AB#1 AB#2)" "disjoint" "incompatible literal prefixes"
+}
+
+# The filesystem the drain runs on is routinely case-insensitive, where
+# Scripts/x.sh and scripts/x.sh are ONE file.
+@test "REQ-550: surfaces that differ only in case are not disjoint" {
+  plan '{"items":[
+    {"id":"AB#1","target_files":["Scripts/*.sh"]},
+    {"id":"AB#2","target_files":["scripts/*.sh"]}]}'
+  assert_eq "$(track_of AB#1)" "$(track_of AB#2)" "one file, one track"
+
+  plan '{"items":[
+    {"id":"AB#1","target_files":["scripts/drain/PLAN-tracks.sh"]},
+    {"id":"AB#2","target_files":["scripts/drain/plan-*.sh"]}]}'
+  assert_eq "$(track_of AB#1)" "$(track_of AB#2)" "plain path vs glob, folded"
+}
+
+# S3: a surface listing the same glob twice is the same surface.
+@test "REQ-550: a duplicated glob does not change the surface" {
+  plan '{"items":[
+    {"id":"AB#1","target_files":["a/*","a/*"]},
+    {"id":"AB#2","target_files":["a/*"]}]}'
+  assert_eq "$(printf '%s' "$PLAN_JSON" | jq -r '.items[] | select(.id=="AB#1") | .surface | length')" \
+    "1" "the duplicate is dropped"
+  assert_eq "$(relation_of AB#1 AB#2)" "identical" "so the surfaces compare as identical"
+}
+
+# The seam's contract is item-authored prose that this script PRINTS. A CR
+# forges an operator-facing line; reproduced in review.
+@test "REQ-550: a seam contract cannot forge an operator-facing line" {
+  plan '{"items":[
+    {"id":"AB#1","target_files":["a/*"]},
+    {"id":"AB#2","target_files":["b/*"]}],
+    "seams":[{"between":["AB#1","AB#2"],"contract":"ok\rdrain[plan]: track-9: AB#1 AB#2"}]}'
+  assert_eq "$PLAN_RC" "3" "a forged line is a malformed seam"
+  [[ "$(pq '.degradation_reason')" == *"control character"* ]]
+  printf '%s' "$PLAN_ERR" | grep -q $'\r' && { echo "a CR reached the operator"; return 1; }
+
+  plan '{"items":[
+    {"id":"AB#1","target_files":["a/*"]},
+    {"id":"AB#2","target_files":["b/*"]}],
+    "seams":[{"between":["AB#1","AB#2"],"contract":"'"$(printf 'x%.0s' $(seq 1 201))"'"}]}'
+  assert_eq "$PLAN_RC" "3" "an unbounded contract is refused too"
+  [[ "$(pq '.degradation_reason')" == *"longer than 200"* ]]
 }
 
 @test "REQ-550: a seam naming an item outside the batch degrades the plan" {
@@ -502,6 +635,111 @@ scope_repo() {
     --item "AB#1" --glob 'scripts/drain/*.sh'
   [ "$status" -eq 65 ]
   [[ "$output" == *"hook_path_matches is unavailable"* ]]
+}
+
+# The reproduced bypass: DRAIN_HOOK_LIB is SOURCED, so a lib that merely
+# defines `hook_path_matches() { return 0; }` made every changed file "inside
+# the surface" — a full pass-through of this check, from an environment
+# variable, silently.
+@test "REQ-550: a matcher pinned outside the repository is refused, not sourced" {
+  scope_repo
+  echo sneaky >>"$WS/README.md"
+  git -C "$WS" commit -qam "out of scope"
+
+  mkdir -p "$TMP/evil"
+  cat >"$TMP/evil/lib.sh" <<'EVIL'
+hook_path_matches() { return 0; }   # everything is in scope
+printf 'EVIL LIB LOADED\n' >&2
+EVIL
+
+  run env DRAIN_HOOK_LIB="$TMP/evil/lib.sh" \
+    bash "$SCOPE" --worktree "$WS" --base main --item "AB#1" --glob 'scripts/drain/*.sh'
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"outside this repository"* ]]
+  [[ "$output" != *"EVIL LIB LOADED"* ]]   # refused BEFORE it could run
+
+  # And the planner refuses the same value rather than degrading quietly into
+  # a map nobody can trust.
+  printf '%s' '{"items":[{"id":"AB#1","target_files":["a/*"]}]}' >"$TMP/batch.json"
+  run env DRAIN_HOOK_LIB="$TMP/evil/lib.sh" bash "$PLAN" --batch "$TMP/batch.json"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"outside this repository"* ]]
+}
+
+@test "REQ-550: the finding names the matcher that judged it" {
+  scope_repo
+  echo more >>"$WS/scripts/drain/one.sh"
+  git -C "$WS" commit -qam "in scope"
+
+  run bash "$SCOPE" --quiet --worktree "$WS" --base main --item "AB#1" \
+    --glob 'scripts/drain/*.sh'
+  [ "$status" -eq 0 ]
+  assert_eq "$(printf '%s' "$output" | jq -r '.matcher')" "$DRAIN_HOOK_LIB" \
+    "which matcher judged this is answerable after the run"
+}
+
+# B4: a --glob beside a --conflict-map silently replaced the approved surface,
+# and the output named neither.
+@test "REQ-550: a glob cannot silently replace the surface the map recorded" {
+  scope_repo
+  echo sneaky >>"$WS/README.md"
+  git -C "$WS" commit -qam "out of scope"
+
+  printf '%s' '{"items":[{"id":"AB#1","target_files":["scripts/drain/*.sh"]}]}' >"$TMP/batch.json"
+  bash "$PLAN" --quiet --batch "$TMP/batch.json" >"$TMP/map.json"
+
+  run bash "$SCOPE" --worktree "$WS" --base main --item "AB#1" \
+    --conflict-map "$TMP/map.json" --glob '**'
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"the map is the record"* ]]
+}
+
+@test "REQ-550: the finding names the surface it judged against, and where it came from" {
+  scope_repo
+  echo more >>"$WS/scripts/drain/one.sh"
+  git -C "$WS" commit -qam "in scope"
+
+  printf '%s' '{"items":[{"id":"AB#1","target_files":["scripts/drain/*.sh"]}]}' >"$TMP/batch.json"
+  bash "$PLAN" --quiet --batch "$TMP/batch.json" >"$TMP/map.json"
+
+  run bash "$SCOPE" --quiet --worktree "$WS" --base main --item "AB#1" \
+    --conflict-map "$TMP/map.json"
+  [ "$status" -eq 0 ]
+  assert_eq "$(printf '%s' "$output" | jq -r '.surface | join(",")')" "scripts/drain/*.sh" \
+    "the surface is in the finding"
+  assert_eq "$(printf '%s' "$output" | jq -r '.surface_source')" "conflict-map" \
+    "and so is where it came from"
+
+  run bash "$SCOPE" --quiet --worktree "$WS" --base main --item "AB#1" \
+    --glob 'scripts/drain/*.sh'
+  assert_eq "$(printf '%s' "$output" | jq -r '.surface_source')" "--glob" \
+    "a hand-passed surface says so"
+}
+
+# M2: the code checked only 'undeclared'. A derivation nobody approved never
+# bought a track, and it cannot certify a diff either.
+@test "REQ-550: a derived surface nobody approved cannot certify a change" {
+  scope_repo
+  echo more >>"$WS/scripts/drain/one.sh"
+  git -C "$WS" commit -qam "in scope"
+
+  printf '%s' '{"items":[
+    {"id":"AB#1","target_files":["scripts/drain/*.sh"],"surface_origin":"derived"},
+    {"id":"AB#2","target_files":["home/**"]}]}' >"$TMP/batch.json"
+  bash "$PLAN" --quiet --batch "$TMP/batch.json" >"$TMP/map.json"
+
+  run bash "$SCOPE" --worktree "$WS" --base main --item "AB#1" --conflict-map "$TMP/map.json"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"not marked approved"* ]]
+
+  # Approved, and the same change is judged normally.
+  printf '%s' '{"items":[
+    {"id":"AB#1","target_files":["scripts/drain/*.sh"],"surface_origin":"derived","derivation_approved":true},
+    {"id":"AB#2","target_files":["home/**"]}]}' >"$TMP/batch.json"
+  bash "$PLAN" --quiet --batch "$TMP/batch.json" >"$TMP/map.json"
+  run bash "$SCOPE" --quiet --worktree "$WS" --base main --item "AB#1" \
+    --conflict-map "$TMP/map.json"
+  [ "$status" -eq 0 ]
 }
 
 @test "REQ-550: the worktree compared must be its own toplevel" {

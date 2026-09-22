@@ -961,7 +961,7 @@ else
 fi
 
 # =============================================================================
-# Board/forge adapters parse under /bin/bash (AB#518 round 2)
+# Shipped scripts parse under /bin/bash (AB#518 round 2; scripts/drain/ added by AB#529)
 # =============================================================================
 #
 # AB#518's second review round shipped a fix whose own follow-up commit broke
@@ -978,7 +978,7 @@ fi
 # for the same reason if a Homebrew bash 5+ sits ahead of /bin/bash on PATH.
 # The only thing that reproduces it is asking /bin/bash itself — the actual
 # interpreter macOS runs when nothing overrides PATH — to parse the file.
-echo "== Board/forge adapters parse under the local /bin/bash (bash-3.2 class gate) =="
+echo "== Shipped scripts parse under the local /bin/bash (bash-3.2 class gate) =="
 bash32_parse=0
 if [ -x /bin/bash ]; then
   while IFS= read -r -d '' f; do
@@ -987,9 +987,13 @@ if [ -x /bin/bash ]; then
       printf '%s\n' "$bash32_err" | sed 's/^/      /'
       bash32_parse=1
     fi
-  done < <(find scripts/boards scripts/forge -maxdepth 1 -name '*.sh' -print0)
+  # scripts/drain/ joined this list with AB#529: its helpers run in the same
+  # place the adapters do — an operator's machine, where /bin/bash is 3.2 — so
+  # leaving them out meant the one gate that can catch a bash-4-ism locally did
+  # not look at them.
+  done < <(find scripts/boards scripts/forge scripts/drain -maxdepth 1 -name '*.sh' -print0)
   if [ "$bash32_parse" -eq 0 ]; then
-    echo "ok:   every scripts/boards/*.sh and scripts/forge/*.sh file parses under /bin/bash"
+    echo "ok:   every scripts/boards/*.sh, scripts/forge/*.sh and scripts/drain/*.sh file parses under /bin/bash"
   else
     fail=1
   fi
@@ -1021,7 +1025,7 @@ FIXTURE
     rm -f "$neg_fixture"
   else
     bash32_ver="$(/bin/bash --version 2>/dev/null | head -1)"
-    echo "note: /bin/bash here is not 3.x ($bash32_ver) — the parse gate above is real but degrades to a no-op for this specific defect class on this machine; CI (Ubuntu, bash 5) cannot catch it either. Run this locally on macOS before committing to scripts/boards/ or scripts/forge/."
+    echo "note: /bin/bash here is not 3.x ($bash32_ver) — the parse gate above is real but degrades to a no-op for this specific defect class on this machine; CI (Ubuntu, bash 5) cannot catch it either. Run this locally on macOS before committing to scripts/boards/, scripts/forge/ or scripts/drain/."
   fi
 else
   echo "note: /bin/bash not found on this machine — the bash-3.2 parse gate is skipped (has no teeth here regardless)"

@@ -54,6 +54,20 @@ out rather than read stays `"origin": "derived"` in the map, and separating
 that item into its own track requires the operator to approve the derivation —
 `derivation_approved: true` is a record of that approval, not a default.
 
+**Who supplies which field.** The distinction matters, because one of them is
+an attestation and the rest are data:
+
+| Field | Comes from | Means |
+|---|---|---|
+| `id`, `target_files` | the **work item** (untrusted; validated per `handoff.md` § Item fields) | what the item declares it will touch |
+| `surface_origin` | the **drain** | `declared` = read from the item · `derived` = the drain worked it out |
+| `derivation_approved` | the **operator**, at the batch gate | "I have seen this derivation and it is right" |
+
+`plan-tracks.sh` sees a field, not a person — its wording says the derivation
+is *marked* approved for exactly that reason. Setting that field without
+having shown the derivation to the operator is forging an approval, and the
+map will report it as an approval.
+
 ## The batch gate approves the plan
 
 The conflict map is part of the **one** plan-mode approval (SKILL.md § 1), not
@@ -103,12 +117,25 @@ nothing about the other, even when the diffs look alike.
 A worktree has exactly one writer at a time, and the writer is **identifiable**:
 the marker's `runner` field (`change-flow.md` § The work-item marker) names it.
 
-The check is mechanical and belongs **before any edit**, not after a surprise:
+**This is enforced, not asked for.** `gate-tracked-edit.sh` — the same hook that
+requires a work-item context for a protected path — compares the marker's
+`runner` against the acting session's `RUNNER_ID` and **denies the edit**,
+naming both identities, when they differ. In effect:
+
+| marker `runner` | `RUNNER_ID` | outcome |
+|---|---|---|
+| absent | anything | admitted (every pre-AB#529 marker still works) |
+| set | same | admitted — this is the workspace's writer |
+| set | different | **denied**, naming holder and actor |
+| set | unset | **denied** — an actor that cannot say who it is is not the holder |
+
+So the drain's obligation is small and mechanical: **export `RUNNER_ID`, and
+write it into the marker** when the worktree is created. What the hook does is
+what the old manual check described:
 
 ```sh
 me="$RUNNER_ID"
 holder="$(jq -r '.runner // empty' "$WS/.claude/wi-context.json" 2>/dev/null || true)"
-[ -n "$holder" ] || { echo "[drain] $WS has no marker — no writer may enter"; exit 1; }
 [ "$holder" = "$me" ] || { echo "[drain] $WS is held by '$holder', not '$me' — STOP"; exit 1; }
 ```
 
@@ -116,6 +143,14 @@ A second actor that finds a different `runner` does **not** edit, does not
 "just fix one thing", and does not remove the marker to take the workspace. It
 stops and reports. The marker is also the protected-path grant, so removing
 someone else's marker both steals the workspace and disarms their gate.
+
+**Bounds, stated rather than implied.** The hook gates the *edit tools*. A
+write made through the shell, and a rewrite of the marker itself, are outside
+it — as they are for every other rule this hook carries. Taking over a
+genuinely abandoned worktree is a release (remove the marker, `ExitWorktree`)
+followed by a fresh claim, not a second marker written beside the first; the
+`CLAUDE_GATE_OVERRIDE=1` escape hatch exists for the case that does not fit,
+and it is recorded in the gate log.
 
 ## The reviewer reads, and does not write
 
@@ -159,6 +194,13 @@ is not proposed · `65` = the comparison could not be made (fail closed — neve
 read as "clean"). When the excess intersects another item's surface, the map
 lets the helper name that item and its track: **that track stops too**, because
 it may already be writing the file this item reached into.
+
+**The map is the record.** `--glob`/`--surface-file` exist for a check outside
+a planned batch; passing either *with* `--conflict-map` is refused rather than
+silently preferred, because a surface that can be replaced at check time is not
+the surface anyone approved. The finding names the `surface` it judged, its
+`surface_source`, and the `matcher` that judged it — so a green verdict stays
+checkable afterwards instead of being taken on trust.
 
 ## Landing is never parallel
 

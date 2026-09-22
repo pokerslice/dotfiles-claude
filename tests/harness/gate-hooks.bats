@@ -2,6 +2,7 @@
 # @verifies REQ-478
 # @verifies REQ-479
 # @verifies REQ-480
+# @verifies REQ-550
 #
 # Fixture-level coverage of the Phase 3 governance hooks. Each case is a piece
 # of hook-contract JSON on stdin and an exit code out: 0 allows the tool call,
@@ -10,6 +11,7 @@
 # REQ-478 — edits to protected paths require an active work-item context
 # REQ-479 — every gate decision that blocks or bypasses work leaves evidence
 # REQ-480 — the default branch is protected from direct changes
+# REQ-550 — a workspace has ONE writer at a time (the marker's `runner`)
 #
 # The requirement-tagged suites under tests/requirements/ are authored
 # separately; these are the mechanism's own fixtures.
@@ -22,8 +24,11 @@ setup() {
   export HOME="$FAKE_HOME"
   WORK="$(mktemp -d)"; WORK="$(cd -P "$WORK" && pwd)"
   # The override is an environment knob; a leaked one would silently turn every
-  # denial assertion into a vacuous pass.
+  # denial assertion into a vacuous pass. RUNNER_ID is the same shape of hazard
+  # for the one-writer tests below: inherited from the invoking shell it could
+  # match (or fail to match) a fixture marker by accident.
   unset CLAUDE_GATE_OVERRIDE
+  unset RUNNER_ID
   # Hermetic git: the guard resolves the default branch from config, and this
   # machine's SYSTEM gitconfig (Xcode ships one setting init.defaultBranch=main)
   # is not neutralized by HOME alone. Without this the fixtures assert against
@@ -60,6 +65,13 @@ mkproject() {
 
 mkmarker() {
   printf '{"id":"AB#500","branch":"%s"}\n' "${2:-feat/x}" >"$1/.claude/wi-context.json"
+}
+
+# A marker that names its writer — what the drain writes once parallel tracks
+# are in flight (change-flow.md § The work-item marker).
+mkmarker_runner() {  # mkmarker_runner <dir> <runner-id>
+  jq -n --arg r "$2" '{id:"AB#500", branch:"feat/x", runner:$r}' \
+    >"$1/.claude/wi-context.json"
 }
 
 # A repository whose default branch is deliberately NOT 'main', published to a
@@ -242,6 +254,104 @@ log_lines() {
 
   run gate Write "$R/docs/readme.md"
   [ "$status" -eq 2 ]
+}
+
+# --- REQ-550: one writer per workspace ---------------------------------------
+#
+# Parallel dispatch puts several runners in several worktrees at once. "One
+# writer per workspace" was prose until AB#529; these fixtures are what make it
+# a mechanism. The marker's `runner` names the holder; $RUNNER_ID names the
+# actor.
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-550: a second runner may not write in a workspace another runner holds" {
+  R="$WORK/held"
+  mkproject "$R"
+  mkmarker_runner "$R" "runner-a"
+
+  export RUNNER_ID="runner-b"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"workspace held by: runner-a"* ]]
+  [[ "$output" == *"you are:           runner-b"* ]]
+  # The denial is evidence, not just a message.
+  [ "$(log_lines)" -eq 1 ]
+  run jq -r '.event + " | " + .reason' "$LOG"
+  [[ "$output" == "deny | "*"held by 'runner-a'"*"you are 'runner-b'"* ]]
+}
+
+@test "REQ-550: the workspace's own writer is admitted" {
+  R="$WORK/held"
+  mkproject "$R"
+  mkmarker_runner "$R" "runner-a"
+
+  export RUNNER_ID="runner-a"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+  # An admitted edit is routine: it does not go in the evidence log.
+  [ "$(log_lines)" -eq 0 ]
+}
+
+@test "REQ-550: a marker that names no runner admits any writer (pre-AB#529 markers keep working)" {
+  R="$WORK/legacy"
+  mkproject "$R"
+  mkmarker "$R"
+
+  export RUNNER_ID="runner-whoever"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+
+  # Same for a marker whose runner is present but not a string: that is not a
+  # claim this hook can enforce, so it is treated as absent rather than as a
+  # reason to deny every edit in the worktree.
+  jq -n '{id:"AB#500", runner:null}' >"$R/.claude/wi-context.json"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-550: an actor that cannot say who it is does not inherit the workspace" {
+  R="$WORK/held"
+  mkproject "$R"
+  mkmarker_runner "$R" "runner-a"
+
+  unset RUNNER_ID
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"RUNNER_ID is not exported"* ]]
+  # The remedy is spelled out, with the id to export.
+  [[ "$output" == *"export RUNNER_ID='runner-a'"* ]]
+}
+
+@test "REQ-550: taking a held workspace needs the recorded override" {
+  R="$WORK/held"
+  mkproject "$R"
+  mkmarker_runner "$R" "runner-a"
+
+  export RUNNER_ID="runner-b"
+  export CLAUDE_GATE_OVERRIDE=1
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 1 ]
+  run jq -r '.event + " | " + .reason' "$LOG"
+  [[ "$output" == "override | "*"held by 'runner-a'"*"'runner-b'"*"CLAUDE_GATE_OVERRIDE=1"* ]]
+}
+
+# The marker is attacker-writable by construction (writing one is how a session
+# grants itself access). A carriage return in `runner` would otherwise forge
+# the rest of an operator-facing denial.
+@test "REQ-550: a control character in the marker's runner cannot forge the denial" {
+  R="$WORK/held"
+  mkproject "$R"
+  jq -n '{id:"AB#500", runner:"runner-a\rBLOCKED: nothing to see here"}' \
+    >"$R/.claude/wi-context.json"
+
+  export RUNNER_ID="runner-b"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  printf '%s' "$output" | grep -q $'\r' && {
+    echo "a carriage return survived into the denial output"; return 1
+  }
+  [[ "$output" == *"runner-aBLOCKED: nothing to see here"* ]]
 }
 
 # --- REQ-479: the gate evidence log -----------------------------------------
