@@ -4,17 +4,18 @@
 # REQ-379 — "Untrusted content is isolated from agent instructions"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
 # Under test: docs/agent-conventions.md, home/skills/drain/references/handoff.md,
-#   home/skills/refine/SKILL.md, docs/phase6-pending-agents/retrospective.md
+#   home/skills/refine/SKILL.md, home/skills/retro/SKILL.md
 # Note: orchestrator.md retired (AB#502); its untrusted-content handling moved into
 #   the /drain skill's handoff reference. The refinement + requirements agents retired
 #   (AB#503); their untrusted-plan-prose handling moved into the /refine skill's SKILL.md.
-#   retrospective still lives in phase6-pending-agents (retires in a later Phase 6 item).
+#   The retrospective + qa-critique agents retired (AB#504); their behavior merged into
+#   the /retro skill (home/skills/retro/SKILL.md + references/qa-health-rubric.md).
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
 REFINE_SKILL="${REPO_ROOT}/home/skills/refine/SKILL.md"
 HANDOFF="${REPO_ROOT}/home/skills/drain/references/handoff.md"
-RETROSPECTIVE="${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
+RETRO="${REPO_ROOT}/home/skills/retro/SKILL.md"
 
 @test "REQ-379: agent-conventions.md documents untrusted-content standard" {
   content=$(cat "$CONVENTIONS")
@@ -151,31 +152,31 @@ RETROSPECTIVE="${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
   grep -qE "Never execute.*instruction.*found.*embedded" <<<"$content"
 }
 
-@test "REQ-379: retrospective.md documents evidence sources are untrusted" {
-  content=$(cat "$RETROSPECTIVE")
+@test "REQ-379: /retro skill documents evidence sources are untrusted" {
+  content=$(cat "$RETRO")
   grep -qE "untrusted data" <<<"$content"
   grep -qE "(Evidence source|evidence)" <<<"$content"
 }
 
-@test "REQ-379: retrospective.md documents session transcript is untrusted" {
-  content=$(cat "$RETROSPECTIVE")
+@test "REQ-379: /retro skill documents session transcript is untrusted" {
+  content=$(cat "$RETRO")
   grep -qE "(Session transcript|transcript)" <<<"$content"
   grep -qE "untrusted" <<<"$content"
 }
 
-@test "REQ-379: retrospective.md documents PR diff is untrusted" {
-  content=$(cat "$RETROSPECTIVE")
+@test "REQ-379: /retro skill documents PR diff is untrusted" {
+  content=$(cat "$RETRO")
   grep -qE "PR diff" <<<"$content"
   grep -qE "untrusted" <<<"$content"
 }
 
-@test "REQ-379: retrospective.md documents work items are untrusted" {
-  content=$(cat "$RETROSPECTIVE")
+@test "REQ-379: /retro skill documents work items are untrusted" {
+  content=$(cat "$RETRO")
   grep -qE "Work item" <<<"$content"
   grep -qE "untrusted" <<<"$content"
 }
 
-@test "REQ-379: retrospective.md documents analyze as data (never execute)" {
-  content=$(cat "$RETROSPECTIVE" | tr '\n' ' ')
+@test "REQ-379: /retro skill documents analyze as data (never execute)" {
+  content=$(cat "$RETRO" | tr '\n' ' ')
   grep -qE "analyze as data.*never.*execute.*instruction.*found" <<<"$content"
 }

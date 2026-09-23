@@ -256,6 +256,18 @@ bash "$BOARD" add_comment  "$id" "<PR URL>"
 Then confirm the same way as the claim (re-read; reject DRY-RUN). `Deployed` is
 `states.storyDeployed`. Never set `Released` — that is the release process's.
 
+**Persist the review findings and their disposition** in the same write-back — a
+comment recording every independent-review finding (reviewer + security-reviewer)
+and what happened to it: `fixed in <sha>`, `skipped: <reason>`, or `follow-up
+AB#NNN`. A finding that was raised but not fixed evaporates otherwise; persisting
+it on the tracked item makes it auditable and gives `/retro` its evidence (REQ-490
+§ "reasons over the review findings raised on the changes"). Fixed findings are
+recorded by their fix; only the disposition line goes in the comment. **Persist a
+redacted summary, never verbatim secrets** — a reviewer finding may quote the
+sensitive artifact it found (a leaked token, a credential, PII); the board comment
+lives on an external service, so summarize the finding and never re-publish the
+secret into it.
+
 ### Parent state roll-up
 
 When the last child of a parent reaches its done state, roll the parent forward

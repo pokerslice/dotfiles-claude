@@ -80,6 +80,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 - `drain`
 - `new-wi`
 - `refine`
+- `retro`
 <!-- components:end -->
 
 ## Setup (new machine)

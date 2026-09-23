@@ -1,0 +1,116 @@
+#!/usr/bin/env bats
+#
+# @verifies REQ-490
+# REQ-490 — "Each completed drain produces a retrospective whose every systemic
+#   finding proposes an enforceable mechanism rather than additional guidance;
+#   it reasons over the drain's actual evidence, offers improvements as one
+#   reviewable proposal (never self-applied), and honestly records nothing-to-learn."
+# Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
+# Under test: home/skills/retro/SKILL.md, home/skills/drain/SKILL.md (§ 4 trigger).
+
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+RETRO="${REPO_ROOT}/home/skills/retro/SKILL.md"
+DRAIN="${REPO_ROOT}/home/skills/drain/SKILL.md"
+
+@test "REQ-490: the /retro skill exists with name and description frontmatter" {
+  [ -f "$RETRO" ]
+  grep -qE '^name:[[:space:]]*retro' "$RETRO"
+  grep -qE '^description:' "$RETRO"
+}
+
+# Scenario: a retrospective concludes every drain.
+@test "REQ-490: /retro is invoked as the final step of /drain" {
+  grep -qiE 'final step of .*/drain|end-of-drain' "$RETRO"
+  grep -qiE '/retro' "$DRAIN"
+}
+
+# Scenario Outline: the retrospective reasons over the drain's actual evidence.
+@test "REQ-490: /retro reasons over the review findings raised on the changes" {
+  grep -qiE 'review findings' "$RETRO"
+}
+
+@test "REQ-490: /retro reasons over recorded enforcement denials and overrides" {
+  content=$(cat "$RETRO")
+  grep -qiE 'denials|denial' <<<"$content"
+  grep -qiE 'overrides|override' <<<"$content"
+  grep -qiE 'gate.log' <<<"$content"
+}
+
+# The documented gate-log query must ACTUALLY match deny + override records against
+# the real log schema {ts,event,...} (home/hooks/lib.sh hook_log_event). This
+# executes the skill's own documented jq filter against a fixture, so a filter that
+# keys on a non-existent field (silently matching nothing = false all-clear) fails
+# loudly instead of greening on a prose grep. (AB#504 security finding.)
+@test "REQ-490: the documented gate-log query matches deny/override, not context/fault" {
+  local fixture filter matched
+  fixture="$BATS_TEST_TMPDIR/gate-log.jsonl"
+  printf '%s\n' \
+    '{"ts":"t","event":"deny","hook":"gate-tracked-edit.sh","project":"p","path":"home/x","reason":"no marker"}' \
+    '{"ts":"t","event":"override","hook":"guard-default-branch.sh","project":"p","path":"-","reason":"override"}' \
+    '{"ts":"t","event":"context","hook":"session-context.sh","project":"p","path":"-","reason":"start"}' \
+    '{"ts":"t","event":"fault","hook":"lib.sh","reason":"jq missing"}' > "$fixture"
+  # pull the jq filter out of the skill's documented command — drift fails here
+  filter=$(grep -oE "select\([^)]*\)" "$RETRO" | head -1)
+  [ -n "$filter" ]
+  matched=$(jq -c "$filter" "$fixture")
+  grep -q '"event":"deny"' <<<"$matched"
+  grep -q '"event":"override"' <<<"$matched"
+  ! grep -q '"event":"context"' <<<"$matched"
+  ! grep -q '"event":"fault"' <<<"$matched"
+}
+
+@test "REQ-490: /retro reasons over failed verifications" {
+  grep -qiE 'failed verification|red CI' "$RETRO"
+}
+
+@test "REQ-490: /retro reasons over work items that did not reach delivery" {
+  grep -qiE 'did not reach delivery|undelivered|ejected' "$RETRO"
+}
+
+# Scenario: a systemic finding proposes a mechanism, not guidance.
+@test "REQ-490: a systemic finding must propose an enforceable mechanism" {
+  content=$(cat "$RETRO" | tr '\n' ' ')
+  grep -qiE 'mechanism' <<<"$content"
+  grep -qiE 'gate.*verification step.*process step|verification step.*process step' <<<"$content"
+  grep -qiE 'accepted risk' <<<"$content"
+}
+
+@test "REQ-490: additional guidance alone is not an acceptable remedy" {
+  content=$(cat "$RETRO" | tr '\n' ' ')
+  grep -qiE 'guidance[^.]*not[^.]*accept|only[^.]*guidance[^.]*reject|remedy consisting only of additional guidance is rejected' <<<"$content"
+}
+
+# Scenario: improvements arrive as a single reviewable proposal, not self-applied.
+@test "REQ-490: improvements arrive as one reviewable proposal" {
+  grep -qiE 'single consolidated proposal|one consolidated proposal|single consolidated (follow-up )?PR' "$RETRO"
+}
+
+@test "REQ-490: improvements are not applied without review" {
+  grep -qiE 'never self-applied|not applied without review|self-applies nothing' "$RETRO"
+}
+
+# Scenario: a drain with nothing to learn says so and does not manufacture.
+@test "REQ-490: nothing to learn is recorded, no improvement manufactured" {
+  content=$(cat "$RETRO" | tr '\n' ' ')
+  grep -qiE 'mechanisms_proposed: 0|no mechanism' <<<"$content"
+  grep -qiE 'never manufacture|not manufacture' <<<"$content"
+}
+
+# Scenario: an accepted risk is recorded explicitly with its reason.
+@test "REQ-490: an accepted risk is recorded with its reason" {
+  content=$(cat "$RETRO" | tr '\n' ' ')
+  grep -qiE 'accepted risk[^.]*reason|accepted risk with its reason' <<<"$content"
+}
+
+# The retired agents are gone; the QA rubric ships with the skill.
+@test "REQ-490: the retired retrospective and qa-critique agents are gone" {
+  [ ! -e "${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md" ]
+  [ ! -e "${REPO_ROOT}/docs/phase6-pending-agents/qa-critique.md" ]
+  [ ! -e "${REPO_ROOT}/home/agents/orchestration/retrospective.md" ]
+  [ ! -e "${REPO_ROOT}/home/agents/quality/qa-critique.md" ]
+}
+
+@test "REQ-490: the QA-health rubric ships with the /retro skill" {
+  [ -f "${REPO_ROOT}/home/skills/retro/references/qa-health-rubric.md" ]
+  grep -qiE 'Screenplay' "${REPO_ROOT}/home/skills/retro/references/qa-health-rubric.md"
+}
