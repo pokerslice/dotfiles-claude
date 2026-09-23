@@ -146,10 +146,13 @@ published. Push first, propose second; `propose_change` cannot see commits that
 exist only in the worktree. Then **enqueue** the proposal and run `bash
 scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's
 declared capabilities and gates the **prospective merged result**, not the
-proposal head. Export `FORGE_QUEUE_GATE` first and invoke the command
-**exactly** as spelled here — permission matching is prefix-based on the literal
-string. Nothing else may land — `validate-config.sh` fails the build on any
-other call site. Commands, modes and the queue's configuration: `change-flow.md`
+proposal head. Export `FORGE_QUEUE_GATE` first — use the drain's **host-valid**
+bar, `bash scripts/drain/verification-bar.sh` (it selects `bats --jobs` vs
+serial by detecting `parallel`; AB#594), not a hand-rolled `bats --jobs` gate
+that fails closed on a host without GNU `parallel` — and invoke the integrate
+command **exactly** as spelled here — permission matching is prefix-based on the
+literal string. Nothing else may land — `validate-config.sh` fails the build on
+any other call site. Commands, modes and the queue's configuration: `change-flow.md`
 §§ Publishing, The integration queue. `--base` is **required** and never empty —
 an unset `origin/HEAD` must STOP the step, not silently produce `--base ""`.
 

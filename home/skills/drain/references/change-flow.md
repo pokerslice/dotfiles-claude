@@ -347,7 +347,12 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
   - **Host tooling the gate assumes exists.** `bats --jobs N` needs GNU
     `parallel`; on a host without it, bats fails closed (0 tests, exit 1) and
     the change is ejected as if the gate found a real failure. Do not put
-    parallelism the host may lack into the gate.
+    parallelism the host may lack into the gate. Rather than hand-rolling one,
+    export the drain's own host-valid bar — `scripts/drain/verification-bar.sh`
+    (AB#594) — as `FORGE_QUEUE_GATE`: it detects `parallel` and selects
+    `bats --jobs N` or serial `bats` accordingly, and otherwise mirrors the CI
+    bar. `bash scripts/drain/verification-bar.sh bats-jobs-args` prints the
+    spelling it would use on this host.
   - **The queue's own suite, with the real gate in env.** The allowlist above
     passes `FORGE_QUEUE_*` through, so `FORGE_QUEUE_GATE` is visible to whatever
     the gate executes. A gate of `bats tests/` therefore re-runs
