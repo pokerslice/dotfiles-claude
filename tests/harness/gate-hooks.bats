@@ -29,6 +29,11 @@ setup() {
   # match (or fail to match) a fixture marker by accident.
   unset CLAUDE_GATE_OVERRIDE
   unset RUNNER_ID
+  # The hook now resolves the actor from stable sources (AB#602): RUNNER_ID,
+  # else CLAUDE_SESSION_ID, else ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/runner-id.
+  # Neutralize the latter two the same way, so a leaked session id or a real
+  # ~/.claude/runner-id can't accidentally match/mismatch a fixture marker.
+  unset CLAUDE_SESSION_ID CLAUDE_CONFIG_DIR
   # Hermetic git: the guard resolves the default branch from config, and this
   # machine's SYSTEM gitconfig (Xcode ships one setting init.defaultBranch=main)
   # is not neutralized by HOME alone. Without this the fixtures assert against
@@ -324,6 +329,51 @@ log_lines() {
   [[ "$output" == *"RUNNER_ID is not exported"* ]]
   # The remedy is spelled out, with the id to export.
   [[ "$output" == *"export RUNNER_ID='runner-a'"* ]]
+}
+
+@test "REQ-550: a resumed session resolves its durable RUNNER_ID and is admitted to its own worktree (AB#602)" {
+  R="$WORK/held"
+  mkproject "$R"
+  mkmarker_runner "$R" "runner-durable-1"
+
+  # The earlier session wrote the marker with a durable id kept in the config
+  # file. The RESUMED session is a new process with no RUNNER_ID/CLAUDE_SESSION_ID,
+  # but resolves the SAME id from the file — so it is admitted to its own marker
+  # instead of being denied by it (the AB#595 fix, now honored on the hook side).
+  cfg="$WORK/cfg"; mkdir -p "$cfg"
+  printf 'runner-durable-1\n' >"$cfg/runner-id"
+  export CLAUDE_CONFIG_DIR="$cfg"
+  unset RUNNER_ID CLAUDE_SESSION_ID
+
+  run gate Edit "$R/home/hooks/x.sh"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(log_lines)" -eq 0 ]
+}
+
+@test "REQ-550: CLAUDE_SESSION_ID is the actor when RUNNER_ID is unset (AB#602)" {
+  R="$WORK/held"
+  mkproject "$R"
+  mkmarker_runner "$R" "sess-xyz"
+  unset RUNNER_ID
+  export CLAUDE_SESSION_ID="sess-xyz"
+  run gate Edit "$R/home/hooks/x.sh"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-550: a durable id that does NOT match the marker is still denied (AB#602)" {
+  R="$WORK/held"
+  mkproject "$R"
+  mkmarker_runner "$R" "runner-a"
+  cfg="$WORK/cfg"; mkdir -p "$cfg"
+  printf 'runner-b\n' >"$cfg/runner-id"
+  export CLAUDE_CONFIG_DIR="$cfg"
+  unset RUNNER_ID CLAUDE_SESSION_ID
+  run gate Edit "$R/home/hooks/x.sh"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"runner-a"* ]]
 }
 
 @test "REQ-550: taking a held workspace needs the recorded override" {
