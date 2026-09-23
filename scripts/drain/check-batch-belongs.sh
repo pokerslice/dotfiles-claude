@@ -115,6 +115,12 @@ printf 'null' | jq "$_bel_id_field" >/dev/null 2>&1 \
 # An item BELONGS iff (field) == value, as a string, with null/empty excluded.
 # Everything else — mismatch, null, "" — is foreign. The comparison is done in
 # jq so the field path is applied exactly once, to the exact document.
+#
+# TRUST NOTE: $_bel_id_field / $_bel_field are spliced into the jq PROGRAM, so
+# they are operator-supplied jq code by design (static board-schema config wired
+# from SKILL.md), validated against `null` above before use. Item DATA never
+# enters the program — it arrives only as --arg $value and as the filtered
+# document. Do not wire --field/--id-field from item/board content.
 _bel_foreign="$(printf '%s' "$_bel_arr" | jq -c \
   --arg value "$_bel_value" \
   '[ .[]

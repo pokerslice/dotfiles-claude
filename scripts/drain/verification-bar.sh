@@ -120,29 +120,44 @@ _vbar_run_clean() {
   # shellcheck disable=SC2064  # expand $clone now: the path must survive into the trap
   trap "rm -rf '$clone'" EXIT
   echo "### clean-clone: cloning $top (committed HEAD only) ###"
-  git clone --quiet --local "$top" "$clone/repo" \
+  _vbar_clean_clone "$top" "$clone/repo" \
     || { echo "verification-bar.sh: clone of '$top' failed" >&2; exit 65; }
-  # Neutralise ambient hook config for everything the bar runs in the clone.
-  git -C "$clone/repo" config core.hooksPath /dev/null
   echo "### clean-clone: ambient core.hooksPath neutralised; running the bar ###"
   _vbar_run "$clone/repo"
 }
 
-case "${1:-run}" in
-  bats-jobs-args)
-    _vbar_bats_args
-    echo
-    ;;
-  run)
-    shift || true
-    _vbar_run "${1:-$PWD}"
-    ;;
-  run-clean)
-    shift || true
-    _vbar_run_clean "${1:-$PWD}"
-    ;;
-  *)
-    echo "usage: verification-bar.sh [run [REPO] | run-clean [REPO] | bats-jobs-args]" >&2
-    exit 64
-    ;;
-esac
+# _vbar_clean_clone <src-toplevel> <dest> — clone with ambient hook config
+# neutralised. Factored out so it is unit-testable without running the whole bar.
+_vbar_clean_clone() {
+  local top="$1" dest="$2"
+  # `-c core.hooksPath=/dev/null` on the CLONE itself, not only afterwards: the
+  # clone's own checkout can fire an ambient post-checkout hook BEFORE any local
+  # config exists in the fresh clone, which would fail the clone — the exact
+  # false-negative run-clean exists to prevent (AB#594/AB#601). Then also set it
+  # locally for everything the bar runs inside the clone.
+  git -c core.hooksPath=/dev/null clone --quiet --local "$top" "$dest" || return 1
+  git -C "$dest" config core.hooksPath /dev/null
+}
+
+# CLI dispatch — active ONLY when executed, not when sourced, so a test can
+# source this file and exercise _vbar_clean_clone / _vbar_bats_args directly.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-run}" in
+    bats-jobs-args)
+      _vbar_bats_args
+      echo
+      ;;
+    run)
+      shift || true
+      _vbar_run "${1:-$PWD}"
+      ;;
+    run-clean)
+      shift || true
+      _vbar_run_clean "${1:-$PWD}"
+      ;;
+    *)
+      echo "usage: verification-bar.sh [run [REPO] | run-clean [REPO] | bats-jobs-args]" >&2
+      exit 64
+      ;;
+  esac
+fi

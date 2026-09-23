@@ -82,3 +82,37 @@ _fixture() {
   run bash -c "echo '[]' | bash '$BEL' --items - --field '.fields[' --value 252 --quiet"
   [ "$status" -eq 65 ]
 }
+
+@test "falsify: a NEW file (absent at base) is falsified by deletion and restored with its mode" {
+  W="$TMP/nf"; mkdir -p "$W"
+  git -C "$W" init -q; git -C "$W" config user.email t@t; git -C "$W" config user.name t
+  printf 'x\n' >"$W/keep.txt"; git -C "$W" add keep.txt; git -C "$W" commit -qm base
+  BASE="$(git -C "$W" rev-parse HEAD)"
+  # A NEW executable file the branch adds, and a test that depends on it.
+  printf 'feature() { return 0; }\n' >"$W/new.sh"; chmod 755 "$W/new.sh"
+  printf '. ./new.sh; feature && echo PASS || { echo FAIL; exit 1; }\n' >"$W/t.sh"
+  git -C "$W" add new.sh t.sh; git -C "$W" commit -qm feat
+  before_mode="$(stat -f '%Lp' "$W/new.sh" 2>/dev/null || stat -c '%a' "$W/new.sh")"
+
+  # A restrictive umask so a plain (non -p) cp restore would DROP the mode —
+  # this is what lets the mode-preservation assertion fail on a regression.
+  umask 077
+  run bash "$FAL" --worktree "$W" --base "$BASE" --impl new.sh --test 'bash t.sh' --quiet
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '.falsified')" = "true" ]   # deleting the new file fails t.sh on base
+  [ -f "$W/new.sh" ]                                              # restored
+  after_mode="$(stat -f '%Lp' "$W/new.sh" 2>/dev/null || stat -c '%a' "$W/new.sh")"
+  [ "$before_mode" = "$after_mode" ]                             # mode preserved (cp -p)
+}
+
+@test "falsify: refuses a symlinked --impl instead of writing through it (exit 65)" {
+  _fixture
+  outside="$TMP/outside.txt"; printf 'do not touch\n' >"$outside"
+  rm "$W/impl.sh"; ln -s "$outside" "$W/impl.sh"
+  run bash "$FAL" --worktree "$W" --base "$BASE" --impl impl.sh --test 'true' --quiet
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *symlink* ]]
+  [ "$(cat "$outside")" = "do not touch" ]
+}

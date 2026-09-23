@@ -104,13 +104,26 @@ git -C "$_fal_ws" rev-parse --verify --quiet "${_fal_base}^{commit}" >/dev/null 
 
 # Reject traversal / absolute impl paths outright rather than reasoning about
 # where they would land; each must name a file that exists in the worktree now
-# (it is the implementation being tested).
+# (it is the implementation being tested). A string check is NOT enough: this
+# script WRITES to the impl path (revert) and deletes it (new-file case), so a
+# symlink — final component OR any intermediate directory — could make it write
+# through to / delete a file OUTSIDE the worktree. Board/branch content is
+# untrusted, so resolve the physical path and require containment, and refuse a
+# symlinked final component outright.
+_fal_ws_real="$(cd "$_fal_ws" && pwd -P)" || _fal_stop "cannot resolve the worktree root"
 for _rel in "${_fal_impls[@]}"; do
   case "$_rel" in
     /*) _fal_stop "--impl '$_rel' is absolute; give a path relative to the worktree root" ;;
     *..*) _fal_stop "--impl '$_rel' contains '..'" ;;
   esac
   [ -f "$_fal_ws/$_rel" ] || _fal_stop "--impl '$_rel' does not exist in the worktree"
+  [ ! -L "$_fal_ws/$_rel" ] || _fal_stop "--impl '$_rel' is a symlink; refusing to write through it"
+  _fal_pdir="$(cd "$_fal_ws/$(dirname "$_rel")" 2>/dev/null && pwd -P)" \
+    || _fal_stop "--impl '$_rel' cannot be resolved inside the worktree"
+  case "$_fal_pdir/" in
+    "$_fal_ws_real"/*|"$_fal_ws_real"/) ;;
+    *) _fal_stop "--impl '$_rel' resolves outside the worktree (symlinked directory?)" ;;
+  esac
 done
 
 _fal_snap="$(mktemp -d)" || _fal_stop "could not create a snapshot directory"
@@ -124,7 +137,12 @@ _fal_restore() {
   i=0
   for rel in "${_fal_impls[@]}"; do
     if [ -f "$_fal_snap/orig.$i" ]; then
-      cp "$_fal_snap/orig.$i" "$_fal_ws/$rel" 2>/dev/null || true
+      # -p preserves mode/times: the new-file case rm's then re-creates the
+      # file, so a plain cp would restore it subject to umask (mode drift). A
+      # restore FAILURE must be loud — a silently mutated tree is the worst
+      # outcome this script can produce.
+      cp -p "$_fal_snap/orig.$i" "$_fal_ws/$rel" 2>/dev/null \
+        || echo "  drain[falsify]: WARNING: could not restore '$rel' — the worktree may be left MUTATED; restore it by hand from git" >&2
     fi
     i=$((i + 1))
   done
@@ -136,7 +154,7 @@ trap '_fal_restore' EXIT
 # it when it did not exist at base (a NEW file's falsification is its absence).
 _fal_i=0
 for _rel in "${_fal_impls[@]}"; do
-  cp "$_fal_ws/$_rel" "$_fal_snap/orig.$_fal_i" \
+  cp -p "$_fal_ws/$_rel" "$_fal_snap/orig.$_fal_i" \
     || _fal_stop "could not snapshot '$_rel' before reverting it"
   if git -C "$_fal_ws" cat-file -e "${_fal_base}:${_rel}" 2>/dev/null; then
     git -C "$_fal_ws" show "${_fal_base}:${_rel}" >"$_fal_ws/$_rel" \
