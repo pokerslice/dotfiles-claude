@@ -36,7 +36,8 @@ if ! source "${_MOCK_DIR}/load-process.sh"; then
   exit 1
 fi
 
-RUNNER_ID="${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}"
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # durable RUNNER_ID (AB#595)
 
 # Resolve the state path once: $MOCK_BOARD_STATE, else .claude/mock-board.json
 # at the git toplevel, else in the working directory.
