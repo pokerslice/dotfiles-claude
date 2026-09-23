@@ -81,7 +81,6 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-550: a second r
 hook:guard-default-branch|covered|tests/harness/gate-hooks.bats|committing on the default branch is refused, and the denial advises branching
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
-hook:block-orchestrator-subagent|allowlisted|AB#547|zero test references this hook anywhere in tests/; back-fill a fixture that dispatches the orchestrator to a subagent and asserts the block fires
 
 # --- scripts/validate-config.sh gate sections
 

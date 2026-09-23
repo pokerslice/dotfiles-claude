@@ -31,12 +31,16 @@ specification error worth surfacing, not routing around.
 
 | Classification | Agent(s) | Add test-writer? |
 |----------------|----------|------------------|
-| feature | feature-builder, test-writer | Always — new behavior needs proving tests. |
+| feature | implementer, test-writer | Always — new behavior needs proving tests. |
 | bug | debugger, test-writer | Always — reproduce with a failing-first test. |
-| chore / refactor | refactor-advisor | Only if observable behavior changes; a pure refactor is proven by the existing suite staying green. |
-| docs | docs-writer | No — unless the docs describe a behavior that is not yet covered. |
-| infra / ci | devops-engineer | Only if the change alters what the pipeline enforces. |
+| chore / refactor | implementer | Only if observable behavior changes; a pure refactor is proven by the existing suite staying green. |
+| docs | implementer | No — unless the docs describe a behavior that is not yet covered. |
+| infra / ci | implementer | Only if the change alters what the pipeline enforces. |
 | security | security-reviewer | No — this row is for items whose deliverable *is* a review or a hardening finding. |
+
+The four former build agents (feature-builder, refactor-advisor, docs-writer,
+devops-engineer) are one `implementer` now (AB#502); the class still selects
+which of its per-class checklists applies.
 
 **How to classify.** Read the item's type field first (Bug vs Story vs Task); if
 the source has no type, classify by the deliverable, not the file paths: new
@@ -49,29 +53,7 @@ classifications is usually two items — record the split for a future batch.
 
 ## 3. Review is dispatched separately, always
 
-Classification picks who *builds*. It never picks who *reviews*: the `pr-reviewer`
+Classification picks who *builds*. It never picks who *reviews*: the `reviewer`
 agent runs on every item, and `security-reviewer` additionally whenever the diff
 intersects a `gate.json` protected path. Neither is optional, and neither is
 satisfied by the implementer's own read of its work. See SKILL.md § 2e.
-
-## 4. TODO-Phase-5 — the roster merges (AB#502)
-
-The table above names **today's** roster. AB#502 consolidates fifteen agents into
-five; when it lands, update the table to the successors below **in that PR** —
-the validator will fail this file the moment the old names leave disk, which is
-the intended forcing function.
-
-| Today's agent | Successor after AB#502 |
-|---------------|------------------------|
-| feature-builder | implementer |
-| refactor-advisor | implementer |
-| docs-writer | implementer |
-| devops-engineer | implementer |
-| debugger | debugger (unchanged) |
-| test-writer | test-writer (unchanged) |
-| pr-reviewer | reviewer (renamed) |
-| security-reviewer | security-reviewer (unchanged) |
-
-The classification rows do not change — only the agent each one resolves to. The
-"add test-writer?" column survives the merge unchanged: it is a property of the
-work, not of the roster.

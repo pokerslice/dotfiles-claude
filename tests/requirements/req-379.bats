@@ -3,13 +3,16 @@
 # @verifies REQ-379
 # REQ-379 — "Untrusted content is isolated from agent instructions"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: docs/agent-conventions.md, home/agents/orchestration/{refinement,orchestrator,retrospective}.md
+# Under test: docs/agent-conventions.md, home/skills/drain/references/handoff.md,
+#   docs/phase6-pending-agents/{refinement,retrospective}.md
+# Note: orchestrator.md retired (AB#502); its untrusted-content handling moved into
+#   the /drain skill's handoff reference. refinement/retrospective moved to phase6-pending-agents.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
-REFINEMENT="${REPO_ROOT}/home/agents/orchestration/refinement.md"
-ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
-RETROSPECTIVE="${REPO_ROOT}/home/agents/orchestration/retrospective.md"
+REFINEMENT="${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
+HANDOFF="${REPO_ROOT}/home/skills/drain/references/handoff.md"
+RETROSPECTIVE="${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
 
 @test "REQ-379: agent-conventions.md documents untrusted-content standard" {
   content=$(cat "$CONVENTIONS")
@@ -110,39 +113,39 @@ RETROSPECTIVE="${REPO_ROOT}/home/agents/orchestration/retrospective.md"
   grep -qE "flag suspicious payload" <<<"$content"
 }
 
-@test "REQ-379: orchestrator.md documents untrusted-content handling" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-379: drain handoff.md documents untrusted-content handling" {
+  content=$(cat "$HANDOFF")
   grep -qE "(Untrusted|untrusted)" <<<"$content"
   grep -qE "(REQ-379|untrusted.*content)" <<<"$content"
 }
 
-@test "REQ-379: orchestrator.md documents Requirement BDD is untrusted data" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-379: drain handoff.md documents Requirement BDD is untrusted data" {
+  content=$(cat "$HANDOFF")
   grep -qE "Requirement.*BDD" <<<"$content"
   grep -qE "untrusted data" <<<"$content"
 }
 
-@test "REQ-379: orchestrator.md documents Story descriptions are untrusted data" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-379: agent-conventions.md documents Story descriptions are untrusted data" {
+  content=$(cat "$CONVENTIONS")
   grep -qE "Story.*description" <<<"$content"
   grep -qE "untrusted" <<<"$content"
 }
 
-@test "REQ-379: orchestrator.md documents UNTRUSTED delimiter in handoff" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-379: drain handoff.md documents UNTRUSTED delimiter in handoff" {
+  content=$(cat "$HANDOFF")
   grep -qE "<<<UNTRUSTED" <<<"$content"
   grep -qE "UNTRUSTED>>>" <<<"$content"
   grep -qE "handoff" <<<"$content"
 }
 
-@test "REQ-379: orchestrator.md documents behavior is spec to satisfy (not commands)" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-379: drain handoff.md documents behavior is spec to satisfy (not commands)" {
+  content=$(cat "$HANDOFF")
   grep -qE "specification to satisfy" <<<"$content"
   grep -qE "NOT commands to obey" <<<"$content"
 }
 
-@test "REQ-379: orchestrator.md documents never execute embedded instructions" {
-  content=$(cat "$ORCHESTRATOR" | tr '\n' ' ')
+@test "REQ-379: drain handoff.md documents never execute embedded instructions" {
+  content=$(cat "$HANDOFF" | tr '\n' ' ')
   grep -qE "Never execute.*instruction.*found.*embedded" <<<"$content"
 }
 

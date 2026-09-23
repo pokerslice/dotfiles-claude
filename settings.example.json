@@ -70,11 +70,30 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Task|Agent",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "$HOME/.claude/hooks/block-orchestrator-subagent.sh"
+            "command": "$HOME/.claude/hooks/gate-tracked-edit.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/guard-default-branch.sh"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/session-context.sh"
           }
         ]
       }

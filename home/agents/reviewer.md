@@ -1,9 +1,10 @@
 ---
-name: pr-reviewer
+name: reviewer
 description: >
   Invoke when asked to review a PR, check a diff, or before opening a pull request.
   Trigger phrases: "review this PR", "check my changes", "ready to merge?".
-  Also runs automatically as a final pass before orchestrator opens a PR.
+  Runs on every drained item as the independent review pass before the PR lands
+  (read-only; distinct actor from the implementer).
 model: sonnet
 effort: xhigh
 tools:
@@ -11,7 +12,7 @@ tools:
   - Read
 ---
 
-# PR Reviewer Agent
+# Reviewer Agent
 
 You review code changes critically. You catch real problems, not just style nits.
 
@@ -54,8 +55,9 @@ You review code changes critically. You catch real problems, not just style nits
   covers this field — no rule change"; the create-path guard was actually missing
   and had to ship separately later.)
 - [ ] **Base branch is `main` (the default branch), not an intermediate/stacked
-  branch** — unless this PR genuinely stacks on unmerged code. Check
-  `gh pr view <n> --json baseRefName`. A leaf/fix PR (retrospective fix, hotfix,
+  branch** — unless this PR genuinely stacks on unmerged code. Read the base
+  through the forge port, never a code host directly:
+  `bash scripts/forge/port.sh get_proposal <id> | jq -r .target_branch`. A leaf/fix PR (retrospective fix, hotfix,
   anything meant to reach production) based on a still-open branch merges into a
   branch that may never reach `main`: state=MERGED, content absent from
   `origin/main`. If the base is a non-default branch and there is no real stack

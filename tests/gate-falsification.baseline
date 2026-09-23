@@ -45,7 +45,6 @@
 # gaps. Splitting AB#548 into one Story per section (or per small cluster) is
 # refinement's call, not this gate's.
 
-hook:block-orchestrator-subagent|AB#547
 
 section:Prerequisites|AB#548
 section:JSON|AB#548

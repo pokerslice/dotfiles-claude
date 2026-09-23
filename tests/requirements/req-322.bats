@@ -3,10 +3,10 @@
 # @verifies REQ-322
 # REQ-322 — "Work-item hierarchy depth matches plan scope"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: home/agents/orchestration/refinement.md, docs/work-item-schema.md
+# Under test: docs/phase6-pending-agents/refinement.md, docs/work-item-schema.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-REFINEMENT="${REPO_ROOT}/home/agents/orchestration/refinement.md"
+REFINEMENT="${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
 SCHEMA="${REPO_ROOT}/docs/work-item-schema.md"
 
 @test "REQ-322: refinement.md documents the right-sizing/altitude rule" {

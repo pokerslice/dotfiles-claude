@@ -2,16 +2,18 @@
 # @verifies REQ-307
 # REQ-307 — "The orchestrator SHALL route only to agents that exist."
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCH="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+# The orchestrator agent was retired (AB#502); the /drain skill's dispatch
+# reference now owns the classification/dispatch table.
+DISPATCH="${REPO_ROOT}/home/skills/drain/references/dispatch.md"
 
 @test "REQ-307: a Dispatch Table section exists" {
-  grep -qE '^## Dispatch Table' "$ORCH"
+  grep -qE '^## .*[Cc]lassification table' "$DISPATCH"
 }
 
 @test "REQ-307: every agent routed in the dispatch table has a file" {
-  # Extract the Dispatch Table section, take the Agent(s) column, split on commas.
+  # Extract the classification table, take the Agent(s) column, split on commas.
   local table agents found
-  table="$(awk '/^## Dispatch Table/{f=1;next} /^## /{f=0} f' "$ORCH")"
+  table="$(awk '/^## .*[Cc]lassification table/{f=1;next} /^## /{f=0} f' "$DISPATCH")"
   agents="$(printf '%s\n' "$table" \
     | grep '^|' \
     | sed -E 's/^\|[^|]*\|//; s/\|.*$//' \
