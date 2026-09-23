@@ -232,11 +232,10 @@ trigger the retrospective** over the just-closed batch. Run the retrospective
 only when **at least one Story completed** in the batch; if **zero Stories** were
 closed, **skip the retrospective** — there is nothing to learn from.
 
-Trigger **`/retro`**: the end-of-drain retrospective reads the batch's PRs,
-review findings, gate-log denials and any red CI, turning findings into
-mechanisms. It bundles all actionable **improvements** from the batch into a
-**single consolidated follow-up PR** — one PR per drain — rather than opening a
-PR per finding. The retrospective agent
-(`docs/phase6-pending-agents/retrospective.md`) and `/retro` are **not installed
-yet** (they ship with AB#504); until then, say so and hand the operator that
-input list.
+Trigger **`/retro`** (`home/skills/retro/`): the end-of-drain retrospective reads
+the batch's PRs, the review findings persisted in each Story's write-back comment,
+the gate evidence log's denials and overrides, failed verifications, and
+undelivered items — turning findings into **mechanisms**, never prose. It bundles
+all actionable **improvements** from the batch into one **consolidated follow-up PR** per drain,
+offered for review, never self-applied. A drain with nothing to learn records that
+and opens no PR.
