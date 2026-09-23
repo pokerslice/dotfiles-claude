@@ -743,6 +743,34 @@ EOF
   grep -qx "gate=absent" "$GATE_LOG"
 }
 
+@test "REQ-512: the FORGE_QUEUE_GATE_ENV escape hatch cannot re-admit the gate's own definition" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+
+  # Excluding FORGE_QUEUE_GATE from the automatic forwarding is not enough: the
+  # escape hatch re-adds any variable an operator NAMES, and a broad or
+  # copy-pasted FORGE_QUEUE_GATE_ENV must not be able to silently reopen the
+  # recursion by naming the gate itself. The exclusion holds on BOTH paths.
+  cat >"$TMP/introspect-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'gate=%s\n' "${FORGE_QUEUE_GATE:-absent}" >>"$GATE_LOG"
+EOF
+  chmod +x "$TMP/introspect-gate.sh"
+
+  FORGE_QUEUE_GATE_ENV="GATE_LOG FORGE_QUEUE_GATE" \
+  FORGE_QUEUE_GATE="$TMP/introspect-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "gate log:"; cat "$GATE_LOG"
+  # Named in the escape hatch, yet still withheld. On the base branch (no escape-
+  # hatch guard) this reads "gate=<the gate>".
+  grep -qx "gate=absent" "$GATE_LOG"
+}
+
 # ---------------------------------------------------------------------------
 # Unit selection is queue ORDER, not a filter over the whole queue
 # ---------------------------------------------------------------------------

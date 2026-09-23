@@ -781,6 +781,13 @@ _queue_gate_env() {
       ''|*[!A-Za-z0-9_]*|[0-9]*)
         echo "ERROR: FORGE_QUEUE_GATE_ENV holds something that is not a variable name: '${n}'" >&2
         return 1 ;;
+      # The escape hatch must not undo the recursion exclusion above: naming
+      # FORGE_QUEUE_GATE here would hand the gate its own definition again, and a
+      # gate never has a legitimate need for it. Skip it, exactly as the
+      # automatic loop above does — the gate never sees it by either path.
+      # (FORGE_QUEUE_STATE is deliberately NOT reserved: a status-probe gate
+      # genuinely needs the ledger path, which is the escape hatch's purpose.)
+      FORGE_QUEUE_GATE) continue ;;
     esac
     eval "v=\"\${${n}+set}\""
     [ "$v" = "set" ] || continue
