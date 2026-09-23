@@ -217,6 +217,19 @@ the surface anyone approved. The finding names the `surface` it judged, its
 `surface_source`, and the `matcher` that judged it — so a green verdict stays
 checkable afterwards instead of being taken on trust.
 
+**A `derived` surface the diff exceeds is re-derived, not rejected.** The finding
+also names the `origin` of the surface it judged. When `origin` is `declared` and
+the diff exceeds it, the change overreached — back to 2c. When `origin` is
+`derived` — the drain worked the surface out from the item's prose rather than
+reading a declared `target_files` — an excess means the *guess* was too narrow,
+not that the *code* is wrong: the drain re-derives the surface from `git -C "$WS"
+diff --name-only --no-renames "$base"...HEAD`, updates the map's entry for the
+item, and re-presents that derivation for approval as a batch-gate delta
+(`derivation_approved` is the operator's, never the drain's — the map records a
+field, not a person). New files and new test files the prose never named are the
+routine cause, and the expected outcome of this step; the remedy this file
+otherwise repeats — *declare the surface* — is what removes the guess next time.
+
 ## Landing is never parallel
 
 Tracks are about **who works at the same time**. They say nothing about what

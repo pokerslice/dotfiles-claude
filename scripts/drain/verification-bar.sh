@@ -22,6 +22,10 @@
 #
 # Usage:
 #   bash scripts/drain/verification-bar.sh [run [REPO]]   # run the bar (default)
+#   bash scripts/drain/verification-bar.sh run-clean [REPO] # run the bar in a
+#                                                         # throwaway clone with
+#                                                         # ambient core.hooksPath
+#                                                         # neutralised (AB#594)
 #   bash scripts/drain/verification-bar.sh bats-jobs-args # print the bats
 #                                                         # parallelism args it
 #                                                         # would use on THIS host
@@ -88,17 +92,72 @@ _vbar_run() {
   echo "### BAR GREEN ###"
 }
 
-case "${1:-run}" in
-  bats-jobs-args)
-    _vbar_bats_args
-    echo
-    ;;
-  run)
-    shift || true
-    _vbar_run "${1:-$PWD}"
-    ;;
-  *)
-    echo "usage: verification-bar.sh [run [REPO] | bats-jobs-args]" >&2
-    exit 64
-    ;;
-esac
+# _vbar_run_clean — run the bar in a THROWAWAY CLONE of the repo, with the
+# ambient `core.hooksPath` neutralised.
+#
+# This is the LOCAL 2d/2f bar (SKILL.md), not the queue gate. It exists because
+# the operator's own checkout can carry ambient git config — most bitingly a
+# GLOBAL `core.hooksPath` — that makes the hook/install suites fail for reasons
+# that have nothing to do with the change under review. That happened in the
+# AB#594 drain: the local bar could not go green until the operator hand-ran it
+# in a clean clone. This makes "run it in a clean clone" a one-word mechanism
+# instead of a remembered ritual.
+#
+# A `--local` clone shares objects (cheap) and checks out the source's current
+# HEAD, so the bar runs on exactly the committed tree that would be pushed.
+# Uncommitted work is deliberately NOT carried: publishing already requires a
+# clean tree, and a bar run against uncommitted bytes proves nothing about what
+# lands. Setting `core.hooksPath` in the clone's LOCAL config overrides any
+# global value for every git command the suites run inside it.
+_vbar_run_clean() {
+  local src top clone
+  src="${1:-$PWD}"
+  top="$(git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || {
+    echo "verification-bar.sh: '$src' is not a git worktree" >&2
+    exit 65
+  }
+  clone="$(mktemp -d)" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 65; }
+  # shellcheck disable=SC2064  # expand $clone now: the path must survive into the trap
+  trap "rm -rf '$clone'" EXIT
+  echo "### clean-clone: cloning $top (committed HEAD only) ###"
+  _vbar_clean_clone "$top" "$clone/repo" \
+    || { echo "verification-bar.sh: clone of '$top' failed" >&2; exit 65; }
+  echo "### clean-clone: ambient core.hooksPath neutralised; running the bar ###"
+  _vbar_run "$clone/repo"
+}
+
+# _vbar_clean_clone <src-toplevel> <dest> — clone with ambient hook config
+# neutralised. Factored out so it is unit-testable without running the whole bar.
+_vbar_clean_clone() {
+  local top="$1" dest="$2"
+  # `-c core.hooksPath=/dev/null` on the CLONE itself, not only afterwards: the
+  # clone's own checkout can fire an ambient post-checkout hook BEFORE any local
+  # config exists in the fresh clone, which would fail the clone — the exact
+  # false-negative run-clean exists to prevent (AB#594/AB#601). Then also set it
+  # locally for everything the bar runs inside the clone.
+  git -c core.hooksPath=/dev/null clone --quiet --local "$top" "$dest" || return 1
+  git -C "$dest" config core.hooksPath /dev/null
+}
+
+# CLI dispatch — active ONLY when executed, not when sourced, so a test can
+# source this file and exercise _vbar_clean_clone / _vbar_bats_args directly.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-run}" in
+    bats-jobs-args)
+      _vbar_bats_args
+      echo
+      ;;
+    run)
+      shift || true
+      _vbar_run "${1:-$PWD}"
+      ;;
+    run-clean)
+      shift || true
+      _vbar_run_clean "${1:-$PWD}"
+      ;;
+    *)
+      echo "usage: verification-bar.sh [run [REPO] | run-clean [REPO] | bats-jobs-args]" >&2
+      exit 64
+      ;;
+  esac
+fi

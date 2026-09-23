@@ -58,3 +58,45 @@ _isolated_bin() {
   [ "$status" -eq 64 ]
   [[ "$output" == *"usage:"* ]]
 }
+
+@test "AB#594: run-clean fails closed on a path that is not a git worktree (exit 65)" {
+  mkdir -p "$TMP/notrepo"
+  run bash "$BAR" run-clean "$TMP/notrepo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+}
+
+@test "AB#594: an unknown subcommand reports usage naming run-clean (exit 64)" {
+  run bash "$BAR" bogus-subcommand
+  echo "status=$status output=$output"
+  [ "$status" -eq 64 ]
+  [[ "$output" == *run-clean* ]]
+}
+
+@test "AB#601: run-clean's clone survives an ambient failing core.hooksPath (the AB#594 path)" {
+  # A source repo to clone.
+  src="$TMP/src"; mkdir -p "$src"
+  git init -q "$src"
+  git -C "$src" config user.email t@e.test
+  git -C "$src" config user.name Tester
+  git -C "$src" config commit.gpgsign false
+  printf 'x\n' >"$src/f.txt"; git -C "$src" add -A; git -C "$src" commit -q -m init
+
+  # An ambient (global) core.hooksPath whose post-checkout hook FAILS — this is
+  # what fires during the clone's OWN checkout and produced the false negative.
+  hooks="$TMP/hooks"; mkdir -p "$hooks"
+  printf '#!/bin/sh\nexit 1\n' >"$hooks/post-checkout"; chmod +x "$hooks/post-checkout"
+  gcfg="$TMP/gitconfig"; git config --file "$gcfg" core.hooksPath "$hooks"
+
+  # Sanity: a PLAIN clone under this ambient config fails (reproduces the bug).
+  run env GIT_CONFIG_GLOBAL="$gcfg" HOME="$TMP" git clone --quiet --local "$src" "$TMP/plain"
+  [ "$status" -ne 0 ]
+
+  # _vbar_clean_clone must SURVIVE it (dispatch is BASH_SOURCE-guarded, so
+  # sourcing runs no bar). It must clone AND leave core.hooksPath neutralised.
+  run env GIT_CONFIG_GLOBAL="$gcfg" HOME="$TMP" bash -c "source '$BAR'; _vbar_clean_clone '$src' '$TMP/clean'"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ -f "$TMP/clean/f.txt" ]
+  [ "$(git -C "$TMP/clean" config core.hooksPath)" = "/dev/null" ]
+}

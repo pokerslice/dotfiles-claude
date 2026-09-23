@@ -99,6 +99,7 @@ _scope_map=""
 _scope_item=""
 _scope_surface_file=""
 _scope_surface_source=""
+_scope_origin=""
 _scope_globs=()
 
 while [ "$#" -gt 0 ]; do
@@ -294,12 +295,14 @@ jq -n --arg item "${_scope_item:-unnamed}" --arg base "$_scope_base" \
       --arg worktree "$_scope_ws_abs" \
       --arg matcher "${_PLAN_MATCHER:-}" \
       --arg surface_source "${_scope_surface_source:-unspecified}" \
+      --arg origin "${_scope_origin:-declared}" \
       --argjson surface "$_scope_surface_json" \
       --argjson changed "$_scope_n" \
       --argjson excess "$_scope_excess_json" \
       --slurpfile intersects "$_scope_tmp/intersects" \
   '{item:$item, base:$base, worktree:$worktree, matcher:$matcher,
-    surface:$surface, surface_source:$surface_source, changed:$changed,
+    surface:$surface, surface_source:$surface_source, origin:$origin,
+    changed:$changed,
     within_surface: ($excess | length == 0),
     excess:$excess, intersects:$intersects}'
 
