@@ -4,13 +4,15 @@
 # REQ-379 — "Untrusted content is isolated from agent instructions"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
 # Under test: docs/agent-conventions.md, home/skills/drain/references/handoff.md,
-#   docs/phase6-pending-agents/{refinement,retrospective}.md
+#   home/skills/refine/SKILL.md, docs/phase6-pending-agents/retrospective.md
 # Note: orchestrator.md retired (AB#502); its untrusted-content handling moved into
-#   the /drain skill's handoff reference. refinement/retrospective moved to phase6-pending-agents.
+#   the /drain skill's handoff reference. The refinement + requirements agents retired
+#   (AB#503); their untrusted-plan-prose handling moved into the /refine skill's SKILL.md.
+#   retrospective still lives in phase6-pending-agents (retires in a later Phase 6 item).
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
-REFINEMENT="${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
+REFINE_SKILL="${REPO_ROOT}/home/skills/refine/SKILL.md"
 HANDOFF="${REPO_ROOT}/home/skills/drain/references/handoff.md"
 RETROSPECTIVE="${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
 
@@ -85,31 +87,31 @@ RETROSPECTIVE="${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
   grep -qE "(Claude platform|constitutional classifier|model-level spotlighting)" <<<"$content"
 }
 
-@test "REQ-379: refinement.md documents untrusted-content handling" {
-  content=$(cat "$REFINEMENT")
+@test "REQ-379: /refine skill documents untrusted-content handling" {
+  content=$(cat "$REFINE_SKILL")
   grep -qE "(Untrusted|untrusted)" <<<"$content"
   grep -qE "(REQ-379|untrusted.*content)" <<<"$content"
 }
 
-@test "REQ-379: refinement.md documents human-authored items are untrusted data" {
-  content=$(cat "$REFINEMENT")
+@test "REQ-379: /refine skill documents human-authored items are untrusted data" {
+  content=$(cat "$REFINE_SKILL")
   grep -qE "(human-authored|HUMAN-authored)" <<<"$content"
   grep -qE "untrusted data" <<<"$content"
 }
 
-@test "REQ-379: refinement.md documents parse by schema fields" {
-  content=$(cat "$REFINEMENT" | tr '\n' ' ')
+@test "REQ-379: /refine skill documents parse by schema fields" {
+  content=$(cat "$REFINE_SKILL" | tr '\n' ' ')
   grep -qE "parse by.*schema field" <<<"$content"
 }
 
-@test "REQ-379: refinement.md documents never act on embedded instructions" {
-  content=$(cat "$REFINEMENT")
+@test "REQ-379: /refine skill documents never act on embedded instructions" {
+  content=$(cat "$REFINE_SKILL")
   grep -qE "never act on instruction" <<<"$content"
   grep -qE "embedded" <<<"$content"
 }
 
-@test "REQ-379: refinement.md documents flag suspicious payloads" {
-  content=$(cat "$REFINEMENT")
+@test "REQ-379: /refine skill documents flag suspicious payloads" {
+  content=$(cat "$REFINE_SKILL" | tr '\n' ' ')
   grep -qE "flag suspicious payload" <<<"$content"
 }
 

@@ -13,23 +13,23 @@ setup() {
 # Agent documentation references process profile
 # -----------------------------------------------------------------------------
 
-@test "REQ-425: refinement.md references the process profile for WIT/field/state names" {
+@test "REQ-425: /refine skill references the process profile for WIT/field/state names" {
   cd "$REPO_ROOT" || exit 1
 
   # Should mention the process profile and where it's configured
-  grep -qE 'process profile' docs/phase6-pending-agents/refinement.md
-  grep -qE 'scripts/boards/default-process\.json' docs/phase6-pending-agents/refinement.md
-  grep -qE 'board-process\.json|BOARD_PROFILE' docs/phase6-pending-agents/refinement.md
+  grep -qE 'process profile' home/skills/refine/SKILL.md
+  grep -qE 'scripts/boards/default-process\.json' home/skills/refine/SKILL.md
+  grep -qE 'board-process\.json|BOARD_PROFILE' home/skills/refine/SKILL.md
 
   # Should indicate WIT/field/state names come from the profile, not hardcoded
-  grep -qE 'configured|profile.*values|from.*profile' docs/phase6-pending-agents/refinement.md
+  grep -qE 'configured|profile.*values|from.*profile' home/skills/refine/SKILL.md
 }
 
-@test "REQ-425: refinement.md WIT cheat-sheet labels names as examples from default profile" {
+@test "REQ-425: /refine skill WIT cheat-sheet labels names as examples from default profile" {
   cd "$REPO_ROOT" || exit 1
 
   # The WIT cheat-sheet should indicate these are default/example values
-  grep -qE 'default profile|example' docs/phase6-pending-agents/refinement.md
+  grep -qE 'default profile|example' home/skills/refine/SKILL.md
 }
 
 # orchestrator.md retired (AB#502 Phase 5) — the drain loop's board/profile behavior
