@@ -765,6 +765,14 @@ _queue_gate_env() {
       # queue is JUDGING; handing it the path of the file that records the
       # verdict is handing the defendant the minutes of the trial.
       FORGE_QUEUE_STATE) continue ;;
+      # The gate does not need its own definition, and must not be handed it.
+      # The gate runs the project bar, which includes this queue's own tests;
+      # were FORGE_QUEUE_GATE in the gate's environment, any test that invokes
+      # `queue.sh integrate` would inherit the outer gate and re-run the whole
+      # bar under it — the recursion observed live during AB#529's landing
+      # (three nested full-bar invocations). Excluding it makes a nested
+      # integrate fail closed on an undeclared gate instead of recursing.
+      FORGE_QUEUE_GATE) continue ;;
     esac
     eval "_QUEUE_GATE_ENV+=(\"${n}=\${${n}}\")"
   done
@@ -773,6 +781,13 @@ _queue_gate_env() {
       ''|*[!A-Za-z0-9_]*|[0-9]*)
         echo "ERROR: FORGE_QUEUE_GATE_ENV holds something that is not a variable name: '${n}'" >&2
         return 1 ;;
+      # The escape hatch must not undo the recursion exclusion above: naming
+      # FORGE_QUEUE_GATE here would hand the gate its own definition again, and a
+      # gate never has a legitimate need for it. Skip it, exactly as the
+      # automatic loop above does — the gate never sees it by either path.
+      # (FORGE_QUEUE_STATE is deliberately NOT reserved: a status-probe gate
+      # genuinely needs the ledger path, which is the escape hatch's purpose.)
+      FORGE_QUEUE_GATE) continue ;;
     esac
     eval "v=\"\${${n}+set}\""
     [ "$v" = "set" ] || continue
