@@ -117,7 +117,8 @@ _fal_snap="$(mktemp -d)" || _fal_stop "could not create a snapshot directory"
 
 # Restore runs on EVERY exit: the tree must come back exactly as it was, whether
 # the test failed, passed, or the script itself died between swap and restore.
-# shellcheck disable=SC2329  # invoked indirectly by the EXIT trap below
+# shellcheck disable=SC2317,SC2329  # invoked indirectly by the EXIT trap below
+# (SC2317 on older shellcheck, SC2329 on newer — both flag the trap-only body)
 _fal_restore() {
   local i rel
   i=0
