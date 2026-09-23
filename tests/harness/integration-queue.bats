@@ -1033,6 +1033,26 @@ EOF
   ! grep -q 'land' <<<"$ops"
 }
 
+@test "REQ-512: the queue accepts every harness-created branch name (incl '+'), still rejects unsafe refs (AB#598)" {
+  # queue.sh's CLI dispatch is guarded by BASH_SOURCE==\$0, so sourcing it is
+  # side-effect free and lets us exercise _queue_valid_ref directly. The '+'
+  # cases are what EnterWorktree produces (worktree-fix+x); before AB#598 the
+  # queue rejected them as an "unusable ref" and every such drain stalled.
+  run bash -c "
+    source '$QUEUE'
+    for ok in 'worktree-fix+x' 'fix/x' 'feat/some-slug' 'worktree-fix+598-queue-ref-charset'; do
+      if ! _queue_valid_ref \"\$ok\"; then echo \"ACCEPT-FAIL: \$ok\"; exit 1; fi
+    done
+    for bad in '--upload-pack=x' 'a..b' 'foo;rm' 'has space' '-leading' '\$(x)' ''; do
+      if _queue_valid_ref \"\$bad\"; then echo \"REJECT-FAIL: \$bad\"; exit 1; fi
+    done
+    echo OK
+  "
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *OK* ]]
+}
+
 # ---------------------------------------------------------------------------
 # Observability
 # ---------------------------------------------------------------------------
