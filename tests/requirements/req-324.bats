@@ -97,7 +97,7 @@ setup() {
 
   [ "$status" -eq 0 ]
   grep -qE 'DRY-RUN.*Would query' <<<"$output"
-  grep -qE 'agent-ready' <<<"$output"
+  grep -qE "CONTAINS '" <<<"$output"   # a readiness-tag filter is present (value is board-configured; AB#597)
 }
 
 @test "REQ-324: port.sh dispatches claim_item to azuredevops adapter" {
@@ -289,14 +289,14 @@ SH
   grep -qE 'Parent.*100' <<<"$output"
 }
 
-@test "REQ-324: query_ready uses WIQL for agent-ready Stories" {
+@test "REQ-324: query_ready uses WIQL scoped by the configured ready tag" {
   cd "$REPO_ROOT" || exit 1
 
   unset AZURE_DEVOPS_EXT_PAT
   run _adapter_query_ready
 
   [ "$status" -eq 0 ]
-  grep -qE 'agent-ready' <<<"$output"
+  grep -qE "CONTAINS '" <<<"$output"   # a readiness-tag filter is present (value is board-configured; AB#597)
   grep -qE "Agent Enabled User Story|Would query" <<<"$output"
 }
 

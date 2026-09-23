@@ -758,18 +758,28 @@ _adapter_link_items() {
 _adapter_query_ready() {
   _check_config || return 2
 
-  # DRY-RUN: if no credentials available, log intended query and return
+  # Scope the ready query to THIS board's configuration (AB#597 / REQ-599), so a
+  # drain for one component is never handed another component's ready work:
+  #   - readiness marker: board.env's AZDO_READY_TAG overrides the process
+  #     default (this repo uses 'agent-ops', not the default 'agent-ready').
+  #   - component: items this adapter creates carry FIELD_TARGET_COMPONENT_ID =
+  #     AZDO_COMPONENT; legacy items of this component left it unset. Both are
+  #     ours, so accept the field EQUAL to our component OR empty. A foreign
+  #     component sets it to its own value and is thereby excluded. The scope is
+  #     enforced in the query the board evaluates, not by filtering afterwards.
+  local ready_tag="${AZDO_READY_TAG:-$READY_TAG}"
+  local comp_scope="([${FIELD_TARGET_COMPONENT_ID}] = '${AZDO_COMPONENT}' OR [${FIELD_TARGET_COMPONENT_ID}] = '')"
+  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [System.Tags] CONTAINS '$ready_tag' AND ${comp_scope} ORDER BY [System.Id]"
+
+  # DRY-RUN: if no credentials available, log the intended query and return.
   _resolve_auth
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would query for ready Stories (WorkItemType='$WIT_STORY', State=$STATE_STORY_READY, tag:$READY_TAG)"
+    echo "  [DRY-RUN] Would query for ready Stories: ${wiql_query}"
     return 0
   fi
 
   # LIVE mode: execute WIQL query
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
-
-  # WIQL query for Stories that are New and tagged agent-ready
-  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [System.Tags] CONTAINS '$READY_TAG' ORDER BY [System.Id]"
 
   local query_payload
   query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
@@ -798,10 +808,15 @@ _adapter_query_stale_claims() {
 
   local threshold_minutes="${1:-60}"
 
+  # Reclamation is scoped to THIS component the same way ready-selection is
+  # (AB#597 / REQ-599): never reclaim another component's stale claims. Accept
+  # the component field EQUAL to our component OR empty (legacy items).
+  local comp_scope="([${FIELD_TARGET_COMPONENT_ID}] = '${AZDO_COMPONENT}' OR [${FIELD_TARGET_COMPONENT_ID}] = '')"
+
   # DRY-RUN: if no credentials available, log intended query and return
   _resolve_auth
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would query for stale claims (State=$STATE_STORY_IN_PROGRESS, ChangedDate > ${threshold_minutes}m ago)"
+    echo "  [DRY-RUN] Would query for stale claims (State=$STATE_STORY_IN_PROGRESS, ChangedDate > ${threshold_minutes}m ago, component-scoped: ${comp_scope})"
     return 0
   fi
 
@@ -820,7 +835,7 @@ _adapter_query_stale_claims() {
   fi
 
   # WIQL query for Stories in InDevelopment with ChangedDate older than threshold
-  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_IN_PROGRESS' AND [System.ChangedDate] < '${threshold_date}' ORDER BY [System.Id]"
+  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_IN_PROGRESS' AND [System.ChangedDate] < '${threshold_date}' AND ${comp_scope} ORDER BY [System.Id]"
 
   local query_payload
   query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
