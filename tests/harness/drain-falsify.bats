@@ -15,6 +15,14 @@ teardown() {
   true
 }
 
+# Portable octal-mode of a file. `stat -f` means --file-system on GNU (it does
+# NOT error, it prints FS info to stdout), so a `stat -f … || stat -c …` idiom
+# pollutes the result on Linux — detect GNU stat by --version instead, the same
+# way the adapters detect GNU date.
+_mode() {
+  if stat --version >/dev/null 2>&1; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi
+}
+
 # A worktree whose base has NO feature and whose branch adds the feature plus a
 # NEW test that depends on it. Sets W and BASE in the CALLER's shell — never via
 # command substitution, which would trap BASE in a subshell.
@@ -92,7 +100,7 @@ _fixture() {
   printf 'feature() { return 0; }\n' >"$W/new.sh"; chmod 755 "$W/new.sh"
   printf '. ./new.sh; feature && echo PASS || { echo FAIL; exit 1; }\n' >"$W/t.sh"
   git -C "$W" add new.sh t.sh; git -C "$W" commit -qm feat
-  before_mode="$(stat -f '%Lp' "$W/new.sh" 2>/dev/null || stat -c '%a' "$W/new.sh")"
+  before_mode="$(_mode "$W/new.sh")"
 
   # A restrictive umask so a plain (non -p) cp restore would DROP the mode —
   # this is what lets the mode-preservation assertion fail on a regression.
@@ -102,7 +110,7 @@ _fixture() {
   [ "$status" -eq 0 ]
   [ "$(printf '%s' "$output" | jq -r '.falsified')" = "true" ]   # deleting the new file fails t.sh on base
   [ -f "$W/new.sh" ]                                              # restored
-  after_mode="$(stat -f '%Lp' "$W/new.sh" 2>/dev/null || stat -c '%a' "$W/new.sh")"
+  after_mode="$(_mode "$W/new.sh")"
   [ "$before_mode" = "$after_mode" ]                             # mode preserved (cp -p)
 }
 
@@ -115,4 +123,15 @@ _fixture() {
   [ "$status" -eq 65 ]
   [[ "$output" == *symlink* ]]
   [ "$(cat "$outside")" = "do not touch" ]
+}
+
+@test "falsify: refuses an --impl under a symlinked directory (containment, exit 65)" {
+  _fixture
+  # A directory INSIDE the worktree that is actually a symlink to outside it.
+  outdir="$TMP/outdir"; mkdir -p "$outdir"; printf 'do not touch\n' >"$outdir/impl.sh"
+  ln -s "$outdir" "$W/linkdir"
+  run bash "$FAL" --worktree "$W" --base "$BASE" --impl linkdir/impl.sh --test 'true' --quiet
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [ "$(cat "$outdir/impl.sh")" = "do not touch" ]
 }
