@@ -872,6 +872,14 @@ _queue_gate_set() {
   _queue_announce "gating [${ids}] against the prospective merge of '${base}'@${tip} (${purpose})"
   _queue_gate_env || { rm -rf "$work"; return 1; }
   rc=0
+  # The gate's OWN output goes to stderr, never this function's stdout: the
+  # only thing on stdout is the gated tip below, which the caller captures with
+  # `gated_tip="$(_queue_gate_set …)"`. A real bar prints freely (progress, TAP,
+  # "### BAR GREEN ###"); left on stdout it is captured into gated_tip, which
+  # then never equals a fresh `_queue_base_tip` reading even when the base has
+  # not moved — the staleness check fires on an UNCHANGED base and re-gates
+  # forever. The mock gate writes only to a file, so this was invisible until a
+  # real bar ran it (AB#529's landing; AB#593). Redirect the whole subshell.
   (
     cd "$tree" || exit 1
     env -i "${_QUEUE_GATE_ENV[@]}" \
@@ -880,7 +888,7 @@ _queue_gate_set() {
       FORGE_QUEUE_GATED_TIP="$tip" \
       FORGE_QUEUE_TREE="$tree" \
       bash -c "${FORGE_QUEUE_GATE}"
-  ) || rc=$?
+  ) >&2 || rc=$?
   rm -rf "$work"
 
   if [ "$rc" -eq 0 ]; then verdict="pass"; else verdict="fail"; fi

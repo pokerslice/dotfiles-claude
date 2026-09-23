@@ -389,6 +389,47 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
   [ "$(jq -r '.gate_runs[0].base_tip' "$FORGE_QUEUE_STATE")" = "$gated" ]
 }
 
+@test "REQ-512: a gate that writes to stdout is gated exactly once on a stable base (no re-gate loop)" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+
+  # The counting stub above writes only to a FILE, so it never exercised the
+  # real hazard: a real bar (bats, shellcheck, "### BAR GREEN ###") prints to
+  # STDOUT. If the queue captured the gate's stdout as the gated tip, the
+  # staleness check would compare that polluted value against a fresh reading
+  # of an UNCHANGED base, decide the base "advanced", and re-gate forever —
+  # observed live during AB#529's landing (AB#593). The base never moves here.
+  cat >"$TMP/chatty-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "### running the bar ###"
+echo "ok 1 - a test"
+printf '%s|%s|%s\n' "$FORGE_QUEUE_UNIT" "$FORGE_QUEUE_BASE" "$FORGE_QUEUE_GATED_TIP" >>"$GATE_LOG"
+echo "### BAR GREEN ###"
+EOF
+  chmod +x "$TMP/chatty-gate.sh"
+
+  # A low round cap so a regression fails FAST (bounded) instead of spinning to
+  # the default 200 rounds — each of which, with a real bar, is a full suite.
+  FORGE_QUEUE_MAX_ROUNDS=3 \
+  FORGE_QUEUE_BATCHING=off \
+  FORGE_QUEUE_GATE_ENV="GATE_LOG" \
+  FORGE_QUEUE_GATE="$TMP/chatty-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "gate log:"; cat "$GATE_LOG"
+  # Exactly one gate execution — not a re-gate loop against an unchanged base.
+  [ "$(gate_executions)" -eq 1 ]
+  # The queue never claimed a base that did not move had advanced.
+  ! grep -q "advanced from" <<<"$output"
+  ! grep -q "re-gating" <<<"$output"
+  # And the change actually landed.
+  [ "$(bash "$QUEUE" outcomes | jq '[.[] | select(.outcome == "merged")] | length')" -eq 1 ]
+}
+
 @test "REQ-512: a fetch that failed is recorded against the gate run, not only announced" {
   git_fixture
   # A real repository with an `origin` that cannot be reached: the fetch FAILS,
