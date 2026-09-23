@@ -78,6 +78,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 **Skills** (`home/skills/`) — processes, invoked by name
 
 - `audit-board`
+- `capture-learning`
 - `drain`
 - `new-wi`
 - `refine`

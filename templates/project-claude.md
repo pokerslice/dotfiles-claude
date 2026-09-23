@@ -39,7 +39,7 @@
 <!-- How to deploy, or which pipeline to trigger -->
 
 ## Gotchas & Patterns
-<!-- Filled in by learnings-capture agent over time -->
+<!-- Filled in by /capture-learning over time -->
 
 ## Agent Overrides
 <!-- Any project-specific agent behavior, e.g.: -->
