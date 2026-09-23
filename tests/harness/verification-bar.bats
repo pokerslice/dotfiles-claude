@@ -17,10 +17,24 @@ teardown() {
   true
 }
 
+# An ISOLATED bin holding only the externals the selector needs — bash (so
+# `env PATH=… bash` resolves), getconf and sysctl for the core count — and
+# NOTHING else. Whether `parallel` is "present" is then controlled purely by
+# whether we drop a fake one in here, not by the host's real PATH: on Linux CI
+# the real `parallel` lives in /usr/bin (apt), so a `/usr/bin:/bin` PATH would
+# NOT exclude it — the bug this test exists to guard would go undetected.
+_isolated_bin() {
+  mkdir -p "$TMP/bin"
+  local t p
+  for t in bash getconf sysctl; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$TMP/bin/$t"
+  done
+  printf '%s' "$TMP/bin"
+}
+
 @test "AB#594: verification-bar runs serially when GNU parallel is absent" {
-  # A PATH with the real tools the selector needs (bash, getconf, sysctl) but
-  # deliberately WITHOUT parallel.
-  run env PATH="/usr/bin:/bin" bash "$BAR" bats-jobs-args
+  bin="$(_isolated_bin)"   # no `parallel` in here
+  run env -i PATH="$bin" bash "$BAR" bats-jobs-args
   echo "status=$status output=[$output]"
   [ "$status" -eq 0 ]
   # Nothing but whitespace: serial bats, no --jobs.
@@ -28,10 +42,10 @@ teardown() {
 }
 
 @test "AB#594: verification-bar uses --jobs only when GNU parallel is present" {
-  # A fake `parallel` on PATH makes the capability check succeed.
-  printf '#!/bin/sh\nexit 0\n' >"$TMP/parallel"
-  chmod +x "$TMP/parallel"
-  run env PATH="$TMP:/usr/bin:/bin" bash "$BAR" bats-jobs-args
+  bin="$(_isolated_bin)"
+  printf '#!/bin/sh\nexit 0\n' >"$bin/parallel"   # a fake parallel makes the check succeed
+  chmod +x "$bin/parallel"
+  run env -i PATH="$bin" bash "$BAR" bats-jobs-args
   echo "status=$status output=[$output]"
   [ "$status" -eq 0 ]
   [[ "$output" == *"--jobs "* ]]

@@ -212,7 +212,7 @@ bash scripts/forge/queue.sh enqueue "$proposal_id" --work-item "AB#${id}"
 #    command below is spelled exactly as the permission entry expects. The bar
 #    must be host-valid and must not run the queue's own suite with the gate in
 #    env — see § Configuration, "The gate must be HOST-VALID and NON-SELF-REFERENTIAL".
-export FORGE_QUEUE_GATE='bash scripts/validate-config.sh && bats tests/'
+export FORGE_QUEUE_GATE="bash $(git rev-parse --show-toplevel)/scripts/drain/verification-bar.sh"
 bash scripts/forge/queue.sh integrate
 ```
 
@@ -352,7 +352,12 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
     (AB#594) — as `FORGE_QUEUE_GATE`: it detects `parallel` and selects
     `bats --jobs N` or serial `bats` accordingly, and otherwise mirrors the CI
     bar. `bash scripts/drain/verification-bar.sh bats-jobs-args` prints the
-    spelling it would use on this host.
+    spelling it would use on this host. Reference it by **absolute path from
+    your own (trusted) worktree** — `FORGE_QUEUE_GATE="bash $(git rev-parse
+    --show-toplevel)/scripts/drain/verification-bar.sh"` — not a relative path:
+    the gate runs with cwd set to the prospective merged tree, so a relative
+    path would execute the *tree's* copy of the bar, which a change could
+    rewrite to pass itself (AB#594 security review, F1).
   - **The queue's own suite, with the real gate in env.** The allowlist above
     passes `FORGE_QUEUE_*` through, so `FORGE_QUEUE_GATE` is visible to whatever
     the gate executes. A gate of `bats tests/` therefore re-runs

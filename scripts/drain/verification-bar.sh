@@ -15,7 +15,10 @@
 # accordingly. Everything else mirrors the CI bar (.github/workflows/ci.yml):
 # lint, config validation, then the requirement and harness suites, with the
 # real-tree board-adapter writers (req-286/req-323) kept in their own serial
-# step (their fixtures write into the real scripts/boards/).
+# step (their fixtures write into the real scripts/boards/). The gitleaks
+# secret-scan CI steps are deliberately NOT duplicated here: they run in the
+# required `quality` check independently of FORGE_QUEUE_GATE, and (like the
+# drain's own 2d/2f bar) secret scanning was never part of this gate.
 #
 # Usage:
 #   bash scripts/drain/verification-bar.sh [run [REPO]]   # run the bar (default)
@@ -56,10 +59,13 @@ _vbar_run() {
   # shellcheck disable=SC2206
   [ -n "$par" ] && bats_par=($par)
 
+  # Filenames come from the (untrusted) tree being gated, so they never reach a
+  # command via word-splitting: passed by -exec/NUL-array, never as an unquoted
+  # $(find). A crafted name like `x --count y.sh` must not smuggle a flag onto
+  # bats/shellcheck argv.
   echo "### shellcheck ###"
-  # shellcheck disable=SC2046
-  shellcheck setup.sh shell-sync.sh scripts/git-hooks/pre-commit \
-    $(find scripts home/hooks -name '*.sh')
+  shellcheck setup.sh shell-sync.sh scripts/git-hooks/pre-commit
+  find scripts home/hooks -name '*.sh' -exec shellcheck {} +
 
   echo "### validate-config.sh ###"
   bash scripts/validate-config.sh
@@ -68,11 +74,13 @@ _vbar_run() {
   bats tests/requirements/req-286.bats tests/requirements/req-323.bats
 
   echo "### bats requirements (rest) ###"
-  local files
-  files="$(find tests/requirements -name '*.bats' \
-    ! -name 'req-286.bats' ! -name 'req-323.bats' | sort)"
-  # shellcheck disable=SC2086
-  bats ${bats_par[@]+"${bats_par[@]}"} $files
+  local -a req=()
+  local f
+  while IFS= read -r -d '' f; do req+=("$f"); done < <(
+    find tests/requirements -name '*.bats' \
+      ! -name 'req-286.bats' ! -name 'req-323.bats' -print0
+  )
+  bats ${bats_par[@]+"${bats_par[@]}"} "${req[@]}"
 
   echo "### bats harness ###"
   bats ${bats_par[@]+"${bats_par[@]}"} tests/harness/
