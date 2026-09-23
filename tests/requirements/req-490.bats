@@ -11,6 +11,7 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 RETRO="${REPO_ROOT}/home/skills/retro/SKILL.md"
 DRAIN="${REPO_ROOT}/home/skills/drain/SKILL.md"
+CAPTURE="${REPO_ROOT}/home/skills/capture-learning/SKILL.md"
 
 @test "REQ-490: the /retro skill exists with name and description frontmatter" {
   [ -f "$RETRO" ]
@@ -113,4 +114,26 @@ DRAIN="${REPO_ROOT}/home/skills/drain/SKILL.md"
 @test "REQ-490: the QA-health rubric ships with the /retro skill" {
   [ -f "${REPO_ROOT}/home/skills/retro/references/qa-health-rubric.md" ]
   grep -qiE 'Screenplay' "${REPO_ROOT}/home/skills/retro/references/qa-health-rubric.md"
+}
+
+# /capture-learning (AB#506) also satisfies REQ-490: a captured learning that could
+# recur names a mechanism (or an accepted risk), never just more prose.
+@test "REQ-490: /capture-learning applies the mechanism-not-prose rule" {
+  [ -f "$CAPTURE" ]
+  grep -qE '^name:[[:space:]]*capture-learning' "$CAPTURE"
+  content=$(cat "$CAPTURE" | tr '\n' ' ')
+  grep -qiE 'mechanism' <<<"$content"
+  grep -qiE 'could recur' <<<"$content"
+  grep -qiE 'accepted risk' <<<"$content"
+}
+
+@test "REQ-490: /capture-learning feeds could-recur learnings into /retro, not a growing doc" {
+  content=$(cat "$CAPTURE" | tr '\n' ' ')
+  grep -qiE '/retro' <<<"$content"
+  grep -qiE "never a[^.]*note|growing (guidance )?doc" <<<"$content"
+}
+
+@test "REQ-490: the learnings-capture agent is retired" {
+  [ ! -e "${REPO_ROOT}/docs/phase6-pending-agents/learnings-capture.md" ]
+  [ ! -e "${REPO_ROOT}/home/agents/learnings-capture.md" ]
 }

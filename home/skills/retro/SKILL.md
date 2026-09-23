@@ -28,8 +28,8 @@ class skips the dispatch loop, so it also skips the retro unless run explicitly.
 This is a leaf process: it reads evidence and opens **one** consolidated proposal;
 it dispatches nothing and self-applies nothing.
 
-**Distinct from capturing a per-project learning** (the learnings-capture agent,
-becoming `/capture-learning` in AB#506): that records project-specific gotchas
+**Distinct from capturing a per-project learning** (the `/capture-learning`
+skill): that records project-specific gotchas
 ("this repo uses bun, not npm") to a repo's `.claude/CLAUDE.md` while context is
 fresh. `/retro` operates at a higher altitude — it improves the *harness's own*
 agents, skills, gates, and process from patterns across a whole batch. A captured
