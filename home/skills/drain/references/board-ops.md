@@ -65,6 +65,12 @@ Two identities, different jobs. Conflating them is an HTTP 400.
   one-writer lock (AB#529):** the bare `$(hostname)-$$` fallback changes on every
   restart, so a resumed session — same worktree, new PID — is denied by its own
   earlier marker (AB#595). A durable id survives the restart and is admitted.
+  The trade-off, stated plainly: with a durable id, two sessions accidentally
+  opened in the **same** worktree now share a `RUNNER_ID`, so the second is
+  admitted rather than caught by the one-writer lock (the PID default would have
+  denied it). That is the same trade an explicit shared `RUNNER_ID` already
+  makes; keep parallel runners on **distinct** ids (per-worktree env, or leave
+  them on the PID default).
 
 ```sh
 bash "$BOARD" claim_item "$id" "$OPERATOR_ID"   # owner = identity

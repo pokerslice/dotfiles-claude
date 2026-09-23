@@ -50,6 +50,21 @@ _gate_edit() {  # _gate_edit <file>  — feed the hook contract JSON on stdin
   [ "$a" != "$b" ]
 }
 
+@test "REQ-337: an unreadable runner-id file degrades to the fallback, not an adapter-killing error" {
+  printf 'runner-durable-1\n' >"$CFG/runner-id"
+  chmod 000 "$CFG/runner-id"
+  # Sourced exactly as an adapter does — under set -euo pipefail. A present but
+  # unreadable file (-f/-s pass, read fails) must degrade to $(hostname)-$$, not
+  # abort the whole adapter.
+  run env -u RUNNER_ID -u CLAUDE_SESSION_ID CLAUDE_CONFIG_DIR="$CFG" \
+    bash -c "set -euo pipefail; source '$RESOLVER'; printf '%s' \"\$RUNNER_ID\""
+  chmod 644 "$CFG/runner-id" 2>/dev/null || true
+  echo "status=$status output=[$output]"
+  [ "$status" -eq 0 ]                  # sourcing did not abort
+  [ -n "$output" ]                     # RUNNER_ID is never empty
+  [ "$output" != "runner-durable-1" ]  # fell through to the fallback, not the unreadable file
+}
+
 @test "REQ-337: a resumed session (durable id) is admitted to its own one-writer worktree" {
   # A worktree whose one-writer marker was written by an earlier session, whose
   # RUNNER_ID came from the durable file.

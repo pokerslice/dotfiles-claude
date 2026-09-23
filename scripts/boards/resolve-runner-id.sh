@@ -26,16 +26,22 @@
 #                               shared per-host id (which would silently disable
 #                               the one-writer lock between them).
 #
-# The value is sanitised (control chars and surrounding whitespace stripped,
-# capped at 64 chars) to match what gate-tracked-edit.sh compares and prints.
+# The value is sanitised (all control chars and all whitespace stripped, capped
+# at 64 chars) to match what gate-tracked-edit.sh compares and prints.
 
 if [ -z "${RUNNER_ID:-}" ]; then
   if [ -n "${CLAUDE_SESSION_ID:-}" ]; then
     RUNNER_ID="$CLAUDE_SESSION_ID"
   else
     _rid_file="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/runner-id"
-    if [ -f "$_rid_file" ] && [ -s "$_rid_file" ]; then
-      RUNNER_ID="$(tr -d '[:cntrl:]' <"$_rid_file" | tr -d '[:space:]' | cut -c1-64)"
+    # `-r` as well as `-f`/`-s`: a present-but-unreadable file (wrong perms from
+    # a container image, a restored backup, a stray chmod) must degrade to the
+    # fallback tier, never abort the SOURCING adapter under `set -euo pipefail`.
+    # The `2>/dev/null || true` is belt-and-suspenders for the -r-check race:
+    # an unreadable read yields empty, and the final `${RUNNER_ID:-…}` below
+    # then supplies the fallback.
+    if [ -f "$_rid_file" ] && [ -r "$_rid_file" ] && [ -s "$_rid_file" ]; then
+      RUNNER_ID="$(tr -d '[:cntrl:]' <"$_rid_file" 2>/dev/null | tr -d '[:space:]' | cut -c1-64 || true)"
     fi
     unset _rid_file
   fi
