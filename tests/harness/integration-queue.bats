@@ -712,6 +712,37 @@ EOF
   grep -qx "state=absent" "$GATE_LOG"
 }
 
+@test "REQ-512: the gate is not handed its own definition, so it cannot re-gate recursively" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+
+  # The gate runs the project bar, which includes THIS queue's own tests. If the
+  # gate could read FORGE_QUEUE_GATE, any such test that runs `queue.sh integrate`
+  # would inherit the outer gate and re-run the whole bar under it — the recursion
+  # observed live during AB#529's landing (three nested full-bar invocations, a
+  # 13-min bar ballooning past 45). The queue must withhold its own definition
+  # from the gate's environment; a nested integrate then fails closed on an
+  # undeclared gate instead of recursing.
+  cat >"$TMP/introspect-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'gate=%s\n' "${FORGE_QUEUE_GATE:-absent}" >>"$GATE_LOG"
+EOF
+  chmod +x "$TMP/introspect-gate.sh"
+
+  FORGE_QUEUE_GATE_ENV="GATE_LOG" \
+  FORGE_QUEUE_GATE="$TMP/introspect-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "gate log:"; cat "$GATE_LOG"
+  # The gate saw no FORGE_QUEUE_GATE in its environment. On the base branch, where
+  # the whole FORGE_QUEUE_* set is forwarded, this line reads "gate=<the gate>".
+  grep -qx "gate=absent" "$GATE_LOG"
+}
+
 # ---------------------------------------------------------------------------
 # Unit selection is queue ORDER, not a filter over the whole queue
 # ---------------------------------------------------------------------------
