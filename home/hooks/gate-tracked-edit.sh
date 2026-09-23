@@ -171,7 +171,23 @@ if [ -f "$marker" ] && jq -e 'type == "object" and (.id? | type == "string") and
     "$marker" 2>/dev/null)"
 
   if [ -n "$holder" ]; then
-    actor="${RUNNER_ID:-}"
+    # Resolve the acting session's identity from STABLE sources, the same
+    # precedence the board adapters/marker-writer use (AB#595), so the marker's
+    # `runner` and this actor derive to the same value across processes and a
+    # resumed session is admitted to its own workspace. The harness does NOT
+    # export RUNNER_ID into this hook's subprocess, so without this the actor was
+    # always empty and any non-empty marker was DENIED — one-writer was
+    # effectively OFF (AB#602). Deliberately NO `hostname-$$` fallback: the hook
+    # is a fresh subprocess per edit, so $$ changes every time and could never
+    # match a marker; when nothing stable resolves, actor stays empty and the
+    # existing fail-closed denial below (holder set, actor empty) is preserved.
+    actor="${RUNNER_ID:-${CLAUDE_SESSION_ID:-}}"
+    if [ -z "$actor" ]; then
+      _rid_file="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/runner-id"
+      if [ -f "$_rid_file" ] && [ -r "$_rid_file" ] && [ -s "$_rid_file" ]; then
+        actor="$(tr -d '[:cntrl:]' <"$_rid_file" 2>/dev/null | tr -d '[:space:]' | cut -c1-64 || true)"
+      fi
+    fi
     if [ "$actor" != "$holder" ]; then
       # Both identities are DISPLAYED, so both are stripped of control
       # characters first: the marker is attacker-writable, and a carriage
