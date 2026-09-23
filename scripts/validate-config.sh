@@ -67,7 +67,7 @@ echo "== JSON =="
 # .claude/gate.json is the repo's own protected-path declaration: the gate fails
 # OPEN when it cannot parse it, so a typo there silently disables the gate
 # rather than announcing itself. That makes its syntax a CI concern.
-for f in ./*.example.json home/*.example.json home/settings.base.json .claude/gate.json; do
+for f in ./*.example.json home/*.example.json home/settings.base.json .claude/gate.json templates/gate.json.example; do
   [ -e "$f" ] || continue
   if jq empty "$f" >/dev/null 2>&1; then
     echo "ok:   $f"

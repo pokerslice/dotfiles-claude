@@ -187,3 +187,24 @@ agent_session_attempts_to_edit() {  # <tool> <file-path>
 
   [ "$status" -eq 2 ]
 }
+
+# AB#507: /onboard-project is what turns the gate ON for a target repo — it authors
+# a self-protecting .claude/gate.json and makes the ungated trade-off explicit.
+ONBOARD="${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
+GATE_EXAMPLE="${REPO_ROOT}/templates/gate.json.example"
+
+@test "REQ-478: /onboard-project authors a self-protecting gate.json, ungated trade-off explicit" {
+  [ -f "$ONBOARD" ]
+  grep -qE '^name:[[:space:]]*onboard-project' "$ONBOARD"
+  content=$(cat "$ONBOARD" | tr '\n' ' ')
+  grep -qF '.claude/gate.json' <<<"$content"
+  grep -qiE 'protect itself|self-protect' <<<"$content"
+  grep -qiE 'ungated by design' <<<"$content"
+}
+
+@test "REQ-478: templates/gate.json.example is valid JSON, self-protecting, non-empty protected" {
+  command -v jq >/dev/null || skip "jq not available"
+  [ -f "$GATE_EXAMPLE" ]
+  jq -e '.protected | length > 0' "$GATE_EXAMPLE"
+  jq -e '.protected | index(".claude/gate.json")' "$GATE_EXAMPLE"
+}

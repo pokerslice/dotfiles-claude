@@ -81,6 +81,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 - `capture-learning`
 - `drain`
 - `new-wi`
+- `onboard-project`
 - `refine`
 - `retro`
 <!-- components:end -->
