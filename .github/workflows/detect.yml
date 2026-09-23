@@ -1,15 +1,16 @@
 name: detect-candidates
 
-# Scheduled board scan to identify triage candidates.
+# Board scan to identify triage candidates.
 # This workflow is READ-ONLY: it queries the board and reports findings
 # but NEVER mutates any work items.
+#
+# PARKED (AB#505, Phase 6c): the daily schedule is removed — board auditing is
+# on-demand only now (the /audit-board skill). The workflow itself is retained,
+# manually dispatchable, and slated for DELETION after 30 days unused.
 
 on:
-  schedule:
-    # Run daily at 06:00 UTC
-    - cron: '0 6 * * *'
   workflow_dispatch:
-    # Allow manual trigger for testing
+    # Manual trigger only — the scheduled scan is retired.
 
 permissions:
   contents: read
