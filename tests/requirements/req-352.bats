@@ -239,9 +239,13 @@ EOF
   ! grep -qE 'SUMMARY: [0-9]+ refine' <<<"$output"
 }
 
-@test "REQ-352: detect.yml exists and is scheduled (cron)" {
+@test "REQ-352: detect.yml exists and its schedule is PARKED (on-demand only, AB505)" {
+  # AB#505 (operator-approved): REQ-352's "runs on a cadence/schedule" acceptance
+  # was retired — the detector is on-demand only. detect.yml's cron is removed;
+  # the workflow is retained and manually dispatchable.
   [ -f "${REPO_ROOT}/.github/workflows/detect.yml" ]
-  grep -qE 'cron:' "${REPO_ROOT}/.github/workflows/detect.yml"
+  ! grep -qE '^\s*schedule:' "${REPO_ROOT}/.github/workflows/detect.yml"
+  ! grep -qE 'cron:' "${REPO_ROOT}/.github/workflows/detect.yml"
 }
 
 @test "REQ-352: detect.yml has workflow_dispatch trigger" {

@@ -82,6 +82,14 @@ SYNTH='[
   echo "$output" | grep -Eq '#903 .*Empty epic'
 }
 
+@test "board-audit: flags a childless 'Agent Enabled Epic' (widened WIQL type)" {
+  # AB#505: the WIQL now fetches Agent-Enabled Epic/Requirement, so CHILDLESS must
+  # fire for them too (the board's predominant Epic type is Agent Enabled Epic).
+  local fx='[{"id":910,"type":"Agent Enabled Epic","state":"Active","title":"AE empty","created":"2026-01-01T00:00:00Z","changed":"2026-01-01T00:00:00Z","parent":null,"children":[]}]'
+  output="$(echo "$fx" | report)"
+  echo "$output" | grep -Eq '#910 .*AE empty'
+}
+
 @test "board-audit: flags an open child under a closed parent" {
   output="$(echo "$SYNTH" | report)"
   # id and issue render on consecutive lines; assert both are present.

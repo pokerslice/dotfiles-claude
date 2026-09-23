@@ -26,7 +26,9 @@
 # agent or human can invoke it directly.
 #
 # Exit: 0 on a successful scan (findings or not); 3 if AAD auth is unavailable
-# (fail closed); non-zero on other hard errors.
+# (fail closed); non-zero on other hard errors. In `epic-complete <id>` mode,
+# exit 1 is the EXPECTED "NOT CERTIFIED" signal (the subtree has blockers), not a
+# bug — a caller wiring this into CI should treat exit 1 there as "not done yet".
 #
 # Tunables (env, with defaults):
 #   DUP_WINDOW_MIN   minutes within which same-title items are "HOT"   (default 15)
@@ -41,6 +43,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DUP_WINDOW_MIN="${DUP_WINDOW_MIN:-15}"
 STALE_DAYS="${STALE_DAYS:-14}"
+
+# Mode: default = the four hygiene checks; `epic-complete <id>` = certify that an
+# Epic's whole subtree is terminal (REQ-615) — exits non-zero unless it is.
+EPIC_COMPLETE_ID=""
+case "${1:-}" in
+  epic-complete|--epic)
+    EPIC_COMPLETE_ID="${2:-}"
+    [[ "$EPIC_COMPLETE_ID" =~ ^[0-9]+$ ]] || {
+      echo "usage: board-audit.sh epic-complete <epic-id>" >&2; exit 64; }
+    ;;
+  "") : ;;  # default: full hygiene report
+  *) echo "usage: board-audit.sh [epic-complete <epic-id>]" >&2; exit 64 ;;
+esac
 
 # Source board port (loads board.env config + the platform adapter).
 # shellcheck source=/dev/null
@@ -78,7 +93,8 @@ esac
 WIQL="SELECT [System.Id] FROM WorkItems \
 WHERE [System.TeamProject] = '${AZDO_PROJECT}' \
 AND [System.WorkItemType] IN ( \
-  'Epic', 'Requirement', \
+  'Epic', 'Agent Enabled Epic', \
+  'Requirement', 'Agent Enabled Requirement', \
   'Agent Enabled Feature', 'Feature', \
   'Agent Enabled User Story', 'User Story' ) \
 ORDER BY [System.Id]"
@@ -123,6 +139,8 @@ reduce_batch() {
     parent:   ([.relations[]? | select(.rel == "System.LinkTypes.Hierarchy-Reverse")
                  | (.url | split("/") | last | tonumber)] | first),
     children: [.relations[]? | select(.rel == "System.LinkTypes.Hierarchy-Forward")
+                 | (.url | split("/") | last | tonumber)],
+    related:  [.relations[]? | select(.rel == "System.LinkTypes.Related")
                  | (.url | split("/") | last | tonumber)]
   }'
 }
@@ -149,4 +167,5 @@ flush_chunk
 # 3. Analyse the records and print the grouped report.
 # -----------------------------------------------------------------------------
 jq -s '.' "$records_file" | DUP_WINDOW_MIN="$DUP_WINDOW_MIN" STALE_DAYS="$STALE_DAYS" \
-  AZDO_ORG="$AZDO_ORG" AZDO_PROJECT="$AZDO_PROJECT" python3 "${SCRIPT_DIR}/board_audit_report.py"
+  AZDO_ORG="$AZDO_ORG" AZDO_PROJECT="$AZDO_PROJECT" EPIC_COMPLETE_ID="$EPIC_COMPLETE_ID" \
+  python3 "${SCRIPT_DIR}/board_audit_report.py"
