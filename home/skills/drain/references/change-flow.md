@@ -28,6 +28,10 @@ trailing newline for `tr -c` to convert. `$type` comes from the classification
 
 **Always quote `"$branch"`** in every command that takes it.
 
+`EnterWorktree` derives its branch from the worktree name and encodes the `/` as
+`+` (e.g. `fix/x` → `worktree-fix+x`). That `+` is git-valid and the integration
+queue **accepts** it (AB#598); no queue-safe rename is needed before enqueuing.
+
 ## The work-item marker
 
 Built with `jq -n --arg`, never string interpolation: a title containing a quote

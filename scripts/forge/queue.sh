@@ -440,8 +440,14 @@ _queue_valid_id() {
 # rev-parse` and `git merge`, so `--upload-pack=…` and `..` are excluded along
 # with everything outside the character set.
 _queue_valid_ref() {
+  # `+` is git-valid and the harness's own worktree tooling produces it
+  # (EnterWorktree renames `fix/x` to `worktree-fix+x`), so it MUST be
+  # acceptable or a drain stalls on a self-inflicted "unusable ref" (AB#598).
+  # Everything genuinely unsafe stays rejected: a leading `-` (option
+  # injection), `..` (ref traversal), and any character outside the set below
+  # (spaces, `;`, `|`, `$`, backticks, …).
   case "$1" in
-    ""|-*|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+    ""|-*|*..*|*[!A-Za-z0-9._/+-]*) return 1 ;;
   esac
   return 0
 }
