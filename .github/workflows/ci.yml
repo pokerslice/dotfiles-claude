@@ -76,18 +76,23 @@ jobs:
       # in this round writes only under its own BATS_TEST_TMPDIR/mktemp
       # fixture and is safe under both across- and within-file parallelism
       # once req-286/req-323 are pulled out.
-      - name: BATS requirement tests (real-tree board-adapter writers, serial)
-        run: bats tests/requirements/req-286.bats tests/requirements/req-323.bats
+      # Serial-sensitive files run first, uncontended, OUT of the --jobs pool:
+      # req-286/req-323 write into the REAL scripts/boards/ (real-tree writers) and
+      # port-conformance.bats's REQ-509 claim-race test needs its two backgrounded
+      # claim_item calls to genuinely overlap (a saturated pool could starve the
+      # race window into a false pass). Mirrors verification-bar.sh (AB#616).
+      - name: BATS serial-sensitive (real-tree writers + claim-race timing)
+        run: bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
 
-      - name: BATS requirement tests
+      # One --jobs pool over requirements (minus the serial pair) + harness (minus
+      # port-conformance): the harness long-pole overlaps the requirements phase.
+      # Kept in lock-step with the drain's verification-bar.sh merged pool.
+      - name: BATS requirements + harness (single --jobs pool)
         run: |
-          files=$(find tests/requirements -name '*.bats' \
-            ! -name 'req-286.bats' ! -name 'req-323.bats' | sort)
+          files=$(find tests/requirements tests/harness -name '*.bats' \
+            ! -name 'req-286.bats' ! -name 'req-323.bats' ! -name 'port-conformance.bats' | sort)
           # shellcheck disable=SC2086
           bats --jobs "$(nproc)" --no-parallelize-within-files $files
-
-      - name: BATS harness tests
-        run: bats --jobs "$(nproc)" --no-parallelize-within-files tests/harness/
 
       - name: Secret scan (gitleaks, history)
         run: |

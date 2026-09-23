@@ -74,20 +74,33 @@ _vbar_run() {
   echo "### validate-config.sh ###"
   bash scripts/validate-config.sh
 
-  echo "### bats requirements (real-tree board-adapter writers, serial) ###"
-  bats tests/requirements/req-286.bats tests/requirements/req-323.bats
+  # Serial-sensitive files run first, uncontended, OUT of the --jobs pool:
+  #  - req-286/req-323 write throwaway adapter stubs into the REAL scripts/boards/
+  #    (real-tree writers — must not race other tree readers), and
+  #  - port-conformance.bats's REQ-509 claim-race test backgrounds two claim_item
+  #    calls that must genuinely OVERLAP to catch a TOCTOU double-claim; sharing a
+  #    saturated pool could starve that race window and dilute it into a false pass,
+  #    so it runs alone with all cores free (AB#616 review).
+  echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
+  bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
 
-  echo "### bats requirements (rest) ###"
-  local -a req=()
+  # One --jobs pool over the requirements (minus the serial pair) AND the harness
+  # suite (minus port-conformance): a single bats invocation lets a freed job slot
+  # pick up the next file regardless of "stage", so the harness long-pole overlaps
+  # the requirements phase (better bin-packing, no barrier). `--no-parallelize-
+  # within-files` still applies — the parallelism is ACROSS files only. This mirrors
+  # ci.yml's merged step; keep the two in lock-step (this file's header contract).
+  echo "### bats requirements (rest) + harness (single --jobs pool) ###"
+  local -a suite=()
   local f
-  while IFS= read -r -d '' f; do req+=("$f"); done < <(
+  while IFS= read -r -d '' f; do suite+=("$f"); done < <(
     find tests/requirements -name '*.bats' \
       ! -name 'req-286.bats' ! -name 'req-323.bats' -print0
   )
-  bats ${bats_par[@]+"${bats_par[@]}"} "${req[@]}"
-
-  echo "### bats harness ###"
-  bats ${bats_par[@]+"${bats_par[@]}"} tests/harness/
+  while IFS= read -r -d '' f; do suite+=("$f"); done < <(
+    find tests/harness -name '*.bats' ! -name 'port-conformance.bats' -print0
+  )
+  bats ${bats_par[@]+"${bats_par[@]}"} "${suite[@]}"
 
   echo "### BAR GREEN ###"
 }
