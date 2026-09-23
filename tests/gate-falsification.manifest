@@ -36,8 +36,10 @@
 # file (that dodge — point evidence at this file, quote the gate's own
 # `== ... ==` header back as the anchor, go green with zero falsification —
 # was caught in review and is now a hard rejection). Specifically:
-#   - every gate id it discovers must appear here EXACTLY ONCE, as either
-#     `covered` or `allowlisted` — a gate with no line is a FAIL.
+#   - every gate id it discovers must appear here AT LEAST ONCE, as either
+#     `covered` or `allowlisted` — a gate with no line is a FAIL. A gate id MAY
+#     appear on several lines, one per distinct enforced behavior (AB#596); what
+#     is rejected is a duplicate `(gate id, anchor)` PAIR (a silent shadow).
 #   - `covered` lines: the anchor must NOT overlap the gate's own title text
 #     (self-header ban) and must be at least 20 characters (no generic
 #     one-word anchors); when evidence is scripts/validate-config.sh itself,
@@ -75,6 +77,7 @@
 # --- hooks (home/hooks/*.sh, excluding lib.sh) + the real git pre-commit hook
 
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|a protected edit without work-item context is denied and says how to get one
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-550: a second runner may not write in a workspace another runner holds
 hook:guard-default-branch|covered|tests/harness/gate-hooks.bats|committing on the default branch is refused, and the denial advises branching
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
@@ -121,4 +124,4 @@ section:Integration queue: nothing lands outside it|covered|tests/harness/integr
 # scripts/validate-config.sh's "Recursive negative controls" comment), and
 # the section fails the build if any arm stops firing for its stated reason.
 
-section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist) all fired for their stated reason
+section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist, duplicate (id, anchor) pair) all fired for their stated reason

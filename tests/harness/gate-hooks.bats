@@ -263,15 +263,11 @@ log_lines() {
 # a mechanism. The marker's `runner` names the holder; $RUNNER_ID names the
 # actor.
 
+# The wrong-writer deny is a DISTINCT enforced behavior from the context-less
+# deny further below, so it carries its own falsification anchor — registered as
+# a SECOND manifest line for hook:gate-tracked-edit now that the meta-check
+# supports multiple anchors per gate id (AB#596).
 # @falsifies hook:gate-tracked-edit
-#
-# HONESTY NOTE (pr-reviewer, round 2): this tag is NOT registered in
-# tests/gate-falsification.manifest. That manifest is one-anchor-per-gate-id,
-# and `hook:gate-tracked-edit`'s anchor already points at the context-less
-# deny test below; a second line for the same id is a hard FAIL in the
-# meta-check. So this deny path is protected by the test bar itself, not by
-# REQ-543's registry. If the manifest ever grows multi-anchor support, this is
-# the first entry that should be added.
 @test "REQ-550: a second runner may not write in a workspace another runner holds" {
   R="$WORK/held"
   mkproject "$R"
