@@ -75,6 +75,7 @@
 # --- hooks (home/hooks/*.sh, excluding lib.sh) + the real git pre-commit hook
 
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|a protected edit without work-item context is denied and says how to get one
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-550: a second runner may not write in a workspace another runner holds
 hook:guard-default-branch|covered|tests/harness/gate-hooks.bats|committing on the default branch is refused, and the denial advises branching
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
@@ -121,4 +122,4 @@ section:Integration queue: nothing lands outside it|covered|tests/harness/integr
 # scripts/validate-config.sh's "Recursive negative controls" comment), and
 # the section fails the build if any arm stops firing for its stated reason.
 
-section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist) all fired for their stated reason
+section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist, duplicate (id, anchor) pair) all fired for their stated reason

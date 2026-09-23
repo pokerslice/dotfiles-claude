@@ -1871,23 +1871,28 @@ gate_falsification_check() {
     esac
   done < "$manifest_file"
 
-  # Duplicate gate ids in the manifest are as much a lie as a missing one: the
-  # second line silently shadows whichever line record-verification-style
-  # tooling reads first.
+  # A gate id may carry MORE THAN ONE anchor — one per distinct enforced
+  # behavior (AB#596): e.g. hook:gate-tracked-edit denies both a context-less
+  # edit AND a wrong-writer edit, each with its own falsification test, so it
+  # needs two lines. What is still a lie is a duplicate (gate id, anchor) PAIR:
+  # the second adds no new falsification and silently shadows the first. Key the
+  # duplicate check on id+anchor (fields 1 and 4), not on id alone.
   local dupes
   dupes="$(grep -v '^[[:space:]]*#' "$manifest_file" | grep -v '^[[:space:]]*$' \
-    | cut -d'|' -f1 | LC_ALL=C sort | LC_ALL=C uniq -d)"
+    | awk -F'|' 'NF >= 4 { print $1 "|" $4 }' | LC_ALL=C sort | LC_ALL=C uniq -d)"
   if [ -n "$dupes" ]; then
     while IFS= read -r d; do
-      [ -n "$d" ] && echo "FAIL: gate id '$d' appears more than once in $manifest_file"
+      [ -n "$d" ] && echo "FAIL: duplicate (gate id, anchor) pair in $manifest_file: '$d'"
     done <<<"$dupes"
     rc=1
   fi
 
-  # Every gate this run discovered must appear in the manifest exactly once,
-  # and every manifest entry must name a gate that still exists — the same
-  # two-sided discipline the board- and forge-port access allowlists already
-  # use above (an unmatched allowlist entry is itself a failure).
+  # Every gate this run discovered must appear in the manifest at least once
+  # (a gate may have several anchors, AB#596), and every manifest entry must
+  # name a gate that still exists — the same two-sided discipline the board- and
+  # forge-port access allowlists already use above (an unmatched allowlist entry
+  # is itself a failure). Comparison is over the DISTINCT id set (sort -u), so
+  # multiple anchors for one id neither hide a missing gate nor invent one.
   local manifest_ids discovered_ids
   manifest_ids="$(grep -v '^[[:space:]]*#' "$manifest_file" | grep -v '^[[:space:]]*$' \
     | cut -d'|' -f1 | LC_ALL=C sort -u)"
@@ -2016,6 +2021,17 @@ meta_fixture_check "allowlisted without a reviewed baseline entry" \
 " \
   "not a reviewed baseline entry"
 
+# AB#596: a repeated (gate id, anchor) PAIR is still a lie (a silent shadow),
+# even though repeating a gate id with DISTINCT anchors is now allowed.
+meta_fixture_check "duplicate (id, anchor) pair" \
+  "" \
+  "section:dup fixture|allowlisted|AB#1|identical anchor twice
+section:dup fixture|allowlisted|AB#1|identical anchor twice
+" \
+  "section:dup fixture|AB#1
+" \
+  "duplicate (gate id, anchor) pair"
+
 # This gate section is itself listed as `covered` in
 # tests/gate-falsification.manifest, so its own coverage must satisfy the
 # same rule it enforces: the anchor must land on a literal, executed
@@ -2024,9 +2040,21 @@ meta_fixture_check "allowlisted without a reviewed baseline entry" \
 # literal source text anywhere) but on this single, unconditional line that
 # summarizes whether every arm above actually fired for its stated reason.
 if [ "$meta_fixture_all_ok" -eq 1 ]; then
-  echo "ok:   negative control — the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist) all fired for their stated reason"
+  echo "ok:   negative control — the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist, duplicate (id, anchor) pair) all fired for their stated reason"
 else
   echo "FAIL: negative control — at least one of the falsification meta-check's own recursive fixtures did not fire for its stated reason (see above)"
+fi
+
+# AB#596 (the capability, not just the guard): a gate id may carry MULTIPLE
+# DISTINCT anchors and they are ACCEPTED. hook:gate-tracked-edit now registers
+# two — the context-less deny and the wrong-writer deny — so the real run above
+# must report exactly two 'covered' lines for it.
+_gte_covered="$(printf '%s\n' "$gfc_out" | grep -c 'ok:.*hook:gate-tracked-edit — covered')"
+if [ "$_gte_covered" -eq 2 ]; then
+  echo "ok:   positive control — hook:gate-tracked-edit carries two accepted falsification anchors (multi-anchor per gate id)"
+else
+  echo "FAIL: positive control — expected 2 accepted anchors for hook:gate-tracked-edit, found $_gte_covered"
+  fail=1
 fi
 
 exit "$fail"
