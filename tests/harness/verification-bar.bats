@@ -100,3 +100,35 @@ _isolated_bin() {
   [ -f "$TMP/clean/f.txt" ]
   [ "$(git -C "$TMP/clean" config core.hooksPath)" = "/dev/null" ]
 }
+
+# AB#616 — requirements-rest and harness run in ONE --jobs pool (the harness
+# long-pole overlaps the requirements phase), while the serial-sensitive files
+# (real-tree writers req-286/req-323 + port-conformance's claim-race timing test)
+# run uncontended OUT of the pool. Falsifies a regression to two sequential pools
+# and a regression that would drop port-conformance into the contended pool.
+# NOTE: these are source-structure guards; the BEHAVIORAL proof (both suites ran,
+# a red test still fails the bar) is the run-clean bar itself.
+@test "AB#616: the bar runs requirements + harness in a single --jobs pool" {
+  # harness files are folded into the requirement suite via find, one bats call
+  grep -qE "find tests/harness -name '\*\.bats' ! -name 'port-conformance\.bats'" "$BAR"
+  grep -qE 'bats \$\{bats_par\[@\]\+"\$\{bats_par\[@\]\}"\} "\$\{suite\[@\]\}"' "$BAR"
+  # the old separate '### bats harness ###' stage must be gone
+  ! grep -qE '^\s*echo "### bats harness ###"' "$BAR"
+}
+
+@test "AB#616: port-conformance's claim-race test runs OUT of the contended pool" {
+  # it runs in the serial-sensitive step, not the --jobs pool
+  grep -qE 'bats tests/requirements/req-286\.bats tests/requirements/req-323\.bats tests/harness/port-conformance\.bats' "$BAR"
+}
+
+@test "AB#616: ci.yml mirrors the bar's merged pool (gate<->CI parity)" {
+  local ci="${REPO}/.github/workflows/ci.yml"
+  [ -f "$ci" ]
+  # same serial-sensitive step (real-tree pair + port-conformance)
+  grep -qE 'bats tests/requirements/req-286\.bats tests/requirements/req-323\.bats tests/harness/port-conformance\.bats' "$ci"
+  # same single merged pool over requirements + harness minus the three serial files
+  grep -qE "find tests/requirements tests/harness -name '\*\.bats'" "$ci"
+  grep -qE "! -name 'port-conformance\.bats'" "$ci"
+  # no standalone harness-only step left
+  ! grep -qE '^\s*- name: BATS harness tests$' "$ci"
+}
