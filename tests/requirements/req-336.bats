@@ -3,34 +3,36 @@
 # @verifies REQ-336
 # REQ-336 — "Authoring is decoupled from execution (a standing backlog)."
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: docs/phase6-pending-agents/refinement.md, home/skills/drain/SKILL.md
+# Under test: home/skills/refine/SKILL.md, home/skills/drain/SKILL.md
 # AB#502: orchestrator.md retired; the drain loop it documented now lives in the
-# /drain skill (home/skills/drain/SKILL.md). refinement.md moved to
-# docs/phase6-pending-agents/ (pure path rename).
+# /drain skill (home/skills/drain/SKILL.md). AB#503: the refinement + requirements
+# agents retired; their behavior merged into the /refine skill
+# (home/skills/refine/SKILL.md).
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-REFINEMENT="${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
+REFINE="${REPO_ROOT}/home/skills/refine/SKILL.md"
 DRAIN="${REPO_ROOT}/home/skills/drain/SKILL.md"
 
-@test "REQ-336: refinement.md states authoring is decoupled from execution" {
-  content=$(cat "$REFINEMENT")
+@test "REQ-336: /refine skill states authoring is decoupled from execution" {
+  content=$(cat "$REFINE")
   grep -qE "Authoring is decoupled from execution" <<<"$content"
 }
 
-@test "REQ-336: refinement.md states it does not drain or execute the backlog" {
-  content=$(cat "$REFINEMENT")
+@test "REQ-336: /refine skill states it does not drain or execute the backlog" {
+  content=$(cat "$REFINE")
   grep -qE "does not drain|never drain" <<<"$content"
   grep -qE "does not.*execute|never.*execute" <<<"$content"
 }
 
-@test "REQ-336: refinement.md states Stories remain in New as backlog (authoring only)" {
-  content=$(cat "$REFINEMENT")
+@test "REQ-336: /refine skill states Stories remain in New as backlog (authoring only)" {
+  content=$(cat "$REFINE")
   grep -qE "remain.*New.*backlog|New.*standing backlog" <<<"$content"
 }
 
-@test "REQ-336: refinement.md states execution is a separate step" {
-  content=$(cat "$REFINEMENT")
-  grep -qE "separate.*orchestrator|orchestrator.*separate" <<<"$content"
+@test "REQ-336: /refine skill states execution is a separate step" {
+  content=$(cat "$REFINE")
+  # AB#503: orchestrator retired (AB#502); execution is now the separate /drain step.
+  grep -qE "separate.*/drain|/drain.*separate|execution is a .*separate" <<<"$content"
 }
 
 @test "REQ-336: drain SKILL.md states authoring is decoupled from execution" {

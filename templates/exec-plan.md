@@ -2,7 +2,7 @@
   docs/exec-plan.md template — the per-repo backlog for projects not on Azure
   DevOps. It mirrors the split model (docs/work-item-schema.md): Requirements hold
   the BDD behavior; Stories hold the plan and link to the Requirement(s) they
-  satisfy. The orchestrator parses Stories marked [New] (agent-ready) when no AzDO
+  satisfy. The /drain loop parses Stories marked [New] (agent-ready) when no AzDO
   source is available.
 -->
 # Exec Plan — <project>
@@ -27,7 +27,7 @@ Scenario: <behavior name>
 
 ## Stories
 <!-- The worked units. State one of: New | InDevelopment | Deployed | Released.
-     The orchestrator picks up Stories marked [New] (agent-ready). -->
+     The /drain loop picks up Stories marked [New] (agent-ready). -->
 
 ### [New] STORY-<id>: <one-line goal>
 
@@ -50,7 +50,7 @@ Scenario: <behavior name>
 <!-- Other STORY ids, or `none`. -->
 
 #### Routing
-<!-- Specialist agent, e.g. feature-builder. -->
+<!-- Specialist agent, e.g. implementer. -->
 
 ---
 <!-- Repeat the Requirement and Story blocks per item. -->

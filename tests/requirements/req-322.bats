@@ -3,38 +3,38 @@
 # @verifies REQ-322
 # REQ-322 — "Work-item hierarchy depth matches plan scope"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: docs/phase6-pending-agents/refinement.md, docs/work-item-schema.md
+# Under test: home/skills/refine/SKILL.md, docs/work-item-schema.md
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-REFINEMENT="${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
+REFINEMENT="${REPO_ROOT}/home/skills/refine/SKILL.md"
 SCHEMA="${REPO_ROOT}/docs/work-item-schema.md"
 
-@test "REQ-322: refinement.md documents the right-sizing/altitude rule" {
+@test "REQ-322: /refine skill documents the right-sizing/altitude rule" {
   content=$(cat "$REFINEMENT")
   grep -qE "(Altitude|right-sizing)" <<<"$content"
   grep -qE "minimum hierarchy" <<<"$content"
 }
 
-@test "REQ-322: refinement.md documents small plan creates Story-only (no Epic/Feature)" {
+@test "REQ-322: /refine skill documents small plan creates Story-only (no Epic/Feature)" {
   content=$(cat "$REFINEMENT")
   grep -qE "(Small plan|one independent unit)" <<<"$content"
   grep -qE "(single Story|Story linked directly)" <<<"$content"
   grep -qE "(no Epic|no Feature)" <<<"$content"
 }
 
-@test "REQ-322: refinement.md documents Feature created when >=2 related Stories" {
+@test "REQ-322: /refine skill documents Feature created when >=2 related Stories" {
   content=$(cat "$REFINEMENT")
   grep -qE "(Related or dependent Stories|≥2 Stories)" <<<"$content"
   grep -qE "Feature" <<<"$content"
 }
 
-@test "REQ-322: refinement.md documents Epic created when >=2 related Features" {
+@test "REQ-322: /refine skill documents Epic created when >=2 related Features" {
   content=$(cat "$REFINEMENT")
   grep -qE "(Related Features|≥2 Features)" <<<"$content"
   grep -qE "Epic" <<<"$content"
 }
 
-@test "REQ-322: refinement.md documents no-empty-containers rule" {
+@test "REQ-322: /refine skill documents no-empty-containers rule" {
   content=$(cat "$REFINEMENT")
   grep -qE "Never.*create" <<<"$content"
   grep -qE "(single child|exactly one child)" <<<"$content"

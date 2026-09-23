@@ -79,6 +79,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 
 - `drain`
 - `new-wi`
+- `refine`
 <!-- components:end -->
 
 ## Setup (new machine)
