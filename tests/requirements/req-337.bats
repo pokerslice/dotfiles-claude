@@ -3,11 +3,15 @@
 # @verifies REQ-337
 # REQ-337 — "Concurrent runners claim work atomically without races"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: home/agents/orchestration/orchestrator.md, scripts/boards/port.sh,
+# Under test: home/skills/drain/references/board-ops.md, scripts/boards/port.sh,
 #             scripts/boards/azuredevops.sh
+#
+# NOTE: the orchestrator agent was retired (AB#502 Phase 5). The claim / stale-
+# reclamation behavior it documented now lives in the /drain skill's board-ops
+# reference; these assertions were repointed there.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+BOARD_OPS="${REPO_ROOT}/home/skills/drain/references/board-ops.md"
 
 setup() {
   # Unset ambient credentials to ensure hermetic testing
@@ -32,28 +36,28 @@ setup() {
 # Story 344: Atomic claim protocol documentation
 # -----------------------------------------------------------------------------
 
-@test "REQ-337: orchestrator.md documents claim-before-work via port claim_item" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents claim-before-work via port claim_item" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "claim_item.*story-id|claim it atomically" <<<"$content"
 }
 
-@test "REQ-337: orchestrator.md documents skip-on-already-claimed behavior" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents skip-on-already-claimed behavior" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "already-claimed.*skip|Exit 1.*already-claimed" <<<"$content"
 }
 
-@test "REQ-337: orchestrator.md documents atomic claim protocol section" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents atomic claim protocol section" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "Atomic claim protocol|REQ-337" <<<"$content"
 }
 
-@test "REQ-337: orchestrator.md documents runner-id convention" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents runner-id convention" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "runner-id|Runner-id convention" <<<"$content"
 }
 
-@test "REQ-337: orchestrator.md documents claim exit codes (0=claimed, 1=already-claimed)" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents claim exit codes (0=claimed, 1=already-claimed)" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "Exit 0.*claimed|Exit 1.*already-claimed" <<<"$content"
 }
 
@@ -87,18 +91,18 @@ setup() {
   grep -qE "DRY-RUN.*30.*ago|DRY-RUN.*30m" <<<"$output"
 }
 
-@test "REQ-337: orchestrator.md documents stale-claim reclamation" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents stale-claim reclamation" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "Stale-claim detection|reclamation" <<<"$content"
 }
 
-@test "REQ-337: orchestrator.md documents reclamation threshold (default 60 minutes)" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents reclamation threshold (STALE_CLAIM_THRESHOLD)" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "60 minutes|STALE_CLAIM_THRESHOLD" <<<"$content"
 }
 
-@test "REQ-337: orchestrator.md documents reclamation via update_item --state New" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-337: board-ops.md documents reclamation via update_item --state New" {
+  content=$(cat "$BOARD_OPS")
   grep -qE "update_item.*--state New|return.*ready pool" <<<"$content"
 }
 

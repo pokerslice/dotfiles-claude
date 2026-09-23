@@ -1,7 +1,8 @@
 # Board operations — modes, identities, claims, write-back
 
 Everything the drain does to the **work-item source**. All of it goes through
-the board port (`$BOARD`); the drain never calls a board CLI or MCP tool
+the board port (`$BOARD` = `~/.claude/boards/port.sh`, installed from
+`scripts/boards/port.sh`); the drain never calls a board CLI or MCP tool
 directly. Port results: **0** success, **1** skip/already-claimed, anything else
 STOP (see SKILL.md § Ports).
 
@@ -77,6 +78,23 @@ bash "$BOARD" claim_item "$id" "$OPERATOR_ID"   # owner = identity
 # attribution for the runner is recorded separately in the item's history
 ```
 
+## Atomic claim protocol (REQ-337)
+
+Concurrent runners must claim work atomically, without races. `claim_item`
+performs a **compare-and-set** on the item's state — exactly one runner
+transitions it `New` → the in-progress state. A runner must **claim it atomically**
+(via `claim_item` on the story-id) before touching the item:
+
+- **Exit 0 = claimed** — this runner won the compare-and-set and now owns the
+  item; proceed.
+- **Exit 1 = already-claimed** — another runner won, so **skip** this item and
+  move to the next ready one.
+
+Exit 0 alone is not proof the claim landed (DRY-RUN below); confirm it
+(§ Confirming a claim) before writing the marker. The runner's identity for the
+claim marker and history attribution is the `RUNNER_ID` resolved by
+`scripts/boards/resolve-runner-id.sh` (§ Identities).
+
 ## Live-board check
 
 The AzDO and GitHub adapters both degrade to **DRY-RUN** when credentials are
@@ -120,7 +138,45 @@ becomes arguments to `update_item`:
 ```
 Apply the same filter to `query_stale_claims` output.
 
-## Reclamation
+Selection queries the board for ready items carrying the **configured component**
+— the `AZDO_COMPONENT` value taken from the project's `board.env`, never a
+hardcoded component name. Items that do not carry the configured component are
+skipped (`query_ready` exit 3). The **ready state** (`states.storyReady` from
+profile, default: `New`) and the **in-progress state** (`states.storyInProgress`
+from profile, default: `InDevelopment`) are read **from the process profile**, not
+hard-coded, so a board that renames its states still drains correctly.
+
+### Prioritize
+
+The drain selects the **highest-priority ready Story across all plans**, not the
+first one returned and not per-plan. The board is a **unified backlog**: a drain
+selects from the full set of ready (`New` + `agent-ready`) Stories with `Approved`
+linked Requirements, regardless of which plan or refinement session authored them.
+
+- Order by `Microsoft.VSTS.Common.Priority` (present on all WITs in the Agile
+  process; **lower number = higher priority**, so `1` is highest), then by id or
+  age when priorities match.
+- Secondary order within the same priority: Bugs > Features > Chores > Docs.
+- Skip items tagged `blocked`, and respect **Dependencies**: skip a Story whose
+  dependency Stories are not yet `Deployed`/`Released`, unless it is gated behind
+  its own **Feature toggle** (then it is independently shippable and may proceed).
+
+### Assignment-aware selection (REQ-338 — assignment across people)
+
+When picking the next ready Story, the drain **honors ownership** via
+`System.AssignedTo`:
+
+- **Unassigned Stories** (`System.AssignedTo` empty or null) may be picked up by any runner.
+- **Stories assigned to the current runner** (or its queue) are **eligible**.
+- **Stories assigned to a different owner** are **skipped** — they belong to
+  another runner or a human.
+
+`claim_item` sets `System.AssignedTo` on success, so after claiming a Story is
+effectively owned. A runner that sees a Story already assigned to someone else
+(state still `New` but `AssignedTo` set) skips it even though it is technically
+claimable — respecting explicit human or queue assignment.
+
+## Stale-claim detection and reclamation
 
 A claim goes stale when its runner dies mid-item. Reclaiming means returning the
 item to the ready pool — which, done wrongly, **steals an item from a drain that
@@ -130,9 +186,9 @@ is still working it**.
 Rationale, because the number is a safety property and not a preference: the
 drain only touches the board at claim, dispatch, and PR. Between them sit
 implementation, a full suite run, and two review passes — a routine quiet phase
-of one to two hours on a non-trivial item. The orchestrator's old 60-minute
-default is *shorter than a normal quiet phase*, so it reclaims live work rather
-than dead work. 240 sits clear of the longest plausible quiet phase. Lower it
+of one to two hours on a non-trivial item. The pre-drain 60-minute default was
+*shorter than a normal quiet phase*, so it reclaimed live work rather than dead
+work. 240 sits clear of the longest plausible quiet phase. Lower it
 only if the drain heartbeats (below).
 
 **Heartbeat.** Add a comment at each transition
@@ -199,3 +255,12 @@ bash "$BOARD" add_comment  "$id" "<PR URL>"
 ```
 Then confirm the same way as the claim (re-read; reject DRY-RUN). `Deployed` is
 `states.storyDeployed`. Never set `Released` — that is the release process's.
+
+### Parent state roll-up
+
+When the last child of a parent reaches its done state, roll the parent forward
+(the end-of-drain roll-up; see `docs/usage/parallel-single.md`). The mapping uses
+the **default profile's state names** — a parent moves to `InDevelopment` when its
+first child starts and to `Deployed` when every child is `Deployed`. These are
+**default profile state names**, read from the active process profile via the
+`states.*` keys, never hard-coded, so a renamed board substitutes its own.

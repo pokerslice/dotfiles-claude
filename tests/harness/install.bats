@@ -124,7 +124,16 @@ teardown_file() {
   [ -L "$FAKE_HOME/.claude/agents" ]
   [ -L "$FAKE_HOME/.claude/CLAUDE.md" ]
   [ -L "$FAKE_HOME/.claude/boards" ]
-  [ -f "$FAKE_HOME/.claude/agents/orchestration/orchestrator.md" ]
+  # AB#502: the orchestrator agent retired (the /drain skill owns the drain loop)
+  # and the roster flattened — no orchestration/ or quality/ subdirs, the four
+  # builders merged into implementer, pr-reviewer renamed to reviewer. Assert the
+  # new flat roster resolves through the symlink and the retired subdir is gone.
+  [ -f "$FAKE_HOME/.claude/agents/implementer.md" ]
+  [ -f "$FAKE_HOME/.claude/agents/reviewer.md" ]
+  [ -f "$FAKE_HOME/.claude/agents/debugger.md" ]
+  [ -f "$FAKE_HOME/.claude/agents/test-writer.md" ]
+  [ -f "$FAKE_HOME/.claude/agents/security-reviewer.md" ]
+  [ ! -e "$FAKE_HOME/.claude/agents/orchestration/orchestrator.md" ]
 }
 
 @test "install.sh generates settings.json from base plus machine overlay" {

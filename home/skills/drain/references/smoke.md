@@ -87,6 +87,11 @@ outright. `query_ready` also requires the readiness marker: it filters on
 (`agent-ready`) — `--field State=New` alone leaves an item that is New but not
 ready, and `query_ready` reports it as not-ready rather than a failure.
 
+The active process profile defaults to `scripts/boards/default-process.json`; a
+project overrides it with a `board-process.json` at the repo root, or by pointing
+`$BOARD_PROFILE` at an alternate profile file. The smoke provisioner reads
+whichever the resolution order selects.
+
 Give each item a `Verify` command that actually runs in the scratch repo and
 matches the allowlist prefix above — `grep -q hello src/core/seed.txt`. A smoke run
 whose verify step is unrunnable proves nothing about the verify step, and one

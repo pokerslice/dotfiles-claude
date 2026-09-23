@@ -8,13 +8,22 @@
 #             settings.example.json ask-list, plus the land_proposal entries),
 #             managed-settings.example.json (approval gates; separate,
 #             still-directly-deployed governance artifact, unaffected by the
-#             source/runtime split), orchestrator.md, agent-conventions.md
-#             (approval documentation)
+#             source/runtime split), the /drain change-flow reference
+#             (home/skills/drain/references/change-flow.md — the detailed
+#             approval-gate home after AB#502 retired orchestrator.md; see
+#             agent-conventions.md § "Enforced approval for high-risk actions"
+#             which points here), agent-conventions.md (approval documentation)
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 SETTINGS="${REPO_ROOT}/home/settings.base.json"
 MANAGED_SETTINGS="${REPO_ROOT}/managed-settings.example.json"
-ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+# AB#502: orchestrator.md was retired. Its detailed approval-gate documentation
+# (the gate list with literal command patterns, escalation sequence, preserved
+# autonomy) now lives in the shared contract docs/agent-conventions.md §
+# "Enforced approval for high-risk actions"; change-flow.md § Publishing points
+# there. The literals live in docs/ deliberately — the forge code-host scan
+# covers scripts/home/.github only, so the permission-pattern citations do not
+# read as direct code-host access.
 CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
 
 @test "REQ-382: home/settings.base.json is valid JSON" {
@@ -73,22 +82,22 @@ CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
   grep -qE 'git push --force-with-lease' <<<"$ask_list"
 }
 
-@test "REQ-382: orchestrator.md documents approval gates" {
-  grep -qE 'Enforced Approval for High-Risk' "$ORCHESTRATOR"
+@test "REQ-382: approval-gate documentation names the enforced-approval section" {
+  grep -qE 'Enforced Approval for High-Risk' "$CONVENTIONS"
 }
 
-@test "REQ-382: orchestrator.md documents escalation triggers" {
-  grep -qE 'Escalation triggers' "$ORCHESTRATOR"
+@test "REQ-382: approval-gate documentation documents escalation triggers" {
+  grep -qE 'Escalation triggers' "$CONVENTIONS"
 }
 
-@test "REQ-382: orchestrator.md documents approval-gated actions" {
-  grep -qE 'gh pr merge' "$ORCHESTRATOR"
-  grep -qE 'az boards work-item delete' "$ORCHESTRATOR"
-  grep -qE 'git push --force' "$ORCHESTRATOR"
+@test "REQ-382: approval-gate documentation names the approval-gated actions" {
+  grep -qE 'gh pr merge' "$CONVENTIONS"
+  grep -qE 'az boards work-item delete' "$CONVENTIONS"
+  grep -qE 'git push --force' "$CONVENTIONS"
 }
 
-@test "REQ-382: orchestrator.md documents preserved autonomy" {
-  grep -qE 'Routine autonomy preserved' "$ORCHESTRATOR"
+@test "REQ-382: approval-gate documentation documents preserved autonomy" {
+  grep -qE 'Routine autonomy preserved' "$CONVENTIONS"
 }
 
 @test "REQ-382: agent-conventions.md documents enforced approval standard" {

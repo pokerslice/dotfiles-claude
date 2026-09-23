@@ -1,6 +1,6 @@
 # dotfiles-claude
 
-Personal Claude Code configuration — agents, orchestration, and global standards.
+Personal Claude Code configuration — agents, the `/drain` loop, and global standards.
 
 This repo is the **source** tree; `~/.claude` is the **runtime** tree. `scripts/install.sh`
 projects the authored config under `home/` into a real `~/.claude` directory via symlinks.
@@ -17,8 +17,7 @@ dotfiles-claude/
 │   ├── CLAUDE.md                    # Global instructions for every project
 │   ├── settings.base.json           # Shared settings (no machine-local keys)
 │   ├── settings.machine.example.json # Seed for the untracked ~/.claude/settings.machine.json
-│   ├── agents/                      # orchestration/ development/ quality/
-│   │                                #   documentation/ devops/ — see the
+│   ├── agents/                      # flat set of specialist agents — see the
 │   │                                #   generated inventory below
 │   ├── hooks/                       # PreToolUse/SessionStart governance hooks
 │   └── skills/                      # One directory per skill, linked individually
@@ -41,7 +40,7 @@ dotfiles-claude/
 │
 └── templates/
     ├── project-claude.md            # Starter .claude/CLAUDE.md for new repos
-    └── projects-index.md            # Cross-repo priority index for orchestrator
+    └── projects-index.md            # Cross-repo priority index for the /drain loop
 ```
 
 The transitional root `agents`, `hooks`, `skills` and `CLAUDE.md` symlinks are gone as of
@@ -63,25 +62,14 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 
 **Agents** (`home/agents/`) — dispatched by classification
 
-- `development/debugger.md`
-- `development/feature-builder.md`
-- `development/refactor-advisor.md`
-- `devops/devops-engineer.md`
-- `documentation/docs-writer.md`
-- `orchestration/learnings-capture.md`
-- `orchestration/orchestrator.md`
-- `orchestration/refinement.md`
-- `orchestration/requirements.md`
-- `orchestration/retrospective.md`
-- `quality/board-auditor.md`
-- `quality/pr-reviewer.md`
-- `quality/qa-critique.md`
-- `quality/security-reviewer.md`
-- `quality/test-writer.md`
+- `debugger.md`
+- `implementer.md`
+- `reviewer.md`
+- `security-reviewer.md`
+- `test-writer.md`
 
 **Hooks** (`home/hooks/`) — governance mechanisms, wired in `settings.base.json`
 
-- `block-orchestrator-subagent.sh`
 - `gate-tracked-edit.sh`
 - `guard-default-branch.sh`
 - `lib.sh`
@@ -245,7 +233,7 @@ as a known, deliberate limit rather than a bug to report:
 
 ## Work item sources
 
-The orchestrator reads in this order:
+The `/drain` loop reads work-item sources in this order:
 1. **Azure DevOps** via MCP (`@tiberriver256/mcp-server-azure-devops`)
 2. **`docs/exec-plan.md`** in the current repo
 3. **`~/projects/index.md`** for cross-repo priority

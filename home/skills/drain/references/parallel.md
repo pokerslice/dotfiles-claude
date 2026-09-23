@@ -105,7 +105,7 @@ shared file, which is the thing the map was computed to prevent.
 Concurrency changes when items are worked, never what each item is owed. Every
 item in flight — parallel or not — has **its own** worktree, **its own**
 `.claude/wi-context.json`, and **its own** review battery (SKILL.md § 2e:
-`/code-review`, `pr-reviewer`, and `security-reviewer` when the diff touches a
+`/code-review`, `reviewer`, and `security-reviewer` when the diff touches a
 protected path).
 
 **No review verdict is ever reused across items.** Two items in separate tracks
@@ -268,7 +268,7 @@ spends the others discovering it again.
 The parallelism actually in effect is observable, not inferred:
 
 - announce each track's dispatch and completion, e.g.
-  `[drain] track-2 ← AB#530 → feature-builder`;
+  `[drain] track-2 ← AB#530 → implementer`;
 - the planned parallelism is `.parallelism` in the map; the parallelism in
   effect is how many tracks are dispatched and not yet finished — report both
   when they differ;

@@ -245,6 +245,11 @@ If any of this cannot run — the port is missing, exits 2 (unsupported), 64/65
 operator.** Do not substitute the code host's own CLI: sanitization and the
 capability check live in the port, and a raw call ships an unsanitized title.
 
+High-risk landing actions (merging to main, permanent deletes, force-push) are
+gated behind explicit human approval via `permissions.ask` — see
+`docs/agent-conventions.md` § "Enforced approval for high-risk actions" for the
+gate list, escalation sequence, and the routine actions that stay autonomous.
+
 ## The integration queue (AB#516 / REQ-512)
 
 `scripts/forge/queue.sh`, in the repository being changed. It is not an adapter
@@ -299,7 +304,7 @@ everything while enforcing a review nobody configured. The mandatory review in
 this process is the **local 2e battery** that runs before the change is
 proposed at all.
 
-**Overriding a review on evidence is recorded, never silent.** A `pr-reviewer`
+**Overriding a review on evidence is recorded, never silent.** A `reviewer`
 REQUEST-CHANGES can rest on a factual error (observed: a claim that Stories never
 carry `Custom.targetComponentID`, disproven live — such Stories exist and were
 excluded). When the operator overrides such a finding, the override is

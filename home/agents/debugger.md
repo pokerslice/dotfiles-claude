@@ -3,7 +3,7 @@ name: debugger
 description: >
   Invoke when there is a bug, failing test, error message, or unexpected behavior.
   Trigger phrases: "fix", "broken", "failing", "error", "exception", "not working".
-  Also invoked automatically by orchestrator when tests fail after feature-builder runs.
+  Also dispatched by the /drain loop when a verify run fails after the implementer runs.
 model: sonnet
 effort: high
 tools:
@@ -54,7 +54,7 @@ Stop and report:
 Do not loop indefinitely.
 
 ## Before signaling done
-- **Review is a property of the change, not the path.** If your fix touches a trust boundary or ships to prod (data-access rules/policies, auth, payments, PII, CI/release, prod config), it is NOT done until an independent pr-reviewer/security-reviewer pass has run. Set `review_required: yes` in the handoff so the orchestrator dispatches it — never self-certify a risky fix as done.
+- **Review is a property of the change, not the path.** If your fix touches a trust boundary or ships to prod (data-access rules/policies, auth, payments, PII, CI/release, prod config), it is NOT done until an independent reviewer/security-reviewer pass has run. Report `status: needs-review` in the completion report so the /drain loop dispatches it — never self-certify a risky fix as done.
 - A bug that shipped because a test *couldn't* catch it (e.g. a fake/mock that doesn't enforce the real constraint) is only half-fixed: file a follow-up WI for the missing gate, don't just patch the instance.
 
 ## Conventions

@@ -405,27 +405,17 @@ EOF
 # validate-config.sh discovers every home/skills/*/references/dispatch.md by
 # find (not a hardcoded list) and checks that the leading
 # "| Classification | Agent(s) |" table routes only to agents that exist under
-# home/agents/. A second table with a different header — the drain skill's own
-# TODO-Phase-5 roster-merge mapping, which by definition names future agents
-# not yet on disk — sits below the first and must NOT be resolved.
+# home/agents/.
 # @falsifies section:Dispatch tables route only to agents that exist
 @test "REQ-481: validate-config.sh fails when a skill's dispatch table routes to an agent that does not exist" {
   setup_v2_fixture
   local dispatch_md="$V2_REPO/home/skills/drain/references/dispatch.md"
-  sed -i.bak 's/| feature | feature-builder, test-writer | Always.*/| feature | ghost-writer, test-writer | Always -- new behavior needs proving tests. |/' "$dispatch_md"
+  sed -i.bak 's/| feature | implementer, test-writer | Always.*/| feature | ghost-writer, test-writer | Always -- new behavior needs proving tests. |/' "$dispatch_md"
 
   run bash "$V2_REPO/scripts/validate-config.sh"
 
   [ "$status" -ne 0 ]
   grep -qF "dispatch tables route to 'ghost-writer', which has no file under home/agents/" <<<"$output"
-}
-
-@test "REQ-481: validate-config.sh does not resolve the drain skill's TODO-Phase-5 table naming future agents" {
-  cd "$REPO_ROOT" || exit 1
-  run bash scripts/validate-config.sh
-
-  [ "$status" -eq 0 ]
-  ! grep -qF "dispatch tables route to 'implementer'" <<<"$output"
 }
 
 # Emptiness has to be judged PER FILE. The union of every dispatch table is

@@ -19,54 +19,54 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
   grep -qE '^AZDO_COMPONENT=' "${REPO_ROOT}/board.env"
 }
 
-@test "REQ-365: home/agents/orchestration/refinement.md does not hardcode kjell0687" {
-  ! grep -qE 'kjell0687' "${REPO_ROOT}/home/agents/orchestration/refinement.md"
+@test "REQ-365: docs/phase6-pending-agents/refinement.md does not hardcode kjell0687" {
+  ! grep -qE 'kjell0687' "${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
 }
 
-@test "REQ-365: home/agents/orchestration/refinement.md does not hardcode KjellDev" {
-  ! grep -qE 'KjellDev' "${REPO_ROOT}/home/agents/orchestration/refinement.md"
+@test "REQ-365: docs/phase6-pending-agents/refinement.md does not hardcode KjellDev" {
+  ! grep -qE 'KjellDev' "${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
 }
 
-@test "REQ-365: home/agents/orchestration/refinement.md does not hardcode dotfiles-claude" {
-  ! grep -qE 'dotfiles-claude' "${REPO_ROOT}/home/agents/orchestration/refinement.md"
+@test "REQ-365: docs/phase6-pending-agents/refinement.md does not hardcode dotfiles-claude" {
+  ! grep -qE 'dotfiles-claude' "${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
 }
 
-@test "REQ-365: home/agents/orchestration/orchestrator.md does not hardcode kjell0687" {
-  ! grep -qE 'kjell0687' "${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+@test "REQ-365: drain board-ops reference does not hardcode kjell0687" {
+  ! grep -qE 'kjell0687' "${REPO_ROOT}/home/skills/drain/references/board-ops.md"
 }
 
-@test "REQ-365: home/agents/orchestration/orchestrator.md does not hardcode KjellDev" {
-  ! grep -qE 'KjellDev' "${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+@test "REQ-365: drain board-ops reference does not hardcode KjellDev" {
+  ! grep -qE 'KjellDev' "${REPO_ROOT}/home/skills/drain/references/board-ops.md"
 }
 
-@test "REQ-365: home/agents/orchestration/orchestrator.md does not hardcode dotfiles-claude" {
-  ! grep -qE 'dotfiles-claude' "${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+@test "REQ-365: drain board-ops reference does not hardcode dotfiles-claude" {
+  ! grep -qE 'dotfiles-claude' "${REPO_ROOT}/home/skills/drain/references/board-ops.md"
 }
 
-@test "REQ-365: home/agents/orchestration/retrospective.md does not hardcode kjell0687" {
-  ! grep -qE 'kjell0687' "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
+@test "REQ-365: docs/phase6-pending-agents/retrospective.md does not hardcode kjell0687" {
+  ! grep -qE 'kjell0687' "${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
 }
 
-@test "REQ-365: home/agents/orchestration/retrospective.md does not hardcode KjellDev" {
-  ! grep -qE 'KjellDev' "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
+@test "REQ-365: docs/phase6-pending-agents/retrospective.md does not hardcode KjellDev" {
+  ! grep -qE 'KjellDev' "${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
 }
 
-@test "REQ-365: home/agents/orchestration/retrospective.md does not hardcode dotfiles-claude" {
-  ! grep -qE 'dotfiles-claude' "${REPO_ROOT}/home/agents/orchestration/retrospective.md"
+@test "REQ-365: docs/phase6-pending-agents/retrospective.md does not hardcode dotfiles-claude" {
+  ! grep -qE 'dotfiles-claude' "${REPO_ROOT}/docs/phase6-pending-agents/retrospective.md"
 }
 
 @test "REQ-365: refinement.md references taking board target from configuration" {
-  grep -qE 'board\.env|load-config|configuration' "${REPO_ROOT}/home/agents/orchestration/refinement.md"
+  grep -qE 'board\.env|load-config|configuration' "${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
 }
 
 @test "REQ-365: refinement.md instructs using configured org/project/component" {
-  grep -qE 'configured.*(org|project|component)' "${REPO_ROOT}/home/agents/orchestration/refinement.md"
+  grep -qE 'configured.*(org|project|component)' "${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
 }
 
-@test "REQ-365: orchestrator.md references taking board target from configuration" {
-  grep -qE 'board\.env|load-config|configuration' "${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+@test "REQ-365: drain board-ops references taking board target from configuration" {
+  grep -qE 'board\.env|load-config|configuration' "${REPO_ROOT}/home/skills/drain/references/board-ops.md"
 }
 
-@test "REQ-365: orchestrator.md instructs using configured component" {
-  grep -qE 'configured component' "${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+@test "REQ-365: drain board-ops instructs using configured component" {
+  grep -qE 'configured component' "${REPO_ROOT}/home/skills/drain/references/board-ops.md"
 }

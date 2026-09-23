@@ -2,8 +2,8 @@
 name: security-reviewer
 description: >
   Invoke for any changes touching authentication, authorization, payments, PII,
-  API endpoints, or file uploads. Also invoked automatically by orchestrator
-  as a second pass on feature work. Trigger phrases: "security review",
+  API endpoints, or file uploads. Also dispatched by the /drain loop as a
+  second pass whenever the diff touches a gate.json protected path. Trigger phrases: "security review",
   "check for vulnerabilities", "is this safe".
 model: opus
 effort: xhigh

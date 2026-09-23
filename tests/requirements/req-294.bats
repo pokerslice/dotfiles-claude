@@ -3,42 +3,44 @@
 # @verifies REQ-294
 # REQ-294 — "Parent work items reflect their children's rolled-up state."
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: home/agents/orchestration/orchestrator.md
+# Under test: docs/usage/parallel-single.md
+#   (Parent state roll-up moved here from the retired orchestrator agent; the
+#    /drain skill now owns the drain loop — AB#502.)
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-ORCHESTRATOR="${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+ROLLUP_DOC="${REPO_ROOT}/docs/usage/parallel-single.md"
 
-@test "REQ-294: orchestrator.md documents parent state roll-up at end-of-drain" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-294: parallel-single.md documents parent state roll-up at end-of-drain" {
+  content=$(cat "$ROLLUP_DOC")
   grep -qiE "(end-of-drain|dispatch loop ends)" <<<"$content"
   grep -qE "Parent state roll-up" <<<"$content"
 }
 
-@test "REQ-294: orchestrator.md documents the Closed condition (all children Released/Closed)" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-294: parallel-single.md documents the Closed condition (all children Released/Closed)" {
+  content=$(cat "$ROLLUP_DOC")
   grep -qE "(All children Released|Released.*Closed)" <<<"$content"
   grep -qE "Closed" <<<"$content"
 }
 
-@test "REQ-294: orchestrator.md documents the Resolved condition (all Deployed+)" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-294: parallel-single.md documents the Resolved condition (all Deployed+)" {
+  content=$(cat "$ROLLUP_DOC")
   grep -qE "(Deployed\+|All children Deployed)" <<<"$content"
   grep -qE "Resolved" <<<"$content"
 }
 
-@test "REQ-294: orchestrator.md documents the Active condition (any past New)" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-294: parallel-single.md documents the Active condition (any past New)" {
+  content=$(cat "$ROLLUP_DOC")
   grep -qE "(at least one child past New|child past New)" <<<"$content"
   grep -qE "Active" <<<"$content"
 }
 
-@test "REQ-294: orchestrator.md documents bottom-up roll-up (Story→Feature→Epic)" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-294: parallel-single.md documents bottom-up roll-up (Story→Feature→Epic)" {
+  content=$(cat "$ROLLUP_DOC")
   grep -qE "(Story.*Feature.*Epic|Feature.*Epic|bottom-up)" <<<"$content"
 }
 
-@test "REQ-294: orchestrator.md contains the parent state mapping table" {
-  content=$(cat "$ORCHESTRATOR")
+@test "REQ-294: parallel-single.md contains the parent state mapping table" {
+  content=$(cat "$ROLLUP_DOC")
   # Table must contain mapping from conditions to parent states
   grep -qE "Parent state" <<<"$content"
   grep -qE "Released.*(Story|Feature)" <<<"$content"

@@ -156,34 +156,36 @@ EOF
   rm -f "${REPO_ROOT}/scripts/boards/incompleteplatform.sh"
 }
 
-@test "REQ-323: home/agents/orchestration/refinement.md references scripts/boards/port.sh" {
-  grep -qE 'scripts/boards/port\.sh' "${REPO_ROOT}/home/agents/orchestration/refinement.md"
+@test "REQ-323: docs/phase6-pending-agents/refinement.md references scripts/boards/port.sh" {
+  grep -qE 'scripts/boards/port\.sh' "${REPO_ROOT}/docs/phase6-pending-agents/refinement.md"
 }
 
-@test "REQ-323: home/agents/orchestration/refinement.md instructs using port for board operations" {
+@test "REQ-323: docs/phase6-pending-agents/refinement.md instructs using port for board operations" {
   # Check for port usage guidance — create_item / update_item / link_items / query_ready
-  content=$(cat "${REPO_ROOT}/home/agents/orchestration/refinement.md")
+  content=$(cat "${REPO_ROOT}/docs/phase6-pending-agents/refinement.md")
   grep -qE 'create_item' <<<"$content"
   grep -qE 'update_item' <<<"$content"
   grep -qE 'link_items' <<<"$content"
   grep -qE 'query_ready' <<<"$content"
 }
 
-@test "REQ-323: home/agents/orchestration/orchestrator.md references scripts/boards/port.sh" {
-  grep -qE 'scripts/boards/port\.sh' "${REPO_ROOT}/home/agents/orchestration/orchestrator.md"
+@test "REQ-323: drain board-ops reference names scripts/boards/port.sh" {
+  # Orchestrator retired (AB#502); the drain loop's board operations now live in
+  # home/skills/drain/references/board-ops.md.
+  grep -qE 'scripts/boards/port\.sh' "${REPO_ROOT}/home/skills/drain/references/board-ops.md"
 }
 
-@test "REQ-323: home/agents/orchestration/orchestrator.md instructs using port for state updates" {
-  content=$(cat "${REPO_ROOT}/home/agents/orchestration/orchestrator.md")
+@test "REQ-323: drain board-ops reference instructs using port for state updates" {
+  content=$(cat "${REPO_ROOT}/home/skills/drain/references/board-ops.md")
   grep -qE 'update_item' <<<"$content"
 }
 
-@test "REQ-323: home/agents/orchestration/orchestrator.md instructs using port for query_ready" {
-  content=$(cat "${REPO_ROOT}/home/agents/orchestration/orchestrator.md")
+@test "REQ-323: drain board-ops reference instructs using port for query_ready" {
+  content=$(cat "${REPO_ROOT}/home/skills/drain/references/board-ops.md")
   grep -qE 'query_ready' <<<"$content"
 }
 
-@test "REQ-323: home/agents/orchestration/orchestrator.md instructs using port for claim_item" {
-  content=$(cat "${REPO_ROOT}/home/agents/orchestration/orchestrator.md")
+@test "REQ-323: drain board-ops reference instructs using port for claim_item" {
+  content=$(cat "${REPO_ROOT}/home/skills/drain/references/board-ops.md")
   grep -qE 'claim_item' <<<"$content"
 }

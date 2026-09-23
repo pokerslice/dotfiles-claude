@@ -1,7 +1,7 @@
 ---
 name: test-writer
 description: >
-  Invoke after feature-builder completes, or when asked to add tests, improve
+  Invoke after the implementer completes, or when asked to add tests, improve
   coverage, or write acceptance/integration tests. Trigger phrases: "write tests",
   "add coverage", "test this". Writes behaviour/acceptance tests in the Screenplay
   pattern — actors, abilities, tasks, questions — sharing the actor+task vocabulary

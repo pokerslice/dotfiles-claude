@@ -514,15 +514,10 @@ _record_dispatch() {
   printf '%s\n' "$names" >>"$dispatch_tmp"
 }
 
-for df in home/agents/orchestration/orchestrator.md docs/agent-conventions.md; do
-  if [ ! -f "$df" ]; then
-    echo "FAIL: dispatch source $df not found"
-    dispatch_drift=1
-  fi
-done
-[ -f home/agents/orchestration/orchestrator.md ] && _record_dispatch \
-  home/agents/orchestration/orchestrator.md \
-  "$(_extract_classification_table home/agents/orchestration/orchestrator.md)"
+if [ ! -f docs/agent-conventions.md ]; then
+  echo "FAIL: dispatch source docs/agent-conventions.md not found"
+  dispatch_drift=1
+fi
 [ -f docs/agent-conventions.md ] && _record_dispatch \
   docs/agent-conventions.md \
   "$(_extract_consumes_table docs/agent-conventions.md)"
@@ -1542,12 +1537,13 @@ forge_access_re="${forge_access_re}"'|\baz[[:space:]]+devops[[:space:]]+invoke[^
 
 # TRANSITIONAL: file → the story that removes this call site. This list can only
 # shrink; an entry whose file no longer matches is a failure below.
-forge_access_allow=(
-  "home/agents/orchestration/orchestrator.md"   # Story 502 (Phase 5) retires the orchestrator agent
-  "home/agents/orchestration/retrospective.md"  # Story 504 (Phase 6b) replaces it with the /retro skill
-  "home/agents/quality/pr-reviewer.md"          # Story 502 (Phase 5) consolidates the specialist agents
-  "home/agents/devops/devops-engineer.md"       # Story 502 (Phase 5) consolidates the specialist agents
-)
+# Story 502 (Phase 5) emptied it: the orchestrator and devops-engineer agents are
+# retired, pr-reviewer is renamed to reviewer and now reads PR metadata through
+# scripts/forge/port.sh (no direct code-host call), and retrospective moved to
+# docs/phase6-pending-agents/ (outside the scanned tree). No agent reaches a code
+# host directly anymore, so the allowlist is empty. Keep it that way: a new entry
+# means a new direct-access call site that should route through the forge port.
+forge_access_allow=()
 # STRUCTURAL: operations the forge contract does not cover, so there is nothing
 # to route them through. These do NOT shrink — they change only if the contract
 # grows an operation for them.
@@ -1568,9 +1564,11 @@ while IFS= read -r -d '' f; do
   n="$(grep -cE "$forge_access_re" "$f" 2>/dev/null || true)"
   [ "${n:-0}" -eq 0 ] && continue
   allowed=0
-  for a in "${forge_access_allow[@]}"; do
-    [ "$f" = "$a" ] && { allowed=1; forge_allow_hit+=("$a"); break; }
-  done
+  if [ "${#forge_access_allow[@]}" -gt 0 ]; then
+    for a in "${forge_access_allow[@]}"; do
+      [ "$f" = "$a" ] && { allowed=1; forge_allow_hit+=("$a"); break; }
+    done
+  fi
   if [ "$allowed" -eq 1 ]; then
     echo "ok:   $f — $n allowlisted call site(s) awaiting the story that deletes the file"
   else
@@ -1580,16 +1578,18 @@ while IFS= read -r -d '' f; do
   fi
 done < <(find scripts home .github/workflows -type f \
            \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
-for a in "${forge_access_allow[@]}"; do
-  still=0
-  for h in "${forge_allow_hit[@]:-}"; do
-    [ "$h" = "$a" ] && still=1
+if [ "${#forge_access_allow[@]}" -gt 0 ]; then
+  for a in "${forge_access_allow[@]}"; do
+    still=0
+    for h in "${forge_allow_hit[@]:-}"; do
+      [ "$h" = "$a" ] && still=1
+    done
+    if [ "$still" -eq 0 ]; then
+      echo "FAIL: allowlist entry '$a' no longer reaches a code host (or no longer exists) — delete the entry"
+      forge_access=1
+    fi
   done
-  if [ "$still" -eq 0 ]; then
-    echo "FAIL: allowlist entry '$a' no longer reaches a code host (or no longer exists) — delete the entry"
-    forge_access=1
-  fi
-done
+fi
 if [ "$forge_access" -eq 0 ]; then
   echo "ok:   no unallowlisted code-host access outside scripts/forge/"
 else
