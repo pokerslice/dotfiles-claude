@@ -58,3 +58,17 @@ _isolated_bin() {
   [ "$status" -eq 64 ]
   [[ "$output" == *"usage:"* ]]
 }
+
+@test "AB#594: run-clean fails closed on a path that is not a git worktree (exit 65)" {
+  mkdir -p "$TMP/notrepo"
+  run bash "$BAR" run-clean "$TMP/notrepo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+}
+
+@test "AB#594: an unknown subcommand reports usage naming run-clean (exit 64)" {
+  run bash "$BAR" bogus-subcommand
+  echo "status=$status output=$output"
+  [ "$status" -eq 64 ]
+  [[ "$output" == *run-clean* ]]
+}

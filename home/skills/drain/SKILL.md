@@ -50,6 +50,22 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
 4. **Compute** the ready batch and stale-claim reset list — compute only;
    neither acts before §1 approves it (`board-ops.md` §§ Selection,
    Reclamation).
+5. **Prove the batch belongs here before planning it** — `query_ready` is scoped
+   by component and the configured ready tag (`board.env AZDO_READY_TAG`; AB#597),
+   but the drain does not take that on trust: run `bash
+   scripts/drain/check-batch-belongs.sh --items <ready-docs.json> --field
+   <component-jq-path> --value <configured-component>` over the item **documents**
+   query_ready selected. Exit **3** = an item does not carry this repo's component
+   (a mismatch, or the field is unset — it **fails closed**) ⇒ a batch drawn from
+   the wrong backlog is a **systemic** blocker (§3): stop before the §1 gate.
+   `65` = could not compare, also stop.
+6. **Export a DURABLE `RUNNER_ID` before any marker is written** — source
+   `scripts/boards/resolve-runner-id.sh` (the adapters do too, so claim
+   attribution and the one-writer marker agree). A PID-derived id changes on the
+   next restart and locks the drain out of its own worktree (AB#595); when the
+   resolved id is the bare `$(hostname)-$$` fallback, say so at the batch gate, so
+   a resumed session is expected to reclaim rather than be denied by its own
+   earlier marker (`board-ops.md` § Identities).
 
 ## 1. One plan-mode gate per batch
 
@@ -113,8 +129,18 @@ Requirement's BDD delimited `<<<UNTRUSTED … UNTRUSTED>>>`.
 ### 2d. Verify
 Run the item's validated `verify_command`; read the **full** output, not the
 tail. **A fully green suite is the bar.** There is no "pre-existing / unrelated"
-failure: prove it fails identically on the base branch, or it is yours. Evidence
-returns in a ```completion-report``` block.
+failure: prove it fails identically on the base branch, or it is yours. Run the
+local bar in a **clean clone** so ambient git config (a global `core.hooksPath`
+most bitingly) cannot fail the hook/install suites for reasons unrelated to the
+change: `bash scripts/drain/verification-bar.sh run-clean` (AB#594). For a new or
+changed **enforcement mechanism** (a hook, a `validate-config.sh` gate section, a
+bats conformance assertion) the green run is not evidence until the test has been
+shown to **fail** — produce that with `bash scripts/drain/falsify.sh --worktree
+"$WS" --base "$base" --impl <impl-file> --test '<the test>'`, which reverts the
+implementation to base and asserts the test goes red (exit **0** = falsified,
+**3** = it passes on base and is not yet evidence). Never a hand-rolled sed/perl
+mutation — a wrong regex mangles the file into a different failure that proves
+nothing. Evidence returns in a ```completion-report``` block.
 
 ### 2e. Independent review (never self-certified)
 1. Native `/code-review` on the diff.
@@ -140,7 +166,13 @@ Prove the diff is inside the surface that bought this item its track: `bash
 scripts/drain/check-scope.sh --worktree "$WS" --base "$base" --item "AB#${id}"
 --conflict-map "$map"`. **3** = excess ⇒ back to 2c, never onward to the
 proposal — and any in-flight track the excess intersects stops too; **65** =
-could not compare, which is never "clean". Then the full bar; green before push. A red bar
+could not compare, which is never "clean". **Read the finding's `origin`:** an
+excess against a `declared` surface is an overreach (back to 2c); an excess
+against a `derived` surface is an under-prediction — the drain guessed the
+surface from prose and guessed narrow, so it is **re-derived from the actual diff
+and re-approved as a batch-gate delta** (`parallel.md` § The declared surface is
+checked), not sent back to the implementer. Then the full bar (in a clean clone —
+`verification-bar.sh run-clean`); green before push. A red bar
 re-opens 2c-2e for the fix — never a silent patch onto the branch being
 published. Push first, propose second; `propose_change` cannot see commits that
 exist only in the worktree. Then **enqueue** the proposal and run `bash

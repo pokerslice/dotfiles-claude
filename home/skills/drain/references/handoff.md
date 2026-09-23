@@ -161,7 +161,11 @@ For a new or modified enforcement mechanism (a hook, a validate-config.sh
 gate section, or a bats conformance assertion), `verify_result: pass` on the
 green run alone is not sufficient evidence — `notes` must also point at the
 falsifying run (see `docs/agent-conventions.md` § Standards, "a test or gate
-is not evidence until it has been shown to fail"). This repo's
+is not evidence until it has been shown to fail"). The reliable way to produce
+that falsifying run is `scripts/drain/falsify.sh` — it reverts the implementation
+to its base content and asserts the test goes red — NOT an ad-hoc sed/perl
+mutation of the source, which mangles the file into a different failure that
+proves nothing about the test's dependence on the change. This repo's
 mechanically-checked scope for that rule today is `home/hooks/*.sh`,
 `scripts/git-hooks/pre-commit`, and named `== ... ==` sections in
 `scripts/validate-config.sh` — see `tests/gate-falsification.manifest`'s

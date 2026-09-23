@@ -299,6 +299,17 @@ everything while enforcing a review nobody configured. The mandatory review in
 this process is the **local 2e battery** that runs before the change is
 proposed at all.
 
+**Overriding a review on evidence is recorded, never silent.** A `pr-reviewer`
+REQUEST-CHANGES can rest on a factual error (observed: a claim that Stories never
+carry `Custom.targetComponentID`, disproven live — such Stories exist and were
+excluded). When the operator overrides such a finding, the override is
+**auditable**: the disproving evidence is written back as a review resolution on
+the proposal itself — the finding quoted, the evidence that falsifies it, the
+operator's decision — and only then is the review re-resolved so `enqueue` sees a
+verdict other than `changes_requested`. The veto is lifted by disproving it on
+the record, where the next reader can check the reasoning; never by a quiet
+re-enqueue and never by an environment flag.
+
 ### The proposal can change while it waits
 
 A queued proposal is re-read at landing time. If it was **retargeted** to a
