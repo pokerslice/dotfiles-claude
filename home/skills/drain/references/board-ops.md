@@ -54,10 +54,23 @@ Two identities, different jobs. Conflating them is an HTTP 400.
   writes it to the assignment field and validates it server-side. Read it from
   `board.env` (`OPERATOR_ID=…`), else the environment. **Missing ⇒ STOP**; do not
   fall back to the runner id.
-- **`RUNNER_ID`** — `${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}`. The
-  session's identity, used for the marker, telemetry, and history attribution
-  only. A value like `host-84485` is **not** a platform identity and is rejected
-  as a claim owner with HTTP 400. Subagents inherit it.
+- **`RUNNER_ID`** — resolved by `scripts/boards/resolve-runner-id.sh` (which the
+  adapters source, so the claim's attribution and the one-writer marker record
+  the same id): explicit `RUNNER_ID`, else `CLAUDE_SESSION_ID`, else an OPT-IN
+  durable id in `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/runner-id`, else
+  `$(hostname)-$$`. The session's identity, used for the marker, telemetry, and
+  history attribution only. A value like `host-84485` is **not** a platform
+  identity and is rejected as a claim owner with HTTP 400. Subagents inherit it.
+  **Prefer the durable `runner-id` file (or an explicit `RUNNER_ID`) for the
+  one-writer lock (AB#529):** the bare `$(hostname)-$$` fallback changes on every
+  restart, so a resumed session — same worktree, new PID — is denied by its own
+  earlier marker (AB#595). A durable id survives the restart and is admitted.
+  The trade-off, stated plainly: with a durable id, two sessions accidentally
+  opened in the **same** worktree now share a `RUNNER_ID`, so the second is
+  admitted rather than caught by the one-writer lock (the PID default would have
+  denied it). That is the same trade an explicit shared `RUNNER_ID` already
+  makes; keep parallel runners on **distinct** ids (per-worktree env, or leave
+  them on the PID default).
 
 ```sh
 bash "$BOARD" claim_item "$id" "$OPERATOR_ID"   # owner = identity

@@ -52,7 +52,8 @@ AZDO_API_VERSION="7.1"
 _AZDO_AUTH_HEADER=""
 
 # Runner identity (for attribution and claim ownership)
-RUNNER_ID="${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}"
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # durable RUNNER_ID (AB#595)
 
 # _resolve_auth — resolve authentication header (once per run)
 # Returns: sets _AZDO_AUTH_HEADER to either "Authorization: Bearer <token>", "PAT", or "DRY-RUN"

@@ -55,7 +55,8 @@ if ! source "${_SCRIPT_DIR}/load-process.sh"; then
 fi
 unset _SCRIPT_DIR
 
-RUNNER_ID="${RUNNER_ID:-${CLAUDE_SESSION_ID:-$(hostname)-$$}}"
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # durable RUNNER_ID (AB#595)
 
 # Resolved once per run: LIVE or DRY-RUN
 _GH_MODE=""
