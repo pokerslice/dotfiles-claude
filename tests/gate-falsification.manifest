@@ -36,8 +36,10 @@
 # file (that dodge — point evidence at this file, quote the gate's own
 # `== ... ==` header back as the anchor, go green with zero falsification —
 # was caught in review and is now a hard rejection). Specifically:
-#   - every gate id it discovers must appear here EXACTLY ONCE, as either
-#     `covered` or `allowlisted` — a gate with no line is a FAIL.
+#   - every gate id it discovers must appear here AT LEAST ONCE, as either
+#     `covered` or `allowlisted` — a gate with no line is a FAIL. A gate id MAY
+#     appear on several lines, one per distinct enforced behavior (AB#596); what
+#     is rejected is a duplicate `(gate id, anchor)` PAIR (a silent shadow).
 #   - `covered` lines: the anchor must NOT overlap the gate's own title text
 #     (self-header ban) and must be at least 20 characters (no generic
 #     one-word anchors); when evidence is scripts/validate-config.sh itself,

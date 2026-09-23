@@ -1750,7 +1750,9 @@ gate_title() {
 # function forecloses it here too.
 #
 # Prints ok:/FAIL: lines to stdout; returns 0 only if every discovered gate
-# has exactly one well-formed manifest entry, every 'covered' entry's anchor
+# has at least one well-formed manifest entry (a gate id may carry several, one
+# per distinct enforced behavior — AB#596 — but no duplicate (id, anchor) pair),
+# every 'covered' entry's anchor
 # is a real, specific, executed control assertion (not a header quote, not a
 # generic prefix), every 'allowlisted' entry is a reviewed baseline pair, and
 # the baseline carries no stale pairs. Returns 1 otherwise.
