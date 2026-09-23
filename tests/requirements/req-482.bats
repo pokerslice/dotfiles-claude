@@ -80,3 +80,20 @@ REFINE="${REPO_ROOT}/home/skills/refine/SKILL.md"
   [ -f "${REPO_ROOT}/home/skills/refine/references/requirement-authoring.md" ]
   grep -qiE 'Screenplay' "${REPO_ROOT}/home/skills/refine/references/requirement-authoring.md"
 }
+
+# AB#507: /onboard-project picks the tracking mode on the declared ladder at
+# onboarding, and forbids ephemeral for a gated repo (a protected-path marker needs
+# a durable work-item id) — REQ-482 x REQ-478.
+ONBOARD="${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
+
+@test "REQ-482: /onboard-project chooses the tracking mode explicitly (board/file/ephemeral)" {
+  content=$(cat "$ONBOARD" | tr '\n' ' ')
+  grep -qiE 'board\.env' <<<"$content"
+  grep -qiE 'exec-plan\.md' <<<"$content"
+  grep -qiE 'ephemeral' <<<"$content"
+}
+
+@test "REQ-482: /onboard-project forbids ephemeral mode for a gated repo" {
+  content=$(cat "$ONBOARD" | tr '\n' ' ')
+  grep -qiE 'ephemeral is (invalid|forbidden) for a gated|gated repo must onboard' <<<"$content"
+}

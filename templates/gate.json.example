@@ -1,0 +1,12 @@
+{
+  "protected": [
+    "src/**",
+    "lib/**",
+    ".github/**",
+    ".claude/gate.json"
+  ],
+  "verify_allowlist": [
+    "npm test",
+    "npm run lint"
+  ]
+}
