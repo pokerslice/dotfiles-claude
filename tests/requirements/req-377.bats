@@ -101,17 +101,26 @@ exit 1
 SH
   chmod +x "$stubdir/az"
 
-  # Stub curl to verify -u :PAT is used
+  # Stub curl to verify the PAT authenticates via -K - (config on stdin,
+  # AB#542) and never appears in argv.
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
-# Check if -u :dummy is present
-prev=""
+# The PAT must never appear in argv (AB#542) — it is world-readable via
+# /proc/<pid>/cmdline on Linux for the life of the process.
 for arg in "$@"; do
-  if [ "$prev" = "-u" ] && [[ "$arg" == ":dummy" ]]; then
-    echo "PAT_FOUND" >&2
+  if [[ "$arg" == *"dummy"* ]]; then
+    echo "PAT_LEAKED_IN_ARGV" >&2
   fi
+done
+has_k=false; prev=""
+for arg in "$@"; do
+  [ "$prev" = "-K" ] && [ "$arg" = "-" ] && has_k=true
   prev="$arg"
 done
+if [ "$has_k" = true ]; then
+  cfg="$(cat)"
+  [[ "$cfg" == *'user = ":dummy"'* ]] && echo "PAT_FOUND" >&2
+fi
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 [ -n "$out" ] && echo '{"id": 456}' > "$out"
@@ -124,8 +133,9 @@ SH
     run _adapter_get_item 456
 
   [ "$status" -eq 0 ]
-  # Verify PAT was used
+  # Verify PAT was used (via stdin config, not argv)
   grep -qE 'PAT_FOUND' <<<"$output"
+  ! grep -qE 'PAT_LEAKED_IN_ARGV' <<<"$output"
 
   # Cleanup
   rm -rf "$stubdir"
@@ -139,19 +149,24 @@ SH
 
   # No az stub (command not found)
 
-  # Stub curl to verify -u :PAT is used
+  # Stub curl to verify the PAT authenticates via -K - (config on stdin,
+  # AB#542) and never appears in argv.
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
-# Check for PAT auth
-has_pat=false
-prev=""
 for arg in "$@"; do
-  if [ "$prev" = "-u" ] && [[ "$arg" == ":test-pat" ]]; then
-    has_pat=true
-    echo "PAT_AUTH_USED" >&2
+  if [[ "$arg" == *"test-pat"* ]]; then
+    echo "PAT_LEAKED_IN_ARGV" >&2
   fi
+done
+has_k=false; prev=""
+for arg in "$@"; do
+  [ "$prev" = "-K" ] && [ "$arg" = "-" ] && has_k=true
   prev="$arg"
 done
+if [ "$has_k" = true ]; then
+  cfg="$(cat)"
+  [[ "$cfg" == *'user = ":test-pat"'* ]] && echo "PAT_AUTH_USED" >&2
+fi
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 [ -n "$out" ] && echo '{"id": 789}' > "$out"
@@ -165,6 +180,7 @@ SH
 
   [ "$status" -eq 0 ]
   grep -qE 'PAT_AUTH_USED' <<<"$output"
+  ! grep -qE 'PAT_LEAKED_IN_ARGV' <<<"$output"
 
   # Cleanup
   rm -rf "$stubdir"
@@ -187,16 +203,24 @@ exit 1
 SH
   chmod +x "$stubdir/az"
 
-  # Stub curl to verify PAT is used
+  # Stub curl to verify the PAT authenticates via -K - (config on stdin,
+  # AB#542) and never appears in argv.
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
-prev=""
 for arg in "$@"; do
-  if [ "$prev" = "-u" ] && [[ "$arg" == ":fallback-pat" ]]; then
-    echo "PAT_FALLBACK" >&2
+  if [[ "$arg" == *"fallback-pat"* ]]; then
+    echo "PAT_LEAKED_IN_ARGV" >&2
   fi
+done
+has_k=false; prev=""
+for arg in "$@"; do
+  [ "$prev" = "-K" ] && [ "$arg" = "-" ] && has_k=true
   prev="$arg"
 done
+if [ "$has_k" = true ]; then
+  cfg="$(cat)"
+  [[ "$cfg" == *'user = ":fallback-pat"'* ]] && echo "PAT_FALLBACK" >&2
+fi
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 [ -n "$out" ] && echo '{}' > "$out"
@@ -209,6 +233,7 @@ SH
 
   [ "$status" -eq 0 ]
   grep -qE 'PAT_FALLBACK' <<<"$output"
+  ! grep -qE 'PAT_LEAKED_IN_ARGV' <<<"$output"
 
   # Cleanup
   rm -rf "$stubdir"
@@ -608,20 +633,34 @@ SH
 
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
-# Verify -u :PAT is used, not Bearer
+# Verify PAT auth is used (via -K - stdin config, AB#542) not Bearer, and
+# that the PAT never appears in argv.
 for arg in "$@"; do
   if [[ "$arg" == "Authorization:"* ]]; then
     echo "BEARER_USED" >&2
     exit 1
   fi
 done
+# The PAT is "test" here, too short/common a substring to grep for safely
+# in argv (it would match unrelated things like "-K"'s tmp paths); instead
+# assert precisely that no `-u` option (the pre-AB#542 leak vector) is
+# present at all, since the fix removes `-u` from the PAT branch entirely.
 prev=""
 for arg in "$@"; do
-  if [ "$prev" = "-u" ] && [[ "$arg" == ":test" ]]; then
-    echo "PAT_VERIFIED" >&2
+  if [ "$prev" = "-u" ]; then
+    echo "PAT_LEAKED_IN_ARGV" >&2
   fi
   prev="$arg"
 done
+has_k=false; prev=""
+for arg in "$@"; do
+  [ "$prev" = "-K" ] && [ "$arg" = "-" ] && has_k=true
+  prev="$arg"
+done
+if [ "$has_k" = true ]; then
+  cfg="$(cat)"
+  [[ "$cfg" == *'user = ":test"'* ]] && echo "PAT_VERIFIED" >&2
+fi
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 [ -n "$out" ] && echo '{}' > "$out"
@@ -635,6 +674,7 @@ SH
   [ "$status" -eq 0 ]
   grep -qE 'PAT_VERIFIED' <<<"$output"
   ! grep -qE 'BEARER_USED' <<<"$output"
+  ! grep -qE 'PAT_LEAKED_IN_ARGV' <<<"$output"
 
   # Cleanup
   rm -rf "$stubdir"
