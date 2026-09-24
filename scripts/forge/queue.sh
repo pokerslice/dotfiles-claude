@@ -61,13 +61,32 @@
 #   WHAT THE SCRUB REMOVES: every exported variable that is not on the
 #   allowlist below — API tokens, SSH_AUTH_SOCK, and anything else the drain
 #   or the operator's shell happened to export.
-#   WHAT IT DOES NOT: the gate runs AS YOUR USER, with YOUR $HOME and a working
-#   PATH, in a throwaway clone. FILE-BACKED CREDENTIALS REMAIN REACHABLE —
-#   `gh` and `az` find their own config and keyring, ~/.ssh is readable,
-#   ~/.claude/secrets.env is readable — and `gh auth status` succeeds under the
-#   scrub. So does anything else your user can do.
+#   WHAT CONTAINMENT ADDS (AB#552 / F5): the gate is EXECUTED under a throwaway
+#   HOME (and the matching XDG/GNUPG vars), so file-backed credentials reached
+#   through $HOME — gh's config/keyring, ~/.azure, ~/.ssh, ~/.claude/secrets.env
+#   — are unreachable and `gh auth status` FAILS inside the gate. On macOS the
+#   gate additionally runs under sandbox-exec (Apple-deprecated but functional;
+#   throwaway-home is the floor, sandbox-exec the strengthened layer), which
+#   DENIES read/write to the operator's real credential stores by ABSOLUTE path —
+#   the primary creds AND the secondary file-backed stores (git credential.helper
+#   =store PATs, npm/docker/kube/pypi/terraform, netrc, the keychain DB file); see
+#   _queue_sandbox_profile. Where no mechanism is available (or
+#   FORGE_QUEUE_CONTAINMENT=none) the queue FAILS CLOSED to serialized — a gate
+#   then runs only its OWN change's code — and says so; it never silently runs a
+#   batch uncontained. See change-flow.md § The integration queue.
+#   WHAT IT STILL DOES NOT: containment bounds what the gate can READ; it is not
+#   a full jail. sandbox-exec uses `(allow default)`, so only the enumerated
+#   stores are denied — the rest of the filesystem, the network, the process
+#   table and securityd/keychain-over-mach are not. Under throwaway-home ALONE
+#   (no sandbox-exec, i.e. off macOS) only the $HOME-relative route is closed, and
+#   that bypass is TRIVIAL AND UNIVERSAL, not a corner case: a gate needs no
+#   hardcoded path — any passwd-DB home resolution (getpwuid/getent, ssh's own
+#   lookup, python expanduser) returns the real home generically, and an absolute
+#   read from there is not blocked. Off macOS, treat throwaway-home as "secrets
+#   are not hidden from a gate that wants them" and queue accordingly.
 #
-# It is a scrub, NOT a sandbox. Queue only changes you would be willing to run.
+# It is a scrub PLUS containment, still NOT a jail. Queue only changes you would
+# be willing to run.
 #
 # Third residual, static rather than runtime: validate-config.sh's anti-bypass
 # scan matches call-site SPELLINGS, so a landing constructed at runtime —
@@ -203,6 +222,8 @@ _QUEUE_STATE_VERSION=1
 # The resolved mandatory gate and how it was chosen — see § Gate resolution.
 _QUEUE_GATE_EFFECTIVE=""
 _QUEUE_GATE_SOURCE=""
+# The resolved gate-containment mechanism — see § Gate containment (AB#552).
+_QUEUE_CONTAINMENT=""
 
 # -----------------------------------------------------------------------------
 # Announcements
@@ -547,6 +568,22 @@ _queue_resolve_mode() {
     return 0
   fi
 
+  # CONTAINMENT gates BATCHING (AB#552 / F5). A batch runs every queued change's
+  # code in ONE gate execution; with no way to contain that, it is uncontained
+  # execution of code from changes the operator did not each vouch for. So when
+  # no containment mechanism is in effect the queue FAILS CLOSED to serialized —
+  # a gate then runs only its OWN change's code — rather than batching
+  # uncontained. Resolved on demand here for the status/mode probes that reach
+  # this without integrate's up-front _queue_resolve_gate; a bad declaration is a
+  # configuration error, never a silent uncontained run.
+  if [ -z "${_QUEUE_CONTAINMENT:-}" ]; then
+    _QUEUE_CONTAINMENT="$(_queue_containment_mechanism)" || return 65
+  fi
+  if [ "${_QUEUE_CONTAINMENT}" = "none" ]; then
+    echo "serialized|gate containment is NOT in effect (no mechanism on this host, or FORGE_QUEUE_CONTAINMENT=none); a batch would run every queued change's code with your real \$HOME reachable, so the queue runs serialized and each gate executes only its own change's code"
+    return 0
+  fi
+
   native="$(get_capability native_merge_queue)" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
   batched="$(get_capability batched_merging)" || rc=$?
@@ -773,6 +810,13 @@ _queue_resolve_gate() {
   _QUEUE_GATE_EFFECTIVE=""
   _QUEUE_GATE_SOURCE=""
 
+  # Gate containment is decided ALONGSIDE the gate — both once, before the lock,
+  # both announced (§ _queue_announce_gate). A malformed FORGE_QUEUE_CONTAINMENT
+  # fails the whole resolution closed (a configuration error), never runs the
+  # gate uncontained. Resolved before the branches below so it is set even when
+  # the gate itself comes from an override.
+  _QUEUE_CONTAINMENT="$(_queue_containment_mechanism)" || return 65
+
   if [ -n "${FORGE_QUEUE_GATE:-}" ]; then
     _QUEUE_GATE_EFFECTIVE="$FORGE_QUEUE_GATE"
     _QUEUE_GATE_SOURCE="override:env"
@@ -862,6 +906,14 @@ _queue_announce_gate() {
       _queue_announce "mandatory gate resolved from the tracked artifact ($(_queue_gate_artifact))" ;;
   esac
   _queue_announce "mandatory gate: ${_QUEUE_GATE_EFFECTIVE}"
+  case "${_QUEUE_CONTAINMENT}" in
+    sandbox-exec)
+      _queue_announce "gate containment: sandbox-exec + throwaway HOME — the gate runs under /usr/bin/sandbox-exec with HOME on a fresh empty dir; ~/.claude, ~/.azure, ~/.ssh and gh credentials are unreachable, and denied by absolute path too" ;;
+    throwaway-home)
+      _queue_announce "gate containment: throwaway HOME — the gate runs with HOME on a fresh empty dir; ~/.claude, ~/.azure, ~/.ssh and gh credentials are unreachable through \$HOME (a hardcoded absolute path is NOT blocked — see change-flow.md)" ;;
+    none)
+      _queue_announce "gate containment: NONE — the gate runs with your real \$HOME reachable; the queue has FAILED CLOSED to serialized so a gate runs only its own change's code" ;;
+  esac
   if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
     _queue_announce "the prospective merged result is built by an OVERRIDE, not the built-in git builder: ${FORGE_QUEUE_MERGE_BUILDER}"
   fi
@@ -880,9 +932,12 @@ _queue_announce_gate() {
 # environment — the forge credential the drain was run with, board tokens,
 # whatever the operator's shell exports — is simply absent.
 #
-# What it does NOT do is make the gate safe: it still runs as this user, with
-# this $HOME and a working PATH, so gh/az config and keyrings, ~/.ssh and
-# anything else file-backed remain reachable. See the residual at the top.
+# It does not, on its own, make the gate safe: the gate still runs as this user
+# with a working PATH. CONTAINMENT (§ Gate containment, applied at exec time in
+# _queue_gate_set) is what closes the file-backed-credential hole this scrub left
+# open — it OVERRIDES the HOME kept on the allowlist below with a throwaway one.
+# HOME stays on the allowlist so the gate always has *a* HOME; which HOME it is is
+# the containment layer's decision, not this one's.
 #
 # FORGE_QUEUE_GATE_ENV is the deliberate escape hatch, and it is a list of
 # NAMES: an operator whose gate needs a variable says which one, rather than
@@ -940,6 +995,172 @@ _queue_gate_env() {
     eval "_QUEUE_GATE_ENV+=(\"${n}=\${${n}}\")"
   done
   return 0
+}
+
+# -----------------------------------------------------------------------------
+# Gate containment (AB#552 / security F5)
+# -----------------------------------------------------------------------------
+# The scrub removes EXPORTED credentials; it does nothing about FILE-BACKED ones,
+# which the gate reaches through $HOME (gh's config/keyring, ~/.azure, ~/.ssh,
+# ~/.claude/secrets.env). In a batch the gate runs EVERY queued change's code, so
+# one change's gate could read another's — and the operator's — secrets. This is
+# the containment the exec in _queue_gate_set applies:
+#
+#   throwaway-home   HOME (and the XDG/GNUPG vars that follow it) point at a fresh
+#                    empty dir, so the credential dirs above and `gh auth status`
+#                    are unreachable THROUGH $HOME. Portable: needs only mktemp.
+#   sandbox-exec     macOS, ON TOP of throwaway-home: the gate runs under
+#                    /usr/bin/sandbox-exec with a profile that also DENIES
+#                    read/write to the operator's real credential directories by
+#                    ABSOLUTE path, closing the residual that a hardcoded
+#                    /Users/<you>/.ssh would otherwise leave open.
+#   none             no mechanism is available, or one was declined by
+#                    FORGE_QUEUE_CONTAINMENT=none. The queue FAILS CLOSED to
+#                    serialized (_queue_resolve_mode) so the gate runs only its
+#                    OWN change's code; it is never run BATCHED uncontained.
+#
+# FORGE_QUEUE_CONTAINMENT is the declaration/escape hatch, validated and treated
+# as a loud, recorded choice (announced in _queue_announce_gate). It can only
+# weaken TO a declared-and-warned floor (throwaway-home, or none -> serialized),
+# never silently disable containment.
+
+# _queue_containment_mechanism — the mechanism this run will use, on stdout.
+# Honours FORGE_QUEUE_CONTAINMENT (validated: an unknown value fails closed), else
+# auto-detects the strongest the host can actually deliver.
+_queue_containment_mechanism() {
+  if [ -n "${FORGE_QUEUE_CONTAINMENT:-}" ]; then
+    case "$FORGE_QUEUE_CONTAINMENT" in
+      sandbox-exec|throwaway-home|none)
+        printf '%s\n' "$FORGE_QUEUE_CONTAINMENT"; return 0 ;;
+      *)
+        echo "ERROR: FORGE_QUEUE_CONTAINMENT must be one of sandbox-exec, throwaway-home, none — got '${FORGE_QUEUE_CONTAINMENT}'" >&2
+        return 1 ;;
+    esac
+  fi
+  if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && command -v sandbox-exec >/dev/null 2>&1; then
+    printf '%s\n' "sandbox-exec"
+    return 0
+  fi
+  # throwaway-home needs only a writable temp dir, which every supported host has,
+  # so `none` is never AUTO-selected: it is only ever a declared FORGE_QUEUE_
+  # CONTAINMENT=none choice, which is why that path is a loud, recorded fallback
+  # rather than a silent degradation.
+  printf '%s\n' "throwaway-home"
+  return 0
+}
+
+# _queue_contain_home_seed <dir> — a throwaway HOME has no ~/.gitconfig, and git
+# in the bar (the clean clone, and any commit a gate makes) refuses to run with
+# no identity and can choke on a missing global config. Seed a BENIGN one — an
+# identity and safe defaults, never a credential — so containment removes secrets
+# without breaking the gate. Best-effort: the dir is a fresh mktemp, so writes
+# succeed, but a failure here must not abort the gate.
+_queue_contain_home_seed() {
+  local home="$1"
+  mkdir -p "$home/.config" "$home/.cache" "$home/.local/share" "$home/.local/state" 2>/dev/null || true
+  {
+    printf '[user]\n\tname = queue-gate\n\temail = queue-gate@localhost\n'
+    printf '[init]\n\tdefaultBranch = main\n'
+    printf '[safe]\n\tdirectory = *\n'
+    printf '[advice]\n\tdetachedHead = false\n'
+  } >"$home/.gitconfig" 2>/dev/null || true
+  return 0
+}
+
+# _queue_sbpl_quote <string> — emit an SBPL double-quoted string literal with the
+# backslash and double-quote escaped. A home path with a `"` in it would
+# otherwise malform the profile (sandbox-exec then fails to a parse error, which
+# is fail-to-error, not fail-open-to-under-scope — but escaping keeps it valid).
+_queue_sbpl_quote() {
+  local str="$1"
+  str="${str//\\/\\\\}"
+  str="${str//\"/\\\"}"
+  printf '"%s"' "$str"
+}
+
+# _queue_realpath <path> — best-effort PHYSICAL path of $1 on stdout, empty if it
+# does not exist. macOS resolves sandbox subpaths through symlinks, so a DENIED
+# store that is itself a symlink (e.g. ~/.ssh -> /Volumes/secure/ssh) is matched
+# by the symlink TARGET, not the link path (security review LOW C). Resolving
+# each denied store and denying its target too closes that.
+_queue_realpath() {
+  local p="$1" d b t
+  if [ -d "$p" ]; then
+    (cd "$p" 2>/dev/null && pwd -P) || true
+    return 0
+  fi
+  [ -e "$p" ] || [ -L "$p" ] || return 0
+  d="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 0
+  b="$(basename "$p")"
+  if [ -L "$d/$b" ]; then
+    t="$(readlink "$d/$b" 2>/dev/null || true)"
+    case "$t" in
+      /*) printf '%s\n' "$t" ;;
+      ?*) printf '%s\n' "$d/$t" ;;
+      *)  printf '%s\n' "$d/$b" ;;
+    esac
+  else
+    printf '%s\n' "$d/$b"
+  fi
+}
+
+# _queue_sandbox_profile — an SBPL profile (stdout): `(allow default)` then DENY
+# read/write to the operator's file-backed credential stores. `(allow default)`
+# is by design permissive — this is defence-in-depth over the throwaway HOME, not
+# a jail — so the deny list is the whole of the containment sandbox-exec adds, and
+# it has to be COMPLETE for the stores that (allow default) would otherwise leave
+# reachable. It covers the primary creds (ssh/gh/aws/azure/gnupg/gcloud/claude)
+# AND the secondary file-backed stores a gate could read without knowing any path
+# — git's credential.helper=store (PLAINTEXT PATs), npm, docker, kube, pypi,
+# terraform, netrc — plus the login keychain DB file (security review MEDIUM A).
+#
+# Denied under BOTH the invocation $HOME and the passwd-DB home (what
+# getpwuid/getent return). They coincide in production, but a gate resolves the
+# real home GENERICALLY (getpwuid, ssh's own resolution, python expanduser) — no
+# hardcoding — so if the two ever differ, covering only $HOME would be dodged by
+# resolving through the passwd DB. Every path is canonicalised (macOS matches
+# sandbox subpaths through symlinks: /var -> /private/var), and each store's
+# symlink TARGET is denied too (see _queue_realpath).
+#
+# securityd/keychain access over the mach bootstrap is NOT denied — that is
+# out of scope for an (allow default) profile and stated as such in change-flow.md.
+_queue_sandbox_profile() {
+  local -a rels=(
+    .ssh .claude .azure .aws .gnupg
+    .config/gh .config/gcloud
+    .git-credentials .config/git/credentials
+    .npmrc .docker/config.json .kube/config .pypirc .terraform.d
+    .netrc Library/Keychains
+  )
+  local -a homes=()
+  local ch ph
+  ch="$(cd "$HOME" 2>/dev/null && pwd -P)" || ch="$HOME"
+  [ -n "$ch" ] && homes+=("$ch")
+  ph="$(eval echo "~$(id -un 2>/dev/null || true)" 2>/dev/null || true)"
+  if [ -n "$ph" ] && [ "${ph#\~}" = "$ph" ]; then
+    ph="$(cd "$ph" 2>/dev/null && pwd -P)" || ph=""
+    [ -n "$ph" ] && [ "$ph" != "$ch" ] && homes+=("$ph")
+  fi
+  # Never emit a bare `(deny file-read* file-write*)` with no filter — that would
+  # deny ALL file access and break the gate. If no home resolved (HOME unset),
+  # fall back to a harmless sentinel so the deny stays scoped.
+  [ "${#homes[@]}" -eq 0 ] && homes+=("/nonexistent-home")
+
+  printf '(version 1)\n'
+  printf '(allow default)\n'
+  printf '(deny file-read* file-write*\n'
+  local home rel abs resolved
+  for home in "${homes[@]}"; do
+    for rel in "${rels[@]}"; do
+      abs="$home/$rel"
+      printf '  (subpath %s)\n' "$(_queue_sbpl_quote "$abs")"
+      resolved="$(_queue_realpath "$abs")"
+      if [ -n "$resolved" ] && [ "$resolved" != "$abs" ]; then
+        printf '  (subpath %s)\n' "$(_queue_sbpl_quote "$resolved")"
+      fi
+    done
+  done
+  printf ')\n'
 }
 
 # _queue_gate_set <purpose> <base> <id>... — build the prospective merged result
@@ -1028,6 +1249,39 @@ _queue_gate_set() {
   # its own (the mock in the tests) does not use it.
   local gate_repo=""
   gate_repo="$(_queue_repo_root 2>/dev/null || true)"
+
+  # CONTAINMENT (AB#552 / F5). The gate runs untrusted code — in a batch, EVERY
+  # queued change's — so it is executed with HOME (and the XDG/GNUPG vars that
+  # trail it) pointed at a fresh empty dir: the file-backed credentials reached
+  # through $HOME are then unreachable and `gh auth status` fails. On macOS it
+  # additionally runs under sandbox-exec, denying the operator's real credential
+  # dirs by absolute path. `none` means the queue already failed closed to
+  # serialized (§ Mode negotiation), so the gate runs only its own change's code,
+  # uncontained but never batched. The containment env is placed AFTER the scrub
+  # array so its HOME OVERRIDES the allowlisted real HOME (env keeps the LAST
+  # value for a name); FORGE_QUEUE_REPO stays the trusted worktree and
+  # FORGE_QUEUE_IN_GATE is untouched, so trusted-script referencing (AB#594 F1)
+  # and the anti-recursion guard (AB#551/592) still hold.
+  local chome=""
+  local -a _contain_env=() _contain_cmd=()
+  if [ "${_QUEUE_CONTAINMENT}" != "none" ]; then
+    chome="$(mktemp -d)" || {
+      echo "ERROR: could not create a throwaway HOME for gate containment" >&2
+      rm -rf "$work"; return 1
+    }
+    _queue_contain_home_seed "$chome"
+    _contain_env=(
+      "HOME=$chome"
+      "XDG_CONFIG_HOME=$chome/.config"
+      "XDG_CACHE_HOME=$chome/.cache"
+      "XDG_DATA_HOME=$chome/.local/share"
+      "XDG_STATE_HOME=$chome/.local/state"
+      "GNUPGHOME=$chome/.gnupg"
+    )
+  fi
+  if [ "${_QUEUE_CONTAINMENT}" = "sandbox-exec" ]; then
+    _contain_cmd=(/usr/bin/sandbox-exec -p "$(_queue_sandbox_profile)")
+  fi
   rc=0
   # The gate's OWN output goes to stderr, never this function's stdout: the
   # only thing on stdout is the gated tip below, which the caller captures with
@@ -1040,15 +1294,18 @@ _queue_gate_set() {
   (
     cd "$tree" || exit 1
     env -i "${_QUEUE_GATE_ENV[@]}" \
+      ${_contain_env[@]+"${_contain_env[@]}"} \
       FORGE_QUEUE_UNIT="$ids" \
       FORGE_QUEUE_BASE="$base" \
       FORGE_QUEUE_GATED_TIP="$tip" \
       FORGE_QUEUE_TREE="$tree" \
       FORGE_QUEUE_REPO="$gate_repo" \
       FORGE_QUEUE_IN_GATE=1 \
+      ${_contain_cmd[@]+"${_contain_cmd[@]}"} \
       bash -c "${_QUEUE_GATE_EFFECTIVE}"
   ) >&2 || rc=$?
   rm -rf "$work"
+  [ -n "$chome" ] && rm -rf "$chome"
 
   if [ "$rc" -eq 0 ]; then verdict="pass"; else verdict="fail"; fi
   _queue_record_gate "$purpose" "$ids" "$base" "$tip" "$verdict"

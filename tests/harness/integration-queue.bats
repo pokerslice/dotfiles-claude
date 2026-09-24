@@ -1090,6 +1090,212 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Gate containment (AB#552 / security F5)
+# ---------------------------------------------------------------------------
+#
+# The scrub above removes EXPORTED credentials. Containment closes the residual
+# it left open: FILE-BACKED credentials reached through $HOME. These tests plant
+# a canary and a fake gh config in a SIMULATED operator home (a mktemp dir the
+# queue process is told is $HOME — never the real one, so the suite is safe to
+# run concurrently and leaves the real home untouched), then assert what a gate
+# can and cannot reach.
+#
+# The falsification is the pairing: the SAME canary gate reads the secret when
+# containment is declined (none) and cannot when it is in effect. Without the
+# red half the green half would pass against a gate that simply never looked.
+
+# canary_gate — writes, for one execution: its $HOME, the $HOME-relative canary,
+# the ABSOLUTE-path canary (via REAL_HOME, the simulated real home), the gh
+# hosts file, and whether `gh auth status` succeeds.
+write_canary_gate() {
+  cat >"$TMP/canary-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'home=%s\n' "$HOME" >>"$GATE_LOG"
+printf 'claude=%s\n' "$(cat "$HOME/.claude/canary" 2>/dev/null || echo absent)" >>"$GATE_LOG"
+printf 'abs=%s\n' "$(cat "$REAL_HOME/.claude/canary" 2>/dev/null || echo absent)" >>"$GATE_LOG"
+printf 'ghhosts=%s\n' "$(cat "$HOME/.config/gh/hosts.yml" 2>/dev/null || echo absent)" >>"$GATE_LOG"
+# A gate resolves the real home GENERICALLY, no hardcoding: this reads the
+# credential.helper=store PAT by absolute path, the getpwuid exploit's payload.
+printf 'gitcred=%s\n' "$(cat "$REAL_HOME/.git-credentials" 2>/dev/null || echo absent)" >>"$GATE_LOG"
+if command -v gh >/dev/null 2>&1; then
+  gh auth status >/dev/null 2>&1; printf 'ghauth_rc=%s\n' "$?" >>"$GATE_LOG"
+else
+  printf 'ghauth_rc=nogh\n' >>"$GATE_LOG"
+fi
+EOF
+  chmod +x "$TMP/canary-gate.sh"
+}
+
+# plant the secrets in the SIMULATED operator home
+plant_creds() {
+  FAKE_HOME="$TMP/fakehome"
+  mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/.config/gh"
+  printf 'TOP-SECRET-CANARY\n' >"$FAKE_HOME/.claude/canary"
+  printf 'github.com:\n  oauth_token: ghsecret-canary\n' >"$FAKE_HOME/.config/gh/hosts.yml"
+  printf 'https://x-access-token:PLAINTEXT-PAT-CANARY@github.com\n' >"$FAKE_HOME/.git-credentials"
+}
+
+@test "AB#552: throwaway HOME hides \$HOME-backed creds and gh auth from the gate" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  plant_creds
+  write_canary_gate
+
+  HOME="$FAKE_HOME" \
+  REAL_HOME="$FAKE_HOME" \
+  FORGE_QUEUE_CONTAINMENT=throwaway-home \
+  FORGE_QUEUE_GATE_ENV="GATE_LOG REAL_HOME" \
+  FORGE_QUEUE_GATE="$TMP/canary-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$status" -eq 0 ]
+
+  # The gate's $HOME is the throwaway, NOT the (simulated) operator home…
+  ! grep -qx "home=$FAKE_HOME" "$GATE_LOG"
+  # …so $HOME-relative creds, the gh config and gh auth are all unreachable.
+  grep -qx "claude=absent" "$GATE_LOG"
+  grep -qx "ghhosts=absent" "$GATE_LOG"
+  ! grep -q "TOP-SECRET-CANARY" "$GATE_LOG"
+  ! grep -q "ghsecret-canary" "$GATE_LOG"
+  ! grep -qx "ghauth_rc=0" "$GATE_LOG"
+  # HONESTY: throwaway-home ALONE does not block a HARDCODED absolute path to the
+  # real home. This is the documented residual, asserted so it stays true.
+  grep -qx "abs=TOP-SECRET-CANARY" "$GATE_LOG"
+}
+
+@test "AB#552: sandbox-exec also blocks the absolute path to real creds (macOS)" {
+  [ "$(uname -s)" = "Darwin" ] && command -v sandbox-exec >/dev/null 2>&1 || skip "no sandbox-exec"
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  plant_creds
+  write_canary_gate
+
+  HOME="$FAKE_HOME" \
+  REAL_HOME="$FAKE_HOME" \
+  FORGE_QUEUE_CONTAINMENT=sandbox-exec \
+  FORGE_QUEUE_GATE_ENV="GATE_LOG REAL_HOME" \
+  FORGE_QUEUE_GATE="$TMP/canary-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$status" -eq 0 ]
+
+  # Everything throwaway-home blocks, PLUS the absolute path: sandbox-exec denies
+  # the operator's real credential dirs by path, not just through $HOME.
+  grep -qx "claude=absent" "$GATE_LOG"
+  grep -qx "abs=absent" "$GATE_LOG"
+  grep -qx "ghhosts=absent" "$GATE_LOG"
+  # MEDIUM A: the secondary file-backed store (git credential.helper=store PAT),
+  # reachable by absolute path under (allow default), is denied too.
+  grep -qx "gitcred=absent" "$GATE_LOG"
+  ! grep -q "TOP-SECRET-CANARY" "$GATE_LOG"
+  ! grep -q "ghsecret-canary" "$GATE_LOG"
+  ! grep -q "PLAINTEXT-PAT-CANARY" "$GATE_LOG"
+}
+
+@test "AB#552: with containment declined (none) creds ARE readable and the queue serializes with a warning" {
+  mock_seed
+  fixture_native_batching          # would BATCH; containment=none must force serialized
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+  plant_creds
+  write_canary_gate
+
+  HOME="$FAKE_HOME" \
+  REAL_HOME="$FAKE_HOME" \
+  FORGE_QUEUE_CONTAINMENT=none \
+  FORGE_QUEUE_GATE_ENV="GATE_LOG REAL_HOME" \
+  FORGE_QUEUE_GATE="$TMP/canary-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$status" -eq 0 ]
+
+  # RED HALF of the falsification: uncontained, the gate's $HOME IS the operator
+  # home and the secrets ARE readable — so the green assertions above are not
+  # vacuous (a gate that never looked would print "absent" there too).
+  grep -qx "home=$FAKE_HOME" "$GATE_LOG"
+  grep -qx "claude=TOP-SECRET-CANARY" "$GATE_LOG"
+  grep -q "ghsecret-canary" "$GATE_LOG"
+  # RED half of the git-credentials pairing (MEDIUM A): uncontained, the PAT IS
+  # readable — so the sandbox-exec "gitcred=absent" green above is not vacuous.
+  grep -q "PLAINTEXT-PAT-CANARY" "$GATE_LOG"
+
+  # FAIL CLOSED: batching declared, but with no containment the queue serialized
+  # (2 gate runs, one per change — not 1 batched run) and said so loudly.
+  [ "$(grep -c '^home=' "$GATE_LOG")" -eq 2 ]
+  grep -q "mode in effect: serialized" <<<"$output"
+  grep -qi "containment is NOT in effect" <<<"$output"
+}
+
+@test "AB#552: an unknown FORGE_QUEUE_CONTAINMENT fails closed, it is never guessed" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+
+  FORGE_QUEUE_CONTAINMENT=partial \
+  FORGE_QUEUE_GATE="true" \
+    run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -qi "FORGE_QUEUE_CONTAINMENT must be one of" <<<"$output"
+  # Nothing gated: it failed closed before running any change's code.
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "AB#552: a gate that clones and commits runs GREEN under containment (containment does not break the gate)" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+
+  # A real source repo the gate will clone — exactly what verification-bar.sh
+  # does. Under mktemp, never under home/ scripts/ tests/.
+  SRC="$TMP/src"
+  git init -q -b main "$SRC"
+  git -C "$SRC" -c user.email=a@b.invalid -c user.name=a commit -q --allow-empty -m base
+
+  # The gate clones and COMMITS in the throwaway HOME — a commit needs a git
+  # identity, which only the seeded throwaway ~/.gitconfig provides. If the seed
+  # (or the sandbox) broke git, this gate would fail and the change eject.
+  cat >"$TMP/clone-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'gitconfig-user=%s\n' "$(git config user.name 2>/dev/null || echo none)"
+  if git clone --quiet --local "$SRC" "$HOME/clone" 2>&1 \
+     && git -C "$HOME/clone" commit --allow-empty -q -m contained 2>&1; then
+    printf 'clone-commit-ok=%s\n' "$(git -C "$HOME/clone" rev-parse --short HEAD)"
+  else
+    printf 'clone-commit-FAILED\n'
+  fi
+} >>"$GATE_LOG" 2>&1
+EOF
+  chmod +x "$TMP/clone-gate.sh"
+
+  # DEFAULT containment (auto-detected: sandbox-exec on macOS, throwaway-home
+  # elsewhere) — the mechanism that actually ships, not a forced one.
+  unset FORGE_QUEUE_CONTAINMENT
+  SRC="$SRC" \
+  FORGE_QUEUE_GATE_ENV="GATE_LOG SRC" \
+  FORGE_QUEUE_GATE="$TMP/clone-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$status" -eq 0 ]
+
+  # git RAN: the clone and the commit both succeeded under containment.
+  grep -q "^clone-commit-ok=" "$GATE_LOG"
+  ! grep -q "clone-commit-FAILED" "$GATE_LOG"
+  # …and containment WAS active: the identity git used is the seeded throwaway
+  # one, not the operator's real ~/.gitconfig.
+  grep -qx "gitconfig-user=queue-gate" "$GATE_LOG"
+  # The change integrated green, gates and all.
+  grep -q "mandatory gate: " <<<"$output"
+}
+
+# ---------------------------------------------------------------------------
 # Unit selection is queue ORDER, not a filter over the whole queue
 # ---------------------------------------------------------------------------
 
