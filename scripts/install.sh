@@ -352,6 +352,14 @@ render_settings() {
   # ltrimstr, not sub/gsub: a regex replacement would treat backslashes and
   # "&" in $HOME specially and could mangle the path; ltrimstr is a literal
   # string strip.
+  #
+  # AB#534: the same "$HOME/..."-spelled-in-source, absolutized-at-render
+  # convention applies to sandbox.filesystem.allowWrite — the OS sandbox
+  # cannot shell-expand "$HOME", so the literal string in
+  # home/settings.base.json (e.g. "$HOME/.claude/gate-log.jsonl", the path
+  # hooks write the gate log to, outside ${PROJECT_DIR}/${TMPDIR}) must
+  # become a real absolute path in the rendered settings.json or the write
+  # allowlist silently fails to match and the hook's write is blocked.
   local machine_src
   machine_src="$(machine_source)"
   jq -S -n --arg note "$GENERATED_NOTE" \
@@ -359,11 +367,15 @@ render_settings() {
     --argjson allow "$MACHINE_KEY_ALLOWLIST" \
     --slurpfile base "$REPO_DIR/home/settings.base.json" \
     --slurpfile machine "$machine_src" \
-    '(($base[0] * ($machine[0]
+    '
+     def abshome: if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end;
+     (($base[0] * ($machine[0]
        | with_entries(select(.key | IN($allow[]))
                       | select(.value | type == "string")))) + {_generated: $note})
-     | (.hooks[]?[]?.hooks[]?.command) |=
-         (if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end)'
+     | (.hooks[]?[]?.hooks[]?.command) |= abshome
+     | (.sandbox.filesystem.allowRead[]?) |= abshome
+     | (.sandbox.filesystem.allowWrite[]?) |= abshome
+    '
 }
 
 # Warn loudly about anything the overlay tried to set that we dropped.

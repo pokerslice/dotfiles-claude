@@ -127,17 +127,11 @@ SANDBOX_DOC="${REPO_ROOT}/docs/usage/sandboxing.md"
 # render_settings), so the machine overlay is not a viable route to REQ-380
 # compliance regardless of its current content.)
 #
-# This assertion is written COMPLIANT (states what REQ-380 actually
-# requires: sandbox.enabled == true on the installed source) and WAIVED per
-# docs/golden-path-producer-contract.md §4 ("skipped/xfail/suppressed tests
-# MUST reference a linked waiver work item"), because porting sandbox.* into
-# home/settings.base.json is a real behavior change requiring its own smoke
-# pass (e.g. the PROJECT_DIR/TMPDIR write allowlist vs. hooks writing
-# ~/.claude/gate-log.jsonl) — out of scope for this evidence re-base. Do not
-# resolve the skip here; when AB#534 lands, remove the skip line so this
-# assertion runs and passes.
+# AB#534 ported sandbox.* into home/settings.base.json — the write
+# allowlist adds "$HOME/.claude/gate-log.jsonl" alongside ${PROJECT_DIR} and
+# ${TMPDIR} specifically because hooks write the gate log there, outside the
+# project tree. This assertion is no longer waived; it runs and passes.
 @test "REQ-380: home/settings.base.json has sandbox.enabled set to true (AB-520; remediation AB-534)" {
-  skip "WAIVED: no sandbox in installed source — remediation AB#534"
   jq -e '.sandbox.enabled == true' "$BASE"
 }
 
