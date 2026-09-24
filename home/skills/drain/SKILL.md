@@ -92,7 +92,11 @@ is the habit this replaces.
   skipping the gate skips the approval they require. An unauthorized headless
   run **stops here having claimed nothing**.
 - **Scope discovered mid-batch is a new item for a FUTURE batch**, never
-  worked under the current approval.
+  worked under the current approval. When you file that follow-up, also drop a
+  **tree-visible breadcrumb** — a `# DEFERRED: AB#NNN` comment at the site, or a
+  line in `DEFERRALS.md` — so the deferral is discoverable from the code, not
+  only the board. The board stays the source of truth; the breadcrumb points to
+  it, it is not a second record.
 - **The parallel plan is part of THIS approval** (`bash
   scripts/drain/plan-tracks.sh`): tracks and their items, the parallelism,
   shared tails, seams, derived surfaces needing approval, items serialized
@@ -162,7 +166,12 @@ Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
 
 **AB#540 fix-round tier:** re-verify only the file(s) verifying the linked
 requirement, plus every `tests/**` file naming any changed script — grep-
-derivable, not self-assessed — plus `bash scripts/validate-config.sh`. Not
+derivable, not self-assessed — plus `bash scripts/validate-config.sh`. If the
+diff is non-empty but that grep-derived `tests/**` set comes back empty, that is
+a **traceability gap**, not licence to narrow: no test names the changed code, so
+the tier has nothing to run — run the full bar and flag the missing coverage (a
+tests-required gap on a non-trivial change), never read an empty set as a green
+fix round. Not
 the full bar; the full bar runs at 2d's first pass and again at 2f. Landing
 is mechanically gated: main requires a PR and a green `quality` check (repo
 ruleset); `release.yml`'s `needs: quality` additionally blocks publishing.

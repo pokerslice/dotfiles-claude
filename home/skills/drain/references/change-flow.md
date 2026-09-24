@@ -250,6 +250,14 @@ gated behind explicit human approval via `permissions.ask` — see
 `docs/agent-conventions.md` § "Enforced approval for high-risk actions" for the
 gate list, escalation sequence, and the routine actions that stay autonomous.
 
+**The one sanctioned force-push is a track rebase.** A track's items build on
+each other (`parallel.md` § Inside a track), so re-basing a track branch onto an
+advanced base and force-pushing it is the single expected force-push in this
+flow. It still passes through the `permissions.ask` gate: when the classifier
+trips on that force-push, the trip is **expected-and-approved** — a human clears
+it at the gate — not a signal of an out-of-process push. Any other force-push is
+not sanctioned and stays a genuine stop.
+
 ## The integration queue (AB#516 / REQ-512)
 
 `scripts/forge/queue.sh`, in the repository being changed. It is not an adapter
@@ -497,3 +505,15 @@ mis-readings waiting to happen:
   reason to skip it.
 
 This closes the coordination note this section used to carry.
+
+### The container parity lane (a named step, not reviewer memory)
+
+Pre-push, any diff touching `home/hooks/` or `scripts/` runs the shell parity
+lane as a **named step**, so it is a mechanism rather than something a reviewer
+remembers to ask for: `shellcheck` and `bats` under the **pinned containers**
+(`koalaman/shellcheck-alpine` and `ubuntu:24.04`), plus `/bin/bash -n` on every
+touched script. The container half is load-bearing: it pins the shell to CI's
+bash 5 + GNU coreutils, which the host's bash 3.2 cannot stand in for —
+constructs that abort on only one of the two are otherwise invisible. A diff in
+those paths is not push-ready until this step has run green; do not carry it in a
+reviewer's head.
