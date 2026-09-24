@@ -475,6 +475,52 @@ with_timeout() {
   [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "tip-1" ]
 }
 
+@test "REQ-553: a holder killed mid-land releases the mutex — the orphaned lock does not wedge the next land" {
+  mock_only "the landing mutex guards the simulated platform's shared state file"
+  mock_seed
+
+  # A holder that takes the landing lock, signals it holds it, then blocks in a
+  # trap-interruptible wait (a bare foreground sleep would defer the signal).
+  # It relies ONLY on the lock's own EXIT/INT/TERM trap to clean up — exactly
+  # what a killed real lander would.
+  cat >"$TMP/holder.sh" <<HOLDER
+#!/usr/bin/env bash
+set -euo pipefail
+export FORGE_MOCK_STATE="$FORGE_MOCK_STATE"
+source "$REPO/scripts/forge/mock.sh"
+_mock_land_lock
+: >"$TMP/held.flag"
+sleep 30 &
+wait
+HOLDER
+  chmod +x "$TMP/holder.sh"
+
+  bash "$TMP/holder.sh" &
+  holder=$!
+  # Wait until it actually holds the lock.
+  for _ in $(seq 1 200); do [ -f "$TMP/held.flag" ] && break; sleep 0.02; done
+  [ -f "$TMP/held.flag" ]
+  [ -d "$FORGE_MOCK_STATE.land.lock" ]
+  [ -f "$FORGE_MOCK_STATE.land.lock/owner" ]
+
+  # SIGTERM the holder mid-hold. The trap must release the lock as it dies.
+  kill -TERM "$holder"
+  wait "$holder" 2>/dev/null || true
+
+  # No orphan: the dead holder left no lock behind.
+  [ ! -d "$FORGE_MOCK_STATE.land.lock" ]
+
+  # And a fresh land is not wedged — with a tiny budget it would hard-fail on an
+  # orphaned lock, so its success is the proof the trap freed it.
+  mock_patch '.branches = ["main","feat/afterkill"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/afterkill --base main --title "T" --body-file "$TMP/body.md")"
+  FORGE_MOCK_LAND_LOCK_TRIES=3 run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.outcome' <<<"$(payload)")" = "landed" ]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+}
+
 @test "REQ-511: a proposal that is not green is refused, and nothing is landed" {
   mock_only "needs controlled check and review verdicts"
   mock_seed

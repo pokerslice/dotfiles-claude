@@ -363,12 +363,49 @@ _mockapi_proposal() {
 # there is no flock on macOS. Held across the whole critical section, it makes
 # the loser acquire only after the winner has merged and advanced the tip, so it
 # reads the advanced state and re-gates on it (the proposal is no longer "open")
-# instead of double-landing. FORGE_MOCK_LAND_LOCK_TRIES bounds the wait, mkdir
-# attempts 0.05s apart, so a stuck holder cannot block a run forever.
+# instead of double-landing. It writes an owner file (pid/host/since) and is
+# released by an EXIT/INT/TERM trap — the same discipline scripts/forge/queue.sh
+# applies — so a killed or timed-out holder cannot orphan the directory and wedge
+# every later land. FORGE_MOCK_LAND_LOCK_TRIES bounds the wait, mkdir attempts
+# 0.05s apart, so genuine contention still fails cleanly rather than forever.
 _MOCK_LAND_LOCK=""
 
+# _mock_trap_cmd <signal> — the handler currently installed for <signal>, or
+# empty. Mirrors scripts/forge/queue.sh: `trap -p` prints a re-inputtable
+# `trap -- '<cmd>' SIG`, so it is re-parsed by the shell rather than unquoted by
+# hand — a handler containing quotes would otherwise come back mangled.
+_mock_trap_cmd() {
+  local out
+  out="$(trap -p "$1" 2>/dev/null)" || return 0
+  [ -n "$out" ] || return 0
+  ( eval "set -- $out" >/dev/null 2>&1 || exit 0; printf '%s' "${3:-}" )
+}
+
+# _mock_trap_add <command> — install <command> for EXIT/INT/TERM WITHOUT
+# discarding a handler the caller already had, and without stacking a duplicate.
+# Mirrors scripts/forge/queue.sh's _queue_trap_add: the mock is sourced by
+# port.sh, and a sourced library that overwrites its caller's EXIT trap silently
+# disables whatever cleanup that caller relied on.
+_mock_trap_add() {
+  local cmd="$1" sig existing
+  for sig in EXIT INT TERM; do
+    existing="$(_mock_trap_cmd "$sig")"
+    # shellcheck disable=SC2064
+    # (the handler is COMPOSED here, from the caller's existing one and ours —
+    #  expanding at install time is the whole mechanism, not an accident.)
+    if [ -n "$existing" ] && [ "$existing" != "$cmd" ]; then
+      case "$existing" in
+        *"$cmd"*) trap "$existing" "$sig" ;;
+        *) trap "${cmd}; ${existing}" "$sig" ;;
+      esac
+    else
+      trap "$cmd" "$sig"
+    fi
+  done
+}
+
 _mock_land_lock() {
-  local lock tries i
+  local lock tries i owner
   lock="$(_mock_state_path).land.lock"
   tries="${FORGE_MOCK_LAND_LOCK_TRIES:-600}"
   case "$tries" in
@@ -379,17 +416,32 @@ _mock_land_lock() {
   while ! mkdir "$lock" 2>/dev/null; do
     i=$((i + 1))
     if [ "$i" -ge "$tries" ]; then
+      owner="$(cat "${lock}/owner" 2>/dev/null || true)"
       echo "  mock-platform: landing is held by another runner: $lock" >&2
+      echo "                 Holder: ${owner:-unrecorded (the lock has no owner file)}" >&2
+      echo "                 Waited ${i} attempts (~$((i / 20))s). If that holder is not running, remove it: rm -rf '$lock'" >&2
       return 1
     fi
     sleep 0.05
   done
+  # Record WHO holds it — the only useful thing to say about a lock you cannot
+  # get. Same fields queue.sh writes: pid/host/since.
+  printf 'pid=%s host=%s since=%s\n' "$$" "$(hostname 2>/dev/null || echo '?')" \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo '?')" \
+    >"${lock}/owner" 2>/dev/null || true
   _MOCK_LAND_LOCK="$lock"
+  # Release on abnormal exit too: a holder killed or timed-out mid-critical
+  # section must not orphan the directory and hard-fail every later land.
+  # _mock_land_unlock is guarded on _MOCK_LAND_LOCK, so it is idempotent — the
+  # normal release before return clears the guard, leaving this trap firing a
+  # no-op that can never clobber a later lock.
+  _mock_trap_add '_mock_land_unlock'
   return 0
 }
 
 _mock_land_unlock() {
   [ -n "$_MOCK_LAND_LOCK" ] || return 0
+  rm -f "${_MOCK_LAND_LOCK}/owner" 2>/dev/null || true
   rmdir "$_MOCK_LAND_LOCK" 2>/dev/null || true
   _MOCK_LAND_LOCK=""
   return 0
