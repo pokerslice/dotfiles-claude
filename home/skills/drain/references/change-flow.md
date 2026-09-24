@@ -300,11 +300,19 @@ caller's shell options.
 
 `scripts/validate-config.sh`'s "Piped commands are not gated on directly
 (AB#544)" gate statically scans `home/skills/drain/` and `home/hooks/` for the
-exact AB#544 shape — a pipe to `tail`/`head`, or `<(`, immediately preceding `&&
-land|merge|commit` — and fails the build on it. It is a narrow static check,
-not a substitute for this convention: a capture that discards its own `$?`, or
-code that assumes `pipefail` is on without setting it, reads as compliant to a
-pattern match and still needs a reviewer's eye.
+AB#544 shape — a pipe to a masking stage (`tail`, `head`, `cat`, `tee`, `sed`,
+`awk`, `grep`, `wc`, `tr`, `sort`, `uniq`), or `<(`, immediately preceding `&&`
+and this repo's real landing vocabulary (`land_proposal`, `land`, `enqueue`,
+`integrate`, `merge`, `commit`, `push`) — and fails the build on it. It is a
+narrow static check, not a substitute for this convention; disclosed gaps a
+reviewer still has to catch by eye, none of which the scan can see:
+- a capture that discards its own `$?` (reads as compliant to the pattern);
+- code that assumes `pipefail` is on without setting it explicitly;
+- the masking pipe and its `&&` split across a `\` line-continuation, or
+  wrapped onto a second physical line — the scan is line-based, so anything
+  that does not put both halves of the shape on ONE line evades it;
+- a masking stage outside the enumerated list above (any other command whose
+  own exit is what a caller sees, e.g. a custom filter script).
 
 ## The integration queue (AB#516 / REQ-512)
 

@@ -1603,54 +1603,179 @@ fi
 # more: `query_stale_claims` fed through a process substitution straight into
 # a `while` loop (the loop's exit is not the query's), and the board-ops claim
 # loop. The general convention lives in change-flow.md § "Never gate on a
-# piped command's exit" — this is a deliberately NARROW static scan for the
-# exact #79 SHAPE: a pipe to `tail`/`head`, or a process substitution `<(`,
-# immediately followed on the same line by `&& land|merge|commit`. It cannot
-# and does not try to prove the general convention (a capture that discards
-# its own `$?`, or a missing `set -o pipefail`, both read the same as
-# compliant to a pattern match) — see change-flow.md for what a reviewer
-# still has to catch by eye.
+# piped command's exit" — this is a deliberately NARROW static scan, not a
+# proof of that convention (see change-flow.md for the residuals a reviewer
+# still has to catch by eye: a capture that discards its own `$?`, a missing
+# `set -o pipefail`, and a defect split across a `\`-line-continuation all
+# read as compliant to a pattern match).
+#
+# Review round 2 (independent pr-review + security-review) widened this scan
+# twice over what shipped first:
+#   1. MASKING STAGE: not just `| tail`/`| head`/`<(` — `cat`, `tee`, `sed`,
+#      `awk`, `grep`, `wc`, `tr`, `sort` and `uniq` mask an upstream exit
+#      identically (they all normally exit on THEIR OWN success, regardless
+#      of what fed them), so a scan that only named `tail`/`head` missed
+#      `| cat && merge`, `| wc -l && merge`, etc.
+#   2. VERB: not just bare `land`/`merge`/`commit` — this codebase's actual
+#      sanctioned landing calls are `land_proposal` (scripts/forge/port.sh),
+#      and `enqueue`/`integrate` (scripts/forge/queue.sh); POSIX `\b` treats
+#      `_` as a word character, so `\bland\b` never matched `land_proposal`,
+#      and the first cut of this gate caught only the one call
+#      (`gh pr merge`) that ANOTHER gate ("no code-host access outside
+#      scripts/forge/") already bans in this scope — i.e. it was catching
+#      nothing this codebase could actually ship. `push` is included too
+#      (a masked `git push` is the same class of danger).
+#
+# Residual, disclosed rather than chased: this is still a per-LINE scan, so
+# a masking pipe and its `&&` split across a `\` continuation, or wrapped
+# onto a second physical line, evades it — see change-flow.md's note.
 #
 # Scope: home/skills/drain/ and home/hooks/ — the two places an agent reads
 # these files AS instructions to execute, not merely as prose about a topic
 # that happens to mention gh/git. A worked "WRONG" example in the docs opts
 # out with a trailing `<!-- pipe-mask-example -->` marker, the same
-# convention the single-stack scan above uses for `<!-- stack-list -->`.
+# convention the single-stack scan above uses for `<!-- stack-list -->`
+# (change-flow.md's own worked example uses non-matching placeholder verbs
+# instead, so the marker is not exercised today — it stays documented as an
+# escape hatch for a future worked example that needs the literal shape).
+#
+# Fail-closed on path drift (review round 2, security finding): a renamed or
+# emptied home/skills/drain/ or home/hooks/ must not silently enumerate zero
+# files and print "ok". pipe_mask_path_check asserts each declared scan
+# target both EXISTS and enumerates at least one .sh/.md file; either failure
+# is a build FAIL, not a silent pass.
 # -----------------------------------------------------------------------------
 echo "== Piped commands are not gated on directly (AB#544) =="
-pipe_mask_re='(\|[[:space:]]*(tail|head)\b|<\()[^&]{0,80}&&[^&]{0,60}\b(land|merge|commit)\b'
-pipe_mask_paths=(home/skills/drain home/hooks)
-pipe_mask=0
-while IFS= read -r -d '' f; do
+pipe_mask_re='(\|[[:space:]]*(cat|tee|sed|awk|grep|wc|tr|sort|uniq|tail|head)\b|<\()[^&]{0,80}&&[^&]{0,60}\b(land_proposal|land|enqueue|integrate|merge|commit|push)\b'
+
+# pipe_mask_path_check <path> — the SINGLE source of truth for "is this scan
+# target trustworthy", used by both the real gate below and its own
+# fail-closed negative control, so a control that re-implements this inline
+# cannot stay green after the real check regresses (the AB#535 lesson).
+# FAILs (rather than silently skipping) when the path is missing OR
+# enumerates zero .sh/.md files — a renamed or emptied directory is drift,
+# not "nothing to report".
+pipe_mask_path_check() {
+  local p="$1" cnt
+  if [ ! -d "$p" ]; then
+    echo "FAIL: pipe-mask scan target '$p' does not exist (renamed or removed?) — the gate cannot fail closed on drift unless every declared target is verified present"
+    return 1
+  fi
+  cnt="$(find "$p" -type f \( -name '*.sh' -o -name '*.md' \) 2>/dev/null | wc -l | tr -d ' ')"
+  if [ "${cnt:-0}" -eq 0 ]; then
+    echo "FAIL: pipe-mask scan target '$p' exists but enumerates ZERO .sh/.md files — treat an emptied directory as drift, not a silent pass"
+    return 1
+  fi
+  return 0
+}
+
+# pipe_mask_scan_file <file> — the SINGLE source of truth for "does this file
+# carry the #79 shape", used by both the real per-file loop below and the
+# traversal-level control, for the same reason.
+pipe_mask_scan_file() {
+  local f="$1" hits
   hits="$(grep -nE "$pipe_mask_re" "$f" 2>/dev/null | grep -v 'pipe-mask-example' || true)"
   if [ -n "$hits" ]; then
     while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
-    pipe_mask=1
+    return 1
   fi
-done < <(find "${pipe_mask_paths[@]}" -type f \( -name '*.sh' -o -name '*.md' \) -print0 2>/dev/null)
+  return 0
+}
+
+pipe_mask_paths=(home/skills/drain home/hooks)
+pipe_mask=0
+for p in "${pipe_mask_paths[@]}"; do
+  pipe_mask_path_check "$p" || pipe_mask=1
+done
 if [ "$pipe_mask" -eq 0 ]; then
-  echo "ok:   no piped-exit-masked gate (the #79 shape) in ${pipe_mask_paths[*]}"
+  while IFS= read -r -d '' f; do
+    pipe_mask_scan_file "$f" || pipe_mask=1
+  done < <(find "${pipe_mask_paths[@]}" -type f \( -name '*.sh' -o -name '*.md' \) -print0 2>/dev/null)
+fi
+if [ "$pipe_mask" -eq 0 ]; then
+  echo "ok:   no piped-exit-masked gate (the #79 shape) in ${pipe_mask_paths[*]} (both scan targets present and non-empty)"
 else
-  echo "      ^ capture the command's own output into a variable and test \$? on IT, or set pipefail explicitly — see change-flow.md § 'Never gate on a piped command's exit'."
+  echo "      ^ capture the command's own output into a variable and test \$? on it, or set pipefail explicitly — see change-flow.md § 'Never gate on a piped command's exit'."
   fail=1
 fi
 
-# Negative control: prove the scan actually fires on the #79 shape itself,
-# rather than passing vacuously because nobody happens to have written that
-# shape into the tree today.
+# Negative controls: prove the scan actually fires on the shapes this
+# codebase can actually ship — not just the one call (`gh pr merge`) a
+# DIFFERENT gate already bans in this scope. One fixture per sanctioned
+# landing call, plus one non-tail/head masking stage.
+# shellcheck disable=SC2016 # single-quoted on purpose: these are literal fixture text, never meant to expand
 if printf '%s\n' 'gh pr checks "$id" | tail && gh pr merge "$id"' | grep -qE "$pipe_mask_re"; then
   echo "ok:   negative control — a synthetic \`gh pr checks | tail && gh pr merge\`-shaped line is caught by the pipe-mask scan"
 else
   echo "FAIL: negative control did not fire — the pipe-mask scan above has regressed and can no longer be trusted to catch PR #79's defect class"
   fail=1
 fi
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
+if printf '%s\n' 'checks | tail && land_proposal "$id"' | grep -qE "$pipe_mask_re"; then
+  echo "ok:   negative control — a synthetic \`| tail && land_proposal\`-shaped line (this repo's real landing call, scripts/forge/port.sh) is caught"
+else
+  echo "FAIL: negative control did not fire — the pipe-mask scan does not catch a masked \`land_proposal\` call, the actual landing call this codebase uses"
+  fail=1
+fi
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
+if printf '%s\n' 'checks | tail && bash scripts/forge/queue.sh enqueue "$id"' | grep -qE "$pipe_mask_re"; then
+  echo "ok:   negative control — a synthetic \`| tail && queue.sh enqueue\`-shaped line is caught"
+else
+  echo "FAIL: negative control did not fire — the pipe-mask scan does not catch a masked \`enqueue\` call"
+  fail=1
+fi
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
+if printf '%s\n' 'checks | tail && bash scripts/forge/queue.sh integrate' | grep -qE "$pipe_mask_re"; then
+  echo "ok:   negative control — a synthetic \`| tail && queue.sh integrate\`-shaped line is caught"
+else
+  echo "FAIL: negative control did not fire — the pipe-mask scan does not catch a masked \`integrate\` call"
+  fail=1
+fi
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
+if printf '%s\n' 'checks | cat && git commit -m "x"' | grep -qE "$pipe_mask_re"; then
+  echo "ok:   negative control — a \`| cat\` masking stage (not just tail/head) chained into a commit is caught"
+else
+  echo "FAIL: negative control did not fire — the pipe-mask scan only catches tail/head masking stages, not cat/sed/awk/grep/wc/tr/sort/uniq"
+  fail=1
+fi
 # Positive control: prove the corrected capture-then-check form is NOT
 # flagged — a scan that also fires on the fix would just move the pain.
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
 if printf '%s\n' 'out="$(gh pr checks "$id" 2>&1)" || exit 1; gh pr merge "$id"' | grep -qE "$pipe_mask_re"; then
   echo "FAIL: positive control failed — the pipe-mask scan flagged the corrected capture-then-check form as if it were the #79 shape"
   fail=1
 else
   echo "ok:   positive control — the corrected capture-then-check form is not flagged by the pipe-mask scan"
+fi
+
+# Traversal-level control (review round 2, security finding): the negative
+# controls above exercise the REGEX in isolation — they never prove the
+# find-based file discovery around it still works. Plant a real fixture
+# UNDER the real scanned tree and run it through pipe_mask_scan_file, the
+# same function the gate itself calls per file.
+pipe_mask_trav_fixture="home/hooks/.pipe-mask-544-traversal-$$.sh"
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
+printf '#!/usr/bin/env bash\nchecks | tail && land_proposal "$id"\n' >"$pipe_mask_trav_fixture"
+pipe_mask_trav_out="$(pipe_mask_scan_file "$pipe_mask_trav_fixture")"
+pipe_mask_trav_rc=$?
+rm -f "$pipe_mask_trav_fixture"
+if [ "$pipe_mask_trav_rc" -eq 1 ] && printf '%s' "$pipe_mask_trav_out" | grep -qF "$pipe_mask_trav_fixture"; then
+  echo "ok:   traversal control — a land_proposal-shaped fixture planted under home/hooks/ is caught by the real per-file check, not just the regex in isolation"
+else
+  echo "FAIL: traversal control — a fixture planted under the real home/hooks/ tree was not caught (or misreported) by pipe_mask_scan_file"
+  fail=1
+fi
+
+# Fail-closed control (review round 2, security finding): prove
+# pipe_mask_path_check actually fails a scan target that enumerates zero
+# files — the exact shape a rename or accidental empty of home/hooks/ or
+# home/skills/drain/ would produce — rather than the "find on a missing path
+# just silently yields nothing" default bash/find behavior.
+if pipe_mask_path_check "/nonexistent-pipe-mask-544-$$" >/dev/null 2>&1; then
+  echo "FAIL: fail-closed control — pipe_mask_path_check accepted a nonexistent scan target; a renamed home/hooks/ or home/skills/drain/ would now pass silently"
+  fail=1
+else
+  echo "ok:   fail-closed control — pipe_mask_path_check rejects a scan target that does not exist, confirming the gate cannot silently pass on a renamed/removed directory"
 fi
 
 # -----------------------------------------------------------------------------
