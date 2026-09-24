@@ -98,6 +98,26 @@ _refuse_if_query_unsupported() {
   exit 3
 }
 
+# _get_item_quiet — wraps get_item, discarding its per-item stderr (a 404 or
+# transient error on ONE scanned item, out of the dozens a scan walks, is
+# expected and would otherwise make a normal run noisy) while still letting
+# the REQ-524 clause-4 PAT-fallback NOTICE reach the operator (AB#542).
+# get_item's stderr used to be blanket-discarded at every call site
+# (2>/dev/null), which meant the one PAT-mode consumer that can reach
+# _resolve_auth's announcement showed the operator nothing — the credential
+# was used silently. _resolve_auth caches its result for the process, so the
+# NOTICE (if any) is emitted at most once regardless of how many items are
+# scanned.
+_get_item_quiet() {
+  local out rc=0 errfile
+  errfile="$(mktemp)"
+  out="$(get_item "$@" 2>"$errfile")" || rc=$?
+  grep -i 'NOTICE' "$errfile" >&2 || true
+  rm -f "$errfile"
+  [ "$rc" -eq 0 ] || return "$rc"
+  printf '%s' "$out"
+}
+
 # -----------------------------------------------------------------------------
 # Report accumulators
 # -----------------------------------------------------------------------------
@@ -146,7 +166,7 @@ get_linked_requirement_id() {
 is_requirement_approved() {
   local req_id="$1"
   local req_json
-  req_json="$(get_item "$req_id" 2>/dev/null)" || return 1
+  req_json="$(_get_item_quiet "$req_id")" || return 1
   local state
   state="$(echo "$req_json" | jq -r '.fields."System.State" // ""')"
   [ "$state" = "$STATE_REQ_APPROVED" ]
@@ -180,7 +200,7 @@ has_passing_rd() {
   while IFS= read -r child_id; do
     [ -z "$child_id" ] && continue
     local child_json
-    child_json="$(get_item "$child_id" 2>/dev/null)" || continue
+    child_json="$(_get_item_quiet "$child_id")" || continue
     local wit
     wit="$(echo "$child_json" | jq -r '.fields."System.WorkItemType" // ""')"
     if [ "$wit" = "$WIT_RD" ]; then
@@ -214,7 +234,7 @@ scan_refinement_candidates() {
   while IFS= read -r id; do
     [ -z "$id" ] && continue
     local item_json
-    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    item_json="$(_get_item_quiet "$id")" || continue
     if ! has_children "$item_json"; then
       local title
       title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
@@ -234,7 +254,7 @@ scan_refinement_candidates() {
   while IFS= read -r id; do
     [ -z "$id" ] && continue
     local item_json
-    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    item_json="$(_get_item_quiet "$id")" || continue
     if ! has_delivering_story "$item_json"; then
       local title
       title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
@@ -252,7 +272,7 @@ scan_refinement_candidates() {
   while IFS= read -r id; do
     [ -z "$id" ] && continue
     local item_json
-    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    item_json="$(_get_item_quiet "$id")" || continue
     if ! is_agent_ready "$item_json"; then
       local title
       title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"
@@ -280,7 +300,7 @@ scan_implementation_candidates() {
   while IFS= read -r id; do
     [ -z "$id" ] && continue
     local item_json
-    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    item_json="$(_get_item_quiet "$id")" || continue
 
     local req_id
     req_id="$(get_linked_requirement_id "$item_json")"
@@ -314,7 +334,7 @@ scan_coverage_gaps() {
   while IFS= read -r id; do
     [ -z "$id" ] && continue
     local item_json
-    item_json="$(get_item "$id" 2>/dev/null)" || continue
+    item_json="$(_get_item_quiet "$id")" || continue
 
     local title
     title="$(echo "$item_json" | jq -r '.fields."System.Title" // "Untitled"')"

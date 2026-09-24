@@ -182,6 +182,24 @@ _azdo_join_ops() {
   printf '%s\n' "$@" | jq -s -c '.'
 }
 
+# _azdo_pat_curl_config — render a curl config-file body that authenticates
+# with the PAT via Basic auth (equivalent to `-u :$PAT`), for piping into
+# `curl -K -` (AB#542). The credential is kept OUT of curl's argv: on Linux
+# /proc/<pid>/cmdline is world-readable for the life of the process, so any
+# local user on a shared runner could read a PAT passed as `-u :$PAT` on the
+# command line. `-K -` reads options from stdin instead, which is not
+# exposed via /proc.
+# Usage: _azdo_pat_curl_config "$AZURE_DEVOPS_EXT_PAT" | curl -K - ...
+# curl's config-file quoting recognizes a backslash-escaped backslash or
+# quote inside a quoted value; both are escaped defensively even though a
+# PAT is not expected to contain either.
+_azdo_pat_curl_config() {
+  local pat="$1"
+  local escaped="${pat//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf 'user = ":%s"\n' "$escaped"
+}
+
 # http_get — wrapper for GET requests with status classification
 # Usage: http_get <url> <output_file> <context_description>
 # Returns: 0 (success), 1 (skip), 2 (error)
@@ -198,8 +216,10 @@ http_get() {
 
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    # PAT basic auth
-    http_status="$(curl -s -w '%{http_code}' -o "$output_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$url")" || curl_rc=$?
+    # PAT basic auth — credential goes to curl via stdin (-K -), never argv
+    # (AB#542): argv is world-readable via /proc/<pid>/cmdline on Linux.
+    http_status="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}" \
+      | curl -s -w '%{http_code}' -o "$output_file" -K - "$url")" || curl_rc=$?
   else
     # AAD bearer token
     http_status="$(curl -s -w '%{http_code}' -o "$output_file" -H "$_AZDO_AUTH_HEADER" "$url")" || curl_rc=$?
@@ -229,10 +249,12 @@ http_patch() {
 
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    # PAT basic auth
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+    # PAT basic auth — credential goes to curl via stdin (-K -), never argv
+    # (AB#542): argv is world-readable via /proc/<pid>/cmdline on Linux.
+    http_status="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}" \
+      | curl -s -w '%{http_code}' -o "$response_file" \
+      -K - \
       -X PATCH \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
       -H "Content-Type: application/json-patch+json" \
       -d "$data" \
       "$url")" || curl_rc=$?
@@ -270,10 +292,12 @@ http_post() {
 
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    # PAT basic auth
-    http_status="$(curl -s -w '%{http_code}' -o "$output_file" \
+    # PAT basic auth — credential goes to curl via stdin (-K -), never argv
+    # (AB#542): argv is world-readable via /proc/<pid>/cmdline on Linux.
+    http_status="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}" \
+      | curl -s -w '%{http_code}' -o "$output_file" \
+      -K - \
       -X POST \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
       -H "Content-Type: $content_type" \
       -d "$data" \
       "$url")" || curl_rc=$?
@@ -389,14 +413,23 @@ record_verification() {
     local child_file
     child_file="$(mktemp)"
 
-    # KNOWN SILENT-EXIT (tracked: AB#542) — curl rc uncaptured here; the
-    # AB#517 capture pattern lands with the AB#542 curl-invocation rework
-    # (PAT-in-argv), which touches these same lines.
-    local http_status
+    # curl own exit status is checked explicitly, same as http_get above
+    # (AB#542 closed the prior silent-exit gap at this site). PAT basic auth
+    # goes to curl via stdin (-K -), never argv, same reason as http_get.
+    # (No apostrophe in this comment: it sits inside a $(...) substitution
+    # and bash 3.2 lexer desyncs on one here -- AB#518.)
+    local http_status child_curl_rc=0
     if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-      http_status="$(curl -s -w '%{http_code}' -o "$child_file" -u :"${AZURE_DEVOPS_EXT_PAT}" "$child_url")"
+      http_status="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}" \
+        | curl -s -w '%{http_code}' -o "$child_file" -K - "$child_url")" || child_curl_rc=$?
     else
-      http_status="$(curl -s -w '%{http_code}' -o "$child_file" -H "$_AZDO_AUTH_HEADER" "$child_url")"
+      http_status="$(curl -s -w '%{http_code}' -o "$child_file" -H "$_AZDO_AUTH_HEADER" "$child_url")" || child_curl_rc=$?
+    fi
+
+    if [ "$child_curl_rc" -ne 0 ]; then
+      echo "  WARN: curl failed during RD-child lookup for $child_id (curl exit $child_curl_rc); skipping" >&2
+      rm -f "$child_file"
+      continue
     fi
 
     if [ "$http_status" = "200" ]; then
@@ -618,9 +651,12 @@ _adapter_create_item() {
   # reported error.
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
+    # PAT basic auth — credential goes to curl via stdin (-K -), never argv
+    # (AB#542): argv is world-readable via /proc/<pid>/cmdline on Linux.
+    http_status="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}" \
+      | curl -s -w '%{http_code}' -o "$response_file" \
+      -K - \
       -X POST \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
       -H "Content-Type: application/json-patch+json" \
       -d "$patch_doc" \
       "$create_url")" || curl_rc=$?
@@ -988,24 +1024,30 @@ _adapter_claim_item() {
   claim_response_file="$(mktemp)"
   trap 'rm -f "${claim_response_file:-}"' RETURN
 
-  # KNOWN SILENT-EXIT (tracked: AB#542) — curl rc uncaptured here; the
-  # AB#517 capture pattern lands with the AB#542 curl-invocation rework
-  # (PAT-in-argv), which touches these same lines.
-  local http_status
+  # curl's own exit status is checked explicitly — see http_get above
+  # (AB#542 closed the prior silent-exit gap at this site). PAT basic auth
+  # to curl via stdin (-K -), never argv, for the same reason as http_get.
+  local http_status claim_curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
+    http_status="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}" \
+      | curl -s -w '%{http_code}' -o "$claim_response_file" \
+      -K - \
       -X PATCH \
-      -u :"${AZURE_DEVOPS_EXT_PAT}" \
       -H "Content-Type: application/json-patch+json" \
       -d "$claim_patch" \
-      "$update_url")"
+      "$update_url")" || claim_curl_rc=$?
   else
     http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
       -X PATCH \
       -H "$_AZDO_AUTH_HEADER" \
       -H "Content-Type: application/json-patch+json" \
       -d "$claim_patch" \
-      "$update_url")"
+      "$update_url")" || claim_curl_rc=$?
+  fi
+
+  if [ "$claim_curl_rc" -ne 0 ]; then
+    echo "  ERROR: curl failed while claiming work item $work_item_id (curl exit $claim_curl_rc); request did not complete: $update_url" >&2
+    return 2
   fi
 
   # Check result
@@ -1202,7 +1244,10 @@ _adapter_delete_item() {
   local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
-    http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -u :"${AZURE_DEVOPS_EXT_PAT}" "$del_url")" || curl_rc=$?
+    # PAT basic auth — credential goes to curl via stdin (-K -), never argv
+    # (AB#542): argv is world-readable via /proc/<pid>/cmdline on Linux.
+    http_status="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}" \
+      | curl -s -w '%{http_code}' -o "$response_file" -K - -X DELETE "$del_url")" || curl_rc=$?
   else
     http_status="$(curl -s -w '%{http_code}' -o "$response_file" -X DELETE -H "$_AZDO_AUTH_HEADER" "$del_url")" || curl_rc=$?
   fi
