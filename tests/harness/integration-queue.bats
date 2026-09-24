@@ -1497,6 +1497,38 @@ EOF
   [ "$(cat "$victim")" = "do not truncate me" ]
 }
 
+@test "REQ-512: a 0-byte / whitespace / non-object state file is refused, not treated as an empty queue (AB#623)" {
+  mock_seed
+  ids="$(propose_changes 1)"
+
+  # `jq empty` exits 0 on a 0-byte file (zero JSON values), so the queue used to
+  # accept an empty state file and then silently read absent state. It must fail
+  # closed instead.
+  : >"$FORGE_QUEUE_STATE"                       # 0-byte
+  run bash "$QUEUE" enqueue $ids
+  echo "0-byte: status=$status output=$output"
+  [ "$status" -ne 0 ]
+  grep -q "not a JSON object" <<<"$output"
+
+  printf '   \n' >"$FORGE_QUEUE_STATE"          # whitespace-only
+  run bash "$QUEUE" enqueue $ids
+  echo "whitespace: status=$status output=$output"
+  [ "$status" -ne 0 ]
+  grep -q "not a JSON object" <<<"$output"
+
+  printf '[]\n' >"$FORGE_QUEUE_STATE"           # valid JSON, but not an object
+  run bash "$QUEUE" enqueue $ids
+  echo "array: status=$status output=$output"
+  [ "$status" -ne 0 ]
+  grep -q "not a JSON object" <<<"$output"
+
+  printf '{}\nx\n' >"$FORGE_QUEUE_STATE"        # object then trailing garbage
+  run bash "$QUEUE" enqueue $ids
+  echo "trailing-garbage: status=$status output=$output"
+  [ "$status" -ne 0 ]
+  grep -q "not a JSON object" <<<"$output"
+}
+
 @test "REQ-512: values read back out of the state file are re-validated before use" {
   mock_seed
   ids="$(propose_changes 1)"
