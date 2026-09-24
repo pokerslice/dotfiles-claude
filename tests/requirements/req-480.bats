@@ -59,6 +59,22 @@ agent_session_runs() {  # agent_session_runs <cwd> <command>
     | ( cd "$d" && "$HOOKS/guard-default-branch.sh" )
 }
 
+# agent_session_runs_live <process-cwd> <payload-cwd> <command>
+#
+# The shape Claude Code actually drives the hook with: the hook subprocess is
+# spawned fresh (its OWN $PWD may be stale — e.g. the session's project root),
+# while the payload's `.cwd` field carries the Bash tool's LIVE, session-
+# persisted working directory — the one an earlier `cd` in this session
+# actually left it on, and the one the real command is about to run in.
+# `agent_session_runs` above cannot express this: it has only one cwd, so a
+# hook that reads $PWD passes it by coincidence.
+agent_session_runs_live() {
+  local process_d="$1" payload_d="$2" c="$3"
+  printf '{"tool_name":"Bash","cwd":%s,"tool_input":{"command":%s}}' \
+    "$(jq -Rn --arg c "$payload_d" '$c')" "$(jq -Rn --arg c "$c" '$c')" \
+    | ( cd "$process_d" && "$HOOKS/guard-default-branch.sh" )
+}
+
 # --- REQ-480 scenarios -------------------------------------------------
 
 @test "REQ-480: committing on the default branch is denied, and the denial advises branching" {
@@ -260,4 +276,41 @@ agent_session_runs() {  # agent_session_runs <cwd> <command>
   git -C "$R" switch -q -c feat/thing
   run agent_session_runs "$WORK" "git -C \"$R\" commit -m wip"
   [ "$status" -eq 0 ]
+}
+
+@test "REQ-480: a commit in a DIFFERENT repo reached via an earlier cd is judged by that repo, not the hook's own stale cwd" {
+  # Live-harness shape: the Bash tool's shell persists cd across separate tool
+  # calls, so by the time `git commit` runs the session is really sitting in a
+  # throwaway /tmp repo on its own (non-default) branch. The hook process
+  # itself, however, can be spawned from the session's project directory — a
+  # DIFFERENT, protected repo, on ITS default branch. Judging the commit
+  # against the hook's own $PWD instead of the payload's `.cwd` misattributes
+  # it to the wrong repository and blocks legitimate work outside this repo
+  # entirely. This is the false positive from the live session report (AB#541).
+  PROTECTED="$WORK/protected"
+  mkrepo_default "$PROTECTED" trunk   # stays checked out on trunk == its default
+
+  THROWAWAY="$WORK/tmp-throwaway"
+  git init -q -b scratch123 "$THROWAWAY"   # deliberately NOT 'main' or 'trunk'
+  git -C "$THROWAWAY" config user.email tester@example.com
+  git -C "$THROWAWAY" config user.name Tester
+  git -C "$THROWAWAY" config commit.gpgsign false
+
+  run agent_session_runs_live "$PROTECTED" "$THROWAWAY" 'git commit -q --allow-empty -m wip'
+
+  [ "$status" -eq 0 ] || { echo "expected allow (commit lands in $THROWAWAY, not $PROTECTED); got status=$status output=$output"; return 1; }
+}
+
+@test "REQ-480: positive control — a commit whose live cwd IS the protected repo's default branch is still denied" {
+  # Same divergent-payload shape as above, but this time the session's live
+  # cwd (.cwd) really is the protected repo, still on its default branch. The
+  # fix must not turn into fail-open: the genuine case is still blocked.
+  PROTECTED="$WORK/protected"
+  mkrepo_default "$PROTECTED" trunk
+
+  run agent_session_runs_live "$WORK" "$PROTECTED" 'git commit -q --allow-empty -m wip'
+
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+  grep -qF "trunk" <<<"$output"
 }

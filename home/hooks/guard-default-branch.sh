@@ -47,7 +47,17 @@ hook_require_jq guard-default-branch || exit 0
 cmd="$(hook_json_str "$input" '.tool_input.command')"
 [ -n "$cmd" ] || exit 0
 
-cwd="$PWD"
+# The hook process's OWN cwd is not necessarily where the command is about to
+# run: Claude Code spawns each hook fresh, while the Bash tool's shell -- and
+# any `cd` an earlier command left it on -- persists across the session. The
+# hook payload carries that live cwd as `.cwd` (the same field session-context.sh
+# already reads, for the same reason); trusting $PWD instead judges the
+# command against the wrong repository whenever the two have diverged, and it
+# is wrong in the SAME direction every time: it blames whatever repo happened
+# to spawn the hook -- default branch and all -- for a commit that actually
+# lands somewhere else entirely.
+cwd="$(hook_json_str "$input" '.cwd')"
+[ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 branch=""
 # The branch an earlier `git switch`/`checkout` on this same line would leave us
 # on, and the toplevel it applies to. Deliberately two scalars rather than an
