@@ -76,11 +76,18 @@ A claim becomes **stale** when its runner stops without finishing (crash, timeou
 To reclaim stale Stories, a periodic supervisor (or the start of a new drain) can run:
 
 ```sh
-# Find all Stories stale beyond 60 min
-for id in $(scripts/boards/port.sh query_stale_claims 60); do
-  # Return them to the ready pool
+# Find all Stories stale beyond 60 min. Capture into a variable first --
+# piping or process-substituting straight into the `while` loop discards
+# query_stale_claims's exit code, so a board error (anything other than 0)
+# silently reads as "no stale claims" (board-ops.md § Stale-claim detection
+# and reclamation fixes the same bug for the drain's own reclamation path).
+stale_claims="$(scripts/boards/port.sh query_stale_claims 60)" \
+  || { echo "STOP: query_stale_claims failed, cannot verify stale claims" >&2; exit 2; }
+while IFS= read -r id; do
+  [[ "$id" =~ ^[0-9]+$ ]] || continue   # banner text is not an id
+  # Return it to the ready pool
   scripts/boards/port.sh update_item "$id" --state New
-done
+done <<<"$stale_claims"
 ```
 
 After reclamation, the Story is back in `New` state, unassigned, and eligible for any runner to claim.

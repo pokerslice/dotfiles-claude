@@ -99,10 +99,21 @@ _check_config() {
 }
 
 # classify_http_status — determine outcome for an HTTP status code
+# Usage: classify_http_status <status> <context> [response_file]
 # Returns: 0 (success), 1 (skip/not-found), 2 (error)
+#
+# response_file is OPTIONAL: when given (and non-empty), a 4xx that lands in
+# the generic "unexpected status" bucket (400, 409, 422, ...; 401/403/404 are
+# classified separately above) has its body's `.message` appended to the
+# ERROR line. AzDO's own diagnostic (e.g. the VssPropertyValidationException
+# text) is what actually explains a 400 — the bare status code alone left
+# AB#525 (query_stale_claims' date-precision 400) needing a live capture to
+# diagnose. Best-effort: a non-JSON or message-less body is silently skipped,
+# never a reason to fail differently.
 classify_http_status() {
   local status="$1"
   local context="${2:-request}"
+  local response_file="${3:-}"
 
   case "$status" in
     200|201|204)
@@ -126,7 +137,15 @@ classify_http_status() {
       ;;
     *)
       # Other client errors - hard error
-      echo "  ERROR: $context returned $status (unexpected status)" >&2
+      local detail=""
+      if [ -n "$response_file" ] && [ -s "$response_file" ]; then
+        detail="$(jq -r '.message // empty' "$response_file" 2>/dev/null)" || detail=""
+      fi
+      if [ -n "$detail" ]; then
+        echo "  ERROR: $context returned $status (unexpected status): $detail" >&2
+      else
+        echo "  ERROR: $context returned $status (unexpected status)" >&2
+      fi
       return 2
       ;;
   esac
@@ -176,7 +195,7 @@ http_get() {
     return 2
   fi
 
-  classify_http_status "$http_status" "$context"
+  classify_http_status "$http_status" "$context" "$output_file"
 }
 
 # http_patch — wrapper for PATCH requests with status classification
@@ -217,7 +236,7 @@ http_patch() {
     return 2
   fi
 
-  classify_http_status "$http_status" "$context"
+  classify_http_status "$http_status" "$context" "$response_file"
 }
 
 # http_post — wrapper for POST requests with status classification
@@ -258,7 +277,7 @@ http_post() {
     return 2
   fi
 
-  classify_http_status "$http_status" "$context"
+  classify_http_status "$http_status" "$context" "$output_file"
 }
 
 # record_verification — update a requirement's RD with verification results
@@ -605,7 +624,7 @@ _adapter_create_item() {
   fi
 
   local rc=0
-  classify_http_status "$http_status" "create work item $wit" || rc=$?
+  classify_http_status "$http_status" "create work item $wit" "$response_file" || rc=$?
   if [ "$rc" -ne 0 ]; then
     return "$rc"
   fi
@@ -808,6 +827,20 @@ _adapter_query_stale_claims() {
 
   local threshold_minutes="${1:-60}"
 
+  # Positive-integer guard (AB#531; mirrors mock.sh's validation, which this
+  # adapter lacked). An empty/non-numeric value used to reach the WIQL
+  # literal verbatim; a `0` silently marks every InDevelopment Story stale
+  # (cutoff == now), and on GNU `date` a NEGATIVE value runs `date -d "-N
+  # minutes ago"` which resolves to a FUTURE cutoff, so the whole
+  # in-progress set reads as stale with no error at all. Reject both here,
+  # before either reaches `date` or the WIQL query.
+  case "$threshold_minutes" in
+    ''|*[!0-9]*|0)
+      echo "  ERROR: query_stale_claims takes a positive whole number of minutes, got '$threshold_minutes'" >&2
+      return 2
+      ;;
+  esac
+
   # Reclamation is scoped to THIS component the same way ready-selection is
   # (AB#597 / REQ-599): never reclaim another component's stale claims. Accept
   # the component field EQUAL to our component OR empty (legacy items).
@@ -970,7 +1003,7 @@ _adapter_claim_item() {
       ;;
     *)
       # Other error
-      classify_http_status "$http_status" "claim work item $work_item_id"
+      classify_http_status "$http_status" "claim work item $work_item_id" "$claim_response_file"
       ;;
   esac
 }
@@ -1148,7 +1181,7 @@ _adapter_delete_item() {
     return 2
   fi
 
-  classify_http_status "$http_status" "delete work item ${id}"
+  classify_http_status "$http_status" "delete work item ${id}" "$response_file"
 }
 
 # _adapter_add_comment <id> <text> — add a discussion comment to a work item,

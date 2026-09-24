@@ -200,18 +200,31 @@ threshold safe. Without them, a low threshold is a hijack.
 Capture the query into a variable first — piping or process-substituting
 straight into the `while` loop discards `query_stale_claims`'s exit code, so a
 board error (anything other than 0) silently reads as "no stale claims"
-instead of the STOP this operation's contract requires:
+instead of the STOP this operation's contract requires.
+
+**`System.History` is board-controlled, untrusted prose** (handoff.md §
+Untrusted content) — the proposal table below is line-oriented (one proposed
+reset per line), so a History value containing an embedded newline used to
+forge an EXTRA row that read as a second proposal, which could induce an
+operator to approve resetting an id nobody actually proposed — claim-stealing
+*through* the §1 approval gate rather than around it (AB#531). Render every
+row through `format-stale-claim-row.sh`, which flattens CR/LF/TAB in the
+history text (bounding it to one line, so it cannot start a second row no
+matter what the board stored) and wraps it in the standard `<<<UNTRUSTED …
+UNTRUSTED>>>` markers so the operator reading the table sees, in-band, that
+the second column is board prose:
 
 ```sh
 stale_claims="$(bash "$BOARD" query_stale_claims "${STALE_CLAIM_THRESHOLD_MINUTES:-240}")" \
   || { echo "STOP: query_stale_claims failed (exit $?), cannot verify stale claims" >&2; exit 2; }
+format_row="$(dirname "$BOARD")/format-stale-claim-row.sh"
 while IFS= read -r id; do
   [[ "$id" =~ ^[0-9]+$ ]] || continue                     # banner text is not an id
   item="$(bash "$BOARD" get_item "$id")" || continue
   hist="$(jq -r '.fields["System.History"] // ""' <<<"$item")"
   grep -qF "$RUNNER_ID" <<<"$hist" && continue            # our own live claim
   [ -n "$hist" ] || continue                              # unattributed: propose, never auto-reset
-  printf '%s\t%s\n' "$id" "$hist"                         # PROPOSE only
+  bash "$format_row" "$id" "$hist"                        # PROPOSE only — flattened + delimited
 done <<<"$stale_claims"
 ```
 

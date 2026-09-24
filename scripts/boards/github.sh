@@ -446,6 +446,22 @@ _adapter_claim_item() {
 _adapter_query_stale_claims() {
   _gh_check_config || return 2
   local minutes="${1:-60}"
+
+  # Positive-integer guard (AB#531; mirrors mock.sh's validation, which this
+  # adapter lacked). An empty/non-numeric value used to reach `date`
+  # verbatim; a `0` silently marks every storyInProgress item stale (cutoff
+  # == now), and on GNU `date` a NEGATIVE value runs `date -d "-N minutes
+  # ago"`, which resolves to a FUTURE cutoff, so the whole in-progress set
+  # reads as stale with no error at all. Reject both here, before either
+  # reaches `date` or the DRY-RUN short-circuit below (so a misconfigured
+  # threshold is caught even with no live credentials).
+  case "$minutes" in
+    ''|*[!0-9]*|0)
+      echo "  ERROR: query_stale_claims takes a positive whole number of minutes, got '$minutes'" >&2
+      return 2
+      ;;
+  esac
+
   if [ "$_GH_MODE" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would query stale claims (State=$STATE_STORY_IN_PROGRESS, >${minutes}m)" >&2
     return 0
