@@ -405,6 +405,76 @@ with_timeout() {
   ! echo "$output" | grep -qi '"outcome"'
 }
 
+@test "REQ-553: landing takes a mutex — a land cannot proceed while another holds it, and nothing lands" {
+  mock_only "the landing mutex guards the simulated platform's shared state file"
+  mock_seed
+  mock_patch '.branches = ["main","feat/held"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/held --base main --title "T" --body-file "$TMP/body.md")"
+  mock_reset_attempts
+
+  # Stand in for a concurrent lander that already holds the mutex.
+  mkdir "$FORGE_MOCK_STATE.land.lock"
+
+  # With the holder in place this land must block on the lock and give up rather
+  # than land. A short budget so the test does not wait the whole ceiling.
+  FORGE_MOCK_LAND_LOCK_TRIES=2 run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -ne 0 ]
+  echo "$output" | grep -qi "held by another runner"
+  # Nothing landed: still open, tip unmoved, and the platform recorded no land.
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+  [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "tip-0" ]
+  [[ "$(mock_attempt_ops)" != *"land"* ]]
+
+  # The holder finishes; the mutex frees; the same land now serializes behind it,
+  # sees the still-open proposal, and lands — moving the tip exactly once.
+  rmdir "$FORGE_MOCK_STATE.land.lock"
+  run bash "$PORT" land_proposal "$id" --strategy squash
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.outcome' <<<"$(payload)")" = "landed" ]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+  [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "tip-1" ]
+}
+
+@test "REQ-553: two racing lands of one proposal serialize — one wins, the other re-gates and does not double-land" {
+  mock_only "the race is against the simulated platform's shared state file"
+  mock_seed
+  mock_patch '.branches = ["main","feat/race"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/race --base main --title "T" --body-file "$TMP/body.md")"
+  mock_reset_attempts
+
+  # Two integrates hit the platform at once. Without the mutex both read the
+  # proposal "open", both pass the gate, and both land — a double-land. Under it
+  # the loser acquires only after the winner merged, sees the advanced state, and
+  # re-gates ("not open — refusing to land").
+  bash "$PORT" land_proposal "$id" --strategy squash >"$TMP/a.out" 2>&1 &
+  a=$!
+  bash "$PORT" land_proposal "$id" --strategy squash >"$TMP/b.out" 2>&1 &
+  b=$!
+  rc_a=0; wait "$a" || rc_a=$?
+  rc_b=0; wait "$b" || rc_b=$?
+  echo "a(rc=$rc_a):"; cat "$TMP/a.out"
+  echo "b(rc=$rc_b):"; cat "$TMP/b.out"
+
+  # Exactly one process reported a landed outcome, and exactly one exited 0.
+  landed=0
+  if grep -q '"outcome"' "$TMP/a.out"; then landed=$((landed + 1)); fi
+  if grep -q '"outcome"' "$TMP/b.out"; then landed=$((landed + 1)); fi
+  [ "$landed" -eq 1 ]
+  ok=0
+  if [ "$rc_a" -eq 0 ]; then ok=$((ok + 1)); fi
+  if [ "$rc_b" -eq 0 ]; then ok=$((ok + 1)); fi
+  [ "$ok" -eq 1 ]
+
+  # The loser re-gated on the advanced state instead of double-landing.
+  cat "$TMP/a.out" "$TMP/b.out" | grep -qi "not open — refusing to land"
+
+  # The platform merged the proposal once and moved the target branch once.
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+  [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "tip-1" ]
+}
+
 @test "REQ-511: a proposal that is not green is refused, and nothing is landed" {
   mock_only "needs controlled check and review verdicts"
   mock_seed

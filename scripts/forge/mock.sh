@@ -35,13 +35,16 @@
 # FORGE_MOCK_IDENTITY_REJECTED=1 simulates an identity the platform REFUSES,
 # which must stay a hard failure and must never degrade into no-write.
 #
-# KNOWN LIMITATION: the state file is rewritten read-then-write with no
-# locking, so two concurrent runs against the same state can interleave. The
-# simulated platform models licence gating, branch protection and a branch tip
-# that MOVES when something merges into it — but not concurrency. The
-# integration queue (scripts/forge/queue.sh) holds its own mkdir lock around
-# its own state, which is what makes parallel enqueues safe; rehearsing racing
-# LANDINGS against this simulated platform still needs a lock added here first.
+# CONCURRENCY: most state writes are rewritten read-then-write with no locking,
+# so two concurrent runs against the same state can still interleave. The one
+# exception is LANDING: land is a check-then-act (read "open", enforce branch
+# protection, mark merged, MOVE the target branch), so it runs under a mkdir
+# mutex beside the state file (see the landing-mutex note below) — the same
+# atomic primitive the integration queue (scripts/forge/queue.sh) locks its own
+# state with. Serialized lands are what makes racing integrates rehearsable
+# offline: one wins, the loser reads the advanced tip and re-gates rather than
+# double-landing. The simulated platform models licence gating, branch
+# protection and a branch tip that MOVES when something merges into it.
 set -euo pipefail
 
 _MOCK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -344,8 +347,72 @@ _mockapi_proposal() {
   _mock_jq --arg id "$id" '.proposals[$id]'
 }
 
+# -----------------------------------------------------------------------------
+# Landing mutex
+# -----------------------------------------------------------------------------
+#
+# The state file is rewritten read-then-write (see _mock_update), so the land
+# critical section — read a proposal's state, enforce branch protection, mark it
+# merged, and MOVE the target branch — is a check-then-act. Two concurrent lands
+# with no lock both read "open", both pass the gate, and both advance the target
+# branch: a double-land, the exact race the integration queue exists to prevent
+# and that could not be rehearsed offline until this platform grew a lock.
+#
+# The lock is a directory beside the state file, taken with mkdir — the same
+# atomic primitive scripts/forge/queue.sh locks its own state with, because
+# there is no flock on macOS. Held across the whole critical section, it makes
+# the loser acquire only after the winner has merged and advanced the tip, so it
+# reads the advanced state and re-gates on it (the proposal is no longer "open")
+# instead of double-landing. FORGE_MOCK_LAND_LOCK_TRIES bounds the wait, mkdir
+# attempts 0.05s apart, so a stuck holder cannot block a run forever.
+_MOCK_LAND_LOCK=""
+
+_mock_land_lock() {
+  local lock tries i
+  lock="$(_mock_state_path).land.lock"
+  tries="${FORGE_MOCK_LAND_LOCK_TRIES:-600}"
+  case "$tries" in
+    ''|*[!0-9]*) echo "ERROR: FORGE_MOCK_LAND_LOCK_TRIES must be a positive integer" >&2; return 1 ;;
+  esac
+  mkdir -p "$(dirname "$lock")"
+  i=0
+  while ! mkdir "$lock" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge "$tries" ]; then
+      echo "  mock-platform: landing is held by another runner: $lock" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  _MOCK_LAND_LOCK="$lock"
+  return 0
+}
+
+_mock_land_unlock() {
+  [ -n "$_MOCK_LAND_LOCK" ] || return 0
+  rmdir "$_MOCK_LAND_LOCK" 2>/dev/null || true
+  _MOCK_LAND_LOCK=""
+  return 0
+}
+
 _mockapi_land() {
   _mockapi_auth || return $?
+  # Serialize the check-then-act land critical section under the landing mutex
+  # (see the note above): the read of "open" and the write of "merged" must not
+  # straddle another lander's write, or both would land and the target branch
+  # would advance twice.
+  _mock_land_lock || return 1
+  local rc=0
+  _mockapi_land_locked "$@" || rc=$?
+  _mock_land_unlock
+  return "$rc"
+}
+
+# _mockapi_land_locked — the land critical section, run while the landing mutex
+# is held. Everything that reads the proposal's state and then mutates it lives
+# here, so a second lander sees the merged state and re-gates instead of
+# double-landing.
+_mockapi_land_locked() {
   local id="$1" strategy="$2" enqueue="$3"
   if [ "$enqueue" = "1" ]; then
     _mockapi_record enqueue "$id strategy=$strategy"
