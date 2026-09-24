@@ -65,17 +65,25 @@
 #   HOME (and the matching XDG/GNUPG vars), so file-backed credentials reached
 #   through $HOME — gh's config/keyring, ~/.azure, ~/.ssh, ~/.claude/secrets.env
 #   — are unreachable and `gh auth status` FAILS inside the gate. On macOS the
-#   gate additionally runs under sandbox-exec, which DENIES filesystem read/write
-#   to the operator's real credential directories by ABSOLUTE path too. Where no
-#   mechanism is available (or FORGE_QUEUE_CONTAINMENT=none) the queue FAILS
-#   CLOSED to serialized — a gate then runs only its OWN change's code — and
-#   says so; it never silently runs a batch uncontained. See
-#   _queue_containment_mechanism and change-flow.md § The integration queue.
+#   gate additionally runs under sandbox-exec (Apple-deprecated but functional;
+#   throwaway-home is the floor, sandbox-exec the strengthened layer), which
+#   DENIES read/write to the operator's real credential stores by ABSOLUTE path —
+#   the primary creds AND the secondary file-backed stores (git credential.helper
+#   =store PATs, npm/docker/kube/pypi/terraform, netrc, the keychain DB file); see
+#   _queue_sandbox_profile. Where no mechanism is available (or
+#   FORGE_QUEUE_CONTAINMENT=none) the queue FAILS CLOSED to serialized — a gate
+#   then runs only its OWN change's code — and says so; it never silently runs a
+#   batch uncontained. See change-flow.md § The integration queue.
 #   WHAT IT STILL DOES NOT: containment bounds what the gate can READ; it is not
 #   a full jail. sandbox-exec uses `(allow default)`, so only the enumerated
-#   credential paths are denied — the rest of the filesystem, the network and
-#   the process table are not. Under throwaway-home ALONE (no sandbox-exec) a
-#   gate that hardcodes the operator's real home PATH can still reach it.
+#   stores are denied — the rest of the filesystem, the network, the process
+#   table and securityd/keychain-over-mach are not. Under throwaway-home ALONE
+#   (no sandbox-exec, i.e. off macOS) only the $HOME-relative route is closed, and
+#   that bypass is TRIVIAL AND UNIVERSAL, not a corner case: a gate needs no
+#   hardcoded path — any passwd-DB home resolution (getpwuid/getent, ssh's own
+#   lookup, python expanduser) returns the real home generically, and an absolute
+#   read from there is not blocked. Off macOS, treat throwaway-home as "secrets
+#   are not hidden from a gate that wants them" and queue accordingly.
 #
 # It is a scrub PLUS containment, still NOT a jail. Queue only changes you would
 # be willing to run.
@@ -1059,28 +1067,100 @@ _queue_contain_home_seed() {
   return 0
 }
 
-# _queue_sandbox_profile — an SBPL profile (stdout) that allows everything by
-# default but DENIES the operator's real credential directories. $HOME is
-# canonicalised to its PHYSICAL path first: macOS resolves sandbox subpaths
-# through symlinks (/var -> /private/var), so a rule written against a symlinked
-# path would silently match nothing.
+# _queue_sbpl_quote <string> — emit an SBPL double-quoted string literal with the
+# backslash and double-quote escaped. A home path with a `"` in it would
+# otherwise malform the profile (sandbox-exec then fails to a parse error, which
+# is fail-to-error, not fail-open-to-under-scope — but escaping keeps it valid).
+_queue_sbpl_quote() {
+  local str="$1"
+  str="${str//\\/\\\\}"
+  str="${str//\"/\\\"}"
+  printf '"%s"' "$str"
+}
+
+# _queue_realpath <path> — best-effort PHYSICAL path of $1 on stdout, empty if it
+# does not exist. macOS resolves sandbox subpaths through symlinks, so a DENIED
+# store that is itself a symlink (e.g. ~/.ssh -> /Volumes/secure/ssh) is matched
+# by the symlink TARGET, not the link path (security review LOW C). Resolving
+# each denied store and denying its target too closes that.
+_queue_realpath() {
+  local p="$1" d b t
+  if [ -d "$p" ]; then
+    (cd "$p" 2>/dev/null && pwd -P) || true
+    return 0
+  fi
+  [ -e "$p" ] || [ -L "$p" ] || return 0
+  d="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 0
+  b="$(basename "$p")"
+  if [ -L "$d/$b" ]; then
+    t="$(readlink "$d/$b" 2>/dev/null || true)"
+    case "$t" in
+      /*) printf '%s\n' "$t" ;;
+      ?*) printf '%s\n' "$d/$t" ;;
+      *)  printf '%s\n' "$d/$b" ;;
+    esac
+  else
+    printf '%s\n' "$d/$b"
+  fi
+}
+
+# _queue_sandbox_profile — an SBPL profile (stdout): `(allow default)` then DENY
+# read/write to the operator's file-backed credential stores. `(allow default)`
+# is by design permissive — this is defence-in-depth over the throwaway HOME, not
+# a jail — so the deny list is the whole of the containment sandbox-exec adds, and
+# it has to be COMPLETE for the stores that (allow default) would otherwise leave
+# reachable. It covers the primary creds (ssh/gh/aws/azure/gnupg/gcloud/claude)
+# AND the secondary file-backed stores a gate could read without knowing any path
+# — git's credential.helper=store (PLAINTEXT PATs), npm, docker, kube, pypi,
+# terraform, netrc — plus the login keychain DB file (security review MEDIUM A).
+#
+# Denied under BOTH the invocation $HOME and the passwd-DB home (what
+# getpwuid/getent return). They coincide in production, but a gate resolves the
+# real home GENERICALLY (getpwuid, ssh's own resolution, python expanduser) — no
+# hardcoding — so if the two ever differ, covering only $HOME would be dodged by
+# resolving through the passwd DB. Every path is canonicalised (macOS matches
+# sandbox subpaths through symlinks: /var -> /private/var), and each store's
+# symlink TARGET is denied too (see _queue_realpath).
+#
+# securityd/keychain access over the mach bootstrap is NOT denied — that is
+# out of scope for an (allow default) profile and stated as such in change-flow.md.
 _queue_sandbox_profile() {
-  local h
-  h="$(cd "$HOME" 2>/dev/null && pwd -P)" || h="$HOME"
-  [ -n "$h" ] || h="$HOME"
-  cat <<PROFILE
-(version 1)
-(allow default)
-(deny file-read* file-write*
-  (subpath "${h}/.ssh")
-  (subpath "${h}/.claude")
-  (subpath "${h}/.azure")
-  (subpath "${h}/.aws")
-  (subpath "${h}/.gnupg")
-  (subpath "${h}/.config/gh")
-  (subpath "${h}/.config/gcloud")
-  (literal "${h}/.netrc"))
-PROFILE
+  local -a rels=(
+    .ssh .claude .azure .aws .gnupg
+    .config/gh .config/gcloud
+    .git-credentials .config/git/credentials
+    .npmrc .docker/config.json .kube/config .pypirc .terraform.d
+    .netrc Library/Keychains
+  )
+  local -a homes=()
+  local ch ph
+  ch="$(cd "$HOME" 2>/dev/null && pwd -P)" || ch="$HOME"
+  [ -n "$ch" ] && homes+=("$ch")
+  ph="$(eval echo "~$(id -un 2>/dev/null || true)" 2>/dev/null || true)"
+  if [ -n "$ph" ] && [ "${ph#\~}" = "$ph" ]; then
+    ph="$(cd "$ph" 2>/dev/null && pwd -P)" || ph=""
+    [ -n "$ph" ] && [ "$ph" != "$ch" ] && homes+=("$ph")
+  fi
+  # Never emit a bare `(deny file-read* file-write*)` with no filter — that would
+  # deny ALL file access and break the gate. If no home resolved (HOME unset),
+  # fall back to a harmless sentinel so the deny stays scoped.
+  [ "${#homes[@]}" -eq 0 ] && homes+=("/nonexistent-home")
+
+  printf '(version 1)\n'
+  printf '(allow default)\n'
+  printf '(deny file-read* file-write*\n'
+  local home rel abs resolved
+  for home in "${homes[@]}"; do
+    for rel in "${rels[@]}"; do
+      abs="$home/$rel"
+      printf '  (subpath %s)\n' "$(_queue_sbpl_quote "$abs")"
+      resolved="$(_queue_realpath "$abs")"
+      if [ -n "$resolved" ] && [ "$resolved" != "$abs" ]; then
+        printf '  (subpath %s)\n' "$(_queue_sbpl_quote "$resolved")"
+      fi
+    done
+  done
+  printf ')\n'
 }
 
 # _queue_gate_set <purpose> <base> <id>... — build the prospective merged result

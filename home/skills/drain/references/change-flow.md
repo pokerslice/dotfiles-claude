@@ -448,9 +448,19 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
 - **`FORGE_QUEUE_CONTAINMENT`** — the mechanism, declared and announced. Values:
   - **`sandbox-exec`** (auto-selected on macOS) — throwaway `HOME` **plus**
     `/usr/bin/sandbox-exec` with a profile that `(allow default)` then **denies
-    read/write to your real credential dirs by ABSOLUTE path** (`~/.ssh`,
-    `~/.claude`, `~/.azure`, `~/.aws`, `~/.gnupg`, `~/.config/gh`,
-    `~/.config/gcloud`, `~/.netrc`). This closes the residual below.
+    read/write to your real credential stores by ABSOLUTE path**: the primary
+    creds (`~/.ssh`, `~/.claude`, `~/.azure`, `~/.aws`, `~/.gnupg`, `~/.config/gh`,
+    `~/.config/gcloud`, `~/.netrc`) **and** the secondary file-backed stores a
+    gate could read without knowing any path — `~/.git-credentials` and
+    `~/.config/git/credentials` (`credential.helper=store` PLAINTEXT PATs),
+    `~/.npmrc`, `~/.docker/config.json`, `~/.kube/config`, `~/.pypirc`,
+    `~/.terraform.d/`, plus the login keychain DB file `~/Library/Keychains`.
+    The deny is applied under both your `$HOME` and your passwd-DB home, each
+    canonicalised, and each store's symlink target denied too. `sandbox-exec` is
+    Apple-**deprecated but functional**; it is the strengthened layer, not the
+    floor — **`throwaway-home` is the floor** and is what a future container/
+    namespace mechanism would replace on other platforms. This closes the
+    non-macOS residual below.
   - **`throwaway-home`** (auto-selected off macOS) — throwaway `HOME` only.
   - **`none`** — no containment. The queue **FAILS CLOSED to `serialized`** (each
     gate then runs only its own change's code) and announces it loudly; it never
@@ -463,12 +473,21 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
 
   **What containment does NOT do** — honesty, same discipline as the scrub:
   - It bounds what the gate can **read**; it is **not a jail**. `sandbox-exec`
-    uses `(allow default)`, so only the enumerated credential paths are denied —
-    the rest of the filesystem, the **network**, and the process table are not.
-  - Under **`throwaway-home` alone** (no `sandbox-exec`, i.e. off macOS), a gate
-    that **hardcodes your real home path** (`/home/you/.ssh/...`) can still reach
-    it — only the `$HOME`-relative route is closed. `sandbox-exec` closes this
-    too; nothing on a non-macOS host currently does.
+    uses `(allow default)`, so only the enumerated stores are denied — the rest
+    of the filesystem, the **network**, and the process table are not. The
+    **macOS login keychain over securityd** (the mach bootstrap, as opposed to
+    the `~/Library/Keychains` DB file, which IS denied) is out of scope for an
+    `(allow default)` profile; most keychain items are ACL-gated, and the tokens
+    this feature is about are file-backed and covered above.
+  - Under **`throwaway-home` alone** (no `sandbox-exec`, i.e. off macOS), only the
+    **`$HOME`-relative** route is closed. This bypass is **trivial and universal,
+    not a corner case**: a gate does not need to hardcode anything — **any
+    passwd-DB home resolution** (`getpwuid`/`getent`, `ssh`'s own home lookup,
+    Python's `os.path.expanduser`/`pwd.getpwuid`) returns your real home
+    generically, and an absolute read from there is not blocked. `sandbox-exec`
+    closes it (it denies by absolute path); **nothing on a non-macOS host
+    currently does** — so off macOS, treat `throwaway-home` as "secrets are not
+    hidden from a gate that wants them", and queue accordingly.
   - It does not make the gate **safe** to run arbitrary code — **queue only
     changes you would be willing to run.**
 - **The gate must be HOST-VALID and NON-SELF-REFERENTIAL.** The tracked default

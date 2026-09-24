@@ -1114,6 +1114,9 @@ printf 'home=%s\n' "$HOME" >>"$GATE_LOG"
 printf 'claude=%s\n' "$(cat "$HOME/.claude/canary" 2>/dev/null || echo absent)" >>"$GATE_LOG"
 printf 'abs=%s\n' "$(cat "$REAL_HOME/.claude/canary" 2>/dev/null || echo absent)" >>"$GATE_LOG"
 printf 'ghhosts=%s\n' "$(cat "$HOME/.config/gh/hosts.yml" 2>/dev/null || echo absent)" >>"$GATE_LOG"
+# A gate resolves the real home GENERICALLY, no hardcoding: this reads the
+# credential.helper=store PAT by absolute path, the getpwuid exploit's payload.
+printf 'gitcred=%s\n' "$(cat "$REAL_HOME/.git-credentials" 2>/dev/null || echo absent)" >>"$GATE_LOG"
 if command -v gh >/dev/null 2>&1; then
   gh auth status >/dev/null 2>&1; printf 'ghauth_rc=%s\n' "$?" >>"$GATE_LOG"
 else
@@ -1129,6 +1132,7 @@ plant_creds() {
   mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/.config/gh"
   printf 'TOP-SECRET-CANARY\n' >"$FAKE_HOME/.claude/canary"
   printf 'github.com:\n  oauth_token: ghsecret-canary\n' >"$FAKE_HOME/.config/gh/hosts.yml"
+  printf 'https://x-access-token:PLAINTEXT-PAT-CANARY@github.com\n' >"$FAKE_HOME/.git-credentials"
 }
 
 @test "AB#552: throwaway HOME hides \$HOME-backed creds and gh auth from the gate" {
@@ -1184,8 +1188,12 @@ plant_creds() {
   grep -qx "claude=absent" "$GATE_LOG"
   grep -qx "abs=absent" "$GATE_LOG"
   grep -qx "ghhosts=absent" "$GATE_LOG"
+  # MEDIUM A: the secondary file-backed store (git credential.helper=store PAT),
+  # reachable by absolute path under (allow default), is denied too.
+  grep -qx "gitcred=absent" "$GATE_LOG"
   ! grep -q "TOP-SECRET-CANARY" "$GATE_LOG"
   ! grep -q "ghsecret-canary" "$GATE_LOG"
+  ! grep -q "PLAINTEXT-PAT-CANARY" "$GATE_LOG"
 }
 
 @test "AB#552: with containment declined (none) creds ARE readable and the queue serializes with a warning" {
@@ -1211,6 +1219,9 @@ plant_creds() {
   grep -qx "home=$FAKE_HOME" "$GATE_LOG"
   grep -qx "claude=TOP-SECRET-CANARY" "$GATE_LOG"
   grep -q "ghsecret-canary" "$GATE_LOG"
+  # RED half of the git-credentials pairing (MEDIUM A): uncontained, the PAT IS
+  # readable — so the sandbox-exec "gitcred=absent" green above is not vacuous.
+  grep -q "PLAINTEXT-PAT-CANARY" "$GATE_LOG"
 
   # FAIL CLOSED: batching declared, but with no containment the queue serialized
   # (2 gate runs, one per change — not 1 batched run) and said so loudly.
