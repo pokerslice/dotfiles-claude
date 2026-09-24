@@ -42,7 +42,9 @@
 #       depend on the reverted implementation, so its green run is not evidence
 #   64  usage error
 #   65  cannot run (fail closed): not a worktree, base does not resolve, an
-#       --impl path is absent on the branch, or the snapshot/restore failed
+#       --impl path is absent on the branch, the snapshot/restore failed, or the
+#       test command itself could not execute (exit 126/127 — its runner is not
+#       on PATH), which is a missing tool, not evidence the test failed (AB#621)
 
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "falsify.sh requires bash (run with bash or from a bash shell)" >&2
@@ -178,6 +180,21 @@ _fal_rc=$?
 set -e
 
 _fal_out_tail="$(tail -n 20 "$_fal_snap/test.out" 2>/dev/null || true)"
+
+# A test command that could not EXECUTE produced no evidence. 127 (command not
+# found) and 126 (found, not executable) are exactly what a clean clone reports
+# when the test runner — bats, jq — is not on PATH; treating that non-zero exit
+# as "the test failed on base" would manufacture a green falsification out of a
+# missing tool, the precise false positive this script exists to prevent
+# (AB#621). Fail closed through the existing "cannot run" exit (65), never
+# "falsified". A genuine test that happens to exit 126/127 is indistinguishable
+# from a missing runner here, and refusing to call an ambiguous exit "evidence"
+# is the safe direction.
+if [ "$_fal_rc" -eq 126 ] || [ "$_fal_rc" -eq 127 ]; then
+  _fal_announce "last lines of its output on base:"
+  while IFS= read -r _l; do [ -n "$_l" ] && _fal_announce "  | $_l"; done <<<"$_fal_out_tail"
+  _fal_stop "the test command exited ${_fal_rc} (command not found / not executable) — its runner is missing, so its non-zero exit is not evidence the test failed"
+fi
 
 _fal_impls_json="$(printf '%s\n' "${_fal_impls[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
 
