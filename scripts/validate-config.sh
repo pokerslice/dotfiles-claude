@@ -308,11 +308,11 @@ process_profile_missing_keys() {
 f="scripts/boards/default-process.json"
 if [ -f "$f" ]; then
   if json_file_valid "$f"; then
-    missing="$(process_profile_missing_keys "$f")"
-    if [ -z "$missing" ]; then
+    missing_keys_str="$(process_profile_missing_keys "$f")"
+    if [ -z "$missing_keys_str" ]; then
       echo "ok:   $f"
     else
-      echo "FAIL: $f missing keys: $missing"
+      echo "FAIL: $f missing keys: $missing_keys_str"
       fail=1
     fi
   else
@@ -328,11 +328,11 @@ fi
 if [ -f "board-process.json" ]; then
   f="board-process.json"
   if json_file_valid "$f"; then
-    missing="$(process_profile_missing_keys "$f")"
-    if [ -z "$missing" ]; then
+    missing_keys_str="$(process_profile_missing_keys "$f")"
+    if [ -z "$missing_keys_str" ]; then
       echo "ok:   $f"
     else
-      echo "FAIL: $f missing keys: $missing"
+      echo "FAIL: $f missing keys: $missing_keys_str"
       fail=1
     fi
   else
