@@ -104,4 +104,4 @@ instead of === which will pass for null" is useful.
 
 ## Conventions
 This agent follows the shared consumption contract in
-[`docs/agent-conventions.md`](../../docs/agent-conventions.md).
+[`handoff.md`](../skills/drain/references/handoff.md).

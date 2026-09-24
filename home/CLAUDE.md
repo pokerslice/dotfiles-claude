@@ -13,7 +13,7 @@ Run the skill; never reconstruct a process from memory. Installed skills (`~/.cl
 - `new-wi` — start a work item on a clean, up-to-date default branch.
 
 Specialist agents live in `~/.claude/agents/`; the contract they all share is
-`docs/agent-conventions.md` in the dotfiles-claude repo.
+`home/skills/drain/references/handoff.md` in the dotfiles-claude repo.
 
 ## Tracked work
 A tracked work item, a change to a trust boundary (auth, payments, PII, data-access rules,
@@ -30,11 +30,11 @@ edit tools — the rule is identical but unenforced, so it is on you.
 - Never commit to or push the default branch — enforced by `guard-default-branch.sh`.
 - Always link a PR to its work item; tests are required for non-trivial changes.
 - Work-item sources in priority order: the board (`scripts/boards/port.sh`),
-  `docs/exec-plan.md` in the repo, then `~/projects/index.md`.
+  then `docs/exec-plan.md` in the repo.
 
 ## Context window
-Past ~60%, stop and write state plus the next action to `PROGRESS.md`; a resuming session
-reads that first.
+Past ~60%, stop and write state plus the next action to the memory system (or a plan file); a
+resuming session reads that first.
 
 ## Tool preferences
 - GitHub: `gh` CLI. Azure DevOps: the MCP server, or `az` CLI.

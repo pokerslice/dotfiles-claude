@@ -16,8 +16,8 @@ RETRO="${REPO_ROOT}/home/skills/retro/SKILL.md"
   grep -qi "git.*diff\|PR.*diff\|commits.*pull requests" "${RETRO}"
 }
 
-@test "REQ-276: /retro skill references work items and PROGRESS as evidence source" {
-  grep -qi "work.items.*PROGRESS\|PROGRESS.md" "${RETRO}"
+@test "REQ-276: /retro skill references work items and plan/memory hand-off state as evidence source" {
+  grep -qiE "work.items.*(plan|memory|hand-off)" "${RETRO}"
 }
 
 @test "REQ-276: /retro skill documents detecting repetitions" {

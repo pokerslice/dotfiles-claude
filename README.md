@@ -7,7 +7,7 @@ projects the authored config under `home/` into a real `~/.claude` directory via
 Runtime state (sessions, history, telemetry, caches) lives only in `~/.claude` and never
 enters git.
 
-See **[Team adoption and usage docs](docs/usage/README.md)** for install, workflows, and project integration guides.
+See **[Architecture](docs/architecture.md)** for the harness map and the **[Security model](docs/security.md)** for the Zero Trust controls (deny-by-default, sandboxing, observability/audit logging, enforced approval, supply-chain, incident response).
 
 ## Structure
 
@@ -39,8 +39,7 @@ dotfiles-claude/
 │                                    #   board-port and forge-port conformance suites)
 │
 └── templates/
-    ├── project-claude.md            # Starter .claude/CLAUDE.md for new repos
-    └── projects-index.md            # Cross-repo priority index for the /drain loop
+    └── project-claude.md            # Starter .claude/CLAUDE.md for new repos
 ```
 
 The transitional root `agents`, `hooks`, `skills` and `CLAUDE.md` symlinks are gone as of
@@ -241,7 +240,6 @@ as a known, deliberate limit rather than a bug to report:
 The `/drain` loop reads work-item sources in this order:
 1. **Azure DevOps** via MCP (`@tiberriver256/mcp-server-azure-devops`)
 2. **`docs/exec-plan.md`** in the current repo
-3. **`~/projects/index.md`** for cross-repo priority
 
 ## Platform ports
 
@@ -296,7 +294,7 @@ CI runs on every PR (`.github/workflows/ci.yml`) and gates merges on four checks
 
 | Check | What it guards |
 |-------|----------------|
-| ShellCheck | `scripts/*.sh` (incl. `install.sh`) and the deprecated `setup.sh`/`shell-sync.sh` are correct, portable bash |
+| ShellCheck | `scripts/**/*.sh` (incl. `install.sh`), `home/hooks/*.sh` and the git pre-commit hook are correct, portable bash |
 | Config & harness lint (`scripts/validate-config.sh`) | JSON parses; agents and skills carry `name` + `description`; dispatch tables route only to agents that exist; no machine-local keys in the shared settings; `home/CLAUDE.md` under its line cap; every hook executable, valid and shellcheck-clean; the generated README component inventory current; the forge contract is versioned and its capability keys match the dispatcher; no code-host access outside `scripts/forge/` |
 | BATS (`tests/requirements/`, `tests/harness/`) | the requirement-tagged behaviour tests and the harness tests pass |
 | gitleaks | no secret ever lands in the shared repo — a history scan plus a `--no-git` working-tree scan (example files anchored-allowlisted in `.gitleaks.toml`); a local `pre-commit` hook (`scripts/git-hooks/pre-commit`, wired by `install.sh` via `core.hooksPath`) runs the same scan on staged changes before a commit ever leaves the machine, and — because it's tracked tree code — runs on every commit git makes here once wired up, no re-`install.sh` needed after a normal `git pull`. **Known gap, stated plainly rather than left implicit:** `core.hooksPath` is one value shared by the whole repo (all branches, all worktrees), not a per-commit property; a worktree or branch checked out to a commit that predates this hook (or `install.sh` never having been run there) makes git silently run nothing — no warning, no block, no different from before AB#523. CI's two gitleaks scans are the backstop for exactly that gap. |

@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0   # full history so gitleaks can scan past commits
 
       - name: ShellCheck
-        run: shellcheck setup.sh shell-sync.sh scripts/git-hooks/pre-commit $(find scripts home/hooks -name '*.sh')
+        run: shellcheck scripts/git-hooks/pre-commit $(find scripts home/hooks -name '*.sh')
 
       - name: Validate config & agents
         run: bash scripts/validate-config.sh

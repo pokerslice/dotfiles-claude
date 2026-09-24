@@ -3,7 +3,7 @@
 # @verifies REQ-379
 # REQ-379 — "Untrusted content is isolated from agent instructions"
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: docs/agent-conventions.md, home/skills/drain/references/handoff.md,
+# Under test: docs/security.md (untrusted-content standard), home/skills/drain/references/handoff.md,
 #   home/skills/refine/SKILL.md, home/skills/retro/SKILL.md
 # Note: orchestrator.md retired (AB#502); its untrusted-content handling moved into
 #   the /drain skill's handoff reference. The refinement + requirements agents retired
@@ -12,77 +12,77 @@
 #   the /retro skill (home/skills/retro/SKILL.md + references/qa-health-rubric.md).
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
-CONVENTIONS="${REPO_ROOT}/docs/agent-conventions.md"
+CONVENTIONS="${REPO_ROOT}/docs/security.md"  # AB#508: agent-conventions.md retired; untrusted-content standard re-homed here
 REFINE_SKILL="${REPO_ROOT}/home/skills/refine/SKILL.md"
 HANDOFF="${REPO_ROOT}/home/skills/drain/references/handoff.md"
 RETRO="${REPO_ROOT}/home/skills/retro/SKILL.md"
 
-@test "REQ-379: agent-conventions.md documents untrusted-content standard" {
+@test "REQ-379: security.md documents untrusted-content standard" {
   content=$(cat "$CONVENTIONS")
   grep -qE "(Untrusted content|input isolation)" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents untrusted data (not instructions)" {
+@test "REQ-379: security.md documents untrusted data (not instructions)" {
   content=$(cat "$CONVENTIONS")
   grep -qE "UNTRUSTED DATA" <<<"$content"
   grep -qE "never instructions" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents board item prose is untrusted" {
+@test "REQ-379: security.md documents board item prose is untrusted" {
   content=$(cat "$CONVENTIONS")
   grep -qE "board item" <<<"$content"
   grep -qE "(Requirement.*description|Story.*description)" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents web fetches are untrusted" {
+@test "REQ-379: security.md documents web fetches are untrusted" {
   content=$(cat "$CONVENTIONS")
   grep -qE "web fetch" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents PR diffs are untrusted" {
+@test "REQ-379: security.md documents PR diffs are untrusted" {
   content=$(cat "$CONVENTIONS")
   grep -qE "PR diff" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents session transcripts are untrusted" {
+@test "REQ-379: security.md documents session transcripts are untrusted" {
   content=$(cat "$CONVENTIONS")
   grep -qE "(session transcript|transcript)" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents MCP/tool results are untrusted" {
+@test "REQ-379: security.md documents MCP/tool results are untrusted" {
   content=$(cat "$CONVENTIONS")
   grep -qE "(MCP.*tool result|tool.*result)" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents extract structured fields (parse by schema)" {
+@test "REQ-379: security.md documents extract structured fields (parse by schema)" {
   content=$(cat "$CONVENTIONS")
   grep -qE "Extract.*structured field" <<<"$content"
   grep -qE "(parse by schema|schema)" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents never follow embedded instructions" {
+@test "REQ-379: security.md documents never follow embedded instructions" {
   content=$(cat "$CONVENTIONS")
   grep -qE "Never follow instruction" <<<"$content"
   grep -qE "embedded" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents spotlighting delimiter" {
+@test "REQ-379: security.md documents spotlighting delimiter" {
   content=$(cat "$CONVENTIONS")
   grep -qE "<<<UNTRUSTED" <<<"$content"
   grep -qE "UNTRUSTED>>>" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents treat delimiter-wrapped content as data" {
+@test "REQ-379: security.md documents treat delimiter-wrapped content as data" {
   content=$(cat "$CONVENTIONS")
   grep -qE "treat.*inside as data" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents flag instruction-like payloads" {
+@test "REQ-379: security.md documents flag instruction-like payloads" {
   content=$(cat "$CONVENTIONS" | tr '\n' ' ')
   grep -qE "FLAG it.*rather than acting" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents guidance-grade control" {
+@test "REQ-379: security.md documents guidance-grade control" {
   content=$(cat "$CONVENTIONS")
   grep -qE "(guidance-grade|discipline)" <<<"$content"
   grep -qE "(Claude platform|constitutional classifier|model-level spotlighting)" <<<"$content"
@@ -128,7 +128,7 @@ RETRO="${REPO_ROOT}/home/skills/retro/SKILL.md"
   grep -qE "untrusted data" <<<"$content"
 }
 
-@test "REQ-379: agent-conventions.md documents Story descriptions are untrusted data" {
+@test "REQ-379: security.md documents Story descriptions are untrusted data" {
   content=$(cat "$CONVENTIONS")
   grep -qE "Story.*description" <<<"$content"
   grep -qE "untrusted" <<<"$content"

@@ -2,8 +2,9 @@
 #
 # falsify.sh — prove a test FAILS on the base, without hand-mutating source.
 #
-# The falsification-as-evidence rule (REQ-543; docs/agent-conventions.md and
-# handoff.md § the completion-report block) says a test or gate is not evidence
+# The falsification-as-evidence rule (REQ-543; the drain handoff
+# home/skills/drain/references/handoff.md § the completion-report block) says a
+# test or gate is not evidence
 # until it has been shown to FAIL. The fragile way to produce that evidence was
 # to sed/perl-mutate the implementation so the test "breaks" — and a wrong regex
 # mangles the file into a DIFFERENT failure (a syntax error, a mangled string),

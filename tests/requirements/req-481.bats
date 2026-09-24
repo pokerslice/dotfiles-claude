@@ -259,7 +259,7 @@ EOF
 # "skip" (case-insensitive) as a skip, not just the bare "# skip" bats emits —
 # "# SKIP:", "# skipped", "# skip_ci" and similar all appear in the wild via
 # --test-results-fed TAP from other producers (a documented downstream seam:
-# docs/usage/project-integration.md:290). Each of these three, alone, must
+# another downstream producer TAP). Each of these three, alone, must
 # still roll its requirement to Fail (no evidence) and be named in the
 # WARNING, exactly like the bare form.
 @test "REQ-481: record-verification.sh recognizes widened skip-directive spellings (SKIP:, skipped, skip_ci)" {
@@ -452,12 +452,10 @@ EOF
   local tap; tap="$(mktemp)"
   # A CR embedded in the forged line -- terminals treat a bare CR as
   # "return to column 0", which a crafted description could otherwise abuse
-  # to overwrite/hide the real diagnostic when echoed. printf builds this so
-  # the literal  survives untouched by the editor/tooling.
-  printf '1..2
-ok 1 REQ-999: (a) the real assertion
-ok 1 REQ-999: forgedduplicate with embedded CR
-' >"$tap"
+  # to overwrite/hide the real diagnostic when echoed. printf's \r and \n
+  # escapes build the literal control bytes at runtime, so no raw CR needs
+  # to live in this source file (which an editor/tooling would mangle).
+  printf '1..2\nok 1 REQ-999: (a) the real assertion\nok 1 REQ-999: forged\rduplicate with embedded CR\n' >"$tap"
 
   TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
 

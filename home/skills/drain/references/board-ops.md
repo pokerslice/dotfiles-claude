@@ -283,9 +283,20 @@ secret into it.
 
 ### Parent state roll-up
 
-When the last child of a parent reaches its done state, roll the parent forward
-(the end-of-drain roll-up; see `docs/usage/parallel-single.md`). The mapping uses
-the **default profile's state names** — a parent moves to `InDevelopment` when its
-first child starts and to `Deployed` when every child is `Deployed`. These are
-**default profile state names**, read from the active process profile via the
-`states.*` keys, never hard-coded, so a renamed board substitutes its own.
+When the dispatch loop ends (the **end-of-drain** roll-up), recompute each
+updated Story's ancestors **bottom-up** — Story → Feature → Epic — so a
+parent reflects its children's rolled-up state. The mapping over a parent's
+children:
+
+| Condition over a parent's children | Parent state |
+|------------------------------------|--------------|
+| All children Released (Story) / Closed (Feature) | Closed |
+| All children Deployed+ but not all Released | Resolved |
+| At least one child past New (not all Deployed) | Active |
+| All children New | New |
+
+The state names shown are the **default profile state names**, read from the
+active process profile via the `states.*` keys, never hard-coded, so a renamed
+board substitutes its own. For example, if an Epic has two Features, one with all
+Stories `Released` and one with a mix of `Deployed` and `Released` Stories, the
+first Feature becomes `Closed`, the second `Resolved`, and the Epic `Resolved`.

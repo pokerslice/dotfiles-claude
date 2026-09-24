@@ -12,7 +12,7 @@
 #
 # settings.example.json is a separate, no-longer-installed reference
 # template (install.sh has not consumed it since the AB#498 split; see
-# docs/usage/install.md's now-stale "creates settings.json from
+# the former install guide's now-stale "creates settings.json from
 # settings.example.json" claim). It is used below ONLY for the
 # skipDangerousModePermissionPrompt assertion, as the spec-compliant
 # reference.
@@ -33,7 +33,7 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
 # installed to every machine since AB#498's source/runtime split — set
 # skipDangerousModePermissionPrompt=true, skipping the dangerous-mode
 # permission prompt on every machine that runs install.sh. This contradicted
-# docs/usage/install.md ("No bypass allowed — skipDangerousModePermissionPrompt
+# the install guidance ("No bypass allowed — skipDangerousModePermissionPrompt
 # is removed; every dangerous operation prompts") and REQ-378's deny-by-default
 # acceptance criteria. This assertion is written COMPLIANT (no skip/waiver):
 # AB#532 (devops-engineer, in flight) removes the key from

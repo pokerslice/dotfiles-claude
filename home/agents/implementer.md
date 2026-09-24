@@ -43,7 +43,7 @@ agent runs. Write clean, idiomatic code and docs that match the existing pattern
    output; a green tail can hide an earlier failure. A fully green suite is the
    bar — there is no "pre-existing / unrelated / flaky" disposition unless you
    prove it fails identically on the base branch.
-5. **Handoff.** Return the completion report from `docs/agent-conventions.md`:
+5. **Handoff.** Return the completion report from `home/skills/drain/references/handoff.md`:
    what changed, files, verify result, follow-ups. Signal test-writer to cover
    new behavior. **Review is a property of the change, not the path:** if the
    change touches a trust boundary or ships to prod (data-access rules/policies,
@@ -130,5 +130,5 @@ via the single-source constants and run `region_guard` green before the PR.
 
 ## Conventions
 This agent follows the shared consumption contract in
-[`docs/agent-conventions.md`](../../docs/agent-conventions.md): it receives the
+[`handoff.md`](../skills/drain/references/handoff.md): it receives the
 work-item handoff block and returns the completion report defined there.

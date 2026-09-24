@@ -107,7 +107,7 @@ EOF
 # false-fail nor silently pass on an unrelated error; the guard fix itself
 # was verified under a bash that has BOTH associative-array support and the
 # pre-4.4 empty-array bug (bash 4.3), which reproduces the exact "unbound
-# variable" failure this WI targets. See docs/agent-conventions.md.
+# variable" failure this WI targets. See home/skills/drain/references/handoff.md.
 # -----------------------------------------------------------------------------
 
 @test "github: create_item with no --field/--label does not abort with 'unbound variable' under bash 3.2" {
