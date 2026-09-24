@@ -212,11 +212,11 @@ bash "$FORGE" get_reviews "$proposal_id"
 bash scripts/forge/queue.sh enqueue "$proposal_id" --work-item "AB#${id}"
 
 # 7. integrate. The queue negotiates its own mode from the platform's declared
-#    capabilities, and reports the one in effect. Export the gate FIRST — the
-#    command below is spelled exactly as the permission entry expects. The bar
-#    must be host-valid and must not run the queue's own suite with the gate in
-#    env — see § Configuration, "The gate must be HOST-VALID and NON-SELF-REFERENTIAL".
-export FORGE_QUEUE_GATE="bash $(git rev-parse --show-toplevel)/scripts/drain/verification-bar.sh"
+#    capabilities, and reports the one in effect. The mandatory gate defaults to
+#    the TRACKED ARTIFACT (scripts/queue-gate.json -> the host-valid
+#    verification bar), so NO gate need be exported — an unset FORGE_QUEUE_GATE
+#    resolves the governed default. Set it only to OVERRIDE, which the queue then
+#    announces loudly and records — see § Configuration.
 bash scripts/forge/queue.sh integrate
 ```
 
@@ -401,16 +401,35 @@ announced**. An undeclared native queue is never attempted. The modes differ
 only in how many changes share one gate execution — never in *whether* the
 gates run.
 
-### Configuration (environment only)
+### Configuration
 
 `forge.env` is parsed as data and accepts coordinate keys only, so none of
 these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
 
-- **`FORGE_QUEUE_GATE` — required.** The project's mandatory bar, run with the
-  working directory set to the prospective merged tree. Unset ⇒ the queue
-  **refuses to integrate** (exit 65): a queue with no gate is a merge bypass.
-  It is **announced verbatim** before it first runs and recorded with every
-  gate result, so "the gates ran" stays a checkable claim.
+- **The mandatory gate is a TRACKED ARTIFACT, not an env var (AB#551).** The
+  default gate is declared by `scripts/queue-gate.json`
+  (`{"schema":"queue-gate/v1","gate":"bash \"$FORGE_QUEUE_REPO/scripts/drain/verification-bar.sh\""}`),
+  a committed file **protected in `.claude/gate.json`** so changing the bar a
+  merge is gated on is itself a governed, work-item-scoped edit — not an
+  unprompted choice by whoever exported a variable. The queue **schema-validates
+  it on load and FAILS CLOSED** (exit 65) when it is missing or malformed: a
+  queue that cannot read its mandatory bar refuses to integrate rather than
+  running no gate. With nothing overridden, an **unset `FORGE_QUEUE_GATE` Just
+  Works** — the drain's own landings rely on this. The gate references the bar
+  through **`FORGE_QUEUE_REPO`** — the trusted worktree the queue exports — so
+  the *trusted* copy runs even though the gate's cwd is the untrusted merged
+  tree (a bare relative path would run the tree's copy, the AB#594 F1 trap).
+- **`FORGE_QUEUE_GATE` — optional OVERRIDE.** When set, this command is the gate
+  **instead of** the tracked artifact, run with the working directory set to the
+  prospective merged tree. The override is **announced loudly** (`OVERRIDE: …`)
+  and recorded in every `gate_runs[]` entry (`gate_source:"override:env"`,
+  `gate_overridden:true`), so an override is visible and auditable, never
+  silent. Whichever source it came from, the gate is **announced verbatim**
+  before it first runs and recorded with every result.
+- **`FORGE_QUEUE_GATE_FILE` — optional override of the artifact PATH** (default:
+  `scripts/queue-gate.json` beside `queue.sh`). Pointing it at another artifact
+  is itself a loud, recorded override (`gate_source:"override:file:<path>"`); the
+  file is still schema-validated and still fails closed.
 - **`FORGE_QUEUE_GATE_ENV`** — names of extra variables the gate may see. The
   gate runs under `env -i` plus an allowlist (`PATH`, `HOME`, `TMPDIR`, the
   locale, `FORGE_QUEUE_*` except `FORGE_QUEUE_STATE`), because it **executes
@@ -424,10 +443,12 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
 
   It is a **scrub, not a sandbox** — queue only changes you would be willing to
   run.
-- **The gate must be HOST-VALID and NON-SELF-REFERENTIAL.** It runs on the
-  machine performing the integration and its exit status is taken at face
-  value — a gate that cannot run reads as a change that failed the bar and is
-  ejected as a **false negative**. Two ways this bit in the AB#516 dogfood:
+- **The gate must be HOST-VALID and NON-SELF-REFERENTIAL.** The tracked default
+  already satisfies both (it *is* `verification-bar.sh`, referenced through
+  `FORGE_QUEUE_REPO`); this matters when you OVERRIDE. It runs on the machine
+  performing the integration and its exit status is taken at face value — a gate
+  that cannot run reads as a change that failed the bar and is ejected as a
+  **false negative**. Two ways this bit in the AB#516 dogfood:
   - **Host tooling the gate assumes exists.** `bats --jobs N` needs GNU
     `parallel`; on a host without it, bats fails closed (0 tests, exit 1) and
     the change is ejected as if the gate found a real failure. Do not put
@@ -468,23 +489,26 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
   the stale-worktree-claim class `parallel.md` § One writer per workspace
   governs for the marker.
 
-**`export` it, then invoke bare.** `home/settings.base.json` asks before every
-spelling of `bash scripts/forge/queue.sh integrate`, and permission matching is
-prefix-based on the literal command string — `FORGE_QUEUE_GATE=… bash
+**If you override, `export` it — never inline it.** By default nothing needs
+exporting (the gate comes from the tracked artifact). If you DO set
+`FORGE_QUEUE_GATE` (or `FORGE_QUEUE_GATE_FILE`) to override, `export` it on its
+own line: `home/settings.base.json` asks before every spelling of `bash
+scripts/forge/queue.sh integrate`, and permission matching is prefix-based on
+the literal command string — an inline `FORGE_QUEUE_GATE=… bash
 scripts/forge/queue.sh integrate` does not match those entries and would skip
 the prompt.
 
-**Residual, stated because the instruction above creates it.** Exporting the
-gate is what keeps the invocation promptable — and it is also what moves the
-gate *definition* outside the string anyone is prompted about. So: **the gate
-command is chosen by whoever exports it, unprompted.** The ask entry covers the
-*invocation*, not the gate; approving the prompt is not approval of the bar
-that will run. What exists today is an **after-the-fact audit record** — the
-queue announces the resolved gate verbatim before it first runs and writes it
-into `gate_runs[].gate` — so a wrong or empty bar is *detectable afterwards*,
-not *prevented beforehand*. The real fix is a default gate read from a
-**tracked artifact** in the repository rather than from the environment;
-filed as follow-up work: *tracked queue-gate artifact*.
+**Resolved (AB#551): the mandatory gate is now a tracked artifact.** Earlier
+the gate was whatever `FORGE_QUEUE_GATE` was exported to — chosen unprompted by
+whoever exported it, with `gate_runs[].gate` only an after-the-fact audit
+record. The default is now read from the committed, schema-validated
+`scripts/queue-gate.json` (protected in `.claude/gate.json`), validated on load
+and **failing closed** when missing or malformed. `FORGE_QUEUE_GATE` remains a
+**loud, recorded override** (`OVERRIDE: …` on stderr,
+`gate_source`/`gate_overridden` in the ledger), so an override is *prevented
+from being silent* rather than merely detectable afterwards. The prompt on
+`queue.sh integrate` still covers the invocation, but the bar it runs is now a
+governed artifact by default, not an environment variable.
 
 ### Exit codes, and what the drain does with them
 
@@ -493,7 +517,7 @@ filed as follow-up work: *tracked queue-gate artifact*.
 | `0` | everything queued was integrated | write back as delivered (§ 2g) |
 | `3` | `enqueue` refused the change | the reason is on stderr; back to 2c |
 | `4` | integration finished with **ejections** | read `outcomes`; every `rejected` id is **NOT delivered** |
-| `64`/`65` | usage / no gate declared | STOP and hand the step to the operator |
+| `64`/`65` | usage / the tracked gate artifact is missing or malformed (fail closed) | STOP and hand the step to the operator |
 
 **An ejected change is never written back as delivered.** The queue records
 `{"outcome":"rejected","reason":…}` against the work item id and deliberately

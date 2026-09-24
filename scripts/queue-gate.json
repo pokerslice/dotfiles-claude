@@ -1,0 +1,4 @@
+{
+  "schema": "queue-gate/v1",
+  "gate": "bash \"$FORGE_QUEUE_REPO/scripts/drain/verification-bar.sh\""
+}

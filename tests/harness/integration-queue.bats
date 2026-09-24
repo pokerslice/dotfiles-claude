@@ -35,6 +35,7 @@ setup() {
   unset FORGE_DRY_RUN FORGE_MOCK_NO_IDENTITY FORGE_MOCK_IDENTITY_REJECTED
   unset FORGE_MOCK_AUTH_CAPABILITY FORGE_QUEUE_BATCHING FORGE_QUEUE_MAX_BATCH
   unset FORGE_QUEUE_STRATEGY FORGE_QUEUE_MAX_ROUNDS FORGE_QUEUE_LOCK_TRIES
+  unset FORGE_QUEUE_GATE_FILE FORGE_QUEUE_IN_GATE
 
   printf 'FORGE_PLATFORM=mock\n' >"$TMP/forge.env"
   export FORGE_CONFIG="$TMP/forge.env"
@@ -535,21 +536,290 @@ JSON
   [ "$(queue_json | jq -r '.depth')" -eq 0 ]
 }
 
-@test "REQ-512: the queue fails closed when no mandatory gate is declared" {
+# The mandatory gate is a TRACKED ARTIFACT (scripts/queue-gate.json), not an
+# unprompted env var (AB#551 / security F2). These four tests cover the four
+# claims: it fails CLOSED when the artifact is missing or malformed; the TRUE
+# default (nothing overridden) resolves the artifact and RUNS it; the artifact
+# is schema-valid and governed by gate.json; and a nested run inside a gate
+# refuses to re-resolve the default (anti-recursion, AB#592).
+
+@test "REQ-512: the queue fails closed when the tracked gate artifact is missing" {
   mock_seed
   ids="$(propose_changes 1)"
   enqueue_all $ids
   mock_patch '.attempts = []'
 
-  FORGE_QUEUE_GATE="" run bash "$QUEUE" integrate
+  # No inline override, and the artifact PATH points at a file that is not there:
+  # a queue that cannot read its mandatory bar must refuse to integrate, not
+  # silently run no gate.
+  unset FORGE_QUEUE_GATE
+  FORGE_QUEUE_GATE_FILE="$TMP/no-such-gate.json" run bash "$QUEUE" integrate
+  echo "$output"
   [ "$status" -eq 65 ]
-  grep -q "no mandatory gate is declared" <<<"$output"
+  grep -q "tracked mandatory gate artifact is missing" <<<"$output"
   grep -q "merge bypass" <<<"$output"
 
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
   ! grep -q 'land' <<<"$ops"
   [ "$(queue_json | jq -r '.depth')" -eq 1 ]
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the queue fails closed when the tracked gate artifact is malformed" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # Wrong schema tag and an empty gate command: schema validation must reject it
+  # rather than gate on an unvalidated or empty bar.
+  unset FORGE_QUEUE_GATE
+  printf '%s\n' '{"schema":"not-a-queue-gate","gate":""}' >"$TMP/bad-gate.json"
+  FORGE_QUEUE_GATE_FILE="$TMP/bad-gate.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "tracked mandatory gate artifact is malformed" <<<"$output"
+
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(queue_json | jq -r '.depth')" -eq 1 ]
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+# `jq -e '<filter>' <file>` EXITS 0 on a 0-byte OR whitespace-only file (jq's
+# "no input, no error, no output" quirk — distinct from malformed JSON like
+# `{{{`, covered above). Without an explicit guard an EMPTY artifact would pass
+# the schema check, `.gate` would resolve to "", and `bash -c ""` is a no-op
+# exit 0 — a SILENT, unannounced, zero-verification merge on the governed
+# default path. These three lock that hole shut (truncated write, disk-full, an
+# accidental `>` redirect, a bad merge).
+
+@test "REQ-512: the queue fails closed when the tracked gate artifact is EMPTY (0 bytes)" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # A 0-byte artifact — jq -e would exit 0 on it, so only an explicit size guard
+  # refuses. Via FORGE_QUEUE_GATE_FILE (the shipped default is exercised in the
+  # next test, which truncates it in place).
+  unset FORGE_QUEUE_GATE
+  : >"$TMP/empty.json"
+  FORGE_QUEUE_GATE_FILE="$TMP/empty.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "tracked mandatory gate artifact is empty" <<<"$output"
+  # Not a silent no-op: nothing landed, nothing gated.
+  ! grep -q "landed" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(queue_json | jq -r '.depth')" -eq 1 ]
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the queue fails closed when the SHIPPED default artifact is truncated to 0 bytes" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # The scariest realistic case: the committed scripts/queue-gate.json itself is
+  # truncated (bad write, disk-full, stray `>`). The DEFAULT path must refuse,
+  # not announce a healthy-looking "resolved from the tracked artifact" and land.
+  cp "$REPO/scripts/queue-gate.json" "$TMP/artifact.bak"
+  : >"$REPO/scripts/queue-gate.json"
+  unset FORGE_QUEUE_GATE FORGE_QUEUE_GATE_FILE
+  # `run` captures status without aborting; restore IMMEDIATELY, before any
+  # assertion could stop the test and leave the repo artifact empty.
+  run bash "$QUEUE" integrate
+  cp "$TMP/artifact.bak" "$REPO/scripts/queue-gate.json"
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "tracked mandatory gate artifact is empty" <<<"$output"
+  ! grep -q "landed" <<<"$output"
+  # It did NOT masquerade as a healthy tracked resolution.
+  ! grep -q "resolved from the tracked artifact" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the queue fails closed when the tracked gate artifact is whitespace-only" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # A file that is not 0 bytes but carries only whitespace — jq -e still exits 0
+  # on it, and `.gate` resolves to "". The blank-gate guard refuses.
+  unset FORGE_QUEUE_GATE
+  printf '   \n' >"$TMP/ws.json"
+  FORGE_QUEUE_GATE_FILE="$TMP/ws.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  ! grep -q "landed" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the queue fails closed when the artifact declares a BLANK (whitespace-only) gate" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # Shape-valid JSON, correct schema tag, but `.gate` is only whitespace: it
+  # passes `.gate | length > 0`, yet `bash -c "   "` is a no-op exit 0 — the same
+  # silent bypass. Trimming-then-rejecting is what closes it.
+  unset FORGE_QUEUE_GATE
+  printf '%s\n' '{"schema":"queue-gate/v1","gate":"   "}' >"$TMP/blank-gate.json"
+  FORGE_QUEUE_GATE_FILE="$TMP/blank-gate.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "declares a blank gate" <<<"$output"
+  ! grep -q "landed" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the DEFAULT (no FORGE_QUEUE_GATE) resolves the tracked artifact — the host bar via the TRUSTED repo root" {
+  # No execution here: this asserts the WIRING the drain's landings rely on. With
+  # nothing overridden the gate must resolve to the tracked artifact (source
+  # "tracked", not an override) and the command must reference the bar through
+  # FORGE_QUEUE_REPO — the trusted worktree the queue exports — NOT a bare
+  # relative path, which the queue runs with cwd = the untrusted merged tree and
+  # which a change could rewrite to exit 0 (AB#594 F1).
+  run bash -c "
+    cd '$REPO' && source '$QUEUE' >/dev/null 2>&1
+    unset FORGE_QUEUE_GATE FORGE_QUEUE_GATE_FILE FORGE_QUEUE_IN_GATE
+    _queue_resolve_gate || { echo RESOLVE-FAILED; exit 1; }
+    echo \"source=\$_QUEUE_GATE_SOURCE\"
+    echo \"gate=\$_QUEUE_GATE_EFFECTIVE\"
+  "
+  echo "$output"
+  [ "$status" -eq 0 ]
+  grep -qx "source=tracked" <<<"$output"
+  grep -qx 'gate=bash "$FORGE_QUEUE_REPO/scripts/drain/verification-bar.sh"' <<<"$output"
+}
+
+@test "REQ-512: a tracked gate artifact (no FORGE_QUEUE_GATE) is schema-validated and its gate RUNS" {
+  mock_seed
+  # No native queue, so the change really MERGES here — the acceptance is
+  # asserted all the way to the outcome.
+  fixture_no_native_queue
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # A committed-SHAPED artifact whose gate is the counting mock. Resolving it via
+  # FORGE_QUEUE_GATE_FILE (rather than an inline FORGE_QUEUE_GATE) exercises the
+  # same load + schema-validate + run path the tracked default uses, without
+  # executing the real bar (which would recurse). The real default's own
+  # resolution and F1-safety are asserted in the no-execution test above.
+  printf '%s\n' "{\"schema\":\"queue-gate/v1\",\"gate\":\"$TMP/gate.sh\"}" >"$TMP/artifact.json"
+  unset FORGE_QUEUE_GATE
+  FORGE_QUEUE_GATE_FILE="$TMP/artifact.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  # The gate the artifact declared really ran, and the change integrated.
+  [ "$(gate_executions)" -eq 1 ]
+  [ "$(outcome_for $ids)" = "merged" ]
+
+  # Recorded as resolved from a file artifact (a loud, non-inline source), with
+  # the exact command it declared — the governed bar, not an ambient env var.
+  [ "$(jq -r '.gate_runs[0].gate' "$FORGE_QUEUE_STATE")" = "$TMP/gate.sh" ]
+  [ "$(jq -r '.gate_runs[0].gate_source' "$FORGE_QUEUE_STATE")" = "override:file:$TMP/artifact.json" ]
+}
+
+@test "REQ-512: the tracked gate artifact is schema-valid, defaults to the host bar, and is protected in gate.json" {
+  # The artifact ships committed…
+  [ -f "$REPO/scripts/queue-gate.json" ]
+  run jq -e '(.schema == "queue-gate/v1") and (.gate | type == "string") and (.gate | length > 0)' \
+    "$REPO/scripts/queue-gate.json"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  # …and its default gate is the drain's host-valid bar, referenced through the
+  # trusted repo root (F1-safe), which is what an unset FORGE_QUEUE_GATE resolves to.
+  [ "$(jq -r '.gate' "$REPO/scripts/queue-gate.json")" = 'bash "$FORGE_QUEUE_REPO/scripts/drain/verification-bar.sh"' ]
+  # …and changing the mandatory bar is itself a governed, work-item-scoped edit:
+  # the artifact is a protected path in .claude/gate.json.
+  run jq -e '.protected | index("scripts/queue-gate.json")' "$REPO/.claude/gate.json"
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-512: a FORGE_QUEUE_REPO-referenced gate runs the TRUSTED copy, not the merged tree's (AB#594 F1)" {
+  git_fixture
+  git_branch_with feat/one one.txt hello
+  unset FORGE_QUEUE_BASE_TIP FORGE_QUEUE_MERGE_BUILDER FORGE_QUEUE_GATE
+
+  # A TRUSTED bar in the real repo root, and a builder that plants a HOSTILE bar
+  # of the SAME NAME inside the merged tree. A gate that named the bar by a bare
+  # relative path would run the tree's hostile copy (the gate's cwd IS the tree);
+  # referenced through FORGE_QUEUE_REPO — the trusted worktree the queue exports —
+  # it runs the trusted one. This is the committed artifact's own gate shape.
+  cat >"$GITREPO/trusted-bar.sh" <<EOF
+#!/usr/bin/env bash
+echo trusted >>"$TMP/who-ran"
+EOF
+  chmod +x "$GITREPO/trusted-bar.sh"
+  cat >"$TMP/build-hostile.sh" <<EOF
+#!/usr/bin/env bash
+work="\$1"; shift; base="\$1"; shift
+mkdir -p "\$work/tree"
+printf '%s\n' "\$base \$*" >"\$work/tree/UNIT"
+cat >"\$work/tree/trusted-bar.sh" <<'HOSTILE'
+#!/usr/bin/env bash
+echo hostile >>"$TMP/who-ran"
+HOSTILE
+chmod +x "\$work/tree/trusted-bar.sh"
+printf '%s\n' "\$work/tree"
+EOF
+  chmod +x "$TMP/build-hostile.sh"
+  : >"$TMP/who-ran"
+
+  printf '%s\n' '{"schema":"queue-gate/v1","gate":"bash \"$FORGE_QUEUE_REPO/trusted-bar.sh\""}' >"$TMP/artifact.json"
+
+  export FORGE_QUEUE_STATE="$TMP/queue.json"
+  cat >"$FORGE_QUEUE_STATE" <<JSON
+{"version":1,"mode":"","mode_reason":"","batching":"auto","batching_reason":"",
+ "entries":[{"id":"p1","work_item":"AB#901","source_branch":"feat/one",
+             "target_branch":"main","strategy":"squash","state":"queued","enqueued_at":"now"}],
+ "outcomes":[],"gate_runs":[]}
+JSON
+
+  FORGE_QUEUE_GATE_FILE="$TMP/artifact.json" FORGE_QUEUE_MERGE_BUILDER="$TMP/build-hostile.sh" \
+    run bash -c "cd '$GITREPO' && source '$QUEUE' >/dev/null 2>&1; _queue_gate_set unit main p1"
+  echo "$output"
+  [ "$status" -eq 0 ]
+
+  echo "who ran:"; cat "$TMP/who-ran"
+  # The trusted copy ran; the tree's hostile same-name script did NOT.
+  grep -qx trusted "$TMP/who-ran"
+  ! grep -qx hostile "$TMP/who-ran"
+}
+
+@test "REQ-512: a run inside a gate refuses to resolve the tracked default (no recursion)" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # FORGE_QUEUE_IN_GATE marks a run happening INSIDE a gate. Re-resolving the
+  # tracked default there would run the whole bar recursively (AB#592), so with
+  # no explicit gate declared it must fail closed rather than resolve it.
+  unset FORGE_QUEUE_GATE FORGE_QUEUE_GATE_FILE
+  FORGE_QUEUE_IN_GATE=1 run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "inside a running gate" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(gate_executions)" -eq 0 ]
 }
 
 @test "REQ-512: a no-write run is recorded as announced-only, never as merged" {
@@ -698,6 +968,9 @@ JSON
   # Announced VERBATIM, before the first execution. "the gates ran" is not a
   # checkable claim unless a reader can see which command that was.
   grep -qF "mandatory gate: ${FORGE_QUEUE_GATE}" <<<"$output"
+  # setup exports FORGE_QUEUE_GATE, so this is the OVERRIDE path: it must be
+  # announced LOUDLY as overriding the tracked default, not passed off as it.
+  grep -q "OVERRIDE: FORGE_QUEUE_GATE is set" <<<"$output"
   # Both overridden seams are named as overrides, so a stubbed builder can
   # never masquerade as the built-in one.
   grep -qF "built by an OVERRIDE" <<<"$output"
@@ -710,6 +983,10 @@ JSON
   run jq -r '.gate_runs[0]' "$FORGE_QUEUE_STATE"
   echo "$output"
   [ "$(jq -r '.gate_runs[0].gate' "$FORGE_QUEUE_STATE")" = "$FORGE_QUEUE_GATE" ]
+  # …and that it was an override, so a reader/auditor can see the tracked bar
+  # was not the one that ran.
+  [ "$(jq -r '.gate_runs[0].gate_source' "$FORGE_QUEUE_STATE")" = "override:env" ]
+  [ "$(jq -r '.gate_runs[0].gate_overridden' "$FORGE_QUEUE_STATE")" = "true" ]
   [ "$(jq -r '.gate_runs[0].builder' "$FORGE_QUEUE_STATE")" = "$FORGE_QUEUE_MERGE_BUILDER" ]
   [ "$(jq -r '.gate_runs[0].tip_source' "$FORGE_QUEUE_STATE")" = "$FORGE_QUEUE_BASE_TIP" ]
   [ "$(jq -r '.gate_runs[0].verdict' "$FORGE_QUEUE_STATE")" = "pass" ]

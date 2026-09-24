@@ -5,6 +5,7 @@
     ".github/**",
     "board.env",
     "forge.env",
+    "scripts/queue-gate.json",
     ".claude/gate.json"
   ],
   "verify_allowlist": [

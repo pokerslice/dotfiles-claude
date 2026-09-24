@@ -91,20 +91,36 @@
 # requires zero approving reviews.
 #
 # ---------------------------------------------------------------------------
-# CONFIGURATION (environment only — never forge.env)
+# CONFIGURATION
 # ---------------------------------------------------------------------------
 # forge.env is parsed as data and accepts only the coordinate keys in
 # load-config.sh, so none of these can be set there. That is deliberate: the
 # gate command is *executed*, and executable configuration does not belong in
 # a committed file the port treats as data.
 #
-#   FORGE_QUEUE_GATE          REQUIRED. The mandatory gate command, run with
-#                             cwd = the prospective merged tree. Unset means
-#                             fail closed: a queue with no gate is a bypass.
-#                             It is ANNOUNCED verbatim before it first runs and
-#                             recorded with every gate result, so "which command
-#                             was the gate" is never a question a reader has to
-#                             reconstruct.
+# The mandatory gate is the exception, and it is NOT taken from the environment
+# by default: it is declared by a committed, schema-validated ARTIFACT
+# (scripts/queue-gate.json), protected in .claude/gate.json. Whoever changes the
+# bar a merge is gated on makes a governed, work-item-scoped edit — not an
+# unprompted choice by whoever exported a variable (AB#551 / security F2). The
+# artifact is validated on load and the queue FAILS CLOSED when it is missing or
+# malformed. FORGE_QUEUE_GATE still works, but only as a loud, recorded override.
+#
+#   FORGE_QUEUE_GATE          OPTIONAL override. When set, this command is used
+#                             as the mandatory gate INSTEAD of the tracked
+#                             artifact, an OVERRIDE that is announced loudly and
+#                             recorded in every gate_runs[] entry
+#                             (gate_source:"override:env"). When UNSET, the
+#                             tracked artifact's `gate` is used — the default the
+#                             drain relies on. The gate runs with cwd = the
+#                             prospective merged tree; it is ANNOUNCED verbatim
+#                             before it first runs and recorded with every gate
+#                             result, whichever source it came from.
+#   FORGE_QUEUE_GATE_FILE     OPTIONAL override of the artifact PATH (default:
+#                             scripts/queue-gate.json beside this file). Pointing
+#                             it at a different artifact is itself a loud, recorded
+#                             override (gate_source:"override:file:<path>"); the
+#                             file is still schema-validated and still fails closed.
 #   FORGE_QUEUE_GATE_ENV      extra variable NAMES (space separated) to pass
 #                             through the environment scrub to the gate. The
 #                             gate otherwise sees only PATH, HOME, TMPDIR, the
@@ -133,8 +149,14 @@
 #                             a fetch. Announced when set.
 #
 # The gate is invoked with FORGE_QUEUE_UNIT (space-separated proposal ids),
-# FORGE_QUEUE_BASE (target branch) and FORGE_QUEUE_GATED_TIP (the base tip the
-# result was built on) exported, so a gate can report what it gated.
+# FORGE_QUEUE_BASE (target branch), FORGE_QUEUE_GATED_TIP (the base tip the
+# result was built on), FORGE_QUEUE_TREE (the prospective merged tree, which is
+# also the gate's cwd) and FORGE_QUEUE_REPO exported. FORGE_QUEUE_REPO is the
+# TRUSTED worktree the queue was invoked from — a gate references its OWN scripts
+# through it ("$FORGE_QUEUE_REPO/scripts/...") so the trusted copy runs even
+# though cwd is the untrusted merged tree; a bare relative path would execute the
+# tree's copy, which a change could rewrite to pass itself (AB#594 F1). The
+# tracked artifact's default gate uses exactly this form.
 #
 # ---------------------------------------------------------------------------
 # WHAT "THE BASE" IS RESOLVED TO, AND WHERE
@@ -177,6 +199,10 @@ source "${_QUEUE_DIR}/port.sh"
 
 _QUEUE_PUBLIC_FNS="enqueue status mode integrate outcomes"
 _QUEUE_STATE_VERSION=1
+
+# The resolved mandatory gate and how it was chosen — see § Gate resolution.
+_QUEUE_GATE_EFFECTIVE=""
+_QUEUE_GATE_SOURCE=""
 
 # -----------------------------------------------------------------------------
 # Announcements
@@ -703,13 +729,113 @@ _queue_base_tip() {
 # The mandatory gate
 # -----------------------------------------------------------------------------
 
-_queue_gate_declared() {
-  if [ -z "${FORGE_QUEUE_GATE:-}" ]; then
-    echo "ERROR: no mandatory gate is declared (FORGE_QUEUE_GATE is unset)." >&2
-    echo "       A queue that merges without executing a gate is a merge bypass," >&2
-    echo "       so this fails closed rather than integrating unguarded." >&2
-    echo "       Set FORGE_QUEUE_GATE to the project's mandatory verification command." >&2
+# -----------------------------------------------------------------------------
+# Gate resolution — the mandatory gate is a TRACKED ARTIFACT, not an env var.
+# -----------------------------------------------------------------------------
+#
+# The default mandatory gate is declared by a committed, schema-validated file
+# (scripts/queue-gate.json), NOT by whatever FORGE_QUEUE_GATE happens to be
+# exported to. That inversion is the whole point (AB#551 / F2): the bar a merge
+# is gated on is a governed artifact under .claude/gate.json, so changing it is
+# itself a work-item-scoped edit — not an unprompted choice made by whoever set
+# an environment variable. FORGE_QUEUE_GATE still works, but only as a LOUD,
+# RECORDED OVERRIDE.
+
+# _queue_gate_artifact — the path of the tracked gate artifact. Resolved beside
+# THIS file (scripts/forge/queue.sh -> scripts/queue-gate.json), so it is the
+# artifact that ships with the queue, independent of the caller's cwd.
+# FORGE_QUEUE_GATE_FILE overrides it — a test seam and operator escape hatch,
+# treated as a loud override exactly like FORGE_QUEUE_GATE (§ CONFIGURATION).
+_queue_gate_artifact() {
+  if [ -n "${FORGE_QUEUE_GATE_FILE:-}" ]; then
+    printf '%s\n' "$FORGE_QUEUE_GATE_FILE"
+    return 0
+  fi
+  printf '%s\n' "${_QUEUE_DIR}/../queue-gate.json"
+}
+
+# _queue_resolve_gate — decide the mandatory gate and HOW it was chosen, failing
+# CLOSED when the tracked artifact is missing or malformed. Idempotent: called
+# once by integrate before the lock, and defensively by _queue_gate_set for the
+# direct-call tests that exercise the gate without going through integrate.
+#
+# Precedence, each announced:
+#   1. FORGE_QUEUE_GATE set  -> inline OVERRIDE (loud + recorded)
+#   2. otherwise             -> the tracked artifact (the governed default bar)
+#
+# ANTI-RECURSION: the gate executes the project bar, which runs THIS queue's own
+# tests, and a nested `integrate` that re-resolved the tracked default would run
+# the whole bar again — the recursion AB#592 fixed for FORGE_QUEUE_GATE. So a run
+# INSIDE a gate (FORGE_QUEUE_IN_GATE set) refuses to resolve the tracked default:
+# a nested run must declare its own gate explicitly or fail closed, exactly as it
+# did before a default existed.
+_queue_resolve_gate() {
+  _QUEUE_GATE_EFFECTIVE=""
+  _QUEUE_GATE_SOURCE=""
+
+  if [ -n "${FORGE_QUEUE_GATE:-}" ]; then
+    _QUEUE_GATE_EFFECTIVE="$FORGE_QUEUE_GATE"
+    _QUEUE_GATE_SOURCE="override:env"
+    return 0
+  fi
+
+  if [ -n "${FORGE_QUEUE_IN_GATE:-}" ]; then
+    echo "ERROR: refusing to resolve the tracked mandatory gate from inside a running gate." >&2
+    echo "       Re-resolving the default here would run the whole bar recursively" >&2
+    echo "       (AB#592). A nested queue must declare FORGE_QUEUE_GATE explicitly," >&2
+    echo "       or fail closed as this does." >&2
     return 65
+  fi
+
+  local file gate
+  file="$(_queue_gate_artifact)"
+  if [ ! -f "$file" ]; then
+    echo "ERROR: the tracked mandatory gate artifact is missing: $file" >&2
+    echo "       A queue with no gate is a merge bypass, so this fails closed rather" >&2
+    echo "       than integrating unguarded. Restore scripts/queue-gate.json (it is" >&2
+    echo "       protected in .claude/gate.json), or set FORGE_QUEUE_GATE to override." >&2
+    return 65
+  fi
+  # `jq -e '<filter>' <file>` EXITS 0 on a 0-byte (and whitespace-only) file —
+  # jq's "no input, no error, no output" behaviour, distinct from malformed JSON
+  # (`{{{`), which jq -e rejects. Without this guard an EMPTY artifact would pass
+  # the schema check below, `.gate` would resolve to "", and `bash -c ""` is a
+  # no-op exit 0: a SILENT, unannounced, zero-verification merge on the governed
+  # default path (truncated write, disk-full, an accidental `>` redirect, a bad
+  # merge). Reject an empty file explicitly, before jq ever sees it.
+  if [ ! -s "$file" ]; then
+    echo "ERROR: the tracked mandatory gate artifact is empty: $file" >&2
+    echo "       An empty artifact would resolve to a no-op gate (a merge bypass)," >&2
+    echo "       so this fails closed. Restore scripts/queue-gate.json, or set" >&2
+    echo "       FORGE_QUEUE_GATE to override." >&2
+    return 65
+  fi
+  if ! jq -e '(.schema == "queue-gate/v1") and (.gate | type == "string") and (.gate | length > 0)' \
+       "$file" >/dev/null 2>&1; then
+    echo "ERROR: the tracked mandatory gate artifact is malformed: $file" >&2
+    echo "       It must be JSON of the form" >&2
+    echo '              {"schema":"queue-gate/v1","gate":"<command>"}.' >&2
+    echo "       Failing closed rather than gating on an unvalidated or empty bar." >&2
+    return 65
+  fi
+  gate="$(jq -r '.gate' "$file" 2>/dev/null || true)"
+  # A shape-valid but whitespace-only gate ("   ") passes `.gate | length > 0`
+  # yet `bash -c "   "` is a no-op exit 0 — the same silent bypass. Trim the
+  # resolved gate and reject it when nothing but whitespace remains. This also
+  # catches a whitespace-only FILE (whose `.gate` resolves to "" above).
+  gate="${gate#"${gate%%[![:space:]]*}"}"
+  gate="${gate%"${gate##*[![:space:]]}"}"
+  if [ -z "$gate" ]; then
+    echo "ERROR: the tracked mandatory gate artifact declares a blank gate: $file" >&2
+    echo "       A blank gate would run as a no-op (bash -c \"\"), a merge bypass," >&2
+    echo "       so this fails closed rather than gating on nothing." >&2
+    return 65
+  fi
+  _QUEUE_GATE_EFFECTIVE="$gate"
+  if [ -n "${FORGE_QUEUE_GATE_FILE:-}" ]; then
+    _QUEUE_GATE_SOURCE="override:file:${file}"
+  else
+    _QUEUE_GATE_SOURCE="tracked"
   fi
   return 0
 }
@@ -725,7 +851,17 @@ _QUEUE_GATE_ANNOUNCED=0
 _queue_announce_gate() {
   [ "$_QUEUE_GATE_ANNOUNCED" -eq 1 ] && return 0
   _QUEUE_GATE_ANNOUNCED=1
-  _queue_announce "mandatory gate: ${FORGE_QUEUE_GATE}"
+  # An override must be UNMISSABLE: the tracked artifact is the default a reader
+  # is entitled to assume, so any deviation from it is shouted, not whispered.
+  case "$_QUEUE_GATE_SOURCE" in
+    override:env)
+      _queue_announce "OVERRIDE: FORGE_QUEUE_GATE is set — the tracked mandatory gate ($(_queue_gate_artifact)) is being OVERRIDDEN by the environment" ;;
+    override:file:*)
+      _queue_announce "OVERRIDE: FORGE_QUEUE_GATE_FILE points at a non-default artifact (${_QUEUE_GATE_SOURCE#override:file:}) — the committed default gate is OVERRIDDEN" ;;
+    *)
+      _queue_announce "mandatory gate resolved from the tracked artifact ($(_queue_gate_artifact))" ;;
+  esac
+  _queue_announce "mandatory gate: ${_QUEUE_GATE_EFFECTIVE}"
   if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
     _queue_announce "the prospective merged result is built by an OVERRIDE, not the built-in git builder: ${FORGE_QUEUE_MERGE_BUILDER}"
   fi
@@ -778,7 +914,11 @@ _queue_gate_env() {
       # bar under it — the recursion observed live during AB#529's landing
       # (three nested full-bar invocations). Excluding it makes a nested
       # integrate fail closed on an undeclared gate instead of recursing.
-      FORGE_QUEUE_GATE) continue ;;
+      # FORGE_QUEUE_GATE_FILE is withheld for the same reason: it too selects a
+      # gate, so a nested run must not inherit the artifact path and re-resolve
+      # the default bar. FORGE_QUEUE_IN_GATE (set at exec time below) then makes
+      # such a nested default resolution fail closed (AB#551 / AB#592).
+      FORGE_QUEUE_GATE|FORGE_QUEUE_GATE_FILE) continue ;;
     esac
     eval "_QUEUE_GATE_ENV+=(\"${n}=\${${n}}\")"
   done
@@ -793,7 +933,7 @@ _queue_gate_env() {
       # automatic loop above does — the gate never sees it by either path.
       # (FORGE_QUEUE_STATE is deliberately NOT reserved: a status-probe gate
       # genuinely needs the ledger path, which is the escape hatch's purpose.)
-      FORGE_QUEUE_GATE) continue ;;
+      FORGE_QUEUE_GATE|FORGE_QUEUE_GATE_FILE) continue ;;
     esac
     eval "v=\"\${${n}+set}\""
     [ "$v" = "set" ] || continue
@@ -833,6 +973,11 @@ _queue_gate_set() {
   local id src
 
   _queue_unit_usable "$base" "$@" || return 1
+  # Ensure the gate is resolved. integrate resolves it once before the lock; the
+  # direct-call tests reach here without that, so resolve on demand (idempotent).
+  if [ -z "${_QUEUE_GATE_EFFECTIVE:-}" ]; then
+    _queue_resolve_gate || return $?
+  fi
   for id in "$@"; do
     srcs+=("$(_queue_field "$id" source_branch)")
   done
@@ -877,6 +1022,12 @@ _queue_gate_set() {
   _queue_announce_gate
   _queue_announce "gating [${ids}] against the prospective merge of '${base}'@${tip} (${purpose})"
   _queue_gate_env || { rm -rf "$work"; return 1; }
+  # The TRUSTED worktree the queue runs in — handed to the gate so it can run its
+  # own scripts from the trusted copy rather than the merged tree it is judging
+  # (AB#594 F1). Non-fatal if absent: an override gate that needs no scripts of
+  # its own (the mock in the tests) does not use it.
+  local gate_repo=""
+  gate_repo="$(_queue_repo_root 2>/dev/null || true)"
   rc=0
   # The gate's OWN output goes to stderr, never this function's stdout: the
   # only thing on stdout is the gated tip below, which the caller captures with
@@ -893,7 +1044,9 @@ _queue_gate_set() {
       FORGE_QUEUE_BASE="$base" \
       FORGE_QUEUE_GATED_TIP="$tip" \
       FORGE_QUEUE_TREE="$tree" \
-      bash -c "${FORGE_QUEUE_GATE}"
+      FORGE_QUEUE_REPO="$gate_repo" \
+      FORGE_QUEUE_IN_GATE=1 \
+      bash -c "${_QUEUE_GATE_EFFECTIVE}"
   ) >&2 || rc=$?
   rm -rf "$work"
 
@@ -923,15 +1076,20 @@ _queue_gate_set() {
 _queue_record_gate() {
   local purpose="$1" ids="$2" base="$3" tip="$4" verdict="$5" stale=false
   [ -f "$(_queue_stale_marker)" ] && stale=true
+  local overridden=false
+  case "${_QUEUE_GATE_SOURCE:-}" in override:*) overridden=true ;; esac
   _queue_update '.gate_runs += [
       {purpose:$p, unit:$u, base:$b, base_tip:$t, verdict:$v, gate:$g,
+       gate_source:$gsrc, gate_overridden:$ov,
        base_tip_stale:$stale, at:$at}
       + (if $builder == "" then {} else {builder:$builder} end)
       + (if $tipsrc  == "" then {} else {tip_source:$tipsrc} end)
     ]' \
     --arg p "$purpose" --arg u "$ids" --arg b "$base" --arg t "$tip" \
     --arg v "$verdict" --arg at "$(_queue_now)" \
-    --arg g "${FORGE_QUEUE_GATE:-}" \
+    --arg g "${_QUEUE_GATE_EFFECTIVE:-}" \
+    --arg gsrc "${_QUEUE_GATE_SOURCE:-}" \
+    --argjson ov "$overridden" \
     --argjson stale "$stale" \
     --arg builder "${FORGE_QUEUE_MERGE_BUILDER:-}" \
     --arg tipsrc "${FORGE_QUEUE_BASE_TIP:-}"
@@ -1309,7 +1467,7 @@ integrate() {
   esac
   [ "$max_batch" -ge 1 ] || { echo "ERROR: --max must be at least 1" >&2; return 64; }
 
-  _queue_gate_declared || return $?
+  _queue_resolve_gate || return $?
   _queue_lock || return 1
   _queue_init || { _queue_unlock; return 1; }
 
