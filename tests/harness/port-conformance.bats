@@ -648,6 +648,42 @@ FIXTURE
   [ "$(jq 'length' <<<"$output")" -eq 0 ]
 }
 
+# AB#530 (following AB#525): the suite above verifies read operations only
+# against the reference (mock) adapter via conformance_requires_reference — it
+# never once calls a REAL adapter's query_stale_claims or query_ready. That gap
+# is exactly why a live HTTP 400 on query_stale_claims went undetected: nothing
+# here exercised the real HTTP path for that operation at all. These two cases
+# close it, using the SAME live-lane guard (conformance_requires_lane) as every
+# other adapter-under-test assertion in this file — off by default, on only
+# under PORT_CONFORMANCE_LIVE=1 with a real, non-mock BOARD_CONFORMANCE_ADAPTER.
+# They are deliberately READ-ONLY (no create/claim/update/delete) and assert
+# only a bare, non-erroring response — never specific board content, which
+# would make the case depend on what happens to be on the live board today.
+
+@test "live lane: query_stale_claims returns a bare, non-erroring response from the real adapter" {
+  conformance_requires_lane
+  port_run query_stale_claims
+  [ "$status" -eq 0 ]
+  # Read-only assertion: a stale-claims list is one id per line, or empty
+  # (REQ-509's "empty is a valid answer"). Never assert which ids are stale —
+  # that depends on the live board's current state, not on this suite.
+  if [ -n "$output" ]; then
+    run grep -qiE 'error|exception|traceback' <<<"$output"
+    [ "$status" -ne 0 ]
+  fi
+}
+
+@test "live lane: query_ready returns a bare, non-erroring response from the real adapter" {
+  conformance_requires_lane
+  port_run query_ready
+  [ "$status" -eq 0 ]
+  if [ -n "$output" ]; then
+    run grep -qiE 'error|exception|traceback' <<<"$output"
+    [ "$status" -ne 0 ]
+  fi
+}
+
+
 @test "REQ-509: a stub that returns success without performing the operation is caught" {
   # The meta-test. Everything above asserts that the real adapters behave; this
   # asserts the assertion itself has teeth, by running the same rule against an
