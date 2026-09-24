@@ -72,6 +72,30 @@ _fixture() {
   [ "$status" -eq 65 ]
 }
 
+@test "falsify AB#621: a test whose runner is not on PATH (exit 127) fails closed, not falsified" {
+  _fixture
+  # The reported bug: a clean clone missing bats/jq makes the test command exit
+  # 127, which the old code counted as 'the test failed on base' -> a green
+  # falsification from a missing tool. It must be CANNOT FALSIFY (exit 65).
+  run bash "$FAL" --worktree "$W" --base "$BASE" --impl impl.sh --test 'definitely-not-a-real-command-xyzzy' --quiet
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"CANNOT FALSIFY"* ]]
+  # crucially: never reported as evidence
+  [[ "$output" != *'"falsified":true'* ]]
+}
+
+@test "falsify AB#621: a test command present but not executable (exit 126) fails closed, not falsified" {
+  _fixture
+  printf '#!/bin/sh\necho ran\n' >"$W/runner.sh"   # deliberately NOT chmod +x
+  git -C "$W" add runner.sh; git -C "$W" commit -qm runner
+  run bash "$FAL" --worktree "$W" --base "$BASE" --impl impl.sh --test './runner.sh' --quiet
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"CANNOT FALSIFY"* ]]
+  [[ "$output" != *'"falsified":true'* ]]
+}
+
 @test "belongs: every item carrying the component passes (exit 0)" {
   run bash -c "echo '[{\"id\":1,\"fields\":{\"C\":\"252\"}},{\"id\":2,\"fields\":{\"C\":\"252\"}}]' | bash '$BEL' --items - --field '.fields.C' --value 252 --quiet"
   echo "status=$status output=$output"
