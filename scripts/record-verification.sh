@@ -82,7 +82,9 @@ fi
 req_results_file="$(mktemp)"
 skipped_reqs_file="$(mktemp)"
 skipped_lines_file="$(mktemp)"
-trap 'rm -f "$req_results_file" "$skipped_reqs_file" "$skipped_lines_file"' EXIT
+result_numbers_file="$(mktemp)"
+result_lines_file="$(mktemp)"
+trap 'rm -f "$req_results_file" "$skipped_reqs_file" "$skipped_lines_file" "$result_numbers_file" "$result_lines_file"' EXIT
 
 # If test results file is provided, parse it; otherwise run the tests
 if [ -n "$TEST_RESULTS" ] && [ -f "$TEST_RESULTS" ]; then
@@ -94,6 +96,74 @@ else
     exit 1
   fi
   tap_output="$(bats tests/requirements/ 2>&1)" || true  # capture even on failure
+fi
+
+# --- AB#538: TAP plan integrity (evidence-forgery guard) --------------------
+#
+# Everything below only ever looked at lines that happened to match
+# "ok/not ok N REQ-NNN: ..." -- it never checked those lines against the TAP
+# plan ("1..N") bats declares at the top of the stream. bats itself notices
+# a mismatch (the "executed N tests, expected M" warning) but nothing
+# downstream ever read it, so a committed test could mint an extra, unearned
+# "ok 42 REQ-994: forged" line and this script would happily record
+# Released/Pass for a requirement with no real test behind it -- the plan
+# was right there in the stream, it just was never enforced.
+#
+# This block makes the plan authoritative, BEFORE any harvesting or board
+# writes happen: every "ok"/"not ok N ..." result line in the stream -- not
+# just REQ-tagged ones, since a forged line need not carry a REQ- prefix to
+# inflate the count -- is checked against the declared "1..N", and the
+# harvest is refused outright if:
+#   - no plan line is found at all (nothing to check the count against, so
+#     an unplanned stream can't be trusted to be complete -- fail closed)
+#   - the number of result lines != N
+#   - any test number repeats (a legitimate TAP run never reissues one)
+#   - any test number falls outside 1..N
+#
+# Result lines are captured as number/line pairs so a duplicate or
+# out-of-range failure can name the offending line, not just its number.
+# Control characters -- CR included, since a terminal treats a bare CR as
+# "return to column 0" and a crafted description can abuse that to visually
+# overwrite/hide real output -- are stripped before anything is echoed.
+plan_n=""
+while IFS= read -r line; do
+  clean_line="$(printf '%s' "$line" | tr -d '\000-\010\013-\037')"
+  if [ -z "$plan_n" ] && [[ "$clean_line" =~ ^1\.\.([0-9]+)[[:space:]]*(#.*)?$ ]]; then
+    plan_n="${BASH_REMATCH[1]}"
+    continue
+  fi
+  if [[ "$clean_line" =~ ^(ok|not\ ok)\ ([0-9]+)([[:space:]]|$) ]]; then
+    num="${BASH_REMATCH[2]}"
+    echo "$num" >>"$result_numbers_file"
+    printf '%s\t%s\n' "$num" "$clean_line" >>"$result_lines_file"
+  fi
+done <<<"$tap_output"
+
+if [ -z "$plan_n" ]; then
+  echo "Error: TAP output has no test plan ('1..N'); refusing to harvest results that can't be checked for completeness (evidence-forgery guard, AB#538)" >&2
+  exit 1
+fi
+
+result_count="$(wc -l <"$result_numbers_file" | tr -d '[:space:]')"
+if [ "$result_count" -ne "$plan_n" ]; then
+  echo "Error: TAP plan declared 1..${plan_n} but ${result_count} result line(s) were found in the stream -- refusing to harvest a run whose executed count doesn't match its declared plan (evidence-forgery guard, AB#538)" >&2
+  exit 1
+fi
+
+dup_numbers="$(sort -n "$result_numbers_file" | uniq -d)"
+if [ -n "$dup_numbers" ]; then
+  echo "Error: TAP output repeats test number(s), which a legitimate TAP run never does (evidence-forgery guard, AB#538):" >&2
+  while IFS= read -r dup; do
+    [ -n "$dup" ] || continue
+    awk -F'\t' -v n="$dup" '$1 == n {print "  #" $1 ": " $2}' "$result_lines_file" >&2
+  done <<<"$dup_numbers"
+  exit 1
+fi
+
+if awk -F'\t' -v n="$plan_n" '$1 < 1 || $1 > n {found=1} END {exit !found}' "$result_lines_file"; then
+  echo "Error: TAP output has test number(s) outside the declared plan 1..${plan_n} (evidence-forgery guard, AB#538):" >&2
+  awk -F'\t' -v n="$plan_n" '$1 < 1 || $1 > n {print "  #" $1 ": " $2}' "$result_lines_file" >&2
+  exit 1
 fi
 
 # Parse TAP output to map test results
@@ -188,6 +258,24 @@ if [ -s "$skipped_lines_file" ]; then
     done < <(sort -u "$skipped_lines_file")
     echo ""
   } >&2
+fi
+
+# AB#538: turn the warning above into a real control instead of log noise a
+# caller can throw away. It was stderr-only and nothing downstream ever
+# gated on it, so a CI step that discards/collapses stderr (or a human
+# skimming stdout) never saw it -- the exact "only protest...discarded"
+# gap this fix closes. A GitHub-Actions-style `::warning::` workflow
+# command is recognized by the runner and rendered in the job's
+# Annotations panel regardless of how the rest of the log is handled, so it
+# survives being thrown away the way plain text didn't. It is emitted on
+# stdout (the channel workflow-command scanning documents) and names the
+# affected requirement(s), not just a bare count, so it can't be waved off.
+# (Threading the count into the board's RD evidence fields was considered
+# too: rejected here because it would mean changing record_verification()'s
+# signature in every board adapter -- out of scope for this file-scoped fix.)
+if [ "$skipped_count" -gt 0 ]; then
+  skipped_req_list="$(sort -u "$skipped_reqs_file" | tr '\n' ',' | sed 's/,$//')"
+  echo "::warning::record-verification.sh: ${skipped_count} skipped/TODO test(s) in TAP output are not verification evidence (requirement(s): ${skipped_req_list})"
 fi
 
 # Also harvest @verifies annotations directly from test files to catch requirements
