@@ -1,4 +1,5 @@
 {
+  "_comment": "AB#614: 'requirementDraft' is a historical key name — the Agent Enabled Requirement type has no 'Draft' state (its states are Review -> Approved -> Deprecated -> Retired), so the value below is 'Review', the type's actual pre-approval state. The key was kept (not renamed to e.g. requirementPreApproval) because the rename's ripple reaches docs, the schema, and other adapters' scripts beyond the board-port layer.",
   "workItemTypes": {
     "story": "Agent Enabled User Story",
     "requirement": "Agent Enabled Requirement",
@@ -23,7 +24,7 @@
     "storyInProgress": "InDevelopment",
     "storyDeployed": "Deployed",
     "storyReleased": "Released",
-    "requirementDraft": "Draft",
+    "requirementDraft": "Review",
     "requirementReview": "Review",
     "requirementApproved": "Approved",
     "rdUnreleased": "Unreleased",
