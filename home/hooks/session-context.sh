@@ -85,6 +85,55 @@ if [ -f "$gate" ]; then
   fi
 fi
 
+# An overridden gate that is bypassed on purpose is announced above. A gate
+# that silently fails to WIRE at all is a different, worse failure: Claude
+# Code treats any non-2 hook exit as non-blocking, so a hook whose command
+# does not resolve to an executable -- wrong path, chmod -x'd away, or a
+# "$HOME/..." path install.sh absolutized against a HOME that has since
+# moved -- fails OPEN and SILENTLY. There is no error, no block, nothing in
+# the transcript. Nothing in-repo can repair that hook from here; all this
+# can do is make the breakage loud at the very first prompt of the next
+# session, alongside install.sh --check drift.
+settings_file="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+if [ -f "$settings_file" ]; then
+  broken=()
+  while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    exe="${cmd%% *}"
+    # Path-spelling variants: the literal, un-rendered "$HOME/..." spelling
+    # (the source files keep it that way on purpose -- see settings.base.json)
+    # and "~/..." both expand against the REAL, current $HOME. An already-
+    # absolutized path (what install.sh normally renders) is left exactly as
+    # written -- re-expanding it against today's $HOME would hide the one case
+    # this exists to catch: a HOME that has moved since install, leaving a
+    # stale absolute path that used to resolve and silently does not anymore.
+    # shellcheck disable=SC2088  # both patterns below match a LITERAL
+    # leading "$HOME/" or "~/", then expand it by hand against the real,
+    # current $HOME on the right-hand side — shell expansion of the pattern
+    # itself would defeat the point (see the HOME-moved comment above).
+    case "$exe" in
+      "\$HOME/"*) exe="$HOME/${exe#\$HOME/}" ;;
+      "~/"*) exe="$HOME/${exe#\~/}" ;;
+    esac
+    case "$exe" in
+      /*)
+        [ -f "$exe" ] && [ -x "$exe" ] && continue
+        ;;
+      *)
+        command -v "$exe" >/dev/null 2>&1 && continue
+        ;;
+    esac
+    broken+=("$cmd")
+  done < <(jq -r '.hooks[]?[]?.hooks[]?.command // empty' "$settings_file" 2>/dev/null | sort -u)
+
+  if [ "${#broken[@]}" -gt 0 ]; then
+    notes+=("!!! HOOK WIRING BROKEN !!! ${#broken[@]} wired hook command(s) in $settings_file do NOT resolve to an executable in this environment -- they fail OPEN and SILENTLY (no error, no block, no log entry). Fix the path or restore +x, then start a new session:")
+    for b in ${broken[@]+"${broken[@]}"}; do
+      notes+=("    -> $b")
+    done
+  fi
+fi
+
 if [ "${#notes[@]}" -gt 0 ]; then
   printf 'session-context (%s):\n' "$top"
   printf -- '- %s\n' "${notes[@]}"
