@@ -54,7 +54,7 @@ category is what the board columns and the "completed" rollups key off).
 | `storyInProgress` | `InDevelopment` | Agent Enabled User Story | In Progress |
 | `storyDeployed` | `Deployed` | Agent Enabled User Story | In Progress |
 | `storyReleased` | `Released` | Agent Enabled User Story | Completed |
-| `requirementDraft` | `Draft` | Agent Enabled Requirement | Proposed |
+| `requirementDraft` | `Review` | Agent Enabled Requirement | In Progress |
 | `requirementReview` | `Review` | Agent Enabled Requirement | In Progress |
 | `requirementApproved` | `Approved` | Agent Enabled Requirement | Completed |
 | `rdUnreleased` | `Unreleased` | Agent Requirement Delivery | Proposed |
@@ -64,6 +64,12 @@ category is what the board columns and the "completed" rollups key off).
 `Failing` must **not** be in the Completed category. A failing delivery record
 that counts as completed is a failure that disappears from every rollup, which
 is the condition the release gate exists to surface.
+
+`requirementDraft` and `requirementReview` both resolve to the same `Review`
+state: `Agent Enabled Requirement` has no separate "Draft" state (its states
+are `Review` -> `Approved` -> `Deprecated` -> `Retired`), so do not create one.
+Create only `Review` and `Approved` here; the declaration keeps two neutral
+roles for the one pre-approval state for historical reasons (AB#614).
 
 ## 4. Custom fields
 

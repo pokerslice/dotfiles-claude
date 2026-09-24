@@ -16,7 +16,10 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 #
 # If you are changing a mapping on purpose, update the hash in the same commit.
 # That is the point: a workflow change should be a visible line in a diff.
-DEFAULT_PROFILE_SHA=9b734a3a5f0b9c74b022239d2bda5f32a2766101
+# AB#614: DEFAULT_PROFILE_SHA moved when states.requirementDraft was corrected
+# from "Draft" (a state the Agent Enabled Requirement type does not have, and
+# which HTTP 400s on write) to "Review" (its real pre-approval state).
+DEFAULT_PROFILE_SHA=5f4e33f71951418685f3b3432f3a07126ab4a013
 GITHUB_PROFILE_SHA=563d7172d71caaf7f99500cb551f34c50e178e93
 
 setup() {
@@ -48,6 +51,30 @@ profile_sha() {
   [ "$status" -eq 0 ]
   [ "$(profile_sha scripts/boards/default-process.json)" = "$DEFAULT_PROFILE_SHA" ]
   [ "$(profile_sha scripts/boards/github-process.json)" = "$GITHUB_PROFILE_SHA" ]
+}
+
+# AB#614: the declared requirement pre-approval state must be one the live
+# Azure DevOps "Agent Enabled Requirement" work item type actually accepts.
+# That type's real state set — Review (pre-approval) -> Approved -> Deprecated
+# -> Retired, per docs/board-setup/azure-devops.md's provisioning table and the
+# live board (no "Draft" state exists on this type) — is hardcoded here rather
+# than re-derived from the profile under test, because the whole point is to
+# catch the profile asserting a value the type does not support. A declared
+# value outside this set 400s on write; jq -e was already run once in setup
+# and offers no extra confidence here, so this checks membership directly.
+AER_REAL_STATES=(Review Approved Deprecated Retired)
+
+@test "REQ-510: the declared requirement pre-approval state is one the Agent Enabled Requirement type accepts" {
+  local declared
+  declared="$(jq -r '.states.requirementDraft' scripts/boards/default-process.json)"
+  local ok=1 s
+  for s in "${AER_REAL_STATES[@]}"; do
+    [ "$declared" = "$s" ] && ok=0
+  done
+  [ "$ok" -eq 0 ] || {
+    echo "states.requirementDraft = '$declared', which is not one of: ${AER_REAL_STATES[*]}"
+    return 1
+  }
 }
 
 @test "REQ-510: an incomplete or invented mapping is rejected before it is used, naming the element" {

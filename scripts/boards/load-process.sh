@@ -210,6 +210,11 @@ export STATE_STORY_DEPLOYED
 STATE_STORY_DEPLOYED="$(jq -r '.states.storyDeployed' "$_process_profile_file")"
 export STATE_STORY_RELEASED
 STATE_STORY_RELEASED="$(jq -r '.states.storyReleased' "$_process_profile_file")"
+# AB#614: "requirementDraft"/STATE_REQ_DRAFT is a historical name — the Agent
+# Enabled Requirement type has no "Draft" state (Review -> Approved ->
+# Deprecated -> Retired), so default-process.json's value here is "Review",
+# the type's actual pre-approval state. Kept rather than renamed: the ripple
+# reaches docs, the schema and other scripts beyond the board-port layer.
 export STATE_REQ_DRAFT
 STATE_REQ_DRAFT="$(jq -r '.states.requirementDraft' "$_process_profile_file")"
 export STATE_REQ_REVIEW
