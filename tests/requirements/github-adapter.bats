@@ -99,20 +99,17 @@ EOF
 # fatal "unbound variable" pre-4.4 (fixed in bash 4.4); mirrors the AB#528 fix
 # for the identical crash in azuredevops.sh (see board-port-adapter-defects.bats).
 #
-# github.sh additionally uses an associative array (`declare -gA
-# _GH_STATE_OPT`), which bash 3.2 cannot even parse (`-A`/`-g` are bash-4+),
-# so real macOS /bin/bash fails to *source* github.sh at all — a separate,
-# pre-existing incompatibility that AB#536 does not fix (see completion
-# report / follow-up). These tests skip on such a shell so they neither
-# false-fail nor silently pass on an unrelated error; the guard fix itself
-# was verified under a bash that has BOTH associative-array support and the
-# pre-4.4 empty-array bug (bash 4.3), which reproduces the exact "unbound
-# variable" failure this WI targets. See home/skills/drain/references/handoff.md.
+# github.sh formerly also used an associative array (`declare -gA _GH_STATE_OPT`)
+# and a `${type,,}` case-modification expansion, both bash-4+, so real macOS
+# /bin/bash (3.2) could not even *source* the adapter. AB#622 replaced both with
+# 3.2-safe constructs (a TAB-delimited scalar map + a tr-based lowercase), so
+# these tests now RUN on stock /bin/bash instead of skipping — the un-skip is
+# itself the AB#622 evidence (revert the fix and github.sh fails to source under
+# 3.2 again). See home/skills/drain/references/handoff.md.
 # -----------------------------------------------------------------------------
 
 @test "github: create_item with no --field/--label does not abort with 'unbound variable' under bash 3.2" {
   [ -x /bin/bash ] || skip "no /bin/bash on this platform"
-  /bin/bash -c 'declare -gA _x 2>/dev/null'     || skip "system /bin/bash lacks associative-array support (declare -gA) — github.sh cannot be sourced at all on this shell; separate pre-existing gap, not this WI's bug (AB#536 follow-up)"
 
   cd "$REPO_ROOT" || exit 1
   run /bin/bash -c '
@@ -128,7 +125,6 @@ EOF
 
 @test "github: update_item with no --field does not abort with 'unbound variable' under bash 3.2" {
   [ -x /bin/bash ] || skip "no /bin/bash on this platform"
-  /bin/bash -c 'declare -gA _x 2>/dev/null'     || skip "system /bin/bash lacks associative-array support (declare -gA) — github.sh cannot be sourced at all on this shell; separate pre-existing gap, not this WI's bug (AB#536 follow-up)"
 
   cd "$REPO_ROOT" || exit 1
   run /bin/bash -c '
@@ -140,4 +136,16 @@ EOF
   [ "$status" -eq 0 ]
   ! grep -qi 'unbound variable' <<<"$output"
   grep -qE 'DRY-RUN' <<<"$output"
+}
+
+@test "github AB622: github.sh uses no bash-4-only case-modification (\${x,,}/\${x^^}), so it runs on bash 3.2" {
+  # ${var,,}/${var^^}/${var,}/${var^} are bash 4+; on stock macOS /bin/bash (3.2)
+  # they are a runtime 'bad substitution'. The link_items path that used ${type,,}
+  # needs a live board to exercise, so guard it statically: a regression reappears
+  # here even without a real GitHub project. Reverting AB#622 reddens this.
+  # Leading class also allows digits/@/* so a case-mod on a positional or special
+  # parameter (${1,,}, ${@,,}) is caught too, not only on named variables.
+  run grep -nE '\$\{[A-Za-z0-9_@*][A-Za-z0-9_]*(,,|\^\^|,|\^)' "$REPO_ROOT/scripts/boards/github.sh"
+  echo "offending lines: $output"
+  [ -z "$output" ]
 }

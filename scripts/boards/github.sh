@@ -60,9 +60,12 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # 
 
 # Resolved once per run: LIVE or DRY-RUN
 _GH_MODE=""
-# Cache of State single-select option ids (name -> id). The companion scalar flag
-# avoids testing an empty associative array under `set -u` (which throws unbound).
-declare -gA _GH_STATE_OPT
+# Cache of State single-select option ids as newline-delimited "name<TAB>id"
+# rows. A plain scalar — NOT `declare -gA` — so github.sh SOURCES on bash 3.2,
+# the /bin/bash macOS ships, where associative arrays (`-A`/`-g`) do not parse at
+# all and made the whole adapter unusable on that shell (AB#622). The companion
+# flag records "loaded" without testing an array under `set -u`.
+_GH_STATE_OPT_MAP=""
 _GH_STATE_OPT_LOADED=""
 
 # _gh_resolve_auth — decide LIVE vs DRY-RUN (once)
@@ -105,7 +108,15 @@ _gh_gql() {
   rm -f "$err_file"; return 2
 }
 
-# _gh_load_state_opts — populate _GH_STATE_OPT (name -> option id) once
+# _gh_state_opt_id <name> — the cached option id for a State option NAME, or
+# empty. A bash-3.2-safe replacement for an associative-array lookup: the map is
+# TAB-delimited "name<TAB>id" rows, so an exact field match finds it even when the
+# option name contains spaces ("In Development").
+_gh_state_opt_id() {
+  printf '%s' "$_GH_STATE_OPT_MAP" | awk -F'\t' -v n="$1" '$1 == n { print $2; exit }'
+}
+
+# _gh_load_state_opts — populate _GH_STATE_OPT_MAP (name -> option id) once
 _gh_load_state_opts() {
   [ -n "$_GH_STATE_OPT_LOADED" ] && return 0
   local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
@@ -122,7 +133,7 @@ _gh_load_state_opts() {
   [ "$rc" -ne 0 ] && return "$rc"
   local name id
   while IFS=$'\t' read -r name id; do
-    [ -n "$name" ] && _GH_STATE_OPT["$name"]="$id"
+    [ -n "$name" ] && _GH_STATE_OPT_MAP+="${name}"$'\t'"${id}"$'\n'
   done < <(jq -r '.data.node.options[]? | "\(.name)\t\(.id)"' "$f")
   _GH_STATE_OPT_LOADED=1
 }
@@ -176,7 +187,7 @@ _gh_set_number() {  # <item_id> <field_id> <number>
 }
 _gh_set_state() {  # <item_id> <state_name>
   _gh_load_state_opts || return 2
-  local oid="${_GH_STATE_OPT[$2]:-}"
+  local oid; oid="$(_gh_state_opt_id "$2")"
   if [ -z "$oid" ]; then echo "  ERROR: unknown State option '$2'" >&2; return 2; fi
   local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "set State=$2" \
@@ -327,11 +338,15 @@ _adapter_link_items() {
     echo "  [DRY-RUN] Would link #$from -> #$to ($type)"; return 0
   fi
 
-  case "${type,,}" in
+  # Lowercase via tr, not a bash-4 case-modification parameter expansion, which
+  # is a "bad substitution" on bash 3.2 (AB#622); this keeps link_items working
+  # on stock macOS /bin/bash, not merely sourceable.
+  local type_lc; type_lc="$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')"
+  case "$type_lc" in
     parent|child)
       # sub-issue parent is the "from" for Parent, the "to" for Child
       local parent_num child_num
-      if [ "${type,,}" = "parent" ]; then parent_num="$from"; child_num="$to"; else parent_num="$to"; child_num="$from"; fi
+      if [ "$type_lc" = "parent" ]; then parent_num="$from"; child_num="$to"; else parent_num="$to"; child_num="$from"; fi
       local pnode cnode rc=0
       pnode="$(_gh_issue_node "$parent_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       cnode="$(_gh_issue_node "$child_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
