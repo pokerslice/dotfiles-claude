@@ -214,6 +214,12 @@ work item source is.
   tail can hide an earlier failure. Run shell scripts and test suites on the
   engine CI uses, not the host default (this Mac's `/bin/bash` is 3.2; CI runs
   bash 5, and constructs that abort only on one of them are invisible otherwise).
+- **Own your background work.** A dispatched agent owns any background job it
+  starts (a build, a long verify, a background `integrate`): poll it and read
+  its result. There is no notification to wait on — nothing pings you when it
+  finishes. Blocking on an external signal that never arrives is a stall, not
+  progress; if you cannot proceed without a result you do not have, report
+  `blocked` rather than waiting on a signal that is not coming.
 - **Scope completeness.** A PR that closes an item must satisfy the item's WHOLE
   declared scope. If an item bundles a surface change with a trust-boundary guard
   (data-access rules/policies, auth, payments, PII, prod config), a

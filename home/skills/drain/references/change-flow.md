@@ -250,6 +250,14 @@ gated behind explicit human approval via `permissions.ask` — see
 `docs/agent-conventions.md` § "Enforced approval for high-risk actions" for the
 gate list, escalation sequence, and the routine actions that stay autonomous.
 
+**The one sanctioned force-push is a track rebase.** A track's items build on
+each other (`parallel.md` § Inside a track), so re-basing a track branch onto an
+advanced base and force-pushing it is the single expected force-push in this
+flow. It still passes through the `permissions.ask` gate: when the classifier
+trips on that force-push, the trip is **expected-and-approved** — a human clears
+it at the gate — not a signal of an out-of-process push. Any other force-push is
+not sanctioned and stays a genuine stop.
+
 ## The integration queue (AB#516 / REQ-512)
 
 `scripts/forge/queue.sh`, in the repository being changed. It is not an adapter
@@ -460,7 +468,11 @@ baseline put ~25 full runs in one batch down to this policy alone. A fix
 round driven by a 2e finding re-verifies only the file(s) tied to the
 finding (SKILL.md § 2e); the full bar stays mandatory at 2d's first pass and
 again at 2f, immediately before push — a red bar at 2f means back to 2c-2e,
-never a silent patch on top of an already-reviewed diff.
+never a silent patch on top of an already-reviewed diff. One exception widens the
+tier rather than narrowing it: when the diff is non-empty but the grep-derived
+`tests/**` set is empty, that is a **traceability gap** — no test names the
+changed code — so the tier escalates to the full bar and the missing coverage is
+flagged, never treated as a green fix round (SKILL.md § 2e).
 
 **Why 2f still runs the full bar even though landing is gated.** Since the
 `protect-main` ruleset (PR required, `quality` a required status check, no
@@ -497,3 +509,16 @@ mis-readings waiting to happen:
   reason to skip it.
 
 This closes the coordination note this section used to carry.
+
+### The container parity lane (a named step, not reviewer memory)
+
+Pre-push, any diff touching `home/hooks/` or `scripts/` runs the shell parity
+lane as a **named step run manually pre-push** — a repeatable, written-down
+procedure rather than something a reviewer remembers to ask for (a CI job that
+would enforce it automatically is deferred — see the AB#545 handoff): `shellcheck`
+and `bats` under the **pinned containers** (`koalaman/shellcheck-alpine` and
+`ubuntu:24.04`), plus `/bin/bash -n` on every touched script. The container half is load-bearing: it pins the shell to CI's
+bash 5 + GNU coreutils, which the host's bash 3.2 cannot stand in for —
+constructs that abort on only one of the two are otherwise invisible. A diff in
+those paths is not push-ready until this step has run green; do not carry it in a
+reviewer's head.
