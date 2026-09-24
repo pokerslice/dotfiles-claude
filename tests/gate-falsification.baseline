@@ -40,28 +40,8 @@
 # scripts/validate-config.sh already applies to forge_access_allow and the
 # board-access scan.
 #
-# AB#547 and AB#548 are filed (confirmed by the coordinator dispatching
-# AB#546); AB#547 back-fills the one hook gap, AB#548 back-fills the section
-# gaps. Splitting AB#548 into one Story per section (or per small cluster) is
-# refinement's call, not this gate's.
-
-
-section:Prerequisites|AB#548
-section:JSON|AB#548
-section:Transitional root settings.json mirrors the base|AB#548
-section:Process profiles|AB#548
-section:Agent frontmatter|AB#548
-section:Portable config: no project-specific issue refs|AB#548
-section:Portable config: no single-stack assumptions|AB#548
-section:README agent tree (superseded by the generated inventory)|AB#548
-section:git pre-commit hook is executable|AB#548
-section:Shipped hooks are wired into home/settings.base.json|AB#548
-section:Test-name TAP-comment contract (record-verification.sh parser)|AB#548
-section:Board port: document, dispatcher and adapters agree on the operation set|AB#548
-section:Board port: every supported platform has a mapping and a setup definition|AB#548
-section:Board port: the documented configuration matches load-config.sh|AB#548
-section:Board port: no platform-specific board access outside scripts/boards/|AB#548
-section:Forge port contract (docs/forge-port.md)|AB#548
-section:Forge config carries no credential|AB#548
-section:Board config carries no credential|AB#548
-section:Forge port: no code-host access outside scripts/forge/|AB#548
+# AB#547 and AB#548 were filed (confirmed by the coordinator dispatching
+# AB#546); AB#547 back-filled the one hook gap, AB#548 back-filled all 19
+# section gaps (moved to `covered` in the manifest, one negative control per
+# gate, sandboxed per the AB#544 lesson). No AB#548 entries remain here — see
+# scripts/validate-config.sh for the controls.
