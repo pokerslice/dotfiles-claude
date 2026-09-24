@@ -2326,7 +2326,9 @@ fi
 #      file and prove nothing about THIS gate specifically;
 #   3. evidence in scripts/validate-config.sh must land the anchor on a line
 #      that is ITSELF an executed ok:/FAIL: control assertion (the
-#      classify_hook_cmd/bash-3.2 convention), not a comment or a header;
+#      classify_hook_cmd/bash-3.2 convention), not a comment or a header, AND
+#      (AB#549) that assertion must sit inside a CONDITIONAL branch — an
+#      unconditional echo that always prints `ok: ... control` proves nothing;
 #   4. evidence in a bats file must be an actual `@test "..."` line, AND that
 #      test must carry its own `# @falsifies <gate-id>` tag in the 3 lines
 #      above it — the tag states the test's FALSIFICATION purpose in a form
@@ -2360,6 +2362,95 @@ gate_title() {
   esac
 }
 
+# gfc_anchor_conditional <file> <anchor> — AB#549 (REQ-543 hardening).
+#
+# The interim narrowing of the "unconditional-echo dodge" the AB#546 review
+# named: verifying a `covered` in-file anchor lands on an executed
+# `echo "ok:/FAIL: ... control ..."` line is not enough — an UNCONDITIONAL
+# echo (one that runs every time, outside any if/elif/else branch) prints
+# `ok: ... control` regardless of outcome and proves nothing. So for every
+# control-echo line that carries the anchor, this checks the line sits INSIDE
+# a conditional branch: the nearest preceding non-blank, non-comment line at a
+# strictly SMALLER indentation (its structural encloser) must be an
+# `if`/`elif`/`then`/`else` opener, or a GENUINE `case` pattern arm — a line
+# ending in `)` whose own parent is a `case ... in` opener and which is not an
+# assignment/array/arith paren form (`x=$(...)`, `arr=(...)`, `$((...))`). A
+# bare `)`-terminated line does NOT qualify (AB#549 review).
+#
+# Found via a single forward pass with a monotonic indent stack (top of stack
+# is always the nearest strictly-smaller-indent line seen so far) — pure bash,
+# read from the file by redirection into a while-loop, so there is no pipe into
+# an early-exiting reader and therefore no SIGPIPE-under-pipefail race (the
+# same hazard documented at length in the in-file branch below).
+#
+# Returns: 0 = anchor is on at least one control-echo line and EVERY such line
+# is conditional; 2 = anchor is on no control-echo line at all; 3 = anchor is
+# on a control-echo line that is NOT recognized as conditional (prints that
+# line number) — either genuinely unconditional, or a shape this static check
+# deliberately does not vouch for.
+#
+# HONEST SCOPE — what this STRUCTURAL check does and does NOT prove:
+#   - It accepts an if/elif/then/else branch and a genuine case-pattern arm.
+#   - It CANNOT tell a real guard from an always-true one: `if true; then echo
+#     "ok: ...control"` is accepted though it runs every time. Detecting that
+#     needs DYNAMIC re-execution (mutate the referenced control against a live
+#     gate, assert it goes red) — the documented follow-up, not closed here.
+#   - The bats `@falsifies`-tag path is likewise static (tag present/absent),
+#     not proof the test actually falsifies anything — same dynamic follow-up.
+#   - It fails CLOSED (rc 3) on shapes it does not model: a single-line
+#     `if cond; then echo "ok:...control"; fi` (the echo is not the leading
+#     token, so it is not seen as a control line at all -> rc 2), and a
+#     while/for/until loop BODY (a loop is intentionally not a "conditional"
+#     encloser, so a loop-gated control would be rejected rc 3). Both are known
+#     scope choices, safe because they reject rather than wave through.
+gfc_anchor_conditional() {
+  local file="$1" anchor="$2"
+  # Implemented in awk (a single pass over the file, orders of magnitude faster
+  # than a pure-bash while-loop over ~2700 lines, and re-run per in-file
+  # manifest entry): a monotonic indent stack whose top is always the nearest
+  # strictly-smaller-indent line — this line's structural encloser. The anchor
+  # is passed via the environment (index() literal match), so it needs no
+  # regex escaping. awk reads to EOF; it is not a live pipe writer, so there is
+  # no SIGPIPE-under-pipefail surface.
+  GFC_ANCHOR="$anchor" awk '
+    function indent(s,   i){ i=match(s,/[^ \t]/); return (i==0)?length(s):i-1 }
+    BEGIN{ anchor=ENVIRON["GFC_ANCHOR"]; sp=0; found=0; bad=0; badline=0 }
+    {
+      line=$0
+      if (line ~ /^[ \t]*$/) next
+      t=line; sub(/^[ \t]+/,"",t)
+      if (t ~ /^#/) next
+      ind=indent(line)
+      while (sp>0 && stind[sp] >= ind) sp--
+      top=(sp>0)?stline[sp]:""
+      if (t ~ /^echo "(ok|FAIL):.*[Cc]ontrol/ && index(line, anchor)>0){
+        found=1
+        isc=0
+        if (top ~ /(^|[ \t;])(if|elif|then|else)([ \t;]|$)/) {
+          isc=1                                    # if/elif/then/else branch
+        } else if (top ~ /[)][ \t]*$/) {
+          # A line ending in ")" counts ONLY as a GENUINE case-pattern arm, not
+          # any ")"-terminated line (AB#549 review BLOCKER: `x=$(bar)`,
+          # `arr=(a b)`, `$((...))` end in ")" too and were false-accepted).
+          # (b) its structural PARENT — the next-smaller-indent line — must be a
+          # `case ... in` opener; (a) it must not be an assignment/array/arith
+          # paren form. Both fail CLOSED (rc 3) when unmet.
+          parent=(sp>1)?stline[sp-1]:""
+          if (parent ~ /(^|[ \t;])case[ \t].*[ \t]in[ \t]*$/ && top !~ /=[ \t]*[($]/ && top !~ /[$][(][(]/) {
+            isc=1
+          }
+        }
+        if (!isc){ bad=1; badline=NR }
+      }
+      sp++; stind[sp]=ind; stline[sp]=line
+    }
+    END{
+      if (!found) exit 2
+      if (bad){ print badline; exit 3 }
+      exit 0
+    }
+  ' "$file"
+}
 # gate_falsification_check <gates-file> <manifest-file> <baseline-file>
 #   <gates-file>    newline-separated gate ids to require coverage for
 #   <manifest-file> the pipe-separated manifest (see its header for format)
@@ -2472,13 +2563,27 @@ gate_falsification_check() {
           # then test containment with bash's own `[[ … == *…* ]]` — no
           # subprocess, no pipe, no SIGPIPE surface, deterministic under any
           # concurrency.
-          local __gfc_candidates
-          __gfc_candidates="$(grep -nE '^[[:space:]]*echo "(ok|FAIL):.*[Cc]ontrol' "$evidence" 2>/dev/null || true)"
-          if [[ "$__gfc_candidates" == *"$anchor"* ]]; then
+          #
+          # AB#549: "on a control line" is necessary but not sufficient — an
+          # UNCONDITIONAL `echo "ok: ... control"` (one outside any if/elif/
+          # else branch) would satisfy the old substring test while proving
+          # nothing (it prints regardless of outcome). gfc_anchor_conditional
+          # therefore also requires the anchored control line to sit inside a
+          # conditional branch; rc 3 is the unconditional-echo dodge, rc 2 is
+          # the older not-a-control case.
+          local __gfc_badline __gfc_rc
+          __gfc_badline="$(gfc_anchor_conditional "$evidence" "$anchor")"
+          __gfc_rc=$?
+          if [ "$__gfc_rc" -eq 0 ]; then
             echo "ok:   $gid — covered ($evidence: $anchor)"
-          else
+          elif [ "$__gfc_rc" -eq 2 ]; then
             echo "FAIL: $gid — anchor is not on an executed ok:/FAIL: control-assertion line in"
             echo "      $evidence: $anchor"
+            rc=1
+          else
+            echo "FAIL: $gid — anchor is on an UNCONDITIONAL ok:/FAIL: line ($evidence:$__gfc_badline) that"
+            echo "      runs regardless of outcome — an unconditional echo proves nothing. A control"
+            echo "      assertion must sit inside an if/elif/else branch. Anchor: $anchor"
             rc=1
           fi
         else
@@ -2659,6 +2764,27 @@ meta_fixture_check() {
   rm -f "$gf" "$mf" "$bf"
 }
 
+# meta_direct_check <desc> <gates-file> <manifest-file> <baseline-file> <want>
+# AB#549: for arms whose fixture is a FILE PATH itself (a missing manifest or
+# baseline), where meta_fixture_check's always-materialize-content model does
+# not apply. Rolls into the same meta_fixture_all_ok summary as the content
+# fixtures.
+meta_direct_check() {
+  local desc="$1" gf="$2" mf="$3" bf="$4" want="$5" out
+  if out="$(gate_falsification_check "$gf" "$mf" "$bf")"; then
+    echo "FAIL: recursive negative control ($desc) did not fire — a bad input was accepted"
+    fail=1
+    meta_fixture_all_ok=0
+  elif grep -qF -- "$want" <<<"$out"; then
+    echo "ok:   recursive negative control ($desc) — fired for the right reason"
+  else
+    echo "FAIL: recursive negative control ($desc) fired, but not for the expected reason:"
+    printf '%s\n' "$out" | sed 's/^/      /'
+    fail=1
+    meta_fixture_all_ok=0
+  fi
+}
+
 meta_fixture_check "orphan gate" \
   "section:fixture gate with no control
 " \
@@ -2705,17 +2831,181 @@ section:dup fixture|allowlisted|AB#1|identical anchor twice
 " \
   "duplicate (gate id, anchor) pair"
 
+# --- AB#549: self-controls for the meta-check arms that previously had none.
+# Each feeds gate_falsification_check a crafted bad fixture that must trip one
+# SPECIFIC arm (mirroring the five fixtures above), so a regression deleting
+# that arm is caught by the recursion — not only exercised on its success path.
+
+meta_fixture_check "empty manifest field (S-F4)" \
+  "section:empty-field fixture
+" \
+  "section:empty-field fixture|covered||anchor whose evidence field is empty
+" \
+  "" \
+  "empty status, evidence or anchor field"
+
+meta_fixture_check "more than four fields" \
+  "section:extra-field fixture
+" \
+  "section:extra-field fixture|covered|scripts/validate-config.sh|a sufficiently long anchor here|stray fifth field
+" \
+  "" \
+  "more than 4 fields"
+
+meta_fixture_check "anchor shorter than MIN_ANCHOR_LEN" \
+  "section:min-anchor fixture
+" \
+  "section:min-anchor fixture|covered|scripts/validate-config.sh|short
+" \
+  "" \
+  "shorter than"
+
+meta_fixture_check "covered evidence file missing" \
+  "section:evidence-missing fixture
+" \
+  "section:evidence-missing fixture|covered|scripts/does-not-exist-549.sh|a sufficiently long anchor string here
+" \
+  "" \
+  "does not exist"
+
+meta_fixture_check "in-file anchor not on a control line" \
+  "section:not-a-control fixture
+" \
+  "section:not-a-control fixture|covered|scripts/validate-config.sh|deliberately-absent-anchor-abc123 on no executed control line
+" \
+  "" \
+  "anchor is not on an executed"
+
+meta_fixture_check "allowlisted without a work-item id" \
+  "section:no-wi fixture
+" \
+  "section:no-wi fixture|allowlisted|notanabid|allowlist with no AB number
+" \
+  "" \
+  "allowlisted without a work-item id"
+
+meta_fixture_check "unknown manifest status" \
+  "section:bad-status fixture
+" \
+  "section:bad-status fixture|bogus|scripts/validate-config.sh|a sufficiently long anchor string here
+" \
+  "" \
+  "is neither 'covered' nor 'allowlisted'"
+
+meta_fixture_check "stale baseline pair (comm -13)" \
+  "" \
+  "# fixture manifest declares no allowlisted entries
+" \
+  "section:stale-baseline fixture|AB#1
+" \
+  "is stale — that gate is no longer allowlisted"
+
+# The three bats-evidence arms need a real file on disk that is NOT
+# scripts/validate-config.sh (that literal path routes to the in-file branch).
+# Sandbox them in an mktemp dir, entirely outside the scanned tree (home/**,
+# scripts/**, tests/**), so a concurrent `bats --jobs` run can never observe
+# them (the AB#544 raced-fixture lesson).
+_gfc_bats_dir="$(mktemp -d 2>/dev/null || mktemp -d -t gfc-bats-549)"
+printf '@test "an unrelated fixture test name" {\n}\n' >"$_gfc_bats_dir/nomatch.bats"
+meta_fixture_check "bats anchor matches no @test name" \
+  "section:bats-nomatch fixture
+" \
+  "section:bats-nomatch fixture|covered|$_gfc_bats_dir/nomatch.bats|anchor that matches no test name in the fixture
+" \
+  "" \
+  "no @test line in"
+printf '@test "bats no-room fixture test name here" {\n}\n' >"$_gfc_bats_dir/noroom.bats"
+meta_fixture_check "bats @test has no room above for a tag" \
+  "section:bats-noroom fixture
+" \
+  "section:bats-noroom fixture|covered|$_gfc_bats_dir/noroom.bats|bats no-room fixture test name here
+" \
+  "" \
+  "no room above it"
+printf '# a\n# b\n# c\n@test "bats missing-tag fixture test name here" {\n}\n' >"$_gfc_bats_dir/notag.bats"
+meta_fixture_check "bats @test missing its @falsifies tag" \
+  "section:bats-notag fixture
+" \
+  "section:bats-notag fixture|covered|$_gfc_bats_dir/notag.bats|bats missing-tag fixture test name here
+" \
+  "" \
+  "has no '@falsifies"
+rm -rf "$_gfc_bats_dir"
+
+# Two arms fire on a MISSING input FILE, not a malformed line — the fixture is
+# the absent path itself, so they go through meta_direct_check.
+_gfc_dir_ok="$(mktemp -d 2>/dev/null || mktemp -d -t gfc-dir-549)"
+: >"$_gfc_dir_ok/gates"
+printf '# no allowlisted entries\n' >"$_gfc_dir_ok/manifest"
+: >"$_gfc_dir_ok/baseline"
+meta_direct_check "manifest file absent" \
+  "$_gfc_dir_ok/gates" "$_gfc_dir_ok/no-such-manifest" "$_gfc_dir_ok/baseline" \
+  "falsification manifest"
+meta_direct_check "baseline file absent" \
+  "$_gfc_dir_ok/gates" "$_gfc_dir_ok/manifest" "$_gfc_dir_ok/no-such-baseline" \
+  "baseline/ledger"
+rm -rf "$_gfc_dir_ok"
+
 # This gate section is itself listed as `covered` in
 # tests/gate-falsification.manifest, so its own coverage must satisfy the
 # same rule it enforces: the anchor must land on a literal, executed
-# ok:/FAIL: control-assertion line — not on the four meta_fixture_check
-# CALLS above (those are parameterized; "the orphan-gate fixture ran" is not
-# literal source text anywhere) but on this single, unconditional line that
-# summarizes whether every arm above actually fired for its stated reason.
+# ok:/FAIL: control-assertion line — not on the meta_fixture_check /
+# meta_direct_check CALLS above (those are parameterized; "the orphan-gate
+# fixture ran" is not literal source text anywhere) but on this single line
+# that summarizes whether every arm above actually fired for its stated
+# reason. AB#549: it must ALSO sit inside a conditional branch (it does — this
+# `if`), the very rule the in-file check now enforces.
 if [ "$meta_fixture_all_ok" -eq 1 ]; then
-  echo "ok:   negative control — the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist, duplicate (id, anchor) pair) all fired for their stated reason"
+  echo "ok:   negative control — every recursive self-control fixture of the falsification meta-check (one per failure arm) fired for its stated reason"
 else
-  echo "FAIL: negative control — at least one of the falsification meta-check's own recursive fixtures did not fire for its stated reason (see above)"
+  echo "FAIL: negative control — at least one recursive self-control fixture of the falsification meta-check did not fire for its stated reason (see above)"
+fi
+
+# AB#549: the NEW conditional-narrowing enforcement (gfc_anchor_conditional)
+# carries its OWN falsification control, red-before/green-after. It cannot be
+# reached through a synthetic manifest fixture: the in-file branch is hard-keyed
+# to the literal path scripts/validate-config.sh (any other evidence path routes
+# to the bats branch), and this file by construction contains NO unconditional
+# control echo to aim a fixture at. So the helper is exercised DIRECTLY — an
+# unconditional `echo "ok: ... control"` fixture must be REJECTED (rc 3); a
+# conditional one, and a live in-file anchor from this very file, must be
+# ACCEPTED (rc 0). Fixtures live in an mktemp dir, never under the scanned tree,
+# so a concurrent `bats --jobs` run cannot see them. (Full dynamic closure —
+# mutate a real referenced control against a live gate and assert it goes red —
+# remains the documented follow-up; this narrowing is the interim step.)
+_cn_dir="$(mktemp -d 2>/dev/null || mktemp -d -t gfc-cn-549)"
+# Rejected (rc 3): a bare unconditional echo, AND — the AB#549 review BLOCKER —
+# an unconditional echo whose lower-indent predecessor merely ENDS in ")":
+# a `$(...)` command substitution and an `arr=(...)` array literal. Before the
+# fix these three false-passed at rc 0.
+printf 'echo "ok: fake unconditional control line for the narrowing check"\n' >"$_cn_dir/uncond.sh"
+# shellcheck disable=SC2016 # literal fixture: the $(...) is the bypass shape under test, not an expansion
+printf 'x=$(bar_helper)\n  echo "ok: cmdsub-prefixed unconditional control line for the narrowing check"\n' >"$_cn_dir/cmdsub.sh"
+printf 'arr=(one two three)\n  echo "ok: array-prefixed unconditional control line for the narrowing check"\n' >"$_cn_dir/array.sh"
+# Accepted (rc 0): an if-branch, a GENUINE case-pattern arm (proving the fix did
+# not simply delete case support), and a live in-file anchor from this file.
+printf 'if true; then\n  echo "ok: a real conditional control line for the narrowing check"\nfi\n' >"$_cn_dir/cond.sh"
+# shellcheck disable=SC2016 # literal fixture: the $x is fixture source text, never meant to expand
+printf 'case "$x" in\n  yes)\n    echo "ok: a genuine case-arm control line for the narrowing check"\n    ;;\nesac\n' >"$_cn_dir/casearm.sh"
+gfc_anchor_conditional "$_cn_dir/uncond.sh" "fake unconditional control line for the narrowing check" >/dev/null
+_cn_uncond_rc=$?
+gfc_anchor_conditional "$_cn_dir/cmdsub.sh" "cmdsub-prefixed unconditional control line for the narrowing check" >/dev/null
+_cn_cmdsub_rc=$?
+gfc_anchor_conditional "$_cn_dir/array.sh" "array-prefixed unconditional control line for the narrowing check" >/dev/null
+_cn_array_rc=$?
+gfc_anchor_conditional "$_cn_dir/cond.sh" "a real conditional control line for the narrowing check" >/dev/null
+_cn_cond_rc=$?
+gfc_anchor_conditional "$_cn_dir/casearm.sh" "a genuine case-arm control line for the narrowing check" >/dev/null
+_cn_case_rc=$?
+gfc_anchor_conditional "scripts/validate-config.sh" "jq_available reports jq missing" >/dev/null
+_cn_real_rc=$?
+rm -rf "$_cn_dir"
+if [ "$_cn_uncond_rc" -eq 3 ] && [ "$_cn_cmdsub_rc" -eq 3 ] && [ "$_cn_array_rc" -eq 3 ] \
+  && [ "$_cn_cond_rc" -eq 0 ] && [ "$_cn_case_rc" -eq 0 ] && [ "$_cn_real_rc" -eq 0 ]; then
+  echo "ok:   conditional-narrowing control — unconditional in-file control echoes (bare, command-substitution-prefixed, array-prefixed) are rejected (rc 3) while an if-branch, a genuine case-arm, and a live in-file anchor are accepted (rc 0)"
+else
+  echo "FAIL: conditional-narrowing control — expected reject 3/3/3 (bare/cmdsub/array) and accept 0/0/0 (if/case/real), got $_cn_uncond_rc/$_cn_cmdsub_rc/$_cn_array_rc and $_cn_cond_rc/$_cn_case_rc/$_cn_real_rc"
+  fail=1
 fi
 
 # AB#596 (the capability, not just the guard): a gate id may carry MULTIPLE
