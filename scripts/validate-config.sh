@@ -2372,7 +2372,10 @@ gate_title() {
 # control-echo line that carries the anchor, this checks the line sits INSIDE
 # a conditional branch: the nearest preceding non-blank, non-comment line at a
 # strictly SMALLER indentation (its structural encloser) must be an
-# `if`/`elif`/`then`/`else` opener or a `case` branch pattern (`... )`).
+# `if`/`elif`/`then`/`else` opener, or a GENUINE `case` pattern arm — a line
+# ending in `)` whose own parent is a `case ... in` opener and which is not an
+# assignment/array/arith paren form (`x=$(...)`, `arr=(...)`, `$((...))`). A
+# bare `)`-terminated line does NOT qualify (AB#549 review).
 #
 # Found via a single forward pass with a monotonic indent stack (top of stack
 # is always the nearest strictly-smaller-indent line seen so far) — pure bash,
@@ -2382,10 +2385,24 @@ gate_title() {
 #
 # Returns: 0 = anchor is on at least one control-echo line and EVERY such line
 # is conditional; 2 = anchor is on no control-echo line at all; 3 = anchor is
-# on a control-echo line that runs UNCONDITIONALLY (prints that line number).
-# This is a STATIC structural check, not dynamic re-execution — mutating a
-# referenced control against a live gate and asserting it goes red is the true
-# closure and remains the documented follow-up (see the section comment).
+# on a control-echo line that is NOT recognized as conditional (prints that
+# line number) — either genuinely unconditional, or a shape this static check
+# deliberately does not vouch for.
+#
+# HONEST SCOPE — what this STRUCTURAL check does and does NOT prove:
+#   - It accepts an if/elif/then/else branch and a genuine case-pattern arm.
+#   - It CANNOT tell a real guard from an always-true one: `if true; then echo
+#     "ok: ...control"` is accepted though it runs every time. Detecting that
+#     needs DYNAMIC re-execution (mutate the referenced control against a live
+#     gate, assert it goes red) — the documented follow-up, not closed here.
+#   - The bats `@falsifies`-tag path is likewise static (tag present/absent),
+#     not proof the test actually falsifies anything — same dynamic follow-up.
+#   - It fails CLOSED (rc 3) on shapes it does not model: a single-line
+#     `if cond; then echo "ok:...control"; fi` (the echo is not the leading
+#     token, so it is not seen as a control line at all -> rc 2), and a
+#     while/for/until loop BODY (a loop is intentionally not a "conditional"
+#     encloser, so a loop-gated control would be rejected rc 3). Both are known
+#     scope choices, safe because they reject rather than wave through.
 gfc_anchor_conditional() {
   local file="$1" anchor="$2"
   # Implemented in awk (a single pass over the file, orders of magnitude faster
@@ -2408,7 +2425,21 @@ gfc_anchor_conditional() {
       top=(sp>0)?stline[sp]:""
       if (t ~ /^echo "(ok|FAIL):.*[Cc]ontrol/ && index(line, anchor)>0){
         found=1
-        isc=(top ~ /(^|[ \t;])(if|elif|then|else)([ \t;]|$)/) || (top ~ /[)][ \t]*$/)
+        isc=0
+        if (top ~ /(^|[ \t;])(if|elif|then|else)([ \t;]|$)/) {
+          isc=1                                    # if/elif/then/else branch
+        } else if (top ~ /[)][ \t]*$/) {
+          # A line ending in ")" counts ONLY as a GENUINE case-pattern arm, not
+          # any ")"-terminated line (AB#549 review BLOCKER: `x=$(bar)`,
+          # `arr=(a b)`, `$((...))` end in ")" too and were false-accepted).
+          # (b) its structural PARENT — the next-smaller-indent line — must be a
+          # `case ... in` opener; (a) it must not be an assignment/array/arith
+          # paren form. Both fail CLOSED (rc 3) when unmet.
+          parent=(sp>1)?stline[sp-1]:""
+          if (parent ~ /(^|[ \t;])case[ \t].*[ \t]in[ \t]*$/ && top !~ /=[ \t]*[($]/ && top !~ /[$][(][(]/) {
+            isc=1
+          }
+        }
         if (!isc){ bad=1; badline=NR }
       }
       sp++; stind[sp]=ind; stline[sp]=line
@@ -2943,19 +2974,37 @@ fi
 # mutate a real referenced control against a live gate and assert it goes red —
 # remains the documented follow-up; this narrowing is the interim step.)
 _cn_dir="$(mktemp -d 2>/dev/null || mktemp -d -t gfc-cn-549)"
+# Rejected (rc 3): a bare unconditional echo, AND — the AB#549 review BLOCKER —
+# an unconditional echo whose lower-indent predecessor merely ENDS in ")":
+# a `$(...)` command substitution and an `arr=(...)` array literal. Before the
+# fix these three false-passed at rc 0.
 printf 'echo "ok: fake unconditional control line for the narrowing check"\n' >"$_cn_dir/uncond.sh"
+# shellcheck disable=SC2016 # literal fixture: the $(...) is the bypass shape under test, not an expansion
+printf 'x=$(bar_helper)\n  echo "ok: cmdsub-prefixed unconditional control line for the narrowing check"\n' >"$_cn_dir/cmdsub.sh"
+printf 'arr=(one two three)\n  echo "ok: array-prefixed unconditional control line for the narrowing check"\n' >"$_cn_dir/array.sh"
+# Accepted (rc 0): an if-branch, a GENUINE case-pattern arm (proving the fix did
+# not simply delete case support), and a live in-file anchor from this file.
 printf 'if true; then\n  echo "ok: a real conditional control line for the narrowing check"\nfi\n' >"$_cn_dir/cond.sh"
+# shellcheck disable=SC2016 # literal fixture: the $x is fixture source text, never meant to expand
+printf 'case "$x" in\n  yes)\n    echo "ok: a genuine case-arm control line for the narrowing check"\n    ;;\nesac\n' >"$_cn_dir/casearm.sh"
 gfc_anchor_conditional "$_cn_dir/uncond.sh" "fake unconditional control line for the narrowing check" >/dev/null
 _cn_uncond_rc=$?
+gfc_anchor_conditional "$_cn_dir/cmdsub.sh" "cmdsub-prefixed unconditional control line for the narrowing check" >/dev/null
+_cn_cmdsub_rc=$?
+gfc_anchor_conditional "$_cn_dir/array.sh" "array-prefixed unconditional control line for the narrowing check" >/dev/null
+_cn_array_rc=$?
 gfc_anchor_conditional "$_cn_dir/cond.sh" "a real conditional control line for the narrowing check" >/dev/null
 _cn_cond_rc=$?
+gfc_anchor_conditional "$_cn_dir/casearm.sh" "a genuine case-arm control line for the narrowing check" >/dev/null
+_cn_case_rc=$?
 gfc_anchor_conditional "scripts/validate-config.sh" "jq_available reports jq missing" >/dev/null
 _cn_real_rc=$?
 rm -rf "$_cn_dir"
-if [ "$_cn_uncond_rc" -eq 3 ] && [ "$_cn_cond_rc" -eq 0 ] && [ "$_cn_real_rc" -eq 0 ]; then
-  echo "ok:   conditional-narrowing control — an unconditional in-file control echo is rejected (rc 3) while a conditional one and a live in-file anchor are accepted (rc 0)"
+if [ "$_cn_uncond_rc" -eq 3 ] && [ "$_cn_cmdsub_rc" -eq 3 ] && [ "$_cn_array_rc" -eq 3 ] \
+  && [ "$_cn_cond_rc" -eq 0 ] && [ "$_cn_case_rc" -eq 0 ] && [ "$_cn_real_rc" -eq 0 ]; then
+  echo "ok:   conditional-narrowing control — unconditional in-file control echoes (bare, command-substitution-prefixed, array-prefixed) are rejected (rc 3) while an if-branch, a genuine case-arm, and a live in-file anchor are accepted (rc 0)"
 else
-  echo "FAIL: conditional-narrowing control — expected reject-unconditional (3) / accept-conditional (0) / accept-real (0), got $_cn_uncond_rc/$_cn_cond_rc/$_cn_real_rc"
+  echo "FAIL: conditional-narrowing control — expected reject 3/3/3 (bare/cmdsub/array) and accept 0/0/0 (if/case/real), got $_cn_uncond_rc/$_cn_cmdsub_rc/$_cn_array_rc and $_cn_cond_rc/$_cn_case_rc/$_cn_real_rc"
   fail=1
 fi
 
