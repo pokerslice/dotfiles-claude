@@ -16,6 +16,14 @@ setup() {
   unset RUNNER_ID
   unset CLAUDE_SESSION_ID
 
+  # Hermetic: point CLAUDE_CONFIG_DIR at a fresh, empty per-test directory so
+  # resolve-runner-id.sh's tier-3 (${CLAUDE_CONFIG_DIR:-$HOME/.claude}/runner-id)
+  # is provably absent. Without this, an operator's real opt-in runner-id file
+  # (AB#595) leaks into the test and the tier-4 hostname-$$ default test below
+  # observes the wrong value. Created BEFORE the adapter is sourced.
+  export CLAUDE_CONFIG_DIR="${BATS_TEST_TMPDIR}/claude-config"
+  mkdir -p "$CLAUDE_CONFIG_DIR"
+
   # Prevent live AAD token acquisition in tests that don't explicitly stub az
   # (Individual tests that need to test AAD will override this)
   export AZDO_DISABLE_AAD=1
