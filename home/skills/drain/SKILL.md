@@ -197,19 +197,18 @@ published. Push first, propose second; `propose_change` cannot see commits that
 exist only in the worktree. Then **enqueue** the proposal and run `bash
 scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's
 declared capabilities and gates the **prospective merged result**, not the
-proposal head. Export `FORGE_QUEUE_GATE` first — use the drain's **host-valid**
-bar (it selects `bats --jobs` vs serial by detecting `parallel`; AB#594), not a
-hand-rolled `bats --jobs` gate that fails closed on a host without GNU
-`parallel`. Point it at the bar by **absolute path from your own (trusted)
-worktree**, never a relative one:
-`export FORGE_QUEUE_GATE="bash $(git rev-parse --show-toplevel)/scripts/drain/verification-bar.sh"`.
-The queue runs the gate with the working directory set to the *prospective
-merged tree*, so a relative `scripts/drain/verification-bar.sh` would execute
-the **merged tree's** copy — a change could rewrite that script to `exit 0` and
-neuter the very bar that judges it (AB#594 security review, F1). The absolute
-path runs the trusted copy; the suites it then runs are still the tree's, which
-is inherent to any gate and why 2e reviews the diff. Invoke the integrate
-command **exactly** as spelled here — permission matching is prefix-based on the
+proposal head. The mandatory gate now comes from a **tracked artifact**
+(`scripts/queue-gate.json`, protected in `.claude/gate.json`), so you **do not
+export `FORGE_QUEUE_GATE`** — an unset gate resolves the governed default, the
+drain's **host-valid** bar (it selects `bats --jobs` vs serial by detecting
+`parallel`; AB#594). The artifact references the bar through `FORGE_QUEUE_REPO`
+(the trusted worktree the queue exports), so the *trusted* copy runs even though
+the gate's cwd is the *prospective merged tree* — a bare relative path would run
+the tree's copy, which a change could rewrite to `exit 0` and neuter the very
+bar that judges it (AB#594 security review, F1). Setting `FORGE_QUEUE_GATE` is
+now an **override** the queue announces loudly and records; if you do, `export`
+it (never inline) and keep it host-valid. Invoke the integrate command
+**exactly** as spelled here — permission matching is prefix-based on the
 literal string. Nothing else may land — `validate-config.sh` fails the build on
 any other call site. Commands, modes and the queue's configuration: `change-flow.md`
 §§ Publishing, The integration queue. `--base` is **required** and never empty —
