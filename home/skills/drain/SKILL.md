@@ -48,6 +48,19 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
 
 1. **Land on a clean default branch** — run the `/new-wi` procedure. Dirty tree
    or in-progress merge/rebase ⇒ STOP and ask; never stash or reset unasked.
+   **Landing the repo is not landing the harness.** Where the runtime is
+   projected from this repo (`~/.claude/agents|hooks|boards` and the per-skill
+   links), the hooks, agents, board scripts and skills this drain will run are
+   whatever the tree is checked out at — a stale tree silently drains with
+   retired agents, superseded hooks and already-fixed adapter bugs. Assert both
+   before claiming anything: `git fetch origin && git rev-list --count
+   HEAD..origin/main` is **0**, and `bash scripts/install.sh --check` exits
+   **0**. Either one non-zero is a **systemic** blocker (§3) — re-project and
+   re-check, never drain through it. (Observed 2026-09-24: 24 commits behind,
+   the whole Phase-5/6 agent and skill consolidation absent from the runtime,
+   and `permissions.ask` for the merge-to-main `queue.sh integrate` action —
+   REQ-382 — missing from the installed settings for two days and ~38 merges,
+   with `--check` correctly exiting 1 the entire time because nothing ran it.)
 2. **Resolve the mode ladder** — `board.env` ⇒ board mode; else
    `docs/exec-plan.md` ⇒ file mode; else ephemeral, **invalid when
    `.claude/gate.json` declares protected paths** (a protected edit needs a
