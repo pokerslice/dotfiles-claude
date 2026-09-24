@@ -55,23 +55,30 @@ done
 # and without jq on PATH the hooks allow everything AND cannot record that they
 # did. Treat a missing jq as a broken harness, not a missing nicety.
 echo "== Prerequisites =="
-if command -v jq >/dev/null 2>&1; then
+# jq_available — the SINGLE source of truth for "is jq on PATH", used by both
+# the real check below AND its own negative control, so a control that
+# re-implements 'command -v jq' inline instead of calling this function can
+# stay green after the real check regresses (the AB#535 lesson; pr-review
+# round 2 on AB#548 caught 11 controls doing exactly that retyped-copy dodge).
+jq_available() { command -v jq >/dev/null 2>&1; }
+
+if jq_available; then
   echo "ok:   jq is available ($(jq --version 2>/dev/null))"
 else
   echo "FAIL: jq is not on PATH — the governance hooks would be inert and this linter cannot run"
   fail=1
 fi
 
-# Negative control: prove the jq-presence check actually fails when jq
-# cannot be found, rather than passing vacuously because jq happens to be
-# installed everywhere this runs. Overriding PATH in a subshell — never
-# touching the real PATH or any file on disk — is enough to prove the same
-# `command -v jq` check this gate uses reports jq missing.
-if (PATH="/nonexistent-prereq-548-$$" command -v jq >/dev/null 2>&1); then
-  echo "FAIL: negative control — command -v jq found jq on an empty PATH; the Prerequisites gate above cannot be trusted to catch jq being missing"
+# Negative control: prove jq_available — the SAME function the check above
+# calls — actually reports jq missing when it is, rather than the control
+# retyping its own copy of 'command -v jq' that could stay green after the
+# real function regresses. Overriding PATH in a subshell — never touching
+# the real PATH or any file on disk — is enough to prove it.
+if (PATH="/nonexistent-prereq-548-$$" jq_available); then
+  echo "FAIL: negative control — jq_available reported jq present on an empty PATH; the Prerequisites gate above cannot be trusted to catch jq being missing"
   fail=1
 else
-  echo "ok:   negative control — command -v jq reports jq missing on a PATH stripped of it, confirming the Prerequisites gate above has teeth"
+  echo "ok:   negative control — jq_available reports jq missing on a PATH stripped of it, confirming the Prerequisites gate above has teeth"
 fi
 
 echo "== JSON =="
@@ -79,9 +86,15 @@ echo "== JSON =="
 # .claude/gate.json is the repo's own protected-path declaration: the gate fails
 # OPEN when it cannot parse it, so a typo there silently disables the gate
 # rather than announcing itself. That makes its syntax a CI concern.
+# json_file_valid <path> — the SINGLE source of truth for "is this file valid
+# JSON", used by both the real loop below and its own negative control (the
+# AB#535 lesson: a control that retypes its own 'jq empty' call can stay
+# green after this one regresses).
+json_file_valid() { jq empty "$1" >/dev/null 2>&1; }
+
 for f in ./*.example.json home/*.example.json home/settings.base.json .claude/gate.json templates/gate.json.example; do
   [ -e "$f" ] || continue
-  if jq empty "$f" >/dev/null 2>&1; then
+  if json_file_valid "$f"; then
     echo "ok:   $f"
   else
     echo "FAIL: $f is not valid JSON"
@@ -89,18 +102,17 @@ for f in ./*.example.json home/*.example.json home/settings.base.json .claude/ga
   fi
 done
 
-# Negative control: prove `jq empty` actually rejects invalid JSON, rather
-# than the loop above passing vacuously because every shipped example
-# happens to be valid today. Written to an isolated mktemp file — never any
-# tracked *.example.json — so a concurrent validate-config.sh run scanning
-# the real tree can never observe it (the AB#544 lesson).
+# Negative control: prove json_file_valid — the SAME function the loop above
+# calls — actually rejects invalid JSON, using an isolated mktemp file —
+# never any tracked *.example.json — so a concurrent validate-config.sh run
+# scanning the real tree can never observe it (the AB#544 lesson).
 json_neg_fixture="$(mktemp)"
 printf '{ invalid json' >"$json_neg_fixture"
-if jq empty "$json_neg_fixture" >/dev/null 2>&1; then
-  echo "FAIL: negative control — jq empty accepted a deliberately malformed JSON fixture; the JSON gate above cannot be trusted"
+if json_file_valid "$json_neg_fixture"; then
+  echo "FAIL: negative control — json_file_valid accepted a deliberately malformed JSON fixture; the JSON gate above cannot be trusted"
   fail=1
 else
-  echo "ok:   negative control — jq empty rejects a malformed JSON fixture in an isolated mktemp file, confirming the JSON gate above has teeth"
+  echo "ok:   negative control — json_file_valid rejects a malformed JSON fixture in an isolated mktemp file, confirming the JSON gate above has teeth"
 fi
 rm -f "$json_neg_fixture"
 
@@ -229,14 +241,21 @@ ASK
 fi
 
 echo "== Transitional root settings.json mirrors the base =="
-if [ -L "settings.json" ]; then
+# settings_mirror_is_symlink / settings_mirror_matches — the SINGLE source of
+# truth for the two properties this gate checks, used by both the real check
+# below AND their own negative controls (the AB#535 lesson: a control that
+# retypes its own '[ -L ... ]'/'cmp -s' can stay green after these regress).
+settings_mirror_is_symlink() { [ -L "$1" ]; }
+settings_mirror_matches() { cmp -s "$1" "$2"; }
+
+if settings_mirror_is_symlink "settings.json"; then
   echo "FAIL: settings.json is a symlink — it must be a real file, or a settings write"
   echo "      through the still-symlinked ~/.claude lands in the tracked base"
   fail=1
 elif [ ! -f "settings.json" ]; then
   echo "FAIL: settings.json not found"
   fail=1
-elif cmp -s "settings.json" "$base"; then
+elif settings_mirror_matches "settings.json" "$base"; then
   echo "ok:   settings.json is byte-identical to $base"
 else
   echo "FAIL: settings.json and $base have drifted apart"
@@ -247,44 +266,53 @@ else
   fail=1
 fi
 
-# Negative controls: prove the mirror-drift and symlink checks above
-# actually fire, using an isolated mktemp dir — never settings.json or
-# home/ — so a concurrent validate-config.sh run can never observe these
-# fixtures (the AB#544 lesson).
+# Negative controls: prove settings_mirror_matches / settings_mirror_is_symlink
+# — the SAME functions the check above calls — actually fire, using an
+# isolated mktemp dir — never settings.json or home/ — so a concurrent
+# validate-config.sh run can never observe these fixtures (the AB#544
+# lesson).
 mirror_neg_dir="$(mktemp -d)"
 printf '{"a":1}' >"$mirror_neg_dir/base.json"
 printf '{"a":2}' >"$mirror_neg_dir/mirror.json"
-if cmp -s "$mirror_neg_dir/mirror.json" "$mirror_neg_dir/base.json"; then
-  echo "FAIL: negative control — cmp -s reported two deliberately different fixture files as identical; the mirror-drift check above cannot be trusted"
+if settings_mirror_matches "$mirror_neg_dir/mirror.json" "$mirror_neg_dir/base.json"; then
+  echo "FAIL: negative control — settings_mirror_matches reported two deliberately different fixture files as identical; the mirror-drift check above cannot be trusted"
   fail=1
 else
-  echo "ok:   negative control — cmp -s catches drift between two isolated mktemp fixture files, confirming the mirror-drift check above has teeth"
+  echo "ok:   negative control — settings_mirror_matches catches drift between two isolated mktemp fixture files, confirming the mirror-drift check above has teeth"
 fi
 (cd "$mirror_neg_dir" && ln -s base.json symlink.json)
-if [ -L "$mirror_neg_dir/symlink.json" ]; then
-  echo "ok:   negative control — [ -L ... ] catches a symlinked fixture, confirming the settings.json symlink check above has teeth"
+if settings_mirror_is_symlink "$mirror_neg_dir/symlink.json"; then
+  echo "ok:   negative control — settings_mirror_is_symlink catches a symlinked fixture, confirming the settings.json symlink check above has teeth"
 else
-  echo "FAIL: negative control — [ -L ... ] did not detect a deliberately symlinked fixture; the settings.json symlink check above cannot be trusted"
+  echo "FAIL: negative control — settings_mirror_is_symlink did not detect a deliberately symlinked fixture; the settings.json symlink check above cannot be trusted"
   fail=1
 fi
 rm -rf "$mirror_neg_dir"
 
 echo "== Process profiles =="
+PROCESS_PROFILE_REQUIRED_KEYS=(workItemTypes fields states readyTag)
+# process_profile_missing_keys <file> — the SINGLE source of truth for "which
+# required keys does this profile lack", used by BOTH profile blocks below
+# AND their own negative control (the AB#535 lesson: a control that retypes
+# its own 'jq -e ".$key"' loop can stay green after this one regresses).
+# Prints the missing keys, space-separated; empty output means none missing.
+process_profile_missing_keys() {
+  local f="$1" key missing=()
+  for key in "${PROCESS_PROFILE_REQUIRED_KEYS[@]}"; do
+    jq -e ".$key" "$f" >/dev/null 2>&1 || missing+=("$key")
+  done
+  printf '%s' "${missing[*]}"
+}
+
 # Validate default profile
 f="scripts/boards/default-process.json"
 if [ -f "$f" ]; then
-  if jq empty "$f" >/dev/null 2>&1; then
-    # Check required keys
-    missing_keys=()
-    for key in workItemTypes fields states readyTag; do
-      if ! jq -e ".$key" "$f" >/dev/null 2>&1; then
-        missing_keys+=("$key")
-      fi
-    done
-    if [ ${#missing_keys[@]} -eq 0 ]; then
+  if json_file_valid "$f"; then
+    missing="$(process_profile_missing_keys "$f")"
+    if [ -z "$missing" ]; then
       echo "ok:   $f"
     else
-      echo "FAIL: $f missing keys: ${missing_keys[*]}"
+      echo "FAIL: $f missing keys: $missing"
       fail=1
     fi
   else
@@ -299,18 +327,12 @@ fi
 # Validate repo-specific profile if present
 if [ -f "board-process.json" ]; then
   f="board-process.json"
-  if jq empty "$f" >/dev/null 2>&1; then
-    # Check required keys
-    missing_keys=()
-    for key in workItemTypes fields states readyTag; do
-      if ! jq -e ".$key" "$f" >/dev/null 2>&1; then
-        missing_keys+=("$key")
-      fi
-    done
-    if [ ${#missing_keys[@]} -eq 0 ]; then
+  if json_file_valid "$f"; then
+    missing="$(process_profile_missing_keys "$f")"
+    if [ -z "$missing" ]; then
       echo "ok:   $f"
     else
-      echo "FAIL: $f missing keys: ${missing_keys[*]}"
+      echo "FAIL: $f missing keys: $missing"
       fail=1
     fi
   else
@@ -319,25 +341,33 @@ if [ -f "board-process.json" ]; then
   fi
 fi
 
-# Negative control: prove the required-key check actually fires on a
-# process profile missing a key, using an isolated mktemp file — never
-# scripts/boards/default-process.json or board-process.json — so a
-# concurrent validate-config.sh run can never observe it (the AB#544
-# lesson).
+# Negative control: prove process_profile_missing_keys — the SAME function
+# both profile blocks above call — actually fires on a profile missing a
+# key, using an isolated mktemp file — never scripts/boards/default-process.json
+# or board-process.json — so a concurrent validate-config.sh run can never
+# observe it (the AB#544 lesson).
 profile_neg_fixture="$(mktemp)"
 printf '{"workItemTypes":[],"fields":[],"states":[]}' >"$profile_neg_fixture"
-if jq -e ".readyTag" "$profile_neg_fixture" >/dev/null 2>&1; then
-  echo "FAIL: negative control — jq -e '.readyTag' found a key deliberately omitted from a fixture profile; the process-profile key check above cannot be trusted"
+profile_neg_missing="$(process_profile_missing_keys "$profile_neg_fixture")"
+if [ -z "$profile_neg_missing" ]; then
+  echo "FAIL: negative control — process_profile_missing_keys found nothing missing on a fixture deliberately lacking 'readyTag'; the process-profile key check above cannot be trusted"
   fail=1
 else
-  echo "ok:   negative control — jq -e '.readyTag' reports a missing required key on an isolated mktemp fixture, confirming the process-profile check above has teeth"
+  echo "ok:   negative control — process_profile_missing_keys reports '$profile_neg_missing' missing on an isolated mktemp fixture, confirming the process-profile check above has teeth"
 fi
 rm -f "$profile_neg_fixture"
 
 echo "== Agent frontmatter =="
+# has_frontmatter_fence <file> — the SINGLE source of truth for "does this
+# file open with a '---' frontmatter fence", used by both the real loop
+# below AND its own negative control (the AB#535 lesson: a control that
+# retypes its own 'head -n1 == ---' can stay green after this one
+# regresses).
+has_frontmatter_fence() { [ "$(head -n1 "$1")" = "---" ]; }
+
 while IFS= read -r -d '' f; do
   ferr=0
-  if [ "$(head -n1 "$f")" != "---" ]; then
+  if ! has_frontmatter_fence "$f"; then
     echo "FAIL: $f missing opening '---' frontmatter fence"
     ferr=1
   fi
@@ -369,16 +399,17 @@ while IFS= read -r -d '' f; do
   fi
 done < <(find home/agents -name '*.md' -print0)
 
-# Negative control: prove the frontmatter-fence check actually fires, using
-# an isolated mktemp file — never home/agents/ — so a concurrent
-# validate-config.sh run can never observe it (the AB#544 lesson).
+# Negative control: prove has_frontmatter_fence — the SAME function the
+# loop above calls — actually fires, using an isolated mktemp file — never
+# home/agents/ — so a concurrent validate-config.sh run can never observe
+# it (the AB#544 lesson).
 agent_fm_neg_fixture="$(mktemp)"
 printf 'no frontmatter fence here\n' >"$agent_fm_neg_fixture"
-if [ "$(head -n1 "$agent_fm_neg_fixture")" != "---" ]; then
-  echo "ok:   negative control — a fixture with no opening fence fails the agent-frontmatter fence check above, confirming it has teeth"
-else
-  echo "FAIL: negative control — a fixture with no opening fence was accepted; the agent-frontmatter fence check above cannot be trusted"
+if has_frontmatter_fence "$agent_fm_neg_fixture"; then
+  echo "FAIL: negative control — has_frontmatter_fence accepted a fixture with no opening fence; the agent-frontmatter fence check above cannot be trusted"
   fail=1
+else
+  echo "ok:   negative control — has_frontmatter_fence rejects a fixture with no opening fence, confirming the agent-frontmatter fence check above has teeth"
 fi
 rm -f "$agent_fm_neg_fixture"
 
@@ -432,9 +463,18 @@ done < <(find home/skills -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
 # of the harness that existed when the rule was written is not an invariant.
 PORTABLE_PATHS=(home/agents home/skills home/hooks home/CLAUDE.md templates)
 echo "== Portable config: no project-specific issue refs =="
+# portable_issue_ref_hits <file> — the SINGLE source of truth for "does this
+# file cite a bare project-specific issue ref outside a fenced code block",
+# used by both the real loop below AND its own negative control (the AB#535
+# lesson: a control that retypes its own copy of this awk program can stay
+# green after this one regresses).
+portable_issue_ref_hits() {
+  awk 'BEGIN{fence=0} /^[[:space:]]*```/{fence=!fence; next} !fence && /(^|[^A-Za-z0-9_\/])#[0-9]{2,}/{print NR": "$0}' "$1"
+}
+
 refs=0
 while IFS= read -r -d '' f; do
-  hits="$(awk 'BEGIN{fence=0} /^[[:space:]]*```/{fence=!fence; next} !fence && /(^|[^A-Za-z0-9_\/])#[0-9]{2,}/{print NR": "$0}' "$f")"
+  hits="$(portable_issue_ref_hits "$f")"
   if [ -n "$hits" ]; then
     while IFS= read -r h; do
       echo "FAIL: $f:$h"
@@ -449,17 +489,18 @@ else
   fail=1
 fi
 
-# Negative control: prove the awk fence-aware scan actually fires on a bare
-# issue ref, using an isolated mktemp file — never under home/ or
-# templates/ — so a concurrent validate-config.sh run scanning those real
-# trees can never observe it (the AB#544 lesson).
+# Negative control: prove portable_issue_ref_hits — the SAME function the
+# loop above calls — actually fires on a bare issue ref, using an isolated
+# mktemp file — never under home/ or templates/ — so a concurrent
+# validate-config.sh run scanning those real trees can never observe it
+# (the AB#544 lesson).
 issue_ref_neg_fixture="$(mktemp)"
 printf 'see #1234 for details\n' >"$issue_ref_neg_fixture"
-issue_ref_neg_hits="$(awk 'BEGIN{fence=0} /^[[:space:]]*```/{fence=!fence; next} !fence && /(^|[^A-Za-z0-9_\/])#[0-9]{2,}/{print NR": "$0}' "$issue_ref_neg_fixture")"
+issue_ref_neg_hits="$(portable_issue_ref_hits "$issue_ref_neg_fixture")"
 if [ -n "$issue_ref_neg_hits" ]; then
-  echo "ok:   negative control — a bare '#1234' fixture is caught by the issue-ref scan above, confirming it has teeth"
+  echo "ok:   negative control — portable_issue_ref_hits catches a bare '#1234' fixture, confirming the issue-ref scan above has teeth"
 else
-  echo "FAIL: negative control — a bare '#1234' fixture was not caught; the issue-ref scan above cannot be trusted"
+  echo "FAIL: negative control — portable_issue_ref_hits did not catch a bare '#1234' fixture; the issue-ref scan above cannot be trusted"
   fail=1
 fi
 rm -f "$issue_ref_neg_fixture"
@@ -472,9 +513,17 @@ rm -f "$issue_ref_neg_fixture"
 # channel's secret-injection mechanism". A line that deliberately lists several
 # stacks as examples can opt out with a trailing <!-- stack-list --> marker.
 echo "== Portable config: no single-stack assumptions =="
+# portable_single_stack_hits <file> — the SINGLE source of truth for "does
+# this file assume one stack", used by both the real loop below AND its own
+# negative control (the AB#535 lesson: a control that retypes its own copy
+# of this pattern can stay green after this one regresses).
+portable_single_stack_hits() {
+  grep -niE 'turrar|pokerslice|firestore|firebase|pubspec|riverpod|cocoapods|xcode|gradle|flutter|dart-define|\bAVD\b' "$1" | grep -v 'stack-list' || true
+}
+
 stack=0
 while IFS= read -r -d '' f; do
-  hits="$(grep -niE 'turrar|pokerslice|firestore|firebase|pubspec|riverpod|cocoapods|xcode|gradle|flutter|dart-define|\bAVD\b' "$f" | grep -v 'stack-list' || true)"
+  hits="$(portable_single_stack_hits "$f")"
   if [ -n "$hits" ]; then
     while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
     stack=1
@@ -487,16 +536,16 @@ else
   fail=1
 fi
 
-# Negative control: prove the single-stack scan actually fires, using an
-# isolated mktemp file — never under home/ or templates/ — so a concurrent
-# validate-config.sh run scanning those real trees can never observe it
-# (the AB#544 lesson).
+# Negative control: prove portable_single_stack_hits — the SAME function the
+# loop above calls — actually fires, using an isolated mktemp file — never
+# under home/ or templates/ — so a concurrent validate-config.sh run
+# scanning those real trees can never observe it (the AB#544 lesson).
 stack_neg_fixture="$(mktemp)"
 printf 'run flutter test to verify\n' >"$stack_neg_fixture"
-if grep -niE 'turrar|pokerslice|firestore|firebase|pubspec|riverpod|cocoapods|xcode|gradle|flutter|dart-define|\bAVD\b' "$stack_neg_fixture" | grep -v 'stack-list' >/dev/null; then
-  echo "ok:   negative control — a 'flutter'-shaped fixture is caught by the single-stack scan above, confirming it has teeth"
+if [ -n "$(portable_single_stack_hits "$stack_neg_fixture")" ]; then
+  echo "ok:   negative control — portable_single_stack_hits catches a 'flutter'-shaped fixture, confirming the single-stack scan above has teeth"
 else
-  echo "FAIL: negative control — a 'flutter'-shaped fixture was not caught; the single-stack scan above cannot be trusted"
+  echo "FAIL: negative control — portable_single_stack_hits did not catch a 'flutter'-shaped fixture; the single-stack scan above cannot be trusted"
   fail=1
 fi
 rm -f "$stack_neg_fixture"
@@ -508,7 +557,16 @@ rm -f "$stack_neg_fixture"
 # too many, so the tree no longer lists individual agents — and this check must
 # not come back, or the ASCII art becomes a second source of truth again.
 echo "== README agent tree (superseded by the generated inventory) =="
-if sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' README.md | grep -qE '[a-z-]+\.md'; then
+# readme_tree_lists_agents <file> — the SINGLE source of truth for "does the
+# README structure tree list individual agent files", used by both the real
+# check below AND its own negative control (the AB#535 lesson: a control
+# that retypes its own copy of this sed/grep pipeline can stay green after
+# this one regresses).
+readme_tree_lists_agents() {
+  sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' "$1" | grep -qE '[a-z-]+\.md'
+}
+
+if readme_tree_lists_agents README.md; then
   echo "FAIL: the README structure tree lists individual agent files again."
   echo "      Agents are enumerated by the generated component inventory; keep the tree structural."
   fail=1
@@ -516,17 +574,20 @@ else
   echo "ok:   README structure tree stays structural; agents come from the generated inventory"
 fi
 
-# Negative control: prove the sed range scan actually fires on a structure
-# tree that lists an individual agent file again, fed through a here-string
-# — never README.md itself — so this cannot race a concurrent
-# validate-config.sh run reading the real README.
-readme_tree_neg="$(printf '│   ├── agents/\n│   │   └── reviewer.md\n│   ├── hooks/\n')"
-if printf '%s\n' "$readme_tree_neg" | sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' | grep -qE '[a-z-]+\.md'; then
-  echo "ok:   negative control — a fixture tree listing an individual agent file is caught by the README-tree scan above, confirming it has teeth"
+# Negative control: prove readme_tree_lists_agents — the SAME function the
+# check above calls — actually fires on a structure tree that lists an
+# individual agent file again, fed via an isolated mktemp file — never
+# README.md itself — so this cannot race a concurrent validate-config.sh
+# run reading the real README (the AB#544 lesson).
+readme_tree_neg_fixture="$(mktemp)"
+printf '│   ├── agents/\n│   │   └── reviewer.md\n│   ├── hooks/\n' >"$readme_tree_neg_fixture"
+if readme_tree_lists_agents "$readme_tree_neg_fixture"; then
+  echo "ok:   negative control — readme_tree_lists_agents catches a fixture tree listing an individual agent file, confirming the README-tree scan above has teeth"
 else
-  echo "FAIL: negative control — a fixture tree listing an individual agent file was not caught; the README-tree scan above cannot be trusted"
+  echo "FAIL: negative control — readme_tree_lists_agents did not catch a fixture tree listing an individual agent file; the README-tree scan above cannot be trusted"
   fail=1
 fi
+rm -f "$readme_tree_neg_fixture"
 
 # The README's component inventory is GENERATED between markers. A hand-kept
 # list of what ships is a list that is wrong within two PRs; regenerating it and
@@ -752,24 +813,30 @@ command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck not installed; h
 # see docs/usage/integrity.md for that property stated for a reviewer, not
 # just asserted here for CI.
 echo "== git pre-commit hook is executable =="
-if [ -x scripts/git-hooks/pre-commit ]; then
+# is_executable_file <path> — the SINGLE source of truth for the executable
+# check this gate runs, used by both the real check below AND its own
+# negative control (the AB#535 lesson: a control that retypes its own
+# '[ -x ... ]' can stay green after this one regresses).
+is_executable_file() { [ -x "$1" ]; }
+
+if is_executable_file scripts/git-hooks/pre-commit; then
   echo "ok:   scripts/git-hooks/pre-commit is executable"
 else
   echo "FAIL: scripts/git-hooks/pre-commit is missing or not executable — git silently runs nothing in its place"
   fail=1
 fi
 
-# Negative control: prove the executable-bit check actually fires, using an
-# isolated mktemp file — never scripts/git-hooks/pre-commit — so a
-# concurrent validate-config.sh run can never observe it (the AB#544
-# lesson).
+# Negative control: prove is_executable_file — the SAME function the check
+# above calls — actually fires, using an isolated mktemp file — never
+# scripts/git-hooks/pre-commit — so a concurrent validate-config.sh run can
+# never observe it (the AB#544 lesson).
 precommit_neg_fixture="$(mktemp)"
 chmod -x "$precommit_neg_fixture"
-if [ -x "$precommit_neg_fixture" ]; then
-  echo "FAIL: negative control — [ -x ... ] reported a chmod -x fixture as executable; the pre-commit executable check above cannot be trusted"
+if is_executable_file "$precommit_neg_fixture"; then
+  echo "FAIL: negative control — is_executable_file reported a chmod -x fixture as executable; the pre-commit executable check above cannot be trusted"
   fail=1
 else
-  echo "ok:   negative control — [ -x ... ] catches a non-executable mktemp fixture, confirming the pre-commit executable check above has teeth"
+  echo "ok:   negative control — is_executable_file catches a non-executable mktemp fixture, confirming the pre-commit executable check above has teeth"
 fi
 rm -f "$precommit_neg_fixture"
 
@@ -777,9 +844,22 @@ rm -f "$precommit_neg_fixture"
 # hook that exists should be wired up — an unreferenced hook is a mechanism
 # nobody is running.
 echo "== Shipped hooks are wired into home/settings.base.json =="
-wired="$(jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' home/settings.base.json 2>/dev/null \
-  | sed 's#.*/##' | LC_ALL=C sort -u)"
-on_disk="$(find home/hooks -name '*.sh' -exec basename {} \; | grep -v '^lib.sh$' | LC_ALL=C sort -u)"
+# hooks_wired_from_settings <settings-file> / hooks_on_disk <hooks-dir> — the
+# SINGLE source of truth for the two sets this gate compares, used by both
+# the real check below AND its own negative control (the AB#535 lesson: a
+# control that retypes its own jq/find pipeline — or worse, fabricates the
+# two sets in memory without exercising either pipeline at all — can stay
+# green after these regress).
+hooks_wired_from_settings() {
+  jq -r '[.hooks[]?[]?.hooks[]?.command] | .[]' "$1" 2>/dev/null \
+    | sed 's#.*/##' | LC_ALL=C sort -u
+}
+hooks_on_disk() {
+  find "$1" -name '*.sh' -exec basename {} \; | grep -v '^lib.sh$' | LC_ALL=C sort -u
+}
+
+wired="$(hooks_wired_from_settings home/settings.base.json)"
+on_disk="$(hooks_on_disk home/hooks)"
 if [ "$wired" = "$on_disk" ]; then
   echo "ok:   settings.base.json wires up exactly the hooks in home/hooks/"
 else
@@ -792,24 +872,35 @@ else
   fail=1
 fi
 
-# Negative control: prove the wired-vs-on-disk comparison actually fires on
-# a mismatch, using synthetic in-memory sets — never home/settings.base.json
-# or home/hooks/ — so a concurrent validate-config.sh run can never observe
-# a fixture (the AB#544 lesson; nothing is written to disk here at all).
-wire_neg_wired="$(printf 'a.sh\nb.sh\n')"
-wire_neg_on_disk="$(printf 'a.sh\nc.sh\n')"
+# Negative control: prove hooks_wired_from_settings / hooks_on_disk — the
+# SAME functions the check above calls — actually fire on a mismatch, using
+# an isolated mktemp settings.json and hooks dir fixture (a real jq parse
+# and a real find/basename walk, not an in-memory fabrication of their
+# output) — never home/settings.base.json or home/hooks/ — so a concurrent
+# validate-config.sh run can never observe these fixtures (the AB#544
+# lesson).
+wire_neg_dir="$(mktemp -d)"
+mkdir -p "$wire_neg_dir/hooks"
+printf '#!/usr/bin/env bash\n' >"$wire_neg_dir/hooks/a.sh"
+printf '#!/usr/bin/env bash\n' >"$wire_neg_dir/hooks/c.sh"
+cat >"$wire_neg_dir/settings.json" <<'WIREFIXTURE'
+{"hooks":{"PreToolUse":[{"hooks":[{"command":"$HOME/.claude/hooks/a.sh"},{"command":"$HOME/.claude/hooks/b.sh"}]}]}}
+WIREFIXTURE
+wire_neg_wired="$(hooks_wired_from_settings "$wire_neg_dir/settings.json")"
+wire_neg_on_disk="$(hooks_on_disk "$wire_neg_dir/hooks")"
 if [ "$wire_neg_wired" = "$wire_neg_on_disk" ]; then
-  echo "FAIL: negative control — two deliberately different synthetic hook sets compared equal; the hooks-wired check above cannot be trusted"
+  echo "FAIL: negative control — hooks_wired_from_settings/hooks_on_disk reported a deliberately mismatched fixture pair as equal; the hooks-wired check above cannot be trusted"
   fail=1
 else
   wire_neg_hit="$(comm -23 <(printf '%s\n' "$wire_neg_on_disk") <(printf '%s\n' "$wire_neg_wired"))"
   if [ -n "$wire_neg_hit" ]; then
-    echo "ok:   negative control — comm catches an unwired synthetic hook set, confirming the hooks-wired check above has teeth"
+    echo "ok:   negative control — hooks_wired_from_settings/hooks_on_disk disagree on a fixture pair with an unwired hook on disk, confirming the hooks-wired check above has teeth"
   else
-    echo "FAIL: negative control — comm did not report the deliberately unwired synthetic hook; the hooks-wired check above cannot be trusted"
+    echo "FAIL: negative control — comm did not report the deliberately unwired fixture hook; the hooks-wired check above cannot be trusted"
     fail=1
   fi
 fi
+rm -rf "$wire_neg_dir"
 
 # AB#535: the basename-only check above cannot see WHICH directory a hook
 # command resolves through — it stripped the directory to compare. That is
@@ -1089,16 +1180,26 @@ fi
 # spuriously scored as unverified). Forbid the character at the source
 # instead of trying to out-parse it downstream.
 echo "== Test-name TAP-comment contract (record-verification.sh parser) =="
+# bats_test_names <file> / test_name_has_hash <name> — the SINGLE source of
+# truth for "what test names does this file declare" and "does a name
+# contain '#'", used by both the real loop below AND its own negative
+# control (the AB#535 lesson: a control that retypes its own extraction
+# pipeline and predicate can stay green after these regress).
+bats_test_names() {
+  grep -oE '@test "[^"]*"' "$1" | sed -E 's/^@test "//; s/"$//'
+}
+test_name_has_hash() { [[ "$1" == *"#"* ]]; }
+
 hash_contract=0
 while IFS= read -r -d '' f; do
   while IFS= read -r name; do
     [ -z "$name" ] && continue
-    if [[ "$name" == *"#"* ]]; then
+    if test_name_has_hash "$name"; then
       echo "FAIL: $f: test name \"$name\" contains '#', which TAP renders as a comment/directive"
       echo "      record-verification.sh cannot distinguish a name ending in '# skip'-shaped text from a genuine skip directive"
       hash_contract=1
     fi
-  done < <(grep -oE '@test "[^"]*"' "$f" | sed -E 's/^@test "//; s/"$//')
+  done < <(bats_test_names "$f")
 done < <(find "$req_bats_dir" -name '*.bats' -print0 2>/dev/null)
 if [ "$hash_contract" -eq 0 ]; then
   echo "ok:   no @verifies test name under $req_bats_dir contains '#'"
@@ -1106,8 +1207,9 @@ else
   fail=1
 fi
 
-# Negative control: prove the '#' scan actually fires on a fixture test
-# name, using an isolated mktemp dir — never tests/requirements/ — so a
+# Negative control: prove bats_test_names / test_name_has_hash — the SAME
+# functions the loop above calls — actually fire on a fixture test name,
+# using an isolated mktemp dir — never tests/requirements/ — so a
 # concurrent validate-config.sh run scanning the real suite can never
 # observe it (the AB#544 lesson).
 hash_neg_dir="$(mktemp -d)"
@@ -1115,12 +1217,12 @@ printf '@test "REQ-1: does a thing # skip-shaped" {\n  true\n}\n' >"$hash_neg_di
 hash_neg_hit=0
 while IFS= read -r hn_name; do
   [ -z "$hn_name" ] && continue
-  [[ "$hn_name" == *"#"* ]] && hash_neg_hit=1
-done < <(grep -oE '@test "[^"]*"' "$hash_neg_dir/fixture.bats" | sed -E 's/^@test "//; s/"$//')
+  test_name_has_hash "$hn_name" && hash_neg_hit=1
+done < <(bats_test_names "$hash_neg_dir/fixture.bats")
 if [ "$hash_neg_hit" -eq 1 ]; then
-  echo "ok:   negative control — a fixture test name containing '#' is caught by the TAP-comment scan above, confirming it has teeth"
+  echo "ok:   negative control — bats_test_names/test_name_has_hash catch a fixture test name containing '#', confirming the TAP-comment scan above has teeth"
 else
-  echo "FAIL: negative control — a fixture test name containing '#' was not caught; the TAP-comment scan above cannot be trusted"
+  echo "FAIL: negative control — bats_test_names/test_name_has_hash did not catch a fixture test name containing '#'; the TAP-comment scan above cannot be trusted"
   fail=1
 fi
 rm -rf "$hash_neg_dir"
@@ -1447,6 +1549,24 @@ else
   # per-platform validation are two statements of the same fact. When they
   # drift, an operator follows the document and the port still fails closed.
   echo "== Board port: the documented configuration matches load-config.sh =="
+  # load_config_required_vars <platform> — the SINGLE source of truth for
+  # "which _missing_vars does load-config.sh actually require for this
+  # platform", used by both the real loop below AND its own negative
+  # control (the AB#535 lesson: a control that retypes its own copy of this
+  # awk extraction can stay green after this one regresses).
+  load_config_required_vars() {
+    awk -v p="$1" '
+      $0 ~ "^[[:space:]]*"p"\\)" {inblock = 1; next}
+      inblock && /^[[:space:]]*;;/ {exit}
+      inblock {
+        while (match($0, /_missing_vars\+=\("[A-Z_]+"\)/)) {
+          k = substr($0, RSTART, RLENGTH)
+          gsub(/.*\("|"\).*/, "", k)
+          print k
+          $0 = substr($0, RSTART + RLENGTH)
+        }
+      }' scripts/boards/load-config.sh | LC_ALL=C sort -u
+  }
   cfg_err=0
   cfg_checked=0
   # Capture the enumeration BEFORE consuming it. Reading it straight into the
@@ -1466,17 +1586,7 @@ else
     [ -n "$platform" ] || continue
     cfg_checked=$((cfg_checked + 1))
     # The keys load-config.sh actually requires for this platform.
-    from_code="$(awk -v p="$platform" '
-      $0 ~ "^[[:space:]]*"p"\\)" {inblock = 1; next}
-      inblock && /^[[:space:]]*;;/ {exit}
-      inblock {
-        while (match($0, /_missing_vars\+=\("[A-Z_]+"\)/)) {
-          k = substr($0, RSTART, RLENGTH)
-          gsub(/.*\("|"\).*/, "", k)
-          print k
-          $0 = substr($0, RSTART + RLENGTH)
-        }
-      }' scripts/boards/load-config.sh | LC_ALL=C sort -u)"
+    from_code="$(load_config_required_vars "$platform")"
     if ! from_doc="$(board_contract_config_keys "$platform" required 2>&1 | LC_ALL=C sort -u)"; then
       echo "FAIL: platform '$platform' — could not read its required keys from the contract"
       cfg_err=1
@@ -1548,20 +1658,10 @@ BOARDFIXTURE
   fi
   rm -rf "$board_neg_setup_empty_dir"
 
-  board_neg_from_code="$(awk -v p="azuredevops" '
-    $0 ~ "^[[:space:]]*"p"\\)" {inblock = 1; next}
-    inblock && /^[[:space:]]*;;/ {exit}
-    inblock {
-      while (match($0, /_missing_vars\+=\("[A-Z_]+"\)/)) {
-        k = substr($0, RSTART, RLENGTH)
-        gsub(/.*\("|"\).*/, "", k)
-        print k
-        $0 = substr($0, RSTART + RLENGTH)
-      }
-    }' scripts/boards/load-config.sh | LC_ALL=C sort -u)"
+  board_neg_from_code="$(load_config_required_vars azuredevops)"
   board_neg_from_doc="$(BOARD_CONTRACT_DOC="$board_neg_doc" bash -c 'source scripts/boards/contract.sh; board_contract_config_keys azuredevops required' 2>/dev/null | LC_ALL=C sort -u)"
   if [ -n "$board_neg_from_code" ] && [ "$board_neg_from_code" != "$board_neg_from_doc" ]; then
-    echo "ok:   negative control — a fixture contract declaring only one config key for azuredevops disagrees with load-config.sh's real required keys, confirming the config-contract-agreement check above has teeth"
+    echo "ok:   negative control — load_config_required_vars, the SAME function the check above calls, disagrees with a fixture contract declaring only one config key for azuredevops, confirming the config-contract-agreement check above has teeth"
   else
     echo "FAIL: negative control — a fixture contract with a deliberately incomplete config-key set was not caught; the config-contract-agreement check above cannot be trusted"
     fail=1
@@ -1657,8 +1757,15 @@ elif [ ! -f "$forge_port" ]; then
   echo "FAIL: $forge_port not found"
   fail=1
 else
+  # forge_contract_version_of <file> — the SINGLE source of truth for
+  # "what Contract-Version does this forge-port doc declare", used by both
+  # the real extraction below AND its own negative control (the AB#535
+  # lesson: a control that retypes its own 'grep | awk' can stay green
+  # after this one regresses).
+  forge_contract_version_of() { grep -m1 '^Contract-Version:' "$1" | awk '{print $2}'; }
+
   # A contract without a version cannot show that it changed.
-  forge_doc_version="$(grep -m1 '^Contract-Version:' "$forge_doc" | awk '{print $2}')"
+  forge_doc_version="$(forge_contract_version_of "$forge_doc")"
   if [ -z "$forge_doc_version" ]; then
     echo "FAIL: $forge_doc declares no 'Contract-Version:' line"
     fail=1
@@ -1722,9 +1829,9 @@ else
   # lesson).
   forge_ver_neg_fixture="$(mktemp)"
   sed 's/^Contract-Version:.*/Contract-Version: 0.0.0-fixture/' "$forge_doc" >"$forge_ver_neg_fixture"
-  forge_ver_neg_doc_version="$(grep -m1 '^Contract-Version:' "$forge_ver_neg_fixture" | awk '{print $2}')"
+  forge_ver_neg_doc_version="$(forge_contract_version_of "$forge_ver_neg_fixture")"
   if [ -n "$forge_ver_neg_doc_version" ] && [ "$forge_ver_neg_doc_version" != "$forge_port_version" ]; then
-    echo "ok:   negative control — a mutated Contract-Version fixture disagrees with scripts/forge/port.sh's real version, confirming the forge-contract-version check above has teeth"
+    echo "ok:   negative control — forge_contract_version_of, the SAME function the check above calls, disagrees with scripts/forge/port.sh's real version on a mutated fixture, confirming the forge-contract-version check above has teeth"
   else
     echo "FAIL: negative control — a mutated Contract-Version fixture was not caught as disagreeing; the forge-contract-version check above cannot be trusted"
     fail=1
