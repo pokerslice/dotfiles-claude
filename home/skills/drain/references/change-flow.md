@@ -258,6 +258,54 @@ trips on that force-push, the trip is **expected-and-approved** — a human clea
 it at the gate — not a signal of an out-of-process push. Any other force-push is
 not sanctioned and stays a genuine stop.
 
+### Never gate on a piped command's exit (AB#544)
+
+`cmd | tail && next-cmd` (or `| head`, or a process substitution `<(cmd)` feeding
+straight into a `while`/`if`) tests the exit of the **last stage of the
+pipeline** — `tail`/`head`/the substitution's reader — not `cmd`'s own exit.
+`tail` and `head` exit 0 whether or not the command upstream of them failed.
+This is not a one-off: the PR that closed AB#544 merged RED because the
+code-host status check was piped into `tail` and the merge was chained off
+that with `&&` — read as "checks passed, merge" when the checks had actually
+failed. (The exact call that shipped is `scripts/forge/github.sh`'s comment at
+the fix — search it for "pr checks" if you want the verbatim history; it is
+not reproduced here because that literal call belongs behind the forge port,
+not in a doc.) The same defect class recurred in `query_stale_claims` (piped through a process substitution
+straight into a `while` loop, so a board error silently read as "no stale
+claims" — see `board-ops.md` § Stale-claim detection and reclamation for the
+corrected form), and again in the board-ops claim loop. Anywhere this flow
+gates on a command's success — step 5's `get_checks`/`get_reviews`, and
+anything deciding whether to run step 6 (`enqueue`) or 7 (`integrate`) —
+**capture the command's own output into a variable and test `$?` on that
+command**, never on a pipe's downstream stage:
+
+```sh
+# WRONG — tests tail's exit, not status_cmd's. This is AB#544's shape,
+# verbatim (with status_cmd/land_cmd standing in for the real port calls —
+# see the note above on why the literal call is not reproduced here), and it
+# merges on a red build.
+status_cmd | tail && land_cmd
+
+# RIGHT — capture the real command, test ITS exit, THEN look at the output
+out="$(status_cmd 2>&1)" || { echo "STOP: checks failed (exit $?)" >&2; exit 1; }
+printf '%s\n' "$out" | tail
+land_cmd
+```
+
+If a pipeline's own **combined** exit is genuinely what a step needs (rare —
+almost always the producer's exit is the one that matters), set `set -o
+pipefail` explicitly in that shell and say why in a comment; do not rely on the
+default last-stage-only behavior and do not assume a reader inherits it from a
+caller's shell options.
+
+`scripts/validate-config.sh`'s "Piped commands are not gated on directly
+(AB#544)" gate statically scans `home/skills/drain/` and `home/hooks/` for the
+exact AB#544 shape — a pipe to `tail`/`head`, or `<(`, immediately preceding `&&
+land|merge|commit` — and fails the build on it. It is a narrow static check,
+not a substitute for this convention: a capture that discards its own `$?`, or
+code that assumes `pipefail` is on without setting it, reads as compliant to a
+pattern match and still needs a reviewer's eye.
+
 ## The integration queue (AB#516 / REQ-512)
 
 `scripts/forge/queue.sh`, in the repository being changed. It is not an adapter

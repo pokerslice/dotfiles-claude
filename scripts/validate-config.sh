@@ -1597,6 +1597,63 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# AB#544: PR #79 merged RED because `gh pr checks | tail && gh pr merge` gates
+# on the exit of `tail` (which exits 0 regardless of whether the checks
+# passed), not on `gh pr checks` itself. The same defect class recurred twice
+# more: `query_stale_claims` fed through a process substitution straight into
+# a `while` loop (the loop's exit is not the query's), and the board-ops claim
+# loop. The general convention lives in change-flow.md § "Never gate on a
+# piped command's exit" — this is a deliberately NARROW static scan for the
+# exact #79 SHAPE: a pipe to `tail`/`head`, or a process substitution `<(`,
+# immediately followed on the same line by `&& land|merge|commit`. It cannot
+# and does not try to prove the general convention (a capture that discards
+# its own `$?`, or a missing `set -o pipefail`, both read the same as
+# compliant to a pattern match) — see change-flow.md for what a reviewer
+# still has to catch by eye.
+#
+# Scope: home/skills/drain/ and home/hooks/ — the two places an agent reads
+# these files AS instructions to execute, not merely as prose about a topic
+# that happens to mention gh/git. A worked "WRONG" example in the docs opts
+# out with a trailing `<!-- pipe-mask-example -->` marker, the same
+# convention the single-stack scan above uses for `<!-- stack-list -->`.
+# -----------------------------------------------------------------------------
+echo "== Piped commands are not gated on directly (AB#544) =="
+pipe_mask_re='(\|[[:space:]]*(tail|head)\b|<\()[^&]{0,80}&&[^&]{0,60}\b(land|merge|commit)\b'
+pipe_mask_paths=(home/skills/drain home/hooks)
+pipe_mask=0
+while IFS= read -r -d '' f; do
+  hits="$(grep -nE "$pipe_mask_re" "$f" 2>/dev/null | grep -v 'pipe-mask-example' || true)"
+  if [ -n "$hits" ]; then
+    while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
+    pipe_mask=1
+  fi
+done < <(find "${pipe_mask_paths[@]}" -type f \( -name '*.sh' -o -name '*.md' \) -print0 2>/dev/null)
+if [ "$pipe_mask" -eq 0 ]; then
+  echo "ok:   no piped-exit-masked gate (the #79 shape) in ${pipe_mask_paths[*]}"
+else
+  echo "      ^ capture the command's own output into a variable and test \$? on IT, or set pipefail explicitly — see change-flow.md § 'Never gate on a piped command's exit'."
+  fail=1
+fi
+
+# Negative control: prove the scan actually fires on the #79 shape itself,
+# rather than passing vacuously because nobody happens to have written that
+# shape into the tree today.
+if printf '%s\n' 'gh pr checks "$id" | tail && gh pr merge "$id"' | grep -qE "$pipe_mask_re"; then
+  echo "ok:   negative control — a synthetic \`gh pr checks | tail && gh pr merge\`-shaped line is caught by the pipe-mask scan"
+else
+  echo "FAIL: negative control did not fire — the pipe-mask scan above has regressed and can no longer be trusted to catch PR #79's defect class"
+  fail=1
+fi
+# Positive control: prove the corrected capture-then-check form is NOT
+# flagged — a scan that also fires on the fix would just move the pain.
+if printf '%s\n' 'out="$(gh pr checks "$id" 2>&1)" || exit 1; gh pr merge "$id"' | grep -qE "$pipe_mask_re"; then
+  echo "FAIL: positive control failed — the pipe-mask scan flagged the corrected capture-then-check form as if it were the #79 shape"
+  fail=1
+else
+  echo "ok:   positive control — the corrected capture-then-check form is not flagged by the pipe-mask scan"
+fi
+
+# -----------------------------------------------------------------------------
 # REQ-512 (AB#516): the integration queue is the only route onto a default
 # branch. The port's landing gate makes ONE landing safe; it cannot make a
 # landing safe against a base that moved after the proposal went green, because
