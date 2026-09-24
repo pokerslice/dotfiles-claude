@@ -91,3 +91,53 @@ EOF
   grep -qE 'DRY-RUN.*query ready' <<<"$output"
   grep -qE 'agent-ready' <<<"$output"
 }
+
+# -----------------------------------------------------------------------------
+# AB#536 — create_item/update_item must not abort under bash <4.4 + `set -u`
+# (e.g. bash 3.2, which macOS ships as /bin/bash) when no --field/--label is
+# given. `"${fields[@]}"`/`"${labels[@]}"` on a declared-but-empty array is a
+# fatal "unbound variable" pre-4.4 (fixed in bash 4.4); mirrors the AB#528 fix
+# for the identical crash in azuredevops.sh (see board-port-adapter-defects.bats).
+#
+# github.sh additionally uses an associative array (`declare -gA
+# _GH_STATE_OPT`), which bash 3.2 cannot even parse (`-A`/`-g` are bash-4+),
+# so real macOS /bin/bash fails to *source* github.sh at all — a separate,
+# pre-existing incompatibility that AB#536 does not fix (see completion
+# report / follow-up). These tests skip on such a shell so they neither
+# false-fail nor silently pass on an unrelated error; the guard fix itself
+# was verified under a bash that has BOTH associative-array support and the
+# pre-4.4 empty-array bug (bash 4.3), which reproduces the exact "unbound
+# variable" failure this WI targets. See docs/agent-conventions.md.
+# -----------------------------------------------------------------------------
+
+@test "github: create_item with no --field/--label does not abort with 'unbound variable' under bash 3.2" {
+  [ -x /bin/bash ] || skip "no /bin/bash on this platform"
+  /bin/bash -c 'declare -gA _x 2>/dev/null'     || skip "system /bin/bash lacks associative-array support (declare -gA) — github.sh cannot be sourced at all on this shell; separate pre-existing gap, not this WI's bug (AB#536 follow-up)"
+
+  cd "$REPO_ROOT" || exit 1
+  run /bin/bash -c '
+    export GITHUB_OWNER=pokerslice GITHUB_REPO=turrar GITHUB_PROJECT_ID=PVT_dummy       GH_FIELD_STATE_ID=PVTSSF_dummy GH_FIELD_PRIORITY_ID=PVTF_dummyP       GH_FIELD_SATISFIES_ID=PVTF_dummyS GH_FIELD_VERIFICATION_ID=PVTF_dummyV       BOARD_DRY_RUN=1
+    source scripts/boards/github.sh
+    _adapter_create_item Story "Test Title"
+  '
+
+  [ "$status" -eq 0 ]
+  ! grep -qi 'unbound variable' <<<"$output"
+  grep -qE 'DRY-RUN' <<<"$output"
+}
+
+@test "github: update_item with no --field does not abort with 'unbound variable' under bash 3.2" {
+  [ -x /bin/bash ] || skip "no /bin/bash on this platform"
+  /bin/bash -c 'declare -gA _x 2>/dev/null'     || skip "system /bin/bash lacks associative-array support (declare -gA) — github.sh cannot be sourced at all on this shell; separate pre-existing gap, not this WI's bug (AB#536 follow-up)"
+
+  cd "$REPO_ROOT" || exit 1
+  run /bin/bash -c '
+    export GITHUB_OWNER=pokerslice GITHUB_REPO=turrar GITHUB_PROJECT_ID=PVT_dummy       GH_FIELD_STATE_ID=PVTSSF_dummy GH_FIELD_PRIORITY_ID=PVTF_dummyP       GH_FIELD_SATISFIES_ID=PVTF_dummyS GH_FIELD_VERIFICATION_ID=PVTF_dummyV       BOARD_DRY_RUN=1
+    source scripts/boards/github.sh
+    _adapter_update_item 5 --state InDevelopment
+  '
+
+  [ "$status" -eq 0 ]
+  ! grep -qi 'unbound variable' <<<"$output"
+  grep -qE 'DRY-RUN' <<<"$output"
+}

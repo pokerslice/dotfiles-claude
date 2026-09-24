@@ -237,6 +237,11 @@ _gh_fetch_all_items() {
 # _adapter_create_item <type> <title> [--field k=v ...] [--parent <id>]
 #   [--description-html <s> | --body <s>] [--label <l> ...]
 # Returns: issue number on stdout. Exit: 0 success, 1 skip (dry-run), 2 error.
+# NOTE: every "${fields[@]}"/"${labels[@]}" expansion below is guarded with the
+# ${arr[@]+"${arr[@]}"} idiom — a bare expansion of a declared-but-empty array
+# aborts under bash <4.4 + `set -u` (e.g. macOS's /bin/bash 3.2); see AB#528,
+# which fixed the identical crash in azuredevops.sh.
+# AB#536: see AB#528 — a guard-aware validate-config check for scripts/boards/ is a follow-up.
 _adapter_create_item() {
   _gh_check_config || return 2
   local wit="$1" title="$2"; shift 2
@@ -256,7 +261,7 @@ _adapter_create_item() {
     echo "    Type: $wit"; echo "    Title: $title"
     [ -n "$body" ] && echo "    Body: ${body:0:60}"
     [ ${#labels[@]} -gt 0 ] && echo "    Labels: ${labels[*]}"
-    for f in "${fields[@]}"; do echo "    Field: $f"; done
+    for f in ${fields[@]+"${fields[@]}"}; do echo "    Field: $f"; done
     [ -n "$parent" ] && echo "    Parent: #$parent"
     return 0
   fi
@@ -264,7 +269,7 @@ _adapter_create_item() {
   # Create the issue (REST; carries the native issue Type).
   local -a args=(repos/"$GITHUB_OWNER"/"$GITHUB_REPO"/issues -f title="$title" -f type="$wit")
   [ -n "$body" ] && args+=(-f body="$body")
-  local l; for l in "${labels[@]}"; do args+=(-f "labels[]=$l"); done
+  local l; for l in ${labels[@]+"${labels[@]}"}; do args+=(-f "labels[]=$l"); done
   local resp; resp="$(mktemp)"; trap 'rm -f "${resp:-}"' RETURN
   if ! gh api "${args[@]}" >"$resp" 2>/dev/null; then
     echo "  ERROR: failed to create issue (type='$wit')" >&2; return 2
@@ -273,7 +278,7 @@ _adapter_create_item() {
 
   # Add to project + apply fields.
   local item; item="$(_gh_item_id "$num")" || { echo "$num"; return 0; }
-  local f; for f in "${fields[@]}"; do _gh_apply_field "$item" "$f" || true; done
+  local f; for f in ${fields[@]+"${fields[@]}"}; do _gh_apply_field "$item" "$f" || true; done
 
   # Parent → native sub-issue.
   if [ -n "$parent" ]; then _adapter_link_items "$parent" "$num" Parent || \
@@ -299,14 +304,14 @@ _adapter_update_item() {
   if [ "$_GH_MODE" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would update #$num:"
     [ -n "$state" ] && echo "    State: $state"
-    for f in "${fields[@]}"; do echo "    Field: $f"; done
+    for f in ${fields[@]+"${fields[@]}"}; do echo "    Field: $f"; done
     return 0
   fi
 
   local item rc=0; item="$(_gh_item_id "$num")" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
   [ -n "$state" ] && { _gh_set_state "$item" "$state" || return 2; }
-  local f; for f in "${fields[@]}"; do _gh_apply_field "$item" "$f" || return 2; done
+  local f; for f in ${fields[@]+"${fields[@]}"}; do _gh_apply_field "$item" "$f" || return 2; done
   return 0
 }
 
