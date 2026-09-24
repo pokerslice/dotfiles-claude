@@ -587,6 +587,104 @@ JSON
   [ "$(gate_executions)" -eq 0 ]
 }
 
+# `jq -e '<filter>' <file>` EXITS 0 on a 0-byte OR whitespace-only file (jq's
+# "no input, no error, no output" quirk — distinct from malformed JSON like
+# `{{{`, covered above). Without an explicit guard an EMPTY artifact would pass
+# the schema check, `.gate` would resolve to "", and `bash -c ""` is a no-op
+# exit 0 — a SILENT, unannounced, zero-verification merge on the governed
+# default path. These three lock that hole shut (truncated write, disk-full, an
+# accidental `>` redirect, a bad merge).
+
+@test "REQ-512: the queue fails closed when the tracked gate artifact is EMPTY (0 bytes)" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # A 0-byte artifact — jq -e would exit 0 on it, so only an explicit size guard
+  # refuses. Via FORGE_QUEUE_GATE_FILE (the shipped default is exercised in the
+  # next test, which truncates it in place).
+  unset FORGE_QUEUE_GATE
+  : >"$TMP/empty.json"
+  FORGE_QUEUE_GATE_FILE="$TMP/empty.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "tracked mandatory gate artifact is empty" <<<"$output"
+  # Not a silent no-op: nothing landed, nothing gated.
+  ! grep -q "landed" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(queue_json | jq -r '.depth')" -eq 1 ]
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the queue fails closed when the SHIPPED default artifact is truncated to 0 bytes" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # The scariest realistic case: the committed scripts/queue-gate.json itself is
+  # truncated (bad write, disk-full, stray `>`). The DEFAULT path must refuse,
+  # not announce a healthy-looking "resolved from the tracked artifact" and land.
+  cp "$REPO/scripts/queue-gate.json" "$TMP/artifact.bak"
+  : >"$REPO/scripts/queue-gate.json"
+  unset FORGE_QUEUE_GATE FORGE_QUEUE_GATE_FILE
+  # `run` captures status without aborting; restore IMMEDIATELY, before any
+  # assertion could stop the test and leave the repo artifact empty.
+  run bash "$QUEUE" integrate
+  cp "$TMP/artifact.bak" "$REPO/scripts/queue-gate.json"
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "tracked mandatory gate artifact is empty" <<<"$output"
+  ! grep -q "landed" <<<"$output"
+  # It did NOT masquerade as a healthy tracked resolution.
+  ! grep -q "resolved from the tracked artifact" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the queue fails closed when the tracked gate artifact is whitespace-only" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # A file that is not 0 bytes but carries only whitespace — jq -e still exits 0
+  # on it, and `.gate` resolves to "". The blank-gate guard refuses.
+  unset FORGE_QUEUE_GATE
+  printf '   \n' >"$TMP/ws.json"
+  FORGE_QUEUE_GATE_FILE="$TMP/ws.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  ! grep -q "landed" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+@test "REQ-512: the queue fails closed when the artifact declares a BLANK (whitespace-only) gate" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+
+  # Shape-valid JSON, correct schema tag, but `.gate` is only whitespace: it
+  # passes `.gate | length > 0`, yet `bash -c "   "` is a no-op exit 0 — the same
+  # silent bypass. Trimming-then-rejecting is what closes it.
+  unset FORGE_QUEUE_GATE
+  printf '%s\n' '{"schema":"queue-gate/v1","gate":"   "}' >"$TMP/blank-gate.json"
+  FORGE_QUEUE_GATE_FILE="$TMP/blank-gate.json" run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q "declares a blank gate" <<<"$output"
+  ! grep -q "landed" <<<"$output"
+  ops="$(mock_attempt_ops)"
+  ! grep -q 'land' <<<"$ops"
+  [ "$(gate_executions)" -eq 0 ]
+}
+
 @test "REQ-512: the DEFAULT (no FORGE_QUEUE_GATE) resolves the tracked artifact — the host bar via the TRUSTED repo root" {
   # No execution here: this asserts the WIRING the drain's landings rely on. With
   # nothing overridden the gate must resolve to the tracked artifact (source

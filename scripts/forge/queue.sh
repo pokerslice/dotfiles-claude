@@ -796,6 +796,20 @@ _queue_resolve_gate() {
     echo "       protected in .claude/gate.json), or set FORGE_QUEUE_GATE to override." >&2
     return 65
   fi
+  # `jq -e '<filter>' <file>` EXITS 0 on a 0-byte (and whitespace-only) file —
+  # jq's "no input, no error, no output" behaviour, distinct from malformed JSON
+  # (`{{{`), which jq -e rejects. Without this guard an EMPTY artifact would pass
+  # the schema check below, `.gate` would resolve to "", and `bash -c ""` is a
+  # no-op exit 0: a SILENT, unannounced, zero-verification merge on the governed
+  # default path (truncated write, disk-full, an accidental `>` redirect, a bad
+  # merge). Reject an empty file explicitly, before jq ever sees it.
+  if [ ! -s "$file" ]; then
+    echo "ERROR: the tracked mandatory gate artifact is empty: $file" >&2
+    echo "       An empty artifact would resolve to a no-op gate (a merge bypass)," >&2
+    echo "       so this fails closed. Restore scripts/queue-gate.json, or set" >&2
+    echo "       FORGE_QUEUE_GATE to override." >&2
+    return 65
+  fi
   if ! jq -e '(.schema == "queue-gate/v1") and (.gate | type == "string") and (.gate | length > 0)' \
        "$file" >/dev/null 2>&1; then
     echo "ERROR: the tracked mandatory gate artifact is malformed: $file" >&2
@@ -804,7 +818,19 @@ _queue_resolve_gate() {
     echo "       Failing closed rather than gating on an unvalidated or empty bar." >&2
     return 65
   fi
-  gate="$(jq -r '.gate' "$file")"
+  gate="$(jq -r '.gate' "$file" 2>/dev/null || true)"
+  # A shape-valid but whitespace-only gate ("   ") passes `.gate | length > 0`
+  # yet `bash -c "   "` is a no-op exit 0 — the same silent bypass. Trim the
+  # resolved gate and reject it when nothing but whitespace remains. This also
+  # catches a whitespace-only FILE (whose `.gate` resolves to "" above).
+  gate="${gate#"${gate%%[![:space:]]*}"}"
+  gate="${gate%"${gate##*[![:space:]]}"}"
+  if [ -z "$gate" ]; then
+    echo "ERROR: the tracked mandatory gate artifact declares a blank gate: $file" >&2
+    echo "       A blank gate would run as a no-op (bash -c \"\"), a merge bypass," >&2
+    echo "       so this fails closed rather than gating on nothing." >&2
+    return 65
+  fi
   _QUEUE_GATE_EFFECTIVE="$gate"
   if [ -n "${FORGE_QUEUE_GATE_FILE:-}" ]; then
     _QUEUE_GATE_SOURCE="override:file:${file}"
