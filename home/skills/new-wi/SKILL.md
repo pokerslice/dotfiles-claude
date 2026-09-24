@@ -45,9 +45,24 @@ If `git status --porcelain` is empty AND no merge/rebase is in progress:
   diverged from `origin/main`, ff-only fails loudly (that is itself an anomaly —
   surface it, do not force).
 - Report `git log -1 --oneline` and confirm: on latest `origin/main`, tree clean.
+- **Reconcile the runtime, not only the repo.** In a harness repo the agent
+  runtime is a *symlink into this working tree* — `~/.claude/agents`, `hooks`,
+  `boards`, and a link per skill under `~/.claude/skills/` — so the agents,
+  hooks, board scripts and skills that actually execute are whatever the tree is
+  checked out at, and a **newly landed skill has no link at all** until the
+  installer runs. Fast-forwarding the repo is half the job: run `bash
+  scripts/install.sh --check`, and on any drift `bash scripts/install.sh`, then
+  re-check. A non-zero `--check` is a **stop**, not a note.
 - Done — ready to pull the next WI.
 
 ### 3. Dirty / interrupted path (anomaly — STOP)
+**A dirty tree does not merely block the fast-forward — it pins the harness.**
+Because the runtime resolves through this tree, refusing to fast-forward leaves
+every hook, agent, skill and board script at the OLD commit for as long as the
+tree stays dirty. Say that out loud when presenting the alternatives below: the
+choice is not "land now or land later", it is "run the current harness or keep
+running the old one".
+
 If the tree is dirty OR a merge/rebase is in progress: **do not checkout, reset,
 stash, or pull.** Instead:
 - Show the user precisely what's there: `git status`, and if on a feature branch
@@ -65,7 +80,15 @@ stash, or pull.** Instead:
 - Only once the user has chosen and the tree is clean, run the clean path (step 2).
 
 ### 4. Report final state
-Branch = `main`, HEAD = `<sha>`, working tree clean — "ready for the next work item."
+Branch = `main`, HEAD = `<sha>`, working tree clean, `install.sh --check` clean —
+"ready for the next work item." Report all four; three of them is not the state.
+
+> Observed 2026-09-24 (v2 saga retro, AB#620): an uncommitted `PROGRESS.md`
+> stopped this skill's fast-forward and nothing reconciled afterwards. The tree
+> sat **24 commits behind `origin/main`**, so the retired 15-agent roster still
+> dispatched, five landed skills had no link, `guard-default-branch.sh` ran
+> without AB#541's fix, and two *already-landed* board-adapter fixes (AB#614,
+> AB#525) presented to the operator as open defects.
 
 ## Scope notes
 - **Not automatic clearing.** This skill can't invoke `/clear`. Recommended ritual
