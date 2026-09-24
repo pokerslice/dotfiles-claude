@@ -1749,20 +1749,35 @@ else
 fi
 
 # Traversal-level control (review round 2, security finding): the negative
-# controls above exercise the REGEX in isolation — they never prove the
-# find-based file discovery around it still works. Plant a real fixture
-# UNDER the real scanned tree and run it through pipe_mask_scan_file, the
-# same function the gate itself calls per file.
-pipe_mask_trav_fixture="home/hooks/.pipe-mask-544-traversal-$$.sh"
+# controls above exercise the REGEX in isolation — they never prove
+# pipe_mask_scan_file, the same function the gate itself calls per file,
+# still works on a real file on disk (not just a string piped to grep).
+#
+# Review round 3 (CI-red finding): this MUST NOT write into home/hooks/ or
+# home/skills/drain/ — those are the live, shared, scanned trees, and CI runs
+# several bats files (req-425.bats, req-481.bats) that each invoke
+# validate-config.sh concurrently (`bats --jobs N`). A fixture written and
+# then deleted inside the real scanned tree is a transient race: a sibling
+# run's own pipe-mask scan (or the unrelated "hooks are executable"
+# scan) can observe the file mid-write and spuriously FAIL — reproduced with
+# 8 concurrent runs, tanking unrelated tests (req-425.bats:397). The fixture
+# only needs to be a real file on disk for pipe_mask_scan_file to exercise —
+# it does not need to sit under the scanned tree, because the find-traversal
+# itself (dir presence, non-empty) is already covered by the separate
+# pipe_mask_path_check fail-closed control below. An isolated mktemp -d,
+# entirely outside home/hooks/ and home/skills/drain/, proves the same thing
+# with zero risk of a concurrent sibling run ever seeing it.
+pipe_mask_trav_dir="$(mktemp -d 2>/dev/null || mktemp -d -t pipe-mask-544)"
+pipe_mask_trav_fixture="$pipe_mask_trav_dir/traversal-fixture.sh"
 # shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
 printf '#!/usr/bin/env bash\nchecks | tail && land_proposal "$id"\n' >"$pipe_mask_trav_fixture"
 pipe_mask_trav_out="$(pipe_mask_scan_file "$pipe_mask_trav_fixture")"
 pipe_mask_trav_rc=$?
-rm -f "$pipe_mask_trav_fixture"
+rm -rf "$pipe_mask_trav_dir"
 if [ "$pipe_mask_trav_rc" -eq 1 ] && printf '%s' "$pipe_mask_trav_out" | grep -qF "$pipe_mask_trav_fixture"; then
-  echo "ok:   traversal control — a land_proposal-shaped fixture planted under home/hooks/ is caught by the real per-file check, not just the regex in isolation"
+  echo "ok:   traversal control — a land_proposal-shaped fixture on disk (an isolated mktemp -d, never under home/hooks/ or home/skills/drain/) is caught by the real per-file check, not just the regex in isolation"
 else
-  echo "FAIL: traversal control — a fixture planted under the real home/hooks/ tree was not caught (or misreported) by pipe_mask_scan_file"
+  echo "FAIL: traversal control — a fixture on disk was not caught (or misreported) by pipe_mask_scan_file"
   fail=1
 fi
 
