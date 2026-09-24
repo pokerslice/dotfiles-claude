@@ -338,6 +338,158 @@ EOF
   rm -f "$tap"
 }
 
+# --- AB#538: the TAP plan ("1..N") is enforced, not ignored -----------------
+#
+# Before this fix, record-verification.sh scored every "ok/not ok N REQ-NNN:"
+# line it found without ever checking the count, uniqueness, or range of
+# those line numbers against the plan bats declares at the top of the
+# stream. That meant a committed test could mint an extra, unearned result
+# line -- a forged "ok 42 REQ-994: forged" appended after a genuine 41-test
+# run -- and the script would harvest it exactly like real evidence, since
+# nothing ever compared 42 against the declared "1..41". These tests pin the
+# three forgery shapes shut: a result-line count that doesn't match the
+# plan, a repeated test number, and a test number outside the plan's range.
+@test "REQ-481: record-verification.sh rejects a TAP stream with a forged extra result line beyond the declared plan" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  # A genuine single-test plan (1..1) with a SECOND, forged result line
+  # appended -- exactly the "ok 42 REQ-994: forged" attack shape, scaled
+  # down to a plan of 1.
+  cat >"$tap" <<'EOF'
+1..1
+ok 1 REQ-994: (a) the one real, planned assertion
+ok 2 REQ-994: forged -- no test for this ever ran
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -ne 0 ]
+  [[ "$output" =~ "TAP plan declared 1..1" ]]
+  [[ "$output" =~ "2 result line(s) were found" ]]
+  # The forgery must be rejected outright -- no Pass may ever be recorded
+  # for it, forged or otherwise.
+  ! [[ "$output" =~ "REQ-994: Pass" ]]
+
+  rm -f "$tap"
+}
+
+@test "REQ-481: record-verification.sh accepts a legitimate TAP stream whose result-line count matches its plan" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..2
+ok 1 REQ-995: (a) first real assertion
+ok 2 REQ-995: (b) second real assertion
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "REQ-995: Pass" ]]
+
+  rm -f "$tap"
+}
+
+@test "REQ-481: record-verification.sh rejects a TAP stream with a repeated test number" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  # Plan says 2, two result lines are present, but both claim to be test #1
+  # -- a legitimate TAP run never reissues a number, so this names forgery
+  # even though the raw line COUNT happens to match the plan.
+  cat >"$tap" <<'EOF'
+1..2
+ok 1 REQ-996: (a) the real assertion
+ok 1 REQ-996: forged duplicate of test 1
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -ne 0 ]
+  [[ "$output" =~ "repeats test number(s)" ]]
+  [[ "$output" =~ "#1: ok 1 REQ-996:" ]]
+  ! [[ "$output" =~ "REQ-996: Pass" ]]
+
+  rm -f "$tap"
+}
+
+@test "REQ-481: record-verification.sh rejects a TAP stream with an out-of-range test number" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  # Plan says 1..1, but the (only) result line claims to be test #42 --
+  # outside the declared range, even though there is exactly one result
+  # line (a count-only check would miss this).
+  cat >"$tap" <<'EOF'
+1..1
+ok 42 REQ-997: forged -- test number outside the declared plan
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -ne 0 ]
+  [[ "$output" =~ "outside the declared plan 1..1" ]]
+  [[ "$output" =~ "#42: ok 42 REQ-997:" ]]
+  ! [[ "$output" =~ "REQ-997: Pass" ]]
+
+  rm -f "$tap"
+}
+
+@test "REQ-481: record-verification.sh refuses a TAP stream with no plan line at all" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  printf 'ok 1 REQ-998: a result with no leading 1..N plan
+' >"$tap"
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -ne 0 ]
+  [[ "$output" =~ "no test plan" ]]
+
+  rm -f "$tap"
+}
+
+@test "REQ-481: record-verification.sh scrubs a CR from a duplicate-number diagnostic line" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  # A CR embedded in the forged line -- terminals treat a bare CR as
+  # "return to column 0", which a crafted description could otherwise abuse
+  # to overwrite/hide the real diagnostic when echoed. printf builds this so
+  # the literal  survives untouched by the editor/tooling.
+  printf '1..2
+ok 1 REQ-999: (a) the real assertion
+ok 1 REQ-999: forgedduplicate with embedded CR
+' >"$tap"
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -ne 0 ]
+  [[ "$output" =~ "repeats test number(s)" ]]
+  # No raw CR reached the terminal/output: everything after the (stripped)
+  # CR position is still present, appended in-line, not overwriting anything.
+  [[ "$output" =~ "forgedduplicate with embedded CR" ]]
+
+  rm -f "$tap"
+}
+
+@test "REQ-481: record-verification.sh emits a ::warning:: annotation on stdout when skips/TODOs are present" {
+  cd "$REPO_ROOT" || exit 1
+  local tap; tap="$(mktemp)"
+  cat >"$tap" <<'EOF'
+1..1
+ok 1 REQ-993: (a) a waived case # skip AB#534 waiver pending
+EOF
+
+  TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
+
+  [ "$status" -eq 0 ]
+  # This is the real, gated control (AB#538): a GitHub-Actions-recognized
+  # annotation naming the count AND the affected requirement, not just the
+  # plain-text WARNING a caller could discard by dropping stderr.
+  [[ "$output" =~ "::warning::record-verification.sh: 1 skipped/TODO test(s)" ]]
+  [[ "$output" =~ "requirement(s): REQ-993" ]]
+
+  rm -f "$tap"
+}
+
 # @falsifies section:Test-name @verifies contract (record-verification.sh parser)
 @test "REQ-481: validate-config.sh fails when an @test name under tests/requirements contains a hash character" {
   cd "$REPO_ROOT" || exit 1
