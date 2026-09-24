@@ -1703,36 +1703,49 @@ fi
 # codebase can actually ship — not just the one call (`gh pr merge`) a
 # DIFFERENT gate already bans in this scope. One fixture per sanctioned
 # landing call, plus one non-tail/head masking stage.
+#
+# AB#544 review round 4: these were originally `printf '...' | grep -qE
+# "$pipe_mask_re"`. That is the SAME SIGPIPE-under-pipefail race documented
+# in gate_falsification_check below — `grep -q` can exit (and close its read
+# end) before `printf`'s write completes under scheduler pressure, and
+# pipefail then reports the pipeline's status as the writer's 141, not the
+# reader's real result. `<<<'...'` (a herestring) has no separate writer
+# PROCESS at all — bash populates it itself before grep ever starts — so
+# there is nothing to SIGPIPE. Kept as `grep -E` (not bash's `[[ =~ ]]`)
+# because `\b` is a GNU grep extension bash's own regex engine does not
+# honor the same way (verified: `[[ "…" =~ $pipe_mask_re ]]` silently
+# mismatched vs. `grep -E` for these exact fixtures) — switching engines
+# would have quietly changed what the controls prove.
 # shellcheck disable=SC2016 # single-quoted on purpose: these are literal fixture text, never meant to expand
-if printf '%s\n' 'gh pr checks "$id" | tail && gh pr merge "$id"' | grep -qE "$pipe_mask_re"; then
+if grep -qE "$pipe_mask_re" <<<'gh pr checks "$id" | tail && gh pr merge "$id"'; then
   echo "ok:   negative control — a synthetic \`gh pr checks | tail && gh pr merge\`-shaped line is caught by the pipe-mask scan"
 else
   echo "FAIL: negative control did not fire — the pipe-mask scan above has regressed and can no longer be trusted to catch PR #79's defect class"
   fail=1
 fi
 # shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
-if printf '%s\n' 'checks | tail && land_proposal "$id"' | grep -qE "$pipe_mask_re"; then
+if grep -qE "$pipe_mask_re" <<<'checks | tail && land_proposal "$id"'; then
   echo "ok:   negative control — a synthetic \`| tail && land_proposal\`-shaped line (this repo's real landing call, scripts/forge/port.sh) is caught"
 else
   echo "FAIL: negative control did not fire — the pipe-mask scan does not catch a masked \`land_proposal\` call, the actual landing call this codebase uses"
   fail=1
 fi
 # shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
-if printf '%s\n' 'checks | tail && bash scripts/forge/queue.sh enqueue "$id"' | grep -qE "$pipe_mask_re"; then
+if grep -qE "$pipe_mask_re" <<<'checks | tail && bash scripts/forge/queue.sh enqueue "$id"'; then
   echo "ok:   negative control — a synthetic \`| tail && queue.sh enqueue\`-shaped line is caught"
 else
   echo "FAIL: negative control did not fire — the pipe-mask scan does not catch a masked \`enqueue\` call"
   fail=1
 fi
 # shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
-if printf '%s\n' 'checks | tail && bash scripts/forge/queue.sh integrate' | grep -qE "$pipe_mask_re"; then
+if grep -qE "$pipe_mask_re" <<<'checks | tail && bash scripts/forge/queue.sh integrate'; then
   echo "ok:   negative control — a synthetic \`| tail && queue.sh integrate\`-shaped line is caught"
 else
   echo "FAIL: negative control did not fire — the pipe-mask scan does not catch a masked \`integrate\` call"
   fail=1
 fi
 # shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
-if printf '%s\n' 'checks | cat && git commit -m "x"' | grep -qE "$pipe_mask_re"; then
+if grep -qE "$pipe_mask_re" <<<'checks | cat && git commit -m "x"'; then
   echo "ok:   negative control — a \`| cat\` masking stage (not just tail/head) chained into a commit is caught"
 else
   echo "FAIL: negative control did not fire — the pipe-mask scan only catches tail/head masking stages, not cat/sed/awk/grep/wc/tr/sort/uniq"
@@ -1741,7 +1754,7 @@ fi
 # Positive control: prove the corrected capture-then-check form is NOT
 # flagged — a scan that also fires on the fix would just move the pain.
 # shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
-if printf '%s\n' 'out="$(gh pr checks "$id" 2>&1)" || exit 1; gh pr merge "$id"' | grep -qE "$pipe_mask_re"; then
+if grep -qE "$pipe_mask_re" <<<'out="$(gh pr checks "$id" 2>&1)" || exit 1; gh pr merge "$id"'; then
   echo "FAIL: positive control failed — the pipe-mask scan flagged the corrected capture-then-check form as if it were the #79 shape"
   fail=1
 else
@@ -2018,7 +2031,36 @@ gate_falsification_check() {
           # meta-check's own recursive controls): the anchor must sit on a
           # line that IS an executed ok:/FAIL: control assertion, not prose
           # or a section header that merely mentions it.
-          if grep -nE '^[[:space:]]*echo "(ok|FAIL):.*[Cc]ontrol' "$evidence" | grep -qF -- "$anchor"; then
+          #
+          # AB#544 review round 4 (CI-red root cause): this USED to be
+          # `grep ... "$evidence" | grep -qF -- "$anchor"`. Under `set -o
+          # pipefail` (line 34), that is a live race, not a static check:
+          # `grep -q` exits the INSTANT it finds a match — often before the
+          # first grep has finished writing its remaining candidate lines —
+          # closing its read end and SIGPIPEing the writer. pipefail then
+          # reports the PIPELINE's exit status as the writer's 141 (128+
+          # SIGPIPE), not the reader's real (successful) 0, so the `if`
+          # spuriously takes the FAIL branch despite the anchor genuinely
+          # being present. This is scheduler-timing-dependent: invisible at
+          # low concurrency, reproduced here with ~1-12 spurious failures per
+          # 60-80 concurrent `validate-config.sh` runs in a Linux container
+          # (0/60 on macOS — CPU scheduling variance is the trigger, hence
+          # DIFFERENT self-referential gate ids flake on different runs, all
+          # through this one shared code path). Root-caused via targeted
+          # instrumentation that captured the pipeline's per-stage exit
+          # codes live (g1rc=0, g2rc=141) and confirmed a same-shell retry of
+          # the identical comparison immediately succeeded (rc=0) — i.e. the
+          # data was always correct; only the SIGPIPE-vs-pipefail interaction
+          # was wrong. Fixed at the root: no pipe into an early-exiting
+          # reader at all. Capture the candidate lines with command
+          # substitution (bash itself reads that to EOF — it does not exit
+          # early, so it cannot be a live pipe writer that gets SIGPIPEd),
+          # then test containment with bash's own `[[ … == *…* ]]` — no
+          # subprocess, no pipe, no SIGPIPE surface, deterministic under any
+          # concurrency.
+          local __gfc_candidates
+          __gfc_candidates="$(grep -nE '^[[:space:]]*echo "(ok|FAIL):.*[Cc]ontrol' "$evidence" 2>/dev/null || true)"
+          if [[ "$__gfc_candidates" == *"$anchor"* ]]; then
             echo "ok:   $gid — covered ($evidence: $anchor)"
           else
             echo "FAIL: $gid — anchor is not on an executed ok:/FAIL: control-assertion line in"
@@ -2029,21 +2071,39 @@ gate_falsification_check() {
           # A bats-based control: the anchor must be the test's own name (a
           # line containing '@test "'), and that test must carry an
           # '@falsifies <gate-id>' tag within the 3 lines above it.
-          local test_line
-          test_line="$(grep -nF -- '@test "' "$evidence" | grep -F -- "$anchor" | head -1 | cut -d: -f1)"
+          #
+          # Same SIGPIPE-under-pipefail race as above (round 4): the old form
+          # piped `grep -nF ... | grep -F ... | head -1 | cut -d: -f1`, and
+          # `head -1` exits after its first line exactly the same way `grep
+          # -q` does — capture first, then do containment/extraction in pure
+          # bash so no stage can be SIGPIPEd by an early-exiting reader.
+          local test_line=""
+          local __gfc_test_lines __gfc_line
+          __gfc_test_lines="$(grep -nF -- '@test "' "$evidence" 2>/dev/null || true)"
+          while IFS= read -r __gfc_line; do
+            [ -n "$__gfc_line" ] || continue
+            if [[ "$__gfc_line" == *"$anchor"* ]]; then
+              test_line="${__gfc_line%%:*}"
+              break
+            fi
+          done <<<"$__gfc_test_lines"
           if [ -z "$test_line" ]; then
             echo "FAIL: $gid — no @test line in $evidence matches anchor: $anchor"
             rc=1
           elif [ "$test_line" -le 3 ]; then
             echo "FAIL: $gid — @test at $evidence:$test_line has no room above it for an @falsifies tag"
             rc=1
-          elif sed -n "$((test_line - 3)),$((test_line - 1))p" "$evidence" | grep -qF -- "@falsifies $gid"; then
-            echo "ok:   $gid — covered ($evidence:$test_line, @falsifies tag present: $anchor)"
           else
-            echo "FAIL: $gid — @test at $evidence:$test_line has no '@falsifies $gid' tag in the 3 lines"
-            echo "      above it — a test name matching the anchor is not enough; the tag states its"
-            echo "      falsification purpose in a form this check can verify"
-            rc=1
+            local __gfc_tag_window
+            __gfc_tag_window="$(sed -n "$((test_line - 3)),$((test_line - 1))p" "$evidence" 2>/dev/null || true)"
+            if [[ "$__gfc_tag_window" == *"@falsifies $gid"* ]]; then
+              echo "ok:   $gid — covered ($evidence:$test_line, @falsifies tag present: $anchor)"
+            else
+              echo "FAIL: $gid — @test at $evidence:$test_line has no '@falsifies $gid' tag in the 3 lines"
+              echo "      above it — a test name matching the anchor is not enough; the tag states its"
+              echo "      falsification purpose in a form this check can verify"
+              rc=1
+            fi
           fi
         fi
         ;;
