@@ -168,11 +168,13 @@ Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
 requirement, plus every `tests/**` file naming any changed script — grep-
 derivable, not self-assessed — plus `bash scripts/validate-config.sh`. If the
 diff is non-empty but that grep-derived `tests/**` set comes back empty, that is
-a **traceability gap**, not licence to narrow: no test names the changed code, so
+a **traceability gap**, not license to narrow: no test names the changed code, so
 the tier has nothing to run — run the full bar and flag the missing coverage (a
 tests-required gap on a non-trivial change), never read an empty set as a green
-fix round. Not
-the full bar; the full bar runs at 2d's first pass and again at 2f. Landing
+fix round.
+
+Outside that gap, this tier is explicitly **not** the full bar; the full bar
+runs at 2d's first pass and again at 2f. Landing
 is mechanically gated: main requires a PR and a green `quality` check (repo
 ruleset); `release.yml`'s `needs: quality` additionally blocks publishing.
 Concurrency may **delay** a bar, never narrow one: `change-flow.md`
