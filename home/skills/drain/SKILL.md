@@ -214,6 +214,13 @@ literal string. Nothing else may land — `validate-config.sh` fails the build o
 any other call site. Commands, modes and the queue's configuration: `change-flow.md`
 §§ Publishing, The integration queue. `--base` is **required** and never empty —
 an unset `origin/HEAD` must STOP the step, not silently produce `--base ""`.
+**Never gate this step (or reading checks/reviews above) on a piped command's
+exit** — piping the check into `tail` and chaining the merge off that with
+`&&` tests the pipe's downstream exit, not the command's; capture into a
+variable and test `$?` on it, or set `pipefail` explicitly. The PR that
+closed AB#544 merged RED on exactly this shape; `change-flow.md` § "Never gate on a piped command's
+exit" is the authoritative convention, and `validate-config.sh` statically
+flags that shape in `home/skills/drain/` and `home/hooks/`.
 
 ### 2g. Write back, then tear down
 Board state **and** the PR URL go back to the source; then remove the marker and
