@@ -240,8 +240,10 @@ SH
   ! grep -qE '600.*Covered Requirement' <<<"$output" || grep -qE '\(none\)' <<<"$output"
 }
 
-@test "REQ-353: New/Draft Requirements are skipped (not yet approved)" {
-  # Create curl stub that returns a Draft Requirement
+@test "REQ-353: Requirements still in Review are skipped (not yet approved)" {
+  # AB#614: the Agent Enabled Requirement type has no "Draft" state — its
+  # pre-approval state is "Review" (Review -> Approved -> Deprecated ->
+  # Retired). Create curl stub that returns a pre-approval Requirement.
   cat >"$STUBDIR/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""
@@ -259,13 +261,13 @@ if [ -n "$out" ]; then
       echo '{"workItems": []}' > "$out"
     fi
   elif [[ "$url" == *"/workitems/700"* ]]; then
-    # Get work item 700 - Requirement in Draft state (should be skipped)
+    # Get work item 700 - Requirement in Review state (pre-approval, should be skipped)
     echo '{
       "id": 700,
       "fields": {
         "System.WorkItemType": "Requirement",
-        "System.Title": "Draft Requirement",
-        "System.State": "Draft"
+        "System.Title": "Review Requirement",
+        "System.State": "Review"
       },
       "relations": []
     }' > "$out"
@@ -281,8 +283,8 @@ SH
     run bash "${REPO_ROOT}/scripts/detect-candidates.sh"
 
   [ "$status" -eq 0 ]
-  # Draft Requirement should NOT appear in COVERAGE-GAP
-  ! grep -qE '700.*Draft Requirement' <<<"$output"
+  # Review (pre-approval) Requirement should NOT appear in COVERAGE-GAP
+  ! grep -qE '700.*Review Requirement' <<<"$output"
 }
 
 @test "REQ-353: summary shows coverage gap count" {
