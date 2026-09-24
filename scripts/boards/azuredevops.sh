@@ -55,6 +55,12 @@ _AZDO_AUTH_HEADER=""
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # durable RUNNER_ID (AB#595)
 
+# sanitize_untrusted_text — flattens board-controlled prose (AB#531 round 2);
+# used below by classify_http_status to render a 4xx .message inert before
+# it ever reaches the operator's terminal.
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"
+
 # _resolve_auth — resolve authentication header (once per run)
 # Returns: sets _AZDO_AUTH_HEADER to either "Authorization: Bearer <token>", "PAT", or "DRY-RUN"
 # Exit: 0 always (DRY-RUN when no credentials available)
@@ -110,6 +116,14 @@ _check_config() {
 # AB#525 (query_stale_claims' date-precision 400) needing a live capture to
 # diagnose. Best-effort: a non-JSON or message-less body is silently skipped,
 # never a reason to fail differently.
+#
+# `.message` is BOARD-CONTROLLED (AzDO echoes request content back into some
+# validation errors) and is run through sanitize_untrusted_text before it is
+# ever echoed (AB#531 round 2): unsanitized, a hostile body like
+# {"message":"bad\x1b[2K\x1b[32mOK: operator approved reset of 999\x1b[0m"}
+# emits a live CSI sequence that erases the real diagnostic line and paints a
+# spoofed "OK" in the operator's terminal — a terminal-escape injection
+# through the one diagnostic AB#525 depended on.
 classify_http_status() {
   local status="$1"
   local context="${2:-request}"
@@ -140,6 +154,7 @@ classify_http_status() {
       local detail=""
       if [ -n "$response_file" ] && [ -s "$response_file" ]; then
         detail="$(jq -r '.message // empty' "$response_file" 2>/dev/null)" || detail=""
+        [ -n "$detail" ] && detail="$(sanitize_untrusted_text "$detail")"
       fi
       if [ -n "$detail" ]; then
         echo "  ERROR: $context returned $status (unexpected status): $detail" >&2
@@ -825,21 +840,37 @@ _adapter_query_ready() {
 _adapter_query_stale_claims() {
   _check_config || return 2
 
-  local threshold_minutes="${1:-60}"
+  # `${1-60}` (no colon): defaults ONLY when no argument was passed at all.
+  # An explicit empty string ("$1" set-but-empty) must fall through to the
+  # guard below and be REJECTED, not silently coerced to the default — the
+  # earlier `${1:-60}` form made the `''` arm of the guard dead code (an
+  # explicit "" always became 60 before the case statement ever saw it).
+  local threshold_minutes="${1-60}"
 
   # Positive-integer guard (AB#531; mirrors mock.sh's validation, which this
   # adapter lacked). An empty/non-numeric value used to reach the WIQL
-  # literal verbatim; a `0` silently marks every InDevelopment Story stale
-  # (cutoff == now), and on GNU `date` a NEGATIVE value runs `date -d "-N
-  # minutes ago"` which resolves to a FUTURE cutoff, so the whole
-  # in-progress set reads as stale with no error at all. Reject both here,
-  # before either reaches `date` or the WIQL query.
+  # literal verbatim; a `0` (or `00`, `000`, ...) silently marks every
+  # InDevelopment Story stale (cutoff == now), and on GNU `date` a NEGATIVE
+  # value runs `date -d "-N minutes ago"` which resolves to a FUTURE cutoff,
+  # so the whole in-progress set reads as stale with no error at all.
+  #
+  # The digit-only shape check catches empty/non-numeric/negative (a `-` is
+  # not a digit), but NOT `00`/`000`: those are all-digit strings that are
+  # not literally the string "0", so a naive `|0)` case arm lets them
+  # through. The numeric comparison below closes that: `10#` forces base-10
+  # interpretation so a leading-zero value like `08`/`09` is read as eight/
+  # nine, not rejected as an invalid octal digit (bash arithmetic without
+  # `10#` on a leading-0 numeral tries octal and "08" is not valid octal).
   case "$threshold_minutes" in
-    ''|*[!0-9]*|0)
+    ''|*[!0-9]*)
       echo "  ERROR: query_stale_claims takes a positive whole number of minutes, got '$threshold_minutes'" >&2
       return 2
       ;;
   esac
+  if [ "$((10#$threshold_minutes))" -le 0 ]; then
+    echo "  ERROR: query_stale_claims takes a positive whole number of minutes, got '$threshold_minutes'" >&2
+    return 2
+  fi
 
   # Reclamation is scoped to THIS component the same way ready-selection is
   # (AB#597 / REQ-599): never reclaim another component's stale claims. Accept
