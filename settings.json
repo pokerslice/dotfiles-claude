@@ -46,6 +46,29 @@
       "Bash(git push --force-with-lease:*)"
     ]
   },
+  "sandbox": {
+    "enabled": true,
+    "filesystem": {
+      "allowRead": [
+        "${PROJECT_DIR}",
+        "${TMPDIR}"
+      ],
+      "allowWrite": [
+        "${PROJECT_DIR}",
+        "${TMPDIR}",
+        "$HOME/.claude/gate-log.jsonl"
+      ]
+    },
+    "network": {
+      "allowedDomains": [
+        "dev.azure.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "codeload.github.com"
+      ]
+    }
+  },
   "hooks": {
     "PreToolUse": [
       {

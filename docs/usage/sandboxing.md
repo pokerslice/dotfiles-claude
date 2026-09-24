@@ -2,6 +2,8 @@
 
 Sandboxing restricts Claude Code's filesystem and network access to contain the blast radius if an agent is compromised or makes a mistake. When enabled, the OS enforces isolation: Bash commands run in a restricted environment that can only access explicitly allowed paths and domains.
 
+AB#534: as of this change, `home/settings.base.json` — the file `scripts/install.sh` actually renders to every installed machine's `~/.claude/settings.json` — carries this same `sandbox` block, so sandboxing is part of the installed default, not only a template a user could adopt manually. Its `sandbox.filesystem.allowWrite` adds one entry beyond `${PROJECT_DIR}`/`${TMPDIR}`: `$HOME/.claude/gate-log.jsonl`, because the tracked-edit gate hook writes its audit log there, outside the project tree; `install.sh` absolutizes the literal `$HOME/` prefix at render time, the same way it already does for hook commands.
+
 ## What sandboxing does
 
 1. **Filesystem isolation** — Bash commands can only read/write paths in the allowed list. Access to the rest of the filesystem is blocked at the OS level.
