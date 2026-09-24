@@ -62,33 +62,33 @@ setup() {
 # Project integration docs document the process profile override
 # -----------------------------------------------------------------------------
 
-@test "REQ-425: project-integration.md documents board-process.json override" {
+@test "REQ-425: board-port.md documents board-process.json override" {
   cd "$REPO_ROOT" || exit 1
 
   # Should document how to create board-process.json for a different process
-  grep -qE 'board-process\.json' docs/usage/project-integration.md
+  grep -qE 'board-process\.json' docs/board-port.md
 
   # Should mention BOARD_PROFILE as an alternative
-  grep -qE 'BOARD_PROFILE' docs/usage/project-integration.md
+  grep -qE 'BOARD_PROFILE' docs/board-port.md
 }
 
-@test "REQ-425: project-integration.md points to default-process.json as template" {
+@test "REQ-425: board-port.md points to default-process.json as template" {
   cd "$REPO_ROOT" || exit 1
 
   # Should reference the default profile as the schema/template
-  grep -qE 'scripts/boards/default-process\.json' docs/usage/project-integration.md
+  grep -qE 'scripts/boards/default-process\.json' docs/board-port.md
 }
 
-@test "REQ-425: project-integration.md explains when to create custom profile" {
+@test "REQ-425: board-port.md explains when to create custom profile" {
   cd "$REPO_ROOT" || exit 1
 
   # Should explain use cases for overriding (different process, different WIT names, etc.)
-  grep -qE 'different.*process|custom.*process|different.*WIT|different.*field' docs/usage/project-integration.md
+  grep -qE 'different.*process|custom.*process|different.*WIT|different.*field' docs/board-port.md
 }
 
-@test "REQ-425: project-integration.md documents resolution order" {
+@test "REQ-425: board-port.md documents resolution order" {
   cd "$REPO_ROOT" || exit 1
 
   # Should document the profile resolution order (BOARD_PROFILE, board-process.json, default)
-  grep -qE 'Resolution order|resolution order' docs/usage/project-integration.md
+  grep -qE 'Resolution order|resolution order' docs/board-port.md
 }

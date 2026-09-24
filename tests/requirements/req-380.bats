@@ -16,11 +16,10 @@
 #     regression check (autonomy preserved) and for the ONE assertion that
 #     states what REQ-380 actually requires of it (compliant polarity,
 #     waived pending AB#534).
-#   - managed-settings.example.json — a separate, still-directly-deployed
-#     governance artifact (`cp managed-settings.example.json
-#     /path/to/deployment/package/` per docs/usage/governance.md); untouched
+#   - home/settings.base.json — the installed source that carries the sandbox
+#     block (managed-settings.example.json retired, AB#508); untouched
 #     by the source/runtime split.
-#   - docs/usage/sandboxing.md (documentation).
+#   - docs/security.md (sandboxing documentation, re-homed AB#508).
 #
 # EVIDENCE-HARVEST NOTE (AB#520 round 3, both PR reviews on 82f2e72):
 # record-verification.sh's TAP parser attributes a Pass/Fail to REQ-380 from
@@ -59,8 +58,8 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 SETTINGS="${REPO_ROOT}/settings.example.json"
 BASE="${REPO_ROOT}/home/settings.base.json"
-MANAGED="${REPO_ROOT}/managed-settings.example.json"
-SANDBOX_DOC="${REPO_ROOT}/docs/usage/sandboxing.md"
+MANAGED="${REPO_ROOT}/home/settings.base.json"  # AB#508: managed-settings.example.json retired; installed sandbox block is the source
+SANDBOX_DOC="${REPO_ROOT}/docs/security.md"
 
 @test "template (AB-534 — not sandbox-verification evidence): settings.example.json is valid JSON" {
   jq empty "$SETTINGS"
@@ -135,40 +134,40 @@ SANDBOX_DOC="${REPO_ROOT}/docs/usage/sandboxing.md"
   jq -e '.sandbox.enabled == true' "$BASE"
 }
 
-@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json is valid JSON" {
+@test "governance (AB-534 — not sandbox-verification evidence): settings.base.json is valid JSON" {
   jq empty "$MANAGED"
 }
 
-@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.enabled set to true" {
+@test "governance (AB-534 — not sandbox-verification evidence): settings.base.json has sandbox.enabled set to true" {
   jq -e '.sandbox.enabled == true' "$MANAGED"
 }
 
-@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json has sandbox.network.allowedDomains" {
+@test "governance (AB-534 — not sandbox-verification evidence): settings.base.json has sandbox.network.allowedDomains" {
   jq -e '.sandbox.network.allowedDomains | type == "array"' "$MANAGED"
 }
 
-@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains dev.azure.com" {
+@test "governance (AB-534 — not sandbox-verification evidence): settings.base.json network allowlist contains dev.azure.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$MANAGED")
   grep -qE '^dev\.azure\.com$' <<<"$domains"
 }
 
-@test "governance (AB-534 — not sandbox-verification evidence): managed-settings.example.json network allowlist contains github.com" {
+@test "governance (AB-534 — not sandbox-verification evidence): settings.base.json network allowlist contains github.com" {
   domains=$(jq -r '.sandbox.network.allowedDomains[]' "$MANAGED")
   grep -qE '^github\.com$' <<<"$domains"
 }
 
-@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md exists" {
+@test "docs (not sandbox-verification evidence): docs/security.md exists" {
   [ -f "$SANDBOX_DOC" ]
 }
 
-@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md documents filesystem isolation" {
+@test "docs (not sandbox-verification evidence): docs/security.md documents filesystem isolation" {
   grep -qE 'filesystem.*isolation|Filesystem isolation' "$SANDBOX_DOC"
 }
 
-@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md documents network isolation" {
+@test "docs (not sandbox-verification evidence): docs/security.md documents network isolation" {
   grep -qE 'network.*isolation|Network isolation' "$SANDBOX_DOC"
 }
 
-@test "docs (not sandbox-verification evidence): docs/usage/sandboxing.md documents blast-radius containment" {
+@test "docs (not sandbox-verification evidence): docs/security.md documents blast-radius containment" {
   grep -qE 'blast.radius|blast-radius' "$SANDBOX_DOC"
 }

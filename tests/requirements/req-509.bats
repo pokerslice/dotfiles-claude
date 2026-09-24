@@ -74,7 +74,7 @@ run_conformance() {
 
 @test "REQ-509: no platform-specific board access exists outside an adapter" {
   local hits
-  hits="$(find ./scripts ./home ./setup.sh ./shell-sync.sh -type f -name '*.sh' \
+  hits="$(find ./scripts ./home -type f -name '*.sh' \
     ! -path './scripts/boards/*' ! -path './scripts/validate-config.sh' -print0 2>/dev/null \
     | xargs -0 grep -nE 'az boards|dev\.azure\.com/[^ "]*/_apis/wit|gh (issue|project) (create|edit|close|delete|comment|item-edit)' \
     | grep -v 'board-port-access-ok' || true)"

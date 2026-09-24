@@ -18,8 +18,8 @@
 # grep pattern recognizes both without rewriting the ones that already exist.
 #
 # DOMAIN BOUNDARY (B4, honestly stated rather than overclaimed): this manifest
-# — and the "hook, gate, conformance assertion" language in
-# docs/agent-conventions.md and the drain handoff — covers home/hooks/*.sh,
+# — and the "hook, gate, conformance assertion" language in the drain handoff
+# (home/skills/drain/references/handoff.md) — covers home/hooks/*.sh,
 # scripts/git-hooks/pre-commit, and scripts/validate-config.sh's own gate
 # sections. It does NOT yet enumerate .github/workflows/*.yml step-level
 # gates (e.g. the bats/shellcheck/validate-config CI steps themselves, or a

@@ -80,8 +80,8 @@ builder.
 | Logged denials and overrides | Makes friction and bypass visible | Make logs append-only, remotely exported, signed, and correlated to identity |
 | Candid trust-boundary documentation | Prevents hooks being mistaken for a sandbox | Produce machine-readable threat models and deployment assurance profiles |
 
-The existing [Golden-Path Producer Contract](../golden-path-producer-contract.md)
-remains the policy foundation. The target runtime must enforce that contract equally
+The Golden-Path Producer Contract (retired in the Phase-7 purge, AB#508; preserved
+in git history) remained the policy foundation of the earlier plan. The target runtime must enforce that contract equally
 for human and agent producers.
 
 ## 4. External patterns to incorporate

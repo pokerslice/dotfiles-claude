@@ -551,6 +551,26 @@ the workflow needs. That requirement is declared platform-neutrally in
 process profile, and `scripts/boards/check-board-readiness.sh` reports what a
 board is missing. See `docs/board-setup/` for per-platform provisioning.
 
+## Per-project process profile
+
+The item types, states, fields and readiness marker a project uses are declared
+in a **process profile** JSON, so the agent docs and the drain reference states
+by role (ready state, done state) rather than hard-coding one board's names. A
+project on a **different process** — different WIT names, a different field, a
+different state model — overrides the shipped default without touching code.
+
+**Resolution order** (first hit wins):
+
+1. `$BOARD_PROFILE` — an explicit path to a process-profile JSON, if set.
+2. `board-process.json` at the git repo root — the per-project override.
+3. `scripts/boards/default-process.json` — the shipped default for this project,
+   which also serves as the schema/template to copy when writing a custom
+   profile.
+
+To adopt a custom process, copy `scripts/boards/default-process.json` to
+`board-process.json` at your project root (or point `BOARD_PROFILE` at it) and
+edit the WIT/field/state names to match your board.
+
 ---
 
 ## Error handling and resilience

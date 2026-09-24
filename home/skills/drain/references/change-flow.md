@@ -247,7 +247,7 @@ capability check live in the port, and a raw call ships an unsanitized title.
 
 High-risk landing actions (merging to main, permanent deletes, force-push) are
 gated behind explicit human approval via `permissions.ask` — see
-`docs/agent-conventions.md` § "Enforced approval for high-risk actions" for the
+`docs/security.md` § "Enforced approval for high-risk actions" for the
 gate list, escalation sequence, and the routine actions that stay autonomous.
 
 **The one sanctioned force-push is a track rebase.** A track's items build on

@@ -645,9 +645,10 @@ fi
 # A dispatch table naming an agent that does not exist routes work into a void:
 # the caller reports a dispatch, nothing runs, and the failure looks like a
 # silent no-op rather than a missing file. Every table that names agents is
-# checked — the orchestrator's classification table, the per-agent
-# specialization table in the shared consumption contract, and (since the drain
-# skill took over the loop) every skill's references/dispatch.md.
+# checked: every skill's references/dispatch.md classification table. (The
+# per-agent specialization table in the shared consumption contract
+# home/skills/drain/references/handoff.md is documentation, not a routing
+# source, so it is not read here.)
 #
 # Skill dispatch tables are discovered rather than listed: a skill that adds its
 # own routing table must be covered the day it lands, not the day someone
@@ -674,11 +675,6 @@ _extract_classification_table() {
              f && /^\|/ {print $3}
              f && !/^\|/ {exit}' "$1"
 }
-_extract_consumes_table() {
-  awk -F'|' '/^\| *Agent *\| *Consumes *\| *Produces *\|/ {f=1; next}
-             f && /^\|/ {print $2}
-             f && !/^\|/ {exit}' "$1"
-}
 
 # _record_dispatch <file> <raw-column-text>
 _record_dispatch() {
@@ -693,13 +689,6 @@ _record_dispatch() {
   printf '%s\n' "$names" >>"$dispatch_tmp"
 }
 
-if [ ! -f docs/agent-conventions.md ]; then
-  echo "FAIL: dispatch source docs/agent-conventions.md not found"
-  dispatch_drift=1
-fi
-[ -f docs/agent-conventions.md ] && _record_dispatch \
-  docs/agent-conventions.md \
-  "$(_extract_consumes_table docs/agent-conventions.md)"
 while IFS= read -r -d '' dispatch_md; do
   _record_dispatch "$dispatch_md" "$(_extract_classification_table "$dispatch_md")"
 done < <(find home/skills -name 'dispatch.md' -print0 2>/dev/null)
@@ -810,7 +799,7 @@ command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck not installed; h
 # that drops the bit) makes the secret-scan backstop inert with no error from
 # git at all. This is also, plainly: tracked tree code that runs automatically
 # on every commit git makes in this repo once install.sh has wired it up —
-# see docs/usage/integrity.md for that property stated for a reviewer, not
+# see docs/security.md § Config integrity for that property stated for a reviewer, not
 # just asserted here for CI.
 echo "== git pre-commit hook is executable =="
 # is_executable_file <path> — the SINGLE source of truth for the executable
@@ -1712,7 +1701,7 @@ while IFS= read -r -d '' f; do
     while IFS= read -r h; do echo "FAIL: $f:$h"; done <<<"$hits"
     leak=1
   fi
-done < <(find ./scripts ./home ./setup.sh ./shell-sync.sh -type f -name '*.sh' -print0)
+done < <(find ./scripts ./home -type f -name '*.sh' -print0)
 if [ "$leak_scanned" -lt 5 ]; then
   echo "FAIL: the board-access scan examined only $leak_scanned files — it is not looking where it should"
   fail=1

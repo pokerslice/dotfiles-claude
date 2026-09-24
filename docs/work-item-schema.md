@@ -2,7 +2,7 @@
 
 A documented, machine-parseable schema for the two distinct artifact families
 agents consume in this repo, governed by the Requirements-to-Release model
-dogfooded in `docs/agent-backlog.md`.
+dogfooded on this repo's own agent-ops backlog.
 
 The model separates **what** from **how**, because they have different
 lifecycles and governance:
@@ -182,8 +182,7 @@ leaving only the fields above. Gone from the RD include `Custom.ComponentIDs`,
 `Custom.LatestVersion`, `Custom.LastVerified`. After the trim: the **RD** keeps the 7 fields
 above; the **Requirement** keeps `targetComponentID` + `ValidFrom`; the **Component** keeps
 `targetComponentID` + `ComponentOwner` + `BusinessApplication` + `RepoUrl`; and **Epic /
-Feature / Story** carry **no** custom fields (System.* only). See
-`docs/azdo-optimization-plan.md`.
+Feature / Story** carry **no** custom fields (System.* only).
 
 ### How the RD is filled
 

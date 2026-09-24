@@ -68,7 +68,7 @@ _vbar_run() {
   # $(find). A crafted name like `x --count y.sh` must not smuggle a flag onto
   # bats/shellcheck argv.
   echo "### shellcheck ###"
-  shellcheck setup.sh shell-sync.sh scripts/git-hooks/pre-commit
+  shellcheck scripts/git-hooks/pre-commit
   find scripts home/hooks -name '*.sh' -exec shellcheck {} +
 
   echo "### validate-config.sh ###"

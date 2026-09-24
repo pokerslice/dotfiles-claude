@@ -116,6 +116,6 @@ migration state in its own docs, not here:
 ## Conventions
 
 This agent follows the shared consumption contract in
-[`docs/agent-conventions.md`](../../docs/agent-conventions.md) — worktree
+[`handoff.md`](../skills/drain/references/handoff.md) — worktree
 isolation, pre-PR self-verification, CHANGELOG-before-PR, a fully-green suite as
 the bar, and the `@verifies REQ-<id>` mapping in the completion report.
