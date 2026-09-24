@@ -125,4 +125,5 @@ section:Integration queue: nothing lands outside it|covered|tests/harness/integr
 # scripts/validate-config.sh's "Recursive negative controls" comment), and
 # the section fails the build if any arm stops firing for its stated reason.
 
-section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|the falsification meta-check's own recursive fixtures (orphan gate, self-header dodge, dead manifest entry, unbaselined allowlist, duplicate (id, anchor) pair) all fired for their stated reason
+section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|every recursive self-control fixture of the falsification meta-check (one per failure arm) fired for its stated reason
+section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|conditional-narrowing control — an unconditional in-file control echo is rejected (rc 3) while a conditional one and a live in-file anchor are accepted (rc 0)
