@@ -108,12 +108,43 @@ _refuse_if_query_unsupported() {
 # was used silently. _resolve_auth caches its result for the process, so the
 # NOTICE (if any) is emitted at most once regardless of how many items are
 # scanned.
+#
+# The stderr/stdout split needs a real temp file (there is no bash-3.2-safe
+# way to capture two separate streams from one command into two separate
+# variables without one), but this script is `set -euo pipefail` and runs
+# once PER SCANNED ITEM in a loop -- under the integration queue's
+# concurrent `bats --jobs` gate (many detect-candidates.sh processes,
+# thousands of mktemp/rm calls racing) an occasional `mktemp` call can fail
+# transiently (AB#542 review round 3: this shipped once and was ejected
+# twice). The ORIGINAL bug: `errfile="$(mktemp)"` with no fallback -- a
+# failing assignment with no `||` on it is exactly the "unguarded failing
+# command substitution aborts under set -e" hazard this file's OTHER curl
+# call sites already document and guard against (see http_get in
+# scripts/boards/azuredevops.sh). One transient mktemp failure on one
+# scanned item killed the WHOLE scan, including every item that was
+# correctly 404-skipping to a clean exit 0.
+#
+# Fixed the same way this codebase already fixes that class of bug: guard
+# the mktemp call with `||` so a transient failure cannot trip set -e, and
+# degrade to the pre-AB#542 behavior (2>/dev/null, blanket-suppressed --
+# already proven never to fail this way, since it opens no file) for JUST
+# that one call instead of aborting the script. mktemp failing is rare and
+# _resolve_auth's NOTICE is cached process-wide and so is normally already
+# delivered by an earlier, successful call in the same run -- losing it on
+# one degraded call is an acceptable trade against killing the scan.
 _get_item_quiet() {
-  local out rc=0 errfile
-  errfile="$(mktemp)"
-  out="$(get_item "$@" 2>"$errfile")" || rc=$?
-  grep -i 'NOTICE' "$errfile" >&2 || true
-  rm -f "$errfile"
+  local out rc=0 errfile=""
+  errfile="$(mktemp 2>/dev/null)" || errfile=""
+  if [ -n "$errfile" ]; then
+    out="$(get_item "$@" 2>"$errfile")" || rc=$?
+    grep -i 'NOTICE' "$errfile" >&2 || true
+    rm -f "$errfile"
+  else
+    # mktemp itself failed (transient, under heavy concurrent load) --
+    # degrade to blanket suppression for this one call rather than let a
+    # missing temp file kill the whole scan.
+    out="$(get_item "$@" 2>/dev/null)" || rc=$?
+  fi
   [ "$rc" -eq 0 ] || return "$rc"
   printf '%s' "$out"
 }

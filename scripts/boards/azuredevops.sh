@@ -245,7 +245,13 @@ http_get() {
     # all, and a bare pipe cannot stop the right-hand side from running.
     local pat_cfg
     if pat_cfg="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}")"; then
-      http_status="$(printf '%s' "$pat_cfg" | curl -s -w '%{http_code}' -o "$output_file" -K - "$url")" || curl_rc=$?
+      # A herestring (not a pipe) feeds curl's stdin: bash writes it
+      # in-process before curl even forks, so there is no separate writer
+      # PROCESS that can be killed by SIGPIPE if curl exits abruptly under
+      # load -- exactly the class of transient failure a live
+      # `printf | curl` pipe hit under the integration queue's concurrent
+      # `bats --jobs` gate (AB#542 review round 4).
+      http_status="$(curl -s -w '%{http_code}' -o "$output_file" -K - "$url" <<<"$pat_cfg")" || curl_rc=$?
     else
       curl_rc=1
     fi
@@ -283,12 +289,13 @@ http_patch() {
     # Rendered to a variable FIRST — see http_get above for why.
     local pat_cfg
     if pat_cfg="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}")"; then
-      http_status="$(printf '%s' "$pat_cfg" | curl -s -w '%{http_code}' -o "$response_file" \
+      # Herestring, not a pipe -- see http_get above for why.
+      http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
         -K - \
         -X PATCH \
         -H "Content-Type: application/json-patch+json" \
         -d "$data" \
-        "$url")" || curl_rc=$?
+        "$url" <<<"$pat_cfg")" || curl_rc=$?
     else
       curl_rc=1
     fi
@@ -331,12 +338,13 @@ http_post() {
     # Rendered to a variable FIRST — see http_get above for why.
     local pat_cfg
     if pat_cfg="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}")"; then
-      http_status="$(printf '%s' "$pat_cfg" | curl -s -w '%{http_code}' -o "$output_file" \
+      # Herestring, not a pipe -- see http_get above for why.
+      http_status="$(curl -s -w '%{http_code}' -o "$output_file" \
         -K - \
         -X POST \
         -H "Content-Type: $content_type" \
         -d "$data" \
-        "$url")" || curl_rc=$?
+        "$url" <<<"$pat_cfg")" || curl_rc=$?
     else
       curl_rc=1
     fi
@@ -463,7 +471,8 @@ record_verification() {
     local http_status child_curl_rc=0 child_pat_cfg
     if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
       if child_pat_cfg="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}")"; then
-        http_status="$(printf '%s' "$child_pat_cfg" | curl -s -w '%{http_code}' -o "$child_file" -K - "$child_url")" || child_curl_rc=$?
+        # Herestring, not a pipe -- see http_get above for why.
+        http_status="$(curl -s -w '%{http_code}' -o "$child_file" -K - "$child_url" <<<"$child_pat_cfg")" || child_curl_rc=$?
       else
         child_curl_rc=1
       fi
@@ -701,12 +710,13 @@ _adapter_create_item() {
     # Rendered to a variable FIRST — see http_get above for why.
     local pat_cfg
     if pat_cfg="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}")"; then
-      http_status="$(printf '%s' "$pat_cfg" | curl -s -w '%{http_code}' -o "$response_file" \
+      # Herestring, not a pipe -- see http_get above for why.
+      http_status="$(curl -s -w '%{http_code}' -o "$response_file" \
         -K - \
         -X POST \
         -H "Content-Type: application/json-patch+json" \
         -d "$patch_doc" \
-        "$create_url")" || curl_rc=$?
+        "$create_url" <<<"$pat_cfg")" || curl_rc=$?
     else
       curl_rc=1
     fi
@@ -1082,12 +1092,13 @@ _adapter_claim_item() {
     # Rendered to a variable FIRST — see http_get above for why.
     local pat_cfg
     if pat_cfg="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}")"; then
-      http_status="$(printf '%s' "$pat_cfg" | curl -s -w '%{http_code}' -o "$claim_response_file" \
+      # Herestring, not a pipe -- see http_get above for why.
+      http_status="$(curl -s -w '%{http_code}' -o "$claim_response_file" \
         -K - \
         -X PATCH \
         -H "Content-Type: application/json-patch+json" \
         -d "$claim_patch" \
-        "$update_url")" || claim_curl_rc=$?
+        "$update_url" <<<"$pat_cfg")" || claim_curl_rc=$?
     else
       claim_curl_rc=1
     fi
@@ -1304,7 +1315,8 @@ _adapter_delete_item() {
     # Rendered to a variable FIRST — see http_get above for why.
     local pat_cfg
     if pat_cfg="$(_azdo_pat_curl_config "${AZURE_DEVOPS_EXT_PAT}")"; then
-      http_status="$(printf '%s' "$pat_cfg" | curl -s -w '%{http_code}' -o "$response_file" -K - -X DELETE "$del_url")" || curl_rc=$?
+      # Herestring, not a pipe -- see http_get above for why.
+      http_status="$(curl -s -w '%{http_code}' -o "$response_file" -K - -X DELETE "$del_url" <<<"$pat_cfg")" || curl_rc=$?
     else
       curl_rc=1
     fi

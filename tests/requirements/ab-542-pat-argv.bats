@@ -213,6 +213,55 @@ SH
   rm -rf "$stubdir"
 }
 
+@test "AB542: no PAT curl call site pipes into curl any more (static check -- SIGPIPE-under-load hazard, review round 4)" {
+  # AB#542 review round 4: the review's own hypothesis (mktemp fragility in
+  # _get_item_quiet) turned out to be real but was NOT what tripped under
+  # `bats --jobs` reproduction here -- a LIVE `printf '%s' "$pat_cfg" | curl
+  # ...` pipe (introduced by the round-3 CR/LF fix) let curl exit abruptly
+  # under load before printf finished writing its one short line, killing
+  # printf with SIGPIPE (exit 141) and surfacing as a spurious "curl
+  # failed" on an otherwise-healthy request. A herestring feeds curl's
+  # stdin from a buffer bash itself writes before curl even forks -- no
+  # separate writer PROCESS exists to be SIGPIPEd.
+  cd "$REPO_ROOT" || exit 1
+  run grep -nE "printf '%s' \"\\\$(pat_cfg|child_pat_cfg)\" \\| curl" scripts/boards/azuredevops.sh
+  [ "$status" -ne 0 ] || { echo "a PAT call site still pipes into curl: $output"; return 1; }
+}
+
+@test "AB542: a curl that exits immediately without reading stdin is not misreported as a curl failure (SIGPIPE regression, round 4)" {
+  # Simulates the load condition that caused the round-4 flake: curl exits
+  # on its own terms, with its own exit code, BEFORE consuming the config
+  # from stdin at all. With the old `printf | curl` pipe this could kill
+  # printf with SIGPIPE and surface as curl exit 141 regardless of what
+  # curl itself actually reported; with the herestring fix curl's real
+  # exit code is always what is captured. Repeated to catch a residual
+  # race, not just the first iteration.
+  cd "$REPO_ROOT" || exit 1
+  setup_adapter_env
+  local stubdir; stubdir="$(mktemp -d)"
+  cat >"${stubdir}/curl" <<'SH'
+#!/bin/bash
+# Deliberately never touches stdin -- exits immediately with a distinctive
+# code, the way a curl killed/rejected by resource exhaustion might.
+exit 7
+SH
+  chmod +x "${stubdir}/curl"
+  write_az_fail_stub "$stubdir"
+
+  local i
+  for i in $(seq 1 25); do
+    PATH="$stubdir:$PATH" AZURE_DEVOPS_EXT_PAT="s3cret-token-sigpipe" \
+      run --separate-stderr bash -c 'source scripts/boards/azuredevops.sh; _adapter_get_item 1'
+    [ "$status" -eq 2 ]
+    # curl's OWN exit code (7), never 141 (SIGPIPE from a writer process
+    # that no longer exists).
+    grep -q 'curl exit 7' <<<"$stderr"
+    ! grep -q 'curl exit 141' <<<"$stderr"
+  done
+
+  rm -rf "$stubdir"
+}
+
 @test "AB542: DELETE authenticates the PAT via stdin, never argv" {
   cd "$REPO_ROOT" || exit 1
   setup_adapter_env
@@ -393,10 +442,19 @@ SH
   rm -rf "$stubdir"
 }
 
-@test "AB542: no get_item call site in detect-candidates.sh blanket-discards stderr any more (static check)" {
+@test "AB542: no get_item CALL SITE in detect-candidates.sh blanket-discards stderr any more (static check)" {
+  # _get_item_quiet's OWN internal fallback (when mktemp itself transiently
+  # fails under heavy concurrent load -- AB#542 review round 3) legitimately
+  # calls get_item "$@" 2>/dev/null as a degraded-mode path; that is a
+  # single, reviewed exception inside the wrapper itself, excluded here by
+  # its distinctive "$@" argument, and separately covered by the
+  # fail-closed-under-mktemp-failure test above. What must NEVER reappear
+  # is a CALL SITE (a scan function reaching for get_item directly, with a
+  # real item id, bypassing the wrapper) rediscarding stderr the old way.
   cd "$REPO_ROOT" || exit 1
-  run grep -nE 'get_item[^|]*2>/dev/null' scripts/detect-candidates.sh
-  [ "$status" -ne 0 ] || { echo "a get_item call site still discards stderr: $output"; return 1; }
+  local hits
+  hits="$(grep -nE 'get_item[^|]*2>/dev/null' scripts/detect-candidates.sh | grep -vF 'get_item "$@"' || true)"
+  [ -z "$hits" ] || { echo "a get_item call site still discards stderr: $hits"; return 1; }
 }
 
 @test "AB542: every get_item call site in detect-candidates.sh routes through _get_item_quiet" {
