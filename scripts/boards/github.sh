@@ -445,7 +445,40 @@ _adapter_claim_item() {
 # Exit: 0 (empty ok), 1 skip, 2 error.
 _adapter_query_stale_claims() {
   _gh_check_config || return 2
-  local minutes="${1:-60}"
+  # `${1-60}` (no colon): defaults ONLY when no argument was passed at all.
+  # An explicit empty string ("$1" set-but-empty) must fall through to the
+  # guard below and be REJECTED, not silently coerced to the default — the
+  # earlier `${1:-60}` form made the `''` arm of the guard dead code (an
+  # explicit "" always became 60 before the case statement ever saw it).
+  local minutes="${1-60}"
+
+  # Positive-integer guard (AB#531; mirrors mock.sh's validation, which this
+  # adapter lacked). An empty/non-numeric value used to reach `date`
+  # verbatim; a `0` (or `00`, `000`, ...) silently marks every
+  # storyInProgress item stale (cutoff == now), and on GNU `date` a NEGATIVE
+  # value runs `date -d "-N minutes ago"`, which resolves to a FUTURE
+  # cutoff, so the whole in-progress set reads as stale with no error at
+  # all. Reject both here, before either reaches `date` or the DRY-RUN
+  # short-circuit below (so a misconfigured threshold is caught even with no
+  # live credentials).
+  #
+  # The digit-only shape check catches empty/non-numeric/negative (a `-` is
+  # not a digit), but NOT `00`/`000`: those are all-digit strings that are
+  # not literally the string "0", so a naive `|0)` case arm lets them
+  # through. The numeric comparison below closes that: `10#` forces base-10
+  # interpretation so a leading-zero value like `08`/`09` is read as eight/
+  # nine, not rejected as an invalid octal digit.
+  case "$minutes" in
+    ''|*[!0-9]*)
+      echo "  ERROR: query_stale_claims takes a positive whole number of minutes, got '$minutes'" >&2
+      return 2
+      ;;
+  esac
+  if [ "$((10#$minutes))" -le 0 ]; then
+    echo "  ERROR: query_stale_claims takes a positive whole number of minutes, got '$minutes'" >&2
+    return 2
+  fi
+
   if [ "$_GH_MODE" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would query stale claims (State=$STATE_STORY_IN_PROGRESS, >${minutes}m)" >&2
     return 0
