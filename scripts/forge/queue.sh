@@ -347,8 +347,21 @@ _queue_init() {
     # half-written seed.
     _queue_seed | _queue_write_state "$f" || return 1
   fi
-  if ! jq empty "$f" >/dev/null 2>&1; then
-    echo "ERROR: integration queue state is not valid JSON: $f" >&2
+  # `jq empty` SUCCEEDS on a 0-byte or whitespace-only file — it yields zero JSON
+  # values and exits 0 — so an empty state file (one another process truncated, or
+  # an operator created with `touch`) passed validation and then every _queue_jq
+  # read returned nothing: the queue silently operated on absent state. Require the
+  # file to parse to a JSON OBJECT, the shape every read assumes (AB#623; same
+  # fail-closed lesson as the AB#551 empty gate-artifact fix). Two subtleties:
+  #   - Compare the type STRING, not `jq -e 'type=="object"'`: with no input value
+  #     `-e` still exits 0, so it would not reject an empty/whitespace file.
+  #   - Also test jq's EXIT status, not only its stdout: for an object followed by
+  #     trailing garbage ({}\nx) jq prints "object" and THEN errors, so discarding
+  #     the exit would accept it (weaker than the old `jq empty`). Requiring exit 0
+  #     rejects trailing garbage too.
+  local _q_state_type
+  if ! _q_state_type="$(jq -r 'type' "$f" 2>/dev/null)" || [ "$_q_state_type" != "object" ]; then
+    echo "ERROR: integration queue state is not a JSON object (empty or malformed): $f" >&2
     return 1
   fi
   return 0
