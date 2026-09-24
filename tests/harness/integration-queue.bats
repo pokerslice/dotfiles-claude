@@ -1165,8 +1165,19 @@ plant_creds() {
   grep -qx "abs=TOP-SECRET-CANARY" "$GATE_LOG"
 }
 
+# _sandbox_exec_usable — sandbox-exec can actually START a process here. Not merely
+# present: macOS cannot nest sandbox-exec, so when this whole suite runs inside a gate
+# already under sandbox-exec (the bar-as-gate scenario AB#624 fixes), a second
+# sandbox-exec cannot start. Tests that REQUIRE real sandbox-exec skip when it is
+# unusable rather than false-fail after the queue caps to throwaway-home.
+_sandbox_exec_usable() {
+  [ "$(uname -s)" = "Darwin" ] || return 1
+  command -v sandbox-exec >/dev/null 2>&1 || return 1
+  sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1
+}
+
 @test "AB#552: sandbox-exec also blocks the absolute path to real creds (macOS)" {
-  [ "$(uname -s)" = "Darwin" ] && command -v sandbox-exec >/dev/null 2>&1 || skip "no sandbox-exec"
+  _sandbox_exec_usable || skip "sandbox-exec cannot run here (nested inside a sandbox, or unavailable)"
   mock_seed
   fixture_native_batching
   ids="$(propose_changes 1)"
@@ -1527,6 +1538,39 @@ EOF
   echo "trailing-garbage: status=$status output=$output"
   [ "$status" -ne 0 ]
   grep -q "not a JSON object" <<<"$output"
+}
+
+@test "REQ-512: containment does not attempt to nest sandbox-exec — capped to throwaway-home (AB#624)" {
+  _sandbox_exec_usable || skip "sandbox-exec cannot run here; the nesting behaviour is not exercisable"
+  # Sourcing queue.sh is side-effect-free (CLI dispatch is guarded by BASH_SOURCE==$0),
+  # so the resolver can be exercised directly. Un-nested on macOS -> sandbox-exec.
+  run env -u FORGE_QUEUE_CONTAINMENT \
+    bash -c "source '$QUEUE' 2>/dev/null; _queue_containment_mechanism 2>/dev/null"
+  echo "un-nested: status=$status output=$output"
+  [ "$output" = "sandbox-exec" ]
+
+  # REAL nesting: run the resolver INSIDE the queue's OWN gate sandbox profile — the
+  # exact profile the bar runs under when it IS the gate. A nested sandbox-exec is
+  # denied there, so the resolver must resolve to throwaway-home, never sandbox-exec.
+  # NOTE: a nested sandbox_apply succeeds only when the new profile is byte-identical
+  # to the one already active; the probe's bare '(allow default)' differs from the
+  # deny-bearing gate profile, so it is denied here — which is exactly the production
+  # case. Wrapping in the real profile (not a bare one) is what makes this faithful.
+  local prof; prof="$(bash -c "source '$QUEUE' 2>/dev/null; _queue_sandbox_profile")"
+  run sandbox-exec -p "$prof" \
+    env -u FORGE_QUEUE_CONTAINMENT \
+    bash -c "source '$QUEUE' 2>/dev/null; _queue_containment_mechanism 2>/dev/null"
+  echo "nested auto: status=$status output=$output"
+  [ "$output" = "throwaway-home" ]
+
+  # An EXPLICIT sandbox-exec request is also capped when it cannot run, and the
+  # downgrade is ANNOUNCED (not silent) — keep stderr this time and assert both.
+  run sandbox-exec -p "$prof" \
+    env FORGE_QUEUE_CONTAINMENT=sandbox-exec \
+    bash -c "source '$QUEUE' 2>/dev/null; _queue_containment_mechanism"
+  echo "nested explicit: status=$status output=$output"
+  grep -q "throwaway-home" <<<"$output"
+  grep -q "capped at throwaway-home" <<<"$output"
 }
 
 @test "REQ-512: values read back out of the state file are re-validated before use" {
