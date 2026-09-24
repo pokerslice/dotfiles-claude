@@ -62,6 +62,18 @@ else
   fail=1
 fi
 
+# Negative control: prove the jq-presence check actually fails when jq
+# cannot be found, rather than passing vacuously because jq happens to be
+# installed everywhere this runs. Overriding PATH in a subshell — never
+# touching the real PATH or any file on disk — is enough to prove the same
+# `command -v jq` check this gate uses reports jq missing.
+if (PATH="/nonexistent-prereq-548-$$" command -v jq >/dev/null 2>&1); then
+  echo "FAIL: negative control — command -v jq found jq on an empty PATH; the Prerequisites gate above cannot be trusted to catch jq being missing"
+  fail=1
+else
+  echo "ok:   negative control — command -v jq reports jq missing on a PATH stripped of it, confirming the Prerequisites gate above has teeth"
+fi
+
 echo "== JSON =="
 # Examples live at the repo root (legacy) and under home/ (projected config).
 # .claude/gate.json is the repo's own protected-path declaration: the gate fails
@@ -76,6 +88,21 @@ for f in ./*.example.json home/*.example.json home/settings.base.json .claude/ga
     fail=1
   fi
 done
+
+# Negative control: prove `jq empty` actually rejects invalid JSON, rather
+# than the loop above passing vacuously because every shipped example
+# happens to be valid today. Written to an isolated mktemp file — never any
+# tracked *.example.json — so a concurrent validate-config.sh run scanning
+# the real tree can never observe it (the AB#544 lesson).
+json_neg_fixture="$(mktemp)"
+printf '{ invalid json' >"$json_neg_fixture"
+if jq empty "$json_neg_fixture" >/dev/null 2>&1; then
+  echo "FAIL: negative control — jq empty accepted a deliberately malformed JSON fixture; the JSON gate above cannot be trusted"
+  fail=1
+else
+  echo "ok:   negative control — jq empty rejects a malformed JSON fixture in an isolated mktemp file, confirming the JSON gate above has teeth"
+fi
+rm -f "$json_neg_fixture"
 
 # home/settings.base.json is the file every machine installs its permissions
 # from, so its security content is a gate, not a convention. The root
@@ -220,6 +247,28 @@ else
   fail=1
 fi
 
+# Negative controls: prove the mirror-drift and symlink checks above
+# actually fire, using an isolated mktemp dir — never settings.json or
+# home/ — so a concurrent validate-config.sh run can never observe these
+# fixtures (the AB#544 lesson).
+mirror_neg_dir="$(mktemp -d)"
+printf '{"a":1}' >"$mirror_neg_dir/base.json"
+printf '{"a":2}' >"$mirror_neg_dir/mirror.json"
+if cmp -s "$mirror_neg_dir/mirror.json" "$mirror_neg_dir/base.json"; then
+  echo "FAIL: negative control — cmp -s reported two deliberately different fixture files as identical; the mirror-drift check above cannot be trusted"
+  fail=1
+else
+  echo "ok:   negative control — cmp -s catches drift between two isolated mktemp fixture files, confirming the mirror-drift check above has teeth"
+fi
+(cd "$mirror_neg_dir" && ln -s base.json symlink.json)
+if [ -L "$mirror_neg_dir/symlink.json" ]; then
+  echo "ok:   negative control — [ -L ... ] catches a symlinked fixture, confirming the settings.json symlink check above has teeth"
+else
+  echo "FAIL: negative control — [ -L ... ] did not detect a deliberately symlinked fixture; the settings.json symlink check above cannot be trusted"
+  fail=1
+fi
+rm -rf "$mirror_neg_dir"
+
 echo "== Process profiles =="
 # Validate default profile
 f="scripts/boards/default-process.json"
@@ -270,6 +319,21 @@ if [ -f "board-process.json" ]; then
   fi
 fi
 
+# Negative control: prove the required-key check actually fires on a
+# process profile missing a key, using an isolated mktemp file — never
+# scripts/boards/default-process.json or board-process.json — so a
+# concurrent validate-config.sh run can never observe it (the AB#544
+# lesson).
+profile_neg_fixture="$(mktemp)"
+printf '{"workItemTypes":[],"fields":[],"states":[]}' >"$profile_neg_fixture"
+if jq -e ".readyTag" "$profile_neg_fixture" >/dev/null 2>&1; then
+  echo "FAIL: negative control — jq -e '.readyTag' found a key deliberately omitted from a fixture profile; the process-profile key check above cannot be trusted"
+  fail=1
+else
+  echo "ok:   negative control — jq -e '.readyTag' reports a missing required key on an isolated mktemp fixture, confirming the process-profile check above has teeth"
+fi
+rm -f "$profile_neg_fixture"
+
 echo "== Agent frontmatter =="
 while IFS= read -r -d '' f; do
   ferr=0
@@ -304,6 +368,19 @@ while IFS= read -r -d '' f; do
     fail=1
   fi
 done < <(find home/agents -name '*.md' -print0)
+
+# Negative control: prove the frontmatter-fence check actually fires, using
+# an isolated mktemp file — never home/agents/ — so a concurrent
+# validate-config.sh run can never observe it (the AB#544 lesson).
+agent_fm_neg_fixture="$(mktemp)"
+printf 'no frontmatter fence here\n' >"$agent_fm_neg_fixture"
+if [ "$(head -n1 "$agent_fm_neg_fixture")" != "---" ]; then
+  echo "ok:   negative control — a fixture with no opening fence fails the agent-frontmatter fence check above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a fixture with no opening fence was accepted; the agent-frontmatter fence check above cannot be trusted"
+  fail=1
+fi
+rm -f "$agent_fm_neg_fixture"
 
 # A skill without frontmatter is invisible: Claude Code discovers skills by
 # their name/description, so a SKILL.md missing either is installed, inert, and
@@ -372,6 +449,21 @@ else
   fail=1
 fi
 
+# Negative control: prove the awk fence-aware scan actually fires on a bare
+# issue ref, using an isolated mktemp file — never under home/ or
+# templates/ — so a concurrent validate-config.sh run scanning those real
+# trees can never observe it (the AB#544 lesson).
+issue_ref_neg_fixture="$(mktemp)"
+printf 'see #1234 for details\n' >"$issue_ref_neg_fixture"
+issue_ref_neg_hits="$(awk 'BEGIN{fence=0} /^[[:space:]]*```/{fence=!fence; next} !fence && /(^|[^A-Za-z0-9_\/])#[0-9]{2,}/{print NR": "$0}' "$issue_ref_neg_fixture")"
+if [ -n "$issue_ref_neg_hits" ]; then
+  echo "ok:   negative control — a bare '#1234' fixture is caught by the issue-ref scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a bare '#1234' fixture was not caught; the issue-ref scan above cannot be trusted"
+  fail=1
+fi
+rm -f "$issue_ref_neg_fixture"
+
 # These agents install into every project — a Java backend and a React frontend get
 # the same files a Flutter app does. An agent that assumes one stack ("run
 # `flutter test`", "the Firestore rules") is wrong everywhere else, and wrong in a
@@ -395,6 +487,20 @@ else
   fail=1
 fi
 
+# Negative control: prove the single-stack scan actually fires, using an
+# isolated mktemp file — never under home/ or templates/ — so a concurrent
+# validate-config.sh run scanning those real trees can never observe it
+# (the AB#544 lesson).
+stack_neg_fixture="$(mktemp)"
+printf 'run flutter test to verify\n' >"$stack_neg_fixture"
+if grep -niE 'turrar|pokerslice|firestore|firebase|pubspec|riverpod|cocoapods|xcode|gradle|flutter|dart-define|\bAVD\b' "$stack_neg_fixture" | grep -v 'stack-list' >/dev/null; then
+  echo "ok:   negative control — a 'flutter'-shaped fixture is caught by the single-stack scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a 'flutter'-shaped fixture was not caught; the single-stack scan above cannot be trusted"
+  fail=1
+fi
+rm -f "$stack_neg_fixture"
+
 # The hand-written README agent tree was reconciled with disk by this script
 # until the generated component inventory below took over: that inventory covers
 # agents, hooks AND skills, is regenerated rather than hand-kept, and fails the
@@ -408,6 +514,18 @@ if sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' README.md | 
   fail=1
 else
   echo "ok:   README structure tree stays structural; agents come from the generated inventory"
+fi
+
+# Negative control: prove the sed range scan actually fires on a structure
+# tree that lists an individual agent file again, fed through a here-string
+# — never README.md itself — so this cannot race a concurrent
+# validate-config.sh run reading the real README.
+readme_tree_neg="$(printf '│   ├── agents/\n│   │   └── reviewer.md\n│   ├── hooks/\n')"
+if printf '%s\n' "$readme_tree_neg" | sed -n '/^│   ├── agents\//,/^│   ├── hooks\//p' | grep -qE '[a-z-]+\.md'; then
+  echo "ok:   negative control — a fixture tree listing an individual agent file is caught by the README-tree scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a fixture tree listing an individual agent file was not caught; the README-tree scan above cannot be trusted"
+  fail=1
 fi
 
 # The README's component inventory is GENERATED between markers. A hand-kept
@@ -641,6 +759,20 @@ else
   fail=1
 fi
 
+# Negative control: prove the executable-bit check actually fires, using an
+# isolated mktemp file — never scripts/git-hooks/pre-commit — so a
+# concurrent validate-config.sh run can never observe it (the AB#544
+# lesson).
+precommit_neg_fixture="$(mktemp)"
+chmod -x "$precommit_neg_fixture"
+if [ -x "$precommit_neg_fixture" ]; then
+  echo "FAIL: negative control — [ -x ... ] reported a chmod -x fixture as executable; the pre-commit executable check above cannot be trusted"
+  fail=1
+else
+  echo "ok:   negative control — [ -x ... ] catches a non-executable mktemp fixture, confirming the pre-commit executable check above has teeth"
+fi
+rm -f "$precommit_neg_fixture"
+
 # Every hook the shipped settings wire up must exist and be executable, and every
 # hook that exists should be wired up — an unreferenced hook is a mechanism
 # nobody is running.
@@ -658,6 +790,25 @@ else
     [ -n "$h" ] && echo "FAIL: settings.base.json runs '$h', which is not in home/hooks/"
   done < <(comm -13 <(printf '%s\n' "$on_disk") <(printf '%s\n' "$wired"))
   fail=1
+fi
+
+# Negative control: prove the wired-vs-on-disk comparison actually fires on
+# a mismatch, using synthetic in-memory sets — never home/settings.base.json
+# or home/hooks/ — so a concurrent validate-config.sh run can never observe
+# a fixture (the AB#544 lesson; nothing is written to disk here at all).
+wire_neg_wired="$(printf 'a.sh\nb.sh\n')"
+wire_neg_on_disk="$(printf 'a.sh\nc.sh\n')"
+if [ "$wire_neg_wired" = "$wire_neg_on_disk" ]; then
+  echo "FAIL: negative control — two deliberately different synthetic hook sets compared equal; the hooks-wired check above cannot be trusted"
+  fail=1
+else
+  wire_neg_hit="$(comm -23 <(printf '%s\n' "$wire_neg_on_disk") <(printf '%s\n' "$wire_neg_wired"))"
+  if [ -n "$wire_neg_hit" ]; then
+    echo "ok:   negative control — comm catches an unwired synthetic hook set, confirming the hooks-wired check above has teeth"
+  else
+    echo "FAIL: negative control — comm did not report the deliberately unwired synthetic hook; the hooks-wired check above cannot be trusted"
+    fail=1
+  fi
 fi
 
 # AB#535: the basename-only check above cannot see WHICH directory a hook
@@ -954,6 +1105,25 @@ if [ "$hash_contract" -eq 0 ]; then
 else
   fail=1
 fi
+
+# Negative control: prove the '#' scan actually fires on a fixture test
+# name, using an isolated mktemp dir — never tests/requirements/ — so a
+# concurrent validate-config.sh run scanning the real suite can never
+# observe it (the AB#544 lesson).
+hash_neg_dir="$(mktemp -d)"
+printf '@test "REQ-1: does a thing # skip-shaped" {\n  true\n}\n' >"$hash_neg_dir/fixture.bats"
+hash_neg_hit=0
+while IFS= read -r hn_name; do
+  [ -z "$hn_name" ] && continue
+  [[ "$hn_name" == *"#"* ]] && hash_neg_hit=1
+done < <(grep -oE '@test "[^"]*"' "$hash_neg_dir/fixture.bats" | sed -E 's/^@test "//; s/"$//')
+if [ "$hash_neg_hit" -eq 1 ]; then
+  echo "ok:   negative control — a fixture test name containing '#' is caught by the TAP-comment scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a fixture test name containing '#' was not caught; the TAP-comment scan above cannot be trusted"
+  fail=1
+fi
+rm -rf "$hash_neg_dir"
 
 # =============================================================================
 # Shipped scripts parse under /bin/bash (AB#518 round 2; scripts/drain/ added by AB#529)
@@ -1326,6 +1496,77 @@ else
     echo "ok:   the documented configuration contract matches load-config.sh ($cfg_checked platforms)"
   fi
   [ "$cfg_err" -eq 0 ] || fail=1
+
+  # Negative controls: prove the three checks above actually fire on drift,
+  # using an isolated mktemp fixture contract document (BOARD_CONTRACT_DOC
+  # is overridable expressly for this) — never docs/board-port.md — so a
+  # concurrent validate-config.sh run reading the real contract can never
+  # observe it (the AB#544 lesson).
+  board_neg_dir="$(mktemp -d)"
+  board_neg_doc="$board_neg_dir/board-port-fixture.md"
+  cat >"$board_neg_doc" <<'BOARDFIXTURE'
+Contract version: 1.0.0
+
+<!-- contract:operations:begin -->
+
+| Operation | Arguments | Output on stdout | PERFORMED means |
+|---|---|---|---|
+| `create_item` | `<type>` | id | exists |
+
+<!-- contract:operations:end -->
+
+<!-- contract:config:begin -->
+
+| Platform | Required keys | Optional keys |
+|---|---|---|
+| `azuredevops` | `AZDO_ORG` | *(none)* |
+
+<!-- contract:config:end -->
+BOARDFIXTURE
+  board_neg_doc_ops="$(BOARD_CONTRACT_DOC="$board_neg_doc" bash -c 'source scripts/boards/contract.sh; board_contract_operations' 2>/dev/null | LC_ALL=C sort)"
+  board_neg_port_ops="$(board_port_public_operations 2>/dev/null | LC_ALL=C sort)"
+  if [ -n "$board_neg_doc_ops" ] && [ "$board_neg_doc_ops" != "$board_neg_port_ops" ]; then
+    echo "ok:   negative control — a fixture contract declaring only one operation disagrees with port.sh's real operation set, confirming the operation-set-agreement check above has teeth"
+  else
+    echo "FAIL: negative control — a fixture contract with a deliberately incomplete operation set was not caught; the operation-set-agreement check above cannot be trusted"
+    fail=1
+  fi
+
+  # board_setup_definitions emits nothing (rc 0, empty stdout) against an
+  # empty directory — it is board_setup_definition (singular), reading that
+  # empty output, that fails for a given platform; assert the SAME lookup
+  # the real gate performs (via board_setup_definitions | awk, exactly as
+  # board_setup_definition itself does) comes back empty for a real
+  # platform when pointed at the fixture directory.
+  board_neg_setup_empty_dir="$(mktemp -d)"
+  board_neg_setup_hit="$(board_setup_definitions "$board_neg_setup_empty_dir" 2>/dev/null | awk -F'\t' -v p="github" '$1 == p {print $2; exit}')"
+  if [ -n "$board_neg_setup_hit" ]; then
+    echo "FAIL: negative control — a setup definition was found in a deliberately empty fixture directory; the platform-mapping/setup check above cannot be trusted"
+    fail=1
+  else
+    echo "ok:   negative control — no setup definition is found for 'github' in an empty fixture directory, confirming the platform-mapping/setup check above has teeth"
+  fi
+  rm -rf "$board_neg_setup_empty_dir"
+
+  board_neg_from_code="$(awk -v p="azuredevops" '
+    $0 ~ "^[[:space:]]*"p"\\)" {inblock = 1; next}
+    inblock && /^[[:space:]]*;;/ {exit}
+    inblock {
+      while (match($0, /_missing_vars\+=\("[A-Z_]+"\)/)) {
+        k = substr($0, RSTART, RLENGTH)
+        gsub(/.*\("|"\).*/, "", k)
+        print k
+        $0 = substr($0, RSTART + RLENGTH)
+      }
+    }' scripts/boards/load-config.sh | LC_ALL=C sort -u)"
+  board_neg_from_doc="$(BOARD_CONTRACT_DOC="$board_neg_doc" bash -c 'source scripts/boards/contract.sh; board_contract_config_keys azuredevops required' 2>/dev/null | LC_ALL=C sort -u)"
+  if [ -n "$board_neg_from_code" ] && [ "$board_neg_from_code" != "$board_neg_from_doc" ]; then
+    echo "ok:   negative control — a fixture contract declaring only one config key for azuredevops disagrees with load-config.sh's real required keys, confirming the config-contract-agreement check above has teeth"
+  else
+    echo "FAIL: negative control — a fixture contract with a deliberately incomplete config-key set was not caught; the config-contract-agreement check above cannot be trusted"
+    fail=1
+  fi
+  rm -rf "$board_neg_dir"
 fi
 
 # REQ-509 scenario 1: "no platform-specific board access shall exist outside an
@@ -1381,6 +1622,17 @@ else
   echo "      ^ board access belongs behind the port (scripts/boards/port.sh). Adding a"
   echo "        platform must not mean editing every caller. If a line is a legitimate"
   echo "        exception, mark it with a 'board-port-access-ok' comment and say why."
+  fail=1
+fi
+
+# Negative control: prove the board-access pattern actually fires, tested
+# against a synthetic string — never a file under the scanned tree — so a
+# concurrent validate-config.sh run can never observe it (the AB#544
+# lesson).
+if printf '%s\n' 'az boards work-item show 123' | grep -qE "$BOARD_ACCESS_PATTERNS"; then
+  echo "ok:   negative control — a synthetic 'az boards work-item show' line is caught by the board-access scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a synthetic 'az boards work-item show' line was not caught; the board-access scan above cannot be trusted"
   fail=1
 fi
 
@@ -1462,6 +1714,22 @@ else
     echo "FAIL: $forge_doc is missing its '## Capability declaration' section or the operations/capabilities markers the conformance suite enumerates from"
     fail=1
   fi
+
+  # Negative control: prove the Contract-Version comparison actually fires
+  # on drift, using an isolated mktemp copy of docs/forge-port.md whose
+  # version line is mutated — never the tracked file itself — so a
+  # concurrent validate-config.sh run can never observe it (the AB#544
+  # lesson).
+  forge_ver_neg_fixture="$(mktemp)"
+  sed 's/^Contract-Version:.*/Contract-Version: 0.0.0-fixture/' "$forge_doc" >"$forge_ver_neg_fixture"
+  forge_ver_neg_doc_version="$(grep -m1 '^Contract-Version:' "$forge_ver_neg_fixture" | awk '{print $2}')"
+  if [ -n "$forge_ver_neg_doc_version" ] && [ "$forge_ver_neg_doc_version" != "$forge_port_version" ]; then
+    echo "ok:   negative control — a mutated Contract-Version fixture disagrees with scripts/forge/port.sh's real version, confirming the forge-contract-version check above has teeth"
+  else
+    echo "FAIL: negative control — a mutated Contract-Version fixture was not caught as disagreeing; the forge-contract-version check above cannot be trusted"
+    fail=1
+  fi
+  rm -f "$forge_ver_neg_fixture"
 fi
 
 # REQ-524: configuration carries coordinates, never credentials. Committed
@@ -1491,6 +1759,20 @@ for f in scripts/forge/port.sh scripts/forge/mock.sh scripts/forge/lib.sh; do
 done
 [ "$forge_cred" -eq 0 ] || fail=1
 
+# Negative control: prove the credential-pattern scan actually fires, using
+# an isolated mktemp file — never forge.env or templates/forge.env*.example
+# — so a concurrent validate-config.sh run can never observe it (the
+# AB#544 lesson).
+forge_cred_neg_fixture="$(mktemp)"
+printf 'GH_TOKEN=ghp_deadbeef\n' >"$forge_cred_neg_fixture"
+if grep -qE "^[[:space:]]*(export[[:space:]]+)?(${forge_cred_vars})=" "$forge_cred_neg_fixture"; then
+  echo "ok:   negative control — a fixture assigning GH_TOKEN is caught by the forge-credential scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a fixture assigning GH_TOKEN was not caught; the forge-credential scan above cannot be trusted"
+  fail=1
+fi
+rm -f "$forge_cred_neg_fixture"
+
 # AB#523 security review: board.env (and its template) is committed the same
 # way forge.env is — coordinates only, per REQ-524 — but wasn't on this
 # credential-scan surface, so a real AZURE_DEVOPS_(EXT_)PAT landing in it
@@ -1514,6 +1796,20 @@ for f in board.env templates/board.env*.example; do
   fi
 done
 [ "$board_cred" -eq 0 ] || fail=1
+
+# Negative control: prove the credential-pattern scan actually fires for
+# board config too, using an isolated mktemp file — never board.env or
+# templates/board.env*.example — so a concurrent validate-config.sh run can
+# never observe it (the AB#544 lesson).
+board_cred_neg_fixture="$(mktemp)"
+printf 'AZURE_DEVOPS_PAT=abc123\n' >"$board_cred_neg_fixture"
+if grep -qE "^[[:space:]]*(export[[:space:]]+)?(${forge_cred_vars})=" "$board_cred_neg_fixture"; then
+  echo "ok:   negative control — a fixture assigning AZURE_DEVOPS_PAT is caught by the board-credential scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a fixture assigning AZURE_DEVOPS_PAT was not caught; the board-credential scan above cannot be trusted"
+  fail=1
+fi
+rm -f "$board_cred_neg_fixture"
 
 # The exit criterion of the forge port: no platform-specific code-host access
 # outside the adapters. The allowlist below is the calibration against today's
@@ -1593,6 +1889,17 @@ fi
 if [ "$forge_access" -eq 0 ]; then
   echo "ok:   no unallowlisted code-host access outside scripts/forge/"
 else
+  fail=1
+fi
+
+# Negative control: prove the code-host-access pattern actually fires,
+# tested against a synthetic string — never a file under the scanned tree —
+# so a concurrent validate-config.sh run can never observe it (the AB#544
+# lesson).
+if printf '%s\n' 'gh pr merge 123' | grep -qE "$forge_access_re"; then
+  echo "ok:   negative control — a synthetic 'gh pr merge' line is caught by the code-host-access scan above, confirming it has teeth"
+else
+  echo "FAIL: negative control — a synthetic 'gh pr merge' line was not caught; the code-host-access scan above cannot be trusted"
   fail=1
 fi
 

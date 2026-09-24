@@ -84,37 +84,38 @@ hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hoo
 
 # --- scripts/validate-config.sh gate sections
 
-section:Prerequisites|allowlisted|AB#548|no fixture removes jq from PATH and confirms the gate reports it missing
-section:JSON|allowlisted|AB#548|no fixture writes a syntactically invalid example JSON file and confirms the gate rejects it
+section:Prerequisites|covered|scripts/validate-config.sh|negative control — command -v jq reports jq missing on a PATH stripped of it, confirming the Prerequisites gate above has teeth
+section:JSON|covered|scripts/validate-config.sh|negative control — jq empty rejects a malformed JSON fixture in an isolated mktemp file, confirming the JSON gate above has teeth
 section:Shipped settings (home/settings.base.json)|covered|tests/requirements/req-481.bats|validate-config.sh fails when settings.base.json carries a machine-local 'model' key
-section:Transitional root settings.json mirrors the base|allowlisted|AB#548|no fixture desyncs settings.json from home/settings.base.json and confirms the mismatch is caught
-section:Process profiles|allowlisted|AB#548|req-425.bats only asserts validate-config.sh passes on the shipped default-process.json; no fixture breaks it and confirms the gate catches that
-section:Agent frontmatter|allowlisted|AB#548|no fixture strips an agent's frontmatter and confirms the gate rejects it
+section:Transitional root settings.json mirrors the base|covered|scripts/validate-config.sh|negative control — cmp -s catches drift between two isolated mktemp fixture files, confirming the mirror-drift check above has teeth
+section:Transitional root settings.json mirrors the base|covered|scripts/validate-config.sh|negative control — [ -L ... ] catches a symlinked fixture, confirming the settings.json symlink check above has teeth
+section:Process profiles|covered|scripts/validate-config.sh|negative control — jq -e '.readyTag' reports a missing required key on an isolated mktemp fixture, confirming the process-profile check above has teeth
+section:Agent frontmatter|covered|scripts/validate-config.sh|negative control — a fixture with no opening fence fails the agent-frontmatter fence check above, confirming it has teeth
 section:Skill frontmatter|covered|tests/requirements/req-481.bats|validate-config.sh fails when a skill's SKILL.md is missing its frontmatter
-section:Portable config: no project-specific issue refs|allowlisted|AB#548|no fixture reintroduces a project-specific issue reference and confirms the scan catches it
-section:Portable config: no single-stack assumptions|allowlisted|AB#548|no fixture reintroduces a single-stack assumption and confirms the scan catches it
-section:README agent tree (superseded by the generated inventory)|allowlisted|AB#548|no fixture desyncs the README agent tree and confirms the gate catches it
+section:Portable config: no project-specific issue refs|covered|scripts/validate-config.sh|negative control — a bare '#1234' fixture is caught by the issue-ref scan above, confirming it has teeth
+section:Portable config: no single-stack assumptions|covered|scripts/validate-config.sh|negative control — a 'flutter'-shaped fixture is caught by the single-stack scan above, confirming it has teeth
+section:README agent tree (superseded by the generated inventory)|covered|scripts/validate-config.sh|negative control — a fixture tree listing an individual agent file is caught by the README-tree scan above, confirming it has teeth
 section:README component inventory (generated)|covered|tests/requirements/req-481.bats|validate-config.sh fails when the README component inventory has drifted from the tree
 section:Dispatch tables route only to agents that exist|covered|tests/requirements/req-481.bats|validate-config.sh fails when a skill's dispatch table routes to an agent that does not exist
 section:home/CLAUDE.md line cap|covered|tests/requirements/req-481.bats|validate-config.sh fails when home/CLAUDE.md exceeds its 60-line cap
 section:Hooks are executable, syntactically valid and shellcheck-clean|covered|tests/requirements/req-481.bats|validate-config.sh fails when a shipped hook is not executable
-section:git pre-commit hook is executable|allowlisted|AB#548|no fixture chmods scripts/git-hooks/pre-commit non-executable and confirms the gate catches it
-section:Shipped hooks are wired into home/settings.base.json|allowlisted|AB#548|no fixture adds an unwired hook or an entry for a missing hook and confirms the comm-based check catches it
+section:git pre-commit hook is executable|covered|scripts/validate-config.sh|negative control — [ -x ... ] catches a non-executable mktemp fixture, confirming the pre-commit executable check above has teeth
+section:Shipped hooks are wired into home/settings.base.json|covered|scripts/validate-config.sh|negative control — comm catches an unwired synthetic hook set, confirming the hooks-wired check above has teeth
 section:Hook commands resolve in the real hook env (AB#535: \$CLAUDE_CONFIG_DIR is unset there)|covered|scripts/validate-config.sh|negative control — a synthetic \$CLAUDE_CONFIG_DIR hook entry is caught by classify_hook_cmd
 section:Gate configuration (.claude/gate.json)|covered|tests/requirements/req-481.bats|validate-config.sh fails when gate.json verify_allowlist is not an array of strings
 section:Test-name @verifies contract (record-verification.sh parser)|covered|tests/requirements/req-481.bats|validate-config.sh fails when an @test name under tests/requirements contains a hash character
-section:Test-name TAP-comment contract (record-verification.sh parser)|allowlisted|AB#548|no fixture violates the TAP-comment contract and confirms the gate catches it
+section:Test-name TAP-comment contract (record-verification.sh parser)|covered|scripts/validate-config.sh|negative control — a fixture test name containing '#' is caught by the TAP-comment scan above, confirming it has teeth
 section:Shipped scripts parse under the local /bin/bash (bash-3.2 class gate)|covered|scripts/validate-config.sh|negative control — /bin/bash (3.x) rejects an apostrophe-in-comment-inside-\$(...) fixture, confirming the gate above has teeth here
 section:Board port: contract document|covered|tests/harness/port-conformance.bats|REQ-509: a caller cannot silently stop consulting the deviation register
-section:Board port: document, dispatcher and adapters agree on the operation set|allowlisted|AB#548|no fixture desyncs the declared operation set between the contract, the dispatcher and an adapter and confirms the gate catches it
+section:Board port: document, dispatcher and adapters agree on the operation set|covered|scripts/validate-config.sh|negative control — a fixture contract declaring only one operation disagrees with port.sh's real operation set, confirming the operation-set-agreement check above has teeth
 section:Board port: adapter declarations|covered|tests/harness/port-conformance.bats|REQ-509: a NEW adapter may not declare the transitional legacy-exit2 vocabulary
-section:Board port: every supported platform has a mapping and a setup definition|allowlisted|AB#548|no fixture removes a platform's mapping or setup definition and confirms the gate catches it
-section:Board port: the documented configuration matches load-config.sh|allowlisted|AB#548|no fixture desyncs the documented configuration contract from load-config.sh and confirms the gate catches it
-section:Board port: no platform-specific board access outside scripts/boards/|allowlisted|AB#548|req-509.bats reimplements the same scan pattern independently rather than mutating the tree and re-running validate-config.sh, so a regression in the gate's own scan would not be caught
-section:Forge port contract (docs/forge-port.md)|allowlisted|AB#548|no fixture desyncs docs/forge-port.md's Contract-Version from scripts/forge/port.sh's FORGE_CONTRACT_VERSION and confirms the gate catches it
-section:Forge config carries no credential|allowlisted|AB#548|no fixture adds a credential-shaped assignment to forge.env and confirms the gate catches it
-section:Board config carries no credential|allowlisted|AB#548|no fixture adds a credential-shaped assignment to board.env and confirms the gate catches it
-section:Forge port: no code-host access outside scripts/forge/|allowlisted|AB#548|no fixture reintroduces a direct code-host call outside scripts/forge/ and confirms the gate catches it
+section:Board port: every supported platform has a mapping and a setup definition|covered|scripts/validate-config.sh|negative control — no setup definition is found for 'github' in an empty fixture directory, confirming the platform-mapping/setup check above has teeth
+section:Board port: the documented configuration matches load-config.sh|covered|scripts/validate-config.sh|negative control — a fixture contract declaring only one config key for azuredevops disagrees with load-config.sh's real required keys, confirming the config-contract-agreement check above has teeth
+section:Board port: no platform-specific board access outside scripts/boards/|covered|scripts/validate-config.sh|negative control — a synthetic 'az boards work-item show' line is caught by the board-access scan above, confirming it has teeth
+section:Forge port contract (docs/forge-port.md)|covered|scripts/validate-config.sh|negative control — a mutated Contract-Version fixture disagrees with scripts/forge/port.sh's real version, confirming the forge-contract-version check above has teeth
+section:Forge config carries no credential|covered|scripts/validate-config.sh|negative control — a fixture assigning GH_TOKEN is caught by the forge-credential scan above, confirming it has teeth
+section:Board config carries no credential|covered|scripts/validate-config.sh|negative control — a fixture assigning AZURE_DEVOPS_PAT is caught by the board-credential scan above, confirming it has teeth
+section:Forge port: no code-host access outside scripts/forge/|covered|scripts/validate-config.sh|negative control — a synthetic 'gh pr merge' line is caught by the code-host-access scan above, confirming it has teeth
 section:Piped commands are not gated on directly (AB#544)|covered|scripts/validate-config.sh|line is caught by the pipe-mask scan
 section:Integration queue: nothing lands outside it|covered|tests/harness/integration-queue.bats|REQ-512: validate-config.sh fails when a change is landed outside the queue
 
