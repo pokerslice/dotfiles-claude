@@ -175,6 +175,15 @@ nothing. Evidence returns in a ```completion-report``` block.
    path** — trigger and base-vs-branch rule: `change-flow.md` §
    Protected-path trigger. Never by eye.
 
+Dispatch both review agents with **`isolation: worktree`** — a reviewer that
+checks a base-vs-branch claim by reverting a file or running `falsify.sh` writes
+to whatever tree it is in, and the one-writer rule (`parallel.md`) means that tree
+must **never** be the writer's. Its own worktree copy at the same commit is what a
+reviewer reads; a base comparison it wants runs there or in a throwaway clone,
+never in the writer's workspace. (AB#621–624 drain: reviewers dispatched into the
+shared worktree ran in-place reverts to verify falsification and left the writer's
+tree mutated mid-review — an independent read must not be able to do that.)
+
 Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
 
 **AB#540 fix-round tier:** re-verify only the file(s) verifying the linked
@@ -210,7 +219,13 @@ published. Push first, propose second; `propose_change` cannot see commits that
 exist only in the worktree. Then **enqueue** the proposal and run `bash
 scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's
 declared capabilities and gates the **prospective merged result**, not the
-proposal head. The mandatory gate now comes from a **tracked artifact**
+proposal head. Run integrate **detached — never under a bounded foreground
+timeout**: the gate is a multi-minute full-bar run, and a timeout (or any signal)
+that kills the process can land the merge on the forge yet exit non-zero, so the
+queue records a **false rejection** while the PR is actually MERGED. Observed
+AB#622: a 10-minute foreground timeout fired after the port's merge had completed —
+ledger said `rejected (exit 143)`, `origin/main` had the commit. Let it run to
+completion (background it), then read `queue.sh outcomes` for the real result. The mandatory gate now comes from a **tracked artifact**
 (`scripts/queue-gate.json`, protected in `.claude/gate.json`), so you **do not
 export `FORGE_QUEUE_GATE`** — an unset gate resolves the governed default, the
 drain's **host-valid** bar (it selects `bats --jobs` vs serial by detecting
