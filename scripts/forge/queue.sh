@@ -1383,7 +1383,7 @@ _queue_record_gate() {
   case "${_QUEUE_GATE_SOURCE:-}" in override:*) overridden=true ;; esac
   _queue_update '.gate_runs += [
       {purpose:$p, unit:$u, base:$b, base_tip:$t, verdict:$v, gate:$g,
-       gate_source:$gsrc, gate_overridden:$ov,
+       gate_source:$gsrc, gate_overridden:$ov, containment:$c,
        base_tip_stale:$stale, at:$at}
       + (if $builder == "" then {} else {builder:$builder} end)
       + (if $tipsrc  == "" then {} else {tip_source:$tipsrc} end)
@@ -1393,6 +1393,7 @@ _queue_record_gate() {
     --arg g "${_QUEUE_GATE_EFFECTIVE:-}" \
     --arg gsrc "${_QUEUE_GATE_SOURCE:-}" \
     --argjson ov "$overridden" \
+    --arg c "${_QUEUE_CONTAINMENT:-}" \
     --argjson stale "$stale" \
     --arg builder "${FORGE_QUEUE_MERGE_BUILDER:-}" \
     --arg tipsrc "${FORGE_QUEUE_BASE_TIP:-}"
@@ -1860,14 +1861,35 @@ integrate() {
       rc=0
       out="$(_queue_land_entry "$id" "$mode" "$base")" || rc=$?
       if [ "$rc" -ne 0 ]; then
-        # A refusal the QUEUE made (the proposal changed under it) carries its
-        # own reason; anything else is the port declining, and says so.
-        local land_reason
+        # A refusal the QUEUE made (the proposal changed under it) carries its own
+        # reason and is authoritative — eject it.
         case "$out" in
-          refused:*) land_reason="${out#refused:}" ;;
-          *) land_reason="the forge port refused to land it (exit ${rc}) after it passed the mandatory gates" ;;
+          refused:*)
+            _queue_eject "$id" "${out#refused:}" >/dev/null
+            ejected=$((ejected + 1)); failed=1; break ;;
         esac
-        _queue_eject "$id" "$land_reason" >/dev/null
+        # Otherwise the port declined OR the land was INTERRUPTED after the platform
+        # already merged: a killed integrate (signal/timeout) can complete the merge
+        # on the forge yet exit non-zero, and recording that as "rejected"
+        # contradicts the platform — which is the truth (docs/forge-port.md § the
+        # landing gate). RECONCILE before ejecting: re-read the proposal; if it is
+        # actually merged, record merged, not rejected (AB#625). get_proposal
+        # failing leaves the state empty, which falls through to the honest eject.
+        # Only the contract's terminal success state is reconciled: get_proposal's
+        # vocabulary is draft|open|merged|closed (docs/forge-port.md § get_proposal),
+        # so `merged` is the sole platform truth that proves the land completed. The
+        # native-queue "interrupted after enqueue" case cannot be reconciled through
+        # this signal — a PR handed to a native merge queue still reads `open`, not a
+        # distinct state — and is filed as its own follow-up (needs a real in-queue
+        # read + a contract change), not faked here against a mock-only value (AB#625).
+        local _recon_state=""
+        _recon_state="$(get_proposal "$id" 2>/dev/null | jq -r '.state // ""' 2>/dev/null)" || _recon_state=""
+        if [ "$_recon_state" = "merged" ]; then
+          _queue_announce "land of ${id} exited ${rc}, but the platform shows it MERGED — recording merged, not rejected (an interrupted land after the merge completed; AB#625)"
+          _queue_finish "$id" "merged" "landed on '${base}' — reconciled: the land exited ${rc} but the platform shows the proposal merged"
+          landed=$((landed + 1)); continue
+        fi
+        _queue_eject "$id" "the forge port refused to land it (exit ${rc}) after it passed the mandatory gates" >/dev/null
         ejected=$((ejected + 1))
         failed=1
         break

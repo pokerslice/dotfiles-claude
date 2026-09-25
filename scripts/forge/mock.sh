@@ -514,6 +514,14 @@ _mockapi_land_locked() {
   if [ "$enqueue" != "1" ] && [ -n "$landing_target" ]; then
     _mockapi_advance_branch "$landing_target"
   fi
+  # Test knob (AB#625): simulate a land INTERRUPTED after the platform completed the
+  # merge — a killed/timed-out integrate (AB#622). The merge above is real; return
+  # non-zero so the queue observes a FAILED land while the proposal is already
+  # merged, the exact race the queue's land-reconcile must resolve to "merged".
+  if [ "${FORGE_MOCK_LAND_FAIL_AFTER_MERGE:-}" = "1" ]; then
+    echo "  mock-platform: (test) simulating a land interrupted AFTER the merge completed" >&2
+    return 137
+  fi
   return 0
 }
 
