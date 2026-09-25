@@ -301,6 +301,32 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
   [ "$(cut -d'|' -f1 "$GATE_LOG" | grep -c ' ')" -eq 0 ]
 }
 
+@test "REQ-512: a land interrupted after the merge completed is reconciled to merged, not rejected (AB#625)" {
+  mock_seed
+  fixture_no_native_queue          # harness-batched: land MERGES directly -> state=merged
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # The platform completes the merge, then the land returns non-zero (a killed/
+  # timed-out integrate). The queue must re-read the proposal and record MERGED,
+  # not eject it as rejected — the platform is the truth.
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]                              # NOT exit 4 (ejected)
+  [ "$(outcome_for "$ids")" = "merged" ]
+  grep -q "reconciled" <<<"$output"
+}
+
+@test "REQ-512: the gate ledger records the resolved containment mechanism (AB#625)" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  FORGE_QUEUE_CONTAINMENT=none run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+  # The mechanism actually used is persisted in the ledger, not only announced.
+  [ "$(jq -r '.gate_runs[-1].containment' "$FORGE_QUEUE_STATE")" = "none" ]
+}
+
 # ---------------------------------------------------------------------------
 # Gates run against what will actually merge
 # ---------------------------------------------------------------------------
