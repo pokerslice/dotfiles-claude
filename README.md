@@ -85,6 +85,44 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 - `retro`
 <!-- components:end -->
 
+## Getting started — pick your scenario
+
+Machine setup and project setup are **independent axes**. A machine is set up once
+(the `~/.claude` runtime tree, projected by `install.sh`); a repository is onboarded
+once (its `.claude/` files, which are tracked and travel with the repo). Every
+combination reduces to one row from each table.
+
+**Machine scenarios** — state of `~/.claude` on this machine:
+
+| # | You have | Do |
+|---|---|---|
+| M1 | No `~/.claude` at all | Clone + `bash scripts/install.sh` — see [Setup (new machine)](#setup-new-machine) |
+| M2 | A plain `~/.claude` from a vanilla Claude Code install | Run `install.sh`. It **never overwrites**: a real file/dir where a projection link belongs (own `CLAUDE.md`, `agents/`, `skills/`, …) stops the run with "exists and is not a symlink — move it aside and re-run". Move those aside (fold anything you want to keep into this repo's `home/`), re-run. Runtime state (sessions, history, caches) is untouched; a hand-made `~/.claude/settings.json` is backed up to `settings.json.pre-install.<timestamp>`, machine-local preferences move to `~/.claude/settings.machine.json` |
+| M3 | The legacy whole-repo symlink (`~/.claude` → this repo) | Run `install.sh` — the de-symlink migration is automatic and moves runtime state into a real `~/.claude` first |
+| M4 | An installed machine, repo has new commits | `git pull`, re-run `install.sh` — see [Sync across machines](#sync-across-machines) |
+
+Machine prerequisites, in order of how loudly things break without them: **`jq`**
+(hard requirement — without it every governance hook is inert and `install.sh`
+fails), **git**, the **Claude Code CLI** (needed for MCP registration; `install.sh`
+skips that step with a warning otherwise), **`gh`** authenticated for GitHub-hosted
+work, and **`az` + `az login`** for anything Azure DevOps (board port, MCP — see
+[MCP credentials](#mcp-credentials)). `bats`/`shellcheck` are only needed to develop
+this repo itself. After a first install, restart Claude Code so it picks up the
+projected settings and hooks.
+
+**Project scenarios** — state of `.claude/` in the repo you want to work on:
+
+| # | You have | Do |
+|---|---|---|
+| P1 | A raw repo, no `.claude/` | Run `/onboard-project` from a Claude session in that repo — see [Onboarding a project](#onboarding-a-project-onboard-project) |
+| P2 | A repo with an existing `.claude/CLAUDE.md` (from `/init`, or hand-written) | Still `/onboard-project`: the existing file stays (fold the template's sections into it rather than replacing it); what's missing is the governance half — `.claude/gate.json` and an explicit work-tracking mode. The gate is OFF until `gate.json` exists, however complete the `CLAUDE.md` looks |
+| P3 | A repo already onboarded (has `.claude/CLAUDE.md` + `gate.json` + a tracking mode) | Nothing project-side — those files are tracked and arrived with the clone. Do the machine row, plus auth for that project's board/forge (`gh auth login` / `az login`) |
+
+Two facts that make the split work: the project `.claude/CLAUDE.md` **overrides**
+the global one, and `.claude/wi-context.json` (the work-item marker) is per-worktree
+and deliberately untracked — it never travels, so a fresh clone is a fresh
+checkpoint, not an inherited permission.
+
 ## Setup (new machine)
 
 ```bash
@@ -173,16 +211,63 @@ cd ~/git/dotfiles-claude && git pull
 bash scripts/install.sh      # only needed when the projection map changed
 ```
 
-## New project setup
+## Onboarding a project (`/onboard-project`)
+
+The supported path is the **`/onboard-project` skill**, run from a Claude session
+inside the target repo. It is interactive on purpose — the three decisions below
+are the operator's, and the skill states the consequence of each before writing
+anything. What it produces:
+
+1. **`.claude/CLAUDE.md`** from `templates/project-claude.md` — stack, test
+   command, work-item source, project gotchas. Overrides the global file.
+2. **`.claude/gate.json`** — the `protected` globs that turn the tracked-work edit
+   gate ON for this repo (see [Declaring protected paths](#declaring-protected-paths)).
+   It must protect itself (`.claude/gate.json` in its own list), and a repo with no
+   `gate.json` is **ungated by design** — a legitimate choice for a scratch repo,
+   but always an explicit one. Optionally seed `verify_allowlist` with the
+   project's real test/lint commands so a headless drain can verify.
+3. **A work-tracking mode**, chosen explicitly:
+
+   | Mode | Writes | Consequence |
+   |---|---|---|
+   | board | `board.env` (from `templates/board.env.<platform>.example` — `azuredevops`, `github`, or `mock`) | claims, write-back and audit on the governed board |
+   | file | `docs/exec-plan.md` (from `templates/exec-plan.md`) | repo-local backlog, same fields, no external board |
+   | ephemeral | nothing | session-only, no durable record — **forbidden for a gated repo** (a protected-path edit needs a durable work-item id to point at) |
+
+   The **mock adapter is a real choice**, not just test scaffolding: for a
+   single-user or offline project it gives the full governed loop — claims,
+   write-back, `/audit-board` — with zero provisioning and no credentials, and
+   it self-provisions from the process profile on first use. Its trade-off:
+   the whole board is one git-ignored JSON (`.claude/mock-board.json` at the
+   repo toplevel), durable across sessions but **machine-local** — it does not
+   travel with a clone. Don't track the file to work around that (`/drain`
+   mutates it mid-run and requires a clean tree); when a project outgrows one
+   machine, swap `board.env` for the `github` or `azuredevops` variant instead.
+
+4. **`forge.env`** (from `templates/forge.env.example`) if `/drain` will publish
+   PRs from this repo — the [forge port](#platform-ports) reads it for the code
+   host (`FORGE_PLATFORM=github` + owner/repo, or the `azuredevops` block). Like
+   `board.env` it holds coordinates only; authority is the ambient `gh`/`az`
+   session.
+
+After onboarding, `/refine`, `/drain` and `/audit-board` operate on the repo
+exactly as they do on this one. Commit the `.claude/` files, `forge.env` and
+`board.env` / `docs/exec-plan.md` — they are the project's config and carry **no secrets**
+(`board.env` holds only org/project/component coordinates; auth is `az login` /
+`gh auth login`, and any stored credential lives in the untracked
+`~/.claude/secrets.env`).
+
+The manual equivalent, if you can't run the skill:
 
 ```bash
 mkdir -p your-repo/.claude
 cp ~/.claude/templates/project-claude.md your-repo/.claude/CLAUDE.md
-# Edit the file — fill in stack, work item source, test command
+cp ~/.claude/templates/gate.json.example your-repo/.claude/gate.json
+# Edit both — fill in stack/test command; pick the protected globs deliberately.
 
-# If this project uses the board integration (write-back to Azure DevOps):
-cp ~/.claude/templates/board.env.example your-repo/board.env
-# Edit board.env — fill in your org, project, component, and component ID
+# Then ONE tracking mode:
+cp ~/.claude/templates/board.env.example your-repo/board.env   # board mode (AzDO; .github/.mock variants exist)
+cp ~/.claude/templates/exec-plan.md your-repo/docs/exec-plan.md  # file mode
 ```
 
 ### Declaring protected paths
