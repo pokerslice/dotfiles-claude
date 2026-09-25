@@ -43,8 +43,9 @@
 #   64  usage error
 #   65  cannot run (fail closed): not a worktree, base does not resolve, an
 #       --impl path is absent on the branch, the snapshot/restore failed, or the
-#       test command itself could not execute (exit 126/127 — its runner is not
-#       on PATH), which is a missing tool, not evidence the test failed (AB#621)
+#       test command could not execute cleanly (exit >= 126 — 126/127 runner not on
+#       PATH, or 128+N killed by a signal), which is a missing tool or a crash, not
+#       evidence the test failed (AB#621, AB#627); or an --impl is falsify.sh itself
 
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "falsify.sh requires bash (run with bash or from a bash shell)" >&2
@@ -114,6 +115,23 @@ git -C "$_fal_ws" rev-parse --verify --quiet "${_fal_base}^{commit}" >/dev/null 
 # untrusted, so resolve the physical path and require containment, and refuse a
 # symlinked final component outright.
 _fal_ws_real="$(cd "$_fal_ws" && pwd -P)" || _fal_stop "cannot resolve the worktree root"
+
+# falsify.sh must never revert its OWN running file: bash reads this script from disk
+# as it executes, so overwriting it mid-run corrupts the interpreter (a stray
+# "command not found" from a half-read line), proving nothing about the test. Resolve
+# our own physical path once so the loop can refuse an --impl that points back at it
+# (AB#627). To falsify falsify.sh itself, run against a copy.
+_fal_self_real=""
+# Unlike the fail-closed guards above, this one degrades OPEN when BASH_SOURCE[0]
+# cannot be resolved (an unusual invocation, e.g. process substitution): the
+# self-check simply skips. That is acceptable because the containment guard above
+# still bounds any revert strictly inside the worktree and the EXIT trap restores
+# it — the worst case is a contained, self-inflicted, restored revert (AB#627 review).
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  _fal_self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)" || _fal_self_dir=""
+  [ -n "$_fal_self_dir" ] && _fal_self_real="$_fal_self_dir/$(basename "${BASH_SOURCE[0]}")"
+fi
+
 for _rel in "${_fal_impls[@]}"; do
   case "$_rel" in
     /*) _fal_stop "--impl '$_rel' is absolute; give a path relative to the worktree root" ;;
@@ -127,6 +145,9 @@ for _rel in "${_fal_impls[@]}"; do
     "$_fal_ws_real"/*|"$_fal_ws_real"/) ;;
     *) _fal_stop "--impl '$_rel' resolves outside the worktree (symlinked directory?)" ;;
   esac
+  if [ -n "$_fal_self_real" ] && [ "$_fal_pdir/$(basename "$_rel")" = "$_fal_self_real" ]; then
+    _fal_stop "--impl '$_rel' is falsify.sh's own running file — reverting it mid-run corrupts this script; falsify falsify.sh against a copy instead"
+  fi
 done
 
 _fal_snap="$(mktemp -d)" || _fal_stop "could not create a snapshot directory"
@@ -181,19 +202,23 @@ set -e
 
 _fal_out_tail="$(tail -n 20 "$_fal_snap/test.out" 2>/dev/null || true)"
 
-# A test command that could not EXECUTE produced no evidence. 127 (command not
-# found) and 126 (found, not executable) are exactly what a clean clone reports
-# when the test runner — bats, jq — is not on PATH; treating that non-zero exit
-# as "the test failed on base" would manufacture a green falsification out of a
-# missing tool, the precise false positive this script exists to prevent
-# (AB#621). Fail closed through the existing "cannot run" exit (65), never
-# "falsified". A genuine test that happens to exit 126/127 is indistinguishable
-# from a missing runner here, and refusing to call an ambiguous exit "evidence"
-# is the safe direction.
-if [ "$_fal_rc" -eq 126 ] || [ "$_fal_rc" -eq 127 ]; then
+# A test command that could not EXECUTE CLEANLY produced no evidence. 127 (command
+# not found) and 126 (found, not executable) are what a clean clone reports when the
+# runner — bats, jq — is not on PATH (AB#621); 128+N means the test was KILLED by a
+# signal (137 SIGKILL/OOM, 139 SIGSEGV, 143 SIGTERM) — a crash, not a clean failure
+# (AB#627). Test frameworks report real failures as 1; any exit >= 126 is shell or
+# signal territory, so treat it as "cannot run" (exit 65), never "falsified" —
+# refusing to call an ambiguous exit evidence is the safe direction.
+if [ "$_fal_rc" -ge 126 ]; then
   _fal_announce "last lines of its output on base:"
   while IFS= read -r _l; do [ -n "$_l" ] && _fal_announce "  | $_l"; done <<<"$_fal_out_tail"
-  _fal_stop "the test command exited ${_fal_rc} (command not found / not executable) — its runner is missing, so its non-zero exit is not evidence the test failed"
+  if [ "$_fal_rc" -ge 129 ]; then
+    _fal_stop "the test was killed by a signal (exit ${_fal_rc} = 128 + $(( _fal_rc - 128 ))) — a crash is not evidence the test failed on base"
+  elif [ "$_fal_rc" -eq 128 ]; then
+    _fal_stop "the test exited 128 (invalid exit status / fatal) — not a clean test failure, so not evidence"
+  else
+    _fal_stop "the test command exited ${_fal_rc} (command not found / not executable) — its runner is missing, so its non-zero exit is not evidence the test failed"
+  fi
 fi
 
 _fal_impls_json="$(printf '%s\n' "${_fal_impls[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
