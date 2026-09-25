@@ -1040,25 +1040,58 @@ _queue_gate_env() {
 # _queue_containment_mechanism — the mechanism this run will use, on stdout.
 # Honours FORGE_QUEUE_CONTAINMENT (validated: an unknown value fails closed), else
 # auto-detects the strongest the host can actually deliver.
+# _queue_sandbox_exec_usable — true only if sandbox-exec can ACTUALLY start a process
+# here. `command -v` is NOT enough: a macOS sandbox_apply succeeds only when the new
+# profile is byte-identical to the one already in force, so from INSIDE an existing
+# sandbox — a gate already running under the queue's own (deny-bearing) profile whose
+# bar runs the queue's OWN integration tests, or any pre-sandboxed CI/agent — a second
+# sandbox-exec with a different profile cannot start ("Operation not permitted"). The
+# queue's gate profile is deny-bearing and recomputed per level against a fresh
+# throwaway HOME, so it never coincides with the outer one — meaning this trivial
+# no-op probe reliably fails whenever the queue is nested. It is robust where an env
+# hint is not: FORGE_QUEUE_IN_GATE is exported at gate-exec time, but the queue's own
+# bats suite unsets it per-test, so a signal-based check would not fire in exactly the
+# nested run that reproduces the bug (AB#624).
+_queue_sandbox_exec_usable() {
+  [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] || return 1
+  command -v sandbox-exec >/dev/null 2>&1 || return 1
+  sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1
+}
+
 _queue_containment_mechanism() {
+  local _mech=""
   if [ -n "${FORGE_QUEUE_CONTAINMENT:-}" ]; then
     case "$FORGE_QUEUE_CONTAINMENT" in
       sandbox-exec|throwaway-home|none)
-        printf '%s\n' "$FORGE_QUEUE_CONTAINMENT"; return 0 ;;
+        _mech="$FORGE_QUEUE_CONTAINMENT" ;;
       *)
         echo "ERROR: FORGE_QUEUE_CONTAINMENT must be one of sandbox-exec, throwaway-home, none — got '${FORGE_QUEUE_CONTAINMENT}'" >&2
         return 1 ;;
     esac
   fi
-  if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && command -v sandbox-exec >/dev/null 2>&1; then
-    printf '%s\n' "sandbox-exec"
-    return 0
+
+  # Probe sandbox-exec usability at most ONCE, and only when it could matter — i.e.
+  # the mechanism is unset (auto-detect) or is an explicit sandbox-exec. throwaway-home
+  # and none never need the probe. `command -v` is not enough — see the NESTING/
+  # CAPABILITY note on _queue_sandbox_exec_usable (AB#624): a nested sandbox-exec
+  # cannot start, so honouring it would eject every change with "sandbox_apply:
+  # Operation not permitted", which is what blocked all macOS integrations at default
+  # containment once AB#552 shipped. An explicit sandbox-exec that cannot run is capped
+  # to throwaway-home (the strongest deliverable) and the downgrade is ANNOUNCED; an
+  # auto-detected fallback to throwaway-home is the ordinary path and is reported by
+  # _queue_announce_gate. `none` is never AUTO-selected — only ever a declared choice.
+  if [ -z "$_mech" ] || [ "$_mech" = "sandbox-exec" ]; then
+    if _queue_sandbox_exec_usable; then
+      [ -z "$_mech" ] && _mech="sandbox-exec"
+    else
+      if [ "$_mech" = "sandbox-exec" ]; then
+        echo "  queue: gate containment capped at throwaway-home — sandbox-exec cannot run here (a nested sandbox-exec cannot start, or this process is already sandboxed) (AB#624)" >&2
+      fi
+      _mech="throwaway-home"
+    fi
   fi
-  # throwaway-home needs only a writable temp dir, which every supported host has,
-  # so `none` is never AUTO-selected: it is only ever a declared FORGE_QUEUE_
-  # CONTAINMENT=none choice, which is why that path is a loud, recorded fallback
-  # rather than a silent degradation.
-  printf '%s\n' "throwaway-home"
+
+  printf '%s\n' "$_mech"
   return 0
 }
 
