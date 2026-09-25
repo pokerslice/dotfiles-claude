@@ -96,6 +96,33 @@ _fixture() {
   [[ "$output" != *'"falsified":true'* ]]
 }
 
+@test "falsify AB627: a signal-killed test (128+N) is CANNOT-FALSIFY, not falsified" {
+  _fixture
+  # The test process terminates on SIGTERM -> exit 143 (128+15): a crash, not a
+  # clean test failure. Must be CANNOT FALSIFY, never falsified:true.
+  run bash "$FAL" --worktree "$W" --base "$BASE" --impl impl.sh --test 'kill -TERM $$' --quiet
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"killed by a signal"* ]]
+  [[ "$output" != *'"falsified":true'* ]]
+}
+
+@test "falsify AB627: refuses to revert falsify.sh's own running file (self-reference)" {
+  # Reverting the running script mid-execution corrupts the interpreter. Run a COPY
+  # of falsify.sh pointed at itself: the guard must fire BEFORE any revert, so no
+  # file is touched. Uses a copy (never the real repo) so a broken guard cannot
+  # damage this checkout.
+  W="$TMP/selfref"; mkdir -p "$W/scripts/drain"
+  git -C "$W" init -q; git -C "$W" config user.email t@t; git -C "$W" config user.name t
+  cp "$FAL" "$W/scripts/drain/falsify.sh"
+  git -C "$W" add -A; git -C "$W" commit -qm base
+  run bash "$W/scripts/drain/falsify.sh" --worktree "$W" --base HEAD \
+      --impl scripts/drain/falsify.sh --test 'true' --quiet
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"own running file"* ]]
+}
+
 @test "belongs: every item carrying the component passes (exit 0)" {
   run bash -c "echo '[{\"id\":1,\"fields\":{\"C\":\"252\"}},{\"id\":2,\"fields\":{\"C\":\"252\"}}]' | bash '$BEL' --items - --field '.fields.C' --value 252 --quiet"
   echo "status=$status output=$output"
