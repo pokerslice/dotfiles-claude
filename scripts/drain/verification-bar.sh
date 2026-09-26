@@ -63,13 +63,12 @@ _vbar_run() {
   # shellcheck disable=SC2206
   [ -n "$par" ] && bats_par=($par)
 
-  # Filenames come from the (untrusted) tree being gated, so they never reach a
-  # command via word-splitting: passed by -exec/NUL-array, never as an unquoted
-  # $(find). A crafted name like `x --count y.sh` must not smuggle a flag onto
-  # bats/shellcheck argv.
+  # Lint through the shared runner CI also invokes (scripts/lint-shell.sh), so
+  # the bar and CI can never disagree on shellcheck version or file set -- the
+  # exact skew that ejected AB#627 (local green, CI red on SC2015). Locally a
+  # version mismatch is a visible warning here; in CI it is fatal.
   echo "### shellcheck ###"
-  shellcheck scripts/git-hooks/pre-commit
-  find scripts home/hooks -name '*.sh' -exec shellcheck {} +
+  bash scripts/lint-shell.sh
 
   echo "### validate-config.sh ###"
   bash scripts/validate-config.sh
