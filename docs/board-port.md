@@ -283,13 +283,14 @@ matching `### <operation>` section, and the set must equal the dispatcher's
 | `list_items` | `<wit> [state]` | JSON array of `{id,title,state}` | the array is the board's current item set for that type |
 | `delete_item` | `<id> [--destroy]` | *(none)* | the item is retired (reversibly) or destroyed (irreversibly) |
 | `add_comment` | `<id> <text>` | *(none)* | the comment is on the item's discussion |
+| `get_comments` | `<id>` | JSON array of `{text,author,date}` | the array is the item's discussion comments, comment text sanitized |
 
 <!-- contract:operations:end -->
 
-Twelve operations: the eleven named when this contract was commissioned, plus
-`add_comment`, which landed with the adapter-defect fixes (AB#517) before this
-document was written. The set is not "eleven plus one special case" — it is
-twelve, and the conformance suite makes no distinction between them.
+Thirteen operations: the eleven named when this contract was commissioned, plus
+`add_comment` (the adapter-defect fixes, AB#517) and its read mirror `get_comments`
+(AB#628). The set is not "eleven plus special cases" — it is thirteen, and the
+conformance suite makes no distinction between them.
 
 ### create_item
 
@@ -505,6 +506,27 @@ add_comment <id> <text>
   newlines round-trip.
 - **GitHub** — `gh issue comment`.
 - **mock** — appended to the item's `comments` array.
+
+### get_comments
+
+Read a work item's discussion comments — the read mirror of `add_comment`, so a
+caller (for example `/retro`, reading the review-findings write-back comment) can
+retrieve them through the port instead of platform-specific API access.
+
+```sh
+get_comments <id>
+# -> JSON array of {text, author, date} on stdout
+#
+# 0 PERFORMED · 1 DECLINED (not found) · 2 UNSUPPORTED · 3 FAILED
+```
+
+Comment text is board-controlled and therefore **untrusted**: each `text` is run
+through `sanitize_untrusted_text` before it is returned. `author` and `date` are
+`null` where the platform does not supply them.
+
+- **Azure DevOps** — the work-item comments REST API (`api-version=7.1-preview.3`).
+- **GitHub** — `gh issue view --json comments`.
+- **mock** — read from the item's `comments` array.
 
 ---
 

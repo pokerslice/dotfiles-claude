@@ -1356,3 +1356,46 @@ _adapter_add_comment() {
   local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
   http_post "$comment_url" "application/json" "$payload" "$response_file" "add comment to work item $work_item_id"
 }
+
+# _adapter_get_comments <id> — a work item's comments as a JSON array of
+# {text, author, date} on stdout. Each comment's text is board-controlled and thus
+# UNTRUSTED — run through sanitize_untrusted_text before it is returned (same rule as
+# every other retrieved prose in this adapter, AB#531). Exit: 0 success, 1 skip (404),
+# 2 error.
+_adapter_get_comments() {
+  _check_config || return 2
+  local work_item_id="$1"
+
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    echo "[]"
+    return 0
+  fi
+
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local url="${azdo_base_url}/wit/workItems/${work_item_id}/comments?api-version=7.1-preview.3"
+  local rf; rf="$(mktemp)"; trap 'rm -f "${rf:-}"' RETURN
+  local rc=0
+  http_get "$url" "$rf" "get comments for work item $work_item_id" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  # A 2xx with a body that does not parse is a genuine failure, not zero comments.
+  jq empty "$rf" 2>/dev/null || { echo "  ERROR: get comments for $work_item_id — response is not valid JSON" >&2; return 2; }
+
+  # Build the array one comment at a time so each free-form field can be sanitized;
+  # jq alone cannot call the shell sanitizer. text AND author are board-controlled
+  # (createdBy.displayName is free-form), so both are flattened.
+  local out="[]" n i text author date
+  n="$(jq '(.comments // []) | length' "$rf")"
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    text="$(jq -r --argjson i "$i" '.comments[$i].text // ""' "$rf")"
+    text="$(sanitize_untrusted_text "$text")"
+    author="$(jq -r --argjson i "$i" '.comments[$i].createdBy.displayName // ""' "$rf")"
+    author="$(sanitize_untrusted_text "$author")"
+    date="$(jq -r --argjson i "$i" '.comments[$i].createdDate // ""' "$rf")"
+    out="$(jq -c --arg t "$text" --arg a "$author" --arg d "$date" \
+      '. += [{text:$t, author:(if $a=="" then null else $a end), date:(if $d=="" then null else $d end)}]' <<<"$out")"
+    i=$((i + 1))
+  done
+  printf '%s\n' "$out"
+}

@@ -38,6 +38,8 @@ fi
 
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # durable RUNNER_ID (AB#595)
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"   # get_comments sanitizes untrusted comment prose (AB#628)
 
 # Resolve the state path once: $MOCK_BOARD_STATE, else .claude/mock-board.json
 # at the git toplevel, else in the working directory.
@@ -749,4 +751,35 @@ _adapter_add_comment() {
   next="$(printf '%s' "$state" | jq -c --arg id "$id" --arg t "$text" --arg now "$(_mock_now)" \
     '.items[$id].comments += [$t] | .items[$id].changed = $now')" || return 3
   _mock_write "$next"
+}
+
+# _adapter_get_comments <id> — the item's comments as a JSON array of {text, author,
+# date} on stdout (the mock stores comment TEXT only, so author/date are null).
+# 0 PERFORMED · 1 DECLINED (not found) · 3 FAILED.
+_adapter_get_comments() {
+  local id="${1:-}"
+  if [ -z "$id" ]; then
+    echo "  ERROR: get_comments requires <id>" >&2
+    return 3
+  fi
+  # A read never gates on dry-run: reads require no write authority (unlike the
+  # write ops above), so get_comments returns the board's real answer in every mode
+  # — the same as get_item/get_relations/list_items.
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: get_comments $id — not found, skipping" >&2
+    return 1
+  fi
+  # Sanitize each comment's text (the reference adapter honours the same untrusted-
+  # prose contract the real adapters do, so the conformance suite can verify it).
+  local out="[]" n i text
+  n="$(printf '%s' "$state" | jq --arg id "$id" '(.items[$id].comments // []) | length')"
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    text="$(printf '%s' "$state" | jq -r --arg id "$id" --argjson i "$i" '.items[$id].comments[$i] // ""')"
+    text="$(sanitize_untrusted_text "$text")"
+    out="$(jq -c --arg t "$text" '. += [{text:$t, author:null, date:null}]' <<<"$out")"
+    i=$((i + 1))
+  done
+  printf '%s\n' "$out"
 }
