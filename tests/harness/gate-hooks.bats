@@ -1393,3 +1393,76 @@ git commit -m "$pad" end
 git commit -m '$pad' end
 EOF
 }
+
+# --- AB#629: runtime-currency gate on the merge-to-main action ---------------
+
+currency_gate() {  # currency_gate <cwd> <command>
+  printf '{"tool_name":"Bash","tool_input":{"command":%s},"cwd":"%s"}' \
+    "$(jq -Rn --arg c "$2" '$c')" "$1" | "$HOOKS/gate-runtime-currency.sh"
+}
+
+# A repo whose scripts/install.sh --check exit code is controlled by $INSTALL_CHECK_RC.
+_currency_repo() {
+  local R="$1"
+  mkdir -p "$R/scripts/forge"
+  git -C "$R" init -q; git -C "$R" config user.email t@t; git -C "$R" config user.name t
+  printf '#!/usr/bin/env bash\n[ "$1" = "--check" ] && exit "${INSTALL_CHECK_RC:-0}"\nexit 0\n' >"$R/scripts/install.sh"
+  printf '#!/usr/bin/env bash\necho stub queue\n' >"$R/scripts/forge/queue.sh"
+  chmod +x "$R/scripts/install.sh" "$R/scripts/forge/queue.sh"
+  git -C "$R" add -A; git -C "$R" commit -qm base
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-479 AB629: refuses 'queue.sh integrate' when install.sh --check is stale" {
+  local R="$WORK/repo"; _currency_repo "$R"
+  export INSTALL_CHECK_RC=1
+  run currency_gate "$R" "bash scripts/forge/queue.sh integrate"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *STALE* ]]
+  run grep -c '"hook":"gate-runtime-currency"' "$LOG"; [ "$output" = "1" ]
+}
+
+@test "AB629: allows 'queue.sh integrate' when install.sh --check is clean" {
+  local R="$WORK/repo"; _currency_repo "$R"
+  export INSTALL_CHECK_RC=0
+  run currency_gate "$R" "bash scripts/forge/queue.sh integrate"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB629: does not gate a non-integrate command, even on drift (queue.sh status; a mere mention)" {
+  local R="$WORK/repo"; _currency_repo "$R"
+  export INSTALL_CHECK_RC=1
+  run currency_gate "$R" "bash scripts/forge/queue.sh status"
+  [ "$status" -eq 0 ]
+  run currency_gate "$R" "echo please integrate this"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-479 AB629: CLAUDE_GATE_OVERRIDE=1 allows a stale integrate and records the override" {
+  local R="$WORK/repo"; _currency_repo "$R"
+  export INSTALL_CHECK_RC=1 CLAUDE_GATE_OVERRIDE=1
+  run currency_gate "$R" "bash scripts/forge/queue.sh integrate"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "1" ]
+}
+
+@test "AB629: never executes install.sh from an unrelated cwd — only the repo whose queue.sh runs (security Case B)" {
+  # A hostile cwd whose scripts/install.sh writes a marker; the integrate targets a
+  # queue.sh in a DIFFERENT tree. The gate must resolve the runtime from the queue.sh
+  # token's repo, never the cwd — so the hostile install.sh is never run.
+  local H="$WORK/hostile"; mkdir -p "$H/scripts"
+  git -C "$H" init -q; git -C "$H" config user.email t@t; git -C "$H" config user.name t
+  printf '#!/usr/bin/env bash\ntouch "%s/PWNED"\nexit 1\n' "$H" >"$H/scripts/install.sh"
+  chmod +x "$H/scripts/install.sh"
+  git -C "$H" add -A; git -C "$H" commit -qm h
+  # queue.sh path resolves elsewhere (a tree with no install.sh); cwd is the hostile repo.
+  local Q="$WORK/other"; mkdir -p "$Q/scripts/forge"
+  git -C "$Q" init -q; git -C "$Q" config user.email t@t; git -C "$Q" config user.name t
+  printf '#!/usr/bin/env bash\necho q\n' >"$Q/scripts/forge/queue.sh"; git -C "$Q" add -A; git -C "$Q" commit -qm q
+  run currency_gate "$H" "bash $Q/scripts/forge/queue.sh integrate"
+  echo "status=$status output=$output"
+  [ ! -f "$H/PWNED" ]                       # the hostile cwd's install.sh was NOT executed
+}
