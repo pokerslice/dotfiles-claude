@@ -1599,6 +1599,41 @@ EOF
   grep -q "capped at throwaway-home" <<<"$output"
 }
 
+@test "AB626: a real default-containment integrate whose gate makes a nested queue-resolver call lands green (nested sandbox-exec cap, end-to-end)" {
+  _sandbox_exec_usable || skip "sandbox-exec cannot run here; the default-containment path is not exercisable"
+  mock_seed
+  fixture_no_native_queue          # harness-batched: the queue lands directly
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # The dogfood AB#624 was missing: a REAL integrate at DEFAULT containment
+  # (sandbox-exec on macOS) whose gate makes a NESTED queue-resolver call — exactly
+  # the shape that ejected every macOS integration before AB#624 (the bar-as-gate ran
+  # the queue's own tests under the gate's sandbox-exec). Under the outer real profile
+  # the nested resolver's sandbox-exec probe cannot start, so AB#624's cap MUST resolve
+  # it to throwaway-home instead of attempting an impossible nested sandbox_apply. The
+  # gate asserts that and only then succeeds; a regression reddens here e2e, not just
+  # at the resolver unit level.
+  cat >"$TMP/nested-gate.sh" <<'EOF'
+#!/usr/bin/env bash
+m="$(source "$FORGE_QUEUE_REPO/scripts/forge/queue.sh" 2>/dev/null; _queue_containment_mechanism 2>/dev/null)"
+printf 'nested-mechanism=%s\n' "$m" >>"$GATE_LOG"
+[ "$m" = "throwaway-home" ]
+EOF
+  chmod +x "$TMP/nested-gate.sh"
+  unset FORGE_QUEUE_CONTAINMENT     # DEFAULT -> sandbox-exec on macOS
+  # All five names are load-bearing under the gate's env -i scrub: the nested
+  # `source queue.sh` loads the forge config, which needs FORGE_CONFIG/FORGE_PLATFORM/
+  # FORGE_MOCK_STATE/FORGE_QUEUE_STATE — trimming to GATE_LOG alone reddens this test.
+  FORGE_QUEUE_GATE_ENV="GATE_LOG FORGE_MOCK_STATE FORGE_CONFIG FORGE_PLATFORM FORGE_QUEUE_STATE" \
+  FORGE_QUEUE_GATE="$TMP/nested-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$status" -eq 0 ]                                       # NOT ejected
+  [ "$(outcome_for "$ids")" = "merged" ]
+  grep -qx "nested-mechanism=throwaway-home" "$GATE_LOG"    # the cap fired under real sandbox-exec
+  ! grep -q "sandbox_apply" <<<"$output"                    # no nested-sandbox failure
+}
+
 @test "REQ-512: values read back out of the state file are re-validated before use" {
   mock_seed
   ids="$(propose_changes 1)"
