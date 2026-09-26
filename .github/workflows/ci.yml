@@ -17,8 +17,24 @@ jobs:
         with:
           fetch-depth: 0   # full history so gitleaks can scan past commits
 
+      # Pin shellcheck to the version scripts/lint-shell.sh declares, so CI and
+      # the local verification bar lint with the SAME tool. The runner image's
+      # bundled shellcheck is unpinned and drifts; AB#627 shipped local-green/
+      # CI-red purely from that version skew. The pinned version is read back
+      # out of lint-shell.sh so there is exactly one place to bump it.
+      - name: Install pinned ShellCheck
+        run: |
+          scv="$(sed -n 's/^SHELLCHECK_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+          test -n "$scv" || { echo "could not read SHELLCHECK_PINNED from scripts/lint-shell.sh" >&2; exit 1; }
+          url="https://github.com/koalaman/shellcheck/releases/download/v${scv}/shellcheck-v${scv}.linux.x86_64.tar.xz"
+          curl -fsSL "$url" | tar -xJf -
+          sudo install "shellcheck-v${scv}/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
+
+      # Single source of truth for the file set AND the version gate -- the same
+      # script the local bar runs (CI=true makes a version mismatch fatal here).
       - name: ShellCheck
-        run: shellcheck scripts/git-hooks/pre-commit $(find scripts home/hooks -name '*.sh')
+        run: bash scripts/lint-shell.sh
 
       - name: Validate config & agents
         run: bash scripts/validate-config.sh
