@@ -57,6 +57,8 @@ unset _SCRIPT_DIR
 
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # durable RUNNER_ID (AB#595)
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"   # get_comments sanitizes untrusted comment prose (AB#628)
 
 # Resolved once per run: LIVE or DRY-RUN
 _GH_MODE=""
@@ -391,6 +393,48 @@ _adapter_add_comment() {
   fi
   echo "  ERROR: could not add comment to #$num (issue missing or gh call failed)" >&2
   return 2
+}
+
+# _adapter_get_comments <id> — an issue's comments as a JSON array of {text, author,
+# date} on stdout. Comment bodies are UNTRUSTED — each is run through
+# sanitize_untrusted_text before it is returned. Exit: 0 success, 1 skip (404), 2 error.
+_adapter_get_comments() {
+  _gh_check_config || return 2
+  local num="$1"
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "[]"
+    return 0
+  fi
+  local rf ef; rf="$(mktemp)"; ef="$(mktemp)"; trap 'rm -f "${rf:-}" "${ef:-}"' RETURN
+  if ! gh issue view "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --json comments >"$rf" 2>"$ef"; then
+    # Distinguish "not found" (DECLINED, skip) from any OTHER failure (error) — auth
+    # expiry, rate limiting, a 5xx, a network drop. Collapsing them into skip would
+    # read as "no comments" and silently hide a real outage from a caller like /retro
+    # (which treats only a non-skip failure as "the retrieval failed"). Same discipline
+    # as _gh_gql above.
+    if grep -qiE "could not resolve|not found|no issue|could not find" "$ef"; then
+      echo "  WARN: get_comments #$num — issue not found, skipping" >&2
+      return 1
+    fi
+    echo "  ERROR: get_comments #$num — gh call failed:" >&2
+    sed 's/^/    /' "$ef" >&2
+    return 2
+  fi
+  jq empty "$rf" 2>/dev/null || { echo "  ERROR: get_comments #$num — response is not valid JSON" >&2; return 2; }
+  local out="[]" n i text author date
+  n="$(jq '(.comments // []) | length' "$rf")"
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    text="$(jq -r --argjson i "$i" '.comments[$i].body // ""' "$rf")"
+    text="$(sanitize_untrusted_text "$text")"
+    author="$(jq -r --argjson i "$i" '.comments[$i].author.login // ""' "$rf")"
+    author="$(sanitize_untrusted_text "$author")"
+    date="$(jq -r --argjson i "$i" '.comments[$i].createdAt // ""' "$rf")"
+    out="$(jq -c --arg t "$text" --arg a "$author" --arg d "$date" \
+      '. += [{text:$t, author:(if $a=="" then null else $a end), date:(if $d=="" then null else $d end)}]' <<<"$out")"
+    i=$((i + 1))
+  done
+  printf '%s\n' "$out"
 }
 
 # _adapter_query_ready [filter ...]

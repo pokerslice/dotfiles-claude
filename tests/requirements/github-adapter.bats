@@ -149,3 +149,28 @@ EOF
   echo "offending lines: $output"
   [ -z "$output" ]
 }
+
+@test "github AB628: get_comments distinguishes not-found (1) from other gh failures (2)" {
+  # A stubbed gh: `auth status` succeeds (LIVE mode); `issue view` fails with a
+  # controlled stderr. get_comments must map a not-found stderr to DECLINED (1) and
+  # ANY other failure (auth/rate-limit/5xx/network) to error (2) — collapsing them to
+  # skip would read as "no comments" and hide a real outage (AB#628 review blocker).
+  local stub="$BATS_TEST_TMPDIR/bin"; mkdir -p "$stub"
+  cat >"$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+[ "$1 $2" = "auth status" ] && exit 0
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then printf '%s\n' "$GH_STUB_ERR" >&2; exit 1; fi
+exit 0
+STUB
+  chmod +x "$stub/gh"
+  cd "$REPO_ROOT" || exit 1
+  local cfg='export GITHUB_OWNER=o GITHUB_REPO=r GITHUB_PROJECT_ID=PVT_x GH_FIELD_STATE_ID=s GH_FIELD_PRIORITY_ID=p GH_FIELD_SATISFIES_ID=sa GH_FIELD_VERIFICATION_ID=v; source scripts/boards/github.sh'
+
+  run env -u BOARD_DRY_RUN PATH="$stub:$PATH" GH_STUB_ERR="could not resolve to an Issue with the number of 123" bash -c "$cfg; _adapter_get_comments 123"
+  echo "not-found: status=$status output=$output"
+  [ "$status" -eq 1 ]
+
+  run env -u BOARD_DRY_RUN PATH="$stub:$PATH" GH_STUB_ERR="HTTP 502: Bad Gateway (rate limit / server error)" bash -c "$cfg; _adapter_get_comments 123"
+  echo "other-failure: status=$status output=$output"
+  [ "$status" -eq 2 ]
+}

@@ -614,6 +614,45 @@ FIXTURE
   [ "$(jq -r --arg id "$id" '.items[$id] // "gone"' "$MOCK_BOARD_STATE")" = "gone" ]
 }
 
+@test "REQ-509: get_comments reads back what add_comment wrote, and sanitizes untrusted text (AB#628)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local id; id="$(conformance_seed_story)"
+  port_run add_comment "$id" "finding: reviewer requested changes"
+  [ "$status" -eq 0 ]
+  # A comment carrying a terminal control sequence — board content is untrusted.
+  port_run add_comment "$id" "$(printf 'hostile\033[31mCSI')"
+  [ "$status" -eq 0 ]
+
+  port_run get_comments "$id"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  # Round-trip: the plain comment is readable back.
+  [ "$(printf '%s' "$output" | jq -r '[.[] | select(.text | test("reviewer requested changes"))] | length')" -eq 1 ]
+  # The contract shape: an array of {text, author, date}.
+  printf '%s' "$output" | jq -e 'type == "array" and (all(.[]; has("text") and has("author") and has("date")))' >/dev/null
+  # The untrusted control sequence is flattened on read, never returned raw.
+  ! printf '%s' "$output" | jq -r '.[].text' | grep -q "$(printf '\033')"
+
+  # A missing item is DECLINED (skip), never a lying empty success.
+  port_run get_comments 999999
+  [ "$status" -eq 1 ]
+
+  # An item with no comments is an empty array (a PERFORMED read), not a failure.
+  local empty; empty="$(conformance_seed_story)"
+  port_run get_comments "$empty"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -c .)" = "[]" ]
+
+  # A READ never gates on write authority: get_comments returns the real answer even
+  # under BOARD_DRY_RUN=1 (dropping to [] there would silently hide real data — AB#628
+  # review). Same as get_item/get_relations/list_items.
+  run env BOARD_PLATFORM="$ADAPTER" BOARD_DRY_RUN=1 bash "$PORT" get_comments "$id"
+  echo "dry-run read: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -r '[.[] | select(.text | test("reviewer requested changes"))] | length')" -eq 1 ]
+}
+
 @test "REQ-509: the read operations answer with the board's own record" {
   conformance_requires_lane
   conformance_requires_reference

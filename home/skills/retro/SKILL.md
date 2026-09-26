@@ -69,12 +69,14 @@ retrospective that skips a source is guessing. Take account of:
 2. **The review findings raised on the changes** — the independent
    `reviewer`/`security-reviewer` findings **and their disposition**, persisted as
    the "Independent review (findings + disposition…)" **comment** on each Story,
-   plus any code-host PR review comments. **Check you can actually read them
-   before claiming you did:** `get_item` returns fields, not comments, and the
-   board port currently exposes `add_comment` but **no read-comments operation**,
-   so on a comment-only board this source may be unreachable. When it is, record
-   `review_findings: no — <the retrieval that is missing>` and treat the *gap
-   itself* as a finding; never report `yes` for a source you could not fetch.
+   plus any code-host PR review comments. Read them through the port's
+   **`get_comments <id>`** op (`bash "$BOARD" get_comments <id>` → a JSON array of
+   `{text, author, date}`, comment text sanitized) — `get_item` returns fields, not
+   comments (AB#628). **Check you can actually read them before claiming you did:**
+   an adapter that cannot express comments returns exit **2** (not implemented); when
+   the read fails, record `review_findings: no — <the retrieval that is missing>` and
+   treat the *gap itself* as a finding; never report `yes` for a source you could not
+   fetch.
    A finding the reviewer raised but that was skipped is exactly the kind of
    signal the retro exists to weigh — which is why its unreadability matters.
 3. **The gate evidence log** — `~/.claude/gate-log.jsonl`: protected-path **denials**

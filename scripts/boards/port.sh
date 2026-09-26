@@ -198,6 +198,21 @@ add_comment() {
   _adapter_add_comment "$@"
 }
 
+# get_comments — read a work item's discussion comments (read-only).
+# Usage: get_comments <id>  ->  a JSON array of {text, author, date} on stdout, each
+# comment's text SANITIZED (comments are untrusted board content — AB#531). The mirror
+# of add_comment: /retro reads the review-findings write-back comments back through this
+# rather than trusting an in-session ledger. An adapter that cannot express comments
+# returns 2 (not implemented) — never a lying empty success.
+# Exit: 0 success, 1 skip (404), 2 error (or not-implemented)
+get_comments() {
+  if ! declare -F _adapter_get_comments >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_get_comments" >&2
+    return 2
+  fi
+  _adapter_get_comments "$@"
+}
+
 # -----------------------------------------------------------------------------
 # CLI dispatch — active ONLY when the file is executed, not when sourced.
 # The documented path is `source port.sh` then call a function. But executing
@@ -205,7 +220,7 @@ add_comment() {
 # no dispatch), which read as "empty result" rather than "wrong invocation" and
 # caused a false-positive in board-setup verification. Dispatch or fail loudly —
 # never a silent no-op.
-_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations list_items delete_item add_comment"
+_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations list_items delete_item add_comment get_comments"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   _cmd="${1:-}"; shift || true
   if [ -n "$_cmd" ] && case " $_PORT_PUBLIC_FNS " in *" $_cmd "*) true ;; *) false ;; esac; then
