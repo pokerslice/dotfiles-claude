@@ -79,6 +79,7 @@
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|a protected edit without work-item context is denied and says how to get one
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-550: a second runner may not write in a workspace another runner holds
 hook:guard-default-branch|covered|tests/harness/gate-hooks.bats|committing on the default branch is refused, and the denial advises branching
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|refuses 'queue.sh integrate' when install.sh --check is stale
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
 

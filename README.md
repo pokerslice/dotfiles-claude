@@ -69,6 +69,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 
 **Hooks** (`home/hooks/`) — governance mechanisms, wired in `settings.base.json`
 
+- `gate-runtime-currency.sh`
 - `gate-tracked-edit.sh`
 - `guard-default-branch.sh`
 - `lib.sh`
