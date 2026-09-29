@@ -3,8 +3,10 @@ name: onboard-project
 description: >
   Prepare a target repository to use this harness: write a project .claude/CLAUDE.md,
   interactively author a .claude/gate.json declaring protected paths (which is what
-  turns the edit gate on for that repo), and choose a work-tracking mode explicitly
-  (board.env, a plan file, or neither). This is what makes the governed drain usable
+  turns the edit gate on for that repo), choose a work-tracking mode explicitly
+  (board.env, a plan file, or neither), and provision the delivery path a drain
+  publishes through (forge.env plus a recorded landing route). This is what makes
+  the governed drain usable
   on a repository other than this one. Trigger phrases: "onboard this project",
   "set up the harness here", "add gate.json to this repo", "make this repo gated".
   Runs INLINE against the target repo.
@@ -15,10 +17,11 @@ description: >
 The edit gate, `/drain`, `/refine`, and `/audit-board` all key off two files in the
 target repo: a project `.claude/CLAUDE.md` and a `.claude/gate.json`. This skill
 writes both, and makes the operator choose — explicitly, with the consequences
-stated — how work is tracked. It ships the templates it writes from:
-`templates/{project-claude.md, gate.json.example, board.env.<platform>.example,
-exec-plan.md}` (pick the `board.env` variant matching the target board host —
-`board.env.example` for Azure DevOps, `board.env.github.example` for GitHub
+stated — how work is tracked and how changes get delivered. It ships the templates
+it writes from: `templates/{project-claude.md, gate.json.example,
+board.env.<platform>.example, exec-plan.md, forge.env.example}`, projected to
+`~/.claude/templates/` (pick the `board.env` variant matching the target board
+host — `board.env.example` for Azure DevOps, `board.env.github.example` for GitHub
 Projects, `board.env.mock.example` for the file-backed mock).
 
 ## 1. Project instructions — `.claude/CLAUDE.md`
@@ -68,10 +71,61 @@ is an unauditable self-grant (`board-ops.md` § Modes). So a gated repo must onb
 into **board** or **file** mode; only an ungated repo may stay ephemeral. State this
 to the operator and STOP for a mode choice rather than defaulting.
 
+## 4. Delivery path — the forge port and the landing route (REQ-635)
+
+A drain **proposes** a change through the forge port and **lands** it through the
+integration queue. Both are settled here — the port provisioned, the landing route
+chosen — or their absence is recorded as an explicit decision in the target repo.
+There is no third option: a drain that reaches the publish step with an
+incompletely provisioned path **stops and hands the step to the operator**, and
+never improvises a raw code-host CLI call in the port's place — sanitization and
+the capability checks live in the port, not in the vendor command.
+
+**The port needs no per-repo copy.** `scripts/install.sh` projects it to
+`~/.claude/forge/`, and the drain resolves `scripts/forge/port.sh` in the repo
+first, then `~/.claude/forge/port.sh`. Confirm the runtime rung is actually there
+before relying on it — an unprojected runtime is the usual reason a drain reaches
+for a substitute:
+
+```bash
+bash scripts/install.sh --check   # in the dotfiles-claude checkout
+ls ~/.claude/forge/port.sh
+```
+
+**The coordinates are per-repo.** Write `forge.env` at the target repo root from
+`templates/forge.env.example`: `FORGE_PLATFORM` plus that platform's coordinates
+(`github` → owner/repo; `azuredevops` → org/project/repo; `mock` → none). It is
+**data, never a script** — coordinates only, no credential; authority comes from
+the ambient `gh`/`az` session at runtime. The loader fails closed on a missing
+file, an unknown key, or any credential key, so a repo with no `forge.env` has no
+publish path at all. Verify it loads, and what it will need to authenticate:
+
+```bash
+bash ~/.claude/forge/port.sh get_required_authority
+```
+
+**The landing route is a decision, not a default.** The integration queue
+(`scripts/forge/queue.sh`) is deliberately **not** projected and must **not** be
+copied into the target repo: it runs the mandatory gate *of the repository it
+lands on*, so a copy is a hidden fork that runs this repo's gate against someone
+else's default branch. Pick one and write it into the target `.claude/CLAUDE.md`
+under **Delivery Path**:
+
+| Choose | Record | Consequence |
+|---|---|---|
+| **PR + required CI** | "landings go via PR + required checks; no integration queue in this repo (yet)" | the code host's own required-checks enforcement is the gate; no batching, no queue ledger |
+| **queue** | that the repo has adopted the queue, per [`change-flow.md`](../drain/references/change-flow.md) § The integration queue | the queue is the **only** route onto the default branch; `queue.sh outcomes` is the landing ledger |
+| **none** | "this repo does not publish from a drain" | `/drain` stops at the publish step and hands it to the operator — an explicit stop, never a silent workaround |
+
+State the consequence out loud before writing, exactly as in step 3. An unrecorded
+delivery path is not "PR by default"; it is a per-drain improvisation, and each
+one is a different undeclared path onto the default branch.
+
 ## After onboarding
 
 The repo now has: `.claude/CLAUDE.md`, a self-protecting `.claude/gate.json` (if
-gated), and a declared tracking mode. From here `/drain`, `/refine`, and
+gated), a declared tracking mode, and a declared delivery path
+(`forge.env` + a recorded landing route). From here `/drain`, `/refine`, and
 `/audit-board` operate on it exactly as they do on this repo. Do not commit secrets
 into any of these files — `board.env` by design holds only non-secret coordinates
 (org/project/component); local auth is `az login` (AAD), and the underlying board

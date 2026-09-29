@@ -13,7 +13,8 @@ See **[Architecture](docs/architecture.md)** for the harness map and the **[Secu
 
 ```
 dotfiles-claude/
-├── home/                            # projection boundary — ONLY this ships to ~/.claude
+├── home/                            # main projection source → ~/.claude (the ports
+│                                    #   under scripts/ and templates/ project too)
 │   ├── CLAUDE.md                    # Global instructions for every project
 │   ├── settings.base.json           # Shared settings (no machine-local keys)
 │   ├── settings.machine.example.json # Seed for the untracked ~/.claude/settings.machine.json
@@ -30,8 +31,9 @@ dotfiles-claude/
 │   ├── drain/                       # Drain-loop mechanics: the conflict map that
 │                                    #   assigns items to parallel tracks, and the
 │                                    #   declared-surface scope check
-│   └── forge/                       # Forge port + adapters (code hosts) and the
-│                                    #   integration queue (the only route to main)
+│   └── forge/                       # Forge port + adapters (code hosts) → ~/.claude/forge,
+│                                    #   plus the integration queue (the only route to
+│                                    #   main), which is deliberately NOT projected
 │
 ├── tests/
 │   ├── requirements/                # Requirement-tagged BATS suites
@@ -245,11 +247,18 @@ anything. What it produces:
    mutates it mid-run and requires a clean tree); when a project outgrows one
    machine, swap `board.env` for the `github` or `azuredevops` variant instead.
 
-4. **`forge.env`** (from `templates/forge.env.example`) if `/drain` will publish
-   PRs from this repo — the [forge port](#platform-ports) reads it for the code
-   host (`FORGE_PLATFORM=github` + owner/repo, or the `azuredevops` block). Like
-   `board.env` it holds coordinates only; authority is the ambient `gh`/`az`
-   session.
+4. **A delivery path**, provisioned and recorded — the skill's step 4. `forge.env`
+   (from `templates/forge.env.example`) gives the [forge port](#platform-ports) the
+   code host (`FORGE_PLATFORM=github` + owner/repo, or the `azuredevops` block);
+   like `board.env` it holds coordinates only, authority being the ambient
+   `gh`/`az` session. The port needs no per-repo copy — `install.sh` projects it to
+   `~/.claude/forge/`, and `/drain` resolves `scripts/forge/port.sh` first,
+   `~/.claude/forge/port.sh` second. The **integration queue is not projected** and
+   must not be copied in: it runs the mandatory gate *of the repo it lands on*. So
+   the landing route is its own recorded decision — PR + required checks, an
+   adopted queue, or "this repo does not publish from a drain" — written into
+   `.claude/CLAUDE.md` under **Delivery Path**. Left unrecorded, `/drain` stops at
+   the publish step and asks rather than improvising a substitute.
 
 After onboarding, `/refine`, `/drain` and `/audit-board` operate on the repo
 exactly as they do on this one. Commit the `.claude/` files, `forge.env` and
@@ -269,6 +278,12 @@ cp ~/.claude/templates/gate.json.example your-repo/.claude/gate.json
 # Then ONE tracking mode:
 cp ~/.claude/templates/board.env.example your-repo/board.env   # board mode (AzDO; .github/.mock variants exist)
 cp ~/.claude/templates/exec-plan.md your-repo/docs/exec-plan.md  # file mode
+
+# Then the delivery path: coordinates for the code host, and a recorded landing route.
+cp ~/.claude/templates/forge.env.example your-repo/forge.env
+bash ~/.claude/forge/port.sh get_required_authority   # the projected port; no copy needed
+# Write the landing route into your-repo/.claude/CLAUDE.md under "Delivery Path".
+# Do NOT copy scripts/forge/queue.sh in — it gates the repo it lands on.
 ```
 
 ### Declaring protected paths

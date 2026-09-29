@@ -26,6 +26,16 @@
 <!--   - git push/clone auth: Git Credential Manager does AAD/OAuth — no PAT. -->
 <!--   - This overrides the global "prefer gh CLI" default for this repo. -->
 
+## Delivery Path
+<!-- How a drain publishes and lands a change here. Fill BOTH lines. -->
+<!-- Port:    forge.env present (FORGE_PLATFORM=...), or "none — this repo does -->
+<!--          not publish from a drain". The port itself is projected to -->
+<!--          ~/.claude/forge/port.sh; no copy belongs in this repo. -->
+<!-- Landing: "PR + required checks" | "integration queue (scripts/forge/queue.sh -->
+<!--          in THIS repo)" | "none". Never copy queue.sh in from elsewhere — -->
+<!--          it runs the gate of the repo it lands on. -->
+<!-- An unrecorded delivery path is not a default; /drain stops and asks. -->
+
 ## Test Command
 <!-- e.g. npm test, dotnet test, pytest -->
 
