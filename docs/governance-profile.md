@@ -91,13 +91,25 @@ Value ordering inside each dial is what makes rule 4 mechanical rather than a
 judgement call: the values are listed most-governed first, and an override whose
 position is further down the list than the profile's is below it.
 
-The file must also **read the way it resolves**, which is why three shapes are
-refused outright rather than interpreted: a **duplicate key** (JSON allows it and
-parsers keep the *last* occurrence, while a reviewer, a diff and a grep all see
-the first — `{"governance":"regulated","governance":"adopting"}` is a silent
-downgrade that reviews clean), a top-level value that is **not a JSON object**,
-and a path that exists but is not a readable regular file. Each is a non-zero
-exit with a named message, in `--validate` as well as in resolution.
+The file must also **read the way it resolves**, which is why these shapes are
+refused outright rather than interpreted. Each is a non-zero exit with a named
+message, in `--validate` as well as in resolution:
+
+- **A duplicate key.** JSON allows it and parsers keep the *last* occurrence,
+  while a reviewer, a diff and a grep all see the first —
+  `{"governance":"regulated","governance":"adopting"}` is a silent downgrade
+  that reviews clean. Occurrences are counted **per key**, which also covers the
+  duplicated key whose value is an *object* with non-overlapping children
+  (`"dials":{"adoption":"enforce"},"dials":{"landing":"queue"}` drops the first
+  block whole) and the duplicated `protected` whose last, empty occurrence
+  silently un-gates the repo. Scope: top-level keys and `dials.*` — exactly what
+  this resolver reads.
+- **More than one top-level JSON value.** `{…} {…}` is a valid jq stream; only
+  the last would be read.
+- **An empty or whitespace-only file.** It holds no JSON value at all, and a
+  shape probe over no input succeeds vacuously.
+- **A top-level value that is not a JSON object**, and a path that exists but is
+  not a readable regular file.
 
 ### A note for downstream consumers
 

@@ -291,6 +291,124 @@ PROFILES
   grep -qF "duplicate key(s) [dials.landing]" <<<"$output"
 }
 
+@test "REQ-644: a duplicate CONTAINER key with disjoint children is caught, not counted once per leaf" {
+  local repo
+  # The residual HIGH from the closing security pass. Counting LEAF paths made
+  # this invisible: every child appears exactly once, so nothing looked
+  # duplicated — while jq kept only the LAST container and dropped both
+  # tightenings. The file reads as a hardened R1 and resolves as a bare one.
+  # Occurrences are now counted off the container's CLOSE event instead.
+  repo="$(write_gate '{"governance":"adopting","dials":{"adoption":"enforce","coverage":"gate"},"dials":{"landing":"queue"},"protected":["src/**"]}')"
+
+  run bash "$RESOLVER" --repo "$repo"
+
+  [ "$status" -ne 0 ]
+  grep -qF "duplicate key(s) [dials]" <<<"$output"
+  # The dropped tightenings must not appear as if they had been applied.
+  ! grep -qF '"adoption"' <<<"$output"
+
+  run bash "$RESOLVER" --validate --repo "$repo"
+  [ "$status" -ne 0 ]
+}
+
+@test "REQ-644: a duplicate protected key cannot silently un-gate a repo" {
+  local repo
+  # The quietest of the bypasses: the last, EMPTY 'protected' wins, so the repo
+  # resolves gated:false — which also switched off the gated-R1 warning, leaving
+  # a posture with no deviations, no warnings and no gate at all.
+  repo="$(write_gate '{"governance":"adopting","protected":["src/**"],"protected":[]}')"
+
+  run bash "$RESOLVER" --repo "$repo"
+
+  [ "$status" -ne 0 ]
+  grep -qF "duplicate key(s) [protected]" <<<"$output"
+  ! grep -qF '"gated": false' <<<"$output"
+}
+
+@test "REQ-644: a duplicate governance key is caught even when one occurrence is a container" {
+  local repo
+  # The headline case was closed by a leaf-path count only while BOTH
+  # occurrences were scalars; making the first one an object took it straight
+  # back out of view.
+  repo="$(write_gate '{"governance":{"note":"regulated"},"governance":"adopting","protected":["src/**"]}')"
+
+  run bash "$RESOLVER" --repo "$repo"
+
+  [ "$status" -ne 0 ]
+  grep -qF "duplicate key(s) [governance]" <<<"$output"
+}
+
+@test "REQ-644: a literal 'dials.landing' top-level key is accepted, and its own duplicate still caught" {
+  local repo out
+  # The namespace collision. Keying one accumulator by a "."-joined path made a
+  # top-level key spelled "dials.landing" indistinguishable from the real
+  # dials->landing, so this entirely clean file hard-errored. The two namespaces
+  # are now kept structurally apart — and no separator could have fixed it in
+  # general, since a JSON key may contain any character.
+  repo="$(write_gate '{"governance":"regulated","dials.landing":"x","dials":{"landing":"queue"},"protected":["src/**"]}')"
+  out="$(bash "$RESOLVER" --repo "$repo")"
+  [ "$(jq -r '.profile' <<<"$out")" = "regulated" ]
+  [ "$(jq -r '.dials.landing.value' <<<"$out")" = "queue" ]
+
+  # ...but a genuine duplicate of that same literal key is still a hard error,
+  # so the collision fix did not buy acceptance by going blind.
+  repo="$(write_gate '{"governance":"regulated","dials.landing":"x","dials.landing":"y","protected":["src/**"]}')"
+  run bash "$RESOLVER" --repo "$repo"
+  [ "$status" -ne 0 ]
+  grep -qF "duplicate key(s) [dials.landing]" <<<"$output"
+}
+
+@test "REQ-644: an empty, whitespace-only or multi-value gate.json is refused by name" {
+  local repo dir out
+
+  # `jq -e` fed NO input exits 0, so on these files every shape probe passed
+  # vacuously; the resolver failed closed only because an empty profile string
+  # matches no table entry. That is luck, not a control.
+  for body in '' '
+	'; do
+    dir="$BATS_TEST_TMPDIR/empty$RANDOM"
+    mkdir -p "$dir/.claude"
+    printf '%s' "$body" >"$dir/.claude/gate.json"
+    run bash "$RESOLVER" --repo "$dir"
+    [ "$status" -eq 1 ]
+    grep -qF "is empty or holds no JSON value" <<<"$output"
+    run bash "$RESOLVER" --validate --repo "$dir"
+    [ "$status" -eq 1 ]
+  done
+
+  # Two concatenated objects are a valid jq STREAM: only the last is read, and
+  # `jq -r '.governance'` would emit one line per value.
+  repo="$(write_gate '{"governance":"regulated","protected":["src/**"]} {"governance":"adopting","protected":["src/**"]}')"
+  run bash "$RESOLVER" --repo "$repo"
+  [ "$status" -eq 1 ]
+  grep -qF "holds 2 top-level JSON values, not one" <<<"$output"
+}
+
+@test "REQ-644: the duplicate scan stays linear — a large protected array resolves promptly" {
+  local repo big elapsed start
+  # The DoS the first detector introduced: it accumulated one key per ARRAY
+  # INDEX, and jq's persistent object update made that quadratic — a 5 MB
+  # gate.json effectively hung. Any target repo this is pointed at could hand it
+  # such a file.
+  #
+  # The size is chosen so this is a real differential rather than a bound
+  # nothing can trip: at 60k elements (~1.3 MB) the quadratic version takes
+  # ~29.7s and the linear one ~1.2s, both measured. The 20s bound therefore sits
+  # ~17x above the current cost and below the regression — generous enough not
+  # to police a few hundred milliseconds on a loaded CI box, tight enough that a
+  # return to quadratic behaviour cannot pass.
+  big="$(jq -n '{governance:"regulated", protected:[range(0;60000)|"src/dir\(.)/**"]}')"
+  repo="$(write_gate "$big")"
+
+  start=$SECONDS
+  run bash "$RESOLVER" --repo "$repo"
+  elapsed=$(( SECONDS - start ))
+  echo "elapsed: ${elapsed}s"
+
+  [ "$status" -eq 0 ]
+  [ "$elapsed" -lt 20 ]
+}
+
 @test "REQ-644: a repeated ARRAY element is not mistaken for a duplicate key" {
   local repo out
   # The control for the two tests above: the detector walks jq's --stream
@@ -501,6 +619,28 @@ PROFILES
   [ "$rc" -ne 0 ]
   grep -qF ".claude/gate.json resolves to rung R1" <<<"$out"
   grep -qF "must run at the most-governed rung" <<<"$out"
+}
+
+# @falsifies section:Governance profile (gate.json)
+@test "REQ-644: validate-config.sh fails when this repository keeps rung R3 but dials itself down underneath it" {
+  sandbox
+  local gate="$SANDBOX/.claude/gate.json"
+  local out rc
+
+  # The rung check alone could not see this: the profile stays 'regulated' (R3)
+  # while three dials are overridden below it. Each override is a deviation by
+  # construction, so an empty deviation list is what makes the R3 claim real.
+  jq '.dials = {"containment":"none","batch_approval":"auto-allowed","runtime_currency":"advisory"}' \
+    "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  rc=0; out="$(bash "$SANDBOX/scripts/validate-config.sh" 2>&1)" || rc=$?
+  echo "--- dialed down under R3: rc=$rc"
+  [ "$rc" -ne 0 ]
+  # The rung itself is still R3, so the OTHER arm must not be what fired.
+  ! grep -qF "resolves to rung R3" <<<"$out"
+  grep -qF "declares rung R3 but overrides dial(s)" <<<"$out"
+  grep -qF "cannot claim the most-governed posture one dial at a time" <<<"$out"
+  grep -qE "containment" <<<"$out"
 }
 
 # @falsifies section:Governance profile (gate.json)

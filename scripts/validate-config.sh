@@ -1206,9 +1206,25 @@ else
         # says it runs every dial at its most-governed value, and an unenforced
         # claim about a posture is the exact decay this whole mechanism exists
         # to stop. Pin the rung rather than trusting the comment.
-        if [ "$gov_file" = ".claude/gate.json" ] && [ "$gov_rung" != "R3" ]; then
-          echo "FAIL: .claude/gate.json resolves to rung $gov_rung ('$gov_profile') — this repository is the harness itself and must run at the most-governed rung (R3, 'regulated'). See docs/governance-profile.md."
-          fail=1
+        #
+        # The RUNG ALONE IS NOT ENOUGH. It names the declared profile, and a
+        # per-dial override sits underneath it: `{"governance":"regulated",
+        # "dials":{"containment":"none","batch_approval":"auto-allowed",
+        # "runtime_currency":"advisory"}}` still resolves to R3 while running
+        # nothing like R3. Each of those overrides is, by construction, a
+        # DEVIATION — so requiring the deviation list to be empty is what turns
+        # "declares the top rung" into "actually runs at the top rung", and it
+        # does so without this linter re-listing a single dial value.
+        if [ "$gov_file" = ".claude/gate.json" ]; then
+          if [ "$gov_rung" != "R3" ]; then
+            echo "FAIL: .claude/gate.json resolves to rung $gov_rung ('$gov_profile') — this repository is the harness itself and must run at the most-governed rung (R3, 'regulated'). See docs/governance-profile.md."
+            fail=1
+          fi
+          if ! jq -e '.deviations | length == 0' <<<"$gov_json" >/dev/null 2>&1; then
+            echo "FAIL: .claude/gate.json declares rung $gov_rung but overrides dial(s) [$(jq -r '.deviations | join(", ")' <<<"$gov_json")] BELOW it —"
+            echo "      the harness cannot claim the most-governed posture one dial at a time. Remove the override, or stop claiming the rung."
+            fail=1
+          fi
         fi
       fi
     else

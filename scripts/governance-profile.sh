@@ -423,6 +423,32 @@ if [ -e "$gate_file" ]; then
   jq empty "$gate_file" >/dev/null 2>&1 \
     || fatal "$(san_path "$gate_file") is not valid JSON — a posture cannot be resolved from a file the gate itself cannot parse"
 
+  # EXACTLY ONE top-level JSON value, checked before any shape probe.
+  #
+  # `jq -e` fed NO input at all exits 0 — there is no last output value for it
+  # to judge — and `jq empty` likewise accepts a 0-byte or whitespace-only file
+  # (it contains no JSON value, so nothing fails to parse). Every probe below
+  # (type == "object", has(...), the dial reads) therefore passes VACUOUSLY on
+  # such a file. It still failed closed today, but only by luck: the empty
+  # profile string happens to match no entry in the table. Luck is not a
+  # control — the next probe added here would inherit the hole.
+  #
+  # The same count also refuses a file holding SEVERAL concatenated values
+  # ({...} {...}), which jq accepts as a stream: `jq -r '.governance'` then
+  # prints one line per value, which is a second way for a file to not read the
+  # way it resolves. It was previously reported as a "duplicate key", which is
+  # true of the stream but not a useful thing to tell an operator.
+  gate_values=0
+  if ! gate_values="$(jq -s 'length' "$gate_file" 2>/dev/null)"; then
+    fatal "$(san_path "$gate_file") could not be counted as JSON values — refusing to resolve a posture from it"
+  fi
+  if [ "$gate_values" -eq 0 ]; then
+    fatal "$(san_path "$gate_file") is empty or holds no JSON value — a posture cannot be resolved from a file that declares nothing (remove the file to be treated as ungated, or write a declaration)"
+  fi
+  if [ "$gate_values" -gt 1 ]; then
+    fatal "$(san_path "$gate_file") holds $gate_values top-level JSON values, not one — only the last would be read, so the file does not resolve the way it reads"
+  fi
+
   # Structure BEFORE indexing. `[1,2,3]` is valid JSON: every `has(...)` probe
   # below would raise a jq error rather than return false, which the probes'
   # `2>&1` silencing then turned into "key absent" for --validate (exit 0 on a
@@ -441,16 +467,43 @@ if [ -e "$gate_file" ]; then
   # guess at.
   #
   # Detected over jq's --stream event sequence, which (unlike a parsed object)
-  # still contains BOTH occurrences: every leaf event is [path, value], so a
-  # path seen more than once is a duplicated key. `-r` is load-bearing — without
-  # it the empty result comes back as a quoted "" and every file looks
-  # duplicated. SCOPE, stated honestly: paths of depth 1 and 2, which covers
-  # every key this resolver reads (top level and `dials.*`); a duplicate nested
-  # three levels deep is not part of gate.json's schema and is not detected.
+  # still contains BOTH occurrences. `-r` is load-bearing — without it the empty
+  # result comes back as a quoted "" and every file looks duplicated.
+  #
+  # Counting must be per KEY OCCURRENCE, not per leaf path. The first version of
+  # this guard counted leaf events, which made duplicate CONTAINER keys with
+  # DISJOINT children invisible — each child leaf appears exactly once, so
+  #   {"dials":{"adoption":"enforce","coverage":"gate"},"dials":{"landing":"queue"}}
+  # counted nothing twice while jq kept only the last container and dropped both
+  # tightenings. The same gap hid a duplicated `protected` (the last, empty one
+  # wins, so the repo silently reads as ungated and even the gated-R1 warning
+  # goes quiet) and a duplicated `governance` where one occurrence is an object.
+  # An occurrence is therefore counted off the CLOSE event a container emits —
+  # `[path]`, whose path is that of its last child — together with the scalar
+  # leaf events, so a key is counted once whatever its value's shape.
+  #
+  # TWO ACCUMULATORS, not one keyed by a joined path. Joining with "." made a
+  # literal top-level key named "dials.landing" collide with the real
+  # dials→landing, hard-erroring a perfectly clean file. No separator can fix
+  # that in general — a JSON key may contain any character, including whichever
+  # separator is chosen — so the namespaces are kept structurally apart instead.
+  #
+  # SCOPE, stated honestly: top-level keys, and `dials.*`. That is exactly what
+  # this resolver reads. Scoping depth 2 to `dials` is deliberate: counting every
+  # depth-2 key would refuse files over duplicates in parts of gate.json this
+  # resolver has no opinion about. Cost is O(distinct keys), not O(array
+  # elements) — the per-index accumulator the first version built made a 1.3 MB
+  # gate.json take 28s and a 5 MB one effectively hang, which is a denial of
+  # service reachable from any target repo this is pointed at.
   if ! dup_keys="$(jq -rn --stream '
-        reduce (inputs | select(length == 2) | .[0] | select(length <= 2)) as $p
-          ({}; .[$p | map(tostring) | join(".")] += 1)
-        | to_entries | map(select(.value > 1) | .key) | join(", ")' \
+        def occ($depth): select((length == 2 and (.[0]|length) == $depth)
+                             or (length == 1 and (.[0]|length) == $depth + 1));
+        reduce (inputs | (occ(1) | ["top", .[0][0]]),
+                         (occ(2) | select(.[0][0] == "dials") | ["dials", .[0][1]])) as $k
+          ({}; .[$k[0]][$k[1]] += 1)
+        | [ (.top   // {} | to_entries | map(select(.value > 1) | .key)),
+            (.dials // {} | to_entries | map(select(.value > 1) | "dials." + .key)) ]
+        | add | join(", ")' \
         "$gate_file" 2>/dev/null)"; then
     fatal "$(san_path "$gate_file") could not be scanned for duplicate keys — refusing to resolve a posture from it"
   fi
