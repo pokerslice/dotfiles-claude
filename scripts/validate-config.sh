@@ -1180,13 +1180,37 @@ else
     bash "$GOVERNANCE_RESOLVER" --validate --require-governance --gate-file "$1" 2>&1
   }
 
+  # The resolve call's EXIT STATUS and its output are both checked. The first
+  # cut of this arm captured the JSON and read `.profile` out of it without
+  # testing either, which made the whole section a rubber stamp: a resolver
+  # replaced by `exit 0` with empty stdout printed two cheerful `ok:` lines
+  # naming an empty profile at an empty rung. A gate that delegates its
+  # judgement has to verify the delegate actually answered.
   for gov_file in templates/gate.json.example .claude/gate.json; do
     if [ ! -f "$gov_file" ]; then
       echo "FAIL: $gov_file not found — it must declare a governance profile"
       fail=1
     elif gov_out="$(governance_declaration_valid "$gov_file")"; then
-      gov_profile="$(bash "$GOVERNANCE_RESOLVER" --gate-file "$gov_file" 2>/dev/null)"
-      echo "ok:   $gov_file declares governance profile '$(jq -r '.profile' <<<"$gov_profile")' (rung $(jq -r '.rung' <<<"$gov_profile")) and every dial override it sets is one the resolver accepts"
+      gov_rc=0
+      gov_json="$(bash "$GOVERNANCE_RESOLVER" --gate-file "$gov_file" 2>&1)" || gov_rc=$?
+      gov_profile="$(jq -r '.profile // empty' <<<"$gov_json" 2>/dev/null)"
+      gov_rung="$(jq -r '.rung // empty' <<<"$gov_json" 2>/dev/null)"
+      if [ "$gov_rc" -ne 0 ] || [ -z "$gov_profile" ] || [ -z "$gov_rung" ]; then
+        echo "FAIL: $gov_file: $GOVERNANCE_RESOLVER returned no resolved posture (exit $gov_rc, profile='$gov_profile', rung='$gov_rung')."
+        echo "      This section delegates its judgement to the resolver, so a resolver that answers nothing must fail the build, never pass it."
+        printf '%s\n' "$gov_json" | sed 's/^/      /'
+        fail=1
+      else
+        echo "ok:   $gov_file declares governance profile '$gov_profile' (rung $gov_rung) and every dial override it sets is one the resolver accepts"
+        # This repository IS the harness: its own comment in .claude/gate.json
+        # says it runs every dial at its most-governed value, and an unenforced
+        # claim about a posture is the exact decay this whole mechanism exists
+        # to stop. Pin the rung rather than trusting the comment.
+        if [ "$gov_file" = ".claude/gate.json" ] && [ "$gov_rung" != "R3" ]; then
+          echo "FAIL: .claude/gate.json resolves to rung $gov_rung ('$gov_profile') — this repository is the harness itself and must run at the most-governed rung (R3, 'regulated'). See docs/governance-profile.md."
+          fail=1
+        fi
+      fi
     else
       echo "FAIL: $gov_file carries an invalid governance declaration:"
       printf '%s\n' "$gov_out" | sed 's/^/      /'

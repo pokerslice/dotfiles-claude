@@ -107,6 +107,8 @@ section:Hook commands resolve in the real hook env (AB#535: \$CLAUDE_CONFIG_DIR 
 section:Gate configuration (.claude/gate.json)|covered|tests/requirements/req-481.bats|validate-config.sh fails when gate.json verify_allowlist is not an array of strings
 section:Governance profile (gate.json)|covered|tests/harness/governance-profile.bats|validate-config.sh fails when the shipped gate template declares a profile the resolver does not know
 section:Governance profile (gate.json)|covered|tests/harness/governance-profile.bats|validate-config.sh fails when the documented dial table has drifted from the resolver
+section:Governance profile (gate.json)|covered|tests/harness/governance-profile.bats|validate-config.sh fails when the resolver answers nothing (rubber-stamp control)
+section:Governance profile (gate.json)|covered|tests/harness/governance-profile.bats|validate-config.sh fails when this repository's own gate.json leaves the most-governed rung
 section:Test-name @verifies contract (record-verification.sh parser)|covered|tests/requirements/req-481.bats|validate-config.sh fails when an @test name under tests/requirements contains a hash character
 section:Test-name TAP-comment contract (record-verification.sh parser)|covered|scripts/validate-config.sh|negative control — bats_test_names/test_name_has_hash catch a fixture test name containing '#', confirming the TAP-comment scan above has teeth
 section:Shipped scripts parse under the local /bin/bash (bash-3.2 class gate)|covered|scripts/validate-config.sh|negative control — /bin/bash (3.x) rejects an apostrophe-in-comment-inside-\$(...) fixture, confirming the gate above has teeth here

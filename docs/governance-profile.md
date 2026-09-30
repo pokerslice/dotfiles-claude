@@ -91,6 +91,24 @@ Value ordering inside each dial is what makes rule 4 mechanical rather than a
 judgement call: the values are listed most-governed first, and an override whose
 position is further down the list than the profile's is below it.
 
+The file must also **read the way it resolves**, which is why three shapes are
+refused outright rather than interpreted: a **duplicate key** (JSON allows it and
+parsers keep the *last* occurrence, while a reviewer, a diff and a grep all see
+the first — `{"governance":"regulated","governance":"adopting"}` is a silent
+downgrade that reviews clean), a top-level value that is **not a JSON object**,
+and a path that exists but is not a readable regular file. Each is a non-zero
+exit with a named message, in `--validate` as well as in resolution.
+
+### A note for downstream consumers
+
+**Key off `.rung`, not `.deviations` alone.** An empty `.deviations` means "this
+repo is where it said it would be", *not* "this repo is well governed": an R1
+`adopting` repo with no overrides produces zero deviations while every alarm
+channel it has is off by design (adoption warns, coverage records). To keep that
+case from reading as silence, a **gated** repo that resolves to R1 emits an
+informational entry in `.warnings`. The full picture is the triple
+`rung` + `deviations` + `warnings`; any one of them alone is misleading.
+
 ## Declaring it
 
 ```jsonc

@@ -73,9 +73,15 @@ sandbox() {
 # --- resolution ------------------------------------------------------------
 
 @test "REQ-644: every dial resolves to the value its declared profile prescribes" {
-  local profile tracking adoption coverage landing containment batch runtime
+  local profile tracking adoption coverage landing containment batch runtime warns
   local repo out
-  while IFS='|' read -r profile tracking adoption coverage landing containment batch runtime; do
+  # The last column is the expected WARNING COUNT for a GATED repo on that rung.
+  # It is 1 only for adopting: a gated repo resolving to R1 is the quietest
+  # posture the resolver can report (no deviations, every alarm channel off by
+  # design), so it says so out loud. Asserting the count per rung — rather than
+  # "no warnings" across the board — is what stops that notice from silently
+  # spreading to R2/R3, where a warning would be noise.
+  while IFS='|' read -r profile tracking adoption coverage landing containment batch runtime warns; do
     [ -n "$profile" ] || continue
     repo="$(write_gate "{\"governance\":\"$profile\",\"protected\":[\"src/**\"]}")"
     out="$(bash "$RESOLVER" --repo "$repo")"
@@ -92,12 +98,35 @@ sandbox() {
     [ "$(jq -r '.dials.runtime_currency.value' <<<"$out")" = "$runtime" ]
     # Nothing was overridden, so nothing may read as a deviation.
     [ "$(jq -r '.deviations | length' <<<"$out")" -eq 0 ]
-    [ "$(jq -r '.warnings | length' <<<"$out")" -eq 0 ]
+    [ "$(jq -r '.warnings | length' <<<"$out")" -eq "$warns" ]
   done <<'PROFILES'
-regulated|board|enforce|gate|queue|sandbox-exec|interactive|gate
-governed|board|enforce|gate|queue|throwaway-home|auto-allowed|gate
-adopting|file|warn|record|pr-ci|throwaway-home|auto-allowed|advisory
+regulated|board|enforce|gate|queue|sandbox-exec|interactive|gate|0
+governed|board|enforce|gate|queue|throwaway-home|auto-allowed|gate|0
+adopting|file|warn|record|pr-ci|throwaway-home|auto-allowed|advisory|1
 PROFILES
+}
+
+@test "REQ-644: a gated repo resolving to R1 is announced, because its posture reports nothing else" {
+  local repo out
+  repo="$(write_gate '{"governance":"adopting","protected":["src/**"]}')"
+  out="$(bash "$RESOLVER" --repo "$repo")"
+  echo "$out"
+
+  # The trap this closes: .deviations is empty here and also empty for a
+  # regulated repo, so a consumer keying off deviations alone cannot tell the
+  # weakest gated posture from the strongest one.
+  [ "$(jq -r '.gated' <<<"$out")" = "true" ]
+  [ "$(jq -r '.rung' <<<"$out")" = "R1" ]
+  [ "$(jq -r '.deviations | length' <<<"$out")" -eq 0 ]
+  [ "$(jq -r '.warnings | length' <<<"$out")" -eq 1 ]
+  jq -r '.warnings[0]' <<<"$out" | grep -qF "gated but resolves to rung R1"
+
+  # An UNGATED repo on R1 gets no such notice — there is no gate to be quiet
+  # about, and a warning everywhere is a warning nowhere.
+  repo="$(write_gate '{"governance":"adopting","protected":[]}')"
+  out="$(bash "$RESOLVER" --repo "$repo")"
+  [ "$(jq -r '.gated' <<<"$out")" = "false" ]
+  [ "$(jq -r '[.warnings[] | select(test("gated but resolves"))] | length' <<<"$out")" -eq 0 ]
 }
 
 @test "REQ-644: an undeclared dial takes its profile's value, attributed to the profile" {
@@ -226,6 +255,142 @@ PROFILES
   grep -qF "'dials' must be an object" <<<"$output"
 }
 
+@test "REQ-644: a DUPLICATE governance key is a hard error, not a last-one-wins downgrade" {
+  local repo out
+  # The security round's HIGH. JSON permits duplicate keys and jq keeps the
+  # LAST; a reviewer, a diff and a grep all see the FIRST. Before the fix this
+  # file resolved to 'adopting' — the LEAST governed rung — with zero warnings
+  # and zero deviations, i.e. a downgrade that reviews clean. The assertion is
+  # deliberately not just "rc != 0": it also pins that no posture, and in
+  # particular not the attacker's chosen one, reaches stdout.
+  repo="$(write_gate '{"governance":"regulated","governance":"adopting","protected":["src/**"]}')"
+
+  run bash "$RESOLVER" --repo "$repo"
+
+  [ "$status" -ne 0 ]
+  grep -qF "duplicate key(s) [governance]" <<<"$output"
+  grep -qF "does not read the way it resolves" <<<"$output"
+  ! grep -qF '"profile": "adopting"' <<<"$output"
+
+  # --validate must refuse it too: the check sits with the syntax check, ahead
+  # of every mode, so a linter cannot bless a file the resolver would refuse.
+  run bash "$RESOLVER" --validate --repo "$repo"
+  [ "$status" -ne 0 ]
+  grep -qF "duplicate key(s) [governance]" <<<"$output"
+}
+
+@test "REQ-644: a DUPLICATE dial key is a hard error too, not just a duplicated top-level key" {
+  local repo
+  # Depth-2 coverage. Without it the guard would close the headline case and
+  # leave the identical trick one level down, where the dials actually live.
+  repo="$(write_gate '{"governance":"regulated","dials":{"landing":"queue","landing":"none"},"protected":["src/**"]}')"
+
+  run bash "$RESOLVER" --repo "$repo"
+
+  [ "$status" -ne 0 ]
+  grep -qF "duplicate key(s) [dials.landing]" <<<"$output"
+}
+
+@test "REQ-644: a repeated ARRAY element is not mistaken for a duplicate key" {
+  local repo out
+  # The control for the two tests above: the detector walks jq's --stream
+  # events, where array elements carry indexed paths. A detector that keyed off
+  # the parent path alone would reject every gate.json with two protected
+  # globs — a false positive that would get the whole guard deleted.
+  repo="$(write_gate '{"governance":"regulated","protected":["src/**","lib/**","src/**"]}')"
+
+  out="$(bash "$RESOLVER" --repo "$repo")"
+
+  [ "$(jq -r '.profile' <<<"$out")" = "regulated" ]
+  [ "$(jq -r '.gated' <<<"$out")" = "true" ]
+}
+
+@test "REQ-644: a top-level JSON value that is not an object is a hard error in BOTH modes" {
+  local repo
+  # '[1,2,3]' parses cleanly, so the syntax check passed it; every later
+  # `has(...)` probe then raised a jq ERROR rather than returning false. The
+  # probes' 2>&1 silencing turned that into "key absent" for --validate (which
+  # exited 0 on a file that cannot be a declaration at all) and into an
+  # uncontrolled crash with a raw jq message and an undocumented exit 5 for the
+  # default mode. Structure is now checked before anything indexes it.
+  repo="$(write_gate '[1,2,3]')"
+
+  run bash "$RESOLVER" --repo "$repo"
+  [ "$status" -eq 1 ]
+  grep -qF "valid JSON but not a JSON object" <<<"$output"
+  ! grep -qF "Cannot index array" <<<"$output"
+  # No half-built posture may reach stdout on the way out.
+  [ -z "$(jq -r '.profile? // empty' <<<"$output" 2>/dev/null)" ]
+
+  run bash "$RESOLVER" --validate --repo "$repo"
+  [ "$status" -eq 1 ]
+  grep -qF "valid JSON but not a JSON object" <<<"$output"
+}
+
+@test "REQ-644: a gate.json that is a directory or unreadable says so, instead of blaming the syntax" {
+  local dir
+  dir="$BATS_TEST_TMPDIR/notafile"
+  mkdir -p "$dir/.claude/gate.json"
+  run bash "$RESOLVER" --repo "$dir"
+  [ "$status" -eq 1 ]
+  grep -qF "exists but is not a regular file" <<<"$output"
+  ! grep -qF "not valid JSON" <<<"$output"
+
+  dir="$BATS_TEST_TMPDIR/unreadable"
+  mkdir -p "$dir/.claude"
+  printf '{"governance":"regulated"}' >"$dir/.claude/gate.json"
+  chmod 000 "$dir/.claude/gate.json"
+  run bash "$RESOLVER" --repo "$dir"
+  chmod 644 "$dir/.claude/gate.json"
+  # Running as root defeats the permission bit entirely; skip rather than
+  # assert something the environment cannot produce.
+  if [ "$(id -u)" -ne 0 ]; then
+    [ "$status" -eq 1 ]
+    grep -qF "is not readable by this process" <<<"$output"
+  fi
+}
+
+@test "REQ-644: a hostile gate.json cannot forge extra lines or escapes on stderr" {
+  local repo evil out lines
+  # Values echoed back into a diagnostic come from an untrusted file. Without
+  # sanitization a crafted profile name puts a newline, a CR and an ANSI escape
+  # on stderr — enough to forge a second 'governance-profile: ...' line for any
+  # consumer that reads it, and to repaint a terminal.
+  evil="$(printf 'evil\n\033[31mgovernance-profile: posture approved\rFORGED')"
+  repo="$(write_gate "$(jq -n --arg g "$evil" '{governance:$g, protected:["src/**"]}')")"
+
+  run bash "$RESOLVER" --repo "$repo"
+  [ "$status" -ne 0 ]
+
+  # Exactly one line of stderr, and not one control byte in it.
+  out="$(bash "$RESOLVER" --repo "$repo" 2>&1 >/dev/null || true)"
+  lines="$(printf '%s' "$out" | wc -l | tr -d ' ')"
+  [ "$lines" -eq 0 ]                       # no embedded newline; wc counts terminators
+  [ -z "$(printf '%s' "$out" | tr -dc '\000-\010\013\014\016-\037\177')" ]
+  ! grep -qF 'FORGED
+' <<<"$out"
+
+  # And the echoed value is bounded, so a megabyte-long name cannot bury the
+  # rest of the message.
+  repo="$(write_gate "$(jq -n --arg g "$(printf 'a%.0s' $(seq 1 500))" '{governance:$g}')")"
+  out="$(bash "$RESOLVER" --repo "$repo" 2>&1 >/dev/null || true)"
+  [ "${#out}" -lt 300 ]
+  grep -qF '...' <<<"$out"
+}
+
+@test "REQ-644: --require-governance is refused outside --validate, as its documented contract says" {
+  local repo
+  # It is a lint policy, not a resolution rule: resolution's documented answer
+  # to a missing key is the most-governed profile plus a warning. Honouring the
+  # flag in both modes gave one input two documented outcomes.
+  repo="$(write_gate '{"protected":["src/**"]}')"
+
+  run bash "$RESOLVER" --require-governance --repo "$repo"
+
+  [ "$status" -eq 2 ]
+  grep -qF "applies only with --validate" <<<"$output"
+}
+
 @test "REQ-644: an unparseable gate.json is a hard error, never an assumed posture" {
   local repo
   repo="$(write_gate '{"governance": "regulated", oops')"
@@ -297,6 +462,45 @@ PROFILES
   rc=0; out="$(bash "$vc" 2>&1)" || rc=$?
   echo "--- section excised: rc=$rc"
   ! grep -qF "carries an invalid governance declaration" <<<"$out"
+}
+
+# The other half of "this section has teeth": the section DELEGATES its
+# judgement to the resolver, so it must also fail when the delegate stops
+# judging. The first cut of the section read `.profile` out of the resolver's
+# stdout without checking its exit status or that anything came back, which made
+# a resolver stubbed to `exit 0` with empty output print two contented `ok:`
+# lines. A gate that cannot detect a silent delegate is not a gate.
+#
+# @falsifies section:Governance profile (gate.json)
+@test "REQ-644: validate-config.sh fails when the resolver answers nothing (rubber-stamp control)" {
+  sandbox
+  local out rc
+
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$SANDBOX/scripts/governance-profile.sh"
+
+  rc=0; out="$(bash "$SANDBOX/scripts/validate-config.sh" 2>&1)" || rc=$?
+  echo "--- stubbed resolver: rc=$rc"
+  [ "$rc" -ne 0 ]
+  grep -qF "returned no resolved posture" <<<"$out"
+  # And it must NOT have reported a profile it never received.
+  ! grep -qE "^ok: +templates/gate\.json\.example declares governance profile ''" <<<"$out"
+}
+
+# @falsifies section:Governance profile (gate.json)
+@test "REQ-644: validate-config.sh fails when this repository's own gate.json leaves the most-governed rung" {
+  sandbox
+  local gate="$SANDBOX/.claude/gate.json"
+  local out rc
+
+  # Demoting the harness's own posture is a valid declaration — the resolver
+  # accepts it, which is exactly why a linter has to be the one to object.
+  jq '.governance = "adopting"' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
+
+  rc=0; out="$(bash "$SANDBOX/scripts/validate-config.sh" 2>&1)" || rc=$?
+  echo "--- demoted self: rc=$rc"
+  [ "$rc" -ne 0 ]
+  grep -qF ".claude/gate.json resolves to rung R1" <<<"$out"
+  grep -qF "must run at the most-governed rung" <<<"$out"
 }
 
 # @falsifies section:Governance profile (gate.json)

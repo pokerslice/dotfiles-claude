@@ -81,6 +81,22 @@ both run against intuition:
   deliberately the most inconvenient outcome, so the declaration gets made
   rather than skipped.
 
+**A rung above R1 must be reconciled with step 4 in the same breath.** Both
+`governed` and `regulated` prescribe `landing: queue`, and that resolves as an
+ordinary profile-sourced value — **no** deviation, because the repo asked for
+that rung. Step 4 forbids provisioning the integration queue at onboarding
+(AB#666), so such a declaration would promise a landing route the repo cannot
+take, and nothing in the resolved posture would say so. Set the dial explicitly
+instead:
+
+```json
+{ "governance": "governed", "dials": { "landing": "pr-ci" } }
+```
+
+That is below the profile, so it surfaces as a **deviation** — the correct,
+visible outcome: at R2 on every dial *except* the one queue adoption has not
+yet earned.
+
 Confirm what the target repo actually resolves to before moving on. The resolver
 lives in the harness checkout (it is not projected into `~/.claude`), and takes
 the target repo as an argument:

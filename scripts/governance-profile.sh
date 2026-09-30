@@ -44,12 +44,35 @@
 # changes. docs/governance-profile.md carries a GENERATED block rendered by
 # `--print-table` for the same reason.
 #
+# WHAT THIS SCRIPT TRUSTS. A gate.json is UNTRUSTED INPUT: it is tracked in a
+# repository this resolver may be pointed at, and the whole point of reading it
+# is to decide how much governance applies. Three consequences are wired in
+# below rather than left to a caller:
+#   * The file must READ THE WAY IT RESOLVES. JSON permits duplicate object
+#     keys; jq (like most parsers) keeps the LAST one, while a human, a diff
+#     and a grep all see the FIRST. `{"governance":"regulated","governance":
+#     "adopting"}` therefore resolved to the LEAST governed rung with zero
+#     warnings and zero deviations — a silent downgrade that reviews clean.
+#     Duplicate keys are refused outright (AB#646 security round, HIGH).
+#   * Structure is checked before it is indexed. A top-level array is valid
+#     JSON; indexing it crashed jq mid-resolve with a raw parser error and an
+#     undocumented exit status, and `--validate` ACCEPTED it, because the shape
+#     probes were `>/dev/null 2>&1`-silenced and a jq error is not a `false`.
+#   * STDERR IS A CONTRACT, not a debug channel: exactly one line per message,
+#     printable characters only, every interpolated value bounded in length.
+#     Values echoed back out of a hostile gate.json would otherwise carry
+#     newlines, CR or ANSI escapes into whatever reads this resolver's stderr,
+#     which is a message-forgery primitive for every future consumer.
+#
 # Usage:
 #   governance-profile.sh [--repo <dir>] [--gate-file <path>]
 #       Resolve and print the posture as JSON on stdout.
 #   governance-profile.sh --validate [--require-governance] [--repo <dir>|--gate-file <path>]
 #       Validate the declaration only. Silent + exit 0 when valid; a named
-#       message on stderr + exit 1 when not.
+#       message on stderr + exit 1 when not. --require-governance additionally
+#       refuses a file with no `governance` key, and is accepted ONLY with
+#       --validate (it is a lint policy, not a resolution rule: resolution's
+#       answer to a missing key is the most-governed profile plus a warning).
 #   governance-profile.sh --print-table
 #       Render the authoritative dial/profile tables as markdown (the generated
 #       block in docs/governance-profile.md).
@@ -77,8 +100,52 @@ GOVERNANCE_PROFILES='regulated|R3|tracking=board,adoption=enforce,coverage=gate,
 governed|R2|tracking=board,adoption=enforce,coverage=gate,landing=queue,containment=throwaway-home,batch_approval=auto-allowed,runtime_currency=gate|most-governed except that a trusted operator may run batches unattended and accept a throwaway-home containment floor
 adopting|R1|tracking=file,adoption=warn,coverage=record,landing=pr-ci,containment=throwaway-home,batch_approval=auto-allowed,runtime_currency=advisory|the fresh-onboarding rung: gates announce rather than deny, evidence is recorded rather than required, and landing is a PR plus required checks'
 
-fatal() { printf 'governance-profile: %s\n' "$1" >&2; exit 1; }
-usage_error() { printf 'governance-profile: %s\n' "$1" >&2; exit 2; }
+# san <string> — render an UNTRUSTED value safe to put in a diagnostic: every
+# control character removed (so nothing can inject a second line, return the
+# cursor, or start an ANSI escape) and the result bounded to 80 characters.
+#
+# The deleted set is ALL of \000-\037 plus \177, deliberately including TAB, LF
+# and CR. An earlier draft of this guard kept those three; LF and CR are
+# precisely the bytes that let a crafted profile name forge an extra
+# "governance-profile: ..." line on stderr, so keeping them would have left the
+# hole the guard exists to close. A value that was cut is marked, so a truncated
+# string can never be mistaken for the real one.
+san() {
+  local s cut
+  s="$(printf '%s' "$1" | tr -d '\000-\037\177')"
+  cut="$(printf '%s' "$s" | cut -c1-80)"
+  if [ "${#s}" -gt "${#cut}" ]; then
+    printf '%s...' "$cut"
+  else
+    printf '%s' "$cut"
+  fi
+}
+
+# san_path <path> — same control-character guarantee, but bounded from the LEFT.
+# A path's informative end is its TAIL: head-truncating one at 80 characters
+# turned ".../some/deep/worktree/.claude/gate.json" into ".../some/deep/wor..."
+# and told the operator nothing about which file was rejected (caught by this
+# file's own gated-no-profile test, which stopped being able to find
+# "gate.json" in the message). The security property — not one control byte
+# reaches stderr — is identical; only the direction of the bound differs.
+san_path() {
+  local s n
+  s="$(printf '%s' "$1" | tr -d '\000-\037\177')"
+  n=120
+  if [ "${#s}" -gt "$n" ]; then
+    printf '...%s' "$(printf '%s' "$s" | cut -c"$(( ${#s} - n + 1 ))-")"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+# fatal/usage_error strip control characters from the ASSEMBLED message too —
+# belt and braces, so a future caller that forgets san() on a new interpolation
+# still cannot emit a second line — but they do NOT truncate: the static parts
+# of these messages are trusted and are the part that tells an operator what to
+# do. Bounding is san()'s job, applied per UNTRUSTED value at each call site.
+fatal() { printf 'governance-profile: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177')" >&2; exit 1; }
+usage_error() { printf 'governance-profile: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177')" >&2; exit 2; }
 
 # -----------------------------------------------------------------------------
 # Table accessors — every consumer (resolution, validation, rendering and the
@@ -305,6 +372,17 @@ if [ -n "$repo_dir" ] && [ -n "$gate_file" ]; then
   usage_error "--repo and --gate-file are mutually exclusive"
 fi
 
+# --require-governance is a LINT policy ("this particular file must declare"),
+# not a resolution rule. Resolution's answer to a missing key is fixed and
+# documented — the most-governed profile plus a named warning — so a flag that
+# turned that into a hard error in the default mode would give the same input
+# two different documented outcomes depending on an argument. Accept it only
+# where the usage block says it applies, rather than quietly honouring it
+# somewhere the contract does not mention.
+if [ "$require_governance" -eq 1 ] && [ "$mode" != "validate" ]; then
+  usage_error "--require-governance applies only with --validate (resolution answers a missing 'governance' key with the most-governed profile and a warning, by design)"
+fi
+
 table_integrity || exit 1
 
 if [ "$mode" = "print-table" ]; then
@@ -330,8 +408,56 @@ present=false
 gated=false
 if [ -e "$gate_file" ]; then
   present=true
+
+  # Distinguish the ways a path can exist but not be readable as a declaration.
+  # Folding these into "is not valid JSON" sent an operator to look for a syntax
+  # error in a file that was actually a directory, or that the process simply
+  # could not open.
+  if [ ! -f "$gate_file" ]; then
+    fatal "$(san_path "$gate_file") exists but is not a regular file — a posture cannot be resolved from it"
+  fi
+  if [ ! -r "$gate_file" ]; then
+    fatal "$(san_path "$gate_file") is not readable by this process — a posture cannot be resolved from a file that cannot be opened"
+  fi
+
   jq empty "$gate_file" >/dev/null 2>&1 \
-    || fatal "$gate_file is not valid JSON — a posture cannot be resolved from a file the gate itself cannot parse"
+    || fatal "$(san_path "$gate_file") is not valid JSON — a posture cannot be resolved from a file the gate itself cannot parse"
+
+  # Structure BEFORE indexing. `[1,2,3]` is valid JSON: every `has(...)` probe
+  # below would raise a jq error rather than return false, which the probes'
+  # `2>&1` silencing then turned into "key absent" for --validate (exit 0 on a
+  # file that cannot be a declaration) and into an uncontrolled mid-resolve
+  # crash with a raw jq message for the default mode.
+  jq -e 'type == "object"' "$gate_file" >/dev/null 2>&1 \
+    || fatal "$(san_path "$gate_file") is valid JSON but not a JSON object — a posture cannot be resolved from it"
+
+  # DUPLICATE KEYS — the silent-downgrade hole (AB#646 security round, HIGH).
+  # JSON permits them and jq keeps the LAST occurrence, while a reviewer reading
+  # the file, a diff and a grep all see the FIRST. So
+  # {"governance":"regulated","governance":"adopting"} resolved as 'adopting' —
+  # the least governed rung — with no warning and no deviation, and the file
+  # looked strict to every human who checked it. Refuse the file instead of
+  # picking a winner: there is no reading of a duplicated key that is safe to
+  # guess at.
+  #
+  # Detected over jq's --stream event sequence, which (unlike a parsed object)
+  # still contains BOTH occurrences: every leaf event is [path, value], so a
+  # path seen more than once is a duplicated key. `-r` is load-bearing — without
+  # it the empty result comes back as a quoted "" and every file looks
+  # duplicated. SCOPE, stated honestly: paths of depth 1 and 2, which covers
+  # every key this resolver reads (top level and `dials.*`); a duplicate nested
+  # three levels deep is not part of gate.json's schema and is not detected.
+  if ! dup_keys="$(jq -rn --stream '
+        reduce (inputs | select(length == 2) | .[0] | select(length <= 2)) as $p
+          ({}; .[$p | map(tostring) | join(".")] += 1)
+        | to_entries | map(select(.value > 1) | .key) | join(", ")' \
+        "$gate_file" 2>/dev/null)"; then
+    fatal "$(san_path "$gate_file") could not be scanned for duplicate keys — refusing to resolve a posture from it"
+  fi
+  if [ -n "$dup_keys" ]; then
+    fatal "$(san_path "$gate_file"): duplicate key(s) [$(san "$dup_keys")] — the last occurrence silently wins, so the file does not read the way it resolves; remove the duplicate rather than relying on parser order"
+  fi
+
   if jq -e '(.protected? // []) | (type == "array") and (length > 0)' "$gate_file" >/dev/null 2>&1; then
     gated=true
   fi
@@ -344,23 +470,23 @@ profile=""
 profile_source="declared"
 if [ "$present" = true ] && jq -e 'has("governance")' "$gate_file" >/dev/null 2>&1; then
   jq -e '.governance | type == "string"' "$gate_file" >/dev/null 2>&1 \
-    || fatal "$gate_file: 'governance' must be a string naming a profile ($(profile_names | tr '\n' ' '))"
+    || fatal "$(san_path "$gate_file"): 'governance' must be a string naming a profile ($(profile_names | tr '\n' ' '))"
   profile="$(jq -r '.governance' "$gate_file")"
   if ! profile_field "$profile" 2 >/dev/null; then
-    fatal "$gate_file: unknown governance profile '$profile' — declared profiles are: $(profile_names | tr '\n' ' ')"
+    fatal "$(san_path "$gate_file"): unknown governance profile '$(san "$profile")' — declared profiles are: $(profile_names | tr '\n' ' ')"
   fi
 else
   profile="$(most_governed_profile)"
   profile_source="default-most-governed"
   if [ "$present" != true ]; then
-    add_warning "no $gate_file: this repo is ungated (rung R0) and declares no governance profile; dials resolve as '$profile' so nothing defaults to a lower posture"
+    add_warning "no $(san_path "$gate_file"): this repo is ungated (rung R0) and declares no governance profile; dials resolve as '$profile' so nothing defaults to a lower posture"
   elif [ "$gated" = true ]; then
-    add_warning "$gate_file declares protected paths but no 'governance' profile: resolving as the most-governed profile '$profile'. Declare one explicitly."
+    add_warning "$(san_path "$gate_file") declares protected paths but no 'governance' profile: resolving as the most-governed profile '$profile'. Declare one explicitly."
   else
-    add_warning "$gate_file declares no protected paths and no 'governance' profile: this repo is ungated (rung R0); dials resolve as '$profile' so nothing defaults to a lower posture"
+    add_warning "$(san_path "$gate_file") declares no protected paths and no 'governance' profile: this repo is ungated (rung R0); dials resolve as '$profile' so nothing defaults to a lower posture"
   fi
   if [ "$require_governance" -eq 1 ]; then
-    fatal "$gate_file: no 'governance' key — this file must declare a profile explicitly ($(profile_names | tr '\n' ' '))"
+    fatal "$(san_path "$gate_file"): no 'governance' key — this file must declare a profile explicitly ($(profile_names | tr '\n' ' '))"
   fi
 fi
 
@@ -369,17 +495,17 @@ fi
 # a dial was set when it never was.
 if [ "$present" = true ] && jq -e 'has("dials")' "$gate_file" >/dev/null 2>&1; then
   jq -e '.dials | type == "object"' "$gate_file" >/dev/null 2>&1 \
-    || fatal "$gate_file: 'dials' must be an object of <dial>: <value> overrides"
+    || fatal "$(san_path "$gate_file"): 'dials' must be an object of <dial>: <value> overrides"
   while IFS= read -r key; do
     case "$key" in '') continue ;; esac
     if ! dial_values "$key" >/dev/null; then
-      fatal "$gate_file: unknown dial '$key' — declared dials are: $(dial_names | tr '\n' ' ')"
+      fatal "$(san_path "$gate_file"): unknown dial '$(san "$key")' — declared dials are: $(dial_names | tr '\n' ' ')"
     fi
     jq -e --arg k "$key" '.dials[$k] | type == "string"' "$gate_file" >/dev/null 2>&1 \
-      || fatal "$gate_file: dial '$key' must be a string"
+      || fatal "$(san_path "$gate_file"): dial '$(san "$key")' must be a string"
     value="$(jq -r --arg k "$key" '.dials[$k]' "$gate_file")"
     if ! dial_rank "$key" "$value" >/dev/null; then
-      fatal "$gate_file: dial '$key' has unknown value '$value' — declared values are: $(dial_values "$key")"
+      fatal "$(san_path "$gate_file"): dial '$(san "$key")' has unknown value '$(san "$value")' — declared values are: $(dial_values "$key")"
     fi
   done < <(jq -r '.dials | keys_unsorted[]' "$gate_file")
 fi
@@ -406,8 +532,18 @@ while IFS= read -r dial; do
   if [ -n "$override" ]; then
     resolved="$override"
     source="override"
-    prescribed_rank="$(dial_rank "$dial" "$prescribed")"
-    resolved_rank="$(dial_rank "$dial" "$resolved")"
+    # Both ranks are GUARDED rather than assumed. They cannot fail here — the
+    # override was validated against the dial's value list above, and
+    # table_integrity proved the profile's own value is declared — but an
+    # unguarded `x="$(f)"` under `set -e` is the exact shape that turned a
+    # top-level array into an uncontrolled crash with an undocumented exit
+    # status. An invariant worth relying on is worth failing loudly on.
+    if ! prescribed_rank="$(dial_rank "$dial" "$prescribed")"; then
+      fatal "internal: profile '$profile' prescribes '$prescribed' for dial '$dial', which is not a declared value"
+    fi
+    if ! resolved_rank="$(dial_rank "$dial" "$resolved")"; then
+      fatal "internal: resolved value '$(san "$resolved")' for dial '$dial' is not a declared value"
+    fi
     # A HIGHER rank means further down the value list, i.e. LESS governed than
     # the profile prescribes. Only that direction is a deviation; an override
     # that tightens a dial is simply a stricter repo.
@@ -433,12 +569,26 @@ while IFS= read -r dial; do
     <<<"$dials_json")"
 done < <(dial_names)
 
+rung="$(profile_field "$profile" 2)"
+
+# A GATED repo sitting on R1 is the quietest posture this resolver can report,
+# and quiet is the problem: at 'adopting' every alarm channel is empty BY
+# DESIGN — adoption only warns, coverage only records, and a declared R1 with
+# no overrides produces no deviations at all. A consumer that keys off
+# `.deviations` alone therefore reads "gated repo, nothing to report" and
+# "ungoverned repo, nothing to report" identically. Say it out loud instead, so
+# AB#647's approval step has something to announce and R1 has to be a choice
+# somebody renews rather than a rung a repo quietly stays on for a year.
+if [ "$gated" = true ] && [ "$rung" = "R1" ]; then
+  add_warning "$(san_path "$gate_file") is gated but resolves to rung R1 ('$profile'): gates announce rather than deny and evidence is recorded rather than required, so this posture reports no deviations even when it is the weakest one available to a gated repo. Promotion is a tracked work item, not a silent edit."
+fi
+
 jq -n \
   --arg gate_file "$gate_file" \
   --argjson gate_file_present "$present" \
   --argjson gated "$gated" \
   --arg profile "$profile" \
-  --arg rung "$(profile_field "$profile" 2)" \
+  --arg rung "$rung" \
   --arg profile_source "$profile_source" \
   --argjson dials "$dials_json" \
   --argjson deviations "$deviations_json" \
