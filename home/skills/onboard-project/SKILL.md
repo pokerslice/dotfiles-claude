@@ -73,10 +73,10 @@ to the operator and STOP for a mode choice rather than defaulting.
 
 ## 4. Delivery path — the forge port and the landing route (REQ-635)
 
-A drain **proposes** a change through the forge port and **lands** it through the
-integration queue. Both are settled here — the port provisioned, the landing route
-chosen — or their absence is recorded as an explicit decision in the target repo.
-There is no third option: a drain that reaches the publish step with an
+A drain **proposes** a change through the forge port, then **lands** it by the
+repo's declared landing route. Both are settled here — the port provisioned, the
+route chosen — or their absence is recorded as an explicit decision in the target
+repo. There is no third option: a drain that reaches the publish step with an
 incompletely provisioned path **stops and hands the step to the operator**, and
 never improvises a raw code-host CLI call in the port's place — sanitization and
 the capability checks live in the port, not in the vendor command.
@@ -104,18 +104,30 @@ publish path at all. Verify it loads, and what it will need to authenticate:
 bash ~/.claude/forge/port.sh get_required_authority
 ```
 
-**The landing route is a decision, not a default.** The integration queue
-(`scripts/forge/queue.sh`) is deliberately **not** projected and must **not** be
-copied into the target repo: it runs the mandatory gate *of the repository it
-lands on*, so a copy is a hidden fork that runs this repo's gate against someone
-else's default branch. Pick one and write it into the target `.claude/CLAUDE.md`
-under **Delivery Path**:
+**The landing route is a decision, not a default.** Onboarding offers exactly two
+routes. Pick one and write it into the target `.claude/CLAUDE.md` under
+**Delivery Path**:
 
 | Choose | Record | Consequence |
 |---|---|---|
-| **PR + required CI** | "landings go via PR + required checks; no integration queue in this repo (yet)" | the code host's own required-checks enforcement is the gate; no batching, no queue ledger |
-| **queue** | that the repo has adopted the queue, per [`change-flow.md`](../drain/references/change-flow.md) § The integration queue | the queue is the **only** route onto the default branch; `queue.sh outcomes` is the landing ledger |
+| **PR + required CI** | "landings go via PR + required checks; no integration queue in this repo" | the code host's own required-checks enforcement is the gate; no batching, no queue ledger |
 | **none** | "this repo does not publish from a drain" | `/drain` stops at the publish step and hands it to the operator — an explicit stop, never a silent workaround |
+
+**Adopting the integration queue is NOT one of them**, and this is the step's
+sharpest edge, so state it plainly rather than leaving it implied. The queue
+(`scripts/forge/queue.sh`) runs the mandatory gate *of the repository it lands
+on*, which means it cannot be provisioned the way `forge.env` can: it must
+**not** be copied into the target repo — a copy is a hidden fork that runs this
+repo's gate against someone else's default branch — and there is, today, no
+mechanism by which a target repo legitimately acquires one. Adopting it is a
+separate, tracked undertaking that is **out of scope of onboarding**; until a
+repo has been through it, the recorded choice is **PR + required CI**.
+
+<!-- DEFERRED: AB#666 (queue adoption mechanism) -->
+Queue adoption is a tracked follow-up (**AB#666**). Do not improvise it here, and
+do not record "queue" as a delivery path in a repo that has not been through it —
+a recorded route the repo cannot actually take is worse than no record, because
+the next drain believes it.
 
 State the consequence out loud before writing, exactly as in step 3. An unrecorded
 delivery path is not "PR by default"; it is a per-drain improvisation, and each

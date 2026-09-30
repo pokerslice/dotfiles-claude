@@ -206,6 +206,107 @@ install_scratch() {
   [[ "$output" == *"selectable platform"* ]]
 }
 
+# --- 1b. the runtime forge path itself, and apply-mode parity ----------------
+
+@test "REQ-635: --check refuses a SYMLINKED ~/.claude/forge instead of resolving through it" {
+  # A detector that follows the link certifies a directory it never inspected:
+  # every check_link below resolves to the link's target, while port.sh — which
+  # resolves its own location with `cd -P` — enumerates somewhere else and finds
+  # no adapters at all. Refuse the shape rather than inspect the wrong place.
+  install_scratch
+  rm -rf "$FORGE_DIR"
+  mkdir -p "$FAKE_HOME/elsewhere"
+  ln -sfn "$FAKE_HOME/elsewhere" "$FORGE_DIR"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"forge is a symlink"* ]]
+  [[ "$output" == *"$FAKE_HOME/elsewhere"* ]]
+}
+
+@test "REQ-635: apply refuses a SYMLINKED ~/.claude/forge rather than projecting through it" {
+  mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/elsewhere"
+  ln -sfn "$FAKE_HOME/elsewhere" "$FORGE_DIR"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"forge is a symlink"* ]]
+  # nothing was laundered into the link's target
+  run ls "$FAKE_HOME/elsewhere"
+  [ -z "$output" ]
+}
+
+@test "REQ-635: apply refuses a plain FILE where the forge directory belongs, with a diagnostic" {
+  # Not cosmetic: `mkdir -p` over a plain file dies with a raw errno part-way
+  # through the run, which reads as a broken installer rather than as a thing
+  # the operator can fix.
+  mkdir -p "$FAKE_HOME/.claude"
+  printf 'not a directory\n' >"$FORGE_DIR"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"exists and is not a directory"* ]]
+  [[ "$output" != *"File exists"* ]]
+}
+
+@test "REQ-635: APPLY (not just --check) reports a planted queue.sh and a planted adapter" {
+  # install.sh is what people run; --check is what they run once they already
+  # suspect something. An apply that leaves a planted adapter sitting in the
+  # runtime and exits 0 has reported a correct installation that is not one.
+  install_scratch
+  ln -sfn "$SCRATCH_REPO/scripts/forge/queue.sh" "$FORGE_DIR/queue.sh"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"integration queue must NOT be projected"* ]]
+  # reported, never deleted — these are files in the user's home directory
+  [ -e "$FORGE_DIR/queue.sh" ]
+
+  rm "$FORGE_DIR/queue.sh"
+  printf '#!/usr/bin/env bash\n: stray\n' >"$FORGE_DIR/evil.sh"
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"evil.sh"* ]]
+  [[ "$output" == *"selectable platform"* ]]
+  [ -e "$FORGE_DIR/evil.sh" ]
+}
+
+@test "REQ-635: a DOT-NAMED stray is caught — the scan uses port.sh's own find, not a shell glob" {
+  # `"$dir"/*` does not match a leading dot, so `.evil.sh` was invisible to the
+  # scan while being perfectly visible — and sourceable — to port.sh, whose
+  # `find -maxdepth 1 -name '*.sh'` does match it.
+  install_scratch
+  printf '#!/usr/bin/env bash\n: hidden\n' >"$FORGE_DIR/.evil.sh"
+
+  # the dispatcher really would offer it (this is what makes the stray a finding)
+  run bash -c "find '$FORGE_DIR' -maxdepth 1 -name '*.sh' -exec basename {} .sh \\;"
+  [[ "$output" == *".evil"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+  [[ "$output" == *".evil.sh"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  [[ "$output" == *".evil.sh"* ]]
+}
+
+@test "REQ-635: a SYMLINKED source file is refused, not dereferenced into the runtime" {
+  # `[ -f ]` follows symlinks, so a committed scripts/forge/x.sh -> /outside
+  # would be laundered into ~/.claude/forge as a legitimate-looking adapter that
+  # port.sh will source.
+  ln -sfn /etc/hosts "$SCRATCH_REPO/scripts/forge/evilhost.sh"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"evilhost.sh is a symlink"* ]]
+  [ ! -e "$FORGE_DIR/evilhost.sh" ]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"evilhost.sh is a symlink"* ]]
+}
+
 # --- 2b. declaration: onboard-project provisions and records the path --------
 
 @test "REQ-635: onboard-project provisions forge.env from the shipped template" {
@@ -225,10 +326,9 @@ install_scratch() {
 
 @test "REQ-635: onboard-project makes the landing route an explicit recorded decision" {
   local skill="$REPO_ROOT/$SKILL_REL"
-  # all three outcomes are offered, including the "this repo does not publish"
-  # one — an absent capability must be a decision, not a silent gap
+  # BOTH outcomes are offered, including the "this repo does not publish" one —
+  # an absent capability must be a decision, not a silent gap
   grep -qiE 'PR \+ required (CI|checks)' "$skill"
-  grep -qiF 'integration queue' "$skill"
   grep -qiF 'does not publish from a drain' "$skill"
   # …and it is written down somewhere durable
   grep -qiF 'Delivery Path' "$skill"
@@ -250,8 +350,39 @@ install_scratch() {
   [ "$status" -eq 0 ]
 }
 
+@test "REQ-635: onboarding does NOT offer queue adoption as a same-step choice" {
+  # Review found the original step self-contradictory: it forbade copying
+  # queue.sh in AND offered "queue adopted" as a choice in the same table, with
+  # no mechanism by which a target repo could legitimately have one. The
+  # resolution is that queue adoption is out of scope of onboarding and tracked
+  # separately — assert the RESOLUTION, in all three files that carry it, so the
+  # contradiction cannot quietly come back.
+  local skill="$REPO_ROOT/$SKILL_REL"
+  local readme="$REPO_ROOT/README.md"
+  local tpl="$REPO_ROOT/templates/project-claude.md"
+  local unwrapped
+  unwrapped="$(tr '\n' ' ' <"$skill")"
+
+  # the choice table offers two routes, and 'queue' is not a row in it
+  run grep -qE '^\| \*\*queue\*\* \|' "$skill"
+  [ "$status" -ne 0 ]
+
+  # adoption is named as out of scope, and tracked
+  run grep -qiE 'out of scope of onboarding' <<<"$unwrapped"
+  [ "$status" -eq 0 ]
+  grep -qF 'AB#666' "$skill"
+  grep -qF '<!-- DEFERRED: AB#666 (queue adoption mechanism) -->' "$skill"
+
+  # …and the same resolution reaches the two other surfaces an operator reads
+  grep -qF 'AB#666' "$readme"
+  grep -qF 'AB#666' "$tpl"
+}
+
 @test "REQ-635: the project CLAUDE.md template carries a Delivery Path slot to record it in" {
   local tpl="$REPO_ROOT/templates/project-claude.md"
   grep -qF '## Delivery Path' "$tpl"
   grep -qiF 'queue.sh' "$tpl"
+  # the template's Landing line must not offer the queue as a value to write
+  run grep -qE '^<!-- Landing:.*integration queue \(scripts/forge/queue\.sh' "$tpl"
+  [ "$status" -ne 0 ]
 }

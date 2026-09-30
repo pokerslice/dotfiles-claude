@@ -106,9 +106,17 @@ FORGE_LINK_REL='forge'
 FORGE_NOT_PROJECTED='queue.sh'
 
 # Basenames of the forge files that get projected, one per line.
+#
+# A source entry that is ITSELF a symlink is skipped, never projected: `[ -f ]`
+# follows symlinks, so a committed `scripts/forge/x.sh -> /outside/anything`
+# would otherwise be laundered into the runtime as a legitimate-looking adapter
+# that port.sh will source. Skipping is not enough on its own (a silent skip is
+# just a quieter hole), so the callers also REPORT them — see
+# forge_refuse_source_symlinks.
 forge_port_files() {
   local f name
   for f in "$REPO_DIR/$FORGE_SRC_REL"/*.sh; do
+    [ -L "$f" ] && continue
     [ -f "$f" ] || continue
     name="${f##*/}"
     case "$name" in
@@ -116,6 +124,87 @@ forge_port_files() {
     esac
     printf '%s\n' "$name"
   done
+}
+
+# Source entries that are symlinks, one per line — the set forge_port_files
+# deliberately drops.
+forge_source_symlinks() {
+  local f
+  for f in "$REPO_DIR/$FORGE_SRC_REL"/*.sh; do
+    [ -L "$f" ] || continue
+    printf '%s\n' "${f##*/}"
+  done
+}
+
+# Report every symlinked source entry as a failure. Called from BOTH apply and
+# --check: a source symlink is a supply-chain finding about the repository, and
+# it is a finding whether or not anyone has run a projection yet.
+forge_refuse_source_symlinks() {
+  local name
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    bad "$REPO_DIR/$FORGE_SRC_REL/$name is a symlink (→ $(readlink "$REPO_DIR/$FORGE_SRC_REL/$name")) — refusing to project it; the forge port must be real files in this repo, not a pointer outside it. Replace the link with the file, or delete it."
+  done < <(forge_source_symlinks)
+  return 0
+}
+
+# Entries in the RUNTIME forge directory that are not part of the projection,
+# one per line.
+#
+# Enumerated with the same `find` port.sh itself uses to discover selectable
+# platforms (`-maxdepth 1 -name '*.sh'`), NOT a shell glob: `"$dir"/*` skips
+# dot-named files, so a planted `.evil.sh` was invisible to this scan while
+# being perfectly visible — and sourceable — to the dispatcher. Mirroring the
+# dispatcher's own view is the point; the set it can source is exactly the set
+# that matters here, which is also why a non-sourceable straggler (a stray
+# `.DS_Store`) is deliberately not a failure.
+forge_strays() {
+  local dir="$1" projected="$2" entry base
+  [ -d "$dir" ] || return 0
+  while IFS= read -r -d '' entry; do
+    base="${entry##*/}"
+    case "$projected" in
+      *" $base "*) continue ;;
+    esac
+    printf '%s\n' "$base"
+  done < <(find "$dir" -maxdepth 1 -name '*.sh' -print0 2>/dev/null)
+}
+
+# Report the strays found in <dir>. Shared by apply and --check so the two can
+# never disagree about what counts as one. Never deletes anything: these are
+# files in the user's home directory, and a projector that removes what it did
+# not create is a worse failure mode than the drift it is reporting.
+forge_report_strays() {
+  local dir="$1" projected base
+  projected="$(forge_port_file_set)"
+  while IFS= read -r base; do
+    [ -n "$base" ] || continue
+    if [ "$base" = "$FORGE_NOT_PROJECTED" ]; then
+      bad "$dir/$base exists — the integration queue must NOT be projected into the runtime; it ships in the repository being changed because it runs that repository's own gate. Remove it."
+    else
+      bad "$dir/$base is not part of the forge-port projection — port.sh would offer it as a selectable platform. Remove it (or add its source under $FORGE_SRC_REL/)."
+    fi
+  done < <(forge_strays "$dir" "$projected")
+  return 0
+}
+
+# Is <path> usable as the runtime forge directory? A SYMLINK is refused rather
+# than followed: every later check resolves through it, so the projection would
+# certify a directory it never inspected — and port.sh, which resolves its own
+# location with `cd -P`, would be looking somewhere else entirely. A plain file
+# is refused too, because `mkdir -p` over one dies with a raw errno halfway
+# through the run instead of saying what is wrong.
+forge_dir_usable() {
+  local dir="$1"
+  if [ -L "$dir" ]; then
+    bad "$dir is a symlink (→ $(readlink "$dir")) — the projected forge port must be a real directory; every check would otherwise resolve through the link and certify a directory it never inspected. Move it aside and re-run."
+    return 1
+  fi
+  if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+    bad "$dir exists and is not a directory — move it aside and re-run."
+    return 1
+  fi
+  return 0
 }
 
 # The same set as a space-delimited, space-padded string, for membership tests
@@ -322,16 +411,36 @@ project_tree() {
 # The forge port, file by file — see the projection map's AB#639 comment for
 # why queue.sh is deliberately absent from ~/.claude/forge.
 project_forge_port() {
+  local dir="$CLAUDE_DIR/$FORGE_LINK_REL"
   local name found=0
-  do_apply && mkdir -p "$CLAUDE_DIR/$FORGE_LINK_REL"
+
+  forge_refuse_source_symlinks
+
+  # Judged BEFORE mkdir. After a virtual (dry-run) migration nothing is on disk
+  # to judge and the old path still resolves into the repo, so skip it there —
+  # same reasoning as link_to's own VIRTUAL_MIGRATION shortcut.
+  if [ "$VIRTUAL_MIGRATION" -eq 0 ]; then
+    forge_dir_usable "$dir" || return 0
+  fi
+  do_apply && mkdir -p "$dir"
+
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     found=1
-    link_to "$CLAUDE_DIR/$FORGE_LINK_REL/$name" "$REPO_DIR/$FORGE_SRC_REL/$name"
+    link_to "$dir/$name" "$REPO_DIR/$FORGE_SRC_REL/$name"
   done < <(forge_port_files)
   if [ "$found" -eq 0 ]; then
     bad "no forge port files found under $REPO_DIR/$FORGE_SRC_REL — an onboarded project would have no code-host port to publish through"
+    return 0
   fi
+
+  # Strays are reported by APPLY too, not only by --check. A projector that
+  # leaves a planted queue.sh or a planted adapter sitting in the runtime and
+  # exits 0 has told the operator the port is correctly installed while it is
+  # not — and `install.sh` is what people run, `--check` is what they run when
+  # they already suspect something.
+  [ "$VIRTUAL_MIGRATION" -eq 0 ] && forge_report_strays "$dir"
+  return 0
 }
 
 # ── Step C: settings ──────────────────────────────────────────────────────────
@@ -827,8 +936,14 @@ check_rendered_policy() {
 # REQ-635 forbids rather than a generic stray.
 check_forge_projection() {
   local dir="$CLAUDE_DIR/$FORGE_LINK_REL"
-  local name found=0 projected
-  projected="$(forge_port_file_set)"
+  local name found=0 before
+
+  forge_refuse_source_symlinks
+
+  # Judged FIRST. A symlinked ~/.claude/forge would let every assertion below
+  # resolve through the link and report a clean projection for a directory
+  # port.sh is not even looking at (it resolves its own location with `cd -P`).
+  forge_dir_usable "$dir" || return 0
 
   while IFS= read -r name; do
     [ -n "$name" ] || continue
@@ -837,7 +952,7 @@ check_forge_projection() {
   done < <(forge_port_files)
   if [ "$found" -eq 0 ]; then
     bad "no forge port files found under $REPO_DIR/$FORGE_SRC_REL — an onboarded project would have no code-host port to publish through"
-    return
+    return 0
   fi
 
   # check_link has already reported every missing link; with no directory at
@@ -845,23 +960,12 @@ check_forge_projection() {
   # a green line on an uninstalled runtime.
   [ -d "$dir" ] || return 0
 
-  local extra base extras=0
-  for extra in "$dir"/*; do
-    # -L as well as -e: a dangling symlink is still an entry here, and it is
-    # exactly what a deleted-source adapter leaves behind.
-    { [ -e "$extra" ] || [ -L "$extra" ]; } || continue
-    base="${extra##*/}"
-    case "$projected" in
-      *" $base "*) continue ;;
-    esac
-    extras=1
-    if [ "$base" = "$FORGE_NOT_PROJECTED" ]; then
-      bad "$extra exists — the integration queue must NOT be projected into the runtime; it ships in the repository being changed because it runs that repository's own gate. Remove it."
-    else
-      bad "$extra is not part of the forge-port projection — port.sh would offer it as a selectable platform. Remove it (or add its source under $FORGE_SRC_REL/)."
-    fi
-  done
-  [ "$extras" -eq 0 ] && ok "$dir carries only the projected forge port (no $FORGE_NOT_PROJECTED, no stray adapter)"
+  # Counted, not a `fail` flag compare: `fail` is already 1 whenever anything
+  # earlier in the run failed, so comparing it would print the clean line over
+  # the top of this scan's own findings.
+  before="${#failures[@]}"
+  forge_report_strays "$dir"
+  [ "${#failures[@]}" -eq "$before" ] && ok "$dir carries only the projected forge port (no $FORGE_NOT_PROJECTED, no stray adapter)"
   return 0
 }
 

@@ -71,6 +71,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 
 **Hooks** (`home/hooks/`) — governance mechanisms, wired in `settings.base.json`
 
+- `gate-forge-landing.sh`
 - `gate-runtime-currency.sh`
 - `gate-tracked-edit.sh`
 - `guard-default-branch.sh`
@@ -253,12 +254,19 @@ anything. What it produces:
    like `board.env` it holds coordinates only, authority being the ambient
    `gh`/`az` session. The port needs no per-repo copy — `install.sh` projects it to
    `~/.claude/forge/`, and `/drain` resolves `scripts/forge/port.sh` first,
-   `~/.claude/forge/port.sh` second. The **integration queue is not projected** and
-   must not be copied in: it runs the mandatory gate *of the repo it lands on*. So
-   the landing route is its own recorded decision — PR + required checks, an
-   adopted queue, or "this repo does not publish from a drain" — written into
-   `.claude/CLAUDE.md` under **Delivery Path**. Left unrecorded, `/drain` stops at
-   the publish step and asks rather than improvising a substitute.
+   `~/.claude/forge/port.sh` second. The landing route is then its own recorded
+   decision, written into `.claude/CLAUDE.md` under **Delivery Path** — and
+   onboarding offers exactly two: **PR + required checks**, or "this repo does not
+   publish from a drain". Left unrecorded, `/drain` stops at the publish step and
+   asks rather than improvising a substitute.
+
+   **Adopting the integration queue is deliberately not one of the two.** The queue
+   is not projected and must not be copied into a target repo — it runs the
+   mandatory gate *of the repo it lands on*, so a copy runs this repo's gate
+   against someone else's default branch — and there is no mechanism today by
+   which a target repo legitimately acquires one. Queue adoption is a separate
+   tracked undertaking (**AB#666**), out of scope of onboarding; until a repo has
+   been through it, the recorded route is PR + required checks.
 
 After onboarding, `/refine`, `/drain` and `/audit-board` operate on the repo
 exactly as they do on this one. Commit the `.claude/` files, `forge.env` and
@@ -282,8 +290,10 @@ cp ~/.claude/templates/exec-plan.md your-repo/docs/exec-plan.md  # file mode
 # Then the delivery path: coordinates for the code host, and a recorded landing route.
 cp ~/.claude/templates/forge.env.example your-repo/forge.env
 bash ~/.claude/forge/port.sh get_required_authority   # the projected port; no copy needed
-# Write the landing route into your-repo/.claude/CLAUDE.md under "Delivery Path".
-# Do NOT copy scripts/forge/queue.sh in — it gates the repo it lands on.
+# Write the landing route into your-repo/.claude/CLAUDE.md under "Delivery Path":
+# "PR + required checks", or "does not publish from a drain". Queue adoption is a
+# tracked follow-up (AB#666), not an onboarding option — and never copy
+# scripts/forge/queue.sh in: it gates the repo it lands on.
 ```
 
 ### Declaring protected paths
