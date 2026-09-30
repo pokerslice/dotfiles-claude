@@ -37,12 +37,32 @@ teardown() {
 # AB#540: the clone is identical for every test that calls this (same commit,
 # same validate-config.sh/gate.json overlay), so it is built ONCE in
 # setup_file (below) and each call here is just a cheap copy of that template.
+#
+# AB#639: the overlay list is not a convenience — validate-config.sh CROSS-CHECKS
+# these files against each other (the falsification manifest against the hooks on
+# disk and their evidence files; the required-ask list against
+# home/settings.base.json; settings.json against that base). Overlay a
+# working-tree validate-config.sh and manifest onto a clone carrying the
+# COMMITTED hooks and settings and the fixture is internally inconsistent: the
+# two "…is valid / …satisfies the check" tests below, which assert exit 0, then
+# fail on findings that have nothing to do with what they mutate. Every file
+# that participates in one of those cross-checks belongs here, which is why
+# adding ONE hook means adding five paths: the hook, its manifest evidence file,
+# the settings that wire it, the root settings mirror, and the README whose
+# generated component inventory enumerates it.
 setup_file() {
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
     "scripts/validate-config.sh" ".claude/gate.json" \
     "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
     "tests/harness/gate-hooks.bats" "tests/harness/gitleaks-precommit.bats" \
-    "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats"
+    "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
+    "home/settings.base.json" "settings.json" \
+    "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
+    "README.md"
+  # The hook must arrive EXECUTABLE: validate-config.sh fails a shipped hook
+  # that is not, and a copy that silently dropped the bit would turn this
+  # fixture red for a reason no test here is about.
+  chmod +x "${BATS_FILE_TMPDIR}/template/home/hooks/gate-forge-landing.sh"
 }
 
 # AB#540/L1: fresh child name under a just-created mktemp dir, not

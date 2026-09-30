@@ -206,6 +206,10 @@ Bash(bash scripts/forge/port.sh land_proposal:*)
 Bash(bash ./scripts/forge/port.sh land_proposal:*)
 Bash(scripts/forge/port.sh land_proposal:*)
 Bash(./scripts/forge/port.sh land_proposal:*)
+Bash(bash ~/.claude/forge/port.sh land_proposal:*)
+Bash(~/.claude/forge/port.sh land_proposal:*)
+Bash(bash $HOME/.claude/forge/port.sh land_proposal:*)
+Bash($HOME/.claude/forge/port.sh land_proposal:*)
 Bash(bash scripts/forge/queue.sh integrate:*)
 Bash(bash ./scripts/forge/queue.sh integrate:*)
 Bash(scripts/forge/queue.sh integrate:*)
@@ -214,7 +218,7 @@ Bash(az boards work-item delete:*)
 Bash(git push --force:*)
 Bash(git push --force-with-lease:*)
 ASK
-  # The eight forge entries are not decoration. `Bash(gh pr merge:*)` asks
+  # The twelve forge entries are not decoration. `Bash(gh pr merge:*)` asks
   # before a merge spelled the vendor's way — but the forge port spells the SAME
   # action `port.sh land_proposal`, which that pattern does not match. Routing
   # merges through the port would otherwise have silently removed the prompt
@@ -231,6 +235,19 @@ ASK
   # the queue would have removed the prompt a second time — the identical
   # regression, in the identical place, one refactor later. `enqueue` is
   # deliberately NOT listed: offering a change merges nothing.
+  #
+  # AB#639 adds the four RUNTIME spellings, because projecting the forge port to
+  # ~/.claude/forge/ made a fifth, sixth and seventh path to the same action —
+  # and reopened the identical hole a third time. These four are the only
+  # runtime spellings a settings file CAN express: the one an onboarded project
+  # actually produces is the operator's fully-expanded home directory
+  # (/Users/<name>/.claude/forge/port.sh …), which differs per machine and can
+  # never be enumerated here at all. That is why these entries are defence in
+  # depth and NOT the fix — home/hooks/gate-forge-landing.sh is, matching on the
+  # command token's BASENAME so every spelling of the path is the same call to
+  # it. If that hook is ever unwired, this list silently degrades back to
+  # "repo-relative only"; the hooks-wired gate below and the falsification
+  # manifest are what keep it wired.
 
   if jq -e '.hooks.PreToolUse | type == "array" and length > 0' "$base" >/dev/null 2>&1; then
     echo "ok:   $base defines a hooks.PreToolUse block"
@@ -2267,6 +2284,12 @@ while IFS= read -r -d '' f; do
     # them (tests/gate-falsification.manifest). A gate that fired on its own
     # falsification fixtures could never be falsified.
     tests/harness/integration-queue.bats) continue ;;
+    # AB#639: the landing GATE's own fixtures. gate-forge-landing.sh must fire
+    # on every spelling of the landing call, so its suite has to feed it those
+    # spellings verbatim — as strings handed to a hook on stdin, never as a
+    # command anything executes. Same shape of exemption as the queue's suite
+    # above, and named as a single file for the same reason.
+    tests/harness/gate-forge-landing.bats) continue ;;
     # The port's conformance suite CERTIFIES land_proposal, so it has to call
     # it: that is the one place where a direct call is the point rather than a
     # bypass. Named as a file, not waved through as a directory.
