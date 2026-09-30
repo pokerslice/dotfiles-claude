@@ -302,8 +302,17 @@ A project opts into the tracked-work gate by declaring which paths only change a
 part of tracked work, in a **tracked** `.claude/gate.json`:
 
 ```json
-{ "protected": ["lib/**", "scripts/**", ".github/**"] }
+{ "governance": "adopting", "protected": ["lib/**", "scripts/**", ".github/**"] }
 ```
+
+`governance` declares **how** governed the repo is — its rung on the
+`adopting` → `governed` → `regulated` ladder — and every governance dial resolves
+from it. A dial the repo does not declare takes its profile's value rather than
+whatever a code path defaults to, and a gated repo that declares no profile at
+all resolves as `regulated` with a warning naming the omission. Ask for a repo's
+resolved posture with `bash scripts/governance-profile.sh --repo <dir>`; the dial
+table and the resolution rules are in
+[`docs/governance-profile.md`](docs/governance-profile.md).
 
 `hooks/gate-tracked-edit.sh` then refuses (exit 2) any
 `Edit`/`Write`/`MultiEdit`/`NotebookEdit` of a matching path unless the same git

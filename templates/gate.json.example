@@ -1,4 +1,9 @@
 {
+  "//governance": "REQ-644 governance profile. The ladder is adopting (R1) -> governed (R2) -> regulated (R3); 'adopting' is the fresh-onboarding default. A dial you do not declare resolves to the value THIS profile prescribes, and a gated repo that declares no profile at all resolves as 'regulated'. Resolve the posture by running, from the dotfiles-claude checkout: bash scripts/governance-profile.sh --repo <this repo> — see that repo's docs/governance-profile.md for the dial table and the resolution rules.",
+  "governance": "adopting",
+
+  "//dials": "OPTIONAL per-dial overrides, e.g. {\"landing\": \"none\"}. An override BELOW the profile's value is a deviation: it is reported and announced for approval, never applied silently. Omit this key entirely unless you need one.",
+
   "protected": [
     "src/**",
     "lib/**",

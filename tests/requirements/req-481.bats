@@ -56,6 +56,8 @@ setup_file() {
     "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
     "tests/harness/gate-hooks.bats" "tests/harness/gitleaks-precommit.bats" \
     "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
+    "scripts/governance-profile.sh" "templates/gate.json.example" \
+    "docs/governance-profile.md" "tests/harness/governance-profile.bats" \
     "home/settings.base.json" "settings.json" \
     "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
     "README.md"

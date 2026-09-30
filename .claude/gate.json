@@ -1,4 +1,6 @@
 {
+  "//governance": "REQ-644: this repo is the harness itself — every dial at its most-governed value. See docs/governance-profile.md.",
+  "governance": "regulated",
   "protected": [
     "home/**",
     "scripts/**",
