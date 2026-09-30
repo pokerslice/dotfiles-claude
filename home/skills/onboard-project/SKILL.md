@@ -53,6 +53,63 @@ infra, data-access rules). Two non-negotiables:
 Optionally seed `verify_allowlist` with the project's real test/lint commands, so a
 headless drain can match an item's `verify_command` against it.
 
+### The governance profile — write it, never leave it implied (REQ-644)
+
+`gate.json` also declares **how governed** the repo is, in its `governance` key.
+Write it explicitly. The ladder:
+
+| Rung | Profile | What the repo is signing up for |
+|---|---|---|
+| **R1** | `adopting` | **the default for a fresh onboarding** — gates announce rather than deny, falsification evidence is recorded rather than required, changes land as a PR with required checks |
+| **R2** | `governed` | most-governed, except that batches may run unattended and a throwaway-home containment floor is accepted |
+| **R3** | `regulated` | every dial at its most-governed value; nothing is waived |
+
+R0 is not a profile you write — it is what a repo *is* when it declares no
+protected paths at all (ungated, per the trade-off stated above).
+
+Take `"governance": "adopting"` from `templates/gate.json.example` unless the
+operator asks for a higher rung. Two consequences to state out loud, because
+both run against intuition:
+
+- **A dial you do not declare is not unset.** It resolves to the value the
+  declared profile prescribes — the most-governed value *that profile* allows.
+  Per-dial `dials` overrides exist, but an override BELOW the profile is a
+  **deviation**: reported, and announced for approval, never applied silently.
+  Do not reach for one during onboarding.
+- **Omitting `governance` in a gated repo does not mean "ungoverned".** It
+  resolves as `regulated`, with a warning naming the omission. That is
+  deliberately the most inconvenient outcome, so the declaration gets made
+  rather than skipped.
+
+**A rung above R1 must be reconciled with step 4 in the same breath.** Both
+`governed` and `regulated` prescribe `landing: queue`, and that resolves as an
+ordinary profile-sourced value — **no** deviation, because the repo asked for
+that rung. Step 4 forbids provisioning the integration queue at onboarding
+(AB#666), so such a declaration would promise a landing route the repo cannot
+take, and nothing in the resolved posture would say so. Set the dial explicitly
+instead:
+
+```json
+{ "governance": "governed", "dials": { "landing": "pr-ci" } }
+```
+
+That is below the profile, so it surfaces as a **deviation** — the correct,
+visible outcome: at R2 on every dial *except* the one queue adoption has not
+yet earned.
+
+Confirm what the target repo actually resolves to before moving on. The resolver
+lives in the harness checkout (it is not projected into `~/.claude`), and takes
+the target repo as an argument:
+
+```bash
+# from your dotfiles-claude checkout
+bash scripts/governance-profile.sh --repo /path/to/target-repo
+```
+
+Promotion to a higher rung is a tracked work item later, never an edit nobody
+reviewed. The dial table and the full resolution rules are in this repository's
+`docs/governance-profile.md`.
+
 ## 3. Work-tracking mode — choose it explicitly (REQ-482)
 
 Onboarding **picks the mode on the declared ladder** and tells the operator the

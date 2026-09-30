@@ -1146,6 +1146,117 @@ if [ -f .claude/gate.json ] && jq -e 'has("verify_allowlist")' .claude/gate.json
   fi
 fi
 
+# REQ-644. A repo's governance posture is DECLARED (gate.json's `governance`
+# key, plus optional per-dial overrides) and RESOLVED by
+# scripts/governance-profile.sh. Two things can rot here, and both are silent:
+#
+#   1. The shipped template stops carrying a profile. Every freshly onboarded
+#      repo then starts with no declaration at all — which the resolver treats
+#      as the most-governed profile *and warns about*, so nothing breaks
+#      loudly; it just means every new project permanently runs on a warning
+#      instead of a decision. The template is the one file that MUST declare.
+#   2. A declaration drifts out of the resolver's vocabulary — a profile or a
+#      dial value that no longer exists. That is a hard error at resolve time,
+#      i.e. discovered by whoever next asks for the posture, which is exactly
+#      when you least want to find out.
+#
+# Both checks run THROUGH the resolver (`--validate`), never against a second
+# copy of the value lists kept here. A retyped enumeration in the linter is the
+# AB#535 shape: it stays green after the original changes, so the gate reports
+# on a vocabulary nothing uses any more. The same reasoning applies to the dial
+# table in docs/governance-profile.md, which is a GENERATED block compared
+# against `--print-table` rather than prose anyone has to remember to update.
+echo "== Governance profile (gate.json) =="
+GOVERNANCE_RESOLVER="scripts/governance-profile.sh"
+GOVERNANCE_DOC="docs/governance-profile.md"
+if [ ! -f "$GOVERNANCE_RESOLVER" ]; then
+  echo "FAIL: $GOVERNANCE_RESOLVER not found — no repo's governance posture can be resolved, and every gate.json declaration here is unchecked"
+  fail=1
+else
+  # governance_declaration_valid <gate-file> — the SINGLE source of truth for
+  # "is this declaration well-formed", used by every arm below. It delegates to
+  # the resolver; there is deliberately no logic here to drift.
+  governance_declaration_valid() {
+    bash "$GOVERNANCE_RESOLVER" --validate --require-governance --gate-file "$1" 2>&1
+  }
+
+  # The resolve call's EXIT STATUS and its output are both checked. The first
+  # cut of this arm captured the JSON and read `.profile` out of it without
+  # testing either, which made the whole section a rubber stamp: a resolver
+  # replaced by `exit 0` with empty stdout printed two cheerful `ok:` lines
+  # naming an empty profile at an empty rung. A gate that delegates its
+  # judgement has to verify the delegate actually answered.
+  for gov_file in templates/gate.json.example .claude/gate.json; do
+    if [ ! -f "$gov_file" ]; then
+      echo "FAIL: $gov_file not found — it must declare a governance profile"
+      fail=1
+    elif gov_out="$(governance_declaration_valid "$gov_file")"; then
+      gov_rc=0
+      gov_json="$(bash "$GOVERNANCE_RESOLVER" --gate-file "$gov_file" 2>&1)" || gov_rc=$?
+      gov_profile="$(jq -r '.profile // empty' <<<"$gov_json" 2>/dev/null)"
+      gov_rung="$(jq -r '.rung // empty' <<<"$gov_json" 2>/dev/null)"
+      if [ "$gov_rc" -ne 0 ] || [ -z "$gov_profile" ] || [ -z "$gov_rung" ]; then
+        echo "FAIL: $gov_file: $GOVERNANCE_RESOLVER returned no resolved posture (exit $gov_rc, profile='$gov_profile', rung='$gov_rung')."
+        echo "      This section delegates its judgement to the resolver, so a resolver that answers nothing must fail the build, never pass it."
+        printf '%s\n' "$gov_json" | sed 's/^/      /'
+        fail=1
+      else
+        echo "ok:   $gov_file declares governance profile '$gov_profile' (rung $gov_rung) and every dial override it sets is one the resolver accepts"
+        # This repository IS the harness: its own comment in .claude/gate.json
+        # says it runs every dial at its most-governed value, and an unenforced
+        # claim about a posture is the exact decay this whole mechanism exists
+        # to stop. Pin the rung rather than trusting the comment.
+        #
+        # The RUNG ALONE IS NOT ENOUGH. It names the declared profile, and a
+        # per-dial override sits underneath it: `{"governance":"regulated",
+        # "dials":{"containment":"none","batch_approval":"auto-allowed",
+        # "runtime_currency":"advisory"}}` still resolves to R3 while running
+        # nothing like R3. Each of those overrides is, by construction, a
+        # DEVIATION — so requiring the deviation list to be empty is what turns
+        # "declares the top rung" into "actually runs at the top rung", and it
+        # does so without this linter re-listing a single dial value.
+        if [ "$gov_file" = ".claude/gate.json" ]; then
+          if [ "$gov_rung" != "R3" ]; then
+            echo "FAIL: .claude/gate.json resolves to rung $gov_rung ('$gov_profile') — this repository is the harness itself and must run at the most-governed rung (R3, 'regulated'). See docs/governance-profile.md."
+            fail=1
+          fi
+          if ! jq -e '.deviations | length == 0' <<<"$gov_json" >/dev/null 2>&1; then
+            echo "FAIL: .claude/gate.json declares rung $gov_rung but overrides dial(s) [$(jq -r '.deviations | join(", ")' <<<"$gov_json")] BELOW it —"
+            echo "      the harness cannot claim the most-governed posture one dial at a time. Remove the override, or stop claiming the rung."
+            fail=1
+          fi
+        fi
+      fi
+    else
+      echo "FAIL: $gov_file carries an invalid governance declaration:"
+      printf '%s\n' "$gov_out" | sed 's/^/      /'
+      fail=1
+    fi
+  done
+
+  if [ ! -f "$GOVERNANCE_DOC" ]; then
+    echo "FAIL: $GOVERNANCE_DOC not found — the dial table has no documented home"
+    fail=1
+  elif ! grep -qx '<!-- dial-table:begin -->' "$GOVERNANCE_DOC" \
+       || ! grep -qx '<!-- dial-table:end -->' "$GOVERNANCE_DOC"; then
+    echo "FAIL: $GOVERNANCE_DOC is missing the <!-- dial-table:begin --> / <!-- dial-table:end --> markers"
+    fail=1
+  else
+    gov_doc_block="$(awk '/^<!-- dial-table:begin -->$/{f=1} f{print} /^<!-- dial-table:end -->$/{if (f) exit}' "$GOVERNANCE_DOC")"
+    gov_doc_expected="$(printf '<!-- dial-table:begin -->\n%s\n<!-- dial-table:end -->' \
+      "$(bash "$GOVERNANCE_RESOLVER" --print-table)")"
+    if [ "$gov_doc_block" = "$gov_doc_expected" ]; then
+      echo "ok:   $GOVERNANCE_DOC's dial table matches the resolver's authoritative table"
+    else
+      echo "FAIL: $GOVERNANCE_DOC's dial table has drifted from the resolver's authoritative table:"
+      diff <(printf '%s\n' "$gov_doc_block") <(printf '%s\n' "$gov_doc_expected") \
+        | sed 's/^/      /'
+      echo "      regenerate the block between the markers with: bash $GOVERNANCE_RESOLVER --print-table"
+      fail=1
+    fi
+  fi
+fi
+
 # scripts/record-verification.sh's TAP parser only recognizes a requirement ID
 # when it is the test name's leading token immediately followed by a colon —
 # "^(ok|not ok) N REQ-NNN:". A name like "REQ-509(a): ..." references REQ-509

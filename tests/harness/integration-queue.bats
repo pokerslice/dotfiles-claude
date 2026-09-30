@@ -1927,7 +1927,9 @@ setup_file() {
     "home/settings.base.json" "settings.json" \
     "home/skills/drain/SKILL.md" "home/skills/drain/references/change-flow.md" \
     "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
-    "tests/harness/integration-queue.bats" "tests/harness/forge-conformance.bats"
+    "tests/harness/integration-queue.bats" "tests/harness/forge-conformance.bats" \
+    "scripts/governance-profile.sh" "templates/gate.json.example" \
+    "docs/governance-profile.md" "tests/harness/governance-profile.bats"
 }
 
 # plant_and_validate <relative-path> <content> — plant one bypass spelling in a
