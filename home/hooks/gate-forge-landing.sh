@@ -62,14 +62,19 @@ hook_require_jq gate-forge-landing || exit 0
 cmd="$(hook_json_str "$input" '.tool_input.command')"
 [ -n "$cmd" ] || exit 0
 
-# Cheap pre-filter: every spelling this gate cares about contains the literal
-# operation name. Commands that do not are the overwhelming majority and skip
-# tokenization entirely.
-case "$cmd" in
-  *land_proposal*) : ;;
-  *) exit 0 ;;
-esac
-
+# NO PRE-FILTER ON THE RAW COMMAND STRING. There was one here — a `case "$cmd"
+# in *<operation>*)` fast path that skipped tokenization for the overwhelming
+# majority of commands — and it was a silent bypass, because it tested the RAW
+# string while the scan it guarded compares QUOTE-REMOVED tokens. The shell
+# treats `land'_'proposal`, `land_pro"posal"` and `land\_proposal` as the same
+# word; none of them CONTAINS the literal substring, so all three exited 0
+# before the tokenizer ever ran, and the landing proceeded unprompted.
+#
+# The tokenizer is therefore the only decider — which is also exactly what
+# gate-runtime-currency.sh does with the same class of command. The cost is nil:
+# that hook already tokenizes every Bash command in this same hook chain, so the
+# work happens either way. Do NOT reintroduce a substring test here; any filter
+# that reads the command before quote removal is unsound by construction.
 cwd="$(hook_json_str "$input" '.cwd')"
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 
@@ -115,11 +120,12 @@ else
   # that could itself be a command closes that. Deliberately ONE level — a
   # deeper nest is a shell-in-a-shell the tokenizer does not claim to model,
   # and claiming otherwise would be the fail-open this gate exists to remove.
+  #
+  # Every token is re-tokenized, with no substring pre-filter — for the reason
+  # given at the top of this file. This was the second copy of that unsound
+  # test, and it had the identical hole one level down:
+  # `sh -c "bash port.sh land'_'proposal 1"`.
   for _gfl_t in ${_gfl_tokens[@]+"${_gfl_tokens[@]}"}; do
-    case "$_gfl_t" in
-      *land_proposal*) : ;;
-      *) continue ;;
-    esac
     case "$_gfl_t" in
       */port.sh|port.sh) continue ;;   # already judged by the scan above
     esac

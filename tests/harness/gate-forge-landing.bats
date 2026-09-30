@@ -115,13 +115,25 @@ asked() {
 @test "REQ-635: interpreter and env indirection do not hide the landing call" {
   # `sh -c '<command>'` hands the whole call in as ONE quoted token, whose own
   # basename is not port.sh — the cheapest way to walk past a token scan.
+  #
+  # The last four are QUOTE-OBFUSCATED spellings of the operation, and they are
+  # the regression test for a real silent bypass: the hook used to fast-path out
+  # on `case "$cmd" in *<operation>*)` before tokenizing, which tested the RAW
+  # command string while the scan it guarded compares QUOTE-REMOVED tokens. The
+  # shell reads all of these as the same word, none of them contains the literal
+  # substring, and all four were therefore allowed with no prompt at all. Both
+  # copies of that pre-filter are gone; these fixtures are what keeps them gone.
   local c
   for c in \
     "sh -c 'bash /Users/someone/.claude/forge/port.sh $OP 42'" \
     "bash -c \"bash ~/.claude/forge/port.sh $OP 42\"" \
     "env FOO=1 bash /Users/someone/.claude/forge/port.sh $OP 42" \
     "cd /tmp && bash ~/.claude/forge/port.sh $OP 42" \
-    "echo start; bash ~/.claude/forge/port.sh $OP 42"
+    "echo start; bash ~/.claude/forge/port.sh $OP 42" \
+    "bash ~/.claude/forge/port.sh land'_'proposal 42" \
+    "bash ~/.claude/forge/port.sh land_pro\"posal\" 42" \
+    "bash ~/.claude/forge/port.sh land\\_proposal 42" \
+    "sh -c \"bash ~/.claude/forge/port.sh land'_'proposal 42\""
   do
     run gate "$c"
     asked || { echo "NOT asked for: $c"; return 1; }
