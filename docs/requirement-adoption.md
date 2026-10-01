@@ -307,8 +307,10 @@ reviewed, so:
    <dir>/.claude/requirements.json`, then add `component`, review it, and commit
    it. Un-ignore and protect it the way this repo does.
 2. Name each test `REQ-<id>: <assertion>` (the form the release write-back
-   scores off the TAP line — `scripts/validate-config.sh` lints that contract),
-   and/or carry a `# @verifies REQ-<id>` comment. Either satisfies this gate.
+   scores off the TAP line — `scripts/validate-config.sh` lints that contract
+   for `tests/requirements/` only, never repo-wide, so a correctly named test
+   elsewhere satisfies this gate without that lint ever seeing it), and/or
+   carry a `# @verifies REQ-<id>` comment. Either satisfies this gate.
 3. While the repo is on R1 `adopting`, the gate **announces**. Promotion to R2
    is a tracked change, not an edit nobody reviewed — see
    `docs/governance-profile.md` § Demotion and promotion.
