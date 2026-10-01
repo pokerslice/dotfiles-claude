@@ -24,12 +24,30 @@ bash scripts/verify-requirement-adoption.sh --repo .                  # check
 bash scripts/verify-requirement-adoption.sh --repo . --print-manifest # regenerate
 ```
 
+Run it with **bash**, and from the **harness checkout** (`$ADOPT` in
+`SKILL.md` § Ports). `sh`/`zsh` exit `64` by design; a cwd-relative spelling
+would resolve to the *target's* copy, and a repo that supplies the checker
+grades itself.
+
+## Enforcement surface — what this is and is not
+
+This is a **script the drain is instructed to run**, not a hook that fires
+whether or not anybody remembers. An agent that skips § 0 step 4 is still
+indistinguishable from one that ran it — which is a weaker form of the very
+anti-pattern REQ-636 names. It is the same residual gap every other § 0
+preflight check has (`check-batch-belongs.sh`, the live-board check), so it is
+not a regression, but it is also not something this page will claim is closed.
+**Hook-level enforcement is tracked as AB#684.** What *is* mechanical today:
+once invoked, the refusal cannot be argued with, silenced (`--quiet` cannot
+suppress a warning or a refusal), or satisfied by an empty or unreadable
+manifest.
+
 ## The two artifacts
 
 | Artifact | Where | What it is |
 | --- | --- | --- |
 | **Requirements manifest** | `.claude/requirements.json` | The requirement ids this component commits to verify. |
-| **`@verifies` annotations** | the repo's test roots | The same annotation `docs/work-item-schema.md` § 3 defines and the release write-back harvests: `# @verifies REQ-<id>`. |
+| **Tests that name their requirement** | test files under the repo's test roots | Either form the release write-back scores — see below. |
 
 `.claude/` rather than `tests/` or `docs/` because it is the one directory a
 harness-onboarded repo is guaranteed to have, and because the manifest is a
@@ -37,6 +55,50 @@ governance declaration — it belongs next to `.claude/gate.json`, which is read
 by the same preflight. In this repository both files are excepted from the
 `.claude/*` ignore rule and both are declared `protected`: an untracked
 declaration governs only the machine that happens to have a copy.
+
+### How a test names its requirement — BOTH forms count
+
+`scripts/record-verification.sh`'s **primary** harvest is the TAP *result name*,
+`^(ok|not ok) N REQ-NNN:` — i.e. a test **declared** with a leading `REQ-NNN:`.
+The `# @verifies` comment is only its *secondary* fallback, and that fallback is
+scoped to `tests/requirements/`. An earlier version of this gate recognized only
+the comment, which made it refuse requirements this repository demonstrably
+verifies: `tests/harness/forge-conformance.bats` names **REQ-553** in three
+TAP-scored test names and carries no comment. Three forms are recognized, and
+the grammar lives in exactly one place (`_ADOPT_ANNOTATION` in the checker):
+
+```
+# @verifies REQ-553          // @verifies REQ-553      -- @verifies REQ-553
+@test "REQ-553: the port rejects an unsupported capability" { ... }
+it("REQ-553: ...")   test('REQ-553: ...')   describe("REQ-553: ...")
+```
+
+Forms 2 and 3 are anchored to a test **declaration**, not to any quoted string
+starting `REQ-NNN:` — an assertion inside a test that merely mentions an id must
+not mint evidence for it.
+
+### Only test FILES are scanned, and never the manifest
+
+The harvest is restricted to files whose names match the test-file contract —
+`*.bats`, `*_test.*`, `*.test.*`, `test_*`, `*_spec.*`, `*.spec.*`, `*Test.*`,
+`*Tests.*`, `*Spec.*` — `.git/` and `.claude/` directories are pruned, and the
+manifest file itself is excluded. **A declared root that contains the manifest is
+refused by name**, which is what refuses `test_roots: ["."]` whenever the
+manifest sits at the default location.
+
+All three constraints are load-bearing, not tidiness. Without them a repo
+containing **exactly one file** — its own manifest, whose entries carried
+`"note": "@verifies REQ-636"`, with `test_roots: ["."]` — reported
+`adopted: true`. Both set directions below were satisfied by the same
+attacker-authored file, so checking both could not help: the manifest was its
+own evidence. A `tests/notes.md` holding the prose `@verifies REQ-1` passed the
+same way. The report therefore also lists `annotated_files`, so a reviewer can
+see at a glance when the "evidence" is one JSON file.
+
+Vendored trees (`node_modules`, `vendor`, `.venv`) are **not** pruned: importing
+a dependency's tests as evidence would require that dependency to use this
+repo's `REQ-NNN` convention, so it is a cost-and-noise question rather than a
+bypass. A repo with a large vendor tree should declare narrower `test_roots`.
 
 ### Manifest schema
 
@@ -52,9 +114,18 @@ declaration governs only the machine that happens to have a copy.
 ```
 
 Only `requirements` and `test_roots` are read. Each entry must be an **object**
-with a string **`id`** of exactly `REQ-<digits>`; extra keys are ignored, which
-is what lets the manifest carry titles, owners or notes for humans without the
-checker growing an opinion about them.
+with a string **`id`** of the form `REQ-<1 to 18 digits>`; extra keys are
+ignored, which is what lets the manifest carry titles, owners or notes for
+humans without the checker growing an opinion about them. The **digit bound** is
+not cosmetic: shape alone (`REQ-[0-9]+`) accepted a 1.1-million-digit id as
+"well formed", which then flowed into the report builder and overflowed its
+argument list.
+
+`test_roots` entries must be relative, must contain **only printable ASCII**,
+must not traverse with `..`, must resolve inside the repo, must not contain the
+manifest, and must not duplicate or nest inside one another. The printable-ASCII
+rule is deliberately strict: a path this gate cannot safely echo in a diagnostic
+is one it refuses rather than guesses about. At most 64 roots are accepted.
 
 ## Adoption is a set comparison, in BOTH directions
 
@@ -106,14 +177,42 @@ An **undeclared** posture resolves to the most-governed profile, so "forgot to
 declare" gets `enforce`. That secure default is the resolver's guarantee and is
 not repeated here — there is no code default in this script to drift from it.
 
+### `warn` means two different things, and they are said differently
+
+Read **`.adoption_deviation`**, not just `.adoption`:
+
+- `false` — the profile *prescribes* `warn` (R1 `adopting`). This is the
+  declared adoption phase: "a rung somebody renews, not one a repo quietly
+  stays on".
+- `true` — `warn` is an **override below** the profile's prescribed `enforce`.
+  An R3 `regulated` repo carrying `{"dials":{"adoption":"warn"}}` resolves this
+  way, and calling it "the declared adoption phase" was false on both halves: it
+  is a **single-dial downgrade of a stricter repo**, and a deviation the batch
+  gate must present. The checker says exactly that, and surfaces
+  `.adoption_profile_value` and the resolver's own `.posture_warnings` alongside
+  it.
+
 ### Exit codes
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | Adopted — or incomplete under `adoption=warn`, announced on stderr. The report's `.adopted` / `.missing` still show the gap, so exit 0 never has to be read as "all clear". |
 | `3` | Incomplete under `adoption=enforce` — the governed work is refused, and the missing artifacts are named. |
-| `64` | Usage error. |
-| `65` | **Could not determine**: no jq, an unreadable `--repo`, a missing resolver, or a posture the resolver refuses to resolve. This is not "nothing to check, proceed" — it stops the caller exactly like a refusal. |
+| `64` | Usage error, **or the wrong shell**: not bash, or bash in POSIX mode (`sh script`). |
+| `65` | **Could not determine**: no jq, an unreadable `--repo`, a missing resolver, a posture the resolver refuses to resolve, or an internal step that failed. This is not "nothing to check, proceed" — it stops the caller exactly like a refusal. |
+| anything else | **A STOP, never a pass.** `127` means the script is absent — the usual cause is a cwd-relative spelling resolving into the target repo or into `~/.claude/scripts/`, which does not exist. A crash is not an opinion about adoption. |
+
+That last row is a rule because its absence has already cost twice: invoked as
+`sh verify-requirement-adoption.sh`, bash ran in POSIX mode, the process
+substitutions failed to parse, and bash 3.2 reported the error and **exited 0** —
+the one status a caller reads as "adopted, proceed", for *any* repo. And an
+oversized manifest overflowed the report builder's argument list and exited
+`126`/`1` with empty stdout and no `drain[adoption]:` line at all. Both are
+fixed; the written rule is what stops the next one being read as a pass.
+
+`--quiet` suppresses **only** the success line. A warning, a refusal and a stop
+are never silenceable — a flag that could delete them would delete the whole
+point of `adoption=warn`.
 
 ## It never fails open
 
@@ -128,15 +227,40 @@ The manifest must also **read the way it resolves**, the same shapes
 
 - **Duplicate keys.** JSON permits them and jq keeps the *last*, while a
   reviewer, a diff and a grep all see the *first*. Scope: top-level keys and the
-  keys inside each `requirements[]` entry — exactly what is read. Array
-  *indices* are not counted, so two legitimate requirements are never mistaken
-  for a duplicate.
+  keys **directly** inside each `requirements[]` entry — exactly the two levels
+  the checker reads, and no deeper. So
+  `{"requirements":[{"id":"REQ-1","meta":{"k":1,"k":2}}]}` passes today. That is
+  correct while nothing reads `meta`, and becomes a real hole the moment a
+  consumer does (AB#647 is the first candidate): **widen the depth in the same
+  change that starts reading a nested field.** Array *indices* are not counted,
+  so two legitimate requirements are never mistaken for a duplicate.
 - **More than one top-level JSON value.** `{…} {…}` is a valid jq stream; only
   the last would be read.
 - **An empty or whitespace-only file.** It holds no JSON value at all, and every
   shape probe over no input succeeds vacuously.
 - **A non-object root, a directory, an unreadable file** — each says which,
   rather than blaming the syntax for a permission problem.
+- **A `test_roots` entry carrying a newline.** `["tests\n.claude"]` used to read
+  as *two* roots — pulling `.claude`, where the manifest lives, into the scan —
+  while a reviewer saw one. Roots are now read one jq call at a time (`read`
+  consumes `\n` as a delimiter and drops `\0` outright, so no single-pipeline
+  read can be correct here) and their shape is checked **in jq**, before the
+  value reaches any shell construct that could mangle it.
+
+### An incomplete scan is diagnosed, not reported as "no annotations"
+
+If `find` cannot read a directory, or a candidate test file is unreadable, the
+report carries `scan_incomplete: true` and `unreadable_candidate_count`, and the
+message says the scan did not complete rather than claiming the suite names no
+requirement. The distinction matters because the wrong message is *actionable in
+the wrong direction*: an operator told "no test carries an annotation" might
+plausibly go and edit the manifest. `scan_incomplete` also forces
+`adopted: false`, so the ambiguity can never resolve to a pass.
+
+(grep's own exit status is deliberately **not** consulted: `xargs` collapses
+"no match" (1) and "error" (2) into 123, so it cannot tell them apart and must
+not pretend to. Incompleteness is measured from `find`'s status and an explicit
+readability check instead, both of which are unambiguous.)
 
 ## The target repo is untrusted
 
@@ -144,29 +268,47 @@ The point of the check is that it may be pointed at a repository nobody has
 reviewed, so:
 
 - **The resolver that decides the severity is the harness's own copy**,
-  addressed from the checker's location — never the target's. A target that
-  could supply the resolver could choose how governed it is, the same defect
-  class as a queue gate running the tree it is judging.
-- **Declared `test_roots` are untrusted paths.** Each must be relative, free of
-  control characters, free of `..` segments, an existing directory, and must
-  **resolve** (`pwd -P`) inside the repo — so a root reached through a symlink
-  cannot present somebody else's annotated suite as this repo's evidence. An
-  invalid root is a *named finding*, never a silently dropped one: dropping it
-  would shrink the scanned surface to nothing and read as "no annotations".
+  addressed from the checker's **symlink-resolved** real location. `BASH_SOURCE[0]`
+  is whatever name the caller used and bash does not resolve it; `pwd -P`
+  resolves the directory a script is reached *through*, not the script file. So
+  a symlink at `<target>/scripts/verify-requirement-adoption.sh` pointing at the
+  harness made the harness root resolve to the **target**, and the target's own
+  `scripts/governance-profile.sh` was then *executed* — arbitrary code plus an
+  attacker-chosen severity. The resolved `harness_root` is now reported, so a
+  caller can see which tree answered.
+- **Running out of the tree under judgement is legitimate but never silent.**
+  `harness_is_target: true` is the self-check (this repo checking itself, or a
+  repo that vendors the harness), and it is announced. It is *not* refused,
+  because refusing it would refuse the dogfood; the control over *which copy
+  runs* is the invocation path (`$ADOPT`, `SKILL.md` § Ports).
+- **Declared `test_roots` are untrusted paths.** Each must be relative,
+  printable-ASCII only, free of `..` segments, an existing directory, must
+  **resolve** (`pwd -P`) inside the repo, must not contain the manifest, and must
+  not duplicate or nest inside another root — so a root reached through a
+  symlink cannot present somebody else's annotated suite as this repo's
+  evidence, and a nested pair cannot double-count its own. An invalid root is a
+  *named finding*, never a silently dropped one: dropping it would shrink the
+  scanned surface to nothing and read as "no annotations".
 - **Nothing read from the manifest is interpolated into a shell command.** Roots
   reach `find` as argv elements; every jq call passes values with `--arg`.
+- **Large lists never reach an argv.** The report is built with `--slurpfile` /
+  `--rawfile` from temp files. Passing a megabyte of attacker-chosen ids as
+  `--argjson` overflowed `ARG_MAX` and crashed with an undocumented status, an
+  empty stdout and no message. Only bounded scalars are arguments now, and every
+  remaining top-level command substitution is routed through the named 65 stop.
 - **Values echoed into a diagnostic are sanitized** — control characters
   stripped and length bounded — so a crafted key cannot forge a second
   `drain[adoption]:` line, repaint a terminal, or bury the rest of the message.
+  The *message* is not truncated, only the untrusted values inside it.
 
 ## Onboarding a repo
 
 1. `bash scripts/verify-requirement-adoption.sh --repo <dir> --print-manifest >
    <dir>/.claude/requirements.json`, then add `component`, review it, and commit
    it. Un-ignore and protect it the way this repo does.
-2. Annotate tests with `# @verifies REQ-<id>` and name them
-   `REQ-<id>: <assertion>` (the release write-back's parser requires the leading
-   token — `scripts/validate-config.sh` lints that contract).
+2. Name each test `REQ-<id>: <assertion>` (the form the release write-back
+   scores off the TAP line — `scripts/validate-config.sh` lints that contract),
+   and/or carry a `# @verifies REQ-<id>` comment. Either satisfies this gate.
 3. While the repo is on R1 `adopting`, the gate **announces**. Promotion to R2
    is a tracked change, not an edit nobody reviewed — see
    `docs/governance-profile.md` § Demotion and promotion.

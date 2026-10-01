@@ -1,5 +1,5 @@
 {
-  "//": "REQ-636: the requirements this component verifies by automated test. Each id here MUST be proven by a @verifies-annotated test, and every annotated requirement MUST appear here — scripts/verify-requirement-adoption.sh enforces both directions. Regenerate with: bash scripts/verify-requirement-adoption.sh --repo . --print-manifest",
+  "//": "REQ-636: the requirements this component verifies by automated test. Each id here MUST be named by a test (a @verifies comment, or a test declared as \"REQ-NNN: <assertion>\"), and every requirement a test names MUST appear here — scripts/verify-requirement-adoption.sh enforces both directions. Regenerate with: bash scripts/verify-requirement-adoption.sh --repo . --print-manifest",
   "component": "dotfiles-claude",
   "source": "Azure DevOps board, component 252 dotfiles-claude (docs/work-item-schema.md)",
   "test_roots": [
@@ -158,6 +158,9 @@
     },
     {
       "id": "REQ-550"
+    },
+    {
+      "id": "REQ-553"
     },
     {
       "id": "REQ-599"

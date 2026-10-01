@@ -40,6 +40,17 @@ success, **1** skip/already-claimed. Anything else — **2** unsupported,
 hand the step to the operator.** Never substitute a raw code-host/board CLI:
 sanitization and capability checks live in the port.
 
+**`$ADOPT`** — `scripts/verify-requirement-adoption.sh` **in the harness
+checkout** (this repo), i.e. `<harness-checkout>/scripts/verify-requirement-adoption.sh`
+when the tree being drained is some other repo. It is the mirror image of the
+queue: the queue deliberately runs the **target's** copy (it runs that repo's own
+gate), and this one must deliberately **never** — a target that supplies the
+checker grades itself, and a target that supplies the `governance-profile.sh`
+next to it picks its own severity. A cwd-relative spelling resolves to the
+target's `scripts/` (or to nothing: `~/.claude/scripts/` does not exist —
+`install.sh` projects `home/**`, `templates/` and `scripts/boards/` only), so
+**127 or a missing file is a STOP, never a skip.**
+
 References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) ·
 `board-ops.md` (modes, claims) · `change-flow.md` (branch, marker, PR) ·
 `parallel.md` (tracks, seams, one writer) · `smoke.md`.
@@ -69,22 +80,37 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    check) — a DRY-RUN board reports false success and is a **systemic
    blocker** (§3), never something to drain through.
 4. **Prove the repo practises requirement-mapped verification before working
-   it** — `bash scripts/verify-requirement-adoption.sh --repo <repo>` (REQ-636).
-   The whole harness assumes a repo where a requirement traces to the test that
-   proves it — the verification bar, the release write-back, the falsification
-   manifest all depend on it — and nothing checked that assumption, so a repo
-   with no requirements manifest and a suite naming no requirement drained
-   exactly like one with both, minting evidence nothing could be mapped back to.
-   Severity is **not a flag**: it is the repo's resolved `dials.adoption`
-   (`scripts/governance-profile.sh`), so the same tree cannot refuse or shrug
-   depending on how the check was called. Exit **0** = adopted, or incomplete
-   under `adoption=warn` — the declared adoption phase, which is **announced at
-   the §1 gate**, not refused; **3** = incomplete under `adoption=enforce` ⇒
-   **STOP before the §1 batch gate**, quoting the named missing artifacts;
-   **65** = could not determine (no jq, an unreadable manifest path, an
-   unresolvable posture) — never "nothing to check, proceed", and it stops too.
-   Both are **systemic** blockers (§3): the *repo*, not an item, is unready.
-   `docs/requirement-adoption.md`.
+   it** (REQ-636) — `bash "$ADOPT" --repo <repo>`, with `$ADOPT` **spelled as
+   the harness checkout's copy** (see § Ports; never the target's, and never
+   cwd-relative). The whole harness assumes a repo where a requirement traces to
+   the test that proves it — the verification bar, the release write-back, the
+   falsification manifest all depend on it — and nothing checked that
+   assumption, so a repo with no requirements manifest and a suite naming no
+   requirement drained exactly like one with both, minting evidence nothing
+   could be mapped back to. Severity is **not a flag**: it is the repo's resolved
+   `dials.adoption` (`scripts/governance-profile.sh`), so the same tree cannot
+   refuse or shrug depending on how the check was called. Exits:
+   - **0** = adopted · or incomplete under `adoption=warn`, in which case the
+     stderr findings are **carried into the §1 gate verbatim**. Read
+     `.adoption_deviation`: `false` means the profile prescribes `warn` (the
+     declared adoption phase); `true` means a single-dial **downgrade** of a
+     stricter repo, which the gate presents as a deviation.
+   - **3** = incomplete under `adoption=enforce` ⇒ **STOP before the §1 batch
+     gate**, quoting the named missing artifacts.
+   - **64** = usage, or the wrong shell. **65** = could not determine (no jq, an
+     unreadable repo, an unresolvable posture, an internal step that failed) —
+     never "nothing to check, proceed".
+   - **Any other status is a STOP, not a pass** — `127` means the script is
+     absent (the cwd-relative spelling this replaced), and a crash is not an
+     opinion about adoption. Never run it through `sh`/`zsh`: a non-bash shell
+     exits **64** by design, and the one that did not used to exit **0**.
+
+   3, 64, 65 and "anything else" are all **systemic** blockers (§3): the *repo*,
+   not an item, is unready. `docs/requirement-adoption.md`.
+   <!-- DEFERRED: AB#684 (hook-enforce preflight checks) -->
+   This step is a script the drain is *instructed* to run, not a hook that fires
+   regardless — an agent that skips it still reads as one that ran it, the same
+   residual gap every § 0 check has. AB#684 tracks closing it.
 5. **Compute** the ready batch and stale-claim reset list — compute only;
    neither acts before §1 approves it (`board-ops.md` §§ Selection,
    Reclamation).
