@@ -68,10 +68,27 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
 3. **Confirm the board is live, not DRY-RUN** (`board-ops.md` § Live-board
    check) — a DRY-RUN board reports false success and is a **systemic
    blocker** (§3), never something to drain through.
-4. **Compute** the ready batch and stale-claim reset list — compute only;
+4. **Prove the repo practises requirement-mapped verification before working
+   it** — `bash scripts/verify-requirement-adoption.sh --repo <repo>` (REQ-636).
+   The whole harness assumes a repo where a requirement traces to the test that
+   proves it — the verification bar, the release write-back, the falsification
+   manifest all depend on it — and nothing checked that assumption, so a repo
+   with no requirements manifest and a suite naming no requirement drained
+   exactly like one with both, minting evidence nothing could be mapped back to.
+   Severity is **not a flag**: it is the repo's resolved `dials.adoption`
+   (`scripts/governance-profile.sh`), so the same tree cannot refuse or shrug
+   depending on how the check was called. Exit **0** = adopted, or incomplete
+   under `adoption=warn` — the declared adoption phase, which is **announced at
+   the §1 gate**, not refused; **3** = incomplete under `adoption=enforce` ⇒
+   **STOP before the §1 batch gate**, quoting the named missing artifacts;
+   **65** = could not determine (no jq, an unreadable manifest path, an
+   unresolvable posture) — never "nothing to check, proceed", and it stops too.
+   Both are **systemic** blockers (§3): the *repo*, not an item, is unready.
+   `docs/requirement-adoption.md`.
+5. **Compute** the ready batch and stale-claim reset list — compute only;
    neither acts before §1 approves it (`board-ops.md` §§ Selection,
    Reclamation).
-5. **Prove the batch belongs here before planning it** — `query_ready` is scoped
+6. **Prove the batch belongs here before planning it** — `query_ready` is scoped
    by component and the configured ready tag (`board.env AZDO_READY_TAG`; AB#597),
    but the drain does not take that on trust: run `bash
    scripts/drain/check-batch-belongs.sh --items <ready-docs.json> --field
@@ -80,7 +97,7 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    (a mismatch, or the field is unset — it **fails closed**) ⇒ a batch drawn from
    the wrong backlog is a **systemic** blocker (§3): stop before the §1 gate.
    `65` = could not compare, also stop.
-6. **Export a DURABLE `RUNNER_ID` before any marker is written** — source
+7. **Export a DURABLE `RUNNER_ID` before any marker is written** — source
    `scripts/boards/resolve-runner-id.sh` (the adapters do too, so claim
    attribution and the one-writer marker agree). A PID-derived id changes on the
    next restart and locks the drain out of its own worktree (AB#595); when the

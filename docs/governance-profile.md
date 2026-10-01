@@ -9,7 +9,11 @@ remove — an undeclared dial resolved to whatever the code path defaulted to,
 which was almost always the *least* governed value, and nothing said so.
 
 The resolver is [`scripts/governance-profile.sh`](../scripts/governance-profile.sh).
-It is read-only: it reports a posture, it never blocks on one.
+It is read-only: it reports a posture, it never blocks on one. Blocking belongs
+to the consumers that resolve a dial and act on it; the first of them is
+[`scripts/verify-requirement-adoption.sh`](../scripts/verify-requirement-adoption.sh)
+(REQ-636), which reads `dials.adoption` and refuses or merely announces
+accordingly — see [`docs/requirement-adoption.md`](requirement-adoption.md).
 
 ```sh
 bash scripts/governance-profile.sh --repo .        # resolved posture, as JSON

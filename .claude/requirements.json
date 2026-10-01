@@ -1,0 +1,178 @@
+{
+  "//": "REQ-636: the requirements this component verifies by automated test. Each id here MUST be proven by a @verifies-annotated test, and every annotated requirement MUST appear here — scripts/verify-requirement-adoption.sh enforces both directions. Regenerate with: bash scripts/verify-requirement-adoption.sh --repo . --print-manifest",
+  "component": "dotfiles-claude",
+  "source": "Azure DevOps board, component 252 dotfiles-claude (docs/work-item-schema.md)",
+  "test_roots": [
+    "tests"
+  ],
+  "requirements": [
+    {
+      "id": "REQ-275"
+    },
+    {
+      "id": "REQ-276"
+    },
+    {
+      "id": "REQ-277"
+    },
+    {
+      "id": "REQ-285"
+    },
+    {
+      "id": "REQ-286"
+    },
+    {
+      "id": "REQ-294"
+    },
+    {
+      "id": "REQ-299"
+    },
+    {
+      "id": "REQ-304"
+    },
+    {
+      "id": "REQ-305"
+    },
+    {
+      "id": "REQ-306"
+    },
+    {
+      "id": "REQ-307"
+    },
+    {
+      "id": "REQ-317"
+    },
+    {
+      "id": "REQ-322"
+    },
+    {
+      "id": "REQ-323"
+    },
+    {
+      "id": "REQ-324"
+    },
+    {
+      "id": "REQ-336"
+    },
+    {
+      "id": "REQ-337"
+    },
+    {
+      "id": "REQ-338"
+    },
+    {
+      "id": "REQ-351"
+    },
+    {
+      "id": "REQ-352"
+    },
+    {
+      "id": "REQ-353"
+    },
+    {
+      "id": "REQ-363"
+    },
+    {
+      "id": "REQ-364"
+    },
+    {
+      "id": "REQ-365"
+    },
+    {
+      "id": "REQ-377"
+    },
+    {
+      "id": "REQ-378"
+    },
+    {
+      "id": "REQ-379"
+    },
+    {
+      "id": "REQ-380"
+    },
+    {
+      "id": "REQ-381"
+    },
+    {
+      "id": "REQ-382"
+    },
+    {
+      "id": "REQ-383"
+    },
+    {
+      "id": "REQ-384"
+    },
+    {
+      "id": "REQ-385"
+    },
+    {
+      "id": "REQ-425"
+    },
+    {
+      "id": "REQ-474"
+    },
+    {
+      "id": "REQ-475"
+    },
+    {
+      "id": "REQ-476"
+    },
+    {
+      "id": "REQ-477"
+    },
+    {
+      "id": "REQ-478"
+    },
+    {
+      "id": "REQ-479"
+    },
+    {
+      "id": "REQ-480"
+    },
+    {
+      "id": "REQ-481"
+    },
+    {
+      "id": "REQ-482"
+    },
+    {
+      "id": "REQ-488"
+    },
+    {
+      "id": "REQ-490"
+    },
+    {
+      "id": "REQ-509"
+    },
+    {
+      "id": "REQ-510"
+    },
+    {
+      "id": "REQ-511"
+    },
+    {
+      "id": "REQ-512"
+    },
+    {
+      "id": "REQ-524"
+    },
+    {
+      "id": "REQ-550"
+    },
+    {
+      "id": "REQ-599"
+    },
+    {
+      "id": "REQ-615"
+    },
+    {
+      "id": "REQ-635"
+    },
+    {
+      "id": "REQ-636"
+    },
+    {
+      "id": "REQ-644"
+    }
+  ]
+}
