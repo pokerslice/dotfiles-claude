@@ -254,6 +254,17 @@ With no identity, every adapter enters announced no-write mode: it prints a
 `DRY-RUN` line per intended write, exits `0`, and mutates nothing. `BOARD_DRY_RUN=1`
 forces that mode explicitly.
 
+No-write mode gates **writes only**. A read needs an identity but no write
+authority, so `get_item`, `get_relations` and `get_comments` never gate on
+`BOARD_DRY_RUN`: with a usable identity they return the board's real answer even
+under `BOARD_DRY_RUN=1`. A read that genuinely cannot be performed — no usable
+identity at all — is **FAILED** (see the [outcome vocabulary](#outcome-vocabulary)),
+with a stderr message naming the cause; it is never a stub or empty document with
+exit `0`, because that is indistinguishable from "the board has nothing".
+(The other list/query reads — `query_ready`, `query_stale_claims`, `list_items`,
+`query` — still announce a dry-run and return empty in no-write mode on the live
+adapters; bringing them under the same rule is tracked separately.)
+
 ---
 
 ## Operation set
@@ -560,7 +571,7 @@ Environment knobs that apply to every adapter:
 |---|---|
 | `BOARD_PLATFORM` | selects the adapter (default `azuredevops`) |
 | `BOARD_CONFIG` | explicit path to `board.env` |
-| `BOARD_DRY_RUN=1` | forces announced no-write mode |
+| `BOARD_DRY_RUN=1` | forces announced no-write mode (writes only; `get_item` / `get_relations` / `get_comments` still read the real board) |
 | `BOARD_PROFILE` | explicit path to a process profile JSON |
 | `RUNNER_ID` | attribution for claims where the platform allows a non-identity string |
 

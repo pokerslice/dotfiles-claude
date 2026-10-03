@@ -829,3 +829,73 @@ SH
 
   rm -rf "$stubdir"; rm -f "$url_file"
 }
+
+# -----------------------------------------------------------------------------
+# AB#643 — a READ never gates on write authority / dry-run. The live azuredevops
+# adapter's no-credentials mode used to make get_item / get_relations /
+# get_comments answer a stub (`{"id":N,"fields":{}}`, `[]`) with exit 0, which is a
+# lie about the board. A read that cannot be performed is an honest error (FAILED,
+# legacy exit 2), and a read with credentials returns the real answer even under
+# BOARD_DRY_RUN=1. curl is stubbed: no live network call.
+# -----------------------------------------------------------------------------
+
+# _ab643_curl_stub — a curl that answers the work-item GET and the comments GET with
+# canned JSON and logs every request URL.
+_ab643_curl_stub() {
+  local stubdir="$BATS_TEST_TMPDIR/ab643bin"; mkdir -p "$stubdir"
+  : >"$BATS_TEST_TMPDIR/curl.log"
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+out=""; prev=""; url=""
+for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; url="\$a"; done
+printf '%s\n' "\$url" >>"$BATS_TEST_TMPDIR/curl.log"
+case "\$url" in
+  *comments*) body='{"comments":[{"text":"real board comment","createdBy":{"displayName":"Alice"},"createdDate":"2026-01-01T00:00:00Z"}]}' ;;
+  *) body='{"id": 4242, "fields": {"System.Title": "real title"}, "relations": [{"rel":"System.LinkTypes.Hierarchy-Reverse","url":"https://dev.azure.com/o/p/_apis/wit/workItems/7"}]}' ;;
+esac
+[ -n "\$out" ] && printf '%s' "\$body" >"\$out"
+printf '%s' "200"
+SH
+  chmod +x "$stubdir/curl"
+  printf '#!/bin/bash\nexit 1\n' >"$stubdir/az"; chmod +x "$stubdir/az"
+  echo "$stubdir"
+}
+
+@test "REQ-509: AB643 azuredevops reads return the board's real answer under BOARD_DRY_RUN=1 when credentials are present" {
+  local stub; stub="$(_ab643_curl_stub)"
+
+  run --separate-stderr env PATH="$stub:$PATH" BOARD_DRY_RUN=1 AZURE_DEVOPS_EXT_PAT=dummy \
+    bash -c 'source scripts/boards/azuredevops.sh; _adapter_get_item 4242'
+  echo "get_item: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.fields["System.Title"]' <<<"$output")" = "real title" ]
+
+  run --separate-stderr env PATH="$stub:$PATH" BOARD_DRY_RUN=1 AZURE_DEVOPS_EXT_PAT=dummy \
+    bash -c 'source scripts/boards/azuredevops.sh; _adapter_get_relations 4242'
+  echo "get_relations: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'length' <<<"$output")" -eq 1 ]
+
+  run --separate-stderr env PATH="$stub:$PATH" BOARD_DRY_RUN=1 AZURE_DEVOPS_EXT_PAT=dummy \
+    bash -c 'source scripts/boards/azuredevops.sh; _adapter_get_comments 4242'
+  echo "get_comments: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.[0].text' <<<"$output")" = "real board comment" ]
+}
+
+@test "REQ-509: AB643 azuredevops reads with no usable credentials are an honest error, never a stub/empty success" {
+  # Credentials absent: AAD disabled (setup) and no PAT. A curl that, if reached,
+  # would hand back a document proves the read is refused BEFORE any transport.
+  local stub; stub="$(_ab643_curl_stub)"
+  local op
+  for op in "_adapter_get_item 4242" "_adapter_get_relations 4242" "_adapter_get_comments 4242"; do
+    run --separate-stderr env -u AZURE_DEVOPS_EXT_PAT PATH="$stub:$PATH" AZDO_DISABLE_AAD=1 \
+      bash -c "source scripts/boards/azuredevops.sh; $op"
+    echo "$op: status=$status stdout=[$output] stderr=[$stderr]"
+    [ "$status" -eq 2 ]          # FAILED (legacy-exit2 adapter), not DECLINED (1) or success
+    [ -z "$output" ]             # no stub / empty document on stdout
+    grep -qiE 'cannot read' <<<"$stderr"
+  done
+  # Refused before any request was made.
+  [ ! -s "$BATS_TEST_TMPDIR/curl.log" ]
+}

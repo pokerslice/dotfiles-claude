@@ -24,8 +24,10 @@
 #
 # Authentication (REQ-377): tries AAD bearer token first (via `az account get-access-token`),
 # falls back to PAT (AZURE_DEVOPS_EXT_PAT), announcing the fallback and its rotation
-# obligation on stderr the moment it is selected (REQ-524 clause 4). DRY-RUN mode when
-# neither is available. Set AZDO_DISABLE_AAD=1 to skip AAD and use only PAT (useful for
+# obligation on stderr the moment it is selected (REQ-524 clause 4). Writes run in
+# announced DRY-RUN (no-write) mode when neither is available; the identity-reading
+# operations get_item / get_relations / get_comments instead fail with an honest
+# error in that case rather than answer a stub/empty (AB#643). Set AZDO_DISABLE_AAD=1 to skip AAD and use only PAT (useful for
 # hermetic tests).
 #
 # Resilience: HTTP 404 (missing work item or RD) is logged and skipped, not fatal.
@@ -89,6 +91,22 @@ _resolve_auth() {
 
   # DRY-RUN: no credentials available
   _AZDO_AUTH_HEADER="DRY-RUN"
+  return 0
+}
+
+# _require_read_auth — gate for READ operations (get_item, get_relations, get_comments).
+# A read needs a usable identity but no write authority, and it is never suppressed
+# by a dry-run flag (BOARD_DRY_RUN is not consulted here). With NO usable credential
+# the read cannot be performed: report FAILED (exit 2 on this legacy-exit2 adapter)
+# on stderr instead of answering a stub/empty success that would lie about the board
+# (AB#643). Writes keep their DRY-RUN no-write mode untouched.
+# Usage: _require_read_auth <what>   Exit: 0 usable identity, 2 none.
+_require_read_auth() {
+  _resolve_auth
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    echo "  ERROR: cannot read the board ($1) — no usable credentials (no AAD token via az, no AZURE_DEVOPS_EXT_PAT); refusing to return an empty/stub answer (docs/board-port.md § Outcome vocabulary: FAILED)" >&2
+    return 2
+  fi
   return 0
 }
 
@@ -1197,13 +1215,8 @@ _adapter_get_item() {
 
   local work_item_id="$1"
 
-  # DRY-RUN: if no credentials available, return stub
-  _resolve_auth
-  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would get work item $work_item_id" >&2
-    echo '{"id": '"$work_item_id"', "fields": {}}'
-    return 0
-  fi
+  # A read never answers a stub: with no credentials it is an honest error (AB#643).
+  _require_read_auth "get work item $work_item_id" || return 2
 
   # LIVE mode: fetch work item
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
@@ -1231,13 +1244,8 @@ _adapter_get_relations() {
 
   local work_item_id="$1"
 
-  # DRY-RUN: if no credentials available, return empty relations
-  _resolve_auth
-  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would get relations for work item $work_item_id" >&2
-    echo '[]'
-    return 0
-  fi
+  # A read never answers empty relations: with no credentials it is an honest error (AB#643).
+  _require_read_auth "get relations for work item $work_item_id" || return 2
 
   # LIVE mode: fetch work item with relations
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
@@ -1366,11 +1374,9 @@ _adapter_get_comments() {
   _check_config || return 2
   local work_item_id="$1"
 
-  _resolve_auth
-  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "[]"
-    return 0
-  fi
+  # A read never answers "no comments" it did not verify: with no credentials it is an
+  # honest error (AB#643).
+  _require_read_auth "get comments for work item $work_item_id" || return 2
 
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local url="${azdo_base_url}/wit/workItems/${work_item_id}/comments?api-version=7.1-preview.3"
