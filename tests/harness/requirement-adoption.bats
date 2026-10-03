@@ -226,11 +226,13 @@ err_only() {
   local repo
   # MAJOR-1. record-verification.sh's PRIMARY harvest is the TAP result name
   # (^(ok|not ok) N REQ-NNN:), produced by this declaration form; the comment is
-  # only its secondary fallback, scoped to tests/requirements/. A gate that
-  # recognized only the comment refused requirements this repo demonstrably
-  # verifies — forge-conformance.bats names REQ-553 exactly this way and carries
-  # no comment, so declaring REQ-553 made the gate refuse while release would
-  # have posted its Pass.
+  # only its secondary fallback. A gate that recognized only the comment refused
+  # requirements this repo's suite really does name — forge-conformance.bats
+  # names REQ-553 exactly this way and carries no comment. NOTE the asymmetry,
+  # stated so it is not mistaken for agreement: release.yml passes no
+  # --test-results, so the write-back runs `bats tests/requirements/` ONLY and
+  # never scores forge-conformance.bats (tests/harness/). The gate's "adopted"
+  # set can therefore include requirements the release write-back never scores.
   repo="$(mkrepo "$GATE_ENFORCE")"
   manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
   annotated_test "$repo" 9001 tap
@@ -473,6 +475,40 @@ err_only() {
   [ "$(jq -r '.adoption' <<<"$OUT")" = "enforce" ]
 }
 
+# decoy_chain <repo> [checker] — entry.sh -> "decoy<LF>" -> the checker, with a
+# REGULAR file named plain "decoy" beside it. `$(readlink ...)` strips the
+# trailing newline off the link target, so a resolver that trusts it stops at
+# the decoy and resolves the harness root to the TARGET. Echoes the entry path.
+decoy_chain() {
+  local s="$1/scripts" target="${2:-$CHECKER}" nl
+  nl="$(printf 'decoy\nx')"; nl="${nl%x}"
+  mkdir -p "$s"
+  printf 'not the checker\n' >"$s/decoy"
+  ln -s "$target" "$s/$nl"
+  ln -s "$nl" "$s/entry.sh"
+  printf '%s' "$s/entry.sh"
+}
+
+@test "REQ-636: a link target ending in a NEWLINE cannot stop self-resolution at a decoy" {
+  local repo marker entry
+  # MINOR-1. `target="$(readlink "$src")"` strips trailing newlines, so a link
+  # whose target is "decoy<LF>" resolved to the plain file "decoy" — a regular
+  # file, so the loop stopped there — and the harness root became the target,
+  # whose own governance-profile.sh then ran and chose the severity.
+  repo="$(adopted_repo "$GATE_ENFORCE")"
+  marker="$repo/PWNED-target-resolver-ran"
+  hostile_resolver "$repo/scripts" "$marker"
+  entry="$(decoy_chain "$repo")"
+
+  err_only bash "$entry" --repo "$repo"
+  echo "rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ ! -e "$marker" ]
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adoption' <<<"$OUT")" = "enforce" ]
+  [ "$(jq -r '.harness_root' <<<"$OUT")" = "$REPO_ROOT_P" ]
+  [ "$(jq -r '.harness_is_target' <<<"$OUT")" = "false" ]
+}
+
 @test "REQ-636: running out of the tree under judgement is announced, not silent" {
   local out
   # Legitimate — it is how the harness checks itself, and how a repo that
@@ -565,6 +601,104 @@ err_only() {
   [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
 }
 
+# The three inputs the AB#640 security review reproduced passing under R3
+# `regulated` with adoption=enforce, AFTER the header and the doc already
+# claimed the extension exclusion and the comment-leader anchor that would have
+# refused them. Each file NAME satisfies the test-file contract (*.test.*,
+# test_*, *Spec.*), so the name rule is not what refuses them — that is why the
+# `notes.md` test above, which fails the name rule, never covered this.
+
+@test "REQ-636: a JSON file named like a test is not evidence — tests/fixtures.test.json" {
+  local repo
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf '{"note": "@%s REQ-%s"}\n' 'verifies' 9001 >"$repo/tests/fixtures.test.json"
+
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]
+  [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 0 ]
+  [ "$(jq -r '.annotated_test_count' <<<"$OUT")" -eq 0 ]
+}
+
+@test "REQ-636: a YAML file named like a test is not evidence — tests/test_data.yaml" {
+  local repo
+  # Refused by the EXTENSION rule alone: `it("REQ-N: ...")` is a form-3
+  # declaration, which is not leader-anchored, so nothing else stands in the way.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf 'scenario: it("REQ-%s: fabricated", x)\n' 9001 >"$repo/tests/test_data.yaml"
+
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]
+  [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 0 ]
+  [ "$(jq -r '.annotated_test_count' <<<"$OUT")" -eq 0 ]
+
+  # The control: the same declaration in a CODE file of the same name counts,
+  # so the rule is about the extension and not a blanket refusal of test_*.
+  printf 'it("REQ-%s: real", function () {});\n' 9001 >"$repo/tests/test_data.js"
+  rm "$repo/tests/test_data.yaml"
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "--- as .js rc=$RC"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+}
+
+@test "REQ-636: a Markdown file named like a test is not evidence — tests/NotesSpec.md" {
+  local repo
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf 'This repo @%s REQ-%s by inspection.\n' 'verifies' 9001 >"$repo/tests/NotesSpec.md"
+
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]
+  [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 0 ]
+  [ "$(jq -r '.annotated_test_count' <<<"$OUT")" -eq 0 ]
+
+  # Upper-case extensions are the same data file, not a loophole.
+  mv "$repo/tests/NotesSpec.md" "$repo/tests/NotesSpec.MD"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 0 ]
+}
+
+@test "REQ-636: the comment form counts only behind a comment leader at line start" {
+  local repo
+  # Refused by the LEADER ANCHOR alone: the file is a real code file with a
+  # test name, so the extension and name rules both admit it. A string literal
+  # that merely contains the token is not an annotation.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf 'const s = "x @%s REQ-%s";\n' 'verifies' 9001 >"$repo/tests/prose.test.js"
+  printf 'echo "@%s REQ-%s"\n' 'verifies' 9001 >"$repo/tests/prose.bats"
+
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 2 ]
+  [ "$(jq -r '.annotated_test_count' <<<"$OUT")" -eq 0 ]
+
+  # The controls: every recognized leader, indented or not, still counts —
+  # `#`, `//`, `/*`, a block-comment continuation `*`, `--` and `;`.
+  local lead n=9100
+  for lead in '#' '  //' '/*' ' *' '--' ';;'; do
+    n=$((n + 1))
+    printf '%s @%s REQ-%s\n' "$lead" 'verifies' "$n" >"$repo/tests/lead-$n.test.js"
+  done
+  printf '{"requirements":[{"id":"REQ-9101"},{"id":"REQ-9102"},{"id":"REQ-9103"},{"id":"REQ-9104"},{"id":"REQ-9105"},{"id":"REQ-9106"}]}' \
+    >"$repo/.claude/requirements.json"
+  rm "$repo/tests/prose.test.js" "$repo/tests/prose.bats"
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "--- leaders rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.annotated_requirement_count' <<<"$OUT")" -eq 6 ]
+}
+
 @test "REQ-636: a .claude directory inside a test root is never scanned" {
   local repo
   repo="$(mkrepo "$GATE_ENFORCE")"
@@ -578,6 +712,169 @@ err_only() {
   [ "$RC" -eq 0 ]
   [ "$(jq -r '.undeclared_requirements | length' <<<"$OUT")" -eq 0 ]
   [ "$(jq -r '.annotated_requirement_count' <<<"$OUT")" -eq 1 ]
+}
+
+# selfref_test_file <repo> — a REAL test file whose content is a valid manifest
+# that also carries a form-3 declaration of the id it declares, i.e. a file that
+# is both the manifest and its own evidence once the manifest path aliases it.
+selfref_test_file() {
+  printf '{"requirements":[{"id":"REQ-9001","n":"%s(%sREQ-9001: self%s)"}]}' \
+    'it' "'" "'" >"$1/tests/manifest.test.js"
+}
+
+@test "REQ-636: a manifest that is a SYMLINK is refused — it cannot alias a test file" {
+  local repo
+  # BLOCKING-2. The manifest's DIRECTORY was resolved, never the file, so the
+  # root-contains-manifest refusal and the `! -path` exclusion both compared
+  # against `.claude/requirements.json` while the bytes lived in tests/. One
+  # real test file plus one symlink reported adopted:true — the manifest was
+  # its own evidence again, through an alias.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  selfref_test_file "$repo"
+  ln -s ../tests/manifest.test.js "$repo/.claude/requirements.json"
+
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]
+  [ "$(jq -r '.manifest_usable' <<<"$OUT")" = "false" ]
+  grep -qF "is a symbolic link" <<<"$ERR"
+
+  # A DANGLING symlink is refused the same way, not reported as "no manifest".
+  rm "$repo/.claude/requirements.json"
+  ln -s ../nowhere.json "$repo/.claude/requirements.json"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  grep -qF "is a symbolic link" <<<"$ERR"
+
+  # The second reviewer's shape, with NO .js disguise: the link targets a
+  # tests/m.test.json whose note carries the comment token. The extension rule
+  # would stop this one by accident; the symlink refusal must stop it DIRECTLY,
+  # so the assertion is the refusal's own message, not just the exit status.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  printf '{"requirements":[{"id":"REQ-9001","note":"@%s REQ-9001"}]}' 'verifies' \
+    >"$repo/tests/m.test.json"
+  ln -s ../tests/m.test.json "$repo/.claude/requirements.json"
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "--- m.test.json rc=$RC"; echo "$ERR"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]
+  grep -qF "is a symbolic link" <<<"$ERR"
+
+  # And through --manifest, which is the same untrusted path.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  selfref_test_file "$repo"
+  ln -s "$repo/tests/manifest.test.js" "$repo/alt-manifest.json"
+  err_only bash "$CHECKER" --repo "$repo" --manifest "$repo/alt-manifest.json"
+  [ "$RC" -eq 3 ]
+  grep -qF "is a symbolic link" <<<"$ERR"
+}
+
+@test "REQ-636: every recognised test-file name form is scanned, and a non-test name is not" {
+  local repo form name
+  # M5. Only `.bats` and `.test.js` were pinned, so deleting any of the other
+  # seven patterns from the find predicate turned nothing red. One row per
+  # pattern in the contract; each repo holds exactly that one file.
+  for form in 'x.bats' 'a_test.sh' 'a.test.js' 'test_a.py' 'a_spec.rb' \
+              'a.spec.ts' 'FooTest.java' 'FooTests.cs' 'FooSpec.scala'; do
+    repo="$(mkrepo "$GATE_ENFORCE")"
+    manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+    ann 9001 >"$repo/tests/$form"
+    err_only bash "$CHECKER" --repo "$repo"
+    echo "--- $form rc=$RC"
+    [ "$RC" -eq 0 ]
+    [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 1 ]
+    name="$(jq -r '.annotated_files[0]' <<<"$OUT")"
+    [ "${name##*/}" = "$form" ]
+  done
+
+  # The control: a helper with no test-shaped name is not a candidate at all.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  ann 9001 >"$repo/tests/helper.sh"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 0 ]
+}
+
+@test "REQ-636: each test-file name pattern is load-bearing — removing one drops exactly its form" {
+  local checker repo pair form pat
+  # The falsification half of the table above: with ONE pattern neutered, the
+  # file named in that form is no longer a candidate and the repo is refused.
+  for pair in "x.bats|-name '*.bats'" "a_test.sh|-name '*_test.*'" \
+              "a.test.js|-name '*.test.*'" "test_a.py|-name 'test_*'" \
+              "a_spec.rb|-name '*_spec.*'" "a.spec.ts|-name '*.spec.*'" \
+              "FooTest.java|-name '*Test.*'" "FooTests.cs|-name '*Tests.*'" \
+              "FooSpec.scala|-name '*Spec.*'"; do
+    form="${pair%%|*}"; pat="${pair#*|}"
+    repo="$(mkrepo "$GATE_ENFORCE")"
+    manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+    ann 9001 >"$repo/tests/$form"
+    checker="$(mksandbox)"
+    neuter "$checker" "$pat" "-name 'zz-pattern-neutered'"
+    err_only bash "$checker" --repo "$repo"
+    echo "--- $pat neutered, $form: rc=$RC"
+    [ "$RC" -eq 3 ]
+    [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 0 ]
+  done
+}
+
+@test "REQ-636: --manifest reads the named file instead of the default location" {
+  local repo
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  mkdir -p "$repo/governance"
+  printf '{"requirements":[{"id":"REQ-9001"}]}' >"$repo/governance/reqs.json"
+  annotated_test "$repo" 9001
+
+  # Without the flag the default location is empty: refused, naming it.
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  grep -qF ".claude/requirements.json" <<<"$ERR"
+
+  err_only bash "$CHECKER" --repo "$repo" --manifest "$repo/governance/reqs.json"
+  echo "rc=$RC"; echo "$ERR"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+  [ "$(jq -r '.manifest' <<<"$OUT")" = "$(cd -P "$repo/governance" && pwd)/reqs.json" ]
+}
+
+@test "REQ-636: jq missing, or the resolver missing, STOPS (65) — never a pass" {
+  local repo bin checker
+  repo="$(adopted_repo "$GATE_ENFORCE")"
+
+  # A PATH holding only `tr` (the stop message's sanitizer), so `command -v jq`
+  # fails. bash is invoked by absolute path.
+  bin="$BATS_TEST_TMPDIR/nojq$RANDOM"
+  mkdir -p "$bin"
+  ln -s "$(command -v tr)" "$bin/tr"
+  err_only env PATH="$bin" "$BASH" "$CHECKER" --repo "$repo"
+  echo "--- no jq: rc=$RC err=$ERR"
+  [ "$RC" -eq 65 ]
+  grep -qF "jq is required" <<<"$ERR"
+  [ -z "$OUT" ]
+
+  checker="$(mksandbox)"
+  rm "$(dirname "$checker")/governance-profile.sh"
+  err_only bash "$checker" --repo "$repo"
+  echo "--- no resolver: rc=$RC err=$ERR"
+  [ "$RC" -eq 65 ]
+  grep -qF "is missing — the adoption severity cannot be resolved" <<<"$ERR"
+  [ -z "$OUT" ]
+}
+
+@test "REQ-636: a manifest HARD-LINKED to a test file is refused — the same file by another name" {
+  local repo
+  # The same alias without a symlink: no path comparison can see it, so the
+  # scan compares every candidate to the manifest by device and inode (-ef).
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  selfref_test_file "$repo"
+  ln "$repo/tests/manifest.test.js" "$repo/.claude/requirements.json"
+
+  err_only bash "$CHECKER" --repo "$repo"
+  echo "rc=$RC"; echo "$ERR"; echo "$OUT"
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]
+  grep -qF "is the manifest itself" <<<"$ERR"
 }
 
 @test "REQ-636: the harness's own tree is scanned despite living under a .claude path" {
@@ -1080,6 +1377,69 @@ PY
   grep -qF 'DEFERRED: AB#684' "$skill"
 }
 
+@test "REQ-636: \$ADOPT has a concrete derivation, and no surface prints the cwd-relative spelling" {
+  local skill doc repo
+  # MINOR-2. SKILL.md forbids the cwd-relative `bash scripts/verify-...` call,
+  # yet the refusal hint and the doc's examples printed exactly that, and
+  # `<harness-checkout>` had no derivation an agent could execute.
+  skill="$REPO_ROOT/home/skills/drain/SKILL.md"
+  doc="$REPO_ROOT/docs/requirement-adoption.md"
+  grep -qF 'HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"' "$skill"
+  grep -qF 'ADOPT="$HARNESS/scripts/verify-requirement-adoption.sh"' "$skill"
+  ! grep -qF 'bash scripts/verify-requirement-adoption.sh' "$skill"
+  ! grep -qF 'bash scripts/verify-requirement-adoption.sh' "$doc"
+
+  # The derivation, executed against a projected-skills layout, really lands on
+  # the checkout that holds the checker (cd -P resolves the skill link FIRST,
+  # then walks up from its physical location).
+  local home="$BATS_TEST_TMPDIR/home$RANDOM"
+  mkdir -p "$home/.claude/skills"
+  ln -s "$REPO_ROOT_P/home/skills/drain" "$home/.claude/skills/drain"
+  [ "$(cd -P "$home/.claude/skills/drain/../../.." && pwd)" = "$REPO_ROOT_P" ]
+
+  # The refusal hint names the copy that RAN, absolutely — never a spelling that
+  # resolves against the operator's cwd.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  echo "$ERR"
+  grep -qF "regenerate a starting manifest with: bash \"$REPO_ROOT_P/scripts/verify-requirement-adoption.sh\"" <<<"$ERR"
+  ! grep -qF 'bash scripts/verify-requirement-adoption.sh' <<<"$ERR"
+}
+
+@test "REQ-636: SKILL.md stops on a target-supplied checker, and --auto cannot pass a gap through" {
+  local skill
+  # MINOR-2: harness_is_target on a repo that is NOT the harness means the
+  # target's own copy answered — the grade is self-awarded. MINOR-3: warn
+  # findings were "carried into the §1 gate verbatim", but --auto skips §1, so
+  # under --auto they reached nobody.
+  skill="$REPO_ROOT/home/skills/drain/SKILL.md"
+  grep -qF '.harness_is_target == true' "$skill"
+  grep -qF '.harness_root' "$skill"
+  grep -qF 'Under `--auto`' "$skill"
+  grep -qF '.adoption_deviation == true' "$skill"
+  grep -qF '.adopted == false' "$skill"
+  # M4: no projected scripts/ dir, so a missing checker is a STOP.
+  grep -qF 'not a file, STOP' "$skill"
+}
+
+@test "REQ-636: the doc and SKILL.md state the harvest's honest scope — a floor, not authenticity" {
+  local skill doc
+  # M1. The corrected wording lived only in the script header; the operator-
+  # facing surfaces still read as if a pass proved the evidence real. And M2:
+  # the doc claimed forge-conformance.bats was release-scored, which it is not.
+  skill="$REPO_ROOT/home/skills/drain/SKILL.md"
+  doc="$REPO_ROOT/docs/requirement-adoption.md"
+  grep -qF 'floor, not proof of authenticity' "$skill"
+  grep -qF 'skipped' "$skill"
+  grep -qF 'forged' "$skill"
+  grep -qF 'a FLOOR, not an authenticity proof' "$doc"
+  grep -qF 'A skipped test still counts' "$doc"
+  grep -qF 'A forged annotation inside a correctly named test file still counts' "$doc"
+  grep -qF 'never scored at release' "$doc"
+  ! grep -qF 'TAP-scored' "$doc"
+}
+
 # --- falsification (REQ-543): every refusal is red only because of its guard
 
 @test "REQ-636: each manifest guard is load-bearing — removing it makes the refusal disappear" {
@@ -1170,10 +1530,10 @@ GUARDS
   echo "--- manifest-root guard neutered: rc=$RC"
   ! grep -qF "contains the manifest" <<<"$ERR"
 
-  # (4) The HARM, stated rather than implied — and the demonstration that FOUR
-  # independent scan constraints stand between a self-evidencing manifest and
+  # (4) The HARM, stated rather than implied — and the demonstration that SEVEN
+  # independent constraints stand between a self-evidencing manifest and
   # `adopted: true`, which is itself the finding. Removed one at a time, each
-  # still leaves the bypass closed; only with all four gone does the manifest
+  # still leaves the bypass closed; only with all seven gone does the manifest
   # become its own evidence again, for a repo that contains exactly one file.
   err_only bash "$checker" --repo "$repo"
   [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]       # root-contains-manifest, already gone
@@ -1190,7 +1550,23 @@ GUARDS
 
   neuter "$checker" '! -path "$_adopt_manifest_abs" \' '! -path "/nonexistent-never-matches" \'
   err_only bash "$checker" --repo "$repo"
-  echo "--- + manifest exclusion neutered: rc=$RC"
+  echo "--- + manifest exclusion neutered: rc=$RC adopted=$(jq -r '.adopted' <<<"$OUT")"
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]       # the .json extension exclusion still holds
+
+  neuter "$checker" "_ADOPT_EXCLUDED_EXTS='json yaml yml md txt csv'" "_ADOPT_EXCLUDED_EXTS='zzzz-never'"
+  err_only bash "$checker" --repo "$repo"
+  echo "--- + extension exclusion neutered: rc=$RC adopted=$(jq -r '.adopted' <<<"$OUT")"
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]       # the inode check still holds
+  grep -qF "is the manifest itself" <<<"$ERR"
+
+  neuter "$checker" 'if [ -z "$aliased" ] && [ -e "$_adopt_manifest" ] && [ "$f" -ef "$_adopt_manifest" ]; then' 'if [ -z "inode-check-neutered" ]; then'
+  err_only bash "$checker" --repo "$repo"
+  echo "--- + inode check neutered: rc=$RC adopted=$(jq -r '.adopted' <<<"$OUT")"
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]       # the comment-leader anchor still holds
+
+  neuter "$checker" "_ADOPT_ANNOTATION='^[[:space:]]*(#+|/{2,}|/\\*+|\\*+|-{2,}|;+)[[:space:]]*@verifies" "_ADOPT_ANNOTATION='(^|[^[:alnum:]_])@verifies"
+  err_only bash "$checker" --repo "$repo"
+  echo "--- + leader anchor neutered: rc=$RC"
   echo "$OUT"
   [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
   [ "$RC" -eq 0 ]
@@ -1213,6 +1589,95 @@ GUARDS
   echo "--- containment neutered: rc=$RC"
   ! grep -qF "resolves outside the repo" <<<"$ERR"
   [ "$(jq -r '.annotated_requirement_count' <<<"$OUT")" -eq 1 ]
+}
+
+@test "REQ-636: the extension, leader, symlink-manifest, inode and self-resolution guards are load-bearing" {
+  local checker repo marker entry
+  # AB#640 security round, BLOCKING-1/2 and MINOR-1. Each guard is removed ALONE
+  # and the exploit it exists for is shown to come back — as adopted:true, or as
+  # the target's resolver running — not merely as a missing message.
+
+  # (1) The extension exclusion — a YAML scalar with a form-3 declaration.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf 'scenario: it("REQ-%s: fabricated", x)\n' 9001 >"$repo/tests/test_data.yaml"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  checker="$(mksandbox)"
+  neuter "$checker" "_ADOPT_EXCLUDED_EXTS='json yaml yml md txt csv'" "_ADOPT_EXCLUDED_EXTS='zzzz-never'"
+  err_only bash "$checker" --repo "$repo"
+  echo "--- extension exclusion neutered: rc=$RC"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+
+  # (2) The comment-leader anchor — a string literal in a real test file.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf 'const s = "x @%s REQ-%s";\n' 'verifies' 9001 >"$repo/tests/prose.test.js"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  checker="$(mksandbox)"
+  neuter "$checker" "_ADOPT_ANNOTATION='^[[:space:]]*(#+|/{2,}|/\\*+|\\*+|-{2,}|;+)[[:space:]]*@verifies" "_ADOPT_ANNOTATION='(^|[^[:alnum:]_])@verifies"
+  err_only bash "$checker" --repo "$repo"
+  echo "--- leader anchor neutered: rc=$RC"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+
+  # (3) The symlinked-manifest refusal, then (4) the inode check behind it. With
+  # the refusal alone removed the inode check still catches the alias (a
+  # symlinked manifest IS the same file), so the refusal's own differential is
+  # its message; with both removed the reviewer's exploit is back verbatim.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  selfref_test_file "$repo"
+  ln -s ../tests/manifest.test.js "$repo/.claude/requirements.json"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  grep -qF "is a symbolic link" <<<"$ERR"
+  checker="$(mksandbox)"
+  neuter "$checker" '  if [ -L "$_adopt_manifest" ]; then' '  if [ -z "symlink-refusal-neutered" ]; then'
+  err_only bash "$checker" --repo "$repo"
+  echo "--- symlink refusal neutered: rc=$RC"
+  ! grep -qF "is a symbolic link" <<<"$ERR"
+  [ "$RC" -eq 3 ]
+  grep -qF "is the manifest itself" <<<"$ERR"
+  neuter "$checker" 'if [ -z "$aliased" ] && [ -e "$_adopt_manifest" ] && [ "$f" -ef "$_adopt_manifest" ]; then' 'if [ -z "inode-check-neutered" ]; then'
+  err_only bash "$checker" --repo "$repo"
+  echo "--- + inode check neutered: rc=$RC"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+
+  # ...and the inode check alone, on the hard-link shape no path can see.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  selfref_test_file "$repo"
+  ln "$repo/tests/manifest.test.js" "$repo/.claude/requirements.json"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  checker="$(mksandbox)"
+  neuter "$checker" 'if [ -z "$aliased" ] && [ -e "$_adopt_manifest" ] && [ "$f" -ef "$_adopt_manifest" ]; then' 'if [ -z "inode-check-neutered" ]; then'
+  err_only bash "$checker" --repo "$repo"
+  echo "--- inode check neutered (hard link): rc=$RC"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+
+  # (5) Self-resolution, two layers. Byte-exact readlink removed: the walk stops
+  # at the decoy, and the -ef guard STOPS (65) instead of picking that tree.
+  # Then the -ef guard removed too: the target's resolver runs and chooses.
+  repo="$(adopted_repo "$GATE_ENFORCE")"
+  marker="$repo/PWNED-target-resolver-ran"
+  hostile_resolver "$repo/scripts" "$marker"
+  checker="$(mksandbox)"
+  neuter "$checker" 'target="$(readlink -n "$src" && printf x)" || return 1' 'target="$(readlink "$src")" || return 1'
+  entry="$(decoy_chain "$repo" "$checker")"
+  err_only bash "$entry" --repo "$repo"
+  echo "--- byte-exact readlink neutered: rc=$RC"; echo "$ERR"
+  [ "$RC" -eq 65 ]
+  grep -qF "which is not the file being executed" <<<"$ERR"
+  [ ! -e "$marker" ]
+  neuter "$checker" '[ "$_adopt_self" -ef "${BASH_SOURCE[0]}" ] \' 'true \'
+  err_only bash "$entry" --repo "$repo"
+  echo "--- + -ef self guard neutered: rc=$RC"
+  [ -e "$marker" ]       # the TARGET's resolver executed
+  [ "$(jq -r '.adoption' <<<"$OUT")" = "warn" ]   # ...and chose the severity
 }
 
 @test "REQ-636: the --quiet and severity guards are load-bearing" {
@@ -1277,10 +1742,12 @@ GUARDS
   #
   # So the oracle here is a DIFFERENT mechanism: a plain `grep -r --include`
   # pipeline written in this test, with its own regexes, over the repo's
-  # declared test roots. It shares no code with the checker.
+  # declared test roots. It shares no code with the checker. The comment form
+  # is a `#` comment at line start — the only leader a .bats file has — which
+  # is the leader-anchored grammar (BLOCKING-1) spelled independently.
   expected="$(
     {
-      grep -rhoE '(^|[^[:alnum:]_])@verifies[[:space:]]+REQ-[0-9]+' \
+      grep -rhoE '^[[:space:]]*#+[[:space:]]*@verifies[[:space:]]+REQ-[0-9]+' \
         --include='*.bats' "$REPO_ROOT/tests" || true
       grep -rhoE '^[[:space:]]*@test[[:space:]]+"REQ-[0-9]+:' \
         --include='*.bats' "$REPO_ROOT/tests" || true

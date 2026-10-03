@@ -20,14 +20,18 @@ run in the drain's preflight (`home/skills/drain/SKILL.md` § 0, step 4) **befor
 the batch gate**.
 
 ```sh
-bash scripts/verify-requirement-adoption.sh --repo .                  # check
-bash scripts/verify-requirement-adoption.sh --repo . --print-manifest # regenerate
+HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"   # the harness checkout
+ADOPT="$HARNESS/scripts/verify-requirement-adoption.sh"
+bash "$ADOPT" --repo <dir>                   # check
+bash "$ADOPT" --repo <dir> --print-manifest  # regenerate
 ```
 
-Run it with **bash**, and from the **harness checkout** (`$ADOPT` in
-`SKILL.md` § Ports). `sh`/`zsh` exit `64` by design; a cwd-relative spelling
-would resolve to the *target's* copy, and a repo that supplies the checker
-grades itself.
+Run it with **bash**, and from the **harness checkout** — derived as above from
+the installed drain skill link (`SKILL.md` § Ports), because `install.sh`
+projects no `scripts/` directory into `~/.claude`. `sh`/`zsh` exit `64` by
+design; a cwd-relative spelling would resolve to the *target's* copy, and a repo
+that supplies the checker grades itself. If `$ADOPT` does not exist, that is a
+**STOP**, never a skip.
 
 ## Enforcement surface — what this is and is not
 
@@ -47,7 +51,7 @@ manifest.
 | Artifact | Where | What it is |
 | --- | --- | --- |
 | **Requirements manifest** | `.claude/requirements.json` | The requirement ids this component commits to verify. |
-| **Tests that name their requirement** | test files under the repo's test roots | Either form the release write-back scores — see below. |
+| **Tests that name their requirement** | test files under the repo's test roots | Either naming form the release write-back recognizes — see below for what release actually *scores*, which is narrower. |
 
 `.claude/` rather than `tests/` or `docs/` because it is the one directory a
 harness-onboarded repo is guaranteed to have, and because the manifest is a
@@ -60,40 +64,87 @@ declaration governs only the machine that happens to have a copy.
 
 `scripts/record-verification.sh`'s **primary** harvest is the TAP *result name*,
 `^(ok|not ok) N REQ-NNN:` — i.e. a test **declared** with a leading `REQ-NNN:`.
-The `# @verifies` comment is only its *secondary* fallback, and that fallback is
-scoped to `tests/requirements/`. An earlier version of this gate recognized only
-the comment, which made it refuse requirements this repository demonstrably
-verifies: `tests/harness/forge-conformance.bats` names **REQ-553** in three
-TAP-scored test names and carries no comment. Three forms are recognized, and
-the grammar lives in exactly one place (`_ADOPT_ANNOTATION` in the checker):
+The `# @verifies` comment is only its *secondary* fallback. An earlier version of
+this gate recognized only the comment, which made it refuse requirements this
+repository's suite really does name: `tests/harness/forge-conformance.bats`
+names **REQ-553** in three test declarations and carries no comment. Three forms
+are recognized, and the grammar lives in exactly one place (`_ADOPT_ANNOTATION`
+in the checker):
 
 ```
-# @verifies REQ-553          // @verifies REQ-553      -- @verifies REQ-553
+# @verifies REQ-553     // @verifies REQ-553     /* @verifies REQ-553     -- @verifies REQ-553
 @test "REQ-553: the port rejects an unsupported capability" { ... }
 it("REQ-553: ...")   test('REQ-553: ...')   describe("REQ-553: ...")
 ```
 
-Forms 2 and 3 are anchored to a test **declaration**, not to any quoted string
-starting `REQ-NNN:` — an assertion inside a test that merely mentions an id must
-not mint evidence for it.
+The **comment form counts only as a comment**: optional indentation, then a
+comment leader — `#`, `//`, `/*`, `*` (a block-comment continuation), `--` or
+`;`, each repeatable — then the token, anchored at **line start**. A string that
+merely contains the token (`const s = "x @verifies REQ-7"`, or a JSON value) is
+not an annotation, and there is one annotation per line. Forms 2 and 3 are
+anchored to a test **declaration**, not to any quoted string starting
+`REQ-NNN:` — an assertion inside a test that merely mentions an id must not mint
+evidence for it.
+
+**What the release write-back actually scores is narrower than what this gate
+accepts.** `release.yml` passes no `--test-results`, so
+`record-verification.sh` runs `bats tests/requirements/` only, and its fallback
+harvest is anchored to `^# @verifies` under `tests/requirements/`.
+`forge-conformance.bats` lives in `tests/harness/` and is therefore
+**never scored at release**. So `adopted: true` can include requirements the
+release write-back never posts a result for: adoption is a claim about the
+suite, not a promise of a release Pass.
 
 ### Only test FILES are scanned, and never the manifest
 
 The harvest is restricted to files whose names match the test-file contract —
 `*.bats`, `*_test.*`, `*.test.*`, `test_*`, `*_spec.*`, `*.spec.*`, `*Test.*`,
-`*Tests.*`, `*Spec.*` — `.git/` and `.claude/` directories are pruned, and the
-manifest file itself is excluded. **A declared root that contains the manifest is
-refused by name**, which is what refuses `test_roots: ["."]` whenever the
-manifest sits at the default location.
+`*Tests.*`, `*Spec.*` — **except** data and document extensions, which are never
+scanned whatever the file is called: `.json .yaml .yml .md .txt .csv`, matched
+case-insensitively. `.git/` and `.claude/` directories are pruned, and the
+manifest file itself is excluded — by path **and by inode**, so a hard link to
+the manifest under a test-file name is refused by name. **A manifest that is a
+symlink is refused outright**, dangling or not. **A declared root that contains
+the manifest is refused by name**, which is what refuses `test_roots: ["."]`
+whenever the manifest sits at the default location.
 
-All three constraints are load-bearing, not tidiness. Without them a repo
-containing **exactly one file** — its own manifest, whose entries carried
-`"note": "@verifies REQ-636"`, with `test_roots: ["."]` — reported
-`adopted: true`. Both set directions below were satisfied by the same
-attacker-authored file, so checking both could not help: the manifest was its
-own evidence. A `tests/notes.md` holding the prose `@verifies REQ-1` passed the
-same way. The report therefore also lists `annotated_files`, so a reviewer can
-see at a glance when the "evidence" is one JSON file.
+None of these is tidiness; each one was a measured `adopted: true`:
+
+- a repo containing **exactly one file** — its own manifest, whose entries
+  carried `"note": "@verifies REQ-636"`, with `test_roots: ["."]`. Both set
+  directions below were satisfied by the same attacker-authored file, so
+  checking both could not help: the manifest was its own evidence;
+- `tests/fixtures.test.json` holding `{"note": "@verifies REQ-7"}`,
+  `tests/test_data.yaml` holding `it("REQ-7: fabricated", x)`, and
+  `tests/NotesSpec.md` holding the prose "This repo @verifies REQ-7 by
+  inspection." — each name satisfies the test-file contract, so only the
+  extension exclusion and the comment-leader anchor refuse them. (An earlier
+  version of this page and of the checker's header **described** those two
+  controls before the code had them; an independent review caught it);
+- `.claude/requirements.json` as a **symlink** to a real test file whose text is
+  a valid manifest and also declares the id it lists — only the manifest's
+  directory was resolved, so the path exclusions compared against the link and
+  the target was harvested as its own evidence.
+
+The report also lists `annotated_files`, so a reviewer can see at a glance when
+the "evidence" is one data file.
+
+### What the harvest is and is not — a FLOOR, not an authenticity proof
+
+These constraints close the **self-referential** loop: the manifest can no
+longer be read as proof of itself. They do **not** establish that the evidence
+is authentic, and nothing here claims they do:
+
+- **A forged annotation inside a correctly named test file still counts** —
+  `// @verifies REQ-7` in `tests/anything.test.js`, or a declared
+  `it("REQ-7: ...")` that asserts nothing.
+- **A skipped test still counts** — `@test "REQ-7: x" { skip "later"; }` mints
+  evidence here, because this checker never runs the suite.
+
+The gate answers "does this repo's suite *claim* to cover these requirements",
+not "do these tests pass" and not "is this claim honest".
+`record-verification.sh` is what scores actual results, and it refuses to count
+a TAP `SKIP`/`TODO` as a Pass (AB#538) — within the narrower scope above.
 
 Vendored trees (`node_modules`, `vendor`, `.venv`) are **not** pruned: importing
 a dependency's tests as evidence would require that dependency to use this
@@ -280,7 +331,15 @@ reviewed, so:
   `harness_is_target: true` is the self-check (this repo checking itself, or a
   repo that vendors the harness), and it is announced. It is *not* refused,
   because refusing it would refuse the dogfood; the control over *which copy
-  runs* is the invocation path (`$ADOPT`, `SKILL.md` § Ports).
+  runs* is the invocation path (`$ADOPT`, `SKILL.md` § Ports), and the drain
+  **stops** when `harness_is_target` is `true` for a repo that is not the
+  harness checkout itself, or when `harness_root` is not `$HARNESS`.
+- **The checker's own path is resolved byte-exactly, then proved.** Link
+  targets are read with `readlink -n` behind a sentinel, because `$(readlink …)`
+  strips trailing newlines: a link to `decoy<LF>` used to resolve to a planted
+  plain file `decoy`, which put the harness root — and so the resolver that
+  runs — in the target. The resolved path must then be the running file (`-ef`),
+  or the check stops (`65`) rather than choose a tree.
 - **Declared `test_roots` are untrusted paths.** Each must be relative,
   printable-ASCII only, free of `..` segments, an existing directory, must
   **resolve** (`pwd -P`) inside the repo, must not contain the manifest, and must
@@ -303,9 +362,10 @@ reviewed, so:
 
 ## Onboarding a repo
 
-1. `bash scripts/verify-requirement-adoption.sh --repo <dir> --print-manifest >
-   <dir>/.claude/requirements.json`, then add `component`, review it, and commit
-   it. Un-ignore and protect it the way this repo does.
+1. `bash "$ADOPT" --repo <dir> --print-manifest > <dir>/.claude/requirements.json`
+   (`$ADOPT` derived as at the top of this page), then add `component`, review
+   it, and commit it as a regular file — a symlinked manifest is refused.
+   Un-ignore and protect it the way this repo does.
 2. Name each test `REQ-<id>: <assertion>` (the form the release write-back
    scores off the TAP line — `scripts/validate-config.sh` lints that contract
    for `tests/requirements/` only, never repo-wide, so a correctly named test

@@ -40,16 +40,21 @@ success, **1** skip/already-claimed. Anything else — **2** unsupported,
 hand the step to the operator.** Never substitute a raw code-host/board CLI:
 sanitization and capability checks live in the port.
 
-**`$ADOPT`** — `scripts/verify-requirement-adoption.sh` **in the harness
-checkout** (this repo), i.e. `<harness-checkout>/scripts/verify-requirement-adoption.sh`
-when the tree being drained is some other repo. It is the mirror image of the
-queue: the queue deliberately runs the **target's** copy (it runs that repo's own
-gate), and this one must deliberately **never** — a target that supplies the
-checker grades itself, and a target that supplies the `governance-profile.sh`
-next to it picks its own severity. A cwd-relative spelling resolves to the
-target's `scripts/` (or to nothing: `~/.claude/scripts/` does not exist —
-`install.sh` projects `home/**`, `templates/` and `scripts/boards/` only), so
-**127 or a missing file is a STOP, never a skip.**
+**`$HARNESS` / `$ADOPT`** — the adoption checker **in the harness checkout**,
+derived from the installed drain skill's own link, never guessed:
+```sh
+HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
+ADOPT="$HARNESS/scripts/verify-requirement-adoption.sh"
+```
+(`cd -P` resolves the skill link to `<harness>/home/skills/drain` first, then
+walks up three levels.) It is the mirror image of the queue: the queue
+deliberately runs the **target's** copy (it runs that repo's own gate), and this
+one must deliberately **never** — a target that supplies the checker grades
+itself, and a target that supplies the `governance-profile.sh` next to it picks
+its own severity. There is no fallback: a cwd-relative spelling resolves to the
+target's `scripts/`, and `~/.claude/scripts/` does not exist (`install.sh`
+projects `home/**`, `templates/` and `scripts/boards/` only). **If `$ADOPT` is
+not a file, STOP — and 127 or any missing-file error is a STOP, never a skip.**
 
 References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) ·
 `board-ops.md` (modes, claims) · `change-flow.md` (branch, marker, PR) ·
@@ -89,12 +94,19 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    requirement drained exactly like one with both, minting evidence nothing
    could be mapped back to. Severity is **not a flag**: it is the repo's resolved
    `dials.adoption` (`scripts/governance-profile.sh`), so the same tree cannot
-   refuse or shrug depending on how the check was called. Exits:
+   refuse or shrug depending on how the check was called. **Check WHO answered
+   before reading the answer:** the report's `.harness_root` must equal
+   `$HARNESS`, and `.harness_is_target == true` is legitimate **only** when
+   `<repo>` is the harness checkout itself — for any other repo it means the
+   target's own copy ran and graded itself ⇒ **STOP** (systemic). Exits:
    - **0** = adopted · or incomplete under `adoption=warn`, in which case the
      stderr findings are **carried into the §1 gate verbatim**. Read
      `.adoption_deviation`: `false` means the profile prescribes `warn` (the
      declared adoption phase); `true` means a single-dial **downgrade** of a
      stricter repo, which the gate presents as a deviation.
+     **Under `--auto` there is no §1 gate to carry them to**, so they would
+     reach nobody: `.adopted == false` or `.adoption_deviation == true` on an
+     exit-0 report is **BLOCKED — STOP**, exactly like exit 3.
    - **3** = incomplete under `adoption=enforce` ⇒ **STOP before the §1 batch
      gate**, quoting the named missing artifacts.
    - **64** = usage, or the wrong shell. **65** = could not determine (no jq, an
@@ -107,6 +119,13 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
 
    3, 64, 65 and "anything else" are all **systemic** blockers (§3): the *repo*,
    not an item, is unready. `docs/requirement-adoption.md`.
+
+   **Scope, honestly:** a pass is a **floor, not proof of authenticity**. The
+   checker never runs the suite, so a **skipped** test still counts, and a
+   **forged** annotation inside a correctly named test file still counts. It
+   closes the manifest-as-its-own-evidence loop and nothing more; whether the
+   tests pass is the release write-back's job, and that scores only
+   `tests/requirements/`.
    <!-- DEFERRED: AB#684 (hook-enforce preflight checks) -->
    This step is a script the drain is *instructed* to run, not a hook that fires
    regardless — an agent that skips it still reads as one that ran it, the same
@@ -143,7 +162,9 @@ is the habit this replaces.
 - `--auto` skips this gate **only** for a pre-authorized backlog, and then
   every item's `verify_command` must match the declared `verify_allowlist`
   (`handoff.md` § Item fields) — no allowlist or no match ⇒ **BLOCKED, not
-  run**.
+  run**. Likewise an adoption gap that §0 step 4 would have carried into this
+  gate (`.adopted == false` or `.adoption_deviation == true`) is **BLOCKED**
+  under `--auto`, never silently passed through.
 - **Under `--auto`, stale-claim resets are only reported, never executed** —
   skipping the gate skips the approval they require. An unauthorized headless
   run **stops here having claimed nothing**.

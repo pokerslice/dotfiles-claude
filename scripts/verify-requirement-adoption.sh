@@ -56,13 +56,19 @@
 # carried `"note": "@verifies REQ-636"`, with `test_roots: ["."]` — therefore
 # reported `adopted: true`. Both set directions were satisfied by the same
 # attacker-authored file, so the two-direction check could not help: the
-# manifest was its own evidence. Four constraints NARROW that, and the
+# manifest was its own evidence. These constraints NARROW that, and the
 # distinction matters — see the honest statement of scope below:
 #   * only files matching the test-file name contract are scanned, and never a
-#     data/doc extension (.json .yaml .yml .md .txt .csv);
-#   * the annotation comment must sit behind a COMMENT LEADER at the start of
-#     its line, so a string inside a data file is not an annotation;
-#   * `.git/`, `.claude/` and the manifest file itself are never scanned;
+#     data/doc extension (`_ADOPT_EXCLUDED_EXTS`: .json .yaml .yml .md .txt
+#     .csv, case-insensitive) — enforced in `_adopt_scan`'s find;
+#   * the comment form must sit behind a COMMENT LEADER at the start of its
+#     line (`_ADOPT_ANNOTATION`, form 1), so a string that merely contains the
+#     token is not an annotation;
+#   * `.git/`, `.claude/` and the manifest file itself are never scanned — and
+#     "itself" is checked by INODE as well as by path, so a hard link to the
+#     manifest under a test-file name is refused by name;
+#   * a manifest that is a SYMLINK is refused outright (only its directory is
+#     resolved, so its target could otherwise sit in a test root unseen);
 #   * a declared root that CONTAINS the manifest is refused by name (which is
 #     what refuses `"."` whenever the manifest sits at the default location).
 #
@@ -70,17 +76,19 @@
 # incomplete, and the correction is the point. An earlier version of this
 # comment said those constraints "close" the bypass. They do not. They close the
 # SELF-REFERENTIAL loop: the manifest can no longer be read as proof of itself.
-# They do NOT establish that the evidence is authentic. All three of these were
-# measured passing with `adopted: true` after the first three constraints were
-# in place:
-#   * `tests/fixtures.test.json` holding `"note": "@verifies REQ-636"`;
-#   * `tests/test_data.yaml` holding `it("REQ-1: fabricated", ...)` as a scalar;
+# They do NOT establish that the evidence is authentic. Worse, the extension
+# exclusion and the leader anchor were DESCRIBED here before they were
+# IMPLEMENTED, and an independent review measured all of these passing with
+# `adopted: true` under R3 `regulated`, adoption=enforce:
+#   * `tests/fixtures.test.json` holding `{"note": "@verifies REQ-7"}`;
+#   * `tests/test_data.yaml` holding `it("REQ-7: fabricated", x)` as a scalar;
 #   * `tests/NotesSpec.md` holding the prose "This repo @verifies REQ-7 by
-#     inspection."
-# The leader anchor and the extension exclusion refuse exactly those three; a
-# forged annotation inside a file that really is named like a test, in a
-# language whose comment leader is one of the four recognized here, is still
-# accepted. So:
+#     inspection.";
+#   * `.claude/requirements.json` as a symlink to a real
+#     `tests/manifest.test.js` whose manifest text carried `it('REQ-7: self')`.
+# Each now has a test that fails without its control. What is STILL accepted,
+# by design: a forged annotation inside a code file that really is named like a
+# test, behind a recognized comment leader or as a real test declaration. So:
 #
 #   THE HARVEST IS A FLOOR, NOT AN AUTHENTICITY PROOF. It answers "does this
 #   repo's suite claim to cover these requirements", not "do these tests pass"
@@ -95,11 +103,19 @@
 # WHY BOTH GRAMMARS (AB#640 functional review, MAJOR-1). The release write-back
 # scores a requirement off the TAP RESULT NAME — `^(ok|not ok) N REQ-NNN:`,
 # i.e. a test DECLARED as `@test "REQ-NNN: ..."` — and treats the
-# `# @verifies REQ-NNN` comment only as a secondary fallback, scoped to
-# `tests/requirements/`. A gate that recognized only the comment therefore
-# refused requirements this repo really does verify: `forge-conformance.bats`
-# names REQ-553 in three TAP-scored test names and carries no comment. Both
-# forms are recognized here, in ONE place.
+# `# @verifies REQ-NNN` comment only as a secondary fallback. A gate that
+# recognized only the comment therefore refused requirements this repo's suite
+# really does name: `forge-conformance.bats` names REQ-553 in three test
+# declarations and carries no comment. Both forms are recognized here, in ONE
+# place.
+#
+# THE SCOPES DIFFER, and this gate is the WIDER one. release.yml passes no
+# `--test-results`, so record-verification.sh runs `bats tests/requirements/`
+# only and its fallback harvest is anchored to `^# @verifies` under
+# `tests/requirements/`. `forge-conformance.bats` lives in `tests/harness/` and
+# is never scored at release. "adopted" here can therefore include requirements
+# the release write-back never posts a result for — adoption is a claim about
+# the suite, not a promise of a release Pass.
 #
 # SEVERITY IS NOT A FLAG. It is read from the repo's resolved governance
 # posture — `scripts/governance-profile.sh`'s `dials.adoption` — so the same
@@ -213,9 +229,14 @@ set -euo pipefail
 # How a test says which requirement it verifies. THREE forms, because the
 # release write-back scores two of them and a gate that recognized only one
 # refused requirements this repo demonstrably verifies (MAJOR-1):
-#   1. the comment form, in any comment syntax — `# @verifies REQ-N`,
-#      `// @verifies REQ-N`, `-- @verifies REQ-N`. The leading alternation
-#      stops `@unverifies` and `foo@verifies` from counting.
+#   1. the comment form — `# @verifies REQ-N`, `// @verifies REQ-N`,
+#      `/* @verifies REQ-N`, ` * @verifies REQ-N`, `-- @verifies REQ-N`,
+#      `; @verifies REQ-N` — and ONLY as a comment: optional indentation, then
+#      a COMMENT LEADER (`#`, `//`, `/*`, `*`, `--`, `;`, each repeatable), then
+#      the token, all anchored at LINE START. Unanchored, any string containing
+#      the token counted — `{"note": "@verifies REQ-7"}` in a fixture, or
+#      `const s = "x @verifies REQ-7"` in a real test file (AB#640 security
+#      round, BLOCKING-1). One annotation per line, therefore.
 #   2. a bats declaration — `@test "REQ-N: ..."` — which is what produces the
 #      TAP line `ok 12 REQ-N: ...` that record-verification.sh actually scores.
 #   3. the same leading-id test name in the quoted-name frameworks —
@@ -223,7 +244,15 @@ set -euo pipefail
 # Forms 2 and 3 are anchored to a test DECLARATION rather than to any quoted
 # string beginning `REQ-N:`: an assertion inside a test that merely mentions a
 # requirement id must not mint evidence for it.
-_ADOPT_ANNOTATION='(^|[^[:alnum:]_])@verifies[[:space:]]+REQ-[0-9]+|^[[:space:]]*@test[[:space:]]+["'"'"']REQ-[0-9]+:|(^|[^[:alnum:]_])(it|test|describe|specify)[[:space:]]*\([[:space:]]*["'"'"']REQ-[0-9]+:'
+_ADOPT_ANNOTATION='^[[:space:]]*(#+|/{2,}|/\*+|\*+|-{2,}|;+)[[:space:]]*@verifies[[:space:]]+REQ-[0-9]+|^[[:space:]]*@test[[:space:]]+["'"'"']REQ-[0-9]+:|(^|[^[:alnum:]_])(it|test|describe|specify)[[:space:]]*\([[:space:]]*["'"'"']REQ-[0-9]+:'
+
+# Data and document extensions that are NEVER scanned, whatever the file is
+# called. A name like `fixtures.test.json`, `test_data.yaml` or `NotesSpec.md`
+# satisfies the test-file name contract, but none of them is a test: it is data
+# a test reads, or prose. Form 3 above is not leader-anchored, so without this a
+# YAML scalar `it("REQ-7: fabricated", x)` minted evidence (BLOCKING-1).
+# Matched case-insensitively (`-iname`), so `.MD` is not a loophole.
+_ADOPT_EXCLUDED_EXTS='json yaml yml md txt csv'
 
 # Requirement ids are LENGTH-bounded, not merely shaped. `REQ-[0-9]+` with no
 # bound accepted a 1.1-million-digit id as "well formed", which then flowed into
@@ -337,6 +366,17 @@ _adopt_stop() {
 #
 # No `realpath`/`readlink -f`: neither is on a stock macOS bash 3.2. The loop
 # is bounded so a symlink cycle cannot spin forever.
+#
+# The link target is read BYTE-EXACT. `$(readlink ...)` strips every trailing
+# newline, so a link to "decoy<LF>" resolved to a plain file "decoy" planted
+# beside it — a regular file, so the loop stopped there, on the target's tree
+# (AB#640 security round, MINOR-1). `-n` suppresses readlink's terminator (BSD
+# and GNU alike) and the sentinel `x` protects the target's own trailing
+# newlines from the substitution. Stripping "one terminator" instead is NOT
+# portable: macOS readlink omits its terminator when the target already ends in
+# a newline. The caller additionally proves the result IS the running file
+# (`-ef`), so any resolution that stops early for a reason not foreseen here
+# stops the check instead of choosing a tree.
 _adopt_resolve_self() {
   local src="$1" dir target n=0
   while [ -L "$src" ]; do
@@ -344,7 +384,8 @@ _adopt_resolve_self() {
     if [ "$n" -gt 40 ]; then
       return 1
     fi
-    target="$(readlink "$src")" || return 1
+    target="$(readlink -n "$src" && printf x)" || return 1
+    target="${target%x}"
     case "$target" in
       /*) src="$target" ;;
       *)
@@ -405,6 +446,12 @@ fi
 # location. See _adopt_resolve_self for what goes wrong without the resolution.
 _adopt_self="$(_adopt_resolve_self "${BASH_SOURCE[0]}")" \
   || _adopt_stop "this script's own path could not be resolved (symlink cycle?) — refusing to guess which tree the governance resolver should come from"
+# The resolution must land on the file actually executing (same device and
+# inode — `-ef` follows every link on the invoked path). Anything else means the
+# walk stopped somewhere it should not have, and the tree it stopped in would be
+# the one whose resolver runs.
+[ "$_adopt_self" -ef "${BASH_SOURCE[0]}" ] \
+  || _adopt_stop "this script's path resolved to $(san_path "$_adopt_self"), which is not the file being executed — refusing to guess which tree the governance resolver should come from"
 _adopt_harness_root="$(cd -P -- "$(dirname -- "$_adopt_self")/.." 2>/dev/null && pwd -P)" \
   || _adopt_stop "the harness root could not be resolved from $(san_path "$_adopt_self")"
 _adopt_resolver="$_adopt_harness_root/scripts/governance-profile.sh"
@@ -446,6 +493,21 @@ _adopt_manifest_usable=false
 
 _adopt_read_manifest() {
   local values dups req_count bad dupids dup_rc names
+
+  # A SYMLINKED manifest is refused before anything follows it — dangling or
+  # not. Only the manifest's DIRECTORY is resolved for the scan's exclusions, so
+  # a manifest whose bytes live elsewhere (`.claude/requirements.json ->
+  # ../tests/manifest.test.js`) slipped past both the root-contains-manifest
+  # refusal and the `! -path` exclusion, and the one real file was harvested as
+  # its own evidence (AB#640 security round, BLOCKING-2). Refusing is simpler
+  # and stronger than resolving: a governance declaration has no reason to live
+  # anywhere but at its own path. (A HARD link has no path to compare; the scan
+  # catches that one by inode — see `_adopt_scan`.)
+  if [ -L "$_adopt_manifest" ]; then
+    _adopt_manifest_present=true
+    _adopt_add_missing "requirements manifest: $(san_path "$_adopt_manifest") is a symbolic link — refused: the manifest must be a regular file at its own path, or the file it points at can be harvested as its own evidence"
+    return 0
+  fi
 
   if [ ! -e "$_adopt_manifest" ]; then
     _adopt_add_missing "requirements manifest: no $(san_path "$_adopt_manifest") — declare the requirement ids this component verifies (see docs/requirement-adoption.md)"
@@ -769,13 +831,22 @@ _adopt_candidate_count=0
 _adopt_matched_count=0
 
 _adopt_scan() {
-  local n=0 root f find_rc=0
-  local dirs=()
+  local n=0 root f ext find_rc=0 aliased=""
+  local dirs=() excl=()
   while IFS= read -r root; do
     [ -n "$root" ] || continue
     dirs[n]="$root"
     n=$((n + 1))
   done <<<"$_adopt_roots_abs"
+
+  # `! \( -iname '*.json' -o -iname '*.yaml' ... \)`, built from the one list.
+  for ext in $_ADOPT_EXCLUDED_EXTS; do
+    if [ "${#excl[@]}" -gt 0 ]; then
+      excl[${#excl[@]}]='-o'
+    fi
+    excl[${#excl[@]}]='-iname'
+    excl[${#excl[@]}]="*.$ext"
+  done
 
   : >"$_adopt_tmpd/list0"
   : >"$_adopt_tmpd/matched0"
@@ -800,10 +871,15 @@ _adopt_scan() {
   # this repo's evidence would need that dependency to name ids in this repo's
   # REQ-NNN convention, so it is a cost-and-noise question rather than a bypass;
   # a repo with a large vendor tree should declare narrower `test_roots`.
+  #
+  # A name that satisfies the test-file contract is still never scanned when
+  # its extension is a data/doc one (`_ADOPT_EXCLUDED_EXTS`). The list is never
+  # empty, so `excl` always holds at least one `-iname` primary.
   find ${dirs[@]+"${dirs[@]}"} \
     \( -type d \( -name '.git' -o -name '.claude' \) -prune \) -o \
     \( -type f \
        ! -path "$_adopt_manifest_abs" \
+       ! \( "${excl[@]}" \) \
        \( -name '*.bats' -o -name '*_test.*' -o -name '*.test.*' \
           -o -name 'test_*' -o -name '*_spec.*' -o -name '*.spec.*' \
           -o -name '*Test.*' -o -name '*Tests.*' -o -name '*Spec.*' \) \
@@ -818,7 +894,18 @@ _adopt_scan() {
       _adopt_unreadable_candidates=$((_adopt_unreadable_candidates + 1))
       _adopt_scan_incomplete=true
     fi
+    # The manifest, reached under ANOTHER NAME — a hard link, which no path
+    # comparison can see (a symlinked manifest is refused before the scan, and
+    # find does not follow a symlinked candidate). Same device and inode is
+    # the same bytes: the manifest would be its own evidence again.
+    if [ -z "$aliased" ] && [ -e "$_adopt_manifest" ] && [ "$f" -ef "$_adopt_manifest" ]; then
+      aliased="$f"
+    fi
   done <"$_adopt_tmpd/list0"
+
+  if [ -n "$aliased" ]; then
+    _adopt_add_missing "requirement-annotated tests: test file $(san_path "$aliased") is the manifest itself (the same file under another name) — the evidence may not be the file it is evidence for"
+  fi
 
   if [ ! -s "$_adopt_tmpd/list0" ]; then
     return 0
@@ -1099,5 +1186,8 @@ if [ "$_adopt_severity" = "warn" ]; then
 fi
 
 _adopt_announce "adoption is INCOMPLETE and the resolved posture is adoption=enforce ('$(san "$_adopt_profile")', rung $(san "$_adopt_rung")) — the governed work is REFUSED"
-_adopt_announce "regenerate a starting manifest with: bash scripts/verify-requirement-adoption.sh --repo <dir> --print-manifest"
+# The hint names the copy that RAN, absolutely. The cwd-relative spelling it
+# used to print is the one SKILL.md forbids: from the target's root it runs the
+# target's own copy, from anywhere else it is 127.
+_adopt_announce "regenerate a starting manifest with: bash \"$_adopt_self\" --repo <dir> --print-manifest"
 exit 3
