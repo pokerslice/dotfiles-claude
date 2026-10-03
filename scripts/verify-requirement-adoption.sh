@@ -56,14 +56,41 @@
 # carried `"note": "@verifies REQ-636"`, with `test_roots: ["."]` — therefore
 # reported `adopted: true`. Both set directions were satisfied by the same
 # attacker-authored file, so the two-direction check could not help: the
-# manifest was its own evidence. Three constraints close it, and all three are
-# needed:
-#   * only files matching the test-file name contract are scanned;
+# manifest was its own evidence. Four constraints NARROW that, and the
+# distinction matters — see the honest statement of scope below:
+#   * only files matching the test-file name contract are scanned, and never a
+#     data/doc extension (.json .yaml .yml .md .txt .csv);
+#   * the annotation comment must sit behind a COMMENT LEADER at the start of
+#     its line, so a string inside a data file is not an annotation;
 #   * `.git/`, `.claude/` and the manifest file itself are never scanned;
 #   * a declared root that CONTAINS the manifest is refused by name (which is
 #     what refuses `"."` whenever the manifest sits at the default location).
-# The harvested file paths are reported, so a reviewer can see at a glance when
-# the "evidence" is one JSON file.
+#
+# WHAT THIS HARVEST IS AND IS NOT — the claim here was WRONG, not merely
+# incomplete, and the correction is the point. An earlier version of this
+# comment said those constraints "close" the bypass. They do not. They close the
+# SELF-REFERENTIAL loop: the manifest can no longer be read as proof of itself.
+# They do NOT establish that the evidence is authentic. All three of these were
+# measured passing with `adopted: true` after the first three constraints were
+# in place:
+#   * `tests/fixtures.test.json` holding `"note": "@verifies REQ-636"`;
+#   * `tests/test_data.yaml` holding `it("REQ-1: fabricated", ...)` as a scalar;
+#   * `tests/NotesSpec.md` holding the prose "This repo @verifies REQ-7 by
+#     inspection."
+# The leader anchor and the extension exclusion refuse exactly those three; a
+# forged annotation inside a file that really is named like a test, in a
+# language whose comment leader is one of the four recognized here, is still
+# accepted. So:
+#
+#   THE HARVEST IS A FLOOR, NOT AN AUTHENTICITY PROOF. It answers "does this
+#   repo's suite claim to cover these requirements", not "do these tests pass"
+#   and not "is this claim honest". A SKIPPED test mints evidence here —
+#   `@test "REQ-1: x" { skip "later"; }` counts — because nothing in this script
+#   runs the suite. `record-verification.sh` is what scores actual results, and
+#   it refuses to count a TAP SKIP/TODO as a Pass (AB#538).
+#
+# `annotated_files` is in the report for exactly this reason: a reviewer can see
+# at a glance when a repo's entire "evidence" is one data file.
 #
 # WHY BOTH GRAMMARS (AB#640 functional review, MAJOR-1). The release write-back
 # scores a requirement off the TAP RESULT NAME — `^(ok|not ok) N REQ-NNN:`,
