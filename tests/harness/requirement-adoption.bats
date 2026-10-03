@@ -185,6 +185,24 @@ neuter() {
   return 0
 }
 
+# refute_grep <needle> [file] — an ENFORCED "this text is absent". Reads stdin
+# when no file is given, so `refute_grep x <<<"$ERR"` works.
+#
+# Never write `! grep ...` in the middle of a test: bash's errexit IGNORES a
+# command prefixed with `!`, so a mid-test `! grep` that finds its needle
+# returns 1 and the test carries on green (only a test's LAST command is
+# judged). Every "must not contain" assertion in this file was vacuous that way
+# until the AB#640 review round; the test "no mid-test bare negation" below
+# keeps it so. A function that RETURNS 1 is not exempt from errexit, which is
+# the whole point of routing the negation through one.
+refute_grep() {
+  if grep -qF -- "$@"; then
+    echo "refute_grep: unexpectedly present: $1" >&2
+    return 1
+  fi
+  return 0
+}
+
 # err_only <cmd...> — run and capture ONLY stderr, into $ERR, with the status
 # in $RC. Written with explicit file redirection because `2>&1 >/dev/null` is
 # not portable across shells (zsh's MULTIOS duplicates stdout instead of
@@ -236,7 +254,7 @@ err_only() {
   repo="$(mkrepo "$GATE_ENFORCE")"
   manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
   annotated_test "$repo" 9001 tap
-  ! grep -qF 'verifies' "$repo/tests/sample-9001.bats"
+  refute_grep 'verifies' "$repo/tests/sample-9001.bats"
 
   err_only bash "$CHECKER" --repo "$repo"
   echo "$ERR"
@@ -373,7 +391,7 @@ err_only() {
 
   grep -qF "is an OVERRIDE below" <<<"$ERR"
   grep -qF "single-dial downgrade" <<<"$ERR"
-  ! grep -qF "This is the declared adoption phase" <<<"$ERR"
+  refute_grep "This is the declared adoption phase" <<<"$ERR"
 
   # The control: a repo whose PROFILE prescribes warn gets the other wording.
   repo="$(mkrepo "$GATE_WARN")"
@@ -384,7 +402,7 @@ err_only() {
   [ "$RC" -eq 0 ]
   [ "$(jq -r '.adoption_deviation' <<<"$OUT")" = "false" ]
   grep -qF "This is the declared adoption phase" <<<"$ERR"
-  ! grep -qF "is an OVERRIDE below" <<<"$ERR"
+  refute_grep "is an OVERRIDE below" <<<"$ERR"
 }
 
 @test "REQ-636: a repo that declares NO posture at all is enforced, not waved through" {
@@ -699,6 +717,95 @@ decoy_chain() {
   [ "$(jq -r '.annotated_requirement_count' <<<"$OUT")" -eq 6 ]
 }
 
+@test "REQ-636: each of the six excluded extensions is refused on its own — content the grammar WOULD accept" {
+  local repo row name
+  # One behavioural row per entry of _ADOPT_EXCLUDED_EXTS. The content is a
+  # leader-prefixed `# @verifies` line, which the grammar accepts, so the
+  # EXTENSION rule is the only thing refusing each row; yml, txt and csv were
+  # previously pinned only by the literal list.
+  for name in fixtures.test.json test_data.yaml test_ci.yml NotesSpec.md \
+              cases.test.txt test_matrix.csv; do
+    repo="$(mkrepo "$GATE_ENFORCE")"
+    manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+    ann 9001 >"$repo/tests/$name"
+    err_only bash "$CHECKER" --repo "$repo"
+    echo "--- $name rc=$RC"
+    [ "$RC" -eq 3 ]
+    [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 0 ]
+  done
+
+  # The control: the same line under a code extension of the same shape counts.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  ann 9001 >"$repo/tests/test_matrix.sh"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 0 ]
+}
+
+@test "REQ-636: form 3 counts only at line start — the call shape mid-line is not a declaration" {
+  local repo row name body
+  # AB#640 review round. Form 3 used to match anywhere on a line, so each of
+  # these minted evidence: a TOML value, a YAML scalar in a file the blocklist
+  # misses (.yaml.bak), and the call shape inside a string literal in a real
+  # test file. Plus the JSON note under a trailing-dot name the blocklist also
+  # misses, refused by the comment-leader anchor instead.
+  while IFS='|' read -r name body; do
+    [ -n "$name" ] || continue
+    repo="$(mkrepo "$GATE_ENFORCE")"
+    manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+    printf '%s\n' "$body" >"$repo/tests/$name"
+    err_only bash "$CHECKER" --repo "$repo"
+    echo "--- $name rc=$RC"; echo "$OUT" | jq -c '{candidate_test_file_count,annotated_test_count}'
+    [ "$RC" -eq 3 ]
+    # Scanned (the name and extension admit it) but NOT evidence: the anchor
+    # is what refuses it, not the file filter.
+    [ "$(jq -r '.candidate_test_file_count' <<<"$OUT")" -eq 1 ]
+    [ "$(jq -r '.annotated_test_count' <<<"$OUT")" -eq 0 ]
+  done <<ROWS
+test_data.toml|name = '$(itname 9001)'
+test_data.yaml.bak|scenario: $(itname 9001)
+str.test.js|const s = '$(itname 9001)';
+fixtures.test.json.|$(printf '{"note": "@%s REQ-%s"}' 'verifies' 9001)
+ROWS
+
+  # The control: the same declaration at line start still counts.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf '  %s\n' "$(itname 9001)" >"$repo/tests/str.test.js"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 0 ]
+}
+
+@test "REQ-636: the documented residual is real — a grammar-shaped line in a file the blocklist misses counts" {
+  local repo name
+  # This pins the CLAIM, not a wish: docs/requirement-adoption.md § "a FLOOR"
+  # and the checker's header say the six-entry blocklist is all there is, so a
+  # leader-prefixed line (a Markdown/RST heading, a list item) or a line-start
+  # declaration in any other test-named file IS evidence. If an allowlist ever
+  # replaces the blocklist, this test is the one that must change, together
+  # with that wording.
+  for name in NotesSpec.rst NotesSpec.markdown fixtures.test.jsonc \
+              fixtures.test.json. test_data.yaml.bak; do
+    repo="$(mkrepo "$GATE_ENFORCE")"
+    manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+    ann 9001 >"$repo/tests/$name"
+    err_only bash "$CHECKER" --repo "$repo"
+    echo "--- $name rc=$RC"
+    [ "$RC" -eq 0 ]
+    [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+  done
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf '* @%s REQ-%s\n' 'verifies' 9001 >"$repo/tests/NotesSpec.rst"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 0 ]
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  itname 9001 >"$repo/tests/test_data.yaml.bak"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 0 ]
+}
+
 @test "REQ-636: a .claude directory inside a test root is never scanned" {
   local repo
   repo="$(mkrepo "$GATE_ENFORCE")"
@@ -993,7 +1100,7 @@ selfref_test_file() {
   echo "$ERR"
   [ "$RC" -eq 3 ]
   grep -qF "valid JSON but not a JSON object" <<<"$ERR"
-  ! grep -qF "Cannot index array" <<<"$ERR"
+  refute_grep "Cannot index array" <<<"$ERR"
 }
 
 @test "REQ-636: a DUPLICATE key in the manifest is refused, at the top level and inside an entry" {
@@ -1027,7 +1134,7 @@ selfref_test_file() {
   echo "$ERR"
   [ "$RC" -eq 3 ]
   grep -qF "duplicate requirement id(s)" <<<"$ERR"
-  ! grep -qF "duplicate key(s)" <<<"$ERR"
+  refute_grep "duplicate key(s)" <<<"$ERR"
 }
 
 @test "REQ-636: a manifest entry that is not an object with a bounded REQ id is refused" {
@@ -1055,7 +1162,7 @@ selfref_test_file() {
   echo "--- dir: $ERR"
   [ "$RC" -eq 3 ]
   grep -qF "exists but is not a regular file" <<<"$ERR"
-  ! grep -qF "is not valid JSON" <<<"$ERR"
+  refute_grep "is not valid JSON" <<<"$ERR"
 
   repo="$(mkrepo "$GATE_ENFORCE")"; annotated_test "$repo" 9001
   manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
@@ -1382,12 +1489,30 @@ PY
   # MINOR-2. SKILL.md forbids the cwd-relative `bash scripts/verify-...` call,
   # yet the refusal hint and the doc's examples printed exactly that, and
   # `<harness-checkout>` had no derivation an agent could execute.
+  local surface probe cwdrel='bash scripts/verify-requirement-adoption.sh'
   skill="$REPO_ROOT/home/skills/drain/SKILL.md"
   doc="$REPO_ROOT/docs/requirement-adoption.md"
   grep -qF 'HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"' "$skill"
   grep -qF 'ADOPT="$HARNESS/scripts/verify-requirement-adoption.sh"' "$skill"
-  ! grep -qF 'bash scripts/verify-requirement-adoption.sh' "$skill"
-  ! grep -qF 'bash scripts/verify-requirement-adoption.sh' "$doc"
+  # SKILL.md asserts the skill link IS a link before deriving from it.
+  grep -qF '[ -L ~/.claude/skills/drain ]' "$skill"
+
+  # Every surface an operator copies a command from — including the committed
+  # manifest's own "//" note, which printed the cwd-relative spelling too.
+  for surface in "$skill" "$doc" "$REPO_ROOT/.claude/requirements.json"; do
+    echo "--- checking $surface"
+    refute_grep "$cwdrel" "$surface"
+  done
+
+  # The check has TEETH, shown in place: a copy of each surface with the
+  # spelling reintroduced is caught. (The bare `! grep` this replaced was
+  # ignored by errexit mid-test and stayed green on exactly this input.)
+  for surface in "$skill" "$doc" "$REPO_ROOT/.claude/requirements.json"; do
+    probe="$BATS_TEST_TMPDIR/probe.$RANDOM"
+    { cat "$surface"; printf '%s --repo .\n' "$cwdrel"; } >"$probe"
+    run refute_grep "$cwdrel" "$probe"
+    [ "$status" -eq 1 ]
+  done
 
   # The derivation, executed against a projected-skills layout, really lands on
   # the checkout that holds the checker (cd -P resolves the skill link FIRST,
@@ -1404,7 +1529,23 @@ PY
   [ "$RC" -eq 3 ]
   echo "$ERR"
   grep -qF "regenerate a starting manifest with: bash \"$REPO_ROOT_P/scripts/verify-requirement-adoption.sh\"" <<<"$ERR"
-  ! grep -qF 'bash scripts/verify-requirement-adoption.sh' <<<"$ERR"
+  refute_grep 'bash scripts/verify-requirement-adoption.sh' <<<"$ERR"
+}
+
+@test "REQ-636: no mid-test bare negation — every 'must be absent' assertion is enforced" {
+  local lines
+  # bash errexit ignores `! cmd`, so `! grep needle` mid-test cannot fail the
+  # test. Use refute_grep (or `run !` plus a status check). This pins the file
+  # against the regression that made the cwd-relative check vacuous.
+  lines="$(grep -nE '^[[:space:]]*![[:space:]]' "$BATS_TEST_FILENAME" || true)"
+  echo "$lines"
+  [ -z "$lines" ]
+
+  # ...and the helper itself fails a test when its needle IS present.
+  run refute_grep 'needle' <<<"hay needle hay"
+  [ "$status" -eq 1 ]
+  run refute_grep 'needle' <<<"hay hay"
+  [ "$status" -eq 0 ]
 }
 
 @test "REQ-636: SKILL.md stops on a target-supplied checker, and --auto cannot pass a gap through" {
@@ -1416,6 +1557,9 @@ PY
   skill="$REPO_ROOT/home/skills/drain/SKILL.md"
   grep -qF '.harness_is_target == true' "$skill"
   grep -qF '.harness_root' "$skill"
+  # ...stated as what it is: printed by the copy that ran, so a tripwire for
+  # mis-invocation, never a defence against a hostile copy.
+  grep -qF 'TRIPWIRE against mis-invocation, not a defence against a hostile copy' "$skill"
   grep -qF 'Under `--auto`' "$skill"
   grep -qF '.adoption_deviation == true' "$skill"
   grep -qF '.adopted == false' "$skill"
@@ -1437,7 +1581,7 @@ PY
   grep -qF 'A skipped test still counts' "$doc"
   grep -qF 'A forged annotation inside a correctly named test file still counts' "$doc"
   grep -qF 'never scored at release' "$doc"
-  ! grep -qF 'TAP-scored' "$doc"
+  refute_grep 'TAP-scored' "$doc"
 }
 
 # --- falsification (REQ-543): every refusal is red only because of its guard
@@ -1471,7 +1615,7 @@ PY
     err_only bash "$checker" --repo "$repo"
     echo "--- neutered [$message]: rc=$RC"
     echo "$ERR"
-    ! grep -qF "$message" <<<"$ERR"
+    refute_grep "$message" <<<"$ERR"
   done <<'GUARDS'
 |if [ "$values" -eq 0 ]; then|if [ 1 -eq 0 ]; then|is empty or holds no JSON value
 {"requirements":[{"id":"REQ-9001"}],"requirements":[]}|if [ -n "$dups" ]; then|if [ -n "" ]; then|has duplicate key(s)
@@ -1528,7 +1672,7 @@ GUARDS
   neuter "$checker" '  if [ -n "$_adopt_manifest_dir_abs" ]; then' '  if false; then'
   err_only bash "$checker" --repo "$repo"
   echo "--- manifest-root guard neutered: rc=$RC"
-  ! grep -qF "contains the manifest" <<<"$ERR"
+  refute_grep "contains the manifest" <<<"$ERR"
 
   # (4) The HARM, stated rather than implied — and the demonstration that SEVEN
   # independent constraints stand between a self-evidencing manifest and
@@ -1587,7 +1731,7 @@ GUARDS
   neuter "$checker" '    "$_adopt_repo_abs"|"$_adopt_repo_abs"/*) ;;' '    *) ;;'
   err_only bash "$checker" --repo "$repo"
   echo "--- containment neutered: rc=$RC"
-  ! grep -qF "resolves outside the repo" <<<"$ERR"
+  refute_grep "resolves outside the repo" <<<"$ERR"
   [ "$(jq -r '.annotated_requirement_count' <<<"$OUT")" -eq 1 ]
 }
 
@@ -1597,16 +1741,30 @@ GUARDS
   # and the exploit it exists for is shown to come back — as adopted:true, or as
   # the target's resolver running — not merely as a missing message.
 
-  # (1) The extension exclusion — a YAML scalar with a form-3 declaration.
+  # (1) The extension exclusion — a YAML file holding a line the grammar
+  # accepts (a leader-prefixed comment), so the extension is all that refuses it.
   repo="$(mkrepo "$GATE_ENFORCE")"
   manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
-  printf 'scenario: it("REQ-%s: fabricated", x)\n' 9001 >"$repo/tests/test_data.yaml"
+  ann 9001 >"$repo/tests/test_data.yaml"
   err_only bash "$CHECKER" --repo "$repo"
   [ "$RC" -eq 3 ]
   checker="$(mksandbox)"
   neuter "$checker" "_ADOPT_EXCLUDED_EXTS='json yaml yml md txt csv'" "_ADOPT_EXCLUDED_EXTS='zzzz-never'"
   err_only bash "$checker" --repo "$repo"
   echo "--- extension exclusion neutered: rc=$RC"
+  [ "$RC" -eq 0 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
+
+  # (1b) The form-3 line-start anchor — the call shape as a TOML value.
+  repo="$(mkrepo "$GATE_ENFORCE")"
+  manifest "$repo" '{"requirements":[{"id":"REQ-9001"}]}'
+  printf "name = '%s'\n" "$(itname 9001)" >"$repo/tests/test_data.toml"
+  err_only bash "$CHECKER" --repo "$repo"
+  [ "$RC" -eq 3 ]
+  checker="$(mksandbox)"
+  neuter "$checker" '|^[[:space:]]*(it|test|describe|specify)[[:space:]]*\(' '|(^|[^[:alnum:]_])(it|test|describe|specify)[[:space:]]*\('
+  err_only bash "$checker" --repo "$repo"
+  echo "--- form-3 anchor neutered: rc=$RC"
   [ "$RC" -eq 0 ]
   [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
 
@@ -1637,25 +1795,43 @@ GUARDS
   neuter "$checker" '  if [ -L "$_adopt_manifest" ]; then' '  if [ -z "symlink-refusal-neutered" ]; then'
   err_only bash "$checker" --repo "$repo"
   echo "--- symlink refusal neutered: rc=$RC"
-  ! grep -qF "is a symbolic link" <<<"$ERR"
+  refute_grep "is a symbolic link" <<<"$ERR"
   [ "$RC" -eq 3 ]
   grep -qF "is the manifest itself" <<<"$ERR"
   neuter "$checker" 'if [ -z "$aliased" ] && [ -e "$_adopt_manifest" ] && [ "$f" -ef "$_adopt_manifest" ]; then' 'if [ -z "inode-check-neutered" ]; then'
   err_only bash "$checker" --repo "$repo"
   echo "--- + inode check neutered: rc=$RC"
+  # Still refused: the manifest's `it('REQ-...')` sits mid-line inside a JSON
+  # string, and form 3 now has to start its line. (Valid JSON cannot put a
+  # grammar-shaped line at line start at all — `#`, `//` and `it(` are not JSON
+  # tokens and a string cannot hold a raw newline — so this third layer is
+  # what a JSON manifest meets even with both alias checks gone.)
+  [ "$RC" -eq 3 ]
+  [ "$(jq -r '.adopted' <<<"$OUT")" = "false" ]
+  neuter "$checker" '|^[[:space:]]*(it|test|describe|specify)[[:space:]]*\(' '|(^|[^[:alnum:]_])(it|test|describe|specify)[[:space:]]*\('
+  err_only bash "$checker" --repo "$repo"
+  echo "--- + form-3 anchor neutered: rc=$RC"
   [ "$RC" -eq 0 ]
   [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
 
-  # ...and the inode check alone, on the hard-link shape no path can see.
+  # ...and the inode check, on the hard-link shape no path can see. Removed
+  # alone, its OWN refusal disappears (the form-3 anchor still refuses, for the
+  # reason above); removed together with that anchor, the alias is evidence.
   repo="$(mkrepo "$GATE_ENFORCE")"
   selfref_test_file "$repo"
   ln "$repo/tests/manifest.test.js" "$repo/.claude/requirements.json"
   err_only bash "$CHECKER" --repo "$repo"
   [ "$RC" -eq 3 ]
+  grep -qF "is the manifest itself" <<<"$ERR"
   checker="$(mksandbox)"
   neuter "$checker" 'if [ -z "$aliased" ] && [ -e "$_adopt_manifest" ] && [ "$f" -ef "$_adopt_manifest" ]; then' 'if [ -z "inode-check-neutered" ]; then'
   err_only bash "$checker" --repo "$repo"
   echo "--- inode check neutered (hard link): rc=$RC"
+  refute_grep "is the manifest itself" <<<"$ERR"
+  [ "$RC" -eq 3 ]
+  neuter "$checker" '|^[[:space:]]*(it|test|describe|specify)[[:space:]]*\(' '|(^|[^[:alnum:]_])(it|test|describe|specify)[[:space:]]*\('
+  err_only bash "$checker" --repo "$repo"
+  echo "--- + form-3 anchor neutered (hard link): rc=$RC"
   [ "$RC" -eq 0 ]
   [ "$(jq -r '.adopted' <<<"$OUT")" = "true" ]
 
@@ -1707,7 +1883,7 @@ GUARDS
   neuter "$checker" '  enforce|warn) ;;' '  enforce|warn|"") ;;'
   err_only bash "$checker" --repo "$repo"
   echo "--- severity guard neutered: rc=$RC"
-  ! grep -qF "no 'adoption' dial" <<<"$ERR"
+  refute_grep "no 'adoption' dial" <<<"$ERR"
   [ "$RC" -eq 0 ]        # it would have PROCEEDED on an unknown posture
 }
 

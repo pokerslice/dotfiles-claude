@@ -43,11 +43,15 @@ sanitization and capability checks live in the port.
 **`$HARNESS` / `$ADOPT`** — the adoption checker **in the harness checkout**,
 derived from the installed drain skill's own link, never guessed:
 ```sh
+[ -L ~/.claude/skills/drain ] || { echo "drain skill is not an installed link — STOP" >&2; exit 65; }
 HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
 ADOPT="$HARNESS/scripts/verify-requirement-adoption.sh"
 ```
 (`cd -P` resolves the skill link to `<harness>/home/skills/drain` first, then
-walks up three levels.) It is the mirror image of the queue: the queue
+walks up three levels.) **The skill must BE a link** — `install.sh` projects
+each skill as a symlink into the harness checkout. A real directory there (a
+copied skill, or a machine-local one) walks up into `~`, not into a harness, so
+anything but a link is a **STOP**, never a derivation. It is the mirror image of the queue: the queue
 deliberately runs the **target's** copy (it runs that repo's own gate), and this
 one must deliberately **never** — a target that supplies the checker grades
 itself, and a target that supplies the `governance-profile.sh` next to it picks
@@ -98,7 +102,11 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    before reading the answer:** the report's `.harness_root` must equal
    `$HARNESS`, and `.harness_is_target == true` is legitimate **only** when
    `<repo>` is the harness checkout itself — for any other repo it means the
-   target's own copy ran and graded itself ⇒ **STOP** (systemic). Exits:
+   target's own copy ran and graded itself ⇒ **STOP** (systemic). This is a
+   **TRIPWIRE against mis-invocation, not a defence against a hostile copy**:
+   these fields are printed BY the copy that ran, so a target-supplied checker
+   can print whatever it likes. The real control is invoking `$ADOPT` by its
+   derived absolute path, so the target's copy never runs at all. Exits:
    - **0** = adopted · or incomplete under `adoption=warn`, in which case the
      stderr findings are **carried into the §1 gate verbatim**. Read
      `.adoption_deviation`: `false` means the profile prescribes `warn` (the

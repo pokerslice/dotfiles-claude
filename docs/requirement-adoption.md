@@ -84,7 +84,11 @@ merely contains the token (`const s = "x @verifies REQ-7"`, or a JSON value) is
 not an annotation, and there is one annotation per line. Forms 2 and 3 are
 anchored to a test **declaration**, not to any quoted string starting
 `REQ-NNN:` — an assertion inside a test that merely mentions an id must not mint
-evidence for it.
+evidence for it. Form 3 must also **start its line** (after indentation): the
+call shape anywhere else on a line — `name = 'it("REQ-7: x")'` in a TOML
+fixture, or inside a string literal in a real test file — is not a
+declaration. So `it.only(…)`, `await test(…)` or `x; it(…)` are not recognized
+either; name such a test with a leader-prefixed `@verifies` comment.
 
 **What the release write-back actually scores is narrower than what this gate
 accepts.** `release.yml` passes no `--test-results`, so
@@ -118,7 +122,7 @@ None of these is tidiness; each one was a measured `adopted: true`:
   `tests/test_data.yaml` holding `it("REQ-7: fabricated", x)`, and
   `tests/NotesSpec.md` holding the prose "This repo @verifies REQ-7 by
   inspection." — each name satisfies the test-file contract, so only the
-  extension exclusion and the comment-leader anchor refuse them. (An earlier
+  extension exclusion and the line-start anchors refuse them. (An earlier
   version of this page and of the checker's header **described** those two
   controls before the code had them; an independent review caught it);
 - `.claude/requirements.json` as a **symlink** to a real test file whose text is
@@ -138,6 +142,17 @@ is authentic, and nothing here claims they do:
 - **A forged annotation inside a correctly named test file still counts** —
   `// @verifies REQ-7` in `tests/anything.test.js`, or a declared
   `it("REQ-7: ...")` that asserts nothing.
+- **The extension rule is a six-entry BLOCKLIST, and only that.** Any file whose
+  name fits the contract and whose *final* extension is not `.json .yaml .yml
+  .md .txt .csv` is scanned, and in it any line that fits the grammar counts.
+  That includes a leader-prefixed line in a doc-like or data-like file the
+  blocklist does not name: `# @verifies REQ-7` (a heading) or
+  `* @verifies REQ-7` (a list item) in `tests/NotesSpec.rst` or
+  `tests/NotesSpec.markdown`, the same in `tests/fixtures.test.jsonc`,
+  `tests/fixtures.test.json.` (trailing dot) or `tests/test_data.yaml.bak`, and
+  a line-start `it("REQ-7: x")` in any of them. Switching to an extension
+  *allowlist* would close this; that is a policy decision this gate has not
+  made.
 - **A skipped test still counts** — `@test "REQ-7: x" { skip "later"; }` mints
   evidence here, because this checker never runs the suite.
 

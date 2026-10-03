@@ -86,9 +86,15 @@
 #     inspection.";
 #   * `.claude/requirements.json` as a symlink to a real
 #     `tests/manifest.test.js` whose manifest text carried `it('REQ-7: self')`.
-# Each now has a test that fails without its control. What is STILL accepted,
-# by design: a forged annotation inside a code file that really is named like a
-# test, behind a recognized comment leader or as a real test declaration. So:
+# Each now has a test that fails without its control. What is STILL accepted
+# — stated exactly, because the previous wording ("a code file that really is
+# named like a test") was narrower than the code: ANY file whose name fits the
+# test-file contract and whose final extension is not one of the six excluded
+# ones is scanned, and in it any line that fits the grammar counts. That
+# includes a forged annotation in a real test file, and a leader-prefixed line
+# in a doc-like file the blocklist does not name — `# @verifies REQ-7` as a
+# heading in `NotesSpec.rst` or `NotesSpec.markdown`, or in `x.test.json.`
+# and `test_data.yaml.bak`. See `_ADOPT_EXCLUDED_EXTS`. So:
 #
 #   THE HARVEST IS A FLOOR, NOT AN AUTHENTICITY PROOF. It answers "does this
 #   repo's suite claim to cover these requirements", not "do these tests pass"
@@ -240,18 +246,32 @@ set -euo pipefail
 #   2. a bats declaration — `@test "REQ-N: ..."` — which is what produces the
 #      TAP line `ok 12 REQ-N: ...` that record-verification.sh actually scores.
 #   3. the same leading-id test name in the quoted-name frameworks —
-#      `it("REQ-N: ...")`, `test('REQ-N: ...')`, `describe`, `specify`.
+#      `it("REQ-N: ...")`, `test('REQ-N: ...')`, `describe`, `specify` — as
+#      the FIRST thing on its line (after indentation). It used to match
+#      anywhere on a line, so `name = 'it("REQ-7: x")'` in a TOML fixture, or
+#      the same call shape inside a string literal in a real test file, minted
+#      evidence (AB#640 review round). Consequently a call that does not start
+#      its line — `it.only(...)`, `await test(...)`, `x; it(...)` — is NOT
+#      recognized; name such a test with a leader-prefixed `@verifies` comment.
 # Forms 2 and 3 are anchored to a test DECLARATION rather than to any quoted
 # string beginning `REQ-N:`: an assertion inside a test that merely mentions a
 # requirement id must not mint evidence for it.
-_ADOPT_ANNOTATION='^[[:space:]]*(#+|/{2,}|/\*+|\*+|-{2,}|;+)[[:space:]]*@verifies[[:space:]]+REQ-[0-9]+|^[[:space:]]*@test[[:space:]]+["'"'"']REQ-[0-9]+:|(^|[^[:alnum:]_])(it|test|describe|specify)[[:space:]]*\([[:space:]]*["'"'"']REQ-[0-9]+:'
+_ADOPT_ANNOTATION='^[[:space:]]*(#+|/{2,}|/\*+|\*+|-{2,}|;+)[[:space:]]*@verifies[[:space:]]+REQ-[0-9]+|^[[:space:]]*@test[[:space:]]+["'"'"']REQ-[0-9]+:|^[[:space:]]*(it|test|describe|specify)[[:space:]]*\([[:space:]]*["'"'"']REQ-[0-9]+:'
 
 # Data and document extensions that are NEVER scanned, whatever the file is
 # called. A name like `fixtures.test.json`, `test_data.yaml` or `NotesSpec.md`
 # satisfies the test-file name contract, but none of them is a test: it is data
-# a test reads, or prose. Form 3 above is not leader-anchored, so without this a
-# YAML scalar `it("REQ-7: fabricated", x)` minted evidence (BLOCKING-1).
-# Matched case-insensitively (`-iname`), so `.MD` is not a loophole.
+# a test reads, or prose. Matched case-insensitively (`-iname`), so `.MD` is
+# not a loophole.
+#
+# This is a BLOCKLIST of six, and it means exactly that much. It matches the
+# FINAL extension only, so `x.test.json.` (trailing dot), `test_data.yaml.bak`,
+# `fixtures.test.jsonc`, `NotesSpec.markdown`, `NotesSpec.rst`, `.toml` and
+# every other extension not listed ARE scanned. In such a file only a line that
+# satisfies the grammar above counts — a leader-prefixed `# @verifies REQ-N`
+# (which is also a Markdown/RST heading), a `* @verifies REQ-N` list item, or a
+# line-start `it("REQ-N: ...")` — but those DO count. Moving to an extension
+# ALLOWLIST would close that and is a policy decision, not made here.
 _ADOPT_EXCLUDED_EXTS='json yaml yml md txt csv'
 
 # Requirement ids are LENGTH-bounded, not merely shaped. `REQ-[0-9]+` with no
