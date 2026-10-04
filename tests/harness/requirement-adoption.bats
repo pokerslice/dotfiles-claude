@@ -1631,15 +1631,31 @@ GUARDS
   # (1) POSIX-mode refusal (HIGH-1). Neutered, `sh` goes straight back to the
   # exit-0 bypass — which is the whole severity of the finding, so the
   # differential asserts the STATUS here, not just a message.
+  #
+  # PLATFORM SPLIT: the bypass exists only where /bin/sh IS bash in POSIX mode
+  # (macOS bash 3.2); on Linux /bin/sh is dash, the non-bash guard refuses
+  # first, and the bypass cannot happen. `bash --posix` is no substitute:
+  # bash >= 5.1 allows process substitution in POSIX mode, so it parses fine.
   repo="$(adopted_repo "$GATE_ENFORCE")"
   err_only /bin/sh "$CHECKER" --repo "$repo"
+  echo "--- /bin/sh, un-neutered: rc=$RC err=[$(printf '%s' "$ERR" | head -c 120)]"
   [ "$RC" -eq 64 ]
   checker="$(mksandbox)"
   neuter "$checker" 'if shopt -qo posix 2>/dev/null; then' 'if false; then'
   err_only /bin/sh "$checker" --repo "$repo"
   echo "--- posix guard neutered: rc=$RC err=[$(printf '%s' "$ERR" | head -c 120)]"
-  [ "$RC" -eq 0 ]
-  [ -z "$OUT" ]          # exit 0 with NO report: the bypass, demonstrated
+  # shellcheck disable=SC2016  # the $ is for the inner /bin/sh, not this shell
+  if /bin/sh -c '[ -n "${BASH_VERSION:-}" ]'; then
+    # /bin/sh is bash (POSIX mode): neutered, the exit-0 bypass is back.
+    [ "$RC" -eq 0 ]
+    [ -z "$OUT" ]        # exit 0 with NO report: the bypass, demonstrated
+  else
+    # /bin/sh is not bash: the non-bash guard covers it, neutered or not — which
+    # is why the POSIX-mode guard only has teeth on a bash-as-sh platform.
+    [ "$RC" -eq 64 ]
+    grep -qF "requires bash (run it with bash, not sh/dash/zsh)" <<<"$ERR"
+    [ -z "$OUT" ]
+  fi
 
   # (2) Symlink self-resolution (HIGH-2).
   repo="$(mkrepo "$GATE_ENFORCE")"
