@@ -254,9 +254,11 @@ SH
 
   # No curl stub needed (should not be called)
 
-  # Run with no PAT and failed az
+  # Run with no PAT and failed az. The vehicle is a WRITE op: no-credentials DRY-RUN
+  # is a no-write mode that gates writes only. A read (get_item) no longer enters it —
+  # with no credentials a read is an honest error, never a stub (AB#643).
   PATH="$stubdir:$PATH" unset AZURE_DEVOPS_EXT_PAT
-  run _adapter_get_item 999
+  run _adapter_update_item 999 --state Done
 
   [ "$status" -eq 0 ]
   grep -qE 'DRY-RUN' <<<"$output"
@@ -603,8 +605,9 @@ SH
   chmod +x "$stubdir/curl"
 
   # Run with stubbed az failing and no PAT (DRY-RUN)
+  # (a WRITE op is the vehicle — reads no longer enter DRY-RUN, AB#643)
   PATH="$stubdir:$PATH" unset AZURE_DEVOPS_EXT_PAT
-  run _adapter_get_item 999
+  run _adapter_update_item 999 --state Done
 
   [ "$status" -eq 0 ]
   grep -qE 'DRY-RUN' <<<"$output"
