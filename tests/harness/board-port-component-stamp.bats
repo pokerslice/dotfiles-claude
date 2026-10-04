@@ -69,6 +69,12 @@ printf '%s' "$method" >"$STUB_CALLS/method.$n"
 case "$method" in
   POST)
     printf '%s' "$body" | jq -c '[.[] | select(.path == "/relations/-") | .value]' >"$STUB_STATE/rels.json"
+    # STUB_REJECT_RELATION=1: AzDO rejects a relation to a work item that does
+    # not exist (a wrong AZDO_COMPONENT_ID) — the whole create is refused.
+    if [ -n "${STUB_REJECT_RELATION:-}" ] && [ "$(jq 'length' "$STUB_STATE/rels.json")" -gt 0 ]; then
+      [ -n "$out" ] && echo '{"message":"relation target does not exist"}' >"$out"
+      printf '%s' "400"; exit 0
+    fi
     [ -n "$out" ] && echo '{"id": 4242}' >"$out"
     printf '%s' "201" ;;
   PATCH)
@@ -252,6 +258,32 @@ calls_with_method() { grep -lx "$1" "$STUB_CALLS"/method.* 2>/dev/null | wc -l |
   [[ "$bodies" == *'System.LinkTypes.Hierarchy-Forward'*"/workitems/${COMP_ID}"* ]]
 }
 
+@test "AB665 azdo: a WRONG AZDO_COMPONENT_ID fails the create (exit 2, FAILED) and claims no item id" {
+  export STUB_REJECT_RELATION=1
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 2 ]
+  # No id on stdout: no partial item is claimed.
+  [ -z "$output" ]
+  assert_stubbed_transport
+  # The relation travelled in the one create request; there was no follow-up write.
+  [ "$(find "$STUB_CALLS" -name 'url.*' | wc -l | tr -d ' ')" -eq 1 ]
+  [[ "$(related_urls)" == *"/workitems/${COMP_ID}" ]]
+}
+
+# GUARD (passes on the base too): idempotency matches target id exactly, so a
+# Related link to an id that merely shares a prefix/suffix with the existing one
+# (77 vs 7, 770) is a different link and still PATCHes.
+@test "AB665 azdo: guard — link_items to an id that only resembles the existing Related target (7, 770) still PATCHes" {
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 0 ]
+  azdo_port link_items 4242 7 Related
+  [ "$status" -eq 0 ]
+  azdo_port link_items 4242 770 Related
+  [ "$status" -eq 0 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 2 ]
+}
+
 @test "AB665 azdo: link_items from an item that does not exist is DECLINED before any write" {
   export STUB_GET_STATUS=404
   azdo_port link_items 4242 "$COMP_ID" Related
@@ -344,6 +376,30 @@ mock_port() { env BOARD_CONFIG="$MOCK_CFG" bash "$PORT" "$@"; }
   [ "$status" -eq 0 ]
   local id="$output"
   [[ "$stderr" == *"WARN"*"component item (${COMP_ID})"* ]]
+  run mock_port get_item "$id"
+  [ "$(jq -r --arg f "$FIELD" '.fields[$f]' <<<"$output")" = "$COMP" ]
+  run mock_port get_relations "$id"
+  [ "$output" = "[]" ]
+}
+
+@test "AB665 mock: Feature and Epic are stamped (field + Related link) like a Story" {
+  mock_board_with_component; mock_cfg
+  local wit id
+  for wit in "$WIT_FEATURE" "$WIT_EPIC"; do
+    id="$(mock_port create_item "$wit" "AB665 mock $wit")"
+    run mock_port get_item "$id"
+    [ "$(jq -r --arg f "$FIELD" '.fields[$f]' <<<"$output")" = "$COMP" ]
+    run mock_port get_relations "$id"
+    jq -e --argjson c "$COMP_ID" 'any(.[]; .type == "Related" and .id == $c)' <<<"$output"
+  done
+}
+
+@test "AB665 mock: AZDO_COMPONENT set but AZDO_COMPONENT_ID unset — field stamped, no link, no failure" {
+  mock_board_with_component
+  MOCK_CFG="${BATS_TEST_TMPDIR}/board-mock-noid.env"
+  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=%s\n' "$COMP" >"$MOCK_CFG"
+  local id
+  id="$(mock_port create_item "$WIT_STORY" "AB665 no id")"
   run mock_port get_item "$id"
   [ "$(jq -r --arg f "$FIELD" '.fields[$f]' <<<"$output")" = "$COMP" ]
   run mock_port get_relations "$id"
