@@ -329,10 +329,15 @@ _mock_fields_json() {
   printf '%s' "$out"
 }
 
-# _mock_split_fields <fields-json> — separate the two field keys every platform
+# _mock_split_fields <fields-json> — separate the field keys every platform
 # treats as first-class item properties rather than custom fields, so that
 # `--field State=...` / `--field Tags=a,b` behave here as they do on a real
-# board. Emits {state, tags, fields}.
+# board. `--field System.Description=<html>` is the same description that
+# create_item's --description-html sets (azuredevops PATCHes both onto
+# /fields/System.Description), so it is folded into the item's top-level
+# .description — the slot get_item's readers use — instead of being parked in
+# .fields (AB#680). Emits {state, tags, description, fields}; description is
+# null when not supplied.
 _mock_split_fields() {
   printf '%s' "$1" | jq -c '
     . as $f
@@ -341,7 +346,9 @@ _mock_split_fields() {
     | { state: $s,
         tags: (if $t == null then null
                else ($t | split(",") | map(sub("^ +";"") | sub(" +$";"")) | map(select(. != ""))) end),
-        fields: ($f | del(.["State"]) | del(.["System.State"]) | del(.["Tags"]) | del(.["System.Tags"])) }'
+        description: ($f["System.Description"] // null),
+        fields: ($f | del(.["State"]) | del(.["System.State"]) | del(.["Tags"]) | del(.["System.Tags"])
+                    | del(.["System.Description"])) }'
 }
 
 # _mock_need_value <operation> <flag> [value ...] — a two-token flag must have
@@ -500,12 +507,14 @@ _adapter_create_item() {
   split="$(_mock_split_fields "$fjson")" || return 3
   _mock_check_state "$state" "$(printf '%s' "$split" | jq -r '.state // ""')" || return 3
 
+  # An explicit --field System.Description wins over --description-html, as on
+  # azuredevops, where the field op is emitted after the description op.
   local next
   next="$(printf '%s' "$state" | jq -c \
     --arg id "$id" --arg t "$wit" --arg title "$title" --arg body "$body" \
     --arg now "$(_mock_now)" --argjson s "$split" '
       .items[$id] = {
-        id: ($id | tonumber), type: $t, title: $title, description: $body,
+        id: ($id | tonumber), type: $t, title: $title, description: ($s.description // $body),
         state: $s.state, tags: ($s.tags // []), assignedTo: null,
         fields: $s.fields, comments: [],
         changed: $now, retired: false
@@ -567,6 +576,7 @@ _adapter_update_item() {
     --argjson sp "$split" --arg now "$(_mock_now)" '
       .items[$id].fields = (.items[$id].fields + $sp.fields)
       | (if $sp.tags != null then .items[$id].tags = $sp.tags else . end)
+      | (if $sp.description != null then .items[$id].description = $sp.description else . end)
       | (if $s != "" then .items[$id].state = $s else . end)
       | .items[$id].changed = $now')" || return 3
   _mock_write "$next"
