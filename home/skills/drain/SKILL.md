@@ -40,6 +40,26 @@ success, **1** skip/already-claimed. Anything else — **2** unsupported,
 hand the step to the operator.** Never substitute a raw code-host/board CLI:
 sanitization and capability checks live in the port.
 
+**`$HARNESS` / `$ADOPT`** — the adoption checker **in the harness checkout**,
+derived from the installed drain skill's own link, never guessed:
+```sh
+[ -L ~/.claude/skills/drain ] || { echo "drain skill is not an installed link — STOP" >&2; exit 65; }
+HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
+ADOPT="$HARNESS/scripts/verify-requirement-adoption.sh"
+```
+(`cd -P` resolves the skill link to `<harness>/home/skills/drain` first, then
+walks up three levels.) **The skill must BE a link** — `install.sh` projects
+each skill as a symlink into the harness checkout. A real directory there (a
+copied skill, or a machine-local one) walks up into `~`, not into a harness, so
+anything but a link is a **STOP**, never a derivation. It is the mirror image of the queue: the queue
+deliberately runs the **target's** copy (it runs that repo's own gate), and this
+one must deliberately **never** — a target that supplies the checker grades
+itself, and a target that supplies the `governance-profile.sh` next to it picks
+its own severity. There is no fallback: a cwd-relative spelling resolves to the
+target's `scripts/`, and `~/.claude/scripts/` does not exist (`install.sh`
+projects `home/**`, `templates/` and `scripts/boards/` only). **If `$ADOPT` is
+not a file, STOP — and 127 or any missing-file error is a STOP, never a skip.**
+
 References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) ·
 `board-ops.md` (modes, claims) · `change-flow.md` (branch, marker, PR) ·
 `parallel.md` (tracks, seams, one writer) · `smoke.md`.
@@ -68,10 +88,60 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
 3. **Confirm the board is live, not DRY-RUN** (`board-ops.md` § Live-board
    check) — a DRY-RUN board reports false success and is a **systemic
    blocker** (§3), never something to drain through.
-4. **Compute** the ready batch and stale-claim reset list — compute only;
+4. **Prove the repo practises requirement-mapped verification before working
+   it** (REQ-636) — `bash "$ADOPT" --repo <repo>`, with `$ADOPT` **spelled as
+   the harness checkout's copy** (see § Ports; never the target's, and never
+   cwd-relative). The whole harness assumes a repo where a requirement traces to
+   the test that proves it — the verification bar, the release write-back, the
+   falsification manifest all depend on it — and nothing checked that
+   assumption, so a repo with no requirements manifest and a suite naming no
+   requirement drained exactly like one with both, minting evidence nothing
+   could be mapped back to. Severity is **not a flag**: it is the repo's resolved
+   `dials.adoption` (`scripts/governance-profile.sh`), so the same tree cannot
+   refuse or shrug depending on how the check was called. **Check WHO answered
+   before reading the answer:** the report's `.harness_root` must equal
+   `$HARNESS`, and `.harness_is_target == true` is legitimate **only** when
+   `<repo>` is the harness checkout itself — for any other repo it means the
+   target's own copy ran and graded itself ⇒ **STOP** (systemic). This is a
+   **TRIPWIRE against mis-invocation, not a defence against a hostile copy**:
+   these fields are printed BY the copy that ran, so a target-supplied checker
+   can print whatever it likes. The real control is invoking `$ADOPT` by its
+   derived absolute path, so the target's copy never runs at all. Exits:
+   - **0** = adopted · or incomplete under `adoption=warn`, in which case the
+     stderr findings are **carried into the §1 gate verbatim**. Read
+     `.adoption_deviation`: `false` means the profile prescribes `warn` (the
+     declared adoption phase); `true` means a single-dial **downgrade** of a
+     stricter repo, which the gate presents as a deviation.
+     **Under `--auto` there is no §1 gate to carry them to**, so they would
+     reach nobody: `.adopted == false` or `.adoption_deviation == true` on an
+     exit-0 report is **BLOCKED — STOP**, exactly like exit 3.
+   - **3** = incomplete under `adoption=enforce` ⇒ **STOP before the §1 batch
+     gate**, quoting the named missing artifacts.
+   - **64** = usage, or the wrong shell. **65** = could not determine (no jq, an
+     unreadable repo, an unresolvable posture, an internal step that failed) —
+     never "nothing to check, proceed".
+   - **Any other status is a STOP, not a pass** — `127` means the script is
+     absent (the cwd-relative spelling this replaced), and a crash is not an
+     opinion about adoption. Never run it through `sh`/`zsh`: a non-bash shell
+     exits **64** by design, and the one that did not used to exit **0**.
+
+   3, 64, 65 and "anything else" are all **systemic** blockers (§3): the *repo*,
+   not an item, is unready. `docs/requirement-adoption.md`.
+
+   **Scope, honestly:** a pass is a **floor, not proof of authenticity**. The
+   checker never runs the suite, so a **skipped** test still counts, and a
+   **forged** annotation inside a correctly named test file still counts. It
+   closes the manifest-as-its-own-evidence loop and nothing more; whether the
+   tests pass is the release write-back's job, and that scores only
+   `tests/requirements/`.
+   <!-- DEFERRED: AB#684 (hook-enforce preflight checks) -->
+   This step is a script the drain is *instructed* to run, not a hook that fires
+   regardless — an agent that skips it still reads as one that ran it, the same
+   residual gap every § 0 check has. AB#684 tracks closing it.
+5. **Compute** the ready batch and stale-claim reset list — compute only;
    neither acts before §1 approves it (`board-ops.md` §§ Selection,
    Reclamation).
-5. **Prove the batch belongs here before planning it** — `query_ready` is scoped
+6. **Prove the batch belongs here before planning it** — `query_ready` is scoped
    by component and the configured ready tag (`board.env AZDO_READY_TAG`; AB#597),
    but the drain does not take that on trust: run `bash
    scripts/drain/check-batch-belongs.sh --items <ready-docs.json> --field
@@ -80,7 +150,7 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    (a mismatch, or the field is unset — it **fails closed**) ⇒ a batch drawn from
    the wrong backlog is a **systemic** blocker (§3): stop before the §1 gate.
    `65` = could not compare, also stop.
-6. **Export a DURABLE `RUNNER_ID` before any marker is written** — source
+7. **Export a DURABLE `RUNNER_ID` before any marker is written** — source
    `scripts/boards/resolve-runner-id.sh` (the adapters do too, so claim
    attribution and the one-writer marker agree). A PID-derived id changes on the
    next restart and locks the drain out of its own worktree (AB#595); when the
@@ -100,7 +170,9 @@ is the habit this replaces.
 - `--auto` skips this gate **only** for a pre-authorized backlog, and then
   every item's `verify_command` must match the declared `verify_allowlist`
   (`handoff.md` § Item fields) — no allowlist or no match ⇒ **BLOCKED, not
-  run**.
+  run**. Likewise an adoption gap that §0 step 4 would have carried into this
+  gate (`.adopted == false` or `.adoption_deviation == true`) is **BLOCKED**
+  under `--auto`, never silently passed through.
 - **Under `--auto`, stale-claim resets are only reported, never executed** —
   skipping the gate skips the approval they require. An unauthorized headless
   run **stops here having claimed nothing**.

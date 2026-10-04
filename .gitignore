@@ -81,16 +81,24 @@ gh-pr-status-cache.json
 
 # Local state created when Claude Code runs inside the repo itself.
 #
-# Written as '.claude/*' rather than '.claude/' so ONE file can be excepted:
-# .claude/gate.json is this repo's protected-path declaration, read by
-# home/hooks/gate-tracked-edit.sh. It is shared policy and must be tracked and
-# reviewed — an untracked gate.json protects only the machine that happens to
-# have a copy. The exception is deliberately narrow: .claude/wi-context.json is
-# per-session, per-worktree state and stays ignored, as does everything else
-# Claude Code drops in here (a directory matched by '.claude/*' is not
-# descended into, so nested runtime state stays ignored too).
+# Written as '.claude/*' rather than '.claude/' so the GOVERNANCE DECLARATIONS
+# can be excepted:
+#   - .claude/gate.json         — this repo's protected-path declaration and
+#                                 governance profile, read by
+#                                 home/hooks/gate-tracked-edit.sh and
+#                                 scripts/governance-profile.sh.
+#   - .claude/requirements.json — REQ-636's requirements manifest, read by
+#                                 scripts/verify-requirement-adoption.sh.
+# Both are shared policy and must be tracked and reviewed — an untracked
+# declaration governs only the machine that happens to have a copy, which is
+# the same as not having one. The exceptions stay deliberately narrow:
+# .claude/wi-context.json is per-session, per-worktree state and stays ignored,
+# as does everything else Claude Code drops in here (a directory matched by
+# '.claude/*' is not descended into, so nested runtime state stays ignored
+# too).
 .claude/*
 !.claude/gate.json
+!.claude/requirements.json
 
 # OS
 .DS_Store

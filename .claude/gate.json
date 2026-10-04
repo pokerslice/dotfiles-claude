@@ -8,7 +8,8 @@
     "board.env",
     "forge.env",
     "scripts/queue-gate.json",
-    ".claude/gate.json"
+    ".claude/gate.json",
+    ".claude/requirements.json"
   ],
   "verify_allowlist": [
     "bats",
