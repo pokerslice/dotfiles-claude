@@ -131,6 +131,13 @@ _check_config() {
     echo "Expected variables: AZDO_ORG, AZDO_PROJECT, AZDO_COMPONENT, AZDO_COMPONENT_ID" >&2
     return 2
   fi
+  # AZDO_COMPONENT_ID is spliced into relation URLs (create_item's component
+  # link, record_verification), so it must be a work-item id and nothing else —
+  # a value like '../../../other-org/...' would retarget the link (AB#665).
+  if ! _require_numeric_id "$AZDO_COMPONENT_ID" "board configuration AZDO_COMPONENT_ID"; then
+    echo "ERROR: Azure DevOps configuration is invalid: AZDO_COMPONENT_ID must be the Component work item's numeric id (board.env)." >&2
+    return 2
+  fi
   # Resolve auth on first config check
   _resolve_auth
 }
@@ -646,10 +653,15 @@ get_exit_status() {
 # Requirement, Requirement Delivery and Component are not delivery items: an RD
 # gets its component stamp from record_verification, and a Component must never
 # be linked to itself.
+#
+# Matched case-insensitively: AzDO accepts a type name in any case, so a
+# lower-cased type must not silently escape the stamp.
 _azdo_is_delivery_wit() {
-  case "$1" in
-    "$WIT_STORY"|"$WIT_FEATURE"|"$WIT_EPIC") return 0 ;;
-  esac
+  local want t
+  want="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  for t in "$WIT_STORY" "$WIT_FEATURE" "$WIT_EPIC"; do
+    [ "$want" = "$(printf '%s' "$t" | tr '[:upper:]' '[:lower:]')" ] && return 0
+  done
   return 1
 }
 
@@ -845,12 +857,24 @@ _adapter_create_item() {
   local rc=0
   classify_http_status "$http_status" "create work item $wit" "$response_file" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    return "$rc"
+    # A create that produced no item is FAILED, never the benign 404 "skip"
+    # classify_http_status gives reads: there was nothing to skip — the type,
+    # the project, or a relation target (e.g. a wrong AZDO_COMPONENT_ID) does
+    # not exist, and the caller must not proceed as if an item were made.
+    if [ "$rc" -eq 1 ]; then
+      echo "  ERROR: create work item $wit returned 404 — no item was created (unknown type, project, or relation target such as AZDO_COMPONENT_ID=$AZDO_COMPONENT_ID)" >&2
+    fi
+    return 2
   fi
 
-  # Extract work item ID
+  # Extract work item ID — a success status without a numeric id is not a create.
   local work_item_id
-  work_item_id="$(jq -r '.id' "$response_file")"
+  work_item_id="$(jq -r '.id // empty' "$response_file" 2>/dev/null)" || work_item_id=""
+  case "$work_item_id" in
+    ''|*[!0-9]*)
+      echo "  ERROR: create work item $wit answered $http_status without a work item id — treating as not created" >&2
+      return 2 ;;
+  esac
 
   # If parent link requested, add it
   if [ -n "$parent_id" ]; then
@@ -944,6 +968,10 @@ _adapter_update_item() {
 # Link types: parent, related
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_link_items() {
+  # Both ids are spliced into request URLs (the PATCH target and the relation
+  # url), so both are plain integers or the call is refused before any request.
+  _require_numeric_id "${1-}" "link_items (from_id)" || return 2
+  _require_numeric_id "${2-}" "link_items (to_id)" || return 2
   _check_config || return 2
 
   local from_id="$1"
@@ -983,10 +1011,19 @@ _adapter_link_items() {
   # link afterwards must not fail. The target is matched on its trailing
   # /_apis/wit/workitems/<id>, case-insensitively: AzDO answers with
   # "workItems" and the project GUID, not the URL this adapter writes.
+  # Only 0/1/2 leave this pre-read: 1 (source item not found) is DECLINED; any
+  # other failure — including a jq parse failure (4/5) on a non-JSON answer — is
+  # 2, and an answer that is not a relation array is never read as "no link yet".
   local existing rel_rc=0
   existing="$(_adapter_get_relations "$from_id")" || rel_rc=$?
-  if [ "$rel_rc" -ne 0 ]; then
-    return "$rel_rc"
+  if [ "$rel_rc" -eq 1 ]; then
+    return 1
+  elif [ "$rel_rc" -ne 0 ]; then
+    return 2
+  fi
+  if ! printf '%s' "$existing" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    echo "  ERROR: link_items $from_id -> $to_id — could not read the existing relations (not a relation array); refusing to write" >&2
+    return 2
   fi
   if printf '%s' "$existing" | jq -e --arg rel "$rel_type" --arg id "$to_id" '
       any(.[]?; .rel == $rel and ((.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))' >/dev/null 2>&1; then

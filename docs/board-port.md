@@ -343,7 +343,8 @@ exists to say so before a drain finds out mid-flight.
 
 A **delivery item** is stamped with this board's component. A delivery item is
 one of the process profile's `workItemTypes.story`, `.feature` or `.epic`
-(`WIT_STORY` / `WIT_FEATURE` / `WIT_EPIC`). Before this, an item from a bare
+(`WIT_STORY` / `WIT_FEATURE` / `WIT_EPIC`). The type is matched
+case-insensitively, as AzDO accepts it. Before this, an item from a bare
 `create_item` had no component, and `scripts/drain/check-batch-belongs.sh`
 fails closed on an unset component, so the drain could never pick it up.
 
@@ -353,16 +354,28 @@ fails closed on an unset component, so the drain could never pick it up.
   the **same create request**, so an item never ends up with one and not the
   other.
 - **An explicit `--field` wins.** If the caller passes the component field
-  (`targetComponentId` or `componentId`; key matched case-insensitively), no
-  default is added. If that value is a foreign component or empty, the Related
+  under its **resolved field name**, no default is added. The resolved names
+  are the profile values of `fields.targetComponentId` and
+  `fields.componentId` (`FIELD_TARGET_COMPONENT_ID` / `FIELD_COMPONENT_ID`;
+  in the default profile both are `Custom.targetComponentID`), and the key is
+  matched case-insensitively. The profile's logical key names
+  (`targetComponentId`, `componentId`) are not field names and are not
+  recognised as `--field` keys. If that value is a foreign component or empty, the Related
   link is left out too, so an item is never linked to a component its own
   field disowns. If the value names this board's component, the link is kept.
 - **Never stamped:** Component (no self-link), Requirement, and Requirement
   Delivery. An RD gets its component from `record_verification`.
 - **A wrong `AZDO_COMPONENT_ID` now fails the create** on `azuredevops`
-  (FAILED; exit 2 on that `legacy-exit2` adapter). AzDO rejects a relation to
-  an item that does not exist. This is
-  deliberate: fail loudly rather than create an item that cannot be drained.
+  (FAILED; exit 2 on that `legacy-exit2` adapter). This is deliberate: fail
+  loudly rather than create an item that cannot be drained.
+  - A **non-numeric** value is a configuration error. Every operation refuses
+    it before any request, because the id is spliced into relation URLs.
+  - A **numeric id with no such item** is refused by AzDO, since the relation
+    target does not exist. Whatever error status AzDO returns, including a 404,
+    the create reports FAILED: a create that produced no item, or answered
+    without a work-item id, is never a DECLINED skip. This mapping is checked
+    against stubbed transport; the exact status a live board returns has not
+    been observed.
 - **`mock`** follows the same rules, but only when `AZDO_COMPONENT` is
   configured (opt-in; see the configuration table). Without it, the mock does
   not stamp. The default mock board does not host the Component type, so when
@@ -415,8 +428,10 @@ would otherwise reject the duplicate relation.
 - **`azuredevops`** first reads the source item's relations (the `get_relations`
   path). It matches on the same relation type and the same target id; the URL
   match ignores case, because AzDO answers with `workItems` and the project
-  GUID. If that read returns not-found, the result is DECLINED; any other read
-  failure is returned as-is, never written through.
+  GUID. If that read returns not-found, the result is DECLINED. Any other read
+  failure, or an answer that is not a relation array, is FAILED (exit 2) and
+  nothing is written. Both ids must be plain integers; anything else is FAILED
+  (exit 2) before any request.
 - **`mock`** treats Related as symmetric, and treats `Parent(a,b)` and
   `Child(b,a)` as the same link.
 - **`github`** is not idempotent: a repeated Related adds another cross-reference

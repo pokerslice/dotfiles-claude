@@ -26,8 +26,16 @@ COMP_ID=77
 
 setup() {
   cd "$REPO_ROOT" || exit 1
-  # Never inherit a developer's real board coordinates or credentials.
+  # Never inherit a developer's real board coordinates, credentials, adapter
+  # selection or board state: every test names its own config and state, so an
+  # exported BOARD_PLATFORM / BOARD_CONFIG / MOCK_BOARD_STATE / GITHUB_* in the
+  # caller's shell must not be able to route a test to another adapter or board
+  # (load-config.sh lets an exported variable override board.env).
   unset AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID AZURE_DEVOPS_EXT_PAT BOARD_DRY_RUN BOARD_PROFILE
+  unset BOARD_PLATFORM BOARD_CONFIG MOCK_BOARD_STATE
+  unset GITHUB_OWNER GITHUB_REPO GITHUB_PROJECT_ID GITHUB_PROJECT_NUMBER
+  unset GH_FIELD_STATE_ID GH_FIELD_PRIORITY_ID GH_FIELD_SATISFIES_ID GH_FIELD_VERIFICATION_ID
+  unset STUB_GET_STATUS STUB_GET_RAW STUB_POST_STATUS STUB_POST_NOID STUB_REJECT_RELATION
   export AZDO_DISABLE_AAD=1
 
   # Every name below comes from the process profile, never a hard-coded display name.
@@ -75,6 +83,16 @@ case "$method" in
       [ -n "$out" ] && echo '{"message":"relation target does not exist"}' >"$out"
       printf '%s' "400"; exit 0
     fi
+    # STUB_POST_STATUS=<code>: the create answers that status (e.g. 404).
+    if [ -n "${STUB_POST_STATUS:-}" ]; then
+      [ -n "$out" ] && echo '{"message":"stubbed create failure"}' >"$out"
+      printf '%s' "$STUB_POST_STATUS"; exit 0
+    fi
+    # STUB_POST_NOID=1: a success status whose body carries no work item id.
+    if [ -n "${STUB_POST_NOID:-}" ]; then
+      [ -n "$out" ] && echo '{}' >"$out"
+      printf '%s' "201"; exit 0
+    fi
     [ -n "$out" ] && echo '{"id": 4242}' >"$out"
     printf '%s' "201" ;;
   PATCH)
@@ -84,6 +102,11 @@ case "$method" in
     if [ -n "${STUB_GET_STATUS:-}" ] && [ "$STUB_GET_STATUS" != "200" ]; then
       [ -n "$out" ] && echo '{}' >"$out"
       printf '%s' "$STUB_GET_STATUS"; exit 0
+    fi
+    # STUB_GET_RAW=<text>: a 200 whose body is that text verbatim (e.g. not JSON).
+    if [ -n "${STUB_GET_RAW:-}" ]; then
+      [ -n "$out" ] && printf '%s' "$STUB_GET_RAW" >"$out"
+      printf '%s' "200"; exit 0
     fi
     rels="$(cat "$STUB_STATE/rels.json" 2>/dev/null || echo '[]')"
     [ -n "$out" ] && jq -n -c --argjson r "$rels" \
@@ -290,6 +313,89 @@ calls_with_method() { grep -lx "$1" "$STUB_CALLS"/method.* 2>/dev/null | wc -l |
   [ "$status" -eq 1 ]
   assert_stubbed_transport
   [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+# assert_no_requests — curl is the stub, and it was never called.
+assert_no_requests() {
+  [ "$(command -v curl)" = "$STUB_DIR/curl" ]
+  [ "$(find "$STUB_CALLS" -name 'url.*' | wc -l | tr -d ' ')" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items pre-read answering 401 is FAILED (exit 2) with zero PATCHes" {
+  export STUB_GET_STATUS=401
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method GET)" -eq 1 ]
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items pre-read answering 500 is FAILED (exit 2) with zero PATCHes" {
+  export STUB_GET_STATUS=500
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method GET)" -eq 1 ]
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items pre-read answering non-JSON is exit 2 (never jq's 4/5) with zero PATCHes" {
+  export STUB_GET_RAW='<html>proxy error</html>'
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items with a non-numeric to_id is FAILED (exit 2) before any request, named as link_items" {
+  azdo_port link_items 4242 '../../../other-org/OtherProject/_apis/wit/workitems/1' Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"link_items (to_id)"* ]]
+  assert_no_requests
+}
+
+@test "AB665 azdo: link_items with a non-numeric from_id is FAILED (exit 2) before any request, named as link_items" {
+  azdo_port link_items 'x42' "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"link_items (from_id)"* ]]
+  assert_no_requests
+}
+
+@test "AB665 azdo: a non-numeric AZDO_COMPONENT_ID is a config error — create_item is FAILED (exit 2) before any request" {
+  printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=%s\nAZDO_PROJECT=%s\nAZDO_COMPONENT=%s\nAZDO_COMPONENT_ID=%s\n' \
+    "$DUMMY_ORG" "$DUMMY_PROJECT" "$COMP" '../../../other-org/OtherProject/_apis/wit/workitems/1' >"$AZ_CFG"
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [[ "$stderr" == *"AZDO_COMPONENT_ID"* ]]
+  assert_no_requests
+}
+
+@test "AB665 azdo: a create answered 404 (e.g. relation target missing) is FAILED (exit 2), never a DECLINED skip" {
+  export STUB_POST_STATUS=404
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  assert_stubbed_transport
+  [ "$(find "$STUB_CALLS" -name 'url.*' | wc -l | tr -d ' ')" -eq 1 ]
+}
+
+@test "AB665 azdo: a create answered 201 without a work item id is FAILED (exit 2), and no id is printed" {
+  export STUB_POST_NOID=1
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  assert_stubbed_transport
+}
+
+@test "AB665 azdo: the delivery type is matched case-insensitively — a lower-cased Story is still stamped" {
+  local lower; lower="$(printf '%s' "$WIT_STORY" | tr '[:upper:]' '[:lower:]')"
+  [ "$lower" != "$WIT_STORY" ]   # the probe really differs in case
+  azdo_create "$lower"
+  [ "$status" -eq 0 ]
+  assert_stubbed_transport
+  [ "$(field_values)" = "$COMP" ]
+  [[ "$(related_urls)" == *"/workitems/${COMP_ID}" ]]
 }
 
 # --- mock (reference adapter) ----------------------------------------------

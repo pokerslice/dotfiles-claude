@@ -397,10 +397,12 @@ _mock_check_state() {
 _mock_component_stamp() {
   local wit="$1"; shift
   local comp="${AZDO_COMPONENT:-}" comp_id="${AZDO_COMPONENT_ID:-}"
-  case "$wit" in
-    "$WIT_STORY"|"$WIT_FEATURE"|"$WIT_EPIC") ;;
-    *) printf '0\n0\n'; return 0 ;;
-  esac
+  local wit_lc t is_delivery=""
+  wit_lc="$(printf '%s' "$wit" | tr '[:upper:]' '[:lower:]')"
+  for t in "$WIT_STORY" "$WIT_FEATURE" "$WIT_EPIC"; do
+    [ "$wit_lc" = "$(printf '%s' "$t" | tr '[:upper:]' '[:lower:]')" ] && is_delivery=1
+  done
+  if [ -z "$is_delivery" ]; then printf '0\n0\n'; return 0; fi
   if [ -z "$comp" ]; then printf '0\n0\n'; return 0; fi
   local want_a want_b pair key explicit="" value="" sf=0 sl=0
   want_a="$(printf '%s' "$FIELD_TARGET_COMPONENT_ID" | tr '[:upper:]' '[:lower:]')"
