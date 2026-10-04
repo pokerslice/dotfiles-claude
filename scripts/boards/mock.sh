@@ -384,12 +384,56 @@ _mock_check_state() {
   fi
 }
 
+# _mock_component_stamp <wit> [k=v ...] — the reference model of create_item's
+# component default (AB#665; the azuredevops adapter's _azdo_component_stamp).
+# The mock has no component of its own: the default is active only when a
+# component is configured (AZDO_COMPONENT, the same board.env key the default
+# process profile's adapter uses), so an unconfigured mock board is unchanged.
+# Delivery types are the profile's story/feature/epic — never Requirement, RD or
+# Component (no self-link). An explicit component --field (matched
+# case-insensitively) wins; a foreign or empty explicit value also suppresses
+# the link. Prints "<stamp_field>\n<stamp_link>", each 1 or 0; the link also
+# needs AZDO_COMPONENT_ID.
+_mock_component_stamp() {
+  local wit="$1"; shift
+  local comp="${AZDO_COMPONENT:-}" comp_id="${AZDO_COMPONENT_ID:-}"
+  case "$wit" in
+    "$WIT_STORY"|"$WIT_FEATURE"|"$WIT_EPIC") ;;
+    *) printf '0\n0\n'; return 0 ;;
+  esac
+  if [ -z "$comp" ]; then printf '0\n0\n'; return 0; fi
+  local want_a want_b pair key explicit="" value="" sf=0 sl=0
+  want_a="$(printf '%s' "$FIELD_TARGET_COMPONENT_ID" | tr '[:upper:]' '[:lower:]')"
+  want_b="$(printf '%s' "$FIELD_COMPONENT_ID" | tr '[:upper:]' '[:lower:]')"
+  for pair in "$@"; do
+    key="$(printf '%s' "${pair%%=*}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$key" = "$want_a" ] || [ "$key" = "$want_b" ]; then
+      explicit=1
+      value="${pair#*=}"
+    fi
+  done
+  if [ -z "$explicit" ]; then
+    sf=1; sl=1
+  elif [ "$value" = "$comp" ]; then
+    sl=1
+  fi
+  [ -n "$comp_id" ] || sl=0
+  printf '%s\n%s\n' "$sf" "$sl"
+}
+
 # -----------------------------------------------------------------------------
 # Port operations
 # -----------------------------------------------------------------------------
 
 # _adapter_create_item <type> <title> [--field k=v] [--parent <id>] [--description-html <s>]
 # stdout: the new id. 0 PERFORMED · 3 FAILED (unknown type / bad argument).
+# A delivery item is stamped with the configured component (field + Related
+# link) unless the caller passed one — see _mock_component_stamp. The link is
+# written in the same state write as the item. Divergence from azuredevops
+# (which sends the link in the create request, so a missing component item
+# fails the create): the default mock board does not host the Component type,
+# so a configured component that is not on the board gets the field, a named
+# WARN and no link — the mock never records a relation to a missing item.
 _adapter_create_item() {
   local wit="${1:-}" title="${2:-}"
   if [ -z "$wit" ] || [ -z "$title" ]; then
@@ -407,6 +451,14 @@ _adapter_create_item() {
     esac
   done
 
+  # Component default for delivery items (AB#665).
+  local _stamp stamp_field stamp_link
+  _stamp="$(_mock_component_stamp "$wit" ${fields[@]+"${fields[@]}"})"
+  stamp_field="$(printf '%s\n' "$_stamp" | sed -n 1p)"
+  stamp_link="$(printf '%s\n' "$_stamp" | sed -n 2p)"
+  local -a stamp=()
+  [ "$stamp_field" = "1" ] && stamp+=("${FIELD_TARGET_COMPONENT_ID}=${AZDO_COMPONENT}")
+
   local state id
   # No-write mode previews without taking the lock: nothing is written, and the
   # state path may not even be writable (that is what "no identity" means here).
@@ -418,7 +470,9 @@ _adapter_create_item() {
     echo "    Type: $wit"
     echo "    Title: $title"
     [ -n "$body" ] && echo "    Description: $body"
+    [ "$stamp_field" = "1" ] && echo "    Field: ${FIELD_TARGET_COMPONENT_ID}=${AZDO_COMPONENT} (component default from board.env)"
     local f; for f in ${fields[@]+"${fields[@]}"}; do echo "    Field: $f"; done
+    [ "$stamp_link" = "1" ] && echo "    Related link to Component: $AZDO_COMPONENT_ID"
     [ -n "$parent" ] && echo "    Parent: $parent"
     echo "$id"
     return 0
@@ -432,8 +486,15 @@ _adapter_create_item() {
   _mock_check_type "$state" "$wit" || return 3
   id="$(printf '%s' "$state" | jq -r '.nextId')"
 
+  if [ "$stamp_link" = "1" ] && \
+     ! printf '%s' "$state" | jq -e --arg c "$AZDO_COMPONENT_ID" '.items[$c] != null' >/dev/null; then
+    echo "  WARN: create_item — the configured component item ($AZDO_COMPONENT_ID) is not on the mock board; stamping the component field but not linking to a missing item" >&2
+    stamp_link=0
+  fi
+
   local fjson split
-  fjson="$(_mock_fields_json ${fields[@]+"${fields[@]}"})" || return 3
+  # The default goes first so an explicit field could never be overwritten by it.
+  fjson="$(_mock_fields_json ${stamp[@]+"${stamp[@]}"} ${fields[@]+"${fields[@]}"})" || return 3
   split="$(_mock_split_fields "$fjson")" || return 3
   _mock_check_state "$state" "$(printf '%s' "$split" | jq -r '.state // ""')" || return 3
 
@@ -452,6 +513,11 @@ _adapter_create_item() {
   if [ -n "$parent" ]; then
     next="$(printf '%s' "$next" | jq -c --arg p "$parent" --arg c "$id" \
       '.relations += [{from: ($p|tonumber), to: ($c|tonumber), type: "Parent"}]')" || return 3
+  fi
+
+  if [ "$stamp_link" = "1" ]; then
+    next="$(printf '%s' "$next" | jq -c --arg i "$id" --arg c "$AZDO_COMPONENT_ID" \
+      '.relations += [{from: ($i|tonumber), to: ($c|tonumber), type: "Related"}]')" || return 3
   fi
 
   _mock_write "$next" || return 3

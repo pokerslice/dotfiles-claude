@@ -641,10 +641,66 @@ get_exit_status() {
 # Board port adapter functions (REQ-324)
 # -----------------------------------------------------------------------------
 
+# _azdo_is_delivery_wit <wit> — true for the delivery types (story, feature,
+# epic) as NAMED BY THE PROCESS PROFILE, never by hard-coded display names.
+# Requirement, Requirement Delivery and Component are not delivery items: an RD
+# gets its component stamp from record_verification, and a Component must never
+# be linked to itself.
+_azdo_is_delivery_wit() {
+  case "$1" in
+    "$WIT_STORY"|"$WIT_FEATURE"|"$WIT_EPIC") return 0 ;;
+  esac
+  return 1
+}
+
+# _azdo_component_stamp <wit> [k=v ...] — decide create_item's component default
+# (AB#665). Items created without a component carried neither the component
+# field nor the Related link, so check-batch-belongs.sh (which fails closed on an
+# unset field) silently made them undrainable. Prints two lines:
+#   line 1: "1" when the configured AZDO_COMPONENT must be added as the field
+#           (a delivery type and the caller passed no component field), else "0"
+#   line 2: "1" when the Related link to AZDO_COMPONENT_ID must be added (a
+#           delivery type whose final component value IS this board's
+#           component), else "0"
+# An explicit --field for the component (FIELD_TARGET_COMPONENT_ID or
+# FIELD_COMPONENT_ID, matched case-insensitively as AzDO reference names are)
+# always wins; a foreign or empty explicit value suppresses the link too, so an
+# item is never linked to a component its own field disowns.
+_azdo_component_stamp() {
+  local wit="$1"; shift
+  if ! _azdo_is_delivery_wit "$wit"; then
+    printf '0\n0\n'
+    return 0
+  fi
+  local want_a want_b pair key explicit="" value=""
+  want_a="$(printf '%s' "$FIELD_TARGET_COMPONENT_ID" | tr '[:upper:]' '[:lower:]')"
+  want_b="$(printf '%s' "$FIELD_COMPONENT_ID" | tr '[:upper:]' '[:lower:]')"
+  for pair in "$@"; do
+    key="$(printf '%s' "${pair%%=*}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$key" = "$want_a" ] || [ "$key" = "$want_b" ]; then
+      explicit=1
+      value="${pair#*=}"
+    fi
+  done
+  if [ -z "$explicit" ]; then
+    printf '1\n1\n'
+  elif [ "$value" = "$AZDO_COMPONENT" ]; then
+    printf '0\n1\n'
+  else
+    printf '0\n0\n'
+  fi
+}
+
 # _adapter_create_item — create a new work item
 # Usage: _adapter_create_item <type> <title> [--field k=v ...] [--parent <id>] [--description-html <s>]
 # Returns: work item ID on stdout
 # Exit: 0 success, 1 skip (dry-run), 2 error
+#
+# A delivery item (story/feature/epic per the process profile) is stamped with
+# this board's component unless the caller passed one: the
+# FIELD_TARGET_COMPONENT_ID field = AZDO_COMPONENT and a Related link to
+# AZDO_COMPONENT_ID, both in the SAME create request, so the item is never left
+# half-stamped (AB#665; see _azdo_component_stamp).
 _adapter_create_item() {
   _check_config || return 2
 
@@ -678,6 +734,13 @@ _adapter_create_item() {
     esac
   done
 
+  # Component default for delivery items (AB#665).
+  local _stamp stamp_field stamp_link
+  _stamp="$(_azdo_component_stamp "$wit" ${fields[@]+"${fields[@]}"})"
+  stamp_field="$(printf '%s\n' "$_stamp" | sed -n 1p)"
+  stamp_link="$(printf '%s\n' "$_stamp" | sed -n 2p)"
+  local component_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${AZDO_COMPONENT_ID}"
+
   # DRY-RUN: if no credentials available, log intended creation and return
   _resolve_auth
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
@@ -685,9 +748,11 @@ _adapter_create_item() {
     echo "    Type: $wit"
     echo "    Title: $title"
     [ -n "$description_html" ] && echo "    Description: $description_html"
+    [ "$stamp_field" = "1" ] && echo "    Field: ${FIELD_TARGET_COMPONENT_ID}=${AZDO_COMPONENT} (component default from board.env)"
     for field in ${fields[@]+"${fields[@]}"}; do
       echo "    Field: $field"
     done
+    [ "$stamp_link" = "1" ] && echo "    Related link to Component: $AZDO_COMPONENT_ID"
     [ -n "$parent_id" ] && echo "    Parent: $parent_id"
     return 0
   fi
@@ -702,12 +767,24 @@ _adapter_create_item() {
     _ops+=("$(_azdo_add_op "/fields/System.Description" "$description_html")")
   fi
 
+  # Component default — emitted only when the caller passed no component field,
+  # and BEFORE the caller's fields, so an explicit value can never be overwritten.
+  if [ "$stamp_field" = "1" ]; then
+    _ops+=("$(_azdo_add_op "/fields/${FIELD_TARGET_COMPONENT_ID}" "$AZDO_COMPONENT")")
+  fi
+
   # Add custom fields
   for field in ${fields[@]+"${fields[@]}"}; do
     local key="${field%%=*}"
     local value="${field#*=}"
     _ops+=("$(_azdo_add_op "/fields/$key" "$value")")
   done
+
+  # Related link to this board's Component item, in the create request itself.
+  if [ "$stamp_link" = "1" ]; then
+    _ops+=("$(jq -n -c --arg u "$component_url" \
+      '{op: "add", path: "/relations/-", value: {rel: "System.LinkTypes.Related", url: $u, attributes: {comment: "Component link"}}}')")
+  fi
 
   # Add System.History attribution
   _ops+=("$(_azdo_add_op "/fields/System.History" "Created by $RUNNER_ID")")
