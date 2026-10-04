@@ -94,9 +94,18 @@ _gh_resolve_auth() {
 # but NO write authority, so it ignores BOARD_DRY_RUN entirely. With no usable `gh`
 # session the read cannot be performed: say so (FAILED, exit 2 on this legacy-exit2
 # adapter) rather than answer with a stub/empty that would lie about the board.
+#
+# One `gh auth status` probe per run at most: _gh_check_config → _gh_resolve_auth has
+# already probed unless BOARD_DRY_RUN=1 short-circuited it, so reuse that verdict
+# (LIVE = usable; DRY-RUN without the flag = the probe already failed) and probe here
+# only when the flag forced the mode without one.
 _gh_require_read_auth() {
   if [ -z "$_GH_READ_AUTH" ]; then
-    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    if [ "$_GH_MODE" = "LIVE" ]; then
+      _GH_READ_AUTH=1
+    elif [ "$_GH_MODE" = "DRY-RUN" ] && [ "${BOARD_DRY_RUN:-}" != "1" ]; then
+      _GH_READ_AUTH=0
+    elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
       _GH_READ_AUTH=1
     else
       _GH_READ_AUTH=0
@@ -105,6 +114,20 @@ _gh_require_read_auth() {
   [ "$_GH_READ_AUTH" = "1" ] && return 0
   echo "  ERROR: cannot read the board — the gh CLI is absent or not authenticated (no usable credentials); refusing to return an empty/stub answer (docs/board-port.md § Outcome vocabulary: FAILED)" >&2
   return 2
+}
+
+# _gh_require_numeric_id <id> <op> — an issue number is a plain non-negative integer.
+# Anything else is FAILED (exit 2) BEFORE any gh/transport call: the id reaches
+# `gh api graphql -F n=<id>`, where a value starting with `@` makes gh read a FILE and
+# a leading `-` can be taken for a flag. Reject, never "clean up" and use. The id is
+# untrusted, so it is flattened before it is echoed.
+_gh_require_numeric_id() {
+  case "${1-}" in
+    ''|*[!0-9]*)
+      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got '$(sanitize_untrusted_text "${1-}")'; refusing before any request" >&2
+      return 2 ;;
+  esac
+  return 0
 }
 
 # _gh_check_config — verify GitHub config is loaded, then resolve auth
@@ -424,6 +447,7 @@ _adapter_add_comment() {
 # date} on stdout. Comment bodies are UNTRUSTED — each is run through
 # sanitize_untrusted_text before it is returned. Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_comments() {
+  _gh_require_numeric_id "${1-}" "get_comments" || return 2
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
@@ -591,6 +615,7 @@ _adapter_query() {
 # _adapter_get_item <id> — issue + its Project v2 field values as one JSON object.
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_item() {
+  _gh_require_numeric_id "${1-}" "get_item" || return 2
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
@@ -616,6 +641,7 @@ _adapter_get_item() {
 # _adapter_get_relations <id> — parent + sub-issues + Satisfies, as a JSON array.
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_relations() {
+  _gh_require_numeric_id "${1-}" "get_relations" || return 2
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2

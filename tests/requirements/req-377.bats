@@ -252,16 +252,33 @@ exit 1
 SH
   chmod +x "$stubdir/az"
 
-  # No curl stub needed (should not be called)
+  # curl must NOT be called: a recording stub, so a regression is caught rather than
+  # reaching a real board. Pointed at a dummy org/project so even a credential-isolation
+  # regression can never PATCH a real work item (the vehicle below is a WRITE).
+  cat >"$stubdir/curl" <<SH
+#!/bin/bash
+echo "LIVE_CALL_DETECTED \$*" >>"$stubdir/curl.log"
+exit 1
+SH
+  chmod +x "$stubdir/curl"
+  export AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject
 
   # Run with no PAT and failed az. The vehicle is a WRITE op: no-credentials DRY-RUN
   # is a no-write mode that gates writes only. A read (get_item) no longer enters it —
   # with no credentials a read is an honest error, never a stub (AB#643).
-  PATH="$stubdir:$PATH" unset AZURE_DEVOPS_EXT_PAT
+  # `export PATH` (a plain assignment) so the stubs are really active: a
+  # `PATH=... unset X` prefix on a special builtin does not persist.
+  unset AZURE_DEVOPS_EXT_PAT
+  export PATH="$stubdir:$PATH"
+  # The stubs are first on PATH (otherwise this test would not be hermetic).
+  [ "$(command -v curl)" = "$stubdir/curl" ]
+  [ "$(command -v az)" = "$stubdir/az" ]
   run _adapter_update_item 999 --state Done
 
   [ "$status" -eq 0 ]
   grep -qE 'DRY-RUN' <<<"$output"
+  # Enforced under errexit: the recording stub saw no call at all.
+  [ ! -e "$stubdir/curl.log" ]
 
   # Cleanup
   rm -rf "$stubdir"
@@ -589,29 +606,45 @@ SH
   local stubdir
   stubdir="$(mktemp -d)"
 
-  # Stub az to exit non-zero (simulates unavailable/not-logged-in)
-  cat >"$stubdir/az" <<'SH'
+  # Stub az to exit non-zero (simulates unavailable/not-logged-in); it records any
+  # call, because with AZDO_DISABLE_AAD=1 (setup) az must not even be consulted.
+  cat >"$stubdir/az" <<SH
 #!/bin/bash
+echo "AZ_CALLED \$*" >>"$stubdir/az.log"
 exit 1
 SH
   chmod +x "$stubdir/az"
 
-  # Stub curl (should not be called in DRY-RUN)
-  cat >"$stubdir/curl" <<'SH'
+  # Stub curl (should not be called in DRY-RUN); records any call.
+  cat >"$stubdir/curl" <<SH
 #!/bin/bash
+echo "LIVE_CALL_DETECTED \$*" >>"$stubdir/curl.log"
 echo "LIVE_CALL_DETECTED" >&2
 exit 1
 SH
   chmod +x "$stubdir/curl"
 
+  # The vehicle below is a WRITE, so point at a dummy org/project: even a
+  # credential-isolation regression must never be able to reach the real board.
+  export AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject
+
   # Run with stubbed az failing and no PAT (DRY-RUN)
-  # (a WRITE op is the vehicle — reads no longer enter DRY-RUN, AB#643)
-  PATH="$stubdir:$PATH" unset AZURE_DEVOPS_EXT_PAT
+  # (a WRITE op is the vehicle — reads no longer enter DRY-RUN, AB#643).
+  # `export PATH` (a plain assignment) so the stubs are really active: a
+  # `PATH=... unset X` prefix on a special builtin does not persist.
+  unset AZURE_DEVOPS_EXT_PAT
+  export PATH="$stubdir:$PATH"
+  [ "$(command -v curl)" = "$stubdir/curl" ]
+  [ "$(command -v az)" = "$stubdir/az" ]
   run _adapter_update_item 999 --state Done
 
   [ "$status" -eq 0 ]
   grep -qE 'DRY-RUN' <<<"$output"
-  ! grep -qE 'LIVE_CALL_DETECTED' <<<"$output"
+  # Enforced under errexit (a bare `! grep` mid-test is not): no live call, no az probe.
+  run grep -qE 'LIVE_CALL_DETECTED' <<<"$output"
+  [ "$status" -ne 0 ]
+  [ ! -e "$stubdir/curl.log" ]
+  [ ! -e "$stubdir/az.log" ]
 
   # Cleanup
   rm -rf "$stubdir"

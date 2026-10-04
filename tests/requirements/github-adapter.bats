@@ -2,6 +2,7 @@
 # @verifies REQ-324
 # GitHub adapter — implements the board-port operations against Issues + Projects v2.
 # Hermetic: BOARD_DRY_RUN=1 forces dry-run, so no network/gh calls are made.
+bats_require_minimum_version 1.5.0   # `run --separate-stderr` (AB#643 tests)
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
@@ -267,4 +268,43 @@ STUB
   done
   # No read was attempted against the board.
   ! grep -qE '^(issue |api )' "$BATS_TEST_TMPDIR/gh.log"
+}
+
+@test "github AB643: an unflagged read probes gh auth exactly once (no redundant second probe)" {
+  cd "$REPO_ROOT" || exit 1
+  local stub op rc
+  for rc in 0 1; do
+    stub="$(_ab643_gh_stub "$rc")"      # rc=0: usable session; rc=1: probe fails
+    for op in "_adapter_get_item 123" "_adapter_get_relations 123" "_adapter_get_comments 123"; do
+      : >"$BATS_TEST_TMPDIR/gh.log"
+      run env -u BOARD_DRY_RUN PATH="$stub:$PATH" bash -c "$_ab643_cfg; $op"
+      echo "$op (auth rc=$rc): status=$status probes=$(grep -c '^auth status' "$BATS_TEST_TMPDIR/gh.log")"
+      [ "$(grep -c '^auth status' "$BATS_TEST_TMPDIR/gh.log")" -eq 1 ]
+    done
+  done
+  # A flagged read (BOARD_DRY_RUN=1 skips _gh_resolve_auth's probe) still probes once.
+  stub="$(_ab643_gh_stub 0)"
+  : >"$BATS_TEST_TMPDIR/gh.log"
+  run env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; _adapter_get_item 123"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^auth status' "$BATS_TEST_TMPDIR/gh.log")" -eq 1 ]
+}
+
+@test "github AB643: a non-numeric id is FAILED (exit 2) before any gh call, never passed to gh" {
+  # `gh api -F n=@/etc/hosts` makes gh read a FILE; a leading `-` can become a flag.
+  local stub; stub="$(_ab643_gh_stub 0)"
+  cd "$REPO_ROOT" || exit 1
+  local op id
+  for op in _adapter_get_item _adapter_get_relations _adapter_get_comments; do
+    for id in '@/etc/hosts' '-x' '' '12 34' '12abc' $'12\nabc' '../1'; do
+      : >"$BATS_TEST_TMPDIR/gh.log"
+      run --separate-stderr env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; $op \"\$1\"" _ "$id"
+      echo "$op id=[$id]: status=$status stdout=[$output] stderr=[$stderr]"
+      [ "$status" -eq 2 ]
+      [ -z "$output" ]
+      grep -q 'plain integer' <<<"$stderr"
+      # No gh invocation at all — not even the auth probe.
+      [ ! -s "$BATS_TEST_TMPDIR/gh.log" ]
+    done
+  done
 }

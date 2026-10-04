@@ -252,7 +252,11 @@ them would pass while this table said nothing.
 
 With no identity, every adapter enters announced no-write mode: it prints a
 `DRY-RUN` line per intended write, exits `0`, and mutates nothing. `BOARD_DRY_RUN=1`
-forces that mode explicitly.
+forces that mode explicitly on the `github` and `mock` adapters. **Known exception:**
+`azuredevops` does **not** read `BOARD_DRY_RUN` at all — its writes enter no-write
+mode only when no credential is available, so `BOARD_DRY_RUN=1` does not suppress an
+`azuredevops` write when a credential is present (pre-existing; tracked as AB#688).
+Do not rely on `BOARD_DRY_RUN=1` to make an `azuredevops` run non-mutating.
 
 No-write mode gates **writes only**. A read needs an identity but no write
 authority, so `get_item`, `get_relations` and `get_comments` never gate on
@@ -260,10 +264,18 @@ authority, so `get_item`, `get_relations` and `get_comments` never gate on
 under `BOARD_DRY_RUN=1`. A read that genuinely cannot be performed — no usable
 identity at all — is **FAILED** (see the [outcome vocabulary](#outcome-vocabulary)),
 with a stderr message naming the cause; it is never a stub or empty document with
-exit `0`, because that is indistinguishable from "the board has nothing".
-(The other list/query reads — `query_ready`, `query_stale_claims`, `list_items`,
-`query` — still announce a dry-run and return empty in no-write mode on the live
-adapters; bringing them under the same rule is tracked separately.)
+exit `0`, because that is indistinguishable from "the board has nothing". On the two
+live adapters, which declare `@failure-vocabulary: legacy-exit2`, that FAILED outcome
+is exit **`2`** (not `3`); see [Failure-vocabulary declaration](#failure-vocabulary-declaration).
+A work-item id that is not a plain non-negative integer is likewise FAILED (exit
+`2`) before any request is made.
+
+Reads outside those three are not yet covered by this rule. On the live adapters
+`query_ready`, `query_stale_claims` and `list_items` still announce a dry-run and
+return an empty result in no-write mode, and `azuredevops`'s `query` does the same
+when it has no credential. `github`'s `query` is different: it is always
+UNSUPPORTED (exit `2`, WIQL has no GitHub equivalent), never a dry-run empty.
+Bringing the list/query reads under the same rule is tracked separately.
 
 ---
 
@@ -571,7 +583,7 @@ Environment knobs that apply to every adapter:
 |---|---|
 | `BOARD_PLATFORM` | selects the adapter (default `azuredevops`) |
 | `BOARD_CONFIG` | explicit path to `board.env` |
-| `BOARD_DRY_RUN=1` | forces announced no-write mode (writes only; `get_item` / `get_relations` / `get_comments` still read the real board) |
+| `BOARD_DRY_RUN=1` | forces announced no-write mode on `github` and `mock` (writes only; `get_item` / `get_relations` / `get_comments` still read the real board). **Not honoured by `azuredevops`** (AB#688) |
 | `BOARD_PROFILE` | explicit path to a process profile JSON |
 | `RUNNER_ID` | attribution for claims where the platform allows a non-identity string |
 

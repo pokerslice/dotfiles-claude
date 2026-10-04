@@ -861,7 +861,12 @@ SH
   echo "$stubdir"
 }
 
-@test "REQ-509: AB643 azuredevops reads return the board's real answer under BOARD_DRY_RUN=1 when credentials are present" {
+# GUARD, not proof of the AB#643 fix: azuredevops.sh never consults BOARD_DRY_RUN (its
+# no-write mode is the no-credentials state only — see docs/board-port.md and AB#688),
+# so this passes on base too. It pins that a credentialled read returns the real
+# answer and stays unaffected by the flag; the fix itself is proven by the "no usable
+# credentials" test below (falsified against base).
+@test "REQ-509: AB643 guard — azuredevops reads with credentials return the board's real answer (adapter has no BOARD_DRY_RUN gate, AB688)" {
   local stub; stub="$(_ab643_curl_stub)"
 
   run --separate-stderr env PATH="$stub:$PATH" BOARD_DRY_RUN=1 AZURE_DEVOPS_EXT_PAT=dummy \
@@ -898,4 +903,24 @@ SH
   done
   # Refused before any request was made.
   [ ! -s "$BATS_TEST_TMPDIR/curl.log" ]
+}
+
+@test "REQ-509: AB643 azuredevops reads reject a non-numeric id (FAILED, exit 2) before any auth probe or request" {
+  # Credentials ARE present (PAT) and the stub curl would answer, so only the id
+  # check can stop the request. az is a recording stub: not even the AAD probe may run.
+  local stub; stub="$(_ab643_curl_stub)"
+  printf '#!/bin/bash\necho AZ_CALLED >>"%s/az.log"\nexit 1\n' "$BATS_TEST_TMPDIR" >"$stub/az"
+  local op id
+  for op in _adapter_get_item _adapter_get_relations _adapter_get_comments; do
+    for id in '@/etc/hosts' '-x' '' '12 34' '12abc' $'12\nabc' '../1' '1/../2'; do
+      run --separate-stderr env PATH="$stub:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+        bash -c "source scripts/boards/azuredevops.sh; $op \"\$1\"" _ "$id"
+      echo "$op id=[$id]: status=$status stdout=[$output] stderr=[$stderr]"
+      [ "$status" -eq 2 ]
+      [ -z "$output" ]
+      grep -q 'plain integer' <<<"$stderr"
+    done
+  done
+  [ ! -s "$BATS_TEST_TMPDIR/curl.log" ]
+  [ ! -e "$BATS_TEST_TMPDIR/az.log" ]
 }

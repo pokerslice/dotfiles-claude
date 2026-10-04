@@ -110,6 +110,19 @@ _require_read_auth() {
   return 0
 }
 
+# _require_numeric_id <id> <op> — a work-item id is a plain non-negative integer.
+# Anything else is FAILED (exit 2) BEFORE any auth probe or request: the id is spliced
+# into the request URL, so a non-numeric value is rejected, never "cleaned up" and used.
+# The id is untrusted, so it is flattened before it is echoed.
+_require_numeric_id() {
+  case "${1-}" in
+    ''|*[!0-9]*)
+      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got '$(sanitize_untrusted_text "${1-}")'; refusing before any request" >&2
+      return 2 ;;
+  esac
+  return 0
+}
+
 # _check_config — verify required config is loaded (called by functions that need it)
 _check_config() {
   if [ -z "${AZDO_ORG:-}" ] || [ -z "${AZDO_PROJECT:-}" ] || [ -z "${AZDO_COMPONENT:-}" ] || [ -z "${AZDO_COMPONENT_ID:-}" ]; then
@@ -1211,6 +1224,7 @@ _adapter_query() {
 # Returns: JSON response on stdout
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_get_item() {
+  _require_numeric_id "${1-}" "get_item" || return 2
   _check_config || return 2
 
   local work_item_id="$1"
@@ -1240,6 +1254,7 @@ _adapter_get_item() {
 # Returns: JSON array of relations on stdout
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_get_relations() {
+  _require_numeric_id "${1-}" "get_relations" || return 2
   _check_config || return 2
 
   local work_item_id="$1"
@@ -1371,6 +1386,7 @@ _adapter_add_comment() {
 # every other retrieved prose in this adapter, AB#531). Exit: 0 success, 1 skip (404),
 # 2 error.
 _adapter_get_comments() {
+  _require_numeric_id "${1-}" "get_comments" || return 2
   _check_config || return 2
   local work_item_id="$1"
 
