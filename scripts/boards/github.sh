@@ -303,6 +303,11 @@ _gh_fetch_all_items() {
 # aborts under bash <4.4 + `set -u` (e.g. macOS's /bin/bash 3.2); see AB#528,
 # which fixed the identical crash in azuredevops.sh.
 # AB#536: see AB#528 — a guard-aware validate-config check for scripts/boards/ is a follow-up.
+# AB#665: unlike azuredevops/mock, no component default is stamped here. On
+# GitHub the component IS the repository (GITHUB_REPO) the issue is created in,
+# so membership is structural; and the profile's targetComponentId collapses
+# onto the shared "Verification" text field, which a component stamp would
+# clobber. There is no Component work item to link to.
 _adapter_create_item() {
   _gh_check_config || return 2
   local wit="$1" title="$2"; shift 2

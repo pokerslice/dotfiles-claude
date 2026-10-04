@@ -131,6 +131,13 @@ _check_config() {
     echo "Expected variables: AZDO_ORG, AZDO_PROJECT, AZDO_COMPONENT, AZDO_COMPONENT_ID" >&2
     return 2
   fi
+  # AZDO_COMPONENT_ID is spliced into relation URLs (create_item's component
+  # link, record_verification), so it must be a work-item id and nothing else —
+  # a value like '../../../other-org/...' would retarget the link (AB#665).
+  if ! _require_numeric_id "$AZDO_COMPONENT_ID" "board configuration AZDO_COMPONENT_ID"; then
+    echo "ERROR: Azure DevOps configuration is invalid: AZDO_COMPONENT_ID must be the Component work item's numeric id (board.env)." >&2
+    return 2
+  fi
   # Resolve auth on first config check
   _resolve_auth
 }
@@ -309,8 +316,9 @@ http_patch() {
   local data="$2"
   local context="$3"
 
+  # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp)" || { echo "  ERROR: $context: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status curl_rc=0
@@ -641,13 +649,72 @@ get_exit_status() {
 # Board port adapter functions (REQ-324)
 # -----------------------------------------------------------------------------
 
+# _azdo_is_delivery_wit <wit> — true for the delivery types (story, feature,
+# epic) as NAMED BY THE PROCESS PROFILE, never by hard-coded display names.
+# Requirement, Requirement Delivery and Component are not delivery items: an RD
+# gets its component stamp from record_verification, and a Component must never
+# be linked to itself.
+#
+# Matched case-insensitively: AzDO accepts a type name in any case, so a
+# lower-cased type must not silently escape the stamp.
+_azdo_is_delivery_wit() {
+  local want t
+  want="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  for t in "$WIT_STORY" "$WIT_FEATURE" "$WIT_EPIC"; do
+    [ "$want" = "$(printf '%s' "$t" | tr '[:upper:]' '[:lower:]')" ] && return 0
+  done
+  return 1
+}
+
+# _azdo_component_stamp <wit> [k=v ...] — decide create_item's component default
+# (AB#665). Items created without a component carried neither the component
+# field nor the Related link, so check-batch-belongs.sh (which fails closed on an
+# unset field) silently made them undrainable. Prints two lines:
+#   line 1: "1" when the configured AZDO_COMPONENT must be added as the field
+#           (a delivery type and the caller passed no component field), else "0"
+#   line 2: "1" when the Related link to AZDO_COMPONENT_ID must be added (a
+#           delivery type whose final component value IS this board's
+#           component), else "0"
+# An explicit --field for the component (FIELD_TARGET_COMPONENT_ID or
+# FIELD_COMPONENT_ID, matched case-insensitively as AzDO reference names are)
+# always wins; a foreign or empty explicit value suppresses the link too, so an
+# item is never linked to a component its own field disowns.
+_azdo_component_stamp() {
+  local wit="$1"; shift
+  if ! _azdo_is_delivery_wit "$wit"; then
+    printf '0\n0\n'
+    return 0
+  fi
+  local want_a want_b pair key explicit="" value=""
+  want_a="$(printf '%s' "$FIELD_TARGET_COMPONENT_ID" | tr '[:upper:]' '[:lower:]')"
+  want_b="$(printf '%s' "$FIELD_COMPONENT_ID" | tr '[:upper:]' '[:lower:]')"
+  for pair in "$@"; do
+    key="$(printf '%s' "${pair%%=*}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$key" = "$want_a" ] || [ "$key" = "$want_b" ]; then
+      explicit=1
+      value="${pair#*=}"
+    fi
+  done
+  if [ -z "$explicit" ]; then
+    printf '1\n1\n'
+  elif [ "$value" = "$AZDO_COMPONENT" ]; then
+    printf '0\n1\n'
+  else
+    printf '0\n0\n'
+  fi
+}
+
 # _adapter_create_item — create a new work item
 # Usage: _adapter_create_item <type> <title> [--field k=v ...] [--parent <id>] [--description-html <s>]
 # Returns: work item ID on stdout
 # Exit: 0 success, 1 skip (dry-run), 2 error
+#
+# A delivery item (story/feature/epic per the process profile) is stamped with
+# this board's component unless the caller passed one: the
+# FIELD_TARGET_COMPONENT_ID field = AZDO_COMPONENT and a Related link to
+# AZDO_COMPONENT_ID, both in the SAME create request, so the item is never left
+# half-stamped (AB#665; see _azdo_component_stamp).
 _adapter_create_item() {
-  _check_config || return 2
-
   local wit="$1"
   local title="$2"
   shift 2
@@ -656,7 +723,8 @@ _adapter_create_item() {
   local description_html=""
   local -a fields=()
 
-  # Parse optional arguments
+  # Parse optional arguments — BEFORE _check_config, so a malformed argument is
+  # refused before auth is resolved or any request is made.
   while [ $# -gt 0 ]; do
     case "$1" in
       --field)
@@ -664,6 +732,9 @@ _adapter_create_item() {
         shift 2
         ;;
       --parent)
+        # Spliced into the parent relation URL of the follow-up PATCH: a plain
+        # integer or nothing (AB#665).
+        _require_numeric_id "${2-}" "create_item (--parent)" || return 2
         parent_id="$2"
         shift 2
         ;;
@@ -678,6 +749,15 @@ _adapter_create_item() {
     esac
   done
 
+  _check_config || return 2
+
+  # Component default for delivery items (AB#665).
+  local _stamp stamp_field stamp_link
+  _stamp="$(_azdo_component_stamp "$wit" ${fields[@]+"${fields[@]}"})"
+  stamp_field="$(printf '%s\n' "$_stamp" | sed -n 1p)"
+  stamp_link="$(printf '%s\n' "$_stamp" | sed -n 2p)"
+  local component_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${AZDO_COMPONENT_ID}"
+
   # DRY-RUN: if no credentials available, log intended creation and return
   _resolve_auth
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
@@ -685,9 +765,11 @@ _adapter_create_item() {
     echo "    Type: $wit"
     echo "    Title: $title"
     [ -n "$description_html" ] && echo "    Description: $description_html"
+    [ "$stamp_field" = "1" ] && echo "    Field: ${FIELD_TARGET_COMPONENT_ID}=${AZDO_COMPONENT} (component default from board.env)"
     for field in ${fields[@]+"${fields[@]}"}; do
       echo "    Field: $field"
     done
+    [ "$stamp_link" = "1" ] && echo "    Related link to Component: $AZDO_COMPONENT_ID"
     [ -n "$parent_id" ] && echo "    Parent: $parent_id"
     return 0
   fi
@@ -702,12 +784,24 @@ _adapter_create_item() {
     _ops+=("$(_azdo_add_op "/fields/System.Description" "$description_html")")
   fi
 
+  # Component default — emitted only when the caller passed no component field,
+  # and BEFORE the caller's fields, so an explicit value can never be overwritten.
+  if [ "$stamp_field" = "1" ]; then
+    _ops+=("$(_azdo_add_op "/fields/${FIELD_TARGET_COMPONENT_ID}" "$AZDO_COMPONENT")")
+  fi
+
   # Add custom fields
   for field in ${fields[@]+"${fields[@]}"}; do
     local key="${field%%=*}"
     local value="${field#*=}"
     _ops+=("$(_azdo_add_op "/fields/$key" "$value")")
   done
+
+  # Related link to this board's Component item, in the create request itself.
+  if [ "$stamp_link" = "1" ]; then
+    _ops+=("$(jq -n -c --arg u "$component_url" \
+      '{op: "add", path: "/relations/-", value: {rel: "System.LinkTypes.Related", url: $u, attributes: {comment: "Component link"}}}')")
+  fi
 
   # Add System.History attribution
   _ops+=("$(_azdo_add_op "/fields/System.History" "Created by $RUNNER_ID")")
@@ -725,8 +819,10 @@ _adapter_create_item() {
   wit_encoded="$(jq -rn --arg s "$wit" '$s | @uri')"
   local create_url="${azdo_base_url}/wit/workitems/\$${wit_encoded}?api-version=${AZDO_API_VERSION}"
 
+  # A temp-file failure is FAILED (2): under `set -e` a bare failing
+  # assignment would exit 1, which reads as a benign DECLINED skip.
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp)" || { echo "  ERROR: create_item: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${response_file:-}"' RETURN
 
   # curl's own exit status (as opposed to the HTTP status captured via -w)
@@ -765,28 +861,41 @@ _adapter_create_item() {
     return 2
   fi
 
+  # A create that produced no item is FAILED, never the benign 404 "skip"
+  # classify_http_status gives reads: there was nothing to skip — the type,
+  # the project, or a relation target (e.g. a wrong AZDO_COMPONENT_ID) does
+  # not exist, and the caller must not proceed as if an item were made. The
+  # 404 is handled here so the reads' "WARN … skipping" line is not printed.
+  if [ "$http_status" = "404" ]; then
+    echo "  ERROR: create work item $wit returned 404 — no item was created (unknown type, project, or relation target such as AZDO_COMPONENT_ID=$AZDO_COMPONENT_ID)" >&2
+    return 2
+  fi
   local rc=0
   classify_http_status "$http_status" "create work item $wit" "$response_file" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    return "$rc"
+    return 2
   fi
 
-  # Extract work item ID
+  # Extract work item ID — a success status without a numeric id is not a create.
   local work_item_id
-  work_item_id="$(jq -r '.id' "$response_file")"
+  work_item_id="$(jq -r '.id // empty' "$response_file" 2>/dev/null)" || work_item_id=""
+  case "$work_item_id" in
+    ''|*[!0-9]*)
+      echo "  ERROR: create work item $wit answered $http_status without a work item id — treating as not created" >&2
+      return 2 ;;
+  esac
 
   # If parent link requested, add it
   if [ -n "$parent_id" ]; then
     local parent_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${parent_id}"
-    local link_patch='[
-      {"op": "add", "path": "/relations/-", "value": {
-        "rel": "System.LinkTypes.Hierarchy-Reverse",
-        "url": "'"$parent_url"'"
-      }}
-    ]'
+    # Built with jq --arg, never by string splicing: a crafted value must not be
+    # able to inject extra JSON-Patch ops (e.g. one removing the component link).
+    local link_patch
+    link_patch="$(jq -n -c --arg u "$parent_url" \
+      '[{op: "add", path: "/relations/-", value: {rel: "System.LinkTypes.Hierarchy-Reverse", url: $u}}]')" || link_patch=""
 
     local update_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
-    if ! http_patch "$update_url" "$link_patch" "add parent link to $work_item_id"; then
+    if [ -z "$link_patch" ] || ! http_patch "$update_url" "$link_patch" "add parent link to $work_item_id"; then
       echo "  WARN: Created work item $work_item_id but could not link to parent $parent_id" >&2
     fi
   fi
@@ -867,6 +976,10 @@ _adapter_update_item() {
 # Link types: parent, related
 # Exit: 0 success, 1 skip (404), 2 error
 _adapter_link_items() {
+  # Both ids are spliced into request URLs (the PATCH target and the relation
+  # url), so both are plain integers or the call is refused before any request.
+  _require_numeric_id "${1-}" "link_items (from_id)" || return 2
+  _require_numeric_id "${2-}" "link_items (to_id)" || return 2
   _check_config || return 2
 
   local from_id="$1"
@@ -898,16 +1011,46 @@ _adapter_link_items() {
     return 0
   fi
 
+  # Idempotent (AB#665): read the source item's relations first and, when the
+  # identical relation (same rel type, same target id) is already there, report
+  # PERFORMED without writing — its postcondition "the relationship exists" holds.
+  # AzDO rejects a duplicate relation (400), and create_item now adds the Related
+  # link to the component itself, so a caller (/refine) that applies the same
+  # link afterwards must not fail. The target is matched on its trailing
+  # /_apis/wit/workitems/<id>, case-insensitively: AzDO answers with
+  # "workItems" and the project GUID, not the URL this adapter writes.
+  # Only 0/1/2 leave this pre-read: 1 (source item not found) is DECLINED; any
+  # other failure — including a jq parse failure (4/5) on a non-JSON answer — is
+  # 2, and an answer that is not a relation array is never read as "no link yet".
+  local existing rel_rc=0
+  existing="$(_adapter_get_relations "$from_id")" || rel_rc=$?
+  if [ "$rel_rc" -eq 1 ]; then
+    return 1
+  elif [ "$rel_rc" -ne 0 ]; then
+    return 2
+  fi
+  # Slurped, so empty input is [] (length 0) and fails closed, and a
+  # multi-document answer is rejected — `jq -e` with no input exits 0.
+  if ! printf '%s' "$existing" | jq -s -e 'length == 1 and (.[0] | type == "array")' >/dev/null 2>&1; then
+    echo "  ERROR: link_items $from_id -> $to_id — could not read the existing relations (not a relation array); refusing to write" >&2
+    return 2
+  fi
+  if printf '%s' "$existing" | jq -e --arg rel "$rel_type" --arg id "$to_id" '
+      any(.[]?; .rel == $rel and ((.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))' >/dev/null 2>&1; then
+    echo "  INFO: link $from_id -> $to_id ($link_type) already exists; nothing to write" >&2
+    return 0
+  fi
+
   # LIVE mode: add the link
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local target_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${to_id}"
 
-  local link_patch='[
-    {"op": "add", "path": "/relations/-", "value": {
-      "rel": "'"$rel_type"'",
-      "url": "'"$target_url"'"
-    }}
-  ]'
+  local link_patch
+  link_patch="$(jq -n -c --arg rel "$rel_type" --arg u "$target_url" \
+    '[{op: "add", path: "/relations/-", value: {rel: $rel, url: $u}}]')" || {
+    echo "  ERROR: link_items $from_id -> $to_id — could not build the request body" >&2
+    return 2
+  }
 
   local update_url="${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}"
   http_patch "$update_url" "$link_patch" "link work items $from_id -> $to_id"
@@ -1266,8 +1409,9 @@ _adapter_get_relations() {
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local get_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
 
+  # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp)" || { echo "  ERROR: get relations for $work_item_id: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1276,7 +1420,21 @@ _adapter_get_relations() {
     return "$rc"
   fi
 
-  jq -r '.relations // []' "$response_file"
+  # The answer must be exactly ONE work-item object whose .relations is an array
+  # or absent/null (→ []). Anything else — an empty or whitespace-only body (jq
+  # emits nothing and exits 0 on empty input, which once read as "no relations"
+  # AND passed link_items' array check), several documents, a non-object, a
+  # string-typed .relations — is FAILED (2), never a relation set. -c, not -r:
+  # -r would unwrap a string-typed .relations into text that parses as an array.
+  local relations
+  if ! relations="$(jq -s -c '
+      if length == 1 and (.[0] | type == "object") and ((.[0].relations // []) | type == "array")
+      then (.[0].relations // [])
+      else error("not a single work item with a relation array") end' "$response_file" 2>/dev/null)"; then
+    echo "  ERROR: get relations for $work_item_id — the board's answer is not a work item with a relation array; refusing to report a relation set" >&2
+    return 2
+  fi
+  printf '%s\n' "$relations"
 }
 
 # _adapter_list_items <wit> [state] — enumerate existing items of a type (optionally

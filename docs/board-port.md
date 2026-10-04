@@ -339,6 +339,56 @@ A type the board does not host is FAILED, not DECLINED: the board is not
 provisioned for the workflow, and `scripts/boards/check-board-readiness.sh`
 exists to say so before a drain finds out mid-flight.
 
+#### Component default (AB#665)
+
+A **delivery item** is stamped with this board's component. A delivery item is
+one of the process profile's `workItemTypes.story`, `.feature` or `.epic`
+(`WIT_STORY` / `WIT_FEATURE` / `WIT_EPIC`). The type is matched
+case-insensitively, as AzDO accepts it. Before this, an item from a bare
+`create_item` had no component, and `scripts/drain/check-batch-belongs.sh`
+fails closed on an unset component, so the drain could never pick it up.
+
+- **What is stamped.** The field `fields.targetComponentId` (default profile:
+  `Custom.targetComponentID`) is set to `AZDO_COMPONENT`, and a Related link to
+  the Component item `AZDO_COMPONENT_ID` is added. On `azuredevops` both go in
+  the **same create request**, so an item never ends up with one and not the
+  other.
+- **An explicit `--field` wins.** If the caller passes the component field
+  under its **resolved field name**, no default is added. The resolved names
+  are the profile values of `fields.targetComponentId` and
+  `fields.componentId` (`FIELD_TARGET_COMPONENT_ID` / `FIELD_COMPONENT_ID`;
+  in the default profile both are `Custom.targetComponentID`), and the key is
+  matched case-insensitively. The profile's logical key names
+  (`targetComponentId`, `componentId`) are not field names and are not
+  recognised as `--field` keys. If that value is a foreign component or empty, the Related
+  link is left out too, so an item is never linked to a component its own
+  field disowns. If the value names this board's component, the link is kept.
+- **Never stamped:** Component (no self-link), Requirement, and Requirement
+  Delivery. An RD gets its component from `record_verification`.
+- **A wrong `AZDO_COMPONENT_ID` now fails the create** on `azuredevops`
+  (FAILED; exit 2 on that `legacy-exit2` adapter). This is deliberate: fail
+  loudly rather than create an item that cannot be drained.
+  - A **non-numeric** value is a configuration error. Every operation refuses
+    it before any request, because the id is spliced into relation URLs.
+  - A **numeric id with no such item** is refused by AzDO, since the relation
+    target does not exist. Whatever error status AzDO returns, including a 404,
+    the create reports FAILED: a create that produced no item, or answered
+    without a work-item id, is never a DECLINED skip. This mapping is checked
+    against stubbed transport; the exact status a live board returns has not
+    been observed.
+- **`mock`** follows the same rules, but only when `AZDO_COMPONENT` is
+  configured (opt-in; see the configuration table). Without it, the mock does
+  not stamp. The default mock board does not host the Component type, so when
+  the configured component item is not on the board, the item gets the field
+  and a named WARN, and no link to the missing item.
+- **`github`** does not stamp. The repository (`GITHUB_REPO`) *is* the
+  component, so membership comes from where the issue lives. The profile also
+  maps `targetComponentId` onto the shared `Verification` field, which a
+  component value would overwrite.
+
+In DRY-RUN, `azuredevops` and `mock` print the default field and the link they
+would add.
+
 ### update_item
 
 Update fields or state on an existing work item.
@@ -367,6 +417,35 @@ link_items <from_id> <to_id> <link_type>
 
 An unknown `link_type` is FAILED — the caller asked for a relationship the
 contract does not define.
+
+**Idempotent on `azuredevops` and `mock` (AB#665).** If the identical relation
+is already on the board, `link_items` writes nothing, prints a note on stderr,
+and returns PERFORMED. PERFORMED means "the relationship exists", and it does.
+This matters because `create_item` now adds the component link itself, so a
+caller that applies the same link afterwards (`/refine`) must not fail. AzDO
+would otherwise reject the duplicate relation.
+
+- **`azuredevops`** first reads the source item's relations (the `get_relations`
+  path). It matches on the same relation type and the same target id; the URL
+  match ignores case, because AzDO answers with `workItems` and the project
+  GUID. Both ids must be plain integers; anything else is FAILED (exit 2)
+  before any request. How the pre-read's answer is treated:
+  - **Not found** (404): DECLINED, nothing written.
+  - **FAILED (exit 2), nothing written:** any other read error (401, 5xx,
+    transport), and any answer that is not exactly one work-item JSON object
+    whose `relations` is an array or absent. That covers an empty or
+    whitespace-only body, non-JSON, several JSON documents, a top-level
+    `null`, array or string, and a string-typed `relations`. `get_relations`
+    applies the same rule and reports FAILED rather than a relation set.
+  - **Read as "no relations" (`[]`), so the link IS written:** a work-item object
+    with no `relations` key (`{}`) or with `"relations": null`. This is the safe
+    direction: at worst it writes a link that already exists, and AzDO's own
+    duplicate rejection then makes the call FAILED. It never wrongly reports
+    PERFORMED.
+- **`mock`** treats Related as symmetric, and treats `Parent(a,b)` and
+  `Child(b,a)` as the same link.
+- **`github`** is not idempotent: a repeated Related adds another cross-reference
+  comment. A repeated Satisfies, though, is already deduplicated.
 
 ### query_ready
 
@@ -571,7 +650,7 @@ its fixture configuration from it, and `validate-config.sh` checks it against
 |---|---|---|
 | `azuredevops` | `AZDO_ORG`, `AZDO_PROJECT`, `AZDO_COMPONENT`, `AZDO_COMPONENT_ID` | `AZDO_DISABLE_AAD` |
 | `github` | `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_PROJECT_ID` | `GITHUB_PROJECT_NUMBER`, `GH_FIELD_STATE_ID`, `GH_FIELD_PRIORITY_ID`, `GH_FIELD_SATISFIES_ID`, `GH_FIELD_VERIFICATION_ID` |
-| `mock` | *(none)* | `MOCK_BOARD_STATE` |
+| `mock` | *(none)* | `MOCK_BOARD_STATE`, `AZDO_COMPONENT`, `AZDO_COMPONENT_ID` |
 
 <!-- contract:config:end -->
 
