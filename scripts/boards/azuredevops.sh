@@ -975,6 +975,25 @@ _adapter_link_items() {
     return 0
   fi
 
+  # Idempotent (AB#665): read the source item's relations first and, when the
+  # identical relation (same rel type, same target id) is already there, report
+  # PERFORMED without writing — its postcondition "the relationship exists" holds.
+  # AzDO rejects a duplicate relation (400), and create_item now adds the Related
+  # link to the component itself, so a caller (/refine) that applies the same
+  # link afterwards must not fail. The target is matched on its trailing
+  # /_apis/wit/workitems/<id>, case-insensitively: AzDO answers with
+  # "workItems" and the project GUID, not the URL this adapter writes.
+  local existing rel_rc=0
+  existing="$(_adapter_get_relations "$from_id")" || rel_rc=$?
+  if [ "$rel_rc" -ne 0 ]; then
+    return "$rel_rc"
+  fi
+  if printf '%s' "$existing" | jq -e --arg rel "$rel_type" --arg id "$to_id" '
+      any(.[]?; .rel == $rel and ((.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))' >/dev/null 2>&1; then
+    echo "  INFO: link $from_id -> $to_id ($link_type) already exists; nothing to write" >&2
+    return 0
+  fi
+
   # LIVE mode: add the link
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local target_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${to_id}"

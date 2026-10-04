@@ -43,24 +43,47 @@ setup() {
   printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=%s\nAZDO_PROJECT=%s\nAZDO_COMPONENT=%s\nAZDO_COMPONENT_ID=%s\n' \
     "$DUMMY_ORG" "$DUMMY_PROJECT" "$COMP" "$COMP_ID" >"$AZ_CFG"
 
-  # Transport stubs. The curl stub records each call's URL (last argument) and
-  # -d body, answers a created item, and 201.
+  # Transport stubs. The curl stub records each call's method, URL (last
+  # argument) and -d body. It is a tiny stateful board for item 4242: a POST
+  # (create) remembers the relations the create sent; a GET answers them back
+  # the way AzDO does — "workItems" and the project GUID in the URL, not the
+  # URL the adapter wrote; a PATCH succeeds. STUB_GET_STATUS overrides the GET
+  # status (e.g. 404).
   STUB_DIR="${BATS_TEST_TMPDIR}/stubs"
   export STUB_CALLS="${BATS_TEST_TMPDIR}/calls"
-  mkdir -p "$STUB_DIR" "$STUB_CALLS"
+  export STUB_STATE="${BATS_TEST_TMPDIR}/stub-state"
+  mkdir -p "$STUB_DIR" "$STUB_CALLS" "$STUB_STATE"
   cat >"$STUB_DIR/curl" <<'SH'
 #!/bin/bash
 n=$(( $(find "$STUB_CALLS" -name 'url.*' | wc -l) + 1 ))
-out=""; body=""; prev=""
+out=""; body=""; method=GET; prev=""
 for a in "$@"; do
   [ "$prev" = "-o" ] && out="$a"
   [ "$prev" = "-d" ] && body="$a"
+  [ "$prev" = "-X" ] && method="$a"
   prev="$a"
 done
 printf '%s' "${@: -1}" >"$STUB_CALLS/url.$n"
 printf '%s' "$body" >"$STUB_CALLS/body.$n"
-[ -n "$out" ] && echo '{"id": 4242}' >"$out"
-printf '%s' "201"
+printf '%s' "$method" >"$STUB_CALLS/method.$n"
+case "$method" in
+  POST)
+    printf '%s' "$body" | jq -c '[.[] | select(.path == "/relations/-") | .value]' >"$STUB_STATE/rels.json"
+    [ -n "$out" ] && echo '{"id": 4242}' >"$out"
+    printf '%s' "201" ;;
+  PATCH)
+    [ -n "$out" ] && echo '{"id": 4242}' >"$out"
+    printf '%s' "200" ;;
+  *)
+    if [ -n "${STUB_GET_STATUS:-}" ] && [ "$STUB_GET_STATUS" != "200" ]; then
+      [ -n "$out" ] && echo '{}' >"$out"
+      printf '%s' "$STUB_GET_STATUS"; exit 0
+    fi
+    rels="$(cat "$STUB_STATE/rels.json" 2>/dev/null || echo '[]')"
+    [ -n "$out" ] && jq -n -c --argjson r "$rels" \
+      '{id: 4242, relations: ($r | map(.url |= sub("/[^/]+/_apis/wit/workitems/"; "/0f0e0d0c-1111-2222-3333-444455556666/_apis/wit/workItems/")))}' >"$out"
+    printf '%s' "200" ;;
+esac
 SH
   cat >"$STUB_DIR/az" <<'SH'
 #!/bin/bash
@@ -190,6 +213,53 @@ related_urls() { jq -r '[.[] | select(.path == "/relations/-") | select(.value.r
   [ "$(find "$STUB_CALLS" -name 'url.*' | wc -l | tr -d ' ')" -eq 0 ]
 }
 
+# --- azuredevops: link_items is idempotent ---------------------------------
+
+# azdo_port <op> [args...] — the port in LIVE mode (dummy PAT) against the stubs.
+azdo_port() {
+  run --separate-stderr env BOARD_CONFIG="$AZ_CFG" AZURE_DEVOPS_EXT_PAT=dummy-not-a-credential \
+    bash "$PORT" "$@"
+}
+calls_with_method() { grep -lx "$1" "$STUB_CALLS"/method.* 2>/dev/null | wc -l | tr -d ' '; }
+
+@test "AB665 azdo: link_items for the Related->Component link create_item already added is PERFORMED with no second PATCH" {
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 0 ]
+  [ "$output" = "4242" ]
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"already exists"* ]]
+  assert_stubbed_transport
+  [ "$(calls_with_method POST)" -eq 1 ]
+  [ "$(calls_with_method GET)" -eq 1 ]
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: a genuinely new link still PATCHes — new target, and same target under a different link type" {
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 0 ]
+  azdo_port link_items 4242 500 Related
+  [ "$status" -eq 0 ]
+  azdo_port link_items 4242 "$COMP_ID" Parent
+  [ "$status" -eq 0 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 2 ]
+  local f bodies=""
+  for f in $(grep -lx PATCH "$STUB_CALLS"/method.*); do
+    bodies+="$(cat "${f/method./body.}")"$'\n'
+  done
+  [[ "$bodies" == *'System.LinkTypes.Related'*'/workitems/500'* ]]
+  [[ "$bodies" == *'System.LinkTypes.Hierarchy-Forward'*"/workitems/${COMP_ID}"* ]]
+}
+
+@test "AB665 azdo: link_items from an item that does not exist is DECLINED before any write" {
+  export STUB_GET_STATUS=404
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 1 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
 # --- mock (reference adapter) ----------------------------------------------
 
 # mock_board_with_component — a fresh mock board that also hosts the Component
@@ -278,6 +348,28 @@ mock_port() { env BOARD_CONFIG="$MOCK_CFG" bash "$PORT" "$@"; }
   [ "$(jq -r --arg f "$FIELD" '.fields[$f]' <<<"$output")" = "$COMP" ]
   run mock_port get_relations "$id"
   [ "$output" = "[]" ]
+}
+
+@test "AB665 mock: link_items for an existing relation (either direction for Related; Parent==reverse Child) adds no duplicate" {
+  mock_board_with_component; mock_cfg
+  local id parent
+  id="$(mock_port create_item "$WIT_STORY" "AB665 idempotent link")"
+  parent="$(mock_port create_item "$WIT_FEATURE" "AB665 parent")"
+  run mock_port link_items "$parent" "$id" Parent
+  [ "$status" -eq 0 ]
+  local before; before="$(jq '.relations | length' "$MOCK_BOARD_STATE")"
+  run --separate-stderr mock_port link_items "$id" "$COMP_ID" Related
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"already exists"* ]]
+  run mock_port link_items "$COMP_ID" "$id" Related
+  [ "$status" -eq 0 ]
+  run mock_port link_items "$id" "$parent" Child
+  [ "$status" -eq 0 ]
+  [ "$(jq '.relations | length' "$MOCK_BOARD_STATE")" -eq "$before" ]
+  # ...while a genuinely new relation is still written.
+  run mock_port link_items "$id" "$parent" Related
+  [ "$status" -eq 0 ]
+  [ "$(jq '.relations | length' "$MOCK_BOARD_STATE")" -eq $((before + 1)) ]
 }
 
 # --- github ----------------------------------------------------------------

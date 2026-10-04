@@ -599,6 +599,20 @@ _adapter_link_items() {
     return 1
   fi
 
+  # Idempotent (AB#665): an identical relation already on the board is
+  # PERFORMED with no write — "the relationship exists" already holds. Related
+  # is symmetric, and Parent(a,b) is the same link as Child(b,a).
+  if printf '%s' "$state" | jq -e --arg f "$from" --arg t "$to" --arg ty "$type" '
+      ($f|tonumber) as $a | ($t|tonumber) as $b
+      | any(.relations[];
+          (.from == $a and .to == $b and .type == $ty)
+          or ($ty == "Related" and .type == "Related" and .from == $b and .to == $a)
+          or ($ty == "Parent" and .type == "Child" and .from == $b and .to == $a)
+          or ($ty == "Child" and .type == "Parent" and .from == $b and .to == $a))' >/dev/null 2>&1; then
+    echo "  INFO: link $from -> $to ($type) already exists; nothing to write" >&2
+    return 0
+  fi
+
   local next
   next="$(printf '%s' "$state" | jq -c --arg f "$from" --arg t "$to" --arg ty "$type" '
     .relations += [{from: ($f|tonumber), to: ($t|tonumber), type: $ty}]')" || return 3
