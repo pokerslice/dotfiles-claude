@@ -35,9 +35,14 @@
 # Config: sources board.env via load-config.sh (GITHUB_OWNER, GITHUB_REPO,
 # GITHUB_PROJECT_ID, GH_FIELD_*). Process names from load-process.sh.
 #
-# Auth: uses the `gh` CLI's logged-in token. DRY-RUN when `gh` is absent / not
-# authenticated, or when BOARD_DRY_RUN=1 — operations log intended actions and
-# succeed, keeping CI green without secrets (parity with the AzDO adapter).
+# Auth: uses the `gh` CLI's logged-in token. WRITES enter DRY-RUN when `gh` is
+# absent / not authenticated, or when BOARD_DRY_RUN=1 — they log intended actions
+# and succeed, keeping CI green without secrets (parity with the AzDO adapter).
+# READS (get_item, get_relations, get_comments) never gate on BOARD_DRY_RUN: a read
+# needs no write suppression, so under BOARD_DRY_RUN=1 with a usable `gh` session
+# it returns the board's real answer. A read that genuinely cannot be performed
+# (no usable `gh` session) is an honest FAILED error — never a stub/empty success
+# (AB#643; the mock adapter got the same rule in AB#628).
 #
 # Claim atomicity (REQ-337): GitHub has no conditional write, so claim_item is
 # best-effort (verify State==ready, then flip + assign + comment). This is correct
@@ -60,8 +65,11 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # 
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"   # get_comments sanitizes untrusted comment prose (AB#628)
 
-# Resolved once per run: LIVE or DRY-RUN
+# Resolved once per run: LIVE or DRY-RUN (the WRITE mode)
 _GH_MODE=""
+# Resolved lazily, once per run, by the read gate: 1 = a usable gh session exists,
+# 0 = it does not. Independent of BOARD_DRY_RUN (which only governs writes).
+_GH_READ_AUTH=""
 # Cache of State single-select option ids as newline-delimited "name<TAB>id"
 # rows. A plain scalar — NOT `declare -gA` — so github.sh SOURCES on bash 3.2,
 # the /bin/bash macOS ships, where associative arrays (`-A`/`-g`) do not parse at
@@ -79,6 +87,46 @@ _gh_resolve_auth() {
   else
     _GH_MODE="DRY-RUN"
   fi
+  return 0
+}
+
+# _gh_require_read_auth — gate for READ operations. A read needs a usable identity
+# but NO write authority, so it ignores BOARD_DRY_RUN entirely. With no usable `gh`
+# session the read cannot be performed: say so (FAILED, exit 2 on this legacy-exit2
+# adapter) rather than answer with a stub/empty that would lie about the board.
+#
+# One `gh auth status` probe per run at most: _gh_check_config → _gh_resolve_auth has
+# already probed unless BOARD_DRY_RUN=1 short-circuited it, so reuse that verdict
+# (LIVE = usable; DRY-RUN without the flag = the probe already failed) and probe here
+# only when the flag forced the mode without one.
+_gh_require_read_auth() {
+  if [ -z "$_GH_READ_AUTH" ]; then
+    if [ "$_GH_MODE" = "LIVE" ]; then
+      _GH_READ_AUTH=1
+    elif [ "$_GH_MODE" = "DRY-RUN" ] && [ "${BOARD_DRY_RUN:-}" != "1" ]; then
+      _GH_READ_AUTH=0
+    elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+      _GH_READ_AUTH=1
+    else
+      _GH_READ_AUTH=0
+    fi
+  fi
+  [ "$_GH_READ_AUTH" = "1" ] && return 0
+  echo "  ERROR: cannot read the board — the gh CLI is absent or not authenticated (no usable credentials); refusing to return an empty/stub answer (docs/board-port.md § Outcome vocabulary: FAILED)" >&2
+  return 2
+}
+
+# _gh_require_numeric_id <id> <op> — an issue number is a plain non-negative integer.
+# Anything else is FAILED (exit 2) BEFORE any gh/transport call: the id reaches
+# `gh api graphql -F n=<id>`, where a value starting with `@` makes gh read a FILE and
+# a leading `-` can be taken for a flag. Reject, never "clean up" and use. The id is
+# untrusted, so it is flattened before it is echoed.
+_gh_require_numeric_id() {
+  case "${1-}" in
+    ''|*[!0-9]*)
+      echo "  ERROR: $2 — work item id must be a plain integer (digits only), got '$(sanitize_untrusted_text "${1-}")'; refusing before any request" >&2
+      return 2 ;;
+  esac
   return 0
 }
 
@@ -399,12 +447,10 @@ _adapter_add_comment() {
 # date} on stdout. Comment bodies are UNTRUSTED — each is run through
 # sanitize_untrusted_text before it is returned. Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_comments() {
+  _gh_require_numeric_id "${1-}" "get_comments" || return 2
   _gh_check_config || return 2
   local num="$1"
-  if [ "$_GH_MODE" = "DRY-RUN" ]; then
-    echo "[]"
-    return 0
-  fi
+  _gh_require_read_auth || return 2
   local rf ef; rf="$(mktemp)"; ef="$(mktemp)"; trap 'rm -f "${rf:-}" "${ef:-}"' RETURN
   if ! gh issue view "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --json comments >"$rf" 2>"$ef"; then
     # Distinguish "not found" (DECLINED, skip) from any OTHER failure (error) — auth
@@ -569,9 +615,10 @@ _adapter_query() {
 # _adapter_get_item <id> — issue + its Project v2 field values as one JSON object.
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_item() {
+  _gh_require_numeric_id "${1-}" "get_item" || return 2
   _gh_check_config || return 2
   local num="$1"
-  if [ "$_GH_MODE" = "DRY-RUN" ]; then echo '{"number": '"$num"', "fields": {}}'; return 0; fi
+  _gh_require_read_auth || return 2
   local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "get #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
@@ -594,9 +641,10 @@ _adapter_get_item() {
 # _adapter_get_relations <id> — parent + sub-issues + Satisfies, as a JSON array.
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_relations() {
+  _gh_require_numeric_id "${1-}" "get_relations" || return 2
   _gh_check_config || return 2
   local num="$1"
-  if [ "$_GH_MODE" = "DRY-RUN" ]; then echo '[]'; return 0; fi
+  _gh_require_read_auth || return 2
   local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "get relations for #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){

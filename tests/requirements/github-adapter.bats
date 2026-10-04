@@ -2,6 +2,7 @@
 # @verifies REQ-324
 # GitHub adapter — implements the board-port operations against Issues + Projects v2.
 # Hermetic: BOARD_DRY_RUN=1 forces dry-run, so no network/gh calls are made.
+bats_require_minimum_version 1.5.0   # `run --separate-stderr` (AB#643 tests)
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
@@ -173,4 +174,137 @@ STUB
   run env -u BOARD_DRY_RUN PATH="$stub:$PATH" GH_STUB_ERR="HTTP 502: Bad Gateway (rate limit / server error)" bash -c "$cfg; _adapter_get_comments 123"
   echo "other-failure: status=$status output=$output"
   [ "$status" -eq 2 ]
+}
+
+# -----------------------------------------------------------------------------
+# AB#643 — a READ never gates on BOARD_DRY_RUN. BOARD_DRY_RUN=1 forces announced
+# no-WRITE mode even when real credentials are present; a read needs no write
+# authority, so it must return the board's real answer (the earlier behaviour
+# returned a stub/empty and so lied about the board). Where a read genuinely cannot
+# be performed (no usable identity) it is an honest error, never an empty success.
+# The gh transport is stubbed — nothing here touches a real board.
+# -----------------------------------------------------------------------------
+
+_ab643_cfg='export GITHUB_OWNER=o GITHUB_REPO=r GITHUB_PROJECT_ID=PVT_x GH_FIELD_STATE_ID=s GH_FIELD_PRIORITY_ID=p GH_FIELD_SATISFIES_ID=sa GH_FIELD_VERIFICATION_ID=v; source scripts/boards/github.sh'
+
+# _ab643_gh_stub <auth-rc> — a gh that logs every call to $BATS_TEST_TMPDIR/gh.log,
+# answers `auth status` with <auth-rc>, and answers the read shapes with canned JSON.
+# Prints the stub dir.
+_ab643_gh_stub() {
+  local auth_rc="$1"
+  local stub="$BATS_TEST_TMPDIR/bin"; mkdir -p "$stub"
+  : >"$BATS_TEST_TMPDIR/gh.log"
+  cat >"$stub/gh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$BATS_TEST_TMPDIR/gh.log"
+if [ "\$1 \$2" = "auth status" ]; then exit $auth_rc; fi
+if [ "\$1 \$2" = "issue view" ]; then
+  echo '{"comments":[{"body":"real board comment","author":{"login":"alice"},"createdAt":"2026-01-01T00:00:00Z"}]}'
+  exit 0
+fi
+if [ "\$1 \$2" = "api graphql" ]; then
+  case "\$*" in
+    *subIssues*)
+      echo '{"data":{"repository":{"issue":{"parent":{"number":7},"subIssues":{"nodes":[{"number":11}]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"sa":{"text":"#42"}}]}}}}}' ;;
+    *)
+      echo '{"data":{"repository":{"issue":{"number":123,"title":"real title","body":"b","state":"OPEN","issueType":{"name":"Story"},"labels":{"nodes":[]},"assignees":{"nodes":[]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"st":{"name":"New"},"pr":{"number":3},"sa":{"text":null}}]}}}}}' ;;
+  esac
+  exit 0
+fi
+exit 0
+STUB
+  chmod +x "$stub/gh"
+  echo "$stub"
+}
+
+@test "github AB643: reads (get_item/get_relations/get_comments) return the board's real answer under BOARD_DRY_RUN=1 when credentials are present" {
+  local stub; stub="$(_ab643_gh_stub 0)"
+  cd "$REPO_ROOT" || exit 1
+
+  run env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; _adapter_get_item 123"
+  echo "get_item: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.title' <<<"$output")" = "real title" ]
+  [ "$(jq -r '.fields.State' <<<"$output")" = "New" ]
+
+  run env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; _adapter_get_relations 123"
+  echo "get_relations: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '[.[] | select(.type=="Parent") | .number] | first' <<<"$output")" = "7" ]
+  [ "$(jq -r '[.[] | select(.type=="Child") | .number] | first' <<<"$output")" = "11" ]
+  [ "$(jq -r '[.[] | select(.type=="Satisfies") | .number] | first' <<<"$output")" = "42" ]
+
+  run env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; _adapter_get_comments 123"
+  echo "get_comments: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.[0].text' <<<"$output")" = "real board comment" ]
+}
+
+@test "github AB643: BOARD_DRY_RUN=1 still gates WRITES (no gh mutation is issued) even though reads are live" {
+  local stub; stub="$(_ab643_gh_stub 0)"
+  cd "$REPO_ROOT" || exit 1
+
+  run env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; _adapter_add_comment 123 hello; _adapter_update_item 123 --state Done; _adapter_create_item Story T"
+  echo "writes: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'DRY-RUN' <<<"$output")" -eq 3 ]
+  # No write call reached gh (issue comment / issue create / api mutation).
+  ! grep -qE '^(issue |api )' "$BATS_TEST_TMPDIR/gh.log"
+}
+
+@test "github AB643: a read that cannot be performed (gh unauthenticated) is an honest error, never an empty success" {
+  local stub; stub="$(_ab643_gh_stub 1)"
+  cd "$REPO_ROOT" || exit 1
+  local op dry
+  for op in "_adapter_get_item 123" "_adapter_get_relations 123" "_adapter_get_comments 123"; do
+    # With and without BOARD_DRY_RUN: the failure must not depend on the flag.
+    for dry in 1 ""; do
+      run --separate-stderr env PATH="$stub:$PATH" BOARD_DRY_RUN="$dry" bash -c "$_ab643_cfg; $op"
+      echo "$op (BOARD_DRY_RUN='$dry'): status=$status stdout=[$output] stderr=[$stderr]"
+      [ "$status" -eq 2 ]          # FAILED (legacy-exit2 adapter), not DECLINED (1) or success
+      [ -z "$output" ]             # no stub / empty document on stdout
+      grep -qiE 'cannot read' <<<"$stderr"
+    done
+  done
+  # No read was attempted against the board.
+  ! grep -qE '^(issue |api )' "$BATS_TEST_TMPDIR/gh.log"
+}
+
+@test "github AB643: an unflagged read probes gh auth exactly once (no redundant second probe)" {
+  cd "$REPO_ROOT" || exit 1
+  local stub op rc
+  for rc in 0 1; do
+    stub="$(_ab643_gh_stub "$rc")"      # rc=0: usable session; rc=1: probe fails
+    for op in "_adapter_get_item 123" "_adapter_get_relations 123" "_adapter_get_comments 123"; do
+      : >"$BATS_TEST_TMPDIR/gh.log"
+      run env -u BOARD_DRY_RUN PATH="$stub:$PATH" bash -c "$_ab643_cfg; $op"
+      echo "$op (auth rc=$rc): status=$status probes=$(grep -c '^auth status' "$BATS_TEST_TMPDIR/gh.log")"
+      [ "$(grep -c '^auth status' "$BATS_TEST_TMPDIR/gh.log")" -eq 1 ]
+    done
+  done
+  # A flagged read (BOARD_DRY_RUN=1 skips _gh_resolve_auth's probe) still probes once.
+  stub="$(_ab643_gh_stub 0)"
+  : >"$BATS_TEST_TMPDIR/gh.log"
+  run env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; _adapter_get_item 123"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^auth status' "$BATS_TEST_TMPDIR/gh.log")" -eq 1 ]
+}
+
+@test "github AB643: a non-numeric id is FAILED (exit 2) before any gh call, never passed to gh" {
+  # `gh api -F n=@/etc/hosts` makes gh read a FILE; a leading `-` can become a flag.
+  local stub; stub="$(_ab643_gh_stub 0)"
+  cd "$REPO_ROOT" || exit 1
+  local op id
+  for op in _adapter_get_item _adapter_get_relations _adapter_get_comments; do
+    for id in '@/etc/hosts' '-x' '' '12 34' '12abc' $'12\nabc' '../1'; do
+      : >"$BATS_TEST_TMPDIR/gh.log"
+      run --separate-stderr env PATH="$stub:$PATH" BOARD_DRY_RUN=1 bash -c "$_ab643_cfg; $op \"\$1\"" _ "$id"
+      echo "$op id=[$id]: status=$status stdout=[$output] stderr=[$stderr]"
+      [ "$status" -eq 2 ]
+      [ -z "$output" ]
+      grep -q 'plain integer' <<<"$stderr"
+      # No gh invocation at all — not even the auth probe.
+      [ ! -s "$BATS_TEST_TMPDIR/gh.log" ]
+    done
+  done
 }
