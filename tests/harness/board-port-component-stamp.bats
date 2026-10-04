@@ -35,7 +35,7 @@ setup() {
   unset BOARD_PLATFORM BOARD_CONFIG MOCK_BOARD_STATE
   unset GITHUB_OWNER GITHUB_REPO GITHUB_PROJECT_ID GITHUB_PROJECT_NUMBER
   unset GH_FIELD_STATE_ID GH_FIELD_PRIORITY_ID GH_FIELD_SATISFIES_ID GH_FIELD_VERIFICATION_ID
-  unset STUB_GET_STATUS STUB_GET_RAW STUB_POST_STATUS STUB_POST_NOID STUB_REJECT_RELATION
+  unset STUB_GET_STATUS STUB_GET_RAW STUB_GET_EMPTY STUB_POST_STATUS STUB_POST_NOID STUB_REJECT_RELATION
   export AZDO_DISABLE_AAD=1
 
   # Every name below comes from the process profile, never a hard-coded display name.
@@ -102,6 +102,11 @@ case "$method" in
     if [ -n "${STUB_GET_STATUS:-}" ] && [ "$STUB_GET_STATUS" != "200" ]; then
       [ -n "$out" ] && echo '{}' >"$out"
       printf '%s' "$STUB_GET_STATUS"; exit 0
+    fi
+    # STUB_GET_EMPTY=1: a 200 with an EMPTY body (STUB_GET_RAW cannot say that).
+    if [ -n "${STUB_GET_EMPTY:-}" ]; then
+      [ -n "$out" ] && : >"$out"
+      printf '%s' "200"; exit 0
     fi
     # STUB_GET_RAW=<text>: a 200 whose body is that text verbatim (e.g. not JSON).
     if [ -n "${STUB_GET_RAW:-}" ]; then
@@ -345,6 +350,111 @@ assert_no_requests() {
   [ "$status" -eq 2 ]
   assert_stubbed_transport
   [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items pre-read answering an EMPTY 200 body is exit 2 with zero PATCHes (never 'already exists')" {
+  export STUB_GET_EMPTY=1
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"already exists"* ]]
+  assert_stubbed_transport
+  [ "$(calls_with_method GET)" -eq 1 ]
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items pre-read answering a whitespace-only 200 body is exit 2 with zero PATCHes" {
+  export STUB_GET_RAW=$'   \n\t\n'
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"already exists"* ]]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items pre-read with a STRING-typed relations field is exit 2 with zero PATCHes" {
+  export STUB_GET_RAW="{\"id\":4242,\"relations\":\"[{\\\"rel\\\":\\\"System.LinkTypes.Related\\\",\\\"url\\\":\\\"https://dev.azure.com/${DUMMY_ORG}/${DUMMY_PROJECT}/_apis/wit/workitems/${COMP_ID}\\\"}]\"}"
+  jq -e '.relations | type == "string"' <<<"$STUB_GET_RAW"   # the probe really is string-typed
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"already exists"* ]]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+@test "AB665 azdo: link_items pre-read answering several JSON documents is exit 2 with zero PATCHes" {
+  export STUB_GET_RAW='{"id":4242,"relations":[]}{"id":4242,"relations":[]}'
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 2 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 0 ]
+}
+
+# GUARD (documented safe direction): a work item with no relations key reads as
+# [] and the link IS written — never a false "already exists".
+@test "AB665 azdo: guard — a work item without a relations key ({}) reads as no relations and the link is written" {
+  export STUB_GET_RAW='{"id":4242}'
+  azdo_port link_items 4242 "$COMP_ID" Related
+  [ "$status" -eq 0 ]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 1 ]
+}
+
+@test "AB665 azdo: get_relations on an EMPTY 200 body is FAILED (exit 2) with nothing on stdout" {
+  export STUB_GET_EMPTY=1
+  azdo_port get_relations 4242
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  assert_stubbed_transport
+}
+
+@test "AB665 azdo: get_relations output is compact JSON (-c), and a real relation set round-trips" {
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 0 ]
+  azdo_port get_relations 4242
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  jq -e --arg id "$COMP_ID" 'length == 1 and (.[0].url | ascii_downcase | endswith("/workitems/" + $id))' <<<"$output"
+}
+
+@test "AB665 azdo: create_item --parent with a non-numeric id is FAILED (exit 2) before any request" {
+  azdo_create "$WIT_STORY" --parent '1"}},{"op":"remove","path":"/relations/0'
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [[ "$stderr" == *"create_item (--parent)"* ]]
+  assert_no_requests
+}
+
+# GUARD: a numeric --parent still produces exactly one well-formed op.
+@test "AB665 azdo: guard — create_item --parent 100 sends one Hierarchy-Reverse op to item 100 after the create" {
+  azdo_create "$WIT_STORY" --parent 100
+  [ "$status" -eq 0 ]
+  [ "$output" = "4242" ]
+  assert_stubbed_transport
+  [ "$(calls_with_method PATCH)" -eq 1 ]
+  local f; f="$(grep -lx PATCH "$STUB_CALLS"/method.*)"
+  jq -e 'length == 1 and .[0].op == "add" and .[0].value.rel == "System.LinkTypes.Hierarchy-Reverse"
+         and (.[0].value.url | endswith("/_apis/wit/workitems/100"))' "${f/method./body.}"
+}
+
+@test "AB665 azdo: create_item when mktemp fails is FAILED (exit 2), not a DECLINED exit 1, and sends nothing" {
+  local faildir="${BATS_TEST_TMPDIR}/failing-mktemp"
+  mkdir -p "$faildir"
+  printf '#!/bin/bash\nexit 1\n' >"$faildir/mktemp"
+  chmod +x "$faildir/mktemp"
+  run --separate-stderr env PATH="$faildir:$PATH" BOARD_CONFIG="$AZ_CFG" AZURE_DEVOPS_EXT_PAT=dummy-not-a-credential \
+    bash "$PORT" create_item "$WIT_STORY" "AB665 no temp"
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  [[ "$stderr" == *"cannot allocate temp file"* ]]
+  assert_no_requests
+}
+
+@test "AB665 azdo: a create answered 404 prints the ERROR and not the reads' 'skipping' WARN" {
+  export STUB_POST_STATUS=404
+  azdo_create "$WIT_STORY"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"no item was created"* ]]
+  [[ "$stderr" != *"skipping"* ]]
 }
 
 @test "AB665 azdo: link_items with a non-numeric to_id is FAILED (exit 2) before any request, named as link_items" {

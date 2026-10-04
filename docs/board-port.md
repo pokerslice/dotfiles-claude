@@ -428,10 +428,20 @@ would otherwise reject the duplicate relation.
 - **`azuredevops`** first reads the source item's relations (the `get_relations`
   path). It matches on the same relation type and the same target id; the URL
   match ignores case, because AzDO answers with `workItems` and the project
-  GUID. If that read returns not-found, the result is DECLINED. Any other read
-  failure, or an answer that is not a relation array, is FAILED (exit 2) and
-  nothing is written. Both ids must be plain integers; anything else is FAILED
-  (exit 2) before any request.
+  GUID. Both ids must be plain integers; anything else is FAILED (exit 2)
+  before any request. How the pre-read's answer is treated:
+  - **Not found** (404): DECLINED, nothing written.
+  - **FAILED (exit 2), nothing written:** any other read error (401, 5xx,
+    transport), and any answer that is not exactly one work-item JSON object
+    whose `relations` is an array or absent. That covers an empty or
+    whitespace-only body, non-JSON, several JSON documents, a top-level
+    `null`, array or string, and a string-typed `relations`. `get_relations`
+    applies the same rule and reports FAILED rather than a relation set.
+  - **Read as "no relations" (`[]`), so the link IS written:** a work-item object
+    with no `relations` key (`{}`) or with `"relations": null`. This is the safe
+    direction: at worst it writes a link that already exists, and AzDO's own
+    duplicate rejection then makes the call FAILED. It never wrongly reports
+    PERFORMED.
 - **`mock`** treats Related as symmetric, and treats `Parent(a,b)` and
   `Child(b,a)` as the same link.
 - **`github`** is not idempotent: a repeated Related adds another cross-reference
