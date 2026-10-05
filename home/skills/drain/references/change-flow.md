@@ -203,8 +203,15 @@ git -C "$WS" push -u origin "$branch"
 # 4. propose, with an explicit base and the body in a FILE
 bash "$FORGE" propose_change "$branch" --base "$base" --title "$title" --body-file "$body_file"
 
-# 5. read the gates (the queue reads them too — this is for the operator)
-bash "$FORGE" get_checks  "$proposal_id"
+# 5. WAIT for the checks. Step 6 does not run until the verdict is passing:
+#    pending (and none — CI not started yet) is waited on, never a pass;
+#    failing is a red bar => back to 2c, not into the queue; an unreadable
+#    result is not a pass either. Capture, then test — never gate on a pipe.
+#    (Observed AB#640 / PR 152: enqueued while its required `quality` check was
+#    already red, gated twice (~25 min), ejected at land.)
+checks_json="$(bash "$FORGE" get_checks "$proposal_id")" || exit 1
+verdict="$(jq -r '.verdict' <<<"$checks_json")"
+[ "$verdict" = passing ] || exit 1   # pending/none: re-poll; failing: back to 2c
 bash "$FORGE" get_reviews "$proposal_id"
 
 # 6. OFFER the change to the integration queue. It refuses a reviewer's veto,
