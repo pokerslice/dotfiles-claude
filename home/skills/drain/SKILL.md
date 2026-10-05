@@ -236,13 +236,14 @@ live protected-path grant in the main checkout) — it must exist **before the
 first Edit/Write**, or the gate denies it, and the cheapest recovery from a
 denial is the logged override this design exists to prevent.
 
-While the item's writer is live (dispatched, not yet reported), the orchestrator
-does **not** `EnterWorktree`/`ExitWorktree` or otherwise move its own session:
-a specialist's shell can inherit the move, and every relative git call then
-targets the wrong checkout. Need to run something elsewhere meanwhile? Use an
-explicit path (`git -C`, `cd` inside one command), never a session switch. The
-handoff makes the writer's side of this rule explicit (`handoff.md`, `git -C
-"$workspace"`).
+While **any** writer is live (dispatched, not yet reported — in any track), the
+orchestrator does not `ExitWorktree` or switch an *existing* session to another
+checkout to run its own commands: a specialist's shell can inherit the move, and
+its relative git calls then target the wrong checkout. Need to run something
+elsewhere meanwhile? Use an explicit path (`git -C <literal path>`, `cd` inside
+one command). Entering a **new** track's worktree for its own dispatch is §2b
+itself and stays allowed. The writer's side is `handoff.md`'s `git -C
+"$workspace"` rule; the backstops are 2d's re-run and 2f's clean-clone bar.
 
 ### 2c. Classify and dispatch
 Classify per `dispatch.md`; a **validated** `Routing` field overrides the table.
@@ -286,23 +287,37 @@ tree mutated mid-review — an independent read must not be able to do that.)
 Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
 
 **Fix rounds answer classes, and are capped.** A fix-round dispatch quotes each
-finding *and* asks for its whole class; the completion report must carry
-`class_inventory` (`handoff.md`), or it is re-dispatched, not reviewed. From the
-**third** review round on, a **non-blocking** finding in a class already seen on
-this item is not given another round: file it as a follow-up item for a future
-batch, drop the tree-visible `DEFERRED:` breadcrumb (§ 1), record it in the
-proposal body, and proceed. Blocking findings are never deferred this way.
+finding *and* asks for its whole class; the completion report must carry a real
+`class_inventory` (`handoff.md`), or it is re-dispatched, not reviewed.
+*Blocking* is the **reviewer's** verdict, never the orchestrator's relabelling:
+a reviewer `BLOCKING`, or any `security-reviewer` finding of MEDIUM or higher, is
+blocking. From the **third** review round on:
+- a **non-blocking, non-security** finding in a class already seen on this item
+  gets no further round. The writer adds the `DEFERRED: AB#NNN` breadcrumb
+  (§ 1) inside the item's `target_files` as part of that same fix dispatch — so
+  the reviewed tip is the pushed tip — and the follow-up item and the deferral
+  are recorded in the proposal body;
+- deferring **any** security-reviewer finding, at any severity, needs the
+  operator's explicit sign-off at that point — no silent deferral;
+- a **blocking** finding in an already-seen class is a STOP for the item: hand it
+  to the operator (design rethink or explicit risk acceptance), never round four.
 
 **A test class a reviewer could not execute is run by the orchestrator.** When a
 review report says a class of tests did not run in the reviewer's environment
-(Docker socket denied, no cloud session, no local port bind) and a security or
-falsification claim rests on that class, the orchestrator runs those
-falsifications itself — fresh scratch copy per mutation, never the writer's
-workspace — before 2f, and the proposal body lists them as
-*orchestrator-verified*. A claim only the implementer has executed is not
-independent evidence. (LF PoC drain: 9 of 21 container-hardening mutations were
-Docker-only; neither reviewer could run them; the orchestrator's run was the only
-independent proof.)
+(Docker socket denied, no cloud session, no local port bind) — or the project
+records that its reviewers cannot run it — and a security or falsification claim
+rests on that class, the orchestrator runs those falsifications itself before
+2f: `falsify.sh --worktree <scratch>` for revert-falsifications, named mutations
+only in a scratch tree made with `git worktree add --detach <tmp>
+<reviewed-sha>` or a clone (never `cp -R` of a worktree — its `.git` file points
+at the writer's gitdir), each run separately approved where it needs the Docker
+socket, and the environment checked for leftovers (`docker ps -a`, `docker
+network ls`) after each. The proposal body lists them as *orchestrator-verified*.
+If the orchestrator cannot run the class either, that is a STOP: the operator
+runs it or records an explicit accepted risk — the proposal never says
+"verified" for a claim only the implementer executed. (LF PoC drain: 9 of 21
+container-hardening mutations were Docker-only; neither reviewer could run them;
+the orchestrator's run was the only independent proof.)
 
 **AB#540 fix-round tier:** re-verify only the file(s) verifying the linked
 requirement, plus every `tests/**` file naming any changed script — grep-
