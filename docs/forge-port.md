@@ -1,6 +1,6 @@
 # Forge Port Interface
 
-Contract-Version: 1.2.0
+Contract-Version: 1.3.0
 
 A platform-neutral contract for code-host ("forge") operations: open a branch,
 propose a change, read the checks, read the reviews, land or enqueue it. Callers
@@ -136,7 +136,8 @@ With no identity available, the port runs in an **announced no-write mode**:
 - Write operations (`create_branch`, `propose_change`, `land_proposal`) report
   the intended action, perform nothing, and exit `0`. Identifiers they return
   are prefixed `DRYRUN-` so a caller cannot mistake them for real ones.
-- Read operations (`get_proposal`, `get_checks`, `get_reviews`) **fail** — they
+- Read operations (`get_proposal`, `get_queue_entry`, `get_checks`,
+  `get_reviews`) **fail** — they
   cannot be performed, and fabricating "the checks passed" is precisely the
   failure this contract exists to prevent.
 - `get_capability` answers `false` for every optional capability, with the
@@ -251,6 +252,55 @@ get_proposal <id>
 #   state ∈ draft | open | merged | closed
 # Exit: 0 success, 2 not supported, non-zero failure (including "no such proposal")
 ```
+
+The vocabulary is closed: an adapter never reports any other state. In
+particular there is **no "enqueued" state** — a proposal handed to a native merge
+queue reads `open` on every supported code host until it actually merges, so
+queue membership is not a proposal state. It is read through `get_queue_entry`.
+(Until 1.3.0 the reference adapter reported a mock-only `enqueued` here, which
+no real platform does; it now reports only the four states above.)
+
+### get_queue_entry
+
+Read whether a proposal is in the platform's **native merge queue** right now.
+
+```sh
+get_queue_entry <id>
+
+# Returns on stdout:
+#   {"id":…,"queue_state":…}
+#   queue_state ∈ queued | not_queued
+#     queued      — the platform reports an entry for this proposal in its
+#                   native merge queue (whatever that entry's own status)
+#     not_queued  — the platform reports no entry (never queued, removed, or
+#                   already merged — read get_proposal for which)
+# Exit: 0 success, 2 not supported, non-zero failure (including "no such
+#       proposal" and an answer the platform gave in no recognisable shape)
+```
+
+**Support is declared by implementing the operation.** An adapter whose
+platform has no per-proposal queue read omits `_adapter_get_queue_entry`, and
+the port answers the reserved exit `2` — a declaration, not a guess. The port
+asks for the adapter **before** checking arguments, so `2` is the answer on such
+a platform however the operation is called. The port also validates the answer:
+a `queue_state` outside the vocabulary, or an answer about a different `id`, is
+a failure (exit `1`), never passed through.
+
+| Adapter | Resolves it from |
+|---|---|
+| `github` | GraphQL `repository.pullRequest(number:).mergeQueueEntry` — non-null is `queued`, null is `not_queued`; a GraphQL error or a missing pull request is a failure (field verified against GitHub's published schema, `docs.github.com/public/fpt/schema.docs.graphql`) |
+| `azuredevops` | not supported — exit `2` (no per-proposal native-queue read is implemented) |
+| `mock` | the simulated platform's per-proposal queue-entry resource, set by an enqueue |
+
+Its one caller is the integration queue (`scripts/forge/queue.sh`, AB#634),
+which reads it on both sides of a native-queue land. A killed integrate whose
+`land_proposal --enqueue` reached the platform is recorded `enqueued` **only**
+across a `not_queued` → `queued` transition: this read said `not_queued` before
+the land and says `queued` after it. Exit `2`, any failure, or any other answer
+on either side keeps the safe outcome — the change is ejected, and the ejection
+names why the enqueue could not be confirmed. A proposal that is already
+`queued` before the land was put there by something else; the queue ejects it
+rather than landing it, enqueuing it again, or crediting that entry to itself.
 
 ### get_checks
 
@@ -499,9 +549,12 @@ would. A reference platform that advertised protection it did not apply would
 hide the red-merge bug class the integration queue exists to catch.
 
 Test knobs (reference adapter only): `FORGE_MOCK_STATE`,
-`FORGE_MOCK_AUTH_CAPABILITY`, `FORGE_MOCK_NO_IDENTITY=1` (no credential at all)
-and `FORGE_MOCK_IDENTITY_REJECTED=1` (a credential the platform refuses — a hard
-failure, never no-write).
+`FORGE_MOCK_AUTH_CAPABILITY`, `FORGE_MOCK_NO_IDENTITY=1` (no credential at all),
+`FORGE_MOCK_IDENTITY_REJECTED=1` (a credential the platform refuses — a hard
+failure, never no-write), `FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1` (the platform
+completes the merge *or the enqueue*, then the land exits non-zero — an
+interrupted land) and `FORGE_MOCK_QUEUE_ENTRY_UNREADABLE` (the queue-entry read
+fails: `1` always, `queued` only for a proposal that has an entry).
 
 The simulated platform also models a branch **tip that moves when something
 merges into it** (AB#516). Without that, "the gates ran against what will
@@ -662,6 +715,7 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
+| 1.3.0 | Adds `get_queue_entry` (`queued` \| `not_queued`): native-merge-queue membership is a platform read of its own, because a queued proposal reads `open`. Support is declared by implementing it (exit `2` otherwise; `azuredevops` does not). States that `get_proposal`'s state vocabulary is closed — the reference adapter no longer reports its former mock-only `enqueued` state. |
 | 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |

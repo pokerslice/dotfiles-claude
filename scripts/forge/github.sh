@@ -9,6 +9,7 @@
 # Implements the forge-port contract (docs/forge-port.md) against GitHub:
 #   branch        → a git branch published to the configured remote
 #   proposal      → a pull request (its id is the PR number)
+#   queue entry   → the PR's GraphQL mergeQueueEntry (null when not queued)
 #   checks        → the PR's check runs / statuses
 #   reviews       → the PR's reviews
 #   land          → `gh pr merge`, with --auto when the queue is in use
@@ -213,6 +214,57 @@ _adapter_get_proposal() {
                elif .isDraft then "draft"
                else "open" end),
        url: .url}' <<<"$out"
+}
+
+# _adapter_get_queue_entry — is the PR in its base branch's merge queue NOW?
+#
+# GitHub has no "enqueued" pull-request state: a PR in the merge queue still
+# reads OPEN until it merges. Membership is the separate GraphQL field
+# PullRequest.mergeQueueEntry ("the merge queue entry of the pull request in the
+# base branch's merge queue"; MergeQueueEntry, nullable) — verified against
+# GitHub's published schema (docs.github.com/public/fpt/schema.docs.graphql),
+# together with Repository.pullRequest(number: Int!). A non-null entry, whatever
+# its MergeQueueEntryState, is `queued`; null is `not_queued`.
+#
+# Every other shape is a FAILURE, never a default: a GraphQL error, a missing
+# pull request, or an answer without the field. A caller reconciles a land it
+# cannot otherwise prove on this answer, so "could not tell" must not come back
+# as either value.
+_adapter_get_queue_entry() {
+  _fgh_guard || return $?
+  local id="$1"
+  _fgh_nowrite && { _forge_nowrite_read_refusal get_queue_entry; return $?; }
+  # The PR number is a GraphQL Int — refuse anything else before it is sent.
+  if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: '$id' is not a GitHub pull request number" >&2
+    return 1
+  fi
+  local gql='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){number mergeQueueEntry{state}}}}'
+  # stdout and stderr are kept apart: the payload is parsed as JSON, and a gh
+  # warning mixed into it would turn a good answer into an unreadable one.
+  local out err errf rc=0
+  errf="$(mktemp)"
+  out="$(gh api graphql -f query="$gql" -f o="$FORGE_GITHUB_OWNER" -f r="$FORGE_GITHUB_REPO" -F n="$id" 2>"$errf")" || rc=$?  # board-port-access-ok: code host, not board
+  err="$(cat "$errf" 2>/dev/null || true)"
+  rm -f "$errf"
+  if [ "$rc" -ne 0 ]; then
+    if grep -qiE 'bad credentials|401|token expired|requires authentication' <<<"$err"; then
+      _forge_reject_identity "the gh CLI identity" "the platform rejected it" "gh auth login --scopes repo"
+      return 1
+    fi
+    echo "ERROR: could not read the merge-queue entry of proposal $id: ${err:-$out}" >&2
+    return 1
+  fi
+  if ! jq -e '(.errors // [] | length) == 0
+              and (.data.repository.pullRequest | type) == "object"
+              and (.data.repository.pullRequest | has("mergeQueueEntry"))' <<<"$out" >/dev/null 2>&1; then
+    echo "ERROR: the platform gave no usable merge-queue answer for proposal $id: $out" >&2
+    return 1
+  fi
+  jq --arg id "$id" \
+    '{id: $id,
+      queue_state: (if .data.repository.pullRequest.mergeQueueEntry == null
+                    then "not_queued" else "queued" end)}' <<<"$out"
 }
 
 _adapter_get_checks() {

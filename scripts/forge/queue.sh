@@ -1558,6 +1558,93 @@ _queue_land_entry() {
   return 0
 }
 
+# _queue_reconcile_enqueue <id> <base> <land-exit> <state> <target> — may a
+# native-queue ENQUEUE that exited non-zero be recorded as `enqueued`? (AB#634)
+#
+# get_proposal cannot answer this: a proposal in a native merge queue still
+# reads `open` on every code host until it merges, so its state says nothing
+# about whether the enqueue happened. The answer comes from a REAL platform
+# read of queue membership — the port's get_queue_entry — and the reconcile is
+# made ONLY when every condition affirmatively holds. Anything else fails
+# closed to the existing behaviour (eject), with the reason printed so the
+# ejection record says why the enqueue could not be confirmed:
+#
+#   - the land actually reached the platform: exit 2 (not supported), 3 (the
+#     port REFUSED — nothing attempted), 64 and 65 are answers given BEFORE any
+#     platform write, so there is no interrupted enqueue to reconcile, and a
+#     proposal some other actor queued must not be credited to a land this
+#     queue's own port declined;
+#   - the proposal re-reads `open` and still targets the gated base — what sits
+#     in the queue is what the gate ran against;
+#   - the same read taken BEFORE the land said `not_queued` (<pre-state>, from
+#     _queue_queue_state). Together with the read after it, that is a
+#     not_queued -> queued TRANSITION across this land: an entry some other
+#     actor created earlier is never credited to this queue's gated land;
+#   - get_queue_entry is supported (exit 2 = this platform declares no
+#     per-proposal queue read, e.g. azuredevops), readable, and says `queued`.
+#
+# Prints the reconcile detail and returns 0 on an affirmative answer; prints
+# the reason and returns 1 otherwise.
+_queue_reconcile_enqueue() {
+  local id="$1" base="$2" land_rc="$3" state="$4" target="$5" pre="$6"
+  local entry qrc=0 qstate
+  case "$land_rc" in
+    2|3|64|65)
+      printf '%s\n' "the port answered exit ${land_rc} before any platform write, so there is no interrupted enqueue to reconcile"
+      return 1 ;;
+  esac
+  if [ "$state" != "open" ]; then
+    printf '%s\n' "the platform shows it '${state:-unreadable}', not open in a merge queue"
+    return 1
+  fi
+  if [ "$target" != "$base" ]; then
+    printf '%s\n' "it now targets '${target:-unknown}', not the gated base '${base}'"
+    return 1
+  fi
+  case "$pre" in
+    not_queued) ;;
+    unsupported)
+      printf '%s\n' "the platform declares no per-proposal merge-queue read (get_queue_entry unsupported), so the enqueue cannot be confirmed"
+      return 1 ;;
+    *)
+      printf '%s\n' "the merge-queue read failed before the land (${pre:-no answer}), so an entry now could not be attributed to this land"
+      return 1 ;;
+  esac
+  entry="$(get_queue_entry "$id" 2>/dev/null)" || qrc=$?
+  if [ "$qrc" -eq 2 ]; then
+    printf '%s\n' "the platform declares no per-proposal merge-queue read (get_queue_entry unsupported), so the enqueue cannot be confirmed"
+    return 1
+  fi
+  if [ "$qrc" -ne 0 ]; then
+    printf '%s\n' "the merge-queue read failed (exit ${qrc}), so the enqueue cannot be confirmed"
+    return 1
+  fi
+  qstate="$(jq -r '.queue_state // ""' <<<"$entry" 2>/dev/null || echo "")"
+  if [ "$qstate" != "queued" ]; then
+    printf '%s\n' "the platform reports it is not in the native merge queue (${qstate:-unreadable})"
+    return 1
+  fi
+  printf '%s\n' "handed to the platform's native merge queue after passing the mandatory gates — reconciled: the land exited ${land_rc} but the platform shows the proposal in its merge queue (it was not queued before the land)"
+  return 0
+}
+
+# _queue_queue_state <id> — the proposal's native-queue membership as one word:
+# queued | not_queued | unsupported (the port's reserved exit 2) |
+# unreadable:exit-<n> (any other failure, or an answer with no queue_state).
+# Never fails, so a caller decides what each answer permits.
+_queue_queue_state() {
+  local id="$1" entry qrc=0 qs
+  entry="$(get_queue_entry "$id" 2>/dev/null)" || qrc=$?
+  if [ "$qrc" -eq 2 ]; then echo "unsupported"; return 0; fi
+  if [ "$qrc" -ne 0 ]; then echo "unreadable:exit-${qrc}"; return 0; fi
+  qs="$(jq -r '.queue_state // ""' <<<"$entry" 2>/dev/null || echo "")"
+  case "$qs" in
+    queued|not_queued) echo "$qs" ;;
+    *) echo "unreadable:no-queue-state" ;;
+  esac
+  return 0
+}
+
 # -----------------------------------------------------------------------------
 # Unit selection
 # -----------------------------------------------------------------------------
@@ -1856,9 +1943,26 @@ integrate() {
 
     # The unit passed against what will actually merge. Land its members in
     # queue order — one gate execution, N merges, which is what batching buys.
-    local failed=0 id out
+    local failed=0 id out pre_queue
     for id in "${unit[@]}"; do
       rc=0
+      # Native-queue membership BEFORE the land (AB#634): the reconcile below
+      # credits an entry to this land only across a not_queued -> queued
+      # transition. A proposal already in the platform's queue was put there by
+      # something other than this gated land; it is not landed or enqueued
+      # again, and recording it as this queue's enqueue would record a write
+      # this queue never made. With no identity nothing is read (and nothing
+      # will be written either — the land below is announce-only).
+      pre_queue="unknown"
+      if [ "$mode" = "native-batched" ] && ! _adapter_is_nowrite; then
+        pre_queue="$(_queue_queue_state "$id")"
+        if [ "$pre_queue" = "queued" ]; then
+          _queue_eject "$id" "it is already in the platform's native merge queue, put there by something other than this queue's gated land — not landing or enqueuing it again" >/dev/null
+          ejected=$((ejected + 1))
+          failed=1
+          break
+        fi
+      fi
       out="$(_queue_land_entry "$id" "$mode" "$base")" || rc=$?
       if [ "$rc" -ne 0 ]; then
         # A refusal the QUEUE made (the proposal changed under it) carries its own
@@ -1875,19 +1979,32 @@ integrate() {
         # landing gate). RECONCILE before ejecting: re-read the proposal; if it is
         # actually merged, record merged, not rejected (AB#625). get_proposal
         # failing leaves the state empty, which falls through to the honest eject.
-        # Only the contract's terminal success state is reconciled: get_proposal's
-        # vocabulary is draft|open|merged|closed (docs/forge-port.md § get_proposal),
-        # so `merged` is the sole platform truth that proves the land completed. The
-        # native-queue "interrupted after enqueue" case cannot be reconciled through
-        # this signal — a PR handed to a native merge queue still reads `open`, not a
-        # distinct state — and is filed as its own follow-up (needs a real in-queue
-        # read + a contract change), not faked here against a mock-only value (AB#625).
-        local _recon_state=""
-        _recon_state="$(get_proposal "$id" 2>/dev/null | jq -r '.state // ""' 2>/dev/null)" || _recon_state=""
+        # get_proposal's vocabulary is draft|open|merged|closed (docs/forge-port.md
+        # § get_proposal), so `merged` is the platform truth that proves a LAND
+        # completed. An interrupted native-queue ENQUEUE is not visible there — a
+        # queued proposal still reads `open` — so in native-batched mode it is
+        # reconciled through a real in-queue read instead (get_queue_entry,
+        # AB#634), and only on an affirmative `queued`; see
+        # _queue_reconcile_enqueue for every condition that must hold.
+        local _recon_json="" _recon_state="" _recon_target="" _recon_why=""
+        _recon_json="$(get_proposal "$id" 2>/dev/null)" || _recon_json=""
+        _recon_state="$(jq -r '.state // ""' <<<"$_recon_json" 2>/dev/null)" || _recon_state=""
+        _recon_target="$(jq -r '.target_branch // ""' <<<"$_recon_json" 2>/dev/null)" || _recon_target=""
         if [ "$_recon_state" = "merged" ]; then
           _queue_announce "land of ${id} exited ${rc}, but the platform shows it MERGED — recording merged, not rejected (an interrupted land after the merge completed; AB#625)"
           _queue_finish "$id" "merged" "landed on '${base}' — reconciled: the land exited ${rc} but the platform shows the proposal merged"
           landed=$((landed + 1)); continue
+        fi
+        if [ "$mode" = "native-batched" ]; then
+          if _recon_why="$(_queue_reconcile_enqueue "$id" "$base" "$rc" "$_recon_state" "$_recon_target" "$pre_queue")"; then
+            _queue_announce "enqueue of ${id} exited ${rc}, but the platform shows it IN ITS MERGE QUEUE — recording enqueued, not rejected (an interrupted land after the enqueue completed; AB#634)"
+            _queue_finish "$id" "enqueued" "$_recon_why"
+            landed=$((landed + 1)); continue
+          fi
+          _queue_eject "$id" "the forge port refused to land it (exit ${rc}) after it passed the mandatory gates; not reconciled to enqueued: ${_recon_why}" >/dev/null
+          ejected=$((ejected + 1))
+          failed=1
+          break
         fi
         _queue_eject "$id" "the forge port refused to land it (exit ${rc}) after it passed the mandatory gates" >/dev/null
         ejected=$((ejected + 1))

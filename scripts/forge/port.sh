@@ -28,13 +28,13 @@ source "${FORGE_PORT_DIR}/lib.sh"
 
 # The contract version this dispatcher implements. Must match the
 # Contract-Version line in docs/forge-port.md (validate-config.sh gates it).
-FORGE_CONTRACT_VERSION="1.2.0"
+FORGE_CONTRACT_VERSION="1.3.0"
 
 # The operations the contract declares. The normative list is the heading set in
 # docs/forge-port.md § Operation set; this registry is what the CLI dispatches,
 # and the conformance suite asserts the two agree — so an operation added to the
 # contract and not wired here fails immediately.
-_FORGE_PUBLIC_FNS="create_branch propose_change get_proposal get_checks get_reviews land_proposal get_capability get_auth_capability get_required_authority"
+_FORGE_PUBLIC_FNS="create_branch propose_change get_proposal get_queue_entry get_checks get_reviews land_proposal get_capability get_auth_capability get_required_authority"
 
 # The capability keys the contract declares (docs/forge-port.md § Capability
 # declaration). This is a registry of QUESTIONS, not of answers: every answer is
@@ -206,6 +206,41 @@ get_proposal() {
   fi
   _forge_require_adapter _adapter_get_proposal || return $?
   _adapter_get_proposal "$1"
+}
+
+# get_queue_entry <id> — is the proposal in the platform's NATIVE merge queue
+# right now? (JSON: {"id":…,"queue_state":"queued"|"not_queued"})
+#
+# Support is declared by IMPLEMENTING the operation: an adapter with no
+# per-proposal queue read omits _adapter_get_queue_entry and the caller gets
+# the reserved exit 2, never a guessed answer. The adapter is required BEFORE
+# the arguments are checked, so "not supported" is the answer on such a
+# platform however the operation is called.
+#
+# The answer is validated HERE, at the port: a caller reconciles a land it
+# cannot otherwise prove on this answer, so anything outside the vocabulary is
+# a failure, not a "probably queued".
+get_queue_entry() {
+  _forge_require_adapter _adapter_get_queue_entry || return $?
+  if [ $# -ne 1 ] || [ -z "${1:-}" ]; then
+    echo "usage: get_queue_entry <id>" >&2; return 64
+  fi
+  local out rc=0 qs aid
+  out="$(_adapter_get_queue_entry "$1")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  # An answer about a DIFFERENT proposal is not an answer about this one.
+  aid="$(jq -r '.id // "" | tostring' <<<"$out" 2>/dev/null || echo "")"
+  if [ "$aid" != "$1" ]; then
+    echo "ERROR: adapter '${FORGE_PLATFORM}' answered get_queue_entry for '${aid}', not for proposal $1" >&2
+    return 1
+  fi
+  qs="$(jq -r '.queue_state // ""' <<<"$out" 2>/dev/null || echo "")"
+  case "$qs" in
+    queued|not_queued) ;;
+    *) echo "ERROR: adapter '${FORGE_PLATFORM}' answered queue_state '${qs}' for proposal $1 (expected queued|not_queued)" >&2
+       return 1 ;;
+  esac
+  printf '%s\n' "$out"
 }
 
 # get_checks <id> — check results in the contract's vocabulary (JSON)

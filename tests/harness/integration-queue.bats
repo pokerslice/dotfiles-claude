@@ -316,6 +316,257 @@ fixture_no_native_queue()     { mock_patch '.account.plan = "free" | .account.vi
   grep -q "reconciled" <<<"$output"
 }
 
+# --- AB#634: reconciling an interrupted NATIVE-QUEUE enqueue -----------------
+#
+# A proposal handed to a native merge queue still reads `open`, so get_proposal
+# cannot tell "the enqueue happened" from "it did not". The queue reconciles to
+# `enqueued` only on an affirmative answer from get_queue_entry — a real read of
+# the simulated platform's queue-entry resource — and every other answer must
+# fail closed to the eject.
+
+# forge_copy_with <shell> — a private copy of scripts/forge whose mock adapter
+# has <shell> appended, for platforms that differ from the reference one in a
+# way no state-file knob can express (an operation the adapter does NOT
+# implement, an adapter that answers outside the vocabulary). Prints the path
+# of the copied queue.sh. The real scripts/forge is never touched.
+forge_copy_with() {
+  mkdir -p "$TMP/copy/scripts"
+  cp -R "$REPO/scripts/forge" "$TMP/copy/scripts/forge"
+  printf '%s\n' "$1" >>"$TMP/copy/scripts/forge/mock.sh"
+  printf '%s\n' "$TMP/copy/scripts/forge"
+}
+
+outcome_reason_for() {
+  bash "$QUEUE" outcomes 2>/dev/null | jq -r --arg id "$1" \
+    '[.[] | select(.id == $id) | .reason] | join(" | ")'
+}
+
+@test "AB#634: a killed land after a native-queue enqueue reconciles to enqueued via a real in-queue read" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  tip_before="$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")"
+  mock_patch '.attempts = []'
+  # The platform completes the ENQUEUE, then the land exits non-zero (a killed /
+  # timed-out integrate). The proposal still reads `open`.
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]                                  # NOT exit 4 (ejected)
+  grep -q 'mode in effect: native-batched' <<<"$output"
+  [ "$(outcome_for "$ids")" = "enqueued" ]
+  outcome_reason_for "$ids" | grep -q 'reconciled'
+  # The evidence is the platform's own call log: the enqueue reached it AND the
+  # reconcile asked the platform's queue-entry resource — not a proposal state.
+  ops="$(mock_attempt_ops)"
+  echo "calls reaching the platform: $ops"
+  grep -q 'enqueue' <<<"$ops"
+  grep -q 'get_queue_entry' <<<"$ops"
+  # Nothing is claimed beyond the enqueue: still open, still queued, no merge.
+  [ "$(bash "$PORT" get_proposal "$ids" | jq -r '.state')" = "open" ]
+  [ "$(bash "$PORT" get_queue_entry "$ids" | jq -r '.queue_state')" = "queued" ]
+  [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "$tip_before" ]
+}
+
+@test "AB#634: an unreadable in-queue answer fails closed to an eject, naming why" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  set -- $ids
+  # (a) the read AFTER the interrupted enqueue fails: the enqueue may well have
+  # happened, but nothing affirmative says so — eject.
+  bash "$QUEUE" enqueue "$1" --work-item "AB#901" >/dev/null
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 FORGE_MOCK_QUEUE_ENTRY_UNREADABLE=queued run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$1")" = "rejected" ]
+  outcome_reason_for "$1" | grep -q 'merge-queue read failed (exit'
+  # (b) the read BEFORE the land fails: an entry seen afterwards could not be
+  # attributed to this land — eject.
+  bash "$QUEUE" enqueue "$2" --work-item "AB#902" >/dev/null
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 FORGE_MOCK_QUEUE_ENTRY_UNREADABLE=1 run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$2")" = "rejected" ]
+  outcome_reason_for "$2" | grep -q 'merge-queue read failed before the land'
+}
+
+@test "AB#634: a platform that declares no in-queue read (exit 2) is never guessed — the change is ejected" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # The adapter does not implement the operation, so the PORT answers the
+  # reserved exit 2 — what azuredevops answers today.
+  forge="$(forge_copy_with 'unset -f _adapter_get_queue_entry')"
+  run bash "$forge/port.sh" get_queue_entry "$ids"
+  [ "$status" -eq 2 ]
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$forge/queue.sh" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  outcome_reason_for "$ids" | grep -q 'get_queue_entry unsupported'
+  # …and the missing read changes NOTHING on the uninterrupted path: such a
+  # platform still integrates through its native queue exactly as before.
+  echo body >"$TMP/body.md"
+  bash "$PORT" create_branch "feat/c9" --from main >/dev/null
+  id2="$(bash "$PORT" propose_change "feat/c9" --base main --title "change 9" --body-file "$TMP/body.md")"
+  bash "$forge/queue.sh" enqueue "$id2" --work-item "AB#909" >/dev/null
+  run bash "$forge/queue.sh" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(outcome_for "$id2")" = "enqueued" ]
+}
+
+@test "AB#634: an enqueue that never reached the queue is not reconciled — not_queued ejects" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # Red checks on a protected branch: the port delegates to the platform, and
+  # the platform REFUSES the enqueue (exit 1 — the platform was reached, so the
+  # in-queue read is asked, and it answers not_queued).
+  mock_patch --arg id "$ids" '.proposals[$id].checks = [{"name":"ci","verdict":"failing"}]'
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  outcome_reason_for "$ids" | grep -q 'not in the native merge queue'
+  [ "$(bash "$PORT" get_queue_entry "$ids" | jq -r '.queue_state')" = "not_queued" ]
+}
+
+@test "AB#634: a land the port REFUSED (exit 3) is never reconciled — nothing was written to reconcile" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # A reviewer vetoed it after it was queued: the port refuses before any
+  # platform write (exit 3), so there is no interrupted enqueue to look for.
+  mock_patch --arg id "$ids" '.proposals[$id].reviews = [{"reviewer":"r","verdict":"changes_requested"}]'
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  outcome_reason_for "$ids" | grep -q 'exit 3 before any platform write'
+}
+
+@test "AB#634: a proposal already in the native queue before the land is ejected, never enqueued again or credited" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # Another actor put it in the platform's queue after it was offered here.
+  mock_patch --arg id "$ids" '.proposals[$id].queue_entry = {"target_branch":"main","position":1}'
+  mock_patch '.attempts = []'
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  outcome_reason_for "$ids" | grep -q 'already in the platform.s native merge queue'
+  ops="$(mock_attempt_ops)"
+  echo "calls reaching the platform: $ops"
+  ! grep -q 'enqueue' <<<"$ops"
+}
+
+@test "AB#634: the mock reports only contract proposal states; queue membership is a separate read" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  set -- $ids
+  # One proposal through a native enqueue, one through a direct land.
+  run bash "$PORT" land_proposal "$1" --strategy squash --enqueue
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.outcome' <<<"$(echo "$output" | grep '^{')")" = "enqueued" ]
+  run bash "$PORT" land_proposal "$2" --strategy squash
+  [ "$status" -eq 0 ]
+  for id in "$1" "$2"; do
+    st="$(bash "$PORT" get_proposal "$id" | jq -r '.state')"
+    echo "proposal $id state: $st"
+    case "$st" in draft|open|merged|closed) ;; *) return 1 ;; esac
+  done
+  [ "$(bash "$PORT" get_proposal "$1" | jq -r '.state')" = "open" ]
+  [ "$(bash "$PORT" get_queue_entry "$1" | jq -r '.queue_state')" = "queued" ]
+  [ "$(bash "$PORT" get_proposal "$2" | jq -r '.state')" = "merged" ]
+  [ "$(bash "$PORT" get_queue_entry "$2" | jq -r '.queue_state')" = "not_queued" ]
+  # The platform record holds no out-of-vocabulary state anywhere.
+  [ "$(jq '[.proposals[].state | select(. != "draft" and . != "open" and . != "merged" and . != "closed")] | length' "$FORGE_MOCK_STATE")" -eq 0 ]
+  # A legacy state file still carrying the retired mock-only value is a failed
+  # read, never passed through to a caller.
+  mock_patch --arg id "$1" '.proposals[$id].state = "enqueued"'
+  run bash "$PORT" get_proposal "$1"
+  [ "$status" -ne 0 ]
+  ! grep -q '"state"' <<<"$output"
+}
+
+@test "AB#634: the port rejects an in-queue answer outside the vocabulary or about another proposal" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  forge="$(forge_copy_with '_adapter_get_queue_entry() { echo "{\"id\":\"$1\",\"queue_state\":\"probably\"}"; }')"
+  run bash "$forge/port.sh" get_queue_entry "$ids"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  grep -q "expected queued|not_queued" <<<"$output"
+  forge2="$TMP/copy2"
+  mkdir -p "$forge2" && cp -R "$REPO/scripts/forge" "$forge2/forge"
+  echo '_adapter_get_queue_entry() { echo "{\"id\":\"999\",\"queue_state\":\"queued\"}"; }' >>"$forge2/forge/mock.sh"
+  run bash "$forge2/forge/port.sh" get_queue_entry "$ids"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  grep -q "not for proposal" <<<"$output"
+}
+
+@test "AB#634: the github adapter reads PullRequest.mergeQueueEntry, and fails closed on every other shape (stubbed gh)" {
+  # NEVER the real code host: a stub `gh` is first on an exported PATH, and that
+  # is asserted before anything runs.
+  mkdir -p "$TMP/bin"
+  cat >"$TMP/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "api graphql") printf '%s\n' "$GH_STUB_GQL"; exit "${GH_STUB_RC:-0}" ;;
+esac
+echo "gh stub: unexpected call: $*" >&2
+exit 99
+EOF
+  chmod +x "$TMP/bin/gh"
+  export PATH="$TMP/bin:$PATH"
+  [ "$(command -v gh)" = "$TMP/bin/gh" ]
+  export GH_STUB_LOG="$TMP/gh.log"
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=o\nFORGE_GITHUB_REPO=r\n' >"$TMP/gh-forge.env"
+  gh_port() { FORGE_PLATFORM=github FORGE_CONFIG="$TMP/gh-forge.env" bash "$PORT" get_queue_entry "$@"; }
+
+  GH_STUB_GQL='{"data":{"repository":{"pullRequest":{"number":7,"mergeQueueEntry":{"state":"AWAITING_CHECKS"}}}}}' run gh_port 7
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.queue_state' <<<"$output")" = "queued" ]
+  grep -q 'mergeQueueEntry' "$GH_STUB_LOG"
+  grep -q 'n=7' "$GH_STUB_LOG"
+
+  GH_STUB_GQL='{"data":{"repository":{"pullRequest":{"number":7,"mergeQueueEntry":null}}}}' run gh_port 7
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.queue_state' <<<"$output")" = "not_queued" ]
+
+  # No such pull request, a GraphQL error, an answer without the field, and a
+  # failed call are FAILURES — never either answer.
+  GH_STUB_GQL='{"data":{"repository":{"pullRequest":null}}}' run gh_port 7
+  [ "$status" -ne 0 ]
+  GH_STUB_GQL='{"data":null,"errors":[{"message":"boom"}]}' run gh_port 7
+  [ "$status" -ne 0 ]
+  GH_STUB_GQL='{"data":{"repository":{"pullRequest":{"number":7}}}}' run gh_port 7
+  [ "$status" -ne 0 ]
+  GH_STUB_GQL='' GH_STUB_RC=1 run gh_port 7
+  [ "$status" -ne 0 ]
+  [ "$(grep -c 'queue_state' <<<"$output")" -eq 0 ]
+
+  # A non-numeric id never reaches the platform.
+  : >"$GH_STUB_LOG"
+  GH_STUB_GQL='{"data":{"repository":{"pullRequest":{"number":7,"mergeQueueEntry":{"state":"QUEUED"}}}}}' run gh_port 'x7'
+  [ "$status" -ne 0 ]
+  ! grep -q 'api graphql' "$GH_STUB_LOG"
+}
+
 @test "REQ-512: the gate ledger records the resolved containment mechanism (AB#625)" {
   mock_seed
   ids="$(propose_changes 1)"

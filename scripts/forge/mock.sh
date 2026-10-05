@@ -75,7 +75,7 @@ _mock_state_path() {
 _mock_seed() {
   cat <<'JSON'
 {
-  "contract_version": "1.2.0",
+  "contract_version": "1.3.0",
   "account": { "plan": "team", "visibility": "private" },
   "settings": {
     "allow_squash_merge": true,
@@ -347,6 +347,41 @@ _mockapi_proposal() {
   _mock_jq --arg id "$id" '.proposals[$id]'
 }
 
+# _mockapi_queue_entry <id> — the proposal's entry in the simulated platform's
+# NATIVE merge queue, or `null` when it has none. This is the stand-in for
+# GitHub's PullRequest.mergeQueueEntry: membership of the queue is a resource of
+# its own, NOT a proposal state — a queued proposal is still `open`, exactly as
+# it is on a real code host (AB#634).
+#
+# Test knob: FORGE_MOCK_QUEUE_ENTRY_UNREADABLE makes the service refuse the read
+# (a 5xx stands in for an outage), so a caller's fail-closed paths on an
+# unreadable answer are testable: `1` refuses every read, `queued` refuses only
+# a read of a proposal that HAS an entry (the outage begins after an enqueue).
+_mockapi_queue_entry() {
+  _mockapi_auth || return $?
+  local id="$1"
+  _mockapi_record get_queue_entry "$id"
+  local found
+  found="$(_mock_jq -r --arg id "$id" 'if .proposals[$id] then "yes" else "no" end')"
+  if [ "$found" != "yes" ]; then
+    echo "  mock-platform: no such proposal: $id" >&2
+    return 1
+  fi
+  local entry
+  entry="$(_mock_jq -c --arg id "$id" '.proposals[$id].queue_entry // null')"
+  case "${FORGE_MOCK_QUEUE_ENTRY_UNREADABLE:-}" in
+    1)
+      echo "  mock-platform: (test) 503 — the merge-queue entry could not be read" >&2
+      return 1 ;;
+    queued)
+      if [ "$entry" != "null" ]; then
+        echo "  mock-platform: (test) 503 — the merge-queue entry could not be read" >&2
+        return 1
+      fi ;;
+  esac
+  printf '%s\n' "$entry"
+}
+
 # -----------------------------------------------------------------------------
 # Landing mutex
 # -----------------------------------------------------------------------------
@@ -481,6 +516,14 @@ _mockapi_land_locked() {
     echo "  mock-platform: proposal $id is '$state', not open — refusing to land" >&2
     return 1
   fi
+  # A proposal already in the native merge queue belongs to the queue: it is
+  # neither merged around it nor enqueued a second time.
+  local queued
+  queued="$(_mock_jq -r --arg id "$id" 'if .proposals[$id].queue_entry then "yes" else "no" end')"
+  if [ "$queued" = "yes" ]; then
+    echo "  mock-platform: proposal $id is already in the merge queue — refusing to land or enqueue it again" >&2
+    return 1
+  fi
   # A platform that DECLARES required-checks enforcement must ENFORCE it.
   # Without this the simulation advertised protection it did not apply, so a
   # red merge would land here and the port's delegation path — the one that
@@ -504,22 +547,36 @@ _mockapi_land_locked() {
       return 1
     fi
   fi
-  local new_state="merged"
-  [ "$enqueue" = "1" ] && new_state="enqueued"
-  _mock_update '.proposals[$id].state = $st | .proposals[$id].strategy = $s' \
-    --arg id "$id" --arg st "$new_state" --arg s "$strategy" || return 1
+  if [ "$enqueue" = "1" ]; then
+    # An ENQUEUE leaves the proposal `open` and gives it a queue entry. It used
+    # to set state "enqueued" — a value outside get_proposal's contract
+    # vocabulary (draft|open|merged|closed) that no real code host reports, so
+    # anything reconciled against it would have been proven against a fiction
+    # (AB#625 review, AB#634). Queue membership is its own resource, read
+    # through get_queue_entry.
+    _mock_update '.proposals[$id].strategy = $s
+                  | .proposals[$id].queue_entry = {
+                      target_branch: $b,
+                      position: ([.proposals[] | select(.queue_entry != null
+                                   and .queue_entry.target_branch == $b)] | length + 1)}' \
+      --arg id "$id" --arg s "$strategy" --arg b "$landing_target" || return 1
+  else
+    _mock_update '.proposals[$id].state = "merged" | .proposals[$id].strategy = $s' \
+      --arg id "$id" --arg s "$strategy" || return 1
+  fi
   # A merge MOVES the target branch. An enqueue does not: the change is sitting
   # in the platform's queue, and a simulated platform that advanced the branch
   # on enqueue would be claiming a merge that has not happened.
   if [ "$enqueue" != "1" ] && [ -n "$landing_target" ]; then
     _mockapi_advance_branch "$landing_target"
   fi
-  # Test knob (AB#625): simulate a land INTERRUPTED after the platform completed the
-  # merge — a killed/timed-out integrate (AB#622). The merge above is real; return
-  # non-zero so the queue observes a FAILED land while the proposal is already
-  # merged, the exact race the queue's land-reconcile must resolve to "merged".
+  # Test knob (AB#625, AB#634): simulate a land INTERRUPTED after the platform
+  # completed the write — a killed/timed-out integrate (AB#622). The write above
+  # is real (a merge, or an enqueue into the native queue); return non-zero so
+  # the queue observes a FAILED land while the platform already holds the result,
+  # the race the queue's land-reconcile must resolve to "merged" / "enqueued".
   if [ "${FORGE_MOCK_LAND_FAIL_AFTER_MERGE:-}" = "1" ]; then
-    echo "  mock-platform: (test) simulating a land interrupted AFTER the merge completed" >&2
+    echo "  mock-platform: (test) simulating a land interrupted AFTER the platform completed the write" >&2
     return 137
   fi
   return 0
@@ -563,10 +620,36 @@ _adapter_get_proposal() {
   local raw rc=0
   raw="$(_mockapi_proposal "$id")" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
+  # The contract's state vocabulary is closed (docs/forge-port.md § get_proposal).
+  # A record holding anything else — e.g. the retired mock-only "enqueued" in a
+  # state file written before AB#634 — is a failed read, never passed through.
+  local st
+  st="$(jq -r '.state // ""' <<<"$raw")"
+  case "$st" in
+    draft|open|merged|closed) ;;
+    *) echo "ERROR: mock platform reports proposal $id in state '${st}', which is not in the contract vocabulary (draft|open|merged|closed)" >&2
+       return 1 ;;
+  esac
   # Expressed in the contract's vocabulary, not the platform's record shape.
   jq -n --argjson p "$raw" \
     '{id: $p.id, title: $p.title, source_branch: $p.source_branch,
       target_branch: $p.target_branch, state: $p.state, url: $p.url}'
+}
+
+# _adapter_get_queue_entry — derived from the simulated platform's queue-entry
+# resource, the way github.sh derives from PullRequest.mergeQueueEntry: an entry
+# present is `queued`, none is `not_queued`. A failed read is a failure — never
+# a guess in either direction.
+_adapter_get_queue_entry() {
+  _mock_guard_identity || return $?
+  local id="$1"
+  _mock_init || return 1
+  _mock_nowrite && { _forge_nowrite_read_refusal get_queue_entry; return $?; }
+  local entry rc=0
+  entry="$(_mockapi_queue_entry "$id")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  jq -n --arg id "$id" --argjson e "$entry" \
+    '{id: $id, queue_state: (if $e == null then "not_queued" else "queued" end)}'
 }
 
 _adapter_get_checks() {
