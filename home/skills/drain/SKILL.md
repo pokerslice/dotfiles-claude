@@ -236,6 +236,14 @@ live protected-path grant in the main checkout) — it must exist **before the
 first Edit/Write**, or the gate denies it, and the cheapest recovery from a
 denial is the logged override this design exists to prevent.
 
+While the item's writer is live (dispatched, not yet reported), the orchestrator
+does **not** `EnterWorktree`/`ExitWorktree` or otherwise move its own session:
+a specialist's shell can inherit the move, and every relative git call then
+targets the wrong checkout. Need to run something elsewhere meanwhile? Use an
+explicit path (`git -C`, `cd` inside one command), never a session switch. The
+handoff makes the writer's side of this rule explicit (`handoff.md`, `git -C
+"$workspace"`).
+
 ### 2c. Classify and dispatch
 Classify per `dispatch.md`; a **validated** `Routing` field overrides the table.
 Dispatch specialists as top-level agents with the ```handoff``` block from
@@ -276,6 +284,25 @@ shared worktree ran in-place reverts to verify falsification and left the writer
 tree mutated mid-review — an independent read must not be able to do that.)
 
 Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
+
+**Fix rounds answer classes, and are capped.** A fix-round dispatch quotes each
+finding *and* asks for its whole class; the completion report must carry
+`class_inventory` (`handoff.md`), or it is re-dispatched, not reviewed. From the
+**third** review round on, a **non-blocking** finding in a class already seen on
+this item is not given another round: file it as a follow-up item for a future
+batch, drop the tree-visible `DEFERRED:` breadcrumb (§ 1), record it in the
+proposal body, and proceed. Blocking findings are never deferred this way.
+
+**A test class a reviewer could not execute is run by the orchestrator.** When a
+review report says a class of tests did not run in the reviewer's environment
+(Docker socket denied, no cloud session, no local port bind) and a security or
+falsification claim rests on that class, the orchestrator runs those
+falsifications itself — fresh scratch copy per mutation, never the writer's
+workspace — before 2f, and the proposal body lists them as
+*orchestrator-verified*. A claim only the implementer has executed is not
+independent evidence. (LF PoC drain: 9 of 21 container-hardening mutations were
+Docker-only; neither reviewer could run them; the orchestrator's run was the only
+independent proof.)
 
 **AB#540 fix-round tier:** re-verify only the file(s) verifying the linked
 requirement, plus every `tests/**` file naming any changed script — grep-
