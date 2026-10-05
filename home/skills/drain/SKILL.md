@@ -82,12 +82,24 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    REQ-382 — missing from the installed settings for two days and ~38 merges,
    with `--check` correctly exiting 1 the entire time because nothing ran it.)
    **Resuming is not exempt.** Picking up an item already in flight (an
-   inherited worktree, an existing claim) re-runs both assertions before any
-   §2f step — `/new-wi` is not re-run, but the base must still be 0 behind
-   `origin/main` and `install.sh --check` must still exit 0; either non-zero is
-   the same systemic blocker. (Observed AB#640: the resume skipped this, so a
-   runtime-projection mismatch surfaced only at integrate, after six review
-   rounds.)
+   inherited worktree, an existing claim) re-asserts, before any §2f step —
+   each in the checkout it is about, **never the item worktree** (a track
+   branch is legitimately behind main and may hold uncommitted work):
+   - **base currency, in the drain's primary checkout on the default branch**,
+     exactly as above: `git fetch origin && git rev-list --count
+     HEAD..origin/main` is **0**;
+   - **runtime currency, in the checkout the runtime is projected FROM** —
+     `$HARNESS` (§ Ports), which need not be the repo being drained: `bash
+     "$HARNESS/scripts/install.sh" --check` exits **0**, **and** `git -C
+     "$HARNESS" status --porcelain` is empty with no `MERGE_HEAD` or
+     `rebase-*` in progress. `--check` alone is not enough: it counts only
+     ignored entries, so a modified tracked hook in that checkout runs live
+     unseen.
+
+   Any of these failing is the same systemic blocker. (Observed AB#640: the
+   runtime was projected from a second clone, `~/git/dotfiles-mui`, while the
+   drain ran in a `dotfiles-claude` worktree; the resume skipped these checks,
+   so the mismatch surfaced only at integrate, after six review rounds.)
 2. **Resolve the mode ladder** — `board.env` ⇒ board mode; else
    `docs/exec-plan.md` ⇒ file mode; else ephemeral, **invalid when
    `.claude/gate.json` declares protected paths** (a protected edit needs a
@@ -297,9 +309,12 @@ re-opens 2c-2e for the fix — never a silent patch onto the branch being
 published. Push first, propose second; `propose_change` cannot see commits that
 exist only in the worktree. **Then wait for the checks — do not enqueue until
 `bash "$FORGE" get_checks "$proposal_id"` reports `.verdict` `passing`.**
-`pending` (and `none`, which is what CI-not-started-yet looks like) is waited
-on, never read as passing; `failing` is a red bar ⇒ back to 2c, never something
-to queue; an unreadable result is not a pass. (Observed AB#640 / PR 152: the
+`pending` and `none` (what CI-not-started-yet looks like) are **polled**, never
+read as passing — and the poll is **bounded** (`change-flow.md` § Publishing,
+step 5): a verdict still `pending`/`none` at the deadline (a broken policy, a
+workflow that never triggered) is a **STOP handed to the operator, never a
+pass**. `failing` is a red bar ⇒ back to 2c, never something to queue; an
+unreadable result is not a pass. (Observed AB#640 / PR 152: the
 queue gated it twice, ~25 min, while its required `quality` check was already
 red, then ejected it at land.) Then **enqueue** the proposal and run `bash
 scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's

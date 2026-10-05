@@ -203,15 +203,28 @@ git -C "$WS" push -u origin "$branch"
 # 4. propose, with an explicit base and the body in a FILE
 bash "$FORGE" propose_change "$branch" --base "$base" --title "$title" --body-file "$body_file"
 
-# 5. WAIT for the checks. Step 6 does not run until the verdict is passing:
-#    pending (and none — CI not started yet) is waited on, never a pass;
-#    failing is a red bar => back to 2c, not into the queue; an unreadable
-#    result is not a pass either. Capture, then test — never gate on a pipe.
-#    (Observed AB#640 / PR 152: enqueued while its required `quality` check was
-#    already red, gated twice (~25 min), ejected at land.)
-checks_json="$(bash "$FORGE" get_checks "$proposal_id")" || exit 1
-verdict="$(jq -r '.verdict' <<<"$checks_json")"
-[ "$verdict" = passing ] || exit 1   # pending/none: re-poll; failing: back to 2c
+# 5. WAIT for the checks — a BOUNDED poll. Step 6 does not run until the
+#    verdict is passing. pending and none (none is what "CI not started yet"
+#    looks like right after propose) are re-polled until the deadline; still
+#    pending/none then (a broken policy, a never-triggered workflow) is a STOP
+#    for the operator, never a pass. failing is a red bar => back to 2c, not
+#    into the queue; anything unreadable is not a pass. Capture, then test —
+#    never gate on a pipe. (Observed AB#640 / PR 152: enqueued while its
+#    required `quality` check was already red, gated twice (~25 min), ejected
+#    at land.)
+deadline=$(( $(date +%s) + ${CHECKS_WAIT_SECS:-1800} ))
+while :; do
+  checks_json="$(bash "$FORGE" get_checks "$proposal_id")" || exit 1
+  verdict="$(jq -r '.verdict // "unreadable"' <<<"$checks_json")"
+  case "$verdict" in
+    passing) break ;;
+    pending|none)
+      [ "$(date +%s)" -lt "$deadline" ] || { echo "STOP: checks still $verdict after the wait — hand to the operator" >&2; exit 1; }
+      sleep 30 ;;
+    failing) echo "red bar: back to 2c" >&2; exit 1 ;;
+    *) echo "unreadable verdict '$verdict' — not a pass" >&2; exit 1 ;;
+  esac
+done
 bash "$FORGE" get_reviews "$proposal_id"
 
 # 6. OFFER the change to the integration queue. It refuses a reviewer's veto,
@@ -373,7 +386,9 @@ invent a stricter code-host bar: on a repository whose ruleset requires zero
 approving reviews every change reports `none`, and refusing those would block
 everything while enforcing a review nobody configured. The mandatory review in
 this process is the **local 2e battery** that runs before the change is
-proposed at all.
+proposed at all. Checks are not part of this eligibility: they are **waited on
+before enqueue** (§ Publishing, step 5), and `enqueue` itself gates on reviews
+only.
 
 **Overriding a review on evidence is recorded, never silent.** A `reviewer`
 REQUEST-CHANGES can rest on a factual error (observed: a claim that Stories never
