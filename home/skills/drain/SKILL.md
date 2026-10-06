@@ -242,8 +242,12 @@ checkout to run its own commands: a specialist's shell can inherit the move, and
 its relative git calls then target the wrong checkout. Need to run something
 elsewhere meanwhile? Use an explicit path (`git -C <literal path>`, `cd` inside
 one command). Entering a **new** track's worktree for its own dispatch is §2b
-itself and stays allowed. The writer's side is `handoff.md`'s `git -C
-"$workspace"` rule; the backstops are 2d's re-run and 2f's clean-clone bar.
+itself and stays allowed <!-- DEFERRED: AB#713 --> (accepted with operator
+sign-off, 2026-10-06; explicit-path track worktrees are AB#713). Teardown of a
+finished item (§2g, §3) removes its marker immediately but defers the
+`ExitWorktree` until no other writer is live. The writer's side is
+`handoff.md`'s `git -C "$workspace"` rule; the backstops are 2d's re-run and 2f's
+clean-clone bar.
 
 ### 2c. Classify and dispatch
 Classify per `dispatch.md`; a **validated** `Routing` field overrides the table.
@@ -296,7 +300,10 @@ blocking. From the **third** review round on:
   gets no further round. The writer adds the `DEFERRED: AB#NNN` breadcrumb
   (§ 1) inside the item's `target_files` as part of that same fix dispatch — so
   the reviewed tip is the pushed tip — and the follow-up item and the deferral
-  are recorded in the proposal body;
+  are recorded in the proposal body. When the deferrable finding is that round's
+  only finding, the breadcrumb is a separate commit after the last review: the
+  drain verifies its diff is comment-only before 2f, and 2f's full bar still runs
+  on it;
 - deferring **any** security-reviewer finding, at any severity, needs the
   operator's explicit sign-off at that point — no silent deferral;
 - a **blocking** finding in an already-seen class is a STOP for the item: hand it
