@@ -291,9 +291,13 @@ HOOK_PROJECTION_MIN=5
 # symbolic-ref, config --get, check-ref-format, cat-file -e / blob (never
 # --textconv / --filters), ls-tree, hash-object --no-filters. None of these
 # refreshes the index or diffs, so diff.external / textconv / filter drivers /
-# hooks are not reachable; fsmonitor and the untracked cache are disabled
-# anyway, the pager is off, and hooksPath points nowhere, so a future edit that
-# adds an index-touching call does not silently reopen the hole.
+# hooks are not reachable. fsmonitor and the untracked cache are disabled too,
+# the pager is off and hooksPath points nowhere — but those flags do NOT make an
+# index-touching command safe: clean/smudge FILTERS are named per attribute and
+# cannot be switched off this way (measured: a `git status` through this wrapper
+# still ran a planted filter.<x>.clean). Never add status/diff/add/checkout or
+# any other index-refreshing call to the judgment; the test "nothing from the
+# projection source is executed" goes red if one is.
 _hook_git() {
   env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
