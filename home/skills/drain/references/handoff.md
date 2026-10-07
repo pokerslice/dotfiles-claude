@@ -140,7 +140,14 @@ branch:          <the item's branch>
 ```
 
 `workspace` and `branch` are mandatory for any file-mutating dispatch — they are
-what make the isolation rule below checkable rather than aspirational.
+what make the isolation rule below checkable rather than aspirational. After the
+isolation check below — which stays **cwd-relative on purpose**, because it is
+the detector for a moved cwd — every git command a specialist runs names the
+workspace explicitly: `git -C "$workspace" …`, never the shell's cwd. A session
+can move under a live writer, and a bare `git archive HEAD` then reads the wrong
+checkout (LF PoC drain, 2026-10-05: a fix round's falsification extract briefly
+came from `main`; the 2d re-run and 2f clean-clone bar are the backstops that
+would catch a wrong-tree commit, not this rule).
 
 ## Specialist → drain: the `completion-report` block
 
@@ -152,8 +159,24 @@ verify_command: <exact command>
 verify_result:  pass | fail
 verifies:       [REQ-<id>, ...]   # from @verifies annotations on the tests
 test_evidence:  <output summary>
+class_inventory: <fix rounds only — see below>
 notes:          <anything the drain must know>
 ```
+
+**`class_inventory` is required on every fix round** (a dispatch that answers
+review findings). For each finding, it names the finding's *class* and lists
+every instance of that class in the change — each with its disposition (fixed,
+not-applicable + why) — not only the instance the reviewer quoted. A literal
+placeholder, or one instance per class, is not an inventory. Process step: the
+orchestrator checks the inventory against the findings it dispatched before it
+sends the fix to confirm review, and re-dispatches when it is missing or covers
+only the quoted instances. This is orchestrator-checked today, not script-checked
+— <!-- DEFERRED: AB#709 --> the gate (a `round:`/`finding_ids:` handoff pair and
+`scripts/drain/check-completion-report.sh`) is AB#709. (LF PoC drain,
+2026-10-02..05: three protected items took 3–4 review rounds each on a single
+class — schema `$ref` forms, module-file-only assertions, in-container probes —
+because each round fixed the quoted instance. The round dispatched with an
+explicit exec-call inventory closed its class.)
 
 `status: done` with `verify_result: fail` is not a valid report. So is a report
 whose `changed_files` exceed the handoff's `target_files` — see scope discipline.

@@ -270,6 +270,40 @@ gated behind explicit human approval via `permissions.ask` — see
 `docs/security.md` § "Enforced approval for high-risk actions" for the
 gate list, escalation sequence, and the routine actions that stay autonomous.
 
+**Mock forge with no remote: the default-branch mirror is an operator step.**
+This applies only when `forge.env` declares `FORGE_PLATFORM=mock` **and** `git
+remote` is empty. Mock with a remote configured is a misconfiguration — STOP and
+report it, never take this path; any non-mock platform with no remote hits the
+existing STOP above. In that one case the proposal is landed on the mock forge
+(`queue.sh outcomes` reports `merged`, or — in a repo that ships no `queue.sh` —
+the mock forge's land outcome is `landed`), and the default branch is then
+advanced by a local squash-and-fast-forward mirror. That fast-forward **is** a
+merge to the default branch, so it belongs to the operator like every other
+merge to main: the drain never runs it (an auto-mode classifier denies it as a
+CI bypass, and is right to). The drain writes the commit message to a file and
+hands the operator this command, with every `<…>` filled in literally:
+
+```sh
+git switch -c land/<slug> <default> && git merge --squash <reviewed-sha> \
+  && git commit -F <message-file> && git switch <default> \
+  && git merge --ff-only land/<slug> && git branch -d land/<slug>
+```
+
+Squash the **reviewed SHA**, never the branch name (a later push to the branch
+must not ride along), and take the message from a file, never an item title
+pasted into argv. Then the item STOPs — it is handed to the operator, not waited
+on, and under `--auto` it is reported as *landed on the forge, mirror pending*.
+The STOP keeps the item's claim (state stays `InDevelopment`) and its marker, and
+holds every later item in the same track (they build on the unmirrored result);
+it is **not** the §3 blocked-item release — the change has already landed on the
+forge, so the item is never returned to `New`. Write-back (§ 2g) resumes only
+once the drain has itself confirmed `git diff <reviewed-sha> <default> -- <files>`
+is empty, where `<files>` is `git diff --name-only <base> <reviewed-sha>` — taken
+from git, never from the completion report's `changed_files` — so the check is
+scoped to the item's own files and another track's advance of the default branch
+does not stall it. (LF PoC drain, 2026-10-04/05: the drain attempted both mirrors itself, was
+denied both times, and stalled mid-item.)
+
 **The one sanctioned force-push is a track rebase.** A track's items build on
 each other (`parallel.md` § Inside a track), so re-basing a track branch onto an
 advanced base and force-pushing it is the single expected force-push in this
