@@ -229,6 +229,130 @@ hook_current_branch() {
   git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null
 }
 
+# --- runtime currency (AB#698 / REQ-710) -------------------------------------
+#
+# hook_runtime_currency <src> <int> — is the runtime projected from checkout
+# <src> current against the default branch of repository <int>?
+#
+#   0  current         1  stale         2  could not be determined
+#
+# HOOK_CURRENCY_REASON says why (names <src> and what differs). The ONE
+# implementation of the judgment: the merge-to-main gate
+# (gate-runtime-currency.sh) calls it, and the drain's resume preflight
+# (home/skills/drain/SKILL.md § 0) invokes it rather than restating it.
+#
+# Current means ALL of:
+#   * for every path <src>'s own `scripts/install.sh --print-projection` lists,
+#     the object id at <src>'s HEAD equals the one at <int>'s LOCAL
+#     refs/remotes/origin/<default>. Object ids are content hashes, so they
+#     compare across clones; a worktree shares its clone's refs. Nothing is
+#     fetched — the judgment is offline and only as fresh as that local ref.
+#   * <src> has no uncommitted (or untracked) change under those paths: the
+#     links point at the working tree, not at HEAD.
+#   * <src>'s own `scripts/install.sh --check` exits 0 (the links themselves).
+#
+# Every script run here is <src>'s, never <int>'s. <src> is where the RUNNING
+# hooks live, so executing its install.sh adds no trust the hooks did not
+# already have; <int> holds the change being judged, and nothing from it may
+# decide the judgment. A failed git call, a missing ref or an unresolvable path
+# is 2, never 0 — an undeterminable runtime is not assumed current.
+HOOK_CURRENCY_REASON=""
+# shellcheck disable=SC2034  # HOOK_CURRENCY_REASON is read by the callers
+hook_runtime_currency() {
+  local src="$1" int="$2"
+  local proj branch base line p excl x a b chk dirty
+  local differs="" problems=""
+  local specs=() exs=()
+  HOOK_CURRENCY_REASON=""
+
+  if [ -z "$src" ] || [ ! -f "$src/scripts/install.sh" ]; then
+    HOOK_CURRENCY_REASON="runtime currency could not be determined: projection source '${src:-<unresolved>}' has no scripts/install.sh"
+    return 2
+  fi
+  if ! git -C "$src" rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null 2>&1; then
+    HOOK_CURRENCY_REASON="runtime currency could not be determined: projection source $src has no resolvable HEAD"
+    return 2
+  fi
+  proj="$(bash "$src/scripts/install.sh" --print-projection </dev/null 2>/dev/null)" || proj=""
+  if [ -z "$proj" ]; then
+    HOOK_CURRENCY_REASON="runtime currency could not be determined: $src/scripts/install.sh --print-projection listed nothing"
+    return 2
+  fi
+  branch="$(hook_default_branch "$int")" || branch=""
+  [ -n "$branch" ] || branch=main
+  base="refs/remotes/origin/$branch"
+  if ! git -C "$int" rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
+    HOOK_CURRENCY_REASON="runtime currency could not be determined: $int has no local origin/$branch to compare the projection source $src with"
+    return 2
+  fi
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    p="${line%%|*}"
+    excl=""
+    case "$line" in *'|'*) excl="${line#*|}" ;; esac
+    [ -n "$p" ] || continue
+    if [ -z "$excl" ]; then
+      a="$(git -C "$src" rev-parse --verify --quiet "HEAD:$p" 2>/dev/null)" || a=""
+      b="$(git -C "$int" rev-parse --verify --quiet "$base:$p" 2>/dev/null)" || b=""
+    else
+      a="$(_hook_ls_tree_except "$src" "HEAD:$p" "$excl")" || a=""
+      b="$(_hook_ls_tree_except "$int" "$base:$p" "$excl")" || b=""
+    fi
+    if [ -z "$a" ] || [ -z "$b" ]; then
+      HOOK_CURRENCY_REASON="runtime currency could not be determined: '$p' does not resolve at both $src HEAD and $int origin/$branch"
+      return 2
+    fi
+    [ "$a" = "$b" ] || differs="$differs${differs:+, }$p"
+    specs+=("$p")
+    read -r -a exs <<<"$excl"
+    for x in ${exs[@]+"${exs[@]}"}; do
+      specs+=(":(exclude)$p/$x")
+    done
+  done <<<"$proj"
+
+  if ! dirty="$(git -C "$src" status --porcelain -- ${specs[@]+"${specs[@]}"} 2>/dev/null)"; then
+    HOOK_CURRENCY_REASON="runtime currency could not be determined: git status failed in projection source $src"
+    return 2
+  fi
+
+  [ -n "$differs" ] && problems="differs from origin/$branch in: $differs"
+  if [ -n "$dirty" ]; then
+    dirty="$(printf '%s\n' "$dirty" | head -n 3 | sed 's/^...//' | tr '\n' ' ')"
+    problems="$problems${problems:+; }uncommitted changes to projected content: ${dirty% }"
+  fi
+  if ! chk="$(bash "$src/scripts/install.sh" --check </dev/null 2>&1)"; then
+    chk="$(printf '%s\n' "$chk" | sed -n 's/^  - //p' | head -n 1)"
+    problems="$problems${problems:+; }projection links out of sync (install.sh --check fails${chk:+: $chk})"
+  fi
+
+  if [ -n "$problems" ]; then
+    HOOK_CURRENCY_REASON="the runtime projected from $src is STALE against origin/$branch of $int — $problems"
+    return 1
+  fi
+  HOOK_CURRENCY_REASON="the runtime projected from $src is current against origin/$branch of $int"
+  return 0
+}
+
+# _hook_ls_tree_except <repo> <tree-ish> <space-separated names> — the tree's
+# listing (mode, type, object id, name) minus the named top-level entries.
+# Content-addressed like a tree id, so it compares across clones; used for a
+# directory projected all-but-some (scripts/forge minus queue.sh). Non-zero when
+# the tree does not resolve or lists nothing.
+_hook_ls_tree_except() {
+  local repo="$1" tree="$2" excl=" $3 " out l name kept=""
+  out="$(git -C "$repo" ls-tree "$tree" 2>/dev/null)" || return 1
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    name="${l#*	}"
+    case "$excl" in *" $name "*) continue ;; esac
+    kept="$kept$l
+"
+  done <<<"$out"
+  [ -n "$kept" ] || return 1
+  printf '%s' "$kept"
+}
+
 # Longest field values written to the evidence log. A record has to be ONE
 # write(2): concurrent hooks append to the same file, and an oversized line gets
 # split by the kernel, interleaving with — and destroying — neighbouring

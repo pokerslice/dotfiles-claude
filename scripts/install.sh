@@ -13,10 +13,17 @@
 #   bash scripts/install.sh --dry-run    print every action, change nothing
 #   bash scripts/install.sh --check      verify only, non-zero exit on drift
 #   bash scripts/install.sh --no-mcp     skip MCP server registration
+#   bash scripts/install.sh --print-projection
+#                                        print the repo paths the runtime is
+#                                        projected from, change nothing
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLAUDE_DIR="$HOME/.claude"
+# This script's own repo-relative path. Derived, not spelled, because
+# --print-projection lists it: the projection DEFINITION is projected content
+# too (see print_projection).
+INSTALL_SELF_REL="$(basename "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")/$(basename "${BASH_SOURCE[0]}")"
 
 MODE=apply
 DO_MCP=1
@@ -26,8 +33,9 @@ for arg in "$@"; do
     --dry-run) MODE=dry-run ;;
     --check)   MODE=check ;;
     --no-mcp)  DO_MCP=0 ;;
+    --print-projection) MODE=print-projection ;;
     -h|--help)
-      sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -84,6 +92,11 @@ boards|scripts/boards
 templates|templates
 MAP
 }
+
+# Skills are projected per skill (see project_tree), all from this directory.
+SKILLS_SRC_REL='home/skills'
+# The shared settings source render_settings merges into ~/.claude/settings.json.
+SETTINGS_BASE_REL='home/settings.base.json'
 
 # ── Forge-port projection (AB#639 / REQ-635) ─────────────────────────────────
 # The forge port is what a drain uses to propose a change. Onboarded projects
@@ -216,6 +229,33 @@ forge_port_file_set() {
     set="$set$name "
   done < <(forge_port_files)
   printf '%s' "$set"
+}
+
+# ── --print-projection (AB#698 / REQ-710) ────────────────────────────────────
+# The repo paths whose committed content IS the runtime, one per line:
+#
+#   <repo-relative path>[|<space-separated top-level names NOT projected>]
+#
+# This is what the merge-to-main runtime-currency gate compares, tree id for
+# tree id, against the integrating repo's default branch (home/hooks/lib.sh
+# hook_runtime_currency). It is DERIVED from the projection definitions above
+# rather than restated anywhere else, so a new projection cannot be added
+# without the gate comparing it. Coarser than the links on purpose: skills are
+# compared as the whole skills directory, so a skill ADDED on the default branch
+# is a difference even though this checkout has no link for it yet. The rendered
+# settings' source and this script itself are listed too: a changed base or a
+# changed projection definition is a stale runtime just as a changed hook is.
+# Pure — touches nothing.
+print_projection() {
+  local link target
+  while IFS='|' read -r link target; do
+    [ -n "$target" ] || continue
+    printf '%s\n' "$target"
+  done < <(projections)
+  printf '%s\n' "$SKILLS_SRC_REL"
+  printf '%s|%s\n' "$FORGE_SRC_REL" "$FORGE_NOT_PROJECTED"
+  printf '%s\n' "$SETTINGS_BASE_REL"
+  printf '%s\n' "$INSTALL_SELF_REL"
 }
 
 # Runtime entries are exactly the git-ignored ones. Ask git rather than
@@ -397,11 +437,11 @@ project_tree() {
   # Skills are linked per-skill rather than as one directory so a machine can
   # keep local-only skills in ~/.claude/skills alongside the shared ones.
   do_apply && mkdir -p "$CLAUDE_DIR/skills"
-  for entry in "$REPO_DIR"/home/skills/*/; do
+  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*/; do
     [ -d "$entry" ] || continue
     local name
     name="$(basename "$entry")"
-    link_to "$CLAUDE_DIR/skills/$name" "$REPO_DIR/home/skills/$name"
+    link_to "$CLAUDE_DIR/skills/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
   done
 
   project_forge_port
@@ -535,7 +575,7 @@ render_settings() {
   jq -S -n --arg note "$GENERATED_NOTE" \
     --arg home "$HOME" \
     --argjson allow "$MACHINE_KEY_ALLOWLIST" \
-    --slurpfile base "$REPO_DIR/home/settings.base.json" \
+    --slurpfile base "$REPO_DIR/$SETTINGS_BASE_REL" \
     --slurpfile machine "$machine_src" \
     '
      def abshome: if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end;
@@ -792,10 +832,10 @@ check_projection() {
   done < <(projections)
 
   local entry name
-  for entry in "$REPO_DIR"/home/skills/*/; do
+  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*/; do
     [ -d "$entry" ] || continue
     name="$(basename "$entry")"
-    check_link "$CLAUDE_DIR/skills/$name" "$REPO_DIR/home/skills/$name"
+    check_link "$CLAUDE_DIR/skills/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
   done
 
   # A skill removed from home/skills/ leaves a dangling link behind, since
@@ -889,7 +929,7 @@ check_projection() {
 # Asserted against home/settings.base.json rather than a hardcoded list so it
 # tracks the base automatically.
 check_rendered_policy() {
-  local out="$1" base="$REPO_DIR/home/settings.base.json"
+  local out="$1" base="$REPO_DIR/$SETTINGS_BASE_REL"
   local missing
 
   missing="$(jq -r --slurpfile b "$base" \
@@ -1177,6 +1217,11 @@ deprecation_notice() {
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 main() {
+  if [ "$MODE" = print-projection ]; then
+    print_projection
+    return 0
+  fi
+
   say "dotfiles-claude install ($MODE)"
   say "  repo:    $REPO_DIR"
   say "  runtime: $CLAUDE_DIR"

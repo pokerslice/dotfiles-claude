@@ -157,10 +157,12 @@ else
   # green — exfiltration is a Read problem, but tampering is a Write one and was
   # ungated. Add the entry here whenever you add it to the base.
   #
-  # The last six entries protect the governance layer's own state: the generated
+  # The six entries after .claude.json protect the governance layer's own state: the generated
   # settings.json (which wires the hooks up), the installed hooks themselves, and
   # the evidence log. Without them a single ungated Edit disables every gate in
-  # this repo, and the log that would have recorded it.
+  # this repo, and the log that would have recorded it. The final two keep the
+  # agent from minting its own single-use bypass of the runtime-currency gate
+  # (AB#698 / REQ-711) — the Operator creates that file, outside the agent.
   while IFS= read -r want; do
     if jq -e --arg w "$want" '.permissions.deny | index($w)' "$base" >/dev/null 2>&1; then
       echo "ok:   $base denies $want"
@@ -191,6 +193,8 @@ Write(//**/.claude/hooks/**)
 Edit(//**/.claude/hooks/**)
 Write(//**/.claude/gate-log.jsonl)
 Edit(//**/.claude/gate-log.jsonl)
+Write(//**/.claude/gate-override.json)
+Edit(//**/.claude/gate-override.json)
 DENY
 
   while IFS= read -r want; do

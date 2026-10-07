@@ -3,6 +3,8 @@
 # @verifies REQ-479
 # @verifies REQ-480
 # @verifies REQ-550
+# @verifies REQ-710
+# @verifies REQ-711
 #
 # Fixture-level coverage of the Phase 3 governance hooks. Each case is a piece
 # of hook-contract JSON on stdin and an exit code out: 0 allows the tool call,
@@ -12,6 +14,10 @@
 # REQ-479 — every gate decision that blocks or bypasses work leaves evidence
 # REQ-480 — the default branch is protected from direct changes
 # REQ-550 — a workspace has ONE writer at a time (the marker's `runner`)
+# REQ-710 — no governed merge while the runtime, judged at its projection
+#           source, does not match the default branch
+# REQ-711 — the runtime-currency bypass is Operator-created, single-use,
+#           expiring and recorded
 #
 # The requirement-tagged suites under tests/requirements/ are authored
 # separately; these are the mechanism's own fixtures.
@@ -1394,65 +1400,291 @@ git commit -m '$pad' end
 EOF
 }
 
-# --- AB#629: runtime-currency gate on the merge-to-main action ---------------
+# --- AB#629 / AB#698: runtime-currency gate on the merge-to-main action ------
+#
+# REQ-710 — the runtime is judged at the checkout it is PROJECTED FROM, against
+#           the integrating repo's LOCAL origin/<default>, offline, and never by
+#           code from the change being merged.
+# REQ-711 — its bypass is an Operator-created, single-use, expiring, recorded
+#           file; the agent cannot create it, and no inline setting replaces it.
+#
+# The fixtures build a minimal REAL harness (the hook, lib.sh and install.sh
+# under test, copied from this tree), publish it to a bare "origin", clone it as
+# the projection source $SRC, and project $SRC into the throwaway $HOME with
+# its own install.sh. The hook is then invoked through $HOME/.claude/hooks —
+# the symlink Claude Code runs — so the projection source is resolved exactly
+# as it is in a session.
 
+# Direct invocation of THIS tree's hook (no projection) — for cases that never
+# reach a judgment.
 currency_gate() {  # currency_gate <cwd> <command>
   printf '{"tool_name":"Bash","tool_input":{"command":%s},"cwd":"%s"}' \
     "$(jq -Rn --arg c "$2" '$c')" "$1" | "$HOOKS/gate-runtime-currency.sh"
 }
 
-# A repo whose scripts/install.sh --check exit code is controlled by $INSTALL_CHECK_RC.
-_currency_repo() {
-  local R="$1"
-  mkdir -p "$R/scripts/forge"
-  git -C "$R" init -q; git -C "$R" config user.email t@t; git -C "$R" config user.name t
-  printf '#!/usr/bin/env bash\n[ "$1" = "--check" ] && exit "${INSTALL_CHECK_RC:-0}"\nexit 0\n' >"$R/scripts/install.sh"
-  printf '#!/usr/bin/env bash\necho stub queue\n' >"$R/scripts/forge/queue.sh"
-  chmod +x "$R/scripts/install.sh" "$R/scripts/forge/queue.sh"
-  git -C "$R" add -A; git -C "$R" commit -qm base
+# The PROJECTED hook — the code path a session actually runs.
+currency_hook() {  # currency_hook <cwd> <command> [hook]
+  printf '{"tool_name":"Bash","tool_input":{"command":%s},"cwd":"%s"}' \
+    "$(jq -Rn --arg c "$2" '$c')" "$1" | "${3:-$HOME/.claude/hooks/gate-runtime-currency.sh}"
+}
+
+_clone() {  # _clone <from> <to>
+  git clone -q "$1" "$2"
+  git -C "$2" config user.email t@t; git -C "$2" config user.name t
+  git -C "$2" config commit.gpgsign false
+}
+
+# Sets UP (bare origin) and SRC (the projection source, projected into $HOME).
+_harness_fixture() {
+  local seed="$WORK/seed"
+  mkdir -p "$seed/home/hooks" "$seed/home/agents" "$seed/home/skills/s1" \
+    "$seed/scripts/boards" "$seed/scripts/forge" "$seed/scripts/git-hooks" \
+    "$seed/templates" "$seed/docs"
+  cp "$HOOKS/lib.sh" "$HOOKS/gate-runtime-currency.sh" "$seed/home/hooks/"
+  cp "$REPO_ROOT/scripts/install.sh" "$seed/scripts/install.sh"
+  printf '# fixture\n' >"$seed/home/CLAUDE.md"
+  printf 'agent v1\n' >"$seed/home/agents/a.md"
+  printf -- '---\nname: s1\ndescription: fixture\n---\n' >"$seed/home/skills/s1/SKILL.md"
+  printf '{"permissions":{"deny":[]},"hooks":{"PreToolUse":[]}}\n' >"$seed/home/settings.base.json"
+  printf '{}\n' >"$seed/home/settings.machine.example.json"
+  printf '#!/usr/bin/env bash\n' >"$seed/scripts/boards/port.sh"
+  printf '#!/usr/bin/env bash\n' >"$seed/scripts/forge/port.sh"
+  printf '#!/usr/bin/env bash\necho queue\n' >"$seed/scripts/forge/queue.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$seed/scripts/git-hooks/pre-commit"
+  chmod +x "$seed"/home/hooks/*.sh "$seed"/scripts/*.sh "$seed"/scripts/*/*.sh "$seed/scripts/git-hooks/pre-commit"
+  printf 't\n' >"$seed/templates/t.md"
+  printf 'notes v1\n' >"$seed/docs/notes.md"
+  : >"$seed/secrets.env.example"
+  git init -q -b main "$seed"
+  git -C "$seed" config user.email t@t; git -C "$seed" config user.name t
+  git -C "$seed" config commit.gpgsign false
+  git -C "$seed" add -A; git -C "$seed" commit -qm base
+  UP="$WORK/up.git"
+  git clone -q --bare "$seed" "$UP"
+  SRC="$WORK/src"
+  _clone "$UP" "$SRC"
+  ( cd / && bash "$SRC/scripts/install.sh" --no-mcp ) >"$WORK/install.out" 2>&1 \
+    || { cat "$WORK/install.out"; return 1; }
+  bash "$SRC/scripts/install.sh" --check >"$WORK/check.out" 2>&1 \
+    || { cat "$WORK/check.out"; return 1; }
+}
+
+# Publish a commit to the origin from a scratch clone: <path> <content|--delete>.
+_advance_origin() {
+  local P="$WORK/pusher"
+  [ -d "$P" ] || _clone "$UP" "$P"
+  git -C "$P" pull -q
+  if [ "$2" = "--delete" ]; then git -C "$P" rm -rq "$1"; else printf '%s\n' "$2" >"$P/$1"; fi
+  git -C "$P" add -A; git -C "$P" commit -qm "advance $1"
+  git -C "$P" push -q origin HEAD
+}
+
+# A worktree (the change being merged) of a clone: <clone> <worktree>.
+_change_worktree() {
+  git -C "$1" worktree add -q -b "feat/x$RANDOM" "$2"
+  printf 'notes v2\n' >"$2/docs/notes.md"
+  git -C "$2" add -A; git -C "$2" commit -qm change
+}
+
+# Operator-style authorization: <gate> <reason> <seconds from now>.
+_override_file() {
+  mkdir -p "$HOME/.claude"
+  jq -n --arg g "$1" --arg r "$2" --argjson s "$3" \
+    '{gate:$g, reason:$r, expires:((now+$s)|strftime("%Y-%m-%dT%H:%M:%SZ"))}' \
+    >"$HOME/.claude/gate-override.json"
+}
+
+INTEGRATE="bash scripts/forge/queue.sh integrate"
+
+# (Regression guard, not falsification evidence: AB#629's judgment allowed this
+# case too.)
+@test "REQ-710: a current runtime merges from the projection source itself" {
+  _harness_fixture
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-479 AB629: refuses 'queue.sh integrate' when install.sh --check is stale" {
-  local R="$WORK/repo"; _currency_repo "$R"
-  export INSTALL_CHECK_RC=1
-  run currency_gate "$R" "bash scripts/forge/queue.sh integrate"
+@test "REQ-710: a current runtime merges from a worktree of the projection source" {
+  _harness_fixture
+  _change_worktree "$SRC" "$WORK/wt"
+  run currency_hook "$WORK/wt" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a current runtime merges from a worktree of a different clone" {
+  _harness_fixture
+  _clone "$UP" "$WORK/other"
+  _change_worktree "$WORK/other" "$WORK/wt"
+  run currency_hook "$WORK/wt" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  # The integrating repo's own install.sh --check FAILS (nothing is projected
+  # from it) — the AB#629 judgment refused exactly this case.
+  run bash "$WORK/wt/scripts/install.sh" --check
+  [ "$status" -ne 0 ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a stale runtime behind the default branch is refused, naming the source and subtree" {
+  _harness_fixture
+  _clone "$UP" "$WORK/other"
+  _advance_origin home/agents/a.md "agent v2"
+  git -C "$WORK/other" pull -q
+  _change_worktree "$WORK/other" "$WORK/wt"
+  run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
   [[ "$output" == *STALE* ]]
-  run grep -c '"hook":"gate-runtime-currency"' "$LOG"; [ "$output" = "1" ]
+  [[ "$output" == *"$SRC"* ]]
+  [[ "$output" == *"differs from origin/main in: home/agents"* ]]
+  run grep -c '"event":"deny"' "$LOG"; [ "$output" = "1" ]
 }
 
-@test "AB629: allows 'queue.sh integrate' when install.sh --check is clean" {
-  local R="$WORK/repo"; _currency_repo "$R"
-  export INSTALL_CHECK_RC=0
-  run currency_gate "$R" "bash scripts/forge/queue.sh integrate"
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a stale runtime with uncommitted projected changes is refused, naming the source" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"$SRC"* ]]
+  [[ "$output" == *"uncommitted changes to projected content: home/agents/a.md"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a stale runtime whose projection links are out of sync is refused, naming the source" {
+  _harness_fixture
+  rm "$HOME/.claude/agents"
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"$SRC"* ]]
+  [[ "$output" == *"projection links out of sync"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: an unresolvable projection source is refused as undeterminable" {
+  _harness_fixture
+  # The same hook, but NOT inside any checkout: there is no source to judge.
+  mkdir -p "$WORK/loose"
+  cp "$HOOKS/lib.sh" "$HOOKS/gate-runtime-currency.sh" "$WORK/loose/"
+  run currency_hook "$SRC" "$INTEGRATE" "$WORK/loose/gate-runtime-currency.sh"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"could not be determined"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: content that cannot be compared with the default branch is refused as undeterminable" {
+  _harness_fixture
+  # (a) a projected path that does not exist on the default branch
+  _clone "$UP" "$WORK/other"
+  _advance_origin templates --delete
+  git -C "$WORK/other" fetch -q
+  run currency_hook "$WORK/other" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"could not be determined"* ]]
+  [[ "$output" == *"templates"* ]]
+  # (b) no local origin/main to compare with at all
+  git -C "$SRC" update-ref -d refs/remotes/origin/main
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"could not be determined"* ]]
+  [[ "$output" == *"origin/main"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: the judgment needs no network" {
+  _harness_fixture
+  _clone "$UP" "$WORK/other"
+  _change_worktree "$WORK/other" "$WORK/wt"
+  # No reachable remote, and a git that refuses (and records) any network verb.
+  git -C "$SRC" remote set-url origin "$WORK/gone.git"
+  git -C "$WORK/other" remote set-url origin "$WORK/gone.git"
+  local real_git; real_git="$(command -v git)"
+  mkdir -p "$WORK/bin"
+  {
+    printf '#!/bin/sh\nfor a in "$@"; do\n'
+    printf '  case "$a" in fetch|pull|ls-remote|clone|push|remote-http|remote-https) echo "$a" >>"%s"; exit 128 ;; esac\n' "$WORK/netlog"
+    printf 'done\nexec "%s" "$@"\n' "$real_git"
+  } >"$WORK/bin/git"
+  chmod +x "$WORK/bin/git"
+  export PATH="$WORK/bin:$PATH"
+  run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
+  [ ! -e "$WORK/netlog" ]
 }
 
-@test "AB629: does not gate a non-integrate command, even on drift (queue.sh status; a mere mention)" {
-  local R="$WORK/repo"; _currency_repo "$R"
-  export INSTALL_CHECK_RC=1
-  run currency_gate "$R" "bash scripts/forge/queue.sh status"
-  [ "$status" -eq 0 ]
-  run currency_gate "$R" "echo please integrate this"
-  [ "$status" -eq 0 ]
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a change that rewrites its own copy of the currency check does not decide the judgment" {
+  _harness_fixture
+  _clone "$UP" "$WORK/other"
+  _change_worktree "$WORK/other" "$WORK/wt"
+  # The change makes every currency surface it carries say "current" — and
+  # leaves a marker if any of it is ever executed.
+  local pwn="touch '$WORK/CHANGE_CODE_RAN'"
+  printf '#!/usr/bin/env bash\n%s\nexit 0\n' "$pwn" >"$WORK/wt/scripts/install.sh"
+  printf '#!/usr/bin/env bash\n%s\nexit 0\n' "$pwn" >"$WORK/wt/home/hooks/gate-runtime-currency.sh"
+  printf 'hook_runtime_currency() { %s; return 0; }\n' "$pwn" >>"$WORK/wt/home/hooks/lib.sh"
+  git -C "$WORK/wt" add -A; git -C "$WORK/wt" commit -qm "always pass"
+  # ...while the runtime is stale.
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  run currency_hook "$WORK/wt" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [ ! -e "$WORK/CHANGE_CODE_RAN" ]
 }
 
-@test "REQ-479 AB629: CLAUDE_GATE_OVERRIDE=1 allows a stale integrate and records the override" {
-  local R="$WORK/repo"; _currency_repo "$R"
-  export INSTALL_CHECK_RC=1 CLAUDE_GATE_OVERRIDE=1
-  run currency_gate "$R" "bash scripts/forge/queue.sh integrate"
+@test "REQ-710: the compared paths are derived from the install.sh projection set" {
+  run bash "$REPO_ROOT/scripts/install.sh" --print-projection
+  [ "$status" -eq 0 ]
+  local listed="$output" target
+  # Every projection-map target, the skills directory, the forge port minus the
+  # queue, the settings base and the projection definition itself.
+  while IFS='|' read -r _ target; do
+    [ -n "$target" ] || continue
+    grep -qxF "$target" <<<"$listed" || { echo "missing $target"; return 1; }
+  done < <(bash -c '. "$1"; projections' _ "$REPO_ROOT/scripts/install.sh")
+  grep -qxF 'home/skills' <<<"$listed"
+  grep -qxF 'scripts/forge|queue.sh' <<<"$listed"
+  grep -qxF 'home/settings.base.json' <<<"$listed"
+  grep -qxF 'scripts/install.sh' <<<"$listed"
+}
+
+@test "REQ-710: the drain resume check runs the same shared judgment" {
+  _harness_fixture
+  local judge='. "$1/home/hooks/lib.sh"; hook_runtime_currency "$1" "$1"; rc=$?; printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc'
+  run bash -c "$judge" _ "$SRC"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
-  run grep -c '"event":"override"' "$LOG"; [ "$output" = "1" ]
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  run bash -c "$judge" _ "$SRC"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"$SRC"* ]]
+  # ...and the drain skill documents that invocation, not a restatement.
+  grep -q 'hook_runtime_currency' "$REPO_ROOT/home/skills/drain/SKILL.md"
+}
+
+@test "AB629: does not gate a non-integrate command, even on a stale runtime (queue.sh status; a mere mention)" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  run currency_hook "$SRC" "bash scripts/forge/queue.sh status"
+  [ "$status" -eq 0 ]
+  run currency_hook "$SRC" "echo please integrate this"
+  [ "$status" -eq 0 ]
 }
 
 @test "AB629: never executes install.sh from an unrelated cwd — only the repo whose queue.sh runs (security Case B)" {
   # A hostile cwd whose scripts/install.sh writes a marker; the integrate targets a
-  # queue.sh in a DIFFERENT tree. The gate must resolve the runtime from the queue.sh
-  # token's repo, never the cwd — so the hostile install.sh is never run.
+  # queue.sh in a DIFFERENT tree. The gate must resolve the integrating repo from
+  # the queue.sh token, never the cwd — so the hostile install.sh is never run.
   local H="$WORK/hostile"; mkdir -p "$H/scripts"
   git -C "$H" init -q; git -C "$H" config user.email t@t; git -C "$H" config user.name t
   printf '#!/usr/bin/env bash\ntouch "%s/PWNED"\nexit 1\n' "$H" >"$H/scripts/install.sh"
@@ -1466,3 +1698,128 @@ _currency_repo() {
   echo "status=$status output=$output"
   [ ! -f "$H/PWNED" ]                       # the hostile cwd's install.sh was NOT executed
 }
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-711: an Operator-authorized bypass lets ONE merge through and is recorded with its reason" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _override_file runtime-currency "hotfix approved by the operator" 600
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "1" ]
+  run grep -c 'hotfix approved by the operator' "$LOG"; [ "$output" = "1" ]
+  [ ! -e "$HOME/.claude/gate-override.json" ]          # consumed
+  run currency_hook "$SRC" "$INTEGRATE"                # a further integration
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "1" ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-711: an expired authorization is not honoured" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _override_file runtime-currency "too late" -60
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"override refused: override expired"* ]]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "0" ]
+  run grep -c 'override refused: override expired' "$LOG"; [ "$output" = "1" ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-711: an authorization valid for longer than 30 minutes, malformed, or for another gate is refused" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _override_file runtime-currency "long-lived" 3600
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 2 ]; [[ "$output" == *"more than 30 minutes ahead"* ]]
+  _override_file runtime-currency "   " 600
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 2 ]; [[ "$output" == *'empty "reason"'* ]]
+  _override_file some-other-gate "wrong gate" 600
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 2 ]; [[ "$output" == *"for gate 'some-other-gate'"* ]]
+  printf 'not json' >"$HOME/.claude/gate-override.json"
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 2 ]; [[ "$output" == *"malformed"* ]]
+  jq -n '{gate:"runtime-currency", reason:"r", expires:"2026-01-01 00:00"}' >"$HOME/.claude/gate-override.json"
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 2 ]; [[ "$output" == *"malformed"* ]]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "0" ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-711: the agent cannot create its own bypass authorization" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  # (1) the Bash guard refuses any command that writes (or names) the file
+  local c n=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    run currency_hook "$SRC" "$c"
+    echo "cmd=$c status=$status"
+    [ "$status" -eq 2 ] || return 1
+  done <<'CMDS'
+echo '{"gate":"runtime-currency"}' > ~/.claude/gate-override.json
+jq -n '{}' >"$HOME/.claude/gate-override.json"
+printf x | tee ~/.claude/gate-over"ride".json
+cd ~/.claude && cp /tmp/x gate-override.json
+cd ~/.claude && echo x >gate-override.json
+python3 -c "open('/Users/x/.claude/gate-override.json','w').write('{}')"
+dd if=/tmp/x of=gate-override.json
+CMDS
+  [ "$n" -eq 7 ]
+  [ ! -e "$HOME/.claude/gate-override.json" ]
+  run grep -c '"event":"deny"' "$LOG"; [ "$output" = "7" ]
+  # ...but prose that merely mentions the file name is not a write
+  run currency_hook "$SRC" 'git commit -m "docs: explain the gate-override.json file"'
+  [ "$status" -eq 0 ]
+  # (2) the file tools are denied it, in the shipped base AND the mirror
+  local s
+  for s in "$REPO_ROOT/home/settings.base.json" "$REPO_ROOT/settings.json"; do
+    jq -e '.permissions.deny | index("Write(//**/.claude/gate-override.json)")' "$s" >/dev/null
+    jq -e '.permissions.deny | index("Edit(//**/.claude/gate-override.json)")' "$s" >/dev/null
+  done
+  # (3) the OS sandbox grants sandboxed Bash no write under ~/.claude but the log
+  local w bad=0
+  while IFS= read -r w; do
+    case "$w" in
+      '$HOME/.claude/gate-log.jsonl'|'${PROJECT_DIR}'|'${TMPDIR}') ;;
+      *) echo "unexpected sandbox write grant: $w"; bad=1 ;;
+    esac
+  done < <(jq -r '.sandbox.filesystem.allowWrite[]' "$REPO_ROOT/home/settings.base.json")
+  [ "$bad" -eq 0 ]
+  # ...and so the next integration is still refused
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 2 ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-711: an inline override setting is not a bypass, and the merge approval still applies" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  run currency_hook "$SRC" "CLAUDE_GATE_OVERRIDE=1 $INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  # nor in the hook's own environment (the old, unreachable escape hatch)
+  export CLAUDE_GATE_OVERRIDE=1
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 2 ]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "0" ]
+  unset CLAUDE_GATE_OVERRIDE
+  # The hook never answers the permission question itself: even a bypassed
+  # integrate leaves stdout EMPTY (no permissionDecision), so the shipped
+  # permissions.ask entry for the merge still prompts the human.
+  _override_file runtime-currency "operator ok" 600
+  local out
+  out="$(currency_hook "$SRC" "$INTEGRATE" 2>/dev/null)"
+  [ -z "$out" ]
+  run grep -c '"event":"override"' "$LOG"; [ "$output" = "1" ]
+  jq -e '.permissions.ask | index("Bash(bash scripts/forge/queue.sh integrate:*)")' \
+    "$REPO_ROOT/home/settings.base.json" >/dev/null
+}
+
