@@ -567,6 +567,84 @@ EOF
   ! grep -q 'api graphql' "$GH_STUB_LOG"
 }
 
+# land_then_mutate <jq-filter> — a private forge copy whose land, AFTER the real
+# platform write (the enqueue), applies <jq-filter> to the proposal record
+# ($id is bound): the platform changing the proposal during the window in which
+# the land is interrupted. Prints the path of the copied scripts/forge.
+land_then_mutate() {
+  forge_copy_with "eval \"_orig_land_locked() \$(declare -f _mockapi_land_locked | tail -n +2)\"
+_mockapi_land_locked() {
+  local _rc=0
+  _orig_land_locked \"\$@\" || _rc=\$?
+  _mock_update '$1' --arg id \"\$1\"
+  return \"\$_rc\"
+}"
+}
+
+@test "AB#634: an interrupted enqueue whose proposal then reads closed or draft is ejected, not enqueued" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  set -- $ids
+  for pair in "$1:closed" "$2:draft"; do
+    id="${pair%%:*}"; st="${pair##*:}"
+    bash "$QUEUE" enqueue "$id" --work-item "AB#91${id//[^0-9]/}" >/dev/null
+    forge="$(land_then_mutate ".proposals[\$id].state = \"$st\"")"
+    FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$forge/queue.sh" integrate
+    echo "$output"
+    [ "$status" -eq 4 ]
+    [ "$(outcome_for "$id")" = "rejected" ]
+    outcome_reason_for "$id" | grep -q "shows it '$st', not open in a merge queue"
+    rm -rf "$TMP/copy"
+  done
+}
+
+@test "AB#634: an interrupted enqueue whose proposal then reads merged takes the merged path, never enqueued" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  forge="$(land_then_mutate '.proposals[$id].state = "merged"')"
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$forge/queue.sh" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(outcome_for "$ids")" = "merged" ]
+  ! grep -q 'recording enqueued' <<<"$output"
+}
+
+@test "AB#634: an interrupted enqueue whose proposal was retargeted off the gated base is ejected, not enqueued" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  forge="$(land_then_mutate '.proposals[$id].target_branch = "release"')"
+  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$forge/queue.sh" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  outcome_reason_for "$ids" | grep -q "now targets 'release', not the gated base 'main'"
+}
+
+@test "AB#634: harness-batched mode performs no in-queue read and keeps its original ejection (guard)" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # Another actor put it in the platform's queue: the land is refused (exit 1)
+  # while the proposal still reads open on the gated base.
+  mock_patch --arg id "$ids" '.proposals[$id].queue_entry = {"target_branch":"main","position":1}'
+  mock_patch '.attempts = []'
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  grep -q 'mode in effect: harness-batched' <<<"$output"
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  ! outcome_reason_for "$ids" | grep -q 'not reconciled to enqueued'
+  ops="$(mock_attempt_ops)"
+  echo "calls reaching the platform: $ops"
+  ! grep -q 'get_queue_entry' <<<"$ops"
+}
+
 @test "REQ-512: the gate ledger records the resolved containment mechanism (AB#625)" {
   mock_seed
   ids="$(propose_changes 1)"
