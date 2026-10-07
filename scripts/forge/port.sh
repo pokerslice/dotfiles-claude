@@ -208,8 +208,13 @@ get_proposal() {
   _adapter_get_proposal "$1"
 }
 
-# get_queue_entry <id> — is the proposal in the platform's NATIVE merge queue
-# right now? (JSON: {"id":…,"queue_state":"queued"|"not_queued"})
+# get_queue_entry <id> — the proposal's native-merge-queue standing, together
+# with the proposal facts needed to attribute it, in ONE platform read
+# (docs/forge-port.md § get_queue_entry):
+#   {"id","state","target_branch","head_sha","viewer",
+#    "queue_state": queued|unmergeable|armed|not_queued,
+#    "entry": {"enqueued_at","enqueuer"}|null,
+#    "auto_merge": {"enabled_at","enabled_by"}|null}
 #
 # Support is declared by IMPLEMENTING the operation: an adapter with no
 # per-proposal queue read omits _adapter_get_queue_entry and the caller gets
@@ -218,28 +223,57 @@ get_proposal() {
 # platform however the operation is called.
 #
 # The answer is validated HERE, at the port: a caller reconciles a land it
-# cannot otherwise prove on this answer, so anything outside the vocabulary is
-# a failure, not a "probably queued".
+# cannot otherwise prove on this answer, so an answer that is not exactly one
+# JSON object of the contract's shape, or that is about a different proposal,
+# is a failure — never a "probably queued".
+# shellcheck disable=SC2016
+# (a jq program: `$xs` and `$v` are jq variables, not shell ones.)
+_FORGE_QUEUE_ENTRY_SHAPE='
+  def nonempty: type == "string" and length > 0;
+  def opt_text: . == null or nonempty;
+  def one_of($xs): . as $v | $xs | any(.[]; . == $v);
+  type == "object"
+  and has("entry") and has("auto_merge")
+  and (.id | nonempty)
+  and (.state | one_of(["draft","open","merged","closed"]))
+  and (.target_branch | nonempty)
+  and (.head_sha | nonempty)
+  and (.viewer | nonempty)
+  and (.queue_state | one_of(["queued","unmergeable","armed","not_queued"]))
+  and (.entry == null
+       or ((.entry | type) == "object" and (.entry.enqueued_at | opt_text) and (.entry.enqueuer | opt_text)))
+  and (.auto_merge == null
+       or ((.auto_merge | type) == "object" and (.auto_merge.enabled_at | opt_text) and (.auto_merge.enabled_by | opt_text)))
+  and (if   (.queue_state == "queued" or .queue_state == "unmergeable") then (.entry | type) == "object"
+       elif .queue_state == "armed" then .entry == null and (.auto_merge | type) == "object"
+       else .entry == null and .auto_merge == null end)'
+
 get_queue_entry() {
   _forge_require_adapter _adapter_get_queue_entry || return $?
   if [ $# -ne 1 ] || [ -z "${1:-}" ]; then
     echo "usage: get_queue_entry <id>" >&2; return 64
   fi
-  local out rc=0 qs aid
+  local out rc=0 docs aid
   out="$(_adapter_get_queue_entry "$1")" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  # An answer about a DIFFERENT proposal is not an answer about this one.
+  # Exactly ONE JSON document: empty output and a second document appended to
+  # a good one are both unreadable answers, not a first-match.
+  docs="$(jq -s 'length' <<<"$out" 2>/dev/null || echo "")"
+  if [ "$docs" != "1" ]; then
+    echo "ERROR: adapter '${FORGE_PLATFORM}' did not answer get_queue_entry for proposal $1 with exactly one JSON object" >&2
+    return 1
+  fi
+  # An answer about a DIFFERENT proposal is not an answer about this one. The
+  # adapter must report the id the PLATFORM returned, not echo its input.
   aid="$(jq -r '.id // "" | tostring' <<<"$out" 2>/dev/null || echo "")"
   if [ "$aid" != "$1" ]; then
     echo "ERROR: adapter '${FORGE_PLATFORM}' answered get_queue_entry for '${aid}', not for proposal $1" >&2
     return 1
   fi
-  qs="$(jq -r '.queue_state // ""' <<<"$out" 2>/dev/null || echo "")"
-  case "$qs" in
-    queued|not_queued) ;;
-    *) echo "ERROR: adapter '${FORGE_PLATFORM}' answered queue_state '${qs}' for proposal $1 (expected queued|not_queued)" >&2
-       return 1 ;;
-  esac
+  if ! jq -e "$_FORGE_QUEUE_ENTRY_SHAPE" <<<"$out" >/dev/null 2>&1; then
+    echo "ERROR: adapter '${FORGE_PLATFORM}' answered get_queue_entry for proposal $1 outside the contract (expected queue_state queued|unmergeable|armed|not_queued with a consistent entry/auto_merge, and state/target_branch/head_sha/viewer)" >&2
+    return 1
+  fi
   printf '%s\n' "$out"
 }
 

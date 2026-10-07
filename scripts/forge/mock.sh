@@ -327,6 +327,7 @@ _mockapi_propose_change() {
     .proposals[$id] = {
       id: $id, title: $t, source_branch: $s, target_branch: $b,
       state: "open", url: ("mock://proposal/" + $id), body: $body,
+      head_sha: ("head-" + $id + "-1"),
       checks: .seed_checks, reviews: .seed_reviews, strategy: null
     }
     | .next_id = (.next_id + 1)' \
@@ -347,39 +348,57 @@ _mockapi_proposal() {
   _mock_jq --arg id "$id" '.proposals[$id]'
 }
 
-# _mockapi_queue_entry <id> — the proposal's entry in the simulated platform's
-# NATIVE merge queue, or `null` when it has none. This is the stand-in for
-# GitHub's PullRequest.mergeQueueEntry: membership of the queue is a resource of
-# its own, NOT a proposal state — a queued proposal is still `open`, exactly as
-# it is on a real code host (AB#634).
+# _mock_viewer — the identity the simulated platform sees calling it: the
+# stand-in for GitHub's Query.viewer. FORGE_MOCK_VIEWER sets it (default
+# mock-operator), so "another actor enqueued it" is a different login, exactly
+# as it would be on a real code host.
+_mock_viewer() {
+  echo "${FORGE_MOCK_VIEWER:-mock-operator}"
+}
+
+# _mockapi_queue_entry <id> — the proposal's standing in the simulated
+# platform's NATIVE merge queue, read in ONE snapshot of the platform record:
+# its state, base, head, its queue entry (or null) and its auto-merge request
+# (or null), and who is asking. This is the stand-in for GitHub's
+# PullRequest.{mergeQueueEntry, autoMergeRequest}: queue membership is a
+# resource of its own, NOT a proposal state — a queued proposal is still
+# `open`, exactly as it is on a real code host (AB#634).
 #
 # Test knob: FORGE_MOCK_QUEUE_ENTRY_UNREADABLE makes the service refuse the read
 # (a 5xx stands in for an outage), so a caller's fail-closed paths on an
-# unreadable answer are testable: `1` refuses every read, `queued` refuses only
-# a read of a proposal that HAS an entry (the outage begins after an enqueue).
+# unreadable answer are testable: `1` refuses every read; `queued` refuses only
+# a read of a proposal that HAS an entry (the outage begins after an enqueue);
+# `first` refuses only the first read made against this state file (the outage
+# ENDS before the next read), recorded in "<state>.qe-first-refused".
 _mockapi_queue_entry() {
   _mockapi_auth || return $?
   local id="$1"
   _mockapi_record get_queue_entry "$id"
-  local found
-  found="$(_mock_jq -r --arg id "$id" 'if .proposals[$id] then "yes" else "no" end')"
-  if [ "$found" != "yes" ]; then
+  local rec
+  rec="$(_mock_jq -c --arg id "$id" --arg v "$(_mock_viewer)" '
+    if .proposals[$id] then
+      .proposals[$id] as $p
+      | {number: $id, state: $p.state, target_branch: $p.target_branch,
+         head_sha: ($p.head_sha // ("head-" + $id + "-1")), viewer: $v,
+         queue_entry: ($p.queue_entry // null), auto_merge: ($p.auto_merge // null)}
+    else null end')"
+  if [ "$rec" = "null" ] || [ -z "$rec" ]; then
     echo "  mock-platform: no such proposal: $id" >&2
     return 1
   fi
-  local entry
-  entry="$(_mock_jq -c --arg id "$id" '.proposals[$id].queue_entry // null')"
+  local outage=0 marker
   case "${FORGE_MOCK_QUEUE_ENTRY_UNREADABLE:-}" in
-    1)
-      echo "  mock-platform: (test) 503 — the merge-queue entry could not be read" >&2
-      return 1 ;;
-    queued)
-      if [ "$entry" != "null" ]; then
-        echo "  mock-platform: (test) 503 — the merge-queue entry could not be read" >&2
-        return 1
-      fi ;;
+    1) outage=1 ;;
+    queued) [ "$(jq -r '.queue_entry != null' <<<"$rec")" = "true" ] && outage=1 ;;
+    first)
+      marker="$(_mock_state_path).qe-first-refused"
+      if [ ! -e "$marker" ]; then : >"$marker"; outage=1; fi ;;
   esac
-  printf '%s\n' "$entry"
+  if [ "$outage" -eq 1 ]; then
+    echo "  mock-platform: (test) 503 — the merge-queue entry could not be read" >&2
+    return 1
+  fi
+  printf '%s\n' "$rec"
 }
 
 # -----------------------------------------------------------------------------
@@ -516,13 +535,29 @@ _mockapi_land_locked() {
     echo "  mock-platform: proposal $id is '$state', not open — refusing to land" >&2
     return 1
   fi
-  # A proposal already in the native merge queue belongs to the queue: it is
-  # neither merged around it nor enqueued a second time.
+  # A proposal already in the native merge queue — or armed to join it —
+  # belongs to the queue: it is neither merged around it nor handed over again.
   local queued
-  queued="$(_mock_jq -r --arg id "$id" 'if .proposals[$id].queue_entry then "yes" else "no" end')"
+  queued="$(_mock_jq -r --arg id "$id" 'if .proposals[$id].queue_entry or .proposals[$id].auto_merge then "yes" else "no" end')"
   if [ "$queued" = "yes" ]; then
-    echo "  mock-platform: proposal $id is already in the merge queue — refusing to land or enqueue it again" >&2
+    echo "  mock-platform: proposal $id is already in (or armed for) the merge queue — refusing to land or enqueue it again" >&2
     return 1
+  fi
+  # Test knob (AB#634): FORGE_MOCK_ENQUEUE_ARMS=1 models GitHub's
+  # `gh pr merge --auto` on a proposal whose checks have not passed yet: the
+  # enqueue does NOT enter the queue, it ARMS auto-merge (enabled_at /
+  # enabled_by), and the proposal joins the queue later. The platform answers
+  # success either way, which is exactly why a reconcile must know both shapes.
+  if [ "$enqueue" = "1" ] && [ "${FORGE_MOCK_ENQUEUE_ARMS:-}" = "1" ]; then
+    _mock_update '.proposals[$id].strategy = $s
+                  | .proposals[$id].auto_merge = {enabled_at: $at, enabled_by: $who}' \
+      --arg id "$id" --arg s "$strategy" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      --arg who "$(_mock_viewer)" || return 1
+    if [ "${FORGE_MOCK_LAND_FAIL_AFTER_MERGE:-}" = "1" ]; then
+      echo "  mock-platform: (test) simulating a land interrupted AFTER the platform armed auto-merge" >&2
+      return 137
+    fi
+    return 0
   fi
   # A platform that DECLARES required-checks enforcement must ENFORCE it.
   # Without this the simulation advertised protection it did not apply, so a
@@ -554,12 +589,17 @@ _mockapi_land_locked() {
     # anything reconciled against it would have been proven against a fiction
     # (AB#625 review, AB#634). Queue membership is its own resource, read
     # through get_queue_entry.
+    # The entry records WHO enqueued it and WHEN, as GitHub's MergeQueueEntry
+    # does (enqueuer, enqueuedAt): that is what lets a caller attribute an
+    # entry to its own land rather than to anyone's.
     _mock_update '.proposals[$id].strategy = $s
                   | .proposals[$id].queue_entry = {
-                      target_branch: $b,
+                      target_branch: $b, state: "QUEUED",
+                      enqueued_at: $at, enqueuer: $who,
                       position: ([.proposals[] | select(.queue_entry != null
                                    and .queue_entry.target_branch == $b)] | length + 1)}' \
-      --arg id "$id" --arg s "$strategy" --arg b "$landing_target" || return 1
+      --arg id "$id" --arg s "$strategy" --arg b "$landing_target" \
+      --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg who "$(_mock_viewer)" || return 1
   else
     _mock_update '.proposals[$id].state = "merged" | .proposals[$id].strategy = $s' \
       --arg id "$id" --arg s "$strategy" || return 1
@@ -636,20 +676,32 @@ _adapter_get_proposal() {
       target_branch: $p.target_branch, state: $p.state, url: $p.url}'
 }
 
-# _adapter_get_queue_entry — derived from the simulated platform's queue-entry
-# resource, the way github.sh derives from PullRequest.mergeQueueEntry: an entry
-# present is `queued`, none is `not_queued`. A failed read is a failure — never
-# a guess in either direction.
+# _adapter_get_queue_entry — derived from the simulated platform's one-snapshot
+# record, the way github.sh derives from PullRequest.{mergeQueueEntry,
+# autoMergeRequest}: an UNMERGEABLE entry is `unmergeable`, any other entry is
+# `queued`, an auto-merge request with no entry is `armed`, neither is
+# `not_queued`. The id is the one the platform record carries, never this
+# function's input. A failed read is a failure — never a guess.
 _adapter_get_queue_entry() {
   _mock_guard_identity || return $?
   local id="$1"
   _mock_init || return 1
   _mock_nowrite && { _forge_nowrite_read_refusal get_queue_entry; return $?; }
-  local entry rc=0
-  entry="$(_mockapi_queue_entry "$id")" || rc=$?
+  local rec rc=0
+  rec="$(_mockapi_queue_entry "$id")" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq -n --arg id "$id" --argjson e "$entry" \
-    '{id: $id, queue_state: (if $e == null then "not_queued" else "queued" end)}'
+  jq '{id: (.number | tostring), state: .state, target_branch: .target_branch,
+       head_sha: .head_sha, viewer: .viewer,
+       queue_state: (if   .queue_entry != null and .queue_entry.state == "UNMERGEABLE" then "unmergeable"
+                     elif .queue_entry != null then "queued"
+                     elif .auto_merge != null  then "armed"
+                     else "not_queued" end),
+       entry: (if .queue_entry == null then null
+               else {enqueued_at: (.queue_entry.enqueued_at // null),
+                     enqueuer: (.queue_entry.enqueuer // null)} end),
+       auto_merge: (if .auto_merge == null then null
+                    else {enabled_at: (.auto_merge.enabled_at // null),
+                          enabled_by: (.auto_merge.enabled_by // null)} end)}' <<<"$rec"
 }
 
 _adapter_get_checks() {

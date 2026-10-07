@@ -109,6 +109,15 @@ _adapter_is_nowrite() {
   _fgh_nowrite
 }
 
+# _fgh_auth_rejected <gh-error-text> — did the platform refuse the IDENTITY (as
+# opposed to the request)? gh reports a refused credential as "HTTP 401: Bad
+# credentials". A bare "401" is NOT that: "Could not resolve to a PullRequest
+# with the number of 401" is a not-found about PR #401, and reading it as a
+# rejected identity sends the operator to re-authenticate for nothing.
+_fgh_auth_rejected() {
+  grep -qiE '(^|[^0-9])HTTP 401([^0-9]|$)|bad credentials|token expired|requires authentication' <<<"$1"
+}
+
 # _fgh_repo — the repository resource, fetched once. This is the metadata every
 # capability answer is derived from; nothing here is keyed on the vendor name.
 _fgh_repo() {
@@ -119,7 +128,7 @@ _fgh_repo() {
   local out rc=0
   out="$(gh api "repos/$(_fgh_slug)" 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    if grep -qiE 'bad credentials|401|token expired|requires authentication' <<<"$out"; then
+    if _fgh_auth_rejected "$out"; then
       _forge_reject_identity "the gh CLI identity" "the platform rejected it" "gh auth login --scopes repo"
       return 1
     fi
@@ -216,20 +225,33 @@ _adapter_get_proposal() {
        url: .url}' <<<"$out"
 }
 
-# _adapter_get_queue_entry — is the PR in its base branch's merge queue NOW?
+# _adapter_get_queue_entry — the PR's merge-queue standing, and the PR facts a
+# caller needs to attribute it, in ONE GraphQL read (so state, base and queue
+# membership cannot come from two different moments).
 #
 # GitHub has no "enqueued" pull-request state: a PR in the merge queue still
-# reads OPEN until it merges. Membership is the separate GraphQL field
-# PullRequest.mergeQueueEntry ("the merge queue entry of the pull request in the
-# base branch's merge queue"; MergeQueueEntry, nullable) — verified against
-# GitHub's published schema (docs.github.com/public/fpt/schema.docs.graphql),
-# together with Repository.pullRequest(number: Int!). A non-null entry, whatever
-# its MergeQueueEntryState, is `queued`; null is `not_queued`.
+# reads OPEN until it merges. Membership is PullRequest.mergeQueueEntry
+# (MergeQueueEntry, nullable: state, enqueuedAt, enqueuer: Actor!). And
+# `gh pr merge --auto` on a PR whose checks have not passed does not enter the
+# queue at all — it ARMS auto-merge (PullRequest.autoMergeRequest: enabledAt,
+# enabledBy: Actor), and the PR joins the queue later. Every field used here —
+# Query.viewer, Repository.pullRequest(number: Int!), PullRequest.{number,
+# state, isDraft, baseRefName, headRefOid, mergeQueueEntry, autoMergeRequest},
+# MergeQueueEntry.{state, enqueuedAt, enqueuer}, AutoMergeRequest.{enabledAt,
+# enabledBy}, Actor.login — was verified against GitHub's published schema
+# (docs.github.com/public/fpt/schema.docs.graphql).
 #
-# Every other shape is a FAILURE, never a default: a GraphQL error, a missing
-# pull request, or an answer without the field. A caller reconciles a land it
-# cannot otherwise prove on this answer, so "could not tell" must not come back
-# as either value.
+# queue_state: an entry whose MergeQueueEntryState is UNMERGEABLE is
+# `unmergeable` (it is in the queue but will not merge from there); any other
+# entry is `queued`; no entry but an auto-merge request is `armed`; neither is
+# `not_queued`. `viewer` is the identity this read (and so this adapter's land)
+# runs as.
+#
+# Every other shape is a FAILURE, never a default: empty or multi-document
+# output, a GraphQL error, a missing pull request, a PullRequestState outside
+# OPEN/CLOSED/MERGED, a mergeQueueEntry or autoMergeRequest that is neither an
+# object nor null. The id reported is the number the PLATFORM returned, so the
+# port's "answer is about this proposal" check is a real check.
 _adapter_get_queue_entry() {
   _fgh_guard || return $?
   local id="$1"
@@ -239,7 +261,7 @@ _adapter_get_queue_entry() {
     echo "ERROR: '$id' is not a GitHub pull request number" >&2
     return 1
   fi
-  local gql='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){number mergeQueueEntry{state}}}}'
+  local gql='query($o:String!,$r:String!,$n:Int!){viewer{login} repository(owner:$o,name:$r){pullRequest(number:$n){number state isDraft baseRefName headRefOid mergeQueueEntry{state enqueuedAt enqueuer{login}} autoMergeRequest{enabledAt enabledBy{login}}}}}'
   # stdout and stderr are kept apart: the payload is parsed as JSON, and a gh
   # warning mixed into it would turn a good answer into an unreadable one.
   local out err errf rc=0
@@ -248,23 +270,53 @@ _adapter_get_queue_entry() {
   err="$(cat "$errf" 2>/dev/null || true)"
   rm -f "$errf"
   if [ "$rc" -ne 0 ]; then
-    if grep -qiE 'bad credentials|401|token expired|requires authentication' <<<"$err"; then
+    if _fgh_auth_rejected "$err"; then
       _forge_reject_identity "the gh CLI identity" "the platform rejected it" "gh auth login --scopes repo"
       return 1
     fi
     echo "ERROR: could not read the merge-queue entry of proposal $id: ${err:-$out}" >&2
     return 1
   fi
-  if ! jq -e '(.errors // [] | length) == 0
-              and (.data.repository.pullRequest | type) == "object"
-              and (.data.repository.pullRequest | has("mergeQueueEntry"))' <<<"$out" >/dev/null 2>&1; then
+  if [ "$(jq -s 'length' <<<"$out" 2>/dev/null || echo "")" != "1" ]; then
+    echo "ERROR: the platform did not answer the merge-queue read for proposal $id with exactly one JSON document" >&2
+    return 1
+  fi
+  if ! jq -e '
+        def obj_or_null: . == null or type == "object";
+        (.errors // [] | length) == 0
+        and (.data.viewer.login | type) == "string"
+        and (.data.repository.pullRequest | type) == "object"
+        and (.data.repository.pullRequest
+             | (.number | type) == "number"
+               and (.state == "OPEN" or .state == "CLOSED" or .state == "MERGED")
+               and (.isDraft | type) == "boolean"
+               and has("mergeQueueEntry") and (.mergeQueueEntry | obj_or_null)
+               and has("autoMergeRequest") and (.autoMergeRequest | obj_or_null)
+               and (.mergeQueueEntry == null or (.mergeQueueEntry.state | type) == "string"))' \
+       <<<"$out" >/dev/null 2>&1; then
     echo "ERROR: the platform gave no usable merge-queue answer for proposal $id: $out" >&2
     return 1
   fi
-  jq --arg id "$id" \
-    '{id: $id,
-      queue_state: (if .data.repository.pullRequest.mergeQueueEntry == null
-                    then "not_queued" else "queued" end)}' <<<"$out"
+  jq '.data.viewer.login as $viewer
+      | .data.repository.pullRequest as $p
+      | {id: ($p.number | tostring),
+         state: (if   $p.state == "MERGED" then "merged"
+                 elif $p.state == "CLOSED" then "closed"
+                 elif $p.isDraft          then "draft"
+                 else "open" end),
+         target_branch: $p.baseRefName,
+         head_sha: $p.headRefOid,
+         viewer: $viewer,
+         queue_state: (if   $p.mergeQueueEntry != null and $p.mergeQueueEntry.state == "UNMERGEABLE" then "unmergeable"
+                       elif $p.mergeQueueEntry != null  then "queued"
+                       elif $p.autoMergeRequest != null then "armed"
+                       else "not_queued" end),
+         entry: (if $p.mergeQueueEntry == null then null
+                 else {enqueued_at: ($p.mergeQueueEntry.enqueuedAt // null),
+                       enqueuer: ($p.mergeQueueEntry.enqueuer.login // null)} end),
+         auto_merge: (if $p.autoMergeRequest == null then null
+                      else {enabled_at: ($p.autoMergeRequest.enabledAt // null),
+                            enabled_by: ($p.autoMergeRequest.enabledBy.login // null)} end)}' <<<"$out"
 }
 
 _adapter_get_checks() {

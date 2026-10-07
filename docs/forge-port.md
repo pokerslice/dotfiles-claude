@@ -262,45 +262,100 @@ no real platform does; it now reports only the four states above.)
 
 ### get_queue_entry
 
-Read whether a proposal is in the platform's **native merge queue** right now.
+Read a proposal's standing in the platform's **native merge queue**, together
+with the proposal facts a caller needs to attribute that standing, in **one**
+platform read.
 
 ```sh
 get_queue_entry <id>
 
-# Returns on stdout:
-#   {"id":…,"queue_state":…}
-#   queue_state ∈ queued | not_queued
-#     queued      — the platform reports an entry for this proposal in its
-#                   native merge queue (whatever that entry's own status)
-#     not_queued  — the platform reports no entry (never queued, removed, or
-#                   already merged — read get_proposal for which)
+# Returns on stdout exactly one JSON object:
+#   {"id":…,               the id the PLATFORM reports (never the request echoed)
+#    "state":…,            draft | open | merged | closed  (as get_proposal)
+#    "target_branch":…,    the branch it is proposed onto, from the same read
+#    "head_sha":…,         the commit at the proposal's head, from the same read
+#    "viewer":…,           the identity this read was made as
+#    "queue_state":…,      queued | unmergeable | armed | not_queued
+#    "entry":       {"enqueued_at":…|null, "enqueuer":…|null} | null,
+#    "auto_merge":  {"enabled_at":…|null,  "enabled_by":…|null} | null}
+#
+#   queue_state:
+#     queued       — the platform holds an entry for it in its native queue
+#     unmergeable  — it has an entry, but the platform reports that entry as
+#                    unable to merge (it will not merge from there)
+#     armed        — no entry yet, but auto-merge is armed: the platform will
+#                    place it in the queue once its checks pass
+#     not_queued   — neither (never queued, removed, or already merged — the
+#                    `state` field says which)
+#   entry is an object exactly when queue_state is queued|unmergeable;
+#   auto_merge is an object whenever queue_state is armed, and null when it is
+#   not_queued. Timestamps are ISO-8601 UTC; enqueuer/enabled_by are logins.
 # Exit: 0 success, 2 not supported, non-zero failure (including "no such
 #       proposal" and an answer the platform gave in no recognisable shape)
 ```
+
+**One read, not two.** State, base, head and queue standing come from the same
+platform answer, so a caller never combines a queue answer from one moment with
+a proposal state from another (a retarget or a merge in between would otherwise
+be misattributed).
 
 **Support is declared by implementing the operation.** An adapter whose
 platform has no per-proposal queue read omits `_adapter_get_queue_entry`, and
 the port answers the reserved exit `2` — a declaration, not a guess. The port
 asks for the adapter **before** checking arguments, so `2` is the answer on such
-a platform however the operation is called. The port also validates the answer:
-a `queue_state` outside the vocabulary, or an answer about a different `id`, is
-a failure (exit `1`), never passed through.
+a platform however the operation is called.
+
+**The port validates every answer** and fails (exit `1`), never passes through:
+output that is not exactly one JSON document (empty, or a second document
+appended); an `id` other than the one asked about; any field missing or outside
+its vocabulary; or an inconsistent combination (e.g. `queued` with no `entry`).
 
 | Adapter | Resolves it from |
 |---|---|
-| `github` | GraphQL `repository.pullRequest(number:).mergeQueueEntry` — non-null is `queued`, null is `not_queued`; a GraphQL error or a missing pull request is a failure (field verified against GitHub's published schema, `docs.github.com/public/fpt/schema.docs.graphql`) |
+| `github` | one GraphQL query: `viewer{login}` and `repository.pullRequest(number:){number state isDraft baseRefName headRefOid mergeQueueEntry{state enqueuedAt enqueuer{login}} autoMergeRequest{enabledAt enabledBy{login}}}`. A `mergeQueueEntry` whose `MergeQueueEntryState` is `UNMERGEABLE` is `unmergeable`, any other entry is `queued`; no entry but an `autoMergeRequest` is `armed` (`gh pr merge --auto` on a PR whose checks have not passed arms auto-merge instead of entering the queue). A GraphQL error, a missing pull request, a `PullRequestState` outside `OPEN`/`CLOSED`/`MERGED`, or a `mergeQueueEntry`/`autoMergeRequest` that is neither an object nor null is a failure. Every field was verified against GitHub's published schema (`docs.github.com/public/fpt/schema.docs.graphql`). |
 | `azuredevops` | not supported — exit `2` (no per-proposal native-queue read is implemented) |
-| `mock` | the simulated platform's per-proposal queue-entry resource, set by an enqueue |
+| `mock` | one snapshot of the simulated platform's proposal record: its queue entry (with `enqueuer`/`enqueued_at`, set by an enqueue) and its auto-merge request; the reading identity is `FORGE_MOCK_VIEWER` (default `mock-operator`) |
 
-Its one caller is the integration queue (`scripts/forge/queue.sh`, AB#634),
-which reads it on both sides of a native-queue land. A killed integrate whose
-`land_proposal --enqueue` reached the platform is recorded `enqueued` **only**
-across a `not_queued` → `queued` transition: this read said `not_queued` before
-the land and says `queued` after it. Exit `2`, any failure, or any other answer
-on either side keeps the safe outcome — the change is ejected, and the ejection
-names why the enqueue could not be confirmed. A proposal that is already
-`queued` before the land was put there by something else; the queue ejects it
-rather than landing it, enqueuing it again, or crediting that entry to itself.
+#### How the integration queue uses it (AB#634)
+
+Its one caller is the integration queue (`scripts/forge/queue.sh`). In
+`native-batched` mode it reads `get_queue_entry` **before** each land and
+again after any land that exits non-zero, and records an interrupted enqueue
+as `enqueued` only when the answer is **bound to that land**. Every one of these
+must hold; any other outcome ejects the change, and the ejection names the
+precondition that failed:
+
+1. **The land reached the platform.** Exits `2`, `3`, `64` and `65` are given
+   before any platform write, so they are never reconciled.
+2. **The pre-land read was readable and showed the proposal free.** A proposal
+   already `queued`, `unmergeable` or `armed` before the land was handed to the
+   platform by something the queue cannot attribute; it is ejected without
+   being landed or enqueued again, and the ejection says that it **remains on
+   the platform and may still merge** (`platform_live: true` in the ledger). An
+   unsupported or unreadable pre-land read leaves the land's identity unknown,
+   so a later entry cannot be attributed to it.
+3. **Same proposal, base and head.** The post-land answer (one read) shows the
+   proposal `open` (`merged` is recorded as merged), still targeting the gated
+   base, with the `head_sha` the pre-land read saw.
+4. **This land's identity.** The entry's `enqueuer` — or, when `armed`, the
+   auto-merge request's `enabled_by` — is the `viewer` of the pre-land read.
+5. **This land's time.** `enqueued_at` (or `enabled_at`) is at or after the
+   land's start, recorded in the queue's state file **before** the platform was
+   called.
+6. **A queue state that can deliver.** `queued` is recorded `enqueued`; `armed`
+   is recorded `enqueued` with the reason "auto-merge armed, awaiting queue";
+   `unmergeable` is ejected (it will not merge from there); `not_queued` is
+   ejected.
+
+The land's start, gated base, gated head, identity and route are written into
+the queue entry as a **land-attempt marker** before the platform call, inside
+the queue's writer lock. If the whole integrate process is killed, the next run
+settles every marked entry before it gates anything, using the same
+preconditions: `merged` and an attributed `queued`/`armed` are recorded; a
+proposal that is still `open` on the gated base with the gated head and
+`not_queued` (the land never took effect) goes back through the full gate;
+anything else is ejected. A marker that does not validate, or a run with no
+platform identity, stops the integrate run without changing anything.
 
 ### get_checks
 
@@ -553,8 +608,12 @@ Test knobs (reference adapter only): `FORGE_MOCK_STATE`,
 `FORGE_MOCK_IDENTITY_REJECTED=1` (a credential the platform refuses — a hard
 failure, never no-write), `FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1` (the platform
 completes the merge *or the enqueue*, then the land exits non-zero — an
-interrupted land) and `FORGE_MOCK_QUEUE_ENTRY_UNREADABLE` (the queue-entry read
-fails: `1` always, `queued` only for a proposal that has an entry).
+interrupted land), `FORGE_MOCK_QUEUE_ENTRY_UNREADABLE` (the queue-entry read
+fails: `1` always, `queued` only for a proposal that has an entry, `first` only
+for the first read against the state file), `FORGE_MOCK_ENQUEUE_ARMS=1` (an
+enqueue arms auto-merge instead of entering the queue, as `gh pr merge --auto`
+does before checks pass) and `FORGE_MOCK_VIEWER` (the identity the simulated
+platform sees calling it; default `mock-operator`).
 
 The simulated platform also models a branch **tip that moves when something
 merges into it** (AB#516). Without that, "the gates ran against what will
@@ -715,7 +774,7 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
-| 1.3.0 | Adds `get_queue_entry` (`queued` \| `not_queued`): native-merge-queue membership is a platform read of its own, because a queued proposal reads `open`. Support is declared by implementing it (exit `2` otherwise; `azuredevops` does not). States that `get_proposal`'s state vocabulary is closed — the reference adapter no longer reports its former mock-only `enqueued` state. |
+| 1.3.0 | Adds `get_queue_entry`: native-merge-queue standing (`queued` \| `unmergeable` \| `armed` \| `not_queued`) read in one platform answer together with the proposal's `state`, `target_branch`, `head_sha`, the reading `viewer`, the queue `entry` (`enqueued_at`, `enqueuer`) and any `auto_merge` request (`enabled_at`, `enabled_by`) — because a queued proposal reads `open`, and an answer can only be attributed to a land when all of these come from the same read. The port validates the answer's shape, its single-document form and its id. Support is declared by implementing it (exit `2` otherwise; `azuredevops` does not). States that `get_proposal`'s state vocabulary is closed — the reference adapter no longer reports its former mock-only `enqueued` state. *(1.3.0 was amended in place during its own review, before it ever reached the default branch: the first draft's answer was only `{id, queue_state: queued \| not_queued}`. No released consumer ever saw that shape, so it is not recorded as a separate version.)* |
 | 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |
