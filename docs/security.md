@@ -33,6 +33,18 @@ while a broad `permissions.allow` (`Bash(*)`, `Read(*)`, `Write(*)`, `Edit(*)`)
 preserves autonomy. No bypass is allowed — `skipDangerousModePermissionPrompt`
 is absent, so every dangerous operation prompts.
 
+The list also denies Write/Edit of `~/.claude/gate-override.json`, the
+single-use authorization with which the **Operator** — never the agent — lets
+one merge past the runtime-currency gate (`home/hooks/gate-runtime-currency.sh`:
+honoured only for that gate, with a non-empty reason and an expiry at most 30
+minutes ahead; consumed on use; recorded in the gate log). Three layers keep the
+agent from minting it: this deny rule (file tools), the sandbox write allowlist
+below (which grants nothing under `~/.claude` except the gate log), and the hook
+refusing any Bash command that names the file. **Residual:** that last layer is a
+token scan, so a nested interpreter that assembles the path at run time is not
+seen by it, and a Bash call the Operator approves to run outside the sandbox
+then meets only that scan.
+
 ---
 
 ## Sandboxing: blast-radius containment (REQ-380)
