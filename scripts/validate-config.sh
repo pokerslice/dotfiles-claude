@@ -3136,14 +3136,16 @@ else
 fi
 
 # AB#596 (the capability, not just the guard): a gate id may carry MULTIPLE
-# DISTINCT anchors and they are ACCEPTED. hook:gate-tracked-edit now registers
-# two — the context-less deny and the wrong-writer deny — so the real run above
-# must report exactly two 'covered' lines for it.
+# DISTINCT anchors and they are ACCEPTED. hook:gate-tracked-edit registers
+# several (the context-less deny, the wrong-writer deny, the override-file deny
+# of AB#698), so the real run above must report one accepted 'covered' line for
+# EACH of its manifest lines — and there must be more than one.
 _gte_covered="$(printf '%s\n' "$gfc_out" | grep -c 'ok:.*hook:gate-tracked-edit — covered')"
-if [ "$_gte_covered" -eq 2 ]; then
-  echo "ok:   positive control — hook:gate-tracked-edit carries two accepted falsification anchors (multi-anchor per gate id)"
+_gte_listed="$(grep -c '^hook:gate-tracked-edit|covered|' tests/gate-falsification.manifest)"
+if [ "$_gte_listed" -ge 2 ] && [ "$_gte_covered" -eq "$_gte_listed" ]; then
+  echo "ok:   positive control — hook:gate-tracked-edit carries $_gte_covered accepted falsification anchors (multi-anchor per gate id)"
 else
-  echo "FAIL: positive control — expected 2 accepted anchors for hook:gate-tracked-edit, found $_gte_covered"
+  echo "FAIL: positive control — expected $_gte_listed (>= 2) accepted anchors for hook:gate-tracked-edit, found $_gte_covered"
   fail=1
 fi
 

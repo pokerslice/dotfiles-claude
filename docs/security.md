@@ -35,15 +35,37 @@ is absent, so every dangerous operation prompts.
 
 The list also denies Write/Edit of `~/.claude/gate-override.json`, the
 single-use authorization with which the **Operator** — never the agent — lets
-one merge past the runtime-currency gate (`home/hooks/gate-runtime-currency.sh`:
-honoured only for that gate, with a non-empty reason and an expiry at most 30
-minutes ahead; consumed on use; recorded in the gate log). Three layers keep the
-agent from minting it: this deny rule (file tools), the sandbox write allowlist
-below (which grants nothing under `~/.claude` except the gate log), and the hook
-refusing any Bash command that names the file. **Residual:** that last layer is a
-token scan, so a nested interpreter that assembles the path at run time is not
-seen by it, and a Bash call the Operator approves to run outside the sandbox
-then meets only that scan.
+one merge past the runtime-currency gate (`home/hooks/gate-runtime-currency.sh`).
+It is honoured only for that gate and the repository named in it, with a
+non-empty reason, an expiry at most 30 minutes ahead, and for exactly one simple
+`queue.sh integrate` command; it is consumed by the first integrate of any kind,
+honoured or not; an honoured bypass is written to the gate log and verified
+there (refused if it cannot be), and it still asks the human to confirm the
+merge. Records of *refusals* are best-effort: the refusal stands either way.
+
+What keeps the agent from minting it, and exactly how far each layer reaches:
+
+- **File tools** — this deny rule, plus `gate-tracked-edit.sh` refusing a write
+  whose fully resolved path is that file (a symlinked directory alias, or a
+  different letter case on a case-insensitive filesystem).
+- **Sandboxed Bash** — the sandbox write allowlist below grants nothing under
+  `~/.claude` except the gate log, so the OS refuses the write.
+- **Bash, by text** — the hook refuses any command containing `gate-override`
+  in any letter case, quotes removed (reads and searches included).
+
+**Residual.** The text scan does not see a name the shell or an interpreter
+*builds* at run time — brace expansion (`gate-o{verride,}`), a variable
+assembled in pieces, base64, a nested `python -c`. Sandboxed, those still hit
+the OS write refusal. But `permissions.allow` carries `Bash(*)`, so a Bash call
+that runs **outside the sandbox** — approved by the Operator, *or by the
+auto-mode classifier* — meets only the text scan and can write the file. A
+follow-up item scopes that; nothing here closes it.
+
+The gate itself guards against **accidental** staleness, not an adversary: it
+judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or
+`origin/HEAD`, or `init.defaultBranch`) can be moved by anyone who can write
+the repository. `queue.sh` fetches before it lands, so a moved ref fools the
+gate, not the merge.
 
 ---
 

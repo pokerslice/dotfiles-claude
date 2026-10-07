@@ -1,67 +1,80 @@
 #!/usr/bin/env bash
 # PreToolUse guard (Bash): refuse the merge-to-main action — `queue.sh integrate` —
 # while the INSTALLED runtime is stale, judged at the checkout it is projected FROM
-# against the integrating repository's default branch (AB#629, AB#698).
+# against the merged repository's default branch (AB#629, AB#698).
 #
 # Why this exists: AB#620 established that the harness in effect is whatever the
 # runtime projection (~/.claude symlinks) points at, and that a stale projection
 # silently drains with retired agents, superseded hooks and already-fixed bugs.
-# This gate makes currency ENFORCEABLE at the one irreversible governed action:
-# nothing merges onto the default branch while the hooks/agents/skills actually in
-# effect differ from it.
+# This gate makes currency ENFORCEABLE at the one irreversible governed action.
 #
-# WHAT IS JUDGED (AB#698 / REQ-710). AB#629's first version ran the INTEGRATING
-# repo's `install.sh --check`, which asks the wrong question twice over: it judges
-# the links against the integrating checkout rather than against the default
-# branch, and when the runtime is projected from a different clone (observed:
-# ~/git/dotfiles-mui while the drain ran in dotfiles-claude) it judges a checkout
-# the runtime is not even projected from. Now:
-#   * the PROJECTION SOURCE is resolved from this hook's OWN path — the realpath of
-#     BASH_SOURCE, whose git toplevel is the checkout ~/.claude/hooks links into.
-#     The hook IS the projected runtime, so nothing in the change being merged can
-#     redirect the judgment, and no code from that change is ever executed;
-#   * the INTEGRATING repo is still resolved from the invoked queue.sh token, never
-#     from cwd (AB#629 security review, Case B — regression-tested);
-#   * the judgment itself is hook_runtime_currency in lib.sh, shared with the
-#     drain's resume preflight: the projected paths' object ids at the source's
-#     HEAD must equal those at the integrating repo's LOCAL origin/<default>, the
-#     source must be clean on those paths, and the source's own
-#     `install.sh --check` must pass. No network. Undeterminable is a refusal.
+# WHAT IT IS AND IS NOT. A guard against ACCIDENTAL staleness, not an adversarial
+# boundary. It compares against the LOCAL refs/remotes/origin/<default> and never
+# fetches; that ref can be moved by anyone who can write the repository
+# (`git update-ref`, a local `git fetch . X:refs/remotes/origin/main`,
+# symbolic-ref on origin/HEAD, init.defaultBranch). queue.sh fetches before it
+# lands, so the real merge target is still right — a moved ref fools this gate,
+# not the merge.
+#
+# WHAT IS JUDGED (AB#698 / REQ-710):
+#   * the PROJECTION SOURCE is derived from this hook's own resolved path by
+#     STRUCTURE: it must end in /home/hooks/gate-runtime-currency.sh, the prefix is
+#     the source, and git must agree that prefix is a checkout's top. A git
+#     directory planted further down (<src>/home/.git) cannot move it;
+#   * the repositories judged are BOTH the one the queue.sh token lives in and the
+#     one the command's cwd is in — queue.sh merges its cwd's repository
+#     (_queue_repo_root), so the token alone judged the wrong repo when the harness
+#     queue was run from a target worktree. Each one that is a harness checkout
+#     (hook_is_harness: this gate's file on its default branch) must be current;
+#     an unresolvable queue.sh token with a harness cwd is a refusal;
+#   * the judgment is hook_runtime_currency (lib.sh), shared with the drain's
+#     resume preflight. It EXECUTES NOTHING from either repository — no install.sh,
+#     no git hook, filter, fsmonitor or other config-named command: the hook runs
+#     outside the sandbox and the source can be the very tree the agent edits.
+#     Rendered-settings drift and the other `install.sh --check` invariants are
+#     outside it; the drain preflight still runs --check.
 #
 # Scope: the integrate (merge-to-main) call only — the irreversible step, and a rare
 # one. It is NOT wired to claim_item: a claim is reversible.
 #
 # THE BYPASS (AB#698 / REQ-711) is a single-use authorization FILE the Operator
-# creates in their own terminal — never an environment variable. The old
-# `CLAUDE_GATE_OVERRIDE=1` advice was unreachable (a session's hooks inherit the
-# environment Claude Code was launched with, not an inline `VAR=1 cmd` prefix) and,
-# where it did work, invisible; it is NOT honoured by this gate any more. The file
-# ($HOME/.claude/gate-override.json):
-#   {"gate":"runtime-currency","reason":"<non-empty>","expires":"YYYY-MM-DDTHH:MM:SSZ"}
-# is honoured only when the gate matches, the reason is non-empty, it has not
-# expired, and its expiry is at most 30 minutes ahead. A file naming this gate is
-# CONSUMED on first sight (renamed away, then deleted) whether or not it is
-# honoured, so it covers exactly one merge. Every use and every refusal is logged.
-# Consuming is a rename in the hook process itself; a rename that fails (e.g. a
-# hook environment that cannot write ~/.claude) refuses the bypass — an
-# authorization that cannot be used up is never honoured.
+# creates in their own terminal — never an environment variable (an inline
+# `CLAUDE_GATE_OVERRIDE=1 cmd` never reaches a hook, and is not honoured here):
+#   {"gate":"runtime-currency","repo":"<toplevel>","reason":"<non-empty>",
+#    "expires":"YYYY-MM-DDTHH:MM:SSZ"}                  ($HOME/.claude/gate-override.json)
+#   * CONSUMED ON FIRST SIGHT: on ANY integrate — stale or current, honoured or
+#     not, symlink or regular file — it is renamed away (rename never follows a
+#     symlink) and deleted, and that is logged. So an authorization created while
+#     the runtime was current cannot linger and cover a later stale merge.
+#   * honoured only when, read from the claimed file: it is a regular file of at
+#     most 4 KB, the gate matches, "repo" is the repository being merged, the
+#     reason is non-empty, the expiry is in the future and at most 30 minutes
+#     ahead — AND the command is exactly ONE simple integrate (no separator, no
+#     loop or conditional keyword, no command or process substitution), so one
+#     authorization admits one integrate invocation. That invocation may still
+#     land every entry queued at the time; the queue, not this gate, decides that;
+#   * honouring REQUIRES the record: the override is written to the gate log with
+#     hook_log_event_checked and refused if it cannot be verified there;
+#   * an honoured bypass answers permissionDecision "ask" with the Operator's
+#     reason, so a human confirms the merge whatever spelling of integrate it uses.
 #
-# WHO CAN CREATE IT. The agent is kept from writing it by three layers:
-#   1. permissions.deny Write/Edit(//**/.claude/gate-override.json) in
-#      home/settings.base.json — the file tools;
-#   2. the OS sandbox: sandbox.filesystem.allowWrite does not cover ~/.claude
-#      (except the evidence log), so a sandboxed Bash command cannot write it;
-#   3. the guard below: any Bash command that names the file is refused.
-# RESIDUAL (stated, not hidden): layer 3 is a token scan. A nested interpreter that
-# BUILDS the path at run time (`python -c` joining string pieces, a glob, base64)
-# is not seen by it — the AB#649 class — and a Bash call the Operator lets run
-# outside the sandbox then has only layer 3 in its way. Approving an unsandboxed
-# command is the Operator's call; this gate cannot make it for them.
+# WHO CAN CREATE IT. The agent is kept from writing it by:
+#   1. permissions.deny Write/Edit(//**/.claude/gate-override.json), plus a
+#      symlink-resolving check in gate-tracked-edit.sh — the file tools;
+#   2. the OS sandbox: sandbox.filesystem.allowWrite grants nothing under
+#      ~/.claude except the evidence log;
+#   3. the guard below: any Bash command naming `gate-override` is refused.
+# RESIDUAL (stated, not hidden): layer 3 is a text scan. Shell expansion
+# (`gate-o{verride,}`, a variable assembled in pieces) and nested interpreters
+# (`python -c` building the name) defeat it — the AB#649 class. And a Bash call
+# that runs OUTSIDE the sandbox — approved by the Operator, or by the auto-mode
+# classifier — meets only that scan, since permissions.allow includes Bash(*). A
+# follow-up item scopes that; this gate cannot.
 #
 # Contract (Claude Code PreToolUse):
 #   stdin  — {"tool_name":"Bash","tool_input":{"command":"…"},"cwd":"…"}
-#   exit 0 — allow (stdout stays EMPTY: no permissionDecision, so any
-#            permissions.ask approval for the merge still applies);
+#   exit 0 — allow: stdout EMPTY (normal permission flow) or, for an honoured
+#            bypass, a permissionDecision "ask";
 #   exit 2 — deny, with the reason on stderr.
 
 set -uo pipefail
@@ -73,6 +86,7 @@ HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 HOOK_NAME='gate-runtime-currency'
 OVERRIDE_GATE='runtime-currency'
 OVERRIDE_MAX_SECS=1800
+OVERRIDE_MAX_BYTES=4096
 OVERRIDE_FILE="${HOME:-}/.claude/gate-override.json"
 
 input="$(cat)"
@@ -83,62 +97,50 @@ cmd="$(hook_json_str "$input" '.tool_input.command')"
 [ -n "$cmd" ] || exit 0
 
 # The command runs in the Bash tool's live cwd (which a prior `cd` may have moved),
-# carried as .cwd — not the hook process's own $PWD. Same reasoning as
-# guard-default-branch.sh.
+# carried as .cwd — not the hook process's own $PWD.
 cwd="$(hook_json_str "$input" '.cwd')"
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 
 # PARSING: the whole command goes through hook_tokenize (lib.sh) exactly once —
 # quote-aware, so `bash "scripts/forge/queue.sh" integrate` and
-# `bash scripts/forge/queue.sh integrate` are recognised identically, and a mere
-# mention of the word "integrate" in some other command's string argument is not.
+# `bash scripts/forge/queue.sh integrate` are recognised identically.
 hook_tokenize "$cmd"
 tokens=( ${HOOK_TOKENS[@]+"${HOOK_TOKENS[@]}"} )
 
 # --- 1. the agent may not touch the override file -----------------------------
-# Refuse any command that NAMES it: a token (quote-removed, so `gate-over"ride".json`
-# is the same word) or the raw text containing `.claude/gate-override.json`, or a
-# whitespace-free token ENDING in `gate-override.json` (a bare relative path, a
-# `>gate-override.json` redirection, `of=…`). The whitespace rule keeps prose that
-# merely mentions the file name (a commit message) out of it; a path under .claude
-# is refused wherever it appears, prose included — use `git commit -F` for such a
-# message. Reads are refused too: nothing in a session needs to touch this file,
-# and a read-only allowance would be one more parser to get right.
-_names_override_file() {
-  local t
-  case "$cmd" in *.claude/gate-override.json*) return 0 ;; esac
-  for t in ${tokens[@]+"${tokens[@]}"}; do
-    case "$t" in
-      *.claude/gate-override.json*) return 0 ;;
-      *[[:space:]]*) continue ;;
-      *gate-override.json) return 0 ;;
-    esac
-  done
-  return 1
-}
-if _names_override_file; then
-  reason="a Bash command naming the runtime-currency override file — only the Operator creates that authorization, in their own terminal, never the agent (AB#698)"
-  hook_log_event deny "$HOOK_NAME" "$cwd" "$OVERRIDE_FILE" "$reason" "$cmd"
-  cat >&2 <<EOF
+# Refuse any command whose text — raw, or quote-removed token by token (so
+# `gate-over"ride"` is the same word) — contains `gate-override`, in any letter
+# case (the default macOS filesystem is case-insensitive: Gate-Override.json IS
+# the file). Deliberately broad: reads, searches and prose mentions are refused
+# too, because every narrower rule was evaded (an unspaced `open('…')`, a token
+# that merely starts with the name). What it cannot see is in the header.
+_lc="$(printf '%s\n' "$cmd" ${tokens[@]+"${tokens[@]}"} | tr '[:upper:]' '[:lower:]')"
+case "$_lc" in
+  *gate-override*)
+    reason="a Bash command naming the runtime-currency override file — only the Operator creates that authorization, in their own terminal, never the agent (AB#698)"
+    hook_log_event deny "$HOOK_NAME" "$cwd" "$OVERRIDE_FILE" "$reason" "$cmd"
+    cat >&2 <<EOF
 BLOCKED: $reason
 
 The bypass of the runtime-currency gate is an Operator decision. It does not
 become one because the agent wrote the file. If a bypass is warranted, stop and
 ask the Operator; they create it themselves, outside this session.
 
-(Searching code for the name? Use a pattern that is not the literal file name,
-e.g. 'gate-override\.json'. A commit message naming the path: use -F <file>.)
+(This refuses ANY command containing that name, reads and searches included.
+To search code for it, use a pattern that is not the literal name, e.g.
+'gate-overr[i]de'; for a commit message naming it, use git commit -F <file>.)
 EOF
-  exit 2
-fi
+    exit 2
+    ;;
+esac
 
 # --- 2. is this the merge-to-main call? ---------------------------------------
-# Look for a `queue.sh` command token whose first POSITIONAL argument (flags
-# skipped) is `integrate`, before any command separator. A token is a queue.sh
-# invocation when its basename is queue.sh — covering an absolute path, a
-# repo-relative path, or a bare name.
-_is_integrate=0
+# A `queue.sh` command token (basename queue.sh) whose first POSITIONAL argument
+# (flags skipped) is `integrate`, before any command separator. Every such call
+# is counted: the override honours exactly one.
+_integrates=0
 _qtok=""
+_qidx=-1
 _n=${#tokens[@]}
 _i=0
 while [ "$_i" -lt "$_n" ]; do
@@ -149,62 +151,87 @@ while [ "$_i" -lt "$_n" ]; do
         case "${tokens[$_j]}" in
           '&&'|'||'|';'|'|'|'&') break ;;   # end of this sub-command
           -*) _j=$((_j + 1)); continue ;;    # skip flags/options
-          integrate) _is_integrate=1; _qtok="${tokens[$_i]}"; break ;;
+          integrate)
+            _integrates=$((_integrates + 1))
+            if [ -z "$_qtok" ]; then _qtok="${tokens[$_i]}"; _qidx=$_i; fi
+            break ;;
           *) break ;;                         # first positional is not `integrate`
         esac
       done
       ;;
   esac
-  [ "$_is_integrate" -eq 1 ] && break
   _i=$((_i + 1))
 done
 
-[ "$_is_integrate" -eq 1 ] || exit 0   # not a merge-to-main call — nothing to gate
+[ "$_integrates" -gt 0 ] || exit 0   # not a merge-to-main call — nothing to gate
 
-# --- 3. the INTEGRATING repo: from the queue.sh token, never cwd ---------------
-# The token's dir is resolved against the command's cwd; a bare `queue.sh` (on
-# PATH) falls back to cwd. Keying on cwd alone would let a hostile cwd decide
-# which repository is judged (AB#629 security review, Case B).
+# --- 3. the repositories: the queue.sh token's AND the cwd's ------------------
+# Resolved by git path lookup only; no code from either is executed. A token the
+# hook cannot resolve to a real directory (`~/…` is expanded; `$VAR/…` cannot
+# be) is remembered: with a harness cwd it is a refusal, never a pass.
 _qdir=""
+# shellcheck disable=SC2088  # a LITERAL leading ~/ in the token is what is matched
 case "$_qtok" in
   queue.sh) _qdir="$cwd" ;;
+  *'$'*)    _qdir="" ;;
+  '~/'*)    _qdir="$(dirname -- "${HOME:-}/${_qtok#\~/}")" ;;
   /*)       _qdir="$(dirname -- "$_qtok")" ;;
   *)        _qdir="$cwd/$(dirname -- "$_qtok")" ;;
 esac
-top="$(git -C "$_qdir" rev-parse --show-toplevel 2>/dev/null)" || exit 0
-[ -n "$top" ] || exit 0
+tok_top=""
+if [ -n "$_qdir" ] && [ -d "$_qdir" ]; then
+  tok_top="$(_hook_git -C "$_qdir" rev-parse --show-toplevel 2>/dev/null)" || tok_top=""
+fi
+cwd_top="$(_hook_git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || cwd_top=""
 
-# Only a harness repository has a runtime to be current against. Decided from its
-# DEFAULT BRANCH as well as its working tree, so a change that deletes
-# scripts/install.sh cannot take itself out of scope; the working-tree half only
-# ever widens scope (more refusals), never narrows it.
-_branch="$(hook_default_branch "$top")" || _branch=""
-[ -n "$_branch" ] || _branch=main
-if [ ! -f "$top/scripts/install.sh" ] &&
-   ! git -C "$top" cat-file -e "refs/remotes/origin/$_branch:scripts/install.sh" 2>/dev/null; then
-  exit 0
+# The repository the queue MERGES is its cwd's (_queue_repo_root); the token's
+# only when the cwd is not in a repository at all.
+merge_top="${cwd_top:-$tok_top}"
+
+judged=()
+for _r in "$tok_top" "$cwd_top"; do
+  [ -n "$_r" ] || continue
+  case " ${judged[*]+${judged[*]}} " in *" $_r "*) continue ;; esac
+  hook_is_harness "$_r" && judged+=("$_r")
+done
+unresolved=""
+if [ -z "$tok_top" ] && [ -n "$cwd_top" ] && hook_is_harness "$cwd_top"; then
+  unresolved="runtime currency could not be determined: the queue.sh path '$_qtok' does not resolve to a repository"
 fi
 
-# --- 4. the PROJECTION SOURCE: from this hook's own resolved path --------------
+# --- 4 + 5. the projection source, and the judgment -----------------------------
+verdict=0
+judgment=""
 src=""
-_self="$(hook_abs_path "${BASH_SOURCE[0]}")" || _self=""
-if [ -n "$_self" ]; then
-  src="$(git -C "${_self%/*}" rev-parse --show-toplevel 2>/dev/null)" || src=""
+if [ "${#judged[@]}" -gt 0 ] || [ -n "$unresolved" ]; then
+  _self="$(hook_abs_path "${BASH_SOURCE[0]}")" || _self=""
+  case "$_self" in
+    */"$HOOK_HARNESS_MARKER") src="${_self%/"$HOOK_HARNESS_MARKER"}" ;;
+  esac
+  if [ -n "$src" ]; then
+    _t="$(_hook_git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || _t=""
+    [ "$_t" = "$src" ] || src=""
+  fi
+  if [ -z "$src" ]; then
+    verdict=2
+    judgment="runtime currency could not be determined: this hook (${_self:-unresolved}) is not <checkout>/$HOOK_HARNESS_MARKER of a git checkout, so its projection source is unknown"
+  else
+    for _r in ${judged[@]+"${judged[@]}"}; do
+      hook_runtime_currency "$src" "$_r"
+      _v=$?
+      if [ "$_v" -ne 0 ]; then
+        judgment="$judgment${judgment:+ ; }$HOOK_CURRENCY_REASON"
+        [ "$_v" -gt "$verdict" ] && verdict=$_v
+      fi
+    done
+  fi
+  if [ -n "$unresolved" ]; then
+    judgment="$unresolved${judgment:+ ; }$judgment"
+    verdict=2
+  fi
 fi
 
-# --- 5. the judgment ------------------------------------------------------------
-if [ -z "$src" ]; then
-  judgment="runtime currency could not be determined: the projection source of ${_self:-this hook} is not a git checkout"
-  verdict=2
-else
-  hook_runtime_currency "$src" "$top"
-  verdict=$?
-  judgment="$HOOK_CURRENCY_REASON"
-fi
-[ "$verdict" -eq 0 ] && exit 0
-[ -n "$judgment" ] || judgment="runtime currency could not be determined"
-
-# --- 6. an Operator-created, single-use, recorded bypass ----------------------
+# --- 6. the Operator's single-use authorization -------------------------------
 # _utc_epoch <YYYY-MM-DDTHH:MM:SSZ> — seconds since the epoch, in pure bash
 # arithmetic (days-from-civil). Not `date -d`/`date -j -f` (GNU/BSD split) and not
 # jq's fromdateiso8601, which is off by an hour under DST with jq 1.6 on macOS.
@@ -226,43 +253,87 @@ _utc_epoch() {
   printf '%s' $(((era * 146097 + doe - 719468) * 86400 + hh * 3600 + mi * 60 + ss))
 }
 
-# Sets ov_status: none | ok | refused, and ov_why (the refusal) / ov_reason (the
-# Operator's stated reason).
+# _simple_integrate — is the command exactly ONE simple `queue.sh integrate`?
+# Leading NAME=VALUE assignments and a `bash`/`sh` launcher are allowed; any
+# separator, loop or conditional keyword, or command/process substitution is not.
+_simple_integrate() {
+  local t k=0
+  [ "$_integrates" -eq 1 ] || return 1
+  # shellcheck disable=SC2016  # literal $( and backtick are what is matched
+  case "$cmd" in *'$('*|*'`'*|*'<('*|*'>('*) return 1 ;; esac
+  for t in ${tokens[@]+"${tokens[@]}"}; do
+    case "$t" in
+      '&&'|'||'|';'|'|'|'&') return 1 ;;
+      'for'|'while'|'until'|'if'|'then'|'else'|'elif'|'fi'|'do'|'done') return 1 ;;
+      'case'|'esac'|'select'|'function') return 1 ;;
+      '{'|'}'|'('|')'|'!'|eval|exec|xargs|source|.|time|coproc) return 1 ;;
+    esac
+  done
+  while [ "$k" -lt "$_qidx" ]; do
+    case "${tokens[$k]}" in
+      [A-Za-z_]*=*) ;;
+      bash|sh|/bin/bash|/bin/sh|/usr/bin/bash) [ $((k + 1)) -eq "$_qidx" ] || return 1 ;;
+      *) return 1 ;;
+    esac
+    k=$((k + 1))
+  done
+  return 0
+}
+
+# _consume_override — on ANY integrate: claim whatever sits at the override path
+# by rename (never follows a symlink; of two concurrent integrations only one
+# rename succeeds), judge it ONLY from the claimed entry, delete it. Sets
+# ov_status none|ok|refused, ov_why, ov_reason.
 ov_status=none
 ov_why=""
 ov_reason=""
-_judge_override() {
-  local f="$OVERRIDE_FILE" gate claimed expires exp now
+_consume_override() {
+  local f="$OVERRIDE_FILE" claimed gate repo expires exp now size want
   [ -n "${HOME:-}" ] || return 0
   [ -e "$f" ] || [ -L "$f" ] || return 0
   ov_status=refused
-  if [ -L "$f" ] || [ ! -f "$f" ]; then
-    ov_why="override file is not a regular file"
-    return 0
-  fi
-  if ! gate="$(jq -r 'if type == "object" then (.gate // "") else "" end' "$f" 2>/dev/null)"; then
-    ov_why="override file is malformed (not valid JSON)"
-    return 0
-  fi
-  if [ -z "$gate" ]; then
-    ov_why="override file is malformed (no \"gate\")"
-    return 0
-  fi
-  if [ "$gate" != "$OVERRIDE_GATE" ]; then
-    ov_why="override file is for gate '$gate', not '$OVERRIDE_GATE'"
-    return 0
-  fi
-  # Claim it by rename BEFORE judging it: of two concurrent integrations only one
-  # rename can succeed, so one authorization can never cover two merges.
   claimed="$f.claimed.$$"
-  if ! mv -f "$f" "$claimed" 2>/dev/null || [ -L "$claimed" ]; then
-    rm -f "$claimed" 2>/dev/null
+  if ! mv -f "$f" "$claimed" 2>/dev/null; then
     ov_why="override file could not be consumed"
     return 0
   fi
+  if [ -L "$claimed" ] || [ ! -f "$claimed" ]; then
+    # A symlink is unlinked, not followed; a FIFO or socket is never opened (it
+    # could hang the hook); a directory cannot be unlinked and is left, logged.
+    rm -f "$claimed" 2>/dev/null
+    ov_why="override file is not a regular file"
+    return 0
+  fi
+  size="$(wc -c <"$claimed" 2>/dev/null | tr -d ' ')"
+  case "$size" in ''|*[!0-9]*) size=$((OVERRIDE_MAX_BYTES + 1)) ;; esac
+  if [ "$size" -gt "$OVERRIDE_MAX_BYTES" ]; then
+    rm -f "$claimed" 2>/dev/null
+    ov_why="override file is larger than $OVERRIDE_MAX_BYTES bytes"
+    return 0
+  fi
+  if ! gate="$(jq -r 'if type == "object" then (.gate // "") else "" end' "$claimed" 2>/dev/null)"; then
+    rm -f "$claimed" 2>/dev/null
+    ov_why="override file is malformed (not valid JSON)"
+    return 0
+  fi
+  repo="$(jq -r '.repo | if type == "string" then . else "" end' "$claimed" 2>/dev/null)" || repo=""
   ov_reason="$(jq -r '.reason | if type == "string" then . else "" end' "$claimed" 2>/dev/null)" || ov_reason=""
   expires="$(jq -r '.expires | if type == "string" then . else "" end' "$claimed" 2>/dev/null)" || expires=""
   rm -f "$claimed" 2>/dev/null
+  if [ "$gate" != "$OVERRIDE_GATE" ]; then
+    ov_why="override file is for gate '${gate:-<none>}', not '$OVERRIDE_GATE'"
+    return 0
+  fi
+  if [ -z "$repo" ]; then
+    ov_why="override file names no \"repo\""
+    return 0
+  fi
+  want="$(hook_abs_path "$merge_top" 2>/dev/null)" || want="$merge_top"
+  repo="$(hook_abs_path "$repo" 2>/dev/null)" || repo=""
+  if [ -z "$merge_top" ] || [ "$repo" != "$want" ]; then
+    ov_why="override file is for repo '$repo', not the repo being merged ('${merge_top:-<none>}')"
+    return 0
+  fi
   if [ -z "${ov_reason//[[:space:]]/}" ]; then
     ov_why="override file is malformed (empty \"reason\")"
     return 0
@@ -281,41 +352,68 @@ _judge_override() {
     ov_why="override expiry $expires is more than $((OVERRIDE_MAX_SECS / 60)) minutes ahead"
     return 0
   fi
+  if ! _simple_integrate; then
+    ov_why="an authorization covers exactly ONE simple integrate command (no separators, loops, conditionals or substitutions)"
+    return 0
+  fi
   ov_status=ok
 }
-_judge_override
+_consume_override
 
-if [ "$ov_status" = ok ]; then
-  hook_log_event override "$HOOK_NAME" "${src:-$top}" "queue.sh integrate" \
-    "operator override: $ov_reason | bypassed: $judgment" "$cmd"
-  echo "NOTE: runtime-currency refusal bypassed ONCE by the Operator's authorization ($ov_reason); the authorization is consumed." >&2
+_log_path="${merge_top:-${src:-$cwd}}"
+
+if [ "$verdict" -eq 0 ]; then
+  # Current: nothing to bypass. A present authorization was still consumed, so
+  # it cannot linger into a later stale merge — say so.
+  if [ "$ov_status" != none ]; then
+    hook_log_event override-unused "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
+      "repo $_log_path: authorization consumed unused (runtime current${ov_why:+; $ov_why})" "$cmd"
+  fi
   exit 0
 fi
 
+if [ "$ov_status" = ok ]; then
+  if hook_log_event_checked override "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
+       "repo $_log_path: operator override: $ov_reason | bypassed: $judgment" "$cmd"; then
+    echo "NOTE: runtime-currency refusal bypassed ONCE by the Operator's authorization ($ov_reason); it is consumed." >&2
+    jq -nc --arg r "Runtime-currency refusal bypassed by the Operator's single-use authorization for $_log_path: $ov_reason — confirm this merge." \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
+    exit 0
+  fi
+  ov_status=refused
+  ov_why="the bypass could not be recorded in the gate log, and an unrecorded bypass is not honoured"
+fi
+
 # The override verdict goes FIRST: the log caps a field at HOOK_LOG_FIELD_MAX, and
-# the judgment (two absolute paths) is the long part.
+# the judgment (absolute paths) is the long part. Best-effort: this refusal
+# stands whether or not the record lands.
 reason="$judgment"
 [ "$ov_status" = refused ] && reason="[override refused: $ov_why] $judgment"
-hook_log_event deny "$HOOK_NAME" "${src:-$top}" "queue.sh integrate" "$reason" "$cmd"
+hook_log_event deny "$HOOK_NAME" "${src:-$cwd}" "$_log_path" "$reason" "$cmd"
 
 _src_shown="${src:-<unresolved>}"
+_repo_shown="${merge_top:-<the repository being merged>}"
 cat >&2 <<EOF
 BLOCKED: refusing to merge onto the default branch — $reason
 
 The runtime in effect is projected from: $_src_shown
-Bring that checkout level with origin/$_branch (commit or discard what is
-uncommitted there, fast-forward its default branch), re-project, and retry:
+Bring that checkout level with its default branch (commit or discard what is
+uncommitted there, fast-forward it), re-project, and retry:
 
   git -C "$_src_shown" status
   bash "$_src_shown/scripts/install.sh"           # re-projects hooks/agents/skills/settings
   bash "$_src_shown/scripts/install.sh" --check   # expect exit 0
 
-A bypass is the OPERATOR's decision, made outside the agent: in their own
-terminal they create a single-use authorization, valid for at most 30 minutes,
-which this gate consumes on the next integrate and records with its reason:
+(This judges the LOCAL origin/<default> ref, offline: it catches a runtime left
+behind by accident, not a deliberately moved ref; queue.sh fetches before it lands.)
 
-  jq -n --arg r "<why this merge may proceed>" \\
-    '{gate:"runtime-currency", reason:\$r, expires:((now+900)|strftime("%Y-%m-%dT%H:%M:%SZ"))}' \\
+A bypass is the OPERATOR's decision, made outside the agent: in their own
+terminal they create a single-use authorization for this repository, valid for
+at most 30 minutes. It is consumed by the next integrate of any kind, admits one
+simple integrate command, and is recorded with its reason:
+
+  jq -n --arg repo "$_repo_shown" --arg r "<why this merge may proceed>" \\
+    '{gate:"runtime-currency", repo:\$repo, reason:\$r, expires:((now+900)|strftime("%Y-%m-%dT%H:%M:%SZ"))}' \\
     > ~/.claude/gate-override.json
 
 An inline CLAUDE_GATE_OVERRIDE=1 is not honoured by this gate.

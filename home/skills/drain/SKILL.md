@@ -102,7 +102,12 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
      bash -c '. "$1/home/hooks/lib.sh"; hook_runtime_currency "$1" "$1"; rc=$?
               printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc' _ "$HARNESS"
      ```
-     exits **0**; `1` is stale and `2` undeterminable — both blockers.
+     exits **0**; `1` is stale and `2` undeterminable — both blockers. (It
+     executes nothing from either checkout; `--check` above stays the one
+     place rendered-settings drift is caught.) **Every landing that touches
+     projected paths makes the projection source stale by design:** the
+     Operator pulls it and re-runs `install.sh` before the next integrate, or
+     that integrate is refused.
 
    Any of these failing is the same systemic blocker. (Observed AB#640: the
    runtime was projected from a second clone, `~/git/dotfiles-mui`, while the
