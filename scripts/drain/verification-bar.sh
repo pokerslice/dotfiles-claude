@@ -33,20 +33,31 @@
 #                                                         # bats is the pinned one
 #                                                         # (exit 65 if not)
 #
-# Version-hermetic (AB#661): before anything runs, the bar asserts that `bats
-# --version` is exactly BATS_PINNED from scripts/lint-shell.sh -- the line CI
-# installs from -- so the bar, the queue gate and CI run the same bats. A
-# missing or different bats is a CONFIGURATION error, exit 65, which the
-# integration queue treats as "the host cannot run the bar" and never as a
-# failed change. Every other bar failure exits 1: the steps run code from the
-# tree under test, and a tree must not be able to dress its own red up as a
-# host fault (see _vbar_step).
+# Version-hermetic for BATS (AB#661): before anything runs (`run`, `run-clean`),
+# the bar asserts that `bats --version` is exactly BATS_PINNED from
+# scripts/lint-shell.sh -- the line CI and the release job install from -- so
+# the bar, the queue gate and CI run the same bats. A missing or different bats
+# is a CONFIGURATION error, exit 65; the integration queue re-runs this check
+# from its trusted copy to corroborate a gate's 65 and then leaves the change
+# queued instead of ejecting it. The scope is bats only: a shellcheck version
+# skew is still just a local WARNING from lint-shell.sh (fatal only in CI), so
+# lint results can still diverge from CI's (the AB#627 class) and such a
+# divergence is a normal failure, not a 65.
 #
-# `run` executes in REPO (default: $PWD), which is what lets it be exported
-# verbatim as the queue gate — the queue invokes it with the working directory
-# set to the prospective merged tree:
+# Exit codes: 0 green; 65 ONLY from _vbar_assert_bats_version (pin unreadable,
+# bats missing or not the pin); 1 for any failing bar step -- the steps run code
+# from the tree under test, and a tree must not be able to dress its own red up
+# as a host fault (see _vbar_step); 66 run-clean was given a path that is not a
+# git worktree; 73 run-clean could not create its temp dir or clone; 64 usage.
 #
-#   export FORGE_QUEUE_GATE="bash scripts/drain/verification-bar.sh"
+# `run` executes in REPO (default: $PWD), which is what lets it be the queue
+# gate — the queue invokes it with the working directory set to the prospective
+# merged tree. The tracked default (scripts/queue-gate.json) already does that
+# from the TRUSTED worktree; an override must do the same, by ABSOLUTE path from
+# your own worktree, never a relative one (which would run the merged tree's own
+# copy of this bar — AB#594 F1, change-flow.md § The integration queue):
+#
+#   export FORGE_QUEUE_GATE="bash $(git rev-parse --show-toplevel)/scripts/drain/verification-bar.sh"
 #   bash scripts/forge/queue.sh integrate
 #
 set -euo pipefail
@@ -68,25 +79,44 @@ _vbar_bats_args() {
 # (FORGE_QUEUE_REPO) with cwd in the untrusted merged tree, and the tree must not
 # get to choose which bats judges it. Resolved at load time (before any cd) and
 # with parameter expansion, not `dirname`, so a minimal-PATH caller still works.
-case "${BASH_SOURCE[0]}" in
-  */*) _VBAR_DIR="$(cd "${BASH_SOURCE[0]%/*}" && pwd)" ;;
-  *)   _VBAR_DIR="$PWD" ;;
+# A BASH_SOURCE without a slash is a file bash opened from $PWD (one it found on
+# PATH is reported with its full path); it is still checked and resolved rather
+# than assumed. `CDPATH=` keeps an exported CDPATH from redirecting the cd (and
+# from making cd print the directory into the captured value -- a spurious 65).
+_vbar_src="${BASH_SOURCE[0]}"
+case "$_vbar_src" in
+  */*) ;;
+  *) [ -f "$_vbar_src" ] || _vbar_src="$(type -P -- "$_vbar_src" 2>/dev/null || printf '%s' "$_vbar_src")" ;;
+esac
+case "$_vbar_src" in
+  */*) _VBAR_DIR="$(CDPATH='' cd -- "${_vbar_src%/*}" && pwd)" ;;
+  *)   _VBAR_DIR="$(CDPATH='' cd -- . && pwd)" ;;
 esac
 
+# _vbar_pin_file — the absolute path of the file the pin is read from.
+_vbar_pin_file() {
+  local d
+  d="$(CDPATH='' cd -- "${_VBAR_DIR}/.." 2>/dev/null && pwd)" || d="${_VBAR_DIR}/.."
+  printf '%s/lint-shell.sh' "$d"
+}
+
 # _vbar_pinned_bats — BATS_PINNED from scripts/lint-shell.sh, read with the SAME
-# sed expression ci.yml's "Install pinned bats" step uses.
+# sed expression the workflows' "Install pinned bats" step uses.
 _vbar_pinned_bats() {
-  sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' "${_VBAR_DIR}/../lint-shell.sh" 2>/dev/null
+  sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' "$(_vbar_pin_file)" 2>/dev/null
 }
 
 # _vbar_assert_bats_version — return 0 when `bats --version` is exactly the pin;
-# otherwise print a CONFIGURATION ERROR naming both versions and the fix, and
-# return 65. Never treated as a failed change (AB#661).
+# otherwise print a CONFIGURATION ERROR naming both versions, the pin's source
+# file and the fix, and return 65. Never treated as a failed change (AB#661).
+# The pin VALUE and the absolute FILE it came from are always printed, so an
+# operator can see a wrong pin (e.g. "6.6.6") in the trusted copy for what it is.
 _vbar_assert_bats_version() {
-  local pin have=""
+  local pin have="" pinfile
+  pinfile="$(_vbar_pin_file)"
   pin="$(_vbar_pinned_bats)"
   if [ -z "$pin" ]; then
-    echo "CONFIGURATION ERROR: could not read BATS_PINNED from ${_VBAR_DIR}/../lint-shell.sh" >&2
+    echo "CONFIGURATION ERROR: could not read BATS_PINNED from ${pinfile}" >&2
     return 65
   fi
   if command -v bats >/dev/null 2>&1; then
@@ -95,7 +125,7 @@ _vbar_assert_bats_version() {
   [ "$have" = "Bats ${pin}" ] && return 0
   {
     echo "CONFIGURATION ERROR: this host's bats is '${have:-not installed}', the bar requires 'Bats ${pin}'"
-    echo "  (BATS_PINNED in scripts/lint-shell.sh -- the same pin CI installs)."
+    echo "  (pin: BATS_PINNED=\"${pin}\" in ${pinfile} -- the same pin CI installs)."
     echo "  This is NOT a failed change: the host cannot run the bar, so nothing was tested."
     echo "  Fix the host: install bats-core ${pin} first on PATH, e.g."
     echo "    git clone --depth 1 --branch v${pin} https://github.com/bats-core/bats-core.git <dir>"
@@ -190,19 +220,25 @@ _vbar_run() {
 # clean tree, and a bar run against uncommitted bytes proves nothing about what
 # lands. Setting `core.hooksPath` in the clone's LOCAL config overrides any
 # global value for every git command the suites run inside it.
+#
+# The bats version is asserted FIRST, before any clone, so a host that cannot run
+# the bar spends nothing. Its own setup failures use codes other than 65 (66 not a
+# worktree, 73 temp dir / clone failed): 65 is reserved for the version check
+# (header § Exit codes).
 _vbar_run_clean() {
   local src top clone
+  _vbar_assert_bats_version || exit 65
   src="${1:-$PWD}"
   top="$(git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || {
     echo "verification-bar.sh: '$src' is not a git worktree" >&2
-    exit 65
+    exit 66  # EX_NOINPUT
   }
-  clone="$(mktemp -d)" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 65; }
+  clone="$(mktemp -d)" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 73; }
   # shellcheck disable=SC2064  # expand $clone now: the path must survive into the trap
   trap "rm -rf '$clone'" EXIT
   echo "### clean-clone: cloning $top (committed HEAD only) ###"
   _vbar_clean_clone "$top" "$clone/repo" \
-    || { echo "verification-bar.sh: clone of '$top' failed" >&2; exit 65; }
+    || { echo "verification-bar.sh: clone of '$top' failed" >&2; exit 73; }  # EX_CANTCREAT
   echo "### clean-clone: ambient core.hooksPath neutralised; running the bar ###"
   _vbar_run "$clone/repo"
 }
@@ -222,7 +258,11 @@ _vbar_clean_clone() {
 
 # CLI dispatch — active ONLY when executed, not when sourced, so a test can
 # source this file and exercise _vbar_clean_clone / _vbar_bats_args directly.
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+# "Sourced" is detected by whether a top-level `return` is legal, NOT by
+# comparing BASH_SOURCE with $0: when bash finds a slash-less script name on
+# PATH, BASH_SOURCE is the full path while $0 is the bare name, and that
+# comparison made an EXECUTED bar silently do nothing and exit 0 (AB#661).
+if ! (return 0 2>/dev/null); then
   case "${1:-run}" in
     bats-jobs-args)
       _vbar_bats_args

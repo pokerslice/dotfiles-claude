@@ -982,7 +982,24 @@ JSON
 # ---------------------------------------------------------------------------
 # The bar exits 65 when the HOST cannot run it (no bats, or not the pinned
 # version). That is not a verdict on any change, so the queue must not eject,
-# must not narrow, and must leave the unit queued.
+# must not narrow, and must leave the unit queued — but only once the queue's own
+# TRUSTED bats-version-check (this checkout's verification-bar.sh, run with the
+# gate's PATH) corroborates it. Each test therefore decides the host's bats with
+# _host_bats, never the real one: a wrong version makes a gate 65 corroborated,
+# the pinned version makes it an ordinary failure.
+
+# _host_bats <version> — a dir holding a fake `bats` that reports <version>;
+# prepend it to PATH. Echoes the dir.
+_host_bats() {
+  mkdir -p "$TMP/hostbin"
+  printf '#!/usr/bin/env bash\n[ "$1" = "--version" ] && { echo "Bats %s"; exit 0; }\nexit 0\n' "$1" \
+    >"$TMP/hostbin/bats"
+  chmod +x "$TMP/hostbin/bats"
+  printf '%s' "$TMP/hostbin"
+}
+
+# The pin the trusted check holds the host to, read with the workflows' sed.
+_bats_pin() { sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' "${REPO}/scripts/lint-shell.sh"; }
 
 # _write_gate_cfg <multi-exit> <single-exit> — a counting gate that exits
 # <multi-exit> for a unit of more than one change and <single-exit> otherwise.
@@ -1005,11 +1022,11 @@ EOF
   enqueue_all $ids
   _write_gate_cfg 65 65
 
-  run env FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  run env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 65 ]
   grep -qF "gate configuration error — nothing ejected, fix the host and re-run" <<<"$output"
-  ! grep -q "EJECTED" <<<"$output"
+  [[ "$output" != *"EJECTED"* ]]
   # No outcome of any kind — in particular not `rejected`.
   [ "$(bash "$QUEUE" outcomes | jq 'length')" -eq 0 ]
   # Still queued, in the queued state, proposal untouched.
@@ -1033,13 +1050,13 @@ EOF
   enqueue_all $ids
   _write_gate_cfg 65 65
 
-  run env FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  run env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 65 ]
   # One execution, no narrowing re-gates.
   [ "$(gate_executions)" -eq 1 ]
-  ! grep -q "narrowing to attribute it" <<<"$output"
-  ! grep -q "EJECTED" <<<"$output"
+  [[ "$output" != *"narrowing to attribute it"* ]]
+  [[ "$output" != *"EJECTED"* ]]
   [ "$(bash "$QUEUE" outcomes | jq 'length')" -eq 0 ]
   [ "$(jq -r '[.entries[] | select(.state == "queued")] | length' "$FORGE_QUEUE_STATE")" -eq 2 ]
   [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "config-error" ]
@@ -1053,13 +1070,13 @@ EOF
   # The batch is red (exit 1), then the host breaks: the narrowing re-gate exits 65.
   _write_gate_cfg 1 65
 
-  run env FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  run env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 65 ]
   # The batch gate plus ONE re-gate — the 65 stopped the narrowing there.
   [ "$(gate_executions)" -eq 2 ]
   grep -qF "gate configuration error — nothing ejected, fix the host and re-run" <<<"$output"
-  ! grep -q "EJECTED" <<<"$output"
+  [[ "$output" != *"EJECTED"* ]]
   [ "$(bash "$QUEUE" outcomes | jq '[.[] | select(.outcome == "rejected")] | length')" -eq 0 ]
   [ "$(jq -r '[.entries[] | select(.state == "queued")] | length' "$FORGE_QUEUE_STATE")" -eq 2 ]
   [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail,config-error" ]
@@ -1099,16 +1116,138 @@ exit 65
 EOF
   chmod +x "$TMP/gate-late.sh"
 
-  run env FORGE_QUEUE_GATE="$TMP/gate-late.sh" bash "$QUEUE" integrate
+  run env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-late.sh" bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 65 ]
   [ "$(gate_executions)" -eq 2 ]
-  ! grep -q "EJECTED" <<<"$output"
+  [[ "$output" != *"EJECTED"* ]]
   # Round one is intact; round two is queued with no outcome against it.
   [ "$(outcome_for "$first")" = "enqueued" ]
   [ -z "$(outcome_for "$second")" ]
   [ "$(jq -r --arg id "$second" '.entries[] | select(.id == $id) | .state' "$FORGE_QUEUE_STATE")" = "queued" ]
   [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "pass,config-error" ]
+}
+
+@test "AB#661: an uncorroborated gate exit 65 on a healthy host is ejected as a failed change" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _write_gate_cfg 65 65
+
+  # The host HAS the pinned bats, so the trusted check passes: the gate's 65 is
+  # a claim the queue cannot verify, and a tree must not buy "left queued" with it.
+  run env PATH="$(_host_bats "$(_bats_pin)"):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  grep -qF "not a host fault the queue can verify" <<<"$output"
+  grep -q "EJECTED ${ids}" <<<"$output"
+  [[ "$output" != *"gate configuration error"* ]]
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail" ]
+}
+
+@test "AB#661: a gate exit 65 with no trusted bar to corroborate it is ejected as a failed change" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _write_gate_cfg 65 65
+  # Run the queue from a directory that is not a git worktree: there is no
+  # trusted bar to run, so nothing can corroborate the 65 — even on a host whose
+  # bats is wrong.
+  mkdir -p "$TMP/nogit"
+  run bash -c 'cd "$1" && shift && exec env "$@"' _ "$TMP/nogit" \
+    PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  grep -qF "no trusted bar to corroborate" <<<"$output"
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail" ]
+}
+
+@test "AB#661: a corroborated config error prints the pin value and its source file" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _write_gate_cfg 65 65
+
+  run env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -qF "CORROBORATED by the trusted ${REPO}/scripts/drain/verification-bar.sh" <<<"$output"
+  # The operator sees the pin VALUE and the absolute FILE it was read from.
+  grep -qF "BATS_PINNED=\"$(_bats_pin)\" in ${REPO}/scripts/lint-shell.sh" <<<"$output"
+  grep -qF "Bats 0.0.1-wrong" <<<"$output"
+}
+
+@test "AB#661: a config error still prints the run summary on stdout flagged config_error" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _write_gate_cfg 65 65
+
+  rc=0
+  out="$(env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" \
+           bash "$QUEUE" integrate 2>"$TMP/err")" || rc=$?
+  echo "rc=$rc stdout=$out"
+  [ "$rc" -eq 65 ]
+  # (`jq -e` on EMPTY input exits 0 on jq 1.6, so compare a printed value instead)
+  [ -n "$out" ]
+  [ "$(jq -r '.config_error == true and .queued == 1 and .ejected == 0 and .landed == 0 and .dry_run == 0 and (.mode | length > 0)' <<<"$out")" = "true" ]
+}
+
+@test "AB#661: a right-half re-gate exiting 65 stops attribution with the left half passed" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+  # Execution 1 (the batch) is red, 2 (left half) passes, 3 (right half) hits a
+  # host fault.
+  cat >"$TMP/gate-seq.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s|%s\n' "$FORGE_QUEUE_UNIT" "$FORGE_QUEUE_BASE" "$FORGE_QUEUE_GATED_TIP" >>"$GATE_LOG"
+case "$(awk 'END {print NR}' "$GATE_LOG")" in
+  1) exit 1 ;;
+  2) exit 0 ;;
+  *) exit 65 ;;
+esac
+EOF
+  chmod +x "$TMP/gate-seq.sh"
+
+  run env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-seq.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  [ "$(gate_executions)" -eq 3 ]
+  [[ "$output" != *"EJECTED"* ]]
+  [[ "$output" != *"DEGRADED"* ]]
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail,pass,config-error" ]
+  [ "$(jq -r '[.entries[] | select(.state == "queued")] | length' "$FORGE_QUEUE_STATE")" -eq 2 ]
+}
+
+@test "AB#661: a config error flag from one integrate does not leak into the next in the same shell" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+  # Run 1: the batch is red, its narrowing re-gate hits a corroborated host
+  # fault, so the run stops with 65 and the flag is set. Run 2, SAME sourced
+  # shell: an ordinary red gate must narrow and eject (exit 4), not reuse run
+  # 1's flag and stop with 65.
+  _write_gate_cfg 1 65
+  run bash -c '
+    source "$1"
+    export PATH="$2:$PATH"
+    r1=0; FORGE_QUEUE_GATE="$3" integrate >/dev/null 2>&1 || r1=$?
+    r2=0; FORGE_QUEUE_GATE="$4" integrate >/dev/null 2>&1 || r2=$?
+    echo "r1=$r1 r2=$r2"
+  ' _ "$QUEUE" "$(_host_bats 0.0.1-wrong)" "$TMP/gate-cfg.sh" "$TMP/failing-gate.sh"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"r1=65 r2=4"* ]]
+  [ "$(bash "$QUEUE" outcomes | jq '[.[] | select(.outcome == "rejected")] | length')" -eq 2 ]
 }
 
 # ---------------------------------------------------------------------------

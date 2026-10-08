@@ -59,11 +59,17 @@ _isolated_bin() {
   [[ "$output" == *"usage:"* ]]
 }
 
-@test "AB#594: run-clean fails closed on a path that is not a git worktree (exit 65)" {
-  mkdir -p "$TMP/notrepo"
-  run bash "$BAR" run-clean "$TMP/notrepo"
+# AB#661: still fails closed, now with 66 (EX_NOINPUT) -- 65 is reserved for the
+# bats-version check, which run-clean performs first (hence the pinned stub).
+@test "AB#594: run-clean fails closed on a path that is not a git worktree (exit 66)" {
+  mkdir -p "$TMP/notrepo" "$TMP/pinbin"
+  pin="$(sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' "${REPO}/scripts/lint-shell.sh")"
+  printf '#!/usr/bin/env bash\necho "Bats %s"\n' "$pin" >"$TMP/pinbin/bats"
+  chmod +x "$TMP/pinbin/bats"
+  run env PATH="$TMP/pinbin:$PATH" bash "$BAR" run-clean "$TMP/notrepo"
   echo "status=$status output=$output"
-  [ "$status" -eq 65 ]
+  [ "$status" -eq 66 ]
+  [[ "$output" == *"is not a git worktree"* ]]
 }
 
 @test "AB#594: an unknown subcommand reports usage naming run-clean (exit 64)" {
@@ -245,17 +251,24 @@ _fake_repo() {
 }
 
 @test "AB#661: CI and the bar resolve the identical bats pin from lint-shell.sh" {
-  local ci="${REPO}/.github/workflows/ci.yml"
+  local ci="${REPO}/.github/workflows/ci.yml" rel="${REPO}/.github/workflows/release.yml" wf
   pin="$(_pin)"
   [ -n "$pin" ]
-  # The SAME sed expression appears verbatim in CI and in the bar…
-  grep -qF "sed -n '${_PIN_SED}' scripts/lint-shell.sh" "$ci"
+  # The SAME sed expression appears verbatim in both workflows and in the bar…
+  for wf in "$ci" "$rel"; do
+    grep -qF "sed -n '${_PIN_SED}' scripts/lint-shell.sh" "$wf"
+    # …each clones the tag built from it, never a second literal, and verifies
+    # the clone against the SHA read from the same file.
+    grep -qF -- '--branch "v${batsv}"' "$wf"
+    # (a bare `! grep` mid-test is not an assertion in bats -- test emptiness)
+    [ -z "$(grep -E -- '--branch v[0-9]' "$wf" || true)" ]
+    grep -qF "sed -n 's/^BATS_PINNED_SHA=\"\\(.*\\)\"/\\1/p' scripts/lint-shell.sh" "$wf"
+    # no hard-coded bats commit id left in the workflow (actions may pin SHAs)
+    [ -z "$(grep -E '[0-9a-f]{40}' "$wf" | grep -i 'bats' || true)" ]
+  done
   grep -qF "sed -n '${_PIN_SED}'" "$BAR"
-  # …the bar resolves exactly that value (its own resolver, sourced)…
+  # …and the bar resolves exactly that value (its own resolver, sourced).
   [ "$(bash -c "source '$BAR'; _vbar_pinned_bats")" = "$pin" ]
-  # …and CI clones the tag built from it, never a second literal.
-  grep -qF -- '--branch "v${batsv}"' "$ci"
-  ! grep -qE -- '--branch v[0-9]' "$ci"
 }
 
 @test "AB#661: a lint-shell step exiting 65 is a failed change (exit 1)" {
@@ -307,12 +320,157 @@ EOF
   [[ "$output" == *"### BAR GREEN ###"* ]]
 }
 
+# ---------------------------------------------------------------------------
+# AB#661 review round: the workflows' "Install pinned bats" step, EXECUTED
+# hermetically -- its run: block is extracted from the YAML and run against a
+# stub `git` (whose clone drops a stub bats) in a throwaway RUNNER_TEMP, so the
+# version and SHA checks are proven to fail the step, not just to be present.
+# ---------------------------------------------------------------------------
+
+# _install_step <workflow-file> <job> — print that job's "Install pinned bats" run block.
+_install_step() {
+  ruby -ryaml -e '
+    wf = YAML.load_file(ARGV[0])
+    s = wf["jobs"][ARGV[1]]["steps"].find { |x| x["name"] == "Install pinned bats" }
+    abort("no Install pinned bats step in #{ARGV[0]}") unless s
+    print s["run"]' "$1" "$2"
+}
+
+# _run_install_step <reported-version> <head-sha> — run ci.yml's install block in
+# a fixture cwd holding the REAL scripts/lint-shell.sh, with a stub git whose
+# clone produces a bats reporting <reported-version> at commit <head-sha>.
+_run_install_step() {
+  mkdir -p "$TMP/gitbin" "$TMP/wd/scripts" "$TMP/rt"
+  cp "${REPO}/scripts/lint-shell.sh" "$TMP/wd/scripts/lint-shell.sh"
+  : >"$TMP/ghpath"
+  cat >"$TMP/gitbin/git" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$STUB_GIT_LOG"
+if [ "$1" = clone ]; then
+  dest="${@: -1}"
+  mkdir -p "$dest/bin"
+  printf '#!/usr/bin/env bash\necho "Bats %s"\n' "$STUB_BATS_VERSION" >"$dest/bin/bats"
+  chmod +x "$dest/bin/bats"
+  exit 0
+fi
+if [ "$1" = -C ] && [ "$3" = rev-parse ] && [ "$4" = HEAD ]; then echo "$STUB_SHA"; exit 0; fi
+echo "stub git: unexpected: $*" >&2
+exit 1
+EOF
+  chmod +x "$TMP/gitbin/git"
+  _install_step "${REPO}/.github/workflows/ci.yml" quality >"$TMP/step.sh"
+  cd "$TMP/wd"
+  # GitHub runs a bare `run:` block with `bash -e`.
+  run env PATH="$TMP/gitbin:$PATH" RUNNER_TEMP="$TMP/rt" GITHUB_PATH="$TMP/ghpath" \
+    STUB_GIT_LOG="$TMP/git.log" STUB_BATS_VERSION="$1" STUB_SHA="$2" \
+    bash -e "$TMP/step.sh"
+  cd "$REPO"
+}
+
+_pin_sha() { sed -n 's/^BATS_PINNED_SHA="\(.*\)"/\1/p' "${REPO}/scripts/lint-shell.sh"; }
+
+@test "AB#661: ci.yml and release.yml run the identical bats install step and it installs the pin" {
+  ci_step="$(_install_step "${REPO}/.github/workflows/ci.yml" quality)"
+  rel_step="$(_install_step "${REPO}/.github/workflows/release.yml" release)"
+  [ -n "$ci_step" ]
+  [ "$ci_step" = "$rel_step" ]
+
+  _run_install_step "$(_pin)" "$(_pin_sha)"
+  echo "status=$status output=$output"; cat "$TMP/git.log"
+  [ "$status" -eq 0 ]
+  # It cloned exactly the pinned tag, checked the commit, and only then went on PATH.
+  grep -qxF "clone --depth 1 --branch v$(_pin) https://github.com/bats-core/bats-core.git $TMP/rt/bats" "$TMP/git.log"
+  grep -qxF -- "-C $TMP/rt/bats rev-parse HEAD" "$TMP/git.log"
+  [ "$(cat "$TMP/ghpath")" = "$TMP/rt/bats/bin" ]
+}
+
+@test "AB#661: the bats install step fails on a clone whose commit is not the pinned SHA" {
+  _run_install_step "$(_pin)" "0000000000000000000000000000000000000000"
+  echo "status=$status output=$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"expected $(_pin_sha) (tag moved?)"* ]]
+  # Never put on PATH.
+  [ ! -s "$TMP/ghpath" ]
+}
+
 @test "AB#661: CI fails the install step when the cloned bats is not the pin" {
-  local ci="${REPO}/.github/workflows/ci.yml"
-  # The version read back from the clone is compared to the pin read by the same
-  # sed, and a mismatch exits non-zero (fails the job).
-  grep -qF 'have="$(/tmp/bats/bin/bats --version)"' "$ci"
-  grep -F 'test "$have" = "Bats ${batsv}"' "$ci" | grep -qF 'exit 1'
-  # The check comes after the clone, not before it.
-  [ "$(grep -nF 'git clone' "$ci" | head -n1 | cut -d: -f1)" -lt "$(grep -nF 'test "$have"' "$ci" | head -n1 | cut -d: -f1)" ]
+  _run_install_step "0.0.1-wrong" "$(_pin_sha)"
+  echo "status=$status output=$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"installed 'Bats 0.0.1-wrong' != pinned 'Bats $(_pin)'"* ]]
+  [ ! -s "$TMP/ghpath" ]
+}
+
+# --- run-clean: the version check comes first; its own failures are not 65 ----
+
+# _pinned_bin <version> — a dir with ONLY a fake bats reporting <version>; it is
+# prepended to the real PATH (run-clean needs the real git).
+_pinned_bin() {
+  mkdir -p "$TMP/pinbin"
+  printf '#!/usr/bin/env bash\necho "Bats %s"\n' "$1" >"$TMP/pinbin/bats"
+  chmod +x "$TMP/pinbin/bats"
+  printf '%s' "$TMP/pinbin"
+}
+
+@test "AB#661: run-clean refuses a wrong bats before it clones anything" {
+  run env PATH="$(_pinned_bin 0.0.1-wrong):$PATH" bash "$BAR" run-clean "$REPO"
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"CONFIGURATION ERROR"* ]]
+  [[ "$output" != *"### clean-clone: cloning"* ]]
+}
+
+@test "AB#661: run-clean maps a failed clone to exit 73 not 65" {
+  src="$TMP/src"; mkdir -p "$src"
+  git init -q "$src"
+  git -C "$src" config user.email t@e.test
+  git -C "$src" config user.name Tester
+  git -C "$src" config commit.gpgsign false
+  printf 'x\n' >"$src/f.txt"; git -C "$src" add -A; git -C "$src" commit -q -m init
+  # A git that answers rev-parse but refuses to clone.
+  realgit="$(command -v git)"
+  printf '#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = clone ] && exit 128; done\nexec "%s" "$@"\n' "$realgit" \
+    >"$(_pinned_bin "$(_pin)")/git"
+  chmod +x "$TMP/pinbin/git"
+  run env PATH="$TMP/pinbin:$PATH" bash "$BAR" run-clean "$src"
+  echo "status=$status output=$output"
+  [ "$status" -eq 73 ]
+  [[ "$output" == *"clone of '"* ]]
+}
+
+# --- the pin is found wherever the bar is invoked from ------------------------
+
+@test "AB#661: the bar runs its subcommand when bash resolves the script from PATH" {
+  bin="$(_pinned_bin "0.0.1-wrong")"
+  mkdir -p "$TMP/elsewhere"
+  cd "$TMP/elsewhere"
+  # A slash-less script name that is NOT in $PWD: bash finds it on PATH, and
+  # then BASH_SOURCE is a full path while $0 is the bare name. The bar must
+  # still EXECUTE (here: refuse the wrong bats), never silently exit 0.
+  run env PATH="${REPO}/scripts/drain:${bin}:$PATH" bash verification-bar.sh bats-version-check
+  cd "$REPO"
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"CONFIGURATION ERROR"* ]]
+}
+
+@test "AB#661: an exported CDPATH does not misdirect the bar pin lookup" {
+  bin="$(_pinned_bin "$(_pin)")"
+  # A CDPATH entry that ALSO has a scripts/drain: an unguarded `cd scripts/drain`
+  # would go there (and print it into the captured directory).
+  mkdir -p "$TMP/cdp/scripts/drain"
+  cd "$REPO"
+  run env CDPATH="$TMP/cdp" PATH="${bin}:$PATH" bash scripts/drain/verification-bar.sh bats-version-check
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"bats OK: Bats $(_pin)"* ]]
+}
+
+@test "AB#661: the bar error names the pin value and its absolute source file" {
+  bin="$(_bar_bin)"
+  _stub_bats "0.0.1-wrong"
+  run env -i PATH="$bin" bash "$BAR" bats-version-check
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"BATS_PINNED=\"$(_pin)\" in ${REPO}/scripts/lint-shell.sh"* ]]
 }

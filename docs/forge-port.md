@@ -186,10 +186,12 @@ caller to go look for a missing feature when the real answer is "your change is
 red".
 
 The integration queue (`scripts/forge/queue.sh`) reuses this vocabulary, and
-gives `65` one more source: its **gate** exiting 65 is a configuration error of
-the host that runs the gate (e.g. the pinned bats is missing — AB#661), never a
+gives `65` one more source: its **gate** exiting 65, when the queue's own
+trusted bats-version-check corroborates it, is a configuration error of the
+host that runs the gate (e.g. the pinned bats is missing — AB#661), never a
 verdict on a change. The queue ejects nothing, leaves the unit queued and exits
-65 (change-flow.md § The integration queue).
+65; an uncorroborated gate 65 is an ordinary gate failure (change-flow.md § The
+integration queue).
 
 Exit `2` is reserved in the same way the board port reserves it: it means "this
 platform cannot express this operation", and an adapter must return it rather

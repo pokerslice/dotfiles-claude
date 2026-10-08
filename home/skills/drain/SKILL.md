@@ -403,13 +403,18 @@ Board state **and** the PR URL go back to the source; then remove the marker and
 `ExitWorktree` (`board-ops.md` § Write-back). Not done until the source says so.
 **Read `bash scripts/forge/queue.sh outcomes` first**: integration exits **4**
 when it ejected a change, and an ejected item is written back as **rejected,
-with the reason** — never delivered.
+with the reason** — never delivered. Read it on exit **65** too: a gate
+configuration error stops the run, but earlier rounds of the same run may
+already have landed or ejected items, and those are written back as recorded;
+the items left `queued` are neither delivered nor rejected (§3, systemic).
 
 ## 3. Loop
 
 Next item in each track, until the batch is exhausted or a **systemic** blocker
-appears: a DRY-RUN/unreachable board, a red base branch, an unusable port, or
-the same failure twice. Systemic stops **every** track.
+appears: a DRY-RUN/unreachable board, a red base branch, an unusable port, a
+gate configuration error (`queue.sh integrate` exit 65 — the host cannot run the
+bar, e.g. not the pinned bats; `change-flow.md` § Exit codes), or the same
+failure twice. Systemic stops **every** track.
 
 A single blocked item is not systemic — the other tracks continue. Release it
 cleanly, **always in this order**: `rm "$WS/.claude/wi-context.json"`,
