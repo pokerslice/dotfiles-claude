@@ -61,6 +61,21 @@ that runs **outside the sandbox** — approved by the Operator, *or by the
 auto-mode classifier* — meets only the text scan and can write the file.
 `DEFERRED: AB#720` scopes that; nothing here closes it.
 
+**Which merges the gate judges.** A Bash command that names `queue.sh` and,
+later, `integrate` is treated as a merge-to-main call. It is allowed only in the
+**bare shape** — `[NAME=VALUE …] [bash|sh] <path>/queue.sh [-flags] integrate
+[args]`, the whole command and nothing else — run from the repository being
+merged: the session's working directory is the repository judged, and the
+`queue.sh` path must resolve inside it (no CDPATH, no expansion). The gate does
+**not** follow `cd`; every other shape (separators, `&`, pipes, groups,
+substitutions, `cd`/`pushd`/`popd`, `env -C`, comments, line continuations, a
+second integrate) is refused with "integrate must run as its own command, from
+the repository directory", and no Operator authorization applies to that
+refusal. **Residual:** an integrate reached through a name the scan cannot see
+— a nested interpreter (`bash -c` text assembled at run time, `eval`), a shell
+function, an alias, a symlink not named `queue.sh` — is not detected at all, so
+it is not gated. `DEFERRED: AB#649`.
+
 The gate itself guards against **accidental** staleness, not an adversary: it
 judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or
 `origin/HEAD`, or `init.defaultBranch`) can be moved by anyone who can write
