@@ -257,3 +257,62 @@ _fake_repo() {
   grep -qF -- '--branch "v${batsv}"' "$ci"
   ! grep -qE -- '--branch v[0-9]' "$ci"
 }
+
+@test "AB#661: a lint-shell step exiting 65 is a failed change (exit 1)" {
+  bin="$(_bar_bin)"
+  _stub_bats "$(_pin)"
+  repo="$(_fake_repo)"
+  printf '#!/usr/bin/env bash\nexit 65\n' >"$repo/scripts/lint-shell.sh"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"step failed (exit 65)"* ]]
+}
+
+@test "AB#661: a bats suite step exiting 65 is a failed change (exit 1)" {
+  bin="$(_bar_bin)"
+  cat >"$bin/bats" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "--version" ]; then echo "Bats $(_pin)"; exit 0; fi
+exit 65
+EOF
+  chmod +x "$bin/bats"
+  repo="$(_fake_repo)"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"step failed (exit 65)"* ]]
+}
+
+@test "AB#661: a gated tree declaring a different pin cannot make a wrong bats acceptable" {
+  bin="$(_bar_bin)"
+  _stub_bats "0.0.1-wrong"
+  repo="$(_fake_repo)"
+  printf '#!/usr/bin/env bash\nBATS_PINNED="0.0.1-wrong"\nexit 0\n' >"$repo/scripts/lint-shell.sh"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"Bats $(_pin)"* ]]
+  [ ! -s "$TMP/bats-runs.log" ]
+}
+
+@test "AB#661: guard - a gated tree declaring a different pin does not reject the real pinned bats" {
+  bin="$(_bar_bin)"
+  _stub_bats "$(_pin)"
+  repo="$(_fake_repo)"
+  printf '#!/usr/bin/env bash\nBATS_PINNED="0.0.1-wrong"\nexit 0\n' >"$repo/scripts/lint-shell.sh"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+}
+
+@test "AB#661: CI fails the install step when the cloned bats is not the pin" {
+  local ci="${REPO}/.github/workflows/ci.yml"
+  # The version read back from the clone is compared to the pin read by the same
+  # sed, and a mismatch exits non-zero (fails the job).
+  grep -qF 'have="$(/tmp/bats/bin/bats --version)"' "$ci"
+  grep -F 'test "$have" = "Bats ${batsv}"' "$ci" | grep -qF 'exit 1'
+  # The check comes after the clone, not before it.
+  [ "$(grep -nF 'git clone' "$ci" | head -n1 | cut -d: -f1)" -lt "$(grep -nF 'test "$have"' "$ci" | head -n1 | cut -d: -f1)" ]
+}

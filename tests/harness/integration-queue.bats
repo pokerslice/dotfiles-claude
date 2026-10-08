@@ -1080,6 +1080,37 @@ EOF
   [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail" ]
 }
 
+@test "AB#661: a config error in a later round leaves the earlier round landed and recorded" {
+  mock_seed
+  fixture_native_batching
+  bash "$PORT" create_branch release --from main >/dev/null
+  bash "$PORT" create_branch feat/r1 --from main >/dev/null
+  bash "$PORT" create_branch feat/r2 --from main >/dev/null
+  echo body >"$TMP/body.md"
+  first="$(bash "$PORT" propose_change feat/r1 --base main    --title one --body-file "$TMP/body.md")"
+  second="$(bash "$PORT" propose_change feat/r2 --base release --title two --body-file "$TMP/body.md")"
+  enqueue_all "$first" "$second"
+  # Round one (onto main) passes; the host breaks before round two's gate.
+  cat >"$TMP/gate-late.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s|%s\n' "$FORGE_QUEUE_UNIT" "$FORGE_QUEUE_BASE" "$FORGE_QUEUE_GATED_TIP" >>"$GATE_LOG"
+[ "$(awk 'END {print NR}' "$GATE_LOG")" -eq 1 ] && exit 0
+exit 65
+EOF
+  chmod +x "$TMP/gate-late.sh"
+
+  run env FORGE_QUEUE_GATE="$TMP/gate-late.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  [ "$(gate_executions)" -eq 2 ]
+  ! grep -q "EJECTED" <<<"$output"
+  # Round one is intact; round two is queued with no outcome against it.
+  [ "$(outcome_for "$first")" = "enqueued" ]
+  [ -z "$(outcome_for "$second")" ]
+  [ "$(jq -r --arg id "$second" '.entries[] | select(.id == $id) | .state' "$FORGE_QUEUE_STATE")" = "queued" ]
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "pass,config-error" ]
+}
+
 # ---------------------------------------------------------------------------
 # What the gate WAS, and what it could see
 # ---------------------------------------------------------------------------
