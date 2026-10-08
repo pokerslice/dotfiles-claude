@@ -673,7 +673,8 @@ _adapter_get_proposal() {
   # Expressed in the contract's vocabulary, not the platform's record shape.
   jq -n --argjson p "$raw" \
     '{id: $p.id, title: $p.title, source_branch: $p.source_branch,
-      target_branch: $p.target_branch, state: $p.state, url: $p.url}'
+      target_branch: $p.target_branch, state: $p.state, url: $p.url,
+      head_sha: ($p.head_sha // ("head-" + $p.id + "-1"))}'
 }
 
 # _adapter_get_queue_entry — derived from the simulated platform's one-snapshot

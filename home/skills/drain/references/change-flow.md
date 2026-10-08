@@ -390,7 +390,7 @@ that has since advanced is discarded and re-gated, not reused.
 ```sh
 bash scripts/forge/queue.sh status     # queued changes, order, mode in effect
 bash scripts/forge/queue.sh mode       # just the negotiated mode
-bash scripts/forge/queue.sh outcomes   # the ledger: merged / enqueued / rejected
+bash scripts/forge/queue.sh outcomes   # the ledger: merged / enqueued / rejected (platform_live: true = still on the platform)
 ```
 
 `status` answers **while `integrate` is running** — readers never take the
@@ -618,15 +618,21 @@ governed artifact by default, not an environment variable.
 | Exit | Meaning | Drain action |
 |---|---|---|
 | `0` | everything queued was integrated | write back as delivered (§ 2g) |
+| `1` | integration **halted** (`halted` in the summary — e.g. the platform's merge-queue read failed, or an interrupted run left a marker the queue cannot use) | nothing more was landed and queued changes stay queued; follow the printed steps, then run integrate again |
 | `3` | `enqueue` refused the change | the reason is on stderr; back to 2c |
-| `4` | integration finished with **ejections** | read `outcomes`; every `rejected` id is **NOT delivered** |
-| `64`/`65` | usage / the tracked gate artifact is missing or malformed (fail closed) | STOP and hand the step to the operator |
+| `4` | integration finished with **ejections** | read `outcomes`; every `rejected` id is **NOT delivered** — but one with `platform_live: true` may still merge on the platform: check it there, write it back as "rejected by the queue, still live on the platform: <reason>", and **never re-dispatch it** |
+| `64`/`65` | usage / the tracked gate artifact is missing or malformed, or `FORGE_QUEUE_MERGE_BUILDER` is set without `FORGE_QUEUE_SOURCE_SHA` (fail closed) | STOP and hand the step to the operator |
 
 **An ejected change is never written back as delivered.** The queue records
 `{"outcome":"rejected","reason":…}` against the work item id and deliberately
 does not touch the board itself — a forge-side component reaching into the
 board port is the boundary violation both contracts exist to forbid. The drain
 reads `outcomes` and writes the rejection, and the reason, back to the source.
+A rejection marked `platform_live: true` is the queue saying it did not deliver
+the change **and** that the platform still holds it (in its merge queue, already
+merged there by someone else, or behind a land whose result is unknown) — so it
+is written back as rejected-but-live after checking the platform, never as
+"not delivered", and it is not re-dispatched (forge-port.md § get_queue_entry).
 
 ### When a batch fails
 

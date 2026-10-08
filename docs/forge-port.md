@@ -248,10 +248,18 @@ Read the state of an existing proposal.
 get_proposal <id>
 
 # Returns on stdout:
-#   {"id":…,"title":…,"source_branch":…,"target_branch":…,"state":…,"url":…}
+#   {"id":…,"title":…,"source_branch":…,"target_branch":…,"state":…,"url":…,
+#    "head_sha":…}        head_sha OPTIONAL: present only when the platform
+#                         reports the proposal's head commit
 #   state ∈ draft | open | merged | closed
 # Exit: 0 success, 2 not supported, non-zero failure (including "no such proposal")
 ```
+
+`head_sha` is how a caller binds "the commit that merged" to "the commit that
+was gated". When present it must be a non-empty string — the port rejects
+anything else (exit `1`) rather than pass it through. `github` reports
+`headRefOid`; `mock` reports its record's head; `azuredevops` does not report
+one.
 
 The vocabulary is closed: an adapter never reports any other state. In
 particular there is **no "enqueued" state** — a proposal handed to a native merge
@@ -318,44 +326,96 @@ its vocabulary; or an inconsistent combination (e.g. `queued` with no `entry`).
 
 #### How the integration queue uses it (AB#634)
 
-Its one caller is the integration queue (`scripts/forge/queue.sh`). In
-`native-batched` mode it reads `get_queue_entry` **before** each land and
-again after any land that exits non-zero, and records an interrupted enqueue
-as `enqueued` only when the answer is **bound to that land**. Every one of these
-must hold; any other outcome ejects the change, and the ejection names the
-precondition that failed:
+Its one caller is the integration queue (`scripts/forge/queue.sh`). The queue
+never records a platform answer as **its own delivery** unless the answer is
+bound to the land the queue made. "Bound" is defined once, and applies to every
+`merged` and every `enqueued` it credits after a land that did not report
+success.
 
-1. **The land reached the platform.** Exits `2`, `3`, `64` and `65` are given
-   before any platform write, so they are never reconciled.
-2. **The pre-land read was readable and showed the proposal free.** A proposal
-   already `queued`, `unmergeable` or `armed` before the land was handed to the
-   platform by something the queue cannot attribute; it is ejected without
-   being landed or enqueued again, and the ejection says that it **remains on
-   the platform and may still merge** (`platform_live: true` in the ledger). An
-   unsupported or unreadable pre-land read leaves the land's identity unknown,
-   so a later entry cannot be attributed to it.
-3. **Same proposal, base and head.** The post-land answer (one read) shows the
-   proposal `open` (`merged` is recorded as merged), still targeting the gated
-   base, with the `head_sha` the pre-land read saw.
-4. **This land's identity.** The entry's `enqueuer` — or, when `armed`, the
-   auto-merge request's `enabled_by` — is the `viewer` of the pre-land read.
-5. **This land's time.** `enqueued_at` (or `enabled_at`) is at or after the
-   land's start, recorded in the queue's state file **before** the platform was
-   called.
-6. **A queue state that can deliver.** `queued` is recorded `enqueued`; `armed`
-   is recorded `enqueued` with the reason "auto-merge armed, awaiting queue";
-   `unmergeable` is ejected (it will not merge from there); `not_queued` is
-   ejected.
+**The gated commit.** When the gate runs, the queue resolves each change's
+source branch to a commit (the built-in builder; an overridden builder must also
+set `FORGE_QUEUE_SOURCE_SHA`, or integrate refuses to start) and records it on
+the entry. That commit — not a later re-read of the proposal's head — is what
+every rule below compares with.
 
-The land's start, gated base, gated head, identity and route are written into
-the queue entry as a **land-attempt marker** before the platform call, inside
-the queue's writer lock. If the whole integrate process is killed, the next run
-settles every marked entry before it gates anything, using the same
-preconditions: `merged` and an attributed `queued`/`armed` are recorded; a
-proposal that is still `open` on the gated base with the gated head and
-`not_queued` (the land never took effect) goes back through the full gate;
-anything else is ejected. A marker that does not validate, or a run with no
-platform identity, stops the integrate run without changing anything.
+**Before the land** (every mode), the proposal is re-read (`get_proposal`) and
+nothing is written if it is not `open`, if it now targets another base, or if
+its `head_sha` is not the gated commit. If it is already `merged`, the ejection
+says that it **is merged on the platform, but not as this queue's land**
+(`platform_live: true`). A platform that reports no `head_sha` is landed as
+before, but its result can never be credited after an interruption.
+
+In `native-batched` mode the queue also reads `get_queue_entry` before the land:
+
+- `unreadable` — the change is **not landed this run**: it stays queued, the
+  reason is recorded on the entry (`queue.sh status` shows it as `deferred`), and
+  integrate stops with exit `1` so it can be retried.
+- `unsupported` (exit `2`) — the change is enqueued, and the queue announces that
+  an interruption could not be attributed and would be ejected.
+- `queued`, `armed` or `unmergeable` — the platform already holds it. It is
+  ejected without being landed or enqueued again, as `platform_live: true`,
+  unless it is bound (below) to this queue's **own** earlier enqueue from a
+  killed run, in which case it is recorded `enqueued`.
+- `not_queued` — its `viewer` is the identity the land runs as.
+
+**`merged` is credited only when** the land reached the platform (the port's
+exit was not `2`, `3`, `64` or `65`), the proposal is `merged` **into the gated
+base** and **at the gated commit**. A merge that fails any of these — merged
+elsewhere, at another commit, after a land the port refused before writing, or
+on a platform that reports no head — is ejected as `platform_live: true`
+("merged on the platform, but not as this queue's land").
+
+**`enqueued` is credited only when**, in one `get_queue_entry` answer:
+
+1. the land reached the platform (as above);
+2. the proposal is `open`, targets the gated base, and its `head_sha` is the
+   gated commit;
+3. it is `queued` — or `armed`, recorded as "auto-merge armed, awaiting queue";
+   `unmergeable` is ejected (it will not merge from there);
+4. the entry's `enqueuer` (or the auto-merge request's `enabled_by`) is the
+   pre-land `viewer`. Logins are compared with one trailing `[bot]` removed on
+   both sides, because GitHub reports an App/Actions identity as
+   `github-actions[bot]` (viewer) but `github-actions` (Actor) — nothing else is
+   normalised;
+5. `enqueued_at` (or `enabled_at`) is at or after the land's start, written to
+   the queue's state file **before** the platform call.
+
+**Clock skew** fails closed. The start is the queue host's clock; the entry's
+time is the platform's. A host clock running *ahead* of the platform by more
+than the time the enqueue takes makes rule 5 fail — the change is ejected as
+live, never wrongly credited. No tolerance is applied: any tolerance would
+credit an entry the same identity made in the seconds *before* this land.
+
+Every other answer ejects the change, naming the rule that failed. An ejection
+after a land that reached the platform is `platform_live: true` with a tail
+specific to the cause (in its queue unattributed; UNMERGEABLE in its queue;
+merged elsewhere; request possibly still in flight; result unknown), because
+the request may still take effect.
+
+**Killed runs.** Before the platform call the queue writes a **land-attempt
+marker** into the entry, inside its writer lock: route (`land` or `enqueue`),
+gated base, gated tip, gated commit, start, and — for `enqueue` — the pre-land
+identity and read (`not_queued` with an identity, or `unsupported` without
+one; a `land` marker carries neither). If the whole integrate process is killed,
+the next run validates **every** marker first — fields and that consistency —
+and stops with nothing changed (printing the proposal id and recovery steps) if
+any is unusable, or if it has no platform identity. It then settles each marked
+entry with the rules above: a bound `merged` or `enqueued` is recorded. The entry
+goes back through the full gate only when the platform shows no trace of the
+land: for `land`, the proposal is `open` on the gated base; for `enqueue`, the
+bound read is `not_queued` (open, gated base, gated commit, no entry, no
+auto-merge). A re-gated enqueue keeps the earlier attempt's identity and start,
+so if that enqueue reaches the platform's queue later, the next pre-land read
+recognises it as the queue's own. Anything else is ejected.
+
+**Scope limit — the `land` route never reads the native queue.** In
+`harness-batched` or `serialized` mode the queue lands directly and reconciles
+only through `get_proposal`. On a platform whose branch nonetheless routes a
+direct merge into its merge queue, an interrupted land that became an enqueue
+is not recognised as one: in the same run it is ejected as live (in flight);
+after a killed run it is re-gated and landed again, and whatever that second
+land reports is what is recorded (the reference platform refuses it, and it is
+ejected as live).
 
 ### get_checks
 
@@ -774,7 +834,7 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
-| 1.3.0 | Adds `get_queue_entry`: native-merge-queue standing (`queued` \| `unmergeable` \| `armed` \| `not_queued`) read in one platform answer together with the proposal's `state`, `target_branch`, `head_sha`, the reading `viewer`, the queue `entry` (`enqueued_at`, `enqueuer`) and any `auto_merge` request (`enabled_at`, `enabled_by`) — because a queued proposal reads `open`, and an answer can only be attributed to a land when all of these come from the same read. The port validates the answer's shape, its single-document form and its id. Support is declared by implementing it (exit `2` otherwise; `azuredevops` does not). States that `get_proposal`'s state vocabulary is closed — the reference adapter no longer reports its former mock-only `enqueued` state. *(1.3.0 was amended in place during its own review, before it ever reached the default branch: the first draft's answer was only `{id, queue_state: queued \| not_queued}`. No released consumer ever saw that shape, so it is not recorded as a separate version.)* |
+| 1.3.0 | Adds `get_queue_entry`: native-merge-queue standing (`queued` \| `unmergeable` \| `armed` \| `not_queued`) read in one platform answer together with the proposal's `state`, `target_branch`, `head_sha`, the reading `viewer`, the queue `entry` (`enqueued_at`, `enqueuer`) and any `auto_merge` request (`enabled_at`, `enabled_by`) — because a queued proposal reads `open`, and an answer can only be attributed to a land when all of these come from the same read. The port validates the answer's shape, its single-document form and its id. Support is declared by implementing it (exit `2` otherwise; `azuredevops` does not). Adds an optional `head_sha` to `get_proposal`, validated by the port when present. States that `get_proposal`'s state vocabulary is closed — the reference adapter no longer reports its former mock-only `enqueued` state. |
 | 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |

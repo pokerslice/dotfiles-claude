@@ -163,6 +163,11 @@
 #   FORGE_QUEUE_MERGE_BUILDER command building the prospective merged tree;
 #                             default is the built-in git builder below.
 #                             Announced when set.
+#   FORGE_QUEUE_SOURCE_SHA    command printing the commit a source branch is
+#                             gated at. REQUIRED when FORGE_QUEUE_MERGE_BUILDER
+#                             is set (integrate exits 65 otherwise): every land
+#                             is bound to the commit the gate built (AB#634),
+#                             and only the override knows which that is.
 #   FORGE_QUEUE_BASE_TIP      command printing the base branch's current tip;
 #                             default is `git rev-parse` on the base ref, after
 #                             a fetch. Announced when set.
@@ -744,6 +749,29 @@ _queue_git_build() {
   return 0
 }
 
+# _queue_source_sha <branch> — the commit a source branch is gated at. The
+# built-in builder resolves it in this repository. An OVERRIDDEN builder owns
+# materialisation, so the queue cannot know what it built unless told:
+# FORGE_QUEUE_SOURCE_SHA names a command printing the commit the override gates
+# for <branch>. Without it the commit is unknown and nothing can be gated (and
+# so nothing landed) — integrate refuses that configuration up front.
+_queue_source_sha() {
+  local src="$1" sha
+  if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
+    if [ -z "${FORGE_QUEUE_SOURCE_SHA:-}" ]; then
+      echo "ERROR: FORGE_QUEUE_MERGE_BUILDER is set but FORGE_QUEUE_SOURCE_SHA is not, so the commit gated for '$src' is unknown" >&2
+      return 1
+    fi
+    sha="$(bash -c "${FORGE_QUEUE_SOURCE_SHA} \"\$@\"" queue-source-sha "$src")" || return 1
+  else
+    sha="$(_queue_resolve_commit "$src")" || return 1
+  fi
+  case "$sha" in
+    ""|*[!A-Za-z0-9._-]*) echo "ERROR: '$src' resolved to an unusable commit id '${sha}'" >&2; return 1 ;;
+  esac
+  printf '%s\n' "$sha"
+}
+
 _queue_build() {
   local work="$1"; shift
   if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
@@ -1254,21 +1282,31 @@ _queue_gate_set() {
   # RESOLVED TO. `tip` is what the staleness check compares and what the
   # builder is handed, so they cannot disagree about which commit was gated.
   tip="$(_queue_base_tip "$base")" || return 1
-  local -a build_args=()
+  # The COMMIT each source is gated at, resolved once, here. It goes to the
+  # built-in builder, and it is recorded on the entry as `gated_sha`: what a land
+  # is later bound to (AB#634 — never a later re-read of the proposal's head).
+  local -a build_args=() src_shas=()
+  local src_sha
+  for src in "${srcs[@]}"; do
+    if ! src_sha="$(_queue_source_sha "$src")"; then
+      echo "ERROR: branch '$src' does not resolve to a commit, so what would be gated for it is unknown" >&2
+      return 1
+    fi
+    src_shas+=("$src_sha")
+  done
   if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ]; then
     # An override owns materialisation end to end, names included: resolving
     # against this repository on its behalf would assume its sources live here.
     build_args=("$base" "${srcs[@]}")
   else
-    build_args=("$tip")
-    for src in "${srcs[@]}"; do
-      local src_sha
-      if ! src_sha="$(_queue_resolve_commit "$src")"; then
-        echo "ERROR: branch '$src' does not resolve to a commit in this repository" >&2
-        return 1
-      fi
-      build_args+=("$src_sha")
-    done
+    build_args=("$tip" "${src_shas[@]}")
+  fi
+  if [ "$purpose" = "unit" ]; then
+    _queue_update '.entries = [.entries[] | .id as $i
+                     | ($ids | index($i)) as $k
+                     | if $k == null then . else .gated_sha = $shas[$k] end]' \
+      --argjson ids "$(_queue_ids_json "$@")" \
+      --argjson shas "$(_queue_ids_json "${src_shas[@]}")" || return 1
   fi
 
   work="$(mktemp -d)"
@@ -1411,33 +1449,36 @@ _queue_record_gate() {
 # because a forge-side component reaching into the board port would be exactly
 # the boundary violation both contracts exist to forbid.
 #
-# _queue_eject <id> <reason> [live] — with `live` (AB#634), the change is, or
-# may be, STILL HELD BY THE PLATFORM (in its native merge queue, armed for it,
-# or behind a land whose result could not be read). Integration still did not
-# integrate it, so the outcome is `rejected` — but saying "NOT delivered" would
-# be a claim this queue cannot make about a change the platform may yet merge.
-# The record carries `platform_live:true` and the announcement says so.
+# _queue_eject <id> <reason> [<live-cause>] — ONE call shape for every
+# ejection. A non-empty <live-cause> (AB#634; a key of _queue_live_text) says the
+# change is, or may be, STILL HELD BY THE PLATFORM — in its merge queue, armed
+# for it, already merged there, or behind a land whose result is unknown.
+# Integration still did not deliver it, so the outcome is `rejected`; but
+# "NOT delivered" would be a claim this queue cannot make about a change the
+# platform holds. The record then carries `platform_live:true`, the reason gets
+# the cause's own honest tail, and the announcement tells the drain to check the
+# platform before writing anything back.
 _queue_eject() {
-  local id="$1" reason="$2" live="${3:-}" wi
+  local id="$1" reason="$2" cause="${3:-}" wi
   wi="$(_queue_field "$id" work_item)"
-  if [ "$live" = "live" ]; then
-    reason="${reason} — integration did not vouch for it and cannot attribute it; it REMAINS (or may remain) on the platform and may still merge there"
+  if [ -n "$cause" ]; then
+    reason="${reason} — $(_queue_live_text "$cause")"
   fi
   _queue_update '
       .entries  = [.entries[] | select(.id != $id)]
     | .outcomes += [{id:$id, work_item:$wi, outcome:"rejected", reason:$r, at:$at}
-                    + (if $live == "live" then {platform_live:true} else {} end)]' \
+                    + (if $cause == "" then {} else {platform_live:true} end)]' \
     --arg id "$id" --arg wi "$wi" --arg r "$reason" --arg at "$(_queue_now)" \
-    --arg live "$live" || return 1
+    --arg cause "$cause" || return 1
   _queue_announce "EJECTED ${id}${wi:+ (${wi})} — ${reason}"
-  if [ "$live" = "live" ]; then
-    _queue_announce "${wi:-that change} was NOT integrated by this queue, but it is (or may be) still live on the platform. Check the platform before recording the work item as rejected."
+  if [ -n "$cause" ]; then
+    _queue_announce "${wi:-that change} was rejected by the queue but is (or may be) still live on the platform. Check the platform before writing anything back, and do not re-dispatch it."
   else
     _queue_announce "${wi:-that change} is NOT delivered: integration rejected it. Record the rejection and the reason against the work item."
   fi
-  jq -n --arg id "$id" --arg wi "$wi" --arg r "$reason" --arg live "$live" \
+  jq -n --arg id "$id" --arg wi "$wi" --arg r "$reason" --arg cause "$cause" \
     '{id:$id, work_item:$wi, outcome:"rejected", reason:$r}
-     + (if $live == "live" then {platform_live:true} else {} end)'
+     + (if $cause == "" then {} else {platform_live:true} end)'
   return 0
 }
 
@@ -1517,22 +1558,22 @@ _queue_attribute() {
 # Landing
 # -----------------------------------------------------------------------------
 
-# _queue_land_entry <id> <mode> <base> — land one member of a gated unit.
+# _queue_land_entry <id> <mode> <base> <gated-sha> — land one member of a gated
+# unit.
 #
 # It RE-READS the proposal first. Everything the gate proved is a statement
-# about a specific change going onto a specific base, and both of those are the
-# code host's to change after the change was queued: a proposal retargeted from
-# `main` to `release` between enqueue and landing would be merged, on the
-# strength of a gate run against a base it is no longer going anywhere near.
-# Neither refusal is a crash — the entry is ejected with the reason, like any
-# other change the queue declines to merge.
+# about a specific COMMIT going onto a specific BASE, and both are the code
+# host's to change after the change was queued: a proposal retargeted from
+# `main` to `release`, or pushed to, between gating and landing would be merged
+# on the strength of a gate run against something else. None of these refusals
+# is a crash, and none writes anything — the entry is ejected with the reason,
+# like any other change the queue declines to merge.
 #
 # A refusal that belongs to the queue rather than to the port prints
-# `refused:<reason>` on stdout and returns 3; the caller ejects with that
-# reason verbatim.
+# `refused|<live-cause>|<reason>` on stdout and returns 3; the caller ejects with
+# both verbatim (an empty live-cause: the platform does not hold the change).
 _queue_land_entry() {
-  local id="$1" mode="$2" base="$3" strategy out rc=0
-  local prop state target
+  local id="$1" mode="$2" base="$3" gsha="$4" strategy out rc=0
 
   # No-write mode is resolved first, exactly as the port resolves it first in
   # land_proposal: a run with no platform identity cannot READ (a read is not
@@ -1540,22 +1581,33 @@ _queue_land_entry() {
   # no retarget to protect against when nothing is going to merge, and turning
   # "we cannot re-read this" into an ejection would report a change as
   # REJECTED BY INTEGRATION because the operator had no credential.
-  if _adapter_is_nowrite; then
-    prop=""
-  else
-    prop="$(get_proposal "$id")" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      printf 'refused:%s\n' "the proposal could not be re-read at landing time, so what it would merge into is unknown"
+  if ! _adapter_is_nowrite; then
+    _queue_proposal_read "$id"
+    if [ "$_QP_OK" -ne 1 ]; then
+      printf 'refused||%s\n' "the proposal could not be re-read at landing time, so what it would merge into is unknown; nothing was written"
       return 3
     fi
-    state="$(jq -r '.state // ""' <<<"$prop" 2>/dev/null || echo "")"
-    target="$(jq -r '.target_branch // ""' <<<"$prop" 2>/dev/null || echo "")"
-    if [ "$state" != "open" ]; then
-      printf 'refused:%s\n' "it is '${state:-unknown}' on the platform, not open, since it was queued"
+    if [ "$_QP_STATE" = "merged" ]; then
+      # Merged BEFORE this land: by definition not this queue's delivery, and
+      # still a change that is on the platform — never "not delivered".
+      printf 'refused|merged_elsewhere|%s\n' "it was already merged on the platform (at head ${_QP_HEAD:-unreported}) before this queue landed it; nothing was written"
       return 3
     fi
-    if [ "$target" != "$base" ]; then
-      printf 'refused:%s\n' "it was retargeted from '${base}' to '${target:-unknown}' after it was gated, so the gate result is about a base it is no longer merging into"
+    if [ "$_QP_STATE" != "open" ]; then
+      printf 'refused||%s\n' "it is '${_QP_STATE:-unknown}' on the platform, not open, since it was queued; nothing was written"
+      return 3
+    fi
+    if [ "$_QP_TARGET" != "$base" ]; then
+      printf 'refused||%s\n' "it was retargeted from '${base}' to '${_QP_TARGET:-unknown}' after it was gated, so the gate result is about a base it is no longer merging into; nothing was written"
+      return 3
+    fi
+    if [ -z "$_QP_HEAD" ]; then
+      # The platform does not report a head (an adapter whose get_proposal has
+      # no head_sha): the land goes ahead as before, but nothing can bind its
+      # result to the gated commit, so an interrupted land is never credited.
+      _queue_announce "the platform reports no head commit for ${id}: it is landed, but the land cannot be checked against the gated commit ${gsha}, and an interruption could not be credited"
+    elif [ "$_QP_HEAD" != "$gsha" ]; then
+      printf 'refused||%s\n' "its head is now ${_QP_HEAD}, not the commit the gate ran (${gsha}), so the gate result is not about what would merge; nothing was written — offer it again to gate the new head"
       return 3
     fi
   fi
@@ -1567,6 +1619,11 @@ _queue_land_entry() {
   if [ "$mode" = "native-batched" ]; then
     args+=(--enqueue)
   fi
+  # DEFERRED: AB#714 — the land itself does not pin the head (no
+  # --match-head-commit through the port), so a push between the head check
+  # above and the platform's merge is not refused by the platform. The reconcile
+  # never credits such a land (it binds to the gated commit), but the normal,
+  # uninterrupted path still trusts the window.
   out="$(land_proposal "${args[@]}")" || rc=$?
   if [ "$rc" -ne 0 ]; then
     return "$rc"
@@ -1576,36 +1633,36 @@ _queue_land_entry() {
 }
 
 # -----------------------------------------------------------------------------
-# Native-queue attribution (AB#634)
+# Attribution: what this queue may credit to its OWN land (AB#634)
 # -----------------------------------------------------------------------------
 #
-# A proposal handed to a native merge queue still reads `open` on every code
-# host until it merges, so get_proposal cannot show that an enqueue happened.
-# The port's get_queue_entry answers it — queue standing AND the proposal's
-# state, base, head and the reading identity, in ONE platform read
-# (docs/forge-port.md § get_queue_entry) — and this section is the ONE place
-# that answer is classified and attributed.
+# A land that exits non-zero, or an integrate that dies mid-land, leaves the
+# platform in a state the queue did not observe. This section decides — in ONE
+# place — when the platform's answer may be recorded as THIS queue's delivery.
+# An answer is credited only when it is bound to:
+#   - THIS proposal: the port refuses an answer about another id;
+#   - THIS base:     the answer's target branch is the gated base;
+#   - THIS commit:   the answer's head is the commit the GATE BUILT (gated_sha,
+#                    recorded by _queue_gate_set), never a later re-read;
+#   - THIS land:     for a native-queue entry or armed auto-merge, its
+#                    enqueuer / enabled_by is the identity read before the land
+#                    (logins compared with a trailing "[bot]" stripped — see
+#                    _queue_login_norm) and it is dated at or after the land's
+#                    start, written to the state file BEFORE the platform call.
+# `merged` is bound the same way (base + gated commit): a proposal that merged
+# at another commit, onto another base, or after the port answered before any
+# platform write, is NOT this queue's delivery and is ejected as live.
 #
-# An answer only ever credits THIS land when it is bound to it:
-#   - THIS proposal: the port has already refused an answer about another id;
-#   - THIS base:     the answer's target_branch is the gated base;
-#   - THIS change:   the answer's head_sha is the head read before the land;
-#   - THIS land:     the entry's enqueuer (or the auto-merge request's
-#                    enabled_by) is the identity read before the land, and it is
-#                    dated at or after the land began (the land-attempt marker's
-#                    started_at, written to the state file BEFORE the platform
-#                    call).
-# Anything short of that is not this land's result and is never recorded as
-# delivered.
+# Verdicts are "<verdict>|<live-cause>|<detail>" lines. <live-cause> is empty
+# when the change is not held by the platform, else one of the keys of
+# _queue_live_text — the honest, per-cause tail an ejection then carries.
 
 _QQ_CLASS=""   # queued | unmergeable | armed | not_queued | unsupported | unreadable
 _QQ_WHY=""     # for unreadable: what failed
-_QQ_JSON=""    # the validated answer, when there is one
+_QQ_JSON=""    # the validated get_queue_entry answer, when there is one
 
 # _queue_queue_read <id> — the ONE classifier of a get_queue_entry answer. Sets
-# _QQ_CLASS/_QQ_WHY/_QQ_JSON in the CURRENT shell (call it directly, not in a
-# command substitution, when the caller needs the globals). Never fails: every
-# caller decides what each class permits.
+# the _QQ_* globals in the CURRENT shell; never fails.
 _queue_queue_read() {
   local id="$1" qrc=0 qs
   _QQ_CLASS=""; _QQ_WHY=""; _QQ_JSON=""
@@ -1620,231 +1677,294 @@ _queue_queue_read() {
   return 0
 }
 
+_QP_OK=0       # 1 when get_proposal answered
+_QP_STATE=""   # draft | open | merged | closed
+_QP_TARGET=""
+_QP_HEAD=""    # empty when the platform reports no head commit
+
+# _queue_proposal_read <id> — the ONE classifier of a get_proposal answer, used
+# wherever the queue asks "is it open / merged / on which base / at which
+# commit". Sets the _QP_* globals in the CURRENT shell; never fails.
+_queue_proposal_read() {
+  local pj rc=0 fields
+  _QP_OK=0; _QP_STATE=""; _QP_TARGET=""; _QP_HEAD=""
+  pj="$(get_proposal "$1" 2>/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] || return 0
+  fields="$(jq -r '[.state // "", .target_branch // "", .head_sha // ""] | join("\u001f")' <<<"$pj" 2>/dev/null)" || return 0
+  IFS=$'\x1f' read -r _QP_STATE _QP_TARGET _QP_HEAD <<<"$fields"
+  _QP_OK=1
+  return 0
+}
+
+# _queue_live_text <cause> — the tail an ejection of a change the platform still
+# holds carries. Per CAUSE, because "may still merge" is true of an
+# unattributed queue entry and false of an UNMERGEABLE one.
+_queue_live_text() {
+  case "$1" in
+    unattributed) echo "integration did not vouch for it and cannot attribute it to its own land; it REMAINS (or may remain) on the platform and may still merge there" ;;
+    unmergeable)  echo "it is still held in the platform's merge queue, which reports it UNMERGEABLE; the platform, not this queue, decides whether it is removed or retried" ;;
+    merged_elsewhere) echo "it IS merged on the platform, but not as this queue's gated land; integration did not vouch for what merged" ;;
+    in_flight)    echo "the land request reached the platform and may still take effect there; check the platform before re-offering it" ;;
+    unknown)      echo "whether the platform merged or queued it is unknown; check the platform before re-offering it" ;;
+    *)            echo "it may still be held by the platform; check the platform before re-offering it" ;;
+  esac
+}
+
+# _queue_login_norm <login> — GitHub reports one App/Actions identity two ways:
+# Query.viewer.login is "github-actions[bot]", Actor.login on the entry it
+# created is "github-actions". A trailing "[bot]" is therefore stripped on BOTH
+# sides before logins are compared; nothing else is normalised.
+_queue_login_norm() {
+  local l="$1"
+  printf '%s' "${l%\[bot\]}"
+}
+
 # _queue_ts_ge <a> <b> — is ISO-8601 UTC time <a> at or after <b>? False on any
-# value that does not parse: an undatable entry is not attributable.
+# value that does not parse. No skew tolerance: a clock that disagrees with the
+# platform's can only make this FAIL (an eject), never credit an older entry.
 _queue_ts_ge() {
   jq -en --arg a "$1" --arg b "$2" \
     '($a | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) >= ($b | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)' \
     >/dev/null 2>&1
 }
 
-# _queue_write_attempt <id> <route> <base> <gated-tip> <head-sha> <identity> <pre-read>
+# _queue_is_prewrite_exit <rc> — exits the port gives BEFORE any platform write.
+_queue_is_prewrite_exit() {
+  case "$1" in 2|3|64|65) return 0 ;; esac
+  return 1
+}
+
+# _queue_merged_verdict <state> <target> <head> <base> <gated-sha> [<land-exit>]
+# — the ONE rule for crediting `merged`. Prints "none" when the state is not
+# merged; otherwise "merged||<detail>" only when the merge is the gated commit
+# onto the gated base AND the land reached the platform, else an eject verdict
+# with live-cause merged_elsewhere.
+_queue_merged_verdict() {
+  local state="$1" target="$2" head="$3" base="$4" gsha="$5" rc="${6:-}"
+  if [ "$state" != "merged" ]; then echo "none"; return 0; fi
+  if [ -n "$rc" ] && _queue_is_prewrite_exit "$rc"; then
+    echo "eject|merged_elsewhere|the platform shows it merged, but this land never reached the platform (the port answered exit ${rc} before any platform write)"
+  elif [ "$target" != "$base" ]; then
+    echo "eject|merged_elsewhere|the platform shows it merged into '${target}', not the gated base '${base}'"
+  elif [ -z "$head" ]; then
+    echo "eject|merged_elsewhere|the platform shows it merged but reports no head commit, so what merged cannot be matched to the gated commit ${gsha}"
+  elif [ "$head" != "$gsha" ]; then
+    echo "eject|merged_elsewhere|the platform shows it merged at head ${head}, not the gated commit ${gsha}"
+  else
+    echo "merged||the platform shows the gated commit ${gsha} merged into '${base}'"
+  fi
+  return 0
+}
+
+# _queue_write_attempt <id> <route> <base> <gated-tip> <gated-sha> <identity> <pre-read>
 #
 # The LAND-ATTEMPT MARKER, written into the entry BEFORE the platform is asked
 # to land or enqueue it, inside the writer lock integrate already holds. If the
 # whole integrate process is then killed (AB#622 — not merely the land
-# subshell), the next run finds the marker and reconciles the entry against the
-# platform instead of re-gating it and treating its own enqueue as someone
-# else's. <route> is `enqueue` (native-batched) or `land`; <identity> and
-# <head-sha> come from the pre-land get_queue_entry read and are empty when
-# that read was unsupported or unreadable (<pre-read> says which).
+# subshell), the next run finds it and settles the entry against the platform
+# (_queue_reconcile_interrupted). <route> is `enqueue` (native-batched) or
+# `land`; <gated-sha> is the commit the gate built; <identity> is the viewer of
+# the pre-land get_queue_entry read (enqueue route only), empty when that read
+# is unsupported (<pre-read> says which).
 _queue_write_attempt() {
   _queue_update '.entries = [.entries[] | if .id == $id then
-                   .land_attempt = {route:$r, base:$b, gated_tip:$t, head_sha:$h,
-                                    identity:$who, pre_read:$pre, started_at:$at}
+                   (del(.deferred)
+                    | .land_attempt = {route:$r, base:$b, gated_tip:$t, head_sha:$h,
+                                       identity:$who, pre_read:$pre, started_at:$at})
                  else . end]' \
     --arg id "$1" --arg r "$2" --arg b "$3" --arg t "$4" --arg h "$5" \
     --arg who "$6" --arg pre "$7" --arg at "$(_queue_now)"
 }
 
-# _queue_attempt_usable <marker-json> — the marker came out of a FILE another
-# process wrote and an operator can edit, so it is re-validated before any of it
-# is trusted (same rule as _queue_unit_usable). A bad marker stops the run: the
-# queue cannot tell what happened to that entry, and guessing either way would
-# record an outcome nobody established.
-_queue_attempt_usable() {
-  local m="$1" route base at who head tip pre
-  route="$(jq -r '.route // ""' <<<"$m" 2>/dev/null || echo "")"
+# _queue_attempt_problem <marker-json> — prints WHY the marker is unusable, or
+# nothing when it is usable. The marker came out of a FILE another process wrote
+# and an operator can edit, so every field is re-validated, and so is the
+# marker's internal consistency: the only shapes integrate ever writes are
+#   route=land:    identity "" and pre_read ""            (no queue read)
+#   route=enqueue: identity set and pre_read "not_queued" (attributable)
+#               or identity "" and pre_read "unsupported" (never attributable)
+# and every marker carries the gated commit (head_sha).
+_queue_attempt_problem() {
+  local m="$1" base problem
   base="$(jq -r '.base // ""' <<<"$m" 2>/dev/null || echo "")"
-  at="$(jq -r '.started_at // ""' <<<"$m" 2>/dev/null || echo "")"
-  who="$(jq -r '.identity // ""' <<<"$m" 2>/dev/null || echo "")"
-  head="$(jq -r '.head_sha // ""' <<<"$m" 2>/dev/null || echo "")"
-  tip="$(jq -r '.gated_tip // ""' <<<"$m" 2>/dev/null || echo "")"
-  pre="$(jq -r '.pre_read // ""' <<<"$m" 2>/dev/null || echo "")"
-  case "$route" in land|enqueue) ;; *) echo "ERROR: unusable land-attempt route '${route}'" >&2; return 1 ;; esac
-  _queue_check_readback ref "$base" || return 1
-  if ! [[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
-    echo "ERROR: unusable land-attempt start time '${at}'" >&2; return 1
+  if ! _queue_valid_ref "$base"; then
+    echo "its base '${base}' is not a usable branch name"; return 0
   fi
-  # Held in variables: inside a POSIX bracket expression `]` is literal only
-  # FIRST, and a backslash is not an escape, so `[…\[\]…]` would close early.
-  local re_who='^[]A-Za-z0-9._@[-]*$' re_head='^[A-Za-z0-9._-]*$' \
-        re_tip='^[A-Za-z0-9._/+-]*$' re_pre='^[a-z_]*$'
-  if ! [[ "$who" =~ $re_who ]] || ! [[ "$head" =~ $re_head ]] \
-     || ! [[ "$tip" =~ $re_tip ]] || ! [[ "$pre" =~ $re_pre ]]; then
-    echo "ERROR: the land-attempt marker holds an unusable identity, head, tip or pre-read value" >&2
-    return 1
-  fi
-  return 0
+  problem="$(jq -r '
+    def s($k): (.[$k] // "") | if type == "string" then . else "<not a string>" end;
+    if type != "object" then "it is not a JSON object"
+    elif (s("route") | IN("land", "enqueue") | not) then "its route \(s("route") | tojson) is neither land nor enqueue"
+    elif (s("started_at") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") | not) then "its start time \(s("started_at") | tojson) is unusable"
+    elif (s("head_sha") | test("^[A-Za-z0-9._-]+$") | not) then "its gated commit \(s("head_sha") | tojson) is missing or unusable"
+    elif (s("gated_tip") | test("^[A-Za-z0-9._/+-]*$") | not) then "its gated tip \(s("gated_tip") | tojson) is unusable"
+    elif (s("identity") | test("^[A-Za-z0-9._@\\[\\]-]*$") | not) then "its identity \(s("identity") | tojson) is unusable"
+    elif (s("pre_read") | IN("", "not_queued", "unsupported") | not) then "its pre-land read \(s("pre_read") | tojson) is not one integrate records"
+    elif s("route") == "land" and (s("identity") != "" or s("pre_read") != "") then "it is a land-route marker carrying a queue identity or pre-land read"
+    elif s("route") == "enqueue" and s("identity") != "" and s("pre_read") != "not_queued" then "it names an identity but its pre-land read was \(s("pre_read") | tojson), not not_queued"
+    elif s("route") == "enqueue" and s("identity") == "" and s("pre_read") != "unsupported" then "it names no identity but its pre-land read was \(s("pre_read") | tojson), not unsupported"
+    else "" end' <<<"$m" 2>/dev/null)" || problem="it does not parse"
+  printf '%s' "$problem"
 }
 
-# _queue_bound_verdict <marker-json> — attribute the answer in _QQ_* to the land
-# the marker describes. Prints "<verdict>|<live>|<detail>":
-#   merged     — the platform shows it merged
+# _queue_bound_verdict <marker-json> — attribute the get_queue_entry answer in
+# _QQ_* to the land the marker describes. Prints "<verdict>|<live-cause>|<detail>":
+#   merged     — the gated commit merged onto the gated base
 #   enqueued   — in the queue (or armed for it), bound to THIS land
-#   not_queued — open, on the gated base, unchanged head, and NOT in the queue
-#   refuse     — anything else; <detail> says why
-# <live> is 1 when the platform holds, or may hold, the change (so an ejection
-# must not claim it is not delivered), 0 otherwise.
+#   not_queued — open, on the gated base, at the gated commit, not queued, no
+#                auto-merge: the platform shows no trace of this land
+#   refuse     — anything else; <detail> says which binding failed
 _queue_bound_verdict() {
-  local m="$1" base who head start pre
-  base="$(jq -r '.base' <<<"$m")"
-  who="$(jq -r '.identity // ""' <<<"$m")"
-  head="$(jq -r '.head_sha // ""' <<<"$m")"
-  start="$(jq -r '.started_at' <<<"$m")"
-  pre="$(jq -r '.pre_read // ""' <<<"$m")"
+  local m="$1" base gsha who start pre
+  IFS=$'\x1f' read -r base gsha who start pre <<<"$(jq -r \
+    '[.base, .head_sha, (.identity // ""), .started_at, (.pre_read // "")] | join("\u001f")' <<<"$m")"
 
   case "$_QQ_CLASS" in
     unsupported)
-      echo "refuse|1|the platform declares no per-proposal merge-queue read (get_queue_entry unsupported), so the enqueue cannot be confirmed"
+      echo "refuse|unattributed|the platform declares no per-proposal merge-queue read (get_queue_entry unsupported), so the enqueue cannot be confirmed"
       return 0 ;;
     unreadable)
-      echo "refuse|1|the merge-queue read failed (${_QQ_WHY}), so the enqueue cannot be confirmed"
+      echo "refuse|unknown|the merge-queue read failed (${_QQ_WHY}), so the enqueue cannot be confirmed"
       return 0 ;;
   esac
 
-  local state target ahead live=0
-  state="$(jq -r '.state' <<<"$_QQ_JSON")"
-  target="$(jq -r '.target_branch' <<<"$_QQ_JSON")"
-  ahead="$(jq -r '.head_sha' <<<"$_QQ_JSON")"
-  case "$_QQ_CLASS" in queued|unmergeable|armed) live=1 ;; esac
+  local state target ahead by at holder="" mv
+  IFS=$'\x1f' read -r state target ahead by at <<<"$(jq -r '
+    [.state, .target_branch, .head_sha,
+     (if .queue_state == "armed" then (.auto_merge.enabled_by // "") else (.entry.enqueuer // "") end),
+     (if .queue_state == "armed" then (.auto_merge.enabled_at // "") else (.entry.enqueued_at // "") end)]
+    | join("\u001f")' <<<"$_QQ_JSON")"
+  case "$_QQ_CLASS" in queued|unmergeable|armed) holder="unattributed" ;; esac
 
-  if [ "$state" = "merged" ]; then
-    echo "merged|0|the platform shows the proposal merged"
-    return 0
-  fi
+  mv="$(_queue_merged_verdict "$state" "$target" "$ahead" "$base" "$gsha")"
+  case "$mv" in
+    merged*) echo "$mv"; return 0 ;;
+    eject*)  echo "refuse|${mv#eject|}"; return 0 ;;
+  esac
   if [ "$state" != "open" ]; then
-    echo "refuse|${live}|the platform shows it '${state}', not open in a merge queue"
-    return 0
+    echo "refuse|${holder}|the platform shows it '${state}', not open in a merge queue"; return 0
   fi
   if [ "$target" != "$base" ]; then
-    echo "refuse|${live}|it now targets '${target}', not the gated base '${base}'"
-    return 0
+    echo "refuse|${holder}|it now targets '${target}', not the gated base '${base}'"; return 0
   fi
-  if [ -n "$head" ] && [ "$ahead" != "$head" ]; then
-    echo "refuse|${live}|its head moved from ${head} to ${ahead} after it was gated, so what the platform holds is not what the gate ran"
-    return 0
+  if [ "$ahead" != "$gsha" ]; then
+    echo "refuse|${holder}|its head is ${ahead}, not the gated commit ${gsha}, so what the platform holds is not what the gate ran"; return 0
   fi
-  if [ "$_QQ_CLASS" = "not_queued" ]; then
-    echo "not_queued|0|the platform reports it is not in the native merge queue (not_queued)"
-    return 0
-  fi
-  if [ "$_QQ_CLASS" = "unmergeable" ]; then
-    echo "refuse|1|the platform's merge queue holds it as UNMERGEABLE — it will not merge from there, so it is not recorded as delivered"
-    return 0
-  fi
+  case "$_QQ_CLASS" in
+    not_queued)
+      echo "not_queued||the platform reports it is not in the native merge queue and not armed for it (not_queued)"; return 0 ;;
+    unmergeable)
+      echo "refuse|unmergeable|the platform's merge queue holds it as UNMERGEABLE"; return 0 ;;
+  esac
   if [ -z "$who" ]; then
     if [ "$pre" = "unsupported" ]; then
-      echo "refuse|1|the platform declares no per-proposal merge-queue read (get_queue_entry unsupported), so the enqueue cannot be confirmed"
+      echo "refuse|unattributed|the platform declared no per-proposal merge-queue read before the land (get_queue_entry unsupported), so the identity this land used is unknown and the entry cannot be attributed to it"
     else
-      echo "refuse|1|the merge-queue read failed before the land (${pre:-no answer}), so the identity this land used is unknown and the entry cannot be attributed to it"
+      echo "refuse|unattributed|the identity this land used is unknown, so the entry cannot be attributed to it"
     fi
     return 0
   fi
-
-  local by at what
-  if [ "$_QQ_CLASS" = "queued" ]; then
-    by="$(jq -r '.entry.enqueuer // ""' <<<"$_QQ_JSON")"
-    at="$(jq -r '.entry.enqueued_at // ""' <<<"$_QQ_JSON")"
-    what="in the platform's native merge queue"
-  else
-    by="$(jq -r '.auto_merge.enabled_by // ""' <<<"$_QQ_JSON")"
-    at="$(jq -r '.auto_merge.enabled_at // ""' <<<"$_QQ_JSON")"
-    what="armed for the platform's native merge queue (auto-merge)"
-  fi
-  if [ "$by" != "$who" ]; then
-    echo "refuse|1|it is ${what}, but by '${by:-an unknown actor}', not by '${who}' — the identity this land used"
+  local what="in the platform's native merge queue"
+  [ "$_QQ_CLASS" = "armed" ] && what="armed for the platform's native merge queue (auto-merge)"
+  if [ "$(_queue_login_norm "$by")" != "$(_queue_login_norm "$who")" ]; then
+    echo "refuse|unattributed|it is ${what}, but by '${by:-an unknown actor}', not by '${who}' — the identity this land used"
     return 0
   fi
   if [ -z "$at" ] || ! _queue_ts_ge "$at" "$start"; then
-    echo "refuse|1|it is ${what}, but dated '${at:-undated}', before this land began at ${start}"
+    echo "refuse|unattributed|it is ${what}, but dated '${at:-undated}', before this land began at ${start}"
     return 0
   fi
   if [ "$_QQ_CLASS" = "queued" ]; then
-    echo "enqueued|1|handed to the platform's native merge queue after passing the mandatory gates — reconciled: the platform shows it in its merge queue, entered by '${who}' at ${at}, at or after this land began (${start})"
+    echo "enqueued||handed to the platform's native merge queue after passing the mandatory gates — reconciled: the platform shows the gated commit ${gsha} in its merge queue, entered by '${by}' at ${at}, at or after this land began (${start})"
   else
-    echo "enqueued|1|handed to the platform's native merge queue after passing the mandatory gates — reconciled: auto-merge armed, awaiting queue (armed by '${who}' at ${at}, at or after this land began at ${start})"
+    echo "enqueued||handed to the platform's native merge queue after passing the mandatory gates — reconciled: auto-merge armed, awaiting queue (the gated commit ${gsha}, armed by '${by}' at ${at}, at or after this land began at ${start})"
   fi
   return 0
 }
 
 # _queue_reconcile_attempt <id> <context> — what became of a land this queue
-# started? <context> is the land's exit code (the land returned non-zero in
-# THIS run) or `killed` (a previous integrate died with the marker written).
-# Prints "<verdict>|<live>|<detail>", verdict ∈ merged | enqueued | requeue |
-# eject. Every precondition must hold affirmatively for merged/enqueued;
-# `requeue` only when the platform affirmatively shows the land never took
-# effect (open, same base, same head, not queued), and only for a KILLED run —
-# the entry then goes back through the full gate. Anything else ejects.
+# started? <context> is the land's exit code (it returned non-zero in THIS run)
+# or `killed` (a previous integrate died with the marker written). Prints
+# "<verdict>|<live-cause>|<detail>", verdict ∈ merged | enqueued | requeue |
+# eject.
+#
+#   requeue — ONLY for a killed run, and only when the platform shows no trace of
+#             the land: route=land, the proposal is open on the gated base; or
+#             route=enqueue, the bound read says not_queued (open, gated base,
+#             gated commit, no entry, no auto-merge). The entry goes back through
+#             the full gate. In THIS run the same answer ejects instead (live,
+#             in_flight): the land request may still be in flight.
 _queue_reconcile_attempt() {
-  local id="$1" ctx="$2" m route base
+  local id="$1" ctx="$2" m route base gsha mv
   m="$(_queue_jq -c --arg id "$id" '(.entries[] | select(.id == $id) | .land_attempt) // null')"
   if [ "$m" = "null" ] || [ -z "$m" ]; then
-    echo "eject|0|no land-attempt record exists for it, so what the land did cannot be established"
+    echo "eject|unknown|no land-attempt record exists for it, so what the land did cannot be established"
     return 0
   fi
-  route="$(jq -r '.route' <<<"$m")"
-  base="$(jq -r '.base' <<<"$m")"
+  IFS=$'\x1f' read -r route base gsha <<<"$(jq -r '[.route, .base, .head_sha] | join("\u001f")' <<<"$m")"
 
-  # Exits 2, 3, 64 and 65 are answers the port gives BEFORE any platform write:
-  # there is no interrupted write to reconcile, and an entry some other actor
-  # made must not be credited to a land this queue's own port declined.
-  case "$ctx" in
-    2|3|64|65)
-      echo "eject|0|the port answered exit ${ctx} before any platform write, so there is no interrupted enqueue to reconcile"
-      return 0 ;;
-  esac
+  # Exits 2, 3, 64 and 65 are answers the port gives BEFORE any platform write.
+  # Nothing of this land can be on the platform; a merge there is someone else's.
+  if [ "$ctx" != "killed" ] && _queue_is_prewrite_exit "$ctx"; then
+    _queue_proposal_read "$id"
+    mv="$(_queue_merged_verdict "$_QP_STATE" "$_QP_TARGET" "$_QP_HEAD" "$base" "$gsha" "$ctx")"
+    case "$mv" in
+      eject*) echo "$mv" ;;
+      *) echo "eject||the port answered exit ${ctx} before any platform write, so there is no interrupted land to reconcile" ;;
+    esac
+    return 0
+  fi
 
   if [ "$route" = "land" ]; then
     # A direct merge is all-or-nothing on the platform: merged, or not.
-    local pj prc=0 st tg
-    pj="$(get_proposal "$id" 2>/dev/null)" || prc=$?
-    if [ "$prc" -ne 0 ]; then
-      echo "eject|1|the proposal could not be re-read after the interrupted land, so whether it merged is unknown"
+    _queue_proposal_read "$id"
+    if [ "$_QP_OK" -ne 1 ]; then
+      echo "eject|unknown|the proposal could not be re-read after the interrupted land"
       return 0
     fi
-    st="$(jq -r '.state // ""' <<<"$pj" 2>/dev/null || echo "")"
-    tg="$(jq -r '.target_branch // ""' <<<"$pj" 2>/dev/null || echo "")"
-    if [ "$st" = "merged" ]; then
-      echo "merged|0|the platform shows the proposal merged"
-    elif [ "$st" = "open" ] && [ "$tg" = "$base" ] && [ "$ctx" = "killed" ]; then
-      echo "requeue|0|the platform shows it still open on '${base}', so the interrupted land never took effect"
+    mv="$(_queue_merged_verdict "$_QP_STATE" "$_QP_TARGET" "$_QP_HEAD" "$base" "$gsha")"
+    case "$mv" in merged*|eject*) echo "$mv"; return 0 ;; esac
+    if [ "$ctx" = "killed" ] && [ "$_QP_STATE" = "open" ] && [ "$_QP_TARGET" = "$base" ]; then
+      echo "requeue||the platform shows it still open on '${base}', not merged, so the interrupted land never took effect"
+    elif [ "$ctx" = "killed" ]; then
+      echo "eject||after the interrupted land the platform shows it '${_QP_STATE}' onto '${_QP_TARGET}', not merged"
     else
-      echo "eject|0|after the interrupted land the platform shows it '${st:-unknown}' onto '${tg:-unknown}'"
+      echo "eject|in_flight|the platform did not show the gated commit merged when re-read"
     fi
     return 0
   fi
 
-  local verdict live detail
+  local verdict cause detail
   _queue_queue_read "$id"
-  IFS='|' read -r verdict live detail <<<"$(_queue_bound_verdict "$m")"
+  IFS='|' read -r verdict cause detail <<<"$(_queue_bound_verdict "$m")"
   case "$verdict" in
-    merged|enqueued) echo "${verdict}|${live}|${detail}" ;;
+    merged|enqueued) echo "${verdict}|${cause}|${detail}" ;;
     not_queued)
       if [ "$ctx" = "killed" ]; then
-        echo "requeue|0|${detail}, still open on '${base}' with the gated head, so the interrupted enqueue never took effect"
+        echo "requeue||${detail}, so the interrupted enqueue never took effect"
       else
-        echo "eject|0|${detail}"
+        echo "eject|in_flight|${detail}"
       fi ;;
-    *) echo "eject|${live}|${detail}" ;;
+    *) echo "eject|${cause}|${detail}" ;;
   esac
   return 0
 }
 
 # _queue_reconcile_interrupted — before anything is gated, settle every entry a
 # previous integrate left with a land-attempt marker (that run was killed after
-# writing it). Each is recorded merged/enqueued only on an affirmative,
-# attributed platform answer; re-queued (marker dropped, re-gated) only when
-# the platform affirmatively shows the land never happened; ejected otherwise.
-# Sets _QUEUE_RECON_LANDED / _QUEUE_RECON_EJECTED. Returns non-zero — stopping
-# the run, nothing guessed — on a marker that is unusable, or when there is no
-# platform identity to ask with.
+# writing it). ALL markers are validated first; one unusable marker, or a run
+# with no platform identity, stops the run with NOTHING settled. Then each entry
+# is recorded merged/enqueued only on a bound answer, re-queued (marker dropped,
+# full re-gate) only when the platform shows no trace of the land, ejected
+# otherwise. A re-queued enqueue keeps its marker's identity and start as
+# `.prior_attempt`, so a later pre-land read that finds THAT enqueue in the
+# platform's queue recognises it as this queue's own (see integrate).
+# Sets _QUEUE_RECON_LANDED / _QUEUE_RECON_EJECTED.
 _QUEUE_RECON_LANDED=0
 _QUEUE_RECON_EJECTED=0
 _queue_reconcile_interrupted() {
   _QUEUE_RECON_LANDED=0
   _QUEUE_RECON_EJECTED=0
-  local ids id m answer verdict live detail
+  local ids id m problem verdict cause detail base
   ids="$(_queue_jq -r '[.entries[] | select(.land_attempt != null) | .id] | join(" ")')"
   [ -n "$ids" ] || return 0
   if _adapter_is_nowrite; then
@@ -1854,16 +1974,34 @@ _queue_reconcile_interrupted() {
     return 1
   fi
   set -f
+  # Validate EVERY marker before settling ANY entry.
   for id in $ids; do
-    _queue_check_readback id "$id" || { set +f; return 1; }
+    if ! _queue_valid_id "$id"; then
+      set +f
+      echo "ERROR: the queue state holds an unusable id '${id}' on a marked entry. Nothing was changed." >&2
+      return 1
+    fi
     m="$(_queue_jq -c --arg id "$id" '.entries[] | select(.id == $id) | .land_attempt')"
-    _queue_attempt_usable "$m" || { set +f; echo "       Inspect $(_queue_state_path)." >&2; return 1; }
-    answer="$(_queue_reconcile_attempt "$id" killed)"
-    IFS='|' read -r verdict live detail <<<"$answer"
+    problem="$(_queue_attempt_problem "$m")"
+    if [ -n "$problem" ]; then
+      set +f
+      echo "ERROR: proposal ${id} carries a land-attempt marker the queue cannot use: ${problem}." >&2
+      echo "       Nothing was changed. To recover:" >&2
+      echo "         1. check proposal ${id} on the platform (merged? in its merge queue?);" >&2
+      echo "         2. if it did NOT land, remove its .land_attempt from $(_queue_state_path) to have it re-gated," >&2
+      echo "            or remove the whole entry if it landed or should not be integrated;" >&2
+      echo "         3. run integrate again." >&2
+      return 1
+    fi
+  done
+  for id in $ids; do
+    m="$(_queue_jq -c --arg id "$id" '.entries[] | select(.id == $id) | .land_attempt')"
+    base="$(jq -r '.base' <<<"$m")"
+    IFS='|' read -r verdict cause detail <<<"$(_queue_reconcile_attempt "$id" killed)"
     case "$verdict" in
       merged)
-        _queue_announce "${id} carries a land-attempt marker from an interrupted integrate, and the platform shows it MERGED — recording merged (AB#622/AB#634)"
-        _queue_finish "$id" "merged" "landed on '$(jq -r '.base' <<<"$m")' — reconciled after an interrupted integrate: ${detail}"
+        _queue_announce "${id} carries a land-attempt marker from an interrupted integrate, and ${detail} — recording merged (AB#622/AB#634)"
+        _queue_finish "$id" "merged" "landed on '${base}' — reconciled after an interrupted integrate: ${detail}"
         _QUEUE_RECON_LANDED=$((_QUEUE_RECON_LANDED + 1)) ;;
       enqueued)
         _queue_announce "${id} carries a land-attempt marker from an interrupted integrate, and the platform shows THIS land's enqueue — recording enqueued (AB#634)"
@@ -1871,15 +2009,16 @@ _queue_reconcile_interrupted() {
         _QUEUE_RECON_LANDED=$((_QUEUE_RECON_LANDED + 1)) ;;
       requeue)
         _queue_announce "${id}: ${detail} — its earlier gate result is discarded and it is gated again"
-        _queue_update '.entries = [.entries[] | if .id == $id then (del(.land_attempt) | .state = "queued") else . end]' \
-          --arg id "$id" || { set +f; return 1; }
+        _queue_update '.entries = [.entries[] | if .id == $id then
+                         ((if .land_attempt.route == "enqueue" and (.land_attempt.identity // "") != "" then
+                             .prior_attempt = {identity: .land_attempt.identity,
+                                               started_at: .land_attempt.started_at}
+                           else . end)
+                          | del(.land_attempt) | .state = "queued")
+                       else . end]' --arg id "$id" || { set +f; return 1; }
         ;;
       *)
-        if [ "$live" = "1" ]; then
-          _queue_eject "$id" "after an interrupted integrate it could not be reconciled: ${detail}" live >/dev/null
-        else
-          _queue_eject "$id" "after an interrupted integrate it could not be reconciled: ${detail}" >/dev/null
-        fi
+        _queue_eject "$id" "after an interrupted integrate it could not be reconciled: ${detail}" "$cause" >/dev/null
         _QUEUE_RECON_EJECTED=$((_QUEUE_RECON_EJECTED + 1)) ;;
     esac
   done
@@ -2064,7 +2203,9 @@ status() {
       batching: .batching,
       batching_reason: .batching_reason,
       depth: (.entries | length),
-      entries: [.entries | to_entries[] | {position: (.key + 1)} + (.value | {id, work_item, target_branch, state})],
+      entries: [.entries | to_entries[] | {position: (.key + 1)}
+                + (.value | {id, work_item, target_branch, state}
+                            + (if .deferred then {deferred} else {} end))],
       gate_executions: (.gate_runs | length)}'
 }
 
@@ -2101,10 +2242,20 @@ integrate() {
   [ "$max_batch" -ge 1 ] || { echo "ERROR: --max must be at least 1" >&2; return 64; }
 
   _queue_resolve_gate || return $?
+  # A land is bound to the commit the gate built (AB#634). An overridden
+  # builder that cannot say which commit that is would make every land unbound,
+  # so the configuration is refused before anything runs.
+  if [ -n "${FORGE_QUEUE_MERGE_BUILDER:-}" ] && [ -z "${FORGE_QUEUE_SOURCE_SHA:-}" ]; then
+    echo "ERROR: FORGE_QUEUE_MERGE_BUILDER is set but FORGE_QUEUE_SOURCE_SHA is not." >&2
+    echo "       An overridden builder must also say which commit it gates for each source" >&2
+    echo "       branch, or no land could be bound to what was gated. Set both, or neither." >&2
+    return 65
+  fi
   _queue_lock || return 1
   _queue_init || { _queue_unlock; return 1; }
 
   local mode rc=0 ejected=0 landed=0 dry_run=0 rounds=0 max_rounds="${FORGE_QUEUE_MAX_ROUNDS:-200}"
+  local halted=""
 
   # No-write is resolved and ANNOUNCED before anything runs, for the same
   # reason the port resolves it first: a run that gates honestly and lands
@@ -2191,97 +2342,104 @@ integrate() {
 
     # The unit passed against what will actually merge. Land its members in
     # queue order — one gate execution, N merges, which is what batching buys.
-    local failed=0 id out route pre_class pre_ident pre_head answer verdict live detail
+    local failed=0 id out route pre_class pre_ident gsha verdict cause detail prior synth what
     for id in "${unit[@]}"; do
       rc=0
       route="land"
       [ "$mode" = "native-batched" ] && route="enqueue"
-      pre_class=""; pre_ident=""; pre_head=""
+      pre_class=""; pre_ident=""
+      # The commit the gate BUILT for this entry (recorded by _queue_gate_set).
+      # Everything below binds to it — never to a later re-read of the head.
+      gsha="$(_queue_field "$id" gated_sha)"
+      if [ -z "$gsha" ]; then
+        _queue_eject "$id" "the commit the gate built for it was not recorded, so no land could be bound to what was gated; nothing was written" >/dev/null
+        ejected=$((ejected + 1)); failed=1; break
+      fi
       # Native-queue standing BEFORE the land (AB#634), from the same single
-      # read the reconcile uses. It supplies what binds a later answer to THIS
-      # land — the identity the land runs as and the head being landed — and
-      # it refuses a proposal the platform already holds: an entry (or armed
-      # auto-merge) that predates this land is not this queue's to land again
-      # or to claim. With no identity nothing is read, and nothing will be
-      # written either — the land below is announce-only.
+      # read the reconcile uses. It supplies the identity a later answer must
+      # name, and it refuses a proposal the platform already holds.
       if [ "$route" = "enqueue" ] && ! _adapter_is_nowrite; then
         _queue_queue_read "$id"
         pre_class="$_QQ_CLASS"
         case "$pre_class" in
-          queued|unmergeable|armed)
-            case "$pre_class" in
-              queued)      detail="in the platform's native merge queue" ;;
-              unmergeable) detail="in the platform's native merge queue (as UNMERGEABLE)" ;;
-              armed)       detail="armed for the platform's native merge queue (auto-merge enabled)" ;;
-            esac
-            _queue_eject "$id" "it was already ${detail} before this land; it was neither landed nor enqueued again" live >/dev/null
-            ejected=$((ejected + 1))
-            failed=1
-            break ;;
+          unreadable)
+            # An interruption of this land could never be attributed, so it is
+            # NOT landed this run: it stays queued, the reason is recorded on the
+            # entry (status shows it), and the run stops to be retried.
+            _queue_update '.entries = [.entries[] | if .id == $id then .deferred = {reason:$r, at:$at} else . end]' \
+              --arg id "$id" --arg at "$(_queue_now)" \
+              --arg r "the platform's merge-queue read failed before the land (${_QQ_WHY}); not landed this run" || true
+            halted="the platform's merge-queue read for proposal ${id} failed before its land (${_QQ_WHY}); it was not landed and stays queued — run integrate again"
+            _queue_mark queued "${unit[@]}"
+            break 2 ;;
+          unsupported)
+            _queue_announce "the platform declares no per-proposal merge-queue read: ${id} is enqueued, but if this land is interrupted it cannot be attributed and will be ejected" ;;
           not_queued)
-            pre_ident="$(jq -r '.viewer' <<<"$_QQ_JSON")"
-            pre_head="$(jq -r '.head_sha' <<<"$_QQ_JSON")" ;;
+            pre_ident="$(jq -r '.viewer' <<<"$_QQ_JSON")" ;;
+          queued|unmergeable|armed)
+            # Is this the queue's OWN earlier enqueue, from a killed run whose
+            # entry was re-queued after a not_queued read? Only if it binds to
+            # that attempt's identity and start, and to the commit gated now.
+            prior="$(_queue_jq -c --arg id "$id" '(.entries[] | select(.id == $id) | .prior_attempt) // null')"
+            if [ "$prior" != "null" ] && [ -n "$prior" ]; then
+              synth="$(jq -c --arg b "$base" --arg h "$gsha" \
+                '{route:"enqueue", base:$b, head_sha:$h, identity:.identity, started_at:.started_at, pre_read:"not_queued"}' <<<"$prior")"
+              IFS='|' read -r verdict cause detail <<<"$(_queue_bound_verdict "$synth")"
+              if [ "$verdict" = "enqueued" ]; then
+                _queue_announce "${id} is already in the platform's queue from THIS queue's earlier, interrupted land — recording enqueued"
+                _queue_finish "$id" "enqueued" "${detail} [entered by this queue's earlier, interrupted land]"
+                landed=$((landed + 1)); continue
+              fi
+              _queue_eject "$id" "it was already held by the platform before this land, and it could not be matched to this queue's earlier interrupted land: ${detail}; it was neither landed nor enqueued again" "$cause" >/dev/null
+              ejected=$((ejected + 1)); failed=1; break
+            fi
+            case "$pre_class" in
+              queued)      what="in the platform's native merge queue"; cause="unattributed" ;;
+              armed)       what="armed for the platform's native merge queue (auto-merge enabled)"; cause="unattributed" ;;
+              unmergeable) what="in the platform's native merge queue, as UNMERGEABLE"; cause="unmergeable" ;;
+            esac
+            _queue_eject "$id" "it was already ${what} before this land; it was neither landed nor enqueued again" "$cause" >/dev/null
+            ejected=$((ejected + 1)); failed=1; break ;;
         esac
       fi
       # The land-attempt marker goes into the state file BEFORE the platform is
       # asked to do anything, so a run killed mid-land leaves a record the next
-      # run reconciles (see _queue_reconcile_interrupted). A no-write run writes
+      # run reconciles (_queue_reconcile_interrupted). A no-write run writes
       # nothing to the platform and so records no attempt.
       if ! _adapter_is_nowrite; then
-        _queue_write_attempt "$id" "$route" "$base" "$gated_tip" "$pre_head" "$pre_ident" "$pre_class" \
+        _queue_write_attempt "$id" "$route" "$base" "$gated_tip" "$gsha" "$pre_ident" "$pre_class" \
           || { _queue_unlock; return 1; }
       fi
-      out="$(_queue_land_entry "$id" "$mode" "$base")" || rc=$?
+      out="$(_queue_land_entry "$id" "$mode" "$base" "$gsha")" || rc=$?
       if [ "$rc" -ne 0 ]; then
-        # A refusal the QUEUE made (the proposal changed under it) carries its own
-        # reason and is authoritative — eject it.
+        # A refusal the QUEUE made before any write (the proposal changed under
+        # it) carries its own reason and live-cause — eject with them.
         case "$out" in
-          refused:*)
-            _queue_eject "$id" "${out#refused:}" >/dev/null
+          refused\|*)
+            IFS='|' read -r _ cause detail <<<"$out"
+            _queue_eject "$id" "$detail" "$cause" >/dev/null
             ejected=$((ejected + 1)); failed=1; break ;;
         esac
-        # Otherwise the port declined OR the land was INTERRUPTED after the platform
-        # already merged: a killed integrate (signal/timeout) can complete the merge
-        # on the forge yet exit non-zero, and recording that as "rejected"
-        # contradicts the platform — which is the truth (docs/forge-port.md § the
-        # landing gate). RECONCILE before ejecting: re-read the proposal; if it is
-        # actually merged, record merged, not rejected (AB#625). get_proposal
-        # failing leaves the state empty, which falls through to the honest eject.
-        local _recon_json="" _recon_state=""
-        _recon_json="$(get_proposal "$id" 2>/dev/null)" || _recon_json=""
-        _recon_state="$(jq -r '.state // ""' <<<"$_recon_json" 2>/dev/null)" || _recon_state=""
-        if [ "$_recon_state" = "merged" ]; then
-          _queue_announce "land of ${id} exited ${rc}, but the platform shows it MERGED — recording merged, not rejected (an interrupted land after the merge completed; AB#625)"
-          _queue_finish "$id" "merged" "landed on '${base}' — reconciled: the land exited ${rc} but the platform shows the proposal merged"
-          landed=$((landed + 1)); continue
-        fi
-        # An interrupted native-queue ENQUEUE is not visible to get_proposal — a
-        # queued proposal still reads `open` — so it is reconciled through the
-        # attributed in-queue read (_queue_reconcile_attempt / AB#634): recorded
-        # enqueued only when that answer is bound to THIS proposal, base, head,
-        # identity and land start; ejected otherwise.
-        if [ "$route" = "enqueue" ]; then
-          answer="$(_queue_reconcile_attempt "$id" "$rc")"
-          IFS='|' read -r verdict live detail <<<"$answer"
-          case "$verdict" in
-            merged)
-              _queue_finish "$id" "merged" "landed on '${base}' — reconciled: the land exited ${rc} but ${detail}"
-              landed=$((landed + 1)); continue ;;
-            enqueued)
-              _queue_announce "enqueue of ${id} exited ${rc}, but the platform shows THIS land's enqueue — recording enqueued, not rejected (AB#634)"
-              _queue_finish "$id" "enqueued" "$detail"
-              landed=$((landed + 1)); continue ;;
-          esac
-          if [ "$live" = "1" ]; then
-            _queue_eject "$id" "the land exited ${rc} after it passed the mandatory gates; not reconciled to enqueued: ${detail}" live >/dev/null
-          else
-            _queue_eject "$id" "the land exited ${rc} after it passed the mandatory gates; not reconciled to enqueued: ${detail}" >/dev/null
-          fi
-          ejected=$((ejected + 1))
-          failed=1
-          break
-        fi
-        _queue_eject "$id" "the forge port refused to land it (exit ${rc}) after it passed the mandatory gates" >/dev/null
+        # Otherwise the port declined, or the land was INTERRUPTED — a killed or
+        # timed-out land can complete on the platform yet exit non-zero
+        # (AB#622). Reconcile before ejecting, through the bound rules: merged
+        # is credited only as the gated commit onto the gated base after a land
+        # that reached the platform (AB#625, bound here — closes AB#715); an
+        # enqueue only through the attributed in-queue read (AB#634).
+        IFS='|' read -r verdict cause detail <<<"$(_queue_reconcile_attempt "$id" "$rc")"
+        case "$verdict" in
+          merged)
+            _queue_announce "land of ${id} exited ${rc}, but ${detail} — recording merged, not rejected (AB#625)"
+            _queue_finish "$id" "merged" "landed on '${base}' — reconciled: the land exited ${rc} but ${detail}"
+            landed=$((landed + 1)); continue ;;
+          enqueued)
+            _queue_announce "enqueue of ${id} exited ${rc}, but the platform shows THIS land's enqueue — recording enqueued, not rejected (AB#634)"
+            _queue_finish "$id" "enqueued" "$detail"
+            landed=$((landed + 1)); continue ;;
+        esac
+        what="merged"
+        [ "$route" = "enqueue" ] && what="enqueued"
+        _queue_eject "$id" "the land exited ${rc} after it passed the mandatory gates; not reconciled to ${what}: ${detail}" "$cause" >/dev/null
         ejected=$((ejected + 1))
         failed=1
         break
@@ -2315,9 +2473,17 @@ integrate() {
   local remaining
   remaining="$(_queue_jq -r '.entries | length')"
   _queue_announce "integration finished in mode '${mode}': ${landed} landed, ${dry_run} announced-only (no-write), ${ejected} ejected, ${remaining} still queued"
+  if [ -n "$halted" ]; then
+    _queue_announce "STOPPED: ${halted}"
+  fi
   jq -n --arg m "$mode" --argjson l "$landed" --argjson d "$dry_run" \
-        --argjson e "$ejected" --argjson r "$remaining" \
-    '{mode:$m, landed:$l, dry_run:$d, ejected:$e, queued:$r}'
+        --argjson e "$ejected" --argjson r "$remaining" --arg h "$halted" \
+    '{mode:$m, landed:$l, dry_run:$d, ejected:$e, queued:$r}
+     + (if $h == "" then {} else {halted:$h} end)'
+  # A halted run did not finish: it says so with a failure exit, ahead of 4.
+  if [ -n "$halted" ]; then
+    return 1
+  fi
   # An ejection is not a crash, but it is NOT success either: the caller has a
   # work item to write back as rejected, and a 0 here would let it skip that.
   if [ "$ejected" -gt 0 ]; then

@@ -403,7 +403,13 @@ Board state **and** the PR URL go back to the source; then remove the marker and
 `ExitWorktree` (`board-ops.md` § Write-back). Not done until the source says so.
 **Read `bash scripts/forge/queue.sh outcomes` first**: integration exits **4**
 when it ejected a change, and an ejected item is written back as **rejected,
-with the reason** — never delivered.
+with the reason** — never delivered. The exception to "never": a `rejected`
+record with **`platform_live: true`** was not delivered by the queue, but the
+change remains (or may remain) on the platform and may still merge there. Check
+the platform before writing back, **do not re-dispatch it**, and record it as
+"rejected by the queue, still live on the platform: <reason>". Exit **1** with
+`halted` in integrate's summary means it stopped early (the reason is printed);
+nothing more was landed and queued changes stay queued — run it again.
 
 ## 3. Loop
 

@@ -51,6 +51,7 @@ setup() {
   write_stubs
   export FORGE_QUEUE_BASE_TIP="$TMP/tip.sh"
   export FORGE_QUEUE_MERGE_BUILDER="$TMP/build.sh"
+  export FORGE_QUEUE_SOURCE_SHA="$TMP/src-sha.sh"
   export FORGE_QUEUE_GATE="$TMP/gate.sh"
 
   # The gate runs under a scrubbed environment (`env -i` + an allowlist), so
@@ -63,7 +64,7 @@ setup() {
   # automatic FORGE_QUEUE_* forwarding (the gate has no business knowing where
   # the ledger judging it lives), and the STATUS_PROBE gate needs it to read
   # the queue mid-run. Naming it is exactly the escape hatch's purpose.
-  export FORGE_QUEUE_GATE_ENV="GATE_LOG STATUS_LOG STATUS_PROBE POISON POISON_INTERACTION ADVANCE_ONCE MOVE_AFTER_FIRST_READ FORGE_MOCK_STATE FORGE_CONFIG FORGE_PLATFORM FORGE_QUEUE_STATE"
+  export FORGE_QUEUE_GATE_ENV="GATE_LOG STATUS_LOG STATUS_PROBE POISON POISON_INTERACTION ADVANCE_ONCE MOVE_AFTER_FIRST_READ PUSH_DURING_GATE ENQUEUE_DURING_GATE FORGE_MOCK_STATE FORGE_CONFIG FORGE_PLATFORM FORGE_QUEUE_STATE"
 }
 
 teardown() {
@@ -92,6 +93,18 @@ write_stubs() {
 jq -r --arg b "$1" '.branch_tips[$b] // "none"' "$FORGE_MOCK_STATE"
 EOF
 
+  # The commit the stub builder "gates" for a source branch: the simulated
+  # platform's head of the open proposal from that branch (what the gate would
+  # have checked out). A branch with no proposal gets a stable stand-in.
+  cat >"$TMP/src-sha.sh" <<'EOF'
+#!/usr/bin/env bash
+sha="$(jq -r --arg s "$1" '[.proposals[]? | select(.source_branch == $s)] | last
+         | if . == null then "" else (.head_sha // ("head-" + .id + "-1")) end' "$FORGE_MOCK_STATE" 2>/dev/null)"
+[ -n "$sha" ] || sha="sha-of-$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-')"
+printf '%s\n' "$sha"
+EOF
+  chmod +x "$TMP/src-sha.sh"
+
   cat >"$TMP/build.sh" <<'EOF'
 #!/usr/bin/env bash
 work="$1"; shift
@@ -112,6 +125,19 @@ if [ -n "${ADVANCE_ONCE:-}" ] && [ ! -f "$ADVANCE_ONCE" ]; then
   tmp="$(mktemp)"
   jq --arg b "$FORGE_QUEUE_BASE" \
      '.branch_tips[$b] = "tip-hijacked"' "$FORGE_MOCK_STATE" >"$tmp" && mv "$tmp" "$FORGE_MOCK_STATE"
+fi
+# PUSH_DURING_GATE: the author pushes while the gate runs (every proposal's head
+# moves). ENQUEUE_DURING_GATE=<login>: that identity's enqueue reaches the
+# platform's queue while the gate runs (an earlier, in-flight request landing).
+if [ -n "${PUSH_DURING_GATE:-}" ]; then
+  tmp="$(mktemp)"
+  jq '.proposals |= map_values(.head_sha = "head-pushed")' "$FORGE_MOCK_STATE" >"$tmp" && mv "$tmp" "$FORGE_MOCK_STATE"
+fi
+if [ -n "${ENQUEUE_DURING_GATE:-}" ]; then
+  tmp="$(mktemp)"
+  jq --arg who "$ENQUEUE_DURING_GATE" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+     '.proposals |= map_values(.queue_entry = {target_branch:"main", state:"QUEUED", enqueuer:$who, enqueued_at:$at})' \
+     "$FORGE_MOCK_STATE" >"$tmp" && mv "$tmp" "$FORGE_MOCK_STATE"
 fi
 count=0
 for _ in $FORGE_QUEUE_UNIT; do count=$((count + 1)); done
@@ -381,13 +407,15 @@ _mockapi_land_locked() {
 # next integrate starts from the killed run's leftovers. No signal is sent to
 # anything.
 kill_snapshot_forge() {
-  local snap='cp "$FORGE_QUEUE_STATE" "$KILL_SNAP.queue"; cp "$FORGE_MOCK_STATE" "$KILL_SNAP.mock"'
+  # Only the FIRST land is snapshotted: a kill stops everything after it.
+  local snap='[ -e "$KILL_SNAP.queue" ] || { cp "$FORGE_QUEUE_STATE" "$KILL_SNAP.queue"; cp "$FORGE_MOCK_STATE" "$KILL_SNAP.mock"; }'
   if [ "$1" = "before" ]; then land_hook_forge "$snap" ":"; else land_hook_forge ":" "$snap"; fi
 }
 
 restore_kill_snapshot() {
   cp "$KILL_SNAP.queue" "$FORGE_QUEUE_STATE"
   cp "$KILL_SNAP.mock" "$FORGE_MOCK_STATE"
+  rm -f "$KILL_SNAP.queue" "$KILL_SNAP.mock"     # the next kill takes a fresh one
 }
 
 @test "AB#634: a killed land after a native-queue enqueue reconciles to enqueued via a real in-queue read" {
@@ -417,31 +445,43 @@ restore_kill_snapshot() {
   [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "$tip_before" ]
 }
 
-@test "AB#634: an unreadable in-queue answer fails closed to an eject, naming why" {
+@test "AB#634: an unreadable in-queue answer after the land fails closed to a live eject" {
   mock_seed
   fixture_native_batching
-  ids="$(propose_changes 2)"
-  set -- $ids
-  # (a) the read AFTER the interrupted enqueue fails: the enqueue may well have
-  # happened, but nothing affirmative says so — eject.
-  bash "$QUEUE" enqueue "$1" --work-item "AB#901" >/dev/null
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  # The read AFTER the interrupted enqueue fails: the enqueue may well have
+  # happened, but nothing affirmative says so — eject, live (result unknown).
   FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 FORGE_MOCK_QUEUE_ENTRY_UNREADABLE=queued run bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 4 ]
-  [ "$(outcome_for "$1")" = "rejected" ]
-  outcome_reason_for "$1" | grep -q 'merge-queue read failed (exit'
-  [ "$(outcome_field_for "$1" platform_live)" = "true" ]
-  # (b) ONLY the read BEFORE the land fails; the read after it succeeds and says
-  # queued. The identity the land used was never read, so that entry cannot be
-  # attributed to this land — eject, however affirmative the second read is.
-  bash "$QUEUE" enqueue "$2" --work-item "AB#902" >/dev/null
-  FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 FORGE_MOCK_QUEUE_ENTRY_UNREADABLE=first run bash "$QUEUE" integrate
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  outcome_reason_for "$ids" | grep -q 'merge-queue read failed (exit 1), so the enqueue cannot be confirmed'
+  outcome_reason_for "$ids" | grep -q 'whether the platform merged or queued it is unknown'
+  [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
+}
+
+@test "AB#634: an unreadable in-queue answer BEFORE the land means it is not landed this run — it stays queued, the reason is visible, the run stops" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch '.attempts = []'
+  # ONLY the pre-land read fails: an interruption of this land could never be
+  # attributed, so the land does not happen at all.
+  FORGE_MOCK_QUEUE_ENTRY_UNREADABLE=first run bash "$QUEUE" integrate
   echo "$output"
-  [ "$status" -eq 4 ]
-  [ "$(bash "$PORT" get_queue_entry "$2" | jq -r '.queue_state')" = "queued" ]   # post-read: queued
-  [ "$(outcome_for "$2")" = "rejected" ]
-  outcome_reason_for "$2" | grep -q 'merge-queue read failed before the land (unreadable)'
-  [ "$(outcome_field_for "$2" platform_live)" = "true" ]
+  [ "$status" -eq 1 ]
+  grep -q '"halted": "the platform.s merge-queue read for proposal' <<<"$output"
+  grep -q "STOPPED: the platform's merge-queue read for proposal ${ids} failed before its land" <<<"$output"
+  [ "$(outcome_for "$ids")" = "" ]                                   # nothing recorded
+  [ "$(queue_json | jq -r '.entries[0].state')" = "queued" ]
+  queue_json | jq -r '.entries[0].deferred.reason' | grep -q "merge-queue read failed before the land"
+  refute grep -qE '(^|,)(enqueue|land)(,|$)' <<<"$(mock_attempt_ops)"
+  # Retried next run, when the read works: it lands, and the deferral clears.
+  run bash "$QUEUE" integrate
+  [ "$status" -eq 0 ]
+  [ "$(outcome_for "$ids")" = "enqueued" ]
 }
 
 @test "AB#634: a platform that declares no in-queue read (exit 2) is never guessed — the change is ejected" {
@@ -457,8 +497,10 @@ restore_kill_snapshot() {
   FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$forge/queue.sh" integrate
   echo "$output"
   [ "$status" -eq 4 ]
+  grep -q 'declares no per-proposal merge-queue read: .* if this land is interrupted it cannot be attributed' <<<"$output"
   [ "$(outcome_for "$ids")" = "rejected" ]
   outcome_reason_for "$ids" | grep -q 'get_queue_entry unsupported'
+  [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
   # …and the missing read changes NOTHING on the uninterrupted path: such a
   # platform still integrates through its native queue exactly as before.
   echo body >"$TMP/body.md"
@@ -471,21 +513,24 @@ restore_kill_snapshot() {
   [ "$(outcome_for "$id2")" = "enqueued" ]
 }
 
-@test "AB#634: an enqueue that never reached the queue is not reconciled — not_queued ejects" {
+@test "AB#634: an enqueue that reached the platform but reads not_queued is ejected as live — the request may still be in flight" {
   mock_seed
   fixture_native_batching
   ids="$(propose_changes 1)"
   enqueue_all $ids
   # Red checks on a protected branch: the port delegates to the platform, and
   # the platform REFUSES the enqueue (exit 1 — the platform was reached, so the
-  # in-queue read is asked, and it answers not_queued).
+  # in-queue read is asked, and it answers not_queued). One read cannot rule out
+  # a request still in flight, so this is never "NOT delivered".
   mock_patch --arg id "$ids" '.proposals[$id].checks = [{"name":"ci","verdict":"failing"}]'
   run bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 4 ]
   [ "$(outcome_for "$ids")" = "rejected" ]
-  outcome_reason_for "$ids" | grep -q 'not in the native merge queue'
-  [ "$(bash "$PORT" get_queue_entry "$ids" | jq -r '.queue_state')" = "not_queued" ]
+  outcome_reason_for "$ids" | grep -q 'not in the native merge queue and not armed for it (not_queued)'
+  outcome_reason_for "$ids" | grep -q 'the land request reached the platform and may still take effect there'
+  [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
+  refute grep -q 'is NOT delivered' <<<"$output"
 }
 
 @test "AB#634: a land the port REFUSED (exit 3) is never reconciled — nothing was written to reconcile" {
@@ -501,6 +546,84 @@ restore_kill_snapshot() {
   [ "$status" -eq 4 ]
   [ "$(outcome_for "$ids")" = "rejected" ]
   outcome_reason_for "$ids" | grep -q 'exit 3 before any platform write'
+  [ "$(outcome_field_for "$ids" platform_live)" = "absent" ]
+}
+
+@test "AB#634: merged is never credited after a land the port refused before writing (exit 3) — closes AB#715" {
+  mock_seed
+  fixture_no_native_queue                       # the direct-land (AB#625) path
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  mock_patch --arg id "$ids" '.proposals[$id].reviews = [{"reviewer":"r","verdict":"changes_requested"}]'
+  # Someone else merges it while the port is refusing this land (the port's own
+  # review read is where it happens): the queue's land never reached the
+  # platform, so that merge is not this queue's delivery.
+  forge="$(forge_copy_with "eval \"_orig_reviews() \$(declare -f _adapter_get_reviews | tail -n +2)\"
+_adapter_get_reviews() { local _o _rc=0; _o=\"\$(_orig_reviews \"\$@\")\" || _rc=\$?; _mock_update '.proposals[\$id].state = \"merged\"' --arg id \"\$1\"; printf '%s\n' \"\$_o\"; return \"\$_rc\"; }")"
+  run bash "$forge/queue.sh" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  outcome_reason_for "$ids" | grep -q 'this land never reached the platform (the port answered exit 3 before any platform write)'
+  outcome_reason_for "$ids" | grep -q 'it IS merged on the platform, but not as this queue.s gated land'
+  [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
+}
+
+@test "AB#634: an interrupted land credits merged only for the gated commit onto the gated base" {
+  for mode in harness native; do
+    mock_seed
+    if [ "$mode" = "harness" ]; then fixture_no_native_queue; else fixture_native_batching; fi
+    ids="$(propose_changes 2)"
+    set -- $ids
+    # After the platform write, the platform shows a merge — but of ANOTHER
+    # commit (1), or onto ANOTHER base (2). Neither is this queue's delivery.
+    # (@@-separated: the jq filters themselves contain `|`.)
+    for case_ in \
+        "$1@@.proposals[\$id].state = \"merged\" | .proposals[\$id].head_sha = \"head-other\"@@merged at head head-other, not the gated commit head-$1-1" \
+        "$2@@.proposals[\$id].state = \"merged\" | .proposals[\$id].target_branch = \"release\"@@merged into 'release', not the gated base 'main'"; do
+      id="${case_%%@@*}"; rest="${case_#*@@}"; filter="${rest%%@@*}"; want="${rest#*@@}"
+      bash "$QUEUE" enqueue "$id" --work-item "AB#94${id}" >/dev/null
+      forge="$(land_hook_forge ':' "_mock_update '$filter' --arg id \"\$id\"")"
+      FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$forge/queue.sh" integrate
+      echo "[$mode] $output"
+      [ "$status" -eq 4 ]
+      [ "$(outcome_for "$id")" = "rejected" ]
+      outcome_reason_for "$id" | grep -qF "$want"
+      outcome_reason_for "$id" | grep -q 'it IS merged on the platform, but not as this queue.s gated land'
+      [ "$(outcome_field_for "$id" platform_live)" = "true" ]
+      rm -rf "$TMP/copy"
+    done
+    rm -f "$FORGE_MOCK_STATE" "$FORGE_QUEUE_STATE"
+  done
+}
+
+@test "AB#634: a head pushed after the gate ran is refused before any write — the land is bound to the commit the gate built" {
+  for fixture in fixture_native_batching fixture_no_native_queue; do
+    mock_seed
+    "$fixture"
+    ids="$(propose_changes 1)"
+    enqueue_all $ids
+    mock_patch '.attempts = []'
+    # The gate checked out head-<id>-1; while it ran, the author pushed.
+    PUSH_DURING_GATE=1 run bash "$QUEUE" integrate
+    echo "[$fixture] $output"
+    [ "$status" -eq 4 ]
+    outcome_reason_for "$ids" | grep -q "its head is now head-pushed, not the commit the gate ran (head-$ids-1)"
+    [ "$(outcome_field_for "$ids" platform_live)" = "absent" ]
+    refute grep -qE '(^|,)(enqueue|land)(,|$)' <<<"$(mock_attempt_ops)"
+    rm -f "$FORGE_MOCK_STATE" "$FORGE_QUEUE_STATE"
+  done
+}
+
+@test "AB#634: an overridden builder without FORGE_QUEUE_SOURCE_SHA is refused up front — no land could be bound" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  FORGE_QUEUE_SOURCE_SHA= run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -q 'FORGE_QUEUE_MERGE_BUILDER is set but FORGE_QUEUE_SOURCE_SHA is not' <<<"$output"
+  [ "$(gate_executions)" -eq 0 ]
 }
 
 @test "AB#634: a proposal already queued, armed or UNMERGEABLE before the land is ejected as still live — never enqueued again or credited" {
@@ -522,14 +645,18 @@ restore_kill_snapshot() {
     [ "$(outcome_for "$id")" = "rejected" ]
     [ "$(outcome_field_for "$id" platform_live)" = "true" ]
     outcome_reason_for "$id" | grep -q 'before this land; it was neither landed nor enqueued again'
-    # Honest about what it does NOT know: no claim about who put it there, and
-    # no claim that it is not delivered.
-    outcome_reason_for "$id" | grep -q 'REMAINS (or may remain) on the platform and may still merge'
     refute grep -q 'something other than this queue' <<<"$(outcome_reason_for "$id")"
+  done
+  # The tail is per CAUSE: an unattributed entry may still merge; an
+  # UNMERGEABLE one is not promised to.
+  for id in "$1" "$2"; do
+    outcome_reason_for "$id" | grep -q 'cannot attribute it to its own land; it REMAINS (or may remain) on the platform and may still merge there'
   done
   outcome_reason_for "$1" | grep -q "already in the platform's native merge queue before this land"
   outcome_reason_for "$2" | grep -q "already armed for the platform's native merge queue (auto-merge enabled)"
-  outcome_reason_for "$3" | grep -q "as UNMERGEABLE"
+  outcome_reason_for "$3" | grep -q "in the platform's native merge queue, as UNMERGEABLE before this land"
+  outcome_reason_for "$3" | grep -q "which reports it UNMERGEABLE; the platform, not this queue, decides"
+  refute grep -q 'may still merge' <<<"$(outcome_reason_for "$3")"
   refute grep -q 'is NOT delivered' <<<"$output"
   grep -q 'still live on the platform' <<<"$output"
   ops="$(mock_attempt_ops)"
@@ -547,7 +674,7 @@ restore_kill_snapshot() {
   for case_ in \
       "$1|.proposals[\$id].queue_entry.enqueuer = \"someone-else\"|by 'someone-else', not by 'mock-operator'" \
       "$2|.proposals[\$id].queue_entry.enqueued_at = \"2000-01-01T00:00:00Z\"|dated '2000-01-01T00:00:00Z', before this land began" \
-      "$3|.proposals[\$id].head_sha = \"head-pushed-2\"|its head moved from head-$3-1 to head-pushed-2" \
+      "$3|.proposals[\$id].head_sha = \"head-pushed-2\"|its head is head-pushed-2, not the gated commit head-$3-1" \
       "$4|.proposals[\$id].queue_entry.state = \"UNMERGEABLE\"|holds it as UNMERGEABLE"; do
     id="${case_%%|*}"; rest="${case_#*|}"; filter="${rest%%|*}"; want="${rest#*|}"
     bash "$QUEUE" enqueue "$id" --work-item "AB#93${id}" >/dev/null
@@ -560,6 +687,28 @@ restore_kill_snapshot() {
     [ "$(outcome_field_for "$id" platform_live)" = "true" ]
     rm -rf "$TMP/copy"
   done
+}
+
+@test "AB#634: an App/Actions identity is matched across its two GitHub spellings — and only those" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 3)"
+  set -- $ids
+  # viewer / entry enqueuer: Query.viewer says "github-actions[bot]", the Actor
+  # on the entry says "github-actions" — the same identity, either way round.
+  for case_ in \
+      "$1|github-actions[bot]|github-actions|enqueued" \
+      "$2|github-actions|github-actions[bot]|enqueued" \
+      "$3|github-actions[bot]|other-app[bot]|rejected"; do
+    IFS='|' read -r id viewer enqueuer want <<<"$case_"
+    bash "$QUEUE" enqueue "$id" --work-item "AB#95${id}" >/dev/null
+    forge="$(land_hook_forge ':' "_mock_update '.proposals[\$id].queue_entry.enqueuer = \"$enqueuer\"' --arg id \"\$id\"")"
+    FORGE_MOCK_VIEWER="$viewer" FORGE_MOCK_LAND_FAIL_AFTER_MERGE=1 run bash "$forge/queue.sh" integrate
+    echo "[$viewer vs $enqueuer] $output"
+    [ "$(outcome_for "$id")" = "$want" ]
+    rm -rf "$TMP/copy"
+  done
+  outcome_reason_for "$3" | grep -q "by 'other-app\[bot\]', not by 'github-actions\[bot\]'"
 }
 
 @test "AB#634: an interrupted enqueue that only ARMED auto-merge (checks not yet passed) is reconciled to enqueued — awaiting queue" {
@@ -639,6 +788,67 @@ $good" "$good garbage"; do
     echo "[$bad] -> $status: $output"
     [ "$status" -eq 1 ]
     grep -q "exactly one JSON object" <<<"$output"
+  done
+}
+
+@test "AB#634: the github adapter reports get_proposal's head, and _fgh_repo classifies only HTTP 401 as a rejected identity (stubbed gh)" {
+  mkdir -p "$TMP/bin"
+  cat >"$TMP/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "pr view")  printf '%s' "$GH_STUB_PR"; exit 0 ;;
+  "api repos/o/r") printf '%s' "$GH_STUB_REPO_ERR" >&2; exit 1 ;;
+esac
+echo "gh stub: unexpected call: $*" >&2
+exit 99
+EOF
+  chmod +x "$TMP/bin/gh"
+  export PATH="$TMP/bin:$PATH"
+  [ "$(command -v gh)" = "$TMP/bin/gh" ]
+  export GH_STUB_LOG="$TMP/gh.log"
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=o\nFORGE_GITHUB_REPO=r\n' >"$TMP/gh-forge.env"
+  gh_port() { FORGE_PLATFORM=github FORGE_CONFIG="$TMP/gh-forge.env" bash "$PORT" "$@"; }
+
+  GH_STUB_PR='{"number":7,"title":"t","headRefName":"f","baseRefName":"main","headRefOid":"abc123","state":"MERGED","isDraft":false,"url":"u"}' \
+    run gh_port get_proposal 7
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.state + "|" + .head_sha' <<<"$output")" = "merged|abc123" ]
+  grep -q 'headRefOid' "$GH_STUB_LOG"
+  # No head reported: the optional field is absent, never empty.
+  GH_STUB_PR='{"number":7,"title":"t","headRefName":"f","baseRefName":"main","state":"OPEN","isDraft":false,"url":"u"}' \
+    run gh_port get_proposal 7
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'has("head_sha")' <<<"$output")" = "false" ]
+
+  # The repository resource behind every capability answer: HTTP 401 is a
+  # rejected identity; a 404 whose text happens to contain 401 is not.
+  GH_STUB_REPO_ERR='HTTP 401: Bad credentials (https://api.github.com/repos/o/r)' run gh_port get_capability strategy_squash
+  echo "$output"
+  [ "$status" -ne 0 ]
+  grep -q 'identity rejected' <<<"$output"
+  GH_STUB_REPO_ERR='HTTP 404: Not Found (https://api.github.com/repos/o/r401)' run gh_port get_capability strategy_squash
+  echo "$output"
+  [ "$status" -ne 0 ]
+  refute grep -q 'identity rejected' <<<"$output"
+  grep -q 'could not read repository o/r' <<<"$output"
+}
+
+@test "AB#634: the port rejects a get_proposal head_sha that is present but unusable" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  forge="$(forge_copy_with "eval \"_orig_gp() \$(declare -f _adapter_get_proposal | tail -n +2)\"
+_adapter_get_proposal() { _orig_gp \"\$@\" | jq -c --argjson h \"\$FAKE_HEAD\" '.head_sha = \$h'; }")"
+  FAKE_HEAD='"abc"' run bash "$forge/port.sh" get_proposal "$ids"
+  [ "$status" -eq 0 ]                                               # control
+  for bad in '""' 'null' '7' '{}'; do
+    FAKE_HEAD="$bad" run bash "$forge/port.sh" get_proposal "$ids"
+    echo "$bad -> $status: $output"
+    [ "$status" -eq 1 ]
+    grep -q 'with an unusable head_sha' <<<"$output"
   done
 }
 
@@ -926,7 +1136,7 @@ _mockapi_land_locked() {
   [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
 }
 
-@test "AB#634: a killed run's marker is never settled without identity, or from an unusable marker — the run stops, nothing changes" {
+@test "AB#634: a killed run's marker is never settled without identity — the run stops, nothing changes" {
   mock_seed
   fixture_native_batching
   ids="$(propose_changes 1)"
@@ -938,21 +1148,163 @@ _mockapi_land_locked() {
   # (The run records its negotiated mode, as every run does; the entries and
   # the ledger are what must not move.)
   before="$(jq -S '{entries, outcomes, gate_runs}' "$FORGE_QUEUE_STATE")"
-  # No identity: the platform cannot be asked.
   FORGE_DRY_RUN=1 run bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 1 ]
   grep -q 'carry a land-attempt marker' <<<"$output"
   [ "$(jq -S '{entries, outcomes, gate_runs}' "$FORGE_QUEUE_STATE")" = "$before" ]
-  # A marker someone edited into nonsense is not guessed around.
-  jq '.entries[0].land_attempt.started_at = "yesterday"' "$FORGE_QUEUE_STATE" >"$TMP/q.json"
-  mv "$TMP/q.json" "$FORGE_QUEUE_STATE"
+}
+
+@test "AB#634: every unusable or inconsistent land-attempt marker stops the run with nothing changed, naming the proposal and the recovery" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  export KILL_SNAP="$TMP/kill"
+  forge="$(kill_snapshot_forge after)"
+  run bash "$forge/queue.sh" integrate
+  restore_kill_snapshot
+  cp "$FORGE_QUEUE_STATE" "$TMP/good-queue.json"
+  # Every rejection branch of the marker check, each on an otherwise-valid
+  # enqueue marker (identity mock-operator, pre_read not_queued).
+  for case_ in \
+      '.route = "teleport"|its route "teleport" is neither land nor enqueue' \
+      '.base = "-x"|its base '"'"'-x'"'"' is not a usable branch name' \
+      '.started_at = "yesterday"|its start time "yesterday" is unusable' \
+      '.head_sha = ""|its gated commit "" is missing or unusable' \
+      '.head_sha = "a b"|its gated commit "a b" is missing or unusable' \
+      '.gated_tip = "tip;rm"|its gated tip "tip;rm" is unusable' \
+      '.identity = "me; x"|its identity "me; x" is unusable' \
+      '.pre_read = "unreadable"|its pre-land read "unreadable" is not one integrate records' \
+      '.route = "land"|it is a land-route marker carrying a queue identity or pre-land read' \
+      '.pre_read = "unsupported"|it names an identity but its pre-land read was "unsupported", not not_queued' \
+      '.identity = ""|it names no identity but its pre-land read was "not_queued", not unsupported'; do
+    filter="${case_%%|*}"; want="${case_#*|}"
+    jq ".entries[0].land_attempt |= ($filter)" "$TMP/good-queue.json" >"$FORGE_QUEUE_STATE"
+    before="$(jq -S '{entries, outcomes}' "$FORGE_QUEUE_STATE")"
+    run bash "$QUEUE" integrate
+    echo "[$filter] $output"
+    [ "$status" -eq 1 ]
+    grep -qF "proposal ${ids} carries a land-attempt marker the queue cannot use: ${want}." <<<"$output"
+    grep -q "check proposal ${ids} on the platform" <<<"$output"
+    grep -q "remove its .land_attempt from .* to have it re-gated" <<<"$output"
+    [ "$(jq -S '{entries, outcomes}' "$FORGE_QUEUE_STATE")" = "$before" ]
+  done
+}
+
+@test "AB#634: all markers are validated before any is settled — a bad second marker leaves the first unsettled" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+  set -- $ids
+  export KILL_SNAP="$TMP/kill"
+  forge="$(kill_snapshot_forge after)"
+  FORGE_QUEUE_MAX_BATCH=1 run bash "$forge/queue.sh" integrate   # snapshot after the FIRST enqueue
+  restore_kill_snapshot
+  # Give the second entry a marker too, and make it the unusable one.
+  jq --arg b "$2" '(.entries[] | select(.id == $b)) |= (.state = "integrating"
+       | .land_attempt = {route:"enqueue", base:"main", gated_tip:"tip-0", head_sha:("head-" + $b + "-1"),
+                          identity:"mock-operator", pre_read:"not_queued", started_at:"never"})' \
+     "$FORGE_QUEUE_STATE" >"$TMP/q.json" && mv "$TMP/q.json" "$FORGE_QUEUE_STATE"
+  before="$(jq -S '{entries, outcomes}' "$FORGE_QUEUE_STATE")"
   run bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 1 ]
-  grep -q 'unusable land-attempt start time' <<<"$output"
-  [ "$(jq -r '.outcomes | length' "$FORGE_QUEUE_STATE")" -eq 0 ]
-  [ "$(jq -r '.entries | length' "$FORGE_QUEUE_STATE")" -eq 1 ]
+  grep -q "proposal $2 carries a land-attempt marker the queue cannot use" <<<"$output"
+  # The FIRST entry — fully reconcilable on its own — was NOT settled.
+  [ "$(jq -S '{entries, outcomes}' "$FORGE_QUEUE_STATE")" = "$before" ]
+  [ "$(outcome_for "$1")" = "" ]
+}
+
+@test "AB#634: a killed DIRECT land whose proposal is still open is re-gated and landed once; an unreadable one is ejected as live" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  export KILL_SNAP="$TMP/kill"
+  forge="$(kill_snapshot_forge before)"                      # killed before the merge
+  run bash "$forge/queue.sh" integrate
+  restore_kill_snapshot
+  [ "$(jq -r '.entries[0].land_attempt.route' "$FORGE_QUEUE_STATE")" = "land" ]
+  [ "$(jq -r '.entries[0].land_attempt.identity + "|" + .entries[0].land_attempt.pre_read' "$FORGE_QUEUE_STATE")" = "|" ]
+  cp "$FORGE_QUEUE_STATE" "$TMP/killed-queue.json"; cp "$FORGE_MOCK_STATE" "$TMP/killed-mock.json"
+  gates_before="$(gate_executions)"
+  mock_patch '.attempts = []'
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+  grep -q 'still open on .main., not merged, so the interrupted land never took effect' <<<"$output"
+  [ "$(gate_executions)" -eq $((gates_before + 1)) ]
+  [ "$(outcome_for "$ids")" = "merged" ]
+  [ "$(mock_attempt_ops | tr ',' '\n' | grep -cx land)" -eq 1 ]
+  # Same leftovers, but the platform cannot be read: whether it merged is
+  # unknown, so it is ejected as live — never re-landed blind.
+  cp "$TMP/killed-queue.json" "$FORGE_QUEUE_STATE"; cp "$TMP/killed-mock.json" "$FORGE_MOCK_STATE"
+  forge2="$TMP/copy2"; mkdir -p "$forge2" && cp -R "$REPO/scripts/forge" "$forge2/forge"
+  echo '_adapter_get_proposal() { echo "  mock-platform: (test) 503" >&2; return 1; }' >>"$forge2/forge/mock.sh"
+  run bash "$forge2/forge/queue.sh" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  outcome_reason_for "$ids" | grep -q 'the proposal could not be re-read after the interrupted land'
+  [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
+}
+
+@test "AB#634: a killed run's merge is credited only for the gated commit onto the gated base" {
+  for fixture in fixture_no_native_queue fixture_native_batching; do
+    for case_ in \
+        '.head_sha = "head-other"|merged at head head-other, not the gated commit' \
+        '.target_branch = "release"|merged into '"'"'release'"'"', not the gated base '"'"'main'"'"; do
+      mock_seed
+      "$fixture"
+      ids="$(propose_changes 1)"
+      enqueue_all $ids
+      export KILL_SNAP="$TMP/kill"
+      forge="$(kill_snapshot_forge after)"
+      run bash "$forge/queue.sh" integrate
+      restore_kill_snapshot
+      filter="${case_%%|*}"; want="${case_#*|}"
+      mock_patch --arg id "$ids" ".proposals[\$id] |= (.state = \"merged\" | $filter)"
+      run bash "$QUEUE" integrate
+      echo "[$fixture $filter] $output"
+      [ "$status" -eq 4 ]
+      [ "$(outcome_for "$ids")" = "rejected" ]
+      outcome_reason_for "$ids" | grep -qF "$want"
+      [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
+      rm -rf "$TMP/copy"; rm -f "$FORGE_MOCK_STATE" "$FORGE_QUEUE_STATE"
+    done
+  done
+}
+
+@test "AB#634: a re-gated entry whose earlier interrupted enqueue later reaches the queue is recognised as the queue's OWN — not ejected as foreign" {
+  for case_ in "mock-operator|enqueued" "someone-else|rejected"; do
+    IFS='|' read -r who want <<<"$case_"
+    mock_seed
+    fixture_native_batching
+    ids="$(propose_changes 1)"
+    enqueue_all $ids
+    export KILL_SNAP="$TMP/kill"
+    forge="$(kill_snapshot_forge before)"         # killed before the enqueue landed
+    run bash "$forge/queue.sh" integrate
+    restore_kill_snapshot
+    # Next run: the reconcile reads not_queued and re-queues it (carrying the
+    # attempt forward); then, while it is re-gated, THAT earlier request reaches
+    # the platform's queue — entered by <who>.
+    ENQUEUE_DURING_GATE="$who" run bash "$QUEUE" integrate
+    echo "[$who] $output"
+    [ "$(outcome_for "$ids")" = "$want" ]
+    if [ "$want" = "enqueued" ]; then
+      [ "$status" -eq 0 ]
+      outcome_reason_for "$ids" | grep -q "entered by this queue's earlier, interrupted land"
+    else
+      [ "$status" -eq 4 ]
+      outcome_reason_for "$ids" | grep -q "could not be matched to this queue's earlier interrupted land: .*by 'someone-else', not by 'mock-operator'"
+      [ "$(outcome_field_for "$ids" platform_live)" = "true" ]
+    fi
+    # Either way, no second enqueue was sent.
+    [ "$(mock_attempt_ops | tr ',' '\n' | grep -cx enqueue)" -eq 0 ]
+    rm -rf "$TMP/copy"; rm -f "$FORGE_MOCK_STATE" "$FORGE_QUEUE_STATE"
+  done
 }
 
 @test "REQ-512: the gate ledger records the resolved containment mechanism (AB#625)" {
@@ -2045,19 +2397,27 @@ EOF
 @test "REQ-512: a proposal that stopped being open after it was gated is ejected, not landed" {
   mock_seed
   fixture_native_batching
-  ids="$(propose_changes 1)"
+  ids="$(propose_changes 2)"
   enqueue_all $ids
+  set -- $ids
   mock_patch '.attempts = []'
-  # Somebody merged (or closed) it by hand while it sat in the queue.
-  mock_patch --arg id "$ids" '.proposals[$id].state = "merged"'
+  # Somebody closed one, and merged the other, by hand while they sat in the
+  # queue.
+  mock_patch --arg c "$1" --arg m "$2" '.proposals[$c].state = "closed" | .proposals[$m].state = "merged"'
 
   run bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 4 ]
-  grep -q "EJECTED ${ids}" <<<"$output"
-  grep -q "not open, since it was queued" <<<"$output"
+  grep -q "EJECTED $1" <<<"$output"
+  grep -q "it is 'closed' on the platform, not open, since it was queued" <<<"$output"
+  [ "$(outcome_for "$1")" = "rejected" ]
+  [ "$(outcome_field_for "$1" platform_live)" = "absent" ]
+  # Merged by hand is NOT "not delivered": it is on the platform — just not as
+  # this queue's land (AB#634 review, B-2).
+  outcome_reason_for "$2" | grep -q "it was already merged on the platform (at head head-$2-1) before this queue landed it"
+  [ "$(outcome_field_for "$2" platform_live)" = "true" ]
+  refute grep -q "AB#902 is NOT delivered" <<<"$output"
 
-  [ "$(outcome_for $ids)" = "rejected" ]
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
   refute grep -q 'land' <<<"$ops"

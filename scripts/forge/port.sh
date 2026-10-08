@@ -200,12 +200,25 @@ propose_change() {
 }
 
 # get_proposal <id> — proposal record in the contract's vocabulary (JSON)
+#
+# `head_sha` (1.3.0) is OPTIONAL — an adapter that can read the proposal's head
+# commit reports it, one that cannot omits it — but when it is present it must
+# be a non-empty string: a caller binds "the commit that merged" to "the commit
+# that was gated" on it, so a malformed value is a failed read, not a value.
 get_proposal() {
   if [ $# -ne 1 ] || [ -z "${1:-}" ]; then
     echo "usage: get_proposal <id>" >&2; return 64
   fi
   _forge_require_adapter _adapter_get_proposal || return $?
-  _adapter_get_proposal "$1"
+  local out rc=0
+  out="$(_adapter_get_proposal "$1")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  if ! jq -e 'if has("head_sha") then (.head_sha | type == "string" and length > 0) else true end' \
+       <<<"$out" >/dev/null 2>&1; then
+    echo "ERROR: adapter '${FORGE_PLATFORM}' answered get_proposal for proposal $1 with an unusable head_sha" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
 }
 
 # get_queue_entry <id> — the proposal's native-merge-queue standing, together

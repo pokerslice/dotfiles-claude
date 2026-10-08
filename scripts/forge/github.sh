@@ -210,7 +210,7 @@ _adapter_get_proposal() {
   _fgh_nowrite && { _forge_nowrite_read_refusal get_proposal; return $?; }
   local out rc=0
   out="$(gh pr view "$id" --repo "$(_fgh_slug)" \
-          --json number,title,headRefName,baseRefName,state,isDraft,url 2>&1)" || rc=$?
+          --json number,title,headRefName,baseRefName,headRefOid,state,isDraft,url 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "ERROR: could not read proposal $id: $out" >&2
     return 1
@@ -222,7 +222,10 @@ _adapter_get_proposal() {
                elif .state == "CLOSED" then "closed"
                elif .isDraft then "draft"
                else "open" end),
-       url: .url}' <<<"$out"
+       url: .url}
+      # head_sha only when gh reports one: the contract field is optional, and
+      # an empty value would be a malformed one.
+      + (if (.headRefOid // "") != "" then {head_sha: .headRefOid} else {} end)' <<<"$out"
 }
 
 # _adapter_get_queue_entry — the PR's merge-queue standing, and the PR facts a
