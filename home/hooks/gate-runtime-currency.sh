@@ -27,8 +27,10 @@
 #     comments, line continuations, cd/pushd/popd or command wrappers (env -C,
 #     exec, …). A PREFIX may only be one of the queue's INERT tuning settings —
 #     FORGE_QUEUE_CONTAINMENT, FORGE_QUEUE_MAX_BATCH, FORGE_QUEUE_LOCK_TRIES —
-#     none of which moves the merged repository, the forge target or the gate
-#     that runs (FORGE_QUEUE_CONTAINMENT can weaken the gate's isolation, which
+#     none of which, AS A PREFIX, moves the merged repository, the forge target
+#     or the gate that runs — a claim about these prefixes only, not about the
+#     forge configuration they run under (DEFERRED: AB#726) —
+#     (FORGE_QUEUE_CONTAINMENT can weaken the gate's isolation, which
 #     queue.sh validates, announces and records), with no `$` or backtick in its
 #     value. Every other name is refused: GIT_*, BASH_ENV, ENV, PATH, HOME,
 #     CDPATH, IFS, LD_*/DYLD_*, and the steering FORGE_* settings (FORGE_CONFIG,
@@ -97,6 +99,13 @@
 # that runs OUTSIDE the sandbox — approved by the Operator, or by the auto-mode
 # classifier — meets only that scan, since permissions.allow includes Bash(*).
 # DEFERRED: AB#720 scopes that; this gate cannot.
+# COST BOUND: a hook the harness kills on its timeout lets the command through,
+# so the work is bounded BEFORE tokenizing: one external pass drops any command
+# whose text (quotes, backslashes and newlines removed) never spells `queue`,
+# and a command that does and is over 64 KB is refused ("split it"). Below that
+# cap every loop is linear on /bin/bash 3.2 and bash 5 alike, with a deadline
+# that denies. A path that never spells the letters — an ANSI-C `$'\x71…'`
+# path, a glob such as `q*.sh` — passes the pre-filter unseen (DEFERRED: AB#649).
 # BLIND SPOT: an integrate hidden in `bash -c '…'`, `eval`, a shell function or
 # an alias, reached through shell expansion or globbing INSIDE the queue.sh path
 # word (`que?e.sh`, `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), or run through
@@ -138,46 +147,31 @@ cmd="$(hook_json_str "$input" '.tool_input.command')"
 cwd="$(hook_json_str "$input" '.cwd')"
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 
-# SIZE GUARD, before any scan. Judging is linear (measured ~20 µs/byte), but a
-# hook the harness kills on its timeout lets the command through, so a command
-# too large to judge in time is REFUSED, never raced: over 512 KB when its raw
-# text mentions queue or override in any letter case, over 2 MB regardless.
-HOOK_MAX_SCAN_BYTES=524288
-HOOK_MAX_CMD_BYTES=2097152
-_too_big=""
-if [ "${#cmd}" -gt "$HOOK_MAX_CMD_BYTES" ]; then
-  _too_big="larger than $HOOK_MAX_CMD_BYTES bytes"
-elif [ "${#cmd}" -gt "$HOOK_MAX_SCAN_BYTES" ]; then
-  case "$cmd" in
-    *[Qq][Uu][Ee][Uu][Ee]*|*[Oo][Vv][Ee][Rr][Rr][Ii][Dd][Ee]*)
-      _too_big="larger than $HOOK_MAX_SCAN_BYTES bytes and mentions queue/override" ;;
-  esac
-fi
-if [ -n "$_too_big" ]; then
-  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "command too large to judge in time ($_too_big) — refused rather than let a timeout pass it" ""
-  echo "BLOCKED: this command is too large for the runtime-currency gate to judge in time ($_too_big). Split it into smaller Bash calls; run any integrate as its own short command." >&2
-  exit 2
-fi
-
-# PARSING: the whole command goes through hook_tokenize (lib.sh) exactly once —
-# quote-aware, so `bash "scripts/forge/queue.sh" integrate` and
-# `bash scripts/forge/queue.sh integrate` are recognised identically.
-hook_tokenize "$cmd"
-tokens=( ${HOOK_TOKENS[@]+"${HOOK_TOKENS[@]}"} )
+# A deadline that fails CLOSED: past it, deny rather than risk being killed by the
+# harness's hook timeout (a killed hook lets the command through). Checked after
+# detection, before and inside every long loop.
+HOOK_DEADLINE_SECS="${HOOK_DEADLINE_SECS:-30}"
+_deadline_check() {
+  if [ "$SECONDS" -ge "$HOOK_DEADLINE_SECS" ]; then
+    hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
+    echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
+    exit 2
+  fi
+}
 
 # --- 1. the agent may not touch the override file -----------------------------
-# Refuse any command whose text — raw, or quote-removed token by token (so
-# `gate-over"ride"` is the same word) — contains `gate-override`, in any letter
-# case (the default macOS filesystem is case-insensitive: Gate-Override.json IS
-# the file). Deliberately broad: reads, searches and prose mentions are refused
-# too, because every narrower rule was evaded (an unspaced `open('…')`, a token
-# that merely starts with the name). What it cannot see is in the header.
-_lc="$(printf '%s\n' "$cmd" ${tokens[@]+"${tokens[@]}"} | tr '[:upper:]' '[:lower:]')"
-case "$_lc" in
-  *gate-override*)
-    reason="a Bash command naming the runtime-currency override file — only the Operator creates that authorization, in their own terminal, never the agent (AB#698)"
-    hook_log_event deny "$HOOK_NAME" "$cwd" "$OVERRIDE_FILE" "$reason" "$cmd"
-    cat >&2 <<EOF
+# Refuse any command whose text, with every quote, backslash and newline removed
+# (so `gate-over"ride"` and a backslash-newline inside the word are the same
+# word), contains `gate-override`, in any letter case (the default macOS
+# filesystem is case-insensitive: Gate-Override.json IS the file). Deliberately
+# broad: reads, searches and prose mentions are refused too, because every
+# narrower rule was evaded (an unspaced `open('…')`, a token that merely starts
+# with the name). One external O(n) pass, no tokenizing. What it cannot see is in
+# the header.
+if printf '%s' "$cmd" | tr -d '\047\042\134\n' | LC_ALL=C grep -qi 'gate-override'; then
+  reason="a Bash command naming the runtime-currency override file — only the Operator creates that authorization, in their own terminal, never the agent (AB#698)"
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$OVERRIDE_FILE" "$reason" "$cmd"
+  cat >&2 <<EOF
 BLOCKED: $reason
 
 The bypass of the runtime-currency gate is an Operator decision. It does not
@@ -188,48 +182,79 @@ ask the Operator; they create it themselves, outside this session.
 To search code for it, use a pattern that is not the literal name, e.g.
 'gate-overr[i]de'; for a commit message naming it, use git commit -F <file>.)
 EOF
-    exit 2
-    ;;
-esac
+  exit 2
+fi
+
+# --- PRE-FILTER: bound the work before any tokenizing ---------------------------
+# A hook the harness kills on its timeout lets the command through, and the
+# tokenizer's cost grows with the command. So, in ONE external O(n) pass: delete
+# every quote, backslash and newline from the raw command and look for the
+# letters `queue`, in any case.
+#   * absent  -> not an integrate: exit 0 without tokenizing. An integrate whose
+#     path never spells those letters literally — an ANSI-C `$'\x71…'` path, a
+#     glob such as `q*.sh` — is the documented path-word residual
+#     (DEFERRED: AB#649), not something this filter could see anyway;
+#   * present and the command is over 64 KB -> REFUSED: a command mentioning
+#     queue.sh is never large enough to need judging slowly; split it.
+HOOK_MAX_QUEUE_CMD_BYTES=65536
+if ! printf '%s' "$cmd" | tr -d '\047\042\134\n' | LC_ALL=C grep -qi 'queue'; then
+  exit 0
+fi
+_bytes="$(printf '%s' "$cmd" | wc -c | tr -d ' ')"
+if [ "${_bytes:-0}" -gt "$HOOK_MAX_QUEUE_CMD_BYTES" ]; then
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "a command mentioning queue.sh over 64 KB ($_bytes bytes) is refused; split it" ""
+  echo "BLOCKED: a command mentioning queue.sh over 64 KB ($_bytes bytes) is refused; split it. Run any integrate as its own short command." >&2
+  exit 2
+fi
+_stripped="$(printf '%s' "$cmd" | tr -d '\047\042\134\n')"
+
+# PARSING: the whole command goes through hook_tokenize (lib.sh) exactly once —
+# quote-aware, so `bash "scripts/forge/queue.sh" integrate` and
+# `bash scripts/forge/queue.sh integrate` are recognised identically.
+hook_tokenize "$cmd"
+tokens=( ${HOOK_TOKENS[@]+"${HOOK_TOKENS[@]}"} )
 
 # --- 2. might this be the merge-to-main call? ---------------------------------
 # Detection is deliberately BROAD: a command that might integrate either has the
 # bare shape below or is refused. Over-detecting costs a refusal; under-detecting
 # costs the gate. Matching ignores letter case (the default macOS filesystem
 # makes QUEUE.sh the same file). A command counts when
-#   * its raw text, or its quote-removed words, contain `queue.sh` followed later
-#     by `integrate` — which also catches a backslash-newline between them, a
-#     `bash -c "…"` string, a `$( … )` or backticks, and a second integrate; or
-#   * a word ending in queue.sh IN COMMAND POSITION (first word, after a
-#     separator or a list-starting keyword such as then/do/!, after NAME=VALUE
-#     words, or after a bash/sh/xargs launcher and its flags) has a verb slot
-#     assembled at run time: an expansion (`$V`, `$'…'`),
-#     a backtick, a glob or `{}` there, or no verb at all with an `xargs` in the
-#     command to supply one. (Outside command position — `cp queue.sh $X/`,
-#     `shellcheck queue.sh *.sh` — a `$` or glob after it is just an argument.)
+#   * its raw text, its quote-removed words, or its text with every quote,
+#     backslash and newline removed contain `queue.sh` followed later by
+#     `integrate` — which also catches a backslash-newline anywhere (even inside
+#     the path word), a `bash -c "…"` string, a `$( … )` or backticks, and a
+#     second integrate; or
+#   * a word ending in queue.sh IN COMMAND POSITION has a verb slot assembled at
+#     run time: an expansion (`$V`, `$'…'`), a backtick, a glob or `{}` there, or
+#     no verb at all with an `xargs` in the command to supply one. (Outside
+#     command position — `cp queue.sh $X/`, `shellcheck queue.sh *.sh` — a `$` or
+#     glob after it is just an argument.)
+# COMMAND POSITION: the first word; after a separator; after a list-starting
+# keyword (then, do, else, elif, if, while, until, !, time, {, ( ) or a `case`
+# arm's `pat)`; after NAME=VALUE words; and after a launcher or wrapper — bash,
+# sh, xargs, nohup, env, command, exec, nice, sudo, caffeinate, timeout, coproc —
+# together with its flags, a short flag's argument (`nice -n 5`, `env -C dir`)
+# and a numeric argument (`timeout 5`).
 # NOT seen (DEFERRED: AB#649): an integrate reached through a name that is not a
 # literal queue.sh word — a symlink, alias, function, an `eval` of assembled
 # text, shell expansion or globbing INSIDE the path word (`que?e.sh`,
 # `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), `find -exec/-execdir`, `parallel`.
 #
-# COST IS LINEAR in the command's length: a hook the harness kills on timeout does
-# NOT block the command, so a slow detector is a fail-OPEN. One bash pass over the
-# tokens with O(1) work each, one `awk index()` pass over the text, no pattern
-# with two `*` against the whole command (bash glob matching backtracks), and an
-# internal deadline that DENIES rather than waits to be killed.
+# COST: below the 64 KB cap, linear on every bash, /bin/bash 3.2 included — one
+# `for` pass over the tokens with lookbehind state (never `${tokens[$i]}`, which
+# walks the array from its head on bash 3.2), one `awk index()` pass over the
+# text, no pattern with two `*` against the whole command, and the fail-closed
+# deadline inside the loop.
 _QP='[Qq][Uu][Ee][Uu][Ee].[Ss][Hh]'
 _IP='[Ii][Nn][Tt][Ee][Gg][Rr][Aa][Tt][Ee]'
 printf -v _joined '%s ' ${tokens[@]+"${tokens[@]}"}
-# Cheap exit for the vast majority of commands: no queue.sh anywhere.
 # shellcheck disable=SC2254  # the pattern is the case-insensitive spelling, by design
-case "$cmd" in
+case "$cmd $_joined $_stripped" in
   *$_QP*) ;;
-  *) case "$_joined" in *$_QP*) ;; *) exit 0 ;; esac ;;
+  *) exit 0 ;;                        # `queue` but never `queue.sh`: not the queue
 esac
 _detected=0
-# "queue.sh … integrate" in order, raw text or quote-removed words: awk index(),
-# linear, letter case folded.
-if printf '%s\001%s' "$cmd" "$_joined" | LC_ALL=C awk 'BEGIN { RS = "\001"; f = 0 }
+if printf '%s\001%s\001%s' "$cmd" "$_joined" "$_stripped" | LC_ALL=C awk 'BEGIN { RS = "\001"; f = 0 }
      { l = tolower($0); i = index(l, "queue.sh")
        if (i > 0 && index(substr(l, i + 8), "integrate") > 0) f = 1 }
      END { exit f ? 0 : 1 }'; then
@@ -239,66 +264,77 @@ fi
 # POSITION, whose VERY NEXT word is `integrate` — exactly how queue.sh dispatches
 # it. Only a real invocation may consume the Operator's authorization; a grep
 # (`grep -rn queue.sh integrate`), a commit message, `ls queue.sh && echo
-# integrate` never does.
+# integrate` never does. The verb slot is judged one token LATER (lookbehind).
 _real=0
 _xargs=0
 _noverb=0
 _cp=1          # is the current token in command position?
-_launch=0      # did a launcher (bash/sh/xargs) just occupy command position?
-_n=${#tokens[@]}
-_i=0
-while [ "$_i" -lt "$_n" ]; do
-  _t="${tokens[$_i]}"
+_launch=0      # inside a launcher/wrapper's own words (flags, args)?
+_argnext=0     # the next token is a launcher short flag's argument
+_casew=0       # saw `case`, waiting for `in`
+_inarms=0      # inside a case's arms
+_pq=0          # the previous token was a queue.sh word …
+_pq_cp=0       # … in command position
+_cnt=0
+for _t in ${tokens[@]+"${tokens[@]}"}; do
+  _cnt=$((_cnt + 1))
+  [ $((_cnt % 1000)) -ne 0 ] || _deadline_check
+  # the verb slot of a queue.sh word seen just before
+  if [ "$_pq" -eq 1 ]; then
+    # shellcheck disable=SC2254
+    case "$_t" in $_IP) _detected=1; [ "$_pq_cp" -eq 1 ] && _real=1 ;; esac
+    if [ "$_pq_cp" -eq 1 ]; then
+      case "$_t" in
+        '&&'|'||'|';'|'|'|'&') _noverb=1 ;;
+        *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) _detected=1 ;;
+      esac
+    fi
+    _pq=0
+  fi
   _is_cp=$_cp
   case "$_t" in xargs|*/xargs) _xargs=1 ;; esac
   # shellcheck disable=SC2254
-  case "$_t" in
-    *$_QP)
-      _v="${tokens[$((_i + 1))]:-}"
-      case "$_v" in
-        $_IP) _detected=1; [ "$_is_cp" -eq 1 ] && _real=1 ;;
-      esac
-      if [ "$_is_cp" -eq 1 ]; then
-        case "$_v" in
-          ''|'&&'|'||'|';'|'|'|'&') _noverb=1 ;;
-          *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) _detected=1 ;;
-        esac
-      fi
-      ;;
-  esac
+  case "$_t" in *$_QP) _pq=1; _pq_cp=$_is_cp ;; esac
   # where does the NEXT token stand?
   case "$_t" in
-    '&&'|'||'|';'|'|'|'&') _cp=1; _launch=0 ;;
-    # the word after a shell keyword that starts a command list is a command too
-    'then'|'do'|'else'|'elif'|'if'|'while'|'until'|'!'|'time'|'{'|'(') _cp=1; _launch=0 ;;
+    '&&'|'||'|';'|'|'|'&') _cp=1; _launch=0; _argnext=0 ;;
+    'then'|'do'|'else'|'elif'|'if'|'while'|'until'|'!'|'time'|'{'|'(')
+      _cp=1; _launch=0; _argnext=0 ;;
+    'case') _casew=1; _cp=0; _launch=0; _argnext=0 ;;
+    'esac') _inarms=0; _cp=0; _launch=0; _argnext=0 ;;
     *)
-      if [ "$_is_cp" -eq 1 ]; then
-        case "$_t" in
-          [A-Za-z_]*=*) _cp=1; _launch=0 ;;
-          bash|sh|/bin/bash|/bin/sh|/usr/bin/bash|xargs|*/xargs) _cp=1; _launch=1 ;;
-          -*) if [ "$_launch" -eq 1 ]; then _cp=1; else _cp=0; fi ;;
-          *) _cp=0; _launch=0 ;;
-        esac
+      if [ "$_casew" -eq 1 ] && [ "$_t" = in ]; then
+        _casew=0; _inarms=1; _cp=0
+      elif [ "$_inarms" -eq 1 ] && [ "${_t%)}" != "$_t" ]; then
+        _cp=1; _launch=0; _argnext=0          # a case arm's `pat)`: its body is a command
+      elif [ "$_is_cp" -eq 1 ]; then
+        if [ "$_argnext" -eq 1 ]; then
+          _argnext=0; _cp=1                   # a launcher short flag's argument
+        else
+          case "$_t" in
+            [A-Za-z_]*=*) _cp=1 ;;
+            bash|sh|/bin/bash|/bin/sh|/usr/bin/bash|xargs|*/xargs|nohup|env|*/env|command|exec|nice|sudo|caffeinate|timeout|coproc)
+              _cp=1; _launch=1 ;;
+            -*)
+              if [ "$_launch" -eq 1 ]; then
+                _cp=1
+                case "$_t" in -?) _argnext=1 ;; esac
+              else
+                _cp=0
+              fi ;;
+            [0-9]*) if [ "$_launch" -eq 1 ]; then _cp=1; else _cp=0; fi ;;
+            *) _cp=0; _launch=0 ;;
+          esac
+        fi
       else
-        _cp=0; _launch=0
+        _cp=0; _launch=0; _argnext=0
       fi
       ;;
   esac
-  _i=$((_i + 1))
 done
+if [ "$_pq" -eq 1 ] && [ "$_pq_cp" -eq 1 ]; then _noverb=1; fi
 [ "$_noverb" -eq 1 ] && [ "$_xargs" -eq 1 ] && _detected=1
 [ "$_detected" -eq 1 ] || exit 0
-
-# A deadline that fails CLOSED: past it, deny rather than risk being killed (a
-# killed hook lets the command through).
-HOOK_DEADLINE_SECS="${HOOK_DEADLINE_SECS:-30}"
-_deadline_check() {
-  if [ "$SECONDS" -ge "$HOOK_DEADLINE_SECS" ]; then
-    hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
-    echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
-    exit 2
-  fi
-}
 _deadline_check
 
 # _simple_integrate — is the WHOLE command exactly one bare
@@ -313,59 +349,65 @@ _deadline_check
 # keywords, cd/pushd/popd and every command-running builtin or wrapper
 # (env, command, builtin, exec, eval, source, xargs, time, nohup, sudo, …),
 # any launcher flag, a flag between queue.sh and integrate, a second queue.sh
-# word or a second `integrate`.
+# word or a second `integrate`. Index-free `for` loops only (see COST above).
 _qtok=""
 _prefixes=""
 _INERT_PREFIXES=' FORGE_QUEUE_CONTAINMENT FORGE_QUEUE_MAX_BATCH FORGE_QUEUE_LOCK_TRIES '
 _simple_integrate() {
-  local t k=0 q=-1 n=${#tokens[@]} i c=0 name
+  local t c=0 nq=0 phase=pre name cnt=0
   _prefixes=""
+  _qtok=""
+  _deadline_check
   # shellcheck disable=SC2016  # literal $( and backtick are what is matched
   case "$cmd" in *'$('*|*'`'*|*'<('*|*'>('*|*'
 '*) return 1 ;; esac
   for t in ${tokens[@]+"${tokens[@]}"}; do
+    cnt=$((cnt + 1))
+    [ $((cnt % 1000)) -ne 0 ] || _deadline_check
     case "$t" in
       '&&'|'||'|';'|'|'|'&') return 1 ;;
       'for'|'while'|'until'|'if'|'then'|'else'|'elif'|'fi'|'do'|'done') return 1 ;;
       'case'|'esac'|'select'|'function'|'!'|'#'*) return 1 ;;
       '('*|'{'*|*')'|*'}') return 1 ;;
-      cd|pushd|popd|env|command|builtin|exec|eval|source|.|xargs|time|coproc|nohup|sudo|nice|timeout) return 1 ;;
+      cd|pushd|popd|env|command|builtin|exec|eval|source|.|xargs|time|coproc|nohup|sudo|nice|timeout|caffeinate) return 1 ;;
       integrate) c=$((c + 1)) ;;
     esac
-  done
-  [ "$c" -eq 1 ] || return 1
-  i=0
-  while [ "$i" -lt "$n" ]; do
-    case "${tokens[$i]}" in
-      */queue.sh|queue.sh) [ "$q" -lt 0 ] || return 1; q=$i ;;
+    case "$t" in
+      */queue.sh|queue.sh) nq=$((nq + 1)) ;;
       *queue.sh*) return 1 ;;
     esac
-    i=$((i + 1))
   done
-  [ "$q" -ge 0 ] || return 1
-  while [ "$k" -lt "$q" ]; do
-    case "${tokens[$k]}" in
-      *=*)
-        # Only the queue's inert tuning settings. Every other name — GIT_*,
-        # BASH_ENV, ENV, PATH, HOME, CDPATH, SHELLOPTS, BASHOPTS, IFS, LD_*,
-        # DYLD_*, and the steering FORGE_* settings — can change which
-        # repository queue.sh merges, where it lands, or which gate it runs.
-        # And no expansion in the value.
-        name="${tokens[$k]%%=*}"
-        case "$_INERT_PREFIXES" in *" $name "*) ;; *) return 1 ;; esac
-        case "${tokens[$k]#*=}" in *'$'*|*'`'*) return 1 ;; esac
-        _prefixes="$_prefixes${_prefixes:+ }${tokens[$k]}"
-        ;;
-      bash|sh|/bin/bash|/bin/sh|/usr/bin/bash) [ $((k + 1)) -eq "$q" ] || return 1 ;;
-      *) return 1 ;;
+  [ "$c" -eq 1 ] && [ "$nq" -eq 1 ] || return 1
+  for t in ${tokens[@]+"${tokens[@]}"}; do
+    case "$phase" in
+      pre)
+        case "$t" in
+          */queue.sh|queue.sh) _qtok="$t"; phase=q ;;
+          bash|sh|/bin/bash|/bin/sh|/usr/bin/bash) phase=launched ;;
+          *=*)
+            # Only the queue's inert tuning settings. Every other name — GIT_*,
+            # BASH_ENV, ENV, PATH, HOME, CDPATH, SHELLOPTS, BASHOPTS, IFS, LD_*,
+            # DYLD_*, and the steering FORGE_* settings — can change which
+            # repository queue.sh merges, where it lands, or which gate it runs.
+            # And no expansion in the value.
+            name="${t%%=*}"
+            case "$_INERT_PREFIXES" in *" $name "*) ;; *) return 1 ;; esac
+            case "${t#*=}" in *'$'*|*'`'*) return 1 ;; esac
+            _prefixes="$_prefixes${_prefixes:+ }$t"
+            ;;
+          *) return 1 ;;
+        esac ;;
+      launched)
+        case "$t" in */queue.sh|queue.sh) _qtok="$t"; phase=q ;; *) return 1 ;; esac ;;
+      q)
+        # `integrate` is the VERY NEXT word, exactly as queue.sh dispatches it: a
+        # flag in between (`queue.sh -x integrate`) is not the bare shape.
+        [ "$t" = integrate ] || return 1
+        phase=args ;;
+      args) ;;
     esac
-    k=$((k + 1))
   done
-  # `integrate` is the VERY NEXT word, exactly as queue.sh dispatches it: a flag
-  # in between (`queue.sh -x integrate`) is not the bare shape.
-  [ "${tokens[$((q + 1))]:-}" = integrate ] || return 1
-  _qtok="${tokens[$q]}"
-  return 0
+  [ "$phase" = args ]
 }
 
 # --- 3. the repository: the session cwd's, and the queue.sh path must be in it -

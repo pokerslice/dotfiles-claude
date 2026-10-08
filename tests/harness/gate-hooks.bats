@@ -1798,46 +1798,108 @@ FORGE_QUEUE_REPO=/x bash scripts/forge/queue.sh integrate
 FORGE_QUEUE_BASE=release bash scripts/forge/queue.sh integrate
 FORGE_QUEUE_BATCHING=off bash scripts/forge/queue.sh integrate
 bash scripts/forge/queue.sh -x integrate
+nohup bash scripts/forge/queue.sh \$V
+env FOO=1 bash scripts/forge/queue.sh \$V
+timeout 5 bash scripts/forge/queue.sh \$V
+nice -n 5 bash scripts/forge/queue.sh \$V
+case x in x) bash scripts/forge/queue.sh \$V ;; esac
 CMDS
-  [ "$n" -eq 46 ]
+  [ "$n" -eq 51 ]
   # a backslash-newline between queue.sh and integrate is still detected, and refused
   run currency_hook "$SRC" $'bash scripts/forge/queue.sh \\\nintegrate'
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
   [[ "$output" == *"integrate must run as its own command"* ]]
+  # ...and one INSIDE the path word, which bash joins back into queue.sh
+  run currency_hook "$SRC" $'bash scripts/forge/que\\\nue.sh integrate'
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"integrate must run as its own command"* ]]
+}
+
+# Latency: a hook the harness kills on its timeout lets the command through, so
+# the hook must finish well inside a bound on EVERY bash it may run under — run
+# here explicitly under macOS /bin/bash 3.2 (where array indexing and appends
+# walk from the head) and under the PATH bash.
+# _timed_hook <bash> <json-file> <bound-s> — runs the projected hook, killing it
+# at the bound; sets _rc, _el (whole seconds) and _killed; output in $WORK/t.out.
+_timed_hook() {
+  local start pid
+  _killed=0; _rc=0
+  start=$(date +%s)
+  "$1" "$HOME/.claude/hooks/gate-runtime-currency.sh" <"$2" >"$WORK/t.out" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $(( $(date +%s) - start )) -ge "$3" ]; then kill "$pid" 2>/dev/null; _killed=1; break; fi
+    sleep 0.1
+  done
+  wait "$pid" || _rc=$?
+  _el=$(( $(date +%s) - start ))
+}
+# _dense_json <bytes> <tail> <cwd> — a command of short words padded to <bytes>,
+# ending in <tail>, as hook input in $WORK/dense.json.
+_dense_json() {
+  awk -v n="$1" 'BEGIN { s = ""; while (length(s) < n) s = s "a a a a a a a a a a a a a a a a "; printf "%s", substr(s, 1, n) }' >"$WORK/pad"
+  { cat "$WORK/pad"; printf '%s' "$2"; } \
+    | jq -Rs --arg cwd "$3" '{tool_name:"Bash",tool_input:{command:.},cwd:$cwd}' >"$WORK/dense.json"
+}
+_bashes() {  # the bashes to measure under: /bin/bash when present, and PATH's
+  [ -x /bin/bash ] && printf '%s\n' /bin/bash
+  command -v bash
+}
+QSPLIT='; bash scripts/forge/q"ueue.sh" integ"rate"'
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a command just under 64 KB dense in short words is judged within a bound under every bash" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"           # a stale source
+  [ -x /bin/bash ] || echo "# /bin/bash absent: measuring under PATH bash only" >&3
+  _dense_json 64000 "$QSPLIT" "$SRC"
+  local b n=0
+  while IFS= read -r b; do
+    n=$((n + 1))
+    _timed_hook "$b" "$WORK/dense.json" 10
+    echo "bash=$b elapsed=${_el}s rc=$_rc killed=$_killed"; tail -n 2 "$WORK/t.out"
+    [ "$_killed" -eq 0 ] || return 1
+    [ "$_rc" -eq 2 ] || return 1
+    grep -q "integrate must run as its own command" "$WORK/t.out" || return 1
+  done < <(_bashes)
+  [ "$n" -ge 1 ]
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a long command dense in queue.sh words is judged within a bound and refused" {
+@test "REQ-710: a command over 64 KB that mentions queue is refused by the cap within a bound under every bash" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"           # a stale source
-  # ~127 KB of queue.sh words, then the integrate: below the size guard, so the
-  # real detection path runs. A hook the harness kills on timeout lets the
-  # command through, so the hook must finish — refusing — well inside a bound.
-  local big="" i=0
-  while [ "$i" -lt 1700 ]; do
-    big="${big}cat scripts/forge/queue.sh scripts/forge/queue.sh scripts/forge/queue.sh
-"
-    i=$((i + 1))
-  done
-  big="${big}${INTEGRATE}"
-  [ "${#big}" -ge 122880 ]
-  printf '%s' "$big" | jq -Rs --arg cwd "$SRC" \
-    '{tool_name:"Bash",tool_input:{command:.},cwd:$cwd}' >"$WORK/big.json"
-  local start pid rc=0 killed=0
-  start=$(date +%s)
-  "$HOME/.claude/hooks/gate-runtime-currency.sh" <"$WORK/big.json" >"$WORK/big.out" 2>&1 &
-  pid=$!
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ $(( $(date +%s) - start )) -ge 15 ]; then kill "$pid" 2>/dev/null; killed=1; break; fi
-    sleep 0.2
-  done
-  wait "$pid" || rc=$?
-  echo "elapsed=$(( $(date +%s) - start ))s rc=$rc killed=$killed"
-  tail -n 3 "$WORK/big.out"
-  [ "$killed" -eq 0 ]
-  [ "$rc" -eq 2 ]
-  grep -q "integrate must run as its own command" "$WORK/big.out"
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  [ -x /bin/bash ] || echo "# /bin/bash absent: measuring under PATH bash only" >&3
+  _dense_json 70000 "$QSPLIT" "$SRC"
+  local b n=0
+  while IFS= read -r b; do
+    n=$((n + 1))
+    _timed_hook "$b" "$WORK/dense.json" 10
+    echo "bash=$b elapsed=${_el}s rc=$_rc killed=$_killed"; tail -n 2 "$WORK/t.out"
+    [ "$_killed" -eq 0 ] || return 1
+    [ "$_rc" -eq 2 ] || return 1
+    grep -q "a command mentioning queue.sh over 64 KB" "$WORK/t.out" || return 1
+  done < <(_bashes)
+  [ "$n" -ge 1 ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a 1 MB command without queue passes quickly under every bash" {
+  _harness_fixture
+  [ -x /bin/bash ] || echo "# /bin/bash absent: measuring under PATH bash only" >&3
+  _dense_json 1000000 '; echo done' "$SRC"
+  local b n=0
+  while IFS= read -r b; do
+    n=$((n + 1))
+    _timed_hook "$b" "$WORK/dense.json" 10
+    echo "bash=$b elapsed=${_el}s rc=$_rc killed=$_killed"
+    [ "$_killed" -eq 0 ] || return 1
+    [ "$_rc" -eq 0 ] || return 1
+    [ ! -s "$WORK/t.out" ] || return 1
+  done < <(_bashes)
+  [ "$n" -ge 1 ]
 }
 
 # @falsifies hook:gate-runtime-currency

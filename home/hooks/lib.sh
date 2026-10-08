@@ -667,7 +667,15 @@ HOOK_TOKEN_STARTS=()
 # match inside one stays cheap.
 HOOK_SCAN_CHUNK=512
 hook_tokenize() {
-  local s="$1" n i=0 ch nxt prev q="" cur="" started=0 start=0
+  # BYTE semantics, and indexed (not +=) appends — both measured under macOS
+  # /bin/bash 3.2, where a 64 KB command of short words took 6.1s: in a UTF-8
+  # locale every ${s:i:N} / ${win:j:1} walks characters, and `arr+=(x)` walks
+  # the array from its head each time, so both grew super-linearly. Under C the
+  # offsets are bytes (HOOK_TOKEN_STARTS are byte offsets; hook_scan_env_prefix
+  # slices under C too), and a delimiter is ASCII, which no UTF-8 continuation
+  # byte can equal, so the tokens are identical. Same input: 2.2s.
+  local LC_ALL=C
+  local s="$1" n i=0 ch nxt prev q="" cur="" started=0 start=0 nt=0
   local rest run
   # Ordinary characters are consumed in RUNS, not one at a time. Appending per
   # character re-copies the accumulating token on every step, which is quadratic:
@@ -745,7 +753,7 @@ hook_tokenize() {
         ;;
       ' '|'	')
         if [ "$started" -eq 1 ]; then
-          HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start"); cur=""; started=0
+          HOOK_TOKENS[nt]="$cur"; HOOK_TOKEN_STARTS[nt]="$start"; nt=$((nt + 1)); cur=""; started=0
         fi
         i=$((i + 1))
         continue
@@ -763,19 +771,19 @@ hook_tokenize() {
           esac
         fi
         if [ "$started" -eq 1 ]; then
-          HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start"); cur=""; started=0
+          HOOK_TOKENS[nt]="$cur"; HOOK_TOKEN_STARTS[nt]="$start"; nt=$((nt + 1)); cur=""; started=0
         fi
         nxt="${win:j+1:1}"
         case "$ch$nxt" in
           '&&'|'||')
-            HOOK_TOKENS+=("$ch$nxt"); HOOK_TOKEN_STARTS+=("$i"); i=$((i + 2)) ;;
+            HOOK_TOKENS[nt]="$ch$nxt"; HOOK_TOKEN_STARTS[nt]="$i"; nt=$((nt + 1)); i=$((i + 2)) ;;
           *)
             case "$ch" in
               '
-') HOOK_TOKENS+=(";") ;;
-              *) HOOK_TOKENS+=("$ch") ;;
+') HOOK_TOKENS[nt]=";" ;;
+              *) HOOK_TOKENS[nt]="$ch" ;;
             esac
-            HOOK_TOKEN_STARTS+=("$i"); i=$((i + 1)) ;;
+            HOOK_TOKEN_STARTS[nt]="$i"; nt=$((nt + 1)); i=$((i + 1)) ;;
         esac
         continue
         ;;
@@ -789,7 +797,7 @@ hook_tokenize() {
     esac
   done
   if [ "$started" -eq 1 ]; then
-    HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start")
+    HOOK_TOKENS[nt]="$cur"; HOOK_TOKEN_STARTS[nt]="$start"
   fi
   return 0
 }
@@ -803,6 +811,8 @@ hook_tokenize() {
 #   HOOK_ENV_REST  — the command with those assignments removed, sliced from the
 #                    ORIGINAL string so the remainder keeps its own quoting
 hook_scan_env_prefix() {
+  # C locale: HOOK_TOKEN_STARTS are byte offsets (see hook_tokenize).
+  local LC_ALL=C
   local s="$1" names="" i count
   HOOK_ENV_NAMES=""
   HOOK_ENV_REST="$s"

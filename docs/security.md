@@ -71,8 +71,10 @@ repository being merged: the session's working directory is the repository
 judged, and the `queue.sh` path must resolve inside it (no CDPATH, no
 expansion). A PREFIX may only be one of the queue's inert tuning settings —
 `FORGE_QUEUE_CONTAINMENT`, `FORGE_QUEUE_MAX_BATCH`, `FORGE_QUEUE_LOCK_TRIES` —
-with no `$` or backticks in its value. None of them moves the merged
-repository, the forge target or the gate that runs (`FORGE_QUEUE_CONTAINMENT`
+with no `$` or backticks in its value. None of them, *as a prefix*, moves the
+merged repository, the forge target or the gate that runs — a claim about these
+prefixes only, not about the forge configuration they run under
+(`DEFERRED: AB#726`) — (`FORGE_QUEUE_CONTAINMENT`
 can weaken the gate's isolation, which `queue.sh` validates, announces and
 records). Every other name is refused: `GIT_*`, `BASH_ENV`, `ENV`, `PATH`,
 `HOME`, `CDPATH`, `IFS`, `LD_*`/`DYLD_*`, and the steering `FORGE_*` settings
@@ -89,15 +91,20 @@ every other shape (separators, `&`, pipes, groups, substitutions,
 `integrate`, a second integrate) is refused with "integrate must run as its own
 command, from the repository directory", and no Operator authorization applies
 to that refusal. A mere *mention* (a search, a commit message) is refused the
-same way but never consumes a present authorization. Judging is linear in the
-command's length, and a command too large to judge in time (over 512 KB and
-mentioning queue/override, or over 2 MB) is refused rather than left to the
-hook timeout, which would let it through. **Residual:** an integrate reached
+same way but never consumes a present authorization. A hook the harness kills
+on its timeout lets the command through, so the work is bounded before any
+tokenizing: one external pass lets through, untouched, any command whose text
+(quotes, backslashes and newlines removed) never spells `queue`; a command that
+does and is over **64 KB** is refused ("split it"); below that cap every loop is
+linear on `/bin/bash` 3.2 and bash 5 alike, with a deadline that denies.
+**Residual:** an integrate reached
 through a name the scan cannot see — a nested interpreter (`bash -c` text
 assembled at run time, `eval`), a shell function, an alias, a symlink not named
 `queue.sh`, shell expansion or globbing inside the path word (`que?e.sh`,
-`queue.s[h]`, `queue.$X`, `$'…\x2esh'`), `find -exec`/`-execdir`, `parallel` —
-is not detected at all, so it is not gated. `DEFERRED: AB#649`.
+`queue.s[h]`, `queue.$X`, `$'…\x2esh'`), a path that never spells the letters
+`queue` (an ANSI-C `$'\x71…'` path, a glob such as `q*.sh`, which the
+pre-filter cannot see), `find -exec`/`-execdir`, `parallel` — is not detected at
+all, so it is not gated. `DEFERRED: AB#649`.
 
 The gate itself guards against **accidental** staleness, not an adversary: it
 judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or
