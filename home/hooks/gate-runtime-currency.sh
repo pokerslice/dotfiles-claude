@@ -21,13 +21,23 @@
 #     STRUCTURE: it must end in /home/hooks/gate-runtime-currency.sh, the prefix is
 #     the source, and git must agree that prefix is a checkout's top. A git
 #     directory planted further down (<src>/home/.git) cannot move it;
-#   * BARE SHAPE ONLY (round 5). A detected integrate is allowed only when the
-#     WHOLE command is `[FORGE_*=VALUE …] [bash|sh] <path>/queue.sh [-flags]
-#     integrate [args]` — no separators, pipes, background, groups, substitutions,
+#   * BARE SHAPE ONLY. A detected integrate is allowed only when the WHOLE
+#     command is `[PREFIX=VALUE …] [bash|sh] <path>/queue.sh [-flags] integrate
+#     [args]` — no separators, pipes, background, groups, substitutions,
 #     comments, line continuations, cd/pushd/popd or command wrappers (env -C,
-#     exec, …). An environment prefix is allowed only for the forge's own
-#     FORGE_* settings, with no expansion in its value: GIT_*, BASH_ENV, ENV,
-#     PATH, HOME, CDPATH, IFS, LD_*/DYLD_* and every other name are refused.
+#     exec, …). A PREFIX may only be one of the queue's INERT tuning settings —
+#     FORGE_QUEUE_CONTAINMENT, FORGE_QUEUE_MAX_BATCH, FORGE_QUEUE_LOCK_TRIES —
+#     none of which moves the merged repository, the forge target or the gate
+#     that runs (FORGE_QUEUE_CONTAINMENT can weaken the gate's isolation, which
+#     queue.sh validates, announces and records), with no `$` or backtick in its
+#     value. Every other name is refused: GIT_*, BASH_ENV, ENV, PATH, HOME,
+#     CDPATH, IFS, LD_*/DYLD_*, and the steering FORGE_* settings (FORGE_CONFIG,
+#     FORGE_REMOTE, FORGE_PLATFORM, FORGE_GITHUB_*, FORGE_AZDO_*,
+#     FORGE_QUEUE_GATE*, FORGE_QUEUE_MERGE_BUILDER, FORGE_QUEUE_STATE,
+#     FORGE_QUEUE_REPO, FORGE_QUEUE_BASE*). A prefixed integrate the gate would
+#     otherwise allow answers permissionDecision "ask": the settings'
+#     permissions.ask entries for integrate match on the command's prefix, so an
+#     inline PREFIX= would otherwise skip the human confirmation.
 #     The hook does NOT follow `cd`: a shell tokenizer cannot do so faithfully
 #     (subshells, groups, `&`, `cd lnk && cd ..` resolving logically), so any
 #     other shape is refused with "integrate must run as its own command, from
@@ -54,7 +64,9 @@
 # `CLAUDE_GATE_OVERRIDE=1 cmd` never reaches a hook, and is not honoured here):
 #   {"gate":"runtime-currency","repo":"<toplevel>","reason":"<non-empty>",
 #    "expires":"YYYY-MM-DDTHH:MM:SSZ"}                  ($HOME/.claude/gate-override.json)
-#   * CONSUMED ON FIRST SIGHT: on ANY integrate — stale or current, honoured or
+#   * CONSUMED ON FIRST SIGHT: on any real integrate INVOCATION (a word ending
+#     in queue.sh followed later by the word `integrate`; a mere mention — a grep,
+#     a commit message — never consumes it) — stale or current, honoured or
 #     not, symlink or regular file — it is renamed away (rename never follows a
 #     symlink) and deleted, and that is logged (best-effort: only an HONOURED
 #     bypass requires its record — see below). So an authorization created while
@@ -88,8 +100,8 @@
 # ALSO OUT OF SCOPE HERE — DEFERRED: AB#721: rendered-settings drift at merge
 # time; a stall watchdog for this hook; surfacing `override-unused` in /retro; a
 # count guard and a cmp on the sandbox allowWrite list; tamper-evidence wording
-# for the log. (Environment prefixes on the integrate are NOT deferred: only
-# FORGE_* names are accepted — see _simple_integrate.)
+# for the log. (Environment prefixes on the integrate are NOT deferred: only the
+# three inert queue settings are accepted — see _simple_integrate.)
 #
 # Contract (Claude Code PreToolUse):
 #   stdin  — {"tool_name":"Bash","tool_input":{"command":"…"},"cwd":"…"}
@@ -155,36 +167,79 @@ EOF
 esac
 
 # --- 2. might this be the merge-to-main call? ---------------------------------
-# Detection is deliberately BROAD (AB#698 round 5): a command that might
-# integrate either has the bare shape below or is refused. Over-detecting costs
-# a refusal; under-detecting costs the gate. A command counts when its raw text,
-# or its quote-removed words, contain `queue.sh` followed later by `integrate` —
-# which also catches a backslash-newline between them, a `bash -c "…"` string,
-# a `$( … )` or backticks, and a second integrate. An integrate reached through
-# a name that is not queue.sh (a symlink, alias, function, or an `eval` of text
-# assembled at run time) is NOT seen — DEFERRED: AB#649.
+# Detection is deliberately BROAD: a command that might integrate either has the
+# bare shape below or is refused. Over-detecting costs a refusal; under-detecting
+# costs the gate. Matching ignores letter case (the default macOS filesystem
+# makes QUEUE.sh the same file). A command counts when
+#   * its raw text, or its quote-removed words, contain `queue.sh` followed later
+#     by `integrate` — which also catches a backslash-newline between them, a
+#     `bash -c "…"` string, a `$( … )` or backticks, and a second integrate; or
+#   * a word ending in queue.sh has a verb slot assembled at run time: an
+#     expansion (`$V`, `$'…'`), a backtick or a glob there, or no verb at all
+#     with an `xargs` in the command to supply one.
+# An integrate reached through a name that is not queue.sh (a symlink, alias,
+# function, or an `eval` of text assembled at run time) is NOT seen —
+# DEFERRED: AB#649.
+_QP='[Qq][Uu][Ee][Uu][Ee].[Ss][Hh]'
+_IP='[Ii][Nn][Tt][Ee][Gg][Rr][Aa][Tt][Ee]'
 printf -v _joined '%s ' ${tokens[@]+"${tokens[@]}"}
-case "$cmd" in
-  *queue.sh*integrate*) ;;
-  *) case "$_joined" in *queue.sh*integrate*) ;; *) exit 0 ;; esac ;;
-esac
+_detected=0
+# shellcheck disable=SC2254  # the patterns are the case-insensitive spellings, by design
+case "$cmd" in *$_QP*$_IP*) _detected=1 ;; esac
+# shellcheck disable=SC2254
+case "$_joined" in *$_QP*$_IP*) _detected=1 ;; esac
+# _real: a word ending in queue.sh, followed later by the WORD integrate — an
+# actual invocation, as opposed to a mention. Only a real invocation may consume
+# the Operator's authorization (a grep or a commit message must not burn it).
+_real=0
+_xargs=0
+for _t in ${tokens[@]+"${tokens[@]}"}; do
+  case "$_t" in xargs|*/xargs) _xargs=1 ;; esac
+done
+_n=${#tokens[@]}
+_i=0
+while [ "$_i" -lt "$_n" ]; do
+  # shellcheck disable=SC2254
+  case "${tokens[$_i]}" in
+    *$_QP)
+      _j=$((_i + 1))
+      while [ "$_j" -lt "$_n" ]; do
+        case "${tokens[$_j]}" in -*) _j=$((_j + 1)) ;; *) break ;; esac
+      done
+      _v="${tokens[$_j]:-}"
+      case "$_v" in
+        ''|'&&'|'||'|';'|'|'|'&') [ "$_xargs" -eq 1 ] && _detected=1 ;;
+        *'$'*|*'`'*|*'*'*|*'?'*|*'['*) _detected=1 ;;
+      esac
+      _k=$((_i + 1))
+      while [ "$_k" -lt "$_n" ]; do
+        case "${tokens[$_k]}" in $_IP) _real=1; _detected=1 ;; esac
+        _k=$((_k + 1))
+      done
+      ;;
+  esac
+  _i=$((_i + 1))
+done
+[ "$_detected" -eq 1 ] || exit 0
 
 # _simple_integrate — is the WHOLE command exactly one bare
-#   [FORGE_*=VALUE …] [bash|sh] <path>/queue.sh [-flags …] integrate [args …]
+#   [PREFIX=VALUE …] [bash|sh] <path>/queue.sh [-flags …] integrate [args …]
 # ? The one parser for "the bare shape": the gate requires it of every detected
-# integrate, and the Operator's authorization covers only it. Sets _qidx/_qtok.
-# A NAME=VALUE prefix is allowed only for NAME matching ^FORGE_[A-Z0-9_]*$ and a
-# value without `$` or backticks.
+# integrate, and the Operator's authorization covers only it. Sets _qtok, and
+# _prefixes (the accepted prefix names, space-separated).
+# A PREFIX is allowed only from _INERT_PREFIXES (see the header for why each is
+# inert) and only with a value without `$` or backticks.
 # Refused: separators (&& || ; | &), a newline (so a backslash-newline), a
 # comment (#), $( ) / backticks / <( ) / >( ), groups and brackets, shell
 # keywords, cd/pushd/popd and every command-running builtin or wrapper
 # (env, command, builtin, exec, eval, source, xargs, time, nohup, sudo, …),
 # any launcher flag, a second queue.sh word or a second `integrate`.
-_qidx=-1
 _qtok=""
-_FORGE_PREFIX_RE='^FORGE_[A-Z0-9_]*$'
+_prefixes=""
+_INERT_PREFIXES=' FORGE_QUEUE_CONTAINMENT FORGE_QUEUE_MAX_BATCH FORGE_QUEUE_LOCK_TRIES '
 _simple_integrate() {
-  local t k=0 q=-1 n=${#tokens[@]} i j c=0
+  local t k=0 q=-1 n=${#tokens[@]} i j c=0 name
+  _prefixes=""
   # shellcheck disable=SC2016  # literal $( and backtick are what is matched
   case "$cmd" in *'$('*|*'`'*|*'<('*|*'>('*|*'
 '*) return 1 ;; esac
@@ -211,12 +266,15 @@ _simple_integrate() {
   while [ "$k" -lt "$q" ]; do
     case "${tokens[$k]}" in
       *=*)
-        # Only the forge's own FORGE_* settings: any other prefix (GIT_DIR,
+        # Only the queue's inert tuning settings. Every other name — GIT_*,
         # BASH_ENV, ENV, PATH, HOME, CDPATH, SHELLOPTS, BASHOPTS, IFS, LD_*,
-        # DYLD_*, …) can change which repository queue.sh merges or which code
-        # it runs. And no expansion in the value.
-        [[ "${tokens[$k]%%=*}" =~ $_FORGE_PREFIX_RE ]] || return 1
+        # DYLD_*, and the steering FORGE_* settings — can change which
+        # repository queue.sh merges, where it lands, or which gate it runs.
+        # And no expansion in the value.
+        name="${tokens[$k]%%=*}"
+        case "$_INERT_PREFIXES" in *" $name "*) ;; *) return 1 ;; esac
         case "${tokens[$k]#*=}" in *'$'*|*'`'*) return 1 ;; esac
+        _prefixes="$_prefixes${_prefixes:+ }$name"
         ;;
       bash|sh|/bin/bash|/bin/sh|/usr/bin/bash) [ $((k + 1)) -eq "$q" ] || return 1 ;;
       *) return 1 ;;
@@ -228,7 +286,6 @@ _simple_integrate() {
     case "${tokens[$j]}" in -*) j=$((j + 1)) ;; *) break ;; esac
   done
   [ "${tokens[$j]:-}" = integrate ] || return 1
-  _qidx=$q
   _qtok="${tokens[$q]}"
   return 0
 }
@@ -326,13 +383,16 @@ _utc_epoch() {
   printf '%s' $(((era * 146097 + doe - 719468) * 86400 + hh * 3600 + mi * 60 + ss))
 }
 
-# _consume_override — on ANY integrate: claim whatever sits at the override path
-# by rename (never follows a symlink; of two concurrent integrations only one
-# rename succeeds), judge it ONLY from the claimed entry, delete it. Sets
-# ov_status none|ok|refused, ov_why, ov_reason.
+# _consume_override — on a REAL integrate invocation (_real): claim whatever sits
+# at the override path by rename (never follows a symlink; of two concurrent
+# integrations only one rename succeeds), judge it ONLY from the claimed entry,
+# delete it. Sets ov_status none|ok|refused, ov_why, ov_reason, and
+# ov_shape_spent=1 when an otherwise VALID authorization was refused only
+# because the command was not the bare shape (so the Operator can be told).
 ov_status=none
 ov_why=""
 ov_reason=""
+ov_shape_spent=0
 _consume_override() {
   local f="$OVERRIDE_FILE" claimed gate repo expires exp now size want
   [ -n "${HOME:-}" ] || return 0
@@ -401,11 +461,13 @@ _consume_override() {
   fi
   if ! _simple_integrate; then
     ov_why="an authorization covers exactly ONE simple integrate command (no separators, loops, conditionals or substitutions)"
+    ov_shape_spent=1
     return 0
   fi
   ov_status=ok
 }
-_consume_override
+# A mention (a grep, a commit message) is refused below but never consumes it.
+[ "$_real" -eq 1 ] && _consume_override
 
 _log_path="${merge_top:-${src:-$cwd}}"
 
@@ -425,9 +487,21 @@ Run the integrate as its own Bash call, from the repository directory:
 
 Nothing else in that second call: no &&, ;, |, &, ( ) or { } groups, \$( ) or
 backticks, comments or line continuations. A bash/sh launcher is fine, and so
-are FORGE_*=value prefixes (no other environment prefix, no \$ in the value).
+are the inert prefixes${_INERT_PREFIXES% } (=value, no \$ in it;
+they trigger a confirmation prompt). No other environment prefix is accepted.
 (No Operator authorization applies to this refusal.)
+
+If you are only MENTIONING it (a search, a message), not running it: use
+git commit -F <file>, or a pattern like queue[.]sh.
 EOF
+  if [ "$ov_shape_spent" -eq 1 ]; then
+    cat >&2 <<EOF
+
+NOTE for the Operator: a VALID runtime-currency authorization was present and
+has been CONSUMED by this refused command (it covers one bare integrate only).
+Create a new one after the integrate is re-run as its own command.
+EOF
+  fi
   exit 2
 fi
 
@@ -437,6 +511,13 @@ if [ "$verdict" -eq 0 ]; then
   if [ "$ov_status" != none ]; then
     hook_log_event override-unused "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
       "repo $_log_path: authorization consumed unused (runtime current${ov_why:+; $ov_why})" "$cmd"
+  fi
+  # An inline prefix makes the command miss the settings' permissions.ask entries
+  # for integrate (they match on the command's prefix), so restore the human
+  # confirmation here.
+  if [ -n "$_prefixes" ]; then
+    jq -nc --arg r "queue.sh integrate with environment prefix(es) $_prefixes for $_log_path — confirm this merge." \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
   fi
   exit 0
 fi

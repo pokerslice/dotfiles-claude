@@ -104,6 +104,7 @@ hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an Ope
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an expired authorization is not honoured
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an authorization that is too long-lived, malformed, misdirected or not a file is refused and consumed
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: one authorization admits exactly one simple integrate command
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: a mere mention of the integrate is refused without consuming the authorization
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an authorization created while the runtime is current does not linger
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: a bypass that cannot be recorded is not honoured, and a mode-000 log is repaired
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: the agent cannot create its own bypass authorization

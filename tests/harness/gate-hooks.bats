@@ -1779,8 +1779,25 @@ BASH_ENV=/x bash scripts/forge/queue.sh integrate
 PATH=/x:\$PATH bash scripts/forge/queue.sh integrate
 HOME=$SRC bash scripts/forge/queue.sh integrate
 FORGE_QUEUE_GATE=\$HOME/bar bash scripts/forge/queue.sh integrate
+bash scripts/forge/QUEUE.sh integrate
+V=integrate; bash scripts/forge/queue.sh \$V
+bash scripts/forge/queue.sh \$V
+bash scripts/forge/queue.sh \$'\\x69ntegrate'
+echo integrate | xargs bash scripts/forge/queue.sh
+FORGE_CONFIG=/x bash scripts/forge/queue.sh integrate
+FORGE_REMOTE=evil bash scripts/forge/queue.sh integrate
+FORGE_PLATFORM=mock bash scripts/forge/queue.sh integrate
+FORGE_GITHUB_REPO=o/r bash scripts/forge/queue.sh integrate
+FORGE_AZDO_ORG=x bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_GATE=true bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_GATE_FILE=/x bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_GATE_ENV=X bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_MERGE_BUILDER=/x bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_STATE=/x bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_REPO=/x bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_BASE=release bash scripts/forge/queue.sh integrate
 CMDS
-  [ "$n" -eq 27 ]
+  [ "$n" -eq 44 ]
   # a backslash-newline between queue.sh and integrate is still detected, and refused
   run currency_hook "$SRC" $'bash scripts/forge/queue.sh \\\nintegrate'
   echo "status=$status output=$output"
@@ -1804,23 +1821,40 @@ CMDS
   [ "$status" -eq 2 ]
   [[ "$output" == *"origin/main of $SRC"* ]]
   local c n=0
+  # no prefix: allowed with NO hook answer (the settings' ask rules apply)
   while IFS= read -r c; do
     [ -n "$c" ] || continue
     n=$((n + 1))
     run currency_hook "$WORK/wt" "$c"
     echo "cmd=$c status=$status output=$output"
     [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
   done <<'CMDS'
 bash scripts/forge/queue.sh integrate
-FORGE_QUEUE_CONTAINMENT=throwaway-home bash scripts/forge/queue.sh integrate
 ./scripts/forge/queue.sh integrate
 CMDS
-  [ "$n" -eq 3 ]
+  [ "$n" -eq 2 ]
+  # an inert prefix: allowed, but the hook itself ASKS, naming the prefix(es)
+  n=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    run currency_hook "$WORK/wt" "$c"
+    echo "cmd=$c status=$status output=$output"
+    [ "$status" -eq 0 ] || return 1
+    [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ] || return 1
+    [[ "$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$output")" == *FORGE_QUEUE_* ]] || return 1
+  done <<'CMDS'
+FORGE_QUEUE_CONTAINMENT=throwaway-home bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_MAX_BATCH=2 FORGE_QUEUE_LOCK_TRIES=5 bash scripts/forge/queue.sh integrate
+CMDS
+  [ "$n" -eq 2 ]
   # an exported CDPATH (that would point scripts/forge at the source) changes nothing
   export CDPATH="$WORK/nowhere:$SRC"
   run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
+  [ -z "$output" ]
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -2041,6 +2075,7 @@ CMDS
     echo "cmd=$c status=$status output=$output"
     [ "$status" -eq 2 ] || return 1
     [[ "$output" == *"exactly ONE simple integrate"* ]] || return 1
+    [[ "$output" == *"has been CONSUMED by this refused command"* ]] || return 1
     [ ! -e "$(OVR)" ] || return 1
   done <<'CMDS'
 bash scripts/forge/queue.sh integrate; bash scripts/forge/queue.sh integrate
@@ -2057,6 +2092,33 @@ CMDS
   run currency_hook "$SRC" "FORGE_QUEUE_CONTAINMENT=throwaway-home $INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-711: a mere mention of the integrate is refused without consuming the authorization" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _override_file runtime-currency "kept for the real merge" 600
+  local c n=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    run currency_hook "$SRC" "$c"
+    echo "cmd=$c status=$status output=$output"
+    [ "$status" -eq 2 ] || return 1
+    [[ "$output" == *"queue[.]sh"* ]] || return 1        # the mention hint
+    [ -f "$(OVR)" ] || return 1                           # NOT consumed
+  done <<'CMDS'
+git commit -m "docs: run bash scripts/forge/queue.sh integrate from the repo"
+cat scripts/forge/queue.sh | grep -c "queue.sh integrate"
+CMDS
+  [ "$n" -eq 2 ]
+  run grep -c '"event":"override' "$LOG"; [ "$output" = "0" ]
+  # ...and the real invocation that follows still finds it
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ ! -e "$(OVR)" ]
 }
 
 # @falsifies hook:gate-runtime-currency
