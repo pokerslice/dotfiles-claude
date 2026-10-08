@@ -128,6 +128,14 @@ is an unauditable self-grant (`board-ops.md` § Modes). So a gated repo must onb
 into **board** or **file** mode; only an ungated repo may stay ephemeral. State this
 to the operator and STOP for a mode choice rather than defaulting.
 
+**A mock board still declares a component.** For `BOARD_PLATFORM=mock`, write
+`AZDO_COMPONENT=<name>` and `AZDO_COMPONENT_ID=<id>` into `board.env` — the
+keys `scripts/boards/mock.sh` reads (`board.env.mock.example` does not list them).
+The mock stamps a component on new items only when one is configured (AB#665),
+and the drain's batch-belongs check (drain SKILL.md §0 step 6) fails closed on an
+unset component — so a mock board onboarded without one cannot pass that check,
+and every batch would have to approve it as a deviation (LF PoC: two batches).
+
 ## 4. Delivery path — the forge port and the landing route (REQ-635)
 
 A drain **proposes** a change through the forge port, then **lands** it by the
@@ -190,11 +198,39 @@ State the consequence out loud before writing, exactly as in step 3. An unrecord
 delivery path is not "PR by default"; it is a per-drain improvisation, and each
 one is a different undeclared path onto the default branch.
 
+## 5. Requirement-mapped verification — prove the drain will accept the repo (REQ-636)
+
+The drain refuses governed work on a repo whose adoption check fails under its
+resolved posture (drain SKILL.md §0 step 4), and an undeclared profile resolves to
+the most governed one, `regulated` (step 2). Finding that out at the first drain
+preflight is too late — so onboarding runs the **harness copy** of the checker
+against the target before it finishes:
+
+```sh
+HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
+bash "$HARNESS/scripts/verify-requirement-adoption.sh" --repo <target>
+```
+
+- Exit **0** with `adopted: true` ⇒ done.
+- Otherwise STOP and give the operator the two honest options, never a third:
+  1. **Adopt now** — scaffold the manifest with `--print-manifest`, review it,
+     commit `.claude/requirements.json`, and annotate (`# @verifies REQ-N`) only
+     the tests that genuinely prove each requirement — the drain's annotation
+     audit (drain §2e item 4) will judge every tag;
+  2. **Declare a lower rung explicitly** — `"governance": "adopting"` (R1) in
+     `gate.json`, so adoption is `warn` and the gap is carried into every batch
+     gate, visibly.
+
+  Do not leave the posture implied and the manifest missing: that is a repo the
+  drain will refuse on its first run. (LF PoC: the first batch after onboarding
+  stopped at this check and needed an onboarding item, WI#20, before any work.)
+
 ## After onboarding
 
 The repo now has: `.claude/CLAUDE.md`, a self-protecting `.claude/gate.json` (if
-gated), a declared tracking mode, and a declared delivery path
-(`forge.env` + a recorded landing route). From here `/drain`, `/refine`, and
+gated), a declared tracking mode, a declared delivery path
+(`forge.env` + a recorded landing route), and a requirement-adoption result the
+drain will accept. From here `/drain`, `/refine`, and
 `/audit-board` operate on it exactly as they do on this repo. Do not commit secrets
 into any of these files — `board.env` by design holds only non-secret coordinates
 (org/project/component); local auth is `az login` (AAD), and the underlying board

@@ -165,7 +165,10 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    but the drain does not take that on trust: run `bash
    scripts/drain/check-batch-belongs.sh --items <ready-docs.json> --field
    <component-jq-path> --value <configured-component>` over the item **documents**
-   query_ready selected. Exit **3** = an item does not carry this repo's component
+   query_ready selected. `query_ready` prints bare ids, not documents: build
+   `<ready-docs.json>` by calling `bash "$BOARD" get_item <id>` for each id it
+   printed and collecting the results into one JSON array — never by reading a
+   board's store file directly. Exit **3** = an item does not carry this repo's component
    (a mismatch, or the field is unset — it **fails closed**) ⇒ a batch drawn from
    the wrong backlog is a **systemic** blocker (§3): stop before the §1 gate.
    `65` = could not compare, also stop.
@@ -278,6 +281,18 @@ nothing. Evidence returns in a ```completion-report``` block.
 3. The `security-reviewer` agent **whenever the diff touches a protected
    path** — trigger and base-vs-branch rule: `change-flow.md` §
    Protected-path trigger. Never by eye.
+4. **An annotation audit whenever the diff adds or changes a `@verifies`
+   line** (an added or removed diff line against the base that contains
+   `@verifies`).
+   The adoption checker (§0 step 4) counts any well-formed tag and cannot tell
+   whether the test proves the requirement, so the `reviewer` dispatch for such a
+   diff must classify **every added or changed tag** as GENUINE (its assertions
+   demonstrate the tagged Requirement's scenario), WEAK (supporting only) or
+   FORGED (does not demonstrate it), against the Requirement's Behavior. A
+   FORGED tag is **BLOCKING**; WEAK tags are untagged or justified in the
+   report. (LF PoC drain: a forged REQ-3 tag added in WI#11 survived three
+   review rounds and was found only by a dedicated audit, WI#20 — 1 forged and 8
+   weak out of 117.)
 
 Dispatch both review agents with **`isolation: worktree`** — a reviewer that
 checks a base-vs-branch claim by reverting a file or running `falsify.sh` writes
