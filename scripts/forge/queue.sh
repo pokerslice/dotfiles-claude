@@ -198,7 +198,9 @@
 #   3   refused — the queue declined to accept or to merge; nothing was landed
 #   4   integration finished with at least one change ejected
 #   64  usage error
-#   65  configuration error (fail closed)
+#   65  configuration error (fail closed) — including the GATE exiting 65: the
+#       host cannot run the bar (e.g. the pinned bats is missing, AB#661). That
+#       is not a verdict on any change: nothing is ejected, the unit stays queued.
 #   other non-zero: failure
 
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -1353,7 +1355,15 @@ _queue_gate_set() {
   rm -rf "$work"
   [ -n "$chome" ] && rm -rf "$chome"
 
-  if [ "$rc" -eq 0 ]; then verdict="pass"; else verdict="fail"; fi
+  # Exit 65 from the gate is the gate saying the HOST cannot run it (a missing or
+  # mismatched pinned tool — AB#661), not that the change is red. Recording it as
+  # `fail` would let attribution eject a good change for a host fault — the
+  # false-negative class AB#594 already hit once. It is recorded as what it is.
+  case "$rc" in
+    0)  verdict="pass" ;;
+    65) verdict="config-error" ;;
+    *)  verdict="fail" ;;
+  esac
   _queue_record_gate "$purpose" "$ids" "$base" "$tip" "$verdict"
   if [ "$rc" -eq 0 ]; then
     # The GATED TIP goes back to the caller on stdout. The staleness check must
@@ -1363,7 +1373,14 @@ _queue_gate_set() {
     printf '%s\n' "$tip"
     return 0
   fi
+  [ "$rc" -eq 65 ] && return 65
   return 1
+}
+
+# _queue_gate_config_error <id>... — the loud stop for a gate that exited 65.
+_queue_gate_config_error() {
+  _queue_announce "gate configuration error — nothing ejected, fix the host and re-run"
+  _queue_announce "the mandatory gate exited 65 for [$*]: the HOST cannot run the bar (see the gate output above); [$*] stays queued and no outcome was recorded against it"
 }
 
 # _queue_record_gate — the ledger entry. It records the gate COMMAND, not just
@@ -1452,6 +1469,13 @@ _queue_finish() {
 # <failure-code> is the code that condemned the CURRENT set (1 gate red, 3 the
 # set does not combine), so the ejection record names the real reason rather
 # than assuming one.
+#
+# A re-gate that exits 65 (gate configuration error, AB#661) STOPS the narrowing:
+# a host that cannot run the bar says nothing about either half, so blaming the
+# half it happened on would eject an innocent. It sets _QUEUE_GATE_CONFIG_ERROR
+# rather than returning non-zero, so integrate's `set -e` semantics around this
+# call are unchanged; integrate reads the flag and exits 65.
+_QUEUE_GATE_CONFIG_ERROR=0
 _queue_attribute() {
   local base="$1" code="$2"; shift 2
   local n=$#
@@ -1481,12 +1505,14 @@ _queue_attribute() {
   # machine-readable answer and nothing else may land in it.
   rc=0
   _queue_gate_set attribution "$base" "${left[@]}" >/dev/null || rc=$?
+  if [ "$rc" -eq 65 ]; then _QUEUE_GATE_CONFIG_ERROR=1; return 0; fi
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${left[@]}"
     return 0
   fi
   rc=0
   _queue_gate_set attribution "$base" "${right[@]}" >/dev/null || rc=$?
+  if [ "$rc" -eq 65 ]; then _QUEUE_GATE_CONFIG_ERROR=1; return 0; fi
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${right[@]}"
     return 0
@@ -1833,6 +1859,16 @@ integrate() {
     local gated_tip=""
     gated_tip="$(_queue_gate_set unit "$base" "${unit[@]}")" || rc=$?
 
+    # Gate exit 65 = the host cannot run the bar (AB#661): a configuration
+    # error, never an ejection. The unit goes back to queued untouched and the
+    # run stops — re-gating on the same host would only fail the same way.
+    if [ "$rc" -eq 65 ]; then
+      _queue_mark queued "${unit[@]}"
+      _queue_gate_config_error "${unit[@]}"
+      _queue_unlock
+      return 65
+    fi
+
     if [ "$rc" -ne 0 ]; then
       _queue_mark queued "${unit[@]}"
       local before_depth after_depth
@@ -1840,6 +1876,11 @@ integrate() {
       _queue_attribute "$base" "$rc" "${unit[@]}"
       after_depth="$(_queue_jq -r '.entries | length')"
       ejected=$((ejected + before_depth - after_depth))
+      if [ "$_QUEUE_GATE_CONFIG_ERROR" -eq 1 ]; then
+        _queue_gate_config_error "${unit[@]}"
+        _queue_unlock
+        return 65
+      fi
       continue
     fi
 

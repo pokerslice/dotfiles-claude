@@ -621,6 +621,7 @@ governed artifact by default, not an environment variable.
 | `3` | `enqueue` refused the change | the reason is on stderr; back to 2c |
 | `4` | integration finished with **ejections** | read `outcomes`; every `rejected` id is **NOT delivered** |
 | `64`/`65` | usage / the tracked gate artifact is missing or malformed (fail closed) | STOP and hand the step to the operator |
+| `65` (from the **gate**) | gate configuration error: the gate itself exited 65 because the **host** cannot run the bar — e.g. `verification-bar.sh` found no bats, or not the pinned version (AB#661). The unit stays **queued**, nothing is ejected or recorded as rejected, and `gate_runs[]` records verdict `config-error` | **systemic** (like a red base): STOP and hand to the operator to fix the host, then re-run `integrate`. Still read `outcomes` for anything an earlier round of the same run landed or ejected |
 
 **An ejected change is never written back as delivered.** The queue records
 `{"outcome":"rejected","reason":…}` against the work item id and deliberately
@@ -643,6 +644,17 @@ between changes and there is no single offender: the queue says so and
 **degrades to serialized**, which localizes it to the change that actually
 cannot go on top. That degradation is announced and written into the queue
 state — never left for a reader to infer from behaviour.
+
+A gate that exits **65** is not a failing batch: it is the host saying it
+cannot run the bar (AB#661), which says nothing about any change. The queue
+does not narrow it, ejects nothing, returns the unit to `queued` and stops with
+exit 65 (§ Exit codes) — the same refusal whether it happens on the unit's own
+gate or on a narrowing re-gate. A gate must therefore reserve 65 for host
+faults: the tracked bar exits 65 only from its own bats-version check and maps
+every failing step to 1, because those steps run the tree's own code and a tree
+must not be able to turn its red into "left queued". An OVERRIDE gate that
+passes a tree-controlled exit status straight through does not have that
+property.
 
 ## Verification tiers (AB#540)
 

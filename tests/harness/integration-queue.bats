@@ -978,6 +978,109 @@ JSON
 }
 
 # ---------------------------------------------------------------------------
+# AB#661 — gate exit 65 is a CONFIGURATION error, never an ejection
+# ---------------------------------------------------------------------------
+# The bar exits 65 when the HOST cannot run it (no bats, or not the pinned
+# version). That is not a verdict on any change, so the queue must not eject,
+# must not narrow, and must leave the unit queued.
+
+# _write_gate_cfg <multi-exit> <single-exit> — a counting gate that exits
+# <multi-exit> for a unit of more than one change and <single-exit> otherwise.
+_write_gate_cfg() {
+  cat >"$TMP/gate-cfg.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s|%s|%s\n' "\$FORGE_QUEUE_UNIT" "\$FORGE_QUEUE_BASE" "\$FORGE_QUEUE_GATED_TIP" >>"\$GATE_LOG"
+count=0
+for _ in \$FORGE_QUEUE_UNIT; do count=\$((count + 1)); done
+[ "\$count" -gt 1 ] && exit $1
+exit $2
+EOF
+  chmod +x "$TMP/gate-cfg.sh"
+}
+
+@test "AB#661: a gate exiting 65 is a config error and the change stays queued with nothing ejected" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _write_gate_cfg 65 65
+
+  run env FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  grep -qF "gate configuration error — nothing ejected, fix the host and re-run" <<<"$output"
+  ! grep -q "EJECTED" <<<"$output"
+  # No outcome of any kind — in particular not `rejected`.
+  [ "$(bash "$QUEUE" outcomes | jq 'length')" -eq 0 ]
+  # Still queued, in the queued state, proposal untouched.
+  [ "$(jq -r '.entries | length' "$FORGE_QUEUE_STATE")" -eq 1 ]
+  [ "$(jq -r '.entries[0].state' "$FORGE_QUEUE_STATE")" = "queued" ]
+  [ "$(jq -r --arg id "$ids" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+  # The ledger records the run honestly, as a config error, not a fail.
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "config-error" ]
+
+  # The lock was released: once the host is fixed, the same change integrates.
+  run bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(outcome_for "$ids")" = "merged" ] || [ "$(outcome_for "$ids")" = "enqueued" ]
+}
+
+@test "AB#661: a batch of two whose gate exits 65 is not narrowed and nobody is blamed" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+  _write_gate_cfg 65 65
+
+  run env FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  # One execution, no narrowing re-gates.
+  [ "$(gate_executions)" -eq 1 ]
+  ! grep -q "narrowing to attribute it" <<<"$output"
+  ! grep -q "EJECTED" <<<"$output"
+  [ "$(bash "$QUEUE" outcomes | jq 'length')" -eq 0 ]
+  [ "$(jq -r '[.entries[] | select(.state == "queued")] | length' "$FORGE_QUEUE_STATE")" -eq 2 ]
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "config-error" ]
+}
+
+@test "AB#661: a narrowing re-gate exiting 65 stops attribution and ejects nobody" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  enqueue_all $ids
+  # The batch is red (exit 1), then the host breaks: the narrowing re-gate exits 65.
+  _write_gate_cfg 1 65
+
+  run env FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  # The batch gate plus ONE re-gate — the 65 stopped the narrowing there.
+  [ "$(gate_executions)" -eq 2 ]
+  grep -qF "gate configuration error — nothing ejected, fix the host and re-run" <<<"$output"
+  ! grep -q "EJECTED" <<<"$output"
+  [ "$(bash "$QUEUE" outcomes | jq '[.[] | select(.outcome == "rejected")] | length')" -eq 0 ]
+  [ "$(jq -r '[.entries[] | select(.state == "queued")] | length' "$FORGE_QUEUE_STATE")" -eq 2 ]
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail,config-error" ]
+}
+
+@test "AB#661: guard - a gate exiting 1 still ejects as a failed change" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _write_gate_cfg 1 1
+
+  run env FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 4 ]
+  grep -q "EJECTED ${ids}" <<<"$output"
+  [ "$(outcome_for "$ids")" = "rejected" ]
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail" ]
+}
+
+# ---------------------------------------------------------------------------
 # What the gate WAS, and what it could see
 # ---------------------------------------------------------------------------
 

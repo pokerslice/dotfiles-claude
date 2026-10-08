@@ -185,6 +185,12 @@ Exit `3` is distinct from `2` on purpose: `2` says *the platform cannot do this*
 caller to go look for a missing feature when the real answer is "your change is
 red".
 
+The integration queue (`scripts/forge/queue.sh`) reuses this vocabulary, and
+gives `65` one more source: its **gate** exiting 65 is a configuration error of
+the host that runs the gate (e.g. the pinned bats is missing — AB#661), never a
+verdict on a change. The queue ejects nothing, leaves the unit queued and exits
+65 (change-flow.md § The integration queue).
+
 Exit `2` is reserved in the same way the board port reserves it: it means "this
 platform cannot express this operation", and an adapter must return it rather
 than faking a result. **An adapter never reports success without performing the
