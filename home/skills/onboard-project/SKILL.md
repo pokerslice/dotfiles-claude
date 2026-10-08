@@ -140,8 +140,11 @@ operator-approved deviation from the skill.)
 
 **Protect the tracking and delivery declarations.** `board.env` decides which
 board — and, for the mock, which state file — the drain claims from and writes
-back to, and `forge.env` decides how changes land. Add both to `gate.json`
-`protected` in step 2, so redirecting either needs a work item and review.
+back to, and `forge.env` decides how changes land. Protect both — but mind the
+order, because `gate.json` protects itself and `gate-tracked-edit.sh` has no
+bootstrap exemption: write `board.env` (step 3) and `forge.env` (step 4)
+**first**, and add both to `protected` as the **last onboarding write** to
+`gate.json`. From then on, redirecting either needs a work item and review.
 
 ## 4. Delivery path — the forge port and the landing route (REQ-635)
 
@@ -227,7 +230,10 @@ Branch on the exit status **and** `.adopted`, never on one alone:
   will be BLOCKED by it** (drain SKILL.md §0 step 4) — and offer *adopt now*
   (below).
 - **Exit 3** (adoption incomplete under `adoption: enforce`, i.e. the operator
-  chose R2/R3 in step 2) ⇒ STOP with two options, never a third:
+  chose R2/R3 in step 2) ⇒ STOP. Read the named findings first: a malformed,
+  ambiguous or unreadable manifest is **fixed**, never overridden — option 2
+  below is offered only when every finding is a missing trace. Then two options,
+  never a third:
   1. **Adopt now** — scaffold with `--print-manifest`, review it, commit
      `.claude/requirements.json`, and annotate (`# @verifies REQ-N`) only the
      tests that genuinely prove each requirement — the drain's annotation audit
@@ -238,7 +244,10 @@ Branch on the exit status **and** `.adopted`, never on one alone:
      pattern) and still blocks `--auto`. **Never lower the whole rung here**:
      dropping to `adopting` would also relax coverage, landing, batch approval
      and runtime currency, and a profile-sourced value reports no deviation at
-     all.
+     all. This is the one operator-decided exception to step 2's "do not reach
+     for an override during onboarding". `gate.json` is self-protected by this
+     point, so make the edit under a tracked work item's context
+     (`.claude/wi-context.json`), never with `CLAUDE_GATE_OVERRIDE`.
 - **Any other status** (64 usage, 65 could not determine, 127 missing, a crash)
   ⇒ a plain STOP — fix the cause and re-run; never read it as "not adopted" and
   never offer the options above.
