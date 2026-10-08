@@ -576,7 +576,10 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
     `FORGE_QUEUE_GATE` for that suite. (The env-leak itself is filed as a
     queue-code follow-up; this note keeps the operator's gate out of the trap
     meanwhile.)
-- `FORGE_QUEUE_BATCHING=off` forces `serialized`. `FORGE_QUEUE_MAX_BATCH`
+- `FORGE_QUEUE_BATCHING=off` forces `serialized` — an Operator setting: the
+  runtime-currency hook refuses it as an inline prefix on the integrate (only
+  `FORGE_QUEUE_CONTAINMENT`, `FORGE_QUEUE_MAX_BATCH` and
+  `FORGE_QUEUE_LOCK_TRIES` are accepted inline). `FORGE_QUEUE_MAX_BATCH`
   caps a harness batch (default 8). `FORGE_QUEUE_STRATEGY` defaults to squash.
 - `FORGE_QUEUE_STATE` overrides the state file's location.
   `FORGE_QUEUE_LOCK_TRIES` (default 3000 ≈ 10 min, 0.2s apart) is how long a

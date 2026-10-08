@@ -398,10 +398,13 @@ drain's **host-valid** bar (it selects `bats --jobs` vs serial by detecting
 the gate's cwd is the *prospective merged tree* — a bare relative path would run
 the tree's copy, which a change could rewrite to `exit 0` and neuter the very
 bar that judges it (AB#594 security review, F1). Setting `FORGE_QUEUE_GATE` is
-now an **override** the queue announces loudly and records; if you do, `export`
-it (never inline) and keep it host-valid. Invoke the integrate command
-**exactly** as spelled here — permission matching is prefix-based on the
-literal string. Nothing else may land — `validate-config.sh` fails the build on
+an **override** the queue announces loudly and records, and it is the
+**Operator's** step, done in their own terminal — an agent session cannot do it
+(an export does not persist across Bash calls, and the runtime-currency hook
+refuses a gate-steering prefix on the integrate; `change-flow.md` § Publishing).
+Invoke the integrate command **exactly** as spelled here, as its own Bash call
+from the repository directory; the hook asks for confirmation on every allowed
+integrate. Nothing else may land — `validate-config.sh` fails the build on
 any other call site. Commands, modes and the queue's configuration: `change-flow.md`
 §§ Publishing, The integration queue. `--base` is **required** and never empty —
 an unset `origin/HEAD` must STOP the step, not silently produce `--base ""`.
