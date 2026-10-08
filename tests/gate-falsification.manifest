@@ -94,6 +94,7 @@ hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: an emp
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the judgment needs no network
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a change that rewrites its own copy of the currency check does not decide the judgment
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the harness queue run from another harness worktree judges the cwd repository too
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a cd before the integrate moves the judged repository with it
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a queue.sh path the hook cannot resolve fails closed in a harness cwd
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: scope is the harness marker on the default branch, not a working-tree installer
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the projection list is the install.sh projection set, byte for byte

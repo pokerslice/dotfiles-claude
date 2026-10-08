@@ -44,7 +44,8 @@
 #    "expires":"YYYY-MM-DDTHH:MM:SSZ"}                  ($HOME/.claude/gate-override.json)
 #   * CONSUMED ON FIRST SIGHT: on ANY integrate — stale or current, honoured or
 #     not, symlink or regular file — it is renamed away (rename never follows a
-#     symlink) and deleted, and that is logged. So an authorization created while
+#     symlink) and deleted, and that is logged (best-effort: only an HONOURED
+#     bypass requires its record — see below). So an authorization created while
 #     the runtime was current cannot linger and cover a later stale merge.
 #   * honoured only when, read from the claimed file: it is a regular file of at
 #     most 4 KB, the gate matches, "repo" is the repository being merged, the
@@ -169,24 +170,68 @@ done
 # Resolved by git path lookup only; no code from either is executed. A token the
 # hook cannot resolve to a real directory (`~/…` is expanded; `$VAR/…` cannot
 # be) is remembered: with a harness cwd it is a refusal, never a pass.
+#
+# _resolve_dir <word> <base> — the directory a shell word names, or non-zero when
+# the hook cannot know it (a `$` expansion, a nonexistent path).
+# shellcheck disable=SC2088  # a LITERAL leading ~ in the word is what is matched
+_resolve_dir() {
+  local w="$1" b="$2" d
+  case "$w" in
+    *'$'*|*'`'*) return 1 ;;
+    '~')   d="${HOME:-}" ;;
+    '~/'*) d="${HOME:-}/${w#\~/}" ;;
+    /*)    d="$w" ;;
+    *)     d="$b/$w" ;;
+  esac
+  [ -n "$d" ] && [ -d "$d" ] || return 1
+  printf '%s' "$d"
+}
+
+# A `cd`/`pushd` earlier in the same command moves the directory queue.sh runs
+# in — and so the repository it merges. Follow it; one the hook cannot resolve
+# makes the merged repository unknown.
+eff="$cwd"
+cd_unresolved=""
+_k=0
+while [ "$_k" -lt "$_qidx" ]; do
+  # only in command position: first word, or right after a separator
+  _prev=';'
+  [ "$_k" -gt 0 ] && _prev="${tokens[$((_k - 1))]}"
+  case "$_prev" in '&&'|'||'|';'|'|'|'&') ;; *) _k=$((_k + 1)); continue ;; esac
+  case "${tokens[$_k]}" in
+    cd|pushd)
+      _a="${tokens[$((_k + 1))]:-}"
+      case "$_a" in
+        ''|'&&'|'||'|';'|'|'|'&') _a='~' ;;
+        -*) cd_unresolved="$_a" ;;
+      esac
+      if [ -z "$cd_unresolved" ]; then
+        _d="$(_resolve_dir "$_a" "$eff")" && eff="$_d" || cd_unresolved="$_a"
+      fi
+      ;;
+  esac
+  _k=$((_k + 1))
+done
+
 _qdir=""
-# shellcheck disable=SC2088  # a LITERAL leading ~/ in the token is what is matched
 case "$_qtok" in
-  queue.sh) _qdir="$cwd" ;;
-  *'$'*)    _qdir="" ;;
-  '~/'*)    _qdir="$(dirname -- "${HOME:-}/${_qtok#\~/}")" ;;
-  /*)       _qdir="$(dirname -- "$_qtok")" ;;
-  *)        _qdir="$cwd/$(dirname -- "$_qtok")" ;;
+  queue.sh) _qdir="$eff" ;;
+  *)        _qdir="$(_resolve_dir "$(dirname -- "$_qtok")" "$eff")" || _qdir="" ;;
 esac
 tok_top=""
-if [ -n "$_qdir" ] && [ -d "$_qdir" ]; then
+if [ -n "$_qdir" ]; then
   tok_top="$(_hook_git -C "$_qdir" rev-parse --show-toplevel 2>/dev/null)" || tok_top=""
 fi
-cwd_top="$(_hook_git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || cwd_top=""
+cwd_top="$(_hook_git -C "$eff" rev-parse --show-toplevel 2>/dev/null)" || cwd_top=""
+orig_top="$cwd_top"
+if [ "$eff" != "$cwd" ]; then
+  orig_top="$(_hook_git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || orig_top=""
+fi
 
 # The repository the queue MERGES is its cwd's (_queue_repo_root); the token's
 # only when the cwd is not in a repository at all.
 merge_top="${cwd_top:-$tok_top}"
+[ -n "$cd_unresolved" ] && merge_top=""
 
 judged=()
 for _r in "$tok_top" "$cwd_top"; do
@@ -195,7 +240,14 @@ for _r in "$tok_top" "$cwd_top"; do
   hook_is_harness "$_r" && judged+=("$_r")
 done
 unresolved=""
-if [ -z "$tok_top" ] && [ -n "$cwd_top" ] && hook_is_harness "$cwd_top"; then
+if [ -n "$cd_unresolved" ]; then
+  for _r in "$orig_top" "$tok_top"; do
+    if [ -n "$_r" ] && hook_is_harness "$_r"; then
+      unresolved="runtime currency could not be determined: the command changes directory to '$cd_unresolved', which the hook cannot resolve, before integrating"
+      break
+    fi
+  done
+elif [ -z "$tok_top" ] && [ -n "$cwd_top" ] && hook_is_harness "$cwd_top"; then
   unresolved="runtime currency could not be determined: the queue.sh path '$_qtok' does not resolve to a repository"
 fi
 
@@ -299,7 +351,8 @@ _consume_override() {
   fi
   if [ -L "$claimed" ] || [ ! -f "$claimed" ]; then
     # A symlink is unlinked, not followed; a FIFO or socket is never opened (it
-    # could hang the hook); a directory cannot be unlinked and is left, logged.
+    # could hang the hook); a directory cannot be unlinked and is left behind
+    # under the claimed name. Either way the authorization is refused.
     rm -f "$claimed" 2>/dev/null
     ov_why="override file is not a regular file"
     return 0

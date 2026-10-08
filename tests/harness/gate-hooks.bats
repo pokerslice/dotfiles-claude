@@ -1752,6 +1752,30 @@ OVR() { printf '%s' "$HOME/.claude/gate-override.json"; }
 }
 
 # @falsifies hook:gate-runtime-currency
+@test "REQ-710: a cd before the integrate moves the judged repository with it" {
+  _harness_fixture
+  _clone "$UP" "$WORK/other"
+  _advance_origin home/agents/a.md "agent v2"
+  git -C "$WORK/other" pull -q
+  _change_worktree "$WORK/other" "$WORK/wt"
+  # From the CURRENT source, cd into the stale-relative worktree, then integrate:
+  # queue.sh merges the worktree's repository, so that is what must be judged.
+  run currency_hook "$SRC" "cd $WORK/wt && $INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"origin/main of $WORK/wt"* ]]
+  # a cd the hook cannot resolve, from a harness, is undeterminable
+  run currency_hook "$SRC" 'cd "$WT" && bash scripts/forge/queue.sh integrate'
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"changes directory to"* ]]
+  # ...and a mere word "cd" that is not a command does not move anything
+  run currency_hook "$SRC" "echo cd /nowhere; $INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-runtime-currency
 @test "REQ-710: a queue.sh path the hook cannot resolve fails closed in a harness cwd" {
   _harness_fixture
   run currency_hook "$SRC" 'bash $HARNESS/scripts/forge/queue.sh integrate'
@@ -1944,9 +1968,10 @@ OVR() { printf '%s' "$HOME/.claude/gate-override.json"; }
 @test "REQ-711: one authorization admits exactly one simple integrate command" {
   _harness_fixture
   printf 'local hack\n' >>"$SRC/home/agents/a.md"
-  local c
+  local c n=0
   while IFS= read -r c; do
     [ -n "$c" ] || continue
+    n=$((n + 1))
     _override_file runtime-currency "one merge" 600
     run currency_hook "$SRC" "$c"
     echo "cmd=$c status=$status output=$output"
@@ -1961,6 +1986,7 @@ bash scripts/forge/queue.sh integrate $(echo x)
 if true; then bash scripts/forge/queue.sh integrate; fi
 bash scripts/forge/queue.sh integrate | cat
 CMDS
+  [ "$n" -eq 6 ]
   run grep -c '"event":"override"' "$LOG"; [ "$output" = "0" ]
   # ...while an env-prefixed single integrate IS one simple command
   _override_file runtime-currency "one merge" 600
