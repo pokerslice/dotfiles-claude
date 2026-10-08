@@ -1774,8 +1774,13 @@ bash scripts/forge/queue.sh integrate || true
 pushd $SRC && popd && bash scripts/forge/queue.sh integrate
 exec bash scripts/forge/queue.sh integrate
 bash -x scripts/forge/queue.sh integrate
+GIT_DIR=$SRC/.git bash scripts/forge/queue.sh integrate
+BASH_ENV=/x bash scripts/forge/queue.sh integrate
+PATH=/x:\$PATH bash scripts/forge/queue.sh integrate
+HOME=$SRC bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_GATE=\$HOME/bar bash scripts/forge/queue.sh integrate
 CMDS
-  [ "$n" -eq 22 ]
+  [ "$n" -eq 27 ]
   # a backslash-newline between queue.sh and integrate is still detected, and refused
   run currency_hook "$SRC" $'bash scripts/forge/queue.sh \\\nintegrate'
   echo "status=$status output=$output"

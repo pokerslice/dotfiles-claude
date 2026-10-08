@@ -22,9 +22,12 @@
 #     the source, and git must agree that prefix is a checkout's top. A git
 #     directory planted further down (<src>/home/.git) cannot move it;
 #   * BARE SHAPE ONLY (round 5). A detected integrate is allowed only when the
-#     WHOLE command is `[NAME=VALUE …] [bash|sh] <path>/queue.sh [-flags] integrate
-#     [args]` — no separators, pipes, background, groups, substitutions, comments,
-#     line continuations, cd/pushd/popd or command wrappers (env -C, exec, …).
+#     WHOLE command is `[FORGE_*=VALUE …] [bash|sh] <path>/queue.sh [-flags]
+#     integrate [args]` — no separators, pipes, background, groups, substitutions,
+#     comments, line continuations, cd/pushd/popd or command wrappers (env -C,
+#     exec, …). An environment prefix is allowed only for the forge's own
+#     FORGE_* settings, with no expansion in its value: GIT_*, BASH_ENV, ENV,
+#     PATH, HOME, CDPATH, IFS, LD_*/DYLD_* and every other name are refused.
 #     The hook does NOT follow `cd`: a shell tokenizer cannot do so faithfully
 #     (subshells, groups, `&`, `cd lnk && cd ..` resolving logically), so any
 #     other shape is refused with "integrate must run as its own command, from
@@ -83,9 +86,10 @@
 # BLIND SPOT: an integrate hidden in `bash -c '…'`, `eval`, a shell function or
 # an alias is not detected at all, so it is not gated — DEFERRED: AB#649.
 # ALSO OUT OF SCOPE HERE — DEFERRED: AB#721: rendered-settings drift at merge
-# time; a stall watchdog for this hook; BASH_ENV / ENV / PATH / GIT_* prefixes
-# on the integrate command; surfacing `override-unused` in /retro; a count guard
-# and a cmp on the sandbox allowWrite list; tamper-evidence wording for the log.
+# time; a stall watchdog for this hook; surfacing `override-unused` in /retro; a
+# count guard and a cmp on the sandbox allowWrite list; tamper-evidence wording
+# for the log. (Environment prefixes on the integrate are NOT deferred: only
+# FORGE_* names are accepted — see _simple_integrate.)
 #
 # Contract (Claude Code PreToolUse):
 #   stdin  — {"tool_name":"Bash","tool_input":{"command":"…"},"cwd":"…"}
@@ -166,9 +170,11 @@ case "$cmd" in
 esac
 
 # _simple_integrate — is the WHOLE command exactly one bare
-#   [NAME=VALUE …] [bash|sh] <path>/queue.sh [-flags …] integrate [args …]
+#   [FORGE_*=VALUE …] [bash|sh] <path>/queue.sh [-flags …] integrate [args …]
 # ? The one parser for "the bare shape": the gate requires it of every detected
 # integrate, and the Operator's authorization covers only it. Sets _qidx/_qtok.
+# A NAME=VALUE prefix is allowed only for NAME matching ^FORGE_[A-Z0-9_]*$ and a
+# value without `$` or backticks.
 # Refused: separators (&& || ; | &), a newline (so a backslash-newline), a
 # comment (#), $( ) / backticks / <( ) / >( ), groups and brackets, shell
 # keywords, cd/pushd/popd and every command-running builtin or wrapper
@@ -176,6 +182,7 @@ esac
 # any launcher flag, a second queue.sh word or a second `integrate`.
 _qidx=-1
 _qtok=""
+_FORGE_PREFIX_RE='^FORGE_[A-Z0-9_]*$'
 _simple_integrate() {
   local t k=0 q=-1 n=${#tokens[@]} i j c=0
   # shellcheck disable=SC2016  # literal $( and backtick are what is matched
@@ -203,7 +210,14 @@ _simple_integrate() {
   [ "$q" -ge 0 ] || return 1
   while [ "$k" -lt "$q" ]; do
     case "${tokens[$k]}" in
-      [A-Za-z_]*=*) ;;
+      *=*)
+        # Only the forge's own FORGE_* settings: any other prefix (GIT_DIR,
+        # BASH_ENV, ENV, PATH, HOME, CDPATH, SHELLOPTS, BASHOPTS, IFS, LD_*,
+        # DYLD_*, …) can change which repository queue.sh merges or which code
+        # it runs. And no expansion in the value.
+        [[ "${tokens[$k]%%=*}" =~ $_FORGE_PREFIX_RE ]] || return 1
+        case "${tokens[$k]#*=}" in *'$'*|*'`'*) return 1 ;; esac
+        ;;
       bash|sh|/bin/bash|/bin/sh|/usr/bin/bash) [ $((k + 1)) -eq "$q" ] || return 1 ;;
       *) return 1 ;;
     esac
@@ -410,8 +424,9 @@ Run the integrate as its own Bash call, from the repository directory:
   bash scripts/forge/queue.sh integrate             # the next, on its own
 
 Nothing else in that second call: no &&, ;, |, &, ( ) or { } groups, \$( ) or
-backticks, comments or line continuations. NAME=VALUE prefixes and a bash/sh
-launcher are fine. (No Operator authorization applies to this refusal.)
+backticks, comments or line continuations. A bash/sh launcher is fine, and so
+are FORGE_*=value prefixes (no other environment prefix, no \$ in the value).
+(No Operator authorization applies to this refusal.)
 EOF
   exit 2
 fi

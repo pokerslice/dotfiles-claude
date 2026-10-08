@@ -63,10 +63,14 @@ auto-mode classifier* — meets only the text scan and can write the file.
 
 **Which merges the gate judges.** A Bash command that names `queue.sh` and,
 later, `integrate` is treated as a merge-to-main call. It is allowed only in the
-**bare shape** — `[NAME=VALUE …] [bash|sh] <path>/queue.sh [-flags] integrate
+**bare shape** — `[FORGE_*=VALUE …] [bash|sh] <path>/queue.sh [-flags] integrate
 [args]`, the whole command and nothing else — run from the repository being
 merged: the session's working directory is the repository judged, and the
-`queue.sh` path must resolve inside it (no CDPATH, no expansion). The gate does
+`queue.sh` path must resolve inside it (no CDPATH, no expansion). An
+environment prefix is accepted only for the forge's own `FORGE_*` settings,
+with no `$` or backticks in its value; `GIT_*`, `BASH_ENV`, `ENV`, `PATH`,
+`HOME`, `CDPATH`, `IFS`, `LD_*`/`DYLD_*` and every other name could redirect
+which repository `queue.sh` merges or what it runs, and are refused. The gate does
 **not** follow `cd`; every other shape (separators, `&`, pipes, groups,
 substitutions, `cd`/`pushd`/`popd`, `env -C`, comments, line continuations, a
 second integrate) is refused with "integrate must run as its own command, from
