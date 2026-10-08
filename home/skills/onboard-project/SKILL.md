@@ -129,12 +129,19 @@ into **board** or **file** mode; only an ungated repo may stay ephemeral. State 
 to the operator and STOP for a mode choice rather than defaulting.
 
 **A mock board still declares a component.** For `BOARD_PLATFORM=mock`, write
-`AZDO_COMPONENT=<name>` and `AZDO_COMPONENT_ID=<id>` into `board.env` — the
-keys `scripts/boards/mock.sh` reads (`board.env.mock.example` does not list them).
-The mock stamps a component on new items only when one is configured (AB#665),
-and the drain's batch-belongs check (drain SKILL.md §0 step 6) fails closed on an
-unset component — so a mock board onboarded without one cannot pass that check,
-and every batch would have to approve it as a deviation (LF PoC: two batches).
+`AZDO_COMPONENT=<name>` and `AZDO_COMPONENT_ID=<id>` into `board.env` (the keys
+`scripts/boards/mock.sh` reads; `templates/board.env.mock.example` lists them),
+where `<id>` is an existing Component item on that mock board — otherwise the
+mock warns and skips the component link. The mock stamps a component on new
+items only when one is configured (AB#665), and the drain's batch-belongs check
+(drain SKILL.md §0 step 6) fails closed on an unset component — a **systemic
+STOP**, with no approval path. (LF PoC: two batches could only proceed under an
+operator-approved deviation from the skill.)
+
+**Protect the tracking and delivery declarations.** `board.env` decides which
+board — and, for the mock, which state file — the drain claims from and writes
+back to, and `forge.env` decides how changes land. Add both to `gate.json`
+`protected` in step 2, so redirecting either needs a work item and review.
 
 ## 4. Delivery path — the forge port and the landing route (REQ-635)
 
@@ -211,26 +218,42 @@ HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
 bash "$HARNESS/scripts/verify-requirement-adoption.sh" --repo <target>
 ```
 
-- Exit **0** with `adopted: true` ⇒ done.
-- Otherwise STOP and give the operator the two honest options, never a third:
-  1. **Adopt now** — scaffold the manifest with `--print-manifest`, review it,
-     commit `.claude/requirements.json`, and annotate (`# @verifies REQ-N`) only
-     the tests that genuinely prove each requirement — the drain's annotation
-     audit (drain §2e item 4) will judge every tag;
-  2. **Declare a lower rung explicitly** — `"governance": "adopting"` (R1) in
-     `gate.json`, so adoption is `warn` and the gap is carried into every batch
-     gate, visibly.
+Branch on the exit status **and** `.adopted`, never on one alone:
 
-  Do not leave the posture implied and the manifest missing: that is a repo the
-  drain will refuse on its first run. (LF PoC: the first batch after onboarding
-  stopped at this check and needed an onboarding item, WI#20, before any work.)
+- **Exit 0, `adopted: true`** ⇒ done.
+- **Exit 0, `adopted: false`** (the repo resolves to `adoption: warn` — e.g. the
+  default R1 `adopting` rung from step 2) ⇒ not a stop. Report the gap to the
+  operator — every interactive batch gate will carry it, and **any `--auto` drain
+  will be BLOCKED by it** (drain SKILL.md §0 step 4) — and offer *adopt now*
+  (below).
+- **Exit 3** (adoption incomplete under `adoption: enforce`, i.e. the operator
+  chose R2/R3 in step 2) ⇒ STOP with two options, never a third:
+  1. **Adopt now** — scaffold with `--print-manifest`, review it, commit
+     `.claude/requirements.json`, and annotate (`# @verifies REQ-N`) only the
+     tests that genuinely prove each requirement — the drain's annotation audit
+     (drain §2e item 4) will judge every tag;
+  2. **Override the one dial, as an explicit operator decision** — keep the
+     declared rung and add `"dials": { "adoption": "warn" }`. That is below the
+     profile, so it surfaces as a **deviation** at every batch gate (step 2's
+     pattern) and still blocks `--auto`. **Never lower the whole rung here**:
+     dropping to `adopting` would also relax coverage, landing, batch approval
+     and runtime currency, and a profile-sourced value reports no deviation at
+     all.
+- **Any other status** (64 usage, 65 could not determine, 127 missing, a crash)
+  ⇒ a plain STOP — fix the cause and re-run; never read it as "not adopted" and
+  never offer the options above.
+
+(LF PoC: no governance key, so the repo resolved to `regulated`; the first batch
+after onboarding stopped at this check and needed an onboarding item, WI#20,
+before any work.)
 
 ## After onboarding
 
 The repo now has: `.claude/CLAUDE.md`, a self-protecting `.claude/gate.json` (if
 gated), a declared tracking mode, a declared delivery path
-(`forge.env` + a recorded landing route), and a requirement-adoption result the
-drain will accept. From here `/drain`, `/refine`, and
+(`forge.env` + a recorded landing route), and a known requirement-adoption
+result — adopted, or a gap the operator has seen and either carries (warn) or
+has overridden as a recorded deviation. From here `/drain`, `/refine`, and
 `/audit-board` operate on it exactly as they do on this repo. Do not commit secrets
 into any of these files — `board.env` by design holds only non-secret coordinates
 (org/project/component); local auth is `az login` (AAD), and the underlying board

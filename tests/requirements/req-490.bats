@@ -137,3 +137,27 @@ CAPTURE="${REPO_ROOT}/home/skills/capture-learning/SKILL.md"
   [ ! -e "${REPO_ROOT}/docs/phase6-pending-agents/learnings-capture.md" ]
   [ ! -e "${REPO_ROOT}/home/agents/learnings-capture.md" ]
 }
+
+# Mechanisms landed by retros must stay landed: a rule deleted from the skill
+# text should turn a test red, not decay silently (AB#730 retro, LF batch 2).
+@test "REQ-490: drain §2e audits requirement traces and re-dispatches an unclassified report" {
+  content=$(tr '\n' ' ' < "$DRAIN")
+  grep -qiE 'annotation audit' <<<"$content"
+  grep -qiE 'GENUINE.*WEAK.*FORGED' <<<"$content"
+  grep -qiE 're-dispatched, not[[:space:]]+accepted' <<<"$content"
+  grep -qiE 'FORGED tag is \*\*BLOCKING\*\*' <<<"$content"
+}
+
+@test "REQ-490: drain §0 step 6 builds ready-docs via get_item and STOPs on a dropped id" {
+  content=$(tr '\n' ' ' < "$DRAIN")
+  grep -qE 'get_item <id>' <<<"$content"
+  grep -qiE 'length differs[[:space:]]+from the number of ids is a systemic STOP' <<<"$content"
+}
+
+@test "REQ-490: onboarding runs the harness adoption check and never lowers the whole rung" {
+  ONBOARD="${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
+  content=$(tr '\n' ' ' < "$ONBOARD")
+  grep -qE 'verify-requirement-adoption\.sh' <<<"$content"
+  grep -qiE 'Never lower the whole rung' <<<"$content"
+  grep -qE 'AZDO_COMPONENT_ID' <<<"$content"
+}
