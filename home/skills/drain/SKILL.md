@@ -387,7 +387,9 @@ that kills the process can land the merge on the forge yet exit non-zero, so the
 queue records a **false rejection** while the PR is actually MERGED. Observed
 AB#622: a 10-minute foreground timeout fired after the port's merge had completed —
 ledger said `rejected (exit 143)`, `origin/main` had the commit. Let it run to
-completion (background it), then read `queue.sh outcomes` for the real result. The mandatory gate now comes from a **tracked artifact**
+completion (background it with the Bash tool's `run_in_background` — never a
+shell `&` or `nohup`, which the runtime-currency gate refuses), then read
+`queue.sh outcomes` for the real result. The mandatory gate now comes from a **tracked artifact**
 (`scripts/queue-gate.json`, protected in `.claude/gate.json`), so you **do not
 export `FORGE_QUEUE_GATE`** — an unset gate resolves the governed default, the
 drain's **host-valid** bar (it selects `bats --jobs` vs serial by detecting

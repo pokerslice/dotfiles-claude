@@ -30,12 +30,13 @@
 #                                                         # parallelism args it
 #                                                         # would use on THIS host
 #
-# `run` executes in REPO (default: $PWD), which is what lets it be exported
-# verbatim as the queue gate — the queue invokes it with the working directory
-# set to the prospective merged tree:
-#
-#   export FORGE_QUEUE_GATE="bash scripts/drain/verification-bar.sh"
-#   bash scripts/forge/queue.sh integrate
+# `run` executes in REPO (default: $PWD), which is what lets it serve verbatim as
+# the queue gate — the queue invokes it with the working directory set to the
+# prospective merged tree. The default gate already resolves to this bar through
+# the tracked scripts/queue-gate.json, so nothing needs setting. Overriding the
+# gate (FORGE_QUEUE_GATE) is an OPERATOR step in their own terminal, never an
+# agent's: an export does not persist across the agent's Bash calls, and the
+# runtime-currency hook refuses a gate-steering prefix on the integrate.
 #
 set -euo pipefail
 

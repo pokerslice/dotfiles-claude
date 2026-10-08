@@ -556,8 +556,9 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
     `parallel`; on a host without it, bats fails closed (0 tests, exit 1) and
     the change is ejected as if the gate found a real failure. Do not put
     parallelism the host may lack into the gate. Rather than hand-rolling one,
-    export the drain's own host-valid bar — `scripts/drain/verification-bar.sh`
-    (AB#594) — as `FORGE_QUEUE_GATE`: it detects `parallel` and selects
+    the Operator (in their own terminal — see below) points `FORGE_QUEUE_GATE`
+    at the drain's own host-valid bar — `scripts/drain/verification-bar.sh`
+    (AB#594) — which is also the tracked default: it detects `parallel` and selects
     `bats --jobs N` or serial `bats` accordingly, and otherwise mirrors the CI
     bar. `bash scripts/drain/verification-bar.sh bats-jobs-args` prints the
     spelling it would use on this host. Reference it by **absolute path from
@@ -592,14 +593,18 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
   the stale-worktree-claim class `parallel.md` § One writer per workspace
   governs for the marker.
 
-**If you override, `export` it — never inline it.** By default nothing needs
-exporting (the gate comes from the tracked artifact). If you DO set
-`FORGE_QUEUE_GATE` (or `FORGE_QUEUE_GATE_FILE`) to override, `export` it on its
-own line: `home/settings.base.json` asks before every spelling of `bash
-scripts/forge/queue.sh integrate`, and permission matching is prefix-based on
-the literal command string — an inline `FORGE_QUEUE_GATE=… bash
-scripts/forge/queue.sh integrate` does not match those entries and would skip
-the prompt.
+**Overriding the gate is an Operator step, not an agent's.** By default nothing
+needs setting (the gate comes from the tracked artifact). An agent session
+cannot override it: an `export` does not persist across Bash tool calls, and the
+runtime-currency hook refuses a gate-steering prefix (`FORGE_QUEUE_GATE`,
+`FORGE_QUEUE_GATE_FILE`, `FORGE_QUEUE_REPO`, …) on the integrate. If the gate
+must be overridden, the **Operator** does it in their own terminal. The only
+prefixes an agent may put on `bash scripts/forge/queue.sh integrate` are the
+queue's inert tuning settings — `FORGE_QUEUE_CONTAINMENT`,
+`FORGE_QUEUE_MAX_BATCH`, `FORGE_QUEUE_LOCK_TRIES` — and because an inline
+prefix makes the command miss the prefix-matched `permissions.ask` entries in
+`home/settings.base.json`, the hook raises the confirmation prompt itself for
+any prefixed integrate.
 
 **Resolved (AB#551): the mandatory gate is now a tracked artifact.** Earlier
 the gate was whatever `FORGE_QUEUE_GATE` was exported to — chosen unprompted by
