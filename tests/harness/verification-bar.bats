@@ -132,3 +132,128 @@ _isolated_bin() {
   # no standalone harness-only step left
   ! grep -qE '^\s*- name: BATS harness tests$' "$ci"
 }
+
+# ---------------------------------------------------------------------------
+# AB#661 — version-hermetic bar: CI, the local bar and the queue gate run the
+# pinned bats; anything else is a CONFIGURATION error (exit 65), never a failed
+# change (exit 1), and nothing is run.
+# ---------------------------------------------------------------------------
+
+# The one sed expression CI and the bar both use to read the pin.
+_PIN_SED='s/^BATS_PINNED="\(.*\)"/\1/p'
+
+_pin() { sed -n "$_PIN_SED" "${REPO}/scripts/lint-shell.sh"; }
+
+# An isolated bin with only what the bar needs, and NO real bats: whether bats
+# exists, and which version it claims, is then decided by _stub_bats alone.
+_bar_bin() {
+  mkdir -p "$TMP/bin"
+  local t p
+  for t in bash sed head find getconf sysctl; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$TMP/bin/$t"
+  done
+  printf '%s' "$TMP/bin"
+}
+
+# _stub_bats <version> — a fake bats that reports <version>, and LOGS every other
+# invocation (a suite run) to $TMP/bats-runs.log, then passes.
+_stub_bats() {
+  cat >"$TMP/bin/bats" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "--version" ]; then echo "Bats $1"; exit 0; fi
+echo "\$*" >>"$TMP/bats-runs.log"
+exit 0
+EOF
+  chmod +x "$TMP/bin/bats"
+}
+
+# A throwaway repo whose lint/config steps pass (or exit <validate-rc>), with one
+# .bats file in each suite directory, so `run` can go end to end on stubs.
+_fake_repo() {
+  local vrc="${1:-0}" r="$TMP/repo"
+  mkdir -p "$r/scripts" "$r/tests/requirements" "$r/tests/harness"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$r/scripts/lint-shell.sh"
+  printf '#!/usr/bin/env bash\nexit %s\n' "$vrc" >"$r/scripts/validate-config.sh"
+  : >"$r/tests/requirements/req-1.bats"
+  : >"$r/tests/harness/h.bats"
+  printf '%s' "$r"
+}
+
+@test "AB#661: a wrong-version bats is refused with a configuration error and no suite runs" {
+  bin="$(_bar_bin)"
+  _stub_bats "0.0.1-wrong"
+  repo="$(_fake_repo)"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"CONFIGURATION ERROR"* ]]
+  # Names BOTH versions, and says how to fix it.
+  [[ "$output" == *"Bats 0.0.1-wrong"* ]]
+  [[ "$output" == *"Bats $(_pin)"* ]]
+  [[ "$output" == *"--branch v$(_pin)"* ]]
+  # Fail-closed BEFORE anything ran: no lint, no bats suite.
+  [[ "$output" != *"### shellcheck ###"* ]]
+  [ ! -s "$TMP/bats-runs.log" ]
+}
+
+@test "AB#661: a missing bats is refused with a configuration error" {
+  bin="$(_bar_bin)"   # no bats in here at all
+  repo="$(_fake_repo)"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"CONFIGURATION ERROR"* ]]
+  [[ "$output" == *"not installed"* ]]
+  [[ "$output" != *"### shellcheck ###"* ]]
+}
+
+@test "AB#661: bats-version-check refuses a wrong version with exit 65" {
+  bin="$(_bar_bin)"
+  _stub_bats "1.11.0"
+  run env -i PATH="$bin" bash "$BAR" bats-version-check
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"Bats 1.11.0"* ]]
+}
+
+@test "AB#661: the pinned bats version passes the check and the bar proceeds to the suites" {
+  bin="$(_bar_bin)"
+  _stub_bats "$(_pin)"
+  run env -i PATH="$bin" bash "$BAR" bats-version-check
+  echo "check: status=$status output=$output"
+  [ "$status" -eq 0 ]
+
+  repo="$(_fake_repo)"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "run: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  # Both bats steps ran (serial-sensitive + the pool).
+  [ "$(awk 'END {print NR}' "$TMP/bats-runs.log")" -eq 2 ]
+}
+
+@test "AB#661: a bar step exiting 65 is a failed change (exit 1), not a configuration error" {
+  # The steps run the TREE's own scripts; a tree must not be able to claim the
+  # queue's "left queued, nothing ejected" path by exiting 65 itself.
+  bin="$(_bar_bin)"
+  _stub_bats "$(_pin)"
+  repo="$(_fake_repo 65)"
+  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"step failed (exit 65)"* ]]
+}
+
+@test "AB#661: CI and the bar resolve the identical bats pin from lint-shell.sh" {
+  local ci="${REPO}/.github/workflows/ci.yml"
+  pin="$(_pin)"
+  [ -n "$pin" ]
+  # The SAME sed expression appears verbatim in CI and in the bar…
+  grep -qF "sed -n '${_PIN_SED}' scripts/lint-shell.sh" "$ci"
+  grep -qF "sed -n '${_PIN_SED}'" "$BAR"
+  # …the bar resolves exactly that value (its own resolver, sourced)…
+  [ "$(bash -c "source '$BAR'; _vbar_pinned_bats")" = "$pin" ]
+  # …and CI clones the tag built from it, never a second literal.
+  grep -qF -- '--branch "v${batsv}"' "$ci"
+  ! grep -qE -- '--branch v[0-9]' "$ci"
+}

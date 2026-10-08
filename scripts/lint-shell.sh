@@ -21,6 +21,15 @@ set -euo pipefail
 # keep it a plain `NAME="value"` on one line.
 SHELLCHECK_PINNED="0.11.0"
 
+# The pinned bats version (AB#661) lives here too, for the same reason: CI's
+# bats install step and scripts/drain/verification-bar.sh both read it back
+# out of this line with the same sed, so the local bar, the queue gate and CI
+# run the SAME bats. The bar refuses any other version as a configuration error
+# (exit 65), which the integration queue never treats as a failed change. This
+# script does not use it itself. Keep it a plain `NAME="value"` on one line.
+# shellcheck disable=SC2034
+BATS_PINNED="1.13.0"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if ! command -v shellcheck >/dev/null 2>&1; then

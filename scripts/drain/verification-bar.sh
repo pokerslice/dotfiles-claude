@@ -29,6 +29,18 @@
 #   bash scripts/drain/verification-bar.sh bats-jobs-args # print the bats
 #                                                         # parallelism args it
 #                                                         # would use on THIS host
+#   bash scripts/drain/verification-bar.sh bats-version-check # assert this host's
+#                                                         # bats is the pinned one
+#                                                         # (exit 65 if not)
+#
+# Version-hermetic (AB#661): before anything runs, the bar asserts that `bats
+# --version` is exactly BATS_PINNED from scripts/lint-shell.sh -- the line CI
+# installs from -- so the bar, the queue gate and CI run the same bats. A
+# missing or different bats is a CONFIGURATION error, exit 65, which the
+# integration queue treats as "the host cannot run the bar" and never as a
+# failed change. Every other bar failure exits 1: the steps run code from the
+# tree under test, and a tree must not be able to dress its own red up as a
+# host fault (see _vbar_step).
 #
 # `run` executes in REPO (default: $PWD), which is what lets it be exported
 # verbatim as the queue gate — the queue invokes it with the working directory
@@ -51,8 +63,65 @@ _vbar_bats_args() {
   # No `parallel`: print nothing, so the caller runs bats serially.
 }
 
+# This script's own directory. The pin is read relative to IT, not to the repo
+# being gated: as the queue gate the bar runs from the TRUSTED worktree
+# (FORGE_QUEUE_REPO) with cwd in the untrusted merged tree, and the tree must not
+# get to choose which bats judges it. Resolved at load time (before any cd) and
+# with parameter expansion, not `dirname`, so a minimal-PATH caller still works.
+case "${BASH_SOURCE[0]}" in
+  */*) _VBAR_DIR="$(cd "${BASH_SOURCE[0]%/*}" && pwd)" ;;
+  *)   _VBAR_DIR="$PWD" ;;
+esac
+
+# _vbar_pinned_bats — BATS_PINNED from scripts/lint-shell.sh, read with the SAME
+# sed expression ci.yml's "Install pinned bats" step uses.
+_vbar_pinned_bats() {
+  sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' "${_VBAR_DIR}/../lint-shell.sh" 2>/dev/null
+}
+
+# _vbar_assert_bats_version — return 0 when `bats --version` is exactly the pin;
+# otherwise print a CONFIGURATION ERROR naming both versions and the fix, and
+# return 65. Never treated as a failed change (AB#661).
+_vbar_assert_bats_version() {
+  local pin have=""
+  pin="$(_vbar_pinned_bats)"
+  if [ -z "$pin" ]; then
+    echo "CONFIGURATION ERROR: could not read BATS_PINNED from ${_VBAR_DIR}/../lint-shell.sh" >&2
+    return 65
+  fi
+  if command -v bats >/dev/null 2>&1; then
+    have="$(bats --version 2>/dev/null | head -n 1)" || have=""
+  fi
+  [ "$have" = "Bats ${pin}" ] && return 0
+  {
+    echo "CONFIGURATION ERROR: this host's bats is '${have:-not installed}', the bar requires 'Bats ${pin}'"
+    echo "  (BATS_PINNED in scripts/lint-shell.sh -- the same pin CI installs)."
+    echo "  This is NOT a failed change: the host cannot run the bar, so nothing was tested."
+    echo "  Fix the host: install bats-core ${pin} first on PATH, e.g."
+    echo "    git clone --depth 1 --branch v${pin} https://github.com/bats-core/bats-core.git <dir>"
+    echo "    export PATH=\"<dir>/bin:\$PATH\""
+    echo "  Moving the pin itself is a change to scripts/lint-shell.sh (CI follows it)."
+  } >&2
+  return 65
+}
+
+# _vbar_step <cmd>... — run one bar step; ANY failure of it is the change failing
+# the bar, exit 1. Exit 65 belongs to _vbar_assert_bats_version alone: these
+# steps execute the tree's own scripts and tests, so passing their status
+# through would let a tree exit 65 and be left queued instead of ejected.
+_vbar_step() {
+  local rc=0
+  "$@" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "verification-bar.sh: step failed (exit ${rc}): $*" >&2
+    exit 1
+  fi
+}
+
 _vbar_run() {
   local repo="${1:-$PWD}"
+  # FIRST, before any suite: the host must have the pinned bats.
+  _vbar_assert_bats_version || exit 65
   cd "$repo"
 
   local par
@@ -68,10 +137,10 @@ _vbar_run() {
   # exact skew that ejected AB#627 (local green, CI red on SC2015). Locally a
   # version mismatch is a visible warning here; in CI it is fatal.
   echo "### shellcheck ###"
-  bash scripts/lint-shell.sh
+  _vbar_step bash scripts/lint-shell.sh
 
   echo "### validate-config.sh ###"
-  bash scripts/validate-config.sh
+  _vbar_step bash scripts/validate-config.sh
 
   # Serial-sensitive files run first, uncontended, OUT of the --jobs pool:
   #  - req-286/req-323 write throwaway adapter stubs into the REAL scripts/boards/
@@ -81,7 +150,7 @@ _vbar_run() {
   #    saturated pool could starve that race window and dilute it into a false pass,
   #    so it runs alone with all cores free (AB#616 review).
   echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
-  bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
+  _vbar_step bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
 
   # One --jobs pool over the requirements (minus the serial pair) AND the harness
   # suite (minus port-conformance): a single bats invocation lets a freed job slot
@@ -99,7 +168,7 @@ _vbar_run() {
   while IFS= read -r -d '' f; do suite+=("$f"); done < <(
     find tests/harness -name '*.bats' ! -name 'port-conformance.bats' -print0
   )
-  bats ${bats_par[@]+"${bats_par[@]}"} "${suite[@]}"
+  _vbar_step bats ${bats_par[@]+"${bats_par[@]}"} "${suite[@]}"
 
   echo "### BAR GREEN ###"
 }
@@ -159,6 +228,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       _vbar_bats_args
       echo
       ;;
+    bats-version-check)
+      _vbar_assert_bats_version || exit 65
+      echo "bats OK: Bats $(_vbar_pinned_bats) (pinned)"
+      ;;
     run)
       shift || true
       _vbar_run "${1:-$PWD}"
@@ -168,7 +241,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       _vbar_run_clean "${1:-$PWD}"
       ;;
     *)
-      echo "usage: verification-bar.sh [run [REPO] | run-clean [REPO] | bats-jobs-args]" >&2
+      echo "usage: verification-bar.sh [run [REPO] | run-clean [REPO] | bats-jobs-args | bats-version-check]" >&2
       exit 64
       ;;
   esac

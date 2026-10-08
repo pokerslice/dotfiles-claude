@@ -39,13 +39,22 @@ jobs:
       - name: Validate config & agents
         run: bash scripts/validate-config.sh
 
-      - name: Install bats
+      # Pin bats to the version scripts/lint-shell.sh declares (AB#661), read
+      # back with the same sed the local verification bar uses, so CI, the bar
+      # and the queue gate run the SAME bats. Cloned by tag; the version check
+      # afterwards fails the job if the tag ever resolves to anything else.
+      - name: Install pinned bats
         run: |
-          git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
+          batsv="$(sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+          test -n "$batsv" || { echo "could not read BATS_PINNED from scripts/lint-shell.sh" >&2; exit 1; }
+          git clone --depth 1 --branch "v${batsv}" https://github.com/bats-core/bats-core.git /tmp/bats
           echo "/tmp/bats/bin" >> "$GITHUB_PATH"
+          have="$(/tmp/bats/bin/bats --version)"
+          test "$have" = "Bats ${batsv}" || { echo "installed '${have}' != pinned 'Bats ${batsv}'" >&2; exit 1; }
 
       # AB#540: bats --jobs needs GNU parallel (or rush) on PATH. Without it,
-      # bats 1.11.0 does NOT quietly fall back to serial — it dies loud:
+      # bats (1.11.0 then, re-checked on the pinned 1.13.0 for AB#661) does NOT
+      # quietly fall back to serial — it dies loud:
       # "Executed 0 instead of expected N tests", exit 1 (verified locally).
       # That's fail-closed, which is the right failure mode, but it means
       # dropping this step silently breaks CI rather than merely slowing it
