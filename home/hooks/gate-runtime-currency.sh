@@ -22,7 +22,7 @@
 #     the source, and git must agree that prefix is a checkout's top. A git
 #     directory planted further down (<src>/home/.git) cannot move it;
 #   * BARE SHAPE ONLY. A detected integrate is allowed only when the WHOLE
-#     command is `[PREFIX=VALUE …] [bash|sh] <path>/queue.sh [-flags] integrate
+#     command is `[PREFIX=VALUE …] [bash|sh] <path>/queue.sh integrate
 #     [args]` — no separators, pipes, background, groups, substitutions,
 #     comments, line continuations, cd/pushd/popd or command wrappers (env -C,
 #     exec, …). A PREFIX may only be one of the queue's INERT tuning settings —
@@ -34,10 +34,11 @@
 #     CDPATH, IFS, LD_*/DYLD_*, and the steering FORGE_* settings (FORGE_CONFIG,
 #     FORGE_REMOTE, FORGE_PLATFORM, FORGE_GITHUB_*, FORGE_AZDO_*,
 #     FORGE_QUEUE_GATE*, FORGE_QUEUE_MERGE_BUILDER, FORGE_QUEUE_STATE,
-#     FORGE_QUEUE_REPO, FORGE_QUEUE_BASE*). A prefixed integrate the gate would
-#     otherwise allow answers permissionDecision "ask": the settings'
-#     permissions.ask entries for integrate match on the command's prefix, so an
-#     inline PREFIX= would otherwise skip the human confirmation.
+#     FORGE_QUEUE_REPO, FORGE_QUEUE_BASE*). EVERY integrate the gate allows
+#     answers permissionDecision "ask" (naming any prefix as name=value, and
+#     flagging a containment that weakens gate isolation): the settings'
+#     permissions.ask entries match on the literal command's prefix, which an
+#     inline PREFIX=, a launcher or an absolute path changes.
 #     The hook does NOT follow `cd`: a shell tokenizer cannot do so faithfully
 #     (subshells, groups, `&`, `cd lnk && cd ..` resolving logically), so any
 #     other shape is refused with "integrate must run as its own command, from
@@ -65,7 +66,8 @@
 #   {"gate":"runtime-currency","repo":"<toplevel>","reason":"<non-empty>",
 #    "expires":"YYYY-MM-DDTHH:MM:SSZ"}                  ($HOME/.claude/gate-override.json)
 #   * CONSUMED ON FIRST SIGHT: on any real integrate INVOCATION (a word ending
-#     in queue.sh followed later by the word `integrate`; a mere mention — a grep,
+#     in queue.sh, in command position, IMMEDIATELY followed by the word
+#     `integrate`; a mere mention — a grep,
 #     a commit message — never consumes it) — stale or current, honoured or
 #     not, symlink or regular file — it is renamed away (rename never follows a
 #     symlink) and deleted, and that is logged (best-effort: only an HONOURED
@@ -96,7 +98,10 @@
 # classifier — meets only that scan, since permissions.allow includes Bash(*).
 # DEFERRED: AB#720 scopes that; this gate cannot.
 # BLIND SPOT: an integrate hidden in `bash -c '…'`, `eval`, a shell function or
-# an alias is not detected at all, so it is not gated — DEFERRED: AB#649.
+# an alias, reached through shell expansion or globbing INSIDE the queue.sh path
+# word (`que?e.sh`, `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), or run through
+# `find -exec/-execdir` or `parallel`, is not detected at all, so it is not
+# gated — DEFERRED: AB#649.
 # ALSO OUT OF SCOPE HERE — DEFERRED: AB#721: rendered-settings drift at merge
 # time; a stall watchdog for this hook; surfacing `override-unused` in /retro; a
 # count guard and a cmp on the sandbox allowWrite list; tamper-evidence wording
@@ -132,6 +137,27 @@ cmd="$(hook_json_str "$input" '.tool_input.command')"
 # carried as .cwd — not the hook process's own $PWD.
 cwd="$(hook_json_str "$input" '.cwd')"
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
+
+# SIZE GUARD, before any scan. Judging is linear (measured ~20 µs/byte), but a
+# hook the harness kills on its timeout lets the command through, so a command
+# too large to judge in time is REFUSED, never raced: over 512 KB when its raw
+# text mentions queue or override in any letter case, over 2 MB regardless.
+HOOK_MAX_SCAN_BYTES=524288
+HOOK_MAX_CMD_BYTES=2097152
+_too_big=""
+if [ "${#cmd}" -gt "$HOOK_MAX_CMD_BYTES" ]; then
+  _too_big="larger than $HOOK_MAX_CMD_BYTES bytes"
+elif [ "${#cmd}" -gt "$HOOK_MAX_SCAN_BYTES" ]; then
+  case "$cmd" in
+    *[Qq][Uu][Ee][Uu][Ee]*|*[Oo][Vv][Ee][Rr][Rr][Ii][Dd][Ee]*)
+      _too_big="larger than $HOOK_MAX_SCAN_BYTES bytes and mentions queue/override" ;;
+  esac
+fi
+if [ -n "$_too_big" ]; then
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "command too large to judge in time ($_too_big) — refused rather than let a timeout pass it" ""
+  echo "BLOCKED: this command is too large for the runtime-currency gate to judge in time ($_too_big). Split it into smaller Bash calls; run any integrate as its own short command." >&2
+  exit 2
+fi
 
 # PARSING: the whole command goes through hook_tokenize (lib.sh) exactly once —
 # quote-aware, so `bash "scripts/forge/queue.sh" integrate` and
@@ -174,71 +200,125 @@ esac
 #   * its raw text, or its quote-removed words, contain `queue.sh` followed later
 #     by `integrate` — which also catches a backslash-newline between them, a
 #     `bash -c "…"` string, a `$( … )` or backticks, and a second integrate; or
-#   * a word ending in queue.sh has a verb slot assembled at run time: an
-#     expansion (`$V`, `$'…'`), a backtick or a glob there, or no verb at all
-#     with an `xargs` in the command to supply one.
-# An integrate reached through a name that is not queue.sh (a symlink, alias,
-# function, or an `eval` of text assembled at run time) is NOT seen —
-# DEFERRED: AB#649.
+#   * a word ending in queue.sh IN COMMAND POSITION (first word, after a
+#     separator or a list-starting keyword such as then/do/!, after NAME=VALUE
+#     words, or after a bash/sh/xargs launcher and its flags) has a verb slot
+#     assembled at run time: an expansion (`$V`, `$'…'`),
+#     a backtick, a glob or `{}` there, or no verb at all with an `xargs` in the
+#     command to supply one. (Outside command position — `cp queue.sh $X/`,
+#     `shellcheck queue.sh *.sh` — a `$` or glob after it is just an argument.)
+# NOT seen (DEFERRED: AB#649): an integrate reached through a name that is not a
+# literal queue.sh word — a symlink, alias, function, an `eval` of assembled
+# text, shell expansion or globbing INSIDE the path word (`que?e.sh`,
+# `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), `find -exec/-execdir`, `parallel`.
+#
+# COST IS LINEAR in the command's length: a hook the harness kills on timeout does
+# NOT block the command, so a slow detector is a fail-OPEN. One bash pass over the
+# tokens with O(1) work each, one `awk index()` pass over the text, no pattern
+# with two `*` against the whole command (bash glob matching backtracks), and an
+# internal deadline that DENIES rather than waits to be killed.
 _QP='[Qq][Uu][Ee][Uu][Ee].[Ss][Hh]'
 _IP='[Ii][Nn][Tt][Ee][Gg][Rr][Aa][Tt][Ee]'
 printf -v _joined '%s ' ${tokens[@]+"${tokens[@]}"}
+# Cheap exit for the vast majority of commands: no queue.sh anywhere.
+# shellcheck disable=SC2254  # the pattern is the case-insensitive spelling, by design
+case "$cmd" in
+  *$_QP*) ;;
+  *) case "$_joined" in *$_QP*) ;; *) exit 0 ;; esac ;;
+esac
 _detected=0
-# shellcheck disable=SC2254  # the patterns are the case-insensitive spellings, by design
-case "$cmd" in *$_QP*$_IP*) _detected=1 ;; esac
-# shellcheck disable=SC2254
-case "$_joined" in *$_QP*$_IP*) _detected=1 ;; esac
-# _real: a word ending in queue.sh, followed later by the WORD integrate — an
-# actual invocation, as opposed to a mention. Only a real invocation may consume
-# the Operator's authorization (a grep or a commit message must not burn it).
+# "queue.sh … integrate" in order, raw text or quote-removed words: awk index(),
+# linear, letter case folded.
+if printf '%s\001%s' "$cmd" "$_joined" | LC_ALL=C awk 'BEGIN { RS = "\001"; f = 0 }
+     { l = tolower($0); i = index(l, "queue.sh")
+       if (i > 0 && index(substr(l, i + 8), "integrate") > 0) f = 1 }
+     END { exit f ? 0 : 1 }'; then
+  _detected=1
+fi
+# ONE forward pass over the tokens. _real: a word ending in queue.sh, IN COMMAND
+# POSITION, whose VERY NEXT word is `integrate` — exactly how queue.sh dispatches
+# it. Only a real invocation may consume the Operator's authorization; a grep
+# (`grep -rn queue.sh integrate`), a commit message, `ls queue.sh && echo
+# integrate` never does.
 _real=0
 _xargs=0
-for _t in ${tokens[@]+"${tokens[@]}"}; do
-  case "$_t" in xargs|*/xargs) _xargs=1 ;; esac
-done
+_noverb=0
+_cp=1          # is the current token in command position?
+_launch=0      # did a launcher (bash/sh/xargs) just occupy command position?
 _n=${#tokens[@]}
 _i=0
 while [ "$_i" -lt "$_n" ]; do
+  _t="${tokens[$_i]}"
+  _is_cp=$_cp
+  case "$_t" in xargs|*/xargs) _xargs=1 ;; esac
   # shellcheck disable=SC2254
-  case "${tokens[$_i]}" in
+  case "$_t" in
     *$_QP)
-      _j=$((_i + 1))
-      while [ "$_j" -lt "$_n" ]; do
-        case "${tokens[$_j]}" in -*) _j=$((_j + 1)) ;; *) break ;; esac
-      done
-      _v="${tokens[$_j]:-}"
+      _v="${tokens[$((_i + 1))]:-}"
       case "$_v" in
-        ''|'&&'|'||'|';'|'|'|'&') [ "$_xargs" -eq 1 ] && _detected=1 ;;
-        *'$'*|*'`'*|*'*'*|*'?'*|*'['*) _detected=1 ;;
+        $_IP) _detected=1; [ "$_is_cp" -eq 1 ] && _real=1 ;;
       esac
-      _k=$((_i + 1))
-      while [ "$_k" -lt "$_n" ]; do
-        case "${tokens[$_k]}" in $_IP) _real=1; _detected=1 ;; esac
-        _k=$((_k + 1))
-      done
+      if [ "$_is_cp" -eq 1 ]; then
+        case "$_v" in
+          ''|'&&'|'||'|';'|'|'|'&') _noverb=1 ;;
+          *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) _detected=1 ;;
+        esac
+      fi
+      ;;
+  esac
+  # where does the NEXT token stand?
+  case "$_t" in
+    '&&'|'||'|';'|'|'|'&') _cp=1; _launch=0 ;;
+    # the word after a shell keyword that starts a command list is a command too
+    'then'|'do'|'else'|'elif'|'if'|'while'|'until'|'!'|'time'|'{'|'(') _cp=1; _launch=0 ;;
+    *)
+      if [ "$_is_cp" -eq 1 ]; then
+        case "$_t" in
+          [A-Za-z_]*=*) _cp=1; _launch=0 ;;
+          bash|sh|/bin/bash|/bin/sh|/usr/bin/bash|xargs|*/xargs) _cp=1; _launch=1 ;;
+          -*) if [ "$_launch" -eq 1 ]; then _cp=1; else _cp=0; fi ;;
+          *) _cp=0; _launch=0 ;;
+        esac
+      else
+        _cp=0; _launch=0
+      fi
       ;;
   esac
   _i=$((_i + 1))
 done
+[ "$_noverb" -eq 1 ] && [ "$_xargs" -eq 1 ] && _detected=1
 [ "$_detected" -eq 1 ] || exit 0
 
+# A deadline that fails CLOSED: past it, deny rather than risk being killed (a
+# killed hook lets the command through).
+HOOK_DEADLINE_SECS="${HOOK_DEADLINE_SECS:-30}"
+_deadline_check() {
+  if [ "$SECONDS" -ge "$HOOK_DEADLINE_SECS" ]; then
+    hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
+    echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
+    exit 2
+  fi
+}
+_deadline_check
+
 # _simple_integrate — is the WHOLE command exactly one bare
-#   [PREFIX=VALUE …] [bash|sh] <path>/queue.sh [-flags …] integrate [args …]
+#   [PREFIX=VALUE …] [bash|sh] <path>/queue.sh integrate [args …]
 # ? The one parser for "the bare shape": the gate requires it of every detected
 # integrate, and the Operator's authorization covers only it. Sets _qtok, and
-# _prefixes (the accepted prefix names, space-separated).
+# _prefixes (the accepted prefixes as name=value, space-separated).
 # A PREFIX is allowed only from _INERT_PREFIXES (see the header for why each is
 # inert) and only with a value without `$` or backticks.
 # Refused: separators (&& || ; | &), a newline (so a backslash-newline), a
 # comment (#), $( ) / backticks / <( ) / >( ), groups and brackets, shell
 # keywords, cd/pushd/popd and every command-running builtin or wrapper
 # (env, command, builtin, exec, eval, source, xargs, time, nohup, sudo, …),
-# any launcher flag, a second queue.sh word or a second `integrate`.
+# any launcher flag, a flag between queue.sh and integrate, a second queue.sh
+# word or a second `integrate`.
 _qtok=""
 _prefixes=""
 _INERT_PREFIXES=' FORGE_QUEUE_CONTAINMENT FORGE_QUEUE_MAX_BATCH FORGE_QUEUE_LOCK_TRIES '
 _simple_integrate() {
-  local t k=0 q=-1 n=${#tokens[@]} i j c=0 name
+  local t k=0 q=-1 n=${#tokens[@]} i c=0 name
   _prefixes=""
   # shellcheck disable=SC2016  # literal $( and backtick are what is matched
   case "$cmd" in *'$('*|*'`'*|*'<('*|*'>('*|*'
@@ -274,18 +354,16 @@ _simple_integrate() {
         name="${tokens[$k]%%=*}"
         case "$_INERT_PREFIXES" in *" $name "*) ;; *) return 1 ;; esac
         case "${tokens[$k]#*=}" in *'$'*|*'`'*) return 1 ;; esac
-        _prefixes="$_prefixes${_prefixes:+ }$name"
+        _prefixes="$_prefixes${_prefixes:+ }${tokens[$k]}"
         ;;
       bash|sh|/bin/bash|/bin/sh|/usr/bin/bash) [ $((k + 1)) -eq "$q" ] || return 1 ;;
       *) return 1 ;;
     esac
     k=$((k + 1))
   done
-  j=$((q + 1))
-  while [ "$j" -lt "$n" ]; do
-    case "${tokens[$j]}" in -*) j=$((j + 1)) ;; *) break ;; esac
-  done
-  [ "${tokens[$j]:-}" = integrate ] || return 1
+  # `integrate` is the VERY NEXT word, exactly as queue.sh dispatches it: a flag
+  # in between (`queue.sh -x integrate`) is not the bare shape.
+  [ "${tokens[$((q + 1))]:-}" = integrate ] || return 1
   _qtok="${tokens[$q]}"
   return 0
 }
@@ -512,13 +590,21 @@ if [ "$verdict" -eq 0 ]; then
     hook_log_event override-unused "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
       "repo $_log_path: authorization consumed unused (runtime current${ov_why:+; $ov_why})" "$cmd"
   fi
-  # An inline prefix makes the command miss the settings' permissions.ask entries
-  # for integrate (they match on the command's prefix), so restore the human
-  # confirmation here.
+  # EVERY allowed integrate asks the human here, so the confirmation no longer
+  # depends on the settings' permissions.ask entries matching the literal
+  # command (they match on its prefix, and launchers, paths and inert prefixes
+  # all change it).
+  _deadline_check
+  _ask="Merge onto the default branch: queue.sh integrate for $_log_path"
   if [ -n "$_prefixes" ]; then
-    jq -nc --arg r "queue.sh integrate with environment prefix(es) $_prefixes for $_log_path — confirm this merge." \
-      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
+    _ask="$_ask, with $_prefixes"
+    case " $_prefixes " in
+      *" FORGE_QUEUE_CONTAINMENT=none "*|*" FORGE_QUEUE_CONTAINMENT=throwaway-home "*)
+        _ask="$_ask (weakens gate isolation)" ;;
+    esac
   fi
+  jq -nc --arg r "$_ask — confirm this merge." \
+    '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
   exit 0
 fi
 

@@ -94,6 +94,7 @@ hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: an emp
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the judgment needs no network
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a change that rewrites its own copy of the currency check does not decide the judgment
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: only the bare integrate shape is allowed and every other shape is refused
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a long command dense in queue.sh words is judged within a bound and refused
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a bare integrate is judged at the cwd repository and proceeds when that is current
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the queue.sh path must resolve inside the repository of the cwd
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: scope is the harness marker on the default branch, not a working-tree installer

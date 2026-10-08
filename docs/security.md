@@ -62,34 +62,42 @@ auto-mode classifier* — meets only the text scan and can write the file.
 `DEFERRED: AB#720` scopes that; nothing here closes it.
 
 **Which merges the gate judges.** A Bash command that names `queue.sh` and,
-later, `integrate` — in any letter case — or that gives a `queue.sh` word a verb
-assembled at run time (`$V`, `$'…'`, a glob, `xargs`) is treated as a
-merge-to-main call. It is allowed only in the **bare shape** — `[PREFIX=VALUE …]
-[bash|sh] <path>/queue.sh [-flags] integrate [args]`, the whole command and
-nothing else — run from the repository being merged: the session's working
-directory is the repository judged, and the `queue.sh` path must resolve inside
-it (no CDPATH, no expansion). A PREFIX may only be one of the queue's inert
-tuning settings — `FORGE_QUEUE_CONTAINMENT`, `FORGE_QUEUE_MAX_BATCH`,
-`FORGE_QUEUE_LOCK_TRIES` — with no `$` or backticks in its value. None of them
-moves the merged repository, the forge target or the gate that runs
-(`FORGE_QUEUE_CONTAINMENT` can weaken the gate's isolation, which `queue.sh`
-validates, announces and records). Every other name is refused: `GIT_*`,
-`BASH_ENV`, `ENV`, `PATH`, `HOME`, `CDPATH`, `IFS`, `LD_*`/`DYLD_*`, and the
-steering `FORGE_*` settings (`FORGE_CONFIG`, `FORGE_REMOTE`, `FORGE_PLATFORM`,
-`FORGE_GITHUB_*`, `FORGE_AZDO_*`, `FORGE_QUEUE_GATE*`,
-`FORGE_QUEUE_MERGE_BUILDER`, `FORGE_QUEUE_STATE`, `FORGE_QUEUE_REPO`,
-`FORGE_QUEUE_BASE*`). Because the `permissions.ask` rules for integrate match on
-the command's prefix, an accepted prefix would skip them, so the hook itself asks
-for confirmation instead (`permissionDecision: "ask"`). The gate does
-**not** follow `cd`; every other shape (separators, `&`, pipes, groups,
-substitutions, `cd`/`pushd`/`popd`, `env -C`, comments, line continuations, a
-second integrate) is refused with "integrate must run as its own command, from
-the repository directory", and no Operator authorization applies to that
-refusal. A mere *mention* (a search, a commit message) is refused the same way
-but never consumes a present authorization. **Residual:** an integrate reached through a name the scan cannot see
-— a nested interpreter (`bash -c` text assembled at run time, `eval`), a shell
-function, an alias, a symlink not named `queue.sh` — is not detected at all, so
-it is not gated. `DEFERRED: AB#649`.
+later, `integrate` — in any letter case — or that gives a `queue.sh` word in
+command position a verb assembled at run time (`$V`, `$'…'`, a glob, `xargs`)
+is treated as a merge-to-main call. It is allowed only in the **bare shape** —
+`[PREFIX=VALUE …] [bash|sh] <path>/queue.sh integrate [args]`, with `integrate`
+the very next word, the whole command and nothing else — run from the
+repository being merged: the session's working directory is the repository
+judged, and the `queue.sh` path must resolve inside it (no CDPATH, no
+expansion). A PREFIX may only be one of the queue's inert tuning settings —
+`FORGE_QUEUE_CONTAINMENT`, `FORGE_QUEUE_MAX_BATCH`, `FORGE_QUEUE_LOCK_TRIES` —
+with no `$` or backticks in its value. None of them moves the merged
+repository, the forge target or the gate that runs (`FORGE_QUEUE_CONTAINMENT`
+can weaken the gate's isolation, which `queue.sh` validates, announces and
+records). Every other name is refused: `GIT_*`, `BASH_ENV`, `ENV`, `PATH`,
+`HOME`, `CDPATH`, `IFS`, `LD_*`/`DYLD_*`, and the steering `FORGE_*` settings
+(`FORGE_CONFIG`, `FORGE_REMOTE`, `FORGE_PLATFORM`, `FORGE_GITHUB_*`,
+`FORGE_AZDO_*`, `FORGE_QUEUE_GATE*`, `FORGE_QUEUE_MERGE_BUILDER`,
+`FORGE_QUEUE_STATE`, `FORGE_QUEUE_REPO`, `FORGE_QUEUE_BASE*`,
+`FORGE_QUEUE_BATCHING`). **Every integrate the gate allows asks for human
+confirmation** (`permissionDecision: "ask"`, naming any prefix as name=value and
+flagging a containment that weakens gate isolation), because the settings'
+`permissions.ask` rules match on the literal command's prefix, which a prefix,
+a launcher or an absolute path changes. The gate does **not** follow `cd`;
+every other shape (separators, `&`, pipes, groups, substitutions,
+`cd`/`pushd`/`popd`, `env -C`, comments, line continuations, a flag before
+`integrate`, a second integrate) is refused with "integrate must run as its own
+command, from the repository directory", and no Operator authorization applies
+to that refusal. A mere *mention* (a search, a commit message) is refused the
+same way but never consumes a present authorization. Judging is linear in the
+command's length, and a command too large to judge in time (over 512 KB and
+mentioning queue/override, or over 2 MB) is refused rather than left to the
+hook timeout, which would let it through. **Residual:** an integrate reached
+through a name the scan cannot see — a nested interpreter (`bash -c` text
+assembled at run time, `eval`), a shell function, an alias, a symlink not named
+`queue.sh`, shell expansion or globbing inside the path word (`que?e.sh`,
+`queue.s[h]`, `queue.$X`, `$'…\x2esh'`), `find -exec`/`-execdir`, `parallel` —
+is not detected at all, so it is not gated. `DEFERRED: AB#649`.
 
 The gate itself guards against **accidental** staleness, not an adversary: it
 judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or

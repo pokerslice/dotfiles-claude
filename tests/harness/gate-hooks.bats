@@ -1511,7 +1511,7 @@ OVR() { printf '%s' "$HOME/.claude/gate-override.json"; }
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
-  [ -z "$output" ]
+  [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ]
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -1796,13 +1796,48 @@ FORGE_QUEUE_MERGE_BUILDER=/x bash scripts/forge/queue.sh integrate
 FORGE_QUEUE_STATE=/x bash scripts/forge/queue.sh integrate
 FORGE_QUEUE_REPO=/x bash scripts/forge/queue.sh integrate
 FORGE_QUEUE_BASE=release bash scripts/forge/queue.sh integrate
+FORGE_QUEUE_BATCHING=off bash scripts/forge/queue.sh integrate
+bash scripts/forge/queue.sh -x integrate
 CMDS
-  [ "$n" -eq 44 ]
+  [ "$n" -eq 46 ]
   # a backslash-newline between queue.sh and integrate is still detected, and refused
   run currency_hook "$SRC" $'bash scripts/forge/queue.sh \\\nintegrate'
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
   [[ "$output" == *"integrate must run as its own command"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a long command dense in queue.sh words is judged within a bound and refused" {
+  _harness_fixture
+  printf 'local hack\n' >>"$SRC/home/agents/a.md"           # a stale source
+  # ~127 KB of queue.sh words, then the integrate: below the size guard, so the
+  # real detection path runs. A hook the harness kills on timeout lets the
+  # command through, so the hook must finish — refusing — well inside a bound.
+  local big="" i=0
+  while [ "$i" -lt 1700 ]; do
+    big="${big}cat scripts/forge/queue.sh scripts/forge/queue.sh scripts/forge/queue.sh
+"
+    i=$((i + 1))
+  done
+  big="${big}${INTEGRATE}"
+  [ "${#big}" -ge 122880 ]
+  printf '%s' "$big" | jq -Rs --arg cwd "$SRC" \
+    '{tool_name:"Bash",tool_input:{command:.},cwd:$cwd}' >"$WORK/big.json"
+  local start pid rc=0 killed=0
+  start=$(date +%s)
+  "$HOME/.claude/hooks/gate-runtime-currency.sh" <"$WORK/big.json" >"$WORK/big.out" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $(( $(date +%s) - start )) -ge 15 ]; then kill "$pid" 2>/dev/null; killed=1; break; fi
+    sleep 0.2
+  done
+  wait "$pid" || rc=$?
+  echo "elapsed=$(( $(date +%s) - start ))s rc=$rc killed=$killed"
+  tail -n 3 "$WORK/big.out"
+  [ "$killed" -eq 0 ]
+  [ "$rc" -eq 2 ]
+  grep -q "integrate must run as its own command" "$WORK/big.out"
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -1820,8 +1855,38 @@ CMDS
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
   [[ "$output" == *"origin/main of $SRC"* ]]
-  local c n=0
-  # no prefix: allowed with NO hook answer (the settings' ask rules apply)
+  local c n=0 r
+  # every allowed spelling — launcher, none, absolute path — is allowed AND asks
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    run currency_hook "$WORK/wt" "$c"
+    echo "cmd=$c status=$status output=$output"
+    [ "$status" -eq 0 ] || return 1
+    [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ] || return 1
+  done <<CMDS
+bash scripts/forge/queue.sh integrate
+./scripts/forge/queue.sh integrate
+sh scripts/forge/queue.sh integrate
+/bin/bash scripts/forge/queue.sh integrate
+$WORK/wt/scripts/forge/queue.sh integrate
+CMDS
+  [ "$n" -eq 5 ]
+  # an inert prefix: the ask names it as name=value, and flags weakened isolation
+  run currency_hook "$WORK/wt" "FORGE_QUEUE_CONTAINMENT=throwaway-home bash scripts/forge/queue.sh integrate"
+  [ "$status" -eq 0 ]
+  r="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$output")"
+  echo "reason=$r"
+  [[ "$r" == *"FORGE_QUEUE_CONTAINMENT=throwaway-home"* ]]
+  [[ "$r" == *"weakens gate isolation"* ]]
+  run currency_hook "$WORK/wt" "FORGE_QUEUE_MAX_BATCH=2 FORGE_QUEUE_LOCK_TRIES=5 bash scripts/forge/queue.sh integrate"
+  [ "$status" -eq 0 ]
+  r="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$output")"
+  echo "reason=$r"
+  [[ "$r" == *"FORGE_QUEUE_MAX_BATCH=2 FORGE_QUEUE_LOCK_TRIES=5"* ]]
+  [[ "$r" != *"weakens gate isolation"* ]]
+  # a queue.sh word OUTSIDE command position, with no integrate: silent pass-through
+  n=0
   while IFS= read -r c; do
     [ -n "$c" ] || continue
     n=$((n + 1))
@@ -1830,31 +1895,17 @@ CMDS
     [ "$status" -eq 0 ] || return 1
     [ -z "$output" ] || return 1
   done <<'CMDS'
-bash scripts/forge/queue.sh integrate
-./scripts/forge/queue.sh integrate
+cp scripts/forge/queue.sh $TMPDIR/
+shellcheck scripts/forge/queue.sh scripts/forge/*.sh
+diff scripts/forge/queue.sh "$OTHER"
 CMDS
-  [ "$n" -eq 2 ]
-  # an inert prefix: allowed, but the hook itself ASKS, naming the prefix(es)
-  n=0
-  while IFS= read -r c; do
-    [ -n "$c" ] || continue
-    n=$((n + 1))
-    run currency_hook "$WORK/wt" "$c"
-    echo "cmd=$c status=$status output=$output"
-    [ "$status" -eq 0 ] || return 1
-    [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ] || return 1
-    [[ "$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$output")" == *FORGE_QUEUE_* ]] || return 1
-  done <<'CMDS'
-FORGE_QUEUE_CONTAINMENT=throwaway-home bash scripts/forge/queue.sh integrate
-FORGE_QUEUE_MAX_BATCH=2 FORGE_QUEUE_LOCK_TRIES=5 bash scripts/forge/queue.sh integrate
-CMDS
-  [ "$n" -eq 2 ]
+  [ "$n" -eq 3 ]
   # an exported CDPATH (that would point scripts/forge at the source) changes nothing
   export CDPATH="$WORK/nowhere:$SRC"
   run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
-  [ -z "$output" ]
+  [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ]
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -2111,8 +2162,12 @@ CMDS
   done <<'CMDS'
 git commit -m "docs: run bash scripts/forge/queue.sh integrate from the repo"
 cat scripts/forge/queue.sh | grep -c "queue.sh integrate"
+bash scripts/forge/queue.sh status | grep -n integrate
+ls scripts/forge/queue.sh && echo integrate
+grep -rn queue.sh integrate docs
+bash scripts/forge/queue.sh -x integrate
 CMDS
-  [ "$n" -eq 2 ]
+  [ "$n" -eq 6 ]
   run grep -c '"event":"override' "$LOG"; [ "$output" = "0" ]
   # ...and the real invocation that follows still finds it
   run currency_hook "$SRC" "$INTEGRATE"
@@ -2233,12 +2288,12 @@ CMDS
   [ "$status" -eq 2 ]
   run grep -c '"event":"override"' "$LOG"; [ "$output" = "0" ]
   unset CLAUDE_GATE_OVERRIDE
-  # A CURRENT runtime leaves stdout empty — the normal permission flow, where the
-  # shipped permissions.ask entry for the merge prompts the human.
+  # A CURRENT runtime is allowed — and the hook itself asks the human, whatever
+  # spelling the settings' prefix-matched ask entries would or would not catch.
   git -C "$SRC" checkout -q -- home/agents/a.md
   local out
   out="$(currency_hook "$SRC" "$INTEGRATE" 2>/dev/null)"
-  [ -z "$out" ]
+  [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" = ask ]
   jq -e '.permissions.ask | index("Bash(bash scripts/forge/queue.sh integrate:*)")' \
     "$REPO_ROOT/home/settings.base.json" >/dev/null
 }
