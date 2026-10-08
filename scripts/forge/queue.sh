@@ -1358,6 +1358,7 @@ _queue_gate_set() {
   # forever. The mock gate writes only to a file, so this was invisible until a
   # real bar ran it (AB#529's landing; AB#593). Redirect the whole subshell.
   (
+    # DEFERRED: AB#732 — gate resolves env/bash/bats via the operator PATH from the tree cwd; pass absolute-only PATH entries and /usr/bin/env by path.
     cd "$tree" || exit 1
     env -i "${gate_env[@]}" \
       ${_contain_cmd[@]+"${_contain_cmd[@]}"} \
@@ -1411,6 +1412,7 @@ _queue_gate_set() {
 # reference here, so state written by an earlier gate run — a pin or bar edited
 # in the trusted worktree, a binary planted on a PATH directory — still
 # corroborates (the operator sees the pin value and file below; AB#725 owns it).
+# DEFERRED: AB#732 — corroboration reuses the gate's throwaway HOME (state from the SAME run); use a fresh seeded HOME.
 _queue_corroborate_config_error() {
   local repo="$1" bar out="" crc=0
   shift

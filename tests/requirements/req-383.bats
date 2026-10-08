@@ -23,6 +23,7 @@ WORKFLOWS="${REPO_ROOT}/.github/workflows"
   [ "$refs" -gt 0 ]
   [ "$refs" -eq "$pinned" ]
   # …and no other bats install source exists (package manager or action).
+  # DEFERRED: AB#732 — regex misses 'bats-core' package names and matches 'pipefail'.
   [ -z "$(grep -rhiE --include='*.yml' --include='*.yaml' \
     '(apt(-get)?|brew|npm|npx|pip|yarn|gem)[^#]*[^a-z-]bats([^a-z-]|$)|uses:[^#]*bats' "$WORKFLOWS" || true)" ]
 }

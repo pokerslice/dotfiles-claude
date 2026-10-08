@@ -566,6 +566,7 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
     the gate runs with cwd set to the prospective merged tree, so a relative
     path would execute the *tree's* copy of the bar, which a change could
     rewrite to pass itself (AB#594 security review, F1).
+    <!-- DEFERRED: AB#732 — quote this path -->
   - **The queue's own suite, with the real gate in env.** The allowlist above
     passes `FORGE_QUEUE_*` through, so `FORGE_QUEUE_GATE` is visible to whatever
     the gate executes. A gate of `bats tests/` therefore re-runs

@@ -1166,6 +1166,7 @@ EOF
   [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail" ]
 }
 
+# DEFERRED: AB#732 — pin FORGE_QUEUE_CONTAINMENT.
 @test "AB#661: a bats reachable only through a HOME-relative PATH entry is corroborated under containment" {
   mock_seed
   fixture_native_batching
