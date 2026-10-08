@@ -1768,9 +1768,120 @@ OVR() { printf '%s' "$HOME/.claude/gate-override.json"; }
   run currency_hook "$SRC" 'cd "$WT" && bash scripts/forge/queue.sh integrate'
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"changes directory to"* ]]
-  # ...and a mere word "cd" that is not a command does not move anything
+  [[ "$output" == *"changes directory before integrating"* ]]
+  # ...and a word "cd" the hook cannot place as a command is not guessed at: it
+  # is refused (AB#698 round 4), never silently ignored
   run currency_hook "$SRC" "echo cd /nowhere; $INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"changes directory before integrating"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a cd the hook cannot follow is refused even outside a harness" {
+  _harness_fixture
+  local Q="$WORK/plain"; mkdir -p "$Q"
+  git -C "$Q" init -q; git -C "$Q" config user.email t@t; git -C "$Q" config user.name t
+  printf 'x\n' >"$Q/f"; git -C "$Q" add -A; git -C "$Q" commit -qm q
+  local c n=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    run currency_hook "$Q" "$c"
+    echo "cmd=$c status=$status output=$output"
+    [ "$status" -eq 2 ] || return 1
+    [[ "$output" == *"changes directory before integrating"* ]] || return 1
+  done <<CMDS
+cd -- $SRC && bash scripts/forge/queue.sh integrate
+cd -P $SRC && bash scripts/forge/queue.sh integrate
+cd -L $SRC && bash scripts/forge/queue.sh integrate
+cd - && bash scripts/forge/queue.sh integrate
+cd "\$X" && bash scripts/forge/queue.sh integrate
+cd \$(echo /) && bash scripts/forge/queue.sh integrate
+cd \`pwd\` && bash scripts/forge/queue.sh integrate
+pushd /tmp && popd && bash scripts/forge/queue.sh integrate
+popd && bash scripts/forge/queue.sh integrate
+pushd && bash scripts/forge/queue.sh integrate
+cd +1 && bash scripts/forge/queue.sh integrate
+cd $SRC $WORK && bash scripts/forge/queue.sh integrate
+cd $SRC/no-such-dir && bash scripts/forge/queue.sh integrate
+CMDS
+  [ "$n" -eq 13 ]
+  # `cd` alone goes to $HOME, which must itself resolve
+  HOME="$WORK/no-home" run currency_hook "$Q" "cd && $INTEGRATE" "$SRC/home/hooks/gate-runtime-currency.sh"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"changes directory before integrating"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a cd outside a plain command position or whose effect cannot reach the integrate is refused" {
+  _harness_fixture
+  local Q="$WORK/plain"; mkdir -p "$Q"
+  git -C "$Q" init -q; git -C "$Q" config user.email t@t; git -C "$Q" config user.name t
+  printf 'x\n' >"$Q/f"; git -C "$Q" add -A; git -C "$Q" commit -qm q
+  local c n=0
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    run currency_hook "$Q" "$c"
+    echo "cmd=$c status=$status output=$output"
+    [ "$status" -eq 2 ] || return 1
+    [[ "$output" == *"changes directory before integrating"* ]] || return 1
+  done <<CMDS
+if cd $SRC; then bash scripts/forge/queue.sh integrate; fi
+while cd $SRC; do bash scripts/forge/queue.sh integrate; done
+! cd $SRC && bash scripts/forge/queue.sh integrate
+FOO=1 cd $SRC && bash scripts/forge/queue.sh integrate
+builtin cd $SRC && bash scripts/forge/queue.sh integrate
+command cd $SRC && bash scripts/forge/queue.sh integrate
+exec cd $SRC && bash scripts/forge/queue.sh integrate
+time cd $SRC && bash scripts/forge/queue.sh integrate
+true || cd $SRC && bash scripts/forge/queue.sh integrate
+cd $SRC || bash scripts/forge/queue.sh integrate
+cd $SRC; bash scripts/forge/queue.sh integrate
+cd $SRC | bash scripts/forge/queue.sh integrate
+cd $SRC & bash scripts/forge/queue.sh integrate
+(cd $SRC); bash scripts/forge/queue.sh integrate
+{ cd $SRC && true; }; bash scripts/forge/queue.sh integrate
+CMDS
+  [ "$n" -eq 15 ]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a bracketed cd and integrate are detected and judged" {
+  _harness_fixture
+  _clone "$UP" "$WORK/other"
+  _advance_origin home/agents/a.md "agent v2"
+  git -C "$WORK/other" pull -q
+  _change_worktree "$WORK/other" "$WORK/wt"
+  local c n=0
+  # from the CURRENT source into the stale-relative worktree: judged, so refused
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    run currency_hook "$SRC" "$c"
+    echo "cmd=$c status=$status output=$output"
+    [ "$status" -eq 2 ] || return 1
+    [[ "$output" == *"origin/main of $WORK/wt"* ]] || return 1
+  done <<CMDS
+( cd $WORK/wt && bash scripts/forge/queue.sh integrate )
+(cd $WORK/wt && bash scripts/forge/queue.sh integrate)
+{ cd $WORK/wt && bash scripts/forge/queue.sh integrate; }
+CMDS
+  [ "$n" -eq 3 ]
+  # an integrate wrapped in brackets is still an integrate
+  run currency_hook "$WORK/wt" "(bash scripts/forge/queue.sh integrate)"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"origin/main of $WORK/wt"* ]]
+  run currency_hook "$WORK/wt" "{ bash scripts/forge/queue.sh integrate; }"
+  [ "$status" -eq 2 ]
+  # a group whose cd is followed by ';' is refused, never passed unjudged
+  run currency_hook "$SRC" "{ cd $WORK/wt; bash scripts/forge/queue.sh integrate; }"
+  [ "$status" -eq 2 ]
+  # ...and a bracketed cd into a CURRENT harness is followed and allowed
+  run currency_hook "$WORK" "( cd $SRC && bash scripts/forge/queue.sh integrate )"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
 }

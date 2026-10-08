@@ -69,8 +69,14 @@
 # (`gate-o{verride,}`, a variable assembled in pieces) and nested interpreters
 # (`python -c` building the name) defeat it — the AB#649 class. And a Bash call
 # that runs OUTSIDE the sandbox — approved by the Operator, or by the auto-mode
-# classifier — meets only that scan, since permissions.allow includes Bash(*). A
-# follow-up item scopes that; this gate cannot.
+# classifier — meets only that scan, since permissions.allow includes Bash(*).
+# DEFERRED: AB#720 scopes that; this gate cannot.
+# BLIND SPOT: an integrate hidden in `bash -c '…'`, `eval`, a shell function or
+# an alias is not detected at all, so it is not gated — DEFERRED: AB#649.
+# ALSO OUT OF SCOPE HERE — DEFERRED: AB#721: rendered-settings drift at merge
+# time; a stall watchdog for this hook; BASH_ENV / ENV / PATH / GIT_* prefixes
+# on the integrate command; surfacing `override-unused` in /retro; a count guard
+# and a cmp on the sandbox allowWrite list; tamper-evidence wording for the log.
 #
 # Contract (Claude Code PreToolUse):
 #   stdin  — {"tool_name":"Bash","tool_input":{"command":"…"},"cwd":"…"}
@@ -139,22 +145,37 @@ esac
 # A `queue.sh` command token (basename queue.sh) whose first POSITIONAL argument
 # (flags skipped) is `integrate`, before any command separator. Every such call
 # is counted: the override honours exactly one.
+#
+# Matching runs on NORMALISED tokens: leading `(`/`{` and trailing `)`/`}` are
+# stripped, so `(cd X && bash scripts/forge/queue.sh integrate)` and
+# `{ bash scripts/forge/queue.sh integrate; }` are recognised. (A token that is
+# only brackets normalises to empty.) An integrate hidden inside `bash -c '…'`,
+# `eval`, a function or an alias is NOT seen at all — DEFERRED: AB#649.
+ntok=()
+for _t in ${tokens[@]+"${tokens[@]}"}; do
+  while :; do case "$_t" in '('*|'{'*) _t="${_t#?}" ;; *) break ;; esac; done
+  while :; do case "$_t" in *')'|*'}') _t="${_t%?}" ;; *) break ;; esac; done
+  ntok+=("$_t")
+done
+
 _integrates=0
 _qtok=""
 _qidx=-1
-_n=${#tokens[@]}
+_n=${#ntok[@]}
 _i=0
 while [ "$_i" -lt "$_n" ]; do
-  case "${tokens[$_i]}" in
+  case "${ntok[$_i]}" in
     */queue.sh|queue.sh)
       _j=$((_i + 1))
       while [ "$_j" -lt "$_n" ]; do
         case "${tokens[$_j]}" in
           '&&'|'||'|';'|'|'|'&') break ;;   # end of this sub-command
+        esac
+        case "${ntok[$_j]}" in
           -*) _j=$((_j + 1)); continue ;;    # skip flags/options
           integrate)
             _integrates=$((_integrates + 1))
-            if [ -z "$_qtok" ]; then _qtok="${tokens[$_i]}"; _qidx=$_i; fi
+            if [ -z "$_qtok" ]; then _qtok="${ntok[$_i]}"; _qidx=$_i; fi
             break ;;
           *) break ;;                         # first positional is not `integrate`
         esac
@@ -172,44 +193,109 @@ done
 # be) is remembered: with a harness cwd it is a refusal, never a pass.
 #
 # _resolve_dir <word> <base> — the directory a shell word names, or non-zero when
-# the hook cannot know it (a `$` expansion, a nonexistent path).
+# the hook cannot know it (an expansion, a nonexistent path, a relative name a
+# CDPATH in the hook's environment could redirect).
 # shellcheck disable=SC2088  # a LITERAL leading ~ in the word is what is matched
 _resolve_dir() {
   local w="$1" b="$2" d
   case "$w" in
-    *'$'*|*'`'*) return 1 ;;
+    *'$'*|*'`'*|*'*'*|*'?'*|*'['*) return 1 ;;
     '~')   d="${HOME:-}" ;;
     '~/'*) d="${HOME:-}/${w#\~/}" ;;
     /*)    d="$w" ;;
-    *)     d="$b/$w" ;;
+    ./*|../*|.|..) d="$b/$w" ;;
+    *)     [ -z "${CDPATH:-}" ] || return 1
+           d="$b/$w" ;;
   esac
   [ -n "$d" ] && [ -d "$d" ] || return 1
   printf '%s' "$d"
 }
 
-# A `cd`/`pushd` earlier in the same command moves the directory queue.sh runs
-# in — and so the repository it merges. Follow it; one the hook cannot resolve
-# makes the merged repository unknown.
+# CD-LIKE CONSTRUCTS (AB#698 review round 3, finding 1). A `cd`/`pushd` before
+# the integrate moves the directory queue.sh runs in — and so the repository it
+# merges. It is FOLLOWED only when its effect provably reaches the integrate:
+#   * it is in plain command position: the first word, or right after `&&`, `;`
+#     or `&`, or right after an opening `(`/`{` (stripped as above);
+#   * the separator after its argument is `&&` — not `;` or `||` (the integrate
+#     would also run when the cd FAILED, in the old directory), `|` or `&` (the
+#     cd runs in a subshell);
+#   * it is not inside a `( … )`/`{ … }` group that closes before the integrate;
+#   * it has at most one argument and that resolves (see _resolve_dir); `cd`
+#     alone means a real $HOME.
+# Anything else — `popd`, `pushd` with no argument, an option (`-`, `--`, `-P`,
+# `-L`, …) or stack entry (`+N`), two arguments (zsh `cd old new`), an expansion, or a cd after `if`/`then`/`do`/`!`/`time`, a NAME=VALUE
+# prefix, `builtin`/`command`/`exec`, a pipe or `||` — leaves the merged
+# repository unknown, and the integrate is REFUSED UNCONDITIONALLY: an integrate
+# never needs a cd the hook cannot follow.
 eff="$cwd"
 cd_unresolved=""
+depth=0
+cd_depth=-1
 _k=0
 while [ "$_k" -lt "$_qidx" ]; do
-  # only in command position: first word, or right after a separator
-  _prev=';'
-  [ "$_k" -gt 0 ] && _prev="${tokens[$((_k - 1))]}"
-  case "$_prev" in '&&'|'||'|';'|'|'|'&') ;; *) _k=$((_k + 1)); continue ;; esac
-  case "${tokens[$_k]}" in
-    cd|pushd)
-      _a="${tokens[$((_k + 1))]:-}"
-      case "$_a" in
-        ''|'&&'|'||'|';'|'|'|'&') _a='~' ;;
-        -*) cd_unresolved="$_a" ;;
-      esac
-      if [ -z "$cd_unresolved" ]; then
-        _d="$(_resolve_dir "$_a" "$eff")" && eff="$_d" || cd_unresolved="$_a"
-      fi
+  _raw="${tokens[$_k]}"
+  _w="${ntok[$_k]}"
+  # brackets opening BEFORE this word (whitespace-free tokens only: a quoted
+  # argument such as "fix (x)" is not shell syntax)
+  _open=0; _close=0
+  case "$_raw" in
+    *[[:space:]]*) ;;
+    *)
+      _r="$_raw"
+      while :; do case "$_r" in '('*|'{'*) _r="${_r#?}"; _open=$((_open + 1)) ;; *) break ;; esac; done
+      while :; do case "$_r" in *')'|*'}') _r="${_r%?}"; _close=$((_close + 1)) ;; *) break ;; esac; done
       ;;
   esac
+  depth=$((depth + _open))
+  case "$_w" in
+    cd|pushd|popd)
+      _prev=';'
+      if [ "$_open" -eq 0 ] && [ "$_k" -gt 0 ]; then
+        _prev="${tokens[$((_k - 1))]}"
+        [ -z "${ntok[$((_k - 1))]}" ] && _prev='('    # a bracket-only token
+      fi
+      # the separator that ends this cd's simple command, and its argument
+      _a=""; _nargs=0; _next=""
+      _m=$((_k + 1))
+      while [ "$_m" -lt "$_n" ]; do
+        case "${tokens[$_m]}" in
+          '&&'|'||'|';'|'|'|'&') _next="${tokens[$_m]}"; break ;;
+        esac
+        if [ -n "${ntok[$_m]}" ]; then
+          _nargs=$((_nargs + 1))
+          [ "$_nargs" -eq 1 ] && _a="${ntok[$_m]}"
+        fi
+        _m=$((_m + 1))
+      done
+      _why=""
+      case "$_prev" in '&&'|';'|'&'|'(') ;; *) _why="a $_w outside a plain command position" ;; esac
+      case "$_next" in '&&') ;; *) [ -n "$_why" ] || _why="a $_w whose effect does not reach the integrate (followed by '${_next:-end}')" ;; esac
+      if [ -z "$_why" ]; then
+        if [ "$_w" = popd ]; then
+          _why="popd (the directory stack is unknown)"
+        elif [ "$_nargs" -eq 0 ]; then
+          if [ "$_w" = pushd ]; then _why="pushd with no argument"; else _a='~'; fi
+        fi
+      fi
+      if [ -z "$_why" ]; then
+        case "$_a" in -*|+*) _why="$_w $_a" ;; esac
+        [ "$_nargs" -le 1 ] || _why="$_w with $_nargs arguments"
+      fi
+      if [ -z "$_why" ]; then
+        if _d="$(_resolve_dir "$_a" "$eff")"; then
+          eff="$_d"; cd_depth=$depth
+        else
+          _why="$_w $_a"
+        fi
+      fi
+      if [ -n "$_why" ] && [ -z "$cd_unresolved" ]; then cd_unresolved="$_why"; fi
+      ;;
+  esac
+  depth=$((depth - _close))
+  # a group holding a followed cd closed before the integrate: its cd is undone
+  if [ "$cd_depth" -gt 0 ] && [ "$depth" -lt "$cd_depth" ] && [ -z "$cd_unresolved" ]; then
+    cd_unresolved="a cd inside a ( ) or { } group that closes before the integrate"
+  fi
   _k=$((_k + 1))
 done
 
@@ -223,10 +309,6 @@ if [ -n "$_qdir" ]; then
   tok_top="$(_hook_git -C "$_qdir" rev-parse --show-toplevel 2>/dev/null)" || tok_top=""
 fi
 cwd_top="$(_hook_git -C "$eff" rev-parse --show-toplevel 2>/dev/null)" || cwd_top=""
-orig_top="$cwd_top"
-if [ "$eff" != "$cwd" ]; then
-  orig_top="$(_hook_git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || orig_top=""
-fi
 
 # The repository the queue MERGES is its cwd's (_queue_repo_root); the token's
 # only when the cwd is not in a repository at all.
@@ -241,12 +323,8 @@ for _r in "$tok_top" "$cwd_top"; do
 done
 unresolved=""
 if [ -n "$cd_unresolved" ]; then
-  for _r in "$orig_top" "$tok_top"; do
-    if [ -n "$_r" ] && hook_is_harness "$_r"; then
-      unresolved="runtime currency could not be determined: the command changes directory to '$cd_unresolved', which the hook cannot resolve, before integrating"
-      break
-    fi
-  done
+  # UNCONDITIONAL — whatever the cwd or the token: the merged repository is unknown.
+  unresolved="runtime currency could not be determined: the command changes directory before integrating in a way the hook cannot follow ($cd_unresolved)"
 elif [ -z "$tok_top" ] && [ -n "$cwd_top" ] && hook_is_harness "$cwd_top"; then
   unresolved="runtime currency could not be determined: the queue.sh path '$_qtok' does not resolve to a repository"
 fi

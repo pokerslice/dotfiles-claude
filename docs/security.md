@@ -58,14 +58,27 @@ What keeps the agent from minting it, and exactly how far each layer reaches:
 assembled in pieces, base64, a nested `python -c`. Sandboxed, those still hit
 the OS write refusal. But `permissions.allow` carries `Bash(*)`, so a Bash call
 that runs **outside the sandbox** — approved by the Operator, *or by the
-auto-mode classifier* — meets only the text scan and can write the file. A
-follow-up item scopes that; nothing here closes it.
+auto-mode classifier* — meets only the text scan and can write the file.
+`DEFERRED: AB#720` scopes that; nothing here closes it.
 
 The gate itself guards against **accidental** staleness, not an adversary: it
 judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or
 `origin/HEAD`, or `init.defaultBranch`) can be moved by anyone who can write
 the repository. `queue.sh` fetches before it lands, so a moved ref fools the
 gate, not the merge.
+
+**Every guarantee above presupposes that the projection source is not writable
+by the sandboxed agent** — its `home/hooks/` and the other projected link
+targets (`home/agents`, `home/skills`, `scripts/boards`, `scripts/forge`,
+`templates`, `home/CLAUDE.md`). That means the runtime is projected from a
+*separate* clone that the sandbox write-denies. In the same-clone topology —
+the runtime projected from the very checkout the session works in — sandboxed
+Bash can edit the hook code itself, and that code then runs **unsandboxed** as
+a hook; no check inside the hook can defend against its own replacement. The
+effective sandbox write allowlist has also been observed to contain `"*"`
+(AB#719), which, where present, voids the sandbox layer this page relies on.
+`DEFERRED: AB#718` (render a source-write-deny for the projection source).
+`DEFERRED: AB#719` (the `"*"` write grant).
 
 ---
 
