@@ -142,9 +142,12 @@ operator-approved deviation from the skill.)
 board — and, for the mock, which state file — the drain claims from and writes
 back to, and `forge.env` decides how changes land. Protect both — but mind the
 order, because `gate.json` protects itself and `gate-tracked-edit.sh` has no
-bootstrap exemption: write `board.env` (step 3) and `forge.env` (step 4)
-**first**, and add both to `protected` as the **last onboarding write** to
-`gate.json`. From then on, redirecting either needs a work item and review.
+bootstrap exemption — only the *first* write of `gate.json` (step 2, when no
+`gate.json` exists yet) passes without a work-item context. So write `board.env`
+(step 3) and `forge.env` (step 4) first, then add both to `protected` as a
+**tracked edit**: a work item for the onboarding and its marker
+(`.claude/wi-context.json`, as for step 5 option 2), never `CLAUDE_GATE_OVERRIDE`.
+From then on, redirecting either needs a work item and review.
 
 ## 4. Delivery path — the forge port and the landing route (REQ-635)
 
