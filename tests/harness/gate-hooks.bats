@@ -1836,12 +1836,13 @@ _timed_hook() {
   wait "$pid" || _rc=$?
   _el=$(( $(date +%s) - start ))
 }
-# _dense_json <bytes> <tail> <cwd> — a command of short words padded to <bytes>,
-# ending in <tail>, as hook input in $WORK/dense.json.
+# _dense_json <bytes> <tail> <cwd> [unit] — a command of short words (default
+# unit "a ", or e.g. "a;" for one token per byte) padded to <bytes>, ending in
+# <tail>, as hook input in $WORK/dense.json; the raw command in $WORK/cmd.
 _dense_json() {
-  awk -v n="$1" 'BEGIN { s = ""; while (length(s) < n) s = s "a a a a a a a a a a a a a a a a "; printf "%s", substr(s, 1, n) }' >"$WORK/pad"
-  { cat "$WORK/pad"; printf '%s' "$2"; } \
-    | jq -Rs --arg cwd "$3" '{tool_name:"Bash",tool_input:{command:.},cwd:$cwd}' >"$WORK/dense.json"
+  awk -v n="$1" -v u="${4:-a }" 'BEGIN { s = ""; while (length(s) < n) s = s u u u u u u u u; printf "%s", substr(s, 1, n) }' >"$WORK/pad"
+  { cat "$WORK/pad"; printf '%s' "$2"; } >"$WORK/cmd"
+  jq -Rs --arg cwd "$3" '{tool_name:"Bash",tool_input:{command:.},cwd:$cwd}' <"$WORK/cmd" >"$WORK/dense.json"
 }
 _bashes() {  # the bashes to measure under: /bin/bash when present, and PATH's
   [ -x /bin/bash ] && printf '%s\n' /bin/bash
@@ -1854,7 +1855,10 @@ QSPLIT='; bash scripts/forge/q"ueue.sh" integ"rate"'
   _harness_fixture
   printf 'local hack\n' >>"$SRC/home/agents/a.md"           # a stale source
   [ -x /bin/bash ] || echo "# /bin/bash absent: measuring under PATH bash only" >&3
-  _dense_json 64000 "$QSPLIT" "$SRC"
+  # One token per byte (`a;a;…`), right at the cap: the densest input the hook
+  # still has to judge rather than refuse outright.
+  _dense_json 65480 "$QSPLIT" "$SRC" 'a;'
+  [ "$(wc -c <"$WORK/cmd" | tr -d ' ')" -le 65536 ]
   local b n=0
   while IFS= read -r b; do
     n=$((n + 1))
