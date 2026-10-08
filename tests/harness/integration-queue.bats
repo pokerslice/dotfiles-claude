@@ -1166,6 +1166,31 @@ EOF
   [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "fail" ]
 }
 
+@test "AB#661: a bats reachable only through a HOME-relative PATH entry is corroborated under containment" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _write_gate_cfg 65 65
+  # The caller's real HOME holds the PINNED bats under ~/hb, reached through a
+  # literal `~/hb` PATH entry (bash tilde-expands PATH entries). The gate runs
+  # with a throwaway HOME, so for it `~/hb` is empty and the wrong host bats is
+  # found -> 65. Corroboration must run under the SAME containment and agree;
+  # run with the real HOME it would find the pinned bats and eject a good change.
+  mkdir -p "$TMP/realhome/hb"
+  printf '#!/usr/bin/env bash\necho "Bats %s"\n' "$(_bats_pin)" >"$TMP/realhome/hb/bats"
+  chmod +x "$TMP/realhome/hb/bats"
+
+  run env HOME="$TMP/realhome" PATH="~/hb:$(_host_bats 0.0.1-wrong):$PATH" \
+    FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
+  echo "$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" != *"EJECTED"* ]]
+  grep -qF "CORROBORATED by the trusted" <<<"$output"
+  [ "$(jq -r '[.gate_runs[].verdict] | join(",")' "$FORGE_QUEUE_STATE")" = "config-error" ]
+  [ "$(jq -r '.entries[0].state' "$FORGE_QUEUE_STATE")" = "queued" ]
+}
+
 @test "AB#661: a corroborated config error prints the pin value and its source file" {
   mock_seed
   fixture_native_batching
@@ -1176,9 +1201,15 @@ EOF
   run env PATH="$(_host_bats 0.0.1-wrong):$PATH" FORGE_QUEUE_GATE="$TMP/gate-cfg.sh" bash "$QUEUE" integrate
   echo "$output"
   [ "$status" -eq 65 ]
-  grep -qF "CORROBORATED by the trusted ${REPO}/scripts/drain/verification-bar.sh" <<<"$output"
+  # Expected paths are derived the way the code derives them, never from $REPO's
+  # spelling: the queue names the trusted repo by `git rev-parse --show-toplevel`
+  # and the bar names its pin file canonically (`pwd -P`). In a clean clone under
+  # macOS $TMPDIR, $REPO is /var/... while both of those are /private/var/...
+  top="$(git -C "$REPO" rev-parse --show-toplevel)"
+  pinfile="$(cd "$REPO/scripts" && pwd -P)/lint-shell.sh"
+  grep -qF "CORROBORATED by the trusted ${top}/scripts/drain/verification-bar.sh" <<<"$output"
   # The operator sees the pin VALUE and the absolute FILE it was read from.
-  grep -qF "BATS_PINNED=\"$(_bats_pin)\" in ${REPO}/scripts/lint-shell.sh" <<<"$output"
+  grep -qF "BATS_PINNED=\"$(_bats_pin)\" in ${pinfile}" <<<"$output"
   grep -qF "Bats 0.0.1-wrong" <<<"$output"
 }
 

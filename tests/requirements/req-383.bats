@@ -12,6 +12,19 @@ WORKFLOWS="${REPO_ROOT}/.github/workflows"
   # Find all bats-core clone commands and verify they are pinned
   unpinned=$(grep -rh 'git clone.*bats-core\.git' "$WORKFLOWS" | grep -v -- '--branch' || true)
   [ -z "$unpinned" ]
+  # AB#661: EVERY bats-core source reference (repo URL or .git clone source) in
+  # any workflow is the single-source pinned clone (tag derived from
+  # lint-shell.sh, cloned into $dest) — the count of such lines equals the count
+  # of that exact line…
+  local refs pinned
+  refs=$(grep -rhE --include='*.yml' --include='*.yaml' 'github\.com/bats-core|bats-core\.git' "$WORKFLOWS" | wc -l | tr -d ' ')
+  pinned=$(grep -rhF --include='*.yml' --include='*.yaml' \
+    'git clone --depth 1 --branch "v${batsv}" https://github.com/bats-core/bats-core.git "$dest"' "$WORKFLOWS" | wc -l | tr -d ' ')
+  [ "$refs" -gt 0 ]
+  [ "$refs" -eq "$pinned" ]
+  # …and no other bats install source exists (package manager or action).
+  [ -z "$(grep -rhiE --include='*.yml' --include='*.yaml' \
+    '(apt(-get)?|brew|npm|npx|pip|yarn|gem)[^#]*[^a-z-]bats([^a-z-]|$)|uses:[^#]*bats' "$WORKFLOWS" || true)" ]
 }
 
 # AB#661: the bats pin moved to ONE source, scripts/lint-shell.sh, which both

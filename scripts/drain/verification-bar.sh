@@ -57,7 +57,7 @@
 # your own worktree, never a relative one (which would run the merged tree's own
 # copy of this bar — AB#594 F1, change-flow.md § The integration queue):
 #
-#   export FORGE_QUEUE_GATE="bash $(git rev-parse --show-toplevel)/scripts/drain/verification-bar.sh"
+#   export FORGE_QUEUE_GATE="bash \"$(git rev-parse --show-toplevel)/scripts/drain/verification-bar.sh\""
 #   bash scripts/forge/queue.sh integrate
 #
 set -euo pipefail
@@ -80,23 +80,20 @@ _vbar_bats_args() {
 # get to choose which bats judges it. Resolved at load time (before any cd) and
 # with parameter expansion, not `dirname`, so a minimal-PATH caller still works.
 # A BASH_SOURCE without a slash is a file bash opened from $PWD (one it found on
-# PATH is reported with its full path); it is still checked and resolved rather
-# than assumed. `CDPATH=` keeps an exported CDPATH from redirecting the cd (and
-# from making cd print the directory into the captured value -- a spurious 65).
-_vbar_src="${BASH_SOURCE[0]}"
-case "$_vbar_src" in
-  */*) ;;
-  *) [ -f "$_vbar_src" ] || _vbar_src="$(type -P -- "$_vbar_src" 2>/dev/null || printf '%s' "$_vbar_src")" ;;
-esac
-case "$_vbar_src" in
-  */*) _VBAR_DIR="$(CDPATH='' cd -- "${_vbar_src%/*}" && pwd)" ;;
+# PATH is reported with its full path). `CDPATH=` keeps an exported CDPATH from
+# redirecting the cd (and from making cd print the directory into the captured
+# value -- a spurious 65).
+case "${BASH_SOURCE[0]}" in
+  */*) _VBAR_DIR="$(CDPATH='' cd -- "${BASH_SOURCE[0]%/*}" && pwd)" ;;
   *)   _VBAR_DIR="$(CDPATH='' cd -- . && pwd)" ;;
 esac
 
-# _vbar_pin_file — the absolute path of the file the pin is read from.
+# _vbar_pin_file — the CANONICAL (symlink-free, `pwd -P`) absolute path of the
+# file the pin is read from, so the path an operator is shown is the same however
+# the bar was reached (e.g. /var vs /private/var on macOS).
 _vbar_pin_file() {
   local d
-  d="$(CDPATH='' cd -- "${_VBAR_DIR}/.." 2>/dev/null && pwd)" || d="${_VBAR_DIR}/.."
+  d="$(CDPATH='' cd -- "${_VBAR_DIR}/.." 2>/dev/null && pwd -P)" || d="${_VBAR_DIR}/.."
   printf '%s/lint-shell.sh' "$d"
 }
 
@@ -149,9 +146,15 @@ _vbar_step() {
 }
 
 _vbar_run() {
-  local repo="${1:-$PWD}"
   # FIRST, before any suite: the host must have the pinned bats.
   _vbar_assert_bats_version || exit 65
+  _vbar_run_suites "${1:-$PWD}"
+}
+
+# _vbar_run_suites <repo> — the bar proper. Callers assert the bats version
+# first (_vbar_run, _vbar_run_clean), exactly once.
+_vbar_run_suites() {
+  local repo="$1"
   cd "$repo"
 
   local par
@@ -240,7 +243,7 @@ _vbar_run_clean() {
   _vbar_clean_clone "$top" "$clone/repo" \
     || { echo "verification-bar.sh: clone of '$top' failed" >&2; exit 73; }  # EX_CANTCREAT
   echo "### clean-clone: ambient core.hooksPath neutralised; running the bar ###"
-  _vbar_run "$clone/repo"
+  _vbar_run_suites "$clone/repo"   # version already asserted above
 }
 
 # _vbar_clean_clone <src-toplevel> <dest> — clone with ambient hook config

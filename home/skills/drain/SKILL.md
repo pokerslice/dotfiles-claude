@@ -261,7 +261,10 @@ tail. **A fully green suite is the bar.** There is no "pre-existing / unrelated"
 failure: prove it fails identically on the base branch, or it is yours. Run the
 local bar in a **clean clone** so ambient git config (a global `core.hooksPath`
 most bitingly) cannot fail the hook/install suites for reasons unrelated to the
-change: `bash scripts/drain/verification-bar.sh run-clean` (AB#594). For a new or
+change: `bash scripts/drain/verification-bar.sh run-clean` (AB#594). If it exits
+**65** (`CONFIGURATION ERROR`: this host's bats is missing or not the pinned
+version) nothing was tested — that is a host fault and a **systemic STOP** (§3),
+not a red bar: no fix round, fix the host and re-run. For a new or
 changed **enforcement mechanism** (a hook, a `validate-config.sh` gate section, a
 bats conformance assertion) the green run is not evidence until the test has been
 shown to **fail** — produce that with `bash scripts/drain/falsify.sh --worktree

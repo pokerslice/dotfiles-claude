@@ -1217,7 +1217,9 @@ _queue_sandbox_profile() {
 # _queue_gate_set <purpose> <base> <id>... — build the prospective merged result
 # for exactly this set and execute the mandatory gates against it, ONCE.
 #
-# Exit: 0 passed, 1 failed, 3 the set does not combine.
+# Exit: 0 passed, 1 failed, 3 the set does not combine, 65 the gate exited 65
+# AND the trusted bats-version-check, run under the same containment,
+# corroborated it (a host configuration error — AB#661).
 # _queue_unit_usable <base> <id>... — every value this unit contributes to a
 # git or jq invocation, re-checked against the predicate that guarded it at the
 # door. Called before the unit is touched, and again inside _queue_gate_set
@@ -1333,6 +1335,19 @@ _queue_gate_set() {
   if [ "${_QUEUE_CONTAINMENT}" = "sandbox-exec" ]; then
     _contain_cmd=(/usr/bin/sandbox-exec -p "$(_queue_sandbox_profile)")
   fi
+  # The gate's complete environment, built once so the corroboration below runs
+  # with EXACTLY the same one (AB#661): scrubbed allowlist, then containment (its
+  # HOME overrides), then the queue's own FORGE_QUEUE_* values.
+  local -a gate_env=("${_QUEUE_GATE_ENV[@]}")
+  if [ "${#_contain_env[@]}" -gt 0 ]; then gate_env+=("${_contain_env[@]}"); fi
+  gate_env+=(
+    "FORGE_QUEUE_UNIT=$ids"
+    "FORGE_QUEUE_BASE=$base"
+    "FORGE_QUEUE_GATED_TIP=$tip"
+    "FORGE_QUEUE_TREE=$tree"
+    "FORGE_QUEUE_REPO=$gate_repo"
+    "FORGE_QUEUE_IN_GATE=1"
+  )
   rc=0
   # The gate's OWN output goes to stderr, never this function's stdout: the
   # only thing on stdout is the gated tip below, which the caller captures with
@@ -1344,30 +1359,26 @@ _queue_gate_set() {
   # real bar ran it (AB#529's landing; AB#593). Redirect the whole subshell.
   (
     cd "$tree" || exit 1
-    env -i "${_QUEUE_GATE_ENV[@]}" \
-      ${_contain_env[@]+"${_contain_env[@]}"} \
-      FORGE_QUEUE_UNIT="$ids" \
-      FORGE_QUEUE_BASE="$base" \
-      FORGE_QUEUE_GATED_TIP="$tip" \
-      FORGE_QUEUE_TREE="$tree" \
-      FORGE_QUEUE_REPO="$gate_repo" \
-      FORGE_QUEUE_IN_GATE=1 \
+    env -i "${gate_env[@]}" \
       ${_contain_cmd[@]+"${_contain_cmd[@]}"} \
       bash -c "${_QUEUE_GATE_EFFECTIVE}"
   ) >&2 || rc=$?
-  rm -rf "$work"
-  [ -n "$chome" ] && rm -rf "$chome"
 
   # Exit 65 from the gate is the gate saying the HOST cannot run it (a missing or
   # mismatched pinned tool — AB#661), not that the change is red. Recording it as
   # `fail` would let attribution eject a good change for a host fault — the
   # false-negative class AB#594 already hit once. But the gate ran the merged
   # tree's code, so its 65 is a CLAIM: it is honoured only when the trusted copy
-  # of the bar, run outside the tree, corroborates it. Uncorroborated, it is an
-  # ordinary failure (exit 1), exactly as before AB#661.
-  if [ "$rc" -eq 65 ] && ! _queue_corroborate_config_error "$gate_repo"; then
+  # of the bar, run outside the tree under the SAME environment and containment
+  # (same throwaway HOME, same sandbox), corroborates it. Uncorroborated, it is an
+  # ordinary failure (exit 1), exactly as before AB#661. The throwaway HOME and
+  # the tree are removed only after that, so both runs see the same state.
+  if [ "$rc" -eq 65 ] && ! _queue_corroborate_config_error "$gate_repo" \
+       "${gate_env[@]}" -- ${_contain_cmd[@]+"${_contain_cmd[@]}"}; then
     rc=1
   fi
+  rm -rf "$work"
+  [ -n "$chome" ] && rm -rf "$chome"
   case "$rc" in
     0)  verdict="pass" ;;
     65) verdict="config-error" ;;
@@ -1386,25 +1397,34 @@ _queue_gate_set() {
   return 1
 }
 
-# _queue_corroborate_config_error <trusted-repo> — return 0 when the TRUSTED
-# bar's own version check, run from the trusted worktree (never the merged tree)
-# with the gate's PATH, also exits 65 on this host; 1 otherwise. A gate exit 65
-# that this does not corroborate — the check passes, the trusted bar is absent,
-# or the check exits anything else — is not a host fault the queue can verify,
-# so it is treated as a failed gate. The check's output (it names the pin VALUE
-# and the absolute file it came from) is echoed, so an operator sees exactly
-# which pin the host was held to.
-# DEFERRED: AB#725 — the trusted copy is the reference here, so a wrong pin
-# committed into the trusted worktree itself still corroborates (the operator
-# sees its value and file in the output below; the root fix is AB#725).
+# _queue_corroborate_config_error <trusted-repo> <NAME=VALUE>... -- [<contain-cmd>...]
+# — return 0 when the TRUSTED bar's own version check, run from the trusted
+# worktree (never the merged tree) with the gate's exact environment and under
+# the gate's containment command (sandbox-exec when the gate used it), also exits
+# 65; 1 otherwise. The two runs differ only in cwd and in the command. A gate
+# exit 65 that this does not corroborate — the check passes, the trusted bar is
+# absent, or the check exits anything else — is not a host fault the queue can
+# verify, so it is treated as a failed gate. The check's output (it names the pin
+# VALUE and the absolute file it came from) is echoed, so an operator sees
+# exactly which pin the host was held to.
+# DEFERRED: AB#725 — the trusted copy and the host state it runs against are the
+# reference here, so state written by an earlier gate run — a pin or bar edited
+# in the trusted worktree, a binary planted on a PATH directory — still
+# corroborates (the operator sees the pin value and file below; AB#725 owns it).
 _queue_corroborate_config_error() {
   local repo="$1" bar out="" crc=0
+  shift
+  local -a cenv=() ccmd=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do cenv+=("$1"); shift; done
+  if [ "$#" -gt 0 ]; then shift; fi
+  if [ "$#" -gt 0 ]; then ccmd=("$@"); fi
   bar="${repo}/scripts/drain/verification-bar.sh"
   if [ -z "$repo" ] || [ ! -f "$bar" ]; then
     _queue_announce "the gate exited 65, but there is no trusted bar to corroborate a host fault with (${bar}) — treated as a FAILED gate"
     return 1
   fi
-  out="$(cd "$repo" && env -i "${_QUEUE_GATE_ENV[@]}" bash "$bar" bats-version-check 2>&1)" || crc=$?
+  out="$(cd "$repo" && env -i "${cenv[@]}" ${ccmd[@]+"${ccmd[@]}"} \
+           bash "$bar" bats-version-check 2>&1)" || crc=$?
   if [ "$crc" -eq 65 ]; then
     _queue_announce "the gate's exit 65 is CORROBORATED by the trusted ${bar} bats-version-check:"
     printf '%s\n' "$out" | sed 's/^/      /' >&2

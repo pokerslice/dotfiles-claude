@@ -466,11 +466,40 @@ _pinned_bin() {
   [[ "$output" == *"bats OK: Bats $(_pin)"* ]]
 }
 
+@test "AB#661: the bar names its canonical pin file when reached through a symlinked path" {
+  bin="$(_bar_bin)"
+  _stub_bats "0.0.1-wrong"
+  # Reach the bar through a symlink to the checkout -- the same shape as a clean
+  # clone under macOS /var -> /private/var.
+  ln -s "$REPO" "$TMP/link"
+  run env -i PATH="$bin" bash "$TMP/link/scripts/drain/verification-bar.sh" bats-version-check
+  echo "status=$status output=$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *" in $(cd "${REPO}/scripts" && pwd -P)/lint-shell.sh"* ]]
+  [[ "$output" != *"$TMP/link/"* ]]
+}
+
+@test "AB#661: release.yml installs the pinned bats before it tags and publishes" {
+  run ruby -ryaml -e '
+    steps = YAML.load_file(ARGV[0])["jobs"]["release"]["steps"]
+    names = steps.map { |s| s["name"] }
+    i = names.index("Install pinned bats")
+    t = names.index("Tag and publish release")
+    abort("missing step: install=#{i.inspect} publish=#{t.inspect}") unless i && t
+    abort("install (#{i}) is not before publish (#{t})") unless i < t
+    abort("the two steps run under different if: conditions") unless steps[i]["if"] == steps[t]["if"]
+    puts "install #{i} < publish #{t}"' "${REPO}/.github/workflows/release.yml"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+}
+
 @test "AB#661: the bar error names the pin value and its absolute source file" {
   bin="$(_bar_bin)"
   _stub_bats "0.0.1-wrong"
   run env -i PATH="$bin" bash "$BAR" bats-version-check
   echo "status=$status output=$output"
   [ "$status" -eq 65 ]
-  [[ "$output" == *"BATS_PINNED=\"$(_pin)\" in ${REPO}/scripts/lint-shell.sh"* ]]
+  # The bar names its pin file canonically (`pwd -P`), whatever spelling of the
+  # checkout path it was reached through (/var vs /private/var in a clean clone).
+  [[ "$output" == *"BATS_PINNED=\"$(_pin)\" in $(cd "${REPO}/scripts" && pwd -P)/lint-shell.sh"* ]]
 }
