@@ -128,6 +128,27 @@ is an unauditable self-grant (`board-ops.md` § Modes). So a gated repo must onb
 into **board** or **file** mode; only an ungated repo may stay ephemeral. State this
 to the operator and STOP for a mode choice rather than defaulting.
 
+**A mock board still declares a component.** For `BOARD_PLATFORM=mock`, write
+`AZDO_COMPONENT=<name>` and `AZDO_COMPONENT_ID=<id>` into `board.env` (the keys
+`scripts/boards/mock.sh` reads; `templates/board.env.mock.example` lists them),
+where `<id>` is an existing Component item on that mock board — otherwise the
+mock warns and skips the component link. The mock stamps a component on new
+items only when one is configured (AB#665), and the drain's batch-belongs check
+(drain SKILL.md §0 step 6) fails closed on an unset component — a **systemic
+STOP**, with no approval path. (LF PoC: two batches could only proceed under an
+operator-approved deviation from the skill.)
+
+**Protect the tracking and delivery declarations.** `board.env` decides which
+board — and, for the mock, which state file — the drain claims from and writes
+back to, and `forge.env` decides how changes land. Protect both — but mind the
+order, because `gate.json` protects itself and `gate-tracked-edit.sh` has no
+bootstrap exemption — only the *first* write of `gate.json` (step 2, when no
+`gate.json` exists yet) passes without a work-item context. So write `board.env`
+(step 3) and `forge.env` (step 4) first, then add both to `protected` as a
+**tracked edit**: a work item for the onboarding and its marker
+(`.claude/wi-context.json`, as for step 5 option 2), never `CLAUDE_GATE_OVERRIDE`.
+From then on, redirecting either needs a work item and review.
+
 ## 4. Delivery path — the forge port and the landing route (REQ-635)
 
 A drain **proposes** a change through the forge port, then **lands** it by the
@@ -190,11 +211,61 @@ State the consequence out loud before writing, exactly as in step 3. An unrecord
 delivery path is not "PR by default"; it is a per-drain improvisation, and each
 one is a different undeclared path onto the default branch.
 
+## 5. Requirement-mapped verification — prove the drain will accept the repo (REQ-636)
+
+The drain refuses governed work on a repo whose adoption check fails under its
+resolved posture (drain SKILL.md §0 step 4), and an undeclared profile resolves to
+the most governed one, `regulated` (step 2). Finding that out at the first drain
+preflight is too late — so onboarding runs the **harness copy** of the checker
+against the target before it finishes:
+
+```sh
+HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
+bash "$HARNESS/scripts/verify-requirement-adoption.sh" --repo <target>
+```
+
+Branch on the exit status **and** `.adopted`, never on one alone:
+
+- **Exit 0, `adopted: true`** ⇒ done.
+- **Exit 0, `adopted: false`** (the repo resolves to `adoption: warn` — e.g. the
+  default R1 `adopting` rung from step 2) ⇒ not a stop. Report the gap to the
+  operator — every interactive batch gate will carry it, and **any `--auto` drain
+  will be BLOCKED by it** (drain SKILL.md §0 step 4) — and offer *adopt now*
+  (below).
+- **Exit 3** (adoption incomplete under `adoption: enforce`, i.e. the operator
+  chose R2/R3 in step 2) ⇒ STOP. Read the named findings first: a malformed,
+  ambiguous or unreadable manifest is **fixed**, never overridden — option 2
+  below is offered only when every finding is a missing trace. Then two options,
+  never a third:
+  1. **Adopt now** — scaffold with `--print-manifest`, review it, commit
+     `.claude/requirements.json`, and annotate (`# @verifies REQ-N`) only the
+     tests that genuinely prove each requirement — the drain's annotation audit
+     (drain §2e item 4) will judge every tag;
+  2. **Override the one dial, as an explicit operator decision** — keep the
+     declared rung and add `"dials": { "adoption": "warn" }`. That is below the
+     profile, so it surfaces as a **deviation** at every batch gate (step 2's
+     pattern) and still blocks `--auto`. **Never lower the whole rung here**:
+     dropping to `adopting` would also relax coverage, landing, batch approval
+     and runtime currency, and a profile-sourced value reports no deviation at
+     all. This is the one operator-decided exception to step 2's "do not reach
+     for an override during onboarding". `gate.json` is self-protected by this
+     point, so make the edit under a tracked work item's context
+     (`.claude/wi-context.json`), never with `CLAUDE_GATE_OVERRIDE`.
+- **Any other status** (64 usage, 65 could not determine, 127 missing, a crash)
+  ⇒ a plain STOP — fix the cause and re-run; never read it as "not adopted" and
+  never offer the options above.
+
+(LF PoC: no governance key, so the repo resolved to `regulated`; the first batch
+after onboarding stopped at this check and needed an onboarding item, WI#20,
+before any work.)
+
 ## After onboarding
 
 The repo now has: `.claude/CLAUDE.md`, a self-protecting `.claude/gate.json` (if
-gated), a declared tracking mode, and a declared delivery path
-(`forge.env` + a recorded landing route). From here `/drain`, `/refine`, and
+gated), a declared tracking mode, a declared delivery path
+(`forge.env` + a recorded landing route), and a known requirement-adoption
+result — adopted, or a gap the operator has seen and either carries (warn) or
+has overridden as a recorded deviation. From here `/drain`, `/refine`, and
 `/audit-board` operate on it exactly as they do on this repo. Do not commit secrets
 into any of these files — `board.env` by design holds only non-secret coordinates
 (org/project/component); local auth is `az login` (AAD), and the underlying board
