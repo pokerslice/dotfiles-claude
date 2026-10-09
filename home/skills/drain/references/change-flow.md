@@ -566,6 +566,7 @@ these can live there — deliberately, because `FORGE_QUEUE_GATE` is *executed*.
     the gate runs with cwd set to the prospective merged tree, so a relative
     path would execute the *tree's* copy of the bar, which a change could
     rewrite to pass itself (AB#594 security review, F1).
+    <!-- DEFERRED: AB#732 — quote this path -->
   - **The queue's own suite, with the real gate in env.** The allowlist above
     passes `FORGE_QUEUE_*` through, so `FORGE_QUEUE_GATE` is visible to whatever
     the gate executes. A gate of `bats tests/` therefore re-runs
@@ -621,6 +622,7 @@ governed artifact by default, not an environment variable.
 | `3` | `enqueue` refused the change | the reason is on stderr; back to 2c |
 | `4` | integration finished with **ejections** | read `outcomes`; every `rejected` id is **NOT delivered** |
 | `64`/`65` | usage / the tracked gate artifact is missing or malformed (fail closed) | STOP and hand the step to the operator |
+| `65` (from the **gate**) | gate configuration error: the gate exited 65 because the **host** cannot run the bar — e.g. `verification-bar.sh` found no bats, or not the pinned version (AB#661) — and the queue's own trusted `bats-version-check` corroborated it (§ When a batch fails). The unit stays **queued**, nothing is ejected or recorded as rejected, `gate_runs[]` records verdict `config-error`, and stdout carries the run summary with `config_error: true` | **systemic** (like a red base): STOP and hand to the operator to fix the host, then re-run `integrate`. Still read `outcomes` for anything an earlier round of the same run landed or ejected |
 
 **An ejected change is never written back as delivered.** The queue records
 `{"outcome":"rejected","reason":…}` against the work item id and deliberately
@@ -643,6 +645,48 @@ between changes and there is no single offender: the queue says so and
 **degrades to serialized**, which localizes it to the change that actually
 cannot go on top. That degradation is announced and written into the queue
 state — never left for a reader to infer from behaviour.
+
+A gate that exits **65** claims the host cannot run the bar (AB#661), which
+would say nothing about any change. Because the gate ran the merged tree's
+code, the queue does not take that claim on trust: it re-runs
+`verification-bar.sh bats-version-check` itself, from the **trusted** worktree
+(`FORGE_QUEUE_REPO`), outside the tree, with the gate's exact environment and
+under the gate's containment — the same throwaway `HOME`, the same
+`sandbox-exec` profile when the gate had one — so the two runs differ only in
+cwd and command. Only if that check also exits 65 is the run a **gate
+configuration error**: the queue does
+not narrow, ejects nothing, returns the unit to `queued`, prints the check's
+output (the pin value and the absolute file it came from) and stops with exit
+65 plus a JSON summary flagged `config_error: true` (§ Exit codes) — the same
+refusal whether it happens on the unit's own gate or on a narrowing re-gate. An
+**uncorroborated** 65 (the check passes, or there is no trusted bar) is
+recorded as `fail` and narrowed/ejected like any red gate, exactly as before
+AB#661. So a gate cannot buy "left queued" by exiting 65 on a healthy host. The
+tracked bar also exits 65 only from its own bats-version check and maps every
+failing step to 1, because those steps run the tree's own code. Because the
+check shares the gate's containment, a `HOME`-dependent bats (a `~/…` `PATH`
+entry, a shim under `$HOME`) and a `sandbox-exec` that exits 65 on an
+unparsable profile both fail identically in the two runs, so both are
+corroborated configuration errors rather than ejections. One residual remains,
+owned by **AB#725**: the reference is the trusted worktree and the host state
+the check runs against, so **state written by an earlier gate run** — a pin or
+bar edited in the trusted worktree, a binary planted in a `PATH` directory —
+still corroborates. The output names the pin value and its absolute file so a
+wrong one is visible.
+
+**Bumping the bats pin.** `BATS_PINNED` / `BATS_PINNED_SHA` live in
+`scripts/lint-shell.sh`. CI reads them from the tree it runs on, but the queue
+gate reads them from the bar's **own** (trusted) copy — deliberately, so a
+change cannot choose the bats that judges it. A pin bump is therefore gated
+with the **old** pin unless the trusted copy already carries the new one (the
+AB#594 trust model: the trusted copy judges). The sequence: install the new
+bats on the integrating host; then run `integrate` from a **trusted worktree at
+the current base whose only difference from it is the two pin lines** — verify
+with `git diff <base>` that nothing else differs — **never from the bump branch
+itself** (that would let the branch's other bytes become the trusted bar that
+judges it). Every host's bar flips to the new pin as it pulls the change, and
+any host still on the old bats then stops with exit 65 (fix the host) instead
+of ejecting changes.
 
 ## Verification tiers (AB#540)
 

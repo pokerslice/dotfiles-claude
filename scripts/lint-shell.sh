@@ -21,6 +21,21 @@ set -euo pipefail
 # keep it a plain `NAME="value"` on one line.
 SHELLCHECK_PINNED="0.11.0"
 
+# The pinned bats version (AB#661) lives here too, for the same reason: the
+# "Install pinned bats" step of BOTH ci.yml and release.yml, and
+# scripts/drain/verification-bar.sh, read these lines back with the same sed, so
+# the local bar, the queue gate, CI and the release job run the SAME bats.
+# BATS_PINNED_SHA is the commit the upstream tag v${BATS_PINNED} resolves to
+# (`git ls-remote https://github.com/bats-core/bats-core 'refs/tags/vX.Y.Z^{}'`);
+# both workflows refuse a clone whose HEAD is anything else, so a force-moved tag
+# cannot slip a different bats in. Bump the two lines together. The bar refuses a
+# host bats of any other version as a configuration error (exit 65). This script
+# does not use either value itself. Keep each a plain `NAME="value"` on one line.
+# shellcheck disable=SC2034
+BATS_PINNED="1.13.0"
+# shellcheck disable=SC2034
+BATS_PINNED_SHA="3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if ! command -v shellcheck >/dev/null 2>&1; then

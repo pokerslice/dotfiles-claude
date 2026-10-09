@@ -198,7 +198,12 @@
 #   3   refused — the queue declined to accept or to merge; nothing was landed
 #   4   integration finished with at least one change ejected
 #   64  usage error
-#   65  configuration error (fail closed)
+#   65  configuration error (fail closed) — including the GATE exiting 65 when
+#       the trusted bar's bats-version-check corroborates it: the host cannot
+#       run the bar (e.g. the pinned bats is missing, AB#661). That is not a
+#       verdict on any change: nothing is ejected, the unit stays queued, and a
+#       JSON summary flagged config_error:true is printed. An uncorroborated
+#       gate 65 is an ordinary gate failure.
 #   other non-zero: failure
 
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -1212,7 +1217,9 @@ _queue_sandbox_profile() {
 # _queue_gate_set <purpose> <base> <id>... — build the prospective merged result
 # for exactly this set and execute the mandatory gates against it, ONCE.
 #
-# Exit: 0 passed, 1 failed, 3 the set does not combine.
+# Exit: 0 passed, 1 failed, 3 the set does not combine, 65 the gate exited 65
+# AND the trusted bats-version-check, run under the same containment,
+# corroborated it (a host configuration error — AB#661).
 # _queue_unit_usable <base> <id>... — every value this unit contributes to a
 # git or jq invocation, re-checked against the predicate that guarded it at the
 # door. Called before the unit is touched, and again inside _queue_gate_set
@@ -1328,6 +1335,19 @@ _queue_gate_set() {
   if [ "${_QUEUE_CONTAINMENT}" = "sandbox-exec" ]; then
     _contain_cmd=(/usr/bin/sandbox-exec -p "$(_queue_sandbox_profile)")
   fi
+  # The gate's complete environment, built once so the corroboration below runs
+  # with EXACTLY the same one (AB#661): scrubbed allowlist, then containment (its
+  # HOME overrides), then the queue's own FORGE_QUEUE_* values.
+  local -a gate_env=("${_QUEUE_GATE_ENV[@]}")
+  if [ "${#_contain_env[@]}" -gt 0 ]; then gate_env+=("${_contain_env[@]}"); fi
+  gate_env+=(
+    "FORGE_QUEUE_UNIT=$ids"
+    "FORGE_QUEUE_BASE=$base"
+    "FORGE_QUEUE_GATED_TIP=$tip"
+    "FORGE_QUEUE_TREE=$tree"
+    "FORGE_QUEUE_REPO=$gate_repo"
+    "FORGE_QUEUE_IN_GATE=1"
+  )
   rc=0
   # The gate's OWN output goes to stderr, never this function's stdout: the
   # only thing on stdout is the gated tip below, which the caller captures with
@@ -1338,22 +1358,33 @@ _queue_gate_set() {
   # forever. The mock gate writes only to a file, so this was invisible until a
   # real bar ran it (AB#529's landing; AB#593). Redirect the whole subshell.
   (
+    # DEFERRED: AB#732 — gate resolves env/bash/bats via the operator PATH from the tree cwd; pass absolute-only PATH entries and /usr/bin/env by path.
     cd "$tree" || exit 1
-    env -i "${_QUEUE_GATE_ENV[@]}" \
-      ${_contain_env[@]+"${_contain_env[@]}"} \
-      FORGE_QUEUE_UNIT="$ids" \
-      FORGE_QUEUE_BASE="$base" \
-      FORGE_QUEUE_GATED_TIP="$tip" \
-      FORGE_QUEUE_TREE="$tree" \
-      FORGE_QUEUE_REPO="$gate_repo" \
-      FORGE_QUEUE_IN_GATE=1 \
+    env -i "${gate_env[@]}" \
       ${_contain_cmd[@]+"${_contain_cmd[@]}"} \
       bash -c "${_QUEUE_GATE_EFFECTIVE}"
   ) >&2 || rc=$?
+
+  # Exit 65 from the gate is the gate saying the HOST cannot run it (a missing or
+  # mismatched pinned tool — AB#661), not that the change is red. Recording it as
+  # `fail` would let attribution eject a good change for a host fault — the
+  # false-negative class AB#594 already hit once. But the gate ran the merged
+  # tree's code, so its 65 is a CLAIM: it is honoured only when the trusted copy
+  # of the bar, run outside the tree under the SAME environment and containment
+  # (same throwaway HOME, same sandbox), corroborates it. Uncorroborated, it is an
+  # ordinary failure (exit 1), exactly as before AB#661. The throwaway HOME and
+  # the tree are removed only after that, so both runs see the same state.
+  if [ "$rc" -eq 65 ] && ! _queue_corroborate_config_error "$gate_repo" \
+       "${gate_env[@]}" -- ${_contain_cmd[@]+"${_contain_cmd[@]}"}; then
+    rc=1
+  fi
   rm -rf "$work"
   [ -n "$chome" ] && rm -rf "$chome"
-
-  if [ "$rc" -eq 0 ]; then verdict="pass"; else verdict="fail"; fi
+  case "$rc" in
+    0)  verdict="pass" ;;
+    65) verdict="config-error" ;;
+    *)  verdict="fail" ;;
+  esac
   _queue_record_gate "$purpose" "$ids" "$base" "$tip" "$verdict"
   if [ "$rc" -eq 0 ]; then
     # The GATED TIP goes back to the caller on stdout. The staleness check must
@@ -1363,7 +1394,67 @@ _queue_gate_set() {
     printf '%s\n' "$tip"
     return 0
   fi
+  [ "$rc" -eq 65 ] && return 65
   return 1
+}
+
+# _queue_corroborate_config_error <trusted-repo> <NAME=VALUE>... -- [<contain-cmd>...]
+# — return 0 when the TRUSTED bar's own version check, run from the trusted
+# worktree (never the merged tree) with the gate's exact environment and under
+# the gate's containment command (sandbox-exec when the gate used it), also exits
+# 65; 1 otherwise. The two runs differ only in cwd and in the command. A gate
+# exit 65 that this does not corroborate — the check passes, the trusted bar is
+# absent, or the check exits anything else — is not a host fault the queue can
+# verify, so it is treated as a failed gate. The check's output (it names the pin
+# VALUE and the absolute file it came from) is echoed, so an operator sees
+# exactly which pin the host was held to.
+# DEFERRED: AB#725 — the trusted copy and the host state it runs against are the
+# reference here, so state written by an earlier gate run — a pin or bar edited
+# in the trusted worktree, a binary planted on a PATH directory — still
+# corroborates (the operator sees the pin value and file below; AB#725 owns it).
+# DEFERRED: AB#732 — corroboration reuses the gate's throwaway HOME (state from the SAME run); use a fresh seeded HOME.
+_queue_corroborate_config_error() {
+  local repo="$1" bar out="" crc=0
+  shift
+  local -a cenv=() ccmd=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do cenv+=("$1"); shift; done
+  if [ "$#" -gt 0 ]; then shift; fi
+  if [ "$#" -gt 0 ]; then ccmd=("$@"); fi
+  bar="${repo}/scripts/drain/verification-bar.sh"
+  if [ -z "$repo" ] || [ ! -f "$bar" ]; then
+    _queue_announce "the gate exited 65, but there is no trusted bar to corroborate a host fault with (${bar}) — treated as a FAILED gate"
+    return 1
+  fi
+  out="$(cd "$repo" && env -i "${cenv[@]}" ${ccmd[@]+"${ccmd[@]}"} \
+           bash "$bar" bats-version-check 2>&1)" || crc=$?
+  if [ "$crc" -eq 65 ]; then
+    _queue_announce "the gate's exit 65 is CORROBORATED by the trusted ${bar} bats-version-check:"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+    return 0
+  fi
+  _queue_announce "the gate exited 65, but the trusted ${bar} bats-version-check exits ${crc} on this host — not a host fault the queue can verify; treated as a FAILED gate"
+  return 1
+}
+
+# _queue_gate_config_error <id>... — the loud stop for a gate that exited 65.
+_queue_gate_config_error() {
+  _queue_announce "gate configuration error — nothing ejected, fix the host and re-run"
+  _queue_announce "the mandatory gate exited 65 for [$*] and the trusted bats-version-check agrees: the HOST cannot run the bar (see above); [$*] stays queued and no outcome was recorded against it"
+}
+
+# _queue_stop_config_error <mode> <landed> <dry_run> <ejected> <id>... — end an
+# integrate run on a corroborated gate configuration error: announce it, release
+# the lock, and print the same machine-readable summary a finished run prints,
+# flagged `config_error: true`. The caller returns 65.
+_queue_stop_config_error() {
+  local mode="$1" landed="$2" dry="$3" ej="$4"; shift 4
+  _queue_gate_config_error "$@"
+  _queue_unlock
+  local remaining
+  remaining="$(_queue_jq -r '.entries | length')"
+  jq -n --arg m "$mode" --argjson l "$landed" --argjson d "$dry" \
+        --argjson e "$ej" --argjson r "$remaining" \
+    '{mode:$m, landed:$l, dry_run:$d, ejected:$e, queued:$r, config_error:true}'
 }
 
 # _queue_record_gate — the ledger entry. It records the gate COMMAND, not just
@@ -1452,6 +1543,13 @@ _queue_finish() {
 # <failure-code> is the code that condemned the CURRENT set (1 gate red, 3 the
 # set does not combine), so the ejection record names the real reason rather
 # than assuming one.
+#
+# A re-gate that exits 65 (gate configuration error, AB#661) STOPS the narrowing:
+# a host that cannot run the bar says nothing about either half, so blaming the
+# half it happened on would eject an innocent. It sets _QUEUE_GATE_CONFIG_ERROR
+# rather than returning non-zero, so integrate's `set -e` semantics around this
+# call are unchanged; integrate reads the flag and exits 65.
+_QUEUE_GATE_CONFIG_ERROR=0
 _queue_attribute() {
   local base="$1" code="$2"; shift 2
   local n=$#
@@ -1481,12 +1579,14 @@ _queue_attribute() {
   # machine-readable answer and nothing else may land in it.
   rc=0
   _queue_gate_set attribution "$base" "${left[@]}" >/dev/null || rc=$?
+  if [ "$rc" -eq 65 ]; then _QUEUE_GATE_CONFIG_ERROR=1; return 0; fi
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${left[@]}"
     return 0
   fi
   rc=0
   _queue_gate_set attribution "$base" "${right[@]}" >/dev/null || rc=$?
+  if [ "$rc" -eq 65 ]; then _QUEUE_GATE_CONFIG_ERROR=1; return 0; fi
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${right[@]}"
     return 0
@@ -1775,6 +1875,10 @@ integrate() {
   _queue_lock || return 1
   _queue_init || { _queue_unlock; return 1; }
 
+  # Per-run state: a flag left set by an earlier integrate in the same (sourced)
+  # shell must not turn this run's ordinary failure into a config error.
+  _QUEUE_GATE_CONFIG_ERROR=0
+
   local mode rc=0 ejected=0 landed=0 dry_run=0 rounds=0 max_rounds="${FORGE_QUEUE_MAX_ROUNDS:-200}"
 
   # No-write is resolved and ANNOUNCED before anything runs, for the same
@@ -1833,6 +1937,16 @@ integrate() {
     local gated_tip=""
     gated_tip="$(_queue_gate_set unit "$base" "${unit[@]}")" || rc=$?
 
+    # Gate exit 65 = the host cannot run the bar (AB#661): a configuration
+    # error, never an ejection. _queue_gate_set returns 65 only when the trusted
+    # bats-version-check corroborated it. The unit goes back to queued untouched
+    # and the run stops — re-gating on the same host would only fail the same way.
+    if [ "$rc" -eq 65 ]; then
+      _queue_mark queued "${unit[@]}"
+      _queue_stop_config_error "$mode" "$landed" "$dry_run" "$ejected" "${unit[@]}"
+      return 65
+    fi
+
     if [ "$rc" -ne 0 ]; then
       _queue_mark queued "${unit[@]}"
       local before_depth after_depth
@@ -1840,6 +1954,10 @@ integrate() {
       _queue_attribute "$base" "$rc" "${unit[@]}"
       after_depth="$(_queue_jq -r '.entries | length')"
       ejected=$((ejected + before_depth - after_depth))
+      if [ "$_QUEUE_GATE_CONFIG_ERROR" -eq 1 ]; then
+        _queue_stop_config_error "$mode" "$landed" "$dry_run" "$ejected" "${unit[@]}"
+        return 65
+      fi
       continue
     fi
 

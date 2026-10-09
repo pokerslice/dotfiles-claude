@@ -179,8 +179,12 @@ provenance verification; AI-BOM transparency.
 
 All GitHub Actions workflows pin external dependencies by tag, SHA, or version —
 actions (e.g. `actions/checkout@v4`, `ossf/scorecard-action@v2.4.0`), the
-`bats-core` clone (fixed tag `v1.11.0` in ci.yml and release.yml, no unpinned
-HEAD clone), and `gitleaks` (explicit version tag). When updating a pinned
+`bats-core` clone (no unpinned HEAD clone: the version and its commit SHA are
+declared once, as `BATS_PINNED` / `BATS_PINNED_SHA` in `scripts/lint-shell.sh`;
+the identical "Install pinned bats" step in ci.yml and release.yml clones tag
+`v${BATS_PINNED}` and fails unless the checked-out commit equals
+`BATS_PINNED_SHA` and `bats --version` equals the pin — AB#661), and `gitleaks`
+(explicit version tag). When updating a pinned
 dependency, review the changelog, bump the version reference, test in a feature
 branch, and document the change.
 

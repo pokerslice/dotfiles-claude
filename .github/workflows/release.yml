@@ -36,6 +36,38 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Next version: $version"
 
+      # bats for the requirement tests record-verification.sh runs. Same pin as
+      # CI and the local bar (BATS_PINNED / BATS_PINNED_SHA in
+      # scripts/lint-shell.sh, AB#661): the tag is cloned (REQ-383 --branch
+      # form), then the checked-out commit must equal the pinned SHA —
+      # belt-and-suspenders against the tag ref ever being force-moved upstream.
+      # It runs BEFORE "Tag and publish release", so a moved tag or SHA mismatch
+      # fails the job before anything is published. This run block is
+      # byte-identical to ci.yml's "Install pinned bats" step
+      # (tests/harness/verification-bar.bats).
+      - name: Install pinned bats
+        if: steps.ver.outputs.version != 'none'
+        run: |
+          batsv="$(sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+          batssha="$(sed -n 's/^BATS_PINNED_SHA="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+          if [ -z "$batsv" ] || [ -z "$batssha" ]; then
+            echo "could not read BATS_PINNED / BATS_PINNED_SHA from scripts/lint-shell.sh" >&2
+            exit 1
+          fi
+          dest="${RUNNER_TEMP}/bats"
+          git clone --depth 1 --branch "v${batsv}" https://github.com/bats-core/bats-core.git "$dest"
+          got="$(git -C "$dest" rev-parse HEAD)"
+          if [ "$got" != "$batssha" ]; then
+            echo "bats-core v${batsv} resolved to ${got}, expected ${batssha} (tag moved?)" >&2
+            exit 1
+          fi
+          have="$("$dest/bin/bats" --version)"
+          if [ "$have" != "Bats ${batsv}" ]; then
+            echo "installed '${have}' != pinned 'Bats ${batsv}'" >&2
+            exit 1
+          fi
+          echo "$dest/bin" >> "$GITHUB_PATH"
+
       - name: Tag and publish release
         if: steps.ver.outputs.version != 'none'
         env:
@@ -80,19 +112,6 @@ jobs:
           version="${{ steps.ver.outputs.version }}"
           pipeline_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           pipeline_id="${{ github.run_id }}"
-
-          # Install bats to run requirement tests. Clone the tag (REQ-383
-          # requires the --branch <tag> form here), then verify the checked-out
-          # commit is exactly the SHA resolved once for v1.11.0 — belt-and-
-          # suspenders against the tag ref ever being force-moved upstream.
-          git clone --depth 1 --branch v1.11.0 https://github.com/bats-core/bats-core.git /tmp/bats
-          bats_sha="$(git -C /tmp/bats rev-parse HEAD)"
-          expected_sha="5da66876b8b619235aee1eb3e54954eaca88059b" # bats-core v1.11.0
-          if [ "$bats_sha" != "$expected_sha" ]; then
-            echo "ERROR: bats-core v1.11.0 resolved to $bats_sha, expected $expected_sha (tag moved?)" >&2
-            exit 1
-          fi
-          export PATH="/tmp/bats/bin:$PATH"
 
           # Run verification write-back (safe dry-run if no AAD/PAT credential is available)
           bash scripts/record-verification.sh \
