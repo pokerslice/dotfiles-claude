@@ -178,7 +178,14 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    but the drain does not take that on trust: run `bash
    scripts/drain/check-batch-belongs.sh --items <ready-docs.json> --field
    <component-jq-path> --value <configured-component>` over the item **documents**
-   query_ready selected. Exit **3** = an item does not carry this repo's component
+   query_ready selected. `query_ready` prints bare ids, not documents: build
+   `<ready-docs.json>` by calling `bash "$BOARD" get_item <id>` for each id it
+   printed and collecting the results into one JSON array — never by reading a
+   board's store file directly. **Any non-zero `get_item`** (1 = not found, which
+   the adapter only warns about; 3 = failure) **or an array whose length differs
+   from the number of ids is a systemic STOP** — the checker sees only the
+   documents it is given, so a dropped id would stay in the batch unchecked.
+   Exit **3** = an item does not carry this repo's component
    (a mismatch, or the field is unset — it **fails closed**) ⇒ a batch drawn from
    the wrong backlog is a **systemic** blocker (§3): stop before the §1 gate.
    `65` = could not compare, also stop.
@@ -274,7 +281,10 @@ tail. **A fully green suite is the bar.** There is no "pre-existing / unrelated"
 failure: prove it fails identically on the base branch, or it is yours. Run the
 local bar in a **clean clone** so ambient git config (a global `core.hooksPath`
 most bitingly) cannot fail the hook/install suites for reasons unrelated to the
-change: `bash scripts/drain/verification-bar.sh run-clean` (AB#594). For a new or
+change: `bash scripts/drain/verification-bar.sh run-clean` (AB#594). If it exits
+**65** (`CONFIGURATION ERROR`: this host's bats is missing or not the pinned
+version) nothing was tested — that is a host fault and a **systemic STOP** (§3),
+not a red bar: no fix round, fix the host and re-run. For a new or
 changed **enforcement mechanism** (a hook, a `validate-config.sh` gate section, a
 bats conformance assertion) the green run is not evidence until the test has been
 shown to **fail** — produce that with `bash scripts/drain/falsify.sh --worktree
@@ -291,6 +301,27 @@ nothing. Evidence returns in a ```completion-report``` block.
 3. The `security-reviewer` agent **whenever the diff touches a protected
    path** — trigger and base-vs-branch rule: `change-flow.md` §
    Protected-path trigger. Never by eye.
+4. **An annotation audit whenever the change touches a requirement trace.** The
+   adoption checker (§0 step 4) counts any well-formed `@verifies` tag and cannot
+   tell whether the test proves the requirement, so a review that never looks
+   is how a forged trace lands. **Trigger:** the item's diff against the base
+   adds or removes a line containing `@verifies`, **or** changes the body of a
+   test that carries a tag (an unchanged tag over gutted assertions is the same
+   forgery). **Scope:** on the first review, every such tag; on a fix round, the
+   tags whose line or test body changed since the last audited commit.
+   **Process step (orchestrator-checked):** the orchestrator lists those tags —
+   `file:test → REQ-N` — in the `reviewer` dispatch, and the report must
+   classify **each listed tag** as GENUINE (its assertions demonstrate the
+   tagged Requirement's scenario), WEAK (supporting only) or FORGED (does not
+   demonstrate it), against the Requirement's Behavior. A report whose
+   classified set differs from the listed set is **re-dispatched, not
+   accepted** — an "LGTM" without the classification is the failure this step
+   exists for. A FORGED tag is **BLOCKING**; a WEAK tag is removed by the writer
+   in the next fix dispatch or justified in the proposal body. This is checked by
+   the orchestrator today, not by a script <!-- DEFERRED: AB#731 --> — the gate
+   is AB#731. (LF PoC drain: a forged REQ-3 tag added in WI#11 survived three
+   review rounds and was found only by a dedicated audit, WI#20 — 1 forged and 8
+   weak out of 117.)
 
 Dispatch both review agents with **`isolation: worktree`** — a reviewer that
 checks a base-vs-branch claim by reverting a file or running `falsify.sh` writes
@@ -421,13 +452,18 @@ Board state **and** the PR URL go back to the source; then remove the marker and
 `ExitWorktree` (`board-ops.md` § Write-back). Not done until the source says so.
 **Read `bash scripts/forge/queue.sh outcomes` first**: integration exits **4**
 when it ejected a change, and an ejected item is written back as **rejected,
-with the reason** — never delivered.
+with the reason** — never delivered. Read it on exit **65** too: a gate
+configuration error stops the run, but earlier rounds of the same run may
+already have landed or ejected items, and those are written back as recorded;
+the items left `queued` are neither delivered nor rejected (§3, systemic).
 
 ## 3. Loop
 
 Next item in each track, until the batch is exhausted or a **systemic** blocker
-appears: a DRY-RUN/unreachable board, a red base branch, an unusable port, or
-the same failure twice. Systemic stops **every** track.
+appears: a DRY-RUN/unreachable board, a red base branch, an unusable port, a
+gate configuration error (`queue.sh integrate` exit 65 — the host cannot run the
+bar, e.g. not the pinned bats; `change-flow.md` § Exit codes), or the same
+failure twice. Systemic stops **every** track.
 
 A single blocked item is not systemic — the other tracks continue. Release it
 cleanly, **always in this order**: `rm "$WS/.claude/wi-context.json"`,
