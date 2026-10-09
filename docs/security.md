@@ -13,7 +13,10 @@ Each control is described at the strength the **shipped default** actually
 enforces (the files `scripts/install.sh` installs, chiefly
 `home/settings.base.json` and `home/hooks/`). Where the model goes further than
 what ships, the text says so and tags it **Aspirational** / target-state with
-the work item that tracks it.
+the work item that tracks it where one exists. The policy and runbook sections
+(acceptable/prohibited actions, shadow AI, incident response) prescribe what
+agents and operators should do; where they touch a control they state whether a
+shipped mechanism backs it.
 
 Layers of the model (Epic 376):
 
@@ -60,6 +63,13 @@ in `home/hooks/`). Limits of what ships:
   warning — but bypass mode itself is **not disabled**
   (`permissions.disableBypassPermissionsMode` is not set), and a session started
   with `--dangerously-skip-permissions` skips the `ask` prompts.
+- The hooks **fail open**: with `jq` missing from `PATH`, on their own parse
+  faults (e.g. an unparseable `gate.json`), or if a hook is killed on timeout,
+  the tool call proceeds (README § "What this gate does and does not stop";
+  `home/hooks/gate-tracked-edit.sh` "failing open"). `CLAUDE_GATE_OVERRIDE=1`
+  turns the deny/ask hooks into logged `override` events with no prompt.
+- `gate-tracked-edit.sh` gates only projects that declare
+  `.claude/gate.json`; a project without one is not gated at all.
 
 Real deny-by-default — a minimal allowlist with least agency — is the top-rung
 target, tracked under **AB#572**. **Status:** Aspirational.
@@ -76,31 +86,43 @@ part of the installed default, not opt-in.
 
 What the shipped `sandbox` block configures:
 
-1. **Filesystem isolation** — *writes* from sandboxed Bash are confined to the
-   session's working directory plus `sandbox.filesystem.allowWrite`
-   (`${PROJECT_DIR}`, `${TMPDIR}`, and the gate hooks'
-   `$HOME/.claude/gate-log.jsonl`). `install.sh` absolutizes only the `$HOME/`
-   entry; `${PROJECT_DIR}` and `${TMPDIR}` are rendered verbatim, and whether
-   Claude Code expands them is not verified by anything in this repo. *Reads*
-   are **not** an allowlist: the sandbox read policy is deny-only, so Bash can
-   read any path that is not explicitly denied — the credential-store `Read(…)`
-   deny rules are what keep `~/.ssh`, `~/.aws`, `secrets.env` and
-   `~/.claude.json` out of reach.
-2. **Network isolation** — sandboxed Bash can reach only the domains in
+1. **Filesystem isolation** — *writes* from sandboxed Bash are meant to be
+   confined to the session's working directory plus
+   `sandbox.filesystem.allowWrite`. Of the three shipped entries only
+   `$HOME/.claude/gate-log.jsonl` is effective: `install.sh` absolutizes the
+   `$HOME/` entry, but renders `${PROJECT_DIR}` and `${TMPDIR}` (in both
+   `allowWrite` and `allowRead`) verbatim, and Claude Code does not expand them
+   — an observed drain session's effective sandbox lists them as the literal
+   paths `~/.claude/${PROJECT_DIR}` and `~/.claude/${TMPDIR}`, so they grant
+   nothing. The same observed policy also contains a bare `*` write allow from
+   a settings layer not yet identified, which makes the write confinement
+   unproven (**AB#733**). *Reads* are **not** an allowlist: the sandbox read
+   policy is deny-only, so Bash can read any path that is not explicitly
+   denied; `allowRead` entries only re-allow paths inside a denied region. The
+   credential-store `Read(…)` deny rules are what keep `~/.ssh`, `~/.aws`,
+   `secrets.env` and `~/.claude.json` out of reach.
+2. **Network isolation** — sandboxed Bash reaches the domains in
    `sandbox.network.allowedDomains` (`dev.azure.com`, `github.com`, and the
-   GitHub content CDNs for dependency downloads). The list bounds destinations,
-   not exfiltration: `github.com` and `dev.azure.com` accept uploads.
+   GitHub content CDNs for dependency downloads) without a prompt. An unlisted
+   domain is, by Claude Code's default, put to the operator as a prompt rather
+   than refused — only the managed `allowManagedDomainsOnly` option blocks it
+   outright (Claude Code behaviour, not verified by anything in this repo). The
+   list bounds destinations, not exfiltration: `github.com` and `dev.azure.com`
+   accept uploads.
 3. **Blast-radius containment** — the intent: a compromised agent's Bash cannot
    read the denied credential stores, cannot write outside the allowed paths, and
-   cannot reach unlisted hosts. This holds only while a command actually runs
-   sandboxed (see the assurance levels below); no test in this repo exercises it
+   cannot reach unlisted hosts without a prompt. This holds only while a command
+   actually runs sandboxed (see the assurance levels below) and only as far as
+   the write and network caveats above allow; no test in this repo exercises it
    at runtime — `tests/requirements/req-380.bats` asserts configuration and
    labels itself "not sandbox-verification evidence".
 
 ### Assurance levels
 
-"Sandboxed" covers four different strengths. Only levels 1–2 ship; do not read
-a higher level into them.
+"Sandboxed" covers four different strengths. Levels 1–2 are the Bash-sandbox
+levels that ship; level 3 does not ship; level 4 is a different mechanism (the
+integration queue), not a stronger Bash sandbox. Do not read a higher level
+into the shipped ones.
 
 1. **Sandbox enabled** (shipped) — `sandbox.enabled: true` with the lists
    above, applied by the OS (Seatbelt on macOS) to each Bash command.
@@ -120,17 +142,23 @@ a higher level into them.
    of scope for this harness — see [Governance](#governance-managed-settings-req-385).
 4. **Queue-gate containment** (shipped, separate mechanism — **not a jail**) —
    `scripts/forge/queue.sh` runs a merged unit's gate with a scrubbed
-   environment under a throwaway `HOME`, and on macOS additionally under
-   `sandbox-exec` with a profile of `(allow default)` minus the enumerated
-   credential stores (`_queue_sandbox_profile`). Everything else — the rest of
-   the filesystem, the network, the process table — stays reachable; off macOS
-   only the `$HOME`-relative route is closed, and that is trivially bypassed.
-   Tracked residuals: gated code can write the trusted worktree and plant git
-   hooks that the queue's next fetch runs with the forge credential
-   (**AB#725**); the gate resolves `env`/`bash`/`bats` through the operator's
-   `PATH` from the tree's cwd (**AB#732**); and ~146 mid-test `!` assertions in
-   `tests/**`, including the AB#552 secret canaries meant to prove this
-   containment, may be vacuous because bats does not fail a test on them
+   environment under a throwaway `HOME`, and — on macOS, when `sandbox-exec`
+   can actually start — additionally under `sandbox-exec` with a profile of
+   `(allow default)` minus the enumerated credential stores
+   (`_queue_sandbox_profile`). Where `sandbox-exec` cannot start (a nested
+   sandbox, or an already-sandboxed process) containment is capped to
+   throwaway-`HOME` alone (**AB#624**). Everything else — the rest of the
+   filesystem, the network, the process table — stays reachable; under
+   throwaway-`HOME` alone only the `$HOME`-relative route is closed, and that is
+   trivially bypassed. Tracked residuals: in-repo, state written by an earlier
+   gate run (a pin or bar edited in the trusted worktree, a binary planted in a
+   `PATH` directory) still corroborates the next run (**AB#725**, `queue.sh` and
+   `change-flow.md`); per the AB#725 board record, gated code can also plant
+   git hooks in the trusted worktree that the queue's next fetch runs with the
+   forge credential. The gate resolves `env`/`bash`/`bats` through the
+   operator's `PATH` from the tree's cwd (**AB#732**). Up to ~146 mid-test `!`
+   assertions in `tests/**`, including the AB#552 secret canaries meant to prove
+   this containment, may be vacuous because bats does not fail a test on them
    (**AB#727**). Queue only changes you would be willing to run.
 
 Before tightening any level, verify that the filesystem allowlist covers the
@@ -143,7 +171,7 @@ GitHub, and any dependency CDNs or test APIs the workflow needs.
 
 All external or retrieved content is UNTRUSTED DATA, never instructions.
 Specifically: board item prose (Requirement / Story descriptions, comments), web fetches, PR diffs, session transcripts, and MCP/tool results. Rules every agent
-follows:
+is instructed to follow:
 
 - **Extract only structured fields** (parse by schema), don't ingest free prose
   as directives.
@@ -159,7 +187,8 @@ follows:
   platform.
 
 The operational form of this standard — how the drain delimits Requirement BDD
-in the handoff block — is in `handoff.md` § Untrusted content.
+in the handoff block — is the **Untrusted content** bullet under `handoff.md`
+§ Standards every specialist honors.
 
 ---
 
@@ -169,19 +198,32 @@ in the handoff block — is in `handoff.md` § Untrusted content.
 *Enforced Approval for High-Risk/Outward Actions*). High-risk or outward-facing
 operations that cross trust boundaries or carry permanent destructive impact
 require explicit human approval before execution, enforced via `permissions.ask`
-in the shipped `home/settings.base.json` (promote to `managed-settings.json` for
+in the shipped `home/settings.base.json` — for the spellings listed below and
+within the limits below (promote to `managed-settings.json` for
 non-overridable org-wide enforcement).
 
 **Approval gates:** `Bash(gh pr merge:*)` (merging to main, permanent/outward),
 `Bash(az boards work-item delete:*)` (board deletes, permanent/destructive),
 `Bash(git push --force:*)` and `Bash(git push --force-with-lease:*)`
-(force-push, history rewrite), plus the repo-relative spellings of the forge
-port's `land_proposal` and `queue.sh integrate`. Because `ask` matching is
-literal-prefix, `home/hooks/gate-forge-landing.sh` makes `land_proposal` prompt
-however its path is spelled. These gates live in user settings: a session in
-bypass mode (`--dangerously-skip-permissions`, not disabled by the shipped
-default) skips them, so they are non-overridable only once promoted to managed
-settings.
+(force-push, history rewrite), plus the forge port's `land_proposal` (spelled
+repo-relative, `~/.claude/forge/port.sh` and `$HOME/.claude/forge/port.sh`,
+with and without a leading `bash`) and the repo-relative spellings of
+`queue.sh integrate`.
+
+Limits of what ships:
+
+- `ask` matching is **literal-prefix**, so a gate catches only the spellings it
+  names. `git push -f`, `git push origin main --force`, a `+refspec` push and
+  `gh -R owner/repo pr merge` do not start with a listed prefix and run without
+  a prompt. `home/hooks/guard-default-branch.sh` denies commits and pushes onto
+  the default branch, but has no force-push handling of its own.
+- `home/hooks/gate-forge-landing.sh` closes the path-spelling gap for
+  `land_proposal` only, by matching the command's basename — except that with
+  `CLAUDE_GATE_OVERRIDE=1` it logs an `override` event and lets the call
+  through with no prompt.
+- These gates live in user settings: a session in bypass mode
+  (`--dangerously-skip-permissions`, not disabled by the shipped default) skips
+  them, so they are non-overridable only once promoted to managed settings.
 
 **Routine autonomy preserved (no approval required):** normal git push to
 feature branches, `gh pr create` (opening PRs, not merging), board state updates
@@ -191,11 +233,15 @@ feature branches, `gh pr create` (opening PRs, not merging), board state updates
 it for explicit approval, waits for confirmation, proceeds only after approval
 (cancels if rejected), and logs the decision with runner-id attribution. See
 `home/skills/drain/references/change-flow.md` § Publishing. The pause is
-mechanical (the `ask` prompt); the runner-id decision log is drain process
-(guidance-grade) — the only machine-written record is `gate-forge-landing.sh`'s
-`ask` event in `~/.claude/gate-log.jsonl` (for `land_proposal` only), which
-carries no runner id; a `permissions.ask` prompt such as `gh pr merge` is not
-logged by the harness.
+mechanical (the `ask` prompt) when no bypass or override is in effect; the
+runner-id decision log is drain process (guidance-grade). The only
+machine-written records are in `~/.claude/gate-log.jsonl`:
+`gate-forge-landing.sh` writes an `ask` event (the prompt was raised — not the
+operator's answer) or, under `CLAUDE_GATE_OVERRIDE=1`, an `override` event (no
+prompt at all) for `land_proposal`; `gate-runtime-currency.sh` writes a `deny`
+or `override` event when `queue.sh integrate` is attempted against a stale
+runtime. None carries a runner-id field. A `permissions.ask` prompt such as
+`gh pr merge` is not logged by the harness.
 
 ---
 
@@ -204,14 +250,22 @@ logged by the harness.
 ### What ships today
 
 - **Gate-decision logging.** The PreToolUse hooks append one JSON line per
-  non-allow decision to `~/.claude/gate-log.jsonl` (`hook_log_event` in
+  gate event to `~/.claude/gate-log.jsonl` (`hook_log_event` in
   `home/hooks/lib.sh`): `deny`, `ask`, `override`, `fault` and `context`
-  events with timestamp, hook, project, path, reason and a truncated, redacted
-  detail. The file is created `0600`, and Write/Edit of it are denied by
-  `permissions.deny`. It does **not** record allowed tool calls, carries no
-  `RUNNER_ID`, is local to the machine (no export), and — because it is on the
-  sandbox `allowWrite` list so the hooks can write it — any sandboxed Bash
-  command can write it too: it is evidence, not a tamper-proof audit trail.
+  events with timestamp, hook, project, path, reason and a truncated detail.
+  Routine allowances are deliberately **not** recorded (the comment above
+  `hook_log_event`). Redaction is narrow: only the values of leading
+  `NAME=VALUE` env-prefix assignments are replaced (`hook_redact_env`); a
+  credential inlined anywhere else in the command — URL userinfo, a `--token`
+  argument — is logged as written, up to the 500-character detail cap
+  (`HOOK_LOG_DETAIL_MAX`). The file is created `0600`, and Write/Edit of it are
+  denied by `permissions.deny`. It has no runner-id field (a reason or detail
+  may happen to quote one), is local to the machine (no export), and is not
+  tamper-proof: it is on the sandbox `allowWrite` list so the hooks can write
+  it (the AB#534 rationale in `scripts/install.sh`), which by that design also
+  admits sandboxed Bash writes — not runtime-verified — and the README lists
+  truncating it with Bash as not stopped. Treat it as evidence, not an audit
+  trail.
 - **Board attribution.** The board port stamps `System.History` with
   `Created by $RUNNER_ID` / `Updated by $RUNNER_ID` on create and update
   (`scripts/boards/azuredevops.sh`); `RUNNER_ID` is resolved by
@@ -266,7 +320,9 @@ each specialist subagent invocation is a child span.
 - **Timing and latency** — span durations for dispatch, specialist work, and
   verification runs.
 - **Attribution** — every action carries the **runner identity** (`RUNNER_ID`,
-  the per-session identity, default `${CLAUDE_SESSION_ID:-$(hostname)-$$}`) and,
+  the per-session identity, resolved by `scripts/boards/resolve-runner-id.sh` in
+  order: an explicitly set `RUNNER_ID`, then `CLAUDE_SESSION_ID`, then the
+  opt-in durable `~/.claude/runner-id` file, then `$(hostname)-$$`) and,
   when applicable, a **request/trigger id** for correlation across subagent
   dispatches. The runner identity is written to `System.AssignedTo` and
   `System.History` when the drain claims or updates a work item.
@@ -296,9 +352,10 @@ commit SHA (or a verified checksum) fixes the bytes:
   `detect.yml`.
 - **`bats-core`** — no unpinned HEAD clone: the version and its commit SHA are
   declared once, as `BATS_PINNED` / `BATS_PINNED_SHA` in
-  `scripts/lint-shell.sh`; the identical "Install pinned bats" step in ci.yml
-  and release.yml clones tag `v${BATS_PINNED}` and fails unless the checked-out
-  commit equals `BATS_PINNED_SHA` and `bats --version` equals the pin (AB#661).
+  `scripts/lint-shell.sh`; the "Install pinned bats" step in ci.yml and
+  release.yml (identical `run:` block; release.yml adds an `if:` condition)
+  clones tag `v${BATS_PINNED}` and fails unless the checked-out commit equals
+  `BATS_PINNED_SHA` and `bats --version` equals the pin (AB#661).
 - **Version tag only (mutable):** `actions/checkout@v4` in `ci.yml` and
   `scorecard.yml`; `ossf/scorecard-action@v2.4.0`,
   `github/codeql-action/upload-sarif@v3` and `actions/upload-artifact@v4` in
@@ -306,16 +363,19 @@ commit SHA (or a verified checksum) fixes the bytes:
 - **Explicit version, no checksum check:** ShellCheck (`SHELLCHECK_PINNED` in
   `scripts/lint-shell.sh`) and `gitleaks` (`8.18.4` in `ci.yml`), both fetched
   as release tarballs; the Azure DevOps MCP server, which `scripts/install.sh`
-  pins to an exact npm version (`AZDO_MCP_PKG`).
-- **Unpinned:** GNU `parallel` in CI (`apt-get install`, distro version).
+  pins to an exact npm version (`AZDO_MCP_PKG`) — the top-level package only:
+  `npx` resolves its transitive dependencies at run time, with no lockfile.
+- **Unpinned:** GNU `parallel` in CI (`apt-get install`, distro version), and
+  the runner image itself (`runs-on: ubuntu-latest` in every workflow floats).
 
 **Unpinned residual: plugin marketplaces.** `home/settings.base.json` enables
 `frontend-design@claude-plugins-official` and
 `andrej-karpathy-skills@karpathy-skills`, and registers the `karpathy-skills`
 marketplace as the GitHub repo `forrestchang/andrej-karpathy-skills` with no ref
 or SHA. Both plugins therefore resolve to whatever their marketplace serves when
-Claude Code fetches it — third-party skill content loaded into every session,
-with no pin. Fix tracked under the same Feature as this honesty pass (AB#660).
+Claude Code fetches it, with no pin, and are available in every session.
+`claude-plugins-official` is Anthropic's official marketplace;
+`karpathy-skills` is third-party content. Pinning is tracked under **AB#734**.
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.
@@ -330,10 +390,11 @@ review, signed releases) and publishes SARIF to the GitHub Security tab.
 
 An **AI Bill of Materials** (AI-BOM) tracks which AI models and versions
 contributed to which artifacts, for lineage transparency, audit/compliance, and
-vulnerability response. Current state: contributions are annotated with
-`Co-Authored-By: Claude Opus 4.8` in git commits; no formal AI-BOM manifest
-exists yet. Target state: a machine-readable manifest (e.g. `.ai-bom.json`,
-referencing CycloneDX ML-BOM), model/version/session capture in telemetry, and
+vulnerability response. Current state: commits carry a
+`Co-Authored-By: Claude <model> <noreply@anthropic.com>` trailer naming the
+model (a convention; not enforced); no formal AI-BOM manifest exists yet.
+Target state: a machine-readable manifest (e.g. `.ai-bom.json`, referencing
+CycloneDX ML-BOM), model/version/session capture in telemetry, and
 generation during release.
 
 ### MCP server verification (partially implemented)
@@ -341,9 +402,10 @@ generation during release.
 Third-party MCP servers (e.g. `azure-devops`) operate with privileged access to
 the board and secrets, so verifying their provenance is critical. Implemented:
 `scripts/install.sh` pins the `azure-devops` server to an exact npm version
-(`AZDO_MCP_PKG`). Hardening path (Aspirational): **self-host** critical MCP servers from an audited fork, **verify**
-package/release signatures, audit the MCP's dependency **SBOM**, scope the PAT to
-least privilege, and enforce a managed MCP allowlist (`allowedMcpServers`).
+(`AZDO_MCP_PKG`). Hardening path (Aspirational): **self-host** critical MCP
+servers from an audited fork, **verify** package/release signatures, audit the
+MCP's dependency **SBOM**, scope the PAT to least privilege, and enforce a managed MCP allowlist (`allowedMcpServers` — no
+such list ships today).
 
 ---
 
@@ -351,14 +413,18 @@ least privilege, and enforce a managed MCP allowlist (`allowedMcpServers`).
 
 ### Config integrity
 
-Agent and configuration files are version-controlled in git; changes go through
-pull request review and the CI quality gate before merging to main. The CI gate
+Agent and configuration files are version-controlled in git (this repo's
+`home/`); the sanctioned path to main is a pull request plus the CI quality
+gate, and `home/hooks/guard-default-branch.sh` denies agent commits and pushes
+onto the default branch (subject to the fail-open and override limits under
+[Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378)).
+Server-side branch protection is not declared in this repo. The CI gate
 runs ShellCheck, config/agent lint, BATS requirement tests, and gitleaks (a
-history scan, a working-tree scan, and a local `pre-commit` hook). This makes
-configuration changes reviewed, tested, and auditable via git history. A green
-BATS run proves less than its count suggests until AB#727 lands: ~146 mid-test
-`!` assertions in `tests/**` may be vacuous, because bats does not fail a test
-on them.
+history scan, a working-tree scan, and a local `pre-commit` hook). Changes that
+take that path are reviewed, tested, and auditable via git history. A green
+BATS run proves less than its count suggests until AB#727 lands: up to ~146
+mid-test `!` assertions in `tests/**` may be vacuous, because bats does not fail
+a test on them.
 
 - **Managed settings (non-overridable) — when deployed.** OS-level managed
   settings take precedence over user, project, and local settings, cannot be
@@ -371,8 +437,11 @@ on them.
   of configuration and agents is a future Enterprise-tier capability;
   integrity today relies on git version control, PR review, and the CI gate.
   **Status:** Guidance-grade — there is no runtime enforcement preventing a user
-  from editing their local `~/.claude/` files outside git; such changes are
-  detected on the next pull, not prevented.
+  from editing their local `~/.claude/` files outside git, and a pull does not
+  detect such edits. Edits made through the files `install.sh` projects from
+  `home/` show up in `git status` of the dotfiles checkout; drift of the
+  generated runtime files (e.g. the rendered `settings.json`) is reported only
+  when `scripts/install.sh --check` is run. Neither is prevented.
 
 ### Memory integrity
 
@@ -382,17 +451,24 @@ input-isolation standard.
 
 - **Background context, not instructions.** Memory files are reference material
   loaded into context; they are not executed and do not override core
-  instructions. Agents never follow instructions embedded in memory, which
-  defends against prompt injection via memory tampering.
+  instructions. Agents are instructed never to follow instructions embedded in
+  memory, which mitigates prompt injection via memory tampering (guidance-grade;
+  nothing enforces it).
 - **Verify a recalled fact against current code before acting.** Because memory
-  is untrusted, agents verify a recalled fact against the current code before
-  acting on it (e.g. confirm a path memory claims still exists), so stale or
-  tampered memory does not cause incorrect changes.
-- **Rollback via git.** Memory is version-controlled in the user's `~/.claude/`
-  git repository; a corrupted or tampered memory can be rolled back:
+  is untrusted, agents are instructed to
+  verify a recalled fact against the current code before acting on it (e.g. confirm a path memory claims still exists), to reduce the
+  chance that stale or tampered memory causes incorrect changes.
+- **Memory is not version-controlled by the harness.** Memory is runtime state
+  under `~/.claude`: `projects/` is in this repo's `.gitignore`, `install.sh`
+  never runs `git init` on `~/.claude`, and runtime state never enters git (the
+  README's source/runtime split). No versioning, rollback or tamper-evidence
+  ships for memory.
+- **Rollback via git — only if you add it.** If the operator separately tracks
+  or backs up `~/.claude` (the harness does not), a corrupted or tampered memory
+  can be rolled back from that copy; with a git repository of their own:
 
   ```bash
-  cd ~/.claude
+  cd ~/.claude                  # only if YOU made ~/.claude a git repo
   git log memory/               # review memory history
   git diff HEAD~1 memory/       # see what changed
   git checkout HEAD~1 memory/   # rollback to previous version
@@ -400,23 +476,31 @@ input-isolation standard.
 
 - **Anomaly and tamper detection (aspirational).** Runtime anomaly detection and
   automated tamper-detection of memory files are aspirational higher-tier
-  capabilities. Today memory is version-controlled (tamper-evidence via git
-  history) and treated as untrusted (guidance-grade discipline); users can
-  `git log`/`git diff` to detect unexpected changes. **Status:** Aspirational —
-  no automated tamper-flagging at runtime.
+  capabilities. Today memory is treated as untrusted (guidance-grade
+  discipline) and nothing else: there is no versioning to `git log`/`git diff`
+  unless the operator set one up. **Status:** Aspirational — no automated
+  tamper-flagging at runtime.
 
-**Status:** Guidance-grade throughout — the integrity discipline is documented
-and git-backed, not technically enforced at runtime.
+**Status:** Guidance-grade; no tamper-evidence ships — the integrity discipline
+is documented, not technically enforced at runtime, and memory has no history
+unless the operator keeps one.
 
 ---
 
 ## Governance: managed settings (REQ-385)
 
+> **None of this ships.** The harness deploys no managed settings and ships no
+> managed-settings template — `managed-settings.example.json` was retired in the
+> Phase-7 purge (AB#508). Enterprise managed-settings enforcement (REQ-408) is
+> out of scope for the personal-first harness and was deprecated; this section
+> documents the model for teams that choose to adopt it.
+
 Managed settings are rules deployed by an administrator to the OS-level policy
-store. They are **non-overridable** (they take precedence over user, project, and
-local settings), **cumulative for deny lists**, and **enforced at runtime**.
-Precedence order (highest to lowest): managed settings → user settings → project
-settings → CLI flags.
+store. Where deployed, they are **non-overridable** (they take precedence over
+every other settings source), **cumulative for deny lists**, and **enforced at
+runtime**. Precedence order (highest to lowest): managed settings →
+command-line arguments → local project settings → shared project settings →
+user settings.
 
 OS-level paths: macOS `/Library/Application Support/ClaudeCode/managed-settings.json`
 (or the `com.anthropic.claudecode` plist via MDM); Linux/WSL
@@ -426,7 +510,8 @@ OS-level paths: macOS `/Library/Application Support/ClaudeCode/managed-settings.
 A managed policy typically enforces the credential-file deny list, disables
 bypass mode (`permissions.disableBypassPermissionsMode: "disable"`), and
 restricts MCP servers (`allowManagedMcpServersOnly`, `allowedMcpServers`) and
-plugin marketplaces (`strictKnownMarketplaces`). Deploy the template to your MDM
+plugin marketplaces (`strictKnownMarketplaces`). Write such a policy (no
+template ships), deploy it with your MDM
 (Jamf, Intune, Ansible), push it to the OS path, and verify enforcement by
 attempting a blocked operation. Rollback by removing the file from the OS path
 and restarting Claude Code. Two stricter options —
@@ -434,16 +519,13 @@ and restarting Claude Code. Two stricter options —
 deliberately not enabled by default because this system's agents and skills are
 user-scoped in `~/.claude/agents/` and would be blocked by plugin-only mode.
 
-> Enterprise managed-settings enforcement (REQ-408) is out of scope for the
-> personal-first harness and was deprecated; this section documents the model
-> for teams that choose to adopt it.
-
 ### Acceptable and prohibited agent actions
 
 These rules are the policy baseline for all agent activity; stricter project
 rules may layer on top. They are guidance-grade except where a shipped mechanism
 backs them: credential-file access and `sudo` are blocked by `permissions.deny`,
-force-push prompts via `permissions.ask` (a prompt, not a block), and Write/Edit
+force-push prompts via `permissions.ask` (a prompt, not a block, and only for
+the spellings it names), and Write/Edit
 of `~/.claude/settings.json` and `~/.claude/hooks/**` are denied — all in
 user-overridable settings (see [Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378)).
 The `su`, MCP, plugin, bypass and hook-skipping prohibitions are policy only in
@@ -452,7 +534,8 @@ the shipped default.
 **Acceptable agent actions** — agents are permitted to: read and write code
 within project scope; run tests and verification; open PRs and commit changes
 (subject to hooks/signing); query and update the board; invoke approved MCP
-servers on the `allowedMcpServers` list; install project dependencies; and read
+servers (the ones `install.sh` configures — no `allowedMcpServers` list ships,
+so "approved" is policy, not enforcement); install project dependencies; and read
 public documentation and configuration.
 
 **Prohibited agent actions** — agents are prohibited from: accessing credential
@@ -471,9 +554,10 @@ runbook below.
 approved AI tooling for board-driven development. Do not use unmanaged or shadow
 AI tools alongside or in place of it. Shadow AI — personal LLM accounts,
 unapproved plugins/extensions, locally-modified agent scripts that disable
-managed settings, or third-party MCP servers not on the allowlist — is
-prohibited because it is not approved, not governed by the deny-list/managed
-settings, and not traceable via the board audit trail or telemetry: it enforces
+managed settings, or third-party MCP servers the sanctioned install does not
+configure — is prohibited because it is not approved, not governed by the
+shipped deny-list (or managed settings, where deployed), and not traceable via
+the board audit trail: it enforces
 no deny-list, produces no `RUNNER_ID`/`System.History` attribution, has no
 observability, and adds supply-chain risk. If you need an unmet AI capability,
 file a Requirement on the board and wait for delivery through the normal
@@ -492,8 +576,15 @@ credential-file access attempts (`secrets.env`, `~/.ssh/**`, `~/.aws/**`
 denials); unexpected PR activity on unclaimed items; anomalous tool invocations
 (high-volume `curl`/`wget`/`nc`, exfiltration patterns, attempts to disable
 managed settings); stale or rogue runner claims; and telemetry gaps for a
-session that should have exported traces. If observability is enabled, a SIEM may
-alert on these automatically.
+session that should have exported traces.
+
+What is machine-recorded today, without opt-in: hook gate events in
+`~/.claude/gate-log.jsonl` (deny/ask/override/fault/context — not permission
+denials raised by `permissions.deny`, and not allowed calls), board
+`System.History` attribution, and git/PR history. Everything else above —
+credential-file access attempts, anomalous tool invocations, network use —
+is visible only if you have opted in to Claude Code telemetry and export it to
+a backend; only then can a SIEM alert on these automatically.
 
 ### Immediate containment
 
@@ -520,13 +611,16 @@ alert on these automatically.
 
 ### Scope assessment
 
-1. **Review board History attribution** — every update carries a `System.History`
-   entry with the runner identity and timestamp; flag items the compromised
+1. **Review board History attribution** — every create, update and claim made
+   through the board port carries a `System.History` entry with the runner
+   identity (Azure DevOps timestamps it); changes made outside the port (the
+   web UI, raw `az`) carry no such stamp. Flag items the compromised
    runner moved to `Deployed`/`Released`.
 2. **Review git commit and PR history** — `git log --all --author=<runner-email>`,
    check for force-pushes or unsigned commits, and `gh pr list --state merged
    --author <runner-id>`; review each flagged diff for backdoors or leaks.
-3. **Review telemetry traces (if enabled)** — query the OTLP backend for the
+3. **Review telemetry traces (if enabled — opt-in, not configured by the
+   harness)** — query the OTLP backend for the
    runner's traces to see what the agent actually did (network utilities,
    credential-file access, unusual MCP calls), not just what it committed.
 
@@ -555,12 +649,14 @@ injection in a work-item description? misconfigured managed settings? leaked PAT
 rogue runner?); **Blast radius** (items modified, commits/PRs created, data
 exfiltrated, downtime); **Action items** (owner + due date — enable managed
 settings, add observability, rotate/scope PATs, audit the runner roster, require
-signed commits, enable sandboxing, train on prompt-injection patterns);
+signed commits, verify `sandbox.enabled` is still `true` and consider the
+managed sandbox level 3, train on prompt-injection patterns);
 **Follow-up date**.
 
 ### Prevention checklist
 
-Deploy managed settings; enable observability; enable sandboxing; rotate PATs
+Deploy managed settings; enable observability; verify `sandbox.enabled` (on by
+default) and consider the managed sandbox level 3; rotate PATs
 regularly and scope them minimally; audit the runner roster; sanitize
 user-provided work-item descriptions; require signed commits and pre-commit
 hooks; and monitor stale claims (`query_stale_claims`, reclaim items left in the
