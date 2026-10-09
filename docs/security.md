@@ -481,9 +481,9 @@ input-isolation standard.
 
   ```bash
   cd ~/.claude                  # only if YOU made ~/.claude a git repo
-  git log -- memory/ 'projects/*/memory/'               # review memory history
-  git diff HEAD~1 -- memory/ 'projects/*/memory/'       # see what changed
-  git checkout HEAD~1 -- memory/ 'projects/*/memory/'   # rollback to previous version
+  git log -- memory/ 'projects/*/memory/*'               # review memory history
+  git diff HEAD~1 -- memory/ 'projects/*/memory/*'       # see what changed
+  git checkout HEAD~1 -- memory/ 'projects/*/memory/*'   # rollback to previous version
   ```
 
 - **Anomaly and tamper detection (aspirational).** Runtime anomaly detection and
@@ -539,7 +539,7 @@ backs them: credential-file access and `sudo` are blocked by `permissions.deny`
 for the built-in tools — for Bash, credential reads are held back only by the
 sandbox read-deny (see [Sandboxing](#sandboxing-blast-radius-containment-req-380),
 filesystem isolation) and `sudo` only by the literal prefix `Bash(sudo:*)`, which
-`/usr/bin/sudo …` or `env sudo …` does not match (see the literal-prefix limit
+`/usr/bin/sudo …` does not match and `env sudo …` may not match (see the literal-prefix limit
 under [Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378));
 force-push prompts via `permissions.ask` (a prompt, not a block, and only for
 the spellings it names), and Write/Edit
