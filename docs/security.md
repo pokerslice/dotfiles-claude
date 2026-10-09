@@ -66,7 +66,10 @@ in `home/hooks/`). Limits of what ships:
 - The hooks **fail open**: with `jq` missing from `PATH`, on their own parse
   faults (e.g. an unparseable `gate.json`), or if a hook is killed on timeout,
   the tool call proceeds (README § "What this gate does and does not stop";
-  `home/hooks/gate-tracked-edit.sh` "failing open"). `CLAUDE_GATE_OVERRIDE=1`
+  `home/hooks/gate-tracked-edit.sh` "failing open"). `guard-default-branch.sh`
+  tokenizes the command; it does not implement a shell grammar, so it also fails
+  open on `eval`, `xargs`, command substitution and refspec forms outside its
+  fixed set (same README table, "Token-parse evasion"). `CLAUDE_GATE_OVERRIDE=1`
   turns the deny/ask hooks into logged `override` events with no prompt.
 - `gate-tracked-edit.sh` gates only projects that declare
   `.claude/gate.json`; a project without one is not gated at all.
@@ -95,8 +98,9 @@ What the shipped `sandbox` block configures:
    — an observed drain session's effective sandbox lists them as the literal
    paths `~/.claude/${PROJECT_DIR}` and `~/.claude/${TMPDIR}`, so they grant
    nothing. The same observed policy also contains a bare `*` write allow from
-   a settings layer not yet identified, which makes the write confinement
-   unproven (**AB#733**). *Reads* are **not** an allowlist: the sandbox read
+   a settings layer not yet identified — possibly derived from the
+   `Write(*)`/`Edit(*)`/`MultiEdit(*)` allow rules; not confirmed — which makes
+   the write confinement unproven (**AB#733**). *Reads* are **not** an allowlist: the sandbox read
    policy is deny-only, so Bash can read any path that is not explicitly
    denied; `allowRead` entries only re-allow paths inside a denied region. The
    credential-store `Read(…)` deny rules are what keep `~/.ssh`, `~/.aws`,
@@ -213,10 +217,12 @@ with and without a leading `bash`) and the repo-relative spellings of
 Limits of what ships:
 
 - `ask` matching is **literal-prefix**, so a gate catches only the spellings it
-  names. `git push -f`, `git push origin main --force`, a `+refspec` push and
-  `gh -R owner/repo pr merge` do not start with a listed prefix and run without
-  a prompt. `home/hooks/guard-default-branch.sh` denies commits and pushes onto
-  the default branch, but has no force-push handling of its own.
+  names. `git push -f`, `git push -f origin feature-branch`, a `+refspec` push
+  to a non-default branch and `gh -R owner/repo pr merge` do not start with a
+  listed prefix and run without a prompt. `home/hooks/guard-default-branch.sh`
+  denies commits and pushes onto the default branch (so a force-push *to* it,
+  e.g. `git push origin main --force`, is denied as a default-branch push), but
+  has no force-push handling of its own.
 - `home/hooks/gate-forge-landing.sh` closes the path-spelling gap for
   `land_proposal` only, by matching the command's basename — except that with
   `CLAUDE_GATE_OVERRIDE=1` it logs an `override` event and lets the call
@@ -456,22 +462,28 @@ input-isolation standard.
   nothing enforces it).
 - **Verify a recalled fact against current code before acting.** Because memory
   is untrusted, agents are instructed to
-  verify a recalled fact against the current code before acting on it (e.g. confirm a path memory claims still exists), to reduce the
-  chance that stale or tampered memory causes incorrect changes.
+  verify a recalled fact against the current code before acting on it
+  (e.g. confirm a path memory claims still exists), to reduce the chance that
+  stale or tampered memory causes incorrect changes.
 - **Memory is not version-controlled by the harness.** Memory is runtime state
-  under `~/.claude`: `projects/` is in this repo's `.gitignore`, `install.sh`
-  never runs `git init` on `~/.claude`, and runtime state never enters git (the
-  README's source/runtime split). No versioning, rollback or tamper-evidence
-  ships for memory.
+  under `~/.claude`; `install.sh` never runs `git init` on `~/.claude`, and the
+  README's source/runtime split keeps runtime state out of git. No versioning,
+  rollback or tamper-evidence ships for memory. The two locations differ in one
+  respect: `projects/` (and so `projects/*/memory/`) is in this repo's
+  `.gitignore`, but `memory/` is **not**. On a machine still on the legacy
+  whole-repo symlink, where `~/.claude` *is* this repo's working tree (the
+  `.gitignore` comments describe it), `~/.claude/memory/` therefore shows up as
+  untracked files, and a `git add -A` would commit it.
 - **Rollback via git — only if you add it.** If the operator separately tracks
   or backs up `~/.claude` (the harness does not), a corrupted or tampered memory
-  can be rolled back from that copy; with a git repository of their own:
+  can be rolled back from that copy; with a git repository of their own, cover
+  both locations:
 
   ```bash
   cd ~/.claude                  # only if YOU made ~/.claude a git repo
-  git log memory/               # review memory history
-  git diff HEAD~1 memory/       # see what changed
-  git checkout HEAD~1 memory/   # rollback to previous version
+  git log -- memory/ 'projects/*/memory/'               # review memory history
+  git diff HEAD~1 -- memory/ 'projects/*/memory/'       # see what changed
+  git checkout HEAD~1 -- memory/ 'projects/*/memory/'   # rollback to previous version
   ```
 
 - **Anomaly and tamper detection (aspirational).** Runtime anomaly detection and
@@ -523,7 +535,12 @@ user-scoped in `~/.claude/agents/` and would be blocked by plugin-only mode.
 
 These rules are the policy baseline for all agent activity; stricter project
 rules may layer on top. They are guidance-grade except where a shipped mechanism
-backs them: credential-file access and `sudo` are blocked by `permissions.deny`,
+backs them: credential-file access and `sudo` are blocked by `permissions.deny`
+for the built-in tools — for Bash, credential reads are held back only by the
+sandbox read-deny (see [Sandboxing](#sandboxing-blast-radius-containment-req-380),
+filesystem isolation) and `sudo` only by the literal prefix `Bash(sudo:*)`, which
+`/usr/bin/sudo …` or `env sudo …` does not match (see the literal-prefix limit
+under [Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378));
 force-push prompts via `permissions.ask` (a prompt, not a block, and only for
 the spellings it names), and Write/Edit
 of `~/.claude/settings.json` and `~/.claude/hooks/**` are denied — all in
@@ -581,10 +598,15 @@ session that should have exported traces.
 What is machine-recorded today, without opt-in: hook gate events in
 `~/.claude/gate-log.jsonl` (deny/ask/override/fault/context — not permission
 denials raised by `permissions.deny`, and not allowed calls), board
-`System.History` attribution, and git/PR history. Everything else above —
-credential-file access attempts, anomalous tool invocations, network use —
-is visible only if you have opted in to Claude Code telemetry and export it to
-a backend; only then can a SIEM alert on these automatically.
+`System.History` attribution, git/PR history, and Claude Code's own local
+session transcripts (`~/.claude/projects/*/*.jsonl` — tool calls and their
+results, on by default; `home/skills/retro/SKILL.md` relies on them). The
+transcripts are not written by the harness, are not tamper-proof (they are
+plain files under `~/.claude`), and are subject to Claude Code's retention
+cleanup, so they are evidence on the local machine only for as long as they
+survive. Beyond those four, nothing is exported or alerted on: a SIEM can alert
+on these signals automatically only if you have opted in to Claude Code
+telemetry and export it to a backend.
 
 ### Immediate containment
 
