@@ -5,9 +5,11 @@ description: >
   childless containers, stale states, partial-scope closes) and certify whether an
   Epic is complete (every descendant terminal). On-demand and read-only — it
   reports and offers /refine to fix, never mutating the board itself. Replaces the
-  board-auditor agent and the retired scheduled launchd audit. Trigger phrases:
-  "audit the board", "check board hygiene", "any orphaned items?", "is the board
-  clean?", "is Epic <id> done?", "certify epic completion".
+  board-auditor agent and the retired scheduled launchd audit. Also checks
+  whether a repo is eligible for the next governance rung (report-only; prints a
+  proposed work item). Trigger phrases: "audit the board", "check board
+  hygiene", "any orphaned items?", "is the board clean?", "is Epic <id> done?",
+  "certify epic completion", "is this repo ready to be promoted?".
 ---
 
 # audit-board — report what's wrong, let /refine fix it
@@ -90,6 +92,39 @@ After reporting, offer to fix through `/refine`, which owns board writes and the
 guards: re-parent orphans, roll up container states, retire duplicates/dropped
 items (reversible by default, confirmation required), approve or split
 Requirements. This skill proposes; `/refine` disposes.
+
+## 4. Rung promotion eligibility (REQ-644)
+
+"Is this repo ready for the next governance rung?" is answered by a script,
+criterion by criterion, from observable state — never by an impression of
+maturity. Run the **harness checkout's** copy against the repo:
+
+```bash
+bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo> [--to governed]
+```
+
+It resolves the current rung through `scripts/governance-profile.sh`, then
+answers each criterion declared for the target rung in its `PROMOTION_CRITERIA`
+table (today: `governed` — requirements adopted, forge port and integration
+queue provisioned, the last **3** drains on the board clean, `coverage=gate`).
+Drain history is read **only through the board port** (`list_items` +
+`get_comments`), from the `[drain-batch]` markers the drain stamps
+(`home/skills/drain/references/board-ops.md` § Batch outcome markers). Output:
+a JSON report on stdout (`.verdict`, `.criteria[]` with `status`
+`pass|fail|unknown` and `evidence`) and a human table on stderr.
+
+| Exit | Meaning |
+|---|---|
+| 0 | ELIGIBLE — `.proposed_work_item` is printed |
+| 3 | not eligible — a criterion failed, no criteria are declared for the target, or already at the top rung |
+| 65 | undetermined — a criterion could not be answered (board unreadable, port failed); never a pass |
+
+**Report-only, like the rest of this skill.** It never edits `gate.json` and
+never creates the work item: it **prints** the proposal (`created: false`), and
+you offer `/refine` to file it. The promotion is then delivered by the drain as
+a tracked, reviewed change — never as an edit to `gate.json` outside a work
+item. The next drain preflight records it (`governance-demotion.sh`, verdict
+`promotion`).
 
 ## Scheduling: on-demand only (cron retired)
 

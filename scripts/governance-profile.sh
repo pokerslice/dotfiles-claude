@@ -76,6 +76,11 @@
 #   governance-profile.sh --print-table
 #       Render the authoritative dial/profile tables as markdown (the generated
 #       block in docs/governance-profile.md).
+#   governance-profile.sh --print-vocabulary
+#       The same tables as JSON — {dials:[{name,values}], profiles:[{name,rung,dials}]},
+#       every list most governed first — for consumers that must COMPARE
+#       postures (scripts/governance-demotion.sh, scripts/governance-promotion.sh)
+#       and so need the order without keeping a second copy of it.
 #
 # Exit: 0 ok, 1 invalid declaration (or an internal table defect), 2 usage.
 set -euo pipefail
@@ -340,6 +345,34 @@ print_table() {
 }
 
 # -----------------------------------------------------------------------------
+# --print-vocabulary — the tables as JSON, for consumers that compare postures.
+# Built through the same accessors as everything else, so the ORDER a consumer
+# ranks by is the order resolution ranks by; a consumer that kept its own list
+# would keep agreeing with itself after this table changed (AB#535).
+# -----------------------------------------------------------------------------
+print_vocabulary() {
+  local dial profile spec dials='[]' profiles='[]'
+  command -v jq >/dev/null 2>&1 || fatal "jq is not on PATH — the vocabulary cannot be rendered"
+  while IFS= read -r dial; do
+    case "$dial" in '') continue ;; esac
+    dials="$(jq -c --arg n "$dial" --arg v "$(dial_values "$dial")" \
+      '. + [{name: $n, values: ($v | split(","))}]' <<<"$dials")"
+  done < <(dial_names)
+  while IFS= read -r profile; do
+    case "$profile" in '') continue ;; esac
+    spec='{}'
+    while IFS= read -r dial; do
+      case "$dial" in '') continue ;; esac
+      spec="$(jq -c --arg d "$dial" --arg v "$(profile_dial_value "$profile" "$dial")" \
+        '. + {($d): $v}' <<<"$spec")"
+    done < <(dial_names)
+    profiles="$(jq -c --arg n "$profile" --arg r "$(profile_field "$profile" 2)" --argjson s "$spec" \
+      '. + [{name: $n, rung: $r, dials: $s}]' <<<"$profiles")"
+  done < <(profile_names)
+  jq -n --argjson d "$dials" --argjson p "$profiles" '{dials: $d, profiles: $p}'
+}
+
+# -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
 repo_dir=""
@@ -357,6 +390,7 @@ while [ "$#" -gt 0 ]; do
       gate_file="$2"; shift 2 ;;
     --validate) mode="validate"; shift ;;
     --print-table) mode="print-table"; shift ;;
+    --print-vocabulary) mode="print-vocabulary"; shift ;;
     --require-governance) require_governance=1; shift ;;
     # The usage block is the comment between the '# Usage:' line and the
     # '# Exit:' line; addressed by its own markers rather than by hard-coded
@@ -387,6 +421,11 @@ table_integrity || exit 1
 
 if [ "$mode" = "print-table" ]; then
   print_table
+  exit 0
+fi
+
+if [ "$mode" = "print-vocabulary" ]; then
+  print_vocabulary
   exit 0
 fi
 

@@ -196,6 +196,30 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    resolved id is the bare `$(hostname)-$$` fallback, say so at the batch gate, so
    a resumed session is expected to reclaim rather than be denied by its own
    earlier marker (`board-ops.md` § Identities).
+8. **Detect a demotion before any work proceeds** (REQ-644, "Demotion is
+   loud") — `bash "$HARNESS/scripts/governance-demotion.sh" --repo <repo>`,
+   spelled as the **harness checkout's copy** (§ Ports), never the target's: a
+   target that supplied it would judge its own demotion. It compares the posture
+   `.claude/gate.json` resolves to **now** with the last posture recorded for
+   this repository in the gate evidence log (`~/.claude/gate-log.jsonl`, event
+   `posture`, keyed by origin remote). The record lives outside every
+   repository, so a change under review cannot rewrite what it is compared
+   against. Exits:
+   - **0** = no demotion: a **baseline** was recorded (first run for this repo —
+     `.verdict == "baseline"`; say so at the §1 gate, because nothing was
+     compared), the posture is **unchanged**, or a **promotion** (or a change
+     that lowers nothing) was recorded.
+   - **3** = **DEMOTION** — the effective rung or any dial is lower than the
+     recorded posture (a mixed change counts). It has already been announced on
+     stderr and recorded as gate evidence (event `demotion`); the recorded
+     posture is **not** advanced, so every later run flags it again. Carry the
+     stderr lines and `.fingerprint` into the §1 gate **as a blocking item**:
+     nothing is claimed until the operator approves the demotion there.
+     **Under `--auto` there is no §1 gate: BLOCKED — STOP.**
+   - **65** = cannot compare (an unresolvable posture, an unreadable or
+     malformed evidence record, a record that could not be written) —
+     **systemic** STOP (§3), never "nothing changed".
+   - **64** or any other status — STOP, not a pass.
 
 ## 1. One plan-mode gate per batch
 
@@ -206,12 +230,27 @@ is where a human sees the command the drain would execute); every
 and the resolved base branch. Approve once, then act — per-item re-approval
 is the habit this replaces.
 
+- **A demotion from §0 step 8 is presented first**, every lowered dial with
+  its from → to, and needs the operator's **explicit** approval — not the batch
+  approval by implication. Approved: record it before anything is claimed, with
+  `bash "$HARNESS/scripts/governance-demotion.sh" --repo <repo> --acknowledge
+  <fingerprint>` (exit **0**; the fingerprint binds the acceptance to the exact
+  change shown, so it cannot be minted ahead or reused for a different one).
+  Not approved: the batch **stops**; the remedy is a tracked item restoring the
+  posture. A `baseline` verdict is announced here too.
+- **Mint the batch id at approval** — `BATCH_ID="drain-$(date -u
+  +%Y%m%dT%H%M%SZ)"` — and stamp it on every item this batch claims and
+  resolves (`board-ops.md` § Batch outcome markers). It is the board's record of
+  which drain an item belonged to and how it ended, and the only history
+  `scripts/governance-promotion.sh` counts "clean drains" from.
+
 - `--auto` skips this gate **only** for a pre-authorized backlog, and then
   every item's `verify_command` must match the declared `verify_allowlist`
   (`handoff.md` § Item fields) — no allowlist or no match ⇒ **BLOCKED, not
   run**. Likewise an adoption gap that §0 step 4 would have carried into this
   gate (`.adopted == false` or `.adoption_deviation == true`) is **BLOCKED**
-  under `--auto`, never silently passed through.
+  under `--auto`, never silently passed through — and so is a demotion (§0
+  step 8 exit 3): `--acknowledge` is the operator's step, never a headless one.
 - **Under `--auto`, stale-claim resets are only reported, never executed** —
   skipping the gate skips the approval they require. An unauthorized headless
   run **stops here having claimed nothing**.
@@ -244,7 +283,8 @@ bash "$BOARD" claim_item "$id" "$OPERATOR_ID"
 Exit **0** = claimed · **1** = another runner won, skip · anything else =
 STOP. **Exit 0 is not proof** — re-read the item and confirm the claim
 (`board-ops.md` § Confirming a claim). File mode: flip `[New]` →
-`[InDevelopment]` and commit that first.
+`[InDevelopment]` and commit that first. Board mode: once confirmed, stamp
+`[drain-batch] $BATCH_ID claimed` (`board-ops.md` § Batch outcome markers).
 
 ### 2b. Enter the worktree, then write the marker
 `EnterWorktree` for this item on branch `<type>/<slug>`, slug per
@@ -456,6 +496,8 @@ with the reason** — never delivered. Read it on exit **65** too: a gate
 configuration error stops the run, but earlier rounds of the same run may
 already have landed or ejected items, and those are written back as recorded;
 the items left `queued` are neither delivered nor rejected (§3, systemic).
+Stamp the outcome marker in the same write-back — `delivered` or `rejected`
+(`board-ops.md` § Batch outcome markers).
 
 ## 3. Loop
 
@@ -469,7 +511,9 @@ A single blocked item is not systemic — the other tracks continue. Release it
 cleanly, **always in this order**: `rm "$WS/.claude/wi-context.json"`,
 `ExitWorktree`, then return the item (`update_item "$id" --state New`, or
 heading back to `[New]`), and record why — a surviving marker is a live grant
-for the next worktree there. Announce each transition with its track — e.g.
+for the next worktree there. Board mode: the record includes `[drain-batch]
+$BATCH_ID blocked`; on a **systemic** stop, every item this batch claimed that
+carries no outcome yet gets the same `blocked` marker. Announce each transition with its track — e.g.
 `[drain] track-2 AB#501 → debugger` — and how many tracks run concurrently: a
 live view is a mirror, the board is the record (`parallel.md` § Observability).
 

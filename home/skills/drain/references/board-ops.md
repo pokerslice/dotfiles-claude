@@ -281,6 +281,30 @@ sensitive artifact it found (a leaked token, a credential, PII); the board comme
 lives on an external service, so summarize the finding and never re-publish the
 secret into it.
 
+### Batch outcome markers
+
+The board is the durable record of **which drain an item belonged to and how it
+ended** — the history `scripts/governance-promotion.sh` reads to answer "N
+consecutive clean drains" (REQ-644). Each is its own comment, exactly one line,
+in exactly this form (the checker matches an anchored grammar and ignores
+anything else, prose that mentions a marker included):
+
+```sh
+bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID claimed"     # 2a, after the claim is confirmed
+bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID delivered"   # 2g, with the PR URL
+bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID rejected"    # 2g, the queue ejected it
+bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID blocked"     # §3, released back to New
+```
+
+`$BATCH_ID` is `drain-<UTC yyyymmddThhmmssZ>`, minted once at the §1 approval
+(SKILL.md § 1); an optional `-<suffix>` (letters, digits, `._-`) may follow when
+two drains could start in the same second. A batch is **clean** when every item
+carrying its id has `delivered` and no `rejected`/`blocked`; an item `claimed`
+and never resolved makes its batch unclean. On a **systemic** stop, stamp
+`blocked` on every item the batch claimed that has no outcome yet — the stop is
+part of that drain's record. File mode has no board, so it records no drain
+history (and cannot evidence a promotion to a board-tracked rung).
+
 ### Parent state roll-up
 
 When the dispatch loop ends (the **end-of-drain** roll-up), recompute each
