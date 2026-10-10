@@ -7,7 +7,7 @@ projects the authored config under `home/` into a real `~/.claude` directory via
 Runtime state (sessions, history, telemetry, caches) lives only in `~/.claude` and never
 enters git.
 
-See **[Architecture](docs/architecture.md)** for the harness map and the **[Security model](docs/security.md)** for the Zero Trust controls (deny-by-default, sandboxing, observability/audit logging, enforced approval, supply-chain, incident response).
+See **[Architecture](docs/architecture.md)** for the harness map and the **[Security model](docs/security.md)** for the Zero Trust controls (permissions: allow-by-default + denylist, sandboxing, observability/audit logging, enforced approval, supply-chain, incident response).
 
 ## Structure
 
