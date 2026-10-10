@@ -31,11 +31,14 @@
 #                               named by a test, and vice versa.
 #   forge-and-queue-provisioned forge.env loads through the harness's own parser
 #                               (data, never sourced) and names a platform the
-#                               harness has a REAL adapter for (the mock forge is
-#                               a test double, not a provisioned forge); the repo
-#                               ships the integration queue (scripts/forge/queue.sh)
-#                               and a gate artifact (scripts/queue-gate.json) that
-#                               passes the queue's own acceptance predicate.
+#                               harness has a REAL adapter for (the mock forge —
+#                               or any adapter name that is the same file as it —
+#                               is a test double, not a provisioned forge); the
+#                               repo ships the integration queue
+#                               (scripts/forge/queue.sh: non-empty, and it parses —
+#                               `bash -n`, which reads it and runs nothing) and a
+#                               gate artifact (scripts/queue-gate.json) that passes
+#                               the queue's own acceptance predicate.
 #   clean-drains N              the last N drains of THIS repo's component
 #                               recorded on the board were clean — see BOARD
 #                               HISTORY below.
@@ -56,13 +59,37 @@
 #     [drain-batch] <batch-id> claimed | delivered | rejected | blocked
 # where <batch-id> is `drain-<UTC yyyymmddThhmmssZ>-<component slug>`, minted by
 # `--mint-batch-id` below (drain SKILL.md § 0), so the writer of the id and this
-# reader share ONE slug function.
+# reader share ONE slug function; `--check-batch-id` is the one validator the
+# drain runs on an id before every stamp.
 #   * PER COMPONENT. `list_items` is board-wide, and one board commonly hosts
 #     several components. Only batches whose slug equals THIS repo's slug count;
 #     another component's drains — clean or not — neither qualify nor reset this
-#     one. The slug is the board's component setting (AZDO_COMPONENT; on GitHub
-#     the component is the repository, GITHUB_REPO), else the repository's own
-#     name (origin remote, else the directory), lowercased to [a-z0-9-].
+#     one, PROVIDED the two slugs differ. The slug is derived from the identity
+#     the BOARD PLATFORM scopes by, chosen by BOARD_PLATFORM (never by whichever
+#     variable happens to be set, so a stray AZDO_COMPONENT in the operator's
+#     environment cannot move a GitHub board's history):
+#       azuredevops  <AZDO_COMPONENT folded>-<AZDO_COMPONENT_ID>. The id (digits,
+#                    carried verbatim) IS the identity — work-item ids are unique
+#                    — and the name is only a label, so folding or truncating
+#                    the label loses nothing. Renaming the component keeps the
+#                    id but changes the slug, which restarts the streak (fails
+#                    safe: fewer drains counted, never more).
+#       github       <GITHUB_OWNER folded>.<GITHUB_REPO folded>, lowercased first
+#                    (GitHub names are case-insensitive).
+#       anything else, or no board.env: the repository's name (the last path
+#                    segment of the origin URL, query and fragment stripped,
+#                    else the directory name).
+#     "Folded" is: lowercase ASCII letters and digits, every other run of bytes
+#     one '-', no leading/trailing '-', truncated to a fixed length. For github
+#     and the repository name, whenever folding or truncation was LOSSY (the
+#     folded text is not the identity itself), `_<10 hex of
+#     sha256(identity)>` is appended (azuredevops needs none: the id is carried
+#     verbatim) — '_' and '.' never
+#     occur in a folded part, so a lossless slug and a hashed one cannot
+#     coincide, and `foo_bar` / `Foo-Bar` / two long names with a common prefix
+#     stay apart. What this does NOT separate: two repositories of the same
+#     name on one board of a platform with no component identity (neither
+#     azuredevops nor github) — they share a slug and so a history.
 #   * CLEAN. A batch is clean when every Story carrying its id has a `delivered`
 #     marker and no `rejected` or `blocked` marker. A Story claimed and never
 #     resolved (a crash, a drain still running) makes its batch NOT clean.
@@ -80,18 +107,36 @@
 # only an anchored, fixed grammar (after stripping HTML tags an adapter may
 # wrap a comment in), so prose that merely mentions a marker counts for
 # nothing. Residual, stated: anyone who can comment on a Story can FORGE a
-# marker. The consequence is bounded by design — a forged history can at most
-# produce a PROPOSED work item, which a human then reviews; it can never change
-# gate.json. Pinning markers to the operator's identity needs an author field
-# every adapter can supply (the mock returns null) and is not done here.
+# marker — on a public GitHub repository that is any GitHub account. The
+# consequence is bounded by design — a forged history can at most produce a
+# PROPOSED work item, which a human then reviews; it can never change
+# gate.json. Pinning markers to the operator's identity IS possible where the
+# adapter reports a comment's author (the GitHub adapter returns
+# `author.login`; Azure DevOps returns an author too; only the mock returns
+# null) — it is simply not done here yet, and the evidence does not claim it.
+# Whoever can delete comments or Stories can also SUPPRESS a `blocked` or
+# `rejected` marker and so un-dirty a batch; the same bound applies.
 #
 # THE MOCKS. `FORGE_PLATFORM=mock` and `BOARD_PLATFORM=mock` are the harness's
 # test doubles: a repo "provisioned" with them has no forge and no board, and
-# fails the criterion that reads them. The suite needs them to count, so
-# GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1 accepts them — a TEST-ONLY
-# override, named in every piece of evidence it touched and in the report's
-# `.test_only_mock_override`, so a report produced under it can never pass for
-# a real one.
+# fails the criterion that reads them. "The mock" is decided by FILE, not by
+# spelling: a platform name must match ^[a-z0-9][a-z0-9_-]*$ (anything else —
+# `Mock`, `./mock` — is not a platform at all, and the criterion is unknown),
+# and any adapter that is the same file as mock.sh (`-ef`: a symlinked alias, a
+# hard link, a case-insensitive filesystem) IS the mock. The suite needs them to
+# count, so GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1 accepts them — a
+# TEST-ONLY override, named in every piece of evidence it touched and in the
+# report's `.test_only_mock_override`, so a report produced under it can never
+# pass for a real one.
+#
+# READ-ONLY. Every board port call is made with BOARD_DRY_RUN=1: the adapters
+# never suppress a read under it, and the mock adapter's one write-on-read (it
+# upgrades an older board's vocabulary in place) then happens in memory only.
+#
+# OUTPUT. Everything printed passes through inert() (C0, DEL, C1, the bidi
+# controls, LS/PS and BOM removed) or is JSON written with `jq -a` (all
+# non-ASCII escaped), so a hostile repo path, forge.env key or board.env value
+# cannot reach the terminal as a control sequence or a reordering mark.
 #
 # Usage:
 #   governance-promotion.sh [--repo <dir>] [--to <profile>] [--board <port.sh>]
@@ -109,18 +154,27 @@
 #   governance-promotion.sh --mint-batch-id [--repo <dir>] [--board <port.sh>]
 #       Print a fresh batch id for this repo's component on stdout:
 #       drain-<UTC yyyymmddThhmmssZ>-<slug>. The drain mints its BATCH_ID here.
+#   governance-promotion.sh --check-batch-id <id> [--repo <dir>] [--board <port.sh>]
+#       Validate a batch id before it is used: it must be exactly
+#       drain-<valid UTC yyyymmddThhmmssZ>-<THIS repo's slug>, and dated no later
+#       than now + 300 s. Prints nothing on stdout. The drain runs this on its
+#       BATCH_ID before EVERY stamp (drain SKILL.md § 0 step 8).
 #
 # Exit:
 #   0   ELIGIBLE — every criterion passed; a proposed work item is printed.
 #       --drain-history: the history was read (`.status` is pass or fail).
 #       --mint-batch-id: the id was printed.
+#       --check-batch-id: the id is valid for this repo.
 #   3   NOT ELIGIBLE — a criterion failed (even when another could not be
 #       answered: one definite failure already decides the verdict), no
-#       criteria are declared for the target, or the repo is at the top rung
+#       criteria are declared for the target, or the repo is at the top rung.
+#       --check-batch-id: the id is INVALID (empty, malformed, another
+#       component's, or future-dated).
 #   64  usage error, or the wrong shell
 #   65  cannot determine (fail closed): no criterion failed but at least one
 #       could not be answered (an unreadable board, a port that failed, an
-#       unresolvable posture), or a prerequisite is missing
+#       unresolvable posture), or a prerequisite is missing. --mint-batch-id /
+#       --check-batch-id: this repo's slug could not be derived.
 #   Any other status is NOT a pass.
 
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -143,32 +197,68 @@ governed|coverage-gate||falsification coverage already resolves to gate'
 # Allowed clock skew, in seconds, before a batch id counts as future-dated.
 FUTURE_SKEW_SECONDS=300
 
-say() { printf 'governance-promotion: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177')" >&2; }
-stop() { say "CANNOT DETERMINE — $1"; exit 65; }
+# inert <text> — one terminal-inert line: CR/LF/TAB become spaces; the other C0
+# controls, DEL, the C1 controls (U+0080-U+009F, e.g. U+009B, the one-character
+# CSI), the bidi controls (U+200E/U+200F, U+202A-U+202E, U+2066-U+2069, and
+# U+061C), LS/PS (U+2028/U+2029) and the BOM (U+FEFF) are removed. The
+# script's own messages are ASCII, so on a hostile-but-ASCII-free input stderr
+# stays pure ASCII. The same byte-level rules as
+# scripts/boards/sanitize-untrusted-text.sh, plus the bidi controls and the BOM
+# it does not strip; self-contained because this runs before the harness root
+# is resolved (a usage error already prints a caller-supplied argument). The
+# multi-byte characters are matched as their UTF-8 byte sequences under
+# LC_ALL=C, so the result does not depend on the locale; a lone byte >= 0x80 is
+# left alone (it is also every UTF-8 continuation byte).
+inert() {
+  printf '%s' "$1" \
+    | LC_ALL=C tr '\n\t\r' '   ' \
+    | LC_ALL=C tr -d '\000-\037\177' \
+    | LC_ALL=C sed -e $'s/\xc2[\x80-\x9f]//g' \
+                   -e $'s/\xe2\x80[\x8e\x8f\xa8-\xae]//g' \
+                   -e $'s/\xe2\x81[\xa6-\xa9]//g' \
+                   -e $'s/\xd8\x9c//g' \
+                   -e $'s/\xef\xbb\xbf//g'
+}
+
+say() { printf 'governance-promotion: %s\n' "$(inert "$1")" >&2; }
+stop() { say "CANNOT DETERMINE - $1"; exit 65; }
 usage_error() { say "$1"; exit 64; }
 
 san() {
   local s cut
-  s="$(printf '%s' "$1" | tr -d '\000-\037\177')"
+  s="$(inert "$1")"
   cut="$(printf '%s' "$s" | cut -c1-120)"
   if [ "${#s}" -gt "${#cut}" ]; then printf '%s...' "$cut"; else printf '%s' "$cut"; fi
 }
 
-# slugify <text> — the batch-id component slug: lowercase ASCII letters and
-# digits, every other byte a single '-', no leading/trailing '-', at most 48
-# characters. The ONE definition: --mint-batch-id writes with it and the
-# history reader compares with it.
-slugify() {
+# slug_fold <text> <max> — one part of a batch-id slug: lowercase ASCII letters and
+# digits, every other run of bytes a single '-', no leading/trailing '-', at
+# most <max> characters. Never contains '.' or '_' (see slug_join).
+slug_fold() {
   local s
   s="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9' '-' | tr -s '-')"
   s="${s#-}"
-  s="$(printf '%s' "$s" | cut -c1-48)"
+  s="$(printf '%s' "$s" | cut -c1-"$2")"
   s="${s%-}"
   printf '%s' "$s"
 }
 
+# lower <text> — ASCII lowercase only.
+lower() { printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
+
+# short_hash <text> — the first 10 hex digits of sha256(<text>).
+short_hash() {
+  local h
+  if command -v sha256sum >/dev/null 2>&1; then h="$(printf '%s' "$1" | sha256sum)" || return 1
+  elif command -v shasum >/dev/null 2>&1; then h="$(printf '%s' "$1" | shasum -a 256)" || return 1
+  else return 1; fi
+  h="${h%% *}"
+  [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "${h:0:10}"
+}
+
 mock_allowed() { [ "${GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK:-}" = 1 ]; }
-MOCK_NOTE=' [mock accepted only because GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1 — a test-only override, not a provisioned platform]'
+MOCK_NOTE=' [mock accepted only because GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1 - a test-only override, not a provisioned platform]'
 
 resolve_self() {
   local src="$1" dir target n=0
@@ -240,7 +330,7 @@ JQ_HISTORY='
          else
            "\($streak) consecutive clean drain(s) of component \"\($slug)\", \($need) required (\($batches | length) recorded on \($total) Stories)" + $ignored
          end) + $note),
-      observed: { component: $slug, component_source: $source, stories: $total,
+      observed: { component: $slug, component_source: $source, board_platform: $platform, stories: $total,
                   batches: [ $batches[] | {batch, clean, stories: (.stories | length),
                              unclean: [.stories[] | select(.outcome != "delivered") | "\(.item):\(.outcome)"]} ],
                   streak: $streak,
@@ -254,6 +344,7 @@ repo="."
 target=""
 board="${HOME:-}/.claude/boards/port.sh"
 max_stories=500
+check_id=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo)  [ "$#" -ge 2 ] || usage_error "--repo needs a directory"; repo="$2"; shift 2 ;;
@@ -265,6 +356,9 @@ while [ "$#" -gt 0 ]; do
       max_stories="$2"; shift 2 ;;
     --drain-history) mode="history"; shift ;;
     --mint-batch-id) mode="mint"; shift ;;
+    --check-batch-id)
+      [ "$#" -ge 2 ] || usage_error "--check-batch-id needs the id to check"
+      mode="checkid"; check_id="$2"; shift 2 ;;
     -h|--help)
       sed -n '/^# Usage:/,/^# Exit:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0 ;;
@@ -297,13 +391,16 @@ fi
 # The board context: Story type, platform and component slug, read through the
 # port's OWN config and process loaders (in a subshell, in the repo) so this
 # script asks the board for exactly what the port would.
-# Sets B_CONFIGURED (0|1), B_WIT, B_PLATFORM, B_SLUG, B_SOURCE; B_ERROR on failure.
+# Sets B_CONFIGURED (0|1), B_WIT, B_PLATFORM, B_MOCK (0|1), B_SLUG, B_SOURCE;
+# B_ERROR on failure.
 # -----------------------------------------------------------------------------
-B_CONFIGURED=0 B_WIT="" B_PLATFORM="" B_SLUG="" B_SOURCE="" B_ERROR=""
+B_CONFIGURED=0 B_WIT="" B_PLATFORM="" B_MOCK=0 B_SLUG="" B_SOURCE="" B_ERROR=""
 
 repo_key_name() {
   local url name
   url="$(git -C "$top" remote get-url origin 2>/dev/null </dev/null)" || url=""
+  # A fragment, then a query string, never reach the name (`?token=...`).
+  url="${url%%#*}"; url="${url%%\?*}"
   url="${url%/}"
   if [ -n "$url" ]; then
     # The last path segment only — never the host or any userinfo in front of it.
@@ -314,8 +411,22 @@ repo_key_name() {
   printf '%s' "$name"
 }
 
+# slug_join <identity> <lossless-text> <part>... — the parts joined with '.',
+# with `_<short_hash identity>` appended when the joined parts differ from
+# <lossless-text> (the identity as it would read if folding lost nothing).
+slug_join() {
+  local identity="$1" want="$2" s="" p h
+  shift 2
+  for p in "$@"; do s="${s:+$s.}${p:-x}"; done
+  if [ "$s" != "$want" ]; then
+    h="$(short_hash "$identity")" || return 1
+    s="${s}_$h"
+  fi
+  printf '%s' "$s"
+}
+
 board_context() {
-  local cfg boards_dir f fields=() azdo gh
+  local cfg boards_dir f fields=() comp comp_id owner repo name
   cfg="${BOARD_CONFIG:-$top/board.env}"
   if [ -f "$cfg" ]; then
     B_CONFIGURED=1
@@ -328,30 +439,79 @@ board_context() {
       cd "$top" && bash -c '
         . "$1/load-config.sh" >/dev/null 2>&1 || exit 0
         . "$1/load-process.sh" >/dev/null 2>&1 || exit 0
-        printf "%s\0" "${WIT_STORY:-}" "${BOARD_PLATFORM:-}" "${AZDO_COMPONENT:-}" "${GITHUB_REPO:-}" OK' \
+        printf "%s\0" "${WIT_STORY:-}" "${BOARD_PLATFORM:-}" "${AZDO_COMPONENT:-}" "${AZDO_COMPONENT_ID:-}" \
+          "${GITHUB_OWNER:-}" "${GITHUB_REPO:-}" OK' \
         _ "$boards_dir" </dev/null 2>/dev/null)
-    if [ "${#fields[@]}" -ne 5 ] || [ "${fields[4]}" != OK ] || [ -z "${fields[0]}" ]; then
+    if [ "${#fields[@]}" -ne 7 ] || [ "${fields[6]}" != OK ] || [ -z "${fields[0]}" ]; then
       B_ERROR="the board's configuration or process profile could not be loaded through the port's loaders"; return 1
     fi
-    B_WIT="${fields[0]}" B_PLATFORM="${fields[1]}" azdo="${fields[2]}" gh="${fields[3]}"
-    if [ -n "$azdo" ]; then
-      B_SLUG="$(slugify "$azdo")"; B_SOURCE="AZDO_COMPONENT"
-    elif [ -n "$gh" ]; then
-      B_SLUG="$(slugify "$gh")"; B_SOURCE="GITHUB_REPO"
+    B_WIT="${fields[0]}" B_PLATFORM="${fields[1]}"
+    comp="${fields[2]}" comp_id="${fields[3]}" owner="${fields[4]}" repo="${fields[5]}"
+    # The same grammar the forge criterion holds a platform to. `Mock`, `./mock`
+    # or `../boards/mock` would make the port source mock.sh (a case-insensitive
+    # filesystem, a path) while comparing unequal to "mock".
+    if ! [[ "$B_PLATFORM" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+      B_ERROR="board.env names BOARD_PLATFORM '$(san "$B_PLATFORM")', which is not an adapter name ([a-z0-9][a-z0-9_-]*)"; return 1
     fi
+    # The mock by name, or by FILE: an alias of mock.sh is the mock too.
+    if [ "$B_PLATFORM" = mock ] || [ "$boards_dir/$B_PLATFORM.sh" -ef "$boards_dir/mock.sh" ]; then B_MOCK=1; fi
+    case "$B_PLATFORM" in
+      azuredevops)
+        [[ "$comp_id" =~ ^[0-9]{1,12}$ ]] \
+          || { B_ERROR="AZDO_COMPONENT_ID is not a work-item id (digits); the component has no identity to build a batch-id slug from"; return 1; }
+        name="$(slug_fold "$comp" 32)"
+        B_SLUG="${name:-component}-$comp_id"
+        B_SOURCE="AZDO_COMPONENT_ID ($comp_id), labelled by AZDO_COMPONENT" ;;
+      github)
+        owner="$(lower "$owner")" repo="$(lower "$repo")"
+        B_SLUG="$(slug_join "$owner/$repo" "$owner.$repo" "$(slug_fold "$owner" 20)" "$(slug_fold "$repo" 24)")" \
+          || { B_ERROR="no sha256 tool (sha256sum or shasum) to build a batch-id slug with"; return 1; }
+        B_SOURCE="GITHUB_OWNER/GITHUB_REPO" ;;
+    esac
   fi
   if [ -z "$B_SOURCE" ]; then
-    B_SLUG="$(slugify "$(repo_key_name)")"; B_SOURCE="repository name"
+    name="$(repo_key_name)"
+    B_SLUG="$(slug_join "$name" "$name" "$(slug_fold "$name" 40)")" \
+      || { B_ERROR="no sha256 tool (sha256sum or shasum) to build a batch-id slug with"; return 1; }
+    B_SOURCE="repository name"
   fi
-  if [ -z "$B_SLUG" ]; then
-    B_ERROR="the component ($B_SOURCE) has no letter or digit to build a batch-id slug from"; return 1
+  # Belt and braces: whatever the branch, the slug is in the reader's grammar.
+  if ! [[ "$B_SLUG" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+    B_ERROR="internal: the component ($B_SOURCE) produced no usable batch-id slug"; return 1
   fi
   return 0
 }
 
 if [ "$mode" = mint ]; then
-  board_context || stop "$B_ERROR — no batch id minted (an id under the wrong component would split this repo's history)"
+  board_context || stop "$B_ERROR - no batch id minted (an id under the wrong component would split this repo's history)"
   printf 'drain-%s-%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$B_SLUG"
+  exit 0
+fi
+
+# --check-batch-id: the one validator a BATCH_ID passes before ANY use. The id
+# may have come back from a resume note, a plan file — anything a resuming
+# session reads — so it is checked as untrusted text: a strict grammar (a real
+# calendar-shaped UTC stamp), this repo's slug EXACTLY, and not future-dated.
+if [ "$mode" = checkid ]; then
+  board_context || stop "$B_ERROR - the batch id cannot be checked against this repo's component"
+  limit="$(jq -nr --argjson s "$FUTURE_SKEW_SECONDS" 'now + $s | strftime("%Y%m%dT%H%M%SZ")')" \
+    || stop "the current time could not be computed"
+  id_re='^drain-([0-9]{4}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]Z)-([a-z0-9._-]{1,64})$'
+  problem=""
+  if [ -z "$check_id" ]; then
+    problem="the batch id is empty - never stamp without one"
+  elif [ "${#check_id}" -gt 100 ] || ! [[ "$check_id" =~ $id_re ]]; then
+    problem="the batch id is not of the form drain-<UTC yyyymmddThhmmssZ>-<component slug>"
+  elif [ "${BASH_REMATCH[5]}" != "$B_SLUG" ]; then
+    problem="the batch id names component \"${BASH_REMATCH[5]}\", not this repo's \"$B_SLUG\""
+  elif [[ "${BASH_REMATCH[1]}" > "$limit" ]]; then
+    problem="the batch id is dated in the future (${BASH_REMATCH[1]}, more than ${FUTURE_SKEW_SECONDS}s past now)"
+  fi
+  if [ -n "$problem" ]; then
+    say "INVALID batch id: $problem"
+    exit 3
+  fi
+  say "batch id valid for component \"$B_SLUG\""
   exit 0
 fi
 
@@ -403,18 +563,28 @@ crit_forge_and_queue() {
         else
           case "$platform" in
             port|lib|load-config|queue) problems="forge.env names '$platform', which is not a platform" ;;
-            mock)
-              if mock_allowed; then note="$MOCK_NOTE"
-              else problems="forge.env names the mock forge (FORGE_PLATFORM=mock), a test double — not a provisioned forge"; fi ;;
-            *) [ -f "$harness_root/scripts/forge/$platform.sh" ] \
-                 || problems="forge.env names platform '$platform', for which the harness has no forge adapter" ;;
+            *)
+              if [ "$platform" = mock ] \
+                 || [ "$harness_root/scripts/forge/$platform.sh" -ef "$harness_root/scripts/forge/mock.sh" ]; then
+                # The mock is a FILE, not a spelling: an alias of mock.sh is the mock.
+                if mock_allowed; then note="$MOCK_NOTE"
+                else problems="forge.env names the mock forge (FORGE_PLATFORM=$platform), a test double - not a provisioned forge"; fi
+              elif [ ! -f "$harness_root/scripts/forge/$platform.sh" ]; then
+                problems="forge.env names platform '$platform', for which the harness has no forge adapter"
+              fi ;;
           esac
         fi ;;
       *) problems="forge.env does not load: $(san "$(printf '%s\n' "$res" | grep -v '^$' | head -n1)")" ;;
     esac
   fi
+  # The queue must be a script, not a placeholder: non-empty, and it parses.
+  # `bash -n` reads the file and executes nothing.
   if [ ! -f "$top/scripts/forge/queue.sh" ]; then
     problems="${problems:+$problems; }the integration queue (scripts/forge/queue.sh) is not shipped in the repo"
+  elif [ ! -s "$top/scripts/forge/queue.sh" ]; then
+    problems="${problems:+$problems; }the integration queue (scripts/forge/queue.sh) is empty"
+  elif ! bash -n "$top/scripts/forge/queue.sh" </dev/null >/dev/null 2>&1; then
+    problems="${problems:+$problems; }the integration queue (scripts/forge/queue.sh) does not parse (bash -n)"
   fi
   if [ ! -f "$gate" ]; then
     problems="${problems:+$problems; }no queue gate artifact (scripts/queue-gate.json)"
@@ -431,12 +601,12 @@ crit_forge_and_queue() {
 }
 
 crit_clean_drains() {
-  local need="$1" items total ids id comments rc calls=0 events='' out note=''
+  local need="$1" items total ids id comments rc calls=0 events='' out note='' seen
   if ! board_context; then
     if [ "$B_CONFIGURED" -eq 0 ]; then
       body clean-drains fail "no board is configured (board.env): drain history is recorded on the board, so a repo without one has none" '{"board":false}'
     else
-      body clean-drains unknown "$B_ERROR"
+      body clean-drains unknown "$B_ERROR" "$(jq -nc --arg p "$(san "$B_PLATFORM")" '{board_platform: $p}')"
     fi
     return
   fi
@@ -444,31 +614,33 @@ crit_clean_drains() {
     body clean-drains fail "no board is configured (board.env): drain history is recorded on the board, so a repo without one has none" '{"board":false}'
     return
   fi
-  if [ "$B_PLATFORM" = mock ]; then
+  seen="$(jq -nc --arg p "$B_PLATFORM" --argjson m "$(if [ "$B_MOCK" -eq 1 ]; then echo true; else echo false; fi)" \
+    '{board_platform: $p, board_is_mock: $m}')"
+  if [ "$B_MOCK" -eq 1 ]; then
     if mock_allowed; then
       note="$MOCK_NOTE"
     else
-      body clean-drains fail "the board is the mock adapter (BOARD_PLATFORM=mock), a test double — its history is not drain history" '{"board_platform":"mock"}'
+      body clean-drains fail "the board is the mock adapter (BOARD_PLATFORM=$B_PLATFORM is mock.sh), a test double - its history is not drain history" "$seen"
       return
     fi
   fi
   if [ ! -f "$board" ]; then
-    body clean-drains unknown "the board port is missing: $(san "$board")"; return
+    body clean-drains unknown "the board port is missing: $(san "$board")" "$seen"; return
   fi
   rc=0
-  items="$(cd "$top" && bash "$board" list_items "$B_WIT" 2>/dev/null </dev/null)" || rc=$?
+  items="$(cd "$top" && BOARD_DRY_RUN=1 bash "$board" list_items "$B_WIT" 2>/dev/null </dev/null)" || rc=$?
   if [ "$rc" -ne 0 ] || ! ids="$(jq -rs '
         if length == 1 and (.[0] | type) == "array"
            and all(.[0][]; type == "object" and ((.id | tostring) | test("\\A[0-9]{1,12}\\z")))
         then .[0][].id | tostring else error("unreadable") end' <<<"$items" 2>/dev/null)"; then
-    body clean-drains unknown "list_items through the board port failed or returned an unreadable answer (exit $rc)"; return
+    body clean-drains unknown "list_items through the board port failed or returned an unreadable answer (exit $rc)" "$seen"; return
   fi
   total=0
   while IFS= read -r id <&3; do [ -n "$id" ] && total=$((total + 1)); done 3<<<"$ids"
   if [ "$total" -gt "$max_stories" ]; then
     body clean-drains unknown \
       "the board holds $total Stories, more than the scan bound ($max_stories); raise --max-stories to read the whole history" \
-      "{\"stories\":$total}"
+      "$(jq -c --argjson n "$total" '. + {stories: $n}' <<<"$seen")"
     return
   fi
   # fd 3 carries the id list, and every child gets /dev/null on stdin: a port
@@ -477,32 +649,32 @@ crit_clean_drains() {
     [ -n "$id" ] || continue
     calls=$((calls + 1))
     rc=0
-    comments="$(cd "$top" && bash "$board" get_comments "$id" 2>/dev/null </dev/null)" || rc=$?
+    comments="$(cd "$top" && BOARD_DRY_RUN=1 bash "$board" get_comments "$id" 2>/dev/null </dev/null)" || rc=$?
     if [ "$rc" -eq 1 ]; then continue; fi   # gone since list_items: nothing to read
     if [ "$rc" -ne 0 ]; then
-      body clean-drains unknown "get_comments $id through the board port failed (exit $rc) — the history cannot be read"; return
+      body clean-drains unknown "get_comments $id through the board port failed (exit $rc) - the history cannot be read" "$seen"; return
     fi
     if ! out="$(jq -c -s --arg id "$id" "$JQ_STORY_MARKERS" <<<"$comments" 2>/dev/null)"; then
-      body clean-drains unknown "the comments of $id could not be parsed"; return
+      body clean-drains unknown "the comments of $id could not be parsed" "$seen"; return
     fi
     [ -z "$out" ] || events="$events$out"$'\n'
   done 3<<<"$ids"
   if [ "$calls" -ne "$total" ]; then
-    body clean-drains unknown "internal: read the comments of $calls of $total Stories"; return
+    body clean-drains unknown "internal: read the comments of $calls of $total Stories" "$seen"; return
   fi
   # The accumulated events reach jq on STDIN, never in argv: a long board
   # history must not be able to overflow the argument list.
   C_BODY="$(printf '%s' "$events" | jq -c -s --arg slug "$B_SLUG" --arg source "$B_SOURCE" \
       --argjson need "$need" --argjson total "$total" --argjson skew "$FUTURE_SKEW_SECONDS" \
-      --arg note "$note" "$JQ_HISTORY")" \
-    || body clean-drains unknown "the batch history could not be summarized"
+      --arg note "$note" --arg platform "$B_PLATFORM" "$JQ_HISTORY")" \
+    || body clean-drains unknown "the batch history could not be summarized" "$seen"
 }
 
 if [ "$mode" = history ]; then
   need="$(printf '%s\n' "$PROMOTION_CRITERIA" | awk -F'|' '$2 == "clean-drains" { print $3; exit }')"
   [[ "$need" =~ ^[1-9][0-9]*$ ]] || stop "internal: clean-drains declares no streak length"
   crit_clean_drains "$need"
-  printf '%s\n' "$C_BODY" | jq --argjson need "$need" '{id, parameter: $need, status, evidence, observed}'
+  printf '%s\n' "$C_BODY" | jq -a --argjson need "$need" '{id, parameter: $need, status, evidence, observed}'
   if jq -e '.status == "unknown"' <<<"$C_BODY" >/dev/null; then exit 65; fi
   exit 0
 fi
@@ -510,8 +682,15 @@ fi
 # -----------------------------------------------------------------------------
 # The posture — ONE resolver run, the vocabulary included.
 # -----------------------------------------------------------------------------
+# The resolver's stderr names the repo's paths and its gate.json's values, so it
+# is relayed through say() — made inert — never passed straight to the terminal.
 rc=0
-posture="$(bash "$resolver" --repo "$top" --with-vocabulary </dev/null)" || rc=$?
+resolver_err="$(mktemp "${TMPDIR:-/tmp}/governance-promotion.XXXXXX")" || stop "a temporary file could not be created"
+trap 'rm -f "$resolver_err"' EXIT
+posture="$(bash "$resolver" --repo "$top" --with-vocabulary 2>"$resolver_err" </dev/null)" || rc=$?
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -z "$line" ] || say "$line"
+done <"$resolver_err"
 [ "$rc" -eq 0 ] || stop "the governance posture could not be resolved (resolver exit $rc)"
 
 US=$'\037'
@@ -531,7 +710,7 @@ IFS="$US" read -r cur_profile cur_label target target_rung to_problem profile_na
 [ -n "$cur_profile" ] || stop "the resolved posture names no profile"
 case "${to_problem:-}" in
   unknown)   usage_error "--to is not a declared profile ($profile_names)" ;;
-  not-above) usage_error "--to '$target' is not above the current rung $cur_label — that would not be a promotion" ;;
+  not-above) usage_error "--to '$target' is not above the current rung $cur_label - that would not be a promotion" ;;
 esac
 
 # -----------------------------------------------------------------------------
@@ -612,7 +791,7 @@ JQ_REPORT='
       created: false,
       test_only_mock_override: $mock_override }'
 
-report="$( { printf '%s\n' "$posture"; printf '%s' "$results"; } | jq -s \
+report="$( { printf '%s\n' "$posture"; printf '%s' "$results"; } | jq -a -s \
   --arg repo "$top" --arg repo_name "$(basename -- "$top")" --arg harness_root "$harness_root" \
   --arg cur_label "$cur_label" --arg target "$target" --arg target_rung "$target_rung" \
   --arg table "$PROMOTION_CRITERIA" \
@@ -621,43 +800,38 @@ report="$( { printf '%s\n' "$posture"; printf '%s' "$results"; } | jq -s \
 printf '%s\n' "$report"
 
 # --- the human view -------------------------------------------------------------
-# First line: the verdict word. Then the table and, when eligible, the proposal.
-human="$(jq -r '
+# First line: the verdict word, then the table. Every line goes through say();
+# the proposal is printed from the report itself, as ASCII JSON (`jq -a`).
+human="$(jq -r 'def flat: gsub("[\\u0000-\\u001f\\u007f]"; " ");
   .verdict,
-  "\(.repo): \(.current.rung) -> \(if .target == null then "(no higher rung)" else "\(.target.rung) (\(.target.profile))" end)",
+  "\(.repo | flat): \(.current.rung) -> \(if .target == null then "(no higher rung)" else "\(.target.rung) (\(.target.profile))" end)",
   (if (.criteria | length) > 0 then
      "| criterion | status | evidence |", "| --- | --- | --- |",
-     (.criteria[] | "| \(.id)\(if .parameter then " (\(.parameter))" else "" end) | \(.status | ascii_upcase) | \(.evidence | gsub("\\|"; "/")) |")
-   else empty end),
-  (if .proposed_work_item != null then .proposed_work_item | tostring else empty end)' <<<"$report")" \
+     (.criteria[] | "| \(.id)\(if .parameter then " (\(.parameter))" else "" end) | \(.status | ascii_upcase) | \(.evidence | flat | gsub("\\|"; "/")) |")
+   else empty end)' <<<"$report")" \
   || stop "internal: the report could not be rendered"
 verdict="${human%%$'\n'*}"
 rest="${human#*$'\n'}"
-proposal_line=""
 while IFS= read -r line; do
-  [ -n "$line" ] || continue
-  case "$line" in
-    '{'*) proposal_line="$line" ;;
-    *) say "$line" ;;
-  esac
+  [ -z "$line" ] || say "$line"
 done <<<"$rest"
 
 case "$verdict" in
   eligible)
-    say "verdict: ELIGIBLE. Proposed work item (printed, NOT created — create it through /refine; gate.json is not edited here):"
-    while IFS= read -r line; do say "  $line"; done < <(jq '.' <<<"$proposal_line")
+    say "verdict: ELIGIBLE. Proposed work item (printed, NOT created - create it through /refine; gate.json is not edited here):"
+    while IFS= read -r line; do say "  $line"; done < <(jq -a '.proposed_work_item' <<<"$report")
     exit 0 ;;
   not-eligible)
-    say "verdict: NOT ELIGIBLE — every criterion must pass, and at least one definitely failed; nothing is proposed."
+    say "verdict: NOT ELIGIBLE - every criterion must pass, and at least one definitely failed; nothing is proposed."
     exit 3 ;;
   no-criteria)
-    say "verdict: NOT ELIGIBLE — no promotion criteria are declared for '$(san "$target")', and an undeclared bar is never a passed one."
+    say "verdict: NOT ELIGIBLE - no promotion criteria are declared for '$(san "$target")', and an undeclared bar is never a passed one."
     exit 3 ;;
   at-top)
-    say "verdict: NOT ELIGIBLE — $cur_label is the top rung."
+    say "verdict: NOT ELIGIBLE - $cur_label is the top rung."
     exit 3 ;;
   undetermined)
-    say "verdict: UNDETERMINED — no criterion failed, but at least one could not be answered; that is never a pass."
+    say "verdict: UNDETERMINED - no criterion failed, but at least one could not be answered; that is never a pass."
     exit 65 ;;
 esac
 stop "internal: unhandled verdict '$(san "$verdict")'"

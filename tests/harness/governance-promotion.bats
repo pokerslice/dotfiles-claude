@@ -30,15 +30,20 @@ gate_unchanged() {
 # End to end, through the real mock board port
 # =============================================================================
 
-@test "REQ-644: end to end through the real mock port: every criterion PASS, a proposed work item, gate.json untouched" {
+@test "REQ-644: end to end through the real mock port: every criterion PASS, a proposed work item, gate.json and the board untouched" {
   # The mock board's state in ONE jq write: three Stories, one clean batch each.
+  # It is provisioned with only the OLDER (pre-AB#738) vocabulary, which the mock
+  # adapter upgrades on read — in place, unless the reader is in no-write mode.
+  # The check must leave the board file byte-for-byte as it found it.
   local wit
   wit="$(jq -r '.workItemTypes.story' "$PROCESS_JSON")"
   export MOCK_BOARD_STATE="$BATS_TEST_TMPDIR/mock-board.json"
-  jq -n --slurpfile p "$PROCESS_JSON" --arg wit "$wit" --arg slug "$SLUG" '
+  jq -n --slurpfile p "$PROCESS_JSON" --arg wit "$wit" --arg slug "$MOCK_SLUG" '
     $p[0] as $p
     | { nextId: 4, relations: [],
-        board: { itemTypes: ([$p.workItemTypes[]] | unique), states: ([$p.states[]] | unique),
+        board: { itemTypes: [$p.workItemTypes | .story, .requirement, .requirementDelivery, .epic, .feature],
+                 states: [$p.states | .storyReady, .storyInProgress, .storyDeployed, .storyReleased,
+                                     .requirementDraft, .requirementReview, .requirementApproved],
                  fields: [], readyTag: "" },
         items: ( [1, 2, 3] | map({ key: tostring,
                    value: { id: ., type: $wit, title: "story \(.)", state: "Deployed", tags: [],
@@ -46,12 +51,16 @@ gate_unchanged() {
                             comments: ["[drain-batch] drain-2026100\(.)T090000Z-\($slug) claimed",
                                        "[drain-batch] drain-2026100\(.)T090000Z-\($slug) delivered"] } })
                  | from_entries ) }' >"$MOCK_BOARD_STATE"
-  board_env mock "$COMPONENT"
+  cp "$MOCK_BOARD_STATE" "$BATS_TEST_TMPDIR/mock-board.before"
+  board_env mock
   export GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1
 
   run --separate-stderr bash "$PROMOTE" --board "$PORT" --repo "$REPO"
   echo "stdout: $output"; echo "stderr: $stderr"
   [ "$status" -eq 0 ]
+  # Read-only: the mock's vocabulary upgrade happened in memory, not in the file.
+  cmp "$MOCK_BOARD_STATE" "$BATS_TEST_TMPDIR/mock-board.before"
+  [ "$(field '.criteria[] | select(.id == "clean-drains") | .observed.component')" = "$MOCK_SLUG" ]
   [ "$(verdict)" = eligible ]
   [ "$(field .target.profile)" = governed ]
   [ "$(field '[.criteria[] | "\(.id)=\(.status)"] | join(" ")')" = \
@@ -115,6 +124,8 @@ forge_case() {
     bad-platform)    printf 'FORGE_PLATFORM=nonesuch\n' >"$REPO/forge.env" ;;
     mock-forge)      printf 'FORGE_PLATFORM=mock\n' >"$REPO/forge.env" ;;
     no-queue)        rm "$REPO/scripts/forge/queue.sh" ;;
+    empty-queue)     : >"$REPO/scripts/forge/queue.sh" ;;
+    broken-queue)    printf '#!/usr/bin/env bash\nif then fi (\n' >"$REPO/scripts/forge/queue.sh" ;;
     no-gate)         rm "$REPO/scripts/queue-gate.json" ;;
     bad-gate-schema) printf '{"schema":"queue-gate/v0","gate":"true"}' >"$REPO/scripts/queue-gate.json" ;;
     empty-gate-cmd)  printf '{"schema":"queue-gate/v1","gate":""}' >"$REPO/scripts/queue-gate.json" ;;
@@ -129,6 +140,14 @@ forge_case() {
 @test "REQ-644: forge-and-queue-provisioned alone failing: no forge.env" { forge_case no-forge-env; }
 @test "REQ-644: forge-and-queue-provisioned alone failing: a platform with no adapter" { forge_case bad-platform; }
 @test "REQ-644: forge-and-queue-provisioned alone failing: no integration queue" { forge_case no-queue; }
+@test "REQ-644: forge-and-queue-provisioned alone failing: an empty integration queue (reviewer F6)" {
+  forge_case empty-queue
+  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "scripts/forge/queue.sh) is empty" || false
+}
+@test "REQ-644: forge-and-queue-provisioned alone failing: an integration queue that does not parse (reviewer F6)" {
+  forge_case broken-queue
+  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "does not parse (bash -n)" || false
+}
 @test "REQ-644: forge-and-queue-provisioned alone failing: no queue gate artifact" { forge_case no-gate; }
 @test "REQ-644: forge-and-queue-provisioned alone failing: a gate artifact of the wrong schema" { forge_case bad-gate-schema; }
 @test "REQ-644: forge-and-queue-provisioned alone failing: an empty gate command" { forge_case empty-gate-cmd; }
@@ -144,6 +163,75 @@ forge_case() {
   [ "$(statuses)" = "pass,pass,pass,pass" ]
   [ "$(field .test_only_mock_override)" = true ]
   doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1" || false
+}
+
+# harness_copy <dir> — a copy of the checker with the components it runs; it
+# resolves its harness root from its own location, so <dir> is that root.
+harness_copy() {
+  mkdir -p "$1/scripts/forge"
+  cp "$PROMOTE" "$RESOLVER" "$REPO_ROOT/scripts/verify-requirement-adoption.sh" "$1/scripts/"
+  cp "$REPO_ROOT/scripts/forge/load-config.sh" "$REPO_ROOT/scripts/forge/github.sh" "$REPO_ROOT/scripts/forge/mock.sh" "$1/scripts/forge/"
+}
+
+@test "REQ-644: a forge adapter that is mock.sh under another name is the mock forge (security N2, sibling)" {
+  local h="$BATS_TEST_TMPDIR/harness"
+  harness_copy "$h"
+  ln -s mock.sh "$h/scripts/forge/alias.sh"
+  three_clean
+  printf 'FORGE_PLATFORM=alias\n' >"$REPO/forge.env"
+  run --separate-stderr bash "$h/scripts/governance-promotion.sh" --board "$FAKE_PORT_PATH" --repo "$REPO"
+  echo "$output"
+  [ "$status" -eq 3 ]
+  [ "$(statuses)" = "pass,fail,pass,pass" ]
+  [ "$(field .test_only_mock_override)" = false ]
+  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "FORGE_PLATFORM=alias), a test double" || false
+}
+
+@test "REQ-644: a board adapter that is mock.sh under another name never makes the repo eligible without the override (security N2)" {
+  local fb="$BATS_TEST_TMPDIR/fakeboard"
+  cp -R "$(dirname "$FAKE_PORT_PATH")" "$fb"
+  printf '#!/usr/bin/env bash\nexit 3\n' >"$fb/mock.sh"
+  ln -s mock.sh "$fb/alias.sh"
+  FAKE_PORT_PATH="$fb/port.sh"
+  # Three clean drains under the slug this board would have (its repository's
+  # name: `alias` is neither azuredevops nor github), so only the mock rule
+  # stands between this history and an eligible verdict.
+  { clean 1 "$(bid 20261001T090000Z "$MOCK_SLUG")"; clean 2 "$(bid 20261002T090000Z "$MOCK_SLUG")"
+    clean 3 "$(bid 20261003T090000Z "$MOCK_SLUG")"; } | board
+  board_env alias
+  promote
+  echo "$output"
+  [ "$status" -eq 3 ]
+  [ "$(verdict)" = not-eligible ]
+  [ "$(statuses)" = "pass,pass,fail,pass" ]
+  [ "$(field .test_only_mock_override)" = false ]
+  [ "$(field .proposed_work_item)" = null ]
+}
+
+@test "REQ-644: a hostile repo path and forge.env key reach neither stdout nor stderr as C1, bidi or escape bytes (security N5)" {
+  # Built from escapes: RLO (U+202E), the one-character CSI (U+009B), ESC.
+  local rlo c1 esc weird r
+  rlo="$(printf '\342\200\256')"; c1="$(printf '\302\233')"; esc="$(printf '\033')"
+  weird="r${rlo}x${c1}31m${esc}[2Ky"
+  r="$BATS_TEST_TMPDIR/$weird"
+  cp -R "$REPO" "$r"
+  printf 'FORGE_PLATFORM=github\nFORGE_K%sEY%s2J%s]0;owned=1\n' "$rlo" "$c1" "$esc" >"$r/forge.env"
+  three_clean
+  run --separate-stderr bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "$r"
+  echo "status=$status"; printf '%s\n' "$stderr" | od -c | head -20
+  [ "$status" -eq 3 ]
+  [ "$(statuses)" = "pass,fail,pass,pass" ]
+  # The evidence still names the problem; only the bytes were made inert.
+  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "sets unknown key" || false
+  ascii_inert "$output" || false
+  ascii_inert "$stderr" || false
+  nocontrol "$stderr" || false
+
+  # The usage-error path prints a caller-supplied path, too.
+  run --separate-stderr bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "$r/missing${rlo}${c1}${esc}"
+  [ "$status" -eq 65 ]
+  ascii_inert "$output" || false
+  ascii_inert "$stderr" || false
 }
 
 @test "REQ-644: clean-drains alone failing (history one short) makes the repo not eligible" {
@@ -273,10 +361,7 @@ forge_case() {
   # A resolver spy beside a copy of the checker: the copy resolves its harness
   # root from its own location, so the spy is what it runs.
   local h="$BATS_TEST_TMPDIR/harness"
-  mkdir -p "$h/scripts/forge"
-  cp "$PROMOTE" "$h/scripts/governance-promotion.sh"
-  cp "$REPO_ROOT/scripts/verify-requirement-adoption.sh" "$h/scripts/"
-  cp "$REPO_ROOT/scripts/forge/load-config.sh" "$REPO_ROOT/scripts/forge/github.sh" "$h/scripts/forge/"
+  harness_copy "$h"
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s"\nexec bash "%s" "$@"\n' "$BATS_TEST_TMPDIR/resolver-calls" "$RESOLVER" \
     >"$h/scripts/governance-profile.sh"
   three_clean

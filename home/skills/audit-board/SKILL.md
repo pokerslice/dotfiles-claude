@@ -14,8 +14,11 @@ description: >
 
 # audit-board — report what's wrong, let /refine fix it
 
-Runs one deterministic script and reports; it never re-implements the checks in
-prose and never creates/updates/links/deletes a work item. Fixes are proposed to
+Runs two deterministic scripts — `scripts/board-audit.sh` for board hygiene and
+Epic completion (§§ 1–2), and the harness copy of
+`scripts/governance-promotion.sh` for rung promotion (§ 4) — and reports; it
+never re-implements the checks in prose and never
+creates/updates/links/deletes a work item. Fixes are proposed to
 the operator and carried out by **`/refine`** (which has the deletion guards and
 confirmation gates) — this skill is read-only.
 
@@ -122,6 +125,18 @@ existed are not counted", and that criterion fails. `--drain-history` prints
 the drain criterion alone, for "why is it failing?". Output: a JSON report on
 stdout (`.verdict`, `.criteria[]` with `status` `pass|fail|unknown` and
 `evidence`) and a human table on stderr.
+
+- **Large boards.** The drain criterion reads every Story's comments through
+  the port, one `get_comments` call each, so its cost grows with the board.
+  It reads at most `--max-stories <n>` Stories (default 500); a board with more
+  is `unknown` (exit 65), never a guess — re-run with a higher bound. On a
+  board of hundreds of Stories, run it in the background (`run_in_background`)
+  and read the report when it finishes.
+- **`--repo <other>` executes that repo's `board.env`.** The board context is
+  read through the port's own loaders, and `board.env` is shell — `source`d,
+  in that repo, with **your** environment and credentials (as every board port
+  call already does). Point `--repo` only at a repository whose `board.env`
+  you would run yourself. (`forge.env` is parsed as data and never executed.)
 
 | Exit | Meaning |
 |---|---|

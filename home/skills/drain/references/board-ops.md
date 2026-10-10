@@ -304,19 +304,32 @@ the marker**: a marker line with anything after the outcome word does not
 match the grammar and is not counted.
 
 `$BATCH_ID` is `drain-<UTC yyyymmddThhmmssZ>-<component slug>`, minted once per
-batch in preflight (SKILL.md § 0 step 8, both modes) by `governance-promotion.sh
---mint-batch-id` and carried in the batch plan, so a resume reuses it. The slug
-is the board's component setting (`AZDO_COMPONENT`; on GitHub the repository,
-`GITHUB_REPO`), else the repository name, lowercased to `a-z0-9-`. `list_items`
-is board-wide, so the checker counts **only** the batches whose slug is this
-repo's: another component's drains neither qualify it nor reset it, and an id
-with no slug counts for no component. A batch is **clean** when every item
+batch in preflight (SKILL.md § 0 step 8, with or without `--auto`) by
+`governance-promotion.sh --mint-batch-id`, carried in the batch plan and the
+resume note so a resume restores it from local state, and checked with
+`governance-promotion.sh --check-batch-id "$BATCH_ID"` before every stamp
+above (exit 0, or STOP). The slug is chosen by `BOARD_PLATFORM`: on Azure
+DevOps the component's name folded to `a-z0-9-` and then its
+`AZDO_COMPONENT_ID` (the id is the identity); on GitHub `<owner>.<repo>`,
+lowercased; on any other platform, or with no board, the repository's name.
+On GitHub and for a repository name, whenever folding or truncating loses
+information, a short hash of the unfolded identity is appended (`_<10 hex>`);
+the Azure DevOps id needs none. `list_items` is board-wide, so
+the checker counts **only** the batches whose slug is this repo's: another
+component's drains neither qualify it nor reset it **as long as the two slugs
+differ** — guaranteed for distinct Azure DevOps component ids and distinct
+GitHub owner/repo pairs, but NOT for two repositories of the same name sharing
+a board of any other platform, which share one history. Nor does it hold
+against a forged marker: anyone who can comment can write one under any slug
+(`docs/security.md` § Drain batch markers). An id with no slug counts for no
+component. A batch is **clean** when every item
 carrying its id has `delivered` and no `rejected`/`blocked`; an item `claimed`
 and never resolved makes its batch unclean. An id timestamped more than five
 minutes in the future is not counted. Two drains of one component minted in the
 same second share an id, and so share one clean-or-not outcome. On a
 **systemic** stop, stamp `blocked` on every item the batch claimed that has no
-outcome yet — the stop is part of that drain's record. File mode has no board,
+outcome yet — taken from the drain's own in-session record, never from the
+board's comments — the stop is part of that drain's record. File mode has no board,
 so it records no drain history (and cannot evidence a promotion to a
 board-tracked rung).
 

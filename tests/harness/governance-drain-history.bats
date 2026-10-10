@@ -33,7 +33,8 @@ streak() { jq -r '.observed.streak' <<<"$output"; }
   [ "$(field .parameter)" = 3 ]
   [ "$(streak)" -eq 3 ]
   [ "$(field .observed.component)" = "$SLUG" ]
-  [ "$(field .observed.component_source)" = AZDO_COMPONENT ]
+  [ "$(field .observed.component_source)" = "AZDO_COMPONENT_ID (42), labelled by AZDO_COMPONENT" ]
+  [ "$(field .observed.board_platform)" = azuredevops ]
 }
 
 @test "REQ-644: fewer consecutive clean drains than N fail" {
@@ -68,7 +69,7 @@ streak() { jq -r '.observed.streak' <<<"$output"; }
 }
 
 @test "REQ-644: the streak counts from the newest batch: an old dirty batch is past it, a newer one resets it" {
-  local dirty_old dirty_new
+  local dirty_old
   dirty_old="$(printf '9 [drain-batch] %s claimed\n9 [drain-batch] %s rejected\n' "$(bid 20260901T090000Z)" "$(bid 20260901T090000Z)")"
   { printf '%s\n' "$dirty_old"; clean 1 "$(bid 20261001T090000Z)"; clean 2 "$(bid 20261002T090000Z)"; clean 3 "$(bid 20261003T090000Z)"; } | board
   history
@@ -99,7 +100,8 @@ streak() { jq -r '.observed.streak' <<<"$output"; }
 
 @test "REQ-644: another component's clean drains on the same board do not make this one eligible" {
   { clean 1 "$(bid 20261001T090000Z)"; clean 2 "$(bid 20261002T090000Z)"
-    clean 3 "$(bid 20261003T090000Z other-app)"; clean 4 "$(bid 20261004T090000Z other-app)"; clean 5 "$(bid 20261005T090000Z other-app)"; } | board
+    clean 3 "$(bid 20261003T090000Z "$OTHER_SLUG")"; clean 4 "$(bid 20261004T090000Z "$OTHER_SLUG")"
+    clean 5 "$(bid 20261005T090000Z "$OTHER_SLUG")"; } | board
   history
   echo "$output"
   [ "$(field .status)" = fail ]
@@ -108,11 +110,11 @@ streak() { jq -r '.observed.streak' <<<"$output"; }
   doc_has <(printf '%s' "$(field .evidence)") "3 batch(es) of other components ignored" || false
 
   # The same board read as the OTHER component: its three clean drains pass.
-  board_env azuredevops "Other App"
+  board_env azuredevops "$OTHER_COMPONENT" "$OTHER_ID"
   history
   [ "$(field .status)" = pass ]
   [ "$(streak)" -eq 3 ]
-  [ "$(field .observed.component)" = other-app ]
+  [ "$(field .observed.component)" = "$OTHER_SLUG" ]
 }
 
 @test "REQ-644: another component's rejected batch does not reset this component's streak" {
@@ -126,16 +128,17 @@ streak() { jq -r '.observed.streak' <<<"$output"; }
 @test "REQ-644: the -suffix branch: only a suffix equal to this slug counts — none, another, a near-miss do not" {
   {
     clean 1 "drain-20261001T090000Z"                          # no suffix: no component, never counted
-    clean 2 "drain-20261002T090000Z-Widget-Service"           # case differs from the slug
-    clean 3 "drain-20261003T090000Z-widget-service.v2"        # grammar-valid, not this slug
-    clean 4 "drain-20261004T090000Z-widget_service"           # grammar-valid, not this slug
+    clean 2 "drain-20261002T090000Z-Widget-Service-42"        # case differs from the slug
+    clean 3 "drain-20261003T090000Z-widget-service-42.v2"     # grammar-valid, not this slug
+    clean 4 "drain-20261004T090000Z-widget_service_42"        # grammar-valid, not this slug
+    clean 6 "drain-20261004T100000Z-widget-service"           # the name without the component id
     clean 5 "$(bid 20261005T090000Z)"                          # this component
   } | board
   history
   echo "$output"
   [ "$(streak)" -eq 1 ]
   [ "$(field '[.observed.batches[].batch] | join(" ")')" = "$(bid 20261005T090000Z)" ]
-  [ "$(field .observed.ignored.other_component_batches)" -eq 4 ]
+  [ "$(field .observed.ignored.other_component_batches)" -eq 5 ]
 }
 
 @test "REQ-644: only markers for other components or without one read as 'none for this component', not as clean" {
@@ -298,11 +301,14 @@ three_clean_lines() { clean 1 "$(bid 20261001T090000Z)"; clean 2 "$(bid 20261002
 }
 
 @test "REQ-644: the mock board is a test double: its history fails unless the test-only override is set, and says so (N6)" {
-  three_clean
-  board_env mock "$COMPONENT"
+  { clean 1 "$(bid 20261001T090000Z "$MOCK_SLUG")"; clean 2 "$(bid 20261002T090000Z "$MOCK_SLUG")"
+    clean 3 "$(bid 20261003T090000Z "$MOCK_SLUG")"; } | board
+  board_env mock
   history
   echo "$output"
   [ "$(field .status)" = fail ]
+  [ "$(field .observed.board_platform)" = mock ]
+  [ "$(field .observed.board_is_mock)" = true ]
   doc_has <(printf '%s' "$(field .evidence)") "BOARD_PLATFORM=mock" || false
 
   export GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1
@@ -310,6 +316,41 @@ three_clean_lines() { clean 1 "$(bid 20261001T090000Z)"; clean 2 "$(bid 20261002
   [ "$(field .status)" = pass ]
   doc_has <(printf '%s' "$(field .evidence)") "GOVERNANCE_PROMOTION_TEST_ONLY_ALLOW_MOCK=1" || false
   doc_has <(printf '%s' "$(field .evidence)") "test-only override" || false
+}
+
+@test "REQ-644: the mock board is decided by file, not spelling: Mock, ./mock and an alias of mock.sh never count (security N2)" {
+  # A port directory holding mock.sh and an alias of it, beside the fake port.
+  local fb="$BATS_TEST_TMPDIR/fakeboard" p
+  cp -R "$(dirname "$FAKE_PORT_PATH")" "$fb"
+  printf '#!/usr/bin/env bash\nexit 3\n' >"$fb/mock.sh"
+  ln -s mock.sh "$fb/alias.sh"
+  FAKE_PORT_PATH="$fb/port.sh"
+  # Clean history under the slug these boards would have (the repository's
+  # name), so reading it would PASS: only the platform rules prevent that.
+  { clean 1 "$(bid 20261001T090000Z "$MOCK_SLUG")"; clean 2 "$(bid 20261002T090000Z "$MOCK_SLUG")"
+    clean 3 "$(bid 20261003T090000Z "$MOCK_SLUG")"; } | board
+
+  # Not an adapter name at all: unknown, never read as a real board.
+  for p in ./mock Mock ../fakeboard/mock; do
+    printf 'BOARD_PLATFORM=%q\n' "$p" >"$BOARD_CONFIG"
+    history
+    echo "BOARD_PLATFORM=$p: status=$status $output"
+    [ "$status" -eq 65 ]
+    [ "$(field .status)" = unknown ]
+    [ "$(field .observed.batches)" = null ]
+    [ ! -s "$FAKE_STATE/calls.log" ]
+  done
+
+  # A valid name that IS mock.sh: the mock, and says so.
+  board_env alias
+  history
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(field .status)" = fail ]
+  [ "$(field .observed.board_platform)" = alias ]
+  [ "$(field .observed.board_is_mock)" = true ]
+  doc_has <(printf '%s' "$(field .evidence)") "BOARD_PLATFORM=alias is mock.sh" || false
+  [ ! -s "$FAKE_STATE/calls.log" ]
 }
 
 # =============================================================================
@@ -325,7 +366,7 @@ mint() { run --separate-stderr bash "$PROMOTE" --mint-batch-id --board "$FAKE_PO
   after="$(date -u +%Y%m%dT%H%M%SZ)"
   echo "$output"
   [ "$status" -eq 0 ]
-  printf '%s' "$output" | grep -Eq '^drain-[0-9]{8}T[0-9]{6}Z-widget-service$'
+  printf '%s' "$output" | grep -Eq '^drain-[0-9]{8}T[0-9]{6}Z-widget-service-42$'
   ts="${output#drain-}"; ts="${ts%%-*}"
   # Within the run's own window (fixed-width UTC stamps sort as strings).
   [ "$(printf '%s\n%s\n%s\n' "$before" "$ts" "$after" | sort | tr '\n' ' ')" = "$before $ts $after " ]
@@ -335,43 +376,159 @@ mint() { run --separate-stderr bash "$PROMOTE" --mint-batch-id --board "$FAKE_PO
   [ "$(streak)" -eq 3 ]
 }
 
-@test "REQ-644: the slug comes from the component setting: AZDO_COMPONENT, then GITHUB_REPO, then the repository name" {
-  board_env azuredevops "Payments API (v2)"
-  mint
-  [ "$status" -eq 0 ]
-  printf '%s' "$output" | grep -Eq -- '-payments-api-v2$'
+# slug — the slug part of the id `mint` just printed.
+slug() { printf '%s' "${output#drain-*Z-}"; }
 
-  board_env github "Widget.Web"
+@test "REQ-644: the slug is chosen by BOARD_PLATFORM: the Azure DevOps component id, GitHub owner.repo, else the repository name" {
+  board_env azuredevops "Payments API (v2)" 7
   mint
   [ "$status" -eq 0 ]
-  printf '%s' "$output" | grep -Eq -- '-widget-web$'
+  printf '%s' "$output" | grep -Eq '^drain-[0-9]{8}T[0-9]{6}Z-payments-api-v2-7$'
+
+  # A lossless GitHub identity reads as itself; case does not count (GitHub
+  # names are case-insensitive), a '.' in the name is folded, so it is hashed.
+  board_env github widget Acme
+  mint
+  [ "$(slug)" = acme.widget ]
+  board_env github "Widget.Web" acme
+  mint
+  printf '%s' "$(slug)" | grep -Eq '^acme\.widget-web_[0-9a-f]{10}$'
 
   # No board at all: the repository's own name, from origin — and never any
   # userinfo or host in front of it.
   rm "$BOARD_CONFIG"
-  _git -C "$REPO" remote add origin 'https://someone:s3cr3t-token@example.invalid/acme/My_Repo.git'
+  _git -C "$REPO" remote add origin 'https://someone:s3cr3t-token@example.invalid/acme/my-repo.git'
   mint
   echo "$output"
   [ "$status" -eq 0 ]
-  printf '%s' "$output" | grep -Eq -- '-my-repo$'
+  [ "$(slug)" = my-repo ]
   [ "$(printf '%s%s' "$output" "$stderr" | grep -c 's3cr3t\|someone\|example' || true)" -eq 0 ]
 
   # No origin either: the directory name.
   _git -C "$REPO" remote remove origin
   mint
-  printf '%s' "$output" | grep -Eq -- '-repo$'
+  [ "$(slug)" = repo ]
 }
 
-@test "REQ-644: a board.env that cannot be loaded mints nothing (65) rather than an id under the wrong component" {
+@test "REQ-644: different component identities never share a slug (security N4, reviewer F1)" {
+  local a b long
+  # GitHub: the same repository name under two owners.
+  board_env github app orgA; mint; a="$(slug)"
+  board_env github app orgB; mint; b="$(slug)"
+  echo "orgA/app=$a orgB/app=$b"
+  [ -n "$a" ] && [ "$a" != "$b" ]
+
+  # foo_bar and Foo-Bar: on GitHub ...
+  board_env github foo_bar acme; mint; a="$(slug)"
+  board_env github Foo-Bar acme; mint; b="$(slug)"
+  echo "github foo_bar=$a Foo-Bar=$b"
+  [ -n "$a" ] && [ "$a" != "$b" ]
+  # ... and as repository names, with no board.
+  rm "$BOARD_CONFIG"
+  _git -C "$REPO" remote add origin 'https://example.invalid/acme/foo_bar.git'
+  mint; a="$(slug)"
+  _git -C "$REPO" remote set-url origin 'https://example.invalid/acme/Foo-Bar.git'
+  mint; b="$(slug)"
+  echo "repo foo_bar=$a Foo-Bar=$b"
+  [ -n "$a" ] && [ "$a" != "$b" ]
+
+  # Two long names sharing a prefix longer than the slug's name part.
+  long="$(printf 'component%.0s' 1 2 3 4 5 6)"
+  _git -C "$REPO" remote set-url origin "https://example.invalid/acme/$long-one.git"
+  mint; a="$(slug)"
+  _git -C "$REPO" remote set-url origin "https://example.invalid/acme/$long-two.git"
+  mint; b="$(slug)"
+  echo "long one=$a two=$b"
+  [ -n "$a" ] && [ "$a" != "$b" ]
+  [ "${#a}" -le 64 ]
+
+  # A query string or fragment on the origin URL never reaches the slug.
+  _git -C "$REPO" remote set-url origin 'https://example.invalid/acme/app.git?token=s3cr3t#frag'
+  mint
+  echo "$output"
+  [ "$(slug)" = app ]
+  [ "$(printf '%s%s' "$output" "$stderr" | grep -c 'token\|s3cr3t\|frag' || true)" -eq 0 ]
+}
+
+@test "REQ-644: operator environment cannot move a GitHub board's slug: a stray AZDO_COMPONENT is ignored" {
+  local a b
+  board_env github widget acme
+  mint; a="$(slug)"
+  export AZDO_COMPONENT="Stray Component" AZDO_COMPONENT_ID=9
+  mint; b="$(slug)"
+  unset AZDO_COMPONENT AZDO_COMPONENT_ID
+  echo "without=$a with=$b"
+  [ "$a" = acme.widget ]
+  [ "$b" = "$a" ]
+}
+
+@test "REQ-644: a board.env that cannot be loaded, or a component with no id, mints nothing (65) rather than an id under the wrong component" {
   printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=acme\n' >"$BOARD_CONFIG"   # AZDO_COMPONENT missing
   mint
   [ "$status" -eq 65 ]
   [ -z "$output" ]
 
-  board_env azuredevops '***'   # nothing slug-able
+  board_env azuredevops Widget 'not-an-id'
   mint
   [ "$status" -eq 65 ]
   [ -z "$output" ]
+
+  # A name with nothing to fold is only a label: the id still identifies it.
+  board_env azuredevops '***' 42
+  mint
+  [ "$status" -eq 0 ]
+  [ "$(slug)" = component-42 ]
+}
+
+# =============================================================================
+# --check-batch-id: the one validator a BATCH_ID passes before any use
+# =============================================================================
+
+check() { run --separate-stderr bash "$PROMOTE" --check-batch-id "$1" --board "$FAKE_PORT_PATH" --repo "$REPO"; }
+
+@test "REQ-644: --check-batch-id accepts a freshly minted id and a past id of this component (security N1)" {
+  mint
+  [ "$status" -eq 0 ]
+  check "$output"
+  echo "$stderr"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  check "$(bid 20261001T090000Z)"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-644: --check-batch-id rejects (3) an empty, malformed, injected, foreign or future-dated id, and executes nothing (security N1)" {
+  local s="$BATS_TEST_TMPDIR/sentinel-check-id" good bad n=0
+  good="$(bid 20261001T090000Z)"
+  for bad in \
+      "" \
+      "drain-20261001T090000Z-\$(touch $s)" \
+      "$good\$(touch $s)" \
+      "drain-20261001T090000Z-\`touch $s\`" \
+      "$good\`touch $s\`" \
+      "$good'" \
+      "$good\"" \
+      "\"$good\"" \
+      "$good"$'\n'"touch $s" \
+      "$good"$'\n' \
+      "$(bid 20990101T000000Z)" \
+      "$(bid 20261001T090000Z "$OTHER_SLUG")" \
+      "$(bid 20261001T090000Z other-app)" \
+      "drain-20261301T090000Z-$SLUG" \
+      "drain-20261001T090000Z" \
+      " $good" \
+      "$good "; do
+    n=$((n + 1))
+    check "$bad"
+    echo "case $n: status=$status stderr=$stderr"
+    [ "$status" -eq 3 ]
+    [ -z "$output" ]
+    nocontrol "$stderr" || false
+  done
+  [ ! -e "$s" ]
+  # No id at all is a usage error, not a pass.
+  run --separate-stderr bash "$PROMOTE" --check-batch-id
+  [ "$status" -eq 64 ]
 }
 
 @test "REQ-644: --to is refused outside the eligibility check" {
@@ -395,12 +552,39 @@ mint() { run --separate-stderr bash "$PROMOTE" --mint-batch-id --board "$FAKE_PO
   doc_has "$ops" 'not the work-item marker' || false
 }
 
-@test "REQ-644: the drain mints BATCH_ID in preflight (both modes) from the harness copy, and a resume reuses it" {
-  local skill="$REPO_ROOT/home/skills/drain/SKILL.md"
+@test "REQ-644: the drain mints BATCH_ID with or without --auto from the harness copy, and a resume restores it locally (security N1)" {
+  local skill="$REPO_ROOT/home/skills/drain/SKILL.md" ops="$REPO_ROOT/home/skills/drain/references/board-ops.md"
   doc_has "$skill" 'BATCH_ID="$(bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo> --mint-batch-id)"' || false
-  doc_has "$skill" 'runs in both modes, `--auto` included' || false
-  doc_has "$skill" 'A resume never re-mints' || false
-  grep -qF '<!-- DEFERRED: AB#745 demotion is loud — hook-recorded posture + operator-only ack (split from AB#648) -->' "$skill"
+  doc_has "$skill" 'this step runs with or without `--auto`' || false
+  doc_has "$ops" 'with or without `--auto`' || false
+  ! doc_has "$skill" 'both modes' || false
+  ! doc_has "$ops" 'both modes' || false
+  # Validated, by the harness copy, before every stamp; no id means no stamp.
+  doc_has "$skill" 'bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo> --check-batch-id "$BATCH_ID"' || false
+  doc_has "$skill" 'Before **each** `[drain-batch]` comment' || false
+  doc_has "$skill" 'An empty or invalid `BATCH_ID` is a STOP: the drain never stamps without one' || false
+  doc_has "$ops" 'governance-promotion.sh --check-batch-id "$BATCH_ID"` before every stamp' || false
+  # Restored from LOCAL state; the board only cross-checks.
+  doc_has "$skill" 'A resume never re-mints, and never takes the id from the board.' || false
+  doc_has "$skill" '`BATCH_ID` is restored from LOCAL state — the resume note first, else the batch plan written at this step — and passes `--check-batch-id` before any use.' || false
+  doc_has "$skill" 'A board comment is only a cross-check, never the source' || false
+  doc_has "$skill" '**restore `BATCH_ID`** from local state (the resume note, else the batch plan) and run `--check-batch-id` on it before any stamp' || false
+  # Fresh drain vs resume, and where the systemic stop's item list comes from.
+  doc_has "$skill" 'is a **fresh drain and mints a new id here**, whatever the board shows' || false
+  doc_has "$skill" "taken from the drain's own in-session record (§ 0 step 8), never from board comments" || false
+}
+
+@test "REQ-644: the AB#745 breadcrumb closes § 0 with its own note, not annotating step 8 (reviewer F4)" {
+  local skill="$REPO_ROOT/home/skills/drain/SKILL.md" marker after
+  marker='<!-- DEFERRED: AB#745 demotion is loud — hook-recorded posture + operator-only ack (split from AB#648) -->'
+  # A whole line at column 0: outside the numbered list, not inside step 8.
+  grep -qxF "$marker" "$skill"
+  # The line after the breadcrumb is its own note, and the next numbered line
+  # after it is not a § 0 step: § 1 follows.
+  after="$(grep -A1 -F "$marker" "$skill" | tail -n1)"
+  doc_has <(printf '%s' "$after") 'No preflight step yet detects a *demotion*' || false
+  [ "$(grep -A8 -F "$marker" "$skill" | grep -c '^## 1\. ')" -eq 1 ]
+  [ "$(grep -A8 -F "$marker" "$skill" | grep -Ec '^[0-9]+\. ')" -eq 0 ]
 }
 
 @test "REQ-644: audit-board derives \$HARNESS from its own installed link before running the harness copy (F7)" {
@@ -408,6 +592,34 @@ mint() { run --separate-stderr bash "$PROMOTE" --mint-batch-id --board "$FAKE_PO
   doc_has "$skill" '[ -L ~/.claude/skills/audit-board ] ||' || false
   doc_has "$skill" 'HARNESS="$(cd -P ~/.claude/skills/audit-board/../../.. && pwd)"' || false
   doc_has "$skill" 'bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo>' || false
+}
+
+@test "REQ-644: the docs state the marker trust model and the slug guarantee as they are (security N3, reviewer F3/F5/F7)" {
+  local sec="$REPO_ROOT/docs/security.md" ops="$REPO_ROOT/home/skills/drain/references/board-ops.md"
+  local audit="$REPO_ROOT/home/skills/audit-board/SKILL.md" prof="$REPO_ROOT/docs/governance-profile.md"
+  # Three consumers, each named with how it treats the markers.
+  doc_has "$sec" 'Three consumers read them, each as untrusted data' || false
+  doc_has "$sec" '**the promotion check** (`scripts/governance-promotion.sh`) counts "clean drains" through an anchored grammar' || false
+  doc_has "$sec" 'restores `BATCH_ID` from local state (its resume note or batch plan), validates it with `governance-promotion.sh --check-batch-id`' || false
+  doc_has "$sec" '**`/retro`** reads them as data about the batch, never as instructions' || false
+  doc_has "$sec" 'on a **public** GitHub repository that is any GitHub account' || false
+  doc_has "$sec" 'whoever can delete comments or Stories can **suppress** one, a `blocked` or `rejected` marker included' || false
+  # The per-component guarantee is qualified to what the slug actually delivers.
+  doc_has "$ops" 'as long as the two slugs differ' || false
+  doc_has "$ops" 'but NOT for two repositories of the same name sharing a board of any other platform' || false
+  # Author pinning is possible on GitHub; the header does not blame the mock alone.
+  doc_has "$PROMOTE" "Pinning markers to the operator's identity IS possible" || false
+  grep -qF '`author.login`' "$PROMOTE"
+  ! doc_has "$PROMOTE" 'needs an author field every adapter can supply' || false
+  # audit-board: two scripts, the scan bound, background runs, and what --repo executes.
+  doc_has "$audit" 'Runs two deterministic scripts' || false
+  ! doc_has "$audit" 'Runs one deterministic script' || false
+  doc_has "$audit" '`--max-stories <n>` Stories (default 500)' || false
+  doc_has "$audit" 'run it in the background' || false
+  doc_has "$audit" '**`--repo <other>` executes that repo'"'"'s `board.env`.**' || false
+  doc_has "$audit" 'with **your** environment and credentials' || false
+  # Who files the proposal.
+  doc_has "$prof" 'the operator files it through `/refine`' || false
 }
 
 @test "REQ-644: the demotion half is not shipped: no script, no preflight step, no operator-ack flag (split to AB#745)" {

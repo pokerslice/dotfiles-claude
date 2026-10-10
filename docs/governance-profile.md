@@ -151,14 +151,15 @@ ships today:
   answers each criterion declared for the next rung mechanically, from
   observable state, and prints the move up as a *proposed* work item — it never
   edits `gate.json` and never creates the item (`/audit-board` § 4 runs it;
-  `/refine` files the proposal; the drain delivers it, reviewed). Criteria are
-  declared for `governed` (R2) only: requirements adopted, a real forge port
-  and the integration queue provisioned, the last **3** drains of the repo's
-  component recorded clean on the board (the `[drain-batch]` markers,
+  the operator files it through `/refine`; the drain delivers it, reviewed).
+  Criteria are declared for `governed` (R2) only: requirements adopted, a
+  real forge port and the integration queue provisioned, the last **3** drains
+  of the repo's component recorded clean on the board (the `[drain-batch]` markers,
   `home/skills/drain/references/board-ops.md` § Batch outcome markers), and
   `coverage` already at `gate`. A rung with no declared criteria is never
-  eligible. Anyone who can comment on a board item can forge a marker; the
-  consequence is bounded to a proposal a human reviews.
+  eligible. Anyone who can comment on a board item can forge a marker (and
+  anyone who can delete comments can suppress one); the consequence is bounded
+  to a proposal a human reviews.
 - **Demotion is loud — not shipped; tracked in AB#745.** Nothing yet compares
   the posture a drain runs under with the one the previous drain ran under, so
   a lowered profile simply takes effect. The resolver supplies the raw material

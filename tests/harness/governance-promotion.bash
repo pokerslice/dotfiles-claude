@@ -28,9 +28,18 @@ RESOLVER="${REPO_ROOT}/scripts/governance-profile.sh"
 PORT="${REPO_ROOT}/scripts/boards/port.sh"
 PROCESS_JSON="${REPO_ROOT}/scripts/boards/default-process.json"
 
-# The component the fixture board is configured for, and its batch-id slug.
+# The component the fixture board is configured for, and its batch-id slug
+# (Azure DevOps: the folded name labels the component id, which is the identity).
 COMPONENT="Widget Service"
-SLUG="widget-service"
+COMPONENT_ID=42
+SLUG="widget-service-42"
+# A second component on the same board, and its slug.
+OTHER_COMPONENT="Other App"
+OTHER_ID=43
+OTHER_SLUG="other-app-43"
+# A board that is neither Azure DevOps nor GitHub (the mock) has no component
+# identity: the slug is the repository's name, and the fixture repo is "repo".
+MOCK_SLUG="repo"
 
 GOVERNED='{"governance":"governed","protected":["src/**"]}'
 ADOPTING='{"governance":"adopting","protected":["src/**"]}'
@@ -106,17 +115,20 @@ promotion_setup() {
   board_env azuredevops "$COMPONENT"
 }
 
-# board_env <platform> [component] — rewrite the board.env the check reads
+# board_env azuredevops <component> [component-id]
+# board_env github <repo> [owner]
+# board_env <other-platform> [component] — rewrite the board.env the check reads
 # (board.env is shell, so a value is quoted the way an operator would).
 board_env() {
   case "$1" in
     azuredevops)
-      printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=acme\nAZDO_PROJECT=widgets\nAZDO_COMPONENT=%q\nAZDO_COMPONENT_ID=42\n' "$2" >"$BOARD_CONFIG" ;;
+      printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=acme\nAZDO_PROJECT=widgets\nAZDO_COMPONENT=%q\nAZDO_COMPONENT_ID=%q\n' \
+        "$2" "${3:-$COMPONENT_ID}" >"$BOARD_CONFIG" ;;
     github)
-      printf 'BOARD_PLATFORM=github\nGITHUB_OWNER=acme\nGITHUB_REPO=%q\nGITHUB_PROJECT_ID=PVT_1\n' "$2" >"$BOARD_CONFIG" ;;
-    mock)
-      if [ -n "${2:-}" ]; then printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=%q\n' "$2" >"$BOARD_CONFIG"
-      else printf 'BOARD_PLATFORM=mock\n' >"$BOARD_CONFIG"; fi ;;
+      printf 'BOARD_PLATFORM=github\nGITHUB_OWNER=%q\nGITHUB_REPO=%q\nGITHUB_PROJECT_ID=PVT_1\n' "${3:-acme}" "$2" >"$BOARD_CONFIG" ;;
+    *)
+      if [ -n "${2:-}" ]; then printf 'BOARD_PLATFORM=%q\nAZDO_COMPONENT=%q\n' "$1" "$2" >"$BOARD_CONFIG"
+      else printf 'BOARD_PLATFORM=%q\n' "$1" >"$BOARD_CONFIG"; fi ;;
   esac
 }
 
@@ -165,6 +177,14 @@ nocontrol() {
   local s
   s="$(printf '%s' "$1" | tr -d '\n')"
   [ "$(printf '%s' "$s" | tr -d '\000-\037\177' | wc -c)" -eq "$(printf '%s' "$s" | wc -c)" ]
+}
+
+# ascii_inert <string> — success when the string holds no byte >= 0x80 (so no
+# C1 control, bidi control, LS/PS or BOM in any encoding) and no ESC. Always
+# call as `ascii_inert x || false`.
+ascii_inert() {
+  [ "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\177' | wc -c | tr -d ' ')" -eq 0 ] \
+    && [ "$(printf '%s' "$1" | LC_ALL=C tr -dc '\033' | wc -c | tr -d ' ')" -eq 0 ]
 }
 
 # doc_has <file> <phrase> — the phrase occurs in the file once all whitespace
