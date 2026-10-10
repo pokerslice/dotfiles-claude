@@ -73,6 +73,19 @@ one adapter whose state the suite can inspect directly, so it is where
 "success implies the operation was performed" is verified by observation rather
 than by trust.
 
+A fresh mock board is provisioned with every item-type and state role of the
+resolved process profile (the closed role set of the board-structure
+declaration; a profile naming any of them with a control character is refused
+before any board is touched). A board an older mock provisioned (one file
+holding exactly one JSON object with all of the pre-AB#738 vocabulary but not
+the later roles) is upgraded additively the first time the port reads it: the
+missing types and states are appended, one stderr line names them, and nothing
+else in the file changes. A read makes one attempt at the board lock and never
+waits; if it cannot take it, or in no-write mode, the upgrade is used in
+memory and the file is left alone (retried on the next read). A board missing
+part of the older vocabulary is treated as deliberately deficient and is
+never upgraded, so the readiness check can still name what it lacks.
+
 ---
 
 ## Outcome vocabulary
@@ -378,9 +391,10 @@ fails closed on an unset component, so the drain could never pick it up.
     been observed.
 - **`mock`** follows the same rules, but only when `AZDO_COMPONENT` is
   configured (opt-in; see the configuration table). Without it, the mock does
-  not stamp. The default mock board does not host the Component type, so when
-  the configured component item is not on the board, the item gets the field
-  and a named WARN, and no link to the missing item.
+  not stamp. The mock board hosts the Component type (it is provisioned with
+  every item type and state the process profile declares), but when the
+  configured component item is not on the board, the item gets the field and
+  a named WARN, and no link to the missing item.
 - **`github`** does not stamp. The repository (`GITHUB_REPO`) *is* the
   component, so membership comes from where the issue lives. The profile also
   maps `targetComponentId` onto the shared `Verification` field, which a

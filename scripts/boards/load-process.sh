@@ -20,6 +20,7 @@
 #   STATE_REQ_DRAFT, STATE_REQ_REVIEW, STATE_REQ_APPROVED,
 #   STATE_RD_UNRELEASED, STATE_RD_RELEASED, STATE_RD_FAILING
 #   READY_TAG
+# and sets (not exported) BOARD_PROCESS_PROFILE_FILE, the resolved profile path.
 #
 # Usage: source this file before calling board adapters.
 set -euo pipefail
@@ -230,6 +231,15 @@ STATE_RD_FAILING="$(jq -r '.states.rdFailing' "$_process_profile_file")"
 
 export READY_TAG
 READY_TAG="$(jq -r '.readyTag' "$_process_profile_file")"
+
+# The resolved profile path, for a caller in THIS shell that needs the whole
+# profile rather than the named roles above (the mock adapter provisions every
+# declared item type and state, AB#738). Deliberately not exported: a child
+# process resolves its own profile.
+# shellcheck disable=SC2034  # read by the sourcing adapter (mock.sh)
+BOARD_PROCESS_PROFILE_FILE="$_process_profile_file"
+# ...and not inherited as exported either, if the caller's environment had it.
+export -n BOARD_PROCESS_PROFILE_FILE
 
 # Profile loaded successfully
 unset _process_profile_file _git_root _script_dir _missing_keys

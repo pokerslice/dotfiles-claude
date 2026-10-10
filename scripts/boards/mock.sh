@@ -19,6 +19,8 @@
 # toplevel (git-ignored via .claude/*). It carries both the items and a `board`
 # block describing what the board is provisioned with, so a deficient board is
 # a fixture rather than a thought experiment (see check-board-readiness.sh).
+# A fresh board hosts every item type and state the process profile declares;
+# a board an older adapter provisioned is upgraded additively on read (AB#738).
 #
 # Authority (REQ-524): the ambient identity is the invoking OS user, and the
 # authority is that user's write access to the state path. No credential is read
@@ -58,15 +60,85 @@ _MOCK_MODE=""
 _MOCK_NOAUTH_REASON=""
 _MOCK_ANNOUNCED=""
 
-# An empty board, provisioned with the process profile's own vocabulary — a
-# fresh mock board satisfies the board-structure declaration by construction.
+# Every profile name the mock persists into a board, keyed by its role in the
+# board-structure declaration. This is the CLOSED role set load-process.sh
+# already resolved and validated (WIT_*, STATE_*, the persisted FIELD_* and
+# READY_TAG) — never "every string under .workItemTypes / .states", so a key the
+# schema does not define cannot put a name on the board.
+_MOCK_PROFILE_NAMES="$(jq -cn \
+  --arg story "$WIT_STORY" --arg requirement "$WIT_REQUIREMENT" \
+  --arg requirementDelivery "$WIT_RD" --arg epic "$WIT_EPIC" \
+  --arg feature "$WIT_FEATURE" --arg component "$WIT_COMPONENT" \
+  --arg storyReady "$STATE_STORY_READY" --arg storyInProgress "$STATE_STORY_IN_PROGRESS" \
+  --arg storyDeployed "$STATE_STORY_DEPLOYED" --arg storyReleased "$STATE_STORY_RELEASED" \
+  --arg requirementDraft "$STATE_REQ_DRAFT" --arg requirementReview "$STATE_REQ_REVIEW" \
+  --arg requirementApproved "$STATE_REQ_APPROVED" --arg rdUnreleased "$STATE_RD_UNRELEASED" \
+  --arg rdReleased "$STATE_RD_RELEASED" --arg rdFailing "$STATE_RD_FAILING" \
+  --arg verificationResult "$FIELD_RESULT" --arg verificationMethod "$FIELD_METHOD" \
+  --arg verificationDate "$FIELD_DATE" --arg verificationVersion "$FIELD_VERSION" \
+  --arg targetComponentId "$FIELD_TARGET_COMPONENT_ID" --arg readyTag "$READY_TAG" \
+  '{ workItemTypes: {story: $story, requirement: $requirement,
+                     requirementDelivery: $requirementDelivery, epic: $epic,
+                     feature: $feature, component: $component},
+     states: {storyReady: $storyReady, storyInProgress: $storyInProgress,
+              storyDeployed: $storyDeployed, storyReleased: $storyReleased,
+              requirementDraft: $requirementDraft, requirementReview: $requirementReview,
+              requirementApproved: $requirementApproved, rdUnreleased: $rdUnreleased,
+              rdReleased: $rdReleased, rdFailing: $rdFailing},
+     fields: {verificationResult: $verificationResult, verificationMethod: $verificationMethod,
+              verificationDate: $verificationDate, verificationVersion: $verificationVersion,
+              targetComponentId: $targetComponentId},
+     readyTag: $readyTag }')" || {
+  echo "ERROR: could not read the process profile names from $BOARD_PROCESS_PROFILE_FILE" >&2
+  exit 1
+}
+
+# Fail closed on a name carrying a control character — C0 (newline, CR, ESC...),
+# DEL, C1 (NEL U+0085 among them) or a Unicode line/paragraph separator (U+2028,
+# U+2029). Such a name would be written into the board file and echoed raw in
+# diagnostics, where it can forge or erase terminal lines. Refused here, before
+# any board is read or written, as an unreadable profile is. The refusal shows
+# the value with every control code point written as \uXXXX, so the message
+# itself carries none of the bytes it refuses.
+_mock_bad_role="$(printf '%s' "$_MOCK_PROFILE_NAMES" | jq -r '
+  def ctl: . < 32 or (. >= 127 and . <= 159) or . == 8232 or . == 8233;
+  def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+            | map("0123456789abcdef"[.:(. + 1)]) | add;
+  def escaped: explode | map(if ctl then "\\u" + hex4 else [.] | implode end) | add // "";
+  [ paths(strings) as $p | {role: ($p | join(".")), name: getpath($p)}
+    | select(.name | explode | any(ctl)) ]
+  | .[0] // empty | "\(.role)\t\(.name | escaped)"')" || _mock_bad_role="unreadable"
+if [ -n "$_mock_bad_role" ]; then
+  echo "ERROR: process profile role '${_mock_bad_role%%$'\t'*}' names a value containing a control character" >&2
+  echo "       (\"${_mock_bad_role#*$'\t'}\", control code points escaped) — refusing to use $BOARD_PROCESS_PROFILE_FILE" >&2
+  exit 1
+fi
+unset _mock_bad_role
+
+# The board vocabulary as {itemTypes, states}: every item-type role and every
+# state role, de-duplicated in role order. Built from the whole role set, not a
+# hand-picked subset (AB#738: Component and the RD states were missing). Several
+# roles may name one state — requirementDraft and requirementReview are both
+# "Review" (AB#614) — and the board hosts it once.
+_MOCK_PROFILE_VOCAB="$(printf '%s' "$_MOCK_PROFILE_NAMES" | jq -c '
+  def uniq_stable: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+  { itemTypes: ([.workItemTypes[]] | uniq_stable), states: ([.states[]] | uniq_stable) }')"
+
+# The vocabulary a board provisioned BEFORE AB#738 carries: what the old
+# constructor hand-picked. Only a board that holds all of it is upgraded on read
+# (see _mock_vocab_missing) — a board missing part of it was built deficient on
+# purpose, which is how the readiness check's deficient-board fixtures work.
+_MOCK_LEGACY_VOCAB="$(printf '%s' "$_MOCK_PROFILE_NAMES" | jq -c '
+  { itemTypes: [.workItemTypes | .story, .requirement, .requirementDelivery, .epic, .feature],
+    states: [.states | .storyReady, .storyInProgress, .storyDeployed, .storyReleased,
+                       .requirementDraft, .requirementReview, .requirementApproved] }')"
+
+# An empty board, provisioned with every item type and state the process
+# profile declares. Fields are the subset the adapters write; the readiness tag
+# is the profile's.
 _mock_empty_state() {
   jq -n \
-    --arg story "$WIT_STORY" --arg req "$WIT_REQUIREMENT" --arg rd "$WIT_RD" \
-    --arg epic "$WIT_EPIC" --arg feature "$WIT_FEATURE" \
-    --arg ready "$STATE_STORY_READY" --arg prog "$STATE_STORY_IN_PROGRESS" \
-    --arg dep "$STATE_STORY_DEPLOYED" --arg rel "$STATE_STORY_RELEASED" \
-    --arg draft "$STATE_REQ_DRAFT" --arg review "$STATE_REQ_REVIEW" --arg appr "$STATE_REQ_APPROVED" \
+    --argjson vocab "$_MOCK_PROFILE_VOCAB" \
     --arg tag "$READY_TAG" \
     --arg fresult "$FIELD_RESULT" --arg fmethod "$FIELD_METHOD" --arg fdate "$FIELD_DATE" \
     --arg fversion "$FIELD_VERSION" --arg fcomponent "$FIELD_TARGET_COMPONENT_ID" \
@@ -75,8 +147,8 @@ _mock_empty_state() {
        items: {},
        relations: [],
        board: {
-         itemTypes: [$story, $req, $rd, $epic, $feature],
-         states: [$ready, $prog, $dep, $rel, $draft, $review, $appr],
+         itemTypes: $vocab.itemTypes,
+         states: $vocab.states,
          fields: [$fresult, $fmethod, $fdate, $fversion, $fcomponent],
          readyTag: $tag
        }
@@ -133,17 +205,122 @@ _mock_is_dry_run() {
 }
 
 # _mock_read — the state as JSON on stdout, materialising an empty board on
-# first use. Reads never require write authority.
+# first use. Reads never require write authority. A board provisioned by an
+# older adapter is brought up to the profile's vocabulary on the way past (see
+# _mock_upgrade_vocabulary).
 _mock_read() {
   if [ -f "$MOCK_BOARD_STATE" ]; then
     if ! jq -e . "$MOCK_BOARD_STATE" >/dev/null 2>&1; then
       echo "  ERROR: mock board state is not valid JSON: $MOCK_BOARD_STATE" >&2
       return 3
     fi
-    cat "$MOCK_BOARD_STATE"
+    local cur missing
+    cur="$(cat "$MOCK_BOARD_STATE")" || return 3
+    missing="$(printf '%s' "$cur" | _mock_vocab_missing)"
+    if [ -n "$missing" ]; then
+      _mock_upgrade_vocabulary "$cur"
+      return $?
+    fi
+    printf '%s\n' "$cur"
     return 0
   fi
   _mock_empty_state
+}
+
+# _mock_vocab_missing < state-json — the profile item types and states the board
+# lacks, as {itemTypes, states}; nothing at all when there is nothing to add.
+#
+# Only a board that already holds the whole pre-AB#738 vocabulary is eligible:
+# that is a board an older adapter provisioned, and it lacks the newer roles
+# only because nobody added them. A board missing part of THAT vocabulary was
+# built deficient on purpose (a readiness-check fixture, or a hand-pruned
+# board) and is left exactly as it is, so the readiness check can still name
+# what it lacks. A state of the wrong shape is never "repaired" here either:
+# it passes through untouched to the checks that already refuse it. That
+# includes a file holding anything but exactly ONE JSON object (e.g. two
+# concatenated documents): rewriting it would silently drop or reshape data.
+_mock_vocab_missing() {
+  jq -cs --argjson v "$_MOCK_PROFILE_VOCAB" --argjson l "$_MOCK_LEGACY_VOCAB" '
+    if length == 1 and (.[0] | type) == "object" then
+      .[0]
+      | if (.board | type) == "object"
+           and (.board.itemTypes | type) == "array" and (.board.states | type) == "array" then
+          if ($l.itemTypes - .board.itemTypes) == [] and ($l.states - .board.states) == [] then
+            { itemTypes: ($v.itemTypes - .board.itemTypes), states: ($v.states - .board.states) }
+            | select((.itemTypes | length) + (.states | length) > 0)
+          else empty end
+        else empty end
+    else empty end' 2>/dev/null || true
+}
+
+# _mock_upgrade_vocabulary — the board on stdout with every missing profile item
+# type and state APPENDED to .board.itemTypes / .board.states. Additive only:
+# nothing is removed or reordered, and items, relations, nextId and fields are
+# not touched. One stderr line names what was added.
+#
+# Persisted through _mock_write, under the board lock, in LIVE mode only. A
+# mutating operation already holds the lock when it reads, so the upgrade joins
+# its critical section. A plain read makes ONE attempt at the lock — a read must
+# never stall behind a busy or untakeable lock (a read-only directory cannot
+# hold one at all) — and on success RE-READS the board under it, so a write that
+# landed after the caller's first look is never overwritten by that stale copy.
+# If the lock cannot be taken the upgrade is used in memory and retried on the
+# next read. In no-write mode (BOARD_DRY_RUN=1, or a state path this user cannot
+# write) the upgrade is made in memory only and the file is unchanged: reads
+# never require write authority, and no-write mode never writes.
+#
+# _mock_upgrade_vocabulary <state-json-as-first-read>
+_mock_upgrade_vocabulary() {
+  local cur="$1" missing next added took="" lock_failed=""
+  _mock_resolve_auth
+  if [ "$_MOCK_MODE" = "LIVE" ] && [ -z "$_MOCK_LOCK_HELD" ]; then
+    if _mock_try_lock; then
+      took=1
+      # Re-read under the lock: the first look was taken without it.
+      cur="$(cat "$MOCK_BOARD_STATE")" || cur=""
+    else
+      lock_failed=1
+    fi
+  fi
+
+  if ! printf '%s' "$cur" | jq -e . >/dev/null 2>&1; then
+    [ -n "$took" ] && _mock_unlock
+    echo "  ERROR: mock board state is not valid JSON: $MOCK_BOARD_STATE" >&2
+    return 3
+  fi
+  missing="$(printf '%s' "$cur" | _mock_vocab_missing)"
+  if [ -z "$missing" ]; then
+    # Upgraded by someone else between the first look and the lock.
+    [ -n "$took" ] && _mock_unlock
+    printf '%s\n' "$cur"
+    return 0
+  fi
+
+  next="$(printf '%s' "$cur" | jq -c --argjson m "$missing" \
+    '.board.itemTypes += $m.itemTypes | .board.states += $m.states')" || {
+    [ -n "$took" ] && _mock_unlock
+    return 3
+  }
+  # The names are the profile's (refused at load if they carry control
+  # characters), but the line is sanitized anyway: it is the one place board
+  # vocabulary reaches the operator's terminal on a routine read.
+  added="$(sanitize_untrusted_text "$(printf '%s' "$missing" | jq -r '
+    [ (if (.itemTypes | length) > 0 then "item types: " + (.itemTypes | join(", ")) else empty end),
+      (if (.states | length) > 0 then "states: " + (.states | join(", ")) else empty end) ] | join("; ")')")"
+
+  if [ "$_MOCK_MODE" = "LIVE" ] && [ -n "$_MOCK_LOCK_HELD" ]; then
+    if _mock_write "$next"; then
+      echo "  INFO: mock board upgraded to the profile's vocabulary — added $added ($MOCK_BOARD_STATE)" >&2
+    else
+      echo "  WARN: mock board vocabulary upgrade could not be saved; using it in memory only — added $added" >&2
+    fi
+  elif [ -n "$lock_failed" ]; then
+    echo "  INFO: mock board vocabulary upgraded in memory only (could not lock the board; will retry on the next read) — added $added" >&2
+  else
+    echo "  INFO: mock board vocabulary upgraded in memory only (no-write mode; the file is unchanged) — added $added" >&2
+  fi
+  [ -n "$took" ] && _mock_unlock
+  printf '%s\n' "$next"
 }
 
 # -----------------------------------------------------------------------------
@@ -265,10 +442,27 @@ _mock_lock() {
     fi
     sleep 0.05
   done
-  # Metadata makes takeover precise (exact holder, exact age); the directory's
-  # own mtime is the backstop when it cannot be written, so a failure here
-  # degrades the diagnosis rather than wedging the board. Say so instead of
-  # discarding it.
+  _mock_lock_record "$lock"
+}
+
+# _mock_try_lock — ONE attempt at the board lock: no wait, no stale takeover, no
+# "wedged" error. For the read path only (the vocabulary upgrade), which must
+# never stall; a mutating operation always uses _mock_lock.
+# Exit: 0 held · 1 not taken (busy, or the directory cannot hold a lock).
+_mock_try_lock() {
+  [ -n "$_MOCK_LOCK_HELD" ] && return 0
+  local lock="${MOCK_BOARD_STATE}.lock"
+  mkdir "$lock" 2>/dev/null || return 1
+  _mock_lock_record "$lock"
+}
+
+# _mock_lock_record <lock-dir> — record this process as the holder of a lock it
+# just created. Metadata makes takeover precise (exact holder, exact age); the
+# directory's own mtime is the backstop when it cannot be written, so a failure
+# here degrades the diagnosis rather than wedging the board. Say so instead of
+# discarding it.
+_mock_lock_record() {
+  local lock="$1"
   if ! printf '%s\n' "$$" >"$lock/pid" 2>/dev/null ||
      ! date +%s >"$lock/acquired" 2>/dev/null; then
     echo "  WARN: could not record board-lock holder metadata in $lock" >&2
@@ -374,8 +568,10 @@ _mock_need_value() {
 _mock_check_type() {
   local state="$1" want="$2"
   if ! printf '%s' "$state" | jq -e --arg t "$want" '.board.itemTypes | index($t) != null' >/dev/null; then
-    echo "  ERROR: board is not provisioned for item type '$want'" >&2
-    echo "         provisioned types: $(printf '%s' "$state" | jq -r '.board.itemTypes | join(", ")')" >&2
+    # Both names are sanitized: the board file (an older one may already hold a
+    # name with control characters) and the caller are not trusted to be inert.
+    echo "  ERROR: board is not provisioned for item type '$(sanitize_untrusted_text "$want")'" >&2
+    echo "         provisioned types: $(sanitize_untrusted_text "$(printf '%s' "$state" | jq -r '.board.itemTypes | join(", ")')")" >&2
     return 3
   fi
 }
@@ -385,8 +581,8 @@ _mock_check_state() {
   local state="$1" want="$2"
   if [ -z "$want" ] || [ "$want" = "null" ]; then return 0; fi
   if ! printf '%s' "$state" | jq -e --arg s "$want" '.board.states | index($s) != null' >/dev/null; then
-    echo "  ERROR: board has no state '$want'" >&2
-    echo "         provisioned states: $(printf '%s' "$state" | jq -r '.board.states | join(", ")')" >&2
+    echo "  ERROR: board has no state '$(sanitize_untrusted_text "$want")'" >&2
+    echo "         provisioned states: $(sanitize_untrusted_text "$(printf '%s' "$state" | jq -r '.board.states | join(", ")')")" >&2
     return 3
   fi
 }
@@ -440,9 +636,10 @@ _mock_component_stamp() {
 # link) unless the caller passed one — see _mock_component_stamp. The link is
 # written in the same state write as the item. Divergence from azuredevops
 # (which sends the link in the create request, so a missing component item
-# fails the create): the default mock board does not host the Component type,
-# so a configured component that is not on the board gets the field, a named
-# WARN and no link — the mock never records a relation to a missing item.
+# fails the create): a configured component whose item is not on the mock
+# board (the board hosts the Component type, but nobody created that item)
+# gets the field, a named WARN and no link — the mock never records a relation
+# to a missing item.
 _adapter_create_item() {
   local wit="${1:-}" title="${2:-}"
   if [ -z "$wit" ] || [ -z "$title" ]; then
@@ -688,7 +885,8 @@ _adapter_claim_item() {
   fi
   if ! printf '%s' "$state" | jq -e --arg id "$id" --arg ready "$STATE_STORY_READY" \
       '.items[$id].state == $ready and (.items[$id].assignedTo == null)' >/dev/null; then
-    echo "  INFO: $id is not claimable (state=$(printf '%s' "$state" | jq -r --arg id "$id" '.items[$id].state // "none"'), owner=$(printf '%s' "$state" | jq -r --arg id "$id" '.items[$id].assignedTo // "none"'))" >&2
+    # state and owner are board-held text: sanitized before they reach stderr.
+    echo "  INFO: $id is not claimable (state=$(sanitize_untrusted_text "$(printf '%s' "$state" | jq -r --arg id "$id" '.items[$id].state // "none"')"), owner=$(sanitize_untrusted_text "$(printf '%s' "$state" | jq -r --arg id "$id" '.items[$id].assignedTo // "none"')"))" >&2
     return 1
   fi
 
@@ -767,7 +965,7 @@ _adapter_list_items() {
   [ -n "$wit" ] || { echo "  ERROR: list_items requires <wit>" >&2; return 3; }
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg t "$wit" '.board.itemTypes | index($t) != null' >/dev/null; then
-    echo "  ERROR: board is not provisioned for item type '$wit'" >&2
+    echo "  ERROR: board is not provisioned for item type '$(sanitize_untrusted_text "$wit")'" >&2
     return 3
   fi
   printf '%s' "$state" | jq -c --arg t "$wit" --arg s "$want_state" '

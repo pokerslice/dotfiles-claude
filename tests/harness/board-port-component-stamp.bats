@@ -510,17 +510,17 @@ assert_no_requests() {
 
 # --- mock (reference adapter) ----------------------------------------------
 
-# mock_board_with_component — a fresh mock board that also hosts the Component
-# type and holds this component's item at COMP_ID.
+# mock_board_with_component — a fresh mock board holding this component's item,
+# created THROUGH THE PORT (the board hosts the profile's Component type as
+# provisioned, AB#738). COMP_ID becomes the id the board actually gave it, so
+# mock_cfg (call it after this) configures AZDO_COMPONENT_ID to the real item.
 mock_board_with_component() {
   export MOCK_BOARD_STATE="${BATS_TEST_TMPDIR}/mock-board.json"
-  local empty
-  empty="$(env BOARD_CONFIG=/dev/null BOARD_PLATFORM=mock bash -c 'source scripts/boards/mock.sh; _mock_empty_state')"
-  printf '%s' "$empty" | jq -c --arg ct "$WIT_COMPONENT" --arg cid "$COMP_ID" --arg cname "$COMP" '
-    .board.itemTypes += [$ct]
-    | .items[$cid] = {id: ($cid|tonumber), type: $ct, title: $cname, description: "", state: null,
-                      tags: [], assignedTo: null, fields: {}, comments: [], changed: "2026-01-01T00:00:00Z", retired: false}
-    | .nextId = 100' >"$MOCK_BOARD_STATE"
+  local bare="${BATS_TEST_TMPDIR}/board-mock-fixture.env" id
+  printf 'BOARD_PLATFORM=mock\n' >"$bare"
+  id="$(env BOARD_CONFIG="$bare" bash "$PORT" create_item "$WIT_COMPONENT" "$COMP")"
+  [[ "$id" =~ ^[0-9]+$ ]] || { echo "fixture: create_item $WIT_COMPONENT returned '$id'" >&2; return 1; }
+  COMP_ID="$id"
 }
 
 mock_cfg() {
