@@ -217,6 +217,70 @@ FORMAT_ROW="${REPO_ROOT}/scripts/boards/format-stale-claim-row.sh"
   [[ "$output" == *"line1"*"line2"* ]]
 }
 
+# -----------------------------------------------------------------------------
+# (6) AB#738 — the rest of the C1 block. (5) closed NEL (U+0085) only; every
+# other C1 control U+0080-U+009F passed through, among them U+009B, the 8-bit
+# CSI, which a terminal honouring 8-bit controls treats exactly as ESC[.
+# -----------------------------------------------------------------------------
+
+SANITIZER="${REPO_ROOT}/scripts/boards/sanitize-untrusted-text.sh"
+
+# sanitize_in <locale> <text> — the shared sanitizer, run under that locale.
+sanitize_in() {
+  LC_ALL="$1" bash -c 'source "$1"; sanitize_untrusted_text "$2"' _ "$SANITIZER" "$2"
+}
+
+# utf8_locale — a UTF-8 locale this machine has (C.UTF-8 on Linux CI).
+utf8_locale() {
+  locale -a 2>/dev/null | grep -iE '^(C|en_US)\.(utf-?8)$' | head -n1
+}
+
+@test "AB531 (6): every C1 control U+0080-U+009F is neutralized, under LC_ALL=C and a UTF-8 locale" {
+  local all="" n hex
+  for n in $(seq 128 159); do
+    hex="$(printf '%x' "$n")"
+    all="${all}x$(printf "\\xc2\\x${hex}")"
+  done
+  [ "$(printf '%s' "$all" | LC_ALL=C grep -c $'\xc2\x9b')" -eq 1 ]   # the fixture holds the pairs
+  local loc out
+  for loc in C "$(utf8_locale)"; do
+    [ -n "$loc" ] || continue
+    out="$(sanitize_in "$loc" "start${all}end")"
+    if printf '%s' "$out" | LC_ALL=C grep -q $'\xc2[\x80-\x9f]'; then
+      echo "a raw C1 pair survived under LC_ALL=$loc: $(printf '%s' "$out" | od -c | head -3)" >&2
+      return 1
+    fi
+    [[ "$out" == "start"*"x"*"end" ]]
+  done
+}
+
+@test "AB531 (6): a U+009B (8-bit CSI) erase-line payload is rendered inert" {
+  local csi=$'\xc2\x9b'
+  run sanitize_in C "real line${csi}2Kforged"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"$csi"* ]]
+  [ "$output" = "real line 2Kforged" ]
+}
+
+# GUARD (passes before AB#738 too): the C1 strip must not touch legitimate
+# non-ASCII text. Ä, CJK, emoji and € survive byte-for-byte in both locales;
+# NBSP (U+00A0, 0xC2 0xA0 — the same lead byte as C1) survives under LC_ALL=C.
+# Under a UTF-8 locale the pre-existing whitespace collapse (tr -s
+# '[:space:]') already normalizes NBSP to a space; that is unchanged here.
+# (The name is ASCII on purpose: bats under bash 3.2 cannot register a test
+# whose name carries multibyte characters like the ones exercised below.)
+@test "AB531 (6): guard - legitimate non-ASCII text (A-umlaut, NBSP, CJK, emoji, euro sign) is not altered by the C1 strip" {
+  local ae=$'\xc3\x84' nbsp=$'\xc2\xa0' cjk=$'\xe6\xbc\xa2\xe5\xad\x97' emoji=$'\xf0\x9f\x98\x80' euro=$'\xe2\x82\xac'
+  local text="${ae}rger ${cjk} ${emoji} 5${euro} a${nbsp}b"
+  run sanitize_in C "$text"
+  [ "$output" = "$text" ]
+  local loc; loc="$(utf8_locale)"
+  if [ -n "$loc" ]; then
+    run sanitize_in "$loc" "$text"
+    [[ "$output" == *"${ae}rger ${cjk} ${emoji} 5${euro} a"* ]]
+  fi
+}
+
 @test "AB531: format-stale-claim-row.sh and classify_http_status share one sanitizer (sanitize-untrusted-text.sh)" {
   grep -qF 'sanitize-untrusted-text.sh' "$FORMAT_ROW"
   grep -qF 'sanitize-untrusted-text.sh' "${REPO_ROOT}/scripts/boards/azuredevops.sh"

@@ -20,6 +20,11 @@
 #     diagnostic line and paint a spoofed one in the operator's terminal —
 #     the classify_http_status `.message` sink this closes.
 #   - DEL (0x7F): the one control byte outside the C0 block.
+#   - The C1 controls U+0080-U+009F (AB#738), e.g. U+009B, the single-character
+#     CSI: a terminal that honours 8-bit controls treats "W\u009b2K" exactly as
+#     ESC[2K. Replaced by a space as the UTF-8 byte pair 0xC2 0x80-0x9F. A lone
+#     0x80-0x9F byte is NOT touched — it is also every UTF-8 continuation byte,
+#     so stripping it would corrupt legitimate non-ASCII text.
 #   - Unicode line/paragraph separators NEL (U+0085), LS (U+2028),
 #     PS (U+2029): under LC_ALL=C (this repo's CI-parity posture) `tr`'s
 #     byte-range strip above does not see these as a single unit the way a
@@ -38,10 +43,15 @@
 sanitize_untrusted_text() {
   local raw="${1-}"
   local out
+  # The C1 block (U+0080-U+009F) is replaced as UTF-8 byte pairs, 0xC2 then
+  # 0x80-0x9F, under LC_ALL=C so sed matches bytes in either locale. 0xC2 is
+  # only ever a lead byte, so no other character can contain the pair: Ä, NBSP
+  # (0xC2 0xA0), CJK, emoji, € are all untouched.
   out="$(
     printf '%s' "$raw" \
       | tr '\n\t\r' '   ' \
-      | tr -d '\000-\010\013\014\016-\037\177'
+      | tr -d '\000-\010\013\014\016-\037\177' \
+      | LC_ALL=C sed $'s/\xc2[\x80-\x9f]/ /g'
   )"
   # Unicode line/paragraph separators, replaced as literal byte sequences so
   # this is correct under LC_ALL=C as well as a UTF-8 locale.

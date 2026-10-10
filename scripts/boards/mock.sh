@@ -97,14 +97,20 @@ _MOCK_PROFILE_NAMES="$(jq -cn \
 # DEL, C1 (NEL U+0085 among them) or a Unicode line/paragraph separator (U+2028,
 # U+2029). Such a name would be written into the board file and echoed raw in
 # diagnostics, where it can forge or erase terminal lines. Refused here, before
-# any board is read or written, as an unreadable profile is.
+# any board is read or written, as an unreadable profile is. The refusal shows
+# the value with every control code point written as \uXXXX, so the message
+# itself carries none of the bytes it refuses.
 _mock_bad_role="$(printf '%s' "$_MOCK_PROFILE_NAMES" | jq -r '
+  def ctl: . < 32 or (. >= 127 and . <= 159) or . == 8232 or . == 8233;
+  def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+            | map("0123456789abcdef"[.:(. + 1)]) | add;
+  def escaped: explode | map(if ctl then "\\u" + hex4 else [.] | implode end) | add // "";
   [ paths(strings) as $p | {role: ($p | join(".")), name: getpath($p)}
-    | select(.name | explode | any(. < 32 or (. >= 127 and . <= 159) or . == 8232 or . == 8233)) ]
-  | .[0] // empty | "\(.role)\t\(.name)"')" || _mock_bad_role="unreadable"
+    | select(.name | explode | any(ctl)) ]
+  | .[0] // empty | "\(.role)\t\(.name | escaped)"')" || _mock_bad_role="unreadable"
 if [ -n "$_mock_bad_role" ]; then
   echo "ERROR: process profile role '${_mock_bad_role%%$'\t'*}' names a value containing a control character" >&2
-  echo "       ('$(sanitize_untrusted_text "${_mock_bad_role#*$'\t'}")' once sanitized) — refusing to use $BOARD_PROCESS_PROFILE_FILE" >&2
+  echo "       (\"${_mock_bad_role#*$'\t'}\", control code points escaped) — refusing to use $BOARD_PROCESS_PROFILE_FILE" >&2
   exit 1
 fi
 unset _mock_bad_role
