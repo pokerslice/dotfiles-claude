@@ -312,7 +312,10 @@ whatever a code path defaults to, and a gated repo that declares no profile at
 all resolves as `regulated` with a warning naming the omission. Ask for a repo's
 resolved posture with `bash scripts/governance-profile.sh --repo <dir>`; the dial
 table and the resolution rules are in
-[`docs/governance-profile.md`](docs/governance-profile.md).
+[`docs/governance-profile.md`](docs/governance-profile.md). Whether a repo has
+earned the next rung is answered the same way, criterion by criterion:
+`bash scripts/governance-promotion.sh --repo <dir>` (`/audit-board` § 4) prints
+the move up as a proposed work item and never edits `gate.json` itself.
 
 `hooks/gate-tracked-edit.sh` then refuses (exit 2) any
 `Edit`/`Write`/`MultiEdit`/`NotebookEdit` of a matching path unless the same git

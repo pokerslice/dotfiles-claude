@@ -285,25 +285,40 @@ secret into it.
 
 The board is the durable record of **which drain an item belonged to and how it
 ended** — the history `scripts/governance-promotion.sh` reads to answer "N
-consecutive clean drains" (REQ-644). Each is its own comment, exactly one line,
-in exactly this form (the checker matches an anchored grammar and ignores
-anything else, prose that mentions a marker included):
+consecutive clean drains" (REQ-644). A *batch marker* here is a board
+**comment** — not the work-item marker (`.claude/wi-context.json`,
+`change-flow.md` § The work-item marker), which grants edits in a worktree and
+never leaves it. Each batch marker is its own comment, exactly one line, in
+exactly this form (the checker matches an anchored grammar and ignores anything
+else, prose that mentions a marker included):
 
 ```sh
 bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID claimed"     # 2a, after the claim is confirmed
-bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID delivered"   # 2g, with the PR URL
+bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID delivered"   # 2g, beside the PR-URL comment
 bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID rejected"    # 2g, the queue ejected it
 bash "$BOARD" add_comment "$id" "[drain-batch] $BATCH_ID blocked"     # §3, released back to New
 ```
 
-`$BATCH_ID` is `drain-<UTC yyyymmddThhmmssZ>`, minted once at the §1 approval
-(SKILL.md § 1); an optional `-<suffix>` (letters, digits, `._-`) may follow when
-two drains could start in the same second. A batch is **clean** when every item
+The PR URL is the § Write-back comment of its own and is **never appended to
+the marker**: a marker line with anything after the outcome word does not
+match the grammar and is not counted.
+
+`$BATCH_ID` is `drain-<UTC yyyymmddThhmmssZ>-<component slug>`, minted once per
+batch in preflight (SKILL.md § 0 step 8, both modes) by `governance-promotion.sh
+--mint-batch-id` and carried in the batch plan, so a resume reuses it. The slug
+is the board's component setting (`AZDO_COMPONENT`; on GitHub the repository,
+`GITHUB_REPO`), else the repository name, lowercased to `a-z0-9-`. `list_items`
+is board-wide, so the checker counts **only** the batches whose slug is this
+repo's: another component's drains neither qualify it nor reset it, and an id
+with no slug counts for no component. A batch is **clean** when every item
 carrying its id has `delivered` and no `rejected`/`blocked`; an item `claimed`
-and never resolved makes its batch unclean. On a **systemic** stop, stamp
-`blocked` on every item the batch claimed that has no outcome yet — the stop is
-part of that drain's record. File mode has no board, so it records no drain
-history (and cannot evidence a promotion to a board-tracked rung).
+and never resolved makes its batch unclean. An id timestamped more than five
+minutes in the future is not counted. Two drains of one component minted in the
+same second share an id, and so share one clean-or-not outcome. On a
+**systemic** stop, stamp `blocked` on every item the batch claimed that has no
+outcome yet — the stop is part of that drain's record. File mode has no board,
+so it records no drain history (and cannot evidence a promotion to a
+board-tracked rung).
 
 ### Parent state roll-up
 

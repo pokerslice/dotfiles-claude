@@ -196,30 +196,27 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    resolved id is the bare `$(hostname)-$$` fallback, say so at the batch gate, so
    a resumed session is expected to reclaim rather than be denied by its own
    earlier marker (`board-ops.md` § Identities).
-8. **Detect a demotion before any work proceeds** (REQ-644, "Demotion is
-   loud") — `bash "$HARNESS/scripts/governance-demotion.sh" --repo <repo>`,
-   spelled as the **harness checkout's copy** (§ Ports), never the target's: a
-   target that supplied it would judge its own demotion. It compares the posture
-   `.claude/gate.json` resolves to **now** with the last posture recorded for
-   this repository in the gate evidence log (`~/.claude/gate-log.jsonl`, event
-   `posture`, keyed by origin remote). The record lives outside every
-   repository, so a change under review cannot rewrite what it is compared
-   against. Exits:
-   - **0** = no demotion: a **baseline** was recorded (first run for this repo —
-     `.verdict == "baseline"`; say so at the §1 gate, because nothing was
-     compared), the posture is **unchanged**, or a **promotion** (or a change
-     that lowers nothing) was recorded.
-   - **3** = **DEMOTION** — the effective rung or any dial is lower than the
-     recorded posture (a mixed change counts). It has already been announced on
-     stderr and recorded as gate evidence (event `demotion`); the recorded
-     posture is **not** advanced, so every later run flags it again. Carry the
-     stderr lines and `.fingerprint` into the §1 gate **as a blocking item**:
-     nothing is claimed until the operator approves the demotion there.
-     **Under `--auto` there is no §1 gate: BLOCKED — STOP.**
-   - **65** = cannot compare (an unresolvable posture, an unreadable or
-     malformed evidence record, a record that could not be written) —
-     **systemic** STOP (§3), never "nothing changed".
-   - **64** or any other status — STOP, not a pass.
+   <!-- DEFERRED: AB#745 demotion is loud — hook-recorded posture + operator-only ack (split from AB#648) -->
+8. **Mint the batch id** (REQ-644) — this step runs in both modes, `--auto`
+   included, because every item the batch claims is stamped with it (`board-ops.md`
+   § Batch outcome markers) and `--auto` skips § 1:
+   ```sh
+   BATCH_ID="$(bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo> --mint-batch-id)"
+   ```
+   It prints `drain-<UTC yyyymmddThhmmssZ>-<component slug>`; the slug is the
+   board's component (`AZDO_COMPONENT`, or `GITHUB_REPO`), else the repository
+   name, so one board shared by several components keeps one history per
+   component. Minted by the **harness checkout's copy** (§ Ports) — the same
+   script reads the markers back for the promotion check, so writer and reader
+   share one slug. Exit **65** (a `board.env` that will not load) is a STOP: an
+   id under the wrong component would split this repo's history.
+   **Persist it with the batch**: write `BATCH_ID` into the § 1 batch plan (the
+   plan-mode plan the gate approves; `--auto` has none) and into the session's
+   resume note (the memory or plan file a resuming session reads first). **A
+   resume never re-mints**: it reads `BATCH_ID` back from the newest
+   `[drain-batch] <id> claimed` comment on an item this drain still holds
+   (`get_comments`), else from the batch plan; it mints a fresh id only when
+   neither exists — nothing was stamped yet, so nothing can split.
 
 ## 1. One plan-mode gate per batch
 
@@ -230,27 +227,19 @@ is where a human sees the command the drain would execute); every
 and the resolved base branch. Approve once, then act — per-item re-approval
 is the habit this replaces.
 
-- **A demotion from §0 step 8 is presented first**, every lowered dial with
-  its from → to, and needs the operator's **explicit** approval — not the batch
-  approval by implication. Approved: record it before anything is claimed, with
-  `bash "$HARNESS/scripts/governance-demotion.sh" --repo <repo> --acknowledge
-  <fingerprint>` (exit **0**; the fingerprint binds the acceptance to the exact
-  change shown, so it cannot be minted ahead or reused for a different one).
-  Not approved: the batch **stops**; the remedy is a tracked item restoring the
-  posture. A `baseline` verdict is announced here too.
-- **Mint the batch id at approval** — `BATCH_ID="drain-$(date -u
-  +%Y%m%dT%H%M%SZ)"` — and stamp it on every item this batch claims and
-  resolves (`board-ops.md` § Batch outcome markers). It is the board's record of
-  which drain an item belonged to and how it ended, and the only history
-  `scripts/governance-promotion.sh` counts "clean drains" from.
+- **The batch id from §0 step 8 is part of the plan** — quote `BATCH_ID` in it,
+  so a resume reads it back rather than minting a second one. It is stamped on
+  every item this batch claims and resolves (`board-ops.md` § Batch outcome
+  markers): the board's record of which drain an item belonged to and how it
+  ended, and the only history `scripts/governance-promotion.sh` counts "clean
+  drains" from.
 
 - `--auto` skips this gate **only** for a pre-authorized backlog, and then
   every item's `verify_command` must match the declared `verify_allowlist`
   (`handoff.md` § Item fields) — no allowlist or no match ⇒ **BLOCKED, not
   run**. Likewise an adoption gap that §0 step 4 would have carried into this
   gate (`.adopted == false` or `.adoption_deviation == true`) is **BLOCKED**
-  under `--auto`, never silently passed through — and so is a demotion (§0
-  step 8 exit 3): `--acknowledge` is the operator's step, never a headless one.
+  under `--auto`, never silently passed through.
 - **Under `--auto`, stale-claim resets are only reported, never executed** —
   skipping the gate skips the approval they require. An unauthorized headless
   run **stops here having claimed nothing**.

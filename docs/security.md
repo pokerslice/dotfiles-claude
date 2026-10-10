@@ -371,6 +371,16 @@ runtime. None carries a runner-id field. A `permissions.ask` prompt such as
   `Claimed by $RUNNER_ID` in `System.History` and sets `System.AssignedTo`
   (default `RUNNER_ID`, which Azure DevOps accepts only if it is a resolvable
   identity).
+- **Drain batch markers.** In board mode the drain stamps every Story it claims
+  and resolves with a one-line `[drain-batch] <batch-id> claimed | delivered |
+  rejected | blocked` comment (`home/skills/drain/references/board-ops.md`
+  § Batch outcome markers), and `scripts/governance-promotion.sh` counts "clean
+  drains" from them. They are ordinary board comments: unauthenticated (anyone
+  who can comment on a Story can forge one) and written because the drain skill
+  says so, not by a hook (a drain that skips a stamp leaves no record). Their
+  only consumer reads them as untrusted data through an anchored grammar, and
+  its output is a printed proposal for a human to review — never a change to
+  `gate.json`.
 - **Git and PR history** — landed changes are commits and PRs, auditable after
   the fact.
 

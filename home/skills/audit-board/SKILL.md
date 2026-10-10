@@ -97,34 +97,45 @@ Requirements. This skill proposes; `/refine` disposes.
 
 "Is this repo ready for the next governance rung?" is answered by a script,
 criterion by criterion, from observable state — never by an impression of
-maturity. Run the **harness checkout's** copy against the repo:
+maturity. Run the **harness checkout's** copy against the repo, with `$HARNESS`
+derived from this skill's own installed link exactly as the drain derives it
+(drain SKILL.md § Ports) — never a cwd-relative spelling, which would run the
+target's copy and let it grade itself:
 
 ```bash
+[ -L ~/.claude/skills/audit-board ] || { echo "audit-board skill is not an installed link — STOP" >&2; exit 65; }
+HARNESS="$(cd -P ~/.claude/skills/audit-board/../../.. && pwd)"
 bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo> [--to governed]
 ```
 
 It resolves the current rung through `scripts/governance-profile.sh`, then
 answers each criterion declared for the target rung in its `PROMOTION_CRITERIA`
-table (today: `governed` — requirements adopted, forge port and integration
-queue provisioned, the last **3** drains on the board clean, `coverage=gate`).
-Drain history is read **only through the board port** (`list_items` +
-`get_comments`), from the `[drain-batch]` markers the drain stamps
-(`home/skills/drain/references/board-ops.md` § Batch outcome markers). Output:
-a JSON report on stdout (`.verdict`, `.criteria[]` with `status`
-`pass|fail|unknown` and `evidence`) and a human table on stderr.
+table (today: `governed` — requirements adopted, a real forge port and the
+integration queue provisioned, the last **3** drains of this repo's component
+on the board clean, `coverage=gate`). Drain history is read **only through the
+board port** (`list_items` + `get_comments`), from the `[drain-batch]` markers
+the drain stamps (`home/skills/drain/references/board-ops.md` § Batch outcome
+markers), counting only batches whose id carries this repo's component slug.
+A board whose Stories carry no markers yet — drains run before the markers
+existed — reports "no [drain-batch] markers found; drains before markers
+existed are not counted", and that criterion fails. `--drain-history` prints
+the drain criterion alone, for "why is it failing?". Output: a JSON report on
+stdout (`.verdict`, `.criteria[]` with `status` `pass|fail|unknown` and
+`evidence`) and a human table on stderr.
 
 | Exit | Meaning |
 |---|---|
 | 0 | ELIGIBLE — `.proposed_work_item` is printed |
-| 3 | not eligible — a criterion failed, no criteria are declared for the target, or already at the top rung |
-| 65 | undetermined — a criterion could not be answered (board unreadable, port failed); never a pass |
+| 3 | not eligible — a criterion failed (even if another could not be answered), no criteria are declared for the target, or already at the top rung |
+| 65 | undetermined — nothing failed, but a criterion could not be answered (board unreadable, port failed); never a pass |
 
 **Report-only, like the rest of this skill.** It never edits `gate.json` and
 never creates the work item: it **prints** the proposal (`created: false`), and
 you offer `/refine` to file it. The promotion is then delivered by the drain as
 a tracked, reviewed change — never as an edit to `gate.json` outside a work
-item. The next drain preflight records it (`governance-demotion.sh`, verdict
-`promotion`).
+item. A report with `.test_only_mock_override == true` was produced with the
+test-only override that lets the mock forge and board count switched on, and is
+never evidence for a real promotion.
 
 ## Scheduling: on-demand only (cron retired)
 
