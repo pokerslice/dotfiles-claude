@@ -95,7 +95,7 @@ same way but never consumes a present authorization. A hook the harness kills
 on its timeout lets the command through, so the work is bounded before any
 tokenizing: one external pass lets through, untouched, any command whose text
 (quotes, backslashes and newlines removed) never spells `queue`; a command that
-does and is over **64 KB** is refused ("split it"); below that cap every loop is
+does and is over **16 KB** is refused ("split it"); below that cap every loop is
 linear on `/bin/bash` 3.2 and bash 5 alike, with a deadline that denies.
 **Residual:** an integrate reached
 through a name the scan cannot see — a nested interpreter (`bash -c` text

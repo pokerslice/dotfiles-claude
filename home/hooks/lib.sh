@@ -668,7 +668,9 @@ HOOK_TOKEN_STARTS=()
 HOOK_SCAN_CHUNK=512
 hook_tokenize() {
   # BYTE semantics, and indexed (not +=) appends — both measured under macOS
-  # /bin/bash 3.2, where a 64 KB command of short words took 6.1s: in a UTF-8
+  # /bin/bash 3.2, where a 64 KB command of short words (a measurement point,
+  # not a limit; the runtime-currency hook caps queue-mentioning commands
+  # separately) took 6.1s: in a UTF-8
   # locale every ${s:i:N} / ${win:j:1} walks characters, and `arr+=(x)` walks
   # the array from its head each time, so both grew super-linearly. Under C the
   # offsets are bytes (HOOK_TOKEN_STARTS are byte offsets; hook_scan_env_prefix

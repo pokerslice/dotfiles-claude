@@ -102,7 +102,7 @@
 # COST BOUND: a hook the harness kills on its timeout lets the command through,
 # so the work is bounded BEFORE tokenizing: one external pass drops any command
 # whose text (quotes, backslashes and newlines removed) never spells `queue`,
-# and a command that does and is over 64 KB is refused ("split it"). Below that
+# and a command that does and is over 16 KB is refused ("split it"). Below that
 # cap every loop is linear on /bin/bash 3.2 and bash 5 alike, with a deadline
 # that denies. A path that never spells the letters — an ANSI-C `$'\x71…'`
 # path, a glob such as `q*.sh` — passes the pre-filter unseen (DEFERRED: AB#649).
@@ -194,16 +194,16 @@ fi
 #     path never spells those letters literally — an ANSI-C `$'\x71…'` path, a
 #     glob such as `q*.sh` — is the documented path-word residual
 #     (DEFERRED: AB#649), not something this filter could see anyway;
-#   * present and the command is over 64 KB -> REFUSED: a command mentioning
+#   * present and the command is over 16 KB -> REFUSED: a command mentioning
 #     queue.sh is never large enough to need judging slowly; split it.
-HOOK_MAX_QUEUE_CMD_BYTES=65536
+HOOK_MAX_QUEUE_CMD_BYTES=16384
 if ! printf '%s' "$cmd" | tr -d '\047\042\134\n' | LC_ALL=C grep -qi 'queue'; then
   exit 0
 fi
 _bytes="$(printf '%s' "$cmd" | wc -c | tr -d ' ')"
 if [ "${_bytes:-0}" -gt "$HOOK_MAX_QUEUE_CMD_BYTES" ]; then
-  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "a command mentioning queue.sh over 64 KB ($_bytes bytes) is refused; split it" ""
-  echo "BLOCKED: a command mentioning queue.sh over 64 KB ($_bytes bytes) is refused; split it. Run any integrate as its own short command." >&2
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "a command mentioning queue.sh over 16 KB ($_bytes bytes) is refused; split it" ""
+  echo "BLOCKED: a command mentioning queue.sh over 16 KB ($_bytes bytes) is refused; split it. Run any integrate as its own short command." >&2
   exit 2
 fi
 _stripped="$(printf '%s' "$cmd" | tr -d '\047\042\134\n')"
@@ -240,7 +240,7 @@ tokens=( ${HOOK_TOKENS[@]+"${HOOK_TOKENS[@]}"} )
 # text, shell expansion or globbing INSIDE the path word (`que?e.sh`,
 # `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), `find -exec/-execdir`, `parallel`.
 #
-# COST: below the 64 KB cap, linear on every bash, /bin/bash 3.2 included — one
+# COST: below the 16 KB cap, linear on every bash, /bin/bash 3.2 included — one
 # `for` pass over the tokens with lookbehind state (never `${tokens[$i]}`, which
 # walks the array from its head on bash 3.2), one `awk index()` pass over the
 # text, no pattern with two `*` against the whole command, and the fail-closed
