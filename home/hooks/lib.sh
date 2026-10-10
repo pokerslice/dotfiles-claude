@@ -229,6 +229,376 @@ hook_current_branch() {
   git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null
 }
 
+# --- runtime currency (AB#698 / REQ-710) -------------------------------------
+#
+# hook_runtime_currency <src> <int> — is the runtime projected from checkout
+# <src> into $HOME/.claude current against the default branch of repo <int>?
+#
+#   0  current         1  stale         2  could not be determined
+#
+# HOOK_CURRENCY_REASON says why (names <src> and what differs). This is the ONE
+# implementation of the judgment: the merge-to-main gate
+# (gate-runtime-currency.sh) calls it, and the drain's resume preflight
+# (home/skills/drain/SKILL.md § 0) sources this file and calls it.
+#
+# NOTHING FROM EITHER REPOSITORY IS EXECUTED. The hook runs outside the
+# sandbox, and in the same-clone topology the projection source is the very
+# working tree a sandboxed agent writes, so any script, hook, filter or
+# config-named command in it would be agent-controlled code running
+# unsandboxed (AB#698 review B1). Hence:
+#   * no install.sh: the projection set is DATA (home/hooks/projection.list,
+#     byte-equal to `install.sh --print-projection`, test-enforced), read as a
+#     git BLOB from <int>'s default branch — what the default branch projects;
+#   * the runtime links are checked here with readlink-style resolution
+#     (hook_abs_path), not by install.sh --check. The other --check invariants
+#     (rendered settings.json drift, secrets.env mode, core.hooksPath, jq, repo
+#     purity) are OUT of this judgment; the drain preflight still runs --check;
+#   * no `git status`: it can run fsmonitor, clean/smudge filters and
+#     attribute-driven drivers. Uncommitted content is found by listing the
+#     working tree with find(1) and hashing it with `hash-object --no-filters`,
+#     which also sees IGNORED files under projected paths (they are projected
+#     too) — only .DS_Store is exempt, as in install.sh's purity check;
+#   * every git call goes through _hook_git (below), which neutralises the
+#     config knobs that name commands for the subcommands used here.
+#
+# Current means ALL of:
+#   * for every projection.list entry, the object id at <src> HEAD equals the
+#     one at <int>'s LOCAL refs/remotes/origin/<default> (content hashes, so
+#     they compare across clones; a worktree shares its clone's refs);
+#   * <src>'s working tree equals its HEAD on those paths (no modified, missing,
+#     untracked or ignored file);
+#   * every runtime link the list names resolves into <src>, and the forge
+#     directory holds no stray adapter.
+# Nothing is fetched: the judgment is offline and only as fresh as that local
+# ref. It guards against ACCIDENTAL staleness, not an adversary — the local ref
+# can be moved (update-ref, a local fetch into refs/remotes/origin/*,
+# symbolic-ref, init.defaultBranch); queue.sh fetches before it lands, so the
+# real merge target stays correct either way.
+HOOK_CURRENCY_REASON=""
+HOOK_DIRTY=""
+# The projection data and the harness marker, relative to a harness checkout.
+# The hook's own path is <checkout>/$HOOK_HARNESS_MARKER by construction.
+HOOK_HARNESS_MARKER='home/hooks/gate-runtime-currency.sh'
+HOOK_PROJECTION_REL='home/hooks/projection.list'
+HOOK_PROJECTION_HOOKS_DIR='home/hooks'
+# An emptied or truncated projection list must not read as "nothing differs".
+HOOK_PROJECTION_MIN=5
+
+# _hook_git — git with every command-naming knob the subcommands used by the
+# judgment could consult switched off, and the repo-redirecting environment
+# dropped. Used for EVERY git call on a repository the hook does not own.
+# Inventory (AB#698 review M4) of what the judgment runs: rev-parse,
+# symbolic-ref, config --get, check-ref-format, cat-file -e / blob (never
+# --textconv / --filters), ls-tree, hash-object --no-filters. None of these
+# refreshes the index or diffs, so diff.external / textconv / filter drivers /
+# hooks are not reachable. fsmonitor and the untracked cache are disabled too,
+# the pager is off and hooksPath points nowhere — but those flags do NOT make an
+# index-touching command safe: clean/smudge FILTERS are named per attribute and
+# cannot be switched off this way (measured: a `git status` through this wrapper
+# still ran a planted filter.<x>.clean). Never add status/diff/add/checkout or
+# any other index-refreshing call to the judgment; the test "nothing from the
+# projection source is executed" goes red if one is.
+_hook_git() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_EXTERNAL_DIFF \
+    git --no-pager -c core.fsmonitor=false -c core.untrackedCache=false \
+    -c core.hooksPath=/dev/null -c diff.external= -c core.pager=cat "$@"
+}
+
+# hook_currency_branch <repo> — the repo's default-branch NAME, validated before
+# it is ever spliced into refs/remotes/origin/<name>: a name carrying ~ ^ : @{
+# or failing check-ref-format would let the ref text steer the comparison.
+hook_currency_branch() {
+  local d="$1" b
+  b="$(_hook_git -C "$d" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || b=""
+  b="${b#origin/}"
+  [ -n "$b" ] || b="$(_hook_git -C "$d" config --get init.defaultBranch 2>/dev/null)" || b=""
+  [ -n "$b" ] || b=main
+  case "$b" in
+    *'~'*|*'^'*|*':'*|*'@{'*|*' '*|*\\*|-*|*..*) return 1 ;;
+  esac
+  _hook_git check-ref-format --branch "$b" >/dev/null 2>&1 || return 1
+  printf '%s' "$b"
+}
+
+# hook_is_harness <repo> — is <repo> a harness checkout? Keyed on the harness
+# MARKER (this gate's own file) on the DEFAULT BRANCH — never the working tree,
+# which the change being judged controls. HEAD is consulted only to WIDEN scope:
+# a harness clone whose default-branch ref is missing or unusable is still in
+# scope (and then refused as undeterminable), never silently skipped.
+hook_is_harness() {
+  local d="$1" b
+  if b="$(hook_currency_branch "$d")" &&
+     _hook_git -C "$d" cat-file -e "refs/remotes/origin/$b:$HOOK_HARNESS_MARKER" 2>/dev/null; then
+    return 0
+  fi
+  _hook_git -C "$d" cat-file -e "HEAD:$HOOK_HARNESS_MARKER" 2>/dev/null
+}
+
+# _hook_excluded <base> <path> <space-separated names> — is <path> one of the
+# named top-level entries of <base> (or under one)?
+_hook_excluded() {
+  local base="$1" path="$2" x
+  local xs=()
+  read -r -a xs <<<"$3"
+  for x in ${xs[@]+"${xs[@]}"}; do
+    case "$path" in
+      "$base/$x"|"$base/$x/"*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# _hook_ls_tree_except <repo> <tree-ish> <space-separated names> — the tree's
+# listing minus the named top-level entries. Content-addressed like a tree id,
+# so it compares across clones. Non-zero when the tree does not resolve or
+# lists nothing.
+_hook_ls_tree_except() {
+  local repo="$1" tree="$2" excl=" $3 " out l name kept=""
+  out="$(_hook_git -C "$repo" ls-tree "$tree" 2>/dev/null)" || return 1
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    name="${l#*	}"
+    case "$excl" in *" $name "*) continue ;; esac
+    kept="$kept$l
+"
+  done <<<"$out"
+  [ -n "$kept" ] || return 1
+  printf '%s' "$kept"
+}
+
+# _hook_link_ok <link> <target> — <link> is a symlink that resolves to <target>.
+_hook_link_ok() {
+  local link="$1" want got
+  [ -L "$link" ] || return 1
+  got="$(hook_abs_path "$link")" || return 1
+  want="$(hook_abs_path "$2")" || return 1
+  [ -e "$got" ] && [ "$got" = "$want" ]
+}
+
+# _hook_src_dirty <src> <path|excl>... — does <src>'s working tree differ from
+# its HEAD under these paths? 0 clean, 1 dirty (HOOK_DIRTY names up to three
+# paths), 2 undeterminable. Executes nothing from <src>: find(1) lists the
+# tree, `hash-object --no-filters` hashes it raw.
+_hook_src_dirty() {
+  local src="$1" spec p ex out line meta path mode oid f rel i got g
+  local tracked="" wt="" dirty="" n=0
+  local paths=() modes=() oids=() hp=() ho=()
+  shift
+  HOOK_DIRTY=""
+  for spec in "$@"; do
+    p="${spec%%|*}"; ex=""
+    case "$spec" in *'|'*) ex="${spec#*|}" ;; esac
+    out="$(_hook_git -C "$src" ls-tree -r HEAD -- "$p" 2>/dev/null)" || return 2
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      meta="${line%%	*}"; path="${line#*	}"
+      case "$path" in \"*) return 2 ;; esac   # a name git must quote: not judged
+      _hook_excluded "$p" "$path" "$ex" && continue
+      tracked="$tracked$path
+"
+      paths+=("$path"); modes+=("${meta%% *}"); oids+=("${meta##* }")
+    done <<<"$out"
+    while IFS= read -r -d '' f; do
+      rel="${f#"$src"/}"
+      case "$rel" in *'
+'*) return 2 ;; esac
+      case "${rel##*/}" in .DS_Store) continue ;; esac
+      _hook_excluded "$p" "$rel" "$ex" && continue
+      wt="$wt$rel
+"
+    done < <(find "$src/$p" \( -type f -o -type l \) -print0 2>/dev/null)
+  done
+
+  # Added (untracked OR ignored) and removed files.
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    dirty="$dirty${dirty:+ }$line"; n=$((n + 1))
+  done < <(LC_ALL=C comm -3 <(printf '%s' "$tracked" | LC_ALL=C sort) \
+                             <(printf '%s' "$wt" | LC_ALL=C sort) | tr -d '\t')
+
+  # Changed content or mode, for files present on both sides.
+  i=0
+  while [ "$i" -lt "${#paths[@]}" ]; do
+    f="$src/${paths[$i]}"; mode="${modes[$i]}"; oid="${oids[$i]}"
+    if [ -e "$f" ] || [ -L "$f" ]; then
+      case "$mode" in
+        120000)
+          got=""
+          if [ -L "$f" ]; then
+            got="$(printf '%s' "$(readlink "$f")" | _hook_git hash-object --no-filters --stdin 2>/dev/null)" || return 2
+          fi
+          [ "$got" = "$oid" ] || { dirty="$dirty${dirty:+ }${paths[$i]}"; n=$((n + 1)); }
+          ;;
+        100755|100644)
+          if [ -L "$f" ] || [ ! -f "$f" ]; then
+            dirty="$dirty${dirty:+ }${paths[$i]}"; n=$((n + 1))
+          elif { [ "$mode" = 100755 ] && [ ! -x "$f" ]; } || { [ "$mode" = 100644 ] && [ -x "$f" ]; }; then
+            dirty="$dirty${dirty:+ }${paths[$i]}"; n=$((n + 1))
+          else
+            hp+=("${paths[$i]}"); ho+=("$oid")
+          fi
+          ;;
+        *) return 2 ;;   # a submodule or other entry this check cannot judge
+      esac
+    fi
+    i=$((i + 1))
+  done
+  if [ "${#hp[@]}" -gt 0 ]; then
+    out="$(printf '%s\n' "${hp[@]}" | _hook_git -C "$src" hash-object --no-filters --stdin-paths 2>/dev/null)" || return 2
+    i=0
+    while IFS= read -r g; do
+      [ "$i" -lt "${#ho[@]}" ] || return 2
+      [ "$g" = "${ho[$i]}" ] || { dirty="$dirty${dirty:+ }${hp[$i]}"; n=$((n + 1)); }
+      i=$((i + 1))
+    done <<<"$out"
+    [ "$i" -eq "${#ho[@]}" ] || return 2
+  fi
+
+  [ "$n" -eq 0 ] && return 0
+  HOOK_DIRTY="$(printf '%s' "$dirty" | cut -d' ' -f1-3)"
+  [ "$n" -gt 3 ] && HOOK_DIRTY="$HOOK_DIRTY (+$((n - 3)) more)"
+  return 1
+}
+
+# shellcheck disable=SC2034  # HOOK_CURRENCY_REASON is read by the callers
+hook_runtime_currency() {
+  local src="$1" int="$2"
+  local claude top branch base list line kind p link glob excl a b want name
+  local count=0 has_hooks=0 differs="" linkbad="" problems="" expected out drc
+  local specs=()
+  HOOK_CURRENCY_REASON=""
+  local undet="runtime currency could not be determined:"
+
+  if [ -z "$src" ] || [ -z "$int" ] || [ -z "${HOME:-}" ]; then
+    HOOK_CURRENCY_REASON="$undet projection source, integrating repo or HOME is unset"
+    return 2
+  fi
+  top="$(_hook_git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || top=""
+  if [ "$top" != "$src" ]; then
+    HOOK_CURRENCY_REASON="$undet projection source $src is not the top of a git checkout"
+    return 2
+  fi
+  if ! _hook_git -C "$src" rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null 2>&1; then
+    HOOK_CURRENCY_REASON="$undet projection source $src has no resolvable HEAD"
+    return 2
+  fi
+  if ! branch="$(hook_currency_branch "$int")"; then
+    HOOK_CURRENCY_REASON="$undet $int names no usable default branch (origin/HEAD / init.defaultBranch is not a valid branch name)"
+    return 2
+  fi
+  base="refs/remotes/origin/$branch"
+  if ! _hook_git -C "$int" rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
+    HOOK_CURRENCY_REASON="$undet $int has no local origin/$branch to compare the projection source $src with"
+    return 2
+  fi
+  if ! list="$(_hook_git -C "$int" cat-file blob "$base:$HOOK_PROJECTION_REL" 2>/dev/null)"; then
+    HOOK_CURRENCY_REASON="$undet origin/$branch of $int carries no $HOOK_PROJECTION_REL"
+    return 2
+  fi
+
+  claude="$HOME/.claude"
+  [ -L "$claude" ] && linkbad="$claude is a symlink"
+
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) continue ;; esac
+    IFS='|' read -r kind p link glob excl <<<"$line"
+    case "$p" in
+      ''|/*|..|../*|*/..|*/../*|*:*)
+        HOOK_CURRENCY_REASON="$undet $HOOK_PROJECTION_REL names an unusable path '$p'"
+        return 2 ;;
+    esac
+    case "$kind" in
+      link|each|content) ;;
+      *) HOOK_CURRENCY_REASON="$undet $HOOK_PROJECTION_REL has an unknown entry kind '$kind'"
+         return 2 ;;
+    esac
+    count=$((count + 1))
+    [ "$kind" = link ] && [ "$p" = "$HOOK_PROJECTION_HOOKS_DIR" ] && has_hooks=1
+
+    # (1) content at the source's HEAD vs the default branch
+    if [ -z "$excl" ]; then
+      a="$(_hook_git -C "$src" rev-parse --verify --quiet "HEAD:$p" 2>/dev/null)" || a=""
+      b="$(_hook_git -C "$int" rev-parse --verify --quiet "$base:$p" 2>/dev/null)" || b=""
+    else
+      a="$(_hook_ls_tree_except "$src" "HEAD:$p" "$excl")" || a=""
+      b="$(_hook_ls_tree_except "$int" "$base:$p" "$excl")" || b=""
+    fi
+    if [ -z "$a" ] || [ -z "$b" ]; then
+      HOOK_CURRENCY_REASON="$undet '$p' does not resolve at both $src HEAD and $int origin/$branch"
+      return 2
+    fi
+    [ "$a" = "$b" ] || differs="$differs${differs:+, }$p"
+    specs+=("$p|$excl")
+
+    # (2) the runtime links
+    case "$kind" in
+      link)
+        _hook_link_ok "$claude/$link" "$src/$p" || linkbad="$linkbad${linkbad:+, }$link"
+        ;;
+      each)
+        out="$(_hook_git -C "$src" ls-tree "HEAD:$p" 2>/dev/null)" || {
+          HOOK_CURRENCY_REASON="$undet '$p' is not a directory at $src HEAD"
+          return 2
+        }
+        expected=" "
+        while IFS= read -r a; do
+          [ -n "$a" ] || continue
+          name="${a#*	}"
+          _hook_excluded "$p" "$p/$name" "$excl" && continue
+          case "$a" in 120000\ *) continue ;; esac          # a symlink is never projected
+          case "$glob" in
+            */) case "$a" in *" tree "*) ;; *) continue ;; esac
+                # shellcheck disable=SC2254  # the glob is the pattern, by design
+                case "$name" in ${glob%/}) ;; *) continue ;; esac ;;
+            *)  case "$a" in *" blob "*) ;; *) continue ;; esac
+                # shellcheck disable=SC2254
+                case "$name" in $glob) ;; *) continue ;; esac ;;
+          esac
+          expected="$expected$name "
+          _hook_link_ok "$claude/$link/$name" "$src/$p/$name" || linkbad="$linkbad${linkbad:+, }$link/$name"
+        done <<<"$out"
+        # A file-glob projection must hold nothing else: a stray file there is
+        # an adapter the forge dispatcher would source.
+        case "$glob" in
+          */) ;;
+          *)
+            while IFS= read -r -d '' a; do
+              name="${a##*/}"
+              case "$expected" in *" $name "*) continue ;; esac
+              linkbad="$linkbad${linkbad:+, }$link/$name (stray)"
+            done < <(find "$claude/$link" -maxdepth 1 -name "$glob" -print0 2>/dev/null)
+            ;;
+        esac
+        ;;
+    esac
+  done <<<"$list"
+
+  if [ "$count" -lt "$HOOK_PROJECTION_MIN" ] || [ "$has_hooks" -ne 1 ]; then
+    HOOK_CURRENCY_REASON="$undet $HOOK_PROJECTION_REL on origin/$branch of $int lists $count entries (at least $HOOK_PROJECTION_MIN, including $HOOK_PROJECTION_HOOKS_DIR, are required)"
+    return 2
+  fi
+
+  _hook_src_dirty "$src" "${specs[@]}"
+  drc=$?
+  if [ "$drc" -eq 2 ]; then
+    HOOK_CURRENCY_REASON="$undet the working tree of $src could not be compared with its HEAD"
+    return 2
+  fi
+
+  [ -n "$differs" ] && problems="differs from origin/$branch in: $differs"
+  [ "$drc" -eq 1 ] && problems="$problems${problems:+; }uncommitted or untracked changes to projected content: $HOOK_DIRTY"
+  [ -n "$linkbad" ] && problems="$problems${problems:+; }runtime links not projected from it: $linkbad"
+
+  if [ -n "$problems" ]; then
+    HOOK_CURRENCY_REASON="the runtime projected from $src is STALE against origin/$branch of $int — $problems"
+    return 1
+  fi
+  HOOK_CURRENCY_REASON="the runtime projected from $src is current against origin/$branch of $int"
+  return 0
+}
+
 # Longest field values written to the evidence log. A record has to be ONE
 # write(2): concurrent hooks append to the same file, and an oversized line gets
 # split by the kernel, interleaving with — and destroying — neighbouring
@@ -297,7 +667,17 @@ HOOK_TOKEN_STARTS=()
 # match inside one stays cheap.
 HOOK_SCAN_CHUNK=512
 hook_tokenize() {
-  local s="$1" n i=0 ch nxt prev q="" cur="" started=0 start=0
+  # BYTE semantics, and indexed (not +=) appends — both measured under macOS
+  # /bin/bash 3.2, where a 64 KB command of short words (a measurement point,
+  # not a limit; the runtime-currency hook caps queue-mentioning commands
+  # separately) took 6.1s: in a UTF-8
+  # locale every ${s:i:N} / ${win:j:1} walks characters, and `arr+=(x)` walks
+  # the array from its head each time, so both grew super-linearly. Under C the
+  # offsets are bytes (HOOK_TOKEN_STARTS are byte offsets; hook_scan_env_prefix
+  # slices under C too), and a delimiter is ASCII, which no UTF-8 continuation
+  # byte can equal, so the tokens are identical. Same input: 2.2s.
+  local LC_ALL=C
+  local s="$1" n i=0 ch nxt prev q="" cur="" started=0 start=0 nt=0
   local rest run
   # Ordinary characters are consumed in RUNS, not one at a time. Appending per
   # character re-copies the accumulating token on every step, which is quadratic:
@@ -375,7 +755,7 @@ hook_tokenize() {
         ;;
       ' '|'	')
         if [ "$started" -eq 1 ]; then
-          HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start"); cur=""; started=0
+          HOOK_TOKENS[nt]="$cur"; HOOK_TOKEN_STARTS[nt]="$start"; nt=$((nt + 1)); cur=""; started=0
         fi
         i=$((i + 1))
         continue
@@ -393,19 +773,19 @@ hook_tokenize() {
           esac
         fi
         if [ "$started" -eq 1 ]; then
-          HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start"); cur=""; started=0
+          HOOK_TOKENS[nt]="$cur"; HOOK_TOKEN_STARTS[nt]="$start"; nt=$((nt + 1)); cur=""; started=0
         fi
         nxt="${win:j+1:1}"
         case "$ch$nxt" in
           '&&'|'||')
-            HOOK_TOKENS+=("$ch$nxt"); HOOK_TOKEN_STARTS+=("$i"); i=$((i + 2)) ;;
+            HOOK_TOKENS[nt]="$ch$nxt"; HOOK_TOKEN_STARTS[nt]="$i"; nt=$((nt + 1)); i=$((i + 2)) ;;
           *)
             case "$ch" in
               '
-') HOOK_TOKENS+=(";") ;;
-              *) HOOK_TOKENS+=("$ch") ;;
+') HOOK_TOKENS[nt]=";" ;;
+              *) HOOK_TOKENS[nt]="$ch" ;;
             esac
-            HOOK_TOKEN_STARTS+=("$i"); i=$((i + 1)) ;;
+            HOOK_TOKEN_STARTS[nt]="$i"; nt=$((nt + 1)); i=$((i + 1)) ;;
         esac
         continue
         ;;
@@ -419,7 +799,7 @@ hook_tokenize() {
     esac
   done
   if [ "$started" -eq 1 ]; then
-    HOOK_TOKENS+=("$cur"); HOOK_TOKEN_STARTS+=("$start")
+    HOOK_TOKENS[nt]="$cur"; HOOK_TOKEN_STARTS[nt]="$start"
   fi
   return 0
 }
@@ -433,6 +813,8 @@ hook_tokenize() {
 #   HOOK_ENV_REST  — the command with those assignments removed, sliced from the
 #                    ORIGINAL string so the remainder keeps its own quoting
 hook_scan_env_prefix() {
+  # C locale: HOOK_TOKEN_STARTS are byte offsets (see hook_tokenize).
+  local LC_ALL=C
   local s="$1" names="" i count
   HOOK_ENV_NAMES=""
   HOOK_ENV_REST="$s"
@@ -474,16 +856,43 @@ hook_redact_env() {
 # log's signal (where is the governed process fighting the work?) drowns in
 # noise.
 #
-# hook_log_event <deny|override|fault|context> <hook> <project> <path> <reason> [detail]
+# hook_log_event <event> <hook> <project> <path> <reason> [detail]
+#   event: deny | override | override-unused | fault | context
 #
 # ALWAYS returns 0, and every failure mode is swallowed: the evidence log is
 # bookkeeping, and bookkeeping must never be able to change a gate decision.
+# That makes it BEST-EFFORT — fine for the record of a refusal (the refusal
+# stands whether or not it was written), NOT fine for a record that licenses a
+# bypass; that one goes through hook_log_event_checked.
 hook_log_event() {
+  _hook_log_line "$@" || return 0
+  _hook_log_append || true
+  return 0
+}
+
+# hook_log_event_checked — same arguments; returns 0 ONLY when the record is
+# verifiably in the log afterwards (the exact line is found in the file), and
+# non-zero otherwise. A caller that grants something on the strength of "this
+# is recorded" must refuse when this fails (AB#698 / REQ-711).
+hook_log_event_checked() {
+  _hook_log_line "$@" || return 1
+  [ -n "${HOME:-}" ] || return 1
+  local log="$HOME/.claude/gate-log.jsonl"
+  # A symlinked or non-regular log is not a log this hook can vouch for.
+  if [ -L "$log" ] || { [ -e "$log" ] && [ ! -f "$log" ]; }; then
+    return 1
+  fi
+  _hook_log_append || return 1
+  grep -qxF -- "$HOOK_LOG_LINE" "$log" 2>/dev/null
+}
+
+HOOK_LOG_LINE=""
+# _hook_log_line <event> <hook> <project> <path> <reason> [detail] — builds the
+# record into HOOK_LOG_LINE; non-zero when it cannot (no HOME, jq failed).
+_hook_log_line() {
   local event="$1" hook="$2" project="$3" path="$4" reason="$5" detail="${6:-}"
-  local log dir line
-  [ -n "${HOME:-}" ] || return 0
-  log="$HOME/.claude/gate-log.jsonl"
-  dir="${log%/*}"  # pure bash: the log helpers must not need coreutils on PATH
+  HOOK_LOG_LINE=""
+  [ -n "${HOME:-}" ] || return 1
 
   # Truncate BEFORE redacting: redaction scans character by character, so
   # running it across a multi-megabyte command line first is quadratic for no
@@ -499,7 +908,7 @@ hook_log_event() {
   # so clamp once more. This one is cheap: the input is already ≤ the cap.
   detail="$(hook_truncate "$detail" "$HOOK_LOG_DETAIL_MAX")"
 
-  line="$(jq -nc \
+  HOOK_LOG_LINE="$(jq -nc \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg event "$event" \
     --arg hook "$hook" \
@@ -508,27 +917,33 @@ hook_log_event() {
     --arg reason "$reason" \
     --arg detail "$detail" \
     '{ts:$ts, event:$event, hook:$hook, project:$project, path:$path, reason:$reason, detail:$detail}
-     | if .detail == "" then del(.detail) else . end' 2>/dev/null)" || return 0
-  [ -n "$line" ] || return 0
+     | if .detail == "" then del(.detail) else . end' 2>/dev/null)" || return 1
+  [ -n "$HOOK_LOG_LINE" ]
+}
 
-  # The log records denials and overrides and can quote a command line, so it is
-  # created private and kept private — a world-readable audit trail is its own
-  # disclosure.
+# _hook_log_append — append HOOK_LOG_LINE; returns the append's own status.
+#
+# The log records denials and overrides and can quote a command line, so it is
+# created private and kept private — a world-readable audit trail is its own
+# disclosure. The mode is repaired BEFORE the append, and to EXACTLY
+# -rw-------: the old after-the-fact check matched '????------*', which a mode
+# of 000 ('----------') matches too, so an unwritable log was never repaired
+# and every later record vanished silently (AB#698 review M1).
+_hook_log_append() {
+  local log dir mode
+  [ -n "${HOME:-}" ] && [ -n "$HOOK_LOG_LINE" ] || return 1
+  log="$HOME/.claude/gate-log.jsonl"
+  dir="${log%/*}"  # pure bash: the log helpers must not need coreutils on PATH
   {
     ( umask 077; mkdir -p "$dir" )
     if [ ! -e "$log" ]; then
       ( umask 077; : >>"$log" )
     fi
-    printf '%s\n' "$line" >>"$log"
-  } 2>/dev/null || true
-  # '-rw-------' → type + owner triple (4 chars) then six dashes for group and
-  # other. Anything wider (including a log that predates this check) is narrowed
-  # once, here. The trailing * tolerates an ACL '+' suffix.
+  } 2>/dev/null
   if [ -f "$log" ]; then
-    case "$(ls -l "$log" 2>/dev/null)" in
-      ????------*) : ;;
-      *) chmod 600 "$log" 2>/dev/null || true ;;
-    esac
+    mode="$(ls -ld "$log" 2>/dev/null)"
+    mode="${mode%% *}"
+    [ "${mode:0:10}" = "-rw-------" ] || chmod 600 "$log" 2>/dev/null
   fi
-  return 0
+  { printf '%s\n' "$HOOK_LOG_LINE" >>"$log"; } 2>/dev/null
 }

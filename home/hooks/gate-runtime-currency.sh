@@ -1,33 +1,127 @@
 #!/usr/bin/env bash
 # PreToolUse guard (Bash): refuse the merge-to-main action — `queue.sh integrate` —
-# when the INSTALLED runtime is stale, i.e. `scripts/install.sh --check` exits
-# non-zero.
+# while the INSTALLED runtime is stale, judged at the checkout it is projected FROM
+# against the merged repository's default branch (AB#629, AB#698).
 #
 # Why this exists: AB#620 established that the harness in effect is whatever the
 # runtime projection (~/.claude symlinks) points at, and that a stale projection
-# silently drains with retired agents, superseded hooks and already-fixed bugs. Its
-# fix was skill PROSE (a step in /new-wi, /drain, /retro) — the weakest tier, which
-# a session can simply skip. This gate makes the check ENFORCEABLE at the one
-# irreversible governed action: nothing merges onto the default branch while the
-# hooks/agents/skills actually in effect are out of sync with the repo. `--check` is
-# pure by construction (scripts/install.sh) and touches nothing.
+# silently drains with retired agents, superseded hooks and already-fixed bugs.
+# This gate makes currency ENFORCEABLE at the one irreversible governed action.
+#
+# WHAT IT IS AND IS NOT. A guard against ACCIDENTAL staleness, not an adversarial
+# boundary. It compares against the LOCAL refs/remotes/origin/<default> and never
+# fetches; that ref can be moved by anyone who can write the repository
+# (`git update-ref`, a local `git fetch . X:refs/remotes/origin/main`,
+# symbolic-ref on origin/HEAD, init.defaultBranch). queue.sh fetches before it
+# lands, so the real merge target is still right — a moved ref fools this gate,
+# not the merge.
+#
+# WHAT IS JUDGED (AB#698 / REQ-710):
+#   * the PROJECTION SOURCE is derived from this hook's own resolved path by
+#     STRUCTURE: it must end in /home/hooks/gate-runtime-currency.sh, the prefix is
+#     the source, and git must agree that prefix is a checkout's top. A git
+#     directory planted further down (<src>/home/.git) cannot move it;
+#   * BARE SHAPE ONLY. A detected integrate is allowed only when the WHOLE
+#     command is `[PREFIX=VALUE …] [bash|sh] <path>/queue.sh integrate
+#     [args]` — no separators, pipes, background, groups, substitutions,
+#     comments, line continuations, cd/pushd/popd or command wrappers (env -C,
+#     exec, …). A PREFIX may only be one of the queue's INERT tuning settings —
+#     FORGE_QUEUE_CONTAINMENT, FORGE_QUEUE_MAX_BATCH, FORGE_QUEUE_LOCK_TRIES —
+#     none of which, AS A PREFIX, moves the merged repository, the forge target
+#     or the gate that runs — a claim about these prefixes only, not about the
+#     forge configuration they run under (DEFERRED: AB#726) —
+#     (FORGE_QUEUE_CONTAINMENT can weaken the gate's isolation, which
+#     queue.sh validates, announces and records), with no `$` or backtick in its
+#     value. Every other name is refused: GIT_*, BASH_ENV, ENV, PATH, HOME,
+#     CDPATH, IFS, LD_*/DYLD_*, and the steering FORGE_* settings (FORGE_CONFIG,
+#     FORGE_REMOTE, FORGE_PLATFORM, FORGE_GITHUB_*, FORGE_AZDO_*,
+#     FORGE_QUEUE_GATE*, FORGE_QUEUE_MERGE_BUILDER, FORGE_QUEUE_STATE,
+#     FORGE_QUEUE_REPO, FORGE_QUEUE_BASE*). EVERY integrate the gate allows
+#     answers permissionDecision "ask" (naming any prefix as name=value, and
+#     flagging a containment that weakens gate isolation): the settings'
+#     permissions.ask entries match on the literal command's prefix, which an
+#     inline PREFIX=, a launcher or an absolute path changes.
+#     The hook does NOT follow `cd`: a shell tokenizer cannot do so faithfully
+#     (subshells, groups, `&`, `cd lnk && cd ..` resolving logically), so any
+#     other shape is refused with "integrate must run as its own command, from
+#     the repository directory (cd in a separate Bash call)" — and no Operator
+#     authorization applies to that refusal;
+#   * the repository judged is the SESSION CWD's (queue.sh merges the repository
+#     of the directory it runs in, _queue_repo_root). The queue.sh path is resolved
+#     against that cwd, without CDPATH or expansion, and must lie in the same
+#     repository; otherwise the command is refused. If that repository is a
+#     harness checkout (hook_is_harness: this gate's file on its default branch),
+#     the runtime must be current against it;
+#   * the judgment is hook_runtime_currency (lib.sh), shared with the drain's
+#     resume preflight. It EXECUTES NOTHING from either repository — no install.sh,
+#     no git hook, filter, fsmonitor or other config-named command: the hook runs
+#     outside the sandbox and the source can be the very tree the agent edits.
+#     Rendered-settings drift and the other `install.sh --check` invariants are
+#     outside it; the drain preflight still runs --check.
 #
 # Scope: the integrate (merge-to-main) call only — the irreversible step, and a rare
-# one, so running `--check` here costs nothing on the hot path. It is NOT wired to
-# claim_item: a claim is reversible (the item returns to New), and gating every claim
-# would run --check constantly for far less benefit.
+# one. It is NOT wired to claim_item: a claim is reversible.
 #
-# PARSING: the whole command goes through hook_tokenize (lib.sh) exactly once —
-# quote-aware, so `bash "scripts/forge/queue.sh" integrate` and
-# `bash scripts/forge/queue.sh integrate` are recognised identically, and a mere
-# mention of the word "integrate" in some other command's string argument is not.
-# Each sub-command (split on && || ; | &) is judged on its own.
+# THE BYPASS (AB#698 / REQ-711) is a single-use authorization FILE the Operator
+# creates in their own terminal — never an environment variable (an inline
+# `CLAUDE_GATE_OVERRIDE=1 cmd` never reaches a hook, and is not honoured here):
+#   {"gate":"runtime-currency","repo":"<toplevel>","reason":"<non-empty>",
+#    "expires":"YYYY-MM-DDTHH:MM:SSZ"}                  ($HOME/.claude/gate-override.json)
+#   * CONSUMED ON FIRST SIGHT: on any real integrate INVOCATION (a word ending
+#     in queue.sh, in command position, IMMEDIATELY followed by the word
+#     `integrate`; a mere mention — a grep,
+#     a commit message — never consumes it) — stale or current, honoured or
+#     not, symlink or regular file — it is renamed away (rename never follows a
+#     symlink) and deleted, and that is logged (best-effort: only an HONOURED
+#     bypass requires its record — see below). So an authorization created while
+#     the runtime was current cannot linger and cover a later stale merge.
+#   * honoured only when, read from the claimed file: it is a regular file of at
+#     most 4 KB, the gate matches, "repo" is the repository being merged, the
+#     reason is non-empty, the expiry is in the future and at most 30 minutes
+#     ahead — AND the command is exactly ONE simple integrate (no separator, no
+#     loop or conditional keyword, no command or process substitution), so one
+#     authorization admits one integrate invocation. That invocation may still
+#     land every entry queued at the time; the queue, not this gate, decides that;
+#   * honouring REQUIRES the record: the override is written to the gate log with
+#     hook_log_event_checked and refused if it cannot be verified there;
+#   * an honoured bypass answers permissionDecision "ask" with the Operator's
+#     reason, so a human confirms the merge whatever spelling of integrate it uses.
+#
+# WHO CAN CREATE IT. The agent is kept from writing it by:
+#   1. permissions.deny Write/Edit(//**/.claude/gate-override.json), plus a
+#      symlink-resolving check in gate-tracked-edit.sh — the file tools;
+#   2. the OS sandbox: sandbox.filesystem.allowWrite grants nothing under
+#      ~/.claude except the evidence log;
+#   3. the guard below: any Bash command naming `gate-override` is refused.
+# RESIDUAL (stated, not hidden): layer 3 is a text scan. Shell expansion
+# (`gate-o{verride,}`, a variable assembled in pieces) and nested interpreters
+# (`python -c` building the name) defeat it — the AB#649 class. And a Bash call
+# that runs OUTSIDE the sandbox — approved by the Operator, or by the auto-mode
+# classifier — meets only that scan, since permissions.allow includes Bash(*).
+# DEFERRED: AB#720 scopes that; this gate cannot.
+# COST BOUND: a hook the harness kills on its timeout lets the command through,
+# so the work is bounded BEFORE tokenizing: one external pass drops any command
+# whose text (quotes, backslashes and newlines removed) never spells `queue`,
+# and a command that does and is over 16 KB is refused ("split it"). Below that
+# cap every loop is linear on /bin/bash 3.2 and bash 5 alike, with a deadline
+# that denies. A path that never spells the letters — an ANSI-C `$'\x71…'`
+# path, a glob such as `q*.sh` — passes the pre-filter unseen (DEFERRED: AB#649).
+# BLIND SPOT: an integrate hidden in `bash -c '…'`, `eval`, a shell function or
+# an alias, reached through shell expansion or globbing INSIDE the queue.sh path
+# word (`que?e.sh`, `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), or run through
+# `find -exec/-execdir` or `parallel`, is not detected at all, so it is not
+# gated — DEFERRED: AB#649.
+# ALSO OUT OF SCOPE HERE — DEFERRED: AB#721: rendered-settings drift at merge
+# time; a stall watchdog for this hook; surfacing `override-unused` in /retro; a
+# count guard and a cmp on the sandbox allowWrite list; tamper-evidence wording
+# for the log. (Environment prefixes on the integrate are NOT deferred: only the
+# three inert queue settings are accepted — see _simple_integrate.)
 #
 # Contract (Claude Code PreToolUse):
 #   stdin  — {"tool_name":"Bash","tool_input":{"command":"…"},"cwd":"…"}
-#   exit 0 — allow; exit 2 — deny, with the reason on stderr.
-#
-# Escape hatch: CLAUDE_GATE_OVERRIDE=1 allows — and records — the operation.
+#   exit 0 — allow: stdout EMPTY (normal permission flow) or, for an honoured
+#            bypass, a permissionDecision "ask";
+#   exit 2 — deny, with the reason on stderr.
 
 set -uo pipefail
 
@@ -35,93 +129,571 @@ HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091  # sibling helper, resolved at runtime
 . "$HOOK_DIR/lib.sh"
 
+HOOK_NAME='gate-runtime-currency'
+OVERRIDE_GATE='runtime-currency'
+OVERRIDE_MAX_SECS=1800
+OVERRIDE_MAX_BYTES=4096
+OVERRIDE_FILE="${HOME:-}/.claude/gate-override.json"
+
 input="$(cat)"
 
-hook_require_jq gate-runtime-currency || exit 0
+hook_require_jq "$HOOK_NAME" || exit 0
 
 cmd="$(hook_json_str "$input" '.tool_input.command')"
 [ -n "$cmd" ] || exit 0
 
 # The command runs in the Bash tool's live cwd (which a prior `cd` may have moved),
-# carried as .cwd — not the hook process's own $PWD. Same reasoning as
-# guard-default-branch.sh.
+# carried as .cwd — not the hook process's own $PWD.
 cwd="$(hook_json_str "$input" '.cwd')"
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 
-# Tokenize once and look for a `queue.sh` command token whose first POSITIONAL
-# argument (flags skipped) is `integrate`, before any command separator. A token is
-# a queue.sh invocation when its basename is queue.sh — covering an absolute path, a
-# repo-relative path, or a bare name.
-# hook_tokenize populates the global HOOK_TOKENS[] array (it does not print) —
-# same consumption as guard-default-branch.sh.
+# A deadline that fails CLOSED: past it, deny rather than risk being killed by the
+# harness's hook timeout (a killed hook lets the command through). Checked after
+# detection, before and inside every long loop.
+HOOK_DEADLINE_SECS="${HOOK_DEADLINE_SECS:-30}"
+_deadline_check() {
+  if [ "$SECONDS" -ge "$HOOK_DEADLINE_SECS" ]; then
+    hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
+    echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
+    exit 2
+  fi
+}
+
+# --- 1. the agent may not touch the override file -----------------------------
+# Refuse any command whose text, with every quote, backslash and newline removed
+# (so `gate-over"ride"` and a backslash-newline inside the word are the same
+# word), contains `gate-override`, in any letter case (the default macOS
+# filesystem is case-insensitive: Gate-Override.json IS the file). Deliberately
+# broad: reads, searches and prose mentions are refused too, because every
+# narrower rule was evaded (an unspaced `open('…')`, a token that merely starts
+# with the name). One external O(n) pass, no tokenizing. What it cannot see is in
+# the header.
+if printf '%s' "$cmd" | tr -d '\047\042\134\n' | LC_ALL=C grep -qi 'gate-override'; then
+  reason="a Bash command naming the runtime-currency override file — only the Operator creates that authorization, in their own terminal, never the agent (AB#698)"
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$OVERRIDE_FILE" "$reason" "$cmd"
+  cat >&2 <<EOF
+BLOCKED: $reason
+
+The bypass of the runtime-currency gate is an Operator decision. It does not
+become one because the agent wrote the file. If a bypass is warranted, stop and
+ask the Operator; they create it themselves, outside this session.
+
+(This refuses ANY command containing that name, reads and searches included.
+To search code for it, use a pattern that is not the literal name, e.g.
+'gate-overr[i]de'; for a commit message naming it, use git commit -F <file>.)
+EOF
+  exit 2
+fi
+
+# --- PRE-FILTER: bound the work before any tokenizing ---------------------------
+# A hook the harness kills on its timeout lets the command through, and the
+# tokenizer's cost grows with the command. So, in ONE external O(n) pass: delete
+# every quote, backslash and newline from the raw command and look for the
+# letters `queue`, in any case.
+#   * absent  -> not an integrate: exit 0 without tokenizing. An integrate whose
+#     path never spells those letters literally — an ANSI-C `$'\x71…'` path, a
+#     glob such as `q*.sh` — is the documented path-word residual
+#     (DEFERRED: AB#649), not something this filter could see anyway;
+#   * present and the command is over 16 KB -> REFUSED: a command mentioning
+#     queue.sh is never large enough to need judging slowly; split it.
+HOOK_MAX_QUEUE_CMD_BYTES=16384
+if ! printf '%s' "$cmd" | tr -d '\047\042\134\n' | LC_ALL=C grep -qi 'queue'; then
+  exit 0
+fi
+_bytes="$(printf '%s' "$cmd" | wc -c | tr -d ' ')"
+if [ "${_bytes:-0}" -gt "$HOOK_MAX_QUEUE_CMD_BYTES" ]; then
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "a command mentioning queue.sh over 16 KB ($_bytes bytes) is refused; split it" ""
+  echo "BLOCKED: a command mentioning queue.sh over 16 KB ($_bytes bytes) is refused; split it. Run any integrate as its own short command." >&2
+  exit 2
+fi
+_stripped="$(printf '%s' "$cmd" | tr -d '\047\042\134\n')"
+
+# PARSING: the whole command goes through hook_tokenize (lib.sh) exactly once —
+# quote-aware, so `bash "scripts/forge/queue.sh" integrate` and
+# `bash scripts/forge/queue.sh integrate` are recognised identically.
 hook_tokenize "$cmd"
 tokens=( ${HOOK_TOKENS[@]+"${HOOK_TOKENS[@]}"} )
 
-_is_integrate=0
-_qtok=""
-_n=${#tokens[@]}
-_i=0
-while [ "$_i" -lt "$_n" ]; do
-  case "${tokens[$_i]}" in
-    */queue.sh|queue.sh)
-      _j=$((_i + 1))
-      while [ "$_j" -lt "$_n" ]; do
-        case "${tokens[$_j]}" in
-          '&&'|'||'|';'|'|'|'&') break ;;   # end of this sub-command
-          -*) _j=$((_j + 1)); continue ;;    # skip flags/options
-          integrate) _is_integrate=1; _qtok="${tokens[$_i]}"; break ;;
-          *) break ;;                         # first positional is not `integrate`
-        esac
-      done
+# --- 2. might this be the merge-to-main call? ---------------------------------
+# Detection is deliberately BROAD: a command that might integrate either has the
+# bare shape below or is refused. Over-detecting costs a refusal; under-detecting
+# costs the gate. Matching ignores letter case (the default macOS filesystem
+# makes QUEUE.sh the same file). A command counts when
+#   * its raw text, its quote-removed words, or its text with every quote,
+#     backslash and newline removed contain `queue.sh` followed later by
+#     `integrate` — which also catches a backslash-newline anywhere (even inside
+#     the path word), a `bash -c "…"` string, a `$( … )` or backticks, and a
+#     second integrate; or
+#   * a word ending in queue.sh IN COMMAND POSITION has a verb slot assembled at
+#     run time: an expansion (`$V`, `$'…'`), a backtick, a glob or `{}` there, or
+#     no verb at all with an `xargs` in the command to supply one. (Outside
+#     command position — `cp queue.sh $X/`, `shellcheck queue.sh *.sh` — a `$` or
+#     glob after it is just an argument.)
+# COMMAND POSITION: the first word; after a separator; after a list-starting
+# keyword (then, do, else, elif, if, while, until, !, time, {, ( ) or a `case`
+# arm's `pat)`; after NAME=VALUE words; and after a launcher or wrapper — bash,
+# sh, xargs, nohup, env, command, exec, nice, sudo, caffeinate, timeout, coproc —
+# together with its flags, a short flag's argument (`nice -n 5`, `env -C dir`)
+# and a numeric argument (`timeout 5`).
+# NOT seen (DEFERRED: AB#649): an integrate reached through a name that is not a
+# literal queue.sh word — a symlink, alias, function, an `eval` of assembled
+# text, shell expansion or globbing INSIDE the path word (`que?e.sh`,
+# `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), `find -exec/-execdir`, `parallel`.
+#
+# COST: below the 16 KB cap, linear on every bash, /bin/bash 3.2 included — one
+# `for` pass over the tokens with lookbehind state (never `${tokens[$i]}`, which
+# walks the array from its head on bash 3.2), one `awk index()` pass over the
+# text, no pattern with two `*` against the whole command, and the fail-closed
+# deadline inside the loop.
+_QP='[Qq][Uu][Ee][Uu][Ee].[Ss][Hh]'
+_IP='[Ii][Nn][Tt][Ee][Gg][Rr][Aa][Tt][Ee]'
+printf -v _joined '%s ' ${tokens[@]+"${tokens[@]}"}
+# shellcheck disable=SC2254  # the pattern is the case-insensitive spelling, by design
+case "$cmd $_joined $_stripped" in
+  *$_QP*) ;;
+  *) exit 0 ;;                        # `queue` but never `queue.sh`: not the queue
+esac
+_detected=0
+if printf '%s\001%s\001%s' "$cmd" "$_joined" "$_stripped" | LC_ALL=C awk 'BEGIN { RS = "\001"; f = 0 }
+     { l = tolower($0); i = index(l, "queue.sh")
+       if (i > 0 && index(substr(l, i + 8), "integrate") > 0) f = 1 }
+     END { exit f ? 0 : 1 }'; then
+  _detected=1
+fi
+# ONE forward pass over the tokens. _real: a word ending in queue.sh, IN COMMAND
+# POSITION, whose VERY NEXT word is `integrate` — exactly how queue.sh dispatches
+# it. Only a real invocation may consume the Operator's authorization; a grep
+# (`grep -rn queue.sh integrate`), a commit message, `ls queue.sh && echo
+# integrate` never does. The verb slot is judged one token LATER (lookbehind).
+_real=0
+_xargs=0
+_noverb=0
+_cp=1          # is the current token in command position?
+_launch=0      # inside a launcher/wrapper's own words (flags, args)?
+_argnext=0     # the next token is a launcher short flag's argument
+_casew=0       # saw `case`, waiting for `in`
+_inarms=0      # inside a case's arms
+_pq=0          # the previous token was a queue.sh word …
+_pq_cp=0       # … in command position
+_cnt=0
+for _t in ${tokens[@]+"${tokens[@]}"}; do
+  _cnt=$((_cnt + 1))
+  [ $((_cnt % 1000)) -ne 0 ] || _deadline_check
+  # the verb slot of a queue.sh word seen just before
+  if [ "$_pq" -eq 1 ]; then
+    # shellcheck disable=SC2254
+    case "$_t" in $_IP) _detected=1; [ "$_pq_cp" -eq 1 ] && _real=1 ;; esac
+    if [ "$_pq_cp" -eq 1 ]; then
+      case "$_t" in
+        '&&'|'||'|';'|'|'|'&') _noverb=1 ;;
+        *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) _detected=1 ;;
+      esac
+    fi
+    _pq=0
+  fi
+  _is_cp=$_cp
+  case "$_t" in xargs|*/xargs) _xargs=1 ;; esac
+  # shellcheck disable=SC2254
+  case "$_t" in *$_QP) _pq=1; _pq_cp=$_is_cp ;; esac
+  # where does the NEXT token stand?
+  case "$_t" in
+    '&&'|'||'|';'|'|'|'&') _cp=1; _launch=0; _argnext=0 ;;
+    'then'|'do'|'else'|'elif'|'if'|'while'|'until'|'!'|'time'|'{'|'(')
+      _cp=1; _launch=0; _argnext=0 ;;
+    'case') _casew=1; _cp=0; _launch=0; _argnext=0 ;;
+    'esac') _inarms=0; _cp=0; _launch=0; _argnext=0 ;;
+    *)
+      if [ "$_casew" -eq 1 ] && [ "$_t" = in ]; then
+        _casew=0; _inarms=1; _cp=0
+      elif [ "$_inarms" -eq 1 ] && [ "${_t%)}" != "$_t" ]; then
+        _cp=1; _launch=0; _argnext=0          # a case arm's `pat)`: its body is a command
+      elif [ "$_is_cp" -eq 1 ]; then
+        if [ "$_argnext" -eq 1 ]; then
+          _argnext=0; _cp=1                   # a launcher short flag's argument
+        else
+          case "$_t" in
+            [A-Za-z_]*=*) _cp=1 ;;
+            bash|sh|/bin/bash|/bin/sh|/usr/bin/bash|xargs|*/xargs|nohup|env|*/env|command|exec|nice|sudo|caffeinate|timeout|coproc)
+              _cp=1; _launch=1 ;;
+            -*)
+              if [ "$_launch" -eq 1 ]; then
+                _cp=1
+                case "$_t" in -?) _argnext=1 ;; esac
+              else
+                _cp=0
+              fi ;;
+            [0-9]*) if [ "$_launch" -eq 1 ]; then _cp=1; else _cp=0; fi ;;
+            *) _cp=0; _launch=0 ;;
+          esac
+        fi
+      else
+        _cp=0; _launch=0; _argnext=0
+      fi
       ;;
   esac
-  [ "$_is_integrate" -eq 1 ] && break
-  _i=$((_i + 1))
 done
+if [ "$_pq" -eq 1 ] && [ "$_pq_cp" -eq 1 ]; then _noverb=1; fi
+[ "$_noverb" -eq 1 ] && [ "$_xargs" -eq 1 ] && _detected=1
+[ "$_detected" -eq 1 ] || exit 0
+_deadline_check
 
-[ "$_is_integrate" -eq 1 ] || exit 0   # not a merge-to-main call — nothing to gate
+# _simple_integrate — is the WHOLE command exactly one bare
+#   [PREFIX=VALUE …] [bash|sh] <path>/queue.sh integrate [args …]
+# ? The one parser for "the bare shape": the gate requires it of every detected
+# integrate, and the Operator's authorization covers only it. Sets _qtok, and
+# _prefixes (the accepted prefixes as name=value, space-separated).
+# A PREFIX is allowed only from _INERT_PREFIXES (see the header for why each is
+# inert) and only with a value without `$` or backticks.
+# Refused: separators (&& || ; | &), a newline (so a backslash-newline), a
+# comment (#), $( ) / backticks / <( ) / >( ), groups and brackets, shell
+# keywords, cd/pushd/popd and every command-running builtin or wrapper
+# (env, command, builtin, exec, eval, source, xargs, time, nohup, sudo, …),
+# any launcher flag, a flag between queue.sh and integrate, a second queue.sh
+# word or a second `integrate`. Index-free `for` loops only (see COST above).
+_qtok=""
+_prefixes=""
+_INERT_PREFIXES=' FORGE_QUEUE_CONTAINMENT FORGE_QUEUE_MAX_BATCH FORGE_QUEUE_LOCK_TRIES '
+_simple_integrate() {
+  local t c=0 nq=0 phase=pre name cnt=0
+  _prefixes=""
+  _qtok=""
+  _deadline_check
+  # shellcheck disable=SC2016  # literal $( and backtick are what is matched
+  case "$cmd" in *'$('*|*'`'*|*'<('*|*'>('*|*'
+'*) return 1 ;; esac
+  for t in ${tokens[@]+"${tokens[@]}"}; do
+    cnt=$((cnt + 1))
+    [ $((cnt % 1000)) -ne 0 ] || _deadline_check
+    case "$t" in
+      '&&'|'||'|';'|'|'|'&') return 1 ;;
+      'for'|'while'|'until'|'if'|'then'|'else'|'elif'|'fi'|'do'|'done') return 1 ;;
+      'case'|'esac'|'select'|'function'|'!'|'#'*) return 1 ;;
+      '('*|'{'*|*')'|*'}') return 1 ;;
+      cd|pushd|popd|env|command|builtin|exec|eval|source|.|xargs|time|coproc|nohup|sudo|nice|timeout|caffeinate) return 1 ;;
+      integrate) c=$((c + 1)) ;;
+    esac
+    case "$t" in
+      */queue.sh|queue.sh) nq=$((nq + 1)) ;;
+      *queue.sh*) return 1 ;;
+    esac
+  done
+  [ "$c" -eq 1 ] && [ "$nq" -eq 1 ] || return 1
+  for t in ${tokens[@]+"${tokens[@]}"}; do
+    case "$phase" in
+      pre)
+        case "$t" in
+          */queue.sh|queue.sh) _qtok="$t"; phase=q ;;
+          bash|sh|/bin/bash|/bin/sh|/usr/bin/bash) phase=launched ;;
+          *=*)
+            # Only the queue's inert tuning settings. Every other name — GIT_*,
+            # BASH_ENV, ENV, PATH, HOME, CDPATH, SHELLOPTS, BASHOPTS, IFS, LD_*,
+            # DYLD_*, and the steering FORGE_* settings — can change which
+            # repository queue.sh merges, where it lands, or which gate it runs.
+            # And no expansion in the value.
+            name="${t%%=*}"
+            case "$_INERT_PREFIXES" in *" $name "*) ;; *) return 1 ;; esac
+            case "${t#*=}" in *'$'*|*'`'*) return 1 ;; esac
+            _prefixes="$_prefixes${_prefixes:+ }$t"
+            ;;
+          *) return 1 ;;
+        esac ;;
+      launched)
+        case "$t" in */queue.sh|queue.sh) _qtok="$t"; phase=q ;; *) return 1 ;; esac ;;
+      q)
+        # `integrate` is the VERY NEXT word, exactly as queue.sh dispatches it: a
+        # flag in between (`queue.sh -x integrate`) is not the bare shape.
+        [ "$t" = integrate ] || return 1
+        phase=args ;;
+      args) ;;
+    esac
+  done
+  [ "$phase" = args ]
+}
 
-# Resolve the repo whose queue.sh is ACTUALLY being run — from the queue.sh token's
-# own directory, NOT the command's cwd. The gate's job is to check the runtime of the
-# harness whose integrate is executing; keying on cwd would let a session whose cwd
-# happens to sit in a hostile repo make THIS hook execute that repo's install.sh even
-# when the integrate targets a trusted queue.sh elsewhere (AB#629 security review,
-# Case B — the only new code-execution surface this gate could add). The token's dir
-# is resolved against the command's cwd; a bare `queue.sh` (on PATH) falls back to cwd.
-_qdir=""
-case "$_qtok" in
-  queue.sh) _qdir="$cwd" ;;
-  /*)       _qdir="$(dirname -- "$_qtok")" ;;
-  *)        _qdir="$cwd/$(dirname -- "$_qtok")" ;;
-esac
-top="$(git -C "$_qdir" rev-parse --show-toplevel 2>/dev/null)" || exit 0
-[ -n "$top" ] || exit 0
-# Only this harness has a projecting installer; elsewhere there is nothing to check.
-[ -f "$top/scripts/install.sh" ] || exit 0
+# --- 3. the repository: the session cwd's, and the queue.sh path must be in it -
+# queue.sh merges the repository of the directory it runs in (_queue_repo_root),
+# and in the bare shape that is the session cwd from the hook input — the hook
+# no longer follows `cd` at all (a shell tokenizer cannot do so faithfully:
+# subshells, groups, backgrounding, `cd lnk && cd ..` resolving logically, …).
+# The queue.sh path is resolved against that cwd WITHOUT CDPATH and without any
+# expansion; a path that does not resolve, or that lies in a different
+# repository than the cwd, is refused.
+STRUCT_FIX="integrate must run as its own command, from the repository directory (cd in a separate Bash call)"
+shape_why=""
+merge_top="$(_hook_git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || merge_top=""
+if ! _simple_integrate; then
+  shape_why="this command is not a bare queue.sh integrate — $STRUCT_FIX"
+else
+  # shellcheck disable=SC2088  # a LITERAL leading ~/ in the word is what is matched
+  case "$_qtok" in
+    *'$'*|*'`'*|*'*'*|*'?'*|*'['*) _qdir="" ;;
+    '~/'*) _qdir="${HOME:-}/${_qtok#\~/}"; _qdir="${_qdir%/*}" ;;
+    /*)    _qdir="${_qtok%/*}" ;;
+    */*)   _qdir="$cwd/${_qtok%/*}" ;;
+    *)     _qdir="" ;;                         # a bare `queue.sh`: found via PATH
+  esac
+  tok_top=""
+  if [ -n "$_qdir" ] && [ -d "$_qdir" ]; then
+    tok_top="$(_hook_git -C "$_qdir" rev-parse --show-toplevel 2>/dev/null)" || tok_top=""
+  fi
+  if [ -z "$merge_top" ]; then
+    shape_why="the cwd ($cwd) is not inside a repository — $STRUCT_FIX"
+  elif [ -z "$tok_top" ]; then
+    shape_why="the queue.sh path '$_qtok' does not resolve to a repository — $STRUCT_FIX"
+  elif [ "$tok_top" != "$merge_top" ]; then
+    shape_why="the queue.sh path '$_qtok' belongs to $tok_top, not to the cwd's repository $merge_top — $STRUCT_FIX"
+  fi
+fi
 
-if bash "$top/scripts/install.sh" --check >/dev/null 2>&1; then
+judged=()
+if [ -z "$shape_why" ] && hook_is_harness "$merge_top"; then
+  judged=("$merge_top")
+fi
+
+# --- 4 + 5. the projection source, and the judgment -----------------------------
+verdict=0
+judgment=""
+src=""
+if [ -n "$shape_why" ]; then
+  verdict=2
+  judgment="$shape_why"
+elif [ "${#judged[@]}" -gt 0 ]; then
+  _self="$(hook_abs_path "${BASH_SOURCE[0]}")" || _self=""
+  case "$_self" in
+    */"$HOOK_HARNESS_MARKER") src="${_self%/"$HOOK_HARNESS_MARKER"}" ;;
+  esac
+  if [ -n "$src" ]; then
+    _t="$(_hook_git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || _t=""
+    [ "$_t" = "$src" ] || src=""
+  fi
+  if [ -z "$src" ]; then
+    verdict=2
+    judgment="runtime currency could not be determined: this hook (${_self:-unresolved}) is not <checkout>/$HOOK_HARNESS_MARKER of a git checkout, so its projection source is unknown"
+  else
+    for _r in ${judged[@]+"${judged[@]}"}; do
+      hook_runtime_currency "$src" "$_r"
+      _v=$?
+      if [ "$_v" -ne 0 ]; then
+        judgment="$judgment${judgment:+ ; }$HOOK_CURRENCY_REASON"
+        [ "$_v" -gt "$verdict" ] && verdict=$_v
+      fi
+    done
+  fi
+fi
+
+# --- 6. the Operator's single-use authorization -------------------------------
+# _utc_epoch <YYYY-MM-DDTHH:MM:SSZ> — seconds since the epoch, in pure bash
+# arithmetic (days-from-civil). Not `date -d`/`date -j -f` (GNU/BSD split) and not
+# jq's fromdateiso8601, which is off by an hour under DST with jq 1.6 on macOS.
+_utc_epoch() {
+  local re='^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z$'
+  local y m d hh mi ss era yoe mp doy doe
+  [[ "$1" =~ $re ]] || return 1
+  y=$((10#${BASH_REMATCH[1]})); m=$((10#${BASH_REMATCH[2]})); d=$((10#${BASH_REMATCH[3]}))
+  hh=$((10#${BASH_REMATCH[4]})); mi=$((10#${BASH_REMATCH[5]})); ss=$((10#${BASH_REMATCH[6]}))
+  if [ "$m" -lt 1 ] || [ "$m" -gt 12 ] || [ "$d" -lt 1 ] || [ "$d" -gt 31 ] ||
+     [ "$hh" -gt 23 ] || [ "$mi" -gt 59 ] || [ "$ss" -gt 60 ]; then
+    return 1
+  fi
+  if [ "$m" -le 2 ]; then y=$((y - 1)); fi
+  era=$((y / 400)); yoe=$((y - era * 400))
+  mp=$(((m + 9) % 12))
+  doy=$(((153 * mp + 2) / 5 + d - 1))
+  doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+  printf '%s' $(((era * 146097 + doe - 719468) * 86400 + hh * 3600 + mi * 60 + ss))
+}
+
+# _consume_override — on a REAL integrate invocation (_real): claim whatever sits
+# at the override path by rename (never follows a symlink; of two concurrent
+# integrations only one rename succeeds), judge it ONLY from the claimed entry,
+# delete it. Sets ov_status none|ok|refused, ov_why, ov_reason, and
+# ov_shape_spent=1 when an otherwise VALID authorization was refused only
+# because the command was not the bare shape (so the Operator can be told).
+ov_status=none
+ov_why=""
+ov_reason=""
+ov_shape_spent=0
+_consume_override() {
+  local f="$OVERRIDE_FILE" claimed gate repo expires exp now size want
+  [ -n "${HOME:-}" ] || return 0
+  [ -e "$f" ] || [ -L "$f" ] || return 0
+  ov_status=refused
+  claimed="$f.claimed.$$"
+  if ! mv -f "$f" "$claimed" 2>/dev/null; then
+    ov_why="override file could not be consumed"
+    return 0
+  fi
+  if [ -L "$claimed" ] || [ ! -f "$claimed" ]; then
+    # A symlink is unlinked, not followed; a FIFO or socket is never opened (it
+    # could hang the hook); a directory cannot be unlinked and is left behind
+    # under the claimed name. Either way the authorization is refused.
+    rm -f "$claimed" 2>/dev/null
+    ov_why="override file is not a regular file"
+    return 0
+  fi
+  size="$(wc -c <"$claimed" 2>/dev/null | tr -d ' ')"
+  case "$size" in ''|*[!0-9]*) size=$((OVERRIDE_MAX_BYTES + 1)) ;; esac
+  if [ "$size" -gt "$OVERRIDE_MAX_BYTES" ]; then
+    rm -f "$claimed" 2>/dev/null
+    ov_why="override file is larger than $OVERRIDE_MAX_BYTES bytes"
+    return 0
+  fi
+  if ! gate="$(jq -r 'if type == "object" then (.gate // "") else "" end' "$claimed" 2>/dev/null)"; then
+    rm -f "$claimed" 2>/dev/null
+    ov_why="override file is malformed (not valid JSON)"
+    return 0
+  fi
+  repo="$(jq -r '.repo | if type == "string" then . else "" end' "$claimed" 2>/dev/null)" || repo=""
+  ov_reason="$(jq -r '.reason | if type == "string" then . else "" end' "$claimed" 2>/dev/null)" || ov_reason=""
+  expires="$(jq -r '.expires | if type == "string" then . else "" end' "$claimed" 2>/dev/null)" || expires=""
+  rm -f "$claimed" 2>/dev/null
+  if [ "$gate" != "$OVERRIDE_GATE" ]; then
+    ov_why="override file is for gate '${gate:-<none>}', not '$OVERRIDE_GATE'"
+    return 0
+  fi
+  if [ -z "$repo" ]; then
+    ov_why="override file names no \"repo\""
+    return 0
+  fi
+  want="$(hook_abs_path "$merge_top" 2>/dev/null)" || want="$merge_top"
+  repo="$(hook_abs_path "$repo" 2>/dev/null)" || repo=""
+  if [ -z "$merge_top" ] || [ "$repo" != "$want" ]; then
+    ov_why="override file is for repo '$repo', not the repo being merged ('${merge_top:-<none>}')"
+    return 0
+  fi
+  if [ -z "${ov_reason//[[:space:]]/}" ]; then
+    ov_why="override file is malformed (empty \"reason\")"
+    return 0
+  fi
+  if ! exp="$(_utc_epoch "$expires")"; then
+    ov_why="override file is malformed (\"expires\" is not YYYY-MM-DDTHH:MM:SSZ)"
+    return 0
+  fi
+  now="$(date -u +%s 2>/dev/null)" || now=""
+  case "$now" in ''|*[!0-9]*) ov_why="the current time could not be read"; return 0 ;; esac
+  if [ "$exp" -le "$now" ]; then
+    ov_why="override expired at $expires"
+    return 0
+  fi
+  if [ $((exp - now)) -gt "$OVERRIDE_MAX_SECS" ]; then
+    ov_why="override expiry $expires is more than $((OVERRIDE_MAX_SECS / 60)) minutes ahead"
+    return 0
+  fi
+  if ! _simple_integrate; then
+    ov_why="an authorization covers exactly ONE simple integrate command (no separators, loops, conditionals or substitutions)"
+    ov_shape_spent=1
+    return 0
+  fi
+  ov_status=ok
+}
+# A mention (a grep, a commit message) is refused below but never consumes it.
+[ "$_real" -eq 1 ] && _consume_override
+
+_log_path="${merge_top:-${src:-$cwd}}"
+
+if [ -n "$shape_why" ]; then
+  # A shape or repository-identity refusal: no authorization can apply, because
+  # the hook cannot say which repository the command would merge.
+  reason="$shape_why"
+  [ "$ov_status" = refused ] && reason="[override refused: $ov_why] $shape_why"
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$_log_path" "$reason" "$cmd"
+  cat >&2 <<EOF
+BLOCKED: refusing the merge onto the default branch — $reason
+
+Run the integrate as its own Bash call, from the repository directory:
+
+  cd <the repository or worktree being merged>     # one Bash call
+  bash scripts/forge/queue.sh integrate             # the next, on its own
+
+Nothing else in that second call: no &&, ;, |, &, ( ) or { } groups, \$( ) or
+backticks, comments or line continuations. A bash/sh launcher is fine, and so
+are the inert prefixes${_INERT_PREFIXES% } (=value, no \$ in it;
+they trigger a confirmation prompt). No other environment prefix is accepted.
+(No Operator authorization applies to this refusal.)
+
+If you are only MENTIONING it (a search, a message), not running it: use
+git commit -F <file>, or a pattern like queue[.]sh.
+EOF
+  if [ "$ov_shape_spent" -eq 1 ]; then
+    cat >&2 <<EOF
+
+NOTE for the Operator: a VALID runtime-currency authorization was present and
+has been CONSUMED by this refused command (it covers one bare integrate only).
+Create a new one after the integrate is re-run as its own command.
+EOF
+  fi
+  exit 2
+fi
+
+if [ "$verdict" -eq 0 ]; then
+  # Current: nothing to bypass. A present authorization was still consumed, so
+  # it cannot linger into a later stale merge — say so.
+  if [ "$ov_status" != none ]; then
+    hook_log_event override-unused "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
+      "repo $_log_path: authorization consumed unused (runtime current${ov_why:+; $ov_why})" "$cmd"
+  fi
+  # EVERY allowed integrate asks the human here, so the confirmation no longer
+  # depends on the settings' permissions.ask entries matching the literal
+  # command (they match on its prefix, and launchers, paths and inert prefixes
+  # all change it).
+  _deadline_check
+  _ask="Merge onto the default branch: queue.sh integrate for $_log_path"
+  if [ -n "$_prefixes" ]; then
+    _ask="$_ask, with $_prefixes"
+    case " $_prefixes " in
+      *" FORGE_QUEUE_CONTAINMENT=none "*|*" FORGE_QUEUE_CONTAINMENT=throwaway-home "*)
+        _ask="$_ask (weakens gate isolation)" ;;
+    esac
+  fi
+  jq -nc --arg r "$_ask — confirm this merge." \
+    '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
   exit 0
 fi
 
-reason="the installed runtime is STALE — 'scripts/install.sh --check' reports the projection is out of sync with the repo; refusing to merge onto the default branch until it is reconciled (AB#629)"
-if [ "${CLAUDE_GATE_OVERRIDE:-}" = "1" ]; then
-  hook_log_event override gate-runtime-currency "$top" "queue.sh integrate" "$reason" "$cmd"
-  exit 0
+if [ "$ov_status" = ok ]; then
+  if hook_log_event_checked override "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
+       "repo $_log_path: operator override: $ov_reason | bypassed: $judgment" "$cmd"; then
+    echo "NOTE: runtime-currency refusal bypassed ONCE by the Operator's authorization ($ov_reason); it is consumed." >&2
+    jq -nc --arg r "Runtime-currency refusal bypassed by the Operator's single-use authorization for $_log_path: $ov_reason — confirm this merge." \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
+    exit 0
+  fi
+  ov_status=refused
+  ov_why="the bypass could not be recorded in the gate log, and an unrecorded bypass is not honoured"
 fi
-hook_log_event deny gate-runtime-currency "$top" "queue.sh integrate" "$reason" "$cmd"
+
+# The override verdict goes FIRST: the log caps a field at HOOK_LOG_FIELD_MAX, and
+# the judgment (absolute paths) is the long part. Best-effort: this refusal
+# stands whether or not the record lands.
+reason="$judgment"
+[ "$ov_status" = refused ] && reason="[override refused: $ov_why] $judgment"
+hook_log_event deny "$HOOK_NAME" "${src:-$cwd}" "$_log_path" "$reason" "$cmd"
+
+_src_shown="${src:-<unresolved>}"
+_repo_shown="${merge_top:-<the repository being merged>}"
 cat >&2 <<EOF
-BLOCKED: $reason
+BLOCKED: refusing to merge onto the default branch — $reason
 
-See what --check reports, then reconcile and retry:
+The runtime in effect is projected from: $_src_shown
+Bring that checkout level with its default branch (commit or discard what is
+uncommitted there, fast-forward it), re-project, and retry:
 
-  bash scripts/install.sh --check   # shows exactly what is out of sync
-  bash scripts/install.sh           # re-projects hooks/agents/skills/settings
-  bash scripts/install.sh --check   # expect exit 0
+  git -C "$_src_shown" status
+  bash "$_src_shown/scripts/install.sh"           # re-projects hooks/agents/skills/settings
+  bash "$_src_shown/scripts/install.sh" --check   # expect exit 0
 
-(--check also asserts a few non-projection invariants — e.g. secrets.env perms —
-which install.sh will not fix; the first command tells you which it is.)
+(This judges the LOCAL origin/<default> ref, offline: it catches a runtime left
+behind by accident, not a deliberately moved ref; queue.sh fetches before it lands.)
 
-If the runtime genuinely IS current despite --check, re-run with an explicit,
-recorded override:  CLAUDE_GATE_OVERRIDE=1
+A bypass is the OPERATOR's decision, made outside the agent: in their own
+terminal they create a single-use authorization for this repository, valid for
+at most 30 minutes. It is consumed by the next integrate of any kind, admits one
+simple integrate command, and is recorded with its reason:
+
+  jq -n --arg repo "$_repo_shown" --arg r "<why this merge may proceed>" \\
+    '{gate:"runtime-currency", repo:\$repo, reason:\$r, expires:((now+900)|strftime("%Y-%m-%dT%H:%M:%SZ"))}' \\
+    > ~/.claude/gate-override.json
+
+An inline CLAUDE_GATE_OVERRIDE=1 is not honoured by this gate.
 EOF
 exit 2

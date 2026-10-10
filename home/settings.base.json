@@ -29,7 +29,9 @@
       "Write(//**/.claude/hooks/**)",
       "Edit(//**/.claude/hooks/**)",
       "Write(//**/.claude/gate-log.jsonl)",
-      "Edit(//**/.claude/gate-log.jsonl)"
+      "Edit(//**/.claude/gate-log.jsonl)",
+      "Write(//**/.claude/gate-override.json)",
+      "Edit(//**/.claude/gate-override.json)"
     ],
     "ask": [
       "Bash(gh pr merge:*)",

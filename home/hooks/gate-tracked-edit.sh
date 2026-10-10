@@ -95,6 +95,24 @@ if [ "$resolve_rc" -eq 2 ]; then
   exit 2
 fi
 [ "$resolve_rc" -eq 0 ] || exit 0
+
+# The runtime-currency bypass authorization (AB#698 / REQ-711) is the Operator's
+# to create, never the agent's — whatever project, marker or override is in
+# effect. permissions.deny names its literal path; this catches an ALIAS (a
+# symlinked directory on the way to it) because $abs is fully resolved, and a
+# different letter case, which the default macOS filesystem treats as the same
+# file. Not an escape-hatch candidate: CLAUDE_GATE_OVERRIDE does not apply.
+if [ -n "${HOME:-}" ]; then
+  _ovr="$(hook_abs_path "$HOME/.claude")/gate-override.json"
+  if [ "$(printf '%s' "$abs" | tr '[:upper:]' '[:lower:]')" = \
+       "$(printf '%s' "$_ovr" | tr '[:upper:]' '[:lower:]')" ]; then
+    hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
+      "write to the runtime-currency override authorization — only the Operator creates it (AB#698)" "$tool"
+    echo "BLOCKED: '$file' is the runtime-currency override authorization. Only the Operator creates it, in their own terminal — never the agent." >&2
+    exit 2
+  fi
+fi
+
 top="$(hook_git_toplevel "$abs")" || exit 0
 [ -n "$top" ] || exit 0
 

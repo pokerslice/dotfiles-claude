@@ -53,9 +53,13 @@
 # `run` executes in REPO (default: $PWD), which is what lets it be the queue
 # gate — the queue invokes it with the working directory set to the prospective
 # merged tree. The tracked default (scripts/queue-gate.json) already does that
-# from the TRUSTED worktree; an override must do the same, by ABSOLUTE path from
-# your own worktree, never a relative one (which would run the merged tree's own
-# copy of this bar — AB#594 F1, change-flow.md § The integration queue):
+# from the TRUSTED worktree, so nothing needs setting. Overriding the gate
+# (FORGE_QUEUE_GATE) is an OPERATOR step in their own terminal, never an agent's:
+# an export does not persist across the agent's Bash calls, and the
+# runtime-currency hook refuses a gate-steering prefix on the integrate. An
+# override must point at the bar by ABSOLUTE path from your own worktree, never a
+# relative one (which would run the merged tree's own copy of this bar — AB#594
+# F1, change-flow.md § The integration queue):
 #
 #   export FORGE_QUEUE_GATE="bash \"$(git rev-parse --show-toplevel)/scripts/drain/verification-bar.sh\""
 #   bash scripts/forge/queue.sh integrate

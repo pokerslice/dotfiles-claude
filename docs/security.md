@@ -77,6 +77,98 @@ in `home/hooks/`). Limits of what ships:
 Real deny-by-default — a minimal allowlist with least agency — is the top-rung
 target, tracked under **AB#572**. **Status:** Aspirational.
 
+The list also denies Write/Edit of `~/.claude/gate-override.json`, the
+single-use authorization with which the **Operator** — never the agent — lets
+one merge past the runtime-currency gate (`home/hooks/gate-runtime-currency.sh`).
+It is honoured only for that gate and the repository named in it, with a
+non-empty reason, an expiry at most 30 minutes ahead, and for exactly one simple
+`queue.sh integrate` command; it is consumed by the first integrate of any kind,
+honoured or not; an honoured bypass is written to the gate log and verified
+there (refused if it cannot be), and it still asks the human to confirm the
+merge. Records of *refusals* are best-effort: the refusal stands either way.
+
+What keeps the agent from minting it, and exactly how far each layer reaches:
+
+- **File tools** — this deny rule, plus `gate-tracked-edit.sh` refusing a write
+  whose fully resolved path is that file (a symlinked directory alias, or a
+  different letter case on a case-insensitive filesystem).
+- **Sandboxed Bash** — the sandbox write allowlist below grants nothing under
+  `~/.claude` except the gate log, so the OS refuses the write.
+- **Bash, by text** — the hook refuses any command containing `gate-override`
+  in any letter case, quotes removed (reads and searches included).
+
+**Residual.** The text scan does not see a name the shell or an interpreter
+*builds* at run time — brace expansion (`gate-o{verride,}`), a variable
+assembled in pieces, base64, a nested `python -c`. Sandboxed, those still hit
+the OS write refusal. But `permissions.allow` carries `Bash(*)`, so a Bash call
+that runs **outside the sandbox** — approved by the Operator, *or by the
+auto-mode classifier* — meets only the text scan and can write the file.
+`DEFERRED: AB#720` scopes that; nothing here closes it.
+
+**Which merges the gate judges.** A Bash command that names `queue.sh` and,
+later, `integrate` — in any letter case — or that gives a `queue.sh` word in
+command position a verb assembled at run time (`$V`, `$'…'`, a glob, `xargs`)
+is treated as a merge-to-main call. It is allowed only in the **bare shape** —
+`[PREFIX=VALUE …] [bash|sh] <path>/queue.sh integrate [args]`, with `integrate`
+the very next word, the whole command and nothing else — run from the
+repository being merged: the session's working directory is the repository
+judged, and the `queue.sh` path must resolve inside it (no CDPATH, no
+expansion). A PREFIX may only be one of the queue's inert tuning settings —
+`FORGE_QUEUE_CONTAINMENT`, `FORGE_QUEUE_MAX_BATCH`, `FORGE_QUEUE_LOCK_TRIES` —
+with no `$` or backticks in its value. None of them, *as a prefix*, moves the
+merged repository, the forge target or the gate that runs — a claim about these
+prefixes only, not about the forge configuration they run under
+(`DEFERRED: AB#726`) — (`FORGE_QUEUE_CONTAINMENT`
+can weaken the gate's isolation, which `queue.sh` validates, announces and
+records). Every other name is refused: `GIT_*`, `BASH_ENV`, `ENV`, `PATH`,
+`HOME`, `CDPATH`, `IFS`, `LD_*`/`DYLD_*`, and the steering `FORGE_*` settings
+(`FORGE_CONFIG`, `FORGE_REMOTE`, `FORGE_PLATFORM`, `FORGE_GITHUB_*`,
+`FORGE_AZDO_*`, `FORGE_QUEUE_GATE*`, `FORGE_QUEUE_MERGE_BUILDER`,
+`FORGE_QUEUE_STATE`, `FORGE_QUEUE_REPO`, `FORGE_QUEUE_BASE*`,
+`FORGE_QUEUE_BATCHING`). **Every integrate the gate allows asks for human
+confirmation** (`permissionDecision: "ask"`, naming any prefix as name=value and
+flagging a containment that weakens gate isolation), because the settings'
+`permissions.ask` rules match on the literal command's prefix, which a prefix,
+a launcher or an absolute path changes. The gate does **not** follow `cd`;
+every other shape (separators, `&`, pipes, groups, substitutions,
+`cd`/`pushd`/`popd`, `env -C`, comments, line continuations, a flag before
+`integrate`, a second integrate) is refused with "integrate must run as its own
+command, from the repository directory", and no Operator authorization applies
+to that refusal. A mere *mention* (a search, a commit message) is refused the
+same way but never consumes a present authorization. A hook the harness kills
+on its timeout lets the command through, so the work is bounded before any
+tokenizing: one external pass lets through, untouched, any command whose text
+(quotes, backslashes and newlines removed) never spells `queue`; a command that
+does and is over **16 KB** is refused ("split it"); below that cap every loop is
+linear on `/bin/bash` 3.2 and bash 5 alike, with a deadline that denies.
+**Residual:** an integrate reached
+through a name the scan cannot see — a nested interpreter (`bash -c` text
+assembled at run time, `eval`), a shell function, an alias, a symlink not named
+`queue.sh`, shell expansion or globbing inside the path word (`que?e.sh`,
+`queue.s[h]`, `queue.$X`, `$'…\x2esh'`), a path that never spells the letters
+`queue` (an ANSI-C `$'\x71…'` path, a glob such as `q*.sh`, which the
+pre-filter cannot see), `find -exec`/`-execdir`, `parallel` — is not detected at
+all, so it is not gated. `DEFERRED: AB#649`.
+
+The gate itself guards against **accidental** staleness, not an adversary: it
+judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or
+`origin/HEAD`, or `init.defaultBranch`) can be moved by anyone who can write
+the repository. `queue.sh` fetches before it lands, so a moved ref fools the
+gate, not the merge.
+
+**Every guarantee above presupposes that the projection source is not writable
+by the sandboxed agent** — its `home/hooks/` and the other projected link
+targets (`home/agents`, `home/skills`, `scripts/boards`, `scripts/forge`,
+`templates`, `home/CLAUDE.md`). That means the runtime is projected from a
+*separate* clone that the sandbox write-denies. In the same-clone topology —
+the runtime projected from the very checkout the session works in — sandboxed
+Bash can edit the hook code itself, and that code then runs **unsandboxed** as
+a hook; no check inside the hook can defend against its own replacement. The
+effective sandbox write allowlist has also been observed to contain `"*"`
+(AB#719), which, where present, voids the sandbox layer this page relies on.
+`DEFERRED: AB#718` (render a source-write-deny for the projection source).
+`DEFERRED: AB#719` (the `"*"` write grant).
+
 ---
 
 ## Sandboxing: blast-radius containment (REQ-380)
