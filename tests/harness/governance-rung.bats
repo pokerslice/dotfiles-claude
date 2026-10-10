@@ -470,3 +470,548 @@ crit() { jq -r --arg c "$1" '.criteria[] | select(.id == $c) | .status' <<<"$out
   done
   grep -qF 'BATCH_ID="drain-$(date -u' "$REPO_ROOT/home/skills/drain/SKILL.md"
 }
+
+# =============================================================================
+# AB#648 test-writer pass: acknowledgement binding, log trust, hostile input,
+# and each promotion criterion failing on its own.
+# =============================================================================
+
+# nocontrol <string> — success when the string holds no control characters
+# (newlines excepted: stderr is line oriented). Always call as `nocontrol x || false`.
+nocontrol() {
+  local s
+  s="$(printf '%s' "$1" | tr -d '\n')"
+  [ "$(printf '%s' "$s" | tr -d '\000-\037\177' | wc -c)" -eq "$(printf '%s' "$s" | wc -c)" ]
+}
+
+fp_of() { jq -r '.fingerprint' <<<"$output"; }
+
+# --- acknowledgement binding ---------------------------------------------------
+
+@test "REQ-644: a fingerprint minted for a different change does not acknowledge this one" {
+  repo="$(mkrepo "$REGULATED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+
+  setgate "$repo" "$GOVERNED"
+  demote "$repo"; [ "$status" -eq 3 ]
+  first_fp="$(fp_of)"
+
+  # The demotion deepens: the change the operator approved is no longer this one.
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"; [ "$status" -eq 3 ]
+  second_fp="$(fp_of)"
+  [ "$first_fp" != "$second_fp" ]
+
+  demote "$repo" --acknowledge "$first_fp"
+  [ "$status" -eq 3 ]
+  [ "$(verdict)" = demotion ]
+  [[ "$stderr" == *"does not match"* ]] || false
+  [ "$(count_events posture)" -eq 1 ]
+
+  demote "$repo" --acknowledge "$second_fp"
+  [ "$status" -eq 0 ]
+  [ "$(verdict)" = demotion-acknowledged ]
+  [ "$(count_events posture)" -eq 2 ]
+}
+
+@test "REQ-644: the same change in another repository has another fingerprint, and its ack does not carry over" {
+  a="$(mkrepo "$GOVERNED" "https://example.invalid/acme/a")"
+  b="$(mkrepo "$GOVERNED" "https://example.invalid/acme/b")"
+  demote "$a"; [ "$status" -eq 0 ]
+  demote "$b"; [ "$status" -eq 0 ]
+  setgate "$a" "$ADOPTING"
+  setgate "$b" "$ADOPTING"
+  demote "$a"; [ "$status" -eq 3 ]
+  fp_a="$(fp_of)"
+  demote "$b"; [ "$status" -eq 3 ]
+  fp_b="$(fp_of)"
+  [ "$fp_a" != "$fp_b" ]
+
+  demote "$b" --acknowledge "$fp_a"
+  [ "$status" -eq 3 ]
+  [ "$(count_events posture)" -eq 2 ]
+}
+
+@test "REQ-644: an acknowledged demotion advances the baseline exactly once" {
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"; [ "$status" -eq 3 ]
+  fp="$(fp_of)"
+
+  demote "$repo" --acknowledge "$fp"
+  [ "$status" -eq 0 ]
+  [ "$(verdict)" = demotion-acknowledged ]
+  [ "$(count_events posture)" -eq 2 ]
+
+  # Replaying the same acknowledgement finds nothing to acknowledge.
+  demote "$repo" --acknowledge "$fp"
+  [ "$status" -eq 0 ]
+  [ "$(verdict)" = unchanged ]
+  [[ "$stderr" == *"no demotion to acknowledge"* ]] || false
+  [ "$(count_events posture)" -eq 2 ]
+  [ "$(count_events demotion)" -eq 1 ]
+}
+
+@test "REQ-644: a further lowering after an acknowledged demotion is flagged again" {
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"; [ "$status" -eq 3 ]
+  demote "$repo" --acknowledge "$(fp_of)"; [ "$status" -eq 0 ]
+
+  setgate "$repo" '{"governance":"adopting","dials":{"landing":"none"},"protected":["src/**"]}'
+  demote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(verdict)" = demotion ]
+  [ "$(jq -c '[.changes[] | {dial, direction}]' <<<"$output")" = '[{"dial":"landing","direction":"down"}]' ]
+  [ "$(count_events demotion)" -eq 2 ]
+}
+
+@test "REQ-644: a re-demotion after an acknowledged one, a promotion and a second lowering is flagged again" {
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"; [ "$status" -eq 3 ]
+  demote "$repo" --acknowledge "$(fp_of)"; [ "$status" -eq 0 ]
+  setgate "$repo" "$GOVERNED"
+  demote "$repo"; [ "$status" -eq 0 ]
+  [ "$(verdict)" = promotion ]
+
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(verdict)" = demotion ]
+  [[ "$stderr" == *"DEMOTION DETECTED"* ]] || false
+  [ "$(count_events demotion)" -eq 2 ]
+}
+
+# --- the record of a demotion carries no secret and is not skipped --------------
+
+@test "REQ-644: userinfo in the origin URL is never printed, keyed or logged, on any path" {
+  url='https://someone:s3cr3t-token@example.invalid/acme/widget.git'
+  repo="$(mkrepo "$GOVERNED" "$url")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  [[ "$output$stderr" != *"s3cr3t-token"* ]] || false
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"; [ "$status" -eq 3 ]
+  [[ "$output$stderr" != *"s3cr3t-token"* ]] || false
+  fp="$(fp_of)"
+  demote "$repo" --acknowledge "$fp"; [ "$status" -eq 0 ]
+  [[ "$output$stderr" != *"s3cr3t-token"* ]] || false
+  [[ "$output$stderr" != *"someone"* ]] || false
+  [ "$(grep -cF 's3cr3t-token' "$LOG" || true)" -eq 0 ]
+  [ "$(grep -cF 'someone' "$LOG" || true)" -eq 0 ]
+  [ "$(jq -r '.repo_key' <<<"$output")" = "remote:https://example.invalid/acme/widget" ]
+}
+
+@test "REQ-644: a truncated (emptied) log yields an announced baseline, not a silent pass" {
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  : >"$LOG"
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"
+  [ "$status" -eq 0 ]
+  [ "$(verdict)" = baseline ]
+  [[ "$stderr" == *"BASELINE"* ]] || false
+  [[ "$stderr" == *"compared nothing"* ]] || false
+  [ "$(count_events posture)" -eq 1 ]
+}
+
+@test "REQ-644: two origins do not share a baseline, and each is compared with its own" {
+  a="$(mkrepo "$REGULATED" "https://example.invalid/acme/a")"
+  b="$(mkrepo "$ADOPTING" "https://example.invalid/acme/b")"
+  demote "$a"; [ "$status" -eq 0 ]
+  demote "$b"; [ "$status" -eq 0 ]
+  [ "$(count_events posture)" -eq 2 ]
+
+  # a is compared with a's regulated record; b's later, lower record is not it.
+  setgate "$a" "$GOVERNED"
+  demote "$a"
+  [ "$status" -eq 3 ]
+  [ "$(jq -r '.changes[] | select(.dial == "rung") | .from' <<<"$output")" = "R3 (regulated)" ]
+  # b is untouched by a's demotion.
+  demote "$b"
+  [ "$status" -eq 0 ]
+  [ "$(verdict)" = unchanged ]
+}
+
+@test "REQ-644: a malformed posture record is not skipped to reach an older readable one" {
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  key="$(jq -r '.repo_key' <<<"$output")"
+  # The readable baseline is still the first line; a later record is cut off.
+  printf '{"ts":"t","event":"posture","hook":"governance-demotion","project":"%s","detail":\n' "$key" >>"$LOG"
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"
+  [ "$status" -eq 65 ]
+  [ "$(count_events demotion)" -eq 0 ]
+}
+
+@test "REQ-644: a symlinked log pointing at a real record of this repo is still refused" {
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  mv "$LOG" "$BATS_TEST_TMPDIR/real-log.jsonl"
+  ln -s "$BATS_TEST_TMPDIR/real-log.jsonl" "$LOG"
+  setgate "$repo" "$ADOPTING"
+  demote "$repo"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"symlink"* ]] || false
+  # Nothing was appended through the link.
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/real-log.jsonl" | tr -d ' ')" -eq 1 ]
+}
+
+@test "REQ-644: a rung that goes down is a demotion even when no dial value changes" {
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  # Un-gated: the dials still resolve to the profile's, so only the rung moved.
+  setgate "$repo" '{"governance":"governed"}'
+  demote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(jq -c '[.changes[] | .dial]' <<<"$output")" = '["rung"]' ]
+}
+
+# --- hostile inputs ------------------------------------------------------------
+
+@test "REQ-644: control characters and shell syntax in gate.json are stripped from stderr and never executed" {
+  sentinel="$BATS_TEST_TMPDIR/sentinel-gate"
+  repo="$(mkrepo "$GOVERNED")"
+  demote "$repo"; [ "$status" -eq 0 ]
+  esc="$(printf '\033')"
+  bel="$(printf '\007')"
+  gate="$(jq -nc --arg g "adopting${esc}[31m${bel}\$(touch $sentinel)\`touch $sentinel\`" \
+    '{governance: $g, protected: ["src/**"]}')"
+  setgate "$repo" "$gate"
+  demote "$repo"
+  [ "$status" -eq 65 ]
+  [ -n "$stderr" ]
+  nocontrol "$stderr" || false
+  [ ! -e "$sentinel" ]
+
+  # An override value is just as untrusted.
+  gate="$(jq -nc --arg v "ga${esc}te\$(touch $sentinel)" '{governance:"adopting", dials:{coverage:$v}, protected:["src/**"]}')"
+  setgate "$repo" "$gate"
+  demote "$repo"
+  [ "$status" -eq 65 ]
+  nocontrol "$stderr" || false
+  [ ! -e "$sentinel" ]
+}
+
+@test "REQ-644: the promotion check also stops on a hostile gate.json without leaking control characters or executing it" {
+  board_setup
+  sentinel="$BATS_TEST_TMPDIR/sentinel-promote-gate"
+  repo="$(eligible_repo)"
+  esc="$(printf '\033')"
+  setgate "$repo" "$(jq -nc --arg g "adopting${esc}]0;x\$(touch $sentinel)" '{governance: $g, protected: ["src/**"]}')"
+  promote "$repo"
+  [ "$status" -eq 65 ]
+  nocontrol "$stderr" || false
+  [ ! -e "$sentinel" ]
+}
+
+@test "REQ-644: a control-laden origin URL is not executed and does not reach stderr or the log raw" {
+  sentinel="$BATS_TEST_TMPDIR/sentinel-origin"
+  esc="$(printf '\033')"
+  repo="$(mkrepo "$GOVERNED" "https://example.invalid/acme/\$(touch $sentinel)${esc}[2J")"
+  demote "$repo"
+  [ "$status" -eq 0 ]
+  nocontrol "$stderr" || false
+  [ ! -e "$sentinel" ]
+  [ "$(grep -c "$esc" "$LOG" || true)" -eq 0 ]
+}
+
+# fake_board — a board port whose comments are NOT sanitised on the way out, so
+# the checker's own handling of hostile text is what is under test (the real
+# adapters sanitise first; the checker must not depend on that). The loaders are
+# the real ones, copied beside the fake port.
+fake_board() {
+  board_setup
+  FAKE="$BATS_TEST_TMPDIR/fakeboards"
+  mkdir -p "$FAKE"
+  cp -R "$REPO_ROOT/scripts/boards/." "$FAKE/"
+  cat >"$FAKE/port.sh" <<'FAKE_PORT'
+#!/usr/bin/env bash
+case "$1" in
+  list_items) cat "$FAKE_STATE/items.json" ;;
+  get_comments) cat "$FAKE_STATE/c-$2.json" ;;
+  *) exit 2 ;;
+esac
+FAKE_PORT
+  export FAKE_STATE="$BATS_TEST_TMPDIR/fakestate"
+  mkdir -p "$FAKE_STATE"
+  printf '[]' >"$FAKE_STATE/items.json"
+  FAKE_PORT_PATH="$FAKE/port.sh"
+}
+
+# fake_story <id> <comment-text>... — a Story whose comments are returned verbatim.
+fake_story() {
+  local id="$1"
+  shift
+  jq -c --arg id "$id" '. + [{id: $id}]' "$FAKE_STATE/items.json" >"$FAKE_STATE/items.new"
+  mv "$FAKE_STATE/items.new" "$FAKE_STATE/items.json"
+  jq -nc '$ARGS.positional | map({text: .})' --args -- "$@" >"$FAKE_STATE/c-$id.json"
+}
+
+fpromote() { run --separate-stderr bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "$@"; }
+
+@test "REQ-644: the fake board is a faithful reader when its comments are clean (positive control)" {
+  fake_board
+  repo="$(eligible_repo)"
+  fake_story 1 "[drain-batch] drain-20261001T090000Z claimed" "[drain-batch] drain-20261001T090000Z delivered"
+  fpromote "$repo"
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.batches | length' <<<"$output")" -eq 1 ]
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.streak' <<<"$output")" -eq 1 ]
+}
+
+@test "REQ-644: hostile board comments are inert: no control characters on stderr, nothing executed, nothing counted" {
+  fake_board
+  sentinel="$BATS_TEST_TMPDIR/sentinel-board"
+  repo="$(eligible_repo)"
+  esc="$(printf '\033')"
+  bel="$(printf '\007')"
+  fake_story 1 \
+    "[drain-batch] drain-20261001T090000Z delivered${esc}[31m" \
+    "[drain-batch] drain-2026100${bel}1T090000Z delivered" \
+    "[drain-batch] drain-20261001T090000Z \$(touch $sentinel)" \
+    "\`touch $sentinel\` ${esc}]0;owned${bel}; touch $sentinel" \
+    "<script>touch $sentinel</script>"
+  fpromote "$repo"
+  [ "$status" -eq 3 ]
+  nocontrol "$stderr" || false
+  [ ! -e "$sentinel" ]
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.batches | length' <<<"$output")" -eq 0 ]
+  [ "$(crit clean-drains)" = fail ]
+}
+
+@test "REQ-644: a marker hidden behind a newline or other text is not drain history" {
+  fake_board
+  repo="$(eligible_repo)"
+  fake_story 1 \
+    $'looks fine\n[drain-batch] drain-20261001T090000Z delivered' \
+    $'[drain-batch] drain-20261002T090000Z delivered\nand more' \
+    "[drain-batch] drain-20261003T090000Z delivered, honest" \
+    "ok [drain-batch] drain-20261004T090000Z delivered" \
+    "[drain-batch] drain-20261005T090000Z DELIVERED" \
+    "[drain-batch] drain-20261006T090000Z approved" \
+    "[drain-batch]  drain-20261007T090000Z delivered extra words"
+  fpromote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.batches | length' <<<"$output")" -eq 0 ]
+}
+
+# --- promotion: every criterion can fail on its own -----------------------------
+
+three_clean() {
+  clean_drain drain-20261001T090000Z
+  clean_drain drain-20261002T090000Z
+  clean_drain drain-20261003T090000Z
+}
+
+# statuses — the four criteria's statuses in declared order, comma separated.
+statuses() { jq -r '[.criteria[] | .status] | join(",")' <<<"$output"; }
+
+@test "REQ-644: with every criterion met the fixture passes all four (control for the single-failure tests)" {
+  board_setup
+  repo="$(eligible_repo)"
+  three_clean
+  promote "$repo"
+  [ "$status" -eq 0 ]
+  [ "$(statuses)" = "pass,pass,pass,pass" ]
+}
+
+@test "REQ-644: requirements-adopted alone failing makes the repo not eligible" {
+  board_setup
+  repo="$(eligible_repo)"
+  three_clean
+  rm "$repo/.claude/requirements.json"
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(verdict)" = not-eligible ]
+  [ "$(statuses)" = "fail,pass,pass,pass" ]
+  [ "$(jq -r '.proposed_work_item' <<<"$output")" = null ]
+}
+
+@test "REQ-644: an annotated requirement missing from the manifest fails requirements-adopted alone" {
+  board_setup
+  repo="$(eligible_repo)"
+  three_clean
+  tapname 9002 >"$repo/tests/extra-9002.bats"
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(statuses)" = "fail,pass,pass,pass" ]
+}
+
+@test "REQ-644: each way forge-and-queue-provisioned can be unmet fails that criterion alone" {
+  board_setup
+  repo="$(eligible_repo)"
+  three_clean
+  local what
+  for what in no-forge-env bad-platform no-queue no-gate bad-gate-schema empty-gate-cmd two-gate-docs; do
+    git -C "$repo" checkout -q -- .
+    git -C "$repo" clean -qfd
+    case "$what" in
+      no-forge-env)    rm "$repo/forge.env" ;;
+      bad-platform)    printf 'FORGE_PLATFORM=nonesuch\n' >"$repo/forge.env" ;;
+      no-queue)        rm "$repo/scripts/forge/queue.sh" ;;
+      no-gate)         rm "$repo/scripts/queue-gate.json" ;;
+      bad-gate-schema) printf '{"schema":"queue-gate/v0","gate":"true"}' >"$repo/scripts/queue-gate.json" ;;
+      empty-gate-cmd)  printf '{"schema":"queue-gate/v1","gate":""}' >"$repo/scripts/queue-gate.json" ;;
+      two-gate-docs)   printf '{"schema":"queue-gate/v1","gate":"true"}{"schema":"queue-gate/v1","gate":"true"}' >"$repo/scripts/queue-gate.json" ;;
+    esac
+    promote "$repo"
+    echo "case $what: status=$status $(statuses)"
+    [ "$status" -eq 3 ]
+    [ "$(statuses)" = "pass,fail,pass,pass" ]
+  done
+}
+
+@test "REQ-644: clean-drains alone failing (history one short) makes the repo not eligible" {
+  board_setup
+  repo="$(eligible_repo)"
+  clean_drain drain-20261001T090000Z
+  clean_drain drain-20261002T090000Z
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(statuses)" = "pass,pass,fail,pass" ]
+}
+
+@test "REQ-644: coverage-gate alone failing makes the repo not eligible" {
+  board_setup
+  repo="$(eligible_repo)"
+  three_clean
+  setgate "$repo" "$ADOPTING"
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(statuses)" = "pass,pass,pass,fail" ]
+  [ "$(jq -r '.criteria[] | select(.id == "coverage-gate") | .observed.coverage' <<<"$output")" = record ]
+}
+
+@test "REQ-644: any criterion that cannot be answered makes the verdict 65 even when another has failed" {
+  board_setup
+  repo="$(eligible_repo)"
+  setgate "$repo" "$ADOPTING"            # coverage-gate definitely fails ...
+  printf '#!/usr/bin/env bash\nexit 3\n' >"$BATS_TEST_TMPDIR/broken-port.sh"   # ... and the board is unreadable
+  run --separate-stderr bash "$PROMOTE" --board "$BATS_TEST_TMPDIR/broken-port.sh" --repo "$repo"
+  [ "$status" -eq 65 ]
+  [ "$(verdict)" = undetermined ]
+  [ "$(statuses)" = "pass,pass,unknown,fail" ]
+  [ "$(jq -r '.proposed_work_item' <<<"$output")" = null ]
+}
+
+@test "REQ-644: a missing board port is unknown (65), not fail" {
+  board_setup
+  repo="$(eligible_repo)"
+  run --separate-stderr bash "$PROMOTE" --board "$BATS_TEST_TMPDIR/no-such-port.sh" --repo "$repo"
+  [ "$status" -eq 65 ]
+  [ "$(crit clean-drains)" = unknown ]
+}
+
+@test "REQ-644: a Story list larger than --max-stories is unknown, and exactly at the bound is read" {
+  board_setup
+  repo="$(eligible_repo)"
+  three_clean                            # three Stories on the board
+  promote "$repo" --max-stories 2
+  [ "$status" -eq 65 ]
+  [ "$(crit clean-drains)" = unknown ]
+  [[ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .evidence' <<<"$output")" == *"scan bound"* ]] || false
+
+  promote "$repo" --max-stories 3
+  [ "$status" -eq 0 ]
+  [ "$(crit clean-drains)" = pass ]
+}
+
+@test "REQ-644: a batch with a claimed-but-unresolved Story is unclean even when its sibling was delivered" {
+  board_setup
+  repo="$(eligible_repo)"
+  clean_drain drain-20261001T090000Z
+  clean_drain drain-20261002T090000Z
+  story "[drain-batch] drain-20261003T090000Z claimed" "[drain-batch] drain-20261003T090000Z delivered"
+  story "[drain-batch] drain-20261003T090000Z claimed"
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(crit clean-drains)" = fail ]
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.streak' <<<"$output")" -eq 0 ]
+  [[ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.batches[0].unclean | join(",")' <<<"$output")" == *":unresolved"* ]] || false
+}
+
+@test "REQ-644: a rejection or block recorded after a delivery on the same Story still makes the batch unclean" {
+  board_setup
+  repo="$(eligible_repo)"
+  local word
+  for word in blocked rejected; do
+    rm -f "$MOCK_BOARD_STATE"
+    # Three clean batches are on the board: only the newest one's outcome can
+    # decide the criterion, so a wrongly-clean newest batch would PASS.
+    clean_drain drain-20261001T090000Z
+    clean_drain drain-20261002T090000Z
+    clean_drain drain-20261003T090000Z
+    story "[drain-batch] drain-20261004T090000Z claimed" "[drain-batch] drain-20261004T090000Z delivered" "[drain-batch] drain-20261004T090000Z $word"
+    promote "$repo"
+    echo "case $word: status=$status"
+    [ "$status" -eq 3 ]
+    [ "$(crit clean-drains)" = fail ]
+    [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.streak' <<<"$output")" -eq 0 ]
+  done
+}
+
+@test "REQ-644: the streak counts from the newest batch; an old dirty batch does not reset it, a newer one does" {
+  board_setup
+  repo="$(eligible_repo)"
+  # oldest: dirty. Then three clean: the streak from the newest is 3.
+  story "[drain-batch] drain-20260901T090000Z claimed" "[drain-batch] drain-20260901T090000Z rejected"
+  three_clean
+  promote "$repo"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.streak' <<<"$output")" -eq 3 ]
+
+  # A dirty batch NEWER than the three: the streak from the newest is 0.
+  story "[drain-batch] drain-20261004T090000Z claimed" "[drain-batch] drain-20261004T090000Z blocked"
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.streak' <<<"$output")" -eq 0 ]
+
+  # Two clean after it: 2 < 3, the dirty one in the middle still caps the streak.
+  clean_drain drain-20261005T090000Z
+  clean_drain drain-20261006T090000Z
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.streak' <<<"$output")" -eq 2 ]
+}
+
+@test "REQ-644: the order of Stories on the board does not change the streak (batches order by id)" {
+  board_setup
+  repo="$(eligible_repo)"
+  clean_drain drain-20261003T090000Z
+  clean_drain drain-20261001T090000Z
+  story "[drain-batch] drain-20261002T090000Z claimed" "[drain-batch] drain-20261002T090000Z rejected"
+  promote "$repo"
+  [ "$status" -eq 3 ]
+  # newest is 1003 (clean), then 1002 (dirty): streak 1.
+  [ "$(jq -r '.criteria[] | select(.id == "clean-drains") | .observed.streak' <<<"$output")" -eq 1 ]
+}
+
+@test "REQ-644: gate.json is byte-for-byte unchanged whether the verdict is eligible, not eligible or undetermined" {
+  board_setup
+  repo="$(eligible_repo)"
+  cp "$repo/.claude/gate.json" "$BATS_TEST_TMPDIR/gate.before"
+  three_clean
+  promote "$repo"; [ "$status" -eq 0 ]
+  cmp "$repo/.claude/gate.json" "$BATS_TEST_TMPDIR/gate.before"
+  promote "$repo" --max-stories 1; [ "$status" -eq 65 ]
+  cmp "$repo/.claude/gate.json" "$BATS_TEST_TMPDIR/gate.before"
+  rm "$repo/forge.env"
+  promote "$repo"; [ "$status" -eq 3 ]
+  cmp "$repo/.claude/gate.json" "$BATS_TEST_TMPDIR/gate.before"
+  [ "$(git -C "$repo" log --format=%H | wc -l | tr -d ' ')" -eq 2 ]
+}
+
+@test "REQ-644: an eligible proposal names an override that would become a deviation, and still edits nothing" {
+  board_setup
+  repo="$(eligible_repo)"
+  three_clean
+  setgate "$repo" '{"governance":"adopting","dials":{"coverage":"gate","landing":"none"},"protected":["src/**"]}'
+  promote "$repo"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.proposed_work_item.overrides_that_become_deviations' <<<"$output")" = '[{"dial":"landing","value":"none","profile_value":"queue"}]' ]
+  [ "$(jq -r '.created' <<<"$output")" = false ]
+}
