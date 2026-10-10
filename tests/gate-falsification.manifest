@@ -113,6 +113,11 @@ hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: a bypa
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: the agent cannot create its own bypass authorization
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an inline override setting is not a bypass, and the merge approval still applies
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: a file-tool write to the override authorization is denied, through an alias too
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased spelling of a protected path is gated like the canonical one (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased directory on the way to a protected path is not outside the project (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a Unicode-folded spelling of a protected path is gated, and non-ASCII names need a context (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-479: a marker written under another letter case is recorded, and still judged as an edit (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: a Unicode-folded or differently-cased spelling of the override authorization is denied (AB#741)
 hook:gate-forge-landing|covered|tests/harness/gate-forge-landing.bats|REQ-635: the runtime-path spelling of the landing call is asked, not silently allowed
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak

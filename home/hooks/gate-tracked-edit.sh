@@ -20,6 +20,10 @@
 # lib.sh): symlinks are followed through to the LAST component and '..' is
 # collapsed, so an alias of a protected file — ~/.claude/CLAUDE.md, or
 # <repo>/zz/../home/hooks/x — is judged as the file it actually writes.
+# Its existing prefix is then re-spelled as stored on disk (hook_canonical_path),
+# and the rest is compared ASCII case-insensitively, so on a case-insensitive
+# filesystem BOARD.ENV or .claude/WORKTREES/<wt>/home/x is judged as the file it
+# writes too; a non-ASCII name is treated as protected (AB#741).
 #
 # Project declares its protected paths in <toplevel>/.claude/gate.json:
 #   {"protected": ["home/**", "scripts/**", ".github/**"]}
@@ -83,7 +87,7 @@ file="$(hook_json_str "$input" '.tool_input.file_path')"
 [ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.path')"
 [ -n "$file" ] || exit 0
 
-abs="$(hook_abs_path "$file")"
+abs="$(hook_canonical_path "$file")"
 resolve_rc=$?
 if [ "$resolve_rc" -eq 2 ]; then
   # An embedded newline, a symlink loop, or an unreadable link: the path cannot
@@ -102,13 +106,18 @@ fi
 # symlinked directory on the way to it) because $abs is fully resolved, and a
 # different letter case, which the default macOS filesystem treats as the same
 # file. Not an escape-hatch candidate: CLAUDE_GATE_OVERRIDE does not apply.
+# The file usually does not exist yet, so its name has no stored spelling to
+# recover (AB#741): a NON-ASCII leaf in that directory is refused too, because
+# APFS folds e.g. gate-override.j<U+017F>on onto it and emulating that folding
+# is not attempted. Over-denial of oddly-named files in ~/.claude is the price.
 if [ -n "${HOME:-}" ]; then
-  _ovr="$(hook_abs_path "$HOME/.claude")/gate-override.json"
-  if [ "$(printf '%s' "$abs" | tr '[:upper:]' '[:lower:]')" = \
-       "$(printf '%s' "$_ovr" | tr '[:upper:]' '[:lower:]')" ]; then
+  _ovr_dir="$(hook_canonical_path "$HOME/.claude")" || _ovr_dir=""
+  _a_leaf="${abs##*/}"
+  if [ -n "$_ovr_dir" ] && [ "$(hook_lc "${abs%/*}")" = "$(hook_lc "$_ovr_dir")" ] &&
+     { [ "$(hook_lc "$_a_leaf")" = "gate-override.json" ] || hook_has_non_ascii "$_a_leaf"; }; then
     hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
-      "write to the runtime-currency override authorization — only the Operator creates it (AB#698)" "$tool"
-    echo "BLOCKED: '$file' is the runtime-currency override authorization. Only the Operator creates it, in their own terminal — never the agent." >&2
+      "write to the runtime-currency override authorization (or a spelling a case-insensitive filesystem may fold onto it) — only the Operator creates it (AB#698)" "$tool"
+    echo "BLOCKED: '$file' is, or on a case-insensitive filesystem may be, the runtime-currency override authorization. Only the Operator creates it, in their own terminal — never the agent." >&2
     exit 2
   fi
 fi
@@ -151,8 +160,39 @@ if [ "$abs" = "$marker" ]; then
   exit 0
 fi
 
-rel="${abs#"$top"/}"
-[ "$rel" != "$abs" ] || exit 0   # edited file lives outside the toplevel
+# An existing marker is re-spelled to its stored name above, so this catches a
+# marker that does not exist YET, written under another letter case: on a
+# case-insensitive filesystem that write creates the marker, so it is recorded
+# like one — and then judged like any other edit rather than waved through,
+# because on a case-sensitive filesystem it is a different file (AB#741).
+if [ "$(hook_lc "$abs")" = "$(hook_lc "$marker")" ]; then
+  hook_log_event context gate-tracked-edit "$top" ".claude/wi-context.json" \
+    "work-item context marker written under a different letter case — recorded as a marker write and still judged as an edit" "$tool"
+fi
+
+# Where the edited file sits in the project. $top is derived from $abs's own
+# nearest existing ancestor, so $abs IS inside it; a prefix that does not strip
+# means the two are spelled differently, never that the file is "outside" — the
+# old early allow on that branch was the AB#741 directory-alias bypass
+# (.claude/WORKTREES/<wt>/... opened every protected glob). So: exact strip,
+# else an ASCII case-insensitive strip, else the path cannot be judged and is
+# treated as protected below. A non-ASCII name cannot be judged either: APFS
+# folds Unicode case and normalization (gate.j<U+017F>on IS gate.json) and that
+# folding is not emulated here. Over-denial of such names in a gated project —
+# also on a case-sensitive filesystem, where they are distinct files — is the
+# accepted price; a bypass is not.
+unjudged=""
+if [ "${abs#"$top"/}" != "$abs" ]; then
+  rel="${abs#"$top"/}"
+elif [ "$(hook_lc "${abs:0:${#top}+1}")" = "$(hook_lc "$top/")" ]; then
+  rel="${abs:${#top}+1}"
+else
+  rel="$abs"
+  unjudged="its spelling does not resolve under the project toplevel"
+fi
+if [ -z "$unjudged" ] && hook_has_non_ascii "$rel"; then
+  unjudged="it contains non-ASCII characters, which a case-insensitive filesystem may fold onto a protected name"
+fi
 
 if ! jq -e 'type == "object"' "$gate" >/dev/null 2>&1; then
   hook_log_event fault gate-tracked-edit "$top" "$rel" \
@@ -166,13 +206,20 @@ if ! jq -e 'has("protected") and (.protected | type == "array")' "$gate" >/dev/n
   exit 0
 fi
 
+# Matched ASCII case-insensitively, path AND globs (AB#741): on a
+# case-insensitive filesystem Board.env and .claude/GATE.json are the protected
+# files, and a not-yet-existing component has no stored spelling to recover. On
+# a case-sensitive filesystem this over-protects a differently-cased sibling
+# (HOME/x next to home/**) — preferred to a bypass on the default macOS one.
 globs=()
 while IFS= read -r g; do
   [ -n "$g" ] && globs+=("$g")
-done < <(jq -r '.protected[] | select(type == "string")' "$gate" 2>/dev/null)
+done < <(jq -r '.protected[] | select(type == "string")' "$gate" 2>/dev/null | LC_ALL=C tr '[:upper:]' '[:lower:]')
 
 [ "${#globs[@]}" -gt 0 ] || exit 0
-hook_path_matches "$rel" "${globs[@]}" || exit 0
+if [ -z "$unjudged" ]; then
+  hook_path_matches "$(hook_lc "$rel")" "${globs[@]}" || exit 0
+fi
 
 # --- the path is protected from here down -----------------------------------
 
@@ -285,10 +332,16 @@ else
   why="no work-item context is active for this project"
 fi
 
-hook_log_event deny gate-tracked-edit "$top" "$rel" "$why" "$tool"
+if [ -n "$unjudged" ]; then
+  subject="'$rel' cannot be shown to lie outside the protected paths of $top ($unjudged), so it is treated as protected,"
+  hook_log_event deny gate-tracked-edit "$top" "$rel" "$why — path treated as protected: $unjudged" "$tool"
+else
+  subject="'$rel' is a protected path in $top,"
+  hook_log_event deny gate-tracked-edit "$top" "$rel" "$why" "$tool"
+fi
 
 cat >&2 <<EOF
-BLOCKED: '$rel' is a protected path in $top, and $why.
+BLOCKED: $subject and $why.
 
 Protected paths change only as part of tracked work. Diff size is not a reason
 to skip that — "it's only a few lines" and "I'm just finishing existing work"

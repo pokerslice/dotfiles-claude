@@ -73,6 +73,17 @@ in `home/hooks/`). Limits of what ships:
   turns the deny/ask hooks into logged `override` events with no prompt.
 - `gate-tracked-edit.sh` gates only projects that declare
   `.claude/gate.json`; a project without one is not gated at all.
+- `gate-tracked-edit.sh` judges the file a path actually writes on a
+  case-insensitive filesystem (AB#741): the existing part of the path is
+  re-spelled as stored on disk, the rest is compared to the protected globs
+  ASCII case-insensitively, and a path whose name holds any non-ASCII character
+  is treated as protected, because APFS folds Unicode case and normalization
+  (`gate.j<U+017F>on` is `gate.json`) and that folding is not emulated. The cost is
+  deliberate over-denial: in a gated project every non-ASCII name, and — on a
+  case-sensitive filesystem, where they are different files — a differently-cased
+  sibling of a protected path (`HOME/x` beside `home/**`), needs a work-item
+  context. **Residual:** a hard link is another name for the same file and is
+  not detected; a hard link to a protected file is judged by its own name.
 
 Real deny-by-default — a minimal allowlist with least agency — is the top-rung
 target, tracked under **AB#572**. **Status:** Aspirational.
@@ -91,7 +102,9 @@ What keeps the agent from minting it, and exactly how far each layer reaches:
 
 - **File tools** — this deny rule, plus `gate-tracked-edit.sh` refusing a write
   whose fully resolved path is that file (a symlinked directory alias, or a
-  different letter case on a case-insensitive filesystem).
+  different letter case on a case-insensitive filesystem), and any non-ASCII
+  file name in `~/.claude`, since a Unicode-folded spelling of the name would
+  create the same file there.
 - **Sandboxed Bash** — the sandbox write allowlist below grants nothing under
   `~/.claude` except the gate log, so the OS refuses the write.
 - **Bash, by text** — the hook refuses any command containing `gate-override`

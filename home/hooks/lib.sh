@@ -137,6 +137,78 @@ hook_abs_path() {
   printf '%s' "$out"
 }
 
+# hook_canonical_path <path> — hook_abs_path, then the longest EXISTING prefix
+# re-spelled the way the filesystem stores it (AB#741). Same return codes.
+#
+# On a case-insensitive filesystem (APFS, the macOS default) Board.env and
+# board.env are one file, and because APFS also folds Unicode case and
+# normalization, so are gate.json and gate.j<U+017F>on (the long s). hook_abs_path
+# keeps the caller's spelling, so a differently-spelled path missed every
+# comparison against the on-disk toplevel and the protected globs: a directory
+# alias (.claude/WORKTREES/...) read as "outside the project" and a leaf alias
+# (BOARD.ENV) matched no glob. Re-spelling the existing prefix closes every alias
+# of something that EXISTS. A component that does not exist yet has no stored
+# spelling to recover, so callers must still compare ASCII case-insensitively and
+# refuse to judge non-ASCII names — gate-tracked-edit.sh does both.
+#
+# The stored spelling comes from realpath(1) (macOS 13+, GNU coreutils), else —
+# for a directory — the EXTERNAL /bin/pwd -P: bash's builtin `pwd -P` echoes the
+# caller's spelling back. The result is used only when it names the same file
+# (-ef) as the prefix it replaces; otherwise the caller's spelling is kept.
+hook_canonical_path() {
+  local abs rc pre tail="" canon="" leaf=""
+  abs="$(hook_abs_path "$1")"
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  pre="$abs"
+  while [ "$pre" != "/" ] && [ ! -e "$pre" ]; do
+    tail="/${pre##*/}$tail"
+    pre="${pre%/*}"
+    [ -n "$pre" ] || pre="/"
+  done
+  if [ "$pre" != "/" ]; then
+    if [ -x /bin/realpath ]; then
+      canon="$(/bin/realpath -- "$pre" 2>/dev/null)" || canon=""
+    fi
+    if [ -z "$canon" ] && [ -x /bin/pwd ]; then
+      if [ ! -d "$pre" ]; then
+        # No realpath: the directory is re-spelled, the leaf keeps the caller's
+        # spelling (the callers' case-insensitive comparison covers it).
+        leaf="/${pre##*/}"
+        pre="${pre%/*}"
+        [ -n "$pre" ] || pre="/"
+      fi
+      canon="$(cd -P -- "$pre" 2>/dev/null && /bin/pwd -P 2>/dev/null)" || canon=""
+      [ -z "$canon" ] || canon="${canon%/}$leaf"
+      [ -n "$canon" ] || canon="$pre$leaf"
+      pre="$pre$leaf"
+    fi
+    case "$canon" in
+      *$'\n'*) canon="" ;;
+      /*) [ "$canon" -ef "$pre" ] || canon="" ;;
+      *) canon="" ;;
+    esac
+    [ -z "$canon" ] || pre="$canon"
+  fi
+  if [ "$pre" = "/" ]; then
+    printf '%s' "${tail:-/}"
+  else
+    printf '%s' "$pre$tail"
+  fi
+}
+
+# hook_lc <s> — ASCII-only lowercase, byte-wise and locale-independent. It leaves
+# non-ASCII alone on purpose: emulating the filesystem's Unicode folding is not
+# attempted — hook_has_non_ascii lets a caller refuse to judge such a name.
+hook_lc() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# hook_has_non_ascii <s> — 0 when <s> holds any byte outside 7-bit ASCII.
+hook_has_non_ascii() {
+  [ -n "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\177')" ]
+}
+
 # The git toplevel that OWNS a path. In a linked worktree this is the worktree
 # root, not the main checkout — which is the whole point: the work-item marker
 # travels with the worktree, so inheriting someone else's worktree is a fresh
