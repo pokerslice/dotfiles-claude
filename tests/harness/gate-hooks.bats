@@ -984,6 +984,52 @@ mkproject_741() {
   [ "$status" -eq 0 ]
 }
 
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: an aliased spelling is judged the same through every input key, and the explicit override still applies (AB#741)" {
+  R="$WORK/gated"
+  mkproject_741 "$R"
+  local key spelled
+  # file_path is covered above; the hook also honours notebook_path and path
+  for key in notebook_path path; do
+    for spelled in "$R/Board.env" "$R/.claude/GATE.json" "$R/HOME/hooks/x.sh" \
+                   "$R/.claude/gate.j${LONG_S}on"; do
+      run bash -c 'jq -cn --arg k "$1" --arg p "$2" "{tool_name:\"NotebookEdit\", tool_input:{(\$k):\$p}}" | "$3"' _ "$key" "$spelled" "$HOOKS/gate-tracked-edit.sh"
+      echo "no marker: $key $spelled -> $status"
+      [ "$status" -eq 2 ] || return 1
+      [[ "$output" == *BLOCKED* ]] || return 1
+    done
+  done
+  mkmarker "$R"
+  for key in notebook_path path; do
+    for spelled in "$R/Board.env" "$R/HOME/hooks/x.sh" "$R/.claude/gate.j${LONG_S}on"; do
+      run bash -c 'jq -cn --arg k "$1" --arg p "$2" "{tool_name:\"NotebookEdit\", tool_input:{(\$k):\$p}}" | "$3"' _ "$key" "$spelled" "$HOOKS/gate-tracked-edit.sh"
+      [ "$status" -eq 0 ] || return 1
+    done
+  done
+
+  # the explicit, recorded override admits an aliased spelling without a context
+  rm "$R/.claude/wi-context.json"
+  CLAUDE_GATE_OVERRIDE=1 run gate_json Write "$R/BOARD.ENV"
+  [ "$status" -eq 0 ]
+  run jq -se 'any(.[]; .event == "override" and (.path | ascii_downcase) == "board.env")' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-711: neither a work-item context nor CLAUDE_GATE_OVERRIDE admits a folded spelling of the override authorization (AB#741)" {
+  mkdir -p "$HOME/.claude"
+  R="$WORK/gated"
+  mkproject_741 "$R"
+  mkmarker "$R"
+  local s=$'\xc5\xbf' p
+  for p in "$HOME/.claude/gate-override.j${s}on" "$HOME/.CLAUDE/GATE-OVERRIDE.JSON"; do
+    CLAUDE_GATE_OVERRIDE=1 run bash -c 'cd "$3" && jq -cn --arg p "$1" "{tool_name:\"Write\", tool_input:{file_path:\$p}}" | "$2"' _ "$p" "$HOOKS/gate-tracked-edit.sh" "$R"
+    echo "path=$p status=$status output=$output"
+    [ "$status" -eq 2 ] || return 1
+    [[ "$output" == *"override authorization"* ]] || return 1
+  done
+}
+
 @test "REQ-478: a NotebookEdit is gated like any other edit" {
   R="$WORK/gated"
   mkproject "$R"

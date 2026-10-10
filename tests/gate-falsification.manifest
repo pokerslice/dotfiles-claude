@@ -118,6 +118,8 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differen
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a Unicode-folded spelling of a protected path is gated, and non-ASCII names need a context (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-479: a marker written under another letter case is recorded, and still judged as an edit (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: a Unicode-folded or differently-cased spelling of the override authorization is denied (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an aliased spelling is judged the same through every input key, and the explicit override still applies (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: neither a work-item context nor CLAUDE_GATE_OVERRIDE admits a folded spelling of the override authorization (AB#741)
 hook:gate-forge-landing|covered|tests/harness/gate-forge-landing.bats|REQ-635: the runtime-path spelling of the landing call is asked, not silently allowed
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
