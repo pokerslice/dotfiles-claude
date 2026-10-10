@@ -73,15 +73,18 @@ one adapter whose state the suite can inspect directly, so it is where
 "success implies the operation was performed" is verified by observation rather
 than by trust.
 
-A fresh mock board is provisioned with every item type and every state the
-resolved process profile declares. A board an older mock provisioned (one that
-holds all of the pre-AB#738 vocabulary but not the later roles) is upgraded
-additively the first time the port reads it: the missing types and states are
-appended, one stderr line names them, and nothing else in the file changes. In
-no-write mode the upgrade is used in memory and the file is left alone. A
-board missing part of the older vocabulary is treated as deliberately
-deficient and is never upgraded, so the readiness check can still name what it
-lacks.
+A fresh mock board is provisioned with every item-type and state role of the
+resolved process profile (the closed role set of the board-structure
+declaration; a profile naming any of them with a control character is refused
+before any board is touched). A board an older mock provisioned (one file
+holding exactly one JSON object with all of the pre-AB#738 vocabulary but not
+the later roles) is upgraded additively the first time the port reads it: the
+missing types and states are appended, one stderr line names them, and nothing
+else in the file changes. A read makes one attempt at the board lock and never
+waits; if it cannot take it, or in no-write mode, the upgrade is used in
+memory and the file is left alone (retried on the next read). A board missing
+part of the older vocabulary is treated as deliberately deficient and is
+never upgraded, so the readiness check can still name what it lacks.
 
 ---
 

@@ -238,6 +238,8 @@ READY_TAG="$(jq -r '.readyTag' "$_process_profile_file")"
 # process resolves its own profile.
 # shellcheck disable=SC2034  # read by the sourcing adapter (mock.sh)
 BOARD_PROCESS_PROFILE_FILE="$_process_profile_file"
+# ...and not inherited as exported either, if the caller's environment had it.
+export -n BOARD_PROCESS_PROFILE_FILE
 
 # Profile loaded successfully
 unset _process_profile_file _git_root _script_dir _missing_keys

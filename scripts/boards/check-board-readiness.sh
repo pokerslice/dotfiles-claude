@@ -58,8 +58,9 @@ set +e
 platform="${BOARD_PLATFORM:-azuredevops}"
 profile="${BOARD_PROFILE_FILE:-}"
 if [ -z "$profile" ]; then
-  # load-process.sh resolves the profile but does not export the path; repeat its
-  # resolution order rather than guessing.
+  # load-process.sh keeps the path it resolved in BOARD_PROCESS_PROFILE_FILE
+  # (set in this shell, not exported) since AB#738; this check still repeats
+  # its resolution order here rather than guessing.
   if [ -n "${BOARD_PROFILE:-}" ]; then
     profile="$BOARD_PROFILE"
   elif root="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$root" ] && [ -f "$root/board-process.json" ]; then

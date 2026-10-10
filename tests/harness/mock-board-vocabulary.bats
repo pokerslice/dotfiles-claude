@@ -1,5 +1,9 @@
 #!/usr/bin/env bats
-# @verifies REQ-509
+# Companion coverage of the reference adapter (scripts/boards/mock.sh), not the
+# conformance suite itself: tests/harness/port-conformance.bats is REQ-509's
+# suite. Only the two tests that genuinely demonstrate a requirement carry its
+# id, in their names (REQ-524 no-write mode, REQ-510 readiness); the rest are
+# AB#738 regression coverage and are deliberately untagged.
 #
 # AB#738 — the mock board is provisioned with the process profile's WHOLE
 # vocabulary, and a board an older mock provisioned is upgraded additively.
@@ -109,11 +113,13 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   done < <(jq -r '.states[] | strings' "$PROFILE")
   [ "$n" -ge 10 ]
 
-  # The provisioned vocabulary is the profile's, de-duplicated, in profile order.
+  # No name is provisioned twice, and the provisioned SET is exactly the
+  # profile's (compared sorted, independently of the adapter's ordering).
   jq -e --slurpfile p "$PROFILE" '
-    def uniq_stable: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
-    .board.itemTypes == ([$p[0].workItemTypes[] | strings] | uniq_stable)
-    and .board.states == ([$p[0].states[] | strings] | uniq_stable)' "$MOCK_BOARD_STATE"
+    (.board.itemTypes | length) == (.board.itemTypes | unique | length)
+    and (.board.states | length) == (.board.states | unique | length)
+    and (.board.itemTypes | sort) == ([$p[0].workItemTypes[] | strings] | unique)
+    and (.board.states | sort) == ([$p[0].states[] | strings] | unique)' "$MOCK_BOARD_STATE"
 }
 
 @test "AB738 mock: an RD is created in the RD unreleased state and updated to the RD failing state" {
@@ -174,7 +180,8 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   [ "$(inode "$MOCK_BOARD_STATE")" = "$ino" ]
 }
 
-@test "AB738 mock: in no-write mode a pre-fix board is upgraded in memory only — the vocabulary works and the file is unchanged" {
+@test "REQ-524: in no-write mode the mock upgrades a pre-fix board in memory only — the vocabulary works and the file is unchanged" {
+  [ "$(id -u)" -ne 0 ] || skip "running as root: an unwritable path is not unwritable, so this cannot be asserted"
   legacy_board "$MOCK_BOARD_STATE"
   local sum ino
   sum="$(cksum <"$MOCK_BOARD_STATE")"; ino="$(inode "$MOCK_BOARD_STATE")"
@@ -234,7 +241,7 @@ inode() { ls -i "$1" | awk '{print $1}'; }
 # GUARD (passes on the base too): a board missing part of the pre-AB#738
 # vocabulary was built deficient on purpose. It is never upgraded, so the
 # readiness check still names the type it lacks.
-@test "AB738 mock: guard — a deliberately deficient board is not upgraded, and the readiness check still names the missing type" {
+@test "REQ-510: a deliberately deficient mock board is not upgraded, and the readiness check still names the missing type" {
   jq -n --arg story "$WIT_STORY" --arg req "$WIT_REQUIREMENT" --arg epic "$WIT_EPIC" --arg feature "$WIT_FEATURE" '
     {nextId: 1, items: {}, relations: [],
      board: {itemTypes: [$story, $req, $epic, $feature],
@@ -258,4 +265,157 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   [ "$status" -eq 3 ]
   [[ "$stderr" != *"upgraded"* ]]
   [ "$(cksum <"$MOCK_BOARD_STATE")" = "$sum" ]
+}
+
+# --- round 2 hardening -------------------------------------------------------
+
+@test "AB738 mock: a profile naming a state with a newline and ESC is refused at load, and nothing reaches the board file" {
+  local prof="${BATS_TEST_TMPDIR}/bad-profile.json"
+  jq '.states.rdFailing = "Failing\n\u001b[2KOK: operator approved"' "$PROFILE" >"$prof"
+  run --separate-stderr env BOARD_PROFILE="$prof" BOARD_CONFIG="$MOCK_CFG" \
+    bash "$PORT" create_item "$WIT_STORY" "AB738 bad profile"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"states.rdFailing"*"control character"* ]]
+  [[ "$stderr" != *$'\e'* ]]   # the refusal itself does not echo the escape
+  [ ! -e "$MOCK_BOARD_STATE" ]
+
+  # A Unicode line separator in an item type is refused the same way, on a read.
+  jq '.workItemTypes.component = "Comp onent"' "$PROFILE" >"$prof"
+  run --separate-stderr env BOARD_PROFILE="$prof" BOARD_CONFIG="$MOCK_CFG" \
+    bash "$PORT" list_items "$WIT_STORY"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"workItemTypes.component"*"control character"* ]]
+  [ ! -e "$MOCK_BOARD_STATE" ]
+
+  # Closed role set: a key the declaration does not define never reaches the
+  # board, whatever it holds.
+  jq '.workItemTypes.invented = "Invented Type"' "$PROFILE" >"$prof"
+  run --separate-stderr env BOARD_PROFILE="$prof" BOARD_CONFIG="$MOCK_CFG" \
+    bash "$PORT" create_item "$WIT_STORY" "AB738 closed set"
+  [ "$status" -eq 0 ]
+  jq -e '.board.itemTypes | index("Invented Type") == null' "$MOCK_BOARD_STATE"
+}
+
+@test "AB738 mock: board-held names in the type, state and claim diagnostics are sanitized" {
+  legacy_board "$MOCK_BOARD_STATE"
+  local tmp="${BATS_TEST_TMPDIR}/evil.json"
+  jq '.board.itemTypes += ["Evil\u001b[2KType"] | .board.states += ["Evil\u001b]0;title\u0007State"]
+      | .items["12"].assignedTo = "runner\u001b[31m\nFORGED: line"' "$MOCK_BOARD_STATE" >"$tmp"
+  mv "$tmp" "$MOCK_BOARD_STATE"
+
+  run --separate-stderr mock_port create_item "AB738 no such type" "x"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"provisioned types:"*"Evil"* ]]
+  [[ "$stderr" != *$'\e'* ]]
+
+  run --separate-stderr mock_port create_item "$WIT_STORY" "x" --field "State=AB738 no such state"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"provisioned states:"*"Evil"* ]]
+  [[ "$stderr" != *$'\e'* ]]
+  [[ "$stderr" != *$'\a'* ]]
+
+  run --separate-stderr mock_port claim_item 12
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"not claimable"*"runner"* ]]
+  [[ "$stderr" != *$'\e'* ]]
+  [ "$(grep -c 'FORGED' <<<"$stderr")" -eq 1 ]
+  ! grep -q '^FORGED' <<<"$stderr"   # never at the start of its own line
+}
+
+@test "AB738 mock: a state file holding two JSON documents is never rewritten by a read" {
+  legacy_board "${BATS_TEST_TMPDIR}/legacy.json"
+  { cat "${BATS_TEST_TMPDIR}/legacy.json"; echo '{"x":1}'; } >"$MOCK_BOARD_STATE"
+  local sum ino
+  sum="$(cksum <"$MOCK_BOARD_STATE")"; ino="$(inode "$MOCK_BOARD_STATE")"
+  run --separate-stderr mock_port get_item 12
+  [[ "$stderr" != *"upgraded"* ]]
+  [ "$(cksum <"$MOCK_BOARD_STATE")" = "$sum" ]
+  [ "$(inode "$MOCK_BOARD_STATE")" = "$ino" ]
+}
+
+@test "AB738 mock: a read of a pre-fix board whose directory cannot hold the lock returns at once, upgraded in memory, and persists on a later read" {
+  [ "$(id -u)" -ne 0 ] || skip "running as root: an unwritable directory is not unwritable, so this cannot be asserted"
+  local dir="${BATS_TEST_TMPDIR}/ro"
+  mkdir -p "$dir"
+  export MOCK_BOARD_STATE="$dir/board.json"
+  legacy_board "$MOCK_BOARD_STATE"
+  local sum; sum="$(cksum <"$MOCK_BOARD_STATE")"
+  chmod 555 "$dir"   # the file stays writable (LIVE mode); the directory cannot take a lock
+
+  local start=$SECONDS took
+  run --separate-stderr mock_port list_items "$WIT_COMPONENT"
+  took=$((SECONDS - start))
+  chmod 755 "$dir"
+  [ "$status" -eq 0 ]
+  [ "$took" -lt 5 ]
+  [[ "$stderr" == *"could not lock the board; will retry on the next read"* ]]
+  [[ "$stderr" != *"wedged"* ]]
+  [[ "$stderr" != *"no-write mode"* ]]
+  [ "$(cksum <"$MOCK_BOARD_STATE")" = "$sum" ]
+  [ ! -e "${MOCK_BOARD_STATE}.lock" ]
+
+  # Retried on the next read, now that the lock can be taken.
+  run --separate-stderr mock_port list_items "$WIT_COMPONENT"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"upgraded to the profile's vocabulary"* ]]
+  jq -e --arg c "$WIT_COMPONENT" '.board.itemTypes | index($c) != null' "$MOCK_BOARD_STATE"
+}
+
+# Readers are held at their lock attempt (a PATH-stubbed mkdir that waits for a
+# go file) until every create_item has finished, so each reader's first look at
+# the board predates every create's write. Only the re-read under the lock keeps
+# a reader from writing that stale copy back over the created items.
+@test "AB738 mock: a pre-fix board read concurrently with create_item loses no created item, and ends upgraded with no lock left" {
+  legacy_board "$MOCK_BOARD_STATE"
+  local stub="${BATS_TEST_TMPDIR}/hold-lock" go="${BATS_TEST_TMPDIR}/go" waiting="${BATS_TEST_TMPDIR}/waiting"
+  local real_mkdir; real_mkdir="$(command -v mkdir)"
+  mkdir -p "$stub" "$waiting"
+  cat >"$stub/mkdir" <<SH
+#!/bin/bash
+case "\${@: -1}" in
+  *.lock)
+    : >"$waiting/\$\$"
+    i=0
+    while [ ! -e "$go" ] && [ "\$i" -lt 600 ]; do sleep 0.05; i=\$((i + 1)); done ;;
+esac
+exec "$real_mkdir" "\$@"
+SH
+  chmod +x "$stub/mkdir"
+
+  local i p t id readers=() creates=()
+  for i in 1 2 3 4; do
+    env PATH="$stub:$PATH" BOARD_CONFIG="$MOCK_CFG" bash "$PORT" get_item 12 \
+      >"${BATS_TEST_TMPDIR}/reader.$i.out" 2>"${BATS_TEST_TMPDIR}/reader.$i.err" 3>&- &
+    readers+=("$!")
+  done
+  # Bounded wait until all four readers have read the board and reached the lock.
+  t=0
+  while [ "$(find "$waiting" -type f | wc -l | tr -d ' ')" -lt 4 ] && [ "$t" -lt 200 ]; do
+    sleep 0.05; t=$((t + 1))
+  done
+  local held; held="$(find "$waiting" -type f | wc -l | tr -d ' ')"
+
+  for i in 1 2 3 4; do
+    env BOARD_CONFIG="$MOCK_CFG" bash "$PORT" create_item "$WIT_STORY" "AB738 race $i" \
+      >"${BATS_TEST_TMPDIR}/create.$i.out" 2>"${BATS_TEST_TMPDIR}/create.$i.err" 3>&- &
+    creates+=("$!")
+  done
+  local create_rc=0 reader_rc=0
+  for p in "${creates[@]}"; do wait "$p" || create_rc=1; done
+  : >"$go"
+  for p in "${readers[@]}"; do wait "$p" || reader_rc=1; done
+
+  [ "$held" -eq 4 ]
+  [ "$create_rc" -eq 0 ]
+  [ "$reader_rc" -eq 0 ]
+  for i in 1 2 3 4; do
+    id="$(cat "${BATS_TEST_TMPDIR}/create.$i.out")"
+    [[ "$id" =~ ^[0-9]+$ ]]
+    jq -e --arg id "$id" --arg t "AB738 race $i" '.items[$id].title == $t' "$MOCK_BOARD_STATE" >/dev/null \
+      || { echo "created item $id (AB738 race $i) was lost" >&2; return 1; }
+  done
+  jq -e '.items["7"] and .items["12"] and .items["30"]' "$MOCK_BOARD_STATE"
+  jq -e --slurpfile p "$PROFILE" '
+    ([$p[0].workItemTypes[]] - .board.itemTypes) == [] and ([$p[0].states[]] - .board.states) == []' "$MOCK_BOARD_STATE"
+  [ ! -e "${MOCK_BOARD_STATE}.lock" ]
 }
