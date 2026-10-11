@@ -161,11 +161,21 @@ log_lines() {
   [ "$status" -eq 0 ]
 }
 
+# @falsifies hook:gate-tracked-edit
 @test "REQ-478: a marker without a work-item id does not authorize the edit" {
   R="$WORK/gated"
   mkproject "$R"
   printf '{"note":"I am working on something"}\n' >"$R/.claude/wi-context.json"
 
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+
+  # An empty or whitespace-only marker holds no id either. (Plain `jq -e` over
+  # it produces no value, and jq 1.6 then exits 0 — which granted access.)
+  : >"$R/.claude/wi-context.json"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  printf ' \n\n' >"$R/.claude/wi-context.json"
   run gate Edit "$R/home/hooks/x.sh"
   [ "$status" -eq 2 ]
 }
@@ -1002,7 +1012,7 @@ mkproject_741() {
 }
 
 # @falsifies hook:gate-tracked-edit
-@test "REQ-479: a differently-spelled marker is a marker write exactly where the filesystem makes it the marker, and only then recorded (AB#741)" {
+@test "REQ-479: only the marker file itself, under a spelling that resolves to it, is a marker write, and only that is recorded (AB#741)" {
   R="$WORK/allprotected"
   mkproject "$R"
   printf '{"protected":["**"]}\n' >"$R/.claude/gate.json"
@@ -1017,7 +1027,7 @@ mkproject_741() {
     # an unrelated file: judged as an edit, and no false "marker written" record
     [ "$status" -eq 2 ]
     run jq -se 'any(.[]; .event == "context")' "$LOG"
-    [ "$status" -ne 0 ]
+    [ "$status" -eq 1 ]
   fi
 
   # A marker first created under another spelling is repaired through the
@@ -1153,7 +1163,7 @@ mkproject_741() {
     echo "$p -> $status $output"
     if fs_case_insensitive; then
       [ "$status" -eq 2 ] || return 1
-      [[ "$output" == *"stored non-ASCII spelling"* ]] || return 1
+      [[ "$output" == *"a spelling the filesystem resolves to, or may fold onto, a protected path"* ]] || return 1
     else
       # no folding: an unrelated existing name, judged by its own spelling
       [ "$status" -eq 0 ] || return 1
@@ -1207,6 +1217,267 @@ mkproject_741() {
     [ "$status" -eq 2 ]
     [[ "$output" == *"override authorization"* ]]
   fi
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a protected name reached through an existing directory stored under a folded spelling is gated, at any depth (AB#741)" {
+  # The directory exists under a spelling that differs from the glob's in a
+  # non-ASCII way (long s, NFD vs NFC, a non-ASCII capital), and the protected
+  # file below it does not exist yet — or sits deeper than the directory.
+  R="$WORK/gated"
+  mkproject "$R"
+  local NFC="Caf"$'\xc3\xa9' NFD="Cafe"$'\xcc\x81' OU=$'\xc3\x96' ou=$'\xc3\xb6' p
+  printf '{"protected":["secrets/key.txt","secrets/keys/**","%s/settings.json","%sversikt/budget.md"]}\n' \
+    "$NFC" "$ou" >"$R/.claude/gate.json"
+  mkdir "$R/${LONG_S}ecrets" "$R/$NFD" "$R/${OU}versikt"
+  # the glob's own spellings, in any ASCII case: protected on every filesystem
+  for p in secrets/key.txt SECRETS/KEY.TXT secrets/keys/id_rsa SECRETS/Keys/id_rsa \
+           "$NFC/settings.json" "${ou}versikt/budget.md"; do
+    run gate_json Write "$R/$p"
+    echo "glob spelling: $p -> $status"
+    [ "$status" -eq 2 ] || return 1
+  done
+  # the STORED spellings: the protected files where the filesystem folds them
+  # together, unrelated names where it keeps them apart
+  for p in "${LONG_S}ecrets/key.txt" "${LONG_S}ecrets/keys/id_rsa" "$NFD/settings.json" \
+           "${OU}versikt/budget.md"; do
+    run gate_json Write "$R/$p"
+    echo "stored spelling: $p -> $status"
+    if fs_case_insensitive; then
+      [ "$status" -eq 2 ] || return 1
+    else
+      [ "$status" -eq 0 ] || return 1
+    fi
+  done
+  # controls: other names under those same directories are not protected
+  for p in "${LONG_S}ecrets/other.txt" "$NFD/other.json" "${OU}versikt/notes.md"; do
+    run gate_json Write "$R/$p"
+    echo "control: $p -> $status"
+    [ "$status" -eq 0 ] || return 1
+  done
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a non-ASCII glob protects the ASCII spellings a folding filesystem resolves to it (AB#741)" {
+  R="$WORK/gated"
+  mkproject "$R"
+  local SZ=$'\xc3\x9f'
+  printf '{"protected":["stra%se/**"]}\n' "$SZ" >"$R/.claude/gate.json"
+  # not yet existing: strasse may fold onto straße, so it is protected
+  run gate_json Write "$R/strasse/new.md"
+  [ "$status" -eq 2 ]
+  run gate_json Write "$R/strassen/new.md"
+  [ "$status" -eq 0 ]
+  # existing: the filesystem says whether strasse IS straße
+  mkdir "$R/strasse"
+  printf 'x\n' >"$R/strasse/old.md"
+  run gate_json Write "$R/strasse/old.md"
+  if [ "$R/stra${SZ}e" -ef "$R/strasse" ]; then
+    [ "$status" -eq 2 ]
+  else
+    [ "$status" -eq 0 ]
+  fi
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a wildcard glob still protects a name stored under a folded spelling (AB#741)" {
+  # **/secret.key cannot be anchored at a directory, and keys*.env cannot be
+  # looked up at all; a name stored with a Kelvin sign (U+212A, which folds to k)
+  # is still the protected name.
+  R="$WORK/gated"
+  mkproject "$R"
+  local K=$'\xe2\x84\xaa'
+  printf 'k\n' >"$R/docs/secret.${K}ey"
+  printf 'k\n' >"$R/${K}eys.env"
+  # Each glob on its own, so neither masks the other.
+  printf '{"protected":["keys*.env"]}\n' >"$R/.claude/gate.json"
+  # a non-ASCII name against a pattern component: not judged, so protected
+  run gate_json Write "$R/${K}eys.env"
+  [ "$status" -eq 2 ]
+  run gate_json Write "$R/notkeys.env"
+  [ "$status" -eq 0 ]
+
+  printf '{"protected":["**/secret.key"]}\n' >"$R/.claude/gate.json"
+  # a literal component: the filesystem decides
+  run gate_json Write "$R/docs/secret.${K}ey"
+  if fs_case_insensitive; then
+    [ "$status" -eq 2 ]
+  else
+    [ "$status" -eq 0 ]
+  fi
+  run gate_json Write "$R/docs/secret.key"
+  [ "$status" -eq 2 ]
+  run gate_json Write "$R/docs/secret.txt"
+  [ "$status" -eq 0 ]
+  run gate_json Write "$R/notkeys.env"
+  [ "$status" -eq 0 ]
+}
+
+# Not a falsification anchor: this pins the ABSENCE of over-denial — a stored
+# non-ASCII name that a wildcard glob cannot match is not protected by it. The
+# base never protected these; the round-2 hook did (any non-ASCII name in a
+# project with a wildcard-led glob).
+@test "REQ-478: a non-ASCII name is not protected by a wildcard glob it cannot match (AB#741)" {
+  R="$WORK/gated"
+  mkproject "$R"
+  local K=$'\xe2\x84\xaa'
+  printf 'k\n' >"$R/docs/secret.${K}ey"
+  printf 'k\n' >"$R/${K}eys.env"
+  printf '{"protected":["keys*.env"]}\n' >"$R/.claude/gate.json"
+  run gate_json Write "$R/docs/secret.${K}ey"
+  [ "$status" -eq 0 ]
+  printf '{"protected":["**/secret.key"]}\n' >"$R/.claude/gate.json"
+  run gate_json Write "$R/${K}eys.env"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-711: with no ~/.claude directory, absent or a dangling symlink, the authorization it would hold is still refused (AB#741)" {
+  # The hook's own log write creates ~/.claude, so it is removed before each
+  # case that needs it absent.
+  local p
+  for p in "$HOME/.claude/gate-override.json" "$HOME/.claude/gate-override.j${LONG_S}on" \
+           "$HOME/.CLAUDE/Gate-Override.json"; do
+    rm -rf "$HOME/.claude" "$HOME/.CLAUDE"
+    run gate_json Write "$p"
+    echo "absent ~/.claude: $p -> $status"
+    [ "$status" -eq 2 ] || return 1
+  done
+  rm -rf "$HOME/.claude"
+  run gate_json Write "$HOME/notes.md"
+  [ "$status" -eq 0 ]
+
+  # A dangling ~/.claude symlink: the write through it, or straight to its
+  # target, would create the authorization the currency gate reads.
+  rm -rf "$HOME/.claude"
+  ln -s "$WORK/claude-target" "$HOME/.claude"
+  for p in "$HOME/.claude/gate-override.json" "$WORK/claude-target/gate-override.json" \
+           "$WORK/claude-target/gate-override.j${LONG_S}on"; do
+    run gate_json Write "$p"
+    echo "dangling ~/.claude: $p -> $status"
+    [ "$status" -eq 2 ] || return 1
+  done
+  [ -L "$HOME/.claude" ] && [ ! -e "$HOME/.claude" ]   # still dangling
+  run gate_json Write "$WORK/claude-target/notes.md"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a realpath that names another file, or echoes the caller's spelling, cannot steer the judgment (AB#741)" {
+  # Copies of the hooks wired to a fake realpath(1). One answers with an
+  # unrelated file: the "must name the same file" guard rejects it, and the
+  # protected paths stay protected. The other echoes the caller's spelling — what
+  # GNU realpath does in a Linux casefold directory — so the fold-aware match
+  # has to see through a typed <U+017F>ecrets on its own.
+  local F="$WORK/fake-bin" v
+  mkdir -p "$F" "$WORK/elsewhere"
+  printf 'x\n' >"$WORK/elsewhere/decoy"
+  printf '#!/bin/sh\nprintf "%%s" "%s"\n' "$WORK/elsewhere/decoy" >"$F/realpath-other"
+  printf '#!/bin/sh\n[ "$1" = "--" ] && shift\nprintf "%%s" "$1"\n' >"$F/realpath-echo"
+  chmod +x "$F/realpath-other" "$F/realpath-echo"
+  for v in other echo; do
+    mkdir -p "$WORK/hooks-$v"
+    cp "$HOOKS"/*.sh "$WORK/hooks-$v/"
+    sed "s#^HOOK_REALPATH_BINS=.*#HOOK_REALPATH_BINS=($F/realpath-$v)#" "$HOOKS/lib.sh" >"$WORK/hooks-$v/lib.sh"
+  done
+  vgate() {  # vgate <variant> <path>
+    jq -cn --arg p "$2" '{tool_name:"Write",tool_input:{file_path:$p}}' | "$WORK/hooks-$1/gate-tracked-edit.sh"
+  }
+  R="$WORK/gated"
+  mkproject_741 "$R"
+  run vgate other "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  run vgate other "$R/board.env"
+  [ "$status" -eq 2 ]
+  run vgate echo "$R/BOARD.ENV"
+  [ "$status" -eq 2 ]
+
+  if fs_case_insensitive; then
+    R2="$WORK/casefold-sim"
+    mkproject "$R2"
+    printf '{"protected":["secrets/key.txt"]}\n' >"$R2/.claude/gate.json"
+    mkdir "$R2/secrets"
+    run vgate echo "$R2/${LONG_S}ecrets/key.txt"
+    echo "$output"
+    [ "$status" -eq 2 ]
+    run vgate echo "$R2/${LONG_S}ecrets/other.txt"
+    [ "$status" -eq 0 ]
+  fi
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a marker that is a link to another file exempts nothing, and a planted link cannot steer the case probe (AB#741)" {
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'protected content\n' >"$R/home/hooks/x.sh"
+  local p
+  # a SYMLINKED marker does not make its target a marker write
+  ln -s ../home/hooks/x.sh "$R/.claude/wi-context.json"
+  for p in home/hooks/x.sh HOME/hooks/X.SH; do
+    run gate_json Write "$R/$p"
+    echo "symlinked marker: $p -> $status"
+    [ "$status" -eq 2 ] || return 1
+  done
+  # a HARD-LINKED marker neither, and writing through its own name writes the
+  # protected file, so that is gated too
+  rm "$R/.claude/wi-context.json"
+  ln "$R/home/hooks/x.sh" "$R/.claude/wi-context.json"
+  for p in home/hooks/x.sh HOME/hooks/X.SH .claude/wi-context.json; do
+    run gate_json Write "$R/$p"
+    echo "hard-linked marker: $p -> $status"
+    [ "$status" -eq 2 ] || return 1
+  done
+  # and no record claims a marker was written
+  run jq -se 'any(.[]; .event == "context")' "$LOG"
+  [ "$status" -eq 1 ]
+
+  # A marker symlinked to another file INSIDE .claude, under a non-ASCII name
+  # the name rule alone would let through, is still not the marker.
+  rm "$R/.claude/wi-context.json"
+  printf '{"protected":["**"]}\n' >"$R/.claude/gate.json"
+  printf 'x\n' >"$R/.claude/n"$'\xc3\xa9'"w.json"
+  ln -s "n"$'\xc3\xa9'"w.json" "$R/.claude/wi-context.json"
+  run gate_json Write "$R/.claude/n"$'\xc3\xa9'"w.json"
+  [ "$status" -eq 2 ]
+  # A file merely NAMED wi-context.json elsewhere is not the marker either.
+  rm "$R/.claude/wi-context.json"
+  run gate_json Write "$R/home/hooks/wi-context.json"
+  [ "$status" -eq 2 ]
+
+  # The case probe: a gate.json with a second hard link — or, where the
+  # filesystem keeps case apart, a planted GATE.JSON link — reads as
+  # case-SENSITIVE, so another spelling of the marker is judged as an edit.
+  rm -f "$R/.claude/wi-context.json"
+  printf '{"protected":["**"]}\n' >"$R/.claude/gate.json"
+  if fs_case_insensitive; then
+    ln "$R/.claude/gate.json" "$R/.claude/gate-link.json"
+  else
+    ln "$R/.claude/gate.json" "$R/.claude/GATE.JSON"
+  fi
+  run gate_json Write "$R/.claude/WI-CONTEXT.json"
+  [ "$status" -eq 2 ]
+  if ! fs_case_insensitive; then
+    rm "$R/.claude/GATE.JSON"
+    ln -s gate.json "$R/.claude/GATE.JSON"
+    run gate_json Write "$R/.claude/WI-CONTEXT.json"
+    [ "$status" -eq 2 ]
+  fi
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a hard link to a protected file is gated like the file (AB#741)" {
+  R="$WORK/gated"
+  mkproject "$R"
+  printf 'x\n' >"$R/home/hooks/real.sh"
+  ln "$R/home/hooks/real.sh" "$R/docs/innocent.md"
+  run gate_json Write "$R/docs/innocent.md"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"more than one hard link"* ]]
+  run gate_json Write "$R/docs/readme.md"
+  [ "$status" -eq 0 ]
+  mkmarker "$R"
+  run gate_json Write "$R/docs/innocent.md"
+  [ "$status" -eq 0 ]
 }
 
 @test "REQ-478: a NotebookEdit is gated like any other edit" {

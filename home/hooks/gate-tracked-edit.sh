@@ -129,19 +129,17 @@ esac
 _a_dir="${abs%/*}"
 [ -n "$_a_dir" ] || _a_dir="/"
 _a_leaf="${abs##*/}"
-_a_parent="${_a_dir##*/}"
 _same_dir=0
 if [ -n "${HOME:-}" ]; then
   if [ -d "$HOME/.claude" ]; then
     [ -d "$_a_dir" ] && [ "$_a_dir" -ef "$HOME/.claude" ] && _same_dir=1
-  elif [ "${_a_dir%/*}" -ef "$HOME" ]; then
-    # No ~/.claude yet — this write would create it, under the name it is given:
-    # .claude in any ASCII case, or a non-ASCII name nothing can judge (".claude"
-    # itself has no non-ASCII spelling that folds onto it, but that is not relied on).
-    case "$_a_parent" in
-      [.][cC][lL][aA][uU][dD][eE]) _same_dir=1 ;;
-    esac
-    hook_has_non_ascii "$_a_parent" && _same_dir=1
+  else
+    # No ~/.claude directory — absent, or a DANGLING symlink: this write may
+    # create it. Compare with where it would be (hook_abs_path follows a
+    # dangling link to its target): the deepest existing ancestors by inode,
+    # the not-yet-existing names one by one (hook_maybe_same_path).
+    _ovr_dir="$(hook_abs_path "$HOME/.claude")" &&
+      hook_maybe_same_path "$_a_dir" "$_ovr_dir" && _same_dir=1
   fi
 fi
 if [ "$_same_dir" -eq 1 ]; then
@@ -179,21 +177,39 @@ marker="$top/.claude/wi-context.json"
 # quietest path in the system would make forging one cheaper than the logged
 # override it replaces.
 #
-# Which write IS the marker is decided by the file, not the string (AB#741): an
-# existing marker — stored under whatever spelling it was created with — is
-# matched BY INODE, so repairing a marker first written as WI-CONTEXT.JSON is
-# still a marker write. A marker that does not exist yet is the exact name in
-# <toplevel>/.claude, or, on a case-insensitive filesystem only (probed with
-# gate.json, which exists here), the same name in another ASCII case — that
-# write creates the marker. On a case-sensitive filesystem a differently-cased
-# name is an unrelated file and is judged as one.
+# Which write IS the marker (AB#741). The exemption is for the marker FILE, so
+# every condition below is about that file, and a write is exempt only when ALL
+# hold:
+#   * it lands directly in <toplevel>/.claude (that directory, by inode);
+#   * an existing marker is neither a symlink nor a hard link (one link) — a
+#     marker that is another file's second name would otherwise exempt THAT
+#     file (.claude/wi-context.json linked to home/hooks/x.sh);
+#   * an existing marker is the written file BY INODE, under a name that is
+#     wi-context.json in some ASCII case or a non-ASCII (folded) spelling — so
+#     repairing a marker first written as WI-CONTEXT.JSON is a marker write;
+#   * a marker that does not exist yet is the exact name, or — on a
+#     case-insensitive filesystem only — the name in another ASCII case, which
+#     creates the marker. The filesystem is probed with gate.json (which exists
+#     here), and the probe refuses to be steered: a planted GATE.JSON that is a
+#     symlink, or a gate.json with a second hard link, reads as case-SENSITIVE,
+#     the conservative answer.
+# On a case-sensitive filesystem a differently-cased name is an unrelated file
+# and is judged as one.
+_fs_folds_case() {
+  [ ! -L "$top/.claude/GATE.JSON" ] && hook_single_link "$gate" &&
+    [ "$top/.claude/GATE.JSON" -ef "$gate" ]
+}
 is_marker=0
-if [ -e "$marker" ]; then
-  [ -e "$abs" ] && [ "$abs" -ef "$marker" ] && is_marker=1
-elif [ "$_a_dir" -ef "$top/.claude" ]; then
-  if [ "$_a_leaf" = "wi-context.json" ]; then
+if [ "$_a_dir" -ef "$top/.claude" ]; then
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    if [ ! -L "$marker" ] && [ -e "$abs" ] && [ "$abs" -ef "$marker" ] &&
+       hook_single_link "$marker" &&
+       { [ "$(hook_lc "$_a_leaf")" = "wi-context.json" ] || hook_has_non_ascii "$_a_leaf"; }; then
+      is_marker=1
+    fi
+  elif [ "$_a_leaf" = "wi-context.json" ]; then
     is_marker=1
-  elif [ "$(hook_lc "$_a_leaf")" = "wi-context.json" ] && [ "$top/.claude/GATE.JSON" -ef "$gate" ]; then
+  elif [ "$(hook_lc "$_a_leaf")" = "wi-context.json" ] && _fs_folds_case; then
     is_marker=1
   fi
 fi
@@ -251,6 +267,12 @@ if hook_has_non_ascii "$_unverified"; then
     unjudged="it contains non-ASCII characters and, with no realpath(1) to read the stored spelling, a case-insensitive filesystem may fold them onto a protected name"
   fi
 fi
+# A hard link is another NAME for the same file, which no path comparison can
+# see: docs/x linked to home/hooks/lib.sh writes the protected file. An existing
+# regular file with more than one link is therefore not judged by its name.
+if [ -z "$unjudged" ] && [ -f "$abs" ] && ! hook_single_link "$abs"; then
+  unjudged="it has more than one hard link, so another of its names may be a protected path"
+fi
 
 if ! jq -e 'type == "object"' "$gate" >/dev/null 2>&1; then
   hook_log_event fault gate-tracked-edit "$top" "$rel" \
@@ -269,38 +291,99 @@ fi
 # files, and a not-yet-existing component has no stored spelling to recover. On
 # a case-sensitive filesystem this over-protects a differently-cased sibling
 # (HOME/x next to home/**) — preferred to a bypass on the default macOS one.
+# The globs are kept as declared too: the fold-aware match below looks them up.
+globs_raw=()
+while IFS= read -r g; do
+  [ -n "$g" ] && globs_raw+=("$g")
+done < <(jq -r '.protected[] | select(type == "string")' "$gate" 2>/dev/null)
+
+[ "${#globs_raw[@]}" -gt 0 ] || exit 0
 globs=()
 while IFS= read -r g; do
-  [ -n "$g" ] && globs+=("$g")
-done < <(jq -r '.protected[] | select(type == "string")' "$gate" 2>/dev/null | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  globs+=("$g")
+done < <(printf '%s\n' ${globs_raw[@]+"${globs_raw[@]}"} | LC_ALL=C tr '[:upper:]' '[:lower:]')
 
-[ "${#globs[@]}" -gt 0 ] || exit 0
+# --- fold-aware matching (AB#741) ---------------------------------------------
+# ASCII names fold only by case, which the match above already ignores. Once a
+# non-ASCII character is in play — in the path (as stored, or as typed for a
+# name that does not exist yet) or in a glob — the stored spelling and the glob
+# can differ at ANY depth and still name one file: a directory created as
+# <U+017F>ecrets answers to secrets/, an NFD Cafe<U+0301> to an NFC Café, an
+# Översikt to översikt, strasse to straße. So the glob is matched component by
+# component, with a comparator that asks the filesystem wherever it can:
+#   * a literal glob component against an EXISTING path component: equal in
+#     ASCII case, or the glob's own spelling looked up in the same (real) parent
+#     directory IS that component, by inode — exact on any filesystem;
+#   * a literal glob component against a NOT-YET-EXISTING component: equal in
+#     ASCII case, a non-ASCII path name (it folds to anything), or a non-ASCII
+#     glob name whose non-ASCII runs may fold to anything (hook_fold_match);
+#   * a partial-wildcard component (keys*.env): a non-ASCII path name matches
+#     (a pattern cannot be looked up), otherwise hook_fold_match;
+#   * '**' is any number of components; a component with '**' inside it is
+#     taken to match the rest of the path.
+# Every answer it gives "no" to is a pair of names the filesystem keeps apart,
+# so this only ever ADDS protection to the plain match.
+_fm_r=(); _fm_rl=(); _fm_g=(); _fm_gl=(); _fm_n=0; _fm_m=0
 
-# An EXISTING name stored with non-ASCII characters can still be what an ASCII
-# protected name resolves to: a directory created as <U+017F>cripts answers to
-# scripts on APFS, and its stored spelling matches no glob. So when the stored
-# path holds non-ASCII, each glob's leading literal part (home for home/**,
-# .claude/gate.json for itself) is compared with the path BY INODE. A glob that
-# opens with a wildcard cannot be anchored that way, so it protects such a path
-# outright — over-denial confined to stored non-ASCII names.
-_stored_alias_of_protected() {
-  local g pre head
-  for g in ${globs[@]+"${globs[@]}"}; do
-    case "$g" in
-      *[*?]*)
-        pre="${g%%[*?]*}"
-        head="${pre%/*}"
-        [ "$head" != "$pre" ] || head=""
-        ;;
-      *) head="$g" ;;
-    esac
-    [ -n "$head" ] || return 0
-    [ -e "$top/$head" ] || continue
-    if [ -d "$top/$head" ]; then
-      hook_rel_under "$abs" "$top/$head" >/dev/null && return 0
-    elif [ -e "$abs" ] && [ "$abs" -ef "$top/$head" ]; then
-      return 0
-    fi
+_fm_split() {  # _fm_split <path> — non-empty components into _fm_parts
+  local IFS=/ c
+  local raw=()
+  read -r -a raw <<<"$1"
+  _fm_parts=()
+  for c in ${raw[@]+"${raw[@]}"}; do
+    [ -n "$c" ] && _fm_parts+=("$c")
+  done
+}
+
+_fm_cmp() {  # _fm_cmp <path index> <glob index>
+  local i="$1" j="$2" k d="$top" r rl g gl
+  r="${_fm_r[i]}"; rl="${_fm_rl[i]}"; g="${_fm_g[j]}"; gl="${_fm_gl[j]}"
+  for (( k = 0; k < i; k++ )); do d="$d/${_fm_r[k]}"; done
+  case "$g" in
+    *'**'*) return 0 ;;
+    *[*?]*)
+      hook_has_non_ascii "$r" && return 0
+      hook_fold_match "$gl" "$rl"
+      return
+      ;;
+  esac
+  [ "$gl" = "$rl" ] && return 0
+  if [ -e "$d/$r" ]; then
+    [ -e "$d/$g" ] && [ "$d/$g" -ef "$d/$r" ]
+    return
+  fi
+  hook_has_non_ascii "$r" && return 0
+  hook_has_non_ascii "$g" && hook_fold_match "$gl" "$rl"
+}
+
+_fm_match() {  # _fm_match <path index> <glob index>
+  local i="$1" j="$2"
+  if [ "$j" -ge "$_fm_m" ]; then
+    [ "$i" -ge "$_fm_n" ]
+    return
+  fi
+  if [ "${_fm_g[j]}" = '**' ]; then
+    _fm_match "$i" $((j + 1)) && return 0
+    [ "$i" -lt "$_fm_n" ] && _fm_match $((i + 1)) "$j"
+    return
+  fi
+  [ "$i" -lt "$_fm_n" ] || return 1
+  _fm_cmp "$i" "$j" && _fm_match $((i + 1)) $((j + 1))
+}
+
+_fold_match_any() {  # is the path protected by some glob under folding?
+  local x gi rel_na=0
+  hook_has_non_ascii "$rel" && rel_na=1
+  _fm_split "$rel"; _fm_r=(${_fm_parts[@]+"${_fm_parts[@]}"})
+  _fm_split "$(hook_lc "$rel")"; _fm_rl=(${_fm_parts[@]+"${_fm_parts[@]}"})
+  _fm_n=${#_fm_r[@]}
+  for (( gi = 0; gi < ${#globs_raw[@]}; gi++ )); do
+    x="${globs_raw[gi]}"
+    [ "$rel_na" -eq 1 ] || hook_has_non_ascii "$x" || continue
+    _fm_split "$x"; _fm_g=(${_fm_parts[@]+"${_fm_parts[@]}"})
+    _fm_split "${globs[gi]}"; _fm_gl=(${_fm_parts[@]+"${_fm_parts[@]}"})
+    _fm_m=${#_fm_g[@]}
+    _fm_match 0 0 && return 0
   done
   return 1
 }
@@ -311,15 +394,18 @@ if [ -n "$unjudged" ]; then
   prot_note="treated as protected: $unjudged"
 elif hook_path_matches "$(hook_lc "$rel")" "${globs[@]}"; then
   :
-elif hook_has_non_ascii "$rel" && _stored_alias_of_protected; then
-  prot_note="protected: its stored non-ASCII spelling is a name the filesystem also resolves from a protected path"
+elif _fold_match_any; then
+  prot_note="protected: a name on its path is a spelling the filesystem resolves to, or may fold onto, a protected path"
 else
   exit 0
 fi
 
 # --- the path is protected from here down -----------------------------------
 
-if [ -f "$marker" ] && jq -e 'type == "object" and (.id? | type == "string") and (.id | length > 0)' \
+# The context is the marker's FIRST JSON value. `jq -n 'input'` makes an empty
+# or whitespace-only marker an error: plain `jq -e` over it produces no value
+# and, under jq 1.6, exits 0 — an empty marker granted protected access (AB#741).
+if [ -f "$marker" ] && jq -en 'input | type == "object" and (.id? | type == "string") and (.id | length > 0)' \
     "$marker" >/dev/null 2>&1; then
 
   # --- one writer per workspace ---------------------------------------------

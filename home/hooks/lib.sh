@@ -218,11 +218,8 @@ hook_canonical_path() {
 hook_rel_under() {
   local p="$1" dir="$2" below=""
   [ -d "$dir" ] || return 1
-  while [ "$p" != "/" ] && [ ! -e "$p" ]; do
-    below="/${p##*/}$below"
-    p="${p%/*}"
-    [ -n "$p" ] || p="/"
-  done
+  # One walk: a component that does not exist is never -ef anything, so it is
+  # simply carried into <below> on the way up.
   while :; do
     if [ "$p" -ef "$dir" ]; then
       printf '%s' "${below#/}"
@@ -261,6 +258,80 @@ hook_has_non_ascii() {
     *[$'\x80'-$'\xff']*) return 0 ;;
   esac
   return 1
+}
+
+# hook_fold_match <pattern> <name> — could <name> be a spelling of a name that
+# <pattern> (ONE path component, already ASCII-lowercased, like <name>) matches,
+# on a filesystem that folds case and Unicode? A sound OVER-approximation:
+# '*' and '?' are glob wildcards within the component, and every run of
+# non-ASCII bytes in <pattern> may fold to any string without '/' (APFS folds
+# e.g. ß to ss, <U+017F> to s). ASCII folds only by case, which the caller has
+# already removed. Matched byte-wise, under the C locale.
+hook_fold_match() {
+  local LC_ALL=C p="$1" re="" i ch na=0
+  for (( i = 0; i < ${#p}; i++ )); do
+    ch="${p:i:1}"
+    case "$ch" in
+      '*') re+='[^/]*'; na=0 ;;
+      '?') re+='[^/]'; na=0 ;;
+      [$'\x80'-$'\xff']) [ "$na" -eq 1 ] || re+='[^/]*'; na=1 ;;
+      '.'|'+'|'('|')'|'['|']'|'{'|'}'|'^'|'$'|'|'|\\) re+="\\$ch"; na=0 ;;
+      *) re+="$ch"; na=0 ;;
+    esac
+  done
+  re="^$re\$"
+  [[ "$2" =~ $re ]]
+}
+
+# hook_maybe_same_name <x> <y> — could two names that do NOT exist yet (so have
+# no stored spelling) be one name on a folding filesystem? ASCII case is
+# compared exactly; a non-ASCII run in either is taken to fold to anything.
+hook_maybe_same_name() {
+  local x y
+  x="$(hook_lc "$1")"
+  y="$(hook_lc "$2")"
+  [ "$x" = "$y" ] && return 0
+  if hook_has_non_ascii "$x"; then
+    hook_has_non_ascii "$y" && return 0
+    hook_fold_match "$x" "$y"
+    return
+  fi
+  hook_has_non_ascii "$y" && hook_fold_match "$y" "$x"
+}
+
+# hook_maybe_same_path <a> <b> — could two absolute, symlink-resolved paths name
+# the same (possibly not-yet-existing) file? Their deepest existing ancestors
+# must be the same directory BY INODE, and the not-yet-existing tails must pair
+# up name by name under hook_maybe_same_name. (If a folded spelling of an
+# existing name were among the tail, that name would exist, so a tail can only
+# fold onto names that are missing too.)
+hook_maybe_same_path() {
+  local a="$1" b="$2" ta="" tb="" x y
+  while [ "$a" != "/" ] && [ -n "$a" ] && [ ! -e "$a" ]; do
+    ta="${a##*/}/$ta"
+    a="${a%/*}"
+  done
+  [ -n "$a" ] || a="/"
+  while [ "$b" != "/" ] && [ -n "$b" ] && [ ! -e "$b" ]; do
+    tb="${b##*/}/$tb"
+    b="${b%/*}"
+  done
+  [ -n "$b" ] || b="/"
+  [ "$a" -ef "$b" ] || return 1
+  while [ -n "$ta" ] || [ -n "$tb" ]; do
+    { [ -n "$ta" ] && [ -n "$tb" ]; } || return 1
+    x="${ta%%/*}"; ta="${ta#*/}"
+    y="${tb%%/*}"; tb="${tb#*/}"
+    hook_maybe_same_name "$x" "$y" || return 1
+  done
+  return 0
+}
+
+# hook_single_link <path> — <path> has exactly one hard link (it is not another
+# name of some other file). find(1)'s -links is POSIX and the same on BSD and
+# GNU, unlike stat's format flags.
+hook_single_link() {
+  [ -n "$(find "$1" -prune -links 1 -print 2>/dev/null)" ]
 }
 
 # The git toplevel that OWNS a path. In a linked worktree this is the worktree
