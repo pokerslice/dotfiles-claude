@@ -238,6 +238,7 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    (two drains disagree about one item), never a reason to adopt the
    comment's id. Board comments are writable by anyone who can comment
    (`docs/security.md` § Drain batch markers).
+   <!-- DEFERRED: AB#748 cross-check only operator-authored markers (a commenter can force a STOP) -->
    **Fresh drain or resume?** Decided by local state alone: a session that
    restores a `BATCH_ID` from its resume note or batch plan is a resume; one
    that has none is a **fresh drain and mints a new id here**, whatever the

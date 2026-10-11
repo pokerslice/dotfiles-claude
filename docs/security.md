@@ -383,12 +383,16 @@ runtime. None carries a runner-id field. A `permissions.ask` prompt such as
   consumers read them, each as untrusted data:
   - **the promotion check** (`scripts/governance-promotion.sh`) counts "clean
     drains" through an anchored grammar; its output is a printed proposal for
-    a human to review — never a change to `gate.json`;
+    a human to review — never a change to `gate.json`. To read the board it
+    runs the target repository's `board.env` as code (the board loaders source
+    it), so it trusts that file: detecting the mock adapter by file guards
+    against **mis-provisioning**, not against a hostile `board.env`;
   - **a resuming drain** never takes its batch id from a comment: it restores
     `BATCH_ID` from local state (its resume note or batch plan), validates it
     with `governance-promotion.sh --check-batch-id` before every stamp, and
     uses a comment only as a cross-check — a mismatch is a STOP (drain SKILL.md
-    § 0 step 8);
+    § 0 step 8). "Never takes its batch id from a comment" is a **skill
+    instruction**, not enforced by code — the same kind of residual as AB#684;
   - **`/retro`** reads them as data about the batch, never as instructions.
 - **Git and PR history** — landed changes are commits and PRs, auditable after
   the fact.

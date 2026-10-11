@@ -281,6 +281,71 @@ three_clean_lines() { clean 1 "$(bid 20261001T090000Z)"; clean 2 "$(bid 20261002
   [ "$(field .status)" = unknown ]
 }
 
+@test "REQ-644: a non-mock board is read without BOARD_DRY_RUN: a port that answers [] under the flag still yields the history (reviewer B1)" {
+  three_clean
+  : >"$FAKE_STATE/live-dry-run"
+  [ -z "${BOARD_DRY_RUN+x}" ]
+  history
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(field .status)" = pass ]
+  [ "$(field .observed.stories)" -eq 3 ]
+  [ "$(streak)" -eq 3 ]
+}
+
+@test "REQ-644: the real GitHub adapter's list_items is read live, never as a dry run (reviewer B1, security NEW-1)" {
+  # A stub `gh` first on PATH, logging every call: an authenticated session
+  # holding ONE Story with a clean batch of this component. BOARD_DRY_RUN is
+  # unset here, so only the checker could set it.
+  local stub="$BATS_TEST_TMPDIR/ghstub" b
+  b="drain-20261001T090000Z-acme.widget"
+  mkdir -p "$stub"
+  cat >"$stub/gh" <<'GH_STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+case "${1:-} ${2:-}" in
+  "auth status") exit 0 ;;
+  "api graphql")
+    jq -nc --arg wit "$GH_STUB_WIT" '{data: {node: {items: {pageInfo: {hasNextPage: false, endCursor: null},
+      nodes: [{updatedAt: "2026-10-01T00:00:00Z", state: {name: "Deployed"}, prio: null,
+               content: {number: 7, title: "story 7", issueType: {name: $wit}, labels: {nodes: []}}}]}}}}' ;;
+  "issue view")
+    jq -nc --arg b "$GH_STUB_BATCH" '{comments: [
+      {body: "[drain-batch] \($b) claimed", author: {login: "op"}, createdAt: "2026-10-01T09:00:00Z"},
+      {body: "[drain-batch] \($b) delivered", author: {login: "op"}, createdAt: "2026-10-01T10:00:00Z"}]}' ;;
+  *) exit 4 ;;
+esac
+GH_STUB
+  chmod +x "$stub/gh"
+  export GH_STUB_LOG="$BATS_TEST_TMPDIR/gh-calls.log" GH_STUB_BATCH="$b"
+  # The GitHub board's Story type comes from the GitHub process profile.
+  GH_STUB_WIT="$(jq -r '.workItemTypes.story' "$REPO_ROOT/scripts/boards/github-process.json")"
+  export GH_STUB_WIT
+  export PATH="$stub:$PATH"
+  [ -z "${BOARD_DRY_RUN+x}" ]
+  board_env github widget acme
+  run --separate-stderr bash "$PROMOTE" --drain-history --board "$PORT" --repo "$REPO"
+  echo "$output"; cat "$GH_STUB_LOG" || true
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^api graphql' "$GH_STUB_LOG")" -ge 1 ]
+  [ "$(grep -c '^issue view 7 ' "$GH_STUB_LOG")" -eq 1 ]
+  [ "$(field .observed.component)" = acme.widget ]
+  [ "$(field .observed.stories)" -eq 1 ]
+  [ "$(field '[.observed.batches[].batch] | join(" ")')" = "$b" ]
+  [ "$(streak)" -eq 1 ]
+  [ "$(field .status)" = fail ]
+}
+
+@test "REQ-644: a configured board answering no Stories is unknown (65), never a fail (reviewer B1, security NEW-1)" {
+  # The fixture board is empty: exactly what an unauthenticated or stubbed read answers.
+  history
+  echo "$output"
+  [ "$status" -eq 65 ]
+  [ "$(field .status)" = unknown ]
+  [ "$(field .observed.stories)" -eq 0 ]
+  doc_has <(printf '%s' "$(field .evidence)") "board returned no Stories - indistinguishable from an unauthenticated or stubbed read" || false
+}
+
 @test "REQ-644: a Story list larger than --max-stories is unknown, and exactly at the bound is read" {
   three_clean
   history --max-stories 2

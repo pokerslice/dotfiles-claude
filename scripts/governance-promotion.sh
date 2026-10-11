@@ -129,14 +129,33 @@
 # report's `.test_only_mock_override`, so a report produced under it can never
 # pass for a real one.
 #
-# READ-ONLY. Every board port call is made with BOARD_DRY_RUN=1: the adapters
-# never suppress a read under it, and the mock adapter's one write-on-read (it
-# upgrades an older board's vocabulary in place) then happens in memory only.
+# READ-ONLY. The checker makes only reads (list_items, get_comments). It passes
+# BOARD_DRY_RUN=1 to the port ONLY for the mock adapter, whose one write-on-read
+# (it upgrades an older board's vocabulary in place) then happens in memory
+# only. A real adapter never gets the flag: under it the GitHub adapter's
+# `list_items` announces a dry run and answers `[]` without reading the board
+# (docs/board-port.md § Per-adapter authority: the list/query reads are not yet
+# covered by the "reads never gate on BOARD_DRY_RUN" rule), which would read as
+# an empty board.
+#   * ZERO STORIES IS UNKNOWN. For the same reason, a configured board whose
+#     `list_items` answers no Stories at all is `unknown`, never `fail`: that
+#     answer is indistinguishable from an unauthenticated or stubbed read (Azure
+#     DevOps with no credential answers an empty list too).
 #
-# OUTPUT. Everything printed passes through inert() (C0, DEL, C1, the bidi
-# controls, LS/PS and BOM removed) or is JSON written with `jq -a` (all
-# non-ASCII escaped), so a hostile repo path, forge.env key or board.env value
-# cannot reach the terminal as a control sequence or a reordering mark.
+# TRUST IN THE TARGET REPO. board.env is shell: the board's loaders SOURCE it,
+# so clean-drains runs the target repository's board.env as code. Detecting the
+# mock by FILE guards against MIS-PROVISIONING (a repo pointed at a test double
+# by mistake); it is no defence against a hostile board.env, which can make the
+# port answer anything. Likewise, "a resuming drain never takes its batch id
+# from a comment" (drain SKILL.md) is a skill instruction, not enforced by code
+# here — the same kind of residual as AB#684.
+# DEFERRED: AB#748 pin markers to operator author; readonly BOARD_PORT_DIR before board.env
+#
+# OUTPUT. Everything printed passes through inert() (C0 and DEL removed, every
+# byte >= 0x80 replaced with '?', so it is pure ASCII) or is JSON written with
+# `jq -a` (all non-ASCII escaped), so a hostile repo path, forge.env key or
+# board.env value cannot reach the terminal as a control sequence or a
+# reordering mark.
 #
 # Usage:
 #   governance-promotion.sh [--repo <dir>] [--to <profile>] [--board <port.sh>]
@@ -197,27 +216,20 @@ governed|coverage-gate||falsification coverage already resolves to gate'
 # Allowed clock skew, in seconds, before a batch id counts as future-dated.
 FUTURE_SKEW_SECONDS=300
 
-# inert <text> — one terminal-inert line: CR/LF/TAB become spaces; the other C0
-# controls, DEL, the C1 controls (U+0080-U+009F, e.g. U+009B, the one-character
-# CSI), the bidi controls (U+200E/U+200F, U+202A-U+202E, U+2066-U+2069, and
-# U+061C), LS/PS (U+2028/U+2029) and the BOM (U+FEFF) are removed. The
-# script's own messages are ASCII, so on a hostile-but-ASCII-free input stderr
-# stays pure ASCII. The same byte-level rules as
-# scripts/boards/sanitize-untrusted-text.sh, plus the bidi controls and the BOM
-# it does not strip; self-contained because this runs before the harness root
-# is resolved (a usage error already prints a caller-supplied argument). The
-# multi-byte characters are matched as their UTF-8 byte sequences under
-# LC_ALL=C, so the result does not depend on the locale; a lone byte >= 0x80 is
-# left alone (it is also every UTF-8 continuation byte).
+# inert <text> — one terminal-inert, pure-ASCII line: CR/LF/TAB become spaces,
+# the other C0 controls and DEL are removed, and EVERY byte >= 0x80 becomes '?'.
+# Mapping bytes one-for-one (never deleting a multi-byte sequence) leaves
+# nothing to reassemble: deleting `\302\233` from `\302\302\233\233` would
+# leave a new `\302\233` (a C1 CSI) behind. So no C1 control, bidi control,
+# LS/PS or BOM can survive, in any encoding. Byte-wise under LC_ALL=C, so the
+# result does not depend on the locale. Self-contained because this runs before
+# the harness root is resolved (a usage error already prints a caller-supplied
+# argument).
 inert() {
   printf '%s' "$1" \
     | LC_ALL=C tr '\n\t\r' '   ' \
     | LC_ALL=C tr -d '\000-\037\177' \
-    | LC_ALL=C sed -e $'s/\xc2[\x80-\x9f]//g' \
-                   -e $'s/\xe2\x80[\x8e\x8f\xa8-\xae]//g' \
-                   -e $'s/\xe2\x81[\xa6-\xa9]//g' \
-                   -e $'s/\xd8\x9c//g' \
-                   -e $'s/\xef\xbb\xbf//g'
+    | LC_ALL=C tr '\200-\377' '?'
 }
 
 say() { printf 'governance-promotion: %s\n' "$(inert "$1")" >&2; }
@@ -227,7 +239,7 @@ usage_error() { say "$1"; exit 64; }
 san() {
   local s cut
   s="$(inert "$1")"
-  cut="$(printf '%s' "$s" | cut -c1-120)"
+  cut="$(printf '%s' "$s" | LC_ALL=C cut -c1-120)"
   if [ "${#s}" -gt "${#cut}" ]; then printf '%s...' "$cut"; else printf '%s' "$cut"; fi
 }
 
@@ -601,7 +613,7 @@ crit_forge_and_queue() {
 }
 
 crit_clean_drains() {
-  local need="$1" items total ids id comments rc calls=0 events='' out note='' seen
+  local need="$1" items total ids id comments rc calls=0 events='' out note='' seen dry
   if ! board_context; then
     if [ "$B_CONFIGURED" -eq 0 ]; then
       body clean-drains fail "no board is configured (board.env): drain history is recorded on the board, so a repo without one has none" '{"board":false}'
@@ -627,8 +639,12 @@ crit_clean_drains() {
   if [ ! -f "$board" ]; then
     body clean-drains unknown "the board port is missing: $(san "$board")" "$seen"; return
   fi
+  # BOARD_DRY_RUN=1 for the mock ONLY (see READ-ONLY in the header): a live
+  # adapter's list_items answers [] under it without reading the board.
+  dry=""
+  [ "$B_MOCK" -ne 1 ] || dry="BOARD_DRY_RUN=1"
   rc=0
-  items="$(cd "$top" && BOARD_DRY_RUN=1 bash "$board" list_items "$B_WIT" 2>/dev/null </dev/null)" || rc=$?
+  items="$(cd "$top" && env ${dry:+"$dry"} bash "$board" list_items "$B_WIT" 2>/dev/null </dev/null)" || rc=$?
   if [ "$rc" -ne 0 ] || ! ids="$(jq -rs '
         if length == 1 and (.[0] | type) == "array"
            and all(.[0][]; type == "object" and ((.id | tostring) | test("\\A[0-9]{1,12}\\z")))
@@ -643,13 +659,19 @@ crit_clean_drains() {
       "$(jq -c --argjson n "$total" '. + {stories: $n}' <<<"$seen")"
     return
   fi
+  if [ "$total" -eq 0 ]; then
+    body clean-drains unknown \
+      "board returned no Stories - indistinguishable from an unauthenticated or stubbed read" \
+      "$(jq -c '. + {stories: 0}' <<<"$seen")"
+    return
+  fi
   # fd 3 carries the id list, and every child gets /dev/null on stdin: a port
   # that reads stdin must not be able to swallow the ids still to come.
   while IFS= read -r id <&3; do
     [ -n "$id" ] || continue
     calls=$((calls + 1))
     rc=0
-    comments="$(cd "$top" && BOARD_DRY_RUN=1 bash "$board" get_comments "$id" 2>/dev/null </dev/null)" || rc=$?
+    comments="$(cd "$top" && env ${dry:+"$dry"} bash "$board" get_comments "$id" 2>/dev/null </dev/null)" || rc=$?
     if [ "$rc" -eq 1 ]; then continue; fi   # gone since list_items: nothing to read
     if [ "$rc" -ne 0 ]; then
       body clean-drains unknown "get_comments $id through the board port failed (exit $rc) - the history cannot be read" "$seen"; return

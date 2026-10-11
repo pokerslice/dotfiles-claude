@@ -81,6 +81,9 @@ printf '%s %s\n' "$1" "${2:-}" >>"$FAKE_STATE/calls.log"
 case "$1" in
   list_items)
     [ ! -f "$FAKE_STATE/list-fails" ] || exit 3
+    # Behave as a LIVE adapter does under BOARD_DRY_RUN=1: announce a dry run
+    # and answer [] without reading the board.
+    if [ -f "$FAKE_STATE/live-dry-run" ] && [ "${BOARD_DRY_RUN:-}" = 1 ]; then echo '[]'; exit 0; fi
     jq -c '[keys_unsorted[] | {id: .}]' "$FAKE_STATE/board.json" ;;
   get_comments)
     [ ! -f "$FAKE_STATE/comments-fail" ] || exit 3

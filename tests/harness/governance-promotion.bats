@@ -234,6 +234,48 @@ harness_copy() {
   ascii_inert "$stderr" || false
 }
 
+# Nested inputs, as printf escapes: removing one inner sequence must not leave
+# a new one behind — C1 CSI (\302\233), RLO (\342\200\256), BOM (\357\273\277)
+# wrapped around each other, and a 3-deep CSI (reviewer B2, security NEW-2).
+NESTED_ESC='\302\302\233\233 \342\200\342\200\256\256 \302\342\200\256\233 \302\357\273\277\233 \302\302\302\233\233\233'
+
+@test "REQ-644: nested C1/bidi/BOM bytes in --repo cannot reassemble on stderr, under LC_ALL=C or UTF-8 (reviewer B2)" {
+  local loc e x
+  for loc in C en_US.UTF-8; do
+    for e in $NESTED_ESC; do
+      # shellcheck disable=SC2059  # the escapes ARE the format
+      x="$(printf "$e")"
+      run --separate-stderr env LC_ALL="$loc" bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "nx-$x-end"
+      echo "LC_ALL=$loc input=$e status=$status"; printf '%s\n' "$stderr" | od -c | head -5
+      [ "$status" -eq 65 ]
+      # Positive control: the argument IS printed, its bytes made inert.
+      doc_has <(printf '%s' "$stderr") "'nx-" || false
+      ascii_inert "$output" || false
+      ascii_inert "$stderr" || false
+    done
+  done
+}
+
+@test "REQ-644: nested C1/bidi/BOM bytes in the resolver's stderr cannot reassemble when relayed, under LC_ALL=C or UTF-8 (security NEW-2)" {
+  # A resolver beside a copy of the checker that writes every nested input to
+  # stderr, one line each, and fails: the relay runs before the exit is read.
+  local h="$BATS_TEST_TMPDIR/harness" loc e
+  harness_copy "$h"
+  { printf '#!/usr/bin/env bash\n'
+    for e in $NESTED_ESC; do printf "printf 'relay-%s-end\\\\n' >&2\n" "$e"; done
+    printf 'exit 2\n'; } >"$h/scripts/governance-profile.sh"
+  for loc in C en_US.UTF-8; do
+    run --separate-stderr env LC_ALL="$loc" bash "$h/scripts/governance-promotion.sh" --board "$FAKE_PORT_PATH" --repo "$REPO"
+    echo "LC_ALL=$loc status=$status"; printf '%s\n' "$stderr" | od -c | head -12
+    [ "$status" -eq 65 ]
+    # Positive control: all five lines were relayed (byte-wise, so a line
+    # still holding invalid UTF-8 is counted too).
+    [ "$(printf '%s\n' "$stderr" | LC_ALL=C grep -c 'relay-.*-end')" -eq 5 ]
+    ascii_inert "$output" || false
+    ascii_inert "$stderr" || false
+  done
+}
+
 @test "REQ-644: clean-drains alone failing (history one short) makes the repo not eligible" {
   { clean 1 "$(bid 20261001T090000Z)"; clean 2 "$(bid 20261002T090000Z)"; } | board
   promote
