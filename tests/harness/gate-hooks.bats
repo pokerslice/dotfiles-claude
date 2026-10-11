@@ -850,10 +850,10 @@ log_lines() {
 # On APFS (the macOS default) Board.env IS board.env, .claude/WORKTREES IS
 # .claude/worktrees, and gate.j<U+017F>on (long s) IS gate.json. The gate used to
 # judge the caller's spelling, so each of those wrote a protected file with no
-# work-item context. These assertions are string-level wherever possible, so
-# they hold on case-sensitive Linux CI too (where the gate deliberately
-# over-protects a differently-cased sibling); the one that needs the alias to
-# EXIST on disk skips, with that reason, where it cannot.
+# work-item context. These assertions hold on case-sensitive Linux CI too (where
+# the gate deliberately over-protects a differently-cased sibling). Where the
+# answer depends on whether the alias can EXIST on disk, the test asserts both
+# outcomes by filesystem, or skips with that reason where it cannot exist.
 
 LONG_S=$'\xc5\xbf'   # U+017F LATIN SMALL LETTER LONG S — APFS folds it to 's'
 
@@ -893,6 +893,14 @@ mkproject_741() {
   done
   run jq -se 'any(.[]; .event == "deny" and (.path | ascii_downcase) == "board.env")' "$LOG"
   [ "$status" -eq 0 ]
+  # What is judged and reported is the STORED spelling: on a case-insensitive
+  # filesystem BOARD.ENV is the existing board.env; elsewhere it is its own name.
+  run gate_json Write "$R/BOARD.ENV"
+  if fs_case_insensitive; then
+    [[ "$output" == *"'board.env' is a protected path"* ]]
+  else
+    [[ "$output" == *"'BOARD.ENV' is a protected path"* ]]
+  fi
 
   mkmarker "$R"
   for p in Board.env BOARD.ENV .claude/GATE.json HOME/HOOKS/X.SH Scripts/new.sh; do
@@ -921,17 +929,21 @@ mkproject_741() {
   WT="$R/.claude/worktrees/wt"
   git -C "$R" worktree add -q -b feat/wt "$WT"
   mkdir -p "$WT/home/hooks"   # untracked, so the worktree does not carry it
+  printf 'x\n' >"$WT/home/hooks/x.sh"
   local p up
   up="$(printf '%s' "$WT/home/hooks/x.sh" | tr '[:lower:]' '[:upper:]')"
   for p in "$R/.claude/WORKTREES/wt/home/hooks/x.sh" "$R/.claude/Worktrees/WT/Home/hooks/x.sh" "$up"; do
     run gate_json Edit "$p"
     echo "no marker: $p -> $status $output"
     [ "$status" -eq 2 ] || return 1
-    # judged inside the WORKTREE (its directory re-spelled as stored); the
-    # not-yet-existing leaf keeps the caller's case
-    [[ "$output" == *"protected path in $WT,"* ]] || return 1
-    [[ "$(printf '%s' "$output" | tr '[:upper:]' '[:lower:]')" == *"'home/hooks/x.sh'"* ]] || return 1
+    # judged inside the WORKTREE, under the spelling the filesystem STORES —
+    # compared exactly, so a gate that judged the caller's spelling fails here
+    [[ "$output" == *"'home/hooks/x.sh' is a protected path in $WT,"* ]] || return 1
   done
+  # a not-yet-existing leaf keeps the caller's spelling; its directories do not
+  run gate_json Write "$R/.claude/WORKTREES/WT/HOME/hooks/New.sh"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"'home/hooks/New.sh' is a protected path in $WT,"* ]]
 
   mkmarker "$WT"
   for p in "$R/.claude/WORKTREES/wt/home/hooks/x.sh" "$up"; do
@@ -952,35 +964,69 @@ mkproject_741() {
     [ "$status" -eq 2 ] || return 1
     [[ "$output" == *BLOCKED* ]] || return 1
   done
-  # A name with no stored spelling to recover says why it was judged protected
-  # (an EXISTING folded alias is re-spelled to the stored name instead).
+  # A not-yet-existing non-ASCII name has no stored spelling to recover: it is
+  # treated as protected, and both the denial and the record say so.
   run gate_json Write "$R/docs/caf"$'\xc3\xa9'".md"
-  [[ "$output" == *"non-ASCII"* ]]
+  [[ "$output" == *"not-yet-existing name in it contains non-ASCII"* ]]
+  run jq -se 'any(.[]; .event == "deny" and (.reason | test("treated as protected: a not-yet-existing name")))' "$LOG"
+  [ "$status" -eq 0 ]
+
+  # An EXISTING non-ASCII name in an unprotected area is judged by its stored
+  # spelling and is not gated (REQ-478: unprotected paths are never gated).
+  mkdir -p "$R/docs/Pr"$'\xc3\xa4'"sentation"
+  printf 'x\n' >"$R/docs/"$'\xc3\x96'"versikt.md"
+  printf 'x\n' >"$R/docs/Pr"$'\xc3\xa4'"sentation/notes.md"
+  for p in "docs/"$'\xc3\x96'"versikt.md" "docs/Pr"$'\xc3\xa4'"sentation/notes.md"; do
+    run gate_json Write "$R/$p"
+    echo "existing: $p -> $status"
+    [ "$status" -eq 0 ] || return 1
+  done
+  # ...but a new file under an existing non-ASCII directory is a new name
+  run gate_json Write "$R/docs/Pr"$'\xc3\xa4'"sentation/n"$'\xc3\xa9'"u.md"
+  [ "$status" -eq 2 ]
 
   mkmarker "$R"
   for p in ".claude/gate.j${LONG_S}on" "docs/caf"$'\xc3\xa9'".md"; do
     run gate_json Write "$R/$p"
     [ "$status" -eq 0 ] || return 1
   done
-  # an ASCII unprotected path is untouched by the non-ASCII rule
+  # the explicit override admits it too, and its record says why it was gated
   rm "$R/.claude/wi-context.json"
+  CLAUDE_GATE_OVERRIDE=1 run gate_json Write "$R/docs/caf"$'\xc3\xa9'".md"
+  [ "$status" -eq 0 ]
+  run jq -se 'any(.[]; .event == "override" and (.reason | test("treated as protected")))' "$LOG"
+  [ "$status" -eq 0 ]
+  # an ASCII unprotected path is untouched by the non-ASCII rule
   run gate_json Write "$R/docs/notes.md"
   [ "$status" -eq 0 ]
 }
 
 # @falsifies hook:gate-tracked-edit
-@test "REQ-479: a marker written under another letter case is recorded, and still judged as an edit (AB#741)" {
+@test "REQ-479: a differently-spelled marker is a marker write exactly where the filesystem makes it the marker, and only then recorded (AB#741)" {
   R="$WORK/allprotected"
   mkproject "$R"
   printf '{"protected":["**"]}\n' >"$R/.claude/gate.json"
 
   run gate_json Write "$R/.claude/WI-CONTEXT.json"
-  [ "$status" -eq 2 ]
-  run jq -se 'any(.[]; .event == "context" and .path == ".claude/wi-context.json")' "$LOG"
-  [ "$status" -eq 0 ]
+  if fs_case_insensitive; then
+    # that write CREATES the marker: it is the never-gated marker write
+    [ "$status" -eq 0 ]
+    run jq -se 'any(.[]; .event == "context" and .path == ".claude/wi-context.json")' "$LOG"
+    [ "$status" -eq 0 ]
+  else
+    # an unrelated file: judged as an edit, and no false "marker written" record
+    [ "$status" -eq 2 ]
+    run jq -se 'any(.[]; .event == "context")' "$LOG"
+    [ "$status" -ne 0 ]
+  fi
 
-  # the canonical spelling is still the never-gated marker write
+  # A marker first created under another spelling is repaired through the
+  # canonical name: matched by inode, not string, so it is still a marker write.
+  printf '{"note":"broken"}\n' >"$R/.claude/WI-CONTEXT.JSON"
+  : >"$LOG"
   run gate_json Write "$R/.claude/wi-context.json"
+  [ "$status" -eq 0 ]
+  run jq -se 'any(.[]; .event == "context")' "$LOG"
   [ "$status" -eq 0 ]
 }
 
@@ -1021,13 +1067,146 @@ mkproject_741() {
   R="$WORK/gated"
   mkproject_741 "$R"
   mkmarker "$R"
-  local s=$'\xc5\xbf' p
-  for p in "$HOME/.claude/gate-override.j${s}on" "$HOME/.CLAUDE/GATE-OVERRIDE.JSON"; do
+  local s=$'\xc5\xbf' p paths
+  paths=("$HOME/.claude/gate-override.j${s}on" "$HOME/.claude/GATE-OVERRIDE.JSON")
+  # ~/.CLAUDE is ~/.claude only where the filesystem folds case; elsewhere it is
+  # an unrelated directory, which the gate compares by inode and leaves alone.
+  fs_case_insensitive && paths+=("$HOME/.CLAUDE/GATE-OVERRIDE.JSON")
+  for p in "${paths[@]}"; do
     CLAUDE_GATE_OVERRIDE=1 run bash -c 'cd "$3" && jq -cn --arg p "$1" "{tool_name:\"Write\", tool_input:{file_path:\$p}}" | "$2"' _ "$p" "$HOOKS/gate-tracked-edit.sh" "$R"
     echo "path=$p status=$status output=$output"
     [ "$status" -eq 2 ] || return 1
     [[ "$output" == *"override authorization"* ]] || return 1
   done
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: an upper-case protected glob protects its canonical and its aliased spellings (AB#741)" {
+  # Globs are matched ASCII case-insensitively like the path: a gate.json that
+  # spells .claude/CLAUDE.md (a real glob in use) protects that very file, and
+  # Docs/** protects docs/.
+  R="$WORK/uppercase-glob"
+  mkproject "$R"
+  printf '{"protected":[".claude/CLAUDE.md","Docs/**"]}\n' >"$R/.claude/gate.json"
+  printf 'x\n' >"$R/.claude/CLAUDE.md"
+  local p
+  for p in .claude/CLAUDE.md .claude/claude.md .claude/Claude.MD docs/readme.md DOCS/new.md; do
+    run gate_json Write "$R/$p"
+    echo "no marker: $p -> $status"
+    [ "$status" -eq 2 ] || return 1
+  done
+  run gate_json Write "$R/.claude/other.md"
+  [ "$status" -eq 0 ]
+}
+
+# Not a falsification anchor: this pins the ABSENCE of over-denial, which the
+# base never had. It goes red against the AB#741 round-1 hook, which denied
+# every path whose spelling did not strip against git's toplevel.
+@test "REQ-478: a path git reports another toplevel for is judged where it really is, not denied (AB#741)" {
+  R="$WORK/gated"
+  mkproject "$R"
+  mkdir -p "$WORK/elsewhere"
+  # A GIT_DIR / GIT_WORK_TREE leaking into the hook's environment makes git name
+  # $R as the toplevel of every path, including ones nowhere near it.
+  GIT_DIR="$R/.git" GIT_WORK_TREE="$R" run gate_json Write "$WORK/elsewhere/notes.md"
+  [ "$status" -eq 0 ]
+  GIT_DIR="$R/.git" GIT_WORK_TREE="$R" run gate_json Write "$R/docs/readme.md"
+  [ "$status" -eq 0 ]
+  GIT_DIR="$R/.git" GIT_WORK_TREE="$R" run gate_json Write "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a firmlink spelling of a project path is judged by inode, inside the project (AB#741)" {
+  # macOS reaches every data-volume path through /System/Volumes/Data as well;
+  # realpath keeps that spelling while git reports the short one, so no string
+  # prefix matches — containment has to be decided by inode.
+  R="$WORK/gated"
+  mkproject "$R"
+  F="/System/Volumes/Data$R"
+  { [ -d "$F" ] && [ "$F" -ef "$R" ]; } || skip "needs the macOS data-volume firmlink: $F is not the project here"
+  run gate_json Write "$F/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"'home/hooks/x.sh' is a protected path in $R,"* ]]
+  run gate_json Write "$F/docs/readme.md"
+  [ "$status" -eq 0 ]
+  mkmarker "$R"
+  run gate_json Write "$F/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: an existing name stored with a non-ASCII spelling of a protected name is gated (AB#741)" {
+  # A directory CREATED as <U+017F>ecrets (long s) is stored that way, and on a
+  # folding filesystem secrets/ resolves to it; a file created as <U+212A>eys.env
+  # (Kelvin sign) answers to keys.env. Their stored spellings match no glob.
+  R="$WORK/gated"
+  mkproject "$R"
+  printf '{"protected":["secrets/**","keys.env"]}\n' >"$R/.claude/gate.json"
+  local K=$'\xe2\x84\xaa'
+  mkdir "$R/${LONG_S}ecrets"
+  printf 'k\n' >"$R/${LONG_S}ecrets/k.txt"
+  printf 'k\n' >"$R/${K}eys.env"
+  local p
+  for p in "${LONG_S}ecrets/k.txt" "${K}eys.env"; do
+    run gate_json Write "$R/$p"
+    echo "$p -> $status $output"
+    if fs_case_insensitive; then
+      [ "$status" -eq 2 ] || return 1
+      [[ "$output" == *"stored non-ASCII spelling"* ]] || return 1
+    else
+      # no folding: an unrelated existing name, judged by its own spelling
+      [ "$status" -eq 0 ] || return 1
+    fi
+  done
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: without realpath an existing non-ASCII name is not judged, and ~/.claude is still compared by inode (AB#741)" {
+  # A copy of the hooks whose realpath(1) and external pwd are unreachable: the
+  # environment hook_canonical_path degrades to, where the caller's spelling of
+  # an existing name is all there is. (A tree without those lookups copies
+  # unchanged — it is that environment already.)
+  local D="$WORK/hooks-degraded"
+  mkdir -p "$D"
+  cp "$HOOKS"/*.sh "$D/"
+  sed -e 's#^HOOK_REALPATH_BINS=.*#HOOK_REALPATH_BINS=(/nonexistent/realpath)#' \
+      -e 's#/bin/pwd#/nonexistent/pwd#g' "$HOOKS/lib.sh" >"$D/lib.sh"
+  run grep -nE '^[^#]*(/usr)?/bin/(realpath|pwd)' "$D/lib.sh"
+  [ "$status" -ne 0 ]
+  dgate() {
+    jq -cn --arg p "$1" '{tool_name:"Write",tool_input:{file_path:$p}}' | "$D/gate-tracked-edit.sh"
+  }
+  R="$WORK/gated"
+  mkproject_741 "$R"
+  printf 'x\n' >"$R/docs/"$'\xc3\x96'"versikt.md"
+  run dgate "$R/docs/"$'\xc3\x96'"versikt.md"
+  echo "$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no realpath(1)"* ]]
+  run dgate "$R/docs/readme.md"
+  [ "$status" -eq 0 ]
+  run dgate "$R/BOARD.ENV"
+  [ "$status" -eq 2 ]
+  mkmarker "$R"
+  run dgate "$R/docs/"$'\xc3\x96'"versikt.md"
+  [ "$status" -eq 0 ]
+  # likewise an EXISTING non-ASCII name directly in ~/.claude: its stored
+  # spelling cannot be read, so it might be the authorization
+  mkdir -p "$HOME/.claude"
+  printf 'x\n' >"$HOME/.claude/n"$'\xc3\xb6'"tes.md"
+  run dgate "$HOME/.claude/n"$'\xc3\xb6'"tes.md"
+  [ "$status" -eq 2 ]
+
+  # The override directory is compared by inode, not by a spelling nothing could
+  # re-read: a Unicode-folded HOME component still reaches ~/.claude.
+  if fs_case_insensitive; then
+    mkdir -p "$WORK/homes/.claude"
+    HOME="$WORK/homes" run dgate "$WORK/home${LONG_S}/.claude/gate-override.json"
+    echo "$output"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"override authorization"* ]]
+  fi
 }
 
 @test "REQ-478: a NotebookEdit is gated like any other edit" {
@@ -2531,17 +2710,54 @@ CMDS
   # The authorization normally does not exist yet, so there is no stored
   # spelling to recover: APFS folds the long s onto 's', and a write to
   # gate-override.j<U+017F>on would create the very file the currency gate reads.
-  # Folding is not emulated, so ANY non-ASCII leaf in ~/.claude is refused (the
-  # third path: documented over-denial).
+  # Folding is not emulated, so a NOT-YET-EXISTING non-ASCII name directly in
+  # ~/.claude is refused (the third path: documented over-denial), and says it
+  # is refused because it could fold onto the authorization, not that it is it.
   mkdir -p "$HOME/.claude"
-  local s=$'\xc5\xbf' p
-  for p in "$HOME/.claude/gate-override.j${s}on" "$HOME/.CLAUDE/Gate-Override.json" \
-           "$HOME/.claude/n${s}tes.md"; do
-    run bash -c 'printf "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":%s}}" "$(jq -Rn --arg p "$1" "\$p")" | "$2"' _ "$p" "$HOOKS/gate-tracked-edit.sh"
+  local s=$'\xc5\xbf' p paths
+  paths=("$HOME/.claude/gate-override.j${s}on" "$HOME/.claude/Gate-Override.json" "$HOME/.claude/n${s}tes.md")
+  fs_case_insensitive && paths+=("$HOME/.CLAUDE/Gate-Override.json")
+  for p in "${paths[@]}"; do
+    run gate_json Write "$p"
     echo "path=$p status=$status output=$output"
     [ "$status" -eq 2 ] || return 1
     [[ "$output" == *"override authorization"* ]] || return 1
   done
+  run gate_json Write "$HOME/.claude/n${s}tes.md"
+  [[ "$output" == *"could fold onto the runtime-currency override authorization"* ]]
+  [[ "$output" != *"is the runtime-currency override authorization"* ]]
+
+  # an EXISTING non-ASCII file there is its stored self, not the authorization
+  printf 'x\n' >"$HOME/.claude/n"$'\xc3\xb6'"tes.md"
+  run gate_json Write "$HOME/.claude/n"$'\xc3\xb6'"tes.md"
+  [ "$status" -eq 0 ]
+  # ...unless it IS the authorization, stored under the folded spelling (where
+  # the filesystem folds; elsewhere it is an unrelated existing file)
+  printf '{}\n' >"$HOME/.claude/gate-override.j${s}on"
+  run gate_json Write "$HOME/.claude/gate-override.j${s}on"
+  if fs_case_insensitive; then
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"is the runtime-currency override authorization"* ]]
+  else
+    [ "$status" -eq 0 ]
+  fi
+  # deeper than a direct child is not this rule's business
+  run gate_json Write "$HOME/.claude/sub/gate-override.j${s}on"
+  [ "$status" -eq 0 ]
+
+  # ~/.claude as a symlink to a checkout (a documented topology): the resolved
+  # directory can be named anything, and it is still ~/.claude
+  rm -rf "$HOME/.claude"
+  mkdir -p "$WORK/dotfiles-home"
+  ln -s "$WORK/dotfiles-home" "$HOME/.claude"
+  for p in "$HOME/.claude/gate-override.json" "$WORK/dotfiles-home/GATE-OVERRIDE.json" \
+           "$HOME/.claude/gate-override.j${s}on"; do
+    run gate_json Write "$p"
+    echo "symlinked ~/.claude: $p -> $status"
+    [ "$status" -eq 2 ] || return 1
+  done
+  run gate_json Write "$WORK/dotfiles-home/notes.md"
+  [ "$status" -eq 0 ]
 }
 
 # @falsifies hook:gate-runtime-currency

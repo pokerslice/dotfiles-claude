@@ -74,16 +74,32 @@ in `home/hooks/`). Limits of what ships:
 - `gate-tracked-edit.sh` gates only projects that declare
   `.claude/gate.json`; a project without one is not gated at all.
 - `gate-tracked-edit.sh` judges the file a path actually writes on a
-  case-insensitive filesystem (AB#741): the existing part of the path is
-  re-spelled as stored on disk, the rest is compared to the protected globs
-  ASCII case-insensitively, and a path whose name holds any non-ASCII character
-  is treated as protected, because APFS folds Unicode case and normalization
-  (`gate.j<U+017F>on` is `gate.json`) and that folding is not emulated. The cost is
-  deliberate over-denial: in a gated project every non-ASCII name, and — on a
-  case-sensitive filesystem, where they are different files — a differently-cased
-  sibling of a protected path (`HOME/x` beside `home/**`), needs a work-item
-  context. **Residual:** a hard link is another name for the same file and is
-  not detected; a hard link to a protected file is judged by its own name.
+  case-insensitive filesystem (AB#741). The existing part of the path is
+  re-spelled as stored on disk (`realpath(1)`, from `/bin` or `/usr/bin` only);
+  whether it lies in the project is decided by inode, so a letter-case, Unicode
+  or firmlink (`/System/Volumes/Data/…`) spelling of a project directory is
+  inside it; the path is compared to the protected globs ASCII
+  case-insensitively; and an existing name stored with non-ASCII characters is
+  also compared, by inode, with what each glob's leading literal part names. A
+  name with no stored spelling to read — one that does not exist yet, or any
+  name when no `realpath` is available — is treated as protected when it holds a
+  non-ASCII character, because APFS folds Unicode case and normalization
+  (`gate.j<U+017F>on` is `gate.json`) and that folding is not emulated. The cost
+  is deliberate over-denial, each case needing a work-item context: creating a
+  non-ASCII name in a gated project (an existing one in an unprotected area is
+  not gated); without `realpath`, editing any non-ASCII name there; an existing
+  stored non-ASCII name under a glob's literal directory, or in a project with a
+  glob that opens with a wildcard; and, on a case-sensitive filesystem where
+  they are different files, a differently-cased sibling of a protected path
+  (`HOME/x` beside `home/**`).
+  **Residual:** a hard link is another name for the same file and is not
+  detected; a hard link to a protected file is judged by its own name.
+  **Residual:** the hook resolves the path and then the tool writes it. A
+  process running concurrently — a Bash command — could swap a directory on
+  the way for a symlink in between, so the write lands somewhere the gate did
+  not judge. For the override authorization below the impact is bounded: it is
+  single-use, expires within 30 minutes, an honoured bypass is logged, and the
+  merge still asks the human.
 
 Real deny-by-default — a minimal allowlist with least agency — is the top-rung
 target, tracked under **AB#572**. **Status:** Aspirational.
@@ -101,10 +117,14 @@ merge. Records of *refusals* are best-effort: the refusal stands either way.
 What keeps the agent from minting it, and exactly how far each layer reaches:
 
 - **File tools** — this deny rule, plus `gate-tracked-edit.sh` refusing a write
-  whose fully resolved path is that file (a symlinked directory alias, or a
-  different letter case on a case-insensitive filesystem), and any non-ASCII
-  file name in `~/.claude`, since a Unicode-folded spelling of the name would
-  create the same file there.
+  whose fully resolved path is that file: its directory is compared with
+  `~/.claude` by inode (so a symlinked, differently-cased or Unicode-folded
+  directory on the way is the same directory), and its name is refused when it
+  is `gate-override.json` in any ASCII case or is already that file under
+  another stored spelling. Since a Unicode-folded spelling of the name would
+  create the same file, a non-ASCII name with no stored spelling to read (not
+  yet existing, or no `realpath`) is refused too. The rule covers direct
+  children of `~/.claude` only.
 - **Sandboxed Bash** — the sandbox write allowlist below grants nothing under
   `~/.claude` except the gate log, so the OS refuses the write.
 - **Bash, by text** — the hook refuses any command containing `gate-override`
