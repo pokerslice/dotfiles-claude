@@ -1480,6 +1480,66 @@ mkproject_741() {
   [ "$status" -eq 0 ]
 }
 
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a glob with '**' inside a component crosses '/' under folding too (AB#741)" {
+  # hook_glob_to_regex reads **.key, sec** and conf/**secret* as crossing '/';
+  # the fold-aware match has to as well, for names stored under folded
+  # spellings (Kelvin sign, long s) — and without protecting unrelated names.
+  R="$WORK/gated"
+  mkproject "$R"
+  local K=$'\xe2\x84\xaa' E=$'\xc3\xa9' p
+  mkdir -p "$R/sub/deep" "$R/${LONG_S}ecrets" "$R/conf/x" "$R/docs/x" "$R/docs/$E" "$R/sxd"
+  for p in "sub/deep/id.${K}ey" "conf/x/my${LONG_S}ecret.txt" "docs/x/my${LONG_S}ecret.txt" "docs/$E/x.txt" \
+           "sxd/$E.txt"; do
+    printf 'x\n' >"$R/$p"
+  done
+  check() {  # check <glob> <want> <path>...
+    local glob="$1" want="$2" q
+    shift 2
+    printf '{"protected":["%s"]}\n' "$glob" >"$R/.claude/gate.json"
+    for q in "$@"; do
+      run gate_json Write "$R/$q"
+      echo "$glob: $q -> $status (want $want)"
+      [ "$status" -eq "$want" ] || return 1
+    done
+  }
+  # the folded spellings, and their plain-ASCII equivalents: protected
+  check '**.key' 2 "sub/deep/id.${K}ey" sub/deep/id.key
+  check 'sec**' 2 "${LONG_S}ecrets/a/new.txt" secrets/a/new.txt
+  check 'conf/**secret*' 2 "conf/x/my${LONG_S}ecret.txt" conf/x/mysecret.txt
+  # unrelated names, ASCII or not: admitted
+  check '**.key' 0 "docs/$E/x.txt" "docs/x/my${LONG_S}ecret.txt" docs/readme.md
+  check 'sec**' 0 "docs/$E/x.txt" "docs/x/my${LONG_S}ecret.txt"
+  check 'conf/**secret*' 0 conf/x/other.txt "docs/x/my${LONG_S}ecret.txt" "docs/$E/x.txt"
+  # what precedes the '**' must match the start of its own component, wildcard
+  # and all (sxd is not s?c...), even when a non-ASCII name follows deeper
+  check 's?c**' 2 "${LONG_S}ecrets/a/new.txt" secrets/a/new.txt
+  check 's?c**' 0 "sxd/$E.txt"
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a fold-aware match that would backtrack too long is cut off and fails closed (AB#741)" {
+  # Several '**' against a deep path cost ~ depth^(number of '**'); a hook the
+  # harness kills on its timeout lets the edit through. The match has a step
+  # budget, past which the path is treated as protected, promptly and saying so.
+  R="$WORK/gated"
+  mkproject "$R"
+  printf '{"protected":["**/*/**/*/**/x.k%sy"]}\n' $'\xc3\xa9' >"$R/.claude/gate.json"
+  local p="$R" i start
+  for (( i = 0; i < 45; i++ )); do p="$p/a"; done
+  start=$SECONDS
+  run gate_json Write "$p/y.txt"
+  echo "status=$status elapsed=$((SECONDS - start))s output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"matcher budget exceeded"* ]]
+  [ $((SECONDS - start)) -lt 30 ]
+  run jq -se 'any(.[]; .event == "deny" and (.reason | test("treated as protected: matcher budget exceeded")))' "$LOG"
+  [ "$status" -eq 0 ]
+  # a shallow path is judged in full, and this one is not protected
+  run gate_json Write "$R/a/a/y.txt"
+  [ "$status" -eq 0 ]
+}
+
 @test "REQ-478: a NotebookEdit is gated like any other edit" {
   R="$WORK/gated"
   mkproject "$R"

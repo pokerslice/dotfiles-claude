@@ -85,8 +85,12 @@ in `home/hooks/`). Limits of what ships:
   name against an existing path name is compared by looking the glob's own
   spelling up in the same directory (by inode — exact on any filesystem); against
   a name that does not exist yet, non-ASCII runs are taken to fold to anything.
-  A hard link is another name for the same file, so an existing file with more
-  than one link is not judged by its name. The marker exemption applies only to
+  A hard link is another name for the same file, so in a gated project an
+  existing file with more than one link is not judged by its name. A glob
+  component with `**` inside it (`**.key`) crosses `/` here as in the plain
+  match, and the component-wise match has a step budget past which the path is
+  treated as protected, so a slow match cannot run into the hook timeout. The
+  marker exemption applies only to
   the marker file itself: in `.claude`, not a symlink, a single link, under its
   own name in some ASCII case or a folded spelling of it.
   The cost is deliberate over-denial, each case needing a work-item context:
@@ -108,6 +112,14 @@ in `home/hooks/`). Limits of what ships:
   somewhere the gate did not judge. For the override authorization below the
   impact is bounded: it is single-use, expires within 30 minutes, an honoured
   bypass is logged, and the merge still asks the human.
+  **Residual:** the hard-link rule applies only to an edit made inside a gated
+  project. A hard link to a protected file from OUTSIDE any repository, or from
+  inside ANOTHER project that has its own work-item context, is judged where it
+  sits — the latter bypasses "a marker in one project never authorizes an edit
+  in another". Creating either link needs Bash (`ln`), which is already an
+  unenforced write path. The rule counts links with `find(1)`; a missing or
+  unsupported `find` makes every edit of an existing file in a gated project a
+  denial (fail-closed).
 
 Real deny-by-default — a minimal allowlist with least agency — is the top-rung
 target, tracked under **AB#572**. **Status:** Aspirational.

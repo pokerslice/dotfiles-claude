@@ -132,6 +132,8 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: with no ~/
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a realpath that names another file, or echoes the caller's spelling, cannot steer the judgment (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a marker that is a link to another file exempts nothing, and a planted link cannot steer the case probe (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a hard link to a protected file is gated like the file (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a glob with '**' inside a component crosses '/' under folding too (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a fold-aware match that would backtrack too long is cut off and fails closed (AB#741)
 hook:gate-forge-landing|covered|tests/harness/gate-forge-landing.bats|REQ-635: the runtime-path spelling of the landing call is asked, not silently allowed
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak

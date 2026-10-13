@@ -260,6 +260,7 @@ if [ "$spelling_verified" -eq 1 ]; then
 else
   _unverified="$rel"
 fi
+# DEFERRED: AB#749 — drop this blanket rule for new non-ASCII names when realpath is present.
 if hook_has_non_ascii "$_unverified"; then
   if [ "$spelling_verified" -eq 1 ]; then
     unjudged="a not-yet-existing name in it contains non-ASCII characters, which a case-insensitive filesystem may fold onto a protected name"
@@ -319,11 +320,19 @@ done < <(printf '%s\n' ${globs_raw[@]+"${globs_raw[@]}"} | LC_ALL=C tr '[:upper:
 #     glob name whose non-ASCII runs may fold to anything (hook_fold_match);
 #   * a partial-wildcard component (keys*.env): a non-ASCII path name matches
 #     (a pattern cannot be looked up), otherwise hook_fold_match;
-#   * '**' is any number of components; a component with '**' inside it is
-#     taken to match the rest of the path.
+#   * '**' is any number of components; a component with '**' INSIDE it
+#     (**.key, sec**, conf/**secret*) crosses '/' as in hook_glob_to_regex, so
+#     the rest of the glob is matched against the rest of the path as one regex
+#     (_fm_tail_match) — conservatively a match when that rest is non-ASCII.
 # Every answer it gives "no" to is a pair of names the filesystem keeps apart,
 # so this only ever ADDS protection to the plain match.
+#
+# Backtracking over several '**' costs ~ depth^(number of '**'), and a hook the
+# harness kills on its timeout lets the edit through. So the match has a STEP
+# BUDGET; past it the path is treated as protected (fails closed), and says so.
+# Real paths take a few hundred steps at most.
 _fm_r=(); _fm_rl=(); _fm_g=(); _fm_gl=(); _fm_n=0; _fm_m=0
+_FM_BUDGET=5000; _fm_steps=0; _fm_budget_hit=0
 
 _fm_split() {  # _fm_split <path> — non-empty components into _fm_parts
   local IFS=/ c
@@ -340,7 +349,6 @@ _fm_cmp() {  # _fm_cmp <path index> <glob index>
   r="${_fm_r[i]}"; rl="${_fm_rl[i]}"; g="${_fm_g[j]}"; gl="${_fm_gl[j]}"
   for (( k = 0; k < i; k++ )); do d="$d/${_fm_r[k]}"; done
   case "$g" in
-    *'**'*) return 0 ;;
     *[*?]*)
       hook_has_non_ascii "$r" && return 0
       hook_fold_match "$gl" "$rl"
@@ -356,17 +364,88 @@ _fm_cmp() {  # _fm_cmp <path index> <glob index>
   hook_has_non_ascii "$g" && hook_fold_match "$gl" "$rl"
 }
 
+# _fm_tail_regex <glob tail> — hook_glob_to_regex, with each non-ASCII run first
+# replaced by '*' (it may fold to anything within a component; a '*' that
+# merges into '**' only widens the match).
+_fm_tail_regex() {
+  local LC_ALL=C s="$1" out="" i ch na=0
+  for (( i = 0; i < ${#s}; i++ )); do
+    ch="${s:i:1}"
+    case "$ch" in
+      [$'\x80'-$'\xff']) [ "$na" -eq 1 ] || out+='*'; na=1 ;;
+      *) out+="$ch"; na=0 ;;
+    esac
+  done
+  hook_glob_to_regex "$out"
+}
+
+_fm_tail_match() {  # _fm_tail_match <path index> <glob index> — glob[j] holds '**'
+  local i="$1" j="$2" k pre gt="" rt="" re
+  [ "$i" -lt "$_fm_n" ] || return 1
+  # What precedes the first '**' sits inside path component i: it must match
+  # that component's start, unless the component is non-ASCII (not judged).
+  pre="${_fm_gl[j]%%\*\**}"
+  if [ -n "$pre" ] && ! hook_has_non_ascii "${_fm_r[i]}"; then
+    hook_fold_match "$pre*" "${_fm_rl[i]}" || return 1
+  fi
+  for (( k = j; k < _fm_m; k++ )); do gt="$gt${gt:+/}${_fm_gl[k]}"; done
+  for (( k = i; k < _fm_n; k++ )); do rt="$rt${rt:+/}${_fm_rl[k]}"; done
+  if hook_has_non_ascii "$rt"; then
+    _fm_affix_ok "$gt" "$rt"
+    return
+  fi
+  re="$(_fm_tail_regex "$gt")"
+  [[ "$rt" =~ $re ]]
+}
+
+# _fm_affix_ok <glob tail> <path tail> — for a path tail holding non-ASCII: a
+# NECESSARY condition for a match, never a sufficient one. A non-ASCII run folds
+# only within its own component, so the path's ASCII text before its first
+# non-ASCII byte, and after its last, is fixed; it must agree with the glob's
+# literal text before its first wildcard/non-ASCII byte, and after its last.
+# (id.<U+212A>ey can match **.key; docs/<U+00E9>/x.txt cannot.)
+# shellcheck disable=SC2295  # ${lo}-${hi} IS the pattern: a bracketed byte range
+_fm_affix_ok() {
+  local LC_ALL=C g="$1" r="$2" lo=$'\x80' hi=$'\xff' p q s t
+  p="${g%%[*?${lo}-${hi}]*}"
+  q="${r%%[${lo}-${hi}]*}"
+  s="${g##*[*?${lo}-${hi}]}"
+  t="${r##*[${lo}-${hi}]}"
+  if [ "${#p}" -le "${#q}" ]; then
+    [ "${q:0:${#p}}" = "$p" ] || return 1
+  else
+    [ "${p:0:${#q}}" = "$q" ] || return 1
+  fi
+  if [ "${#s}" -le "${#t}" ]; then
+    [ "${t:${#t}-${#s}}" = "$s" ] || return 1
+  else
+    [ "${s:${#s}-${#t}}" = "$t" ] || return 1
+  fi
+  return 0
+}
+
 _fm_match() {  # _fm_match <path index> <glob index>
   local i="$1" j="$2"
+  _fm_steps=$((_fm_steps + 1))
+  if [ "$_fm_steps" -gt "$_FM_BUDGET" ]; then
+    _fm_budget_hit=1
+    return 0
+  fi
   if [ "$j" -ge "$_fm_m" ]; then
     [ "$i" -ge "$_fm_n" ]
     return
   fi
-  if [ "${_fm_g[j]}" = '**' ]; then
-    _fm_match "$i" $((j + 1)) && return 0
-    [ "$i" -lt "$_fm_n" ] && _fm_match $((i + 1)) "$j"
-    return
-  fi
+  case "${_fm_g[j]}" in
+    '**')
+      _fm_match "$i" $((j + 1)) && return 0
+      [ "$i" -lt "$_fm_n" ] && _fm_match $((i + 1)) "$j"
+      return
+      ;;
+    *'**'*)
+      _fm_tail_match "$i" "$j"
+      return
+      ;;
+  esac
   [ "$i" -lt "$_fm_n" ] || return 1
   _fm_cmp "$i" "$j" && _fm_match $((i + 1)) $((j + 1))
 }
@@ -395,7 +474,12 @@ if [ -n "$unjudged" ]; then
 elif hook_path_matches "$(hook_lc "$rel")" "${globs[@]}"; then
   :
 elif _fold_match_any; then
-  prot_note="protected: a name on its path is a spelling the filesystem resolves to, or may fold onto, a protected path"
+  if [ "$_fm_budget_hit" -eq 1 ]; then
+    unjudged="matcher budget exceeded: the fold-aware glob match gave up after $_FM_BUDGET steps"
+    prot_note="treated as protected: $unjudged"
+  else
+    prot_note="protected: a name on its path is a spelling the filesystem resolves to, or may fold onto, a protected path"
+  fi
 else
   exit 0
 fi
