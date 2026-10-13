@@ -379,6 +379,7 @@ _fm_tail_regex() {
   hook_glob_to_regex "$out"
 }
 
+# DEFERRED: AB#749 — under-match when '**/' or a widened non-ASCII run precedes '/' (D1/D2).
 _fm_tail_match() {  # _fm_tail_match <path index> <glob index> — glob[j] holds '**'
   local i="$1" j="$2" k pre gt="" rt="" re
   [ "$i" -lt "$_fm_n" ] || return 1
