@@ -190,6 +190,16 @@ ascii_inert() {
     && [ "$(printf '%s' "$1" | LC_ALL=C tr -dc '\033' | wc -c | tr -d ' ')" -eq 0 ]
 }
 
+# long_prefix <dir> — create, and print, a directory nested 10 levels below
+# <dir> that adds 250 characters to its path, so an evidence test does not
+# depend on how long TMPDIR happens to be.
+long_prefix() {
+  local d="$1" i
+  for i in 0 1 2 3 4 5 6 7 8 9; do d="$d/long-prefix-segment-$i-xxx"; done
+  mkdir -p "$d"
+  printf '%s' "$d"
+}
+
 # doc_has <file> <phrase> — the phrase occurs in the file once all whitespace
 # runs (line breaks included) are folded to one space, so re-wrapping a
 # paragraph cannot break the assertion and a hard-wrapped phrase still matches.

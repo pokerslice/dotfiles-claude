@@ -393,8 +393,11 @@ for f in "$resolver" "$adopt" "$forge_loader"; do
   [ -f "$f" ] || stop "a harness component is missing: $(san "$f")"
 done
 
-[ -d "$repo" ] || stop "--repo '$(san "$repo")' is not a directory"
-top="$(cd -P -- "$repo" 2>/dev/null && pwd -P)" || stop "--repo '$(san "$repo")' could not be entered"
+# Every diagnostic below states its fixed reason FIRST and an untrusted,
+# variable-length value (a path, a key, a platform name) LAST: san() cuts a long
+# value at 120 characters, and a long path in front would cut the reason off.
+[ -d "$repo" ] || stop "--repo is not a directory: '$(san "$repo")'"
+top="$(cd -P -- "$repo" 2>/dev/null && pwd -P)" || stop "--repo could not be entered: '$(san "$repo")'"
 if command -v git >/dev/null 2>&1 && t="$(git -C "$top" rev-parse --show-toplevel 2>/dev/null </dev/null)" && [ -n "$t" ]; then
   top="$t"
 fi
@@ -463,7 +466,7 @@ board_context() {
     # or `../boards/mock` would make the port source mock.sh (a case-insensitive
     # filesystem, a path) while comparing unequal to "mock".
     if ! [[ "$B_PLATFORM" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-      B_ERROR="board.env names BOARD_PLATFORM '$(san "$B_PLATFORM")', which is not an adapter name ([a-z0-9][a-z0-9_-]*)"; return 1
+      B_ERROR="board.env names a BOARD_PLATFORM that is not an adapter name ([a-z0-9][a-z0-9_-]*): '$(san "$B_PLATFORM")'"; return 1
     fi
     # The mock by name, or by FILE: an alias of mock.sh is the mock too.
     if [ "$B_PLATFORM" = mock ] || [ "$boards_dir/$B_PLATFORM.sh" -ef "$boards_dir/mock.sh" ]; then B_MOCK=1; fi
@@ -558,7 +561,7 @@ crit_requirements_adopted() {
 }
 
 crit_forge_and_queue() {
-  local res platform="" problems='' gate="$top/scripts/queue-gate.json" note=''
+  local res platform="" problems='' gate="$top/scripts/queue-gate.json" note='' cfg first
   if [ ! -f "$top/forge.env" ]; then
     problems="no forge.env at the repository root"
   else
@@ -580,13 +583,24 @@ crit_forge_and_queue() {
                  || [ "$harness_root/scripts/forge/$platform.sh" -ef "$harness_root/scripts/forge/mock.sh" ]; then
                 # The mock is a FILE, not a spelling: an alias of mock.sh is the mock.
                 if mock_allowed; then note="$MOCK_NOTE"
-                else problems="forge.env names the mock forge (FORGE_PLATFORM=$platform), a test double - not a provisioned forge"; fi
+                else problems="forge.env names the mock forge, a test double - not a provisioned forge (FORGE_PLATFORM=$platform)"; fi
               elif [ ! -f "$harness_root/scripts/forge/$platform.sh" ]; then
-                problems="forge.env names platform '$platform', for which the harness has no forge adapter"
+                problems="forge.env names a platform for which the harness has no forge adapter: '$platform'"
               fi ;;
           esac
         fi ;;
-      *) problems="forge.env does not load: $(san "$(printf '%s\n' "$res" | grep -v '^$' | head -n1)")" ;;
+      *)
+        # The loader's first line names the file before its reason ("ERROR:
+        # <path> line 2 sets unknown key 'K'."). Lift the path out so the reason
+        # leads and the path, sanitized and bounded on its own, comes last.
+        cfg="$top/forge.env"
+        first="$(printf '%s\n' "$res" | grep -v '^$' | head -n1)" || first=""
+        first="${first#ERROR: }"
+        case "$first" in
+          "$cfg "*) first="${first#"$cfg "}" ;;
+          *": $cfg") first="${first%": $cfg"}" ;;
+        esac
+        problems="forge.env does not load: $(san "$first") (in $(san "$cfg"))" ;;
     esac
   fi
   # The queue must be a script, not a placeholder: non-empty, and it parses.
@@ -604,7 +618,7 @@ crit_forge_and_queue() {
     problems="${problems:+$problems; }scripts/queue-gate.json fails the queue's own acceptance predicate"
   fi
   if [ -z "$problems" ]; then
-    body forge-and-queue-provisioned pass "forge platform '$platform'; queue and gate artifact present and valid$note" \
+    body forge-and-queue-provisioned pass "queue and gate artifact present and valid; forge platform '$platform'$note" \
       "{\"forge_platform\":\"$platform\"}"
   else
     body forge-and-queue-provisioned fail "$problems$note" \
@@ -632,7 +646,7 @@ crit_clean_drains() {
     if mock_allowed; then
       note="$MOCK_NOTE"
     else
-      body clean-drains fail "the board is the mock adapter (BOARD_PLATFORM=$B_PLATFORM is mock.sh), a test double - its history is not drain history" "$seen"
+      body clean-drains fail "the board is the mock adapter, a test double - its history is not drain history (BOARD_PLATFORM=$B_PLATFORM is mock.sh)" "$seen"
       return
     fi
   fi

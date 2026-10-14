@@ -184,7 +184,7 @@ harness_copy() {
   [ "$status" -eq 3 ]
   [ "$(statuses)" = "pass,fail,pass,pass" ]
   [ "$(field .test_only_mock_override)" = false ]
-  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "FORGE_PLATFORM=alias), a test double" || false
+  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "names the mock forge, a test double - not a provisioned forge (FORGE_PLATFORM=alias)" || false
 }
 
 @test "REQ-644: a board adapter that is mock.sh under another name never makes the repo eligible without the override (security N2)" {
@@ -208,17 +208,22 @@ harness_copy() {
   [ "$(field .proposed_work_item)" = null ]
 }
 
-@test "REQ-644: a hostile repo path and forge.env key reach neither stdout nor stderr as C1, bidi or escape bytes (security N5)" {
-  # Built from escapes: RLO (U+202E), the one-character CSI (U+009B), ESC.
+# hostile_repo_case <parent> — the fixture repo copied under <parent> into a
+# directory whose name holds RLO (U+202E), the one-character CSI (U+009B) and
+# ESC, with a forge.env key built from the same bytes. Built from escapes. The
+# check's forge evidence is kept in HOSTILE_EVIDENCE (the usage-error run at the
+# end replaces $output).
+hostile_repo_case() {
   local rlo c1 esc weird r
   rlo="$(printf '\342\200\256')"; c1="$(printf '\302\233')"; esc="$(printf '\033')"
   weird="r${rlo}x${c1}31m${esc}[2Ky"
-  r="$BATS_TEST_TMPDIR/$weird"
+  r="$1/$weird"
+  mkdir -p "$1"
   cp -R "$REPO" "$r"
   printf 'FORGE_PLATFORM=github\nFORGE_K%sEY%s2J%s]0;owned=1\n' "$rlo" "$c1" "$esc" >"$r/forge.env"
   three_clean
   run --separate-stderr bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "$r"
-  echo "status=$status"; printf '%s\n' "$stderr" | od -c | head -20
+  echo "status=$status evidence=$(field '.criteria[1].evidence')"; printf '%s\n' "$stderr" | od -c | head -20
   [ "$status" -eq 3 ]
   [ "$(statuses)" = "pass,fail,pass,pass" ]
   # The evidence still names the problem; only the bytes were made inert.
@@ -226,12 +231,39 @@ harness_copy() {
   ascii_inert "$output" || false
   ascii_inert "$stderr" || false
   nocontrol "$stderr" || false
+  HOSTILE_EVIDENCE="$(field '.criteria[1].evidence')"
 
   # The usage-error path prints a caller-supplied path, too.
   run --separate-stderr bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "$r/missing${rlo}${c1}${esc}"
   [ "$status" -eq 65 ]
+  doc_has <(printf '%s' "$stderr") "--repo is not a directory:" || false
   ascii_inert "$output" || false
   ascii_inert "$stderr" || false
+}
+
+@test "REQ-644: a hostile repo path and forge.env key reach neither stdout nor stderr as C1, bidi or escape bytes (security N5)" {
+  hostile_repo_case "$BATS_TEST_TMPDIR"
+}
+
+@test "REQ-644: under a long path prefix the forge evidence still leads with its reason; only the path is cut" {
+  # San() bounds each value at 120 characters. A repo path that came BEFORE the
+  # reason pushed "sets unknown key" past the cut, so the outcome depended on
+  # how long TMPDIR was. The prefix here is long whatever TMPDIR is.
+  local p
+  p="$(long_prefix "$BATS_TEST_TMPDIR")"
+  [ "${#p}" -ge $((${#BATS_TEST_TMPDIR} + 200)) ]
+  hostile_repo_case "$p"
+  doc_has <(printf '%s' "$HOSTILE_EVIDENCE") "forge.env does not load: line 2 sets unknown key 'FORGE_K" || false
+  doc_has <(printf '%s' "$HOSTILE_EVIDENCE") "(in /" || false
+
+  # The same with a plain key: the key survives whole, the path is what is cut.
+  cp -R "$REPO" "$p/plain"
+  printf 'FORGE_PLATFORM=github\nFORGE_NOPE=1\n' >"$p/plain/forge.env"
+  run --separate-stderr bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "$p/plain"
+  echo "evidence=$(field '.criteria[1].evidence')"
+  [ "$status" -eq 3 ]
+  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "forge.env does not load: line 2 sets unknown key 'FORGE_NOPE'. (in /" || false
+  doc_has <(printf '%s' "$(field '.criteria[1].evidence')") "...)" || false
 }
 
 # Nested inputs, as printf escapes: removing one inner sequence must not leave
