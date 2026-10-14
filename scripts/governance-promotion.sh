@@ -838,7 +838,10 @@ printf '%s\n' "$report"
 # --- the human view -------------------------------------------------------------
 # First line: the verdict word, then the table. Every line goes through say();
 # the proposal is printed from the report itself, as ASCII JSON (`jq -a`).
-human="$(jq -r 'def flat: gsub("[\\u0000-\\u001f\\u007f]"; " ");
+# flat() maps C0 and DEL, by codepoint, to a space. Not a regex: Oniguruma (jq
+# 1.6 and 1.7) misreads `[\u0000-\u001f\u007f]` as roughly [0-u] and blanked the
+# text itself, and `[[:cntrl:]]` also takes C1. Bytes >= 0x80 are say()'s job.
+human="$(jq -r 'def flat: [explode[] | if . < 32 or . == 127 then 32 else . end] | implode;
   .verdict,
   "\(.repo | flat): \(.current.rung) -> \(if .target == null then "(no higher rung)" else "\(.target.rung) (\(.target.profile))" end)",
   (if (.criteria | length) > 0 then

@@ -232,6 +232,16 @@ hostile_repo_case() {
   ascii_inert "$stderr" || false
   nocontrol "$stderr" || false
   HOSTILE_EVIDENCE="$(field '.criteria[1].evidence')"
+  # The human table on stderr reads as written: the heading and the evidence
+  # words intact (reviewer follow-up: flat() once blanked them), and the ESC in
+  # the repo path replaced by a SPACE - flat()'s doing, since say() alone would
+  # delete it - while each byte of RLO and CSI is a '?'.
+  doc_has <(printf '%s' "$stderr") \
+    "governance-promotion: $(cd -P "$1" && pwd -P)/r???x??31m [2Ky: R1 (adopting) -> R2 (governed)" || false
+  doc_has <(printf '%s' "$stderr") \
+    "| forge-and-queue-provisioned | FAIL | forge.env does not load: line 2 sets unknown key 'FORGE_K???EY??2J]0;owned'. (in /" || false
+  doc_has <(printf '%s' "$stderr") \
+    "| clean-drains (3) | PASS | 3 consecutive clean drain(s) of component \"widget-service-42\", 3 required" || false
 
   # The usage-error path prints a caller-supplied path, too.
   run --separate-stderr bash "$PROMOTE" --board "$FAKE_PORT_PATH" --repo "$r/missing${rlo}${c1}${esc}"
