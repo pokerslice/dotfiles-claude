@@ -113,6 +113,27 @@ hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: a bypa
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: the agent cannot create its own bypass authorization
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an inline override setting is not a bypass, and the merge approval still applies
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: a file-tool write to the override authorization is denied, through an alias too
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased spelling of a protected path is gated like the canonical one (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased directory on the way to a protected path is not outside the project (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a Unicode-folded spelling of a protected path is gated, and non-ASCII names need a context (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-479: only the marker file itself, under a spelling that resolves to it, is a marker write, and only that is recorded (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: a Unicode-folded or differently-cased spelling of the override authorization is denied (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an aliased spelling is judged the same through every input key, and the explicit override still applies (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: neither a work-item context nor CLAUDE_GATE_OVERRIDE admits a folded spelling of the override authorization (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an upper-case protected glob protects its canonical and its aliased spellings (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a firmlink spelling of a project path is judged by inode, inside the project (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an existing name stored with a non-ASCII spelling of a protected name is gated (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: without realpath an existing non-ASCII name is not judged, and ~/.claude is still compared by inode (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a marker without a work-item id does not authorize the edit
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a protected name reached through an existing directory stored under a folded spelling is gated, at any depth (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a non-ASCII glob protects the ASCII spellings a folding filesystem resolves to it (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a wildcard glob still protects a name stored under a folded spelling (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: with no ~/.claude directory, absent or a dangling symlink, the authorization it would hold is still refused (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a realpath that names another file, or echoes the caller's spelling, cannot steer the judgment (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a marker that is a link to another file exempts nothing, and a planted link cannot steer the case probe (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a hard link to a protected file is gated like the file (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a glob with '**' inside a component crosses '/' under folding too (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a fold-aware match that would backtrack too long is cut off and fails closed (AB#741)
 hook:gate-forge-landing|covered|tests/harness/gate-forge-landing.bats|REQ-635: the runtime-path spelling of the landing call is asked, not silently allowed
 hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak

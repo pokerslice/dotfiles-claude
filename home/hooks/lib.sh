@@ -137,6 +137,203 @@ hook_abs_path() {
   printf '%s' "$out"
 }
 
+# --- spellings a case-insensitive filesystem resolves to one file (AB#741) ----
+#
+# On APFS (the macOS default) Board.env and board.env are one file, and because
+# APFS also folds Unicode case and normalization, so are gate.json and
+# gate.j<U+017F>on (the long s). A gate that compares the CALLER's spelling with
+# the stored one is bypassed by every such alias, so the edit gate judges a path
+# by what the filesystem stores, and decides containment by inode, not by string.
+
+# realpath(1) is looked up at FIXED absolute locations only — never on PATH, which
+# is the caller's to plant.
+HOOK_REALPATH_BINS=(/bin/realpath /usr/bin/realpath)
+
+# _hook_same_file <candidate> <path> — <candidate> is an absolute, newline-free
+# spelling of the same file as <path>.
+_hook_same_file() {
+  case "$1" in
+    ''|*$'\n'*) return 1 ;;
+    /*) [ "$1" -ef "$2" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# hook_canonical_path <path> — hook_abs_path, then the longest EXISTING prefix
+# re-spelled the way the filesystem stores it. A component that does not exist
+# yet is left as given: it has no stored spelling to recover.
+#
+#   0  resolved; the existing prefix is spelled as stored (or there is none)
+#   3  resolved, but the existing prefix KEEPS (part of) the caller's spelling:
+#      no usable realpath, so a directory is re-spelled with the external
+#      /bin/pwd -P (bash's builtin `pwd -P` echoes the caller's spelling back)
+#      and an existing leaf is not re-spelled at all. Callers must then treat
+#      the whole path's spelling as unverified.
+#   1, 2  as hook_abs_path (2 = could not be safely resolved: deny)
+#
+# A re-spelling is used only when it names the same file (-ef) as the prefix.
+hook_canonical_path() {
+  local abs rc pre tail="" canon="" leaf="" rp
+  abs="$(hook_abs_path "$1")"
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  pre="$abs"
+  while [ "$pre" != "/" ] && [ ! -e "$pre" ]; do
+    tail="/${pre##*/}$tail"
+    pre="${pre%/*}"
+    [ -n "$pre" ] || pre="/"
+  done
+  if [ "$pre" = "/" ]; then
+    printf '%s' "${tail:-/}"
+    return 0
+  fi
+  for rp in ${HOOK_REALPATH_BINS[@]+"${HOOK_REALPATH_BINS[@]}"}; do
+    [ -x "$rp" ] || continue
+    canon="$("$rp" -- "$pre" 2>/dev/null)" || canon=""
+    if _hook_same_file "$canon" "$pre"; then
+      printf '%s' "$canon$tail"
+      return 0
+    fi
+  done
+  if [ ! -d "$pre" ]; then
+    leaf="/${pre##*/}"
+    pre="${pre%/*}"
+    [ -n "$pre" ] || pre="/"
+  fi
+  canon=""
+  if [ -x /bin/pwd ]; then
+    canon="$(cd -P -- "$pre" 2>/dev/null && /bin/pwd -P 2>/dev/null)" || canon=""
+  fi
+  _hook_same_file "$canon" "$pre" || canon="$pre"
+  printf '%s' "${canon%/}$leaf$tail"
+  return 3
+}
+
+# hook_rel_under <path> <dir> — when <path> is <dir> or lies below it, BY INODE,
+# print the part of <path> below it (empty for <dir> itself) and return 0;
+# otherwise return 1. The walk starts at <path>'s deepest existing ancestor and
+# compares each ancestor with <dir> using -ef, so two spellings of one directory —
+# a letter case, a Unicode fold, a firmlink (/System/Volumes/Data/...) — are the
+# same directory here even where no string prefix matches.
+hook_rel_under() {
+  local p="$1" dir="$2" below=""
+  [ -d "$dir" ] || return 1
+  # One walk: a component that does not exist is never -ef anything, so it is
+  # simply carried into <below> on the way up.
+  while :; do
+    if [ "$p" -ef "$dir" ]; then
+      printf '%s' "${below#/}"
+      return 0
+    fi
+    [ "$p" != "/" ] || return 1
+    below="/${p##*/}$below"
+    p="${p%/*}"
+    [ -n "$p" ] || p="/"
+  done
+}
+
+# hook_missing_tail <path> — the components of <path> that do not exist yet (no
+# leading '/'; empty when <path> exists). Builtins only.
+hook_missing_tail() {
+  local p="$1" tail=""
+  while [ "$p" != "/" ] && [ -n "$p" ] && [ ! -e "$p" ]; do
+    tail="/${p##*/}$tail"
+    p="${p%/*}"
+  done
+  printf '%s' "${tail#/}"
+}
+
+# hook_lc <s> — ASCII-only lowercase, byte-wise and locale-independent. It leaves
+# non-ASCII alone on purpose: emulating the filesystem's Unicode folding is not
+# attempted — hook_has_non_ascii lets a caller refuse to judge such a name.
+hook_lc() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# hook_has_non_ascii <s> — 0 when <s> holds any byte outside 7-bit ASCII. No
+# fork: the byte range is matched under the C locale, scoped to this function.
+hook_has_non_ascii() {
+  local LC_ALL=C
+  case "$1" in
+    *[$'\x80'-$'\xff']*) return 0 ;;
+  esac
+  return 1
+}
+
+# hook_fold_match <pattern> <name> — could <name> be a spelling of a name that
+# <pattern> (ONE path component, already ASCII-lowercased, like <name>) matches,
+# on a filesystem that folds case and Unicode? A sound OVER-approximation:
+# '*' and '?' are glob wildcards within the component, and every run of
+# non-ASCII bytes in <pattern> may fold to any string without '/' (APFS folds
+# e.g. ß to ss, <U+017F> to s). ASCII folds only by case, which the caller has
+# already removed. Matched byte-wise, under the C locale.
+hook_fold_match() {
+  local LC_ALL=C p="$1" re="" i ch na=0
+  for (( i = 0; i < ${#p}; i++ )); do
+    ch="${p:i:1}"
+    case "$ch" in
+      '*') re+='[^/]*'; na=0 ;;
+      '?') re+='[^/]'; na=0 ;;
+      [$'\x80'-$'\xff']) [ "$na" -eq 1 ] || re+='[^/]*'; na=1 ;;
+      '.'|'+'|'('|')'|'['|']'|'{'|'}'|'^'|'$'|'|'|\\) re+="\\$ch"; na=0 ;;
+      *) re+="$ch"; na=0 ;;
+    esac
+  done
+  re="^$re\$"
+  [[ "$2" =~ $re ]]
+}
+
+# hook_maybe_same_name <x> <y> — could two names that do NOT exist yet (so have
+# no stored spelling) be one name on a folding filesystem? ASCII case is
+# compared exactly; a non-ASCII run in either is taken to fold to anything.
+hook_maybe_same_name() {
+  local x y
+  x="$(hook_lc "$1")"
+  y="$(hook_lc "$2")"
+  [ "$x" = "$y" ] && return 0
+  if hook_has_non_ascii "$x"; then
+    hook_has_non_ascii "$y" && return 0
+    hook_fold_match "$x" "$y"
+    return
+  fi
+  hook_has_non_ascii "$y" && hook_fold_match "$y" "$x"
+}
+
+# hook_maybe_same_path <a> <b> — could two absolute, symlink-resolved paths name
+# the same (possibly not-yet-existing) file? Their deepest existing ancestors
+# must be the same directory BY INODE, and the not-yet-existing tails must pair
+# up name by name under hook_maybe_same_name. (If a folded spelling of an
+# existing name were among the tail, that name would exist, so a tail can only
+# fold onto names that are missing too.)
+hook_maybe_same_path() {
+  local a="$1" b="$2" ta="" tb="" x y
+  while [ "$a" != "/" ] && [ -n "$a" ] && [ ! -e "$a" ]; do
+    ta="${a##*/}/$ta"
+    a="${a%/*}"
+  done
+  [ -n "$a" ] || a="/"
+  while [ "$b" != "/" ] && [ -n "$b" ] && [ ! -e "$b" ]; do
+    tb="${b##*/}/$tb"
+    b="${b%/*}"
+  done
+  [ -n "$b" ] || b="/"
+  [ "$a" -ef "$b" ] || return 1
+  while [ -n "$ta" ] || [ -n "$tb" ]; do
+    { [ -n "$ta" ] && [ -n "$tb" ]; } || return 1
+    x="${ta%%/*}"; ta="${ta#*/}"
+    y="${tb%%/*}"; tb="${tb#*/}"
+    hook_maybe_same_name "$x" "$y" || return 1
+  done
+  return 0
+}
+
+# hook_single_link <path> — <path> has exactly one hard link (it is not another
+# name of some other file). find(1)'s -links is POSIX and the same on BSD and
+# GNU, unlike stat's format flags.
+hook_single_link() {
+  [ -n "$(find "$1" -prune -links 1 -print 2>/dev/null)" ]
+}
+
 # The git toplevel that OWNS a path. In a linked worktree this is the worktree
 # root, not the main checkout — which is the whole point: the work-item marker
 # travels with the worktree, so inheriting someone else's worktree is a fresh
