@@ -654,6 +654,33 @@ current directory; missing config fails closed). **Every key below is a
 coordinate. None of them is a credential**, and `validate-config.sh` fails any
 committed config, example or template that carries credential-shaped material.
 
+`board.env` is **data, not code** (AB#742). `load-config.sh` parses it line by
+line and never sources it, so a `$(…)`, a backtick or a `; cmd` in a branch's
+`board.env` cannot execute. The format:
+
+- Blank lines and `# comments` are ignored; each other line is `KEY=VALUE`,
+  optionally prefixed `export `, `declare -x ` or `readonly `. A trailing CR
+  is stripped.
+- `KEY` must be one of the keys in the table below, `BOARD_PLATFORM`,
+  `AZDO_READY_TAG` (the readiness tag `query_ready` keys on), `BOARD_DRY_RUN`, or
+  `OPERATOR_ID` (the drain's claim owner). Any other key is refused, and a
+  credential-shaped key (`*_TOKEN`, `*_PAT`, `*_SECRET`, `*_PASSWORD`,
+  `*_API_KEY`) is refused as a credential.
+- `VALUE` is taken **literally**; nothing is expanded. `'single-quoted'` values
+  may contain anything except a single quote. `"double-quoted"` values may not
+  contain `$` or `\`. Unquoted values may not contain whitespace, quotes,
+  `$ \ | & < > ( )`, or start with `~`. Any of these may be followed by
+  ` # comment`. A value containing `$(`, a backtick or `;` is refused however
+  it is quoted.
+- A refused file returns `65`, names the file and line, and **sets nothing**.
+  The board port (`port.sh`) then exits `1`.
+- A non-empty environment variable wins over the file for every accepted key;
+  the file fills in the rest.
+
+Each refusal covers a value the shell would have read differently (expanded,
+unescaped, or run part of as a command). The loader stops on it instead of
+silently assigning a different string than the file appears to hold.
+
 The table between the anchors is machine-readable: the conformance suite builds
 its fixture configuration from it, and `validate-config.sh` checks it against
 `load-config.sh`'s own required-variable list.

@@ -32,7 +32,7 @@
 # A work-item ID is the **issue number** (per GITHUB_REPO). Field reads/writes
 # resolve the issue to its Project v2 item id on demand.
 #
-# Config: sources board.env via load-config.sh (GITHUB_OWNER, GITHUB_REPO,
+# Config: board.env, parsed by load-config.sh (GITHUB_OWNER, GITHUB_REPO,
 # GITHUB_PROJECT_ID, GH_FIELD_*). Process names from load-process.sh.
 #
 # Auth: uses the `gh` CLI's logged-in token. WRITES enter DRY-RUN when `gh` is
