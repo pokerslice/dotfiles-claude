@@ -1,36 +1,31 @@
 #!/usr/bin/env bats
-# @verifies REQ-384
-# AB#742 — board.env is parsed as data with a key allowlist, never sourced.
+# AB#742 — board.env parsing: the ACCEPT path, compatibility, precedence and
+# hygiene of scripts/boards/load-config.sh.
 #
-# scripts/boards/load-config.sh used to `source` board.env, so a `$(…)`, a
-# backtick or a `; cmd` in a branch's board.env executed at the next board
-# operation — before review, and before any check could look at it. These tests
-# pin the replacement: the file is read as KEY=value data, only allowlisted keys
-# are accepted, nothing is expanded, and any refusal returns 65 naming the line
-# and assigns NOTHING. The injection tests assert the marker file is never
-# created, which is the property that actually matters: a refusal that comes
-# after the payload ran would be no defence at all.
+# These tests pin what a legitimate board.env still does under the parser:
+# every shipped template and fixture loads, values arrive literally, the
+# environment wins, and the loader leaves nothing behind in the caller's shell.
+# They are deliberately NOT requirement-tagged: they show the parser is
+# compatible, not that an unauthorized change is detected. The refusal tests
+# that do show that live in board-config-refusal.bats.
 #
-# Hermetic: every test writes its own config under BATS_TEST_TMPDIR and points
-# BOARD_CONFIG at it; no board is contacted.
+# Hermetic: every test writes its own config under BATS_TEST_TMPDIR.
 bats_require_minimum_version 1.5.0
 
 REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
 LOADER="${REPO_ROOT}/scripts/boards/load-config.sh"
+PORT="${REPO_ROOT}/scripts/boards/port.sh"
 
-# Every key the loader accepts, plus the credential names a developer may have
-# exported — none may leak into a test from the caller's shell.
 _ALL_KEYS="BOARD_PLATFORM AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID
   AZDO_READY_TAG AZDO_DISABLE_AAD GITHUB_OWNER GITHUB_REPO GITHUB_PROJECT_NUMBER
   GITHUB_PROJECT_ID GH_FIELD_STATE_ID GH_FIELD_PRIORITY_ID GH_FIELD_SATISFIES_ID
   GH_FIELD_VERIFICATION_ID MOCK_BOARD_STATE BOARD_DRY_RUN OPERATOR_ID
-  AZURE_DEVOPS_EXT_PAT GH_TOKEN GITHUB_TOKEN BOARD_CONFIG"
+  AZURE_DEVOPS_EXT_PAT GH_TOKEN GITHUB_TOKEN BOARD_CONFIG BOARD_PROFILE"
 
 setup() {
   # shellcheck disable=SC2086
   unset $_ALL_KEYS
   CFG="${BATS_TEST_TMPDIR}/board.env"
-  MARKER="${BATS_TEST_TMPDIR}/marker"
   cd "$BATS_TEST_TMPDIR" || exit 1
 }
 
@@ -48,122 +43,16 @@ load_cfg() {
     done' _ "$LOADER"
 }
 
-# assert_refused <line-number> — the load returned 65 and named the line.
-assert_refused() {
-  [ "$status" -eq 65 ]
-  [[ "$stderr" == *"line $1:"* ]]
-}
+# --- values arrive literally --------------------------------------------------
 
-# --- the injection payloads ---------------------------------------------------
-
-@test "AB742: \$(touch marker) in a value is refused (65, names the line) and never executes" {
-  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=$(touch %s)\n' "$MARKER" >"$CFG"
-  load_cfg "$CFG"
-  assert_refused 2
-  [ ! -e "$MARKER" ]
-}
-
-@test "AB742: a backtick in a value is refused (65, names the line) and never executes" {
-  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=`touch %s`\n' "$MARKER" >"$CFG"
-  load_cfg "$CFG"
-  assert_refused 2
-  [ ! -e "$MARKER" ]
-}
-
-@test "AB742: '; cmd' after a value is refused (65, names the line) and never executes" {
-  printf '# comment\n\nBOARD_PLATFORM=mock; touch %s\n' "$MARKER" >"$CFG"
-  load_cfg "$CFG"
-  assert_refused 3
-  [ ! -e "$MARKER" ]
-}
-
-@test "AB742: the payload is refused in every quoting, and in the key position" {
-  local payload
-  for payload in "MOCK_BOARD_STATE=\"\$(touch $MARKER)\"" \
-                 "MOCK_BOARD_STATE='\$(touch $MARKER)'" \
-                 "MOCK_BOARD_STATE=\"x\`touch $MARKER\`\"" \
-                 "MOCK_BOARD_STATE=x && touch $MARKER" \
-                 "MOCK_BOARD_STATE=x | touch $MARKER" \
-                 "MOCK_BOARD_STATE=x touch $MARKER" \
-                 "touch $MARKER" \
-                 "X\$(touch $MARKER)=1"; do
-    printf 'BOARD_PLATFORM=mock\n%s\n' "$payload" >"$CFG"
-    load_cfg "$CFG"
-    [ "$status" -eq 65 ] || { echo "not refused: $payload (status $status)"; return 1; }
-    [[ "$stderr" == *"line 2:"* ]]
-    [ ! -e "$MARKER" ] || { echo "EXECUTED: $payload"; return 1; }
-  done
-}
-
-@test "AB742: the payload never executes through the port either (end to end)" {
-  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=$(touch %s)\n' "$MARKER" >"$CFG"
-  run --separate-stderr env BOARD_CONFIG="$CFG" bash "${REPO_ROOT}/scripts/boards/port.sh" get_item 1
-  [ "$status" -ne 0 ]
-  [[ "$stderr" == *"line 2:"* ]]
-  [ ! -e "$MARKER" ]
-}
-
-@test "AB742: a refused file assigns nothing — valid lines before the bad one are not loaded" {
-  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=leaked\nOPERATOR_ID=$(id)\n' >"$CFG"
-  # The loader turns on `set -e`, so capture its status with `||`.
-  run --separate-stderr env BOARD_CONFIG="$CFG" bash -c '
-    rc=0; source "$1" || rc=$?
-    echo "rc=$rc P=${BOARD_PLATFORM:-} R=${AZDO_READY_TAG:-}"' _ "$LOADER"
-  [ "$output" = "rc=65 P= R=" ]
-}
-
-# --- the allowlist ------------------------------------------------------------
-
-@test "AB742: an unknown key is refused (65), naming the key and the line" {
-  printf 'BOARD_PLATFORM=mock\nPATH=/tmp/evil\n' >"$CFG"
-  load_cfg "$CFG"
-  assert_refused 2
-  [[ "$stderr" == *"unknown key 'PATH'"* ]]
-}
-
-@test "AB742: credential-shaped keys are refused specifically, and their value is never echoed" {
-  local key
-  for key in AZURE_DEVOPS_EXT_PAT AZURE_DEVOPS_PAT GH_TOKEN GITHUB_TOKEN AZURE_CLIENT_SECRET BOARD_PASSWORD; do
-    printf 'BOARD_PLATFORM=mock\n%s=s3cr3t-value-742\n' "$key" >"$CFG"
-    load_cfg "$CFG"
-    assert_refused 2
-    [[ "$stderr" == *"must never carry a credential"* ]] || { echo "$key: $stderr"; return 1; }
-    [[ "$stderr" != *"s3cr3t-value-742"* ]]
-  done
-}
-
-@test "AB742: a line that is not KEY=value, or whose key is not an identifier, is refused" {
-  local line
-  for line in "just some words" "AZDO_ORG =spaced" "1KEY=x" "export AZDO_ORG"; do
-    printf 'BOARD_PLATFORM=mock\n%s\n' "$line" >"$CFG"
-    load_cfg "$CFG"
-    [ "$status" -eq 65 ] || { echo "not refused: $line"; return 1; }
-    [[ "$stderr" == *"line 2:"* ]]
-  done
-}
-
-# --- values are literal, never expanded ---------------------------------------
-
-@test "AB742: a single-quoted \$HOME stays literal; double-quoted or unquoted \$ is refused, not expanded" {
-  printf "BOARD_PLATFORM=mock\nMOCK_BOARD_STATE='\$HOME/board.json'\n" >"$CFG"
+@test "AB742 accept: a single-quoted \$HOME stays literal" {
+  printf "BOARD_PLATFORM=mock\nAZDO_READY_TAG='\$HOME-tag'\n" >"$CFG"
   load_cfg "$CFG"
   [ "$status" -eq 0 ]
-  [[ "$output" == *'MOCK_BOARD_STATE=$HOME/board.json'* ]]
-
-  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE="$HOME/board.json"\n' >"$CFG"
-  load_cfg "$CFG"
-  assert_refused 2
-
-  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=${HOME}/board.json\n' >"$CFG"
-  load_cfg "$CFG"
-  assert_refused 2
-
-  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=~/board.json\n' >"$CFG"
-  load_cfg "$CFG"
-  assert_refused 2
+  [[ "$output" == *'AZDO_READY_TAG=$HOME-tag'* ]]
 }
 
-@test "AB742: quotes are stripped, trailing comments dropped, export/declare -x and CRLF accepted" {
+@test "AB742 accept: quotes are stripped, trailing comments dropped, prefixes and CRLF accepted" {
   printf '%s\r\n' \
     'export BOARD_PLATFORM=azuredevops' \
     'declare -x AZDO_ORG="my-org"   # the org' \
@@ -181,26 +70,66 @@ assert_refused() {
   [[ "$output" == *'OPERATOR_ID=Jane Doe <jane@example.invalid>'* ]]
 }
 
-@test "AB742: a repeated key resolves last-assignment-wins, as sourcing did" {
-  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=/first\nMOCK_BOARD_STATE=/second\n' >"$CFG"
+@test "AB742 accept: a ; or \$( inside a trailing comment is not part of the value" {
+  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=agent-ops # tags; see docs $(x)\nOPERATOR_ID="a@b.invalid"\t# who; claims\n' >"$CFG"
   load_cfg "$CFG"
   [ "$status" -eq 0 ]
-  [[ "$output" == *'MOCK_BOARD_STATE=/second'* ]]
+  [[ "$output" == *$'AZDO_READY_TAG=agent-ops\n'* ]]
+  [[ "$output" == *$'\nOPERATOR_ID=a@b.invalid' ]]
 }
 
-@test "AB742: the loader leaves no temporaries or helper functions behind, on success or refusal" {
-  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
-  run env BOARD_CONFIG="$CFG" bash -c 'source "$1"; compgen -v | grep -iE "^_board_cfg|^_BOARD_ALLOWED" || true; declare -F _board_cfg_refuse || true' _ "$LOADER"
+@test "AB742 accept: a # with no whitespace before it is part of an unquoted value, as in the shell" {
+  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=a#b\n' >"$CFG"
+  load_cfg "$CFG"
   [ "$status" -eq 0 ]
-  [ -z "$output" ]
-  printf 'BOARD_PLATFORM=mock\nNOPE=1\n' >"$CFG"
-  run env BOARD_CONFIG="$CFG" bash -c 'source "$1" 2>/dev/null || true; compgen -v | grep -iE "^_board_cfg|^_BOARD_ALLOWED" || true; declare -F _board_cfg_refuse || true' _ "$LOADER"
-  [ -z "$output" ]
+  [[ "$output" == *$'AZDO_READY_TAG=a#b\n'* ]]
+}
+
+@test "AB742 accept: readonly / export prefixes are accepted but are no-ops (documented)" {
+  printf 'BOARD_PLATFORM=mock\nreadonly AZDO_READY_TAG=ro\nexport OPERATOR_ID=ex\n' >"$CFG"
+  run --separate-stderr env BOARD_CONFIG="$CFG" bash -c '
+    source "$1"
+    AZDO_READY_TAG=changed && echo "writable=$AZDO_READY_TAG"
+    bash -c "echo exported=\${OPERATOR_ID:-no}"' _ "$LOADER"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"writable=changed"* ]]
+  [[ "$output" == *"exported=no"* ]]
+}
+
+@test "AB742 accept: a repeated key resolves last-assignment-wins, as sourcing did" {
+  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=first\nAZDO_READY_TAG=second\n' >"$CFG"
+  load_cfg "$CFG"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'AZDO_READY_TAG=second\n'* ]]
+}
+
+@test "AB742 accept: a relative MOCK_BOARD_STATE resolves against the board.env's directory, not the cwd" {
+  mkdir -p "${BATS_TEST_TMPDIR}/repo" "${BATS_TEST_TMPDIR}/elsewhere"
+  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=.claude/scratch.json\n' >"${BATS_TEST_TMPDIR}/repo/board.env"
+  cd "${BATS_TEST_TMPDIR}/elsewhere" || return 1
+  load_cfg "${BATS_TEST_TMPDIR}/repo/board.env"
+  [ "$status" -eq 0 ]
+  local dir; dir="$(cd "${BATS_TEST_TMPDIR}/repo" && pwd -P)"
+  [[ "$output" == *"MOCK_BOARD_STATE=${dir}/.claude/scratch.json"* ]]
+}
+
+@test "AB742 accept: an absolute MOCK_BOARD_STATE from the environment is the operator's and is untouched" {
+  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
+  load_cfg "$CFG" MOCK_BOARD_STATE=/somewhere/else/board.json
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'MOCK_BOARD_STATE=/somewhere/else/board.json\n'* ]]
+}
+
+@test "AB742 accept: an environment-only key in board.env is refused with a hint to export it" {
+  printf 'BOARD_PLATFORM=mock\nBOARD_PROFILE=x.json\n' >"$CFG"
+  load_cfg "$CFG"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"environment variable, not a board.env key"* ]]
 }
 
 # --- every legitimate board.env still loads -----------------------------------
 
-@test "AB742: every templates/board.env*.example and the repo's own board.env load" {
+@test "AB742 compat: every templates/board.env*.example and the repo's own board.env load" {
   local f n=0
   for f in "${REPO_ROOT}"/templates/board.env*.example "${REPO_ROOT}/board.env"; do
     [ -e "$f" ] || continue
@@ -211,7 +140,7 @@ assert_refused() {
   [ "$n" -ge 4 ]
 }
 
-@test "AB742: every key the configuration contract declares, required and optional, is accepted" {
+@test "AB742 compat: every key the configuration contract declares, required and optional, is accepted" {
   # shellcheck source=/dev/null
   source "${REPO_ROOT}/scripts/boards/contract.sh"
   local platform key n=0
@@ -229,7 +158,7 @@ assert_refused() {
   [ "$n" -ge 10 ]
 }
 
-@test "AB742: the drain smoke fixture's board.env (OPERATOR_ID) loads" {
+@test "AB742 compat: the drain smoke fixture's board.env (OPERATOR_ID) loads" {
   # home/skills/drain/references/smoke.md § 1 writes exactly this shape.
   printf 'BOARD_PLATFORM=mock\nOPERATOR_ID=%s\n' "smoke@example.invalid" >"$CFG"
   load_cfg "$CFG"
@@ -237,9 +166,15 @@ assert_refused() {
   [[ "$output" == *'OPERATOR_ID=smoke@example.invalid'* ]]
 }
 
+@test "AB742 compat: a missing board.env makes port.sh exit 65, not 1 (DECLINED)" {
+  run --separate-stderr env BOARD_CONFIG="${BATS_TEST_TMPDIR}/absent.env" bash "$PORT" get_item 1
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"not found"* ]]
+}
+
 # --- precedence -----------------------------------------------------------------
 
-@test "AB742: a pre-set environment variable still wins over the file" {
+@test "AB742 precedence: a pre-set environment variable still wins over the file" {
   printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=file-org\nAZDO_PROJECT=file-proj\nAZDO_COMPONENT=c\nAZDO_COMPONENT_ID=1\n' >"$CFG"
   load_cfg "$CFG" AZDO_ORG=env-org
   [ "$status" -eq 0 ]
@@ -247,10 +182,65 @@ assert_refused() {
   [[ "$output" == *$'AZDO_PROJECT=file-proj\n'* ]]
 }
 
-@test "AB742: precedence holds for every accepted key — a board.env cannot clear an operator's BOARD_DRY_RUN=1" {
+@test "AB742 precedence: holds for every accepted key — a board.env cannot clear an operator's BOARD_DRY_RUN=1" {
   printf 'BOARD_PLATFORM=mock\nBOARD_DRY_RUN=0\nAZDO_READY_TAG=file-tag\n' >"$CFG"
   load_cfg "$CFG" BOARD_DRY_RUN=1 AZDO_READY_TAG=env-tag
   [ "$status" -eq 0 ]
   [[ "$output" == *$'BOARD_DRY_RUN=1\n'* ]]
   [[ "$output" == *$'AZDO_READY_TAG=env-tag\n'* ]]
+}
+
+@test "AB742 precedence: re-sourcing with a different BOARD_CONFIG keeps the first load's values (documented)" {
+  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=one\n' >"${BATS_TEST_TMPDIR}/one.env"
+  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=two\n' >"${BATS_TEST_TMPDIR}/two.env"
+  run --separate-stderr bash -c '
+    BOARD_CONFIG="$2" source "$1"
+    BOARD_CONFIG="$3" source "$1"
+    echo "tag=$AZDO_READY_TAG"' _ "$LOADER" "${BATS_TEST_TMPDIR}/one.env" "${BATS_TEST_TMPDIR}/two.env"
+  [ "$status" -eq 0 ]
+  [ "$output" = "tag=one" ]
+}
+
+# --- hygiene ----------------------------------------------------------------------
+
+# loader_footprint <file> [LC_ALL value or "unset"] — source the loader into a
+# shell and print every variable and function name it introduced, plus LC_ALL
+# afterwards. The baseline is taken with every name the probe itself uses
+# already declared, so nothing but the loader's own residue can appear.
+loader_footprint() {
+  run --separate-stderr env BOARD_CONFIG="$1" bash -c '
+    if [ "$2" = unset ]; then unset LC_ALL; else export LC_ALL="$2"; fi
+    bv=""; bf=""; av=""; af=""; rc=0
+    bv="$(compgen -v | LC_ALL=C sort)"; bf="$(declare -F | LC_ALL=C sort)"
+    source "$1" || rc=$?
+    av="$(compgen -v | LC_ALL=C sort)"; af="$(declare -F | LC_ALL=C sort)"
+    echo "rc=$rc"
+    echo "LC_ALL=${LC_ALL-<unset>}"
+    LC_ALL=C comm -13 <(printf "%s\n" "$bv") <(printf "%s\n" "$av") | sed "s/^/var:/"
+    LC_ALL=C comm -13 <(printf "%s\n" "$bf") <(printf "%s\n" "$af") | sed "s/^/fn:/"' _ "$LOADER" "${2:-unset}"
+}
+
+@test "AB742 hygiene: on success the loader adds only the configuration keys it assigned, and restores the locale" {
+  printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=o\nAZDO_PROJECT=p\nAZDO_COMPONENT=c\nAZDO_COMPONENT_ID=1\nAZDO_READY_TAG=t\n' >"$CFG"
+  loader_footprint "$CFG" unset
+  [ "$status" -eq 0 ]
+  local expected
+  expected="$(printf '%s\n' rc=0 'LC_ALL=<unset>' var:AZDO_COMPONENT var:AZDO_COMPONENT_ID var:AZDO_ORG var:AZDO_PROJECT var:AZDO_READY_TAG var:BOARD_PLATFORM)"
+  [ "$output" = "$expected" ] || { echo "got:"; echo "$output"; return 1; }
+
+  loader_footprint "$CFG" en_US.UTF-8
+  [[ "$output" == *$'\nLC_ALL=en_US.UTF-8\n'* ]]
+}
+
+@test "AB742 hygiene: on refusal and on a missing file the loader leaves nothing at all behind" {
+  printf 'BOARD_PLATFORM=mock\nNOPE=1\n' >"$CFG"
+  loader_footprint "$CFG" unset
+  [ "$output" = "$(printf '%s\n' rc=65 'LC_ALL=<unset>')" ] || { echo "$output"; return 1; }
+
+  loader_footprint "${BATS_TEST_TMPDIR}/absent.env" unset
+  [ "$output" = "$(printf '%s\n' rc=1 'LC_ALL=<unset>')" ] || { echo "$output"; return 1; }
+
+  printf 'BOARD_PLATFORM=azuredevops\n' >"$CFG"
+  loader_footprint "$CFG" unset
+  [ "$output" = "$(printf '%s\n' rc=1 'LC_ALL=<unset>' var:BOARD_PLATFORM)" ] || { echo "$output"; return 1; }
 }

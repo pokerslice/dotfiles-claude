@@ -102,6 +102,7 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
   # Create a test adapter with stub implementations
   cat >"${REPO_ROOT}/scripts/boards/stubplatform.sh" <<'EOF'
 #!/usr/bin/env bash
+# @port-adapter: stubplatform
 _adapter_create_item() { echo "STUB_CREATE:$*"; }
 _adapter_update_item() { echo "STUB_UPDATE:$*"; }
 _adapter_link_items() { echo "STUB_LINK:$*"; }
@@ -138,6 +139,7 @@ EOF
   # Create an incomplete adapter
   cat >"${REPO_ROOT}/scripts/boards/incompleteplatform.sh" <<'EOF'
 #!/usr/bin/env bash
+# @port-adapter: incompleteplatform
 # Missing all _adapter_* functions
 EOF
   chmod +x "${REPO_ROOT}/scripts/boards/incompleteplatform.sh"

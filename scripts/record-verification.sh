@@ -15,11 +15,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 
-# Load per-project board configuration (fail closed if missing)
+# Load per-project board configuration (fail closed if missing). Every load
+# failure — missing file, missing variable, or a board.env refused as invalid
+# data — exits 65 (EX_DATAERR), the same as scripts/boards/port.sh.
 # shellcheck source=/dev/null
 if ! source "${REPO_ROOT}/scripts/boards/load-config.sh"; then
-  # load-config.sh already printed error, just propagate failure
-  exit 1
+  # load-config.sh already printed the reason
+  exit 65
 fi
 
 # Load process profile (WIT types, fields, states)
@@ -70,6 +72,50 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+# _rv_adapters — the shipped board adapters: regular files (not symlinks)
+# directly in scripts/boards/ whose `# @port-adapter: <name>` marker names the
+# file. Mirrors _board_port_adapters in scripts/boards/port.sh.
+_rv_adapters() {
+  local f n
+  for f in scripts/boards/*.sh; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    n="$(basename "$f" .sh)"
+    case "$n" in
+      [!abcdefghijklmnopqrstuvwxyz0123456789]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*) continue ;;
+    esac
+    if grep -qE "^# @port-adapter:[[:space:]]*${n}[[:space:]]*$" "$f"; then
+      printf '%s ' "$n"
+    fi
+  done
+  return 0
+}
+
+# _rv_check_platform — BOARD_PLATFORM (from board.env, the environment or
+# --platform) is interpolated into a path that is SOURCED, so it must be a
+# platform name AND one of the shipped adapters. Checked as soon as the value
+# is final, and again at the sink. Exit 65 on either failure.
+_rv_check_platform() {
+  local p known=0
+  case "$BOARD_PLATFORM" in
+    [!abcdefghijklmnopqrstuvwxyz0123456789]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*)
+      echo "ERROR: BOARD_PLATFORM is not a valid platform name" >&2
+      printf "       received: %q\n" "$BOARD_PLATFORM" >&2
+      echo "Available platforms: $(_rv_adapters)" >&2
+      exit 65 ;;
+  esac
+  for p in $(_rv_adapters); do
+    [ "$p" = "$BOARD_PLATFORM" ] && known=1
+  done
+  if [ "$known" -ne 1 ]; then
+    echo "Error: Board platform adapter not found: scripts/boards/${BOARD_PLATFORM}.sh" >&2
+    echo "Available platforms: $(_rv_adapters)" >&2
+    exit 65
+  fi
+  return 0
+}
+BOARD_PLATFORM="${BOARD_PLATFORM:-azuredevops}"
+_rv_check_platform
 
 # Verify required parameters
 if [ -z "$VERSION" ]; then
@@ -296,13 +342,9 @@ if [ ! -s "$req_results_file" ]; then
   exit 0
 fi
 
-# Load the board platform adapter
+# Load the board platform adapter (re-checked at the sink)
+_rv_check_platform
 adapter_path="scripts/boards/${BOARD_PLATFORM}.sh"
-if [ ! -f "$adapter_path" ]; then
-  echo "Error: Board platform adapter not found: $adapter_path" >&2
-  echo "Available platforms: $(find scripts/boards -name '*.sh' -print0 2>/dev/null | xargs -0 -n1 basename | sed 's/\.sh$//' | tr '\n' ' ')" >&2
-  exit 1
-fi
 
 # shellcheck source=/dev/null
 source "$adapter_path"
