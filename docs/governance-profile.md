@@ -143,16 +143,29 @@ than against a second hand-kept list.
 
 ## Demotion and promotion
 
-Both are *tracked changes*, not configuration drift:
+Both are meant to be *tracked changes*, not configuration drift. One half
+ships today:
 
-- **Demotion is loud.** Lowering a profile, or setting a dial below it, is
-  announced and recorded before any work proceeds. The resolver supplies the
-  raw material — `profile`, `profile_source`, `deviations`, `warnings` — and the
-  batch-approval compilation that presents and records it is AB#647.
-- **Promotion is verifiable and tracked.** Each rung's criteria are answered
-  mechanically from observable state, and moving up ships as a work item, never
-  as an edit nobody reviewed. The promotion check is AB#648.
+- **Promotion is verifiable and tracked — shipped.**
+  [`scripts/governance-promotion.sh`](../scripts/governance-promotion.sh)
+  answers each criterion declared for the next rung mechanically, from
+  observable state, and prints the move up as a *proposed* work item — it never
+  edits `gate.json` and never creates the item (`/audit-board` § 4 runs it;
+  the operator files it through `/refine`; the drain delivers it, reviewed).
+  Criteria are declared for `governed` (R2) only: requirements adopted, a
+  real forge port and the integration queue provisioned, the last **3** drains
+  of the repo's component recorded clean on the board (the `[drain-batch]` markers,
+  `home/skills/drain/references/board-ops.md` § Batch outcome markers), and
+  `coverage` already at `gate`. A rung with no declared criteria is never
+  eligible. Anyone who can comment on a board item can forge a marker (and
+  anyone who can delete comments can suppress one); the consequence is bounded
+  to a proposal a human reviews.
+- **Demotion is loud — not shipped; tracked in AB#745.** Nothing yet compares
+  the posture a drain runs under with the one the previous drain ran under, so
+  a lowered profile simply takes effect. The resolver supplies the raw material
+  — `profile`, `profile_source`, `deviations`, `warnings` — and marks a dial
+  overridden below its profile as a deviation, but no earlier posture is
+  recorded to compare against.
 
-Until those land, the resolver's output is the honest description of a posture
-and nothing enforces a change to it. Read a resolved posture as *what this repo
-says about itself*, mechanically derived — not as *what has been approved*.
+So read a resolved posture as *what this repo says about itself*, mechanically
+derived — not as *what has been approved*.
