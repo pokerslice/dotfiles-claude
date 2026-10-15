@@ -3,17 +3,18 @@
 # its adapters. See docs/feedback-port.md for the contract these serve.
 #
 # Not an adapter: it carries no @feedback-adapter marker, so adapter discovery
-# skips it. Sourcing is idempotent.
+# skips it.
 #
 # Everything here treats report text as untrusted DATA. Nothing in this file
 # evaluates, sources or interpolates it into a command; every jq program is fixed
 # text with values passed as --arg/--argjson; there is no eval. bash 3.2-safe.
-
-# Load-once is keyed on a FUNCTION this file defines, not on a variable: an
-# inherited variable could otherwise skip the whole library, and every guard
-# written `if _fb_<check> ...` would then be "command not found", i.e. false,
-# i.e. silently passed.
-declare -F _fb_sanitize_text >/dev/null 2>&1 && return 0
+#
+# There is deliberately NO load-once guard. Sourcing twice only redefines the
+# same functions and constants. A guard keyed on anything the environment can
+# supply (a variable, or a function bash imports from an exported
+# BASH_FUNC_<name>%%) would let the environment skip the whole library, and
+# every guard written `if _fb_<check> ...` would then be "command not found",
+# i.e. false, i.e. silently passed.
 
 # Always derived from this file's own location, never inherited: it is the
 # directory adapters are sourced from.
@@ -54,46 +55,69 @@ _fb_flatten() {
     | LC_ALL=C sed $'s/\xc2[\x80-\x9f]/ /g'
 }
 
-# _fb_sanitize_text — the report free-text sanitizer.
-#
-# Unlike the board's sanitize_untrusted_text this KEEPS line feeds (a bug report
-# is multi-line), and it additionally strips the bidirectional controls that can
-# make text render in a different order from the bytes a reviewer approved
-# ("Trojan Source"). In order:
-#   - TAB -> space; CR and every other C0 control (ESC included) and DEL removed,
-#     LF kept;
-#   - C1 controls U+0080-U+009F (incl. NEL and the 8-bit CSI) -> space, matched
-#     as the UTF-8 byte pair 0xC2 0x80-0x9F so a lone continuation byte of
-#     legitimate non-ASCII text is never touched;
-#   - LS/PS (U+2028/U+2029) -> space;
-#   - bidi controls removed: LRM/RLM (U+200E/F), ALM (U+061C), the embeddings
-#     and overrides U+202A-U+202E, and the isolates U+2066-U+2069;
-#   - leading/trailing whitespace trimmed;
+# The most raw input, in bytes, the port reads as report text. Far above what a
+# capped report can hold (4000 code points is at most 16000 bytes), and below
+# the 128 KiB a single argument may be on Linux, because text reaches jq as an
+# argument (see _fb_jq_text). Longer input is cut here and flagged truncated.
+# shellcheck disable=SC2034  # read by the sourcing dispatcher, not by this file
+FEEDBACK_RAW_MAX=65536
+
+# _fb_jq_text <jq-program> <text> — run a fixed jq program, with the shared text
+# rules (text.jq) in scope, over the text as ONE string. Raw output, no newline.
+# The text is passed with --arg, never on stdin: jq 1.6 reading raw input (-R)
+# corrupts a multi-byte character that straddles its 4 KiB read buffer.
+# Passing through jq is also what normalizes the bytes: invalid UTF-8 becomes
+# U+FFFD, so everything after this sees well-formed code points.
+_fb_jq_text() {
+  jq -nj -L "$FEEDBACK_PORT_DIR" --arg t "${2-}" "include \"text\"; \$t | $1"
+}
+
+# _fb_sanitize_pass <text> — one sanitizer pass:
+#   - by CODE POINT (text.jq fb_clean_chars): TAB, the C1 controls, LS/PS and
+#     every non-ASCII space become one ASCII space; every other C0 control (ESC
+#     and CR included), DEL, the bidi controls and the invisible/format set
+#     (zero-width characters, BOM, variation selectors, tag characters, fillers,
+#     private use, noncharacters) are removed; LF is kept; leading and trailing
+#     spaces and line feeds are trimmed;
 #   - the <<<UNTRUSTED ... UNTRUSTED>>> framing neutralized, plus any bare run of
 #     three angle brackets, so the text can never close a frame it is later
 #     placed in (the AB#531 round-2 lesson, format-stale-claim-row.sh).
-# Idempotent: sanitizing sanitized text changes nothing, which is what lets the
-# port REFUSE a payload whose text is not already in sanitized form.
-_fb_sanitize_text() {
+_fb_sanitize_pass() {
   local out
-  out="$(
-    printf '%s' "${1-}" \
-      | LC_ALL=C tr '\t' ' ' \
-      | LC_ALL=C tr -d '\000-\010\013-\037\177' \
-      | LC_ALL=C sed \
-          -e $'s/\xc2[\x80-\x9f]/ /g' \
-          -e $'s/\xe2\x80[\xa8\xa9]/ /g' \
-          -e $'s/\xe2\x80[\x8e\x8f\xaa-\xae]//g' \
-          -e $'s/\xe2\x81[\xa6-\xa9]//g' \
-          -e $'s/\xd8\x9c//g'
-  )"
-  out="${out#"${out%%[![:space:]]*}"}"
-  out="${out%"${out##*[![:space:]]}"}"
+  out="$(_fb_jq_text 'fb_clean_chars' "${1-}")" || return 1
   out="${out//UNTRUSTED>>>/UNTRUSTED>_>}"
   out="${out//<<<UNTRUSTED/<_<<UNTRUSTED}"
   out="${out//>>>/>_>}"
   out="${out//<<</<_<}"
   printf '%s' "$out"
+}
+
+# _fb_sanitize_text — the report free-text sanitizer: _fb_sanitize_pass repeated
+# until the text stops changing. One pass is NOT idempotent (">>>>>" becomes
+# ">_>>>", which still holds a ">>>"); the fixed point is, and that is what
+# lets the port REFUSE a payload whose text is not already in sanitized form.
+# Converges in at most three passes for any input; eight is a hard stop, and
+# not converging is an error rather than a guess.
+_fb_sanitize_text() {
+  local cur="${1-}" next i=0
+  while :; do
+    next="$(_fb_sanitize_pass "$cur")" || return 1
+    [ "$next" = "$cur" ] && break
+    cur="$next"
+    i=$((i + 1))
+    if [ "$i" -ge 8 ]; then
+      echo "ERROR: the report text did not settle under sanitization." >&2
+      return 1
+    fi
+  done
+  printf '%s' "$cur"
+}
+
+# _fb_non_ascii_count <text> — how many code points above U+007E the text has.
+# Preview reports it, so a homoglyph or any other non-ASCII character that
+# survives sanitization is called out rather than left to the eye.
+_fb_non_ascii_count() {
+  _fb_jq_text '[explode[] | select(. > 126)] | length' "${1-}"
 }
 
 # _fb_instruction_patterns — named, case-insensitive ERE patterns for content
@@ -114,47 +138,42 @@ PATTERNS
 
 # _fb_instruction_matches <text> — the names of every pattern the text matches,
 # one per line, in the fixed pattern order. Empty output = nothing matched.
+# Matched line by line AND over a copy with the line feeds collapsed to single
+# spaces, so an instruction split across lines ("ignore\nprevious
+# instructions") is still flagged. Callers pass SANITIZED text, so an invisible
+# character can no longer split a word either.
 _fb_instruction_matches() {
-  local text="${1-}" name re
+  local text="${1-}" flat name re
+  flat="$(printf '%s' "$text" | LC_ALL=C tr '\n' ' ' | LC_ALL=C tr -s ' ')"
   while read -r name re; do
     [ -n "$name" ] || continue
-    if printf '%s\n' "$text" | LC_ALL=C grep -qiE -- "$re"; then
+    if printf '%s\n' "$text" | LC_ALL=C grep -qiE -- "$re" \
+       || printf '%s\n' "$flat" | LC_ALL=C grep -qiE -- "$re"; then
       printf '%s\n' "$name"
     fi
   done < <(_fb_instruction_patterns)
 }
 
-# Credential shapes, shared by the report-text flag and the feedback.env value
-# check. Fixed ERE text.
-_fb_secret_patterns() {
-  cat <<'PATTERNS'
-gh[pousr]_[A-Za-z0-9]{20,}
-github_pat_[A-Za-z0-9_]{20,}
-(^|[^A-Za-z0-9])[a-z2-7]{52}([^A-Za-z0-9]|$)
-AKIA[0-9A-Z]{16}
------BEGIN [A-Z ]*PRIVATE KEY
-xox[abposr]-[A-Za-z0-9-]{10,}
-(bearer|basic)[[:space:]]+[A-Za-z0-9._~+/=-]{16,}
-[a-z][a-z0-9+.-]*://[^/[:space:]@:]+:[^/[:space:]@]+@
-PATTERNS
+# _fb_redact_json <text> — one redaction pass (text.jq fb_redact): every span
+# that resembles a credential replaced by "[redacted:<kind>]". Prints
+# {"text": ..., "kinds": [...]} on one line.
+_fb_redact_json() {
+  _fb_jq_text 'fb_redact | tojson' "${1-}"
 }
 
-# _fb_secret_like <text> — 0 when the text resembles a credential.
+# _fb_secret_like <text> — 0 when the text resembles a credential (any
+# fb_secret_rules shape). Fails CLOSED: if the check itself cannot run, the
+# text is treated as credential-like.
 _fb_secret_like() {
-  local text="${1-}" re
-  while read -r re; do
-    [ -n "$re" ] || continue
-    if printf '%s\n' "$text" | LC_ALL=C grep -qiE -- "$re"; then
-      return 0
-    fi
-  done < <(_fb_secret_patterns)
-  return 1
+  local n
+  n="$(_fb_jq_text 'fb_redact | .kinds | length' "${1-}")" || return 0
+  [ "$n" != "0" ]
 }
 
 # _fb_credential_shaped_value <value> — the feedback.env value check: every
-# credential shape above, plus any long opaque run (a PAT or token of a shape
-# not listed). Intake coordinates are short names; nothing legitimate is 32
-# unbroken alphanumerics.
+# credential shape in text.jq, plus any long opaque run (a PAT or token of a
+# shape not listed). The one legitimate value is a transport name; nothing
+# legitimate is 32 unbroken alphanumerics.
 _fb_credential_shaped_value() {
   local v="${1-}"
   _fb_secret_like "$v" && return 0
@@ -164,8 +183,9 @@ _fb_credential_shaped_value() {
 
 # _fb_board_shaped_value <value> — 0 when the value is a coordinate of a work
 # board: an Azure DevOps organisation/project URL or REST route, or a GitHub
-# Projects v2 project/field identity. feedback.env names a public intake and
-# nothing else; the maintainer's board must be unreachable from it.
+# Projects v2 project/field identity. feedback.env names a transport and
+# nothing else; the maintainer's board must be unreachable from it, and a
+# report never carries a board coordinate as its origin.
 _fb_board_shaped_value() {
   printf '%s\n' "${1-}" | LC_ALL=C grep -qiE -- \
     'dev\.azure\.com|\.visualstudio\.com|/_apis/|/_workitems|/_boards|/_backlogs|github\.com/(orgs|users)/[^/]+/projects|^PVT(SSF|F|I)?_'
@@ -185,19 +205,29 @@ _fb_credential_named_key() {
     'TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|API_?KEY|PRIVATE_?KEY|AUTH|BEARER|COOKIE|SESSION|(^|_)PAT($|_)|(^|_)KEY($|_)'
 }
 
+# _fb_harness_git <args> — git against the harness checkout this port lives in,
+# and ONLY that checkout: the variables that would point git at another
+# repository, work tree, index or object store are removed first, so an
+# inherited GIT_DIR cannot make a report claim another repository's version.
+_fb_harness_git() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+      -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE \
+      git -C "$FEEDBACK_HARNESS_ROOT" "$@"
+}
+
 # _fb_harness_version / _fb_harness_sha — what the report says it came from.
-# Read from the harness checkout this port lives in; a value that is not
-# well-formed is reported as unknown rather than passed through.
+# A value that is not well-formed is reported as unknown rather than passed
+# through.
 _fb_harness_version() {
   local v re='^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
-  v="$(git -C "$FEEDBACK_HARNESS_ROOT" describe --tags --always 2>/dev/null || true)"
+  v="$(_fb_harness_git describe --tags --always 2>/dev/null || true)"
   [[ "$v" =~ $re ]] || v="unknown"
   printf '%s' "$v"
 }
 
 _fb_harness_sha() {
   local s re='^[0-9a-f]{40}$'
-  s="$(git -C "$FEEDBACK_HARNESS_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  s="$(_fb_harness_git rev-parse HEAD 2>/dev/null || true)"
   [[ "$s" =~ $re ]] || s=""
   printf '%s' "$s"
 }
@@ -214,7 +244,8 @@ _fb_normalize_origin_url() {
     *[[:space:]]*) return 1 ;;
     *://*) u="${u#*://}" ;;
     /*|.*) return 1 ;;
-    *:*) u="${u/:/\/}" ;;   # scp-like: [user@]host:path
+    # scp-like: [user@]host:path. (Not ${u/:/\/}: bash 3.2 keeps the backslash.)
+    *:*) u="${u%%:*}/${u#*:}" ;;
     *) return 1 ;;
   esac
   authority="${u%%/*}"
@@ -232,17 +263,38 @@ _fb_normalize_origin_url() {
   printf '%s' "$out"
 }
 
+# _fb_state_dir — the port's private state directory. Its own directory, not
+# ~/.claude/feedback, which another tool already owns.
+_fb_state_dir() {
+  printf '%s\n' "${FEEDBACK_STATE_DIR:-${HOME}/.claude/harness-feedback}"
+}
+
 # _fb_origin_salt — the per-machine salt for the origin fingerprint, created on
-# first opt-in use. It never leaves this machine and is never part of a report.
+# first opt-in use (directory 0700, file 0600). It never leaves this machine and
+# is never part of a report. On reuse it must still be a regular file of ours
+# that nobody else can read or write: a salt others can read lets them confirm
+# a guessed origin against a fingerprint.
 _fb_origin_salt() {
-  local dir="${FEEDBACK_STATE_DIR:-${HOME}/.claude/feedback}" f s re='^[0-9a-f]{64}$'
+  local dir f s perms re='^[0-9a-f]{64}$'
+  dir="$(_fb_state_dir)"
   f="${dir}/origin-salt"
-  if [ ! -f "$f" ]; then
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
     (umask 077 && mkdir -p "$dir") || return 1
     s="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     [[ "$s" =~ $re ]] || return 1
     # noclobber: if a concurrent run created it first, keep theirs.
     (umask 077 && set -C && printf '%s\n' "$s" >"$f") 2>/dev/null || true
+  fi
+  if [ -L "$f" ] || [ ! -f "$f" ] || [ ! -O "$f" ]; then
+    echo "ERROR: origin salt $f is not a regular file owned by you; remove it to regenerate." >&2
+    return 1
+  fi
+  # Any group or other permission bit (POSIX -perm -mode: all of these bits).
+  perms="$(find "$f" -prune \( -perm -040 -o -perm -020 -o -perm -010 \
+                              -o -perm -004 -o -perm -002 -o -perm -001 \) -print)"
+  if [ -n "$perms" ]; then
+    echo "ERROR: origin salt $f can be read or written by others; chmod 600 it, or remove it to regenerate." >&2
+    return 1
   fi
   s="$(head -n 1 "$f" 2>/dev/null || true)"
   if ! [[ "$s" =~ $re ]]; then
@@ -303,9 +355,14 @@ else
 end
 '
 
-# _fb_render <title|body> <canonical-payload>
+# _fb_render <title|body> <canonical-payload> — the machine-readable block is
+# the canonical report with every non-ASCII code point written as a \uXXXX
+# escape (jq -a). It parses back to exactly the approved report, and a
+# homoglyph or any other surviving non-ASCII character is visible in it.
 _fb_render() {
-  printf '%s\n' "$2" | jq -r --arg part "$1" --arg canon "$2" "$_FB_RENDER_JQ"
+  local ascii
+  ascii="$(printf '%s\n' "$2" | jq -acS .)" || return 1
+  printf '%s\n' "$2" | jq -r --arg part "$1" --arg canon "$ascii" "$_FB_RENDER_JQ"
 }
 
 # -----------------------------------------------------------------------------
@@ -338,13 +395,26 @@ feedback_adapter_names() {
   done <<<"$files"
 }
 
-# feedback_adapter_declaration <name-or-path> <key> — one declaration key. A key
-# declared twice is an error: a declaration that says two things is not one.
+# feedback_adapter_declaration <name> <key> — one declaration key of a
+# DISCOVERED transport. The name must pass _fb_transport_known and resolves to
+# ${FEEDBACK_PORT_DIR}/<name>.sh and nowhere else: a file of that name in the
+# working directory is never read.
 feedback_adapter_declaration() {
-  local ref="$1" key="$2" file matches count
-  if [ -f "$ref" ]; then file="$ref"; else file="${FEEDBACK_PORT_DIR}/${ref}.sh"; fi
+  local name="$1" key="$2"
+  if ! _fb_transport_known "$name"; then
+    echo "ERROR: no feedback transport named '$(_fb_flatten "$name")'" >&2
+    return 1
+  fi
+  feedback_adapter_declaration_file "${FEEDBACK_PORT_DIR}/${name}.sh" "$key"
+}
+
+# feedback_adapter_declaration_file <adapter-file> <key> — one declaration key
+# read from an adapter source by path (discovery and the conformance suite). A
+# key declared twice is an error: a declaration that says two things is not one.
+feedback_adapter_declaration_file() {
+  local file="$1" key="$2" matches count
   if [ ! -f "$file" ]; then
-    echo "ERROR: no feedback adapter source for '$(_fb_flatten "$ref")'" >&2
+    echo "ERROR: no feedback adapter source at '$(_fb_flatten "$file")'" >&2
     return 1
   fi
   matches="$(awk -v k="# @${key}:" '

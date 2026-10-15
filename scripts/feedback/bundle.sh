@@ -4,7 +4,7 @@
 # @feedback-adapter: bundle
 # @feedback-contract: 1.0.0
 # @auth-capability: user-session
-# @auth-least-authority: write access to the bundle directory ($FEEDBACK_BUNDLE_DIR, default ~/.claude/feedback/outbox) and nothing else; makes no network call
+# @auth-least-authority: write access to the bundle directory ($FEEDBACK_BUNDLE_DIR, default ~/.claude/harness-feedback/outbox) and nothing else; makes no network call
 # @auth-fallback-var: none
 # @failure-vocabulary: strict
 # @delivery: local
@@ -16,20 +16,22 @@
 # Writes one complete, sendable report file: a header naming the schema and the
 # title, then the body exactly as a remote transport would send it (which
 # carries the machine-readable report). Nothing is sent anywhere — delivery is
-# the reporter's, and the port tells them where the file is and how to deliver
-# it. Because it needs no network, no identity and no configuration, it is the
-# transport every other one falls back to: no report is ever lost for want of a
-# reachable tracker.
+# the reporter's, and the port tells them where the file is and how to file it
+# later. Because it needs no network, no identity and no configuration, it is
+# the transport every other one falls back to: no report is ever lost for want
+# of a reachable intake.
 #
 # Sourced by the port in a subshell; defines the contract hooks only.
 
 _fb_bundle_dir() {
-  printf '%s\n' "${FEEDBACK_BUNDLE_DIR:-${HOME}/.claude/feedback/outbox}"
+  printf '%s\n' "${FEEDBACK_BUNDLE_DIR:-${HOME}/.claude/harness-feedback/outbox}"
 }
 
-# _feedback_adapter_destination — where a report would go, for the reporter.
+# _feedback_adapter_destination — the destination identifier an approval is
+# bound to. Always "local": the report stays on this machine. (The directory is
+# not part of it: where on this machine is not a question of consent.)
 _feedback_adapter_destination() {
-  printf 'a local bundle file in %s (not sent anywhere)\n' "$(_fb_bundle_dir)"
+  printf 'local\n'
 }
 
 # _feedback_adapter_preflight — 0 when the bundle directory exists and is

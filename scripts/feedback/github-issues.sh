@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# github-issues.sh — files a report as an issue on the harness's public tracker.
+# github-issues.sh — files a report as an issue on the harness's public intake.
 #
 # @feedback-adapter: github-issues
 # @feedback-contract: 1.0.0
 # @auth-capability: user-session
-# @auth-least-authority: the reporter's own gh session, able to open an issue on the configured public repository (any signed-in GitHub account can); no repository write, no admin, no organisation scope
+# @auth-least-authority: the reporter's own stored gh login, able to open an issue on the harness's pinned public intake repository (any signed-in GitHub account can); no repository write, no admin, no organisation scope
 # @auth-fallback-var: none
 # @failure-vocabulary: strict
 # @delivery: remote
@@ -13,39 +13,74 @@
 # feedback-port contract (docs/feedback-port.md § Adapters). It is read WITHOUT
 # sourcing this file.
 #
-# Authority is the REPORTER's: whatever identity their own `gh` session holds at
-# send time. This adapter reads no credential, passes none to gh, and the
-# configuration it reads (feedback.env) cannot carry one — the loader refuses a
-# credential-named key or a credential-shaped value. There is no harness-shipped
-# token, so a report is filed as the person who approved it, or not at all.
+# WHERE a report goes is pinned HERE, by the harness, and nowhere else: the
+# constant below. feedback.env cannot name a destination (the loader refuses
+# one), the environment cannot (the constant is assigned every time this file
+# is sourced), and an approval is bound to the destination preview showed.
+#
+# Authority is the REPORTER's: the identity their own stored `gh` login holds at
+# send time. gh runs with every token variable removed from its environment
+# (GH_TOKEN, GITHUB_TOKEN and their enterprise forms), so a token exported into
+# a consuming environment is never what files a report. There is no
+# harness-shipped token, so a report is filed as the person who approved it, or
+# not at all.
 #
 # The host is pinned to github.com on every call, so an inherited GH_HOST cannot
 # redirect a report to another server. gh is told never to prompt.
 #
-# When gh is missing, not signed in, or the create fails, this adapter reports
-# it and the PORT falls back to the bundle transport — the adapter never
-# improvises a delivery of its own.
+# When there is no intake, gh is missing or not signed in, or the create fails,
+# this adapter reports it and the PORT falls back to the bundle transport — the
+# adapter never improvises a delivery of its own.
 #
 # Sourced by the port in a subshell; defines the contract hooks only.
 
+# The harness's public intake: <owner>/<repo> on github.com. EMPTY until the
+# public intake repository exists (AB#761). While it is empty this transport is
+# unavailable, and the port preserves every report as a local bundle and says
+# so. Setting it is a reviewed change to the harness, never a per-project
+# setting.
+FEEDBACK_INTAKE_GITHUB_REPO=""
+
+# _fb_gh <args> — gh as the reporter's stored login, pinned to github.com.
+_fb_gh() {
+  env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
+      GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 gh "$@"
+}
+
+# _fb_intake_repo — the pinned intake, validated. 1 (reason on stdout) when
+# there is none or it is malformed.
+_fb_intake_repo() {
+  local re='^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$'
+  if [ -z "$FEEDBACK_INTAKE_GITHUB_REPO" ]; then
+    printf 'the harness has no public intake repository yet (AB#761)\n'
+    return 1
+  fi
+  if ! [[ "$FEEDBACK_INTAKE_GITHUB_REPO" =~ $re ]]; then
+    printf 'the harness intake constant is not an owner/repo name\n'
+    return 1
+  fi
+  printf '%s\n' "$FEEDBACK_INTAKE_GITHUB_REPO"
+}
+
+# _feedback_adapter_destination — the destination identifier an approval is
+# bound to: github.com/<owner>/<repo>. 1 with the reason on stdout when there is
+# no intake.
 _feedback_adapter_destination() {
-  printf 'an issue on github.com/%s/%s, filed as your own gh identity\n' \
-    "${FEEDBACK_GITHUB_OWNER:-?}" "${FEEDBACK_GITHUB_REPO:-?}"
+  local repo
+  repo="$(_fb_intake_repo)" || { printf '%s\n' "$repo"; return 1; }
+  printf 'github.com/%s\n' "$repo"
 }
 
 # _feedback_adapter_preflight — 0 when a send can be attempted. On 1 the reason
 # is on stdout. Read-only: asks gh about its session, writes nothing.
 _feedback_adapter_preflight() {
-  if [ -z "${FEEDBACK_GITHUB_OWNER:-}" ] || [ -z "${FEEDBACK_GITHUB_REPO:-}" ]; then
-    printf 'no FEEDBACK_GITHUB_OWNER/FEEDBACK_GITHUB_REPO configured\n'
-    return 1
-  fi
+  local why
+  why="$(_fb_intake_repo)" || { printf '%s\n' "$why"; return 1; }
   if ! command -v gh >/dev/null 2>&1; then
     printf 'the gh CLI is not installed\n'
     return 1
   fi
-  if ! GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-       gh auth status --hostname github.com >/dev/null 2>&1; then
+  if ! _fb_gh auth status --hostname github.com >/dev/null 2>&1; then
     printf 'gh is not signed in to github.com (gh auth login)\n'
     return 1
   fi
@@ -56,14 +91,14 @@ _feedback_adapter_preflight() {
 # stdout: the issue URL. 0 PERFORMED (gh created the issue and returned its
 # URL), 3 FAILED (anything else — the port then preserves the report locally).
 _feedback_adapter_send() {
-  local title="$1" body="$2" out rc=0 url
-  local repo="github.com/${FEEDBACK_GITHUB_OWNER}/${FEEDBACK_GITHUB_REPO}"
+  local title="$1" body="$2" out rc=0 url repo
+  repo="$(_fb_intake_repo)" || { echo "ERROR: $repo" >&2; return 3; }
   local url_re="^https://github\\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/issues/[0-9]+$"
   # Body on stdin (--body-file -): no temporary file, and the text never
   # becomes an argv element anyone else on the machine can read.
   # The marker on the next line: this files on the harness's PUBLIC feedback
-  # tracker, never a work board, so it is not board access (validate-config.sh).
-  out="$(printf '%s\n' "$body" | GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 gh issue create --repo "$repo" --title "$title" --body-file -)" || rc=$?  # board-port-access-ok: public feedback tracker (AB#654)
+  # intake, never a work board, so it is not board access (validate-config.sh).
+  out="$(printf '%s\n' "$body" | _fb_gh issue create --repo "github.com/${repo}" --title "$title" --body-file -)" || rc=$?  # board-port-access-ok: public feedback intake (AB#654)
   if [ "$rc" -ne 0 ]; then
     echo "ERROR: gh could not create the issue (exit $rc)" >&2
     return 3
@@ -71,7 +106,7 @@ _feedback_adapter_send() {
   url="$(printf '%s\n' "$out" | grep -E "$url_re" | tail -n 1 || true)"
   if [ -z "$url" ]; then
     echo "ERROR: gh reported success but returned no issue URL; the report may or may not have been filed." >&2
-    echo "       Check https://github.com/${FEEDBACK_GITHUB_OWNER}/${FEEDBACK_GITHUB_REPO}/issues before delivering the local copy, to avoid a duplicate." >&2
+    echo "       Check the issues of github.com/${repo} before delivering the local copy, to avoid a duplicate." >&2
     return 3
   fi
   printf '%s\n' "$url"

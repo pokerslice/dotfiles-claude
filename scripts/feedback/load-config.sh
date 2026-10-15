@@ -2,13 +2,20 @@
 # load-config.sh — load and validate feedback.env, the feedback port's per-project
 # configuration. See docs/feedback-port.md § feedback.env.
 #
-# feedback.env holds ONLY the public intake coordinates of the harness — where a
-# report about the harness may be sent. It is the one harness file a consuming
-# project carries that points outward, so it is validated as hostile input:
+# feedback.env selects a TRANSPORT and nothing else. It cannot say where a
+# report goes: the destination of every remote transport is pinned by the
+# harness itself (a constant in the adapter, e.g. github-issues.sh), so a
+# consuming project, or anyone who can write its files, cannot point the port
+# at an address of their choosing. It is the one harness file a consuming
+# project carries that concerns outward traffic, so it is validated as hostile
+# input:
 #
 #   - PARSED as data, never sourced: no expansion, no substitution, nothing in
 #     it can execute (the forge.env lesson, scripts/forge/load-config.sh).
-#   - ALLOWLISTED keys only. An unknown key stops the load.
+#   - ONE allowlisted key, FEEDBACK_TRANSPORT. An unknown key stops the load.
+#   - DESTINATION keys (FEEDBACK_GITHUB_OWNER / FEEDBACK_GITHUB_REPO, the keys an
+#     earlier draft accepted) are refused by name with their own message: the
+#     destination is the harness's to pin.
 #   - BOARD-SHAPED keys and values are refused by name (board.env / forge.env
 #     vocabulary, an Azure DevOps organisation or project URL, a GitHub Projects
 #     identity). The maintainer's work board must be unreachable from a
@@ -16,27 +23,40 @@
 #   - CREDENTIALS are refused: a credential-named key whatever its value, and a
 #     credential-shaped value whatever its key. Authority for a remote transport
 #     comes from the reporter's own session at send time, never from this file.
-#   - Each refusal is a single-line guard marked `# falsify:<class>` so the
-#     falsification suite can delete exactly that guard and prove the tests
-#     covering it go red (REQ-543).
+#   - Each refusal is a single-line guard marked `# falsify:<class>`. The value
+#     checks run BEFORE the allowlist, so each line is refused AS what it is (a
+#     credential is reported as a credential, not as "unknown key"), and the
+#     falsification suite deletes exactly one guard and shows that
+#     classification disappear (REQ-543).
 #
 # Resolution: $FEEDBACK_CONFIG (must exist), else feedback.env at the git root
 # of the working directory, else ./feedback.env. No file at all is a valid
-# state: the port falls back to the bundle transport and says so.
+# state: the port uses the bundle transport and says so.
 #
 # Library: defines feedback_load_config; sets no shell options of its own.
 
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-FEEDBACK_ALLOWED_KEYS="FEEDBACK_TRANSPORT FEEDBACK_GITHUB_OWNER FEEDBACK_GITHUB_REPO"
+FEEDBACK_ALLOWED_KEYS="FEEDBACK_TRANSPORT"
+
+# Keys that would choose a destination. Refused by name: the harness pins it.
+FEEDBACK_DESTINATION_KEYS="FEEDBACK_GITHUB_OWNER FEEDBACK_GITHUB_REPO"
 
 # _fb_cfg_reject <file-label> <line> <message...> — one refusal.
 _fb_cfg_reject() {
   local label="$1" n="$2"
   shift 2
   echo "ERROR: ${label} line ${n}: $*" >&2
-  echo "       feedback.env holds only the harness's public intake coordinates (docs/feedback-port.md § feedback.env)." >&2
+  echo "       feedback.env selects a transport and nothing else (docs/feedback-port.md § feedback.env)." >&2
+}
+
+# _fb_destination_key <key> — 0 for a key that would choose where reports go.
+_fb_destination_key() {
+  case " $FEEDBACK_DESTINATION_KEYS " in
+    *" ${1-} "*) return 0 ;;
+  esac
+  return 1
 }
 
 # feedback_resolve_config — print the config path, or nothing when there is
@@ -60,14 +80,13 @@ feedback_resolve_config() {
 }
 
 # feedback_parse_config <file> — parse and validate one file. On success sets
-# FEEDBACK_TRANSPORT / FEEDBACK_GITHUB_OWNER / FEEDBACK_GITHUB_REPO (and ONLY
-# from the file: any value inherited from the environment is cleared first, so
-# the file is the single source). Returns 65 on any refusal, setting nothing
-# useful.
+# FEEDBACK_TRANSPORT (and ONLY from the file: any value inherited from the
+# environment is cleared first, so the file is the single source). Returns 65
+# on any refusal, setting nothing useful.
 feedback_parse_config() {
   local file="$1" n=0 line key val seen=" " k label
   local key_re='^[A-Za-z_][A-Za-z0-9_]*$'
-  for k in $FEEDBACK_ALLOWED_KEYS; do unset "$k"; done
+  for k in $FEEDBACK_ALLOWED_KEYS $FEEDBACK_DESTINATION_KEYS; do unset "$k"; done
   label="$(_fb_flatten "$file")"
 
   if [ ! -f "$file" ] || [ ! -r "$file" ]; then
@@ -93,8 +112,21 @@ feedback_parse_config() {
     fi
     val="${line#*=}"
 
+    # One layer of matching quotes, else an unquoted trailing comment. The value
+    # is taken literally either way — nothing is expanded.
+    case "$val" in
+      '"'*'"') val="${val#\"}"; val="${val%\"}" ;;
+      "'"*"'") val="${val#\'}"; val="${val%\'}" ;;
+      *)
+        case "$val" in *' #'*) val="${val%% #*}" ;; esac
+        val="${val%"${val##*[![:space:]]}"}" ;;
+    esac
+
     if _fb_credential_named_key "$key"; then _fb_cfg_reject "$label" "$n" "assigns '$key', a credential-named key. No credential is ever stored in feedback.env; a remote transport uses the reporter's own session at send time."; return 65; fi  # falsify:credential-key
     if _fb_board_shaped_key "$key"; then _fb_cfg_reject "$label" "$n" "assigns '$key', a board-shaped key (board.env/forge.env vocabulary). The maintainer's board is not reachable from a consuming project; feedback.env must not name it."; return 65; fi  # falsify:board-shape
+    if _fb_board_shaped_value "$val"; then _fb_cfg_reject "$label" "$n" "the value of '$key' is board-shaped (a work-board organisation, project or REST coordinate). feedback.env never names a board."; return 65; fi  # falsify:board-shape
+    if _fb_credential_shaped_value "$val"; then _fb_cfg_reject "$label" "$n" "the value of '$key' is credential-shaped. No credential is ever stored in feedback.env."; return 65; fi  # falsify:credential-value
+    if _fb_destination_key "$key"; then _fb_cfg_reject "$label" "$n" "sets '$key'. Where a report goes is pinned by the harness, not chosen by a project: feedback.env may only set FEEDBACK_TRANSPORT. Remove the line."; return 65; fi  # falsify:destination-key
 
     case " $FEEDBACK_ALLOWED_KEYS " in
       *" $key "*) ;;
@@ -107,19 +139,6 @@ feedback_parse_config() {
     esac
     seen="${seen}${key} "
 
-    # One layer of matching quotes, else an unquoted trailing comment. The value
-    # is taken literally either way — nothing is expanded.
-    case "$val" in
-      '"'*'"') val="${val#\"}"; val="${val%\"}" ;;
-      "'"*"'") val="${val#\'}"; val="${val%\'}" ;;
-      *)
-        case "$val" in *' #'*) val="${val%% #*}" ;; esac
-        val="${val%"${val##*[![:space:]]}"}" ;;
-    esac
-
-    if _fb_board_shaped_value "$val"; then _fb_cfg_reject "$label" "$n" "the value of '$key' is board-shaped (a work-board organisation, project or REST coordinate). feedback.env names only the public intake."; return 65; fi  # falsify:board-shape
-    if _fb_credential_shaped_value "$val"; then _fb_cfg_reject "$label" "$n" "the value of '$key' is credential-shaped. No credential is ever stored in feedback.env."; return 65; fi  # falsify:credential-value
-
     printf -v "$key" '%s' "$val"
   done <"$file"
 
@@ -128,37 +147,10 @@ feedback_parse_config() {
     echo "       Available transports: $(feedback_adapter_names 2>/dev/null | tr '\n' ' ')" >&2
     return 65
   fi
-  feedback_validate_coordinates "$file" || return 65
-  return 0
-}
-
-# feedback_validate_coordinates <source-label> — the field-level checks on the
-# loaded values: a known transport, and well-formed GitHub coordinates when they
-# are present (required when the transport is github-issues).
-feedback_validate_coordinates() {
-  local src="$1"
-  local owner_re='^[A-Za-z0-9][A-Za-z0-9-]{0,38}$' repo_re='^[A-Za-z0-9._-]{1,100}$'
-  if ! _fb_transport_known "${FEEDBACK_TRANSPORT:-}"; then
-    echo "ERROR: $(_fb_flatten "$src"): no feedback transport named '$(_fb_flatten "${FEEDBACK_TRANSPORT:-}")'." >&2
+  if ! _fb_transport_known "$FEEDBACK_TRANSPORT"; then
+    echo "ERROR: $(_fb_flatten "$file"): no feedback transport named '$(_fb_flatten "$FEEDBACK_TRANSPORT")'." >&2
     echo "       Available transports: $(feedback_adapter_names 2>/dev/null | tr '\n' ' ')" >&2
     return 65
-  fi
-  if [ -n "${FEEDBACK_GITHUB_OWNER:-}" ] && ! [[ "$FEEDBACK_GITHUB_OWNER" =~ $owner_re ]]; then
-    echo "ERROR: $(_fb_flatten "$src"): FEEDBACK_GITHUB_OWNER is not a GitHub account name: $(_fb_flatten "$FEEDBACK_GITHUB_OWNER")" >&2
-    return 65
-  fi
-  if [ -n "${FEEDBACK_GITHUB_REPO:-}" ]; then
-    if ! [[ "$FEEDBACK_GITHUB_REPO" =~ $repo_re ]] || [ "$FEEDBACK_GITHUB_REPO" = "." ] || [ "$FEEDBACK_GITHUB_REPO" = ".." ]; then
-      echo "ERROR: $(_fb_flatten "$src"): FEEDBACK_GITHUB_REPO is not a GitHub repository name: $(_fb_flatten "$FEEDBACK_GITHUB_REPO")" >&2
-      return 65
-    fi
-  fi
-  if [ "$FEEDBACK_TRANSPORT" = "github-issues" ]; then
-    if [ -z "${FEEDBACK_GITHUB_OWNER:-}" ] || [ -z "${FEEDBACK_GITHUB_REPO:-}" ]; then
-      echo "ERROR: $(_fb_flatten "$src"): transport github-issues needs FEEDBACK_GITHUB_OWNER and FEEDBACK_GITHUB_REPO." >&2
-      echo "       See templates/feedback.env.example." >&2
-      return 65
-    fi
   fi
   return 0
 }
@@ -169,7 +161,7 @@ feedback_load_config() {
   local k rc=0
   FEEDBACK_CONFIG_FILE="$(feedback_resolve_config)" || return 65
   if [ -z "$FEEDBACK_CONFIG_FILE" ]; then
-    for k in $FEEDBACK_ALLOWED_KEYS; do unset "$k"; done
+    for k in $FEEDBACK_ALLOWED_KEYS $FEEDBACK_DESTINATION_KEYS; do unset "$k"; done
     FEEDBACK_TRANSPORT="bundle"
     return 0
   fi

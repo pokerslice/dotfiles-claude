@@ -5,8 +5,8 @@ description: >
   interactively author a .claude/gate.json declaring protected paths (which is what
   turns the edit gate on for that repo), choose a work-tracking mode explicitly
   (board.env, a plan file, or neither), and provision the delivery path a drain
-  publishes through (forge.env plus a recorded landing route), and provision the
-  harness feedback intake (feedback.env, public coordinates only). This is what makes
+  publishes through (forge.env plus a recorded landing route), and choose how a
+  report about the harness leaves the repo (feedback.env, a transport only). This is what makes
   the governed drain usable
   on a repository other than this one. Trigger phrases: "onboard this project",
   "set up the harness here", "add gate.json to this repo", "make this repo gated".
@@ -261,45 +261,52 @@ Branch on the exit status **and** `.adopted`, never on one alone:
 after onboarding stopped at this check and needed an onboarding item, WI#20,
 before any work.)
 
-## 6. Harness feedback intake — `feedback.env` (AB#654)
+## 6. Harness feedback — choose the transport explicitly (AB#654)
 
 A consuming repo can send a report **about the harness** back to its
 maintainer through the feedback port (`scripts/feedback/port.sh` in the harness
 checkout; contract in the harness's `docs/feedback-port.md`). `feedback.env` at
-the target repo root says where such a report may go. Write it from
-`templates/feedback.env.example` **as shipped**: those values are the harness's
-public intake coordinates, not the target repo's. Do not fill it from
-`board.env` or `forge.env`.
+the target repo root selects **which transport** carries such a report, and
+nothing else. It cannot say where a report goes: the destination is pinned by
+the harness itself, so neither this repo nor anyone who can edit its files can
+redirect reports. Do not fill it from `board.env` or `forge.env`.
 
-It is **data, never a script**, and it holds only public intake coordinates.
-The port refuses the whole file (exit 65) for any key other than
-`FEEDBACK_TRANSPORT`, `FEEDBACK_GITHUB_OWNER` and `FEEDBACK_GITHUB_REPO`. It
-also refuses any board or forge key or value (an `AZDO_*`/`BOARD_*` key, an
-Azure DevOps organisation URL, a GitHub Projects id) and any credential. The
-harness maintainer's board is deliberately unreachable from the target repo,
-and a remote report is filed as the reporter's own `gh` identity, never with a
-stored token. Validate what you wrote:
+Onboarding **picks the transport** and tells the operator the consequence of
+each, exactly as in steps 3 and 4. It never leaves the choice implicit:
+
+| Choose | Write | Consequence |
+|---|---|---|
+| **bundle** | `feedback.env` from `templates/feedback.env.example` as shipped (`FEEDBACK_TRANSPORT=bundle`) | a report is never sent anywhere: it is saved as a file on the reporter's machine, with plain instructions for filing it later |
+| **github-issues** | the template with `FEEDBACK_TRANSPORT=github-issues` | a report is filed on the harness's public intake as the reporter's own stored `gh` login. **There is no public intake yet (AB#761)**, so today this behaves exactly like bundle and the port says so each time |
+| **none** | no `feedback.env` | the port uses bundle and announces that no `feedback.env` was found; nothing is sent |
+
+State the choice and its consequence to the operator and STOP for it rather
+than defaulting.
+
+What the operator should be told, plainly, about consent: the port sends only
+the exact bytes, to the exact destination, that an approval token from
+`port.sh preview` names. Whether a person saw that report and destination
+before approving is the job of the skill that calls the port: instructed, not
+enforced by the port. Until the `/harness-feedback` skill (AB#655) ships, there
+is no such skill, and the port is the interface.
+
+`feedback.env` is **data, never a script**. The port refuses the whole file
+(exit 65) for any key other than `FEEDBACK_TRANSPORT`, including the
+destination keys `FEEDBACK_GITHUB_OWNER` / `FEEDBACK_GITHUB_REPO`. It also
+refuses any board or forge key or value (an `AZDO_*`/`BOARD_*` key, an Azure
+DevOps organisation URL, a GitHub Projects id) and any credential. The harness
+maintainer's board is deliberately unreachable from the target repo. Validate
+what you wrote:
 
 ```bash
 HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
 bash "$HARNESS/scripts/feedback/port.sh" validate_config <target>/feedback.env
 ```
 
-State the transport choice out loud. `github-issues` (the template's default)
-opens an issue on the harness's public tracker, and falls back to a local
-bundle when `gh` is missing or signed out. `bundle` never sends anything: it
-writes a report file for the reporter to deliver. With either transport, nothing
-is sent until the reporter has seen the exact report and approved it. A repo
-that should never report outward simply has no `feedback.env`. Then the port
-can only write a local bundle, and says so.
-
-Like `board.env` and `forge.env`, `feedback.env` decides where something goes,
-so protect it the same way (step 3): write it first, then add it to `protected`
-as a tracked edit. If that edit for `board.env` and `forge.env` has not been
-made yet, include `feedback.env` in it.
-
-The `/harness-feedback` skill that walks a reporter through preview and
-approval is not shipped yet (AB#655). Until it is, the port is the interface.
+Like `board.env` and `forge.env`, `feedback.env` decides how something leaves
+the repo, so protect it the same way (step 3): write it first, then add it to
+`protected` as a tracked edit. If that edit for `board.env` and `forge.env` has
+not been made yet, include `feedback.env` in it.
 
 ## After onboarding
 
@@ -307,8 +314,8 @@ The repo now has: `.claude/CLAUDE.md`, a self-protecting `.claude/gate.json` (if
 gated), a declared tracking mode, a declared delivery path
 (`forge.env` + a recorded landing route), a known requirement-adoption
 result — adopted, or a gap the operator has seen and either carries (warn) or
-has overridden as a recorded deviation — and, if the operator chose one, a
-validated `feedback.env` naming the harness's public feedback intake. From here `/drain`, `/refine`, and
+has overridden as a recorded deviation — and an explicit harness-feedback
+transport choice (a validated `feedback.env`, or a recorded "none"). From here `/drain`, `/refine`, and
 `/audit-board` operate on it exactly as they do on this repo. Do not commit secrets
 into any of these files — `board.env` by design holds only non-secret coordinates
 (org/project/component); local auth is `az login` (AAD), and the underlying board

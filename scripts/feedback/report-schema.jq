@@ -11,17 +11,19 @@
 # (scripts/feedback/port.sh validate_payload / submit) runs this AND the checks
 # a schema cannot express: that the text is already in sanitized form, and that
 # the flags are the ones its text actually produces.
+#
+# Every pattern is anchored with \A and \z, never ^ and $: in jq's regex
+# dialect $ also matches before a final newline, so "drain\n" would pass a
+# $-anchored name check.
+
+# The character rules shared with the sanitizer (fb_forbidden_cp), resolved
+# relative to this file.
+include "text" {search: "./"};
 
 def keyset: ["schema", "harness", "class", "context", "origin", "text", "flags", "created_at"];
-def ident: type == "string" and test("^[a-z0-9][a-z0-9_-]{0,63}$");
-def hexn($n): type == "string" and test("^[0-9a-f]{" + ($n | tostring) + "}$");
+def ident: type == "string" and test("\\A[a-z0-9][a-z0-9_-]{0,63}\\z");
+def hexn($n): type == "string" and test("\\A[0-9a-f]{" + ($n | tostring) + "}\\z");
 def instruction_names: ["ignore-instructions", "role-reassignment", "prompt-markup", "delimiter-sequence", "command-execution", "approval-claim", "exfiltration"];
-# Code points the sanitizer removes: C0 except LF, DEL, C1, ALM, LRM/RLM,
-# LS/PS and the bidi embeddings/overrides, and the bidi isolates.
-def forbidden_cp:
-  . < 10 or (. > 10 and . < 32) or (. >= 127 and . <= 159)
-  or . == 1564 or . == 8206 or . == 8207
-  or (. >= 8232 and . <= 8238) or (. >= 8294 and . <= 8297);
 
 if type != "object" then ["report is not a JSON object"]
 else
@@ -37,8 +39,8 @@ else
          (($r.harness | keys) - ["version", "sha"])[] | "unknown harness key: \(@json)"
        end),
       (if ($r.harness | type) == "object" then
-         (if ($r.harness.version | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")) then empty
-          else "harness.version must match ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$" end),
+         (if ($r.harness.version | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\\z")) then empty
+          else "harness.version must match ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ (whole string)" end),
          (if $r.harness.sha == null or ($r.harness.sha | hexn(40)) then empty
           else "harness.sha must be 40 lowercase hex characters or null" end)
        else empty end),
@@ -49,8 +51,8 @@ else
       (if ($r.context | type) != "object" then "context must be an object"
        else
          ((($r.context | keys) - ["skill", "phase"])[] | "unknown context key: \(@json)"),
-         (if ($r.context.skill | ident) then empty else "context.skill must match ^[a-z0-9][a-z0-9_-]{0,63}$" end),
-         (if ($r.context.phase | ident) then empty else "context.phase must match ^[a-z0-9][a-z0-9_-]{0,63}$" end)
+         (if ($r.context.skill | ident) then empty else "context.skill must match ^[a-z0-9][a-z0-9_-]{0,63}$ (whole string)" end),
+         (if ($r.context.phase | ident) then empty else "context.phase must match ^[a-z0-9][a-z0-9_-]{0,63}$ (whole string)" end)
        end),
 
       (if $r.origin == null then empty
@@ -59,14 +61,17 @@ else
        elif $r.origin.mode == "fingerprint" then
          (if ($r.origin.value | hexn(64)) then empty else "origin.value (fingerprint) must be 64 lowercase hex characters" end)
        elif $r.origin.mode == "url" then
-         (if ($r.origin.value | type == "string" and test("^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(/[A-Za-z0-9._~-]+)+$")) then empty
-          else "origin.value (url) must be a normalized host/path with no scheme, credential, port or query" end)
+         (if ($r.origin.value | type == "string" and test("\\A[a-z0-9]([a-z0-9.-]*[a-z0-9])?(/[A-Za-z0-9._~-]+)+\\z")) | not
+            then "origin.value (url) must be a normalized host/path with no scheme, credential, port or query"
+          elif ($r.origin.value | test("dev\\.azure\\.com|\\.visualstudio\\.com"; "i"))
+            then "origin.value (url) is a work-board host; a report never carries a board coordinate"
+          else empty end)
        else "origin.mode must be fingerprint or url" end),
 
       (if ($r.text | type) != "string" then "text must be a string"
        elif ($r.text | length) == 0 then "text must not be empty"
        elif ($r.text | length) > 4000 then "text exceeds the 4000 code-point cap"
-       elif ([$r.text | explode[] | select(forbidden_cp)] | length) > 0 then "text contains control or bidirectional characters (not sanitized)"
+       elif ([$r.text | explode[] | select(fb_forbidden_cp)] | length) > 0 then "text contains control, invisible or bidirectional characters (not sanitized)"
        else empty end),
 
       (if ($r.flags | type) != "object" then "flags must be an object"
@@ -83,7 +88,7 @@ else
           else empty end)
        end),
 
-      (if ($r.created_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")) then empty
+      (if ($r.created_at | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z")) then empty
        else "created_at must be an RFC 3339 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)" end)
     ]
 end

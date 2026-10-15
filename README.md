@@ -366,13 +366,14 @@ The `/drain` loop reads work-item sources in this order:
 
 ## Platform ports
 
-Two hexagonal ports keep the harness off any one vendor. Callers use the port;
+Three hexagonal ports keep the harness off any one vendor. Callers use the port;
 only the adapters know a platform.
 
 | Port | Contract | Dispatcher | Config | Adapters |
 |---|---|---|---|---|
 | Board (work items) | [`docs/board-port.md`](docs/board-port.md) | `scripts/boards/port.sh` | `board.env` | `azuredevops`, `github` |
 | Forge (code host) | [`docs/forge-port.md`](docs/forge-port.md) | `scripts/forge/port.sh` | `forge.env` | `github`, `azuredevops`, `mock` |
+| Feedback (reports about the harness) | [`docs/feedback-port.md`](docs/feedback-port.md) | `scripts/feedback/port.sh` | `feedback.env` (transport only; the harness pins the destination) | `bundle`, `github-issues` |
 
 The forge port covers the whole delivery surface — open a branch, propose a
 change, read the checks, read the reviews, land or enqueue — plus a **capability
