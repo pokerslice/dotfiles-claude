@@ -16,7 +16,8 @@
 # resolution rules that turn `{"governance": "...", "dials": {...}}` in a
 # gate.json into a fully resolved posture. It is a READ-ONLY resolver: it
 # reports, it never blocks. Announcing a deviation to an operator and refusing
-# to proceed on one are AB#647's job; promotion/demotion mechanics are AB#648's.
+# to proceed on one are AB#647's job; the promotion check is AB#648's
+# (scripts/governance-promotion.sh) and demotion detection is AB#745's.
 # Keeping the blocking out of here is deliberate — a resolver that can refuse is
 # a resolver nobody dares call from a diagnostic.
 #
@@ -76,6 +77,12 @@
 #   governance-profile.sh --print-table
 #       Render the authoritative dial/profile tables as markdown (the generated
 #       block in docs/governance-profile.md).
+#   governance-profile.sh --with-vocabulary [--repo <dir>|--gate-file <path>]
+#       Resolve as above, and add `.vocabulary` — the same tables as JSON,
+#       {dials:[{name,values}], profiles:[{name,rung,dials}]}, every list most
+#       governed first — for a consumer that must RANK values or rungs
+#       (scripts/governance-promotion.sh) without keeping a second copy of the
+#       order, and without paying for a second resolver run to get it.
 #
 # Exit: 0 ok, 1 invalid declaration (or an internal table defect), 2 usage.
 set -euo pipefail
@@ -340,12 +347,46 @@ print_table() {
 }
 
 # -----------------------------------------------------------------------------
+# --with-vocabulary — the tables as JSON, for consumers that rank values.
+# Built through the same accessors as everything else, so the ORDER a consumer
+# ranks by is the order resolution ranks by; a consumer that kept its own list
+# would keep agreeing with itself after this table changed (AB#535). The
+# accessors emit tab-separated rows and ONE jq assembles them: spending a jq
+# process per dial and per profile/dial pair (~30 of them) made every
+# consumer's run seconds slower for no extra information.
+# -----------------------------------------------------------------------------
+vocabulary_json() {
+  local dial profile
+  {
+    while IFS= read -r dial; do
+      case "$dial" in '') continue ;; esac
+      printf 'D\t%s\t%s\n' "$dial" "$(dial_values "$dial")"
+    done < <(dial_names)
+    while IFS= read -r profile; do
+      case "$profile" in '') continue ;; esac
+      printf 'P\t%s\t%s\n' "$profile" "$(profile_field "$profile" 2)"
+      while IFS= read -r dial; do
+        case "$dial" in '') continue ;; esac
+        printf 'V\t%s\t%s\t%s\n' "$profile" "$dial" "$(profile_dial_value "$profile" "$dial")"
+      done < <(dial_names)
+    done < <(profile_names)
+  } | jq -R -s -c '
+    [ split("\n")[] | select(length > 0) | split("\t") ] as $rows
+    | { dials: [ $rows[] | select(.[0] == "D") | {name: .[1], values: (.[2] | split(","))} ],
+        profiles: [ $rows[] | select(.[0] == "P") | .[1] as $p
+                    | { name: $p, rung: .[2],
+                        dials: ([ $rows[] | select(.[0] == "V" and .[1] == $p)
+                                  | {key: .[2], value: .[3]} ] | from_entries) } ] }'
+}
+
+# -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
 repo_dir=""
 gate_file=""
 mode="resolve"
 require_governance=0
+with_vocabulary=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -357,6 +398,7 @@ while [ "$#" -gt 0 ]; do
       gate_file="$2"; shift 2 ;;
     --validate) mode="validate"; shift ;;
     --print-table) mode="print-table"; shift ;;
+    --with-vocabulary) with_vocabulary=1; shift ;;
     --require-governance) require_governance=1; shift ;;
     # The usage block is the comment between the '# Usage:' line and the
     # '# Exit:' line; addressed by its own markers rather than by hard-coded
@@ -381,6 +423,13 @@ fi
 # somewhere the contract does not mention.
 if [ "$require_governance" -eq 1 ] && [ "$mode" != "validate" ]; then
   usage_error "--require-governance applies only with --validate (resolution answers a missing 'governance' key with the most-governed profile and a warning, by design)"
+fi
+
+# --with-vocabulary decorates a RESOLVED posture. With --validate (silent on
+# success) or --print-table it would be accepted and do nothing — the same
+# "honoured somewhere the contract does not mention" shape refused just above.
+if [ "$with_vocabulary" -eq 1 ] && [ "$mode" != "resolve" ]; then
+  usage_error "--with-vocabulary applies only when resolving a posture"
 fi
 
 table_integrity || exit 1
@@ -636,6 +685,11 @@ if [ "$gated" = true ] && [ "$rung" = "R1" ]; then
   add_warning "$(san_path "$gate_file") is gated but resolves to rung R1 ('$profile'): gates announce rather than deny and evidence is recorded rather than required, so this posture reports no deviations even when it is the weakest one available to a gated repo. Promotion is a tracked work item, not a silent edit."
 fi
 
+vocabulary='null'
+if [ "$with_vocabulary" -eq 1 ]; then
+  vocabulary="$(vocabulary_json)" || fatal "internal: the vocabulary could not be rendered"
+fi
+
 jq -n \
   --arg gate_file "$gate_file" \
   --argjson gate_file_present "$present" \
@@ -646,6 +700,7 @@ jq -n \
   --argjson dials "$dials_json" \
   --argjson deviations "$deviations_json" \
   --argjson warnings "$warnings_json" \
+  --argjson vocabulary "$vocabulary" \
   '{
      gate_file: $gate_file,
      gate_file_present: $gate_file_present,
@@ -656,4 +711,4 @@ jq -n \
      dials: $dials,
      deviations: $deviations,
      warnings: $warnings
-   }'
+   } + (if $vocabulary == null then {} else {vocabulary: $vocabulary} end)'

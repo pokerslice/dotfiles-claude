@@ -85,6 +85,9 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    inherited worktree, an existing claim) re-asserts, before any §2f step —
    each in the checkout it is about, **never the item worktree** (a track
    branch is legitimately behind main and may hold uncommitted work):
+   - **restore `BATCH_ID`** from local state (the resume note, else the
+     batch plan) and run `--check-batch-id` on it before any stamp — never
+     from a board comment, and never re-minted (step 8);
    - **base currency, in the drain's primary checkout on the default branch**,
      exactly as above: `git fetch origin && git rev-list --count
      HEAD..origin/main` is **0**;
@@ -196,6 +199,62 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    resolved id is the bare `$(hostname)-$$` fallback, say so at the batch gate, so
    a resumed session is expected to reclaim rather than be denied by its own
    earlier marker (`board-ops.md` § Identities).
+8. **Mint the batch id** (REQ-644) — this step runs with or without `--auto`,
+   because every item the batch claims is stamped with it (`board-ops.md`
+   § Batch outcome markers) and `--auto` skips § 1:
+   ```sh
+   BATCH_ID="$(bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo> --mint-batch-id)"
+   ```
+   It prints `drain-<UTC yyyymmddThhmmssZ>-<component slug>`; the slug is
+   derived from the identity the board platform scopes by (Azure DevOps: the
+   component id, labelled by its name; GitHub: owner and repository; anything
+   else: the repository name — `scripts/governance-promotion.sh` header), so
+   one board shared by several components keeps one history per component.
+   Minted by the **harness checkout's copy** (§ Ports) — the same script reads
+   the markers back for the promotion check, so writer and reader share one
+   slug. Exit **65** (a `board.env` that will not load) is a STOP: an id under
+   the wrong component would split this repo's history.
+   **Validate before every stamp.** Before **each** `[drain-batch]` comment —
+   `claimed`, `delivered`, `rejected`, `blocked` — run the one validator, the
+   harness copy again:
+   ```sh
+   bash "$HARNESS/scripts/governance-promotion.sh" --repo <repo> --check-batch-id "$BATCH_ID"
+   ```
+   **0** = stamp. **3** (empty, malformed, another component's slug, or dated
+   more than five minutes ahead), **64** or **65** = **STOP** (systemic, §3).
+   An empty or invalid `BATCH_ID` is a STOP: the drain never stamps without
+   one, and never "repairs" one by hand.
+   **Persist it with the batch**: write `BATCH_ID` into the § 1 batch plan (the
+   plan-mode plan the gate approves; `--auto` has none) and into the session's
+   resume note (the memory or plan file a resuming session reads first),
+   together with the batch's **in-session record**: each item claimed under
+   it and the outcome stamped, updated as each stamp is written.
+   **A resume never re-mints, and never takes the id from the board.**
+   `BATCH_ID` is restored from LOCAL state — the resume note first, else the
+   batch plan written at this step — and passes `--check-batch-id` before any
+   use. A board comment is only a cross-check, never the source: the newest
+   `[drain-batch] <id> claimed` on an item the restored record says this
+   batch claimed must carry the restored id; a different id there is a STOP
+   (two drains disagree about one item), never a reason to adopt the
+   comment's id. Board comments are writable by anyone who can comment
+   (`docs/security.md` § Drain batch markers).
+   <!-- DEFERRED: AB#748 cross-check only operator-authored markers (a commenter can force a STOP) -->
+   **Fresh drain or resume?** Decided by local state alone: a session that
+   restores a `BATCH_ID` from its resume note or batch plan is a resume; one
+   that has none is a **fresh drain and mints a new id here**, whatever the
+   board shows. Own-runner claims a fresh drain finds on the board (an earlier
+   session that crashed, or one whose notes were lost) belong to no batch this
+   session can restore, so they are **never stamped under the old id**, even
+   when a comment names it. If this batch takes such an item up — listed at
+   the § 1 gate like any other, with the "Resuming is not exempt" checks above
+   — it is first stamped `[drain-batch] $BATCH_ID claimed` under the **new**
+   id, entered in the new in-session record, and its outcome is recorded under
+   the new id only. The old batch keeps those items `claimed` without an
+   outcome and so reads unclean, which is the truth: it did not finish.
+
+<!-- DEFERRED: AB#745 demotion is loud — hook-recorded posture + operator-only ack (split from AB#648) -->
+No preflight step yet detects a *demotion* — a profile lowered since the
+previous drain; AB#745 tracks it.
 
 ## 1. One plan-mode gate per batch
 
@@ -205,6 +264,13 @@ is where a human sees the command the drain would execute); every
 **stale-claim reset** proposed, by id and current owner; the mode in effect
 and the resolved base branch. Approve once, then act — per-item re-approval
 is the habit this replaces.
+
+- **The batch id from §0 step 8 is part of the plan** — quote `BATCH_ID` in it,
+  so a resume reads it back rather than minting a second one. It is stamped on
+  every item this batch claims and resolves (`board-ops.md` § Batch outcome
+  markers): the board's record of which drain an item belonged to and how it
+  ended, and the only history `scripts/governance-promotion.sh` counts "clean
+  drains" from.
 
 - `--auto` skips this gate **only** for a pre-authorized backlog, and then
   every item's `verify_command` must match the declared `verify_allowlist`
@@ -244,7 +310,10 @@ bash "$BOARD" claim_item "$id" "$OPERATOR_ID"
 Exit **0** = claimed · **1** = another runner won, skip · anything else =
 STOP. **Exit 0 is not proof** — re-read the item and confirm the claim
 (`board-ops.md` § Confirming a claim). File mode: flip `[New]` →
-`[InDevelopment]` and commit that first.
+`[InDevelopment]` and commit that first. Board mode: once confirmed, run
+`--check-batch-id "$BATCH_ID"` (§ 0 step 8; non-zero is a STOP), stamp
+`[drain-batch] $BATCH_ID claimed` (`board-ops.md` § Batch outcome markers),
+and add the item to the batch's in-session record.
 
 ### 2b. Enter the worktree, then write the marker
 `EnterWorktree` for this item on branch `<type>/<slug>`, slug per
@@ -456,6 +525,10 @@ with the reason** — never delivered. Read it on exit **65** too: a gate
 configuration error stops the run, but earlier rounds of the same run may
 already have landed or ejected items, and those are written back as recorded;
 the items left `queued` are neither delivered nor rejected (§3, systemic).
+Stamp the outcome marker in the same write-back — `delivered` or `rejected`
+(`board-ops.md` § Batch outcome markers), after `--check-batch-id
+"$BATCH_ID"` exits 0 (§ 0 step 8), and record that outcome in the batch's
+in-session record.
 
 ## 3. Loop
 
@@ -469,7 +542,13 @@ A single blocked item is not systemic — the other tracks continue. Release it
 cleanly, **always in this order**: `rm "$WS/.claude/wi-context.json"`,
 `ExitWorktree`, then return the item (`update_item "$id" --state New`, or
 heading back to `[New]`), and record why — a surviving marker is a live grant
-for the next worktree there. Announce each transition with its track — e.g.
+for the next worktree there. Board mode: the record includes `[drain-batch]
+$BATCH_ID blocked` (after `--check-batch-id`, § 0 step 8); on a **systemic**
+stop, every item this batch claimed that carries no outcome yet gets the same
+`blocked` marker. Which items those are is taken from the drain's own
+in-session record (§ 0 step 8), never from board comments: a comment can be
+forged or deleted by anyone who can comment, so it cannot decide which items
+this drain still owes an outcome. Announce each transition with its track — e.g.
 `[drain] track-2 AB#501 → debugger` — and how many tracks run concurrently: a
 live view is a mirror, the board is the record (`parallel.md` § Observability).
 
