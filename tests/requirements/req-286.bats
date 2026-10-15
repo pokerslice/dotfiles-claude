@@ -3,13 +3,21 @@
 # REQ-286 — "Verification recording is board-platform-agnostic"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 # Stub adapters below carry a `# @port-adapter:` marker: record-verification.sh
-# accepts only marked adapters as platforms (AB#742).
-# DEFERRED: AB#758 — these stubs are written into scripts/boards/ and the TAP
-#   files into /tmp, and are removed only when the test reaches its last line.
+# accepts only marked adapters as platforms (AB#742). A marked stub left behind
+# would be DISCOVERED as an adapter by every later conformance test, so
+# teardown removes them whether or not the test reached its own cleanup.
+# DEFERRED: AB#758 — the stubs are still written into scripts/boards/ and the
+#   TAP files into /tmp rather than into a per-test directory.
 
 setup() {
   # Prevent live AAD token acquisition (hermetic test safety)
   export AZDO_DISABLE_AAD=1
+}
+
+teardown() {
+  rm -f "${REPO_ROOT}/scripts/boards/testplatform.sh" \
+    "${REPO_ROOT}/scripts/boards/badplatform.sh" \
+    "${REPO_ROOT}/scripts/boards/echoplatform.sh"
 }
 
 @test "REQ-286: record-verification.sh contains no platform-specific logic" {
