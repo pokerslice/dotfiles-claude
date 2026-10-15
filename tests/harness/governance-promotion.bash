@@ -121,17 +121,20 @@ promotion_setup() {
 # board_env azuredevops <component> [component-id]
 # board_env github <repo> [owner]
 # board_env <other-platform> [component] — rewrite the board.env the check reads
-# (board.env is shell, so a value is quoted the way an operator would).
+# (board.env is data parsed by scripts/boards/load-config.sh, never sourced
+# (AB#742): each value is double-quoted the way an operator writes it. The
+# parser takes it literally and refuses `"`, `$`, `\` or a backtick inside double
+# quotes, so no caller may pass a value containing one).
 board_env() {
   case "$1" in
     azuredevops)
-      printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=acme\nAZDO_PROJECT=widgets\nAZDO_COMPONENT=%q\nAZDO_COMPONENT_ID=%q\n' \
+      printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=acme\nAZDO_PROJECT=widgets\nAZDO_COMPONENT="%s"\nAZDO_COMPONENT_ID="%s"\n' \
         "$2" "${3:-$COMPONENT_ID}" >"$BOARD_CONFIG" ;;
     github)
-      printf 'BOARD_PLATFORM=github\nGITHUB_OWNER=%q\nGITHUB_REPO=%q\nGITHUB_PROJECT_ID=PVT_1\n' "${3:-acme}" "$2" >"$BOARD_CONFIG" ;;
+      printf 'BOARD_PLATFORM=github\nGITHUB_OWNER="%s"\nGITHUB_REPO="%s"\nGITHUB_PROJECT_ID=PVT_1\n' "${3:-acme}" "$2" >"$BOARD_CONFIG" ;;
     *)
-      if [ -n "${2:-}" ]; then printf 'BOARD_PLATFORM=%q\nAZDO_COMPONENT=%q\n' "$1" "$2" >"$BOARD_CONFIG"
-      else printf 'BOARD_PLATFORM=%q\n' "$1" >"$BOARD_CONFIG"; fi ;;
+      if [ -n "${2:-}" ]; then printf 'BOARD_PLATFORM="%s"\nAZDO_COMPONENT="%s"\n' "$1" "$2" >"$BOARD_CONFIG"
+      else printf 'BOARD_PLATFORM="%s"\n' "$1" >"$BOARD_CONFIG"; fi ;;
   esac
 }
 
