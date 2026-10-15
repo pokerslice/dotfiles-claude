@@ -119,10 +119,12 @@ _board_cfg_refuse() {
 #     (An absolute MOCK_BOARD_STATE is the operator's to give: export it.)
 #
 # Every refusal returns 65 and assigns nothing — the whole file is validated
-# before the first variable is set. Each refusal covers a value the shell would
-# have read differently from its literal text, or one the parser will not
-# guess about; the loader stops and names the line rather than assign a
-# different string than the file appears to hold.
+# before the first variable is set. Key refusals enforce the allowlist and keep
+# credentials out. Each VALUE refusal covers a spelling the shell would have
+# read differently from its literal text, a byte the parser will not reason
+# about, or a path that would select code or a write target; the loader stops
+# and names the line rather than assign a different string than the file
+# appears to hold.
 #
 # Precedence. An already-set, non-empty variable in the sourcing shell wins
 # over the file for EVERY accepted key; the file fills in the rest (12-factor).
