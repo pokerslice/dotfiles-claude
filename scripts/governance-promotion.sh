@@ -153,6 +153,7 @@
 # from a comment" (drain SKILL.md) is a skill instruction, not enforced by code
 # here — the same kind of residual as AB#684.
 # DEFERRED: AB#748 pin markers to operator author; readonly BOARD_PORT_DIR before board.env
+# DEFERRED: AB#762 stale "board.env is sourced" text in docs/security.md + audit-board SKILL; runtime-currency proviso; platform-regex test gap
 #
 # OUTPUT. Everything printed passes through inert() (C0 and DEL removed, every
 # byte >= 0x80 replaced with '?', so it is pure ASCII) or is JSON written with

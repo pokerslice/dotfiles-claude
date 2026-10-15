@@ -125,6 +125,7 @@ promotion_setup() {
 # (AB#742): each value is double-quoted the way an operator writes it. The
 # parser takes it literally and refuses `"`, `$`, `\` or a backtick inside double
 # quotes, so no caller may pass a value containing one).
+# DEFERRED: AB#762 the refused-characters list above omits ';' (refused in any quoting)
 board_env() {
   case "$1" in
     azuredevops)
