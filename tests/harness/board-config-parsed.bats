@@ -1,13 +1,16 @@
 #!/usr/bin/env bats
-# AB#742 — board.env parsing: the ACCEPT path, compatibility, precedence and
-# hygiene of scripts/boards/load-config.sh.
+# AB#742 — board.env parsing: the accept path, grammar strictness, platform
+# selection, compatibility, precedence, exit status and hygiene of
+# scripts/boards/load-config.sh, port.sh and record-verification.sh.
 #
-# These tests pin what a legitimate board.env still does under the parser:
-# every shipped template and fixture loads, values arrive literally, the
-# environment wins, and the loader leaves nothing behind in the caller's shell.
-# They are deliberately NOT requirement-tagged: they show the parser is
-# compatible, not that an unauthorized change is detected. The refusal tests
-# that do show that live in board-config-refusal.bats.
+# These tests pin how the parser and its callers behave: every shipped template
+# and fixture loads, values arrive literally, spellings the shell would read
+# differently are refused, only a marked adapter is selectable, the environment
+# wins, every configuration failure exits 65 (bash 3.2 included), and the
+# loader leaves nothing behind in the caller's shell. They are deliberately NOT
+# requirement-tagged: they pin behaviour and compatibility, not the detection
+# of an unauthorized board.env change. The tests that do show that live in
+# board-config-refusal.bats.
 #
 # Hermetic: every test writes its own config under BATS_TEST_TMPDIR.
 bats_require_minimum_version 1.5.0
@@ -26,6 +29,7 @@ setup() {
   # shellcheck disable=SC2086
   unset $_ALL_KEYS
   CFG="${BATS_TEST_TMPDIR}/board.env"
+  MARKER="${BATS_TEST_TMPDIR}/marker"
   cd "$BATS_TEST_TMPDIR" || exit 1
 }
 
@@ -41,6 +45,23 @@ load_cfg() {
       GH_FIELD_VERIFICATION_ID MOCK_BOARD_STATE BOARD_DRY_RUN OPERATOR_ID; do
       printf "%s=%s\n" "$k" "${!k:-}"
     done' _ "$LOADER"
+}
+
+# assert_refused <line-number> — the load returned 65 and named the line.
+assert_refused() {
+  [ "$status" -eq 65 ] || { echo "status $status, stderr: $stderr"; return 1; }
+  [[ "$stderr" == *"line $1:"* ]] || { echo "line $1 not named: $stderr"; return 1; }
+}
+
+# evil_adapter — a script that would create $MARKER if it were ever sourced,
+# carrying a valid adapter marker so only the selection check can stop it.
+# Prints a BOARD_PLATFORM value that reaches it by traversal from
+# scripts/boards/<value>.sh.
+evil_adapter() {
+  printf '#!/usr/bin/env bash\n# @port-adapter: evil\ntouch "%s"\n' "$MARKER" >"${BATS_TEST_TMPDIR}/evil.sh"
+  local up="" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do up="${up}../"; done
+  printf '%s%s/evil' "$up" "${BATS_TEST_TMPDIR#/}"
 }
 
 # --- values arrive literally --------------------------------------------------
@@ -127,6 +148,80 @@ load_cfg() {
   [[ "$stderr" == *"environment variable, not a board.env key"* ]]
 }
 
+# --- grammar strictness (moved from board-config-refusal.bats: these pin the
+# grammar, not the detection of an unauthorized change) ------------------------
+
+@test "AB742: \$ outside single quotes, and a ~ the shell would expand, are refused rather than taken literally" {
+  local v
+  for v in '"$HOME/board.json"' '${HOME}/board.json' '$HOME' '~/board.json' 'a:~/x' '"a\b"'; do
+    printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=%s\n' "$v" >"$CFG"
+    load_cfg "$CFG"
+    assert_refused 2 || { echo "value: $v"; return 1; }
+  done
+}
+
+@test "AB742: an unterminated quote, or text after a closing quote, is refused" {
+  local v
+  for v in "'abc" '"abc' '"x"#c' "'x'#c" '"x" y' "'a''b'" '"x"y'; do
+    printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=%s\n' "$v" >"$CFG"
+    load_cfg "$CFG"
+    assert_refused 2 || { echo "value: $v"; return 1; }
+  done
+}
+
+# --- platform selection in port.sh / record-verification.sh -----------------------
+
+@test "AB742: port.sh refuses a BOARD_PLATFORM path from the ENVIRONMENT (65) and never sources it" {
+  local trav; trav="$(evil_adapter)"
+  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
+  run --separate-stderr env BOARD_PLATFORM="$trav" BOARD_CONFIG="$CFG" bash "$PORT" get_item 1
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"not a valid platform name"* ]]
+  [ ! -e "$MARKER" ]
+
+  # ...and a newline cannot smuggle a path past the check on another line.
+  run --separate-stderr env BOARD_PLATFORM="mock
+${trav}" BOARD_CONFIG="$CFG" bash "$PORT" get_item 1
+  [ "$status" -eq 65 ]
+  [ ! -e "$MARKER" ]
+}
+
+@test "AB742: port.sh selects only a marked adapter — never port.sh's own helpers, never a symlink" {
+  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
+  local p
+  for p in load-config contract load-process check-board-readiness; do
+    run --separate-stderr env BOARD_PLATFORM="$p" BOARD_CONFIG="$CFG" bash "$PORT" get_item 1
+    [ "$status" -eq 65 ] || { echo "$p selected (status $status)"; return 1; }
+    [[ "$stderr" == *"Board adapter not found"* ]]
+  done
+
+  # A symlinked "adapter" carrying a valid marker is not an adapter.
+  local dst="${BATS_TEST_TMPDIR}/boards"
+  mkdir -p "$dst"
+  cp "${REPO_ROOT}"/scripts/boards/*.sh "${REPO_ROOT}"/scripts/boards/*.json "$dst/"
+  evil_adapter >/dev/null
+  ln -s "${BATS_TEST_TMPDIR}/evil.sh" "$dst/evil.sh"
+  run --separate-stderr env BOARD_PLATFORM=evil BOARD_CONFIG="$CFG" bash "$dst/port.sh" get_item 1
+  [ "$status" -eq 65 ]
+  [ ! -e "$MARKER" ]
+}
+
+@test "AB742: record-verification.sh refuses a BOARD_PLATFORM path from --platform or the environment (65)" {
+  local trav; trav="$(evil_adapter)"
+  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
+  printf '1..1\nok 1 REQ-992: adapter selection test\n' >"${BATS_TEST_TMPDIR}/t.tap"
+
+  run --separate-stderr env BOARD_CONFIG="$CFG" bash "${REPO_ROOT}/scripts/record-verification.sh" \
+    --version v0.0.0-test --test-results "${BATS_TEST_TMPDIR}/t.tap" --platform "$trav"
+  [ "$status" -eq 65 ]
+  [ ! -e "$MARKER" ]
+
+  run --separate-stderr env BOARD_PLATFORM="$trav" BOARD_CONFIG="$CFG" bash "${REPO_ROOT}/scripts/record-verification.sh" \
+    --version v0.0.0-test --test-results "${BATS_TEST_TMPDIR}/t.tap"
+  [ "$status" -eq 65 ]
+  [ ! -e "$MARKER" ]
+}
+
 # --- every legitimate board.env still loads -----------------------------------
 
 @test "AB742 compat: every templates/board.env*.example and the repo's own board.env load" {
@@ -170,6 +265,25 @@ load_cfg() {
   run --separate-stderr env BOARD_CONFIG="${BATS_TEST_TMPDIR}/absent.env" bash "$PORT" get_item 1
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"not found"* ]]
+}
+
+# bash 3.2 — macOS /bin/bash — terminates the sourcing shell on a failing
+# top-level command in a sourced file under `set -e`, even inside `if ! source`,
+# where bash 5 does not; port.sh's `exit 65` was then never reached and these
+# exited 1. The bar runs bats under bash 5, so this executes the scripts with
+# /bin/bash explicitly, and skips where no bash 3 exists.
+@test "AB742 compat: under /bin/bash 3.x a missing or incomplete board.env makes port.sh and record-verification.sh exit 65" {
+  local major
+  major="$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null || true)"
+  [ "$major" = 3 ] || skip "needs /bin/bash 3.x (found '${major:-none}'); the bash 3.2 sourced-file errexit behaviour exists only there (e.g. not on Linux CI)"
+  printf 'BOARD_PLATFORM=azuredevops\n' >"$CFG"
+  local c
+  for c in "${BATS_TEST_TMPDIR}/absent.env" "$CFG"; do
+    run --separate-stderr env BOARD_CONFIG="$c" /bin/bash "$PORT" get_item 1
+    [ "$status" -eq 65 ] || { echo "port.sh, $c: status $status"; return 1; }
+    run --separate-stderr env BOARD_CONFIG="$c" /bin/bash "${REPO_ROOT}/scripts/record-verification.sh" --version v0.0.0-test
+    [ "$status" -eq 65 ] || { echo "record-verification.sh, $c: status $status"; return 1; }
+  done
 }
 
 # --- precedence -----------------------------------------------------------------

@@ -12,8 +12,11 @@
 # marker file is never created, the outside file never written. A refusal that
 # came after the payload ran would be no defence at all.
 #
-# Only refusal/detection tests live here. The accept path, compatibility,
-# precedence and hygiene tests are in board-config-parsed.bats.
+# Only tests that plant an unauthorized board.env change and assert its
+# detection live here. Grammar strictness, platform selection from the
+# environment or --platform, the accept path, compatibility, precedence,
+# hygiene and the bash 3.2 exit-status checks for a missing or incomplete file
+# are in board-config-parsed.bats.
 #
 # Hermetic: every test writes its own config under BATS_TEST_TMPDIR and points
 # BOARD_CONFIG at it; no board is contacted.
@@ -119,6 +122,23 @@ evil_adapter() {
   [[ "$stderr" == *"line 2:"* ]]
 }
 
+# bash 3.2 — macOS /bin/bash — terminates the sourcing shell on a failing
+# top-level command in a sourced file under `set -e`, even inside `if ! source`,
+# where bash 5 does not. The bar runs bats under bash 5, so this executes the
+# port with /bin/bash explicitly, and skips where no bash 3 exists.
+@test "AB742: under /bin/bash 3.x a refused board.env still makes port.sh and record-verification.sh exit 65" {
+  local major
+  major="$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null || true)"
+  [ "$major" = 3 ] || skip "needs /bin/bash 3.x (found '${major:-none}'); the bash 3.2 sourced-file errexit behaviour exists only there (e.g. not on Linux CI)"
+  printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=`id`\n' >"$CFG"
+  run --separate-stderr env BOARD_CONFIG="$CFG" /bin/bash "$PORT" claim_item 1 someone@example.invalid
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"line 2:"* ]]
+  run --separate-stderr env BOARD_CONFIG="$CFG" /bin/bash "${REPO_ROOT}/scripts/record-verification.sh" --version v0.0.0-test
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"line 2:"* ]]
+}
+
 @test "AB742: a refused file assigns nothing — valid lines before the bad one are not loaded" {
   printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=leaked\nOPERATOR_ID=$(id)\n' >"$CFG"
   # The loader turns on `set -e`, so capture its status with `||`.
@@ -155,26 +175,6 @@ evil_adapter() {
     load_cfg "$CFG"
     [ "$status" -eq 65 ] || { echo "not refused: $line"; return 1; }
     [[ "$stderr" == *"line 2:"* ]]
-  done
-}
-
-# --- spellings the shell would read differently -----------------------------------
-
-@test "AB742: \$ outside single quotes, and a ~ the shell would expand, are refused rather than taken literally" {
-  local v
-  for v in '"$HOME/board.json"' '${HOME}/board.json' '$HOME' '~/board.json' 'a:~/x' '"a\b"'; do
-    printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=%s\n' "$v" >"$CFG"
-    load_cfg "$CFG"
-    assert_refused 2 || { echo "value: $v"; return 1; }
-  done
-}
-
-@test "AB742: an unterminated quote, or text after a closing quote, is refused" {
-  local v
-  for v in "'abc" '"abc' '"x"#c' "'x'#c" '"x" y' "'a''b'" '"x"y'; do
-    printf 'BOARD_PLATFORM=mock\nAZDO_READY_TAG=%s\n' "$v" >"$CFG"
-    load_cfg "$CFG"
-    assert_refused 2 || { echo "value: $v"; return 1; }
   done
 }
 
@@ -222,57 +222,6 @@ evil_adapter() {
   [ ! -e "$MARKER" ]
 }
 
-@test "AB742: port.sh refuses a BOARD_PLATFORM path from the ENVIRONMENT (65) and never sources it" {
-  local trav; trav="$(evil_adapter)"
-  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
-  run --separate-stderr env BOARD_PLATFORM="$trav" BOARD_CONFIG="$CFG" bash "$PORT" get_item 1
-  [ "$status" -eq 65 ]
-  [[ "$stderr" == *"not a valid platform name"* ]]
-  [ ! -e "$MARKER" ]
-
-  # ...and a newline cannot smuggle a path past the check on another line.
-  run --separate-stderr env BOARD_PLATFORM="mock
-${trav}" BOARD_CONFIG="$CFG" bash "$PORT" get_item 1
-  [ "$status" -eq 65 ]
-  [ ! -e "$MARKER" ]
-}
-
-@test "AB742: port.sh selects only a marked adapter — never port.sh's own helpers, never a symlink" {
-  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
-  local p
-  for p in load-config contract load-process check-board-readiness; do
-    run --separate-stderr env BOARD_PLATFORM="$p" BOARD_CONFIG="$CFG" bash "$PORT" get_item 1
-    [ "$status" -eq 65 ] || { echo "$p selected (status $status)"; return 1; }
-    [[ "$stderr" == *"Board adapter not found"* ]]
-  done
-
-  # A symlinked "adapter" carrying a valid marker is not an adapter.
-  local dst="${BATS_TEST_TMPDIR}/boards"
-  mkdir -p "$dst"
-  cp "${REPO_ROOT}"/scripts/boards/*.sh "${REPO_ROOT}"/scripts/boards/*.json "$dst/"
-  evil_adapter >/dev/null
-  ln -s "${BATS_TEST_TMPDIR}/evil.sh" "$dst/evil.sh"
-  run --separate-stderr env BOARD_PLATFORM=evil BOARD_CONFIG="$CFG" bash "$dst/port.sh" get_item 1
-  [ "$status" -eq 65 ]
-  [ ! -e "$MARKER" ]
-}
-
-@test "AB742: record-verification.sh refuses a BOARD_PLATFORM path from --platform or the environment (65)" {
-  local trav; trav="$(evil_adapter)"
-  printf 'BOARD_PLATFORM=mock\n' >"$CFG"
-  printf '1..1\nok 1 REQ-992: adapter selection test\n' >"${BATS_TEST_TMPDIR}/t.tap"
-
-  run --separate-stderr env BOARD_CONFIG="$CFG" bash "${REPO_ROOT}/scripts/record-verification.sh" \
-    --version v0.0.0-test --test-results "${BATS_TEST_TMPDIR}/t.tap" --platform "$trav"
-  [ "$status" -eq 65 ]
-  [ ! -e "$MARKER" ]
-
-  run --separate-stderr env BOARD_PLATFORM="$trav" BOARD_CONFIG="$CFG" bash "${REPO_ROOT}/scripts/record-verification.sh" \
-    --version v0.0.0-test --test-results "${BATS_TEST_TMPDIR}/t.tap"
-  [ "$status" -eq 65 ]
-  [ ! -e "$MARKER" ]
-}
-
 # --- values that select a write target: MOCK_BOARD_STATE ---------------------------
 
 @test "AB742: MOCK_BOARD_STATE in board.env may not be absolute, contain '..', or pass a symlink" {
@@ -290,7 +239,7 @@ ${trav}" BOARD_CONFIG="$CFG" bash "$PORT" get_item 1
   assert_refused 2
 }
 
-@test "AB742: a board.env cannot make the mock board write outside its directory (end to end)" {
+@test "AB742: an absolute MOCK_BOARD_STATE value in board.env cannot redirect the mock board's write (end to end)" {
   local outside="${BATS_TEST_TMPDIR}/outside/board.json"
   mkdir -p "${BATS_TEST_TMPDIR}/outside" "${BATS_TEST_TMPDIR}/repo"
   printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=%s\n' "$outside" >"${BATS_TEST_TMPDIR}/repo/board.env"

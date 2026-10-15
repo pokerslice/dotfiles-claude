@@ -253,6 +253,9 @@ _board_cfg_parse_line() {
   # MOCK_BOARD_STATE names a file the mock board CREATES and WRITES. From the
   # file it is constrained to a relative path under the board.env's directory;
   # an operator who wants it elsewhere exports it (env wins, unconstrained).
+  # This confines the board.env SPELLING of the path only.
+  # DEFERRED: AB#759 — mock.sh's own write path (its temp file name, the
+  #   default path, and symlink handling at write time) is that item.
   if [ "$key" = "MOCK_BOARD_STATE" ] && [ -n "$val" ]; then
     case "$val" in
       /*|'~'*)
@@ -405,8 +408,7 @@ _board_cfg_load() {
 }
 
 # Run, then remove every helper and constant on EVERY exit path, so the caller's
-# shell keeps only the configuration it asked for. The status of the last
-# command is the status `source` returns.
+# shell keeps only the configuration it asked for.
 _board_cfg_run() {
   local rc=0
   _board_cfg_load || rc=$?
@@ -414,4 +416,10 @@ _board_cfg_run() {
   unset _BOARD_CFG_ALLOWED_KEYS _BOARD_CFG_LOWER _BOARD_CFG_UPPER _BOARD_CFG_DIGIT
   return "$rc"
 }
-_board_cfg_run
+# The failure status leaves this file through an explicit `return`, never as a
+# failing top-level command. Under `set -e` (turned on above), bash 3.2 lets a
+# failing simple command at the top level of a SOURCED file terminate the
+# sourcing shell even when the caller wrote `if ! source …` or `source … ||` —
+# so port.sh's `exit 65` was never reached and a missing or incomplete board.env
+# exited 1 (DECLINED). bash 5 does not do this; macOS /bin/bash is 3.2.
+_board_cfg_run || return $?

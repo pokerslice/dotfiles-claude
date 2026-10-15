@@ -105,7 +105,7 @@ _rv_check_platform() {
       exit 65 ;;
   esac
   for p in $(_rv_adapters); do
-    [ "$p" = "$BOARD_PLATFORM" ] && known=1
+    if [ "$p" = "$BOARD_PLATFORM" ]; then known=1; fi
   done
   if [ "$known" -ne 1 ]; then
     echo "Error: Board platform adapter not found: scripts/boards/${BOARD_PLATFORM}.sh" >&2

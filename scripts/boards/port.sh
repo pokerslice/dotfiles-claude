@@ -76,7 +76,7 @@ case "$BOARD_PLATFORM" in
 esac
 _board_port_known=0
 for _board_port_p in $(_board_port_adapters); do
-  [ "$_board_port_p" = "$BOARD_PLATFORM" ] && _board_port_known=1
+  if [ "$_board_port_p" = "$BOARD_PLATFORM" ]; then _board_port_known=1; fi
 done
 unset _board_port_p
 

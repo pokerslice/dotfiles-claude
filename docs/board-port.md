@@ -103,6 +103,12 @@ other meanings.
 | `2` | **UNSUPPORTED** | *Reserved.* This platform cannot express this operation. Not an error, not a success: the caller decides whether to proceed without it. Never returned for any other reason. |
 | `3` | **FAILED** | A genuine failure — rejected identity, server error, malformed input, a write the platform refused. The caller must not treat the board as updated. |
 | `64` | **USAGE** | The port itself was invoked wrongly (`EX_USAGE`): no command, unknown command, wrong shell. |
+| `65` | **CONFIG** (`EX_DATAERR`) | `board.env` was refused, missing or incomplete, or `BOARD_PLATFORM` is not a shipped adapter. Emitted by the dispatcher before any adapter runs; never a skip. |
+
+Scripts that **source** `port.sh` inherit `65` on a configuration failure,
+because `port.sh` exits the shell it runs in: `scripts/boards/check-board-readiness.sh`,
+`scripts/board-audit.sh` and `scripts/detect-candidates.sh` exit `65`, not the
+code their own `if ! source …` branch names, when `board.env` is the problem.
 
 Three obligations follow from the table and are asserted by the conformance
 suite:
@@ -698,7 +704,11 @@ security-relevant, and reviewed as such.
     `# @port-adapter:` marker.
   - `MOCK_BOARD_STATE` set in the file must be a relative path, with no `..`
     component and no symlink along it. It is resolved against the `board.env`'s
-    directory. Export it in the environment for any other location.
+    directory. Export it in the environment for any other location. This
+    confines only the **`board.env` spelling** of the path.
+    <!-- DEFERRED: AB#759 --> `mock.sh`'s own write path (its temporary file
+    name, the default `.claude/mock-board.json`, and how it treats symlinks when
+    it writes) is AB#759.
 - **Refusals.** Every refusal returns `65`, names the file and line, and sets
   nothing. `port.sh` and `record-verification.sh` exit `65` for every load
   failure: a refused file, a missing file, or a missing required key. Exit `1` is
