@@ -142,14 +142,18 @@
 #     answer is indistinguishable from an unauthenticated or stubbed read (Azure
 #     DevOps with no credential answers an empty list too).
 #
-# TRUST IN THE TARGET REPO. board.env is shell: the board's loaders SOURCE it,
-# so clean-drains runs the target repository's board.env as code. Detecting the
-# mock by FILE guards against MIS-PROVISIONING (a repo pointed at a test double
-# by mistake); it is no defence against a hostile board.env, which can make the
-# port answer anything. Likewise, "a resuming drain never takes its batch id
+# TRUST IN THE TARGET REPO. Since AB#742 board.env is data: the board's loader
+# parses it with a key allowlist and never executes it, refuses a BOARD_PLATFORM
+# that is not a name, and port.sh sources only a shipped (marked) adapter.
+# clean-drains therefore no longer runs the target repository's board.env as
+# code, but board.env still decides WHICH board and component the port reads. Detecting the mock by FILE guards against
+# MIS-PROVISIONING (a repo pointed at a test double by mistake); it is no
+# defence against a hostile board.env that points the port at a board answering
+# whatever its owner wrote. Likewise, "a resuming drain never takes its batch id
 # from a comment" (drain SKILL.md) is a skill instruction, not enforced by code
 # here — the same kind of residual as AB#684.
 # DEFERRED: AB#748 pin markers to operator author; readonly BOARD_PORT_DIR before board.env
+# DEFERRED: AB#762 stale "board.env is sourced" text in docs/security.md + audit-board SKILL; runtime-currency proviso; platform-regex test gap
 #
 # OUTPUT. Everything printed passes through inert() (C0 and DEL removed, every
 # byte >= 0x80 replaced with '?', so it is pure ASCII) or is JSON written with

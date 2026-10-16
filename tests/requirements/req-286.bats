@@ -2,10 +2,22 @@
 # @verifies REQ-286
 # REQ-286 — "Verification recording is board-platform-agnostic"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+# Stub adapters below carry a `# @port-adapter:` marker: record-verification.sh
+# accepts only marked adapters as platforms (AB#742). A marked stub left behind
+# would be DISCOVERED as an adapter by every later conformance test, so
+# teardown removes them whether or not the test reached its own cleanup.
+# DEFERRED: AB#758 — the stubs are still written into scripts/boards/ and the
+#   TAP files into /tmp rather than into a per-test directory.
 
 setup() {
   # Prevent live AAD token acquisition (hermetic test safety)
   export AZDO_DISABLE_AAD=1
+}
+
+teardown() {
+  rm -f "${REPO_ROOT}/scripts/boards/testplatform.sh" \
+    "${REPO_ROOT}/scripts/boards/badplatform.sh" \
+    "${REPO_ROOT}/scripts/boards/echoplatform.sh"
 }
 
 @test "REQ-286: record-verification.sh contains no platform-specific logic" {
@@ -39,6 +51,7 @@ setup() {
   # Create a fake test adapter
   cat >"${REPO_ROOT}/scripts/boards/testplatform.sh" <<'EOF'
 #!/usr/bin/env bash
+# @port-adapter: testplatform
 record_verification() {
   echo "TEST_ADAPTER_CALLED: $1 $2 $3"
 }
@@ -71,6 +84,7 @@ EOF
   # Create an adapter without the required function
   cat >"${REPO_ROOT}/scripts/boards/badplatform.sh" <<'EOF'
 #!/usr/bin/env bash
+# @port-adapter: badplatform
 # Missing record_verification function
 EOF
   chmod +x "${REPO_ROOT}/scripts/boards/badplatform.sh"
@@ -104,6 +118,7 @@ EOF
   # Create an adapter that echoes all parameters
   cat >"${REPO_ROOT}/scripts/boards/echoplatform.sh" <<'EOF'
 #!/usr/bin/env bash
+# @port-adapter: echoplatform
 record_verification() {
   echo "PARAMS: req_id=$1 result=$2 version=$3 method=$4 date=$5 url=$6 id=$7"
 }

@@ -42,8 +42,10 @@ BOARD_PLATFORM=azuredevops  # default
 
 Adapters live at `scripts/boards/<platform>.sh`. The dispatcher
 (`scripts/boards/port.sh`) sources the selected adapter and delegates all
-operations to it. Selecting a platform with no adapter fails closed, naming the
-platforms that do have one.
+operations to it. Selecting a platform with no adapter fails closed (exit `65`),
+naming the platforms that do have one. `BOARD_PLATFORM` is a platform name, never
+a path, and only a file carrying a `# @port-adapter:` marker is an adapter (see
+§ Configuration contract, `board.env` format).
 
 **Requires bash.** `port.sh` (and every adapter) uses `BASH_SOURCE` and other
 bashisms throughout, so it must be sourced or executed from bash — `source
@@ -101,6 +103,12 @@ other meanings.
 | `2` | **UNSUPPORTED** | *Reserved.* This platform cannot express this operation. Not an error, not a success: the caller decides whether to proceed without it. Never returned for any other reason. |
 | `3` | **FAILED** | A genuine failure — rejected identity, server error, malformed input, a write the platform refused. The caller must not treat the board as updated. |
 | `64` | **USAGE** | The port itself was invoked wrongly (`EX_USAGE`): no command, unknown command, wrong shell. |
+| `65` | **CONFIG** (`EX_DATAERR`) | `board.env` was refused, missing or incomplete, or `BOARD_PLATFORM` is not a shipped adapter. Emitted by the dispatcher before any adapter runs; never a skip. |
+
+Scripts that **source** `port.sh` inherit `65` on a configuration failure,
+because `port.sh` exits the shell it runs in: `scripts/boards/check-board-readiness.sh`,
+`scripts/board-audit.sh` and `scripts/detect-candidates.sh` exit `65`, not the
+code their own `if ! source …` branch names, when `board.env` is the problem.
 
 Three obligations follow from the table and are asserted by the conformance
 suite:
@@ -654,6 +662,79 @@ current directory; missing config fails closed). **Every key below is a
 coordinate. None of them is a credential**, and `validate-config.sh` fails any
 committed config, example or template that carries credential-shaped material.
 
+### `board.env` format (AB#742)
+
+`load-config.sh` parses `board.env` as data, line by line, and never sources it.
+Reading the file never executes anything in it: a `$(…)`, a backtick or a
+`; cmd` in a branch's `board.env` is refused before any variable is set. The
+values still mean something to the code that uses them, so the two values that
+select code or a write target are also constrained (below). The file is still
+security-relevant, and reviewed as such.
+
+- **Bytes.** A file containing a NUL or any control byte other than TAB, LF and
+  a CR at the end of a line is refused.
+- **Lines.** Blank lines and `# comments` are ignored. Every other line is
+  `KEY=VALUE`, optionally prefixed `export `, `declare -x ` or `readonly `.
+  **The prefixes are accepted but ignored**: the variable is assigned as a plain
+  shell variable, never exported or made read-only.
+  <!-- DEFERRED: AB#756 --> Giving `export` its shell meaning (and sharing one
+  parser with `forge.env`) is AB#756.
+- **Keys.** `KEY` must be one of the keys in the table below, `BOARD_PLATFORM`,
+  `AZDO_READY_TAG` (the readiness tag `query_ready` keys on), `BOARD_DRY_RUN`,
+  or `OPERATOR_ID` (the drain's claim owner). Any other key is refused. A
+  credential-shaped key (`*_TOKEN`, `*_PAT`, `*_SECRET`, `*_PASSWORD`,
+  `*_API_KEY`) is refused as a credential. `BOARD_PROFILE`, `BOARD_CONFIG`,
+  `RUNNER_ID`, `STALE_CLAIM_THRESHOLD_MINUTES` and `MOCK_LOCK_STALE_SECONDS` are
+  environment variables, and the refusal says so.
+- **Values** are taken literally. Nothing is expanded or unescaped.
+  - `'single-quoted'`: anything except a single quote.
+  - `"double-quoted"`: no `$`, `\` or backtick.
+  - Unquoted: runs to the first whitespace-then-`#`. It may not contain
+    whitespace, a quote, or `$ \ | & < > ( )`, and may not have a `~` at its
+    start or after a colon.
+  - After a closing quote, only whitespace and a `# comment` may follow.
+    `"x"#c` is refused because the shell reads it as `x#c`.
+  - A value containing `$(`, a backtick or `;` is refused however it is
+    quoted. Only the value is scanned, so a `;` in a trailing comment is fine.
+- **Values that select code or a write target.**
+  - `BOARD_PLATFORM` must be a platform name (`[a-z0-9][a-z0-9_-]*`), never a
+    path. `port.sh` and `record-verification.sh` re-check the final value,
+    including one from the environment or `--platform`. It must name a shipped
+    adapter: a regular file directly in `scripts/boards/` carrying a matching
+    `# @port-adapter:` marker.
+  - `MOCK_BOARD_STATE` set in the file must be a relative path, with no `..`
+    component and no symlink along it. It is resolved against the `board.env`'s
+    directory. Export it in the environment for any other location. This
+    confines only the **`board.env` spelling** of the path.
+    <!-- DEFERRED: AB#759 --> `mock.sh`'s own write path (its temporary file
+    name, the default `.claude/mock-board.json`, and how it treats symlinks when
+    it writes) is AB#759.
+- **Refusals.** Every refusal returns `65`, names the file and line, and sets
+  nothing. `port.sh` and `record-verification.sh` exit `65` for every load
+  failure: a refused file, a missing file, or a missing required key. Exit `1` is
+  DECLINED in the outcome vocabulary, and a configuration failure is never a skip.
+- **Precedence.** A variable already set (non-empty) in the shell wins over the
+  file for every accepted key. The file fills in the rest. This is an
+  **intentional deviation**: before AB#742 the file overrode the operator for
+  `AZDO_READY_TAG`, `AZDO_DISABLE_AAD`, `MOCK_BOARD_STATE`, `BOARD_DRY_RUN` and
+  `OPERATOR_ID`. "Set" includes unexported shell variables, so
+  `BOARD_PLATFORM=x; source scripts/boards/port.sh` still works. As a result,
+  re-sourcing `load-config.sh` in the same shell with a different
+  `BOARD_CONFIG` keeps the values the first load assigned. Load a second board
+  in a new process.
+- **`OPERATOR_ID` is now environment-first** inside the loader. The drain's
+  board-ops reference still describes reading it "from `board.env`, else the
+  environment". <!-- DEFERRED: AB#757 --> A single accessor for skills, so that
+  nothing reads or sources `board.env` directly, is AB#757.
+  <!-- DEFERRED: AB#754 --> Whether the file may set `AZDO_DISABLE_AAD` or
+  `BOARD_DRY_RUN` at all is AB#754. <!-- DEFERRED: AB#755 --> A value charset for
+  keys that reach WIQL/JSON (`AZDO_COMPONENT`, `AZDO_READY_TAG`) is AB#755.
+
+Each value refusal covers a spelling the shell would have read differently from
+its literal text (expanded, unescaped, joined, or partly run as a command), or a
+path the loader will not guess about. The loader stops and names the line rather
+than assign a different string than the file appears to hold.
+
 The table between the anchors is machine-readable: the conformance suite builds
 its fixture configuration from it, and `validate-config.sh` checks it against
 `load-config.sh`'s own required-variable list.
@@ -677,7 +758,7 @@ Environment knobs that apply to every adapter:
 | `BOARD_PLATFORM` | selects the adapter (default `azuredevops`) |
 | `BOARD_CONFIG` | explicit path to `board.env` |
 | `BOARD_DRY_RUN=1` | forces announced no-write mode on `github` and `mock` (writes only; `get_item` / `get_relations` / `get_comments` still read the real board). **Not honoured by `azuredevops`** (AB#688) |
-| `BOARD_PROFILE` | explicit path to a process profile JSON |
+| `BOARD_PROFILE` | explicit path to a process profile JSON (environment variable, not a board.env key) |
 | `RUNNER_ID` | attribution for claims where the platform allows a non-identity string |
 
 ## Board structure
@@ -706,7 +787,8 @@ different state model — overrides the shipped default without touching code.
    profile.
 
 To adopt a custom process, copy `scripts/boards/default-process.json` to
-`board-process.json` at your project root (or point `BOARD_PROFILE` at it) and
+`board-process.json` at your project root (or point the `BOARD_PROFILE`
+environment variable — not a board.env key — at it) and
 edit the WIT/field/state names to match your board.
 
 ---

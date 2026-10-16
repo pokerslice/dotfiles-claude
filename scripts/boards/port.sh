@@ -25,23 +25,69 @@ set -euo pipefail
 # Locate repo root relative to this script
 BOARD_PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Load per-project board configuration (fail closed if missing)
+# Load per-project board configuration (fail closed if missing).
+#
+# Every load failure — no board.env, a missing required variable, or a file
+# refused as invalid data (load-config.sh returns 1 or 65) — exits 65
+# (EX_DATAERR). Exit 1 is DECLINED in the port's outcome vocabulary ("the
+# caller may proceed"): a drain reads it as skip / already claimed, and a
+# configuration failure is never that.
 # shellcheck source=/dev/null
 if ! source "${BOARD_PORT_DIR}/load-config.sh"; then
-  # load-config.sh already printed error, just propagate failure
-  exit 1
+  # load-config.sh already printed the reason
+  exit 65
 fi
 
 # Platform selection (from config, default: azuredevops)
 BOARD_PLATFORM="${BOARD_PLATFORM:-azuredevops}"
 
+# _board_port_adapters — the shipped adapters: regular files (not symlinks)
+# directly in BOARD_PORT_DIR whose `# @port-adapter: <name>` marker names the
+# file. The marker is what identifies an adapter (docs/board-port.md § Adapter
+# declarations), so port.sh, load-config.sh and contract.sh are never
+# selectable however BOARD_PLATFORM is spelled.
+_board_port_adapters() {
+  local f n
+  for f in "$BOARD_PORT_DIR"/*.sh; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    n="$(basename "$f" .sh)"
+    case "$n" in
+      [!abcdefghijklmnopqrstuvwxyz0123456789]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*) continue ;;
+    esac
+    if grep -qE "^# @port-adapter:[[:space:]]*${n}[[:space:]]*$" "$f"; then
+      printf '%s ' "$n"
+    fi
+  done
+  return 0
+}
+
+# BOARD_PLATFORM is interpolated into a path that is then SOURCED, and it may
+# come from the environment as well as from board.env — so it is checked here,
+# whatever its origin, before the path is built (the forge port does the same
+# for FORGE_PLATFORM). A case glob over an explicit character set, not a
+# line-oriented tool: a value carrying a newline must not pass on one line and
+# be used on another.
+case "$BOARD_PLATFORM" in
+  [!abcdefghijklmnopqrstuvwxyz0123456789]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*)
+    echo "ERROR: BOARD_PLATFORM is not a valid platform name" >&2
+    printf "       received: %q\n" "$BOARD_PLATFORM" >&2
+    echo "       Set BOARD_PLATFORM to one of: $(_board_port_adapters)" >&2
+    exit 65 ;;
+esac
+_board_port_known=0
+for _board_port_p in $(_board_port_adapters); do
+  if [ "$_board_port_p" = "$BOARD_PLATFORM" ]; then _board_port_known=1; fi
+done
+unset _board_port_p
+
 # Source the selected adapter
 _adapter_path="${BOARD_PORT_DIR}/${BOARD_PLATFORM}.sh"
-if [ ! -f "$_adapter_path" ]; then
+if [ "$_board_port_known" -ne 1 ]; then
   echo "Error: Board adapter not found: $_adapter_path" >&2
-  echo "Set BOARD_PLATFORM to one of: $(find "$BOARD_PORT_DIR" -maxdepth 1 -name '*.sh' ! -name 'port.sh' -exec basename {} .sh \; | tr '\n' ' ')" >&2
-  exit 1
+  echo "Set BOARD_PLATFORM to one of: $(_board_port_adapters)" >&2
+  exit 65
 fi
+unset _board_port_known
 
 # shellcheck source=/dev/null
 source "$_adapter_path"

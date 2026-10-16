@@ -3,6 +3,15 @@
 # REQ-323 — "Board operations go through a platform-neutral port"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
+# The stub adapters below carry a `# @port-adapter:` marker, because port.sh
+# selects only marked adapters (AB#742). A marked stub left behind would be
+# discovered as an adapter by every later conformance test, so teardown removes
+# them whether or not the test reached its own cleanup.
+teardown() {
+  rm -f "${REPO_ROOT}/scripts/boards/stubplatform.sh" \
+    "${REPO_ROOT}/scripts/boards/incompleteplatform.sh"
+}
+
 @test "REQ-323: docs/board-port.md exists" {
   [ -f "${REPO_ROOT}/docs/board-port.md" ]
 }
@@ -102,6 +111,7 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
   # Create a test adapter with stub implementations
   cat >"${REPO_ROOT}/scripts/boards/stubplatform.sh" <<'EOF'
 #!/usr/bin/env bash
+# @port-adapter: stubplatform
 _adapter_create_item() { echo "STUB_CREATE:$*"; }
 _adapter_update_item() { echo "STUB_UPDATE:$*"; }
 _adapter_link_items() { echo "STUB_LINK:$*"; }
@@ -138,6 +148,7 @@ EOF
   # Create an incomplete adapter
   cat >"${REPO_ROOT}/scripts/boards/incompleteplatform.sh" <<'EOF'
 #!/usr/bin/env bash
+# @port-adapter: incompleteplatform
 # Missing all _adapter_* functions
 EOF
   chmod +x "${REPO_ROOT}/scripts/boards/incompleteplatform.sh"

@@ -18,7 +18,7 @@
 # Implements the record_verification interface for updating Requirement Delivery
 # work items in Azure DevOps.
 #
-# Configuration: sources board.env via load-config.sh for org/project/component.
+# Configuration: board.env, parsed (never sourced) by load-config.sh, for org/project/component.
 # No hardcoded defaults — fails closed when config is missing (checked on first use).
 # Process profile: sources board process via load-process.sh for WIT types/fields/states.
 #
