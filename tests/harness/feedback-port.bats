@@ -169,7 +169,7 @@ path_without_gh() {
   local d="${T}/nogh" c p
   mkdir -p "$d"
   for c in bash env jq git shasum sha256sum awk sed tr grep od date mkdir mv cat rm cut \
-           dirname basename head tail wc sort cmp ls chmod find seq perl; do
+           dirname basename head tail wc sort cmp ls chmod find seq perl mktemp; do
     p="$(command -v "$c" 2>/dev/null || true)"
     case "$p" in /*) ln -sf "$p" "${d}/${c}" ;; esac
   done
@@ -363,8 +363,14 @@ local_adapter() {
       *) echo "unexpected source: $s"; false ;;
     esac
   done <<<"$sources"
-  run grep -nE '(^|[^_[:alnum:]])mktemp([[:space:]]|$)' "$FB"/*.sh
-  [ "$status" -eq 1 ]
+  # mktemp only with an explicit template beside a named path (the partial
+  # report, beside --out); never bare, which would create it under $TMPDIR.
+  local tmpl_re='mktemp "\$\{[a-z_]+\}\.[a-z.]+XXXXXXXX"' m n=0
+  while IFS= read -r m; do
+    n=$((n + 1))
+    [[ "$m" =~ $tmpl_re ]] || { echo "bare or untemplated mktemp: $m"; false; }
+  done < <(grep -hE '(^|[^_[:alnum:]])mktemp([^_[:alnum:]]|$)' "$FB"/*.sh | grep -vE '^[[:space:]]*#')
+  [ "$n" -eq 1 ] || { echo "expected exactly the one templated mktemp, found ${n}"; false; }
 }
 
 # @verifies REQ-652: a hostile file in the working directory is never read as an adapter declaration.
@@ -2381,8 +2387,28 @@ unicode16_ranges() {
   [ "$(bundle_count)" -eq 1 ]
 }
 
-# @verifies REQ-652: preview never writes through a link planted at its predictable partial-file name.
-@test "feedback port: a symlink planted at the partial report name fails closed, and its target is untouched" {
+# plant_then_preview <out> <plant-command...> — run <plant-command> with
+# PARTIAL set to the name the partial file had up to ca8ddb2,
+# <out>.partial.<preview's pid> (exec keeps the pid), then preview --out <out>.
+# Bounded: a preview that blocks is killed by SIGALRM after 30 s (exit 142).
+plant_then_preview() {
+  local out="$1"
+  shift
+  # shellcheck disable=SC2016  # the inner shell's own variables and $$
+  run --separate-stderr perl -e 'alarm 30; exec @ARGV' bash -c \
+    'out="$1"; port="$2"; shift 2; PARTIAL="${out}.partial.$$"; export PARTIAL
+     "$@" </dev/null >/dev/null 2>&1 3>&- || exit 99
+     exec bash "$port" preview --class bug --skill a --phase b --text "planted" --out "$out"' \
+    _ "$out" "$PORT" "$@"
+}
+
+# partials_left <out> — every entry beside <out> named like a partial file.
+partials_left() {
+  find "$(dirname "$1")" -maxdepth 1 -name "$(basename "$1").partial.*" | sort
+}
+
+# @verifies REQ-652: preview never writes through a link planted at a partial-file name it could have used.
+@test "feedback port: a symlink planted at the old partial report name is ignored: the report lands, the link and its target are untouched" {
   printf 'precious\n' >"${T}/target"
   for kind in file dangling devnull; do
     case "$kind" in
@@ -2390,21 +2416,85 @@ unicode16_ranges() {
       dangling) tgt="${T}/gone" ;;
       devnull) tgt=/dev/null ;;
     esac
-    rm -f "${T}/r.json" "${T}/gone" "${T}"/r.json.partial.*
-    # exec keeps the pid, so the link sits at exactly the name preview uses:
-    # <out>.partial.<its pid>.
-    # shellcheck disable=SC2016  # the inner shell's own $1..$3 and $$
-    run --separate-stderr bash -c 'ln -s "$1" "$2.partial.$$" && exec bash "$3" preview --class bug --skill a --phase b --text x --out "$2"' \
-      _ "$tgt" "${T}/r.json" "$PORT"
-    [ "$status" -eq 3 ] || { echo "${kind}: exit ${status}"; false; }
-    [[ "$stderr" == *"cannot write the report"* ]] || false
-    [ ! -e "${T}/r.json" ] && [ ! -L "${T}/r.json" ] || { echo "${kind}: a report was moved into place"; false; }
+    rm -rf "${T}/o" "${T}/gone"
+    mkdir -p "${T}/o"
+    # shellcheck disable=SC2016  # $PARTIAL and $1 are the inner shell's
+    plant_then_preview "${T}/o/r.json" sh -c 'ln -s "$1" "$PARTIAL"' _ "$tgt"
+    [ "$status" -eq 0 ] || { echo "${kind}: exit ${status}: ${stderr}"; false; }
+    [ -f "${T}/o/r.json" ] && [ ! -L "${T}/o/r.json" ] || { echo "${kind}: no regular report at --out"; false; }
+    run bash "$PORT" validate_payload "${T}/o/r.json"
+    [ "$status" -eq 0 ]
     [ "$(cat "${T}/target")" = "precious" ] || { echo "${kind}: the link's target was written"; false; }
     [ ! -e "${T}/gone" ] || { echo "${kind}: the dangling link's target was created"; false; }
-    # the planted link is left as it was
-    link="$(find "$T" -maxdepth 1 -name 'r.json.partial.*' -type l)"
-    [ -n "$link" ] && [ "$(readlink "$link")" = "$tgt" ] || { echo "${kind}: the planted link changed"; false; }
+    # the planted link is left exactly as it was, and nothing else is left behind
+    link="$(partials_left "${T}/o/r.json")"
+    [ -L "$link" ] && [ "$(readlink "$link")" = "$tgt" ] || { echo "${kind}: the planted link changed: ${link}"; false; }
   done
+}
+
+# @verifies REQ-652: a FIFO at a partial-file name cannot receive the draft, and cannot stall preview.
+@test "feedback port: a FIFO, or a symlink to one, planted at the old partial report name receives no bytes, and preview neither hangs nor fails open" {
+  # The reader counts every byte that reaches the FIFO, then records the
+  # count; alarm-bounded, so it can never outlive the test by long.
+  # shellcheck disable=SC2016  # perl's own variables
+  printf '%s\n' 'alarm 60; open(my $f, "<", $ARGV[0]) or exit 1; my $n = 0;' \
+    'while ((my $r = sysread($f, my $b, 65536)) > 0) { $n += $r }' \
+    'open(my $o, ">", $ARGV[1]) or exit 1; print $o "$n\n";' >"${T}/reader.pl"
+  for kind in fifo fifo-link; do
+    rm -rf "${T}/o" "${T}/fifo" "${T}/count"
+    mkdir -p "${T}/o"
+    if [ "$kind" = "fifo" ]; then
+      # shellcheck disable=SC2016  # the plant command's own variables
+      plan='mkfifo "$PARTIAL" && { perl "$1/reader.pl" "$PARTIAL" "$1/count" & }'
+    else
+      # shellcheck disable=SC2016
+      plan='mkfifo "$1/fifo" && ln -s "$1/fifo" "$PARTIAL" && { perl "$1/reader.pl" "$1/fifo" "$1/count" & }'
+    fi
+    plant_then_preview "${T}/o/r.json" sh -c "$plan" _ "$T"
+    pstatus="$status"
+    pstderr="$stderr"
+    left="$(partials_left "${T}/o/r.json")"
+    fifo="$left"
+    [ "$kind" = "fifo" ] || fifo="${T}/fifo"
+    # Release the reader: open the FIFO for writing (non-blocking, retried
+    # while the reader is not open yet) and close it, so it sees end-of-file.
+    # A reader already gone (a writer came and closed) needs no release.
+    perl -MFcntl -MTime::HiRes=sleep -e 'for (1 .. 50) { exit 0 if -s $ARGV[1]; if (sysopen(my $f, $ARGV[0], O_WRONLY | O_NONBLOCK)) { close $f; exit 0 } sleep 0.1 } exit 1' "$fifo" "${T}/count" || true
+    for _ in $(seq 1 100); do
+      [ -s "${T}/count" ] && break
+      perl -MTime::HiRes=sleep -e 'sleep 0.1'
+    done
+    [ "$pstatus" -ne 142 ] || { echo "${kind}: preview hung on the FIFO"; false; }
+    [ -s "${T}/count" ] || { echo "${kind}: the reader never finished"; false; }
+    [ "$(cat "${T}/count")" = "0" ] || { echo "${kind}: the FIFO received $(cat "${T}/count") bytes of the draft"; false; }
+    if [ "$pstatus" -eq 0 ]; then
+      [ -f "${T}/o/r.json" ] && [ ! -L "${T}/o/r.json" ]
+      run bash "$PORT" validate_payload "${T}/o/r.json"
+      [ "$status" -eq 0 ]
+    else
+      [ "$pstatus" -eq 3 ] || { echo "${kind}: exit ${pstatus}: ${pstderr}"; false; }
+      [ ! -e "${T}/o/r.json" ] && [ ! -L "${T}/o/r.json" ]
+    fi
+    # the planted entry is still there, unchanged, and nothing else is left behind
+    if [ "$kind" = "fifo" ]; then
+      [ -p "$left" ] && [ ! -L "$left" ] || { echo "${kind}: the planted FIFO changed: ${left}"; false; }
+    else
+      [ -L "$left" ] && [ "$(readlink "$left")" = "${T}/fifo" ] || { echo "${kind}: the planted link changed: ${left}"; false; }
+    fi
+  done
+}
+
+# @verifies REQ-652: a partial file that cannot be created is a refusal that leaves nothing behind.
+@test "feedback port: when mktemp cannot create the partial report, preview fails closed and leaves nothing behind" {
+  mkdir -p "${T}/nomktemp" "${T}/o"
+  printf '#!/bin/sh\nexit 1\n' >"${T}/nomktemp/mktemp"
+  chmod +x "${T}/nomktemp/mktemp"
+  # shellcheck disable=SC2031  # PATH is read here, never assigned in this test
+  run --separate-stderr env PATH="${T}/nomktemp:${PATH}" bash "$PORT" preview --class bug --skill a --phase b --text x --out "${T}/o/r.json"
+  [ "$status" -eq 3 ] || { echo "exit ${status}"; false; }
+  [[ "$stderr" == *"cannot write the report"* ]] || false
+  [ ! -e "${T}/o/r.json" ]
+  [ -z "$(partials_left "${T}/o/r.json")" ]
 }
 
 # --- R8: --from-bundle fidelity -------------------------------------------------------------

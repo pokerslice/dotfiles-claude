@@ -502,20 +502,21 @@ preview() {
     return 3
   fi
 
-  # The partial file's name is predictable, so it is created under noclobber
-  # (as the origin salt is): an entry already there, a planted symlink
-  # included, is a refusal, never written through. noclobber still writes to
-  # an existing NON-regular file (a symlink to /dev/null), so what was written
-  # must be a regular file, not a symlink, before it is moved into place. A
-  # symlink is never removed either: it is not this run's.
-  local partial="${out}.partial.$$"
-  if ! (set -C && printf '%s\n' "$canon" >"$partial") 2>/dev/null; then
-    [ -L "$partial" ] || rm -f "$partial" 2>/dev/null || true
-    echo "ERROR: cannot write the report to $(_fb_flatten "$out")" >&2
+  # The partial file is created by mktemp, next to --out: a NEW regular file
+  # (O_EXCL), mode 0600, under a name nobody can predict, so nothing planted
+  # beforehand (a symlink, a FIFO, a hard link) is ever opened, written
+  # through or removed. noclobber would not do: bash skips O_EXCL when the
+  # existing entry is not a regular file, so it writes into a planted FIFO. If
+  # mktemp fails, nothing is written and nothing is left behind. Only the file
+  # mktemp created is ever removed, and only while it is still a regular file.
+  local partial
+  if ! partial="$(mktemp "${out}.partial.XXXXXXXX" 2>/dev/null)" || [ -z "$partial" ]; then
+    echo "ERROR: cannot write the report to $(_fb_flatten "$out") (cannot create a temporary file beside it)" >&2
     return 3
   fi
-  if [ -L "$partial" ] || [ ! -f "$partial" ] || ! mv -f "$partial" "$out"; then
-    [ -L "$partial" ] || rm -f "$partial" 2>/dev/null || true
+  if [ -L "$partial" ] || [ ! -f "$partial" ] || ! printf '%s\n' "$canon" >"$partial" \
+     || [ -L "$partial" ] || [ ! -f "$partial" ] || ! mv -f "$partial" "$out"; then
+    if [ -f "$partial" ] && [ ! -L "$partial" ]; then rm -f "$partial" 2>/dev/null || true; fi
     echo "ERROR: cannot write the report to $(_fb_flatten "$out")" >&2
     return 3
   fi
