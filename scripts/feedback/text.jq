@@ -118,10 +118,16 @@ def fb_replace_matches($re; $flags; $rep):
 # replaced by "[redacted:<kind>]". Shared by the report-text redaction and the
 # feedback.env value check.
 #
-# Every rule runs in time linear in the text: each one can only START at a
-# fixed prefix or at the start of a run (a look-behind), and the runs it
-# scans end at a character its class excludes (possessive *+ / ++ where a
-# backtrack could never help). The suite times the worst cases at the raw cap.
+# Every rule's cost is bounded by the raw cap (FEEDBACK_RAW_MAX), not claimed
+# linear: each one can only START at a fixed prefix or at the start of a run (a
+# look-behind), and the runs it scans end at a character its class excludes
+# (possessive *+ / ++ where a backtrack could never help), so no rule
+# backtracks across the text. Many matches are not linear: jq 1.6's
+# match(...; "g") and fb_replace_matches cost O(text x matches). The suite
+# checks each worst case scales linearly in CPU time up to the cap, and that
+# the most matches any text can have stay bounded there.
+#
+# DEFERRED: AB#763 — extra credential shapes (providers and token formats not listed below) are not redacted yet.
 def fb_secret_rules: [
   {kind: "private-key",      flags: "",  re: "-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\\z)"},
   {kind: "url-credential",   flags: "i", re: "(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*+://[^/\\s@:]++:[^/\\s@]++@"},

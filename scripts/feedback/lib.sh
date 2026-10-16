@@ -313,6 +313,7 @@ _fb_state_dir() {
 # others can write, they can swap or plant entries: replace the salt between
 # its checks and its read, or plant a symlink where a bundle is about to be
 # written. Fails CLOSED: a permission check that cannot run is a refusal.
+# DEFERRED: AB#763 — ACLs (an ACL can grant write that the mode bits do not show) and parent paths (a writable ancestor can swap the directory itself) are not checked.
 _fb_private_dir() {
   local d="${1-}" what="${2-}" loose
   case "$d" in /*) ;; *) d="./${d}" ;; esac  # never a path find reads as an option

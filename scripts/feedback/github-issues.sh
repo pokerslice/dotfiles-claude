@@ -15,8 +15,11 @@
 #
 # WHERE a report goes is pinned HERE, by the harness, and nowhere else: the
 # constant below. feedback.env cannot name a destination (the loader refuses
-# one), the environment cannot (the constant is assigned every time this file
-# is sourced), and an approval is bound to the destination preview showed.
+# one), an inherited variable of the same name has no effect (the constant is
+# assigned every time this file is sourced), and an approval is bound to the
+# destination preview showed. That guards against a value inherited by
+# accident, not against whoever controls the environment the port runs in
+# (docs/feedback-port.md § Trust assumptions).
 #
 # Authority is the REPORTER's: the identity their own stored `gh` login holds at
 # send time. gh runs with every token variable removed from its environment

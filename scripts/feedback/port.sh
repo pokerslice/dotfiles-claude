@@ -450,16 +450,25 @@ preview() {
   if [ -z "$clean" ]; then
     echo "ERROR: the report text is empty after sanitization." >&2; return 64
   fi
-  local len capped
+  local len capped cuts=0
   len="$(_fb_jq_text 'length' "$clean")"
-  if [ "$len" -gt "$FEEDBACK_TEXT_MAX" ]; then
+  # Cut, sanitize and redact until the text fits. The cut can leave a shape a
+  # credential rule matches (the end of a long run now ends the text), so it is
+  # redacted again, and a redaction can LENGTHEN the text (AKIA plus 16
+  # characters, 20, becomes the 25-character [redacted:aws-access-key]) back
+  # past the cap. Bounded: not settling is an error.
+  while [ "$len" -gt "$FEEDBACK_TEXT_MAX" ]; do
     truncated="true"
+    cuts=$((cuts + 1))
+    if [ "$cuts" -gt 5 ]; then
+      echo "ERROR: internal: the text did not settle under the ${FEEDBACK_TEXT_MAX}-character cap." >&2
+      return 3
+    fi
     clean="$(_fb_jq_text ".[0:${FEEDBACK_TEXT_MAX}]" "$clean")"
     clean="$(_fb_sanitize_text "$clean")" || return 3
-    # The cut can leave a shape a credential rule matches (the end of a long
-    # run now ends the text), so redact again; a redaction only shortens.
     _fb_redact_until_clean || return 3
-  fi
+    len="$(_fb_jq_text 'length' "$clean")"
+  done
   capped="$clean"
 
   local matched instruction_like="false" secret_like="false" non_ascii
@@ -493,9 +502,20 @@ preview() {
     return 3
   fi
 
+  # The partial file's name is predictable, so it is created under noclobber
+  # (as the origin salt is): an entry already there, a planted symlink
+  # included, is a refusal, never written through. noclobber still writes to
+  # an existing NON-regular file (a symlink to /dev/null), so what was written
+  # must be a regular file, not a symlink, before it is moved into place. A
+  # symlink is never removed either: it is not this run's.
   local partial="${out}.partial.$$"
-  if ! printf '%s\n' "$canon" >"$partial" || ! mv -f "$partial" "$out"; then
-    rm -f "$partial" 2>/dev/null || true
+  if ! (set -C && printf '%s\n' "$canon" >"$partial") 2>/dev/null; then
+    [ -L "$partial" ] || rm -f "$partial" 2>/dev/null || true
+    echo "ERROR: cannot write the report to $(_fb_flatten "$out")" >&2
+    return 3
+  fi
+  if [ -L "$partial" ] || [ ! -f "$partial" ] || ! mv -f "$partial" "$out"; then
+    [ -L "$partial" ] || rm -f "$partial" 2>/dev/null || true
     echo "ERROR: cannot write the report to $(_fb_flatten "$out")" >&2
     return 3
   fi

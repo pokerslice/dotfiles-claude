@@ -3,7 +3,8 @@
 The feedback port is the one route by which a report **about the harness** leaves
 a consuming project and reaches the harness maintainer. It defines exactly what
 crosses that trust boundary outward, and it is built so that the boundary holds
-in a consuming environment the maintainer does not control.
+in a consuming environment the maintainer does not control, within the
+[trust assumptions](#trust-assumptions) stated below.
 
 This document is **normative** for `scripts/feedback/`. The conformance tests in
 `tests/harness/feedback-port.bats` read the operation table, the adapter-hook
@@ -106,6 +107,20 @@ instructed, not enforced, here. REQ-652 scenario 3 ("nothing is sent without the
 reporter seeing the payload") is fully met only with AB#655. The token is not a
 secret and is not authentication.
 
+## Trust assumptions
+
+The port trusts the process that runs it: its environment, its `PATH`, and the
+shell running `port.sh`. Removing the token and configuration variables
+(`GH_*`, `GITHUB_TOKEN` and kin) before `gh` runs, and the `GIT_*` repository
+variables before the harness version is read, guards against values
+**inherited by accident** (a token exported for another tool, a `GH_REPO` left
+set), not against an attacker who controls that environment. Whoever can set
+`BASH_ENV`, `PATH` or `CDPATH`, export a shell function, or write the `gh`
+configuration under the reporter's `HOME` already runs code as the reporter,
+and can send anything anywhere without the port.
+What the port guarantees is what a report carries and where a run in a trusted
+environment sends it.
+
 ## Operations
 
 <!-- feedback-contract:operations:begin -->
@@ -142,6 +157,14 @@ again, whatever flags the bundle claims. The one flag carried over is
 `payload_sha256` in submit's result is the sha256 of the payload file alone; it
 names the report, and the bundle file name carries its first 12 characters.
 
+### Passing the text
+
+Prefer `--text-file -` (the text on stdin) to `--text <t>`. An argument is in
+the process list, readable by every user on the machine, for as long as preview
+runs; stdin is not. `--text` remains for a short, non-sensitive line typed by
+hand. The `/harness-feedback` skill (AB#655) must pass the reporter's text on
+stdin.
+
 ### Outcome vocabulary
 
 Mirrors the board port's (`docs/board-port.md` § Outcome vocabulary):
@@ -170,10 +193,12 @@ Where a report goes is **the harness's decision**, not the consuming project's.
 Each remote transport carries its destination as a constant in its own adapter;
 for `github-issues` it is `FEEDBACK_INTAKE_GITHUB_REPO` in
 `scripts/feedback/github-issues.sh`. Setting it is a reviewed change to the
-harness. Nothing a consuming project or its environment controls can set it:
-`feedback.env` may only select a transport (a destination key is refused), and
-the constant is assigned each time the adapter is sourced, so an inherited
-variable of that name has no effect.
+harness. A consuming project cannot set it, and neither can a variable it
+leaves in the environment: `feedback.env` may only select a transport (a
+destination key is refused), and the constant is assigned each time the
+adapter is sourced, so an inherited variable of that name has no effect. Within
+the [trust assumptions](#trust-assumptions): an environment that runs code of
+its own can do anything the reporter can.
 
 **The constant is empty** until the public intake repository exists (AB#761).
 While it is, `github-issues` is unavailable: preview says so and resolves the
@@ -303,9 +328,13 @@ regex character classes, and the schema forbids exactly the set it changes
   environment string at 128 KiB, and redaction can expand text about 3x before
   the cap applies (`a://b:c@`, 8 bytes, becomes the 25-byte
   `[redacted:url-credential]`).
-- Every text rule runs in time linear in the text (the trims work on code
-  point indices, and every credential rule can start only at a fixed prefix or
-  at the start of a run). The suite times the worst cases at the 32 KiB cap.
+- Every text rule's cost is bounded by the raw cap (32 KiB): the trims work on
+  code point indices, and every credential rule can start only at a fixed
+  prefix or at the start of a run, so no rule backtracks across the text. It is
+  not linear everywhere: with many matches, jq 1.6's global match and the
+  rebuild of the redacted text cost O(text × matches). The suite checks, by CPU
+  time, that each worst case scales linearly up to the cap, and that the most
+  matches any text can have (one per 8 bytes) stay bounded there.
 
 Whatever non-ASCII survives (an accented letter, or a homoglyph such as a
 Cyrillic `а`) is made visible: preview reports how many non-ASCII characters the
@@ -323,7 +352,10 @@ report states the flag. The port does nothing with report text except encode
 it: no value is evaluated, every jq program is fixed text, and there is no
 `eval`. Report text reaches jq through its environment (`$ENV`), never as an
 argument, so it never appears in the process list where any user on the machine
-could read it; other values are passed as `--arg`. The patterns are a signal for
+could read it; other values are passed as `--arg`. That holds from preview
+onward only if the text reaches preview the same way: pass it on stdin
+(`--text-file -`), not as `--text <t>`, whose value is on preview's own argv
+([Passing the text](#passing-the-text)). The patterns are a signal for
 the reader, not a filter. A miss is possible, and nothing depends on a pattern
 matching.
 

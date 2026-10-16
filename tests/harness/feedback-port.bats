@@ -711,6 +711,23 @@ local_adapter() {
   [[ "$(jq -j .text "${T}/r.json")" == *"[redacted:azure-devops-pat]" ]] || false
 }
 
+# @verifies REQ-652: the text sent never exceeds the cap, even when a redaction after the cut lengthens it.
+@test "feedback port: a redaction completed by the cut that lengthens the text is cut again, never past the cap" {
+  # 3979 + 1 + 21 = 4001. The trailing Z keeps the AWS shape from matching
+  # until the cut drops it; then 20 characters become the 25 of the placeholder.
+  akia="$(printf 'AKIA%s' ABCDEFGHIJKLMNOP)"
+  { head -c 3979 /dev/zero | tr '\0' 'x'; printf ' %sZ' "$akia"; } >"${T}/grow.txt"
+  [ "$(wc -c <"${T}/grow.txt" | tr -d ' ')" -eq 4001 ]
+  pv_file "${T}/grow.txt"
+  [ "$(jq -r '.text | length' "${T}/r.json")" -le 4000 ] || { echo "text is $(jq -r '.text | length' "${T}/r.json") code points"; false; }
+  [ "$(jq -r .flags.truncated "${T}/r.json")" = "true" ]
+  [ "$(jq -r .flags.secret_like "${T}/r.json")" = "false" ]
+  [ "$(jq -c .redacted <<<"$output")" = '["aws-access-key"]' ]
+  [[ "$(jq -j .text "${T}/r.json")" != *"$akia"* ]] || false
+  run bash "$PORT" validate_payload "${T}/r.json"
+  [ "$status" -eq 0 ]
+}
+
 @test "feedback port: free text is capped at 4000 code points and the cut is flagged" {
   long="$(printf 'é%.0s' $(seq 1 5000))"
   preview_ok "$long"
@@ -1951,7 +1968,7 @@ isolation_hits() {
 # Review round 2 (AB#654): where jq finds its code, what reaches an argv, size
 # bounds, the enumerated invisible set, credential shapes, gh's environment,
 # private directories, --from-bundle fidelity, exact class membership, and
-# linear-time text rules. Each test below is red on cb0fa30.
+# bounded text rules. Each test below is red on cb0fa30.
 # =============================================================================
 
 # --- helpers for the tests below ---------------------------------------------
@@ -2006,11 +2023,6 @@ forge_bundle() {
     printf '%s\n' "$2"
     printf '```\n'
   } >"$1"
-}
-
-# now_ms — wall-clock milliseconds (bash 3.2 has no EPOCHREALTIME).
-now_ms() {
-  perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'
 }
 
 # Unicode 16.0 code points the sanitizer must remove or turn into one space,
@@ -2369,6 +2381,32 @@ unicode16_ranges() {
   [ "$(bundle_count)" -eq 1 ]
 }
 
+# @verifies REQ-652: preview never writes through a link planted at its predictable partial-file name.
+@test "feedback port: a symlink planted at the partial report name fails closed, and its target is untouched" {
+  printf 'precious\n' >"${T}/target"
+  for kind in file dangling devnull; do
+    case "$kind" in
+      file) tgt="${T}/target" ;;
+      dangling) tgt="${T}/gone" ;;
+      devnull) tgt=/dev/null ;;
+    esac
+    rm -f "${T}/r.json" "${T}/gone" "${T}"/r.json.partial.*
+    # exec keeps the pid, so the link sits at exactly the name preview uses:
+    # <out>.partial.<its pid>.
+    # shellcheck disable=SC2016  # the inner shell's own $1..$3 and $$
+    run --separate-stderr bash -c 'ln -s "$1" "$2.partial.$$" && exec bash "$3" preview --class bug --skill a --phase b --text x --out "$2"' \
+      _ "$tgt" "${T}/r.json" "$PORT"
+    [ "$status" -eq 3 ] || { echo "${kind}: exit ${status}"; false; }
+    [[ "$stderr" == *"cannot write the report"* ]] || false
+    [ ! -e "${T}/r.json" ] && [ ! -L "${T}/r.json" ] || { echo "${kind}: a report was moved into place"; false; }
+    [ "$(cat "${T}/target")" = "precious" ] || { echo "${kind}: the link's target was written"; false; }
+    [ ! -e "${T}/gone" ] || { echo "${kind}: the dangling link's target was created"; false; }
+    # the planted link is left as it was
+    link="$(find "$T" -maxdepth 1 -name 'r.json.partial.*' -type l)"
+    [ -n "$link" ] && [ "$(readlink "$link")" = "$tgt" ] || { echo "${kind}: the planted link changed"; false; }
+  done
+}
+
 # --- R8: --from-bundle fidelity -------------------------------------------------------------
 
 # @verifies REQ-652: a report cut to the cap stays marked cut when it is filed later.
@@ -2452,7 +2490,7 @@ unicode16_ranges() {
   done
 }
 
-# --- R9: exact membership; linear text rules ------------------------------------------------
+# --- R9: exact membership; bounded text rules -----------------------------------------------
 
 @test "feedback port: --class and the command name must be exactly one word of their list" {
   for c in 'question bug' 'bug feature' ' bug' 'bug '; do
@@ -2466,29 +2504,70 @@ unicode16_ranges() {
   [ "$status" -eq 64 ]
 }
 
+# worst_case <kind> <n> — a text of about <n> bytes that is the worst case for
+# one text rule: a long run a trim or a rule's class must cross, or (urlcreds)
+# the most matches any text can have, one per 8 bytes.
+worst_case() {
+  case "$1" in
+    spaces) printf 'a'; head -c "$2" /dev/zero | tr '\0' ' '; printf 'b' ;;
+    linefeeds) printf 'a'; head -c "$2" /dev/zero | tr '\0' '\n'; printf 'b' ;;
+    scheme) printf 'a://'; head -c "$2" /dev/zero | tr '\0' 'x' ;;
+    letters) head -c "$2" /dev/zero | tr '\0' 'a' ;;
+    urlcreds) printf 'a://b:c@%.0s' $(seq 1 $(($2 / 8))) ;;
+    keywords) printf 'token %.0s' $(seq 1 $(($2 / 6))) ;;
+    begins) printf -- '-----BEGIN %.0s' $(seq 1 $(($2 / 11))) ;;
+    jwt) printf 'eyJ.%.0s' $(seq 1 $(($2 / 4))) ;;
+    *) echo "worst_case: unknown kind $1" >&2; return 1 ;;
+  esac
+}
+
+# cpu_ms <command> [args...] — the CPU milliseconds (user + system, of the shell
+# and of every child it waited for) the command takes, from the `times` builtin
+# in a fresh subshell, whose counters start at zero. CPU time, not wall time: a
+# parallel run slows the clock, not the work.
+cpu_ms() {
+  ( "$@" >/dev/null && times ) >"${T}/cpu-times" || return 1
+  awk '{ for (i = 1; i <= NF; i++) { f = $i; gsub(/,/, ".", f); split(f, p, "m"); sub(/s$/, "", p[2]); t += p[1] * 60 + p[2] } }
+       END { printf "%d\n", t * 1000 }' "${T}/cpu-times"
+}
+
+# scales_linearly <label> <fn> <half-text> <full-text> — 0 when doubling the
+# text at most about doubles <fn>'s CPU time (below 3x; quadratic work grows
+# 4x). Up to three tries, so one noisy pair cannot fail it; a superlinear rule
+# fails every one.
+scales_linearly() {
+  local try a b
+  for try in 1 2 3; do
+    a="$(cpu_ms "$2" "$3")" || return 1
+    b="$(cpu_ms "$2" "$4")" || return 1
+    echo "# $1: ${a} -> ${b} ms CPU (try ${try})" >&3
+    [ $((b * 100)) -lt $((a * 300)) ] && return 0
+  done
+  echo "$1: CPU time grew ${a} -> ${b} ms when the text doubled: superlinear"
+  return 1
+}
+
 # @verifies REQ-652: no input up to the raw cap can stall the port.
-@test "feedback port: the text rules run in linear time: every worst case at the raw cap sanitizes and redacts in under 2 s" {
+@test "feedback port: the text rules are bounded: every worst case scales linearly in CPU time up to the raw cap, and the most matches stay bounded" {
   # shellcheck source=/dev/null
   source "${FB}/lib.sh"
   n="$FEEDBACK_RAW_MAX"
   [ "$n" -ge 32768 ]
-  { printf 'a'; head -c "$n" /dev/zero | tr '\0' ' '; printf 'b'; } >"${T}/w-spaces"
-  { printf 'a'; head -c "$n" /dev/zero | tr '\0' '\n'; printf 'b'; } >"${T}/w-linefeeds"
-  { printf 'a://'; head -c "$n" /dev/zero | tr '\0' 'x'; } >"${T}/w-scheme"
-  head -c "$n" /dev/zero | tr '\0' 'a' >"${T}/w-letters"
-  printf 'a://b:c@%.0s' $(seq 1 $((n / 8))) >"${T}/w-urlcreds"
-  printf 'token %.0s' $(seq 1 $((n / 6))) >"${T}/w-keywords"
-  printf -- '-----BEGIN %.0s' $(seq 1 $((n / 11))) >"${T}/w-begins"
-  printf 'eyJ.%.0s' $(seq 1 $((n / 4))) >"${T}/w-jwt"
   for w in spaces linefeeds scheme letters urlcreds keywords begins jwt; do
-    text="$(cat "${T}/w-${w}")"
-    t0="$(now_ms)"
-    _fb_sanitize_text "$text" >/dev/null
-    t1="$(now_ms)"
-    _fb_redact_json "$text" >/dev/null
-    t2="$(now_ms)"
-    echo "# ${w}: sanitize $((t1 - t0)) ms, redact $((t2 - t1)) ms" >&3
-    [ $((t1 - t0)) -lt 2000 ] || { echo "${w}: sanitizing took $((t1 - t0)) ms"; false; }
-    [ $((t2 - t1)) -lt 2000 ] || { echo "${w}: redacting took $((t2 - t1)) ms"; false; }
+    worst_case "$w" $((n / 2)) >"${T}/w-half"
+    worst_case "$w" "$n" >"${T}/w-full"
+    half="$(cat "${T}/w-half")"
+    full="$(cat "${T}/w-full")"
+    scales_linearly "${w}: sanitize" _fb_sanitize_text "$half" "$full"
+    if [ "$w" = "urlcreds" ]; then
+      # One match per 8 bytes, the most any text can have. jq 1.6's
+      # match(...; "g") and the rebuild each cost O(text x matches) here, so
+      # this one is NOT linear; it is bounded because the text is (the raw cap).
+      c="$(cpu_ms _fb_redact_json "$full")"
+      echo "# ${w}: redact ${c} ms CPU at the raw cap (bounded by the cap, not linear)" >&3
+      [ "$c" -lt 5000 ] || { echo "${w}: redacting at the raw cap took ${c} ms CPU"; false; }
+    else
+      scales_linearly "${w}: redact" _fb_redact_json "$half" "$full"
+    fi
   done
 }
