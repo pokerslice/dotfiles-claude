@@ -36,9 +36,18 @@ _feedback_adapter_destination() {
 
 # _feedback_adapter_preflight — 0 when the bundle directory exists and is
 # writable, or can be created. Mutates nothing (a dry run calls this too).
+# An existing bundle directory must be private (_fb_private_dir): in one that
+# others can write, they could plant a symlink where a bundle is about to be
+# written, or replace a bundle before the reporter files it.
 _feedback_adapter_preflight() {
   local d
   d="$(_fb_bundle_dir)"
+  if [ -e "$d" ] || [ -L "$d" ]; then
+    if ! _fb_private_dir "$d" bundle 2>/dev/null; then
+      printf 'the bundle directory %s is not a private directory of yours (owned by you, writable only by you)\n' "$(_fb_flatten "$d")"
+      return 1
+    fi
+  fi
   while [ ! -e "$d" ]; do
     d="$(dirname "$d")"
   done
@@ -58,6 +67,7 @@ _feedback_adapter_send() {
     echo "ERROR: cannot create the bundle directory $dir" >&2
     return 3
   fi
+  _fb_private_dir "$dir" bundle || return 3
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   path="${dir}/harness-feedback-${stamp}-${sha:0:12}.md"
   partial="${path}.partial.$$"

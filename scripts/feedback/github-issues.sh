@@ -26,7 +26,11 @@
 # not at all.
 #
 # The host is pinned to github.com on every call, so an inherited GH_HOST cannot
-# redirect a report to another server. gh is told never to prompt.
+# redirect a report to another server. gh is told never to prompt. The variables
+# that would hand gh another configuration (GH_CONFIG_DIR, XDG_CONFIG_HOME: a
+# hosts.yml carrying someone else's token, or aliases), another default
+# repository (GH_REPO) or HTTP tracing to the terminal (GH_DEBUG, DEBUG) are
+# removed too: gh reads the reporter's own login from its default location.
 #
 # When there is no intake, gh is missing or not signed in, or the create fails,
 # this adapter reports it and the PORT falls back to the bundle transport — the
@@ -44,6 +48,7 @@ FEEDBACK_INTAKE_GITHUB_REPO=""
 # _fb_gh <args> — gh as the reporter's stored login, pinned to github.com.
 _fb_gh() {
   env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
+      -u GH_CONFIG_DIR -u XDG_CONFIG_HOME -u GH_REPO -u GH_DEBUG -u DEBUG \
       GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 gh "$@"
 }
 
@@ -94,8 +99,10 @@ _feedback_adapter_send() {
   local title="$1" body="$2" out rc=0 url repo
   repo="$(_fb_intake_repo)" || { echo "ERROR: $repo" >&2; return 3; }
   local url_re="^https://github\\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/issues/[0-9]+$"
-  # Body on stdin (--body-file -): no temporary file, and the text never
-  # becomes an argv element anyone else on the machine can read.
+  # Body on stdin (--body-file -): no temporary file, and the body, which holds
+  # the whole report, never becomes an argv element anyone else on the machine
+  # can read. The title IS an argument (gh takes it no other way): one line, at
+  # most 72 characters of the text's first line, redacted like the rest.
   # The marker on the next line: this files on the harness's PUBLIC feedback
   # intake, never a work board, so it is not board access (validate-config.sh).
   out="$(printf '%s\n' "$body" | _fb_gh issue create --repo "github.com/${repo}" --title "$title" --body-file -)" || rc=$?  # board-port-access-ok: public feedback intake (AB#654)

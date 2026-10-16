@@ -42,6 +42,11 @@
 #
 # See docs/feedback-port.md for the full, versioned contract.
 
+# Every jq program in this file runs through _fb_jq (lib.sh), which shellcheck
+# does not recognise as jq: a $name inside one of those single-quoted programs
+# is a jq variable, never a shell expansion that was meant to happen.
+# shellcheck disable=SC2016
+
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "port.sh requires bash (run with bash or from a bash shell)" >&2
   exit 64
@@ -77,12 +82,12 @@ _fb_need_value() {
 # with the reasons on stderr.
 _fb_verify_payload() {
   local payload="$1" docs errors text derived_matched stored_matched stored_secret derived_secret="false"
-  docs="$(printf '%s\n' "$payload" | jq -s 'length' 2>/dev/null || true)"
+  docs="$(printf '%s\n' "$payload" | _fb_jq -s 'length' 2>/dev/null || true)"
   if [ "$docs" != "1" ]; then
     echo "ERROR: the report is not exactly one JSON document." >&2
     return 1
   fi
-  errors="$(printf '%s\n' "$payload" | jq -r -f "${FEEDBACK_PORT_DIR}/report-schema.jq" | jq -r '.[]' 2>/dev/null)" || {
+  errors="$(printf '%s\n' "$payload" | _fb_jq -r -f "${FEEDBACK_PORT_DIR}/report-schema.jq" | _fb_jq -r '.[]' 2>/dev/null)" || {
     echo "ERROR: the report could not be checked against the schema." >&2
     return 1
   }
@@ -91,21 +96,21 @@ _fb_verify_payload() {
     while IFS= read -r e; do echo "  - $(_fb_flatten "$e")" >&2; done <<<"$errors"
     return 1
   fi
-  text="$(printf '%s\n' "$payload" | jq -j '.text')"
+  text="$(printf '%s\n' "$payload" | _fb_jq -j '.text')"
   if [ "$(_fb_sanitize_text "$text")" != "$text" ]; then
     echo "ERROR: the report text is not in sanitized form; build reports with 'port.sh preview'." >&2
     return 1
   fi
   # The flags must be the ones the text actually produces: a hand-made report
   # cannot carry instruction-like text past the flag by setting it false.
-  derived_matched="$(_fb_instruction_matches "$text" | jq -R . | jq -cs .)"
-  stored_matched="$(printf '%s\n' "$payload" | jq -c '.flags.matched')"
+  derived_matched="$(_fb_instruction_matches "$text" | _fb_jq -R . | _fb_jq -cs .)"
+  stored_matched="$(printf '%s\n' "$payload" | _fb_jq -c '.flags.matched')"
   if [ "$derived_matched" != "$stored_matched" ]; then
     echo "ERROR: the report's flags do not match its text (text matches ${derived_matched}, report says ${stored_matched})." >&2
     return 1
   fi
   _fb_secret_like "$text" && derived_secret="true"
-  stored_secret="$(printf '%s\n' "$payload" | jq -r '.flags.secret_like')"
+  stored_secret="$(printf '%s\n' "$payload" | _fb_jq -r '.flags.secret_like')"
   if [ "$derived_secret" != "$stored_secret" ]; then
     echo "ERROR: the report's secret_like flag does not match its text." >&2
     return 1
@@ -210,7 +215,7 @@ _fb_public_intake() {
 
 # _fb_result — the machine-readable outcome of submit, on stdout.
 _fb_result() {
-  jq -cn --arg outcome "$1" --arg transport "$2" --arg requested "$3" \
+  _fb_jq -cn --arg outcome "$1" --arg transport "$2" --arg requested "$3" \
     --argjson substituted "$4" --argjson delivered "$5" --arg location "$6" --arg sha "$7" \
     '{outcome: $outcome, transport: $transport, requested: $requested,
       substituted: $substituted, delivered: $delivered,
@@ -236,10 +241,21 @@ _fb_delivery_instructions() {
   _fb_announce "  bash $(printf '%q' "$port") submit --payload $(printf '%q' "${1%.md}.json") --approve <the approval that preview prints>"
 }
 
+# _fb_bundle_field <json> <path-array> — one string field of a bundle's report,
+# or nothing when it is absent, not a string, or holds a control character
+# (which the shell would otherwise silently trim from its end). Never the text.
+_fb_bundle_field() {
+  printf '%s\n' "$1" | _fb_jq -r --argjson p "$2" \
+    'getpath($p) | strings | select(explode | all(. >= 32 and . != 127))'
+}
+
 # _fb_read_bundle <file> — the report a bundle carries, for preview
-# --from-bundle. Sets class, skill, phase, text and origin_json in the CALLER's
-# scope (preview's locals). Every field is validated again by preview exactly as
-# if it had been given as an argument; the text is sanitized again.
+# --from-bundle. Sets class, skill, phase, text, origin_json and
+# bundle_truncated in the CALLER's scope (preview's locals). Nothing in a bundle
+# is trusted: every field is validated again by preview exactly as if it had
+# been given as an argument, the text is sanitized, redacted and flagged again,
+# and the bundle's own flags count for nothing, except that a report already
+# cut to the cap stays marked truncated (its lost text is not coming back).
 _fb_read_bundle() {
   local f="$1" size start json mode value hex_re='^[0-9a-f]{64}$'
   local url_re='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(/[A-Za-z0-9._~-]+)+$'
@@ -254,26 +270,34 @@ _fb_read_bundle() {
   # quote one, but cannot follow the real one.
   start="$(awk '/^### Machine-readable report$/ { n = NR } END { print n + 0 }' "$f")"
   json="$(awk -v s="$start" 'NR > s && !b && /^```json$/ { b = 1; next } b && /^```$/ { exit } b { print }' "$f")"
-  if [ "$start" -eq 0 ] || [ "$(printf '%s\n' "$json" | jq -s 'length == 1 and (.[0] | type == "object")' 2>/dev/null)" != "true" ]; then
+  if [ "$start" -eq 0 ] || [ "$(printf '%s\n' "$json" | _fb_jq -s 'length == 1 and (.[0] | type == "object")' 2>/dev/null)" != "true" ]; then
     echo "ERROR: $(_fb_flatten "$f") carries no readable report." >&2; return 64
   fi
-  class="$(printf '%s\n' "$json" | jq -r '.class | strings')"
-  skill="$(printf '%s\n' "$json" | jq -r '.context.skill | strings')"
-  phase="$(printf '%s\n' "$json" | jq -r '.context.phase | strings')"
-  text="$(printf '%s\n' "$json" | jq -j '.text | strings')"
-  mode="$(printf '%s\n' "$json" | jq -r '.origin.mode? // "" | strings')"
-  value="$(printf '%s\n' "$json" | jq -r '.origin.value? // "" | strings')"
+  class="$(_fb_bundle_field "$json" '["class"]')"
+  skill="$(_fb_bundle_field "$json" '["context","skill"]')"
+  phase="$(_fb_bundle_field "$json" '["context","phase"]')"
+  text="$(printf '%s\n' "$json" | _fb_jq -j '.text | strings')"
+  bundle_truncated="$(printf '%s\n' "$json" | _fb_jq -r '.flags.truncated? | booleans')"
+  # The origin is null, or exactly {mode, value}; anything else is refused, not
+  # read as "no origin".
+  mode="$(printf '%s\n' "$json" | _fb_jq -r '
+    if .origin == null then "none"
+    elif (.origin | type) == "object" and (.origin | keys) == ["mode", "value"]
+         and (.origin.mode == "fingerprint" or .origin.mode == "url")
+    then .origin.mode
+    else "malformed" end')"
+  value="$(_fb_bundle_field "$json" '["origin","value"]')"
   case "$mode" in
-    "") origin_json="null" ;;
+    none) origin_json="null" ;;
     fingerprint)
       [[ "$value" =~ $hex_re ]] || { echo "ERROR: the bundle's origin fingerprint is malformed." >&2; return 64; }
-      origin_json="$(jq -cn --arg v "$value" '{mode: "fingerprint", value: $v}')" ;;
+      origin_json="$(_fb_jq -cn --arg v "$value" '{mode: "fingerprint", value: $v}')" ;;
     url)
-      if ! [[ "$value" =~ $url_re ]] || _fb_board_shaped_value "$value"; then
-        echo "ERROR: the bundle's origin is not a normalized, non-board host/path." >&2; return 64
+      if [ "${#value}" -gt "$FEEDBACK_ORIGIN_URL_MAX" ] || ! [[ "$value" =~ $url_re ]] || _fb_board_shaped_value "$value"; then
+        echo "ERROR: the bundle's origin is not a normalized, non-board host/path of at most ${FEEDBACK_ORIGIN_URL_MAX} characters." >&2; return 64
       fi
-      origin_json="$(jq -cn --arg v "$value" '{mode: "url", value: $v}')" ;;
-    *) echo "ERROR: the bundle's origin mode is unknown." >&2; return 64 ;;
+      origin_json="$(_fb_jq -cn --arg v "$value" '{mode: "url", value: $v}')" ;;
+    *) echo "ERROR: the bundle's origin is malformed (it must be null or exactly {mode, value})." >&2; return 64 ;;
   esac
 }
 
@@ -284,10 +308,10 @@ _fb_redact_until_clean() {
   local red kinds pass=0
   while :; do
     red="$(_fb_redact_json "$clean")" || return 1
-    kinds="$(printf '%s\n' "$red" | jq -c '.kinds')"
+    kinds="$(printf '%s\n' "$red" | _fb_jq -c '.kinds')"
     [ "$kinds" = "[]" ] && return 0
-    redacted="$(jq -cn --argjson a "$redacted" --argjson b "$kinds" '$a + $b | unique')"
-    clean="$(printf '%s\n' "$red" | jq -j '.text')"
+    redacted="$(_fb_jq -cn --argjson a "$redacted" --argjson b "$kinds" '$a + $b | unique')"
+    clean="$(printf '%s\n' "$red" | _fb_jq -j '.text')"
     clean="$(_fb_sanitize_text "$clean")" || return 1
     pass=$((pass + 1))
     if [ "$pass" -ge 5 ]; then
@@ -310,7 +334,7 @@ _fb_redact_until_clean() {
 # -----------------------------------------------------------------------------
 preview() {
   local class="" skill="" phase="" text="" text_set=0 text_file="" origin="none" origin_set=0
-  local out="" transport_arg="" from_bundle="" origin_json="null"
+  local out="" transport_arg="" from_bundle="" origin_json="null" bundle_truncated=""
   local usage="usage: preview (--class <c> --skill <s> --phase <p> (--text <t> | --text-file <f>) [--origin none|fingerprint|url] | --from-bundle <file>) [--transport <t>] --out <file>"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -337,10 +361,12 @@ preview() {
   fi
 
   local ident_re='^[a-z0-9][a-z0-9_-]{0,63}$'
-  case " $FEEDBACK_CLASSES " in
-    *" $class "*) [ -n "$class" ] || { echo "ERROR: --class is required ($FEEDBACK_CLASSES)" >&2; return 64; } ;;
-    *) echo "ERROR: --class must be one of: $FEEDBACK_CLASSES" >&2; return 64 ;;
-  esac
+  if [ -z "$class" ]; then
+    echo "ERROR: --class is required ($FEEDBACK_CLASSES)" >&2; return 64
+  fi
+  if ! _fb_word_in "$class" "$FEEDBACK_CLASSES"; then
+    echo "ERROR: --class must be exactly one of: $FEEDBACK_CLASSES" >&2; return 64
+  fi
   if ! [[ "$skill" =~ $ident_re ]]; then
     echo "ERROR: --skill must be a skill name matching ${ident_re}" >&2; return 64
   fi
@@ -379,7 +405,7 @@ preview() {
         fi
         if [ "$origin" = "fingerprint" ]; then
           fp="$(_fb_origin_fingerprint "$norm")" || return 3
-          origin_json="$(jq -cn --arg v "$fp" '{mode: "fingerprint", value: $v}')"
+          origin_json="$(_fb_jq -cn --arg v "$fp" '{mode: "fingerprint", value: $v}')"
         else
           # A work-board origin is a board coordinate: a report never carries
           # one. --origin fingerprint (a salted hash) is still available.
@@ -388,7 +414,11 @@ preview() {
             echo "       coordinate. Use --origin fingerprint, or omit --origin." >&2
             return 64
           fi
-          origin_json="$(jq -cn --arg v "$norm" '{mode: "url", value: $v}')"
+          if [ "${#norm}" -gt "$FEEDBACK_ORIGIN_URL_MAX" ]; then
+            echo "ERROR: the normalized origin is longer than ${FEEDBACK_ORIGIN_URL_MAX} characters; use --origin fingerprint, or omit --origin." >&2
+            return 64
+          fi
+          origin_json="$(_fb_jq -cn --arg v "$norm" '{mode: "url", value: $v}')"
         fi
         ;;
       *) echo "ERROR: --origin must be none, fingerprint or url" >&2; return 64 ;;
@@ -403,13 +433,16 @@ preview() {
   # only then derive the flags — from exactly the text that will be sent.
   # `truncated` is decided by length, before the cut, never by comparing texts.
   local clean redacted="[]" truncated="false" raw_bytes
+  # A bundle whose report was already cut stays marked cut: rebuilding it does
+  # not bring the lost text back. (Only ever true -> true; never the reverse.)
+  [ "$bundle_truncated" = "true" ] && truncated="true"
   raw_bytes="$(printf '%s' "$text" | wc -c | tr -d ' ')"
   if [ "${raw_bytes:-0}" -gt "$FEEDBACK_RAW_MAX" ]; then
     # Far longer than any report can be: cut the raw bytes, drop the partial
     # character the cut may leave (U+FFFD once jq has read it), and flag it.
     # (|| true: the writer takes SIGPIPE when head stops reading; pipefail.)
     text="$(printf '%s' "$text" | head -c "$FEEDBACK_RAW_MAX" || true)"
-    text="$(_fb_jq_text 'sub(([65533] | implode) + "+\\z"; "")' "$text")"
+    text="$(_fb_jq_text 'explode | fb_rtrim_cps([65533]) | implode' "$text")"
     truncated="true"
   fi
   clean="$(_fb_sanitize_text "$text")" || return 3
@@ -430,7 +463,7 @@ preview() {
   capped="$clean"
 
   local matched instruction_like="false" secret_like="false" non_ascii
-  matched="$(_fb_instruction_matches "$capped" | jq -R . | jq -cs .)"
+  matched="$(_fb_instruction_matches "$capped" | _fb_jq -R . | _fb_jq -cs .)"
   [ "$matched" = "[]" ] || instruction_like="true"
   _fb_secret_like "$capped" && secret_like="true"
   non_ascii="$(_fb_non_ascii_count "$capped")"
@@ -438,17 +471,18 @@ preview() {
   local version sha canon
   version="$(_fb_harness_version)"
   sha="$(_fb_harness_sha)"
-  canon="$(jq -cnS \
+  # The text goes in the environment, never on jq's argv (see _fb_jq_text).
+  canon="$(FB_TEXT="$capped" _fb_jq -cnS \
     --arg schema "$FEEDBACK_SCHEMA_ID" --arg version "$version" --arg sha "$sha" \
     --arg class "$class" --arg skill "$skill" --arg phase "$phase" \
-    --argjson origin "$origin_json" --arg text "$capped" \
+    --argjson origin "$origin_json" \
     --argjson matched "$matched" --argjson instruction_like "$instruction_like" \
     --argjson secret_like "$secret_like" --argjson truncated "$truncated" \
     --arg created_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{schema: $schema,
       harness: {version: $version, sha: (if $sha == "" then null else $sha end)},
       class: $class, context: {skill: $skill, phase: $phase},
-      origin: $origin, text: $text,
+      origin: $origin, text: $ENV.FB_TEXT,
       flags: {instruction_like: $instruction_like, matched: $matched,
               secret_like: $secret_like, truncated: $truncated},
       created_at: $created_at}')"
@@ -473,21 +507,22 @@ preview() {
 
   _fb_announce "destination: $(_fb_destination_text)"
   [ -z "$FB_ROUTE_NOTE" ] || _fb_announce "NOTE: ${FB_ROUTE_NOTE}; this report will be saved locally instead."
-  [ "$redacted" = "[]" ] || _fb_announce "NOTE: text resembling a credential was replaced by [redacted:<kind>] ($(printf '%s' "$redacted" | jq -r 'join(", ")')). Check the text below still says what you meant."
-  [ "$instruction_like" = "true" ] && _fb_announce "WARNING: the text contains instruction-like content ($(printf '%s' "$matched" | jq -r 'join(", ")')). It is flagged in the report and will be treated as data."
+  [ "$redacted" = "[]" ] || _fb_announce "NOTE: text resembling a credential was replaced by [redacted:<kind>] ($(printf '%s' "$redacted" | _fb_jq -r 'join(", ")')). Check the text below still says what you meant."
+  [ "$instruction_like" = "true" ] && _fb_announce "WARNING: the text contains instruction-like content ($(printf '%s' "$matched" | _fb_jq -r 'join(", ")')). It is flagged in the report and will be treated as data."
   [ "$non_ascii" = "0" ] || _fb_announce "NOTE: the text contains ${non_ascii} non-ASCII character(s); the machine-readable block shows each one as a \\u escape."
   [ "$truncated" = "true" ] && _fb_announce "NOTE: the text was cut to the ${FEEDBACK_TEXT_MAX}-character cap."
   _fb_announce "Nothing has been sent. The approval token is the 'approval' field of this command's output."
   _fb_announce "It names exactly this report AND this destination. The calling skill shows the reporter the"
   _fb_announce "destination, title and body, and passes the token to submit only on their approval."
 
-  jq -cn --arg approval "$approval" --arg destination "$FB_DEST" \
+  # Title and body carry the text: environment, not argv.
+  FB_TITLE="$title" FB_BODY="$body" _fb_jq -cn --arg approval "$approval" --arg destination "$FB_DEST" \
     --arg transport "$FB_TRANSPORT" --arg requested "$FB_REQUESTED" \
-    --arg file "$out" --arg title "$title" --arg body "$body" \
-    --argjson flags "$(printf '%s\n' "$canon" | jq -c '.flags')" \
+    --arg file "$out" \
+    --argjson flags "$(printf '%s\n' "$canon" | _fb_jq -c '.flags')" \
     --argjson redacted "$redacted" --argjson non_ascii "$non_ascii" \
     '{approval: $approval, destination: $destination, transport: $transport,
-      requested: $requested, payload_file: $file, title: $title, body: $body,
+      requested: $requested, payload_file: $file, title: $ENV.FB_TITLE, body: $ENV.FB_BODY,
       flags: $flags, redacted: $redacted, non_ascii: $non_ascii}'
 }
 
@@ -554,7 +589,7 @@ submit() {
   # caller retry with it and turn the gate into a formality.
   [ "$expected" = "$approve" ] || { echo "ERROR: refused: the approval token does not match this report and destination (${FB_DEST}). Nothing was sent. Preview the report again and obtain the reporter's approval of exactly what it shows." >&2; return 3; }  # falsify:approval-binding
 
-  canon="$(printf '%s\n' "$payload" | jq -cS . 2>/dev/null || true)"
+  canon="$(printf '%s\n' "$payload" | _fb_jq -cS . 2>/dev/null || true)"
   if [ "$canon" != "$payload" ]; then
     echo "ERROR: refused: the report is not in canonical form (build it with 'port.sh preview'). Nothing was sent." >&2
     return 3
@@ -566,7 +601,7 @@ submit() {
 
   # A report whose text resembles a credential never leaves the machine.
   # Preview redacts such text, so only a hand-made report reaches this.
-  if [ "$(printf '%s\n' "$payload" | jq -r '.flags.secret_like')" = "true" ]; then
+  if [ "$(printf '%s\n' "$payload" | _fb_jq -r '.flags.secret_like')" = "true" ]; then
     if [ "$FB_DELIVERY" = "remote" ]; then
       echo "ERROR: refused: the report text resembles a credential, and a remote transport never sends one." >&2
       echo "       Nothing was sent. Preview the text again (preview redacts credential-shaped spans)." >&2
@@ -698,7 +733,13 @@ transports() {
 # CLI dispatch — active only when executed. Dispatch or fail loudly.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   _cmd="${1:-}"; shift || true
-  if [ -n "$_cmd" ] && case " $_FEEDBACK_PUBLIC_FNS " in *" $_cmd "*) true ;; *) false ;; esac; then
+  # Exactly one word of the list, never a substring of it ("preview submit").
+  # Self-contained, not _fb_word_in: dispatch must not depend on the library.
+  _known=0
+  for _f in $_FEEDBACK_PUBLIC_FNS; do
+    [ "$_f" = "$_cmd" ] && _known=1
+  done
+  if [ -n "$_cmd" ] && [ "$_known" -eq 1 ]; then
     "$_cmd" "$@"
   else
     echo "usage: port.sh <command> [args...]" >&2

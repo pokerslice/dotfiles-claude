@@ -17,7 +17,9 @@
 # $-anchored name check.
 
 # The character rules shared with the sanitizer (fb_forbidden_cp), resolved
-# relative to this file.
+# relative to THIS file and nowhere else (an explicit search path replaces
+# jq's default one, which starts with the working directory). The port runs
+# this file through _fb_jq, which also keeps a $HOME/.jq out of it.
 include "text" {search: "./"};
 
 def keyset: ["schema", "harness", "class", "context", "origin", "text", "flags", "created_at"];
@@ -63,6 +65,8 @@ else
        elif $r.origin.mode == "url" then
          (if ($r.origin.value | type == "string" and test("\\A[a-z0-9]([a-z0-9.-]*[a-z0-9])?(/[A-Za-z0-9._~-]+)+\\z")) | not
             then "origin.value (url) must be a normalized host/path with no scheme, credential, port or query"
+          elif ($r.origin.value | length) > 200
+            then "origin.value (url) exceeds 200 characters"
           elif ($r.origin.value | test("dev\\.azure\\.com|\\.visualstudio\\.com"; "i"))
             then "origin.value (url) is a work-board host; a report never carries a board coordinate"
           else empty end)

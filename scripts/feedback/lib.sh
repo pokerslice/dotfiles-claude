@@ -7,7 +7,9 @@
 #
 # Everything here treats report text as untrusted DATA. Nothing in this file
 # evaluates, sources or interpolates it into a command; every jq program is fixed
-# text with values passed as --arg/--argjson; there is no eval. bash 3.2-safe.
+# text; report text reaches jq through its environment ($ENV), never as an
+# argument, and other values as --arg/--argjson; there is no eval. Every jq runs
+# through _fb_jq, so no file outside the harness can supply jq code. bash 3.2-safe.
 #
 # There is deliberately NO load-once guard. Sourcing twice only redefines the
 # same functions and constants. A guard keyed on anything the environment can
@@ -30,6 +32,9 @@ FEEDBACK_SCHEMA_ID="harness-feedback/1"
 FEEDBACK_TEXT_MAX=4000
 # shellcheck disable=SC2034  # read by the sourcing dispatcher, not by this file
 FEEDBACK_CLASSES="question bug feature friction"
+# The longest origin.value (url mode) a report may carry; the schema says the same.
+# shellcheck disable=SC2034  # read by the sourcing dispatcher, not by this file
+FEEDBACK_ORIGIN_URL_MAX=200
 
 # _fb_announce — something the reporter must see. Always stderr, so it never
 # contaminates an operation's machine-readable stdout.
@@ -55,21 +60,55 @@ _fb_flatten() {
     | LC_ALL=C sed $'s/\xc2[\x80-\x9f]/ /g'
 }
 
+# _fb_word_in <word> <list> — 0 when <word> is exactly one of the
+# space-separated words of <list>. Not a substring test: " $list " matching
+# *" $word "* would accept "question bug" as a member of "question bug feature".
+_fb_word_in() {
+  local w="${1-}" x
+  for x in ${2-}; do
+    [ "$x" = "$w" ] && return 0
+  done
+  return 1
+}
+
+# _fb_jq <jq args...> — the ONLY way this port runs jq. jq resolves modules from
+# the working directory before any -L path (jq 1.6 puts "." first), and loads
+# $HOME/.jq into every program it runs, where it can redefine builtins. Either
+# would let a file in the consuming project (or the reporter's own ~/.jq)
+# replace the harness's text rules or schema: a text.jq in the working
+# directory that redacts nothing. So jq runs from the port's own directory,
+# with HOME pointed there too (it holds no .jq). File arguments must be
+# absolute paths; report text goes through the environment (_fb_jq_text).
+_fb_jq() {
+  (
+    cd "$FEEDBACK_PORT_DIR" || exit 3
+    HOME="$FEEDBACK_PORT_DIR" exec jq "$@"
+  )
+}
+
 # The most raw input, in bytes, the port reads as report text. Far above what a
-# capped report can hold (4000 code points is at most 16000 bytes), and below
-# the 128 KiB a single argument may be on Linux, because text reaches jq as an
-# argument (see _fb_jq_text). Longer input is cut here and flagged truncated.
+# capped report can hold (4000 code points is at most 16000 bytes). Bounded so
+# the text can always reach jq: it travels as ONE environment string
+# (_fb_jq_text), and Linux caps a single argument or environment string at
+# 128 KiB (MAX_ARG_STRLEN). Redaction can expand text about 3x before the cap is
+# applied (the shortest url-credential match, "a://b:c@", 8 bytes, becomes the
+# 25-byte "[redacted:url-credential]"), so 32 KiB of raw input stays near
+# 100 KiB at worst. Longer input is cut here and flagged truncated.
 # shellcheck disable=SC2034  # read by the sourcing dispatcher, not by this file
-FEEDBACK_RAW_MAX=65536
+FEEDBACK_RAW_MAX=32768
 
 # _fb_jq_text <jq-program> <text> — run a fixed jq program, with the shared text
 # rules (text.jq) in scope, over the text as ONE string. Raw output, no newline.
-# The text is passed with --arg, never on stdin: jq 1.6 reading raw input (-R)
-# corrupts a multi-byte character that straddles its 4 KiB read buffer.
-# Passing through jq is also what normalizes the bytes: invalid UTF-8 becomes
-# U+FFFD, so everything after this sees well-formed code points.
+# The text is passed in the environment (FB_TEXT, read as $ENV.FB_TEXT): never
+# as an argument, which every user on the machine can read in the process
+# list, and never on stdin, because jq 1.6 reading raw input (-R) corrupts a
+# multi-byte character that straddles its 4 KiB read buffer. The module is
+# searched for ONLY in the port directory ({search: "./"} from _fb_jq's
+# working directory). Passing through jq is also what normalizes the bytes:
+# invalid UTF-8 becomes U+FFFD, so everything after this sees well-formed code
+# points.
 _fb_jq_text() {
-  jq -nj -L "$FEEDBACK_PORT_DIR" --arg t "${2-}" "include \"text\"; \$t | $1"
+  FB_TEXT="${2-}" _fb_jq -nj "include \"text\" {search: \"./\"}; \$ENV.FB_TEXT | $1"
 }
 
 # _fb_sanitize_pass <text> — one sanitizer pass:
@@ -269,17 +308,44 @@ _fb_state_dir() {
   printf '%s\n' "${FEEDBACK_STATE_DIR:-${HOME}/.claude/harness-feedback}"
 }
 
+# _fb_private_dir <dir> <what> — 0 when <dir> is a directory (not a symlink)
+# owned by the user, that no group or other user can write. In a directory
+# others can write, they can swap or plant entries: replace the salt between
+# its checks and its read, or plant a symlink where a bundle is about to be
+# written. Fails CLOSED: a permission check that cannot run is a refusal.
+_fb_private_dir() {
+  local d="${1-}" what="${2-}" loose
+  case "$d" in /*) ;; *) d="./${d}" ;; esac  # never a path find reads as an option
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then
+    echo "ERROR: the ${what} directory $(_fb_flatten "$d") is not a directory owned by you (or is a symlink); refusing to use it." >&2
+    return 1
+  fi
+  # -perm -mode: all of these bits. Group write or other write.
+  if ! loose="$(find "$d" -prune \( -perm -020 -o -perm -002 \) -print)"; then
+    echo "ERROR: cannot check the permissions of the ${what} directory $(_fb_flatten "$d"); refusing to use it." >&2
+    return 1
+  fi
+  if [ -n "$loose" ]; then
+    echo "ERROR: the ${what} directory $(_fb_flatten "$d") can be written by others; chmod 700 it." >&2
+    return 1
+  fi
+}
+
 # _fb_origin_salt — the per-machine salt for the origin fingerprint, created on
 # first opt-in use (directory 0700, file 0600). It never leaves this machine and
 # is never part of a report. On reuse it must still be a regular file of ours
 # that nobody else can read or write: a salt others can read lets them confirm
-# a guessed origin against a fingerprint.
+# a guessed origin against a fingerprint. Its directory must be private too
+# (_fb_private_dir): then nobody else can replace the file between the checks
+# below and the read, so checking the path and then reading it is race-free.
 _fb_origin_salt() {
   local dir f s perms re='^[0-9a-f]{64}$'
   dir="$(_fb_state_dir)"
+  case "$dir" in /*) ;; *) dir="./${dir}" ;; esac
   f="${dir}/origin-salt"
+  (umask 077 && mkdir -p "$dir") || return 1
+  _fb_private_dir "$dir" "harness-feedback state" || return 1
   if [ ! -e "$f" ] && [ ! -L "$f" ]; then
-    (umask 077 && mkdir -p "$dir") || return 1
     s="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     [[ "$s" =~ $re ]] || return 1
     # noclobber: if a concurrent run created it first, keep theirs.
@@ -290,8 +356,12 @@ _fb_origin_salt() {
     return 1
   fi
   # Any group or other permission bit (POSIX -perm -mode: all of these bits).
-  perms="$(find "$f" -prune \( -perm -040 -o -perm -020 -o -perm -010 \
-                              -o -perm -004 -o -perm -002 -o -perm -001 \) -print)"
+  # A find that fails is a refusal, never "no loose bits found".
+  if ! perms="$(find "$f" -prune \( -perm -040 -o -perm -020 -o -perm -010 \
+                                  -o -perm -004 -o -perm -002 -o -perm -001 \) -print)"; then
+    echo "ERROR: cannot check the permissions of origin salt $f; refusing to use it." >&2
+    return 1
+  fi
   if [ -n "$perms" ]; then
     echo "ERROR: origin salt $f can be read or written by others; chmod 600 it, or remove it to regenerate." >&2
     return 1
@@ -318,10 +388,12 @@ _fb_origin_fingerprint() {
 # -----------------------------------------------------------------------------
 # Rendering — ONE function for every transport, so what the reporter is shown in
 # preview is byte-for-byte what a transport sends. Fixed jq program; the report
-# arrives on stdin, the canonical payload text as --arg.
+# arrives on stdin, and the ASCII-escaped canonical payload, which carries the
+# report text, in the environment (FB_CANON), never as an argument.
 # -----------------------------------------------------------------------------
 # shellcheck disable=SC2016  # a jq program: $part/$canon/$l are jq variables, not shell
 _FB_RENDER_JQ='
+$ENV.FB_CANON as $canon |
 def fence:
   ([.text | scan("`+") | length] | max // 0) as $m
   | [range(0; ([$m + 1, 3] | max))] | map("`") | join("");
@@ -361,8 +433,8 @@ end
 # homoglyph or any other surviving non-ASCII character is visible in it.
 _fb_render() {
   local ascii
-  ascii="$(printf '%s\n' "$2" | jq -acS .)" || return 1
-  printf '%s\n' "$2" | jq -r --arg part "$1" --arg canon "$ascii" "$_FB_RENDER_JQ"
+  ascii="$(printf '%s\n' "$2" | _fb_jq -acS .)" || return 1
+  printf '%s\n' "$2" | FB_CANON="$ascii" _fb_jq -r --arg part "$1" "$_FB_RENDER_JQ"
 }
 
 # -----------------------------------------------------------------------------

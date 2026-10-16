@@ -128,10 +128,16 @@ token minted for one transport does not carry over to another, so preview and
 submit take the same `--transport`.
 
 `preview --from-bundle <file>` rebuilds a report from a bundle the port wrote
-(class, skill, phase, text and origin; a fresh harness version and timestamp),
-validating each field as if it had been given as an argument and sanitizing the
-text again. It is how a kept bundle is filed later, with a fresh approval for
-the destination that exists then.
+(class, skill, phase, text and origin; a fresh harness version and timestamp).
+It is how a kept bundle is filed later, with a fresh approval for the
+destination that exists then. Nothing in a bundle is trusted: a file larger than
+256 KiB is not read; the report comes from the **last** machine-readable block
+(the text, which comes first, may quote one); each field is validated as if it
+had been given as an argument (a field holding a control character is
+refused); the origin must be `null` or exactly `{mode, value}` and pass the
+same checks as at preview; and the text is sanitized, redacted and flagged
+again, whatever flags the bundle claims. The one flag carried over is
+`truncated: true`: a report already cut to the cap stays marked cut.
 
 `payload_sha256` in submit's result is the sha256 of the payload file alone; it
 names the report, and the bundle file name carries its first 12 characters.
@@ -186,10 +192,10 @@ otherwise. `validate_payload` runs it, then the checks a schema cannot express
 | `schema` | string | exactly `harness-feedback/1` |
 | `harness.version` | string | `git describe --tags --always` of the harness checkout; `unknown` if unreadable. `^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$` |
 | `harness.sha` | string \| null | the harness commit, 40 lowercase hex characters; `null` if unreadable |
-| `class` | string | `question` \| `bug` \| `feature` \| `friction` |
+| `class` | string | exactly one of `question` \| `bug` \| `feature` \| `friction` |
 | `context.skill` | string | the skill the report is about, `^[a-z0-9][a-z0-9_-]{0,63}$` |
 | `context.phase` | string | the phase within it, same pattern |
-| `origin` | null \| object | `null` unless the reporter opts in; see [Origin](#origin-opt-in) |
+| `origin` | null \| object | `null` unless the reporter opts in; see [Origin](#origin-opt-in). A `url` value is at most 200 characters |
 | `text` | string | the reporter's words, sanitized, 1 to 4000 code points |
 | `flags.instruction_like` | boolean | true exactly when `flags.matched` is non-empty |
 | `flags.matched` | array | names of the instruction-like patterns the text matches |
@@ -255,15 +261,31 @@ regex character classes, and the schema forbids exactly the set it changes
   LS/PS (U+2028/U+2029) and every non-ASCII space (U+00A0, U+1680,
   U+2000–U+200A, U+202F, U+205F, U+3000) become one ASCII space, so
   `ignore<NBSP>previous instructions` reads as what it is.
-- Removed: every other C0 control (ESC and CR included) and DEL; the bidi
-  controls (ALM, LRM/RLM, U+202A–U+202E, the isolates U+2066–U+2069), so text
-  cannot render in an order different from its bytes; and the invisible and
-  format characters: U+00AD, U+034F, U+115F–U+1160, U+17B4–U+17B5,
-  U+180B–U+180F, U+200B–U+200F, U+2060–U+206F, U+3164, U+FE00–U+FE0F, U+FEFF,
-  U+FFA0, U+FFF0–U+FFFB, U+1D173–U+1D17A, the tag block U+E0000–U+E0FFF,
-  private use (U+E000–U+F8FF, U+F0000–U+10FFFF) and the noncharacters
-  (U+FDD0–U+FDEF and U+xFFFE/U+xFFFF in every plane). Nothing can reach a report
-  unseen.
+- The blank symbols U+2800 (braille pattern blank) and U+1D159 (musical null
+  notehead), which render as an empty cell, also become one space.
+- Removed: every other C0 control (ESC and CR included) and DEL, and, as of
+  **Unicode 16.0**, every code point that is
+  - a format character (General_Category `Cf`): the bidi controls (ALM, LRM/RLM,
+    U+202A–U+202E, the isolates U+2066–U+2069), so text cannot render in an
+    order different from its bytes; the zero-width characters and BOM; the tag
+    characters; the Arabic, Syriac and Kaithi number and abbreviation signs
+    (U+0600–U+0605, U+06DD, U+070F, U+0890–U+0891, U+08E2, U+110BD, U+110CD);
+    the Egyptian hieroglyph format controls U+13430–U+1343F; the shorthand
+    format controls U+1BCA0–U+1BCA3; the musical format controls
+    U+1D173–U+1D17A;
+  - `Default_Ignorable_Code_Point`: additionally U+034F, the Hangul fillers
+    (U+115F–U+1160, U+3164, U+FFA0), U+17B4–U+17B5, the variation selectors
+    (U+180B–U+180F, U+FE00–U+FE0F, U+E0100–U+E01EF) and the reserved ignorable
+    ranges (U+2065, U+FFF0–U+FFF8, U+E0000–U+E0FFF);
+  - private use (`Co`: U+E000–U+F8FF, U+F0000–U+10FFFF), or a noncharacter
+    (U+FDD0–U+FDEF and U+xFFFE/U+xFFFF in every plane).
+
+  The suite enumerates every one of those code points (and every `Zs`, `Zl`,
+  `Zp` and C0/C1 control) from a fixed Unicode 16.0 range list and checks each
+  is removed or becomes one space. That is the claim, and its limit: a code
+  point assigned after Unicode 16.0, or an ordinary visible character that
+  merely looks like another (a homoglyph), is not removed. What survives is
+  counted and escaped instead (below).
 - **LF is kept**: a report is multi-line. Leading and trailing spaces and line
   feeds are trimmed.
 - The `<<<UNTRUSTED` / `UNTRUSTED>>>` framing, and any bare `<<<` or `>>>`, is
@@ -274,9 +296,16 @@ regex character classes, and the schema forbids exactly the set it changes
   repeats until the text stops changing. That fixed point is what lets submit
   refuse text that is not already sanitized.
 - Bytes are normalized on the way in: invalid UTF-8 becomes U+FFFD. Raw input
-  beyond 64 KiB is cut before anything else (and flagged truncated); the
+  beyond 32 KiB is cut before anything else (and flagged truncated); the
   sanitized text is then capped at 4000 code points. `flags.truncated` is set
-  by length, never by comparing texts.
+  by length, never by comparing texts. The 32 KiB bound exists because the
+  text reaches jq as one environment string, Linux caps a single argument or
+  environment string at 128 KiB, and redaction can expand text about 3x before
+  the cap applies (`a://b:c@`, 8 bytes, becomes the 25-byte
+  `[redacted:url-credential]`).
+- Every text rule runs in time linear in the text (the trims work on code
+  point indices, and every credential rule can start only at a fixed prefix or
+  at the start of a run). The suite times the worst cases at the 32 KiB cap.
 
 Whatever non-ASCII survives (an accented letter, or a homoglyph such as a
 Cyrillic `а`) is made visible: preview reports how many non-ASCII characters the
@@ -291,22 +320,44 @@ case-insensitive patterns: `ignore-instructions`, `role-reassignment`,
 `prompt-markup`, `delimiter-sequence`, `command-execution`, `approval-claim` and
 `exfiltration`. The names of the matches go in `flags.matched`, and the rendered
 report states the flag. The port does nothing with report text except encode
-it: no value is evaluated, every jq program is fixed text with values passed as
-`--arg`, and there is no `eval`. The patterns are a signal for the reader, not a
-filter. A miss is possible, and nothing depends on a pattern matching.
+it: no value is evaluated, every jq program is fixed text, and there is no
+`eval`. Report text reaches jq through its environment (`$ENV`), never as an
+argument, so it never appears in the process list where any user on the machine
+could read it; other values are passed as `--arg`. The patterns are a signal for
+the reader, not a filter. A miss is possible, and nothing depends on a pattern
+matching.
+
+**jq runs only the harness's code.** jq 1.6 looks for an included module in the
+working directory before any `-L` path, and loads `$HOME/.jq` into every
+program it runs, where it can redefine builtins. Either would let a file in the
+consuming project (a `text.jq` that redacts nothing) or a `~/.jq` replace the
+rules above. So every jq call in `scripts/feedback/` goes through `_fb_jq`
+(`lib.sh`), which runs jq from the port's own directory with `HOME` pointed
+there too, and the modules are included with an explicit
+`{search: "./"}`. The suite plants decoy modules in the working directory and a
+`~/.jq` and shows sanitization, redaction, the credential check and the schema
+still hold, and greps that no other jq call exists.
 
 ### Credentials in the text
 
 Preview **redacts** every span that resembles a credential before it shows
 anything or writes the payload, replacing it with `[redacted:<kind>]` and
 listing the kinds in `redacted`. The shapes (`fb_secret_rules` in `text.jq`):
-private-key blocks, URLs with an embedded password, `Bearer`/`Basic` values,
-JWTs, GitHub tokens (`ghp_`… and `github_pat_`…), Anthropic (`sk-ant-`) and
-OpenAI (`sk-`) keys, npm (`npm_`) and GitLab (`glpat-`) tokens, Google API keys
-(`AIza`), AWS access key ids, Slack tokens, Azure DevOps PATs (the 84-character
-and 52-character shapes), and any run of 40 or more letters and digits that
-mixes upper case, lower case and a digit. Pure hex (a commit sha, a sha256) is
-single-case and is never redacted.
+private-key blocks (including `… PRIVATE KEY BLOCK` PGP armour), URLs with an
+embedded password, Slack webhook URLs, `Bearer`/`Basic` values, JWTs, GitHub
+tokens (`ghp_`… and `github_pat_`…), Anthropic (`sk-ant-`) and OpenAI (`sk-`)
+keys, Stripe keys (`sk_live_`, `rk_live_`, and the `_test_` forms), Hugging
+Face (`hf_`), SendGrid (`SG.`), Google OAuth client secrets (`GOCSPX-`),
+DigitalOcean (`dop_v1_` and kin), Shopify (`shpat_` and kin) and age
+(`AGE-SECRET-KEY-1`) secrets, npm (`npm_`) and GitLab (`glpat-`) tokens, Google
+API keys (`AIza`), AWS access key ids, Slack tokens, Azure DevOps PATs (the
+84-character and 52-character shapes), an assignment of 8 or more non-space
+characters to `password`, `passwd`, `secret`, `token` or `api_key` (`:` or
+`=`, any case), and any run of 40 or more base64 characters (letters, digits,
+`+`, `/`) that mixes upper case, lower case and a digit. Pure hex (a commit sha,
+a sha256) is single-case and is never redacted. The last rule can also redact a
+long mixed-case path written without dots or dashes; the reporter sees every
+redaction at preview.
 
 `flags.secret_like` records whether the text still resembles a credential. A
 report from preview therefore never carries `secret_like: true`; only a
@@ -331,8 +382,11 @@ port, query, fragment and `.git` are removed and the host is lowercased, giving
   and `salt` is 32 random bytes created on first use at
   `${FEEDBACK_STATE_DIR:-~/.claude/harness-feedback}/origin-salt` (directory
   0700, file 0600), which never leaves the machine. On reuse the salt must
-  still be a regular file you own that nobody else can read or write; otherwise
-  preview refuses (exit `3`) rather than use it. The fingerprint is stable for
+  still be a regular file you own that nobody else can read or write, in a
+  directory (not a symlink) you own that no group or other user can write, so
+  nobody can swap the file between its checks and its read. Otherwise, or if
+  the permission check itself cannot run, preview refuses (exit `3`) rather
+  than use it. The fingerprint is stable for
   one origin on one machine, so the maintainer can group that reporter's
   reports. Without the salt it cannot be inverted, and a guessed URL cannot be
   confirmed against it. The same origin reported from two machines gives two
@@ -340,7 +394,8 @@ port, query, fragment and `.git` are removed and the host is lowercased, giving
 - `--origin url`: `{"mode": "url", "value": "host/owner/repo"}`. The normalized
   origin itself, sent only because the reporter explicitly chose it. A
   work-board origin (an Azure DevOps host) is refused (exit `64`): a report never
-  carries a board coordinate. `--origin fingerprint` remains available for it.
+  carries a board coordinate. So is a normalized origin longer than 200
+  characters. `--origin fingerprint` remains available for both.
 
 ## feedback.env
 
@@ -458,7 +513,10 @@ ASCII-escaped, in a `json` fence, so the intake can parse it back.
 
 Writes `harness-feedback-<UTC stamp>-<sha12>.md` in
 `${FEEDBACK_BUNDLE_DIR:-~/.claude/harness-feedback/outbox}` (a directory it
-creates is 0700, the file 0600). The file is a
+creates is 0700, the file 0600). An existing bundle directory must be one you
+own, not a symlink, that no group or other user can write; otherwise preflight
+reports it and send refuses (exit `3`), because in a shared directory someone
+could plant a symlink where the bundle is about to be written. The file is a
 `<!-- harness-feedback-bundle/1 -->` line, a `Title:` line, and the body exactly
 as `github-issues` would post it. It is written beside its final name and
 renamed into place. It needs no network, identity or configuration, which is
@@ -484,9 +542,14 @@ against the [pinned intake](#destination-pinned-by-the-harness), as **the
 reporter's own stored `gh` login**. `gh` runs with `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` removed from its
 environment, so a token exported into a consuming environment is never what
-files a report. The body goes on stdin (no temporary file, no argv exposure),
-the host is pinned to `github.com` on every call, and gh is told never to
-prompt. There is no harness-shipped token, so a report is filed as the person
+files a report. `GH_CONFIG_DIR` and `XDG_CONFIG_HOME` are removed too, so gh
+reads the reporter's own login from its default location and never a
+configuration the environment points at, as are `GH_REPO`, `GH_DEBUG` and
+`DEBUG`. The body, which holds the whole report, goes on stdin (no temporary
+file, never an argument). The title is an argument, since gh takes it no other
+way: one line, at most 72 characters of the text's first line, redacted like
+the rest. The host is pinned to `github.com` on every call, and gh is told
+never to prompt. There is no harness-shipped token, so a report is filed as the person
 who approved it, or not at all. It is PERFORMED only when gh exits `0` **and**
 returns an issue URL.
 

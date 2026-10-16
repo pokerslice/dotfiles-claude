@@ -53,10 +53,7 @@ _fb_cfg_reject() {
 
 # _fb_destination_key <key> — 0 for a key that would choose where reports go.
 _fb_destination_key() {
-  case " $FEEDBACK_DESTINATION_KEYS " in
-    *" ${1-} "*) return 0 ;;
-  esac
-  return 1
+  _fb_word_in "${1-}" "$FEEDBACK_DESTINATION_KEYS"
 }
 
 # feedback_resolve_config — print the config path, or nothing when there is
@@ -128,15 +125,14 @@ feedback_parse_config() {
     if _fb_credential_shaped_value "$val"; then _fb_cfg_reject "$label" "$n" "the value of '$key' is credential-shaped. No credential is ever stored in feedback.env."; return 65; fi  # falsify:credential-value
     if _fb_destination_key "$key"; then _fb_cfg_reject "$label" "$n" "sets '$key'. Where a report goes is pinned by the harness, not chosen by a project: feedback.env may only set FEEDBACK_TRANSPORT. Remove the line."; return 65; fi  # falsify:destination-key
 
-    case " $FEEDBACK_ALLOWED_KEYS " in
-      *" $key "*) ;;
-      *) _fb_cfg_reject "$label" "$n" "sets unknown key '$key'. Accepted keys: $FEEDBACK_ALLOWED_KEYS"
-         return 65 ;;
-    esac
-    case "$seen" in
-      *" $key "*) _fb_cfg_reject "$label" "$n" "sets '$key' a second time; a declaration that says two things is not a declaration."
-                  return 65 ;;
-    esac
+    if ! _fb_word_in "$key" "$FEEDBACK_ALLOWED_KEYS"; then
+      _fb_cfg_reject "$label" "$n" "sets unknown key '$key'. Accepted keys: $FEEDBACK_ALLOWED_KEYS"
+      return 65
+    fi
+    if _fb_word_in "$key" "$seen"; then
+      _fb_cfg_reject "$label" "$n" "sets '$key' a second time; a declaration that says two things is not a declaration."
+      return 65
+    fi
     seen="${seen}${key} "
 
     printf -v "$key" '%s' "$val"
