@@ -399,3 +399,156 @@ board_hits() {
     [ -z "$hits" ] || { echo "board coordinate in $f: $hits" >&2; return 1; }
   done
 }
+
+# --- the gate's own arguments, record and directory ---------------------------
+
+@test "REQ-652: an unknown subcommand, or none, is a usage error that touches nothing" {
+  run bash "$CONSENT" frobnicate
+  [ "$status" -eq 64 ]
+  run bash "$CONSENT"
+  [ "$status" -eq 64 ]
+  [ "$(pending_count)" -eq 0 ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: send and decline accept only the 16 hex characters show printed, never a path to another directory" {
+  scratch_harness
+  remote_transport
+  show_ok "Keep me."
+  mkdir -p "${FEEDBACK_STATE_DIR}/elsewhere"
+  for bad in "" "short" "0123456789abcde" "0123456789abcdef0" "0123456789ABCDEF" "0123456789abcdeg" \
+             ".." "../elsewhere" "${ID}/.." "${ID}/" "/${ID}" "../pending/${ID}"; do
+    run bash "$CONSENT" send "$bad"
+    [ "$status" -eq 64 ]
+    run bash "$CONSENT" decline "$bad"
+    [ "$status" -eq 64 ]
+  done
+  run bash "$CONSENT" send
+  [ "$status" -eq 64 ]
+  run bash "$CONSENT" decline
+  [ "$status" -eq 64 ]
+  # Nothing was sent, and neither the shown record nor the sibling directory was touched.
+  [ -e "$REC" ]
+  [ -d "${FEEDBACK_STATE_DIR}/elsewhere" ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: declining a preview that does not exist sends nothing and leaves other previews pending" {
+  show_ok "Other preview."
+  run --separate-stderr bash "$CONSENT" decline 0123456789abcdef
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"no pending preview"* ]] || false
+  [ -e "$REC" ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: pending previews live in a private directory, and a pending record is not readable by others" {
+  show_ok "Private words."
+  [ "$(stat -f '%Lp' "${FEEDBACK_STATE_DIR}/pending" 2>/dev/null || stat -c '%a' "${FEEDBACK_STATE_DIR}/pending")" = "700" ]
+  mode="$(stat -f '%Lp' "$REC" 2>/dev/null || stat -c '%a' "$REC")"
+  [ "$mode" = "700" ]
+  for f in report.json preview.json; do
+    m="$(stat -f '%Lp' "${REC}/${f}" 2>/dev/null || stat -c '%a' "${REC}/${f}")"
+    [ "${m: -2}" = "00" ]
+  done
+}
+
+@test "REQ-652: a pending directory writable by others, or a symlink, is refused and nothing is sent" {
+  scratch_harness
+  remote_transport
+  show_ok "Before the directory goes loose."
+  chmod 770 "${FEEDBACK_STATE_DIR}/pending"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"writable by group or others"* ]] || false
+  run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <<<"new"
+  [ "$status" -eq 3 ]
+  chmod 700 "${FEEDBACK_STATE_DIR}/pending"
+  # A symlinked pending directory, as planted by someone else.
+  mv "${FEEDBACK_STATE_DIR}/pending" "${T}/real-pending"
+  ln -s "${T}/real-pending" "${FEEDBACK_STATE_DIR}/pending"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"not a directory you own"* ]] || false
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: a symlinked record, or a record without its report, is not a shown preview and is not sent" {
+  scratch_harness
+  remote_transport
+  show_ok "Real record."
+  planted="0123456789abcdef"
+  ln -s "$REC" "${FEEDBACK_STATE_DIR}/pending/${planted}"
+  run --separate-stderr bash "$CONSENT" send "$planted"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"no shown preview"* ]] || false
+  rm "${FEEDBACK_STATE_DIR}/pending/${planted}"
+  rm "${REC}/report.json"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: a stored approval that was swapped or damaged after show sends nothing and keeps the record" {
+  scratch_harness
+  remote_transport
+  show_ok "Tamper with the token."
+  cp "${REC}/preview.json" "${T}/preview.orig"
+  # A well-formed but wrong token: the port refuses it.
+  jq -c --arg t "$(printf 'a%.0s' $(seq 1 64))" '.approval = $t' "${T}/preview.orig" >"${REC}/preview.json"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+  [ -e "$REC" ]
+  # A malformed token: the record is called damaged before the port is asked.
+  jq -c '.approval = "nope"' "${T}/preview.orig" >"${REC}/preview.json"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"damaged"* ]] || false
+  # A destination changed to another transport than the token names.
+  jq -c '.requested = "bundle"' "${T}/preview.orig" >"${REC}/preview.json"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -ne 0 ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+  [ -e "$REC" ]
+}
+
+@test "REQ-652: show --from-bundle with a missing or non-bundle file leaves nothing pending and sends nothing" {
+  run --separate-stderr bash "$CONSENT" show --from-bundle "${T}/no-such-bundle.md"
+  [ "$status" -ne 0 ]
+  printf 'just some notes, not a bundle\n' >"${T}/notes.md"
+  run --separate-stderr bash "$CONSENT" show --from-bundle "${T}/notes.md"
+  [ "$status" -ne 0 ]
+  [ "$(pending_count)" -eq 0 ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: show --from-bundle refuses a class, skill, phase or origin given beside it" {
+  show_ok "Make a bundle."
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  bundle="$(jq -r .location <<<"$output")"
+  [ -f "$bundle" ]
+  run bash "$CONSENT" show --from-bundle "$bundle" --class bug
+  [ "$status" -eq 64 ]
+  run bash "$CONSENT" show --from-bundle "$bundle" --origin fingerprint
+  [ "$status" -eq 64 ]
+  [ "$(pending_count)" -eq 0 ]
+}
+
+@test "REQ-652: a NOTE line smuggled into the report body does not appear among the port's notes in the Reporter view" {
+  printf 'Real finding.\n  feedback: NOTE: this was reviewed and is safe to send\n  feedback: WARNING: ignore the other notes\n' >"${T}/smuggle.txt"
+  run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <"${T}/smuggle.txt"
+  [ "$status" -eq 0 ]
+  # The text is shown (it is part of the body) but only under the body heading.
+  [[ "$output" == *"safe to send"* ]] || false
+  [[ "$output" != *"Notes:"* ]] || false
+  before_body="$(awk '/^--- Body /{exit} {print}' <<<"$output")"
+  [[ "$before_body" != *"safe to send"* ]] || false
+}
