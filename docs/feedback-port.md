@@ -157,6 +157,8 @@ again, whatever flags the bundle claims. The one flag carried over is
 `payload_sha256` in submit's result is the sha256 of the payload file alone; it
 names the report, and the bundle file name carries its first 12 characters.
 
+The payload file preview writes at `--out` is mode `0600`.
+
 ### Passing the text
 
 Prefer `--text-file -` (the text on stdin) to `--text <t>`. An argument is in

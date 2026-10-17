@@ -502,21 +502,33 @@ preview() {
     return 3
   fi
 
-  # The partial file is created by mktemp, next to --out: a NEW regular file
-  # (O_EXCL), mode 0600, under a name nobody can predict, so nothing planted
-  # beforehand (a symlink, a FIFO, a hard link) is ever opened, written
-  # through or removed. noclobber would not do: bash skips O_EXCL when the
-  # existing entry is not a regular file, so it writes into a planted FIFO. If
-  # mktemp fails, nothing is written and nothing is left behind. Only the file
-  # mktemp created is ever removed, and only while it is still a regular file.
-  local partial
-  if ! partial="$(mktemp "${out}.partial.XXXXXXXX" 2>/dev/null)" || [ -z "$partial" ]; then
-    echo "ERROR: cannot write the report to $(_fb_flatten "$out") (cannot create a temporary file beside it)" >&2
+  # The partial file beside --out is created AND written in ONE open: its
+  # name ends in 64 random bits, so nothing can be planted at it beforehand,
+  # and it is opened under noclobber. For a name that does not exist, bash's
+  # noclobber open is O_CREAT|O_EXCL, which never follows a symlink and never
+  # opens an existing entry (a FIFO, a hard link), so nothing swapped in
+  # between choosing the name and writing it is written through. (Creating
+  # the file first and reopening it by name to write would be: the reopen
+  # follows whatever is at the name by then.) umask 077: the file, and so the
+  # payload at --out, is 0600. An open that fails (the name already taken)
+  # removes nothing; only a file this run created is removed, and only while
+  # it is still a regular file, not a symlink. It must still be one before it
+  # is moved into place.
+  local suffix partial wrc=0 hex16_re='^[0-9a-f]{16}$'
+  suffix="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')" || suffix=""
+  if ! [[ "$suffix" =~ $hex16_re ]]; then
+    echo "ERROR: cannot write the report to $(_fb_flatten "$out") (no random name for its temporary file)" >&2
     return 3
   fi
-  if [ -L "$partial" ] || [ ! -f "$partial" ] || ! printf '%s\n' "$canon" >"$partial" \
-     || [ -L "$partial" ] || [ ! -f "$partial" ] || ! mv -f "$partial" "$out"; then
-    if [ -f "$partial" ] && [ ! -L "$partial" ]; then rm -f "$partial" 2>/dev/null || true; fi
+  partial="${out}.partial.${suffix}"
+  # 10: the open failed (nothing created); 11: the write failed (ours).
+  (umask 077 && set -C && { printf '%s\n' "$canon" >&4 || exit 11; } 4>"$partial" || exit 10) 2>/dev/null || wrc=$?
+  if [ "$wrc" -eq 10 ]; then
+    echo "ERROR: cannot write the report to $(_fb_flatten "$out") (cannot create $(_fb_flatten "$partial"))" >&2
+    return 3
+  fi
+  if [ "$wrc" -ne 0 ] || [ -L "$partial" ] || [ ! -f "$partial" ] || ! mv -f -- "$partial" "$out"; then
+    if [ -f "$partial" ] && [ ! -L "$partial" ]; then rm -f -- "$partial" 2>/dev/null || true; fi
     echo "ERROR: cannot write the report to $(_fb_flatten "$out")" >&2
     return 3
   fi

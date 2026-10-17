@@ -169,7 +169,7 @@ path_without_gh() {
   local d="${T}/nogh" c p
   mkdir -p "$d"
   for c in bash env jq git shasum sha256sum awk sed tr grep od date mkdir mv cat rm cut \
-           dirname basename head tail wc sort cmp ls chmod find seq perl mktemp; do
+           dirname basename head tail wc sort cmp ls chmod find seq perl; do
     p="$(command -v "$c" 2>/dev/null || true)"
     case "$p" in /*) ln -sf "$p" "${d}/${c}" ;; esac
   done
@@ -348,7 +348,7 @@ local_adapter() {
   done
 }
 
-@test "feedback port: the port never evaluates, never sources its config, and never calls bare mktemp" {
+@test "feedback port: the port never evaluates, never sources its config, and never calls mktemp" {
   run grep -nE '(^|[^_[:alnum:]])eval[[:space:]]' "$FB"/*.sh
   [ "$status" -eq 1 ]
   # Every source statement names the port's own code: its library, its loader,
@@ -363,14 +363,10 @@ local_adapter() {
       *) echo "unexpected source: $s"; false ;;
     esac
   done <<<"$sources"
-  # mktemp only with an explicit template beside a named path (the partial
-  # report, beside --out); never bare, which would create it under $TMPDIR.
-  local tmpl_re='mktemp "\$\{[a-z_]+\}\.[a-z.]+XXXXXXXX"' m n=0
-  while IFS= read -r m; do
-    n=$((n + 1))
-    [[ "$m" =~ $tmpl_re ]] || { echo "bare or untemplated mktemp: $m"; false; }
-  done < <(grep -hE '(^|[^_[:alnum:]])mktemp([^_[:alnum:]]|$)' "$FB"/*.sh | grep -vE '^[[:space:]]*#')
-  [ "$n" -eq 1 ] || { echo "expected exactly the one templated mktemp, found ${n}"; false; }
+  # No mktemp at all, $(mktemp) included: it creates a file and closes it, so
+  # writing it means reopening it by name (see the partial report in preview).
+  run grep -nE '(^|[^_[:alnum:]])mktemp([^_[:alnum:]]|$)' "$FB"/*.sh
+  [ "$status" -eq 1 ] || { echo "mktemp in the port: $output"; false; }
 }
 
 # @verifies REQ-652: a hostile file in the working directory is never read as an adapter declaration.
@@ -2422,6 +2418,8 @@ partials_left() {
     plant_then_preview "${T}/o/r.json" sh -c 'ln -s "$1" "$PARTIAL"' _ "$tgt"
     [ "$status" -eq 0 ] || { echo "${kind}: exit ${status}: ${stderr}"; false; }
     [ -f "${T}/o/r.json" ] && [ ! -L "${T}/o/r.json" ] || { echo "${kind}: no regular report at --out"; false; }
+    # shellcheck disable=SC2012  # one known file's mode
+    [ "$(ls -l "${T}/o/r.json" | cut -c1-10)" = "-rw-------" ] || { echo "${kind}: the payload is not 0600"; false; }
     run bash "$PORT" validate_payload "${T}/o/r.json"
     [ "$status" -eq 0 ]
     [ "$(cat "${T}/target")" = "precious" ] || { echo "${kind}: the link's target was written"; false; }
@@ -2484,17 +2482,53 @@ partials_left() {
   done
 }
 
-# @verifies REQ-652: a partial file that cannot be created is a refusal that leaves nothing behind.
-@test "feedback port: when mktemp cannot create the partial report, preview fails closed and leaves nothing behind" {
-  mkdir -p "${T}/nomktemp" "${T}/o"
-  printf '#!/bin/sh\nexit 1\n' >"${T}/nomktemp/mktemp"
-  chmod +x "${T}/nomktemp/mktemp"
+# @verifies REQ-652: no swap in a writable --out directory can make preview write through a symlink.
+@test "feedback port: a racer swapping a symlink over every partial report it sees never gets preview to write the victim" {
+  mkdir -p "${T}/race"
+  printf 'victim: must never change\n' >"${T}/victim"
+  cp "${T}/victim" "${T}/victim.orig"
+  # The racer renames a symlink to the victim over every partial file that
+  # appears, until the stop file exists; alarm-bounded.
+  # shellcheck disable=SC2016  # perl's own variables
+  printf '%s\n' 'alarm 300; my ($dir, $victim, $stop) = @ARGV; my $n = 0;' \
+    'until (-e $stop) { opendir(my $d, $dir) or next;' \
+    '  for my $e (readdir $d) { next unless $e =~ /\.partial\./; my $p = "$dir/$e"; next if -l $p;' \
+    '    my $t = "$dir/.swap.$$"; unlink $t; symlink($victim, $t) or next; rename($t, $p) and $n++ }' \
+    '  closedir $d }' \
+    'open(my $o, ">", "$stop.count") or exit 1; print $o "$n\n";' >"${T}/racer.pl"
+  perl "${T}/racer.pl" "${T}/race" "${T}/victim" "${T}/stop" </dev/null >/dev/null 2>&1 3>&- &
+  ok=0 refused=0
+  for i in $(seq 1 30); do
+    run --separate-stderr perl -e 'alarm 30; exec @ARGV' bash "$PORT" preview --class bug --skill a --phase b \
+      --text "race ${i}" --out "${T}/race/r.json"
+    case "$status" in
+      0) ok=$((ok + 1)) ;;
+      3) refused=$((refused + 1)) ;;
+      *) : >"${T}/stop"; echo "preview ${i}: exit ${status}: ${stderr}"; false ;;
+    esac
+    cmp -s "${T}/victim" "${T}/victim.orig" || { : >"${T}/stop"; echo "preview ${i} wrote the victim: $(head -c 200 "${T}/victim")"; false; }
+  done
+  : >"${T}/stop"
+  for _ in $(seq 1 100); do
+    [ -s "${T}/stop.count" ] && break
+    perl -MTime::HiRes=sleep -e 'sleep 0.1'
+  done
+  echo "# race: ${ok} landed, ${refused} refused, racer swapped $(cat "${T}/stop.count" 2>/dev/null || echo '?') partials" >&3
+  cmp -s "${T}/victim" "${T}/victim.orig"
+}
+
+# @verifies REQ-652: without a random name for the partial report, preview refuses and leaves nothing behind.
+@test "feedback port: when /dev/urandom yields nothing, preview fails closed: no report, nothing left behind" {
+  mkdir -p "${T}/noodbin" "${T}/o"
+  printf '#!/bin/sh\nexit 0\n' >"${T}/noodbin/od"
+  chmod +x "${T}/noodbin/od"
   # shellcheck disable=SC2031  # PATH is read here, never assigned in this test
-  run --separate-stderr env PATH="${T}/nomktemp:${PATH}" bash "$PORT" preview --class bug --skill a --phase b --text x --out "${T}/o/r.json"
+  run --separate-stderr env PATH="${T}/noodbin:${PATH}" bash "$PORT" preview --class bug --skill a --phase b --text x --out "${T}/o/r.json"
   [ "$status" -eq 3 ] || { echo "exit ${status}"; false; }
-  [[ "$stderr" == *"cannot write the report"* ]] || false
+  [[ "$stderr" == *"no random name"* ]] || false
   [ ! -e "${T}/o/r.json" ]
   [ -z "$(partials_left "${T}/o/r.json")" ]
+  [ -z "$(find "${T}/o" -mindepth 1)" ]
 }
 
 # --- R8: --from-bundle fidelity -------------------------------------------------------------
