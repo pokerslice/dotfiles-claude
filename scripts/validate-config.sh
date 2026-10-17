@@ -236,6 +236,19 @@ DENY
   # ships a path with no write protection at all. The tool-wide form
   # (Write(*), MultiEdit(*), …) is not a file-path rule and is unaffected.
   #
+  # Nor is a PARAMETER rule, which Claude Code does enforce: it splits the rule
+  # content on the first ':' into param:value and glob-matches the value
+  # against that tool-input field, skipping only the tool's own path field
+  # (file_path for Write, notebook_path for NotebookEdit). So Write(content:…)
+  # and NotebookEdit(cell_id:… | new_source:… | cell_type:… | edit_mode:…) are
+  # live rules and are not reported. The list is EXPLICIT and mirrors Claude
+  # Code's tool input schemas — a generic `ident:` pattern would also excuse a
+  # dead Windows-style Write(C:/…) or a dead Write(file_path:…). MultiEdit has
+  # none: its only non-path input, `edits`, is an array of objects, not a
+  # string a glob can match, so every MultiEdit(<content>) is reported.
+  # DEFERRED: AB#768 — Glob(path) is dead the same way (it maps to Read), but is
+  # excluded here because the remedy this check prints is Edit-only.
+  #
   # Every settings file the validator reads is checked, the example included —
   # a reader copies the example's deny list verbatim — and a missing one is a
   # FAIL, as in the hook-resolvability loop over the same files below.
@@ -245,8 +258,11 @@ DENY
   # below AND its own negative controls (the AB#535 lesson). Prints one
   # offending entry per line; empty output means none. It FAILS CLOSED: a file
   # jq cannot parse, a permissions value that is not an object, a deny/ask
-  # value that is not an array, or a non-string entry makes it exit non-zero
-  # rather than print nothing — "nothing printed" must only ever mean "clean".
+  # value that is present but not an array, or a non-string entry makes it exit
+  # non-zero rather than print nothing. Not every malformed shape is caught
+  # here: a deny/ask of false or null, and a 0-byte file, read as clean — the
+  # base's list-shape check above, the mirror check and the JSON gate backstop
+  # those.
   dead_path_rules() {
     jq -r '
       def rules($k):
@@ -255,7 +271,10 @@ DENY
         | if type == "string" then . else error("a permissions.\($k) entry is not a string") end;
       if (.permissions // {} | type) != "object" then error("permissions is not an object") else . end
       | rules("deny"), rules("ask")
-      | select(test("^(Write|MultiEdit|NotebookEdit)\\(.+\\)$") and (test("^[A-Za-z]+\\(\\*\\)$") | not))
+      | select(test("^(Write|MultiEdit|NotebookEdit)\\(.+\\)$"))
+      | select(test("^[A-Za-z]+\\(\\*\\)$") | not)
+      | select(test("^Write\\(content:") | not)
+      | select(test("^NotebookEdit\\((cell_id|new_source|cell_type|edit_mode):") | not)
     ' "$1" 2>/dev/null
   }
 
@@ -274,24 +293,34 @@ DENY
       echo "ok:   $settings_file has no dead path-scoped Write/MultiEdit/NotebookEdit(...) deny/ask rule"
     else
       while IFS= read -r hit; do
-        echo "FAIL: $settings_file has dead path-scoped rule $hit — Claude Code ignores ${hit%%(*}(path) in file-path checks; use Edit(${hit#*(} (covers all file-editing tools)"
+        # The remedy names the PATH: an explicit path-field prefix (the dead
+        # Write(file_path:<path>) / NotebookEdit(notebook_path:<path>) spelling)
+        # is dropped, since Edit(file_path:…) would be a parameter rule, not a
+        # path rule.
+        hit_path="${hit#*(}"
+        case "$hit_path" in
+          file_path:*|notebook_path:*) hit_path="${hit_path#*:}" ;;
+        esac
+        echo "FAIL: $settings_file has dead path-scoped rule $hit — Claude Code ignores ${hit%%(*}(path) in file-path checks; use Edit($hit_path (covers all file-editing tools)"
       done <<<"$dead_hits"
       fail=1
     fi
   done
 
   # Negative controls: prove dead_path_rules — the SAME function the check
-  # above calls — (1) reports exactly the dead rules in BOTH deny and ask while
-  # passing the tool-wide and Edit forms, and (2) fails closed on a string-typed
-  # list, using isolated mktemp fixtures — never a tracked settings file — so a
-  # concurrent validate-config.sh run can never observe them (the AB#544 lesson).
+  # above calls — (1) reports exactly the dead rules in BOTH deny and ask
+  # (Windows-style and file_path: spellings included) while passing the
+  # tool-wide, Edit and enforced-parameter forms, and (2) fails closed on a
+  # string-typed list, using isolated mktemp fixtures — never a tracked
+  # settings file — so a concurrent validate-config.sh run can never observe
+  # them (the AB#544 lesson).
   dead_neg_fixture="$(mktemp)"
-  printf '%s' '{"permissions":{"allow":["Write(*)"],"deny":["Write(*)","Edit(//**/.ssh/**)","Write(//**/.ssh/**)"],"ask":["Edit(//**/.aws/**)","MultiEdit(//**/.aws/**)","NotebookEdit(*)"]}}' >"$dead_neg_fixture"
-  dead_neg_want="$(printf '%s\n%s' 'Write(//**/.ssh/**)' 'MultiEdit(//**/.aws/**)')"
+  printf '%s' '{"permissions":{"allow":["Write(*)"],"deny":["Write(*)","Edit(//**/.ssh/**)","Write(//**/.ssh/**)","Write(content:AKIA*)","Write(file_path://x)","Write(C:/secrets/**)","NotebookEdit(edit_mode:delete)"],"ask":["Edit(//**/.aws/**)","MultiEdit(//**/.aws/**)","NotebookEdit(*)","NotebookEdit(cell_type:code)"]}}' >"$dead_neg_fixture"
+  dead_neg_want="$(printf '%s\n' 'Write(//**/.ssh/**)' 'Write(file_path://x)' 'Write(C:/secrets/**)' 'MultiEdit(//**/.aws/**)')"
   if dead_neg_got="$(dead_path_rules "$dead_neg_fixture")" && [ "$dead_neg_got" = "$dead_neg_want" ]; then
-    echo "ok:   negative control — dead_path_rules reports exactly a dead Write rule in deny and a dead MultiEdit rule in ask, passing the tool-wide and Edit forms, in an isolated mktemp fixture, confirming the dead-rule check above has teeth"
+    echo "ok:   negative control — dead_path_rules reports exactly the dead Write/file_path:/Windows-style rules in deny and a dead MultiEdit rule in ask, passing the tool-wide, Edit and enforced Write(content:)/NotebookEdit parameter forms, in an isolated mktemp fixture, confirming the dead-rule check above has teeth"
   else
-    echo "FAIL: negative control — dead_path_rules did not report exactly the fixture's two dead rules (deny and ask); the dead-rule check above cannot be trusted"
+    echo "FAIL: negative control — dead_path_rules did not report exactly the fixture's four dead rules (deny and ask) while passing its live ones; the dead-rule check above cannot be trusted"
     fail=1
   fi
   printf '%s' '{"permissions":{"deny":"Write(//**/.ssh/**)"}}' >"$dead_neg_fixture"

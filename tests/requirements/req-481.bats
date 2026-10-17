@@ -129,6 +129,25 @@ setup_v2_fixture() {
 }
 
 # @falsifies section:Shipped settings (home/settings.base.json)
+@test "REQ-481: validate-config.sh does not report an enforced NotebookEdit parameter deny rule as a dead path rule" {
+  # Claude Code enforces NotebookEdit(edit_mode:delete) against the tool's
+  # edit_mode input, so it is a live rule; flagging it would steer a maintainer
+  # to a dead Edit(edit_mode:delete) instead.
+  setup_v2_fixture
+  local ex="$V2_REPO/settings.example.json"
+  jq '.permissions.deny += ["NotebookEdit(edit_mode:delete)"]' "$ex" >"$ex.tmp" && mv "$ex.tmp" "$ex"
+  # Non-vacuous: the rule really is in the deny list the validator reads.
+  jq -e '.permissions.deny | index("NotebookEdit(edit_mode:delete)")' "$ex" >/dev/null
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  grep -qxF "ok:   settings.example.json has no dead path-scoped Write/MultiEdit/NotebookEdit(...) deny/ask rule" <<<"$output"
+  if grep -F "edit_mode:delete" <<<"$output" | grep -q '^FAIL'; then
+    return 1
+  fi
+}
+
+# @falsifies section:Shipped settings (home/settings.base.json)
 @test "REQ-481: validate-config.sh fails when the example settings file is missing, rather than skipping it" {
   setup_v2_fixture
   rm "$V2_REPO/settings.example.json"
@@ -153,7 +172,7 @@ setup_v2_fixture() {
     grep -qxF "ok:   $f has no dead path-scoped Write/MultiEdit/NotebookEdit(...) deny/ask rule" <<<"$output" \
       || { echo "no clean verdict for $f"; return 1; }
   done
-  grep -qF "ok:   negative control — dead_path_rules reports exactly a dead Write rule in deny" <<<"$output"
+  grep -qF "ok:   negative control — dead_path_rules reports exactly the dead Write/file_path:/Windows-style rules in deny" <<<"$output"
   grep -qF "ok:   negative control — dead_path_rules fails closed on a string-typed deny list" <<<"$output"
   if grep -E '^FAIL: .*(dead path-scoped|permissions\.(deny|ask) is not an array)' <<<"$output"; then
     return 1
