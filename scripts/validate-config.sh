@@ -247,7 +247,13 @@ DENY
   # none: its only non-path input, `edits`, is an array of objects, not a
   # string a glob can match, so every MultiEdit(<content>) is reported.
   # DEFERRED: AB#768 — Glob(path) is dead the same way (it maps to Read), but is
-  # excluded here because the remedy this check prints is Edit-only.
+  # excluded here because the remedy this check prints is Edit-only. Also
+  # deferred there (operator sign-off 2026-10-17): the param skip passes an
+  # empty value (Write(content:)), which Claude Code treats as dead — require a
+  # non-space value; live but exotic spellings are still flagged (fails safe):
+  # Write( content:x) / Write(content :x) (the key is trimmed), Write(_host:…),
+  # Write(device:…); no fixture exercises cell_id:/new_source:, and the
+  # file_path:/notebook_path: remedy strip has no output assertion.
   #
   # Every settings file the validator reads is checked, the example included —
   # a reader copies the example's deny list verbatim — and a missing one is a
