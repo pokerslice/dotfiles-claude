@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # consent.sh — the show-before-send gate of the /harness-feedback skill.
+# DEFERRED: AB#770 — CI's lint-shell.sh does not cover home/skills/**; shellcheck this file by hand until it does.
 #
 #   bash consent.sh show --class <c> --skill <s> --phase <p> \
 #        [--origin none|fingerprint|url] [--transport <local-transport>] <text-file

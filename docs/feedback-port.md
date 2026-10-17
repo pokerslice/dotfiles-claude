@@ -26,14 +26,15 @@ Ships:
   `github-issues` (the harness's public intake, filed as the reporter).
 - `templates/feedback.env.example`, plus the onboarding step that provisions
   `feedback.env` (`home/skills/onboard-project/SKILL.md`, step 6).
+- The `/harness-feedback` skill (`home/skills/harness-feedback/`), the calling
+  skill: its `consent.sh` is the consent gate in front of `submit` (see
+  [What the approval binds](#what-the-approval-binds-and-what-it-does-not)).
 
 Does **not** ship (tracked separately; nothing here claims them):
 
 - the public intake repository itself: AB#761. Until it exists the intake
   constant is empty, `github-issues` is unavailable, and every report is kept
   as a local bundle (see [Destination](#destination-pinned-by-the-harness));
-- the `/harness-feedback` skill that shows a reporter the preview and collects
-  their approval: AB#655;
 - the maintainer-side intake bridge and triage: AB#656;
 - projection of `scripts/feedback/` into `~/.claude/`. The port runs from the
   harness checkout.
@@ -101,11 +102,14 @@ strictly less exposure than what was approved.
 A missing or malformed `--approve` is a usage error (exit `64`).
 
 **What this does and does not prove.** The port sends only the exact bytes, to
-the exact destination, that the token names. It cannot see a person, so whether
-a human saw the report before approving is the calling skill's job: it is
-instructed, not enforced, here. REQ-652 scenario 3 ("nothing is sent without the
-reporter seeing the payload") is fully met only with AB#655. The token is not a
-secret and is not authentication.
+the exact destination, that the token names. It cannot see a person. The
+`/harness-feedback` skill's `home/skills/harness-feedback/consent.sh` is the
+consent gate: `show` prints the reporter the destination, title and body (never
+the token); `send <id>` submits only that shown preview, with its own token;
+`decline <id>` discards it without calling the port, so a declined report makes
+zero transport calls. It cannot enforce that a human typed the approval, nor
+stop an agent that calls `port.sh submit` directly: the token remains the hard
+boundary. The token is not a secret and is not authentication.
 
 ## Trust assumptions
 
@@ -164,8 +168,8 @@ The payload file preview writes at `--out` is mode `0600`.
 Prefer `--text-file -` (the text on stdin) to `--text <t>`. An argument is in
 the process list, readable by every user on the machine, for as long as preview
 runs; stdin is not. `--text` remains for a short, non-sensitive line typed by
-hand. The `/harness-feedback` skill (AB#655) must pass the reporter's text on
-stdin.
+hand. The `/harness-feedback` skill passes the reporter's text on stdin:
+`consent.sh show` accepts it no other way.
 
 ### Outcome vocabulary
 
