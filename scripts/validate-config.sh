@@ -144,7 +144,39 @@ else
     fi
   done
 
-  if [ "$(jq '.permissions.deny | length' "$base" 2>/dev/null || echo 0)" -gt 0 ]; then
+  # The checks below look entries up with jq's index(), which on a STRING does a
+  # substring search — so a deny/ask list collapsed into one string would still
+  # "contain" every required entry while Claude Code reads it as no list at all.
+  # Shape first, then content. permission_list_is_array <file> <key> — the
+  # SINGLE source of truth for that shape, used by both the real check below
+  # AND its own negative control (the AB#535 lesson). A file jq cannot parse,
+  # or a permissions value that is not an object, is not an array list either.
+  permission_list_is_array() {
+    jq -e --arg k "$2" '.permissions[$k] | type == "array"' "$1" >/dev/null 2>&1
+  }
+  for key in deny ask; do
+    if permission_list_is_array "$base" "$key"; then
+      echo "ok:   $base permissions.$key is an array"
+    else
+      echo "FAIL: $base permissions.$key is not an array (or the file does not parse) — the entry checks below would read a string as a substring match"
+      fail=1
+    fi
+  done
+
+  # Negative control: prove permission_list_is_array — the SAME function the
+  # check above calls — rejects a string-typed list and accepts an array one,
+  # using an isolated mktemp fixture (the AB#544 lesson).
+  shape_neg_fixture="$(mktemp)"
+  printf '%s' '{"permissions":{"deny":"Bash(sudo:*) Edit(//**/.ssh/**)","ask":["Bash(gh pr merge:*)"]}}' >"$shape_neg_fixture"
+  if ! permission_list_is_array "$shape_neg_fixture" deny && permission_list_is_array "$shape_neg_fixture" ask; then
+    echo "ok:   negative control — permission_list_is_array rejects a string-typed deny list and accepts an array ask list in an isolated mktemp fixture, confirming the list-shape check above has teeth"
+  else
+    echo "FAIL: negative control — permission_list_is_array misjudged a string-typed deny list or an array ask list; the list-shape check above cannot be trusted"
+    fail=1
+  fi
+  rm -f "$shape_neg_fixture"
+
+  if [ "$(jq '.permissions.deny | if type == "array" then length else 0 end' "$base" 2>/dev/null || echo 0)" -gt 0 ]; then
     echo "ok:   $base permissions.deny is non-empty"
   else
     echo "FAIL: $base permissions.deny is empty — the shipped config would deny nothing"
@@ -160,8 +192,9 @@ else
   # The write side of every path is ONE Edit(<path>) entry: Claude Code matches
   # only Edit(path) rules in its file-path permission checks, and an Edit rule
   # covers every file-editing tool (Write and MultiEdit included). A path-scoped
-  # Write(<path>) rule is ignored for those checks (AB#766), so none is listed
-  # here and the check after this list refuses one in any settings file.
+  # Write/MultiEdit/NotebookEdit(<path>) rule is ignored for those checks
+  # (AB#766), so none is listed here and the check after this list refuses one
+  # in any settings file.
   #
   # The three entries after .claude.json protect the governance layer's own
   # state: the generated settings.json (which wires the hooks up), the installed
@@ -195,50 +228,80 @@ Edit(//**/.claude/gate-log.jsonl)
 Edit(//**/.claude/gate-override.json)
 DENY
 
-  # A path-scoped Write(<path>) deny/ask rule is DEAD: Claude Code matches only
-  # Edit(path) rules in file-path checks (it says so at startup, once per such
-  # rule), so the entry protects nothing while reading as if it did. The
-  # failure mode is not the startup noise — it is a future change that adds
-  # Write(<new path>) ALONE, believing it denies writes there, and ships a path
-  # with no write protection at all. The path-less Write(*) in permissions.allow
-  # is a tool-level grant, not a file-path rule, and is unaffected.
+  # A path-scoped Write/MultiEdit/NotebookEdit(<path>) deny/ask rule is DEAD:
+  # Claude Code matches only Edit(path) rules in file-path checks (it says so at
+  # startup, once per such rule), so the entry protects nothing while reading as
+  # if it did. The failure mode is not the startup noise — it is a future change
+  # that adds Write(<new path>) ALONE, believing it denies writes there, and
+  # ships a path with no write protection at all. The tool-wide form
+  # (Write(*), MultiEdit(*), …) is not a file-path rule and is unaffected.
+  #
   # Every settings file the validator reads is checked, the example included —
-  # a reader copies the example's deny list verbatim.
-  # path_scoped_write_rules <file> — the SINGLE source of truth for "which
-  # deny/ask entries are path-scoped Write rules", used by both the real check
-  # below AND its own negative control (the AB#535 lesson). Prints one
-  # offending entry per line; empty output means none.
-  path_scoped_write_rules() {
-    jq -r '[(.permissions.deny // [])[], (.permissions.ask // [])[]]
-           | .[] | select(type == "string")
-           | select(test("^Write\\(.+\\)$") and . != "Write(*)")' "$1" 2>/dev/null
+  # a reader copies the example's deny list verbatim — and a missing one is a
+  # FAIL, as in the hook-resolvability loop over the same files below.
+  #
+  # dead_path_rules <file> — the SINGLE source of truth for "which deny/ask
+  # entries are dead path-scoped file-tool rules", used by both the real check
+  # below AND its own negative controls (the AB#535 lesson). Prints one
+  # offending entry per line; empty output means none. It FAILS CLOSED: a file
+  # jq cannot parse, a permissions value that is not an object, a deny/ask
+  # value that is not an array, or a non-string entry makes it exit non-zero
+  # rather than print nothing — "nothing printed" must only ever mean "clean".
+  dead_path_rules() {
+    jq -r '
+      def rules($k):
+        (.permissions[$k] // [])
+        | if type == "array" then .[] else error("permissions.\($k) is not an array") end
+        | if type == "string" then . else error("a permissions.\($k) entry is not a string") end;
+      if (.permissions // {} | type) != "object" then error("permissions is not an object") else . end
+      | rules("deny"), rules("ask")
+      | select(test("^(Write|MultiEdit|NotebookEdit)\\(.+\\)$") and (test("^[A-Za-z]+\\(\\*\\)$") | not))
+    ' "$1" 2>/dev/null
   }
+
   for settings_file in "$base" settings.json settings.example.json; do
-    [ -f "$settings_file" ] || continue
-    write_hits="$(path_scoped_write_rules "$settings_file")"
-    if [ -z "$write_hits" ]; then
-      echo "ok:   $settings_file has no path-scoped Write(...) deny/ask rule"
+    if [ ! -f "$settings_file" ]; then
+      echo "FAIL: $settings_file not found — cannot verify it carries no dead path-scoped rule"
+      fail=1
+      continue
+    fi
+    if ! dead_hits="$(dead_path_rules "$settings_file")"; then
+      echo "FAIL: $settings_file cannot be checked for dead path-scoped rules — it does not parse, or permissions / permissions.deny / permissions.ask is not an object / array of strings"
+      fail=1
+      continue
+    fi
+    if [ -z "$dead_hits" ]; then
+      echo "ok:   $settings_file has no dead path-scoped Write/MultiEdit/NotebookEdit(...) deny/ask rule"
     else
       while IFS= read -r hit; do
-        echo "FAIL: $settings_file has path-scoped Write(...) rule $hit — Claude Code ignores it for file-path checks; use Edit(${hit#Write(} (covers all file-editing tools)"
-      done <<<"$write_hits"
+        echo "FAIL: $settings_file has dead path-scoped rule $hit — Claude Code ignores ${hit%%(*}(path) in file-path checks; use Edit(${hit#*(} (covers all file-editing tools)"
+      done <<<"$dead_hits"
       fail=1
     fi
   done
 
-  # Negative control: prove path_scoped_write_rules — the SAME function the
-  # check above calls — reports a path-scoped Write rule and passes Write(*),
-  # using an isolated mktemp fixture — never a tracked settings file — so a
-  # concurrent validate-config.sh run can never observe it (the AB#544 lesson).
-  write_neg_fixture="$(mktemp)"
-  printf '%s' '{"permissions":{"allow":["Write(*)"],"deny":["Write(*)","Edit(//**/.ssh/**)"],"ask":["Write(//**/.ssh/**)"]}}' >"$write_neg_fixture"
-  if [ "$(path_scoped_write_rules "$write_neg_fixture")" = "Write(//**/.ssh/**)" ]; then
-    echo "ok:   negative control — path_scoped_write_rules catches a path-scoped Write rule and passes Write(*) in an isolated mktemp fixture, confirming the dead-Write-rule check above has teeth"
+  # Negative controls: prove dead_path_rules — the SAME function the check
+  # above calls — (1) reports exactly the dead rules in BOTH deny and ask while
+  # passing the tool-wide and Edit forms, and (2) fails closed on a string-typed
+  # list, using isolated mktemp fixtures — never a tracked settings file — so a
+  # concurrent validate-config.sh run can never observe them (the AB#544 lesson).
+  dead_neg_fixture="$(mktemp)"
+  printf '%s' '{"permissions":{"allow":["Write(*)"],"deny":["Write(*)","Edit(//**/.ssh/**)","Write(//**/.ssh/**)"],"ask":["Edit(//**/.aws/**)","MultiEdit(//**/.aws/**)","NotebookEdit(*)"]}}' >"$dead_neg_fixture"
+  dead_neg_want="$(printf '%s\n%s' 'Write(//**/.ssh/**)' 'MultiEdit(//**/.aws/**)')"
+  if dead_neg_got="$(dead_path_rules "$dead_neg_fixture")" && [ "$dead_neg_got" = "$dead_neg_want" ]; then
+    echo "ok:   negative control — dead_path_rules reports exactly a dead Write rule in deny and a dead MultiEdit rule in ask, passing the tool-wide and Edit forms, in an isolated mktemp fixture, confirming the dead-rule check above has teeth"
   else
-    echo "FAIL: negative control — path_scoped_write_rules did not report exactly the fixture's one path-scoped Write rule; the dead-Write-rule check above cannot be trusted"
+    echo "FAIL: negative control — dead_path_rules did not report exactly the fixture's two dead rules (deny and ask); the dead-rule check above cannot be trusted"
     fail=1
   fi
-  rm -f "$write_neg_fixture"
+  printf '%s' '{"permissions":{"deny":"Write(//**/.ssh/**)"}}' >"$dead_neg_fixture"
+  if dead_path_rules "$dead_neg_fixture" >/dev/null; then
+    echo "FAIL: negative control — dead_path_rules exited 0 on a string-typed deny list; the dead-rule check above fails open on a malformed list"
+    fail=1
+  else
+    echo "ok:   negative control — dead_path_rules fails closed on a string-typed deny list in an isolated mktemp fixture, confirming the dead-rule check above cannot pass a malformed list"
+  fi
+  rm -f "$dead_neg_fixture"
 
   while IFS= read -r want; do
     if jq -e --arg w "$want" '.permissions.ask | index($w)' "$base" >/dev/null 2>&1; then

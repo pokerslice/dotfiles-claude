@@ -1840,7 +1840,8 @@ mkproject_741() {
   # One ungated Edit of the generated settings.json, an installed hook, or the
   # evidence log would disable every gate here — and the log that would have
   # recorded it. One Edit(<path>) rule per path covers every file-editing tool
-  # (Write and MultiEdit included) — see the dead-Write-rule test below.
+  # (Write and MultiEdit included); validate-config.sh refuses the dead
+  # Write/MultiEdit/NotebookEdit(<path>) form (AB#766, tests in req-481.bats).
   for entry in \
     'Edit(//**/.claude/settings.json)' \
     'Edit(//**/.claude/hooks/**)' \
@@ -1848,22 +1849,6 @@ mkproject_741() {
   do
     run jq -e --arg e "$entry" '.permissions.deny | index($e)' "${REPO_ROOT}/home/settings.base.json"
     [ "$status" -eq 0 ] || { echo "missing deny entry: $entry"; return 1; }
-  done
-}
-
-@test "the shipped settings carry no path-scoped Write(...) deny or ask rule" {
-  # Claude Code matches only Edit(path) rules in file-path permission checks;
-  # a Write(<path>) rule is ignored there (AB#766), so one would read as a
-  # protection while protecting nothing. The path-less Write(*) grant in
-  # permissions.allow is a tool-level rule and is not what this is about.
-  local s hits
-  for s in "$REPO_ROOT/home/settings.base.json" "$REPO_ROOT/settings.json" "$REPO_ROOT/settings.example.json"; do
-    # Guard against a vacuous pass: the file must parse and have a deny list.
-    jq -e '.permissions.deny | type == "array" and length > 0' "$s" >/dev/null \
-      || { echo "no deny list in $s"; return 1; }
-    hits="$(jq -r '[(.permissions.deny // [])[], (.permissions.ask // [])[]]
-                   | .[] | select(test("^Write\\(.+\\)$") and . != "Write(*)")' "$s")"
-    [ -z "$hits" ] || { echo "$s carries dead Write rule(s): $hits"; return 1; }
   done
 }
 
