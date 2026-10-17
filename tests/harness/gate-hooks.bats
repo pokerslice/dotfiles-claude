@@ -1839,17 +1839,31 @@ mkproject_741() {
 @test "the shipped settings deny edit-tool writes to the governance layer's own state" {
   # One ungated Edit of the generated settings.json, an installed hook, or the
   # evidence log would disable every gate here — and the log that would have
-  # recorded it.
+  # recorded it. One Edit(<path>) rule per path covers every file-editing tool
+  # (Write and MultiEdit included) — see the dead-Write-rule test below.
   for entry in \
-    'Write(//**/.claude/settings.json)' \
     'Edit(//**/.claude/settings.json)' \
-    'Write(//**/.claude/hooks/**)' \
     'Edit(//**/.claude/hooks/**)' \
-    'Write(//**/.claude/gate-log.jsonl)' \
     'Edit(//**/.claude/gate-log.jsonl)'
   do
     run jq -e --arg e "$entry" '.permissions.deny | index($e)' "${REPO_ROOT}/home/settings.base.json"
     [ "$status" -eq 0 ] || { echo "missing deny entry: $entry"; return 1; }
+  done
+}
+
+@test "the shipped settings carry no path-scoped Write(...) deny or ask rule" {
+  # Claude Code matches only Edit(path) rules in file-path permission checks;
+  # a Write(<path>) rule is ignored there (AB#766), so one would read as a
+  # protection while protecting nothing. The path-less Write(*) grant in
+  # permissions.allow is a tool-level rule and is not what this is about.
+  local s hits
+  for s in "$REPO_ROOT/home/settings.base.json" "$REPO_ROOT/settings.json" "$REPO_ROOT/settings.example.json"; do
+    # Guard against a vacuous pass: the file must parse and have a deny list.
+    jq -e '.permissions.deny | type == "array" and length > 0' "$s" >/dev/null \
+      || { echo "no deny list in $s"; return 1; }
+    hits="$(jq -r '[(.permissions.deny // [])[], (.permissions.ask // [])[]]
+                   | .[] | select(test("^Write\\(.+\\)$") and . != "Write(*)")' "$s")"
+    [ -z "$hits" ] || { echo "$s carries dead Write rule(s): $hits"; return 1; }
   done
 }
 
@@ -2999,10 +3013,10 @@ CMDS
   [ "$n" -eq 10 ]
   [ ! -e "$(OVR)" ]
   run grep -c '"event":"deny"' "$LOG"; [ "$output" = "10" ]
-  # (2) the file tools are denied it, in the shipped base AND the mirror
+  # (2) the file tools are denied it, in the shipped base AND the mirror (one
+  # Edit(<path>) rule covers every file-editing tool, Write included)
   local s
   for s in "$REPO_ROOT/home/settings.base.json" "$REPO_ROOT/settings.json"; do
-    jq -e '.permissions.deny | index("Write(//**/.claude/gate-override.json)")' "$s" >/dev/null
     jq -e '.permissions.deny | index("Edit(//**/.claude/gate-override.json)")' "$s" >/dev/null
   done
   # (3) the OS sandbox grants sandboxed Bash no write under ~/.claude but the log

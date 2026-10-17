@@ -58,7 +58,7 @@ setup_file() {
     "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
     "scripts/governance-profile.sh" "templates/gate.json.example" \
     "docs/governance-profile.md" "tests/harness/governance-profile.bats" \
-    "home/settings.base.json" "settings.json" \
+    "home/settings.base.json" "settings.json" "settings.example.json" \
     "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
     "README.md"
   # The hook must arrive EXECUTABLE: validate-config.sh fails a shipped hook
@@ -98,6 +98,21 @@ setup_v2_fixture() {
 
   [ "$status" -ne 0 ]
   grep -qF "contains machine-local key 'model'" <<<"$output"
+}
+
+# @falsifies section:Shipped settings (home/settings.base.json)
+@test "REQ-481: validate-config.sh fails when settings.base.json carries a path-scoped Write deny rule" {
+  # AB#766: Claude Code ignores Write(<path>) in file-path checks — only
+  # Edit(path) rules match — so such a rule is a protection in name only.
+  setup_v2_fixture
+  local base="$V2_REPO/home/settings.base.json"
+  jq '.permissions.deny += ["Write(//**/.ssh/**)"]' "$base" >"$base.tmp" && mv "$base.tmp" "$base"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: home/settings.base.json has path-scoped Write(...) rule Write(//**/.ssh/**)" <<<"$output"
+  grep -qF "use Edit(//**/.ssh/**) (covers all file-editing tools)" <<<"$output"
 }
 
 # @falsifies section:Hooks are executable, syntactically valid and shellcheck-clean

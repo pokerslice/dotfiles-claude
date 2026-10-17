@@ -152,17 +152,24 @@ else
   fi
 
   # EVERY deny entry is enumerated, not a sample. A partial list meant the
-  # un-listed rules (all the Write/Edit sides of .ssh/.aws/.claude.json, and the
+  # un-listed rules (all the Edit sides of .ssh/.aws/.claude.json, and the
   # relative secrets.env rules) could be dropped silently while the gate stayed
-  # green — exfiltration is a Read problem, but tampering is a Write one and was
+  # green — exfiltration is a Read problem, but tampering is a write one and was
   # ungated. Add the entry here whenever you add it to the base.
   #
-  # The six entries after .claude.json protect the governance layer's own state: the generated
-  # settings.json (which wires the hooks up), the installed hooks themselves, and
-  # the evidence log. Without them a single ungated Edit disables every gate in
-  # this repo, and the log that would have recorded it. The final two keep the
-  # agent from minting its own single-use bypass of the runtime-currency gate
-  # (AB#698 / REQ-711) — the Operator creates that file, outside the agent.
+  # The write side of every path is ONE Edit(<path>) entry: Claude Code matches
+  # only Edit(path) rules in its file-path permission checks, and an Edit rule
+  # covers every file-editing tool (Write and MultiEdit included). A path-scoped
+  # Write(<path>) rule is ignored for those checks (AB#766), so none is listed
+  # here and the check after this list refuses one in any settings file.
+  #
+  # The three entries after .claude.json protect the governance layer's own
+  # state: the generated settings.json (which wires the hooks up), the installed
+  # hooks themselves, and the evidence log. Without them a single ungated Edit
+  # disables every gate in this repo, and the log that would have recorded it.
+  # The final one keeps the agent from minting its own single-use bypass of the
+  # runtime-currency gate (AB#698 / REQ-711) — the Operator creates that file,
+  # outside the agent.
   while IFS= read -r want; do
     if jq -e --arg w "$want" '.permissions.deny | index($w)' "$base" >/dev/null 2>&1; then
       echo "ok:   $base denies $want"
@@ -173,29 +180,65 @@ else
   done <<'DENY'
 Bash(sudo:*)
 Read(//**/.claude/secrets.env)
-Write(//**/.claude/secrets.env)
 Edit(//**/.claude/secrets.env)
 Read(secrets.env)
-Write(secrets.env)
 Edit(secrets.env)
 Read(//**/.ssh/**)
-Write(//**/.ssh/**)
 Edit(//**/.ssh/**)
 Read(//**/.aws/**)
-Write(//**/.aws/**)
 Edit(//**/.aws/**)
 Read(//**/.claude.json)
-Write(//**/.claude.json)
 Edit(//**/.claude.json)
-Write(//**/.claude/settings.json)
 Edit(//**/.claude/settings.json)
-Write(//**/.claude/hooks/**)
 Edit(//**/.claude/hooks/**)
-Write(//**/.claude/gate-log.jsonl)
 Edit(//**/.claude/gate-log.jsonl)
-Write(//**/.claude/gate-override.json)
 Edit(//**/.claude/gate-override.json)
 DENY
+
+  # A path-scoped Write(<path>) deny/ask rule is DEAD: Claude Code matches only
+  # Edit(path) rules in file-path checks (it says so at startup, once per such
+  # rule), so the entry protects nothing while reading as if it did. The
+  # failure mode is not the startup noise — it is a future change that adds
+  # Write(<new path>) ALONE, believing it denies writes there, and ships a path
+  # with no write protection at all. The path-less Write(*) in permissions.allow
+  # is a tool-level grant, not a file-path rule, and is unaffected.
+  # Every settings file the validator reads is checked, the example included —
+  # a reader copies the example's deny list verbatim.
+  # path_scoped_write_rules <file> — the SINGLE source of truth for "which
+  # deny/ask entries are path-scoped Write rules", used by both the real check
+  # below AND its own negative control (the AB#535 lesson). Prints one
+  # offending entry per line; empty output means none.
+  path_scoped_write_rules() {
+    jq -r '[(.permissions.deny // [])[], (.permissions.ask // [])[]]
+           | .[] | select(type == "string")
+           | select(test("^Write\\(.+\\)$") and . != "Write(*)")' "$1" 2>/dev/null
+  }
+  for settings_file in "$base" settings.json settings.example.json; do
+    [ -f "$settings_file" ] || continue
+    write_hits="$(path_scoped_write_rules "$settings_file")"
+    if [ -z "$write_hits" ]; then
+      echo "ok:   $settings_file has no path-scoped Write(...) deny/ask rule"
+    else
+      while IFS= read -r hit; do
+        echo "FAIL: $settings_file has path-scoped Write(...) rule $hit — Claude Code ignores it for file-path checks; use Edit(${hit#Write(} (covers all file-editing tools)"
+      done <<<"$write_hits"
+      fail=1
+    fi
+  done
+
+  # Negative control: prove path_scoped_write_rules — the SAME function the
+  # check above calls — reports a path-scoped Write rule and passes Write(*),
+  # using an isolated mktemp fixture — never a tracked settings file — so a
+  # concurrent validate-config.sh run can never observe it (the AB#544 lesson).
+  write_neg_fixture="$(mktemp)"
+  printf '%s' '{"permissions":{"allow":["Write(*)"],"deny":["Write(*)","Edit(//**/.ssh/**)"],"ask":["Write(//**/.ssh/**)"]}}' >"$write_neg_fixture"
+  if [ "$(path_scoped_write_rules "$write_neg_fixture")" = "Write(//**/.ssh/**)" ]; then
+    echo "ok:   negative control — path_scoped_write_rules catches a path-scoped Write rule and passes Write(*) in an isolated mktemp fixture, confirming the dead-Write-rule check above has teeth"
+  else
+    echo "FAIL: negative control — path_scoped_write_rules did not report exactly the fixture's one path-scoped Write rule; the dead-Write-rule check above cannot be trusted"
+    fail=1
+  fi
+  rm -f "$write_neg_fixture"
 
   while IFS= read -r want; do
     if jq -e --arg w "$want" '.permissions.ask | index($w)' "$base" >/dev/null 2>&1; then
