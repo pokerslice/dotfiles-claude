@@ -168,6 +168,32 @@ its own improvements.
 4. **Verify it landed:** `state=MERGED` is not proof — `git fetch origin` and grep
    a load-bearing line on `origin/main`; if absent, re-land onto `main`.
 
+## 6. Upstream routing: the repo's own board, or the harness
+
+A retro run in a **consuming repo** (any repo the harness is installed into)
+finds two kinds of thing, and they go to different places. First establish which
+repo this is:
+
+<!-- retro:route-probe:begin -->
+```sh
+top="$(git rev-parse --show-toplevel)"
+if [ -f "$top/scripts/feedback/port.sh" ] && [ -f "$top/home/skills/retro/SKILL.md" ]; then echo harness-repo; else echo consuming-repo; fi
+```
+<!-- retro:route-probe:end -->
+
+| The finding is about… | Route (`route:`) |
+|---|---|
+| **the product**: this repo's code, tests, CI, configuration, or its own `.claude/CLAUDE.md` | `product`: this repo's own board, through `/refine` and the repo's board port (its own `board.env`), or its `docs/exec-plan.md` when it has no board. The retro PR of § 5 carries only this repo's own meta files. |
+| **the harness**: a harness agent, skill, hook, gate, port or template, or the process it imposes | in a consuming repo, `harness-feedback`: one report per finding through **`/harness-feedback`** (the feedback port), with `class` from the finding, `--skill`/`--phase` from its `attributable_to`, and the operator as the Reporter who sees and approves each payload. In the harness repo itself (`harness-repo` above) it is a `product` finding: § 5 as usual. |
+
+A consuming repo never writes to the harness maintainer's board, and needs no
+access to it: the feedback port is the whole route, and the destination is the
+harness's own decision, never the consuming repo's. Never put a board
+coordinate (an organisation, a project, a board URL, from this repo or any
+other) in a feedback report, a `feedback.env`, or this retro's output. A harness
+finding that the operator declines to send is recorded with `route:
+harness-feedback (declined)`, not dropped and not moved onto the product board.
+
 ## Output contract
 
 ```retro
@@ -187,6 +213,7 @@ findings:
     mechanism:       gate | verification-step | process-step | accepted-risk
     change:          <the concrete gate/step, or the accepted risk + its reason>
     target:          <file the mechanism lands in, or "filed as AB#NNN">
+    route:           product | harness-feedback <outcome>   # § 6
 qa_health:    healthy | at-risk | unsound  (screenplay maturity L<n.n>)
 mechanisms_proposed: <count>   # 0 is a valid, honest outcome
 ```
