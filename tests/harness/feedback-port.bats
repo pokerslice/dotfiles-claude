@@ -1914,11 +1914,13 @@ isolation_hits() {
   tok="$(ghp_shaped)"
   pat="$(pat_shaped)"
   akia="$(printf 'AKIA%s' ABCDEFGHIJKLMNOP)"
+  # built at runtime, like akia: a contiguous PEM header literal trips gitleaks' private-key rule (AB#771)
+  pem="$(printf -- '-----BEGIN RSA %s KEY-----' PRIVATE)"
   n=0
   for line in "https://dev.azure.com/contoso/Harness" "contoso.visualstudio.com" \
               "AZDO_ORG=contoso" "BOARD_PLATFORM=azuredevops" "GITHUB_PROJECT_ID=abc" \
               "PVT_kwDOABCD1234" "/_apis/wit/workitems" "$tok" "$pat" "$akia" \
-              "-----BEGIN RSA PRIVATE KEY-----" "x$(printf 'A1%.0s' $(seq 1 25))x"; do
+              "$pem" "x$(printf 'A1%.0s' $(seq 1 25))x"; do
     n=$((n + 1))
     printf '%s\n' "$line" >"${T}/probe.txt"
     run isolation_hits "${T}/probe.txt"
