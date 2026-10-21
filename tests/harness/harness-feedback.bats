@@ -922,3 +922,51 @@ two_sends() {
   [ "$status" -eq 1 ]
   [[ "$stderr" != *"UNCERTAIN"* ]] || false
 }
+
+# --- gaps found in the review-fix round (AB#655) -------------------------------
+
+@test "REQ-652: a record without its timestamp is not a shown preview and is not sent" {
+  scratch_harness
+  remote_transport
+  show_ok "No clock."
+  rm "${REC}/created"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"no shown preview"* ]] || false
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: a send that did not deliver puts the record back: still pending, no claim left behind, and a later send files it" {
+  scratch_harness
+  remote_transport
+  show_ok "Retry me."
+  run --separate-stderr env FEEDBACK_DRY_RUN=1 bash "$CONSENT" send "$ID"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"still pending"* ]] || false
+  [ -f "${REC}/report.json" ]
+  [ "$(pending_count)" -eq 1 ]
+  [ -z "$(find "${FEEDBACK_STATE_DIR}/pending" -name '.sending-*')" ]
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+  [ "$(pending_count)" -eq 0 ]
+}
+
+@test "REQ-652: an uncertain send whose bundle cannot be written keeps the approved copy and still exits 4, never pending again" {
+  scratch_harness
+  remote_transport
+  export GH_STUB_NOURL=1
+  show_ok "Maybe filed, nowhere to save."
+  # A file where the bundle directory should be: the fallback cannot write.
+  rm -rf "$FEEDBACK_BUNDLE_DIR"
+  : >"$FEEDBACK_BUNDLE_DIR"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 4 ]
+  [[ "$stderr" == *"UNCERTAIN"* ]] || false
+  [[ "$stderr" == *"cannot be sent again"* ]] || false
+  [ "$(gh_create_calls)" -eq 1 ]
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+}
