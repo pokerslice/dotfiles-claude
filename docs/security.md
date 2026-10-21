@@ -543,7 +543,8 @@ commit SHA (or a verified checksum) fixes the bytes:
   pins to an exact npm version (`AZDO_MCP_PKG`) — the top-level package only:
   `npx` resolves its transitive dependencies at run time, with no lockfile.
 - **Unpinned:** GNU `parallel` in CI (`apt-get install`, distro version), and
-  the runner image itself (`runs-on: ubuntu-latest` in every workflow floats).
+  the runner image itself (`runs-on: ubuntu-24.04` in every workflow pins the OS
+  release, not the image version, which still floats).
 
 **Unpinned residual: plugin marketplaces.** `home/settings.base.json` enables
 `frontend-design@claude-plugins-official` and

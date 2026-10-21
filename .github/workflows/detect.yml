@@ -17,7 +17,8 @@ permissions:
 
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    # pinned: ubuntu-latest → 26.04 ships uutils coreutils (mkdir swallows EEXIST); DEFERRED: AB#TBD-26.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write   # OIDC federation to Azure AD (azure/login) for board reads

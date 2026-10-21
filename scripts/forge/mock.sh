@@ -413,6 +413,7 @@ _mock_land_lock() {
   esac
   mkdir -p "$(dirname "$lock")"
   i=0
+  # DEFERRED: AB#TBD-forge-lock — bare mkdir is not exclusive under uutils coreutils (AB#774); see _mock_acquire_dir in scripts/boards/mock.sh
   while ! mkdir "$lock" 2>/dev/null; do
     i=$((i + 1))
     if [ "$i" -ge "$tries" ]; then
