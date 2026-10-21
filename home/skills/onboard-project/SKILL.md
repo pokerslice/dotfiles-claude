@@ -286,10 +286,12 @@ than defaulting.
 What the operator should be told, plainly, about consent: the port sends only
 the exact bytes, to the exact destination, that an approval token from
 `port.sh preview` names. Reports are made through the `/harness-feedback`
-skill, whose `consent.sh` is the consent gate: it sends only a preview the
-Reporter was shown, and a declined preview makes zero transport calls. It
-cannot enforce that a human typed the approval, nor stop an agent that calls
-`port.sh submit` directly; the port's token is the hard boundary.
+skill, whose `consent.sh` is the consent gate: a send requires a `show` record
+for that exact payload, and a declined preview makes zero transport calls. That
+a person saw the preview and approved it is instructed by the skill, not
+enforced: an agent can run `show` then `send` back to back. Nor can the gate
+stop an agent that calls `port.sh submit` directly; the port's token is the
+hard boundary.
 
 `feedback.env` is **data, never a script**. The port refuses the whole file
 (exit 65) for any key other than `FEEDBACK_TRANSPORT`, including the

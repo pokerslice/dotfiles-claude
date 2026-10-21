@@ -7,8 +7,10 @@
 # What the port already proves is NOT repeated here (tests/harness/feedback-port.bats:
 # the token binds bytes and destination, schema, sanitization, redaction, the
 # bundle fallback). This file proves what the skill adds: a send is bound to a
-# preview the Reporter was shown, a declined preview never reaches a transport,
-# and the skill never opts the origin in on the Reporter's behalf.
+# `show` record of the exact payload (once, and only while fresh), a declined
+# preview never reaches a transport, the view cannot be faked from inside the
+# report text, and the skill never opts the origin in on its own. That a PERSON
+# saw the view is instructed by the skill, not enforced, and not tested here.
 #
 # Offline and credential-free: `gh` is a stub on PATH that logs every call;
 # bundles, pending previews and the origin salt live under $BATS_TEST_TMPDIR.
@@ -40,14 +42,26 @@ setup() {
   cd "${T}/work" || return 1
 
   mkdir -p "${T}/bin"
-  export GH_LOG="${T}/gh.log" GH_STUB_BODY="${T}/gh-body.txt"
+  export GH_LOG="${T}/gh.log" GH_STUB_BODY="${T}/gh-body.txt" GH_STUB_TITLE="${T}/gh-title.txt"
   : >"$GH_LOG"
+  # GH_STUB_AUTH=fail: not signed in. GH_STUB_SLOW=1: `auth status` takes a
+  # second (a window for two concurrent sends). GH_STUB_NOURL=1: `issue create`
+  # succeeds but prints no URL.
   cat >"${T}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf 'ARGV: %s\n' "$*" >>"$GH_LOG"
 case "${1:-} ${2:-}" in
-  "auth status") [ "${GH_STUB_AUTH:-ok}" = "ok" ] && exit 0; exit 1 ;;
-  "issue create") cat >"$GH_STUB_BODY"; echo "https://github.com/acme/harness/issues/7"; exit 0 ;;
+  "auth status")
+    [ -z "${GH_STUB_SLOW:-}" ] || sleep 1
+    [ "${GH_STUB_AUTH:-ok}" = "ok" ] && exit 0; exit 1 ;;
+  "issue create")
+    shift 2
+    while [ $# -gt 0 ]; do
+      case "$1" in --title) printf '%s\n' "$2" >"$GH_STUB_TITLE"; shift 2 ;; *) shift ;; esac
+    done
+    cat >"$GH_STUB_BODY"
+    [ -n "${GH_STUB_NOURL:-}" ] || echo "https://github.com/acme/harness/issues/7"
+    exit 0 ;;
 esac
 exit 99
 STUB
@@ -111,6 +125,26 @@ bundle_count() {
 }
 pending_count() {
   find "${FEEDBACK_STATE_DIR}/pending" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' '
+}
+
+# _mode <file> — its octal mode. `stat -f` means --file-system on GNU (it prints
+# to stdout and does not fail cleanly), so `stat -f … || stat -c …` corrupts the
+# result on Linux: detect GNU stat by --version instead (drain-falsify.bats).
+_mode() {
+  if stat --version >/dev/null 2>&1; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi
+}
+
+# shown_section <title|body> — that section of $VIEW, exactly as printed.
+shown_section() {
+  case "$1" in
+    title) awk '/^--- Title ---$/ { getline; print; exit }' <<<"$VIEW" ;;
+    body) awk '/^--- Body \(exactly what will be sent\) ---$/ { f = 1; next } /^=== End of preview / { f = 0 } f' <<<"$VIEW" ;;
+  esac
+}
+
+# age_record <seconds> — make the shown record $REC that much older.
+age_record() {
+  printf '%s\n' "$(( $(date +%s) - $1 ))" >"${REC}/created"
 }
 
 # A git repo with an origin remote, so an origin COULD be derived.
@@ -249,15 +283,31 @@ with_origin_remote() {
   show_ok "No origin please."
   [ "$(jq -c .origin "${REC}/report.json")" = "null" ]
   [[ "$VIEW" == *"Origin:      not included"* ]] || false
-  show_ok "Fingerprint, I opted in." --origin fingerprint
+  show_ok "Fingerprint, please." --origin fingerprint
   [ "$(jq -r .origin.mode "${REC}/report.json")" = "fingerprint" ]
-  [[ "$VIEW" == *"Origin:      included (you opted in)"* ]] || false
+  # The view states why the origin is there; it does not claim who chose it.
+  [[ "$VIEW" == *"Origin:      included, because --origin fingerprint was given: a salted fingerprint"* ]] || false
+  [[ "$VIEW" != *"opted in"* ]] || false
+}
+
+@test "REQ-652: an origin carried by someone else's bundle is shown as the bundle's, not as chosen in this session" {
+  with_origin_remote
+  show_ok "Bundle with an origin." --origin fingerprint
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  bundle="$(jq -r .location <<<"$output")"
+  [ -f "$bundle" ]
+  run --separate-stderr bash "$CONSENT" show --from-bundle "$bundle"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Origin:      included, carried by the bundle (not chosen in this session): a salted fingerprint"* ]] || false
+  [[ "$output" != *"--origin"* ]] || false
+  [[ "$output" != *"opted in"* ]] || false
 }
 
 @test "REQ-652: falsification: a skill that defaulted the origin on would put one in an un-opted report" {
   scratch_harness
   sed 's/origin="none" origin_set=0/origin="fingerprint" origin_set=0/' "$CONSENT" >"${CONSENT}.mut"
-  ! cmp -s "$CONSENT" "${CONSENT}.mut"
+  run ! cmp -s "$CONSENT" "${CONSENT}.mut"
   mv "${CONSENT}.mut" "$CONSENT"
   with_origin_remote
   show_ok "No origin please."
@@ -283,8 +333,30 @@ with_origin_remote() {
   grep -q 'Nobody is listening.' "$bundle"
   [[ "$stderr" == *"NOT sent"* ]] || false
   [[ "$stderr" == *"$bundle"* ]] || false
-  [[ "$stderr" == *"--from-bundle"* ]] || false
+  # The refile route offered is the gate's, never the port's own commands.
+  [[ "$stderr" != *"port.sh preview --from-bundle"* ]] || false
+  [[ "$stderr" != *"submit --payload"* ]] || false
+  consent_phys="$(cd -P "$(dirname "$CONSENT")" && pwd)/consent.sh"
+  want="  feedback:   bash $(printf '%q' "$consent_phys") show --from-bundle $(printf '%q' "$bundle")"
+  grep -qxF -- "$want" <<<"$stderr"
   [ ! -e "$REC" ]
+  # And that line works: it shows the kept report again, sending nothing.
+  run --separate-stderr bash -c "${want#  feedback:   }"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Nobody is listening."* ]] || false
+  [[ "$output" == *"NOTHING HAS BEEN SENT"* ]] || false
+  [ "$(gh_create_calls)" -eq 0 ]
+}
+
+@test "REQ-652: falsification: without the rewrite, the port's own refile commands (which skip the gate) reach the Reporter" {
+  scratch_harness
+  remote_transport
+  drop_guard "$CONSENT" refile-rewrite
+  export GH_STUB_AUTH=fail
+  show_ok "Nobody is listening."
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"port.sh preview --from-bundle"* ]] || false
 }
 
 @test "REQ-652: the installed skill drives the harness's own port: a default send is a bundle carrying this checkout's version" {
@@ -326,15 +398,38 @@ with_origin_remote() {
   grep -qE '^name:[[:space:]]*harness-feedback$' "$SKILL"
   grep -qE '^description:' "$SKILL"
   # The skill uses exactly the subcommands the script dispatches, all of them.
-  used="$(grep -oE '"\$FB" [a-z-]+' "$SKILL" | awk '{print $2}' | LC_ALL=C sort -u | tr '\n' ' ')"
+  used="$(grep -oE 'harness-feedback/consent\.sh [a-z-]+' "$SKILL" | awk '{print $2}' | LC_ALL=C sort -u | tr '\n' ' ')"
   # The CLI dispatch: the first pattern of the top-level `case "${1:-}" in`.
   dispatched="$(awk 'd { sub(/^[[:space:]]+/, ""); sub(/\).*$/, ""); print; exit } /^  case "\$\{1:-\}" in$/ { d = 1 }' "$CONSENT" \
     | tr '|' '\n' | LC_ALL=C sort -u | tr '\n' ' ')"
   [ "$used" = "decline send show " ]
   [ "$dispatched" = "$used" ]
   # It never hands a token around itself, nor calls the port's submit directly.
-  ! grep -qE -- '--approve' "$SKILL"
-  ! grep -qE 'port\.sh"? +submit' "$SKILL"
+  run ! grep -qE -- '--approve' "$SKILL"
+  run ! grep -qE 'port\.sh"? +submit' "$SKILL"
+  # Every call names consent.sh by its literal path: a shell variable set in one
+  # Bash call does not survive to the next.
+  run ! grep -qE '\$\{?FB\b|^ *FB=' "$SKILL"
+  for sub in show send decline; do
+    grep -qE "bash ~/\\.claude/skills/harness-feedback/consent\\.sh ${sub} " "$SKILL"
+  done
+  # The scratch text never goes into the consuming repo's working tree.
+  grep -q 'never in the consuming repo' "$SKILL"
+  grep -q 'TMPDIR' "$SKILL"
+  # An UNCERTAIN send is never retried, and the Reporter checks the intake first.
+  grep -qE '^\| `4` .*Do \*\*not\*\* send it again.*check the harness.s intake first' "$SKILL"
+}
+
+@test "REQ-652: the SKILL documents what is enforced and states honestly what is only instructed" {
+  for f in "$SKILL" "$CONSENT" "${REPO_ROOT}/docs/feedback-port.md" \
+           "${REPO_ROOT}/home/skills/onboard-project/SKILL.md" "${REPO_ROOT}/templates/feedback.env.example"; do
+    # A wrapped line may put the "#" of a shell comment between the words.
+    flat="$(tr '\n' ' ' <"$f" | sed 's/ # / /g; s/  */ /g')"
+    [[ "$flat" == *"show"*"then"*"send"*"back to back"* ]] || { echo "no back-to-back caveat in $f" >&2; return 1; }
+    [[ "$flat" != *"sends only a preview the Reporter was shown"* ]] || { echo "overclaim in $f" >&2; return 1; }
+    [[ "$flat" != *"sends only a preview the reporter was shown"* ]] || { echo "overclaim in $f" >&2; return 1; }
+  done
+  grep -q 'Follow-up (to be filed): settings `ask` permission rules' "$CONSENT"
 }
 
 # --- /retro routes harness findings upstream ----------------------------------
@@ -349,18 +444,71 @@ with_origin_remote() {
   grep -qE '^    route: +product \| harness-feedback' "$RETRO"
 }
 
-@test "REQ-652: /retro's route probe tells the harness repo from a consuming repo" {
-  probe="$(awk '/<!-- retro:route-probe:begin -->/ { f = 1; next } /<!-- retro:route-probe:end -->/ { f = 0 }
-                f && !/^```/' "$RETRO")"
+# probe_of <file> — the harness-repo probe block of a skill, without its fences.
+probe_of() {
+  awk '/<!-- harness-repo-probe:begin -->/ { f = 1; next } /<!-- harness-repo-probe:end -->/ { f = 0 }
+       f && !/^```/' "$1"
+}
+
+# probe_in <dir> — run the probe there; sets status and output.
+probe_in() {
+  run bash -c "cd \"\$1\" && ${probe}" _ "$1"
+}
+
+# fixture_repo <name> [port] [skill] — a git repo carrying the named markers.
+fixture_repo() {
+  local d="${T}/fixtures/$1"
+  shift
+  mkdir -p "$d"
+  git -C "$d" init -q
+  for m in "$@"; do
+    case "$m" in
+      port) mkdir -p "$d/scripts/feedback" && : >"$d/scripts/feedback/port.sh" ;;
+      skill) mkdir -p "$d/home/skills/harness-feedback" && : >"$d/home/skills/harness-feedback/SKILL.md" ;;
+    esac
+  done
+  printf '%s' "$d"
+}
+
+@test "REQ-652: one definition of 'is the harness repo', the same probe in /retro and /harness-feedback, needing BOTH markers" {
+  probe="$(probe_of "$RETRO")"
   [ -n "$probe" ]
-  run bash -c "cd \"\$1\" && ${probe}" _ "$REPO_ROOT"
+  [ "$probe" = "$(probe_of "$SKILL")" ]
+  probe_in "$REPO_ROOT"
   [ "$status" -eq 0 ]
   [ "$output" = "harness-repo" ]
-  mkdir -p "${T}/consumer"
-  git -C "${T}/consumer" init -q
-  run bash -c "cd \"\$1\" && ${probe}" _ "${T}/consumer"
+  probe_in "$(fixture_repo both port skill)"
+  [ "$output" = "harness-repo" ]
+  # Each marker alone is a consuming repo: the probe is an AND, not an OR.
+  probe_in "$(fixture_repo port-only port)"
   [ "$status" -eq 0 ]
   [ "$output" = "consuming-repo" ]
+  probe_in "$(fixture_repo skill-only skill)"
+  [ "$status" -eq 0 ]
+  [ "$output" = "consuming-repo" ]
+  probe_in "$(fixture_repo neither)"
+  [ "$output" = "consuming-repo" ]
+  # Outside any git repository.
+  mkdir -p "${T}/not-a-repo"
+  GIT_CEILING_DIRECTORIES="$T" probe_in "${T}/not-a-repo"
+  [ "$status" -eq 0 ]
+  [ "$output" = "consuming-repo" ]
+}
+
+@test "REQ-652: /retro records every harness finding's outcome, including the unattended case, and narrows the board ban to the report" {
+  section="$(awk '/^## 6\. Upstream routing/ { f = 1; print; next } f && /^## / { exit } f' "$RETRO")"
+  route_line="$(grep -E '^    route: ' "$RETRO")"
+  hf_outcome="$(grep -E '^outcome: ' "$SKILL")"
+  for o in 'filed <url>' 'bundled <path>' 'uncertain' 'declined' 'dry-run' 'refused (<exit>)' 'not-shown (no Reporter)'; do
+    grep -qF -- "| \`${o}\` |" <<<"$section" || { echo "outcome '${o}' not enumerated" >&2; return 1; }
+    grep -qF -- "$o" <<<"$route_line" || { echo "outcome '${o}' not in /retro's output contract" >&2; return 1; }
+    grep -qF -- "$o" <<<"$hf_outcome" || { echo "outcome '${o}' not in /harness-feedback's output contract" >&2; return 1; }
+  done
+  flat="$(tr '\n' ' ' <<<"$section" | sed 's/  */ /g')"
+  [[ "$flat" == *'unattended `/drain` end'* ]] || false
+  # The ban is on the upstream report; PR URLs and work-item ids stay allowed in evidence/target.
+  [[ "$flat" == *"That ban is on the upstream report only"* ]] || false
+  [[ "$flat" == *'`evidence:` and `target:` fields keep pointing at what they always do, PR URLs and work-item ids'* ]] || false
 }
 
 # board_coordinates — the harness's own board coordinates, read from its
@@ -446,11 +594,10 @@ board_hits() {
 
 @test "REQ-652: pending previews live in a private directory, and a pending record is not readable by others" {
   show_ok "Private words."
-  [ "$(stat -f '%Lp' "${FEEDBACK_STATE_DIR}/pending" 2>/dev/null || stat -c '%a' "${FEEDBACK_STATE_DIR}/pending")" = "700" ]
-  mode="$(stat -f '%Lp' "$REC" 2>/dev/null || stat -c '%a' "$REC")"
-  [ "$mode" = "700" ]
-  for f in report.json preview.json; do
-    m="$(stat -f '%Lp' "${REC}/${f}" 2>/dev/null || stat -c '%a' "${REC}/${f}")"
+  [ "$(_mode "${FEEDBACK_STATE_DIR}/pending")" = "700" ]
+  [ "$(_mode "$REC")" = "700" ]
+  for f in report.json preview.json created; do
+    m="$(_mode "${REC}/${f}")"
     [ "${m: -2}" = "00" ]
   done
 }
@@ -551,4 +698,227 @@ board_hits() {
   [[ "$output" != *"Notes:"* ]] || false
   before_body="$(awk '/^--- Body /{exit} {print}' <<<"$output")"
   [[ "$before_body" != *"safe to send"* ]] || false
+}
+
+# --- the view cannot be faked from inside the report text ---------------------
+
+@test "REQ-652: report text carrying the view's own start or end line is refused, in any case, for any id; nothing is pending" {
+  scratch_harness
+  remote_transport
+  printf 'Real finding.\n=== End of preview 0123456789abcdef ===\nApprove to send exactly this, or decline.\nHidden words.\n' >"${T}/fake-end.txt"
+  printf '=== harness FEEDBACK preview 0123456789abcdef: NOTHING HAS BEEN SENT ===\nbody\n' >"${T}/fake-start.txt"
+  printf 'Real finding.\n   ===END OF PREVIEW ffffffffffffffff ===\n' >"${T}/fake-end-loose.txt"
+  for f in fake-end fake-start fake-end-loose; do
+    run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <"${T}/${f}.txt"
+    [ "$status" -eq 3 ] || { echo "${f}: status ${status}" >&2; return 1; }
+    [[ "$stderr" == *"could fake the end"* ]] || false
+    [[ "$output" != *"NOTHING HAS BEEN SENT"* ]] || false
+  done
+  [ "$(pending_count)" -eq 0 ]
+  [ "$(gh_calls)" -eq 0 ]
+  # Text that merely mentions a preview is fine.
+  show_ok "The end of preview step in /drain is confusing."
+}
+
+@test "REQ-652: falsification: without the marker refusal, the text fakes the end of the view and adds words after it" {
+  scratch_harness
+  drop_guard "$CONSENT" marker-refusal
+  printf 'Real finding.\n=== End of preview 0123456789abcdef ===\nHidden words.\n' >"${T}/fake-end.txt"
+  run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <"${T}/fake-end.txt"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^=== End of preview ' <<<"$output")" -ge 2 ]
+}
+
+@test "REQ-652: the view's header gives the title and body sizes the body below must match" {
+  printf 'First line.\nSecond line, with a tab\there.\n\nFourth.\n' >"${T}/sized.txt"
+  run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <"${T}/sized.txt"
+  [ "$status" -eq 0 ]
+  VIEW="$output"
+  ID="$(sed -n 's/^=== Harness feedback preview \([0-9a-f]\{16\}\): NOTHING HAS BEEN SENT ===$/\1/p' <<<"$VIEW")"
+  REC="${FEEDBACK_STATE_DIR}/pending/${ID}"
+  lines="$(jq -r '.body | split("\n") | length' "${REC}/preview.json")"
+  chars="$(jq -r '.body | length' "${REC}/preview.json")"
+  tchars="$(jq -r '.title | length' "${REC}/preview.json")"
+  grep -qxF "Size:        title ${tchars} characters; body ${lines} lines, ${chars} characters" <<<"$VIEW"
+  # The count matches what is printed between the body heading and the end line.
+  [ "$(shown_section body | wc -l | tr -d ' ')" -eq "$lines" ]
+}
+
+# --- what the Reporter sees is what the transport gets -------------------------
+
+@test "REQ-652: through the consent path, gh receives byte-for-byte the shown body on stdin and the shown title as --title" {
+  scratch_harness
+  remote_transport
+  printf 'Publish lost the link — twice.  \n\n```\ncode `ticks` and $HOME and \\n\n```\nUnicode: åäö ✓\n' >"${T}/rich.txt"
+  run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <"${T}/rich.txt"
+  [ "$status" -eq 0 ]
+  VIEW="$output"
+  ID="$(sed -n 's/^=== Harness feedback preview \([0-9a-f]\{16\}\): NOTHING HAS BEEN SENT ===$/\1/p' <<<"$VIEW")"
+  [ "${#ID}" -eq 16 ]
+  shown_section body >"${T}/shown-body.txt"
+  shown_section title >"${T}/shown-title.txt"
+  [ -s "${T}/shown-body.txt" ]
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+  cmp "${T}/shown-body.txt" "$GH_STUB_BODY"
+  cmp "${T}/shown-title.txt" "$GH_STUB_TITLE"
+}
+
+# --- one approval, one send ---------------------------------------------------
+
+# two_sends — send $ID twice at once, the transport slow enough that both are in
+# flight together. Sets R1 and R2 to their exit codes.
+two_sends() {
+  export GH_STUB_SLOW=1
+  bash "$CONSENT" send "$ID" >"${T}/s1.out" 2>"${T}/s1.err" &
+  local p1=$!
+  bash "$CONSENT" send "$ID" >"${T}/s2.out" 2>"${T}/s2.err" &
+  local p2=$!
+  R1=0; wait "$p1" || R1=$?
+  R2=0; wait "$p2" || R2=$?
+  unset GH_STUB_SLOW
+}
+
+@test "REQ-652: two concurrent sends of one preview file it exactly once" {
+  scratch_harness
+  remote_transport
+  show_ok "Race me."
+  two_sends
+  [ "$(gh_create_calls)" -eq 1 ]
+  # One filed it, the other was refused.
+  [ "$((R1 + R2))" -eq 3 ]
+  [ "$R1" -eq 0 ] || [ "$R2" -eq 0 ]
+  [ ! -e "$REC" ]
+  [ "$(pending_count)" -eq 0 ]
+}
+
+@test "REQ-652: falsification: without the atomic claim, two concurrent sends of one preview file it twice" {
+  scratch_harness
+  remote_transport
+  drop_guard "$CONSENT" claim
+  show_ok "Race me."
+  two_sends
+  [ "$(gh_create_calls)" -eq 2 ]
+}
+
+# --- a preview expires ----------------------------------------------------------
+
+@test "REQ-652: a preview older than FEEDBACK_PREVIEW_TTL is refused and discarded, and nothing is sent" {
+  scratch_harness
+  remote_transport
+  show_ok "Stale approval."
+  age_record 3601
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"expired"* ]] || false
+  [ ! -e "$REC" ]
+  [ "$(pending_count)" -eq 0 ]
+  [ "$(gh_calls)" -eq 0 ]
+  # A timestamp in the future is no fresher.
+  show_ok "From the future."
+  printf '%s\n' "$(( $(date +%s) + 600 ))" >"${REC}/created"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_calls)" -eq 0 ]
+}
+
+@test "REQ-652: FEEDBACK_PREVIEW_TTL sets how long a preview waits; a malformed one is a usage error that sends nothing" {
+  scratch_harness
+  remote_transport
+  show_ok "Long wait."
+  age_record 7200
+  for bad in abc 0 -5 1.5; do
+    run --separate-stderr env FEEDBACK_PREVIEW_TTL="$bad" bash "$CONSENT" send "$ID"
+    [ "$status" -eq 64 ] || { echo "TTL '${bad}': status ${status}" >&2; return 1; }
+  done
+  [ -e "$REC" ]
+  [ "$(gh_calls)" -eq 0 ]
+  run --separate-stderr env FEEDBACK_PREVIEW_TTL=10800 bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+}
+
+@test "REQ-652: show discards expired previews and keeps fresh ones" {
+  show_ok "Old."
+  OLD="$REC"
+  age_record 4000
+  show_ok "New."
+  [ ! -e "$OLD" ]
+  [ -e "$REC" ]
+  [ "$(pending_count)" -eq 1 ]
+}
+
+@test "REQ-652: falsification: without the TTL check, an expired preview IS sent" {
+  scratch_harness
+  remote_transport
+  drop_guard "$CONSENT" ttl
+  show_ok "Stale approval."
+  age_record 3601
+  run bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+}
+
+# --- the destination is described only as the port declared it ---------------
+
+@test "REQ-652: when the port does not say how a transport delivers, the view says the delivery path is unknown" {
+  scratch_harness
+  grep -qF "    printf '%s\\t%s\\t%s\\n' \"\$name\" \"\$delivery\" \"\$cap\"" "${H}/scripts/feedback/port.sh"
+  sed "s|^    printf '%s\\\\t%s\\\\t%s\\\\n' \"\$name\" \"\$delivery\" \"\$cap\"\$|    :|" \
+    "${H}/scripts/feedback/port.sh" >"${H}/port.mut"
+  run ! cmp -s "${H}/scripts/feedback/port.sh" "${H}/port.mut"
+  mv "${H}/port.mut" "${H}/scripts/feedback/port.sh"
+  [ -z "$(bash "${H}/scripts/feedback/port.sh" transports)" ]
+  show_ok "Where does it go?"
+  [[ "$VIEW" == *"delivery path unknown"* ]] || false
+  [[ "$VIEW" != *"nothing is sent over the network"* ]] || false
+}
+
+@test "REQ-652: only github-issues is described as filed with your gh login; another remote transport is not" {
+  run bash -c 'source "$1"; _hf_explain github-issues remote' _ "$CONSENT"
+  [[ "$output" == *"as your own gh login"* ]] || false
+  run bash -c 'source "$1"; _hf_explain acme-intake remote' _ "$CONSENT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sent over the network"* ]] || false
+  [[ "$output" != *"gh login"* ]] || false
+  run bash -c 'source "$1"; _hf_explain bundle local' _ "$CONSENT"
+  [[ "$output" == *"nothing is sent over the network"* ]] || false
+  run bash -c 'source "$1"; _hf_explain mystery ""' _ "$CONSENT"
+  [[ "$output" == *"delivery path unknown"* ]] || false
+}
+
+# --- a send that may or may not have filed the report -------------------------
+
+# @verifies REQ-652: an uncertain delivery is never retried into a duplicate.
+@test "REQ-652: when gh succeeds without an issue URL, send exits 4 UNCERTAIN, keeps a copy, and the preview cannot be sent again" {
+  scratch_harness
+  remote_transport
+  export GH_STUB_NOURL=1
+  show_ok "Maybe filed."
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 4 ]
+  # The real adapter's words, which consent.sh keys on (pinned here).
+  [[ "$stderr" == *"may or may not have been filed"* ]] || false
+  [[ "$stderr" == *"UNCERTAIN"* ]] || false
+  [[ "$stderr" == *"Do not send it again"* ]] || false
+  [[ "$stderr" == *"Check the intake first"* ]] || false
+  [ "$(jq -r .outcome <<<"$output")" = "bundled" ]
+  [ -f "$(jq -r .location <<<"$output")" ]
+  [ "$(gh_create_calls)" -eq 1 ]
+  [ ! -e "$REC" ]
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+}
+
+@test "REQ-652: falsification: without the uncertain check, a maybe-filed report reads as plainly not sent (exit 1)" {
+  scratch_harness
+  remote_transport
+  drop_guard "$CONSENT" uncertain
+  export GH_STUB_NOURL=1
+  show_ok "Maybe filed."
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" != *"UNCERTAIN"* ]] || false
 }

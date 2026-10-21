@@ -105,10 +105,14 @@ A missing or malformed `--approve` is a usage error (exit `64`).
 the exact destination, that the token names. It cannot see a person. The
 `/harness-feedback` skill's `home/skills/harness-feedback/consent.sh` is the
 consent gate: `show` prints the reporter the destination, title and body (never
-the token); `send <id>` submits only that shown preview, with its own token;
-`decline <id>` discards it without calling the port, so a declined report makes
-zero transport calls. It cannot enforce that a human typed the approval, nor
-stop an agent that calls `port.sh submit` directly: the token remains the hard
+the token) and keeps a record of that payload; `send <id>` submits only a
+payload that has a `show` record, with that record's own token, once, and only
+within `FEEDBACK_PREVIEW_TTL` seconds of the show; `decline <id>` discards it
+without calling the port, so a declined report makes zero transport calls.
+What the gate enforces is that a `show` record exists for the exact payload.
+That a **person** saw the view and approved it is instructed by the skill, not
+enforced: an agent can run `show` then `send` back to back. Nor can it stop an
+agent that calls `port.sh submit` directly: the token remains the hard
 boundary. The token is not a secret and is not authentication.
 
 ## Trust assumptions
@@ -571,7 +575,10 @@ address the harness does not have:
 - the exact commands that file it once a channel exists: `preview
   --from-bundle <file> --out <file>.json`, then `submit` with the approval that
   preview prints. Filing later is a new approval for the destination that
-  exists then.
+  exists then. When the report went through the `/harness-feedback` skill,
+  its `consent.sh` replaces those two commands with the one route back through
+  its gate, `consent.sh show --from-bundle <file>`, so the reporter is shown the
+  rebuilt report before it can be sent.
 
 ### github-issues — the public intake
 

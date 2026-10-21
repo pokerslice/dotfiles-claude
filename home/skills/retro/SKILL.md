@@ -172,14 +172,16 @@ its own improvements.
 
 A retro run in a **consuming repo** (any repo the harness is installed into)
 finds two kinds of thing, and they go to different places. First establish which
-repo this is:
+repo this is. A repository **is the harness** when its top level carries both
+`scripts/feedback/port.sh` and `home/skills/harness-feedback/SKILL.md`; this
+probe is that definition, word for word the one in `/harness-feedback` § 1:
 
-<!-- retro:route-probe:begin -->
+<!-- harness-repo-probe:begin -->
 ```sh
-top="$(git rev-parse --show-toplevel)"
-if [ -f "$top/scripts/feedback/port.sh" ] && [ -f "$top/home/skills/retro/SKILL.md" ]; then echo harness-repo; else echo consuming-repo; fi
+top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$top" ] && [ -f "$top/scripts/feedback/port.sh" ] && [ -f "$top/home/skills/harness-feedback/SKILL.md" ]; then echo harness-repo; else echo consuming-repo; fi
 ```
-<!-- retro:route-probe:end -->
+<!-- harness-repo-probe:end -->
 
 | The finding is about… | Route (`route:`) |
 |---|---|
@@ -188,11 +190,26 @@ if [ -f "$top/scripts/feedback/port.sh" ] && [ -f "$top/home/skills/retro/SKILL.
 
 A consuming repo never writes to the harness maintainer's board, and needs no
 access to it: the feedback port is the whole route, and the destination is the
-harness's own decision, never the consuming repo's. Never put a board
-coordinate (an organisation, a project, a board URL, from this repo or any
-other) in a feedback report, a `feedback.env`, or this retro's output. A harness
-finding that the operator declines to send is recorded with `route:
-harness-feedback (declined)`, not dropped and not moved onto the product board.
+harness's own decision, never the consuming repo's. A **feedback report** and a
+`feedback.env` never carry a board's coordinates: an organisation, a project, or
+a board or work-item URL, from this repo or any other. That ban is on the
+upstream report only. This retro's own `evidence:` and `target:` fields keep
+pointing at what they always do, PR URLs and work-item ids such as `AB#NNN`
+included; just do not copy them into the report text, where they would name
+this repo, which a report carries only when the operator opts in to an origin.
+
+Record every harness finding's `route:` as `harness-feedback <outcome>`, with
+the outcome from `/harness-feedback`'s output contract:
+
+| `<outcome>` | When |
+|---|---|
+| `filed <url>` | the operator approved and the report was filed |
+| `bundled <path>` | approved, but kept as a local bundle (the transport is `bundle`, or the intake was unreachable): not sent |
+| `uncertain` | the transport said it acted but gave no location: it may be filed. Not retried |
+| `declined` | the operator did not approve it. Recorded, not dropped, and not moved onto the product board |
+| `dry-run` | `FEEDBACK_DRY_RUN` was set: nothing sent |
+| `refused (<exit>)` | the gate or the port refused it, nothing sent |
+| `not-shown (no Reporter)` | nobody was present to see and approve it (an unattended `/drain` end, a subagent, a scheduled run). Never shown and never sent; the finding stays in this output for the operator |
 
 ## Output contract
 
@@ -213,7 +230,7 @@ findings:
     mechanism:       gate | verification-step | process-step | accepted-risk
     change:          <the concrete gate/step, or the accepted risk + its reason>
     target:          <file the mechanism lands in, or "filed as AB#NNN">
-    route:           product | harness-feedback <outcome>   # § 6
+    route:           product | harness-feedback <outcome>   # § 6: filed <url> | bundled <path> | uncertain | declined | dry-run | refused (<exit>) | not-shown (no Reporter)
 qa_health:    healthy | at-risk | unsound  (screenplay maturity L<n.n>)
 mechanisms_proposed: <count>   # 0 is a valid, honest outcome
 ```
