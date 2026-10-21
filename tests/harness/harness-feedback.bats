@@ -1255,6 +1255,37 @@ decline_mid_send() {
   [ -f "${P}/.declined-5555555555555555" ]
 }
 
+@test "REQ-652: show keeps a claimed record with no kept stamp (a send in flight) until its preview is HF_KEPT_DAYS past the TTL, then sweeps it" {
+  P="${FEEDBACK_STATE_DIR}/pending"
+  days="$(sed -n 's/^HF_KEPT_DAYS=\([0-9][0-9]*\)$/\1/p' "$CONSENT")"
+  [ -n "$days" ]
+  show_ok "Make the directory."
+  now="$(date +%s)"
+  # A fresh one, an expired one (past the TTL, as a slow send could be), and one just short of / past the limit.
+  mkdir "${P}/.sending-aaaaaaaaaaaaaaaa-1" "${P}/.sending-bbbbbbbbbbbbbbbb-1" "${P}/.sending-cccccccccccccccc-1" "${P}/.sending-dddddddddddddddd-1"
+  printf '%s\n' "$now" >"${P}/.sending-aaaaaaaaaaaaaaaa-1/created"
+  printf '%s\n' "$(( now - 4000 ))" >"${P}/.sending-bbbbbbbbbbbbbbbb-1/created"
+  printf '%s\n' "$(( now - 3600 - days * 86400 + 600 ))" >"${P}/.sending-cccccccccccccccc-1/created"
+  printf '%s\n' "$(( now - 3600 - days * 86400 - 600 ))" >"${P}/.sending-dddddddddddddddd-1/created"
+  show_ok "Sweep."
+  [ -d "${P}/.sending-aaaaaaaaaaaaaaaa-1" ]
+  [ -d "${P}/.sending-bbbbbbbbbbbbbbbb-1" ]
+  [ -d "${P}/.sending-cccccccccccccccc-1" ]
+  [ ! -e "${P}/.sending-dddddddddddddddd-1" ]
+  [[ "$stderr" == *"discarded the kept copy of preview dddddddddddddddd"* ]] || false
+}
+
+@test "REQ-652: text that only mentions a preview, with at most one leading symbol, is not mistaken for a frame" {
+  local v
+  for v in '> the preview step failed' '- preview shows the wrong title' '1. preview, then send' \
+           '(the preview was empty)' 'Preview: it hid my text' 'the end of the run, then a preview'; do
+    show_ok "Real finding.
+${v}
+More words."
+    [ -d "$REC" ]
+  done
+}
+
 @test "REQ-652: the SKILL tells the Reporter what each exit of show and decline means, and its example never reads from an unset TMPDIR" {
   for code in 0 3 64 65; do
     grep -qE "^\| \`show\` \| \`${code}\` \|" "$SKILL" || { echo "show exit ${code} not in the SKILL" >&2; return 1; }
