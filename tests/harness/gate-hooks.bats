@@ -317,6 +317,25 @@ log_lines() {
   [ "$(log_lines)" -eq 0 ]
 }
 
+# AB#783: the drain's marker also stamps drain_skill_sha (change-flow.md § The
+# work-item marker). It is read by the drain's resume check, not by the hook, so
+# it must change no gate decision: its writer is admitted, anyone else denied.
+@test "REQ-550: a marker carrying drain_skill_sha gates exactly like one without it" {
+  R="$WORK/held"
+  mkproject "$R"
+  jq -n '{id:"AB#500", branch:"feat/x", runner:"runner-a",
+          drain_skill_sha:"0123456789abcdef0123456789abcdef01234567"}' \
+    >"$R/.claude/wi-context.json"
+
+  export RUNNER_ID="runner-a"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+
+  export RUNNER_ID="runner-b"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+}
+
 @test "REQ-550: a marker that names no runner admits any writer (pre-AB#529 markers keep working)" {
   R="$WORK/legacy"
   mkproject "$R"

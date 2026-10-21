@@ -269,10 +269,12 @@ bash "$BOARD" add_comment  "$id" "<PR URL>"
 Then confirm the same way as the claim (re-read; reject DRY-RUN). `Deployed` is
 `states.storyDeployed`. Never set `Released` — that is the release process's.
 
-**Persist the review findings and their disposition** in the same write-back — a
-comment recording every independent-review finding (reviewer + security-reviewer)
-and what happened to it: `fixed in <sha>`, `skipped: <reason>`, or `follow-up
-AB#NNN`. A finding that was raised but not fixed evaporates otherwise; persisting
+**Persist the review findings and their disposition** — not at write-back but
+after **every** review round, before the next fix dispatch: one `Independent
+review (round N)` comment per round recording every independent-review finding
+(reviewer + security-reviewer) and what happens to it (SKILL.md § 2e gives the
+form), and SKILL.md § 4 refuses to close a batch whose delivered item has none.
+A finding that was raised but not fixed evaporates otherwise; persisting
 it on the tracked item makes it auditable and gives `/retro` its evidence (REQ-490
 § "reasons over the review findings raised on the changes"). Fixed findings are
 recorded by their fix; only the disposition line goes in the comment. **Persist a

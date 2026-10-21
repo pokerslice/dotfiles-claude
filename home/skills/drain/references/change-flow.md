@@ -42,10 +42,13 @@ the logged override this design exists to prevent.
 ```sh
 [ "$(git -C "$WS" rev-parse --show-toplevel)" = "$WS" ] || exit 1   # wrong worktree: STOP
 mkdir -p "$WS/.claude"
+skill_sha="$(git hash-object --no-filters "$HARNESS/home/skills/drain/SKILL.md")" || exit 1   # SKILL.md § Ports
 jq -n --arg id "AB#${id}" --arg title "$title" --arg branch "$branch" --arg runner "$RUNNER_ID" \
-  '{id:$id, title:$title, branch:$branch, runner:$runner}' \
+  --arg skill "$skill_sha" \
+  '{id:$id, title:$title, branch:$branch, runner:$runner, drain_skill_sha:$skill}' \
   > "$WS/.claude/wi-context.json"
-jq -e 'type == "object" and (.id | type == "string") and (.id | length > 0)' \
+jq -e 'type == "object" and (.id | type == "string") and (.id | length > 0)
+       and (.drain_skill_sha | type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$"))' \
   "$WS/.claude/wi-context.json" >/dev/null || exit 1
 ```
 
@@ -55,6 +58,12 @@ session whose `RUNNER_ID` matches, and denies every other actor (including one
 with no `RUNNER_ID` at all) by name. So `RUNNER_ID` must be exported in the
 session that writes the marker, or the drain locks itself out of its own
 worktree. `title` and `branch` remain for a human reading a stalled worktree.
+`drain_skill_sha` (AB#783) is the git blob sha of the drain skill the item was
+claimed under — the harness checkout's copy, which the installed
+`~/.claude/skills/drain` link resolves to. The hook does not read it, so a marker
+without one (written before AB#783, or by a non-drain flow) is still a valid
+grant; a drain **resume** recomputes it and STOPs on a mismatch or an absent
+field (SKILL.md § 0 step 1, skill currency).
 The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
 --show-toplevel)`** without `-C "$WS"`: run from the wrong cwd, that plants a
 live protected-path grant at the main checkout, where no drain is watching it.

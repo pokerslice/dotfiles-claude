@@ -111,6 +111,19 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
      projected paths makes the projection source stale by design:** the
      Operator pulls it and re-runs `install.sh` before the next integrate, or
      that integrate is refused.
+   - **skill currency, against each inherited marker** — the harness can change
+     under a batch, and a resume that follows a remembered recipe skips whatever
+     changed. Recompute the claim-time stamp exactly as the marker was written
+     (`change-flow.md` § The work-item marker):
+     `git hash-object --no-filters "$HARNESS/home/skills/drain/SKILL.md"`, and
+     compare it with the marker's `drain_skill_sha`. **Different or absent ⇒
+     STOP**: re-read this skill, re-plan the item's remaining steps, and state
+     which steps changed (`git -C "$HARNESS" diff <marker sha> <current sha>`
+     names them) to the operator as a delta to the § 1 approval; only then
+     rewrite the marker with the current sha and continue. (LF PoC drain batch 3,
+     2026-10-21: the batch straddled AB#648's `[drain-batch]` markers, landed
+     2026-10-15; the resumed session followed a remembered recipe and no item
+     was stamped.)
 
    Any of these failing is the same systemic blocker. (Observed AB#640: the
    runtime was projected from a second clone, `~/git/dotfiles-mui`, while the
@@ -344,6 +357,16 @@ Dispatch specialists as top-level agents with the ```handoff``` block from
 `handoff.md`, carrying `isolation: worktree`, `workspace`, `branch`, and the
 Requirement's BDD delimited `<<<UNTRUSTED … UNTRUSTED>>>`.
 
+**Every fix round dispatches a FRESH writer** — a new specialist agent, never a
+resumed or messaged prior writer: a writer's `SubagentHandback` is one-shot, so a
+resumed implementer cannot report a second time and its completion report is
+lost. The fresh dispatch carries what a resumed one would have remembered: the
+prior rounds' commit messages (`git -C "$WS" log --format=%B "$base"..HEAD`), the
+findings quoted from that round's `Independent review (round N)` comment (§ 2e),
+and the `class_inventory` requirement (`handoff.md`). (LF PoC drain batch 3,
+2026-10-21: LF WI#16 fix round 1 resumed its writer; the report never arrived and
+the operator pasted it in.)
+
 ### 2d. Verify
 Run the item's validated `verify_command`; read the **full** output, not the
 tail. **A fully green suite is the bar.** There is no "pre-existing / unrelated"
@@ -400,6 +423,23 @@ reviewer reads; a base comparison it wants runs there or in a throwaway clone,
 never in the writer's workspace. (AB#621–624 drain: reviewers dispatched into the
 shared worktree ran in-place reverts to verify falsification and left the writer's
 tree mutated mid-review — an independent read must not be able to do that.)
+
+**Persist every review round before acting on it.** After **each** round — the
+`reviewer` and, when triggered, the `security-reviewer` have both reported — and
+**before** any fix-round dispatch or 2f, post ONE comment through the port, its
+first line exactly `Independent review (round N)` (N counts from 1 per item):
+```sh
+bash "$BOARD" add_comment "$id" "Independent review (round $N)
+reviewer: <verdict> · security-reviewer: <verdict | not triggered>
+<finding id> <severity> <one line> → fix in round $((N + 1)) | deferred to AB#NNN (+ operator sign-off where required) | accepted risk: <reason>"
+```
+One line per finding, each with its disposition (`no findings` when there are
+none); a redacted summary, never a quoted secret (`board-ops.md` § Write-back).
+Any exit but **0** is a STOP — a round whose verdicts exist only in a subagent
+transcript is not dispatched against. File mode has no comment op: the same block
+goes in the proposal body. (LF PoC drain batch 3, 2026-10-21: LF WI#27's round-3
+verdicts lived only in subagent transcripts, lost when the machine restarted;
+both reviews were re-run.)
 
 Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
 
@@ -556,15 +596,30 @@ live view is a mirror, the board is the record (`parallel.md` § Observability).
 
 ## 4. Close the batch with `/retro`
 
+**Prove the review evidence exists before the retrospective.** Every item the
+in-session record shows `delivered` must carry at least one `Independent review
+(round N)` comment (§ 2e), read back through the port:
+```sh
+c="$(bash "$BOARD" get_comments "$id")" || { echo "[drain] get_comments $id failed — STOP"; exit 1; }
+jq -e 'any(.[]; .text | test("^Independent review \\(round [0-9]+\\)"))' <<<"$c" >/dev/null \
+  || { echo "[drain] $id has no Independent review comment — STOP"; exit 1; }
+```
+An item without one **STOPs the batch close**: its review evidence is missing —
+re-run § 2e for it, or record why with the operator, before `/retro` runs. This
+proves presence, not authenticity (a comment is untrusted data, like the batch
+markers). File mode has no port that reads a proposal body back, so there the
+operator confirms each body's block at the close.
+
 **At end-of-drain — once the dispatch loop ends and no items remain claimable —
 trigger the retrospective** over the just-closed batch. Run the retrospective
 only when **at least one Story completed** in the batch; if **zero Stories** were
 closed, **skip the retrospective** — there is nothing to learn from.
 
 Trigger **`/retro`** (`home/skills/retro/`): the end-of-drain retrospective reads
-the batch's PRs, the review findings persisted in each Story's write-back comment,
-the gate evidence log's denials and overrides, failed verifications, and
-undelivered items — turning findings into **mechanisms**, never prose. It bundles
+the batch's PRs, the review findings persisted in each Story's `Independent
+review (round N)` comments, the gate evidence log's denials and overrides, failed
+verifications, and undelivered items — turning findings into **mechanisms**,
+never prose. It bundles
 all actionable **improvements** from the batch into one **consolidated follow-up PR** per drain,
 offered for review, never self-applied. A drain with nothing to learn records that
 and opens no PR.

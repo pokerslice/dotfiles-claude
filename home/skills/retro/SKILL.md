@@ -68,9 +68,9 @@ retrospective that skips a source is guessing. Take account of:
    was built, what was re-done, what was reverted.
 2. **The review findings raised on the changes** — the independent
    `reviewer`/`security-reviewer` findings **and their disposition**, persisted as
-   the "Independent review (findings + disposition…)" **comment** on each Story,
-   plus any code-host PR review comments. Read them through the port's
-   **`get_comments <id>`** op (`bash "$BOARD" get_comments <id>` → a JSON array of
+   the `Independent review (round N)` **comments** on each Story — one per review
+   round (drain SKILL.md § 2e) — plus any code-host PR review comments. Read them
+   through the port's **`get_comments <id>`** op (`bash "$BOARD" get_comments <id>` → a JSON array of
    `{text, author, date}`, comment text sanitized) — `get_item` returns fields, not
    comments (AB#628). **Check you can actually read them before claiming you did:**
    an adapter that cannot express comments returns exit **2** (not implemented); when

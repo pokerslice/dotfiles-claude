@@ -6,7 +6,8 @@
 #   it reasons over the drain's actual evidence, offers improvements as one
 #   reviewable proposal (never self-applied), and honestly records nothing-to-learn."
 # Component: dotfiles-claude | Verification: Automated Test (BATS/TAP)
-# Under test: home/skills/retro/SKILL.md, home/skills/drain/SKILL.md (§ 4 trigger).
+# Under test: home/skills/retro/SKILL.md, home/skills/drain/SKILL.md (§ 4 trigger),
+#   home/skills/drain/references/change-flow.md (the work-item marker).
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 RETRO="${REPO_ROOT}/home/skills/retro/SKILL.md"
@@ -160,4 +161,70 @@ CAPTURE="${REPO_ROOT}/home/skills/capture-learning/SKILL.md"
   grep -qE 'verify-requirement-adoption\.sh' <<<"$content"
   grep -qiE 'Never lower the whole rung' <<<"$content"
   grep -qE 'AZDO_COMPONENT_ID' <<<"$content"
+}
+
+# AB#783 retro (LF batch 3): review verdicts, the claim-time skill, and fix-round
+# reports were each lost once; the mechanisms that keep them are pinned here.
+FLOW="${REPO_ROOT}/home/skills/drain/references/change-flow.md"
+
+@test "REQ-490: drain §2e posts one 'Independent review (round N)' comment per round — the heading /retro reads" {
+  heading='Independent review (round N)'
+  drain=$(tr -s '[:space:]' ' ' < "$DRAIN")
+  retro=$(tr -s '[:space:]' ' ' < "$RETRO")
+  grep -qF "$heading" <<<"$drain"
+  grep -qF "$heading" <<<"$retro"
+  # posted through the port, heading first, before any fix-round dispatch
+  grep -qF 'add_comment "$id" "Independent review (round $N)' "$DRAIN"
+  grep -qF 'before** any fix-round dispatch' <<<"$drain"
+  # the retro names no heading the drain never writes
+  ! grep -qF 'findings + disposition' "$RETRO"
+}
+
+@test "REQ-490: drain §4 STOPs the batch close for a delivered item with no review comment" {
+  local filter prefix yes no
+  grep -qF 'STOPs the batch close' <<<"$(tr -s '[:space:]' ' ' < "$DRAIN")"
+  # Execute the documented filter, as get_comments returns comments (newlines flattened).
+  filter=$(sed -n "s/.*jq -e '\(any(\.\[\]; \.text[^']*\)'.*/\1/p" "$DRAIN" | head -1)
+  [ -n "$filter" ]
+  # The heading §2e actually writes, with N=1, must satisfy it — writer and checker agree.
+  prefix=$(sed -n 's/.*add_comment "\$id" "\(Independent review (round \)\$N)$/\1/p' "$DRAIN" | head -1)
+  [ -n "$prefix" ]
+  yes=$(jq -n --arg t "${prefix}1) reviewer: APPROVE · security-reviewer: not triggered no findings" \
+    '[{text:"[drain-batch] x claimed"},{text:$t}]')
+  jq -e "$filter" <<<"$yes" >/dev/null
+  for no in '[]' \
+            '[{"text":"[drain-batch] x delivered"}]' \
+            '[{"text":"re: Independent review (round 1) was lost"}]' \
+            '[{"text":"Independent review (findings + disposition)"}]'; do
+    run jq -e "$filter" <<<"$no"
+    [ "$status" -ne 0 ] || { echo "filter accepted: $no"; return 1; }
+  done
+}
+
+@test "REQ-490: the work-item marker stamps drain_skill_sha and a resume STOPs on a mismatch" {
+  local block ws want cmd
+  # Run the documented marker-write block itself, against a scratch worktree.
+  block=$(awk '/^## The work-item marker/{f=1} f&&/^```sh$/{c=1;next} c&&/^```$/{exit} c{print}' "$FLOW")
+  [ -n "$block" ]
+  ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
+  run env WS="$ws" HARNESS="$REPO_ROOT" id=783 title='a "quoted" title' branch=fix/x RUNNER_ID=r1 \
+    bash -c "$block"
+  [ "$status" -eq 0 ]
+  want=$(git hash-object --no-filters "$REPO_ROOT/home/skills/drain/SKILL.md")
+  [ "$(jq -r '.drain_skill_sha' "$ws/.claude/wi-context.json")" = "$want" ]
+  # The resume recomputes it the same way the marker was written.
+  cmd='git hash-object --no-filters "$HARNESS/home/skills/drain/SKILL.md"'
+  grep -qF "$cmd" "$FLOW"
+  grep -qF "$cmd" "$DRAIN"
+  drain=$(tr -s '[:space:]' ' ' < "$DRAIN")
+  grep -qF "compare it with the marker's \`drain_skill_sha\`" <<<"$drain"
+  grep -qF 'Different or absent ⇒ STOP' <<<"$drain"
+}
+
+@test "REQ-490: drain §2c dispatches every fix round to a FRESH writer with the prior round commits" {
+  drain=$(tr -s '[:space:]' ' ' < "$DRAIN")
+  grep -qF 'Every fix round dispatches a FRESH writer' <<<"$drain"
+  grep -qF 'never a resumed or messaged prior writer' <<<"$drain"
+  grep -qF 'log --format=%B "$base"..HEAD' <<<"$drain"
+  grep -qF '`class_inventory` requirement' <<<"$drain"
 }
