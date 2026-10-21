@@ -34,9 +34,9 @@ shell variable: shell state does not carry from one command to the next.
 
 | Step | Mechanism |
 |---|---|
-| `show` | runs the port's `preview` (sends nothing), keeps the payload and its approval token in a private pending record, and prints the **Reporter view**: destination, origin, the port's notes, the title and body sizes, and the title and body byte-for-byte as the port renders them, between start and end lines that carry the preview id. Report text containing such a line is refused. It prints a preview id, **never the token**. |
+| `show` | runs the port's `preview` (sends nothing) into a staging record `send` never accepts, checks it, and only then makes it the private pending record of the preview and prints the **Reporter view**: destination, origin, the port's notes, the title and body sizes, and the title and body byte-for-byte as the port renders them, between start and end lines that carry the preview id, then an approval line that carries it too. The id is the real binding: it is random, so report text cannot carry it. On top of that, best effort, report text with a line that reads like the frame (any spelling of "end of preview" or "harness feedback preview", or a line opening with symbols that mentions a preview) is refused, and text that cannot be checked is refused too. It prints a preview id, **never the token**. |
 | `send <id>` | submits **that** record with **its** token. There is no way to pass a token in. A preview that was never shown, was declined, was already sent, or is older than `FEEDBACK_PREVIEW_TTL` seconds (default 3600) is refused. The record is claimed atomically first, so one record makes at most one send. A payload changed after it was shown no longer matches its token, so the port refuses it. |
-| `decline <id>` | discards the preview. The port is never called: no bundle is written, no issue is filed, nothing touches the network, and the preview can never be sent later. |
+| `decline <id>` | discards the preview. The port is never called: no bundle is written, no issue is filed, nothing touches the network, and the preview can never be sent later. A send of it already in flight cannot be recalled: `decline` then says so and exits `4`, and if that send does not deliver, its record is discarded rather than put back. |
 | origin | omitted unless `show` is given `--origin`. The default is none. |
 
 **Not enforced:** `send` requires a `show` record for that exact payload, and
@@ -98,9 +98,11 @@ instruction-like text, but the Reporter should not need it to.
 
 Write the text to a scratch file with your file-writing tool, never through a
 shell `echo` or here-document: the Reporter's words are data and must not pass
-through shell quoting. Put that file under `$TMPDIR` (or this session's scratch
-directory), **never in the consuming repo's working tree**: the text is not yet
-redacted, and a file there can be committed or read by the repo's tooling.
+through shell quoting. Put that file under `$TMPDIR`, or this session's scratch
+directory when `TMPDIR` is unset (then name that directory in the commands
+below in its place), **never in the consuming repo's working tree**: the text
+is not yet redacted, and a file there can be committed or read by the repo's
+tooling.
 `show` reads the text on stdin only (an argument would be readable by every user
 on the machine).
 
@@ -118,16 +120,18 @@ bundle carries it; it cannot know who chose it. That part is on you.
 ## 5. Show it, and send only on approval
 
 ```sh
-bash ~/.claude/skills/harness-feedback/consent.sh show --class friction --skill onboard-project --phase delivery-path <"$TMPDIR/harness-feedback-text.txt"
+bash ~/.claude/skills/harness-feedback/consent.sh show --class friction --skill onboard-project --phase delivery-path <"${TMPDIR:?unset: use the session scratch dir}/harness-feedback-text.txt"
 ```
 
 Then:
 
 1. **Present the Reporter view verbatim**: everything from
-   `=== Harness feedback preview <id>` to `=== End of preview <id>` (the same
-   id), unsummarized and unabridged, including the destination, the sizes and
-   every `NOTE`/`WARNING`. A redaction note means the text changed: the
-   Reporter must see the redacted text.
+   `=== Harness feedback preview <id>` to `=== End of preview <id>` and the
+   `Approve to send exactly this (preview <id>)` line after it (the same id on
+   all three), unsummarized and unabridged, including the destination, the
+   sizes and every `NOTE`/`WARNING`. A redaction note means the text changed:
+   the Reporter must see the redacted text. If `show` exits non-zero there is
+   no view: see § 6.
 2. **Ask one explicit question**: send exactly this to that destination, yes or no?
    Use the question tool when you have one.
 3. **Only an unambiguous approval, in the Reporter's own reply to that question,
@@ -163,9 +167,22 @@ itself, whether its `preview --from-bundle` or its `submit`.
 | `0` | `bundled` | the selected transport is the local bundle: it was **not sent**; give them the file path and the `consent.sh show --from-bundle` line |
 | `1` | `bundled` | the transport could not be reached, so the report was kept as a complete bundle instead: **not sent**; give them the file path and the `consent.sh show --from-bundle` line |
 | `1` | `dry-run` | `FEEDBACK_DRY_RUN` is set: nothing was sent or written; the preview is still pending |
-| `4` | *(any)* | **UNCERTAIN**: the transport said it acted but gave no location, so the report **may already be filed**. Do **not** send it again, by this or any route. Tell the Reporter to check the harness's intake first, and to file the kept copy only if the report is not there |
+| `4` | *(any)* | **UNCERTAIN**: the transport said it acted but gave no location, or was asked to file the report and then failed, so the report **may already be filed**. Do **not** send it again, by this or any route. Tell the Reporter to check the harness's intake first, and to file the kept copy only if the report is not there |
 | `3` | *(none)* | refused or failed, nothing sent (including an expired preview); relay the error. Do not retry by another route |
 | `64` | *(none)* | a usage error in your call; fix it, do not improvise around it |
+
+`show` and `decline` exit too:
+
+| Step | Exit | Tell the Reporter |
+|---|---|---|
+| `show` | `0` | the view is printed: present it (§ 5) |
+| `show` | `3` | refused or failed, nothing sent and nothing pending: the text has a line that reads like the view's frame (reword it with the Reporter and show again), or the pending record could not be made or checked; relay the error |
+| `show` | `64` | a usage error, including a class, skill or phase the port refuses or text not on stdin; fix the call |
+| `show` | `65` | the port refused `feedback.env`; relay the error, do not work around it |
+| `show` | *(other)* | the port's own code, passed through; nothing is pending; relay the error |
+| `decline` | `0` | declined: nothing was sent |
+| `decline` | `3` | the decline could not be recorded; nothing was sent by it. Do not send that preview; relay the error |
+| `decline` | `4` | **UNCERTAIN**: declined too late, a send of it is in flight or ended uncertain, and a decline cannot recall it. The report **may already be filed**: tell the Reporter to check the harness's intake |
 
 A kept bundle is filed later, once a channel exists, through the same gate:
 `bash ~/.claude/skills/harness-feedback/consent.sh show --from-bundle <bundle-file>`,
@@ -174,7 +191,11 @@ what exists then.
 
 Preview records live in `${FEEDBACK_STATE_DIR:-~/.claude/harness-feedback}/pending/`
 (private to the user). A preview that is neither sent nor declined expires after
-`FEEDBACK_PREVIEW_TTL` seconds and is discarded.
+`FEEDBACK_PREVIEW_TTL` seconds and is discarded. The approved copy of a send
+that may have filed the report (exit `4`) is kept there as
+`.sending-<id>-…/report.json` for 30 days, then discarded by the next `show`,
+which says so. `FEEDBACK_PREVIEW_TTL` is read when `send` runs, so the TTL is
+instructed, not enforced, like § 5.
 
 ## Output contract
 

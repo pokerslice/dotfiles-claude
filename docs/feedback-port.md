@@ -108,7 +108,9 @@ consent gate: `show` prints the reporter the destination, title and body (never
 the token) and keeps a record of that payload; `send <id>` submits only a
 payload that has a `show` record, with that record's own token, once, and only
 within `FEEDBACK_PREVIEW_TTL` seconds of the show; `decline <id>` discards it
-without calling the port, so a declined report makes zero transport calls.
+without calling the port, so a report declined before any send of it makes
+zero transport calls (a send already in flight cannot be recalled, and
+`decline` says so).
 What the gate enforces is that a `show` record exists for the exact payload.
 That a **person** saw the view and approved it is instructed by the skill, not
 enforced: an agent can run `show` then `send` back to back. Nor can it stop an
