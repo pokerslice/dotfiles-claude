@@ -312,6 +312,14 @@ into the shipped ones.
    assertions in `tests/**`, including the AB#552 secret canaries meant to prove
    this containment, may be vacuous because bats does not fail a test on them
    (**AB#727**). Queue only changes you would be willing to run.
+   **Platform support (AB#774, deferred to AB#777):** `queue.sh integrate` is
+   supported only on macOS or on hosts with GNU coreutils until AB#777 lands. The
+   queue lock is a bare `mkdir`, which is exclusive only if the `mkdir` binary
+   is. uutils coreutils (the default on Ubuntu 25.10 and 26.04) is not: the
+   caller that loses its check-then-create race gets `EEXIST` from the kernel
+   and still exits 0, so two runners can both believe they hold the queue and
+   the landing serialisation is gone. The mock board's lock has been fixed
+   (AB#774); the queue's has not.
 
 Before tightening any level, verify that the filesystem allowlist covers the
 project and scratch paths and that the network allowlist covers Azure DevOps,

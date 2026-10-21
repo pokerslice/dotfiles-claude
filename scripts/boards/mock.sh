@@ -416,6 +416,11 @@ _mock_break_stale_lock() {
   fi
   [ -n "$stale" ] || return 1
 
+  # DEFERRED: AB#743 — the stale decision above is not re-checked immediately
+  # before this move: a holder that finishes and a successor that takes the lock
+  # between the two can have the successor's live lock moved aside. The unlock
+  # side no longer compounds it (a taken-over holder leaves the successor's lock
+  # alone), but the takeover itself is still check-then-act.
   if mv "$lock" "${lock}.stale.$$" 2>/dev/null; then
     rm -rf "${lock}.stale.$$"
     echo "  WARN: took over a stale mock board lock — $stale" >&2
@@ -428,17 +433,36 @@ _mock_break_stale_lock() {
 # lock directory. 0 owned · 1 not owned (someone else holds it).
 #
 # Step 1, mkdir, makes the directory the unit stale-takeover moves aside. Step 2
-# decides the winner: `set -C` (noclobber) makes bash's own redirection open the
-# file O_CREAT|O_EXCL, which the kernel grants to exactly one opener per
-# directory incarnation whatever the mkdir binary did, and which runs no
-# external program that could be swapped for a lookalike with weaker semantics.
-# A caller whose mkdir "succeeded" only because the implementation swallowed
-# EEXIST fails step 2 and is told "not owned", exactly as if mkdir had failed.
-# The subshell keeps noclobber from leaking into the caller's shell.
+# decides the winner: `set -C` (noclobber) makes bash's own redirection create
+# <lock>/claim with O_CREAT|O_EXCL, which the kernel grants to exactly one
+# opener per directory incarnation whatever the mkdir binary did, and which runs
+# no external program that could be swapped for a lookalike with weaker
+# semantics. A caller whose mkdir "succeeded" only because the implementation
+# swallowed EEXIST fails step 2 and is told "not owned", exactly as if mkdir had
+# failed. The subshell keeps noclobber from leaking into the caller's shell.
+#
+# The claim file holds the owner's pid, so _mock_unlock can tell a lock it still
+# owns from one that was taken over (or whose pid metadata was never written).
+#
+# Limits, stated so they are not mistaken for guarantees: O_EXCL applies when
+# the name does not exist. noclobber refuses to overwrite an existing REGULAR
+# file but is not a defence against a special file or symlink someone planted at
+# that name (e.g. a symlink to /dev/null) — the lock directory sits beside the
+# board state and its writers are as trusted as the board itself.
+#
+# When mkdir really created the directory but the claim could not be created,
+# the empty directory is removed so it does not linger until the stale-takeover
+# age. rmdir only removes an EMPTY directory, so it cannot remove a lock another
+# process owns: an owner's directory holds its claim. (Under a mkdir that
+# swallows EEXIST, a loser's failed claim means the owner's claim exists, so the
+# rmdir fails harmlessly; if the directory was empty after all, the worst case
+# is that a would-be owner's claim fails and it simply tries again.)
 _mock_acquire_dir() {
   local lock="$1"
   mkdir "$lock" 2>/dev/null || return 1
-  ( set -C; : >"$lock/claim" ) 2>/dev/null
+  ( set -C; printf '%s\n' "$$" >"$lock/claim" ) 2>/dev/null && return 0
+  rmdir "$lock" 2>/dev/null || true
+  return 1
 }
 
 # _mock_lock — take the board lock.
@@ -497,12 +521,34 @@ _mock_lock_record() {
   return 0
 }
 
-# _mock_unlock — release the board lock if this process holds it.
+# _mock_unlock — release the board lock if this process still OWNS it.
+#
+# A holder that stalled past MOCK_LOCK_STALE_SECONDS may have been taken over;
+# the directory at the lock path is then its successor's, and deleting it would
+# silently end the successor's mutual exclusion. Ownership is read from the
+# lock itself:
+#   - a pid file naming another process: not ours — remove nothing;
+#   - a pid file naming this process: ours;
+#   - no pid file (the holder-metadata write failed, see _mock_lock_record — or
+#     a successor has not recorded itself yet): the claim file, written with the
+#     owner's pid at acquisition, decides. Ours -> release, so a failed metadata
+#     write never wedges the lock; anyone else's or absent -> leave it.
+# In every case this process stops considering itself the holder.
 _mock_unlock() {
   [ -n "$_MOCK_LOCK_HELD" ] || return 0
-  rm -f "${_MOCK_LOCK_HELD}/pid" "${_MOCK_LOCK_HELD}/acquired" "${_MOCK_LOCK_HELD}/claim" 2>/dev/null || true
-  rmdir "$_MOCK_LOCK_HELD" 2>/dev/null || true
+  local lock="$_MOCK_LOCK_HELD" pid owner mine=""
   _MOCK_LOCK_HELD=""
+  pid="$(cat "$lock/pid" 2>/dev/null || true)"
+  if [ -n "$pid" ]; then
+    [ "$pid" = "$$" ] && mine=1
+  else
+    owner="$(cat "$lock/claim" 2>/dev/null || true)"
+    [ "$owner" = "$$" ] && mine=1
+  fi
+  if [ -n "$mine" ]; then
+    rm -f "$lock/pid" "$lock/acquired" "$lock/claim" 2>/dev/null || true
+    rmdir "$lock" 2>/dev/null || true
+  fi
   return 0
 }
 

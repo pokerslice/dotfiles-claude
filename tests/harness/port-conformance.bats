@@ -570,13 +570,146 @@ EOF
     echo "use _mock_acquire_dir, whose exclusive file create is the arbiter."
     return 1
   }
+}
 
-  # And neither lock path may go back to a bare mkdir as the test-and-set: the
-  # one `mkdir "$lock"` allowed is the directory step inside _mock_acquire_dir.
-  [ "$(grep -cE 'mkdir +"\$lock"' "${BOARDS}/mock.sh")" -eq 1 ] || {
-    echo "scripts/boards/mock.sh takes the board lock with a bare mkdir again (AB-774): use _mock_acquire_dir"
+# lying_mkdir_shim — print the directory of a `mkdir` that reports success for a
+# directory that already exists, as uutils does when it loses its own
+# check-then-create race. Asserts the lie, so a test built on it cannot pass
+# vacuously.
+lying_mkdir_shim() {
+  local shim="${BATS_TEST_TMPDIR}/lying-mkdir"
+  mkdir -p "$shim"
+  # Calls that target a lock are appended to $SHIM_LOG (when set), so a test can
+  # tell that a process has reached the lock rather than guess from elapsed time.
+  printf '#!/bin/sh\ncase "$*" in *.lock) echo "$*" >>"${SHIM_LOG:-/dev/null}";; esac\nexec /bin/mkdir -p "$@"\n' >"${shim}/mkdir"
+  chmod +x "${shim}/mkdir"
+  mkdir -p "${BATS_TEST_TMPDIR}/probe-dir"
+  PATH="${shim}:${PATH}" mkdir "${BATS_TEST_TMPDIR}/probe-dir" || return 1
+  printf '%s\n' "$shim"
+}
+
+@test "REQ-509: a live holder keeps a claim_item waiting even when mkdir swallows EEXIST" {
+  # AB-774. The behavioural twin of the test above, through the path claim_item
+  # actually takes (_mock_lock's waiting loop, not just _mock_try_lock). A LIVE
+  # process holds the board lock — its pid stays alive and its metadata is fresh,
+  # so stale takeover must not fire — and a claim_item started under a mkdir that
+  # lies about existing directories must NOT get in: it has to keep waiting, and
+  # the item must stay unclaimed.
+  conformance_requires_lane
+  conformance_requires_reference
+  local id shim lock="${MOCK_BOARD_STATE}.lock" ready="${BATS_TEST_TMPDIR}/holder.ready"
+  id="$(conformance_seed_story)"
+  shim="$(lying_mkdir_shim)" || { echo "test fixture broken: the lying mkdir did not report success"; return 1; }
+
+  # Holder: takes the lock, signals, then BECOMES a sleep (exec keeps the pid the
+  # lock recorded, and keeps it alive until killed). 3>&- so bats does not wait on it.
+  env PATH="${shim}:${PATH}" BOARD_PLATFORM=mock READY="$ready" \
+    bash -c 'source "$0"; _mock_lock || exit 7; : >"$READY"; exec sleep 60' "${BOARDS}/mock.sh" \
+    >/dev/null 2>&1 3>&- &
+  local holder=$!
+  local i
+  for i in $(seq 1 100); do [ -e "$ready" ] && break; sleep 0.1; done
+  [ -e "$ready" ] || { kill "$holder" 2>/dev/null; echo "the holder never took the lock"; return 1; }
+
+  # The claimer's process start-up (profile loading) can take over a second, so
+  # elapsed time proves nothing. Count its attempts at the lock instead (the log
+  # holds only the claimer's): after three it has been refused twice and is
+  # demonstrably waiting. If it finishes first it was let in — stop watching.
+  local log="${BATS_TEST_TMPDIR}/shim.log"
+  : >"$log"
+  env PATH="${shim}:${PATH}" SHIM_LOG="$log" BOARD_PLATFORM=mock bash "$PORT" claim_item "$id" runner-B \
+    >/dev/null 2>&1 3>&- &
+  local claimer=$!
+  for i in $(seq 1 300); do
+    kill -0 "$claimer" 2>/dev/null || break
+    [ "$(wc -l <"$log")" -ge 3 ] && break
+    sleep 0.1
+  done
+
+  local claimer_alive="" assigned
+  kill -0 "$claimer" 2>/dev/null && claimer_alive=1
+  assigned="$(jq -r --arg id "$id" '.items[$id].assignedTo // "unset"' "$MOCK_BOARD_STATE")"
+  kill "$claimer" "$holder" 2>/dev/null || true
+  wait "$claimer" "$holder" 2>/dev/null || true
+
+  [ -n "$claimer_alive" ] || {
+    echo "claim_item finished while another live process held the board lock (assignedTo: $assigned)"
+    echo "The board lock must not rely on mkdir's exit status for mutual exclusion (AB-774)."
     return 1
   }
+  [ "$assigned" = "unset" ] || { echo "the item was claimed (assignedTo=$assigned) under a held lock"; return 1; }
+}
+
+@test "REQ-509: a holder whose lock was taken over does not delete its successor's lock on unlock" {
+  # AB-774, code-review #2. A holder that stalled past the staleness limit can be
+  # taken over; when it finally unlocks, the directory at the lock path is its
+  # SUCCESSOR's. Removing it would end the successor's mutual exclusion silently.
+  # The takeover is simulated by the successor's pid replacing the holder's in
+  # the lock's metadata (a live pid that is not the unlocking process's).
+  conformance_requires_lane
+  conformance_requires_reference
+  local lock="${MOCK_BOARD_STATE}.lock"
+  run env BOARD_PLATFORM=mock SUCCESSOR_PID="$$" \
+    bash -c 'source "$0"; _mock_lock || exit 7
+             printf "%s\n" "$SUCCESSOR_PID" >"$MOCK_BOARD_STATE.lock/pid"
+             _mock_unlock' "${BOARDS}/mock.sh"
+  [ "$status" -eq 0 ] || { echo "holder failed: $output"; return 1; }
+  [ -d "$lock" ] || { echo "unlock deleted a lock whose pid names another process"; return 1; }
+  [ -e "${lock}/claim" ] || { echo "unlock deleted the successor's claim"; return 1; }
+  [ "$(cat "${lock}/pid")" = "$$" ] || { echo "unlock disturbed the successor's pid file"; return 1; }
+}
+
+@test "REQ-509: unlock releases a lock whose holder metadata was never written, and leaves a foreign claim alone" {
+  # AB-774. _mock_lock_record can fail to write pid/acquired (it only warns). A
+  # missing pid file must not make the holder strand its own lock — the claim
+  # file, which names its owner, says the lock is still this process's — and
+  # must not let it delete a lock whose claim names somebody else.
+  conformance_requires_lane
+  conformance_requires_reference
+  local lock="${MOCK_BOARD_STATE}.lock"
+
+  run env BOARD_PLATFORM=mock bash -c 'source "$0"; _mock_lock || exit 7
+        rm -f "$MOCK_BOARD_STATE.lock/pid"; _mock_unlock' "${BOARDS}/mock.sh"
+  [ "$status" -eq 0 ] || { echo "holder failed: $output"; return 1; }
+  [ ! -e "$lock" ] || { echo "a holder with no pid metadata stranded its own lock"; return 1; }
+
+  run env BOARD_PLATFORM=mock SUCCESSOR_PID="$$" bash -c 'source "$0"; _mock_lock || exit 7
+        rm -f "$MOCK_BOARD_STATE.lock/pid"
+        printf "%s\n" "$SUCCESSOR_PID" >"$MOCK_BOARD_STATE.lock/claim"; _mock_unlock' "${BOARDS}/mock.sh"
+  [ "$status" -eq 0 ] || { echo "holder failed: $output"; return 1; }
+  [ -e "${lock}/claim" ] || { echo "unlock deleted a lock whose claim names another process"; return 1; }
+}
+
+@test "REQ-509: a failed claim leaves no orphan lock directory, and never removes an owned one" {
+  # AB-774, code-review #5. mkdir created the directory but the claim could not be
+  # created (here: <lock>/claim is a directory, so the create fails): the empty
+  # directory must not linger. And when the lock IS owned (its claim exists) a
+  # failed acquire by another process must leave it alone — rmdir only removes an
+  # empty directory.
+  conformance_requires_lane
+  conformance_requires_reference
+  local lock="${MOCK_BOARD_STATE}.lock" shim
+  shim="$(lying_mkdir_shim)" || { echo "test fixture broken: the lying mkdir did not report success"; return 1; }
+
+  # An owned lock, refused by a second acquirer under the lying mkdir: it stays.
+  run env PATH="${shim}:${PATH}" BOARD_PLATFORM=mock bash -c 'source "$0"; _mock_try_lock || exit 7' "${BOARDS}/mock.sh"
+  [ "$status" -eq 0 ]
+  run env PATH="${shim}:${PATH}" BOARD_PLATFORM=mock bash -c 'source "$0"; _mock_try_lock && exit 0; exit 7' "${BOARDS}/mock.sh"
+  [ "$status" -eq 7 ]
+  [ -e "${lock}/claim" ] || { echo "a refused acquirer removed an owned lock"; return 1; }
+  rm -rf "$lock"
+
+  # mkdir really creates the directory, but the claim cannot be created in it:
+  # the directory is made unwritable straight after creation (a function named
+  # mkdir shadows the binary). Root ignores directory modes, so this part cannot
+  # be staged as root; CI runs as an unprivileged user.
+  [ "$(id -u)" -ne 0 ] || skip "directory modes do not bind root; run as an unprivileged user"
+  run env BOARD_PLATFORM=mock bash -c '
+    source "$0"
+    mkdir() { command mkdir "$@" && chmod 555 "$1"; }
+    _mock_acquire_dir "$MOCK_BOARD_STATE.lock" && exit 0; exit 7' "${BOARDS}/mock.sh"
+  [ "$status" -eq 7 ] || { echo "acquire should have failed (status $status): $output"; return 1; }
+  [ ! -e "$lock" ] || { echo "a failed claim left an orphan lock directory"; return 1; }
 }
 
 # @falsifies section:Board port: contract document
