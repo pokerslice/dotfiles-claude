@@ -204,7 +204,7 @@ the outcome from `/harness-feedback`'s output contract:
 | `<outcome>` | When |
 |---|---|
 | `filed <url>` | the operator approved and the report was filed. `decision` may be `declined`: a decline that came after the send (`decline` exited `4`) |
-| `bundled <path>` | approved, but kept as a local bundle (the transport is `bundle`, or the intake was unreachable): not sent |
+| `bundled <path>` | approved, but kept as a local bundle (the transport is `bundle`, or the intake was unreachable): not sent. `decision` may be `declined`: a decline that came after the send (`decline` exited `4`) |
 | `uncertain` | it may be filed: `send` exited `4` because the transport said it acted but gave no location, or was asked to file the report and then failed; or `decline` exited `4` because a send of it was in flight, or its note says uncertain or records no outcome (one that found it filed or bundled records that outcome). Not retried |
 | `declined` | the operator did not approve it. Recorded, not dropped, and not moved onto the product board |
 | `dry-run` | `FEEDBACK_DRY_RUN` was set: nothing sent |
