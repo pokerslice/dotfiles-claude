@@ -617,8 +617,9 @@ lying_mkdir_shim() {
   # demonstrably waiting. If it finishes first it was let in — stop watching.
   local log="${BATS_TEST_TMPDIR}/shim.log"
   : >"$log"
-  env PATH="${shim}:${PATH}" SHIM_LOG="$log" BOARD_PLATFORM=mock bash "$PORT" claim_item "$id" runner-B \
-    >/dev/null 2>&1 3>&- &
+  # MOCK_LOCK_STALE_SECONDS=3600 keeps takeover out of the picture on a slow host.
+  env PATH="${shim}:${PATH}" SHIM_LOG="$log" MOCK_LOCK_STALE_SECONDS=3600 BOARD_PLATFORM=mock \
+    bash "$PORT" claim_item "$id" runner-B >/dev/null 2>&1 3>&- &
   local claimer=$!
   for i in $(seq 1 300); do
     kill -0 "$claimer" 2>/dev/null || break
@@ -626,18 +627,25 @@ lying_mkdir_shim() {
     sleep 0.1
   done
 
-  local claimer_alive="" assigned
+  local claimer_alive="" assigned attempts
   kill -0 "$claimer" 2>/dev/null && claimer_alive=1
+  attempts="$(wc -l <"$log" | tr -d ' ')"
   assigned="$(jq -r --arg id "$id" '.items[$id].assignedTo // "unset"' "$MOCK_BOARD_STATE")"
   kill "$claimer" "$holder" 2>/dev/null || true
   wait "$claimer" "$holder" 2>/dev/null || true
 
+  # Not vacuous: a claimer that was merely slow to start, or that never reached
+  # the lock, would also be "alive and unset". It must have been refused at the lock.
   [ -n "$claimer_alive" ] || {
     echo "claim_item finished while another live process held the board lock (assignedTo: $assigned)"
     echo "The board lock must not rely on mkdir's exit status for mutual exclusion (AB-774)."
     return 1
   }
   [ "$assigned" = "unset" ] || { echo "the item was claimed (assignedTo=$assigned) under a held lock"; return 1; }
+  [ "$attempts" -ge 3 ] || {
+    echo "the claimer made only $attempts attempt(s) at the lock in 30s: it never demonstrably waited, so this proves nothing"
+    return 1
+  }
 }
 
 @test "REQ-509: a holder whose lock was taken over does not delete its successor's lock on unlock" {
@@ -682,8 +690,8 @@ lying_mkdir_shim() {
 
 @test "REQ-509: a failed claim leaves no orphan lock directory, and never removes an owned one" {
   # AB-774, code-review #5. mkdir created the directory but the claim could not be
-  # created (here: <lock>/claim is a directory, so the create fails): the empty
-  # directory must not linger. And when the lock IS owned (its claim exists) a
+  # created (here: the directory is made unwritable with chmod 555, so the create
+  # fails): the empty directory must not linger. And when the lock IS owned (its claim exists) a
   # failed acquire by another process must leave it alone — rmdir only removes an
   # empty directory.
   conformance_requires_lane

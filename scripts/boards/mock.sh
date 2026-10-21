@@ -534,6 +534,12 @@ _mock_lock_record() {
 #     owner's pid at acquisition, decides. Ours -> release, so a failed metadata
 #     write never wedges the lock; anyone else's or absent -> leave it.
 # In every case this process stops considering itself the holder.
+#
+# $$ identifies the PROCESS, not a subshell (bash 3.2 has no BASHPID); that is
+# what the lock records, so a subshell unlocking on its parent's behalf is still
+# recognised as the owner. The read-then-remove below is itself check-then-act:
+# the lock can change hands between the ownership read and the rm. That window is
+# the same class as the stale-takeover race (DEFERRED: AB#743).
 _mock_unlock() {
   [ -n "$_MOCK_LOCK_HELD" ] || return 0
   local lock="$_MOCK_LOCK_HELD" pid owner mine=""

@@ -111,8 +111,10 @@ fails), **git**, the **Claude Code CLI** (needed for MCP registration; `install.
 skips that step with a warning otherwise), **`gh`** authenticated for GitHub-hosted
 work, and **`az` + `az login`** for anything Azure DevOps (board port, MCP — see
 [MCP credentials](#mcp-credentials)). `bats`/`shellcheck` are only needed to develop
-this repo itself. After a first install, restart Claude Code so it picks up the
-projected settings and hooks.
+this repo itself. `queue.sh integrate` (the merge-to-main queue) requires macOS
+or GNU coreutils until AB#777 — not uutils (Ubuntu 25.10+/26.04 default); see
+[docs/security.md](docs/security.md). After a first install, restart Claude Code
+so it picks up the projected settings and hooks.
 
 **Project scenarios** — state of `.claude/` in the repo you want to work on:
 

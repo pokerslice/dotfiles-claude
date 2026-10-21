@@ -318,8 +318,10 @@ into the shipped ones.
    is. uutils coreutils (the default on Ubuntu 25.10 and 26.04) is not: the
    caller that loses its check-then-create race gets `EEXIST` from the kernel
    and still exits 0, so two runners can both believe they hold the queue and
-   the landing serialisation is gone. The mock board's lock has been fixed
-   (AB#774); the queue's has not.
+   the landing serialisation is gone. The same bare-`mkdir` lock guards the mock
+   forge's land step (`scripts/forge/mock.sh`), which direct landings use when a
+   repo ships no queue; it is likewise unfixed and deferred to AB#777. The mock
+   board's lock has been fixed (AB#774); the queue's and the mock forge's have not.
 
 Before tightening any level, verify that the filesystem allowlist covers the
 project and scratch paths and that the network allowlist covers Azure DevOps,
