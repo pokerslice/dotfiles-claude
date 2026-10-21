@@ -45,15 +45,23 @@ setup() {
   export GH_LOG="${T}/gh.log" GH_STUB_BODY="${T}/gh-body.txt" GH_STUB_TITLE="${T}/gh-title.txt"
   : >"$GH_LOG"
   # GH_STUB_AUTH=fail: not signed in. GH_STUB_SLOW=<n>: `auth status` takes n
-  # seconds (a window for two concurrent sends). GH_STUB_NOURL=1: `issue create`
-  # succeeds but prints no URL. GH_STUB_EXIT=<n>: `issue create` files the issue,
-  # prints its URL, and then exits n.
+  # seconds (a window for two concurrent sends). GH_STUB_HOLD=<dir>: `auth
+  # status` creates <dir>/held, then waits until <dir>/release exists (a
+  # handshake, not a timing margin; the 30 s cap only keeps a broken test from
+  # hanging). GH_STUB_NOURL=1: `issue create` succeeds but prints no URL.
+  # GH_STUB_EXIT=<n>: `issue create` files the issue, prints its URL, and then
+  # exits n.
   cat >"${T}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf 'ARGV: %s\n' "$*" >>"$GH_LOG"
 case "${1:-} ${2:-}" in
   "auth status")
     [ -z "${GH_STUB_SLOW:-}" ] || sleep "$GH_STUB_SLOW"
+    if [ -n "${GH_STUB_HOLD:-}" ]; then
+      : >"${GH_STUB_HOLD}/held"
+      i=0
+      while [ ! -e "${GH_STUB_HOLD}/release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+    fi
     [ "${GH_STUB_AUTH:-ok}" = "ok" ] && exit 0; exit 1 ;;
   "issue create")
     shift 2
@@ -99,6 +107,7 @@ remote_transport() {
 # (a scratch copy). Fails loudly unless exactly one line went.
 drop_guard() {
   local before after
+  case "$1" in "${REPO_ROOT}"/*) echo "drop_guard: $1 is in the checkout, not a scratch copy" >&2; return 1 ;; esac
   before="$(wc -l <"$1")"
   grep -v "# falsify:$2\$" "$1" >"$1.mut"
   mv "$1.mut" "$1"
@@ -124,8 +133,10 @@ gh_create_calls() { grep -c '^ARGV: issue create' "$GH_LOG" || true; }
 bundle_count() {
   find "$FEEDBACK_BUNDLE_DIR" -type f -name 'harness-feedback-*.md' 2>/dev/null | wc -l | tr -d ' '
 }
+# pending_count — entries of the pending directory, not counting the notes of
+# sends made (.sent-<id>), which hold no report and cannot be sent.
 pending_count() {
-  find "${FEEDBACK_STATE_DIR}/pending" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' '
+  find "${FEEDBACK_STATE_DIR}/pending" -mindepth 1 -maxdepth 1 ! -name '.sent-*' 2>/dev/null | wc -l | tr -d ' '
 }
 
 # _mode <file> — its octal mode. `stat -f` means --file-system on GNU (it prints
@@ -211,6 +222,9 @@ with_origin_remote() {
   scratch_harness
   remote_transport
   drop_guard "$CONSENT" decline-discards
+  drop_guard "$CONSENT" decline-discards-late
+  # The marker would still stop the send at its claim: take that out too.
+  drop_guard "$CONSENT" declined-claim
   show_ok "Declined report."
   run bash "$CONSENT" decline "$ID"
   [ "$status" -eq 0 ]
@@ -713,12 +727,17 @@ board_hits() {
     run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <"${T}/${f}.txt"
     [ "$status" -eq 3 ] || { echo "${f}: status ${status}" >&2; return 1; }
     [[ "$stderr" == *"could fake the end"* ]] || false
+    # The error names the line, so the Reporter knows which to reword.
+    case "$f" in
+      fake-start) [[ "$stderr" == *"refused: line 1 of the report text reads like"* ]] || false ;;
+      *) [[ "$stderr" == *"refused: line 2 of the report text reads like"* ]] || false ;;
+    esac
     [[ "$output" != *"NOTHING HAS BEEN SENT"* ]] || false
   done
   [ "$(pending_count)" -eq 0 ]
   [ "$(gh_calls)" -eq 0 ]
   # Text that merely mentions a preview is fine. (Text that spells "end of
-  # preview" in so many words is not, in any spelling: see the variants test.)
+  # preview" at the start of a line is not, in a common spelling: see the variants test.)
   show_ok "The preview step in /drain is confusing."
 }
 
@@ -919,6 +938,10 @@ two_sends() {
   [[ "$stderr" != *"show --from-bundle"* ]] || false
   [[ "$stderr" != *"preview --from-bundle"* ]] || false
   [[ "$stderr" != *"previewing it again"* ]] || false
+  # Nor the port's bundle words that the report was not sent, or can be filed later.
+  [[ "$stderr" != *"NOT sent"* ]] || false
+  [[ "$stderr" != *"once that is reachable"* ]] || false
+  [[ "$stderr" == *"The report MAY HAVE BEEN FILED. A copy is saved, complete, at:"* ]] || false
   [ "$(jq -r .outcome <<<"$output")" = "bundled" ]
   [ -f "$(jq -r .location <<<"$output")" ]
   [ "$(gh_create_calls)" -eq 1 ]
@@ -933,6 +956,14 @@ two_sends() {
   remote_transport
   drop_guard "$CONSENT" uncertain
   export GH_STUB_NOURL=1
+  show_ok "Maybe filed."
+  # The port also reports the no-URL create as an attempted send that failed,
+  # which alone keeps it UNCERTAIN, though no longer for its real reason.
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 4 ]
+  [[ "$stderr" != *"reported success but gave no location"* ]] || false
+  # Without that check too, it reads as plainly not sent.
+  drop_guard "$CONSENT" attempted
   show_ok "Maybe filed."
   run --separate-stderr bash "$CONSENT" send "$ID"
   [ "$status" -eq 1 ]
@@ -994,14 +1025,15 @@ claimed_of() {
   find "${FEEDBACK_STATE_DIR}/pending" -mindepth 1 -maxdepth 1 -name ".sending-$1-*" -print 2>/dev/null | head -n 1
 }
 
-# wait_for_claim <id> — until a send has claimed that preview (at most 10 s).
-wait_for_claim() {
+# wait_for_file <path> — until it exists (at most 30 s: a cap so a broken
+# test fails instead of hanging, not a timing margin the test relies on).
+wait_for_file() {
   local i
-  for i in $(seq 1 100); do
-    [ -z "$(claimed_of "$1")" ] || return 0
+  for i in $(seq 1 300); do
+    [ ! -e "$1" ] || return 0
     sleep 0.1
   done
-  echo "wait_for_claim: no send of $1 claimed it" >&2
+  echo "wait_for_file: $1 never appeared" >&2
   return 1
 }
 
@@ -1095,16 +1127,21 @@ WRAP
 }
 
 # decline_mid_send — show, then decline while a send is in flight that will not
-# deliver (not signed in, slowly, and nowhere to save a bundle). Sets DSTATUS,
-# DERR (the decline's stderr) and SRC (the send's exit code).
+# deliver (not signed in, and nowhere to save a bundle). The gh stub holds the
+# send inside the port, after its claim, until the decline is done: a sentinel
+# handshake, so the order never depends on timing. Sets DSTATUS, DERR (the
+# decline's stderr) and SRC (the send's exit code).
 decline_mid_send() {
   show_ok "Decline me mid-send."
   no_bundle_dir
-  GH_STUB_SLOW=2 GH_STUB_AUTH=fail bash "$CONSENT" send "$ID" >"${T}/s.out" 2>"${T}/s.err" &
+  mkdir -p "${T}/hold"
+  GH_STUB_HOLD="${T}/hold" GH_STUB_AUTH=fail bash "$CONSENT" send "$ID" >"${T}/s.out" 2>"${T}/s.err" &
   local pid=$!
-  wait_for_claim "$ID"
+  wait_for_file "${T}/hold/held"
+  [ -n "$(claimed_of "$ID")" ]
   run --separate-stderr bash "$CONSENT" decline "$ID"
   DSTATUS="$status" DERR="$stderr"
+  : >"${T}/hold/release"
   SRC=0; wait "$pid" || SRC=$?
   rm -f "$FEEDBACK_BUNDLE_DIR"
 }
@@ -1129,7 +1166,10 @@ decline_mid_send() {
 @test "REQ-652: falsification: without the decline marker winning, a send that failed puts a declined record back and a later send files it" {
   scratch_harness
   remote_transport
+  # Every place the marker is honoured: before and after the put-back, and at the claim.
   drop_guard "$CONSENT" declined-wins
+  drop_guard "$CONSENT" declined-after-putback
+  drop_guard "$CONSENT" declined-claim
   decline_mid_send
   [ -e "$REC" ]
   run bash "$CONSENT" send "$ID"
@@ -1291,6 +1331,297 @@ More words."
     grep -qE "^\| \`show\` \| \`${code}\` \|" "$SKILL" || { echo "show exit ${code} not in the SKILL" >&2; return 1; }
   done
   grep -qE '^\| `decline` \| `4` \|.*cannot recall' "$SKILL"
+  # A decline after a send that filed or bundled it says so (exit 4), and never that nothing was sent.
+  grep -qE '^\| `decline` \| `4` \|.*already sent' "$SKILL"
+  run ! grep -qE '^\| `decline` \| `0` \| declined: nothing was sent \|$' "$SKILL"
   grep -qF '<"${TMPDIR:?' "$SKILL"
   run ! grep -qF '<"$TMPDIR/' "$SKILL"
+}
+
+# --- review round 2 (AB#655) ---------------------------------------------------
+
+# mv_double <mode> — put a test double for mv first on PATH, for consent.sh:
+#   decline-on-putback: just before a claimed record (.sending-<id>-*) is
+#     renamed back to <id>, run `consent.sh decline <id>` to its end (once),
+#     its exit code in ${T}/mvd.rc and its stderr in ${T}/mvd.err: a decline
+#     landing between the put-back's marker check and its rename, every time.
+#   plant-record: just before a staging record (.showing-<id>) is renamed to
+#     <id>, make a directory at <id>, as a racing process could.
+# Everything else, and then the rename itself, is the real mv.
+mv_double() {
+  mkdir -p "${T}/mvbin"
+  printf '#!/usr/bin/env bash\nREAL_MV=%q\nMV_MODE=%q\nMV_CONSENT=%q\nT=%q\n' \
+    "$(command -v mv)" "$1" "$CONSENT" "$T" >"${T}/mvbin/mv"
+  cat >>"${T}/mvbin/mv" <<'DOUBLE'
+src="${@:$(($# - 1)):1}"
+dst="${@:$#:1}"
+s="${src##*/}" d="${dst##*/}"
+if [[ "$d" =~ ^[0-9a-f]{16}$ ]]; then
+  case "$MV_MODE:$s" in
+    decline-on-putback:.sending-*)
+      if [ ! -e "${T}/mvd.done" ]; then
+        : >"${T}/mvd.done"
+        rc=0; bash "$MV_CONSENT" decline "$d" >/dev/null 2>"${T}/mvd.err" || rc=$?
+        printf '%s\n' "$rc" >"${T}/mvd.rc"
+      fi ;;
+    plant-record:.showing-*) mkdir -p -- "$dst" ;;
+  esac
+fi
+exec "$REAL_MV" "$@"
+DOUBLE
+  chmod +x "${T}/mvbin/mv"
+  export PATH="${T}/mvbin:${PATH}"
+}
+
+# unmv — take the mv double off PATH again.
+unmv() {
+  PATH="${PATH#"${T}/mvbin:"}"
+  export PATH
+}
+
+@test "REQ-652: a send that claims a preview already declined discards it and sends nothing" {
+  scratch_harness
+  remote_transport
+  show_ok "Declined just before the claim."
+  # The decline's marker is down, its removal of the record not yet done: the
+  # send that claims the record now must not deliver it.
+  date +%s >"${FEEDBACK_STATE_DIR}/pending/.declined-${ID}"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"was declined; it is discarded and nothing was sent"* ]] || false
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+  [ ! -e "$REC" ]
+  [ -z "$(claimed_of "$ID")" ]
+}
+
+@test "REQ-652: falsification: without the marker check at the claim, a declined preview claimed before its removal IS sent" {
+  scratch_harness
+  remote_transport
+  drop_guard "$CONSENT" declined-claim
+  show_ok "Declined just before the claim."
+  date +%s >"${FEEDBACK_STATE_DIR}/pending/.declined-${ID}"
+  run bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+}
+
+@test "REQ-652: a decline landing between the put-back's marker check and its rename is not undone" {
+  scratch_harness
+  remote_transport
+  show_ok "Decline me inside the put-back."
+  no_bundle_dir
+  mv_double decline-on-putback
+  run --separate-stderr env GH_STUB_AUTH=fail bash "$CONSENT" send "$ID"
+  unmv
+  rm -f "$FEEDBACK_BUNDLE_DIR"
+  # The decline ran, inside the window, and found the send in flight.
+  [ "$(cat "${T}/mvd.rc")" -eq 4 ]
+  grep -q 'cannot recall' "${T}/mvd.err"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"declined while this send was in flight"* ]] || false
+  [[ "$stderr" != *"still pending"* ]] || false
+  [ ! -e "$REC" ]
+  [ -z "$(claimed_of "$ID")" ]
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_create_calls)" -eq 0 ]
+}
+
+@test "REQ-652: falsification: without the check after the put-back, that decline is undone, and without the claim check a later send files it" {
+  scratch_harness
+  remote_transport
+  drop_guard "$CONSENT" declined-after-putback
+  show_ok "Decline me inside the put-back."
+  no_bundle_dir
+  mv_double decline-on-putback
+  run --separate-stderr env GH_STUB_AUTH=fail bash "$CONSENT" send "$ID"
+  unmv
+  rm -f "$FEEDBACK_BUNDLE_DIR"
+  [ "$(cat "${T}/mvd.rc")" -eq 4 ]
+  # The declined preview is pending again.
+  [ -f "${REC}/report.json" ]
+  [[ "$stderr" == *"still pending"* ]] || false
+  drop_guard "$CONSENT" declined-claim
+  run bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+}
+
+@test "REQ-652: show keeps a decline marker past the TTL while its record or a claimed copy of it is still there" {
+  P="${FEEDBACK_STATE_DIR}/pending"
+  show_ok "Make the directory."
+  old="$(( $(date +%s) - 4000 ))"
+  # A send in flight past the TTL, a kept copy, and a record the decline could not remove.
+  mkdir "${P}/.sending-6666666666666666-1" "${P}/.sending-7777777777777777-1" "${P}/8888888888888888"
+  date +%s >"${P}/.sending-6666666666666666-1/created"
+  date +%s >"${P}/.sending-7777777777777777-1/kept"
+  for f in preview.json report.json created; do date +%s >"${P}/8888888888888888/${f}"; done
+  for i in 6666666666666666 7777777777777777 8888888888888888 9999999999999999; do
+    printf '%s\n' "$old" >"${P}/.declined-${i}"
+  done
+  show_ok "Sweep."
+  [ -f "${P}/.declined-6666666666666666" ]
+  [ -f "${P}/.declined-7777777777777777" ]
+  [ -f "${P}/.declined-8888888888888888" ]
+  # Nothing left to guard: it goes.
+  [ ! -e "${P}/.declined-9999999999999999" ]
+}
+
+@test "REQ-652: falsification: without keeping the marker of a record in use, show sweeps it while the send is in flight" {
+  scratch_harness
+  drop_guard "$CONSENT" marker-kept
+  P="${FEEDBACK_STATE_DIR}/pending"
+  show_ok "Make the directory."
+  mkdir "${P}/.sending-6666666666666666-1"
+  date +%s >"${P}/.sending-6666666666666666-1/created"
+  printf '%s\n' "$(( $(date +%s) - 4000 ))" >"${P}/.declined-6666666666666666"
+  show_ok "Sweep."
+  [ ! -e "${P}/.declined-6666666666666666" ]
+}
+
+@test "REQ-652: decline after a send that filed the report says it was already sent, where, and exits 4; never that nothing was sent" {
+  scratch_harness
+  remote_transport
+  show_ok "Filed, then declined."
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  run --separate-stderr bash "$CONSENT" decline "$ID"
+  [ "$status" -eq 4 ]
+  [[ "$stderr" == *"already sent (filed): https://github.com/acme/harness/issues/7; this decline cannot recall it"* ]] || false
+  [[ "$stderr" != *"Nothing was sent"* ]] || false
+  [[ "$stderr" != *"sent nothing"* ]] || false
+  [ "$(gh_create_calls)" -eq 1 ]
+}
+
+@test "REQ-652: decline after a send that bundled the report says so too; the note ages out after HF_KEPT_DAYS days" {
+  days="$(sed -n 's/^HF_KEPT_DAYS=\([0-9][0-9]*\)$/\1/p' "$CONSENT")"
+  [ -n "$days" ]
+  show_ok "Bundled, then declined."
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  bundle="$(jq -r .location <<<"$output")"
+  [ -f "$bundle" ]
+  run --separate-stderr bash "$CONSENT" decline "$ID"
+  [ "$status" -eq 4 ]
+  [[ "$stderr" == *"already sent (bundled): ${bundle}; this decline cannot recall it"* ]] || false
+  # The note is private, and goes after HF_KEPT_DAYS days; a younger one stays.
+  note="${FEEDBACK_STATE_DIR}/pending/.sent-${ID}"
+  [ "$(_mode "$note")" = "600" ]
+  sed "1s/.*/$(( $(date +%s) - days * 86400 + 600 ))/" "$note" >"${T}/note" && cat "${T}/note" >"$note"
+  sent_id="$ID"
+  show_ok "Another."
+  [ -f "$note" ]
+  sed "1s/.*/$(( $(date +%s) - days * 86400 - 600 ))/" "$note" >"${T}/note" && cat "${T}/note" >"$note"
+  show_ok "And another."
+  [ ! -e "$note" ]
+  run --separate-stderr bash "$CONSENT" decline "$sent_id"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"no pending preview ${sent_id} (never shown, expired, or already sent); this decline sent nothing."* ]] || false
+}
+
+@test "REQ-652: falsification: without the note of a send made, decline after a filed send exits 0 as if there was nothing to recall" {
+  scratch_harness
+  remote_transport
+  drop_guard "$CONSENT" sent-tombstone
+  show_ok "Filed, then declined."
+  run bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  run --separate-stderr bash "$CONSENT" decline "$ID"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *"already sent (filed)"* ]] || false
+}
+
+@test "REQ-652: a decline whose marker cannot be written still discards the preview, exits 3, and the preview is never sent" {
+  scratch_harness
+  remote_transport
+  show_ok "Unmarkable decline."
+  # A directory at the marker's name: the marker cannot be written.
+  mkdir "${FEEDBACK_STATE_DIR}/pending/.declined-${ID}"
+  run --separate-stderr bash "$CONSENT" decline "$ID"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"cannot record the decline of preview ${ID}"* ]] || false
+  [[ "$stderr" == *"discarded all the same"* ]] || false
+  [ ! -e "$REC" ]
+  rmdir "${FEEDBACK_STATE_DIR}/pending/.declined-${ID}"
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: when gh fails after it may have filed the issue and a bundle IS saved, send is UNCERTAIN: exit 4, no refile route, and never sent again" {
+  scratch_harness
+  remote_transport
+  show_ok "Filed, then gh failed, then bundled."
+  run --separate-stderr env GH_STUB_EXIT=1 bash "$CONSENT" send "$ID"
+  [ "$status" -eq 4 ]
+  grep -qE "^  feedback: 'github-issues' could not send \\(the send failed" <<<"$stderr"
+  [ "$(jq -r .outcome <<<"$output")" = "bundled" ]
+  bundle="$(jq -r .location <<<"$output")"
+  [ -f "$bundle" ]
+  [[ "$stderr" == *"UNCERTAIN: the transport was asked to file the report and then failed"* ]] || false
+  [[ "$stderr" == *"MAY HAVE BEEN FILED"* ]] || false
+  [[ "$stderr" == *"cannot be sent again"* ]] || false
+  # No refile route, and none of the port's words that it was not sent.
+  [[ "$stderr" != *"show --from-bundle"* ]] || false
+  [[ "$stderr" != *"preview --from-bundle"* ]] || false
+  [[ "$stderr" != *"NOT sent"* ]] || false
+  [[ "$stderr" != *"once that is reachable"* ]] || false
+  [[ "$stderr" != *"still pending"* ]] || false
+  # Not restorable: no record, no claim; a resend is refused.
+  [ ! -e "$REC" ]
+  [ -z "$(claimed_of "$ID")" ]
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 3 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+  run --separate-stderr bash "$CONSENT" decline "$ID"
+  [ "$status" -eq 4 ]
+  [[ "$stderr" == *"already sent (uncertain): ${bundle}"* ]] || false
+  [[ "$stderr" == *"MAY HAVE BEEN FILED"* ]] || false
+}
+
+@test "REQ-652: ordinary text and markdown that mention a preview are not mistaken for a frame, nor is a context named after one" {
+  local v
+  for v in 'the weekend of previews' 'the legend of preview' 'The backend of previews is slow' \
+           'The end of preview line is confusing' 'The harness feedback preview omits the origin' \
+           '## Preview step broke' '**Preview** is wrong' '***Preview*** is wrong' '// preview broke' \
+           '- [ ] preview' '> preview' '### Preview of the drain step' '* bullet about preview' '1. the preview was fine'; do
+    # As a line of the text, and as its first line, which is the title too.
+    show_ok "Real finding.
+${v}
+More words."
+    [ -d "$REC" ] || { echo "refused mid-text: ${v}" >&2; return 1; }
+    show_ok "${v}
+More words."
+    [ -d "$REC" ] || { echo "refused as the title: ${v}" >&2; return 1; }
+  done
+  # The rendered body's own lines are the port's, not the Reporter's: a skill
+  # and phase that spell "harness feedback preview" are not a frame.
+  run --separate-stderr bash "$CONSENT" show --class bug --skill harness-feedback --phase preview <<<"Nothing odd here."
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"NOTHING HAS BEEN SENT"* ]] || false
+}
+
+@test "REQ-652: show refuses a staging record that a directory planted at the record's name took inside it" {
+  show_ok "Make the directory."
+  mv_double plant-record
+  run --separate-stderr bash "$CONSENT" show --class bug --skill drain --phase publish <<<"Planted."
+  unmv
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"appeared at the name of preview"* ]] || false
+  [[ "$output" != *"NOTHING HAS BEEN SENT"* ]] || false
+  # Only the first preview is left, and no staging record anywhere.
+  [ "$(pending_count)" -eq 1 ]
+  [ -d "$REC" ]
+  [ -z "$(find "${FEEDBACK_STATE_DIR}/pending" -name '.showing-*')" ]
+}
+
+@test "REQ-652: a send keeps only its own messages: a record put back twice holds one send.err file, not one per send" {
+  show_ok "Dry, twice."
+  run --separate-stderr env FEEDBACK_DRY_RUN=1 bash "$CONSENT" send "$ID"
+  [ "$status" -eq 1 ]
+  run --separate-stderr env FEEDBACK_DRY_RUN=1 bash "$CONSENT" send "$ID"
+  [ "$status" -eq 1 ]
+  [ "$(find "$REC" -name 'send.err.*' | wc -l | tr -d ' ')" -eq 1 ]
 }

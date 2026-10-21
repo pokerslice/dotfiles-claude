@@ -22,28 +22,35 @@
 #     an end line that carry the preview id, then an approval line that carries
 #     it too. It prints a preview id, never the token.
 #   - The id is the real binding: it is random and unknown until `show` runs, so
-#     report text cannot carry the real frame. Refusing text with a frame-like
-#     line (any spelling of "end of preview" or "harness feedback preview", or a
-#     line that opens with symbols and mentions a preview) is best effort on top
-#     of that, and fails closed: text that cannot be checked is refused.
+#     report text cannot carry the real frame, nor the approval line, which
+#     carries the id too. Refusing report text with a frame-like line (one that
+#     starts with a common spelling of "end of preview" or "harness feedback
+#     preview", or opens with a run of frame symbols and mentions a preview) is
+#     best effort on top of that, and fails closed: text that cannot be checked
+#     is refused. Lookalike letters from other scripts are not folded: a line
+#     spelled with them is not caught, and the id is what tells it apart.
 #   - `send <id>` submits with the token of THAT record; there is no way to pass
 #     a token in. It first claims the record by renaming it, so of two sends of
-#     one id at most one reaches the port. A record that does not exist (never
-#     shown, declined, already sent) or is older than FEEDBACK_PREVIEW_TTL
-#     seconds (default 3600) is refused with nothing sent, and a payload changed
-#     after it was shown no longer matches its token, so the port refuses it.
+#     one id at most one reaches the port, and a claimed record that has been
+#     declined is discarded unsent. A record that does not exist (never shown,
+#     declined, already sent) or is older than FEEDBACK_PREVIEW_TTL seconds
+#     (default 3600) is refused with nothing sent, and a payload changed after
+#     it was shown no longer matches its token, so the port refuses it.
 #     FEEDBACK_PREVIEW_TTL is read at send time, so whoever runs `send` can
 #     raise it: the TTL is instructed, not enforced.
 #   - `decline <id>` discards the record and leaves a `.declined-<id>` marker,
 #     so a send of it already in flight that does not deliver discards its
 #     record instead of putting it back. A preview declined before any send of
 #     it makes zero transport calls: no bundle, no issue, no network, and it
-#     cannot be sent later. A send already in flight cannot be recalled: decline
-#     then says so, and exits 4.
-#   - A send that may have filed the report (UNCERTAIN, or the transport was
-#     attempted and failed) is never pending again. Its approved copy, unless
-#     a bundle holds it, is kept as `.sending-<id>-*` for HF_KEPT_DAYS days;
-#     `show` then discards it and says so.
+#     cannot be sent later. A send in flight, or one already made, cannot be
+#     recalled: decline then says so, and exits 4. A send that filed or bundled
+#     the report leaves a `.sent-<id>` note of the time, outcome and location
+#     for HF_KEPT_DAYS days, which is how decline knows.
+#   - A send that may have filed the report (UNCERTAIN: no location, or the
+#     transport was attempted and failed, whether or not a bundle was saved
+#     after) is never pending again, and is offered no route to file it. Its
+#     approved copy, unless a bundle holds it, is kept as `.sending-<id>-*` for
+#     HF_KEPT_DAYS days; `show` then discards it and says so.
 #   - The origin is opt-in: without --origin, the port gets none and the report
 #     carries none.
 #
@@ -58,9 +65,10 @@
 #
 # Exit codes: 0 done · 1 not delivered for a declared reason (the port's
 # DECLINED: preserved as a bundle, or a dry run) · 3 refused or failed, nothing
-# sent · 4 UNCERTAIN: the transport may have filed the report (from `send`, or
-# from a `decline` that came too late); never send it again before checking the
-# intake · 64 usage. Any other code is the port's, passed through.
+# sent · 4 UNCERTAIN: the transport may have filed the report (from `send`; or
+# from a `decline` that came too late: a send of it is in flight, was already
+# made, or ended uncertain); never send it again · 64 usage. Any other code is
+# the port's, passed through.
 
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "consent.sh requires bash (run with bash or from a bash shell)" >&2
@@ -145,15 +153,22 @@ _hf_record_ok() {
   done
 }
 
+# _hf_age_since <epoch> — seconds since that time; 1 when it is not a time, or
+# in the future.
+_hf_age_since() {
+  local now
+  [[ "$1" =~ $HF_EPOCH_RE ]] || return 1
+  now="$(date +%s)"
+  [ "$now" -ge "$1" ] || return 1
+  printf '%s' "$((now - $1))"
+}
+
 # _hf_age_of <stamp-file> — seconds since the epoch time the file holds; 1 when
 # it is unreadable or in the future.
 _hf_age_of() {
-  local stamp now
+  local stamp
   stamp="$(cat -- "$1" 2>/dev/null)" || return 1
-  [[ "$stamp" =~ $HF_EPOCH_RE ]] || return 1
-  now="$(date +%s)"
-  [ "$now" -ge "$stamp" ] || return 1
-  printf '%s' "$((now - stamp))"
+  _hf_age_since "$stamp"
 }
 
 # _hf_age <record-dir> — seconds since `show` wrote the record.
@@ -192,13 +207,32 @@ _hf_claim() {
   printf '%s' "$to"
 }
 
+# _hf_declined <pending-dir> <id> — 0 when that preview has a decline marker.
+_hf_declined() {
+  [ -e "$1/.declined-$2" ] || [ -L "$1/.declined-$2" ]
+}
+
 # _hf_unclaim <claimed> <record> — put a record that was not delivered back
 # where `send` finds it, unless it was declined meanwhile: then discard it and
-# return 1. The marker sits beside the record: <pending>/.declined-<id>.
+# return 1. The marker sits beside the record: <pending>/.declined-<id>. It is
+# checked again after the rename: a decline that landed between the first check
+# and the rename found neither the record nor, once renamed, the claim.
 _hf_unclaim() {
-  local mark="${2%/*}/.declined-${2##*/}"
-  if [ -e "$mark" ] || [ -L "$mark" ]; then rm -rf -- "$1"; return 1; fi  # falsify:declined-wins
+  local pend="${2%/*}" id="${2##*/}"
+  if _hf_declined "$pend" "$id"; then rm -rf -- "$1"; return 1; fi  # falsify:declined-wins
   [ "$1" = "$2" ] || [ -e "$2" ] || mv -- "$1" "$2" 2>/dev/null || true
+  if _hf_declined "$pend" "$id"; then rm -rf -- "$1" "$2"; return 1; fi  # falsify:declined-after-putback
+}
+
+# _hf_sent <pending-dir> <id> <outcome> <location> — a send consumed the record
+# (filed, or bundled, or UNCERTAIN with a bundle): leave a note of the time,
+# the outcome and the location, so a later `decline` says it was sent instead
+# of that nothing was. Written before the record goes, so that at every moment
+# after the claim one of the two is there. Swept after HF_KEPT_DAYS days.
+_hf_sent() {
+  local t="$1/.sent-$2" loc
+  loc="$(printf '%s' "$4" | tr -d '[:cntrl:]')"
+  (umask 077 && rm -f -- "$t" && set -C && printf '%s\n%s\n%s\n' "$(date +%s)" "$3" "$loc" >"$t") 2>/dev/null || _hf_say "WARNING: cannot record that preview $2 was sent; a later decline of it will not know."  # falsify:sent-tombstone
 }
 
 # _hf_keep <claimed> — a send that may have filed the report: the claimed copy
@@ -231,36 +265,57 @@ _hf_explain() {
 
 # _hf_no_markers <record-dir> — refuse report text with a line that reads like
 # the view's own frame: it could fake the end of the preview and put words
-# after it that read as the skill's. Best effort, behind the id (the header):
-# a line is refused when, lowercased with everything but a-z deleted, it holds
-# "endofpreview" or "harnessfeedbackpreview" (any spacing, punctuation, case,
-# accent or digit between the letters), checked on every line of the title and
-# body; or when a line of the title or of the report text opens with two or more
-# symbols (neither letter, digit nor space) and mentions "preview" (a frame
-# drawn with other characters). That second rule reads the report text rather
-# than the rendered body, whose own machine-readable line opens with `{"` and
-# carries the text. Any id, not only this preview's: the id is unknown until
-# show runs. jq 1.6 compatible. Fails CLOSED: jq exit 1 is the one pass; 0 is a
-# frame-like line, anything else a check that did not run.
+# after it that read as the skill's. Best effort, behind the id (the header).
+# Checked on every line of the report text, and on the title, which the port
+# cuts from it; never on the rest of the rendered body, whose class, context
+# and version lines are the port's, not the Reporter's. A line is also checked
+# piece by piece where a CR, VT, FF, NEL or a Unicode line or paragraph
+# separator breaks it, since a display may break it there too. A line (or
+# piece) is refused when
+#   - lowercased with everything but a-z deleted, it STARTS with "endofpreview"
+#     or "harnessfeedbackpreview": the common spellings, with any spacing,
+#     punctuation, case, accent or digit between the letters. Only at the
+#     start: "the weekend of previews" is ordinary text, and so is any line that
+#     only mentions the frame in a sentence;
+#   - or it mentions "preview" (spelled as above) and, with combining marks and
+#     invisible format and control characters deleted, opens with a run of
+#     three or more of one frame symbol (= - _ * # ~ + and their dash,
+#     box-drawing and fullwidth lookalikes, spaces allowed between them), or
+#     with a run of two or more that a run of two or more also closes, each set
+#     off by a space ("~~ Final preview ~~"). Ordinary markdown is not a frame:
+#     a heading (# to ######, then a space), bold or italic markers glued to a
+#     word (**Preview**, ***Preview***), a list item, a quote, a comment.
+# Lookalike letters from other scripts are not folded (common spellings only):
+# the random id on the frame and approval lines is what binds the view. Any id
+# is refused, not only this preview's: the id is unknown until show runs. jq 1.6
+# compatible. Fails CLOSED: jq exit 1 is the one pass; 0 names the frame-like
+# line, anything else is a check that did not run.
 _hf_no_markers() {
-  local rc=0
-  # shellcheck disable=SC2016  # $p and $r are jq variables, not shell ones
-  _hf_jq -e -n '
-    def spelled_frame:
-      ascii_downcase | explode | map(select(. >= 97 and . <= 122)) | implode
-      | test("endofpreview|harnessfeedbackpreview");
-    def drawn_frame: test("^\\s*[^\\p{L}\\p{N}\\s]{2,}") and test("preview"; "i");
+  local rc=0 where
+  # shellcheck disable=SC2016  # $p, $r, $l and $i are jq variables, not shell ones
+  where="$(_hf_jq -r -e -n '
+    def letters: ascii_downcase | explode | map(select(. >= 97 and . <= 122)) | implode;
+    def visible: [scan("[^\\p{M}\\p{Cf}\\p{Cc}]")] | join("");
+    def fc: "[=\\-_*#~+\u2010-\u2015\u2212\u2261\u2500-\u259f\u2e3a\u2e3b\u3013\ufe66\uff03\uff0a\uff0b\uff0d\uff1d\uff3f\uff5e]";
+    def spelled: letters | test("^(endofpreview|harnessfeedbackpreview)");
+    def opening_run:
+      test("^\\s*(" + fc + ")(?:\\s*\\1){2,}")
+      and (test("^\\s*#{1,6}\\s") | not)
+      and (test("^\\s*([*_])\\1{0,2}[^\\s*_]") | not);
+    def closed_run: test("^\\s*(" + fc + ")\\1+\\s.*\\s(" + fc + ")\\2+\\s*$");
+    def drawn: (letters | contains("preview")) and (visible | opening_run or closed_run);
+    def framed: . as $l | [$l] + ($l | split("[\r\u000b\u000c\u0085\u2028\u2029]"; null)) | any(spelled or drawn);
     input as $p | input as $r
     | if [$p.title, $p.body, $r.text] | all(type == "string")
-      then ([$p.title, $p.body] | map(split("\n")[]) | any(spelled_frame))
-        or ([$p.title, $r.text] | map(split("\n")[]) | any(drawn_frame))
+      then ([ ($r.text | split("\n") | range(0; length) as $i | select(.[$i] | framed) | "line \($i + 1) of the report text"),
+              ($p.title | select(framed) | "the title") ] | .[0]) // false
       else error("the preview carries no title, body or text") end' \
-    "$1/preview.json" "$1/report.json" >/dev/null 2>&1 || rc=$?
+    "$1/preview.json" "$1/report.json" 2>/dev/null)" || rc=$?
   case "$rc" in
     1) return 0 ;;
     0)
       rm -rf -- "$1"
-      echo "ERROR: refused: the report text contains a line that reads like the preview's own '=== Harness feedback preview' or '=== End of preview' line (in any spelling, or drawn with other symbols), which could fake the end of what the Reporter is shown. Reword it; nothing was sent and nothing is pending." >&2
+      echo "ERROR: refused: ${where} reads like the preview's own '=== Harness feedback preview' or '=== End of preview' line (in a common spelling, or drawn with frame symbols), which could fake the end of what the Reporter is shown. Reword that line; nothing was sent and nothing is pending." >&2
       return 1 ;;
     *)
       rm -rf -- "$1"
@@ -308,24 +363,41 @@ _hf_view() {
   printf 'Approve to send exactly this (preview %s), or decline. Any change is a new preview.\n' "$id"
 }
 
+# _hf_in_use <pending-dir> <id> — 0 while that preview's record, or a claimed
+# copy of it (a send in flight, or a kept copy), is still there.
+_hf_in_use() {
+  local s
+  if [ -e "$1/$2" ] || [ -L "$1/$2" ]; then return 0; fi
+  for s in "$1/.sending-$2-"*; do
+    if [ -e "$s" ] || [ -L "$s" ]; then return 0; fi
+  done
+  return 1
+}
+
 # _hf_sweep <pending-dir> <ttl> — discard what can no longer be used: shown
 # previews older than the TTL; staged shows that crashed (older than the TTL, or
-# with no readable timestamp); decline markers older than the TTL (by then the
-# record they guard is expired too, as it was shown before it was declined);
-# and, with a notice, kept copies of sends that may have filed the report, after
-# HF_KEPT_DAYS days. A claimed record with no `kept` stamp is a send in flight,
-# or one that died: it goes only once its preview is HF_KEPT_DAYS days past the
-# TTL, which no send in flight can be (send refuses a record past the TTL).
+# with no readable timestamp); decline markers older than the TTL once neither
+# the record they guard nor a claimed copy of it is left (a send can outlast
+# the TTL, and its record must not come back undeclined); notes of sends made,
+# after HF_KEPT_DAYS days; and, with a notice, kept copies of sends that may
+# have filed the report, after HF_KEPT_DAYS days. A claimed record with no
+# `kept` stamp is a send in flight, or one that died: it goes only once its
+# preview is HF_KEPT_DAYS days past the TTL, which no send in flight can be
+# (send refuses a record past the TTL).
 _hf_sweep() {
   local r name age kid
-  for r in "$1"/* "$1"/.showing-* "$1"/.declined-* "$1"/.sending-*; do
+  for r in "$1"/* "$1"/.showing-* "$1"/.declined-* "$1"/.sent-* "$1"/.sending-*; do
     [ -e "$r" ] || [ -L "$r" ] || continue
     name="${r##*/}"
     case "$name" in
       .showing-*)
         if ! age="$(_hf_age "$r")" || [ "$age" -gt "$2" ]; then rm -rf -- "$r"; fi ;;
       .declined-*)
+        kid="${name#.declined-}"
+        if [[ "$kid" =~ $HF_ID_RE ]] && _hf_in_use "$1" "$kid"; then continue; fi  # falsify:marker-kept
         if ! age="$(_hf_age_of "$r")" || [ "$age" -gt "$2" ]; then rm -rf -- "$r"; fi ;;
+      .sent-*)
+        if ! age="$(_hf_age_since "$(sed -n 1p <"$r" 2>/dev/null)")" || [ "$age" -gt "$HF_KEPT_SECS" ]; then rm -rf -- "$r"; fi ;;
       .sending-*)
         kid="${name#.sending-}"
         kid="${kid%%-*}"
@@ -348,9 +420,11 @@ _hf_sweep() {
 # port's messages (stdin), with its refile commands (`port.sh preview
 # --from-bundle`, then `port.sh submit`) replaced by the one route back through
 # this gate, `consent.sh show --from-bundle`; under <uncertain>=1 no refile
-# route at all, as a refile could file the report twice. With <claimed>, the
-# claimed path the port named is rewritten to <record>, where the record now
-# is, or the line naming it is dropped when <record> is "" (discarded).
+# route at all, as a refile could file the report twice, and none of the
+# port's bundle lines that say the report was not sent or can be filed later.
+# With <claimed>, the claimed path the port named is rewritten to <record>,
+# where the record now is, or the line naming it is dropped when <record> is ""
+# (discarded).
 _hf_relay() {
   local refile=""
   [ -z "$1" ] || [ "$2" -eq 1 ] || refile="  feedback:   bash $(printf '%q' "${HF_DIR}/consent.sh") show --from-bundle $(printf '%q' "$1")"
@@ -359,6 +433,8 @@ _hf_relay() {
     /^  feedback:   bash .* preview --from-bundle / { if (ENVIRON["HF_REFILE"] != "") print ENVIRON["HF_REFILE"]; next }  # falsify:refile-rewrite
     /^  feedback:   bash .* submit --payload / { next }
     ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: Once a channel exists, file it by previewing it again/ { next }
+    ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: The report was NOT sent\. It is saved, complete, at:$/ { print "  feedback: The report MAY HAVE BEEN FILED. A copy is saved, complete, at:"; next }
+    ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: (It can be filed on the harness.s public intake |There is no public intake channel )/ { next }
     from != "" && index($0, from) > 0 {
       if (to == "") next
       out = ""; s = $0
@@ -453,6 +529,14 @@ hf_show() {
     echo "ERROR: cannot make the preview ${id} pending; nothing was sent and nothing is pending." >&2
     return 3
   fi
+  # A directory (or a link to one) that appeared at the record's name between
+  # the check and the rename took the staging record inside it: what sits at
+  # the record's name is then not the one checked. Discard both.
+  if [ -e "${rec}/.showing-${id}" ] || [ -L "${rec}/.showing-${id}" ]; then
+    rm -rf -- "${rec}/.showing-${id}" "$rec"
+    echo "ERROR: refused: something appeared at the name of preview ${id} while it was being made pending; both were discarded. Nothing was sent and nothing is pending." >&2
+    return 3
+  fi
   _hf_view "$id" "$rec" "${from_bundle:+bundle}"
 }
 
@@ -475,6 +559,9 @@ hf_send() {
   # the record.
   work="$rec"
   work="$(_hf_claim "$pend" "$id")" || { echo "ERROR: refused: preview ${id} is already being sent, or is gone. Nothing was sent by this call." >&2; return 3; }  # falsify:claim
+  # Declined between the check above and the claim: the decline found neither
+  # the record (already claimed) nor, perhaps, the claim yet. It wins.
+  if _hf_declined "$pend" "$id"; then rm -rf -- "$work"; echo "ERROR: refused: preview ${id} was declined; it is discarded and nothing was sent." >&2; return 3; fi  # falsify:declined-claim
   if ! _hf_record_ok "$work"; then
     _hf_unclaim "$work" "$rec" || true
     echo "ERROR: refused: there is no shown preview ${id} (declined, already sent, or never shown). Nothing was sent." >&2
@@ -484,7 +571,9 @@ hf_send() {
   approval="$(_hf_jq -r '.approval' "${work}/preview.json" 2>/dev/null || true)"
   requested="$(_hf_jq -r '.requested' "${work}/preview.json" 2>/dev/null || true)"
   # The port's messages go to a new file of ours that mktemp creates (O_EXCL),
-  # never through a link left at a fixed name in the record.
+  # never through a link left at a fixed name in the record. Only this send's:
+  # those of an earlier send that put the record back go first.
+  rm -f -- "${work}"/send.err.* 2>/dev/null || true
   err="$(mktemp "${work}/send.err.XXXXXX" 2>/dev/null)" || err=""
   if ! [[ "$approval" =~ $HF_TOKEN_RE ]] || ! [[ "$requested" =~ $HF_IDENT_RE ]] || [ -z "$err" ]; then
     _hf_unclaim "$work" "$rec" || true
@@ -501,25 +590,31 @@ hf_send() {
   errtext="$(cat -- "$err" 2>/dev/null || true)"
 
   # Never pending again once the report may have been filed: a second send
-  # could file it twice. Filed, or complete in its bundle: consumed.
-  if [ "$uncertain" -eq 1 ] || { [ "$attempted" -eq 1 ] && [ "$outcome" != "filed" ] && [ "$outcome" != "bundled" ]; }; then
+  # could file it twice. That is so when the transport gave no location, and
+  # when it was asked to file the report and then failed, whether or not the
+  # port then saved a bundle: the failure may have come after the issue was
+  # made. No route to file it is offered: the Reporter checks the intake.
+  if [ "$uncertain" -eq 1 ] || { [ "$attempted" -eq 1 ] && [ "$outcome" != "filed" ]; }; then
     [ -z "$errtext" ] || printf '%s\n' "$errtext" | _hf_relay "$bundle" 1
     [ -z "$out" ] || printf '%s\n' "$out"
     if [ "$outcome" = "filed" ] || [ "$outcome" = "bundled" ]; then
+      _hf_sent "$pend" "$id" uncertain "$location"
       rm -rf -- "$work"
+      _hf_say "a copy is in the bundle at ${location}; it cannot be sent again as preview ${id}."
     else
       _hf_keep "$work"
       _hf_say "the approved report is kept at ${work}/report.json for ${HF_KEPT_DAYS} days, then discarded; it cannot be sent again as preview ${id}."
     fi
     if [ "$uncertain" -eq 1 ]; then
-      _hf_say "UNCERTAIN: the transport reported success but gave no location, so preview ${id} MAY HAVE BEEN FILED. Do not send it again. Check the intake first, and file the kept copy only if the report is not there."
+      _hf_say "UNCERTAIN: the transport reported success but gave no location, so preview ${id} MAY HAVE BEEN FILED. Do not send it again, by this or any route. Check the intake first; if the report is not there, contact the harness maintainer rather than filing it again."
     else
-      _hf_say "UNCERTAIN: the transport was asked to file the report and then failed, so preview ${id} MAY HAVE BEEN FILED. Do not send it again. Check the intake first, and file the kept copy only if the report is not there."
+      _hf_say "UNCERTAIN: the transport was asked to file the report and then failed, so preview ${id} MAY HAVE BEEN FILED. Do not send it again, by this or any route. Check the intake first; if the report is not there, contact the harness maintainer rather than filing it again."
     fi
     return 4
   fi
   case "$outcome" in
     filed|bundled)
+      _hf_sent "$pend" "$id" "$outcome" "$location"
       rm -rf -- "$work"
       [ -z "$errtext" ] || printf '%s\n' "$errtext" | _hf_relay "$bundle" 0
       [ -z "$out" ] || printf '%s\n' "$out" ;;
@@ -543,28 +638,53 @@ hf_send() {
 hf_decline() {
   if [ $# -ne 1 ]; then _hf_usage; return 64; fi
   _hf_valid_id "$1" || return 64
-  local id="$1" pend rec claimed
+  local id="$1" pend rec claimed sent outcome location marked=1 had=0 rc=0
   pend="$(_hf_pending)" || return 3
   rec="${pend}/${id}"
-  # The marker first, so a send that claims the record from here on, and does
-  # not deliver it, discards it instead of putting it back.
-  _hf_stamp "${pend}/.declined-${id}" || {
-    echo "ERROR: cannot record the decline of preview ${id} in ${pend}. Nothing was sent by this call; do not send it." >&2; return 3; }
-  local had=0
+  # The marker first: a send that claims the record from here on, or puts it
+  # back after not delivering it, discards it on seeing the marker. A marker
+  # that cannot be written does not keep the record: it is discarded all the
+  # same, and only the exit code and the message change.
+  _hf_stamp "${pend}/.declined-${id}" || marked=0
   if [ -e "$rec" ] || [ -L "$rec" ]; then
     rm -rf -- "$rec"  # falsify:decline-discards
     had=1
   fi
+  # The claim before the note of a send made: a send writes its note before it
+  # lets go of its claim, so a send that got the record is found by one of them.
   claimed="$(find "$pend" -mindepth 1 -maxdepth 1 -name ".sending-${id}-*" -print 2>/dev/null | head -n 1)"
+  sent="${pend}/.sent-${id}"
   if [ -n "$claimed" ]; then
     _hf_say "UNCERTAIN: declined too late: a send of preview ${id} is in flight, or ended UNCERTAIN, and a decline cannot recall it. The report MAY HAVE BEEN FILED: check the harness's intake. It will not be pending again."
-    return 4
+    rc=4
+  elif [ -e "$sent" ] || [ -L "$sent" ]; then
+    outcome="$(sed -n 2p <"$sent" 2>/dev/null | tr -d '[:cntrl:]')" || outcome=""
+    location="$(sed -n 3p <"$sent" 2>/dev/null | tr -d '[:cntrl:]')" || location=""
+    case "$outcome" in filed|bundled|uncertain) ;; *) outcome="outcome not recorded" ;; esac
+    [ -n "$location" ] || location="(no location recorded)"
+    _hf_say "declined too late: preview ${id} was already sent (${outcome}): ${location}; this decline cannot recall it."
+    case "$outcome" in
+      bundled) _hf_say "a bundle is a file on this machine: nothing went over the network, and the file can be deleted." ;;
+      uncertain) _hf_say "UNCERTAIN: the report MAY HAVE BEEN FILED: check the harness's intake." ;;
+    esac
+    rc=4
   fi
-  if [ "$had" -eq 1 ]; then
-    _hf_say "declined: preview ${id} is discarded. Nothing was sent and nothing was saved."
-  else
-    _hf_say "declined: there is no pending preview ${id}. Nothing was sent."
+  # Again, last: a record a send put back after the checks above goes too.
+  if [ -e "$rec" ] || [ -L "$rec" ]; then
+    rm -rf -- "$rec"  # falsify:decline-discards-late
+    had=1
   fi
+  if [ "$marked" -eq 0 ]; then
+    echo "ERROR: cannot record the decline of preview ${id} in ${pend}; its pending record was discarded all the same, if it was there. Nothing was sent by this call; do not send that preview." >&2
+    [ "$rc" -eq 4 ] || rc=3
+  elif [ "$rc" -eq 0 ]; then
+    if [ "$had" -eq 1 ]; then
+      _hf_say "declined: preview ${id} is discarded. Nothing was sent and nothing was saved."
+    else
+      _hf_say "declined: there is no pending preview ${id} (never shown, expired, or already sent); this decline sent nothing."
+    fi
+  fi
+  return "$rc"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

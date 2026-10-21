@@ -109,8 +109,8 @@ the token) and keeps a record of that payload; `send <id>` submits only a
 payload that has a `show` record, with that record's own token, once, and only
 within `FEEDBACK_PREVIEW_TTL` seconds of the show; `decline <id>` discards it
 without calling the port, so a report declined before any send of it makes
-zero transport calls (a send already in flight cannot be recalled, and
-`decline` says so).
+zero transport calls (a send in flight, or one already made, cannot be
+recalled: `decline` says so and exits `4`).
 What the gate enforces is that a `show` record exists for the exact payload.
 That a **person** saw the view and approved it is instructed by the skill, not
 enforced: an agent can run `show` then `send` back to back. Nor can it stop an
@@ -580,7 +580,10 @@ address the harness does not have:
   exists then. When the report went through the `/harness-feedback` skill,
   its `consent.sh` replaces those two commands with the one route back through
   its gate, `consent.sh show --from-bundle <file>`, so the reporter is shown the
-  rebuilt report before it can be sent.
+  rebuilt report before it can be sent. When that send is UNCERTAIN
+  (`consent.sh` exit `4`: the transport may have filed the report before the
+  bundle was written), it offers no route at all, and drops or rewrites the
+  lines above that say the report was not sent or can be filed later.
 
 ### github-issues — the public intake
 
