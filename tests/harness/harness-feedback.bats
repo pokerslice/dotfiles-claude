@@ -938,9 +938,12 @@ two_sends() {
   [[ "$stderr" != *"show --from-bundle"* ]] || false
   [[ "$stderr" != *"preview --from-bundle"* ]] || false
   [[ "$stderr" != *"previewing it again"* ]] || false
-  # Nor the port's bundle words that the report was not sent, or can be filed later.
+  # Nor the port's bundle words that the report was not sent, or can be filed later,
+  # nor the adapter's hint to deliver the local copy.
   [[ "$stderr" != *"NOT sent"* ]] || false
   [[ "$stderr" != *"once that is reachable"* ]] || false
+  [[ "$stderr" != *"Check the issues of"* ]] || false
+  [[ "$stderr" != *"before delivering the local copy"* ]] || false
   [[ "$stderr" == *"The report MAY HAVE BEEN FILED. A copy is saved, complete, at:"* ]] || false
   [ "$(jq -r .outcome <<<"$output")" = "bundled" ]
   [ -f "$(jq -r .location <<<"$output")" ]
@@ -1548,6 +1551,22 @@ unmv() {
   [ "$status" -eq 3 ]
   [ "$(gh_calls)" -eq 0 ]
   [ "$(bundle_count)" -eq 0 ]
+}
+
+@test "REQ-652: a decline whose marker cannot be written after the report was filed exits 4, names the send, and never says nothing was sent" {
+  scratch_harness
+  remote_transport
+  show_ok "Filed, then an unmarkable decline."
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 0 ]
+  mkdir "${FEEDBACK_STATE_DIR}/pending/.declined-${ID}"
+  run --separate-stderr bash "$CONSENT" decline "$ID"
+  [ "$status" -eq 4 ]
+  [[ "$stderr" == *"already sent (filed): https://github.com/acme/harness/issues/7; this decline cannot recall it"* ]] || false
+  [[ "$stderr" == *"cannot record the decline of preview ${ID}"* ]] || false
+  [[ "$stderr" == *"this decline sent nothing"* ]] || false
+  [[ "$stderr" != *"Nothing was sent"* ]] || false
+  [ "$(gh_create_calls)" -eq 1 ]
 }
 
 @test "REQ-652: when gh fails after it may have filed the issue and a bundle IS saved, send is UNCERTAIN: exit 4, no refile route, and never sent again" {

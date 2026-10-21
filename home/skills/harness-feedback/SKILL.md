@@ -210,7 +210,10 @@ preview:      <id>
 decision:     approved | declined           # the Reporter's, in their own words
 outcome:      filed <url> | bundled <path> | uncertain | declined | dry-run | refused (<exit>) | not-shown (no Reporter)
               # uncertain: `send` exit 4 (no location; or attempted, then failed), or
-              # `decline` exit 4 (a send in flight, already sent, or ended uncertain)
+              # `decline` exit 4 (a send in flight, or one whose note says uncertain
+              # or records no outcome)
+              # a `decline` exit 4 that finds the report already filed or bundled:
+              # decision `declined`, outcome `filed <url>` / `bundled <path>` as named
 ```
 
 ## Conventions

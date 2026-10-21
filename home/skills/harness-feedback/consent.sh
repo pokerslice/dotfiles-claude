@@ -435,6 +435,7 @@ _hf_relay() {
     ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: Once a channel exists, file it by previewing it again/ { next }
     ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: The report was NOT sent\. It is saved, complete, at:$/ { print "  feedback: The report MAY HAVE BEEN FILED. A copy is saved, complete, at:"; next }
     ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: (It can be filed on the harness.s public intake |There is no public intake channel )/ { next }
+    ENVIRON["HF_UNCERTAIN"] == "1" && /^       Check the issues of / { next }
     from != "" && index($0, from) > 0 {
       if (to == "") next
       out = ""; s = $0
@@ -552,19 +553,19 @@ hf_send() {
   pend="$(_hf_pending)" || return 3
   rec="${pend}/${id}"
   if ! _hf_record_ok "$rec"; then
-    echo "ERROR: refused: there is no shown preview ${id} (declined, already sent, or never shown). Nothing was sent." >&2
+    echo "ERROR: refused: there is no shown preview ${id} (declined, already sent, or never shown); this send sent nothing." >&2
     return 3
   fi
   # One record, one send: from here on only the call whose rename won works on
   # the record.
   work="$rec"
-  work="$(_hf_claim "$pend" "$id")" || { echo "ERROR: refused: preview ${id} is already being sent, or is gone. Nothing was sent by this call." >&2; return 3; }  # falsify:claim
+  work="$(_hf_claim "$pend" "$id")" || { echo "ERROR: refused: preview ${id} is already being sent, or is gone; this send sent nothing." >&2; return 3; }  # falsify:claim
   # Declined between the check above and the claim: the decline found neither
   # the record (already claimed) nor, perhaps, the claim yet. It wins.
   if _hf_declined "$pend" "$id"; then rm -rf -- "$work"; echo "ERROR: refused: preview ${id} was declined; it is discarded and nothing was sent." >&2; return 3; fi  # falsify:declined-claim
   if ! _hf_record_ok "$work"; then
     _hf_unclaim "$work" "$rec" || true
-    echo "ERROR: refused: there is no shown preview ${id} (declined, already sent, or never shown). Nothing was sent." >&2
+    echo "ERROR: refused: there is no shown preview ${id} (declined, already sent, or never shown); this send sent nothing." >&2
     return 3
   fi
   _hf_fresh "$id" "$work" "$ttl" || return 3  # falsify:ttl
@@ -675,7 +676,7 @@ hf_decline() {
     had=1
   fi
   if [ "$marked" -eq 0 ]; then
-    echo "ERROR: cannot record the decline of preview ${id} in ${pend}; its pending record was discarded all the same, if it was there. Nothing was sent by this call; do not send that preview." >&2
+    echo "ERROR: cannot record the decline of preview ${id} in ${pend}; its pending record was discarded all the same, if it was there; this decline sent nothing. Do not send that preview." >&2
     [ "$rc" -eq 4 ] || rc=3
   elif [ "$rc" -eq 0 ]; then
     if [ "$had" -eq 1 ]; then
