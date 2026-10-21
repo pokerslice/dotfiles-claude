@@ -396,8 +396,13 @@ _queue_update() {
 # -----------------------------------------------------------------------------
 #
 # Phase 4c ships alongside parallel dispatch, so two runners WILL offer changes
-# at the same time. `mkdir` is the atomic primitive available on every platform
-# this runs on (no flock on macOS). WRITERS take it; readers never do.
+# at the same time. `mkdir` is the lock primitive because there is no flock on
+# macOS. It is atomic with BSD (macOS) and GNU coreutils but NOT with uutils
+# coreutils (the default on Ubuntu 25.10 and 26.04): there the loser of its
+# check-then-create race gets EEXIST and still exits 0, so two runners can both
+# hold this lock. `integrate` is therefore supported only on macOS or GNU
+# coreutils hosts until AB#777 (AB#774; docs/security.md). WRITERS take it;
+# readers never do.
 #
 # The holder writes WHO it is into <lock>/owner, because the only useful thing
 # to say about a lock you cannot get is who has it: "held by another runner" is
@@ -455,6 +460,7 @@ _queue_lock() {
   esac
   mkdir -p "$(dirname "$f")"
   i=0
+  # DEFERRED: AB#777 — bare mkdir is not exclusive under uutils coreutils (AB#774); see _mock_acquire_dir in scripts/boards/mock.sh
   while ! mkdir "$lock" 2>/dev/null; do
     i=$((i + 1))
     if [ "$i" -ge "$tries" ]; then

@@ -508,8 +508,10 @@ of it.** An adapter that serialises only its write still lets two runners read
   adapter verifies the state, then flips and assigns. Correct for a single
   runner, small race window for a few; fleet-scale atomicity needs an external
   transactional lock, and the function is structured for one to be swapped in.
-- **mock** — atomic: a board lock (a `mkdir` on the state path, with
-  pid-and-age stale takeover) is held across the read, the test and the write,
+- **mock** — atomic: a board lock (a directory made with `mkdir` on the state
+  path, whose owner is decided by an exclusive create of a `claim` file inside it
+  — `mkdir` alone is not exclusive on every platform, e.g. uutils coreutils,
+  AB#774 — with pid-and-age stale takeover) is held across the read, the test and the write,
   and the write itself is a rename so a reader never sees a half-written board.
   Both halves are load bearing, and the reference adapter is where that is
   demonstrated — the conformance suite races two claims on one item and

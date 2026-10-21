@@ -312,6 +312,16 @@ into the shipped ones.
    assertions in `tests/**`, including the AB#552 secret canaries meant to prove
    this containment, may be vacuous because bats does not fail a test on them
    (**AB#727**). Queue only changes you would be willing to run.
+   **Platform support (AB#774, deferred to AB#777):** `queue.sh integrate` is
+   supported only on macOS or on hosts with GNU coreutils until AB#777 lands. The
+   queue lock is a bare `mkdir`, which is exclusive only if the `mkdir` binary
+   is. uutils coreutils (the default on Ubuntu 25.10 and 26.04) is not: the
+   caller that loses its check-then-create race gets `EEXIST` from the kernel
+   and still exits 0, so two runners can both believe they hold the queue and
+   the landing serialisation is gone. The same bare-`mkdir` lock guards the mock
+   forge's land step (`scripts/forge/mock.sh`), which direct landings use when a
+   repo ships no queue; it is likewise unfixed and deferred to AB#777. The mock
+   board's lock has been fixed (AB#774); the queue's and the mock forge's have not.
 
 Before tightening any level, verify that the filesystem allowlist covers the
 project and scratch paths and that the network allowlist covers Azure DevOps,
@@ -543,7 +553,8 @@ commit SHA (or a verified checksum) fixes the bytes:
   pins to an exact npm version (`AZDO_MCP_PKG`) — the top-level package only:
   `npx` resolves its transitive dependencies at run time, with no lockfile.
 - **Unpinned:** GNU `parallel` in CI (`apt-get install`, distro version), and
-  the runner image itself (`runs-on: ubuntu-latest` in every workflow floats).
+  the runner image itself (`runs-on: ubuntu-24.04` in every workflow pins the OS
+  release, not the image version, which still floats).
 
 **Unpinned residual: plugin marketplaces.** `home/settings.base.json` enables
 `frontend-design@claude-plugins-official` and

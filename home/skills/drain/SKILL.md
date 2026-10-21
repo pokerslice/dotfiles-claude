@@ -481,7 +481,9 @@ queue gated it twice, ~25 min, while its required `quality` check was already
 red, then ejected it at land.) Then **enqueue** the proposal and run `bash
 scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's
 declared capabilities and gates the **prospective merged result**, not the
-proposal head. Run integrate **detached — never under a bounded foreground
+proposal head. The queue lock is a bare `mkdir`, so integrate is supported only
+on macOS or GNU-coreutils hosts until AB#777 — not uutils (Ubuntu 25.10+/26.04
+default); see `docs/security.md`. Run integrate **detached — never under a bounded foreground
 timeout**: the gate is a multi-minute full-bar run, and a timeout (or any signal)
 that kills the process can land the merge on the forge yet exit non-zero, so the
 queue records a **false rejection** while the PR is actually MERGED. Observed
