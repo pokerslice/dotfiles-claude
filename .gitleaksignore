@@ -18,3 +18,18 @@
 # rebase of this branch and update the SHA below from its reported
 # Fingerprint if the history scan goes red again for this exact line.
 d63ae9823421736c1c3c522a28c1bd3b22a552b0:tests/harness/gitleaks-precommit.bats:figma-pat-native:32
+
+# AB#771: AB#654 (PR #166) added a fake, header-only PEM private-key line to
+# tests/harness/feedback-port.bats as a positive-control isolation probe — a
+# literal "BEGIN ... PRIVATE KEY" header with no key material, never a real
+# key. CI's pinned gitleaks 8.18.4 private-key rule flags that line when it
+# replays 6014aff's snapshot in the history scan; the local pre-commit hook
+# (gitleaks 8.30.1) does not, so the commit landed clean locally — version
+# skew between the two pinned binaries. The CURRENT working tree is fixed by
+# AB#771 commit 11cba0b (the probe is built at runtime with printf, so the
+# source never carries the contiguous header); only the historical snapshot
+# remains, and it is not something a history rewrite of main is warranted for.
+#
+# NOTE: unlike the AB#523 entry above, this SHA is a MERGED-MAIN commit
+# (6014aff, the squash-merge of PR #166), so it will NOT drift on rebase.
+6014aff47c8fc7d9d1627187ca2b396b47831b6a:tests/harness/feedback-port.bats:private-key:1921

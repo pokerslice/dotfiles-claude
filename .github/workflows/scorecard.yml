@@ -17,7 +17,8 @@ permissions: read-all
 jobs:
   scan:
     name: Scorecard analysis
-    runs-on: ubuntu-latest
+    # pinned: ubuntu-latest → 26.04 ships uutils coreutils (mkdir swallows EEXIST); DEFERRED: AB#778
+    runs-on: ubuntu-24.04
     permissions:
       security-events: write   # upload SARIF results
       id-token: write         # publish results
