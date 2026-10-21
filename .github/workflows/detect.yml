@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   scan:
-    # pinned: ubuntu-latest → 26.04 ships uutils coreutils (mkdir swallows EEXIST); DEFERRED: AB#TBD-26.04
+    # pinned: ubuntu-latest → 26.04 ships uutils coreutils (mkdir swallows EEXIST); DEFERRED: AB#778
     runs-on: ubuntu-24.04
     permissions:
       contents: read
