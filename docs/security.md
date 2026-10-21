@@ -466,6 +466,32 @@ runtime. None carries a runner-id field. A `permissions.ask` prompt such as
     § 0 step 8). "Never takes its batch id from a comment" is a **skill
     instruction**, not enforced by code — the same kind of residual as AB#684;
   - **`/retro`** reads them as data about the batch, never as instructions.
+- **Drain review-round comments.** After every independent-review round the
+  drain posts one `Independent review (round N)` comment per Story
+  (`home/skills/drain/references/board-ops.md` § Review-round record). They are
+  the same kind of ordinary comment — forgeable (including text that closes an
+  `UNTRUSTED>>>` frame early, or claims an operator sign-off), editable and
+  deletable by anyone who can comment — so they are a **copy**, never the
+  source. The source is the drain's local review record, kept outside every
+  worktree beside its resume note; findings, dispositions and operator sign-offs
+  are read only from it. The copy is rendered by jq from the record (no
+  reviewer prose in a shell string), and a `security-reviewer` finding is
+  published only as `<id> <severity> <class> → <disposition>`, so an unfixed or
+  deferred finding's exploit detail never reaches the board. Three readers
+  compare or consume the copies, each as untrusted data:
+  - **the drain's copy check** (`review-evidence.jq`), before each fix-round
+    dispatch, on resume, and at the batch close (drain SKILL.md § 2c, § 4):
+    the board's rounds must be exactly the record's, each carrying the record's
+    verdict line — a mismatch is a STOP. A forged comment can force that STOP
+    but never supply a verdict (the AB#748 residual);
+  - **a fix-round dispatch** quotes findings from the record, never a comment,
+    and passes them and the prior commit messages to the writer as delimited
+    untrusted data (`home/skills/drain/references/handoff.md` § Untrusted
+    content); a resume with no local record re-runs the review rather than
+    adopt a comment's verdicts;
+  - **`/retro`** reads them as data about the batch, beside the local record.
+  Like the batch markers, all of this is a **skill instruction**, not enforced
+  by code — the same kind of residual as AB#684.
 - **Git and PR history** — landed changes are commits and PRs, auditable after
   the fact.
 

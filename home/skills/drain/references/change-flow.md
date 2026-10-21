@@ -40,17 +40,30 @@ than none — the gate denies the edit, and the cheapest recovery from a denial 
 the logged override this design exists to prevent.
 
 ```sh
+# The drain skill as one git tree sha: SKILL.md AND references/**, as on disk in
+# $HARNESS (SKILL.md § Ports) — dirty or clean, on any branch, from any cwd.
+drain_skill_tree() {
+  local d rc=0
+  d="$(mktemp -d "${TMPDIR:-/tmp}/drain-skill.XXXXXX")" || return 1   # macOS mktemp ignores TMPDIR
+  GIT_INDEX_FILE="$d/index" git -C "$HARNESS" add -A -- home/skills/drain \
+    && GIT_INDEX_FILE="$d/index" git -C "$HARNESS" write-tree --prefix=home/skills/drain/ \
+    || rc=1
+  rm -rf "$d"
+  return "$rc"
+}
 [ "$(git -C "$WS" rev-parse --show-toplevel)" = "$WS" ] || exit 1   # wrong worktree: STOP
 mkdir -p "$WS/.claude"
-skill_sha="$(git hash-object --no-filters "$HARNESS/home/skills/drain/SKILL.md")" || exit 1   # SKILL.md § Ports
+skill_sha="$(drain_skill_tree)" || exit 1
 jq -n --arg id "AB#${id}" --arg title "$title" --arg branch "$branch" --arg runner "$RUNNER_ID" \
   --arg skill "$skill_sha" \
   '{id:$id, title:$title, branch:$branch, runner:$runner, drain_skill_sha:$skill}' \
   > "$WS/.claude/wi-context.json"
-jq -e 'type == "object" and (.id | type == "string") and (.id | length > 0)
-       and (.drain_skill_sha | type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$"))' \
+jq -en 'input | type == "object" and (.id | type == "string") and (.id | length > 0)
+        and (.drain_skill_sha | type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$"))' \
   "$WS/.claude/wi-context.json" >/dev/null || exit 1
 ```
+The check reads with `-n` + `input` so an **empty** marker (a `jq -n` above that
+wrote nothing) fails it — plain `jq -e` over an empty file exits **0** on jq 1.6.
 
 The hook requires a non-empty string `.id` — and, since AB#529, **`runner` is
 enforced too**: with it set, `gate-tracked-edit.sh` admits edits only from a
@@ -58,15 +71,57 @@ session whose `RUNNER_ID` matches, and denies every other actor (including one
 with no `RUNNER_ID` at all) by name. So `RUNNER_ID` must be exported in the
 session that writes the marker, or the drain locks itself out of its own
 worktree. `title` and `branch` remain for a human reading a stalled worktree.
-`drain_skill_sha` (AB#783) is the git blob sha of the drain skill the item was
-claimed under — the harness checkout's copy, which the installed
-`~/.claude/skills/drain` link resolves to. The hook does not read it, so a marker
+`drain_skill_sha` (AB#783) is the git **tree** sha of the whole drain skill the
+item was claimed under — `SKILL.md` and every `references/` page, which the
+installed `~/.claude/skills/drain` link resolves to in `$HARNESS`. It is built in
+a throwaway index, so it is the content on disk (a dirty harness tree counts),
+the same from any cwd and on any branch, and equal to `git -C "$HARNESS"
+rev-parse HEAD:home/skills/drain` when that tree is clean; the objects it writes
+are what the resume diff below names. The hook does not read it, so a marker
 without one (written before AB#783, or by a non-drain flow) is still a valid
-grant; a drain **resume** recomputes it and STOPs on a mismatch or an absent
-field (SKILL.md § 0 step 1, skill currency).
+grant; a drain **resume** runs the check below.
 The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
 --show-toplevel)`** without `-C "$WS"`: run from the wrong cwd, that plants a
 live protected-path grant at the main checkout, where no drain is watching it.
+
+### Skill currency on resume
+
+A **process step** (SKILL.md § 0 step 1), not a gate: no hook reads the stamp,
+so a resume that skips it reads like one that ran it — the AB#684 residual every
+§ 0 check carries. Per inherited marker, with `drain_skill_tree` from the block
+above. It reads the marker **file** only; no git command runs in the item
+worktree, and the marker's value — attacker-writable, like any file there —
+reaches git only after it passes the same pattern the writer applied, as a
+variable after `--end-of-options`:
+```sh
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+m="$(jq -r '.drain_skill_sha // "" | tostring' "$WS/.claude/wi-context.json" 2>/dev/null)" || m=""
+cur="$(drain_skill_tree)" || { echo "[drain] cannot stamp the drain skill — STOP"; exit 1; }
+if [ -z "$m" ]; then
+  echo "[drain] marker has no drain_skill_sha — STOP: no stamp to diff, full re-read"; exit 3
+elif ! [[ $m =~ $re ]]; then
+  echo "[drain] marker drain_skill_sha is malformed — report as tampering, STOP"; exit 4
+elif [ "$m" != "$cur" ]; then
+  echo "[drain] the drain skill changed since this item was claimed — STOP"
+  git -C "$HARNESS" diff --stat --end-of-options "$m" "$cur" -- \
+    || echo "[drain] $m is not in the harness object store — full re-read"
+  exit 3
+fi
+```
+**0** = current. **3** = changed: the printed `--stat` (then `git -C "$HARNESS"
+diff --end-of-options "$m" "$cur"` for the text) names what changed — or, when
+there is no stamp or the old tree is gone from `$HARNESS`'s object store (another
+clone stamped it, or `gc` pruned a dirty-tree stamp), nothing can be diffed and
+the remedy is a full re-read. **4** = malformed: nothing runs with the value and
+the marker is not rewritten. Only after the operator has acknowledged the delta
+(SKILL.md § 0) is the stamp updated, **by key only** — never by re-running the
+marker-write block, which re-derives `runner` from the current session (a
+different `RUNNER_ID` there takes the item over):
+```sh
+jq --arg s "$cur" '.drain_skill_sha = $s' "$WS/.claude/wi-context.json" >"$WS/.claude/wi-context.json.new" \
+  && mv "$WS/.claude/wi-context.json.new" "$WS/.claude/wi-context.json" || exit 1
+```
+Under `--auto` there is no operator: STOP and report, never rewrite.
 
 Removing it is a step of both the success path (SKILL.md § 2g) and the blocked
 path (§ 3): `rm "$WS/.claude/wi-context.json"`, then `ExitWorktree`.
