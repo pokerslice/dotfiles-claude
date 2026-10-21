@@ -338,9 +338,17 @@ _mock_upgrade_vocabulary() {
 # the oracle the port's claim semantics are demonstrated against; a mock that
 # fakes atomicity teaches every future adapter the wrong lesson.
 #
-# mkdir is the primitive (portable; no flock on macOS). The holder records its
-# pid and acquisition time inside the lock directory so a lock left behind by a
-# killed process can be taken over instead of wedging the board forever.
+# The lock is a DIRECTORY (portable; no flock on macOS). The holder records its
+# pid and acquisition time inside it so a lock left behind by a killed process
+# can be taken over instead of wedging the board forever.
+#
+# mkdir alone is NOT the arbiter (AB#774). It is only exclusive when the mkdir
+# implementation is: uutils coreutils (the default /usr/bin/mkdir on Ubuntu
+# 26.04, which is what GitHub's ubuntu runner now ships) checks "does it exist?"
+# and THEN calls mkdir(2); a caller that loses that race gets EEXIST from the
+# kernel and exits 0 anyway. Two processes both "created" the lock and both ran
+# the critical section. The arbiter is therefore an exclusive-create of a file
+# inside the directory — see _mock_acquire_dir.
 # -----------------------------------------------------------------------------
 
 # How long a lock may be held before another process may take it over. A mock
@@ -416,6 +424,23 @@ _mock_break_stale_lock() {
   return 1
 }
 
+# _mock_acquire_dir <lock-dir> — ONE attempt to become the sole owner of the
+# lock directory. 0 owned · 1 not owned (someone else holds it).
+#
+# Step 1, mkdir, makes the directory the unit stale-takeover moves aside. Step 2
+# decides the winner: `set -C` (noclobber) makes bash's own redirection open the
+# file O_CREAT|O_EXCL, which the kernel grants to exactly one opener per
+# directory incarnation whatever the mkdir binary did, and which runs no
+# external program that could be swapped for a lookalike with weaker semantics.
+# A caller whose mkdir "succeeded" only because the implementation swallowed
+# EEXIST fails step 2 and is told "not owned", exactly as if mkdir had failed.
+# The subshell keeps noclobber from leaking into the caller's shell.
+_mock_acquire_dir() {
+  local lock="$1"
+  mkdir "$lock" 2>/dev/null || return 1
+  ( set -C; : >"$lock/claim" ) 2>/dev/null
+}
+
 # _mock_lock — take the board lock.
 #
 # **NOT re-entrant.** Never call a locked helper from a locked operation: the
@@ -431,7 +456,7 @@ _mock_lock() {
   dir="$(dirname "$MOCK_BOARD_STATE")"
   mkdir -p "$dir" 2>/dev/null || true
   lock="${MOCK_BOARD_STATE}.lock"
-  while ! mkdir "$lock" 2>/dev/null; do
+  while ! _mock_acquire_dir "$lock"; do
     _mock_break_stale_lock "$lock" && continue
     waited=$((waited + 1))
     if [ "$waited" -gt 400 ]; then
@@ -452,7 +477,7 @@ _mock_lock() {
 _mock_try_lock() {
   [ -n "$_MOCK_LOCK_HELD" ] && return 0
   local lock="${MOCK_BOARD_STATE}.lock"
-  mkdir "$lock" 2>/dev/null || return 1
+  _mock_acquire_dir "$lock" || return 1
   _mock_lock_record "$lock"
 }
 
@@ -475,7 +500,7 @@ _mock_lock_record() {
 # _mock_unlock — release the board lock if this process holds it.
 _mock_unlock() {
   [ -n "$_MOCK_LOCK_HELD" ] || return 0
-  rm -f "${_MOCK_LOCK_HELD}/pid" "${_MOCK_LOCK_HELD}/acquired" 2>/dev/null || true
+  rm -f "${_MOCK_LOCK_HELD}/pid" "${_MOCK_LOCK_HELD}/acquired" "${_MOCK_LOCK_HELD}/claim" 2>/dev/null || true
   rmdir "$_MOCK_LOCK_HELD" 2>/dev/null || true
   _MOCK_LOCK_HELD=""
   return 0

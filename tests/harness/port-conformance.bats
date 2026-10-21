@@ -533,6 +533,52 @@ EOF
   rmdir "$lock"
 }
 
+@test "REQ-509: the board lock stays exclusive when mkdir itself is not (uutils swallows EEXIST)" {
+  # AB-774. Ubuntu 26.04 (GitHub's ubuntu runner) ships uutils coreutils, whose
+  # mkdir does "does it exist?" and THEN mkdir(2): the caller that loses that
+  # race gets EEXIST from the kernel and exits 0 anyway, so two processes both
+  # "created" the lock. The two racing tests above only catch that when the
+  # scheduler lines the processes up; this one is deterministic. It puts a mkdir
+  # that reports success for a directory that already exists first on PATH and
+  # asks whether a SECOND process can still take a lock the first one holds.
+  # The arbiter must be something other than mkdir's exit status.
+  conformance_requires_lane
+  conformance_requires_reference
+  local shim="${BATS_TEST_TMPDIR}/lying-mkdir" lock="${MOCK_BOARD_STATE}.lock"
+  mkdir -p "$shim"
+  printf '#!/bin/sh\nexec /bin/mkdir -p "$@"\n' >"${shim}/mkdir"
+  chmod +x "${shim}/mkdir"
+
+  # Precondition, so the test cannot pass vacuously: the shim really does call a
+  # second mkdir of an existing directory a success.
+  mkdir -p "${BATS_TEST_TMPDIR}/probe-dir"
+  PATH="${shim}:${PATH}" mkdir "${BATS_TEST_TMPDIR}/probe-dir" ||
+    { echo "test fixture broken: the lying mkdir did not report success for an existing directory"; return 1; }
+
+  # Holder: takes the lock and exits still holding it (no unlock).
+  run env PATH="${shim}:${PATH}" BOARD_PLATFORM=mock \
+    bash -c 'source "$0"; _mock_try_lock || exit 7' "${BOARDS}/mock.sh"
+  [ "$status" -eq 0 ] || { echo "the first process could not take a free lock: $output"; return 1; }
+  [ -d "$lock" ]
+
+  # Second process, same lying mkdir: it must be refused.
+  run env PATH="${shim}:${PATH}" BOARD_PLATFORM=mock \
+    bash -c 'source "$0"; _mock_try_lock && exit 0; exit 7' "${BOARDS}/mock.sh"
+  [ "$status" -eq 7 ] || {
+    echo "a second process took a lock that was already held (status $status): $output"
+    echo "The board lock must not rely on mkdir's exit status for mutual exclusion (AB-774);"
+    echo "use _mock_acquire_dir, whose exclusive file create is the arbiter."
+    return 1
+  }
+
+  # And neither lock path may go back to a bare mkdir as the test-and-set: the
+  # one `mkdir "$lock"` allowed is the directory step inside _mock_acquire_dir.
+  [ "$(grep -cE 'mkdir +"\$lock"' "${BOARDS}/mock.sh")" -eq 1 ] || {
+    echo "scripts/boards/mock.sh takes the board lock with a bare mkdir again (AB-774): use _mock_acquire_dir"
+    return 1
+  }
+}
+
 # @falsifies section:Board port: contract document
 @test "REQ-509: a caller cannot silently stop consulting the deviation register" {
   # board_deviation_registered is documentation, not a runtime gate (no
