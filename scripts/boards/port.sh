@@ -247,8 +247,9 @@ add_comment() {
 # get_comments — read a work item's discussion comments (read-only).
 # Usage: get_comments <id>  ->  a JSON array of {text, author, date} on stdout, each
 # comment's text SANITIZED (comments are untrusted board content — AB#531). The mirror
-# of add_comment: /retro reads the review-findings write-back comments back through this
-# rather than trusting an in-session ledger. An adapter that cannot express comments
+# of add_comment: the drain's review-copy check and /retro read the `Independent review
+# (round N)` comments back through this — untrusted copies of the drain's local review
+# record, never its source. An adapter that cannot express comments
 # returns 2 (not implemented) — never a lying empty success.
 # Exit: 0 success, 1 skip (404), 2 error (or not-implemented)
 get_comments() {

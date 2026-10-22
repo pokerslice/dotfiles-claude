@@ -40,14 +40,46 @@ than none — the gate denies the edit, and the cheapest recovery from a denial 
 the logged override this design exists to prevent.
 
 ```sh
+# The drain skill as one git tree sha: SKILL.md AND references/**, as on disk in
+# $HARNESS (SKILL.md § Ports) — dirty or clean, on any branch, from any cwd.
+# Read-only on $HARNESS/.git: the index and every object it creates live in a
+# throwaway dir, the harness store is only read (an alternate). With an old
+# stamp as $1, it also prints what changed since that stamp, to stderr.
+drain_skill_tree() {
+  local d o rc=0
+  o="$(git -C "$HARNESS" rev-parse --path-format=absolute --git-path objects)" || return 1
+  d="$(mktemp -d "${TMPDIR:-/tmp}/drain-skill.XXXXXX")" || return 1   # macOS mktemp ignores TMPDIR
+  ( export GIT_INDEX_FILE="$d/index" GIT_OBJECT_DIRECTORY="$d/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$o"
+    g() { git -C "$HARNESS" -c core.fsmonitor=false "$@"; }
+    mkdir "$d/objects" && g add -A -- home/skills/drain \
+      && t="$(g write-tree --prefix=home/skills/drain/)" && printf '%s\n' "$t" \
+      && { [ "$#" -eq 0 ] || g diff --stat --end-of-options "$1" "$t" -- >&2; }
+  ) || rc=1
+  rm -rf "$d"
+  return "$rc"
+}
 [ "$(git -C "$WS" rev-parse --show-toplevel)" = "$WS" ] || exit 1   # wrong worktree: STOP
 mkdir -p "$WS/.claude"
+# Never through a link: a planted `.claude` or marker symlink would aim the grant elsewhere.
+{ [ ! -L "$WS/.claude" ] && [ ! -L "$WS/.claude/wi-context.json" ] \
+    && [ "$(cd -P "$WS/.claude" && pwd)" = "$WS/.claude" ]; } \
+  || { echo "[drain] $WS/.claude or its marker is a symlink — STOP"; exit 1; }
+skill_sha="$(drain_skill_tree)" && [[ $skill_sha =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || exit 1
+t="$(mktemp "$WS/.claude/.wi-context.XXXXXX")" || exit 1
 jq -n --arg id "AB#${id}" --arg title "$title" --arg branch "$branch" --arg runner "$RUNNER_ID" \
-  '{id:$id, title:$title, branch:$branch, runner:$runner}' \
-  > "$WS/.claude/wi-context.json"
-jq -e 'type == "object" and (.id | type == "string") and (.id | length > 0)' \
+  --arg skill "$skill_sha" \
+  '{id:$id, title:$title, branch:$branch, runner:$runner, drain_skill_sha:$skill}' >"$t" \
+  && mv -f "$t" "$WS/.claude/wi-context.json" || { rm -f "$t"; exit 1; }
+jq -en 'input | type == "object" and (.id | type == "string") and (.id | length > 0)
+        and (.drain_skill_sha | type == "string" and test("\\A[0-9a-f]{40}([0-9a-f]{24})?\\z"))' \
   "$WS/.claude/wi-context.json" >/dev/null || exit 1
 ```
+The check reads with `-n` + `input` so an **empty** marker (a `jq -n` above that
+wrote nothing) fails it — plain `jq -e` over an empty file exits **0** on jq 1.6.
+The marker is written to a fresh `mktemp` file in a `.claude` that is checked to
+be a real directory, then renamed over the old one: a symlink planted at
+`.claude` or at the marker (a tracked symlink on the item branch, or a writer's
+edit) is refused, never followed.
 
 The hook requires a non-empty string `.id` — and, since AB#529, **`runner` is
 enforced too**: with it set, `gate-tracked-edit.sh` admits edits only from a
@@ -55,9 +87,78 @@ session whose `RUNNER_ID` matches, and denies every other actor (including one
 with no `RUNNER_ID` at all) by name. So `RUNNER_ID` must be exported in the
 session that writes the marker, or the drain locks itself out of its own
 worktree. `title` and `branch` remain for a human reading a stalled worktree.
+`drain_skill_sha` (AB#783) is the git **tree** sha of the whole drain skill the
+item was claimed under — `SKILL.md` and every `references/` page, which the
+installed `~/.claude/skills/drain` link resolves to in `$HARNESS`. It is built in
+a throwaway index and object directory, so it is the content on disk (a dirty
+harness tree counts), the same from any cwd and on any branch, and equal to `git
+-C "$HARNESS" rev-parse HEAD:home/skills/drain` when that tree is clean — and it
+writes **nothing** into `$HARNESS/.git`, so a sandbox that denies `.git` writes
+does not fail every claim. `git add` still applies the harness's clean filters
+(`.gitattributes`), exactly as a commit would, which is what makes a clean stamp
+equal the committed tree; the fsmonitor is switched off for the throwaway index.
+A clean-tree stamp stays diffable while its commit is in the harness; a
+dirty-tree stamp's objects are thrown away with the temp dir, so its resume is a
+full re-read. The hook does not read it, so a marker
+without one (written before AB#783, or by a non-drain flow) is still a valid
+grant; a drain **resume** runs the check below.
 The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
 --show-toplevel)`** without `-C "$WS"`: run from the wrong cwd, that plants a
 live protected-path grant at the main checkout, where no drain is watching it.
+
+### Skill currency on resume
+
+A **process step** (SKILL.md § 0 step 1), not a gate: no hook reads the stamp,
+so a resume that skips it reads like one that ran it — the AB#684 residual every
+§ 0 check carries. Per inherited marker, with `drain_skill_tree` from the block
+above. It reads the marker **file** only; no git command runs in the item
+worktree, and the marker's value — attacker-writable, like any file there —
+reaches git only after it passes the same pattern the writer applied, as a
+variable after `--end-of-options`:
+```sh
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+f="$WS/.claude/wi-context.json"
+if [ -L "$WS/.claude" ] || [ -L "$f" ]; then
+  echo "[drain] the marker or its directory is a symlink — report as tampering, STOP"; exit 4
+fi
+m="$(jq -r '.drain_skill_sha // "" | tostring' "$f" 2>/dev/null)" || m=""
+cur="$(drain_skill_tree)" || { echo "[drain] cannot stamp the drain skill — STOP"; exit 1; }
+if [ -z "$m" ]; then
+  echo "[drain] marker has no drain_skill_sha — STOP: no stamp to diff, full re-read"; exit 3
+elif ! [[ $m =~ $re ]]; then
+  echo "[drain] marker drain_skill_sha is malformed — report as tampering, STOP"; exit 4
+elif [ "$m" != "$cur" ]; then
+  echo "[drain] the drain skill changed since this item was claimed — STOP"
+  drain_skill_tree "$m" >/dev/null \
+    || echo "[drain] $m is not in the harness object store — full re-read"
+  exit 3
+fi
+```
+**0** = current. **3** = changed: the printed `--stat` names the pages that
+changed, to re-read — or, when there is no stamp or the old tree is in no object store (a dirty-tree
+stamp, one another clone made, or a commit since rewritten and pruned), nothing
+can be diffed and the remedy is a full re-read. **4** = malformed, or the marker
+reached through a symlink: nothing runs with the value and the marker is not
+rewritten. Only after the operator has acknowledged the delta (SKILL.md § 0) is
+the stamp updated, **by key only** — never by re-running the marker-write block,
+which re-derives `runner` from the current session (a different `RUNNER_ID`
+there takes the item over). `$cur` is the value the check above printed; in a
+fresh shell it is unset, so it is re-checked against the pattern first:
+```sh
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+f="$WS/.claude/wi-context.json"
+[[ ${cur:-} =~ $re ]] || { echo "[drain] \$cur is not a drain skill tree sha — STOP"; exit 1; }
+if [ -L "$WS/.claude" ] || [ -L "$f" ] || [ ! -f "$f" ] \
+   || [ "$(cd -P "$WS/.claude" && pwd)" != "$WS/.claude" ]; then
+  echo "[drain] the marker or its directory is a symlink — report as tampering, STOP"; exit 4
+fi
+t="$(mktemp "$WS/.claude/.wi-context.XXXXXX")" || exit 1
+jq --arg s "$cur" '.drain_skill_sha = $s' "$f" >"$t" && mv -f "$t" "$f" || { rm -f "$t"; exit 1; }
+```
+It never follows a planted link (a symlinked marker would otherwise have its
+target's keys copied into the new marker), and writes through a fresh `mktemp`
+file renamed into place, never a fixed `.new` path.
+Under `--auto` there is no operator: STOP and report, never rewrite.
 
 Removing it is a step of both the success path (SKILL.md § 2g) and the blocked
 path (§ 3): `rm "$WS/.claude/wi-context.json"`, then `ExitWorktree`.

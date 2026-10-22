@@ -62,9 +62,38 @@ flattened="$(sanitize_untrusted_text "$history")"
 # first, then — defensively — any remaining bare run of 3+ angle brackets in
 # either direction, in case some OTHER consumer down the line uses a
 # similar-looking delimiter of its own.
+#
+# AB#783 (L-3, the same class as drain references/untrusted-block.jq): one
+# replacement pass is not enough — `>>>>>` becomes `>_>>>`, which still holds
+# `>>>` — and a look-alike bracket (fullwidth `＞`) or a zero-width / bidi
+# control between two `>` hides a run from the ASCII match. So invisible
+# controls are dropped and look-alike brackets folded to ASCII first, as
+# literal UTF-8 byte sequences (correct under LC_ALL=C and a UTF-8 locale),
+# then the runs are broken repeatedly until none of three is left.
+for _c in $'\xe2\x80\x8b' $'\xe2\x80\x8c' $'\xe2\x80\x8d' $'\xe2\x80\x8e' $'\xe2\x80\x8f' \
+          $'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae' \
+          $'\xe2\x81\xa0' $'\xe2\x81\xa1' $'\xe2\x81\xa2' $'\xe2\x81\xa3' $'\xe2\x81\xa4' \
+          $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9' $'\xef\xbb\xbf' \
+          $'\xc2\xad' $'\xcd\x8f' $'\xe1\xa0\x8e'; do                # U+200B-200F, 202A-202E, 2060-2064, 2066-2069, FEFF, AD, 34F, 180E
+  flattened="${flattened//"$_c"/}"
+done
+for _c in $'\xc2\xab' $'\xe2\x89\xaa' $'\xe3\x80\x8a'; do flattened="${flattened//"$_c"/<<}"; done   # « ≪ 《
+for _c in $'\xc2\xbb' $'\xe2\x89\xab' $'\xe3\x80\x8b'; do flattened="${flattened//"$_c"/>>}"; done   # » ≫ 》
+flattened="${flattened//$'\xe2\x8b\x98'/<<<}"; flattened="${flattened//$'\xe2\x8b\x99'/>>>}"        # ⋘ ⋙
+for _c in $'\xef\xbc\x9c' $'\xef\xb9\xa4' $'\xe2\x80\xb9' $'\xe3\x80\x88' $'\xe2\x8c\xa9' $'\xe2\x9f\xa8' \
+          $'\xcb\x82' $'\xe2\x9d\xac' $'\xe2\x9d\xae' $'\xe2\x9d\xb0'; do                         # ＜ ﹤ ‹ 〈 〈 ⟨ ˂ ❬ ❮ ❰
+  flattened="${flattened//"$_c"/<}"
+done
+for _c in $'\xef\xbc\x9e' $'\xef\xb9\xa5' $'\xe2\x80\xba' $'\xe3\x80\x89' $'\xe2\x8c\xaa' $'\xe2\x9f\xa9' \
+          $'\xcb\x83' $'\xe2\x9d\xad' $'\xe2\x9d\xaf' $'\xe2\x9d\xb1'; do                         # ＞ ﹥ › 〉 〉 ⟩ ˃ ❭ ❯ ❱
+  flattened="${flattened//"$_c"/>}"
+done
+unset _c
 flattened="${flattened//UNTRUSTED>>>/UNTRUSTED>_>}"
 flattened="${flattened//<<<UNTRUSTED/<_<<UNTRUSTED}"
-flattened="${flattened//>>>/>_>}"
-flattened="${flattened//<<</<_<}"
+while [[ $flattened == *'>>>'* || $flattened == *'<<<'* ]]; do
+  flattened="${flattened//>>>/>_>}"
+  flattened="${flattened//<<</<_<}"
+done
 
 printf '%s\t<<<UNTRUSTED %s UNTRUSTED>>>\n' "$id" "$flattened"

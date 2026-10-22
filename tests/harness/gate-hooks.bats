@@ -317,6 +317,40 @@ log_lines() {
   [ "$(log_lines)" -eq 0 ]
 }
 
+# AB#783: the drain's marker also stamps drain_skill_sha (change-flow.md § The
+# work-item marker). It is read by the drain's resume check, not by the hook, so
+# it must change no gate decision: its writer is admitted, anyone else denied.
+# The marker is the one the documented marker-write block produces, run as-is
+# against a scratch harness holding a copy of the drain skill.
+@test "REQ-550: a marker carrying drain_skill_sha gates exactly like one without it" {
+  local H block
+  R="$WORK/held"
+  mkproject "$R"
+  R="$(cd -P "$R" && pwd)"
+  H="$WORK/harness"
+  mkdir -p "$H/home/skills"
+  cp -R "$REPO_ROOT/home/skills/drain" "$H/home/skills/"
+  git init -q "$H"
+  git -C "$H" add -A
+  git -C "$H" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false \
+    -c core.hooksPath=/dev/null commit -q -m harness
+  block="$(awk '/^## The work-item marker/{f=1} f&&/^```sh$/{c=1;next} c&&/^```$/{exit} c{print}' \
+    "$REPO_ROOT/home/skills/drain/references/change-flow.md")"
+  [ -n "$block" ]
+  run env WS="$R" HARNESS="$H" id=500 title=x branch=feat/x RUNNER_ID=runner-a bash -c "$block"
+  [ "$status" -eq 0 ]
+  jq -en 'input | .drain_skill_sha | test("^[0-9a-f]{40}([0-9a-f]{24})?$")' "$R/.claude/wi-context.json"
+  [ "$(jq -r '.runner' "$R/.claude/wi-context.json")" = runner-a ]
+
+  export RUNNER_ID="runner-a"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+
+  export RUNNER_ID="runner-b"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+}
+
 @test "REQ-550: a marker that names no runner admits any writer (pre-AB#529 markers keep working)" {
   R="$WORK/legacy"
   mkproject "$R"
