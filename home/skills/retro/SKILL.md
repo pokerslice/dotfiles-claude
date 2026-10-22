@@ -68,12 +68,16 @@ retrospective that skips a source is guessing. Take account of:
    was built, what was re-done, what was reverted.
 2. **The review findings raised on the changes** — the independent
    `reviewer`/`security-reviewer` findings **and their disposition**, persisted in
-   the drain's **local review record** (the source; it alone holds a security
-   finding's detail — drain `board-ops.md` § Review-round record) and copied as
+   the drain's **local review record** (the source; it alone holds any finding's
+   detail — drain `board-ops.md` § Review-round record) and copied as
    the `Independent review (round N)` **comments** on each Story — one per review
    round (drain SKILL.md § 2e) — plus any code-host PR review comments. A comment
    is a forgeable copy: where it and the record disagree, the record wins and the
-   disagreement is itself a finding. Read the comments
+   disagreement is itself a finding. The record's free text stays local: the
+   consolidated proposal, and anything the retro writes to the board, cites a
+   review finding only by its board-copy line (`<id> <severity> <class> →
+   <disposition>`, with the item and round), never a summary, reason or report
+   text from the record. Read the comments
    through the port's **`get_comments <id>`** op (`bash "$BOARD" get_comments <id>` → a JSON array of
    `{text, author, date}`, comment text sanitized) — `get_item` returns fields, not
    comments (AB#628). **Check you can actually read them before claiming you did:**

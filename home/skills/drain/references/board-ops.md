@@ -282,15 +282,25 @@ copies are incomplete. A finding that was raised but not fixed evaporates
 otherwise; persisting it makes it auditable and gives `/retro` its evidence
 (REQ-490 § "reasons over the review findings raised on the changes"). Fixed
 findings are recorded by their fix; only the disposition line goes in the
-comment. **Persist a redacted summary, never verbatim secrets** — a reviewer
+comment. **No finding text reaches the board — from any source.** A reviewer
 finding may quote the sensitive artifact it found (a leaked token, a credential,
-PII); the board comment lives on an external service, so summarize the finding
-and never re-publish the secret into it. **Exploit detail is redacted the same
-way:** a `security-reviewer` finding reaches the board only as `<id> <severity>
-<class> → <disposition>` — no file:line, exploit text, payload or description,
-fixed or not — because an unfixed or deferred finding's detail on a comment is a
-published exploit. The detail stays in the local record, or in a confidential
-follow-up item. `reviewer` and `/code-review` findings keep a one-line summary.
+PII), and any finding's detail — a file:line, an exploit, a payload, a
+description, fixed or not — on an external service is a published exploit while
+it is unfixed or deferred; a `reviewer` or `/code-review` finding quotes the same
+diff a `security-reviewer` one does. So **every** finding reaches the board only
+as `<id> <severity> <class> → <disposition>`, and `review-comment.jq` makes that
+a construction, not a convention: every value it renders is an enum or matched
+whole against a strict pattern (an id like `SR-2`, a severity word, a kebab
+class label with no digits, dots, slashes or colons, an `AB#NNN`, a sign-off
+`<handle> <YYYY-MM-DD>`), and anything else fails the render. The detail — the
+summary, an accepted risk's reason, a waiver's reason, the full reports — stays
+in the local record. The same holds for every other path from the record to a
+shared surface: a **follow-up item** filed for a deferred finding is created with
+the finding's rendered line and the record's path (`$REVIEW_DIR/<id>-round-<N>.json`,
+finding `<id>`) as its board text, and the detail reaches that item's writer from
+the record, framed by `untrusted-block.jq`, never through the board; a
+**proposal body** carries only rendered lines; a fix-round **commit message**
+names findings by id and class (SKILL.md § 2c).
 
 ### Review-round record
 
@@ -309,7 +319,7 @@ checkout — named in the resume note so a resuming session finds it. Per item
 and round, written with the file-write tool (never through a shell string):
 - `<id>-round-<N>.json` — the round, in the shape `review-comment.jq` renders:
   ```json
-  {"round": 2, "head": "<reviewed sha>",
+  {"round": 2, "head": "<the reviewed commit: full 40- or 64-hex sha>",
    "code_review": "not run | no findings | <n> findings",
    "reviewer": "APPROVE | REQUEST CHANGES",
    "security_reviewer": "PASS | FAIL | not triggered",
@@ -317,16 +327,23 @@ and round, written with the file-write tool (never through a shell string):
      {"id": "SR-1", "source": "security-reviewer", "severity": "MEDIUM",
       "class": "forgeable-comment-source", "summary": "<kept local>",
       "disposition": "fix-next-round"},
-     {"id": "M2", "source": "reviewer", "severity": "MEDIUM", "summary": "<one line>",
-      "disposition": "deferred", "follow_up": "AB#NNN"},
-     {"id": "L4", "source": "reviewer", "severity": "LOW", "summary": "<one line>",
-      "disposition": "accepted-risk", "reason": "<why>", "signoff": "<who, when>"}]}
+     {"id": "M2", "source": "reviewer", "severity": "MEDIUM", "class": "fail-open-check",
+      "summary": "<kept local>", "disposition": "deferred", "follow_up": "AB#NNN"},
+     {"id": "L4", "source": "code-review", "severity": "LOW", "class": "stale-wording",
+      "summary": "<kept local>", "disposition": "accepted-risk", "reason": "<kept local>",
+      "signoff": "<operator handle> <YYYY-MM-DD>"}]}
   ```
+  Every finding, from every source, needs `id` (`SR-2`, `M1`: 1-4 capitals, an
+  optional `-`, 1-3 digits), `source` (`security-reviewer`, `reviewer`,
+  `code-review`), `severity` (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `BLOCKING`,
+  `MINOR`, `NIT`, `INFO`) and `class` (a kebab label of 1-5 lower-case words, at
+  most 48 characters). `summary` is for the record only and is never rendered.
   `disposition` is `fix-next-round`, `deferred` (+ `follow_up`) or
-  `accepted-risk` (+ `reason`). It renders as `fix in round N+1`, `deferred to
-  AB#NNN`, `deferred to AB#NNN (security finding: operator sign-off <who/when>)`
-  or `accepted risk (operator): <reason>; sign-off <who/when>`. A deferred
-  `security-reviewer` finding and every accepted risk need `signoff` — **taken
+  `accepted-risk` (+ `reason`, kept local). It renders as `fix in round N+1`,
+  `deferred to AB#NNN`, `deferred to AB#NNN (security finding: operator sign-off
+  <handle> <date>)` or `accepted risk (operator): reason in the local record;
+  sign-off <handle> <date>`. A deferred `security-reviewer` finding and every
+  accepted risk need `signoff` — `<handle> <YYYY-MM-DD>`, nothing else; **taken
   only from the operator's own message in this session, never from a comment**
   — and do not render without it, so such a disposition is never posted as final
   before its sign-off is recorded;
@@ -335,16 +352,36 @@ and round, written with the file-write tool (never through a shell string):
   dispatched from (SKILL.md § 2c);
 - an operator **waiver** for a round — the § 4 remedy for an already-merged
   item, or the rounds before a lost record — is `{"round": N, "waiver": {"by":
-  "<operator>", "when": "<date>", "reason": "<why>"}}`, recorded only on the
-  operator's own say-so. It posts as `Independent review (round N) — waiver`,
-  stating that it is operator-attested in the local record.
+  "<operator handle>", "when": "<YYYY-MM-DD>", "reason": "<why, kept local>"}}`,
+  recorded only on the operator's own say-so. It posts as `Independent review
+  (round N) — waiver`, stating that it is operator-attested in the local record.
+
+**Where each verdict comes from.** Each is produced by a rule, never typed:
+- `reviewer` is the `reviewer` report's own `### Verdict:` line (`APPROVE` or
+  `REQUEST CHANGES`); the post block below refuses a record whose value differs
+  from that line in `<id>-round-<N>.reviewer.txt`;
+- `security_reviewer` is **derived from the findings**: `FAIL` while any
+  `security-reviewer` finding of `MEDIUM` or higher (`CRITICAL`, `HIGH`,
+  `MEDIUM`, `BLOCKING`) is still `fix-next-round`; `PASS` otherwise — including
+  when such a finding is deferred or accepted with the operator's sign-off;
+  `not triggered` when the security-reviewer did not run, so the round has no
+  `security-reviewer` finding. `review-comment.jq` recomputes it and fails on a
+  record that disagrees;
+- `code_review` is `not run`, `no findings` or the count of `/code-review`
+  findings.
 
 **Post the copy.** Rendered by jq from the record — no reviewer prose ever sits
 in a shell string, where a finding quoting `$(…)` or a backtick would execute:
 ```sh
 RJQ="$HARNESS/home/skills/drain/references/review-comment.jq"
-body="$(jq -r -f "$RJQ" "$REVIEW_DIR/$id-round-$N.json")" \
+R="$REVIEW_DIR/$id-round-$N"
+body="$(jq -r -f "$RJQ" "$R.json")" \
   || { echo "[drain] $id round $N: the local record does not render — STOP"; exit 1; }
+if ! jq -en 'input | has("waiver")' "$R.json" >/dev/null; then
+  v="$(jq -r .reviewer "$R.json")"
+  grep -qxF "### Verdict: $v" "$R.reviewer.txt" \
+    || { echo "[drain] $id round $N: reviewer is not the report's '### Verdict:' line — STOP"; exit 1; }
+fi
 bash "$BOARD" add_comment "$id" "$body" || { echo "[drain] add_comment $id failed — STOP"; exit 1; }
 ```
 
@@ -365,22 +402,49 @@ while [ "$k" -le "$N" ]; do
   want="$(jq -c --arg l "$(sed -n 2p <<<"$b")" '. + [$l]' <<<"$want")"
   k=$((k + 1))
 done
+open=0
+[ "$N" -eq 0 ] || open="$(jq -en 'input | [.findings[]? | select(.disposition == "fix-next-round")] | length' \
+  "$REVIEW_DIR/$id-round-$N.json")" || { echo "[drain] $id round $N: cannot count open findings — STOP"; exit 1; }
 c="$(bash "$BOARD" get_comments "$id")" || { echo "[drain] get_comments $id failed — STOP"; exit 1; }
-jq -en --argjson want "$want" --argjson final "$final" -f "$EJQ" <<<"$c" >/dev/null \
+jq -en --argjson want "$want" --argjson open "$open" --argjson final "$final" -f "$EJQ" <<<"$c" >/dev/null \
   || { echo "[drain] $id: board review copies do not match the local record — STOP"; exit 1; }
 ```
-It fails when the board's round headings are not exactly rounds 1..N, when a
-round's comment lacks the record's verdict line, and — at the close — when the
-last round is neither approving (reviewer APPROVE, security-reviewer PASS or not
-triggered) nor a waiver. A round missing from the board is re-posted from the
+It fails when the board's round headings are not exactly rounds 1..N (so with
+**no record at all**, N is 0 and it fails; with a record and **nothing posted**,
+it fails), when a round's comment lacks the record's verdict line, and — at the
+close — when the last round is neither approving (reviewer APPROVE,
+security-reviewer PASS or not triggered, and no finding left `fix-next-round`)
+nor a waiver. A round missing from the board is re-posted from the
 record and the check re-run; any other mismatch is a STOP for the operator. A
 forged comment can therefore force a STOP, never a verdict (the AB#748 residual
 the batch markers carry). **A resume with no local record re-runs the review** —
 it never adopts a comment's verdicts: the operator records a waiver for the
 rounds already on the board, and the re-run is the next round.
+
+**Check the reviewed head** — before 2f, and on a resume that would carry an
+item on to 2f (SKILL.md § 2e). An approval is of one commit: the record's last
+round must approve (as above, with no finding left `fix-next-round`) and its
+`head` must be the item worktree's `HEAD`:
+```sh
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+N="$(jq -n '[inputs.round] | max // 0' "$REVIEW_DIR/$id"-round-*.json 2>/dev/null)" || N=0
+h="$(jq -enr 'input | select((has("waiver") | not) and .reviewer == "APPROVE"
+                 and (.security_reviewer == "PASS" or .security_reviewer == "not triggered")
+                 and ([.findings[]? | select(.disposition == "fix-next-round")] | length) == 0)
+              | .head' "$REVIEW_DIR/$id-round-$N.json" 2>/dev/null)" && [[ $h =~ $re ]] \
+  || { echo "[drain] $id: round $N is not an approving review of a recorded head — re-review, STOP"; exit 1; }
+[ "$h" = "$(git -C "$WS" rev-parse HEAD)" ] \
+  || { echo "[drain] $id: HEAD is not the commit round $N approved — re-review, STOP"; exit 3; }
+```
+**3** = commits landed after the approving review: they are re-reviewed (the
+next round), except the comment-only `DEFERRED` breadcrumb commit of SKILL.md
+§ 2e, whose diff from `$h` the drain verifies is comment-only before 2f.
+`$REVIEW_DIR` is trusted local state, like the resume note: outside every
+worktree, written only by the drain (`docs/security.md`).
 **File mode** has no comment op and no read-back: the record is the same, its
-copy is the proposal body at 2f, and the operator confirms each body's block at
-the close. Before 2f a file-mode round has no off-machine copy — an accepted
+copy — `review-comment.jq`'s output and nothing else from the record — is the
+proposal body's review block at 2f, and the operator confirms each body's block
+at the close. Before 2f a file-mode round has no off-machine copy — an accepted
 risk, not an oversight: a tracked file on the item branch would sit inside the
 item's diff, where `check-scope.sh` rejects it as excess and the review prose
 would land on the default branch.

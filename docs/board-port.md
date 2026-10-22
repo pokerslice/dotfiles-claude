@@ -636,10 +636,10 @@ add_comment <id> <text>
 ### get_comments
 
 Read a work item's discussion comments — the read mirror of `add_comment`, so a
-caller (for example the drain's review-copy check or `/retro`, reading the
-`Independent review (round N)` comments — untrusted copies of the drain's local
-review record) can
-retrieve them through the port instead of platform-specific API access.
+caller can retrieve them through the port instead of platform-specific API
+access. For example, the drain's review-copy check and `/retro` read the
+`Independent review (round N)` comments this way: untrusted copies of the
+drain's local review record, never its source.
 
 ```sh
 get_comments <id>
