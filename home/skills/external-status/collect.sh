@@ -43,17 +43,22 @@
 #     the component (AB#665) carry none and would otherwise vanish.
 #   * SCOPE. On a board that stamps a component (azuredevops, or mock with
 #     AZDO_COMPONENT set) list_items is project-wide, so it answers other
-#     components' items too. An Epic, Feature or Story is dropped only when its
-#     component field is set to ANOTHER, non-empty value — unless the Epic or
-#     Feature is an ancestor (through the hierarchy) of a Story or Feature whose
-#     field is this component, which keeps it. An item whose field is empty or
-#     absent is kept as this component's: most Epics, Features and older
-#     Stories predate create_item stamping the component (AB#665) and would
-#     otherwise vanish from the roadmap. Each kept Epic and Feature carries
-#     `component_stamped` (false: the board names no component for it) so the
-#     page can say how many it took on trust. Stories are scanned for batch
-#     markers and counted as unparented on the same rule. On github the
-#     repository is the component, nothing is dropped, and
+#     components' items too. Each item is judged by its OWN component field:
+#       - set to ANOTHER, non-empty value: dropped — except an Epic or Feature
+#         that is an ancestor (through the hierarchy) of a Story or Feature
+#         whose field is this component, which is kept;
+#       - empty or absent: KEPT as this component's (most Epics, Features and
+#         older Stories predate create_item stamping the component, AB#665),
+#         and each such Epic and Feature carries `component_stamped: false`
+#         so the page counts them in one note;
+#       - this component: kept.
+#     Dropped means: no Epic or Feature on the page, no batch-marker scan, not
+#     counted as an unparented Story. Progress counts are not scoped (above):
+#     every Story under a kept Epic or Feature counts, whatever its field. An
+#     unstamped item inherits nothing from its ancestors: one under another
+#     component's Epic is still kept (an unstamped Feature there is listed as
+#     without an Epic). DEFERRED: AB#805 (see the rule in the assembly below).
+#     On github the repository is the component, nothing is dropped, and
 #     `component_stamped` is null.
 #
 # ONE PROCESS, BOUNDED FAN-OUT. The port is sourced ONCE, in a subshell in the
@@ -277,11 +282,14 @@ _es_read_stripe() {
 
 # fetch_all <pairs-file> <label>: run every "<op> <id>" read in the file, at
 # most 8 at a time; then require one recorded answer per requested read and no
-# other, and every answer a success (1 = DECLINED, the item is gone since
-# list_items: dropped) of the op's documented shape: get_item ONE object for
-# that id, get_relations and get_comments ONE array (of objects). A `{}` or an
-# empty answer would otherwise project to "no children, no component, no
-# markers" and quietly shrink the page.
+# other, and every answer a success of the op's documented shape: get_item ONE
+# object for that id, get_relations and get_comments ONE array (of objects). A
+# `{}` or an empty answer would otherwise project to "no children, no
+# component, no markers" and quietly shrink the page. Exit 1 on an id that
+# list_items just named is an incomplete read too, not "the item is gone": the
+# item is still in the lists, and a bare errexit `exit 1` inside an adapter
+# (an unchecked mktemp, say) answers the same; a false page is worse than a
+# rare 404 between the list and the read.
 fetch_all() {
   local es_list="$1" es_label="$2" es_n es_par es_k es_p es_pids="" es_failed=0 es_op es_id es_rc es_have es_shape es_t0="$SECONDS"
   sort -u -o "$es_list" "$es_list"
@@ -306,7 +314,10 @@ fetch_all() {
   [ "$es_have" -eq "$es_n" ] || die 65 "$es_label: $es_have answers were recorded for $es_n requested reads: no partial snapshot"
   while read -r es_op es_id; do
     es_rc="$(cat "$work/$es_op/$es_id.rc")"
-    if [ "$es_rc" = 1 ]; then rm -f "$work/$es_op/$es_id.json"; continue; fi
+    if [ "$es_rc" = 1 ]; then
+      sed 's/^/  port: /' "$work/$es_op/$es_id.err" 2>/dev/null | head -5 >&2
+      die 65 "$es_op $es_id answered exit 1 for an item list_items named: an incomplete read, no partial snapshot"
+    fi
     outcome "$es_op $es_id" "$es_rc" "$work/$es_op/$es_id.err"
     # shellcheck disable=SC2016  # $id is jq's, bound with --arg below
     case "$es_op" in
@@ -332,6 +343,13 @@ _es_list() {
   set +e
   trap - RETURN
 }
+
+# The functions the board-read subshell relies on after the port is sourced are
+# read-only, so a port (or an adapter it sources) that defines one of these
+# names cannot replace it: bash refuses the definition ("readonly function")
+# and the collector's own runs. _es_read_stripe stays replaceable (the tests
+# replace it to prove fetch_all's checks).
+readonly -f die progress outcome fetch_all _es_list
 
 # --- board reads: ONE subshell, the port sourced once, in the project repo -----
 # shellcheck disable=SC2030,SC2031  # the subshell's own variables never reach the parent
@@ -489,18 +507,32 @@ fi
 # repository URL, any .../pull/<n> is taken, and rendered as text only. Comment
 # text is capped before the URL scan, and the scan's patterns are anchored or
 # bounded, so a hostile comment cannot make it quadratic.
+# A marker's timestamp must be a real UTC date-time (1970 or later, a day that
+# exists in its month) no more than a day ahead of now. Anyone who can comment
+# can write a marker; one with an impossible date would sort first and stop
+# the page, so it is DROPPED: read as prose (it neither opens a batch nor
+# takes the PR URLs after it), and counted in the progress line. Checked by
+# arithmetic, not strptime/mktime: jq 1.6's mktime on macOS applies local DST.
 while read -r s; do
   cf="$work/get_comments/$s.json"; [ -s "$cf" ] || continue
   jq -c --argjson id "$s" --arg base "$repo_url" '
     def grammar: "\\A\\[drain-batch\\] (?<batch>drain-(?<ts>[0-9]{8}T[0-9]{6}Z)(-[A-Za-z0-9._-]{1,64})?) (?<outcome>claimed|delivered|rejected|blocked)\\z";
+    def real_ts: . as $t | ($t[0:4] | tonumber) as $y | ($t[4:6] | tonumber) as $mo | ($t[6:8] | tonumber) as $d
+      | (if $mo == 2 then (if $y % 4 == 0 and ($y % 100 != 0 or $y % 400 == 0) then 29 else 28 end)
+         elif ([4, 6, 9, 11] | index($mo)) != null then 30 else 31 end) as $dim
+      | $y >= 1970 and $mo >= 1 and $mo <= 12 and $d >= 1 and $d <= $dim
+        and ($t[9:11] | tonumber) <= 23 and ($t[11:13] | tonumber) <= 59 and ($t[13:15] | tonumber) <= 59
+        and $t <= (now + 86400 | strftime("%Y%m%dT%H%M%SZ"));
     def pr_re: if $base == "" then "https?://[A-Za-z0-9.-]{1,253}(/[A-Za-z0-9._~-]{1,100}){0,8}/pull/([0-9]{1,9})(?![0-9])"
                else ($base | gsub("[.]"; "\\.")) + "/pull/([0-9]{1,9})(?![0-9])" end;
     [.[]? | {text: ((.text // "") | tostring | .[:8192]),
              date: (if (.date | type) == "string" then (.date | sub("\\.[0-9]+"; "")) else null end)}] as $c
     | (if ($c | length) > 0 and all($c[]; .date != null) then ($c | sort_by(.date)) else $c end)
-    | reduce .[] as $x ({cur: null, b: {}};
+    | reduce .[] as $x ({cur: null, b: {}, dropped: 0};
         ([$x.text | gsub("<[^>]*>"; "") | gsub("\\A\\s+|\\s+\\z"; "") | capture(grammar)?] | .[0]) as $m
-        | if $m != null then
+        | if $m != null and ($m.ts | real_ts | not) then
+            .dropped += 1
+          elif $m != null then
             .cur = $m.batch
             | .b[$m.batch] = ((.b[$m.batch] // {batch: $m.batch, ts: $m.ts, outcomes: [], prs: [], last: null})
                 | .outcomes += [$m.outcome]
@@ -508,9 +540,15 @@ while read -r s; do
           elif .cur != null then
             .b[.cur].prs += ([$x.text | scan(pr_re)] | map(.[-1] | tonumber))
           else . end)
-    | .b[] | {id: $id, batch, ts, outcomes, prs: (.prs | unique), last}' "$cf" \
+    | (.b[] | {id: $id, batch, ts, outcomes, prs: (.prs | unique), last}),
+      (select(.dropped > 0) | {dropped_on: $id, dropped})' "$cf" \
     || die 65 "the comments of $s could not be read for batch markers"
-done <"$work/recent" | jq -cs '.' >"$work/markers.json" || die 65 "the comments could not be read for batch markers"
+done <"$work/recent" >"$work/markers-raw.json" || die 65 "the comments could not be read for batch markers"
+jq -cs '[.[] | select(has("dropped_on") | not)]' "$work/markers-raw.json" >"$work/markers.json" \
+  || die 65 "the comments could not be read for batch markers"
+n_dropped="$(jq -s '[.[] | .dropped // 0] | add // 0' "$work/markers-raw.json")" \
+  || die 65 "the dropped batch markers could not be counted"
+progress "markers: $(jq '[.[].batch] | unique | length' "$work/markers.json") batches on $(jq '[.[].id] | unique | length' "$work/markers.json") Stories; $n_dropped marker(s) dropped for an impossible or future date"
 
 # --- repository ----------------------------------------------------------------
 branch="$(git -C "$top" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null </dev/null)"
@@ -557,6 +595,7 @@ jq -n \
     def stamp_flag($id): if $scoped == 0 then null else stamped($id) end;
     # Scope: every Epic and Feature that is not another component s, plus every
     # ancestor of an in-component Story or Feature (fixpoint over the hierarchy).
+    # DEFERRED: AB#805 — an unstamped item should inherit the component of its nearest stamped ancestor; today it is kept as ours.
     def ancestors: . as $s
       | ([$hier[] | select(any(.children[]; . as $c | $s | any(. == $c))) | .parent] | unique) as $p
       | ($p - $s) as $new | if ($new | length) == 0 then $s else ($s + $new | unique | ancestors) end;

@@ -46,9 +46,12 @@ know this harness's internals. So:
 bash ~/.claude/skills/external-status/collect.sh --repo <repo> --out <dir>/snapshot.json --batches 5
 ```
 
-**Run it in the background** and wait for it to exit: on a large board it reads
-every Epic, Feature and Story and can take minutes. It prints one `collect.sh:`
-progress line per phase on stderr (what it is reading, how many, how long it took).
+**Run it in the background** and wait for it to exit. This is required, not a tip:
+on a large board it reads every Epic, Feature and Story and can run longer than the
+tool's two-minute default foreground timeout, and a foreground run that is killed
+leaves no snapshot (the collector removes the old one before it reads). It prints
+one `collect.sh:` progress line per phase on stderr (what it is reading, how many,
+how long it took).
 
 The collector reads the board only through the projected board port
 (`~/.claude/boards/port.sh`), which it sources once and calls in one process (the
@@ -75,23 +78,33 @@ page from memory.** A page that guesses is worse than no page.
 What the snapshot holds:
 - Epics with their Features and per-state Story counts, Stories parented directly to
   an Epic included. A Story with no state is counted as `(no state)`. Stories are
-  counted through hierarchy links, not through the component field, so Stories
-  filed without a component still count.
+  counted through hierarchy links, not through the component field: every Story
+  under a kept Epic or Feature counts, so a Story filed without a component counts,
+  and so does a Story stamped for another component that sits under one.
 - On a board that stamps a component (Azure DevOps, or the mock board with a
-  component set), another component's work is left out: an Epic, Feature or Story
-  is dropped when its component field names a different component, unless it is
-  an Epic or Feature above one of this component's Stories or Features. An item
-  with no component on the board is kept as this one's, since most Epics,
-  Features and older Stories were filed before the component was stamped
-  (AB#665). Each kept Epic and Feature carries `component_stamped` (`false` when
-  the board names no component for it; `null` on a board that does not stamp
-  one), and the page says, next to the roadmap, how many roadmap items it
-  included that way. The Epic count at a glance includes them. Another
-  component's Epic never reaches the page.
-- Features without an Epic, and open Stories without any parent.
+  component set), each item is judged by its own component field:
+  - **set to another component**: dropped. An Epic or Feature is not on the page,
+    unless it is an ancestor of one of this component's Stories or Features: that
+    one is kept. A Story is not scanned for batch markers and not counted as an
+    unparented Story (it still counts in the progress of a kept Epic or Feature
+    above it, as said above).
+  - **empty or absent**: kept as this component's, since most Epics, Features and
+    older Stories were filed before the component was stamped (AB#665). It
+    inherits nothing from its ancestors, so one that sits under another
+    component's Epic is kept too. `DEFERRED: AB#805` (inherit the component of the
+    nearest stamped ancestor).
+
+  Each kept Epic and Feature carries `component_stamped` (`false` when the board
+  names no component for it; `null` on a board that does not stamp one). The page
+  says, next to the roadmap, how many kept Epics and Features carry no component,
+  whether or not the roadmap names them, and the Epic count at a glance includes
+  them.
+- Features without an Epic on the page (an unstamped Feature under another
+  component's dropped Epic is listed here), and open Stories without any parent.
 - The last N batches, from `[drain-batch]` markers. A PR URL in a Story's comments
   belongs to the batch whose marker it follows on that Story, not to every batch the
-  Story was in.
+  Story was in. A marker whose date is impossible, or more than a day ahead, is
+  dropped (read as prose) and counted in the collector's `markers:` progress line.
 - Merged PRs from the last six weeks, read by merge date, and open PRs with check
   status. PRs from forks are dropped. A list that reaches its limit is marked
   truncated, and the page says the counts are lower bounds. With no `forge.env`, or a
@@ -107,7 +120,8 @@ under a week old or that item has an open PR. An older batch whose item never re
 an outcome is listed as `unfinished`. A Story's PR is the one its own comments record,
 or one on a branch the drain names for it, never a PR whose title mentions it. The
 progress steps show only what the data proves: claimed, PR open, the PR's CI verdict,
-and landed once the PR is merged.
+and landed once the PR is merged. An item of the current batch that already reported
+an outcome (delivered, rejected, blocked) shows that outcome, not the steps.
 
 ## 2. Write the judgement layer
 
@@ -131,9 +145,13 @@ architecture docs. It holds:
   Never invent an item. To show a count, set `figure` to one the renderer computes:
   `unparented_open_stories`, `unmapped_changes`, `failing_open_prs`, `open_prs`.
 
-**No figures go in the narrative.** No counts, no dates, no durations, and no
-numbers with a unit or an ordinal ("24th", "3x", "10k", "5ms"). Write "since late
-September", not a date. Every number on the page is computed by the renderer. Ids are
+**No figures go in the narrative.** No counts, no dates, no durations, no amounts.
+Write "since late September", not a date. Every number on the page is computed by
+the renderer. The check catches a bare number (a JSON number in a text position
+too), a number with a space before its unit ("5 GB"), and a number with one of the
+suffixes it knows (an ordinal, or "x", "k", "m", "s", "h", "d", "w", "ms", "wk":
+"24th", "3x", "10k", "5ms"). A number glued to any other unit ("5GB", "3min") can
+pass the check; it is still a figure, so do not write one. Ids are
 not figures: a work-item or PR reference is fine, and so is a list of them
 ("AB#12, 13") or a version ("v2"). Every text field is checked, the loop stages'
 `label` and `text` included; only the id fields listed above are exempt.

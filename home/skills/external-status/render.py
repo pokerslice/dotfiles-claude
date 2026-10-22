@@ -11,9 +11,9 @@ narrative.json judgement, written by the skill run: plain-language intro,
 
 WHY THE SPLIT. The agent writes words; the numbers come from the board and the
 forge. So the narrative is checked for figures: a number in a narrative text
-field (a count, a date, a duration, "24th", "3x", "10k", "5ms", "2wk") is
-named on stderr, and with --strict the page is refused (exit 65, nothing
-written). Ids are not figures: "AB#12", "#12", an id list such as "AB#12, 13"
+field (a count, a date, a duration, "24th", "3x", "10k", "5ms", "2wk"), or a
+bare JSON number anywhere a reference field is not, is named on stderr, and
+with --strict the page is refused (exit 65, nothing written). Ids are not figures: "AB#12", "#12", an id list such as "AB#12, 13"
 or "AB#12/13", and digits inside a word or a version ("v2", "R0-R3", "v1.2.3")
 pass. Only the reference fields are exempt from the check, by their place in
 the narrative (themes[].id/loop/prs, loop[].id, batch_notes.*.theme,
@@ -35,7 +35,8 @@ found by the PR numbers its own comments recorded for that batch, or by a
 branch name the drain gives it (<type>/<title slug>, worktree-<type>+<title
 slug>, or <type>/<id>-...), never by a title; PRs from forks never reach the
 snapshot. The stepper shows only what the snapshot proves: claimed, PR open,
-its CI verdict, landed (the PR is merged).
+its CI verdict, landed (the PR is merged). A current-batch item that reported
+an outcome shows that outcome's pill instead of the stepper.
 
 Stdlib only. Exit codes: 0 page written · 64 usage · 65 refused (--strict
 figure, or a narrative that does not fit the snapshot's shape).
@@ -138,6 +139,9 @@ def figures_in(node, path=()):
             yield from figures_in(v, path + (i,))
     elif isinstance(node, str) and has_figure(node):
         yield path_str(path), node
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        # A bare JSON number in a prose position is a figure too (it renders).
+        yield path_str(path), str(node)
 
 
 def drain_slug(title, item_id):
@@ -226,9 +230,10 @@ def main(snap_p, narr_p, out_p, strict):
             a, b = feat_counts(feats[ref["feature"]]); return a, b, feats[ref["feature"]], True
         return None, None, None, True
 
-    # Roadmap items the board names no component for (component_stamped is
-    # false): the collector keeps them as this project's, so the page says how
-    # many, once per id. The KPI counts include them.
+    # Every kept Epic and Feature the board names no component for
+    # (component_stamped is false), whether or not the roadmap names it: the
+    # collector keeps them as this project's, so the page says how many board
+    # items it took on trust, once per id. The KPI counts include them.
     unstamped = {e["id"] for e in S["epics"] if e.get("component_stamped") is False}
     unstamped |= {f["id"] for f in feats.values() if f.get("component_stamped") is False}
     closed_epics = [e for e in S["epics"] if e["state"] in DONE]
@@ -480,7 +485,15 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         if note:
             w(f'<p><b>{esc(note.get("summary", ""))}</b> <span class="muted">{esc(note.get("why", ""))}</span> {theme_chip(note.get("theme"))}</p>')
         for it in current["items"]:
-            w(f'<div class="card current"><h3>{esc(it["title"] or "")}</h3>{stepper(it)}</div>')
+            # Only a still-claimed item is in progress; one that reported an
+            # outcome shows it, with the same pill as Recent batches.
+            if it["outcome"] == "claimed":
+                body = stepper(it)
+            else:
+                links = (" &middot; PR " + " ".join(pr_ref(n) for n in it["prs"])) if it["prs"] else ""
+                body = (f'<p><span class="pill p-{esc(it["outcome"])}">{esc(it["outcome"])}</span></p>'
+                        f'<p class="small muted">{wi(it["id"])}{links}</p>')
+            w(f'<div class="card current"><h3>{esc(it["title"] or "")}</h3>{body}</div>')
     else:
         w('<p class="muted">No batch is in flight.</p>')
     w("</section>")
@@ -557,8 +570,9 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     r.append("</svg>")
     w('<section aria-labelledby="roadmap"><h2 id="roadmap">Roadmap</h2>'
       '<p class="muted">Progress counts Stories under each Epic or Feature on the board. Items with no Stories yet are planned but not broken down.</p>'
-      + (f'<p class="small muted" id="unstamped-note">{esc(len(unstamped))} roadmap '
-         + ("item carries" if len(unstamped) == 1 else "items carry") + ' no component on the board; '
+      + (f'<p class="small muted" id="unstamped-note">{esc(len(unstamped))} board '
+         + ("item (an Epic or Feature) carries" if len(unstamped) == 1 else "items (Epics and Features) carry")
+         + ' no component; '
          + ("it is" if len(unstamped) == 1 else "they are") + " included as this project's.</p>"
          if unstamped else "")
       + f'<div class="roadbox">{"".join(r)}</div>'

@@ -19,14 +19,20 @@
 #   * Feature and Epic progress count Stories through hierarchy links even when
 #     they carry no component, Stories parented to an Epic count in it, and a
 #     missing state is its own "(no state)" bucket;
-#   * on a component-scoped board another component's Epic is not on the page,
-#     while an Epic, Feature or Story with NO component on the board is kept,
-#     marked component_stamped false, counted, and named in one roadmap note;
+#   * on a component-scoped board an Epic naming another component is not on
+#     the page unless it is an ancestor of this component's work, while an
+#     Epic, Feature or Story with NO component on the board is kept, marked
+#     component_stamped false, counted, and every such Epic and Feature is
+#     counted in one note, whether or not the roadmap names it;
+#   * a per-item read that exits 1 for a listed item is an incomplete read (65),
+#     and a marker with an impossible or future date is dropped and counted;
+#   * a port cannot replace the collector's own functions;
 #   * a PR is attributed to the batch whose marker it follows; PRs from forks
 #     are dropped; a Story's PR is never matched by its title; merged PRs are
 #     read by merge date and a capped list is flagged;
 #   * only the newest batch can be current, an abandoned one is "unfinished",
-#     and the stepper shows only what the snapshot proves;
+#     the stepper shows only what the snapshot proves, and a current item that
+#     reported an outcome shows that outcome instead;
 #   * a mock-board project renders end to end, its work-item ids as text, and
 #     every forge call is a pull-request list;
 #   * an adapter answering exit 2 (UNSUPPORTED) for list_items stops the
@@ -105,6 +111,9 @@ port() { (cd "$R" && bash "${REPO_ROOT}/scripts/boards/port.sh" "$@"); }
 #                as an empty success AND one read nobody asked for
 #   itemobj      the real port, but get_item answers `{}`
 #   relobj       the real port, but get_relations answers `{}`
+#   rel1 item1 comm1   the real port, but get_relations / get_item /
+#                get_comments exits 1 (DECLINED, or a bare errexit exit 1)
+#   shadow:<fn>  the real port, then a definition of the collector's own <fn>
 stub_port() {
   rm -rf "${T}/boards"
   cp -R "${REPO_ROOT}/scripts/boards" "${T}/boards"
@@ -116,6 +125,10 @@ stub_port() {
     noworker) body='_es_read_stripe() { return 0; }' ;;
     itemobj) body='get_item() { echo "{}"; }' ;;
     relobj) body='get_relations() { echo "{}"; }' ;;
+    rel1) body='get_relations() { return 1; }' ;;
+    item1) body='get_item() { return 1; }' ;;
+    comm1) body='get_comments() { return 1; }' ;;
+    shadow:*) body="${1#shadow:}() { return 0; }" ;;
     workerfail) body='_es_read_stripe() { return 7; }' ;;
     extra) body='_es_read_stripe() {
   [ "$1" -eq 0 ] || return 0
@@ -124,7 +137,7 @@ stub_port() {
   echo 0 >"$work/get_relations/424242.rc"; return 0; }' ;;
   esac
   case "$1" in
-    noworker|workerfail|extra|itemobj|relobj)
+    noworker|workerfail|extra|itemobj|relobj|rel1|item1|comm1|shadow:*)
       mv "${T}/boards/port.sh" "${T}/boards/port-real.sh"
       printf '# shellcheck shell=bash\n. "${BASH_SOURCE[0]%%/*}/port-real.sh"\n%s\n' "$body" >"${T}/boards/port.sh" ;;
     *)
@@ -270,6 +283,20 @@ gh_pr() {
   [ "$status" -eq 65 ]
 }
 
+@test "AB798: a bare JSON number in a prose field is a figure; reference ids stay exempt" {
+  # Non-vacuous: the fixture's reference fields hold JSON numbers, and pass.
+  jq -e '[.roadmap[][] | .epic, .feature | numbers] | length > 0' "$FIX/narrative.json"
+  jq -e '[.themes[].prs[]] | length > 0' "$FIX/narrative.json"
+  jq '.project.tagline = 24 | .batch_notes["drain-20261022T080000Z-widget-7"].summary = 3.5' \
+    "$FIX/narrative.json" >"${T}/num.json"
+  render --strict "$FIX/snapshot.json" "${T}/num.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"figure in narrative project.tagline: '24'"* ]]
+  [[ "$stderr" == *"figure in narrative batch_notes.drain-20261022T080000Z-widget-7.summary: '3.5'"* ]]
+  [ ! -e "$PAGE" ]
+}
+
 # --- hostile board text is shown, never executed ------------------------------
 
 @test "AB798: a title holding <script> and an HTML entity renders as text; no script element comes from data" {
@@ -374,6 +401,21 @@ gh_pr() {
   grep -qF '<li class="st-now"><span class="dot"></span>PR open</li>' "$PAGE"
   run grep -c 'pull/107' "$PAGE"
   [ "$output" = "0" ]
+}
+
+@test "AB798: a current-batch item that reported rejected or blocked shows its outcome pill, not the stepper" {
+  jq '.batches[0].items += [{id: 14, title: "Rejected one", state: "New", outcome: "rejected", prs: []},
+                            {id: 15, title: "Blocked one", state: "New", outcome: "blocked", prs: [104]}]' \
+    "$FIX/snapshot.json" >"${T}/mixed.json"
+  render --strict "${T}/mixed.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Still the current batch (item 12 is only claimed), with one stepper: its own.
+  grep -qF '<div class="card current"><h3>Story in flight</h3><ol class="stepper"' "$PAGE"
+  [ "$(grep -o '<ol class="stepper"' "$PAGE" | wc -l | tr -d ' ')" = "1" ]
+  grep -qF '<div class="card current"><h3>Rejected one</h3><p><span class="pill p-rejected">rejected</span></p>' "$PAGE"
+  grep -qF '<div class="card current"><h3>Blocked one</h3><p><span class="pill p-blocked">blocked</span></p>' "$PAGE"
+  grep -qF 'AB#15</a> &middot; PR <a href="https://github.com/acme/widget/pull/104">' "$PAGE"
 }
 
 @test "AB798: only a fresh newest batch is current; an abandoned claimed-only batch is unfinished" {
@@ -498,6 +540,82 @@ gh_pr() {
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"get_relations ${epic} did not answer the op's documented JSON shape"* ]]
   no_snapshot
+}
+
+@test "AB798: a per-item read that exits 1 for a listed item is an incomplete read: 65, op and id named, no snapshot" {
+  local epic story
+  epic="$(port create_item "$WIT_EPIC" "An epic" --field "State=New")"
+  story="$(port create_item "$WIT_STORY" "A story" --field "State=New" --parent "$epic")"
+  port add_comment "$story" "[drain-batch] drain-20261020T101010Z-widget claimed"
+  stub_port rel1
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"get_relations ${epic} answered exit 1 for an item list_items named"* ]]
+  no_snapshot
+  stub_port item1
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"get_item ${story} answered exit 1 for an item list_items named"* ]]
+  no_snapshot
+  stub_port comm1
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"get_comments ${story} answered exit 1 for an item list_items named"* ]]
+  no_snapshot
+  # control: the real port through the same copy path succeeds, Story counted
+  EXTERNAL_STATUS_BOARD="${T}/boards/port-real.sh" collect
+  [ "$status" -eq 0 ]
+  jq -e --argjson e "$epic" '.epics[] | select(.id == $e) | .stories == {"New": 1}' "$SNAP"
+}
+
+@test "AB798: a port that defines one of the collector's own functions cannot replace it, and the load fails loudly" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  local fn
+  for fn in die progress outcome fetch_all _es_list; do
+    stub_port "shadow:$fn"
+    collect
+    echo "fn: $fn / status: $status / stderr: $stderr"
+    [ "$status" -eq 65 ]
+    [[ "$stderr" == *"port: "*"${fn}: readonly function"* ]]
+    no_snapshot
+  done
+  # _es_read_stripe stays replaceable (the noworker / workerfail / extra stubs
+  # above replace it): the same shadow of it loads and runs.
+  stub_port "shadow:_es_read_stripe"
+  collect
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"no answer was recorded"* ]]
+  [[ "$stderr" != *"readonly function"* ]]
+}
+
+@test "AB798: a marker with an impossible or future date is dropped and counted; a real one, a leap day included, is kept" {
+  local epic s s2 fut
+  epic="$(port create_item "$WIT_EPIC" "An epic" --field "State=New")"
+  s="$(port create_item "$WIT_STORY" "A story" --field "State=$DEPLOYED" --parent "$epic")"
+  s2="$(port create_item "$WIT_STORY" "Leap story" --field "State=$DEPLOYED" --parent "$epic")"
+  fut="$(jq -rn 'now + 30 * 86400 | strftime("%Y%m%dT%H%M%SZ")')"
+  port add_comment "$s" "[drain-batch] drain-20261020T101010Z-widget claimed"
+  port add_comment "$s" "[drain-batch] drain-99999999T999999Z-x claimed"
+  # read as prose, so this PR stays with the batch opened above
+  port add_comment "$s" "https://github.com/acme/widget/pull/7"
+  port add_comment "$s" "[drain-batch] drain-20260230T000000Z-x blocked"
+  port add_comment "$s" "[drain-batch] drain-${fut}-x claimed"
+  port add_comment "$s" "[drain-batch] drain-20261020T101010Z-widget delivered"
+  port add_comment "$s2" "[drain-batch] drain-20240229T120000Z-leap delivered"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e --argjson s "$s" '[.batches[].batch] == ["drain-20261020T101010Z-widget", "drain-20240229T120000Z-leap"]
+    and .batches[0].items == [{id: $s, title: "A story", state: "Deployed", outcome: "delivered", prs: [7]}]' "$SNAP"
+  [[ "$stderr" == *"collect.sh: markers: 2 batches on 2 Stories; 3 marker(s) dropped for an impossible or future date"* ]]
+  jq -n '{project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
+          loop: [], themes: [], batch_notes: {}, attention: [], roadmap: {shipped: [], now: [], next: [], later: []}}' >"${T}/narrative.json"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
 }
 
 @test "AB798: a relative EXTERNAL_STATUS_BOARD, EXTERNAL_STATUS_GH or FORGE_CONFIG is refused before any read" {
@@ -677,7 +795,7 @@ unstamped_narrative() {
   grep -qF "1 of 1 stories done &middot; #${e_old}" "$PAGE"
   run grep -c 'unstamped-note' "$PAGE"
   [ "$output" = "1" ]
-  grep -qF "2 roadmap items carry no component on the board; they are included as this project's." "$PAGE"
+  grep -qF "2 board items (Epics and Features) carry no component; they are included as this project's." "$PAGE"
 }
 
 @test "AB798: on a component-scoped board an Epic naming another component is still dropped beside an unstamped one" {
@@ -712,7 +830,7 @@ unstamped_narrative() {
   [ "$(kpi 'active roadmap Epics')" = "1" ]
   run grep -c 'Their epic\|Their feature' "$PAGE"
   [ "$output" = "0" ]
-  grep -qF "1 roadmap item carries no component on the board; it is included as this project's." "$PAGE"
+  grep -qF "1 board item (an Epic or Feature) carries no component; it is included as this project's." "$PAGE"
 }
 
 @test "AB798: a mock board with a component set (padeltournament's shape) keeps its Features that carry no component" {
@@ -739,10 +857,14 @@ unstamped_narrative() {
   [ "$output" = "[{\"id\":${f_b},\"component_stamped\":false}]" ]
 
   unstamped_narrative "$epic"
+  # The roadmap names only the (stamped) Epic: the note still counts both
+  # unstamped Features, the one under it and the one under no Epic.
+  run jq -e --argjson a "$f_a" --argjson b "$f_b" 'all(.. ; . != $a and . != $b)' "${T}/narrative.json"
+  [ "$status" -eq 0 ]
   render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
-  grep -qF "2 roadmap items carry no component on the board; they are included as this project's." "$PAGE"
+  grep -qF "2 board items (Epics and Features) carry no component; they are included as this project's." "$PAGE"
 }
 
 # --- the Azure DevOps adapter, end to end, against a curl stub -----------------
