@@ -11,16 +11,31 @@ narrative.json judgement, written by the skill run: plain-language intro,
 
 WHY THE SPLIT. The agent writes words; the numbers come from the board and the
 forge. So the narrative is checked for figures: a number in a narrative text
-field (a count, a date, a duration) is named on stderr, and with --strict the
-page is refused (exit 65, nothing written). Ids are not figures: "AB#12",
-"#12", and digits inside a word ("v2", "R0") pass.
+field (a count, a date, a duration, "24th", "3x", "10k", "5ms", "2wk") is
+named on stderr, and with --strict the page is refused (exit 65, nothing
+written). Ids are not figures: "AB#12", "#12", an id list such as "AB#12, 13"
+or "AB#12/13", and digits inside a word or a version ("v2", "R0-R3", "v1.2.3")
+pass. Only the reference fields are exempt from the check, by their place in
+the narrative (themes[].id/loop/prs, loop[].id, batch_notes.*.theme,
+attention[].level/figure, roadmap.*[].epic/feature) and only when they hold
+the reference shape; the same key anywhere else is text and is checked.
 
 The page is self-contained HTML (Google Fonts only), theme-aware, and safe:
 every string from either input is HTML-escaped and never decoded first, so
 board text such as "<script>" or "&amp;" shows as the characters it is. No URL
 is taken from data: links are built from the snapshot's repo_url and
-item_url_base, and where those are null (a mock board, a forge that is not
-GitHub) ids render as plain text.
+item_url_base, only when those start with https://, and otherwise (a mock
+board, a forge that is not GitHub, anything else) ids render as plain text.
+
+Batches. Only the newest batch can be the current one, and only while one of
+its items is still only claimed AND (its newest marker is younger than
+CURRENT_DAYS, or one of its claimed items has an open PR). An older
+claimed-only item is shown in Recent batches as "unfinished". A Story's PR is
+found by the PR numbers its own comments recorded for that batch, or by a
+branch name the drain gives it (<type>/<title slug>, worktree-<type>+<title
+slug>, or <type>/<id>-...), never by a title; PRs from forks never reach the
+snapshot. The stepper shows only what the snapshot proves: claimed, PR open,
+its CI verdict, landed (the PR is merged).
 
 Stdlib only. Exit codes: 0 page written · 64 usage · 65 refused (--strict
 figure, or a narrative that does not fit the snapshot's shape).
@@ -33,10 +48,19 @@ from datetime import datetime, timedelta, timezone
 
 THEME_ID = re.compile(r"\A[a-z][a-z0-9-]{0,31}\Z")
 LEVELS = {"warn", "info"}
-# A digit run that is not part of an id ("#12", "AB#12") or of a word ("v2").
-FIGURE = re.compile(r"(?<![\w#])\d+(?:[.,:]\d+)*(?!\w)")
-# Narrative keys whose values are references, not prose.
-REF_KEYS = {"id", "theme", "level", "loop", "prs", "epic", "feature", "figure"}
+CURRENT_DAYS = 7
+DRAIN_TYPES = ("feat", "fix", "chore", "docs")
+# An id ("#12", "AB#12") and the ids listed straight after it ("AB#12, 13",
+# "AB#12/13", "AB#12 and 13"): a continuation counts as an id only when a list
+# separator, a closing mark or the end follows it, so "AB#12, 98 open" still
+# shows its figure. Ids are blanked before the figure scan.
+ID_LIST = re.compile(
+    r"[A-Za-z]*#\d+"
+    r"(?:\s*(?:,|/|&|\band\b)\s*#?\d+(?=\s*(?:[,/&)\].;:!?]|\band\b|$)))*")
+# A digit run (with decimals or a time) and an optional unit or ordinal
+# suffix, that is not part of a word or a version ("v2", "R3", "v1.2.3").
+FIGURE = re.compile(
+    r"(?<![\w#.,:])\d+(?:[.,:]\d+)*(?:(?i:st|nd|rd|th|ms|wk|x|k|m|s|h|d|w))?(?!\w)")
 FIGURES = {
     "unparented_open_stories": "open Stories outside any Epic or Feature",
     "unmapped_changes": "recent changes not mapped to a theme",
@@ -61,18 +85,88 @@ def fmt_day(d):
     return f"{d.day} {d.strftime('%b %Y')}"
 
 
-def figures_in(node, path=""):
+def has_figure(text):
+    return FIGURE.search(ID_LIST.sub(" ", text)) is not None
+
+
+def _plain_id(v):
+    return isinstance(v, str) and THEME_ID.match(v) is not None
+
+
+def _int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def is_ref(path, v):
+    """True when the narrative value at `path` (a tuple of keys and indexes) is
+    a reference field in its reference shape, so it is not prose."""
+    n = len(path)
+    if n == 3 and path[0] == "themes" and isinstance(path[1], int):
+        if path[2] == "id":
+            return isinstance(v, str)  # refused below unless it is a THEME_ID
+        if path[2] == "loop":
+            return isinstance(v, list) and all(_plain_id(x) for x in v)
+        if path[2] == "prs":
+            return isinstance(v, list) and all(_int(x) for x in v)
+    if n == 3 and path[0] == "loop" and isinstance(path[1], int) and path[2] == "id":
+        return _plain_id(v)
+    if n == 3 and path[0] == "batch_notes" and isinstance(path[1], str) and path[2] == "theme":
+        return _plain_id(v)
+    if n == 3 and path[0] == "attention" and isinstance(path[1], int) and path[2] in ("level", "figure"):
+        return isinstance(v, str)  # a level is refused below unless known; a figure only names a computed value
+    if n == 4 and path[0] == "roadmap" and isinstance(path[2], int) and path[3] in ("epic", "feature"):
+        return _int(v)
+    return False
+
+
+def path_str(path):
+    out = ""
+    for k in path:
+        out += f"[{k}]" if isinstance(k, int) else (f".{k}" if out else str(k))
+    return out
+
+
+def figures_in(node, path=()):
     """Yield (path, text) for every narrative text field holding a figure."""
+    if path and is_ref(path, node):
+        return
     if isinstance(node, dict):
         for k, v in node.items():
-            if k in REF_KEYS:
-                continue
-            yield from figures_in(v, f"{path}.{k}" if path else k)
+            yield from figures_in(v, path + (k,))
     elif isinstance(node, list):
         for i, v in enumerate(node):
-            yield from figures_in(v, f"{path}[{i}]")
-    elif isinstance(node, str) and FIGURE.search(node):
-        yield path, node
+            yield from figures_in(v, path + (i,))
+    elif isinstance(node, str) and has_figure(node):
+        yield path_str(path), node
+
+
+def drain_slug(title, item_id):
+    """The drain's branch slug for a title (drain references/change-flow.md):
+    ASCII-lowercased, every other byte '-', runs collapsed, trimmed, cut to 40."""
+    out = []
+    for c in str(title or "").encode("utf-8"):
+        if 65 <= c <= 90:
+            out.append(chr(c + 32))
+        elif 97 <= c <= 122 or 48 <= c <= 57:
+            out.append(chr(c))
+        else:
+            out.append("-")
+    slug = re.sub(r"-+", "-", "".join(out)).strip("-")[:40].rstrip("-")
+    return slug or f"ab-{item_id}"
+
+
+def drain_branch(item, ref):
+    """True when a head branch name is one the drain gives this item."""
+    ref = str(ref or "")
+    slug = drain_slug(item.get("title"), item["id"])
+    for t in DRAIN_TYPES:
+        if ref in (f"{t}/{slug}", f"worktree-{t}+{slug}"):
+            return True
+    return re.fullmatch(r"(?:%s)/%d(?:-[a-z0-9-]*)?" % ("|".join(DRAIN_TYPES), int(item["id"])), ref) is not None
+
+
+def https_or_none(u):
+    return u if isinstance(u, str) and u.startswith("https://") else None
 
 
 def refuse(msg):
@@ -99,8 +193,8 @@ def main(snap_p, narr_p, out_p, strict):
     now = parse_ts(S["generated_at"])
     board = S.get("board") or {}
     forge = S.get("forge") or {}
-    repo_url = forge.get("repo_url")
-    item_base = board.get("item_url_base")
+    repo_url = https_or_none(forge.get("repo_url"))
+    item_base = https_or_none(board.get("item_url_base"))
     platform = board.get("platform") or "unknown"
     prefix = "AB#" if platform == "azuredevops" else "#"
     prs_read = forge.get("platform") == "github"
@@ -122,7 +216,7 @@ def main(snap_p, narr_p, out_p, strict):
         if ref.get("epic") is not None:
             if ref["epic"] not in epics:
                 return None, None, None, False
-            d = t = 0
+            d, t = feat_counts(epics[ref["epic"]])  # Stories parented to the Epic itself
             for f in epics[ref["epic"]]["features"]:
                 a, b = feat_counts(f); d += a; t += b
             return d, t, epics[ref["epic"]], True
@@ -182,25 +276,44 @@ def main(snap_p, narr_p, out_p, strict):
         return f'<span class="chip t-{esc(tid)}">{esc(t["name"])}</span>' if t else ""
 
     batches = S["batches"]
-    current = next((b for b in batches if any(i["outcome"] == "claimed" for i in b["items"])), None)
+
+    # A Story's PRs: the numbers its own comments recorded for this batch, or a
+    # head branch the drain names for it. Never a title match.
+    def item_prs(item):
+        nums = set(n for n in item.get("prs", []) if _int(n))
+        opened = [p for p in open_prs if p.get("number") in nums or drain_branch(item, p.get("headRefName"))]
+        landed = [p for p in S["merged_prs"] if p.get("number") in nums or drain_branch(item, p.get("headRefName"))]
+        return opened, landed
+
+    def batch_age(b):
+        last = b.get("last")
+        return now - (parse_ts(last) if last else batch_date(b))
+
+    current = None
+    if batches:
+        b0 = batches[0]
+        claimed = [i for i in b0["items"] if i["outcome"] == "claimed"]
+        if claimed and (batch_age(b0) <= timedelta(days=CURRENT_DAYS) or any(item_prs(i)[0] for i in claimed)):
+            current = b0
     finished = [b for b in batches if b is not current]
 
     def stepper(item):
-        mark = re.compile(re.escape(f"{prefix}{item['id']}") + r"(?!\d)")
-        op = next((p for p in open_prs if mark.search(str(p.get("title", "")))), None)
+        opened, landed = item_prs(item)
+        op = opened[0] if opened else None
         checks = op["checks"] if op else None
-        steps = [
-            ("Claimed", "done"),
-            ("Built", "done" if op else "now"),
-            ("Verified", "done" if op else "todo"),
-            ("Reviewed", "done" if op else "todo"),
-            ("PR open", "done" if op else "todo"),
-            ("CI", {"passing": "done", "failing": "bad", "pending": "now", "none": "now"}.get(checks, "todo")),
-            ("Landed", "todo"),
-        ]
+        if landed:
+            steps = [("Claimed", "done"), ("PR open", "done"), ("Landed", "done")]
+        else:
+            steps = [
+                ("Claimed", "done"),
+                ("PR open", "done" if op else "now"),
+                ("CI", {"passing": "done", "failing": "bad", "pending": "now", "none": "now"}.get(checks, "todo")),
+                ("Landed", "todo"),
+            ]
         lis = "".join(f'<li class="st-{s}"><span class="dot"></span>{esc(n)}</li>' for n, s in steps)
-        link = f' &middot; PR {pr_ref(op["number"])}' if op else ""
-        ci = f' &middot; CI {esc(checks)}' if checks else ""
+        shown = landed or opened
+        link = (" &middot; PR " + " ".join(pr_ref(p["number"]) for p in shown)) if shown else ""
+        ci = f' &middot; CI {esc(checks)}' if checks and not landed else ""
         return f'<ol class="stepper" aria-label="Delivery steps">{lis}</ol><p class="small muted">{wi(item["id"])}{link}{ci}</p>'
 
     # --- HTML ---------------------------------------------------------------
@@ -275,6 +388,7 @@ td.when {{ white-space:nowrap; font:13px var(--mono); color:var(--muted); font-v
 .pill {{ display:inline-block; font:600 12px/1 var(--mono); padding:4px 8px; border-radius:999px; white-space:nowrap; }}
 .p-delivered {{ background:color-mix(in srgb, var(--ok) 16%, transparent); color:var(--ok); }}
 .p-claimed {{ background:color-mix(in srgb, var(--warn) 18%, transparent); color:var(--warn); }}
+.p-unfinished {{ background:color-mix(in srgb, var(--muted) 18%, transparent); color:var(--muted); }}
 .p-rejected, .p-blocked {{ background:color-mix(in srgb, var(--bad) 16%, transparent); color:var(--bad); }}
 .chip {{ display:inline-block; font-size:12px; padding:2px 8px; border-radius:4px; border:1px solid currentColor; white-space:nowrap; }}
 {"".join(f".t-{t['id']} {{ color:var(--t-{theme_idx[t['id']]}); }} .bar-{t['id']} {{ fill:var(--t-{theme_idx[t['id']]}); }}" for t in N["themes"])}
@@ -335,6 +449,11 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         kpis.append((f"{inv['agents']} / {inv['skills']} / {inv['hooks']}", "agents / skills / hooks shipped"))
     tiles = "".join(f'<div class="kpi"><span class="n">{esc(n)}</span><span class="l">{l}</span></div>' for n, l in kpis)
     fnote = f'<p class="small muted">{esc(forge["note"])}.</p>' if forge.get("note") else ""
+    trunc = forge.get("truncated") or {}
+    cut = [k for k in ("merged", "open") if trunc.get(k) is True]
+    if cut:
+        fnote += (f'<p class="small muted"><b>Incomplete:</b> the forge answered as many {" and ".join(cut)} pull requests '
+                  'as were asked for, so there may be more; the pull-request counts are lower bounds.</p>')
     w(f"""<section aria-labelledby="glance">
   <h2 id="glance">At a glance</h2>
   <div class="kpis">{tiles}</div>{fnote}
@@ -351,26 +470,28 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     # current batch
     w('<section aria-labelledby="now"><h2 id="now">Current batch</h2>')
     if current:
+        note = N["batch_notes"].get(current["batch"], {})
+        w(f'<p class="eyebrow">Started {esc(fmt_day(batch_date(current)))} &middot; <span class="mono">{esc(current["batch"])}</span></p>')
+        if note:
+            w(f'<p><b>{esc(note.get("summary", ""))}</b> <span class="muted">{esc(note.get("why", ""))}</span> {theme_chip(note.get("theme"))}</p>')
         for it in current["items"]:
-            note = N["batch_notes"].get(current["batch"], {})
-            w(f'<div class="card current"><span class="eyebrow">Started {esc(fmt_day(batch_date(current)))} &middot; <span class="mono">{esc(current["batch"])}</span></span>'
-              f'<h3>{esc(note.get("summary", it["title"] or ""))}</h3>'
-              f'<p class="small muted">{esc(note.get("why", ""))} {theme_chip(note.get("theme"))}</p>{stepper(it)}</div>')
+            w(f'<div class="card current"><h3>{esc(it["title"] or "")}</h3>{stepper(it)}</div>')
     else:
         w('<p class="muted">No batch is in flight.</p>')
     w("</section>")
 
     # recent batches
     w(f'<section aria-labelledby="batches"><h2 id="batches">Recent batches</h2>'
-      f'<p class="muted small">The last {len(finished)} finished batches recorded on the board, newest first. A batch is one approved run of the delivery loop.</p>'
+      f'<p class="muted small">The last {len(finished)} finished batches recorded on the board, newest first. A batch is one approved run of the delivery loop; an item marked unfinished was claimed and never reported an outcome.</p>'
       '<div class="tablebox"><table><thead><tr><th>Started</th><th>What changed</th><th>Area</th><th>Outcome</th><th>Change</th></tr></thead><tbody>')
     for b in finished:
         note = N["batch_notes"].get(b["batch"], {})
         for it in b["items"]:
             links = " ".join(pr_ref(n) for n in it["prs"]) or "&mdash;"
+            outcome = "unfinished" if it["outcome"] == "claimed" else it["outcome"]
             w(f'<tr><td class="when">{esc(batch_date(b).strftime("%d %b"))}</td>'
               f'<td>{esc(note.get("summary", it["title"] or ""))}<div class="small muted">{wi(it["id"])} &middot; {esc(note.get("why", ""))}</div></td>'
-              f'<td>{theme_chip(note.get("theme"))}</td><td><span class="pill p-{esc(it["outcome"])}">{esc(it["outcome"])}</span></td><td class="mono">{links}</td></tr>')
+              f'<td>{theme_chip(note.get("theme"))}</td><td><span class="pill p-{esc(outcome)}">{esc(outcome)}</span></td><td class="mono">{links}</td></tr>')
     E = N.get("earlier")
     if E:
         w(f'<tr><td class="when">earlier</td><td colspan="4"><b>{esc(E["label"])}.</b> <span class="muted">{esc(E["text"])}</span></td></tr>')

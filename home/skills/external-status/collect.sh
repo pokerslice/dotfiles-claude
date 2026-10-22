@@ -5,9 +5,11 @@
 #
 #   collect.sh --repo <dir> --out <snapshot.json> [--batches N] [--since-days D]
 #     --repo        the project repository (its board.env / forge.env are read)
-#     --out         where the snapshot goes. It is written to a temporary file
-#                   beside it and moved into place only when every read worked,
-#                   so a failed run leaves no snapshot behind to be published.
+#     --out         where the snapshot goes. Any file already there is removed
+#                   as soon as the arguments are checked, and the new snapshot is
+#                   written to a temporary file beside it and moved into place
+#                   only when every read worked: a failed run leaves NO snapshot,
+#                   neither a partial one nor the previous run's.
 #     --batches     how many most-recent drain batches to detail (default 5)
 #     --since-days  only Stories changed in this window are scanned for batch
 #                   markers (default 60)
@@ -17,40 +19,67 @@
 # own answer, read the same way on every run. A page that guesses is worse than
 # no page: any read that does not work stops the run with no snapshot.
 #
-# READ-ONLY, AND PLATFORM-NEUTRAL. Board reads go only through the board port
-# (docs/board-port.md): `list_items <type>` for each of the process profile's
-# Epic, Feature and Story types, `get_item` per Story (its change date and
-# component), `get_relations` per Epic and Feature (the hierarchy) and
+# READ-ONLY, AND PLATFORM-NEUTRAL. Board reads go only through the board port's
+# functions (docs/board-port.md): `list_items <type>` for each of the process
+# profile's Epic, Feature and Story types, then per item `get_item` and/or
+# `get_relations` (what each platform's projection needs, see below), and
 # `get_comments` per recent Story (the `[drain-batch]` markers). Type names and
 # the component field come from the board's process profile, and the board's
 # coordinates from board.env, both through the port's OWN loaders
-# (load-config.sh, load-process.sh) in a subshell, so this asks the board for
-# exactly what the port would and never sources board.env or forge.env. Forge
-# reads are `gh` pull-request lists against forge.env's repository (see
-# DIRECT FORGE READ below). Nothing is written
-# anywhere but the snapshot and a private temporary directory.
+# (load-config.sh, load-process.sh), so this asks the board for exactly what
+# the port would and never sources board.env or forge.env itself. Forge reads
+# are `gh` pull-request lists against forge.env's repository (see DIRECT FORGE
+# READ below). Nothing is written anywhere but the snapshot and a private
+# temporary directory.
 #   * The mock board gets BOARD_DRY_RUN=1, as scripts/governance-promotion.sh
 #     does: its one write-on-read (upgrading an older board's vocabulary) then
 #     happens in memory only. A live adapter never gets it — its list reads
 #     answer [] under it without reading the board.
-#   * The port returns each platform's own document, so the hierarchy and the
-#     change date are projected per platform below (children_jq, item_jq). An
+#   * The port returns each platform's own document, so the hierarchy, the
+#     change date and the component are projected per platform below. An
 #     unknown platform has no projection and stops the run (65).
-#   * Feature progress counts a Feature's children through its hierarchy
-#     links, NOT through the component field: Stories filed before create_item
-#     stamped the component (AB#665) carry none and would otherwise vanish.
-#     The component scopes only which Stories are scanned for batch markers and
-#     counted as unparented, and only on a board that stamps it (azuredevops,
-#     or mock with AZDO_COMPONENT set). On github the repository is the
-#     component.
+#   * Feature and Epic progress count their Stories through hierarchy links,
+#     NOT through the component field: Stories filed before create_item stamped
+#     the component (AB#665) carry none and would otherwise vanish.
+#   * SCOPE. On a board that stamps a component (azuredevops, or mock with
+#     AZDO_COMPONENT set) list_items is project-wide, so it answers other
+#     components' items too. Only this component's Epics and Features are kept:
+#     those whose component field is this component, and those that are an
+#     ancestor (through the hierarchy) of a Story or Feature that is. Stories
+#     are scanned for batch markers and counted as unparented only when their
+#     component field is this component. On github the repository is the
+#     component and nothing is dropped.
+#
+# ONE PROCESS, BOUNDED FAN-OUT. The port is sourced ONCE, in a subshell in the
+# project repository, and every board read is a call to its functions — never a
+# fresh `bash port.sh` per read, which paid the port's start-up and (on Azure
+# DevOps) an `az account get-access-token` per call. The three list_items calls
+# run in that shell, so the adapter resolves its identity once and caches it;
+# the per-item reads then fan out to at most 8 background workers forked from
+# it, which inherit the resolved identity. Each read runs in its own subshell
+# with errexit on (exactly as `bash port.sh <op>` would) and writes its answer,
+# stderr and exit status to files of its own. A worker that fails, or a fan-out
+# that leaves any requested read without a recorded answer (or records one
+# nobody asked for), stops the run (65): no partial snapshot. The worker is the
+# named function _es_read_stripe, defined before the port is sourced, so a test
+# port can replace it with one that does nothing and prove that check.
+#   An adapter's `trap ... RETURN` re-fires when the function that called it
+#   returns, naming that caller's variables; so the in-shell list_items calls
+#   run from a function that shadows the names the adapters' traps use, and
+#   clear the trap straight after.
 #
 # Board and forge text (titles, comments) is UNTRUSTED. It is carried as JSON
 # string data and never evaluated; render.py escapes every string it prints.
 # Markers match the anchored grammar of drain references/board-ops.md
 # § Batch outcome markers, so prose that mentions a marker counts for nothing.
+# A PR URL in a Story's comments is attributed to the batch whose marker it
+# follows on that Story (up to the next batch's marker), never to every batch
+# the Story was in.
 #
-# Overrides (tests, development):
-#   EXTERNAL_STATUS_BOARD  the board port to call (default: the projected
+# Overrides (tests, development). Both must be ABSOLUTE paths: the board reads
+# run after a `cd` into the project repository, so a relative path would be
+# checked against one directory and run in another.
+#   EXTERNAL_STATUS_BOARD  the board port to source (default: the projected
 #                          ~/.claude/boards/port.sh). Its directory must hold
 #                          the port's load-config.sh and load-process.sh; the
 #                          forge loader is looked for at <that dir>/../forge/.
@@ -59,22 +88,35 @@
 # DIRECT FORGE READ. The two pull-request lists call gh directly: the forge
 # port's contract (docs/forge-port.md) has no operation that lists proposals,
 # so there is nothing to route them through. They are spelled `gh pr list` so
-# validate-config.sh's forge-access scan sees them; the scan lists this file in
-# forge_access_out_of_scope until the port grows that operation (see the
-# DEFERRED breadcrumb at gh() below).
+# validate-config.sh's forge-access scan sees them; the scan allowlists this
+# file (TRANSITIONAL, AB#800) and fails on any other gh subcommand in it (see
+# the DEFERRED breadcrumb at gh() below). Merged PRs are read by merge date
+# (the six weeks the page shows) rather than by creation order, PRs from forks
+# (isCrossRepository) are dropped, and a list that reaches its --limit is
+# carried as truncated so the page can say so.
+#
+# Progress goes to stderr, one `collect.sh:` line per phase with its counts.
 #
 # Exit codes:
 #   0   snapshot written to --out
 #   2   the board adapter does not support a read this needs (port exit 2 —
-#       UNSUPPORTED; on a legacy-exit2 adapter also a failure, see its stderr).
-#       The op and the platform are named. No snapshot.
+#       UNSUPPORTED; on a legacy-exit2 adapter also any failure: read the
+#       `port:` lines above the message). The op and the platform are named.
+#       No snapshot.
 #   64  usage error
 #   65  configuration, an unreachable or DRY-RUN board, an empty board, an
-#       unreadable forge, or a missing tool. No snapshot.
+#       unreadable forge, an incomplete fan-out, or a missing tool. No snapshot.
 set -uo pipefail
 
 usage() { echo "usage: collect.sh --repo <dir> --out <snapshot.json> [--batches N] [--since-days D]" >&2; exit 64; }
-die() { echo "collect.sh: $2" >&2; exit "$1"; }
+# die <code> <message>. Inside the board-read subshell it also leaves a mark,
+# so the parent knows the message was already printed.
+die() {
+  echo "collect.sh: $2" >&2
+  [ -z "${work:-}" ] || [ -z "${es_in_reader:-}" ] || : >"$work/died"
+  exit "$1"
+}
+progress() { echo "collect.sh: $*" >&2; }
 
 repo="" out="" batches=5 since=60
 while [ "$#" -gt 0 ]; do
@@ -92,7 +134,16 @@ done
 [ -d "$repo" ] || die 64 "--repo is not a directory"
 out_dir="$(dirname -- "$out")"
 [ -d "$out_dir" ] || die 64 "the directory for --out does not exist"
+[ ! -d "$out" ] || die 64 "--out is a directory"
+# From here on, whatever happens, no earlier run's snapshot is left to publish.
+rm -f -- "$out" || die 65 "the previous snapshot at --out could not be removed"
 command -v jq >/dev/null 2>&1 || die 65 "jq is required"
+
+for ov in EXTERNAL_STATUS_BOARD EXTERNAL_STATUS_GH; do
+  if [ -n "${!ov:-}" ]; then
+    case "${!ov}" in /*) ;; *) die 65 "$ov must be an absolute path" ;; esac
+  fi
+done
 
 top="$(cd -P -- "$repo" 2>/dev/null && pwd -P)" || die 64 "--repo could not be entered"
 if t="$(git -C "$top" rev-parse --show-toplevel 2>/dev/null </dev/null)" && [ -n "$t" ]; then top="$t"; fi
@@ -100,13 +151,10 @@ if t="$(git -C "$top" rev-parse --show-toplevel 2>/dev/null </dev/null)" && [ -n
 port="${EXTERNAL_STATUS_BOARD:-$HOME/.claude/boards/port.sh}"
 [ -f "$port" ] || die 65 "the board port is missing: $port"
 boards_dir="$(cd -P -- "$(dirname -- "$port")" && pwd -P)" || die 65 "the board port's directory could not be entered"
-for f in load-config.sh load-process.sh; do
-  [ -f "$boards_dir/$f" ] || die 65 "the board port's $f is missing beside it"
+for lf in load-config.sh load-process.sh; do
+  [ -f "$boards_dir/$lf" ] || die 65 "the board port's $lf is missing beside it"
 done
 GH="${EXTERNAL_STATUS_GH:-gh}"
-# DEFERRED: AB#800 — the forge port has no list_proposals; route the two `gh pr list` reads through it and drop this file from validate-config.sh's forge_access_out_of_scope.
-# shellcheck disable=SC2329  # called below; the override is for tests
-gh() { command "$GH" "$@"; }
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/external-status.XXXXXX")" || die 65 "cannot create a temporary directory"
 tmp_out=""
@@ -118,7 +166,7 @@ trap cleanup EXIT
 # NUL-separated: a board.env value may hold any byte but NUL.
 fields=()
 # shellcheck disable=SC2016  # the inner script expands its OWN variables
-while IFS= read -r -d '' f; do fields+=("$f"); done < <(
+while IFS= read -r -d '' fv; do fields+=("$fv"); done < <(
   cd "$top" && bash -c '
     . "$1/load-config.sh" >/dev/null 2>&1 || exit 0
     . "$1/load-process.sh" >/dev/null 2>&1 || exit 0
@@ -143,27 +191,36 @@ dry=""
 if [ "$platform" = mock ] || [ "$boards_dir/$platform.sh" -ef "$boards_dir/mock.sh" ]; then dry=1; fi
 
 # Per-platform projections of the port's platform-specific documents.
-#   children_jq: get_relations of a parent -> its child ids.
-#     azuredevops  Hierarchy-Forward relations point at the children.
-#     mock         {type:"Parent", id} on X means X is the Parent of id.
-#     github       {type:"Child", number} is a sub-issue.
-#   item_jq: get_item -> {changed, component}; $f is jq's, bound at the call.
+#   hier_op     the read whose answer holds an Epic's or Feature's children
+#   children_jq that answer -> its child ids
+#     azuredevops  get_item: the work item ($expand=relations, the SAME request
+#                  get_relations makes) — so one read per Epic/Feature gives the
+#                  children AND the component. Hierarchy-Forward = a child.
+#     mock         get_relations: {type:"Parent", id} on X means X is the
+#                  Parent of id.
+#     github       get_relations: {type:"Child", number} is a sub-issue.
+#   item_jq     get_item -> {changed, component}; $f is jq's, bound at the call.
+#               Empty: the platform's get_item carries neither, so it is not read.
 # shellcheck disable=SC2016
 case "$platform" in
   azuredevops)
-    children_jq='.[]? | select(.rel == "System.LinkTypes.Hierarchy-Forward") | (.url // "") | split("/") | last'
+    hier_op=get_item
+    children_jq='(.relations // []) | if type == "array" then .[] else error("relations is not an array") end
+      | select(.rel == "System.LinkTypes.Hierarchy-Forward") | (.url // "") | split("/") | last'
     item_jq='{changed: (.fields["System.ChangedDate"] // null), component: (.fields[$f] // null)}'
     scoped=1
     item_url_base="$(jq -rn --arg o "$azdo_org" --arg p "$azdo_project" \
       '"https://dev.azure.com/\($o | @uri)/\($p | @uri)/_workitems/edit/"')" ;; # board-port-access-ok: a display link only, never fetched
   mock)
+    hier_op=get_relations
     children_jq='.[]? | select(.type == "Parent") | .id'
     item_jq='{changed: (.changed // null), component: (.fields[$f] // null)}'
     scoped=0; [ -z "$component" ] || scoped=1
     item_url_base="" ;;
   github)
+    hier_op=get_relations
     children_jq='.[]? | select(.type == "Child") | .number'
-    item_jq='{changed: null, component: null}'
+    item_jq=''
     scoped=0
     component="$gh_owner/$gh_repo"
     item_url_base="$(jq -rn --arg o "$gh_owner" --arg r "$gh_repo" '"https://github.com/\($o | @uri)/\($r | @uri)/issues/"')" ;;
@@ -172,13 +229,7 @@ case "$platform" in
 esac
 [ "$scoped" -eq 0 ] || [ -n "$comp_field" ] || die 65 "the process profile names no component field"
 
-# --- port calls ----------------------------------------------------------------
-# port_call <op> <args...>: one read, stdout to $work/out, stderr to $work/err.
-port_call() {
-  ( cd "$top" && env ${dry:+BOARD_DRY_RUN=1} bash "$port" "$@" ) \
-    >"$work/out" 2>"$work/err" </dev/null
-}
-
+# --- port outcomes -------------------------------------------------------------
 # outcome <op> <rc> <errfile>: stop the run unless the read worked.
 outcome() {
   local op="$1" rc="$2" err="$3"
@@ -188,95 +239,182 @@ outcome() {
   fi
   case "$rc" in
     0) return 0 ;;
-    2) sed 's/^/  port: /' "$err" | head -5 >&2
-       die 2 "the '$platform' board adapter does not support $op (port exit 2: UNSUPPORTED; on a legacy-exit2 adapter this may also be a failure, see above)" ;;
-    *) sed 's/^/  port: /' "$err" | head -5 >&2
+    2) sed 's/^/  port: /' "$err" 2>/dev/null | head -5 >&2
+       die 2 "the '$platform' board adapter does not support $op (port exit 2: UNSUPPORTED; on a legacy-exit2 adapter this may also be a failure, see the port: lines above)" ;;
+    *) sed 's/^/  port: /' "$err" 2>/dev/null | head -5 >&2
        die 65 "the board could not be read: $op failed on platform '$platform' (port exit $rc)" ;;
   esac
 }
 
-# list_ids <wit> -> $work/list-<n>.json, the validated {id,title,state} array.
-n_list=0
-list_type() {
-  local wit="$1" rc=0
-  n_list=$((n_list + 1))
-  port_call list_items "$wit" || rc=$?
-  outcome "list_items '$wit'" "$rc" "$work/err"
-  jq -e 'type == "array" and all(.[]; type == "object" and ((.id | tostring) | test("\\A[0-9]{1,12}\\z")))' \
-    "$work/out" >/dev/null 2>&1 \
-    || die 65 "list_items '$wit' did not answer a JSON array of items (unreachable board?)"
-  jq -c --arg t "$wit" '[.[] | {id: (.id | tonumber), type: $t, title: (.title // "" | tostring), state: (.state // "" | tostring)}]' \
-    "$work/out" >"$work/list-$n_list.json"
+# --- the fan-out worker (see ONE PROCESS, BOUNDED FAN-OUT) ---------------------
+# _es_read_stripe <w> <par> <pairs-file>: every <par>-th "<op> <id>" line of the
+# file, starting at line <w>, read through the port and recorded under
+# $work/<op>/<id>.{json,err,rc}. Each read is its own errexit subshell, so the
+# adapter behaves as under `bash port.sh <op> <id>`.
+_es_read_stripe() {
+  local es_w="$1" es_par="$2" es_list="$3" es_i=0 es_op es_id
+  set +e
+  while read -r es_op es_id; do
+    if [ $((es_i % es_par)) -eq "$es_w" ]; then
+      ( set -e; "$es_op" "$es_id" ) >"$work/$es_op/$es_id.json" 2>"$work/$es_op/$es_id.err" </dev/null
+      printf '%s\n' "$?" >"$work/$es_op/$es_id.rc"
+    fi
+    es_i=$((es_i + 1))
+  done <"$es_list"
+  return 0
 }
-list_type "$wit_epic"; list_type "$wit_feature"; list_type "$wit_story"
-listed="$(jq -cs 'add' "$work/list-1.json" "$work/list-2.json" "$work/list-3.json")"
-[ "$(jq 'length' <<<"$listed")" -gt 0 ] \
-  || die 65 "the board answered no Epics, Features or Stories: indistinguishable from an unreachable or stubbed read; no data, no page"
 
-ids_of() { jq -r --arg t "$1" '.[] | select(.type == $t) | .id' <<<"$listed"; }
-epics="$(ids_of "$wit_epic")" features="$(ids_of "$wit_feature")" stories="$(ids_of "$wit_story")"
-
-# fetch_all <op> <id...>: read <op> for every id, 8 at a time, each answer in
-# $work/<op>/<id>.json with its exit status in <id>.rc. Exit 1 (DECLINED: the
-# item is gone since list_items) is skipped; anything else stops the run.
-# shellcheck disable=SC2329  # invoked by xargs through the exported function
-fetch_one() {
-  local op="$1" id="$2" d="$work/$1" rc=0
-  ( cd "$top" && env ${dry:+BOARD_DRY_RUN=1} bash "$port" "$op" "$id" ) \
-    >"$d/$id.json" 2>"$d/$id.err" </dev/null || rc=$?
-  printf '%s\n' "$rc" >"$d/$id.rc"
-}
-export -f fetch_one
-export work top port dry
+# fetch_all <pairs-file> <label>: run every "<op> <id>" read in the file, at
+# most 8 at a time; then require one recorded answer per requested read and no
+# other, and every answer a success (1 = DECLINED, the item is gone since
+# list_items: dropped) carrying JSON.
 fetch_all() {
-  local op="$1" f id rc
-  shift
-  mkdir -p "$work/$op"
-  # ids are digits (validated by list_type, or by the projections below)
-  if [ "$#" -gt 0 ]; then
-    # shellcheck disable=SC2016  # $0/$1 are the child shell's own arguments
-    for id in "$@"; do printf '%s %s\n' "$op" "$id"; done | xargs -n 2 -P 8 bash -c 'fetch_one "$0" "$1"'
-  fi
-  for f in "$work/$op"/*.rc; do
-    [ -e "$f" ] || continue
-    id="$(basename "$f" .rc)"; rc="$(cat "$f")"
-    if [ "$rc" = 1 ]; then rm -f "$work/$op/$id.json"; continue; fi
-    outcome "$op $id" "$rc" "$work/$op/$id.err"
-    jq -e . "$work/$op/$id.json" >/dev/null 2>&1 || die 65 "$op $id did not answer JSON"
+  local es_list="$1" es_label="$2" es_n es_par es_k es_p es_pids="" es_failed=0 es_op es_id es_rc es_have es_t0="$SECONDS"
+  sort -u -o "$es_list" "$es_list"
+  es_n="$(wc -l <"$es_list" | tr -d ' ')"
+  [ "$es_n" -gt 0 ] || return 0
+  es_par=8; [ "$es_n" -ge "$es_par" ] || es_par="$es_n"
+  progress "board: $es_label: $es_n reads, $es_par in parallel"
+  while read -r es_op _; do mkdir -p "$work/$es_op"; done <"$es_list"
+  for ((es_k = 0; es_k < es_par; es_k++)); do
+    _es_read_stripe "$es_k" "$es_par" "$es_list" &
+    es_pids="$es_pids $!"
   done
+  for es_p in $es_pids; do wait "$es_p" || es_failed=1; done
+  [ "$es_failed" -eq 0 ] || die 65 "$es_label: a parallel read worker failed: no partial snapshot"
+  es_have=0
+  while read -r es_op es_id; do
+    [ -f "$work/$es_op/$es_id.rc" ] || die 65 "$es_label: no answer was recorded for $es_op $es_id: no partial snapshot"
+  done <"$es_list"
+  while read -r es_op; do
+    es_have=$((es_have + $(find "$work/$es_op" -name '*.rc' | wc -l)))
+  done < <(cut -d' ' -f1 "$es_list" | sort -u)
+  [ "$es_have" -eq "$es_n" ] || die 65 "$es_label: $es_have answers were recorded for $es_n requested reads: no partial snapshot"
+  while read -r es_op es_id; do
+    es_rc="$(cat "$work/$es_op/$es_id.rc")"
+    if [ "$es_rc" = 1 ]; then rm -f "$work/$es_op/$es_id.json"; continue; fi
+    outcome "$es_op $es_id" "$es_rc" "$work/$es_op/$es_id.err"
+    jq -e . "$work/$es_op/$es_id.json" >/dev/null 2>&1 || die 65 "$es_op $es_id did not answer JSON"
+  done <"$es_list"
+  progress "board: $es_label: done in $((SECONDS - es_t0))s"
 }
 
-# shellcheck disable=SC2086  # word-split on purpose: newline-separated digit ids
-fetch_all get_relations $epics $features
-# shellcheck disable=SC2086
-fetch_all get_item $stories
+# _es_list <wit> -> $work/list.out / list.err, IN this shell (the adapter's
+# identity is resolved and cached here). The locals shadow the names the
+# adapters' RETURN traps use (f acc ef rf resp response_file relations_file
+# rd_relations_file claim_response_file): a re-fired trap sees them empty.
+_es_list() {
+  # shellcheck disable=SC2034  # shadows only; see above
+  local f="" acc="" ef="" rf="" resp="" response_file="" relations_file="" rd_relations_file="" claim_response_file=""
+  printf 'list_items %s\n' "'$1'" >"$work/op"
+  set -e
+  list_items "$1" >"$work/list.out" 2>"$work/list.err" </dev/null
+  set +e
+  trap - RETURN
+}
 
-# Children, per parent, through the hierarchy (never the component field).
-hierarchy="$(for p in $epics $features; do
-  f="$work/get_relations/$p.json"; [ -s "$f" ] || continue
-  jq -c --argjson p "$p" "{parent: \$p, children: [($children_jq) | tostring | select(test(\"^[0-9]{1,12}\$\")) | tonumber] | unique}" "$f" \
-    || exit 1
-done | jq -cs '.')" || die 65 "a relation set could not be projected"
+# --- board reads: ONE subshell, the port sourced once, in the project repo -----
+# shellcheck disable=SC2030,SC2031  # the subshell's own variables never reach the parent
+(
+  es_in_reader=1
+  cd "$top" || die 65 "--repo could not be entered"
+  [ -z "$dry" ] || export BOARD_DRY_RUN=1
+  t0="$SECONDS"
+  printf 'load the board port\n' >"$work/op"; : >"$work/list.err"
+  # shellcheck source=/dev/null
+  . "$port" </dev/null 2>"$work/list.err"
+  set +e
+  progress "board: $platform port loaded; listing $wit_epic, $wit_feature, $wit_story"
 
-# Per Story: change date and component, projected from get_item.
-story_meta="$(for s in $stories; do
-  f="$work/get_item/$s.json"; [ -s "$f" ] || continue
-  jq -c --argjson id "$s" --arg f "$comp_field" "{id: \$id} + ($item_jq)" "$f" || exit 1
-done | jq -cs '.')" || die 65 "a work item could not be projected"
+  n_list=0
+  for wit in "$wit_epic" "$wit_feature" "$wit_story"; do
+    n_list=$((n_list + 1))
+    _es_list "$wit"
+    outcome "list_items '$wit'" 0 "$work/list.err"
+    jq -e 'type == "array" and all(.[]; type == "object" and ((.id | tostring) | test("\\A[0-9]{1,12}\\z")))' \
+      "$work/list.out" >/dev/null 2>&1 \
+      || die 65 "list_items '$wit' did not answer a JSON array of items (unreachable board?)"
+    jq -c --arg t "$wit" '[.[] | {id: (.id | tonumber), type: $t, title: (.title // "" | tostring), state: (.state // "" | tostring)}]' \
+      "$work/list.out" >"$work/list-$n_list.json" || die 65 "list_items '$wit' could not be projected"
+  done
+  jq -cs 'add' "$work/list-1.json" "$work/list-2.json" "$work/list-3.json" >"$work/items.json" \
+    || die 65 "the item lists could not be joined"
+  n_items="$(jq 'length' "$work/items.json")"
+  [ "$n_items" -gt 0 ] \
+    || die 65 "the board answered no Epics, Features or Stories: indistinguishable from an unreachable or stubbed read; no data, no page"
+  progress "board: listed $(jq -r --arg e "$wit_epic" --arg f "$wit_feature" --arg s "$wit_story" '
+    "\([.[] | select(.type == $e)] | length) Epics, \([.[] | select(.type == $f)] | length) Features, \([.[] | select(.type == $s)] | length) Stories"' \
+    "$work/items.json") in $((SECONDS - t0))s"
 
-# Stories scanned for markers: this component's (where the board stamps one),
-# changed inside the window (no change date on the platform: all of them).
-cutoff="$(jq -rn --argjson d "$since" 'now - ($d * 86400) | strftime("%Y-%m-%dT%H:%M:%SZ")')"
-recent="$(jq -r --argjson scoped "$scoped" --arg c "$component" --arg cut "$cutoff" '
-  .[] | select($scoped == 0 or ((.component // "") | tostring) == $c)
-  | select(.changed == null or ((.changed | tostring) >= $cut)) | .id' <<<"$story_meta")"
-# shellcheck disable=SC2086
-fetch_all get_comments $recent
+  ids_of() { jq -r --arg t "$1" '.[] | select(.type == $t) | .id' "$work/items.json"; }
+  parents="$(ids_of "$wit_epic"; ids_of "$wit_feature")"
+  stories="$(ids_of "$wit_story")"
+
+  # Which reads the projection needs, per item.
+  : >"$work/pairs-1"
+  for p in $parents; do
+    printf '%s %s\n' "$hier_op" "$p" >>"$work/pairs-1"
+    [ "$scoped" -eq 0 ] || [ "$hier_op" = get_item ] || printf 'get_item %s\n' "$p" >>"$work/pairs-1"
+  done
+  if [ -n "$item_jq" ]; then
+    for s in $stories; do printf 'get_item %s\n' "$s" >>"$work/pairs-1"; done
+  fi
+  fetch_all "$work/pairs-1" "hierarchy and item reads"
+
+  # Children, per parent, through the hierarchy (never the component field).
+  for p in $parents; do
+    hf="$work/$hier_op/$p.json"; [ -s "$hf" ] || continue
+    jq -c --argjson p "$p" "{parent: \$p, children: [($children_jq) | tostring | select(test(\"^[0-9]{1,12}\$\")) | tonumber] | unique}" "$hf" \
+      || die 65 "the relation set of $p could not be projected"
+  done | jq -cs '.' >"$work/hierarchy.json" || die 65 "a relation set could not be projected"
+
+  # Per item read with get_item: change date and component.
+  if [ -n "$item_jq" ]; then
+    for i in $parents $stories; do
+      hf="$work/get_item/$i.json"; [ -s "$hf" ] || continue
+      jq -c --argjson id "$i" --arg f "$comp_field" "{id: \$id} + ($item_jq)" "$hf" \
+        || die 65 "work item $i could not be projected"
+    done | jq -cs '.' >"$work/meta.json" || die 65 "a work item could not be projected"
+  else
+    echo '[]' >"$work/meta.json"
+  fi
+
+  # Stories scanned for markers: this component's (where the board stamps one),
+  # changed inside the window (no change date on the platform: all of them).
+  cutoff="$(jq -rn --argjson d "$since" 'now - ($d * 86400) | strftime("%Y-%m-%dT%H:%M:%SZ")')"
+  if [ -n "$item_jq" ]; then
+    # Only Stories: meta also holds the Epics and Features read for their component.
+    jq -r --argjson scoped "$scoped" --arg c "$component" --arg cut "$cutoff" --arg st "$wit_story" \
+      --slurpfile items "$work/items.json" '
+      ([$items[0][] | select(.type == $st) | .id]) as $s
+      | .[] | select(.id as $i | $s | any(. == $i))
+      | select($scoped == 0 or ((.component // "") | tostring) == $c)
+      | select(.changed == null or ((.changed | tostring) >= $cut)) | .id' \
+      "$work/meta.json" >"$work/recent" || die 65 "the recent Stories could not be selected"
+  else
+    printf '%s\n' "$stories" | sed '/^$/d' >"$work/recent"
+  fi
+  sed 's/^/get_comments /' "$work/recent" >"$work/pairs-2"
+  fetch_all "$work/pairs-2" "comment reads"
+  progress "board: all reads done in $((SECONDS - t0))s"
+) </dev/null
+reader_rc=$?
+if [ "$reader_rc" -ne 0 ]; then
+  [ -e "$work/died" ] && exit "$reader_rc"
+  # The reader exited without a message of its own: a port call ended it
+  # (errexit, or the port's own `exit` while it was being sourced).
+  outcome "$(cat "$work/op" 2>/dev/null || echo 'a board read')" "$reader_rc" "$work/list.err"
+  die 65 "the board reads ended with exit $reader_rc"
+fi
 
 # --- forge ---------------------------------------------------------------------
 # forge.env through the forge port's own loader. No forge.env: PRs are not read
 # and the page says so. A forge.env that does not load is a config error.
-forge_platform="" repo_url="" merged='[]' open='[]' forge_note=""
+# DEFERRED: AB#800 — the forge port has no list_proposals; route the two `gh pr list` reads through it and drop this file from validate-config.sh's forge_access_allow.
+# shellcheck disable=SC2329  # called below; the override is for tests
+gh() { command "$GH" "$@"; }
+forge_platform="" repo_url="" merged='[]' open='[]' forge_note="" merged_trunc=false open_trunc=false
+merged_limit=1000 open_limit=200 window_days=42
 forge_loader="$boards_dir/../forge/load-config.sh"
 forge_cfg="${FORGE_CONFIG:-$top/forge.env}"
 if [ ! -f "$forge_cfg" ]; then
@@ -286,7 +424,7 @@ elif [ ! -f "$forge_loader" ]; then
 else
   ffields=()
   # shellcheck disable=SC2016  # the inner script expands its OWN variables
-  while IFS= read -r -d '' f; do ffields+=("$f"); done < <(
+  while IFS= read -r -d '' fv; do ffields+=("$fv"); done < <(
     cd "$top" && bash -c '
       . "$1" >/dev/null 2>&1 || exit 0
       printf "%s\0" "${FORGE_PLATFORM:-}" "${FORGE_GITHUB_OWNER:-}" "${FORGE_GITHUB_REPO:-}" OK' \
@@ -300,14 +438,21 @@ else
     [[ "$fo/$fr" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die 65 "forge.env names a GitHub owner/repo that is not a plain name"
     repo_url="https://github.com/$fo/$fr"
     command -v "$GH" >/dev/null 2>&1 || die 65 "gh is required to read pull requests from GitHub"
-    merged="$(gh pr list --repo "$fo/$fr" --state merged --limit 100 --json number,title,mergedAt,url </dev/null 2>"$work/gh.err")" \
+    msince="$(jq -rn --argjson d "$window_days" 'now - ($d * 86400) | strftime("%Y-%m-%d")')"
+    progress "forge: reading pull requests merged since $msince and open ones from $fo/$fr"
+    merged="$(gh pr list --repo "$fo/$fr" --state merged --search "merged:>=$msince" --limit "$merged_limit" \
+      --json number,title,mergedAt,url,headRefName,isCrossRepository </dev/null 2>"$work/gh.err")" \
       || { sed 's/^/  gh: /' "$work/gh.err" | head -5 >&2; die 65 "merged pull requests could not be read from $fo/$fr"; }
-    open="$(gh pr list --repo "$fo/$fr" --state open --limit 100 --json number,title,url,headRefName,statusCheckRollup </dev/null 2>"$work/gh.err")" \
+    open="$(gh pr list --repo "$fo/$fr" --state open --limit "$open_limit" \
+      --json number,title,url,headRefName,isCrossRepository,statusCheckRollup </dev/null 2>"$work/gh.err")" \
       || { sed 's/^/  gh: /' "$work/gh.err" | head -5 >&2; die 65 "open pull requests could not be read from $fo/$fr"; }
-    jq -e 'type == "array" and all(.[]; (.number | type) == "number")' <<<"$merged" >/dev/null 2>&1 \
-      || die 65 "gh did not answer a JSON array of merged pull requests"
-    jq -e 'type == "array" and all(.[]; (.number | type) == "number")' <<<"$open" >/dev/null 2>&1 \
-      || die 65 "gh did not answer a JSON array of open pull requests"
+    for kind in merged open; do
+      jq -e 'type == "array" and all(.[]; (.number | type) == "number" and (.isCrossRepository | type) == "boolean")' \
+        <<<"${!kind}" >/dev/null 2>&1 \
+        || die 65 "gh did not answer a JSON array of $kind pull requests (each with a number and isCrossRepository)"
+    done
+    [ "$(jq 'length' <<<"$merged")" -lt "$merged_limit" ] || merged_trunc=true
+    [ "$(jq 'length' <<<"$open")" -lt "$open_limit" ] || open_trunc=true
   else
     forge_note="forge '$forge_platform' is not GitHub: pull requests were not read"
   fi
@@ -315,20 +460,36 @@ fi
 [ -z "$forge_note" ] || echo "collect.sh: note: $forge_note" >&2
 
 # --- batch markers -------------------------------------------------------------
-# PR numbers come from this repository's pull-request URLs in the same comments
-# (§ Write-back puts the PR URL in a comment of its own). Without a known
-# repository URL, any .../pull/<n> is taken, and rendered as text only.
-markers="$(for s in $recent; do
-  f="$work/get_comments/$s.json"; [ -s "$f" ] || continue
+# Per Story, its comments in order (by date where every comment has one; the
+# port's order otherwise). A marker opens (or continues) that batch on the
+# Story; a PR URL belongs to the batch whose marker it follows, until another
+# batch's marker. PR numbers come from this repository's pull-request URLs
+# (§ Write-back puts the PR URL in a comment of its own); without a known
+# repository URL, any .../pull/<n> is taken, and rendered as text only. Comment
+# text is capped before the URL scan, and the scan's patterns are anchored or
+# bounded, so a hostile comment cannot make it quadratic.
+while read -r s; do
+  cf="$work/get_comments/$s.json"; [ -s "$cf" ] || continue
   jq -c --argjson id "$s" --arg base "$repo_url" '
-    [.[]? | (.text // "") | tostring] as $t
-    | ($t | map(gsub("<[^>]*>"; "") | gsub("\\A\\s+|\\s+\\z"; "")
-          | capture("\\A\\[drain-batch\\] (?<batch>drain-(?<ts>[0-9]{8}T[0-9]{6}Z)(-[A-Za-z0-9._-]{1,64})?) (?<outcome>claimed|delivered|rejected|blocked)\\z")?)) as $m
-    | ($t | map(if $base == "" then [scan("https?://[^ \"<>)]+/pull/([0-9]{1,9})")]
-                else [scan(($base | gsub("[.]"; "\\.")) + "/pull/([0-9]{1,9})")] end)
-          | flatten | map(tonumber) | unique) as $prs
-    | $m[] | {id: $id, batch, ts, outcome, prs: $prs}' "$f" || exit 1
-done | jq -cs '.')" || die 65 "the comments could not be read for batch markers"
+    def grammar: "\\A\\[drain-batch\\] (?<batch>drain-(?<ts>[0-9]{8}T[0-9]{6}Z)(-[A-Za-z0-9._-]{1,64})?) (?<outcome>claimed|delivered|rejected|blocked)\\z";
+    def pr_re: if $base == "" then "https?://[A-Za-z0-9.-]{1,253}(/[A-Za-z0-9._~-]{1,100}){0,8}/pull/([0-9]{1,9})(?![0-9])"
+               else ($base | gsub("[.]"; "\\.")) + "/pull/([0-9]{1,9})(?![0-9])" end;
+    [.[]? | {text: ((.text // "") | tostring | .[:8192]),
+             date: (if (.date | type) == "string" then (.date | sub("\\.[0-9]+"; "")) else null end)}] as $c
+    | (if ($c | length) > 0 and all($c[]; .date != null) then ($c | sort_by(.date)) else $c end)
+    | reduce .[] as $x ({cur: null, b: {}};
+        ([$x.text | gsub("<[^>]*>"; "") | gsub("\\A\\s+|\\s+\\z"; "") | capture(grammar)?] | .[0]) as $m
+        | if $m != null then
+            .cur = $m.batch
+            | .b[$m.batch] = ((.b[$m.batch] // {batch: $m.batch, ts: $m.ts, outcomes: [], prs: [], last: null})
+                | .outcomes += [$m.outcome]
+                | .last = ([.last, $x.date] | map(select(. != null)) | max))
+          elif .cur != null then
+            .b[.cur].prs += ([$x.text | scan(pr_re)] | map(.[-1] | tonumber))
+          else . end)
+    | .b[] | {id: $id, batch, ts, outcomes, prs: (.prs | unique), last}' "$cf" \
+    || die 65 "the comments of $s could not be read for batch markers"
+done <"$work/recent" | jq -cs '.' >"$work/markers.json" || die 65 "the comments could not be read for batch markers"
 
 # --- repository ----------------------------------------------------------------
 branch="$(git -C "$top" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null </dev/null)"
@@ -343,17 +504,15 @@ count() { find "$top/$1" -maxdepth "$2" "${@:3}" 2>/dev/null | wc -l | tr -d ' '
 
 # --- assemble ------------------------------------------------------------------
 tmp_out="$(mktemp "$out_dir/.snapshot.XXXXXX")" || die 65 "cannot write beside --out"
-printf '%s\n' "$listed" >"$work/items.json"
-printf '%s\n' "$hierarchy" >"$work/hierarchy.json"
-printf '%s\n' "$story_meta" >"$work/meta.json"
-printf '%s\n' "$markers" >"$work/markers.json"
 printf '%s\n' "$merged" >"$work/merged.json"
 printf '%s\n' "$open" >"$work/open.json"
+gen_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 jq -n \
-  --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg platform "$platform" \
+  --arg at "$gen_at" --arg platform "$platform" \
   --arg component "$component" --argjson scoped "$scoped" \
   --arg item_url_base "$item_url_base" --arg repo_url "$repo_url" \
   --arg forge_platform "$forge_platform" --arg forge_note "$forge_note" \
+  --argjson merged_trunc "$merged_trunc" --argjson open_trunc "$open_trunc" --argjson window "$window_days" \
   --arg branch "$branch" --arg sha "$sha" --argjson nbatches "$batches" \
   --arg epic "$wit_epic" --arg feature "$wit_feature" --arg story "$wit_story" \
   --arg dep "$st_deployed" --arg rel "$st_released" \
@@ -368,45 +527,66 @@ jq -n \
   $items[0] as $items | $hier[0] as $hier | $meta[0] as $meta
   | ($items | map({key: (.id | tostring), value: .}) | from_entries) as $I
   | ($meta | map({key: (.id | tostring), value: .}) | from_entries) as $M
-  | def kids($p): ([$hier[] | select(.parent == $p) | .children[]]);
-    def counts: group_by(.state) | map({key: .[0].state, value: length}) | from_entries;
-    def feat($f): $f + {stories: ([kids($f.id)[] | ($I[tostring] // empty) | select(.type == $story)] | counts)};
-    ([$items[] | select(.type == $epic) | kids(.id)[]]) as $under_epic
+  | def in_component($id): $scoped == 0 or ((($M[$id | tostring].component) // "") | tostring) == $component;
+    # Scope: this component s Epics and Features, plus every ancestor of an
+    # in-component Story or Feature (fixpoint over the hierarchy).
+    def ancestors: . as $s
+      | ([$hier[] | select(any(.children[]; . as $c | $s | any(. == $c))) | .parent] | unique) as $p
+      | ($p - $s) as $new | if ($new | length) == 0 then $s else ($s + $new | unique | ancestors) end;
+    ([$items[] | select(.type == $story or .type == $feature) | select(in_component(.id)) | .id] | ancestors) as $reach
+  | ([$items[] | select(.type == $epic or .type == $feature)
+      | select(in_component(.id) or (.id as $i | $reach | any(. == $i))) | .id]) as $keep
+  | def kept: .id as $i | $keep | any(. == $i);
+    def kids($p): ([$hier[] | select(.parent == $p) | .children[]]);
+    def counts: map(.state | if . == "" then "(no state)" else . end)
+                | group_by(.) | map({key: .[0], value: length}) | from_entries;
+    def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
+    def feat($f): $f + {stories: stories_of($f.id)};
+    ([$items[] | select(.type == $epic) | select(kept) | kids(.id)[]]) as $under_epic
   | ([$hier[] | .children[]] | unique) as $parented
-  | def in_component: $scoped == 0 or ((($M[.id | tostring].component) // "") | tostring) == $component;
-    ($markers[0] | group_by(.batch) | map({
+  | ($markers[0] | group_by(.batch) | map({
         batch: .[0].batch,
         started: .[0].ts,
+        last: ([.[].last] | map(select(. != null)) | max),
         items: (group_by(.id) | map({
           id: .[0].id,
           title: ($I[(.[0].id | tostring)].title // null),
           state: ($I[(.[0].id | tostring)].state // null),
-          outcome: ([.[].outcome] | if index("delivered") then "delivered" elif index("rejected") then "rejected"
-                                     elif index("blocked") then "blocked" else "claimed" end),
+          outcome: ([.[].outcomes[]] | if index("delivered") then "delivered" elif index("rejected") then "rejected"
+                                       elif index("blocked") then "blocked" else "claimed" end),
           prs: ([.[].prs[]] | unique)}))})
       | sort_by(.started) | reverse) as $allb
-  | {
+  | ($at | fromdateiso8601 - $window * 86400) as $since
+  | def checks_of: [.statusCheckRollup[]? | (.conclusion // .state // .status // "PENDING") | tostring | ascii_upcase]
+        | if length == 0 then "none"
+          elif any(. == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT"
+                   or . == "STARTUP_FAILURE" or . == "ACTION_REQUIRED" or . == "STALE") then "failing"
+          elif all(. == "SUCCESS" or . == "SKIPPED" or . == "NEUTRAL") then "passing"
+          else "pending" end;
+  {
     generated_at: $at,
     board: {platform: $platform, component: ($component | nn), item_url_base: ($item_url_base | nn),
             types: {epic: $epic, feature: $feature, story: $story}},
-    forge: {platform: ($forge_platform | nn), repo_url: ($repo_url | nn), note: ($forge_note | nn)},
+    forge: {platform: ($forge_platform | nn), repo_url: ($repo_url | nn), note: ($forge_note | nn),
+            merged_window_days: $window, truncated: {merged: $merged_trunc, open: $open_trunc}},
     done_states: ([$dep, $rel, "Closed", "Resolved", "Done"] | map(select(. != "")) | unique),
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
-    epics: [$items[] | select(.type == $epic) | . as $e
-      | $e + {features: [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature) | feat(.)]}],
-    features_without_epic: [$items[] | select(.type == $feature) | select(.id as $id | $under_epic | index($id) | not) | feat(.)],
-    unparented_stories: ([$items[] | select(.type == $story) | select(in_component)
+    epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
+      | $e + {stories: stories_of($e.id),
+              features: [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | feat(.)]}],
+    features_without_epic: [$items[] | select(.type == $feature) | select(kept)
+      | select(.id as $id | $under_epic | index($id) | not) | feat(.)],
+    unparented_stories: ([$items[] | select(.type == $story) | select(in_component(.id))
                           | select(.id as $id | $parented | index($id) | not)] | counts),
     batches: $allb[:$nbatches],
     batches_seen: ($allb | length),
-    merged_prs: ($merged[0] | map({number, title: (.title // "" | tostring), mergedAt}) | sort_by(.mergedAt) | reverse | .[:60]),
-    open_prs: ($open[0] | map({number, title: (.title // "" | tostring), headRefName,
-          checks: ([.statusCheckRollup[]? | (.conclusion // .state // .status // "PENDING") | tostring | ascii_upcase]
-                   | if length == 0 then "none"
-                     elif any(. == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT") then "failing"
-                     elif all(. == "SUCCESS" or . == "SKIPPED" or . == "NEUTRAL") then "passing"
-                     else "pending" end)}))
+    merged_prs: ($merged[0] | map(select(.isCrossRepository == false))
+      | map({number, title: (.title // "" | tostring), mergedAt, headRefName: (.headRefName // "" | tostring)})
+      | map(select((.mergedAt | type) == "string" and ((.mergedAt | sub("\\.[0-9]+"; "") | fromdateiso8601) >= $since)))
+      | sort_by(.mergedAt) | reverse),
+    open_prs: ($open[0] | map(select(.isCrossRepository == false))
+      | map({number, title: (.title // "" | tostring), headRefName: (.headRefName // "" | tostring), checks: checks_of}))
   }' >"$tmp_out" || die 65 "the snapshot could not be assembled"
 mv -f "$tmp_out" "$out" || die 65 "the snapshot could not be moved into place"
 tmp_out=""

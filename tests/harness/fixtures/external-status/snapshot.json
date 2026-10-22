@@ -6,18 +6,21 @@
     "item_url_base": "https://boards.example.test/acme/_workitems/edit/",
     "types": {"epic": "Agent Enabled Epic", "feature": "Agent Enabled Feature", "story": "Agent Enabled User Story"}
   },
-  "forge": {"platform": "github", "repo_url": "https://github.com/acme/widget", "note": null},
+  "forge": {"platform": "github", "repo_url": "https://github.com/acme/widget", "note": null,
+            "merged_window_days": 42, "truncated": {"merged": false, "open": false}},
   "done_states": ["Closed", "Deployed", "Done", "Released", "Resolved"],
   "default_branch": "main",
   "main_sha": "abc1234",
   "inventory": {"agents": 2, "hooks": 1, "skills": 3, "test_suites": 4},
   "epics": [
     {"id": 10, "type": "Agent Enabled Epic", "title": "Active epic", "state": "Active",
+     "stories": {"Deployed": 1},
      "features": [
        {"id": 11, "type": "Agent Enabled Feature", "title": "Active feature", "state": "Active",
         "stories": {"Deployed": 2, "New": 1}}
      ]},
     {"id": 20, "type": "Agent Enabled Epic", "title": "Closed epic", "state": "Closed",
+     "stories": {},
      "features": [
        {"id": 21, "type": "Agent Enabled Feature", "title": "Closed feature", "state": "Closed",
         "stories": {"Released": 1}}
@@ -28,17 +31,17 @@
   ],
   "unparented_stories": {"New": 2, "Deployed": 1},
   "batches": [
-    {"batch": "drain-20261022T080000Z-widget-7", "started": "20261022T080000Z",
+    {"batch": "drain-20261022T080000Z-widget-7", "started": "20261022T080000Z", "last": "2026-10-22T08:00:00Z",
      "items": [{"id": 12, "title": "Story in flight", "state": "InDevelopment", "outcome": "claimed", "prs": []}]},
-    {"batch": "drain-20261020T080000Z-widget-7", "started": "20261020T080000Z",
+    {"batch": "drain-20261020T080000Z-widget-7", "started": "20261020T080000Z", "last": null,
      "items": [{"id": 13, "title": "<script>alert(1)</script> Tom &amp; Jerry", "state": "Deployed", "outcome": "delivered", "prs": [101]}]}
   ],
   "batches_seen": 2,
   "merged_prs": [
-    {"number": 104, "title": "chore: a change nobody mapped", "mergedAt": "2026-10-20T09:00:00Z"},
-    {"number": 101, "title": "feat: the delivered story (AB#13)", "mergedAt": "2026-10-17T09:00:00Z"},
-    {"number": 102, "title": "fix: a quality fix", "mergedAt": "2026-10-12T09:00:00Z"},
-    {"number": 103, "title": "feat: an older change", "mergedAt": "2026-09-10T09:00:00Z"}
+    {"number": 104, "title": "chore: a change nobody mapped", "mergedAt": "2026-10-20T09:00:00Z", "headRefName": "chore/unmapped"},
+    {"number": 101, "title": "feat: the delivered story (AB#13)", "mergedAt": "2026-10-17T09:00:00Z", "headRefName": "feat/13-delivered"},
+    {"number": 102, "title": "fix: a quality fix", "mergedAt": "2026-10-12T09:00:00Z", "headRefName": "fix/quality"},
+    {"number": 103, "title": "feat: an older change", "mergedAt": "2026-09-15T09:00:00Z", "headRefName": "feat/older"}
   ],
   "open_prs": [
     {"number": 105, "title": "feat: the story in flight (AB#12)", "headRefName": "feat/12-x", "checks": "passing"}

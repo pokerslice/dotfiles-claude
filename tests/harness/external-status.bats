@@ -5,14 +5,28 @@
 #
 # What this proves:
 #   * every count on the page is the one computed from the snapshot, and the
-#     renderer names (and with --strict refuses) a figure typed into the narrative;
-#   * hostile board text is shown as text, and no script element comes from data;
+#     renderer names (and with --strict refuses) a figure typed into the
+#     narrative, wherever it is typed: only the reference fields are exempt, by
+#     their place in the narrative, and units/ordinals count as figures while
+#     ids, id lists and versions do not;
+#   * hostile board text is shown as text, no script element comes from data,
+#     and no link is built from a base that is not https://;
 #   * a recent merged PR no theme lists is named as not yet mapped;
-#   * no data, no page: a DRY-RUN, unreachable or empty board stops the
-#     collector with exit 65 and no snapshot;
-#   * Feature progress counts Stories through hierarchy links even when they
-#     carry no component;
-#   * a mock-board project renders end to end, its work-item ids as text;
+#   * no data, no page: a DRY-RUN, unreachable or empty board, an unreadable
+#     forge, an incomplete or failed fan-out, a relative override, or a failure
+#     after the temporary snapshot was created stops the collector with no
+#     snapshot — and the previous run's snapshot is gone too;
+#   * Feature and Epic progress count Stories through hierarchy links even when
+#     they carry no component, Stories parented to an Epic count in it, and a
+#     missing state is its own "(no state)" bucket;
+#   * on a component-scoped board another component's Epic is not on the page;
+#   * a PR is attributed to the batch whose marker it follows; PRs from forks
+#     are dropped; a Story's PR is never matched by its title; merged PRs are
+#     read by merge date and a capped list is flagged;
+#   * only the newest batch can be current, an abandoned one is "unfinished",
+#     and the stepper shows only what the snapshot proves;
+#   * a mock-board project renders end to end, its work-item ids as text, and
+#     every forge call is a pull-request list;
 #   * an adapter answering exit 2 (UNSUPPORTED) for list_items stops the
 #     collector with exit 2, naming the op and the platform, and no snapshot.
 #
@@ -77,33 +91,68 @@ STUB
 # port <op> <args...> — the real port, run in the project repository.
 port() { (cd "$R" && bash "${REPO_ROOT}/scripts/boards/port.sh" "$@"); }
 
-# stub_port <mode> — a copy of scripts/boards whose port.sh is a stub:
+# stub_port <mode> — a copy of scripts/boards whose port.sh (which the
+# collector SOURCES) is a stub:
 #   unsupported  list_items answers the dispatcher's not-implemented exit 2
 #   dryrun       list_items announces DRY-RUN and answers [] (a live adapter
 #                without an identity)
-#   fail         every op is FAILED (exit 3): an unreachable board
+#   fail         list_items is FAILED (exit 3): an unreachable board
+#   noworker     the real port, but the fan-out worker records nothing
+#   workerfail   the real port, but every fan-out worker exits 7
+#   extra        the real port, but the fan-out records every requested read
+#                as an empty success AND one read nobody asked for
 stub_port() {
+  rm -rf "${T}/boards"
   cp -R "${REPO_ROOT}/scripts/boards" "${T}/boards"
-  cat >"${T}/boards/port.sh" <<STUB
-#!/usr/bin/env bash
-case "${1}:\${1:-}" in
-  unsupported:list_items) echo "Error: Adapter mock does not implement _adapter_list_items" >&2; exit 2 ;;
-  dryrun:list_items) echo "  [DRY-RUN] Would list items (type='\$2')" >&2; echo '[]'; exit 0 ;;
-  *) echo "  ERROR: board unreachable" >&2; exit 3 ;;
-esac
-STUB
+  local body
+  case "$1" in
+    unsupported) body='list_items() { echo "Error: Adapter mock does not implement _adapter_list_items" >&2; return 2; }' ;;
+    dryrun) body='list_items() { echo "  [DRY-RUN] Would list items (type=$1)" >&2; echo "[]"; }' ;;
+    fail) body='list_items() { echo "  ERROR: board unreachable" >&2; return 3; }' ;;
+    noworker) body='_es_read_stripe() { return 0; }' ;;
+    workerfail) body='_es_read_stripe() { return 7; }' ;;
+    extra) body='_es_read_stripe() {
+  [ "$1" -eq 0 ] || return 0
+  local op id
+  while read -r op id; do echo "[]" >"$work/$op/$id.json"; : >"$work/$op/$id.err"; echo 0 >"$work/$op/$id.rc"; done <"$3"
+  echo 0 >"$work/get_relations/424242.rc"; return 0; }' ;;
+  esac
+  case "$1" in
+    noworker|workerfail|extra)
+      mv "${T}/boards/port.sh" "${T}/boards/port-real.sh"
+      printf '# shellcheck shell=bash\n. "${BASH_SOURCE[0]%%/*}/port-real.sh"\n%s\n' "$body" >"${T}/boards/port.sh" ;;
+    *)
+      printf '# shellcheck shell=bash\n%s\n' "$body" >"${T}/boards/port.sh" ;;
+  esac
   export EXTERNAL_STATUS_BOARD="${T}/boards/port.sh"
 }
 
+# shellcheck disable=SC2120  # a test may pass collector flags (--batches, --since-days)
 collect() { run --separate-stderr bash "$COLLECT" --repo "$R" --out "$SNAP" "$@"; }
+
+render() { run --separate-stderr python3 -I "$RENDER" "$@"; }
 
 # kpi <label-prefix> — the number in the KPI tile whose label starts so.
 kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | sed 's/<span class="n">\([^<]*\)<.*/\1/'; }
 
+# no_snapshot — nothing at --out, and no temporary snapshot left beside it.
+no_snapshot() {
+  [ ! -e "$SNAP" ]
+  run find "${T}/out" -name '.snapshot.*'
+  [ -z "$output" ]
+}
+
+# gh_pr <number> <title> <branch> [cross] [days-ago] — one merged-PR JSON
+# object, merged <days-ago> (default 2) days ago; cross=true makes it a fork's.
+gh_pr() {
+  jq -n --argjson n "$1" --arg t "$2" --arg b "$3" --argjson x "${4:-false}" --argjson d "${5:-2}" \
+    '{number: $n, title: $t, mergedAt: (now - $d * 86400 | todate), url: "u", headRefName: $b, isCrossRepository: $x}'
+}
+
 # --- the page's numbers come only from the snapshot ---------------------------
 
 @test "AB798: every KPI on the page equals the value computed from the snapshot" {
-  run --separate-stderr python3 -I "$RENDER" --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
   local recent open active closed suites
@@ -122,10 +171,13 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   grep -qF "active roadmap Epics (${closed} closed)" "$PAGE"
   [ "$(kpi 'test suites')" = "$suites" ]
   [ "$(kpi 'agents / skills')" = "$(jq -r '.inventory | "\(.agents) / \(.skills) / \(.hooks)"' "$FIX/snapshot.json")" ]
-  # Roadmap progress: done / total Stories under the Epic, from the snapshot.
+  # Roadmap progress: done / total Stories under the Epic, its own Stories
+  # included, from the snapshot.
   local d t
-  d="$(jq '.done_states as $ds | [.epics[] | select(.id == 10) | .features[].stories | to_entries[] | select(.key as $k | $ds | index($k)) | .value] | add' "$FIX/snapshot.json")"
-  t="$(jq '[.epics[] | select(.id == 10) | .features[].stories[]] | add' "$FIX/snapshot.json")"
+  d="$(jq '.done_states as $ds | [.epics[] | select(.id == 10) | (.stories, .features[].stories) | to_entries[] | select(.key as $k | $ds | index($k)) | .value] | add' "$FIX/snapshot.json")"
+  t="$(jq '[.epics[] | select(.id == 10) | (.stories, .features[].stories)[]] | add' "$FIX/snapshot.json")"
+  # Non-vacuous: the fixture Epic has a Story of its own.
+  [ "$(jq '[.epics[] | select(.id == 10) | .stories[]] | add' "$FIX/snapshot.json")" -gt 0 ]
   grep -qF "${d} of ${t} stories done &middot; AB#10" "$PAGE"
   # The attention figure is computed too: open (not done) Stories without a parent.
   local u; u="$(jq '.done_states as $ds | [.unparented_stories | to_entries[] | select(.key as $k | $ds | index($k) | not) | .value] | add' "$FIX/snapshot.json")"
@@ -133,11 +185,19 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
 }
 
 @test "AB798: the fixture narrative carries no figures, and the renderer names one typed in" {
-  # The fixture narrative's own text values hold no digit at all.
-  run jq -r '[.. | objects | to_entries[] | select(.key | IN("id","theme","level","loop","prs","epic","feature","figure") | not) | .value | strings] | map(select(test("[0-9]"))) | length' "$FIX/narrative.json"
+  # The fixture narrative's own text values hold no digit at all. Exempt are
+  # exactly render.py's reference fields, by PATH — the same key elsewhere is text.
+  run jq -r '
+    def ref($p): ($p | length) as $n
+      | ($p[0] == "themes" and ($p[1] | type) == "number" and ($p[2] == "id" or $p[2] == "loop" or $p[2] == "prs"))
+        or ($n == 3 and $p[0] == "loop" and $p[2] == "id")
+        or ($n == 3 and $p[0] == "batch_notes" and $p[2] == "theme")
+        or ($n == 3 and $p[0] == "attention" and ($p[2] == "level" or $p[2] == "figure"))
+        or ($n == 4 and $p[0] == "roadmap" and ($p[3] == "epic" or $p[3] == "feature"));
+    [paths(type == "string") as $p | select(ref($p) | not) | getpath($p)] | map(select(test("[0-9]"))) | length' "$FIX/narrative.json"
   [ "$status" -eq 0 ]
   [ "$output" = "0" ]
-  run --separate-stderr python3 -I "$RENDER" --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
   [ "$status" -eq 0 ]
   [[ "$stderr" != *"figure in narrative"* ]]
 
@@ -145,7 +205,7 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   jq '.attention[0].text = "Backlog hygiene: 98 open Stories have no parent Feature." | .themes[0].summary = "Shipped on 24 Sep, see AB#12 and v2."' \
     "$FIX/narrative.json" >"${T}/figured.json"
   rm -f "$PAGE"
-  run --separate-stderr python3 -I "$RENDER" --strict "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
+  render --strict "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"figure in narrative attention[0].text"* ]]
@@ -153,15 +213,55 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   [ ! -e "$PAGE" ]
   # Ids and words with digits are not figures: AB#12 and v2 alone pass.
   jq '.themes[0].summary = "See AB#12, #12 and the v2 redesign."' "$FIX/narrative.json" >"${T}/ids.json"
-  run --separate-stderr python3 -I "$RENDER" --strict "$FIX/snapshot.json" "${T}/ids.json" "$PAGE"
+  render --strict "$FIX/snapshot.json" "${T}/ids.json" "$PAGE"
   [ "$status" -eq 0 ]
   [[ "$stderr" != *"figure in narrative"* ]]
   # Without --strict the figure is still named, and the page is written.
   rm -f "$PAGE"
-  run --separate-stderr python3 -I "$RENDER" "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
+  render "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
   [ "$status" -eq 0 ]
   [[ "$stderr" == *"figure in narrative attention[0].text"* ]]
   [ -s "$PAGE" ]
+}
+
+@test "AB798: a figure in a loop stage's text or label is refused; only reference-shaped fields are exempt" {
+  # The top-level loop's label and text are prose, rendered on the page.
+  jq '.loop[0].text = "Runs 3x a day" | .loop[1].label = "Stage 2"' "$FIX/narrative.json" >"${T}/loop.json"
+  render --strict "$FIX/snapshot.json" "${T}/loop.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"figure in narrative loop[0].text"* ]]
+  [[ "$stderr" == *"figure in narrative loop[1].label"* ]]
+  [ ! -e "$PAGE" ]
+  # A themes[].loop entry that is not a stage id is text, and so is a `loop`
+  # key anywhere else.
+  jq '.themes[0].loop = ["verify", "98 stages"] | .project.loop = "in 5 steps"' "$FIX/narrative.json" >"${T}/loop2.json"
+  render --strict "$FIX/snapshot.json" "${T}/loop2.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"figure in narrative themes[0].loop[1]"* ]]
+  [[ "$stderr" == *"figure in narrative project.loop"* ]]
+}
+
+@test "AB798: units and ordinals are figures; ids, id lists and versions are not" {
+  local t
+  for t in "Shipped on the 24th" "Now 3x faster" "Holds 10k rows" "Answers in 5ms" "Took 2wk" "Done in 3h"; do
+    jq --arg t "$t" '.themes[0].summary = $t' "$FIX/narrative.json" >"${T}/u.json"
+    render --strict "$FIX/snapshot.json" "${T}/u.json" "$PAGE"
+    echo "case: $t / stderr: $stderr"
+    [ "$status" -eq 65 ]
+    [[ "$stderr" == *"figure in narrative themes[0].summary"* ]]
+  done
+  for t in "See AB#12, 13" "See AB#12/13" "The R0-R3 ladder" "The v2 redesign, v1.2.3" "AB#12, 13 and AB#14 shipped"; do
+    jq --arg t "$t" '.themes[0].summary = $t' "$FIX/narrative.json" >"${T}/u.json"
+    render --strict "$FIX/snapshot.json" "${T}/u.json" "$PAGE"
+    echo "case: $t / stderr: $stderr"
+    [ "$status" -eq 0 ]
+  done
+  # An id list does not hide a figure that follows it.
+  jq '.themes[0].summary = "See AB#12, 98 open Stories"' "$FIX/narrative.json" >"${T}/u.json"
+  render --strict "$FIX/snapshot.json" "${T}/u.json" "$PAGE"
+  [ "$status" -eq 65 ]
 }
 
 # --- hostile board text is shown, never executed ------------------------------
@@ -169,7 +269,7 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
 @test "AB798: a title holding <script> and an HTML entity renders as text; no script element comes from data" {
   jq -r '.batches[1].items[0].title' "$FIX/snapshot.json" | grep -qF '<script>alert(1)</script> Tom &amp; Jerry'
   jq '.open_prs[0].title = "<script>alert(2)</script>\" onmouseover=\"x"' "$FIX/snapshot.json" >"${T}/hostile.json"
-  run --separate-stderr python3 -I "$RENDER" --strict "${T}/hostile.json" "$FIX/narrative.json" "$PAGE"
+  render --strict "${T}/hostile.json" "$FIX/narrative.json" "$PAGE"
   [ "$status" -eq 0 ]
   # The title appears, escaped, exactly once as the batch row's text...
   grep -qF '&lt;script&gt;alert(1)&lt;/script&gt; Tom &amp;amp; Jerry' "$PAGE"
@@ -182,10 +282,25 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
 
 @test "AB798: a theme id that is not a plain name is refused (it reaches the stylesheet)" {
   jq '.themes[0].id = "x{}</style><script>alert(1)</script>"' "$FIX/narrative.json" >"${T}/bad-theme.json"
-  run --separate-stderr python3 -I "$RENDER" "$FIX/snapshot.json" "${T}/bad-theme.json" "$PAGE"
+  render "$FIX/snapshot.json" "${T}/bad-theme.json" "$PAGE"
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"theme id"* ]]
   [ ! -e "$PAGE" ]
+}
+
+@test "AB798: a link base that is not https:// is never used; ids render as text" {
+  jq '.forge.repo_url = "javascript:alert(1)//" | .board.item_url_base = "http://boards.example.test/"' \
+    "$FIX/snapshot.json" >"${T}/bases.json"
+  render --strict "${T}/bases.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run grep -c 'javascript:' "$PAGE"
+  [ "$output" = "0" ]
+  run grep -c 'http://boards' "$PAGE"
+  [ "$output" = "0" ]
+  grep -qF '<span class="wi">AB#13</span>' "$PAGE"
+  # control: the fixture's own https bases do become links
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  grep -qF '<a class="wi" href="https://boards.example.test/acme/_workitems/edit/13">' "$PAGE"
 }
 
 # --- an unmapped change is visible --------------------------------------------
@@ -194,7 +309,7 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   # Fixture: PR 104 merged inside the window and is in no theme; PR 103 is outside it.
   run jq -e '[.themes[].prs[]] | index(104) | not' "$FIX/narrative.json"
   [ "$status" -eq 0 ]
-  run --separate-stderr python3 -I "$RENDER" --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
   [ "$status" -eq 0 ]
   run grep -o 'Not yet mapped to a theme:.*</p>' "$PAGE"
   [ "$status" -eq 0 ]
@@ -204,10 +319,78 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
 
   # Mapped, the line goes away.
   jq '.themes[1].prs += [104]' "$FIX/narrative.json" >"${T}/mapped.json"
-  run --separate-stderr python3 -I "$RENDER" --strict "$FIX/snapshot.json" "${T}/mapped.json" "$PAGE"
+  render --strict "$FIX/snapshot.json" "${T}/mapped.json" "$PAGE"
   [ "$status" -eq 0 ]
   run grep -c 'Not yet mapped' "$PAGE"
   [ "$output" = "0" ]
+}
+
+@test "AB798: a capped pull-request list is flagged on the page as incomplete" {
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  run grep -c 'Incomplete:' "$PAGE"
+  [ "$output" = "0" ]
+  jq '.forge.truncated = {merged: true, open: false}' "$FIX/snapshot.json" >"${T}/trunc.json"
+  render --strict "${T}/trunc.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF '<b>Incomplete:</b> the forge answered as many merged pull requests as were asked for' "$PAGE"
+}
+
+# --- the current batch and the stepper ----------------------------------------
+
+@test "AB798: the current batch shows its note once, one card per item headed by its title, and only proven steps" {
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  # The batch note once, above the cards; the card is headed by the item.
+  [ "$(grep -o 'Teach the widget a new trick.' "$PAGE" | wc -l | tr -d ' ')" = "1" ]
+  grep -qF '<div class="card current"><h3>Story in flight</h3>' "$PAGE"
+  # Item 12's open PR is found by the drain branch feat/12-x; nothing the
+  # snapshot cannot prove is marked done.
+  grep -qF '<li class="st-done"><span class="dot"></span>PR open</li>' "$PAGE"
+  grep -qF '<li class="st-done"><span class="dot"></span>CI</li>' "$PAGE"
+  grep -qF '<li class="st-todo"><span class="dot"></span>Landed</li>' "$PAGE"
+  run grep -cE '<span class="dot"></span>(Verified|Reviewed|Built)</li>' "$PAGE"
+  [ "$output" = "0" ]
+  # Merged instead of open: Landed is done.
+  jq '.open_prs = [] | .merged_prs += [{number: 106, title: "feat: x", mergedAt: "2026-10-22T10:00:00Z", headRefName: "feat/12-x"}]' \
+    "$FIX/snapshot.json" >"${T}/landed.json"
+  render "${T}/landed.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF '<li class="st-done"><span class="dot"></span>Landed</li>' "$PAGE"
+  grep -qF 'PR <a href="https://github.com/acme/widget/pull/106"' "$PAGE"
+}
+
+@test "AB798: a PR is never matched to a Story by its title" {
+  # An open PR whose title names AB#12 but whose branch is not the drain's.
+  jq '.open_prs = [{number: 107, title: "spoof: (AB#12) #12", headRefName: "someone/else", checks: "passing"}]' \
+    "$FIX/snapshot.json" >"${T}/spoof.json"
+  render "${T}/spoof.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF '<li class="st-now"><span class="dot"></span>PR open</li>' "$PAGE"
+  run grep -c 'pull/107' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+@test "AB798: only a fresh newest batch is current; an abandoned claimed-only batch is unfinished" {
+  # The newest batch, claimed-only, three weeks old, no open PR for its item.
+  jq '.batches[0].batch = "drain-20261001T080000Z-widget-7" | .batches[0].started = "20261001T080000Z"
+      | .batches[0].last = "2026-10-01T09:00:00Z" | .open_prs = []' \
+    "$FIX/snapshot.json" >"${T}/old.json"
+  render "${T}/old.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF 'No batch is in flight.' "$PAGE"
+  grep -qF '<span class="pill p-unfinished">unfinished</span>' "$PAGE"
+  # A recent last marker keeps it current.
+  jq '.batches[0].last = "2026-10-21T08:00:00Z"' "${T}/old.json" >"${T}/recent.json"
+  render "${T}/recent.json" "$FIX/narrative.json" "$PAGE"
+  run grep -c 'No batch is in flight.' "$PAGE"
+  [ "$output" = "0" ]
+  # A claimed-only batch that is not the newest is never current.
+  jq '.batches = [{batch: "drain-20261022T090000Z-widget-7", started: "20261022T090000Z",
+       items: [{id: 14, title: "Done one", state: "Deployed", outcome: "delivered", prs: []}]}] + .batches' \
+    "$FIX/snapshot.json" >"${T}/second.json"
+  render "${T}/second.json" "$FIX/narrative.json" "$PAGE"
+  grep -qF 'No batch is in flight.' "$PAGE"
+  grep -qF '<span class="pill p-unfinished">unfinished</span>' "$PAGE"
 }
 
 # --- no data, no page ---------------------------------------------------------
@@ -218,18 +401,20 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"DRY-RUN"* ]]
-  [ ! -e "$SNAP" ]
+  no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
 }
 
-@test "AB798: an unreachable board stops the collector with 65 and no snapshot" {
+@test "AB798: an unreachable board stops the collector with 65 and removes an earlier snapshot" {
+  echo '{"stale": true}' >"$SNAP"
   stub_port fail
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"could not be read"* ]]
-  [ ! -e "$SNAP" ]
+  [[ "$stderr" == *"port: "*"board unreachable"* ]]
+  no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
 }
@@ -239,7 +424,7 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"no Epics, Features or Stories"* ]]
-  [ ! -e "$SNAP" ]
+  no_snapshot
 }
 
 @test "AB798: a forge that cannot be read stops the collector with 65 and no snapshot" {
@@ -248,13 +433,85 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   GH_STUB_FAIL=1 collect
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"merged pull requests could not be read"* ]]
-  [ ! -e "$SNAP" ]
-  # ...or answers something that is not a pull-request list.
+  no_snapshot
+  # ...or answers something that is not a pull-request list...
   printf 'not json' >"$GH_MERGED"
   collect
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"JSON array of merged pull requests"* ]]
-  [ ! -e "$SNAP" ]
+  no_snapshot
+  # ...or one whose items do not say whether they come from a fork.
+  echo '[{"number": 1, "title": "t", "mergedAt": "2026-10-20T00:00:00Z"}]' >"$GH_MERGED"
+  collect
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"isCrossRepository"* ]]
+  no_snapshot
+}
+
+@test "AB798: a fan-out that records nothing, fails, or records an unrequested read stops the collector with 65" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  stub_port noworker
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"no answer was recorded for get_relations"* ]]
+  no_snapshot
+  stub_port workerfail
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"a parallel read worker failed"* ]]
+  no_snapshot
+  stub_port extra
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"answers were recorded for"* ]]
+  no_snapshot
+  # control: the real port through the same copy path succeeds
+  export EXTERNAL_STATUS_BOARD="${T}/boards/port-real.sh"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [ -s "$SNAP" ]
+}
+
+@test "AB798: a relative EXTERNAL_STATUS_BOARD or EXTERNAL_STATUS_GH is refused before any read" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  echo '{"stale": true}' >"$SNAP"
+  EXTERNAL_STATUS_BOARD="scripts/boards/port.sh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$REPO_ROOT" "$COLLECT" "$R" "$SNAP"
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"EXTERNAL_STATUS_BOARD must be an absolute path"* ]]
+  no_snapshot
+  EXTERNAL_STATUS_GH="bin/gh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$T" "$COLLECT" "$R" "$SNAP"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"EXTERNAL_STATUS_GH must be an absolute path"* ]]
+  no_snapshot
+  [ ! -s "$GH_LOG" ]
+}
+
+@test "AB798: a failure after the temporary snapshot exists leaves no --out and no temporary file" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  echo '{"stale": true}' >"$SNAP"
+  # jq that fails only for the final assembly (the one call slurping the
+  # hierarchy), i.e. after the temporary snapshot beside --out was created.
+  local real; real="$(command -v jq)"
+  mkdir -p "${T}/jqbin"
+  printf '#!/bin/bash\ncase " $* " in *" --slurpfile hier "*) touch "%s/assembly-ran"; exit 5 ;; esac\nexec "%s" "$@"\n' "$T" "$real" >"${T}/jqbin/jq"
+  chmod +x "${T}/jqbin/jq"
+  PATH="${T}/jqbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [ -e "${T}/assembly-ran" ]
+  [[ "$stderr" == *"the snapshot could not be assembled"* ]]
+  no_snapshot
+  # control: the same run with the real jq writes the snapshot, and only it
+  collect
+  [ "$status" -eq 0 ]
+  [ -s "$SNAP" ]
+  run find "${T}/out" -name '.snapshot.*'
+  [ -z "$output" ]
 }
 
 # --- an adapter without a needed op is named ----------------------------------
@@ -266,12 +523,13 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   [ "$status" -eq 2 ]
   [[ "$stderr" == *"list_items"* ]]
   [[ "$stderr" == *"'mock'"* ]]
-  [ ! -e "$SNAP" ]
+  [[ "$stderr" == *"port: Error: Adapter mock does not implement"* ]]
+  no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
 }
 
-# --- Feature progress counts Stories without a component -----------------------
+# --- hierarchy, scope and counts ------------------------------------------------
 
 @test "AB798: a Feature's Stories with no component are counted through the hierarchy links" {
   local comp_id epic feat s1 s2
@@ -295,6 +553,105 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   [ "$output" = "widget" ]
 }
 
+@test "AB798: on a component-scoped board another component's Epic is dropped; Epic Stories and empty states count" {
+  local comp_id e_in e_far e_via f_via
+  comp_id="$(port create_item "$WIT_COMPONENT" "widget")"
+  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=widget\nAZDO_COMPONENT_ID=%s\n' "$comp_id" >"${R}/board.env"
+  e_in="$(port create_item "$WIT_EPIC" "Our epic" --field "State=New")"
+  e_far="$(port create_item "$WIT_EPIC" "Their epic" --field "State=New" --field "${FIELD}=other")"
+  e_via="$(port create_item "$WIT_EPIC" "Shared epic" --field "State=New" --field "${FIELD}=other")"
+  f_via="$(port create_item "$WIT_FEATURE" "Shared feature" --field "State=New" --field "${FIELD}=other" --parent "$e_via")"
+  port create_item "$WIT_STORY" "Our story there" --field "State=$READY" --parent "$f_via" >/dev/null
+  port create_item "$WIT_STORY" "Story on the epic" --field "State=$DEPLOYED" --parent "$e_in" >/dev/null
+  port create_item "$WIT_STORY" "No state" --field "State=" >/dev/null
+  # Non-vacuous: the far Epic is on the board and carries another component.
+  port list_items "$WIT_EPIC" | jq -e --argjson e "$e_far" 'any(.[]; .id == $e)'
+  port get_item "$e_far" | jq -e --arg f "$FIELD" '.fields[$f] == "other"'
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Kept: our Epic (by its field) and the shared Epic and Feature (an ancestor
+  # of our Story). Dropped: their Epic.
+  jq -e --argjson a "$e_in" --argjson b "$e_via" '[.epics[].id] | sort == ([$a, $b] | sort)' "$SNAP"
+  jq -e --argjson f "$f_via" '[.epics[].features[].id] == [$f]' "$SNAP"
+  run jq -r --argjson e "$e_far" '[.. | objects | select(.id? == $e)] | length' "$SNAP"
+  [ "$output" = "0" ]
+  # A Story parented to the Epic counts in the Epic; a missing state is a bucket.
+  jq -e --argjson e "$e_in" --arg d "$DEPLOYED" '.epics[] | select(.id == $e) | .stories == {($d): 1}' "$SNAP"
+  jq -e '.unparented_stories == {"(no state)": 1}' "$SNAP"
+
+  jq -n --argjson e "$e_in" '{
+    project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
+    loop: [], themes: [], batch_notes: {}, attention: [],
+    roadmap: {shipped: [], now: [{epic: $e, label: "Our epic", text: "In progress."}], next: [], later: []}}' >"${T}/narrative.json"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF "1 of 1 stories done &middot; #${e_in}" "$PAGE"
+  run grep -c 'Their epic' "$PAGE"
+  [ "$output" = "0" ]
+  [ "$(kpi 'active roadmap Epics')" = "2" ]
+}
+
+# --- batches and PRs from the board and the forge ------------------------------
+
+@test "AB798: a PR is attributed to the batch whose marker it follows; forks are dropped; merged PRs are read by date" {
+  local epic s1 s2
+  epic="$(port create_item "$WIT_EPIC" "Make widgets" --field "State=New")"
+  s1="$(port create_item "$WIT_STORY" "Retried widget" --field "State=$DEPLOYED" --parent "$epic")"
+  s2="$(port create_item "$WIT_STORY" "Abandoned widget" --field "State=$READY" --parent "$epic")"
+  port add_comment "$s1" "[drain-batch] drain-20260301T000000Z-widget claimed"
+  port add_comment "$s1" "[drain-batch] drain-20260301T000000Z-widget rejected"
+  port add_comment "$s1" "[drain-batch] drain-20260302T000000Z-widget claimed"
+  port add_comment "$s1" "https://github.com/acme/widget/pull/7"
+  port add_comment "$s1" "[drain-batch] drain-20260302T000000Z-widget delivered"
+  port add_comment "$s2" "[drain-batch] drain-20260303T000000Z-widget claimed"
+  local slug2="abandoned-widget"
+  { gh_pr 7 "feat: retried widget" "feat/retried-widget"
+    gh_pr 9 "fix: #${s1} from a fork" "feat/retried-widget" true; } | jq -s '.' >"$GH_MERGED"
+  jq -n --arg b "feat/${slug2}" --arg t "#${s2}" '[
+    {number: 11, title: ("fork: " + $t), url: "u", headRefName: $b, isCrossRepository: true, statusCheckRollup: []},
+    {number: 12, title: ("names it: " + $t), url: "u", headRefName: "someone/else", isCrossRepository: false,
+     statusCheckRollup: [{conclusion: "STARTUP_FAILURE"}]}]' >"$GH_OPEN"
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # A shows no PR, B shows PR 7; C is claimed-only.
+  jq -e --argjson s "$s1" '.batches[] | select(.batch == "drain-20260301T000000Z-widget") | .items == [{id: $s, title: "Retried widget", state: "Deployed", outcome: "rejected", prs: []}]' "$SNAP"
+  jq -e --argjson s "$s1" '.batches[] | select(.batch == "drain-20260302T000000Z-widget") | .items[0] | .id == $s and .outcome == "delivered" and .prs == [7]' "$SNAP"
+  jq -e '.batches[0].batch == "drain-20260303T000000Z-widget" and .batches[0].items[0].outcome == "claimed"' "$SNAP"
+  # Forks never reach the snapshot; STARTUP_FAILURE is failing.
+  jq -e '[.merged_prs[].number] == [7] and [.open_prs[].number] == [12] and .open_prs[0].checks == "failing"' "$SNAP"
+  jq -e '.forge.truncated == {merged: false, open: false}' "$SNAP"
+  # The merged list is asked for by merge date, with a limit.
+  grep -qE -- '--state merged --search merged:>=[0-9]{4}-[0-9]{2}-[0-9]{2} --limit 1000 ' "$GH_LOG"
+  grep -qF 'isCrossRepository' "$GH_LOG"
+
+  jq -n '{project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
+          loop: [], themes: [{id: "core", name: "Core", summary: "Core.", loop: [], prs: [7]}], batch_notes: {}, attention: [],
+          roadmap: {shipped: [], now: [], next: [], later: []}}' >"${T}/narrative.json"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # The abandoned batch is not current (old, and the only PR naming its Story
+  # is a fork's or matches by title only); it is unfinished.
+  grep -qF 'No batch is in flight.' "$PAGE"
+  grep -qF '<span class="pill p-unfinished">unfinished</span>' "$PAGE"
+  run grep -c 'pull/9"' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+@test "AB798: a capped forge answer is carried as truncated" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  jq -n '[range(0; 200) | {number: (. + 1), title: "t", url: "u", headRefName: "b", isCrossRepository: false, statusCheckRollup: []}]' >"$GH_OPEN"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.forge.truncated == {merged: false, open: true} and (.open_prs | length) == 200' "$SNAP"
+}
+
 # --- the page renders for a mock-board project ---------------------------------
 
 @test "AB798: a mock-board, GitHub-forge project renders Epics, Features, batches and PRs; ids are text" {
@@ -308,9 +665,8 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   port add_comment "$s2" "https://github.com/acme/widget/pull/7"
   # Prose that merely mentions a marker is not one.
   port add_comment "$s1" "see [drain-batch] drain-20261021T101010Z-widget claimed for context"
-  jq -n '[{number: 7, title: "feat: second widget", mergedAt: (now - 2 * 86400 | todate), url: "u"},
-          {number: 8, title: "chore: tidy", mergedAt: (now - 3 * 86400 | todate), url: "u"}]' >"$GH_MERGED"
-  jq -n '[{number: 9, title: "feat: first widget", url: "u", headRefName: "feat/x", statusCheckRollup: [{conclusion: "SUCCESS"}]}]' >"$GH_OPEN"
+  { gh_pr 7 "feat: second widget" "feat/second-widget"; gh_pr 8 "chore: tidy" "chore/tidy" false 3; } | jq -s '.' >"$GH_MERGED"
+  jq -n '[{number: 9, title: "feat: first widget", url: "u", headRefName: "feat/x", isCrossRepository: false, statusCheckRollup: [{conclusion: "SUCCESS"}]}]' >"$GH_OPEN"
 
   local before; before="$(cksum <"$MOCK_BOARD_STATE")"
   collect
@@ -319,14 +675,22 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   [ -s "$SNAP" ]
   # Read-only: the board file is byte-identical after the collector ran.
   [ "$(cksum <"$MOCK_BOARD_STATE")" = "$before" ]
+  # Progress, per phase, on stderr; nothing temporary is left beside --out.
+  [[ "$stderr" == *"collect.sh: board: listed 1 Epics, 2 Features, 2 Stories"* ]]
+  [[ "$stderr" == *"collect.sh: board: hierarchy and item reads: 5 reads"* ]]
+  [[ "$stderr" == *"collect.sh: board: comment reads: 2 reads"* ]]
+  run find "${T}/out" -name '.snapshot.*'
+  [ -z "$output" ]
   jq -e '.board.item_url_base == null and .forge.repo_url == "https://github.com/acme/widget"' "$SNAP"
   jq -e --argjson e "$epic" --argjson f "$feat" '.epics | length == 1 and .[0].id == $e and .[0].features[0].id == $f' "$SNAP"
   jq -e --argjson l "$lone" '[.features_without_epic[].id] == [$l]' "$SNAP"
-  jq -e --argjson s "$s2" '.batches == [{batch: "drain-20261020T101010Z-widget", started: "20261020T101010Z",
+  jq -e --argjson s "$s2" '.batches == [{batch: "drain-20261020T101010Z-widget", started: "20261020T101010Z", last: null,
         items: [{id: $s, title: "Second widget", state: "Deployed", outcome: "delivered", prs: [7]}]}]' "$SNAP"
   jq -e '[.merged_prs[].number] == [7, 8] and .open_prs[0].checks == "passing"' "$SNAP"
-  # Exactly the two pull-request reads reached the forge.
-  [ "$(grep -c 'pr list' "$GH_LOG")" -eq 2 ]
+  # Exactly the two pull-request reads reached the forge, and nothing else did.
+  [ "$(grep -c '^ARGV: ' "$GH_LOG")" -eq 2 ]
+  run grep -vc '^ARGV: pr list ' "$GH_LOG"
+  [ "$output" = "0" ]
 
   jq -n --argjson e "$epic" --argjson f "$feat" --argjson l "$lone" '{
     project: {name: "widget", tagline: "Widgets for everyone", what: "A widget service.", purpose: "Make widgets.",
@@ -337,7 +701,7 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
     roadmap: {shipped: [], now: [{epic: $e, label: "Make widgets", text: "In progress."}],
               next: [{feature: $l, label: "Widget extras", text: "Planned."}], later: []},
     attention: []}' >"${T}/narrative.json"
-  run --separate-stderr python3 -I "$RENDER" --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
   # Epic progress and the Feature, by id as text.
@@ -363,7 +727,7 @@ kpi() { grep -o "<span class=\"n\">[^<]*</span><span class=\"l\">$1" "$PAGE" | s
   [ ! -s "$GH_LOG" ]
   jq '.themes = [] | .roadmap = {shipped: [], now: [], next: [], later: []} | .batch_notes = {} | .attention = []' \
     "$FIX/narrative.json" >"${T}/narrative.json"
-  run --separate-stderr python3 -I "$RENDER" --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
   [ "$status" -eq 0 ]
   [ "$(kpi 'changes landed')" = "n/a" ]
   grep -qF "no forge.env: pull requests were not read" "$PAGE"

@@ -46,36 +46,61 @@ know this harness's internals. So:
 bash ~/.claude/skills/external-status/collect.sh --repo <repo> --out <dir>/snapshot.json --batches 5
 ```
 
+**Run it in the background** and wait for it to exit: on a large board it reads
+every Epic, Feature and Story and can take minutes. It prints one `collect.sh:`
+progress line per phase on stderr (what it is reading, how many, how long it took).
+
 The collector reads the board only through the projected board port
-(`~/.claude/boards/port.sh`): `list_items` for the process profile's Epic, Feature
-and Story types, `get_item` per Story, `get_relations` per Epic and Feature, and
-`get_comments` per recent Story for the `[drain-batch]` markers. Merged and open
-pull requests come from `gh`, for the repository `forge.env` names. Type names, the
-component field and the board's coordinates are read through the port's own loaders.
-`board.env` and `forge.env` are read as data, never sourced.
+(`~/.claude/boards/port.sh`), which it sources once and calls in one process (the
+board identity is resolved once; per-item reads run at most 8 at a time):
+`list_items` for the process profile's Epic, Feature and Story types, then per item
+the `get_item` or `get_relations` read the platform needs for the hierarchy, the
+change date and the component, and `get_comments` per recent Story for the
+`[drain-batch]` markers. Merged and open pull requests come from `gh`, for the
+repository `forge.env` names. Type names, the component field and the board's
+coordinates are read through the port's own loaders. `board.env` and `forge.env`
+are read as data, never sourced.
 
 | Exit | Meaning | What you do |
 |---|---|---|
 | `0` | the snapshot is written | go on |
-| `2` | the board adapter cannot do a read this needs. The op and the platform are named | **STOP**. Report the named op. There is no page without it |
+| `2` | the board adapter cannot do a read this needs. The op and the platform are named | **STOP**. Read the `port:` lines printed above the message first: on a legacy-exit2 adapter (Azure DevOps, GitHub) exit 2 also means the read FAILED (auth, network, a bad answer), not only "unsupported". Report the named op and what those lines say. There is no page without it |
 | `64` | usage | fix the command |
-| `65` | config, an unreachable, DRY-RUN or empty board, an unreadable forge, or a missing tool | **STOP**. Report the reason |
+| `65` | config, an unreachable, DRY-RUN or empty board, an unreadable forge, an incomplete read fan-out, a relative `EXTERNAL_STATUS_*` override, or a missing tool | **STOP**. Report the reason |
 
-On any non-zero exit there is no snapshot. **Never fill the page from memory.** A
-page that guesses is worse than no page.
+On any non-zero exit there is no snapshot: the collector removes the file at `--out`
+before it reads anything, so an earlier run's snapshot is gone too. **Never fill the
+page from memory.** A page that guesses is worse than no page.
 
 What the snapshot holds:
-- Epics with their Features and per-state Story counts. A Feature's Stories are
-  counted through its hierarchy links, not through the component field, so Stories
+- Epics with their Features and per-state Story counts, Stories parented directly to
+  an Epic included. A Story with no state is counted as `(no state)`. Stories are
+  counted through hierarchy links, not through the component field, so Stories
   filed without a component still count.
+- On a board that stamps a component (Azure DevOps, or the mock board with a
+  component set), only this component's Epics and Features: those whose component
+  field is this one, and those above one of its Stories or Features. Another
+  component's Epic never reaches the page.
 - Features without an Epic, and open Stories without any parent.
-- The last N batches, from `[drain-batch]` markers, with the PRs their comments link.
-- Merged and open PRs, with check status. With no `forge.env`, or a forge other than
-  GitHub, no PRs are read and the page says so.
+- The last N batches, from `[drain-batch]` markers. A PR URL in a Story's comments
+  belongs to the batch whose marker it follows on that Story, not to every batch the
+  Story was in.
+- Merged PRs from the last six weeks, read by merge date, and open PRs with check
+  status. PRs from forks are dropped. A list that reaches its limit is marked
+  truncated, and the page says the counts are lower bounds. With no `forge.env`, or a
+  forge other than GitHub, no PRs are read and the page says so.
 - The links' bases: `forge.repo_url` (from `forge.env`), and `board.item_url_base`
   (Azure DevOps or GitHub boards; `null` on the mock board). Where a base is `null`,
-  ids render as plain text.
+  or does not start with `https://`, ids render as plain text.
 - The repository inventory.
+
+How the page reads the batches: only the newest batch can be the **current** one,
+and only while one of its items is still just claimed and either its newest marker is
+under a week old or that item has an open PR. An older batch whose item never reported
+an outcome is listed as `unfinished`. A Story's PR is the one its own comments record,
+or one on a branch the drain names for it, never a PR whose title mentions it. The
+progress steps show only what the data proves: claimed, PR open, the PR's CI verdict,
+and landed once the PR is merged.
 
 ## 2. Write the judgement layer
 
@@ -99,9 +124,12 @@ architecture docs. It holds:
   Never invent an item. To show a count, set `figure` to one the renderer computes:
   `unparented_open_stories`, `unmapped_changes`, `failing_open_prs`, `open_prs`.
 
-**No figures go in the narrative.** No counts, no dates, no durations. Write "since
-late September", not a date. Every number on the page is computed by the renderer.
-Ids are not figures: a work-item or PR reference is fine.
+**No figures go in the narrative.** No counts, no dates, no durations, and no
+numbers with a unit or an ordinal ("24th", "3x", "10k", "5ms"). Write "since late
+September", not a date. Every number on the page is computed by the renderer. Ids are
+not figures: a work-item or PR reference is fine, and so is a list of them
+("AB#12, 13") or a version ("v2"). Every text field is checked, the loop stages'
+`label` and `text` included; only the id fields listed above are exempt.
 
 ## 3. Render
 
