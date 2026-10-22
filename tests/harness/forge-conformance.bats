@@ -304,7 +304,7 @@ with_timeout() {
   # enqueue call is in the log.
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"enqueue"* ]]
+  [[ "$ops" != *"enqueue"* ]] || return 1
   [[ "$ops" == *"land"* ]]
 }
 
@@ -328,8 +328,8 @@ with_timeout() {
 
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"land"* ]]
-  [[ "$ops" != *"enqueue"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
+  [[ "$ops" != *"enqueue"* ]] || return 1
   # The proposal is untouched — nothing was half-performed.
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
@@ -428,7 +428,7 @@ with_timeout() {
   # Nothing landed: still open, tip unmoved, and the platform recorded no land.
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
   [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "tip-0" ]
-  [[ "$(mock_attempt_ops)" != *"land"* ]]
+  [[ "$(mock_attempt_ops)" != *"land"* ]] || return 1
 
   # The holder finishes; the mutex frees; the same land now serializes behind it,
   # sees the still-open proposal, and lands — moving the tip exactly once.
@@ -548,8 +548,8 @@ HOLDER
 
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"land"* ]]
-  [[ "$ops" != *"enqueue"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
+  [[ "$ops" != *"enqueue"* ]] || return 1
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
 
@@ -598,7 +598,7 @@ HOLDER
 
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"land"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
 
@@ -640,7 +640,7 @@ HOLDER
   ! echo "$output" | grep -qi "delegating"
 
   ops="$(mock_attempt_ops)"
-  [[ "$ops" != *"land"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
 
@@ -834,7 +834,7 @@ mock_seed_proposals() {
   # A date with a trailing newline is not a date: the check is on the whole value.
   run with_timeout 15 bash "$PORT" list_proposals --state merged --merged-since "$(printf '2026-10-01\nx')"
   [ "$status" -eq 64 ]
-  [[ "$(mock_attempt_ops)" != *"list_proposals"* ]]
+  [[ "$(mock_attempt_ops)" != *"list_proposals"* ]] || return 1
   # Control: days that exist — a leap day (2024, 2000) and a month's last day —
   # are dates, and reach the platform.
   for d in 2024-02-29 2000-02-29 2026-04-30 2026-12-31; do
@@ -851,7 +851,7 @@ mock_seed_proposals() {
   [ "$status" -ne 0 ]
   [ "$status" -ne 2 ]
   echo "$output" | grep -qi "no-write mode"
-  [[ "$output" != *'"proposals"'* ]]
+  [[ "$output" != *'"proposals"'* ]] || return 1
   run env FORGE_MOCK_IDENTITY_REJECTED=1 bash "$PORT" list_proposals --state open
   [ "$status" -ne 0 ]
   [ "$status" -ne 2 ]
@@ -890,7 +890,7 @@ $good"; do
     run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$answer'; }; list_proposals --state open"
     { [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; } || { echo "accepted ($status): [$answer]"; return 1; }
     echo "$output" | grep -qi "not the contract's shape" || { echo "no diagnostic for: [$answer]"; return 1; }
-    [[ "$output" != *'"proposals"'* ]]
+    [[ "$output" != *'"proposals"'* ]] || return 1
   done
   # A merged proposal must say when it merged, as a UTC timestamp.
   run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$good'; }; list_proposals --state merged"
@@ -999,7 +999,7 @@ gh_port() {
   [ "$status" -ne 0 ]
   [ "$status" -ne 2 ]
   echo "$output" | grep -qi "could not list open proposals"
-  [[ "$output" != *'"proposals"'* ]]
+  [[ "$output" != *'"proposals"'* ]] || return 1
   printf 'not json' >"$TMP/bad.json"
   gh_stub "$TMP/bad.json"
   gh_port list_proposals --state open

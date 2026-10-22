@@ -253,7 +253,7 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   [ "$output" = "0" ]
   render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$stderr" != *"figure in narrative"* ]]
+  [[ "$stderr" != *"figure in narrative"* ]] || return 1
 
   # A count typed into the narrative: named, and refused under --strict.
   jq '.attention[0].text = "Backlog hygiene: 98 open Stories have no parent Feature." | .themes[0].summary = "Shipped on 24 Sep, see AB#12 and v2."' \
@@ -262,19 +262,19 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   render --strict "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative attention[0].text"* ]]
-  [[ "$stderr" == *"figure in narrative themes[0].summary"* ]]
+  [[ "$stderr" == *"figure in narrative attention[0].text"* ]] || return 1
+  [[ "$stderr" == *"figure in narrative themes[0].summary"* ]] || return 1
   [ ! -e "$PAGE" ]
   # Ids and words with digits are not figures: AB#12 and v2 alone pass.
   jq '.themes[0].summary = "See AB#12, #12 and the v2 redesign."' "$FIX/narrative.json" >"${T}/ids.json"
   render --strict "$FIX/snapshot.json" "${T}/ids.json" "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$stderr" != *"figure in narrative"* ]]
+  [[ "$stderr" != *"figure in narrative"* ]] || return 1
   # Without --strict the figure is still named, and the page is written.
   rm -f "$PAGE"
   render "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$stderr" == *"figure in narrative attention[0].text"* ]]
+  [[ "$stderr" == *"figure in narrative attention[0].text"* ]] || return 1
   [ -s "$PAGE" ]
 }
 
@@ -284,8 +284,8 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   render --strict "$FIX/snapshot.json" "${T}/loop.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative loop[0].text"* ]]
-  [[ "$stderr" == *"figure in narrative loop[1].label"* ]]
+  [[ "$stderr" == *"figure in narrative loop[0].text"* ]] || return 1
+  [[ "$stderr" == *"figure in narrative loop[1].label"* ]] || return 1
   [ ! -e "$PAGE" ]
   # A themes[].loop entry that is not a stage id is text, and so is a `loop`
   # key anywhere else.
@@ -293,7 +293,7 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   render --strict "$FIX/snapshot.json" "${T}/loop2.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative themes[0].loop[1]"* ]]
+  [[ "$stderr" == *"figure in narrative themes[0].loop[1]"* ]] || return 1
   [[ "$stderr" == *"figure in narrative project.loop"* ]]
 }
 
@@ -303,14 +303,14 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
     jq --arg t "$t" '.themes[0].summary = $t' "$FIX/narrative.json" >"${T}/u.json"
     render --strict "$FIX/snapshot.json" "${T}/u.json" "$PAGE"
     echo "case: $t / stderr: $stderr"
-    [ "$status" -eq 65 ]
-    [[ "$stderr" == *"figure in narrative themes[0].summary"* ]]
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"figure in narrative themes[0].summary"* ]] || return 1
   done
   for t in "See AB#12, 13" "See AB#12/13" "The R0-R3 ladder" "The v2 redesign, v1.2.3" "AB#12, 13 and AB#14 shipped"; do
     jq --arg t "$t" '.themes[0].summary = $t' "$FIX/narrative.json" >"${T}/u.json"
     render --strict "$FIX/snapshot.json" "${T}/u.json" "$PAGE"
     echo "case: $t / stderr: $stderr"
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || return 1
   done
   # An id list does not hide a figure that follows it.
   jq '.themes[0].summary = "See AB#12, 98 open Stories"' "$FIX/narrative.json" >"${T}/u.json"
@@ -327,8 +327,8 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   render --strict "$FIX/snapshot.json" "${T}/num.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative project.tagline: '24'"* ]]
-  [[ "$stderr" == *"figure in narrative batch_notes.drain-20261022T080000Z-widget-7.summary: '3.5'"* ]]
+  [[ "$stderr" == *"figure in narrative project.tagline: '24'"* ]] || return 1
+  [[ "$stderr" == *"figure in narrative batch_notes.drain-20261022T080000Z-widget-7.summary: '3.5'"* ]] || return 1
   [ ! -e "$PAGE" ]
 }
 
@@ -352,7 +352,7 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   jq '.themes[0].id = "x{}</style><script>alert(1)</script>"' "$FIX/narrative.json" >"${T}/bad-theme.json"
   render "$FIX/snapshot.json" "${T}/bad-theme.json" "$PAGE"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"theme id"* ]]
+  [[ "$stderr" == *"theme id"* ]] || return 1
   [ ! -e "$PAGE" ]
 }
 
@@ -381,9 +381,9 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   [ "$status" -eq 0 ]
   run grep -o 'Not yet mapped to a theme:.*</p>' "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$output" == *">#104</a>"* ]]
-  [[ "$output" != *"#101"* ]]
-  [[ "$output" != *"#103"* ]]
+  [[ "$output" == *">#104</a>"* ]] || return 1
+  [[ "$output" != *"#101"* ]] || return 1
+  [[ "$output" != *"#103"* ]] || return 1
 
   # Mapped, the line goes away.
   jq '.themes[1].prs += [104]' "$FIX/narrative.json" >"${T}/mapped.json"
@@ -506,7 +506,7 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"DRY-RUN"* ]]
+  [[ "$stderr" == *"DRY-RUN"* ]] || return 1
   no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
@@ -518,8 +518,8 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"could not be read"* ]]
-  [[ "$stderr" == *"port: "*"board unreachable"* ]]
+  [[ "$stderr" == *"could not be read"* ]] || return 1
+  [[ "$stderr" == *"port: "*"board unreachable"* ]] || return 1
   no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
@@ -529,7 +529,7 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"no Epics, Features or Stories"* ]]
+  [[ "$stderr" == *"no Epics, Features or Stories"* ]] || return 1
   no_snapshot
 }
 
@@ -541,28 +541,28 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   for rc in 1 2 3 65; do
     FORGE_STUB_RC="$rc" collect
     echo "stderr: $stderr"
-    [ "$status" -eq 65 ]
-    [[ "$stderr" == *"merged pull requests could not be read: list_proposals failed on forge platform 'github' (port exit $rc)"* ]]
-    [[ "$stderr" == *"forge: forge stub: failing with exit $rc"* ]]
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"merged pull requests could not be read: list_proposals failed on forge platform 'github' (port exit $rc)"* ]] || return 1
+    [[ "$stderr" == *"forge: forge stub: failing with exit $rc"* ]] || return 1
     no_snapshot
   done
   # ...or answers something that is not a list_proposals document...
   printf 'not json' >"$FORGE_MERGED"
   collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"list_proposals document of merged pull requests"* ]]
+  [[ "$stderr" == *"list_proposals document of merged pull requests"* ]] || return 1
   no_snapshot
   echo '[]' >"$FORGE_MERGED"
   collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"list_proposals document of merged pull requests"* ]]
+  [[ "$stderr" == *"list_proposals document of merged pull requests"* ]] || return 1
   no_snapshot
   # ...or one whose items do not say, as a boolean, whether they come from a fork...
   for bad in 'del(.is_cross_repository)' '.is_cross_repository = "false"'; do
     merged_pr 1 "t" "b" | jq "$bad" | proposals merged >"$FORGE_MERGED"
     collect
-    [ "$status" -eq 65 ]
-    [[ "$stderr" == *"is_cross_repository"* ]]
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"is_cross_repository"* ]] || return 1
     no_snapshot
   done
   # ...or does not say whether it was truncated, or gives no check verdict.
@@ -574,7 +574,7 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   open_pr 2 "t" "b" false "green" | proposals open >"$FORGE_OPEN"
   collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"list_proposals document of open pull requests"* ]]
+  [[ "$stderr" == *"list_proposals document of open pull requests"* ]] || return 1
   no_snapshot
   # Control: the same lists, well formed, make a snapshot.
   open_pr 2 "t" "b" false "pending" | proposals open >"$FORGE_OPEN"
@@ -590,8 +590,8 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   FORGE_STUB_RC=2 FORGE_STUB_MARK=1 collect
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
-  [[ "$stderr" == *"forge: forge-port: not supported on this platform (exit 2)"* ]]
-  [[ "$stderr" == *"note: forge 'github' cannot list pull requests"* ]]
+  [[ "$stderr" == *"forge: forge-port: not supported on this platform (exit 2)"* ]] || return 1
+  [[ "$stderr" == *"note: forge 'github' cannot list pull requests"* ]] || return 1
   jq -e '.forge.platform == "github" and (.forge.note | test("cannot list pull requests.*were not read"))
          and .merged_prs == [] and .open_prs == [] and .forge.truncated == {merged: false, open: false}
          and (.epics | length) == 1' "$SNAP"
@@ -620,9 +620,9 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" PATH="${T}/azbin:$PATH" collect
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
-  [[ "$stderr" == *"forge: ERROR: Adapter 'azuredevops' does not implement _adapter_list_proposals"* ]]
-  [[ "$stderr" == *"forge:        Azure DevOps reports check results per pull request"* ]]
-  [[ "$stderr" == *"note: forge 'azuredevops' cannot list pull requests"* ]]
+  [[ "$stderr" == *"forge: ERROR: Adapter 'azuredevops' does not implement _adapter_list_proposals"* ]] || return 1
+  [[ "$stderr" == *"forge:        Azure DevOps reports check results per pull request"* ]] || return 1
+  [[ "$stderr" == *"note: forge 'azuredevops' cannot list pull requests"* ]] || return 1
   jq -e '.forge.platform == "azuredevops" and (.forge.note | test("were not read")) and .merged_prs == []' "$SNAP"
   [ ! -e "${T}/az.log" ]
   [ ! -e "$GH_LOG" ]
@@ -715,7 +715,7 @@ mock_forge_state() {
   # An explicit override that names nothing is a configuration error, not a note.
   EXTERNAL_STATUS_FORGE="${T}/nowhere/port.sh" collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"EXTERNAL_STATUS_FORGE is missing"* ]]
+  [[ "$stderr" == *"EXTERNAL_STATUS_FORGE is missing"* ]] || return 1
   no_snapshot
 }
 
@@ -725,19 +725,19 @@ mock_forge_state() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"no answer was recorded for get_relations"* ]]
+  [[ "$stderr" == *"no answer was recorded for get_relations"* ]] || return 1
   no_snapshot
   stub_port workerfail
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"a parallel read worker failed"* ]]
+  [[ "$stderr" == *"a parallel read worker failed"* ]] || return 1
   no_snapshot
   stub_port extra
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"answers were recorded for"* ]]
+  [[ "$stderr" == *"answers were recorded for"* ]] || return 1
   no_snapshot
   # control: the real port through the same copy path succeeds
   export EXTERNAL_STATUS_BOARD="${T}/boards/port-real.sh"
@@ -755,13 +755,13 @@ mock_forge_state() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_item"*"did not answer the op's documented JSON shape"* ]]
+  [[ "$stderr" == *"get_item"*"did not answer the op's documented JSON shape"* ]] || return 1
   no_snapshot
   stub_port relobj
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_relations ${epic} did not answer the op's documented JSON shape"* ]]
+  [[ "$stderr" == *"get_relations ${epic} did not answer the op's documented JSON shape"* ]] || return 1
   no_snapshot
 }
 
@@ -774,19 +774,19 @@ mock_forge_state() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_relations ${epic} answered exit 1 for an item list_items named"* ]]
+  [[ "$stderr" == *"get_relations ${epic} answered exit 1 for an item list_items named"* ]] || return 1
   no_snapshot
   stub_port item1
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_item ${story} answered exit 1 for an item list_items named"* ]]
+  [[ "$stderr" == *"get_item ${story} answered exit 1 for an item list_items named"* ]] || return 1
   no_snapshot
   stub_port comm1
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_comments ${story} answered exit 1 for an item list_items named"* ]]
+  [[ "$stderr" == *"get_comments ${story} answered exit 1 for an item list_items named"* ]] || return 1
   no_snapshot
   # control: the real port through the same copy path succeeds, Story counted
   EXTERNAL_STATUS_BOARD="${T}/boards/port-real.sh" collect
@@ -801,8 +801,8 @@ mock_forge_state() {
     stub_port "shadow:$fn"
     collect
     echo "fn: $fn / status: $status / stderr: $stderr"
-    [ "$status" -eq 65 ]
-    [[ "$stderr" == *"port: "*"${fn}: readonly function"* ]]
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"port: "*"${fn}: readonly function"* ]] || return 1
     no_snapshot
   done
   # _es_read_stripe stays replaceable (the noworker / workerfail / extra stubs
@@ -810,7 +810,7 @@ mock_forge_state() {
   stub_port "shadow:_es_read_stripe"
   collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"no answer was recorded"* ]]
+  [[ "$stderr" == *"no answer was recorded"* ]] || return 1
   [[ "$stderr" != *"readonly function"* ]]
 }
 
@@ -833,7 +833,7 @@ mock_forge_state() {
   [ "$status" -eq 0 ]
   jq -e --argjson s "$s" '[.batches[].batch] == ["drain-20261020T101010Z-widget", "drain-20240229T120000Z-leap"]
     and .batches[0].items == [{id: $s, title: "A story", state: "Deployed", outcome: "delivered", prs: [7]}]' "$SNAP"
-  [[ "$stderr" == *"collect.sh: markers: 2 batches on 2 Stories; 3 marker(s) dropped for an impossible or future date"* ]]
+  [[ "$stderr" == *"collect.sh: markers: 2 batches on 2 Stories; 3 marker(s) dropped for an impossible or future date"* ]] || return 1
   jq -n '{project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
           loop: [], themes: [], batch_notes: {}, attention: [], roadmap: {shipped: [], now: [], next: [], later: []}}' >"${T}/narrative.json"
   render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
@@ -847,17 +847,17 @@ mock_forge_state() {
   EXTERNAL_STATUS_BOARD="scripts/boards/port.sh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$REPO_ROOT" "$COLLECT" "$R" "$SNAP"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"EXTERNAL_STATUS_BOARD must be an absolute path"* ]]
+  [[ "$stderr" == *"EXTERNAL_STATUS_BOARD must be an absolute path"* ]] || return 1
   no_snapshot
   EXTERNAL_STATUS_FORGE="forge/port.sh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$T" "$COLLECT" "$R" "$SNAP"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"EXTERNAL_STATUS_FORGE must be an absolute path"* ]]
+  [[ "$stderr" == *"EXTERNAL_STATUS_FORGE must be an absolute path"* ]] || return 1
   no_snapshot
   # The forge port's own override is checked for existence here and loaded
   # in the repository: relative, it is refused too.
   FORGE_CONFIG="forge.env" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$R" "$COLLECT" "$R" "$SNAP"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"FORGE_CONFIG must be an absolute path"* ]]
+  [[ "$stderr" == *"FORGE_CONFIG must be an absolute path"* ]] || return 1
   no_snapshot
   # Refused before any read: the forge was never asked.
   [ ! -e "$FORGE_LOG" ]
@@ -877,7 +877,7 @@ mock_forge_state() {
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
   [ -e "${T}/assembly-ran" ]
-  [[ "$stderr" == *"the snapshot could not be assembled"* ]]
+  [[ "$stderr" == *"the snapshot could not be assembled"* ]] || return 1
   no_snapshot
   # control: the same run with the real jq writes the snapshot, and only it
   collect
@@ -894,9 +894,9 @@ mock_forge_state() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 2 ]
-  [[ "$stderr" == *"list_items"* ]]
-  [[ "$stderr" == *"'mock'"* ]]
-  [[ "$stderr" == *"port: Error: Adapter mock does not implement"* ]]
+  [[ "$stderr" == *"list_items"* ]] || return 1
+  [[ "$stderr" == *"'mock'"* ]] || return 1
+  [[ "$stderr" == *"port: Error: Adapter mock does not implement"* ]] || return 1
   no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
@@ -994,7 +994,7 @@ unstamped_narrative() {
   jq -e --arg f "$FIELD" '.fields[$f] == "widget"' <<<"$output"
   for i in "$e_old" "$f_old"; do
     run port get_item "$i"
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || return 1
     jq -e --arg f "$FIELD" '(.fields[$f] // "") == ""' <<<"$output"
   done
 
@@ -1297,9 +1297,9 @@ SH
   # Read-only: the board file is byte-identical after the collector ran.
   [ "$(cksum <"$MOCK_BOARD_STATE")" = "$before" ]
   # Progress, per phase, on stderr; nothing temporary is left beside --out.
-  [[ "$stderr" == *"collect.sh: board: listed 1 Epics, 2 Features, 2 Stories"* ]]
-  [[ "$stderr" == *"collect.sh: board: hierarchy and item reads: 5 reads"* ]]
-  [[ "$stderr" == *"collect.sh: board: comment reads: 2 reads"* ]]
+  [[ "$stderr" == *"collect.sh: board: listed 1 Epics, 2 Features, 2 Stories"* ]] || return 1
+  [[ "$stderr" == *"collect.sh: board: hierarchy and item reads: 5 reads"* ]] || return 1
+  [[ "$stderr" == *"collect.sh: board: comment reads: 2 reads"* ]] || return 1
   run find "${T}/out" -name '.snapshot.*'
   [ -z "$output" ]
   jq -e '.board.item_url_base == null and .forge.repo_url == "https://github.com/acme/widget"' "$SNAP"
