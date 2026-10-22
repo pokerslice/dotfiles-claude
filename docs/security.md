@@ -46,7 +46,13 @@ not deny-by-default. The installed source of truth is
 - `permissions.deny` blocks `Bash(sudo:*)`; read/write/edit of the credential
   stores (`secrets.env`, `~/.ssh/**`, `~/.aws/**`, `~/.claude.json`); and
   Write/Edit of the governance files (`~/.claude/settings.json`,
-  `~/.claude/hooks/**`, `~/.claude/gate-log.jsonl`).
+  `~/.claude/hooks/**`, `~/.claude/gate-log.jsonl`). Each path carries a
+  `Read(path)` rule where reads are denied and one `Edit(path)` rule for the
+  write side: Claude Code matches only `Edit(path)` in file-path checks, and
+  that one rule covers every file-editing tool (Write and MultiEdit included).
+  `scripts/validate-config.sh` refuses a dead path-scoped
+  `Write`/`MultiEdit`/`NotebookEdit(path)` rule in any shipped settings file
+  (AB#766).
 - `permissions.ask` forces a prompt for the high-risk actions listed under
   [Enforced approval](#enforced-approval-for-high-risk-actions-r6-req-382).
 

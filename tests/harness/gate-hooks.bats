@@ -1839,13 +1839,12 @@ mkproject_741() {
 @test "the shipped settings deny edit-tool writes to the governance layer's own state" {
   # One ungated Edit of the generated settings.json, an installed hook, or the
   # evidence log would disable every gate here — and the log that would have
-  # recorded it.
+  # recorded it. One Edit(<path>) rule per path covers every file-editing tool
+  # (Write and MultiEdit included); validate-config.sh refuses the dead
+  # Write/MultiEdit/NotebookEdit(<path>) form (AB#766, tests in req-481.bats).
   for entry in \
-    'Write(//**/.claude/settings.json)' \
     'Edit(//**/.claude/settings.json)' \
-    'Write(//**/.claude/hooks/**)' \
     'Edit(//**/.claude/hooks/**)' \
-    'Write(//**/.claude/gate-log.jsonl)' \
     'Edit(//**/.claude/gate-log.jsonl)'
   do
     run jq -e --arg e "$entry" '.permissions.deny | index($e)' "${REPO_ROOT}/home/settings.base.json"
@@ -2999,10 +2998,10 @@ CMDS
   [ "$n" -eq 10 ]
   [ ! -e "$(OVR)" ]
   run grep -c '"event":"deny"' "$LOG"; [ "$output" = "10" ]
-  # (2) the file tools are denied it, in the shipped base AND the mirror
+  # (2) the file tools are denied it, in the shipped base AND the mirror (one
+  # Edit(<path>) rule covers every file-editing tool, Write included)
   local s
   for s in "$REPO_ROOT/home/settings.base.json" "$REPO_ROOT/settings.json"; do
-    jq -e '.permissions.deny | index("Write(//**/.claude/gate-override.json)")' "$s" >/dev/null
     jq -e '.permissions.deny | index("Edit(//**/.claude/gate-override.json)")' "$s" >/dev/null
   done
   # (3) the OS sandbox grants sandboxed Bash no write under ~/.claude but the log

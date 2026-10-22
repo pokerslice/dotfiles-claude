@@ -88,7 +88,8 @@
 #     reason, so a human confirms the merge whatever spelling of integrate it uses.
 #
 # WHO CAN CREATE IT. The agent is kept from writing it by:
-#   1. permissions.deny Write/Edit(//**/.claude/gate-override.json), plus a
+#   1. permissions.deny Edit(//**/.claude/gate-override.json) — one Edit rule
+#      covers every file-editing tool, Write and MultiEdit included — plus a
 #      symlink-resolving check in gate-tracked-edit.sh — the file tools;
 #   2. the OS sandbox: sandbox.filesystem.allowWrite grants nothing under
 #      ~/.claude except the evidence log;

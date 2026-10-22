@@ -58,7 +58,7 @@ setup_file() {
     "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
     "scripts/governance-profile.sh" "templates/gate.json.example" \
     "docs/governance-profile.md" "tests/harness/governance-profile.bats" \
-    "home/settings.base.json" "settings.json" \
+    "home/settings.base.json" "settings.json" "settings.example.json" \
     "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
     "README.md"
   # The hook must arrive EXECUTABLE: validate-config.sh fails a shipped hook
@@ -98,6 +98,85 @@ setup_v2_fixture() {
 
   [ "$status" -ne 0 ]
   grep -qF "contains machine-local key 'model'" <<<"$output"
+}
+
+# @falsifies section:Shipped settings (home/settings.base.json)
+@test "REQ-481: validate-config.sh fails when settings.base.json carries a path-scoped Write deny rule" {
+  # AB#766: Claude Code ignores Write(<path>) in file-path checks — only
+  # Edit(path) rules match — so such a rule is a protection in name only.
+  setup_v2_fixture
+  local base="$V2_REPO/home/settings.base.json"
+  jq '.permissions.deny += ["Write(//**/.ssh/**)"]' "$base" >"$base.tmp" && mv "$base.tmp" "$base"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: home/settings.base.json has dead path-scoped rule Write(//**/.ssh/**) — Claude Code ignores Write(path) in file-path checks; use Edit(//**/.ssh/**) (covers all file-editing tools)" <<<"$output"
+}
+
+# @falsifies section:Shipped settings (home/settings.base.json)
+@test "REQ-481: validate-config.sh fails when the example settings carry a path-scoped MultiEdit ask rule" {
+  # The same dead form under another tool name, in the ask list, in the file a
+  # reader copies verbatim — each is a separate way the check could go blind.
+  setup_v2_fixture
+  local ex="$V2_REPO/settings.example.json"
+  jq '.permissions.ask += ["MultiEdit(//**/.aws/**)"]' "$ex" >"$ex.tmp" && mv "$ex.tmp" "$ex"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: settings.example.json has dead path-scoped rule MultiEdit(//**/.aws/**) — Claude Code ignores MultiEdit(path) in file-path checks; use Edit(//**/.aws/**) (covers all file-editing tools)" <<<"$output"
+}
+
+# @falsifies section:Shipped settings (home/settings.base.json)
+@test "REQ-481: validate-config.sh does not report an enforced NotebookEdit parameter deny rule as a dead path rule" {
+  # Claude Code enforces NotebookEdit(edit_mode:delete) against the tool's
+  # edit_mode input, so it is a live rule; flagging it would steer a maintainer
+  # to a dead Edit(edit_mode:delete) instead.
+  setup_v2_fixture
+  local ex="$V2_REPO/settings.example.json"
+  jq '.permissions.deny += ["NotebookEdit(edit_mode:delete)"]' "$ex" >"$ex.tmp" && mv "$ex.tmp" "$ex"
+  # Non-vacuous: the rule really is in the deny list the validator reads.
+  jq -e '.permissions.deny | index("NotebookEdit(edit_mode:delete)")' "$ex" >/dev/null
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  grep -qxF "ok:   settings.example.json has no dead path-scoped Write/MultiEdit/NotebookEdit(...) deny/ask rule" <<<"$output"
+  if grep -F "edit_mode:delete" <<<"$output" | grep -q '^FAIL'; then
+    return 1
+  fi
+}
+
+# @falsifies section:Shipped settings (home/settings.base.json)
+@test "REQ-481: validate-config.sh fails when the example settings file is missing, rather than skipping it" {
+  setup_v2_fixture
+  rm "$V2_REPO/settings.example.json"
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: settings.example.json not found — cannot verify it carries no dead path-scoped rule" <<<"$output"
+}
+
+@test "REQ-481: validate-config.sh reports every shipped settings file free of dead path-scoped file-tool rules" {
+  # AB#766: asserted through the validator's own output, so this test cannot
+  # drift from the check's filter. Non-vacuous: each file must get its own ok
+  # line (a skipped or unparsed file yields a FAIL line instead), and the
+  # check's negative controls must have run in the same pass.
+  setup_v2_fixture
+
+  run bash "$V2_REPO/scripts/validate-config.sh"
+
+  local f
+  for f in home/settings.base.json settings.json settings.example.json; do
+    grep -qxF "ok:   $f has no dead path-scoped Write/MultiEdit/NotebookEdit(...) deny/ask rule" <<<"$output" \
+      || { echo "no clean verdict for $f"; return 1; }
+  done
+  grep -qF "ok:   negative control — dead_path_rules reports exactly the dead Write/file_path:/Windows-style rules in deny" <<<"$output"
+  grep -qF "ok:   negative control — dead_path_rules fails closed on a string-typed deny list" <<<"$output"
+  if grep -E '^FAIL: .*(dead path-scoped|permissions\.(deny|ask) is not an array)' <<<"$output"; then
+    return 1
+  fi
 }
 
 # @falsifies section:Hooks are executable, syntactically valid and shellcheck-clean
