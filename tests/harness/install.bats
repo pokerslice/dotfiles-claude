@@ -858,7 +858,7 @@ assert_hookspath_value_is_ours() {
   [ "$output" = "$link" ]
 }
 
-# ── AB#706 security round: git, not a re-implementation, decides "ours" ─────
+# ── AB#706: git, not a re-implementation, decides "ours" ──────────────────────
 # Each case below once read as "ok" in --check while git ran a different hook
 # (or none): a script-side re-resolution of the value missed one of git's
 # rules. install.sh now asks git (`rev-parse --git-path hooks/pre-commit`).
@@ -936,7 +936,7 @@ raw_local_hookspath() {
     assert_check_hookspath_not_ours
     # shown unambiguously, in bash's $'…' form — the value AND git's answer,
     # so the FAIL stays one line
-    [[ "$output" == *"FAIL: core.hooksPath is \$'"*"git-hooks\\n' (expected scripts/git-hooks) — git runs \$'"*"git-hooks\\n/pre-commit', not"* ]]
+    [[ "$output" == *"FAIL: core.hooksPath is \$'"*"git-hooks\\n' (expected scripts/git-hooks) — git looks for \$'"*"git-hooks\\n/pre-commit', not"* ]]
 
     run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
     echo "apply:"; echo "$output"
@@ -1008,7 +1008,7 @@ raw_local_hookspath() {
   run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"FAIL: set core.hooksPath=scripts/git-hooks in .git/config, but git still runs '$empty/pre-commit'"*"(effective core.hooksPath from file:.git/config.worktree); resolve by hand"* ]]
+  [[ "$output" == *"FAIL: set core.hooksPath=scripts/git-hooks in .git/config, but git still looks for '$empty/pre-commit'"*"(effective core.hooksPath from file:.git/config.worktree); resolve by hand"* ]]
 }
 
 @test "AB#706: the exact canonical string is not enough — core.worktree elsewhere means git runs another hook" {
@@ -1028,7 +1028,7 @@ raw_local_hookspath() {
   run bash "$SCRATCH_REPO/scripts/install.sh" --check
   echo "--check:"; echo "$output"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"FAIL: core.hooksPath is 'scripts/git-hooks' (expected scripts/git-hooks) — git runs '$elsewhere/scripts/git-hooks/pre-commit'"* ]]
+  [[ "$output" == *"FAIL: core.hooksPath is 'scripts/git-hooks' (expected scripts/git-hooks) — git looks for '$elsewhere/scripts/git-hooks/pre-commit'"* ]]
   [[ "$output" != *"ok:   core.hooksPath"* ]]
 
   run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
@@ -1093,9 +1093,9 @@ raw_local_hookspath() {
   assert_check_hookspath_not_ours
 }
 
-# ── AB#706 round 3: the DIRECTORY git searches decides, not a resolved file ──
+# ── AB#706: the DIRECTORY git searches decides, not a resolved file ─────────
 # `--git-path hooks/pre-commit` resolves a symlinked pre-commit to its target,
-# so a file-level compare (93e0d5a) read "our pre-commit is linked in here" as
+# so an earlier file-level compare read "our pre-commit is linked in here" as
 # "this is our directory" and repointed it — silently dropping the real hooks
 # beside it — and derived the hooks dir from the TARGET's directory, so a
 # pre-commit symlinked to a differently named script looked like "no real
@@ -1140,7 +1140,7 @@ assert_hooks_dir_refused() {
   [ -x "$dir/$hook" ]
 }
 
-@test "AB#706 B1: unset hooksPath, .git/hooks/pre-commit symlinked to a script not named pre-commit, is refused" {
+@test "AB#706: unset hooksPath, .git/hooks/pre-commit symlinked to a script not named pre-commit, is refused" {
   make_scratch_repo
   bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
@@ -1150,7 +1150,7 @@ assert_hooks_dir_refused() {
   assert_hooks_dir_refused "$SCRATCH_REPO/.git/hooks" "" pre-commit
 }
 
-@test "AB#706 B1: a foreign hooksPath dir whose pre-commit is a symlink to a differently named script is refused" {
+@test "AB#706: a foreign hooksPath dir whose pre-commit is a symlink to a differently named script is refused" {
   make_scratch_repo
   bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
   local d="$SCRATCH_PARENT/team-hooks"
@@ -1162,7 +1162,7 @@ assert_hooks_dir_refused() {
   assert_hooks_dir_refused "$d" "$d" pre-push
 }
 
-@test "AB#706 B1: OUR pre-commit symlinked into a foreign hooksPath dir does not make that dir ours" {
+@test "AB#706: OUR pre-commit symlinked into a foreign hooksPath dir does not make that dir ours" {
   make_scratch_repo
   bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
   local d="$SCRATCH_PARENT/team-hooks"
@@ -1173,7 +1173,7 @@ assert_hooks_dir_refused() {
   assert_hooks_dir_refused "$d" "$d" pre-push
 }
 
-@test "AB#706 B1: OUR pre-commit symlinked into .git/hooks (hooksPath unset) is not ours — no 'same directory' for an unset value" {
+@test "AB#706: OUR pre-commit symlinked into .git/hooks (hooksPath unset) is not ours — no 'same directory' for an unset value" {
   make_scratch_repo
   bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
@@ -1185,7 +1185,7 @@ assert_hooks_dir_refused() {
   [[ "$output" == *"FAIL: core.hooksPath is unset (expected scripts/git-hooks)"* ]]
 }
 
-@test "AB#706 B1: OUR pre-commit HARDLINKED into .git/hooks or a foreign dir is not ours" {
+@test "AB#706: OUR pre-commit HARDLINKED into .git/hooks or a foreign dir is not ours" {
   make_scratch_repo
   bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
@@ -1227,7 +1227,7 @@ assert_hooks_dir_refused() {
   run bash "$wt/scripts/install.sh" --check
   echo "worktree --check:"; echo "$output"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"FAIL: core.hooksPath is '$abs' (expected scripts/git-hooks) — git runs '$abs/pre-commit'"* ]]
+  [[ "$output" == *"FAIL: core.hooksPath is '$abs' (expected scripts/git-hooks) — git looks for '$abs/pre-commit'"* ]]
   run bash "$wt/scripts/install.sh" --no-mcp
   echo "worktree apply:"; echo "$output"
   [ "$status" -ne 0 ]
@@ -1288,4 +1288,129 @@ assert_hooks_dir_refused() {
   [[ "$output" != *"→   git config --local core.hooksPath"* ]]
   run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
   [ "$output" = "$abs" ]
+}
+
+# ── AB#706: the kernel's view of the hooks dir, env-supplied values, the write ─
+
+@test "AB#706: a hooksPath with '..' after a FILE or a missing component is not ours, though git's absolute form collapses it" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  [ -f "$SCRATCH_REPO/README.md" ]
+  local value
+  for value in "README.md/../scripts/git-hooks" "nonexistent/../scripts/git-hooks"; do
+    git -C "$SCRATCH_REPO" config --local core.hooksPath "$value"
+    # git's forgiving realpath says "our dir"…
+    run git -C "$SCRATCH_REPO" rev-parse --path-format=absolute --git-path hooks
+    [ "$output" = "$SCRATCH_REPO/scripts/git-hooks" ]
+    # …but git's own hook lookup finds nothing there
+    run git -C "$SCRATCH_REPO" hook run pre-commit
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"cannot find a hook named pre-commit"* ]]
+
+    assert_check_hookspath_not_ours
+    [[ "$output" == *"git looks for '$SCRATCH_REPO/$value/pre-commit'"* ]]
+
+    # nothing real lives at the kernel path, so apply may repoint
+    run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+    echo "apply:"; echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"holds no real hook — safe to repoint"* ]]
+    run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+    [ "$output" = "scripts/git-hooks" ]
+  done
+}
+
+@test "AB#706: the same '..' spelling from an include.path is refused on both paths, not a warn-only exit 0" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local cfg="$SCRATCH_PARENT/dotdot.cfg"
+  printf '[core]\n\thooksPath = README.md/../scripts/git-hooks\n' >"$cfg"
+  git -C "$SCRATCH_REPO" config --local include.path "$cfg"
+
+  assert_check_hookspath_not_ours
+  [[ "$output" == *"resolve by hand at that origin"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"install.sh only writes .git/config, so resolve by hand"* ]]
+  [[ "$output" != *"warn: core.hooksPath"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get include.path
+  [ "$output" = "$cfg" ]
+}
+
+@test "AB#706: a core.hooksPath supplied by the environment (GIT_CONFIG_COUNT, GIT_CONFIG_GLOBAL) is refused and never written over" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
+  plant_hook "$SCRATCH_REPO/.git/hooks/pre-push"
+  # append to whatever the environment already injects (e.g. safe.directory)
+  local n="${GIT_CONFIG_COUNT:-0}" mode
+  for mode in --check --no-mcp; do
+    run env "GIT_CONFIG_COUNT=$((n + 1))" "GIT_CONFIG_KEY_$n=core.hooksPath" \
+      "GIT_CONFIG_VALUE_$n=$SCRATCH_REPO/scripts/git-hooks" \
+      bash "$SCRATCH_REPO/scripts/install.sh" "$mode"
+    echo "$mode (GIT_CONFIG_COUNT):"; echo "$output"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"supplied by this run's environment (scope 'command'"* ]]
+    [[ "$output" != *"the same directory as scripts/git-hooks"* ]]
+    [[ "$output" != *"→   git config --local core.hooksPath"* ]]
+  done
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$status" -ne 0 ]
+  [ -x "$SCRATCH_REPO/.git/hooks/pre-push" ]
+
+  # a redirected global config is the environment too
+  local alt="$SCRATCH_PARENT/alt.gitconfig"
+  printf '[core]\n\thooksPath = %s\n' "$SCRATCH_REPO/scripts/git-hooks" >"$alt"
+  run env "GIT_CONFIG_GLOBAL=$alt" bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply (GIT_CONFIG_GLOBAL):"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"supplied by this run's environment (scope 'global'"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$status" -ne 0 ]
+}
+
+@test "AB#706: a write git refuses (multi-valued core.hooksPath) is a FAIL with the summary, not a set -e abort" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local empty="$SCRATCH_PARENT/empty-hooks"
+  mkdir -p "$empty"
+  git -C "$SCRATCH_REPO" config --local --add core.hooksPath "$empty"
+  run git -C "$SCRATCH_REPO" config --local --get-all core.hooksPath
+  [ "${#lines[@]}" -eq 2 ]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: could not write core.hooksPath=scripts/git-hooks to .git/config (git config exited 5"*"resolve by hand"* ]]
+  [[ "$output" == *"install FAILED"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get-all core.hooksPath
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "AB#706: no hooksPath in .git/config, an include.path supplying a foreign dir with real hooks — refused, nothing written" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
+  local d="$SCRATCH_PARENT/team-hooks" cfg="$SCRATCH_PARENT/team.cfg"
+  plant_hook "$d/pre-commit"
+  plant_hook "$d/pre-push"
+  printf '[core]\n\thooksPath = %s\n' "$d" >"$cfg"
+  git -C "$SCRATCH_REPO" config --local include.path "$cfg"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "--check:"; echo "$output"
+  [ "$status" -ne 0 ]
+  # the advice matches what apply does: resolve by hand, not "run install.sh"
+  [[ "$output" == *"FAIL: core.hooksPath is '$d' (from file:$cfg) (expected scripts/git-hooks)"*"so resolve by hand"* ]]
+  [[ "$output" != *"FAIL: core.hooksPath"*"run 'bash scripts/install.sh'"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"already holds a real hook"*"resolve by hand"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$status" -ne 0 ]
+  [ -x "$d/pre-push" ]
 }

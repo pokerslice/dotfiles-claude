@@ -1089,14 +1089,20 @@ GIT_HOOKS_DIR="scripts/git-hooks"
 # --check say "ok" while git ran something else. So nothing here interprets
 # the value: git is asked which hooks DIRECTORY it searches.
 #
-# All values in this section are passed in globals (HOOKS_*), never through
-# `$(…)` — a substitution strips trailing newlines, which is exactly the
+# Values that are COMPARED or used as paths (the configured value, git's
+# hooks dir) travel in HOOKS_* globals filled by hooks_capture, not through a
+# bare `$(…)`: a substitution strips trailing newlines, which is exactly the
 # difference between "scripts/git-hooks" and the hook-less
-# "scripts/git-hooks<newline>".
+# "scripts/git-hooks<newline>". Message fragments may use `$(…)` freely.
 
 # Every git call in this section drops GIT_DIR / GIT_WORK_TREE /
-# GIT_COMMON_DIR, so an install.sh run from inside a git hook, or from a shell
-# that exported them, still judges and writes $REPO_DIR's own repository.
+# GIT_COMMON_DIR, so an exported repository selection (an install.sh run from
+# inside a git hook, say) cannot point it at another repository. That is all it
+# does: config injected through the environment (`git -c`,
+# GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n/VALUE_n, GIT_CONFIG_GLOBAL/
+# SYSTEM) still reaches git — deliberately, since the environment may pass
+# needed settings such as safe.directory that way. hooks_probe instead refuses
+# a core.hooksPath that comes from there (HOOKS_RC 4).
 hooks_git() {
   (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
@@ -1127,14 +1133,22 @@ hooks_capture() {
 # `git commit` resolves a relative value: a plain `git -C "$REPO_DIR"
 # rev-parse` resolves it against $REPO_DIR instead, which differs when
 # core.worktree points elsewhere.
+# The absolute answer alone is not the kernel's view: git's forgiving realpath
+# collapses `..` after a missing component or a FILE, so
+# "README.md/../scripts/git-hooks" reads as our dir while the hook lookup
+# itself (a plain path under the work tree) finds nothing there. So the
+# UNRESOLVED answer is also taken, joined onto the work tree exactly as git's
+# lookup sees it, and that path — HOOKS_DIR — must be ours by `-ef` (a real
+# stat) too. HOOKS_DIR is also what the real-hook check lists and what
+# messages show: the place git actually looks.
 # Sets HOOKS_DIR (empty if git could not answer) and returns 0 = git searches
 # $REPO_DIR/$GIT_HOOKS_DIR; 1 = another directory; 2 = git could not answer;
 # 3 = our pre-commit is missing, so nothing can be "ours". All but 0 are
 # fail-closed "not ours". An older git does not fail on --path-format:
-# rev-parse echoes unknown flags back with exit 0, so any answer that is not an
-# absolute path is rc 2 — never a fallback to comparing strings.
+# rev-parse echoes unknown flags back with exit 0, so an absolute answer that
+# is not an absolute path is rc 2 — never a fallback to comparing strings.
 git_hooks_dir_is_ours() {
-  local top gitdir
+  local top gitdir abs ours="$REPO_DIR/$GIT_HOOKS_DIR"
   HOOKS_DIR=""
   hooks_capture -C "$REPO_DIR" rev-parse --show-toplevel || return 2
   top="$HOOKS_OUT"
@@ -1144,11 +1158,18 @@ git_hooks_dir_is_ours() {
   hooks_capture --git-dir="$gitdir" --work-tree="$top" -C "$top" \
     rev-parse --path-format=absolute --git-path hooks || return 2
   case "$HOOKS_OUT" in
-    /*) HOOKS_DIR="$HOOKS_OUT" ;;
+    /*) abs="$HOOKS_OUT" ;;
     *) return 2 ;;
   esac
-  [ -e "$REPO_DIR/$GIT_HOOKS_DIR/pre-commit" ] || return 3
-  [ "$HOOKS_DIR" -ef "$REPO_DIR/$GIT_HOOKS_DIR" ]
+  hooks_capture --git-dir="$gitdir" --work-tree="$top" -C "$top" \
+    rev-parse --git-path hooks || return 2
+  case "$HOOKS_OUT" in
+    '') return 2 ;;
+    /*) HOOKS_DIR="$HOOKS_OUT" ;;
+    *) HOOKS_DIR="$top/$HOOKS_OUT" ;;
+  esac
+  [ -e "$ours/pre-commit" ] || return 3
+  [ "$abs" -ef "$ours" ] && [ "$HOOKS_DIR" -ef "$ours" ]
 }
 
 # A value quoted for a one-line message: '…' normally, bash's $'…' form when
@@ -1173,8 +1194,15 @@ hookspath_origin() {
 #   HOOKS_EFF    the value git actually uses (includes, config.worktree, global)
 #   HOOKS_NOTE   " (from <origin>…)" when those differ, else empty
 #   HOOKS_SHOWN  the effective value for messages ("unset" when empty) + note
+#   HOOKS_SCOPE  git's --show-scope for the effective value (local, worktree,
+#                global, system, command; empty when unset)
 #   HOOKS_DIR    the hooks directory git searches (see git_hooks_dir_is_ours)
-#   HOOKS_RC     git_hooks_dir_is_ours's verdict
+#   HOOKS_RC     git_hooks_dir_is_ours's verdict, or 4 = the effective value
+#                comes from the ENVIRONMENT of this run (scope "command": `git
+#                -c`, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n/VALUE_n; or
+#                global/system redirected by GIT_CONFIG_GLOBAL/SYSTEM). That is
+#                not what a plain commit in this repo will use, so it is neither
+#                judged nor written over.
 # HOOKS_GOT non-empty with a note means something ABOVE .git/config's [core]
 # value wins (config.worktree, a later include): a write there changes nothing.
 hooks_probe() {
@@ -1182,6 +1210,8 @@ hooks_probe() {
   HOOKS_GOT="$HOOKS_OUT"
   hooks_capture -C "$REPO_DIR" config --get core.hooksPath || true
   HOOKS_EFF="$HOOKS_OUT"
+  HOOKS_SCOPE=""
+  hooks_capture -C "$REPO_DIR" config --show-scope --get core.hooksPath && HOOKS_SCOPE="${HOOKS_OUT%%$'\t'*}"
   HOOKS_NOTE=""
   if [ "$HOOKS_GOT" != "$HOOKS_EFF" ]; then
     HOOKS_NOTE=" (from $(hookspath_origin)"
@@ -1194,13 +1224,23 @@ hooks_probe() {
     HOOKS_SHOWN="unset$HOOKS_NOTE"
   fi
   HOOKS_RC=0
+  HOOKS_DIR=""
+  case "$HOOKS_SCOPE" in
+    command) HOOKS_RC=4; return 0 ;;
+    global) [ -z "${GIT_CONFIG_GLOBAL+set}" ] || { HOOKS_RC=4; return 0; } ;;
+    system) [ -z "${GIT_CONFIG_SYSTEM+set}" ] || { HOOKS_RC=4; return 0; } ;;
+  esac
   git_hooks_dir_is_ours || HOOKS_RC=$?
 }
 
-# rc 2: say why nothing was judged. (rc 3 is reported once, by the
+# rc 2 and 4: say why nothing was judged. (rc 3 is reported once, by the
 # "pre-commit is missing or not executable" line that follows.)
 hookspath_unverifiable() {
-  bad "core.hooksPath: could not ask git which hooks directory it searches (no resolvable work tree/git dir for $REPO_DIR, or a git older than 2.31 without 'rev-parse --path-format'; this is $(git --version 2>/dev/null || echo 'no git')) — treating the wiring as NOT ours"
+  if [ "$HOOKS_RC" -eq 4 ]; then
+    bad "core.hooksPath is $HOOKS_SHOWN, supplied by this run's environment (scope '$HOOKS_SCOPE': git -c, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n/VALUE_n, or GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM) — not what a plain commit here uses, so install.sh neither judges nor writes it; re-run without it"
+  else
+    bad "core.hooksPath: could not ask git which hooks directory it searches (no resolvable work tree/git dir for $REPO_DIR, or a git older than 2.31 without 'rev-parse --path-format'; this is $(git --version 2>/dev/null || echo 'no git')) — treating the wiring as NOT ours"
+  fi
 }
 
 # Writes the canonical spelling to .git/config, then asks git again: a
@@ -1210,9 +1250,15 @@ hookspath_unverifiable() {
 set_hookspath_canonical() {
   act "git config --local core.hooksPath $GIT_HOOKS_DIR"
   do_apply || return 0
-  hooks_git -C "$REPO_DIR" config --local core.hooksPath "$GIT_HOOKS_DIR"
+  # git can refuse the write (several core.hooksPath values in .git/config:
+  # exit 5; a malformed environment config: exit 129). Under `set -e` that
+  # would abort before the FAIL summary, so it is reported, not fatal.
+  hooks_git -C "$REPO_DIR" config --local core.hooksPath "$GIT_HOOKS_DIR" || {
+    bad "could not write core.hooksPath=$GIT_HOOKS_DIR to .git/config (git config exited $?; e.g. .git/config holds several core.hooksPath values, which git will not replace with one) — resolve by hand, then re-run"
+    return 0
+  }
   hooks_probe
-  [ "$HOOKS_RC" -eq 0 ] || bad "set core.hooksPath=$GIT_HOOKS_DIR in .git/config, but git still runs $(show_hookspath "$HOOKS_DIR/pre-commit"), not $GIT_HOOKS_DIR/pre-commit (effective core.hooksPath from $(hookspath_origin)); resolve by hand, then re-run"
+  [ "$HOOKS_RC" -eq 0 ] || bad "set core.hooksPath=$GIT_HOOKS_DIR in .git/config, but git still looks for $(show_hookspath "$HOOKS_DIR/pre-commit"), not $GIT_HOOKS_DIR/pre-commit (effective core.hooksPath from $(hookspath_origin)); resolve by hand, then re-run"
 }
 
 # A hooks directory that is not ours is only a real conflict if it contains an
@@ -1257,7 +1303,7 @@ install_git_hooks() {
   say "== Git hooks (secret-scan pre-commit) =="
   local want="$GIT_HOOKS_DIR"
   hooks_probe
-  if [ "$HOOKS_RC" -eq 2 ]; then
+  if [ "$HOOKS_RC" -eq 2 ] || [ "$HOOKS_RC" -eq 4 ]; then
     hookspath_unverifiable
   elif [ "$HOOKS_RC" -eq 3 ]; then
     say "  (core.hooksPath left as is: $want/pre-commit is missing — see below)"
@@ -1270,7 +1316,7 @@ install_git_hooks() {
     if [ "$HOOKS_RC" -eq 0 ]; then
       warn "core.hooksPath is $HOOKS_SHOWN — the same directory as $want, but install.sh only writes .git/config; normalise it to '$want' at that origin by hand"
     else
-      bad "core.hooksPath is $HOOKS_SHOWN — git runs $(show_hookspath "$HOOKS_DIR/pre-commit"), not $want/pre-commit; install.sh only writes .git/config, so resolve by hand, then re-run"
+      bad "core.hooksPath is $HOOKS_SHOWN — git looks for $(show_hookspath "$HOOKS_DIR/pre-commit"), not $want/pre-commit; install.sh only writes .git/config, so resolve by hand, then re-run"
     fi
   elif [ "$HOOKS_RC" -eq 0 ]; then
     # Same directory, different spelling (AB#706) — not a conflict. Normalise
@@ -1308,9 +1354,15 @@ check_git_hooks() {
   # OUR hooks directory, not that some string matched.
   local want="$GIT_HOOKS_DIR" fix
   hooks_probe
+  # The advice must match what apply would do: point at install.sh only where
+  # apply would fix it, never for a state apply refuses ("resolve by hand").
   fix="run 'bash scripts/install.sh'"
-  [ -z "$HOOKS_GOT" ] || [ -z "$HOOKS_NOTE" ] || fix="install.sh only writes .git/config, so resolve by hand at that origin"
-  if [ "$HOOKS_RC" -eq 2 ]; then
+  if [ -n "$HOOKS_GOT" ] && [ -n "$HOOKS_NOTE" ]; then
+    fix="install.sh only writes .git/config, so resolve by hand at that origin"
+  elif [ "$HOOKS_RC" -eq 1 ] && hookspath_has_real_hook "$HOOKS_DIR"; then
+    fix="that directory holds a real hook install.sh will not repoint over, so resolve by hand"
+  fi
+  if [ "$HOOKS_RC" -eq 2 ] || [ "$HOOKS_RC" -eq 4 ]; then
     hookspath_unverifiable
   elif [ "$HOOKS_RC" -eq 3 ]; then
     say "  (core.hooksPath not judged: $want/pre-commit is missing — see below)"
@@ -1324,7 +1376,7 @@ check_git_hooks() {
     # repointed later without touching git config at all.
     warn "core.hooksPath is $HOOKS_SHOWN — the same directory as $want, so git runs its pre-commit today, but a spelling other than '$want' can be repointed later (e.g. through a symlink); $fix"
   else
-    bad "core.hooksPath is $HOOKS_SHOWN (expected $want) — git runs $(show_hookspath "$HOOKS_DIR/pre-commit"), not $want/pre-commit; $fix"
+    bad "core.hooksPath is $HOOKS_SHOWN (expected $want) — git looks for $(show_hookspath "$HOOKS_DIR/pre-commit"), not $want/pre-commit; $fix"
   fi
   if [ -x "$REPO_DIR/$want/pre-commit" ]; then
     ok "$want/pre-commit is executable"
