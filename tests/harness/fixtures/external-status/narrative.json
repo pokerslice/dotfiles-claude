@@ -1,0 +1,38 @@
+{
+  "project": {
+    "name": "widget",
+    "tagline": "A small service used to exercise the status page",
+    "what": "widget is a fixture project. It exists so the renderer can be tested without a real board.",
+    "purpose": "Show that every figure on the page comes from the snapshot and never from this text.",
+    "principles": [
+      {"name": "Facts from data", "text": "Counts are computed by the renderer, never typed by the agent."},
+      {"name": "Text is text", "text": "Board text is escaped, so markup in a title shows as characters."}
+    ]
+  },
+  "loop": [
+    {"id": "build", "label": "Build", "text": "A change is made"},
+    {"id": "verify", "label": "Verify", "text": "The change is tested"},
+    {"id": "land", "label": "Land", "text": "The change reaches the default branch"}
+  ],
+  "themes": [
+    {"id": "delivery", "name": "Delivery path", "summary": "How a finished change reaches the default branch.", "loop": ["verify", "land"], "prs": [101, 103]},
+    {"id": "quality", "name": "Quality", "summary": "Fixes that make existing behaviour correct.", "loop": ["build"], "prs": [102]}
+  ],
+  "batch_notes": {
+    "drain-20261022T080000Z-widget-7": {"summary": "Teach the widget a new trick.", "theme": "delivery", "why": "Requested by its users."}
+  },
+  "earlier": {
+    "label": "Before batch markers",
+    "text": "Earlier work is summarised from merged pull requests."
+  },
+  "roadmap": {
+    "shipped": [{"epic": 20, "label": "Closed epic", "when": "Earlier this year", "text": "Done and closed."}],
+    "now": [{"epic": 10, "label": "Active epic", "text": "Being delivered."}],
+    "next": [{"feature": 30, "label": "Loose feature", "text": "Planned, not broken down."}],
+    "later": []
+  },
+  "attention": [
+    {"level": "warn", "title": "Stories outside the roadmap", "text": "Some open Stories have no parent, so they do not roll up.", "figure": "unparented_open_stories"},
+    {"level": "info", "title": "Fixture only", "text": "This page is built from synthetic data."}
+  ]
+}

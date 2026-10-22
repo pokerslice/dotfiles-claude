@@ -83,6 +83,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 - `audit-board`
 - `capture-learning`
 - `drain`
+- `external-status`
 - `harness-feedback`
 - `new-wi`
 - `onboard-project`
