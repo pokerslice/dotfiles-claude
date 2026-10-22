@@ -464,6 +464,7 @@ never in the writer's workspace. (AB#621–624 drain: reviewers dispatched into 
 shared worktree ran in-place reverts to verify falsification and left the writer's
 tree mutated mid-review — an independent read must not be able to do that.)
 
+<!-- DEFERRED: AB#787 -->
 **Persist every review round before acting on it.** After **each** round — the
 `reviewer` and, when triggered, the `security-reviewer` have both reported — and
 **before** any fix-round dispatch or 2f, write the round to the drain's **local
