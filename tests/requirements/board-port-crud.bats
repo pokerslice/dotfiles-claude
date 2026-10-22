@@ -90,6 +90,13 @@ case "$url" in
       jq -n --argjson n "$STUB_N" '{workItems: [range(0; $n) | {id: (5000 - .)}]}' >"$out"
     fi
     printf '200' ;;
+  */comments\?*)
+    case "${STUB_COMMENTS:-}" in
+      empty) : >"$out" ;;
+      object) echo '{}' >"$out" ;;
+      *) echo '{"totalCount": 1, "comments": [{"text": "hello", "createdDate": "2026-10-21T00:00:00Z"}]}' >"$out" ;;
+    esac
+    printf '200' ;;
   */wit/workitems\?ids=*)
     printf '%s\n' "$url" >>"$STUB_LOG"
     call="$(wc -l <"$STUB_LOG" | tr -d ' ')"
@@ -212,6 +219,29 @@ _batch_sizes() {
   [ -z "$output" ]
   grep -qF 'not a list of numeric work-item ids' <<<"$stderr"
   [ ! -s "$STUB_LOG" ]
+}
+
+# get_comments: a 200 that is not a comment list is FAILED (2), never "no comments".
+_azdo_live_comments() {
+  run --separate-stderr env PATH="$STUBDIR:$PATH" BOARD_CONFIG="$AZ_CFG" \
+    AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT=dummy STUB_LOG="$STUB_LOG" \
+    STUB_COMMENTS="${STUB_COMMENTS:-}" bash -c 'source scripts/boards/port.sh; get_comments 42'
+}
+
+@test "azdo: get_comments fails (2) on an empty or {} 200 answer, and reads a real one (AB798)" {
+  _azdo_live_stub
+  STUB_COMMENTS=empty _azdo_live_comments
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  grep -qF 'not a comment list' <<<"$stderr"
+  STUB_COMMENTS=object _azdo_live_comments
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  grep -qF 'not a comment list' <<<"$stderr"
+  # control: a real comment list is read
+  _azdo_live_comments
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.[0].text' <<<"$output")" = "hello" ]
 }
 
 @test "azdo: delete_item soft-deletes to recycle bin by default (dry-run)" {

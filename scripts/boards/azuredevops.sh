@@ -1597,8 +1597,11 @@ _adapter_get_comments() {
   local rc=0
   http_get "$url" "$rf" "get comments for work item $work_item_id" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  # A 2xx with a body that does not parse is a genuine failure, not zero comments.
-  jq empty "$rf" 2>/dev/null || { echo "  ERROR: get comments for $work_item_id — response is not valid JSON" >&2; return 2; }
+  # A 2xx with a body that does not parse is a genuine failure, not zero comments;
+  # so is one that is not ONE object with a .comments array (an empty body, `{}`),
+  # which `(.comments // [])` would otherwise read as "no comments" (AB#798).
+  jq -s -e 'length == 1 and (.[0] | type == "object" and (.comments | type == "array"))' "$rf" >/dev/null 2>&1 \
+    || { echo "  ERROR: get comments for $work_item_id — the board's answer is not a comment list (not JSON, or no .comments array); refusing to report zero comments" >&2; return 2; }
 
   # Build the array one comment at a time so each free-form field can be sanitized;
   # jq alone cannot call the shell sanitizer. text AND author are board-controlled
