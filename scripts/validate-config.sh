@@ -2209,21 +2209,57 @@ forge_access_re="${forge_access_re}"'|\baz[[:space:]]+devops[[:space:]]+invoke[^
 # host directly anymore. Keep it that way: a new entry means a new direct-access
 # call site that should route through the forge port, and it names the story
 # that removes it. AB#800 emptied it again: /external-status's collect.sh reads
-# its pull-request lists through the port's list_proposals. The per-file pin
-# that held that entry to `gh pr list` (forge_access_only, with its negative
-# control) went with it: with no allowlisted file it pins nothing, and a control
-# looping over zero pins asserts nothing while printing nothing. A new entry
-# brings its pin back with it (AB#798's version is in git history).
+# its pull-request lists through the port's list_proposals.
 forge_access_allow=()
+# Per-file pin for an allowlisted file: every code-host match in it must be
+# exactly this subcommand (an ERE over the matched text). A file allowlisted
+# for one read must not grow a second, different call site under the same
+# entry — `gh pr merge` beside an allowlisted `gh pr list` is a FAIL, not an
+# "allowlisted" line. EVERY allowlist entry must have one: an entry with no pin
+# would be a whole-file exemption, and that is a FAIL below, so the pin cannot
+# quietly be left off a future entry. "file|regex" pairs (bash 3.2 has no
+# associative arrays). Empty while the allowlist is.
+forge_access_only=()
 # STRUCTURAL: operations the forge contract does not cover, so there is nothing
 # to route them through. These do NOT shrink — they change only if the contract
 # grows an operation for them.
 forge_access_out_of_scope=(
   ".github/workflows/release.yml"               # `gh release create` — the contract (v1.0.0) has no release operation
 )
+# forge_access_pin_check <file> <regex> — the SINGLE source of truth for the
+# per-file pin, used by the real gate below and by its negative control.
+# Prints each match that is not the pinned subcommand; exit 1 if any.
+forge_access_pin_check() {
+  local bad
+  bad="$(grep -oE "$forge_access_re" "$1" 2>/dev/null | grep -vE "$2" || true)"
+  [ -z "$bad" ] && return 0
+  printf '%s\n' "$bad" | sed 's/^/      /'
+  return 1
+}
+# forge_access_pin_for <file> — the pin regex for an allowlisted file on stdout;
+# exit 1 when the file has none. The SINGLE lookup, used by the gate and by its
+# control below.
+forge_access_pin_for() {
+  local pin
+  for pin in "${forge_access_only[@]:-}"; do
+    [ -n "$pin" ] || continue
+    if [ "$1" = "${pin%%|*}" ]; then
+      printf '%s\n' "${pin#*|}"
+      return 0
+    fi
+  done
+  return 1
+}
 forge_access=0
 forge_allow_hit=()
+# Walk liveness: an allowlist with no entries proves nothing about the walk (no
+# stale-entry check fires), so the walk proves itself — it must visit files at
+# all, and this file, which it is certain to find.
+forge_walk_n=0
+forge_walk_self=0
 while IFS= read -r -d '' f; do
+  forge_walk_n=$((forge_walk_n + 1))
+  [ "$f" = "scripts/validate-config.sh" ] && forge_walk_self=1
   case "$f" in
     scripts/forge/*) continue ;;                # the adapters ARE the sanctioned route
     scripts/boards/*) continue ;;               # the BOARD port's own adapters: work-item access, a different sanctioned boundary
@@ -2241,7 +2277,15 @@ while IFS= read -r -d '' f; do
     done
   fi
   if [ "$allowed" -eq 1 ]; then
-    echo "ok:   $f — $n allowlisted call site(s) awaiting the story that deletes the file"
+    if ! pin_re="$(forge_access_pin_for "$f")"; then
+      echo "FAIL: $f is allowlisted with no pin in forge_access_only — an unpinned entry is a whole-file exemption; pin it to the one subcommand it is allowed"
+      forge_access=1
+    elif ! forge_access_pin_check "$f" "$pin_re"; then
+      echo "FAIL: $f is allowlisted only for '$pin_re', but the call site(s) above are something else; route them through scripts/forge/port.sh"
+      forge_access=1
+    else
+      echo "ok:   $f — $n allowlisted call site(s), each the pinned '$pin_re', awaiting the story that deletes the file"
+    fi
   else
     echo "FAIL: $f reaches a code host directly ($n call site(s)); route it through scripts/forge/port.sh"
     grep -nE "$forge_access_re" "$f" | sed 's/^/      /'
@@ -2249,6 +2293,12 @@ while IFS= read -r -d '' f; do
   fi
 done < <(find scripts home .github/workflows -type f \
            \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
+if [ "$forge_walk_n" -gt 0 ] && [ "$forge_walk_self" -eq 1 ]; then
+  echo "ok:   the code-host-access walk visited $forge_walk_n files, scripts/validate-config.sh among them, so a clean scan above is a scan of the tree"
+else
+  echo "FAIL: the code-host-access walk visited $forge_walk_n files and did not reach scripts/validate-config.sh — a clean scan above scanned nothing"
+  forge_access=1
+fi
 if [ "${#forge_access_allow[@]}" -gt 0 ]; then
   for a in "${forge_access_allow[@]}"; do
     still=0
@@ -2275,6 +2325,44 @@ if printf '%s\n' 'gh pr merge 123' | grep -qE "$forge_access_re"; then
   echo "ok:   negative control — a synthetic 'gh pr merge' line is caught by the code-host-access scan above, confirming it has teeth"
 else
   echo "FAIL: negative control — a synthetic 'gh pr merge' line was not caught; the code-host-access scan above cannot be trusted"
+  fail=1
+fi
+# Negative controls for the per-file pin, run WHATEVER the allowlist holds (a
+# control looping over the entries asserts nothing when there are none). On an
+# isolated mktemp fixture — never a file under the scanned tree: a fixture
+# holding only `gh pr list` passes a `gh pr list` pin through
+# forge_access_pin_check, the gate's own function, and the same fixture with a
+# `gh pr merge` added fails it. And the gate's pin lookup must answer "no pin"
+# for a file that has none, or the unpinned-entry FAIL above could never fire.
+pin_ctl_re='^gh[[:space:]]+pr[[:space:]]+list$'
+if ! pin_fixture="$(mktemp)"; then
+  echo "FAIL: negative control — could not make a fixture to test the per-file pin; the pin above is unproven"
+  fail=1
+else
+  printf '%s\n' 'gh pr list --repo o/r --json number' >"$pin_fixture"
+  if ! forge_access_pin_check "$pin_fixture" "$pin_ctl_re" >/dev/null; then
+    echo "FAIL: negative control — a fixture holding only the pinned 'gh pr list' fails its own pin; the control below proves nothing"
+    fail=1
+  else
+    printf '%s\n' 'gh pr merge 1 --squash' >>"$pin_fixture"
+    if forge_access_pin_check "$pin_fixture" "$pin_ctl_re" >/dev/null; then
+      echo "FAIL: negative control — a fixture pinned to 'gh pr list' with a 'gh pr merge' added passed its pin; the per-file pin above cannot be trusted"
+      fail=1
+    else
+      echo "ok:   negative control — a fixture pinned to 'gh pr list' with a 'gh pr merge' added is caught by its pin, confirming it has teeth"
+    fi
+  fi
+  rm -f "$pin_fixture"
+fi
+# The lookup, against a synthetic pin list in a subshell (the real list is not
+# touched): it must answer the pin of a pinned file, and "no pin" for an
+# unpinned one — both beside a pinned entry and with no pins at all.
+if [ "$(forge_access_only=("synthetic/pinned.sh|^gh pr list\$"); forge_access_pin_for "synthetic/pinned.sh")" = '^gh pr list$' ] \
+   && ! (forge_access_only=("synthetic/pinned.sh|^gh pr list\$"); forge_access_pin_for "synthetic/unpinned-entry.sh" >/dev/null) \
+   && ! (forge_access_only=(); forge_access_pin_for "synthetic/unpinned-entry.sh" >/dev/null); then
+  echo "ok:   negative control — the pin lookup answers a pinned file's pin and no pin for a file that has none, so an unpinned allowlist entry is a FAIL above"
+else
+  echo "FAIL: negative control — the pin lookup misjudged a synthetic pinned or unpinned entry; an unpinned allowlist entry could pass the scan above"
   fail=1
 fi
 
