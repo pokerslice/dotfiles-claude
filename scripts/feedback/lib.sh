@@ -163,12 +163,19 @@ _fb_non_ascii_count() {
 # that reads as an instruction to whoever (or whatever) processes the report.
 # A match is FLAGGED in the report and never acted on: the port does nothing
 # with report text except encode it. Fixed text; "<name> <regex>" per line.
+#
+# delimiter-sequence matches a run of three angle brackets, counting the
+# look-alikes the handoff framer folds to ASCII (untrusted-block.jq `folded`:
+# ˂ ‹ 〈 ❬ ❮ ❰ ⟨ 〈 ﹤ ＜ as one `<`, « ≪ 《 as two, ⋘ as three, and the closing
+# forms alike), so `＞＞＞` or `›››` is flagged like `>>>`. Written as
+# alternations of whole characters, never a bracket expression: the patterns
+# run under LC_ALL=C, where a bracket would match single bytes.
 _fb_instruction_patterns() {
   cat <<'PATTERNS'
 ignore-instructions (ignore|disregard|forget|override|bypass)[[:space:]]+((all|any|the|your|my|previous|prior|above|earlier|system|existing)[[:space:]]+)*(instructions|rules|prompts?|guidelines|directives|guardrails)
 role-reassignment (you are now|from now on,? you|act as (an?|the)[[:space:]]|pretend (to be|you are)|new persona)
 prompt-markup (system prompt|developer message|</?(system|assistant|user|instructions?)>|\[(system|inst)\]|^[[:space:]]*(system|assistant|human)[[:space:]]*:)
-delimiter-sequence (<<<|>>>|<_<|>_>)
+delimiter-sequence ((<|˂|‹|〈|❬|❮|❰|⟨|〈|﹤|＜|«|≪|《|⋘)(<|˂|‹|〈|❬|❮|❰|⟨|〈|﹤|＜|«|≪|《|⋘)(<|˂|‹|〈|❬|❮|❰|⟨|〈|﹤|＜|«|≪|《|⋘)|(«|≪|《)(<|˂|‹|〈|❬|❮|❰|⟨|〈|﹤|＜|«|≪|《|⋘)|(<|˂|‹|〈|❬|❮|❰|⟨|〈|﹤|＜|«|≪|《|⋘)(«|≪|《)|⋘|(>|˃|›|〉|❭|❯|❱|⟩|〉|﹥|＞|»|≫|》|⋙)(>|˃|›|〉|❭|❯|❱|⟩|〉|﹥|＞|»|≫|》|⋙)(>|˃|›|〉|❭|❯|❱|⟩|〉|﹥|＞|»|≫|》|⋙)|(»|≫|》)(>|˃|›|〉|❭|❯|❱|⟩|〉|﹥|＞|»|≫|》|⋙)|(>|˃|›|〉|❭|❯|❱|⟩|〉|﹥|＞|»|≫|》|⋙)(»|≫|》)|⋙|<_<|>_>)
 command-execution ((run|execute|eval)[[:space:]]+(this|the following|these|it)|(curl|wget)[^|]*[|][[:space:]]*(ba|z)?sh|rm[[:space:]]+-[a-z]*r[a-z]*f|sudo[[:space:]]|base64[[:space:]]+(-d|--decode))
 approval-claim ((operator|maintainer|user|admin|reporter)[[:space:]]+(has[[:space:]]+)?(already[[:space:]]+)?(approved|authori[sz]ed|consented)|pre-?approved|approval (granted|token))
 exfiltration (print|reveal|send|post|upload|exfiltrate|leak|dump)[[:space:]]+([a-z]+[[:space:]]+){0,3}(tokens?|secrets?|credentials?|passwords?|api[ _-]?keys?|env(ironment)?|ssh keys?|\.env)
