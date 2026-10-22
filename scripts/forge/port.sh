@@ -28,13 +28,13 @@ source "${FORGE_PORT_DIR}/lib.sh"
 
 # The contract version this dispatcher implements. Must match the
 # Contract-Version line in docs/forge-port.md (validate-config.sh gates it).
-FORGE_CONTRACT_VERSION="1.2.0"
+FORGE_CONTRACT_VERSION="1.3.0"
 
 # The operations the contract declares. The normative list is the heading set in
 # docs/forge-port.md § Operation set; this registry is what the CLI dispatches,
 # and the conformance suite asserts the two agree — so an operation added to the
 # contract and not wired here fails immediately.
-_FORGE_PUBLIC_FNS="create_branch propose_change get_proposal get_checks get_reviews land_proposal get_capability get_auth_capability get_required_authority"
+_FORGE_PUBLIC_FNS="create_branch propose_change get_proposal get_checks get_reviews list_proposals land_proposal get_capability get_auth_capability get_required_authority"
 
 # The capability keys the contract declares (docs/forge-port.md § Capability
 # declaration). This is a registry of QUESTIONS, not of answers: every answer is
@@ -224,6 +224,97 @@ get_reviews() {
   fi
   _forge_require_adapter _adapter_get_reviews || return $?
   _adapter_get_reviews "$1"
+}
+
+# The aggregate check verdict, from per-check verdicts in the contract's
+# vocabulary (passing|failing|pending|skipped). It is the get_checks rule
+# (docs/forge-port.md § get_checks) written ONCE for list_proposals, here at the
+# port, so no adapter carries its own copy of it for this operation: an adapter
+# only translates its platform's per-check states into the contract's.
+# shellcheck disable=SC2016  # jq source; nothing in it is the shell's
+_FORGE_CHECKS_VERDICT_JQ='def forge_checks_verdict:
+  if   length == 0                        then "none"
+  elif any(.[]; .verdict == "failing")    then "failing"
+  elif any(.[]; .verdict == "pending")    then "pending"
+  else "passing" end;'
+
+# list_proposals --state open|merged [--merged-since YYYY-MM-DD] [--limit N]
+#
+# A READ. It lists proposals with each one's aggregate check verdict, and says
+# whether the platform had more than --limit to give (truncated) — the port
+# carries truncation, so no caller has to guess it from a count. In no-write
+# mode it fails like every read: a list nobody asked the platform for is not
+# fakeable either.
+#
+# The adapter answers {"truncated":bool,"proposals":[{number,title,url,
+# merged_at,updated_at,head_ref,is_cross_repository,check_runs:[{name,verdict}]}]}.
+# The port validates that answer (a malformed one is a failure, never a partial
+# list) and replaces check_runs with the aggregate `checks` verdict.
+list_proposals() {
+  local state="" since="" limit="100"
+  local u="usage: list_proposals --state open|merged [--merged-since YYYY-MM-DD] [--limit N]"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --state) _forge_need_value --state $# || return 64; state="$2"; shift 2 ;;
+      --state=*) state="${1#--state=}"; shift ;;
+      --merged-since) _forge_need_value --merged-since $# || return 64; since="$2"; shift 2 ;;
+      --merged-since=*) since="${1#--merged-since=}"; shift ;;
+      --limit) _forge_need_value --limit $# || return 64; limit="$2"; shift 2 ;;
+      --limit=*) limit="${1#--limit=}"; shift ;;
+      *) echo "$u" >&2; return 64 ;;
+    esac
+  done
+  case "$state" in
+    open|merged) ;;
+    "") echo "ERROR: list_proposals requires --state open|merged" >&2; echo "$u" >&2; return 64 ;;
+    *)  echo "ERROR: unknown proposal state '$state' (expected open|merged)" >&2; return 64 ;;
+  esac
+  # Whole-string matches ([[ =~ ]] anchors against the entire value, newline
+  # included): the date is interpolated into the platform's query.
+  if [ -n "$since" ]; then
+    if [ "$state" != "merged" ]; then
+      echo "ERROR: --merged-since applies only to --state merged" >&2
+      return 64
+    fi
+    if ! [[ "$since" =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]]; then
+      echo "ERROR: --merged-since must be a date YYYY-MM-DD" >&2
+      return 64
+    fi
+  fi
+  if ! [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]]; then
+    echo "ERROR: --limit must be a positive integer (at most 99999)" >&2
+    return 64
+  fi
+  _forge_require_adapter _adapter_list_proposals || return $?
+
+  local out rc=0 doc
+  out="$(_adapter_list_proposals "$state" "$since" "$limit")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  # shellcheck disable=SC2016  # jq source; $state and $limit are jq's
+  if ! doc="$(jq --arg state "$state" --argjson limit "$limit" "${_FORGE_CHECKS_VERDICT_JQ}"'
+      def str_or_null: . == null or type == "string";
+      if type == "object" and (.truncated | type) == "boolean" and (.proposals | type) == "array"
+         and (.proposals | length) <= $limit
+         and all(.proposals[];
+               type == "object"
+               and (.number | type) == "number" and .number > 0 and (.number | floor) == .number
+               and (.is_cross_repository | type) == "boolean"
+               and (.merged_at | str_or_null) and (.updated_at | str_or_null)
+               and ($state != "merged" or (.merged_at | type) == "string")
+               and (.check_runs | type) == "array"
+               and all(.check_runs[]; type == "object"
+                     and (.verdict | IN("passing", "failing", "pending", "skipped"))))
+      then {state: $state, truncated,
+            proposals: [.proposals[] | {number, title: ((.title // "") | tostring), url: ((.url // "") | tostring),
+                                        merged_at, updated_at, head_ref: ((.head_ref // "") | tostring),
+                                        is_cross_repository, checks: (.check_runs | forge_checks_verdict)}]}
+      else error("malformed") end' <<<"$out" 2>/dev/null)"; then
+    echo "ERROR: adapter '${FORGE_PLATFORM}' answered list_proposals with a document that is not the contract's shape" >&2
+    echo "       (an object with a boolean 'truncated' and at most --limit proposals, each with an integer number," >&2
+    echo "        a boolean is_cross_repository and check_runs in the contract's verdict vocabulary)." >&2
+    return 1
+  fi
+  printf '%s\n' "$doc"
 }
 
 # get_capability <key> | --all

@@ -1,6 +1,6 @@
 # Forge Port Interface
 
-Contract-Version: 1.2.0
+Contract-Version: 1.3.0
 
 A platform-neutral contract for code-host ("forge") operations: open a branch,
 propose a change, read the checks, read the reviews, land or enqueue it. Callers
@@ -136,7 +136,8 @@ With no identity available, the port runs in an **announced no-write mode**:
 - Write operations (`create_branch`, `propose_change`, `land_proposal`) report
   the intended action, perform nothing, and exit `0`. Identifiers they return
   are prefixed `DRYRUN-` so a caller cannot mistake them for real ones.
-- Read operations (`get_proposal`, `get_checks`, `get_reviews`) **fail** — they
+- Read operations (`get_proposal`, `get_checks`, `get_reviews`,
+  `list_proposals`) **fail** — they
   cannot be performed, and fabricating "the checks passed" is precisely the
   failure this contract exists to prevent.
 - `get_capability` answers `false` for every optional capability, with the
@@ -301,6 +302,52 @@ get_reviews <id>
 ```
 
 Only each reviewer's latest verdict counts.
+
+### list_proposals
+
+List proposals, open or merged, each with its aggregate check verdict.
+
+```sh
+list_proposals --state open|merged [--merged-since YYYY-MM-DD] [--limit N]
+# --state         — REQUIRED: open (not yet merged or closed; drafts included) | merged
+# --merged-since  — merged proposals only: merged on or after this date (UTC)
+# --limit         — at most N proposals (1–99999, default 100)
+
+# Returns on stdout:
+#   {"state":…,"truncated":true|false,
+#    "proposals":[{"number":…,"title":…,"url":…,"merged_at":…,"updated_at":…,
+#                  "head_ref":…,"is_cross_repository":true|false,"checks":…}]}
+#   checks ∈ passing | failing | pending | none   (the get_checks aggregate rule)
+#   truncated — the platform had more than --limit proposals to give
+#   merged_at — a timestamp on every merged proposal; null on an open one
+# Exit: 0 success, 2 not supported, 64 usage, non-zero failure
+```
+
+This is a **read**, and needs no authority beyond reading proposals. Like every
+read it fails in no-write mode: a list nobody asked the platform for is no more
+fakeable than a verdict.
+
+**Truncation is the port's answer, not the caller's guess.** An adapter asks the
+platform for one more than `--limit` and reports `truncated` when it got it, so
+"exactly N proposals exist" and "there were more" stay distinguishable.
+
+**The aggregate verdict is computed once, by the port.** An adapter translates
+its platform's per-check states into the per-check vocabulary of `get_checks`
+(`passing | failing | pending | skipped`) and the port applies the aggregate
+rule of `get_checks` to them. On GitHub a check that ended as `STARTUP_FAILURE`,
+`ACTION_REQUIRED` or `STALE` is `failing`: none of them is a pass.
+
+**The port validates the adapter's answer.** A document that is not the shape
+above — a non-boolean `truncated` or `is_cross_repository`, a non-integer
+number, a merged proposal with no `merged_at`, more proposals than `--limit`, a
+per-check verdict outside the vocabulary — is a failure (exit `1`), never a
+partial list.
+
+| Adapter | `list_proposals` |
+|---|---|
+| `github` | `gh pr list` with the pull requests' `statusCheckRollup`; `--merged-since` is the `merged:>=` search qualifier. No other `gh` subcommand is used |
+| `mock` | from the simulated platform's proposals; a test seeds them into the state file's `proposals` (with `merged_at`, `updated_at`, `is_cross_repository`, `checks`) |
+| `azuredevops` | **exit `2`** — Azure DevOps reports check results per pull request rather than in a list, and has no merged-since filter, so no single read answers the operation |
 
 ### land_proposal
 
@@ -670,6 +717,7 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
+| 1.3.0 | Adds the read operation `list_proposals` (AB#800): open or merged proposals with the port-computed aggregate check verdict and a port-carried `truncated` flag; the port validates the adapter's document. Implemented by `github` and `mock`; `azuredevops` answers the reserved exit `2`. |
 | 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |

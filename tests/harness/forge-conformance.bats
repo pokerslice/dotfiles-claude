@@ -731,6 +731,261 @@ HOLDER
 }
 
 # ---------------------------------------------------------------------------
+# list_proposals (AB800): a read with a port-computed verdict and truncation
+# ---------------------------------------------------------------------------
+
+# mock_seed_proposals — open, merged and fork proposals with every aggregate
+# verdict the contract names, straight into the simulated platform's state.
+mock_seed_proposals() {
+  mock_seed
+  mock_patch '.proposals = {
+    "1": {id: "1", title: "green",   url: "mock://proposal/1", source_branch: "feat/green", state: "open",
+          updated_at: "2026-10-01T00:00:00Z", merged_at: null, is_cross_repository: false,
+          checks: [{name: "ci", verdict: "passing"}, {name: "docs", verdict: "skipped"}]},
+    "2": {id: "2", title: "red",     url: "mock://proposal/2", source_branch: "feat/red", state: "open",
+          updated_at: "2026-10-02T00:00:00Z", merged_at: null, is_cross_repository: false,
+          checks: [{name: "ci", verdict: "failing"}, {name: "lint", verdict: "pending"}]},
+    "3": {id: "3", title: "running", url: "mock://proposal/3", source_branch: "feat/run", state: "enqueued",
+          updated_at: "2026-10-03T00:00:00Z", merged_at: null, is_cross_repository: false,
+          checks: [{name: "ci", verdict: "pending"}, {name: "lint", verdict: "passing"}]},
+    "4": {id: "4", title: "fork",    url: "mock://proposal/4", source_branch: "feat/fork", state: "open",
+          updated_at: "2026-10-04T00:00:00Z", merged_at: null, is_cross_repository: true, checks: []},
+    "5": {id: "5", title: "old",     url: "mock://proposal/5", source_branch: "feat/old", state: "merged",
+          updated_at: "2026-08-01T00:00:00Z", merged_at: "2026-08-01T00:00:00Z", is_cross_repository: false,
+          checks: [{name: "ci", verdict: "passing"}]},
+    "6": {id: "6", title: "new",     url: "mock://proposal/6", source_branch: "feat/new", state: "merged",
+          updated_at: "2026-10-10T00:00:00Z", merged_at: "2026-10-10T00:00:00Z", is_cross_repository: false,
+          checks: [{name: "ci", verdict: "passing"}]},
+    "7": {id: "7", title: "closed",  url: "mock://proposal/7", source_branch: "feat/closed", state: "closed",
+          updated_at: "2026-10-11T00:00:00Z", merged_at: null, is_cross_repository: false, checks: []}}'
+  mock_reset_attempts
+}
+
+@test "AB800: list_proposals answers the contract shape with the aggregate check verdict" {
+  mock_only "needs proposals seeded into the simulated platform"
+  mock_seed_proposals
+  run bash "$PORT" list_proposals --state open
+  [ "$status" -eq 0 ]
+  doc="$(payload)"
+  # Exactly the open (and enqueued) proposals: never the merged or closed ones.
+  [ "$(jq -c '[.proposals[].number] | sort' <<<"$doc")" = "[1,2,3,4]" ]
+  [ "$(jq -r '.state' <<<"$doc")" = "open" ]
+  [ "$(jq -r '.truncated' <<<"$doc")" = "false" ]
+  # Every verdict the get_checks rule names, each from its own inputs: skipped
+  # with passing is passing, failing wins over pending, no checks is none.
+  [ "$(jq -r '.proposals[] | select(.number == 1) | .checks' <<<"$doc")" = "passing" ]
+  [ "$(jq -r '.proposals[] | select(.number == 2) | .checks' <<<"$doc")" = "failing" ]
+  [ "$(jq -r '.proposals[] | select(.number == 3) | .checks' <<<"$doc")" = "pending" ]
+  [ "$(jq -r '.proposals[] | select(.number == 4) | .checks' <<<"$doc")" = "none" ]
+  # The fork is reported as one, as a boolean; the caller decides what to drop.
+  [ "$(jq -r '.proposals[] | select(.number == 4) | .is_cross_repository | type' <<<"$doc")" = "boolean" ]
+  [ "$(jq -r '.proposals[] | select(.number == 4) | .is_cross_repository' <<<"$doc")" = "true" ]
+  # Every documented field, and nothing of the adapter's private shape.
+  run jq -e 'all(.proposals[]; keys == ["checks","head_ref","is_cross_repository","merged_at","number","title","updated_at","url"])
+             and all(.proposals[]; .merged_at == null)' <<<"$doc"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.proposals[] | select(.number == 2) | .head_ref' <<<"$doc")" = "feat/red" ]
+  [[ "$(mock_attempt_ops)" == "list_proposals" ]]
+}
+
+@test "AB800: list_proposals reads merged proposals by merge date" {
+  mock_only "needs proposals seeded into the simulated platform"
+  mock_seed_proposals
+  run bash "$PORT" list_proposals --state merged
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].number] | sort' <<<"$(payload)")" = "[5,6]" ]
+  [ "$(jq -r '[.proposals[].merged_at | type] | unique | join(",")' <<<"$(payload)")" = "string" ]
+  run bash "$PORT" list_proposals --state merged --merged-since 2026-09-01
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].number]' <<<"$(payload)")" = "[6]" ]
+}
+
+@test "AB800: list_proposals carries truncation, and exactly the limit is not truncation" {
+  mock_only "needs proposals seeded into the simulated platform"
+  mock_seed_proposals
+  run bash "$PORT" list_proposals --state open --limit 3
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "true" ]
+  [ "$(jq -r '.proposals | length' <<<"$(payload)")" -eq 3 ]
+  # Four open proposals and a limit of four: all of them, and NOT truncated.
+  run bash "$PORT" list_proposals --state open --limit 4
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "false" ]
+  [ "$(jq -r '.proposals | length' <<<"$(payload)")" -eq 4 ]
+}
+
+@test "AB800: list_proposals usage errors exit 64 and never reach the platform" {
+  mock_only "proving a call was NOT made needs the simulated platform's call log"
+  mock_seed_proposals
+  for argv in "" "--state" "--state closed" "--state merged --merged-since" \
+              "--state merged --merged-since 2026-13-01" "--state merged --merged-since 2026-10-01x" \
+              "--state open --merged-since 2026-10-01" "--state open --limit" "--state open --limit 0" \
+              "--state open --limit -3" "--state open --limit 1e3" "--state open --verbose" "open"; do
+    # shellcheck disable=SC2086
+    run with_timeout 15 bash "$PORT" list_proposals $argv
+    [ "$status" -eq 64 ] || { echo "argv '$argv' answered $status: $output"; return 1; }
+  done
+  # A date with a trailing newline is not a date: the check is on the whole value.
+  run with_timeout 15 bash "$PORT" list_proposals --state merged --merged-since "$(printf '2026-10-01\nx')"
+  [ "$status" -eq 64 ]
+  [[ "$(mock_attempt_ops)" != *"list_proposals"* ]]
+}
+
+@test "AB800: list_proposals in no-write mode fails instead of inventing a list" {
+  mock_only "absence of identity is simulated offline"
+  mock_seed_proposals
+  run env FORGE_MOCK_NO_IDENTITY=1 bash "$PORT" list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  echo "$output" | grep -qi "no-write mode"
+  [[ "$output" != *'"proposals"'* ]]
+  run env FORGE_MOCK_IDENTITY_REJECTED=1 bash "$PORT" list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  echo "$output" | grep -qi "identity rejected"
+}
+
+@test "AB800: the port refuses an adapter list that is not the contract shape" {
+  local good='{"truncated":false,"proposals":[{"number":1,"title":"t","url":"u","merged_at":null,"updated_at":null,"head_ref":"b","is_cross_repository":false,"check_runs":[]}]}'
+  # Control: the well-formed document passes through the same path.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$good'; }; list_proposals --state open"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.proposals[0].checks' <<<"$output")" = "none" ]
+  for bad in \
+    '.proposals[0].is_cross_repository = "false"' \
+    'del(.truncated)' \
+    '.truncated = "no"' \
+    '.proposals[0].number = 1.5' \
+    '.proposals[0].number = "1"' \
+    '.proposals[0].check_runs = [{"name":"ci","verdict":"green"}]' \
+    '.proposals[0].check_runs = null' \
+    '.proposals += [.proposals[0]]' \
+    '.proposals = {}' \
+    '[.]'; do
+    doc="$(jq -c "$bad" <<<"$good")"
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$doc'; }; list_proposals --state open --limit 1"
+    { [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; } || { echo "accepted ($status): $bad"; return 1; }
+    echo "$output" | grep -qi "not the contract's shape" || { echo "no diagnostic for: $bad"; return 1; }
+  done
+  # A merged proposal must say when it merged.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$good'; }; list_proposals --state merged"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+}
+
+# gh_stub <answer-file> — a gh on PATH that logs every argv, answers
+# `auth status` as signed in and `pr list` with the file, and fails anything else.
+gh_stub() {
+  mkdir -p "$TMP/bin"
+  cat >"$TMP/bin/gh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$TMP/gh.log"
+case "\$1 \$2" in
+  "auth status") exit 0 ;;
+  "pr list") [ -z "\${GH_STUB_FAIL:-}" ] || { echo "HTTP 502" >&2; exit 1; }; cat "$1" ;;
+  *) echo "gh stub: unexpected call: \$*" >&2; exit 99 ;;
+esac
+STUB
+  chmod +x "$TMP/bin/gh"
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=acme\nFORGE_GITHUB_REPO=widget\n' >"$TMP/github.env"
+}
+
+gh_port() {
+  run env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN PATH="$TMP/bin:$PATH" \
+    FORGE_CONFIG="$TMP/github.env" FORGE_PLATFORM=github bash "$PORT" "$@"
+}
+
+@test "AB800: the github adapter lists through gh pr list only, and normalises the rollup" {
+  # Four pull requests answered for a limit of three: the adapter asks for one
+  # more than the limit, so the fourth is what makes the answer truncated.
+  jq -n '[
+    {number: 11, title: "a", url: "u11", mergedAt: "2026-10-20T00:00:00Z", updatedAt: "2026-10-20T00:00:00Z",
+     headRefName: "feat/a", isCrossRepository: false,
+     statusCheckRollup: [{name: "ci", status: "COMPLETED", conclusion: "SUCCESS"},
+                         {name: "docs", status: "COMPLETED", conclusion: "SKIPPED"},
+                         {context: "legacy", state: "SUCCESS"}]},
+    {number: 12, title: "b", url: "u12", mergedAt: "2026-10-19T00:00:00Z", updatedAt: "2026-10-19T00:00:00Z",
+     headRefName: "feat/b", isCrossRepository: true,
+     statusCheckRollup: [{name: "ci", status: "COMPLETED", conclusion: "STARTUP_FAILURE"}]},
+    {number: 13, title: "c", url: "u13", mergedAt: "2026-10-18T00:00:00Z", updatedAt: "2026-10-18T00:00:00Z",
+     headRefName: "feat/c", isCrossRepository: false,
+     statusCheckRollup: [{name: "ci", status: "IN_PROGRESS", conclusion: ""}, {context: "legacy", state: "PENDING"}]},
+    {number: 14, title: "d", url: "u14", mergedAt: "2026-10-17T00:00:00Z", updatedAt: "2026-10-17T00:00:00Z",
+     headRefName: "feat/d", isCrossRepository: false, statusCheckRollup: []}]' >"$TMP/prs.json"
+  gh_stub "$TMP/prs.json"
+  gh_port list_proposals --state merged --merged-since 2026-09-01 --limit 3
+  echo "$output"
+  [ "$status" -eq 0 ]
+  doc="$(payload)"
+  [ "$(jq -r '.truncated' <<<"$doc")" = "true" ]
+  [ "$(jq -c '[.proposals[].number]' <<<"$doc")" = "[11,12,13]" ]
+  [ "$(jq -c '[.proposals[].checks]' <<<"$doc")" = '["passing","failing","pending"]' ]
+  [ "$(jq -c '[.proposals[].is_cross_repository]' <<<"$doc")" = "[false,true,false]" ]
+  [ "$(jq -r '.proposals[0].merged_at' <<<"$doc")" = "2026-10-20T00:00:00Z" ]
+  [ "$(jq -r '.proposals[0].head_ref' <<<"$doc")" = "feat/a" ]
+
+  # The argv, pinned: the identity probe and ONE pull-request list, by merge
+  # date, one over the limit — and never a subcommand that writes.
+  cat "$TMP/gh.log"
+  [ "$(grep -c . "$TMP/gh.log")" -eq 2 ]
+  grep -qx 'auth status' "$TMP/gh.log"
+  grep -qx 'pr list --repo acme/widget --state merged --search merged:>=2026-09-01 --limit 4 --json number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository,statusCheckRollup' "$TMP/gh.log"
+  run grep -cE '(^| )(create|merge|edit|close|reopen|comment|review|ready|delete|api)( |$)' "$TMP/gh.log"
+  [ "$output" = "0" ]
+}
+
+@test "AB800: the github adapter names every failing conclusion, and an open list carries no date filter" {
+  jq -n '[range(0; 8) as $i | {number: (100 + $i), title: "t", url: "u", mergedAt: null, updatedAt: "2026-10-20T00:00:00Z",
+           headRefName: "b", isCrossRepository: false,
+           statusCheckRollup: [{name: "ci", conclusion: (["FAILURE","ERROR","CANCELLED","TIMED_OUT","STARTUP_FAILURE","ACTION_REQUIRED","STALE"][$i] // "NEUTRAL")}]}]' \
+    >"$TMP/open.json"
+  gh_stub "$TMP/open.json"
+  gh_port list_proposals --state open --limit 50
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].checks]' <<<"$(payload)")" = '["failing","failing","failing","failing","failing","failing","failing","passing"]' ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "false" ]
+  grep -qx 'pr list --repo acme/widget --state open --limit 51 --json number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository,statusCheckRollup' "$TMP/gh.log"
+  run grep -c -- '--search' "$TMP/gh.log"
+  [ "$output" = "0" ]
+}
+
+@test "AB800: a gh list that fails or is not JSON is a failure, not an empty list" {
+  echo '[]' >"$TMP/empty.json"
+  gh_stub "$TMP/empty.json"
+  GH_STUB_FAIL=1 gh_port list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  echo "$output" | grep -qi "could not list open proposals"
+  [[ "$output" != *'"proposals"'* ]]
+  printf 'not json' >"$TMP/bad.json"
+  gh_stub "$TMP/bad.json"
+  gh_port list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  # Control: an empty list is a successful read of no proposals.
+  gh_stub "$TMP/empty.json"
+  gh_port list_proposals --state open
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.proposals' <<<"$(payload)")" = "[]" ]
+}
+
+@test "AB800: the azuredevops adapter answers list_proposals with the reserved exit 2 and asks the platform nothing" {
+  mkdir -p "$TMP/bin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/az.log"\nexit 1\n' "$TMP" >"$TMP/bin/az"
+  chmod +x "$TMP/bin/az"
+  printf 'FORGE_PLATFORM=azuredevops\nFORGE_AZDO_ORG=o\nFORGE_AZDO_PROJECT=p\nFORGE_AZDO_REPO=r\n' >"$TMP/azdo.env"
+  run env PATH="$TMP/bin:$PATH" FORGE_CONFIG="$TMP/azdo.env" FORGE_PLATFORM=azuredevops \
+    bash "$PORT" list_proposals --state open
+  [ "$status" -eq 2 ]
+  echo "$output" | grep -qi "not supported on this platform"
+  [ ! -e "$TMP/az.log" ]
+  # Usage is still checked first: a usage error is 64 on every platform.
+  run env PATH="$TMP/bin:$PATH" FORGE_CONFIG="$TMP/azdo.env" FORGE_PLATFORM=azuredevops \
+    bash "$PORT" list_proposals --state sideways
+  [ "$status" -eq 64 ]
+}
+
+# ---------------------------------------------------------------------------
 # REQ-488: state the target branch before proposing
 # ---------------------------------------------------------------------------
 

@@ -75,7 +75,7 @@ _mock_state_path() {
 _mock_seed() {
   cat <<'JSON'
 {
-  "contract_version": "1.2.0",
+  "contract_version": "1.3.0",
   "account": { "plan": "team", "visibility": "private" },
   "settings": {
     "allow_squash_merge": true,
@@ -327,7 +327,8 @@ _mockapi_propose_change() {
     .proposals[$id] = {
       id: $id, title: $t, source_branch: $s, target_branch: $b,
       state: "open", url: ("mock://proposal/" + $id), body: $body,
-      checks: .seed_checks, reviews: .seed_reviews, strategy: null
+      checks: .seed_checks, reviews: .seed_reviews, strategy: null,
+      is_cross_repository: false, updated_at: (now | todate), merged_at: null
     }
     | .next_id = (.next_id + 1)' \
     --arg id "$id" --arg t "$title" --arg s "$branch" --arg b "$base" --arg body "$body" || return 1
@@ -345,6 +346,27 @@ _mockapi_proposal() {
     return 1
   fi
   _mock_jq --arg id "$id" '.proposals[$id]'
+}
+
+# _mockapi_list_proposals <state> <merged-since> <limit> — the simulated
+# platform's pull-request list. "open" is every proposal not yet merged or
+# closed (an enqueued one is still open, as on a real host); "merged" is filtered
+# by merge date when one is given. Newest first, and ONE MORE than the limit, so
+# the adapter can tell "there were more" from "there were exactly this many".
+# A record a test seeds into .proposals carries the fields this reads: id,
+# title, url, source_branch, state, merged_at, updated_at, is_cross_repository
+# and checks.
+_mockapi_list_proposals() {
+  _mockapi_auth || return $?
+  local state="$1" since="$2" limit="$3"
+  _mockapi_record list_proposals "state=$state since=${since:-none} limit=$limit"
+  _mock_jq --arg st "$state" --arg since "$since" --argjson n "$((limit + 1))" '
+    [ .proposals[]
+      | select(if $st == "merged"
+               then .state == "merged" and ($since == "" or ((.merged_at // "") | tostring) >= $since)
+               else (.state == "open" or .state == "enqueued" or .state == "draft") end) ]
+    | sort_by(if $st == "merged" then (.merged_at // "") else (.id | tonumber) end) | reverse
+    | .[:$n]'
 }
 
 # -----------------------------------------------------------------------------
@@ -507,7 +529,9 @@ _mockapi_land_locked() {
   fi
   local new_state="merged"
   [ "$enqueue" = "1" ] && new_state="enqueued"
-  _mock_update '.proposals[$id].state = $st | .proposals[$id].strategy = $s' \
+  _mock_update '.proposals[$id].state = $st | .proposals[$id].strategy = $s
+                | .proposals[$id].updated_at = (now | todate)
+                | if $st == "merged" then .proposals[$id].merged_at = (now | todate) else . end' \
     --arg id "$id" --arg st "$new_state" --arg s "$strategy" || return 1
   # A merge MOVES the target branch. An enqueue does not: the change is sitting
   # in the platform's queue, and a simulated platform that advanced the branch
@@ -606,6 +630,26 @@ _adapter_get_reviews() {
                  elif ($r | map(select(.verdict == "approved")) | length) > 0          then "approved"
                  else "pending" end),
        reviews: $r}'
+}
+
+# _adapter_list_proposals — derived from the simulated platform's list. Its
+# records already carry per-check verdicts in the contract's vocabulary; the
+# aggregate verdict is the port's.
+_adapter_list_proposals() {
+  _mock_guard_identity || return $?
+  local state="$1" since="$2" limit="$3"
+  _mock_init || return 1
+  _mock_nowrite && { _forge_nowrite_read_refusal list_proposals; return $?; }
+  local raw rc=0
+  raw="$(_mockapi_list_proposals "$state" "$since" "$limit")" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  jq --argjson limit "$limit" '
+    {truncated: (length > $limit),
+     proposals: [.[:$limit][] | {number: (.id | tonumber), title, url,
+                  merged_at: (.merged_at // null), updated_at: (.updated_at // null),
+                  head_ref: .source_branch,
+                  is_cross_repository: (.is_cross_repository // false),
+                  check_runs: (.checks // [])}]}' <<<"$raw"
 }
 
 _adapter_land_proposal() {

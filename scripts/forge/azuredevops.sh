@@ -376,6 +376,24 @@ _adapter_get_reviews() {
        reviews: $r}' <<<"$out"
 }
 
+# _adapter_list_proposals — the reserved "not supported on this platform"
+# outcome, declared rather than omitted so the reason travels with it.
+#
+# Not implemented because no single read answers what the contract asks for:
+# `az repos pr list` carries no check results (the verdict is a separate,
+# org-scoped `az repos pr policy list` per pull request, each needing the scope
+# assertion every other read here makes), and it has no merged-since filter (a
+# date window would be pages read and filtered client-side, with truncation
+# then a property of the paging rather than of the platform's answer). Doing
+# that safely is its own story, not a side effect of this one. Nothing is asked
+# of the platform, so the answer is the same with or without an identity.
+_adapter_list_proposals() {
+  echo "ERROR: Adapter 'azuredevops' does not implement list_proposals — not supported on this platform" >&2
+  echo "       (Azure DevOps reports check results per pull request, not in a list, and has no" >&2
+  echo "        merged-since filter; see docs/forge-port.md § list_proposals)" >&2
+  return 2
+}
+
 _adapter_land_proposal() {
   _faz_guard || return $?
   local id="$1" strategy="$2" enqueue="$3"

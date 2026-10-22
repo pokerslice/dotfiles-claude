@@ -276,6 +276,51 @@ _adapter_get_reviews() {
        reviews: $r}' <<<"$out"
 }
 
+# _adapter_list_proposals <state> <merged-since> <limit> — a READ: `gh pr list`
+# and nothing else, so it needs no authority beyond reading pull requests.
+#
+# One more than the limit is asked for, so "the platform had more" is a fact the
+# answer carries rather than a guess from "exactly the limit came back".
+#
+# Per-check states come from the statusCheckRollup gh reports for each pull
+# request, in two vocabularies: a check run's conclusion (status while it runs)
+# and a commit status's state. They are translated as get_checks translates
+# gh's buckets — success passing; skipped/neutral skipped; still running
+# pending; anything that ended any other way failing — and STARTUP_FAILURE,
+# ACTION_REQUIRED and STALE are named as failing because none of them is a pass
+# and a check that never ran is not one either. The aggregate is the port's.
+_adapter_list_proposals() {
+  _fgh_guard || return $?
+  local state="$1" since="$2" limit="$3"
+  _fgh_nowrite && { _forge_nowrite_read_refusal list_proposals; return $?; }
+  local args=(pr list --repo "$(_fgh_slug)" --state "$state")
+  [ -n "$since" ] && args+=(--search "merged:>=${since}")
+  local fields="number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository,statusCheckRollup"
+  args+=(--limit "$((limit + 1))" --json "$fields")
+  local out rc=0
+  out="$(gh "${args[@]}" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] || ! jq -e 'type == "array"' <<<"$out" >/dev/null 2>&1; then
+    echo "ERROR: could not list $state proposals in $(_fgh_slug) (exit $rc): $(head -n 5 <<<"$out")" >&2
+    return 1
+  fi
+  jq --argjson limit "$limit" '
+    def verdict: ((.conclusion // "") | tostring | ascii_upcase) as $c
+      | ((.state // "") | tostring | ascii_upcase) as $s
+      | ((.status // "") | tostring | ascii_upcase) as $st
+      | (if $c != "" then $c elif $s != "" then $s else $st end) as $v
+      | if   $v == "SUCCESS"                          then "passing"
+        elif $v == "SKIPPED" or $v == "NEUTRAL"       then "skipped"
+        elif $v == "FAILURE" or $v == "ERROR" or $v == "CANCELLED" or $v == "TIMED_OUT"
+             or $v == "STARTUP_FAILURE" or $v == "ACTION_REQUIRED" or $v == "STALE" then "failing"
+        else "pending" end;
+    {truncated: (length > $limit),
+     proposals: [.[:$limit][] | {number, title, url,
+                  merged_at: .mergedAt, updated_at: .updatedAt,
+                  head_ref: .headRefName, is_cross_repository: .isCrossRepository,
+                  check_runs: [(.statusCheckRollup // [])[]
+                               | {name: ((.name // .context // "check") | tostring), verdict: verdict}]}]}' <<<"$out"
+}
+
 _adapter_land_proposal() {
   _fgh_guard || return $?
   local id="$1" strategy="$2" enqueue="$3"
