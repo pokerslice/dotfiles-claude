@@ -1454,10 +1454,18 @@ _adapter_list_items() {
 
   # The batch GET accepts at most 200 ids per request (more → HTTP 500), so the
   # WIQL id list is split into comma-joined chunks of <=200, one per line, in
-  # WIQL order (AB#798/AB#799).
+  # WIQL order (AB#798/AB#799). The ids are spliced into the request URL, so
+  # every one must be a plain positive integer; anything else (or an answer
+  # that is not JSON) is FAILED, never filtered out or "cleaned up".
   local max_ids=200
-  local chunks; chunks="$(printf '%s' "$qresp" | jq -r --argjson n "$max_ids" \
-    '[.workItems[]?.id] | . as $a | range(0; length; $n) | $a[.:(. + $n)] | join(",")')"
+  local chunks
+  if ! chunks="$(printf '%s' "$qresp" | jq -r --argjson n "$max_ids" '
+      [.workItems[]?.id]
+      | if all(.[]; type == "number" and . >= 1 and . == floor and . < 1e12) then . else error("non-numeric id") end
+      | map(tostring) | . as $a | range(0; length; $n) | $a[.:(. + $n)] | join(",")' 2>/dev/null)"; then
+    echo "  ERROR: list_items — the WIQL answer is not a list of numeric work-item ids; refusing to build a batch request from it" >&2
+    return 2
+  fi
   [ -z "$chunks" ] && { echo '[]'; return 0; }   # covers DRY-RUN (empty) and no matches
 
   local -a chunk_list=()
@@ -1468,14 +1476,24 @@ _adapter_list_items() {
 
   # Each chunk's projection is appended to $acc; nothing reaches stdout until
   # every chunk succeeded, so a failing chunk fails the whole op (no partial result).
+  # A 200 answer is a chunk only when it is ONE JSON object whose .value is an
+  # array holding exactly as many items as the chunk asked for: an empty body,
+  # `{}`, a missing .value or a short one would otherwise read as fewer items.
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
-  local f acc rc2 chunk batch_url
+  local f acc rc2 chunk batch_url want
   f="$(mktemp)"; acc="$(mktemp)"; trap 'rm -f "${f:-}" "${acc:-}"' RETURN
   for chunk in "${chunk_list[@]}"; do
     batch_url="${azdo_base_url}/wit/workitems?ids=${chunk}&fields=System.Id,System.Title,System.State&api-version=${AZDO_API_VERSION}"
     rc2=0
     http_get "$batch_url" "$f" "list_items batch get" || rc2=$?
     [ "$rc2" -ne 0 ] && return "$rc2"
+    want="$(printf '%s' "$chunk" | tr ',' '\n' | wc -l | tr -d ' ')"; want=$((want + 1))
+    if ! jq -s -e --argjson n "$want" \
+        'length == 1 and (.[0] | type == "object" and (.value | type == "array") and (.value | length) == $n)' \
+        "$f" >/dev/null 2>&1; then
+      echo "  ERROR: list_items batch get — the board's answer is not a batch of the $want work items asked for (empty, not an object, no .value array, or a short one); refusing to report a partial list" >&2
+      return 2
+    fi
     jq -c '[.value[]? | {id: .id, title: .fields["System.Title"], state: .fields["System.State"]}]' "$f" >>"$acc" || {
       echo "  ERROR: list_items batch get — the board's answer is not a work-item batch; refusing to report a partial list" >&2
       return 2
