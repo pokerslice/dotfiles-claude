@@ -2,6 +2,10 @@
 # Platform-neutral list_items + delete_item across both board adapters.
 # These close the refinement gap where match (WIQL) and retire (az boards) were
 # AzDO-locked. Hermetic: dry-run on both platforms — no network/gh/az mutations.
+# The AzDO list_items batching tests (AB#798/AB#799) run the LIVE path against a
+# curl stub on PATH — still no network.
+bats_require_minimum_version 1.5.0
+
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
@@ -60,6 +64,101 @@ teardown() { rm -f "${GH_CFG:-}" "${AZ_CFG:-}"; }
     'source scripts/boards/port.sh; list_items Story Active'
   [ "$status" -eq 0 ]
   grep -qE '\[\]' <<<"$output"
+}
+
+# ---- Azure DevOps list_items batching (AB#798, AB#799) ----
+# The workitems batch GET accepts at most 200 ids; list_items must chunk the
+# WIQL id list. The curl stub answers the WIQL POST with STUB_N ids in a
+# DESCENDING (non-sorted) order, logs every batch-GET URL to $STUB_LOG, and
+# answers batch call number STUB_FAIL_CALL with HTTP 500.
+_azdo_live_stub() {
+  STUBDIR="${BATS_TEST_TMPDIR}/stub"; mkdir -p "$STUBDIR"
+  STUB_LOG="${BATS_TEST_TMPDIR}/batch-urls.log"; : >"$STUB_LOG"
+  cat >"$STUBDIR/curl" <<'SH'
+#!/bin/bash
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+url="${*: -1}"
+case "$url" in
+  */wit/wiql\?*)
+    jq -n --argjson n "$STUB_N" '{workItems: [range(0; $n) | {id: (5000 - .)}]}' >"$out"
+    printf '200' ;;
+  */wit/workitems\?ids=*)
+    printf '%s\n' "$url" >>"$STUB_LOG"
+    call="$(wc -l <"$STUB_LOG" | tr -d ' ')"
+    if [ "$call" = "${STUB_FAIL_CALL:-0}" ]; then
+      echo '{"message":"too many ids"}' >"$out"; printf '500'; exit 0
+    fi
+    ids="${url#*ids=}"; ids="${ids%%&*}"
+    jq -n --arg ids "$ids" '{value: ($ids | split(",") | map({id: tonumber, fields: {"System.Title": ("T" + .), "System.State": "New"}}))}' >"$out"
+    printf '200' ;;
+  *) printf '404' ;;
+esac
+SH
+  chmod +x "$STUBDIR/curl"
+  printf '#!/bin/bash\nexit 1\n' >"$STUBDIR/az"; chmod +x "$STUBDIR/az"
+}
+
+# _azdo_live_list <n_ids> [fail_call] — LIVE (PAT-mode) list_items against the stub.
+_azdo_live_list() {
+  run --separate-stderr env PATH="$STUBDIR:$PATH" BOARD_CONFIG="$AZ_CFG" \
+    AZDO_DISABLE_AAD=1 AZURE_DEVOPS_EXT_PAT=dummy \
+    STUB_N="$1" STUB_FAIL_CALL="${2:-0}" STUB_LOG="$STUB_LOG" bash -c \
+    'source scripts/boards/port.sh; list_items Story'
+}
+
+# _batch_sizes — one line per logged batch GET: the number of ids it carried.
+_batch_sizes() {
+  awk -F'ids=' '{split($2, q, "&"); print split(q[1], x, ",")}' "$STUB_LOG"
+}
+
+@test "azdo: list_items with 201 ids issues two batch GETs (200 + 1) and keeps WIQL order (AB#798)" {
+  _azdo_live_stub
+  _azdo_live_list 201
+  [ "$status" -eq 0 ]
+  local listed="$output"
+  run _batch_sizes
+  [ "$status" -eq 0 ]
+  [ "$output" = $'200\n1' ]
+  run jq -r 'length' <<<"$listed"
+  [ "$status" -eq 0 ]
+  [ "$output" = "201" ]
+  # WIQL order (5000, 4999, ..., 4800) survives the chunk concatenation.
+  run jq -r '[.[].id] == [range(0; 201) | 5000 - .]' <<<"$listed"
+  [ "$status" -eq 0 ]
+  [ "$output" = "true" ]
+}
+
+@test "azdo: list_items with exactly 200 ids issues ONE batch GET (AB#798)" {
+  _azdo_live_stub
+  _azdo_live_list 200
+  [ "$status" -eq 0 ]
+  local listed="$output"
+  run _batch_sizes
+  [ "$status" -eq 0 ]
+  [ "$output" = "200" ]
+  run jq -r 'length' <<<"$listed"
+  [ "$status" -eq 0 ]
+  [ "$output" = "200" ]
+}
+
+@test "azdo: list_items fails the whole op when the second chunk fails — no partial output (AB#798)" {
+  _azdo_live_stub
+  _azdo_live_list 201 2
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+  grep -qF 'list_items batch get returned 500 (server error)' <<<"$stderr"
+  run _batch_sizes
+  [ "$status" -eq 0 ]
+  [ "$output" = $'200\n1' ]   # the first chunk DID succeed — its items were still withheld
+}
+
+@test "azdo: list_items with 0 ids prints [] and issues no batch GET (AB#798)" {
+  _azdo_live_stub
+  _azdo_live_list 0
+  [ "$status" -eq 0 ]
+  [ "$output" = "[]" ]
+  [ ! -s "$STUB_LOG" ]
 }
 
 @test "azdo: delete_item soft-deletes to recycle bin by default (dry-run)" {

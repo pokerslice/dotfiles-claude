@@ -1452,15 +1452,36 @@ _adapter_list_items() {
   qresp="$(_adapter_query "$wiql")" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
 
-  local ids; ids="$(printf '%s' "$qresp" | jq -r '[.workItems[]?.id] | join(",")')"
-  [ -z "$ids" ] && { echo '[]'; return 0; }   # covers DRY-RUN (empty) and no matches
+  # The batch GET accepts at most 200 ids per request (more → HTTP 500), so the
+  # WIQL id list is split into comma-joined chunks of <=200, one per line, in
+  # WIQL order (AB#798/AB#799).
+  local max_ids=200
+  local chunks; chunks="$(printf '%s' "$qresp" | jq -r --argjson n "$max_ids" \
+    '[.workItems[]?.id] | . as $a | range(0; length; $n) | $a[.:(. + $n)] | join(",")')"
+  [ -z "$chunks" ] && { echo '[]'; return 0; }   # covers DRY-RUN (empty) and no matches
 
+  local -a chunk_list=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && chunk_list+=("$line")
+  done <<<"$chunks"
+
+  # Each chunk's projection is appended to $acc; nothing reaches stdout until
+  # every chunk succeeded, so a failing chunk fails the whole op (no partial result).
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
-  local batch_url="${azdo_base_url}/wit/workitems?ids=${ids}&fields=System.Id,System.Title,System.State&api-version=${AZDO_API_VERSION}"
-  local f rc2=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
-  http_get "$batch_url" "$f" "list_items batch get" || rc2=$?
-  [ "$rc2" -ne 0 ] && return "$rc2"
-  jq -c '[.value[]? | {id: .id, title: .fields["System.Title"], state: .fields["System.State"]}]' "$f"
+  local f acc rc2 chunk batch_url
+  f="$(mktemp)"; acc="$(mktemp)"; trap 'rm -f "${f:-}" "${acc:-}"' RETURN
+  for chunk in "${chunk_list[@]}"; do
+    batch_url="${azdo_base_url}/wit/workitems?ids=${chunk}&fields=System.Id,System.Title,System.State&api-version=${AZDO_API_VERSION}"
+    rc2=0
+    http_get "$batch_url" "$f" "list_items batch get" || rc2=$?
+    [ "$rc2" -ne 0 ] && return "$rc2"
+    jq -c '[.value[]? | {id: .id, title: .fields["System.Title"], state: .fields["System.State"]}]' "$f" >>"$acc" || {
+      echo "  ERROR: list_items batch get — the board's answer is not a work-item batch; refusing to report a partial list" >&2
+      return 2
+    }
+  done
+  jq -s -c 'add // []' "$acc"
 }
 
 # _adapter_delete_item <id> [--destroy] — retire an item the plan dropped.
