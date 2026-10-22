@@ -758,3 +758,56 @@ assert_hookspath_value_is_ours() {
   run hookspath_is_ours "$(cd -P "$REPO_DIR" && pwd)/scripts/git-hooks"
   [ "$status" -eq 0 ]
 }
+
+@test "AB#706: a ~/-prefixed core.hooksPath that resolves to the repo's scripts/git-hooks is ours" {
+  make_scratch_repo
+  # The scratch repo is $SCRATCH_PARENT/repo, so with HOME there "~/repo/..."
+  # names the repo's own hooks dir. git expands the leading ~/ itself.
+  export HOME="$SCRATCH_PARENT"
+  assert_hookspath_value_is_ours "$SCRATCH_REPO/scripts/install.sh" "~/repo/scripts/git-hooks"
+}
+
+@test "AB#706: a spelling of the same directory containing spaces (via a symlink) is ours" {
+  make_scratch_repo
+  local link="$SCRATCH_PARENT/my linked repo"
+  ln -s "$SCRATCH_REPO" "$link"
+  assert_hookspath_value_is_ours "$SCRATCH_REPO/scripts/install.sh" "$link/scripts/git-hooks"
+  assert_hookspath_value_is_ours "$link/scripts/install.sh" "$link/scripts/git-hooks/"
+}
+
+@test "AB#706: --dry-run with a differently spelled same-directory core.hooksPath changes nothing" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local abs="$SCRATCH_REPO/scripts/git-hooks"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$abs"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"resolve by hand"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$output" = "$abs" ]
+}
+
+@test "AB#706: a symlink to a DIFFERENT directory holding a real hook still fails resolve-by-hand" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local other="$SCRATCH_PARENT/elsewhere"
+  mkdir -p "$other"
+  printf '#!/bin/sh\nexit 0\n' > "$other/pre-commit"; chmod +x "$other/pre-commit"
+  local link="$SCRATCH_PARENT/hooks-link"
+  ln -s "$other" "$link"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$link"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: core.hooksPath is '$link'"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"holds a real hook"*"resolve by hand"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$output" = "$link" ]
+}
