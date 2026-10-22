@@ -2214,6 +2214,8 @@ forge_access_allow=()
 # grows an operation for them.
 forge_access_out_of_scope=(
   ".github/workflows/release.yml"               # `gh release create` — the contract (v1.0.0) has no release operation
+  # DEFERRED: AB#800 — temporary: delete this entry when AB#800 adds list_proposals to the forge port.
+  "home/skills/external-status/collect.sh"      # `gh pr list` — the forge port has no operation that lists proposals, so the skill reads PR lists with gh directly
 )
 forge_access=0
 forge_allow_hit=()

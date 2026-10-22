@@ -59,9 +59,9 @@
 # DIRECT FORGE READ. The two pull-request lists call gh directly: the forge
 # port's contract (docs/forge-port.md) has no operation that lists proposals,
 # so there is nothing to route them through. They are spelled `gh pr list` so
-# validate-config.sh's forge-access scan sees them; it fails this file until the
-# port grows a list operation or the scan records the gap as out of scope.
-# Which of the two it is stays open on AB#798: either needs files outside it.
+# validate-config.sh's forge-access scan sees them; the scan lists this file in
+# forge_access_out_of_scope until the port grows that operation (see the
+# DEFERRED breadcrumb at gh() below).
 #
 # Exit codes:
 #   0   snapshot written to --out
@@ -104,6 +104,7 @@ for f in load-config.sh load-process.sh; do
   [ -f "$boards_dir/$f" ] || die 65 "the board port's $f is missing beside it"
 done
 GH="${EXTERNAL_STATUS_GH:-gh}"
+# DEFERRED: AB#800 — the forge port has no list_proposals; route the two `gh pr list` reads through it and drop this file from validate-config.sh's forge_access_out_of_scope.
 # shellcheck disable=SC2329  # called below; the override is for tests
 gh() { command "$GH" "$@"; }
 
