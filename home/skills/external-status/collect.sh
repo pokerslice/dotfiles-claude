@@ -28,9 +28,9 @@
 # coordinates from board.env, both through the port's OWN loaders
 # (load-config.sh, load-process.sh), so this asks the board for exactly what
 # the port would and never sources board.env or forge.env itself. Forge reads
-# are `gh` pull-request lists against forge.env's repository (see DIRECT FORGE
-# READ below). Nothing is written anywhere but the snapshot and a private
-# temporary directory.
+# are the forge port's `list_proposals` (docs/forge-port.md), see FORGE READS
+# below; this file calls no vendor CLI. Nothing is written anywhere but the
+# snapshot and a private temporary directory.
 #   * The mock board gets BOARD_DRY_RUN=1, as scripts/governance-promotion.sh
 #     does: its one write-on-read (upgrading an older board's vocabulary) then
 #     happens in memory only. A live adapter never gets it — its list reads
@@ -95,19 +95,19 @@
 # same reason.
 #   EXTERNAL_STATUS_BOARD  the board port to source (default: the projected
 #                          ~/.claude/boards/port.sh). Its directory must hold
-#                          the port's load-config.sh and load-process.sh; the
-#                          forge loader is looked for at <that dir>/../forge/.
-#   EXTERNAL_STATUS_GH     the gh executable (default: gh on PATH)
+#                          the port's load-config.sh and load-process.sh.
+#   EXTERNAL_STATUS_FORGE  the forge port to run (default: the projected
+#                          ~/.claude/forge/port.sh). Its directory must hold
+#                          the port's load-config.sh, which reads forge.env.
 #
-# DIRECT FORGE READ. The two pull-request lists call gh directly: the forge
-# port's contract (docs/forge-port.md) has no operation that lists proposals,
-# so there is nothing to route them through. They are spelled `gh pr list` so
-# validate-config.sh's forge-access scan sees them; the scan allowlists this
-# file (TRANSITIONAL, AB#800) and fails on any other gh subcommand in it (see
-# the DEFERRED breadcrumb at gh() below). Merged PRs are read by merge date
-# (the six weeks the page shows) rather than by creation order, PRs from forks
-# (isCrossRepository) are dropped, and a list that reaches its --limit is
-# carried as truncated so the page can say so.
+# FORGE READS. The two pull-request lists are `list_proposals` through the forge
+# port, run in the project repository: merged ones by merge date (the six weeks
+# the page shows, --merged-since) and open ones with each one's check verdict,
+# which the port computes. The port says whether a list was truncated (more than
+# --limit), and that is carried so the page can say so. PRs from forks
+# (is_cross_repository, which must be a boolean) are dropped. Any port failure
+# stops the run (65); a port exit 2 — the forge platform cannot list proposals
+# — stops it with exit 2, naming the op and the platform.
 #
 # Progress goes to stderr, one `collect.sh:` line per phase with its counts.
 #
@@ -115,7 +115,9 @@
 #   0   snapshot written to --out
 #   2   the board adapter does not support a read this needs (port exit 2 —
 #       UNSUPPORTED; on a legacy-exit2 adapter also any failure: read the
-#       `port:` lines above the message). The op and the platform are named.
+#       `port:` lines above the message), or the forge adapter does not support
+#       list_proposals (forge port exit 2, which is never a failure; the
+#       `forge:` lines say why). The op and the platform are named.
 #       No snapshot.
 #   64  usage error
 #   65  configuration, an unreachable or DRY-RUN board, an empty board, an
@@ -154,7 +156,7 @@ out_dir="$(dirname -- "$out")"
 rm -f -- "$out" || die 65 "the previous snapshot at --out could not be removed"
 command -v jq >/dev/null 2>&1 || die 65 "jq is required"
 
-for ov in EXTERNAL_STATUS_BOARD EXTERNAL_STATUS_GH FORGE_CONFIG; do
+for ov in EXTERNAL_STATUS_BOARD EXTERNAL_STATUS_FORGE FORGE_CONFIG; do
   if [ -n "${!ov:-}" ]; then
     case "${!ov}" in /*) ;; *) die 65 "$ov must be an absolute path" ;; esac
   fi
@@ -169,7 +171,11 @@ boards_dir="$(cd -P -- "$(dirname -- "$port")" && pwd -P)" || die 65 "the board 
 for lf in load-config.sh load-process.sh; do
   [ -f "$boards_dir/$lf" ] || die 65 "the board port's $lf is missing beside it"
 done
-GH="${EXTERNAL_STATUS_GH:-gh}"
+# The forge port is RUN (`bash port.sh list_proposals`), never sourced: two
+# reads need no shared identity, and a run cannot replace this file's functions.
+# An explicit override must exist; the default may be absent (no PRs, a note).
+forge_port="${EXTERNAL_STATUS_FORGE:-$HOME/.claude/forge/port.sh}"
+[ -z "${EXTERNAL_STATUS_FORGE:-}" ] || [ -f "$forge_port" ] || die 65 "the forge port named by EXTERNAL_STATUS_FORGE is missing: $forge_port"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/external-status.XXXXXX")" || die 65 "cannot create a temporary directory"
 work="$(cd -P -- "$work" && pwd -P)" || die 65 "the temporary directory could not be entered"
@@ -447,19 +453,43 @@ if [ "$reader_rc" -ne 0 ]; then
 fi
 
 # --- forge ---------------------------------------------------------------------
-# forge.env through the forge port's own loader. No forge.env: PRs are not read
-# and the page says so. A forge.env that does not load is a config error.
-# DEFERRED: AB#800 — the forge port has no list_proposals; route the two `gh pr list` reads through it and drop this file from validate-config.sh's forge_access_allow.
-# shellcheck disable=SC2329  # called below; the override is for tests
-gh() { command "$GH" "$@"; }
+# forge.env through the forge port's own loader (beside the port), and both
+# pull-request lists through the port's list_proposals, run in the project
+# repository. No forge.env, or no installed forge port: PRs are not read and the
+# page says so. A forge.env that does not load is a config error.
+# forge_list <state> <limit> [<merged-since>] -> the port's document in
+# $work/forge-<state>.json. Run in THIS shell (not in a command substitution),
+# so its die ends the run. A port exit 2 is the platform's "not supported"
+# (exit 2, op and platform named); any other failure is an unreadable forge
+# (65). Never a partial list.
+forge_list() {
+  local fl_state="$1" fl_limit="$2" fl_since="${3:-}" fl_rc=0 fl_doc
+  local fl_args=(list_proposals --state "$fl_state" --limit "$fl_limit")
+  [ -z "$fl_since" ] || fl_args+=(--merged-since "$fl_since")
+  fl_doc="$(cd "$top" && bash "$forge_port" "${fl_args[@]}" </dev/null 2>"$work/forge.err")" || fl_rc=$?
+  case "$fl_rc" in
+    0) ;;
+    2) sed 's/^/  forge: /' "$work/forge.err" | head -5 >&2
+       die 2 "the '$forge_platform' forge adapter does not support list_proposals (port exit 2: not supported on this platform)" ;;
+    *) sed 's/^/  forge: /' "$work/forge.err" | head -5 >&2
+       die 65 "$fl_state pull requests could not be read: list_proposals failed on forge platform '$forge_platform' (port exit $fl_rc)" ;;
+  esac
+  jq -e 'type == "object" and (.truncated | type) == "boolean" and (.proposals | type) == "array"
+         and all(.proposals[]; type == "object" and (.number | type) == "number"
+                 and (.is_cross_repository | type) == "boolean"
+                 and (.checks | IN("passing", "failing", "pending", "none")))' <<<"$fl_doc" >/dev/null 2>&1 \
+    || die 65 "the forge port did not answer a list_proposals document of $fl_state pull requests (each with a number, a boolean is_cross_repository and a checks verdict)"
+  printf '%s\n' "$fl_doc" >"$work/forge-$fl_state.json" || die 65 "the $fl_state pull requests could not be kept"
+}
 forge_platform="" repo_url="" merged='[]' open='[]' forge_note="" merged_trunc=false open_trunc=false
 merged_limit=1000 open_limit=200 window_days=42
-forge_loader="$boards_dir/../forge/load-config.sh"
+forge_dir="$(dirname -- "$forge_port")"
+forge_loader="$forge_dir/load-config.sh"
 forge_cfg="${FORGE_CONFIG:-$top/forge.env}"
 if [ ! -f "$forge_cfg" ]; then
   forge_note="no forge.env: pull requests were not read"
-elif [ ! -f "$forge_loader" ]; then
-  forge_note="the forge port's loader is not installed: pull requests were not read"
+elif [ ! -f "$forge_port" ] || [ ! -f "$forge_loader" ]; then
+  forge_note="the forge port is not installed: pull requests were not read"
 else
   ffields=()
   # shellcheck disable=SC2016  # the inner script expands its OWN variables
@@ -472,29 +502,30 @@ else
     die 65 "forge.env could not be loaded through the forge port's loader"
   fi
   forge_platform="${ffields[0]}"
+  [[ "$forge_platform" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 65 "forge.env names a FORGE_PLATFORM that is not an adapter name"
+  # The repository URL is only a display base for PR links (GitHub's form);
+  # on any other forge PR numbers render as text.
+  forge_where="forge '$forge_platform'"
   if [ "$forge_platform" = github ]; then
     fo="${ffields[1]}" fr="${ffields[2]}"
     [[ "$fo/$fr" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die 65 "forge.env names a GitHub owner/repo that is not a plain name"
     repo_url="https://github.com/$fo/$fr"
-    command -v "$GH" >/dev/null 2>&1 || die 65 "gh is required to read pull requests from GitHub"
-    msince="$(jq -rn --argjson d "$window_days" 'now - ($d * 86400) | strftime("%Y-%m-%d")')"
-    progress "forge: reading pull requests merged since $msince and open ones from $fo/$fr"
-    merged="$(gh pr list --repo "$fo/$fr" --state merged --search "merged:>=$msince" --limit "$merged_limit" \
-      --json number,title,mergedAt,url,headRefName,isCrossRepository </dev/null 2>"$work/gh.err")" \
-      || { sed 's/^/  gh: /' "$work/gh.err" | head -5 >&2; die 65 "merged pull requests could not be read from $fo/$fr"; }
-    open="$(gh pr list --repo "$fo/$fr" --state open --limit "$open_limit" \
-      --json number,title,url,headRefName,isCrossRepository,statusCheckRollup </dev/null 2>"$work/gh.err")" \
-      || { sed 's/^/  gh: /' "$work/gh.err" | head -5 >&2; die 65 "open pull requests could not be read from $fo/$fr"; }
-    for kind in merged open; do
-      jq -e 'type == "array" and all(.[]; (.number | type) == "number" and (.isCrossRepository | type) == "boolean")' \
-        <<<"${!kind}" >/dev/null 2>&1 \
-        || die 65 "gh did not answer a JSON array of $kind pull requests (each with a number and isCrossRepository)"
-    done
-    [ "$(jq 'length' <<<"$merged")" -lt "$merged_limit" ] || merged_trunc=true
-    [ "$(jq 'length' <<<"$open")" -lt "$open_limit" ] || open_trunc=true
-  else
-    forge_note="forge '$forge_platform' is not GitHub: pull requests were not read"
+    forge_where="$fo/$fr"
   fi
+  msince="$(jq -rn --argjson d "$window_days" 'now - ($d * 86400) | strftime("%Y-%m-%d")')"
+  progress "forge: reading pull requests merged since $msince and open ones from $forge_where"
+  forge_list merged "$merged_limit" "$msince"
+  forge_list open "$open_limit"
+  # In the snapshot's (unchanged) vocabulary; forks are dropped at assembly.
+  merged="$(jq -c '[.proposals[] | {number, title, mergedAt: .merged_at, url, headRefName: .head_ref,
+                     isCrossRepository: .is_cross_repository}]' "$work/forge-merged.json")" \
+    || die 65 "the merged pull requests could not be projected"
+  open="$(jq -c '[.proposals[] | {number, title, url, headRefName: .head_ref,
+                   isCrossRepository: .is_cross_repository, checks}]' "$work/forge-open.json")" \
+    || die 65 "the open pull requests could not be projected"
+  merged_trunc="$(jq -r '.truncated' "$work/forge-merged.json")" || die 65 "the merged pull requests could not be projected"
+  open_trunc="$(jq -r '.truncated' "$work/forge-open.json")" || die 65 "the open pull requests could not be projected"
+  progress "forge: $(jq 'length' <<<"$merged") merged (truncated: $merged_trunc), $(jq 'length' <<<"$open") open (truncated: $open_trunc)"
 fi
 [ -z "$forge_note" ] || echo "collect.sh: note: $forge_note" >&2
 
@@ -623,13 +654,7 @@ jq -n \
           prs: ([.[].prs[]] | unique)}))})
       | sort_by(.started) | reverse) as $allb
   | ($at | fromdateiso8601 - $window * 86400) as $since
-  | def checks_of: [.statusCheckRollup[]? | (.conclusion // .state // .status // "PENDING") | tostring | ascii_upcase]
-        | if length == 0 then "none"
-          elif any(. == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT"
-                   or . == "STARTUP_FAILURE" or . == "ACTION_REQUIRED" or . == "STALE") then "failing"
-          elif all(. == "SUCCESS" or . == "SKIPPED" or . == "NEUTRAL") then "passing"
-          else "pending" end;
-  {
+  | {
     generated_at: $at,
     board: {platform: $platform, component: ($component | nn), item_url_base: ($item_url_base | nn),
             types: {epic: $epic, feature: $feature, story: $story}},
@@ -652,7 +677,7 @@ jq -n \
       | map(select((.mergedAt | type) == "string" and ((.mergedAt | sub("\\.[0-9]+"; "") | fromdateiso8601) >= $since)))
       | sort_by(.mergedAt) | reverse),
     open_prs: ($open[0] | map(select(.isCrossRepository == false))
-      | map({number, title: (.title // "" | tostring), headRefName: (.headRefName // "" | tostring), checks: checks_of}))
+      | map({number, title: (.title // "" | tostring), headRefName: (.headRefName // "" | tostring), checks}))
   }' >"$tmp_out" || die 65 "the snapshot could not be assembled"
 mv -f "$tmp_out" "$out" || die 65 "the snapshot could not be moved into place"
 tmp_out=""
