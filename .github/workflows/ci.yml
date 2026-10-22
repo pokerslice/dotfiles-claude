@@ -22,7 +22,9 @@ jobs:
       # it. AB#774 was first misdiagnosed as bash 5.3 from the runner
       # provisioner's version rather than the image's; the real cause was
       # ubuntu-26.04's uutils mkdir. Diagnostic only -- every probe is guarded
-      # so it can never fail the job. Order is pinned by tests/harness/ci-runner-pin.bats.
+      # so it can never fail the job. The bats that runs the suites is printed
+      # by "Toolchain fingerprint (pinned bats)" once it is installed. Order and
+      # behaviour are pinned by tests/harness/ci-runner-pin.bats.
       - name: Toolchain fingerprint
         run: |
           grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release || true
@@ -30,7 +32,6 @@ jobs:
           bash --version | head -1 || true
           mkdir --version | head -1 || true   # GNU coreutils vs uutils
           jq --version || true
-          bats --version 2>/dev/null || echo "bats: not installed yet (pinned bats is installed by a later step)"
 
       # Pin shellcheck to the version scripts/lint-shell.sh declares, so CI and
       # the local verification bar lint with the SAME tool. The runner image's
@@ -82,6 +83,14 @@ jobs:
             exit 1
           fi
           echo "$dest/bin" >> "$GITHUB_PATH"
+
+      # AB#795: the bats the suites below actually run -- printed only now,
+      # after the step above put the verified pin first on PATH (a bats bundled
+      # with the runner image would be unpinned). Diagnostic only, guarded.
+      - name: Toolchain fingerprint (pinned bats)
+        run: |
+          command -v bats || echo "bats: not on PATH"
+          bats --version || echo "bats: --version failed"
 
       # AB#540: bats --jobs needs GNU parallel (or rush) on PATH. Without it,
       # bats (seen on 1.11.0, and re-checked on the pinned 1.13.0 for AB#661) does NOT
