@@ -101,6 +101,8 @@ port() { (cd "$R" && bash "${REPO_ROOT}/scripts/boards/port.sh" "$@"); }
 #   workerfail   the real port, but every fan-out worker exits 7
 #   extra        the real port, but the fan-out records every requested read
 #                as an empty success AND one read nobody asked for
+#   itemobj      the real port, but get_item answers `{}`
+#   relobj       the real port, but get_relations answers `{}`
 stub_port() {
   rm -rf "${T}/boards"
   cp -R "${REPO_ROOT}/scripts/boards" "${T}/boards"
@@ -110,6 +112,8 @@ stub_port() {
     dryrun) body='list_items() { echo "  [DRY-RUN] Would list items (type=$1)" >&2; echo "[]"; }' ;;
     fail) body='list_items() { echo "  ERROR: board unreachable" >&2; return 3; }' ;;
     noworker) body='_es_read_stripe() { return 0; }' ;;
+    itemobj) body='get_item() { echo "{}"; }' ;;
+    relobj) body='get_relations() { echo "{}"; }' ;;
     workerfail) body='_es_read_stripe() { return 7; }' ;;
     extra) body='_es_read_stripe() {
   [ "$1" -eq 0 ] || return 0
@@ -118,7 +122,7 @@ stub_port() {
   echo 0 >"$work/get_relations/424242.rc"; return 0; }' ;;
   esac
   case "$1" in
-    noworker|workerfail|extra)
+    noworker|workerfail|extra|itemobj|relobj)
       mv "${T}/boards/port.sh" "${T}/boards/port-real.sh"
       printf '# shellcheck shell=bash\n. "${BASH_SOURCE[0]%%/*}/port-real.sh"\n%s\n' "$body" >"${T}/boards/port.sh" ;;
     *)
@@ -476,7 +480,25 @@ gh_pr() {
   [ -s "$SNAP" ]
 }
 
-@test "AB798: a relative EXTERNAL_STATUS_BOARD or EXTERNAL_STATUS_GH is refused before any read" {
+@test "AB798: a read that answers JSON of the wrong shape stops the collector with 65" {
+  local epic
+  epic="$(port create_item "$WIT_EPIC" "An epic" --field "State=New")"
+  port create_item "$WIT_STORY" "A story" --field "State=New" --parent "$epic" >/dev/null
+  stub_port itemobj
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"get_item"*"did not answer the op's documented JSON shape"* ]]
+  no_snapshot
+  stub_port relobj
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"get_relations ${epic} did not answer the op's documented JSON shape"* ]]
+  no_snapshot
+}
+
+@test "AB798: a relative EXTERNAL_STATUS_BOARD, EXTERNAL_STATUS_GH or FORGE_CONFIG is refused before any read" {
   port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
   echo '{"stale": true}' >"$SNAP"
   EXTERNAL_STATUS_BOARD="scripts/boards/port.sh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$REPO_ROOT" "$COLLECT" "$R" "$SNAP"
@@ -487,6 +509,12 @@ gh_pr() {
   EXTERNAL_STATUS_GH="bin/gh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$T" "$COLLECT" "$R" "$SNAP"
   [ "$status" -eq 65 ]
   [[ "$stderr" == *"EXTERNAL_STATUS_GH must be an absolute path"* ]]
+  no_snapshot
+  # The forge port's own override is checked for existence here and loaded
+  # in the repository: relative, it is refused too.
+  FORGE_CONFIG="forge.env" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$R" "$COLLECT" "$R" "$SNAP"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"FORGE_CONFIG must be an absolute path"* ]]
   no_snapshot
   [ ! -s "$GH_LOG" ]
 }
@@ -732,6 +760,20 @@ SH
   grep -qF '<span class="pill p-unfinished">unfinished</span>' "$PAGE"
   run grep -c 'pull/9"' "$PAGE"
   [ "$output" = "0" ]
+}
+
+@test "AB798: the PR-URL scan reads only the first 8192 characters of a comment" {
+  local epic s pad
+  epic="$(port create_item "$WIT_EPIC" "An epic" --field "State=New")"
+  s="$(port create_item "$WIT_STORY" "A story" --field "State=$DEPLOYED" --parent "$epic")"
+  port add_comment "$s" "[drain-batch] drain-20261020T101010Z-widget delivered"
+  pad="$(head -c 9000 /dev/zero | tr '\0' 'a')"
+  # inside the cap: attributed; past it: never scanned
+  port add_comment "$s" "https://github.com/acme/widget/pull/5 ${pad} https://github.com/acme/widget/pull/99"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.batches[0].items[0].prs == [5]' "$SNAP"
 }
 
 @test "AB798: a capped forge answer is carried as truncated" {

@@ -66,7 +66,7 @@ are read as data, never sourced.
 | `0` | the snapshot is written | go on |
 | `2` | the board adapter cannot do a read this needs. The op and the platform are named | **STOP**. Read the `port:` lines printed above the message first: on a legacy-exit2 adapter (Azure DevOps, GitHub) exit 2 also means the read FAILED (auth, network, a bad answer), not only "unsupported". Report the named op and what those lines say. There is no page without it |
 | `64` | usage | fix the command |
-| `65` | config, an unreachable, DRY-RUN or empty board, an unreadable forge, an incomplete read fan-out, a relative `EXTERNAL_STATUS_*` override, or a missing tool | **STOP**. Report the reason |
+| `65` | config, an unreachable, DRY-RUN or empty board, an unreadable forge, an incomplete read fan-out, a board answer of the wrong shape, a relative `EXTERNAL_STATUS_*` or `FORGE_CONFIG` override, or a missing tool | **STOP**. Report the reason |
 
 On any non-zero exit there is no snapshot: the collector removes the file at `--out`
 before it reads anything, so an earlier run's snapshot is gone too. **Never fill the

@@ -76,9 +76,12 @@
 # follows on that Story (up to the next batch's marker), never to every batch
 # the Story was in.
 #
-# Overrides (tests, development). Both must be ABSOLUTE paths: the board reads
-# run after a `cd` into the project repository, so a relative path would be
-# checked against one directory and run in another.
+# Overrides (tests, development). Each must be an ABSOLUTE path when set
+# (FORGE_CONFIG too, the forge port's own override, which this checks for
+# existence): the board and forge reads run after a `cd` into the project
+# repository, so a relative path would be checked against one directory and
+# used in another. The private temporary directory is made absolute for the
+# same reason.
 #   EXTERNAL_STATUS_BOARD  the board port to source (default: the projected
 #                          ~/.claude/boards/port.sh). Its directory must hold
 #                          the port's load-config.sh and load-process.sh; the
@@ -105,7 +108,8 @@
 #       No snapshot.
 #   64  usage error
 #   65  configuration, an unreachable or DRY-RUN board, an empty board, an
-#       unreadable forge, an incomplete fan-out, or a missing tool. No snapshot.
+#       unreadable forge, an incomplete fan-out, a read answering the wrong
+#       JSON shape, a relative override, or a missing tool. No snapshot.
 set -uo pipefail
 
 usage() { echo "usage: collect.sh --repo <dir> --out <snapshot.json> [--batches N] [--since-days D]" >&2; exit 64; }
@@ -139,7 +143,7 @@ out_dir="$(dirname -- "$out")"
 rm -f -- "$out" || die 65 "the previous snapshot at --out could not be removed"
 command -v jq >/dev/null 2>&1 || die 65 "jq is required"
 
-for ov in EXTERNAL_STATUS_BOARD EXTERNAL_STATUS_GH; do
+for ov in EXTERNAL_STATUS_BOARD EXTERNAL_STATUS_GH FORGE_CONFIG; do
   if [ -n "${!ov:-}" ]; then
     case "${!ov}" in /*) ;; *) die 65 "$ov must be an absolute path" ;; esac
   fi
@@ -157,6 +161,7 @@ done
 GH="${EXTERNAL_STATUS_GH:-gh}"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/external-status.XXXXXX")" || die 65 "cannot create a temporary directory"
+work="$(cd -P -- "$work" && pwd -P)" || die 65 "the temporary directory could not be entered"
 tmp_out=""
 # shellcheck disable=SC2329  # invoked by the EXIT trap
 cleanup() { rm -rf "$work"; [ -z "$tmp_out" ] || rm -f "$tmp_out"; }
@@ -267,9 +272,12 @@ _es_read_stripe() {
 # fetch_all <pairs-file> <label>: run every "<op> <id>" read in the file, at
 # most 8 at a time; then require one recorded answer per requested read and no
 # other, and every answer a success (1 = DECLINED, the item is gone since
-# list_items: dropped) carrying JSON.
+# list_items: dropped) of the op's documented shape: get_item ONE object for
+# that id, get_relations and get_comments ONE array (of objects). A `{}` or an
+# empty answer would otherwise project to "no children, no component, no
+# markers" and quietly shrink the page.
 fetch_all() {
-  local es_list="$1" es_label="$2" es_n es_par es_k es_p es_pids="" es_failed=0 es_op es_id es_rc es_have es_t0="$SECONDS"
+  local es_list="$1" es_label="$2" es_n es_par es_k es_p es_pids="" es_failed=0 es_op es_id es_rc es_have es_shape es_t0="$SECONDS"
   sort -u -o "$es_list" "$es_list"
   es_n="$(wc -l <"$es_list" | tr -d ' ')"
   [ "$es_n" -gt 0 ] || return 0
@@ -294,7 +302,13 @@ fetch_all() {
     es_rc="$(cat "$work/$es_op/$es_id.rc")"
     if [ "$es_rc" = 1 ]; then rm -f "$work/$es_op/$es_id.json"; continue; fi
     outcome "$es_op $es_id" "$es_rc" "$work/$es_op/$es_id.err"
-    jq -e . "$work/$es_op/$es_id.json" >/dev/null 2>&1 || die 65 "$es_op $es_id did not answer JSON"
+    # shellcheck disable=SC2016  # $id is jq's, bound with --arg below
+    case "$es_op" in
+      get_item) es_shape='length == 1 and (.[0] | type == "object" and (((.id // .number) | tostring) == $id))' ;;
+      *) es_shape='length == 1 and (.[0] | type == "array" and all(.[]; type == "object"))' ;;
+    esac
+    jq -s -e --arg id "$es_id" "$es_shape" "$work/$es_op/$es_id.json" >/dev/null 2>&1 \
+      || die 65 "$es_op $es_id did not answer the op's documented JSON shape: no partial snapshot"
   done <"$es_list"
   progress "board: $es_label: done in $((SECONDS - es_t0))s"
 }
