@@ -644,8 +644,10 @@ EOF2
 # (make_scratch_repo), never the real checkout.
 
 # Plants core.hooksPath=VALUE on the scratch repo, runs --check and then apply
-# via INSTALLER, and asserts both treat VALUE as ours: --check green, apply
-# green, and the value normalised to the canonical relative spelling.
+# via INSTALLER, and asserts both treat VALUE as ours: --check green but WARNing
+# (VALUE is never the canonical spelling here — a non-canonical one can be
+# repointed later, so it is not a plain ok), apply green, and the value
+# normalised to the canonical relative spelling.
 # $1 = install.sh to invoke (physical, or through a symlink), $2 = VALUE.
 assert_hookspath_value_is_ours() {
   local installer="$1" value="$2"
@@ -660,7 +662,8 @@ assert_hookspath_value_is_ours() {
   run bash "$installer" --check
   echo "--check with core.hooksPath='$value':"; echo "$output"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"the same directory as scripts/git-hooks"* ]]
+  [[ "$output" == *"warn: core.hooksPath is '$value' — the same directory as scripts/git-hooks"* ]]
+  [[ "$output" != *"ok:   core.hooksPath"* ]]
   [[ "$output" != *"FAIL: core.hooksPath"* ]]
 
   run bash "$installer" --no-mcp
@@ -718,14 +721,17 @@ assert_hookspath_value_is_ours() {
   [ "$output" = "$other" ]
 }
 
-@test "AB#706: a nonexistent core.hooksPath directory does not crash the canonical compare" {
+@test "AB#706: a nonexistent core.hooksPath directory reads as not ours, and the rest of the hooks check still runs" {
   make_scratch_repo
   bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
   local gone="$SCRATCH_PARENT/does-not-exist/scripts/git-hooks"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$gone"
 
-  # --check: not ours, so the existing FAIL line — and the rest of the hooks
-  # check still runs (set -e did not abort inside the compare)
+  # --check: not ours, so the existing FAIL line, and the checks after it are
+  # still reached. A regression guard on the observable output only: it does
+  # not prove anything about set -e inside the compare (a compare that aborted
+  # the hooks section early and one that never could look the same here as
+  # long as the later lines print).
   run bash "$SCRATCH_REPO/scripts/install.sh" --check
   echo "$output"
   [ "$status" -ne 0 ]
@@ -741,22 +747,56 @@ assert_hookspath_value_is_ours() {
   [ "$output" = "scripts/git-hooks" ]
 }
 
-@test "AB#706: hookspath_is_ours is false for empty, nonexistent and other dirs, true for the canonical one" {
-  # Read-only unit test: sourcing only defines functions and nothing here writes
-  # git config — same rationale as the hookspath_has_real_hook unit tests above.
+@test "AB#706: git_runs_our_pre_commit asks git, and fails closed when git cannot answer or our hook is missing" {
+  # Unit test of the oracle against a SCRATCH repo: install.sh is sourced only
+  # for its function definitions, then REPO_DIR is pointed at the clone, so
+  # every git config write below lands in the clone, never the real checkout.
+  make_scratch_repo
   # shellcheck disable=SC1090
   source "${REPO_ROOT}/scripts/install.sh"
+  REPO_DIR="$SCRATCH_REPO"
 
-  run hookspath_is_ours ""
-  [ "$status" -ne 0 ]
-  run hookspath_is_ours "$FAKE_HOME/does-not-exist"
-  [ "$status" -ne 0 ]
-  run hookspath_is_ours "scripts"
-  [ "$status" -ne 0 ]
-  run hookspath_is_ours "scripts/git-hooks"
+  git -C "$SCRATCH_REPO" config --local --unset core.hooksPath 2>/dev/null || true
+  run git_runs_our_pre_commit                       # unset: git runs .git/hooks/pre-commit
+  [ "$status" -eq 1 ]
+  git -C "$SCRATCH_REPO" config --local core.hooksPath scripts
+  run git_runs_our_pre_commit
+  [ "$status" -eq 1 ]
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$FAKE_HOME/does-not-exist"
+  run git_runs_our_pre_commit
+  [ "$status" -eq 1 ]
+  git -C "$SCRATCH_REPO" config --local core.hooksPath scripts/git-hooks
+  run git_runs_our_pre_commit
   [ "$status" -eq 0 ]
-  run hookspath_is_ours "$(cd -P "$REPO_DIR" && pwd)/scripts/git-hooks"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$SCRATCH_REPO/scripts/git-hooks"
+  run git_runs_our_pre_commit
   [ "$status" -eq 0 ]
+
+  # an older git (< 2.31) does not reject --path-format: rev-parse echoes the
+  # unknown flag back and exits 0. That is "git could not answer" (2), not a
+  # path to compare — and never a silent fallback to a string compare.
+  # shellcheck disable=SC2329,SC2317  # invoked indirectly, by name, via install.sh
+  git() {
+    case " $* " in
+      *" rev-parse --path-format=absolute "*) printf '%s\n' '--path-format=absolute' 'scripts/git-hooks/pre-commit'; return 0 ;;
+    esac
+    command git "$@"
+  }
+  run git_runs_our_pre_commit
+  [ "$status" -eq 2 ]
+  unset -f git
+
+  # rev-parse failing outright (not a repo) is also 2
+  REPO_DIR="$FAKE_HOME"
+  run git_runs_our_pre_commit
+  [ "$status" -eq 2 ]
+  REPO_DIR="$SCRATCH_REPO"
+
+  # our pre-commit missing: nothing can be ours, even the canonical value
+  rm "$SCRATCH_REPO/scripts/git-hooks/pre-commit"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath scripts/git-hooks
+  run git_runs_our_pre_commit
+  [ "$status" -eq 3 ]
 }
 
 @test "AB#706: a ~/-prefixed core.hooksPath that resolves to the repo's scripts/git-hooks is ours" {
@@ -810,4 +850,239 @@ assert_hookspath_value_is_ours() {
   [[ "$output" == *"holds a real hook"*"resolve by hand"* ]]
   run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
   [ "$output" = "$link" ]
+}
+
+# ── AB#706 security round: git, not a re-implementation, decides "ours" ─────
+# Each case below once read as "ok" in --check while git ran a different hook
+# (or none): a script-side re-resolution of the value missed one of git's
+# rules. install.sh now asks git (`rev-parse --git-path hooks/pre-commit`).
+
+# --check must FAIL the hooksPath line and must not call it ours in any form.
+assert_check_hookspath_not_ours() {
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "--check:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: core.hooksPath is "* ]]
+  [[ "$output" != *"ok:   core.hooksPath"* ]]
+  [[ "$output" != *"the same directory as scripts/git-hooks"* ]]
+}
+
+# Sets RAW to `git config --local --get core.hooksPath`'s output byte-exact,
+# git's own record-terminating newline included (so the canonical value reads
+# as $'scripts/git-hooks\n'). A plain `$(…)` strips trailing newlines — the very
+# thing one test below needs to see — so the sentinel keeps them, and RAW is
+# a variable, not printed, so no second substitution strips them again.
+raw_local_hookspath() {
+  RAW="$(git -C "$SCRATCH_REPO" config --local --get core.hooksPath; printf x)"
+  RAW="${RAW%x}"
+}
+
+@test "AB#706: a ~user/ core.hooksPath is where GIT expands it, not a planted in-repo '~user' path" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local user value
+  user="$(id -un)"
+  value="~$user/.ab706-planted/scripts/git-hooks"
+  # the plant: an in-repo directory literally named "~<user>" whose path,
+  # read as repo-relative, reaches our own hooks dir
+  mkdir -p "$SCRATCH_REPO/~$user/.ab706-planted/scripts"
+  ln -s "$SCRATCH_REPO/scripts/git-hooks" "$SCRATCH_REPO/~$user/.ab706-planted/scripts/git-hooks"
+  [ -e "$SCRATCH_REPO/$value/pre-commit" ]
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$value"
+  # git itself looks under the user's real home, not the plant
+  run git -C "$SCRATCH_REPO" rev-parse --path-format=absolute --git-path hooks/pre-commit
+  [[ "$output" != "$SCRATCH_REPO"* ]]
+
+  assert_check_hookspath_not_ours
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"the same directory as scripts/git-hooks"* ]]
+  [[ "$output" == *"holds no real hook — safe to repoint"* ]]
+  raw_local_hookspath; [ "$RAW" = $'scripts/git-hooks\n' ]
+}
+
+@test "AB#706: a %(prefix)/ core.hooksPath is where GIT expands it, not a planted in-repo '%(prefix)' path" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local value="%(prefix)/git-hooks"
+  mkdir -p "$SCRATCH_REPO/%(prefix)"
+  ln -s "$SCRATCH_REPO/scripts/git-hooks" "$SCRATCH_REPO/%(prefix)/git-hooks"
+  [ -e "$SCRATCH_REPO/$value/pre-commit" ]
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$value"
+  run git -C "$SCRATCH_REPO" rev-parse --path-format=absolute --git-path hooks/pre-commit
+  [[ "$output" != "$SCRATCH_REPO"* ]]
+
+  assert_check_hookspath_not_ours
+}
+
+@test "AB#706: a core.hooksPath with a trailing newline is not ours, canonical or absolute, and apply rewrites it exactly" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local value
+  for value in $'scripts/git-hooks\n' "$SCRATCH_REPO/scripts/git-hooks"$'\n'; do
+    git -C "$SCRATCH_REPO" config --local core.hooksPath "$value"
+    # git keeps the newline, so the hook it looks for is under "…git-hooks\n/"
+    run git -C "$SCRATCH_REPO" rev-parse --path-format=absolute --git-path hooks/pre-commit
+    [[ "$output" == *$'git-hooks\n/pre-commit' ]]
+
+    assert_check_hookspath_not_ours
+    # shown unambiguously, in bash's $'…' form — the value AND git's answer,
+    # so the FAIL stays one line
+    [[ "$output" == *"FAIL: core.hooksPath is \$'"*"git-hooks\\n' (expected scripts/git-hooks) — git runs \$'"*"git-hooks\\n/pre-commit', not"* ]]
+
+    run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+    echo "apply:"; echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"already set"* ]]
+    raw_local_hookspath; [ "$RAW" = $'scripts/git-hooks\n' ]
+
+    run bash "$SCRATCH_REPO/scripts/install.sh" --check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ok:   core.hooksPath is scripts/git-hooks"* ]]
+  done
+}
+
+@test "AB#706: an include.path override of core.hooksPath is seen; apply refuses instead of a no-op write" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local empty="$SCRATCH_PARENT/empty-hooks" cfg="$SCRATCH_PARENT/override.cfg"
+  mkdir -p "$empty"
+  printf '[core]\n\thooksPath = %s\n' "$empty" >"$cfg"
+  # appended after [core], so it wins; .git/config's own value stays canonical
+  git -C "$SCRATCH_REPO" config --local include.path "$cfg"
+  raw_local_hookspath; [ "$RAW" = $'scripts/git-hooks\n' ]
+
+  assert_check_hookspath_not_ours
+  [[ "$output" == *"FAIL: core.hooksPath is '$empty' (from file:$cfg, overriding .git/config's 'scripts/git-hooks')"* ]]
+  [[ "$output" == *"resolve by hand"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" != *"already set"* ]]
+  [[ "$output" == *"install.sh only writes .git/config, so resolve by hand"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get include.path
+  [ "$output" = "$cfg" ]
+}
+
+@test "AB#706: a config.worktree override of core.hooksPath (extensions.worktreeConfig) is seen" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local empty="$SCRATCH_PARENT/empty-hooks"
+  mkdir -p "$empty"
+  git -C "$SCRATCH_REPO" config --local extensions.worktreeConfig true
+  git -C "$SCRATCH_REPO" config --worktree core.hooksPath "$empty"
+  raw_local_hookspath; [ "$RAW" = $'scripts/git-hooks\n' ]
+
+  assert_check_hookspath_not_ours
+  [[ "$output" == *"FAIL: core.hooksPath is '$empty' (from file:.git/config.worktree, overriding .git/config's 'scripts/git-hooks')"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"resolve by hand"* ]]
+  run git -C "$SCRATCH_REPO" config --worktree --get core.hooksPath
+  [ "$output" = "$empty" ]
+}
+
+@test "AB#706: apply re-asks git after writing, and FAILs when an override still wins over .git/config" {
+  # .git/config's own value UNSET, config.worktree pointing elsewhere: nothing
+  # tells apply up front that its write will lose, so only asking git again
+  # after the write can catch it.
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local empty="$SCRATCH_PARENT/empty-hooks"
+  mkdir -p "$empty"
+  git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
+  git -C "$SCRATCH_REPO" config --local extensions.worktreeConfig true
+  git -C "$SCRATCH_REPO" config --worktree core.hooksPath "$empty"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: set core.hooksPath=scripts/git-hooks in .git/config, but git still runs '$empty/pre-commit'"*"(effective core.hooksPath from file:.git/config.worktree); resolve by hand"* ]]
+}
+
+@test "AB#706: the exact canonical string is not enough — core.worktree elsewhere means git runs another hook" {
+  # The canonical spelling is relative, and git roots it at its work tree. With
+  # core.worktree pointing away from $REPO_DIR, the byte-exact canonical value
+  # names a different directory, so a string fast path that skipped the
+  # oracle would call it ok.
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local elsewhere="$SCRATCH_PARENT/elsewhere"
+  mkdir -p "$elsewhere/scripts/git-hooks"
+  printf '#!/bin/sh\nexit 0\n' >"$elsewhere/scripts/git-hooks/pre-commit"
+  chmod +x "$elsewhere/scripts/git-hooks/pre-commit"
+  git -C "$SCRATCH_REPO" config --local core.worktree "$elsewhere"
+  raw_local_hookspath; [ "$RAW" = $'scripts/git-hooks\n' ]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "--check:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: core.hooksPath is 'scripts/git-hooks' (expected scripts/git-hooks) — git runs '$elsewhere/scripts/git-hooks/pre-commit'"* ]]
+  [[ "$output" != *"ok:   core.hooksPath"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" != *"already set"* ]]
+  [[ "$output" == *"holds a real hook"*"resolve by hand"* ]]
+}
+
+@test "AB#706: a config.worktree override that IS our dir warns on both paths and is not rewritten" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local abs="$SCRATCH_REPO/scripts/git-hooks"
+  git -C "$SCRATCH_REPO" config --local extensions.worktreeConfig true
+  git -C "$SCRATCH_REPO" config --worktree core.hooksPath "$abs"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "--check:"; echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"warn: core.hooksPath is '$abs' (from file:.git/config.worktree"*"normalise it at that origin by hand"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "apply:"; echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"warn: core.hooksPath is '$abs' (from file:.git/config.worktree"* ]]
+  run git -C "$SCRATCH_REPO" config --worktree --get core.hooksPath
+  [ "$output" = "$abs" ]
+}
+
+@test "AB#706: Claude Code's absolute core.hooksPath keeps --check at exit 0, as a warn line rather than a plain ok" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local abs="$SCRATCH_REPO/scripts/git-hooks"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$abs"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"check passed."* ]]
+  [[ "$output" == *"warn: core.hooksPath is '$abs' — the same directory as scripts/git-hooks"*"run 'bash scripts/install.sh' to normalise it"* ]]
+  [[ "$output" != *"ok:   core.hooksPath"* ]]
+}
+
+@test "AB#706: a core.hooksPath through an out-of-repo symlink warns, and FAILs once the symlink is repointed" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local link="$SCRATCH_PARENT/hooks-alias" empty="$SCRATCH_PARENT/empty-hooks"
+  ln -s "$SCRATCH_REPO/scripts/git-hooks" "$link"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$link"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "--check:"; echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"warn: core.hooksPath is '$link' — the same directory as scripts/git-hooks"* ]]
+  [[ "$output" != *"ok:   core.hooksPath"* ]]
+
+  # the reason it is only a warn: the link can be retargeted with no git
+  # config change at all, and then git runs whatever it names
+  mkdir -p "$empty"
+  rm "$link"
+  ln -s "$empty" "$link"
+  assert_check_hookspath_not_ours
 }
