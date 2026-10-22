@@ -1107,6 +1107,27 @@ resolve_hookspath() {
   esac
 }
 
+# AB#706: is a configured core.hooksPath value the SAME DIRECTORY as
+# $REPO_DIR/$GIT_HOOKS_DIR, however it is spelled? A string compare against
+# "scripts/git-hooks" is not enough: Claude Code's worktree creation rewrites
+# the shared .git/config's core.hooksPath to the ABSOLUTE path of that same
+# directory, after which --check FAILed and apply fell into the "holds a real
+# hook — resolve by hand" branch (the directory does hold one: OUR
+# pre-commit). Both sides are resolved the way git would (resolve_hookspath)
+# and then made physical with `cd -P … && pwd` — bash 3.2-safe, unlike
+# `realpath -m`/`readlink -f` — so a symlinked spelling of either the value or
+# $REPO_DIR itself (REPO_DIR is a logical `pwd`, not `pwd -P`) still compares
+# equal. A value naming a directory that does not exist cannot be ours: `cd -P`
+# fails, and that is "not equal", never an error (the subshell keeps the `cd`
+# and its failure from touching the caller, `set -e` included).
+hookspath_is_ours() {
+  local got want
+  got="$(resolve_hookspath "$1")" || return 1
+  got="$(cd -P "$got" 2>/dev/null && pwd)" || return 1
+  want="$(cd -P "$REPO_DIR/$GIT_HOOKS_DIR" 2>/dev/null && pwd)" || return 1
+  [ "$got" = "$want" ]
+}
+
 # A pre-existing core.hooksPath (or git's own default hooks dir, when unset —
 # see install_git_hooks) is only a real conflict if the directory it names
 # contains an actual hook (a file NOT ending .sample — those are git's own
@@ -1153,6 +1174,13 @@ install_git_hooks() {
   got="$(git -C "$REPO_DIR" config --local --get core.hooksPath 2>/dev/null || true)"
   if [ "$got" = "$want" ]; then
     ok "core.hooksPath already set to $want"
+  elif [ -n "$got" ] && hookspath_is_ours "$got"; then
+    # Same directory, different spelling (AB#706) — not a conflict. Normalise
+    # to the canonical relative spelling, which survives the checkout moving
+    # and resolves per-worktree.
+    say "  (core.hooksPath was '$got' — the same directory as $want, spelled differently)"
+    act "git config --local core.hooksPath $want"
+    do_apply && git -C "$REPO_DIR" config --local core.hooksPath "$want"
   elif [ -n "$got" ]; then
     if hookspath_has_real_hook "$got"; then
       bad "core.hooksPath is already '$got' and holds a real hook — this repo has a custom git-hooks setup; resolve by hand, then re-run"
@@ -1200,6 +1228,8 @@ check_git_hooks() {
   got="$(git -C "$REPO_DIR" config --local --get core.hooksPath 2>/dev/null || true)"
   if [ "$got" = "$want" ]; then
     ok "core.hooksPath is $want"
+  elif [ -n "$got" ] && hookspath_is_ours "$got"; then
+    ok "core.hooksPath is '$got' — the same directory as $want (install.sh normalises the spelling)"
   else
     bad "core.hooksPath is '$got' (expected $want) — run 'bash scripts/install.sh'"
   fi

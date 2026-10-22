@@ -634,3 +634,127 @@ EOF2
   run hookspath_has_real_hook '~/tilde-hooks'
   [ "$status" -eq 0 ]
 }
+
+# ── AB#706: core.hooksPath is compared by canonical path, not by string ──────
+# Claude Code's worktree creation rewrites the shared .git/config's
+# core.hooksPath to the ABSOLUTE path of <repo>/scripts/git-hooks. A string
+# compare against "scripts/git-hooks" then made --check FAIL and sent apply
+# into "holds a real hook — resolve by hand" (the directory does hold one: our
+# own pre-commit). Every install.sh run below targets a scratch clone
+# (make_scratch_repo), never the real checkout.
+
+# Plants core.hooksPath=VALUE on the scratch repo, runs --check and then apply
+# via INSTALLER, and asserts both treat VALUE as ours: --check green, apply
+# green, and the value normalised to the canonical relative spelling.
+# $1 = install.sh to invoke (physical, or through a symlink), $2 = VALUE.
+assert_hookspath_value_is_ours() {
+  local installer="$1" value="$2"
+  # Prime ~/.claude through the SAME installer spelling first: the projection
+  # check compares link targets against $REPO_DIR as spelled, so a projection
+  # made via the physical path reads as stale when checked via a symlinked
+  # toplevel. That would fail --check's status for a reason unrelated to the
+  # hooks; priming keeps the status assertion about core.hooksPath alone.
+  bash "$installer" --no-mcp >/dev/null
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$value"
+
+  run bash "$installer" --check
+  echo "--check with core.hooksPath='$value':"; echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the same directory as scripts/git-hooks"* ]]
+  [[ "$output" != *"FAIL: core.hooksPath"* ]]
+
+  run bash "$installer" --no-mcp
+  echo "apply with core.hooksPath='$value':"; echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"resolve by hand"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$output" = "scripts/git-hooks" ]
+}
+
+@test "AB#706: an absolute core.hooksPath to the repo's own scripts/git-hooks passes --check and apply normalises it" {
+  make_scratch_repo
+
+  assert_hookspath_value_is_ours "$SCRATCH_REPO/scripts/install.sh" "$SCRATCH_REPO/scripts/git-hooks"
+  # other spellings of the same directory: trailing slash, ./-prefixed relative
+  assert_hookspath_value_is_ours "$SCRATCH_REPO/scripts/install.sh" "$SCRATCH_REPO/scripts/git-hooks/"
+  assert_hookspath_value_is_ours "$SCRATCH_REPO/scripts/install.sh" "./scripts/git-hooks"
+}
+
+@test "AB#706: the canonical compare sees through a symlinked spelling of the value or the repo toplevel" {
+  make_scratch_repo
+  local link="$SCRATCH_PARENT/link"
+  ln -s "$SCRATCH_REPO" "$link"
+
+  # value spelled through the symlink, repo reached physically
+  assert_hookspath_value_is_ours "$SCRATCH_REPO/scripts/install.sh" "$link/scripts/git-hooks"
+  # value physical, repo toplevel reached through the symlink (REPO_DIR is a
+  # logical `pwd`, so it is then spelled via the link)
+  assert_hookspath_value_is_ours "$link/scripts/install.sh" "$SCRATCH_REPO/scripts/git-hooks"
+  # both through the symlink
+  assert_hookspath_value_is_ours "$link/scripts/install.sh" "$link/scripts/git-hooks"
+}
+
+@test "AB#706: a DIFFERENT directory holding a real hook still fails resolve-by-hand, even a lookalike copy" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+
+  # a lookalike: same trailing path, same hook content, different directory
+  local other="$SCRATCH_PARENT/other/scripts/git-hooks"
+  mkdir -p "$other"
+  cp "$SCRATCH_REPO/scripts/git-hooks/pre-commit" "$other/pre-commit"
+  chmod +x "$other/pre-commit"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$other"
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: core.hooksPath is '$other' (expected scripts/git-hooks)"* ]]
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"holds a real hook"*"resolve by hand"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$output" = "$other" ]
+}
+
+@test "AB#706: a nonexistent core.hooksPath directory does not crash the canonical compare" {
+  make_scratch_repo
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  local gone="$SCRATCH_PARENT/does-not-exist/scripts/git-hooks"
+  git -C "$SCRATCH_REPO" config --local core.hooksPath "$gone"
+
+  # --check: not ours, so the existing FAIL line — and the rest of the hooks
+  # check still runs (set -e did not abort inside the compare)
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: core.hooksPath is '$gone' (expected scripts/git-hooks)"* ]]
+  [[ "$output" == *"scripts/git-hooks/pre-commit is executable"* ]]
+
+  # apply: unchanged behaviour — it holds no real hook, so it is safe to repoint
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"holds no real hook — safe to repoint"* ]]
+  run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
+  [ "$output" = "scripts/git-hooks" ]
+}
+
+@test "AB#706: hookspath_is_ours is false for empty, nonexistent and other dirs, true for the canonical one" {
+  # Read-only unit test: sourcing only defines functions and nothing here writes
+  # git config — same rationale as the hookspath_has_real_hook unit tests above.
+  # shellcheck disable=SC1090
+  source "${REPO_ROOT}/scripts/install.sh"
+
+  run hookspath_is_ours ""
+  [ "$status" -ne 0 ]
+  run hookspath_is_ours "$FAKE_HOME/does-not-exist"
+  [ "$status" -ne 0 ]
+  run hookspath_is_ours "scripts"
+  [ "$status" -ne 0 ]
+  run hookspath_is_ours "scripts/git-hooks"
+  [ "$status" -eq 0 ]
+  run hookspath_is_ours "$(cd -P "$REPO_DIR" && pwd)/scripts/git-hooks"
+  [ "$status" -eq 0 ]
+}
