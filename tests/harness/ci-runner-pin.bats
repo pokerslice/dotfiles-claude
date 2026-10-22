@@ -37,7 +37,9 @@ dir = ARGV.fetch(0)
 bad = false
 scanned = 0
 offend = lambda { |msg| puts msg; bad = true }
-Dir.glob(["*.yml", "*.yaml"], base: dir).sort.each do |name|
+# FNM_DOTMATCH: a dot-named workflow (.x.yml) is still a workflow GitHub runs.
+Dir.glob(["*.yml", "*.yaml"], File::FNM_DOTMATCH, base: dir).sort.each do |name|
+  next if name == "." || name == ".."
   f = File.join(dir, name)
   next unless File.file?(f)
   begin
@@ -104,7 +106,7 @@ _check_runner_pins() {
 # fails unless exactly one step in the job has that exact name.
 _step_run() {
   ruby -ryaml -e '
-    steps = YAML.load_file(ARGV[0], aliases: true)["jobs"][ARGV[1]]["steps"]
+    steps = YAML.safe_load(File.read(ARGV[0]), aliases: true)["jobs"][ARGV[1]]["steps"]
     hits = steps.select { |s| s.is_a?(Hash) && s["name"] == ARGV[2] }
     abort("#{hits.size} steps named #{ARGV[2].inspect} in jobs.#{ARGV[1]} of #{ARGV[0]}, expected 1") unless hits.size == 1
     print hits[0]["run"]' "$@"
@@ -114,7 +116,7 @@ _step_run() {
 # the job's full steps list (nameless steps count); exactly one must match.
 _step_index() {
   ruby -ryaml -e '
-    steps = YAML.load_file(ARGV[0], aliases: true)["jobs"][ARGV[1]]["steps"]
+    steps = YAML.safe_load(File.read(ARGV[0]), aliases: true)["jobs"][ARGV[1]]["steps"]
     idx = steps.each_index.select { |i| steps[i].is_a?(Hash) && steps[i]["name"] == ARGV[2] }
     abort("#{idx.size} steps named #{ARGV[2].inspect} in jobs.#{ARGV[1]}, expected 1") unless idx.size == 1
     print idx[0]' "$@"
@@ -124,7 +126,7 @@ _step_index() {
 # invokes bats on something other than `--version` (i.e. runs a suite).
 _first_suite_index() {
   ruby -ryaml -e '
-    steps = YAML.load_file(ARGV[0], aliases: true)["jobs"][ARGV[1]]["steps"]
+    steps = YAML.safe_load(File.read(ARGV[0]), aliases: true)["jobs"][ARGV[1]]["steps"]
     i = steps.index { |s| s.is_a?(Hash) && s["run"].to_s.lines.any? { |l| l =~ /\A\s*bats\s+(?!--version)/ } }
     abort("no step runs a bats suite in jobs.#{ARGV[1]}") unless i
     print i' "$@"
@@ -152,7 +154,8 @@ _stub_toolchain() {
   printf '#!%s\nprintf "mkdir (MARKER-COREUTILS) 9.4\\nSECOND-LINE-MUST-BE-CUT\\n"\n' "$BASH" >"$d/mkdir"
   printf '#!%s\necho "jq-MARKER-JQ"\n' "$BASH" >"$d/jq"
   printf '#!%s\necho "Bats MARKER-BATS"\n' "$BASH" >"$d/bats"
-  printf '#!%s\necho "PRETTY_NAME=\\"MARKER-OS\\" (args: $*)"\n' "$BASH" >"$d/grep"
+  # grep echoes its arguments so the test can pin WHAT the OS probe asks for.
+  printf '#!%s\necho "MARKER-OS grep-args: $*"\n' "$BASH" >"$d/grep"
   chmod +x "$d/bash" "$d/mkdir" "$d/jq" "$d/bats" "$d/grep"
   ln -s "$(command -v head)" "$d/head"
 }
@@ -179,6 +182,16 @@ setup() {
   [[ "$output" == *"${FIX}/float.yml: jobs.b.runs-on: ubuntu-latest"* ]]
   # the pinned job is not reported
   [[ "$output" != *"jobs.a."* ]]
+}
+
+@test "runner-pin: a dot-named workflow file is scanned, not skipped" {
+  printf 'jobs:\n  ok:\n    runs-on: ubuntu-24.04\n' >"$FIX/ok.yml"
+  printf 'jobs:\n  h:\n    runs-on: ubuntu-latest\n' >"$FIX/.hidden.yml"
+  run _check_runner_pins "$FIX"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"${FIX}/.hidden.yml: jobs.h.runs-on: ubuntu-latest"* ]]
+  [[ "$output" != *"ok.yml"* ]]
 }
 
 @test "runner-pin: quoted and commented pinned values pass" {
@@ -349,7 +362,12 @@ EOF
   _exec_step "Toolchain fingerprint" "$stub" ImageOS=MARKER-IMAGEOS ImageVersion=MARKER-IMAGEVER
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"MARKER-OS"*"/etc/os-release"* ]]
+  # the OS probe must ask /etc/os-release for PRETTY_NAME and VERSION_ID
+  probe="$(printf '%s\n' "$output" | sed -n 's/^MARKER-OS grep-args: //p')"
+  echo "probe=$probe"
+  [[ "$probe" == *"PRETTY_NAME"* ]]
+  [[ "$probe" == *"VERSION_ID"* ]]
+  [[ "$probe" == *"/etc/os-release"* ]]
   [[ "$output" == *"runner image: MARKER-IMAGEOS MARKER-IMAGEVER"* ]]
   [[ "$output" == *"GNU bash, version MARKER-BASH"* ]]
   [[ "$output" == *"mkdir (MARKER-COREUTILS)"* ]]
