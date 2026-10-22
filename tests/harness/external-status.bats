@@ -19,7 +19,9 @@
 #   * Feature and Epic progress count Stories through hierarchy links even when
 #     they carry no component, Stories parented to an Epic count in it, and a
 #     missing state is its own "(no state)" bucket;
-#   * on a component-scoped board another component's Epic is not on the page;
+#   * on a component-scoped board another component's Epic is not on the page,
+#     while an Epic, Feature or Story with NO component on the board is kept,
+#     marked component_stamped false, counted, and named in one roadmap note;
 #   * a PR is attributed to the batch whose marker it follows; PRs from forks
 #     are dropped; a Story's PR is never matched by its title; merged PRs are
 #     read by merge date and a capped list is flagged;
@@ -620,6 +622,127 @@ gh_pr() {
   run grep -c 'Their epic' "$PAGE"
   [ "$output" = "0" ]
   [ "$(kpi 'active roadmap Epics')" = "2" ]
+  # Every kept item here is stamped: no note about unstamped items.
+  jq -e '[.epics[] | .component_stamped, (.features[] | .component_stamped)] | all(. == true)' "$SNAP"
+  run grep -c 'unstamped-note' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+# unstamped_narrative <epic-id> — a figure-free narrative naming one Epic.
+unstamped_narrative() {
+  jq -n --argjson e "$1" '{
+    project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
+    loop: [], themes: [], batch_notes: {}, attention: [],
+    roadmap: {shipped: [], now: [{epic: $e, label: "Old epic", text: "In progress."}], next: [], later: []}}' >"${T}/narrative.json"
+}
+
+@test "AB798: on a component-scoped board an Epic and Feature with no component are kept, counted and named in one note" {
+  local comp_id e_in e_old f_old
+  comp_id="$(port create_item "$WIT_COMPONENT" "widget")"
+  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=widget\nAZDO_COMPONENT_ID=%s\n' "$comp_id" >"${R}/board.env"
+  e_in="$(port create_item "$WIT_EPIC" "Our epic" --field "State=New")"
+  e_old="$(port create_item "$WIT_EPIC" "Old epic" --field "State=New" --field "${FIELD}=")"
+  f_old="$(port create_item "$WIT_FEATURE" "Old feature" --field "State=New" --field "${FIELD}=" --parent "$e_old")"
+  port create_item "$WIT_STORY" "Old story" --field "State=$DEPLOYED" --field "${FIELD}=" --parent "$f_old" >/dev/null
+  port create_item "$WIT_STORY" "Old loose story" --field "State=$READY" --field "${FIELD}=" >/dev/null
+  # Non-vacuous: the board stamps a component, and the old Epic and Feature carry none.
+  run port get_item "$e_in"
+  [ "$status" -eq 0 ]
+  jq -e --arg f "$FIELD" '.fields[$f] == "widget"' <<<"$output"
+  for i in "$e_old" "$f_old"; do
+    run port get_item "$i"
+    [ "$status" -eq 0 ]
+    jq -e --arg f "$FIELD" '(.fields[$f] // "") == ""' <<<"$output"
+  done
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run jq -c '[.epics[] | {id, component_stamped}] | sort_by(.id)' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(jq -cn --argjson a "$e_in" --argjson b "$e_old" '[{id: $a, component_stamped: true}, {id: $b, component_stamped: false}] | sort_by(.id)')" ]
+  run jq -c --argjson e "$e_old" '.epics[] | select(.id == $e) | [.features[] | {id, component_stamped, stories}]' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = "[{\"id\":${f_old},\"component_stamped\":false,\"stories\":{\"${DEPLOYED}\":1}}]" ]
+  # An unstamped Story without a parent counts as this component's too.
+  run jq -c '.unparented_stories' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = "{\"${READY}\":1}" ]
+
+  unstamped_narrative "$e_old"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [ "$(kpi 'active roadmap Epics')" = "2" ]
+  grep -qF "1 of 1 stories done &middot; #${e_old}" "$PAGE"
+  run grep -c 'unstamped-note' "$PAGE"
+  [ "$output" = "1" ]
+  grep -qF "2 roadmap items carry no component on the board; they are included as this project's." "$PAGE"
+}
+
+@test "AB798: on a component-scoped board an Epic naming another component is still dropped beside an unstamped one" {
+  local comp_id e_far f_far e_old
+  comp_id="$(port create_item "$WIT_COMPONENT" "widget")"
+  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=widget\nAZDO_COMPONENT_ID=%s\n' "$comp_id" >"${R}/board.env"
+  e_far="$(port create_item "$WIT_EPIC" "Their epic" --field "State=New" --field "${FIELD}=other")"
+  f_far="$(port create_item "$WIT_FEATURE" "Their feature" --field "State=New" --field "${FIELD}=other" --parent "$e_far")"
+  port create_item "$WIT_STORY" "Their loose story" --field "State=$READY" --field "${FIELD}=other" >/dev/null
+  e_old="$(port create_item "$WIT_EPIC" "Old epic" --field "State=New" --field "${FIELD}=")"
+  # Non-vacuous: their Epic is on the board, naming another component.
+  run port get_item "$e_far"
+  [ "$status" -eq 0 ]
+  jq -e --arg f "$FIELD" '.fields[$f] == "other"' <<<"$output"
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run jq -c '[.epics[].id]' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = "[${e_old}]" ]
+  run jq -r --argjson e "$e_far" --argjson f "$f_far" '[.. | objects | select(.id? == $e or .id? == $f)] | length' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = "0" ]
+  run jq -c '.unparented_stories' "$SNAP"
+  [ "$output" = "{}" ]
+
+  unstamped_narrative "$e_old"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [ "$(kpi 'active roadmap Epics')" = "1" ]
+  run grep -c 'Their epic\|Their feature' "$PAGE"
+  [ "$output" = "0" ]
+  grep -qF "1 roadmap item carries no component on the board; it is included as this project's." "$PAGE"
+}
+
+@test "AB798: a mock board with a component set (padeltournament's shape) keeps its Features that carry no component" {
+  local comp_id epic f_in f_a f_b
+  comp_id="$(port create_item "$WIT_COMPONENT" "padel")"
+  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=padel\nAZDO_COMPONENT_ID=%s\n' "$comp_id" >"${R}/board.env"
+  epic="$(port create_item "$WIT_EPIC" "Tournament" --field "State=New")"
+  f_in="$(port create_item "$WIT_FEATURE" "Draw" --field "State=New" --parent "$epic")"
+  f_a="$(port create_item "$WIT_FEATURE" "Scoring" --field "State=New" --field "${FIELD}=" --parent "$epic")"
+  f_b="$(port create_item "$WIT_FEATURE" "Courts" --field "State=New" --field "${FIELD}=")"
+  port create_item "$WIT_STORY" "Score a set" --field "State=$READY" --field "${FIELD}=" --parent "$f_a" >/dev/null
+  run port get_item "$f_b"
+  [ "$status" -eq 0 ]
+  jq -e --arg f "$FIELD" '(.fields[$f] // "") == ""' <<<"$output"
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run jq -c --argjson e "$epic" '.epics[] | select(.id == $e) | [.features[] | {id, component_stamped}] | sort_by(.id)' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(jq -cn --argjson a "$f_in" --argjson b "$f_a" '[{id: $a, component_stamped: true}, {id: $b, component_stamped: false}] | sort_by(.id)')" ]
+  run jq -c '[.features_without_epic[] | {id, component_stamped}]' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = "[{\"id\":${f_b},\"component_stamped\":false}]" ]
+
+  unstamped_narrative "$epic"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF "2 roadmap items carry no component on the board; they are included as this project's." "$PAGE"
 }
 
 # --- the Azure DevOps adapter, end to end, against a curl stub -----------------
@@ -686,31 +809,38 @@ SH
     "30": {type: $e, title: "Shared", state: "Active", changed: $r, component: "other", children: [31]},
     "31": {type: $f, title: "Shared feature", state: "Active", changed: $r, component: "other", children: [32]},
     "32": {type: $s, title: "Our story there", state: "New", changed: $r, component: "widget"},
-    "40": {type: $s, title: "Old loose story", state: "", changed: $o, component: "widget"}}}' >"$AZDO_STUB_BOARD"
+    "40": {type: $s, title: "Old loose story", state: "", changed: $o, component: "widget"},
+    "50": {type: $e, title: "Unstamped epic", state: "Active", changed: $o, component: null, children: [51]},
+    "51": {type: $f, title: "Unstamped feature", state: "Active", changed: $o, component: ""}}}' >"$AZDO_STUB_BOARD"
 
   PATH="${T}/azbin:$PATH" collect
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
   # One identity resolution for the whole run (not one per read).
   [ "$(wc -l <"$AZ_LOG" | tr -d ' ')" = "1" ]
-  # Scope: ours by field, the shared Epic and Feature as ancestors of our Story;
-  # theirs is gone.
-  jq -e '[.epics[].id] == [10, 30] and [.epics[] | select(.id == 10) | .features[].id] == [11]
-         and [.epics[] | select(.id == 30) | .features[].id] == [31]' "$SNAP"
+  # Scope: ours by field, the shared Epic and Feature as ancestors of our Story,
+  # the Epic and Feature with no component (null, and "") as ours; theirs is gone.
+  run jq -c '[.epics[] | {id, component_stamped, features: [.features[] | {id, component_stamped}]}]' "$SNAP"
+  [ "$status" -eq 0 ]
+  [ "$output" = '[{"id":10,"component_stamped":true,"features":[{"id":11,"component_stamped":true}]},{"id":30,"component_stamped":true,"features":[{"id":31,"component_stamped":true}]},{"id":50,"component_stamped":false,"features":[{"id":51,"component_stamped":false}]}]' ]
   run jq -r '[.. | objects | select(.id? == 20 or .id? == 21)] | length' "$SNAP"
   [ "$output" = "0" ]
   # Hierarchy from get_item's relations; the unstamped Story still counts.
   jq -e '(.epics[] | select(.id == 10) | .features[0].stories) == {"Deployed": 1, "New": 1}' "$SNAP"
   jq -e '.unparented_stories == {"(no state)": 1}' "$SNAP"
-  # Comments read only for in-component Stories changed in the window.
+  # Comments read for every Story changed in the window that is not another
+  # component's: the unstamped one too.
   run grep -oE '/workItems/[0-9]+/comments' "$AZDO_STUB_LOG"
-  [ "$(printf '%s\n' "$output" | sort | tr '\n' ' ')" = "/workItems/12/comments /workItems/32/comments " ]
+  [ "$(printf '%s\n' "$output" | sort | tr '\n' ' ')" = "/workItems/12/comments /workItems/13/comments /workItems/32/comments " ]
   # Answered newest first, ordered by date: the PR follows the claimed marker.
-  jq -e '.batches == [{batch: "drain-20261020T101010Z-widget-1", started: "20261020T101010Z", last: "2026-10-21T09:00:01Z",
-          items: [{id: 12, title: "Delivered story", state: "Deployed", outcome: "delivered", prs: [7]}]}]' "$SNAP"
+  jq -e '.batches == [
+          {batch: "drain-20261021T000000Z-widget-1", started: "20261021T000000Z", last: "2026-10-21T00:00:00Z",
+           items: [{id: 13, title: "Unstamped story", state: "New", outcome: "claimed", prs: []}]},
+          {batch: "drain-20261020T101010Z-widget-1", started: "20261020T101010Z", last: "2026-10-21T09:00:01Z",
+           items: [{id: 12, title: "Delivered story", state: "Deployed", outcome: "delivered", prs: [7]}]}]' "$SNAP"
   jq -e '.board.item_url_base == "https://dev.azure.com/o/p/_workitems/edit/"' "$SNAP"
   # get_item per listed item, no separate get_relations request.
-  [ "$(grep -cE '/wit/workitems/[0-9]+\?' "$AZDO_STUB_LOG")" -eq 11 ]
+  [ "$(grep -cE '/wit/workitems/[0-9]+\?' "$AZDO_STUB_LOG")" -eq 13 ]
 }
 
 # --- batches and PRs from the board and the forge ------------------------------

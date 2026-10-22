@@ -43,12 +43,18 @@
 #     the component (AB#665) carry none and would otherwise vanish.
 #   * SCOPE. On a board that stamps a component (azuredevops, or mock with
 #     AZDO_COMPONENT set) list_items is project-wide, so it answers other
-#     components' items too. Only this component's Epics and Features are kept:
-#     those whose component field is this component, and those that are an
-#     ancestor (through the hierarchy) of a Story or Feature that is. Stories
-#     are scanned for batch markers and counted as unparented only when their
-#     component field is this component. On github the repository is the
-#     component and nothing is dropped.
+#     components' items too. An Epic, Feature or Story is dropped only when its
+#     component field is set to ANOTHER, non-empty value — unless the Epic or
+#     Feature is an ancestor (through the hierarchy) of a Story or Feature whose
+#     field is this component, which keeps it. An item whose field is empty or
+#     absent is kept as this component's: most Epics, Features and older
+#     Stories predate create_item stamping the component (AB#665) and would
+#     otherwise vanish from the roadmap. Each kept Epic and Feature carries
+#     `component_stamped` (false: the board names no component for it) so the
+#     page can say how many it took on trust. Stories are scanned for batch
+#     markers and counted as unparented on the same rule. On github the
+#     repository is the component, nothing is dropped, and
+#     `component_stamped` is null.
 #
 # ONE PROCESS, BOUNDED FAN-OUT. The port is sourced ONCE, in a subshell in the
 # project repository, and every board read is a call to its functions — never a
@@ -393,8 +399,9 @@ _es_list() {
     echo '[]' >"$work/meta.json"
   fi
 
-  # Stories scanned for markers: this component's (where the board stamps one),
-  # changed inside the window (no change date on the platform: all of them).
+  # Stories scanned for markers: all but another component's (where the board
+  # stamps one; an empty field is this component's), changed inside the window
+  # (no change date on the platform: all of them).
   cutoff="$(jq -rn --argjson d "$since" 'now - ($d * 86400) | strftime("%Y-%m-%dT%H:%M:%SZ")')"
   if [ -n "$item_jq" ]; then
     # Only Stories: meta also holds the Epics and Features read for their component.
@@ -402,7 +409,7 @@ _es_list() {
       --slurpfile items "$work/items.json" '
       ([$items[0][] | select(.type == $st) | .id]) as $s
       | .[] | select(.id as $i | $s | any(. == $i))
-      | select($scoped == 0 or ((.component // "") | tostring) == $c)
+      | select($scoped == 0 or (((.component // "") | tostring) as $v | ($v | test("\\S") | not) or $v == $c))
       | select(.changed == null or ((.changed | tostring) >= $cut)) | .id' \
       "$work/meta.json" >"$work/recent" || die 65 "the recent Stories could not be selected"
   else
@@ -541,21 +548,27 @@ jq -n \
   $items[0] as $items | $hier[0] as $hier | $meta[0] as $meta
   | ($items | map({key: (.id | tostring), value: .}) | from_entries) as $I
   | ($meta | map({key: (.id | tostring), value: .}) | from_entries) as $M
-  | def in_component($id): $scoped == 0 or ((($M[$id | tostring].component) // "") | tostring) == $component;
-    # Scope: this component s Epics and Features, plus every ancestor of an
-    # in-component Story or Feature (fixpoint over the hierarchy).
+  | def comp_of($id): (($M[$id | tostring].component) // "") | tostring;
+    def stamped($id): comp_of($id) | test("\\S");
+    # in_component: the field names this component. foreign: it names another.
+    # An empty field is neither, and is kept as this component s (AB#665).
+    def in_component($id): $scoped == 0 or comp_of($id) == $component;
+    def foreign($id): $scoped == 1 and stamped($id) and comp_of($id) != $component;
+    def stamp_flag($id): if $scoped == 0 then null else stamped($id) end;
+    # Scope: every Epic and Feature that is not another component s, plus every
+    # ancestor of an in-component Story or Feature (fixpoint over the hierarchy).
     def ancestors: . as $s
       | ([$hier[] | select(any(.children[]; . as $c | $s | any(. == $c))) | .parent] | unique) as $p
       | ($p - $s) as $new | if ($new | length) == 0 then $s else ($s + $new | unique | ancestors) end;
     ([$items[] | select(.type == $story or .type == $feature) | select(in_component(.id)) | .id] | ancestors) as $reach
   | ([$items[] | select(.type == $epic or .type == $feature)
-      | select(in_component(.id) or (.id as $i | $reach | any(. == $i))) | .id]) as $keep
+      | select((foreign(.id) | not) or (.id as $i | $reach | any(. == $i))) | .id]) as $keep
   | def kept: .id as $i | $keep | any(. == $i);
     def kids($p): ([$hier[] | select(.parent == $p) | .children[]]);
     def counts: map(.state | if . == "" then "(no state)" else . end)
                 | group_by(.) | map({key: .[0], value: length}) | from_entries;
     def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
-    def feat($f): $f + {stories: stories_of($f.id)};
+    def feat($f): $f + {component_stamped: stamp_flag($f.id), stories: stories_of($f.id)};
     ([$items[] | select(.type == $epic) | select(kept) | kids(.id)[]]) as $under_epic
   | ([$hier[] | .children[]] | unique) as $parented
   | ($markers[0] | group_by(.batch) | map({
@@ -587,11 +600,11 @@ jq -n \
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
-      | $e + {stories: stories_of($e.id),
+      | $e + {component_stamped: stamp_flag($e.id), stories: stories_of($e.id),
               features: [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | feat(.)]}],
     features_without_epic: [$items[] | select(.type == $feature) | select(kept)
       | select(.id as $id | $under_epic | index($id) | not) | feat(.)],
-    unparented_stories: ([$items[] | select(.type == $story) | select(in_component(.id))
+    unparented_stories: ([$items[] | select(.type == $story) | select(foreign(.id) | not)
                           | select(.id as $id | $parented | index($id) | not)] | counts),
     batches: $allb[:$nbatches],
     batches_seen: ($allb | length),

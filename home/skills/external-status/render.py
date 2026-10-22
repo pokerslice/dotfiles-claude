@@ -226,6 +226,11 @@ def main(snap_p, narr_p, out_p, strict):
             a, b = feat_counts(feats[ref["feature"]]); return a, b, feats[ref["feature"]], True
         return None, None, None, True
 
+    # Roadmap items the board names no component for (component_stamped is
+    # false): the collector keeps them as this project's, so the page says how
+    # many, once per id. The KPI counts include them.
+    unstamped = {e["id"] for e in S["epics"] if e.get("component_stamped") is False}
+    unstamped |= {f["id"] for f in feats.values() if f.get("component_stamped") is False}
     closed_epics = [e for e in S["epics"] if e["state"] in DONE]
     active_epics = [e for e in S["epics"] if e["state"] not in DONE]
 
@@ -552,7 +557,11 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     r.append("</svg>")
     w('<section aria-labelledby="roadmap"><h2 id="roadmap">Roadmap</h2>'
       '<p class="muted">Progress counts Stories under each Epic or Feature on the board. Items with no Stories yet are planned but not broken down.</p>'
-      f'<div class="roadbox">{"".join(r)}</div>'
+      + (f'<p class="small muted" id="unstamped-note">{esc(len(unstamped))} roadmap '
+         + ("item carries" if len(unstamped) == 1 else "items carry") + ' no component on the board; '
+         + ("it is" if len(unstamped) == 1 else "they are") + " included as this project's.</p>"
+         if unstamped else "")
+      + f'<div class="roadbox">{"".join(r)}</div>'
       '<ul class="small muted" style="margin:0;padding-left:18px;display:grid;gap:4px">'
       + "".join(f'<li><b style="color:var(--fg)">{esc(x["label"])}</b>: {esc(x.get("text",""))}</li>' for k in ("now", "next", "later") for x in N["roadmap"][k])
       + "</ul></section>")

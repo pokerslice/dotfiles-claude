@@ -78,8 +78,15 @@ What the snapshot holds:
   counted through hierarchy links, not through the component field, so Stories
   filed without a component still count.
 - On a board that stamps a component (Azure DevOps, or the mock board with a
-  component set), only this component's Epics and Features: those whose component
-  field is this one, and those above one of its Stories or Features. Another
+  component set), another component's work is left out: an Epic, Feature or Story
+  is dropped when its component field names a different component, unless it is
+  an Epic or Feature above one of this component's Stories or Features. An item
+  with no component on the board is kept as this one's, since most Epics,
+  Features and older Stories were filed before the component was stamped
+  (AB#665). Each kept Epic and Feature carries `component_stamped` (`false` when
+  the board names no component for it; `null` on a board that does not stamp
+  one), and the page says, next to the roadmap, how many roadmap items it
+  included that way. The Epic count at a glance includes them. Another
   component's Epic never reaches the page.
 - Features without an Epic, and open Stories without any parent.
 - The last N batches, from `[drain-batch]` markers. A PR URL in a Story's comments
