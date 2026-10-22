@@ -168,6 +168,49 @@ its own improvements.
 4. **Verify it landed:** `state=MERGED` is not proof — `git fetch origin` and grep
    a load-bearing line on `origin/main`; if absent, re-land onto `main`.
 
+## 6. Upstream routing: the repo's own board, or the harness
+
+A retro run in a **consuming repo** (any repo the harness is installed into)
+finds two kinds of thing, and they go to different places. First establish which
+repo this is. A repository **is the harness** when its top level carries both
+`scripts/feedback/port.sh` and `home/skills/harness-feedback/SKILL.md`; this
+probe is that definition, word for word the one in `/harness-feedback` § 1:
+
+<!-- harness-repo-probe:begin -->
+```sh
+top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$top" ] && [ -f "$top/scripts/feedback/port.sh" ] && [ -f "$top/home/skills/harness-feedback/SKILL.md" ]; then echo harness-repo; else echo consuming-repo; fi
+```
+<!-- harness-repo-probe:end -->
+
+| The finding is about… | Route (`route:`) |
+|---|---|
+| **the product**: this repo's code, tests, CI, configuration, or its own `.claude/CLAUDE.md` | `product`: this repo's own board, through `/refine` and the repo's board port (its own `board.env`), or its `docs/exec-plan.md` when it has no board. The retro PR of § 5 carries only this repo's own meta files. |
+| **the harness**: a harness agent, skill, hook, gate, port or template, or the process it imposes | in a consuming repo, `harness-feedback`: one report per finding through **`/harness-feedback`** (the feedback port), with `class` from the finding, `--skill`/`--phase` from its `attributable_to`, and the operator as the Reporter who sees and approves each payload. In the harness repo itself (`harness-repo` above) it is a `product` finding: § 5 as usual. |
+
+A consuming repo never writes to the harness maintainer's board, and needs no
+access to it: the feedback port is the whole route, and the destination is the
+harness's own decision, never the consuming repo's. A **feedback report** and a
+`feedback.env` never carry a board's coordinates: an organisation, a project, or
+a board or work-item URL, from this repo or any other. That ban is on the
+upstream report only. This retro's own `evidence:` and `target:` fields keep
+pointing at what they always do, PR URLs and work-item ids such as `AB#NNN`
+included; just do not copy them into the report text, where they would name
+this repo, which a report carries only when the operator opts in to an origin.
+
+Record every harness finding's `route:` as `harness-feedback <outcome>`, with
+the outcome from `/harness-feedback`'s output contract:
+
+| `<outcome>` | When |
+|---|---|
+| `filed <url>` | the operator approved and the report was filed. `decision` may be `declined`: a decline that came after the send (`decline` exited `4`) |
+| `bundled <path>` | approved, but kept as a local bundle (the transport is `bundle`, or the intake was unreachable): not sent. `decision` may be `declined`: a decline that came after the send (`decline` exited `4`) |
+| `uncertain` | it may be filed: `send` exited `4` because the transport said it acted but gave no location, or was asked to file the report and then failed; or `decline` exited `4` because a send of it was in flight, or its note says uncertain or records no outcome (one that found it filed or bundled records that outcome). Not retried |
+| `declined` | the operator did not approve it. Recorded, not dropped, and not moved onto the product board |
+| `dry-run` | `FEEDBACK_DRY_RUN` was set: nothing sent |
+| `refused (<exit>)` | the gate or the port refused it, nothing sent |
+| `not-shown (no Reporter)` | nobody was present to see and approve it (an unattended `/drain` end, a subagent, a scheduled run). Never shown and never sent; the finding stays in this output for the operator |
+
 ## Output contract
 
 ```retro
@@ -187,6 +230,7 @@ findings:
     mechanism:       gate | verification-step | process-step | accepted-risk
     change:          <the concrete gate/step, or the accepted risk + its reason>
     target:          <file the mechanism lands in, or "filed as AB#NNN">
+    route:           product | harness-feedback <outcome>   # § 6: filed <url> | bundled <path> | uncertain | declined | dry-run | refused (<exit>) | not-shown (no Reporter)
 qa_health:    healthy | at-risk | unsound  (screenplay maturity L<n.n>)
 mechanisms_proposed: <count>   # 0 is a valid, honest outcome
 ```

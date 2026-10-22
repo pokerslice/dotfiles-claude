@@ -26,14 +26,15 @@ Ships:
   `github-issues` (the harness's public intake, filed as the reporter).
 - `templates/feedback.env.example`, plus the onboarding step that provisions
   `feedback.env` (`home/skills/onboard-project/SKILL.md`, step 6).
+- The `/harness-feedback` skill (`home/skills/harness-feedback/`), the calling
+  skill: its `consent.sh` is the consent gate in front of `submit` (see
+  [What the approval binds](#what-the-approval-binds-and-what-it-does-not)).
 
 Does **not** ship (tracked separately; nothing here claims them):
 
 - the public intake repository itself: AB#761. Until it exists the intake
   constant is empty, `github-issues` is unavailable, and every report is kept
   as a local bundle (see [Destination](#destination-pinned-by-the-harness));
-- the `/harness-feedback` skill that shows a reporter the preview and collects
-  their approval: AB#655;
 - the maintainer-side intake bridge and triage: AB#656;
 - projection of `scripts/feedback/` into `~/.claude/`. The port runs from the
   harness checkout.
@@ -101,11 +102,20 @@ strictly less exposure than what was approved.
 A missing or malformed `--approve` is a usage error (exit `64`).
 
 **What this does and does not prove.** The port sends only the exact bytes, to
-the exact destination, that the token names. It cannot see a person, so whether
-a human saw the report before approving is the calling skill's job: it is
-instructed, not enforced, here. REQ-652 scenario 3 ("nothing is sent without the
-reporter seeing the payload") is fully met only with AB#655. The token is not a
-secret and is not authentication.
+the exact destination, that the token names. It cannot see a person. The
+`/harness-feedback` skill's `home/skills/harness-feedback/consent.sh` is the
+consent gate: `show` prints the reporter the destination, title and body (never
+the token) and keeps a record of that payload; `send <id>` submits only a
+payload that has a `show` record, with that record's own token, once, and only
+within `FEEDBACK_PREVIEW_TTL` seconds of the show; `decline <id>` discards it
+without calling the port, so a report declined before any send of it makes
+zero transport calls (a send in flight, or one already made, cannot be
+recalled: `decline` says so and exits `4`).
+What the gate enforces is that a `show` record exists for the exact payload.
+That a **person** saw the view and approved it is instructed by the skill, not
+enforced: an agent can run `show` then `send` back to back. Nor can it stop an
+agent that calls `port.sh submit` directly: the token remains the hard
+boundary. The token is not a secret and is not authentication.
 
 ## Trust assumptions
 
@@ -164,8 +174,8 @@ The payload file preview writes at `--out` is mode `0600`.
 Prefer `--text-file -` (the text on stdin) to `--text <t>`. An argument is in
 the process list, readable by every user on the machine, for as long as preview
 runs; stdin is not. `--text` remains for a short, non-sensitive line typed by
-hand. The `/harness-feedback` skill (AB#655) must pass the reporter's text on
-stdin.
+hand. The `/harness-feedback` skill passes the reporter's text on stdin:
+`consent.sh show` accepts it no other way.
 
 ### Outcome vocabulary
 
@@ -567,7 +577,13 @@ address the harness does not have:
 - the exact commands that file it once a channel exists: `preview
   --from-bundle <file> --out <file>.json`, then `submit` with the approval that
   preview prints. Filing later is a new approval for the destination that
-  exists then.
+  exists then. When the report went through the `/harness-feedback` skill,
+  its `consent.sh` replaces those two commands with the one route back through
+  its gate, `consent.sh show --from-bundle <file>`, so the reporter is shown the
+  rebuilt report before it can be sent. When that send is UNCERTAIN
+  (`consent.sh` exit `4`: the transport may have filed the report before the
+  bundle was written), it offers no route at all, and drops or rewrites the
+  lines above that say the report was not sent or can be filed later.
 
 ### github-issues — the public intake
 
