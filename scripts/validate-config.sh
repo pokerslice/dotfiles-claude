@@ -2206,17 +2206,37 @@ forge_access_re="${forge_access_re}"'|\baz[[:space:]]+devops[[:space:]]+invoke[^
 # retired, pr-reviewer is renamed to reviewer and now reads PR metadata through
 # scripts/forge/port.sh (no direct code-host call), and retrospective moved to
 # docs/phase6-pending-agents/ (outside the scanned tree). No agent reaches a code
-# host directly anymore, so the allowlist is empty. Keep it that way: a new entry
-# means a new direct-access call site that should route through the forge port.
-forge_access_allow=()
+# host directly anymore. Keep it that way: a new entry means a new direct-access
+# call site that should route through the forge port, and it names the story
+# that removes it.
+forge_access_allow=(
+  # DEFERRED: AB#800 — delete this entry when AB#800 adds list_proposals to the forge port and collect.sh reads PR lists through it.
+  "home/skills/external-status/collect.sh"      # `gh pr list` only — pinned by forge_access_only below
+)
+# Per-file pin for an allowlisted file: every code-host match in it must be
+# exactly this subcommand (an ERE over the matched text). A file allowlisted
+# for one read must not grow a second, different call site under the same
+# entry — `gh pr merge` in collect.sh is a FAIL, not an "allowlisted" line.
+# "file|regex" pairs (bash 3.2 has no associative arrays).
+forge_access_only=(
+  "home/skills/external-status/collect.sh|^gh[[:space:]]+pr[[:space:]]+list\$"
+)
 # STRUCTURAL: operations the forge contract does not cover, so there is nothing
 # to route them through. These do NOT shrink — they change only if the contract
 # grows an operation for them.
 forge_access_out_of_scope=(
   ".github/workflows/release.yml"               # `gh release create` — the contract (v1.0.0) has no release operation
-  # DEFERRED: AB#800 — temporary: delete this entry when AB#800 adds list_proposals to the forge port.
-  "home/skills/external-status/collect.sh"      # `gh pr list` — the forge port has no operation that lists proposals, so the skill reads PR lists with gh directly
 )
+# forge_access_pin_check <file> <regex> — the SINGLE source of truth for the
+# per-file pin, used by the real gate below and by its negative control.
+# Prints each match that is not the pinned subcommand; exit 1 if any.
+forge_access_pin_check() {
+  local bad
+  bad="$(grep -oE "$forge_access_re" "$1" 2>/dev/null | grep -vE "$2" || true)"
+  [ -z "$bad" ] && return 0
+  printf '%s\n' "$bad" | sed 's/^/      /'
+  return 1
+}
 forge_access=0
 forge_allow_hit=()
 while IFS= read -r -d '' f; do
@@ -2236,8 +2256,18 @@ while IFS= read -r -d '' f; do
       [ "$f" = "$a" ] && { allowed=1; forge_allow_hit+=("$a"); break; }
     done
   fi
-  if [ "$allowed" -eq 1 ]; then
+  pin_ok=1
+  for pin in "${forge_access_only[@]}"; do
+    if [ "$f" = "${pin%%|*}" ] && ! forge_access_pin_check "$f" "${pin#*|}"; then
+      echo "FAIL: $f is allowlisted only for '${pin#*|}', but the call site(s) above are something else; route them through scripts/forge/port.sh"
+      pin_ok=0
+      forge_access=1
+    fi
+  done
+  if [ "$allowed" -eq 1 ] && [ "$pin_ok" -eq 1 ]; then
     echo "ok:   $f — $n allowlisted call site(s) awaiting the story that deletes the file"
+  elif [ "$allowed" -eq 1 ]; then
+    :
   else
     echo "FAIL: $f reaches a code host directly ($n call site(s)); route it through scripts/forge/port.sh"
     grep -nE "$forge_access_re" "$f" | sed 's/^/      /'
@@ -2273,6 +2303,31 @@ else
   echo "FAIL: negative control — a synthetic 'gh pr merge' line was not caught; the code-host-access scan above cannot be trusted"
   fail=1
 fi
+# Negative control for the per-file pin: a COPY of each pinned file (an
+# isolated mktemp file, never the file itself) with a synthetic `gh pr merge`
+# appended must fail forge_access_pin_check, and the unmodified copy must pass.
+for pin in "${forge_access_only[@]}"; do
+  pin_file="${pin%%|*}" pin_re="${pin#*|}"
+  if ! pin_fixture="$(mktemp)" || ! cp "$pin_file" "$pin_fixture" 2>/dev/null; then
+    echo "FAIL: negative control — could not make a copy of $pin_file to test its pin; the per-file pin above is unproven"
+    fail=1
+    [ -z "${pin_fixture:-}" ] || rm -f "$pin_fixture"
+    continue
+  fi
+  if ! forge_access_pin_check "$pin_fixture" "$pin_re" >/dev/null; then
+    echo "FAIL: negative control — an unmodified copy of $pin_file fails its own pin; the control below proves nothing"
+    fail=1
+  else
+    printf '%s\n' 'gh pr merge 123 --squash' >>"$pin_fixture"
+    if forge_access_pin_check "$pin_fixture" "$pin_re" >/dev/null; then
+      echo "FAIL: negative control — a copy of $pin_file with a synthetic 'gh pr merge' passed its pin; the per-file pin above cannot be trusted"
+      fail=1
+    else
+      echo "ok:   negative control — a copy of $pin_file with a synthetic 'gh pr merge' is caught by its pin, confirming it has teeth"
+    fi
+  fi
+  rm -f "$pin_fixture"
+done
 
 # -----------------------------------------------------------------------------
 # AB#544: PR #79 merged RED because `gh pr checks | tail && gh pr merge` gates
