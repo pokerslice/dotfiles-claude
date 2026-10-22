@@ -348,16 +348,22 @@ local_adapter() {
   done
 }
 
-@test "feedback port: the port never evaluates, never sources its config, and never calls mktemp" {
-  run grep -nE '(^|[^_[:alnum:]])eval[[:space:]]' "$FB"/*.sh
-  [ "$status" -eq 1 ]
-  # Every source statement names the port's own code: its library, its loader,
-  # or an adapter that passed _fb_transport_known. Nothing else is sourced. The
-  # one exception is the maintainer-side intake bridge (bridge.sh, AB#656), not
-  # part of the port: it alone may also source the board port and its
-  # one-line sanitizer, by a path under the harness root.
-  sources="$(grep -HE '^[[:space:]]*(source|\.)[[:space:]]+' "$FB"/*.sh | sed 's/:[[:space:]]*/:/')"
-  [ -n "$sources" ]
+# sources_allowed <dir> — 0 when every source statement in <dir>/*.sh names the
+# port's own code: its library, its loader, or an adapter that passed
+# _fb_transport_known. Nothing else is sourced. The one exception is the
+# maintainer-side intake bridge (bridge.sh, AB#656), not part of the port: it
+# alone may also source the board port and its one-line sanitizer, by a path
+# under the harness root. A statement is found at the start of a line (`source`
+# or `.`) or, for `source`, after `;`, `&&`, `||`, `|`, `(` or `{` on a
+# non-comment line (`.` there is too common in jq programs to tell apart), and
+# must be the WHOLE line, so a second statement after an allowed one fails it
+# too. Reasons on
+# stdout; explicit returns, so it is a real check inside `run` as well.
+sources_allowed() {
+  local d="$1" s f bad=0 sources
+  sources="$(grep -HE '^[[:space:]]*(source|\.)[[:space:]]+|^[^#]*[;&|({][[:space:]]*source[[:space:]]+' "$d"/*.sh \
+    | sed 's/:[[:space:]]*/:/')"
+  [ -n "$sources" ] || { echo "no source statement found at all"; return 1; }
   while IFS= read -r s; do
     f="${s%%:*}"
     s="${s#*:}"
@@ -366,14 +372,49 @@ local_adapter() {
       'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"') ;;
       'source "${FEEDBACK_PORT_DIR}/${name}.sh"') ;;
       'source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/sanitize-untrusted-text.sh"'|'source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/port.sh"')
-        [ "$f" = "${FB}/bridge.sh" ] || { echo "unexpected source in $f: $s"; false; } ;;
-      *) echo "unexpected source in $f: $s"; false ;;
+        [ "$f" = "${d}/bridge.sh" ] || { echo "unexpected source in $f: $s"; bad=1; } ;;
+      *) echo "unexpected source in $f: $s"; bad=1 ;;
     esac
   done <<<"$sources"
+  return "$bad"
+}
+
+@test "feedback port: the port never evaluates, never sources its config, and never calls mktemp" {
+  run grep -nE '(^|[^_[:alnum:]])eval[[:space:]]' "$FB"/*.sh
+  [ "$status" -eq 1 ]
+  # Every source statement names the port's own code (sources_allowed).
+  run sources_allowed "$FB"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
   # No mktemp at all, $(mktemp) included: it creates a file and closes it, so
   # writing it means reopening it by name (see the partial report in preview).
   run grep -nE '(^|[^_[:alnum:]])mktemp([^_[:alnum:]]|$)' "$FB"/*.sh
   [ "$status" -eq 1 ] || { echo "mktemp in the port: $output"; false; }
+}
+
+@test "feedback port: falsification: the source allowlist fails for a board-port source outside bridge.sh, and for a second statement on a bridge.sh source line" {
+  mk() { rm -rf "${T}/src-$1"; cp -R "$FB" "${T}/src-$1"; }
+  # the control: an unmodified copy passes
+  mk ok
+  run sources_allowed "${T}/src-ok"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  # lib.sh sourcing the board port: allowed only in bridge.sh
+  mk lib
+  printf '%s\n' 'source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/port.sh"' >>"${T}/src-lib/lib.sh"
+  run sources_allowed "${T}/src-lib"
+  [ "$status" -eq 1 ] || { echo "an extra source in lib.sh passed"; false; }
+  [[ "$output" == *"unexpected source in ${T}/src-lib/lib.sh"* ]] || false
+  # bridge.sh: an allowed source line with a second statement after it
+  mk tail
+  sed 's|^source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/sanitize-untrusted-text.sh"$|&; source /tmp/elsewhere.sh|' \
+    "${FB}/bridge.sh" >"${T}/src-tail/bridge.sh"
+  if cmp -s "${FB}/bridge.sh" "${T}/src-tail/bridge.sh"; then echo "fixture: the sed changed nothing"; false; fi
+  run sources_allowed "${T}/src-tail"
+  [ "$status" -eq 1 ] || { echo "a second statement on a bridge.sh source line passed"; false; }
+  # bridge.sh: a source statement after another command on the same line
+  mk lead
+  printf '%s\n' ': ok; source /tmp/elsewhere.sh' >>"${T}/src-lead/bridge.sh"
+  run sources_allowed "${T}/src-lead"
+  [ "$status" -eq 1 ] || { echo "a source after ';' passed"; false; }
 }
 
 # @verifies REQ-652: a hostile file in the working directory is never read as an adapter declaration.
