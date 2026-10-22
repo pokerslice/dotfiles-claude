@@ -46,7 +46,7 @@ setup() {
   T="$BATS_TEST_TMPDIR"
 
   # Never inherit a developer's board or forge selection, coordinates or state.
-  unset AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID AZURE_DEVOPS_EXT_PAT \
+  unset AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID AZURE_DEVOPS_EXT_PAT AZDO_DISABLE_AAD \
         BOARD_DRY_RUN BOARD_PROFILE BOARD_PLATFORM BOARD_CONFIG MOCK_BOARD_STATE \
         FORGE_CONFIG FORGE_PLATFORM FORGE_GITHUB_OWNER FORGE_GITHUB_REPO \
         GITHUB_OWNER GITHUB_REPO GH_TOKEN GITHUB_TOKEN \
@@ -592,6 +592,97 @@ gh_pr() {
   run grep -c 'Their epic' "$PAGE"
   [ "$output" = "0" ]
   [ "$(kpi 'active roadmap Epics')" = "2" ]
+}
+
+# --- the Azure DevOps adapter, end to end, against a curl stub -----------------
+
+# azdo_stub — curl and az stubs serving the board in $AZDO_STUB_BOARD
+# ({items: {"<id>": {type, title, state, changed, component, children, comments}}})
+# the way Azure DevOps answers the adapter's requests; every URL is logged to
+# $AZDO_STUB_LOG and every az call to $AZ_LOG. Comments are answered NEWEST
+# FIRST, so the collector has to order them by date.
+azdo_stub() {
+  mkdir -p "${T}/azbin"
+  export AZDO_STUB_BOARD="${T}/azdo-board.json" AZDO_STUB_LOG="${T}/azdo-urls.log" AZ_LOG="${T}/az.log"
+  : >"$AZDO_STUB_LOG"; : >"$AZ_LOG"
+  cat >"${T}/azbin/curl" <<'SH'
+#!/bin/bash
+out=""; data=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "-o" ] && out="$a"; [ "$prev" = "-d" ] && data="$a"; prev="$a"
+done
+url="${*: -1}"
+B="$AZDO_STUB_BOARD"
+printf '%s\n' "$url" >>"$AZDO_STUB_LOG"
+case "$url" in
+  */wit/wiql\?*)
+    wit="$(jq -r '.query' <<<"$data" | sed -n "s/.*WorkItemType\] = '\([^']*\)'.*/\1/p")"
+    jq --arg t "$wit" '{workItems: [.items | to_entries[] | select(.value.type == $t) | {id: (.key | tonumber)}]}' "$B" >"$out" ;;
+  */wit/workitems\?ids=*)
+    ids="${url#*ids=}"; ids="${ids%%&*}"
+    jq --arg ids "$ids" '. as $b | {value: [($ids | split(","))[] as $i | $b.items[$i]
+      | {id: ($i | tonumber), fields: {"System.Title": .title, "System.State": .state}}]}' "$B" >"$out" ;;
+  */wit/workitems/*)
+    id="${url##*/workitems/}"; id="${id%%\?*}"
+    jq --arg i "$id" '.items[$i] as $x | {id: ($i | tonumber),
+      fields: {"System.Title": $x.title, "System.ChangedDate": $x.changed, "Custom.targetComponentID": $x.component},
+      relations: [$x.children[]? | {rel: "System.LinkTypes.Hierarchy-Forward", url: ("https://dev.azure.com/o/p/_apis/wit/workItems/\(.)")}]}' "$B" >"$out" ;;
+  */wit/workItems/*/comments\?*)
+    id="${url##*/workItems/}"; id="${id%%/*}"
+    jq --arg i "$id" '{comments: ([.items[$i].comments[]? | {text, createdDate: .date, createdBy: {displayName: "drain"}}] | reverse)}' "$B" >"$out" ;;
+  *) printf '404'; exit 0 ;;
+esac
+printf '200'
+SH
+  printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"$AZ_LOG"\necho stub-token\n' >"${T}/azbin/az"
+  chmod +x "${T}/azbin/curl" "${T}/azbin/az"
+  printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=o\nAZDO_PROJECT=p\nAZDO_COMPONENT=widget\nAZDO_COMPONENT_ID=1\n' >"${R}/board.env"
+}
+
+@test "AB798: on Azure DevOps the collector resolves the identity once, scopes to the component, and orders comments by date" {
+  azdo_stub
+  local recent old
+  recent="$(jq -rn 'now - 86400 | todate')"; old="2020-01-01T00:00:00Z"
+  jq -n --arg e "$WIT_EPIC" --arg f "$WIT_FEATURE" --arg s "$WIT_STORY" --arg r "$recent" --arg o "$old" '{items: {
+    "10": {type: $e, title: "Ours", state: "Active", changed: $r, component: "widget", children: [11]},
+    "11": {type: $f, title: "Our feature", state: "Active", changed: $r, component: "widget", children: [12, 13]},
+    "12": {type: $s, title: "Delivered story", state: "Deployed", changed: $r, component: "widget", comments: [
+            {text: "<div>[drain-batch] drain-20261020T101010Z-widget-1 claimed</div>", date: "2026-10-20T10:10:10.5Z"},
+            {text: "https://github.com/acme/widget/pull/7", date: "2026-10-21T09:00:00.25Z"},
+            {text: "[drain-batch] drain-20261020T101010Z-widget-1 delivered", date: "2026-10-21T09:00:01.125Z"}]},
+    "13": {type: $s, title: "Unstamped story", state: "New", changed: $r, component: null,
+           comments: [{text: "[drain-batch] drain-20261021T000000Z-widget-1 claimed", date: "2026-10-21T00:00:00Z"}]},
+    "20": {type: $e, title: "Theirs", state: "Active", changed: $r, component: "other", children: [21]},
+    "21": {type: $f, title: "Their feature", state: "Active", changed: $r, component: "other", children: [22]},
+    "22": {type: $s, title: "Their story", state: "New", changed: $r, component: "other"},
+    "30": {type: $e, title: "Shared", state: "Active", changed: $r, component: "other", children: [31]},
+    "31": {type: $f, title: "Shared feature", state: "Active", changed: $r, component: "other", children: [32]},
+    "32": {type: $s, title: "Our story there", state: "New", changed: $r, component: "widget"},
+    "40": {type: $s, title: "Old loose story", state: "", changed: $o, component: "widget"}}}' >"$AZDO_STUB_BOARD"
+
+  PATH="${T}/azbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # One identity resolution for the whole run (not one per read).
+  [ "$(wc -l <"$AZ_LOG" | tr -d ' ')" = "1" ]
+  # Scope: ours by field, the shared Epic and Feature as ancestors of our Story;
+  # theirs is gone.
+  jq -e '[.epics[].id] == [10, 30] and [.epics[] | select(.id == 10) | .features[].id] == [11]
+         and [.epics[] | select(.id == 30) | .features[].id] == [31]' "$SNAP"
+  run jq -r '[.. | objects | select(.id? == 20 or .id? == 21)] | length' "$SNAP"
+  [ "$output" = "0" ]
+  # Hierarchy from get_item's relations; the unstamped Story still counts.
+  jq -e '(.epics[] | select(.id == 10) | .features[0].stories) == {"Deployed": 1, "New": 1}' "$SNAP"
+  jq -e '.unparented_stories == {"(no state)": 1}' "$SNAP"
+  # Comments read only for in-component Stories changed in the window.
+  run grep -oE '/workItems/[0-9]+/comments' "$AZDO_STUB_LOG"
+  [ "$(printf '%s\n' "$output" | sort | tr '\n' ' ')" = "/workItems/12/comments /workItems/32/comments " ]
+  # Answered newest first, ordered by date: the PR follows the claimed marker.
+  jq -e '.batches == [{batch: "drain-20261020T101010Z-widget-1", started: "20261020T101010Z", last: "2026-10-21T09:00:01Z",
+          items: [{id: 12, title: "Delivered story", state: "Deployed", outcome: "delivered", prs: [7]}]}]' "$SNAP"
+  jq -e '.board.item_url_base == "https://dev.azure.com/o/p/_workitems/edit/"' "$SNAP"
+  # get_item per listed item, no separate get_relations request.
+  [ "$(grep -cE '/wit/workitems/[0-9]+\?' "$AZDO_STUB_LOG")" -eq 11 ]
 }
 
 # --- batches and PRs from the board and the forge ------------------------------
