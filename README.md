@@ -108,7 +108,7 @@ combination reduces to one row from each table.
 
 Machine prerequisites, in order of how loudly things break without them: **`jq`**
 (hard requirement — without it every governance hook is inert and `install.sh`
-fails), **git**, the **Claude Code CLI** (needed for MCP registration; `install.sh`
+fails), **git ≥ 2.31** (older git cannot report which hooks directory it searches, so the hooks step fails closed), the **Claude Code CLI** (needed for MCP registration; `install.sh`
 skips that step with a warning otherwise), **`gh`** authenticated for GitHub-hosted
 work, and **`az` + `az login`** for anything Azure DevOps (board port, MCP — see
 [MCP credentials](#mcp-credentials)). `bats`/`shellcheck` are only needed to develop
