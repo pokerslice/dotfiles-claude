@@ -632,24 +632,25 @@ _adapter_get_reviews() {
        reviews: $r}'
 }
 
-# _adapter_list_proposals — derived from the simulated platform's list. Its
-# records already carry per-check verdicts in the contract's vocabulary; the
-# aggregate verdict is the port's.
+# _adapter_list_proposals <state> <since> <limit> <with-checks> — derived from
+# the simulated platform's list. Its records already carry per-check verdicts in
+# the contract's vocabulary; the aggregate verdict is the port's, and with
+# with-checks 0 no check result is passed on (check_runs null).
 _adapter_list_proposals() {
   _mock_guard_identity || return $?
-  local state="$1" since="$2" limit="$3"
+  local state="$1" since="$2" limit="$3" with_checks="${4:-1}"
   _mock_init || return 1
   _mock_nowrite && { _forge_nowrite_read_refusal list_proposals; return $?; }
   local raw rc=0
   raw="$(_mockapi_list_proposals "$state" "$since" "$limit")" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq --argjson limit "$limit" '
+  jq --argjson limit "$limit" --argjson wc "$with_checks" '
     {truncated: (length > $limit),
      proposals: [.[:$limit][] | {number: (.id | tonumber), title, url,
                   merged_at: (.merged_at // null), updated_at: (.updated_at // null),
                   head_ref: .source_branch,
                   is_cross_repository: (.is_cross_repository // false),
-                  check_runs: (.checks // [])}]}' <<<"$raw"
+                  check_runs: (if $wc == 1 then (.checks // []) else null end)}]}' <<<"$raw"
 }
 
 _adapter_land_proposal() {

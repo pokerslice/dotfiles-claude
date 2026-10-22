@@ -195,15 +195,35 @@ verdict on a change. The queue ejects nothing, leaves the unit queued and exits
 integration queue).
 
 Exit `2` is reserved in the same way the board port reserves it: it means "this
-platform cannot express this operation", and an adapter must return it rather
-than faking a result. **An adapter never reports success without performing the
+platform cannot express this operation", and an adapter must decline rather
+than fake a result. **An adapter never reports success without performing the
 operation.**
+
+**Exit `2` is the port's answer, never an adapter's.** Exit 2 is also what `jq`
+says on a usage or I/O error and what bash says on a syntax error, so a 2 that
+merely came back from inside an adapter proves nothing about the platform:
+
+- An adapter declines an operation by **declaring** it — omitting
+  `_adapter_<op>` and defining `_adapter_declines_<op>`, which prints the reason
+  — never by returning 2. The port prints that reason under its own error.
+- Every exit 2 the port answers comes with this exact line on stderr:
+
+  ```
+  forge-port: not supported on this platform (exit 2)
+  ```
+
+  A caller that treats exit 2 as "not supported" (and not as a failure) checks
+  for that line. An exit 2 without it — a syntax error in the port, say — is a
+  failure like any other.
+- An adapter function that ends with exit 2 is reported by the port as a
+  failure (exit `1`), with a line saying so.
 
 ## Operation set
 
 Every adapter exposes each operation below as a shell function named
 `_adapter_<operation>`, or omits it — in which case the dispatcher returns the
-reserved exit `2`. The CLI form is:
+reserved exit `2` (an adapter that omits one on purpose says why in
+`_adapter_declines_<operation>`; see § Exit vocabulary). The CLI form is:
 
 ```sh
 bash scripts/forge/port.sh <operation> [args...]
@@ -308,46 +328,64 @@ Only each reviewer's latest verdict counts.
 List proposals, open or merged, each with its aggregate check verdict.
 
 ```sh
-list_proposals --state open|merged [--merged-since YYYY-MM-DD] [--limit N]
+list_proposals --state open|merged [--merged-since YYYY-MM-DD] [--limit N] [--no-checks]
 # --state         — REQUIRED: open (not yet merged or closed; drafts included) | merged
-# --merged-since  — merged proposals only: merged on or after this date (UTC)
+# --merged-since  — merged proposals only: merged on or after this calendar date (UTC)
 # --limit         — at most N proposals (1–99999, default 100)
+# --no-checks     — do not read check results; every checks is null
 
 # Returns on stdout:
 #   {"state":…,"truncated":true|false,
 #    "proposals":[{"number":…,"title":…,"url":…,"merged_at":…,"updated_at":…,
 #                  "head_ref":…,"is_cross_repository":true|false,"checks":…}]}
-#   checks ∈ passing | failing | pending | none   (the get_checks aggregate rule)
-#   truncated — the platform had more than --limit proposals to give
-#   merged_at — a timestamp on every merged proposal; null on an open one
+#   checks ∈ passing | failing | pending | none   (the get_checks aggregate rule);
+#            null under --no-checks
+#   truncated — the platform had more than --limit proposals to give, or may
+#               have had (see the GitHub adapter below)
+#   merged_at — a UTC timestamp (…T…Z) on every merged proposal; null on an open one
+#   updated_at — a UTC timestamp, or null
 # Exit: 0 success, 2 not supported, 64 usage, non-zero failure
 ```
 
-This is a **read**, and needs no authority beyond reading proposals. Like every
-read it fails in no-write mode: a list nobody asked the platform for is no more
-fakeable than a verdict.
+This is a **read**. It needs authority to read proposals and, unless
+`--no-checks`, their check results (on GitHub: commit statuses too — see the
+adapter's `get_required_authority`). Like every read it fails in no-write mode:
+a list nobody asked the platform for is no more fakeable than a verdict.
 
 **Truncation is the port's answer, not the caller's guess.** An adapter asks the
 platform for one more than `--limit` and reports `truncated` when it got it, so
-"exactly N proposals exist" and "there were more" stay distinguishable.
+"exactly N proposals exist" and "there were more" stay distinguishable. Where
+the platform itself stops answering short of that (a search with a result
+ceiling), a full ceiling's worth is reported `truncated`: an answer that may be
+short is never reported complete.
 
 **The aggregate verdict is computed once, by the port.** An adapter translates
 its platform's per-check states into the per-check vocabulary of `get_checks`
 (`passing | failing | pending | skipped`) and the port applies the aggregate
-rule of `get_checks` to them. On GitHub a check that ended as `STARTUP_FAILURE`,
+rule of `get_checks` to them. Only a check still queued or running is
+`pending`; a state that ended any other way, or one the adapter does not
+recognise, is `failing`. On GitHub a check that ended as `STARTUP_FAILURE`,
 `ACTION_REQUIRED` or `STALE` is `failing`: none of them is a pass.
 
+**The verdict is advisory: for showing, never for landing.** A platform may cap
+the check results it returns per proposal in a list (GitHub's rollup does), so
+a proposal with many checks can list as `passing` while a check past the cap
+failed. `land_proposal` never reads it: the landing gate reads `get_checks` for
+the one proposal it lands.
+
 **The port validates the adapter's answer.** A document that is not the shape
-above — a non-boolean `truncated` or `is_cross_repository`, a non-integer
-number, a merged proposal with no `merged_at`, more proposals than `--limit`, a
-per-check verdict outside the vocabulary — is a failure (exit `1`), never a
-partial list.
+above — not exactly one JSON document, a non-boolean `truncated` or
+`is_cross_repository`, a non-integer number, a merged proposal whose `merged_at`
+is not a UTC timestamp, an open one whose `merged_at` is not null, more
+proposals than `--limit`, a per-check verdict outside the vocabulary, check
+results under `--no-checks` — is a failure (exit `1`), never a partial list.
+A `--merged-since` that is not a calendar date (`2026-02-31`) is a usage error.
 
 | Adapter | `list_proposals` |
 |---|---|
-| `github` | `gh pr list` with the pull requests' `statusCheckRollup`; `--merged-since` is the `merged:>=` search qualifier. No other `gh` subcommand is used |
-| `mock` | from the simulated platform's proposals; a test seeds them into the state file's `proposals` (with `merged_at`, `updated_at`, `is_cross_repository`, `checks`) |
-| `azuredevops` | **exit `2`** — Azure DevOps reports check results per pull request rather than in a list, and has no merged-since filter, so no single read answers the operation |
+| `github` | `gh pr list` with the pull requests' `statusCheckRollup` (left out under `--no-checks`), besides the `gh auth status` identity probe every operation makes; no other `gh` subcommand. `--merged-since` is the `merged:>=` search qualifier, and GitHub's search answers at most 1000 results: the adapter asks for no more, and reports a full 1000 as `truncated` unless `--limit` is below 1000 |
+| `mock` | from the simulated platform's proposals; a test seeds them into the state file's `proposals` (with `merged_at`, `updated_at`, `is_cross_repository`, `checks`). Like every mock read it records the call in the state file |
+| `azuredevops` | **declined (exit `2`)** — Azure DevOps reports check results per pull request rather than in a list, and has no merged-since filter, so no single read answers the operation |
 
 ### land_proposal
 
@@ -585,6 +623,12 @@ its reviews, and refuses to proceed when it is not landable.
 **The two verdicts are gated separately**, because only one of them is something
 a checks answer can speak to.
 
+A verdict is **read** only from exactly one JSON document whose `verdict` is in
+the operation's vocabulary (and a target branch only from exactly one
+`get_proposal` document). An empty answer, two documents one after the other,
+or a word outside the vocabulary is "could not be read" below — never a
+verdict that matches no row and so blocks nothing.
+
 ### Review verdicts — never waived
 
 | Condition | Outcome |
@@ -699,7 +743,9 @@ To add a platform adapter:
 
 1. Create `scripts/forge/<platform>.sh`.
 2. Implement `_adapter_<operation>` for every operation in the operation set, or
-   omit it deliberately and accept the reserved exit `2`.
+   omit it deliberately, say why in `_adapter_declines_<operation>`, and accept
+   the reserved exit `2` the port then answers. Never return 2 from an adapter
+   function: the port reports it as a failure.
 3. Implement **every required adapter hook** (see that section). These are not
    optional and there is no graceful degradation: the port requires them and the
    conformance suite asserts them.
@@ -717,7 +763,7 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
-| 1.3.0 | Adds the read operation `list_proposals` (AB#800): open or merged proposals with the port-computed aggregate check verdict and a port-carried `truncated` flag; the port validates the adapter's document. Implemented by `github` and `mock`; `azuredevops` answers the reserved exit `2`. |
+| 1.3.0 | Adds the read operation `list_proposals` (AB#800): open or merged proposals with the port-computed, advisory aggregate check verdict (`--no-checks` leaves it out), and a port-carried `truncated` flag; the port validates the adapter's document as exactly one. Implemented by `github` and `mock`; `azuredevops` declines it. Exit `2` becomes the port's answer only: it carries the `forge-port: not supported on this platform (exit 2)` line, adapters decline through `_adapter_declines_<op>`, and an adapter's own exit 2 is reported as a failure. The landing gate reads exactly one `get_proposal` / `get_checks` / `get_reviews` document with a verdict in the vocabulary, else refuses as unreadable. |
 | 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |

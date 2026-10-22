@@ -69,9 +69,15 @@ and `forge.env` are read as data, never sourced.
 | Exit | Meaning | What you do |
 |---|---|---|
 | `0` | the snapshot is written | go on |
-| `2` | the board adapter cannot do a read this needs, or the forge adapter cannot list proposals (`list_proposals`; the Azure DevOps forge cannot). The op and the platform are named | **STOP**. For the board, read the `port:` lines printed above the message first: on a legacy-exit2 adapter (Azure DevOps, GitHub) exit 2 also means the read FAILED (auth, network, a bad answer), not only "unsupported". The forge port's exit 2 is never a failure; its `forge:` lines say why. Report the named op and what those lines say. There is no page without it |
+| `2` | the board adapter cannot do a read this needs. The op and the platform are named | **STOP**. Read the `port:` lines printed above the message first: on a legacy-exit2 adapter (Azure DevOps, GitHub) exit 2 also means the read FAILED (auth, network, a bad answer), not only "unsupported". Report the named op and what those lines say. There is no page without it |
 | `64` | usage | fix the command |
-| `65` | config, an unreachable, DRY-RUN or empty board, an unreadable forge (any forge port failure, including no-write mode), an incomplete read fan-out, a board or forge answer of the wrong shape, a relative `EXTERNAL_STATUS_*` or `FORGE_CONFIG` override, a missing `EXTERNAL_STATUS_FORGE` port, or a missing tool | **STOP**. Report the reason |
+| `65` | config, an unreachable, DRY-RUN or empty board, an unreadable forge (any forge port failure, including no-write mode, a `forge.env` naming a platform with no adapter such as `gitlab`, and an exit 2 that does not carry the port's not-supported line), an incomplete read fan-out, a board or forge answer of the wrong shape, a relative `EXTERNAL_STATUS_*` or `FORGE_CONFIG` override, a missing `EXTERNAL_STATUS_FORGE` port, or a missing tool | **STOP**. Report the reason |
+
+A forge whose adapter cannot list proposals (the Azure DevOps forge) is **not** a
+stop: the forge port answers its reserved exit `2` together with its
+`forge-port: not supported on this platform (exit 2)` line, the collector prints the
+port's `forge:` lines, records the note "forge '…' cannot list pull requests …: pull
+requests were not read", and exits `0` with a page built from the board.
 
 On any non-zero exit there is no snapshot: the collector removes the file at `--out`
 before it reads anything, so an earlier run's snapshot is gone too. **Never fill the
@@ -107,12 +113,14 @@ What the snapshot holds:
   belongs to the batch whose marker it follows on that Story, not to every batch the
   Story was in. A marker whose date is impossible, or more than a day ahead, is
   dropped (read as prose) and counted in the collector's `markers:` progress line.
-- Merged PRs from the last six weeks, read by merge date, and open PRs with the
-  check verdict the forge port computes. PRs from forks are dropped. A list the port
-  reports as truncated (more than its limit) is marked so, and the page says the
-  counts are lower bounds. With no `forge.env`, or no installed forge port, no PRs
-  are read and the page says so. A forge whose adapter cannot list proposals stops
-  the collector with exit `2` (above).
+- Merged PRs from the last six weeks, read by merge date (without check results),
+  and open PRs with the check verdict the forge port computes. PRs from forks are
+  dropped. A list the port reports as truncated (more than its limit, or on GitHub's
+  merge-date search a full 1000, past which nothing is answered) is marked so, and
+  the page says the counts are lower bounds. With no `forge.env`, no installed forge
+  port, or a forge that cannot list proposals (above), no PRs are read and the page
+  says so. A mock forge is read from a private copy of its state file, never the
+  file itself (its reads write a call log), and one with no state file is a note.
 - The links' bases: `forge.repo_url` (from `forge.env`), and `board.item_url_base`
   (Azure DevOps or GitHub boards; `null` on the mock board). Where a base is `null`,
   or does not start with `https://`, ids render as plain text.

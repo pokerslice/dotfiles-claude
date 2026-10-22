@@ -25,7 +25,9 @@ every string from either input is HTML-escaped and never decoded first, so
 board text such as "<script>" or "&amp;" shows as the characters it is. No URL
 is taken from data: links are built from the snapshot's repo_url and
 item_url_base, only when those start with https://, and otherwise (a mock
-board, a forge that is not GitHub, anything else) ids render as plain text.
+board, a forge with no https:// repository URL, anything else) ids render as
+plain text. Whether pull requests were read at all is the snapshot's answer
+(forge.platform set and no forge.note), never a vendor name.
 
 Batches. Only the newest batch can be the current one, and only while one of
 its items is still only claimed AND (its newest marker is younger than
@@ -201,7 +203,11 @@ def main(snap_p, narr_p, out_p, strict):
     item_base = https_or_none(board.get("item_url_base"))
     platform = board.get("platform") or "unknown"
     prefix = "AB#" if platform == "azuredevops" else "#"
-    prs_read = forge.get("platform") == "github"
+    # PRs were read when the snapshot names a forge and carries no note saying
+    # they were not: a fact of the snapshot, never of which vendor the forge is
+    # (a mock, or any other forge that lists proposals, has real PR data too).
+    forge_platform = forge.get("platform")
+    prs_read = isinstance(forge_platform, str) and forge_platform != "" and not forge.get("note")
     DONE = set(S.get("done_states") or [])
 
     prs = {p["number"]: p for p in S["merged_prs"]}
@@ -462,8 +468,8 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     trunc = forge.get("truncated") or {}
     cut = [k for k in ("merged", "open") if trunc.get(k) is True]
     if cut:
-        fnote += (f'<p class="small muted"><b>Incomplete:</b> the forge answered as many {" and ".join(cut)} pull requests '
-                  'as were asked for, so there may be more; the pull-request counts are lower bounds.</p>')
+        fnote += (f'<p class="small muted"><b>Incomplete:</b> the forge had more {" and ".join(cut)} pull requests '
+                  'than were asked for (or may have had), so the pull-request counts are lower bounds.</p>')
     w(f"""<section aria-labelledby="glance">
   <h2 id="glance">At a glance</h2>
   <div class="kpis">{tiles}</div>{fnote}
@@ -593,7 +599,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     w("</div></section>")
 
     src_comp = f", component {esc(board['component'])}" if board.get("component") else ""
-    src_prs = "merged and open pull requests on GitHub" if prs_read else "no pull-request data"
+    src_prs = f"merged and open pull requests from the forge ({esc(forge_platform)})" if prs_read else "no pull-request data"
     w(f"""<footer><span>Built by the <span class="mono">/external-status</span> skill from the board ({esc(platform)}{src_comp}), {src_prs}, and the repository at {branch} @ {esc(sha or "unknown")}.</span>
 <span>Numbers are computed from that data at generation time; summaries and theme groupings are written by the agent that ran the skill.</span></footer>
 </div>""")

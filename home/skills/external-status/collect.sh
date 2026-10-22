@@ -102,12 +102,15 @@
 #
 # FORGE READS. The two pull-request lists are `list_proposals` through the forge
 # port, run in the project repository: merged ones by merge date (the six weeks
-# the page shows, --merged-since) and open ones with each one's check verdict,
-# which the port computes. The port says whether a list was truncated (more than
-# --limit), and that is carried so the page can say so. PRs from forks
-# (is_cross_repository, which must be a boolean) are dropped. Any port failure
-# stops the run (65); a port exit 2 — the forge platform cannot list proposals
-# — stops it with exit 2, naming the op and the platform.
+# the page shows, --merged-since, without check results: --no-checks) and open
+# ones with each one's check verdict, which the port computes. The port says
+# whether a list was truncated (more than --limit, or possibly more), and that
+# is carried so the page can say so. PRs from forks (is_cross_repository, which
+# must be a boolean) are dropped. A forge that cannot list proposals (the port's
+# exit 2 with its not-supported line, e.g. Azure DevOps) is a note: the page is
+# built from the board and says the PRs were not read. Any other port failure
+# stops the run (65). A mock forge reads a private copy of its state file,
+# since its reads write to it (see the forge section).
 #
 # Progress goes to stderr, one `collect.sh:` line per phase with its counts.
 #
@@ -115,14 +118,14 @@
 #   0   snapshot written to --out
 #   2   the board adapter does not support a read this needs (port exit 2 —
 #       UNSUPPORTED; on a legacy-exit2 adapter also any failure: read the
-#       `port:` lines above the message), or the forge adapter does not support
-#       list_proposals (forge port exit 2, which is never a failure; the
-#       `forge:` lines say why). The op and the platform are named.
-#       No snapshot.
+#       `port:` lines above the message). The op and the platform are named.
+#       No snapshot. (A forge that cannot list proposals is NOT this: it is a
+#       note, and the run goes on.)
 #   64  usage error
 #   65  configuration, an unreachable or DRY-RUN board, an empty board, an
-#       unreadable forge, an incomplete fan-out, a read answering the wrong
-#       JSON shape, a relative override, or a missing tool. No snapshot.
+#       unreadable forge (any forge port failure, an exit 2 without the port's
+#       not-supported line included), an incomplete fan-out, a read answering
+#       the wrong JSON shape, a relative override, or a missing tool. No snapshot.
 set -uo pipefail
 
 usage() { echo "usage: collect.sh --repo <dir> --out <snapshot.json> [--batches N] [--since-days D]" >&2; exit 64; }
@@ -457,27 +460,35 @@ fi
 # pull-request lists through the port's list_proposals, run in the project
 # repository. No forge.env, or no installed forge port: PRs are not read and the
 # page says so. A forge.env that does not load is a config error.
-# forge_list <state> <limit> [<merged-since>] -> the port's document in
-# $work/forge-<state>.json. Run in THIS shell (not in a command substitution),
-# so its die ends the run. A port exit 2 is the platform's "not supported"
-# (exit 2, op and platform named); any other failure is an unreadable forge
-# (65). Never a partial list.
+# forge_list <state> <limit> <checks 1|0> [<merged-since>] -> the port's
+# document in $work/forge-<state>.json. Run in THIS shell (not in a command
+# substitution), so its die ends the run. Returns 2 when the forge cannot list
+# proposals: a port exit 2 WITH the port's own not-supported line on stderr
+# (docs/forge-port.md § Exit vocabulary) — a 2 without it (a syntax error in
+# the port, a jq error) is a failure like any other. Any failure is an
+# unreadable forge (65). Never a partial list.
+forge_unsupported_mark="forge-port: not supported on this platform (exit 2)"
 forge_list() {
-  local fl_state="$1" fl_limit="$2" fl_since="${3:-}" fl_rc=0 fl_doc
+  local fl_state="$1" fl_limit="$2" fl_checks="$3" fl_since="${4:-}" fl_rc=0 fl_doc fl_shape
   local fl_args=(list_proposals --state "$fl_state" --limit "$fl_limit")
+  [ "$fl_checks" = 1 ] || fl_args+=(--no-checks)
   [ -z "$fl_since" ] || fl_args+=(--merged-since "$fl_since")
-  fl_doc="$(cd "$top" && bash "$forge_port" "${fl_args[@]}" </dev/null 2>"$work/forge.err")" || fl_rc=$?
+  fl_doc="$(cd "$top" && "${forge_env[@]}" bash "$forge_port" "${fl_args[@]}" </dev/null 2>"$work/forge.err")" || fl_rc=$?
+  if [ "$fl_rc" -eq 2 ] && grep -qxF "$forge_unsupported_mark" "$work/forge.err" 2>/dev/null; then
+    sed 's/^/  forge: /' "$work/forge.err" | head -5 >&2
+    return 2
+  fi
   case "$fl_rc" in
     0) ;;
-    2) sed 's/^/  forge: /' "$work/forge.err" | head -5 >&2
-       die 2 "the '$forge_platform' forge adapter does not support list_proposals (port exit 2: not supported on this platform)" ;;
     *) sed 's/^/  forge: /' "$work/forge.err" | head -5 >&2
        die 65 "$fl_state pull requests could not be read: list_proposals failed on forge platform '$forge_platform' (port exit $fl_rc)" ;;
   esac
+  # The checks verdict is the port's vocabulary when asked for, null when not.
+  if [ "$fl_checks" = 1 ]; then fl_shape='(.checks | IN("passing", "failing", "pending", "none"))'; else fl_shape='.checks == null'; fi
   jq -e 'type == "object" and (.truncated | type) == "boolean" and (.proposals | type) == "array"
          and all(.proposals[]; type == "object" and (.number | type) == "number"
                  and (.is_cross_repository | type) == "boolean"
-                 and (.checks | IN("passing", "failing", "pending", "none")))' <<<"$fl_doc" >/dev/null 2>&1 \
+                 and '"$fl_shape"')' <<<"$fl_doc" >/dev/null 2>&1 \
     || die 65 "the forge port did not answer a list_proposals document of $fl_state pull requests (each with a number, a boolean is_cross_repository and a checks verdict)"
   printf '%s\n' "$fl_doc" >"$work/forge-$fl_state.json" || die 65 "the $fl_state pull requests could not be kept"
 }
@@ -486,6 +497,9 @@ merged_limit=1000 open_limit=200 window_days=42
 forge_dir="$(dirname -- "$forge_port")"
 forge_loader="$forge_dir/load-config.sh"
 forge_cfg="${FORGE_CONFIG:-$top/forge.env}"
+# The environment the port runs with: `env` alone, or `env FORGE_MOCK_STATE=<copy>`
+# for a mock forge (below).
+forge_env=(env)
 if [ ! -f "$forge_cfg" ]; then
   forge_note="no forge.env: pull requests were not read"
 elif [ ! -f "$forge_port" ] || [ ! -f "$forge_loader" ]; then
@@ -496,9 +510,9 @@ else
   while IFS= read -r -d '' fv; do ffields+=("$fv"); done < <(
     cd "$top" && bash -c '
       . "$1" >/dev/null 2>&1 || exit 0
-      printf "%s\0" "${FORGE_PLATFORM:-}" "${FORGE_GITHUB_OWNER:-}" "${FORGE_GITHUB_REPO:-}" OK' \
+      printf "%s\0" "${FORGE_PLATFORM:-}" "${FORGE_GITHUB_OWNER:-}" "${FORGE_GITHUB_REPO:-}" "${FORGE_MOCK_STATE:-}" OK' \
       _ "$forge_loader" </dev/null 2>/dev/null)
-  if [ "${#ffields[@]}" -ne 4 ] || [ "${ffields[3]}" != OK ]; then
+  if [ "${#ffields[@]}" -ne 5 ] || [ "${ffields[4]}" != OK ]; then
     die 65 "forge.env could not be loaded through the forge port's loader"
   fi
   forge_platform="${ffields[0]}"
@@ -512,20 +526,50 @@ else
     repo_url="https://github.com/$fo/$fr"
     forge_where="$fo/$fr"
   fi
+  # A MOCK forge (by name, or a file that is the mock) keeps its simulated
+  # platform in a state file, and its reads WRITE to it: they log every call
+  # there, and create it, seeded, when it is missing. This collector writes
+  # nothing but the snapshot, so the mock reads a private COPY in $work: its
+  # state file is resolved as the mock resolves it (FORGE_MOCK_STATE from the
+  # environment or forge.env, relative to the repository it runs in; else the
+  # repository's .claude/mock-forge.json), and when there is none, no PRs are
+  # read (a note) rather than one created.
+  if [ "$forge_platform" = mock ] || [ "$forge_dir/$forge_platform.sh" -ef "$forge_dir/mock.sh" ]; then
+    mock_state="${ffields[3]:-.claude/mock-forge.json}"
+    case "$mock_state" in /*) ;; *) mock_state="$top/$mock_state" ;; esac
+    if [ ! -f "$mock_state" ]; then
+      forge_note="the mock forge has no state file: pull requests were not read"
+    else
+      cp -- "$mock_state" "$work/mock-forge.json" || die 65 "the mock forge's state file could not be copied: $mock_state"
+      forge_env=(env "FORGE_MOCK_STATE=$work/mock-forge.json")
+    fi
+  fi
+fi
+if [ -n "$forge_platform" ] && [ -z "$forge_note" ]; then
   msince="$(jq -rn --argjson d "$window_days" 'now - ($d * 86400) | strftime("%Y-%m-%d")')"
   progress "forge: reading pull requests merged since $msince and open ones from $forge_where"
-  forge_list merged "$merged_limit" "$msince"
-  forge_list open "$open_limit"
-  # In the snapshot's (unchanged) vocabulary; forks are dropped at assembly.
-  merged="$(jq -c '[.proposals[] | {number, title, mergedAt: .merged_at, url, headRefName: .head_ref,
-                     isCrossRepository: .is_cross_repository}]' "$work/forge-merged.json")" \
-    || die 65 "the merged pull requests could not be projected"
-  open="$(jq -c '[.proposals[] | {number, title, url, headRefName: .head_ref,
-                   isCrossRepository: .is_cross_repository, checks}]' "$work/forge-open.json")" \
-    || die 65 "the open pull requests could not be projected"
-  merged_trunc="$(jq -r '.truncated' "$work/forge-merged.json")" || die 65 "the merged pull requests could not be projected"
-  open_trunc="$(jq -r '.truncated' "$work/forge-open.json")" || die 65 "the open pull requests could not be projected"
-  progress "forge: $(jq 'length' <<<"$merged") merged (truncated: $merged_trunc), $(jq 'length' <<<"$open") open (truncated: $open_trunc)"
+  # The merged list without check results: the page does not show them, and on
+  # GitHub they are most of the cost of a thousand-PR read.
+  forge_rc=0
+  forge_list merged "$merged_limit" 0 "$msince" || forge_rc=$?
+  [ "$forge_rc" -ne 0 ] || forge_list open "$open_limit" 1 || forge_rc=$?
+  if [ "$forge_rc" -eq 2 ]; then
+    # Pull requests are supplementary: a forge that cannot list them still gets
+    # its board-derived page, which says the PRs were not read.
+    forge_note="forge '$forge_platform' cannot list pull requests (list_proposals is not supported there): pull requests were not read"
+    rm -f "$work/forge-merged.json" "$work/forge-open.json"
+  else
+    # In the snapshot's (unchanged) vocabulary; forks are dropped at assembly.
+    merged="$(jq -c '[.proposals[] | {number, title, mergedAt: .merged_at, url, headRefName: .head_ref,
+                       isCrossRepository: .is_cross_repository}]' "$work/forge-merged.json")" \
+      || die 65 "the merged pull requests could not be projected"
+    open="$(jq -c '[.proposals[] | {number, title, url, headRefName: .head_ref,
+                     isCrossRepository: .is_cross_repository, checks}]' "$work/forge-open.json")" \
+      || die 65 "the open pull requests could not be projected"
+    merged_trunc="$(jq -r '.truncated' "$work/forge-merged.json")" || die 65 "the merged pull requests could not be projected"
+    open_trunc="$(jq -r '.truncated' "$work/forge-open.json")" || die 65 "the open pull requests could not be projected"
+    progress "forge: $(jq 'length' <<<"$merged") merged (truncated: $merged_trunc), $(jq 'length' <<<"$open") open (truncated: $open_trunc)"
+  fi
 fi
 [ -z "$forge_note" ] || echo "collect.sh: note: $forge_note" >&2
 
