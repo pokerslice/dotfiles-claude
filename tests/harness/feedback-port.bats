@@ -352,15 +352,22 @@ local_adapter() {
   run grep -nE '(^|[^_[:alnum:]])eval[[:space:]]' "$FB"/*.sh
   [ "$status" -eq 1 ]
   # Every source statement names the port's own code: its library, its loader,
-  # or an adapter that passed _fb_transport_known. Nothing else is sourced.
-  sources="$(grep -hE '^[[:space:]]*(source|\.)[[:space:]]+' "$FB"/*.sh | sed 's/^[[:space:]]*//')"
+  # or an adapter that passed _fb_transport_known. Nothing else is sourced. The
+  # one exception is the maintainer-side intake bridge (bridge.sh, AB#656), not
+  # part of the port: it alone may also source the board port and its
+  # one-line sanitizer, by a path under the harness root.
+  sources="$(grep -HE '^[[:space:]]*(source|\.)[[:space:]]+' "$FB"/*.sh | sed 's/:[[:space:]]*/:/')"
   [ -n "$sources" ]
   while IFS= read -r s; do
+    f="${s%%:*}"
+    s="${s#*:}"
     case "$s" in
       'source "${FEEDBACK_PORT_DIR}/lib.sh"'|'source "${FEEDBACK_PORT_DIR}/load-config.sh"') ;;
       'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"') ;;
       'source "${FEEDBACK_PORT_DIR}/${name}.sh"') ;;
-      *) echo "unexpected source: $s"; false ;;
+      'source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/sanitize-untrusted-text.sh"'|'source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/port.sh"')
+        [ "$f" = "${FB}/bridge.sh" ] || { echo "unexpected source in $f: $s"; false; } ;;
+      *) echo "unexpected source in $f: $s"; false ;;
     esac
   done <<<"$sources"
   # No mktemp at all, $(mktemp) included: it creates a file and closes it, so
