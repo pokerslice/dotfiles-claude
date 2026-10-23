@@ -6,8 +6,9 @@
 #         nothing (more) is created, exit 3;
 #   SKIP  one issue cannot be read, built or created: that issue is named on
 #         stderr, the others are imported, exit 3.
-# Plus the per-run caps, the dry run, and which board the bridge reaches.
-# Fixtures: feedback-bridge.bash.
+# Plus the dry run, and which board the bridge reaches. The per-run caps and
+# the issue-list checks are in feedback-bridge-caps.bats. Fixtures:
+# feedback-bridge.bash.
 
 bats_require_minimum_version 1.5.0
 
@@ -50,6 +51,43 @@ setup() { bridge_setup; }
   [[ "$stderr" == *"no-write (DRY-RUN) mode"* ]] || false
   [ "$(story_count)" -eq 1 ]
   [ "$(views)" -eq 0 ]
+}
+
+# @verifies REQ-652: no-write mode is read from the adapter's own marker line, never from a quoted word.
+@test "REQ-652: only an adapter's own [DRY-RUN] marker line is its no-write mode: a diagnostic quoting DRY-RUN mid-line stops nothing; the marker still does (falsified with a substring match)" {
+  issue 1 "first" "one"
+  for v in guarded mutant; do
+    if [ "$v" = guarded ]; then pin_bridge; else mutant - "s/^_BR_DRY_RE=.*/_BR_DRY_RE='DRY-RUN'/"; fi
+    patch_mock
+    rm -f "${T}/mock-board.json"
+    mock_board
+    if [ "$v" = guarded ]; then
+      run --separate-stderr env MOCK_LIST=quote MOCK_CREATE=quote bash "$BRIDGE"
+      [ "$status" -eq 0 ] || { echo "guarded: exit $status: $stderr"; false; }
+      [[ "$stderr" == *"board: "*"note: an item title quotes"* ]] || { echo "the list diagnostic was not relayed: $stderr"; false; }
+      [[ "$stderr" == *"board: "*"note: a title here says DRY-RUN"* ]] || { echo "the create diagnostic was not relayed: $stderr"; false; }
+      [[ "$stderr" != *"no-write (DRY-RUN) mode"* ]] || false
+      [[ "$output" == *"imported acme/harness#1 as board item"* ]] || false
+      [ "$(story_count)" -eq 1 ]
+      # the positive control: the adapter's real marker line, on a read and on a create, still stops
+      rm -f "${T}/mock-board.json"
+      mock_board
+      run --separate-stderr env MOCK_LIST=dry bash "$BRIDGE"
+      [ "$status" -eq 3 ]
+      [[ "$stderr" == *"answered list_items in its no-write (DRY-RUN) mode"* ]] || false
+      run --separate-stderr env MOCK_CREATE=dry bash "$BRIDGE"
+      [ "$status" -eq 3 ]
+      [[ "$stderr" == *"no-write (DRY-RUN) mode; acme/harness#1 was not created"* ]] || false
+    else
+      # a substring match takes the quoted word for the mode: on the read, and on the create
+      run --separate-stderr env MOCK_LIST=quote bash "$BRIDGE"
+      [ "$status" -eq 3 ] || { echo "mutant: list exit $status"; false; }
+      [[ "$stderr" == *"answered list_items in its no-write (DRY-RUN) mode"* ]] || { echo "mutant: the anchor was not load-bearing (list)"; false; }
+      run --separate-stderr env MOCK_CREATE=quote bash "$BRIDGE"
+      [ "$status" -eq 3 ] || { echo "mutant: create exit $status"; false; }
+      [[ "$stderr" == *"no-write (DRY-RUN) mode; acme/harness#1 was not created"* ]] || { echo "mutant: the anchor was not load-bearing (create)"; false; }
+    fi
+  done
 }
 
 @test "REQ-652: an Azure DevOps board with no credential answers list_items in DRY-RUN; the bridge fails closed and sends nothing" {
@@ -165,6 +203,30 @@ github_env() {
   done
 }
 
+# @verifies REQ-652: a relative BOARD_CONFIG cannot silently name the harness checkout's board.env.
+@test "REQ-652: a relative BOARD_CONFIG is refused (exit 3) before the board is read (falsified: without the guard it names the harness checkout's board.env, not the caller's)" {
+  issue 1 "first" "one"
+  for v in guarded mutant; do
+    if [ "$v" = guarded ]; then pin_bridge; else mutant relative-config; fi
+    mock_board_at "$HROOT"
+    rm -f "${T}/work/board-state.json"
+    mock_board_at "${T}/work"
+    [ "$PWD" = "${T}/work" ]
+    run --separate-stderr env -u MOCK_BOARD_STATE BOARD_CONFIG=board.env bash "$BRIDGE"
+    here="$(jq --arg w "$WIT_STORY" '[.items[] | select(.type == $w)] | length' "${HROOT}/board-state.json")"
+    there="$(jq --arg w "$WIT_STORY" '[.items[] | select(.type == $w)] | length' "${T}/work/board-state.json")"
+    if [ "$v" = guarded ]; then
+      [ "$status" -eq 3 ] || { echo "guarded: exit $status"; false; }
+      [[ "$stderr" == *"BOARD_CONFIG 'board.env' is a relative path"*"Nothing was imported."* ]] || { echo "$stderr"; false; }
+      [ "${here}:${there}" = "0:0" ]
+      [ "$(views)" -eq 0 ]
+    else
+      [ "$status" -eq 0 ] || { echo "mutant: exit $status: $stderr"; false; }
+      [ "${here}:${there}" = "1:0" ] || { echo "mutant: harness ${here}, caller ${there}"; false; }
+    fi
+  done
+}
+
 # --- SKIP: one issue never halts the rest -------------------------------------------
 
 # @verifies REQ-652: an issue that cannot be read or created is skipped and named; the rest are imported, and the run FAILS.
@@ -248,7 +310,7 @@ github_env() {
   issue 2 "second" "two"
   run --separate-stderr env MOCK_CREATE=ghost bash "$BRIDGE"
   [ "$status" -eq 3 ]
-  [[ "$stderr" == *"the board reported item 999999 for acme/harness#1, but reading it back did not return that item with its key '[intake acme/harness#1]'"* ]] || false
+  [[ "$stderr" == *"the board reported item 999999 for acme/harness#1, but reading it back did not return that item with its key '[intake acme/harness#1]' and type '${WIT_STORY}'"* ]] || false
   [[ "$stderr" == *"No further items are created in this run"* ]] || false
   [[ "$stderr" == *"not imported: #1."*"1 left for a later run"* ]] || false
   [[ "$output" != *"imported acme/harness#1 as board item"* ]] || false
@@ -262,14 +324,44 @@ github_env() {
   [[ "$stderr" == *"the board reported item ${lost} for acme/harness#1"* ]] || false
   [[ "$stderr" == *"1 left for a later run"* ]] || false
 
-  # falsification: without the read-back the ghost id is claimed as an import
-  mutant read-back
+  # falsification: without the read-back (its type check included) the ghost id is claimed as an import
+  mutant read-back '/# falsify:read-back-type$/d'
   patch_mock
   rm -f "${T}/mock-board.json"
   mock_board
   run --separate-stderr env MOCK_CREATE=ghost bash "$BRIDGE"
   [ "$status" -eq 0 ] || { echo "mutant: exit $status"; false; }
   [[ "$output" == *"imported acme/harness#1 as board item 999999"* ]] || { echo "mutant: the read-back was not load-bearing"; false; }
+}
+
+# @verifies REQ-652: an item counts as imported only when the board returns it as the profile's story type.
+@test "REQ-652: a create whose read-back returns an item of another work-item type is not counted (exit 3) and stops further creates (falsified without the type check)" {
+  other="$(jq -r '.workItemTypes.feature' "$PROFILE")"
+  [ "$other" != "$WIT_STORY" ]
+  issue 1 "first" "one"
+  issue 2 "second" "two"
+  for v in guarded mutant; do
+    if [ "$v" = guarded ]; then pin_bridge; else mutant read-back-type; fi
+    patch_mock
+    rm -f "${T}/mock-board.json"
+    mock_board
+    run --separate-stderr env MOCK_CREATE=retype MOCK_RETYPE_WIT="$other" bash "$BRIDGE"
+    typed="$(jq -c --arg w "$other" '[.items[] | select(.type == $w) | .title]' "$MOCK_BOARD_STATE")"
+    if [ "$v" = guarded ]; then
+      [ "$status" -eq 3 ] || { echo "guarded: exit $status"; false; }
+      # the item exists, with its key, but as the wrong type: reported, not counted, and the only one created
+      [ "$typed" = '["[intake acme/harness#1] first"]' ] || { echo "guarded: $typed"; false; }
+      id="$(jq -r --arg w "$other" '.items[] | select(.type == $w) | .id' "$MOCK_BOARD_STATE")"
+      [[ "$stderr" == *"the board reported item ${id} for acme/harness#1, but reading it back did not return that item with its key '[intake acme/harness#1]' and type '${WIT_STORY}'"* ]] || { echo "$stderr"; false; }
+      [[ "$stderr" == *"not imported: #1."*"1 left for a later run"* ]] || false
+      [[ "$output" != *"as board item"* ]] || false
+      [ "$(story_count)" -eq 0 ]
+    else
+      [ "$status" -eq 0 ] || { echo "mutant: exit $status: $stderr"; false; }
+      [[ "$output" == *"imported acme/harness#1 as board item"* ]] || { echo "mutant: the type check was not load-bearing"; false; }
+      [ "$(jq 'length' <<<"$typed")" -eq 2 ]
+    fi
+  done
 }
 
 @test "REQ-652: a create_item that returns no id, a non-numeric id or a failure is never reported as an import (exit 3); one answered in DRY-RUN stops the creates" {
@@ -284,6 +376,14 @@ github_env() {
     [[ "$output" != *"as board item"* ]] || { echo "MOCK_CREATE=$mode: claimed an import"; false; }
     [[ "$output" != *"bridge: "*" imported, "* ]] || { echo "MOCK_CREATE=$mode: printed a success summary"; false; }
     [[ "$stderr" == *"not imported: #1 #2."*"Imported in this run: 0;"* ]] || { echo "MOCK_CREATE=$mode: $stderr"; false; }
+    if [ "$mode" = fail ]; then
+      [[ "$stderr" == *"the board did not create an item for acme/harness#1 (create_item exit 3); issue #1 was NOT imported (the run goes on; a re-run retries it)"* ]] || { echo "fail: $stderr"; false; }
+    else
+      # exit 0 without an id: the board may have created it, so it is unconfirmed, not "not created"
+      [[ "$stderr" == *"create_item for acme/harness#1 exited 0 but printed no item id, so its result is unconfirmed; issue #1 is NOT counted as imported (the run goes on; if the board did create the item, a re-run's dedupe finds it)"* ]] || { echo "$mode: $stderr"; false; }
+      [[ "$stderr" != *"did not create an item"* ]] || { echo "$mode: says the board did not create it"; false; }
+      [[ "$stderr" != *"a re-run retries it"* ]] || { echo "$mode: promises a retry"; false; }
+    fi
   done
   run --separate-stderr env MOCK_CREATE=dry bash "$BRIDGE"
   [ "$status" -eq 3 ]
@@ -307,31 +407,7 @@ github_env() {
   [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
 }
 
-# --- STOP: the intake cannot be listed ------------------------------------------------
-
-@test "REQ-652: gh that cannot list, is not signed in, or lists non-JSON, nothing, an error exit, or numbers that are not issue numbers imports nothing and FAILS" {
-  pin_bridge
-  mock_board
-  gh_variant
-  issue 1 "ok" "ok"
-  run --separate-stderr env GH_STUB_LIST=fail bash "$BRIDGE"
-  [ "$status" -eq 3 ]
-  [[ "$stderr" == *"gh could not list the open issues"* ]] || false
-  run --separate-stderr env GH_STUB_AUTH=no bash "$BRIDGE"
-  [ "$status" -eq 3 ]
-  [[ "$stderr" == *"not signed in"* ]] || false
-  for raw in '<html>rate limited</html>' '' '[{"number":"7"}]' '[{"number":1.5}]' '[{"number":0}]' '[{"number":-3}]' \
-             '[{"number":1000000000}]' '[{"number":null}]' '[{"title":"no number"}]' '[1,2]' '{"number":1}' 'null'; do
-    run --separate-stderr env GH_LIST_RAW="$raw" bash "$BRIDGE"
-    [ "$status" -eq 3 ] || { echo "list '$raw': exit $status"; false; }
-    [[ "$stderr" == *"gh could not list the open issues"* ]] || { echo "list '$raw': $stderr"; false; }
-    [[ "$output" != *"imported acme"* ]] || false
-  done
-  run --separate-stderr env GH_LIST_RAW='[{"number":1}]' GH_LIST_RC=1 bash "$BRIDGE"
-  [ "$status" -eq 3 ]
-  [ "$(story_count)" -eq 0 ]
-  [ "$(views)" -eq 0 ]
-}
+# --- an empty intake ------------------------------------------------------------------
 
 @test "REQ-652: an empty intake (no open issues) is a clean no-op with exit 0" {
   pin_bridge
@@ -341,57 +417,4 @@ github_env() {
   [[ "$output" == *"0 open issue(s) considered"* ]] || false
   [[ "$output" == *"bridge: 0 imported, 0 already imported"* ]] || false
   [ "$(story_count)" -eq 0 ]
-}
-
-# --- the per-run caps ----------------------------------------------------------------
-
-# @verifies REQ-652: at most 10 items are created per run, oldest first; already-imported issues do not spend the budget.
-@test "REQ-652: per run at most 10 creates, oldest first, issues already on the board not counted: exactly 10 leave nothing, 11 leave one, and only those created are read" {
-  pin_bridge
-  mock_board
-  for i in $(seq 1 12); do issue "$i" "issue $i" "body $i"; done
-  seed_imported 1 2
-  # 12 open, 2 already imported: exactly 10 to import
-  run --separate-stderr bash "$BRIDGE"
-  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
-  [[ "$output" == *"bridge: 10 imported, 2 already imported, 0 flagged, 0 left for a later run"* ]] || false
-  [ "$(story_count)" -eq 12 ]
-  [ "$(views)" -eq 10 ]
-  # 11 more: ten now (13..22, the oldest), the 11th next run
-  for i in $(seq 13 23); do issue "$i" "issue $i" "body $i"; done
-  : >"$GH_LOG"
-  run --separate-stderr bash "$BRIDGE"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"bridge: 10 imported, 12 already imported, 0 flagged, 1 left for a later run"* ]] || false
-  [ "$(views)" -eq 10 ]
-  [ "$(story 22 | jq -r '.id')" != "null" ]
-  [ "$(story 23)" = "null" ]
-  : >"$GH_LOG"
-  run --separate-stderr bash "$BRIDGE"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"bridge: 1 imported, 22 already imported, 0 flagged, 0 left for a later run"* ]] || false
-  [ "$(views)" -eq 1 ]
-  [ "$(story_count)" -eq 23 ]
-}
-
-# @verifies REQ-652: at most the oldest 100 open issues are considered per run.
-@test "REQ-652: with more than 100 open issues only the oldest 100 are considered, and the operator is told to triage and re-run; exactly 99 carry no warning" {
-  pin_bridge
-  mock_board
-  for i in $(seq 1 105); do printf '{"number":%s,"title":"t","body":"b"}\n' "$i" >"${GH_STUB_DIR}/${i}.json"; done
-  seed_imported 1 100
-  run --separate-stderr bash "$BRIDGE"
-  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
-  [[ "$output" == *"100 open issue(s) considered"* ]] || false
-  [[ "$output" == *"the intake has at least 100 open issues; only the oldest 100 were considered"* ]] || false
-  [[ "$output" == *"bridge: 0 imported, 100 already imported"* ]] || false
-  # 101..105 are beyond the window: never read, never imported
-  [ "$(views)" -eq 0 ]
-  [ "$(story_count)" -eq 100 ]
-  [ "$(story 101)" = "null" ]
-  rm -f "${GH_STUB_DIR}"/{100,101,102,103,104,105}.json
-  run --separate-stderr bash "$BRIDGE"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"99 open issue(s) considered"* ]] || false
-  [[ "$output" != *"at least 100"* ]] || false
 }

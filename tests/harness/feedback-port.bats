@@ -354,14 +354,15 @@ local_adapter() {
 # maintainer-side intake bridge (bridge.sh, AB#656), not part of the port: it
 # alone may also source the board port and its one-line sanitizer, by a path
 # under the harness root. A statement is found at the start of a line (`source`
-# or `.`) or, for `source`, after `;`, `&&`, `||`, `|`, `(` or `{` on a
-# non-comment line (`.` there is too common in jq programs to tell apart), and
-# must be the WHOLE line, so a second statement after an allowed one fails it
-# too. Reasons on
-# stdout; explicit returns, so it is a real check inside `run` as well.
+# or `.`) or, for `source`, on a non-comment line after `;`, `&&`, `||`, `|`,
+# `(`, `{` or a case arm's `)`, or after the word `then`, `do`, `else`, `elif`,
+# `builtin` or `command` (`.` in those positions is too common in jq programs
+# to tell apart). It must be the WHOLE line, so a second statement after an
+# allowed one fails it too. Reasons on stdout; explicit returns, so it is a real
+# check inside `run` as well.
 sources_allowed() {
   local d="$1" s f bad=0 sources
-  sources="$(grep -HE '^[[:space:]]*(source|\.)[[:space:]]+|^[^#]*[;&|({][[:space:]]*source[[:space:]]+' "$d"/*.sh \
+  sources="$(grep -HE '^[[:space:]]*(source|\.)[[:space:]]+|^[^#]*[;&|({)][[:space:]]*source[[:space:]]+|^[[:space:]]*(then|do|else|elif|builtin|command)[[:space:]]+source[[:space:]]+|^[^#]*[^[:alnum:]_](then|do|else|elif|builtin|command)[[:space:]]+source[[:space:]]+' "$d"/*.sh \
     | sed 's/:[[:space:]]*/:/')"
   [ -n "$sources" ] || { echo "no source statement found at all"; return 1; }
   while IFS= read -r s; do
@@ -391,7 +392,7 @@ sources_allowed() {
   [ "$status" -eq 1 ] || { echo "mktemp in the port: $output"; false; }
 }
 
-@test "feedback port: falsification: the source allowlist fails for a board-port source outside bridge.sh, and for a second statement on a bridge.sh source line" {
+@test "feedback port: falsification: the source allowlist fails for a board-port source outside bridge.sh, a second statement on a bridge.sh source line, and a source in any statement position" {
   mk() { rm -rf "${T}/src-$1"; cp -R "$FB" "${T}/src-$1"; }
   # the control: an unmodified copy passes
   mk ok
@@ -415,6 +416,19 @@ sources_allowed() {
   printf '%s\n' ': ok; source /tmp/elsewhere.sh' >>"${T}/src-lead/bridge.sh"
   run sources_allowed "${T}/src-lead"
   [ "$status" -eq 1 ] || { echo "a source after ';' passed"; false; }
+  # bridge.sh: a source after then / do / else / elif / a case arm, or through builtin / command
+  i=0
+  for l in 'if :; then source /tmp/elsewhere.sh; fi' 'for x in 1; do source /tmp/elsewhere.sh; done' \
+           'if false; then :; else source /tmp/elsewhere.sh; fi' 'if false; then :; elif source /tmp/elsewhere.sh; then :; fi' \
+           'case x in x) source /tmp/elsewhere.sh ;; esac' 'builtin source /tmp/elsewhere.sh' 'command source /tmp/elsewhere.sh' \
+           '  then source /tmp/elsewhere.sh'; do
+    i=$((i + 1))
+    mk "pos$i"
+    printf '%s\n' "$l" >>"${T}/src-pos$i/bridge.sh"
+    run sources_allowed "${T}/src-pos$i"
+    [ "$status" -eq 1 ] || { echo "a source in '$l' passed"; false; }
+    [[ "$output" == *"unexpected source in ${T}/src-pos$i/bridge.sh: ${l#  }"* ]] || { echo "'$l': $output"; false; }
+  done
 }
 
 # @verifies REQ-652: a hostile file in the working directory is never read as an adapter declaration.

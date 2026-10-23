@@ -178,7 +178,8 @@ and `/drain` cannot see it until it is triaged here. Its title starts with the k
 issue's URL), `intake-parse:` (`harness-feedback/1`, or `unparsed` with the
 reason), `intake-flags:` (what was flagged, redacted, truncated or withheld), an
 `INTAKE-FLAGGED:` line when the text reads as instructions, and, each inside its
-own `<<<UNTRUSTED … UNTRUSTED>>>` frame, the reporter's title, the
+own `<<<UNTRUSTED … UNTRUSTED>>>` frame (every line in it prefixed `| `),
+the reporter's title, the
 **Reporter-claimed** report metadata of a parsed report (class, skill/phase,
 harness version, origin: the reporter chose these values too), and the text.
 Text the bridge could not redact reliably arrives as `text withheld: redaction

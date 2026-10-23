@@ -4,6 +4,7 @@
 #   feedback-bridge.bats             import, never ready, idempotence, structure, /refine
 #   feedback-bridge-hostile.bats     untrusted text, the report schema, caps
 #   feedback-bridge-failclosed.bats  fail closed, per-issue failures, the board's configuration
+#   feedback-bridge-caps.bats        the per-run caps and the issue-list checks (the slow ones)
 #
 # Split so CI's `bats --jobs` runs them in parallel (the bridge runs the real
 # board port several times per test; one file took over seven minutes).
@@ -204,8 +205,11 @@ seed_imported() {
 #   MOCK_CREATE=noid|junk|fail|dry  create answers nothing / junk / fails / in DRY-RUN
 #   MOCK_CREATE=ghost               answers an id it never created (read-back finds nothing)
 #   MOCK_CREATE=retitle             really creates the item, but WITHOUT its key in the title
+#   MOCK_CREATE=retype              really creates the item, as type MOCK_RETYPE_WIT
+#   MOCK_CREATE=quote               really creates the item, after a diagnostic quoting DRY-RUN mid-line
 #   MOCK_FAIL_KEY=<s>               create fails for a title containing <s>
 #   MOCK_LIST=fail|dry|shape|none   list_items fails / stub / non-array / nothing
+#   MOCK_LIST=quote                 the real list, after a diagnostic quoting DRY-RUN mid-line
 patch_mock() {
   local f="${HROOT}/scripts/boards/mock.sh"
   sed -e 's/^_adapter_create_item() {/_adapter_create_item_real() {/' \
@@ -222,6 +226,8 @@ _adapter_create_item() {
     dry)     echo "  [DRY-RUN] Would create work item:"; echo 5; return 0 ;;
     ghost)   echo 999999; return 0 ;;
     retitle) local w="$1"; shift 2; _adapter_create_item_real "$w" "an item that lost its key" "$@" ;;
+    retype)  shift; _adapter_create_item_real "${MOCK_RETYPE_WIT:?}" "$@" ;;
+    quote)   echo "  note: a title here says DRY-RUN, and [DRY-RUN] too, mid-line" >&2; _adapter_create_item_real "$@" ;;
     *)       _adapter_create_item_real "$@" ;;
   esac
 }
@@ -231,6 +237,7 @@ _adapter_list_items() {
     dry)   echo "  [DRY-RUN] mock is in no-write mode" >&2; echo '[]'; return 0 ;;
     shape) echo '{"not":"an array"}'; return 0 ;;
     none)  return 0 ;;
+    quote) echo "  note: an item title quotes 'x [DRY-RUN] y' and DRY-RUN" >&2; _adapter_list_items_real "$@" ;;
     *)     _adapter_list_items_real "$@" ;;
   esac
 }
