@@ -252,7 +252,10 @@ WRAP
 
 # issue <n> <title> <body> — a fixture issue the gh stub serves.
 issue() {
-  jq -n --argjson n "$1" --arg t "$2" --arg b "$3" '{number: $n, title: $t, body: $b}' >"${GH_STUB_DIR}/$1.json"
+  # The body goes in on stdin: Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN)
+  # and the huge-body fixtures are larger. -Rs reads it raw and whole, so it is
+  # byte-identical to --arg (a trailing newline is kept either way).
+  printf '%s' "$3" | jq -Rs --argjson n "$1" --arg t "$2" '{number: $n, title: $t, body: .}' >"${GH_STUB_DIR}/$1.json"
 }
 
 # report_body <text> — the exact issue body github-issues.sh files for a report
