@@ -2253,13 +2253,29 @@ forge_access_pin_for() {
 forge_access=0
 forge_allow_hit=()
 # Walk liveness: an allowlist with no entries proves nothing about the walk (no
-# stale-entry check fires), so the walk proves itself — it must visit files at
-# all, and this file, which it is certain to find.
+# stale-entry check fires), so the walk proves itself — in EVERY root it scans.
+# Each root is listed once, here, with one file the walk is certain to find
+# under it; the find below walks exactly these roots, and the check after it
+# requires every root's file. A walk that skipped a root (an edit to the find, a
+# root that cannot be read — find's errors go to /dev/null) would otherwise pass
+# on the others' files while a direct call site sat unscanned in the one missed.
+# "root|sentinel" pairs (bash 3.2 has no associative arrays).
+forge_walk_roots=(
+  "scripts|scripts/validate-config.sh"
+  "home|home/hooks/gate-forge-landing.sh"
+  ".github/workflows|.github/workflows/ci.yml"
+)
+forge_walk_dirs=()
+forge_walk_sentinels=" "
+for r in "${forge_walk_roots[@]}"; do
+  forge_walk_dirs+=("${r%%|*}")
+  forge_walk_sentinels="${forge_walk_sentinels}${r#*|} "
+done
 forge_walk_n=0
-forge_walk_self=0
+forge_walk_seen=" "
 while IFS= read -r -d '' f; do
   forge_walk_n=$((forge_walk_n + 1))
-  [ "$f" = "scripts/validate-config.sh" ] && forge_walk_self=1
+  case "$forge_walk_sentinels" in *" $f "*) forge_walk_seen="${forge_walk_seen}${f} " ;; esac
   case "$f" in
     scripts/forge/*) continue ;;                # the adapters ARE the sanctioned route
     scripts/boards/*) continue ;;               # the BOARD port's own adapters: work-item access, a different sanctioned boundary
@@ -2291,12 +2307,25 @@ while IFS= read -r -d '' f; do
     grep -nE "$forge_access_re" "$f" | sed 's/^/      /'
     forge_access=1
   fi
-done < <(find scripts home .github/workflows -type f \
+done < <(find "${forge_walk_dirs[@]}" -type f \
            \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
-if [ "$forge_walk_n" -gt 0 ] && [ "$forge_walk_self" -eq 1 ]; then
-  echo "ok:   the code-host-access walk visited $forge_walk_n files, scripts/validate-config.sh among them, so a clean scan above is a scan of the tree"
+forge_walk_missing=""
+forge_walk_list="${forge_walk_sentinels# }"
+forge_walk_list="${forge_walk_list% }"
+for r in "${forge_walk_roots[@]}"; do
+  case "${r#*|}" in
+    "${r%%|*}"/*) ;;
+    *) forge_walk_missing="${forge_walk_missing} ${r#*|} (not under its root ${r%%|*})"; continue ;;
+  esac
+  case "$forge_walk_seen" in
+    *" ${r#*|} "*) ;;
+    *) forge_walk_missing="${forge_walk_missing} ${r#*|}" ;;
+  esac
+done
+if [ -z "$forge_walk_missing" ]; then
+  echo "ok:   the code-host-access walk visited $forge_walk_n files, a known file in each of its ${#forge_walk_roots[@]} roots among them (${forge_walk_list}), so a clean scan above is a scan of the tree"
 else
-  echo "FAIL: the code-host-access walk visited $forge_walk_n files and did not reach scripts/validate-config.sh — a clean scan above scanned nothing"
+  echo "FAIL: the code-host-access walk visited $forge_walk_n files and did not reach:${forge_walk_missing} — a clean scan above did not scan every root"
   forge_access=1
 fi
 if [ "${#forge_access_allow[@]}" -gt 0 ]; then
