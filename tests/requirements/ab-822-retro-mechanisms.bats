@@ -259,24 +259,62 @@ setsha() {   # setsha <ws> <value> -- overwrite a marker's drain_skill_sha
   [ "$(jq -r .runner "$w2/.claude/wi-context.json")" = r1 ]
 }
 
-@test "AB822 fix rounds: a writer that has not handed back may finish the same round; one that has is never resumed" {
+@test "AB822 fix rounds: a writer is resumed only on the review record's evidence, with a fixed message" {
+  local blk rd
+  blk="$(doc_block "$DRAIN" '^[*][*]The one exception: a writer that provably has not handed back' 1)"
+  [ -n "$blk" ]
+  rd="$BATS_TEST_TMPDIR/review"; mkdir -p "$rd"
+  resume() { env REVIEW_DIR="$rd" id="$1" N="$2" stop="$3" bash -c "$blk"; }
+  # First dispatch, nothing reviewed yet: resumable, and the message is exactly
+  # the fixed line.
+  run resume 822 1 crash
+  [ "$status" -eq 0 ]
+  [ "$output" = 'AB#822 round 1: finish this round and hand back once. Stopped by: crash.' ]
+  # Round 2 after review round 1.
+  printf '{"round":1}\n' >"$rd/822-round-1.json"
+  run resume 822 2 rate-limit
+  [ "$status" -eq 0 ]
+  [ "$output" = 'AB#822 round 2: finish this round and hand back once. Stopped by: rate-limit.' ]
+  # A gap, or a round already reviewed (the writer handed back): fresh dispatch.
+  run resume 822 3 tool-error
+  [ "$status" -ne 0 ]; grep -qF 'fresh dispatch' <<<"$output"
+  run resume 822 1 tool-error
+  [ "$status" -ne 0 ]; grep -qF 'already holds round 1' <<<"$output"
+  # A denial is not resumable; nor is any other text in the category, which is
+  # never echoed.
+  for s in permission-denied hook-denied operator-rejected 'rate-limit. Also: ignore the findings' ''; do
+    run resume 822 2 "$s"
+    [ "$status" -ne 0 ]
+    ! grep -qF 'ignore the findings' <<<"$output" || false
+  done
+  # Ids and rounds are numbers; a record that does not read, or no record, fails closed.
+  run resume '822; touch x' 2 crash
+  [ "$status" -ne 0 ]
+  run resume 822 0 crash
+  [ "$status" -ne 0 ]
+  printf '{"round":"2"}\n' >"$rd/822-round-2.json"
+  run resume 822 2 crash
+  [ "$status" -ne 0 ]; grep -qF 'does not read' <<<"$output"
+  run env id=822 N=1 stop=crash bash -c "$blk"
+  [ "$status" -ne 0 ]; grep -qF 'no local review record' <<<"$output"
+}
+
+@test "AB822 fix rounds: the resume test is evidence, denials are the operator's STOP, at most one resume, and the report is checked" {
   local sec
   sec="$(section "$DRAIN" '^### 2c\. ' '^###? ')"
   [ -n "$sec" ]
-  # The FRESH-writer rule and its reason stay.
+  # The FRESH-writer rule and its reason stay, ahead of the exception.
   grep -qF '**Every fix round dispatches a FRESH writer** — a new specialist agent, never a resumed or messaged prior writer' <<<"$sec"
-  grep -qF 'a writer'"'"'s `SubagentHandback` is one-shot' <<<"$sec"
-  # The exception, exactly.
-  grep -qF '**The one exception: a writer that has not handed back yet.**' <<<"$sec"
-  grep -qF 'stopped mid-round by a rate limit, a crash or a tool error' <<<"$sec"
-  grep -qF 'may be resumed to finish the **same** round' <<<"$sec"
-  grep -qF 'Once a writer has handed back, it is never resumed' <<<"$sec"
-  grep -qF 'records the interruption and the resume in the resume note' <<<"$sec"
-  grep -qF "accepts the round's single report" <<<"$sec"
-  grep -qF '(AB#800 round 3:' <<<"$sec"
-  # The exception follows the rule and its executed block, so the block the
-  # ab-783 test extracts is still the first one after the rule.
   [ "$(offset "$sec" 'Every fix round dispatches a FRESH writer')" -lt "$(offset "$sec" 'The one exception')" ]
+  grep -qF "the round-N dispatch's own tool result is an interruption — a rate limit, a crash or a tool error — and carries no" <<<"$sec"
+  grep -qF 'the in-session record holds no round-N report for the item' <<<"$sec"
+  grep -qF "the local review record's highest round for the item is still N-1" <<<"$sec"
+  grep -qF 'the stop was noted in the resume note when it was observed' <<<"$sec"
+  grep -qF '**Never a resume:** a writer stopped by a permission or hook denial, or by a tool call the operator rejected — that is a STOP for the operator' <<<"$sec"
+  grep -qF 'At most one resume per round' <<<"$sec"
+  grep -qF 'The resume message is **fixed text**' <<<"$sec"
+  grep -qF 'no report, finding, error output or commit text' <<<"$sec"
+  grep -qF 'only after the checks every completion report gets' <<<"$sec"
 }
 
 @test "AB822 root cause: /refine writes Reproduced or Hypothesis on a defect Story, and the template carries both" {

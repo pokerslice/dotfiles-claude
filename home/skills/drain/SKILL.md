@@ -438,15 +438,55 @@ finding text. Run the copy check (`board-ops.md` § Review-round record,
 drain, 2026-10: a fix round resumed its writer; the report never arrived and the
 operator pasted it in.)
 
-**The one exception: a writer that has not handed back yet.** A writer stopped
-mid-round by a rate limit, a crash or a tool error has not used its one
-`SubagentHandback`, so it may be resumed to finish the **same** round — with no
-new findings and no new scope. Once a writer has handed back, it is never
-resumed: the next round is a fresh dispatch, as above. The orchestrator records
-the interruption and the resume in the resume note (which writer, which round,
-what stopped it), then accepts the round's single report as that round's
-completion report. (AB#800 round 3: the round's writer stopped before handing
-back, and the rule above left no way to finish the round.)
+**The one exception: a writer that provably has not handed back.** A writer
+stopped mid-round may be resumed **once** to finish the **same** round — no new
+findings, no new scope — only when the records show it has not used its one
+`SubagentHandback`. A report that was delivered and then lost looks exactly like
+one never sent, and resuming that writer loses the round again, so the test is
+evidence, never the cause the orchestrator remembers. **All** of these hold:
+1. the round-N dispatch's own tool result is an interruption — a rate limit, a
+   crash or a tool error — and carries no ```completion-report``` block;
+2. the in-session record holds no round-N report for the item;
+3. the local review record's highest round for the item is still N-1 (none, for
+   the first dispatch) — checked by the block below;
+4. the stop was noted in the resume note when it was observed (which writer,
+   which round, the stop's category), before any resume.
+
+**Never a resume:** a writer stopped by a permission or hook denial, or by a
+tool call the operator rejected — that is a STOP for the operator, never a nudge
+past the denial. Anything the records cannot show (after a restart or a
+compaction the session may not know whether the writer handed back) ⇒ a fresh
+dispatch, as above. At most one resume per round: a resumed writer that again
+returns no report is treated as handed back, and the round goes to a fresh
+dispatch. Once a writer has handed back, it is never resumed.
+
+The resume message is **fixed text**, the line this block prints and nothing
+else — no report, finding, error output or commit text, which reach a writer only
+through a handoff's framed `prior_rounds`; anything more is a fresh dispatch. Any
+non-zero exit is a fresh dispatch (or, for a denial, the operator's STOP):
+```sh
+[[ $id =~ ^[0-9]+$ && $N =~ ^[1-9][0-9]*$ ]] || { echo "[drain] resume: id or round is not a number — fresh dispatch"; exit 1; }
+case "$stop" in
+  rate-limit|crash|tool-error) ;;
+  *) echo "[drain] resume: only a rate limit, a crash or a tool error is resumable — a denial is the operator's STOP, anything else a fresh dispatch"; exit 1 ;;
+esac
+[ -d "${REVIEW_DIR:-}" ] || { echo "[drain] resume: no local review record — fresh dispatch"; exit 1; }
+set -- "$REVIEW_DIR/$id"-round-*.json
+if [ -e "$1" ]; then
+  hi="$(jq -n '[inputs.round] | if all(type == "number") then max else error("round") end' "$@")" \
+    && [[ $hi =~ ^[0-9]+$ ]] \
+    || { echo "[drain] resume: the review record does not read — fresh dispatch"; exit 1; }
+else
+  hi=0
+fi
+[ "$hi" -eq $((N - 1)) ] || { echo "[drain] resume: the review record already holds round $hi — fresh dispatch"; exit 1; }
+printf 'AB#%s round %s: finish this round and hand back once. Stopped by: %s.\n' "$id" "$N" "$stop"
+```
+The resumed writer's report is round N's completion report only after the
+checks every completion report gets (`handoff.md`: `class_inventory`, changed
+files against `target_files`, the verify result). (AB#800 round 3: the round's
+writer stopped before handing back, and the rule above left no way to finish the
+round.)
 
 ### 2d. Verify
 Run the item's validated `verify_command`; read the **full** output, not the
