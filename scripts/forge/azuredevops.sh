@@ -35,6 +35,27 @@ _faz_org_url() {
   echo "https://dev.azure.com/${FORGE_AZDO_ORG}"  # board-port-access-ok: code host, not board
 }
 
+# _faz_capture <out-var> <err-var> <command...> — run a command with its stdout
+# and stderr kept APART, into the two named variables; its exit status is
+# returned. A read's answer is the JSON on stdout: merged with stderr (`2>&1`),
+# a WARNING az prints on a successful call made the document unparseable and
+# the read a failure. The stderr is kept for the diagnostic. (The same helper
+# as the GitHub adapter's _fgh_capture.)
+_faz_capture() {
+  local _fc_out_var="$1" _fc_err_var="$2" _fc_errf _fc_o _fc_rc=0
+  shift 2
+  if ! _fc_errf="$(mktemp "${TMPDIR:-/tmp}/forge-az.XXXXXX")"; then
+    printf -v "$_fc_out_var" '%s' ""
+    printf -v "$_fc_err_var" '%s' "could not create a temporary file for the command's stderr"
+    return 1
+  fi
+  _fc_o="$("$@" 2>"$_fc_errf")" || _fc_rc=$?
+  printf -v "$_fc_out_var" '%s' "$_fc_o"
+  printf -v "$_fc_err_var" '%s' "$(cat "$_fc_errf" 2>/dev/null)"
+  rm -f "$_fc_errf"
+  return "$_fc_rc"
+}
+
 _faz_common=()
 _faz_args() {
   _faz_common=(--organization "$(_faz_org_url)" --project "$FORGE_AZDO_PROJECT")
@@ -128,14 +149,14 @@ _faz_assert_scope() {
 # --detect false matters: with detection left on, az can silently adopt an
 # organisation inferred from the local git remote instead of the configured one.
 _faz_pr_show() {
-  local id="$1" out rc=0
-  out="$(az repos pr show --id "$id" --organization "$(_faz_org_url)" --detect false -o json 2>&1)" || rc=$?
+  local id="$1" out err rc=0
+  _faz_capture out err az repos pr show --id "$id" --organization "$(_faz_org_url)" --detect false -o json || rc=$?
   if [ "$rc" -ne 0 ]; then
-    if grep -qiE 'TF400813|401|expired|not authorized|invalid personal access token' <<<"$out"; then
+    if grep -qiE 'TF400813|401|expired|not authorized|invalid personal access token' <<<"$err$out"; then
       _forge_reject_identity "the az / Azure DevOps identity" "the platform rejected it" "az login"
       return 1
     fi
-    echo "ERROR: could not read proposal $id: $out" >&2
+    echo "ERROR: could not read proposal $id: $err $out" >&2
     return 1
   fi
   _faz_assert_scope "$out" "$id" || return 1
@@ -150,14 +171,14 @@ _faz_repo() {
     return 0
   fi
   _faz_args
-  local out rc=0
-  out="$(az repos show --repository "$FORGE_AZDO_REPO" "${_faz_common[@]}" -o json 2>&1)" || rc=$?
+  local out err rc=0
+  _faz_capture out err az repos show --repository "$FORGE_AZDO_REPO" "${_faz_common[@]}" -o json || rc=$?
   if [ "$rc" -ne 0 ]; then
-    if grep -qiE 'TF400813|401|expired|not authorized|invalid personal access token' <<<"$out"; then
+    if grep -qiE 'TF400813|401|expired|not authorized|invalid personal access token' <<<"$err$out"; then
       _forge_reject_identity "the az / Azure DevOps identity" "the platform rejected it" "az login"
       return 1
     fi
-    echo "ERROR: could not read repository ${FORGE_AZDO_REPO}: $out" >&2
+    echo "ERROR: could not read repository ${FORGE_AZDO_REPO}: $err $out" >&2
     return 1
   fi
   _FAZ_REPO_JSON="$out"
@@ -276,7 +297,7 @@ _adapter_propose_change() {
   # exact) would not be the same text. jq --rawfile preserves the file verbatim,
   # and this is the same --in-file path the completion below already uses.
   local body rc=0 out
-  body="$(mktemp)"
+  body="$(mktemp)" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
   if ! jq -n --rawfile d "$body_file" --arg t "$title" \
         --arg s "refs/heads/${branch}" --arg g "refs/heads/${base}" \
         '{sourceRefName:$s, targetRefName:$g, title:$t, description:$d}' >"$body"; then
@@ -284,13 +305,16 @@ _adapter_propose_change() {
     echo "ERROR: could not build the proposal request body from $body_file" >&2
     return 1
   fi
-  out="$(az devops invoke --area git --resource pullrequests \
-          --route-parameters project="$FORGE_AZDO_PROJECT" repositoryId="$FORGE_AZDO_REPO" \
-          --http-method POST --in-file "$body" --api-version 7.1 \
-          --organization "$(_faz_org_url)" -o json 2>&1)" || rc=$?
+  # stdout and stderr apart: the id is read from the JSON answer, which an az
+  # WARNING on stderr would otherwise make unparseable after the proposal exists.
+  local err=""
+  _faz_capture out err az devops invoke --area git --resource pullrequests \
+    --route-parameters project="$FORGE_AZDO_PROJECT" repositoryId="$FORGE_AZDO_REPO" \
+    --http-method POST --in-file "$body" --api-version 7.1 \
+    --organization "$(_faz_org_url)" -o json || rc=$?
   rm -f "$body"
   if [ "$rc" -ne 0 ]; then
-    echo "ERROR: could not propose '$branch' onto '$base': $out" >&2
+    echo "ERROR: could not propose '$branch' onto '$base': $err $out" >&2
     return 1
   fi
   local id
@@ -324,14 +348,15 @@ _adapter_get_checks() {
   _faz_guard || return $?
   local id="$1"
   _faz_nowrite && { _forge_nowrite_read_refusal get_checks; return $?; }
-  local out rc=0
+  local out err rc=0
   # Scope first: the policy-list read below is org-scoped and carries nothing
   # identifying the repository, so the proposal is resolved and checked against
   # the configured repository BEFORE its policy evaluations are believed.
   _faz_pr_show "$id" >/dev/null || return 1
-  out="$(az repos pr policy list --id "$id" --organization "$(_faz_org_url)" --detect false -o json 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ] || ! jq empty <<<"$out" >/dev/null 2>&1; then
-    echo "ERROR: could not read checks for proposal $id: $out" >&2
+  _faz_capture out err az repos pr policy list --id "$id" --organization "$(_faz_org_url)" --detect false -o json || rc=$?
+  # Exactly one JSON array: jq accepts empty input, and nothing is not a list.
+  if [ "$rc" -ne 0 ] || ! jq -s -e 'length == 1 and (.[0] | type) == "array"' <<<"$out" >/dev/null 2>&1; then
+    echo "ERROR: could not read checks for proposal $id: $err $out" >&2
     return 1
   fi
   # Only build/status policies are "checks"; reviewer policies are reviews, and
@@ -340,10 +365,15 @@ _adapter_get_checks() {
     [ .[]
       | select((.configuration.type.displayName // "") | test("build|status"; "i"))
       | {name: (.configuration.type.displayName // "policy"),
-         verdict: (if   .status == "approved"      then "passing"
-                   elif .status == "rejected"      then "failing"
-                   elif .status == "notApplicable" then "skipped"
-                   else "pending" end)} ] as $c
+         # Only a policy still queued or running is pending. Anything else that
+         # is not approved or not applicable — rejected, broken, a status this
+         # adapter does not know — is failing: an unrecognised status is not a
+         # pass, and reading it as "still running" would show a red change as
+         # in flight.
+         verdict: (if   .status == "approved"                           then "passing"
+                   elif .status == "notApplicable"                      then "skipped"
+                   elif .status == "queued" or .status == "running"     then "pending"
+                   else "failing" end)} ] as $c
     | {id: $id,
        verdict: (if   ($c | length) == 0                                     then "none"
                  elif ($c | map(select(.verdict == "failing")) | length) > 0 then "failing"
@@ -376,6 +406,24 @@ _adapter_get_reviews() {
        reviews: $r}' <<<"$out"
 }
 
+# list_proposals is DECLINED: there is no _adapter_list_proposals, and this
+# declaration is the reason the port prints with its reserved exit 2 (the
+# exit is the port's to answer, never an adapter's — docs/forge-port.md § Exit
+# vocabulary).
+#
+# Not implemented because no single read answers what the contract asks for:
+# `az repos pr list` carries no check results (the verdict is a separate,
+# org-scoped `az repos pr policy list` per pull request, each needing the scope
+# assertion every other read here makes), and it has no merged-since filter (a
+# date window would be pages read and filtered client-side, with truncation
+# then a property of the paging rather than of the platform's answer). Doing
+# that safely is its own story, not a side effect of this one. Nothing is asked
+# of the platform, so the answer is the same with or without an identity.
+_adapter_declines_list_proposals() {
+  echo "       Azure DevOps reports check results per pull request, not in a list, and has no"
+  echo "       merged-since filter; see docs/forge-port.md § list_proposals."
+}
+
 _adapter_land_proposal() {
   _faz_guard || return $?
   local id="$1" strategy="$2" enqueue="$3"
@@ -385,12 +433,14 @@ _adapter_land_proposal() {
     return 0
   fi
   if [ "$enqueue" = "1" ]; then
-    # Reserved outcome, not a failure: Azure DevOps has no merge queue to join.
-    # Unreachable through the port (native_merge_queue resolves false, so the
-    # port substitutes a direct land), but an adapter must answer honestly when
-    # called directly.
-    echo "ERROR: Azure DevOps Repos offers no merge queue to enqueue into — not supported on this platform" >&2
-    return 2
+    # Azure DevOps has no merge queue to join. Unreachable through the port
+    # (native_merge_queue resolves false, so the port substitutes a direct
+    # land), but called directly the adapter answers honestly: a failure (1).
+    # Not 2 — that is the port's answer alone, and an adapter declines a whole
+    # operation by declaration, which an enqueue (a flag of land_proposal) is
+    # not (docs/forge-port.md § Exit vocabulary).
+    echo "ERROR: Azure DevOps Repos offers no merge queue to enqueue into; nothing was landed" >&2
+    return 1
   fi
   # The completion below is repo-scoped by its route parameters while the reads
   # are org-scoped, so confirm the id really belongs to the configured
@@ -407,9 +457,13 @@ _adapter_land_proposal() {
   # Completing through the REST resource states the strategy exactly, so the
   # port never reports "landed with rebase" over a merge commit.
   local body rc=0 out
-  body="$(mktemp)"
-  jq -n --arg ms "$merge_strategy" \
-    '{status:"completed", completionOptions:{mergeStrategy:$ms, deleteSourceBranch:false}}' >"$body"
+  body="$(mktemp)" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
+  if ! jq -n --arg ms "$merge_strategy" \
+        '{status:"completed", completionOptions:{mergeStrategy:$ms, deleteSourceBranch:false}}' >"$body"; then
+    rm -f "$body"
+    echo "ERROR: could not build the completion request body for proposal $id" >&2
+    return 1
+  fi
   out="$(az devops invoke --area git --resource pullrequests \
           --route-parameters project="$FORGE_AZDO_PROJECT" \
             repositoryId="$FORGE_AZDO_REPO" pullRequestId="$id" \

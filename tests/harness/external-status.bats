@@ -34,13 +34,21 @@
 #     the stepper shows only what the snapshot proves, and a current item that
 #     reported an outcome shows that outcome instead;
 #   * a mock-board project renders end to end, its work-item ids as text, and
-#     every forge call is a pull-request list;
+#     every forge call is the forge port's list_proposals (AB#800) — the
+#     collector never calls gh, and a mock forge works through the real port
+#     on a private copy of its state file, which is left byte-identical;
 #   * an adapter answering exit 2 (UNSUPPORTED) for list_items stops the
-#     collector with exit 2, naming the op and the platform, and no snapshot.
+#     collector with exit 2, naming the op and the platform, and no snapshot;
+#     a forge that cannot list proposals (the port's exit 2 with its
+#     not-supported line; Azure DevOps) is a note, and the page is built; an
+#     exit 2 without that line is an unreadable forge (65);
+#   * whether PRs were read is the snapshot's answer (a forge and no note),
+#     never the forge's vendor name.
 #
 # Hermetic: a per-test mock board (MOCK_BOARD_STATE under $BATS_TEST_TMPDIR), a
-# throwaway git repository, and a `gh` stub printing fixture JSON. No network,
-# no credentials.
+# throwaway git repository, and a stub forge port printing fixture
+# list_proposals documents (or the real port over the mock forge). A gh on PATH
+# only records that it was called. No network, no credentials.
 
 bats_require_minimum_version 1.5.0
 
@@ -56,7 +64,7 @@ setup() {
   # Never inherit a developer's board or forge selection, coordinates or state.
   unset AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID AZURE_DEVOPS_EXT_PAT AZDO_DISABLE_AAD \
         BOARD_DRY_RUN BOARD_PROFILE BOARD_PLATFORM BOARD_CONFIG MOCK_BOARD_STATE \
-        FORGE_CONFIG FORGE_PLATFORM FORGE_GITHUB_OWNER FORGE_GITHUB_REPO \
+        FORGE_CONFIG FORGE_PLATFORM FORGE_GITHUB_OWNER FORGE_GITHUB_REPO FORGE_MOCK_STATE \
         GITHUB_OWNER GITHUB_REPO GH_TOKEN GITHUB_TOKEN \
         GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
   export MOCK_BOARD_STATE="${T}/mock-board.json"
@@ -76,21 +84,34 @@ setup() {
   printf 'BOARD_PLATFORM=mock\n' >"${R}/board.env"
   printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=acme\nFORGE_GITHUB_REPO=widget\n' >"${R}/forge.env"
 
-  # gh stub: prints $GH_MERGED / $GH_OPEN for the two reads, logs every call.
-  export GH_LOG="${T}/gh.log" GH_MERGED="${T}/gh-merged.json" GH_OPEN="${T}/gh-open.json"
-  echo '[]' >"$GH_MERGED"; echo '[]' >"$GH_OPEN"
-  cat >"${T}/bin/gh" <<'STUB'
+  # A gh that only records that it was called: the collector reads the forge
+  # through the forge port and must never reach for a vendor CLI itself.
+  export GH_LOG="${T}/gh.log"
+  printf '#!/usr/bin/env bash\nprintf "ARGV: %%s\\n" "$*" >>"%s"\nexit 99\n' "$GH_LOG" >"${T}/bin/gh"
+  chmod +x "${T}/bin/gh"
+  export PATH="${T}/bin:${PATH}"
+
+  # Forge port stub: a copy of scripts/forge (the collector reads forge.env
+  # through the load-config.sh beside the port) whose port.sh answers
+  # list_proposals from $FORGE_MERGED / $FORGE_OPEN, logs every call, and exits
+  # $FORGE_STUB_RC when that is set — with the real port's not-supported line
+  # on stderr first when $FORGE_STUB_MARK is set.
+  export FORGE_LOG="${T}/forge.log" FORGE_MERGED="${T}/forge-merged.json" FORGE_OPEN="${T}/forge-open.json"
+  echo '{"state": "merged", "truncated": false, "proposals": []}' >"$FORGE_MERGED"
+  echo '{"state": "open", "truncated": false, "proposals": []}' >"$FORGE_OPEN"
+  cp -R "${REPO_ROOT}/scripts/forge" "${T}/forge"
+  cat >"${T}/forge/port.sh" <<'STUB'
 #!/usr/bin/env bash
-printf 'ARGV: %s\n' "$*" >>"$GH_LOG"
-[ -z "${GH_STUB_FAIL:-}" ] || { echo "gh stub: HTTP 502" >&2; exit 1; }
-case "$*" in
-  "pr list --repo acme/widget --state merged "*) cat "$GH_MERGED" ;;
-  "pr list --repo acme/widget --state open "*) cat "$GH_OPEN" ;;
-  *) echo "gh stub: unexpected call: $*" >&2; exit 99 ;;
+printf 'ARGV: %s\n' "$*" >>"$FORGE_LOG"
+[ -z "${FORGE_STUB_MARK:-}" ] || echo "forge-port: not supported on this platform (exit 2)" >&2
+[ -z "${FORGE_STUB_RC:-}" ] || { echo "forge stub: failing with exit $FORGE_STUB_RC" >&2; exit "$FORGE_STUB_RC"; }
+case "$1 $2 $3" in
+  "list_proposals --state merged") cat "$FORGE_MERGED" ;;
+  "list_proposals --state open") cat "$FORGE_OPEN" ;;
+  *) echo "forge stub: unexpected call: $*" >&2; exit 99 ;;
 esac
 STUB
-  chmod +x "${T}/bin/gh"
-  export EXTERNAL_STATUS_GH="${T}/bin/gh"
+  export EXTERNAL_STATUS_FORGE="${T}/forge/port.sh"
   export EXTERNAL_STATUS_BOARD="${REPO_ROOT}/scripts/boards/port.sh"
   SNAP="${T}/out/snapshot.json"
   PAGE="${T}/out/status.html"
@@ -161,12 +182,26 @@ no_snapshot() {
   [ -z "$output" ]
 }
 
-# gh_pr <number> <title> <branch> [cross] [days-ago] — one merged-PR JSON
-# object, merged <days-ago> (default 2) days ago; cross=true makes it a fork's.
-gh_pr() {
+# merged_pr <number> <title> <branch> [cross] [days-ago] — one merged proposal
+# in the forge port's list_proposals --no-checks shape (the collector reads
+# merged ones without check results, so checks is null), merged <days-ago>
+# (default 2) days ago; cross=true makes it a fork's.
+merged_pr() {
   jq -n --argjson n "$1" --arg t "$2" --arg b "$3" --argjson x "${4:-false}" --argjson d "${5:-2}" \
-    '{number: $n, title: $t, mergedAt: (now - $d * 86400 | todate), url: "u", headRefName: $b, isCrossRepository: $x}'
+    '{number: $n, title: $t, url: "u", merged_at: (now - $d * 86400 | todate), updated_at: null,
+      head_ref: $b, is_cross_repository: $x, checks: null}'
 }
+
+# open_pr <number> <title> <branch> <cross> <checks> — one open proposal.
+open_pr() {
+  jq -n --argjson n "$1" --arg t "$2" --arg b "$3" --argjson x "$4" --arg c "$5" \
+    '{number: $n, title: $t, url: "u", merged_at: null, updated_at: null,
+      head_ref: $b, is_cross_repository: $x, checks: $c}'
+}
+
+# proposals <state> [truncated] — the proposals on stdin as one list_proposals
+# document.
+proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncated: $t, proposals: .}'; }
 
 # --- the page's numbers come only from the snapshot ---------------------------
 
@@ -218,7 +253,7 @@ gh_pr() {
   [ "$output" = "0" ]
   render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$stderr" != *"figure in narrative"* ]]
+  [[ "$stderr" != *"figure in narrative"* ]] || return 1
 
   # A count typed into the narrative: named, and refused under --strict.
   jq '.attention[0].text = "Backlog hygiene: 98 open Stories have no parent Feature." | .themes[0].summary = "Shipped on 24 Sep, see AB#12 and v2."' \
@@ -227,19 +262,19 @@ gh_pr() {
   render --strict "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative attention[0].text"* ]]
-  [[ "$stderr" == *"figure in narrative themes[0].summary"* ]]
+  [[ "$stderr" == *"figure in narrative attention[0].text"* ]] || return 1
+  [[ "$stderr" == *"figure in narrative themes[0].summary"* ]] || return 1
   [ ! -e "$PAGE" ]
   # Ids and words with digits are not figures: AB#12 and v2 alone pass.
   jq '.themes[0].summary = "See AB#12, #12 and the v2 redesign."' "$FIX/narrative.json" >"${T}/ids.json"
   render --strict "$FIX/snapshot.json" "${T}/ids.json" "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$stderr" != *"figure in narrative"* ]]
+  [[ "$stderr" != *"figure in narrative"* ]] || return 1
   # Without --strict the figure is still named, and the page is written.
   rm -f "$PAGE"
   render "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$stderr" == *"figure in narrative attention[0].text"* ]]
+  [[ "$stderr" == *"figure in narrative attention[0].text"* ]] || return 1
   [ -s "$PAGE" ]
 }
 
@@ -249,8 +284,8 @@ gh_pr() {
   render --strict "$FIX/snapshot.json" "${T}/loop.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative loop[0].text"* ]]
-  [[ "$stderr" == *"figure in narrative loop[1].label"* ]]
+  [[ "$stderr" == *"figure in narrative loop[0].text"* ]] || return 1
+  [[ "$stderr" == *"figure in narrative loop[1].label"* ]] || return 1
   [ ! -e "$PAGE" ]
   # A themes[].loop entry that is not a stage id is text, and so is a `loop`
   # key anywhere else.
@@ -258,7 +293,7 @@ gh_pr() {
   render --strict "$FIX/snapshot.json" "${T}/loop2.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative themes[0].loop[1]"* ]]
+  [[ "$stderr" == *"figure in narrative themes[0].loop[1]"* ]] || return 1
   [[ "$stderr" == *"figure in narrative project.loop"* ]]
 }
 
@@ -268,14 +303,14 @@ gh_pr() {
     jq --arg t "$t" '.themes[0].summary = $t' "$FIX/narrative.json" >"${T}/u.json"
     render --strict "$FIX/snapshot.json" "${T}/u.json" "$PAGE"
     echo "case: $t / stderr: $stderr"
-    [ "$status" -eq 65 ]
-    [[ "$stderr" == *"figure in narrative themes[0].summary"* ]]
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"figure in narrative themes[0].summary"* ]] || return 1
   done
   for t in "See AB#12, 13" "See AB#12/13" "The R0-R3 ladder" "The v2 redesign, v1.2.3" "AB#12, 13 and AB#14 shipped"; do
     jq --arg t "$t" '.themes[0].summary = $t' "$FIX/narrative.json" >"${T}/u.json"
     render --strict "$FIX/snapshot.json" "${T}/u.json" "$PAGE"
     echo "case: $t / stderr: $stderr"
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || return 1
   done
   # An id list does not hide a figure that follows it.
   jq '.themes[0].summary = "See AB#12, 98 open Stories"' "$FIX/narrative.json" >"${T}/u.json"
@@ -292,8 +327,8 @@ gh_pr() {
   render --strict "$FIX/snapshot.json" "${T}/num.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"figure in narrative project.tagline: '24'"* ]]
-  [[ "$stderr" == *"figure in narrative batch_notes.drain-20261022T080000Z-widget-7.summary: '3.5'"* ]]
+  [[ "$stderr" == *"figure in narrative project.tagline: '24'"* ]] || return 1
+  [[ "$stderr" == *"figure in narrative batch_notes.drain-20261022T080000Z-widget-7.summary: '3.5'"* ]] || return 1
   [ ! -e "$PAGE" ]
 }
 
@@ -317,7 +352,7 @@ gh_pr() {
   jq '.themes[0].id = "x{}</style><script>alert(1)</script>"' "$FIX/narrative.json" >"${T}/bad-theme.json"
   render "$FIX/snapshot.json" "${T}/bad-theme.json" "$PAGE"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"theme id"* ]]
+  [[ "$stderr" == *"theme id"* ]] || return 1
   [ ! -e "$PAGE" ]
 }
 
@@ -346,9 +381,9 @@ gh_pr() {
   [ "$status" -eq 0 ]
   run grep -o 'Not yet mapped to a theme:.*</p>' "$PAGE"
   [ "$status" -eq 0 ]
-  [[ "$output" == *">#104</a>"* ]]
-  [[ "$output" != *"#101"* ]]
-  [[ "$output" != *"#103"* ]]
+  [[ "$output" == *">#104</a>"* ]] || return 1
+  [[ "$output" != *"#101"* ]] || return 1
+  [[ "$output" != *"#103"* ]] || return 1
 
   # Mapped, the line goes away.
   jq '.themes[1].prs += [104]' "$FIX/narrative.json" >"${T}/mapped.json"
@@ -365,7 +400,30 @@ gh_pr() {
   jq '.forge.truncated = {merged: true, open: false}' "$FIX/snapshot.json" >"${T}/trunc.json"
   render --strict "${T}/trunc.json" "$FIX/narrative.json" "$PAGE"
   [ "$status" -eq 0 ]
-  grep -qF '<b>Incomplete:</b> the forge answered as many merged pull requests as were asked for' "$PAGE"
+  grep -qF '<b>Incomplete:</b> the forge had more merged pull requests than were asked for (or may have had)' "$PAGE"
+}
+
+@test "AB800: whether PRs were read is the snapshot's answer, not the forge's vendor name" {
+  # A mock (or any non-GitHub) forge whose lists were read: real numbers, and
+  # the footer names that forge.
+  jq '.forge.platform = "mock" | .forge.repo_url = null' "$FIX/snapshot.json" >"${T}/mock.json"
+  render --strict "${T}/mock.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [ "$(kpi 'changes in flight')" = "$(jq '.open_prs | length' "${T}/mock.json")" ]
+  [ "$(kpi 'changes in flight')" != "n/a" ]
+  grep -qF 'merged and open pull requests from the forge (mock)' "$PAGE"
+  run grep -c 'no pull-request data' "$PAGE"
+  [ "$output" = "0" ]
+  # A forge named WITH a note (it could not list them): not read, whatever the
+  # vendor — GitHub included.
+  jq '.forge.note = "forge cannot list pull requests: pull requests were not read" | .merged_prs = [] | .open_prs = []' \
+    "$FIX/snapshot.json" >"${T}/noted.json"
+  render "${T}/noted.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [ "$(kpi 'changes in flight')" = "n/a" ]
+  grep -qF 'no pull-request data' "$PAGE"
 }
 
 # --- the current batch and the stepper ----------------------------------------
@@ -448,7 +506,7 @@ gh_pr() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"DRY-RUN"* ]]
+  [[ "$stderr" == *"DRY-RUN"* ]] || return 1
   no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
@@ -460,8 +518,8 @@ gh_pr() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"could not be read"* ]]
-  [[ "$stderr" == *"port: "*"board unreachable"* ]]
+  [[ "$stderr" == *"could not be read"* ]] || return 1
+  [[ "$stderr" == *"port: "*"board unreachable"* ]] || return 1
   no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
@@ -471,28 +529,215 @@ gh_pr() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"no Epics, Features or Stories"* ]]
+  [[ "$stderr" == *"no Epics, Features or Stories"* ]] || return 1
   no_snapshot
 }
 
 @test "AB798: a forge that cannot be read stops the collector with 65 and no snapshot" {
   port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
-  # gh fails outright...
-  GH_STUB_FAIL=1 collect
-  [ "$status" -eq 65 ]
-  [[ "$stderr" == *"merged pull requests could not be read"* ]]
-  no_snapshot
-  # ...or answers something that is not a pull-request list...
-  printf 'not json' >"$GH_MERGED"
+  # The forge port fails outright (a failed read, or no-write mode) — exit 2
+  # included when it does not carry the port's not-supported line: a syntax
+  # error in the port, or a jq error, exits 2 too...
+  for rc in 1 2 3 65; do
+    FORGE_STUB_RC="$rc" collect
+    echo "stderr: $stderr"
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"merged pull requests could not be read: list_proposals failed on forge platform 'github' (port exit $rc)"* ]] || return 1
+    [[ "$stderr" == *"forge: forge stub: failing with exit $rc"* ]] || return 1
+    no_snapshot
+  done
+  # ...or answers something that is not a list_proposals document...
+  printf 'not json' >"$FORGE_MERGED"
   collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"JSON array of merged pull requests"* ]]
+  [[ "$stderr" == *"list_proposals document of merged pull requests"* ]] || return 1
   no_snapshot
-  # ...or one whose items do not say whether they come from a fork.
-  echo '[{"number": 1, "title": "t", "mergedAt": "2026-10-20T00:00:00Z"}]' >"$GH_MERGED"
+  echo '[]' >"$FORGE_MERGED"
   collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"isCrossRepository"* ]]
+  [[ "$stderr" == *"list_proposals document of merged pull requests"* ]] || return 1
+  no_snapshot
+  # ...or one whose items do not say, as a boolean, whether they come from a fork...
+  for bad in 'del(.is_cross_repository)' '.is_cross_repository = "false"'; do
+    merged_pr 1 "t" "b" | jq "$bad" | proposals merged >"$FORGE_MERGED"
+    collect
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"is_cross_repository"* ]] || return 1
+    no_snapshot
+  done
+  # ...or does not say whether it was truncated, or gives no check verdict.
+  merged_pr 1 "t" "b" | proposals merged | jq 'del(.truncated)' >"$FORGE_MERGED"
+  collect
+  [ "$status" -eq 65 ]
+  no_snapshot
+  merged_pr 1 "t" "b" | proposals merged >"$FORGE_MERGED"
+  open_pr 2 "t" "b" false "green" | proposals open >"$FORGE_OPEN"
+  collect
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"list_proposals document of open pull requests"* ]] || return 1
+  no_snapshot
+  # Control: the same lists, well formed, make a snapshot.
+  open_pr 2 "t" "b" false "pending" | proposals open >"$FORGE_OPEN"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [ ! -e "$GH_LOG" ]
+}
+
+@test "AB800: a forge that cannot list proposals is a note, and the page is still built from the board" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  # The port's exit 2 WITH its not-supported line: pull requests are not read.
+  FORGE_STUB_RC=2 FORGE_STUB_MARK=1 collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"forge: forge-port: not supported on this platform (exit 2)"* ]] || return 1
+  [[ "$stderr" == *"note: forge 'github' cannot list pull requests"* ]] || return 1
+  jq -e '.forge.platform == "github" and (.forge.note | test("cannot list pull requests.*were not read"))
+         and .merged_prs == [] and .open_prs == [] and .forge.truncated == {merged: false, open: false}
+         and (.epics | length) == 1' "$SNAP"
+  # One read was asked, and the second was not tried.
+  [ "$(grep -c '^ARGV: list_proposals ' "$FORGE_LOG")" -eq 1 ]
+  jq '.themes = [] | .roadmap = {shipped: [], now: [], next: [], later: []} | .batch_notes = {} | .attention = []' \
+    "$FIX/narrative.json" >"${T}/narrative.json"
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  [ "$(kpi 'changes landed')" = "n/a" ]
+  grep -qF "cannot list pull requests" "$PAGE"
+  # The same mark with exit 0 is just a successful read (the mark matters only
+  # beside exit 2).
+  FORGE_STUB_MARK=1 collect
+  [ "$status" -eq 0 ]
+  jq -e '.forge.note == null' "$SNAP"
+}
+
+@test "AB800: an Azure DevOps forge declines list_proposals through the real port; the collector notes it and goes on" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  printf 'FORGE_PLATFORM=azuredevops\nFORGE_AZDO_ORG=o\nFORGE_AZDO_PROJECT=p\nFORGE_AZDO_REPO=r\n' >"${R}/forge.env"
+  # An az that records any call: the adapter must decline without asking.
+  mkdir -p "${T}/azbin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/az.log"\nexit 1\n' "$T" >"${T}/azbin/az"
+  chmod +x "${T}/azbin/az"
+  EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" PATH="${T}/azbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"forge: ERROR: Adapter 'azuredevops' does not implement _adapter_list_proposals"* ]] || return 1
+  [[ "$stderr" == *"forge:        Azure DevOps reports check results per pull request"* ]] || return 1
+  [[ "$stderr" == *"note: forge 'azuredevops' cannot list pull requests"* ]] || return 1
+  jq -e '.forge.platform == "azuredevops" and (.forge.note | test("were not read")) and .merged_prs == []' "$SNAP"
+  [ ! -e "${T}/az.log" ]
+  [ ! -e "$GH_LOG" ]
+}
+
+# mock_forge_state <file> — a simulated forge platform with merged, fork,
+# open and closed proposals, written to <file>.
+mock_forge_state() {
+  local merged_at; merged_at="$(jq -rn 'now - 2 * 86400 | todate')"
+  jq -n --arg m "$merged_at" '{
+    contract_version: "1.3.0", account: {plan: "team", visibility: "private"},
+    settings: {allow_squash_merge: true, allow_rebase_merge: true, allow_auto_merge: true,
+               merge_queue_configured: true, max_entries_to_merge: 5, required_status_checks: {"*": ["ci"]}},
+    default_branch: "main", branches: ["main"], branch_tips: {main: "tip-0"}, next_tip: 1,
+    seed_checks: [], seed_reviews: [], next_id: 5, attempts: [],
+    proposals: {
+      "1": {id: "1", title: "landed", url: "mock://proposal/1", source_branch: "feat/landed", state: "merged",
+            merged_at: $m, updated_at: $m, is_cross_repository: false, checks: [{name: "ci", verdict: "passing"}]},
+      "2": {id: "2", title: "fork landed", url: "mock://proposal/2", source_branch: "feat/fork", state: "merged",
+            merged_at: $m, updated_at: $m, is_cross_repository: true, checks: []},
+      "3": {id: "3", title: "red", url: "mock://proposal/3", source_branch: "feat/red", state: "open",
+            merged_at: null, updated_at: $m, is_cross_repository: false,
+            checks: [{name: "ci", verdict: "failing"}, {name: "lint", verdict: "pending"}]},
+      "4": {id: "4", title: "closed", url: "mock://proposal/4", source_branch: "feat/closed", state: "closed",
+            merged_at: null, updated_at: $m, is_cross_repository: false, checks: []}}}' >"$1"
+}
+
+@test "AB800: a mock-forge project reads its pull requests through the real forge port, and its state file is never written" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  # The state file outside the repository, named from the environment (the
+  # operator's own choice; forge.env may only name one inside the repository).
+  printf 'FORGE_PLATFORM=mock\n' >"${R}/forge.env"
+  mock_forge_state "${T}/mock-forge.json"
+  cp "${T}/mock-forge.json" "${T}/mock-forge.before"
+  FORGE_MOCK_STATE="${T}/mock-forge.json" EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.forge.platform == "mock" and .forge.repo_url == null and .forge.note == null
+         and .forge.truncated == {merged: false, open: false}' "$SNAP"
+  jq -e '[.merged_prs[] | {number, headRefName}] == [{number: 1, headRefName: "feat/landed"}]' "$SNAP"
+  jq -e '.open_prs == [{number: 3, title: "red", headRefName: "feat/red", checks: "failing"}]' "$SNAP"
+  # Read-only: the simulated platform's state file is byte-identical — the
+  # mock's call log went to a private copy — and nothing was created in the repo.
+  cmp "${T}/mock-forge.json" "${T}/mock-forge.before"
+  [ ! -e "${R}/.claude/mock-forge.json" ]
+  [ ! -e "$GH_LOG" ]
+}
+
+@test "AB800: a mock forge with no state file is a note, and none is created" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  # The default state path (the repository's .claude/mock-forge.json)...
+  printf 'FORGE_PLATFORM=mock\n' >"${R}/forge.env"
+  EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.forge.platform == "mock" and (.forge.note | test("no state file")) and .merged_prs == []' "$SNAP"
+  [ ! -e "${R}/.claude/mock-forge.json" ]
+  [ ! -d "${R}/.claude" ]
+  # ...and one forge.env names, relative to the repository.
+  printf 'FORGE_PLATFORM=mock\nFORGE_MOCK_STATE=state/forge.json\n' >"${R}/forge.env"
+  EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+  [ "$status" -eq 0 ]
+  jq -e '.forge.note | test("no state file")' "$SNAP"
+  [ ! -e "${R}/state" ]
+  # Control: that relative path, once it exists, is read — from a copy.
+  mkdir -p "${R}/state"
+  mock_forge_state "${R}/state/forge.json"
+  cp "${R}/state/forge.json" "${T}/state.before"
+  EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.forge.note == null and [.open_prs[].number] == [3]' "$SNAP"
+  cmp "${R}/state/forge.json" "${T}/state.before"
+}
+
+@test "AB800: a mock state file forge.env names outside the repository is not read" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  mock_forge_state "${T}/outside.json"
+  ln -s "${T}/outside.json" "${R}/link.json"
+  # An absolute path elsewhere, a relative one that climbs out, and a symbolic
+  # link in the tree that points out of it: each is a note, and no PR is read.
+  for named in "${T}/outside.json" "../outside.json" "link.json"; do
+    printf 'FORGE_PLATFORM=mock\nFORGE_MOCK_STATE=%s\n' "$named" >"${R}/forge.env"
+    EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+    [ "$status" -eq 0 ] || { echo "'$named' answered $status: $stderr"; return 1; }
+    jq -e '.forge.note | test("not a file inside the repository")' "$SNAP" >/dev/null || { echo "'$named' was read"; return 1; }
+    jq -e '.merged_prs == [] and .open_prs == []' "$SNAP" >/dev/null || { echo "'$named' gave PRs"; return 1; }
+  done
+  # Control: the same file named from the environment is read.
+  printf 'FORGE_PLATFORM=mock\n' >"${R}/forge.env"
+  FORGE_MOCK_STATE="${T}/outside.json" EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+  [ "$status" -eq 0 ]
+  jq -e '.forge.note == null and [.open_prs[].number] == [3]' "$SNAP"
+}
+
+@test "AB800: the collector calls no vendor CLI: no gh call site and no gh override" {
+  run grep -nE '(^|[^A-Za-z0-9_./-])gh([[:space:]]|\(|$)' "$COLLECT"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  run grep -n 'EXTERNAL_STATUS_GH' "$COLLECT" "${SKILL_DIR}/SKILL.md"
+  [ "$status" -eq 1 ]
+}
+
+@test "AB800: with no forge port installed, PR numbers are not read and the page says so" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  mkdir -p "${T}/home"
+  HOME="${T}/home" EXTERNAL_STATUS_FORGE="" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.merged_prs == [] and .open_prs == [] and (.forge.note | test("the forge port is not installed"))' "$SNAP"
+  [ ! -e "$FORGE_LOG" ]
+  # An explicit override that names nothing is a configuration error, not a note.
+  EXTERNAL_STATUS_FORGE="${T}/nowhere/port.sh" collect
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"EXTERNAL_STATUS_FORGE is missing"* ]] || return 1
   no_snapshot
 }
 
@@ -502,19 +747,19 @@ gh_pr() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"no answer was recorded for get_relations"* ]]
+  [[ "$stderr" == *"no answer was recorded for get_relations"* ]] || return 1
   no_snapshot
   stub_port workerfail
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"a parallel read worker failed"* ]]
+  [[ "$stderr" == *"a parallel read worker failed"* ]] || return 1
   no_snapshot
   stub_port extra
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"answers were recorded for"* ]]
+  [[ "$stderr" == *"answers were recorded for"* ]] || return 1
   no_snapshot
   # control: the real port through the same copy path succeeds
   export EXTERNAL_STATUS_BOARD="${T}/boards/port-real.sh"
@@ -532,13 +777,13 @@ gh_pr() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_item"*"did not answer the op's documented JSON shape"* ]]
+  [[ "$stderr" == *"get_item"*"did not answer the op's documented JSON shape"* ]] || return 1
   no_snapshot
   stub_port relobj
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_relations ${epic} did not answer the op's documented JSON shape"* ]]
+  [[ "$stderr" == *"get_relations ${epic} did not answer the op's documented JSON shape"* ]] || return 1
   no_snapshot
 }
 
@@ -551,19 +796,19 @@ gh_pr() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_relations ${epic} answered exit 1 for an item list_items named"* ]]
+  [[ "$stderr" == *"get_relations ${epic} answered exit 1 for an item list_items named"* ]] || return 1
   no_snapshot
   stub_port item1
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_item ${story} answered exit 1 for an item list_items named"* ]]
+  [[ "$stderr" == *"get_item ${story} answered exit 1 for an item list_items named"* ]] || return 1
   no_snapshot
   stub_port comm1
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"get_comments ${story} answered exit 1 for an item list_items named"* ]]
+  [[ "$stderr" == *"get_comments ${story} answered exit 1 for an item list_items named"* ]] || return 1
   no_snapshot
   # control: the real port through the same copy path succeeds, Story counted
   EXTERNAL_STATUS_BOARD="${T}/boards/port-real.sh" collect
@@ -578,8 +823,8 @@ gh_pr() {
     stub_port "shadow:$fn"
     collect
     echo "fn: $fn / status: $status / stderr: $stderr"
-    [ "$status" -eq 65 ]
-    [[ "$stderr" == *"port: "*"${fn}: readonly function"* ]]
+    [ "$status" -eq 65 ] || return 1
+    [[ "$stderr" == *"port: "*"${fn}: readonly function"* ]] || return 1
     no_snapshot
   done
   # _es_read_stripe stays replaceable (the noworker / workerfail / extra stubs
@@ -587,7 +832,7 @@ gh_pr() {
   stub_port "shadow:_es_read_stripe"
   collect
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"no answer was recorded"* ]]
+  [[ "$stderr" == *"no answer was recorded"* ]] || return 1
   [[ "$stderr" != *"readonly function"* ]]
 }
 
@@ -610,7 +855,7 @@ gh_pr() {
   [ "$status" -eq 0 ]
   jq -e --argjson s "$s" '[.batches[].batch] == ["drain-20261020T101010Z-widget", "drain-20240229T120000Z-leap"]
     and .batches[0].items == [{id: $s, title: "A story", state: "Deployed", outcome: "delivered", prs: [7]}]' "$SNAP"
-  [[ "$stderr" == *"collect.sh: markers: 2 batches on 2 Stories; 3 marker(s) dropped for an impossible or future date"* ]]
+  [[ "$stderr" == *"collect.sh: markers: 2 batches on 2 Stories; 3 marker(s) dropped for an impossible or future date"* ]] || return 1
   jq -n '{project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
           loop: [], themes: [], batch_notes: {}, attention: [], roadmap: {shipped: [], now: [], next: [], later: []}}' >"${T}/narrative.json"
   render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
@@ -618,25 +863,27 @@ gh_pr() {
   [ "$status" -eq 0 ]
 }
 
-@test "AB798: a relative EXTERNAL_STATUS_BOARD, EXTERNAL_STATUS_GH or FORGE_CONFIG is refused before any read" {
+@test "AB798: a relative EXTERNAL_STATUS_BOARD, EXTERNAL_STATUS_FORGE or FORGE_CONFIG is refused before any read" {
   port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
   echo '{"stale": true}' >"$SNAP"
   EXTERNAL_STATUS_BOARD="scripts/boards/port.sh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$REPO_ROOT" "$COLLECT" "$R" "$SNAP"
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"EXTERNAL_STATUS_BOARD must be an absolute path"* ]]
+  [[ "$stderr" == *"EXTERNAL_STATUS_BOARD must be an absolute path"* ]] || return 1
   no_snapshot
-  EXTERNAL_STATUS_GH="bin/gh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$T" "$COLLECT" "$R" "$SNAP"
+  EXTERNAL_STATUS_FORGE="forge/port.sh" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$T" "$COLLECT" "$R" "$SNAP"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"EXTERNAL_STATUS_GH must be an absolute path"* ]]
+  [[ "$stderr" == *"EXTERNAL_STATUS_FORGE must be an absolute path"* ]] || return 1
   no_snapshot
   # The forge port's own override is checked for existence here and loaded
   # in the repository: relative, it is refused too.
   FORGE_CONFIG="forge.env" run --separate-stderr bash -c 'cd "$1" && bash "$2" --repo "$3" --out "$4"' _ "$R" "$COLLECT" "$R" "$SNAP"
   [ "$status" -eq 65 ]
-  [[ "$stderr" == *"FORGE_CONFIG must be an absolute path"* ]]
+  [[ "$stderr" == *"FORGE_CONFIG must be an absolute path"* ]] || return 1
   no_snapshot
-  [ ! -s "$GH_LOG" ]
+  # Refused before any read: the forge was never asked.
+  [ ! -e "$FORGE_LOG" ]
+  [ ! -e "$GH_LOG" ]
 }
 
 @test "AB798: a failure after the temporary snapshot exists leaves no --out and no temporary file" {
@@ -652,7 +899,7 @@ gh_pr() {
   echo "stderr: $stderr"
   [ "$status" -eq 65 ]
   [ -e "${T}/assembly-ran" ]
-  [[ "$stderr" == *"the snapshot could not be assembled"* ]]
+  [[ "$stderr" == *"the snapshot could not be assembled"* ]] || return 1
   no_snapshot
   # control: the same run with the real jq writes the snapshot, and only it
   collect
@@ -669,9 +916,9 @@ gh_pr() {
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 2 ]
-  [[ "$stderr" == *"list_items"* ]]
-  [[ "$stderr" == *"'mock'"* ]]
-  [[ "$stderr" == *"port: Error: Adapter mock does not implement"* ]]
+  [[ "$stderr" == *"list_items"* ]] || return 1
+  [[ "$stderr" == *"'mock'"* ]] || return 1
+  [[ "$stderr" == *"port: Error: Adapter mock does not implement"* ]] || return 1
   no_snapshot
   run find "${T}/out" -type f
   [ -z "$output" ]
@@ -769,7 +1016,7 @@ unstamped_narrative() {
   jq -e --arg f "$FIELD" '.fields[$f] == "widget"' <<<"$output"
   for i in "$e_old" "$f_old"; do
     run port get_item "$i"
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || return 1
     jq -e --arg f "$FIELD" '(.fields[$f] // "") == ""' <<<"$output"
   done
 
@@ -979,12 +1226,12 @@ SH
   port add_comment "$s1" "[drain-batch] drain-20260302T000000Z-widget delivered"
   port add_comment "$s2" "[drain-batch] drain-20260303T000000Z-widget claimed"
   local slug2="abandoned-widget"
-  { gh_pr 7 "feat: retried widget" "feat/retried-widget"
-    gh_pr 9 "fix: #${s1} from a fork" "feat/retried-widget" true; } | jq -s '.' >"$GH_MERGED"
-  jq -n --arg b "feat/${slug2}" --arg t "#${s2}" '[
-    {number: 11, title: ("fork: " + $t), url: "u", headRefName: $b, isCrossRepository: true, statusCheckRollup: []},
-    {number: 12, title: ("names it: " + $t), url: "u", headRefName: "someone/else", isCrossRepository: false,
-     statusCheckRollup: [{conclusion: "STARTUP_FAILURE"}]}]' >"$GH_OPEN"
+  { merged_pr 7 "feat: retried widget" "feat/retried-widget"
+    merged_pr 9 "fix: #${s1} from a fork" "feat/retried-widget" true; } | proposals merged >"$FORGE_MERGED"
+  # The port's verdict is carried as it is answered (the github adapter's
+  # STARTUP_FAILURE -> failing is pinned in forge-conformance.bats).
+  { open_pr 11 "fork: #${s2}" "feat/${slug2}" true none
+    open_pr 12 "names it: #${s2}" "someone/else" false failing; } | proposals open >"$FORGE_OPEN"
 
   collect
   echo "stderr: $stderr"
@@ -993,12 +1240,13 @@ SH
   jq -e --argjson s "$s1" '.batches[] | select(.batch == "drain-20260301T000000Z-widget") | .items == [{id: $s, title: "Retried widget", state: "Deployed", outcome: "rejected", prs: []}]' "$SNAP"
   jq -e --argjson s "$s1" '.batches[] | select(.batch == "drain-20260302T000000Z-widget") | .items[0] | .id == $s and .outcome == "delivered" and .prs == [7]' "$SNAP"
   jq -e '.batches[0].batch == "drain-20260303T000000Z-widget" and .batches[0].items[0].outcome == "claimed"' "$SNAP"
-  # Forks never reach the snapshot; STARTUP_FAILURE is failing.
+  # Forks never reach the snapshot; the port's failing verdict is carried.
   jq -e '[.merged_prs[].number] == [7] and [.open_prs[].number] == [12] and .open_prs[0].checks == "failing"' "$SNAP"
   jq -e '.forge.truncated == {merged: false, open: false}' "$SNAP"
-  # The merged list is asked for by merge date, with a limit.
-  grep -qE -- '--state merged --search merged:>=[0-9]{4}-[0-9]{2}-[0-9]{2} --limit 1000 ' "$GH_LOG"
-  grep -qF 'isCrossRepository' "$GH_LOG"
+  # The merged list is asked for by merge date, with a limit and without check
+  # results (the page does not show them); the open one with its own limit.
+  grep -qxE -- 'ARGV: list_proposals --state merged --limit 1000 --no-checks --merged-since [0-9]{4}-[0-9]{2}-[0-9]{2}' "$FORGE_LOG"
+  grep -qx -- 'ARGV: list_proposals --state open --limit 200' "$FORGE_LOG"
 
   jq -n '{project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
           loop: [], themes: [{id: "core", name: "Core", summary: "Core.", loop: [], prs: [7]}], batch_notes: {}, attention: [],
@@ -1030,11 +1278,20 @@ SH
 
 @test "AB798: a capped forge answer is carried as truncated" {
   port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
-  jq -n '[range(0; 200) | {number: (. + 1), title: "t", url: "u", headRefName: "b", isCrossRepository: false, statusCheckRollup: []}]' >"$GH_OPEN"
+  # Truncation is the port's answer: it is carried as given...
+  jq -n '[range(0; 200) | {number: (. + 1), title: "t", url: "u", merged_at: null, updated_at: null,
+          head_ref: "b", is_cross_repository: false, checks: "none"}]' >"${T}/two-hundred.json"
+  jq '{state: "open", truncated: true, proposals: .}' "${T}/two-hundred.json" >"$FORGE_OPEN"
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
   jq -e '.forge.truncated == {merged: false, open: true} and (.open_prs | length) == 200' "$SNAP"
+  # ...never guessed from the count: exactly the limit, not truncated, is not.
+  jq '{state: "open", truncated: false, proposals: .}' "${T}/two-hundred.json" >"$FORGE_OPEN"
+  merged_pr 1 "t" "b" | proposals merged true >"$FORGE_MERGED"
+  collect
+  [ "$status" -eq 0 ]
+  jq -e '.forge.truncated == {merged: true, open: false} and (.open_prs | length) == 200' "$SNAP"
 }
 
 # --- the page renders for a mock-board project ---------------------------------
@@ -1050,8 +1307,9 @@ SH
   port add_comment "$s2" "https://github.com/acme/widget/pull/7"
   # Prose that merely mentions a marker is not one.
   port add_comment "$s1" "see [drain-batch] drain-20261021T101010Z-widget claimed for context"
-  { gh_pr 7 "feat: second widget" "feat/second-widget"; gh_pr 8 "chore: tidy" "chore/tidy" false 3; } | jq -s '.' >"$GH_MERGED"
-  jq -n '[{number: 9, title: "feat: first widget", url: "u", headRefName: "feat/x", isCrossRepository: false, statusCheckRollup: [{conclusion: "SUCCESS"}]}]' >"$GH_OPEN"
+  { merged_pr 7 "feat: second widget" "feat/second-widget"; merged_pr 8 "chore: tidy" "chore/tidy" false 3; } \
+    | proposals merged >"$FORGE_MERGED"
+  open_pr 9 "feat: first widget" "feat/x" false passing | proposals open >"$FORGE_OPEN"
 
   local before; before="$(cksum <"$MOCK_BOARD_STATE")"
   collect
@@ -1061,9 +1319,9 @@ SH
   # Read-only: the board file is byte-identical after the collector ran.
   [ "$(cksum <"$MOCK_BOARD_STATE")" = "$before" ]
   # Progress, per phase, on stderr; nothing temporary is left beside --out.
-  [[ "$stderr" == *"collect.sh: board: listed 1 Epics, 2 Features, 2 Stories"* ]]
-  [[ "$stderr" == *"collect.sh: board: hierarchy and item reads: 5 reads"* ]]
-  [[ "$stderr" == *"collect.sh: board: comment reads: 2 reads"* ]]
+  [[ "$stderr" == *"collect.sh: board: listed 1 Epics, 2 Features, 2 Stories"* ]] || return 1
+  [[ "$stderr" == *"collect.sh: board: hierarchy and item reads: 5 reads"* ]] || return 1
+  [[ "$stderr" == *"collect.sh: board: comment reads: 2 reads"* ]] || return 1
   run find "${T}/out" -name '.snapshot.*'
   [ -z "$output" ]
   jq -e '.board.item_url_base == null and .forge.repo_url == "https://github.com/acme/widget"' "$SNAP"
@@ -1072,10 +1330,12 @@ SH
   jq -e --argjson s "$s2" '.batches == [{batch: "drain-20261020T101010Z-widget", started: "20261020T101010Z", last: null,
         items: [{id: $s, title: "Second widget", state: "Deployed", outcome: "delivered", prs: [7]}]}]' "$SNAP"
   jq -e '[.merged_prs[].number] == [7, 8] and .open_prs[0].checks == "passing"' "$SNAP"
-  # Exactly the two pull-request reads reached the forge, and nothing else did.
-  [ "$(grep -c '^ARGV: ' "$GH_LOG")" -eq 2 ]
-  run grep -vc '^ARGV: pr list ' "$GH_LOG"
+  # Exactly the two list_proposals reads reached the forge port, nothing else
+  # did, and no vendor CLI was called.
+  [ "$(grep -c '^ARGV: ' "$FORGE_LOG")" -eq 2 ]
+  run grep -vc '^ARGV: list_proposals ' "$FORGE_LOG"
   [ "$output" = "0" ]
+  [ ! -e "$GH_LOG" ]
 
   jq -n --argjson e "$epic" --argjson f "$feat" --argjson l "$lone" '{
     project: {name: "widget", tagline: "Widgets for everyone", what: "A widget service.", purpose: "Make widgets.",
@@ -1109,7 +1369,8 @@ SH
   collect
   [ "$status" -eq 0 ]
   jq -e '.forge.repo_url == null and .merged_prs == [] and (.forge.note | test("no forge.env"))' "$SNAP"
-  [ ! -s "$GH_LOG" ]
+  [ ! -e "$FORGE_LOG" ]
+  [ ! -e "$GH_LOG" ]
   jq '.themes = [] | .roadmap = {shipped: [], now: [], next: [], later: []} | .batch_notes = {} | .attention = []' \
     "$FIX/narrative.json" >"${T}/narrative.json"
   render --strict "$SNAP" "${T}/narrative.json" "$PAGE"

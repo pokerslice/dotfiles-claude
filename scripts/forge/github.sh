@@ -39,6 +39,26 @@ _fgh_slug() {
   echo "${FORGE_GITHUB_OWNER}/${FORGE_GITHUB_REPO}"
 }
 
+# _fgh_capture <out-var> <err-var> <command...> — run a command with its stdout
+# and stderr kept APART, into the two named variables; its exit status is
+# returned. A read's answer is the JSON on stdout: merged with stderr (`2>&1`),
+# a warning gh prints on a successful read made the document unparseable and
+# the read a failure. The stderr is kept for the diagnostic.
+_fgh_capture() {
+  local _fc_out_var="$1" _fc_err_var="$2" _fc_errf _fc_o _fc_rc=0
+  shift 2
+  if ! _fc_errf="$(mktemp "${TMPDIR:-/tmp}/forge-gh.XXXXXX")"; then
+    printf -v "$_fc_out_var" '%s' ""
+    printf -v "$_fc_err_var" '%s' "could not create a temporary file for the command's stderr"
+    return 1
+  fi
+  _fc_o="$("$@" 2>"$_fc_errf")" || _fc_rc=$?
+  printf -v "$_fc_out_var" '%s' "$_fc_o"
+  printf -v "$_fc_err_var" '%s' "$(cat "$_fc_errf" 2>/dev/null)"
+  rm -f "$_fc_errf"
+  return "$_fc_rc"
+}
+
 # _fgh_resolve — decide LIVE / NO-WRITE / REJECTED once, from ambient identity.
 #
 # The three-way split is the whole point. Treating "a credential exists and the
@@ -115,14 +135,14 @@ _fgh_repo() {
     printf '%s' "$_FGH_REPO_JSON"
     return 0
   fi
-  local out rc=0
-  out="$(gh api "repos/$(_fgh_slug)" 2>&1)" || rc=$?
+  local out err rc=0
+  _fgh_capture out err gh api "repos/$(_fgh_slug)" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    if grep -qiE 'bad credentials|401|token expired|requires authentication' <<<"$out"; then
+    if grep -qiE 'bad credentials|401|token expired|requires authentication' <<<"$err$out"; then
       _forge_reject_identity "the gh CLI identity" "the platform rejected it" "gh auth login --scopes repo"
       return 1
     fi
-    echo "ERROR: could not read repository $(_fgh_slug): $out" >&2
+    echo "ERROR: could not read repository $(_fgh_slug): $err $out" >&2
     return 1
   fi
   _FGH_REPO_JSON="$out"
@@ -198,11 +218,11 @@ _adapter_get_proposal() {
   _fgh_guard || return $?
   local id="$1"
   _fgh_nowrite && { _forge_nowrite_read_refusal get_proposal; return $?; }
-  local out rc=0
-  out="$(gh pr view "$id" --repo "$(_fgh_slug)" \
-          --json number,title,headRefName,baseRefName,state,isDraft,url 2>&1)" || rc=$?
+  local out err rc=0
+  _fgh_capture out err gh pr view "$id" --repo "$(_fgh_slug)" \
+    --json number,title,headRefName,baseRefName,state,isDraft,url || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "ERROR: could not read proposal $id: $out" >&2
+    echo "ERROR: could not read proposal $id: $err $out" >&2
     return 1
   fi
   # Platform vocabulary (OPEN/MERGED/CLOSED + isDraft) → contract vocabulary.
@@ -219,17 +239,19 @@ _adapter_get_checks() {
   _fgh_guard || return $?
   local id="$1"
   _fgh_nowrite && { _forge_nowrite_read_refusal get_checks; return $?; }
-  local out rc=0
+  local out err rc=0
   # `gh pr checks` exits non-zero when checks are FAILING or PENDING. That is a
   # successful READ of a failing verdict, not a failed operation — so the exit
-  # code is deliberately not treated as an error; the payload is.
-  out="$(gh pr checks "$id" --repo "$(_fgh_slug)" --json name,state,bucket 2>&1)" || rc=$?
-  if ! jq empty <<<"$out" >/dev/null 2>&1; then
-    if grep -qi 'no checks reported' <<<"$out"; then
+  # code is deliberately not treated as an error; the payload is. An empty
+  # payload is not one (jq accepts empty input), so it must be exactly one
+  # JSON array.
+  _fgh_capture out err gh pr checks "$id" --repo "$(_fgh_slug)" --json name,state,bucket || rc=$?
+  if ! jq -s -e 'length == 1 and (.[0] | type) == "array"' <<<"$out" >/dev/null 2>&1; then
+    if grep -qi 'no checks reported' <<<"$err$out"; then
       jq -n --arg id "$id" '{id: $id, verdict: "none", checks: []}'
       return 0
     fi
-    echo "ERROR: could not read checks for proposal $id (exit $rc): $out" >&2
+    echo "ERROR: could not read checks for proposal $id (exit $rc): $err $out" >&2
     return 1
   fi
   jq --arg id "$id" '
@@ -250,10 +272,10 @@ _adapter_get_reviews() {
   _fgh_guard || return $?
   local id="$1"
   _fgh_nowrite && { _forge_nowrite_read_refusal get_reviews; return $?; }
-  local out rc=0
-  out="$(gh pr view "$id" --repo "$(_fgh_slug)" --json reviews 2>&1)" || rc=$?
+  local out err rc=0
+  _fgh_capture out err gh pr view "$id" --repo "$(_fgh_slug)" --json reviews || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "ERROR: could not read reviews for proposal $id: $out" >&2
+    echo "ERROR: could not read reviews for proposal $id: $err $out" >&2
     return 1
   fi
   # Only each reviewer's latest verdict counts; COMMENTED is neither an
@@ -274,6 +296,72 @@ _adapter_get_reviews() {
                  elif ($r | map(select(.verdict == "approved")) | length) > 0          then "approved"
                  else "pending" end),
        reviews: $r}' <<<"$out"
+}
+
+# _adapter_list_proposals <state> <merged-since> <limit> <with-checks> — a READ:
+# `gh pr list` and nothing else (beside the `gh auth status` identity probe every
+# operation makes), so it needs only the read authorities declared below.
+#
+# One more than the limit is asked for, so "the platform had more" is a fact the
+# answer carries rather than a guess from "exactly the limit came back" — with
+# one exception. A list filtered by merge date goes through GitHub's search,
+# which never answers more than _FGH_SEARCH_CEILING results however many match.
+# There the adapter asks for at most the ceiling, and a full ceiling's worth is
+# reported truncated unless the limit is below it: when the answer is cut off
+# by the platform rather than by the limit, "there were more" cannot be ruled
+# out, and an answer that may be short is never reported complete.
+#
+# Per-check states come from the statusCheckRollup gh reports for each pull
+# request (not read at all with-checks 0), in two vocabularies: a check run's
+# conclusion (its status while it has none) and a commit status's state. They
+# are translated as get_checks translates gh's buckets: success passing;
+# skipped/neutral skipped; a check still queued or running pending; ANYTHING
+# else failing — a named failure (STARTUP_FAILURE, ACTION_REQUIRED, STALE
+# included), a check that completed with no conclusion, and a state this
+# adapter does not know. A state nobody recognises is not a pass, and calling
+# it "still running" would show a red pull request as in flight. The aggregate
+# is the port's.
+_FGH_SEARCH_CEILING=1000
+_adapter_list_proposals() {
+  _fgh_guard || return $?
+  local state="$1" since="$2" limit="$3" with_checks="${4:-1}"
+  _fgh_nowrite && { _forge_nowrite_read_refusal list_proposals; return $?; }
+  local args=(pr list --repo "$(_fgh_slug)" --state "$state")
+  local ask=$((limit + 1)) ceiling=0
+  if [ -n "$since" ]; then
+    args+=(--search "merged:>=${since}")
+    ceiling="$_FGH_SEARCH_CEILING"
+    [ "$ask" -le "$ceiling" ] || ask="$ceiling"
+  fi
+  local fields="number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository"
+  [ "$with_checks" = "1" ] && fields="${fields},statusCheckRollup"
+  args+=(--limit "$ask" --json "$fields")
+  local out err rc=0
+  _fgh_capture out err gh "${args[@]}" || rc=$?
+  if [ "$rc" -ne 0 ] || ! jq -s -e 'length == 1 and (.[0] | type) == "array"' <<<"$out" >/dev/null 2>&1; then
+    echo "ERROR: could not list $state proposals in $(_fgh_slug) (exit $rc): $(head -n 5 <<<"$err$out")" >&2
+    return 1
+  fi
+  # merged_at is null on an open proposal by the contract's definition of open,
+  # whatever placeholder the platform prints for "never merged".
+  jq --argjson limit "$limit" --argjson ceiling "$ceiling" --arg state "$state" --argjson wc "$with_checks" '
+    def verdict: ((.conclusion // "") | tostring | ascii_upcase) as $c
+      | ((.state // "") | tostring | ascii_upcase) as $s
+      | ((.status // "") | tostring | ascii_upcase) as $st
+      | if $c != "" then
+          (if $c == "SUCCESS" then "passing" elif $c == "SKIPPED" or $c == "NEUTRAL" then "skipped" else "failing" end)
+        elif $s != "" then
+          (if $s == "SUCCESS" then "passing" elif $s == "PENDING" or $s == "EXPECTED" then "pending" else "failing" end)
+        elif ($st | IN("QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "PENDING")) then "pending"
+        else "failing" end;
+    {truncated: (length > $limit or ($ceiling > 0 and length >= $ceiling)),
+     proposals: [.[:$limit][] | {number, title, url,
+                  merged_at: (if $state == "open" then null else .mergedAt end), updated_at: .updatedAt,
+                  head_ref: .headRefName, is_cross_repository: .isCrossRepository,
+                  check_runs: (if $wc == 1
+                               then [(.statusCheckRollup // [])[]
+                                     | {name: ((.name // .context // "check") | tostring), verdict: verdict}]
+                               else null end)}]}' <<<"$out"
 }
 
 _adapter_land_proposal() {
@@ -427,6 +515,7 @@ _adapter_get_required_authority() {
 contents:write — publish a branch to the repository
 pull_requests:write — open a proposal and land it
 checks:read — read the check results on a proposal
+statuses:read — read the commit statuses reported with those check results
 metadata:read — read repository settings, protection and queue resources
 EOF
 }

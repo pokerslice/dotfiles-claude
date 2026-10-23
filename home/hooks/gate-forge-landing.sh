@@ -28,8 +28,8 @@
 # evidence-logging mechanics are gate-runtime-currency.sh's, verbatim.
 #
 # Scope: the `land_proposal` operation only. `create_branch`, `propose_change`,
-# `get_proposal`, `get_checks`, `get_reviews`, `get_capability` and the two
-# authority queries merge nothing and are not gated — gating reads would make
+# `get_proposal`, `get_checks`, `get_reviews`, `list_proposals`, `get_capability`
+# and the two authority queries merge nothing and are not gated — gating reads would make
 # the prompt routine, and a routine prompt is one that gets clicked through.
 # (`land_proposal --enqueue` IS gated: the flag selects a landing route, it does
 # not stand the operation down.)

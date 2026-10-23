@@ -165,13 +165,11 @@ with_timeout() {
   unanswered=""
   while IFS= read -r op; do
     [ -n "$op" ] || continue
-    # Answered = the adapter implements it, or the port reports the reserved
-    # "not supported on this platform" outcome (exit 2). Silence is neither.
-    run bash -c "source '$PORT' >/dev/null 2>&1; declare -F _adapter_${op} >/dev/null"
-    if [ "$status" -ne 0 ]; then
-      run bash "$PORT" "$op"
-      [ "$status" -eq 2 ] || unanswered="$unanswered $op"
-    fi
+    # Answered = the adapter implements it, or DECLINES it (says why in
+    # _adapter_declines_<op>, for which the port answers the reserved exit 2).
+    # An operation simply left out is neither: the port reports it as a defect.
+    run bash -c "source '$PORT' >/dev/null 2>&1; declare -F _adapter_${op} >/dev/null || declare -F _adapter_declines_${op} >/dev/null"
+    [ "$status" -eq 0 ] || unanswered="$unanswered $op"
   done < <(contract_operations)
   [ -z "$unanswered" ] || {
     echo "adapter '$ADAPTER' neither implements nor declines contract operation(s):$unanswered"
@@ -300,7 +298,7 @@ with_timeout() {
   # enqueue call is in the log.
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"enqueue"* ]]
+  [[ "$ops" != *"enqueue"* ]] || return 1
   [[ "$ops" == *"land"* ]]
 }
 
@@ -324,8 +322,8 @@ with_timeout() {
 
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"land"* ]]
-  [[ "$ops" != *"enqueue"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
+  [[ "$ops" != *"enqueue"* ]] || return 1
   # The proposal is untouched — nothing was half-performed.
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
@@ -424,7 +422,7 @@ with_timeout() {
   # Nothing landed: still open, tip unmoved, and the platform recorded no land.
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
   [ "$(jq -r '.branch_tips.main' "$FORGE_MOCK_STATE")" = "tip-0" ]
-  [[ "$(mock_attempt_ops)" != *"land"* ]]
+  [[ "$(mock_attempt_ops)" != *"land"* ]] || return 1
 
   # The holder finishes; the mutex frees; the same land now serializes behind it,
   # sees the still-open proposal, and lands — moving the tip exactly once.
@@ -544,8 +542,8 @@ HOLDER
 
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"land"* ]]
-  [[ "$ops" != *"enqueue"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
+  [[ "$ops" != *"enqueue"* ]] || return 1
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
 
@@ -594,7 +592,7 @@ HOLDER
 
   ops="$(mock_attempt_ops)"
   echo "calls reaching the platform: $ops"
-  [[ "$ops" != *"land"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
 
@@ -636,7 +634,7 @@ HOLDER
   ! echo "$output" | grep -qi "delegating"
 
   ops="$(mock_attempt_ops)"
-  [[ "$ops" != *"land"* ]]
+  [[ "$ops" != *"land"* ]] || return 1
   [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
 }
 
@@ -728,6 +726,679 @@ HOLDER
   echo "$output" | grep -q "Available platforms:"
   echo "$output" | grep -q "mock"
   echo "$output" | grep -q "github"
+}
+
+# ---------------------------------------------------------------------------
+# list_proposals (AB800): a read with a port-computed verdict and truncation
+# ---------------------------------------------------------------------------
+
+# mock_seed_proposals — open, merged and fork proposals with every aggregate
+# verdict the contract names, straight into the simulated platform's state.
+mock_seed_proposals() {
+  mock_seed
+  mock_patch '.proposals = {
+    "1": {id: "1", title: "green",   url: "mock://proposal/1", source_branch: "feat/green", state: "open",
+          updated_at: "2026-10-01T00:00:00Z", merged_at: null, is_cross_repository: false,
+          checks: [{name: "ci", verdict: "passing"}, {name: "docs", verdict: "skipped"}]},
+    "2": {id: "2", title: "red",     url: "mock://proposal/2", source_branch: "feat/red", state: "open",
+          updated_at: "2026-10-02T00:00:00Z", merged_at: null, is_cross_repository: false,
+          checks: [{name: "ci", verdict: "failing"}, {name: "lint", verdict: "pending"}]},
+    "3": {id: "3", title: "running", url: "mock://proposal/3", source_branch: "feat/run", state: "enqueued",
+          updated_at: "2026-10-03T00:00:00Z", merged_at: null, is_cross_repository: false,
+          checks: [{name: "ci", verdict: "pending"}, {name: "lint", verdict: "passing"}]},
+    "4": {id: "4", title: "fork",    url: "mock://proposal/4", source_branch: "feat/fork", state: "open",
+          updated_at: "2026-10-04T00:00:00Z", merged_at: null, is_cross_repository: true, checks: []},
+    "5": {id: "5", title: "old",     url: "mock://proposal/5", source_branch: "feat/old", state: "merged",
+          updated_at: "2026-08-01T00:00:00Z", merged_at: "2026-08-01T00:00:00Z", is_cross_repository: false,
+          checks: [{name: "ci", verdict: "passing"}]},
+    "6": {id: "6", title: "new",     url: "mock://proposal/6", source_branch: "feat/new", state: "merged",
+          updated_at: "2026-10-10T00:00:00Z", merged_at: "2026-10-10T00:00:00Z", is_cross_repository: false,
+          checks: [{name: "ci", verdict: "passing"}]},
+    "7": {id: "7", title: "closed",  url: "mock://proposal/7", source_branch: "feat/closed", state: "closed",
+          updated_at: "2026-10-11T00:00:00Z", merged_at: null, is_cross_repository: false, checks: []}}'
+  mock_reset_attempts
+}
+
+@test "AB800: list_proposals answers the contract shape with the aggregate check verdict" {
+  mock_only "needs proposals seeded into the simulated platform"
+  mock_seed_proposals
+  run bash "$PORT" list_proposals --state open
+  [ "$status" -eq 0 ]
+  doc="$(payload)"
+  # Exactly the open (and enqueued) proposals: never the merged or closed ones.
+  [ "$(jq -c '[.proposals[].number] | sort' <<<"$doc")" = "[1,2,3,4]" ]
+  [ "$(jq -r '.state' <<<"$doc")" = "open" ]
+  [ "$(jq -r '.truncated' <<<"$doc")" = "false" ]
+  # Every verdict the get_checks rule names, each from its own inputs: skipped
+  # with passing is passing, failing wins over pending, no checks is none.
+  [ "$(jq -r '.proposals[] | select(.number == 1) | .checks' <<<"$doc")" = "passing" ]
+  [ "$(jq -r '.proposals[] | select(.number == 2) | .checks' <<<"$doc")" = "failing" ]
+  [ "$(jq -r '.proposals[] | select(.number == 3) | .checks' <<<"$doc")" = "pending" ]
+  [ "$(jq -r '.proposals[] | select(.number == 4) | .checks' <<<"$doc")" = "none" ]
+  # The fork is reported as one, as a boolean; the caller decides what to drop.
+  [ "$(jq -r '.proposals[] | select(.number == 4) | .is_cross_repository | type' <<<"$doc")" = "boolean" ]
+  [ "$(jq -r '.proposals[] | select(.number == 4) | .is_cross_repository' <<<"$doc")" = "true" ]
+  # Every documented field, and nothing of the adapter's private shape.
+  run jq -e 'all(.proposals[]; keys == ["checks","head_ref","is_cross_repository","merged_at","number","title","updated_at","url"])
+             and all(.proposals[]; .merged_at == null)' <<<"$doc"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.proposals[] | select(.number == 2) | .head_ref' <<<"$doc")" = "feat/red" ]
+  [[ "$(mock_attempt_ops)" == "list_proposals" ]]
+}
+
+@test "AB800: list_proposals reads merged proposals by merge date" {
+  mock_only "needs proposals seeded into the simulated platform"
+  mock_seed_proposals
+  run bash "$PORT" list_proposals --state merged
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].number] | sort' <<<"$(payload)")" = "[5,6]" ]
+  [ "$(jq -r '[.proposals[].merged_at | type] | unique | join(",")' <<<"$(payload)")" = "string" ]
+  run bash "$PORT" list_proposals --state merged --merged-since 2026-09-01
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].number]' <<<"$(payload)")" = "[6]" ]
+}
+
+@test "AB800: list_proposals carries truncation, and exactly the limit is not truncation" {
+  mock_only "needs proposals seeded into the simulated platform"
+  mock_seed_proposals
+  run bash "$PORT" list_proposals --state open --limit 3
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "true" ]
+  [ "$(jq -r '.proposals | length' <<<"$(payload)")" -eq 3 ]
+  # Four open proposals and a limit of four: all of them, and NOT truncated.
+  run bash "$PORT" list_proposals --state open --limit 4
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "false" ]
+  [ "$(jq -r '.proposals | length' <<<"$(payload)")" -eq 4 ]
+}
+
+@test "AB800: list_proposals usage errors exit 64 and never reach the platform" {
+  mock_only "proving a call was NOT made needs the simulated platform's call log"
+  mock_seed_proposals
+  for argv in "" "--state" "--state closed" "--state merged --merged-since" \
+              "--state merged --merged-since 2026-13-01" "--state merged --merged-since 2026-10-01x" \
+              "--state open --merged-since 2026-10-01" "--state open --limit" "--state open --limit 0" \
+              "--state open --limit -3" "--state open --limit 1e3" "--state open --verbose" "open" \
+              "--state merged --merged-since 2026-02-31" "--state merged --merged-since 2026-02-29" \
+              "--state merged --merged-since 2026-04-31" "--state merged --merged-since 1900-02-29"; do
+    # shellcheck disable=SC2086
+    run with_timeout 15 bash "$PORT" list_proposals $argv
+    [ "$status" -eq 64 ] || { echo "argv '$argv' answered $status: $output"; return 1; }
+  done
+  # A date with a trailing newline is not a date: the check is on the whole value.
+  run with_timeout 15 bash "$PORT" list_proposals --state merged --merged-since "$(printf '2026-10-01\nx')"
+  [ "$status" -eq 64 ]
+  [[ "$(mock_attempt_ops)" != *"list_proposals"* ]] || return 1
+  # Control: days that exist — a leap day (2024, 2000) and a month's last day —
+  # are dates, and reach the platform.
+  for d in 2024-02-29 2000-02-29 2026-04-30 2026-12-31; do
+    run bash "$PORT" list_proposals --state merged --merged-since "$d"
+    [ "$status" -eq 0 ] || { echo "date '$d' answered $status: $output"; return 1; }
+  done
+  [[ "$(mock_attempt_ops)" == *"list_proposals"* ]]
+}
+
+@test "AB800: list_proposals in no-write mode fails instead of inventing a list" {
+  mock_only "absence of identity is simulated offline"
+  mock_seed_proposals
+  run env FORGE_MOCK_NO_IDENTITY=1 bash "$PORT" list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  echo "$output" | grep -qi "no-write mode"
+  [[ "$output" != *'"proposals"'* ]] || return 1
+  run env FORGE_MOCK_IDENTITY_REJECTED=1 bash "$PORT" list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  echo "$output" | grep -qi "identity rejected"
+}
+
+@test "AB800: the port refuses an adapter list that is not the contract shape" {
+  local good='{"truncated":false,"proposals":[{"number":1,"title":"t","url":"u","merged_at":null,"updated_at":null,"head_ref":"b","is_cross_repository":false,"check_runs":[]}]}'
+  # Control: the well-formed document passes through the same path.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$good'; }; list_proposals --state open"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.proposals[0].checks' <<<"$output")" = "none" ]
+  for bad in \
+    '.proposals[0].is_cross_repository = "false"' \
+    'del(.truncated)' \
+    '.truncated = "no"' \
+    '.proposals[0].number = 1.5' \
+    '.proposals[0].number = "1"' \
+    '.proposals[0].check_runs = [{"name":"ci","verdict":"green"}]' \
+    '.proposals[0].check_runs = null' \
+    '.proposals += [.proposals[0]]' \
+    '.proposals = {}' \
+    '[.]' \
+    '.proposals[0].merged_at = "0001-01-01T00:00:00Z"' \
+    '.proposals[0].updated_at = "yesterday"' \
+    '.proposals[0].updated_at = "2026-10-20 10:00:00"'; do
+    doc="$(jq -c "$bad" <<<"$good")"
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$doc'; }; list_proposals --state open --limit 1"
+    { [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; } || { echo "accepted ($status): $bad"; return 1; }
+    echo "$output" | grep -qi "not the contract's shape" || { echo "no diagnostic for: $bad"; return 1; }
+  done
+  # Not ONE document: nothing at all, or the same document twice (each would
+  # pass alone).
+  for answer in "" "$good$good" "$good
+$good"; do
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$answer'; }; list_proposals --state open"
+    { [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; } || { echo "accepted ($status): [$answer]"; return 1; }
+    echo "$output" | grep -qi "not the contract's shape" || { echo "no diagnostic for: [$answer]"; return 1; }
+    [[ "$output" != *'"proposals"'* ]] || return 1
+  done
+  # A merged proposal must say when it merged, as a UTC timestamp.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$good'; }; list_proposals --state merged"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  for m in '"2026-10-01"' '"yesterday"' '1760000000'; do
+    doc="$(jq -c ".proposals[0].merged_at = $m" <<<"$good")"
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$doc'; }; list_proposals --state merged"
+    { [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; } || { echo "accepted merged_at $m ($status)"; return 1; }
+  done
+  doc="$(jq -c '.proposals[0].merged_at = "2026-10-01T12:00:00.123Z"' <<<"$good")"
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$doc'; }; list_proposals --state merged"
+  [ "$status" -eq 0 ]
+  # Under --no-checks the adapter is told not to read checks (4th argument 0),
+  # every checks is null, and check results it sends anyway are refused.
+  local nochecks; nochecks="$(jq -c '.proposals[0].check_runs = null' <<<"$good")"
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { [ \"\$4\" = 0 ] || exit 9; printf '%s' '$nochecks'; }; list_proposals --state open --no-checks"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.proposals[0].checks' <<<"$output")" = "null" ]
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$good'; }; list_proposals --state open --no-checks"
+  { [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; }
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { [ \"\$4\" = 1 ] || exit 9; printf '%s' '$good'; }; list_proposals --state open"
+  [ "$status" -eq 0 ]
+}
+
+# gh_stub <answer-file> — a gh on PATH that logs every argv, answers
+# `auth status` as signed in and `pr list` with the file, and fails anything else.
+gh_stub() {
+  mkdir -p "$TMP/bin"
+  cat >"$TMP/bin/gh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$TMP/gh.log"
+case "\$1 \$2" in
+  "auth status") exit 0 ;;
+  "pr list") [ -z "\${GH_STUB_FAIL:-}" ] || { echo "HTTP 502" >&2; exit 1; }; cat "$1" ;;
+  *) echo "gh stub: unexpected call: \$*" >&2; exit 99 ;;
+esac
+STUB
+  chmod +x "$TMP/bin/gh"
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=acme\nFORGE_GITHUB_REPO=widget\n' >"$TMP/github.env"
+}
+
+gh_port() {
+  run env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN PATH="$TMP/bin:$PATH" \
+    FORGE_CONFIG="$TMP/github.env" FORGE_PLATFORM=github bash "$PORT" "$@"
+}
+
+@test "AB800: the github adapter lists through gh pr list only, and normalises the rollup" {
+  # Four pull requests answered for a limit of three: the adapter asks for one
+  # more than the limit, so the fourth is what makes the answer truncated.
+  jq -n '[
+    {number: 11, title: "a", url: "u11", mergedAt: "2026-10-20T00:00:00Z", updatedAt: "2026-10-20T00:00:00Z",
+     headRefName: "feat/a", isCrossRepository: false,
+     statusCheckRollup: [{name: "ci", status: "COMPLETED", conclusion: "SUCCESS"},
+                         {name: "docs", status: "COMPLETED", conclusion: "SKIPPED"},
+                         {context: "legacy", state: "SUCCESS"}]},
+    {number: 12, title: "b", url: "u12", mergedAt: "2026-10-19T00:00:00Z", updatedAt: "2026-10-19T00:00:00Z",
+     headRefName: "feat/b", isCrossRepository: true,
+     statusCheckRollup: [{name: "ci", status: "COMPLETED", conclusion: "STARTUP_FAILURE"}]},
+    {number: 13, title: "c", url: "u13", mergedAt: "2026-10-18T00:00:00Z", updatedAt: "2026-10-18T00:00:00Z",
+     headRefName: "feat/c", isCrossRepository: false,
+     statusCheckRollup: [{name: "ci", status: "IN_PROGRESS", conclusion: ""}, {context: "legacy", state: "PENDING"}]},
+    {number: 14, title: "d", url: "u14", mergedAt: "2026-10-17T00:00:00Z", updatedAt: "2026-10-17T00:00:00Z",
+     headRefName: "feat/d", isCrossRepository: false, statusCheckRollup: []}]' >"$TMP/prs.json"
+  gh_stub "$TMP/prs.json"
+  gh_port list_proposals --state merged --merged-since 2026-09-01 --limit 3
+  echo "$output"
+  [ "$status" -eq 0 ]
+  doc="$(payload)"
+  [ "$(jq -r '.truncated' <<<"$doc")" = "true" ]
+  [ "$(jq -c '[.proposals[].number]' <<<"$doc")" = "[11,12,13]" ]
+  [ "$(jq -c '[.proposals[].checks]' <<<"$doc")" = '["passing","failing","pending"]' ]
+  [ "$(jq -c '[.proposals[].is_cross_repository]' <<<"$doc")" = "[false,true,false]" ]
+  [ "$(jq -r '.proposals[0].merged_at' <<<"$doc")" = "2026-10-20T00:00:00Z" ]
+  [ "$(jq -r '.proposals[0].head_ref' <<<"$doc")" = "feat/a" ]
+
+  # The argv, pinned: the identity probe and ONE pull-request list, by merge
+  # date, one over the limit — and never a subcommand that writes.
+  cat "$TMP/gh.log"
+  [ "$(grep -c . "$TMP/gh.log")" -eq 2 ]
+  grep -qx 'auth status' "$TMP/gh.log"
+  grep -qx 'pr list --repo acme/widget --state merged --search merged:>=2026-09-01 --limit 4 --json number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository,statusCheckRollup' "$TMP/gh.log"
+  run grep -cE '(^| )(create|merge|edit|close|reopen|comment|review|ready|delete|api)( |$)' "$TMP/gh.log"
+  [ "$output" = "0" ]
+}
+
+@test "AB800: the github adapter names every failing conclusion, and an open list carries no date filter" {
+  jq -n '[range(0; 8) as $i | {number: (100 + $i), title: "t", url: "u", mergedAt: null, updatedAt: "2026-10-20T00:00:00Z",
+           headRefName: "b", isCrossRepository: false,
+           statusCheckRollup: [{name: "ci", conclusion: (["FAILURE","ERROR","CANCELLED","TIMED_OUT","STARTUP_FAILURE","ACTION_REQUIRED","STALE"][$i] // "NEUTRAL")}]}]' \
+    >"$TMP/open.json"
+  gh_stub "$TMP/open.json"
+  gh_port list_proposals --state open --limit 50
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].checks]' <<<"$(payload)")" = '["failing","failing","failing","failing","failing","failing","failing","passing"]' ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "false" ]
+  grep -qx 'pr list --repo acme/widget --state open --limit 51 --json number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository,statusCheckRollup' "$TMP/gh.log"
+  run grep -c -- '--search' "$TMP/gh.log"
+  [ "$output" = "0" ]
+}
+
+@test "AB800: a gh list that fails or is not JSON is a failure, not an empty list" {
+  echo '[]' >"$TMP/empty.json"
+  gh_stub "$TMP/empty.json"
+  GH_STUB_FAIL=1 gh_port list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  echo "$output" | grep -qi "could not list open proposals"
+  [[ "$output" != *'"proposals"'* ]] || return 1
+  printf 'not json' >"$TMP/bad.json"
+  gh_stub "$TMP/bad.json"
+  gh_port list_proposals --state open
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  # Control: an empty list is a successful read of no proposals.
+  gh_stub "$TMP/empty.json"
+  gh_port list_proposals --state open
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.proposals' <<<"$(payload)")" = "[]" ]
+}
+
+@test "AB800: the azuredevops adapter declines list_proposals: the port's exit 2, its line and the reason, and no platform call" {
+  mkdir -p "$TMP/bin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/az.log"\nexit 1\n' "$TMP" >"$TMP/bin/az"
+  chmod +x "$TMP/bin/az"
+  printf 'FORGE_PLATFORM=azuredevops\nFORGE_AZDO_ORG=o\nFORGE_AZDO_PROJECT=p\nFORGE_AZDO_REPO=r\n' >"$TMP/azdo.env"
+  run env PATH="$TMP/bin:$PATH" FORGE_CONFIG="$TMP/azdo.env" FORGE_PLATFORM=azuredevops \
+    bash "$PORT" list_proposals --state open
+  [ "$status" -eq 2 ]
+  echo "$output" | grep -qi "not supported on this platform"
+  echo "$output" | grep -qxF "forge-port: not supported on this platform (exit 2)"
+  echo "$output" | grep -qF "Azure DevOps reports check results per pull request"
+  [ ! -e "$TMP/az.log" ]
+  # Declined by declaration, not by an adapter function returning 2.
+  run env PATH="$TMP/bin:$PATH" FORGE_CONFIG="$TMP/azdo.env" FORGE_PLATFORM=azuredevops \
+    bash -c "source '$PORT' >/dev/null 2>&1; ! declare -F _adapter_list_proposals >/dev/null && declare -F _adapter_declines_list_proposals >/dev/null"
+  [ "$status" -eq 0 ]
+  # Usage is still checked first: a usage error is 64 on every platform.
+  run env PATH="$TMP/bin:$PATH" FORGE_CONFIG="$TMP/azdo.env" FORGE_PLATFORM=azuredevops \
+    bash "$PORT" list_proposals --state sideways
+  [ "$status" -eq 64 ]
+}
+
+# gh_rows <n> <file> — n pull requests in gh's pr list shape (newest first).
+gh_rows() {
+  jq -n --argjson n "$1" '[range(0; $n) as $i | {number: (1000 + $i), title: "t", url: "u",
+      mergedAt: "2026-10-20T00:00:00Z", updatedAt: "2026-10-20T00:00:00Z", headRefName: "b",
+      isCrossRepository: false, statusCheckRollup: []}]' >"$2"
+}
+
+@test "AB800: the github adapter reports truncation at the limit boundary, and at the search ceiling" {
+  # Exactly the limit is not truncation; one more is.
+  gh_rows 3 "$TMP/three.json"
+  gh_stub "$TMP/three.json"
+  gh_port list_proposals --state open --limit 3
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "false" ]
+  [ "$(jq -r '.proposals | length' <<<"$(payload)")" -eq 3 ]
+  gh_rows 4 "$TMP/four.json"
+  gh_stub "$TMP/four.json"
+  gh_port list_proposals --state open --limit 3
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "true" ]
+  [ "$(jq -r '.proposals | length' <<<"$(payload)")" -eq 3 ]
+  # A list by merge date is GitHub's search, which answers at most 1000: the
+  # adapter asks for no more than that, and a full 1000 for a limit of 1000 (or
+  # more) may be short of what exists, so it is truncated.
+  rm -f "$TMP/gh.log"
+  gh_rows 1000 "$TMP/thousand.json"
+  gh_stub "$TMP/thousand.json"
+  gh_port list_proposals --state merged --merged-since 2026-09-01 --limit 1000
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "true" ]
+  [ "$(jq -r '.proposals | length' <<<"$(payload)")" -eq 1000 ]
+  grep -qx 'pr list --repo acme/widget --state merged --search merged:>=2026-09-01 --limit 1000 --json number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository,statusCheckRollup' "$TMP/gh.log"
+  gh_port list_proposals --state merged --merged-since 2026-09-01 --limit 5000
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "true" ]
+  run grep -c -- '--limit 5001' "$TMP/gh.log"
+  [ "$output" = "0" ]
+  # Below the ceiling the limit+1 rule holds on the search path too.
+  gh_port list_proposals --state merged --merged-since 2026-09-01 --limit 999
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "true" ]
+  gh_rows 999 "$TMP/nine.json"
+  gh_stub "$TMP/nine.json"
+  gh_port list_proposals --state merged --merged-since 2026-09-01 --limit 999
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "false" ]
+  # Without a date filter there is no search and no ceiling: a full 1000 for a
+  # limit of 1000 is exactly the limit.
+  rm -f "$TMP/gh.log"
+  gh_stub "$TMP/thousand.json"
+  gh_port list_proposals --state open --limit 1000
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.truncated' <<<"$(payload)")" = "false" ]
+  grep -q -- '--limit 1001 ' "$TMP/gh.log"
+}
+
+@test "AB800: a check state nobody recognises is failing, and only a queued or running one is pending" {
+  jq -n '[
+    {name: "done-blank",  status: "COMPLETED",   conclusion: ""},
+    {name: "new-end",     status: "COMPLETED",   conclusion: "SOME_NEW_CONCLUSION"},
+    {name: "odd-status",  status: "SOMETHING",   conclusion: null},
+    {name: "empty"},
+    {context: "status-error",   state: "ERROR"},
+    {context: "status-unknown", state: "WHATEVER"},
+    {name: "queued",      status: "QUEUED",      conclusion: null},
+    {name: "running",     status: "IN_PROGRESS", conclusion: ""},
+    {name: "waiting",     status: "WAITING"},
+    {context: "status-expected", state: "EXPECTED"},
+    {context: "status-pending",  state: "PENDING"}
+  ] | to_entries | map({number: (.key + 1), title: "t", url: "u", mergedAt: null, updatedAt: "2026-10-20T00:00:00Z",
+                        headRefName: "b", isCrossRepository: false, statusCheckRollup: [.value]})' >"$TMP/states.json"
+  gh_stub "$TMP/states.json"
+  gh_port list_proposals --state open --limit 50
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].checks]' <<<"$(payload)")" = \
+    '["failing","failing","failing","failing","failing","failing","pending","pending","pending","pending","pending"]' ]
+}
+
+@test "AB800: the github adapter leaves merged_at null on an open list, whatever gh prints for never merged" {
+  jq -n '[{number: 1, title: "t", url: "u", mergedAt: "0001-01-01T00:00:00Z", updatedAt: "2026-10-20T00:00:00Z",
+           headRefName: "b", isCrossRepository: false, statusCheckRollup: []}]' >"$TMP/zero.json"
+  gh_stub "$TMP/zero.json"
+  gh_port list_proposals --state open
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.proposals[0].merged_at' <<<"$(payload)")" = "null" ]
+}
+
+@test "AB800: list_proposals --no-checks reads no check results, on github and on the mock" {
+  gh_rows 2 "$TMP/two.json"
+  gh_stub "$TMP/two.json"
+  gh_port list_proposals --state merged --merged-since 2026-09-01 --limit 5 --no-checks
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].checks]' <<<"$(payload)")" = "[null,null]" ]
+  # The rollup is not asked for at all.
+  grep -qx 'pr list --repo acme/widget --state merged --search merged:>=2026-09-01 --limit 6 --json number,title,url,mergedAt,updatedAt,headRefName,isCrossRepository' "$TMP/gh.log"
+  run grep -c 'statusCheckRollup' "$TMP/gh.log"
+  [ "$output" = "0" ]
+}
+
+@test "AB800: the mock lists without check results under --no-checks" {
+  mock_only "needs proposals seeded into the simulated platform"
+  mock_seed_proposals
+  run bash "$PORT" list_proposals --state open --no-checks
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.proposals[].checks] | unique' <<<"$(payload)")" = "[null]" ]
+  [ "$(jq -c '[.proposals[].number] | sort' <<<"$(payload)")" = "[1,2,3,4]" ]
+}
+
+@test "AB800: an adapter's own exit 2 is a failure; only the port answers the reserved exit 2, with its line" {
+  # Every operation whose adapter function ends with exit 2 (a jq usage or I/O
+  # error, say) is reported as a failure (1), never as "not supported".
+  local stubs='
+    _adapter_list_proposals() { return 2; }
+    _adapter_get_proposal() { return 2; }
+    _adapter_get_checks() { return 2; }
+    _adapter_get_reviews() { return 2; }
+    _adapter_create_branch() { return 2; }
+    _adapter_propose_change() { return 2; }
+    _adapter_get_capability() { return 2; }
+    _adapter_get_auth_capability() { return 2; }
+    _adapter_get_required_authority() { return 2; }'
+  printf 'b\n' >"$TMP/body.md"
+  for call in "list_proposals --state open" "get_proposal 1" "get_checks 1" "get_reviews 1" \
+              "create_branch feat/x" "propose_change feat/x --base main --title T --body-file $TMP/body.md" \
+              "get_capability strategy_squash" "get_capability --all" "get_auth_capability" "get_required_authority"; do
+    run bash -c "source '$PORT' >/dev/null 2>&1; $stubs
+                 $call"
+    [ "$status" -eq 1 ] || { echo "'$call' answered $status: $output"; return 1; }
+    [[ "$output" == *"ended with exit 2, which only the port answers"* ]] || { echo "no diagnostic for '$call': $output"; return 1; }
+    [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || { echo "'$call' carried the port's line"; return 1; }
+  done
+  # A command that exits 2 in the MIDDLE of an adapter (jq's usage error, as a
+  # real adapter would hit it) stops the adapter there — errexit is in force —
+  # and is the same failure: the answer it would have printed next never appears.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_checks() { jq --bogus-flag . </dev/null 2>/dev/null; echo '{\"id\":\"1\",\"verdict\":\"passing\",\"checks\":[]}'; }; get_checks 1"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ended with exit 2, which only the port answers"* ]] || return 1
+  [[ "$output" != *'"verdict"'* ]] || return 1
+  # The port's own exit 2 — an operation the adapter DECLINES — carries the line
+  # and the adapter's reason.
+  run bash -c "source '$PORT' >/dev/null 2>&1; unset -f _adapter_get_reviews; _adapter_declines_get_reviews() { echo '       reviews are not kept here'; }; get_reviews 1"
+  [ "$status" -eq 2 ]
+  echo "$output" | grep -qxF "forge-port: not supported on this platform (exit 2)"
+  echo "$output" | grep -qF "reviews are not kept here"
+}
+
+@test "AB800: an operation an adapter leaves out without declining it is a failure, not the reserved exit 2" {
+  printf 'b\n' >"$TMP/body.md"
+  for call in "list_proposals --state open" "get_proposal 1" "get_checks 1" "get_reviews 1" \
+              "create_branch feat/x" "propose_change feat/x --base main --title T --body-file $TMP/body.md" \
+              "get_capability strategy_squash" "get_auth_capability" "get_required_authority" \
+              "land_proposal 1 --strategy squash"; do
+    op="${call%% *}"
+    run bash -c "source '$PORT' >/dev/null 2>&1; unset -f _adapter_${op} _adapter_declines_${op}
+                 $call"
+    [ "$status" -eq 1 ] || { echo "'$call' answered $status: $output"; return 1; }
+    [[ "$output" == *"does not implement _adapter_${op} and does not decline it"* ]] || { echo "no diagnostic for '$call': $output"; return 1; }
+    [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || { echo "'$call' carried the port's line"; return 1; }
+  done
+  # A REQUIRED hook cannot be declined: missing, it is a failure even beside a
+  # declaration.
+  run bash -c "source '$PORT' >/dev/null 2>&1; unset -f _adapter_is_nowrite; _adapter_declines_is_nowrite() { echo r; }
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not define the required hook _adapter_is_nowrite"* ]] || return 1
+  [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || return 1
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_is_nowrite() { return 1; }
+               _adapter_get_proposal() { echo '{\"id\":\"1\",\"target_branch\":\"main\"}'; }
+               unset -f _adapter_enforcement_for_branch; _adapter_declines_enforcement_for_branch() { echo r; }
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not define the required hook _adapter_enforcement_for_branch"* ]] || return 1
+  [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || return 1
+}
+
+@test "AB800: an adapter runs with errexit in force, so an unchecked failure in it fails every operation" {
+  # Each stub fails a command it does not check, then prints an answer the port
+  # would accept. With errexit off inside the adapter, that answer would be
+  # reported as success with nothing performed.
+  local good='
+    _adapter_is_nowrite() { return 1; }
+    _adapter_list_proposals() { printf "%s" "{\"truncated\":false,\"proposals\":[]}"; }
+    _adapter_get_proposal() { echo "{\"id\":\"1\",\"target_branch\":\"main\"}"; }
+    _adapter_get_checks() { echo "{\"id\":\"1\",\"verdict\":\"passing\",\"checks\":[]}"; }
+    _adapter_get_reviews() { echo "{\"id\":\"1\",\"verdict\":\"approved\",\"reviews\":[]}"; }
+    _adapter_create_branch() { echo feat/x; }
+    _adapter_propose_change() { echo 7; }
+    _adapter_get_capability() { echo true; }
+    _adapter_get_auth_capability() { echo user-session; }
+    _adapter_get_required_authority() { echo x; }
+    _adapter_enforcement_for_branch() { echo true; }
+    _adapter_land_proposal() { echo STUB-LANDED >&2; }'
+  printf 'b\n' >"$TMP/body.md"
+  # Control: the good stubs land, so a failure below is the broken stub's.
+  run bash -c "source '$PORT' >/dev/null 2>&1; $good
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"outcome":"landed"'* ]] || return 1
+  local op call c
+  for c in "list_proposals|list_proposals --state open" "get_proposal|get_proposal 1" \
+              "get_checks|get_checks 1" "get_reviews|get_reviews 1" "create_branch|create_branch feat/x" \
+              "propose_change|propose_change feat/x --base main --title T --body-file $TMP/body.md" \
+              "get_capability|get_capability strategy_squash" "get_capability|get_capability --all" \
+              "get_auth_capability|get_auth_capability" "get_required_authority|get_required_authority" \
+              "enforcement_for_branch|land_proposal 1 --strategy squash" \
+              "get_capability|land_proposal 1 --strategy squash" \
+              "land_proposal|land_proposal 1 --strategy squash"; do
+    op="${c%%|*}" call="${c#*|}"
+    run bash -c "source '$PORT' >/dev/null 2>&1; $good
+                 eval \"\$(declare -f _adapter_${op} | sed '1,2s/^{/{ false;/')\"
+                 $call"
+    [ "$status" -eq 1 ] || { echo "'$call' with an unchecked failure in _adapter_${op} answered $status: $output"; return 1; }
+    [[ "$output" != *STUB-LANDED* ]] || { echo "'$call' landed past a failure in _adapter_${op}"; return 1; }
+  done
+  # No-write mode too: the dry-run land is the adapter's, and is not reported
+  # as done when the adapter failed.
+  run bash -c "source '$PORT' >/dev/null 2>&1; $good
+               _adapter_is_nowrite() { return 0; }
+               _adapter_land_proposal() { false; echo STUB-LANDED >&2; }
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 1 ]
+  [[ "$output" != *'"outcome":"dry-run"'* ]] || return 1
+}
+
+@test "AB800: propose_change with a body file that cannot be read proposes nothing" {
+  mock_only "needs the simulated platform's state"
+  mock_seed
+  mock_patch '.branches = ["main","feat/unread"]'
+  printf 'b\n' >"$TMP/body.md"
+  chmod 000 "$TMP/body.md"
+  if [ -r "$TMP/body.md" ]; then chmod 600 "$TMP/body.md"; skip "this user reads a mode-000 file"; fi
+  run bash "$PORT" propose_change feat/unread --base main --title T --body-file "$TMP/body.md"
+  chmod 600 "$TMP/body.md"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  [ "$(jq '.proposals | length' "$FORGE_MOCK_STATE")" -eq 0 ]
+}
+
+@test "AB800: an adapter called by the port does not run its caller's exit handler" {
+  mock_only "the mock's landing lock is the adapter that installs a handler"
+  mock_seed
+  mock_patch '.branches = ["main","feat/trap"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/trap --base main --title T --body-file "$TMP/body.md")"
+  run bash -c "source '$PORT' >/dev/null 2>&1; trap 'echo ran >>\"$TMP/exit.log\"' EXIT
+               land_proposal $id --strategy squash"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+  # Once: when the caller exits — not also when the landing adapter returned.
+  [ "$(grep -c . "$TMP/exit.log")" -eq 1 ]
+}
+
+@test "AB800: a list the port refuses names the proposal and what failed" {
+  local good='{"truncated":false,"proposals":[{"number":1,"title":"t","url":"u","merged_at":null,"updated_at":null,"head_ref":"b","is_cross_repository":false,"check_runs":[]},{"number":2,"title":"t","url":"u","merged_at":null,"updated_at":null,"head_ref":"b","is_cross_repository":false,"check_runs":[]}]}'
+  local bad want
+  for bad in '.proposals[1].is_cross_repository = "no"@@proposal number 2 fails: is_cross_repository' \
+             '.proposals[0].number = "1"@@proposal at index 0 fails: number' \
+             '.proposals[1] = "x"@@proposal at index 1 fails: not an object' \
+             '.proposals[1].updated_at = "soon" | .proposals[1].check_runs = 1@@proposal number 2 fails: updated_at, check_runs' \
+             '.truncated = 1@@the answer is not one object with a boolean truncated'; do
+    want="${bad#*@@}" bad="${bad%%@@*}"
+    doc="$(jq -c "$bad" <<<"$good")"
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$doc'; }; list_proposals --state open"
+    [ "$status" -eq 1 ] || { echo "accepted ($status): $bad"; return 1; }
+    [[ "$output" == *"not the contract's shape: $want"* ]] || { echo "for $bad, wanted '$want' in: $output"; return 1; }
+  done
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf 'not json'; }; list_proposals --state open"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not the contract's shape: the answer is not JSON"* ]] || return 1
+  # A merged record in a mock state file written before contract 1.3.0 has no
+  # merge date: the mock does not invent one, and the refusal names it.
+  if [ "$ADAPTER" = "mock" ]; then
+    mock_seed
+    mock_patch '.proposals["9"] = {id: "9", title: "old", url: "u", source_branch: "b", target_branch: "main",
+                                   state: "merged", is_cross_repository: false, checks: []}'
+    run bash "$PORT" list_proposals --state merged
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"proposal number 9 fails: merged_at (a merged proposal needs a UTC timestamp)"* ]] || return 1
+  fi
+}
+
+@test "AB800: the landing gate reads exactly one verdict document, else refuses as unreadable" {
+  mock_only "needs controlled check and review answers"
+  mock_seed
+  # No required-checks enforcement: the port's refusal is the only gate.
+  mock_patch '.account.plan = "free" | .branches = ["main","feat/one"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/one --base main --title "T" --body-file "$TMP/body.md")"
+  [ "$(bash "$PORT" get_capability required_checks_enforcement)" = "false" ]
+  local good_checks good_reviews
+  good_checks="$(printf '{"id":"%s","verdict":"passing","checks":[{"name":"ci","verdict":"passing"}]}' "$id")"
+  good_reviews="$(printf '{"id":"%s","verdict":"approved","reviews":[]}' "$id")"
+  # An empty answer, two documents (each green-looking or not), a verdict
+  # outside the vocabulary: none of them is a verdict.
+  for answer in "" "$good_checks$good_checks" \
+                "$(printf '%s\n%s' "$good_checks" "${good_checks/passing/failing}")" \
+                "${good_checks/passing/green}"; do
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_checks() { printf '%s' '$answer'; }; land_proposal $id --strategy squash"
+    [ "$status" -eq 3 ] || { echo "checks [$answer] answered $status: $output"; return 1; }
+    echo "$output" | grep -q "checks=unreadable"
+  done
+  for answer in "" "$good_reviews$good_reviews" "${good_reviews/approved/lgtm}"; do
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_reviews() { printf '%s' '$answer'; }; land_proposal $id --strategy squash"
+    [ "$status" -eq 3 ] || { echo "reviews [$answer] answered $status: $output"; return 1; }
+    echo "$output" | grep -q "reviews=unreadable"
+  done
+  # Nor is a proposal answered twice: its target branch is not known.
+  local prop; prop="$(bash "$PORT" get_proposal "$id")"
+  prop="$(jq -c . <<<"$prop")"
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_proposal() { printf '%s%s' '$prop' '$prop'; }; land_proposal $id --strategy squash"
+  [ "$status" -eq 3 ]
+  echo "$output" | grep -qi "target branch could not be determined"
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "open" ]
+  # Control: the same single documents land.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_checks() { printf '%s' '$good_checks'; }; _adapter_get_reviews() { printf '%s' '$good_reviews'; }; land_proposal $id --strategy squash"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+}
+
+@test "AB800: the github and azuredevops adapters read JSON from stdout only; a warning on stderr does not spoil a read" {
+  # gh: a successful read that also prints a warning on stderr.
+  mkdir -p "$TMP/bin"
+  jq -n '[{number: 1, title: "t", url: "u", mergedAt: null, updatedAt: "2026-10-20T00:00:00Z",
+           headRefName: "b", isCrossRepository: false, statusCheckRollup: []}]' >"$TMP/one.json"
+  cat >"$TMP/bin/gh" <<STUB
+#!/usr/bin/env bash
+echo "warning: gh is out of date" >&2
+case "\$1 \$2" in
+  "auth status") exit 0 ;;
+  "pr list") cat "$TMP/one.json" ;;
+  "pr view") case "\$*" in *reviews*) echo '{"reviews":[]}' ;; *) echo '{"number":1,"title":"t","headRefName":"b","baseRefName":"main","state":"OPEN","isDraft":false,"url":"u"}' ;; esac ;;
+  "pr checks") echo '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]' ;;
+  *) exit 99 ;;
+esac
+STUB
+  chmod +x "$TMP/bin/gh"
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=acme\nFORGE_GITHUB_REPO=widget\n' >"$TMP/github.env"
+  gh_port list_proposals --state open
+  [ "$status" -eq 0 ]
+  gh_port get_proposal 1
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.target_branch' <<<"$(payload | grep -v '^warning:')")" = "main" ]
+  gh_port get_checks 1
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.verdict' <<<"$(payload | grep -v '^warning:')")" = "passing" ]
+  gh_port get_reviews 1
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.verdict' <<<"$(payload | grep -v '^warning:')")" = "none" ]
+  # az: the same, and a policy status this adapter does not know (or a broken
+  # one) is failing; only queued or running is pending.
+  cat >"$TMP/bin/az" <<STUB
+#!/usr/bin/env bash
+echo "WARNING: This command is in preview." >&2
+case "\$1 \$2 \$3" in
+  "account show "*) exit 0 ;;
+  "repos pr show") echo '{"pullRequestId":1,"repository":{"name":"r","project":{"name":"p"}}}' ;;
+  "repos pr policy") cat "\$AZ_POLICIES" ;;
+  *) exit 99 ;;
+esac
+STUB
+  chmod +x "$TMP/bin/az"
+  printf 'FORGE_PLATFORM=azuredevops\nFORGE_AZDO_ORG=o\nFORGE_AZDO_PROJECT=p\nFORGE_AZDO_REPO=r\n' >"$TMP/azdo.env"
+  for case in "broken:failing" "somethingNew:failing" "rejected:failing" "running:pending" "queued:pending" "approved:passing"; do
+    jq -n --arg s "${case%%:*}" '[{status: $s, configuration: {type: {displayName: "Build"}}}]' >"$TMP/policies.json"
+    run env PATH="$TMP/bin:$PATH" AZ_POLICIES="$TMP/policies.json" FORGE_CONFIG="$TMP/azdo.env" FORGE_PLATFORM=azuredevops \
+      bash "$PORT" get_checks 1
+    [ "$status" -eq 0 ] || { echo "$case: $output"; return 1; }
+    [ "$(jq -r '.verdict' <<<"$(payload | grep -v '^WARNING:')")" = "${case#*:}" ] || { echo "$case: $output"; return 1; }
+  done
 }
 
 # ---------------------------------------------------------------------------
