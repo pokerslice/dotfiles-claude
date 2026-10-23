@@ -539,6 +539,7 @@ _mockapi_land_locked() {
                 | .proposals[$id].updated_at = (now | todate)
                 | if $st == "merged" then .proposals[$id].merged_at = (now | todate) else . end' \
     --arg id "$id" --arg st "$new_state" --arg s "$strategy" || return 1
+  # DEFERRED: AB#813 — mock-land-half-applied
   # A merge MOVES the target branch. An enqueue does not: the change is sitting
   # in the platform's queue, and a simulated platform that advanced the branch
   # on enqueue would be claiming a merge that has not happened.

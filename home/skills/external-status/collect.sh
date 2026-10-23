@@ -543,6 +543,7 @@ else
     mock_state="${ffields[3]:-.claude/mock-forge.json}"
     case "$mock_state" in /*) ;; *) mock_state="$top/$mock_state" ;; esac
     mock_inside=1
+    # DEFERRED: AB#813 — default-mock-path-symlink-note
     if [ -z "${FORGE_MOCK_STATE:-}" ] && { [ -e "$mock_state" ] || [ -L "$mock_state" ]; }; then
       mock_real=""
       if [ ! -L "$mock_state" ]; then
@@ -555,6 +556,7 @@ else
     elif [ ! -f "$mock_state" ]; then
       forge_note="the mock forge has no state file: pull requests were not read"
     else
+      # DEFERRED: AB#813 — mock-state-copy-toctou
       cp -- "$mock_state" "$work/mock-forge.json" || die 65 "the mock forge's state file could not be copied: $mock_state"
       forge_env=(env "FORGE_MOCK_STATE=$work/mock-forge.json")
     fi

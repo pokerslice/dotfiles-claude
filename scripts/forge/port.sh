@@ -211,7 +211,9 @@ _forge_adapter_rc() {
 # every call the port makes to itself. A caller that sources port.sh and calls an
 # operation in a ||/&&/if/! context has switched errexit off beneath that call,
 # adapters included, and nothing below can undo it.
+# DEFERRED: AB#814 — queue-calls-port-under-or
 _FORGE_RC=0
+# DEFERRED: AB#812 — adapter-cache-lost-per-call
 _forge_run() {
   local _fr_dest="$1" _fr_fn="$2" _fr_out="" _fr_e=0
   shift 2
@@ -456,6 +458,7 @@ list_proposals() {
   # list, and is refused like any other malformed answer. The answer is either
   # {"ok": <the port's document>} or {"bad": <what is wrong, and with which
   # proposal>}, so the refusal can name the record and the field that failed.
+  # DEFERRED: AB#812 — list-reparsed-several-times
   # shellcheck disable=SC2016  # jq source; $state, $limit and $wc are jq's
   if ! doc="$(jq -s -c --arg state "$state" --argjson limit "$limit" --argjson wc "$with_checks" "${_FORGE_CHECKS_VERDICT_JQ}"'
       def timestamp: type == "string"
@@ -659,6 +662,7 @@ land_proposal() {
   # degrade quietly. The conformance suite enumerates the required hooks from
   # the contract and asserts every adapter defines them.
   _forge_require_hook _adapter_is_nowrite || return $?
+  # DEFERRED: AB#814 — nowrite-predicate-errexit-off
   if _adapter_is_nowrite; then
     local nowrite_requested="land"
     [ "$enqueue" -eq 1 ] && nowrite_requested="enqueue"
