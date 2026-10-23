@@ -33,7 +33,7 @@ pick() { grep -E '^ *(el)?if \. (==|as)|^ *\| index' "$1" | grep -oE '[0-9]{3,6}
 # chr <code point> — the character, as UTF-8 (bash 3.2 has no \U escape).
 chr() { jq -rn --argjson c "$1" '[$c] | implode'; }
 # The look-alikes the bridge folds that untrusted-block.jq does not (yet):
-# ⟪ ⟫ ᐸ ᐳ ˱ ˲ ⧼ ⧽ 𝈶 𝈷. Follow-up to AB#656 (named in its handoff): add them to
+# ⟪ ⟫ ᐸ ᐳ ˱ ˲ ⧼ ⧽ 𝈶 𝈷. DEFERRED: AB#820 — add them to
 # untrusted-block.jq; this list, and the superset test below, then go back to
 # equality.
 BR_FOLD_EXTRAS="10218 10219 5176 753 10748 119350 5171 754 10749 119351"
@@ -231,7 +231,7 @@ FW_LT=$'\xef\xbc\x9c'    # U+FF1C fullwidth <
   for c in $us; do
     case " $bs " in *" $c "*) ;; *) echo "the bridge does not fold ${c}, which untrusted-block.jq does"; false ;; esac
   done
-  # and what the bridge folds beyond it is exactly BR_FOLD_EXTRAS (the follow-up)
+  # and what the bridge folds beyond it is exactly BR_FOLD_EXTRAS (AB#820)
   extra=""
   for c in $bs; do case " $us " in *" $c "*) ;; *) extra="${extra} ${c}" ;; esac; done
   [ "$(printf '%s' "$extra" | set_of)" = "$(printf '%s' "$BR_FOLD_EXTRAS" | set_of)" ] \

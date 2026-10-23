@@ -360,6 +360,8 @@ local_adapter() {
 # to tell apart). It must be the WHOLE line, so a second statement after an
 # allowed one fails it too. Reasons on stdout; explicit returns, so it is a real
 # check inside `run` as well.
+# DEFERRED: AB#815 — a source after `if`, `while`, `until`, `!` or `time`, inside
+# backticks, as `\source`, or on a line with a `#` before `source` is not found.
 sources_allowed() {
   local d="$1" s f bad=0 sources
   sources="$(grep -HE '^[[:space:]]*(source|\.)[[:space:]]+|^[^#]*[;&|({)][[:space:]]*source[[:space:]]+|^[[:space:]]*(then|do|else|elif|builtin|command)[[:space:]]+source[[:space:]]+|^[^#]*[^[:alnum:]_](then|do|else|elif|builtin|command)[[:space:]]+source[[:space:]]+' "$d"/*.sh \

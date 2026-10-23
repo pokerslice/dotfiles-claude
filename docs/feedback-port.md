@@ -637,8 +637,8 @@ Against a live board:
 | Platform | What is known |
 |---|---|
 | `mock` | Everything in this section; the suite. |
-| `azuredevops` | Offline only: with no credential `list_items` answers in its no-write mode and the bridge fails closed (suite). Creating an item with `State=New` and `Tags=intake`, and reading it back with `get_item`, has **not** been exercised against a live organisation yet (follow-up). |
-| `github` | Offline only. The adapter maps no `Tags` field: it drops `Tags=intake` with a warning, so an item carries **no** `intake` label (follow-up). It is still never ready, since `query_ready` needs the readiness label. A dry run fails (exit `3`, below). A board that is the intake repository is refused (suite). |
+| `azuredevops` | Offline only: with no credential `list_items` answers in its no-write mode and the bridge fails closed (suite). Creating an item with `State=New` and `Tags=intake`, and reading it back with `get_item`, has **not** been exercised against a live organisation yet (AB#817). |
+| `github` | Offline only. The adapter maps no `Tags` field: it drops `Tags=intake` with a warning, so an item carries **no** `intake` label (AB#816). It is still never ready, since `query_ready` needs the readiness label. A dry run fails (exit `3`, below). A board that is the intake repository is refused (suite). |
 
 - **One source.** The intake is the [pinned constant](#destination-pinned-by-the-harness),
   read through `github-issues.sh`'s validated accessor. The bridge takes no
@@ -680,7 +680,7 @@ Against a live board:
   are written by anyone. Look-alike angle brackets (`＞`, `›`, `〉`, `﹥`, `«`, …:
   the set `home/skills/drain/references/untrusted-block.jq` folds, which the
   bridge copies, plus `⟪ ⟫ ᐸ ᐳ ˱ ˲ ⧼ ⧽ 𝈶 𝈷`, which that framer does not fold yet
-  (a follow-up), the suite checking that the bridge's set contains the
+  (AB#820), the suite checking that the bridge's set contains the
   framer's and adds exactly those) are folded to ASCII first, so a fence
   assembled from them is broken like `>>>`, and the port's `delimiter-sequence`
   pattern counts the same set; then everything goes through this port's
@@ -770,7 +770,7 @@ Against a live board:
 | Exit | Meaning |
 |---|---|
 | `0` | Done: the issues not yet on the board were imported (possibly none), or there is no intake yet. |
-| `1` | Dry run (`BOARD_DRY_RUN` set in the environment or `board.env`, any value but `0`): what would be imported is listed; nothing was created. The bridge honours it whatever the adapter does with it, but it still needs a real `list_items` answer to know what is already imported: on `mock`, and on `azuredevops` with a credential (by the adapter's code; not exercised live). On a `github` board the adapter answers `list_items` with a stub in that mode, so a dry run there **fails (exit `3`)**; so does one on `azuredevops` with no credential. |
+| `1` | Dry run (`BOARD_DRY_RUN` set in the environment or `board.env`, any value but `0`): what would be imported is listed; nothing was created. The bridge honours it whatever the adapter does with it, but it still needs a real `list_items` answer to know what is already imported: on `mock`, and on `azuredevops` with a credential (by the adapter's code; not exercised live: AB#817). On a `github` board the adapter answers `list_items` with a stub in that mode, so a dry run there **fails (exit `3`)**; so does one on `azuredevops` with no credential. |
 | `3` | FAILED: a STOP (nothing, or nothing more, was created; what was is listed) or a SKIP (the issues named on stderr were not imported; the others were). A re-run skips what was imported and retries the rest. |
 | `64` | Any argument (the bridge takes none but `--help`). |
 | `65` | The board configuration was refused (from the board port). |

@@ -8,11 +8,12 @@
 # With BOARD_DRY_RUN set (to anything but 0, in the environment or board.env) it
 # says what it would import and creates nothing (exit 1) — on a board whose
 # list_items reads the real board in that mode (mock; azuredevops with a
-# credential, by the adapter's code; not exercised live). The github board adapter answers list_items with a stub in its
+# credential, by the adapter's code; not exercised live: AB#817). The github board adapter answers list_items with a stub in its
 # no-write mode, so there a dry run cannot tell what is already imported and
 # FAILS closed (exit 3). Exercised against the mock board only: creating and
 # reading back an item on a live Azure DevOps or GitHub board has not been run
-# yet (docs/feedback-port.md § The intake bridge, per-platform table).
+# yet (Azure DevOps: AB#817; docs/feedback-port.md § The intake bridge,
+# per-platform table).
 #
 # This is NOT a feedback transport and NOT part of the port a consuming project
 # runs: it carries no @feedback-adapter marker, so the port can never select it,
@@ -45,7 +46,7 @@
 #     refused: the bridge would file its own items on the public intake.
 #   - NEVER READY. Each item is the profile's story type, State New, with the
 #     one tag `intake` (the github board adapter has no Tags field and drops
-#     it), never the readiness marker, so query_ready (and so /drain) cannot see
+#     it: AB#816), never the readiness marker, so query_ready (and so /drain) cannot see
 #     it before a person has triaged it. A readiness marker that is empty, is
 #     not a plain [A-Za-z0-9_.-] name, or overlaps `intake` either way round,
 #     case-insensitively (Azure DevOps matches tags with CONTAINS, ignoring
@@ -142,8 +143,8 @@ _BR_MARKER_CHARS="${_BR_LOWER}${_BR_UPPER}0123456789_.-"
 # look-alikes the framer does not fold yet: ⟪ ⟫ (U+27EA/27EB, as two), and
 # ᐸ ᐳ (U+1438/1433), ˱ ˲ (U+02F1/02F2), ⧼ ⧽ (U+29FC/29FD), 𝈶 𝈷 (U+1D236/1D237).
 # The set must contain the framer's (tests/harness/feedback-bridge-hostile.bats
-# compares them, the extras listed there; adding them to the framer is a
-# follow-up). Left out on purpose: U+2028/U+2029, which fb_clean_chars (text.jq)
+# compares them, the extras listed there; adding them to the framer is
+# AB#820). Left out on purpose: U+2028/U+2029, which fb_clean_chars (text.jq)
 # already turns into a space.
 _BR_FOLD_JQ='
 def LT: 60; def GT: 62;
@@ -234,6 +235,7 @@ _br_board() {
         printf '%s\n' "$out"
         _br_dry_marker "$out" && exit 0
         [[ "$out" =~ ^[0-9]+$ ]] || exit 0
+        # DEFERRED: AB#816 — the github board adapter reports success for a half-failed create; this read-back is the mitigation.
         rec="$(get_item "$out")" || grc=$?
         # The board's record, whatever the adapter's shape: {id, type, title}
         # (mock), {number, type, title} (github), {id, fields: {System.Title,
@@ -278,6 +280,7 @@ _br_board_op() {
 # rule earlier in the list (or of the same rule), so a chain of distinct rules
 # settles within one pass per rule. A chain longer than that (one rule chained
 # with itself) is "did not settle".
+# DEFERRED: AB#818 — port.sh's own _fb_redact_until_clean still stops at a hardcoded bound of 5 passes.
 # 0 settled · 2 did not settle within the bound · 1 the pipeline itself failed.
 _br_redact() {
   local red kinds pass=0 max
@@ -572,6 +575,7 @@ main() {
   # The port runs from the harness checkout, so a relative BOARD_CONFIG would
   # name a file there, not in the caller's directory. (This reads the caller's
   # value: _br_board's default is set in its own subshell, on purpose.)
+  # DEFERRED: AB#815 — a relative BOARD_PROFILE is not refused, and resolves against the harness root the same way.
   # shellcheck disable=SC2031
   case "${BOARD_CONFIG:-}" in ''|/*) ;; *) echo "ERROR: refused: BOARD_CONFIG '$(_fb_flatten "$BOARD_CONFIG")' is a relative path; the bridge runs the board port from the harness checkout, so give an absolute path. Nothing was imported." >&2; return 3 ;; esac  # falsify:relative-config
   rc=0
@@ -599,6 +603,7 @@ main() {
       echo "ERROR: the process profile names no usable story type; nothing was imported." >&2
       return 3 ;;
   esac
+  # DEFERRED: AB#819 — this guard runs only at import, and /drain has no exclusion of its own for intake items.
   if _br_tags_ready "$ready" "$profile_ready"; then echo "ERROR: refused: the intake tag would make an item ready, or the readiness marker cannot be checked (effective '$(_fb_flatten "$ready")', profile '$(_fb_flatten "$profile_ready")'): a marker must be a non-empty [A-Za-z0-9_.-] name that neither contains nor is contained in '${_BR_TAGS}', compared case-insensitively; nothing was imported." >&2; return 3; fi  # falsify:ready-tag
   if [ "$platform" = "github" ] && [ "$(_br_lower "${gh_owner}/${gh_repo}")" = "$(_br_lower "$repo")" ]; then echo "ERROR: refused: the board is the GitHub repository github.com/${repo}, which is the public intake itself; the bridge would file its items on the intake. Nothing was imported." >&2; return 3; fi  # falsify:intake-board
   local dry_run=0

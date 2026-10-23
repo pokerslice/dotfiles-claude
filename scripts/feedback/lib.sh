@@ -166,7 +166,7 @@ _fb_non_ascii_count() {
 #
 # delimiter-sequence matches a run of three angle brackets, counting
 # look-alikes (the handoff framer's untrusted-block.jq `folded` set, and a few
-# it does not fold yet:
+# it does not fold yet, AB#820:
 # ˂ ‹ 〈 ❬ ❮ ❰ ⟨ 〈 ﹤ ＜ ᐸ ˱ ⧼ 𝈶 as one `<`, « ≪ 《 ⟪ as two, ⋘ as three,
 # and the closing forms alike), so `＞＞＞` or `›››` is flagged like `>>>`.
 # Written as alternations of whole characters, never a bracket expression: the
