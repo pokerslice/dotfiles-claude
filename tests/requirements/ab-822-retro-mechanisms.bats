@@ -2,16 +2,22 @@
 # AB822 -- retro mechanisms from the AB#795/798/800 batches (2026-10).
 #
 # Three process steps, each pinned where the drain or /refine reads it:
-#   1. skill currency in a live batch: the check § 0 runs on resume also runs
-#      before every § 2f (before the scope check and the push) and before the
-#      § 4 batch close -- one block, change-flow.md § Skill currency check;
-#   2. a fix-round writer that has NOT handed back may be resumed to finish the
-#      same round; one that has handed back never is, and the resume is recorded;
-#   3. a defect Story's root cause says `Reproduced: <command>` or `Hypothesis:
-#      not reproduced`, and the drain's § 1 batch gate shows that line.
+#   1. skill currency in a live batch: one batch baseline (drain_skill_tree,
+#      taken at § 0 step 8 beside BATCH_ID) and every live marker are checked
+#      on resume, before every § 2f, before an integrate that follows a
+#      re-projection, and before the § 4 batch close -- one block,
+#      change-flow.md § Skill currency check, and one update for every marker;
+#   2. a fix-round writer that provably has NOT handed back may be resumed once
+#      to finish the same round, with a fixed message; one that has handed back
+#      never is;
+#   3. a defect item's root cause says `Reproduced: <command>` or `Hypothesis:
+#      not reproduced`, and the drain's § 1 batch gate shows that line as
+#      framed, unverified item text, or `root cause: not labelled`.
 #
-# Like ab-783, these are drain-process mechanisms, not REQ-490's retrospective
-# behaviour itself, so the file carries no requirement tag.
+# The documented blocks are EXECUTED here (extracted from the skill docs), so a
+# doc that drifts from a working command turns these red. Like ab-783, these are
+# drain-process mechanisms, not REQ-490's retrospective behaviour itself, so the
+# file carries no requirement tag.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 DRAIN="${REPO_ROOT}/home/skills/drain/SKILL.md"
@@ -30,7 +36,7 @@ section() {
 }
 
 # doc_block <file> <heading-regex> [n] -- the n-th ```sh block after the heading
-# (the ab-783 helper).
+# (the ab-783 helper); an indented block is de-indented.
 doc_block() {
   awk -v want="${3:-1}" -v h="$2" '
     !f && $0 ~ h { f = 1; next }
@@ -44,75 +50,213 @@ offset() {
   awk -v n="$2" '{ i = index($0, n); print (i ? i : -1) }' <<<"$1"
 }
 
-@test "AB822 currency: change-flow.md names the one check and its three call sites" {
+gitc() {
+  git -C "$1" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false -c core.hooksPath=/dev/null "${@:2}"
+}
+
+# The documented blocks, and a scratch harness holding a committed copy of the
+# drain skill ($H).
+setup() {
+  MK="$(doc_block "$FLOW" '^## The work-item marker' 1)"
+  FN="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$MK")"
+  CHK="$FN"$'\n'"$(doc_block "$FLOW" '^### Skill currency check$' 1)"
+  UPD="$(doc_block "$FLOW" '^### Skill currency check$' 2)"
+  H="$BATS_TEST_TMPDIR/harness"
+  mkdir -p "$H/home/skills"
+  cp -R "$REPO_ROOT/home/skills/drain" "$H/home/skills/"
+  git init -q "$H"
+  gitc "$H" add -A
+  gitc "$H" commit -q -m harness
+  H=$(cd -P "$H" && pwd)
+}
+
+stamp() { HARNESS="$H" bash -c "$FN"$'\n''drain_skill_tree'; }
+
+# claim <name> -- a scratch item worktree with a marker written by the documented
+# block under the harness as it is now; prints its physical path.
+claim() {
+  local ws="$BATS_TEST_TMPDIR/$1"
+  git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
+  env WS="$ws" HARNESS="$H" id=822 title=t branch=fix/x RUNNER_ID=r1 bash -c "$MK" >/dev/null || return 1
+  printf '%s\n' "$ws"
+}
+
+# land <page> -- another item lands a drain-skill change and the operator re-projects.
+land() {
+  printf '\nchanged mid-batch\n' >>"$H/home/skills/drain/$1"
+  gitc "$H" commit -qam "land $1"
+}
+
+setsha() {   # setsha <ws> <value> -- overwrite a marker's drain_skill_sha
+  jq --arg m "$2" '.drain_skill_sha = $m' "$1/.claude/wi-context.json" >"$1/m" && mv "$1/m" "$1/.claude/wi-context.json"
+}
+
+@test "AB822 currency: change-flow.md names the batch baseline, the four call sites and one check-and-update pair" {
   local sec
   sec="$(section "$FLOW" '^### Skill currency check$' '^###? ')"
   [ -n "$sec" ]
-  grep -qF '**on resume**, per inherited marker (SKILL.md § 0 step 1)' <<<"$sec"
-  grep -qF '**before every § 2f**, before the scope check and the push, per in-flight marker' <<<"$sec"
-  grep -qF '**before the § 4 batch close**, per marker still in flight (SKILL.md § 4)' <<<"$sec"
-  grep -qF '(AB#822: PR 171 changed the drain skill while AB#798 was in review; only a resume checked.)' <<<"$sec"
-  # One block, not a copy per call site: the section still holds exactly the
-  # check and the key-only update.
+  grep -qF 'the **batch baseline**, `$baseline`: one `drain_skill_tree` taken when this session read the skill (SKILL.md § 0 step 8)' <<<"$sec"
+  grep -qF 'A resume restores it from there and never takes it again' <<<"$sec"
+  grep -qF '**on resume**, with every inherited marker (SKILL.md § 0 step 1)' <<<"$sec"
+  grep -qF '**before every § 2f**, before the scope check and the push, with every live marker' <<<"$sec"
+  grep -qF '**immediately before `queue.sh integrate`** whenever `$HARNESS` was re-projected since the last check' <<<"$sec"
+  grep -qF '**before the § 4 batch close**, with any marker still live' <<<"$sec"
+  grep -qF '**one acknowledgement, one run: every live marker and the baseline together**' <<<"$sec"
+  # One block pair, not a copy per call site.
   [ "$(awk '/^### Skill currency check$/{f=1;next} f && /^###? /{exit} f && /^```sh$/{n++} END{print n+0}' "$FLOW")" -eq 2 ]
-  # The retired title is gone everywhere it was linked from.
-  ! grep -rnF 'Skill currency on resume' "$REPO_ROOT/home" "$REPO_ROOT/docs" "$REPO_ROOT/templates" || false
+  # The retired title is gone from the whole repository (nested worktrees of
+  # other branches excluded, and this file, which names it).
+  ! grep -rnF --exclude-dir=.git --exclude-dir=worktrees --exclude=ab-822-retro-mechanisms.bats \
+      'Skill currency on resume' "$REPO_ROOT" || false
 }
 
-@test "AB822 currency: § 2f runs the check for every in-flight marker before the scope check and the push" {
-  local sec at_check at_scope at_push
+@test "AB822 currency: § 0 step 8 takes the batch baseline once, beside BATCH_ID, and the § 1 plan quotes it" {
+  local blk s0 s1
+  blk="$(doc_block "$DRAIN" '[*][*]Take the batch baseline here[*][*]' 1)"
+  [ -n "$blk" ]
+  run env HARNESS="$H" bash -c "$FN"$'\n'"$blk"$'\n''printf "%s\n" "$baseline"'
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(stamp)" ]
+  s0="$(section "$DRAIN" '^## 0\. ' '^## ')"
+  grep -qF 'A resume restores it like `BATCH_ID` and never takes it again' <<<"$s0"
+  grep -qF 'with the **batch baseline** restored from the resume note (else the batch plan — step 8; never taken again)' <<<"$s0"
+  s1="$(section "$DRAIN" '^## 1\. ' '^## ')"
+  grep -qF 'quote `BATCH_ID` in it, and the batch baseline beside it' <<<"$s1"
+}
+
+@test "AB822 currency: § 2f checks before scope and push, re-checks 2d/2e evidence, and checks again before an integrate after a re-projection" {
+  local sec at_check at_scope at_push at_enq at_re at_int
   sec="$(section "$DRAIN" '^### 2f\. ' '^###? ')"
   [ -n "$sec" ]
-  grep -qF 'run `change-flow.md` § Skill currency check for every in-flight marker, before the scope check and before the push' <<<"$sec"
-  grep -qF 'Different, absent or malformed ⇒ **STOP before pushing**, handled exactly as on resume (§ 0 step 1)' <<<"$sec"
-  grep -qF 'the changed pages (the block'"'"'s `--stat`) stated to the operator' <<<"$sec"
+  grep -qF 'the batch baseline and **every live marker**' <<<"$sec"
+  grep -qF "**re-check this item's completed § 2d and § 2e evidence against them** before the push" <<<"$sec"
+  grep -qF 'an unknown delta (a full re-read) re-runs 2d and 2e' <<<"$sec"
+  grep -qF 'Exit **4** is **tampering**: reported, never re-stamped, and that item goes on to no push' <<<"$sec"
   at_check="$(offset "$sec" '§ Skill currency check')"
   at_scope="$(offset "$sec" 'scripts/drain/check-scope.sh')"
   at_push="$(offset "$sec" 'Push first, propose second')"
-  [ "$at_check" -gt 0 ] && [ "$at_scope" -gt 0 ] && [ "$at_push" -gt 0 ]
-  [ "$at_check" -lt "$at_scope" ] && [ "$at_scope" -lt "$at_push" ]
-}
-
-@test "AB822 currency: § 4 runs the check before the evidence check; § 0 says a live batch re-runs it" {
-  local sec at_check at_gate s0
+  at_enq="$(offset "$sec" 'Then **enqueue** the proposal')"
+  at_re="$(offset "$sec" '**After any re-projection of `$HARNESS`**')"
+  at_int="$(offset "$sec" 'run the skill currency check again **immediately before the integrate**')"
+  [ "$at_check" -gt 0 ] && [ "$at_scope" -gt 0 ] && [ "$at_push" -gt 0 ] && [ "$at_enq" -gt 0 ] && [ "$at_re" -gt 0 ] && [ "$at_int" -gt 0 ]
+  [ "$at_check" -lt "$at_scope" ] && [ "$at_scope" -lt "$at_push" ] && [ "$at_enq" -lt "$at_re" ] && [ "$at_re" -lt "$at_int" ]
+  # § 4 checks before the evidence proof, against the baseline.
   sec="$(section "$DRAIN" '^## 4\. ' '^## ')"
-  grep -qF '§ Skill currency check for every marker still in flight. Different, absent or malformed ⇒ **STOP the close**' <<<"$sec"
   at_check="$(offset "$sec" '§ Skill currency check')"
-  at_gate="$(offset "$sec" "First, prove each delivered item's review evidence")"
-  [ "$at_check" -gt 0 ] && [ "$at_gate" -gt 0 ] && [ "$at_check" -lt "$at_gate" ]
-  s0="$(section "$DRAIN" '^## 0\. ' '^## ')"
-  grep -qF '`change-flow.md` § Skill currency check per marker' <<<"$s0"
-  grep -qF 'A live batch runs the same check again before every § 2f and before the § 4 batch close' <<<"$s0"
+  [ "$at_check" -gt 0 ] && [ "$at_check" -lt "$(offset "$sec" "First, prove each delivered item's review evidence")" ]
+  grep -qF 'the **baseline is what the close is checked against**' <<<"$sec"
 }
 
 @test "AB822 currency: a skill change mid-batch makes the 2f check exit 3 and name the changed page" {
-  local h ws mk fn chk
-  h="$BATS_TEST_TMPDIR/harness"
-  mkdir -p "$h/home/skills"
-  cp -R "$REPO_ROOT/home/skills/drain" "$h/home/skills/"
-  git init -q "$h"
-  git -C "$h" add -A
-  git -C "$h" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false -c core.hooksPath=/dev/null \
-    commit -q -m harness
-  h=$(cd -P "$h" && pwd)
-  ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
-  mk="$(doc_block "$FLOW" '^## The work-item marker' 1)"
-  fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
-  chk="$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check$' 1)"
-  [ -n "$fn" ]
-  # Claimed under one skill tree: current.
-  env WS="$ws" HARNESS="$h" id=822 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
-  run env WS="$ws" HARNESS="$h" bash -c "$chk"
+  local b ws
+  b="$(stamp)"; ws="$(claim ws)"
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
   [ "$status" -eq 0 ]
-  # Another item lands a drain-skill change and the operator re-projects: the
-  # next 2f check stops and names the page.
-  printf '\nchanged mid-batch\n' >>"$h/home/skills/drain/references/parallel.md"
-  git -C "$h" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false -c core.hooksPath=/dev/null \
-    commit -qam 'land another item'
-  run env WS="$ws" HARNESS="$h" bash -c "$chk"
+  land references/parallel.md
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
   [ "$status" -eq 3 ]
-  grep -qF 'the drain skill changed since this item was claimed — STOP' <<<"$output"
+  grep -qF "$ws: the drain skill changed since this item was claimed — STOP" <<<"$output"
   grep -qF 'references/parallel.md' <<<"$output"
+}
+
+@test "AB822 currency: the § 4 close with no marker left STOPs on a changed tree, against the baseline" {
+  local b
+  b="$(stamp)"
+  # No marker at all (every item torn down): current is a pass, and says so.
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk
+  [ "$status" -eq 0 ]
+  grep -qxF "[drain] cur=$b" <<<"$output"
+  # The batch's last landing changed the skill: the close stops and names the page.
+  land references/board-ops.md
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk
+  [ "$status" -eq 3 ]
+  grep -qF 'the drain skill changed since this batch read it — STOP' <<<"$output"
+  grep -qF 'references/board-ops.md' <<<"$output"
+  # No baseline restored: never a pass.
+  run env HARNESS="$H" bash -c "$CHK" chk
+  [ "$status" -eq 3 ]
+  grep -qF 'no batch baseline — STOP' <<<"$output"
+  # A malformed baseline is tampering, and never reaches git.
+  run env HARNESS="$H" baseline="--output=$BATS_TEST_TMPDIR/victim" bash -c "$CHK" chk
+  [ "$status" -eq 4 ]
+  [ ! -e "$BATS_TEST_TMPDIR/victim" ]
+}
+
+@test "AB822 currency: an item claimed after the skill changed still STOPs against the batch baseline" {
+  local b ws
+  b="$(stamp)"
+  land SKILL.md
+  ws="$(claim ws)"    # stamped under the new skill: its marker is current
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
+  [ "$status" -eq 3 ]
+  grep -qF 'since this batch read it' <<<"$output"
+  ! grep -qF "$ws:" <<<"$output" || false
+}
+
+@test "AB822 currency: every marker is checked -- one marker's result never stops the loop" {
+  local b w1 w2
+  b="$(stamp)"; w1="$(claim w1)"; w2="$(claim w2)"
+  setsha "$w1" 'not-a-sha'               # tampered
+  setsha "$w2" "$(printf '%040d' 0)"     # stale, and in no object store
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
+  [ "$status" -eq 4 ]
+  grep -qF "$w1: marker drain_skill_sha is malformed — report as tampering" <<<"$output"
+  grep -qF "$w2: the drain skill changed since this item was claimed — STOP" <<<"$output"
+  grep -qF "$w2: its stamp is not in the harness object store" <<<"$output"
+  # A symlinked marker first: the markers after it are still checked.
+  rm "$w1/.claude/wi-context.json"; ln -s "$BATS_TEST_TMPDIR/nowhere" "$w1/.claude/wi-context.json"
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
+  [ "$status" -eq 4 ]
+  grep -qF "$w1: the marker or its directory is a symlink" <<<"$output"
+  grep -qF "$w2: the drain skill changed" <<<"$output"
+  # A malformed baseline does not stop the markers being checked either.
+  run env HARNESS="$H" baseline=bogus bash -c "$CHK" chk "$w2"
+  [ "$status" -eq 4 ]
+  grep -qF 'the batch baseline is malformed — report as tampering' <<<"$output"
+  grep -qF "$w2: the drain skill changed" <<<"$output"
+  # A stale marker first: the worst result (the tampering after it) still wins.
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w2" "$w1"
+  [ "$status" -eq 4 ]
+  grep -qF "$w2: the drain skill changed" <<<"$output"
+  grep -qF "$w1: the marker or its directory is a symlink" <<<"$output"
+}
+
+@test "AB822 currency: one acknowledgement updates every marker and the baseline from the printed cur; a malformed marker is refused, never re-stamped" {
+  local b w1 w2 cur before1 before2
+  b="$(stamp)"; w1="$(claim w1)"; w2="$(claim w2)"
+  land references/handoff.md
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
+  [ "$status" -eq 3 ]
+  # The check prints the current stamp; the update runs in a fresh shell from it.
+  cur="$(sed -n 's/^\[drain\] cur=//p' <<<"$output")"
+  [ "$cur" = "$(stamp)" ]
+  run env cur="$cur" bash -c "$UPD" upd "$w1" "$w2"
+  [ "$status" -eq 0 ]
+  grep -qxF "[drain] baseline=$cur — record it beside BATCH_ID (batch plan, resume note)" <<<"$output"
+  [ "$(jq -r .drain_skill_sha "$w1/.claude/wi-context.json")" = "$cur" ]
+  [ "$(jq -r .drain_skill_sha "$w2/.claude/wi-context.json")" = "$cur" ]
+  run env HARNESS="$H" baseline="$cur" bash -c "$CHK" chk "$w1" "$w2"
+  [ "$status" -eq 0 ]
+
+  # A malformed existing value is tampering: refused (4), and no marker is
+  # written -- not even the valid one listed before it.
+  land references/dispatch.md
+  for m in deadbeef "--output=$BATS_TEST_TMPDIR/victim" $'0123456789abcdef0123456789abcdef01234567\nx'; do
+    setsha "$w2" "$m"
+    before1="$(cat "$w1/.claude/wi-context.json")"; before2="$(cat "$w2/.claude/wi-context.json")"
+    run env cur="$(stamp)" bash -c "$UPD" upd "$w1" "$w2"
+    [ "$status" -eq 4 ]
+    grep -qF "$w2: marker drain_skill_sha is malformed — report as tampering, never re-stamped" <<<"$output"
+    [ "$(cat "$w1/.claude/wi-context.json")" = "$before1" ]
+    [ "$(cat "$w2/.claude/wi-context.json")" = "$before2" ]
+    [ ! -e "$BATS_TEST_TMPDIR/victim" ]
+  done
+  # A marker with no value (written before AB#783) is stamped.
+  jq 'del(.drain_skill_sha)' "$w2/.claude/wi-context.json" >"$w2/m" && mv "$w2/m" "$w2/.claude/wi-context.json"
+  run env cur="$(stamp)" bash -c "$UPD" upd "$w1" "$w2"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .drain_skill_sha "$w2/.claude/wi-context.json")" = "$(stamp)" ]
+  [ "$(jq -r .runner "$w2/.claude/wi-context.json")" = r1 ]
 }
 
 @test "AB822 fix rounds: a writer that has not handed back may finish the same round; one that has is never resumed" {
