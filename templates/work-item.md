@@ -43,7 +43,10 @@
 -
 
 ## Approach
-<!-- The implementation plan. -->
+<!-- The implementation plan. A defect Story opens it with its root-cause line,
+     one of (refine SKILL.md § 6):
+       Root cause: Reproduced: <command> — <cause>
+       Root cause: Hypothesis: not reproduced — <suspected cause> -->
 
 ## Target files
 <!-- Explicit paths / globs the change lands in, one per line. -->

@@ -219,6 +219,22 @@ the issue is still open makes the next bridge run import it again). A converted
 Story is an ordinary Story: it becomes ready only through the usual readiness
 rules, never because an intake report asked for it.
 
+## 6. A defect Story says whether its cause was reproduced
+
+A defect Story (something that worked and stopped: the `bug` class in
+`home/skills/drain/references/dispatch.md`) opens its Approach with one
+root-cause line, in exactly one of two forms:
+
+- `Root cause: Reproduced: <command> — <cause>` when you ran a command that
+  showed the failure; `<command>` is that command, as run.
+- `Root cause: Hypothesis: not reproduced — <suspected cause>` when you did not.
+
+Write `Reproduced` only for a failure you saw; a cause read from the code, a log
+or a report is a hypothesis until a command shows it. `/drain` quotes this line
+at its batch gate (`home/skills/drain/SKILL.md` § 1), so the operator approves a
+fix knowing whether its cause was seen or guessed. (AB#774, AB#799: a root cause
+written as fact had not been reproduced.)
+
 ## Reconciliation plan block
 
 Emit before mutating, and again (with results) after:

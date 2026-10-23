@@ -101,18 +101,31 @@ A clean-tree stamp stays diffable while its commit is in the harness; a
 dirty-tree stamp's objects are thrown away with the temp dir, so its resume is a
 full re-read. The hook does not read it, so a marker
 without one (written before AB#783, or by a non-drain flow) is still a valid
-grant; a drain **resume** runs the check below.
+grant; a drain runs the check below on resume, before every § 2f and before the
+§ 4 batch close.
 The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
 --show-toplevel)`** without `-C "$WS"`: run from the wrong cwd, that plants a
 live protected-path grant at the main checkout, where no drain is watching it.
 
-### Skill currency on resume
+### Skill currency check
 
-A **process step** (SKILL.md § 0 step 1), not a gate: no hook reads the stamp,
-so a resume that skips it reads like one that ran it — the AB#684 residual every
-§ 0 check carries. Per inherited marker, with `drain_skill_tree` from the block
-above. It reads the marker **file** only; no git command runs in the item
-worktree, and the marker's value — attacker-writable, like any file there —
+A **process step**, not a gate: no hook reads the stamp, so a drain that skips it
+reads like one that ran it — the AB#684 residual every § 0 check carries. It runs
+at three points, the same block each time:
+- **on resume**, per inherited marker (SKILL.md § 0 step 1);
+- **before every § 2f**, before the scope check and the push, per in-flight
+  marker — every item in any track that still has a marker, not only the one
+  being published (SKILL.md § 2f);
+- **before the § 4 batch close**, per marker still in flight (SKILL.md § 4).
+
+A batch can outlive the skill it was planned under: a landing that touches
+`home/skills/drain/` makes the projection source stale, the operator re-projects
+it, and `$HARNESS` then holds a skill the batch never read. The handling is the
+same at every point, below and in SKILL.md § 0. (AB#822: PR 171 changed the drain
+skill while AB#798 was in review; only a resume checked.)
+
+Per marker, with `drain_skill_tree` from the block above. It reads the marker
+**file** only; no git command runs in the item worktree, and the marker's value — attacker-writable, like any file there —
 reaches git only after it passes the same pattern the writer applied, as a
 variable after `--end-of-options`:
 ```sh

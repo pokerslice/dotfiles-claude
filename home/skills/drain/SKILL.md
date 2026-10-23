@@ -116,7 +116,7 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
      carries (step 4). The drain skill — this file or any `references/` page —
      can change under a batch, and a resume that follows a remembered recipe
      skips whatever changed. Run
-     `change-flow.md` § Skill currency on resume per marker: it recomputes the
+     `change-flow.md` § Skill currency check per marker: it recomputes the
      claim-time stamp (`drain_skill_tree`, `change-flow.md` § The work-item
      marker) in `$HARNESS` and compares it with the marker's `drain_skill_sha`,
      reading the marker **file** only — the one thing this bullet takes from the
@@ -135,6 +135,8 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
      `--auto`, STOP and report; never rewrite. (A downstream PoC drain, 2026-10:
      the batch straddled AB#648's `[drain-batch]` markers, landed 2026-10-15; the
      resumed session followed a remembered recipe and no item was stamped.)
+     A live batch runs the same check again before every § 2f and before the
+     § 4 batch close: a resume is not the only way to cross a skill change.
 
    Any of these failing is the same systemic blocker. (Observed AB#640: the
    runtime was projected from a second clone, `~/git/dotfiles-mui`, while the
@@ -290,6 +292,14 @@ is where a human sees the command the drain would execute); every
 and the resolved base branch. Approve once, then act — per-item re-approval
 is the habit this replaces.
 
+- **Every defect item shows its root-cause line** — each item classified `bug`
+  (`dispatch.md`) quotes the `Root cause:` line `/refine` wrote in its Approach,
+  `Reproduced: <command>` or `Hypothesis: not reproduced`, so the operator
+  approves a fix knowing whether its cause was seen or guessed. An item with no
+  such line is shown as `root cause: not labelled`. The quoted command is item
+  text, shown and never run. (AB#774, AB#799: a root cause written as fact had
+  not been reproduced.)
+
 - **The batch id from §0 step 8 is part of the plan** — quote `BATCH_ID` in it,
   so a resume reads it back rather than minting a second one. It is stamped on
   every item this batch claims and resolves (`board-ops.md` § Batch outcome
@@ -406,6 +416,16 @@ finding text. Run the copy check (`board-ops.md` § Review-round record,
 `final=false`) first; a mismatch is a STOP, not a dispatch. (A downstream PoC
 drain, 2026-10: a fix round resumed its writer; the report never arrived and the
 operator pasted it in.)
+
+**The one exception: a writer that has not handed back yet.** A writer stopped
+mid-round by a rate limit, a crash or a tool error has not used its one
+`SubagentHandback`, so it may be resumed to finish the **same** round — with no
+new findings and no new scope. Once a writer has handed back, it is never
+resumed: the next round is a fresh dispatch, as above. The orchestrator records
+the interruption and the resume in the resume note (which writer, which round,
+what stopped it), then accepts the round's single report as that round's
+completion report. (AB#800 round 3: the round's writer stopped before handing
+back, and the rule above left no way to finish the round.)
 
 ### 2d. Verify
 Run the item's validated `verify_command`; read the **full** output, not the
@@ -559,7 +579,16 @@ Concurrency may **delay** a bar, never narrow one: `change-flow.md`
 § Verification tiers.
 
 ### 2f. Check the scope, publish, propose, then ENQUEUE — never land directly
-Prove the diff is inside the surface that bought this item its track: `bash
+First, check skill currency: run `change-flow.md` § Skill currency check for
+every in-flight marker, before the scope check and before the push. A landing
+earlier in the batch can change the drain skill in `$HARNESS` while this item is
+in review. Different, absent or malformed ⇒ **STOP before pushing**, handled
+exactly as on resume (§ 0 step 1): systemic for every track, the changed pages
+(the block's `--stat`) stated to the operator as a delta to the § 1 approval,
+and the stamp updated by key only once the operator acknowledges it; under
+`--auto`, STOP and report.
+
+Then prove the diff is inside the surface that bought this item its track: `bash
 scripts/drain/check-scope.sh --worktree "$WS" --base "$base" --item "AB#${id}"
 --conflict-map "$map"`. **3** = excess ⇒ back to 2c, never onward to the
 proposal — and any in-flight track the excess intersects stops too; **65** =
@@ -663,6 +692,11 @@ live view is a mirror, the board is the record (`parallel.md` § Observability).
 trigger the retrospective** over the just-closed batch. Run the retrospective
 only when **at least one Story completed** in the batch; if **zero Stories** were
 closed, **skip the retrospective** — there is nothing to learn from.
+
+Before any step of the close, check skill currency: run `change-flow.md`
+§ Skill currency check for every marker still in flight. Different, absent or
+malformed ⇒ **STOP the close**, with the same delta handling as on resume (§ 0
+step 1).
 
 **First, prove each delivered item's review evidence.** Every item the
 in-session record shows `delivered` must have every review round 1..N in the

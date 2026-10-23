@@ -11,7 +11,7 @@
 #      reviewed head before 2f;
 #   2. a resumed session followed a remembered recipe across a skill change ->
 #      the work-item marker stamps the drain skill's tree sha, and a resume
-#      recomputes it (change-flow.md § Skill currency on resume);
+#      recomputes it (change-flow.md § Skill currency check);
 #   3. a resumed fix-round writer could not report a second time -> every fix
 #      round dispatches a FRESH writer fed from the local record, framed by
 #      references/untrusted-block.jq.
@@ -500,8 +500,8 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
   mk="$(doc_block "$FLOW" '^## The work-item marker' 1)"
   fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
-  resume="$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency on resume' 1)"
-  upd="$(doc_block "$FLOW" '^### Skill currency on resume' 2)"
+  resume="$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)"
+  upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
   [ -n "$fn" ] && [ -n "$upd" ]
   env WS="$ws" HARNESS="$h" id=783 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
 
@@ -561,7 +561,7 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
   mk="$(doc_block "$FLOW" '^## The work-item marker' 1)"
   fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
-  upd="$(doc_block "$FLOW" '^### Skill currency on resume' 2)"
+  upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
   env WS="$ws" HARNESS="$h" id=783 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
   cur="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"
   before="$(cat "$ws/.claude/wi-context.json")"
@@ -583,7 +583,7 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   [ -L "$ws/.claude/wi-context.json" ]
   [ "$(jq -r .runner "$victim")" = attacker ] && [ "$(jq -r '.drain_skill_sha // "none"' "$victim")" = none ]
   # The resume check refuses it too, before reading it.
-  run env WS="$ws" HARNESS="$h" bash -c "$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency on resume' 1)"
+  run env WS="$ws" HARNESS="$h" bash -c "$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)"
   [ "$status" -eq 4 ]
 
   # A symlinked .claude directory is refused the same way.
