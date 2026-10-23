@@ -2257,8 +2257,12 @@ forge_allow_hit=()
 # Each root is listed once, here, with one file the walk is certain to find
 # under it; the find below walks exactly these roots, and the check after it
 # requires every root's file. A walk that skipped a root (an edit to the find, a
-# root that cannot be read — find's errors go to /dev/null) would otherwise pass
-# on the others' files while a direct call site sat unscanned in the one missed.
+# root that cannot be read) would otherwise pass on the others' files while a
+# direct call site sat unscanned in the one missed. One sentinel per root cannot
+# see a subdirectory the walk failed to enter, so find's own errors and exit
+# status are kept too: any error inside a root is a FAIL, not a quieter scan.
+# The root set itself is pinned by tests/harness/validate-config-forge-walk.bats
+# (a call site planted under each root must be reported).
 # "root|sentinel" pairs (bash 3.2 has no associative arrays).
 forge_walk_roots=(
   "scripts|scripts/validate-config.sh"
@@ -2266,16 +2270,37 @@ forge_walk_roots=(
   ".github/workflows|.github/workflows/ci.yml"
 )
 forge_walk_dirs=()
-forge_walk_sentinels=" "
+forge_walk_list=""
+forge_walk_hit=()
 for r in "${forge_walk_roots[@]}"; do
   forge_walk_dirs+=("${r%%|*}")
-  forge_walk_sentinels="${forge_walk_sentinels}${r#*|} "
+  forge_walk_list="${forge_walk_list:+$forge_walk_list }${r#*|}"
+  forge_walk_hit+=(0)
 done
+# find writes the file list to a temp file and its errors to a variable, so its
+# exit status is its own (a process substitution's status is lost) and nothing
+# it reports is discarded.
+forge_walk_err=""
+forge_walk_rc=0
+if ! forge_walk_files="$(mktemp)"; then
+  echo "FAIL: could not make a temp file for the code-host-access walk; the scan below scanned nothing"
+  forge_walk_files=/dev/null
+  forge_walk_rc=1
+else
+  forge_walk_err="$(find "${forge_walk_dirs[@]}" -type f \
+    \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>&1 >"$forge_walk_files")" \
+    || forge_walk_rc=$?
+fi
 forge_walk_n=0
-forge_walk_seen=" "
 while IFS= read -r -d '' f; do
   forge_walk_n=$((forge_walk_n + 1))
-  case "$forge_walk_sentinels" in *" $f "*) forge_walk_seen="${forge_walk_seen}${f} " ;; esac
+  # Exact comparison per root: a substring match against a joined list could be
+  # satisfied by a path that merely contains a sentinel's name.
+  forge_walk_i=0
+  for r in "${forge_walk_roots[@]}"; do
+    [ "$f" = "${r#*|}" ] && forge_walk_hit[forge_walk_i]=1
+    forge_walk_i=$((forge_walk_i + 1))
+  done
   case "$f" in
     scripts/forge/*) continue ;;                # the adapters ARE the sanctioned route
     scripts/boards/*) continue ;;               # the BOARD port's own adapters: work-item access, a different sanctioned boundary
@@ -2307,26 +2332,28 @@ while IFS= read -r -d '' f; do
     grep -nE "$forge_access_re" "$f" | sed 's/^/      /'
     forge_access=1
   fi
-done < <(find "${forge_walk_dirs[@]}" -type f \
-           \( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 2>/dev/null)
+done <"$forge_walk_files"
+[ "$forge_walk_files" = /dev/null ] || rm -f "$forge_walk_files"
+if [ "$forge_walk_rc" -ne 0 ] || [ -n "$forge_walk_err" ]; then
+  echo "FAIL: the code-host-access walk's find exited $forge_walk_rc, reporting any errors below — part of a root went unscanned, so a clean scan above is not a scan of the tree"
+  [ -n "$forge_walk_err" ] && printf '%s\n' "$forge_walk_err" | sed 's/^/      /'
+  forge_access=1
+fi
 forge_walk_missing=""
-forge_walk_list="${forge_walk_sentinels# }"
-forge_walk_list="${forge_walk_list% }"
+forge_walk_i=0
 for r in "${forge_walk_roots[@]}"; do
   case "${r#*|}" in
-    "${r%%|*}"/*) ;;
-    *) forge_walk_missing="${forge_walk_missing} ${r#*|} (not under its root ${r%%|*})"; continue ;;
+    "${r%%|*}"/*)
+      [ "${forge_walk_hit[forge_walk_i]}" -eq 1 ] || forge_walk_missing="${forge_walk_missing} ${r#*|}" ;;
+    *) forge_walk_missing="${forge_walk_missing} ${r#*|} (not under its root ${r%%|*})" ;;
   esac
-  case "$forge_walk_seen" in
-    *" ${r#*|} "*) ;;
-    *) forge_walk_missing="${forge_walk_missing} ${r#*|}" ;;
-  esac
+  forge_walk_i=$((forge_walk_i + 1))
 done
-if [ -z "$forge_walk_missing" ]; then
-  echo "ok:   the code-host-access walk visited $forge_walk_n files, a known file in each of its ${#forge_walk_roots[@]} roots among them (${forge_walk_list}), so a clean scan above is a scan of the tree"
-else
+if [ -n "$forge_walk_missing" ]; then
   echo "FAIL: the code-host-access walk visited $forge_walk_n files and did not reach:${forge_walk_missing} — a clean scan above did not scan every root"
   forge_access=1
+elif [ "$forge_walk_rc" -eq 0 ] && [ -z "$forge_walk_err" ]; then
+  echo "ok:   the code-host-access walk visited $forge_walk_n files without a find error, a known file in each of its ${#forge_walk_roots[@]} roots among them (${forge_walk_list}), so a clean scan above is a scan of the tree"
 fi
 if [ "${#forge_access_allow[@]}" -gt 0 ]; then
   for a in "${forge_access_allow[@]}"; do
