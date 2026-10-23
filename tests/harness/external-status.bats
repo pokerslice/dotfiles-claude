@@ -64,7 +64,7 @@ setup() {
   # Never inherit a developer's board or forge selection, coordinates or state.
   unset AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID AZURE_DEVOPS_EXT_PAT AZDO_DISABLE_AAD \
         BOARD_DRY_RUN BOARD_PROFILE BOARD_PLATFORM BOARD_CONFIG MOCK_BOARD_STATE \
-        FORGE_CONFIG FORGE_PLATFORM FORGE_GITHUB_OWNER FORGE_GITHUB_REPO \
+        FORGE_CONFIG FORGE_PLATFORM FORGE_GITHUB_OWNER FORGE_GITHUB_REPO FORGE_MOCK_STATE \
         GITHUB_OWNER GITHUB_REPO GH_TOKEN GITHUB_TOKEN \
         GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
   export MOCK_BOARD_STATE="${T}/mock-board.json"
@@ -652,10 +652,12 @@ mock_forge_state() {
 
 @test "AB800: a mock-forge project reads its pull requests through the real forge port, and its state file is never written" {
   port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
-  printf 'FORGE_PLATFORM=mock\nFORGE_MOCK_STATE=%s\n' "${T}/mock-forge.json" >"${R}/forge.env"
+  # The state file outside the repository, named from the environment (the
+  # operator's own choice; forge.env may only name one inside the repository).
+  printf 'FORGE_PLATFORM=mock\n' >"${R}/forge.env"
   mock_forge_state "${T}/mock-forge.json"
   cp "${T}/mock-forge.json" "${T}/mock-forge.before"
-  EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+  FORGE_MOCK_STATE="${T}/mock-forge.json" EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
   jq -e '.forge.platform == "mock" and .forge.repo_url == null and .forge.note == null
@@ -694,6 +696,26 @@ mock_forge_state() {
   [ "$status" -eq 0 ]
   jq -e '.forge.note == null and [.open_prs[].number] == [3]' "$SNAP"
   cmp "${R}/state/forge.json" "${T}/state.before"
+}
+
+@test "AB800: a mock state file forge.env names outside the repository is not read" {
+  port create_item "$WIT_EPIC" "An epic" --field "State=New" >/dev/null
+  mock_forge_state "${T}/outside.json"
+  ln -s "${T}/outside.json" "${R}/link.json"
+  # An absolute path elsewhere, a relative one that climbs out, and a symbolic
+  # link in the tree that points out of it: each is a note, and no PR is read.
+  for named in "${T}/outside.json" "../outside.json" "link.json"; do
+    printf 'FORGE_PLATFORM=mock\nFORGE_MOCK_STATE=%s\n' "$named" >"${R}/forge.env"
+    EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+    [ "$status" -eq 0 ] || { echo "'$named' answered $status: $stderr"; return 1; }
+    jq -e '.forge.note | test("not a file inside the repository")' "$SNAP" >/dev/null || { echo "'$named' was read"; return 1; }
+    jq -e '.merged_prs == [] and .open_prs == []' "$SNAP" >/dev/null || { echo "'$named' gave PRs"; return 1; }
+  done
+  # Control: the same file named from the environment is read.
+  printf 'FORGE_PLATFORM=mock\n' >"${R}/forge.env"
+  FORGE_MOCK_STATE="${T}/outside.json" EXTERNAL_STATUS_FORGE="${REPO_ROOT}/scripts/forge/port.sh" collect
+  [ "$status" -eq 0 ]
+  jq -e '.forge.note == null and [.open_prs[].number] == [3]' "$SNAP"
 }
 
 @test "AB800: the collector calls no vendor CLI: no gh call site and no gh override" {

@@ -534,10 +534,25 @@ else
   # environment or forge.env, relative to the repository it runs in; else the
   # repository's .claude/mock-forge.json), and when there is none, no PRs are
   # read (a note) rather than one created.
+  # A path COMMITTED in forge.env must resolve inside the repository: the
+  # collector copies the file and reads it, so a forge.env naming ../../x, an
+  # absolute path elsewhere, or a symbolic link out of the tree is a note (no PRs
+  # read), not a read of whatever file it names. A path from the ENVIRONMENT is
+  # the operator's own choice, and may be anywhere.
   if [ "$forge_platform" = mock ] || [ "$forge_dir/$forge_platform.sh" -ef "$forge_dir/mock.sh" ]; then
     mock_state="${ffields[3]:-.claude/mock-forge.json}"
     case "$mock_state" in /*) ;; *) mock_state="$top/$mock_state" ;; esac
-    if [ ! -f "$mock_state" ]; then
+    mock_inside=1
+    if [ -z "${FORGE_MOCK_STATE:-}" ] && { [ -e "$mock_state" ] || [ -L "$mock_state" ]; }; then
+      mock_real=""
+      if [ ! -L "$mock_state" ]; then
+        mock_real="$(cd -P -- "$(dirname -- "$mock_state")" 2>/dev/null && pwd -P)" || mock_real=""
+      fi
+      case "$mock_real/" in "$top"/*) ;; *) mock_inside=0 ;; esac
+    fi
+    if [ "$mock_inside" -ne 1 ]; then
+      forge_note="the mock forge's state file named by forge.env is not a file inside the repository: pull requests were not read"
+    elif [ ! -f "$mock_state" ]; then
       forge_note="the mock forge has no state file: pull requests were not read"
     else
       cp -- "$mock_state" "$work/mock-forge.json" || die 65 "the mock forge's state file could not be copied: $mock_state"

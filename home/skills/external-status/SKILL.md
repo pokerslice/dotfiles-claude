@@ -121,6 +121,9 @@ What the snapshot holds:
   port, or a forge that cannot list proposals (above), no PRs are read and the page
   says so. A mock forge is read from a private copy of its state file, never the
   file itself (its reads write a call log), and one with no state file is a note.
+  A state file `forge.env` names must be a file inside the repository (not a path
+  out of it, and not a symbolic link); otherwise it is a note and no PRs are read.
+  A `FORGE_MOCK_STATE` set in the environment may name any file.
 - The links' bases: `forge.repo_url` (from `forge.env`), and `board.item_url_base`
   (Azure DevOps or GitHub boards; `null` on the mock board). Where a base is `null`,
   or does not start with `https://`, ids render as plain text.
