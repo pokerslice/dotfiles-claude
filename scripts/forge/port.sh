@@ -138,21 +138,36 @@ _forge_unsupported() {
   return 2
 }
 
-# _forge_require_adapter — the reserved "not supported on this platform" outcome.
-# An adapter that leaves _adapter_<op> out on purpose says why in
-# _adapter_declines_<op>, whose lines are printed under the error.
+# _forge_require_adapter — an operation's adapter function, or the reserved
+# "not supported on this platform" outcome: but ONLY for an operation the
+# adapter DECLINES. An adapter that leaves _adapter_<op> out on purpose says why
+# in _adapter_declines_<op>, whose lines are printed under the error, and the
+# port answers exit 2 with its line. A function that is simply missing, with no
+# declaration, is an adapter defect (a typo, a forgotten operation), and is
+# reported as a failure (exit 1) — never as the outcome a caller may treat as
+# harmless.
 _forge_require_adapter() {
   local fn="$1" decline
-  if ! declare -F "$fn" >/dev/null; then
+  declare -F "$fn" >/dev/null && return 0
+  decline="_adapter_declines_${fn#_adapter_}"
+  if declare -F "$decline" >/dev/null; then
     echo "ERROR: Adapter '${FORGE_PLATFORM}' does not implement ${fn} — not supported on this platform" >&2
-    decline="_adapter_declines_${fn#_adapter_}"
-    if declare -F "$decline" >/dev/null; then
-      "$decline" >&2 || true
-    fi
+    "$decline" >&2 || true
     _forge_unsupported
     return 2
   fi
-  return 0
+  echo "ERROR: Adapter '${FORGE_PLATFORM}' does not implement ${fn} and does not decline it (${decline})." >&2
+  echo "       An operation an adapter omits without declaring why is an adapter defect, not 'not supported'." >&2
+  return 1
+}
+
+# _forge_require_hook — a REQUIRED adapter hook (docs/forge-port.md § Adapter
+# requirements): there is no declining one, so a missing hook is a failure
+# whatever the adapter declares.
+_forge_require_hook() {
+  declare -F "$1" >/dev/null && return 0
+  echo "ERROR: Adapter '${FORGE_PLATFORM}' does not define the required hook $1 — an adapter defect." >&2
+  return 1
 }
 
 # _forge_adapter_rc <fn> <rc> — an adapter's exit status, as the port answers it.
@@ -167,6 +182,64 @@ _forge_adapter_rc() {
     return 1
   fi
   return "$rc"
+}
+
+# _forge_run <dest|-> <fn> [args...] — call <fn> with ERREXIT IN FORCE.
+#
+# Adapters are written for `set -e`: a command whose failure they do not check
+# stops the operation. A function called on the left of `||` or `&&`, in an
+# `if` condition, or after `!` runs with errexit OFF for its whole body, and bash
+# offers no way to turn it back on from inside — `set -e` in that body, or in a
+# subshell under it, is ignored too. So the port never calls an adapter like
+# that: it calls it here, as a plain statement, in a subshell (or command
+# substitution) that sets -e itself, and reads the status afterwards. An
+# unchecked failure inside the adapter then ends the adapter, and the operation
+# fails, instead of the adapter carrying on and returning whatever its last
+# command did — success, with nothing performed.
+#
+# The subshell starts with no EXIT/INT/TERM handler. Bash shows a subshell its
+# parent's handlers in `trap -p`, so an adapter that composes its own handler
+# with the existing one (the mock's landing lock does) would otherwise install
+# the CALLER's cleanup in the subshell and run it when the adapter returned.
+#
+# Always returns 0, so it is called as a plain statement; <fn>'s exit status is
+# left in _FORGE_RC. dest "-" passes <fn>'s stdout through; any other dest is the
+# name of a variable that receives it.
+#
+# The guarantee holds as far as the chain of calls above it is plain too: the
+# CLI is (port.sh dispatches the operation as a plain statement), and so is
+# every call the port makes to itself. A caller that sources port.sh and calls an
+# operation in a ||/&&/if/! context has switched errexit off beneath that call,
+# adapters included, and nothing below can undo it.
+_FORGE_RC=0
+_forge_run() {
+  local _fr_dest="$1" _fr_fn="$2" _fr_out="" _fr_e=0
+  shift 2
+  case $- in *e*) _fr_e=1 ;; esac
+  set +e
+  if [ "$_fr_dest" = "-" ]; then
+    ( trap - EXIT INT TERM; set -e; "$_fr_fn" "$@" )
+    _FORGE_RC=$?
+  else
+    _fr_out="$(trap - EXIT INT TERM; set -e; "$_fr_fn" "$@")"
+    _FORGE_RC=$?
+    printf -v "$_fr_dest" '%s' "$_fr_out"
+  fi
+  [ "$_fr_e" -eq 0 ] || set -e
+  return 0
+}
+
+# _forge_adapter <dest|-> <fn> [args...] — _forge_run for an ADAPTER function:
+# its status, as the port answers it (_forge_adapter_rc), in _FORGE_RC. Every
+# adapter call in this file goes through here, except the two that are
+# predicates (_adapter_is_nowrite, whose status IS its answer) and the decline
+# reason (printed, never acted on).
+_forge_adapter() {
+  _forge_run "$@"
+  if [ "$_FORGE_RC" -ne 0 ]; then
+    _forge_adapter_rc "$2" "$_FORGE_RC" || _FORGE_RC=$?
+  fi
+  return 0
 }
 
 # -----------------------------------------------------------------------------
@@ -192,7 +265,8 @@ create_branch() {
     return 64
   fi
   _forge_require_adapter _adapter_create_branch || return $?
-  _adapter_create_branch "$name" "$from" || _forge_adapter_rc _adapter_create_branch $?
+  _forge_adapter - _adapter_create_branch "$name" "$from"
+  return "$_FORGE_RC"
 }
 
 # propose_change <branch> --base <b> --title <t> --body-file <f>
@@ -237,7 +311,8 @@ propose_change() {
     return 64
   fi
   _forge_require_adapter _adapter_propose_change || return $?
-  _adapter_propose_change "$branch" "$base" "$title" "$body_file" || _forge_adapter_rc _adapter_propose_change $?
+  _forge_adapter - _adapter_propose_change "$branch" "$base" "$title" "$body_file"
+  return "$_FORGE_RC"
 }
 
 # get_proposal <id> — proposal record in the contract's vocabulary (JSON)
@@ -246,7 +321,8 @@ get_proposal() {
     echo "usage: get_proposal <id>" >&2; return 64
   fi
   _forge_require_adapter _adapter_get_proposal || return $?
-  _adapter_get_proposal "$1" || _forge_adapter_rc _adapter_get_proposal $?
+  _forge_adapter - _adapter_get_proposal "$1"
+  return "$_FORGE_RC"
 }
 
 # get_checks <id> — check results in the contract's vocabulary (JSON)
@@ -255,7 +331,8 @@ get_checks() {
     echo "usage: get_checks <id>" >&2; return 64
   fi
   _forge_require_adapter _adapter_get_checks || return $?
-  _adapter_get_checks "$1" || _forge_adapter_rc _adapter_get_checks $?
+  _forge_adapter - _adapter_get_checks "$1"
+  return "$_FORGE_RC"
 }
 
 # get_reviews <id> — review verdicts in the contract's vocabulary (JSON)
@@ -264,7 +341,8 @@ get_reviews() {
     echo "usage: get_reviews <id>" >&2; return 64
   fi
   _forge_require_adapter _adapter_get_reviews || return $?
-  _adapter_get_reviews "$1" || _forge_adapter_rc _adapter_get_reviews $?
+  _forge_adapter - _adapter_get_reviews "$1"
+  return "$_FORGE_RC"
 }
 
 # _forge_one_verdict <vocabulary> — the .verdict of an adapter's answer on
@@ -371,45 +449,64 @@ list_proposals() {
   fi
   _forge_require_adapter _adapter_list_proposals || return $?
 
-  local out rc=0 doc
-  out="$(_adapter_list_proposals "$state" "$since" "$limit" "$with_checks")" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    _forge_adapter_rc _adapter_list_proposals "$rc"
-    return $?
-  fi
+  local out="" doc="" why=""
+  _forge_adapter out _adapter_list_proposals "$state" "$since" "$limit" "$with_checks"
+  [ "$_FORGE_RC" -eq 0 ] || return "$_FORGE_RC"
   # Slurped: an empty answer, or two documents one after the other, is not ONE
-  # list, and is refused like any other malformed answer.
+  # list, and is refused like any other malformed answer. The answer is either
+  # {"ok": <the port's document>} or {"bad": <what is wrong, and with which
+  # proposal>}, so the refusal can name the record and the field that failed.
   # shellcheck disable=SC2016  # jq source; $state, $limit and $wc are jq's
-  if ! doc="$(jq -s --arg state "$state" --argjson limit "$limit" --argjson wc "$with_checks" "${_FORGE_CHECKS_VERDICT_JQ}"'
+  if ! doc="$(jq -s -c --arg state "$state" --argjson limit "$limit" --argjson wc "$with_checks" "${_FORGE_CHECKS_VERDICT_JQ}"'
       def timestamp: type == "string"
         and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z");
-      if length != 1 then error("not one document") else .[0] end
-      | if type == "object" and (.truncated | type) == "boolean" and (.proposals | type) == "array"
-         and (.proposals | length) <= $limit
-         and all(.proposals[];
-               type == "object"
-               and (.number | type) == "number" and .number > 0 and (.number | floor) == .number
-               and (.is_cross_repository | type) == "boolean"
-               and (.updated_at == null or (.updated_at | timestamp))
-               and (if $state == "merged" then (.merged_at | timestamp) else .merged_at == null end)
-               and (if $wc == 1
-                    then (.check_runs | type) == "array"
-                         and all(.check_runs[]; type == "object"
-                               and (.verdict | IN("passing", "failing", "pending", "skipped")))
-                    else .check_runs == null end))
-      then {state: $state, truncated,
-            proposals: [.proposals[] | {number, title: ((.title // "") | tostring), url: ((.url // "") | tostring),
-                                        merged_at, updated_at, head_ref: ((.head_ref // "") | tostring),
-                                        is_cross_repository,
-                                        checks: (if $wc == 1 then (.check_runs | forge_checks_verdict) else null end)}]}
-      else error("malformed") end' <<<"$out" 2>/dev/null)"; then
-    echo "ERROR: adapter '${FORGE_PLATFORM}' answered list_proposals with a document that is not the contract's shape" >&2
+      def problems:
+        if type != "object" then ["not an object"] else
+          [ (if (.number | type) == "number" and .number > 0 and (.number | floor) == .number
+             then empty else "number" end),
+            (if (.is_cross_repository | type) == "boolean" then empty else "is_cross_repository" end),
+            (if .updated_at == null or (.updated_at | timestamp) then empty else "updated_at" end),
+            (if $state == "merged"
+             then (if (.merged_at | timestamp) then empty else "merged_at (a merged proposal needs a UTC timestamp)" end)
+             else (if .merged_at == null then empty else "merged_at (null on an open proposal)" end) end),
+            (if $wc == 1
+             then (if (.check_runs | type) == "array"
+                      and all(.check_runs[]; type == "object"
+                            and (.verdict | IN("passing", "failing", "pending", "skipped")))
+                   then empty else "check_runs" end)
+             else (if .check_runs == null then empty else "check_runs (null under --no-checks)" end) end) ]
+        end;
+      if length != 1 then {bad: "the answer is \(length) documents, not one"} else .[0]
+      | if type != "object" or (.truncated | type) != "boolean" or (.proposals | type) != "array"
+        then {bad: "the answer is not one object with a boolean truncated and a proposals array"}
+        elif (.proposals | length) > $limit
+        then {bad: "the answer holds \(.proposals | length) proposals, more than --limit \($limit)"}
+        else ([.proposals | to_entries[] | {key, value, p: (.value | problems)} | select(.p | length > 0)] | first) as $b
+        | if $b != null
+          then {bad: ("proposal "
+                      + (if ($b.value | type) == "object" and ($b.value.number | type) == "number"
+                         then "number \($b.value.number)" else "at index \($b.key)" end)
+                      + " fails: " + ($b.p | join(", ")))}
+          else {ok: {state: $state, truncated,
+                     proposals: [.proposals[] | {number, title: ((.title // "") | tostring), url: ((.url // "") | tostring),
+                                                 merged_at, updated_at, head_ref: ((.head_ref // "") | tostring),
+                                                 is_cross_repository,
+                                                 checks: (if $wc == 1 then (.check_runs | forge_checks_verdict) else null end)}]}}
+          end
+        end
+      end' <<<"$out" 2>/dev/null)"; then
+    why="the answer is not JSON"
+  elif [ "$(jq -r 'has("ok")' <<<"$doc")" != "true" ]; then
+    why="$(jq -r '.bad' <<<"$doc")"
+  fi
+  if [ -n "$why" ]; then
+    echo "ERROR: adapter '${FORGE_PLATFORM}' answered list_proposals with a document that is not the contract's shape: ${why}" >&2
     echo "       (ONE object with a boolean 'truncated' and at most --limit proposals, each with an integer number," >&2
     echo "        a boolean is_cross_repository, merged_at a UTC timestamp on a merged proposal and null on an open one," >&2
     echo "        updated_at a UTC timestamp or null, and check_runs in the contract's verdict vocabulary — null under --no-checks)." >&2
     return 1
   fi
-  printf '%s\n' "$doc"
+  jq '.ok' <<<"$doc"
 }
 
 # get_capability <key> | --all
@@ -429,7 +526,8 @@ get_capability() {
     local first=1
     for k in $_FORGE_CAPABILITY_KEYS; do
       v=""
-      v="$(_forge_capability_answer "$k")" || rc=$?
+      _forge_run v _forge_capability_answer "$k"
+      rc=$_FORGE_RC
       [ "$rc" -ne 0 ] && return "$rc"
       [ "$first" -eq 1 ] || out="${out},"
       out="${out}\"${k}\":${v}"
@@ -457,8 +555,9 @@ get_capability() {
 # "not true" and silently degraded the gate instead of failing it.
 _forge_capability_answer() {
   local key="$1" v rc=0
-  v="$(_adapter_get_capability "$key")" || rc=$?
-  if [ "$rc" -ne 0 ]; then _forge_adapter_rc _adapter_get_capability "$rc"; return $?; fi
+  _forge_adapter v _adapter_get_capability "$key"
+  rc=$_FORGE_RC
+  [ "$rc" -eq 0 ] || return "$rc"
   case "$v" in
     true|false) ;;
     *) echo "ERROR: adapter '${FORGE_PLATFORM}' answered '$v' for capability '$key' (expected true/false)" >&2
@@ -471,8 +570,9 @@ _forge_capability_answer() {
 get_auth_capability() {
   _forge_require_adapter _adapter_get_auth_capability || return $?
   local v rc=0
-  v="$(_adapter_get_auth_capability)" || rc=$?
-  if [ "$rc" -ne 0 ]; then _forge_adapter_rc _adapter_get_auth_capability "$rc"; return $?; fi
+  _forge_adapter v _adapter_get_auth_capability
+  rc=$_FORGE_RC
+  [ "$rc" -eq 0 ] || return "$rc"
   case "$v" in
     federated|user-session|token-fallback) ;;
     *) echo "ERROR: adapter '${FORGE_PLATFORM}' declared auth capability '$v', which is not one of federated|user-session|token-fallback" >&2
@@ -488,8 +588,9 @@ get_auth_capability() {
 get_required_authority() {
   _forge_require_adapter _adapter_get_required_authority || return $?
   local out rc=0
-  out="$(_adapter_get_required_authority)" || rc=$?
-  if [ "$rc" -ne 0 ]; then _forge_adapter_rc _adapter_get_required_authority "$rc"; return $?; fi
+  _forge_adapter out _adapter_get_required_authority
+  rc=$_FORGE_RC
+  [ "$rc" -eq 0 ] || return "$rc"
   if [ -z "$out" ]; then
     echo "ERROR: adapter '${FORGE_PLATFORM}' declared no least-authority set" >&2
     return 1
@@ -557,12 +658,13 @@ land_proposal() {
   # back into the bug above — a missing obligation must fail loudly, not
   # degrade quietly. The conformance suite enumerates the required hooks from
   # the contract and asserts every adapter defines them.
-  _forge_require_adapter _adapter_is_nowrite || return $?
+  _forge_require_hook _adapter_is_nowrite || return $?
   if _adapter_is_nowrite; then
     local nowrite_requested="land"
     [ "$enqueue" -eq 1 ] && nowrite_requested="enqueue"
     _forge_announce "no-write mode: capabilities were not resolved and nothing will be landed"
-    _adapter_land_proposal "$id" "$strategy" "$enqueue" || { _forge_adapter_rc _adapter_land_proposal $?; return $?; }
+    _forge_adapter - _adapter_land_proposal "$id" "$strategy" "$enqueue"
+    [ "$_FORGE_RC" -eq 0 ] || return "$_FORGE_RC"
     printf '{"id":"%s","outcome":"dry-run","strategy":"%s","requested":"%s","substituted":false}\n' \
       "$id" "$strategy" "$nowrite_requested"
     return 0
@@ -576,7 +678,10 @@ land_proposal() {
   # waved through on main's protection. Enforcement is a property of a branch,
   # so it is asked about the branch being landed onto.
   local prop_json prc=0 target=""
-  prop_json="$(get_proposal "$id")" || prc=$?
+  # The port's own reads, called as plain statements so the adapter calls
+  # beneath them keep errexit (_forge_run).
+  _forge_run prop_json get_proposal "$id"
+  prc=$_FORGE_RC
   if [ "$prc" -ne 0 ]; then
     echo "ERROR: refusing to land proposal ${id}: the proposal could not be read." >&2
     echo "       Nothing about its state is known, so nothing about it is safe to assume." >&2
@@ -591,10 +696,11 @@ land_proposal() {
     return 3
   fi
 
-  _forge_require_adapter _adapter_enforcement_for_branch || return $?
+  _forge_require_hook _adapter_enforcement_for_branch || return $?
   local enforced="false"
-  enforced="$(_adapter_enforcement_for_branch "$target")" || rc=$?
-  if [ "$rc" -ne 0 ]; then _forge_adapter_rc _adapter_enforcement_for_branch "$rc"; return $?; fi
+  _forge_adapter enforced _adapter_enforcement_for_branch "$target"
+  rc=$_FORGE_RC
+  [ "$rc" -eq 0 ] || return "$rc"
   case "$enforced" in
     true|false) ;;
     *) echo "ERROR: adapter '${FORGE_PLATFORM}' answered '$enforced' for enforcement on '${target}' (expected true/false)" >&2
@@ -604,12 +710,14 @@ land_proposal() {
   local check_verdict="unreadable" review_verdict="unreadable"
   local blocked_checks="" blocked_reviews=""
   local checks_json reviews_json crc=0 rrc=0
-  checks_json="$(get_checks "$id")" || crc=$?
+  _forge_run checks_json get_checks "$id"
+  crc=$_FORGE_RC
   # Exactly one document with a verdict in the contract's vocabulary, else
   # "unreadable" (a refusal): an empty answer, or "passing" and "failing" on two
   # lines, used to match no case below and so blocked nothing.
   [ "$crc" -eq 0 ] && check_verdict="$(_forge_one_verdict "passing failing pending none" <<<"$checks_json")"
-  reviews_json="$(get_reviews "$id")" || rrc=$?
+  _forge_run reviews_json get_reviews "$id"
+  rrc=$_FORGE_RC
   [ "$rrc" -eq 0 ] && review_verdict="$(_forge_one_verdict "approved changes_requested pending none" <<<"$reviews_json")"
 
   # Two separate verdicts, because only ONE of them is something a
@@ -669,11 +777,13 @@ land_proposal() {
   want="strategy_${strategy}"
   if [ "$strategy" = "squash" ]; then other="rebase"; else other="squash"; fi
 
-  declared="$(get_capability "$want")" || rc=$?
+  _forge_run declared get_capability "$want"
+  rc=$_FORGE_RC
   [ "$rc" -ne 0 ] && return "$rc"
   if [ "$declared" != "true" ]; then
     local alt_declared
-    alt_declared="$(get_capability "strategy_${other}")" || rc=$?
+    _forge_run alt_declared get_capability "strategy_${other}"
+    rc=$_FORGE_RC
     [ "$rc" -ne 0 ] && return "$rc"
     if [ "$alt_declared" = "true" ]; then
       _forge_announce "'$strategy' is not a declared strategy here; using declared alternative '$other'"
@@ -691,7 +801,8 @@ land_proposal() {
   if [ "$enqueue" -eq 1 ]; then
     requested_outcome="enqueue"
     local queue
-    queue="$(get_capability native_merge_queue)" || rc=$?
+    _forge_run queue get_capability native_merge_queue
+    rc=$_FORGE_RC
     [ "$rc" -ne 0 ] && return "$rc"
     if [ "$queue" = "true" ]; then
       outcome="enqueued"
@@ -702,7 +813,8 @@ land_proposal() {
     fi
   fi
 
-  _adapter_land_proposal "$id" "$strategy" "$enqueue" || { _forge_adapter_rc _adapter_land_proposal $?; return $?; }
+  _forge_adapter - _adapter_land_proposal "$id" "$strategy" "$enqueue"
+  [ "$_FORGE_RC" -eq 0 ] || return "$_FORGE_RC"
   # 'requested' is the landing route the caller asked for (land|enqueue);
   # 'strategy' is the one actually used. Either may differ from the request
   # when a declared alternative was substituted — hence 'substituted'.

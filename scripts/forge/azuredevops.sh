@@ -297,7 +297,7 @@ _adapter_propose_change() {
   # exact) would not be the same text. jq --rawfile preserves the file verbatim,
   # and this is the same --in-file path the completion below already uses.
   local body rc=0 out
-  body="$(mktemp)"
+  body="$(mktemp)" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
   if ! jq -n --rawfile d "$body_file" --arg t "$title" \
         --arg s "refs/heads/${branch}" --arg g "refs/heads/${base}" \
         '{sourceRefName:$s, targetRefName:$g, title:$t, description:$d}' >"$body"; then
@@ -433,12 +433,14 @@ _adapter_land_proposal() {
     return 0
   fi
   if [ "$enqueue" = "1" ]; then
-    # Reserved outcome, not a failure: Azure DevOps has no merge queue to join.
-    # Unreachable through the port (native_merge_queue resolves false, so the
-    # port substitutes a direct land), but an adapter must answer honestly when
-    # called directly.
-    echo "ERROR: Azure DevOps Repos offers no merge queue to enqueue into — not supported on this platform" >&2
-    return 2
+    # Azure DevOps has no merge queue to join. Unreachable through the port
+    # (native_merge_queue resolves false, so the port substitutes a direct
+    # land), but called directly the adapter answers honestly: a failure (1).
+    # Not 2 — that is the port's answer alone, and an adapter declines a whole
+    # operation by declaration, which an enqueue (a flag of land_proposal) is
+    # not (docs/forge-port.md § Exit vocabulary).
+    echo "ERROR: Azure DevOps Repos offers no merge queue to enqueue into; nothing was landed" >&2
+    return 1
   fi
   # The completion below is repo-scoped by its route parameters while the reads
   # are org-scoped, so confirm the id really belongs to the configured
@@ -455,9 +457,13 @@ _adapter_land_proposal() {
   # Completing through the REST resource states the strategy exactly, so the
   # port never reports "landed with rebase" over a merge commit.
   local body rc=0 out
-  body="$(mktemp)"
-  jq -n --arg ms "$merge_strategy" \
-    '{status:"completed", completionOptions:{mergeStrategy:$ms, deleteSourceBranch:false}}' >"$body"
+  body="$(mktemp)" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
+  if ! jq -n --arg ms "$merge_strategy" \
+        '{status:"completed", completionOptions:{mergeStrategy:$ms, deleteSourceBranch:false}}' >"$body"; then
+    rm -f "$body"
+    echo "ERROR: could not build the completion request body for proposal $id" >&2
+    return 1
+  fi
   out="$(az devops invoke --area git --resource pullrequests \
           --route-parameters project="$FORGE_AZDO_PROJECT" \
             repositoryId="$FORGE_AZDO_REPO" pullRequestId="$id" \

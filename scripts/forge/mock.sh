@@ -121,7 +121,7 @@ _mock_update() {
   local filter="$1"; shift
   local f tmp
   f="$(_mock_state_path)"
-  tmp="$(mktemp)"
+  tmp="$(mktemp)" || { echo "ERROR: mock forge state update could not create a temporary file" >&2; return 1; }
   if jq "$@" "$filter" "$f" >"$tmp"; then
     mv "$tmp" "$f"
     return 0
@@ -356,6 +356,12 @@ _mockapi_proposal() {
 # A record a test seeds into .proposals carries the fields this reads: id,
 # title, url, source_branch, state, merged_at, updated_at, is_cross_repository
 # and checks.
+# A merged record with no merged_at (a state file written before contract 1.3.0,
+# when landing did not record the date) is passed on as it is: the simulated
+# platform never recorded when it merged, and the mock does not invent a date.
+# The port then refuses the list, naming the proposal and merged_at. Under
+# --merged-since such a record is outside every window (the date it is compared
+# by is unknown), so it is not listed.
 _mockapi_list_proposals() {
   _mockapi_auth || return $?
   local state="$1" since="$2" limit="$3"
@@ -537,7 +543,7 @@ _mockapi_land_locked() {
   # in the platform's queue, and a simulated platform that advanced the branch
   # on enqueue would be claiming a merge that has not happened.
   if [ "$enqueue" != "1" ] && [ -n "$landing_target" ]; then
-    _mockapi_advance_branch "$landing_target"
+    _mockapi_advance_branch "$landing_target" || return 1
   fi
   # Test knob (AB#625): simulate a land INTERRUPTED after the platform completed the
   # merge — a killed/timed-out integrate (AB#622). The merge above is real; return
@@ -576,7 +582,8 @@ _adapter_propose_change() {
     echo "DRYRUN-PROPOSAL"
     return 0
   fi
-  local body; body="$(cat "$body_file")"
+  local body
+  body="$(cat "$body_file")" || { echo "ERROR: could not read the proposal body: $body_file" >&2; return 1; }
   _mockapi_propose_change "$branch" "$base" "$title" "$body"
 }
 

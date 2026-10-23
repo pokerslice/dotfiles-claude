@@ -206,6 +206,10 @@ merely came back from inside an adapter proves nothing about the platform:
 - An adapter declines an operation by **declaring** it — omitting
   `_adapter_<op>` and defining `_adapter_declines_<op>`, which prints the reason
   — never by returning 2. The port prints that reason under its own error.
+  Only a declared decline gets exit 2: an `_adapter_<op>` that is simply
+  missing, with no declaration, is an adapter defect (a typo, a forgotten
+  operation) and the port reports it as a failure (exit `1`). A required
+  adapter hook cannot be declined at all.
 - Every exit 2 the port answers comes with this exact line on stderr:
 
   ```
@@ -216,14 +220,33 @@ merely came back from inside an adapter proves nothing about the platform:
   for that line. An exit 2 without it — a syntax error in the port, say — is a
   failure like any other.
 - An adapter function that ends with exit 2 is reported by the port as a
-  failure (exit `1`), with a line saying so.
+  failure (exit `1`), with a line saying so. So is a request an adapter cannot
+  serve within an operation it implements (Azure DevOps called directly with
+  `--enqueue`, say): a failure, never 2.
+
+**An adapter runs with errexit in force.** Adapters are written for
+`set -euo pipefail`, so a command whose failure an adapter does not check ends
+the adapter, and the operation fails — it does not carry on and return whatever
+its last command did, which could be success with nothing performed. The port
+guarantees this by calling every adapter function as a plain statement, in a
+subshell that sets `-e` itself, and reading the status afterwards (bash turns
+errexit off for the whole body of a function called on the left of `||`/`&&`,
+in an `if` condition or after `!`, and nothing inside can turn it back on). The
+guarantee covers the CLI and every call the port makes to itself; a caller that
+sources `port.sh` and calls an operation in one of those contexts switches
+errexit off beneath it, adapters included. The subshell starts with no
+`EXIT`/`INT`/`TERM` handler, so an adapter that installs its own handler
+composes it with nothing of its caller's. The two predicate hooks are the
+exception by nature — `_adapter_is_nowrite` answers by its status — and an
+adapter still checks the result of every write it makes.
 
 ## Operation set
 
 Every adapter exposes each operation below as a shell function named
-`_adapter_<operation>`, or omits it — in which case the dispatcher returns the
-reserved exit `2` (an adapter that omits one on purpose says why in
-`_adapter_declines_<operation>`; see § Exit vocabulary). The CLI form is:
+`_adapter_<operation>`, or declines it by defining
+`_adapter_declines_<operation>` instead — in which case the dispatcher returns
+the reserved exit `2`. An operation omitted without that declaration is a
+failure, not a decline (see § Exit vocabulary). The CLI form is:
 
 ```sh
 bash scripts/forge/port.sh <operation> [args...]
@@ -484,8 +507,10 @@ They are listed here rather than left implicit for a concrete reason: the port
 originally *probed* for `_adapter_is_nowrite` with `declare -F … &&`, so an
 adapter that simply lacked it silently skipped the no-write branch and fell
 back into the bug that branch exists to prevent. A missing obligation must fail
-loudly, so the port now requires them (exit `2` when absent) and the conformance
-suite enumerates this list and asserts every adapter defines each one.
+loudly, so the port now requires them (a failure, exit `1`, when absent —
+whatever the adapter declares, since a hook cannot be declined) and the
+conformance suite enumerates this list and asserts every adapter defines each
+one.
 
 <!-- adapter-hooks:begin -->
 
@@ -745,7 +770,8 @@ To add a platform adapter:
 2. Implement `_adapter_<operation>` for every operation in the operation set, or
    omit it deliberately, say why in `_adapter_declines_<operation>`, and accept
    the reserved exit `2` the port then answers. Never return 2 from an adapter
-   function: the port reports it as a failure.
+   function: the port reports it as a failure. An operation omitted without the
+   declaration is a failure too.
 3. Implement **every required adapter hook** (see that section). These are not
    optional and there is no graceful degradation: the port requires them and the
    conformance suite asserts them.
@@ -763,7 +789,7 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
-| 1.3.0 | Adds the read operation `list_proposals` (AB#800): open or merged proposals with the port-computed, advisory aggregate check verdict (`--no-checks` leaves it out), and a port-carried `truncated` flag; the port validates the adapter's document as exactly one. Implemented by `github` and `mock`; `azuredevops` declines it. Exit `2` becomes the port's answer only: it carries the `forge-port: not supported on this platform (exit 2)` line, adapters decline through `_adapter_declines_<op>`, and an adapter's own exit 2 is reported as a failure. The landing gate reads exactly one `get_proposal` / `get_checks` / `get_reviews` document with a verdict in the vocabulary, else refuses as unreadable. |
+| 1.3.0 | Adds the read operation `list_proposals` (AB#800): open or merged proposals with the port-computed, advisory aggregate check verdict (`--no-checks` leaves it out), and a port-carried `truncated` flag; the port validates the adapter's document as exactly one. Implemented by `github` and `mock`; `azuredevops` declines it. Exit `2` becomes the port's answer only: it carries the `forge-port: not supported on this platform (exit 2)` line, adapters decline through `_adapter_declines_<op>`, and an adapter's own exit 2 is reported as a failure. Only a declared decline gets exit 2: an operation or required hook simply missing is a failure (exit `1`). Adapters run with errexit in force: the port calls each as a plain statement in a subshell that sets `-e` and starts with no exit handler. A refused `list_proposals` document is named — the proposal and the field that failed. The landing gate reads exactly one `get_proposal` / `get_checks` / `get_reviews` document with a verdict in the vocabulary, else refuses as unreadable. |
 | 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |
 | 1.0.0 | Initial contract: six delivery-surface operations plus capability and auth declaration; github / azuredevops / mock adapters; GitLab specified and deferred. |

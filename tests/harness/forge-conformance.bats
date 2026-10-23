@@ -166,16 +166,10 @@ with_timeout() {
   while IFS= read -r op; do
     [ -n "$op" ] || continue
     # Answered = the adapter implements it, or DECLINES it (says why in
-    # _adapter_declines_<op>), or the port reports the reserved "not supported
-    # on this platform" outcome for it — exit 2 WITH the port's line, since an
-    # operation that validates its arguments answers a bare call with 64 first.
-    # Silence is none of these.
+    # _adapter_declines_<op>, for which the port answers the reserved exit 2).
+    # An operation simply left out is neither: the port reports it as a defect.
     run bash -c "source '$PORT' >/dev/null 2>&1; declare -F _adapter_${op} >/dev/null || declare -F _adapter_declines_${op} >/dev/null"
-    if [ "$status" -ne 0 ]; then
-      run bash "$PORT" "$op"
-      { [ "$status" -eq 2 ] && [[ "$output" == *"forge-port: not supported on this platform (exit 2)"* ]]; } \
-        || unanswered="$unanswered $op"
-    fi
+    [ "$status" -eq 0 ] || unanswered="$unanswered $op"
   done < <(contract_operations)
   [ -z "$unanswered" ] || {
     echo "adapter '$ADAPTER' neither implements nor declines contract operation(s):$unanswered"
@@ -1166,15 +1160,154 @@ gh_rows() {
     [[ "$output" == *"ended with exit 2, which only the port answers"* ]] || { echo "no diagnostic for '$call': $output"; return 1; }
     [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || { echo "'$call' carried the port's line"; return 1; }
   done
-  # An exit 2 under errexit inside an adapter (a failing jq, as a real adapter
-  # would hit it) is the same failure.
-  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_checks() { jq -n 'error(\"x\")' >/dev/null 2>&1; jq --bogus-flag . </dev/null; }; get_checks 1"
+  # A command that exits 2 in the MIDDLE of an adapter (jq's usage error, as a
+  # real adapter would hit it) stops the adapter there — errexit is in force —
+  # and is the same failure: the answer it would have printed next never appears.
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_get_checks() { jq --bogus-flag . </dev/null 2>/dev/null; echo '{\"id\":\"1\",\"verdict\":\"passing\",\"checks\":[]}'; }; get_checks 1"
   [ "$status" -eq 1 ]
-  # The port's own exit 2 — an operation the adapter does not implement —
-  # carries the line.
-  run bash -c "source '$PORT' >/dev/null 2>&1; unset -f _adapter_get_reviews; get_reviews 1"
+  [[ "$output" == *"ended with exit 2, which only the port answers"* ]] || return 1
+  [[ "$output" != *'"verdict"'* ]] || return 1
+  # The port's own exit 2 — an operation the adapter DECLINES — carries the line
+  # and the adapter's reason.
+  run bash -c "source '$PORT' >/dev/null 2>&1; unset -f _adapter_get_reviews; _adapter_declines_get_reviews() { echo '       reviews are not kept here'; }; get_reviews 1"
   [ "$status" -eq 2 ]
   echo "$output" | grep -qxF "forge-port: not supported on this platform (exit 2)"
+  echo "$output" | grep -qF "reviews are not kept here"
+}
+
+@test "AB800: an operation an adapter leaves out without declining it is a failure, not the reserved exit 2" {
+  printf 'b\n' >"$TMP/body.md"
+  for call in "list_proposals --state open" "get_proposal 1" "get_checks 1" "get_reviews 1" \
+              "create_branch feat/x" "propose_change feat/x --base main --title T --body-file $TMP/body.md" \
+              "get_capability strategy_squash" "get_auth_capability" "get_required_authority" \
+              "land_proposal 1 --strategy squash"; do
+    op="${call%% *}"
+    run bash -c "source '$PORT' >/dev/null 2>&1; unset -f _adapter_${op} _adapter_declines_${op}
+                 $call"
+    [ "$status" -eq 1 ] || { echo "'$call' answered $status: $output"; return 1; }
+    [[ "$output" == *"does not implement _adapter_${op} and does not decline it"* ]] || { echo "no diagnostic for '$call': $output"; return 1; }
+    [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || { echo "'$call' carried the port's line"; return 1; }
+  done
+  # A REQUIRED hook cannot be declined: missing, it is a failure even beside a
+  # declaration.
+  run bash -c "source '$PORT' >/dev/null 2>&1; unset -f _adapter_is_nowrite; _adapter_declines_is_nowrite() { echo r; }
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not define the required hook _adapter_is_nowrite"* ]] || return 1
+  [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || return 1
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_is_nowrite() { return 1; }
+               _adapter_get_proposal() { echo '{\"id\":\"1\",\"target_branch\":\"main\"}'; }
+               unset -f _adapter_enforcement_for_branch; _adapter_declines_enforcement_for_branch() { echo r; }
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not define the required hook _adapter_enforcement_for_branch"* ]] || return 1
+  [[ "$output" != *"forge-port: not supported on this platform (exit 2)"* ]] || return 1
+}
+
+@test "AB800: an adapter runs with errexit in force, so an unchecked failure in it fails every operation" {
+  # Each stub fails a command it does not check, then prints an answer the port
+  # would accept. With errexit off inside the adapter, that answer would be
+  # reported as success with nothing performed.
+  local good='
+    _adapter_is_nowrite() { return 1; }
+    _adapter_list_proposals() { printf "%s" "{\"truncated\":false,\"proposals\":[]}"; }
+    _adapter_get_proposal() { echo "{\"id\":\"1\",\"target_branch\":\"main\"}"; }
+    _adapter_get_checks() { echo "{\"id\":\"1\",\"verdict\":\"passing\",\"checks\":[]}"; }
+    _adapter_get_reviews() { echo "{\"id\":\"1\",\"verdict\":\"approved\",\"reviews\":[]}"; }
+    _adapter_create_branch() { echo feat/x; }
+    _adapter_propose_change() { echo 7; }
+    _adapter_get_capability() { echo true; }
+    _adapter_get_auth_capability() { echo user-session; }
+    _adapter_get_required_authority() { echo x; }
+    _adapter_enforcement_for_branch() { echo true; }
+    _adapter_land_proposal() { echo STUB-LANDED >&2; }'
+  printf 'b\n' >"$TMP/body.md"
+  # Control: the good stubs land, so a failure below is the broken stub's.
+  run bash -c "source '$PORT' >/dev/null 2>&1; $good
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"outcome":"landed"'* ]] || return 1
+  local op call c
+  for c in "list_proposals|list_proposals --state open" "get_proposal|get_proposal 1" \
+              "get_checks|get_checks 1" "get_reviews|get_reviews 1" "create_branch|create_branch feat/x" \
+              "propose_change|propose_change feat/x --base main --title T --body-file $TMP/body.md" \
+              "get_capability|get_capability strategy_squash" "get_capability|get_capability --all" \
+              "get_auth_capability|get_auth_capability" "get_required_authority|get_required_authority" \
+              "enforcement_for_branch|land_proposal 1 --strategy squash" \
+              "get_capability|land_proposal 1 --strategy squash" \
+              "land_proposal|land_proposal 1 --strategy squash"; do
+    op="${c%%|*}" call="${c#*|}"
+    run bash -c "source '$PORT' >/dev/null 2>&1; $good
+                 eval \"\$(declare -f _adapter_${op} | sed '1,2s/^{/{ false;/')\"
+                 $call"
+    [ "$status" -eq 1 ] || { echo "'$call' with an unchecked failure in _adapter_${op} answered $status: $output"; return 1; }
+    [[ "$output" != *STUB-LANDED* ]] || { echo "'$call' landed past a failure in _adapter_${op}"; return 1; }
+  done
+  # No-write mode too: the dry-run land is the adapter's, and is not reported
+  # as done when the adapter failed.
+  run bash -c "source '$PORT' >/dev/null 2>&1; $good
+               _adapter_is_nowrite() { return 0; }
+               _adapter_land_proposal() { false; echo STUB-LANDED >&2; }
+               land_proposal 1 --strategy squash"
+  [ "$status" -eq 1 ]
+  [[ "$output" != *'"outcome":"dry-run"'* ]] || return 1
+}
+
+@test "AB800: propose_change with a body file that cannot be read proposes nothing" {
+  mock_only "needs the simulated platform's state"
+  mock_seed
+  mock_patch '.branches = ["main","feat/unread"]'
+  printf 'b\n' >"$TMP/body.md"
+  chmod 000 "$TMP/body.md"
+  if [ -r "$TMP/body.md" ]; then chmod 600 "$TMP/body.md"; skip "this user reads a mode-000 file"; fi
+  run bash "$PORT" propose_change feat/unread --base main --title T --body-file "$TMP/body.md"
+  chmod 600 "$TMP/body.md"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 2 ]
+  [ "$(jq '.proposals | length' "$FORGE_MOCK_STATE")" -eq 0 ]
+}
+
+@test "AB800: an adapter called by the port does not run its caller's exit handler" {
+  mock_only "the mock's landing lock is the adapter that installs a handler"
+  mock_seed
+  mock_patch '.branches = ["main","feat/trap"]'
+  printf 'b\n' >"$TMP/body.md"
+  id="$(bash "$PORT" propose_change feat/trap --base main --title T --body-file "$TMP/body.md")"
+  run bash -c "source '$PORT' >/dev/null 2>&1; trap 'echo ran >>\"$TMP/exit.log\"' EXIT
+               land_proposal $id --strategy squash"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r --arg id "$id" '.proposals[$id].state' "$FORGE_MOCK_STATE")" = "merged" ]
+  # Once: when the caller exits — not also when the landing adapter returned.
+  [ "$(grep -c . "$TMP/exit.log")" -eq 1 ]
+}
+
+@test "AB800: a list the port refuses names the proposal and what failed" {
+  local good='{"truncated":false,"proposals":[{"number":1,"title":"t","url":"u","merged_at":null,"updated_at":null,"head_ref":"b","is_cross_repository":false,"check_runs":[]},{"number":2,"title":"t","url":"u","merged_at":null,"updated_at":null,"head_ref":"b","is_cross_repository":false,"check_runs":[]}]}'
+  local bad want
+  for bad in '.proposals[1].is_cross_repository = "no"@@proposal number 2 fails: is_cross_repository' \
+             '.proposals[0].number = "1"@@proposal at index 0 fails: number' \
+             '.proposals[1] = "x"@@proposal at index 1 fails: not an object' \
+             '.proposals[1].updated_at = "soon" | .proposals[1].check_runs = 1@@proposal number 2 fails: updated_at, check_runs' \
+             '.truncated = 1@@the answer is not one object with a boolean truncated'; do
+    want="${bad#*@@}" bad="${bad%%@@*}"
+    doc="$(jq -c "$bad" <<<"$good")"
+    run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf '%s' '$doc'; }; list_proposals --state open"
+    [ "$status" -eq 1 ] || { echo "accepted ($status): $bad"; return 1; }
+    [[ "$output" == *"not the contract's shape: $want"* ]] || { echo "for $bad, wanted '$want' in: $output"; return 1; }
+  done
+  run bash -c "source '$PORT' >/dev/null 2>&1; _adapter_list_proposals() { printf 'not json'; }; list_proposals --state open"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not the contract's shape: the answer is not JSON"* ]] || return 1
+  # A merged record in a mock state file written before contract 1.3.0 has no
+  # merge date: the mock does not invent one, and the refusal names it.
+  if [ "$ADAPTER" = "mock" ]; then
+    mock_seed
+    mock_patch '.proposals["9"] = {id: "9", title: "old", url: "u", source_branch: "b", target_branch: "main",
+                                   state: "merged", is_cross_repository: false, checks: []}'
+    run bash "$PORT" list_proposals --state merged
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"proposal number 9 fails: merged_at (a merged proposal needs a UTC timestamp)"* ]] || return 1
+  fi
 }
 
 @test "AB800: the landing gate reads exactly one verdict document, else refuses as unreadable" {
