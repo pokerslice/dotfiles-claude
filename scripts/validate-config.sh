@@ -2309,6 +2309,7 @@ while IFS= read -r -d '' f; do
   for oos in "${forge_access_out_of_scope[@]}"; do
     [ "$f" = "$oos" ] && continue 2
   done
+  # DEFERRED: AB#821 — unreadable-file-skipped-silently
   n="$(grep -cE "$forge_access_re" "$f" 2>/dev/null || true)"
   [ "${n:-0}" -eq 0 ] && continue
   allowed=0
