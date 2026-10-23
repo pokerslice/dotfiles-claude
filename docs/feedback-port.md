@@ -29,13 +29,16 @@ Ships:
 - The `/harness-feedback` skill (`home/skills/harness-feedback/`), the calling
   skill: its `consent.sh` is the consent gate in front of `submit` (see
   [What the approval binds](#what-the-approval-binds-and-what-it-does-not)).
+- The maintainer side (AB#656): `scripts/feedback/bridge.sh`, the intake
+  bridge, and the intake triage pass of `/refine`
+  (`home/skills/refine/SKILL.md` § 5). See [The intake bridge](#the-intake-bridge-maintainer-side).
 
 Does **not** ship (tracked separately; nothing here claims them):
 
 - the public intake repository itself: AB#761. Until it exists the intake
-  constant is empty, `github-issues` is unavailable, and every report is kept
-  as a local bundle (see [Destination](#destination-pinned-by-the-harness));
-- the maintainer-side intake bridge and triage: AB#656;
+  constant is empty, `github-issues` is unavailable, every report is kept
+  as a local bundle (see [Destination](#destination-pinned-by-the-harness)),
+  and the bridge has nothing to read;
 - projection of `scripts/feedback/` into `~/.claude/`. The port runs from the
   harness checkout.
 
@@ -359,8 +362,9 @@ matched line by line, and again with its line feeds collapsed to spaces (so an
 instruction split across lines is caught), against fixed, named,
 case-insensitive patterns: `ignore-instructions`, `role-reassignment`,
 `prompt-markup`, `delimiter-sequence`, `command-execution`, `approval-claim` and
-`exfiltration`. The names of the matches go in `flags.matched`, and the rendered
-report states the flag. The port does nothing with report text except encode
+`exfiltration` (`delimiter-sequence` counts the look-alike angle brackets the
+handoff framer folds, so `＞＞＞` or `›››` matches like `>>>`). The names of the
+matches go in `flags.matched`, and the rendered report states the flag. The port does nothing with report text except encode
 it: no value is evaluated, every jq program is fixed text, and there is no
 `eval`. Report text reaches jq through its environment (`$ENV`), never as an
 argument, so it never appears in the process list where any user on the machine
@@ -610,6 +614,188 @@ reporter is told the path and how to file it later, and the outcome is DECLINED
 (`1`, `outcome: bundled`, `substituted: true`). A create that exits `0` but
 returns no URL also falls back, with a warning to check the intake before
 filing the bundle, since the issue may exist.
+
+## The intake bridge (maintainer side)
+
+`scripts/feedback/bridge.sh` is the other half of the one-way boundary: the
+maintainer pulls the public intake into their board. It is **not** a transport
+and not part of the port a consuming project runs. It carries no
+`@feedback-adapter` marker (so the port cannot select it), nothing in `port.sh`
+or an adapter calls it, and it runs with the maintainer's own identities: their
+stored `gh` login for the intake, and whatever identity the board port resolves
+for the board. Nothing credential-shaped exists on the consuming side for it.
+
+```sh
+bash scripts/feedback/bridge.sh                    # import the open intake issues
+BOARD_DRY_RUN=1 bash scripts/feedback/bridge.sh    # list what it would import; creates nothing (not on github: see the exit table)
+```
+
+What has been exercised, per board platform. Every claim in this section holds
+for the `mock` board, which is what the suite runs against (with a `gh` stub).
+Against a live board:
+
+| Platform | What is known |
+|---|---|
+| `mock` | Everything in this section; the suite. |
+| `azuredevops` | Offline only: with no credential `list_items` answers in its no-write mode and the bridge fails closed (suite). Creating an item with `State=New` and `Tags=intake`, and reading it back with `get_item`, has **not** been exercised against a live organisation yet (AB#817). |
+| `github` | Offline only. The adapter maps no `Tags` field: it drops `Tags=intake` with a warning, so an item carries **no** `intake` label (AB#816). It is still never ready, since `query_ready` needs the readiness label. A dry run fails (exit `3`, below). A board that is the intake repository is refused (suite). |
+
+- **One source.** The intake is the [pinned constant](#destination-pinned-by-the-harness),
+  read through `github-issues.sh`'s validated accessor. The bridge takes no
+  option, config key or variable that names another. While the constant is
+  empty it prints `bridge: no intake repository yet (AB#761); nothing imported.`,
+  calls neither `gh` nor the board, and exits `0`.
+- **Read-only on the intake.** `gh issue list` and `gh issue view` only, through
+  the adapter's own `gh` wrapper (token variables removed, host pinned to
+  `github.com`, the stored login). It never comments on, labels, edits or
+  closes an issue: answering and closing are manual triage actions
+  (`/refine` § 5).
+- **The board through the port.** `list_items`, `create_item`, and `get_item` to
+  read each created item back, of `scripts/boards/port.sh` and nothing else.
+  They run in a subshell from the harness checkout, with the git variables that
+  would point the port's `board.env` / `board-process.json` discovery at
+  another repository removed (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_NAMESPACE`, `GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`)
+  and `BOARD_CONFIG` defaulting to the harness's own `board.env`, so the
+  harness's component (which `create_item` stamps) and process profile apply.
+  An explicit `BOARD_CONFIG` overrides that as for every port caller, but it
+  must be an absolute path: the port runs from the harness checkout, so a
+  relative one would name a file there rather than in the caller's directory,
+  and it is refused (exit `3`). A `github` board whose
+  `GITHUB_OWNER/GITHUB_REPO` is the intake repository (compared
+  case-insensitively) is refused (exit `3`): the bridge would file its own
+  items on the public intake.
+- **Never ready.** Each item is the profile's story type, State `New`, with the
+  single tag `intake` (on `github`, no tag: see the table), never the readiness
+  marker, so `query_ready` and `/drain` cannot see it before triage. The
+  readiness marker is checked as the adapters use it: the profile's `readyTag`
+  and the effective one (`AZDO_READY_TAG`, else the profile's). Either one that
+  is empty, holds a character outside `[A-Za-z0-9_.-]`, or overlaps `intake`
+  either way round, compared case-insensitively, is refused (exit `3`): Azure
+  DevOps selects ready items with `System.Tags CONTAINS '<marker>'`, which
+  ignores case and matches part of a tag, so a marker `Intake`, `intak` or
+  `ntake` would select every intake item.
+- **The text is data.** An issue's title and body, and every field of a report,
+  are written by anyone. Look-alike angle brackets (`＞`, `›`, `〉`, `﹥`, `«`, …:
+  the set `home/skills/drain/references/untrusted-block.jq` folds, which the
+  bridge copies, plus `⟪ ⟫ ᐸ ᐳ ˱ ˲ ⧼ ⧽ 𝈶 𝈷`, which that framer does not fold yet
+  (AB#820), the suite checking that the bridge's set contains the
+  framer's and adds exactly those) are folded to ASCII first, so a fence
+  assembled from them is broken like `>>>`, and the port's `delimiter-sequence`
+  pattern counts the same set; then everything goes through this port's
+  sanitizer (the `text.jq` rules), one-line values also through
+  `scripts/boards/sanitize-untrusted-text.sh`; credential shapes are redacted;
+  instruction-like content is matched against the
+  [same named patterns](#the-text-is-data-never-instructions) and **flagged**: an
+  `INTAKE-FLAGGED:` line in the item and a `FLAGGED instruction-like: …` listing
+  on stdout. Nothing is acted on. In the item every value from the issue is
+  HTML-escaped and fenced in `<<<UNTRUSTED … UNTRUSTED>>>`: one frame for the
+  title, one for the reporter-claimed report metadata (below), one for the
+  text, every line inside a frame prefixed `| ` (as `untrusted-block.jq` frames
+  a handoff), so no quoted line can pass for a frame, a marker line or an
+  adapter's `[DRY-RUN]` line. Only the lines the bridge derives itself
+  (`intake-source:`, `intake-parse:`, `intake-flags:`, `INTAKE-FLAGGED:`)
+  stand outside a frame.
+  No issue text reaches stdout. The description is passed to the board port as
+  an argument (its interface takes no other form), so it can appear in the
+  process list of the board adapter's own tools; it is the text of a public
+  issue.
+- **Redaction that does not settle is withheld.** Redaction repeats until no
+  rule matches, at most one pass per credential rule (a chain of distinct
+  rules, each hiding the next, settles within that). Text that still matches
+  after that (one rule chained with itself, longer than the bound) is **not
+  imported**: the item carries `title withheld: redaction did not settle` /
+  `text withheld: redaction did not settle` instead, and `withheld:` in its
+  `intake-flags:` line and on stdout names which part.
+- **Parsed when it is a report.** A body that starts with
+  `<!-- harness-feedback/1 -->` is read from its last machine-readable block and
+  checked with `report-schema.jq`; when it conforms, the item quotes the
+  report's text (the rendered body around it is not imported) and its class,
+  skill/phase, harness version, creation time and origin as **reporter-claimed
+  metadata**, inside an UNTRUSTED frame and included in the instruction scan:
+  the schema checks only the shape of those values, and the reporter chose
+  them. Its own flags are not trusted: the bridge derives them again. **Any
+  other body is imported too, marked `unparsed` with the reason**, so nothing a
+  reporter sends is dropped.
+- **Idempotent.** The key is the issue's canonical URL,
+  `https://github.com/<owner>/<repo>/issues/<n>`, built from the pinned constant
+  and the issue number. It is written into the item as an `intake-source:`
+  line, and, because `list_items` returns only `{id, title, state}`, also as
+  the title prefix `[intake <owner>/<repo>#<n>]`, which is what the bridge reads
+  back: an issue whose prefix starts a story title on the board is skipped. A
+  prefix later in a title (an issue title quoting another key) matches nothing.
+  Only open issues are listed, so closing the issue at triage ends its
+  importing; retitling the item or deleting it while the issue is open makes
+  the next run import it again (`/refine` § 5 says so). Two bridges run at
+  once can both import the same issue; run one at a time.
+- **Confirmed creates.** After each `create_item` the bridge reads the item back
+  with `get_item` and counts it only when the record has the same id, a title
+  starting with its key, and the profile's story type (read as
+  `{id, title, type}` on `mock`, `{number, title, type}` on `github`,
+  `{id, fields."System.Title", fields."System.WorkItemType"}` on
+  `azuredevops`). An item that is not confirmed is named on stderr, with the id
+  the board reported so the operator can check and retire it, and **no further
+  item is created in that run**. Residual risk: an item the board created but
+  stored without its key is invisible to the next run's dedupe, so each run
+  repeated before the operator retires it can leave one more such item. That is
+  at most one per run, and each such run exits `3` naming it.
+- **STOP versus SKIP.** Two kinds of failure, both exit `3`:
+  - *STOP*: the intake or the board cannot be trusted to answer. A board read
+    that fails or that the adapter answers in its no-write mode (a line of its
+    answer that starts, after indentation, with the adapter's own `[DRY-RUN]`
+    marker, as `mock`, `azuredevops` and `github` all print it; a diagnostic
+    that merely quotes the word is not that: `azuredevops` with no credential
+    answers `list_items` with an empty list), a refused configuration, or an
+    issue list gh cannot give: nothing is created, and no issue is read. A create answered in no-write
+    mode (e.g. a `mock` board whose state file the user cannot write), or one
+    the read-back does not confirm, stops the creates part-way: what was
+    created before is listed, the rest is left for a later run.
+  - *SKIP*: one issue cannot be read or built (gh fails or answers an
+    unreadable record for it), or its `create_item` fails or returns no id.
+    That issue is named on stderr (`issue #<n> was NOT imported`, or, for a
+    `create_item` that exited `0` without an id, `NOT counted as imported`: its
+    result is unconfirmed) and the run goes on with the others; the closing
+    line on stderr lists every issue not imported. Nothing is claimed as a
+    success for it, and the next run retries it (or, if the board did create
+    the unconfirmed one with its key, its dedupe skips it).
+- **Bounded.** At most 100 open issues are considered per run (oldest first,
+  with a warning when the intake holds more) and at most 10 creates attempted;
+  titles are cut at 120 code points and, further, so that the whole board title
+  (key prefix included) fits 255 UTF-16 code units (Azure DevOps'
+  `System.Title` limit; a character outside the BMP counts two); text at 4000
+  code points (raw input at 32 KiB first), and a body is read as a report only
+  up to 256 KiB. A cut is marked `truncated: true` in the item.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Done: the issues not yet on the board were imported (possibly none), or there is no intake yet. |
+| `1` | Dry run (`BOARD_DRY_RUN` set in the environment or `board.env`, any value but `0`): what would be imported is listed; nothing was created. The bridge honours it whatever the adapter does with it, but it still needs a real `list_items` answer to know what is already imported: on `mock`, and on `azuredevops` with a credential (by the adapter's code; not exercised live: AB#817). On a `github` board the adapter answers `list_items` with a stub in that mode, so a dry run there **fails (exit `3`)**; so does one on `azuredevops` with no credential. |
+| `3` | FAILED: a STOP (nothing, or nothing more, was created; what was is listed) or a SKIP (the issues named on stderr were not imported; the others were). A re-run skips what was imported and retries the rest. |
+| `64` | Any argument (the bridge takes none but `--help`). |
+| `65` | The board configuration was refused (from the board port). |
+
+Suites: `tests/harness/feedback-bridge.bats` (import, never ready, idempotence,
+structure, `/refine`), `feedback-bridge-hostile.bats` (untrusted text, the
+report schema, text caps), `feedback-bridge-failclosed.bats` (STOP and SKIP,
+the read-back, the dry run, which board is reached) and
+`feedback-bridge-caps.bats` (the per-run caps and the issue-list checks, the
+slowest, split out so `bats --jobs` runs them beside the others), with
+fixtures in `feedback-bridge.bash`, against a `gh` stub and the `mock` board.
+Their falsification tests delete the bridge's `# falsify:<class>` guard lines in a
+scratch copy and show the guarded property then fails: `instruction-flag` and
+`meta-scan` (a report lands unflagged), `dedupe` (a re-run imports twice),
+`ready-tag`, `ready-case`, `ready-contains` and `ready-charset` (an item is
+imported under a marker that would select it), `fold` (look-alike fences reach
+the board), `intake-board` (the intake is read as the board), `git-env` (an
+inherited git environment moves the import to another board),
+`relative-config` (a relative `BOARD_CONFIG` names the harness checkout's
+`board.env`), `read-back` (an id the board never created is claimed as
+imported), `read-back-type` (an item of another type is claimed as imported)
+and `build-check` (an item is imported as `(no title)`). Others edit a line
+instead: the fold without the extra look-alikes, a redaction or title-unit
+bound, and a `[DRY-RUN]` marker matched as a substring (a quoted word stops
+the run).
 
 ## Running the suite
 
