@@ -125,60 +125,94 @@ mkdoc() {
 # section_of <doc> [section] [story] -- item-section.jq on a document file.
 section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg story "${3:-}" "$1"; }
 
-@test "AB822 currency: change-flow.md names the batch baseline, the four call sites and one check-and-update pair" {
+@test "AB822 currency: change-flow.md names the batch baseline, the five call sites, one check-and-update pair and the teardown" {
   local sec
   sec="$(section "$FLOW" '^### Skill currency check$' '^###? ')"
   [ -n "$sec" ]
-  grep -qF 'the **batch baseline**, `$baseline`: one `drain_skill_tree` taken when this session read the skill (SKILL.md § 0 step 8)' <<<"$sec"
+  grep -qF 'the **batch baseline**, `$baseline`: one `drain_skill_tree` taken when this session read the skill (SKILL.md § 0, before step 1)' <<<"$sec"
   grep -qF 'A resume restores it from there and never takes it again' <<<"$sec"
   grep -qF '**on resume**, with every inherited marker (SKILL.md § 0 step 1)' <<<"$sec"
+  grep -qF '**immediately before the § 1 gate**, with every inherited marker — unconditionally' <<<"$sec"
   grep -qF '**before every § 2f**, before the scope check and the push, with every live marker' <<<"$sec"
-  grep -qF '**immediately before `queue.sh integrate`** whenever `$HARNESS` was re-projected since the last check' <<<"$sec"
+  grep -qF '**immediately before every `queue.sh integrate`**, unconditionally' <<<"$sec"
   grep -qF '**before the § 4 batch close**, with any marker still live' <<<"$sec"
-  grep -qF '**one acknowledgement, one run: every live marker and the baseline together**' <<<"$sec"
-  # One block pair, not a copy per call site.
+  grep -qF '**one acknowledgement, one run: the markers of the items still going, and the baseline, together**' <<<"$sec"
+  grep -qF 'every live item **except** one a tampering line named' <<<"$sec"
+  grep -qF 'and one whose writer is live' <<<"$sec"
+  ! grep -qF 'whenever `$HARNESS` was re-projected since the last check' <<<"$sec" || false
+  # One block pair, not a copy per call site; the teardown is its own section.
   [ "$(awk '/^### Skill currency check$/{f=1;next} f && /^###? /{exit} f && /^```sh$/{n++} END{print n+0}' "$FLOW")" -eq 2 ]
+  [ -n "$(doc_block "$FLOW" '^### Removing the marker$' 1)" ]
   # The retired title is gone from the whole repository (nested worktrees of
   # other branches excluded, and this file, which names it).
   ! grep -rnF --exclude-dir=.git --exclude-dir=worktrees --exclude=ab-822-retro-mechanisms.bats \
       'Skill currency on resume' "$REPO_ROOT" || false
 }
 
-@test "AB822 currency: § 0 step 8 takes the batch baseline once, beside BATCH_ID, and the § 1 plan quotes it" {
+@test "AB822 currency: the batch baseline is the first command of § 0, before step 1; step 8 records it and the § 1 plan quotes it" {
   local blk s0 s1
-  blk="$(doc_block "$DRAIN" '[*][*]Take the batch baseline here[*][*]' 1)"
+  blk="$(doc_block "$DRAIN" '^[*][*]First — before step 1 — the batch baseline[*][*]' 1)"
   [ -n "$blk" ]
-  run env HARNESS="$H" bash -c "$FN"$'\n'"$blk"$'\n''printf "%s\n" "$baseline"'
+  run env HARNESS="$H" bash -c "$FN"$'\n'"$blk"
   [ "$status" -eq 0 ]
-  [ "$output" = "$(stamp)" ]
+  [ "$output" = "[drain] baseline=$(stamp)" ]
   s0="$(section "$DRAIN" '^## 0\. ' '^## ')"
-  grep -qF 'A resume restores it like `BATCH_ID` and never takes it again' <<<"$s0"
-  grep -qF 'with the **batch baseline** restored from the resume note (else the batch plan — step 8; never taken again)' <<<"$s0"
+  # Taken before step 1 -- and only there: step 8 no longer takes one.
+  [ "$(offset "$s0" 'baseline="$(drain_skill_tree)"')" -gt 0 ]
+  [ "$(offset "$s0" 'baseline="$(drain_skill_tree)"')" -lt "$(offset "$s0" '1. **Land on a clean default branch**')" ]
+  [ "$(grep -c 'baseline="$(drain_skill_tree)"' "$DRAIN")" -eq 1 ]
+  grep -qF 'So it is the **first command** of § 0' <<<"$s0"
+  grep -qF 'A **resume** restores it instead, like `BATCH_ID`' <<<"$s0"
+  grep -qF 'and never takes it again' <<<"$s0"
+  grep -qF 'the inherited own-runner claims a fresh drain adopts (step 8) included — compares against it' <<<"$s0"
+  grep -qF 'with the **batch baseline** restored before step 1 (from the resume note, else the batch plan; never taken again)' <<<"$s0"
+  grep -qF 'the batch baseline (taken before step 1)' <<<"$s0"
   s1="$(section "$DRAIN" '^## 1\. ' '^## ')"
   grep -qF 'quote `BATCH_ID` in it, and the batch baseline beside it' <<<"$s1"
+  # The check runs immediately before the gate, unconditionally.
+  grep -qF '**Check skill currency first** — immediately before presenting the gate' <<<"$s1"
+  grep -qF 'every inherited marker, **unconditionally**: a re-projection during § 0' <<<"$s1"
+  [ "$(offset "$s1" '**Check skill currency first**')" -lt "$(offset "$s1" 'Present, in plan mode')" ]
 }
 
-@test "AB822 currency: § 2f checks before scope and push, re-checks 2d/2e evidence, and checks again before an integrate after a re-projection" {
-  local sec at_check at_scope at_push at_enq at_re at_int
+@test "AB822 currency: § 2f checks before scope and push, every live item re-runs owed evidence, and the integrate is always re-checked" {
+  local sec at_check at_scope at_push at_enq at_int s0 s3
   sec="$(section "$DRAIN" '^### 2f\. ' '^###? ')"
   [ -n "$sec" ]
   grep -qF 'the batch baseline and **every live marker**' <<<"$sec"
-  grep -qF "**re-check this item's completed § 2d and § 2e evidence against them** before the push" <<<"$sec"
+  grep -qF "**every live item** — this one and every other track's — whose completed § 2d or § 2e evidence the delta names re-checks it" <<<"$sec"
   grep -qF 'an unknown delta (a full re-read) re-runs 2d and 2e' <<<"$sec"
-  grep -qF 'Exit **4** is **tampering**: reported, never re-stamped, and that item goes on to no push' <<<"$sec"
+  grep -qF '**no item is pushed while its record shows a re-run owed**' <<<"$sec"
+  grep -qF 'Exit **3** or **5** ⇒ **STOP before the next step** — the push, at this check; the integrate, at the check before it below' <<<"$sec"
+  grep -qF 'the item in the worktree a tampering line names goes on to no push' <<<"$sec"
+  ! grep -qF 'STOP before pushing' <<<"$sec" || false
   at_check="$(offset "$sec" '§ Skill currency check')"
   at_scope="$(offset "$sec" 'scripts/drain/check-scope.sh')"
   at_push="$(offset "$sec" 'Push first, propose second')"
   at_enq="$(offset "$sec" 'Then **enqueue** the proposal')"
-  at_re="$(offset "$sec" '**After any re-projection of `$HARNESS`**')"
-  at_int="$(offset "$sec" 'run the skill currency check again **immediately before the integrate**')"
-  [ "$at_check" -gt 0 ] && [ "$at_scope" -gt 0 ] && [ "$at_push" -gt 0 ] && [ "$at_enq" -gt 0 ] && [ "$at_re" -gt 0 ] && [ "$at_int" -gt 0 ]
-  [ "$at_check" -lt "$at_scope" ] && [ "$at_scope" -lt "$at_push" ] && [ "$at_enq" -lt "$at_re" ] && [ "$at_re" -lt "$at_int" ]
+  at_int="$(offset "$sec" '**Immediately before every integrate** — unconditionally')"
+  [ "$at_check" -gt 0 ] && [ "$at_scope" -gt 0 ] && [ "$at_push" -gt 0 ] && [ "$at_enq" -gt 0 ] && [ "$at_int" -gt 0 ]
+  [ "$at_check" -lt "$at_scope" ] && [ "$at_scope" -lt "$at_push" ] && [ "$at_enq" -lt "$at_int" ]
+  ! grep -qF 'After any re-projection of `$HARNESS`' <<<"$sec" || false
+  # § 0 step 1: the shared handling -- a pause stamping nothing, the tampering
+  # lines, exit 5, the update over the items still going, the record.
+  s0="$(section "$DRAIN" '^## 0\. ' '^## ')"
+  grep -qF "**It halts for the operator, stamps no \`[drain-batch] … blocked\` marker (§ 3), and the batch resumes on the operator's acknowledgement**" <<<"$s0"
+  grep -qF "A line naming a **marker's worktree** blocks the item in that worktree (§ 3)" <<<"$s0"
+  grep -qF 'The line naming the **batch baseline** is a **systemic STOP** (§ 3) for the operator: the update refuses to re-baseline over it' <<<"$s0"
+  grep -qF '**5 — both**, changed and tampered: both handlings apply' <<<"$s0"
+  grep -qF "over the markers of the **items still going**: never a blocked or tampered item's, so one tampered item cannot block the batch's re-stamp, and never one whose writer is live" <<<"$s0"
+  grep -qF 'for **every** live item, each finished § 2d or § 2e step the delta names — both, for an unknown delta — as a re-run owed' <<<"$s0"
+  grep -qF "a skill-currency change (exit 3, or 5's change) is the pause above: it stamps no \`blocked\` marker" <<<"$s0"
+  s3="$(section "$DRAIN" '^## 3\. ' '^## ')"
+  grep -qF '(A skill-currency change is not a batch end' <<<"$s3"
   # § 4 checks before the evidence proof, against the baseline.
   sec="$(section "$DRAIN" '^## 4\. ' '^## ')"
   at_check="$(offset "$sec" '§ Skill currency check')"
   [ "$at_check" -gt 0 ] && [ "$at_check" -lt "$(offset "$sec" "First, prove each delivered item's review evidence")" ]
   grep -qF 'the **baseline is what the close is checked against**' <<<"$sec"
+  grep -qF 'Exit **3** or **5** ⇒ **STOP the close**' <<<"$sec"
+  grep -qF 'Exit **4** or **5** is tampering' <<<"$sec"
 }
 
 @test "AB822 currency: a skill change mid-batch makes the 2f check exit 3 and name the changed page" {
@@ -186,11 +220,13 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   b="$(stamp)"; ws="$(claim ws)"
   run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
   [ "$status" -eq 0 ]
+  grep -qxF '[drain] result: changed=0 tampered=0' <<<"$output"
   land references/parallel.md
   run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
   [ "$status" -eq 3 ]
   grep -qF "$ws: the drain skill changed since this item was claimed — STOP" <<<"$output"
   grep -qF 'references/parallel.md' <<<"$output"
+  grep -qxF '[drain] result: changed=1 tampered=0' <<<"$output"
 }
 
 @test "AB822 currency: the § 4 close with no marker left STOPs on a changed tree, against the baseline" {
@@ -210,9 +246,10 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   run env HARNESS="$H" bash -c "$CHK" chk
   [ "$status" -eq 3 ]
   grep -qF 'no batch baseline — STOP' <<<"$output"
-  # A malformed baseline is tampering, and never reaches git.
+  # A malformed baseline is tampering, a systemic STOP, and never reaches git.
   run env HARNESS="$H" baseline="--output=$BATS_TEST_TMPDIR/victim" bash -c "$CHK" chk
   [ "$status" -eq 4 ]
+  grep -qF 'the batch baseline is malformed — report as tampering: a systemic STOP, never re-baselined' <<<"$output"
   [ ! -e "$BATS_TEST_TMPDIR/victim" ]
 }
 
@@ -227,36 +264,74 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   ! grep -qF "$ws:" <<<"$output" || false
 }
 
-@test "AB822 currency: every marker is checked -- one marker's result never stops the loop" {
+@test "AB822 currency (CR13): every marker is checked, and a tampering never hides a change -- exit 5 is both" {
   local b w1 w2
   b="$(stamp)"; w1="$(claim w1)"; w2="$(claim w2)"
-  setsha "$w1" 'not-a-sha'               # tampered
-  setsha "$w2" "$(printf '%040d' 0)"     # stale, and in no object store
+  # Tampered alone: 4.
+  setsha "$w1" 'not-a-sha'
   run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
   [ "$status" -eq 4 ]
   grep -qF "$w1: marker drain_skill_sha is malformed — report as tampering" <<<"$output"
+  grep -qxF '[drain] result: changed=0 tampered=1' <<<"$output"
+  # Tampered and stale (in no object store): 5, and both are reported.
+  setsha "$w2" "$(printf '%040d' 0)"
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
+  [ "$status" -eq 5 ]
+  grep -qF "$w1: marker drain_skill_sha is malformed — report as tampering" <<<"$output"
   grep -qF "$w2: the drain skill changed since this item was claimed — STOP" <<<"$output"
   grep -qF "$w2: its stamp is not in the harness object store" <<<"$output"
+  grep -qxF '[drain] result: changed=1 tampered=1' <<<"$output"
   # A symlinked marker first: the markers after it are still checked.
   rm "$w1/.claude/wi-context.json"; ln -s "$BATS_TEST_TMPDIR/nowhere" "$w1/.claude/wi-context.json"
   run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
-  [ "$status" -eq 4 ]
-  grep -qF "$w1: the marker or its directory is a symlink" <<<"$output"
+  [ "$status" -eq 5 ]
+  grep -qF "$w1: the marker is missing, not a regular file, or reached through a symlink" <<<"$output"
   grep -qF "$w2: the drain skill changed" <<<"$output"
   # A malformed baseline does not stop the markers being checked either.
   run env HARNESS="$H" baseline=bogus bash -c "$CHK" chk "$w2"
-  [ "$status" -eq 4 ]
+  [ "$status" -eq 5 ]
   grep -qF 'the batch baseline is malformed — report as tampering' <<<"$output"
   grep -qF "$w2: the drain skill changed" <<<"$output"
-  # A stale marker first: the worst result (the tampering after it) still wins.
+  # A stale marker first: the tampering after it is still reported.
   run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w2" "$w1"
-  [ "$status" -eq 4 ]
+  [ "$status" -eq 5 ]
   grep -qF "$w2: the drain skill changed" <<<"$output"
-  grep -qF "$w1: the marker or its directory is a symlink" <<<"$output"
+  grep -qF "$w1: the marker is missing, not a regular file, or reached through a symlink" <<<"$output"
+  # The skill changed for the batch AND one marker is tampered: 5, never 4.
+  rm "$w1/.claude/wi-context.json"; w1="$(claim w1b)"; setsha "$w1" 'zzz'
+  land references/dispatch.md
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1"
+  [ "$status" -eq 5 ]
+  grep -qF 'the drain skill changed since this batch read it — STOP' <<<"$output"
 }
 
-@test "AB822 currency: one acknowledgement updates every marker and the baseline from the printed cur; a malformed marker is refused, never re-stamped" {
-  local b w1 w2 cur before1 before2
+@test "AB822 currency (R16): the check holds a marker to what the writer produces -- a non-marker is tampering" {
+  local b ws raw
+  b="$(stamp)"; ws="$(claim ws)"
+  for raw in 'null' '' '[]' '"x"' '{}' '{"id":""}' '{"id":7}' '{not json' \
+             '{"id":"AB#822","drain_skill_sha":false}' '{"id":"AB#822","drain_skill_sha":0}'; do
+    setmarker "$ws" "$raw"
+    run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
+    [ "$status" -eq 4 ]
+    grep -qF "$ws:" <<<"$output"
+    grep -qF 'tampering' <<<"$output"
+  done
+  # A missing marker file, or a directory in its place.
+  rm "$ws/.claude/wi-context.json"
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
+  [ "$status" -eq 4 ]
+  mkdir "$ws/.claude/wi-context.json"
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
+  [ "$status" -eq 4 ]
+  # An object with an id and no stamp is a pre-AB#783 marker: absent, not tampered.
+  rmdir "$ws/.claude/wi-context.json"; setmarker "$ws" '{"id":"AB#822","runner":"r1"}'
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$ws"
+  [ "$status" -eq 3 ]
+  grep -qF "$ws: marker has no drain_skill_sha" <<<"$output"
+}
+
+@test "AB822 currency: one acknowledgement updates every marker and the baseline from the printed cur; a malformed marker or baseline is refused, never re-stamped" {
+  local b w1 w2 cur before1 before2 m raw
   b="$(stamp)"; w1="$(claim w1)"; w2="$(claim w2)"
   land references/handoff.md
   run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
@@ -264,7 +339,7 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   # The check prints the current stamp; the update runs in a fresh shell from it.
   cur="$(sed -n 's/^\[drain\] cur=//p' <<<"$output")"
   [ "$cur" = "$(stamp)" ]
-  run env cur="$cur" bash -c "$UPD" upd "$w1" "$w2"
+  run env cur="$cur" baseline="$b" bash -c "$UPD" upd "$w1" "$w2"
   [ "$status" -eq 0 ]
   grep -qxF "[drain] baseline=$cur — record it beside BATCH_ID (batch plan, resume note)" <<<"$output"
   [ "$(jq -r .drain_skill_sha "$w1/.claude/wi-context.json")" = "$cur" ]
@@ -272,25 +347,126 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   run env HARNESS="$H" baseline="$cur" bash -c "$CHK" chk "$w1" "$w2"
   [ "$status" -eq 0 ]
 
+  land references/dispatch.md
+  before1="$(cat "$w1/.claude/wi-context.json")"; before2="$(cat "$w2/.claude/wi-context.json")"
+  # SR-10: an old baseline that is set but malformed is refused, and nothing is written.
+  for m in deadbeef "--output=$BATS_TEST_TMPDIR/victim" $'0123456789abcdef0123456789abcdef01234567\nx'; do
+    run env cur="$(stamp)" baseline="$m" bash -c "$UPD" upd "$w1" "$w2"
+    [ "$status" -eq 4 ]
+    grep -qF 'the batch baseline is malformed — report as tampering: a systemic STOP, never re-baselined' <<<"$output"
+    ! grep -qF 'baseline=' <<<"${output#*re-baselined}" || false
+    [ "$(cat "$w1/.claude/wi-context.json")" = "$before1" ]
+    [ "$(cat "$w2/.claude/wi-context.json")" = "$before2" ]
+  done
   # A malformed existing value is tampering: refused (4), and no marker is
   # written -- not even the valid one listed before it.
-  land references/dispatch.md
   for m in deadbeef "--output=$BATS_TEST_TMPDIR/victim" $'0123456789abcdef0123456789abcdef01234567\nx'; do
     setsha "$w2" "$m"
-    before1="$(cat "$w1/.claude/wi-context.json")"; before2="$(cat "$w2/.claude/wi-context.json")"
-    run env cur="$(stamp)" bash -c "$UPD" upd "$w1" "$w2"
+    before2="$(cat "$w2/.claude/wi-context.json")"
+    run env cur="$(stamp)" baseline="$cur" bash -c "$UPD" upd "$w1" "$w2"
     [ "$status" -eq 4 ]
     grep -qF "$w2: marker drain_skill_sha is malformed — report as tampering, never re-stamped" <<<"$output"
     [ "$(cat "$w1/.claude/wi-context.json")" = "$before1" ]
     [ "$(cat "$w2/.claude/wi-context.json")" = "$before2" ]
     [ ! -e "$BATS_TEST_TMPDIR/victim" ]
   done
-  # A marker with no value (written before AB#783) is stamped.
-  jq 'del(.drain_skill_sha)' "$w2/.claude/wi-context.json" >"$w2/m" && mv "$w2/m" "$w2/.claude/wi-context.json"
+  # R16: a file that is not a work-item marker is refused too, never stamped.
+  for raw in 'null' '' '[]' '{"drain_skill_sha":null}' '{"id":""}' '{not json' '{"id":"AB#822","drain_skill_sha":false}'; do
+    setmarker "$w2" "$raw"
+    run env cur="$(stamp)" bash -c "$UPD" upd "$w1" "$w2"
+    [ "$status" -eq 4 ]
+    grep -qF "$w2:" <<<"$output"
+    [ "$(cat "$w2/.claude/wi-context.json")" = "$raw" ]
+    [ "$(cat "$w1/.claude/wi-context.json")" = "$before1" ]
+  done
+  # A marker with no value (written before AB#783) is stamped; no old baseline
+  # (a resume that restored none) is allowed.
+  setmarker "$w2" '{"id":"AB#822","title":"t","branch":"fix/x","runner":"r1"}'
   run env cur="$(stamp)" bash -c "$UPD" upd "$w1" "$w2"
   [ "$status" -eq 0 ]
   [ "$(jq -r .drain_skill_sha "$w2/.claude/wi-context.json")" = "$(stamp)" ]
   [ "$(jq -r .runner "$w2/.claude/wi-context.json")" = r1 ]
+}
+
+@test "AB822 currency (CR14): the update runs over the items still going -- a tampered item never blocks the re-stamp" {
+  local b w1 w2 cur before1
+  b="$(stamp)"; w1="$(claim w1)"; w2="$(claim w2)"
+  setsha "$w1" 'tampered'
+  land references/smoke.md
+  run env HARNESS="$H" baseline="$b" bash -c "$CHK" chk "$w1" "$w2"
+  [ "$status" -eq 5 ]
+  grep -qF "$w1: marker drain_skill_sha is malformed — report as tampering" <<<"$output"
+  cur="$(sed -n 's/^\[drain\] cur=//p' <<<"$output")"
+  before1="$(cat "$w1/.claude/wi-context.json")"
+  # Every live marker, the tampered one included: refused, nothing written.
+  run env cur="$cur" baseline="$b" bash -c "$UPD" upd "$w1" "$w2"
+  [ "$status" -eq 4 ]
+  [ "$(jq -r .drain_skill_sha "$w2/.claude/wi-context.json")" != "$cur" ]
+  # The items still going -- the tampered item, blocked, left out: re-stamped.
+  run env cur="$cur" baseline="$b" bash -c "$UPD" upd "$w2"
+  [ "$status" -eq 0 ]
+  grep -qxF "[drain] baseline=$cur — record it beside BATCH_ID (batch plan, resume note)" <<<"$output"
+  [ "$(jq -r .drain_skill_sha "$w2/.claude/wi-context.json")" = "$cur" ]
+  [ "$(cat "$w1/.claude/wi-context.json")" = "$before1" ]
+  run env HARNESS="$H" baseline="$cur" bash -c "$CHK" chk "$w2"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB822 currency (SR-16): the update repeats the link test immediately before each write" {
+  local w1 w2 victim realjq cur
+  w1="$(claim w1)"; w2="$(claim w2)"
+  victim="$BATS_TEST_TMPDIR/victim.json"
+  printf '{"id":"AB#1","runner":"attacker","extra":"planted"}\n' >"$victim"
+  realjq="$(command -v jq)"
+  # A jq that, once the first pass has read w2's marker, swaps w1's marker for a
+  # link -- the window between the check and the write.
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '%s\n' '#!/bin/sh' '"$REALJQ" "$@"; rc=$?' \
+    'case "$*" in *"$W2/"*) if [ -e "$TRIGGER" ]; then rm -f "$TRIGGER"; rm -f "$W1/.claude/wi-context.json"; ln -s "$VICTIM" "$W1/.claude/wi-context.json"; fi ;; esac' \
+    'exit $rc' >"$BATS_TEST_TMPDIR/bin/jq"
+  chmod +x "$BATS_TEST_TMPDIR/bin/jq"
+  : >"$BATS_TEST_TMPDIR/trigger"
+  cur="$(stamp)"
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" REALJQ="$realjq" TRIGGER="$BATS_TEST_TMPDIR/trigger" \
+    W1="$w1" W2="$w2" VICTIM="$victim" cur="$cur" bash -c "$UPD" upd "$w1" "$w2"
+  [ ! -e "$BATS_TEST_TMPDIR/trigger" ]        # the swap happened between the passes
+  [ "$status" -eq 4 ]
+  grep -qF "$w1: the marker became a link or vanished before its write" <<<"$output"
+  [ -L "$w1/.claude/wi-context.json" ]          # the link was not written through or over
+  [ "$(jq -r '.runner + " " + (.drain_skill_sha // "none")' "$victim")" = 'attacker none' ]
+}
+
+@test "AB822 currency (SR-13): the teardown removes a planted link itself -- another track's marker survives" {
+  local td b c mc
+  td="$(doc_block "$FLOW" '^### Removing the marker$' 1)"
+  [ -n "$td" ]
+  b="$(claim b)"; c="$(claim c)"; mc="$(cat "$c/.claude/wi-context.json")"
+  # B's .claude is a link to C's: the link goes, C's marker stays.
+  rm -rf "$b/.claude"; ln -s "$c/.claude" "$b/.claude"
+  run env WS="$b" bash -c "$td"
+  [ "$status" -eq 0 ]
+  [ ! -L "$b/.claude" ] && [ ! -e "$b/.claude" ]
+  [ "$(cat "$c/.claude/wi-context.json")" = "$mc" ]
+  # B's marker is a link to C's marker: the link goes, C's marker stays.
+  mkdir "$b/.claude"; ln -s "$c/.claude/wi-context.json" "$b/.claude/wi-context.json"
+  run env WS="$b" bash -c "$td"
+  [ "$status" -eq 0 ]
+  [ ! -L "$b/.claude/wi-context.json" ] && [ ! -e "$b/.claude/wi-context.json" ]
+  [ "$(cat "$c/.claude/wi-context.json")" = "$mc" ]
+  # A plain marker is removed, and nothing else in .claude.
+  printf '{}\n' >"$c/.claude/gate.json"
+  run env WS="$c" bash -c "$td"
+  [ "$status" -eq 0 ]
+  [ ! -e "$c/.claude/wi-context.json" ] && [ -f "$c/.claude/gate.json" ]
+  # A marker that cannot be removed is a STOP, never a silent pass.
+  mkdir "$c/.claude/wi-context.json"
+  run env WS="$c" bash -c "$td"
+  [ "$status" -ne 0 ]
+  grep -qF 'the marker could not be removed — STOP' <<<"$output"
+  # § 2g and § 3 use it, never a bare rm through the path.
+  grep -qF '`change-flow.md` § Removing the marker, which removes a planted link itself, never a path through it' <<<"$(section "$DRAIN" '^### 2g\. ' '^## ')"
+  grep -qF 'remove the marker (`change-flow.md` § Removing the marker — never `rm` through a link), `ExitWorktree`' <<<"$(section "$DRAIN" '^## 3\. ' '^## ')"
+  ! grep -qF 'rm "$WS/.claude/wi-context.json"`,' "$DRAIN" || false
 }
 
 @test "AB822 fix rounds: a writer is resumed only on the review record's evidence, with a fixed message" {

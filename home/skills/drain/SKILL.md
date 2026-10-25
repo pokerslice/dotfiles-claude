@@ -66,6 +66,27 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
 
 ## 0. Preflight
 
+**First — before step 1 — the batch baseline**: the stamp every `change-flow.md`
+§ Skill currency check compares against, the drain skill as this session read
+it. So it is the **first command** of § 0, run while the skill this session just
+read is still what `$HARNESS` holds: taken any later, a re-projection during
+preflight (step 1's pull and `install.sh`) would make it a skill the session
+never read. A **resume** restores it instead, like `BATCH_ID` (step 8: the resume
+note, else the batch plan; fresh drain or resume is decided there, by local state
+alone), and never takes it again — a fresh stamp matches whatever the skill now
+is, which is the change the check exists to see; a resume that restores none has
+no baseline, and the check STOPs for a full re-read. A **fresh drain** takes it,
+with `drain_skill_tree` from `change-flow.md` § The work-item marker:
+```sh
+baseline="$(drain_skill_tree)" && [[ $baseline =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
+  || { echo "[drain] cannot stamp the drain skill — STOP"; exit 1; }
+echo "[drain] baseline=$baseline"
+```
+Step 8 records it beside `BATCH_ID`. Every check this batch runs — the inherited
+own-runner claims a fresh drain adopts (step 8) included — compares against it,
+and a re-projection during § 0 is caught by the check immediately before the § 1
+gate.
+
 1. **Land on a clean default branch** — run the `/new-wi` procedure. Dirty tree
    or in-progress merge/rebase ⇒ STOP and ask; never stash or reset unasked.
    **Landing the repo is not landing the harness.** Where the runtime is
@@ -111,7 +132,7 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
      projected paths makes the projection source stale by design:** the
      Operator pulls it and re-runs `install.sh` before the next integrate, or
      that integrate is refused — and the skill currency check below runs again
-     after that re-projection, before the integrate (§ 2f).
+     immediately before every integrate (§ 2f).
    - **skill currency, against the batch baseline and each inherited marker** —
      a **process step**,
      not a gate: no hook reads the stamp — the AB#684 residual every § 0 check
@@ -119,35 +140,60 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
      can change under a batch, and a resume that follows a remembered recipe
      skips whatever changed. Run
      `change-flow.md` § Skill currency check once, with the **batch baseline**
-     restored from the resume note (else the batch plan — step 8; never taken
-     again) and every inherited marker: it recomputes the stamp
+     restored before step 1 (from the resume note, else the batch plan; never
+     taken again) and every inherited marker: it recomputes the stamp
      (`drain_skill_tree`, `change-flow.md` § The work-item marker) in
      `$HARNESS` and compares it with the baseline and with each marker's
      `drain_skill_sha`, reading each marker **file** only — the one thing this
-     bullet takes from an item worktree; no git command runs there.
-     **Different, absent or malformed ⇒ STOP**, and the stop is **systemic for
-     every track, on purpose**: a resume runs one skill, so a changed skill
-     re-plans every in-flight item, not only the one checked first. Changed:
-     re-read this skill, re-plan each item's remaining steps, and state which
-     steps changed (the block's `--stat` names the pages) to the operator as a
-     delta to the § 1 approval. Absent (no baseline, or a marker without a
-     stamp), or the old stamp in no object store (a dirty-tree stamp's objects
-     are never kept — the stamp writes nothing into `$HARNESS/.git`): nothing
-     to diff — re-read the whole skill and its references and re-plan, saying
-     the delta is unknown. Malformed (exit **4**): report it as **tampering**;
-     nothing runs with the value, it is **never re-stamped**, and that item is
-     blocked (§ 3). Only after the operator acknowledges the delta are the
-     stamps updated, in one run of the block's update for every live marker
-     (by key only — never a re-run of the marker write), and the baseline it
-     prints is recorded beside `BATCH_ID`. Under `--auto`, STOP and report;
+     bullet takes from an item worktree; no git command runs there. Its exits,
+     handled the same way wherever the check runs:
+     - **3 — different or absent ⇒ STOP**, and the stop is **systemic for
+       every track, on purpose**: a resume runs one skill, so a changed skill
+       re-plans every in-flight item, not only the one checked first. Changed:
+       re-read this skill, re-plan each item's remaining steps, and state which
+       steps changed (the block's `--stat` names the pages) to the operator as a
+       delta to the § 1 approval. Absent (no baseline, or a marker without a
+       stamp), or the old stamp in no object store (a dirty-tree stamp's objects
+       are never kept — the stamp writes nothing into `$HARNESS/.git`): nothing
+       to diff — re-read the whole skill and its references and re-plan, saying
+       the delta is unknown. **It halts for the operator, stamps no
+       `[drain-batch] … blocked` marker (§ 3), and the batch resumes on the
+       operator's acknowledgement** — a pause, not a batch end.
+     - **4 — tampering**: a malformed value, or a marker that is missing, not a
+       regular file, not a work-item marker or reached through a symlink.
+       Nothing runs with the value and it is **never re-stamped**. Each
+       tampering line names what it is about. A line naming a **marker's
+       worktree** blocks the item in that worktree (§ 3): it goes on to no push
+       and no write-back, and is left out of the update. The line naming the
+       **batch baseline** is a **systemic STOP** (§ 3) for the operator: the
+       update refuses to re-baseline over it.
+     - **5 — both**, changed and tampered: both handlings apply, so a tampered
+       marker never hides a change from the items still going.
+
+     Only after the operator acknowledges the delta are the stamps updated, in
+     one run of the block's update (by key only — never a re-run of the marker
+     write), with the old baseline, over the markers of the **items still
+     going**: never a blocked or tampered item's, so one tampered item cannot
+     block the batch's re-stamp, and never one whose writer is live (dispatched,
+     not yet reported) — that track's marker is updated by the same block once
+     its writer reports, under the same acknowledgement. The baseline the update
+     prints is recorded beside `BATCH_ID`. **First, the in-session record**
+     (step 8) takes what the acknowledgement owes: for **every** live item, each
+     finished § 2d or § 2e step the delta names — both, for an unknown delta —
+     as a re-run owed before that item's own § 2f push, and each track left out
+     of the update as a re-stamp owed. The re-stamp makes every later check
+     pass, so it is the record, not the check, that carries those re-runs to
+     each item (§ 2f). Under `--auto`, STOP and report;
      never rewrite. (A downstream PoC drain, 2026-10: the batch straddled
      AB#648's `[drain-batch]` markers, landed 2026-10-15; the resumed session
      followed a remembered recipe and no item was stamped.)
-     A live batch runs the same check again before every § 2f, immediately
-     before an integrate that follows a re-projection, and before the § 4 batch
-     close: a resume is not the only way to cross a skill change.
+     A live batch runs the same check again immediately before the § 1 gate,
+     before every § 2f, immediately before every integrate, and before the § 4
+     batch close: a resume is not the only way to cross a skill change.
 
-   Any of these failing is the same systemic blocker. (Observed AB#640: the
+   Any of these failing is the same systemic blocker — but a skill-currency
+   change (exit 3, or 5's change) is the pause above: it stamps no `blocked`
+   marker. (Observed AB#640: the
    runtime was projected from a second clone, `~/git/dotfiles-mui`, while the
    drain ran in a `dotfiles-claude` worktree; the resume skipped these checks,
    so the mismatch surfaced only at integrate, after six review rounds.)
@@ -265,18 +311,9 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
    resume note (the memory or plan file a resuming session reads first),
    together with the batch's **in-session record**: each item claimed under
    it and the outcome stamped, updated as each stamp is written — the path
-   of its review record, `$REVIEW_DIR` (§ 2e), and the batch baseline.
-   **Take the batch baseline here**, once: the drain skill as this session read
-   it, which every `change-flow.md` § Skill currency check compares against
-   (with `drain_skill_tree` from `change-flow.md` § The work-item marker):
-   ```sh
-   baseline="$(drain_skill_tree)" && [[ $baseline =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
-     || { echo "[drain] cannot stamp the drain skill — STOP"; exit 1; }
-   ```
-   A resume restores it like `BATCH_ID` and never takes it again — a fresh
-   stamp matches whatever the skill now is, which is the change the check
-   exists to see. A resume that restores none has no baseline: the check
-   STOPs for a full re-read.
+   of its review record, `$REVIEW_DIR` (§ 2e), the batch baseline (taken
+   before step 1), and what an acknowledged skill change owes (step 1): each
+   live item's § 2d/2e re-runs and each re-stamp left for a live writer.
    **A resume never re-mints, and never takes the id from the board.**
    `BATCH_ID` is restored from LOCAL state — the resume note first, else the
    batch plan written at this step — and passes `--check-batch-id` before any
@@ -305,6 +342,14 @@ No preflight step yet detects a *demotion* — a profile lowered since the
 previous drain; AB#745 tracks it.
 
 ## 1. One plan-mode gate per batch
+
+**Check skill currency first** — immediately before presenting the gate, run
+`change-flow.md` § Skill currency check with the batch baseline and every
+inherited marker, **unconditionally**: a re-projection during § 0 (step 1's pull
+and `install.sh`) changes the skill after this session read it, and only a check
+here catches it before the plan is approved. Its exits are handled as in § 0
+step 1; a delta found here is re-read and stated in the plan, whose approval is
+the acknowledgement the update waits for.
 
 Present, in plan mode, and get approval **once**: every item's id, title,
 classification, target agent, and **`verify_command` quoted verbatim** (this
@@ -734,17 +779,25 @@ First, check skill currency: run `change-flow.md` § Skill currency check with
 the batch baseline and **every live marker** (each item worktree in any track
 that still has one), before the scope check and before the push. A landing
 earlier in the batch can change the drain skill in `$HARNESS` while this item is
-in review. Exit **3** ⇒ **STOP before pushing**, handled as on resume (§ 0 step
-1): systemic for every track, the changed pages (the block's `--stat`) stated to
-the operator as a delta to the § 1 approval. Re-read those pages and **re-check
-this item's completed § 2d and § 2e evidence against them** before the push:
-the delta names every step whose rules changed — the bar, the review battery,
-the review record, what a report or the proposal must carry — and those steps
-re-run; an unknown delta (a full re-read) re-runs 2d and 2e. Then, on the
-operator's acknowledgement, one run of the block's update stamps every live
-marker and prints the new baseline. Exit **4** is **tampering**: reported, never
-re-stamped, and that item goes on to no push — it is blocked (§ 3), while the
-other markers' results stand. Under `--auto`, STOP and report.
+in review. Its exits are handled as in § 0 step 1. Exit **3** or **5** ⇒ **STOP
+before the next step** — the push, at this check; the integrate, at the check
+before it below — systemic for every track, with the changed pages (the block's
+`--stat`) stated to the operator as a delta to the § 1 approval. Re-read those
+pages; then **every live item** — this one and every other track's — whose
+completed § 2d or § 2e evidence the delta names re-checks it against them: the
+delta names every step whose rules changed — the bar, the review battery, the
+review record, what a report or the proposal must carry — and those steps
+re-run; an unknown delta (a full re-read) re-runs 2d and 2e. Each such re-run is
+entered in the in-session record as owed **before** the update re-stamps the
+markers (§ 0 step 1), and **no item is pushed while its record shows a re-run
+owed** — this item's are done before its push, every other item's before its
+own; the re-stamp makes the check pass, the record is what remembers. Then, on
+the operator's acknowledgement, one run of the block's update stamps the markers
+of the items still going and prints the new baseline. Exit **4** or **5** is
+also **tampering**: reported, never re-stamped, and the item in the worktree a
+tampering line names goes on to no push — it is blocked (§ 3) and left out of
+the update — while every other item's results stand; a line naming the batch
+baseline is a systemic STOP (§ 3). Under `--auto`, STOP and report.
 
 Then prove the diff is inside the surface that bought this item its track: `bash
 scripts/drain/check-scope.sh --worktree "$WS" --base "$base" --item "AB#${id}"
@@ -771,11 +824,13 @@ queue gated it twice, ~25 min, while its required `quality` check was already
 red, then ejected it at land.) Then **enqueue** the proposal and run `bash
 scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's
 declared capabilities and gates the **prospective merged result**, not the
-proposal head. **After any re-projection of `$HARNESS`** since this item's
-currency check — an integrate refused as stale, then the operator's pull and
-`install.sh` (§ 0 step 1) — run the skill currency check again **immediately
-before the integrate**, handled exactly as above: otherwise the item is
-integrated and written back under a skill it never checked. The queue lock is
+proposal head. **Immediately before every integrate** — unconditionally, not
+only after a re-projection the drain saw (an integrate refused as stale, then
+the operator's pull and `install.sh`, § 0 step 1): the operator or another
+session can re-project `$HARNESS` in their own terminal — run the skill currency
+check again, as its own Bash call before the integrate's, handled exactly as
+above: otherwise the item is integrated and written back under a skill it never
+checked. The queue lock is
 a bare `mkdir`, so integrate is supported only on macOS or GNU-coreutils hosts until AB#777 — not uutils (Ubuntu 25.10+/26.04
 default); see `docs/security.md`. Run integrate **detached — never under a bounded foreground
 timeout**: the gate is a multi-minute full-bar run, and a timeout (or any signal)
@@ -813,8 +868,9 @@ exit" is the authoritative convention, and `validate-config.sh` statically
 flags that shape in `home/skills/drain/` and `home/hooks/`.
 
 ### 2g. Write back, then tear down
-Board state **and** the PR URL go back to the source; then remove the marker and
-`ExitWorktree` (`board-ops.md` § Write-back). Not done until the source says so.
+Board state **and** the PR URL go back to the source; then remove the marker —
+`change-flow.md` § Removing the marker, which removes a planted link itself, never
+a path through it — and `ExitWorktree` (`board-ops.md` § Write-back). Not done until the source says so.
 **Read `bash scripts/forge/queue.sh outcomes` first**: integration exits **4**
 when it ejected a change, and an ejected item is written back as **rejected,
 with the reason** — never delivered. Read it on exit **65** too: a gate
@@ -832,11 +888,13 @@ Next item in each track, until the batch is exhausted or a **systemic** blocker
 appears: a DRY-RUN/unreachable board, a red base branch, an unusable port, a
 gate configuration error (`queue.sh integrate` exit 65 — the host cannot run the
 bar, e.g. not the pinned bats; `change-flow.md` § Exit codes), or the same
-failure twice. Systemic stops **every** track.
+failure twice. Systemic stops **every** track. (A skill-currency change is not
+a batch end: it pauses every track for the operator's acknowledgement and stamps
+no `blocked` marker, § 0 step 1.)
 
 A single blocked item is not systemic — the other tracks continue. Release it
-cleanly, **always in this order**: `rm "$WS/.claude/wi-context.json"`,
-`ExitWorktree`, then return the item (`update_item "$id" --state New`, or
+cleanly, **always in this order**: remove the marker (`change-flow.md` § Removing
+the marker — never `rm` through a link), `ExitWorktree`, then return the item (`update_item "$id" --state New`, or
 heading back to `[New]`), and record why — a surviving marker is a live grant
 for the next worktree there. Board mode: the record includes `[drain-batch]
 $BATCH_ID blocked` (after `--check-batch-id`, § 0 step 8); on a **systemic**
@@ -859,10 +917,11 @@ Before any step of the close, check skill currency: run `change-flow.md`
 § Skill currency check with the batch baseline and any marker still live —
 usually none, since § 2g and § 3 remove each marker, so the **baseline is what
 the close is checked against**: a last landing that changed the drain skill is
-caught here even with no item left in flight. Exit **3** ⇒ **STOP the close**,
+caught here even with no item left in flight. Exit **3** or **5** ⇒ **STOP the close**,
 with the same delta handling as on resume (§ 0 step 1); the close's steps below
 follow the skill as it now is, once the operator acknowledges and the update
-prints the new baseline. Exit **4** is tampering: STOP and report.
+prints the new baseline. Exit **4** or **5** is tampering (5: and the change):
+STOP and report.
 
 **First, prove each delivered item's review evidence.** Every item the
 in-session record shows `delivered` must have every review round 1..N in the

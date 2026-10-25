@@ -101,7 +101,7 @@ A clean-tree stamp stays diffable while its commit is in the harness; a
 dirty-tree stamp's objects are thrown away with the temp dir, so its resume is a
 full re-read. The hook does not read it, so a marker
 without one (written before AB#783, or by a non-drain flow) is still a valid
-grant; a drain runs the check below at the four points it names.
+grant; a drain runs the check below at the points it names.
 The rule and its bounds: `parallel.md` § One writer per workspace. **Never write the marker to `$(git rev-parse
 --show-toplevel)`** without `-C "$WS"`: run from the wrong cwd, that plants a
 live protected-path grant at the main checkout, where no drain is watching it.
@@ -112,111 +112,151 @@ A **process step**, not a gate: no hook reads the stamp, so a drain that skips i
 reads like one that ran it — the AB#684 residual every § 0 check carries. It
 compares the drain skill in `$HARNESS` now with two stamps:
 - the **batch baseline**, `$baseline`: one `drain_skill_tree` taken when this
-  session read the skill (SKILL.md § 0 step 8) and recorded beside `BATCH_ID` in
-  the § 1 batch plan and the resume note. A resume restores it from there and
-  never takes it again — a fresh stamp would hide the very change being checked
-  for. It is what the check means when no marker is left (§ 2g and § 3 remove
-  each one, so the § 4 close usually has none), and when an item was claimed
-  after the skill changed (its marker is current; the batch's reading of the
-  skill is not);
+  session read the skill (SKILL.md § 0, before step 1) and recorded beside
+  `BATCH_ID` in the § 1 batch plan and the resume note. A resume restores it from
+  there and never takes it again — a fresh stamp would hide the very change being
+  checked for. It is what the check means when no marker is left (§ 2g and § 3
+  remove each one, so the § 4 close usually has none), and when an item was
+  claimed after the skill changed (its marker is current; the batch's reading of
+  the skill is not);
 - **every live marker's** `drain_skill_sha`, one argument per item worktree.
 
-It runs at four points, the same block each time:
+It runs at five points, the same block each time:
 - **on resume**, with every inherited marker (SKILL.md § 0 step 1);
+- **immediately before the § 1 gate**, with every inherited marker —
+  unconditionally, so a re-projection during § 0 (step 1's pull and `install.sh`)
+  is caught before the plan is approved (SKILL.md § 1);
 - **before every § 2f**, before the scope check and the push, with every live
   marker — every item in any track that still has one, not only the one being
   published (SKILL.md § 2f);
-- **immediately before `queue.sh integrate`** whenever `$HARNESS` was
-  re-projected since the last check (SKILL.md § 2f) — a re-projection is how a
-  skill change reaches `$HARNESS`, so a check from before it says nothing about
-  the skill the item is integrated and written back under;
+- **immediately before every `queue.sh integrate`**, unconditionally (SKILL.md
+  § 2f) — a re-projection is how a skill change reaches `$HARNESS`, and the
+  operator or another session can make one the drain never sees, so a check from
+  before it says nothing about the skill the item is integrated and written back
+  under;
 - **before the § 4 batch close**, with any marker still live — usually none, so
   the baseline is the check (SKILL.md § 4).
 
 A batch can outlive the skill it was planned under: a landing that touches
 `home/skills/drain/` makes the projection source stale, the operator re-projects
 it, and `$HARNESS` then holds a skill the batch never read. The handling is the
-same at every point, below and in SKILL.md § 0. (AB#822: PR 171 changed the drain
-skill while AB#798 was in review; only a resume checked.)
+same at every point, below and in SKILL.md § 0 step 1. (AB#822: PR 171 changed
+the drain skill while AB#798 was in review; only a resume checked.)
 
 With `drain_skill_tree` from the block above, `$baseline` from the batch plan,
 and each live marker's worktree as an argument. Each marker is checked whatever
-the one before it found — the block exits once, with the worst result, after the
-loop — so one tampered or stale marker never hides another. It reads each marker
-**file** only; no git command runs in an item worktree, and a marker's value —
-attacker-writable, like any file there — reaches git only after it passes the
-same pattern the writer applied, as a variable after `--end-of-options`. It
-prints the current stamp first, as `cur=<sha>`, for the update below:
+the one before it found, and a change and a tampering are tracked apart, so one
+tampered or stale marker never hides another — nor a tampering a change. It reads
+each marker **file** only; no git command runs in an item worktree, and a
+marker's value — attacker-writable, like any file there — reaches git only after
+it passes the same pattern the writer applied, as a variable after
+`--end-of-options`. A marker is held to what the writer above produces: a regular
+file, reached through no symlink, holding one object with a non-empty string `id`.
+It prints the current stamp first, as `cur=<sha>`, for the update below, and a
+`result:` line last:
 ```sh
 re='^[0-9a-f]{40}([0-9a-f]{24})?$'
 cur="$(drain_skill_tree)" && [[ $cur =~ $re ]] || { echo "[drain] cannot stamp the drain skill — STOP"; exit 1; }
 echo "[drain] cur=$cur"
-rc=0; worse() { [ "$1" -le "$rc" ] || rc=$1; }
+changed=0 tampered=0
 if [ -z "${baseline:-}" ]; then
-  echo "[drain] no batch baseline — STOP: no stamp to diff, full re-read"; worse 3
+  echo "[drain] no batch baseline — STOP: no stamp to diff, full re-read"; changed=1
 elif ! [[ $baseline =~ $re ]]; then
-  echo "[drain] the batch baseline is malformed — report as tampering, STOP"; worse 4
+  echo "[drain] the batch baseline is malformed — report as tampering: a systemic STOP, never re-baselined"; tampered=1
 elif [ "$baseline" != "$cur" ]; then
   echo "[drain] the drain skill changed since this batch read it — STOP"
   drain_skill_tree "$baseline" >/dev/null \
     || echo "[drain] the baseline is not in the harness object store — full re-read"
-  worse 3
+  changed=1
 fi
 for WS in "$@"; do
   f="$WS/.claude/wi-context.json"
-  if [ -L "$WS/.claude" ] || [ -L "$f" ]; then
-    echo "[drain] $WS: the marker or its directory is a symlink — report as tampering, STOP"; worse 4; continue
+  if [ -L "$WS/.claude" ] || [ -L "$f" ] || [ ! -f "$f" ]; then
+    echo "[drain] $WS: the marker is missing, not a regular file, or reached through a symlink — report as tampering, STOP"
+    tampered=1; continue
   fi
-  m="$(jq -r '.drain_skill_sha // "" | tostring' "$f" 2>/dev/null)" || m=""
+  if ! m="$(jq -nr 'input | if type == "object" and (.id | type == "string") and (.id | length > 0)
+                  then .drain_skill_sha | if . == null then "" else tostring end
+                  else error("not a marker") end' "$f" 2>/dev/null)"; then
+    echo "[drain] $WS: not a work-item marker (one object with a string id) — report as tampering, STOP"
+    tampered=1; continue
+  fi
   if [ -z "$m" ]; then
-    echo "[drain] $WS: marker has no drain_skill_sha — STOP: no stamp to diff, full re-read"; worse 3
+    echo "[drain] $WS: marker has no drain_skill_sha — STOP: no stamp to diff, full re-read"; changed=1
   elif ! [[ $m =~ $re ]]; then
-    echo "[drain] $WS: marker drain_skill_sha is malformed — report as tampering, STOP"; worse 4
+    echo "[drain] $WS: marker drain_skill_sha is malformed — report as tampering, STOP"; tampered=1
   elif [ "$m" != "$cur" ]; then
     echo "[drain] $WS: the drain skill changed since this item was claimed — STOP"
     [ "$m" = "${baseline:-}" ] || drain_skill_tree "$m" >/dev/null \
       || echo "[drain] $WS: its stamp is not in the harness object store — full re-read"
-    worse 3
+    changed=1
   fi
 done
-exit "$rc"
+echo "[drain] result: changed=$changed tampered=$tampered"
+[ "$tampered" -eq 0 ] || exit $((changed ? 5 : 4))
+[ "$changed" -eq 0 ] || exit 3
+exit 0
 ```
 **0** = current: the baseline and every marker. **3** = changed: the printed
 `--stat` names the pages that changed, to re-read — or, when there is no stamp or
 the old tree is in no object store (a dirty-tree stamp, one another clone made, or
 a commit since rewritten and pruned), nothing can be diffed and the remedy is a
-full re-read. **4** = a malformed baseline or marker value, or a marker reached
-through a symlink: **tampering**. Nothing runs with the value, the marker is
-**never re-stamped** (the update below refuses it), and its item goes on to no
-push and no write-back — it is blocked (SKILL.md § 3). The exit is the worst of
-all of them; each line names its worktree.
+full re-read. **4** = tampering, and nothing changed: a malformed baseline or
+marker value, or a marker that is missing, not a regular file, not a work-item
+marker or reached through a symlink. Nothing runs with the value and it is
+**never re-stamped** (the update below refuses it). A tampering line about a
+marker names its worktree: that item goes on to no push and no write-back — it is
+blocked (SKILL.md § 3) and left out of the update. The baseline's line is a
+**systemic STOP** (SKILL.md § 3) for the operator: the update refuses to
+re-baseline over it. **5** = both, changed **and** tampered: both handlings
+apply, so a tampering never hides a change from the items still going. The
+`result:` line says the same in words; every other line names its worktree or the
+baseline.
 
-Only after the operator has acknowledged the delta (SKILL.md § 0) are the stamps
-updated — **one acknowledgement, one run: every live marker and the baseline
-together**, so the other tracks do not each stop again on the same change. Each
-marker is updated **by key only** — never by re-running the marker-write block,
-which re-derives `runner` from the current session (a different `RUNNER_ID` there
-takes the item over). `$cur` is the `cur=` value the check printed; in a fresh
-shell it is unset, so it is re-checked against the pattern first. Every marker
-is checked before any is written: one whose existing value is present but
-malformed is refused (**4**), never laundered into a valid stamp; one with no
-value (written before AB#783) is stamped. It prints the new baseline, which the
-orchestrator records beside `BATCH_ID` in the batch plan and the resume note:
+Only after the operator has acknowledged the delta (SKILL.md § 0 step 1) are the
+stamps updated — **one acknowledgement, one run: the markers of the items still
+going, and the baseline, together**, so the other tracks do not each stop again on
+the same change. The items still going are every live item **except** one a
+tampering line named (it is blocked, and one tampered item cannot block the
+batch's re-stamp) and one whose writer is live (dispatched, not yet reported: its
+marker is updated by this same block once the writer reports, under the same
+acknowledgement). Each marker is updated **by key only** — never by re-running the
+marker-write block, which re-derives `runner` from the current session (a
+different `RUNNER_ID` there takes the item over). `$cur` is the `cur=` value the
+check printed and `$baseline` the baseline it checked; in a fresh shell both are
+unset, so `$cur` is re-checked against the pattern, and an old baseline that is
+set but malformed is refused (**4**): a tampered baseline is the operator's to
+resolve, never laundered into a new one. Every marker is checked, as the check
+does, before any is written: one whose existing value is present but malformed,
+or that is not a work-item marker, is refused (**4**), never laundered into a
+valid stamp; one with no value (written before AB#783) is stamped. The link and
+regular-file test is repeated immediately before each write, so a marker swapped
+for a link after the first pass is refused too. It prints the new baseline, which
+the orchestrator records beside `BATCH_ID` in the batch plan and the resume note:
 ```sh
 re='^[0-9a-f]{40}([0-9a-f]{24})?$'
 [[ ${cur:-} =~ $re ]] || { echo "[drain] \$cur is not a drain skill tree sha — STOP"; exit 1; }
+[ -z "${baseline:-}" ] || [[ $baseline =~ $re ]] \
+  || { echo "[drain] the batch baseline is malformed — report as tampering: a systemic STOP, never re-baselined"; exit 4; }
+plain() {   # a regular marker file reached through no link — the writer's own test
+  [ ! -L "$1/.claude" ] && [ ! -L "$1/.claude/wi-context.json" ] && [ -f "$1/.claude/wi-context.json" ] \
+    && [ "$(cd -P "$1/.claude" && pwd)" = "$1/.claude" ]
+}
 for WS in "$@"; do
   f="$WS/.claude/wi-context.json"
-  if [ -L "$WS/.claude" ] || [ -L "$f" ] || [ ! -f "$f" ] \
-     || [ "$(cd -P "$WS/.claude" && pwd)" != "$WS/.claude" ]; then
-    echo "[drain] $WS: the marker or its directory is a symlink — report as tampering, STOP"; exit 4
-  fi
-  m="$(jq -r '.drain_skill_sha // "" | tostring' "$f")" || { echo "[drain] $WS: the marker does not parse — STOP"; exit 1; }
+  plain "$WS" \
+    || { echo "[drain] $WS: the marker is missing, not a regular file, or reached through a symlink — report as tampering, STOP"; exit 4; }
+  m="$(jq -nr 'input | if type == "object" and (.id | type == "string") and (.id | length > 0)
+               then .drain_skill_sha | if . == null then "" else tostring end
+               else error("not a marker") end' "$f" 2>/dev/null)" \
+    || { echo "[drain] $WS: not a work-item marker (one object with a string id) — report as tampering, never re-stamped, STOP"; exit 4; }
   [ -z "$m" ] || [[ $m =~ $re ]] \
     || { echo "[drain] $WS: marker drain_skill_sha is malformed — report as tampering, never re-stamped, STOP"; exit 4; }
 done
 for WS in "$@"; do
   f="$WS/.claude/wi-context.json"
+  plain "$WS" \
+    || { echo "[drain] $WS: the marker became a link or vanished before its write — report as tampering, STOP"; exit 4; }
   t="$(mktemp "$WS/.claude/.wi-context.XXXXXX")" || exit 1
   jq --arg s "$cur" '.drain_skill_sha = $s' "$f" >"$t" && mv -f "$t" "$f" || { rm -f "$t"; exit 1; }
 done
@@ -227,8 +267,24 @@ target's keys copied into the new marker), and writes through a fresh `mktemp`
 file renamed into place, never a fixed `.new` path.
 Under `--auto` there is no operator: STOP and report, never rewrite.
 
-Removing it is a step of both the success path (SKILL.md § 2g) and the blocked
-path (§ 3): `rm "$WS/.claude/wi-context.json"`, then `ExitWorktree`.
+### Removing the marker
+
+A step of both the success path (SKILL.md § 2g) and the blocked path (§ 3), before
+`ExitWorktree`. A tampered worktree is torn down on the blocked path, and its
+`.claude` or its marker may be a planted link — into another live track's
+worktree, say — so the teardown removes **the link itself, never a path through
+it**: a plain `rm "$WS/.claude/wi-context.json"` through a linked `.claude`
+deletes the other track's grant and leaves the link. A failure is a STOP: a
+surviving marker is a live grant for the next worktree there.
+```sh
+if [ -L "$WS/.claude" ]; then
+  rm -f -- "$WS/.claude"                        # the link, never what it points at
+elif [ -d "$WS/.claude" ]; then
+  rm -f -- "$WS/.claude/wi-context.json"        # a marker that is a link: the link goes
+fi
+{ [ ! -e "$WS/.claude/wi-context.json" ] && [ ! -L "$WS/.claude/wi-context.json" ]; } \
+  || { echo "[drain] $WS: the marker could not be removed — STOP"; exit 1; }
+```
 
 ## The base branch
 
