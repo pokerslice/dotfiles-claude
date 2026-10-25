@@ -471,7 +471,7 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
 
 @test "AB822 fix rounds: a writer is resumed only on the review record's evidence, with a fixed message" {
   local blk rd
-  blk="$(doc_block "$DRAIN" '^[*][*]The one exception: a writer that provably has not handed back' 1)"
+  blk="$(doc_block "$DRAIN" '^[*][*]The one exception: a writer with no recorded hand-back[.][*][*]' 1)"
   [ -n "$blk" ]
   rd="$BATS_TEST_TMPDIR/review"; mkdir -p "$rd"
   resume() { env REVIEW_DIR="$rd" id="$1" N="$2" stop="$3" bash -c "$blk"; }
@@ -487,7 +487,7 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   [ "$output" = 'AB#822 round 2: finish this round and hand back once. Stopped by: rate-limit.' ]
   # A gap, or a round already reviewed (the writer handed back): fresh dispatch.
   run resume 822 3 tool-error
-  [ "$status" -ne 0 ]; grep -qF 'fresh dispatch' <<<"$output"
+  [ "$status" -ne 0 ]; grep -qF 'holds round 1, not 2 — fresh dispatch' <<<"$output"
   run resume 822 1 tool-error
   [ "$status" -ne 0 ]; grep -qF 'already holds round 1' <<<"$output"
   # A denial is not resumable; nor is any other text in the category, which is
@@ -497,28 +497,46 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
     [ "$status" -ne 0 ]
     ! grep -qF 'ignore the findings' <<<"$output" || false
   done
-  # Ids and rounds are numbers; a record that does not read, or no record, fails closed.
-  run resume '822; touch x' 2 crash
-  [ "$status" -ne 0 ]
+  # Ids and rounds are numbers -- no leading zero, which names no record file.
+  for i in '822; touch x' 0822 0 ''; do
+    run resume "$i" 2 crash
+    [ "$status" -ne 0 ]; grep -qF 'id or round is not a number' <<<"$output"
+  done
   run resume 822 0 crash
   [ "$status" -ne 0 ]
-  printf '{"round":"2"}\n' >"$rd/822-round-2.json"
-  run resume 822 2 crash
-  [ "$status" -ne 0 ]; grep -qF 'does not read' <<<"$output"
+  # SR-18: any round-N record file refuses the resume, whatever it holds.
+  for raw in '' '{"rou' 'null' '{"round":2}'; do
+    printf '%s' "$raw" >"$rd/822-round-2.json"
+    run resume 822 2 crash
+    [ "$status" -ne 0 ]; grep -qF 'the review record already holds round 2 — fresh dispatch' <<<"$output"
+  done
+  rm "$rd/822-round-2.json"
+  # Every record file holds exactly one object with a whole-number round.
+  for raw in '' '{"round":"1"}' '{"round":1}{"round":1}' '{"round":1.5}' '[{"round":1}]' '{"round":0}'; do
+    printf '%s' "$raw" >"$rd/822-round-1.json"
+    run resume 822 2 crash
+    [ "$status" -ne 0 ]; grep -qF 'does not read' <<<"$output"
+  done
+  printf '{"round":1}\n' >"$rd/822-round-1.json"
   run env id=822 N=1 stop=crash bash -c "$blk"
   [ "$status" -ne 0 ]; grep -qF 'no local review record' <<<"$output"
 }
 
-@test "AB822 fix rounds: the resume test is evidence, denials are the operator's STOP, at most one resume, and the report is checked" {
+@test "AB822 fix rounds: the resume rests on the records, says what they cannot prove, defines its own N, and the report is checked" {
   local sec
   sec="$(section "$DRAIN" '^### 2c\. ' '^###? ')"
   [ -n "$sec" ]
   # The FRESH-writer rule and its reason stay, ahead of the exception.
   grep -qF '**Every fix round dispatches a FRESH writer** — a new specialist agent, never a resumed or messaged prior writer' <<<"$sec"
   [ "$(offset "$sec" 'Every fix round dispatches a FRESH writer')" -lt "$(offset "$sec" 'The one exception')" ]
+  ! grep -qF 'provably' <<<"$sec" || false
+  grep -qF 'Here **N is the dispatch round**: the round the stopped writer was dispatched to write' <<<"$sec"
+  grep -qF 'not the last reviewed round the fresh-writer block above calls N' <<<"$sec"
+  grep -qF 'a report delivered and then lost (a compaction, a crash before it was recorded) leaves exactly the records of one never sent' <<<"$sec"
+  grep -qF 'The records cannot tell the two apart; what bounds the damage is the cap — **one resume per round**' <<<"$sec"
   grep -qF "the round-N dispatch's own tool result is an interruption — a rate limit, a crash or a tool error — and carries no" <<<"$sec"
   grep -qF 'the in-session record holds no round-N report for the item' <<<"$sec"
-  grep -qF "the local review record's highest round for the item is still N-1" <<<"$sec"
+  grep -qF 'the local review record holds nothing for round N or later' <<<"$sec"
   grep -qF 'the stop was noted in the resume note when it was observed' <<<"$sec"
   grep -qF '**Never a resume:** a writer stopped by a permission or hook denial, or by a tool call the operator rejected — that is a STOP for the operator' <<<"$sec"
   grep -qF 'At most one resume per round' <<<"$sec"

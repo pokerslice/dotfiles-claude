@@ -573,17 +573,24 @@ finding text. Run the copy check (`board-ops.md` § Review-round record,
 drain, 2026-10: a fix round resumed its writer; the report never arrived and the
 operator pasted it in.)
 
-**The one exception: a writer that provably has not handed back.** A writer
-stopped mid-round may be resumed **once** to finish the **same** round — no new
-findings, no new scope — only when the records show it has not used its one
-`SubagentHandback`. A report that was delivered and then lost looks exactly like
-one never sent, and resuming that writer loses the round again, so the test is
-evidence, never the cause the orchestrator remembers. **All** of these hold:
+**The one exception: a writer with no recorded hand-back.** A writer stopped
+mid-round may be resumed **once** to finish the **same** round — no new findings,
+no new scope — only when the records hold no hand-back from it. Here **N is the
+dispatch round**: the round the stopped writer was dispatched to write, one more
+than the review rounds already recorded (the first dispatch is round 1) — not the
+last reviewed round the fresh-writer block above calls N. Be honest about what
+the records prove: a report delivered and then lost (a compaction, a crash before
+it was recorded) leaves exactly the records of one never sent, and resuming that
+writer loses the round again. The records cannot tell the two apart; what bounds
+the damage is the cap — **one resume per round**, after which the round goes to a
+fresh dispatch. So the decision is taken on the records, never on the cause the
+orchestrator remembers, and **all** of these hold:
 1. the round-N dispatch's own tool result is an interruption — a rate limit, a
    crash or a tool error — and carries no ```completion-report``` block;
 2. the in-session record holds no round-N report for the item;
-3. the local review record's highest round for the item is still N-1 (none, for
-   the first dispatch) — checked by the block below;
+3. the local review record holds nothing for round N or later, and its rounds
+   read cleanly up to N-1 (none, for the first dispatch) — checked by the block
+   below;
 4. the stop was noted in the resume note when it was observed (which writer,
    which round, the stop's category), before any resume.
 
@@ -598,25 +605,34 @@ dispatch. Once a writer has handed back, it is never resumed.
 The resume message is **fixed text**, the line this block prints and nothing
 else — no report, finding, error output or commit text, which reach a writer only
 through a handoff's framed `prior_rounds`; anything more is a fresh dispatch. Any
-non-zero exit is a fresh dispatch (or, for a denial, the operator's STOP):
+round-N record file — whatever it holds, an empty or truncated one included —
+refuses the resume, and every record file must hold exactly one object with a
+whole-number round. Any non-zero exit is a fresh dispatch (or, for a denial, the
+operator's STOP):
 ```sh
-[[ $id =~ ^[0-9]+$ && $N =~ ^[1-9][0-9]*$ ]] || { echo "[drain] resume: id or round is not a number — fresh dispatch"; exit 1; }
+[[ $id =~ ^[1-9][0-9]*$ && $N =~ ^[1-9][0-9]*$ ]] || { echo "[drain] resume: id or round is not a number — fresh dispatch"; exit 1; }
 case "$stop" in
   rate-limit|crash|tool-error) ;;
   *) echo "[drain] resume: only a rate limit, a crash or a tool error is resumable — a denial is the operator's STOP, anything else a fresh dispatch"; exit 1 ;;
 esac
 [ -d "${REVIEW_DIR:-}" ] || { echo "[drain] resume: no local review record — fresh dispatch"; exit 1; }
-set -- "$REVIEW_DIR/$id"-round-*.json
-if [ -e "$1" ]; then
-  hi="$(jq -n '[inputs.round] | if all(type == "number") then max else error("round") end' "$@")" \
-    && [[ $hi =~ ^[0-9]+$ ]] \
+for f in "$REVIEW_DIR/$id-round-$N"*.json; do
+  [ ! -e "$f" ] && [ ! -L "$f" ] || { echo "[drain] resume: the review record already holds round $N — fresh dispatch"; exit 1; }
+done
+hi=0
+for f in "$REVIEW_DIR/$id"-round-*.json; do
+  [ -e "$f" ] || continue
+  r="$(jq -n '[inputs] | if length == 1 and (.[0] | type) == "object" and (.[0].round | type) == "number"
+                           and .[0].round >= 1 and .[0].round <= 9999 and .[0].round == (.[0].round | floor)
+                        then .[0].round else error("record") end' "$f")" \
+    && [[ $r =~ ^[1-9][0-9]*$ ]] \
     || { echo "[drain] resume: the review record does not read — fresh dispatch"; exit 1; }
-else
-  hi=0
-fi
-[ "$hi" -eq $((N - 1)) ] || { echo "[drain] resume: the review record already holds round $hi — fresh dispatch"; exit 1; }
+  [ "$r" -le "$hi" ] || hi=$r
+done
+[ "$hi" -eq $((N - 1)) ] || { echo "[drain] resume: the review record holds round $hi, not $((N - 1)) — fresh dispatch"; exit 1; }
 printf 'AB#%s round %s: finish this round and hand back once. Stopped by: %s.\n' "$id" "$N" "$stop"
 ```
+
 The resumed writer's report is round N's completion report only after the
 checks every completion report gets (`handoff.md`: `class_inventory`, changed
 files against `target_files`, the verify result). (AB#800 round 3: the round's
