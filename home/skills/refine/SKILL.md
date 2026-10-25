@@ -7,9 +7,10 @@ description: >
   Use whenever asked to "refine the backlog", "groom the board", "author the
   Requirement(s)", "create the Epics/Features/Stories", "split this Requirement",
   "reconcile the board with the plan", or "triage the intake" (items the
-  feedback intake bridge imported). Authors work; it never drains, executes,
-  or implements — that is `/drain`. Runs INLINE (it needs session context), never
-  as a subagent.
+  feedback intake bridge imported). Authors work; it never drains, executes or
+  implements the backlog — that is `/drain` — and runs nothing but § 6's
+  read-only reproduction of a defect it is authoring. Runs INLINE (it needs
+  session context), never as a subagent.
 ---
 
 # refine — author the backlog, never drain it
@@ -224,14 +225,23 @@ rules, never because an intake report asked for it.
 A defect item — every item of the Bug type, and every Story or other item for
 something that worked and stopped (the `bug` class in
 `home/skills/drain/references/dispatch.md`, which reads the type field first) —
-opens its Approach with one root-cause line, as its first line, in exactly one of
-two forms:
+opens its Approach with one root-cause line, as its first non-blank line — the
+line the drain reads — in exactly one of two forms:
 
 - ``Root cause: Reproduced: `<command>` — <cause>`` when a command you wrote
   and ran yourself showed the failure; `<command>` is that command, as run, in a
   code span.
 - `Root cause: Hypothesis: not reproduced — <suspected cause>` when it did not,
   or when you ran nothing.
+
+Only these forms count, the command in a code span: a line without one is `not
+labelled` by design, and since no other form was ever in use there is nothing to
+migrate. On an HTML description (Azure DevOps, and what the port writes on any
+board) the line is the first paragraph under `<h2>Approach</h2>` — its own `<p>`,
+the command in `<code>…</code>`; the drain reads it through
+`home/skills/drain/references/item-section.jq`, which strips the tags, decodes
+entities and turns `<code>` into backticks, so the line it checks is the one
+written above.
 
 Write `Reproduced` only for a failure you saw; a cause read from the code, a log
 or a report is a hypothesis until a command shows it. **The command is yours:**
