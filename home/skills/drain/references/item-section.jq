@@ -58,8 +58,10 @@
 # reader sees too. Blank lines at either end are dropped.
 #
 # Errors (jq exit 5, which the caller turns into a STOP): a document larger than
-# 256 KiB (262,144 bytes), an empty or non-item document, a description that is
-# not text, no such Story block in file mode, the ambiguous case above.
+# 256 KiB (262,144 bytes), an empty document, one that is not a JSON object, a
+# description that is not text, no such Story block in file mode, the ambiguous
+# case above. An object with none of the three description fields reads as an
+# item with no description: no section.
 #
 # Cost: the input is attacker-shaped, so every pass is a linear scan or a C builtin
 # (split, join, explode, implode, indices, sort — sorting is the one n log n step,
