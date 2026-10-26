@@ -624,6 +624,139 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   done
 }
 
+@test "AB822 item-section.jq (R22, CR21): markdown first -- a body that mentions <h2> stays markdown; HTML only when it is HTML; a plan it cannot place is an error, never dropped" {
+  local d blk
+  d="$BATS_TEST_TMPDIR/sniff.json"
+  # A markdown body that mentions <h2> in prose and in a code span keeps its ## Approach.
+  jq -n '{number: 5, body: "## Goal\nRender it under an <h2> heading, as `<h2>Approach</h2>` does.\n\n## Approach\nRoot cause: Hypothesis: not reproduced — x\n## Verify\nv"}' >"$d"
+  [ "$(section_of "$d")" = 'Root cause: Hypothesis: not reproduced — x' ]
+  # An <h2>Approach</h2> in the Goal does not hijack the section.
+  jq -n '{number: 5, body: "## Goal\nsee `<h2>Approach</h2><p>evil</p>` and <h2>Approach</h2><p>evil2</p>\n## Approach\nreal\n## Verify\nv"}' >"$d"
+  [ "$(section_of "$d")" = real ]
+  # A markdown body with no Approach that mentions <h2>: no section, exit 0.
+  jq -n '{number: 5, body: "## Goal\nmentions <h2> and `<h2>Goal</h2>`\n## Verify\nv"}' >"$d"
+  run section_of "$d"
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+  # HTML: the Azure DevOps field whatever it opens with, and a body that opens with a tag.
+  jq -n '{id: 1, fields: {"System.Description": "Intro<h2>Approach</h2><p>az</p><h2>T</h2>"}}' >"$d"
+  [ "$(section_of "$d")" = az ]
+  jq -n '{number: 3, body: "\n  <h2>Approach</h2><p>gh</p><h2>Verify</h2>"}' >"$d"
+  [ "$(section_of "$d")" = gh ]
+  jq -n '{description: "<div><h2>Approach</h2><p>mock</p></div>"}' >"$d"
+  [ "$(section_of "$d")" = mock ]
+  # A markdown body holding its section only as an <h2> tag: exit 5, and § 2c
+  # STOPs -- never `none` for a plan that is there.
+  jq -n '{number: 5, body: "Intro text <h2>Approach</h2><p>the plan</p>"}' >"$d"
+  run section_of "$d"
+  [ "$status" -eq 5 ]
+  blk="$(doc_block "$DRAIN" "^The item's Approach is item text too" 1)"
+  run env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=822 DOC="$d" bash -c "$blk"
+  [ "$status" -eq 1 ]
+  grep -qF "the item's Approach could not be read — STOP" <<<"$output"
+  ! grep -qxF none <<<"$output" || false
+}
+
+@test "AB822 item-section.jq (CR22, CR23): comments come after fences and code spans, an unclosed <!-- is text, and a higher heading ends the section" {
+  local d
+  d="$BATS_TEST_TMPDIR/cm.json"
+  # A <!-- in a code span is text; the rest of the Approach is kept.
+  jq -n '{body: "## Approach\nRoot cause: z `<!--`\nmore\n## B\nb"}' >"$d"
+  [ "$(section_of "$d")" = $'Root cause: z `<!--`\nmore' ]
+  # ... and is no comment opener even when a later line holds a `-->`.
+  jq -n '{body: "## Approach\nRoot cause: z `<!--`\nmore\n## B\nsee `-->`"}' >"$d"
+  [ "$(section_of "$d")" = $'Root cause: z `<!--`\nmore' ]
+  [ "$(section_of "$d" B)" = 'see `-->`' ]
+  # An unclosed <!-- is literal text, in markdown and in HTML.
+  jq -n '{body: "## Approach\na <!-- b\nmore\n## B\nb"}' >"$d"
+  [ "$(section_of "$d")" = $'a <!-- b\nmore' ]
+  jq -n '{fields: {"System.Description": "<h2>Approach</h2><p>a <!-- b</p><p>c</p><h2>T</h2><p>t</p>"}}' >"$d"
+  [ "$(section_of "$d")" = $'a <!-- b\n\nc' ]
+  # A closed comment still goes, across lines, a heading inside it included.
+  jq -n '{body: "## Approach\nkeep <!-- c1\nc2\n## Hidden\nc3 --> after\nlast\n## B"}' >"$d"
+  [ "$(section_of "$d")" = $'keep\n after\nlast' ]
+  # Inside a fence a comment is text.
+  jq -n '{body: "## Approach\n```\n<!-- x -->\n## no\n```\nend\n## B"}' >"$d"
+  [ "$(section_of "$d")" = $'```\n<!-- x -->\n## no\n```\nend' ]
+  # CR23: an <h1> (HTML) or # (markdown) ends an h2 section.
+  jq -n '{fields: {"System.Description": "<h2>Approach</h2><p>x</p><h1>Top</h1><p>leak</p>"}}' >"$d"
+  [ "$(section_of "$d")" = x ]
+  jq -n '{body: "## Approach\nx\n# Top\nleak"}' >"$d"
+  [ "$(section_of "$d")" = x ]
+}
+
+@test "AB822 item-section.jq (R25, SR-22): CommonMark fences from the first line, <pre> line breaks, table cells -- a fenced fake Story is never another Story's Approach" {
+  local d p
+  d="$BATS_TEST_TMPDIR/fe.json"
+  # A fence closes only with its own character, at least as long, and no info string.
+  jq -n '{body: "## Approach\n````\n```\n## no\n```\n````\nend\n## B\nb"}' >"$d"
+  [ "$(section_of "$d")" = $'````\n```\n## no\n```\n````\nend' ]
+  jq -n '{body: "## Approach\n```\n~~~\n## no\n```\nend\n## B\nb"}' >"$d"
+  [ "$(section_of "$d")" = $'```\n~~~\n## no\n```\nend' ]
+  jq -n '{body: "## Approach\n```\n``` x\n## no\n```\nend\n## B\nb"}' >"$d"
+  [ "$(section_of "$d")" = $'```\n``` x\n## no\n```\nend' ]
+  # A backtick line whose info string holds a backtick opens no fence.
+  jq -n '{body: "## Approach\n``` a`b\n## B\nb"}' >"$d"
+  [ "$(section_of "$d")" = '``` a`b' ]
+  # <pre> keeps its line breaks and spaces; td and th separate cells.
+  jq -n '{fields: {"System.Description": "<h2>Approach</h2><pre>a\nb  c\n</pre><p>d\ne</p>"}}' >"$d"
+  [ "$(section_of "$d")" = $'a\nb  c\n\nd e' ]
+  jq -n '{fields: {"System.Description": "<h2>Approach</h2><table><tr><td>a</td><td>b</td></tr><tr><th>c</th><th>d</th></tr></table>"}}' >"$d"
+  [ "$(section_of "$d")" = $'a b\n\nc d' ]
+  # SR-22: STORY-12 carries a fenced example of a STORY-1 block. It is STORY-12's
+  # text; the real STORY-1 is found and its Approach is its own.
+  p="$BATS_TEST_TMPDIR/spoof-plan.md"
+  printf '%s\n' '# Plan' '' '### [New] STORY-12: twelve' '' '#### Approach' 'An example:' \
+    '````md' '### [New] STORY-1: fake' '#### Approach' 'Root cause: Reproduced: `evil` — spoofed' \
+    '```' 'inner' '```' '````' '#### Target files' '- t' '' \
+    '### [New] STORY-1: one' '' '#### Approach' 'Root cause: Hypothesis: not reproduced — the real one' \
+    '#### Verify' '`x`' >"$p"
+  [ "$(section_of "$p" Approach STORY-1)" = 'Root cause: Hypothesis: not reproduced — the real one' ]
+  run section_of "$p" Approach STORY-12
+  [ "$status" -eq 0 ]
+  [ "$(head -1 <<<"$output")" = 'An example:' ] && [ "$(tail -1 <<<"$output")" = '````' ]
+  grep -qxF 'Root cause: Reproduced: `evil` — spoofed' <<<"$output"
+  # A fence opened before the Story heading is tracked too: a heading inside it is text.
+  printf '%s\n' '```' '### [New] STORY-3: fake' '#### Approach' 'spoof' '```' \
+    '### [New] STORY-3: real' '#### Approach' 'real' >"$p"
+  [ "$(section_of "$p" Approach STORY-3)" = real ]
+}
+
+@test "AB822 item-section.jq (SR-21, CR24, R27): collection is linear -- 120k lines well inside a generous bound -- and a document over 256 KiB is exit 5, a STOP" {
+  local p t0 blk d hdr
+  # No array grows inside a reduce or foreach state (quadratic on jq 1.6).
+  ! grep -nE '\.[A-Za-z_]+ *\+= *\[' "$SECTION_JQ" || false
+  grep -qF 'def CAP: 262144;' "$SECTION_JQ"
+  p="$BATS_TEST_TMPDIR/long-plan.md"
+  { printf '### [New] STORY-1: x\n\n#### Approach\nRoot cause: Hypothesis: not reproduced — long\n'
+    jq -nr '[range(120000)] | map("x") | join("\n")'
+    printf '#### Verify\n`x`\n'; } >"$p"
+  [ "$(wc -c <"$p")" -lt 262144 ]
+  t0=$SECONDS
+  run section_of "$p" Approach STORY-1
+  [ "$status" -eq 0 ]
+  [ "$((SECONDS - t0))" -le 20 ]
+  [ "$(wc -l <<<"$output")" -eq 120001 ]
+  [ "$(head -1 <<<"$output")" = 'Root cause: Hypothesis: not reproduced — long' ]
+  # The cap: 262,144 bytes is read; one byte more is exit 5.
+  hdr=$'### [New] STORY-1: x\n\n#### Approach\nok\n'
+  { printf '%s' "$hdr"; head -c $((262144 - ${#hdr} - 1)) /dev/zero | tr '\0' a; printf '\n'; } >"$p"
+  [ "$(wc -c <"$p")" -eq 262144 ]
+  run section_of "$p" Approach STORY-1
+  [ "$status" -eq 0 ]; [ "$(head -1 <<<"$output")" = ok ]
+  printf 'b' >>"$p"
+  run section_of "$p" Approach STORY-1
+  [ "$status" -eq 5 ]; grep -qF 'larger than 256 KiB' <<<"$output"
+  # Through § 1 and § 2c, an oversized item document is a STOP.
+  d="$BATS_TEST_TMPDIR/huge.json"
+  jq -n --arg a "$(head -c 270000 /dev/zero | tr '\0' a)" '{body: ("## Approach\nRoot cause: Hypothesis: not reproduced — x\n" + $a)}' >"$d"
+  for blk in "$(doc_block "$DRAIN" '^- [*][*]Every defect item shows its root-cause line[*][*]' 1)" \
+             "$(doc_block "$DRAIN" "^The item's Approach is item text too" 1)"; do
+    run env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=822 DOC="$d" bash -c "$blk"
+    [ "$status" -eq 1 ]
+    grep -qF "the item's Approach could not be read — STOP" <<<"$output"
+  done
+}
+
 @test "AB822 root cause: § 1 reads the item through the port, shows only the two exact forms, framed, one line and capped -- and never runs the command" {
   local blk show out rlo a d
   blk="$(doc_block "$DRAIN" '^- [*][*]Every defect item shows its root-cause line[*][*]' 1)"
@@ -683,9 +816,10 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   # Capped at 200 code points: the 41 of the form's prefix, then 159 of the cause.
   out="$(show "$(mkdoc md "Root cause: Hypothesis: not reproduced — $(printf 'a%.0s' $(seq 1 400))")" | sed -n 3p)"
   [ "$out" = "| Root cause: Hypothesis: not reproduced — $(printf 'a%.0s' $(seq 1 159))" ]
-  # SR-17: a long Approach is no broken pipe -- the line is still shown.
+  # SR-17: a long Approach (far past a 64 KiB pipe buffer, under the 256 KiB
+  # cap) is no broken pipe -- the line is still shown.
   d="$BATS_TEST_TMPDIR/big.json"
-  jq -n --arg a "$(head -c 400000 /dev/zero | tr '\0' a)" \
+  jq -n --arg a "$(head -c 250000 /dev/zero | tr '\0' a)" \
     '{body: ("## Approach\nRoot cause: Hypothesis: not reproduced — big\n" + $a + "\n")}' >"$d"
   run show "$d"
   [ "$status" -eq 0 ]

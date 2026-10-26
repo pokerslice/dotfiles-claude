@@ -378,15 +378,20 @@ is the habit this replaces.
   only as a **file** — the one the port writes, read inside the same command that
   uses it: `get_item` writes the item document to `$ITEM` (file mode reads
   `docs/exec-plan.md` itself), and
-  `references/item-section.jq` extracts the named section from it — Azure DevOps
-  HTML (`<h2>` sections, `docs/work-item-schema.md`: tags stripped, entities
-  decoded, `<p>`, `<br>`, `<li>`, `<h*>` and the other block tags ending a line,
-  `<code>` as backticks), a markdown body, or, in file mode, the Story's block of
-  `docs/exec-plan.md` — and maps every line-breaking code point (CR, U+0085,
-  U+2028, U+2029 and the rest) to a line break, so the "one line" shown is one
-  line. `$mode` is § 0 step 2's (`board`, `file` or `ephemeral` — an ephemeral
-  item has no document, so no Approach). Exit **1** here is a **STOP** before the
-  gate, never a gate without the line:
+  `references/item-section.jq` extracts the named section from it — markdown
+  first (an ATX `## Approach` heading outside a fence, whatever the body says
+  about `<h2>`), else Azure DevOps HTML (`<h2>` sections,
+  `docs/work-item-schema.md`: tags stripped, entities decoded, `<p>`, `<br>`,
+  `<li>`, `<h*>` and the other block tags ending a line, `<code>` as backticks),
+  or, in file mode, the Story's block of `docs/exec-plan.md` — and maps every
+  line-breaking code point (CR, U+0085, U+2028, U+2029 and the rest) to a line
+  break, so the "one line" shown is one line. No section and a blank one are the
+  same answer, no Approach. The filter's exit **5** — a document over 256 KiB, or
+  one whose plan it cannot place (a markdown body holding the section only as an
+  `<h2>` tag) — is a failed read, never an empty Approach. `$mode` is § 0 step 2's
+  (`board`, `file` or `ephemeral` — an ephemeral item has no document, so no
+  Approach). Exit **1** here is a **STOP** before the gate, never a gate without
+  the line:
   ```sh
   set -o pipefail
   REFS="$HARNESS/home/skills/drain/references"
