@@ -69,7 +69,9 @@
 # jq 1.6) and nothing appended to an array held inside a reduce or foreach state
 # (each append copies it on jq 1.6): output is collected with `[foreach …]` and
 # sections are sliced once by index. Every regex runs on a short, bounded slice or
-# is one anchored scan. The 256 KiB cap bounds what is left.
+# is one scan of a single character class, which cannot backtrack. Measured on jq
+# 1.6, doubling the input a little more than doubles the time (100k lines in about
+# 3 s); the 256 KiB cap bounds what is left.
 
 def NL: [10] | implode;
 def CAP: 262144;
