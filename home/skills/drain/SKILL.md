@@ -190,6 +190,7 @@ gate.
      A live batch runs the same check again immediately before the § 1 gate,
      before every § 2f, immediately before every integrate, and before the § 4
      batch close: a resume is not the only way to cross a skill change.
+     <!-- DEFERRED: AB#827 (CR20, R20) -->
 
    Any of these failing is the same systemic blocker — but a skill-currency
    change (exit 3, or 5's change) is the pause above: it stamps no `blocked`
@@ -392,6 +393,7 @@ is the habit this replaces.
   (`board`, `file` or `ephemeral` — an ephemeral item has no document, so no
   Approach). Exit **1** here is a **STOP** before the gate, never a gate without
   the line:
+  <!-- DEFERRED: AB#827 (CR30, SR-23, SR-24, SR-26) -->
   ```sh
   set -o pipefail
   REFS="$HARNESS/home/skills/drain/references"
@@ -513,6 +515,7 @@ is no STOP: it dispatches with the fixed text `none` in the field (and § 1 show
 it as `root cause: not labelled`). Only a failed read or a failed build is a
 STOP, never a dispatch with an unframed or empty field. The block prints the
 field's value:
+<!-- DEFERRED: AB#827 (CR25, CR30, SR-26) -->
 ```sh
 set -o pipefail
 REFS="$HARNESS/home/skills/drain/references"

@@ -9,6 +9,7 @@ command below is `git -C "$WS"`, never a bare `git` that trusts the cwd.
 An item title is untrusted input. Unconstrained it reaches `git` as a refspec
 and the shell as arguments, so derive the slug mechanically:
 
+<!-- DEFERRED: AB#827 (SR-19) -->
 ```sh
 slug="$(printf '%s' "$title" \
   | tr '[:upper:]' '[:lower:]' \
@@ -39,6 +40,7 @@ would otherwise produce invalid JSON or inject shell. An invalid marker is worse
 than none — the gate denies the edit, and the cheapest recovery from a denial is
 the logged override this design exists to prevent.
 
+<!-- DEFERRED: AB#827 (SR-19) -->
 ```sh
 # The drain skill as one git tree sha: SKILL.md AND references/**, as on disk in
 # $HARNESS (SKILL.md § Ports) — dirty or clean, on any branch, from any cwd.
@@ -154,6 +156,7 @@ it passes the same pattern the writer applied, as a variable after
 file, reached through no symlink, holding one object with a non-empty string `id`.
 It prints the current stamp first, as `cur=<sha>`, for the update below, and a
 `result:` line last:
+<!-- DEFERRED: AB#828 (R28, SR-27, CR27, CR28) -->
 ```sh
 re='^[0-9a-f]{40}([0-9a-f]{24})?$'
 cur="$(drain_skill_tree)" && [[ $cur =~ $re ]] || { echo "[drain] cannot stamp the drain skill — STOP"; exit 1; }
@@ -233,6 +236,7 @@ valid stamp; one with no value (written before AB#783) is stamped. The link and
 regular-file test is repeated immediately before each write, so a marker swapped
 for a link after the first pass is refused too. It prints the new baseline, which
 the orchestrator records beside `BATCH_ID` in the batch plan and the resume note:
+<!-- DEFERRED: AB#828 (R21, SR-20, SR-28, CR28, CR29) -->
 ```sh
 re='^[0-9a-f]{40}([0-9a-f]{24})?$'
 [[ ${cur:-} =~ $re ]] || { echo "[drain] \$cur is not a drain skill tree sha — STOP"; exit 1; }
@@ -278,6 +282,7 @@ deletes the other track's grant and leaves the link. A failure is a STOP: a
 surviving marker is a live grant for the next worktree there. An unset, empty or
 relative `$WS` is a STOP too: `"$WS/.claude"` would then name `/.claude` or a path
 under the cwd, and the final test would pass on a marker never looked at.
+<!-- DEFERRED: AB#828 (SR-20) -->
 ```sh
 case "${WS:-}" in
   /?*) ;;
@@ -416,6 +421,7 @@ Strict order. `propose_change` reads the **remote** branch; it cannot see commit
 that exist only in the worktree, so a proposal opened before the push describes
 an empty or stale branch.
 
+<!-- DEFERRED: AB#827 (SR-19) -->
 ```sh
 # 1. everything committed in the worktree
 [ -z "$(git -C "$WS" status --porcelain)" ] || exit 1

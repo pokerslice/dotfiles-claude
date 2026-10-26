@@ -258,6 +258,8 @@ operator approves a fix knowing whether its cause was seen or guessed; any other
 shape shows there as `root cause: not labelled`. (AB#774, AB#799: a root cause
 written as fact had not been reproduced.)
 
+<!-- DEFERRED: AB#827 (SR-15) -->
+
 ## Reconciliation plan block
 
 Emit before mutating, and again (with results) after:

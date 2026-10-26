@@ -149,6 +149,7 @@ def tagname:
   .[0:16] | ascii_downcase
   | ([capture("^[ \t\n]*(?<n>/?[a-z][a-z0-9]*)")] | .[0].n) // "?";
 
+# DEFERRED: AB#827 (SR-24)
 def html_tokens:
   split("<")
   | [{text: .[0]}]
@@ -323,6 +324,7 @@ def story_block($story):
 | if $story != "" then
     md_records | story_block($story) | md_section($name) // ""
   else
+    # DEFERRED: AB#827 (SR-25)
     fromjson
     | if type != "object" then error("item-section.jq: not an item document") else . end
     | ((.fields | type) == "object" and (.fields | has("System.Description"))) as $az
