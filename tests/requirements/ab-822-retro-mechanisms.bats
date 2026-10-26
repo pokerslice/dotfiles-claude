@@ -522,6 +522,30 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   [ "$status" -ne 0 ]; grep -qF 'no local review record' <<<"$output"
 }
 
+@test "AB822 fix rounds (R24, CR26): any round-N record file refuses the resume -- an agent's .txt report alone included -- and round 10 is never round 1" {
+  local blk rd f
+  blk="$(doc_block "$DRAIN" '^[*][*]The one exception: a writer with no recorded hand-back[.][*][*]' 1)"
+  rd="$BATS_TEST_TMPDIR/review"; mkdir -p "$rd"
+  resume() { env REVIEW_DIR="$rd" id="$1" N="$2" stop="$3" bash -c "$blk"; }
+  printf '{"round":1}\n' >"$rd/822-round-1.json"
+  run resume 822 2 crash
+  [ "$status" -eq 0 ]
+  # Round 2's reviewer report was written, its .json not yet: the writer handed back.
+  for f in 822-round-2.reviewer.txt 822-round-2.security-reviewer.txt 822-round-2.code-review.txt; do
+    : >"$rd/$f"
+    run resume 822 2 crash
+    [ "$status" -ne 0 ]; grep -qF 'the review record already holds round 2 — fresh dispatch' <<<"$output"
+    rm "$rd/$f"
+  done
+  # Round 10's records are not round 1's: for N=1 the refusal names round 10.
+  rm "$rd/822-round-1.json"
+  printf '{"round":10}\n' >"$rd/822-round-10.json"; : >"$rd/822-round-10.reviewer.txt"
+  run resume 822 1 crash
+  [ "$status" -ne 0 ]
+  ! grep -qF 'already holds round 1 ' <<<"$output" || false
+  grep -qF 'holds round 10, not 0 — fresh dispatch' <<<"$output"
+}
+
 @test "AB822 fix rounds: the resume rests on the records, says what they cannot prove, defines its own N, and the report is checked" {
   local sec
   sec="$(section "$DRAIN" '^### 2c\. ' '^###? ')"

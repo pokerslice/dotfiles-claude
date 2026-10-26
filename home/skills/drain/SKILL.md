@@ -610,8 +610,10 @@ dispatch. Once a writer has handed back, it is never resumed.
 The resume message is **fixed text**, the line this block prints and nothing
 else — no report, finding, error output or commit text, which reach a writer only
 through a handoff's framed `prior_rounds`; anything more is a fresh dispatch. Any
-round-N record file — whatever it holds, an empty or truncated one included —
-refuses the resume, and every record file must hold exactly one object with a
+round-N record file — the round's `.json` or any agent's `.txt` report
+(`board-ops.md` § Review-round record), whatever it holds, an empty or truncated
+one included, and never round 10 for round 1 — refuses the resume, and every
+record file must hold exactly one object with a
 whole-number round. Any non-zero exit is a fresh dispatch (or, for a denial, the
 operator's STOP):
 ```sh
@@ -621,7 +623,7 @@ case "$stop" in
   *) echo "[drain] resume: only a rate limit, a crash or a tool error is resumable — a denial is the operator's STOP, anything else a fresh dispatch"; exit 1 ;;
 esac
 [ -d "${REVIEW_DIR:-}" ] || { echo "[drain] resume: no local review record — fresh dispatch"; exit 1; }
-for f in "$REVIEW_DIR/$id-round-$N"*.json; do
+for f in "$REVIEW_DIR/$id-round-$N".*; do
   [ ! -e "$f" ] && [ ! -L "$f" ] || { echo "[drain] resume: the review record already holds round $N — fresh dispatch"; exit 1; }
 done
 hi=0
