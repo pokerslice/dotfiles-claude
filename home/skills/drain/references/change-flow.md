@@ -275,8 +275,14 @@ A step of both the success path (SKILL.md § 2g) and the blocked path (§ 3), be
 worktree, say — so the teardown removes **the link itself, never a path through
 it**: a plain `rm "$WS/.claude/wi-context.json"` through a linked `.claude`
 deletes the other track's grant and leaves the link. A failure is a STOP: a
-surviving marker is a live grant for the next worktree there.
+surviving marker is a live grant for the next worktree there. An unset, empty or
+relative `$WS` is a STOP too: `"$WS/.claude"` would then name `/.claude` or a path
+under the cwd, and the final test would pass on a marker never looked at.
 ```sh
+case "${WS:-}" in
+  /?*) ;;
+  *) echo "[drain] teardown: \$WS is not an absolute worktree path — STOP"; exit 1 ;;
+esac
 if [ -L "$WS/.claude" ]; then
   rm -f -- "$WS/.claude"                        # the link, never what it points at
 elif [ -d "$WS/.claude" ]; then

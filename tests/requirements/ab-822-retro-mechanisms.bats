@@ -469,6 +469,24 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   ! grep -qF 'rm "$WS/.claude/wi-context.json"`,' "$DRAIN" || false
 }
 
+@test "AB822 currency (R26): the teardown refuses an unset, empty or relative \$WS -- never a pass on a marker it never looked at" {
+  local td c mc
+  td="$(doc_block "$FLOW" '^### Removing the marker$' 1)"
+  [ -n "$td" ]
+  c="$(claim c)"; mc="$(cat "$c/.claude/wi-context.json")"
+  run env -u WS bash -c "$td"
+  [ "$status" -eq 1 ]; grep -qF 'teardown: $WS is not an absolute worktree path — STOP' <<<"$output"
+  for w in '' / . c "${c#/}"; do
+    cd "$BATS_TEST_TMPDIR"
+    run env WS="$w" bash -c "$td"
+    [ "$status" -eq 1 ]; grep -qF 'is not an absolute worktree path — STOP' <<<"$output"
+  done
+  # Nothing was removed, through the cwd or otherwise.
+  [ "$(cat "$c/.claude/wi-context.json")" = "$mc" ]
+  run env WS="$c" bash -c "$td"
+  [ "$status" -eq 0 ]; [ ! -e "$c/.claude/wi-context.json" ]
+}
+
 @test "AB822 fix rounds: a writer is resumed only on the review record's evidence, with a fixed message" {
   local blk rd
   blk="$(doc_block "$DRAIN" '^[*][*]The one exception: a writer with no recorded hand-back[.][*][*]' 1)"
