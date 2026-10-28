@@ -283,6 +283,7 @@ surviving marker is a live grant for the next worktree there. An unset, empty or
 relative `$WS` is a STOP too: `"$WS/.claude"` would then name `/.claude` or a path
 under the cwd, and the final test would pass on a marker never looked at.
 <!-- DEFERRED: AB#828 (SR-20) -->
+<!-- DEFERRED: AB#834 (SR-33, CR38) -->
 ```sh
 case "${WS:-}" in
   /?*) ;;

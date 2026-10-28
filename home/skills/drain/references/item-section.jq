@@ -10,6 +10,7 @@
 #
 # Always read raw (-R), whole (-s) and with -n: the filter parses the document
 # itself, so an empty or truncated file is an error, never an empty section.
+# DEFERRED: AB#834 (R30, R32, SR-29, SR-30, SR-31, SR-32, CR31, CR32, CR33, CR34, CR35, CR36, CR37, CR39, CR40)
 #   --arg story ''        the file is the JSON document `get_item` printed. Its
 #                         description is .fields["System.Description"]
 #                         (azuredevops), .description (mock) or .body (github);

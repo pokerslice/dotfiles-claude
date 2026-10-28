@@ -619,6 +619,7 @@ one included, and never round 10 for round 1 — refuses the resume, and every
 record file must hold exactly one object with a
 whole-number round. Any non-zero exit is a fresh dispatch (or, for a denial, the
 operator's STOP):
+<!-- DEFERRED: AB#834 (R31) -->
 ```sh
 [[ $id =~ ^[1-9][0-9]*$ && $N =~ ^[1-9][0-9]*$ ]] || { echo "[drain] resume: id or round is not a number — fresh dispatch"; exit 1; }
 case "$stop" in
