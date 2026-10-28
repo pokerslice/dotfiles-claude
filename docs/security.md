@@ -597,13 +597,10 @@ commit SHA (or a verified checksum) fixes the bytes:
   release, not the image version, which still floats).
 
 **Unpinned residual: plugin marketplaces.** `home/settings.base.json` enables
-`frontend-design@claude-plugins-official` and
-`andrej-karpathy-skills@karpathy-skills`, and registers the `karpathy-skills`
-marketplace as the GitHub repo `forrestchang/andrej-karpathy-skills` with no ref
-or SHA. Both plugins therefore resolve to whatever their marketplace serves when
-Claude Code fetches it, with no pin, and are available in every session.
-`claude-plugins-official` is Anthropic's official marketplace;
-`karpathy-skills` is third-party content. Pinning is tracked under **AB#734**.
+`frontend-design@claude-plugins-official` from `claude-plugins-official`,
+Anthropic's official marketplace, with no ref or SHA. The plugin therefore
+resolves to whatever that marketplace serves when Claude Code fetches it, with
+no pin, and is available in every session. Pinning is tracked under **AB#734**.
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.
