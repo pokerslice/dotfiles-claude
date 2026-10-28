@@ -790,7 +790,10 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   [ "$status" -eq 5 ]; grep -qF 'larger than 256 KiB' <<<"$output"
   # Through § 1 and § 2c, an oversized item document is a STOP.
   d="$BATS_TEST_TMPDIR/huge.json"
-  jq -n --arg a "$(head -c 270000 /dev/zero | tr '\0' a)" '{body: ("## Approach\nRoot cause: Hypothesis: not reproduced — x\n" + $a)}' >"$d"
+  # The filler is read from a file, never passed as one argv string: Linux
+  # refuses a single argument over 128 KiB (MAX_ARG_STRLEN, E2BIG, exit 126).
+  head -c 270000 /dev/zero | tr '\0' a >"$BATS_TEST_TMPDIR/fill"
+  jq -n --rawfile a "$BATS_TEST_TMPDIR/fill" '{body: ("## Approach\nRoot cause: Hypothesis: not reproduced — x\n" + $a)}' >"$d"
   for blk in "$(doc_block "$DRAIN" '^- [*][*]Every defect item shows its root-cause line[*][*]' 1)" \
              "$(doc_block "$DRAIN" "^The item's Approach is item text too" 1)"; do
     run env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=822 DOC="$d" bash -c "$blk"
@@ -861,7 +864,8 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   # SR-17: a long Approach (far past a 64 KiB pipe buffer, under the 256 KiB
   # cap) is no broken pipe -- the line is still shown.
   d="$BATS_TEST_TMPDIR/big.json"
-  jq -n --arg a "$(head -c 250000 /dev/zero | tr '\0' a)" \
+  head -c 250000 /dev/zero | tr '\0' a >"$BATS_TEST_TMPDIR/fill"      # a file, not argv (Linux E2BIG)
+  jq -n --rawfile a "$BATS_TEST_TMPDIR/fill" \
     '{body: ("## Approach\nRoot cause: Hypothesis: not reproduced — big\n" + $a + "\n")}' >"$d"
   run show "$d"
   [ "$status" -eq 0 ]
