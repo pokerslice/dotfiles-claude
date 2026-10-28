@@ -110,6 +110,7 @@ setmarker() {   # setmarker <ws> <raw contents> -- replace the whole marker file
 
 # mkdoc <html|md|none> [approach] -- an item document as get_item prints it, the
 # Approach given as data (jq --arg); prints its path.
+# DEFERRED: AB#823 (R36, R37, CR41, CR42, CR43, CR44)
 mkdoc() {
   local f
   f="$(mktemp "$BATS_TEST_TMPDIR/doc.XXXXXX")"
