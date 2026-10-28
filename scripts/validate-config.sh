@@ -2722,6 +2722,210 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# AB#662: docs/security.md promises to describe each control "at the strength
+# the shipped default actually enforces". A promise in prose decays the way
+# every other convention here did — a new heading reads as a shipped control,
+# a label drifts from "(partially implemented)" to "(implemented)" — so the
+# claims are traced at HEADING level (never by scanning sentence wording) to
+# docs/security-claims.manifest, whose header defines the row format and the
+# four statuses. This section fails on:
+#   - an in-scope heading (## and deeper, from the first `## ` heading up to
+#     `## Incident response`; a missing end marker widens the scope to EOF,
+#     which fails closed) without `<!-- claim: <id> -->` on the next line;
+#   - a line opening with a claim anchor anywhere else in the document (a
+#     stray anchor would let a row look traced while no heading carries it);
+#     an anchor that is malformed (`<!-- claim:x-->`) is stray, not bound;
+#   - an anchor with no manifest row, a row with no anchor, a duplicate id, a
+#     malformed row or an unknown status;
+#   - an enforced/partial row with no evidence, or any evidence item that does
+#     not resolve: a path must be a repo-relative regular file; a
+#     `section:<name>` must be a real `echo "== … =="` section of THIS script
+#     AND carry a `section:<name>|covered|` row in
+#     tests/gate-falsification.manifest (a section with no falsification
+#     artifact is not evidence that anything is enforced — REQ-543);
+#   - a heading label that disagrees with its row: "(implemented)" ⇒ enforced,
+#     "(partially implemented)" ⇒ partial, "aspirational" ⇒ aspirational,
+#     "deferred" ⇒ deferred (case-insensitive). An unlabelled heading may carry
+#     any status.
+# What it does NOT prove: that the evidence file actually tests the claim. It
+# proves the claim names something that exists and was reviewed into the
+# manifest; the reviewer still judges whether the evidence fits. Paths are read
+# from fixed repo-relative locations (no env override): the tests exercise it
+# on a sandboxed copy of the tree.
+# -----------------------------------------------------------------------------
+echo "== security.md claims trace to evidence (AB#662) =="
+sct_doc="docs/security.md"
+sct_manifest="docs/security-claims.manifest"
+sct_gfm="tests/gate-falsification.manifest"
+sct_fail=0
+sct_id_re='^[a-z0-9]+(-[a-z0-9]+)*$'
+if [ ! -f "$sct_doc" ] || [ ! -f "$sct_manifest" ] || [ ! -f "$sct_gfm" ]; then
+  echo "FAIL: $sct_doc, $sct_manifest and $sct_gfm must all exist for the claim trace"
+  sct_fail=1
+else
+  # Section names of THIS script, by the same whitespace-tolerant shape the
+  # REQ-543 discovery below uses.
+  sct_sections="$(sed -nE 's/^[[:space:]]*echo "== (.*) =="$/\1/p' scripts/validate-config.sh)"
+
+  # --- manifest rows -> "id<TAB>status" lines in sct_rows
+  sct_rows=""
+  sct_n=0
+  while IFS= read -r sct_row || [ -n "$sct_row" ]; do
+    sct_n=$((sct_n + 1))
+    case "$sct_row" in ''|'#'*) continue ;; esac
+    if [ -z "${sct_row//[[:space:]]/}" ]; then continue; fi
+    sct_pipes="${sct_row//[^|]/}"
+    if [ "${#sct_pipes}" -ne 2 ]; then
+      echo "FAIL: $sct_manifest:$sct_n: malformed row (want claim-id|status|evidence): $sct_row"
+      sct_fail=1; continue
+    fi
+    IFS='|' read -r sct_id sct_status sct_ev <<<"$sct_row"
+    if ! grep -qE "$sct_id_re" <<<"$sct_id"; then
+      echo "FAIL: $sct_manifest:$sct_n: claim id '$sct_id' is not lower-kebab"
+      sct_fail=1; continue
+    fi
+    if printf '%s\n' "$sct_rows" | cut -f1 | grep -qxF -- "$sct_id"; then
+      echo "FAIL: $sct_manifest:$sct_n: duplicate claim id '$sct_id'"
+      sct_fail=1; continue
+    fi
+    case "$sct_status" in
+      enforced|partial|aspirational|deferred) ;;
+      *) echo "FAIL: $sct_manifest:$sct_n: row '$sct_id' has unknown status '$sct_status' (enforced|partial|aspirational|deferred)"
+         sct_fail=1; continue ;;
+    esac
+    sct_rows="${sct_rows}${sct_id}	${sct_status}
+"
+    # Evidence: space-separated repo paths, then zero or more section:<name>
+    # items, each running to the next `section:` word or the end of the field.
+    sct_ev_items="$(printf '%s\n' "$sct_ev" | awk '{
+      n = split($0, w, " "); cur = ""; insec = 0
+      for (i = 1; i <= n; i++) {
+        if (w[i] ~ /^section:/) { if (insec) print "S\t" cur; cur = substr(w[i], 9); insec = 1 }
+        else if (insec) cur = cur " " w[i]
+        else print "P\t" w[i]
+      }
+      if (insec) print "S\t" cur
+    }')"
+    if [ -z "$sct_ev_items" ]; then
+      case "$sct_status" in
+        enforced|partial)
+          echo "FAIL: $sct_manifest:$sct_n: row '$sct_id' is $sct_status but names no evidence"
+          sct_fail=1 ;;
+      esac
+      continue
+    fi
+    while IFS='	' read -r sct_kind sct_item; do
+      if [ "$sct_kind" = "P" ]; then
+        case "$sct_item" in
+          /*|..|../*|*/../*|*/..)
+            echo "FAIL: $sct_manifest:$sct_n: row '$sct_id' evidence '$sct_item' is not a repo-relative path"
+            sct_fail=1; continue ;;
+        esac
+        if [ ! -f "$sct_item" ]; then
+          echo "FAIL: $sct_manifest:$sct_n: row '$sct_id' evidence '$sct_item' does not exist"
+          sct_fail=1
+        fi
+      elif ! printf '%s\n' "$sct_sections" | grep -qxF -- "$sct_item" || [ -z "$sct_item" ]; then
+        echo "FAIL: $sct_manifest:$sct_n: row '$sct_id' evidence 'section:$sct_item' is not a validate-config.sh section"
+        sct_fail=1
+      elif ! SCT_P="section:$sct_item|covered|" awk 'index($0, ENVIRON["SCT_P"]) == 1 { f = 1 } END { exit !f }' "$sct_gfm"; then
+        echo "FAIL: $sct_manifest:$sct_n: row '$sct_id' evidence 'section:$sct_item' has no covered falsification row in $sct_gfm"
+        sct_fail=1
+      fi
+    done <<<"$sct_ev_items"
+  done <"$sct_manifest"
+
+  # --- in-scope headings and their anchors: "H<TAB>line<TAB>id-or-<TAB>text",
+  # and "S<TAB>line" for an anchor not directly under an in-scope heading.
+  # Fenced code blocks are skipped (a `# comment` in a shell example is not a
+  # heading).
+  sct_heads="$(awk '
+    function flush(anchor) { print "H\t" hl "\t" anchor "\t" ht; pend = 0 }
+    {
+      line = $0
+      if (pend) {
+        if (line ~ /^<!-- claim: [^ ]+ -->[ \t]*$/) {
+          id = line; sub(/^<!-- claim: /, "", id); sub(/ -->[ \t]*$/, "", id)
+          flush(id); next
+        }
+        flush("-")
+      }
+      if (line ~ /^[ \t]*(```|~~~)/) { fence = !fence; next }
+      if (fence) next
+      if (!done && line ~ /^##[ \t]/) {
+        if (line ~ /^##[ \t]+Incident response/) { done = 1; scope = 0 }
+        else scope = 1
+      }
+      if (scope && line ~ /^##+[ \t]/) {
+        ht = line; sub(/^#+[ \t]+/, "", ht); hl = NR; pend = 1; next
+      }
+      # A line that opens with a claim comment is an anchor; a mention inside
+      # prose (in backticks) is not.
+      if (line ~ /^[ \t]*<!--[ \t]*claim:/) print "S\t" NR
+    }
+    END { if (pend) flush("-") }
+  ' "$sct_doc")"
+
+  sct_anchor_ids=""
+  sct_h_n=0
+  while IFS='	' read -r sct_kind sct_line sct_id sct_text; do
+    [ -z "$sct_kind" ] && continue
+    if [ "$sct_kind" = "S" ]; then
+      echo "FAIL: $sct_doc:$sct_line: claim anchor is not on the line directly after an in-scope heading"
+      sct_fail=1; continue
+    fi
+    sct_h_n=$((sct_h_n + 1))
+    if [ "$sct_id" = "-" ]; then
+      echo "FAIL: $sct_doc:$sct_line: heading \"$sct_text\" has no claim anchor (<!-- claim: <id> --> on the next line)"
+      sct_fail=1; continue
+    fi
+    if ! grep -qE "$sct_id_re" <<<"$sct_id"; then
+      echo "FAIL: $sct_doc:$sct_line: heading \"$sct_text\" has claim id '$sct_id', which is not lower-kebab"
+      sct_fail=1; continue
+    fi
+    if printf '%s\n' "$sct_anchor_ids" | grep -qxF -- "$sct_id"; then
+      echo "FAIL: $sct_doc:$sct_line: duplicate claim id '$sct_id' (heading \"$sct_text\")"
+      sct_fail=1; continue
+    fi
+    sct_anchor_ids="${sct_anchor_ids}${sct_id}
+"
+    sct_status="$(printf '%s' "$sct_rows" | awk -F'\t' -v k="$sct_id" '$1 == k { print $2; exit }')"
+    if [ -z "$sct_status" ]; then
+      echo "FAIL: $sct_doc:$sct_line: claim anchor '$sct_id' has no row in $sct_manifest"
+      sct_fail=1; continue
+    fi
+    sct_lc="$(printf '%s' "$sct_text" | tr '[:upper:]' '[:lower:]')"
+    for sct_label in enforced partial aspirational deferred; do
+      case "$sct_label:$sct_lc" in
+        "enforced:"*"(implemented)"*|"partial:"*"(partially implemented)"*|"aspirational:"*aspirational*|"deferred:"*deferred*)
+          if [ "$sct_label" != "$sct_status" ]; then
+            echo "FAIL: $sct_doc:$sct_line: heading \"$sct_text\" is labelled $sct_label but its row '$sct_id' is $sct_status"
+            sct_fail=1
+          fi ;;
+      esac
+    done
+  done <<<"$sct_heads"
+
+  if [ "$sct_h_n" -eq 0 ]; then
+    echo "FAIL: $sct_doc: no in-scope heading found — the trace would pass vacuously"
+    sct_fail=1
+  fi
+  while IFS= read -r sct_id; do
+    [ -z "$sct_id" ] && continue
+    if ! printf '%s\n' "$sct_anchor_ids" | grep -qxF -- "$sct_id"; then
+      echo "FAIL: $sct_manifest: row '$sct_id' has no claim anchor in $sct_doc"
+      sct_fail=1
+    fi
+  done < <(printf '%s' "$sct_rows" | cut -f1)
+
+  if [ "$sct_fail" -eq 0 ]; then
+    sct_count() { printf '%s' "$sct_rows" | awk -F'\t' -v s="$1" '$2 == s { n++ } END { print n + 0 }'; }
+    echo "ok:   $sct_h_n in-scope security.md headings each trace to a manifest row with resolving evidence ($(sct_count enforced) enforced, $(sct_count partial) partial, $(sct_count aspirational) aspirational, $(sct_count deferred) deferred)"
+  fi
+fi
+[ "$sct_fail" -eq 0 ] || fail=1
+
+# -----------------------------------------------------------------------------
 # REQ-543 (AB#546): a gate — hook or validate-config.sh section — is not
 # evidence that anything is enforced until something has been shown to make it
 # FAIL. Seven "passes that proved nothing" reached review before this was a

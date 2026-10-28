@@ -186,6 +186,23 @@ section:Board config carries no credential|covered|scripts/validate-config.sh|ne
 section:Forge port: no code-host access outside scripts/forge/|covered|scripts/validate-config.sh|negative control — a synthetic 'gh pr merge' line is caught by the code-host-access scan above, confirming it has teeth
 section:Piped commands are not gated on directly (AB#544)|covered|scripts/validate-config.sh|line is caught by the pipe-mask scan
 section:Integration queue: nothing lands outside it|covered|tests/harness/integration-queue.bats|REQ-512: validate-config.sh fails when a change is landed outside the queue
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a new heading labelled (implemented) with no claim anchor fails and is named
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a claim anchor that is not directly under an in-scope heading fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a claim anchor id that is not lower-kebab fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: two headings carrying the same claim id fail as a duplicate
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a claim anchor with no manifest row fails and names the id
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a manifest row with no claim anchor in the document fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a duplicate manifest row id fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a manifest row without exactly three fields fails as malformed
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a manifest row with a status outside the four fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an enforced row that names no evidence fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an enforced row whose evidence path does not exist fails and names the row
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an absolute or parent-relative evidence path is refused even when it exists
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a section evidence item that is not a validate-config section fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a real section with no covered falsification row is not evidence
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading labelled (implemented) whose row is partial fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a missing claims manifest fails rather than skipping the trace
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a document with no in-scope heading fails instead of passing vacuously
 
 # --- the meta-check itself (REQ-543 recursion) — covered by its own embedded
 # self-tests: the checker function (gate_falsification_check) is exercised
