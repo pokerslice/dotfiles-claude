@@ -4,7 +4,8 @@
     "platform": "azuredevops",
     "component": "widget",
     "item_url_base": "https://boards.example.test/acme/_workitems/edit/",
-    "types": {"epic": "Agent Enabled Epic", "feature": "Agent Enabled Feature", "story": "Agent Enabled User Story"}
+    "types": {"epic": "Agent Enabled Epic", "feature": "Agent Enabled Feature", "story": "Agent Enabled User Story"},
+    "delivery_dates": true
   },
   "forge": {"platform": "github", "repo_url": "https://github.com/acme/widget", "note": null,
             "merged_window_days": 42, "truncated": {"merged": false, "open": false}},
@@ -36,14 +37,14 @@
     {"id": 50, "state": "New", "kind": "fix", "changed": "2026-10-20T09:00:00Z"},
     {"id": 51, "state": "New", "kind": "other", "changed": "2026-10-19T09:00:00Z"},
     {"id": 52, "state": "InDevelopment", "kind": "feature", "changed": "2026-10-21T09:00:00Z"},
-    {"id": 53, "state": "Deployed", "kind": "retro", "changed": "2026-10-18T09:00:00Z"},
+    {"id": 53, "state": "Deployed", "kind": "retro", "changed": "2026-10-18T09:00:00Z", "state_changed": "2026-10-17T09:00:00Z"},
     {"id": 54, "state": "Released", "kind": "chore", "changed": "2026-08-01T09:00:00Z"},
     {"id": 55, "state": "Closed", "kind": "fix", "changed": "2026-10-10T09:00:00Z"}
   ],
   "parented_stories": [
-    {"id": 40, "state": "Deployed", "changed": "2026-10-16T09:00:00Z", "epic": 10, "feature": null},
-    {"id": 41, "state": "Deployed", "changed": "2026-10-12T09:00:00Z", "epic": 10, "feature": null},
-    {"id": 42, "state": "Deployed", "changed": "2026-08-20T09:00:00Z", "epic": 10, "feature": null},
+    {"id": 40, "state": "Deployed", "changed": "2026-10-16T09:00:00Z", "state_changed": "2026-10-15T09:00:00Z", "epic": 10, "feature": null},
+    {"id": 41, "state": "Deployed", "changed": "2026-10-12T09:00:00Z", "state_changed": "2026-10-11T09:00:00Z", "epic": 10, "feature": null},
+    {"id": 42, "state": "Deployed", "changed": "2026-10-20T09:00:00Z", "state_changed": "2026-08-20T09:00:00Z", "epic": 10, "feature": null},
     {"id": 43, "state": "New", "changed": "2026-10-21T09:00:00Z", "epic": 10, "feature": null},
     {"id": 44, "state": "Released", "changed": "2026-10-01T09:00:00Z", "epic": 20, "feature": null},
     {"id": 45, "state": "Deployed", "changed": null, "epic": 20, "feature": null}

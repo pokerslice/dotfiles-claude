@@ -35,7 +35,18 @@ progress bar (open, in progress, delivered, from the profile's states), a share
 of the Stories delivered in the recent window beside each Epic's ("Where
 delivery went": the shares add up to every Story delivered there), and a count
 per kind. The kind is the collector's, from the title's leading conventional
-prefix; this file only counts it.
+prefix; this file only counts it. A delivered Story is placed in the window by
+the date it entered its current state where the board records one, else by its
+last change (the page says which, and how many); a date more than a day after
+generated_at is no date. When no delivered Story is dated (a board whose
+projection reads no dates, delivery_dates false), the page says the window
+cannot be computed: an unknown is never shown as a zero. A share row is labelled
+by the narrative's roadmap label for that Epic or Feature, else by its board
+title only when the board names this component for it (component_own true, or
+a board that stamps none), else by its id alone; a Story share that points at
+an Epic or Feature the snapshot does not list is refused (65), never shown as
+an untitled row. Board text in a label is stripped of bidirectional controls
+and isolated (<bdi>), so it cannot reorder the id beside it.
 
 Batches. Only the newest batch can be the current one, and only while one of
 its items is still only claimed AND (its newest marker is younger than
@@ -81,14 +92,25 @@ KINDS = (
     ("chore", "upkeep: settings, dependencies, clean-up"),
     ("docs", "documentation only"),
     ("retro", "mechanisms from a retrospective"),
-    ("other", "no conventional prefix"),
+    ("other", "no fix, feat, chore or docs prefix"),
 )
 FIGURES = {
-    "unparented_open_stories": "open Stories outside any Epic or Feature",
     "unmapped_changes": "recent changes not mapped to a theme",
     "failing_open_prs": "open changes with failing checks",
     "open_prs": "open changes",
 }
+# Figures an attention item may no longer carry, and why. Stories with no parent
+# are shown beside the Epics as a peer (AB#857), never as a risk: an attention
+# item naming this figure is refused under --strict and dropped otherwise.
+RETIRED_FIGURES = {
+    "unparented_open_stories": "Stories outside the Epics are shown beside the roadmap, not as a risk",
+}
+# The longest delivery window the page accepts (ten years); a longer one is a
+# malformed snapshot, not a window.
+MAX_WINDOW_DAYS = 3650
+# Unicode bidirectional controls (Bidi_Control): stripped from board text that
+# shares a line with a computed id, so a title cannot reorder that id.
+BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 def esc(s):
@@ -216,6 +238,16 @@ def shares(counts):
     return out
 
 
+def board_text(s, n):
+    """Board text for one inline run beside a computed value: bidirectional
+    controls stripped, cut to n characters, escaped, and isolated."""
+    return f"<bdi>{esc(BIDI.sub('', str(s))[:n])}</bdi>"
+
+
+def plural(n, one, many):
+    return f"{n} {one if n == 1 else many}"
+
+
 def https_or_none(u):
     return u if isinstance(u, str) and u.startswith("https://") else None
 
@@ -240,6 +272,12 @@ def main(snap_p, narr_p, out_p, strict):
     for a in N.get("attention", []):
         if a.get("level") not in LEVELS:
             refuse(f"attention level {str(a.get('level'))[:20]!r} is not one of {sorted(LEVELS)}")
+    retired = [a for a in N.get("attention", []) if a.get("figure") in RETIRED_FIGURES]
+    for a in retired:
+        print(f"render.py: attention item {str(a.get('title'))[:40]!r} names the retired figure "
+              f"{a['figure']!r}: {RETIRED_FIGURES[a['figure']]}", file=sys.stderr)
+    if retired and strict:
+        refuse(f"--strict: {len(retired)} attention item(s) name a retired figure; nothing written")
 
     now = parse_ts(S["generated_at"])
     board = S.get("board") or {}
@@ -318,31 +356,66 @@ def main(snap_p, narr_p, out_p, strict):
         k = x.get("kind") if x.get("kind") in kind_n else "other"
         kind_n[k][0] += 1
         kind_n[k][1] += 1 if x.get("state") in DELIVERED else 0
+    # Where delivery went: each delivered Story placed in the window by the
+    # date it entered its current state where the board records one, else by
+    # its last change; a date more than a day after generated_at is no date.
     win_days = forge.get("merged_window_days")
-    if not _int(win_days) or win_days <= 0:
-        win_days = 42
-    win_from = now - timedelta(days=win_days)
+    if has_outside and not (_int(win_days) and 0 < win_days <= MAX_WINDOW_DAYS):
+        raise ValueError(f"forge.merged_window_days {str(win_days)[:20]!r} is not a whole number of days from 1 to {MAX_WINDOW_DAYS}")
+    win_from = now - timedelta(days=win_days) if has_outside else now
+    latest = now + timedelta(days=1)
+    loose_ids = {f["id"] for f in S.get("features_without_epic", [])}
     share_n = {}  # ("epic", id) | ("feature", id) | ("outside", None) -> delivered Stories in the window
-    undated = 0
+    delivered = undated = by_last_change = 0
     def tally(key, x):
-        nonlocal undated
+        nonlocal delivered, undated, by_last_change
         if x.get("state") not in DELIVERED:
             return
-        t = parse_ts_or_none(x.get("changed"))
-        if t is None:
+        delivered += 1
+        basis = "state"
+        t = parse_ts_or_none(x.get("state_changed"))
+        if t is None or t > latest:
+            basis, t = "changed", parse_ts_or_none(x.get("changed"))
+        if t is None or t > latest:
             undated += 1
         elif t >= win_from:
             share_n[key] = share_n.get(key, 0) + 1
+            by_last_change += basis == "changed"
     for x in parented:
+        # A Story share names an Epic or a Feature with no Epic the snapshot
+        # lists, or the snapshot is inconsistent: refused, never an untitled row.
         if _int(x.get("epic")):
+            if x["epic"] not in epics:
+                raise ValueError(f"parented Story {str(x.get('id'))[:12]} delivers into Epic {x['epic']}, which the snapshot does not list")
             tally(("epic", x["epic"]), x)
         elif _int(x.get("feature")):
+            if x["feature"] not in loose_ids:
+                raise ValueError(f"parented Story {str(x.get('id'))[:12]} delivers into Feature {x['feature']}, which is not a Feature with no Epic")
             tally(("feature", x["feature"]), x)
+        else:
+            raise ValueError(f"parented Story {str(x.get('id'))[:12]} names no Epic or Feature it delivers into")
     for x in outside:
         tally(("outside", None), x)
+    # The window can be computed only when the board's projection reads dates
+    # and at least one delivered Story carries one; otherwise it is unknown.
+    window_known = board.get("delivery_dates") is not False and not (delivered and undated == delivered)
+    if share_n:
+        share_n.setdefault(("outside", None), 0)  # the peer row is always shown beside the Epics
     share_rows = sorted(share_n.items(), key=lambda kv: (-kv[1], {"epic": 0, "feature": 1, "outside": 2}[kv[0][0]], kv[0][1] or 0))
     share_total = sum(n for _, n in share_rows)
     share_pct = shares([n for _, n in share_rows])
+    unlisted = len(epics) + len(loose_ids) - sum(1 for (k, _), _n in share_rows if k != "outside")
+    # A share row's label: the narrative's roadmap label for it, else its board
+    # title only when the board names this component for it (or stamps none),
+    # else its id alone.
+    road_label = {}
+    for k in ("shipped", "now", "next", "later"):
+        for ref in N["roadmap"][k]:
+            for kind in ("epic", "feature"):
+                if _int(ref.get(kind)):
+                    road_label.setdefault((kind, ref[kind]), ref.get("label"))
+    def own_title(item):
+        return item.get("component_own") is not False and item.get("component_stamped") is not False
 
     # --- themes: weekly delivery strip (6 weeks, to scale) -------------------
     weeks = 6
@@ -367,7 +440,6 @@ def main(snap_p, narr_p, out_p, strict):
     unmapped = [p for p in recent if p["number"] not in theme_of_pr]
 
     figure_values = {
-        "unparented_open_stories": sum(v for k, v in (S.get("unparented_stories") or {}).items() if k not in DONE),
         "unmapped_changes": len(unmapped),
         "failing_open_prs": sum(1 for p in open_prs if p.get("checks") == "failing"),
         "open_prs": len(open_prs),
@@ -712,44 +784,69 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     # where delivery went, and the outside work by kind
     if has_outside:
         dnames = " or ".join(esc(s) for s in sorted(DELIVERED)) or "a delivered state"
-        span = f"{win_days // 7} weeks" if win_days % 7 == 0 else f"{win_days} days"
+        span = ("week" if win_days == 7 else plural(win_days // 7, "week", "weeks")) if win_days % 7 == 0 \
+            else ("day" if win_days == 1 else plural(win_days, "day", "days"))
         w('<section aria-labelledby="delivery"><h2 id="delivery">Where delivery went</h2>'
           f'<p class="muted">Stories delivered ({dnames}) in the last {esc(span)}, by the Epic they deliver into, '
-          'with the work outside the Epics as a peer. A Story counts in the window by the date it last changed on the board.</p>')
-        if share_rows:
+          'with the work outside the Epics as a peer. A Story is placed in the window by the date it entered its '
+          'current state on the board.</p>')
+        if not window_known:
+            w(f'<p class="muted" id="delivery-total">Where delivery went in the window cannot be computed: the board '
+              f'({esc(platform)}) gives no date for '
+              + ("its delivered Stories" if delivered else "its Stories")
+              + (f' ({esc(plural(delivered, "Story is", "Stories are"))} delivered in all, when is not known)' if delivered else '')
+              + '.</p>')
+        elif share_rows:
             rows_html = []
             for ((kind, rid), n), pct in zip(share_rows, share_pct):
-                if kind == "epic":
-                    e = epics.get(rid) or {}
-                    lbl = f'{esc(str(e.get("title") or "Epic")[:60])} {wi(rid)}'
-                elif kind == "feature":
-                    f = feats.get(rid) or {}
-                    lbl = f'{esc(str(f.get("title") or "Feature")[:60])} <span class="muted small">(Feature, no Epic)</span> {wi(rid)}'
-                else:
+                if kind == "outside":
                     lbl = "<b>Outside the Epics</b>"
+                else:
+                    item = epics[rid] if kind == "epic" else feats[rid]
+                    name = road_label.get((kind, rid)) or (item.get("title") if own_title(item) else None)
+                    lbl = board_text(name, 60) if name else f'<span class="muted">{"Epic" if kind == "epic" else "Feature"}</span>'
+                    if kind == "feature":
+                        lbl += ' <span class="muted small">(Feature, no Epic)</span>'
+                    lbl += f" {wi(rid)}"
                 rows_html.append(f'<div class="row" role="listitem" data-share="{esc(kind)}"><span class="lbl">{lbl}</span>'
                                  f'<span class="bar" aria-hidden="true"><i style="width:{pct}%"></i></span>'
                                  f'<span class="v">{esc(n)} &middot; {esc(pct)}%</span></div>')
             w(f'<div class="share" id="delivery-share" role="list" aria-label="Share of delivered Stories">{"".join(rows_html)}</div>'
-              f'<p class="small muted" id="delivery-total">{esc(share_total)} Stories delivered in the window in all.</p>')
+              f'<p class="small muted" id="delivery-total">{esc(plural(share_total, "Story", "Stories"))} delivered in the window in all.</p>')
+            if unlisted:
+                w(f'<p class="small muted" id="delivery-unlisted">{esc(plural(unlisted, "Epic or Feature", "Epics and Features"))} '
+                  + ("with no Story delivered in the window is" if unlisted == 1 else "with no Story delivered in the window are")
+                  + ' not listed.</p>')
+        elif undated:
+            w('<p class="muted" id="delivery-total">No Story with a known date was delivered in the window.</p>')
         else:
             w('<p class="muted" id="delivery-total">No Story was delivered in the window.</p>')
-        if undated:
-            w(f'<p class="small muted">{esc(undated)} delivered '
+        if window_known and by_last_change:
+            w(f'<p class="small muted" id="delivery-basis">{esc(plural(by_last_change, "Story", "Stories"))} in the window '
+              + ("is" if by_last_change == 1 else "are")
+              + ' placed by the date ' + ("it" if by_last_change == 1 else "they")
+              + ' last changed instead: the board gives no state-change date for '
+              + ("it" if by_last_change == 1 else "them") + ', and any later edit moves that date.</p>')
+        if window_known and undated:
+            w(f'<p class="small muted" id="delivery-undated">{esc(undated)} delivered '
               + ("Story carries" if undated == 1 else "Stories carry")
-              + ' no change date on the board, so '
+              + ' no usable date on the board (none, or one after this page was generated), so '
               + ("it is" if undated == 1 else "they are") + ' not placed in the window.</p>')
         trs = "".join(f'<tr data-kind="{esc(k)}"><td class="mono">{esc(k)}</td><td>{esc(d)}</td>'
                       f'<td class="mono">{esc(kind_n[k][0])}</td><td class="mono">{esc(kind_n[k][1])}</td></tr>'
                       for k, d in KINDS)
         w('<h3 id="kinds">Work outside the Epics, by kind</h3>'
-          '<p class="muted small">Each Story with no parent, by the conventional prefix of its title.</p>'
-          '<div class="tablebox"><table id="outside-kinds"><thead><tr><th>Kind</th><th>What it is</th><th>Stories</th><th>Delivered</th></tr></thead>'
+          '<p class="muted small">Every Story with no parent on the board, whatever its state, by the conventional '
+          'prefix of its title. These counts are all time, not only the window above.</p>'
+          '<div class="tablebox"><table id="outside-kinds"><thead><tr><th>Kind</th><th>What it is</th>'
+          '<th>Stories (all states)</th><th>Delivered (all time)</th></tr></thead>'
           f'<tbody>{trs}</tbody></table></div></section>')
 
     # attention
     w('<section aria-labelledby="attn"><h2 id="attn">Needs attention</h2><div class="attn">')
     for a in N["attention"]:
+        if a.get("figure") in RETIRED_FIGURES:
+            continue
         fig = a.get("figure")
         figtxt = ""
         if fig in FIGURES:
@@ -778,5 +875,5 @@ if __name__ == "__main__":
         sys.exit(64)
     try:
         main(*args, strict)
-    except (KeyError, TypeError, ValueError) as e:
+    except (KeyError, TypeError, ValueError, OverflowError) as e:
         refuse(f"the snapshot or narrative does not have the expected shape ({type(e).__name__}: {str(e)[:80]})")

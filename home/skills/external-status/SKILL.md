@@ -103,23 +103,36 @@ What the snapshot holds:
     nearest stamped ancestor).
 
   Each kept Epic and Feature carries `component_stamped` (`false` when the board
-  names no component for it; `null` on a board that does not stamp one). The page
+  names no component for it; `null` on a board that does not stamp one) and
+  `component_own` (`true` only when its field names this component; `null` on a
+  board that does not stamp one). The page
   says, next to the roadmap, how many kept Epics and Features carry no component,
   whether or not the roadmap names them, and the Epic count at a glance includes
   them.
 - Features without an Epic on the page (an unstamped Feature under another
   component's dropped Epic is listed here), and Stories without any parent:
   per-state counts (`unparented_stories`) and, per Story, its state, its kind
-  and its change date (`outside_stories`). The kind is derived once, by the
+  and its dates (`outside_stories`). The kind is derived once, by the
   collector, from the title's **leading conventional prefix only**
   (`<type>[(<scope>)][!]:`, the type matched case-insensitively): `fix`, `feat`
   (counted as `feature`), `chore` and `docs` name themselves; any of those whose
-  scope is `retro`, or whose subject starts with the word `retro` or
-  `retrospective`, is `retro`; every other title is `other`. The title itself is
+  scope is `retro`, or whose subject starts with the whole word `retro` or
+  `retrospective` (not followed by a letter, digit, `_` or `-`: `retro-fit` is
+  not), is `retro`; every other title is `other`. The title itself is
   not carried for this view.
-- Per Story under a kept Epic or Feature (the Stories the progress counts), its
-  state, its change date and where it delivers into: its Epic, or the Feature
-  with no Epic on the page it sits under (`parented_stories`).
+- Per Story under a kept Epic or Feature that is not another component's (scoped
+  by its own field, like the Stories outside the Epics; the progress counts are
+  not scoped, above), its state, its dates and where it delivers into: its Epic,
+  or the Feature with no Epic on the page it sits under (`parented_stories`).
+  Built from the same lists as `epics` and `features_without_epic`; a Story
+  under more than one of them is counted once, in an Epic before a Feature, the
+  lowest id first.
+- A Story's dates: `changed` (its last change of any kind) and `state_changed`
+  (when it entered its current state: Azure DevOps'
+  `Microsoft.VSTS.Common.StateChangeDate`), each `null` when the board gives
+  none or one more than a day after the snapshot. `board.delivery_dates` is
+  `false` where the platform's projection reads no dates at all (GitHub today,
+  `DEFERRED: AB#859`).
 - The process profile's delivered states (its Deployed and Released,
   `delivered_states`) and in-progress state (`in_progress_states`), beside the
   wider `done_states`.
@@ -174,7 +187,8 @@ architecture docs. It holds:
   Never invent an item. To show a count, set `figure` to one the renderer computes:
   `unmapped_changes`, `failing_open_prs`, `open_prs`. Stories with no parent are
   a normal state, not a risk: the page already shows them as a peer of the Epics
-  (below), so do not raise them here.
+  (below), so do not raise them here. The figure that once counted them is
+  retired: an attention item naming it is refused under `--strict`.
 
 **No figures go in the narrative.** No counts, no dates, no durations, no amounts.
 Write "since late September", not a date. Every number on the page is computed by
@@ -204,10 +218,19 @@ from the snapshot as a peer of the Epics:
   delivery), in a neutral frame;
 - **Where delivery went**: the Stories delivered (the profile's delivered states)
   in the merged-PR window, as one share per Epic, per Feature with no Epic, and
-  for the work outside the Epics. The shares add up to every Story delivered in
-  the window; a Story is placed by the date it last changed on the board, and a
-  delivered Story with no change date is counted in a note instead;
-- the work outside the Epics **by kind**, with how many of each were delivered.
+  for the work outside the Epics (that row is always shown). The shares add up
+  to every Story delivered in the window. A Story is placed by the date it
+  entered its current state where the board records one, else by its last
+  change, and the page says how many fell back to it (any edit moves that
+  date); a delivered Story with no usable date is counted in a note. Epics and
+  Features with no delivery in the window are not rows, and the page says how
+  many. When the board gives no date for any delivered Story (GitHub), the page
+  says the window cannot be computed: it never shows an unknown as a zero.
+  A row is labelled by your roadmap `label` for that Epic or Feature, else by its
+  board title only when the board names this component for it (or stamps none),
+  else by its id alone: another component's title never reaches the page;
+- the work outside the Epics **by kind**, with how many of each there are and how
+  many were delivered, both counted over all time, not only the window.
 
 ## 4. Publish
 

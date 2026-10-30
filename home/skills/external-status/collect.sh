@@ -225,27 +225,35 @@ if [ "$platform" = mock ] || [ "$boards_dir/$platform.sh" -ef "$boards_dir/mock.
 #     mock         get_relations: {type:"Parent", id} on X means X is the
 #                  Parent of id.
 #     github       get_relations: {type:"Child", number} is a sub-issue.
-#   item_jq     get_item -> {changed, component}; $f is jq's, bound at the call.
-#               Empty: the platform's get_item carries neither, so it is not read.
+#   item_jq     get_item -> {changed, state_changed, component}; $f is jq's,
+#               bound at the call. changed is the last change of any kind;
+#               state_changed the date the item entered its current state, where
+#               the board records one (null otherwise). Empty: the platform's
+#               get_item carries none of them, so it is not read.
 # shellcheck disable=SC2016
 case "$platform" in
   azuredevops)
     hier_op=get_item
     children_jq='(.relations // []) | if type == "array" then .[] else error("relations is not an array") end
       | select(.rel == "System.LinkTypes.Hierarchy-Forward") | (.url // "") | split("/") | last'
-    item_jq='{changed: (.fields["System.ChangedDate"] // null), component: (.fields[$f] // null)}'
+    item_jq='{changed: (.fields["System.ChangedDate"] // null),
+              state_changed: (.fields["Microsoft.VSTS.Common.StateChangeDate"] // null),
+              component: (.fields[$f] // null)}'
     scoped=1
     item_url_base="$(jq -rn --arg o "$azdo_org" --arg p "$azdo_project" \
       '"https://dev.azure.com/\($o | @uri)/\($p | @uri)/_workitems/edit/"')" ;; # board-port-access-ok: a display link only, never fetched
   mock)
     hier_op=get_relations
     children_jq='.[]? | select(.type == "Parent") | .id'
-    item_jq='{changed: (.changed // null), component: (.fields[$f] // null)}'
+    item_jq='{changed: (.changed // null), state_changed: (.state_changed // null), component: (.fields[$f] // null)}'
     scoped=0; [ -z "$component" ] || scoped=1
     item_url_base="" ;;
   github)
     hier_op=get_relations
     children_jq='.[]? | select(.type == "Child") | .number'
+    # DEFERRED: AB#859 — github-delivery-dates: the adapter's get_item carries no
+    # change or state-change date, so no Story is dated (delivery_dates: false)
+    # and the page says where delivery went cannot be computed.
     item_jq=''
     scoped=0
     component="$gh_owner/$gh_repo"
@@ -668,6 +676,7 @@ jq -n \
   --arg branch "$branch" --arg sha "$sha" --argjson nbatches "$batches" \
   --arg epic "$wit_epic" --arg feature "$wit_feature" --arg story "$wit_story" \
   --arg dep "$st_deployed" --arg rel "$st_released" --arg prog "$st_progress" \
+  --argjson dated "$([ -n "$item_jq" ] && echo true || echo false)" \
   --argjson agents "$(count home/agents 1 -name '*.md')" \
   --argjson hooks "$(count home/hooks 1 -name '*.sh')" \
   --argjson skills "$(count home/skills 1 -mindepth 1 -type d)" \
@@ -695,18 +704,24 @@ jq -n \
     ([$items[] | select(.type == $story or .type == $feature) | select(in_component(.id)) | .id] | ancestors) as $reach
   | ([$items[] | select(.type == $epic or .type == $feature)
       | select((foreign(.id) | not) or (.id as $i | $reach | any(. == $i))) | .id]) as $keep
-  | def kept: .id as $i | $keep | any(. == $i);
+  | ($keep | map({key: tostring, value: true}) | from_entries) as $KEEP
+  | def kept: $KEEP[.id | tostring] == true;
     def kids($p): ([$hier[] | select(.parent == $p) | .children[]]);
-    def counts: map(.state | if . == "" then "(no state)" else . end)
-                | group_by(.) | map({key: .[0], value: length}) | from_entries;
-    def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
-    def feat($f): $f + {component_stamped: stamp_flag($f.id), stories: stories_of($f.id)};
     def state_of: if . == "" then "(no state)" else . end;
-    # A Story s change date, to the second, or null when the board has none (or
-    # one of another shape): only a dated Story can be placed in a window.
-    def changed_of($id): ($M[$id | tostring].changed // null)
+    def counts: map(.state | state_of) | group_by(.) | map({key: .[0], value: length}) | from_entries;
+    def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
+    # component_own: the item s field names THIS component (null on a board
+    # that stamps none). Only then is its board title this component s to show.
+    def own_flag($id): if $scoped == 0 then null else comp_of($id) == $component end;
+    def feat($f): $f + {component_stamped: stamp_flag($f.id), component_own: own_flag($f.id), stories: stories_of($f.id)};
+    # A Story s date field $k, to the second, or null when the board has none,
+    # one of another shape, or one more than a day after this snapshot (the
+    # batch-marker rule): only a dated Story can be placed in a window.
+    ($at | fromdateiso8601 + 86400 | todate) as $ahead
+  | def date_of($id; $k): ($M[$id | tostring][$k] // null)
       | if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z")
-        then sub("\\.[0-9]+"; "") else null end;
+        then sub("\\.[0-9]+"; "") | if . <= $ahead then . else null end else null end;
+    def dates($id): {changed: date_of($id; "changed"), state_changed: date_of($id; "state_changed")};
     # The kind of a Story outside the Epics, from the title s LEADING
     # conventional prefix only, `<type>[(<scope>)][!]:` (the title is
     # untrusted: nothing past that prefix and the first word after it is read,
@@ -721,31 +736,27 @@ jq -n \
         else ($m.type | ascii_downcase) as $ty
         | if ($ty | IN("fix", "feat", "chore", "docs")) | not then "other"
           elif ((($m.scope // "") | ascii_downcase) == "retro")
-               or (($m.rest // "") | ascii_downcase | test("\\Aretro(spective)?\\b")) then "retro"
+               or (($m.rest // "") | ascii_downcase | test("\\Aretro(spective)?(?![\\w-])")) then "retro"
           elif $ty == "feat" then "feature"
           else $ty end
         end;
-    def kept_id: . as $i | $keep | any(. == $i);
-    # Child -> parent, over every hierarchy link the board answered.
-    ([$hier[] | .parent as $p | .children[] | {key: tostring, value: $p}] | from_entries) as $PARENT
-  | # Where a parented Story delivers into: its kept Epic (directly, or through a
-    # kept Feature under it), else the kept Feature with no Epic on the page it
-    # sits under; null when its parent is not on the page. The same Stories the
-    # Epic and Feature progress counts (stories_of) count.
-    def target($id): ($PARENT[$id | tostring]) as $p
-      | if $p == null then null
-        else (($I[$p | tostring] // {}).type) as $pt
-        | if $pt == $epic then (if ($p | kept_id) then {epic: $p, feature: null} else null end)
-          elif $pt == $feature and ($p | kept_id) then
-            ($PARENT[$p | tostring]) as $e
-            | if $e != null and (($I[$e | tostring] // {}).type) == $epic and ($e | kept_id)
-              then {epic: $e, feature: null} else {epic: null, feature: $p} end
-          else null end
-        end;
-    ([$items[] | select(.type == $epic) | select(kept) | kids(.id)[]]) as $under_epic
-  | ([$hier[] | .children[]] | unique) as $parented
+    ([$items[] | select(.type == $epic) | select(kept) | kids(.id)[]]
+      | map({key: tostring, value: true}) | from_entries) as $UNDER_EPIC
+  | ([$hier[] | .children[]] | map({key: tostring, value: true}) | from_entries) as $PARENTED
   | ([$items[] | select(.type == $story) | select(foreign(.id) | not)
-      | select(.id as $id | $parented | index($id) | not)]) as $outside
+      | select($PARENTED[.id | tostring] != true)]) as $outside
+  | # Where a parented Story delivers into, built from the SAME lists as the
+    # page s Epics (epics[], with their kept Features) and Features with no Epic
+    # (features_without_epic), so a share row always names an item on the page.
+    # A Story under more than one of them (the board allows several parents) is
+    # counted once: in an Epic before a Feature with no Epic, the lowest id first.
+    ([ ($items[] | select(.type == $epic) | select(kept) | .id as $e
+        | (kids($e)[], (kids($e)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | kids(.id)[]))
+        | {s: ., epic: $e, feature: null}),
+       ($items[] | select(.type == $feature) | select(kept) | select($UNDER_EPIC[.id | tostring] != true) | .id as $f
+        | kids($f)[] | {s: ., epic: null, feature: $f}) ]
+     | group_by(.s) | map(sort_by([(.epic == null), (.epic // .feature)]) | .[0]
+       | {key: (.s | tostring), value: {epic, feature}}) | from_entries) as $TARGET
   | ($markers[0] | group_by(.batch) | map({
         batch: .[0].batch,
         started: .[0].ts,
@@ -762,7 +773,9 @@ jq -n \
   | {
     generated_at: $at,
     board: {platform: $platform, component: ($component | nn), item_url_base: ($item_url_base | nn),
-            types: {epic: $epic, feature: $feature, story: $story}},
+            types: {epic: $epic, feature: $feature, story: $story},
+            # Whether the platform s projection reads any date for a Story at all.
+            delivery_dates: $dated},
     forge: {platform: ($forge_platform | nn), repo_url: ($repo_url | nn), note: ($forge_note | nn),
             merged_window_days: $window, truncated: {merged: $merged_trunc, open: $open_trunc}},
     done_states: ([$dep, $rel, "Closed", "Resolved", "Done"] | map(select(. != "")) | unique),
@@ -773,19 +786,22 @@ jq -n \
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
-      | $e + {component_stamped: stamp_flag($e.id), stories: stories_of($e.id),
+      | $e + {component_stamped: stamp_flag($e.id), component_own: own_flag($e.id), stories: stories_of($e.id),
               features: [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | feat(.)]}],
     features_without_epic: [$items[] | select(.type == $feature) | select(kept)
-      | select(.id as $id | $under_epic | index($id) | not) | feat(.)],
+      | select($UNDER_EPIC[.id | tostring] != true) | feat(.)],
     unparented_stories: ($outside | counts),
     # Work outside the Epics, one entry per Story: the same Stories as
-    # unparented_stories, with each one s kind and change date.
-    outside_stories: [$outside[] | {id, state: (.state | state_of), kind: (.title | kind_of), changed: changed_of(.id)}]
+    # unparented_stories, with each one s kind and dates.
+    outside_stories: [$outside[] | {id, state: (.state | state_of), kind: (.title | kind_of)} + dates(.id)]
       | sort_by(.id),
-    # Every Story the Epic and Feature progress counts, with where it delivers
-    # into and its change date: the facts the delivery-share view is built from.
-    parented_stories: [$items[] | select(.type == $story) | . as $s | target($s.id) as $t | select($t != null)
-      | {id, state: (.state | state_of), changed: changed_of(.id)} + $t] | sort_by(.id),
+    # Every Story under a kept Epic or Feature that is not ANOTHER component s
+    # (scoped like outside_stories: its own field decides), with where it
+    # delivers into and its dates: the facts the delivery-share view is built
+    # from. (The progress counts are not scoped, see SCOPE above.)
+    parented_stories: [$items[] | select(.type == $story) | select(foreign(.id) | not)
+      | $TARGET[.id | tostring] as $t | select($t != null)
+      | {id, state: (.state | state_of)} + dates(.id) + $t] | sort_by(.id),
     batches: $allb[:$nbatches],
     batches_seen: ($allb | length),
     merged_prs: ($merged[0] | map(select(.isCrossRepository == false))
