@@ -29,6 +29,14 @@ board, a forge with no https:// repository URL, anything else) ids render as
 plain text. Whether pull requests were read at all is the snapshot's answer
 (forge.platform set and no forge.note), never a vendor name.
 
+Work outside the Epics. A Story with no parent Epic or Feature is a normal
+part of delivery, so it is a peer of the Epics: a roadmap row with the same
+progress bar (open, in progress, delivered, from the profile's states), a share
+of the Stories delivered in the recent window beside each Epic's ("Where
+delivery went": the shares add up to every Story delivered there), and a count
+per kind. The kind is the collector's, from the title's leading conventional
+prefix; this file only counts it.
+
 Batches. Only the newest batch can be the current one, and only while one of
 its items is still only claimed AND (its newest marker is younger than
 CURRENT_DAYS, or one of its claimed items has an open PR). An older
@@ -64,6 +72,17 @@ ID_LIST = re.compile(
 # suffix, that is not part of a word or a version ("v2", "R3", "v1.2.3").
 FIGURE = re.compile(
     r"(?<![\w#.,:])\d+(?:[.,:]\d+)*(?:(?i:st|nd|rd|th|ms|wk|x|k|m|s|h|d|w))?(?!\w)")
+# The kinds collect.sh derives for a Story outside the Epics (from its title's
+# leading conventional prefix), in the order the page lists them; anything else
+# in a snapshot is counted as other.
+KINDS = (
+    ("fix", "corrects existing behaviour"),
+    ("feature", "adds a capability"),
+    ("chore", "upkeep: settings, dependencies, clean-up"),
+    ("docs", "documentation only"),
+    ("retro", "mechanisms from a retrospective"),
+    ("other", "no conventional prefix"),
+)
 FIGURES = {
     "unparented_open_stories": "open Stories outside any Epic or Feature",
     "unmapped_changes": "recent changes not mapped to a theme",
@@ -171,6 +190,32 @@ def drain_branch(item, ref):
     return re.fullmatch(r"(?:%s)/%d(?:-[a-z0-9-]*)?" % ("|".join(DRAIN_TYPES), int(item["id"])), ref) is not None
 
 
+def parse_ts_or_none(s):
+    """A board change date, or None when there is none or it does not parse."""
+    if not isinstance(s, str):
+        return None
+    try:
+        t = parse_ts(s)
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else None
+
+
+def shares(counts):
+    """Whole percentages for the counts that add up to exactly 100 (largest
+    remainder; ties go to the earlier entry). An empty or all-zero list gets
+    all zeros."""
+    total = sum(counts)
+    if total <= 0:
+        return [0] * len(counts)
+    raw = [c * 100 / total for c in counts]
+    out = [int(r) for r in raw]
+    order = sorted(range(len(counts)), key=lambda i: (-(raw[i] - out[i]), i))
+    for i in order[:100 - sum(out)]:
+        out[i] += 1
+    return out
+
+
 def https_or_none(u):
     return u if isinstance(u, str) and u.startswith("https://") else None
 
@@ -244,6 +289,60 @@ def main(snap_p, narr_p, out_p, strict):
     unstamped |= {f["id"] for f in feats.values() if f.get("component_stamped") is False}
     closed_epics = [e for e in S["epics"] if e["state"] in DONE]
     active_epics = [e for e in S["epics"] if e["state"] not in DONE]
+
+    # --- work outside the Epics, and where delivery went ---------------------
+    # Every figure here is computed from the snapshot's Story facts. Delivered
+    # and in progress are the process profile's states, as the collector read
+    # them. An older snapshot without these facts gets neither view.
+    DELIVERED = set(S.get("delivered_states") or [])
+    IN_PROGRESS = set(S.get("in_progress_states") or [])
+    has_outside = isinstance(S.get("outside_stories"), list)
+    outside = [x for x in (S.get("outside_stories") or []) if isinstance(x, dict)]
+    parented = [x for x in (S.get("parented_stories") or []) if isinstance(x, dict)]
+    def bucket(state):
+        if state in DELIVERED:
+            return "delivered"
+        if state in DONE:
+            return "closed"
+        if state in IN_PROGRESS:
+            return "in progress"
+        return "open"
+    out_n = {"open": 0, "in progress": 0, "delivered": 0, "closed": 0}
+    for x in outside:
+        out_n[bucket(x.get("state"))] += 1
+    out_total = sum(out_n.values())
+    out_done = out_n["delivered"] + out_n["closed"]  # the bar fills like an Epic's: every done state
+    kind_keys = [k for k, _ in KINDS]
+    kind_n = {k: [0, 0] for k in kind_keys}  # [Stories, delivered]
+    for x in outside:
+        k = x.get("kind") if x.get("kind") in kind_n else "other"
+        kind_n[k][0] += 1
+        kind_n[k][1] += 1 if x.get("state") in DELIVERED else 0
+    win_days = forge.get("merged_window_days")
+    if not _int(win_days) or win_days <= 0:
+        win_days = 42
+    win_from = now - timedelta(days=win_days)
+    share_n = {}  # ("epic", id) | ("feature", id) | ("outside", None) -> delivered Stories in the window
+    undated = 0
+    def tally(key, x):
+        nonlocal undated
+        if x.get("state") not in DELIVERED:
+            return
+        t = parse_ts_or_none(x.get("changed"))
+        if t is None:
+            undated += 1
+        elif t >= win_from:
+            share_n[key] = share_n.get(key, 0) + 1
+    for x in parented:
+        if _int(x.get("epic")):
+            tally(("epic", x["epic"]), x)
+        elif _int(x.get("feature")):
+            tally(("feature", x["feature"]), x)
+    for x in outside:
+        tally(("outside", None), x)
+    share_rows = sorted(share_n.items(), key=lambda kv: (-kv[1], {"epic": 0, "feature": 1, "outside": 2}[kv[0][0]], kv[0][1] or 0))
+    share_total = sum(n for _, n in share_rows)
+    share_pct = shares([n for _, n in share_rows])
 
     # --- themes: weekly delivery strip (6 weeks, to scale) -------------------
     weeks = 6
@@ -419,6 +518,12 @@ td.when {{ white-space:nowrap; font:13px var(--mono); color:var(--muted); font-v
 .roadbox text {{ font-family:var(--body); fill:var(--fg); }}
 .roadbox .lane {{ fill:var(--muted); font:600 12px var(--mono); letter-spacing:.08em; }}
 .roadbox .sub {{ fill:var(--muted); font-size:12px; }}
+.share {{ display:grid; gap:8px; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px 16px; }}
+.share .row {{ display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 3fr) auto; gap:12px; align-items:center; font-size:15px; }}
+.share .lbl {{ min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+.share .bar {{ height:10px; border-radius:5px; background:color-mix(in srgb, var(--todo) 45%, transparent); overflow:hidden; }}
+.share .bar i {{ display:block; height:100%; border-radius:5px; background:var(--accent); }}
+.share .v {{ font:13px var(--mono); color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap; }}
 .attn {{ display:grid; gap:10px; }}
 .attn > div {{ display:grid; grid-template-columns:4px 1fr; gap:14px; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:12px 14px 12px 0; }}
 .attn > div::before {{ content:""; border-radius:0 3px 3px 0; background:var(--warn); }}
@@ -544,7 +649,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     lanes = [("shipped", "SHIPPED"), ("now", "NOW"), ("next", "NEXT"), ("later", "LATER")]
     W, colw, top, rowh = 1000, 250, 46, 92
     rows = max(len(N["roadmap"][k]) for k, _ in lanes)
-    H = top + rows * rowh + 10
+    H = top + rows * rowh + 10 + (rowh if has_outside else 0)
     r = [f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="Roadmap from shipped to later">']
     r.append(f'<line x1="10" y1="{top-14}" x2="{W-10}" y2="{top-14}" stroke="var(--line)" stroke-width="2"></line>')
     r.append(f'<polygon points="{W-10},{top-19} {W},{top-14} {W-10},{top-9}" fill="var(--line)"></polygon>')
@@ -573,9 +678,27 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
                 r.append(f'<text class="sub" x="{x+12}" y="{y+62}">&#10003; complete {("&middot; " + esc(idtxt)) if idtxt else ""}</text>')
             else:
                 r.append(f'<text class="sub" x="{x+12}" y="{y+62}">not broken into stories yet &middot; {esc(idtxt)}</text>')
+    if has_outside:
+        # Work outside the Epics: a peer row of the roadmap, the same progress
+        # bar as an Epic, and a neutral frame (Stories with no parent are a
+        # normal state, not a warning).
+        y = top + rows * rowh
+        ow = W - 20
+        r.append(f'<g id="outside-row"><rect x="10" y="{y}" width="{ow}" height="{rowh-14}" rx="6" fill="var(--panel)" stroke="var(--line)" stroke-width="1.2"></rect>')
+        r.append(f'<text x="22" y="{y+22}" font-size="15" font-weight="700">Outside the Epics</text>')
+        r.append(f'<text class="sub" x="22" y="{y+40}">Stories with no parent Epic or Feature</text>')
+        bwid = ow - 24; fill = round(bwid * out_done / out_total) if out_total else 0
+        r.append(f'<rect x="22" y="{y+52}" width="{bwid}" height="7" rx="3.5" fill="var(--todo)" opacity=".45"></rect>')
+        r.append(f'<rect x="22" y="{y+52}" width="{max(fill,0)}" height="7" rx="3.5" fill="var(--ok)"></rect>')
+        parts = [f'{esc(out_n["open"])} open', f'{esc(out_n["in progress"])} in progress', f'{esc(out_n["delivered"])} delivered']
+        if out_n["closed"]:
+            parts.append(f'{esc(out_n["closed"])} closed without delivery')
+        r.append(f'<text class="sub" x="22" y="{y+74}">{esc(out_done)} of {esc(out_total)} stories done &middot; {" &middot; ".join(parts)}</text></g>')
     r.append("</svg>")
     w('<section aria-labelledby="roadmap"><h2 id="roadmap">Roadmap</h2>'
-      '<p class="muted">Progress counts Stories under each Epic or Feature on the board. Items with no Stories yet are planned but not broken down.</p>'
+      '<p class="muted">Progress counts Stories under each Epic or Feature on the board. Items with no Stories yet are planned but not broken down.'
+      + (' Work outside the Epics (Stories with no parent: fixes, upkeep, retrospective follow-ups) is delivered beside them, in its own row.' if has_outside else '')
+      + '</p>'
       + (f'<p class="small muted" id="unstamped-note">{esc(len(unstamped))} board '
          + ("item (an Epic or Feature) carries" if len(unstamped) == 1 else "items (Epics and Features) carry")
          + ' no component; '
@@ -585,6 +708,44 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
       '<ul class="small muted" style="margin:0;padding-left:18px;display:grid;gap:4px">'
       + "".join(f'<li><b style="color:var(--fg)">{esc(x["label"])}</b>: {esc(x.get("text",""))}</li>' for k in ("now", "next", "later") for x in N["roadmap"][k])
       + "</ul></section>")
+
+    # where delivery went, and the outside work by kind
+    if has_outside:
+        dnames = " or ".join(esc(s) for s in sorted(DELIVERED)) or "a delivered state"
+        span = f"{win_days // 7} weeks" if win_days % 7 == 0 else f"{win_days} days"
+        w('<section aria-labelledby="delivery"><h2 id="delivery">Where delivery went</h2>'
+          f'<p class="muted">Stories delivered ({dnames}) in the last {esc(span)}, by the Epic they deliver into, '
+          'with the work outside the Epics as a peer. A Story counts in the window by the date it last changed on the board.</p>')
+        if share_rows:
+            rows_html = []
+            for ((kind, rid), n), pct in zip(share_rows, share_pct):
+                if kind == "epic":
+                    e = epics.get(rid) or {}
+                    lbl = f'{esc(str(e.get("title") or "Epic")[:60])} {wi(rid)}'
+                elif kind == "feature":
+                    f = feats.get(rid) or {}
+                    lbl = f'{esc(str(f.get("title") or "Feature")[:60])} <span class="muted small">(Feature, no Epic)</span> {wi(rid)}'
+                else:
+                    lbl = "<b>Outside the Epics</b>"
+                rows_html.append(f'<div class="row" role="listitem" data-share="{esc(kind)}"><span class="lbl">{lbl}</span>'
+                                 f'<span class="bar" aria-hidden="true"><i style="width:{pct}%"></i></span>'
+                                 f'<span class="v">{esc(n)} &middot; {esc(pct)}%</span></div>')
+            w(f'<div class="share" id="delivery-share" role="list" aria-label="Share of delivered Stories">{"".join(rows_html)}</div>'
+              f'<p class="small muted" id="delivery-total">{esc(share_total)} Stories delivered in the window in all.</p>')
+        else:
+            w('<p class="muted" id="delivery-total">No Story was delivered in the window.</p>')
+        if undated:
+            w(f'<p class="small muted">{esc(undated)} delivered '
+              + ("Story carries" if undated == 1 else "Stories carry")
+              + ' no change date on the board, so '
+              + ("it is" if undated == 1 else "they are") + ' not placed in the window.</p>')
+        trs = "".join(f'<tr data-kind="{esc(k)}"><td class="mono">{esc(k)}</td><td>{esc(d)}</td>'
+                      f'<td class="mono">{esc(kind_n[k][0])}</td><td class="mono">{esc(kind_n[k][1])}</td></tr>'
+                      for k, d in KINDS)
+        w('<h3 id="kinds">Work outside the Epics, by kind</h3>'
+          '<p class="muted small">Each Story with no parent, by the conventional prefix of its title.</p>'
+          '<div class="tablebox"><table id="outside-kinds"><thead><tr><th>Kind</th><th>What it is</th><th>Stories</th><th>Delivered</th></tr></thead>'
+          f'<tbody>{trs}</tbody></table></div></section>')
 
     # attention
     w('<section aria-labelledby="attn"><h2 id="attn">Needs attention</h2><div class="attn">')

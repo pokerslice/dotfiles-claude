@@ -233,7 +233,13 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   # Non-vacuous: the fixture Epic has a Story of its own.
   [ "$(jq '[.epics[] | select(.id == 10) | .stories[]] | add' "$FIX/snapshot.json")" -gt 0 ]
   grep -qF "${d} of ${t} stories done &middot; AB#10" "$PAGE"
-  # The attention figure is computed too: open (not done) Stories without a parent.
+  # An attention figure is computed too: open (not done) Stories without a
+  # parent, for a narrative that still names it (the skill no longer
+  # recommends it: AB#857).
+  jq '.attention += [{level: "info", title: "Loose work", text: "Some Stories have no parent.", figure: "unparented_open_stories"}]' \
+    "$FIX/narrative.json" >"${T}/figure.json"
+  render --strict "$FIX/snapshot.json" "${T}/figure.json" "$PAGE"
+  [ "$status" -eq 0 ]
   local u; u="$(jq '.done_states as $ds | [.unparented_stories | to_entries[] | select(.key as $k | $ds | index($k) | not) | .value] | add' "$FIX/snapshot.json")"
   grep -qF "(${u} open Stories outside any Epic or Feature)" "$PAGE"
 }
@@ -1377,4 +1383,306 @@ SH
   [ "$status" -eq 0 ]
   [ "$(kpi 'changes landed')" = "n/a" ]
   grep -qF "no forge.env: pull requests were not read" "$PAGE"
+}
+
+# --- work outside the Epics (AB#857, REQ-856) -----------------------------------
+#
+# A Story with no parent Epic or Feature is a peer of the Epics: a roadmap row
+# with its open / in-progress / delivered counts (never a warning), a share of
+# the Stories delivered in the recent window beside each Epic's, and a count
+# per kind, the kind read from the title's leading conventional prefix only.
+
+# outside_row — the text of the roadmap's Outside-the-Epics row on $PAGE.
+outside_row() { grep -o '<g id="outside-row">.*</g>' "$PAGE" | sed 's/<\/g>.*//'; }
+
+# share_values — "<kind> <count> <pct>" per row of the delivery-share chart.
+share_values() {
+  grep -oE 'data-share="[a-z]+"|<span class="v">[0-9]+ &middot; [0-9]+%' "$PAGE" \
+    | sed -E 's/data-share="([a-z]+)"/\1/; s/<span class="v">([0-9]+) &middot; ([0-9]+)%/\1 \2/' \
+    | paste -d' ' - -
+}
+
+# kind_count <kind> — the Stories cell of that kind's row in the kind table.
+kind_count() {
+  grep -oE "<tr data-kind=\"$1\"><td class=\"mono\">[a-z]+</td><td>[^<]*</td><td class=\"mono\">[0-9]+" "$PAGE" \
+    | sed -E 's/.*>([0-9]+)$/\1/'
+}
+
+# plain_narrative — a figure-free narrative with an empty roadmap.
+plain_narrative() {
+  jq -n '{project: {name: "widget", tagline: "Widgets", what: "A widget service.", purpose: "Make widgets.", principles: []},
+          loop: [], themes: [], batch_notes: {}, attention: [],
+          roadmap: {shipped: [], now: [], next: [], later: []}}' >"${T}/narrative.json"
+}
+
+# @verifies REQ-856: work outside the Epics appears beside the roadmap.
+@test "REQ-856: the roadmap shows work outside the Epics as a row with its open, in-progress and delivered counts, not as a warning" {
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Each count from the snapshot's facts and the profile's states it carries.
+  local counts open prog deliv closed total done
+  counts="$(jq -r '.delivered_states as $dl | .done_states as $dn | .in_progress_states as $ip
+    | [.outside_stories[] | .state as $s
+       | if ($dl | index($s)) then "d" elif ($dn | index($s)) then "c" elif ($ip | index($s)) then "p" else "o" end]
+    | "\(map(select(. == "o")) | length) \(map(select(. == "p")) | length) \(map(select(. == "d")) | length) \(map(select(. == "c")) | length) \(length)"' \
+    "$FIX/snapshot.json")"
+  read -r open prog deliv closed total <<<"$counts"
+  done=$((deliv + closed))
+  # Non-vacuous: the fixture has Stories in every bucket.
+  [ "$open" -gt 0 ] && [ "$prog" -gt 0 ] && [ "$deliv" -gt 0 ] && [ "$closed" -gt 0 ]
+  # The same Stories as the per-state counts the snapshot has always carried.
+  jq -e '(.outside_stories | group_by(.state) | map({key: .[0].state, value: length}) | from_entries) == .unparented_stories' "$FIX/snapshot.json"
+  run outside_row
+  echo "row: $output"
+  [[ "$output" == *">Outside the Epics</text>"* ]] || return 1
+  [[ "$output" == *">${done} of ${total} stories done &middot; ${open} open &middot; ${prog} in progress &middot; ${deliv} delivered &middot; ${closed} closed without delivery</text>"* ]] || return 1
+  # The same progress bar as an Epic: filled done / total of its width.
+  [[ "$output" == *'width="956" height="7" rx="3.5" fill="var(--todo)"'* ]] || return 1
+  [[ "$output" == *"width=\"$(( (956 * done + total / 2) / total ))\" height=\"7\" rx=\"3.5\" fill=\"var(--ok)\""* ]] || return 1
+  # Not a warning: a neutral frame, no warning colour, no attention item.
+  [[ "$output" != *"warn"* && "$output" != *"--bad"* ]] || return 1
+  run grep -c '<div class="warn">' "$PAGE"
+  [ "$output" = "0" ]
+  # The skill no longer recommends raising parentless Stories in attention.
+  run grep -c 'unparented_open_stories' "${REPO_ROOT}/home/skills/external-status/SKILL.md"
+  [ "$output" = "0" ]
+}
+
+# @verifies REQ-856: the page shows where recent delivery went.
+@test "REQ-856: each Epic and the work outside the Epics shows its share of the Stories delivered in the window; the shares add up" {
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Expected, from the snapshot: delivered (the profile's Deployed/Released),
+  # changed inside the window, per Epic and outside.
+  local want
+  want="$(jq -r '((.generated_at | fromdateiso8601) - .forge.merged_window_days * 86400) as $from
+    | .delivered_states as $dl
+    | def inwin: (.state as $s | $dl | index($s)) and .changed != null and (.changed | fromdateiso8601) >= $from;
+      [(.parented_stories[], .outside_stories[]) | select(inwin)] | length' "$FIX/snapshot.json")"
+  # Non-vacuous: the window, the state and a missing date each exclude a Story.
+  [ "$want" -eq 4 ]
+  jq -e '[.parented_stories[], .outside_stories[]] | (map(select(.changed == null)) | length) > 0
+         and (map(select(.state == "New")) | length) > 0' "$FIX/snapshot.json"
+  run share_values
+  echo "shares: $output"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'epic 2 50\nepic 1 25\noutside 1 25')" ]
+  # The counts add up to every Story delivered in the window, the percentages to 100.
+  [ "$(awk '{ s += $2 } END { print s }' <<<"$output")" -eq "$want" ]
+  [ "$(awk '{ s += $3 } END { print s }' <<<"$output")" -eq 100 ]
+  grep -qF "<p class=\"small muted\" id=\"delivery-total\">${want} Stories delivered in the window in all.</p>" "$PAGE"
+  # Each Epic row names its Epic; the delivered states are the snapshot's.
+  grep -qF 'data-share="epic"><span class="lbl">Active epic <a class="wi" href="https://boards.example.test/acme/_workitems/edit/10">AB#10</a>' "$PAGE"
+  grep -qF 'data-share="outside"><span class="lbl"><b>Outside the Epics</b>' "$PAGE"
+  grep -qF 'Stories delivered (Deployed or Released) in the last 6 weeks' "$PAGE"
+  grep -qF '1 delivered Story carries no change date on the board, so it is not placed in the window.' "$PAGE"
+}
+
+# @verifies REQ-856: the page shows where recent delivery went.
+@test "REQ-856: the collector records outside Stories and where each parented Story delivers into; the page computes the views from them" {
+  local released inprog epic feat loose s_ep s_ft s_lf o1 o2 o3 o4
+  released="$(jq -r '.states.storyReleased' "$PROFILE")"
+  inprog="$(jq -r '.states.storyInProgress' "$PROFILE")"
+  epic="$(port create_item "$WIT_EPIC" "Make widgets" --field "State=New")"
+  feat="$(port create_item "$WIT_FEATURE" "Widget core" --field "State=New" --parent "$epic")"
+  loose="$(port create_item "$WIT_FEATURE" "Loose feature" --field "State=New")"
+  s_ep="$(port create_item "$WIT_STORY" "feat: on the epic" --field "State=$DEPLOYED" --parent "$epic")"
+  s_ft="$(port create_item "$WIT_STORY" "fix: in the feature" --field "State=$released" --parent "$feat")"
+  s_lf="$(port create_item "$WIT_STORY" "chore: in a feature with no epic" --field "State=$DEPLOYED" --parent "$loose")"
+  o1="$(port create_item "$WIT_STORY" "fix(board): still open" --field "State=$READY")"
+  o2="$(port create_item "$WIT_STORY" "feat(skills): going" --field "State=$inprog")"
+  o3="$(port create_item "$WIT_STORY" "docs: shipped" --field "State=$DEPLOYED")"
+  o4="$(port create_item "$WIT_STORY" "Shipped long ago" --field "State=$released")"
+  # o4 last changed before the window.
+  jq --arg i "$o4" '.items[$i].changed = "2026-01-01T00:00:00Z"' "$MOCK_BOARD_STATE" >"${T}/board.json"
+  mv "${T}/board.json" "$MOCK_BOARD_STATE"
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e --arg d "$DEPLOYED" --arg r "$released" --arg p "$inprog" \
+    '.delivered_states == ([$d, $r] | unique) and .in_progress_states == [$p]' "$SNAP"
+  run jq -c '[.outside_stories[] | del(.changed)]' "$SNAP"
+  [ "$output" = "$(jq -cn --argjson a "$o1" --argjson b "$o2" --argjson c "$o3" --argjson e "$o4" \
+    --arg n "$READY" --arg p "$inprog" --arg d "$DEPLOYED" --arg r "$released" \
+    '[{id: $a, state: $n, kind: "fix"}, {id: $b, state: $p, kind: "feature"}, {id: $c, state: $d, kind: "docs"}, {id: $e, state: $r, kind: "other"}]')" ]
+  jq -e --argjson e "$o4" '.outside_stories[] | select(.id == $e) | .changed == "2026-01-01T00:00:00Z"' "$SNAP"
+  jq -e 'all(.outside_stories[], .parented_stories[]; (.changed | type) == "string")' "$SNAP"
+  jq -e '(.outside_stories | group_by(.state) | map({key: .[0].state, value: length}) | from_entries) == .unparented_stories' "$SNAP"
+  # Titles are not carried for these views: only the kind derived from them.
+  jq -e 'all(.outside_stories[], .parented_stories[]; has("title") | not)' "$SNAP"
+  run jq -c '[.parented_stories[] | {id, epic, feature}]' "$SNAP"
+  [ "$output" = "$(jq -cn --argjson e "$epic" --argjson l "$loose" --argjson a "$s_ep" --argjson b "$s_ft" --argjson c "$s_lf" \
+    '[{id: $a, epic: $e, feature: null}, {id: $b, epic: $e, feature: null}, {id: $c, epic: null, feature: $l}]')" ]
+
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run outside_row
+  [[ "$output" == *">2 of 4 stories done &middot; 1 open &middot; 1 in progress &middot; 2 delivered</text>"* ]] || return 1
+  run share_values
+  echo "shares: $output"
+  [ "$output" = "$(printf 'epic 2 50\nfeature 1 25\noutside 1 25')" ]
+  grep -qF "data-share=\"feature\"><span class=\"lbl\">Loose feature <span class=\"muted small\">(Feature, no Epic)</span> <span class=\"wi\">#${loose}</span>" "$PAGE"
+  grep -qF '<p class="small muted" id="delivery-total">4 Stories delivered in the window in all.</p>' "$PAGE"
+}
+
+# kind_row <title> <kind> — one Story outside the Epics titled <title>: the
+# collector counts it as <kind>, and the page's breakdown shows one Story of
+# that kind and none of any other.
+kind_row() {
+  local s k
+  s="$(port create_item "$WIT_STORY" "$1" --field "State=$READY")"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ] || return 1
+  run jq -c '[.outside_stories[] | {id, kind}]' "$SNAP"
+  echo "outside: $output"
+  [ "$output" = "[{\"id\":${s},\"kind\":\"$2\"}]" ] || return 1
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ] || return 1
+  for k in fix feature chore docs retro other; do
+    if [ "$k" = "$2" ]; then
+      [ "$(kind_count "$k")" = "1" ] || return 1
+    else
+      [ "$(kind_count "$k")" = "0" ] || return 1
+    fi
+  done
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (Examples row fix).
+@test "REQ-856: kind outline: fix(board): refuse an empty answer is counted as fix" {
+  kind_row "fix(board): refuse an empty answer" fix
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (Examples row feature).
+@test "REQ-856: kind outline: feat(skills): a new status view is counted as feature" {
+  kind_row "feat(skills): a new status view" feature
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (Examples row chore).
+@test "REQ-856: kind outline: chore(settings): drop an unused plugin is counted as chore" {
+  kind_row "chore(settings): drop an unused plugin" chore
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (Examples row docs).
+@test "REQ-856: kind outline: docs: explain the landing path is counted as docs" {
+  kind_row "docs: explain the landing path" docs
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (Examples row retro).
+@test "REQ-856: kind outline: fix(meta): retro mechanisms from the last batch is counted as retro" {
+  kind_row "fix(meta): retro mechanisms from the last batch" retro
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (Examples row other).
+@test "REQ-856: kind outline: Assurance-claim traceability gate is counted as other" {
+  kind_row "Assurance-claim traceability gate" other
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind.
+@test "REQ-856: the kind is read only from the title's leading conventional prefix, deterministically" {
+  # title<TAB>kind: the type is matched case-insensitively; leading blanks are
+  # skipped; `!` marks a breaking change; the retro scope, or a subject whose
+  # first word is retro or retrospective, is retro; retro must be a whole
+  # word; anything that is not one of the four types at the very start, with
+  # its colon, is other.
+  local rows
+  rows="$(printf '%s\t%s\n' \
+    "Fix(Board): upper-case type" fix \
+    "  docs: leading blanks" docs \
+    "feat!: a breaking change" feature \
+    "chore(retro): follow-ups" retro \
+    "docs: Retrospective notes" retro \
+    "fix: retrofit the widget" fix \
+    "fixup: not a conventional type" other \
+    "refactor: not one of the four" other \
+    "a later fix(board): is not a prefix" other \
+    "<script>fix: x</script>" other \
+    "fix(meta) retro mechanisms" other)"
+  local title kind s
+  : >"${T}/kinds.tsv"
+  while IFS=$'\t' read -r title kind; do
+    s="$(port create_item "$WIT_STORY" "$title" --field "State=$READY")"
+    printf '%s\t%s\t%s\n' "$s" "$kind" "$title" >>"${T}/kinds.tsv"
+  done <<<"$rows"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  local got
+  while IFS=$'\t' read -r s kind title; do
+    got="$(jq -r --argjson s "$s" '.outside_stories[] | select(.id == $s) | .kind' "$SNAP")"
+    echo "title: [$title] -> $got (want $kind)"
+    [ "$got" = "$kind" ] || return 1
+  done <"${T}/kinds.tsv"
+  # Deterministic: a second run derives the same kinds.
+  cp "$SNAP" "${T}/first.json"
+  collect
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.outside_stories[] | {id, kind}]' "$SNAP")" = "$(jq -c '[.outside_stories[] | {id, kind}]' "${T}/first.json")" ]
+  # The hostile title never reaches the page: only its kind is counted.
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run grep -c '<script>' "$PAGE"
+  [ "$output" = "0" ]
+  [ "$(kind_count other)" = "5" ]
+  [ "$(kind_count retro)" = "2" ]
+}
+
+# @verifies REQ-856: every figure comes from the board, never from the narrative.
+@test "REQ-856: every count and share in these views is computed from the snapshot; the narrative states none" {
+  # The fixture narrative states no figure (its prose holds no digit).
+  run jq -r '[.project.name, .project.tagline, .project.what, .project.purpose, (.project.principles[] | .name, .text),
+              (.loop[] | .label, .text), (.themes[] | .name, .summary), (.batch_notes[] | .summary, .why),
+              .earlier.label, .earlier.text, (.roadmap[][] | .label, .text, .when // empty), (.attention[] | .title, .text)]
+             | map(select(test("[0-9]"))) | length' "$FIX/narrative.json"
+  [ "$output" = "0" ]
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run outside_row
+  [[ "$output" == *">3 of 6 stories done &middot; 2 open &middot; 1 in progress &middot; 2 delivered &middot; 1 closed without delivery</text>"* ]] || return 1
+  # The same narrative over changed board facts: every figure follows the facts.
+  jq '.outside_stories += [{id: 60, state: "Released", kind: "docs", changed: "2026-10-21T00:00:00Z"},
+                           {id: 61, state: "Deployed", kind: "docs", changed: "2026-10-21T00:00:00Z"}]
+      | .parented_stories |= map(if .id == 44 then .state = "New" else . end)' \
+    "$FIX/snapshot.json" >"${T}/changed.json"
+  render --strict "${T}/changed.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run outside_row
+  [[ "$output" == *">5 of 8 stories done &middot; 2 open &middot; 1 in progress &middot; 4 delivered &middot; 1 closed without delivery</text>"* ]] || return 1
+  run share_values
+  echo "shares: $output"
+  [ "$output" = "$(printf 'outside 3 60\nepic 2 40')" ]
+  grep -qF '<p class="small muted" id="delivery-total">5 Stories delivered in the window in all.</p>' "$PAGE"
+  [ "$(kind_count docs)" = "2" ]
+  # A delivered state is the snapshot's (the profile's), never a fixed name.
+  jq '.delivered_states = ["Shipped"] | .done_states += ["Shipped"]
+      | .outside_stories |= map(if .id == 53 then .state = "Shipped" else . end)' "$FIX/snapshot.json" >"${T}/shipped.json"
+  render --strict "${T}/shipped.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run share_values
+  [ "$output" = "outside 1 100" ]
+  grep -qF 'Stories delivered (Shipped) in the last' "$PAGE"
+  # Board text in these views is escaped.
+  jq '.epics[0].title = "<img src=x onerror=alert(1)> Tom & Jerry"' "$FIX/snapshot.json" >"${T}/hostile.json"
+  render --strict "${T}/hostile.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF 'data-share="epic"><span class="lbl">&lt;img src=x onerror=alert(1)&gt; Tom &amp; Jerry' "$PAGE"
+  run grep -c '<img' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+@test "AB857: a snapshot from before these facts renders without the outside views" {
+  jq 'del(.outside_stories, .parented_stories, .delivered_states, .in_progress_states)' "$FIX/snapshot.json" >"${T}/old.json"
+  render --strict "${T}/old.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run grep -c 'outside-row\|id="delivery"\|outside-kinds' "$PAGE"
+  [ "$output" = "0" ]
 }

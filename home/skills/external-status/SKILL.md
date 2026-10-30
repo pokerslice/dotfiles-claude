@@ -108,7 +108,21 @@ What the snapshot holds:
   whether or not the roadmap names them, and the Epic count at a glance includes
   them.
 - Features without an Epic on the page (an unstamped Feature under another
-  component's dropped Epic is listed here), and open Stories without any parent.
+  component's dropped Epic is listed here), and Stories without any parent:
+  per-state counts (`unparented_stories`) and, per Story, its state, its kind
+  and its change date (`outside_stories`). The kind is derived once, by the
+  collector, from the title's **leading conventional prefix only**
+  (`<type>[(<scope>)][!]:`, the type matched case-insensitively): `fix`, `feat`
+  (counted as `feature`), `chore` and `docs` name themselves; any of those whose
+  scope is `retro`, or whose subject starts with the word `retro` or
+  `retrospective`, is `retro`; every other title is `other`. The title itself is
+  not carried for this view.
+- Per Story under a kept Epic or Feature (the Stories the progress counts), its
+  state, its change date and where it delivers into: its Epic, or the Feature
+  with no Epic on the page it sits under (`parented_stories`).
+- The process profile's delivered states (its Deployed and Released,
+  `delivered_states`) and in-progress state (`in_progress_states`), beside the
+  wider `done_states`.
 - The last N batches, from `[drain-batch]` markers. A PR URL in a Story's comments
   belongs to the batch whose marker it follows on that Story, not to every batch the
   Story was in. A marker whose date is impossible, or more than a day ahead, is
@@ -158,7 +172,9 @@ architecture docs. It holds:
 - `attention`: risks and red signals. Each has a `level` (`warn` or `info`), a
   `title`, and a `text` that states the fact and names the work item that tracks it.
   Never invent an item. To show a count, set `figure` to one the renderer computes:
-  `unparented_open_stories`, `unmapped_changes`, `failing_open_prs`, `open_prs`.
+  `unmapped_changes`, `failing_open_prs`, `open_prs`. Stories with no parent are
+  a normal state, not a risk: the page already shows them as a peer of the Epics
+  (below), so do not raise them here.
 
 **No figures go in the narrative.** No counts, no dates, no durations, no amounts.
 Write "since late September", not a date. Every number on the page is computed by
@@ -180,6 +196,18 @@ python3 -I ~/.claude/skills/external-status/render.py --strict <dir>/snapshot.js
 With `--strict`, a narrative field that carries a figure is named on stderr and the
 page is refused (exit `65`, nothing written). Rewrite that field and render again.
 Never drop `--strict` to get past it. The output is self-contained and theme-aware.
+
+Work outside the Epics needs nothing from the narrative. The renderer computes it
+from the snapshot as a peer of the Epics:
+- an **Outside the Epics** row under the roadmap, with the same progress bar as an
+  Epic and its open, in-progress and delivered counts (and any closed without
+  delivery), in a neutral frame;
+- **Where delivery went**: the Stories delivered (the profile's delivered states)
+  in the merged-PR window, as one share per Epic, per Feature with no Epic, and
+  for the work outside the Epics. The shares add up to every Story delivered in
+  the window; a Story is placed by the date it last changed on the board, and a
+  delivered Story with no change date is counted in a note instead;
+- the work outside the Epics **by kind**, with how many of each were delivered.
 
 ## 4. Publish
 

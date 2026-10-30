@@ -197,15 +197,16 @@ while IFS= read -r -d '' fv; do fields+=("$fv"); done < <(
     . "$1/load-process.sh" >/dev/null 2>&1 || exit 0
     printf "%s\0" "${BOARD_PLATFORM:-azuredevops}" "${WIT_EPIC:-}" "${WIT_FEATURE:-}" "${WIT_STORY:-}" \
       "${FIELD_TARGET_COMPONENT_ID:-}" "${STATE_STORY_DEPLOYED:-}" "${STATE_STORY_RELEASED:-}" \
-      "${AZDO_ORG:-}" "${AZDO_PROJECT:-}" "${AZDO_COMPONENT:-}" "${GITHUB_OWNER:-}" "${GITHUB_REPO:-}" OK' \
+      "${AZDO_ORG:-}" "${AZDO_PROJECT:-}" "${AZDO_COMPONENT:-}" "${GITHUB_OWNER:-}" "${GITHUB_REPO:-}" \
+      "${STATE_STORY_IN_PROGRESS:-}" OK' \
     _ "$boards_dir" </dev/null 2>/dev/null)
-if [ "${#fields[@]}" -ne 13 ] || [ "${fields[12]}" != OK ]; then
+if [ "${#fields[@]}" -ne 14 ] || [ "${fields[13]}" != OK ]; then
   die 65 "the board's configuration (board.env) or process profile could not be loaded through the port's loaders"
 fi
 platform="${fields[0]}" wit_epic="${fields[1]}" wit_feature="${fields[2]}" wit_story="${fields[3]}"
 comp_field="${fields[4]}" st_deployed="${fields[5]}" st_released="${fields[6]}"
 azdo_org="${fields[7]}" azdo_project="${fields[8]}" component="${fields[9]}"
-gh_owner="${fields[10]}" gh_repo="${fields[11]}"
+gh_owner="${fields[10]}" gh_repo="${fields[11]}" st_progress="${fields[12]}"
 [[ "$platform" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 65 "board.env names a BOARD_PLATFORM that is not an adapter name"
 for v in "$wit_epic" "$wit_feature" "$wit_story"; do
   [ -n "$v" ] || die 65 "the process profile names no Epic, Feature or Story type"
@@ -666,7 +667,7 @@ jq -n \
   --argjson merged_trunc "$merged_trunc" --argjson open_trunc "$open_trunc" --argjson window "$window_days" \
   --arg branch "$branch" --arg sha "$sha" --argjson nbatches "$batches" \
   --arg epic "$wit_epic" --arg feature "$wit_feature" --arg story "$wit_story" \
-  --arg dep "$st_deployed" --arg rel "$st_released" \
+  --arg dep "$st_deployed" --arg rel "$st_released" --arg prog "$st_progress" \
   --argjson agents "$(count home/agents 1 -name '*.md')" \
   --argjson hooks "$(count home/hooks 1 -name '*.sh')" \
   --argjson skills "$(count home/skills 1 -mindepth 1 -type d)" \
@@ -700,8 +701,51 @@ jq -n \
                 | group_by(.) | map({key: .[0], value: length}) | from_entries;
     def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
     def feat($f): $f + {component_stamped: stamp_flag($f.id), stories: stories_of($f.id)};
+    def state_of: if . == "" then "(no state)" else . end;
+    # A Story s change date, to the second, or null when the board has none (or
+    # one of another shape): only a dated Story can be placed in a window.
+    def changed_of($id): ($M[$id | tostring].changed // null)
+      | if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z")
+        then sub("\\.[0-9]+"; "") else null end;
+    # The kind of a Story outside the Epics, from the title s LEADING
+    # conventional prefix only, `<type>[(<scope>)][!]:` (the title is
+    # untrusted: nothing past that prefix and the first word after it is read,
+    # and the title itself is not carried). fix, feat (-> feature), chore and
+    # docs name themselves; any of them whose scope is `retro`, or whose
+    # subject starts with the word retro or retrospective, delivers retro
+    # mechanisms (-> retro); every other title is other.
+    def kind_of:
+      ((. // "") | tostring | .[:200]) as $t
+      | ([$t | capture("\\A\\s*(?<type>[A-Za-z]{1,16})(\\((?<scope>[^()]{0,64})\\))?!?:\\s*(?<rest>.{0,32})")] | .[0]) as $m
+      | if $m == null then "other"
+        else ($m.type | ascii_downcase) as $ty
+        | if ($ty | IN("fix", "feat", "chore", "docs")) | not then "other"
+          elif ((($m.scope // "") | ascii_downcase) == "retro")
+               or (($m.rest // "") | ascii_downcase | test("\\Aretro(spective)?\\b")) then "retro"
+          elif $ty == "feat" then "feature"
+          else $ty end
+        end;
+    def kept_id: . as $i | $keep | any(. == $i);
+    # Child -> parent, over every hierarchy link the board answered.
+    ([$hier[] | .parent as $p | .children[] | {key: tostring, value: $p}] | from_entries) as $PARENT
+  | # Where a parented Story delivers into: its kept Epic (directly, or through a
+    # kept Feature under it), else the kept Feature with no Epic on the page it
+    # sits under; null when its parent is not on the page. The same Stories the
+    # Epic and Feature progress counts (stories_of) count.
+    def target($id): ($PARENT[$id | tostring]) as $p
+      | if $p == null then null
+        else (($I[$p | tostring] // {}).type) as $pt
+        | if $pt == $epic then (if ($p | kept_id) then {epic: $p, feature: null} else null end)
+          elif $pt == $feature and ($p | kept_id) then
+            ($PARENT[$p | tostring]) as $e
+            | if $e != null and (($I[$e | tostring] // {}).type) == $epic and ($e | kept_id)
+              then {epic: $e, feature: null} else {epic: null, feature: $p} end
+          else null end
+        end;
     ([$items[] | select(.type == $epic) | select(kept) | kids(.id)[]]) as $under_epic
   | ([$hier[] | .children[]] | unique) as $parented
+  | ([$items[] | select(.type == $story) | select(foreign(.id) | not)
+      | select(.id as $id | $parented | index($id) | not)]) as $outside
   | ($markers[0] | group_by(.batch) | map({
         batch: .[0].batch,
         started: .[0].ts,
@@ -722,6 +766,10 @@ jq -n \
     forge: {platform: ($forge_platform | nn), repo_url: ($repo_url | nn), note: ($forge_note | nn),
             merged_window_days: $window, truncated: {merged: $merged_trunc, open: $open_trunc}},
     done_states: ([$dep, $rel, "Closed", "Resolved", "Done"] | map(select(. != "")) | unique),
+    # Delivered: the profile s Deployed and Released states; in progress: its
+    # InProgress state. Never typed here, so another profile s names hold.
+    delivered_states: ([$dep, $rel] | map(select(. != "")) | unique),
+    in_progress_states: ([$prog] | map(select(. != "")) | unique),
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
@@ -729,8 +777,15 @@ jq -n \
               features: [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | feat(.)]}],
     features_without_epic: [$items[] | select(.type == $feature) | select(kept)
       | select(.id as $id | $under_epic | index($id) | not) | feat(.)],
-    unparented_stories: ([$items[] | select(.type == $story) | select(foreign(.id) | not)
-                          | select(.id as $id | $parented | index($id) | not)] | counts),
+    unparented_stories: ($outside | counts),
+    # Work outside the Epics, one entry per Story: the same Stories as
+    # unparented_stories, with each one s kind and change date.
+    outside_stories: [$outside[] | {id, state: (.state | state_of), kind: (.title | kind_of), changed: changed_of(.id)}]
+      | sort_by(.id),
+    # Every Story the Epic and Feature progress counts, with where it delivers
+    # into and its change date: the facts the delivery-share view is built from.
+    parented_stories: [$items[] | select(.type == $story) | . as $s | target($s.id) as $t | select($t != null)
+      | {id, state: (.state | state_of), changed: changed_of(.id)} + $t] | sort_by(.id),
     batches: $allb[:$nbatches],
     batches_seen: ($allb | length),
     merged_prs: ($merged[0] | map(select(.isCrossRepository == false))
