@@ -45,7 +45,7 @@ renderer, and fails on anything outside it: the only heading is a `#` heading
 at column 0 (a heading-like line that is indented or sits in a blockquote, list
 item or footnote fails, and so do setext underlines and raw HTML heading tags);
 a heading holds no inline markup (none of `<`, `>`, `[`, `]`, `&`, `\`,
-backtick, `*`, `_`, `~`, `!`); a blank line holds only spaces and `>`, and a
+backtick, `*`, `_`, `~`, `!`, `$`); a blank line holds only spaces, and a
 line holding only an empty list item or footnote marker fails; no NUL, tab,
 carriage return or other control character, and no byte-order mark; no line
 that starts with raw HTML other than a one-line `<!-- … -->` comment; and code

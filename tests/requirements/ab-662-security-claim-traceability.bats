@@ -331,6 +331,13 @@ full_run() {
     doc_shape "$s"
     seam_fails_with "$s" 'a line of dashes directly under text is a setext heading underline'
   done
+  # Only a line of spaces is blank. A line of only spaces and `>` can be
+  # paragraph continuation text (an indented `>` is lazy text, not a quote
+  # marker), so the dashes under it are still an underline.
+  for s in $'Sandbox\n    >\n---' $'> Sandbox\n>     >\n> ---' $'- Sandbox\n      >\n  ---' $'Sandbox\n     > \n---'; do
+    doc_shape "$s"
+    seam_fails_with "$s" 'a line of dashes directly under text is a setext heading underline'
+  done
 }
 
 # @falsifies section:security.md claims trace to evidence (AB#662)
@@ -800,6 +807,7 @@ Signed releases (__implemented__)
 Signed releases (~~deferred~~ implemented)
 Signed releases (`implemented`)
 Signed releases, done!
+Signed releases ($implemented$)
 EOF
   claim_shape 'Size limits (< 1 MB)' partial
   seam_fails_with 'leftmost character' "heading \"Size limits (< 1 MB)\" ${want}<'"

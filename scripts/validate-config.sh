@@ -3507,10 +3507,11 @@ fi
 #     `>` markers, list markers (`-`, `*`, `+`, `N.`, `N)`) and a footnote
 #     prefix `[^x]:`, until nothing more strips; if what is left still looks
 #     like an ATX heading, the line FAILS as a heading that is not at column 0;
-#   - blank lines: a line is blank only if it holds nothing but spaces and
-#     `>`. A line that holds only container markers — an empty list item
-#     (`*`, `+`, `N.`, `N)`, also after `>` or spaces) or a bare footnote
-#     prefix `[^x]:` — FAILS: CommonMark reads it as paragraph text, not as a
+#   - blank lines: a line is blank only if it holds only spaces. A line of
+#     nothing but spaces and `>` is not blank (it does not FAIL by itself,
+#     but a line of dashes under it does). A line that holds only container
+#     markers — an empty list item (`*`, `+`, `N.`, `N)`, also after `>` or
+#     spaces) or a bare footnote prefix `[^x]:` — FAILS: CommonMark reads it as paragraph text, not as a
 #     blank line, so a line of dashes under it would be a heading underline;
 #   - setext: a line of `=` (after the same stripping) FAILS; a line of only
 #     `-` (after leading spaces and `>`, ignoring inner spaces) passes when the
@@ -3532,9 +3533,11 @@ fi
 #     does a fence marker indented 4+ spaces outside a fence: inside a list
 #     item it can open a real fence the gate would not track.
 #     Known false FAILs on legal Markdown, kept because they fail closed: a
-#     top-level fence opened at 1-3 spaces with less-indented content, and
-#     any fence marker indented 4+ spaces (a fence nested in a list item, or
-#     a line of an indented code block).
+#     top-level fence opened at 1-3 spaces with less-indented content; any
+#     fence marker indented 4+ spaces (a fence nested in a list item, or a
+#     line of an indented code block); a spaced thematic break `* * *` (read
+#     as an empty list item); and a quoted thematic break after a `>`-only
+#     line (`> foo`, `>`, `> ---`), since a `>`-only line is not blank.
 #
 # THIS SECTION FAILS ON:
 #   - anything outside the subset above;
@@ -3560,10 +3563,11 @@ fi
 #     `section:<name>|covered|` row in tests/gate-falsification.manifest that
 #     the REQ-543 reader (gfc_rows + gfc_check_row) accepts as valid;
 #   - a heading (in scope, exempt or the title) that holds any of the
-#     characters < > [ ] & \ ` * _ ~ ! — inline markup (HTML tags and
+#     characters < > [ ] & \ ` * _ ~ ! $ — inline markup (HTML tags and
 #     comments, links and their titles, reference links, images such as a
-#     status badge, entities, escapes, emphasis, code spans) can hide a status
-#     word or render one the plain text does not hold, so a heading uses none;
+#     status badge, entities, escapes, emphasis, code spans, inline math)
+#     can hide a status word or render one the plain text does not hold, so
+#     a heading uses none;
 #   - a heading whose status words disagree with its row. A heading that holds
 #     a non-ASCII character (beyond en/em dashes, curly quotes, ellipsis,
 #     arrows and middle dots) FAILS, because a homoglyph or an invisible
@@ -3749,7 +3753,7 @@ else
       split("not never no non nor none neither", t, " ")
       for (i in t) NEG[t[i]] = 1
       split("enforced partial aspirational deferred", STS, " ")
-      MARK = "<>[]&\\`*_~!"; MARKS = ""
+      MARK = "<>[]&\\`*_~!$"; MARKS = ""
       for (i = 1; i <= length(MARK); i++) MARKS = MARKS (i > 1 ? " " : "") substr(MARK, i, 1)
       prevblank = 1
     }
@@ -3863,11 +3867,15 @@ else
         fail(doc ":" FNR ": a line of = signs is a setext heading underline — outside the traced subset; use a column-0 # heading")
         prevblank = 0; next
       }
-      # Blank means spaces and `>` only. A line of nothing but container
-      # markers is paragraph text to CommonMark (an empty list item cannot
-      # interrupt a paragraph), so a dash line under it would be an underline.
+      # Blank means spaces only. A line of nothing but spaces and `>` is not
+      # blank: an indented `>` can be paragraph continuation text, so it
+      # clears prevblank (and does not fail by itself). A line of nothing but
+      # container markers is paragraph text to CommonMark (an empty list item
+      # cannot interrupt a paragraph), so a dash line under it would be an
+      # underline.
       if (r == "") {
-        if (strip_bq(line) == "") { prevblank = 1; next }
+        if (line ~ /^ *$/) { prevblank = 1; next }
+        if (strip_bq(line) == "") { prevblank = 0; next }
         fail(doc ":" FNR ": a line holding only an empty list item or a bare footnote prefix (*, +, -, N., N) or [^x]:) — outside the traced subset: it is not a blank line, and a line of dashes under it would be a heading underline; give the item text, or remove it")
         prevblank = 0; next
       }
