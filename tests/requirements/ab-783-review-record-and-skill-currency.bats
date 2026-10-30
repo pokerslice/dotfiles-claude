@@ -473,7 +473,9 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   [ "$output" != "$(git -C "$h" rev-parse HEAD:home/skills/drain)" ]
   after="$(cd "$h/.git" && find . -type f | sort | xargs cksum)"
   [ "$before" = "$after" ]
-  grep -qF 'writes **nothing** into `$HARNESS/.git`' <<<"$(tr -s '[:space:]' ' ' < "$FLOW")"
+  # AB#824 SR-10: "creates nothing" -- the stamp may refresh existing objects' mtime.
+  grep -qF 'creates nothing in `$HARNESS/.git` (it may refresh the mtime of existing objects)' \
+    <<<"$(tr -s '[:space:]' ' ' < "$FLOW")"
 }
 
 @test "AB783 marker (L-1): the marker write refuses a symlinked .claude or marker and never writes through it" {
