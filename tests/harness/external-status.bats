@@ -1686,3 +1686,202 @@ kind_row() {
   run grep -c 'outside-row\|id="delivery"\|outside-kinds' "$PAGE"
   [ "$output" = "0" ]
 }
+
+# --- AB#857 edge cases: shares, styling, hostile and look-alike titles ----------
+
+# snap_with <jq filter> — the fixture snapshot, changed by the filter, in $T/edge.json.
+snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}/edge.json"; }
+
+# @verifies REQ-856: the page shows where recent delivery went (the shares add up).
+@test "REQ-856: the shares add up to exactly all Stories delivered in the window, however the rounding falls" {
+  # Three equal parts (33.33% each), seven parts in an uneven spread, and two
+  # parts: whole-number percentages must still sum to 100, counts to the total.
+  local filter total
+  for filter in \
+    '.parented_stories = [{id:1,state:"Deployed",changed:$w,epic:10,feature:null},{id:2,state:"Deployed",changed:$w,epic:20,feature:null}]
+     | .outside_stories = [{id:3,state:"Deployed",kind:"fix",changed:$w}]' \
+    '.parented_stories = [range(1; 7) | {id:., state:"Deployed", changed:$w, epic:(if . % 3 == 0 then null else (10 * (. % 3)) end), feature:(if . % 3 == 0 then 77 else null end)}]
+     | .outside_stories = [{id:9,state:"Released",kind:"fix",changed:$w}]' \
+    '.parented_stories = [{id:1,state:"Deployed",changed:$w,epic:10,feature:null}]
+     | .outside_stories = [{id:2,state:"Deployed",kind:"fix",changed:$w}]
+     | .features_without_epic = [{id:77,title:"Loose",stories:{}}]'; do
+    snap_with "$filter"
+    total="$(jq '[.parented_stories[], .outside_stories[] | select(.state == "Deployed" or .state == "Released")] | length' "${T}/edge.json")"
+    render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+    echo "stderr: $stderr"
+    [ "$status" -eq 0 ]
+    run share_values
+    echo "shares: $output (total $total)"
+    [ "$(awk '{ s += $2 } END { print s }' <<<"$output")" -eq "$total" ]
+    [ "$(awk '{ s += $3 } END { print s }' <<<"$output")" -eq 100 ]
+    grep -qF "id=\"delivery-total\">${total} Stories delivered in the window in all." "$PAGE"
+  done
+}
+
+# @verifies REQ-856: the page shows where recent delivery went (the window bounds).
+@test "REQ-856: a delivered Story exactly at the window start counts, one just before it does not, and the shares still add up" {
+  # generated_at 2026-10-22T12:00:00Z and a 42 day window: from 2026-09-10T12:00:00Z.
+  snap_with '.parented_stories = [{id:1,state:"Deployed",changed:"2026-09-10T12:00:00Z",epic:10,feature:null},
+                                  {id:2,state:"Deployed",changed:"2026-09-10T11:59:59Z",epic:10,feature:null}]
+             | .outside_stories = [{id:3,state:"Released",changed:"2026-09-10T12:00:01Z",kind:"fix"},
+                                   {id:4,state:"Released",changed:"2026-09-10T11:59:00Z",kind:"fix"}]'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run share_values
+  echo "shares: $output"
+  [ "$output" = "$(printf 'epic 1 50\noutside 1 50')" ]
+  grep -qF 'id="delivery-total">2 Stories delivered in the window in all.' "$PAGE"
+}
+
+# @verifies REQ-856: the page shows where recent delivery went (nothing delivered).
+@test "REQ-856: with nothing delivered in the window the page says so and shows no share row" {
+  snap_with '.parented_stories |= map(.state = "New") | .outside_stories |= map(if .state == "Deployed" or .state == "Released" then .state = "New" else . end)'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run share_values
+  [ -z "$output" ]
+  grep -qF 'No Story was delivered in the window.' "$PAGE"
+}
+
+# @verifies REQ-856: work outside the Epics appears beside the roadmap (never a warning).
+@test "REQ-856: the outside row is never styled as a warning, whatever its counts" {
+  local variant
+  for variant in \
+    '.outside_stories = [range(0; 200) | {id: (1000 + .), state: "New", kind: "other", changed: null}]' \
+    '.outside_stories = [range(0; 5) | {id: (1000 + .), state: "Deployed", kind: "fix", changed: $w}]'; do
+    snap_with "$variant"
+    render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+    echo "stderr: $stderr"
+    [ "$status" -eq 0 ]
+    run outside_row
+    echo "row: $output"
+    [[ "$output" == *">Outside the Epics</text>"* ]] || return 1
+    [[ "$output" == *'stroke="var(--line)"'* ]] || return 1
+    [[ "$output" != *"warn"* && "$output" != *"--bad"* ]] || return 1
+    run grep -c '<div class="warn">' "$PAGE"
+    [ "$output" = "0" ]
+  done
+  # An empty outside set is a row of zeros, not a division by zero.
+  snap_with '.outside_stories = []'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run outside_row
+  [[ "$output" == *">0 of 0 stories done &middot; 0 open &middot; 0 in progress &middot; 0 delivered</text>"* ]] || return 1
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (a kind the page does not know).
+@test "REQ-856: a kind in the snapshot that is not one of the six is counted as other and never printed" {
+  snap_with '.outside_stories = [{id:1,state:"New",kind:"<img src=x onerror=alert(1)>",changed:null},
+                                 {id:2,state:"New",kind:null,changed:null},
+                                 {id:3,state:"New",kind:"FIX",changed:null}]'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  [ "$(kind_count other)" = "3" ]
+  [ "$(kind_count fix)" = "0" ]
+  run grep -c 'onerror' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (hostile titles).
+@test "REQ-856: hostile titles (markup, quotes, very long, unicode) are never carried or shown; they only decide the kind" {
+  local long titles t
+  long="$(printf 'x%.0s' $(seq 1 3000))"
+  titles=(
+    '<script>alert("pwned")</script>'
+    'fix: <img src=x onerror=alert(1)> "quoted" & '"'single'"
+    'feat(<b>x</b>): bold scope'
+    "fix: ${long}"
+    "${long}: not a type"
+    'docs: café ✓ 日本語 😀 emoji'
+    '日本語: unicode type'
+    'chore: </td></tr></table><h1>break out</h1>'
+  )
+  for t in "${titles[@]}"; do
+    port create_item "$WIT_STORY" "$t" --field "State=$READY" >/dev/null
+  done
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Only {id, state, kind, changed} per Story: no title, no scope, no text.
+  jq -e 'all(.outside_stories[]; (keys | sort) == ["changed", "id", "kind", "state"])' "$SNAP"
+  run jq -c '[.outside_stories[].kind] | sort' "$SNAP"
+  echo "kinds: $output"
+  # The quoted/markup fix, the long fix, the unicode docs, the chore and the
+  # feat with a markup scope keep their type (the scope is read, never kept);
+  # the script, the long non-type and the unicode type are other.
+  [ "$output" = '["chore","docs","feature","fix","fix","other","other","other"]' ] || return 1
+  jq -e '[.. | strings | select(test("pwned|onerror|<b>|break out|café|日本語|xxxxxxxx"))] | length == 0' "$SNAP"
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run grep -cE 'pwned|onerror|<script|<b>x|break out|café|日本語|xxxxxxxx' "$PAGE"
+  [ "$output" = "0" ]
+  [ "$(kind_count fix)" = "2" ]
+  [ "$(kind_count docs)" = "1" ]
+  [ "$(kind_count chore)" = "1" ]
+  [ "$(kind_count other)" = "3" ]
+  [ "$(kind_count feature)" = "1" ]
+  [ "$(kind_count retro)" = "0" ]
+}
+
+# @verifies REQ-856: work outside the Epics is broken down by kind (prefix look-alikes).
+@test "REQ-856: only the four exact types count; look-alike prefixes are other, spacing around the prefix is tolerated" {
+  # `fixes`, `feature`, `bugfix` and `retro` are not fix, feat, chore, docs, so
+  # they are other. A colon separated from the type by a space is not the
+  # prefix. Space after the colon is optional. A scope over 64 characters is
+  # not read as a scope. `retro` followed by a non-word character is the whole
+  # word retro.
+  local scope65 rows title kind s got bad=0
+  scope65="$(printf 's%.0s' $(seq 1 65))"
+  rows="$(printf '%s\t%s\n' \
+    "fixes: plural" other \
+    "feature: spelled out" other \
+    "features: plural" other \
+    "bugfix: not a type" other \
+    "retro: type of its own" other \
+    "retrospective: type of its own" other \
+    "FEAT: shouting" feature \
+    "Chore: capitalised" chore \
+    "DOCS(Retro): shouting scope" retro \
+    "   fix: spaces lead" fix \
+    "fix : space before colon" other \
+    "fix:no space after colon" fix \
+    "fix(a)(b): two scopes" other \
+    "fix(): empty scope" fix \
+    "fix(${scope65}): scope too long" other \
+    "fix: retro-fit the bracket" retro \
+    "fix: retro_fit the bracket" fix \
+    "fix: retrospectives are fine" fix \
+    "fix:" fix)"
+  : >"${T}/kinds.tsv"
+  while IFS=$'\t' read -r title kind; do
+    s="$(port create_item "$WIT_STORY" "$title" --field "State=$READY")" || return 1
+    printf '%s\t%s\t%s\n' "$s" "$kind" "$title" >>"${T}/kinds.tsv"
+  done <<<"$rows"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  while IFS=$'\t' read -r s kind title; do
+    got="$(jq -r --argjson s "$s" '.outside_stories[] | select(.id == $s) | .kind' "$SNAP")"
+    [ "$got" = "$kind" ] || { echo "MISMATCH: [$title] -> $got (want $kind)"; bad=1; }
+  done <"${T}/kinds.tsv"
+  [ "$bad" -eq 0 ]
+}
+
+# @verifies REQ-856: every figure comes from the board, never from the narrative (strict).
+@test "REQ-856: render.py --strict still refuses a figure about the outside work typed into the narrative" {
+  jq '.themes[0].summary = "Work outside the Epics took 40% of delivery, 12 Stories in all."
+      | .attention[0].text = "3 open Stories sit outside the Epics."' \
+    "$FIX/narrative.json" >"${T}/figured.json"
+  rm -f "$PAGE"
+  render --strict "$FIX/snapshot.json" "${T}/figured.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 65 ]
+  [[ "$stderr" == *"figure in narrative themes[0].summary"* ]] || return 1
+  [[ "$stderr" == *"figure in narrative attention[0].text"* ]] || return 1
+  [ ! -e "$PAGE" ]
+  # The page's own figures are not the narrative's: the clean narrative passes.
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *"figure in narrative"* ]] || return 1
+}
