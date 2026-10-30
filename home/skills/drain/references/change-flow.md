@@ -44,11 +44,18 @@ the logged override this design exists to prevent.
 ```sh
 # The drain skill as one git tree sha: SKILL.md AND references/**, as on disk in
 # $HARNESS (SKILL.md § Ports) — dirty or clean, on any branch, from any cwd.
-# Read-only on $HARNESS/.git: the index and every object it creates live in a
-# throwaway dir, the harness store is only read (an alternate). With an old
+# Creates nothing in $HARNESS/.git: the index and every object it creates live
+# in a throwaway dir, the harness store is only read (an alternate). With an old
 # stamp as $1, it also prints what changed since that stamp, to stderr.
 drain_skill_tree() {
   local d o rc=0
+  # $HARNESS must BE the harness checkout's top level, spelled absolute: `git -C ""`
+  # and a relative path resolve against the cwd (a stale clone, an item worktree),
+  # which would stamp THAT tree and read as current. Every caller fails closed.
+  case ${HARNESS:-} in /*) ;; *) echo "[drain] \$HARNESS is unset or relative — STOP" >&2; return 1 ;; esac
+  [ -d "$HARNESS/home/skills/drain" ] \
+    && [ "$(git -C "$HARNESS" rev-parse --show-toplevel 2>/dev/null)" = "$HARNESS" ] \
+    || { echo "[drain] \$HARNESS is not a harness checkout's top level — STOP" >&2; return 1; }
   o="$(git -C "$HARNESS" rev-parse --path-format=absolute --git-path objects)" || return 1
   d="$(mktemp -d "${TMPDIR:-/tmp}/drain-skill.XXXXXX")" || return 1   # macOS mktemp ignores TMPDIR
   ( export GIT_INDEX_FILE="$d/index" GIT_OBJECT_DIRECTORY="$d/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$o"
@@ -95,8 +102,12 @@ installed `~/.claude/skills/drain` link resolves to in `$HARNESS`. It is built i
 a throwaway index and object directory, so it is the content on disk (a dirty
 harness tree counts), the same from any cwd and on any branch, and equal to `git
 -C "$HARNESS" rev-parse HEAD:home/skills/drain` when that tree is clean — and it
-writes **nothing** into `$HARNESS/.git`, so a sandbox that denies `.git` writes
-does not fail every claim. `git add` still applies the harness's clean filters
+creates nothing in `$HARNESS/.git` (it may refresh the mtime of existing
+objects), so a sandbox that denies `.git` writes does not fail every claim. It
+refuses (exit **1**) unless `$HARNESS` is absolute, holds `home/skills/drain`,
+and is its own `rev-parse --show-toplevel` — an unset or relative `$HARNESS`
+would otherwise stamp whatever checkout the cwd is in, and the baseline and every
+check would then agree on the wrong tree. `git add` still applies the harness's clean filters
 (`.gitattributes`), exactly as a commit would, which is what makes a clean stamp
 equal the committed tree; the fsmonitor is switched off for the throwaway index.
 A clean-tree stamp stays diffable while its commit is in the harness; a
@@ -123,11 +134,18 @@ compares the drain skill in `$HARNESS` now with two stamps:
   the skill is not);
 - **every live marker's** `drain_skill_sha`, one argument per item worktree.
 
-It runs at five points, the same block each time:
+It runs at seven points, the same block each time:
 - **on resume**, with every inherited marker (SKILL.md § 0 step 1);
 - **immediately before the § 1 gate**, with every inherited marker —
   unconditionally, so a re-projection during § 0 (step 1's pull and `install.sh`)
   is caught before the plan is approved (SKILL.md § 1);
+- **before every claim**, before `claim_item` and so before the item's marker is
+  written, with every live marker (SKILL.md § 2a) — an item claimed after a
+  change would otherwise run under a recipe the session never read, its fresh
+  marker reading as current;
+- **before every § 2e review dispatch**, with every live marker, the item's own
+  included (SKILL.md § 2e) — a review battery dispatched after a change would be
+  judged against rules the session never read;
 - **before every § 2f**, before the scope check and the push, with every live
   marker — every item in any track that still has one, not only the one being
   published (SKILL.md § 2f);
@@ -297,6 +315,77 @@ fi
 { [ ! -e "$WS/.claude/wi-context.json" ] && [ ! -L "$WS/.claude/wi-context.json" ]; } \
   || { echo "[drain] $WS: the marker could not be removed — STOP"; exit 1; }
 ```
+
+## Review worktrees
+
+Each `isolation: worktree` review dispatch (SKILL.md § 2e) can leave an
+`agent-*` worktree behind, and `git worktree list` cannot say whose a finished
+one is. So § 2e records, **only for a dispatch that has already returned**, the
+worktree path it returned and the head it reviewed, and teardown (SKILL.md
+§ 2g, § 3) removes **only those recorded paths**. Liveness comes from recording
+only returned dispatches; a `locked` entry is defence in depth (the harness
+does not lock every live agent's worktree). The list, the removal and the ref
+deletion run `git -C "$PRIMARY"`; the two probes — status and HEAD — run `git -C`
+on the recorded path. A path qualifies only when it is a worktree of the
+primary checkout, it is not `locked`, `status --porcelain --ignored` is empty
+(an ignored file would go with it), and its HEAD is the recorded reviewed head
+**or an ancestor of it** — no commit the reviewed head lacks, so nothing becomes
+unreachable that the item branch does not keep. Never `unlock`, `-f` or `-f -f`;
+anything else is reported and left. A `worktree-agent-*` branch ref goes only
+when it is the reviewed head or an ancestor of it, by compare-and-delete
+against its own current value. **Nothing recorded** — no list file, or an empty
+one (an item blocked before any review) — is a skip, not a STOP; only a bad
+`$PRIMARY` stops it. The loop variable is `wtpath`, never `path` (zsh ties
+`path` to `$PATH`; see SKILL.md § Ports on running blocks under bash):
+```sh
+# DEFERRED: AB#830 harden this teardown further (AB#824 round-3 findings)
+# Assumes $PRIMARY, the drain's primary checkout (absolute), and $wt_list, a file
+# of this item's recorded review dispatches from the in-session record: one
+# `<path><TAB><reviewed head>` line each.
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+case ${PRIMARY:-} in /*) ;; *) echo "[drain] \$PRIMARY is unset or relative — STOP"; exit 1 ;; esac
+[ "$(git -C "$PRIMARY" rev-parse --show-toplevel 2>/dev/null)" = "$PRIMARY" ] \
+  || { echo "[drain] \$PRIMARY is not a checkout's top level — STOP"; exit 1; }
+if [ -z "${wt_list:-}" ] || [ ! -s "$wt_list" ]; then
+  echo "[drain] nothing recorded — no review worktrees to remove"; exit 0
+fi
+porc="$(git -C "$PRIMARY" worktree list --porcelain)" || { echo "[drain] cannot list worktrees — STOP"; exit 1; }
+while IFS=$'\t' read -r wtpath head <&3 || [ -n "$wtpath" ]; do
+  [ -n "$wtpath" ] || continue
+  blk="$(awk -v w="worktree $wtpath" '$0 == w { f = 1 } f && $0 == "" { exit } f' <<<"$porc")"
+  why=""
+  wthead=""
+  if [ -z "$blk" ]; then why="not a worktree of $PRIMARY"
+  elif grep -q '^locked' <<<"$blk"; then why="locked"
+  elif ! [[ $head =~ $re ]]; then why="no recorded reviewed head"
+  elif [ -n "$(git -C "$wtpath" status --porcelain --ignored 2>&1)" ]; then why="not clean (changes, untracked or ignored files)"
+  elif ! wthead="$(git -C "$wtpath" rev-parse --verify HEAD 2>/dev/null)" || ! [[ $wthead =~ $re ]]; then why="no readable HEAD"
+  elif ! git -C "$PRIMARY" merge-base --is-ancestor "$wthead" "$head" 2>/dev/null; then
+    why="HEAD has commits the reviewed head lacks"
+  fi
+  [ -z "$why" ] || { echo "[drain] left $wtpath: $why"; continue; }
+  ref="$(sed -n 's/^branch //p' <<<"$blk")"
+  [ -n "$ref" ] || ref="refs/heads/worktree-${wtpath##*/}"
+  git -C "$PRIMARY" worktree remove "$wtpath" || { echo "[drain] left $wtpath: git refused to remove it"; continue; }
+  echo "[drain] removed $wtpath"
+  case $ref in
+    refs/heads/worktree-agent-*) ;;
+    *) echo "[drain] left $ref: not a worktree-agent-* branch"; continue ;;
+  esac
+  # A symbolic ref is never followed: deleting through it deletes its target.
+  if git -C "$PRIMARY" symbolic-ref -q "$ref" >/dev/null; then
+    echo "[drain] left $ref: a symbolic ref, never followed"; continue
+  fi
+  refval="$(git -C "$PRIMARY" rev-parse --verify --quiet "$ref^{commit}")" || continue   # no such ref
+  if ! [[ $refval =~ $re ]] || ! git -C "$PRIMARY" merge-base --is-ancestor "$refval" "$head" 2>/dev/null; then
+    echo "[drain] left $ref: it holds commits the reviewed head lacks"
+  elif git -C "$PRIMARY" update-ref --no-deref -d "$ref" "$refval"; then echo "[drain] deleted $ref"
+  else echo "[drain] left $ref: it moved while being deleted"
+  fi
+done 3<"$wt_list"
+```
+Every `left` line is reported to the operator, and the drain does not touch what
+it names again.
 
 ## The base branch
 

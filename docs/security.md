@@ -500,6 +500,34 @@ runtime. None carries a runner-id field. A `permissions.ask` prompt such as
   - **`/retro`** reads them as data about the batch, beside the local record.
   Like the batch markers, all of this is a **skill instruction**, not enforced
   by code — the same kind of residual as AB#684.
+- **Drain comment holds.** Before the § 1 batch approval, and again before each
+  claim, the drain reads every candidate Story's comments through the port and
+  leaves out any Story a comment puts on hold — a human decision not to drain
+  it, a hold, or a release saying "do not drain again until …" (drain SKILL.md
+  § 1, § 2a). They are the same kind of ordinary comment: forgeable by anyone
+  who can comment (on a **public** GitHub repository, any GitHub account),
+  deletable, and their author name is not a verified identity, so a hold counts
+  by what it says, never by who appears to have posted it — the drain's own
+  "do not drain again until …" release notes included. **A comment cannot lift
+  a hold:** a later "OK to drain" counts for nothing, and the only override is
+  the operator's own message naming the Story's id (approving the plan is not
+  one), kept in the drain's in-session record and exempting only the holds that
+  existed when it was given. A comment can still make a hold **unseen** — by
+  deleting it, or by pushing it out of a one-page read — which is an inclusion
+  by omission (both residuals below). The comment text reaches the plan only
+  framed by `untrusted-block.jq`, and a failed read, or an answer that is not
+  exactly one JSON array, is a STOP, never "no comments". Residuals:
+  - **denial of service** — anyone who can comment can keep a Story out of
+    every drain until the operator overrides it, and under `--auto`, where
+    there is no operator, its whole track and every Story depending on it with
+    it, its exclusions reported at the end of the batch;
+  - **a deleted hold** — whoever can delete comments can delete a hold, which is
+    then simply not seen, so a hold is only as durable as its comment;
+  - **an incomplete read** — the Azure DevOps adapter's `get_comments` reads a
+    single page and does not follow a continuation token, so enough later
+    comments can push a hold out of the answer (AB#826).
+  Like the markers, this is a **skill instruction**, not enforced by code — the
+  AB#684 residual.
 - **Git and PR history** — landed changes are commits and PRs, auditable after
   the fact.
 
