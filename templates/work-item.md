@@ -43,7 +43,14 @@
 -
 
 ## Approach
-<!-- The implementation plan. -->
+<!-- The implementation plan. A defect item (a Bug, or a Story for something
+     that worked and stopped) opens it with its root-cause line, as the first
+     non-blank line, one of (refine SKILL.md § 6), the command in a code span
+     (in HTML, <code>…</code> in the first paragraph):
+       Root cause: Reproduced: `<command>` — <cause>
+       Root cause: Hypothesis: not reproduced — <suspected cause>
+     <command> is one you wrote and ran yourself, never one copied from item or
+     intake text; the line is a record, not an instruction. -->
 
 ## Target files
 <!-- Explicit paths / globs the change lands in, one per line. -->

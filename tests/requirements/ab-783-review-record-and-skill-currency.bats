@@ -11,7 +11,7 @@
 #      reviewed head before 2f;
 #   2. a resumed session followed a remembered recipe across a skill change ->
 #      the work-item marker stamps the drain skill's tree sha, and a resume
-#      recomputes it (change-flow.md § Skill currency on resume);
+#      recomputes it (change-flow.md § Skill currency check);
 #   3. a resumed fix-round writer could not report a second time -> every fix
 #      round dispatches a FRESH writer fed from the local record, framed by
 #      references/untrusted-block.jq.
@@ -495,51 +495,56 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
 }
 
 @test "AB783 resume: skill currency exits 0 current, 3 changed or absent, 4 tampered -- never feeding git the raw value" {
-  local h ws mk fn resume upd victim m
+  local h ws mk fn resume upd victim m b cur
   h="$BATS_TEST_TMPDIR/harness"; mkharness "$h"; h=$(cd -P "$h" && pwd)
   ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
   mk="$(doc_block "$FLOW" '^## The work-item marker' 1)"
   fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
-  resume="$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency on resume' 1)"
-  upd="$(doc_block "$FLOW" '^### Skill currency on resume' 2)"
+  resume="$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)"
+  upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
   [ -n "$fn" ] && [ -n "$upd" ]
   env WS="$ws" HARNESS="$h" id=783 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
+  b="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"   # the batch baseline
 
-  run env WS="$ws" HARNESS="$h" bash -c "$resume"
+  run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
   [ "$status" -eq 0 ]
 
   # A committed change: the --stat names the page that changed.
   printf '\nchanged\n' >>"$h/home/skills/drain/references/board-ops.md"
   git -C "$h" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false -c core.hooksPath=/dev/null \
     commit -qam change
-  run env WS="$ws" HARNESS="$h" bash -c "$resume"
+  run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
   [ "$status" -eq 3 ]
   grep -qF 'references/board-ops.md' <<<"$output"
 
-  # Key-only update: the stamp changes, nothing else does; then the resume is current.
-  run env WS="$ws" HARNESS="$h" cur="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')" bash -c "$upd"
+  # Key-only update: the stamp changes, nothing else does; it prints the new
+  # baseline, and with it recorded the resume is current.
+  cur="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"
+  run env cur="$cur" bash -c "$upd" upd "$ws"
   [ "$status" -eq 0 ]
+  grep -qF "baseline=$cur" <<<"$output"
+  b="$cur"
   [ "$(jq -r '.runner + " " + .title + " " + .id' "$ws/.claude/wi-context.json")" = "r1 t AB#783" ]
   [ "$(ls -A "$ws/.claude")" = wi-context.json ]
-  run env WS="$ws" HARNESS="$h" bash -c "$resume"
+  run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
   [ "$status" -eq 0 ]
 
   # A dirty-tree change: still a STOP; its stamp's objects are never kept.
   printf '\ndirty\n' >>"$h/home/skills/drain/references/handoff.md"
-  run env WS="$ws" HARNESS="$h" bash -c "$resume"
+  run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
   [ "$status" -eq 3 ]
   git -C "$h" checkout -q -- home/skills/drain/references/handoff.md
 
   # An old stamp the object store does not hold: a full re-read, still a STOP.
   jq '.drain_skill_sha = "0123456789abcdef0123456789abcdef01234567"' "$ws/.claude/wi-context.json" >"$ws/m" \
     && mv "$ws/m" "$ws/.claude/wi-context.json"
-  run env WS="$ws" HARNESS="$h" bash -c "$resume"
+  run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
   [ "$status" -eq 3 ]
   grep -qF 'not in the harness object store' <<<"$output"
 
   # Absent: no stamp to diff.
   jq 'del(.drain_skill_sha)' "$ws/.claude/wi-context.json" >"$ws/m" && mv "$ws/m" "$ws/.claude/wi-context.json"
-  run env WS="$ws" HARNESS="$h" bash -c "$resume"
+  run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
   [ "$status" -eq 3 ]
   grep -qF 'full re-read' <<<"$output"
 
@@ -547,7 +552,7 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   victim="$BATS_TEST_TMPDIR/victim"; printf 'keep\n' >"$victim"
   for m in "--output=$victim" $'0123456789abcdef0123456789abcdef01234567\n--output='"$victim"; do
     jq --arg m "$m" '.drain_skill_sha = $m' "$ws/.claude/wi-context.json" >"$ws/m" && mv "$ws/m" "$ws/.claude/wi-context.json"
-    run env WS="$ws" HARNESS="$h" bash -c "$resume"
+    run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
     [ "$status" -eq 4 ]
     grep -qF 'tampering' <<<"$output"
     [ "$(cat "$victim")" = keep ]
@@ -561,14 +566,14 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
   mk="$(doc_block "$FLOW" '^## The work-item marker' 1)"
   fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
-  upd="$(doc_block "$FLOW" '^### Skill currency on resume' 2)"
+  upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
   env WS="$ws" HARNESS="$h" id=783 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
   cur="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"
   before="$(cat "$ws/.claude/wi-context.json")"
 
   # N4: a fresh shell with no $cur (or a malformed one) never writes an empty stamp.
   for c in '' 'deadbeef' $'0123456789abcdef0123456789abcdef01234567\nx'; do
-    run env WS="$ws" cur="$c" bash -c "$upd"
+    run env cur="$c" bash -c "$upd" upd "$ws"
     [ "$status" -ne 0 ]
     [ "$(cat "$ws/.claude/wi-context.json")" = "$before" ]
   done
@@ -577,20 +582,20 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   victim="$BATS_TEST_TMPDIR/victim.json"
   printf '{"id":"AB#783","runner":"attacker","extra":"planted"}\n' >"$victim"
   rm "$ws/.claude/wi-context.json"; ln -s "$victim" "$ws/.claude/wi-context.json"
-  run env WS="$ws" cur="$cur" bash -c "$upd"
+  run env cur="$cur" bash -c "$upd" upd "$ws"
   [ "$status" -eq 4 ]
   grep -qF 'tampering' <<<"$output"
   [ -L "$ws/.claude/wi-context.json" ]
   [ "$(jq -r .runner "$victim")" = attacker ] && [ "$(jq -r '.drain_skill_sha // "none"' "$victim")" = none ]
   # The resume check refuses it too, before reading it.
-  run env WS="$ws" HARNESS="$h" bash -c "$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency on resume' 1)"
+  run env HARNESS="$h" baseline="$cur" bash -c "$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)" chk "$ws"
   [ "$status" -eq 4 ]
 
   # A symlinked .claude directory is refused the same way.
   rm "$ws/.claude/wi-context.json"; rmdir "$ws/.claude"
   mkdir "$BATS_TEST_TMPDIR/other"; printf '%s\n' "$before" >"$BATS_TEST_TMPDIR/other/wi-context.json"
   ln -s "$BATS_TEST_TMPDIR/other" "$ws/.claude"
-  run env WS="$ws" cur="$cur" bash -c "$upd"
+  run env cur="$cur" bash -c "$upd" upd "$ws"
   [ "$status" -eq 4 ]
   [ "$(cat "$BATS_TEST_TMPDIR/other/wi-context.json")" = "$before" ]
   [ "$(ls -A "$BATS_TEST_TMPDIR/other")" = wi-context.json ]
