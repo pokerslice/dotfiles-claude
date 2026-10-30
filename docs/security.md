@@ -18,31 +18,55 @@ the work item that tracks it where one exists. The policy and runbook sections
 agents and operators should do; where they touch a control they state whether a
 shipped mechanism backs it.
 
-Every heading from [Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378)
-through [Governance](#governance-managed-settings-aspirational-req-385) carries a
-`<!-- claim: <id> -->` anchor that maps it to one row of
-[`docs/security-claims.manifest`](security-claims.manifest): a status
-(enforced, partial, aspirational or deferred) and the files or
-`validate-config.sh` sections that evidence it. `scripts/validate-config.sh`
-fails the build when a heading in that range has no row, when a row's evidence
-does not resolve, or when a heading's label — "(implemented)", "(partially
-implemented)", "aspirational", "deferred" — disagrees with its row (AB#662).
+Every heading after this document's title, to the end of the file — except the
+two exempt places named below — carries a `<!-- claim: <id> -->` anchor on the
+line after it that maps it to one row of
+[`docs/security-claims.manifest`](security-claims.manifest): a status and the
+files or `validate-config.sh` sections that evidence it. The statuses are
+**enforced** (a shipped mechanism implements the claim and the section states
+no unshipped residual, limit or DEFERRED item), **partial** (it ships, and the
+section documents a residual, limit or deferral), **aspirational** (nothing
+shipped implements it) and **deferred** (not shipped or not working; left to a
+tracked item or a higher tier). The two exempt places carry no anchor and no
+status label: the
+[Incident response](#incident-response-agent-compromise-or-security-event-req-385)
+runbook with its subsections, and the [Related](#related) link list.
+`scripts/validate-config.sh` fails the build (AB#662) when an in-scope heading
+has no anchor or row, when a row's evidence does not resolve to a tracked,
+non-Markdown file or a falsified validate-config section (a test that greps
+this document is not evidence), when a heading's status label — a word such as
+"implemented", "partially implemented", "aspirational" or "deferred" in its
+parentheses or after a dash — disagrees with its row, or when the per-status
+counts move without the manifest's reviewed `@baseline` line moving with them.
 The check proves each claim names real evidence; whether that evidence fits the
 claim is still a review judgement.
 
-Layers of the model (Epic 376):
+Layers of the model (Epic 376). This list is a summary, not a claim: each
+layer's strength is the status of the traced section it points to, and where
+the two differ the section and its manifest row win.
 
-- **R1 (REQ-337)** — per-session runner identity and attribution.
-- **R3 (REQ-379)** — untrusted content is isolated from agent instructions.
+- **R1 (REQ-337)** — per-session runner identity and attribution (no section of
+  its own; what ships is under
+  [Observability → What ships today](#what-ships-today)).
+- **R3 (REQ-379)** — untrusted content is isolated from agent instructions
+  ([Input isolation](#input-isolation-untrusted-content-r3-req-379), partial).
 - **R4 (REQ-378)** — permissions: allow-by-default with an explicit denylist
-  today; deny-by-default with least agency is the target (AB#572).
+  today; deny-by-default with least agency is the target (AB#572)
+  ([Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378), partial).
 - **R5 (REQ-381)** — observability: gate-decision logging today; full action
-  logging, traceability and OpenTelemetry tracing are target-state.
-- **R6 (REQ-382)** — enforced human approval for high-risk/outward actions.
+  logging, traceability and OpenTelemetry tracing are target-state
+  ([Observability](#observability-and-audit-logging-r5-req-381), partial).
+- **R6 (REQ-382)** — human approval for high-risk/outward actions, for the
+  listed spellings and within the documented limits
+  ([Enforced approval](#enforced-approval-for-high-risk-actions-r6-req-382), partial).
 - **R7 (REQ-383)** — supply-chain integrity: pinned deps (partial — see the
-  unpinned residuals), Scorecard, AI-BOM (aspirational).
-- **R8 (REQ-384)** — configuration and memory integrity.
-- **R9 (REQ-385)** — security governance and incident response.
+  unpinned residuals), Scorecard (deferred, AB#790), AI-BOM (aspirational)
+  ([Supply-chain integrity](#supply-chain-integrity-r7-req-383)).
+- **R8 (REQ-384)** — configuration and memory integrity
+  ([Config and memory integrity](#config-and-memory-integrity-r8-req-384)).
+- **R9 (REQ-385)** — security governance and incident response
+  ([Governance](#governance-managed-settings-aspirational-req-385); the
+  incident-response runbook is exempt from the trace).
 
 ---
 
@@ -630,12 +654,15 @@ no pin, and is available in every session. Pinning is tracked under **AB#734**.
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.
 
-### OpenSSF Scorecard (implemented)
+### OpenSSF Scorecard (deferred, AB#790)
 <!-- claim: openssf-scorecard -->
 
-`.github/workflows/scorecard.yml` runs weekly (and on push to main) to score the
-repository on supply-chain checks (dependency pinning, branch protection, code
-review, signed releases) and publishes SARIF to the GitHub Security tab.
+`.github/workflows/scorecard.yml` is configured to run weekly (and on push to
+main), score the repository on supply-chain checks (dependency pinning, branch
+protection, code review, signed releases) and publish SARIF to the GitHub
+Security tab. It has not produced a working run, so no Scorecard result exists
+to rely on. Making it run is tracked as **AB#790**; until then no claim in this
+document rests on Scorecard.
 
 ### AI-BOM and lineage (aspirational)
 <!-- claim: ai-bom -->

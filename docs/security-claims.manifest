@@ -4,69 +4,105 @@
 # to describe each control at the strength the shipped default enforces; this
 # file is where that promise is checked, at HEADING level (never by scanning
 # sentence wording), by the "security.md claims trace to evidence (AB#662)"
-# section of scripts/validate-config.sh.
+# section of scripts/validate-config.sh. That section's header comment is the
+# normative statement of every rule below.
 #
-# SCOPE: every heading of level ## and deeper, from the first `## ` heading of
-# docs/security.md ("## Permissions: …") up to, not including,
-# "## Incident response …". The `#` title, the incident-response runbook and
-# the sections after it are out of scope. Each in-scope heading carries
+# SCOPE: every heading of docs/security.md after its `# ` title, to the end of
+# the file — ATX headings at any level (an h1 too), setext headings, and
+# headings inside blockquotes or list items. EXEMPT, and only these: the first
+# `## Incident response…` section with its children (up to the next heading of
+# level 1 or 2) and the first `## Related` heading. A heading after them is in
+# scope again. An exempt heading carries no claim anchor and no strength label.
+# Each in-scope heading carries
 #   <!-- claim: <id> -->
 # on the line directly after it, and that id has exactly one row here.
 #
 # FORMAT (pipe-separated, exactly 3 fields; blank lines and '#' comments are
 # ignored):
 #   <claim-id>|<status>|<evidence>
+# plus exactly one `@baseline` line (below the header).
 #
 # <claim-id>  lower-kebab (a-z, 0-9, single hyphens), unique.
 #
 # <status>    one of:
-#   enforced      a shipped mechanism implements the heading's claim, and the
-#                 evidence names it (the setting, hook or script) and, where
-#                 one exists, the test that exercises it.
+#   enforced      a shipped mechanism implements the heading's claim AND the
+#                 section states no unshipped residual, limit or DEFERRED
+#                 item. Any documented residual, limit or bypass makes the row
+#                 partial, however strong the rest is.
 #   partial       some of the claim ships and is evidenced; the rest is
 #                 documented in the section as a limit, residual or
 #                 DEFERRED item.
 #   aspirational  nothing shipped implements it: target state, or guidance /
 #                 policy that no mechanism backs.
-#   deferred      not shipped; explicitly left to later or to a higher tier.
+#   deferred      not shipped (or shipped but not working); explicitly left to
+#                 later, to a tracked fix, or to a higher tier.
 #
 # <evidence>  space-separated repo-relative file paths (a bats file, a hook, a
 #             script, a settings file, a workflow), then zero or more
 #             `section:<exact validate-config.sh section name>` items — each
 #             runs to the next `section:` word or the end of the field, so all
 #             paths come first. enforced and partial rows need at least one
-#             item; any item given on any row must resolve: a path must be an
-#             existing file, and a section must be a real `echo "== … =="`
-#             section of scripts/validate-config.sh with a
-#             `section:<name>|covered|` row in tests/gate-falsification.manifest.
+#             item; an enforced row needs at least one `.bats` file or one
+#             `section:` (an executed check, not only the mechanism). Any item
+#             given on any row must hold up:
+#               - a path is canonical and repo-relative (no leading `/`, no
+#                 `.`, `..` or empty segment), git-tracked, a regular file, and
+#                 no segment of it is a symlink (so it resolves under the repo
+#                 root);
+#               - a path is never docs/security.md, this manifest or any
+#                 Markdown file — prose is not evidence;
+#               - a cited `.bats` file never reads docs/security.md or this
+#                 manifest — a doc-grep test is not evidence, even when the
+#                 same file also tests a mechanism (split it first);
+#               - a section is a real `echo "== … =="` section of
+#                 scripts/validate-config.sh with a `section:<name>|covered|`
+#                 row in tests/gate-falsification.manifest.
 #
-# HEADING LABELS must agree with the row: "(implemented)" ⇒ enforced,
-# "(partially implemented)" ⇒ partial, "aspirational" ⇒ aspirational,
-# "deferred" ⇒ deferred (case-insensitive). An unlabelled heading may carry any
-# status. Never move a row upward (toward enforced) without new evidence that
-# ships in the same change.
+# HEADING LABELS must agree with the row. Only label words count, only inside a
+# parenthetical or bracketed group or after a spaced dash (` - `, `—`, `–`),
+# case-insensitive, whole words: enforced / implemented / shipped ⇒ enforced;
+# partial / partially ⇒ partial ("partially implemented" is one label);
+# aspirational ⇒ aspirational; deferred ⇒ deferred. A heading whose label
+# words name two statuses fails as ambiguous. An unlabelled heading may carry
+# any status.
+#
+# @baseline is the reviewed count of rows per status. The gate recomputes it
+# and fails on any difference, so moving a row — above all upward, toward
+# enforced — fails until this line is edited in the same change: the move is
+# always a visible, reviewed diff. Never move a row upward without new
+# evidence that ships in the same change.
 #
 # WHAT THE GATE DOES NOT PROVE: that an evidence file actually tests the claim.
 # It proves the claim names something real that a reviewer accepted here; the
-# fit between the two is reviewed, not computed. A doc-only bats test (one that
-# greps docs/security.md) is not evidence and is not cited below.
+# fit between the two is reviewed, not computed.
 # ---------------------------------------------------------------------------
 
-# --- Permissions (R4, REQ-378)
-permissions-denylist|enforced|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh section:Shipped settings (home/settings.base.json)
+@baseline enforced=0 partial=13 aspirational=7 deferred=2
 
-# --- Sandboxing (REQ-380): the block ships and its configuration is asserted;
-# containment itself is not exercised at runtime (req-380.bats says so) and the
-# write confinement is unproven (AB#733).
-sandboxing|partial|home/settings.base.json tests/requirements/req-380.bats
-sandbox-assurance-levels|partial|home/settings.base.json tests/requirements/req-380.bats scripts/forge/queue.sh tests/harness/integration-queue.bats
+# --- Permissions (R4, REQ-378): the denylist ships, but the section documents
+# literal-prefix matching, fail-open hooks, bypass mode and five DEFERRED items,
+# and deny-by-default itself is aspirational (AB#572) — partial.
+permissions-denylist|partial|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh section:Shipped settings (home/settings.base.json)
+
+# --- Sandboxing (REQ-380): the block ships, and gate-hooks.bats asserts its
+# write grants (REQ-711); containment itself is not exercised at runtime and
+# the write confinement is unproven (AB#733). req-380.bats is not cited: it
+# greps docs/security.md, and labels its own tests "not sandbox-verification
+# evidence".
+sandboxing|partial|home/settings.base.json tests/harness/gate-hooks.bats
+sandbox-assurance-levels|partial|home/settings.base.json scripts/forge/queue.sh tests/harness/integration-queue.bats
 
 # --- Input isolation (R3, REQ-379): guidance-grade, except the drain's
-# untrusted-block framing of prior-round text.
-input-isolation|partial|home/skills/drain/references/untrusted-block.jq tests/requirements/ab-783-review-record-and-skill-currency.bats
+# untrusted-block framing of prior-round text and the feedback bridge's framing
+# of intake text. (ab-783's bats also tests untrusted-block.jq but greps
+# docs/security.md in one test, so it is not cited until that test moves.)
+input-isolation|partial|home/skills/drain/references/untrusted-block.jq scripts/feedback/bridge.sh tests/harness/feedback-bridge-hostile.bats
 
-# --- Enforced approval (R6, REQ-382)
-enforced-approval|enforced|home/settings.base.json tests/requirements/req-382.bats home/hooks/gate-forge-landing.sh tests/harness/gate-forge-landing.bats section:Shipped settings (home/settings.base.json)
+# --- Enforced approval (R6, REQ-382): the ask gates ship, but the section
+# documents unlisted spellings that run unprompted, bypass mode and the
+# CLAUDE_GATE_OVERRIDE escape — partial. req-382.bats is not cited: its
+# settings assertions sit beside doc greps of docs/security.md.
+enforced-approval|partial|home/settings.base.json home/hooks/gate-forge-landing.sh tests/harness/gate-forge-landing.bats section:Shipped settings (home/settings.base.json)
 
 # --- Observability (R5, REQ-381)
 observability|partial|home/hooks/lib.sh tests/harness/gate-hooks.bats
@@ -76,10 +112,12 @@ observability-otel-opt-in|aspirational|
 observability-target-captures|aspirational|
 observability-deferred|deferred|
 
-# --- Supply chain (R7, REQ-383)
-supply-chain|partial|.github/workflows/scorecard.yml scripts/lint-shell.sh tests/requirements/req-383.bats
-dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .github/workflows/release.yml tests/requirements/req-383.bats tests/harness/verification-bar.bats
-openssf-scorecard|enforced|.github/workflows/scorecard.yml tests/requirements/req-383.bats
+# --- Supply chain (R7, REQ-383). The Scorecard workflow is configured but has
+# not produced a working run (AB#790), so it is deferred and cited nowhere.
+# req-383.bats is not cited: it greps docs/security.md.
+supply-chain|partial|scripts/lint-shell.sh tests/harness/lint-shell.bats
+dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .github/workflows/release.yml tests/harness/lint-shell.bats tests/harness/verification-bar.bats
+openssf-scorecard|deferred|
 ai-bom|aspirational|
 mcp-server-verification|partial|scripts/install.sh tests/harness/install.bats
 
@@ -91,5 +129,5 @@ memory-integrity|aspirational|
 # --- Governance (REQ-385): no managed settings ship; the action catalogue is
 # backed only where permissions.deny/ask cover it.
 governance-managed-settings|aspirational|
-acceptable-prohibited-actions|partial|home/settings.base.json tests/requirements/req-378.bats tests/requirements/req-382.bats
+acceptable-prohibited-actions|partial|home/settings.base.json tests/requirements/req-378.bats
 shadow-ai-policy|aspirational|
