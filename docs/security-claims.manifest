@@ -8,19 +8,38 @@
 # normative statement of every rule below.
 #
 # SCOPE: every heading of docs/security.md after its `# ` title, to the end of
-# the file — ATX headings at any level (an h1 too), setext headings, and
-# headings inside blockquotes or list items. EXEMPT, and only these: the first
-# `## Incident response…` section with its children (up to the next heading of
-# level 1 or 2) and the first `## Related` heading. A heading after them is in
-# scope again. An exempt heading carries no claim anchor and no strength label.
+# the file. EXEMPT, and only these: the first `## Incident response…` section
+# with its children (up to the next heading of level 1 or 2) and the first
+# `## Related` heading. A heading after them is in scope again. An exempt
+# heading, and the title, carry no claim anchor and no status word.
 # Each in-scope heading carries
 #   <!-- claim: <id> -->
 # on the line directly after it, and that id has exactly one row here.
 #
+# THE DOCUMENT IS READ AS A STRICT SUBSET OF MARKDOWN, not rendered: the gate
+# fails on anything outside the subset rather than guess how GitHub renders
+# it. In short (the validate-config.sh section header is normative):
+#   - no TAB, CR or other ASCII control character anywhere;
+#   - the only heading is an ATX heading at column 0. A line that, once any
+#     mix of leading spaces, `>` markers, list markers (`-`, `*`, `+`, `N.`,
+#     `N)`) and footnote prefixes `[^x]:` is stripped, still looks like an ATX
+#     heading fails; so does a line of `=`, a line of `-` directly under text
+#     (a `-` line after a blank line is a thematic break), and an `<h1>`..`<h6>`
+#     tag anywhere outside a fence;
+#   - outside a fence, a line that starts with `<` (after the same stripping)
+#     fails unless it is a one-line `<!-- … -->` comment;
+#   - a fence opens on ``` or ~~~ at 0-3 spaces with no container marker on
+#     its line, and must close (at 0-3 spaces) before EOF; a fence line after
+#     a `>` or list marker, a less-indented line inside a fence and a closer
+#     indented 4+ spaces fail. A fence marker indented 4+ spaces is text.
+# Some legal Markdown fails (a top-level fence opened at 1-3 spaces with
+# less-indented content; a fence nested 4+ spaces deep in a list whose content
+# looks like a heading) — fail-closed by design, tracked in AB#858.
+#
 # FORMAT (pipe-separated, exactly 3 fields; blank lines and '#' comments are
 # ignored):
 #   <claim-id>|<status>|<evidence>
-# plus exactly one `@baseline` line (below the header).
+# plus the `@baseline` lines (below the header).
 #
 # <claim-id>  lower-kebab (a-z, 0-9, single hyphens), unique.
 #
@@ -55,29 +74,56 @@
 #                 manifest — a doc-grep test is not evidence, even when the
 #                 same file also tests a mechanism (split it first);
 #               - a section is a real `echo "== … =="` section of
-#                 scripts/validate-config.sh with a `section:<name>|covered|`
-#                 row in tests/gate-falsification.manifest.
+#                 scripts/validate-config.sh whose code does not read
+#                 docs/security.md or this manifest (the trace's own section
+#                 does, so it can never be its own evidence), with a
+#                 `section:<name>|covered|` row in
+#                 tests/gate-falsification.manifest that the REQ-543 check
+#                 accepts as valid.
 #
-# HEADING LABELS must agree with the row. Only label words count, only inside a
-# parenthetical or bracketed group or after a spaced dash (` - `, `—`, `–`),
-# case-insensitive, whole words: enforced / implemented / shipped ⇒ enforced;
-# partial / partially ⇒ partial ("partially implemented" is one label);
-# aspirational ⇒ aspirational; deferred ⇒ deferred. A heading whose label
-# words name two statuses fails as ambiguous. An unlabelled heading may carry
-# any status.
+# STATUS WORDS IN HEADINGS must agree with the row. Before matching, inline
+# HTML tags, link targets, backslashes and `*`, `_`, `` ` ``, `~` are removed
+# and character entities are decoded; a heading that still holds a non-ASCII
+# character (other than en/em dashes, curly quotes, ellipsis, arrows and
+# middle dots) or a non-ASCII entity fails, because a homoglyph or invisible
+# character could hide a status word. Status words then count ANYWHERE in the
+# heading, case-insensitive, whole words:
+#   enforced / enforces / enforcing / implemented / shipped / ships / active /
+#   live / complete / completed / enabled / deployed / operational /
+#   "in place" / "in force" / "in effect"                       ⇒ enforced
+#   partial / partially / partly ⇒ partial ("partially implemented" is one)
+#   aspirational ⇒ aspirational;  deferred ⇒ deferred
+# A heading fails as ambiguous when it names two statuses, or negates one —
+# not, never, no, non, nor, none, neither or n't anywhere before a status word,
+# or a negated status word (unimplemented, non-enforced, inactive, incomplete,
+# disabled…). A heading with no status word may carry any status.
 #
-# @baseline is the reviewed count of rows per status. The gate recomputes it
-# and fails on any difference, so moving a row — above all upward, toward
-# enforced — fails until this line is edited in the same change: the move is
-# always a visible, reviewed diff. Never move a row upward without new
-# evidence that ships in the same change.
+# @baseline lines are the reviewed status of EVERY row, by id:
+#   @baseline <status>=<id>,<id>,…
+# one or more lines per status (each of the four needs at least one, even an
+# empty `@baseline enforced=`), every row's id listed exactly once, under its
+# row's status. The gate fails when a row's status differs from its @baseline
+# entry, when a row is missing from the @baseline lines, or when an @baseline
+# id has no row. So any status move — above all upward, toward enforced, and
+# even a swap that leaves every count unchanged — fails until the @baseline
+# lines are edited in the same change: the move is always a visible, reviewed
+# diff. Never move a row upward without new evidence that ships in the same
+# change.
 #
-# WHAT THE GATE DOES NOT PROVE: that an evidence file actually tests the claim.
-# It proves the claim names something real that a reviewer accepted here; the
-# fit between the two is reviewed, not computed.
+# WHAT THE GATE DOES NOT PROVE: that an evidence file actually tests the claim,
+# or that a .bats file or section which builds the document's path at run time
+# (or loads a helper that reads it) is not a doc grep (AB#858). It proves the
+# claim names something real that a reviewer accepted here; the fit between the
+# two is reviewed, not computed.
 # ---------------------------------------------------------------------------
 
-@baseline enforced=0 partial=13 aspirational=7 deferred=2
+@baseline enforced=
+@baseline partial=acceptable-prohibited-actions,config-integrity,config-memory-integrity,dependency-pinning
+@baseline partial=enforced-approval,input-isolation,mcp-server-verification,observability,observability-ships-today
+@baseline partial=permissions-denylist,sandbox-assurance-levels,sandboxing,supply-chain
+@baseline aspirational=ai-bom,governance-managed-settings,memory-integrity,observability-otel-opt-in
+@baseline aspirational=observability-target-captures,observability-target-state,shadow-ai-policy
+@baseline deferred=observability-deferred,openssf-scorecard
 
 # --- Permissions (R4, REQ-378): the denylist ships, but the section documents
 # literal-prefix matching, fail-open hooks, bypass mode and five DEFERRED items,
@@ -96,9 +142,10 @@ sandbox-assurance-levels|partial|home/settings.base.json scripts/forge/queue.sh 
 # untrusted-block framing of prior-round text and the feedback bridge's framing
 # of intake text. (ab-783's bats also tests untrusted-block.jq but greps
 # docs/security.md in one test, so it is not cited until that test moves.)
+# DEFERRED: AB#858 (SR-14)
 input-isolation|partial|home/skills/drain/references/untrusted-block.jq scripts/feedback/bridge.sh tests/harness/feedback-bridge-hostile.bats
 
-# --- Enforced approval (R6, REQ-382): the ask gates ship, but the section
+# --- Approval gates (R6, REQ-382): the ask gates ship, but the section
 # documents unlisted spellings that run unprompted, bypass mode and the
 # CLAUDE_GATE_OVERRIDE escape — partial. req-382.bats is not cited: its
 # settings assertions sit beside doc greps of docs/security.md.

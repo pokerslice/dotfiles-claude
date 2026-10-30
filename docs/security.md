@@ -28,18 +28,29 @@ no unshipped residual, limit or DEFERRED item), **partial** (it ships, and the
 section documents a residual, limit or deferral), **aspirational** (nothing
 shipped implements it) and **deferred** (not shipped or not working; left to a
 tracked item or a higher tier). The two exempt places carry no anchor and no
-status label: the
+status word: the
 [Incident response](#incident-response-agent-compromise-or-security-event-req-385)
 runbook with its subsections, and the [Related](#related) link list.
+
 `scripts/validate-config.sh` fails the build (AB#662) when an in-scope heading
 has no anchor or row, when a row's evidence does not resolve to a tracked,
-non-Markdown file or a falsified validate-config section (a test that greps
-this document is not evidence), when a heading's status label — a word such as
-"implemented", "partially implemented", "aspirational" or "deferred" in its
-parentheses or after a dash — disagrees with its row, or when the per-status
-counts move without the manifest's reviewed `@baseline` line moving with them.
-The check proves each claim names real evidence; whether that evidence fits the
-claim is still a review judgement.
+non-Markdown file or a falsified validate-config section (a test or section
+that reads this document is not evidence), when a status word anywhere in a
+heading — "implemented", "shipped", "active", "partially implemented",
+"aspirational", "deferred" and their synonyms — disagrees with its row, is
+negated ("not implemented") or names two statuses, or when a row's status
+differs from its entry in the manifest's reviewed `@baseline` lines. The check
+reads this file as a strict subset of Markdown, not as a full Markdown
+renderer, and fails on anything outside it: the only heading is a `#` heading
+at column 0 (a heading-like line that is indented or sits in a blockquote, list
+item or footnote fails, and so do setext underlines and raw HTML heading tags);
+no tab, carriage return or other control character; no line that starts with
+raw HTML other than a one-line `<!-- … -->` comment; and code fences only at
+0-3 spaces of indent, outside any container, closed before the end of the
+file. The full rules are in the
+[manifest header](security-claims.manifest). The check proves each claim names
+real evidence; whether that evidence fits the claim is still a review
+judgement.
 
 Layers of the model (Epic 376). This list is a summary, not a claim: each
 layer's strength is the status of the traced section it points to, and where
@@ -47,7 +58,7 @@ the two differ the section and its manifest row win.
 
 - **R1 (REQ-337)** — per-session runner identity and attribution (no section of
   its own; what ships is under
-  [Observability → What ships today](#what-ships-today)).
+  [Observability → What the harness provides today](#what-the-harness-provides-today-partial)).
 - **R3 (REQ-379)** — untrusted content is isolated from agent instructions
   ([Input isolation](#input-isolation-untrusted-content-r3-req-379), partial).
 - **R4 (REQ-378)** — permissions: allow-by-default with an explicit denylist
@@ -58,7 +69,7 @@ the two differ the section and its manifest row win.
   ([Observability](#observability-and-audit-logging-r5-req-381), partial).
 - **R6 (REQ-382)** — human approval for high-risk/outward actions, for the
   listed spellings and within the documented limits
-  ([Enforced approval](#enforced-approval-for-high-risk-actions-r6-req-382), partial).
+  ([Approval gates](#approval-gates-for-high-risk-actions-partial-r6-req-382), partial).
 - **R7 (REQ-383)** — supply-chain integrity: pinned deps (partial — see the
   unpinned residuals), Scorecard (deferred, AB#790), AI-BOM (aspirational)
   ([Supply-chain integrity](#supply-chain-integrity-r7-req-383)).
@@ -91,7 +102,7 @@ not deny-by-default. The installed source of truth is
   `Write`/`MultiEdit`/`NotebookEdit(path)` rule in any shipped settings file
   (AB#766).
 - `permissions.ask` forces a prompt for the high-risk actions listed under
-  [Enforced approval](#enforced-approval-for-high-risk-actions-r6-req-382).
+  [Approval gates](#approval-gates-for-high-risk-actions-partial-r6-req-382).
 
 That default is reinforced, not replaced, by the OS sandbox (below), the `ask`
 gates, and the PreToolUse hooks (`gate-tracked-edit.sh`,
@@ -400,11 +411,12 @@ in the handoff block — is the **Untrusted content** bullet under `handoff.md`
 
 ---
 
-## Enforced approval for high-risk actions (R6, REQ-382)
+## Approval gates for high-risk actions (partial, R6, REQ-382)
 <!-- claim: enforced-approval -->
 
-**Enforced approval for high-risk actions** (REQ-382, Zero Trust R6 —
-*Enforced Approval for High-Risk/Outward Actions*). High-risk or outward-facing
+**Approval gates for high-risk actions** (REQ-382, Zero Trust R6, whose title
+is *Enforced Approval for High-Risk/Outward Actions*; what ships meets it in
+part, as the limits below state). High-risk or outward-facing
 operations that cross trust boundaries or carry permanent destructive impact
 require explicit human approval before execution, enforced via `permissions.ask`
 in the shipped `home/settings.base.json` — for the spellings listed below and
@@ -459,7 +471,7 @@ runtime. None carries a runner-id field. A `permissions.ask` prompt such as
 ## Observability and audit logging (R5, REQ-381)
 <!-- claim: observability -->
 
-### What ships today
+### What the harness provides today (partial)
 <!-- claim: observability-ships-today -->
 
 - **Gate-decision logging.** The PreToolUse hooks append one JSON line per
@@ -565,7 +577,7 @@ transitions) for auditability. Real-time anomaly detection and SIEM correlation
 are higher-tier platform/external capabilities, not built into the agent runtime
 itself.
 
-### Enabling Claude Code OpenTelemetry (opt-in, not configured by the harness — aspirational)
+### Claude Code OpenTelemetry (opt-in, left to the operator — aspirational)
 <!-- claim: observability-otel-opt-in -->
 
 The shipped settings set no telemetry variables, and nothing in this repo
@@ -928,9 +940,9 @@ telemetry and export it to a backend.
 
 ### Recovery
 
-1. **Revert git commits** — `git revert <sha>` (or `git revert -m 1
-   <merge-sha>`); prefer reverts over `git reset --hard`/force-push to preserve
-   auditable history.
+1. **Revert git commits** — `git revert <sha>` (or
+   `git revert -m 1 <merge-sha>`); prefer reverts over `git reset --hard`/force-push
+   to preserve auditable history.
 2. **Roll back board state** — restore incorrectly-transitioned items with
    `az boards work-item update --id <id> --state <ready> --assigned-to ""` and a
    `System.History` note; clear any invalid verification evidence.

@@ -2728,482 +2728,6 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-# AB#662: docs/security.md promises to describe each control "at the strength
-# the shipped default actually enforces". A promise in prose decays the way
-# every other convention here did — a new heading reads as a shipped control,
-# a label drifts from "(partially implemented)" to "(implemented)" — so the
-# claims are traced at HEADING level (never by scanning sentence wording) to
-# docs/security-claims.manifest, whose header defines the row format, the four
-# statuses and the @baseline line.
-#
-# SCOPE: every heading of the document after its `# ` title, to EOF, except an
-# explicit exemption list — the first `## Incident response…` section with its
-# children (it ends at the next heading of level 1 or 2) and the first
-# `## Related` heading. A `##` after them is back in scope. An exempt heading
-# (or the title) must carry no claim anchor and no strength label.
-#
-# HEADING RECOGNITION is CommonMark-faithful enough to FAIL CLOSED, because a
-# heading the parser misses is a claim the gate never sees (round-1 review:
-# setext, indented and h1 headings, and a fence desync, all printed ok):
-#   - blockquote (`>`) and list-item markers are stripped before a line is
-#     judged, so `> ## X` and `- ## X` are headings too;
-#   - ATX: 0-3 spaces, 1-6 `#`, then a space, a tab or end of line; an h1
-#     inside the range counts;
-#   - setext: a `=`/`-` underline (0-3 spaces) directly under a paragraph line
-#     makes that paragraph a heading;
-#   - a line indented 4+ spaces is never a heading or a fence; one that LOOKS
-#     like a heading fails as ambiguous (a heading inside a list item, code
-#     elsewhere — the reader cannot tell which GitHub will render);
-#   - a fence opens only at 0-3 spaces with ``` (no backtick in its info
-#     string) or ~~~, and closes only on the same character, at least as long,
-#     with nothing after it; a fence left open at EOF fails; a fence whose
-#     container (blockquote, or the indentation of a list item) is not
-#     continued fails as ambiguous instead of being guessed;
-#   - raw HTML blocks are skipped the way CommonMark skips them (comments,
-#     <pre>/<script>/<style>/<textarea>, <?…?>, <!X…>, CDATA run to their end
-#     marker; other tags to the next blank line), and a fence marker inside the
-#     blank-line-ended kind fails as ambiguous — a ``` there would otherwise
-#     desync the fence state and hide every heading after it.
-#
-# THIS SECTION FAILS ON:
-#   - an in-scope heading without `<!-- claim: <id> -->` on the next line, a
-#     claim anchor anywhere else (stray) or under an exempt heading;
-#   - an anchor with no manifest row, a row with no anchor, a duplicate id, a
-#     malformed row, an unknown status, a missing, duplicated or stale
-#     @baseline line (the reviewed per-status counts: any status move changes
-#     a count, and the gate fails until the baseline line is edited in the
-#     same diff, so an upward move is never silent);
-#   - an enforced/partial row with no evidence, an enforced row with no `.bats`
-#     or `section:` item, or any evidence item that does not hold up: a path
-#     must be canonical and repo-relative (no `/`, `.`, `..` or empty
-#     segment), git-tracked, a regular file, with no symlink at any segment
-#     (so it resolves under the repo root), and not docs/security.md, the
-#     manifest or any Markdown file (prose is not evidence); a cited `.bats`
-#     file must not read docs/security.md or the manifest (a doc-grep test is
-#     not evidence); a `section:<name>` must be a real section of THIS script
-#     (VC_SECTIONS) AND carry a `section:<name>|covered|` row in
-#     tests/gate-falsification.manifest (REQ-543);
-#   - a heading label that disagrees with its row, or names two statuses.
-#     Label words count only inside a parenthetical / bracketed group or after
-#     a spaced dash (` - `, `—`, `–`), case-insensitive, whole words:
-#     enforced|implemented|shipped ⇒ enforced; partial|partially ⇒ partial (it
-#     absorbs a following enforced/implemented/shipped, so "partially
-#     implemented" is one label); aspirational; deferred. An unlabelled heading
-#     may carry any status.
-# What it does NOT prove: that an evidence file actually tests the claim, or
-# that a `.bats` file which builds the doc's path at run time is not a doc
-# grep. It proves the claim names something real that was reviewed into the
-# manifest; the reviewer still judges the fit. Paths are read from fixed
-# repo-relative locations (no env override): the tests exercise it on a
-# sandboxed copy of the tree.
-# -----------------------------------------------------------------------------
-echo "== security.md claims trace to evidence (AB#662) =="
-sct_doc="docs/security.md"
-sct_manifest="docs/security-claims.manifest"
-sct_gfm="tests/gate-falsification.manifest"
-sct_fail=0
-sct_nl=$'\n'
-# sct_in NEEDLE LIST — NEEDLE is a whole line of the newline-separated LIST.
-# Pure bash (no fork, no pipe into an early-exit reader — the AB#544 shape).
-sct_in() { case "$sct_nl$2$sct_nl" in *"$sct_nl$1$sct_nl"*) return 0 ;; esac; return 1; }
-if [ ! -f "$sct_doc" ] || [ ! -f "$sct_manifest" ] || [ ! -f "$sct_gfm" ]; then
-  echo "FAIL: $sct_doc, $sct_manifest and $sct_gfm must all exist for the claim trace"
-  sct_fail=1
-else
-  # One awk pass over the manifest, then the document. It prints
-  #   F<TAB>message                              a failure, already worded
-  #   E<TAB>row<TAB>id<TAB>kind(P|S)<TAB>item    an evidence item for the
-  #                                              filesystem checks below
-  #   O<TAB>headings<TAB>exempt<TAB>counts       once, at the end
-  # and nothing it printed is trusted unless it exits 0 AND printed O.
-  sct_out="$(SCT_MAN="$sct_manifest" SCT_DOC="$sct_doc" awk '
-    function fail(m) { print "F\t" m }
-    # Leading-space count; a tab within the indent counts as reaching 4.
-    function lead(s,   i, c) {
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (c == "\t") return i + 3
-        if (c != " ") return i - 1
-      }
-      return length(s)
-    }
-    function sp_or_end(c) { return c == "" || c == " " || c == "\t" }
-    # ATX heading level of T (already de-indented), or 0.
-    function atx(t) {
-      if (!match(t, /^#+/) || RLENGTH > 6) return 0
-      return sp_or_end(substr(t, RLENGTH + 1, 1)) ? RLENGTH : 0
-    }
-    function underline(t) { return t ~ /^=+[ \t]*$/ || t ~ /^-+[ \t]*$/ }
-    # Strip blockquote markers (count in BQ, rest in AFTERBQ), then list-item
-    # markers (columns consumed in CCOL, LM = 1 if any); BODY is what is left.
-    function split_line(s,   n, t, m, sp) {
-      BQ = 0
-      while (1) {
-        n = lead(s)
-        if (n > 3 || substr(s, n + 1, 1) != ">") break
-        s = substr(s, n + 2); BQ++
-        if (substr(s, 1, 1) == " ") s = substr(s, 2)
-      }
-      AFTERBQ = s; CCOL = 0; LM = 0
-      while (1) {
-        n = lead(s)
-        if (n > 3) break
-        t = substr(s, n + 1)
-        if (t ~ /^[-+*]/ && sp_or_end(substr(t, 2, 1))) m = 1
-        else if (match(t, /^[0-9]+[.)]/) && sp_or_end(substr(t, RLENGTH + 1, 1))) m = RLENGTH
-        else break
-        t = substr(t, m + 1); sp = lead(t)
-        if (sp >= 5) sp = 1
-        s = substr(t, sp + 1); CCOL += n + m + sp; LM = 1
-      }
-      BODY = s
-    }
-    function strip_bq(s, k,   n) {   # strip up to k blockquote markers; LBQ = how many found
-      LBQ = 0
-      while (LBQ < k) {
-        n = lead(s)
-        if (n > 3 || substr(s, n + 1, 1) != ">") break
-        s = substr(s, n + 2); LBQ++
-        if (substr(s, 1, 1) == " ") s = substr(s, 2)
-      }
-      return s
-    }
-    # Does T (de-indented) close the open fence? Same character, at least as
-    # long, nothing after it but blanks.
-    function closes(t,   r) {
-      if (substr(t, 1, flen) != fstr) return 0
-      r = substr(t, flen + 1)
-      while (substr(r, 1, 1) == fch) r = substr(r, 2)
-      return r ~ /^[ \t]*$/
-    }
-    function label_class(txt,   lc, reg, r, p, q, n, w, i, c, cls) {
-      lc = tolower(txt); gsub(/\[/, "(", lc); gsub(/\]/, ")", lc)
-      reg = ""; r = lc
-      while (match(r, /\([^()]*\)/)) { reg = reg " " substr(r, RSTART + 1, RLENGTH - 2); r = substr(r, RSTART + RLENGTH) }
-      p = index(lc, " - ")
-      q = index(lc, "\342\200\224"); if (q && (!p || q < p)) p = q
-      q = index(lc, "\342\200\223"); if (q && (!p || q < p)) p = q
-      if (p) reg = reg " " substr(lc, p)
-      gsub(/[^a-z]+/, " ", reg)
-      n = split(reg, w, " "); cls = ""
-      for (i = 1; i <= n; i++) {
-        c = ""
-        if (w[i] == "partial" || w[i] == "partially") {
-          c = "partial"
-          if (i < n && (w[i + 1] == "enforced" || w[i + 1] == "implemented" || w[i + 1] == "shipped")) i++
-        } else if (w[i] == "enforced" || w[i] == "implemented" || w[i] == "shipped") c = "enforced"
-        else if (w[i] == "aspirational") c = "aspirational"
-        else if (w[i] == "deferred") c = "deferred"
-        if (c != "" && index(" " cls " ", " " c " ") == 0) cls = (cls == "" ? c : cls " " c)
-      }
-      return cls
-    }
-    # A heading was recognised at line L: classify it (title, exempt, in
-    # scope) and hold it until the next line says whether it is anchored.
-    function heading(l, lvl, txt,   k) {
-      nh++
-      if (nh == 1 && lvl == 1) k = "T"
-      else {
-        if (inir && lvl <= 2) inir = 0
-        if (lvl == 2 && !irseen && index(txt, "Incident response") == 1) { irseen = 1; inir = 1; k = "X" }
-        else if (inir) k = "X"
-        else if (lvl == 2 && !relseen && txt == "Related") { relseen = 1; k = "X" }
-        else k = "H"
-      }
-      pend = 1; ph_l = l; ph_k = k; ph_t = txt; ph_bq = BQ; para = ""
-    }
-    function settle(id,   cls) {
-      pend = 0
-      if (ph_k != "H") {
-        cls = label_class(ph_t)
-        if (cls != "") fail(doc ":" ph_l ": exempt heading \"" ph_t "\" carries a strength label (" cls ") — an exempt heading makes no claim")
-        if (id != "-") fail(doc ":" ph_l ": claim anchor under an exempt heading (\"" ph_t "\") — exempt headings are not traced")
-        nx++
-        return
-      }
-      nin++
-      if (id == "-") { fail(doc ":" ph_l ": heading \"" ph_t "\" has no claim anchor (<!-- claim: <id> --> on the next line)"); return }
-      if (id !~ /^[a-z0-9]+(-[a-z0-9]+)*$/) { fail(doc ":" ph_l ": heading \"" ph_t "\" has claim id \047" id "\047, which is not lower-kebab"); return }
-      if (id in anch) { fail(doc ":" ph_l ": duplicate claim id \047" id "\047 (heading \"" ph_t "\")"); return }
-      anch[id] = ph_l
-      if (!(id in st)) { fail(doc ":" ph_l ": claim anchor \047" id "\047 has no row in " man); return }
-      cls = label_class(ph_t)
-      if (cls ~ / /) fail(doc ":" ph_l ": heading \"" ph_t "\" carries two status labels (" cls ") — ambiguous")
-      else if (cls != "" && cls != st[id]) fail(doc ":" ph_l ": heading \"" ph_t "\" is labelled " cls " but its row \047" id "\047 is " st[id])
-    }
-    function is_anchor(s,   n, t) {
-      s = strip_bq(s, ph_bq)
-      if (LBQ < ph_bq) return ""
-      n = lead(s)
-      if (n > 3) return ""
-      t = substr(s, n + 1)
-      if (t !~ /^<!-- claim: [^ ]+ -->[ \t]*$/) return ""
-      sub(/^<!-- claim: /, "", t); sub(/ -->[ \t]*$/, "", t)
-      return t
-    }
-    BEGIN { man = ENVIRON["SCT_MAN"]; doc = ENVIRON["SCT_DOC"] }
-
-    # ---- the manifest ------------------------------------------------------
-    FILENAME == man {
-      row = $0
-      if (row ~ /^#/ || row ~ /^[ \t]*$/) next
-      if (row ~ /^@baseline/) {
-        if (row !~ /^@baseline enforced=[0-9]+ partial=[0-9]+ aspirational=[0-9]+ deferred=[0-9]+[ \t]*$/) {
-          fail(man ":" FNR ": malformed @baseline (want @baseline enforced=N partial=N aspirational=N deferred=N): " row); next
-        }
-        if (bl != "") { fail(man ":" FNR ": a second @baseline line — exactly one is allowed"); next }
-        bl = row; sub(/^@baseline /, "", bl); sub(/[ \t]+$/, "", bl); next
-      }
-      if (gsub(/\|/, "|", row) != 2) { fail(man ":" FNR ": malformed row (want claim-id|status|evidence): " row); next }
-      split(row, f, "|"); id = f[1]; s = f[2]; ev = f[3]
-      if (id !~ /^[a-z0-9]+(-[a-z0-9]+)*$/) { fail(man ":" FNR ": claim id \047" id "\047 is not lower-kebab"); next }
-      if (id in st) { fail(man ":" FNR ": duplicate claim id \047" id "\047"); next }
-      if (s != "enforced" && s != "partial" && s != "aspirational" && s != "deferred") {
-        fail(man ":" FNR ": row \047" id "\047 has unknown status \047" s "\047 (enforced|partial|aspirational|deferred)"); next
-      }
-      st[id] = s; rows[++nr] = id; cnt[s]++
-      # Evidence: space-separated repo paths, then zero or more section:<name>
-      # items, each running to the next `section:` word or the end of the field.
-      n = split(ev, w, " "); cur = ""; insec = 0; items = 0; tested = 0
-      for (i = 1; i <= n; i++) {
-        if (w[i] ~ /^section:/) {
-          if (insec) { print "E\t" FNR "\t" id "\tS\t" cur; items++ }
-          cur = substr(w[i], 9); insec = 1; tested = 1
-        } else if (insec) cur = cur " " w[i]
-        else {
-          print "E\t" FNR "\t" id "\tP\t" w[i]; items++
-          if (w[i] ~ /\.bats$/) tested = 1
-        }
-      }
-      if (insec) { print "E\t" FNR "\t" id "\tS\t" cur; items++ }
-      if (!items && (s == "enforced" || s == "partial")) fail(man ":" FNR ": row \047" id "\047 is " s " but names no evidence")
-      else if (s == "enforced" && !tested) fail(man ":" FNR ": row \047" id "\047 is enforced but cites no .bats test and no section: — enforced needs an executed check")
-      next
-    }
-
-    # ---- the document ------------------------------------------------------
-    {
-      line = $0
-      if (pend) {
-        a = is_anchor(line)
-        if (a != "") { settle(a); next }
-        settle("-")
-      }
-
-      # Inside an HTML block that runs to an end marker (CommonMark types 1-5):
-      # raw, exactly as CommonMark leaves it.
-      if (hl) {
-        strip_bq(line, hbq)
-        if (LBQ < hbq) hl = 0          # its blockquote ended, so did it
-        else { if (index(tolower(line), hend)) hl = 0; next }
-      }
-
-      # Inside a fenced code block.
-      if (fence) {
-        s = strip_bq(line, fbq)
-        if (LBQ < fbq) {
-          fail(doc ":" FNR ": the fence opened at line " fl " inside a blockquote is not continued here — ambiguous; close the fence first")
-          fence = 0
-        } else {
-          n = lead(s); t = substr(s, n + 1)
-          if (t ~ /^[ \t]*$/) next
-          if (n < fk) {
-            fail(doc ":" FNR ": line is indented less than the fence opened at line " fl " — ambiguous (does a list item end here?); indent it or close the fence first")
-            fence = 0
-          } else if (closes(t) && (flm ? n <= fk + 3 : n <= 3)) { fence = 0; next }
-          else if (closes(t) && n <= fk + 3) {
-            fail(doc ":" FNR ": the closer for the fence opened at line " fl " is indented 4+ — ambiguous (a closer inside a list item, code at the top level); dedent it")
-            next
-          } else next
-        }
-      }
-
-      split_line(line)
-      if (h6 && BQ < h6bq) h6 = 0
-
-      # A setext underline under a paragraph, judged before list markers are
-      # stripped and before blank lines ("Foo" over a lone "-" is a heading,
-      # not an empty list item).
-      u = AFTERBQ; un = lead(u)
-      if (para != "" && un <= 3 && underline(substr(u, un + 1))) {
-        heading(pl, (substr(u, un + 1, 1) == "=" ? 1 : 2), para); prevnb = 1; next
-      }
-
-      if (BODY ~ /^[ \t]*$/) {
-        # An empty list item cannot interrupt a paragraph: then it is text.
-        if (LM && para != "" && AFTERBQ !~ /^[ \t]*$/) next
-        para = ""; h6 = 0; prevnb = 0; next
-      }
-
-      if (BODY ~ /^[ \t]*<!--[ \t]*claim:/) {
-        fail(doc ":" FNR ": claim anchor is not on the line directly after an in-scope heading"); para = ""; prevnb = 1; next
-      }
-
-      n = lead(BODY)
-      if (n >= 4) {
-        t = substr(BODY, n + 1)
-        if (atx(t)) fail(doc ":" FNR ": heading-like line indented 4+ spaces — ambiguous (a heading inside a list item, code elsewhere); dedent it or fence it")
-        else if (prevnb && underline(t)) fail(doc ":" FNR ": setext-underline-like line indented 4+ spaces under text — ambiguous (a heading inside a list item, text elsewhere); dedent it or fence it")
-        if (para != "") para = para " " t
-        prevnb = 1; next
-      }
-      t = substr(BODY, n + 1); prevnb = 1
-
-      # Fence opener.
-      if (t ~ /^```/ || t ~ /^~~~/) {
-        fch = substr(t, 1, 1); flen = 0
-        while (substr(t, flen + 1, 1) == fch) flen++
-        if (!(fch == "`" && index(substr(t, flen + 1), "`"))) {
-          if (h6) { fail(doc ":" FNR ": fence marker inside a raw HTML block — ambiguous (CommonMark renders it as HTML, a naive reader as a fence)"); next }
-          fence = 1; fstr = substr(t, 1, flen); fbq = BQ; fk = CCOL + n; flm = LM; fl = FNR; para = ""
-          next
-        }
-      }
-
-      # HTML blocks: types 1-5 run to an end marker and are skipped as raw;
-      # types 6-7 end at a blank line — they only arm the fence-marker check
-      # above and are otherwise read on (a heading-like line inside one is
-      # still required to be anchored: over-strict, never blind).
-      if (!h6 && substr(t, 1, 1) == "<") {
-        lt = tolower(t); hend = ""
-        if (lt ~ /^<!--/) hend = "-->"
-        else if (match(lt, /^<(script|pre|style|textarea)/) && (sp_or_end(substr(lt, RLENGTH + 1, 1)) || substr(lt, RLENGTH + 1, 1) == ">")) hend = "</" substr(lt, 2, RLENGTH - 1) ">"
-        else if (lt ~ /^<\?/) hend = "?>"
-        else if (lt ~ /^<!\[cdata\[/) hend = "]]>"
-        else if (lt ~ /^<![a-z]/) hend = ">"
-        if (hend != "") {
-          if (!index(substr(lt, 3), hend)) { hl = 1; hbq = BQ; hlo = FNR }
-          para = ""; next
-        }
-        if (match(lt, /^<\/?[a-z][a-z0-9-]*/)) {
-          tag = substr(lt, 2, RLENGTH - 1); sub(/^\//, "", tag)
-          if (para == "" || index(" address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul ", " " tag " ")) {
-            h6 = 1; h6bq = BQ
-          }
-        }
-      }
-
-      lvl = atx(t)
-      if (lvl) {
-        txt = substr(t, lvl + 1)
-        sub(/^[ \t]+/, "", txt); sub(/[ \t]+$/, "", txt)
-        if (txt ~ /^#+$/) txt = ""
-        sub(/[ \t]+#+$/, "", txt)
-        heading(FNR, lvl, txt); next
-      }
-
-      # Thematic breaks end a paragraph ("---" under one was a setext above).
-      tb = t; gsub(/[ \t]/, "", tb)
-      if (tb ~ /^\*\*\*+$/ || tb ~ /^___+$/ || tb ~ /^---+$/) { para = ""; next }
-      if (para == "") { para = t; pl = FNR } else para = para " " t
-    }
-
-    END {
-      if (pend) settle("-")
-      if (fence) fail(doc ":" fl ": fence opened here is never closed — every heading after it would be invisible")
-      if (hl) fail(doc ":" hlo ": HTML block opened here is never closed")
-      for (i = 1; i <= nr; i++) if (!(rows[i] in anch)) fail(man ": row \047" rows[i] "\047 has no claim anchor in " doc)
-      if (nin == 0) fail(doc ": no in-scope heading found — the trace would pass vacuously")
-      got = "enforced=" (cnt["enforced"] + 0) " partial=" (cnt["partial"] + 0) " aspirational=" (cnt["aspirational"] + 0) " deferred=" (cnt["deferred"] + 0)
-      if (bl == "") fail(man ": no @baseline line — the reviewed per-status counts are missing (want @baseline " got ")")
-      else if (bl != got) fail(man ": status counts (" got ") differ from the reviewed @baseline (" bl ") — a status moved; edit the @baseline line in the same change so the move is a reviewed diff")
-      print "O\t" nin "\t" (nx + 0) "\t" (cnt["enforced"] + 0) " enforced, " (cnt["partial"] + 0) " partial, " (cnt["aspirational"] + 0) " aspirational, " (cnt["deferred"] + 0) " deferred"
-    }
-  ' "$sct_manifest" "$sct_doc")"
-  sct_rc=$?
-  if [ "$sct_rc" -ne 0 ] || ! grep -q '^O	' <<<"$sct_out"; then
-    echo "FAIL: the claim-trace parser exited $sct_rc without its summary — nothing it printed is trusted"
-    sct_fail=1
-  fi
-
-  # Tracked files, read once; the tree must BE a git work tree's top, or a
-  # parent repository's index would answer for it.
-  sct_tracked=""
-  if [ "$(git rev-parse --show-toplevel 2>/dev/null)" != "$(pwd -P)" ]; then
-    echo "FAIL: $ROOT is not the top of a git work tree — evidence cannot be checked as tracked"
-    sct_fail=1
-  elif ! sct_tracked="$(git -c core.quotepath=off ls-files 2>/dev/null)"; then
-    echo "FAIL: git ls-files failed — evidence cannot be checked as tracked"
-    sct_fail=1
-  fi
-  sct_covered="$(awk -F'|' 'index($1, "section:") == 1 && $2 == "covered" { print substr($1, 9) }' "$sct_gfm")"
-
-  sct_bats=()
-  sct_bats_rows=()
-  sct_summary=""
-  while IFS= read -r sct_line; do
-    sct_kind="${sct_line%%	*}"
-    case "$sct_kind" in
-      F) echo "FAIL: ${sct_line#F	}"; sct_fail=1 ;;
-      O) IFS='	' read -r sct_kind sct_a sct_b sct_c <<<"$sct_line"
-         sct_summary="$sct_a in-scope security.md headings each trace to a manifest row with resolving evidence ($sct_c; $sct_b exempt headings; counts match the reviewed @baseline)" ;;
-      E)
-        IFS='	' read -r sct_kind sct_a sct_b sct_c sct_d <<<"$sct_line"
-        sct_where="$sct_manifest:$sct_a: row '$sct_b' evidence"
-        if [ "$sct_c" = "S" ]; then
-          if [ -z "$sct_d" ] || ! sct_in "$sct_d" "$VC_SECTIONS"; then
-            echo "FAIL: $sct_where 'section:$sct_d' is not a validate-config.sh section"; sct_fail=1
-          elif ! sct_in "$sct_d" "$sct_covered"; then
-            echo "FAIL: $sct_where 'section:$sct_d' has no covered falsification row in $sct_gfm"; sct_fail=1
-          fi
-          continue
-        fi
-        case "$sct_d" in
-          /*|.|..|./*|../*|*/.|*/..|*/./*|*/../*|*//*|*/)
-            echo "FAIL: $sct_where '$sct_d' is not a repo-relative path"; sct_fail=1; continue ;;
-          "$sct_doc"|"$sct_manifest"|*.[mM][dD]|*.[mM][aA][rR][kK][dD][oO][wW][nN])
-            echo "FAIL: $sct_where '$sct_d' is the traced document, the manifest or Markdown — prose is not evidence"; sct_fail=1; continue ;;
-        esac
-        # No symlink at any segment: with no `.`/`..` segment either, the path
-        # then resolves under the repo root.
-        sct_pre=""; sct_rest="$sct_d"; sct_link=0
-        while [ -n "$sct_rest" ]; do
-          case "$sct_rest" in
-            */*) sct_pre="${sct_pre:+$sct_pre/}${sct_rest%%/*}"; sct_rest="${sct_rest#*/}" ;;
-            *)   sct_pre="${sct_pre:+$sct_pre/}$sct_rest"; sct_rest="" ;;
-          esac
-          if [ -L "$sct_pre" ]; then sct_link=1; break; fi
-        done
-        if [ "$sct_link" -eq 1 ]; then
-          echo "FAIL: $sct_where '$sct_d' is or passes through a symlink ('$sct_pre')"; sct_fail=1
-        elif [ ! -f "$sct_d" ]; then
-          echo "FAIL: $sct_where '$sct_d' does not exist"; sct_fail=1
-        elif ! sct_in "$sct_d" "$sct_tracked"; then
-          echo "FAIL: $sct_where '$sct_d' is not tracked by git"; sct_fail=1
-        else
-          case "$sct_d" in
-            *.bats) sct_bats+=("$sct_d"); sct_bats_rows+=("$sct_a	$sct_b	$sct_d") ;;
-          esac
-        fi
-        ;;
-    esac
-  done <<<"$sct_out"
-
-  # A cited test file that reads the traced document (or the manifest) is a
-  # doc grep, not evidence: one grep over every cited .bats file.
-  if [ "${#sct_bats[@]}" -gt 0 ]; then
-    sct_docgrep="$(grep -lF -e 'security.md' -e 'security-claims.manifest' -- "${sct_bats[@]}")"
-    sct_grc=$?
-    if [ "$sct_grc" -gt 1 ]; then
-      echo "FAIL: could not read the cited .bats evidence (grep exit $sct_grc)"; sct_fail=1
-    else
-      for sct_r in "${sct_bats_rows[@]}"; do
-        IFS='	' read -r sct_a sct_b sct_d <<<"$sct_r"
-        if sct_in "$sct_d" "$sct_docgrep"; then
-          echo "FAIL: $sct_manifest:$sct_a: row '$sct_b' evidence '$sct_d' reads docs/security.md or the claims manifest — a doc-grep test is not evidence"
-          sct_fail=1
-        fi
-      done
-    fi
-  fi
-
-  if [ "$sct_fail" -eq 0 ]; then
-    echo "ok:   $sct_summary"
-  fi
-fi
-[ "$sct_fail" -eq 0 ] || fail=1
-
-# -----------------------------------------------------------------------------
 # REQ-543 (AB#546): a gate — hook or validate-config.sh section — is not
 # evidence that anything is enforced until something has been shown to make it
 # FAIL. Seven "passes that proved nothing" reached review before this was a
@@ -3255,6 +2779,7 @@ MIN_ANCHOR_LEN=20
 
 # gate_title <gate-id> — strip the hook:/section: prefix, for the self-header
 # anchor ban below.
+# shellcheck disable=SC2329  # called by gfc_check_row, a gfc_rows callback
 gate_title() {
   case "$1" in
     hook:*) printf '%s' "${1#hook:}" ;;
@@ -3352,6 +2877,196 @@ gfc_anchor_conditional() {
     }
   ' "$file"
 }
+# gfc_rows <manifest-file> <callback> [args...] — THE reader of the
+# falsification manifest. Every row that is not blank or a `#` comment is
+# split on `|` and handed to `<callback> [args...] <gate-id> <status>
+# <evidence> <anchor> <extra>` (stdin closed). gate_falsification_check and
+# the AB#662 claim trace both read the manifest through this one function and
+# judge a row with gfc_check_row, so the two can never disagree on what a
+# valid covered row is. Returns 1 if any callback did, or if the manifest
+# could not be read.
+gfc_rows() {
+  local __gfc_m="$1" __gfc_cb="$2" __gfc_rrc=0
+  local gid mstatus evidence anchor extra
+  shift 2
+  while IFS='|' read -r gid mstatus evidence anchor extra; do
+    case "$gid" in ''|'#'*) continue ;; esac
+    "$__gfc_cb" "$@" "$gid" "$mstatus" "$evidence" "$anchor" "$extra" </dev/null || __gfc_rrc=1
+  done < "$__gfc_m" || __gfc_rrc=1
+  return "$__gfc_rrc"
+}
+
+# gfc_check_row <baseline-file> <gate-id> <status> <evidence> <anchor> <extra>
+#   The verdict on ONE manifest row: prints its ok:/FAIL: line(s); returns 0
+#   for a well-formed covered row whose anchor proves a real control (or an
+#   allowlisted row backed by its reviewed baseline pair), 1 otherwise.
+# shellcheck disable=SC2329  # invoked indirectly, as a gfc_rows callback
+gfc_check_row() {
+  local baseline_file="$1" gid="$2" mstatus="$3" evidence="$4" anchor="$5" extra="$6"
+  local rc=0 title norm_title norm_anchor
+
+  # S-F4: a covered/allowlisted line with an empty field (or a stray 5th
+  # field from an extra '|') is malformed — grep -qF "" against anything
+  # matches everything, so an empty anchor must never be treated as "found".
+  if [ -z "$mstatus" ] || [ -z "$evidence" ] || [ -z "$anchor" ]; then
+    echo "FAIL: $gid — manifest line has an empty status, evidence or anchor field"
+    rc=1
+    return 1
+  fi
+  if [ -n "$extra" ]; then
+    echo "FAIL: $gid — manifest line has more than 4 fields (stray '|' in evidence or anchor?)"
+    rc=1
+    return 1
+  fi
+
+  title="$(gate_title "$gid")"
+  case "$mstatus" in
+    covered)
+      # Self-header dodge: normalize both sides (lowercase; strip leading/
+      # trailing '=' decoration and whitespace; collapse internal runs of
+      # whitespace) and compare for EQUALITY, not loose substring
+      # containment — containment alone false-positives on a hook whose
+      # bare id (e.g. "session-context") legitimately appears as one word
+      # inside a real, long, descriptive anchor sentence. What the dodge
+      # actually looks like is the anchor BEING the gate's own
+      # `== title ==` header line, or the bare title, verbatim (up to case
+      # and `==` decoration) — not merely mentioning it.
+      norm_title="$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/^[=[:space:]]+//; s/[=[:space:]]+$//; s/[[:space:]]+/ /g')"
+      norm_anchor="$(printf '%s' "$anchor" | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/^[=[:space:]]+//; s/[=[:space:]]+$//; s/[[:space:]]+/ /g')"
+      if [ "$norm_anchor" = "$norm_title" ]; then
+        echo "FAIL: $gid — anchor '$anchor' IS the gate's own header/title text (up to case and '=='"
+        echo "      decoration) — that is the self-header dodge (point evidence at this file, quote its"
+        echo "      own == ... == line back as the anchor), not a control. Point at a real assertion."
+        rc=1
+      elif [ "${#anchor}" -lt "$MIN_ANCHOR_LEN" ]; then
+        echo "FAIL: $gid — anchor '$anchor' is shorter than $MIN_ANCHOR_LEN chars — too generic to"
+        echo "      prove this control, specifically, ran (a short prefix like 'ok:' matches every"
+        echo "      control-assertion line in the file)"
+        rc=1
+      elif [ ! -f "$evidence" ]; then
+        echo "FAIL: $gid — manifest evidence file '$evidence' does not exist"
+        rc=1
+      elif [ "$evidence" = "scripts/validate-config.sh" ]; then
+        # In-file self-test (classify_hook_cmd / bash-3.2 / this
+        # meta-check's own recursive controls): the anchor must sit on a
+        # line that IS an executed ok:/FAIL: control assertion, not prose
+        # or a section header that merely mentions it.
+        #
+        # AB#544 review round 4 (CI-red root cause): this USED to be
+        # `grep ... "$evidence" | grep -qF -- "$anchor"`. Under `set -o
+        # pipefail` (line 34), that is a live race, not a static check:
+        # `grep -q` exits the INSTANT it finds a match — often before the
+        # first grep has finished writing its remaining candidate lines —
+        # closing its read end and SIGPIPEing the writer. pipefail then
+        # reports the PIPELINE's exit status as the writer's 141 (128+
+        # SIGPIPE), not the reader's real (successful) 0, so the `if`
+        # spuriously takes the FAIL branch despite the anchor genuinely
+        # being present. This is scheduler-timing-dependent: invisible at
+        # low concurrency, reproduced here with ~1-12 spurious failures per
+        # 60-80 concurrent `validate-config.sh` runs in a Linux container
+        # (0/60 on macOS — CPU scheduling variance is the trigger, hence
+        # DIFFERENT self-referential gate ids flake on different runs, all
+        # through this one shared code path). Root-caused via targeted
+        # instrumentation that captured the pipeline's per-stage exit
+        # codes live (g1rc=0, g2rc=141) and confirmed a same-shell retry of
+        # the identical comparison immediately succeeded (rc=0) — i.e. the
+        # data was always correct; only the SIGPIPE-vs-pipefail interaction
+        # was wrong. Fixed at the root: no pipe into an early-exiting
+        # reader at all. Capture the candidate lines with command
+        # substitution (bash itself reads that to EOF — it does not exit
+        # early, so it cannot be a live pipe writer that gets SIGPIPEd),
+        # then test containment with bash's own `[[ … == *…* ]]` — no
+        # subprocess, no pipe, no SIGPIPE surface, deterministic under any
+        # concurrency.
+        #
+        # AB#549: "on a control line" is necessary but not sufficient — an
+        # UNCONDITIONAL `echo "ok: ... control"` (one outside any if/elif/
+        # else branch) would satisfy the old substring test while proving
+        # nothing (it prints regardless of outcome). gfc_anchor_conditional
+        # therefore also requires the anchored control line to sit inside a
+        # conditional branch; rc 3 is the unconditional-echo dodge, rc 2 is
+        # the older not-a-control case.
+        local __gfc_badline __gfc_rc
+        __gfc_badline="$(gfc_anchor_conditional "$evidence" "$anchor")"
+        __gfc_rc=$?
+        if [ "$__gfc_rc" -eq 0 ]; then
+          echo "ok:   $gid — covered ($evidence: $anchor)"
+        elif [ "$__gfc_rc" -eq 2 ]; then
+          echo "FAIL: $gid — anchor is not on an executed ok:/FAIL: control-assertion line in"
+          echo "      $evidence: $anchor"
+          rc=1
+        else
+          echo "FAIL: $gid — anchor is on an UNCONDITIONAL ok:/FAIL: line ($evidence:$__gfc_badline) that"
+          echo "      runs regardless of outcome — an unconditional echo proves nothing. A control"
+          echo "      assertion must sit inside an if/elif/else branch. Anchor: $anchor"
+          rc=1
+        fi
+      else
+        # A bats-based control: the anchor must be the test's own name (a
+        # line containing '@test "'), and that test must carry an
+        # '@falsifies <gate-id>' tag within the 3 lines above it.
+        #
+        # Same SIGPIPE-under-pipefail race as above (round 4): the old form
+        # piped `grep -nF ... | grep -F ... | head -1 | cut -d: -f1`, and
+        # `head -1` exits after its first line exactly the same way `grep
+        # -q` does — capture first, then do containment/extraction in pure
+        # bash so no stage can be SIGPIPEd by an early-exiting reader.
+        local test_line=""
+        local __gfc_test_lines __gfc_line
+        __gfc_test_lines="$(grep -nF -- '@test "' "$evidence" 2>/dev/null || true)"
+        while IFS= read -r __gfc_line; do
+          [ -n "$__gfc_line" ] || continue
+          if [[ "$__gfc_line" == *"$anchor"* ]]; then
+            test_line="${__gfc_line%%:*}"
+            break
+          fi
+        done <<<"$__gfc_test_lines"
+        if [ -z "$test_line" ]; then
+          echo "FAIL: $gid — no @test line in $evidence matches anchor: $anchor"
+          rc=1
+        elif [ "$test_line" -le 3 ]; then
+          echo "FAIL: $gid — @test at $evidence:$test_line has no room above it for an @falsifies tag"
+          rc=1
+        else
+          local __gfc_tag_window
+          __gfc_tag_window="$(sed -n "$((test_line - 3)),$((test_line - 1))p" "$evidence" 2>/dev/null || true)"
+          if [[ "$__gfc_tag_window" == *"@falsifies $gid"* ]]; then
+            echo "ok:   $gid — covered ($evidence:$test_line, @falsifies tag present: $anchor)"
+          else
+            echo "FAIL: $gid — @test at $evidence:$test_line has no '@falsifies $gid' tag in the 3 lines"
+            echo "      above it — a test name matching the anchor is not enough; the tag states its"
+            echo "      falsification purpose in a form this check can verify"
+            rc=1
+          fi
+        fi
+      fi
+      ;;
+    allowlisted)
+      case "$evidence" in
+        AB\#[0-9]*)
+          if grep -qF -- "${gid}|${evidence}" "$baseline_file" 2>/dev/null; then
+            echo "ok:   $gid — allowlisted, back-fill $evidence (reviewed baseline entry)"
+          else
+            echo "FAIL: $gid — allowlisted to $evidence, but '$gid|$evidence' is not a reviewed baseline entry"
+            echo "      in $baseline_file. A new allowlist exemption is a conscious, reviewed act: add"
+            echo "      that exact line to the baseline in the same change, not just the manifest — a"
+            echo "      same-commit allowlist with a fabricated work-item id must not pass by default."
+            rc=1
+          fi
+          ;;
+        *) echo "FAIL: $gid — allowlisted without a work-item id (got '$evidence')"; rc=1 ;;
+      esac
+      ;;
+    *)
+      echo "FAIL: $gid — manifest status '$mstatus' is neither 'covered' nor 'allowlisted'"
+      rc=1
+      ;;
+  esac
+  return "$rc"
+}
+
 # gate_falsification_check <gates-file> <manifest-file> <baseline-file>
 #   <gates-file>    newline-separated gate ids to require coverage for
 #   <manifest-file> the pipe-separated manifest (see its header for format)
@@ -3375,7 +3090,7 @@ gfc_anchor_conditional() {
 gate_falsification_check() {
   local gates_file="$1" manifest_file="$2" baseline_file="$3"
   local rc=0
-  local gid mstatus evidence anchor extra title norm_title norm_anchor
+  local gid
 
   if [ ! -f "$manifest_file" ]; then
     echo "FAIL: falsification manifest '$manifest_file' not found"
@@ -3386,169 +3101,7 @@ gate_falsification_check() {
     return 1
   fi
 
-  while IFS='|' read -r gid mstatus evidence anchor extra; do
-    case "$gid" in ''|'#'*) continue ;; esac
-
-    # S-F4: a covered/allowlisted line with an empty field (or a stray 5th
-    # field from an extra '|') is malformed — grep -qF "" against anything
-    # matches everything, so an empty anchor must never be treated as "found".
-    if [ -z "$mstatus" ] || [ -z "$evidence" ] || [ -z "$anchor" ]; then
-      echo "FAIL: $gid — manifest line has an empty status, evidence or anchor field"
-      rc=1
-      continue
-    fi
-    if [ -n "$extra" ]; then
-      echo "FAIL: $gid — manifest line has more than 4 fields (stray '|' in evidence or anchor?)"
-      rc=1
-      continue
-    fi
-
-    title="$(gate_title "$gid")"
-    case "$mstatus" in
-      covered)
-        # Self-header dodge: normalize both sides (lowercase; strip leading/
-        # trailing '=' decoration and whitespace; collapse internal runs of
-        # whitespace) and compare for EQUALITY, not loose substring
-        # containment — containment alone false-positives on a hook whose
-        # bare id (e.g. "session-context") legitimately appears as one word
-        # inside a real, long, descriptive anchor sentence. What the dodge
-        # actually looks like is the anchor BEING the gate's own
-        # `== title ==` header line, or the bare title, verbatim (up to case
-        # and `==` decoration) — not merely mentioning it.
-        norm_title="$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]' \
-          | sed -E 's/^[=[:space:]]+//; s/[=[:space:]]+$//; s/[[:space:]]+/ /g')"
-        norm_anchor="$(printf '%s' "$anchor" | tr '[:upper:]' '[:lower:]' \
-          | sed -E 's/^[=[:space:]]+//; s/[=[:space:]]+$//; s/[[:space:]]+/ /g')"
-        if [ "$norm_anchor" = "$norm_title" ]; then
-          echo "FAIL: $gid — anchor '$anchor' IS the gate's own header/title text (up to case and '=='"
-          echo "      decoration) — that is the self-header dodge (point evidence at this file, quote its"
-          echo "      own == ... == line back as the anchor), not a control. Point at a real assertion."
-          rc=1
-        elif [ "${#anchor}" -lt "$MIN_ANCHOR_LEN" ]; then
-          echo "FAIL: $gid — anchor '$anchor' is shorter than $MIN_ANCHOR_LEN chars — too generic to"
-          echo "      prove this control, specifically, ran (a short prefix like 'ok:' matches every"
-          echo "      control-assertion line in the file)"
-          rc=1
-        elif [ ! -f "$evidence" ]; then
-          echo "FAIL: $gid — manifest evidence file '$evidence' does not exist"
-          rc=1
-        elif [ "$evidence" = "scripts/validate-config.sh" ]; then
-          # In-file self-test (classify_hook_cmd / bash-3.2 / this
-          # meta-check's own recursive controls): the anchor must sit on a
-          # line that IS an executed ok:/FAIL: control assertion, not prose
-          # or a section header that merely mentions it.
-          #
-          # AB#544 review round 4 (CI-red root cause): this USED to be
-          # `grep ... "$evidence" | grep -qF -- "$anchor"`. Under `set -o
-          # pipefail` (line 34), that is a live race, not a static check:
-          # `grep -q` exits the INSTANT it finds a match — often before the
-          # first grep has finished writing its remaining candidate lines —
-          # closing its read end and SIGPIPEing the writer. pipefail then
-          # reports the PIPELINE's exit status as the writer's 141 (128+
-          # SIGPIPE), not the reader's real (successful) 0, so the `if`
-          # spuriously takes the FAIL branch despite the anchor genuinely
-          # being present. This is scheduler-timing-dependent: invisible at
-          # low concurrency, reproduced here with ~1-12 spurious failures per
-          # 60-80 concurrent `validate-config.sh` runs in a Linux container
-          # (0/60 on macOS — CPU scheduling variance is the trigger, hence
-          # DIFFERENT self-referential gate ids flake on different runs, all
-          # through this one shared code path). Root-caused via targeted
-          # instrumentation that captured the pipeline's per-stage exit
-          # codes live (g1rc=0, g2rc=141) and confirmed a same-shell retry of
-          # the identical comparison immediately succeeded (rc=0) — i.e. the
-          # data was always correct; only the SIGPIPE-vs-pipefail interaction
-          # was wrong. Fixed at the root: no pipe into an early-exiting
-          # reader at all. Capture the candidate lines with command
-          # substitution (bash itself reads that to EOF — it does not exit
-          # early, so it cannot be a live pipe writer that gets SIGPIPEd),
-          # then test containment with bash's own `[[ … == *…* ]]` — no
-          # subprocess, no pipe, no SIGPIPE surface, deterministic under any
-          # concurrency.
-          #
-          # AB#549: "on a control line" is necessary but not sufficient — an
-          # UNCONDITIONAL `echo "ok: ... control"` (one outside any if/elif/
-          # else branch) would satisfy the old substring test while proving
-          # nothing (it prints regardless of outcome). gfc_anchor_conditional
-          # therefore also requires the anchored control line to sit inside a
-          # conditional branch; rc 3 is the unconditional-echo dodge, rc 2 is
-          # the older not-a-control case.
-          local __gfc_badline __gfc_rc
-          __gfc_badline="$(gfc_anchor_conditional "$evidence" "$anchor")"
-          __gfc_rc=$?
-          if [ "$__gfc_rc" -eq 0 ]; then
-            echo "ok:   $gid — covered ($evidence: $anchor)"
-          elif [ "$__gfc_rc" -eq 2 ]; then
-            echo "FAIL: $gid — anchor is not on an executed ok:/FAIL: control-assertion line in"
-            echo "      $evidence: $anchor"
-            rc=1
-          else
-            echo "FAIL: $gid — anchor is on an UNCONDITIONAL ok:/FAIL: line ($evidence:$__gfc_badline) that"
-            echo "      runs regardless of outcome — an unconditional echo proves nothing. A control"
-            echo "      assertion must sit inside an if/elif/else branch. Anchor: $anchor"
-            rc=1
-          fi
-        else
-          # A bats-based control: the anchor must be the test's own name (a
-          # line containing '@test "'), and that test must carry an
-          # '@falsifies <gate-id>' tag within the 3 lines above it.
-          #
-          # Same SIGPIPE-under-pipefail race as above (round 4): the old form
-          # piped `grep -nF ... | grep -F ... | head -1 | cut -d: -f1`, and
-          # `head -1` exits after its first line exactly the same way `grep
-          # -q` does — capture first, then do containment/extraction in pure
-          # bash so no stage can be SIGPIPEd by an early-exiting reader.
-          local test_line=""
-          local __gfc_test_lines __gfc_line
-          __gfc_test_lines="$(grep -nF -- '@test "' "$evidence" 2>/dev/null || true)"
-          while IFS= read -r __gfc_line; do
-            [ -n "$__gfc_line" ] || continue
-            if [[ "$__gfc_line" == *"$anchor"* ]]; then
-              test_line="${__gfc_line%%:*}"
-              break
-            fi
-          done <<<"$__gfc_test_lines"
-          if [ -z "$test_line" ]; then
-            echo "FAIL: $gid — no @test line in $evidence matches anchor: $anchor"
-            rc=1
-          elif [ "$test_line" -le 3 ]; then
-            echo "FAIL: $gid — @test at $evidence:$test_line has no room above it for an @falsifies tag"
-            rc=1
-          else
-            local __gfc_tag_window
-            __gfc_tag_window="$(sed -n "$((test_line - 3)),$((test_line - 1))p" "$evidence" 2>/dev/null || true)"
-            if [[ "$__gfc_tag_window" == *"@falsifies $gid"* ]]; then
-              echo "ok:   $gid — covered ($evidence:$test_line, @falsifies tag present: $anchor)"
-            else
-              echo "FAIL: $gid — @test at $evidence:$test_line has no '@falsifies $gid' tag in the 3 lines"
-              echo "      above it — a test name matching the anchor is not enough; the tag states its"
-              echo "      falsification purpose in a form this check can verify"
-              rc=1
-            fi
-          fi
-        fi
-        ;;
-      allowlisted)
-        case "$evidence" in
-          AB\#[0-9]*)
-            if grep -qF -- "${gid}|${evidence}" "$baseline_file" 2>/dev/null; then
-              echo "ok:   $gid — allowlisted, back-fill $evidence (reviewed baseline entry)"
-            else
-              echo "FAIL: $gid — allowlisted to $evidence, but '$gid|$evidence' is not a reviewed baseline entry"
-              echo "      in $baseline_file. A new allowlist exemption is a conscious, reviewed act: add"
-              echo "      that exact line to the baseline in the same change, not just the manifest — a"
-              echo "      same-commit allowlist with a fabricated work-item id must not pass by default."
-              rc=1
-            fi
-            ;;
-          *) echo "FAIL: $gid — allowlisted without a work-item id (got '$evidence')"; rc=1 ;;
-        esac
-        ;;
-      *)
-        echo "FAIL: $gid — manifest status '$mstatus' is neither 'covered' nor 'allowlisted'"
-        rc=1
-        ;;
-    esac
-  done < "$manifest_file"
+  gfc_rows "$manifest_file" gfc_check_row "$baseline_file" || rc=1
 
   # A gate id may carry MORE THAN ONE anchor — one per distinct enforced
   # behavior (AB#596): e.g. hook:gate-tracked-edit denies both a context-less
@@ -3921,5 +3474,547 @@ else
   echo "FAIL: positive control — expected $_gte_listed (>= 2) accepted anchors for hook:gate-tracked-edit, found $_gte_covered"
   fail=1
 fi
+
+# -----------------------------------------------------------------------------
+# AB#662: docs/security.md promises to describe each control "at the strength
+# the shipped default actually enforces". A promise in prose decays the way
+# every other convention here did — a new heading reads as a shipped control,
+# a label drifts from "(partially implemented)" to "(implemented)" — so the
+# claims are traced at HEADING level (never by scanning sentence wording) to
+# docs/security-claims.manifest, whose header defines the row format, the four
+# statuses and the @baseline lines. This section runs after the REQ-543 one
+# because it judges `section:` evidence with that section's manifest reader.
+#
+# SCOPE: every heading of the document after its `# ` title, to EOF, except an
+# explicit exemption list — the first `## Incident response…` section with its
+# children (it ends at the next heading of level 1 or 2) and the first
+# `## Related` heading. A `##` after them is back in scope. An exempt heading
+# (or the title) must carry no claim anchor and no status word.
+#
+# STRICT SUBSET, NOT A MARKDOWN PARSER. Rather than emulate CommonMark (two
+# review rounds found a new heading shape the emulation missed each time), the
+# gate accepts only a subset of Markdown that docs/security.md already fits,
+# and FAILS on anything outside it. It is deliberately stricter than GitHub:
+#   - bytes: no TAB, no CR (so no CRLF) and no other ASCII control character
+#     anywhere in the document — a tab's width decides what is a heading;
+#   - headings: the only heading is an ATX heading at COLUMN 0 (`#`..`######`
+#     then a space or end of line). Each line outside a fence is stripped of
+#     container prefixes in one loop — any mix and order of leading spaces,
+#     `>` markers, list markers (`-`, `*`, `+`, `N.`, `N)`) and a footnote
+#     prefix `[^x]:`, until nothing more strips; if what is left still looks
+#     like an ATX heading, the line FAILS as a heading that is not at column 0;
+#   - setext: a line of `=` (after the same stripping) FAILS; a line of only
+#     `-` (after leading spaces and `>`, ignoring inner spaces) is a thematic
+#     break when the line above it is blank, and otherwise FAILS as a setext
+#     underline. No paragraph text is kept, so the cost is linear;
+#   - raw HTML: outside a fence, a line whose stripped remainder starts with
+#     `<` FAILS unless it is a one-line `<!-- … -->` comment (a claim anchor is
+#     one); `<h1`..`<h6` (any case) FAILS anywhere on a line outside a fence;
+#   - fences: a fence opens on ``` or ~~~ at 0-3 spaces of indent with no
+#     container prefix on that line (a ``` whose info string holds a backtick
+#     is inline code, not a fence, as in CommonMark). Inside it, a line
+#     indented less than the opener FAILS (did a list item end?); a closing
+#     run (same character, at least as long, nothing after it) at 0-3 spaces
+#     closes it, and one at 4+ spaces FAILS; a fence still open at EOF FAILS.
+#     A fence marker after a container prefix (`> ```, `- ```) FAILS. A fence
+#     marker indented 4+ spaces is read as text, never as a fence.
+#     Known false FAILs on legal Markdown, kept because they fail closed: a
+#     top-level fence opened at 1-3 spaces with less-indented content, and a
+#     fence nested 4+ spaces deep in a list whose content looks like a
+#     heading.
+#
+# THIS SECTION FAILS ON:
+#   - anything outside the subset above;
+#   - an in-scope heading without `<!-- claim: <id> -->` on the next line, a
+#     claim anchor anywhere else (stray) or under an exempt heading;
+#   - an anchor with no manifest row, a row with no anchor, a duplicate id, a
+#     malformed row, an unknown status;
+#   - a row whose status differs from its entry in the reviewed @baseline
+#     lines (`@baseline <status>=<id>,<id>…`, one or more per status), a row
+#     missing from them, or an @baseline id with no row — the ratchet is per
+#     id, so even a swap that leaves every count unchanged fails until the
+#     @baseline lines are edited in the same diff;
+#   - an enforced/partial row with no evidence, an enforced row with no `.bats`
+#     or `section:` item, or any evidence item that does not hold up: a path
+#     must be canonical and repo-relative (no `/`, `.`, `..` or empty
+#     segment), git-tracked, a regular file, with no symlink at any segment
+#     (so it resolves under the repo root), and not docs/security.md, the
+#     manifest or any Markdown file (prose is not evidence); a cited `.bats`
+#     file must not read docs/security.md or the manifest (a doc-grep test is
+#     not evidence); a `section:<name>` must be a real section of THIS script
+#     (VC_SECTIONS) whose code does not read docs/security.md or the manifest
+#     (this trace is one such section: it cannot evidence itself), with a
+#     `section:<name>|covered|` row in tests/gate-falsification.manifest that
+#     the REQ-543 reader (gfc_rows + gfc_check_row) accepts as valid;
+#   - a heading whose status words disagree with its row. Before matching,
+#     inline HTML tags, link targets, backslashes and `*`, `_`, `` ` ``, `~`
+#     are removed and character entities decoded; a heading that still holds a
+#     non-ASCII character (beyond en/em dashes, curly quotes, ellipsis, arrows
+#     and middle dots) or an entity outside the ASCII range FAILS, because a
+#     homoglyph or an invisible character could hide a status word. Status
+#     words are then matched ANYWHERE in the heading, as whole words,
+#     case-insensitive: enforced / enforces / enforcing / implemented /
+#     shipped / ships / active / live / complete / completed / enabled /
+#     deployed / operational / "in place" / "in force" / "in effect" ⇒
+#     enforced; partial / partially / partly ⇒ partial (it absorbs a following
+#     enforced word: "partially implemented" is one label); aspirational;
+#     deferred. A negation (not, never, no, non, nor, none, neither, n't)
+#     before a status word, or a negated status word (unimplemented,
+#     non-enforced, inactive, incomplete, disabled…), FAILS as ambiguous, and
+#     so does a heading that names two statuses. A heading with no status word
+#     may carry any status.
+# What it does NOT prove: that an evidence file actually tests the claim, or
+# that a `.bats` file or section which builds the doc's path at run time is
+# not a doc grep. It proves the claim names something real that was reviewed
+# into the manifest; the reviewer still judges the fit. Paths are read from
+# fixed repo-relative locations (no env override): the tests exercise it on a
+# sandboxed copy of the tree.
+# -----------------------------------------------------------------------------
+echo "== security.md claims trace to evidence (AB#662) =="
+sct_doc="docs/security.md"
+sct_manifest="docs/security-claims.manifest"
+sct_gfm="tests/gate-falsification.manifest"
+sct_self="scripts/validate-config.sh"
+sct_fail=0
+sct_nl=$'\n'
+# sct_in NEEDLE LIST — NEEDLE is a whole line of the newline-separated LIST.
+# Pure bash (no fork, no pipe into an early-exit reader — the AB#544 shape).
+sct_in() { case "$sct_nl$2$sct_nl" in *"$sct_nl$1$sct_nl"*) return 0 ;; esac; return 1; }
+# sct_cov_row — a gfc_rows callback: print the section name of each covered
+# row, for a section the claims cite, that gfc_check_row accepts.
+# shellcheck disable=SC2329  # invoked indirectly, as a gfc_rows callback
+sct_cov_row() {
+  case "$1" in section:*) ;; *) return 0 ;; esac
+  [ "$2" = covered ] || return 0
+  sct_in "${1#section:}" "$sct_cited" || return 0
+  if gfc_check_row "$FALSIFICATION_BASELINE" "$@" >/dev/null; then
+    printf '%s\n' "${1#section:}"
+  fi
+  return 0
+}
+if [ ! -f "$sct_doc" ] || [ ! -f "$sct_manifest" ] || [ ! -f "$sct_gfm" ]; then
+  echo "FAIL: $sct_doc, $sct_manifest and $sct_gfm must all exist for the claim trace"
+  sct_fail=1
+else
+  # One awk pass over the manifest, then two over the document (bytes first,
+  # so a document outside the subset is reported once, not as a cascade). It
+  # prints
+  #   F<TAB>message                              a failure, already worded
+  #   E<TAB>row<TAB>id<TAB>kind(P|S)<TAB>item    an evidence item for the
+  #                                              filesystem checks below
+  #   O<TAB>headings<TAB>exempt<TAB>counts       once, at the end
+  # and nothing it printed is trusted unless it exits 0 AND printed O.
+  # LC_ALL=C: every awk (BWK on macOS, mawk on ubuntu, gawk) then reads bytes.
+  # DEFERRED: AB#858 (R21)
+  sct_out="$(SCT_MAN="$sct_manifest" SCT_DOC="$sct_doc" LC_ALL=C awk '
+    function fail(m) { print "F\t" m }
+    function kebab(s) { return s ~ /^[a-z0-9]+(-[a-z0-9]+)*$/ }
+    function lead(s,   i) { i = 0; while (substr(s, i + 1, 1) == " ") i++; return i }
+    # The one container-stripping loop: leading spaces, `>`, a list marker
+    # (-, *, +, N. or N), then a space or the end of the line) or a footnote
+    # prefix [^x]:, in any mix and order, until nothing more strips. NC is
+    # non-zero when it removed a marker, not only spaces.
+    function strip(s,   p) {
+      NC = 0
+      while (1) {
+        # Spaces, `>` and space-followed list markers in one match: one copy
+        # however long the run (no quadratic re-copying per marker).
+        if (match(s, /^([ >]|[-*+] |[0-9]+[.)] )+/)) { if (substr(s, 1, RLENGTH) ~ /[^ ]/) NC++; s = substr(s, RLENGTH + 1) }
+        if (s ~ /^([-*+]|[0-9]+[.)])$/) { NC++; return "" }
+        if (substr(s, 1, 2) == "[^" && (p = index(s, "]")) > 3 && substr(s, p + 1, 1) == ":") { s = substr(s, p + 2); NC++; continue }
+        return s
+      }
+    }
+    # Leading spaces and `>` only (for the dash-underline test).
+    function strip_bq(s) { return match(s, /^[ >]+/) ? substr(s, RLENGTH + 1) : s }
+    # Does T (de-indented) close the open fence? Same character, at least as
+    # long, nothing after it but spaces.
+    function closes(t,   r) {
+      if (substr(t, 1, flen) != fstr) return 0
+      r = substr(t, flen + 1)
+      while (substr(r, 1, 1) == fch) r = substr(r, 2)
+      return r ~ /^ *$/
+    }
+    # Status words of a heading. Returns "", one of the four statuses, or
+    # "!two <a> <b>", "!neg <words>", "!char <what>".
+    function label_class(txt,   s, out, p, q, e, v, i, n, w, k, c, cls, neg, seen) {
+      s = txt
+      gsub(/<[^>]*>/, "", s)
+      while ((p = index(s, "](")) > 0) { q = index(substr(s, p + 2), ")"); if (!q) break; s = substr(s, 1, p - 1) substr(s, p + 2 + q) }
+      while ((p = index(s, "][")) > 0) { q = index(substr(s, p + 2), "]"); if (!q) break; s = substr(s, 1, p - 1) substr(s, p + 2 + q) }
+      out = ""
+      while (match(s, /&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/)) {
+        e = substr(s, RSTART + 1, RLENGTH - 2); out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
+        v = -1
+        if (e ~ /^#[xX]/) { v = 0; for (i = 3; i <= length(e) && v < 1114112; i++) v = v * 16 + index("0123456789abcdef", tolower(substr(e, i, 1))) - 1 }
+        else if (e ~ /^#/) { v = (length(e) > 8) ? 1114112 : substr(e, 2) + 0 }
+        else if (e == "amp") v = 38
+        else if (e == "lt") v = 60
+        else if (e == "gt") v = 62
+        else if (e == "quot") v = 34
+        else if (e == "apos") v = 39
+        else if (e == "nbsp") v = 160
+        if (v == 160) v = 32
+        if (v < 32 || v > 126) return "!char the character entity &" e ";"
+        out = out sprintf("%c", v)
+      }
+      s = out s
+      gsub(/\342\200\223|\342\200\224|\342\200\246|\342\206\222|\342\206\220|\302\267|\302\240/, " ", s)
+      gsub(/\342\200\230|\342\200\231/, "\047", s)
+      gsub(/\342\200\234|\342\200\235/, "\"", s)
+      if (s ~ /[\200-\377]/) return "!char a non-ASCII character"
+      gsub(/\\/, "", s); gsub(/[*_`~]/, "", s)
+      s = tolower(s)
+      gsub(/n\047t/, " not", s)
+      gsub(/[^a-z]+/, " ", s)
+      n = split(s, w, " "); cls = ""; neg = ""; split("", seen)
+      for (i = 1; i <= n; i++) {
+        k = w[i]; c = ""
+        if (k in NEG) { if (neg == "") neg = k; continue }
+        if (k == "partial" || k == "partially" || k == "partly") { c = "partial"; if (i < n && (w[i + 1] in ENF)) i++ }
+        else if (k == "in" && i < n && (w[i + 1] == "place" || w[i + 1] == "force" || w[i + 1] == "effect")) { c = "enforced"; k = k " " w[i + 1]; i++ }
+        else if (k in ENF) c = "enforced"
+        else if (k == "aspirational" || k == "deferred") c = k
+        else if ((substr(k, 1, 2) == "un" && (substr(k, 3) in ENF)) || (substr(k, 1, 3) == "non" && (substr(k, 4) in ENF)) || k == "inactive" || k == "incomplete" || k == "disabled") return "!neg " k
+        if (c == "") continue
+        if (neg != "") return "!neg " neg " … " k
+        if (!(c in seen)) { seen[c] = 1; cls = (cls == "" ? c : cls " " c) }
+      }
+      return (cls ~ / /) ? "!two " cls : cls
+    }
+    # A heading was recognised at line L: classify it (title, exempt, in
+    # scope) and hold it until the next line says whether it is anchored.
+    function heading(l, lvl, txt,   k) {
+      nh++
+      if (nh == 1 && lvl == 1) k = "T"
+      else {
+        if (inir && lvl <= 2) inir = 0
+        if (lvl == 2 && !irseen && index(txt, "Incident response") == 1) { irseen = 1; inir = 1; k = "X" }
+        else if (inir) k = "X"
+        else if (lvl == 2 && !relseen && txt == "Related") { relseen = 1; k = "X" }
+        else k = "H"
+      }
+      pend = 1; ph_l = l; ph_k = k; ph_t = txt
+    }
+    function settle(id,   cls, where) {
+      pend = 0
+      cls = label_class(ph_t); where = doc ":" ph_l ": "
+      if (ph_k != "H") {
+        if (cls ~ /^!char/) fail(where (ph_k == "T" ? "the title" : "exempt heading") " \"" ph_t "\" contains " substr(cls, 7) " — headings are matched in plain ASCII (dashes, curly quotes, ellipsis, arrows aside); spell it in ASCII")
+        else if (cls != "") fail(where (ph_k == "T" ? "the title" : "exempt heading") " \"" ph_t "\" carries a status word — an exempt heading makes no claim")
+        if (id != "-") fail(where "claim anchor under " (ph_k == "T" ? "the title" : "an exempt heading") " (\"" ph_t "\") — exempt headings are not traced")
+        if (ph_k == "X") nx++
+        return
+      }
+      nin++
+      if (id == "-") { fail(where "heading \"" ph_t "\" has no claim anchor (<!-- claim: <id> --> on the next line)"); return }
+      if (!kebab(id)) { fail(where "heading \"" ph_t "\" has claim id \047" id "\047, which is not lower-kebab"); return }
+      if (id in anch) { fail(where "duplicate claim id \047" id "\047 (heading \"" ph_t "\")"); return }
+      anch[id] = ph_l
+      if (!(id in st)) { fail(where "claim anchor \047" id "\047 has no row in " man); return }
+      if (cls ~ /^!char/) fail(where "heading \"" ph_t "\" contains " substr(cls, 7) " — status words are matched in plain ASCII, and a homoglyph or invisible character could hide one; spell it in ASCII")
+      else if (cls ~ /^!neg/) fail(where "heading \"" ph_t "\" negates a status word (" substr(cls, 6) ") — ambiguous; name the status positively (aspirational, deferred, partial)")
+      else if (cls ~ /^!two/) fail(where "heading \"" ph_t "\" names two statuses (" substr(cls, 6) ") — ambiguous")
+      else if (cls != "" && cls != st[id]) fail(where "heading \"" ph_t "\" is labelled " cls " but its row \047" id "\047 is " st[id])
+    }
+    BEGIN {
+      man = ENVIRON["SCT_MAN"]; doc = ENVIRON["SCT_DOC"]
+      split("enforced enforces enforcing implemented shipped ships active live complete completed enabled deployed operational", t, " ")
+      for (i in t) ENF[t[i]] = 1
+      split("not never no non nor none neither", t, " ")
+      for (i in t) NEG[t[i]] = 1
+      split("enforced partial aspirational deferred", STS, " ")
+      prevblank = 1
+    }
+
+    # ---- the manifest ------------------------------------------------------
+    FILENAME == man {
+      row = $0
+      if (row ~ /^#/ || row ~ /^[ \t]*$/) next
+      if (row ~ /^@baseline/) {
+        if (row !~ /^@baseline (enforced|partial|aspirational|deferred)=[a-z0-9,-]* *$/) {
+          fail(man ":" FNR ": malformed @baseline (want @baseline <enforced|partial|aspirational|deferred>=<id>,<id>…): " row); next
+        }
+        nbl++
+        b = row; sub(/^@baseline /, "", b); sub(/ +$/, "", b)
+        bs = substr(b, 1, index(b, "=") - 1); bv = substr(b, index(b, "=") + 1)
+        blseen[bs] = 1
+        k = (bv == "") ? 0 : split(bv, bw, ",")
+        for (i = 1; i <= k; i++) {
+          if (!kebab(bw[i])) fail(man ":" FNR ": @baseline entry \047" bw[i] "\047 is not a lower-kebab claim id")
+          else if (bw[i] in bst) fail(man ":" FNR ": claim id \047" bw[i] "\047 is listed twice in the @baseline lines")
+          else bst[bw[i]] = bs
+        }
+        next
+      }
+      if (gsub(/\|/, "|", row) != 2) { fail(man ":" FNR ": malformed row (want claim-id|status|evidence): " row); next }
+      split(row, f, "|"); id = f[1]; s = f[2]; ev = f[3]
+      if (!kebab(id)) { fail(man ":" FNR ": claim id \047" id "\047 is not lower-kebab"); next }
+      if (id in st) { fail(man ":" FNR ": duplicate claim id \047" id "\047"); next }
+      if (s != "enforced" && s != "partial" && s != "aspirational" && s != "deferred") {
+        fail(man ":" FNR ": row \047" id "\047 has unknown status \047" s "\047 (enforced|partial|aspirational|deferred)"); next
+      }
+      st[id] = s; rows[++nr] = id; cnt[s]++
+      # Evidence: space-separated repo paths, then zero or more section:<name>
+      # items, each running to the next `section:` word or the end of the field.
+      n = split(ev, w, " "); cur = ""; insec = 0; items = 0; tested = 0
+      for (i = 1; i <= n; i++) {
+        if (w[i] ~ /^section:/) {
+          if (insec) { print "E\t" FNR "\t" id "\tS\t" cur; items++ }
+          cur = substr(w[i], 9); insec = 1; tested = 1
+        } else if (insec) cur = cur " " w[i]
+        else {
+          print "E\t" FNR "\t" id "\tP\t" w[i]; items++
+          if (w[i] ~ /\.bats$/) tested = 1
+        }
+      }
+      if (insec) { print "E\t" FNR "\t" id "\tS\t" cur; items++ }
+      if (!items && (s == "enforced" || s == "partial")) fail(man ":" FNR ": row \047" id "\047 is " s " but names no evidence")
+      else if (s == "enforced" && !tested) fail(man ":" FNR ": row \047" id "\047 is enforced but cites no .bats test and no section: — enforced needs an executed check")
+      next
+    }
+
+    # ---- the document, pass 1: bytes ---------------------------------------
+    FILENAME == doc && FNR == 1 { dp++ }
+    FILENAME == doc && dp == 1 {
+      if (index($0, "\t")) { if (!ntab++) ftab = FNR }
+      if (index($0, "\r")) { if (!ncr++) fcr = FNR }
+      if ($0 ~ /[\001-\010\013\014\016-\037\177]/) { if (!nctl++) fctl = FNR }
+      next
+    }
+
+    # ---- the document, pass 2: the subset ----------------------------------
+    FILENAME == doc && FNR == 1 {
+      if (ntab) fail(doc ":" ftab ": TAB character (on " ntab " line(s), the first here) — outside the traced subset: a tab\047s width decides what renders as a heading; use spaces")
+      if (ncr) fail(doc ":" fcr ": carriage return (on " ncr " line(s), the first here) — CR or CRLF line endings are outside the traced subset; save the file with LF line endings")
+      if (nctl) fail(doc ":" fctl ": ASCII control character (on " nctl " line(s), the first here) — outside the traced subset; remove it")
+      bad = (ntab || ncr || nctl)
+      if (bad) fail(doc ": not traced further until it is inside the subset")
+    }
+    FILENAME == doc {
+      if (bad) next
+      line = $0
+      if (pend) {
+        if (line ~ /^<!-- claim: [^ ]+ --> *$/) {
+          a = line; sub(/^<!-- claim: /, "", a); sub(/ --> *$/, "", a)
+          settle(a); prevblank = 0; next
+        }
+        settle("-")
+      }
+
+      # Inside a fenced code block.
+      if (fence) {
+        if (line ~ /^ *$/) next
+        n = lead(line)
+        # DEFERRED: AB#858 (CR16)
+        if (n < fk) {
+          fail(doc ":" FNR ": line is indented less than the fence opened at line " fl " — ambiguous (does a list item end here?); indent it to the fence or close the fence first")
+          fence = 0
+        } else {
+          if (closes(substr(line, n + 1))) {
+            if (n <= 3) { fence = 0; prevblank = 0; next }
+            fail(doc ":" FNR ": the closer for the fence opened at line " fl " is indented 4+ spaces — ambiguous (a closer inside a list item, code at the top level); dedent it")
+          }
+          next
+        }
+      }
+
+      r = strip(line); nc = NC; n0 = lead(line)
+      if (tolower(line) ~ /<h[1-6]([^a-z0-9]|$)/)
+        fail(doc ":" FNR ": raw HTML heading tag (<h1>..<h6>) — outside the traced subset; use a column-0 # heading")
+
+      # Setext underlines.
+      # DEFERRED: AB#858 (R19)
+      d = strip_bq(line); gsub(/ /, "", d)
+      if (d ~ /^-+$/) {
+        if (!prevblank) fail(doc ":" FNR ": a line of dashes directly under text is a setext heading underline — outside the traced subset; put a blank line above a thematic break, or use a column-0 # heading")
+        prevblank = 0; next
+      }
+      if (r ~ /^=+ *$/) {
+        fail(doc ":" FNR ": a line of = signs is a setext heading underline — outside the traced subset; use a column-0 # heading")
+        prevblank = 0; next
+      }
+      if (r == "") { prevblank = 1; next }
+      prevblank = 0
+
+      # ATX headings: only at column 0.
+      hl = 0; if (match(r, /^#+/)) hl = RLENGTH
+      if (hl >= 1 && hl <= 6 && (length(r) == hl || substr(r, hl + 1, 1) == " ")) {
+        if (nc || n0) {
+          fail(doc ":" FNR ": heading-like line that is not a column-0 # heading (indented, or inside a blockquote, list item or footnote) — outside the traced subset; move it to column 0, or escape the # as \\#")
+          next
+        }
+        txt = substr(line, hl + 1)
+        sub(/^ +/, "", txt); sub(/ +$/, "", txt)
+        if (txt ~ /^#+$/) txt = ""
+        sub(/ +#+$/, "", txt)
+        heading(FNR, hl, txt); next
+      }
+
+      # Fence opener.
+      if (substr(r, 1, 3) == "```" || substr(r, 1, 3) == "~~~") {
+        c = substr(r, 1, 1); k = 0
+        while (substr(r, k + 1, 1) == c) k++
+        if (!(c == "`" && index(substr(r, k + 1), "`"))) {
+          if (nc) { fail(doc ":" FNR ": fence marker after a blockquote, list or footnote marker — outside the traced subset; open the fence on a line of its own"); next }
+          if (n0 <= 3) { fence = 1; fch = c; flen = k; fstr = substr(r, 1, k); fk = n0; fl = FNR; next }
+          # 4+ spaces: read as text, never as a fence.
+          # DEFERRED: AB#858 (R16)
+        }
+      }
+
+      # Raw HTML: only a one-line comment may start a line.
+      if (substr(r, 1, 1) == "<") {
+        if (r ~ /^<!--/ && r ~ /--> *$/ && index(substr(r, 5), "-->")) {
+          if (r ~ /^<!-- *claim:/) fail(doc ":" FNR ": claim anchor is not on the line directly after an in-scope heading")
+        } else fail(doc ":" FNR ": line starts with raw HTML — outside the traced subset (only a one-line <!-- … --> comment may start a line); reword it, or put the tag in backticks")
+      }
+    }
+
+    END {
+      if (pend) settle("-")
+      if (fence) fail(doc ":" fl ": fence opened here is never closed — every heading after it would be invisible")
+      if (!bad) {
+        for (i = 1; i <= nr; i++) if (!(rows[i] in anch)) fail(man ": row \047" rows[i] "\047 has no claim anchor in " doc)
+        if (nin == 0) fail(doc ": no in-scope heading found — the trace would pass vacuously")
+      }
+      if (!nbl) fail(man ": no @baseline lines — the reviewed per-id statuses are missing (want @baseline <status>=<id>,<id>… for each status)")
+      else {
+        for (i = 1; i <= 4; i++) if (!(STS[i] in blseen)) fail(man ": no @baseline " STS[i] "= line — every status needs one, even when it lists no id")
+        for (i = 1; i <= nr; i++) {
+          id = rows[i]
+          if (!(id in bst)) fail(man ": row \047" id "\047 (" st[id] ") is not in the reviewed @baseline — add it to the @baseline " st[id] "= line in the same change")
+          else if (bst[id] != st[id]) fail(man ": row \047" id "\047 is " st[id] " but the reviewed @baseline has it " bst[id] " — a status moved; move the id to the @baseline " st[id] "= line in the same change so the move is a reviewed diff")
+        }
+        for (b in bst) if (!(b in st)) fail(man ": @baseline lists \047" b "\047, which has no manifest row — remove it")
+      }
+      print "O\t" nin "\t" (nx + 0) "\t" (cnt["enforced"] + 0) " enforced, " (cnt["partial"] + 0) " partial, " (cnt["aspirational"] + 0) " aspirational, " (cnt["deferred"] + 0) " deferred"
+    }
+  ' "$sct_manifest" "$sct_doc" "$sct_doc")"
+  sct_rc=$?
+  if [ "$sct_rc" -ne 0 ] || ! grep -q '^O	' <<<"$sct_out"; then
+    echo "FAIL: the claim-trace parser exited $sct_rc or printed no summary — nothing it printed is trusted"
+    sct_fail=1
+  fi
+
+  # Tracked files, read once; the tree must BE a git work tree's top, or a
+  # parent repository's index would answer for it.
+  sct_tracked=""
+  if [ "$(git rev-parse --show-toplevel 2>/dev/null)" != "$(pwd -P)" ]; then
+    echo "FAIL: $ROOT is not the top of a git work tree — evidence cannot be checked as tracked"
+    sct_fail=1
+  elif ! sct_tracked="$(git -c core.quotepath=off ls-files 2>/dev/null)"; then
+    echo "FAIL: git ls-files failed — evidence cannot be checked as tracked"
+    sct_fail=1
+  fi
+
+  sct_bats=()
+  sct_bats_rows=()
+  sct_secs=()
+  sct_cited=""
+  sct_summary=""
+  while IFS= read -r sct_line; do
+    sct_kind="${sct_line%%	*}"
+    case "$sct_kind" in
+      F) echo "FAIL: ${sct_line#F	}"; sct_fail=1 ;;
+      O) IFS='	' read -r sct_kind sct_a sct_b sct_c <<<"$sct_line"
+         sct_summary="$sct_a in-scope security.md headings each trace to a manifest row with resolving evidence ($sct_c; $sct_b exempt headings besides the title; every status matches the reviewed @baseline)" ;;
+      E)
+        IFS='	' read -r sct_kind sct_a sct_b sct_c sct_d <<<"$sct_line"
+        sct_where="$sct_manifest:$sct_a: row '$sct_b' evidence"
+        if [ "$sct_c" = "S" ]; then
+          sct_secs+=("$sct_a	$sct_b	$sct_d")
+          sct_cited="$sct_cited$sct_d$sct_nl"
+          continue
+        fi
+        case "$sct_d" in
+          /*|.|..|./*|../*|*/.|*/..|*/./*|*/../*|*//*|*/)
+            echo "FAIL: $sct_where '$sct_d' is not a repo-relative path"; sct_fail=1; continue ;;
+          # DEFERRED: AB#858 (CR17)
+          "$sct_doc"|"$sct_manifest"|*.[mM][dD]|*.[mM][aA][rR][kK][dD][oO][wW][nN])
+            echo "FAIL: $sct_where '$sct_d' is the traced document, the manifest or Markdown — prose is not evidence"; sct_fail=1; continue ;;
+        esac
+        # No symlink at any segment: with no `.`/`..` segment either, the path
+        # then resolves under the repo root.
+        sct_pre=""; sct_rest="$sct_d"; sct_link=0
+        while [ -n "$sct_rest" ]; do
+          case "$sct_rest" in
+            */*) sct_pre="${sct_pre:+$sct_pre/}${sct_rest%%/*}"; sct_rest="${sct_rest#*/}" ;;
+            *)   sct_pre="${sct_pre:+$sct_pre/}$sct_rest"; sct_rest="" ;;
+          esac
+          if [ -L "$sct_pre" ]; then sct_link=1; break; fi
+        done
+        if [ "$sct_link" -eq 1 ]; then
+          echo "FAIL: $sct_where '$sct_d' is or passes through a symlink ('$sct_pre')"; sct_fail=1
+        elif [ ! -f "$sct_d" ]; then
+          echo "FAIL: $sct_where '$sct_d' does not exist"; sct_fail=1
+        elif ! sct_in "$sct_d" "$sct_tracked"; then
+          echo "FAIL: $sct_where '$sct_d' is not tracked by git"; sct_fail=1
+        else
+          case "$sct_d" in
+            *.bats) sct_bats+=("$sct_d"); sct_bats_rows+=("$sct_a	$sct_b	$sct_d") ;;
+          esac
+        fi
+        ;;
+    esac
+  done <<<"$sct_out"
+
+  # section: items. A section counts only if it is real, its code does not
+  # read the traced document or the manifest (this trace does, so it can
+  # never evidence itself), and the REQ-543 reader accepts a covered row for
+  # it.
+  if [ "${#sct_secs[@]}" -gt 0 ]; then
+    # Section bodies run from one `echo "== … =="` header to the next; only
+    # code lines count (a comment above the next header is not its code).
+    sct_docsec="$(SCT_SCAN=1 LC_ALL=C awk '
+      /^[ \t]*#/ { next }
+      /^[ \t]*echo "== .* =="$/ { cur = $0; sub(/^[ \t]*echo "== /, "", cur); sub(/ =="$/, "", cur); next }
+      cur != "" && !(cur in seen) && (index($0, "security.md") || index($0, "security-claims.manifest")) { seen[cur] = 1; print cur }
+    ' "$sct_self")"
+    sct_src=$?
+    sct_covered="$(gfc_rows "$sct_gfm" sct_cov_row)"
+    sct_crc=$?
+    if [ "$sct_src" -ne 0 ]; then
+      echo "FAIL: could not scan $sct_self for sections that read the document (awk exit $sct_src)"; sct_fail=1
+    elif [ "$sct_crc" -ne 0 ]; then
+      echo "FAIL: could not read $sct_gfm for covered falsification rows"; sct_fail=1
+    else
+      for sct_r in "${sct_secs[@]}"; do
+        IFS='	' read -r sct_a sct_b sct_d <<<"$sct_r"
+        sct_where="$sct_manifest:$sct_a: row '$sct_b' evidence 'section:$sct_d'"
+        if [ -z "$sct_d" ] || ! sct_in "$sct_d" "$VC_SECTIONS"; then
+          echo "FAIL: $sct_where is not a validate-config.sh section"; sct_fail=1
+        elif sct_in "$sct_d" "$sct_docsec"; then
+          echo "FAIL: $sct_where reads docs/security.md or the claims manifest (this trace is one such section) — a doc-reading check is not evidence"; sct_fail=1
+        elif ! sct_in "$sct_d" "$sct_covered"; then
+          echo "FAIL: $sct_where has no covered falsification row in $sct_gfm that the REQ-543 check accepts"; sct_fail=1
+        fi
+      done
+    fi
+  fi
+
+  # A cited test file that reads the traced document (or the manifest) is a
+  # doc grep, not evidence: one grep over every cited .bats file.
+  if [ "${#sct_bats[@]}" -gt 0 ]; then
+    sct_docgrep="$(grep -lF -e 'security.md' -e 'security-claims.manifest' -- "${sct_bats[@]}")"
+    sct_grc=$?
+    if [ "$sct_grc" -gt 1 ]; then
+      echo "FAIL: could not read the cited .bats evidence (grep exit $sct_grc)"; sct_fail=1
+    else
+      for sct_r in "${sct_bats_rows[@]}"; do
+        IFS='	' read -r sct_a sct_b sct_d <<<"$sct_r"
+        if sct_in "$sct_d" "$sct_docgrep"; then
+          echo "FAIL: $sct_manifest:$sct_a: row '$sct_b' evidence '$sct_d' reads docs/security.md or the claims manifest — a doc-grep test is not evidence"
+          sct_fail=1
+        fi
+      done
+    fi
+  fi
+
+  if [ "$sct_fail" -eq 0 ]; then
+    echo "ok:   $sct_summary"
+  fi
+fi
+[ "$sct_fail" -eq 0 ] || fail=1
 
 exit "$fail"

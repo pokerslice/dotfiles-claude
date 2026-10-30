@@ -186,27 +186,22 @@ section:Board config carries no credential|covered|scripts/validate-config.sh|ne
 section:Forge port: no code-host access outside scripts/forge/|covered|scripts/validate-config.sh|negative control — a synthetic 'gh pr merge' line is caught by the code-host-access scan above, confirming it has teeth
 section:Piped commands are not gated on directly (AB#544)|covered|scripts/validate-config.sh|line is caught by the pipe-mask scan
 section:Integration queue: nothing lands outside it|covered|tests/harness/integration-queue.bats|REQ-512: validate-config.sh fails when a change is landed outside the queue
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a new heading labelled (implemented) with no claim anchor fails and is named
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a setext heading (text over a dash underline) is a heading and needs an anchor
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a paragraph over a lone dash is a setext heading, not an empty list item
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: an ATX heading indented one to three spaces is a heading and needs an anchor
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a level-1 heading inside the document is in scope, not only the deeper ones
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a heading inside a blockquote or a list item is a heading and needs an anchor
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a heading between the title and the first section is in scope
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a section appended after Related at the end of the document is in scope
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: the incident-response exemption ends at the next level-2 heading
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: an exempt runbook heading that carries a strength label fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a claim anchor under an exempt heading fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a heading-like line indented four spaces fails as ambiguous
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: an underline indented four spaces under text fails as ambiguous
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a fence with an info string inside a fence does not close it, so later headings stay visible
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a line opening with inline code is not a fence, so later headings stay visible
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a fence never closed fails instead of hiding the rest of the document
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a fence opened in a blockquote and not continued there fails as ambiguous
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a line indented less than its fence fails as ambiguous
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a fence closer indented four spaces fails as ambiguous
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a fence marker inside an HTML comment does not desync the fence state
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 parse: a fence marker inside a raw HTML block fails as ambiguous
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a TAB anywhere in the document fails once, without a cascade
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a carriage return or CRLF line ending fails with an accurate message
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: another ASCII control character fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a heading-like line not at column 0 fails in every container nesting
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a setext underline of equals signs fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a line of dashes directly under text fails as a setext underline
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a line that starts with raw HTML fails unless it is a one-line comment
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a raw HTML heading tag fails anywhere outside a fence
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a fence marker after a blockquote, list or footnote marker fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a line indented less than its fence fails as ambiguous
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a fence closer indented four or more spaces fails as ambiguous
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a fence never closed fails instead of hiding the rest of the document
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: only a real fence hides lines, so headings after fence-like lines stay visible
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: every heading after the title is in scope, wherever it sits
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: the title or an exempt heading that carries a status word fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: a claim anchor under the title or an exempt heading fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a claim anchor that is not directly under an in-scope heading fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a claim anchor id that is not lower-kebab fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: two headings carrying the same claim id fail as a duplicate
@@ -216,30 +211,32 @@ section:security.md claims trace to evidence (AB#662)|covered|tests/requirements
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a manifest row id that is not lower-kebab fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a manifest row without exactly three fields fails as malformed
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 trace: a manifest row with a status outside the four fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 ratchet: a status move without editing the @baseline line fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 ratchet: a missing @baseline line fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 ratchet: a malformed or second @baseline line fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an enforced row that names no evidence fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a document with no in-scope heading fails instead of passing vacuously
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a missing claims manifest fails rather than skipping the trace
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 ratchet: a status swap that leaves every count unchanged fails until the @baseline lines move
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 ratchet: a row missing from the @baseline, or an @baseline id with no row, fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 ratchet: missing @baseline lines, or a status with none, fail
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 ratchet: a malformed @baseline line or entry, or an id listed twice, fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an enforced or partial row that names no evidence fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an enforced row with no bats test and no section fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an enforced row whose evidence path does not exist fails and names the row
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an evidence path that does not exist fails and names the row
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an absolute or parent-relative evidence path is refused even when it exists
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a tracked symlink cited as evidence is refused
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a path through a symlinked directory is refused
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a tracked symlink, or a path through a symlinked directory, is refused
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an untracked file cited as evidence is refused
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: the traced document, the manifest and Markdown are refused as evidence
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a bats file that greps docs/security.md is refused as a doc-grep test
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a section evidence item that is not a validate-config section fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: an empty section item is not a validate-config section
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a real section with no covered falsification row is not evidence
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a tree that is not the top of a git work tree fails rather than skipping the tracked check
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading labelled (implemented) whose row is partial fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading labelled (partially implemented) whose row is aspirational fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading labelled aspirational whose row is partial fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a dash-suffix deferred label whose row is aspirational fails
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: enforced and shipped in brackets read as enforced, not as unlabelled
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading whose label names two statuses fails as ambiguous
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a missing claims manifest fails rather than skipping the trace
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a document with no in-scope heading fails instead of passing vacuously
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a section item that is not a validate-config section fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a section that reads the document, this trace included, is not evidence
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 evidence: a section whose covered row the falsification-manifest reader rejects, or that has none, is not evidence
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a status word anywhere in a heading that disagrees with its row fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a negated status word fails as ambiguous
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading that names two statuses fails as ambiguous
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a non-ASCII character or entity that could hide a status word fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a parser that exits without its summary, or non-zero, fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: git ls-files failing fails rather than skipping the tracked check
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: an unreadable cited bats file fails rather than passing the doc-grep check
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a section scan or falsification-manifest read that fails is a FAIL
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 full run: a tree that is not the top of a git work tree fails rather than skipping the tracked check
 
 # --- the meta-check itself (REQ-543 recursion) — covered by its own embedded
 # self-tests: the checker function (gate_falsification_check) is exercised
