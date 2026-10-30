@@ -19,22 +19,28 @@
 # THE DOCUMENT IS READ AS A STRICT SUBSET OF MARKDOWN, not rendered: the gate
 # fails on anything outside the subset rather than guess how GitHub renders
 # it. In short (the validate-config.sh section header is normative):
-#   - no TAB, CR or other ASCII control character anywhere;
+#   - no NUL byte, TAB, CR or other ASCII control character anywhere, and no
+#     UTF-8 byte-order mark at the start of the file;
 #   - the only heading is an ATX heading at column 0. A line that, once any
 #     mix of leading spaces, `>` markers, list markers (`-`, `*`, `+`, `N.`,
 #     `N)`) and footnote prefixes `[^x]:` is stripped, still looks like an ATX
-#     heading fails; so does a line of `=`, a line of `-` directly under text
-#     (a `-` line after a blank line is a thematic break), and an `<h1>`..`<h6>`
-#     tag anywhere outside a fence;
+#     heading fails; so does a line of `=`, a line of `-` directly under text,
+#     and an `<h1>`..`<h6>` tag anywhere outside a fence. A `-` line passes
+#     only after a blank line, and a blank line holds nothing but spaces and
+#     `>`;
+#   - a line holding only an empty list item (`*`, `+`, `N.`, `N)`, also after
+#     `>` or spaces) or a bare footnote prefix `[^x]:` fails: it is paragraph
+#     text, not a blank line;
 #   - outside a fence, a line that starts with `<` (after the same stripping)
 #     fails unless it is a one-line `<!-- … -->` comment;
 #   - a fence opens on ``` or ~~~ at 0-3 spaces with no container marker on
 #     its line, and must close (at 0-3 spaces) before EOF; a fence line after
-#     a `>` or list marker, a less-indented line inside a fence and a closer
-#     indented 4+ spaces fail. A fence marker indented 4+ spaces is text.
+#     a `>` or list marker, a less-indented line inside a fence, a closer
+#     indented 4+ spaces and, outside a fence, any fence marker indented 4+
+#     spaces fail.
 # Some legal Markdown fails (a top-level fence opened at 1-3 spaces with
-# less-indented content; a fence nested 4+ spaces deep in a list whose content
-# looks like a heading) — fail-closed by design, tracked in AB#858.
+# less-indented content; a fence nested 4+ spaces deep in a list item, which
+# fails at its opener) — fail-closed by design, tracked in AB#858.
 #
 # FORMAT (pipe-separated, exactly 3 fields; blank lines and '#' comments are
 # ignored):
@@ -81,13 +87,17 @@
 #                 tests/gate-falsification.manifest that the REQ-543 check
 #                 accepts as valid.
 #
-# STATUS WORDS IN HEADINGS must agree with the row. Before matching, inline
-# HTML tags, link targets, backslashes and `*`, `_`, `` ` ``, `~` are removed
-# and character entities are decoded; a heading that still holds a non-ASCII
-# character (other than en/em dashes, curly quotes, ellipsis, arrows and
-# middle dots) or a non-ASCII entity fails, because a homoglyph or invisible
-# character could hide a status word. Status words then count ANYWHERE in the
-# heading, case-insensitive, whole words:
+# NO INLINE MARKUP IN HEADINGS: a heading (in scope, exempt or the title) that
+# holds any of < > [ ] & \ ` * _ ~ ! fails. Tags, comments, links and their
+# titles, reference links, images (a status badge), entities, escapes,
+# emphasis and code spans can hide a status word or render one the plain text
+# does not hold, so headings are plain text and are read as written.
+#
+# STATUS WORDS IN HEADINGS must agree with the row. A heading that holds a
+# non-ASCII character (other than en/em dashes, curly quotes, ellipsis, arrows
+# and middle dots) fails, because a homoglyph or invisible character could
+# hide a status word. Status words count ANYWHERE in the heading,
+# case-insensitive, whole words:
 #   enforced / enforces / enforcing / implemented / shipped / ships / active /
 #   live / complete / completed / enabled / deployed / operational /
 #   "in place" / "in force" / "in effect"                       ⇒ enforced

@@ -44,10 +44,14 @@ reads this file as a strict subset of Markdown, not as a full Markdown
 renderer, and fails on anything outside it: the only heading is a `#` heading
 at column 0 (a heading-like line that is indented or sits in a blockquote, list
 item or footnote fails, and so do setext underlines and raw HTML heading tags);
-no tab, carriage return or other control character; no line that starts with
-raw HTML other than a one-line `<!-- … -->` comment; and code fences only at
-0-3 spaces of indent, outside any container, closed before the end of the
-file. The full rules are in the
+a heading holds no inline markup (none of `<`, `>`, `[`, `]`, `&`, `\`,
+backtick, `*`, `_`, `~`, `!`); a blank line holds only spaces and `>`, and a
+line holding only an empty list item or footnote marker fails; no NUL, tab,
+carriage return or other control character, and no byte-order mark; no line
+that starts with raw HTML other than a one-line `<!-- … -->` comment; and code
+fences only at 0-3 spaces of indent, outside any container, closed before the
+end of the file (any fence marker indented 4 or more spaces fails). The full
+rules are in the
 [manifest header](security-claims.manifest). The check proves each claim names
 real evidence; whether that evidence fits the claim is still a review
 judgement.

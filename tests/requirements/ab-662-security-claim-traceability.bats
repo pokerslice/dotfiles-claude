@@ -235,10 +235,10 @@ full_run() {
 @test "AB662 seam control: honest headings, fences and comments inside the subset pass" {
   local h
   # Status words that agree with the row, wherever they sit; a range is not a
-  # label; an escaped entity is not decoded twice; "partially" absorbs its verb.
+  # label; "partially" absorbs its verb.
   for h in 'Signed releases (partially implemented)|partial' 'Signed releases: partly shipped|partial' \
            'Release provenance (Enforced)|enforced' 'Signed releases R1–R9 scope|deferred' \
-           'Signed releases &amp;#101; — target state (aspirational)|aspirational' \
+           'Signed releases — target state (aspirational)|aspirational' \
            'Signed releases (deferred, AB#1)|deferred' 'Signed releases|aspirational'; do
     claim_shape "${h%|*}" "${h##*|}"
     seam_passes "$h"
@@ -324,6 +324,23 @@ full_run() {
     doc_shape "$s"
     seam_fails_with "$s" 'a line of dashes directly under text is a setext heading underline'
   done
+  # A line holding only an empty list item or a footnote prefix is paragraph
+  # text, not a blank line, so the dashes under it are still an underline.
+  for s in $'Signed\n*\n---' $'Signed\n+\n---' $'Signed\n1.\n---' $'Signed\n2)\n---' \
+           $'> Signed\n> *\n> ---' $'- Signed\n  *\n  ---' $'Signed\n*\n-' $'Signed\n[^1]:\n---'; do
+    doc_shape "$s"
+    seam_fails_with "$s" 'a line of dashes directly under text is a setext heading underline'
+  done
+}
+
+# @falsifies section:security.md claims trace to evidence (AB#662)
+@test "AB662 subset: a line holding only an empty list item or a bare footnote prefix fails" {
+  local s
+  for s in '*' '+' '1.' '2)' '* ' '> *' '  *' '- *' '> 1.' '[^1]:' '[^1]: ' \
+           $'Signed\n*\n---' $'> Signed\n> *\n> ---' $'- Signed\n  *\n  ---' $'Signed\n[^1]:\n---'; do
+    doc_shape "$s"
+    seam_fails_with "$s" 'a line holding only an empty list item or a bare footnote prefix'
+  done
 }
 
 # --- the subset: raw HTML ----------------------------------------------------
@@ -375,6 +392,20 @@ full_run() {
   for s in $'   ```\n   code\n     ```\n   ```' $'```\nfoo\n    ```\n```' $'- a\n\n  ~~~\n  x\n      ~~~\n  ~~~'; do
     doc_shape "$s"
     seam_fails_with "$s" 'is indented 4+ spaces — ambiguous'
+  done
+}
+
+# @falsifies section:security.md claims trace to evidence (AB#662)
+@test "AB662 fences: a fence marker indented four or more spaces outside a fence fails as ambiguous" {
+  local s
+  # The two list-item shapes: CommonMark opens a fence at the 4+ marker, so a
+  # gate that read it as text would open a phantom fence on the next marker
+  # and hide the real heading inside it.
+  for s in $'1. a\n     ~~~\n   ```\n   ~~~\n     ## New control (implemented)\n   ```' \
+           $'- a\n\n    ```\n  ```\n  ## OpenSSF Scorecard (implemented)\n  ```\n    ```' \
+           $'    ```\n    code\n    ```' '     ~~~sh' $'- a\n\n    ~~~\n    x\n    ~~~'; do
+    doc_shape "$s"
+    seam_fails_with "$s" 'fence marker indented 4+ spaces — ambiguous'
   done
 }
 
@@ -681,14 +712,6 @@ OpenSSF Scorecard: implemented|enforced|deferred
 Signed releases -- implemented|enforced|deferred
 Signed releases R1–R9 implemented scope|enforced|deferred
 Enforced approval for releases|enforced|partial
-Signed releases [shipped]|enforced|aspirational
-Signed releases (impl&#101;mented)|enforced|deferred
-Signed releases (impl&#x65;mented)|enforced|deferred
-Signed releases (i\*\*mple\*\*mented)|enforced|deferred
-Signed releases (impl<b></b>emented)|enforced|deferred
-Signed releases ([impl](https://x)emented)|enforced|deferred
-Signed releases ([impl][r]emented)|enforced|deferred
-Signed releases (`implemented`)|enforced|deferred
 Signed releases (active)|enforced|aspirational
 Signed releases (live)|enforced|aspirational
 Signed releases (complete)|enforced|aspirational
@@ -731,7 +754,7 @@ EOF
 }
 
 # @falsifies section:security.md claims trace to evidence (AB#662)
-@test "AB662 labels: a non-ASCII character or entity that could hide a status word fails" {
+@test "AB662 labels: a non-ASCII character that could hide a status word fails" {
   local h
   while IFS='|' read -r h what; do
     claim_shape "$h" deferred
@@ -740,11 +763,76 @@ EOF
 Signed releases (impl$(printf '\342\200\213')emented)|a non-ASCII character
 Signed releases (impl$(printf '\302\255')emented)|a non-ASCII character
 Signed releases (impl$(printf '\320\265')mented)|a non-ASCII character
-Signed releases (impl&#8203;emented)|the character entity &#8203;
-Signed releases (impl&shy;emented)|the character entity &shy;
-Signed releases (impl&#x200b;emented)|the character entity &#x200b;
-Signed releases (impl&eacute;mented)|the character entity &eacute;
 EOF
+}
+
+# @falsifies section:security.md claims trace to evidence (AB#662)
+@test "AB662 labels: a heading holding an inline-markup character fails, whatever it hides" {
+  local h want="contains the inline-markup character '"
+  # Tags, comments, link titles, reference links, a badge image, entities,
+  # escapes, emphasis and code spans: each can hide a status word from a
+  # plain-text reading or render one, so the character alone fails.
+  while IFS= read -r h; do
+    claim_shape "$h" deferred
+    seam_fails_with "$h" "heading \"$h\" $want"
+  done <<'EOF'
+Signed releases (impl<b></b>emented)
+Size limits (< 1 MB, enforced >)
+Signed releases (impl<span title=">">emented)
+Signed releases (impl<!-- > -->emented)
+Signed releases ([impl](x "a)b")emented)
+Signed releases ([impl](x(y))emented)
+Signed releases ([impl][r]emented)
+Signed releases ([impl]emented)
+Signed releases [partial][enforced]
+Signed releases [shipped]
+OpenSSF Scorecard ![](https://img.shields.io/badge/status-implemented-green)
+Signed releases (impl&#101;mented)
+Signed releases (impl&#x65;mented)
+Signed releases (impl&#8203;emented)
+Signed releases (impl&shy;emented)
+Signed releases (impl&eacute;mented)
+Signed releases &amp; provenance
+Signed releases (i\*\*mple\*\*mented)
+Sandbox en\&#102;orced
+Signed releases (*implemented*)
+Signed releases (__implemented__)
+Signed releases (~~deferred~~ implemented)
+Signed releases (`implemented`)
+Signed releases, done!
+EOF
+  claim_shape 'Size limits (< 1 MB)' partial
+  seam_fails_with 'leftmost character' "heading \"Size limits (< 1 MB)\" ${want}<'"
+  # The title and an exempt heading are held to the same rule.
+  reset; replace_row "$DOC" '### Detection signals' '### Detection signals <b>live</b>'
+  seam_fails_with 'exempt heading' "exempt heading \"Detection signals <b>live</b>\" ${want}<'"
+  reset; replace_row "$DOC" '# Security model' '# Security model *shipped*'
+  seam_fails_with 'title' "the title \"Security model *shipped*\" ${want}*'"
+}
+
+# @falsifies section:security.md claims trace to evidence (AB#662)
+@test "AB662 subset: a NUL byte fails before the parser runs, and a NUL count that cannot run fails" {
+  reset; printf '\n## Sandbox\000 enforced\n' >>"$DOC"
+  seam_fails_with 'NUL in a heading' 'docs/security.md: NUL byte (1 in the document) — outside the traced subset'
+  reset; printf 'Prose\000 and \000 more.\n' >>"$DOC"
+  seam_fails_with 'NUL in prose' 'docs/security.md: NUL byte (2 in the document) — outside the traced subset'
+  refute_line_matching '^ok:' "$output"
+  local t
+  for t in tr wc; do
+    reset; SHIM=""
+    # shellcheck disable=SC2016  # shim body, expanded by the shim
+    shim "$t" 'case " $* " in *" -dc "*|" -c ") exit 1 ;; esac'
+    seam_fails_with "$t fails" 'could not count NUL bytes in docs/security.md (tr or wc failed)'
+  done
+}
+
+# @falsifies section:security.md claims trace to evidence (AB#662)
+@test "AB662 subset: a UTF-8 byte-order mark at the start of the document fails" {
+  reset; { printf '\357\273\277'; cat "$ORIG/doc"; } >"$DOC"
+  seam_fails_with 'BOM before the title' 'docs/security.md:1: UTF-8 byte-order mark at the start of the file — outside the traced subset'
+  refute_line_matching 'has no claim anchor' "$output"
+  reset; { printf '\357\273\277## Signed releases (implemented)\n\n'; cat "$ORIG/doc"; } >"$DOC"
+  seam_fails_with 'BOM before a heading' 'UTF-8 byte-order mark at the start of the file'
 }
 
 # --- a helper that fails is a FAIL ---------------------------------------------
@@ -769,6 +857,9 @@ EOF
 
 # @falsifies section:security.md claims trace to evidence (AB#662)
 @test "AB662 fail-closed: an unreadable cited bats file fails rather than passing the doc-grep check" {
+  # Running as root defeats the permission bit; skip rather than assert
+  # something the environment cannot produce (governance-profile.bats).
+  if [ "$(id -u)" -eq 0 ]; then skip 'running as root defeats chmod 000'; fi
   chmod 000 "$FX/tests/harness/lint-shell.bats"
   seam_fails_with 'unreadable bats' 'could not read the cited .bats evidence (grep exit 2)'
 }
@@ -779,6 +870,7 @@ EOF
   shim awk '[ -n "${SCT_SCAN:-}" ] && exit 2'
   seam_fails_with 'scan' 'could not scan scripts/validate-config.sh for sections that read the document (awk exit 2)'
   SHIM=""
+  if [ "$(id -u)" -eq 0 ]; then skip 'running as root defeats chmod 000'; fi
   chmod 000 "$GFM"
   seam_fails_with 'unreadable falsification manifest' 'could not read tests/gate-falsification.manifest for covered falsification rows'
 }

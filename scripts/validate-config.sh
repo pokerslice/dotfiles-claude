@@ -3495,18 +3495,30 @@ fi
 # review rounds found a new heading shape the emulation missed each time), the
 # gate accepts only a subset of Markdown that docs/security.md already fits,
 # and FAILS on anything outside it. It is deliberately stricter than GitHub:
-#   - bytes: no TAB, no CR (so no CRLF) and no other ASCII control character
-#     anywhere in the document — a tab's width decides what is a heading;
+#   - bytes: no NUL byte (counted in bash before awk runs, since awk cuts a
+#     line at a NUL and would never see what follows it), no TAB, no CR (so
+#     no CRLF), no other ASCII control character anywhere in the document,
+#     and no UTF-8 byte-order mark at its start (a renderer that skips the BOM
+#     reads line 1 as a heading the gate would not) — a tab's width decides
+#     what is a heading;
 #   - headings: the only heading is an ATX heading at COLUMN 0 (`#`..`######`
 #     then a space or end of line). Each line outside a fence is stripped of
 #     container prefixes in one loop — any mix and order of leading spaces,
 #     `>` markers, list markers (`-`, `*`, `+`, `N.`, `N)`) and a footnote
 #     prefix `[^x]:`, until nothing more strips; if what is left still looks
 #     like an ATX heading, the line FAILS as a heading that is not at column 0;
+#   - blank lines: a line is blank only if it holds nothing but spaces and
+#     `>`. A line that holds only container markers — an empty list item
+#     (`*`, `+`, `N.`, `N)`, also after `>` or spaces) or a bare footnote
+#     prefix `[^x]:` — FAILS: CommonMark reads it as paragraph text, not as a
+#     blank line, so a line of dashes under it would be a heading underline;
 #   - setext: a line of `=` (after the same stripping) FAILS; a line of only
-#     `-` (after leading spaces and `>`, ignoring inner spaces) is a thematic
-#     break when the line above it is blank, and otherwise FAILS as a setext
-#     underline. No paragraph text is kept, so the cost is linear;
+#     `-` (after leading spaces and `>`, ignoring inner spaces) passes when the
+#     line above it is blank as defined above (a thematic break, or with fewer
+#     than three dashes an empty list item), and otherwise FAILS as a setext
+#     underline. No paragraph text is kept, so the cost is linear in the
+#     document — except for one line holding a long chain of footnote
+#     prefixes, which strip() removes one copy at a time (see its breadcrumb);
 #   - raw HTML: outside a fence, a line whose stripped remainder starts with
 #     `<` FAILS unless it is a one-line `<!-- … -->` comment (a claim anchor is
 #     one); `<h1`..`<h6` (any case) FAILS anywhere on a line outside a fence;
@@ -3516,12 +3528,13 @@ fi
 #     indented less than the opener FAILS (did a list item end?); a closing
 #     run (same character, at least as long, nothing after it) at 0-3 spaces
 #     closes it, and one at 4+ spaces FAILS; a fence still open at EOF FAILS.
-#     A fence marker after a container prefix (`> ```, `- ```) FAILS. A fence
-#     marker indented 4+ spaces is read as text, never as a fence.
+#     A fence marker after a container prefix (`> ```, `- ```) FAILS, and so
+#     does a fence marker indented 4+ spaces outside a fence: inside a list
+#     item it can open a real fence the gate would not track.
 #     Known false FAILs on legal Markdown, kept because they fail closed: a
-#     top-level fence opened at 1-3 spaces with less-indented content, and a
-#     fence nested 4+ spaces deep in a list whose content looks like a
-#     heading.
+#     top-level fence opened at 1-3 spaces with less-indented content, and
+#     any fence marker indented 4+ spaces (a fence nested in a list item, or
+#     a line of an indented code block).
 #
 # THIS SECTION FAILS ON:
 #   - anything outside the subset above;
@@ -3546,12 +3559,15 @@ fi
 #     (this trace is one such section: it cannot evidence itself), with a
 #     `section:<name>|covered|` row in tests/gate-falsification.manifest that
 #     the REQ-543 reader (gfc_rows + gfc_check_row) accepts as valid;
-#   - a heading whose status words disagree with its row. Before matching,
-#     inline HTML tags, link targets, backslashes and `*`, `_`, `` ` ``, `~`
-#     are removed and character entities decoded; a heading that still holds a
-#     non-ASCII character (beyond en/em dashes, curly quotes, ellipsis, arrows
-#     and middle dots) or an entity outside the ASCII range FAILS, because a
-#     homoglyph or an invisible character could hide a status word. Status
+#   - a heading (in scope, exempt or the title) that holds any of the
+#     characters < > [ ] & \ ` * _ ~ ! — inline markup (HTML tags and
+#     comments, links and their titles, reference links, images such as a
+#     status badge, entities, escapes, emphasis, code spans) can hide a status
+#     word or render one the plain text does not hold, so a heading uses none;
+#   - a heading whose status words disagree with its row. A heading that holds
+#     a non-ASCII character (beyond en/em dashes, curly quotes, ellipsis,
+#     arrows and middle dots) FAILS, because a homoglyph or an invisible
+#     character could hide a status word. Status
 #     words are then matched ANYWHERE in the heading, as whole words,
 #     case-insensitive: enforced / enforces / enforcing / implemented /
 #     shipped / ships / active / live / complete / completed / enabled /
@@ -3587,13 +3603,29 @@ sct_cov_row() {
   case "$1" in section:*) ;; *) return 0 ;; esac
   [ "$2" = covered ] || return 0
   sct_in "${1#section:}" "$sct_cited" || return 0
+  # DEFERRED: AB#858 (SR-18, CR26)
   if gfc_check_row "$FALSIFICATION_BASELINE" "$@" >/dev/null; then
     printf '%s\n' "${1#section:}"
   fi
   return 0
 }
+# NUL bytes are counted here, before awk: awk cuts a line at a NUL, so text
+# after one would never be judged. `tr -dc` keeps only the NULs and `wc -c`
+# reads to the end (no reader that exits early, so no SIGPIPE); with pipefail
+# a failure of either one fails the assignment.
+sct_nuls=""
+if [ -f "$sct_doc" ]; then
+  sct_nuls="$(LC_ALL=C tr -dc '\000' <"$sct_doc" | wc -c)" || sct_nuls="?"
+  sct_nuls="${sct_nuls//[[:space:]]/}"
+fi
 if [ ! -f "$sct_doc" ] || [ ! -f "$sct_manifest" ] || [ ! -f "$sct_gfm" ]; then
   echo "FAIL: $sct_doc, $sct_manifest and $sct_gfm must all exist for the claim trace"
+  sct_fail=1
+elif [ "$sct_nuls" != 0 ]; then
+  case "$sct_nuls" in
+    ''|*[!0-9]*) echo "FAIL: could not count NUL bytes in $sct_doc (tr or wc failed) — the claim trace cannot run" ;;
+    *) echo "FAIL: $sct_doc: NUL byte ($sct_nuls in the document) — outside the traced subset: awk would cut the line at it and never judge what follows; remove it" ;;
+  esac
   sct_fail=1
 else
   # One awk pass over the manifest, then two over the document (bytes first,
@@ -3614,6 +3646,7 @@ else
     # (-, *, +, N. or N), then a space or the end of the line) or a footnote
     # prefix [^x]:, in any mix and order, until nothing more strips. NC is
     # non-zero when it removed a marker, not only spaces.
+    # DEFERRED: AB#858 (SR-19)
     function strip(s,   p) {
       NC = 0
       while (1) {
@@ -3636,40 +3669,26 @@ else
       return r ~ /^ *$/
     }
     # Status words of a heading. Returns "", one of the four statuses, or
-    # "!two <a> <b>", "!neg <words>", "!char <what>".
-    function label_class(txt,   s, out, p, q, e, v, i, n, w, k, c, cls, neg, seen) {
+    # "!two <a> <b>", "!neg <words>", "!char <what>", "!mark <character>".
+    function label_class(txt,   s, p, q, i, n, w, k, c, cls, neg, seen) {
       s = txt
-      gsub(/<[^>]*>/, "", s)
-      while ((p = index(s, "](")) > 0) { q = index(substr(s, p + 2), ")"); if (!q) break; s = substr(s, 1, p - 1) substr(s, p + 2 + q) }
-      while ((p = index(s, "][")) > 0) { q = index(substr(s, p + 2), "]"); if (!q) break; s = substr(s, 1, p - 1) substr(s, p + 2 + q) }
-      out = ""
-      while (match(s, /&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/)) {
-        e = substr(s, RSTART + 1, RLENGTH - 2); out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH)
-        v = -1
-        if (e ~ /^#[xX]/) { v = 0; for (i = 3; i <= length(e) && v < 1114112; i++) v = v * 16 + index("0123456789abcdef", tolower(substr(e, i, 1))) - 1 }
-        else if (e ~ /^#/) { v = (length(e) > 8) ? 1114112 : substr(e, 2) + 0 }
-        else if (e == "amp") v = 38
-        else if (e == "lt") v = 60
-        else if (e == "gt") v = 62
-        else if (e == "quot") v = 34
-        else if (e == "apos") v = 39
-        else if (e == "nbsp") v = 160
-        if (v == 160) v = 32
-        if (v < 32 || v > 126) return "!char the character entity &" e ";"
-        out = out sprintf("%c", v)
-      }
-      s = out s
+      # No inline markup at all (MARK): then nothing needs decoding or
+      # stripping before the words are read. Reports the leftmost one.
+      # DEFERRED: AB#858 (CR28)
+      p = 0
+      for (i = 1; i <= length(MARK); i++) if ((q = index(s, substr(MARK, i, 1))) && (!p || q < p)) p = q
+      if (p) return "!mark " substr(s, p, 1)
       gsub(/\342\200\223|\342\200\224|\342\200\246|\342\206\222|\342\206\220|\302\267|\302\240/, " ", s)
       gsub(/\342\200\230|\342\200\231/, "\047", s)
       gsub(/\342\200\234|\342\200\235/, "\"", s)
       if (s ~ /[\200-\377]/) return "!char a non-ASCII character"
-      gsub(/\\/, "", s); gsub(/[*_`~]/, "", s)
       s = tolower(s)
       gsub(/n\047t/, " not", s)
       gsub(/[^a-z]+/, " ", s)
       n = split(s, w, " "); cls = ""; neg = ""; split("", seen)
       for (i = 1; i <= n; i++) {
         k = w[i]; c = ""
+        # DEFERRED: AB#858 (CR24)
         if (k in NEG) { if (neg == "") neg = k; continue }
         if (k == "partial" || k == "partially" || k == "partly") { c = "partial"; if (i < n && (w[i + 1] in ENF)) i++ }
         else if (k == "in" && i < n && (w[i + 1] == "place" || w[i + 1] == "force" || w[i + 1] == "effect")) { c = "enforced"; k = k " " w[i + 1]; i++ }
@@ -3681,6 +3700,10 @@ else
         if (!(c in seen)) { seen[c] = 1; cls = (cls == "" ? c : cls " " c) }
       }
       return (cls ~ / /) ? "!two " cls : cls
+    }
+    # The tail of the FAIL for a heading that holds markup character C.
+    function markmsg(c) {
+      return " contains the inline-markup character \047" c "\047 — a heading may use none of " MARKS " (tags, comments, links, images, entities, escapes, emphasis and code spans can hide a status word or show one the text does not hold); reword it in plain text"
     }
     # A heading was recognised at line L: classify it (title, exempt, in
     # scope) and hold it until the next line says whether it is anchored.
@@ -3700,7 +3723,8 @@ else
       pend = 0
       cls = label_class(ph_t); where = doc ":" ph_l ": "
       if (ph_k != "H") {
-        if (cls ~ /^!char/) fail(where (ph_k == "T" ? "the title" : "exempt heading") " \"" ph_t "\" contains " substr(cls, 7) " — headings are matched in plain ASCII (dashes, curly quotes, ellipsis, arrows aside); spell it in ASCII")
+        if (cls ~ /^!mark/) fail(where (ph_k == "T" ? "the title" : "exempt heading") " \"" ph_t "\"" markmsg(substr(cls, 7)))
+        else if (cls ~ /^!char/) fail(where (ph_k == "T" ? "the title" : "exempt heading") " \"" ph_t "\" contains " substr(cls, 7) " — headings are matched in plain ASCII (dashes, curly quotes, ellipsis, arrows aside); spell it in ASCII")
         else if (cls != "") fail(where (ph_k == "T" ? "the title" : "exempt heading") " \"" ph_t "\" carries a status word — an exempt heading makes no claim")
         if (id != "-") fail(where "claim anchor under " (ph_k == "T" ? "the title" : "an exempt heading") " (\"" ph_t "\") — exempt headings are not traced")
         if (ph_k == "X") nx++
@@ -3712,7 +3736,8 @@ else
       if (id in anch) { fail(where "duplicate claim id \047" id "\047 (heading \"" ph_t "\")"); return }
       anch[id] = ph_l
       if (!(id in st)) { fail(where "claim anchor \047" id "\047 has no row in " man); return }
-      if (cls ~ /^!char/) fail(where "heading \"" ph_t "\" contains " substr(cls, 7) " — status words are matched in plain ASCII, and a homoglyph or invisible character could hide one; spell it in ASCII")
+      if (cls ~ /^!mark/) fail(where "heading \"" ph_t "\"" markmsg(substr(cls, 7)))
+      else if (cls ~ /^!char/) fail(where "heading \"" ph_t "\" contains " substr(cls, 7) " — status words are matched in plain ASCII, and a homoglyph or invisible character could hide one; spell it in ASCII")
       else if (cls ~ /^!neg/) fail(where "heading \"" ph_t "\" negates a status word (" substr(cls, 6) ") — ambiguous; name the status positively (aspirational, deferred, partial)")
       else if (cls ~ /^!two/) fail(where "heading \"" ph_t "\" names two statuses (" substr(cls, 6) ") — ambiguous")
       else if (cls != "" && cls != st[id]) fail(where "heading \"" ph_t "\" is labelled " cls " but its row \047" id "\047 is " st[id])
@@ -3724,6 +3749,8 @@ else
       split("not never no non nor none neither", t, " ")
       for (i in t) NEG[t[i]] = 1
       split("enforced partial aspirational deferred", STS, " ")
+      MARK = "<>[]&\\`*_~!"; MARKS = ""
+      for (i = 1; i <= length(MARK); i++) MARKS = MARKS (i > 1 ? " " : "") substr(MARK, i, 1)
       prevblank = 1
     }
 
@@ -3777,6 +3804,7 @@ else
     # ---- the document, pass 1: bytes ---------------------------------------
     FILENAME == doc && FNR == 1 { dp++ }
     FILENAME == doc && dp == 1 {
+      if (FNR == 1 && substr($0, 1, 3) == "\357\273\277") bom = 1
       if (index($0, "\t")) { if (!ntab++) ftab = FNR }
       if (index($0, "\r")) { if (!ncr++) fcr = FNR }
       if ($0 ~ /[\001-\010\013\014\016-\037\177]/) { if (!nctl++) fctl = FNR }
@@ -3788,7 +3816,8 @@ else
       if (ntab) fail(doc ":" ftab ": TAB character (on " ntab " line(s), the first here) — outside the traced subset: a tab\047s width decides what renders as a heading; use spaces")
       if (ncr) fail(doc ":" fcr ": carriage return (on " ncr " line(s), the first here) — CR or CRLF line endings are outside the traced subset; save the file with LF line endings")
       if (nctl) fail(doc ":" fctl ": ASCII control character (on " nctl " line(s), the first here) — outside the traced subset; remove it")
-      bad = (ntab || ncr || nctl)
+      if (bom) fail(doc ":1: UTF-8 byte-order mark at the start of the file — outside the traced subset: a renderer that skips it reads line 1 as a heading the gate would not; save the file without a BOM")
+      bad = (ntab || ncr || nctl || bom)
       if (bad) fail(doc ": not traced further until it is inside the subset")
     }
     FILENAME == doc {
@@ -3834,7 +3863,14 @@ else
         fail(doc ":" FNR ": a line of = signs is a setext heading underline — outside the traced subset; use a column-0 # heading")
         prevblank = 0; next
       }
-      if (r == "") { prevblank = 1; next }
+      # Blank means spaces and `>` only. A line of nothing but container
+      # markers is paragraph text to CommonMark (an empty list item cannot
+      # interrupt a paragraph), so a dash line under it would be an underline.
+      if (r == "") {
+        if (strip_bq(line) == "") { prevblank = 1; next }
+        fail(doc ":" FNR ": a line holding only an empty list item or a bare footnote prefix (*, +, -, N., N) or [^x]:) — outside the traced subset: it is not a blank line, and a line of dashes under it would be a heading underline; give the item text, or remove it")
+        prevblank = 0; next
+      }
       prevblank = 0
 
       # ATX headings: only at column 0.
@@ -3858,8 +3894,14 @@ else
         if (!(c == "`" && index(substr(r, k + 1), "`"))) {
           if (nc) { fail(doc ":" FNR ": fence marker after a blockquote, list or footnote marker — outside the traced subset; open the fence on a line of its own"); next }
           if (n0 <= 3) { fence = 1; fch = c; flen = k; fstr = substr(r, 1, k); fk = n0; fl = FNR; next }
-          # 4+ spaces: read as text, never as a fence.
+          # 4+ spaces: inside a list item this can open a real fence, which
+          # the gate would not track (its content could then open a phantom
+          # fence here that hides a real heading). A fence nested in a list
+          # item therefore fails at its opener; tracking list-item offsets to
+          # accept it is the deferred part.
           # DEFERRED: AB#858 (R16)
+          fail(doc ":" FNR ": fence marker indented 4+ spaces — ambiguous (a fence inside a list item, or a line of indented code); outside the traced subset: open fences at 0-3 spaces outside any list item")
+          next
         }
       }
 
@@ -3966,6 +4008,7 @@ else
   if [ "${#sct_secs[@]}" -gt 0 ]; then
     # Section bodies run from one `echo "== … =="` header to the next; only
     # code lines count (a comment above the next header is not its code).
+    # DEFERRED: AB#858 (CR25, CR27)
     sct_docsec="$(SCT_SCAN=1 LC_ALL=C awk '
       /^[ \t]*#/ { next }
       /^[ \t]*echo "== .* =="$/ { cur = $0; sub(/^[ \t]*echo "== /, "", cur); sub(/ =="$/, "", cur); next }

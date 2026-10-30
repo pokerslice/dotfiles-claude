@@ -189,14 +189,18 @@ section:Integration queue: nothing lands outside it|covered|tests/harness/integr
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a TAB anywhere in the document fails once, without a cascade
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a carriage return or CRLF line ending fails with an accurate message
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: another ASCII control character fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a NUL byte fails before the parser runs, and a NUL count that cannot run fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a UTF-8 byte-order mark at the start of the document fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a heading-like line not at column 0 fails in every container nesting
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a setext underline of equals signs fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a line of dashes directly under text fails as a setext underline
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a line holding only an empty list item or a bare footnote prefix fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a line that starts with raw HTML fails unless it is a one-line comment
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 subset: a raw HTML heading tag fails anywhere outside a fence
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a fence marker after a blockquote, list or footnote marker fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a line indented less than its fence fails as ambiguous
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a fence closer indented four or more spaces fails as ambiguous
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a fence marker indented four or more spaces outside a fence fails as ambiguous
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: a fence never closed fails instead of hiding the rest of the document
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fences: only a real fence hides lines, so headings after fence-like lines stay visible
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 scope: every heading after the title is in scope, wherever it sits
@@ -231,7 +235,8 @@ section:security.md claims trace to evidence (AB#662)|covered|tests/requirements
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a status word anywhere in a heading that disagrees with its row fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a negated status word fails as ambiguous
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading that names two statuses fails as ambiguous
-section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a non-ASCII character or entity that could hide a status word fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a non-ASCII character that could hide a status word fails
+section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 labels: a heading holding an inline-markup character fails, whatever it hides
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: a parser that exits without its summary, or non-zero, fails
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: git ls-files failing fails rather than skipping the tracked check
 section:security.md claims trace to evidence (AB#662)|covered|tests/requirements/ab-662-security-claim-traceability.bats|AB662 fail-closed: an unreadable cited bats file fails rather than passing the doc-grep check
