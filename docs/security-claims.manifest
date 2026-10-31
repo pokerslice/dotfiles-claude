@@ -1,0 +1,192 @@
+# docs/security-claims.manifest — AB#662
+#
+# Every control heading in docs/security.md traces here. The document promises
+# to describe each control at the strength the shipped default enforces; this
+# file is where that promise is checked, at HEADING level (never by scanning
+# sentence wording), by the "security.md claims trace to evidence (AB#662)"
+# section of scripts/validate-config.sh. That section's header comment is the
+# normative statement of every rule below.
+#
+# SCOPE: every heading of docs/security.md after its `# ` title, to the end of
+# the file. EXEMPT, and only these: the first `## Incident response…` section
+# with its children (up to the next heading of level 1 or 2) and the first
+# `## Related` heading. A heading after them is in scope again. An exempt
+# heading, and the title, carry no claim anchor and no status word.
+# Each in-scope heading carries
+#   <!-- claim: <id> -->
+# on the line directly after it, and that id has exactly one row here.
+#
+# THE DOCUMENT IS READ AS A STRICT SUBSET OF MARKDOWN, not rendered: the gate
+# fails on anything outside the subset rather than guess how GitHub renders
+# it. In short (the validate-config.sh section header is normative):
+#   - no NUL byte, TAB, CR or other ASCII control character anywhere, and no
+#     UTF-8 byte-order mark at the start of the file;
+#   - the only heading is an ATX heading at column 0. A line that, once any
+#     mix of leading spaces, `>` markers, list markers (`-`, `*`, `+`, `N.`,
+#     `N)`) and footnote prefixes `[^x]:` is stripped, still looks like an ATX
+#     heading fails; so does a line of `=`, a line of `-` directly under text,
+#     and an `<h1>`..`<h6>` tag anywhere outside a fence. A `-` line passes
+#     only after a blank line, and a blank line holds only spaces (a line of
+#     only spaces and `>` is not blank);
+#   - a line holding only an empty list item (`*`, `+`, `N.`, `N)`, also after
+#     `>` or spaces) or a bare footnote prefix `[^x]:` fails: it is paragraph
+#     text, not a blank line;
+#   - outside a fence, a line that starts with `<` (after the same stripping)
+#     fails unless it is a one-line `<!-- … -->` comment;
+#   - a fence opens on ``` or ~~~ at 0-3 spaces with no container marker on
+#     its line, and must close (at 0-3 spaces) before EOF; a fence line after
+#     a `>` or list marker, a less-indented line inside a fence, a closer
+#     indented 4+ spaces and, outside a fence, any fence marker indented 4+
+#     spaces fail.
+# Some legal Markdown fails (a top-level fence opened at 1-3 spaces with
+# less-indented content; a fence nested 4+ spaces deep in a list item, which
+# fails at its opener; a spaced thematic break `* * *`; a quoted thematic
+# break after a `>`-only line, as in `> foo`, `>`, `> ---`) — fail-closed by
+# design, tracked in AB#858.
+#
+# FORMAT (pipe-separated, exactly 3 fields; blank lines and '#' comments are
+# ignored):
+#   <claim-id>|<status>|<evidence>
+# plus the `@baseline` lines (below the header).
+#
+# <claim-id>  lower-kebab (a-z, 0-9, single hyphens), unique.
+#
+# <status>    one of:
+#   enforced      a shipped mechanism implements the heading's claim AND the
+#                 section states no unshipped residual, limit or DEFERRED
+#                 item. Any documented residual, limit or bypass makes the row
+#                 partial, however strong the rest is.
+#   partial       some of the claim ships and is evidenced; the rest is
+#                 documented in the section as a limit, residual or
+#                 DEFERRED item.
+#   aspirational  nothing shipped implements it: target state, or guidance /
+#                 policy that no mechanism backs.
+#   deferred      not shipped (or shipped but not working); explicitly left to
+#                 later, to a tracked fix, or to a higher tier.
+#
+# <evidence>  space-separated repo-relative file paths (a bats file, a hook, a
+#             script, a settings file, a workflow), then zero or more
+#             `section:<exact validate-config.sh section name>` items — each
+#             runs to the next `section:` word or the end of the field, so all
+#             paths come first. enforced and partial rows need at least one
+#             item; an enforced row needs at least one `.bats` file or one
+#             `section:` (an executed check, not only the mechanism). Any item
+#             given on any row must hold up:
+#               - a path is canonical and repo-relative (no leading `/`, no
+#                 `.`, `..` or empty segment), git-tracked, a regular file, and
+#                 no segment of it is a symlink (so it resolves under the repo
+#                 root);
+#               - a path is never docs/security.md, this manifest or any
+#                 Markdown file — prose is not evidence;
+#               - a cited `.bats` file never reads docs/security.md or this
+#                 manifest — a doc-grep test is not evidence, even when the
+#                 same file also tests a mechanism (split it first);
+#               - a section is a real `echo "== … =="` section of
+#                 scripts/validate-config.sh whose code does not read
+#                 docs/security.md or this manifest (the trace's own section
+#                 does, so it can never be its own evidence), with a
+#                 `section:<name>|covered|` row in
+#                 tests/gate-falsification.manifest that the REQ-543 check
+#                 accepts as valid.
+#
+# NO INLINE MARKUP IN HEADINGS: a heading (in scope, exempt or the title) that
+# holds any of < > [ ] & \ ` * _ ~ ! $ fails. Tags, comments, links and their
+# titles, reference links, images (a status badge), entities, escapes,
+# emphasis, code spans and inline math can hide a status word or render one the plain text
+# does not hold, so headings are plain text and are read as written.
+#
+# STATUS WORDS IN HEADINGS must agree with the row. A heading that holds a
+# non-ASCII character (other than en/em dashes, curly quotes, ellipsis, arrows
+# and middle dots) fails, because a homoglyph or invisible character could
+# hide a status word. Status words count ANYWHERE in the heading,
+# case-insensitive, whole words:
+#   enforced / enforces / enforcing / implemented / shipped / ships / active /
+#   live / complete / completed / enabled / deployed / operational /
+#   "in place" / "in force" / "in effect"                       ⇒ enforced
+#   partial / partially / partly ⇒ partial ("partially implemented" is one)
+#   aspirational ⇒ aspirational;  deferred ⇒ deferred
+# A heading fails as ambiguous when it names two statuses, or negates one —
+# not, never, no, non, nor, none, neither or n't anywhere before a status word,
+# or a negated status word (unimplemented, non-enforced, inactive, incomplete,
+# disabled…). A heading with no status word may carry any status.
+#
+# @baseline lines are the reviewed status of EVERY row, by id:
+#   @baseline <status>=<id>,<id>,…
+# one or more lines per status (each of the four needs at least one, even an
+# empty `@baseline enforced=`), every row's id listed exactly once, under its
+# row's status. The gate fails when a row's status differs from its @baseline
+# entry, when a row is missing from the @baseline lines, or when an @baseline
+# id has no row. So any status move — above all upward, toward enforced, and
+# even a swap that leaves every count unchanged — fails until the @baseline
+# lines are edited in the same change: the move is always a visible, reviewed
+# diff. Never move a row upward without new evidence that ships in the same
+# change.
+#
+# WHAT THE GATE DOES NOT PROVE: that an evidence file actually tests the claim,
+# or that a .bats file or section which builds the document's path at run time
+# (or loads a helper that reads it) is not a doc grep (AB#858). It proves the
+# claim names something real that a reviewer accepted here; the fit between the
+# two is reviewed, not computed.
+# ---------------------------------------------------------------------------
+
+@baseline enforced=
+@baseline partial=acceptable-prohibited-actions,config-integrity,config-memory-integrity,dependency-pinning
+@baseline partial=enforced-approval,input-isolation,mcp-server-verification,observability,observability-ships-today
+@baseline partial=permissions-denylist,sandbox-assurance-levels,sandboxing,supply-chain
+@baseline aspirational=ai-bom,governance-managed-settings,memory-integrity,observability-otel-opt-in
+@baseline aspirational=observability-target-captures,observability-target-state,shadow-ai-policy
+@baseline deferred=observability-deferred,openssf-scorecard
+
+# --- Permissions (R4, REQ-378): the denylist ships, but the section documents
+# literal-prefix matching, fail-open hooks, bypass mode and five DEFERRED items,
+# and deny-by-default itself is aspirational (AB#572) — partial.
+permissions-denylist|partial|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh section:Shipped settings (home/settings.base.json)
+
+# --- Sandboxing (REQ-380): the block ships, and gate-hooks.bats asserts its
+# write grants (REQ-711); containment itself is not exercised at runtime and
+# the write confinement is unproven (AB#733). req-380.bats is not cited: it
+# greps docs/security.md, and labels its own tests "not sandbox-verification
+# evidence".
+sandboxing|partial|home/settings.base.json tests/harness/gate-hooks.bats
+sandbox-assurance-levels|partial|home/settings.base.json scripts/forge/queue.sh tests/harness/integration-queue.bats
+
+# --- Input isolation (R3, REQ-379): guidance-grade, except the drain's
+# untrusted-block framing of prior-round text and the feedback bridge's framing
+# of intake text. (ab-783's bats also tests untrusted-block.jq but greps
+# docs/security.md in one test, so it is not cited until that test moves.)
+# DEFERRED: AB#858 (SR-14)
+input-isolation|partial|home/skills/drain/references/untrusted-block.jq scripts/feedback/bridge.sh tests/harness/feedback-bridge-hostile.bats
+
+# --- Approval gates (R6, REQ-382): the ask gates ship, but the section
+# documents unlisted spellings that run unprompted, bypass mode and the
+# CLAUDE_GATE_OVERRIDE escape — partial. req-382.bats is not cited: its
+# settings assertions sit beside doc greps of docs/security.md.
+enforced-approval|partial|home/settings.base.json home/hooks/gate-forge-landing.sh tests/harness/gate-forge-landing.bats section:Shipped settings (home/settings.base.json)
+
+# --- Observability (R5, REQ-381)
+observability|partial|home/hooks/lib.sh tests/harness/gate-hooks.bats
+observability-ships-today|partial|home/hooks/lib.sh tests/harness/gate-hooks.bats scripts/boards/azuredevops.sh scripts/boards/resolve-runner-id.sh tests/requirements/req-377.bats
+observability-target-state|aspirational|
+observability-otel-opt-in|aspirational|
+observability-target-captures|aspirational|
+observability-deferred|deferred|
+
+# --- Supply chain (R7, REQ-383). The Scorecard workflow is configured but has
+# not produced a working run (AB#790), so it is deferred and cited nowhere.
+# req-383.bats is not cited: it greps docs/security.md.
+supply-chain|partial|scripts/lint-shell.sh tests/harness/lint-shell.bats
+dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .github/workflows/release.yml tests/harness/lint-shell.bats tests/harness/verification-bar.bats
+openssf-scorecard|deferred|
+ai-bom|aspirational|
+mcp-server-verification|partial|scripts/install.sh tests/harness/install.bats
+
+# --- Config and memory integrity (R8, REQ-384)
+config-memory-integrity|partial|home/hooks/guard-default-branch.sh .github/workflows/ci.yml
+config-integrity|partial|home/hooks/guard-default-branch.sh tests/harness/gate-hooks.bats .github/workflows/ci.yml scripts/git-hooks/pre-commit tests/harness/gitleaks-precommit.bats section:git pre-commit hook is executable
+memory-integrity|aspirational|
+
+# --- Governance (REQ-385): no managed settings ship; the action catalogue is
+# backed only where permissions.deny/ask cover it.
+governance-managed-settings|aspirational|
+acceptable-prohibited-actions|partial|home/settings.base.json tests/requirements/req-378.bats
+shadow-ai-policy|aspirational|

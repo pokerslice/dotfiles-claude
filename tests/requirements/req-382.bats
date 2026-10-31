@@ -15,7 +15,7 @@ SETTINGS="${REPO_ROOT}/home/settings.base.json"
 MANAGED_SETTINGS="${REPO_ROOT}/home/settings.base.json"  # AB#508: managed-settings.example.json retired; ask-list lives in the installed source
 # The detailed approval-gate documentation (the gate list with literal command
 # patterns, escalation sequence, preserved autonomy) lives in docs/security.md §
-# "Enforced approval for high-risk actions"; change-flow.md § Publishing points
+# "Approval gates for high-risk actions"; change-flow.md § Publishing points
 # there. The literals live in docs/ deliberately — the forge code-host scan
 # covers scripts/home/.github only, so the permission-pattern citations do not
 # read as direct code-host access.
@@ -95,8 +95,8 @@ CONVENTIONS="${REPO_ROOT}/docs/security.md"  # AB#508: approval standard re-home
   grep -qE 'Routine autonomy preserved' "$CONVENTIONS"
 }
 
-@test "REQ-382: security.md documents enforced approval standard" {
-  grep -qE 'Enforced approval for high-risk actions' "$CONVENTIONS"
+@test "REQ-382: security.md documents the approval-gate standard" {
+  grep -qE 'Approval gates for high-risk actions' "$CONVENTIONS"
 }
 
 @test "REQ-382: security.md references REQ-382" {
