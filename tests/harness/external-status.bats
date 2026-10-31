@@ -1136,7 +1136,8 @@ unstamped_narrative() {
 # azdo_stub — curl and az stubs serving the board in $AZDO_STUB_BOARD
 # ({items: {"<id>": {type, title, state, changed, state_changed, component,
 # children, comments}}}; state_changed is served as the real field,
-# Microsoft.VSTS.Common.StateChangeDate)
+# Microsoft.VSTS.Common.StateChangeDate; an item with no component key has no
+# component field at all, as Azure DevOps leaves an empty field out)
 # the way Azure DevOps answers the adapter's requests; every URL is logged to
 # $AZDO_STUB_LOG and every az call to $AZ_LOG. Comments are answered NEWEST
 # FIRST, so the collector has to order them by date.
@@ -1164,8 +1165,9 @@ case "$url" in
   */wit/workitems/*)
     id="${url##*/workitems/}"; id="${id%%\?*}"
     jq --arg i "$id" '.items[$i] as $x | {id: ($i | tonumber),
-      fields: {"System.Title": $x.title, "System.ChangedDate": $x.changed,
-               "Microsoft.VSTS.Common.StateChangeDate": $x.state_changed, "Custom.targetComponentID": $x.component},
+      fields: ({"System.Title": $x.title, "System.ChangedDate": $x.changed,
+                "Microsoft.VSTS.Common.StateChangeDate": $x.state_changed}
+               + if $x | has("component") then {"Custom.targetComponentID": $x.component} else {} end),
       relations: [$x.children[]? | {rel: "System.LinkTypes.Hierarchy-Forward", url: ("https://dev.azure.com/o/p/_apis/wit/workItems/\(.)")}]}' "$B" >"$out" ;;
   */wit/workItems/*/comments\?*)
     id="${url##*/workItems/}"; id="${id%%/*}"
@@ -2191,25 +2193,32 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   grep -qF 'id="delivery-total">3 Stories delivered in the window in all.</p>' "$PAGE"
 }
 
-@test "AB857: an unstamped Story whose only parent is another component's Feature is work outside the Epics, never dropped from delivery" {
-  local comp_id f_far s_loose e_ours s_ours
+@test "AB857: an unstamped Story whose only parent is another component's Feature is left to it and counted; one with no parent stays outside" {
+  local comp_id f_far s_left e_ours s_ours s_loose
   comp_id="$(port create_item "$WIT_COMPONENT" "widget")"
   printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=widget\nAZDO_COMPONENT_ID=%s\n' "$comp_id" >"${R}/board.env"
   f_far="$(port create_item "$WIT_FEATURE" "Their feature" --field "State=New" --field "${FIELD}=other")"
-  s_loose="$(port create_item "$WIT_STORY" "fix: ours, unstamped, under their feature" --field "State=$DEPLOYED" --field "${FIELD}=" --parent "$f_far")"
+  s_left="$(port create_item "$WIT_STORY" "fix: unstamped, under their feature" --field "State=$DEPLOYED" --field "${FIELD}=" --parent "$f_far")"
   port create_item "$WIT_STORY" "Their story" --field "State=$DEPLOYED" --field "${FIELD}=other" --parent "$f_far" >/dev/null
   e_ours="$(port create_item "$WIT_EPIC" "Our epic" --field "State=New")"
   s_ours="$(port create_item "$WIT_STORY" "feat: ours on our epic" --field "State=$DEPLOYED" --parent "$e_ours")"
+  s_loose="$(port create_item "$WIT_STORY" "chore: unstamped, no parent" --field "State=$DEPLOYED" --field "${FIELD}=")"
 
   collect
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
-  # Non-vacuous: their Feature is not on the page, so the Story has no parent here.
+  # Non-vacuous: their Feature is not on the page, and the left Story is unstamped.
   jq -e --argjson f "$f_far" '[.epics[].features[].id, .features_without_epic[].id] | any(. == $f) | not' "$SNAP"
-  # Every Story that is not another component's is in exactly one of the two lists.
+  run port get_item "$s_left"
+  jq -e --arg f "$FIELD" '.fields[$f] == ""' <<<"$output"
+  # Every Story that is not another component's is in exactly one place: the
+  # outside list, the parented list, or the count left to the other component.
   jq -e --argjson s "$s_loose" '[.outside_stories[].id] == [$s]' "$SNAP"
   jq -e --argjson s "$s_ours" '[.parented_stories[].id] == [$s]' "$SNAP"
+  jq -e '.left_to_other_component == 1' "$SNAP"
   jq -e --arg d "$DEPLOYED" '.unparented_stories == {($d): 1}' "$SNAP"
+  # A count only: the left Story's id is nowhere in the snapshot's Story facts.
+  jq -e --argjson s "$s_left" '[.outside_stories[], .parented_stories[] | .id] | any(. == $s) | not' "$SNAP"
   plain_narrative
   render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
   echo "stderr: $stderr"
@@ -2218,7 +2227,75 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   echo "shares: $output"
   [ "$output" = "$(printf 'epic 1 50\noutside 1 50')" ]
   grep -qF 'id="delivery-total">2 Stories delivered in the window in all.</p>' "$PAGE"
-  run grep -c 'Their' "$PAGE"
+  [ "$(kind_count fix)" = "0" ]
+  [ "$(kind_count chore)" = "1" ]
+  # Disclosed, neutral, a count: never a warning, an id or a title.
+  grep -qF "<p class=\"small muted\" id=\"left-other-note\">1 Story carries no component on the board and sits only under another component's Epics or Features; it is left to that component, not counted in the work outside the Epics, its kinds or where delivery went.</p>" "$PAGE"
+  run grep -c 'Their\|unstamped, under' "$PAGE"
+  [ "$output" = "0" ]
+  run grep -c "class=\"wi\">#${s_left}<" "$PAGE"
+  [ "$output" = "0" ]
+}
+
+@test "AB857: on Azure DevOps an unstamped Story (field absent, empty or blank) under only another component's items is left to it; a kept parent keeps it ours" {
+  azdo_stub
+  local recent
+  recent="$(jq -rn 'now - 86400 | todate')"
+  # 20/30: their Epic and Feature. 21 (no field), 22 ("  ") under the Epic and
+  # 31 ("") under the Feature are left to them; 23 and 32 are theirs. 33 is
+  # unstamped under their Feature AND our Epic 10: a kept parent, so ours. 40
+  # has no field and no parent: outside the Epics. 12 is ours under our Epic.
+  # 60 is their Feature kept as the ancestor of our Story 61, so the unstamped
+  # Story 62 beside it has a kept parent and stays ours.
+  jq -n --arg e "$WIT_EPIC" --arg f "$WIT_FEATURE" --arg s "$WIT_STORY" --arg d "$DEPLOYED" --arg r "$recent" '{items: {
+    "10": {type: $e, title: "Ours", state: "Active", changed: $r, component: "widget", children: [12, 33]},
+    "12": {type: $s, title: "feat: ours", state: $d, changed: $r, state_changed: $r, component: "widget"},
+    "20": {type: $e, title: "Their epic", state: "Active", changed: $r, component: "other", children: [21, 22, 23]},
+    "21": {type: $s, title: "fix: left absent", state: $d, changed: $r, state_changed: $r},
+    "22": {type: $s, title: "fix: left blank", state: $d, changed: $r, state_changed: $r, component: "  "},
+    "23": {type: $s, title: "fix: theirs", state: $d, changed: $r, state_changed: $r, component: "other"},
+    "30": {type: $f, title: "Their feature", state: "Active", changed: $r, component: "other", children: [31, 32, 33]},
+    "31": {type: $s, title: "fix: left empty", state: $d, changed: $r, state_changed: $r, component: ""},
+    "32": {type: $s, title: "fix: theirs too", state: $d, changed: $r, state_changed: $r, component: "other"},
+    "33": {type: $s, title: "chore: shared", state: $d, changed: $r, state_changed: $r, component: ""},
+    "40": {type: $s, title: "docs: loose", state: $d, changed: $r, state_changed: $r},
+    "60": {type: $f, title: "Their kept feature", state: "Active", changed: $r, component: "other", children: [61, 62]},
+    "61": {type: $s, title: "feat: ours there", state: "New", changed: $r, component: "widget"},
+    "62": {type: $s, title: "fix: unstamped beside ours", state: $d, changed: $r, state_changed: $r, component: null}}}' >"$AZDO_STUB_BOARD"
+
+  PATH="${T}/azbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Non-vacuous: the board answers 21 and 40 with no component field at all,
+  # 22 with a blank one and 31 with an empty one.
+  local id
+  for id in 21 22 31 40; do
+    "${T}/azbin/curl" -o "${T}/item-${id}.json" "https://dev.azure.com/o/p/_apis/wit/workitems/${id}?x" >/dev/null
+  done
+  jq -e '.fields | has("Custom.targetComponentID") | not' "${T}/item-21.json"
+  jq -e '.fields | has("Custom.targetComponentID") | not' "${T}/item-40.json"
+  jq -e '.fields["Custom.targetComponentID"] == "  "' "${T}/item-22.json"
+  jq -e '.fields["Custom.targetComponentID"] == ""' "${T}/item-31.json"
+  run jq -c '[.outside_stories[].id]' "$SNAP"
+  echo "outside: $output"
+  [ "$output" = "[40]" ]
+  run jq -c '[.parented_stories[] | {id, epic, feature}]' "$SNAP"
+  echo "parented: $output"
+  [ "$output" = '[{"id":12,"epic":10,"feature":null},{"id":33,"epic":10,"feature":null},{"id":61,"epic":null,"feature":60},{"id":62,"epic":null,"feature":60}]' ]
+  jq -e '.left_to_other_component == 3' "$SNAP"
+  jq -e --arg d "$DEPLOYED" '.unparented_stories == {($d): 1}' "$SNAP"
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run share_values
+  echo "shares: $output"
+  [ "$output" = "$(printf 'epic 2 50\nfeature 1 25\noutside 1 25')" ]
+  grep -qF 'id="delivery-total">4 Stories delivered in the window in all.</p>' "$PAGE"
+  [ "$(kind_count fix)" = "0" ]
+  [ "$(kind_count docs)" = "1" ]
+  grep -qF "<p class=\"small muted\" id=\"left-other-note\">3 Stories carry no component on the board and sit only under another component's Epics or Features; they are left to that component, not counted in the work outside the Epics, its kinds or where delivery went.</p>" "$PAGE"
+  run grep -c 'left absent\|left blank\|left empty\|Their' "$PAGE"
   [ "$output" = "0" ]
 }
 
@@ -2323,4 +2400,68 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   [ "$status" -eq 0 ]
   run grep -c 'latest state change' "$PAGE"
   [ "$output" = "0" ]
+}
+
+# --- AB#857 review round 3: one-step inheritance, share labels -----------------
+
+@test "AB857: the count left to another component is a neutral note, a count only; a value that is not a count is refused" {
+  local v base
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run share_values
+  base="$output"
+  [ -n "$base" ]
+  for v in 0 null; do
+    snap_with ".left_to_other_component = ${v}"
+    render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+    [ "$status" -eq 0 ]
+    run grep -c 'left-other-note' "$PAGE"
+    [ "$output" = "0" ]
+  done
+  snap_with 'del(.left_to_other_component)'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run grep -c 'left-other-note' "$PAGE"
+  [ "$output" = "0" ]
+  snap_with '.left_to_other_component = 1'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF "id=\"left-other-note\">1 Story carries no component on the board and sits only under another component's Epics or Features; it is left to that component," "$PAGE"
+  snap_with '.left_to_other_component = 2'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF "<p class=\"small muted\" id=\"left-other-note\">2 Stories carry no component on the board and sit only under another component's Epics or Features; they are left to that component," "$PAGE"
+  # The note changes no other figure: the shares and the outside row are the fixture's.
+  run share_values
+  [ "$output" = "$base" ]
+  for v in '"x"' -1 true 1.5 '[1]'; do
+    snap_with ".left_to_other_component = ${v}"
+    rm -f "$PAGE"
+    render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+    echo "$v -> $status: $stderr"
+    [ "$status" -eq 65 ]
+    [[ "$stderr" == *"left_to_other_component"*"is not a count"* && "$stderr" != *"Traceback"* ]] || return 1
+    [ ! -e "$PAGE" ]
+  done
+}
+
+@test "AB857: a long share label is cut in its name only; the id and the (Feature, no Epic) tag are outside the ellipsis" {
+  snap_with '.epics[0].title = ("A" * 80) | .features_without_epic[0].title = ("B" * 80)
+             | .parented_stories += [{id:90,state:"Deployed",changed:$w,epic:null,feature:30}]'
+  plain_narrative
+  render --strict "${T}/edge.json" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  local a60 b60
+  a60="$(printf 'A%.0s' $(seq 60))"; b60="$(printf 'B%.0s' $(seq 60))"
+  # The id, and the tag, are direct children of the label, after the name's <bdi>.
+  grep -qF "data-share=\"epic\"><span class=\"lbl\"><bdi>${a60}</bdi> <a class=\"wi\" href=\"https://boards.example.test/acme/_workitems/edit/10\">AB#10</a></span>" "$PAGE"
+  grep -qF "data-share=\"feature\"><span class=\"lbl\"><bdi>${b60}</bdi> <span class=\"muted small\">(Feature, no Epic)</span> <a class=\"wi\" href=\"https://boards.example.test/acme/_workitems/edit/30\">AB#30</a></span>" "$PAGE"
+  # Only the name is cut: the one ellipsis rule is on the label's <bdi>; the
+  # label itself hides no overflow, and every other child never shrinks.
+  run grep -c 'text-overflow:ellipsis' "$PAGE"
+  [ "$output" = "1" ]
+  grep -qE '^\.share \.lbl > bdi \{ flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; \}$' "$PAGE"
+  grep -qE '^\.share \.lbl \{ min-width:0; display:flex; align-items:baseline; gap:\.35em; white-space:nowrap; \}$' "$PAGE"
+  grep -qE '^\.share \.lbl > \* \{ flex:none; \}$' "$PAGE"
 }

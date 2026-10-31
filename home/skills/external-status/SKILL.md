@@ -97,10 +97,18 @@ What the snapshot holds:
     unparented Story (it still counts in the progress of a kept Epic or Feature
     above it, as said above).
   - **empty or absent**: kept as this component's, since most Epics, Features and
-    older Stories were filed before the component was stamped (AB#665). It
-    inherits nothing from its ancestors, so one that sits under another
-    component's Epic is kept too. `DEFERRED: AB#805` (inherit the component of the
-    nearest stamped ancestor).
+    older Stories were filed before the component was stamped (AB#665). An Epic
+    or Feature inherits nothing from its ancestors, so one that sits under
+    another component's Epic is kept too. A Story inherits one step: an
+    unstamped Story whose Epic and Feature parents are **all** another
+    component's is left to that component. It is not in `outside_stories`,
+    `unparented_stories` or `parented_stories`, so it is not in the Outside the
+    Epics row, the kinds or the delivery share. It is counted in
+    `left_to_other_component` (a count only, no id and no title), and the page
+    says how many there are. An unstamped Story with a kept parent stays this
+    component's, and so does one with no Epic or Feature parent at all (it is
+    outside the Epics). `DEFERRED: AB#805` (inherit the component of the
+    nearest stamped ancestor, at any depth and for every item).
 
   Each kept Epic and Feature carries `component_stamped` (`false` when the board
   names no component for it; `null` on a board that does not stamp one) and
@@ -111,11 +119,12 @@ What the snapshot holds:
   them.
 - Features without an Epic on the page (an unstamped Feature under another
   component's dropped Epic is listed here), and Stories with no parent on the
-  page (none at all, or only Epics and Features that are not kept, such as an
-  unstamped Story under another component's Feature): per-state counts
+  page (no Epic or Feature parent at all; an unstamped Story whose parents are
+  all another component's is left to that component, above): per-state counts
   (`unparented_stories`) and, per Story, its state, its kind and its dates
-  (`outside_stories`). With `parented_stories` below they cover every Story
-  that is not another component's, each exactly once. The kind is derived once, by the
+  (`outside_stories`). With `parented_stories` below and the
+  `left_to_other_component` count above, they cover every Story that is not
+  another component's, each exactly once. The kind is derived once, by the
   collector, from the title's **leading conventional prefix only**
   (`<type>[(<scope>)][!]:`, the type matched case-insensitively): `fix`, `feat`
   (counted as `feature`), `chore` and `docs` name themselves; any of those whose
@@ -226,7 +235,9 @@ from the snapshot as a peer of the Epics:
   Epic and its open, in-progress and delivered counts (and any closed without
   delivery), in a neutral frame. A Story in a state the profile names as none of
   open, in progress, delivered or done (Removed, say) is counted apart, never as
-  open, and is left out of the bar;
+  open, and is left out of the bar. When unstamped Stories sit only under
+  another component's Epics or Features, a neutral note beside the roadmap
+  says how many were left to that component (a count, no ids or titles);
 - **Where delivery went**: the Stories delivered (the profile's delivered states)
   in the merged-PR window, as one share per Epic, per Feature with no Epic, and
   for the work outside the Epics (whenever any Story is placed in the window,

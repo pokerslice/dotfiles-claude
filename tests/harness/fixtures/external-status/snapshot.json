@@ -34,6 +34,7 @@
     {"id": 30, "type": "Agent Enabled Feature", "title": "Loose feature", "state": "New", "stories": {}}
   ],
   "unparented_stories": {"New": 2, "InDevelopment": 1, "Deployed": 1, "Released": 1, "Closed": 1},
+  "left_to_other_component": 0,
   "outside_stories": [
     {"id": 50, "state": "New", "kind": "fix", "changed": "2026-10-20T09:00:00Z"},
     {"id": 51, "state": "New", "kind": "other", "changed": "2026-10-19T09:00:00Z"},

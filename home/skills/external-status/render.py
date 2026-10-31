@@ -51,7 +51,11 @@ left empty once its bidirectional controls and blanks are stripped is no
 label. A Story share that points at an Epic or Feature the snapshot does not
 list is refused (65), never shown as an untitled row. Board text in a label is
 stripped of bidirectional controls and isolated (<bdi>), so it cannot reorder
-the id beside it.
+the id beside it, and only that text is cut with an ellipsis: the id and the
+"(Feature, no Epic)" tag are never clipped. Unstamped Stories the collector
+left to another component (every Epic and Feature parent is that component's)
+are in none of these views; the page gives their count beside the roadmap,
+never an id or a title.
 
 Batches. Only the newest batch can be the current one, and only while one of
 its items is still only claimed AND (its newest marker is younger than
@@ -250,6 +254,7 @@ def board_text(s, n):
     return f"<bdi>{esc(BIDI.sub('', str(s))[:n])}</bdi>"
 
 
+# DEFERRED: AB#861 — empty-label: zero-width and other format characters (category Cf) are not stripped, so a label of only those is an invisible <bdi></bdi> beside the id.
 def label_text(s):
     """Text usable as a label: bidirectional controls stripped and blanks
     trimmed, or None when nothing is left (or there is no text)."""
@@ -259,6 +264,7 @@ def label_text(s):
     return t or None
 
 
+# DEFERRED: AB#862 — literal-null-state: the literal null is filtered here and in collect.sh state_names; the source is load-process.sh reading a missing profile key as the text null, fixed once there.
 def state_names(v):
     """A snapshot's list of state names as a set, without blanks or the literal
     text null (what a missing profile key reads as): neither names a state."""
@@ -322,6 +328,8 @@ def main(snap_p, narr_p, out_p, strict):
     recent = [p for p in S["merged_prs"] if parse_ts(p["mergedAt"]) >= now - timedelta(days=30)]
 
     # --- epics and progress -------------------------------------------------
+    # DEFERRED: AB#860 — terminal-state-counted-open: an Epic or Feature bar's total is every state, so a Removed Story under it stays outstanding (the outside bar leaves unnamed states out).
+    # DEFERRED: AB#861 — scope-asymmetry: these progress counts are not scoped by a Story's component, while the Epic's share row (parented_stories) is.
     def feat_counts(f):
         st = f.get("stories", {}) or {}
         total = sum(st.values()); done = sum(v for k, v in st.items() if k in DONE)
@@ -359,6 +367,8 @@ def main(snap_p, narr_p, out_p, strict):
     DELIVERED = state_names(S.get("delivered_states"))
     IN_PROGRESS = state_names(S.get("in_progress_states"))
     OPEN = state_names(S.get("open_states"))
+    # DEFERRED: AB#861 — malformed-container-treated-as-absent: a non-list, non-null outside_stories reads as an older snapshot instead of being refused.
+    # DEFERRED: AB#861 — partial-snapshot-silent-misread: outside_stories alone marks the newer facts; one without open_states shows open Stories as not counted.
     has_outside = isinstance(S.get("outside_stories"), list)
     outside = S["outside_stories"] if has_outside else []
     parented = S.get("parented_stories")
@@ -367,6 +377,14 @@ def main(snap_p, narr_p, out_p, strict):
     # no Story silently drops out of the counts and the shares.
     if not isinstance(parented, list) or not all(isinstance(x, dict) for x in outside + parented):
         raise ValueError("outside_stories and parented_stories must be lists of objects")
+    # Unstamped Stories whose Epic and Feature parents all belong to another
+    # component: the collector leaves them to it and gives a count only. A
+    # value that is not a count is refused, never read as none.
+    left_other = S.get("left_to_other_component")
+    left_other = 0 if left_other is None else left_other
+    if not (_int(left_other) and left_other >= 0):
+        raise ValueError(f"left_to_other_component {str(left_other)[:20]!r} is not a count")
+    # DEFERRED: AB#860 — terminal-state-counted-open: open is only the profile's Ready state and in progress only its InProgress state, so another active or pre-Ready state of a customised process is not counted.
     def bucket(state):
         if state in DELIVERED:
             return "delivered"
@@ -379,6 +397,7 @@ def main(snap_p, narr_p, out_p, strict):
         # Removed, cut, or any state the profile does not name: not open work.
         return "other"
     out_n = {"open": 0, "in progress": 0, "delivered": 0, "closed": 0, "other": 0}
+    # DEFERRED: AB#861 — unhashable-snapshot-value: a list or object state or kind is hashed here and below, so the page is refused instead of the value counting as other.
     for x in outside:
         out_n[bucket(x.get("state"))] += 1
     out_all = sum(out_n.values())
@@ -395,6 +414,7 @@ def main(snap_p, narr_p, out_p, strict):
     # Where delivery went: each delivered Story placed in the window by the
     # date it entered its current state where the board records one, else by
     # its last change; a date more than a day after generated_at is no date.
+    # DEFERRED: AB#861 — delivery-window-coupled: the Story window reuses the merged-PR read window; a board delivery window of its own decouples them.
     win_days = forge.get("merged_window_days")
     if has_outside and not (_int(win_days) and 0 < win_days <= MAX_WINDOW_DAYS):
         raise ValueError(f"forge.merged_window_days {str(win_days)[:20]!r} is not a whole number of days from 1 to {MAX_WINDOW_DAYS}")
@@ -631,7 +651,9 @@ td.when {{ white-space:nowrap; font:13px var(--mono); color:var(--muted); font-v
 .roadbox .sub {{ fill:var(--muted); font-size:12px; }}
 .share {{ display:grid; gap:8px; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px 16px; }}
 .share .row {{ display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 3fr) auto; gap:12px; align-items:center; font-size:15px; }}
-.share .lbl {{ min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+.share .lbl {{ min-width:0; display:flex; align-items:baseline; gap:.35em; white-space:nowrap; }}
+.share .lbl > * {{ flex:none; }}
+.share .lbl > bdi {{ flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; }}
 .share .bar {{ height:10px; border-radius:5px; background:color-mix(in srgb, var(--todo) 45%, transparent); overflow:hidden; }}
 .share .bar i {{ display:block; height:100%; border-radius:5px; background:var(--accent); }}
 .share .v {{ font:13px var(--mono); color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap; }}
@@ -817,6 +839,11 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
          + ' no component; '
          + ("it is" if len(unstamped) == 1 else "they are") + " included as this project's.</p>"
          if unstamped else "")
+      + (f'<p class="small muted" id="left-other-note">{esc(plural(left_other, "Story carries", "Stories carry"))} '
+         + 'no component on the board and ' + ("sits" if left_other == 1 else "sit")
+         + " only under another component's Epics or Features; " + ("it is" if left_other == 1 else "they are")
+         + " left to that component, not counted in the work outside the Epics, its kinds or where delivery went.</p>"
+         if has_outside and left_other else "")
       + f'<div class="roadbox">{"".join(r)}</div>'
       '<ul class="small muted" style="margin:0;padding-left:18px;display:grid;gap:4px">'
       + "".join(f'<li><b style="color:var(--fg)">{esc(x["label"])}</b>: {esc(x.get("text",""))}</li>' for k in ("now", "next", "later") for x in N["roadmap"][k])
@@ -844,6 +871,9 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         elif share_rows:
             rows_html = []
             for ((kind, rid), n), pct in zip(share_rows, share_pct):
+                # Only the name (the <bdi> label text) is cut with an ellipsis
+                # (the .share .lbl rules): the "(Feature, no Epic)" tag and the
+                # id beside it are flex items that never shrink.
                 if kind == "outside":
                     lbl = "<b>Outside the Epics</b>"
                 else:

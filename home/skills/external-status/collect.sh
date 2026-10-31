@@ -55,9 +55,14 @@
 #     Dropped means: no Epic or Feature on the page, no batch-marker scan, not
 #     counted as an unparented Story. Progress counts are not scoped (above):
 #     every Story under a kept Epic or Feature counts, whatever its field. An
-#     unstamped item inherits nothing from its ancestors: one under another
-#     component's Epic is still kept (an unstamped Feature there is listed as
-#     without an Epic). DEFERRED: AB#805 (see the rule in the assembly below).
+#     unstamped Epic or Feature inherits nothing from its ancestors: one under
+#     another component's Epic is still kept (an unstamped Feature there is
+#     listed as without an Epic). One step of inheritance applies to Stories
+#     only: an unstamped Story whose Epic and Feature parents are ALL another
+#     component's is left to that component, out of the work outside the
+#     Epics and the delivery facts, and only counted
+#     (left_to_other_component). DEFERRED: AB#805 (see the rules in the
+#     assembly below).
 #     On github the repository is the component, nothing is dropped, and
 #     `component_stamped` is null.
 #
@@ -745,6 +750,7 @@ jq -n \
         end;
     # A profile state name, or nothing: a blank one, or the literal text null
     # (what a missing or null profile key reads as through jq -r), names no state.
+    # DEFERRED: AB#862 — literal-null-state: filtered here and in render.py state_names; the source is load-process.sh reading a missing profile key as the text null, fixed once there.
     def state_names: map(select(type == "string" and test("\\S") and . != "null")) | unique;
     ([$items[] | select(.type == $epic) | select(kept) | kids(.id)[]]
       | map({key: tostring, value: true}) | from_entries) as $UNDER_EPIC
@@ -753,6 +759,8 @@ jq -n \
     # (features_without_epic), so a share row always names an item on the page.
     # A Story under more than one of them (the board allows several parents) is
     # counted once: in an Epic before a Feature with no Epic, the lowest id first.
+    # DEFERRED: AB#861 — linear-membership-scan: kids($e) is read twice per kept Epic, and non-Story children are grouped and kept in $TARGET.
+    # DEFERRED: AB#861 — untested-tiebreak: no test lists items out of id order, so the explicit id key of the sort is not pinned.
     ([ ($items[] | select(.type == $epic) | select(kept) | .id as $e
         | (kids($e)[], (kids($e)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | kids(.id)[]))
         | {s: ., epic: $e, feature: null}),
@@ -760,13 +768,28 @@ jq -n \
         | kids($f)[] | {s: ., epic: null, feature: $f}) ]
      | group_by(.s) | map(sort_by([(.epic == null), (.epic // .feature)]) | .[0]
        | {key: (.s | tostring), value: {epic, feature}}) | from_entries) as $TARGET
-  | # Outside the Epics: every Story that is not another component s and has no
-    # parent ON THIS PAGE, so with $TARGET it splits those Stories in two and
-    # none drops out of both. A Story whose only parents are Epics or Features
-    # that are not kept (an unstamped Story under another component s Feature)
-    # is outside the Epics here, not unaccounted for.
+  | # Each item s parents, from the same hierarchy links.
+    (reduce $hier[] as $h ({}; reduce $h.children[] as $c (.; .[$c | tostring] += [$h.parent]))) as $PARENTS
+  | def plan_parents($id): [($PARENTS[$id | tostring] // [])[] | ($I[tostring] // empty)
+      | select(.type == $epic or .type == $feature) | .id];
+    # Left to another component: an UNSTAMPED Story (field empty, blank or
+    # absent) with at least one Epic or Feature parent, every one of them
+    # another component s. Its component is the one its parents name, one step
+    # up: it is not this component s outside work, its kinds or its delivery,
+    # and it is only counted (left_to_other_component), so none vanishes
+    # silently. A Story with a kept parent is under a page item (in $TARGET)
+    # and stays ours; one with no Epic or Feature parent stays outside.
+    # DEFERRED: AB#805 — cross-component-attribution: one step only; full nearest-stamped-ancestor inheritance (a Story two levels under another component s item, every other unstamped item) stays AB#805 s.
+    def left_to_other($id): $scoped == 1 and (stamped($id) | not)
+      | if . then plan_parents($id) as $p | ($p | length) > 0 and all($p[]; foreign(.)) else false end;
     ([$items[] | select(.type == $story) | select(foreign(.id) | not)
-      | select($TARGET[.id | tostring] == null)]) as $outside
+      | select($TARGET[.id | tostring] == null)]) as $unplaced
+  | # Outside the Epics: every Story that is not another component s, has no
+    # parent ON THIS PAGE and is not left to another component (above), so
+    # with $TARGET and that count it splits those Stories in three and none
+    # drops out of all of them.
+    ([$unplaced[] | select(left_to_other(.id) | not)]) as $outside
+  | ([$unplaced[] | select(left_to_other(.id))] | length) as $left_other
   | ($markers[0] | group_by(.batch) | map({
         batch: .[0].batch,
         started: .[0].ts,
@@ -804,6 +827,9 @@ jq -n \
     features_without_epic: [$items[] | select(.type == $feature) | select(kept)
       | select($UNDER_EPIC[.id | tostring] != true) | feat(.)],
     unparented_stories: ($outside | counts),
+    # A count only (no id, no title): unstamped Stories whose Epic and Feature
+    # parents are all another component s, left out of every view below.
+    left_to_other_component: $left_other,
     # Work outside the Epics, one entry per Story: the same Stories as
     # unparented_stories (no parent on this page, see $outside), with each one s
     # kind and dates.
