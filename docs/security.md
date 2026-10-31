@@ -689,11 +689,28 @@ commit SHA (or a verified checksum) fixes the bytes:
   the runner image itself (`runs-on: ubuntu-24.04` in every workflow pins the OS
   release, not the image version, which still floats).
 
-**Unpinned residual: plugin marketplaces.** `home/settings.base.json` enables
-`frontend-design@claude-plugins-official` from `claude-plugins-official`,
-Anthropic's official marketplace, with no ref or SHA. The plugin therefore
-resolves to whatever that marketplace serves when Claude Code fetches it, with
-no pin, and is available in every session. Pinning is tracked under **AB#734**.
+**Plugins and marketplaces: none shipped; an opt-in must pin (AB#663).** The
+shared settings (`home/settings.base.json`, its byte-identical mirror
+`settings.json`, and `settings.example.json`) enable no plugin and declare no
+marketplace. A project or operator that wants a plugin enables it in its own
+settings. An opt-in written into the shared settings must pin its source: the
+validate-config.sh section "Shared settings enable no unpinned plugin source
+(AB#663)" fails when a plugin is enabled from a marketplace that is not
+declared in `extraKnownMarketplaces` (the built-in `claude-plugins-official`
+included), and when any declared marketplace is not a `github` or `git` source
+whose `ref` is a full 40-character lowercase commit SHA with `autoUpdate` set
+to `false`. The shape the gate assumes is
+`{"source": {"source": "github", "repo": "...", "ref": "<sha>"}, "autoUpdate": false}`;
+where `autoUpdate` sits is an assumption, and a SHA as the marketplace `ref` is
+not documented upstream, so an opt-in that Claude Code cannot pin this way
+cannot ship in the shared settings at all. Limits: the gate reads the shared
+settings only. It does not check a project's own `.claude/settings.json` or
+`.claude/settings.local.json`, or a plugin an operator installs on their own
+machine outside the shared settings; the machine overlay
+(`~/.claude/settings.machine.json`) cannot carry plugin keys, because
+`scripts/install.sh` admits only `model`, `effortLevel` and `tui` from it. The
+pin it demands covers the marketplace catalog, not a plugin whose entry in that
+catalog points at another, unpinned source.
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.

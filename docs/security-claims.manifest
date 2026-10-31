@@ -174,8 +174,8 @@ observability-deferred|deferred|
 # --- Supply chain (R7, REQ-383). The Scorecard workflow is configured but has
 # not produced a working run (AB#790), so it is deferred and cited nowhere.
 # req-383.bats is not cited: it greps docs/security.md.
-supply-chain|partial|scripts/lint-shell.sh tests/harness/lint-shell.bats
-dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .github/workflows/release.yml tests/harness/lint-shell.bats tests/harness/verification-bar.bats
+supply-chain|partial|scripts/lint-shell.sh tests/harness/lint-shell.bats tests/requirements/ab-663-no-unpinned-plugin-source.bats section:Shared settings enable no unpinned plugin source (AB#663)
+dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .github/workflows/release.yml tests/harness/lint-shell.bats tests/harness/verification-bar.bats tests/requirements/ab-663-no-unpinned-plugin-source.bats section:Shared settings enable no unpinned plugin source (AB#663)
 openssf-scorecard|deferred|
 ai-bom|aspirational|
 mcp-server-verification|partial|scripts/install.sh tests/harness/install.bats

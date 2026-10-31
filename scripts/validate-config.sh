@@ -457,6 +457,125 @@ else
 fi
 rm -rf "$mirror_neg_dir"
 
+echo "== Shared settings enable no unpinned plugin source (AB#663) =="
+# AB#663 (REQ-383, supply chain): a plugin is code and content that runs in
+# every session, fetched from a marketplace. A marketplace that is not pinned
+# to an immutable revision serves whatever its upstream holds the next time
+# Claude Code fetches it, so the shared settings ship NO plugin by default, and
+# an opt-in written into them must pin its source. For each shared settings
+# file below, every one of these is a FAIL naming the plugin or marketplace:
+#   - enabledPlugins, or extraKnownMarketplaces, present but not an object;
+#   - an enabledPlugins value that is not a boolean (false = disabled, allowed);
+#   - a plugin enabled (true) whose key is not `<name>@<marketplace>`, or whose
+#     marketplace is not declared in extraKnownMarketplaces — a built-in
+#     marketplace (claude-plugins-official included) is undeclared, so unpinned;
+#   - ANY declared marketplace, used or not, whose entry is not an object, whose
+#     `source` is not an object, whose `source.source` is not `github` (with a
+#     non-empty `repo`) or `git` (with a non-empty `url`) — `directory`, `file`,
+#     `url`, `npm` or anything unknown cannot carry a pinned git revision — whose
+#     `source.ref` is absent or not exactly 40 lowercase hex characters (a
+#     branch, tag, short or uppercase sha), or whose `autoUpdate` (a sibling of
+#     `source` in the entry) is absent or not literally false;
+#   - a file that is missing, empty, holds more than one JSON document, does not
+#     parse, or whose top level is not an object.
+# The shape ASSUMED is extraKnownMarketplaces.<name> = {"source": {"source":
+# "github", "repo": …, "ref": …}, "autoUpdate": false}: `source` with `ref` as
+# Claude Code documents it for github/git sources, `autoUpdate` as a sibling of
+# `source` (an assumption; an autoUpdate anywhere else fails, never passes).
+# Whether Claude Code resolves a commit sha as `ref` is not documented
+# upstream, which is acceptable here: an opt-in that cannot be pinned this way
+# cannot ship in the shared settings at all. The JSON is read as data by jq, never
+# evaluated. SCOPE: the shared settings only. The root settings.json is held
+# byte-identical to the base by the section above; the operator's untracked
+# machine overlay and a project's own .claude/settings.json are not checked.
+#
+# plugin_source_violations <file> — the SINGLE source of truth for this gate,
+# used by the check below and by tests/requirements/ab-663-*.bats. Prints one
+# violation per line (empty output = clean) and FAILS CLOSED: it exits
+# non-zero, printing nothing, on a file it cannot judge. Untrusted names are
+# printed through tojson, so a control character in a key cannot forge output.
+# Its regexes anchor with \A…\z, not ^…$: jq's `$` also matches just before a
+# trailing newline, which would let a 40-hex ref with a newline after it pass.
+plugin_source_violations() {
+  jq -rn '
+    def pin_problems($m; $e):
+      if ($e | type) != "object" then "marketplace \($m | tojson) is \($e | type), not an object"
+      else
+        ($e.source) as $s
+        | (if ($s | type) != "object" then
+             "marketplace \($m | tojson) has no source object"
+           elif ($s.source != "github" and $s.source != "git") then
+             "marketplace \($m | tojson) source type \($s.source | tojson) cannot carry a pinned git revision (only github or git can)"
+           elif $s.source == "github" and ((($s.repo | type) == "string" and $s.repo != "") | not) then
+             "marketplace \($m | tojson) github source has no repo"
+           elif $s.source == "git" and ((($s.url | type) == "string" and $s.url != "") | not) then
+             "marketplace \($m | tojson) git source has no url"
+           elif ($s | has("ref") | not) then
+             "marketplace \($m | tojson) source has no ref, so it follows whatever its upstream serves"
+           elif (if ($s.ref | type) == "string" then ($s.ref | test("\\A[0-9a-f]{40}\\z")) else false end | not) then
+             "marketplace \($m | tojson) ref \($s.ref | tojson) is not a full 40-character lowercase commit sha (a branch, tag or short sha can move)"
+           else empty end),
+          (if ($e | has("autoUpdate") | not) then
+             "marketplace \($m | tojson) does not set autoUpdate to false"
+           elif $e.autoUpdate != false then
+             "marketplace \($m | tojson) autoUpdate is \($e.autoUpdate | tojson), not false"
+           else empty end)
+      end;
+    [inputs]
+    | if length != 1 then error("not exactly one JSON document") else .[0] end
+    | if type != "object" then error("top level is not an object") else . end
+    | (if has("enabledPlugins") then .enabledPlugins else {} end) as $ep
+    | (if has("extraKnownMarketplaces") then .extraKnownMarketplaces else {} end) as $ekm
+    | (if ($ep | type) != "object" then
+         "enabledPlugins is \($ep | type), not an object"
+       else
+         $ep | to_entries[] | .key as $k | .value as $v
+         | if ($v | type) != "boolean" then
+             "enabledPlugins entry \($k | tojson) is \($v | tojson), not a boolean"
+           elif $v != true then empty
+           elif ($k | test("\\A[^@\\s]+@[^@\\s]+\\z") | not) then
+             "enabled plugin \($k | tojson) is not of the form <name>@<marketplace>"
+           else
+             ($k | sub("^[^@]+@"; "")) as $m
+             | if ($ekm | type) != "object" or ($ekm | has($m) | not) then
+                 "enabled plugin \($k | tojson) comes from marketplace \($m | tojson), which extraKnownMarketplaces does not declare (a built-in or undeclared marketplace is unpinned)"
+               elif ([pin_problems($m; $ekm[$m])] | length) > 0 then
+                 "enabled plugin \($k | tojson) comes from marketplace \($m | tojson), which is not pinned (see that marketplace below)"
+               else empty end
+           end
+       end),
+      (if ($ekm | type) != "object" then
+         "extraKnownMarketplaces is \($ekm | type), not an object"
+       else
+         $ekm | to_entries[] | pin_problems(.key; .value)
+       end)
+  ' "$1" 2>/dev/null
+}
+
+p663_fail=0
+for p663_file in home/settings.base.json settings.example.json; do
+  if [ ! -f "$p663_file" ]; then
+    echo "FAIL: $p663_file not found — cannot verify it enables no unpinned plugin source"
+    p663_fail=1
+    continue
+  fi
+  if ! p663_hits="$(plugin_source_violations "$p663_file")"; then
+    echo "FAIL: $p663_file cannot be checked for plugin sources — it is empty, holds more than one JSON document, does not parse, or its top level is not an object"
+    p663_fail=1
+    continue
+  fi
+  if [ -z "$p663_hits" ]; then
+    p663_enabled="$(jq -r '[(.enabledPlugins // {}) | to_entries[] | select(.value == true)] | length' "$p663_file")"
+    echo "ok:   $p663_file enables $p663_enabled plugin(s); every enabled plugin and declared marketplace is pinned to a 40-hex commit sha with autoUpdate false"
+  else
+    while IFS= read -r p663_hit; do
+      echo "FAIL: $p663_file: $p663_hit"
+    done <<<"$p663_hits"
+    p663_fail=1
+  fi
+done
+[ "$p663_fail" -eq 0 ] || fail=1
+
 echo "== Process profiles =="
 PROCESS_PROFILE_REQUIRED_KEYS=(workItemTypes fields states readyTag)
 # process_profile_missing_keys <file> — the SINGLE source of truth for "which
