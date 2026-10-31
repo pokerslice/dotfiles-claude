@@ -457,42 +457,66 @@ else
 fi
 rm -rf "$mirror_neg_dir"
 
-echo "== Shared settings enable no plugin and declare no marketplace (AB#663) =="
+echo "== Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663) =="
 # AB#663 (REQ-383, supply chain): a plugin is code and content that runs in
-# every session, fetched from a marketplace. No shape of these settings is
-# known to pin one at runtime: Claude Code clones a marketplace with
-# `git clone --branch <ref>`, which does not accept a commit sha, and for its
-# reserved marketplace names (claude-plugins-official, npm and others) it
-# ignores a declared source. So the shared settings ship NO plugin and declare
-# NO marketplace, and there is no pinned opt-in: re-allowing one waits on a
-# follow-up item that proves runtime sha pinning. For each shared settings
-# file below (the root settings.json is read directly, not only through the
-# mirror section above), each of these is one FAIL naming the file and entry:
-#   - an enabledPlugins entry whose value is true (any key, any marketplace);
-#   - an enabledPlugins entry whose value is not a boolean;
-#   - each marketplace declared under extraKnownMarketplaces, whatever its
-#     source, ref or autoUpdate;
-#   - enabledPlugins, or extraKnownMarketplaces, present but not an object;
+# every session, fetched from a marketplace, and no shape of these settings is
+# known to pin one at runtime (Claude Code 2.1.316 clones a marketplace with
+# `git clone --branch <ref>`, which takes no commit sha, and ignores a declared
+# source for its reserved marketplace names). So the shared settings ship NO
+# plugin and NO marketplace, with no pinned opt-in; re-allowing one waits on
+# AB#863, which must first prove runtime sha pinning.
+#
+# A list of refused keys cannot keep up with Claude Code: it reads
+# additionalMarketplaces as extraKnownMarketplaces, and an `env` block can set
+# CLAUDE_CODE_PLUGIN_DIRS, which loads a plugin folder enabled with no
+# enabledPlugins entry. So this section is an ALLOWLIST of top-level keys.
+# P663_ALLOWLIST below is its one copy; adding a key to it is a reviewed change
+# to this script, and whoever adds one must first check that the key cannot
+# enable a plugin, add a marketplace, set the environment or add a directory
+# whose settings Claude Code reads. For each shared settings file below (the
+# root settings.json is read directly, not only through the mirror section
+# above), each of these is one FAIL naming the file and the key:
+#   - a top-level key not on the allowlist for that file, whatever its value
+#     (enabledPlugins, extraKnownMarketplaces, additionalMarketplaces and env
+#     carry a message saying why they are refused; enabledPlugins fails even
+#     when empty or set to false: it is simply not allowed);
+#   - syncClaudeAiPlugins absent, or anything but literal false: Claude Code
+#     syncs plugins from the user's claude.ai account and loads them in every
+#     session unless this is false;
+#   - permissions.additionalDirectories present: Claude Code reads
+#     enabledPlugins and marketplace declarations from the .claude settings of
+#     an --add-dir directory, and a directory added through this key was not
+#     shown to be treated differently, so the shared settings add none;
 #   - a file that is missing, unreadable, empty, holds more than one JSON
 #     document, does not parse, or whose top level is not an object (the FAIL
-#     carries jq's own message).
-# An enabledPlugins entry set to false, and an empty object for either key,
-# pass. Before any file is judged, a built-in fixture is run through the same
-# function: if jq is missing, broken or incompatible, that is reported as a
-# tool failure, not as a malformed settings file, and no file is passed.
-# SCOPE: these three files only; the operator's machine overlay and a
-# project's own .claude/settings.json are not checked (docs/security.md).
+#     quotes jq's own message).
+# Before any file is judged, a built-in fixture is run through the same
+# function: if jq is missing, broken or incompatible, that is one tool-failure
+# FAIL, not a malformed-settings FAIL, and no file is passed. jq's stderr is
+# kept apart from its output and quoted only when jq fails, so a warning from a
+# working jq is never read as a violation.
+# SCOPE: a settings gate on these three files, not a runtime guarantee.
+# Managed settings, a project's own .claude/settings*.json, --settings,
+# --add-dir, the operator's machine overlay, hook commands and a plugin an
+# operator installs by hand are outside it (docs/security.md).
 #
-# plugin_settings_violations — the SINGLE source of truth for this gate, used
-# by the probe and the check below and by tests/requirements/ab-663-*.bats.
-# Reads ONE settings document on stdin as data (jq never evaluates it), prints
-# one violation per line (empty output = clean), and exits non-zero, printing
-# only jq's error, on input it cannot judge. Untrusted names are printed through
-# `show`: tojson (so a control character cannot start a line), then every code
-# point from DEL up as a \u escape, so a C1, bidi, zero-width or line-separator
-# character cannot disguise a line either: the output is plain ASCII.
+# P663_ALLOWLIST — "*" applies to every shared settings file; a file name adds
+# keys for that file only. P663_NOT_ALLOWED — the one copy of the refusal
+# wording, used by the jq program and by the probe's expectation.
+P663_ALLOWLIST='{"*": ["hooks", "permissions", "sandbox", "skipWorkflowUsageWarning", "syncClaudeAiPlugins", "thinking"], "settings.example.json": ["model"]}'
+P663_NOT_ALLOWED='is a top-level key not on the shared-settings allowlist'
+
+# plugin_settings_violations <file> — the SINGLE source of truth for this gate,
+# used by the probe and the check below and by tests/requirements/ab-663-*.bats.
+# <file> selects the allowlist entry. Reads ONE settings document on stdin as
+# data (jq never evaluates it), prints one violation per line on stdout (empty
+# = clean), and exits non-zero, with jq's error on stderr, on input it cannot
+# judge. Untrusted names and values are printed through `show`: tojson (so a
+# control character cannot start a line), then every code point from DEL up as
+# a \u escape, so a C1, bidi, zero-width or line-separator character cannot
+# disguise a line either: the output is plain ASCII.
 plugin_settings_violations() {
-  jq -rn '
+  jq -rn --arg file "$1" --argjson allow "$P663_ALLOWLIST" --arg notallowed "$P663_NOT_ALLOWED" '
     def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
       | map("0123456789abcdef"[.:. + 1]) | add;
     def show: tojson | explode
@@ -503,64 +527,86 @@ plugin_settings_violations() {
                  + "\\u" + ((56320 + ($v % 1024)) | hex4) | explode)
             end)
       | add | implode;
-    [inputs]
+    {
+      enabledPlugins: "the shared settings enable no plugin",
+      extraKnownMarketplaces: "the shared settings declare no marketplace",
+      additionalMarketplaces: "Claude Code reads it as extraKnownMarketplaces, and the shared settings declare no marketplace",
+      env: "a settings env block can load a plugin folder (CLAUDE_CODE_PLUGIN_DIRS) or change how plugins and marketplaces load"
+    } as $why
+    | ($allow["*"] + ($allow[$file] // [])) as $ok
+    | [inputs]
     | if length != 1 then error("not exactly one JSON document") else .[0] end
     | if type != "object" then error("top level is not an object") else . end
-    | (if has("enabledPlugins") then .enabledPlugins else {} end) as $ep
-    | (if has("extraKnownMarketplaces") then .extraKnownMarketplaces else {} end) as $ekm
-    | (if ($ep | type) != "object" then
-         "enabledPlugins is \($ep | type), not an object"
-       else
-         $ep | to_entries[]
-         | if (.value | type) != "boolean" then
-             "enabledPlugins entry \(.key | show) is \(.value | show), not a boolean"
-           elif .value then
-             "enabledPlugins entry \(.key | show) is true: the shared settings enable no plugin"
+    | (keys_unsorted[] | select(IN($ok[]) | not)
+       | "\(show) \($notallowed): \($why[.] // "adding a key is a reviewed change to validate-config.sh")"),
+      (if has("syncClaudeAiPlugins") | not then
+         "syncClaudeAiPlugins is absent: the shared settings set it to false, so no claude.ai-synced plugin loads"
+       elif .syncClaudeAiPlugins != false then
+         "syncClaudeAiPlugins is \(.syncClaudeAiPlugins | show), not false: the shared settings set it to false, so no claude.ai-synced plugin loads"
+       else empty end),
+      (.permissions
+       | if type == "object" then
+           if has("additionalDirectories") then
+             "permissions.additionalDirectories is present: a directory added through it can bring its own .claude settings, plugins and marketplaces included"
            else empty end
-       end),
-      (if ($ekm | type) != "object" then
-         "extraKnownMarketplaces is \($ekm | type), not an object"
-       else
-         $ekm | keys_unsorted[]
-         | "extraKnownMarketplaces declares marketplace \(show): the shared settings declare no marketplace"
-       end)
+         else empty end)
   '
 }
 
-# p663_first_line — the first line of stdin, printable ASCII only, capped, so
-# a tool or parser message quoted in a FAIL line cannot forge or disguise it.
+# p663_first_line / p663_last_line — the first line of stdin (jq's output), or
+# its last non-blank line (jq's stderr: its own error comes last, after any
+# warning), printable ASCII only, capped, so a tool or parser message quoted in
+# a FAIL line cannot forge or disguise it.
 p663_first_line() { sed -n 1p | LC_ALL=C tr -cd '[:print:]' | cut -c 1-200; }
+p663_last_line() { sed '/^[[:space:]]*$/d' | tail -n 1 | LC_ALL=C tr -cd '[:print:]' | cut -c 1-200; }
 
 p663_fail=0
-p663_probe_want="$(printf '%s\n' \
-  'enabledPlugins entry "p@m" is true: the shared settings enable no plugin' \
-  'extraKnownMarketplaces declares marketplace "m": the shared settings declare no marketplace')"
-p663_probe_got="$(printf '%s' '{"enabledPlugins": {"p@m": true, "q@m": false}, "extraKnownMarketplaces": {"m": {}}}' \
-  | plugin_settings_violations 2>&1)"
-if [ "$p663_probe_got" != "$p663_probe_want" ]; then
-  echo "FAIL: jq could not judge the built-in plugin-settings fixture (got: $(p663_first_line <<<"$p663_probe_got")) — a tool failure (jq missing, broken or incompatible), not a defect in the shared settings; no shared settings file was checked"
+if ! p663_err="$(mktemp)"; then
+  echo "FAIL: mktemp failed — no shared settings file was checked for plugins"
   p663_fail=1
 else
-  for p663_file in home/settings.base.json settings.json settings.example.json; do
-    if [ ! -f "$p663_file" ]; then
-      echo "FAIL: $p663_file not found — cannot verify it enables no plugin and declares no marketplace"
-      p663_fail=1
-      continue
-    fi
-    if ! p663_hits="$(plugin_settings_violations 2>&1 <"$p663_file")"; then
-      echo "FAIL: $p663_file cannot be checked for plugins — it is unreadable or not exactly one JSON object ($(p663_first_line <<<"$p663_hits"))"
-      p663_fail=1
-      continue
-    fi
-    if [ -z "$p663_hits" ]; then
-      echo "ok:   $p663_file enables no plugin and declares no marketplace (no enabledPlugins value is true; extraKnownMarketplaces is absent or empty)"
+  # The probe: one key outside the allowlist, carrying a code point above DEL
+  # and an astral one, so both escaping branches of `show` run on this jq.
+  # Judged on stdout and exit status alone; stderr is quoted only on failure.
+  p663_probe_rc=0
+  p663_probe_got="$(printf '%s' '{"syncClaudeAiPlugins": false, "hooks": {}, "z\u00e9\ud83d\ude00": 0}' \
+    | plugin_settings_violations probe 2>"$p663_err")" || p663_probe_rc=$?
+  # Compared by fixed prefix, not a glob (a backslash in the expected text
+  # would be a glob escape), so the wording lives only in P663_NOT_ALLOWED.
+  p663_probe_want='"z\u00e9\ud83d\ude00" '"$P663_NOT_ALLOWED: "
+  if [ "$p663_probe_rc" -ne 0 ] || [[ "$p663_probe_got" == *$'\n'* ]] \
+    || [ "${p663_probe_got:0:${#p663_probe_want}}" != "$p663_probe_want" ]; then
+    if [ "$p663_probe_rc" -ne 0 ]; then
+      p663_probe_said="$(p663_last_line <"$p663_err")"
     else
-      while IFS= read -r p663_hit; do
-        echo "FAIL: $p663_file: $p663_hit"
-      done <<<"$p663_hits"
-      p663_fail=1
+      p663_probe_said="$(p663_first_line <<<"$p663_probe_got")"
     fi
-  done
+    echo "FAIL: jq could not judge the built-in plugin-settings fixture (exit $p663_probe_rc; got: $p663_probe_said) — a tool failure (jq missing, broken or incompatible), not a defect in the shared settings; no shared settings file was checked"
+    p663_fail=1
+  else
+    for p663_file in home/settings.base.json settings.json settings.example.json; do
+      if [ ! -f "$p663_file" ]; then
+        echo "FAIL: $p663_file not found — cannot verify it carries only allowlisted keys"
+        p663_fail=1
+        continue
+      fi
+      # shellcheck disable=SC2094  # the argument only names the file's allowlist entry; nothing writes it
+      if ! p663_hits="$(plugin_settings_violations "$p663_file" <"$p663_file" 2>"$p663_err")"; then
+        echo "FAIL: $p663_file cannot be checked for plugins — it is unreadable or not exactly one JSON object ($(p663_last_line <"$p663_err"))"
+        p663_fail=1
+        continue
+      fi
+      if [ -z "$p663_hits" ]; then
+        echo "ok:   $p663_file carries only allowlisted top-level keys, so no plugin, marketplace or env key, sets syncClaudeAiPlugins to false and adds no directory"
+      else
+        while IFS= read -r p663_hit; do
+          echo "FAIL: $p663_file: $p663_hit"
+        done <<<"$p663_hits"
+        p663_fail=1
+      fi
+    done
+  fi
+  rm -f "$p663_err"
 fi
 [ "$p663_fail" -eq 0 ] || fail=1
 

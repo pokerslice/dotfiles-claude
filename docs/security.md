@@ -691,34 +691,56 @@ commit SHA (or a verified checksum) fixes the bytes:
 
 **Plugins and marketplaces: none shipped, none allowed in the shared settings
 (AB#663).** The shared settings (`home/settings.base.json`, its byte-identical
-mirror `settings.json`, and `settings.example.json`) enable no plugin and
-declare no marketplace. The validate-config.sh section "Shared settings enable
-no plugin and declare no marketplace (AB#663)" reads all three files directly
-and fails, naming the file and the entry, on any `enabledPlugins` entry set to
-`true` and on every marketplace declared under `extraKnownMarketplaces`,
-whatever its source, ref or `autoUpdate` setting. An `enabledPlugins` entry set
-to `false`, and an empty object under either key, pass. It also fails on a
-file that is missing, unreadable or not exactly one JSON object, on either key
-holding something other than an object, and on a non-boolean `enabledPlugins`
-value; a `jq` that cannot judge a built-in fixture is reported as a tool
-failure, and no file passes. There is no pinned opt-in. Claude Code (as read in
-version 2.1.316) clones a marketplace with `git clone --branch <ref>`, which
-does not accept a commit SHA, and ignores a declared source for its reserved
-marketplace names, `claude-plugins-official` among them, so no shape of these
-settings is known to pin a plugin at runtime. Even a marketplace declared with
-a 40-character commit SHA and `autoUpdate: false` is refused. Allowing a
-pinned opt-in again waits on a follow-up item that must first prove Claude Code
-loads a marketplace at exactly the pinned commit.
+mirror `settings.json`, and `settings.example.json`) enable no plugin, declare
+no marketplace and turn the claude.ai plugin sync off. The validate-config.sh
+section "Shared settings carry only allowlisted top-level keys and no plugin or
+marketplace (AB#663)" reads all three files directly and holds them to an
+allowlist of top-level keys: `hooks`, `permissions`, `sandbox`,
+`skipWorkflowUsageWarning`, `syncClaudeAiPlugins` and `thinking`, plus `model`
+in `settings.example.json` only. Any other key fails, naming the file and the
+key, whatever its value. That covers `enabledPlugins` (even empty or set to
+`false`), `extraKnownMarketplaces`, `additionalMarketplaces` (which Claude Code
+reads as `extraKnownMarketplaces`) and `env` (whose
+`CLAUDE_CODE_PLUGIN_DIRS` loads a plugin folder, enabled, with no
+`enabledPlugins` entry), and it covers a key Claude Code adds later, because a
+key nobody reviewed is refused rather than missed. Adding a key to the
+allowlist is a reviewed change to `scripts/validate-config.sh`. The section
+also fails when `syncClaudeAiPlugins` is absent or anything but literal
+`false`: Claude Code can sync the plugins of the user's claude.ai account and
+load them in every session, and `false` is the only value that closes that
+channel. It fails on `permissions.additionalDirectories`: Claude Code reads
+`enabledPlugins` and marketplace declarations from the `.claude` settings of a
+directory added with `--add-dir`, a directory added through this key was not
+shown to be treated differently, and so the shared settings add none. It fails
+closed on a file that is missing, unreadable or not exactly
+one JSON object, and a `jq` that cannot judge a built-in fixture is reported
+as a tool failure, and no file passes.
 
-Limits: the gate reads those three files only, so it pins nothing a user
-enables elsewhere. The only durable place to opt in to a plugin is a project's
-own `.claude/settings.json` (or `.claude/settings.local.json`), which the gate
-does not check and nothing here pins. An operator's `~/.claude/settings.json`
-is not such a place: `scripts/install.sh` regenerates it from
-`home/settings.base.json` and the machine overlay, so a plugin entry added
-there is overwritten by the next install that finds the file changed, and the
-machine overlay (`~/.claude/settings.machine.json`) cannot carry plugin keys,
-because `install.sh` admits only `model`, `effortLevel` and `tui` from it.
+There is no pinned opt-in. Claude Code (as read in version 2.1.316) clones a
+marketplace with `git clone --branch <ref>`, which does not accept a commit
+SHA, and ignores a declared source for its reserved marketplace names,
+`claude-plugins-official` among them, so no shape of these settings is known
+to pin a plugin at runtime. Even a marketplace declared with a 40-character
+commit SHA and `autoUpdate: false` is refused. Allowing a pinned opt-in again
+waits on AB#863, which must first prove Claude Code loads a marketplace at
+exactly the pinned commit.
+
+Limits: this is a settings gate on those three files, not a runtime
+guarantee, so it pins nothing enabled elsewhere. Managed settings, a project's
+own `.claude/settings.json` (or `.claude/settings.local.json`), a file passed
+with `--settings`, the settings of a directory added with `--add-dir`, and a
+plugin an operator installs by hand are all outside it, and nothing here pins
+them; each is a durable place to opt in to a plugin. Claude Code's own
+automatic install of its official marketplace is runtime behaviour, not a
+key in these files, and is not covered here either. The gate does not
+interpret hook commands or permission rules: a hook is a command reviewed with
+the rest of `home/settings.base.json`, and what it runs is not judged here. An
+operator's `~/.claude/settings.json` is not a durable place:
+`scripts/install.sh` regenerates it from `home/settings.base.json` and the
+machine overlay, so a plugin entry added there is overwritten by the next
+install that finds the file changed, and the machine overlay
+(`~/.claude/settings.machine.json`) cannot carry plugin keys, because
+`install.sh` admits only `model`, `effortLevel` and `tui` from it.
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.

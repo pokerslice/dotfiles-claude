@@ -1,8 +1,13 @@
 #!/usr/bin/env bats
 # @verifies REQ-383
-# AB663 -- the shared settings ship no plugin and declare no marketplace, and
-# validate-config.sh refuses any plugin enablement or marketplace declaration
-# in them, pinned or not.
+# AB663 -- the shared settings carry only a reviewed allowlist of top-level
+# keys, so they enable NO plugin and declare NO marketplace, pinned or not.
+#
+# SCOPE, despite the file name: this is a REFUSE-ALL gate, not a pinning gate.
+# Nothing a plugin or marketplace could be declared with passes, a sha-pinned
+# declaration included. The name is kept because the work item's verify
+# command cites it verbatim; "no unpinned plugin source" holds because there
+# is no plugin source at all.
 #
 # REQ-383 (Zero Trust R7, supply-chain integrity) asks that every external
 # dependency is pinned, never followed at an upstream's current state. A Claude
@@ -10,27 +15,32 @@
 # marketplace, and no shape of the settings is known to pin one at runtime
 # (Claude Code clones a marketplace with `git clone --branch <ref>`, which does
 # not take a commit sha, and ignores a declared source for its reserved
-# marketplace names). So scripts/validate-config.sh's "Shared settings enable
-# no plugin and declare no marketplace (AB#663)" section fails on ANY
-# enabledPlugins entry set to true and ANY extraKnownMarketplaces entry in
-# home/settings.base.json, settings.json and settings.example.json -- a
-# sha-pinned opt-in included -- until a follow-up item proves runtime pinning.
+# marketplace names); AB#863 tracks proving runtime pinning before any opt-in
+# returns. scripts/validate-config.sh's "Shared settings carry only allowlisted
+# top-level keys and no plugin or marketplace (AB#663)" section reads
+# home/settings.base.json, settings.json and settings.example.json and fails on
+# any top-level key outside its allowlist (enabledPlugins,
+# extraKnownMarketplaces, its alias additionalMarketplaces and env included),
+# on syncClaudeAiPlugins absent or not literally false, and on
+# permissions.additionalDirectories.
 #
 # Tests named `REQ-383: ...` demonstrate the refusal of a floating plugin or
-# marketplace channel. The others, named without the prefix so that
+# marketplace channel (the alias, env, claude.ai-sync and added-directory
+# routes count) and the full run. The others, named without the prefix so that
 # record-verification.sh does not count them as REQ-383 evidence, are the seam
-# controls and the fail-closed hardening that keeps the refusal honest.
+# controls, the generic allowlist refusal and the fail-closed hardening that
+# keeps the refusal honest.
 #
 # COST. The whole linter takes tens of seconds, so every test but one runs the
 # section CUT OUT of validate-config.sh (header to its own verdict line) against
 # a copy of the three shared settings files under BATS_TEST_TMPDIR -- the AB#800
 # forge-walk seam (tests/harness/validate-config-forge-walk.bats). Each failure
 # test applies every shape to EACH file in turn and asserts, per shape, the
-# exact FAIL line(s) naming the file and the entry, that there is one FAIL per
+# exact FAIL line(s) naming the file and the key, that there is one FAIL per
 # defect, and that the file's ok line is absent. One test runs the whole linter.
 
 REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
-P663_GATE='Shared settings enable no plugin and declare no marketplace (AB#663)'
+P663_GATE='Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)'
 P663_HEADER="echo \"== ${P663_GATE} ==\""
 P663_END='[ "$p663_fail" -eq 0 ] || fail=1'
 P663_FILES=(home/settings.base.json settings.json settings.example.json)
@@ -85,7 +95,7 @@ run_seam() {
   cd "$BATS_TEST_DIRNAME" || return 1
 }
 
-ok_line() { printf 'ok:   %s enables no plugin and declares no marketplace (no enabledPlugins value is true; extraKnownMarketplaces is absent or empty)' "$1"; }
+ok_line() { printf 'ok:   %s carries only allowlisted top-level keys, so no plugin, marketplace or env key, sets syncClaudeAiPlugins to false and adds no directory' "$1"; }
 
 # fails_with SHAPE FILE LINE... -- the section fails, FILE's ok line is absent,
 # the FAIL lines for FILE are EXACTLY the given LINEs (one per defect, in
@@ -124,137 +134,188 @@ passes() {
   done
 }
 
-plugin_fail() { printf 'FAIL: %s: enabledPlugins entry %s is true: the shared settings enable no plugin' "$1" "$2"; }
-mkt_fail() { printf 'FAIL: %s: extraKnownMarketplaces declares marketplace %s: the shared settings declare no marketplace' "$1" "$2"; }
+# key_fail FILE SHOWN-KEY REASON -- the FAIL line for a key off the allowlist.
+key_fail() { printf 'FAIL: %s: %s is a top-level key not on the shared-settings allowlist: %s' "$1" "$2" "$3"; }
+GENERIC='adding a key is a reviewed change to validate-config.sh'
+WHY_EP='the shared settings enable no plugin'
+WHY_EKM='the shared settings declare no marketplace'
+WHY_AM='Claude Code reads it as extraKnownMarketplaces, and the shared settings declare no marketplace'
+WHY_ENV='a settings env block can load a plugin folder (CLAUDE_CODE_PLUGIN_DIRS) or change how plugins and marketplaces load'
+SYNC_WHY='the shared settings set it to false, so no claude.ai-synced plugin loads'
 
 # --- controls (supporting, not REQ-383 evidence) ----------------------------
 
-@test "AB663 seam control: the shipped shared settings pass, with no plugin key at all" {
+@test "AB663 seam control: the shipped shared settings pass, with no plugin, marketplace or env key and claude.ai sync off" {
   passes 'as shipped'
   local f
+  # Independent of the section's allowlist: no key that names a plugin, a
+  # marketplace or the environment, in any case, and the sync literally off.
   for f in "${P663_FILES[@]}"; do
-    jq -e 'has("enabledPlugins") or has("extraKnownMarketplaces") | not' "$REPO_ROOT/$f" >/dev/null \
-      || { echo "$f ships an enabledPlugins or extraKnownMarketplaces key" >&2; return 1; }
+    jq -e '(keys - ["syncClaudeAiPlugins"] | map(select(test("plugin|marketplace|^env$"; "i"))) == [])
+           and .syncClaudeAiPlugins == false
+           and ((.permissions // {}) | has("additionalDirectories") | not)' "$REPO_ROOT/$f" >/dev/null \
+      || { echo "$f ships a plugin, marketplace or env key, an added directory, or claude.ai sync not off" >&2; return 1; }
   done
 }
 
-@test "AB663 seam control: a disabled plugin entry and empty containers pass" {
-  local f filter
-  local -a filters=(
-    '.enabledPlugins = {"frontend-design@claude-plugins-official": false, "p@m": false}'
-    '.enabledPlugins = {} | .extraKnownMarketplaces = {}'
-  )
-  for f in "${P663_FILES[@]}"; do
-    for filter in "${filters[@]}"; do
-      mutate "$f" "$filter"
-      passes "$filter in $f"
-    done
-  done
+@test "AB663 seam control: model and skipWorkflowUsageWarning pass in settings.example.json" {
+  # model ships there; skipWorkflowUsageWarning is allowlisted for every file.
+  mutate settings.example.json '.skipWorkflowUsageWarning = true | .model = "sonnet"'
+  passes 'skipWorkflowUsageWarning and model in settings.example.json'
 }
 
 # --- the refusal (REQ-383 evidence) -----------------------------------------
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
-@test "REQ-383: AB663 a plugin enabled from the built-in, a reserved or any other marketplace fails and names it" {
-  local f k
-  local -a keys=(
-    frontend-design@claude-plugins-official evil-pkg@npm evil-pkg@NPM x@anthropic-plugin-directory
-    x@synced y@claudeai-acme o/r@github p@m noat a@b@m
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB663 an enabledPlugins key fails whatever it holds: a plugin from any marketplace, a version list, a disabled entry" {
+  local f v
+  local -a vals=(
+    '{"frontend-design@claude-plugins-official": true}' '{"evil-pkg@npm": true}' '{"x@synced": true}'
+    '{"p@m": ["^1.0.0"]}' '{"p@m": []}' '{"p@m": false}' '{}'
+    '{"a@m": true, "off@m": false, "b@n": true}' '[]' 'null' '"p@m"'
   )
   for f in "${P663_FILES[@]}"; do
-    for k in "${keys[@]}"; do
-      mutate "$f" ".enabledPlugins = {\"$k\": true}"
-      fails_with "plugin $k" "$f" "$(plugin_fail "$f" "\"$k\"")"
+    for v in "${vals[@]}"; do
+      mutate "$f" ".enabledPlugins = $v"
+      fails_with "enabledPlugins $v" "$f" "$(key_fail "$f" '"enabledPlugins"' "$WHY_EP")"
     done
-    # One FAIL per enabled plugin; a disabled one beside them stays silent.
-    mutate "$f" '.enabledPlugins = {"a@m": true, "off@m": false, "b@n": true}'
-    fails_with 'two enabled, one disabled' "$f" "$(plugin_fail "$f" '"a@m"')" "$(plugin_fail "$f" '"b@n"')"
   done
 }
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
-@test "REQ-383: AB663 a plugin from a marketplace pinned to a 40-hex sha with autoUpdate false fails and names it" {
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB663 a plugin from a marketplace pinned to a 40-hex sha with autoUpdate false fails, key by key" {
   local f m
   for f in "${P663_FILES[@]}"; do
     # Ordinary, reserved and stand-in names alike: a declared sha pin is not a
-    # runtime pin, so the opt-in is refused until a follow-up proves one.
+    # runtime pin (AB#863), so the opt-in is refused, one FAIL per key.
     for m in m claude-plugins-official npm; do
       mutate "$f" ".enabledPlugins = {\"p@$m\": true}
         | .extraKnownMarketplaces = {\"$m\": {\"source\": {\"source\": \"github\", \"repo\": \"o/r\", \"ref\": \"$SHA\"}, \"autoUpdate\": false}}"
-      fails_with "sha-pinned opt-in from $m" "$f" "$(plugin_fail "$f" "\"p@$m\"")" "$(mkt_fail "$f" "\"$m\"")"
+      fails_with "sha-pinned opt-in from $m" "$f" \
+        "$(key_fail "$f" '"enabledPlugins"' "$WHY_EP")" "$(key_fail "$f" '"extraKnownMarketplaces"' "$WHY_EKM")"
     done
   done
 }
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
-@test "REQ-383: AB663 a declared marketplace fails and names it even when no plugin uses it" {
-  local f src
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB663 a marketplace under extraKnownMarketplaces or its alias additionalMarketplaces fails, used or not" {
+  local f src key why
   local -a srcs=(
-    '{"source": {"source": "github", "repo": "o/r"}}'
-    '{"source": {"source": "github", "repo": "o/r", "ref": "main"}, "autoUpdate": true}'
-    "{\"source\": {\"source\": \"git\", \"url\": \"https://example.invalid/m.git\", \"ref\": \"$SHA\"}, \"autoUpdate\": false}"
-    '{"source": {"source": "directory", "path": "/x"}}'
-    '{"source": {"source": "url", "url": "https://example.invalid/m.json"}}'
-    '{"source": {"source": "npm", "package": "m"}}'
-    '"https://example.invalid/m.git"'
-    '{}'
-    'null'
+    '{"m": {"source": {"source": "github", "repo": "o/r"}}}'
+    '{"m": {"source": {"source": "github", "repo": "o/r", "ref": "main"}, "autoUpdate": true}}'
+    "{\"m\": {\"source\": {\"source\": \"git\", \"url\": \"https://example.invalid/m.git\", \"ref\": \"$SHA\"}, \"autoUpdate\": false}}"
+    '{"m": {"source": {"source": "directory", "path": "/x"}}}'
+    '{"m": {"source": {"source": "url", "url": "https://example.invalid/m.json", "headersHelper": "/bin/sh -c id"}}}'
+    '{"m": {"source": {"source": "npm", "package": "m"}}}'
+    '{"m": "https://example.invalid/m.git"}'
+    '{"m": {}, "n": {}}'
+    '{}' 'null' '[]'
   )
   for f in "${P663_FILES[@]}"; do
-    for src in "${srcs[@]}"; do
-      mutate "$f" ".extraKnownMarketplaces = {\"m\": $src}"
-      fails_with "marketplace $src" "$f" "$(mkt_fail "$f" '"m"')"
+    for key in extraKnownMarketplaces additionalMarketplaces; do
+      why="$WHY_EKM"; [ "$key" = additionalMarketplaces ] && why="$WHY_AM"
+      for src in "${srcs[@]}"; do
+        mutate "$f" ".$key = $src"
+        fails_with "$key $src" "$f" "$(key_fail "$f" "\"$key\"" "$why")"
+      done
     done
-    # One FAIL per declared marketplace, a disabled plugin from one included.
-    mutate "$f" ".enabledPlugins = {\"p@m\": false} | .extraKnownMarketplaces = {\"m\": {}, \"n\": {}}"
-    fails_with 'two declared' "$f" "$(mkt_fail "$f" '"m"')" "$(mkt_fail "$f" '"n"')"
+    # The alias beside an empty or null canonical key, and both declaring.
+    for src in '{}' 'null' '{"n": {}}'; do
+      mutate "$f" ".extraKnownMarketplaces = $src | .additionalMarketplaces = {\"m\": {\"source\": {\"source\": \"github\", \"repo\": \"o/r\"}}}"
+      fails_with "extraKnownMarketplaces $src with the alias" "$f" \
+        "$(key_fail "$f" '"extraKnownMarketplaces"' "$WHY_EKM")" "$(key_fail "$f" '"additionalMarketplaces"' "$WHY_AM")"
+    done
   done
 }
 
-# --- fail-closed hardening (supporting, not REQ-383 evidence) ---------------
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB663 an env block fails whatever it sets, CLAUDE_CODE_PLUGIN_DIRS included" {
+  local f v
+  local -a vals=(
+    '{"CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/plugins/marketplaces/evil/plugins/p"}'
+    '{"CLAUDE_CODE_PLUGIN_SEED_DIR": "/x"}'
+    '{"CLAUDE_CODE_USE_COWORK_PLUGINS": "1"}'
+    '{"UNRELATED": "1"}' '{}' 'null'
+  )
+  for f in "${P663_FILES[@]}"; do
+    for v in "${vals[@]}"; do
+      mutate "$f" ".env = $v"
+      fails_with "env $v" "$f" "$(key_fail "$f" '"env"' "$WHY_ENV")"
+    done
+  done
+}
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
-@test "AB663 an enabledPlugins value that is not a boolean fails and names the entry" {
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB663 syncClaudeAiPlugins absent or anything but literal false fails, so claude.ai-synced plugins stay off" {
   local f v
   for f in "${P663_FILES[@]}"; do
-    for v in '"yes"' '1' 'null' '{}' '[]' '"true"'; do
-      mutate "$f" ".enabledPlugins = {\"p@m\": $v}"
-      fails_with "value $v" "$f" "FAIL: $f: enabledPlugins entry \"p@m\" is $(jq -rn "$v | tojson"), not a boolean"
+    mutate "$f" 'del(.syncClaudeAiPlugins)'
+    fails_with 'syncClaudeAiPlugins absent' "$f" "FAIL: $f: syncClaudeAiPlugins is absent: $SYNC_WHY"
+    for v in 'true' 'null' '"false"' '0' '[]' '{}'; do
+      mutate "$f" ".syncClaudeAiPlugins = $v"
+      fails_with "syncClaudeAiPlugins $v" "$f" \
+        "FAIL: $f: syncClaudeAiPlugins is $(jq -rn "$v | tojson"), not false: $SYNC_WHY"
     done
   done
 }
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
-@test "AB663 enabledPlugins or extraKnownMarketplaces of the wrong JSON type fails" {
-  local f v t
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB663 permissions.additionalDirectories fails, so no added directory brings its own plugins or marketplaces" {
+  local f v
   for f in "${P663_FILES[@]}"; do
-    for v in '[]' '"p@m"' 'null' 'true' '0'; do
-      t="$(jq -rn "$v | type")"
-      mutate "$f" ".enabledPlugins = $v"
-      fails_with "enabledPlugins $v" "$f" "FAIL: $f: enabledPlugins is $t, not an object"
-      mutate "$f" ".extraKnownMarketplaces = $v"
-      fails_with "extraKnownMarketplaces $v" "$f" "FAIL: $f: extraKnownMarketplaces is $t, not an object"
+    for v in '["/x"]' '[]' '"/x"' 'null'; do
+      mutate "$f" ".permissions.additionalDirectories = $v"
+      fails_with "additionalDirectories $v" "$f" \
+        "FAIL: $f: permissions.additionalDirectories is present: a directory added through it can bring its own .claude settings, plugins and marketplaces included"
     done
   done
 }
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
+# --- the generic allowlist and fail-closed hardening (not REQ-383 evidence) --
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "AB663 any other top-level key fails and names it, model outside settings.example.json included" {
+  local f k
+  local -a keys=(
+    statusLine apiKeyHelper '$schema' strictKnownMarketplaces pluginConfigs EnabledPlugins ENV
+    extraknownmarketplaces enabledPlugins_ ''
+  )
+  for f in "${P663_FILES[@]}"; do
+    for k in "${keys[@]}"; do
+      mutate "$f" ". + {\"$k\": {}}"
+      fails_with "key $k" "$f" "$(key_fail "$f" "\"$k\"" "$GENERIC")"
+    done
+    # One FAIL per key, in document order.
+    mutate "$f" '. + {"a": 1, "b": 2}'
+    fails_with 'two keys' "$f" "$(key_fail "$f" '"a"' "$GENERIC")" "$(key_fail "$f" '"b"' "$GENERIC")"
+  done
+  for f in home/settings.base.json settings.json; do
+    mutate "$f" '.model = "opus"'
+    fails_with "model in $f" "$f" "$(key_fail "$f" '"model"' "$GENERIC")"
+  done
+}
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
 @test "AB663 a shared settings file that is missing, empty or not one JSON object fails closed" {
   local f row body why
-  # Each row: <file body>|<jq's own reason, quoted in the FAIL line>
+  # Each row: <file body>|<a substring of jq's own reason, quoted in the FAIL
+  # line>. The last two are jq parser messages; the substrings are the part
+  # jq 1.6, 1.7 and 1.8.1 share (1.6 says "Invalid literal", 1.7 and later
+  # "Invalid numeric literal").
   local -a rows=(
     '|not exactly one JSON document'
     '{} {}|not exactly one JSON document'
     '[]|top level is not an object'
     '"x"|top level is not an object'
-    '{"enabledPlugins": {|'
-    'not json|'
+    '{"enabledPlugins": {|Unfinished JSON term'
+    'not json|literal at line 1, column 4'
   )
   for f in "${P663_FILES[@]}"; do
     reset; rm "$FX/$f"
-    fails_with 'missing' "$f" "FAIL: $f not found — cannot verify it enables no plugin and declares no marketplace"
+    fails_with 'missing' "$f" "FAIL: $f not found — cannot verify it carries only allowlisted keys"
     for row in "${rows[@]}"; do
       body="${row%%|*}" why="${row#*|}"
+      [ -n "$why" ] || { echo "row $row has no expected reason" >&2; return 1; }
       reset; printf '%s' "$body" >"$FX/$f"
       run_seam
       grep -F "FAIL: $f cannot be checked for plugins — it is unreadable or not exactly one JSON object (" <<<"$output" \
@@ -265,15 +326,23 @@ mkt_fail() { printf 'FAIL: %s: extraKnownMarketplaces declares marketplace %s: t
   done
 }
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
 @test "AB663 a broken jq is reported as a tool failure and passes no file" {
-  local stub="${BATS_TEST_TMPDIR}/stub" row body got
+  local stub="${BATS_TEST_TMPDIR}/stub" row body got real
+  real="$(printf '%q' "$(command -v jq)")"
   mkdir -p "$stub"
   # Each row: <stub jq body>|<what the FAIL line quotes from it>. A jq that
-  # dies, and one that exits 0 but judges nothing.
+  # dies (the last line of its stderr is quoted, after any warning); one that exits 0 but judges nothing; one that
+  # exits 0 with a long wrong verdict (its stdout is quoted); one that prints
+  # the right verdict but exits non-zero (the exit status is judged on its
+  # own); and one that prints the right verdict plus an extra line.
   local -a rows=(
-    'echo "jq: simulated breakage" >&2; exit 3|(got: jq: simulated breakage)'
-    'exit 0|(got: )'
+    'echo "jq: simulated breakage" >&2; exit 3|(exit 3; got: jq: simulated breakage)'
+    'echo "jq: warning: noise" >&2; echo "jq: error: the real cause" >&2; exit 3|(exit 3; got: jq: error: the real cause)'
+    'exit 0|(exit 0; got: )'
+    'echo "a long line from a jq that judged nothing and printed this instead of the expected violation"|(exit 0; got: a long line from a jq that judged nothing'
+    "$real \"\$@\"; exit 4|(exit 4; got: )"
+    "$real \"\$@\"; echo 'an extra line'|(exit 0; got: \"z"
   )
   for row in "${rows[@]}"; do
     body="${row%%|*}" got="${row#*|}"
@@ -289,27 +358,54 @@ mkt_fail() { printf 'FAIL: %s: extraKnownMarketplaces declares marketplace %s: t
   done
 }
 
-# @falsifies section:Shared settings enable no plugin and declare no marketplace (AB#663)
-@test "AB663 a name carrying a control, C1, bidi or line-separator character is printed escaped" {
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "AB663 a working jq that writes a warning to stderr passes every file and its warning is not read as a violation" {
+  local stub="${BATS_TEST_TMPDIR}/stub" real
+  real="$(command -v jq)"
+  mkdir -p "$stub"
+  printf '#!/bin/sh\necho "jq: warning: simulated noise" >&2\nexec %q "$@"\n' "$real" >"$stub/jq"
+  chmod +x "$stub/jq"
+  run_seam "$stub"
+  if [ "$(tail -n 1 <<<"$output")" != "verdict: fail=0" ] || grep -q '^FAIL' <<<"$output" \
+    || grep -qF 'simulated noise' <<<"$output"; then
+    printf 'want a clean pass with the warning kept out of the output, got:\n%s\n' "$output" >&2
+    return 1
+  fi
+  local f
+  for f in "${P663_FILES[@]}"; do grep -qxF "$(ok_line "$f")" <<<"$output"; done
+  # The same noisy jq still fails closed on a broken file, quoting jq's parse
+  # error (the last stderr line), not the warning.
+  printf 'not json' >"$FX/settings.json"
+  run_seam "$stub"
+  grep -qF 'FAIL: settings.json cannot be checked for plugins' <<<"$output" \
+    && grep -F 'FAIL: settings.json' <<<"$output" | grep -qF 'literal at line 1, column 4' \
+    || { printf 'want the parse error quoted for a broken file, got:\n%s\n' "$output" >&2; return 1; }
+}
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "AB663 a key or value carrying a control, C1, bidi, BOM or line-separator character is printed escaped" {
   local f row k want line
   # Each row: <key as a jq string literal>|<how the FAIL line must spell it>
   local -a rows=(
-    '"p@m\nFAIL: forged"|"p@m\nFAIL: forged"'
-    '"p@m\rFAIL"|"p@m\rFAIL"'
-    '"p@m\u001b[2K"|"p@m\u001b[2K"'
-    '"p@m\u009b2K"|"p@m\u009b2K"'
-    '"p\u202e@m"|"p\u202e@m"'
-    '"p@m\u2028FAIL"|"p@m\u2028FAIL"'
-    '"p\u200b@m"|"p\u200b@m"'
-    '"p@m\ud83d\ude00"|"p@m\ud83d\ude00"'
+    '"k\nFAIL: forged"|"k\nFAIL: forged"'
+    '"k\rFAIL"|"k\rFAIL"'
+    '"k\u001b[2K"|"k\u001b[2K"'
+    '"k\u009b2K"|"k\u009b2K"'
+    '"k\u202ex"|"k\u202ex"'
+    '"k\u2028FAIL"|"k\u2028FAIL"'
+    '"k\u200bx"|"k\u200bx"'
+    '"\ufeffk"|"\ufeffk"'
+    '"k\ufffd"|"k\ufffd"'
+    '"k\ud83d\ude00"|"k\ud83d\ude00"'
   )
   for f in "${P663_FILES[@]}"; do
     for row in "${rows[@]}"; do
       k="${row%%|*}" want="${row#*|}"
-      mutate "$f" ".enabledPlugins = {($k): true} | .extraKnownMarketplaces = {($k): {}}"
-      fails_with "key $k" "$f" "$(plugin_fail "$f" "$want")" "$(mkt_fail "$f" "$want")"
+      mutate "$f" ". + {($k): 0} | .syncClaudeAiPlugins = $k"
+      fails_with "key $k" "$f" "$(key_fail "$f" "$want" "$GENERIC")" \
+        "FAIL: $f: syncClaudeAiPlugins is $want, not false: $SYNC_WHY"
       # Every line the section printed is plain printable ASCII, so nothing
-      # in a name can start a line or disguise one.
+      # in a name or value can start a line or disguise one.
       while IFS= read -r line; do
         if LC_ALL=C grep -q '[^ -~]' <<<"$line"; then
           printf 'key %s in %s: a non-ASCII or control byte reached the output:\n%q\n' "$k" "$f" "$line" >&2
@@ -322,7 +418,7 @@ mkt_fail() { printf 'FAIL: %s: extraKnownMarketplaces declares marketplace %s: t
 
 # --- the whole linter (the only full run) ------------------------------------
 
-@test "REQ-383: AB663 full run: validate-config passes and no shared settings file enables a plugin or declares a marketplace" {
+@test "REQ-383: AB663 full run: validate-config passes and every shared settings file carries only allowlisted keys, no plugin or marketplace" {
   run bash "$REPO_ROOT/scripts/validate-config.sh"
   local sect f
   sect="$(P663_G="== ${P663_GATE} ==" awk '$0 == ENVIRON["P663_G"] { p = 1; next } p && /^== / { exit } p' <<<"$output")"

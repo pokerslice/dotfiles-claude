@@ -165,13 +165,16 @@ The overlay is untracked and unreviewed, so it is confined to an **allowlist**: 
 `home/settings.machine.example.json` on first install. Any other key is dropped with a
 warning naming it — the overlay can never weaken `permissions.deny`/`ask` or replace the
 hooks block. Shared policy (permissions, hooks) lives in `settings.base.json` where
-it is reviewed, and `validate-config.sh` gates its security content in CI. The overlay is
+it is reviewed, and `validate-config.sh` gates its security content in CI, including an
+allowlist of its top-level keys that keeps plugins and marketplaces out (AB#663). The overlay is
 settings only: **no secrets** — those belong in `~/.claude/secrets.env` (mode 0600).
 
 Every allowlisted key must be inert **data**. Settings that name a command Claude Code
 executes — `hooks`, and `statusLine` (`{"type":"command","command":…}`) — are deliberately
 excluded: allowing one would make an unreviewed, untracked file a remote-code-execution
-path. Set those in the tracked, reviewed `settings.base.json` instead.
+path. Set those in the tracked, reviewed `settings.base.json` instead; a top-level key it
+does not carry yet, such as `statusLine`, must first be added to that allowlist in
+`validate-config.sh`, itself a reviewed change.
 
 `install.sh --check` re-renders the merge and compares it against the installed file, so a
 hand-edit of `~/.claude/settings.json` is caught even if it keeps the `_generated` marker.

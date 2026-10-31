@@ -107,6 +107,7 @@
     ]
   },
   "skipWorkflowUsageWarning": true,
+  "syncClaudeAiPlugins": false,
   "thinking": {
     "enabled": true
   }
