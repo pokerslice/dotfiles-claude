@@ -29,24 +29,29 @@ board, a forge with no https:// repository URL, anything else) ids render as
 plain text. Whether pull requests were read at all is the snapshot's answer
 (forge.platform set and no forge.note), never a vendor name.
 
-Work outside the Epics. A Story with no parent Epic or Feature is a normal
-part of delivery, so it is a peer of the Epics: a roadmap row with the same
-progress bar (open, in progress, delivered, from the profile's states), a share
-of the Stories delivered in the recent window beside each Epic's ("Where
-delivery went": the shares add up to every Story delivered there), and a count
-per kind. The kind is the collector's, from the title's leading conventional
-prefix; this file only counts it. A delivered Story is placed in the window by
-the date it entered its current state where the board records one, else by its
-last change (the page says which, and how many); a date more than a day after
-generated_at is no date. When no delivered Story is dated (a board whose
-projection reads no dates, delivery_dates false), the page says the window
-cannot be computed: an unknown is never shown as a zero. A share row is labelled
-by the narrative's roadmap label for that Epic or Feature, else by its board
-title only when the board names this component for it (component_own true, or
-a board that stamps none), else by its id alone; a Story share that points at
-an Epic or Feature the snapshot does not list is refused (65), never shown as
-an untitled row. Board text in a label is stripped of bidirectional controls
-and isolated (<bdi>), so it cannot reorder the id beside it.
+Work outside the Epics. A Story with no parent Epic or Feature on the page is
+a normal part of delivery, so it is a peer of the Epics: a roadmap row with
+the same progress bar (open, in progress, delivered, from the profile's
+states; a Story in a state the profile names as none of those is counted
+apart, never as open), a share of the Stories delivered in the recent window
+beside each Epic's ("Where delivery went": the shares add up to every Story
+delivered there), and a count per kind. The kind is the collector's, from the
+title's leading conventional prefix; this file only counts it. A delivered
+Story is placed in the window by the date it entered its current state where
+the board records one (its latest state change, not its first delivery: a move
+from one delivered state to another dates it again, and the page says so),
+else by its last change (the page says which, and how many); a date more than
+a day after generated_at is no date. When no delivered Story is dated (a board
+whose projection reads no dates, delivery_dates false), the page says the
+window cannot be computed: an unknown is never shown as a zero. A share row is
+labelled by the narrative's roadmap label for that Epic or Feature (the first
+one with any text), else by its board title only when the board names this
+component for it (component_own is not false), else by its id alone; a label
+left empty once its bidirectional controls and blanks are stripped is no
+label. A Story share that points at an Epic or Feature the snapshot does not
+list is refused (65), never shown as an untitled row. Board text in a label is
+stripped of bidirectional controls and isolated (<bdi>), so it cannot reorder
+the id beside it.
 
 Batches. Only the newest batch can be the current one, and only while one of
 its items is still only claimed AND (its newest marker is younger than
@@ -101,7 +106,8 @@ FIGURES = {
 }
 # Figures an attention item may no longer carry, and why. Stories with no parent
 # are shown beside the Epics as a peer (AB#857), never as a risk: an attention
-# item naming this figure is refused under --strict and dropped otherwise.
+# item naming this figure is refused under --strict; otherwise the item is
+# shown without the figure (its text and the work item it names are kept).
 RETIRED_FIGURES = {
     "unparented_open_stories": "Stories outside the Epics are shown beside the roadmap, not as a risk",
 }
@@ -244,6 +250,23 @@ def board_text(s, n):
     return f"<bdi>{esc(BIDI.sub('', str(s))[:n])}</bdi>"
 
 
+def label_text(s):
+    """Text usable as a label: bidirectional controls stripped and blanks
+    trimmed, or None when nothing is left (or there is no text)."""
+    if s is None:
+        return None
+    t = BIDI.sub("", str(s)).strip()
+    return t or None
+
+
+def state_names(v):
+    """A snapshot's list of state names as a set, without blanks or the literal
+    text null (what a missing profile key reads as): neither names a state."""
+    if not isinstance(v, list):
+        return set()
+    return {x for x in v if isinstance(x, str) and x.strip() and x != "null"}
+
+
 def plural(n, one, many):
     return f"{n} {one if n == 1 else many}"
 
@@ -275,7 +298,8 @@ def main(snap_p, narr_p, out_p, strict):
     retired = [a for a in N.get("attention", []) if a.get("figure") in RETIRED_FIGURES]
     for a in retired:
         print(f"render.py: attention item {str(a.get('title'))[:40]!r} names the retired figure "
-              f"{a['figure']!r}: {RETIRED_FIGURES[a['figure']]}", file=sys.stderr)
+              f"{a['figure']!r}: {RETIRED_FIGURES[a['figure']]}"
+              + ("" if strict else "; the item is shown without it"), file=sys.stderr)
     if retired and strict:
         refuse(f"--strict: {len(retired)} attention item(s) name a retired figure; nothing written")
 
@@ -291,7 +315,7 @@ def main(snap_p, narr_p, out_p, strict):
     # (a mock, or any other forge that lists proposals, has real PR data too).
     forge_platform = forge.get("platform")
     prs_read = isinstance(forge_platform, str) and forge_platform != "" and not forge.get("note")
-    DONE = set(S.get("done_states") or [])
+    DONE = state_names(S.get("done_states"))
 
     prs = {p["number"]: p for p in S["merged_prs"]}
     open_prs = S.get("open_prs", [])
@@ -332,11 +356,17 @@ def main(snap_p, narr_p, out_p, strict):
     # Every figure here is computed from the snapshot's Story facts. Delivered
     # and in progress are the process profile's states, as the collector read
     # them. An older snapshot without these facts gets neither view.
-    DELIVERED = set(S.get("delivered_states") or [])
-    IN_PROGRESS = set(S.get("in_progress_states") or [])
+    DELIVERED = state_names(S.get("delivered_states"))
+    IN_PROGRESS = state_names(S.get("in_progress_states"))
+    OPEN = state_names(S.get("open_states"))
     has_outside = isinstance(S.get("outside_stories"), list)
-    outside = [x for x in (S.get("outside_stories") or []) if isinstance(x, dict)]
-    parented = [x for x in (S.get("parented_stories") or []) if isinstance(x, dict)]
+    outside = S["outside_stories"] if has_outside else []
+    parented = S.get("parented_stories")
+    parented = [] if parented is None else parented
+    # Every Story fact is an object, or the snapshot is malformed: refused, so
+    # no Story silently drops out of the counts and the shares.
+    if not isinstance(parented, list) or not all(isinstance(x, dict) for x in outside + parented):
+        raise ValueError("outside_stories and parented_stories must be lists of objects")
     def bucket(state):
         if state in DELIVERED:
             return "delivered"
@@ -344,12 +374,18 @@ def main(snap_p, narr_p, out_p, strict):
             return "closed"
         if state in IN_PROGRESS:
             return "in progress"
-        return "open"
-    out_n = {"open": 0, "in progress": 0, "delivered": 0, "closed": 0}
+        if state in OPEN:
+            return "open"
+        # Removed, cut, or any state the profile does not name: not open work.
+        return "other"
+    out_n = {"open": 0, "in progress": 0, "delivered": 0, "closed": 0, "other": 0}
     for x in outside:
         out_n[bucket(x.get("state"))] += 1
-    out_total = sum(out_n.values())
-    out_done = out_n["delivered"] + out_n["closed"]  # the bar fills like an Epic's: every done state
+    out_all = sum(out_n.values())
+    # The bar fills like an Epic's (every done state), over the Stories whose
+    # state the profile names; one in any other state is neither outstanding nor done.
+    out_total = out_all - out_n["other"]
+    out_done = out_n["delivered"] + out_n["closed"]
     kind_keys = [k for k, _ in KINDS]
     kind_n = {k: [0, 0] for k in kind_keys}  # [Stories, delivered]
     for x in outside:
@@ -400,22 +436,25 @@ def main(snap_p, narr_p, out_p, strict):
     # and at least one delivered Story carries one; otherwise it is unknown.
     window_known = board.get("delivery_dates") is not False and not (delivered and undated == delivered)
     if share_n:
-        share_n.setdefault(("outside", None), 0)  # the peer row is always shown beside the Epics
+        share_n.setdefault(("outside", None), 0)  # beside any Epic row the peer row is shown, even at zero
     share_rows = sorted(share_n.items(), key=lambda kv: (-kv[1], {"epic": 0, "feature": 1, "outside": 2}[kv[0][0]], kv[0][1] or 0))
     share_total = sum(n for _, n in share_rows)
     share_pct = shares([n for _, n in share_rows])
     unlisted = len(epics) + len(loose_ids) - sum(1 for (k, _), _n in share_rows if k != "outside")
-    # A share row's label: the narrative's roadmap label for it, else its board
-    # title only when the board names this component for it (or stamps none),
-    # else its id alone.
+    # A share row's label: the narrative's first roadmap label for it that has
+    # any text, else its board title only when the board names this component
+    # for it (or stamps none: component_own null), else its id alone.
     road_label = {}
     for k in ("shipped", "now", "next", "later"):
         for ref in N["roadmap"][k]:
             for kind in ("epic", "feature"):
-                if _int(ref.get(kind)):
-                    road_label.setdefault((kind, ref[kind]), ref.get("label"))
+                lab = label_text(ref.get("label"))
+                if _int(ref.get(kind)) and lab:
+                    road_label.setdefault((kind, ref[kind]), lab)
     def own_title(item):
-        return item.get("component_own") is not False and item.get("component_stamped") is not False
+        # component_own is false for another component's item and for an
+        # unstamped one on a board that stamps (component_stamped false implies it).
+        return item.get("component_own") is not False
 
     # --- themes: weekly delivery strip (6 weeks, to scale) -------------------
     weeks = 6
@@ -758,13 +797,15 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         ow = W - 20
         r.append(f'<g id="outside-row"><rect x="10" y="{y}" width="{ow}" height="{rowh-14}" rx="6" fill="var(--panel)" stroke="var(--line)" stroke-width="1.2"></rect>')
         r.append(f'<text x="22" y="{y+22}" font-size="15" font-weight="700">Outside the Epics</text>')
-        r.append(f'<text class="sub" x="22" y="{y+40}">Stories with no parent Epic or Feature</text>')
+        r.append(f'<text class="sub" x="22" y="{y+40}">Stories with no parent Epic or Feature on this page</text>')
         bwid = ow - 24; fill = round(bwid * out_done / out_total) if out_total else 0
         r.append(f'<rect x="22" y="{y+52}" width="{bwid}" height="7" rx="3.5" fill="var(--todo)" opacity=".45"></rect>')
-        r.append(f'<rect x="22" y="{y+52}" width="{max(fill,0)}" height="7" rx="3.5" fill="var(--ok)"></rect>')
+        r.append(f'<rect x="22" y="{y+52}" width="{fill}" height="7" rx="3.5" fill="var(--ok)"></rect>')
         parts = [f'{esc(out_n["open"])} open', f'{esc(out_n["in progress"])} in progress', f'{esc(out_n["delivered"])} delivered']
         if out_n["closed"]:
             parts.append(f'{esc(out_n["closed"])} closed without delivery')
+        if out_n["other"]:
+            parts.append(f'{esc(out_n["other"])} in a state the process profile does not name (not counted)')
         r.append(f'<text class="sub" x="22" y="{y+74}">{esc(out_done)} of {esc(out_total)} stories done &middot; {" &middot; ".join(parts)}</text></g>')
     r.append("</svg>")
     w('<section aria-labelledby="roadmap"><h2 id="roadmap">Roadmap</h2>'
@@ -789,7 +830,11 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         w('<section aria-labelledby="delivery"><h2 id="delivery">Where delivery went</h2>'
           f'<p class="muted">Stories delivered ({dnames}) in the last {esc(span)}, by the Epic they deliver into, '
           'with the work outside the Epics as a peer. A Story is placed in the window by the date it entered its '
-          'current state on the board.</p>')
+          'current state on the board.'
+          + (' That is its latest state change, not its first delivery: a Story that moved from one delivered '
+             'state to another in the window counts in it even when it was first delivered earlier.'
+             if len(DELIVERED) > 1 else '')
+          + '</p>')
         if not window_known:
             w(f'<p class="muted" id="delivery-total">Where delivery went in the window cannot be computed: the board '
               f'({esc(platform)}) gives no date for '
@@ -803,7 +848,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
                     lbl = "<b>Outside the Epics</b>"
                 else:
                     item = epics[rid] if kind == "epic" else feats[rid]
-                    name = road_label.get((kind, rid)) or (item.get("title") if own_title(item) else None)
+                    name = road_label.get((kind, rid)) or (label_text(item.get("title")) if own_title(item) else None)
                     lbl = board_text(name, 60) if name else f'<span class="muted">{"Epic" if kind == "epic" else "Feature"}</span>'
                     if kind == "feature":
                         lbl += ' <span class="muted small">(Feature, no Epic)</span>'
@@ -845,11 +890,11 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     # attention
     w('<section aria-labelledby="attn"><h2 id="attn">Needs attention</h2><div class="attn">')
     for a in N["attention"]:
-        if a.get("figure") in RETIRED_FIGURES:
-            continue
         fig = a.get("figure")
         figtxt = ""
-        if fig in FIGURES:
+        if fig in RETIRED_FIGURES:
+            pass  # named on stderr above; the item stays, without the figure
+        elif fig in FIGURES:
             figtxt = f' <span class="mono">({esc(figure_values[fig])} {esc(FIGURES[fig])})</span>'
         elif fig is not None:
             print(f"render.py: unknown attention figure {str(fig)[:40]!r} ignored (known: {', '.join(sorted(FIGURES))})", file=sys.stderr)

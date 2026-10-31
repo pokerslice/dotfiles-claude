@@ -12,6 +12,7 @@
   "done_states": ["Closed", "Deployed", "Done", "Released", "Resolved"],
   "delivered_states": ["Deployed", "Released"],
   "in_progress_states": ["InDevelopment"],
+  "open_states": ["New"],
   "default_branch": "main",
   "main_sha": "abc1234",
   "inventory": {"agents": 2, "hooks": 1, "skills": 3, "test_suites": 4},

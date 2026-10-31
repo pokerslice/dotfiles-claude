@@ -198,15 +198,15 @@ while IFS= read -r -d '' fv; do fields+=("$fv"); done < <(
     printf "%s\0" "${BOARD_PLATFORM:-azuredevops}" "${WIT_EPIC:-}" "${WIT_FEATURE:-}" "${WIT_STORY:-}" \
       "${FIELD_TARGET_COMPONENT_ID:-}" "${STATE_STORY_DEPLOYED:-}" "${STATE_STORY_RELEASED:-}" \
       "${AZDO_ORG:-}" "${AZDO_PROJECT:-}" "${AZDO_COMPONENT:-}" "${GITHUB_OWNER:-}" "${GITHUB_REPO:-}" \
-      "${STATE_STORY_IN_PROGRESS:-}" OK' \
+      "${STATE_STORY_IN_PROGRESS:-}" "${STATE_STORY_READY:-}" OK' \
     _ "$boards_dir" </dev/null 2>/dev/null)
-if [ "${#fields[@]}" -ne 14 ] || [ "${fields[13]}" != OK ]; then
+if [ "${#fields[@]}" -ne 15 ] || [ "${fields[14]}" != OK ]; then
   die 65 "the board's configuration (board.env) or process profile could not be loaded through the port's loaders"
 fi
 platform="${fields[0]}" wit_epic="${fields[1]}" wit_feature="${fields[2]}" wit_story="${fields[3]}"
 comp_field="${fields[4]}" st_deployed="${fields[5]}" st_released="${fields[6]}"
 azdo_org="${fields[7]}" azdo_project="${fields[8]}" component="${fields[9]}"
-gh_owner="${fields[10]}" gh_repo="${fields[11]}" st_progress="${fields[12]}"
+gh_owner="${fields[10]}" gh_repo="${fields[11]}" st_progress="${fields[12]}" st_ready="${fields[13]}"
 [[ "$platform" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 65 "board.env names a BOARD_PLATFORM that is not an adapter name"
 for v in "$wit_epic" "$wit_feature" "$wit_story"; do
   [ -n "$v" ] || die 65 "the process profile names no Epic, Feature or Story type"
@@ -675,7 +675,7 @@ jq -n \
   --argjson merged_trunc "$merged_trunc" --argjson open_trunc "$open_trunc" --argjson window "$window_days" \
   --arg branch "$branch" --arg sha "$sha" --argjson nbatches "$batches" \
   --arg epic "$wit_epic" --arg feature "$wit_feature" --arg story "$wit_story" \
-  --arg dep "$st_deployed" --arg rel "$st_released" --arg prog "$st_progress" \
+  --arg dep "$st_deployed" --arg rel "$st_released" --arg prog "$st_progress" --arg ready "$st_ready" \
   --argjson dated "$([ -n "$item_jq" ] && echo true || echo false)" \
   --argjson agents "$(count home/agents 1 -name '*.md')" \
   --argjson hooks "$(count home/hooks 1 -name '*.sh')" \
@@ -706,7 +706,10 @@ jq -n \
       | select((foreign(.id) | not) or (.id as $i | $reach | any(. == $i))) | .id]) as $keep
   | ($keep | map({key: tostring, value: true}) | from_entries) as $KEEP
   | def kept: $KEEP[.id | tostring] == true;
-    def kids($p): ([$hier[] | select(.parent == $p) | .children[]]);
+    # Each parent s children, looked up once per parent rather than by a scan
+    # of the whole hierarchy per call.
+    (reduce $hier[] as $h ({}; .[$h.parent | tostring] += $h.children)) as $KIDS
+  | def kids($p): ($KIDS[$p | tostring] // []);
     def state_of: if . == "" then "(no state)" else . end;
     def counts: map(.state | state_of) | group_by(.) | map({key: .[0], value: length}) | from_entries;
     def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
@@ -740,11 +743,11 @@ jq -n \
           elif $ty == "feat" then "feature"
           else $ty end
         end;
+    # A profile state name, or nothing: a blank one, or the literal text null
+    # (what a missing or null profile key reads as through jq -r), names no state.
+    def state_names: map(select(type == "string" and test("\\S") and . != "null")) | unique;
     ([$items[] | select(.type == $epic) | select(kept) | kids(.id)[]]
       | map({key: tostring, value: true}) | from_entries) as $UNDER_EPIC
-  | ([$hier[] | .children[]] | map({key: tostring, value: true}) | from_entries) as $PARENTED
-  | ([$items[] | select(.type == $story) | select(foreign(.id) | not)
-      | select($PARENTED[.id | tostring] != true)]) as $outside
   | # Where a parented Story delivers into, built from the SAME lists as the
     # page s Epics (epics[], with their kept Features) and Features with no Epic
     # (features_without_epic), so a share row always names an item on the page.
@@ -757,6 +760,13 @@ jq -n \
         | kids($f)[] | {s: ., epic: null, feature: $f}) ]
      | group_by(.s) | map(sort_by([(.epic == null), (.epic // .feature)]) | .[0]
        | {key: (.s | tostring), value: {epic, feature}}) | from_entries) as $TARGET
+  | # Outside the Epics: every Story that is not another component s and has no
+    # parent ON THIS PAGE, so with $TARGET it splits those Stories in two and
+    # none drops out of both. A Story whose only parents are Epics or Features
+    # that are not kept (an unstamped Story under another component s Feature)
+    # is outside the Epics here, not unaccounted for.
+    ([$items[] | select(.type == $story) | select(foreign(.id) | not)
+      | select($TARGET[.id | tostring] == null)]) as $outside
   | ($markers[0] | group_by(.batch) | map({
         batch: .[0].batch,
         started: .[0].ts,
@@ -778,11 +788,14 @@ jq -n \
             delivery_dates: $dated},
     forge: {platform: ($forge_platform | nn), repo_url: ($repo_url | nn), note: ($forge_note | nn),
             merged_window_days: $window, truncated: {merged: $merged_trunc, open: $open_trunc}},
-    done_states: ([$dep, $rel, "Closed", "Resolved", "Done"] | map(select(. != "")) | unique),
+    done_states: ([$dep, $rel, "Closed", "Resolved", "Done"] | state_names),
     # Delivered: the profile s Deployed and Released states; in progress: its
-    # InProgress state. Never typed here, so another profile s names hold.
-    delivered_states: ([$dep, $rel] | map(select(. != "")) | unique),
-    in_progress_states: ([$prog] | map(select(. != "")) | unique),
+    # InProgress state; open: its Ready state. Never typed here, so another
+    # profile s names hold. A state none of these name is not counted as open.
+    delivered_states: ([$dep, $rel] | state_names),
+    # DEFERRED: AB#860 — single-in-progress-state: only the profile s storyInProgress state counts as in progress; another active state of a customised process does not.
+    in_progress_states: ([$prog] | state_names),
+    open_states: ([$ready] | state_names),
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
@@ -792,7 +805,8 @@ jq -n \
       | select($UNDER_EPIC[.id | tostring] != true) | feat(.)],
     unparented_stories: ($outside | counts),
     # Work outside the Epics, one entry per Story: the same Stories as
-    # unparented_stories, with each one s kind and dates.
+    # unparented_stories (no parent on this page, see $outside), with each one s
+    # kind and dates.
     outside_stories: [$outside[] | {id, state: (.state | state_of), kind: (.title | kind_of)} + dates(.id)]
       | sort_by(.id),
     # Every Story under a kept Epic or Feature that is not ANOTHER component s

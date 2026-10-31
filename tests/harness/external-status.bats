@@ -240,8 +240,9 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   [ "$status" -eq 0 ]
   grep -qF "In flight <span class=\"mono\">(${open} open changes)</span>" "$PAGE"
   # The retired outside-the-Epics figure (AB#857: those Stories are a peer of
-  # the Epics, not a risk) is refused under --strict and dropped without it.
-  jq '.attention += [{level: "warn", title: "Loose work", text: "Some Stories have no parent.", figure: "unparented_open_stories"}]' \
+  # the Epics, not a risk) is refused under --strict. Without it the item is
+  # still shown, its text and tracked work item kept, with no figure.
+  jq '.attention += [{level: "warn", title: "Loose work", text: "Some Stories have no parent, tracked by AB#700.", figure: "unparented_open_stories"}]' \
     "$FIX/narrative.json" >"${T}/retired.json"
   rm -f "$PAGE"
   render --strict "$FIX/snapshot.json" "${T}/retired.json" "$PAGE"
@@ -250,8 +251,8 @@ proposals() { jq -s --arg s "$1" --argjson t "${2:-false}" '{state: $s, truncate
   [ ! -e "$PAGE" ]
   render "$FIX/snapshot.json" "${T}/retired.json" "$PAGE"
   [ "$status" -eq 0 ]
-  run grep -c 'Loose work\|<div class="warn">' "$PAGE"
-  [ "$output" = "0" ]
+  [[ "$stderr" == *"retired figure 'unparented_open_stories'"*"the item is shown without it"* ]] || return 1
+  grep -qF '<div class="warn"><div><b>Loose work</b><p>Some Stories have no parent, tracked by AB#700.</p></div></div>' "$PAGE"
 }
 
 @test "AB798: the fixture narrative carries no figures, and the renderer names one typed in" {
@@ -1133,7 +1134,9 @@ unstamped_narrative() {
 # --- the Azure DevOps adapter, end to end, against a curl stub -----------------
 
 # azdo_stub — curl and az stubs serving the board in $AZDO_STUB_BOARD
-# ({items: {"<id>": {type, title, state, changed, component, children, comments}}})
+# ({items: {"<id>": {type, title, state, changed, state_changed, component,
+# children, comments}}}; state_changed is served as the real field,
+# Microsoft.VSTS.Common.StateChangeDate)
 # the way Azure DevOps answers the adapter's requests; every URL is logged to
 # $AZDO_STUB_LOG and every az call to $AZ_LOG. Comments are answered NEWEST
 # FIRST, so the collector has to order them by date.
@@ -1161,7 +1164,8 @@ case "$url" in
   */wit/workitems/*)
     id="${url##*/workitems/}"; id="${id%%\?*}"
     jq --arg i "$id" '.items[$i] as $x | {id: ($i | tonumber),
-      fields: {"System.Title": $x.title, "System.ChangedDate": $x.changed, "Custom.targetComponentID": $x.component},
+      fields: {"System.Title": $x.title, "System.ChangedDate": $x.changed,
+               "Microsoft.VSTS.Common.StateChangeDate": $x.state_changed, "Custom.targetComponentID": $x.component},
       relations: [$x.children[]? | {rel: "System.LinkTypes.Hierarchy-Forward", url: ("https://dev.azure.com/o/p/_apis/wit/workItems/\(.)")}]}' "$B" >"$out" ;;
   */wit/workItems/*/comments\?*)
     id="${url##*/workItems/}"; id="${id%%/*}"
@@ -1182,7 +1186,8 @@ SH
   jq -n --arg e "$WIT_EPIC" --arg f "$WIT_FEATURE" --arg s "$WIT_STORY" --arg r "$recent" --arg o "$old" '{items: {
     "10": {type: $e, title: "Ours", state: "Active", changed: $r, component: "widget", children: [11]},
     "11": {type: $f, title: "Our feature", state: "Active", changed: $r, component: "widget", children: [12, 13]},
-    "12": {type: $s, title: "Delivered story", state: "Deployed", changed: $r, component: "widget", comments: [
+    "12": {type: $s, title: "Delivered story", state: "Deployed", changed: $r, state_changed: "2026-07-01T09:00:00.123Z",
+           component: "widget", comments: [
             {text: "<div>[drain-batch] drain-20261020T101010Z-widget-1 claimed</div>", date: "2026-10-20T10:10:10.5Z"},
             {text: "https://github.com/acme/widget/pull/7", date: "2026-10-21T09:00:00.25Z"},
             {text: "[drain-batch] drain-20261020T101010Z-widget-1 delivered", date: "2026-10-21T09:00:01.125Z"}]},
@@ -1193,8 +1198,8 @@ SH
     "22": {type: $s, title: "Their story", state: "New", changed: $r, component: "other"},
     "30": {type: $e, title: "Shared", state: "Active", changed: $r, component: "other", children: [31]},
     "31": {type: $f, title: "Shared feature", state: "Active", changed: $r, component: "other", children: [32]},
-    "32": {type: $s, title: "Our story there", state: "New", changed: $r, component: "widget"},
-    "40": {type: $s, title: "Old loose story", state: "", changed: $o, component: "widget"},
+    "32": {type: $s, title: "Our story there", state: "New", changed: $r, state_changed: "2999-01-01T00:00:00Z", component: "widget"},
+    "40": {type: $s, title: "Old loose story", state: "", changed: $o, state_changed: "2019-12-31T09:00:00.5Z", component: "widget"},
     "50": {type: $e, title: "Unstamped epic", state: "Active", changed: $o, component: null, children: [51]},
     "51": {type: $f, title: "Unstamped feature", state: "Active", changed: $o, component: ""}}}' >"$AZDO_STUB_BOARD"
 
@@ -1224,6 +1229,19 @@ SH
           {batch: "drain-20261020T101010Z-widget-1", started: "20261020T101010Z", last: "2026-10-21T09:00:01Z",
            items: [{id: 12, title: "Delivered story", state: "Deployed", outcome: "delivered", prs: [7]}]}]' "$SNAP"
   jq -e '.board.item_url_base == "https://dev.azure.com/o/p/_workitems/edit/"' "$SNAP"
+  # The dates come from Azure DevOps' own fields (System.ChangedDate and
+  # Microsoft.VSTS.Common.StateChangeDate), to the second: a fractional date is
+  # cut, a date far ahead is no date, and a Story the board gives none has none.
+  # Theirs (22) carries none of it.
+  run jq -c '[.parented_stories[] | {id, changed, state_changed, epic, feature}]' "$SNAP"
+  echo "parented: $output"
+  [ "$output" = "$(jq -cn --arg r "$recent" '[
+    {id: 12, changed: $r, state_changed: "2026-07-01T09:00:00Z", epic: 10, feature: null},
+    {id: 13, changed: $r, state_changed: null, epic: 10, feature: null},
+    {id: 32, changed: $r, state_changed: null, epic: 30, feature: null}]')" ]
+  run jq -c '[.outside_stories[] | {id, changed, state_changed}]' "$SNAP"
+  echo "outside: $output"
+  [ "$output" = '[{"id":40,"changed":"2020-01-01T00:00:00Z","state_changed":"2019-12-31T09:00:00Z"}]' ]
   # get_item per listed item, no separate get_relations request.
   [ "$(grep -cE '/wit/workitems/[0-9]+\?' "$AZDO_STUB_LOG")" -eq 13 ]
 }
@@ -1704,7 +1722,7 @@ kind_row() {
 }
 
 @test "AB857: a snapshot from before these facts renders without the outside views" {
-  jq 'del(.outside_stories, .parented_stories, .delivered_states, .in_progress_states)' "$FIX/snapshot.json" >"${T}/old.json"
+  jq 'del(.outside_stories, .parented_stories, .delivered_states, .in_progress_states, .open_states)' "$FIX/snapshot.json" >"${T}/old.json"
   render --strict "${T}/old.json" "$FIX/narrative.json" "$PAGE"
   echo "stderr: $stderr"
   [ "$status" -eq 0 ]
@@ -1819,7 +1837,7 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
 }
 
 # A defensive renderer path (the collector never emits another kind): no @verifies tag.
-@test "REQ-856: a kind in the snapshot that is not one of the six is counted as other and never printed" {
+@test "AB857: a kind in the snapshot that is not one of the six is counted as other and never printed" {
   snap_with '.outside_stories = [{id:1,state:"New",kind:"<img src=x onerror=alert(1)>",changed:null},
                                  {id:2,state:"New",kind:null,changed:null},
                                  {id:3,state:"New",kind:"FIX",changed:null}]'
@@ -1997,6 +2015,9 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   run share_values
   echo "shares: $output"
   [ "$output" = "$(printf 'epic 1 25\nepic 1 25\nepic 1 25\noutside 1 25')" ]
+  # Rows with equal counts: Epics before the outside row, the lowest id first.
+  [ "$(grep -o 'id="delivery-share".*' "$PAGE" | sed 's/id="delivery-total".*//' | grep -oE 'class="wi">#[0-9]+' | sed 's/.*#//' | tr '\n' ' ')" \
+    = "$(printf '%s\n' "$e_ours" "$e_far" "$e_old" | sort -n | tr '\n' ' ')" ]
   grep -qF 'id="delivery-total">4 Stories delivered in the window in all.</p>' "$PAGE"
   # Their title, and the unstamped Epic's, never reach the page: those rows
   # carry the id alone. Our own Epic's title is shown.
@@ -2131,4 +2152,175 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
     [[ "$stderr" == *"does not have the expected shape"* && "$stderr" != *"Traceback"* ]] || return 1
     [ ! -e "$PAGE" ]
   done
+}
+
+# --- AB#857 review round 2: tie-break, partition, states, labels, wording ------
+
+@test "AB857: a Story under several Epics and Features delivers into one: an Epic before a Feature with no Epic, the lowest id first" {
+  local lf1 lf2 e1 e2 s_ee s_fe s_ff
+  # The Features are created first, so they hold the lowest ids: "the lowest id
+  # first" alone would pick a Feature over an Epic.
+  lf1="$(port create_item "$WIT_FEATURE" "Loose one" --field "State=New")"
+  lf2="$(port create_item "$WIT_FEATURE" "Loose two" --field "State=New")"
+  e1="$(port create_item "$WIT_EPIC" "First epic" --field "State=New")"
+  e2="$(port create_item "$WIT_EPIC" "Second epic" --field "State=New")"
+  # Each Story's first parent is the one the rule must not pick; the later link is the one it must.
+  s_ee="$(port create_item "$WIT_STORY" "under two epics" --field "State=$DEPLOYED" --parent "$e2")"
+  port link_items "$e1" "$s_ee" Parent >/dev/null
+  s_fe="$(port create_item "$WIT_STORY" "under a loose feature and an epic" --field "State=$DEPLOYED" --parent "$lf1")"
+  port link_items "$e2" "$s_fe" Parent >/dev/null
+  s_ff="$(port create_item "$WIT_STORY" "under two loose features" --field "State=$DEPLOYED" --parent "$lf2")"
+  port link_items "$lf1" "$s_ff" Parent >/dev/null
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run jq -c '[.parented_stories[] | {id, epic, feature}]' "$SNAP"
+  echo "parented: $output"
+  [ "$output" = "$(jq -cn --argjson a "$s_ee" --argjson b "$s_fe" --argjson c "$s_ff" \
+    --argjson e1 "$e1" --argjson e2 "$e2" --argjson f1 "$lf1" \
+    '[{id: $a, epic: $e1, feature: null}, {id: $b, epic: $e2, feature: null}, {id: $c, epic: null, feature: $f1}] | sort_by(.id)')" ]
+  jq -e '.outside_stories == []' "$SNAP"
+  # Each Story is counted once: the shares add up to the three delivered.
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run share_values
+  echo "shares: $output"
+  [ "$(awk '{ s += $2 } END { print s }' <<<"$output")" -eq 3 ]
+  grep -qF 'id="delivery-total">3 Stories delivered in the window in all.</p>' "$PAGE"
+}
+
+@test "AB857: an unstamped Story whose only parent is another component's Feature is work outside the Epics, never dropped from delivery" {
+  local comp_id f_far s_loose e_ours s_ours
+  comp_id="$(port create_item "$WIT_COMPONENT" "widget")"
+  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=widget\nAZDO_COMPONENT_ID=%s\n' "$comp_id" >"${R}/board.env"
+  f_far="$(port create_item "$WIT_FEATURE" "Their feature" --field "State=New" --field "${FIELD}=other")"
+  s_loose="$(port create_item "$WIT_STORY" "fix: ours, unstamped, under their feature" --field "State=$DEPLOYED" --field "${FIELD}=" --parent "$f_far")"
+  port create_item "$WIT_STORY" "Their story" --field "State=$DEPLOYED" --field "${FIELD}=other" --parent "$f_far" >/dev/null
+  e_ours="$(port create_item "$WIT_EPIC" "Our epic" --field "State=New")"
+  s_ours="$(port create_item "$WIT_STORY" "feat: ours on our epic" --field "State=$DEPLOYED" --parent "$e_ours")"
+
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Non-vacuous: their Feature is not on the page, so the Story has no parent here.
+  jq -e --argjson f "$f_far" '[.epics[].features[].id, .features_without_epic[].id] | any(. == $f) | not' "$SNAP"
+  # Every Story that is not another component's is in exactly one of the two lists.
+  jq -e --argjson s "$s_loose" '[.outside_stories[].id] == [$s]' "$SNAP"
+  jq -e --argjson s "$s_ours" '[.parented_stories[].id] == [$s]' "$SNAP"
+  jq -e --arg d "$DEPLOYED" '.unparented_stories == {($d): 1}' "$SNAP"
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run share_values
+  echo "shares: $output"
+  [ "$output" = "$(printf 'epic 1 50\noutside 1 50')" ]
+  grep -qF 'id="delivery-total">2 Stories delivered in the window in all.</p>' "$PAGE"
+  run grep -c 'Their' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+@test "AB857: a Story fact that is not an object is refused, never dropped from the counts" {
+  local filter
+  for filter in '.outside_stories += [7]' '.parented_stories += ["x"]' '.parented_stories = {}'; do
+    snap_with "$filter"
+    rm -f "$PAGE"
+    render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+    echo "$filter -> $status: $stderr"
+    [ "$status" -eq 65 ]
+    [[ "$stderr" == *"does not have the expected shape"* && "$stderr" != *"Traceback"* ]] || return 1
+    [ ! -e "$PAGE" ]
+  done
+}
+
+@test "AB857: a Story in a state the profile does not name (Removed) is not open work: counted apart and left out of the bar" {
+  snap_with '.outside_stories = [{id:1,state:"New",kind:"fix",changed:null},
+                                 {id:2,state:"InDevelopment",kind:"fix",changed:null},
+                                 {id:3,state:"Deployed",kind:"fix",changed:$w},
+                                 {id:4,state:"Removed",kind:"fix",changed:null},
+                                 {id:5,state:"(no state)",kind:"other",changed:null}]'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run outside_row
+  echo "row: $output"
+  [[ "$output" == *">1 of 3 stories done &middot; 1 open &middot; 1 in progress &middot; 1 delivered &middot; 2 in a state the process profile does not name (not counted)</text>"* ]] || return 1
+  # The bar is done over the three Stories whose state the profile names.
+  [[ "$output" == *'width="319" height="7" rx="3.5" fill="var(--ok)"'* ]] || return 1
+  # The kind table still counts every Story, whatever its state.
+  [ "$(kind_count fix)" = "4" ]
+  [ "$(kind_count other)" = "1" ]
+}
+
+@test "AB857: a profile state read as the text null names no state: never delivered, in progress or shown in a heading" {
+  local released o1 o2
+  released="$(jq -r '.states.storyReleased' "$PROFILE")"
+  jq '.states.storyInProgress = "null" | .states.storyDeployed = "null"' "$PROFILE" >"${T}/profile.json"
+  export BOARD_PROFILE="${T}/profile.json"
+  o1="$(port create_item "$WIT_STORY" "fix: shipped" --field "State=$released")"
+  o2="$(port create_item "$WIT_STORY" "fix: waiting" --field "State=$READY")"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e --arg r "$released" --arg n "$READY" \
+    '.delivered_states == [$r] and .in_progress_states == [] and .open_states == [$n]
+     and all(.done_states[]; . != "null")' "$SNAP"
+  jq -e --argjson a "$o1" --argjson b "$o2" '[.outside_stories[].id] == ([$a, $b] | sort)' "$SNAP"
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF "Stories delivered (${released}) in the last" "$PAGE"
+  run outside_row
+  [[ "$output" == *">1 of 2 stories done &middot; 1 open &middot; 0 in progress &middot; 1 delivered</text>"* ]] || return 1
+  run grep -c 'null' "$PAGE"
+  [ "$output" = "0" ]
+  # A hand-edited snapshot is read the same way: no blank, null or non-text state.
+  snap_with '.delivered_states = ["null", "Released", "", " ", 7] | .in_progress_states = ["null"]'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF 'Stories delivered (Released) in the last' "$PAGE"
+  run outside_row
+  [[ "$output" == *"&middot; 0 in progress &middot;"* ]] || return 1
+}
+
+@test "AB857: a share label with no text (empty, blank or only bidirectional controls) is no label; the first roadmap label with text wins" {
+  # A first roadmap entry for Epic 10 with an empty label, a later one with a
+  # real label: the real one labels the share row.
+  jq '.roadmap.shipped = [{epic: 10, label: "", text: "Earlier."}]
+      | .roadmap.now = [{epic: 10, label: "Auth rework", text: "Underway."}]' "$FIX/narrative.json" >"${T}/first.json"
+  render --strict "$FIX/snapshot.json" "${T}/first.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF '<span class="lbl"><bdi>Auth rework</bdi> <a class="wi" href="https://boards.example.test/acme/_workitems/edit/10">AB#10</a>' "$PAGE"
+  # A blank roadmap label falls back to the board title.
+  jq '.roadmap.shipped = [] | .roadmap.now = [{epic: 10, label: "   ", text: "Underway."}]' "$FIX/narrative.json" >"${T}/blank.json"
+  render --strict "$FIX/snapshot.json" "${T}/blank.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF '<span class="lbl"><bdi>Active epic</bdi> <a class="wi"' "$PAGE"
+  # Only bidirectional controls and blanks, in the roadmap label and in the
+  # board title: the id alone, with the word Epic, never an empty <bdi>.
+  jq '.roadmap.shipped = [] | .roadmap.now = [{epic: 10, label: "‮⁦ ", text: "Underway."}]' \
+    "$FIX/narrative.json" >"${T}/bidi.json"
+  snap_with '.epics[0].title = "‏ ‮"'
+  render --strict "${T}/edge.json" "${T}/bidi.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF '<span class="lbl"><span class="muted">Epic</span> <a class="wi" href="https://boards.example.test/acme/_workitems/edit/10">AB#10</a>' "$PAGE"
+  run grep -cE '<bdi> *</bdi>' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+@test "AB857: the page says a Story is dated by its latest state change, so a move between delivered states dates it again" {
+  render --strict "$FIX/snapshot.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  grep -qF 'A Story is placed in the window by the date it entered its current state on the board. That is its latest state change, not its first delivery: a Story that moved from one delivered state to another in the window counts in it even when it was first delivered earlier.</p>' "$PAGE"
+  # With one delivered state there is no such move, and the page does not say it.
+  snap_with '.delivered_states = ["Deployed"]'
+  render --strict "${T}/edge.json" "$FIX/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run grep -c 'latest state change' "$PAGE"
+  [ "$output" = "0" ]
 }
