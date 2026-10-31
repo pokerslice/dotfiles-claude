@@ -164,7 +164,7 @@ The overlay is untracked and unreviewed, so it is confined to an **allowlist**: 
 `model`, `effortLevel` and `tui` are honoured, seeded from
 `home/settings.machine.example.json` on first install. Any other key is dropped with a
 warning naming it — the overlay can never weaken `permissions.deny`/`ask` or replace the
-hooks block. Shared policy (permissions, hooks, plugins) lives in `settings.base.json` where
+hooks block. Shared policy (permissions, hooks) lives in `settings.base.json` where
 it is reviewed, and `validate-config.sh` gates its security content in CI. The overlay is
 settings only: **no secrets** — those belong in `~/.claude/secrets.env` (mode 0600).
 

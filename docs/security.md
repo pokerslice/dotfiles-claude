@@ -689,28 +689,36 @@ commit SHA (or a verified checksum) fixes the bytes:
   the runner image itself (`runs-on: ubuntu-24.04` in every workflow pins the OS
   release, not the image version, which still floats).
 
-**Plugins and marketplaces: none shipped; an opt-in must pin (AB#663).** The
-shared settings (`home/settings.base.json`, its byte-identical mirror
-`settings.json`, and `settings.example.json`) enable no plugin and declare no
-marketplace. A project or operator that wants a plugin enables it in its own
-settings. An opt-in written into the shared settings must pin its source: the
-validate-config.sh section "Shared settings enable no unpinned plugin source
-(AB#663)" fails when a plugin is enabled from a marketplace that is not
-declared in `extraKnownMarketplaces` (the built-in `claude-plugins-official`
-included), and when any declared marketplace is not a `github` or `git` source
-whose `ref` is a full 40-character lowercase commit SHA with `autoUpdate` set
-to `false`. The shape the gate assumes is
-`{"source": {"source": "github", "repo": "...", "ref": "<sha>"}, "autoUpdate": false}`;
-where `autoUpdate` sits is an assumption, and a SHA as the marketplace `ref` is
-not documented upstream, so an opt-in that Claude Code cannot pin this way
-cannot ship in the shared settings at all. Limits: the gate reads the shared
-settings only. It does not check a project's own `.claude/settings.json` or
-`.claude/settings.local.json`, or a plugin an operator installs on their own
-machine outside the shared settings; the machine overlay
-(`~/.claude/settings.machine.json`) cannot carry plugin keys, because
-`scripts/install.sh` admits only `model`, `effortLevel` and `tui` from it. The
-pin it demands covers the marketplace catalog, not a plugin whose entry in that
-catalog points at another, unpinned source.
+**Plugins and marketplaces: none shipped, none allowed in the shared settings
+(AB#663).** The shared settings (`home/settings.base.json`, its byte-identical
+mirror `settings.json`, and `settings.example.json`) enable no plugin and
+declare no marketplace. The validate-config.sh section "Shared settings enable
+no plugin and declare no marketplace (AB#663)" reads all three files directly
+and fails, naming the file and the entry, on any `enabledPlugins` entry set to
+`true` and on every marketplace declared under `extraKnownMarketplaces`,
+whatever its source, ref or `autoUpdate` setting. An `enabledPlugins` entry set
+to `false`, and an empty object under either key, pass. It also fails on a
+file that is missing, unreadable or not exactly one JSON object, on either key
+holding something other than an object, and on a non-boolean `enabledPlugins`
+value; a `jq` that cannot judge a built-in fixture is reported as a tool
+failure, and no file passes. There is no pinned opt-in. Claude Code (as read in
+version 2.1.316) clones a marketplace with `git clone --branch <ref>`, which
+does not accept a commit SHA, and ignores a declared source for its reserved
+marketplace names, `claude-plugins-official` among them, so no shape of these
+settings is known to pin a plugin at runtime. Even a marketplace declared with
+a 40-character commit SHA and `autoUpdate: false` is refused. Allowing a
+pinned opt-in again waits on a follow-up item that must first prove Claude Code
+loads a marketplace at exactly the pinned commit.
+
+Limits: the gate reads those three files only, so it pins nothing a user
+enables elsewhere. The only durable place to opt in to a plugin is a project's
+own `.claude/settings.json` (or `.claude/settings.local.json`), which the gate
+does not check and nothing here pins. An operator's `~/.claude/settings.json`
+is not such a place: `scripts/install.sh` regenerates it from
+`home/settings.base.json` and the machine overlay, so a plugin entry added
+there is overwritten by the next install that finds the file changed, and the
+machine overlay (`~/.claude/settings.machine.json`) cannot carry plugin keys,
+because `install.sh` admits only `model`, `effortLevel` and `tui` from it.
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.

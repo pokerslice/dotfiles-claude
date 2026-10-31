@@ -457,70 +457,52 @@ else
 fi
 rm -rf "$mirror_neg_dir"
 
-echo "== Shared settings enable no unpinned plugin source (AB#663) =="
+echo "== Shared settings enable no plugin and declare no marketplace (AB#663) =="
 # AB#663 (REQ-383, supply chain): a plugin is code and content that runs in
-# every session, fetched from a marketplace. A marketplace that is not pinned
-# to an immutable revision serves whatever its upstream holds the next time
-# Claude Code fetches it, so the shared settings ship NO plugin by default, and
-# an opt-in written into them must pin its source. For each shared settings
-# file below, every one of these is a FAIL naming the plugin or marketplace:
+# every session, fetched from a marketplace. No shape of these settings is
+# known to pin one at runtime: Claude Code clones a marketplace with
+# `git clone --branch <ref>`, which does not accept a commit sha, and for its
+# reserved marketplace names (claude-plugins-official, npm and others) it
+# ignores a declared source. So the shared settings ship NO plugin and declare
+# NO marketplace, and there is no pinned opt-in: re-allowing one waits on a
+# follow-up item that proves runtime sha pinning. For each shared settings
+# file below (the root settings.json is read directly, not only through the
+# mirror section above), each of these is one FAIL naming the file and entry:
+#   - an enabledPlugins entry whose value is true (any key, any marketplace);
+#   - an enabledPlugins entry whose value is not a boolean;
+#   - each marketplace declared under extraKnownMarketplaces, whatever its
+#     source, ref or autoUpdate;
 #   - enabledPlugins, or extraKnownMarketplaces, present but not an object;
-#   - an enabledPlugins value that is not a boolean (false = disabled, allowed);
-#   - a plugin enabled (true) whose key is not `<name>@<marketplace>`, or whose
-#     marketplace is not declared in extraKnownMarketplaces — a built-in
-#     marketplace (claude-plugins-official included) is undeclared, so unpinned;
-#   - ANY declared marketplace, used or not, whose entry is not an object, whose
-#     `source` is not an object, whose `source.source` is not `github` (with a
-#     non-empty `repo`) or `git` (with a non-empty `url`) — `directory`, `file`,
-#     `url`, `npm` or anything unknown cannot carry a pinned git revision — whose
-#     `source.ref` is absent or not exactly 40 lowercase hex characters (a
-#     branch, tag, short or uppercase sha), or whose `autoUpdate` (a sibling of
-#     `source` in the entry) is absent or not literally false;
-#   - a file that is missing, empty, holds more than one JSON document, does not
-#     parse, or whose top level is not an object.
-# The shape ASSUMED is extraKnownMarketplaces.<name> = {"source": {"source":
-# "github", "repo": …, "ref": …}, "autoUpdate": false}: `source` with `ref` as
-# Claude Code documents it for github/git sources, `autoUpdate` as a sibling of
-# `source` (an assumption; an autoUpdate anywhere else fails, never passes).
-# Whether Claude Code resolves a commit sha as `ref` is not documented
-# upstream, which is acceptable here: an opt-in that cannot be pinned this way
-# cannot ship in the shared settings at all. The JSON is read as data by jq, never
-# evaluated. SCOPE: the shared settings only. The root settings.json is held
-# byte-identical to the base by the section above; the operator's untracked
-# machine overlay and a project's own .claude/settings.json are not checked.
+#   - a file that is missing, unreadable, empty, holds more than one JSON
+#     document, does not parse, or whose top level is not an object (the FAIL
+#     carries jq's own message).
+# An enabledPlugins entry set to false, and an empty object for either key,
+# pass. Before any file is judged, a built-in fixture is run through the same
+# function: if jq is missing, broken or incompatible, that is reported as a
+# tool failure, not as a malformed settings file, and no file is passed.
+# SCOPE: these three files only; the operator's machine overlay and a
+# project's own .claude/settings.json are not checked (docs/security.md).
 #
-# plugin_source_violations <file> — the SINGLE source of truth for this gate,
-# used by the check below and by tests/requirements/ab-663-*.bats. Prints one
-# violation per line (empty output = clean) and FAILS CLOSED: it exits
-# non-zero, printing nothing, on a file it cannot judge. Untrusted names are
-# printed through tojson, so a control character in a key cannot forge output.
-# Its regexes anchor with \A…\z, not ^…$: jq's `$` also matches just before a
-# trailing newline, which would let a 40-hex ref with a newline after it pass.
-plugin_source_violations() {
+# plugin_settings_violations — the SINGLE source of truth for this gate, used
+# by the probe and the check below and by tests/requirements/ab-663-*.bats.
+# Reads ONE settings document on stdin as data (jq never evaluates it), prints
+# one violation per line (empty output = clean), and exits non-zero, printing
+# only jq's error, on input it cannot judge. Untrusted names are printed through
+# `show`: tojson (so a control character cannot start a line), then every code
+# point from DEL up as a \u escape, so a C1, bidi, zero-width or line-separator
+# character cannot disguise a line either: the output is plain ASCII.
+plugin_settings_violations() {
   jq -rn '
-    def pin_problems($m; $e):
-      if ($e | type) != "object" then "marketplace \($m | tojson) is \($e | type), not an object"
-      else
-        ($e.source) as $s
-        | (if ($s | type) != "object" then
-             "marketplace \($m | tojson) has no source object"
-           elif ($s.source != "github" and $s.source != "git") then
-             "marketplace \($m | tojson) source type \($s.source | tojson) cannot carry a pinned git revision (only github or git can)"
-           elif $s.source == "github" and ((($s.repo | type) == "string" and $s.repo != "") | not) then
-             "marketplace \($m | tojson) github source has no repo"
-           elif $s.source == "git" and ((($s.url | type) == "string" and $s.url != "") | not) then
-             "marketplace \($m | tojson) git source has no url"
-           elif ($s | has("ref") | not) then
-             "marketplace \($m | tojson) source has no ref, so it follows whatever its upstream serves"
-           elif (if ($s.ref | type) == "string" then ($s.ref | test("\\A[0-9a-f]{40}\\z")) else false end | not) then
-             "marketplace \($m | tojson) ref \($s.ref | tojson) is not a full 40-character lowercase commit sha (a branch, tag or short sha can move)"
-           else empty end),
-          (if ($e | has("autoUpdate") | not) then
-             "marketplace \($m | tojson) does not set autoUpdate to false"
-           elif $e.autoUpdate != false then
-             "marketplace \($m | tojson) autoUpdate is \($e.autoUpdate | tojson), not false"
-           else empty end)
-      end;
+    def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+      | map("0123456789abcdef"[.:. + 1]) | add;
+    def show: tojson | explode
+      | map(if . < 127 then [.]
+            elif . < 65536 then ("\\u" + hex4 | explode)
+            else (. - 65536) as $v
+              | ("\\u" + ((55296 + ($v / 1024 | floor)) | hex4)
+                 + "\\u" + ((56320 + ($v % 1024)) | hex4) | explode)
+            end)
+      | add | implode;
     [inputs]
     | if length != 1 then error("not exactly one JSON document") else .[0] end
     | if type != "object" then error("top level is not an object") else . end
@@ -529,51 +511,57 @@ plugin_source_violations() {
     | (if ($ep | type) != "object" then
          "enabledPlugins is \($ep | type), not an object"
        else
-         $ep | to_entries[] | .key as $k | .value as $v
-         | if ($v | type) != "boolean" then
-             "enabledPlugins entry \($k | tojson) is \($v | tojson), not a boolean"
-           elif $v != true then empty
-           elif ($k | test("\\A[^@\\s]+@[^@\\s]+\\z") | not) then
-             "enabled plugin \($k | tojson) is not of the form <name>@<marketplace>"
-           else
-             ($k | sub("^[^@]+@"; "")) as $m
-             | if ($ekm | type) != "object" or ($ekm | has($m) | not) then
-                 "enabled plugin \($k | tojson) comes from marketplace \($m | tojson), which extraKnownMarketplaces does not declare (a built-in or undeclared marketplace is unpinned)"
-               elif ([pin_problems($m; $ekm[$m])] | length) > 0 then
-                 "enabled plugin \($k | tojson) comes from marketplace \($m | tojson), which is not pinned (see that marketplace below)"
-               else empty end
-           end
+         $ep | to_entries[]
+         | if (.value | type) != "boolean" then
+             "enabledPlugins entry \(.key | show) is \(.value | show), not a boolean"
+           elif .value then
+             "enabledPlugins entry \(.key | show) is true: the shared settings enable no plugin"
+           else empty end
        end),
       (if ($ekm | type) != "object" then
          "extraKnownMarketplaces is \($ekm | type), not an object"
        else
-         $ekm | to_entries[] | pin_problems(.key; .value)
+         $ekm | keys_unsorted[]
+         | "extraKnownMarketplaces declares marketplace \(show): the shared settings declare no marketplace"
        end)
-  ' "$1" 2>/dev/null
+  '
 }
 
+# p663_first_line — the first line of stdin, printable ASCII only, capped, so
+# a tool or parser message quoted in a FAIL line cannot forge or disguise it.
+p663_first_line() { sed -n 1p | LC_ALL=C tr -cd '[:print:]' | cut -c 1-200; }
+
 p663_fail=0
-for p663_file in home/settings.base.json settings.example.json; do
-  if [ ! -f "$p663_file" ]; then
-    echo "FAIL: $p663_file not found — cannot verify it enables no unpinned plugin source"
-    p663_fail=1
-    continue
-  fi
-  if ! p663_hits="$(plugin_source_violations "$p663_file")"; then
-    echo "FAIL: $p663_file cannot be checked for plugin sources — it is empty, holds more than one JSON document, does not parse, or its top level is not an object"
-    p663_fail=1
-    continue
-  fi
-  if [ -z "$p663_hits" ]; then
-    p663_enabled="$(jq -r '[(.enabledPlugins // {}) | to_entries[] | select(.value == true)] | length' "$p663_file")"
-    echo "ok:   $p663_file enables $p663_enabled plugin(s); every enabled plugin and declared marketplace is pinned to a 40-hex commit sha with autoUpdate false"
-  else
-    while IFS= read -r p663_hit; do
-      echo "FAIL: $p663_file: $p663_hit"
-    done <<<"$p663_hits"
-    p663_fail=1
-  fi
-done
+p663_probe_want="$(printf '%s\n' \
+  'enabledPlugins entry "p@m" is true: the shared settings enable no plugin' \
+  'extraKnownMarketplaces declares marketplace "m": the shared settings declare no marketplace')"
+p663_probe_got="$(printf '%s' '{"enabledPlugins": {"p@m": true, "q@m": false}, "extraKnownMarketplaces": {"m": {}}}' \
+  | plugin_settings_violations 2>&1)"
+if [ "$p663_probe_got" != "$p663_probe_want" ]; then
+  echo "FAIL: jq could not judge the built-in plugin-settings fixture (got: $(p663_first_line <<<"$p663_probe_got")) — a tool failure (jq missing, broken or incompatible), not a defect in the shared settings; no shared settings file was checked"
+  p663_fail=1
+else
+  for p663_file in home/settings.base.json settings.json settings.example.json; do
+    if [ ! -f "$p663_file" ]; then
+      echo "FAIL: $p663_file not found — cannot verify it enables no plugin and declares no marketplace"
+      p663_fail=1
+      continue
+    fi
+    if ! p663_hits="$(plugin_settings_violations 2>&1 <"$p663_file")"; then
+      echo "FAIL: $p663_file cannot be checked for plugins — it is unreadable or not exactly one JSON object ($(p663_first_line <<<"$p663_hits"))"
+      p663_fail=1
+      continue
+    fi
+    if [ -z "$p663_hits" ]; then
+      echo "ok:   $p663_file enables no plugin and declares no marketplace (no enabledPlugins value is true; extraKnownMarketplaces is absent or empty)"
+    else
+      while IFS= read -r p663_hit; do
+        echo "FAIL: $p663_file: $p663_hit"
+      done <<<"$p663_hits"
+      p663_fail=1
+    fi
+  done
+fi
 [ "$p663_fail" -eq 0 ] || fail=1
 
 echo "== Process profiles =="
