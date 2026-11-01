@@ -618,6 +618,11 @@ _adapter_query() {
 }
 
 # _adapter_get_item <id> — issue + its Project v2 field values as one JSON object.
+# `state_changed` is when the item entered its current state (fields.State): the
+# time its "Delivery State" value was last set (the field value's updatedAt), or
+# null when it has no state value or GitHub answers no such time. The time is
+# transport data, so only a strict ISO-8601 UTC timestamp is passed on; any other
+# shape is null, never repaired (AB#859).
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_item() {
   _gh_require_numeric_id "${1-}" "get_item" || return 2
@@ -630,16 +635,20 @@ _adapter_get_item() {
       number title body state issueType{name}
       labels(first:30){nodes{name}} assignees(first:5){nodes{login}}
       projectItems(first:20){nodes{project{id}
-        st: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+        st: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name updatedAt}}
         pr: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
         sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue as $i
+  jq --arg p "$GITHUB_PROJECT_ID" '
+    def iso_utc: if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z")
+      then . else null end;
+    .data.repository.issue as $i
     | ($i.projectItems.nodes[]? | select(.project.id==$p)) as $pi
     | { number: $i.number, title: $i.title, state: $i.state, type: $i.issueType.name,
         labels: [ $i.labels.nodes[]?.name ], assignees: [ $i.assignees.nodes[]?.login ],
         fields: { State: ($pi.st.name // null), Priority: ($pi.pr.number // null), Satisfies: ($pi.sa.text // null) },
+        state_changed: (if ($pi.st.name // null) == null then null else ($pi.st.updatedAt | iso_utc) end),
         body: $i.body }' "$f"
 }
 

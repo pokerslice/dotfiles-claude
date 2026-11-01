@@ -1248,6 +1248,123 @@ SH
   [ "$(grep -cE '/wit/workitems/[0-9]+\?' "$AZDO_STUB_LOG")" -eq 13 ]
 }
 
+# --- the GitHub adapter, end to end, against a gh stub (AB#859) ----------------
+
+# gh_board_stub — a gh serving the board in $GH_STUB_BOARD ({items: {"<n>":
+# {type, title, state, state_set, children, comments}}}) the way GitHub answers
+# the github adapter's requests: the project's items for list_items, an issue's
+# sub-issues for get_relations, the issue with its Delivery State value for
+# get_item — whose updatedAt is state_set, answered only when the query selects
+# it, as GraphQL does — and its comments for get_comments. Every call is logged
+# to $GH_STUB_LOG.
+gh_board_stub() {
+  mkdir -p "${T}/ghbin"
+  export GH_STUB_BOARD="${T}/gh-board.json" GH_STUB_LOG="${T}/gh-stub.log"
+  : >"$GH_STUB_LOG"
+  cat >"${T}/ghbin/gh" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >>"$GH_STUB_LOG"
+B="$GH_STUB_BOARD"
+[ "$1 $2" = "auth status" ] && exit 0
+if [ "$1 $2" = "issue view" ]; then
+  jq --arg n "$3" '{comments: [.items[$n].comments[]? | {body: .text, author: {login: "drain"}, createdAt: .date}]}' "$B"
+  exit 0
+fi
+[ "$1 $2" = "api graphql" ] || { echo "gh stub: unexpected call: $*" >&2; exit 99; }
+query="" n=""
+for a in "$@"; do
+  case "$a" in query=*) query="${a#query=}" ;; n=*) n="${a#n=}" ;; esac
+done
+case "$query" in *updatedAt*) sel=true ;; *) sel=false ;; esac
+case "$query" in
+  *"items(first:100"*)
+    jq '{data: {node: {items: {pageInfo: {hasNextPage: false, endCursor: null},
+      nodes: [.items | to_entries[] | {updatedAt: "2026-01-01T00:00:00Z", state: {name: .value.state}, prio: null,
+        content: {number: (.key | tonumber), title: .value.title, issueType: {name: .value.type}, labels: {nodes: []}}}]}}}}' "$B" ;;
+  *subIssues*)
+    jq --arg n "$n" '{data: {repository: {issue: {parent: null, subIssues: {nodes: [.items[$n].children[]? | {number: .}]},
+      projectItems: {nodes: [{project: {id: "PVT_x"}, sa: null}]}}}}}' "$B" ;;
+  *issueType*)
+    jq --arg n "$n" --argjson sel "$sel" '.items[$n] as $x
+      | {data: {repository: {issue: {number: ($n | tonumber), title: $x.title, body: "", state: "OPEN",
+          issueType: {name: $x.type}, labels: {nodes: []}, assignees: {nodes: []},
+          projectItems: {nodes: [{project: {id: "PVT_x"},
+            st: ({name: $x.state} + if $sel and ($x | has("state_set")) then {updatedAt: $x.state_set} else {} end),
+            pr: null, sa: null}]}}}}}' "$B" ;;
+  *) echo "gh stub: unexpected query" >&2; exit 99 ;;
+esac
+SH
+  chmod +x "${T}/ghbin/gh"
+  printf 'BOARD_PLATFORM=github\nGITHUB_OWNER=acme\nGITHUB_REPO=widget\nGITHUB_PROJECT_ID=PVT_x\n' >"${R}/board.env"
+}
+
+# @verifies REQ-856: the page shows where recent delivery went (on a GitHub board).
+@test "REQ-856: on a GitHub board each Epic and the work outside the Epics shows its share of the Stories delivered in the window; the shares add up" {
+  gh_board_stub
+  local d2 d3 d5 d5f d100
+  d2="$(jq -rn 'now - 2 * 86400 | todate')"; d3="$(jq -rn 'now - 3 * 86400 | todate')"
+  d5="$(jq -rn 'now - 5 * 86400 | todate')"; d5f="${d5%Z}.5Z"; d100="$(jq -rn 'now - 100 * 86400 | todate')"
+  jq -n --arg d2 "$d2" --arg d3 "$d3" --arg d5f "$d5f" --arg d100 "$d100" '{items: {
+    "10": {type: "Epic", title: "Make widgets", state: "Active", children: [11, 12]},
+    "11": {type: "Feature", title: "Widget core", state: "Active", children: [13]},
+    "12": {type: "Story", title: "feat: on the epic", state: "Deployed", state_set: $d2},
+    "13": {type: "Story", title: "fix: in the feature", state: "Released", state_set: $d5f},
+    "20": {type: "Story", title: "docs: shipped", state: "Deployed", state_set: $d3},
+    "21": {type: "Story", title: "chore: shipped long ago", state: "Released", state_set: $d100},
+    "22": {type: "Story", title: "fix: no date on the board", state: "Deployed"},
+    "23": {type: "Story", title: "fix: a date of another shape", state: "Deployed", state_set: "2026-07-01 09:00:00"},
+    "24": {type: "Story", title: "feat(skills): still open", state: "New", state_set: $d2}}}' >"$GH_STUB_BOARD"
+
+  PATH="${T}/ghbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.board.platform == "github" and .board.delivery_dates == true' "$SNAP"
+  # Each Story is dated by the board: when its Delivery State was last set, to
+  # the second; none, or one of another shape, is no date.
+  run jq -c '[(.parented_stories[], .outside_stories[]) | {id, state_changed}] | sort_by(.id)' "$SNAP"
+  echo "dates: $output"
+  [ "$output" = "$(jq -cn --arg d2 "$d2" --arg d3 "$d3" --arg d5 "$d5" --arg d100 "$d100" '[
+    {id: 12, state_changed: $d2}, {id: 13, state_changed: $d5}, {id: 20, state_changed: $d3},
+    {id: 21, state_changed: $d100}, {id: 22, state_changed: null}, {id: 23, state_changed: null},
+    {id: 24, state_changed: $d2}]')" ]
+  run jq -c '[.parented_stories[] | {id, epic, feature}]' "$SNAP"
+  [ "$output" = '[{"id":12,"epic":10,"feature":null},{"id":13,"epic":10,"feature":null}]' ]
+  # One get_item per Story (and none per Epic or Feature).
+  [ "$(grep -c 'number title body state' "$GH_STUB_LOG")" -eq 7 ]
+
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # In the window: 12 and 13 under the Epic, 20 outside; 21 is before it, 24 is
+  # not delivered, 22 and 23 carry no usable date. The shares add up to all three.
+  run share_values
+  echo "shares: $output"
+  [ "$output" = "$(printf 'epic 2 67\noutside 1 33')" ]
+  grep -qF '<p class="small muted" id="delivery-total">3 Stories delivered in the window in all.</p>' "$PAGE"
+  grep -qF 'id="delivery-undated">2 delivered Stories carry no usable date on the board' "$PAGE"
+  run ! grep -qF 'cannot be computed' "$PAGE"
+  run ! grep -qF 'id="delivery-basis"' "$PAGE"
+}
+
+@test "AB859: a GitHub board that gives none of its delivered Stories a date still says the window cannot be computed" {
+  gh_board_stub
+  jq -n '{items: {
+    "10": {type: "Epic", title: "Make widgets", state: "Active", children: [12]},
+    "12": {type: "Story", title: "feat: on the epic", state: "Deployed"},
+    "20": {type: "Story", title: "docs: shipped", state: "Released", state_set: "not a date"}}}' >"$GH_STUB_BOARD"
+  PATH="${T}/ghbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '[(.parented_stories[], .outside_stories[]) | .state_changed] == [null, null]' "$SNAP"
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  [ "$status" -eq 0 ]
+  run share_values
+  [ -z "$output" ]
+  grep -qF 'id="delivery-total">Where delivery went in the window cannot be computed: the board (github) gives no date for its delivered Stories (2 Stories are delivered in all, when is not known).</p>' "$PAGE"
+}
+
 # --- batches and PRs from the board and the forge ------------------------------
 
 @test "AB798: a PR is attributed to the batch whose marker it follows; forks are dropped; merged PRs are read by date" {
@@ -2094,7 +2211,7 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   grep -qF 'id="delivery-undated">2 delivered Stories carry no usable date on the board' "$PAGE"
 }
 
-@test "AB857: a board whose projection reads no dates (GitHub) says the window cannot be computed, never a zero" {
+@test "AB857: a board whose projection reads no dates says the window cannot be computed, never a zero" {
   snap_with '.board.platform = "github" | .board.delivery_dates = false
              | .parented_stories |= map(.changed = null | del(.state_changed))
              | .outside_stories |= map(.changed = null | del(.state_changed))'

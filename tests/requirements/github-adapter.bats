@@ -308,3 +308,75 @@ STUB
     done
   done
 }
+
+# -----------------------------------------------------------------------------
+# AB#859 — get_item answers `state_changed`: when the item entered its current
+# state. On this board the state is the Project v2 "Delivery State" field, so it
+# is the time that field value was last set (its updatedAt), and null where the
+# item has no state value or GitHub answers no such time. The time is untrusted
+# transport data: only a strict ISO-8601 UTC timestamp is passed on, anything
+# else is null. The gh transport is stubbed — nothing here touches a real board.
+# -----------------------------------------------------------------------------
+
+# _ab859_gh_stub — a gh whose get_item answer carries the Delivery State value
+# $GH_STUB_ST (JSON, or null), with its updatedAt only when the query selects it
+# (as GraphQL does: an unselected field is never answered). Prints the stub dir.
+_ab859_gh_stub() {
+  local stub="$BATS_TEST_TMPDIR/bin"; mkdir -p "$stub"
+  cat >"$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1 $2" = "auth status" ]; then exit 0; fi
+if [ "$1 $2" = "api graphql" ]; then
+  sel=false
+  case "$*" in *updatedAt*) sel=true ;; esac
+  jq -cn --argjson st "$GH_STUB_ST" --argjson sel "$sel" '
+    {data: {repository: {issue: {number: 123, title: "t", body: "b", state: "OPEN", issueType: {name: "Story"},
+      labels: {nodes: []}, assignees: {nodes: []},
+      projectItems: {nodes: [{project: {id: "PVT_x"},
+        st: (if $st == null or $sel then $st else ($st | del(.updatedAt)) end),
+        pr: null, sa: null}]}}}}}'
+  exit 0
+fi
+exit 0
+STUB
+  chmod +x "$stub/gh"
+  echo "$stub"
+}
+
+@test "AB859: get_item answers state_changed, the time its Delivery State value was last set" {
+  local stub; stub="$(_ab859_gh_stub)"
+  cd "$REPO_ROOT" || exit 1
+  run env PATH="$stub:$PATH" GH_STUB_ST='{"name":"Deployed","updatedAt":"2026-07-01T09:00:00Z"}' \
+    bash -c "$_ab643_cfg; _adapter_get_item 123"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.fields.State' <<<"$output")" = "Deployed" ]
+  [ "$(jq -r '.state_changed' <<<"$output")" = "2026-07-01T09:00:00Z" ]
+  # A fractional second is still the strict shape; the collector cuts it.
+  run env PATH="$stub:$PATH" GH_STUB_ST='{"name":"Released","updatedAt":"2026-07-01T09:00:00.125Z"}' \
+    bash -c "$_ab643_cfg; _adapter_get_item 123"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.state_changed' <<<"$output")" = "2026-07-01T09:00:00.125Z" ]
+}
+
+@test "AB859: get_item answers state_changed null when the item has no state value or no usable time" {
+  local stub st; stub="$(_ab859_gh_stub)"
+  cd "$REPO_ROOT" || exit 1
+  for st in 'null' '{"name":"Deployed"}' '{"name":"Deployed","updatedAt":null}' \
+            '{"updatedAt":"2026-07-01T09:00:00Z"}' \
+            '{"name":"Deployed","updatedAt":""}' \
+            '{"name":"Deployed","updatedAt":"yesterday"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01 09:00:00Z"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01T09:00:00+02:00"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01T09:00Z"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01T09:00:00Z\n<script>"}' \
+            '{"name":"Deployed","updatedAt":" 2026-07-01T09:00:00Z"}' \
+            '{"name":"Deployed","updatedAt":1751360400}' \
+            '{"name":"Deployed","updatedAt":["2026-07-01T09:00:00Z"]}'; do
+    run env PATH="$stub:$PATH" GH_STUB_ST="$st" bash -c "$_ab643_cfg; _adapter_get_item 123"
+    echo "st=$st: status=$status output=$output"
+    [ "$status" -eq 0 ]
+    # Present and null: the board was read and gives no date, not a missing key.
+    jq -e 'has("state_changed") and .state_changed == null' <<<"$output"
+  done
+}
