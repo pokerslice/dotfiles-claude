@@ -127,8 +127,20 @@ in `home/hooks/`). Limits of what ships:
   `home/hooks/gate-tracked-edit.sh` "failing open"). `guard-default-branch.sh`
   tokenizes the command; it does not implement a shell grammar, so it also fails
   open on `eval`, `xargs`, command substitution and refspec forms outside its
-  fixed set (same README table, "Token-parse evasion"). `CLAUDE_GATE_OVERRIDE=1`
-  turns the deny/ask hooks into logged `override` events with no prompt.
+  fixed set, and a quote it reads differently from the shell inside `$(…)` or
+  `$'…'` can hide a later command from it (pre-existing, AB#876; same README
+  table, "Token-parse evasion"). It expands no variable: a `git -C "$NAME"` (or
+  `${NAME}`) resolves to a literal `NAME=/absolute/path` assigned earlier in the
+  same command only in one allowlisted shape — that assignment alone in its
+  segment, followed exclusively by plain `git` segments, every word's raw
+  spelling checked — and only on a command within 16 KB and 2048 tokens;
+  anything else is judged against the working directory. The lookup trusts the
+  shell's state at the start of the command: a function or alias named `git`, a
+  DEBUG trap, an attribute set on `NAME` or a non-default `IFS` can make what
+  reaches `git -C` differ from the literal path (header of
+  `home/hooks/guard-default-branch.sh`; `tests/harness/gate-hooks.bats`).
+  `CLAUDE_GATE_OVERRIDE=1` turns the deny/ask hooks into logged `override`
+  events with no prompt.
 - `gate-tracked-edit.sh` gates only projects that declare
   `.claude/gate.json`; a project without one is not gated at all.
 - `gate-tracked-edit.sh` judges the file a path actually writes on a
