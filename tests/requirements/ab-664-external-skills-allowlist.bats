@@ -15,9 +15,11 @@
 # is a warning. The artifact is read from the repo only, ships empty, and a
 # missing or malformed one is read as an empty list (every external skill
 # denied). An allowlisted name is admitted only as a real directory; Claude
-# Code's own .trash and .staging folders are exempt only as real directories,
-# with a note line. A home/skills entry that is a symlink (dangling included)
-# or holds one, and a symlinked home/skills or ~/.claude/skills, are findings.
+# Code's own .trash and .staging folders (exact names) are exempt only as real
+# directories without a SKILL.md of their own, with a note line. A home/skills
+# entry that is a symlink (dangling included) or holds one, a symlinked or
+# symlink-reached home/skills, and a symlinked or unlistable ~/.claude/skills
+# are findings.
 #
 # Also here, carried from AB#663's security review and AB#831's code review:
 #   * SR-12 -- syncClaudeAiSkills ships as literal false in the three shared
@@ -105,6 +107,12 @@ setup() {
   skill_dir "$FX_REPO/home/skills/beta"
 }
 
+# Tests that take a mode away from a fixture directory give it back, so bats
+# can remove the test's temp tree.
+teardown() {
+  chmod -R u+rwx "$BATS_TEST_TMPDIR" 2>/dev/null || true
+}
+
 # --- install.sh helpers -------------------------------------------------------
 
 apply_skills() { run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" apply project_skills; }
@@ -158,7 +166,8 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
     || { echo "$output" >&2; return 1; }
   # Not projected; the hand-dropped skill is reported, never removed; every
   # first-party skill is projected.
-  [ ! -e "$SKILLS/offered" ] && [ ! -L "$SKILLS/offered" ]
+  [ ! -L "$SKILLS/offered" ]
+  [ ! -e "$SKILLS/offered" ]
   [ -f "$SKILLS/hand-dropped/SKILL.md" ]
   [ "$(readlink "$SKILLS/alpha")" = "$FX_REPO/home/skills/alpha" ]
   [ "$(readlink "$SKILLS/beta")" = "$FX_REPO/home/skills/beta" ]
@@ -222,9 +231,14 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   apply_skills
   verdict 0 && ! grep -q '^FAIL' <<<"$output" || { echo "$output" >&2; return 1; }
   [ "$(readlink "$SKILLS/vendored")" = "$FX_REPO/home/skills/vendored" ]
-  [ -f "$SKILLS/vendored/SKILL.md" ] && [ -f "$SKILLS/team-skill/SKILL.md" ]
+  [ -f "$SKILLS/vendored/SKILL.md" ]
+  [ -f "$SKILLS/team-skill/SKILL.md" ]
+  # The projected offered link is not silent: a note names where it resolves.
+  local note="note: $FX_REPO/home/skills/vendored is a symlink (→ $OUTSIDE/vendored), resolving to $OUTSIDE/vendored — allowlisted, so it is projected"
+  grep -qF "$note" <<<"$output" || { echo "$output" >&2; return 1; }
   check_skills
-  verdict 0 && grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL" <<<"$output" || { echo "$output" >&2; return 1; }
+  verdict 0 && grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL" <<<"$output" && grep -qF "$note" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
   # One name more on disk than on the list still fails.
   skill_dir "$SKILLS/team-skill-2"
   check_skills
@@ -390,7 +404,8 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   : >"$SKILLS"
   apply_skills
   verdict 1 && has_fail "$SKILLS exists and is not a directory" || { echo "$output" >&2; return 1; }
-  [ -f "$SKILLS" ] && [ ! -s "$SKILLS" ]
+  [ -f "$SKILLS" ]
+  [ ! -s "$SKILLS" ]
 
   # Below the top rung the link is a warning and the projection proceeds as
   # before.
@@ -433,12 +448,37 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   check_skills
   verdict 0 && ! grep -q '^FAIL' <<<"$output" || { echo "$output" >&2; return 1; }
   for name in .trash .staging; do
-    grep -qxF "note: $SKILLS/$name is Claude Code's own $name folder, a real directory it does not load skills from — exempt from the external-skills allowlist, so its contents are not judged" <<<"$output" \
+    grep -qxF "note: $SKILLS/$name is Claude Code's own $name folder, a real directory with no SKILL.md of its own; Claude Code does not load the skills nested in it, so it is exempt from the external-skills allowlist and its contents are not judged" <<<"$output" \
       || { printf 'want the %s note, got:\n%s\n' "$name" "$output" >&2; return 1; }
   done
+  # The clean line does not claim the exempt folders are skills.
+  grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL (besides Claude Code's own exempt folders, noted above)" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
   apply_skills
   verdict 0 && grep -qF "note: $SKILLS/.trash is Claude Code's own .trash folder" <<<"$output" || { echo "$output" >&2; return 1; }
   [ -f "$SKILLS/.trash/synced/acct/old-skill/SKILL.md" ]
+
+  # Exact names only: a directory whose name merely contains both is a skill.
+  skill_dir "$SKILLS/.trash .staging"
+  check_skills
+  verdict 1 && has_fail "$(unlisted_line "$(printf '%q' '.trash .staging')")" && ! grep -qF "note: $SKILLS/.trash .staging " <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+  rm -rf "${SKILLS:?}/.trash .staging"
+
+  # A SKILL.md directly inside either folder is what the loader reads: a file
+  # or a link there makes the folder an unlisted skill, with no note.
+  for name in .trash .staging; do
+    printf -- '---\nname: x\ndescription: x\n---\nx\n' >"$SKILLS/$name/SKILL.md"
+    check_skills
+    verdict 1 && has_fail "$(unlisted_line "$name")" && ! grep -qF "note: $SKILLS/$name " <<<"$output" \
+      || { printf '%s/SKILL.md: want the unlisted FAIL, got:\n%s\n' "$name" "$output" >&2; return 1; }
+    rm "$SKILLS/$name/SKILL.md"
+    ln -s "$OUTSIDE/not-yet.md" "$SKILLS/$name/SKILL.md"
+    check_skills
+    verdict 1 && has_fail "$(unlisted_line "$name")" \
+      || { printf '%s/SKILL.md dangling link: want the unlisted FAIL, got:\n%s\n' "$name" "$output" >&2; return 1; }
+    rm "$SKILLS/$name/SKILL.md"
+  done
 
   # By a symlink, either name is an unlisted external skill, and gets no note.
   for name in .trash .staging; do
@@ -466,7 +506,8 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   verdict 1 && has_fail "$FX_REPO/home/skills/gamma contains a symlink, SKILL.md (→ ../../../../outside/payload.md)" \
     && has_fail "an external skill offered for projection that $ALLOW_REL does not name" \
     || { echo "$output" >&2; return 1; }
-  [ ! -e "$SKILLS/gamma" ] && [ ! -L "$SKILLS/gamma" ]
+  [ ! -L "$SKILLS/gamma" ]
+  [ ! -e "$SKILLS/gamma" ]
   [ "$(readlink "$SKILLS/alpha")" = "$FX_REPO/home/skills/alpha" ]
   # A link made earlier (at a lower rung, or by hand) is a finding too.
   ln -s "$FX_REPO/home/skills/gamma" "$SKILLS/gamma"
@@ -493,7 +534,8 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   rm "$SKILLS/x"
   apply_skills
   verdict 1 && has_fail "$FX_REPO/home/skills/x is a symlink (→ ../../../outside/later)" || { echo "$output" >&2; return 1; }
-  [ ! -e "$SKILLS/x" ] && [ ! -L "$SKILLS/x" ]
+  [ ! -L "$SKILLS/x" ]
+  [ ! -e "$SKILLS/x" ]
 }
 
 @test "AB664 a symlinked home/skills is a finding: nothing is projected from it at the top rung, and below it the projection proceeds with a warning" {
@@ -501,7 +543,8 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   ln -s ../../outside/src-skills "$FX_REPO/home/skills"
   apply_skills
   verdict 1 && has_fail "$FX_REPO/home/skills is a symlink (→ ../../outside/src-skills)" || { echo "$output" >&2; return 1; }
-  [ ! -e "$SKILLS/alpha" ] && [ ! -L "$SKILLS/alpha" ]
+  [ ! -L "$SKILLS/alpha" ]
+  [ ! -e "$SKILLS/alpha" ]
   check_skills
   verdict 1 && has_fail "$FX_REPO/home/skills is a symlink" && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
     || { echo "$output" >&2; return 1; }
@@ -509,6 +552,84 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   apply_skills
   verdict 0 && has_warn "$FX_REPO/home/skills is a symlink" || { echo "$output" >&2; return 1; }
   [ "$(readlink "$SKILLS/alpha")" = "$FX_REPO/home/skills/alpha" ]
+}
+
+@test "AB664 a home/skills reached through a symlinked parent is a finding: nothing is projected from it at the top rung" {
+  mv "$FX_REPO/home" "$OUTSIDE/home"
+  ln -s ../outside/home "$FX_REPO/home"
+  apply_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills resolves to $OUTSIDE/home/skills through a symlinked parent, not $FX_REPO/home/skills" \
+    || { echo "$output" >&2; return 1; }
+  [ ! -L "$SKILLS/alpha" ]
+  [ ! -e "$SKILLS/alpha" ]
+  check_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills resolves to $OUTSIDE/home/skills" && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "AB664 a home/skills entry holding a directory it cannot search (readable, not searchable) is offered for projection" {
+  # BSD find lists the entries of a mode-444 directory but cannot descend into
+  # them, and exits 0: the link below it would be invisible.
+  mkdir -p "$FX_REPO/home/skills/delta/sub/deeper"
+  printf 'x\n' >"$FX_REPO/home/skills/delta/SKILL.md"
+  ln -s /etc/hosts "$FX_REPO/home/skills/delta/sub/deeper/evil"
+  chmod 444 "$FX_REPO/home/skills/delta/sub"
+  apply_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills/delta holds a directory it cannot search, sub" \
+    && has_fail "an external skill offered for projection that $ALLOW_REL does not name" \
+    || { echo "$output" >&2; return 1; }
+  [ ! -L "$SKILLS/delta" ]
+  [ ! -e "$SKILLS/delta" ]
+  # An unsearchable skill directory itself is not first-party either.
+  chmod 755 "$FX_REPO/home/skills/delta/sub"
+  chmod 444 "$FX_REPO/home/skills/delta"
+  check_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills/delta could not be searched for symlinks inside it" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "AB664 a runtime skills directory that cannot be listed (search-only) fails --check instead of passing clean" {
+  clean
+  skill_dir "$SKILLS/hand-dropped"
+  chmod 311 "$SKILLS"
+  check_skills
+  verdict 1 && has_fail "$SKILLS could not be listed in full, so the external skills in it were not judged" \
+    && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "AB664 the allowlist is judged and read from one snapshot, and a failing read is a FAIL, not a silent empty list" {
+  clean
+  set_allow '["team-skill"]'
+  skill_dir "$SKILLS/team-skill"
+  # A jq that fails only the name extraction, after every judging read passed.
+  local stub="$BATS_TEST_TMPDIR/stub" real
+  real="$(printf '%q' "$(command -v jq)")"
+  mkdir -p "$stub"
+  printf '#!/bin/sh\n[ "$1" = -r ] && [ "$2" = %q ] && exit 5\nexec %s "$@"\n' '.allow[]' "$real" >"$stub/jq"
+  chmod +x "$stub/jq"
+  PATH="$stub:$PATH" check_skills
+  verdict 1 && has_fail "$FX_REPO/$ALLOW_REL could not be read (jq failed extracting the allow entries)" \
+    && has_fail "the external-skills allowlist is read as EMPTY" \
+    && has_fail "$(unlisted_line team-skill)" \
+    || { echo "$output" >&2; return 1; }
+  # With a working jq the same list admits it, and no snapshot is left behind.
+  mkdir -p "$BATS_TEST_TMPDIR/tmp"
+  TMPDIR="$BATS_TEST_TMPDIR/tmp" check_skills
+  verdict 0 || { echo "$output" >&2; return 1; }
+  [ -z "$(find "$BATS_TEST_TMPDIR/tmp" -mindepth 1 -print)" ] || { ls -la "$BATS_TEST_TMPDIR/tmp" >&2; return 1; }
+}
+
+@test "AB664 a long planted name is cut before it is quoted, so what is shown is one complete quoted word" {
+  local name shown back
+  name="$(printf 'a%.0s' $(seq 1 115))$(printf '\001\002\003\004\005\006\007\010')"
+  run bash -c 'f="$1" n="$2"; set --; . "$f"; skills_show "$n"' _ "$FX_REPO/scripts/install.sh" "$name"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  shown="$output"
+  [ "${shown%...\[truncated\]}" != "$shown" ] || { echo "no truncation mark: $shown" >&2; return 1; }
+  # The quoted word evaluates back to exactly the first 120 bytes of the name.
+  eval "back=${shown%...\[truncated\]}"
+  [ "$back" = "${name:0:120}" ] || { printf 'shown %s\n' "$shown" >&2; return 1; }
 }
 
 @test "AB664 --check prints its clean line only when it reported nothing: not over an allowlist-artifact FAIL or a missing first-party link" {
@@ -736,7 +857,7 @@ sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact a
 @test "REQ-383: AB664 full run: validate-config passes with the skills allowlist artifact well-formed and protected, and syncClaudeAiSkills off" {
   run bash "$REPO_ROOT/scripts/validate-config.sh"
   [ "$status" -eq 0 ] || { grep '^FAIL' <<<"$output" >&2; return 1; }
-  ! grep -q '^FAIL' <<<"$output"
+  ! grep -q '^FAIL' <<<"$output" || { grep '^FAIL' <<<"$output" >&2; return 1; }
   local sect
   sect="$(S="== ${SAL_GATE} ==" awk '$0 == ENVIRON["S"] { p = 1; next } p && /^== / { exit } p' <<<"$output")"
   # The count is pinned on purpose: growing the shipped allowlist must touch

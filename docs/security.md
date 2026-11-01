@@ -800,25 +800,37 @@ there: the links it makes to the first-party skills in `home/skills/`
 `scripts/skills-allowlist.json` (schema `skills-allowlist/v1`, protected in
 `.claude/gate.json`), each only as a real directory: an allowlisted name that
 is a symlink is a finding that names where it points, because the name was
-reviewed, not the link's target. The list ships empty, so at the top rung
-every external skill is denied; an entry added later must carry its rationale
-in the reviewed change that adds it. Any other entry is an unlisted external
+reviewed, not the link's target. The one admitted symlink form is the exact
+projected link `~/.claude/skills/<name> → $REPO/home/skills/<name>`, for a
+`home/skills` entry that is first-party or allowlisted. When an allowlisted
+`home/skills` entry is itself a symlink, `install.sh` projects it and prints a
+`note:` line naming where it resolves. The list ships empty, so at the top rung
+every external skill is denied. An entry added later must carry its rationale
+in the reviewed change that adds it; that rule is a review convention, and
+nothing checks it mechanically yet. Any other entry is an unlisted external
 skill: a hand-dropped directory, a dot-named directory, a link to anywhere
 else, or the folder Claude Code syncs claude.ai skills into (`synced`), which
 is judged like any other entry. A `home/skills/<name>` entry is an external
 skill offered for projection, needing the same allowlist entry, when it is a
 symlink (whatever its target, a missing one included) or a directory with a
-symlink anywhere inside it; `home/skills` itself being a symlink is a finding,
-and at the top rung nothing is projected from it.
+symlink, or a directory it cannot search, anywhere inside it. `home/skills`
+itself being a symlink, or resolving outside the repository through a symlinked
+parent such as `home`, is a finding, and at the top rung nothing is projected
+from it.
 
-Two names are exempt: `.trash` and `.staging`, the folders Claude Code itself
-manages in `~/.claude/skills` and does not load skills from (as read in the
-version 2.1.316 binary by the AB#664 security review: with
-`syncClaudeAiSkills` false, Claude Code moves the synced skills it disables to
-`~/.claude/skills/.trash` at its next launch, and `.staging` is where it
-stages a sync). Each is exempt only as a real directory, and `install.sh`
-prints a `note:` line naming every exemption it applies, so the output shows
-what it did not judge. A symlinked `.trash` or `.staging` is still a finding.
+Exactly two names are exempt, matched whole: `.trash` and `.staging`, the
+folders Claude Code itself manages in `~/.claude/skills`. Claude Code does not
+load the skills nested inside them. This is the AB#664 security review's
+reading of the version 2.1.316 binary, not tested at runtime in this
+repository: with `syncClaudeAiSkills` false, Claude Code moves the synced
+skills it disables into `~/.claude/skills/.trash` at its next launch, two or
+more levels deep, and `.staging` is where it stages a sync. By the same
+reading its loader would read a `SKILL.md` placed directly inside either
+folder, so a `.trash` or `.staging` holding its own `SKILL.md` (a file or a
+link) is not exempt and is judged like any other entry. Otherwise each is
+exempt only as a real directory, and `install.sh` prints a `note:` line naming
+every exemption it applies, so the output shows what it did not judge. A
+symlinked `.trash` or `.staging` is still a finding.
 
 At the top governance rung (`regulated`, as `scripts/governance-profile.sh`
 resolves it from this repository's `.claude/gate.json`), `install.sh` and
@@ -835,7 +847,9 @@ every rung and is read as an empty list. The validate-config.sh section
 (scripts/skills-allowlist.json, AB#664)" holds the file to the same predicate
 `install.sh` applies and checks that `.claude/gate.json` protects it. A
 symlinked `~/.claude/skills` is a finding too, judged before anything is
-written: at the top rung `install.sh` writes nothing through it.
+written: at the top rung `install.sh` writes nothing through it. So is a
+`~/.claude/skills` that cannot be listed in full (a search-only mode, for
+example), because its entries could not be judged.
 
 The claude.ai skill-sync channel itself is closed by a setting, not by this
 list: the shared settings set `syncClaudeAiSkills` to `false`, and the AB#663
@@ -855,8 +869,8 @@ skills; it does not pin their content or verify where they came from. Only
 skills a plugin brings (the shared settings enable no plugin, see above),
 custom commands in `~/.claude/commands` and anything managed settings deploy
 are outside it. A plain file in `~/.claude/skills` is not judged, because
-Claude Code loads a skill from a directory, and neither are the contents of a
-real `.trash` or `.staging` directory or of an allowlisted one. Someone who
+Claude Code loads a skill from a directory, and neither are the contents of an
+exempt `.trash` or `.staging` directory or of an allowlisted one. Someone who
 can edit the working tree of the checkout `install.sh` runs from can widen the
 list or lower the rung locally; that edit shows in `git status` and needs a
 tracked change to land.
