@@ -52,7 +52,9 @@ SKILLS_SYNC_WHY='the shared settings set it to false, so no claude.ai-synced ski
 CLEAN_LINE_TAIL='holds only projected first-party skills and skills scripts/skills-allowlist.json names'
 
 # cut_section HEADER END OUT -- the lines of validate-config.sh from HEADER to
-# END, wrapped so the seam prints its verdict last.
+# END, wrapped so the seam prints its verdict last. When the section is not
+# there, OUT is removed and run_in_fx fails the test that needs it -- only
+# that test, so the others still judge what they test.
 cut_section() {
   {
     printf '%s\n' 'set -uo pipefail' 'fail=0'
@@ -62,8 +64,7 @@ cut_section() {
     # shellcheck disable=SC2016  # expanded by the seam, not here
     printf '%s\n' 'echo "verdict: fail=$fail"'
   } >"$3"
-  grep -qxF "$1" "$3" && grep -qxF "$2" "$3" \
-    || { echo "could not cut the section '$1' out of validate-config.sh" >&2; return 1; }
+  grep -qxF "$1" "$3" && grep -qxF "$2" "$3" || rm -f "$3"
 }
 
 setup_file() {
@@ -381,6 +382,7 @@ p663_fixture() {
 
 # run_in_fx SEAM [PATH-PREFIX] -- run a cut-out section from the fixture root.
 run_in_fx() {
+  [ -f "$1" ] || { echo "the section $1 runs was not found in validate-config.sh" >&2; return 1; }
   cd "$FX" || return 1
   if [ -n "${2:-}" ]; then
     PATH="$2:$PATH" run bash "$1"
