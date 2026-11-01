@@ -97,7 +97,7 @@ run_seam() {
   cd "$BATS_TEST_DIRNAME" || return 1
 }
 
-ok_line() { printf 'ok:   %s carries only allowlisted top-level keys, so no plugin, marketplace or env key, sets syncClaudeAiPlugins to false and adds no directory' "$1"; }
+ok_line() { printf 'ok:   %s carries only allowlisted top-level keys, so no plugin, marketplace or env key, sets syncClaudeAiPlugins and syncClaudeAiSkills to false and adds no directory' "$1"; }
 
 # fails_with SHAPE FILE LINE... -- the section fails, FILE's ok line is absent,
 # the FAIL lines for FILE are EXACTLY the given LINEs (one per defect, in

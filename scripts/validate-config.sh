@@ -490,8 +490,10 @@ echo "== Shared settings carry only allowlisted top-level keys and no plugin or 
 #     session unless this is false;
 #   - syncClaudeAiSkills absent, or anything but literal false: the same
 #     channel for skills (AB#664, SR-12 of the AB#663 security review) — a
-#     claude.ai-synced skill lands in ~/.claude/skills/synced, outside the
-#     external-skills allowlist scripts/install.sh enforces;
+#     claude.ai-synced skill lands in ~/.claude/skills/synced and loads in
+#     every session. This key is what closes that channel; the external-skills
+#     allowlist scripts/install.sh enforces (shipped empty, so `synced` is
+#     unlisted and fails at the top rung) is only the install-time backstop;
 #   - permissions.additionalDirectories present: Claude Code reads
 #     enabledPlugins and marketplace declarations from the .claude settings of
 #     an --add-dir directory, and a directory added through this key was not
@@ -661,7 +663,7 @@ else
         continue
       fi
       if [ -z "$p663_hits" ]; then
-        echo "ok:   $p663_file carries only allowlisted top-level keys, so no plugin, marketplace or env key, sets syncClaudeAiPlugins to false and adds no directory"
+        echo "ok:   $p663_file carries only allowlisted top-level keys, so no plugin, marketplace or env key, sets syncClaudeAiPlugins and syncClaudeAiSkills to false and adds no directory"
       else
         while IFS= read -r p663_hit; do
           echo "FAIL: $p663_file: $p663_hit"
@@ -1643,7 +1645,9 @@ fi
 #   - the artifact refused by the predicate: missing, a symlink, not exactly
 #     one JSON object, a repeated top-level key, a key other than schema, allow
 #     and //, a schema other than skills-allowlist/v1, a // that is not a
-#     string, or allow not an array of unique plain skill directory names;
+#     string, or allow not an array of unique plain skill directory names (a
+#     name with a trailing newline is refused too, although jq's `$` matches
+#     before it);
 #   - no `protected` glob in .claude/gate.json covering the artifact (an
 #     allowlist that can change without a work item is not a control). Judged
 #     with the gate's own matcher, hook_path_matches, so this check and the hook
@@ -1681,6 +1685,7 @@ else
     'a wrong schema|{"schema":"skills-allowlist/v0","allow":[]}|refuse'
     'allow not an array|{"schema":"skills-allowlist/v1","allow":"x"}|refuse'
     'a path as a name|{"schema":"skills-allowlist/v1","allow":["../x"]}|refuse'
+    'a name with a trailing newline|{"schema":"skills-allowlist/v1","allow":["x\n"]}|refuse'
     'a repeated name|{"schema":"skills-allowlist/v1","allow":["x","x"]}|refuse'
   )
   sal_n=0

@@ -12,8 +12,12 @@
 # .claude/gate.json) names. Everything else is an unlisted external skill: at
 # the top rung install.sh and install.sh --check FAIL on it, and apply does not
 # project an unlisted symlink offered under home/skills; below the top rung it
-# is a warning. The artifact is read from the repo only, and a missing or
-# malformed one is read as an empty list (every external skill denied).
+# is a warning. The artifact is read from the repo only, ships empty, and a
+# missing or malformed one is read as an empty list (every external skill
+# denied). An allowlisted name is admitted only as a real directory; Claude
+# Code's own .trash and .staging folders are exempt only as real directories,
+# with a note line. A home/skills entry that is a symlink (dangling included)
+# or holds one, and a symlinked home/skills or ~/.claude/skills, are findings.
 #
 # Also here, carried from AB#663's security review and AB#831's code review:
 #   * SR-12 -- syncClaudeAiSkills ships as literal false in the three shared
@@ -250,6 +254,7 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
     '{"schema":"skills-allowlist/v1","allow":["team-skill","../x"]}|allow entry #2 is not a plain skill directory name'
     '{"schema":"skills-allowlist/v1","allow":[".team-skill"]}|allow entry #1 is not a plain skill directory name'
     '{"schema":"skills-allowlist/v1","allow":["team skill"]}|allow entry #1 is not a plain skill directory name'
+    '{"schema":"skills-allowlist/v1","allow":["team-skill\n"]}|allow entry #1 is not a plain skill directory name'
     '{"schema":"skills-allowlist/v1","allow":["team-skill","x","team-skill"]}|allow entry #3 repeats an earlier entry'
   )
   for row in "${rows[@]}"; do
@@ -367,6 +372,171 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   skill_dir "$OUTSIDE/skills/hand-dropped"
   check_skills
   verdict 1 && has_fail "$SKILLS is a symlink" && has_fail "$(unlisted_line hand-dropped)" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "AB664 apply writes nothing through a symlinked or non-directory runtime skills directory at the top rung" {
+  mkdir -p "$FAKE_HOME/.claude" "$OUTSIDE/elsewhere"
+  ln -s ../../outside/elsewhere "$SKILLS"
+  apply_skills
+  verdict 1 && has_fail "$SKILLS is a symlink (→ ../../outside/elsewhere)" \
+    && has_fail "at the top rung install writes nothing through it" \
+    || { echo "$output" >&2; return 1; }
+  # Nothing was linked into the target of the link.
+  [ -z "$(find "$OUTSIDE/elsewhere" -mindepth 1 -print)" ] || { ls -la "$OUTSIDE/elsewhere" >&2; return 1; }
+
+  # A plain file there is refused, with a message instead of a raw errno.
+  rm "$SKILLS"
+  : >"$SKILLS"
+  apply_skills
+  verdict 1 && has_fail "$SKILLS exists and is not a directory" || { echo "$output" >&2; return 1; }
+  [ -f "$SKILLS" ] && [ ! -s "$SKILLS" ]
+
+  # Below the top rung the link is a warning and the projection proceeds as
+  # before.
+  rm "$SKILLS"
+  ln -s ../../outside/elsewhere "$SKILLS"
+  set_rung governed
+  apply_skills
+  verdict 0 && has_warn "$SKILLS is a symlink (→ ../../outside/elsewhere)" || { echo "$output" >&2; return 1; }
+  [ "$(readlink "$OUTSIDE/elsewhere/alpha")" = "$FX_REPO/home/skills/alpha" ]
+}
+
+@test "REQ-383: AB664 an allowlisted name is admitted only as a real directory: as a symlink it is a finding that names where it points" {
+  set_allow '["team-skill"]'
+  clean
+  skill_dir "$OUTSIDE/team-skill"
+  ln -s ../../../outside/team-skill "$SKILLS/team-skill"
+  local want="$SKILLS/team-skill is allowlisted by name but is a symlink (→ ../../../outside/team-skill)"
+  check_skills
+  verdict 1 && has_fail "$want" && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" || { echo "$output" >&2; return 1; }
+  apply_skills
+  verdict 1 && has_fail "$want" || { echo "$output" >&2; return 1; }
+  # A dangling one too: the name is not admitted on what the link points at.
+  rm "$SKILLS/team-skill"
+  ln -s ../../../outside/not-yet "$SKILLS/team-skill"
+  check_skills
+  verdict 1 && has_fail "$SKILLS/team-skill is allowlisted by name but is a symlink (→ ../../../outside/not-yet)" \
+    || { echo "$output" >&2; return 1; }
+  # As a real directory it is accepted.
+  rm "$SKILLS/team-skill"
+  skill_dir "$SKILLS/team-skill"
+  check_skills
+  verdict 0 && grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL" <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "REQ-383: AB664 Claude Code's .trash and .staging are exempt only as real directories, each with a note; a symlinked one, and synced, are findings" {
+  clean
+  skill_dir "$SKILLS/.trash/synced/acct/old-skill"
+  mkdir -p "$SKILLS/.staging"
+  local name
+  check_skills
+  verdict 0 && ! grep -q '^FAIL' <<<"$output" || { echo "$output" >&2; return 1; }
+  for name in .trash .staging; do
+    grep -qxF "note: $SKILLS/$name is Claude Code's own $name folder, a real directory it does not load skills from — exempt from the external-skills allowlist, so its contents are not judged" <<<"$output" \
+      || { printf 'want the %s note, got:\n%s\n' "$name" "$output" >&2; return 1; }
+  done
+  apply_skills
+  verdict 0 && grep -qF "note: $SKILLS/.trash is Claude Code's own .trash folder" <<<"$output" || { echo "$output" >&2; return 1; }
+  [ -f "$SKILLS/.trash/synced/acct/old-skill/SKILL.md" ]
+
+  # By a symlink, either name is an unlisted external skill, and gets no note.
+  for name in .trash .staging; do
+    rm -rf "${SKILLS:?}/$name"
+    mkdir -p "$OUTSIDE/$name-target"
+    ln -s "$OUTSIDE/$name-target" "$SKILLS/$name"
+    check_skills
+    verdict 1 && has_fail "$(unlisted_line "$name")" && ! grep -qF "note: $SKILLS/$name " <<<"$output" \
+      || { printf 'symlinked %s: want the unlisted FAIL, got:\n%s\n' "$name" "$output" >&2; return 1; }
+    rm "$SKILLS/$name"
+  done
+
+  # The claude.ai sync folder itself is judged like any other entry.
+  skill_dir "$SKILLS/synced/acct/a-skill"
+  check_skills
+  verdict 1 && has_fail "$(unlisted_line synced)" || { echo "$output" >&2; return 1; }
+}
+
+@test "REQ-383: AB664 a home/skills entry holding a symlink, a dangling home/skills symlink, and a runtime link to either are findings at the top rung" {
+  # A real directory whose SKILL.md is a link out.
+  mkdir -p "$FX_REPO/home/skills/gamma"
+  printf 'payload\n' >"$OUTSIDE/payload.md"
+  ln -s ../../../../outside/payload.md "$FX_REPO/home/skills/gamma/SKILL.md"
+  apply_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills/gamma contains a symlink, SKILL.md (→ ../../../../outside/payload.md)" \
+    && has_fail "an external skill offered for projection that $ALLOW_REL does not name" \
+    || { echo "$output" >&2; return 1; }
+  [ ! -e "$SKILLS/gamma" ] && [ ! -L "$SKILLS/gamma" ]
+  [ "$(readlink "$SKILLS/alpha")" = "$FX_REPO/home/skills/alpha" ]
+  # A link made earlier (at a lower rung, or by hand) is a finding too.
+  ln -s "$FX_REPO/home/skills/gamma" "$SKILLS/gamma"
+  check_skills
+  verdict 1 && has_fail "$SKILLS/gamma links to $FX_REPO/home/skills/gamma, an external skill offered for projection" \
+    && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+  # Allowlisted, both are accepted.
+  set_allow '["gamma"]'
+  check_skills
+  verdict 0 && grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL" <<<"$output" || { echo "$output" >&2; return 1; }
+  set_allow '[]'
+  rm -rf "$FX_REPO/home/skills/gamma" "$SKILLS/gamma"
+
+  # CR3: home/skills/x -> a target that does not exist yet, and a runtime link
+  # to home/skills/x. Neither the source nor the runtime link escapes.
+  ln -s ../../../outside/later "$FX_REPO/home/skills/x"
+  ln -s "$FX_REPO/home/skills/x" "$SKILLS/x"
+  check_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills/x is a symlink (→ ../../../outside/later)" \
+    && has_fail "$SKILLS/x links to $FX_REPO/home/skills/x" \
+    && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+  rm "$SKILLS/x"
+  apply_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills/x is a symlink (→ ../../../outside/later)" || { echo "$output" >&2; return 1; }
+  [ ! -e "$SKILLS/x" ] && [ ! -L "$SKILLS/x" ]
+}
+
+@test "AB664 a symlinked home/skills is a finding: nothing is projected from it at the top rung, and below it the projection proceeds with a warning" {
+  mv "$FX_REPO/home/skills" "$OUTSIDE/src-skills"
+  ln -s ../../outside/src-skills "$FX_REPO/home/skills"
+  apply_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills is a symlink (→ ../../outside/src-skills)" || { echo "$output" >&2; return 1; }
+  [ ! -e "$SKILLS/alpha" ] && [ ! -L "$SKILLS/alpha" ]
+  check_skills
+  verdict 1 && has_fail "$FX_REPO/home/skills is a symlink" && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+  set_rung governed
+  apply_skills
+  verdict 0 && has_warn "$FX_REPO/home/skills is a symlink" || { echo "$output" >&2; return 1; }
+  [ "$(readlink "$SKILLS/alpha")" = "$FX_REPO/home/skills/alpha" ]
+}
+
+@test "AB664 --check prints its clean line only when it reported nothing: not over an allowlist-artifact FAIL or a missing first-party link" {
+  clean
+  check_skills
+  verdict 0 && grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL" <<<"$output" || { echo "$output" >&2; return 1; }
+  # The directory holds only projected links, so the artifact's own FAIL is the
+  # only thing wrong.
+  rm "$FX_REPO/$ALLOW_REL"
+  check_skills
+  verdict 1 && has_fail "$FX_REPO/$ALLOW_REL is missing" && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+  set_allow '[]'
+  rm "$SKILLS/alpha"
+  check_skills
+  verdict 1 && has_fail "$SKILLS/alpha is not a symlink" && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "AB664 --check's dangling-link warning prints a planted name and target escaped, on one line" {
+  clean
+  local name target
+  name="$(printf 'd\nFAIL: forged-name')"
+  target="$(printf 'gone\nFAIL: forged-target')"
+  ln -s "$target" "$SKILLS/$name"
+  run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" check check_projection
+  grep -F 'warn: ' <<<"$output" | grep -qF "$SKILLS/\$'d\\nFAIL: forged-name' is a dangling symlink → \$'gone\\nFAIL: forged-target'" \
+    && ! grep -q '^FAIL: forged' <<<"$output" \
     || { echo "$output" >&2; return 1; }
 }
 
@@ -488,9 +658,9 @@ sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact a
 @test "REQ-383: AB664 the allowlist artifact gate fails on a missing, malformed, wrong-schema, unsafe or repeated entry, and on an unprotected artifact" {
   sal_fixture
   run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
-  # 1 = "synced": the fixture copies the SHIPPED artifact, so this pin moves
-  # with it (operator decision 2026-11-01, AB#664) — as does test 16's.
-  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] && grep -qxF "$(sal_ok_line 1)" <<<"$output" \
+  # 0: the fixture copies the SHIPPED artifact, which allows nothing, so this
+  # pin moves with it — as does the full run's.
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] && grep -qxF "$(sal_ok_line 0)" <<<"$output" \
     && grep -qxF "ok:   .claude/gate.json protects $ALLOW_REL" <<<"$output" \
     || { echo "$output" >&2; return 1; }
 
@@ -503,6 +673,7 @@ sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact a
     '{"schema":"skills-allowlist/v1","allow":{"x":true}}|has no allow array'
     '{"schema":"skills-allowlist/v1","allow":[null]}|allow entry #1 is not a string'
     '{"schema":"skills-allowlist/v1","allow":["ok","a/b"]}|allow entry #2 is not a plain skill directory name'
+    '{"schema":"skills-allowlist/v1","allow":["x","x\n"]}|allow entry #2 is not a plain skill directory name'
     '{"schema":"skills-allowlist/v1","allow":["x","x"]}|allow entry #2 repeats an earlier entry'
   )
   for row in "${rows[@]}"; do
@@ -531,21 +702,32 @@ sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact a
 }
 
 # @falsifies section:External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664)
-@test "AB664 the allowlist artifact gate's built-in fixtures catch a predicate that accepts everything or cannot be reached" {
+@test "AB664 the allowlist artifact gate's built-in fixtures catch a predicate that accepts everything, misses a trailing newline, or cannot be reached" {
   sal_fixture
-  local mode
-  for mode in accept-all missing-function broken-source; do
+  local mode plain='def plain: test($ere) and (contains("\n") | not);'
+  for mode in accept-all missing-function broken-source newline-blind; do
     cp "$REPO_ROOT/scripts/install.sh" "$FX/scripts/install.sh"
     case "$mode" in
       accept-all)       printf '\nskills_allowlist_problems() { return 0; }\n' >>"$FX/scripts/install.sh" ;;
       missing-function) printf '\nunset -f skills_allowlist_problems\n' >>"$FX/scripts/install.sh" ;;
       broken-source)    printf '#!/usr/bin/env bash\nexit 1\n' >"$FX/scripts/install.sh" ;;
+      newline-blind)
+        # The predicate without its newline guard: jq's `$` matches before a
+        # trailing newline, so only the built-in newline fixture can catch it.
+        grep -qF "$plain" "$FX/scripts/install.sh" || { echo "the name predicate's newline guard was not found in install.sh" >&2; return 1; }
+        P="$plain" awk '{ i = index($0, ENVIRON["P"]); if (i) $0 = substr($0, 1, i - 1) "def plain: test($ere);" substr($0, i + length(ENVIRON["P"])); print }' \
+          "$REPO_ROOT/scripts/install.sh" >"$FX/scripts/install.sh"
+        if grep -qF "$plain" "$FX/scripts/install.sh"; then echo "the newline guard was not removed" >&2; return 1; fi ;;
     esac
     run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
     [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
       && grep -qF "FAIL: negative control — skills_allowlist_problems misjudged the built-in fixture for" <<<"$output" \
       && ! grep -qF "ok:   $ALLOW_REL is a well-formed" <<<"$output" \
       || { printf '%s: want the control to fail and the file left unjudged, got:\n%s\n' "$mode" "$output" >&2; return 1; }
+    if [ "$mode" = newline-blind ]; then
+      grep -qF "misjudged the built-in fixture for a name with a trailing newline (want refuse, got exit 0)" <<<"$output" \
+        || { echo "$output" >&2; return 1; }
+    fi
   done
 }
 
@@ -558,8 +740,8 @@ sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact a
   local sect
   sect="$(S="== ${SAL_GATE} ==" awk '$0 == ENVIRON["S"] { p = 1; next } p && /^== / { exit } p' <<<"$output")"
   # The count is pinned on purpose: growing the shipped allowlist must touch
-  # this test too. 1 = "synced" (operator decision 2026-11-01, AB#664).
-  grep -qxF "$(sal_ok_line 1)" <<<"$sect"
+  # this test too. It ships empty.
+  grep -qxF "$(sal_ok_line 0)" <<<"$sect"
   grep -qxF "ok:   .claude/gate.json protects $ALLOW_REL" <<<"$sect"
   jq -e '.protected | index("scripts/skills-allowlist.json")' "$REPO_ROOT/.claude/gate.json" >/dev/null
 }

@@ -692,24 +692,26 @@ commit SHA (or a verified checksum) fixes the bytes:
 **Plugins and marketplaces: none shipped, none allowed in the shared settings
 (AB#663).** The shared settings (`home/settings.base.json`, its byte-identical
 mirror `settings.json`, and `settings.example.json`) enable no plugin, declare
-no marketplace and turn the claude.ai plugin and skill sync off. The validate-config.sh
-section "Shared settings carry only allowlisted top-level keys and no plugin or
-marketplace (AB#663)" reads all three files directly and holds them to an
-allowlist of top-level keys: `hooks`, `permissions`, `sandbox`,
-`skipWorkflowUsageWarning`, `syncClaudeAiPlugins`, `syncClaudeAiSkills` and
-`thinking`, plus `model` in `settings.example.json` only. Any other key fails, naming the file and the
-key, whatever its value. That covers `enabledPlugins` (even empty or set to
-`false`), `extraKnownMarketplaces`, `additionalMarketplaces` (which Claude Code
+no marketplace and turn the claude.ai plugin and skill sync off. The
+validate-config.sh section "Shared settings carry only allowlisted top-level
+keys and no plugin or marketplace (AB#663)" reads all three files directly and
+holds them to an allowlist of top-level keys: `hooks`, `permissions`,
+`sandbox`, `skipWorkflowUsageWarning`, `syncClaudeAiPlugins`,
+`syncClaudeAiSkills` and `thinking`, plus `model` in `settings.example.json`
+only. Any other key fails, naming the file and the key, whatever its value.
+That covers `enabledPlugins` (even empty or set to `false`),
+`extraKnownMarketplaces`, `additionalMarketplaces` (which Claude Code
 reads as `extraKnownMarketplaces`) and `env` (whose
 `CLAUDE_CODE_PLUGIN_DIRS` loads a plugin folder, enabled, with no
 `enabledPlugins` entry), and it covers a top-level key Claude Code adds later,
 because a key nobody reviewed is refused rather than missed. Adding a key to the
 allowlist is a reviewed change to `scripts/validate-config.sh`. The section
-also fails when `syncClaudeAiPlugins` is absent or anything but literal
-`false`: Claude Code (as read in the version 2.1.316 binary by the security
-review, not tested at runtime in this repository) can sync the plugins of the
-user's claude.ai account and load them in every session, and `false` is the
-only value that closes that channel. It fails on
+also fails when `syncClaudeAiPlugins` or `syncClaudeAiSkills` is absent or
+anything but literal `false`, in each file: Claude Code (as read in the
+version 2.1.316 binary by the security review, not tested at runtime in this
+repository) can sync the plugins and the skills of the user's claude.ai
+account and load them in every session, and `false` is the only value that
+closes each channel. It fails on
 `permissions.additionalDirectories`: Claude Code reads
 `enabledPlugins` and marketplace declarations from the `.claude` settings of a
 directory added with `--add-dir`, a directory added through this key was not
@@ -796,10 +798,27 @@ skill is executable content. `scripts/install.sh` admits two kinds of entry
 there: the links it makes to the first-party skills in `home/skills/`
 (reviewed content in this repository), and the external skills named in
 `scripts/skills-allowlist.json` (schema `skills-allowlist/v1`, protected in
-`.claude/gate.json`), which ships empty. Any other entry is an unlisted
-external skill: a hand-dropped directory, a dot-named directory, a link to
-anywhere else, or the folder Claude Code syncs claude.ai skills into
-(`synced`). So is a `home/skills/<name>` entry that is itself a symlink.
+`.claude/gate.json`), each only as a real directory: an allowlisted name that
+is a symlink is a finding that names where it points, because the name was
+reviewed, not the link's target. The list ships empty, so at the top rung
+every external skill is denied; an entry added later must carry its rationale
+in the reviewed change that adds it. Any other entry is an unlisted external
+skill: a hand-dropped directory, a dot-named directory, a link to anywhere
+else, or the folder Claude Code syncs claude.ai skills into (`synced`), which
+is judged like any other entry. A `home/skills/<name>` entry is an external
+skill offered for projection, needing the same allowlist entry, when it is a
+symlink (whatever its target, a missing one included) or a directory with a
+symlink anywhere inside it; `home/skills` itself being a symlink is a finding,
+and at the top rung nothing is projected from it.
+
+Two names are exempt: `.trash` and `.staging`, the folders Claude Code itself
+manages in `~/.claude/skills` and does not load skills from (as read in the
+version 2.1.316 binary by the AB#664 security review: with
+`syncClaudeAiSkills` false, Claude Code moves the synced skills it disables to
+`~/.claude/skills/.trash` at its next launch, and `.staging` is where it
+stages a sync). Each is exempt only as a real directory, and `install.sh`
+prints a `note:` line naming every exemption it applies, so the output shows
+what it did not judge. A symlinked `.trash` or `.staging` is still a finding.
 
 At the top governance rung (`regulated`, as `scripts/governance-profile.sh`
 resolves it from this repository's `.claude/gate.json`), `install.sh` and
@@ -814,10 +833,18 @@ schema, an entry that is not a plain directory name, a repeated entry) fails at
 every rung and is read as an empty list. The validate-config.sh section
 "External-skills allowlist artifact is well-formed
 (scripts/skills-allowlist.json, AB#664)" holds the file to the same predicate
-`install.sh` applies and checks that `.claude/gate.json` protects it. The
-shared settings also set `syncClaudeAiSkills` to `false`, and the AB#663
+`install.sh` applies and checks that `.claude/gate.json` protects it. A
+symlinked `~/.claude/skills` is a finding too, judged before anything is
+written: at the top rung `install.sh` writes nothing through it.
+
+The claude.ai skill-sync channel itself is closed by a setting, not by this
+list: the shared settings set `syncClaudeAiSkills` to `false`, and the AB#663
 shared-settings section fails when it is absent or anything but literal
-`false`, so the skills of the user's claude.ai account are not synced.
+`false`, so the skills of the user's claude.ai account are not synced. The
+install-time deny is the backstop: if a `synced` folder appears anyway (sync
+turned on in managed settings, or by a hand-edit of `~/.claude/settings.json`
+between installs, neither of which the gate on the shared files sees), it is
+unlisted and fails at the top rung.
 
 Limits: this is enforcement at install time plus a check, not a runtime
 guarantee. Nothing stops a skill being dropped into `~/.claude/skills` between
@@ -828,10 +855,11 @@ skills; it does not pin their content or verify where they came from. Only
 skills a plugin brings (the shared settings enable no plugin, see above),
 custom commands in `~/.claude/commands` and anything managed settings deploy
 are outside it. A plain file in `~/.claude/skills` is not judged, because
-Claude Code loads a skill from a directory. Someone who can edit the working
-tree of the checkout `install.sh` runs from can widen the list or lower the
-rung locally; that edit shows in `git status` and needs a tracked change to
-land.
+Claude Code loads a skill from a directory, and neither are the contents of a
+real `.trash` or `.staging` directory or of an allowlisted one. Someone who
+can edit the working tree of the checkout `install.sh` runs from can widen the
+list or lower the rung locally; that edit shows in `git status` and needs a
+tracked change to land.
 
 ---
 

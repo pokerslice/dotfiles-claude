@@ -242,13 +242,31 @@ forge_port_file_set() {
 # two kinds of entry may sit there:
 #   * a first-party skill — the link this script makes to
 #     $REPO_DIR/home/skills/<name> (reviewed content in this repo), and
-#   * an external skill whose name scripts/skills-allowlist.json lists.
+#   * an external skill whose name scripts/skills-allowlist.json lists, and
+#     only as a REAL directory: an allowlisted name that is a symlink is a
+#     finding, because the name was reviewed, not wherever the link points.
+# The list ships EMPTY, so at the top rung every external skill is denied.
 # Anything else is an UNLISTED external skill: a hand-dropped directory, a link
-# to anywhere else, a dot-named directory, Claude Code's own claude.ai sync
-# folder. A home/skills/<name> entry that is itself a SYMLINK is external too
-# (`[ -d ]` follows links, so a committed link to /outside used to be projected
-# as if it were reviewed content); it is "offered for projection" and needs the
-# same allowlist entry.
+# to anywhere else, a dot-named directory, and Claude Code's claude.ai sync
+# folder `synced` (judged like any other entry). The claude.ai skill-sync
+# channel itself is closed by `syncClaudeAiSkills: false` in the shared
+# settings (gated by validate-config.sh's AB#663 section); this install-time
+# deny is the backstop if a `synced` folder appears anyway.
+#
+# Two names are EXEMPT: `.trash` and `.staging`, the folders Claude Code
+# itself manages in ~/.claude/skills and does not load skills from (as the
+# AB#664 security review read the 2.1.316 binary: with syncClaudeAiSkills
+# false it moves disabled synced skills to .trash at the next launch; .staging
+# is its sync staging folder). They are exempt only as a
+# real directory, and each exemption prints a `note:` line so the output says
+# what was not judged; a symlinked .trash or .staging is still a finding.
+#
+# A home/skills entry is OFFERED FOR PROJECTION — external, needing the same
+# allowlist entry — when it is itself a symlink (judged whatever it points at
+# now, a missing target included, since `[ -d ]` follows links and a dangling
+# one can resolve later) or when it is a real directory that CONTAINS a symlink
+# anywhere inside it. home/skills being a symlink is a finding on its own: at
+# the top rung nothing is projected from it.
 #
 # Severity follows the governance rung of this repo
 # (scripts/governance-profile.sh, from its .claude/gate.json): at the TOP rung
@@ -271,8 +289,11 @@ SKILLS_ALLOWLIST_REL='scripts/skills-allowlist.json'
 SKILLS_ALLOWLIST_SCHEMA='skills-allowlist/v1'
 # A name that can be allowlisted: a plain directory name, no leading dot, no
 # separator, no whitespace — so it can never be '.', '..' or a path, and never
-# collides with the space-padded set below.
+# collides with the space-padded set below. jq's `$` also matches before a
+# trailing newline, so the predicate rejects a newline separately.
 SKILLS_NAME_ERE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+# Claude Code's own non-loadable folders in ~/.claude/skills (see above).
+SKILLS_RESERVED=' .trash .staging '
 
 # skills_allowlist_problems <file> — print why <file> is not a valid
 # skills-allowlist/v1 artifact and return 1, or print nothing and return 0.
@@ -314,14 +335,15 @@ skills_allowlist_problems() {
   fi
   if ! why="$(jq -r --arg schema "$SKILLS_ALLOWLIST_SCHEMA" --arg ere "$SKILLS_NAME_ERE" '
         def pos(f): first(.allow | to_entries[] | select(.value | f) | .key + 1);
+        def plain: test($ere) and (contains("\n") | not);
         if (keys - ["//", "allow", "schema"]) != [] then
           "has a top-level key other than schema, allow and //"
         elif .schema != $schema then "does not declare schema \($schema)"
         elif has("//") and (.["//"] | type) != "string" then "has a // comment that is not a string"
         elif (.allow | type) != "array" then "has no allow array"
         elif any(.allow[]; type != "string") then "allow entry #\(pos(type != "string")) is not a string"
-        elif any(.allow[]; test($ere) | not) then
-          "allow entry #\(pos(test($ere) | not)) is not a plain skill directory name (letters, digits, . _ -, not starting with . _ or -)"
+        elif any(.allow[]; plain | not) then
+          "allow entry #\(pos(plain | not)) is not a plain skill directory name (letters, digits, . _ -, not starting with . _ or -)"
         elif (.allow | length) != (.allow | unique | length) then
           "allow entry #\(.allow as $a | first(range(1; $a | length) as $i | select($a[$i] | IN($a[0:$i][])) | $i + 1)) repeats an earlier entry"
         else empty end' "$f" 2>/dev/null)"; then
@@ -412,8 +434,8 @@ skills_resolve_severity() {
 
 # skills_finding <message> — report an unlisted external skill at the resolved
 # severity. Returns 1 at fail severity (the caller must not project it) and 0
-# at warn severity. SKILLS_FINDINGS counts every report, so --check can print
-# its clean line only when there was none.
+# at warn severity. SKILLS_FINDINGS counts every report, so --check can tell
+# whether it reported anything (a warning adds nothing to `failures`).
 SKILLS_FINDINGS=0
 skills_finding() {
   skills_resolve_severity
@@ -426,36 +448,119 @@ skills_finding() {
   return 0
 }
 
+# skills_source_offered <name> — is home/skills/<name> OFFERED for projection
+# (an external skill) rather than first-party? Pure. Prints why and returns 0
+# when it is a symlink (whatever its target, a missing one included) or a real
+# directory with a symlink anywhere inside it (`find` does not follow links, so
+# it sees every one); a directory `find` cannot fully search counts as offered,
+# the fail-closed reading. Returns 1 for a real directory with no symlink in
+# it, and for a name with no such entry.
+skills_source_offered() {
+  local src="$REPO_DIR/$SKILLS_SRC_REL/$1" hit
+  if [ -L "$src" ]; then
+    printf 'is a symlink (→ %s)' "$(skills_show "$(readlink "$src")")"
+    return 0
+  fi
+  [ -d "$src" ] || return 1
+  if ! hit="$(find "$src" -type l -print -quit 2>/dev/null)"; then
+    printf 'could not be searched for symlinks inside it'
+    return 0
+  fi
+  [ -n "$hit" ] || return 1
+  printf 'contains a symlink, %s (→ %s)' "$(skills_show "${hit#"$src"/}")" "$(skills_show "$(readlink "$hit")")"
+  return 0
+}
+
 # skills_source_admitted <name> — may home/skills/<name> be projected? A real
-# directory is first-party: yes. A symlink is an external skill offered for
-# projection: yes when allowlisted, otherwise reported, and refused at fail
-# severity.
+# directory with no symlink in it is first-party: yes. An entry offered for
+# projection (skills_source_offered): yes when allowlisted, otherwise
+# reported, and refused at fail severity.
 skills_source_admitted() {
-  local name="$1" src="$REPO_DIR/$SKILLS_SRC_REL/$1"
-  [ -L "$src" ] || return 0
+  local name="$1" why
+  why="$(skills_source_offered "$name")" || return 0
   skills_is_allowed "$name" && return 0
-  skills_finding "$src is a symlink (→ $(skills_show "$(readlink "$src")")): an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — at the top rung it is not projected. Name it in the allowlist (a reviewed change) or replace the link with the skill's files"
+  skills_finding "$REPO_DIR/$SKILLS_SRC_REL/$(skills_show "$name") $why: an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — at the top rung it is not projected. Name it in the allowlist (a reviewed change) or replace the link with the skill's files"
+}
+
+# skills_source_dir_usable — is home/skills itself a real directory? A symlink
+# there makes every skill projected from it external content, not this
+# repository's reviewed files. Reported once (not per skill); returns 1 at fail
+# severity, where the caller projects nothing from it.
+skills_source_dir_usable() {
+  local src="$REPO_DIR/$SKILLS_SRC_REL"
+  [ -L "$src" ] || return 0
+  skills_finding "$src is a symlink (→ $(skills_show "$(readlink "$src")")) — every skill projected from it would be external content, not this repository's reviewed files, and at the top rung nothing is projected from it. Replace the link with the directory"
+}
+
+# skills_dir_usable <dir> — may the runtime skills directory be written into?
+# Judged BEFORE mkdir and before any link is made, like forge_dir_usable: with
+# a SYMLINK there every link would be written through it into wherever it
+# points, and every skill Claude Code loads would come from there. That is a
+# finding at the rung's severity, returning 1 at fail severity, where apply
+# projects nothing. A non-directory fails at every rung (`mkdir -p` over it
+# would die with a raw errno).
+skills_dir_usable() {
+  local dir="$1"
+  if [ -L "$dir" ]; then
+    skills_finding "$dir is a symlink (→ $(skills_show "$(readlink "$dir")")) — the runtime skills directory must be a real directory; every skill Claude Code loads would come from wherever the link points, and at the top rung install writes nothing through it. Move it aside and re-run"
+    return
+  fi
+  if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+    bad "$dir exists and is not a directory — move it aside and re-run."
+    return 1
+  fi
+  return 0
+}
+
+# skills_reserved_exempt <dir> <entry> <name> — is <entry> one of Claude Code's
+# own non-loadable folders (.trash, .staging) AS A REAL DIRECTORY? Then print a
+# note naming the exemption, so the output says what was not judged, and
+# return 0. A symlink by one of those names is not exempt.
+skills_reserved_exempt() {
+  local dir="$1" entry="$2" name="$3"
+  case "$SKILLS_RESERVED" in
+    *" $name "*) ;;
+    *) return 1 ;;
+  esac
+  if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+    return 1
+  fi
+  say "note: $dir/$name is Claude Code's own $name folder, a real directory it does not load skills from — exempt from the external-skills allowlist, so its contents are not judged"
+  return 0
 }
 
 # skills_report_unlisted <dir> — report every entry of the runtime skills
-# directory that is neither the projected link to a home/skills entry nor
-# allowlisted. Enumerated with `find`, not a glob, so dot-named entries are
-# seen too. A plain FILE is skipped: Claude Code loads a skill from a
-# directory, so a stray file (.DS_Store) is not one; a symlink is judged
-# whatever it points at now, because its target can change later.
+# directory that is not admitted. Admitted are: the projected link to a
+# home/skills entry that is first-party or allowlisted; an allowlisted name as
+# a real directory; Claude Code's reserved folders (skills_reserved_exempt).
+# Enumerated with `find`, not a glob, so dot-named entries are seen too. A
+# plain FILE is skipped: Claude Code loads a skill from a directory, so a stray
+# file (.DS_Store) is not one; a symlink is judged whatever it points at now,
+# because its target can change later. The directory itself is judged by
+# skills_dir_usable.
 skills_report_unlisted() {
   local dir="$1" entry base
-  [ -e "$dir" ] || [ -L "$dir" ] || return 0
-  if [ -L "$dir" ]; then
-    skills_finding "$dir is a symlink (→ $(skills_show "$(readlink "$dir")")) — the runtime skills directory must be a real directory; every skill Claude Code loads would come from wherever the link points" || true
-  fi
+  [ -e "$dir" ] || return 0
   while IFS= read -r -d '' entry; do
     base="${entry##*/}"
     if [ -L "$entry" ] && [ "$(readlink "$entry")" = "$REPO_DIR/$SKILLS_SRC_REL/$base" ]; then
+      # The projected link: first-party unless its source is offered for
+      # projection and not allowlisted (a link made earlier, at a lower rung
+      # or by hand, to a source that is a symlink or holds one, a dangling
+      # one included).
+      if ! skills_source_offered "$base" >/dev/null || skills_is_allowed "$base"; then
+        continue
+      fi
+      skills_finding "$dir/$(skills_show "$base") links to $REPO_DIR/$SKILLS_SRC_REL/$(skills_show "$base"), an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — Claude Code loads it in every session. Remove the link, or name it in the allowlist (a reviewed change)" || true
       continue
     fi
-    skills_is_allowed "$base" && continue
+    skills_reserved_exempt "$dir" "$entry" "$base" && continue
     if [ -f "$entry" ] && [ ! -L "$entry" ]; then
+      continue
+    fi
+    if skills_is_allowed "$base"; then
+      [ -L "$entry" ] || continue
+      skills_finding "$dir/$(skills_show "$base") is allowlisted by name but is a symlink (→ $(skills_show "$(readlink "$entry")")) — an allowlisted external skill is admitted only as a real directory, because the name was reviewed, not wherever a link points. Replace the link with the skill's files" || true
       continue
     fi
     skills_finding "$dir/$(skills_show "$base") is an external skill that $SKILLS_ALLOWLIST_REL does not name — Claude Code loads it in every session. Remove it, or name it in the allowlist (a reviewed change)" || true
@@ -684,20 +789,33 @@ project_tree() {
 # keep other skills in ~/.claude/skills alongside the shared ones — but only
 # skills the external-skills allowlist names (AB#664, see above).
 project_skills() {
-  local entry name
+  local entry name dir="$CLAUDE_DIR/$SKILLS_LINK_REL" project=1
   skills_allowlist_load
-  do_apply && mkdir -p "$CLAUDE_DIR/$SKILLS_LINK_REL"
-  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*/; do
-    [ -d "$entry" ] || continue
-    name="$(basename "$entry")"
+  # Both directories are judged BEFORE anything is written. After a virtual
+  # (dry-run) migration nothing is on disk to judge (project_forge_port's
+  # reasoning).
+  if [ "$VIRTUAL_MIGRATION" -eq 0 ]; then
+    skills_dir_usable "$dir" || project=0
+  fi
+  skills_source_dir_usable || project=0
+  if [ "$project" -eq 1 ]; then
+    do_apply && mkdir -p "$dir"
+  fi
+  # Every source entry is judged, even when nothing is projected: a source
+  # finding is about the repository. `*`, not `*/`: a symlink whose target is
+  # missing or not a directory is still offered for projection.
+  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*; do
+    [ -L "$entry" ] || [ -d "$entry" ] || continue
+    name="${entry##*/}"
     skills_source_admitted "$name" || continue
-    link_to "$CLAUDE_DIR/$SKILLS_LINK_REL/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
+    [ "$project" -eq 1 ] && [ -d "$entry" ] || continue
+    link_to "$dir/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
   done
   # Reported by APPLY too, not only by --check: a projector that leaves an
   # unlisted skill loading in every session and exits 0 has said the runtime
   # is installed as reviewed when it is not (the forge strays' reasoning).
   if [ "$VIRTUAL_MIGRATION" -eq 0 ]; then
-    skills_report_unlisted "$CLAUDE_DIR/$SKILLS_LINK_REL"
+    skills_report_unlisted "$dir"
   fi
   return 0
 }
@@ -1095,7 +1213,7 @@ check_projection() {
   for dangling in "$CLAUDE_DIR/$SKILLS_LINK_REL"/*; do
     [ -L "$dangling" ] || continue
     [ -e "$dangling" ] && continue
-    warn "$dangling is a dangling symlink → $(readlink "$dangling") (its skill is gone from home/skills/; remove the link)"
+    warn "$CLAUDE_DIR/$SKILLS_LINK_REL/$(skills_show "${dangling##*/}") is a dangling symlink → $(skills_show "$(readlink "$dangling")") (its skill is gone from home/skills/; remove the link)"
   done
 
   check_forge_projection
@@ -1263,17 +1381,26 @@ check_forge_projection() {
 # ~/.claude/skills unless the allowlist names it — this is what makes a
 # hand-dropped skill fail every --check.
 check_skills_projection() {
-  local entry name
+  local entry name dir="$CLAUDE_DIR/$SKILLS_LINK_REL" project=1 before findings
+  # Counted, not a flag compare (check_forge_projection's reasoning): the
+  # clean line prints only when THIS function reported nothing — no FAIL (an
+  # unreadable allowlist included) and no warning.
+  before="${#failures[@]}" findings="$SKILLS_FINDINGS"
   skills_allowlist_load
-  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*/; do
-    [ -d "$entry" ] || continue
-    name="$(basename "$entry")"
+  # A symlinked runtime directory is reported, and what it points at is still
+  # judged below: --check writes nothing.
+  skills_dir_usable "$dir" || true
+  skills_source_dir_usable || project=0
+  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*; do
+    [ -L "$entry" ] || [ -d "$entry" ] || continue
+    name="${entry##*/}"
     skills_source_admitted "$name" || continue
-    check_link "$CLAUDE_DIR/$SKILLS_LINK_REL/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
+    [ "$project" -eq 1 ] && [ -d "$entry" ] || continue
+    check_link "$dir/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
   done
-  skills_report_unlisted "$CLAUDE_DIR/$SKILLS_LINK_REL"
-  if [ "$SKILLS_FINDINGS" -eq 0 ] && [ -d "$CLAUDE_DIR/$SKILLS_LINK_REL" ]; then
-    ok "$CLAUDE_DIR/$SKILLS_LINK_REL holds only projected first-party skills and skills $SKILLS_ALLOWLIST_REL names"
+  skills_report_unlisted "$dir"
+  if [ "${#failures[@]}" -eq "$before" ] && [ "$SKILLS_FINDINGS" -eq "$findings" ] && [ -d "$dir" ]; then
+    ok "$dir holds only projected first-party skills and skills $SKILLS_ALLOWLIST_REL names"
   fi
   return 0
 }
