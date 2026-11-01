@@ -224,7 +224,11 @@ its own can do anything the reporter can.
 (AB#761). A report sent with `github-issues` becomes a **public** issue there,
 opened as the reporter's own `gh` login. Preview names that destination
 (`github-issues github.com/pokerslice/harness-feedback`) before anything is
-sent, and the approval token is bound to it.
+sent, and the approval token is bound to it. What the reporter is told says it
+plainly, in the port's preview note and in the `/harness-feedback` view and
+question alike: the report is **published** as a public GitHub issue that
+anyone can read, under their own `gh` login, and only the intake's maintainer
+can remove it.
 
 The adapter still treats an empty constant as "no intake" (a defensive path; the
 harness does not ship it that way): `github-issues` is then unavailable,
@@ -232,7 +236,9 @@ preview says so and resolves the destination to `bundle local`, and submit
 preserves the report as a bundle (`outcome: bundled`, `requested:
 github-issues`, `substituted: true`, exit `1`). The reason it gives carries the
 stable token `(no-intake)`, which the bridge matches to tell "no intake" from a
-malformed constant; the two change together.
+malformed constant; the two change together. The token is in the note the
+reporter sees too, which is harmless: it is the reason the transport is
+unavailable.
 
 ## Report schema
 
@@ -591,11 +597,12 @@ address the harness does not have:
 - that the report was **not** sent, and the path of the file;
 - to keep the file;
 - that it can be filed on the harness's public intake, naming it (`github-issues
-  github.com/<owner>/<repo>`, never a URL), once that is reachable; with no
-  intake pinned, that there is no public intake channel yet;
-- the exact commands that file it once a channel exists: `preview
-  --from-bundle <file> --out <file>.json`, then `submit` with the approval that
-  preview prints. Filing later is a new approval for the destination that
+  github.com/<owner>/<repo>`, never a URL), as a public issue anyone can read,
+  once that is reachable; with no intake pinned, that there is no public intake
+  channel yet;
+- the exact commands that file it when the intake is reachable (with no intake
+  pinned: once a channel exists): `preview --from-bundle <file> --out
+  <file>.json`, then `submit` with the approval that preview prints. Filing later is a new approval for the destination that
   exists then. When the report went through the `/harness-feedback` skill,
   its `consent.sh` replaces those two commands with the one route back through
   its gate, `consent.sh show --from-bundle <file>`, so the reporter is shown the
@@ -653,31 +660,62 @@ Nothing in the harness creates or configures it, and an agent never runs
   has a saved bundle but no `gh` to paste the bundle's body **verbatim**, from
   the `<!-- harness-feedback/1 -->` line on, so the bridge parses it as
   `harness-feedback/1` (a body in any other shape is still imported,
-  `unparsed`). This governs the web form only: `github-issues` uses `gh issue
-  create`, which bypasses templates.
+  `unparsed`). It sends the reporter to `/harness-feedback` first, since filing
+  by hand skips the fresh preview that names the public destination. It names
+  the body's `Origin:` line: a reporter may have opted into the origin when the
+  report was only being saved locally, and hand-filing makes it public. Editing
+  that line does not remove the origin (the machine-readable block carries it
+  too), and `--from-bundle` keeps it, so the template tells a reporter who does
+  not want it public to have the skill write the report again without one.
+  This governs the web form only: `github-issues` uses `gh issue create`,
+  which bypasses templates.
 - [ ] **Labels created** from `templates/feedback-intake/labels.json`: one
   `class:<class>` label per class `report-schema.jq` accepts (the suite fails
   when the two differ). They are for the maintainer's manual triage; neither
-  the transport nor the bridge applies or reads them. For example:
+  the transport nor the bridge applies or reads them. From the harness
+  checkout, in any POSIX `sh` (the suite runs this block against a `gh` stub
+  and checks it creates exactly the labels in `labels.json`, and that it fails,
+  creating none, when `labels.json` cannot be read):
 
+  <!-- intake-labels:begin -->
   ```sh
-  jq -r '.[] | [.name, .color, .description] | @tsv' templates/feedback-intake/labels.json |
-    while IFS=$'\t' read -r name color desc; do
+  tab="$(printf '\t')"
+  tsv="$(jq -r '.[] | [.name, .color, .description] | @tsv' templates/feedback-intake/labels.json)" &&
+    printf '%s\n' "$tsv" |
+    while IFS="$tab" read -r name color desc; do
       gh label create "$name" --color "$color" --description "$desc" --force --repo <owner>/<repo>
     done
   ```
+  <!-- intake-labels:end -->
 
 - [ ] **Interaction limits when there is abuse.** GitHub's repository
   interaction limits (Settings, Moderation) restrict who can open issues for a
   fixed period. They **expire**, so re-apply them for as long as the abuse
   lasts. While one is active, reporters it excludes fall back to a local
   bundle, as for any failed create.
+- [ ] **Verified end to end, once it exists.** File one test report through
+  `/harness-feedback` with `FEEDBACK_TRANSPORT=github-issues` and confirm the
+  issue appears on the intake; then run `BOARD_DRY_RUN=1 bash
+  scripts/feedback/bridge.sh` and confirm it lists that issue as one it would
+  import (exit `1`, nothing created). Close the test issue afterwards.
 
-A flood of issues cannot flood the board: the bridge is bounded per run
-(`_BR_LIST_MAX` open issues considered, oldest first, and `_BR_IMPORT_MAX`
-creates attempted; see **Bounded** under
-[The intake bridge](#the-intake-bridge-maintainer-side)), and nothing it
-imports is ready before triage.
+Until the repository exists, nothing is lost but nothing arrives: every project
+onboarded from the template defaults to `github-issues`, so an approved report's
+create fails, the port falls back to a local bundle (exit `1`, `outcome:
+bundled`) and the reporter is told where it is. Merging the pin does not create
+the repository; the checklist above is still the maintainer's to do.
+
+A flood of issues is **metered**, not stopped. Each bridge run considers only the
+oldest `_BR_LIST_MAX` (100) open issues and attempts at most `_BR_IMPORT_MAX`
+(10) creates, and nothing it imports is ready before triage (see **Bounded**
+under [The intake bridge](#the-intake-bridge-maintainer-side)). But the bridge
+never closes an issue, and an issue it has already imported still holds its
+place in that oldest-first window while it stays open. So a flood of open
+issues **stops imports** of anything filed after it: later, genuine reports are
+not even considered, and repeated runs spend their creates on the flood first,
+until triage closes the flood issues. Triage must close issues for the window
+to move; the bridge says so when the intake holds at least `_BR_LIST_MAX` open
+issues.
 
 ## The intake bridge (maintainer side)
 

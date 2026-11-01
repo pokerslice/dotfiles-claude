@@ -4,11 +4,20 @@ about: Paste a report the harness saved on your machine (a harness-feedback-*.md
 title: ""
 ---
 DELETE ALL OF THIS TEXT before you paste. Everything in this box becomes a
-public issue.
+public issue that anyone can read, under your GitHub account.
 
-If `gh` is installed and signed in on your machine, you do not need this form:
-ask the `/harness-feedback` skill to file the saved file again, and it shows
-you the report before anything is sent.
+Prefer the skill: if `gh` is installed and signed in on your machine, you do
+not need this form. Ask the `/harness-feedback` skill to file the saved file
+again: it shows you the report, its origin and this public destination before
+anything is sent, and asks you first. Filing by hand skips that.
+
+Check the origin first. The body's `- **Origin:**` line says whether the report
+names the repository it came from. You may have chosen that when the report was
+only being saved on your machine; filed here, it is public. Do not edit it out
+by hand: the `### Machine-readable report` block carries the same origin, and
+the skill keeps it when it files a saved file. If you do not want it public,
+have `/harness-feedback` write the report again from your words, without an
+origin, instead of using this form.
 
 To file it by hand:
 
@@ -24,4 +33,5 @@ To file it by hand:
    in any other shape is still imported, but as unparsed text.
 
 The saved report is what you were shown before it was saved, with credentials
-already redacted. Read it once more anyway: this issue is public.
+already redacted, and nothing else redacted. Read it once more anyway: this
+issue is public.

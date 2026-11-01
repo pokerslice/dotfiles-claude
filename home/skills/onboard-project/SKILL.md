@@ -276,13 +276,14 @@ each, exactly as in steps 3 and 4. It never leaves the choice implicit:
 
 | Choose | Write | Consequence |
 |---|---|---|
-| **github-issues** (recommended) | `feedback.env` from `templates/feedback.env.example` as shipped (`FEEDBACK_TRANSPORT=github-issues`) | an approved report becomes a **public** issue on the harness's pinned intake repository, filed as the reporter's own stored `gh` login (the harness ships no token). The preview names that destination before anything is sent. If `gh` is missing or signed out, or the create fails, the report is kept as a local bundle and the reporter is told where |
+| **github-issues** (recommended) | `feedback.env` from `templates/feedback.env.example` as shipped (`FEEDBACK_TRANSPORT=github-issues`) | an approved report becomes a **public** issue on the harness's pinned intake repository, filed as the reporter's own stored `gh` login (the harness ships no token). The preview names that destination before anything is sent. If `gh` is missing or signed out, or the create fails, the report is kept as a local bundle and the reporter is told where. An agent that bypasses the `/harness-feedback` skill (calling `port.sh preview` then `submit` itself) can post publicly as the reporter without asking them |
 | **bundle** | the template with `FEEDBACK_TRANSPORT=bundle` | a report is never sent anywhere: it is saved as a file on the reporter's machine, with plain instructions for filing it later |
 | **none** | no `feedback.env` | the port uses bundle and announces that no `feedback.env` was found; nothing is sent |
 
 Recommend **github-issues**: it is the template's default, it is the only
 choice by which a report reaches the maintainer without the reporter filing it
-by hand, and it still sends nothing without the reporter's approval. Choose
+by hand, and the skill's consent gate still sends nothing without the
+reporter's approval (instructed, not enforced: see below). Choose
 bundle where reports must never leave the machine, or where a public issue is
 not acceptable (a report's text is public once filed). State the
 recommendation and the consequence to the operator and STOP for their choice;

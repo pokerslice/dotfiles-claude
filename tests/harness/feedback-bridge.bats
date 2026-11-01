@@ -52,9 +52,26 @@ setup() { bridge_setup; }
   [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
 }
 
+# @verifies REQ-652: a broken intake constant is never read as "no intake": the bridge fails loudly and touches nothing.
+@test "REQ-652: a malformed intake constant, even one carrying the no-intake token, stops the bridge with exit 3 and touches neither gh nor the board" {
+  pin_bridge malformed
+  set_intake_constant malformed "${HROOT}/scripts/feedback/github-issues.sh" "bad value (no-intake)"
+  mock_board
+  before="$(cat "$MOCK_BOARD_STATE")"
+  run --separate-stderr bash "$BRIDGE"
+  [ "$status" -eq 3 ] || { echo "status ${status}: ${output} / ${stderr}"; false; }
+  [ "$stderr" = "ERROR: the harness intake cannot be resolved: the harness intake constant is not an owner/repo name" ]
+  [[ "$output" != *"no intake repository is pinned"* ]] || false
+  [ -z "$output" ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
 # --- the intake repository's versioned configuration (templates/feedback-intake/) ----
 
-# @verifies REQ-652: an issue opened by hand on the intake starts from the saved-report template, not a blank form.
+# An issue opened by hand on the intake starts from the saved-report template,
+# not a blank form (a static check of the config; the next test exercises the
+# delivery path the template describes).
 @test "REQ-652: the intake's issue config disables blank issues and offers exactly one template, for a saved report" {
   d="${REPO_ROOT}/templates/feedback-intake/.github/ISSUE_TEMPLATE"
   grep -qx 'blank_issues_enabled: false' "${d}/config.yml"
@@ -85,11 +102,21 @@ setup() { bridge_setup; }
   run --separate-stderr bash "${FB}/port.sh" submit --payload "${T}/r.json" --approve "$approval"
   [ "$status" -eq 0 ]
   path="$(jq -r .location <<<"$output")"
-  [ "$(sed -n 1p "$path")" = "<!-- harness-feedback-bundle/1 -->" ]
-  # what the template says: the title after "Title: " on line 2, the body from line 4, verbatim
-  title="$(sed -n 2p "$path")"
+  # where the bundle really puts each part: the marker, the Title: line, the body's first line
+  [ "$(grep -nxF '<!-- harness-feedback-bundle/1 -->' "$path" | cut -d: -f1)" = "1" ]
+  title_n="$(grep -n '^Title: ' "$path" | head -n 1 | cut -d: -f1)"
+  body_n="$(grep -nxF '<!-- harness-feedback/1 -->' "$path" | head -n 1 | cut -d: -f1)"
+  [[ "$title_n" =~ ^[0-9]+$ ]] && [[ "$body_n" =~ ^[0-9]+$ ]] || { echo "bundle layout: title ${title_n:-none}, body ${body_n:-none}"; false; }
+  # the template names exactly those lines, so a reporter following it cuts the bundle there
+  ordinal() { case "$1" in 1) echo first ;; 2) echo second ;; 3) echo third ;; 4) echo fourth ;; 5) echo fifth ;; 6) echo sixth ;; *) echo "line-$1" ;; esac; }
+  tflat="$(tr '\n' ' ' <"${REPO_ROOT}/templates/feedback-intake/.github/ISSUE_TEMPLATE/saved-report.md" | sed 's/  */ /g')"
+  [[ "$tflat" == *'its first line is `<!-- harness-feedback-bundle/1 -->`'* ]] || { echo "template: no first-line marker"; false; }
+  [[ "$tflat" == *'copy the text after `Title: ` on its '"$(ordinal "$title_n")"' line'* ]] || { echo "template does not name the bundle's Title: line, the $(ordinal "$title_n")"; false; }
+  [[ "$tflat" == *'`<!-- harness-feedback/1 -->` (its '"$(ordinal "$body_n")"' line) to the end'* ]] || { echo "template does not name the body's first line, the $(ordinal "$body_n")"; false; }
+  # what the template says, applied to the bundle: the title after "Title: ", the body from that line on, verbatim
+  title="$(sed -n "${title_n}p" "$path")"
   title="${title#Title: }"
-  body="$(tail -n +4 "$path")"
+  body="$(tail -n +"$body_n" "$path")"
   [ "$(sed -n 1p <<<"$body")" = "<!-- harness-feedback/1 -->" ]
   pin_bridge
   mock_board
@@ -102,7 +129,8 @@ setup() { bridge_setup; }
   [[ "$desc" == *"No network on the train; filing this later."* ]] || false
 }
 
-# @verifies REQ-652: the triage labels and the report classes cannot drift apart.
+# The triage labels and the report classes cannot drift apart (a drift guard:
+# neither the transport nor the bridge applies a label).
 @test "REQ-652: the intake's class labels are exactly the classes report-schema.jq accepts, one label each" {
   labels="${REPO_ROOT}/templates/feedback-intake/labels.json"
   schema="${FB}/report-schema.jq"
@@ -124,6 +152,41 @@ setup() { bridge_setup; }
   want="$(sed 's/^/class:/' <<<"$src" | LC_ALL=C sort)"
   [ "$got" = "$want" ] || { echo "labels: ${got} / classes: ${want}" >&2; false; }
   [ "$(jq 'length' "$labels")" -eq "$(grep -c . <<<"$src")" ]
+}
+
+@test "REQ-652: the documented label loop, run by a POSIX sh, creates exactly the labels in labels.json" {
+  labels="${REPO_ROOT}/templates/feedback-intake/labels.json"
+  doc="${REPO_ROOT}/docs/feedback-port.md"
+  # the block between the markers, without its fences, with the placeholder filled
+  block="$(awk '/<!-- intake-labels:begin -->/ { f = 1; next } /<!-- intake-labels:end -->/ { f = 0 } f && !/^ *```/' "$doc")"
+  [ "$(grep -c 'gh label create' <<<"$block")" -eq 1 ]
+  grep -qF -- '--repo <owner>/<repo>' <<<"$block"
+  block="${block//<owner>\/<repo>/acme/harness}"
+  printf '%s\n' "$block" >"${T}/labels.sh"
+  # a gh that logs each label create, one argument per line (descriptions hold spaces)
+  mkdir -p "${T}/lbin"
+  cat >"${T}/lbin/gh" <<'STUB'
+#!/bin/sh
+[ "$1 $2" = "label create" ] || { echo "label stub: unexpected gh $*" >&2; exit 99; }
+{ printf 'CREATE'; for a in "$@"; do printf '\t%s' "$a"; done; printf '\n'; } >>"$LABEL_LOG"
+STUB
+  chmod +x "${T}/lbin/gh"
+  # dash where there is one (no bash-isms survive it), else the system sh
+  shell="$(command -v dash || command -v sh)"
+  # run from anywhere but the harness checkout, labels.json is not there: it fails, and creates nothing
+  : >"${T}/labels.log"
+  run --separate-stderr env PATH="${T}/lbin:${PATH}" LABEL_LOG="${T}/labels.log" "$shell" "${T}/labels.sh"
+  [ "$status" -ne 0 ] || { echo "the loop succeeded with no labels.json"; false; }
+  [ ! -s "${T}/labels.log" ]
+  # from the harness checkout, as documented
+  run --separate-stderr env PATH="${T}/lbin:${PATH}" LABEL_LOG="${T}/labels.log" \
+    "$shell" -c 'cd "$1" && . "$2"' _ "$REPO_ROOT" "${T}/labels.sh"
+  [ "$status" -eq 0 ] || { echo "${shell}: ${stderr}"; false; }
+  # exactly one create per label, with its name, colour and description, forced, on the given repo
+  want="$(jq -r '.[] | ["CREATE", "label", "create", .name, "--color", .color, "--description", .description, "--force", "--repo", "acme/harness"] | join("\t")' "$labels" | LC_ALL=C sort)"
+  got="$(LC_ALL=C sort "${T}/labels.log")"
+  [ "$got" = "$want" ] || { echo "got: ${got}"; echo "want: ${want}"; false; }
+  [ "$(grep -c . "${T}/labels.log")" -eq "$(jq 'length' "$labels")" ]
 }
 
 @test "REQ-652: the bridge takes no option at all: there is no way to name another intake" {

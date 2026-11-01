@@ -255,7 +255,7 @@ _hf_explain() {
     local) printf 'saved as a file on this machine; nothing is sent over the network' ;;
     remote)
       if [ "$1" = "github-issues" ]; then
-        printf "sent over the network and filed on the harness's public intake, as your own gh login"
+        printf "PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it"
       else
         printf 'sent over the network to the destination above'
       fi ;;
@@ -432,7 +432,7 @@ _hf_relay() {
     BEGIN { from = ENVIRON["HF_FROM"]; to = ENVIRON["HF_TO"] }
     /^  feedback:   bash .* preview --from-bundle / { if (ENVIRON["HF_REFILE"] != "") print ENVIRON["HF_REFILE"]; next }  # falsify:refile-rewrite
     /^  feedback:   bash .* submit --payload / { next }
-    ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: Once a channel exists, file it by previewing it again/ { next }
+    ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: (Once a channel exists|When the intake is reachable), file it by previewing it again/ { next }
     ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: The report was NOT sent\. It is saved, complete, at:$/ { print "  feedback: The report MAY HAVE BEEN FILED. A copy is saved, complete, at:"; next }
     ENVIRON["HF_UNCERTAIN"] == "1" && /^  feedback: (It can be filed on the harness.s public intake |There is no public intake channel )/ { next }
     ENVIRON["HF_UNCERTAIN"] == "1" && /^       Check the issues of / { next }

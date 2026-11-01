@@ -26,6 +26,9 @@
 
 bats_require_minimum_version 1.5.0
 
+# set_intake_constant: the one rewrite of the scratch intake constant.
+load feedback-intake-pin
+
 setup() {
   REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd -P)"
   CONSENT="${REPO_ROOT}/home/skills/harness-feedback/consent.sh"
@@ -84,19 +87,15 @@ STUB
 # scratch_harness [<owner/repo>] — a copy of the port and this skill, laid out
 # as the harness is, with the github-issues intake constant set to <owner/repo>
 # (default: the stub's acme/harness; "" empties it). Sets CONSENT and H to it.
-# Fails loudly unless exactly one assignment line exists and now holds it.
+# Fails loudly unless exactly one assignment line exists and now holds it
+# (set_intake_constant, shared with feedback-port.bats and feedback-bridge.bash).
 scratch_harness() {
-  local repo="${1-acme/harness}" f n
+  local repo="${1-acme/harness}"
   H="${T}/harness"
   mkdir -p "${H}/scripts" "${H}/home/skills"
   cp -R "${REPO_ROOT}/scripts/feedback" "${H}/scripts/feedback"
   cp -R "${REPO_ROOT}/home/skills/harness-feedback" "${H}/home/skills/harness-feedback"
-  f="${H}/scripts/feedback/github-issues.sh"
-  n="$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO="[^"]*"$' "$f" || true)"
-  [ "$n" -eq 1 ] || { echo "scratch_harness: ${n} FEEDBACK_INTAKE_GITHUB_REPO assignments, expected 1" >&2; return 1; }
-  sed "s|^FEEDBACK_INTAKE_GITHUB_REPO=\"[^\"]*\"\$|FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"|" "$f" >"${f}.new"
-  mv "${f}.new" "$f"
-  grep -qxF "FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"" "$f" || { echo "scratch_harness: the intake constant was not rewritten" >&2; return 1; }
+  set_intake_constant scratch_harness "${H}/scripts/feedback/github-issues.sh" "$repo" || return 1
   CONSENT="${H}/home/skills/harness-feedback/consent.sh"
 }
 
@@ -178,7 +177,7 @@ with_origin_remote() {
   [ "$(gh_calls)" -eq 0 ]
   [ "$(bundle_count)" -eq 0 ]
   [[ "$VIEW" == *"Destination: github-issues github.com/acme/harness"* ]] || false
-  [[ "$VIEW" == *"filed on the harness's public intake, as your own gh login"* ]] || false
+  [[ "$VIEW" == *"PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it"* ]] || false
   # The body in the view is byte-for-byte the body the port rendered for this payload.
   shown_body="$(awk '/^--- Body \(exactly what will be sent\) ---$/ { f = 1; next } /^=== End of preview / { f = 0 } f' <<<"$VIEW")"
   [ "$shown_body" = "$(jq -r .body "${REC}/preview.json")" ]
@@ -195,7 +194,7 @@ with_origin_remote() {
   remote_transport
   show_ok "Which intake will this reach?"
   [[ "$VIEW" == *"Destination: github-issues github.com/pokerslice/harness-feedback"* ]] || false
-  [[ "$VIEW" == *"filed on the harness's public intake, as your own gh login"* ]] || false
+  [[ "$VIEW" == *"PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it"* ]] || false
   [ "$(gh_calls)" -eq 0 ]
   [ "$(bundle_count)" -eq 0 ]
 }
@@ -463,6 +462,23 @@ with_origin_remote() {
   grep -qE '^\| `4` .*Do \*\*not\*\* send it again.*check the harness.s intake first' "$SKILL"
 }
 
+# @verifies REQ-652: nothing is sent without the Reporter seeing it, and what they approve is named for what it is: a public issue.
+@test "REQ-652: the skill tells the Reporter plainly that a github-issues report is published as a public issue only the maintainer can remove" {
+  want="PUBLISHED as a public GitHub issue that anyone can read"
+  # the front-matter description
+  desc="$(awk 'NR == 1 && /^---$/ { f = 1; next } f && /^---$/ { exit } f' "$SKILL" | awk '/^description:/ { d = 1; next } d && /^[a-z]+:/ { exit } d' | tr '\n' ' ' | sed 's/  */ /g')"
+  [[ "$desc" == *"$want"*"under the Reporter's own gh login"*"only the intake's maintainer can remove it"* ]] || { echo "description: $desc" >&2; false; }
+  # the intro, before the first numbered section
+  intro="$(awk '/^# harness-feedback/ { f = 1; next } f && /^## / { exit } f' "$SKILL" | tr '\n' ' ' | sed 's/  */ /g')"
+  [[ "$intro" == *"published as a public GitHub issue"*"anyone can read"*"own \`gh\` login"*"only the intake's maintainer can remove it"* ]] || { echo "intro: $intro" >&2; false; }
+  # the one explicit question of section 5
+  q="$(awk '/^## 5\./ { f = 1; next } f && /^## / { exit } f' "$SKILL" | awk '/^2\. \*\*Ask one explicit question\*\*/ { f = 1 } f && /^3\. / { exit } f' | tr '\n' ' ' | sed 's/  */ /g')"
+  [[ "$q" == *"publish exactly this as a public GitHub issue that anyone can read"*"under your own gh login"*"only the intake's maintainer can remove"* ]] || { echo "question: $q" >&2; false; }
+  # and the view says the same, from consent.sh itself
+  run bash -c 'source "$1"; _hf_explain github-issues remote' _ "$CONSENT"
+  [[ "$output" == "$want"* ]] || false
+}
+
 @test "REQ-652: the SKILL documents what is enforced and states honestly what is only instructed" {
   for f in "$SKILL" "$CONSENT" "${REPO_ROOT}/docs/feedback-port.md" \
            "${REPO_ROOT}/home/skills/onboard-project/SKILL.md" "${REPO_ROOT}/templates/feedback.env.example"; do
@@ -471,6 +487,15 @@ with_origin_remote() {
     [[ "$flat" == *"show"*"then"*"send"*"back to back"* ]] || { echo "no back-to-back caveat in $f" >&2; return 1; }
     [[ "$flat" != *"sends only a preview the Reporter was shown"* ]] || { echo "overclaim in $f" >&2; return 1; }
     [[ "$flat" != *"sends only a preview the reporter was shown"* ]] || { echo "overclaim in $f" >&2; return 1; }
+    # the approval is the skill's consent gate, instructed: never an unqualified guarantee
+    [[ "$flat" != *"it still sends nothing without the reporter's approval"* ]] || { echo "overclaim in $f" >&2; return 1; }
+    [[ "$flat" != *"and nothing is sent without approval"* ]] || { echo "overclaim in $f" >&2; return 1; }
+  done
+  # where github-issues is recommended, a bypassing agent's public post is named
+  for f in "${REPO_ROOT}/home/skills/onboard-project/SKILL.md" "${REPO_ROOT}/templates/feedback.env.example"; do
+    flat="$(tr '\n' ' ' <"$f" | sed 's/ # / /g; s/  */ /g')"
+    [[ "$flat" == *"consent gate"*"sends nothing without the"*"reporter's approval (instructed, not enforced"* ]] || { echo "no qualified consent claim in $f" >&2; return 1; }
+    [[ "$flat" == *"bypasses the"*"skill"*"can post publicly as the reporter"* ]] || { echo "no bypass caveat in $f" >&2; return 1; }
   done
   grep -q 'Follow-up AB#775: settings `ask` permission rules' "$CONSENT"
 }
@@ -934,13 +959,14 @@ two_sends() {
   [[ "$VIEW" != *"nothing is sent over the network"* ]] || false
 }
 
-@test "REQ-652: only github-issues is described as filed with your gh login; another remote transport is not" {
+@test "REQ-652: only github-issues is described as a public issue under your gh login; another remote transport is not" {
   run bash -c 'source "$1"; _hf_explain github-issues remote' _ "$CONSENT"
-  [[ "$output" == *"as your own gh login"* ]] || false
+  [ "$output" = "PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it" ]
   run bash -c 'source "$1"; _hf_explain acme-intake remote' _ "$CONSENT"
   [ "$status" -eq 0 ]
   [[ "$output" == *"sent over the network"* ]] || false
   [[ "$output" != *"gh login"* ]] || false
+  [[ "$output" != *"GitHub issue"* ]] || false
   run bash -c 'source "$1"; _hf_explain bundle local' _ "$CONSENT"
   [[ "$output" == *"nothing is sent over the network"* ]] || false
   run bash -c 'source "$1"; _hf_explain mystery ""' _ "$CONSENT"

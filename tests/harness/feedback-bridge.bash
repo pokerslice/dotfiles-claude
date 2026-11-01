@@ -20,9 +20,9 @@
 # ships it set (AB#761). Tests that import run a scratch copy of scripts/ with
 # the constant pointed at the stub's acme/harness (pin_bridge); the no-intake
 # path runs a copy with it emptied (unpin_bridge). Both rewrite the one
-# assignment line whatever its value; feedback-port.bats does the same
-# (pin_intake, unpin_intake). Nothing a consuming project or the environment
-# controls can set it.
+# assignment line whatever its value, through the helper feedback-port.bats and
+# harness-feedback.bats share (feedback-intake-pin.bash). Nothing a consuming
+# project or the environment controls can set it.
 #
 # WHAT MAKES THESE NON-VACUOUS: the bridge's guards are lines marked
 # `# falsify:<class>`. A falsification test deletes exactly those lines in a
@@ -32,6 +32,10 @@
 # Loaded by the .bats files: the constants are used there (SC2034), and
 # $output/$stderr/$status are set by bats' `run` (SC2154).
 # shellcheck disable=SC2034,SC2154
+
+# set_intake_constant: the one rewrite of the scratch intake constant.
+# shellcheck source=feedback-intake-pin.bash
+source "${BATS_TEST_DIRNAME}/feedback-intake-pin.bash"
 
 bridge_setup() {
   REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
@@ -109,19 +113,6 @@ STUB
 
 # --- the bridge under test ------------------------------------------------------
 
-# set_bridge_intake <file> <owner/repo|""> — rewrite the one
-# FEEDBACK_INTAKE_GITHUB_REPO assignment of a scratch github-issues.sh, whatever
-# its value, to <repo>. Fails loudly unless there is exactly one such line and
-# it now holds <repo>.
-set_bridge_intake() {
-  local f="$1" repo="$2" n
-  n="$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO="[^"]*"$' "$f" || true)"
-  [ "$n" -eq 1 ] || { echo "set_bridge_intake: ${n} FEEDBACK_INTAKE_GITHUB_REPO assignments in ${f}, expected 1" >&2; return 1; }
-  sed "s|^FEEDBACK_INTAKE_GITHUB_REPO=\"[^\"]*\"\$|FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"|" "$f" >"${f}.new"
-  mv "${f}.new" "$f"
-  grep -qxF "FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"" "$f" || { echo "set_bridge_intake: the constant was not rewritten" >&2; return 1; }
-}
-
 # pin_bridge [<dir-name>] — a scratch copy of scripts/feedback and scripts/boards
 # whose intake constant is the stub's acme/harness. Sets BRIDGE and HROOT.
 pin_bridge() {
@@ -130,7 +121,7 @@ pin_bridge() {
   mkdir -p "${m}/scripts"
   cp -R "$FB" "${m}/scripts/feedback"
   cp -R "${REPO_ROOT}/scripts/boards" "${m}/scripts/boards"
-  set_bridge_intake "${m}/scripts/feedback/github-issues.sh" "acme/harness" || return 1
+  set_intake_constant pin_bridge "${m}/scripts/feedback/github-issues.sh" "acme/harness" || return 1
   HROOT="$m"
   BRIDGE="${m}/scripts/feedback/bridge.sh"
 }
@@ -139,7 +130,7 @@ pin_bridge() {
 # no-intake path. Sets BRIDGE and HROOT.
 unpin_bridge() {
   pin_bridge unpinned || return 1
-  set_bridge_intake "${HROOT}/scripts/feedback/github-issues.sh" "" || return 1
+  set_intake_constant unpin_bridge "${HROOT}/scripts/feedback/github-issues.sh" "" || return 1
 }
 
 # mutant <falsify-class|-> [<sed-expr>] — pin_bridge into a fresh copy, then

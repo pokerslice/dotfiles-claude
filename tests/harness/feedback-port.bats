@@ -13,8 +13,8 @@
 # scripts/feedback with the constant pointed at a stub intake (pin_intake), so
 # what gh is asked for is known to the stub; tests of the no-intake path run a
 # copy with it emptied (unpin_intake). Both rewrite the one assignment line,
-# whatever its value. Nothing a consuming project or the environment controls
-# can set it.
+# whatever its value, through the shared helper (feedback-intake-pin.bash).
+# Nothing a consuming project or the environment controls can set it.
 #
 # WHAT MAKES THIS NON-VACUOUS:
 #   - The operation set, adapter hooks, declaration keys and the example report
@@ -102,17 +102,9 @@ cfg() {
   export FEEDBACK_CONFIG="${T}/feedback.env"
 }
 
-# set_intake <file> <owner/repo|""> — rewrite the one FEEDBACK_INTAKE_GITHUB_REPO
-# assignment of a scratch github-issues.sh, whatever its value, to <repo>.
-# Fails loudly unless there is exactly one such line and it now holds <repo>.
-set_intake() {
-  local f="$1" repo="$2" n
-  n="$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO="[^"]*"$' "$f" || true)"
-  [ "$n" -eq 1 ] || { echo "set_intake: ${n} FEEDBACK_INTAKE_GITHUB_REPO assignments in ${f}, expected 1" >&2; return 1; }
-  sed "s|^FEEDBACK_INTAKE_GITHUB_REPO=\"[^\"]*\"\$|FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"|" "$f" >"${f}.new"
-  mv "${f}.new" "$f"
-  grep -qxF "FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"" "$f" || { echo "set_intake: the constant was not rewritten" >&2; return 1; }
-}
+# set_intake_constant: the one rewrite of the scratch intake constant, shared
+# with feedback-bridge.bash and harness-feedback.bats.
+load feedback-intake-pin
 
 # pin_intake [<owner/repo>] — run a scratch copy of the port whose github-issues
 # intake constant is <owner/repo> (default: the stub's acme/harness). Sets PORT.
@@ -121,7 +113,7 @@ pin_intake() {
   m="${T}/pinned-${repo//\//-}"
   mkdir -p "${m}/scripts"
   cp -R "$FB" "${m}/scripts/feedback"
-  set_intake "${m}/scripts/feedback/github-issues.sh" "$repo" || return 1
+  set_intake_constant pin_intake "${m}/scripts/feedback/github-issues.sh" "$repo" || return 1
   PORT="${m}/scripts/feedback/port.sh"
 }
 
@@ -131,7 +123,7 @@ unpin_intake() {
   local m="${T}/unpinned"
   mkdir -p "${m}/scripts"
   cp -R "$FB" "${m}/scripts/feedback"
-  set_intake "${m}/scripts/feedback/github-issues.sh" "" || return 1
+  set_intake_constant unpin_intake "${m}/scripts/feedback/github-issues.sh" "" || return 1
   PORT="${m}/scripts/feedback/port.sh"
 }
 
@@ -1012,7 +1004,8 @@ sources_allowed() {
 
 # --- feedback.env --------------------------------------------------------------
 
-# @verifies REQ-652: a project provisioned from the template declares the github-issues transport, and the port accepts it.
+# A project provisioned from the template declares the github-issues transport,
+# and the port accepts it (REQ-652's Given; test 2 below exercises the outcome).
 @test "REQ-652: the shipped template validates, selects only a transport, and defaults to github-issues" {
   run bash "$PORT" validate_config "${REPO_ROOT}/templates/feedback.env.example"
   [ "$status" -eq 0 ]
@@ -1037,6 +1030,9 @@ sources_allowed() {
   [ "$(jq -r .destination <<<"$output")" = "github-issues github.com/${SHIPPED_INTAKE}" ]
   [ "$(jq -r .transport <<<"$output")" = "github-issues" ]
   [[ "$stderr" == *"github.com/${SHIPPED_INTAKE}"* ]] || false
+  # the reporter is told it is published, not sent privately
+  # (bats trims the leading spaces of the first stderr line, so match within it)
+  [[ "$stderr" == *"feedback: destination: github-issues github.com/${SHIPPED_INTAKE} (PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it)"* ]] || false
   [ "$(gh_create_calls)" -eq 0 ]
   [ "$(bundle_count)" -eq 0 ]
 }
@@ -1290,8 +1286,11 @@ EOF
   [ "$status" -eq 0 ]
   path="$(jq -r .location <<<"$output")"
   [[ "$stderr" == *"$path"* ]] || false
-  [[ "$stderr" == *"public intake (github-issues github.com/${SHIPPED_INTAKE})"* ]] || false
+  [[ "$stderr" == *"public intake (github-issues github.com/${SHIPPED_INTAKE}), as a public issue anyone can read"* ]] || false
   [[ "$stderr" != *"no public intake channel"* ]] || false
+  # with an intake pinned, the refile line does not say there is no channel
+  [[ "$stderr" == *"When the intake is reachable, file it by previewing it again"* ]] || false
+  [[ "$stderr" != *"Once a channel exists"* ]] || false
   [[ "$stderr" != *"://"* ]] || { echo "guidance names a URL: ${stderr}"; false; }
   # with the constant emptied, the guidance says there is no channel, and names no host
   unpin_intake
@@ -1299,6 +1298,8 @@ EOF
   run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
   [ "$status" -eq 0 ]
   [[ "$stderr" == *"no public intake channel for harness feedback yet"* ]] || false
+  [[ "$stderr" == *"Once a channel exists, file it by previewing it again"* ]] || false
+  [[ "$stderr" != *"When the intake is reachable"* ]] || false
   [[ "$stderr" != *"://"* ]] || false
   [[ "$stderr" != *"github.com"* ]] || false
 }
@@ -2087,10 +2088,19 @@ isolation_hits() {
   [ "$n" -eq 12 ]
 }
 
-@test "feedback port: no board coordinate or credential in the port files, the template, or a provisioned feedback.env" {
-  # the files scanned: every port source (including the schema and text rules) and the template
+@test "feedback port: no board coordinate or credential in the port files, the templates, or a provisioned feedback.env" {
+  # the files scanned: every port source (including the schema and text rules),
+  # the feedback.env template, and the intake repository's versioned
+  # configuration (templates/feedback-intake/, which the maintainer copies to a
+  # public repository)
   files="$(find "$FB" -type f | LC_ALL=C sort)"
   [ "$(printf '%s\n' "$files" | grep -c .)" -ge 7 ]
+  intake="$(find "${REPO_ROOT}/templates/feedback-intake" -type f | LC_ALL=C sort)"
+  for want in .github/ISSUE_TEMPLATE/config.yml .github/ISSUE_TEMPLATE/saved-report.md labels.json; do
+    grep -qxF "${REPO_ROOT}/templates/feedback-intake/${want}" <<<"$intake" || { echo "not scanned: ${want}" >&2; false; }
+  done
+  files="${files}
+${intake}"
   # a provisioned feedback.env is the template as shipped (onboard-project SKILL.md, section 6)
   mkdir -p "${T}/consumer"
   cp "${REPO_ROOT}/templates/feedback.env.example" "${T}/consumer/feedback.env"
