@@ -29,9 +29,7 @@
     "enabled": true
   },
   "model": "opus",
-  "enabledPlugins": {
-    "frontend-design@claude-plugins-official": true
-  },
+  "syncClaudeAiPlugins": false,
   "sandbox": {
     "enabled": true,
     "filesystem": {
