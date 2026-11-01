@@ -1,0 +1,559 @@
+#!/usr/bin/env bats
+# @verifies REQ-383
+# AB664 -- at the top governance rung, only external skills the tracked
+# allowlist names may sit in ~/.claude/skills; every other one is denied.
+#
+# REQ-383 (Zero Trust R7, supply-chain integrity) asks that a third-party tool
+# is assessed before it is trusted. A skill is executable content: Claude Code
+# loads every skill directory in ~/.claude/skills into every session. So
+# scripts/install.sh now admits exactly two kinds of entry there -- the links it
+# makes to the first-party skills in home/skills, and the external skills
+# scripts/skills-allowlist.json (schema skills-allowlist/v1, protected in
+# .claude/gate.json) names. Everything else is an unlisted external skill: at
+# the top rung install.sh and install.sh --check FAIL on it, and apply does not
+# project an unlisted symlink offered under home/skills; below the top rung it
+# is a warning. The artifact is read from the repo only, and a missing or
+# malformed one is read as an empty list (every external skill denied).
+#
+# Also here, carried from AB#663's security review and AB#831's code review:
+#   * SR-12 -- syncClaudeAiSkills ships as literal false in the three shared
+#     settings files, and the AB#663 shared-settings section fails otherwise;
+#   * CR2/CR3 -- a regression test that re-adding the plugin and marketplace
+#     AB#831 removed fails that section.
+#
+# Tests named `REQ-383: ...` demonstrate the allowlist behaviour the work item
+# accepts on. The others (named `AB664 ...`) are fail-closed hardening, wiring
+# and seam controls, not REQ-383 evidence.
+#
+# HERMETIC. The install tests source scripts/install.sh (its documented test
+# affordance) out of a plain fixture directory -- the working-tree install.sh,
+# governance resolver, allowlist and gate.json, plus two stand-in first-party
+# skills -- with HOME pointed into BATS_TEST_TMPDIR, and call the very
+# functions apply and --check call for skills: project_skills and
+# check_skills_projection. The operator's ~/.claude is never touched. One test
+# runs the whole installer end to end in a throwaway clone; it skips, saying
+# so, only where the environment refuses writes to a .claude/hooks path (a
+# Claude Code sandbox does), because a full install must create one. The
+# validate-config sections run CUT OUT of validate-config.sh against fixture
+# copies, the AB#663 seam; one test runs the whole linter.
+
+REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
+load '../lib/fixture-repo'
+
+ALLOW_REL='scripts/skills-allowlist.json'
+P663_GATE='Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)'
+P663_HEADER="echo \"== ${P663_GATE} ==\""
+P663_END='[ "$p663_fail" -eq 0 ] || fail=1'
+SAL_GATE='External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664)'
+SAL_HEADER="echo \"== ${SAL_GATE} ==\""
+SAL_END='[ "$sal_fail" -eq 0 ] || fail=1'
+SETTINGS_FILES=(home/settings.base.json settings.json settings.example.json)
+SKILLS_SYNC_WHY='the shared settings set it to false, so no claude.ai-synced skill loads'
+CLEAN_LINE_TAIL='holds only projected first-party skills and skills scripts/skills-allowlist.json names'
+
+# cut_section HEADER END OUT -- the lines of validate-config.sh from HEADER to
+# END, wrapped so the seam prints its verdict last.
+cut_section() {
+  {
+    printf '%s\n' 'set -uo pipefail' 'fail=0'
+    CS_H="$1" CS_E="$2" \
+      awk '$0 == ENVIRON["CS_H"] { on = 1 } on { print } on && $0 == ENVIRON["CS_E"] { on = 0 }' \
+      "${REPO_ROOT}/scripts/validate-config.sh"
+    # shellcheck disable=SC2016  # expanded by the seam, not here
+    printf '%s\n' 'echo "verdict: fail=$fail"'
+  } >"$3"
+  grep -qxF "$1" "$3" && grep -qxF "$2" "$3" \
+    || { echo "could not cut the section '$1' out of validate-config.sh" >&2; return 1; }
+}
+
+setup_file() {
+  cut_section "$P663_HEADER" "$P663_END" "${BATS_FILE_TMPDIR}/p663-seam.sh"
+  cut_section "$SAL_HEADER" "$SAL_END" "${BATS_FILE_TMPDIR}/sal-seam.sh"
+  # drive.sh INSTALL MODE FUNCTION... -- source INSTALL the way `install.sh`
+  # (MODE apply) or `install.sh --check` (MODE check) runs, call each FUNCTION,
+  # then print the run's verdict: fail=1 is what makes install.sh exit 1.
+  cat >"${BATS_FILE_TMPDIR}/drive.sh" <<'EOF'
+inst="$1" mode="$2"
+shift 2
+fns=("$@")
+if [ "$mode" = check ]; then set -- --check; else set --; fi
+# shellcheck source=/dev/null
+. "$inst"
+for fn in "${fns[@]}"; do "$fn"; done
+echo "verdict: fail=$fail"
+EOF
+}
+
+setup() {
+  local t
+  t="$(cd -P "$BATS_TEST_TMPDIR" && pwd)"
+  FAKE_HOME="$t/home"
+  FX_REPO="$t/repo"
+  OUTSIDE="$t/outside"
+  mkdir -p "$FAKE_HOME" "$OUTSIDE" "$FX_REPO/scripts" "$FX_REPO/.claude" "$FX_REPO/home/skills"
+  export HOME="$FAKE_HOME"
+  SKILLS="$FAKE_HOME/.claude/skills"
+  cp "$REPO_ROOT/scripts/install.sh" "$REPO_ROOT/scripts/governance-profile.sh" "$FX_REPO/scripts/"
+  cp "$REPO_ROOT/$ALLOW_REL" "$FX_REPO/$ALLOW_REL"
+  cp "$REPO_ROOT/.claude/gate.json" "$FX_REPO/.claude/gate.json"
+  skill_dir "$FX_REPO/home/skills/alpha"
+  skill_dir "$FX_REPO/home/skills/beta"
+}
+
+# --- install.sh helpers -------------------------------------------------------
+
+apply_skills() { run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" apply project_skills; }
+check_skills() { run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" check check_skills_projection; }
+
+# verdict N -- the driven run ended with fail=N.
+verdict() { [ "$(tail -n 1 <<<"$output")" = "verdict: fail=$1" ]; }
+
+# clean -- project the stand-in skills; nothing to report.
+clean() {
+  apply_skills
+  verdict 0 && ! grep -q '^FAIL' <<<"$output" \
+    || { printf 'clean projection failed:\n%s\n' "$output" >&2; return 1; }
+}
+
+# set_allow JSON-ARRAY -- the fixture's allowlist, well-formed.
+set_allow() {
+  printf '{"schema":"skills-allowlist/v1","allow":%s}\n' "$1" >"$FX_REPO/$ALLOW_REL"
+}
+
+# set_rung PROFILE [DIALS-JSON] -- the fixture's declared governance rung.
+set_rung() {
+  local gate="$FX_REPO/.claude/gate.json" tmp="$BATS_TEST_TMPDIR/gate.json"
+  jq --arg p "$1" --argjson d "${2:-null}" \
+    '.governance = $p | if $d == null then del(.dials) else .dials = $d end' "$gate" >"$tmp"
+  mv "$tmp" "$gate"
+}
+
+# skill_dir PATH -- a minimal skill directory.
+skill_dir() { mkdir -p "$1" && printf -- '---\nname: x\ndescription: x\n---\nx\n' >"$1/SKILL.md"; }
+
+unlisted_line() {
+  printf '%s/%s is an external skill that %s does not name' "$SKILLS" "$1" "$ALLOW_REL"
+}
+
+# has_fail TEXT / has_warn TEXT -- a FAIL / warn line carrying TEXT.
+has_fail() { grep -F "FAIL: " <<<"$output" | grep -qF -- "$1"; }
+has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
+
+# --- install.sh: the allowlist (REQ-383 evidence) ----------------------------
+
+@test "REQ-383: AB664 at the top rung install refuses an unlisted external skill: it fails, names it, and neither links nor deletes it" {
+  skill_dir "$SKILLS/hand-dropped"
+  skill_dir "$OUTSIDE/offered"
+  ln -s "$OUTSIDE/offered" "$FX_REPO/home/skills/offered"
+
+  apply_skills
+  verdict 1 && has_fail "$(unlisted_line hand-dropped)" && has_fail "[top rung 'regulated']" \
+    && has_fail "$FX_REPO/home/skills/offered is a symlink" \
+    && has_fail "an external skill offered for projection that $ALLOW_REL does not name" \
+    || { echo "$output" >&2; return 1; }
+  # Not projected; the hand-dropped skill is reported, never removed; every
+  # first-party skill is projected.
+  [ ! -e "$SKILLS/offered" ] && [ ! -L "$SKILLS/offered" ]
+  [ -f "$SKILLS/hand-dropped/SKILL.md" ]
+  [ "$(readlink "$SKILLS/alpha")" = "$FX_REPO/home/skills/alpha" ]
+  [ "$(readlink "$SKILLS/beta")" = "$FX_REPO/home/skills/beta" ]
+}
+
+@test "REQ-383: AB664 --check fails on every hand-dropped unlisted skill: a directory, a dot-named one, a link out, a first-party skill linked under another name" {
+  clean
+  check_skills
+  verdict 0 && grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL" <<<"$output" || { echo "$output" >&2; return 1; }
+
+  local kind name
+  for kind in dir dotdir linkout alias dangling; do
+    case "$kind" in
+      dir)      name=planted;     skill_dir "$SKILLS/$name" ;;
+      dotdir)   name=.planted;    skill_dir "$SKILLS/$name" ;;
+      linkout)  name=linked;      skill_dir "$OUTSIDE/linked"; ln -s "$OUTSIDE/linked" "$SKILLS/$name" ;;
+      alias)    name=alpha-alias; ln -s "$FX_REPO/home/skills/alpha" "$SKILLS/$name" ;;
+      dangling) name=later;       ln -s "$OUTSIDE/not-yet" "$SKILLS/$name" ;;
+    esac
+    check_skills
+    verdict 1 && has_fail "$(unlisted_line "$name")" && ! grep -qF "$CLEAN_LINE_TAIL" <<<"$output" \
+      || { printf '%s: want --check to fail naming it, got:\n%s\n' "$kind" "$output" >&2; return 1; }
+    rm -rf "${SKILLS:?}/$name"
+  done
+
+  # A plain file is not a loadable skill and does not fail; a name carrying a
+  # newline is printed escaped, on one line.
+  : >"$SKILLS/.DS_Store"
+  check_skills
+  verdict 0 || { echo "$output" >&2; return 1; }
+  skill_dir "$SKILLS/$(printf 'x\nFAIL: forged')"
+  check_skills
+  verdict 1 && has_fail "$SKILLS/\$'x\\nFAIL: forged' is an external skill" \
+    && ! grep -q '^FAIL: forged' <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "REQ-383: AB664 an allowlist written to an unmanaged file does not admit a skill" {
+  clean
+  skill_dir "$SKILLS/sneaky"
+  local doc='{"schema":"skills-allowlist/v1","allow":["sneaky"]}'
+  # Every place in the runtime someone with write access to it might try.
+  printf '%s' "$doc" >"$FAKE_HOME/.claude/skills-allowlist.json"
+  mkdir -p "$FAKE_HOME/.claude/scripts"
+  printf '%s' "$doc" >"$FAKE_HOME/.claude/scripts/skills-allowlist.json"
+  printf '%s' "$doc" >"$SKILLS/sneaky/skills-allowlist.json"
+  printf '{"model":"opus","skillsAllowlist":["sneaky"],"allow":["sneaky"]}' >"$FAKE_HOME/.claude/settings.machine.json"
+
+  check_skills
+  verdict 1 && has_fail "$(unlisted_line sneaky)" || { echo "$output" >&2; return 1; }
+  apply_skills
+  verdict 1 && has_fail "$(unlisted_line sneaky)" || { echo "$output" >&2; return 1; }
+}
+
+@test "REQ-383: AB664 an allowlisted external skill is accepted by install and --check, stays in place, and an allowlisted offered link is projected" {
+  set_allow '["team-skill","vendored"]'
+  skill_dir "$SKILLS/team-skill"
+  skill_dir "$OUTSIDE/vendored"
+  ln -s "$OUTSIDE/vendored" "$FX_REPO/home/skills/vendored"
+
+  apply_skills
+  verdict 0 && ! grep -q '^FAIL' <<<"$output" || { echo "$output" >&2; return 1; }
+  [ "$(readlink "$SKILLS/vendored")" = "$FX_REPO/home/skills/vendored" ]
+  [ -f "$SKILLS/vendored/SKILL.md" ] && [ -f "$SKILLS/team-skill/SKILL.md" ]
+  check_skills
+  verdict 0 && grep -qxF "ok:   $SKILLS $CLEAN_LINE_TAIL" <<<"$output" || { echo "$output" >&2; return 1; }
+  # One name more on disk than on the list still fails.
+  skill_dir "$SKILLS/team-skill-2"
+  check_skills
+  verdict 1 && has_fail "$(unlisted_line team-skill-2)" || { echo "$output" >&2; return 1; }
+}
+
+@test "REQ-383: AB664 a missing, malformed or ambiguous allowlist fails closed: install and --check fail and an otherwise allowlisted skill is unlisted" {
+  clean
+  skill_dir "$SKILLS/team-skill"
+  local row body why f="$FX_REPO/$ALLOW_REL"
+  # Each row: <file body, or @missing / @symlink>|<the reason install.sh gives>
+  local -a rows=(
+    '@missing|is missing'
+    '@symlink|is a symlink'
+    '|holds 0 JSON values, not exactly one'
+    'not json|is not valid JSON'
+    '{} {}|holds 2 JSON values, not exactly one'
+    '["team-skill"]|is not a JSON object'
+    '{"schema":"skills-allowlist/v1","allow":[],"allow":["team-skill"]}|repeats a top-level key'
+    '{"schema":"skills-allowlist/v1","allow":["team-skill"],"extra":1}|has a top-level key other than schema, allow and //'
+    '{"allow":["team-skill"]}|does not declare schema skills-allowlist/v1'
+    '{"schema":"skills-allowlist/v2","allow":["team-skill"]}|does not declare schema skills-allowlist/v1'
+    '{"schema":"skills-allowlist/v1","//":1,"allow":["team-skill"]}|has a // comment that is not a string'
+    '{"schema":"skills-allowlist/v1","allow":"team-skill"}|has no allow array'
+    '{"schema":"skills-allowlist/v1"}|has no allow array'
+    '{"schema":"skills-allowlist/v1","allow":["team-skill",7]}|allow entry #2 is not a string'
+    '{"schema":"skills-allowlist/v1","allow":["team-skill","../x"]}|allow entry #2 is not a plain skill directory name'
+    '{"schema":"skills-allowlist/v1","allow":[".team-skill"]}|allow entry #1 is not a plain skill directory name'
+    '{"schema":"skills-allowlist/v1","allow":["team skill"]}|allow entry #1 is not a plain skill directory name'
+    '{"schema":"skills-allowlist/v1","allow":["team-skill","x","team-skill"]}|allow entry #3 repeats an earlier entry'
+  )
+  for row in "${rows[@]}"; do
+    body="${row%%|*}" why="${row#*|}"
+    rm -f "$f"
+    case "$body" in
+      @missing) ;;
+      @symlink) printf '{"schema":"skills-allowlist/v1","allow":["team-skill"]}' >"$OUTSIDE/allow.json"
+                ln -s "$OUTSIDE/allow.json" "$f" ;;
+      *) printf '%s' "$body" >"$f" ;;
+    esac
+    check_skills
+    verdict 1 \
+      && has_fail "$f $why" \
+      && has_fail "the external-skills allowlist is read as EMPTY" \
+      && has_fail "$(unlisted_line team-skill)" \
+      || { printf 'allowlist %q: want a fail-closed --check carrying %q, got:\n%s\n' "$body" "$why" "$output" >&2; return 1; }
+  done
+  # Apply fails the same way on a missing artifact, and still projects every
+  # first-party skill.
+  rm -f "$f" "$SKILLS/alpha"
+  apply_skills
+  verdict 1 && has_fail "$f is missing" || { echo "$output" >&2; return 1; }
+  [ "$(readlink "$SKILLS/alpha")" = "$FX_REPO/home/skills/alpha" ]
+}
+
+@test "REQ-383: AB664 below the top rung an unlisted external skill warns instead of failing; a per-dial override at the top rung still fails" {
+  clean
+  skill_dir "$SKILLS/hand-dropped"
+  local rung
+  for rung in governed adopting; do
+    set_rung "$rung"
+    check_skills
+    verdict 0 && has_warn "$(unlisted_line hand-dropped)" \
+      && has_warn "[rung '$rung' is below the top rung 'regulated', where this fails]" \
+      && ! has_fail "$(unlisted_line hand-dropped)" \
+      || { printf 'rung %s: want a warning, not a failure, got:\n%s\n' "$rung" "$output" >&2; return 1; }
+  done
+  # Below the top rung an unlisted offered link is projected, with a warning.
+  skill_dir "$OUTSIDE/offered"
+  ln -s "$OUTSIDE/offered" "$FX_REPO/home/skills/offered"
+  apply_skills
+  verdict 0 && has_warn "$FX_REPO/home/skills/offered is a symlink" || { echo "$output" >&2; return 1; }
+  [ "$(readlink "$SKILLS/offered")" = "$FX_REPO/home/skills/offered" ]
+  rm "$FX_REPO/home/skills/offered" "$SKILLS/offered"
+  # Lowering dials one at a time is not lowering the rung.
+  set_rung regulated '{"adoption":"warn","runtime_currency":"advisory","coverage":"record"}'
+  check_skills
+  verdict 1 && has_fail "$(unlisted_line hand-dropped)" && has_fail "[top rung 'regulated']" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "REQ-383: AB664 end to end: install.sh and install.sh --check exit non-zero on an unlisted skill at the top rung, and zero once it is allowlisted" {
+  mkdir -p "$BATS_TEST_TMPDIR/probe/.claude/hooks" 2>/dev/null \
+    || skip "this environment refuses writes to a .claude/hooks path (a Claude Code sandbox does), so a full install cannot run here"
+  local repo="$BATS_TEST_TMPDIR/clone"
+  fixture_repo_build_template "$REPO_ROOT" "$repo" \
+    "scripts/install.sh" "$ALLOW_REL" "scripts/governance-profile.sh" ".claude/gate.json" \
+    "home/settings.base.json" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
+  chmod +x "$repo/scripts/git-hooks/pre-commit"
+  run bash "$repo/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  run bash "$repo/scripts/install.sh" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+
+  skill_dir "$SKILLS/hand-dropped"
+  run bash "$repo/scripts/install.sh" --check
+  [ "$status" -eq 1 ] && has_fail "$(unlisted_line hand-dropped)" || { echo "$output" >&2; return 1; }
+  run bash "$repo/scripts/install.sh" --no-mcp
+  [ "$status" -eq 1 ] && has_fail "$(unlisted_line hand-dropped)" || { echo "$output" >&2; return 1; }
+  [ -f "$SKILLS/hand-dropped/SKILL.md" ]
+
+  printf '{"schema":"skills-allowlist/v1","allow":["hand-dropped"]}' >"$repo/$ALLOW_REL"
+  run bash "$repo/scripts/install.sh" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# --- install.sh: wiring and fail-closed hardening (not REQ-383 evidence) ------
+
+@test "AB664 apply and --check reach the skills functions the tests drive" {
+  # $0 is not the file sourced, so install.sh's run-when-executed guard stays
+  # closed and nothing is installed.
+  run bash -c 'f="$1"; set --; . "$f"; declare -f main project_tree check_projection' _ "$FX_REPO/scripts/install.sh"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # main runs project_tree on apply and check_projection on --check; those run
+  # the two skills functions.
+  grep -qE '^[[:space:]]+project_tree;?$' <<<"$output"
+  grep -qE '^[[:space:]]+check_projection;?$' <<<"$output"
+  grep -qE '^[[:space:]]+project_skills;?$' <<<"$output"
+  grep -qE '^[[:space:]]+check_skills_projection;?$' <<<"$output"
+}
+
+@test "AB664 an unresolvable governance posture counts as the top rung" {
+  clean
+  skill_dir "$SKILLS/hand-dropped"
+  local gate="$FX_REPO/.claude/gate.json" body
+  for body in 'not json' '{"governance":"no-such-rung"}' '{"governance":"adopting","governance":"adopting"}'; do
+    printf '%s' "$body" >"$gate"
+    check_skills
+    verdict 1 && has_fail "$(unlisted_line hand-dropped)" \
+      && has_fail "could not be resolved, so the top rung applies" \
+      || { printf 'gate.json %q: want the top-rung failure, got:\n%s\n' "$body" "$output" >&2; return 1; }
+  done
+  # A missing resolver answers nothing, which is not a lower rung.
+  printf '{"governance":"adopting"}' >"$gate"
+  rm "$FX_REPO/scripts/governance-profile.sh"
+  check_skills
+  verdict 1 && has_fail "could not be resolved, so the top rung applies" || { echo "$output" >&2; return 1; }
+}
+
+@test "AB664 a symlinked runtime skills directory fails at the top rung, and what it points at is still judged" {
+  clean
+  mv "$SKILLS" "$OUTSIDE/skills"
+  ln -s "$OUTSIDE/skills" "$SKILLS"
+  skill_dir "$OUTSIDE/skills/hand-dropped"
+  check_skills
+  verdict 1 && has_fail "$SKILLS is a symlink" && has_fail "$(unlisted_line hand-dropped)" \
+    || { echo "$output" >&2; return 1; }
+}
+
+# --- validate-config: syncClaudeAiSkills (SR-12) ------------------------------
+
+# p663_fixture -- a fixture root holding copies of the shipped shared settings.
+p663_fixture() {
+  FX="$BATS_TEST_TMPDIR/fx"
+  mkdir -p "$FX/home"
+  local f
+  for f in "${SETTINGS_FILES[@]}"; do cp "$REPO_ROOT/$f" "$FX/$f"; done
+}
+
+# run_in_fx SEAM [PATH-PREFIX] -- run a cut-out section from the fixture root.
+run_in_fx() {
+  cd "$FX" || return 1
+  if [ -n "${2:-}" ]; then
+    PATH="$2:$PATH" run bash "$1"
+  else
+    run bash "$1"
+  fi
+  cd "$BATS_TEST_DIRNAME" || return 1
+}
+
+# p663_fails_with FILE LINE... -- the section fails and its FAIL lines for FILE
+# are exactly LINE..., one per defect.
+p663_fails_with() {
+  local file="$1" want got
+  shift
+  run_in_fx "$BATS_FILE_TMPDIR/p663-seam.sh"
+  want="$(printf '%s\n' "$@")"
+  got="$(grep -F "FAIL: $file" <<<"$output" || true)"
+  if [ "$(tail -n 1 <<<"$output")" != "verdict: fail=1" ] || [ "$got" != "$want" ]; then
+    printf 'in %s: want exactly\n%s\ngot (%s):\n%s\n' "$file" "$want" "$status" "$output" >&2
+    return 1
+  fi
+}
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB664 syncClaudeAiSkills absent or anything but literal false fails in every shared settings file, so claude.ai-synced skills stay off" {
+  p663_fixture
+  local f v
+  # As shipped: every file sets it to literal false and the section passes.
+  for f in "${SETTINGS_FILES[@]}"; do
+    jq -e '.syncClaudeAiSkills == false' "$REPO_ROOT/$f" >/dev/null || { echo "$f does not ship syncClaudeAiSkills false" >&2; return 1; }
+  done
+  run_in_fx "$BATS_FILE_TMPDIR/p663-seam.sh"
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] || { echo "$output" >&2; return 1; }
+  for f in "${SETTINGS_FILES[@]}"; do
+    jq 'del(.syncClaudeAiSkills)' "$REPO_ROOT/$f" >"$FX/$f"
+    p663_fails_with "$f" "FAIL: $f: syncClaudeAiSkills is absent: $SKILLS_SYNC_WHY"
+    for v in 'true' 'null' '"false"' '0' '[]' '{}'; do
+      jq ".syncClaudeAiSkills = $v" "$REPO_ROOT/$f" >"$FX/$f"
+      p663_fails_with "$f" "FAIL: $f: syncClaudeAiSkills is $(jq -rn "$v | tojson"), not false: $SKILLS_SYNC_WHY"
+    done
+    cp "$REPO_ROOT/$f" "$FX/$f"
+  done
+}
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "AB664 a jq that misjudges a syncClaudeAiSkills branch is caught by the built-in probe and passes no file" {
+  p663_fixture
+  local stub="$BATS_TEST_TMPDIR/stub" real row drop name
+  real="$(printf '%q' "$(command -v jq)")"
+  mkdir -p "$stub"
+  local -a rows=(
+    'syncClaudeAiSkills is absent|syncClaudeAiSkills absent'
+    'syncClaudeAiSkills is 0|syncClaudeAiSkills not false'
+  )
+  for row in "${rows[@]}"; do
+    drop="${row%%|*}" name="${row#*|}"
+    printf '#!/bin/sh\n%s "$@" | grep -vF %q\nexit 0\n' "$real" "$drop" >"$stub/jq"
+    chmod +x "$stub/jq"
+    run_in_fx "$BATS_FILE_TMPDIR/p663-seam.sh" "$stub"
+    [ "$(tail -n 1 <<<"$output")" = 'verdict: fail=1' ] \
+      && [ "$(grep -c '^FAIL' <<<"$output")" -eq 1 ] \
+      && grep -qF "FAIL: jq could not judge the built-in plugin-settings fixture for $name (exit 0; got: )" <<<"$output" \
+      && ! grep -q '^ok:' <<<"$output" \
+      || { printf 'a jq that drops %q: want one tool-failure FAIL for %s, got:\n%s\n' "$drop" "$name" "$output" >&2; return 1; }
+  done
+}
+
+# --- validate-config: the plugin allowlist regression (CR2/CR3) ---------------
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "REQ-383: AB664 regression (AB831): re-adding the karpathy-skills plugin or its marketplace to any shared settings file fails the plugin allowlist gate" {
+  p663_fixture
+  local f
+  local plugin='{"andrej-karpathy-skills@karpathy-skills": true}'
+  local market='{"karpathy-skills": {"source": {"source": "github", "repo": "forrestchang/andrej-karpathy-skills"}}}'
+  for f in "${SETTINGS_FILES[@]}"; do
+    jq ".enabledPlugins = $plugin | .extraKnownMarketplaces = $market" "$REPO_ROOT/$f" >"$FX/$f"
+    p663_fails_with "$f" \
+      "FAIL: $f: \"enabledPlugins\" is a top-level key not on the shared-settings allowlist: the shared settings enable no plugin" \
+      "FAIL: $f: \"extraKnownMarketplaces\" is a top-level key not on the shared-settings allowlist: the shared settings declare no marketplace"
+    jq ".enabledPlugins = $plugin" "$REPO_ROOT/$f" >"$FX/$f"
+    p663_fails_with "$f" \
+      "FAIL: $f: \"enabledPlugins\" is a top-level key not on the shared-settings allowlist: the shared settings enable no plugin"
+    cp "$REPO_ROOT/$f" "$FX/$f"
+  done
+}
+
+# --- validate-config: the allowlist artifact section ---------------------------
+
+# sal_fixture -- a fixture root with what the section reads.
+sal_fixture() {
+  FX="$BATS_TEST_TMPDIR/fx"
+  mkdir -p "$FX/scripts" "$FX/home/hooks" "$FX/.claude"
+  cp "$REPO_ROOT/scripts/install.sh" "$FX/scripts/install.sh"
+  cp "$REPO_ROOT/$ALLOW_REL" "$FX/$ALLOW_REL"
+  cp "$REPO_ROOT/home/hooks/lib.sh" "$FX/home/hooks/lib.sh"
+  cp "$REPO_ROOT/.claude/gate.json" "$FX/.claude/gate.json"
+}
+
+sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact allowing %s external skill(s)' "$ALLOW_REL" "$1"; }
+
+# @falsifies section:External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664)
+@test "REQ-383: AB664 the allowlist artifact gate fails on a missing, malformed, wrong-schema, unsafe or repeated entry, and on an unprotected artifact" {
+  sal_fixture
+  run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] && grep -qxF "$(sal_ok_line 0)" <<<"$output" \
+    && grep -qxF "ok:   .claude/gate.json protects $ALLOW_REL" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+
+  local row body why
+  local -a rows=(
+    '@missing|is missing'
+    '|holds 0 JSON values, not exactly one'
+    '{"schema":"skills-allowlist/v1","allow":[],"allow":["x"]}|repeats a top-level key'
+    '{"schema":"skills-allowlist/v0","allow":[]}|does not declare schema skills-allowlist/v1'
+    '{"schema":"skills-allowlist/v1","allow":{"x":true}}|has no allow array'
+    '{"schema":"skills-allowlist/v1","allow":[null]}|allow entry #1 is not a string'
+    '{"schema":"skills-allowlist/v1","allow":["ok","a/b"]}|allow entry #2 is not a plain skill directory name'
+    '{"schema":"skills-allowlist/v1","allow":["x","x"]}|allow entry #2 repeats an earlier entry'
+  )
+  for row in "${rows[@]}"; do
+    body="${row%%|*}" why="${row#*|}"
+    rm -f "$FX/$ALLOW_REL"
+    [ "$body" = '@missing' ] || printf '%s' "$body" >"$FX/$ALLOW_REL"
+    run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
+    [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+      && grep -F "FAIL: $ALLOW_REL $why" <<<"$output" | grep -qF ' — install.sh reads it as an EMPTY allowlist and fails' \
+      && ! grep -qF "ok:   $ALLOW_REL is a well-formed" <<<"$output" \
+      || { printf 'allowlist %q: want the FAIL carrying %q, got:\n%s\n' "$body" "$why" "$output" >&2; return 1; }
+  done
+
+  # A valid list with entries passes and counts them.
+  printf '{"schema":"skills-allowlist/v1","allow":["a","b.c"]}' >"$FX/$ALLOW_REL"
+  run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] && grep -qxF "$(sal_ok_line 2)" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+
+  # Unprotected: gate.json with no glob covering the artifact.
+  jq '.protected = ["home/**", ".claude/gate.json"]' "$REPO_ROOT/.claude/gate.json" >"$FX/.claude/gate.json"
+  run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -qF "FAIL: .claude/gate.json declares no protected pattern covering '$ALLOW_REL'" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+}
+
+# @falsifies section:External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664)
+@test "AB664 the allowlist artifact gate's built-in fixtures catch a predicate that accepts everything or cannot be reached" {
+  sal_fixture
+  local mode
+  for mode in accept-all missing-function broken-source; do
+    cp "$REPO_ROOT/scripts/install.sh" "$FX/scripts/install.sh"
+    case "$mode" in
+      accept-all)       printf '\nskills_allowlist_problems() { return 0; }\n' >>"$FX/scripts/install.sh" ;;
+      missing-function) printf '\nunset -f skills_allowlist_problems\n' >>"$FX/scripts/install.sh" ;;
+      broken-source)    printf '#!/usr/bin/env bash\nexit 1\n' >"$FX/scripts/install.sh" ;;
+    esac
+    run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
+    [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+      && grep -qF "FAIL: negative control — skills_allowlist_problems misjudged the built-in fixture for" <<<"$output" \
+      && ! grep -qF "ok:   $ALLOW_REL is a well-formed" <<<"$output" \
+      || { printf '%s: want the control to fail and the file left unjudged, got:\n%s\n' "$mode" "$output" >&2; return 1; }
+  done
+}
+
+# --- the whole linter (the only full run) ------------------------------------
+
+@test "REQ-383: AB664 full run: validate-config passes with the skills allowlist artifact well-formed and protected, and syncClaudeAiSkills off" {
+  run bash "$REPO_ROOT/scripts/validate-config.sh"
+  [ "$status" -eq 0 ] || { grep '^FAIL' <<<"$output" >&2; return 1; }
+  ! grep -q '^FAIL' <<<"$output"
+  local sect
+  sect="$(S="== ${SAL_GATE} ==" awk '$0 == ENVIRON["S"] { p = 1; next } p && /^== / { exit } p' <<<"$output")"
+  grep -qxF "$(sal_ok_line 0)" <<<"$sect"
+  grep -qxF "ok:   .claude/gate.json protects $ALLOW_REL" <<<"$sect"
+  jq -e '.protected | index("scripts/skills-allowlist.json")' "$REPO_ROOT/.claude/gate.json" >/dev/null
+}

@@ -236,6 +236,233 @@ forge_port_file_set() {
   printf '%s' "$set"
 }
 
+# ── External-skills allowlist (AB#664 / REQ-383) ─────────────────────────────
+# Claude Code loads every skill directory in ~/.claude/skills, and a skill is
+# executable content: its instructions run with the session's permissions. Only
+# two kinds of entry may sit there:
+#   * a first-party skill — the link this script makes to
+#     $REPO_DIR/home/skills/<name> (reviewed content in this repo), and
+#   * an external skill whose name scripts/skills-allowlist.json lists.
+# Anything else is an UNLISTED external skill: a hand-dropped directory, a link
+# to anywhere else, a dot-named directory, Claude Code's own claude.ai sync
+# folder. A home/skills/<name> entry that is itself a SYMLINK is external too
+# (`[ -d ]` follows links, so a committed link to /outside used to be projected
+# as if it were reviewed content); it is "offered for projection" and needs the
+# same allowlist entry.
+#
+# Severity follows the governance rung of this repo
+# (scripts/governance-profile.sh, from its .claude/gate.json): at the TOP rung
+# an unlisted entry is a failure, and apply does not link an unlisted source
+# link; below the top rung it is a warning and the projection proceeds as
+# before. A per-dial override does not lower it: only lowering the rung does,
+# which is a tracked edit to gate.json. A posture that cannot be resolved counts
+# as the top rung.
+#
+# The allowlist is read ONLY from the tracked artifact in this repo; nothing in
+# ~/.claude (an untracked file anyone with write access to the runtime can
+# edit) can add a name. A missing, unreadable or malformed artifact is a
+# failure at every rung and is read as an EMPTY list, so every external skill
+# is then unlisted. Nothing here deletes anything: an unlisted entry is reported
+# and left where it is, for the same reason forge_report_strays never deletes.
+#
+# The allowlist names skills; it does not pin their content (which revision an
+# external skill is at is AB#663's subject, not this one's).
+SKILLS_ALLOWLIST_REL='scripts/skills-allowlist.json'
+SKILLS_ALLOWLIST_SCHEMA='skills-allowlist/v1'
+# A name that can be allowlisted: a plain directory name, no leading dot, no
+# separator, no whitespace — so it can never be '.', '..' or a path, and never
+# collides with the space-padded set below.
+SKILLS_NAME_ERE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+
+# skills_allowlist_problems <file> — print why <file> is not a valid
+# skills-allowlist/v1 artifact and return 1, or print nothing and return 0.
+# The SINGLE predicate for the artifact: install.sh applies it on load and the
+# validate-config.sh section "External-skills allowlist artifact is well-formed
+# (scripts/skills-allowlist.json, AB#664)" sources this file and calls it, so
+# the two cannot disagree. Messages never echo a value read from the file (an
+# entry is named by its position), so a crafted name cannot forge a line.
+skills_allowlist_problems() {
+  local f="$1" n dups why
+  if [ -L "$f" ]; then
+    echo "is a symlink — the allowlist must be the tracked file itself, not a pointer elsewhere"
+    return 1
+  fi
+  if [ ! -e "$f" ]; then echo "is missing"; return 1; fi
+  if [ ! -f "$f" ]; then echo "is not a regular file"; return 1; fi
+  if [ ! -r "$f" ]; then echo "is not readable"; return 1; fi
+  # Exactly one JSON value: `jq empty` accepts an empty file and a stream of
+  # several values, and either would let the file read differently than it
+  # resolves.
+  if ! n="$(jq -s 'length' "$f" 2>/dev/null)"; then echo "is not valid JSON"; return 1; fi
+  if [ "$n" != 1 ]; then echo "holds $n JSON values, not exactly one"; return 1; fi
+  if ! jq -e 'type == "object"' "$f" >/dev/null 2>&1; then echo "is not a JSON object"; return 1; fi
+  # Duplicate top-level keys: jq keeps the LAST, a reviewer reads the first, so
+  # {"allow":[],"allow":["x"]} would allow x behind an empty-looking list.
+  # Counted over --stream events, the same way scripts/governance-profile.sh
+  # counts them for gate.json (a key is counted once whatever its value).
+  if ! dups="$(jq -rn --stream '
+        reduce (inputs | select((length == 2 and (.[0] | length) == 1)
+                             or (length == 1 and (.[0] | length) == 2)) | .[0][0]) as $k
+          ({}; .[$k | tostring] += 1)
+        | [to_entries[] | select(.value > 1)] | length' "$f" 2>/dev/null)"; then
+    echo "could not be scanned for duplicate keys"
+    return 1
+  fi
+  if [ "$dups" != 0 ]; then
+    echo "repeats a top-level key — the last occurrence silently wins, so the file does not read the way it resolves"
+    return 1
+  fi
+  if ! why="$(jq -r --arg schema "$SKILLS_ALLOWLIST_SCHEMA" --arg ere "$SKILLS_NAME_ERE" '
+        def pos(f): first(.allow | to_entries[] | select(.value | f) | .key + 1);
+        if (keys - ["//", "allow", "schema"]) != [] then
+          "has a top-level key other than schema, allow and //"
+        elif .schema != $schema then "does not declare schema \($schema)"
+        elif has("//") and (.["//"] | type) != "string" then "has a // comment that is not a string"
+        elif (.allow | type) != "array" then "has no allow array"
+        elif any(.allow[]; type != "string") then "allow entry #\(pos(type != "string")) is not a string"
+        elif any(.allow[]; test($ere) | not) then
+          "allow entry #\(pos(test($ere) | not)) is not a plain skill directory name (letters, digits, . _ -, not starting with . _ or -)"
+        elif (.allow | length) != (.allow | unique | length) then
+          "allow entry #\(.allow as $a | first(range(1; $a | length) as $i | select($a[$i] | IN($a[0:$i][])) | $i + 1)) repeats an earlier entry"
+        else empty end' "$f" 2>/dev/null)"; then
+    echo "could not be judged (jq failed)"
+    return 1
+  fi
+  if [ -n "$why" ]; then
+    printf '%s\n' "$why"
+    return 1
+  fi
+  return 0
+}
+
+# The loaded allowlist: a space-padded set of names (" a b "), filled once per
+# run by skills_allowlist_load. Empty (" ") until loaded and whenever the
+# artifact is invalid — the fail-closed reading.
+SKILLS_ALLOW=' '
+SKILLS_ALLOW_LOADED=0
+skills_allowlist_load() {
+  [ "$SKILLS_ALLOW_LOADED" -eq 1 ] && return 0
+  SKILLS_ALLOW_LOADED=1
+  SKILLS_ALLOW=' '
+  local f="$REPO_DIR/$SKILLS_ALLOWLIST_REL" why name
+  if ! why="$(skills_allowlist_problems "$f")"; then
+    bad "$f $why — the external-skills allowlist is read as EMPTY, so every skill in $CLAUDE_DIR/$SKILLS_LINK_REL that is not a projected first-party skill is unlisted. Restore the tracked file ({\"schema\":\"$SKILLS_ALLOWLIST_SCHEMA\",\"allow\":[]})."
+    return 0
+  fi
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    SKILLS_ALLOW="$SKILLS_ALLOW$name "
+  done < <(jq -r '.allow[]' "$f" 2>/dev/null)
+  return 0
+}
+
+# skills_is_allowed <name> — is <name> on the loaded allowlist? A name that
+# could never be allowlisted (whitespace, a separator, a leading dot…) is
+# refused before the set lookup, so "a b" cannot match the set " a b ".
+skills_is_allowed() {
+  local name="$1"
+  case "$name" in
+    ''|[._-]*|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  case "$SKILLS_ALLOW" in
+    *" $name "*) return 0 ;;
+  esac
+  return 1
+}
+
+# skills_show <name> — an entry name as it may appear in a message: shell-quoted
+# in the C locale, so a control or non-ASCII byte in a planted name is printed
+# escaped and cannot start or disguise a line; capped at 120 characters.
+skills_show() {
+  local s
+  s="$(LC_ALL=C printf '%q' "$1")"
+  if [ "${#s}" -gt 120 ]; then
+    printf '%s...[truncated]' "${s:0:120}"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+# The severity of an unlisted external skill, resolved once per run and only
+# when there is something to report: SKILLS_SEVERITY is fail or warn, and
+# SKILLS_RUNG_NOTE says why. Called directly, never in $(…), so the globals
+# survive.
+SKILLS_SEVERITY=''
+SKILLS_RUNG_NOTE=''
+skills_resolve_severity() {
+  [ -n "$SKILLS_SEVERITY" ] && return 0
+  local posture='' profile='' top='' rc=0
+  posture="$(bash "$REPO_DIR/scripts/governance-profile.sh" --repo "$REPO_DIR" --with-vocabulary 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    profile="$(jq -r '.profile // empty' <<<"$posture" 2>/dev/null)" || profile=''
+    top="$(jq -r '.vocabulary.profiles[0].name // empty' <<<"$posture" 2>/dev/null)" || top=''
+  fi
+  if [ -z "$profile" ] || [ -z "$top" ]; then
+    SKILLS_SEVERITY=fail
+    SKILLS_RUNG_NOTE="the governance rung of $REPO_DIR could not be resolved, so the top rung applies"
+  elif [ "$profile" = "$top" ]; then
+    SKILLS_SEVERITY=fail
+    SKILLS_RUNG_NOTE="top rung '$top'"
+  else
+    SKILLS_SEVERITY=warn
+    SKILLS_RUNG_NOTE="rung '$profile' is below the top rung '$top', where this fails"
+  fi
+  return 0
+}
+
+# skills_finding <message> — report an unlisted external skill at the resolved
+# severity. Returns 1 at fail severity (the caller must not project it) and 0
+# at warn severity. SKILLS_FINDINGS counts every report, so --check can print
+# its clean line only when there was none.
+SKILLS_FINDINGS=0
+skills_finding() {
+  skills_resolve_severity
+  SKILLS_FINDINGS=$((SKILLS_FINDINGS + 1))
+  if [ "$SKILLS_SEVERITY" = fail ]; then
+    bad "$1 [$SKILLS_RUNG_NOTE]"
+    return 1
+  fi
+  warn "$1 [$SKILLS_RUNG_NOTE]"
+  return 0
+}
+
+# skills_source_admitted <name> — may home/skills/<name> be projected? A real
+# directory is first-party: yes. A symlink is an external skill offered for
+# projection: yes when allowlisted, otherwise reported, and refused at fail
+# severity.
+skills_source_admitted() {
+  local name="$1" src="$REPO_DIR/$SKILLS_SRC_REL/$1"
+  [ -L "$src" ] || return 0
+  skills_is_allowed "$name" && return 0
+  skills_finding "$src is a symlink (→ $(skills_show "$(readlink "$src")")): an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — at the top rung it is not projected. Name it in the allowlist (a reviewed change) or replace the link with the skill's files"
+}
+
+# skills_report_unlisted <dir> — report every entry of the runtime skills
+# directory that is neither the projected link to a home/skills entry nor
+# allowlisted. Enumerated with `find`, not a glob, so dot-named entries are
+# seen too. A plain FILE is skipped: Claude Code loads a skill from a
+# directory, so a stray file (.DS_Store) is not one; a symlink is judged
+# whatever it points at now, because its target can change later.
+skills_report_unlisted() {
+  local dir="$1" entry base
+  [ -e "$dir" ] || [ -L "$dir" ] || return 0
+  if [ -L "$dir" ]; then
+    skills_finding "$dir is a symlink (→ $(skills_show "$(readlink "$dir")")) — the runtime skills directory must be a real directory; every skill Claude Code loads would come from wherever the link points" || true
+  fi
+  while IFS= read -r -d '' entry; do
+    base="${entry##*/}"
+    if [ -L "$entry" ] && [ "$(readlink "$entry")" = "$REPO_DIR/$SKILLS_SRC_REL/$base" ]; then
+      continue
+    fi
+    skills_is_allowed "$base" && continue
+    if [ -f "$entry" ] && [ ! -L "$entry" ]; then
+      continue
+    fi
+    skills_finding "$dir/$(skills_show "$base") is an external skill that $SKILLS_ALLOWLIST_REL does not name — Claude Code loads it in every session. Remove it, or name it in the allowlist (a reviewed change)" || true
+  done < <(find "$dir/" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  return 0
+}
+
 # ── --print-projection (AB#698 / REQ-710) ────────────────────────────────────
 # What the runtime is projected FROM, as data — the exact content of
 # home/hooks/projection.list (a test asserts byte equality, so the two cannot
@@ -448,18 +675,31 @@ project_tree() {
     link_to "$CLAUDE_DIR/$link" "$REPO_DIR/$target"
   done < <(projections)
 
-  # Skills are linked per-skill rather than as one directory so a machine can
-  # keep local-only skills in ~/.claude/skills alongside the shared ones.
+  project_skills
+  project_forge_port
+  say ""
+}
+
+# Skills are linked per-skill rather than as one directory so a machine can
+# keep other skills in ~/.claude/skills alongside the shared ones — but only
+# skills the external-skills allowlist names (AB#664, see above).
+project_skills() {
+  local entry name
+  skills_allowlist_load
   do_apply && mkdir -p "$CLAUDE_DIR/$SKILLS_LINK_REL"
   for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*/; do
     [ -d "$entry" ] || continue
-    local name
     name="$(basename "$entry")"
+    skills_source_admitted "$name" || continue
     link_to "$CLAUDE_DIR/$SKILLS_LINK_REL/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
   done
-
-  project_forge_port
-  say ""
+  # Reported by APPLY too, not only by --check: a projector that leaves an
+  # unlisted skill loading in every session and exits 0 has said the runtime
+  # is installed as reviewed when it is not (the forge strays' reasoning).
+  if [ "$VIRTUAL_MIGRATION" -eq 0 ]; then
+    skills_report_unlisted "$CLAUDE_DIR/$SKILLS_LINK_REL"
+  fi
+  return 0
 }
 
 # The forge port, file by file — see the projection map's AB#639 comment for
@@ -845,16 +1085,12 @@ check_projection() {
     check_link "$CLAUDE_DIR/$link" "$REPO_DIR/$target"
   done < <(projections)
 
-  local entry name
-  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*/; do
-    [ -d "$entry" ] || continue
-    name="$(basename "$entry")"
-    check_link "$CLAUDE_DIR/$SKILLS_LINK_REL/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
-  done
+  check_skills_projection
 
   # A skill removed from home/skills/ leaves a dangling link behind, since
-  # nothing prunes ~/.claude/skills. Advisory: machine-local skills legitimately
-  # live here too, so only broken links are reported.
+  # nothing prunes ~/.claude/skills. Advisory: a dangling link into home/skills
+  # loads nothing; any OTHER entry, dangling or not, has already been judged
+  # against the allowlist by check_skills_projection.
   local dangling
   for dangling in "$CLAUDE_DIR/$SKILLS_LINK_REL"/*; do
     [ -L "$dangling" ] || continue
@@ -1020,6 +1256,25 @@ check_forge_projection() {
   before="${#failures[@]}"
   forge_report_strays "$dir"
   [ "${#failures[@]}" -eq "$before" ] && ok "$dir carries only the projected forge port (no $FORGE_NOT_PROJECTED, no stray adapter)"
+  return 0
+}
+
+# AB#664: every first-party skill is projected, and nothing else sits in
+# ~/.claude/skills unless the allowlist names it — this is what makes a
+# hand-dropped skill fail every --check.
+check_skills_projection() {
+  local entry name
+  skills_allowlist_load
+  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*/; do
+    [ -d "$entry" ] || continue
+    name="$(basename "$entry")"
+    skills_source_admitted "$name" || continue
+    check_link "$CLAUDE_DIR/$SKILLS_LINK_REL/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
+  done
+  skills_report_unlisted "$CLAUDE_DIR/$SKILLS_LINK_REL"
+  if [ "$SKILLS_FINDINGS" -eq 0 ] && [ -d "$CLAUDE_DIR/$SKILLS_LINK_REL" ]; then
+    ok "$CLAUDE_DIR/$SKILLS_LINK_REL holds only projected first-party skills and skills $SKILLS_ALLOWLIST_REL names"
+  fi
   return 0
 }
 

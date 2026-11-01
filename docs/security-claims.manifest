@@ -131,7 +131,7 @@
 
 @baseline enforced=
 @baseline partial=acceptable-prohibited-actions,config-integrity,config-memory-integrity,dependency-pinning
-@baseline partial=enforced-approval,input-isolation,mcp-server-verification,observability,observability-ships-today
+@baseline partial=enforced-approval,external-skills-allowlist,input-isolation,mcp-server-verification,observability,observability-ships-today
 @baseline partial=permissions-denylist,sandbox-assurance-levels,sandboxing,supply-chain
 @baseline aspirational=ai-bom,governance-managed-settings,memory-integrity,observability-otel-opt-in
 @baseline aspirational=observability-target-captures,observability-target-state,shadow-ai-policy
@@ -186,6 +186,10 @@ dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .githu
 openssf-scorecard|deferred|
 ai-bom|aspirational|
 mcp-server-verification|partial|scripts/install.sh tests/harness/install.bats
+# AB#664: install.sh enforces the external-skills allowlist at install time and
+# in --check; partial because nothing enforces it at runtime between runs, and
+# it names skills without pinning them.
+external-skills-allowlist|partial|scripts/install.sh scripts/skills-allowlist.json tests/requirements/ab-664-external-skills-allowlist.bats section:External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664) section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
 
 # --- Config and memory integrity (R8, REQ-384)
 config-memory-integrity|partial|home/hooks/guard-default-branch.sh .github/workflows/ci.yml

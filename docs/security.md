@@ -692,12 +692,12 @@ commit SHA (or a verified checksum) fixes the bytes:
 **Plugins and marketplaces: none shipped, none allowed in the shared settings
 (AB#663).** The shared settings (`home/settings.base.json`, its byte-identical
 mirror `settings.json`, and `settings.example.json`) enable no plugin, declare
-no marketplace and turn the claude.ai plugin sync off. The validate-config.sh
+no marketplace and turn the claude.ai plugin and skill sync off. The validate-config.sh
 section "Shared settings carry only allowlisted top-level keys and no plugin or
 marketplace (AB#663)" reads all three files directly and holds them to an
 allowlist of top-level keys: `hooks`, `permissions`, `sandbox`,
-`skipWorkflowUsageWarning`, `syncClaudeAiPlugins` and `thinking`, plus `model`
-in `settings.example.json` only. Any other key fails, naming the file and the
+`skipWorkflowUsageWarning`, `syncClaudeAiPlugins`, `syncClaudeAiSkills` and
+`thinking`, plus `model` in `settings.example.json` only. Any other key fails, naming the file and the
 key, whatever its value. That covers `enabledPlugins` (even empty or set to
 `false`), `extraKnownMarketplaces`, `additionalMarketplaces` (which Claude Code
 reads as `extraKnownMarketplaces`) and `env` (whose
@@ -786,6 +786,52 @@ the board and secrets, so verifying their provenance is critical. Implemented:
 servers from an audited fork, **verify** package/release signatures, audit the
 MCP's dependency **SBOM**, scope the PAT to least privilege, and enforce a managed MCP allowlist (`allowedMcpServers` — no
 such list ships today).
+
+### External skills allowlist (partially implemented, AB#664)
+<!-- claim: external-skills-allowlist -->
+
+Claude Code loads every skill directory in `~/.claude/skills` into every
+session, and a skill's instructions run with the session's permissions, so a
+skill is executable content. `scripts/install.sh` admits two kinds of entry
+there: the links it makes to the first-party skills in `home/skills/`
+(reviewed content in this repository), and the external skills named in
+`scripts/skills-allowlist.json` (schema `skills-allowlist/v1`, protected in
+`.claude/gate.json`), which ships empty. Any other entry is an unlisted
+external skill: a hand-dropped directory, a dot-named directory, a link to
+anywhere else, or the folder Claude Code syncs claude.ai skills into
+(`synced`). So is a `home/skills/<name>` entry that is itself a symlink.
+
+At the top governance rung (`regulated`, as `scripts/governance-profile.sh`
+resolves it from this repository's `.claude/gate.json`), `install.sh` and
+`install.sh --check` both fail on an unlisted entry and name it, and
+`install.sh` does not project an unlisted `home/skills` symlink. Below the top
+rung the same finding is a warning. A per-dial override does not lower the
+severity, only lowering the rung does, and a posture that cannot be resolved
+counts as the top rung. The list is read only from the tracked file, so a list
+written anywhere under `~/.claude` admits nothing. A missing, symlinked or
+malformed file (not exactly one JSON object, a repeated or unknown key, another
+schema, an entry that is not a plain directory name, a repeated entry) fails at
+every rung and is read as an empty list. The validate-config.sh section
+"External-skills allowlist artifact is well-formed
+(scripts/skills-allowlist.json, AB#664)" holds the file to the same predicate
+`install.sh` applies and checks that `.claude/gate.json` protects it. The
+shared settings also set `syncClaudeAiSkills` to `false`, and the AB#663
+shared-settings section fails when it is absent or anything but literal
+`false`, so the skills of the user's claude.ai account are not synced.
+
+Limits: this is enforcement at install time plus a check, not a runtime
+guarantee. Nothing stops a skill being dropped into `~/.claude/skills` between
+runs; the next `install.sh` or `install.sh --check` (which the drain preflight
+requires to pass) reports it, and nothing deletes it. The allowlist names
+skills; it does not pin their content or verify where they came from. Only
+`~/.claude/skills` is judged: skills in a project's own `.claude/skills`,
+skills a plugin brings (the shared settings enable no plugin, see above),
+custom commands in `~/.claude/commands` and anything managed settings deploy
+are outside it. A plain file in `~/.claude/skills` is not judged, because
+Claude Code loads a skill from a directory. Someone who can edit the working
+tree of the checkout `install.sh` runs from can widen the list or lower the
+rung locally; that edit shows in `git status` and needs a tracked change to
+land.
 
 ---
 

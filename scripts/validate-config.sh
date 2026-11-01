@@ -488,6 +488,10 @@ echo "== Shared settings carry only allowlisted top-level keys and no plugin or 
 #   - syncClaudeAiPlugins absent, or anything but literal false: Claude Code
 #     syncs plugins from the user's claude.ai account and loads them in every
 #     session unless this is false;
+#   - syncClaudeAiSkills absent, or anything but literal false: the same
+#     channel for skills (AB#664, SR-12 of the AB#663 security review) — a
+#     claude.ai-synced skill lands in ~/.claude/skills/synced, outside the
+#     external-skills allowlist scripts/install.sh enforces;
 #   - permissions.additionalDirectories present: Claude Code reads
 #     enabledPlugins and marketplace declarations from the .claude settings of
 #     an --add-dir directory, and a directory added through this key was not
@@ -513,13 +517,15 @@ echo "== Shared settings carry only allowlisted top-level keys and no plugin or 
 # keys for that file only.
 # DEFERRED: AB#865 — install.sh keeps its own machine-overlay key list
 # (MACHINE_KEY_ALLOWLIST); the two have no shared source.
-P663_ALLOWLIST='{"*": ["hooks", "permissions", "sandbox", "skipWorkflowUsageWarning", "syncClaudeAiPlugins", "thinking"], "settings.example.json": ["model"]}'
+P663_ALLOWLIST='{"*": ["hooks", "permissions", "sandbox", "skipWorkflowUsageWarning", "syncClaudeAiPlugins", "syncClaudeAiSkills", "thinking"], "settings.example.json": ["model"]}'
 # The one copy of each message the jq program prints, used by it and by the
 # probe's expectations.
 P663_NOT_ALLOWED='is a top-level key not on the shared-settings allowlist'
 P663_GENERIC='adding a key is a reviewed change to validate-config.sh'
 P663_SYNC_ABSENT='syncClaudeAiPlugins is absent: the shared settings set it to false, so no claude.ai-synced plugin loads'
 P663_SYNC_NOT_FALSE='not false: the shared settings set it to false, so no claude.ai-synced plugin loads'
+P663_SKILLS_SYNC_ABSENT='syncClaudeAiSkills is absent: the shared settings set it to false, so no claude.ai-synced skill loads'
+P663_SKILLS_SYNC_NOT_FALSE='not false: the shared settings set it to false, so no claude.ai-synced skill loads'
 P663_ADD_DIR='permissions.additionalDirectories is present: a directory added through it can bring its own .claude settings, plugins and marketplaces included'
 P663_PERMS_NOT_OBJECT='not object: this section reads inside permissions to find an added directory, so a shape it cannot read fails'
 
@@ -537,6 +543,7 @@ plugin_settings_violations() {
   jq -rn --arg file "$1" --argjson allow "$P663_ALLOWLIST" \
     --arg notallowed "$P663_NOT_ALLOWED" --arg generic "$P663_GENERIC" \
     --arg syncabsent "$P663_SYNC_ABSENT" --arg syncnotfalse "$P663_SYNC_NOT_FALSE" \
+    --arg skillsabsent "$P663_SKILLS_SYNC_ABSENT" --arg skillsnotfalse "$P663_SKILLS_SYNC_NOT_FALSE" \
     --arg adddir "$P663_ADD_DIR" --arg permsnotobject "$P663_PERMS_NOT_OBJECT" '
     def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
       | map("0123456789abcdef"[.:. + 1]) | add;
@@ -566,6 +573,10 @@ plugin_settings_violations() {
        elif .syncClaudeAiPlugins != false then
          "syncClaudeAiPlugins is \(.syncClaudeAiPlugins | show), \($syncnotfalse)"
        else empty end),
+      (if has("syncClaudeAiSkills") | not then $skillsabsent
+       elif .syncClaudeAiSkills != false then
+         "syncClaudeAiSkills is \(.syncClaudeAiSkills | show), \($skillsnotfalse)"
+       else empty end),
       (if has("permissions") | not then empty
        elif (.permissions | type) != "object" then
          "permissions has type \(.permissions | type), \($permsnotobject)"
@@ -583,7 +594,7 @@ p663_last_line() { sed '/^[[:space:]]*$/d' | tail -n 1 | LC_ALL=C tr -cd '[:prin
 
 p663_fail=0
 # DEFERRED: AB#865 - no trap removes this temp file if the run is interrupted.
-if ! p663_err="$(mktemp)"; then
+if ! p663_err="$(mktemp "${TMPDIR:-/tmp}/vc-p663.XXXXXX")"; then
   echo "FAIL: mktemp failed — no shared settings file was checked for plugins"
   p663_fail=1
 else
@@ -600,13 +611,17 @@ else
     'syncClaudeAiPlugins not false'
     'permissions.additionalDirectories'
     'a permissions value that is not an object'
+    'syncClaudeAiSkills absent'
+    'syncClaudeAiSkills not false'
   )
   p663_probe_in=(
-    '{"syncClaudeAiPlugins": false, "hooks": {}, "z\u00e9\ud83d\ude00": 0}'
-    '{"hooks": {}}'
-    '{"syncClaudeAiPlugins": true}'
-    '{"syncClaudeAiPlugins": false, "permissions": {"additionalDirectories": []}}'
-    '{"syncClaudeAiPlugins": false, "permissions": []}'
+    '{"syncClaudeAiPlugins": false, "syncClaudeAiSkills": false, "hooks": {}, "z\u00e9\ud83d\ude00": 0}'
+    '{"syncClaudeAiSkills": false, "hooks": {}}'
+    '{"syncClaudeAiPlugins": true, "syncClaudeAiSkills": false}'
+    '{"syncClaudeAiPlugins": false, "syncClaudeAiSkills": false, "permissions": {"additionalDirectories": []}}'
+    '{"syncClaudeAiPlugins": false, "syncClaudeAiSkills": false, "permissions": []}'
+    '{"syncClaudeAiPlugins": false, "hooks": {}}'
+    '{"syncClaudeAiPlugins": false, "syncClaudeAiSkills": 0}'
   )
   p663_probe_want=(
     '"z\u00e9\ud83d\ude00" '"$P663_NOT_ALLOWED: $P663_GENERIC"
@@ -614,6 +629,8 @@ else
     "syncClaudeAiPlugins is true, $P663_SYNC_NOT_FALSE"
     "$P663_ADD_DIR"
     "permissions has type array, $P663_PERMS_NOT_OBJECT"
+    "$P663_SKILLS_SYNC_ABSENT"
+    "syncClaudeAiSkills is 0, $P663_SKILLS_SYNC_NOT_FALSE"
   )
   for p663_i in "${!p663_probe_in[@]}"; do
     p663_probe_rc=0
@@ -1607,6 +1624,118 @@ else
     fi
   fi
 fi
+
+# AB#664 (REQ-383): scripts/install.sh lets an external skill sit in
+# ~/.claude/skills (where Claude Code loads it in every session) only when the
+# tracked artifact scripts/skills-allowlist.json names it; at the top
+# governance rung anything else fails install.sh and install.sh --check. The
+# artifact is therefore a security control, and this section holds it to the
+# SAME predicate install.sh applies when it loads it: it sources install.sh and
+# calls skills_allowlist_problems rather than keeping a second copy of the
+# rules here (a retyped copy stays green after the original changes — the
+# AB#535 lesson).
+# Before the file is judged, built-in fixtures run through that predicate: each
+# malformed one must be refused (exit 1, with a reason) and the valid one
+# accepted. One misjudged fixture is one FAIL, and the file is not judged.
+# THIS SECTION FAILS ON:
+#   - install.sh cannot be sourced or does not define skills_allowlist_problems;
+#   - a built-in fixture misjudged;
+#   - the artifact refused by the predicate: missing, a symlink, not exactly
+#     one JSON object, a repeated top-level key, a key other than schema, allow
+#     and //, a schema other than skills-allowlist/v1, a // that is not a
+#     string, or allow not an array of unique plain skill directory names;
+#   - no `protected` glob in .claude/gate.json covering the artifact (an
+#     allowlist that can change without a work item is not a control). Judged
+#     with the gate's own matcher, hook_path_matches, so this check and the hook
+#     cannot disagree about what a glob covers.
+echo "== External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664) =="
+sal_file="scripts/skills-allowlist.json"
+sal_fail=0
+
+# skills_allowlist_verdict <file> — install.sh's own predicate on <file>:
+# prints the reason and exits 1 when the file is refused, exits 0 silently when
+# it is accepted, and exits 70 when the predicate could not be reached. Sourced
+# in a subshell with NO positional arguments: install.sh parses "$@" at source
+# time, and this script's own arguments are not install.sh flags.
+skills_allowlist_verdict() {
+  local f="$1"
+  (
+    set --
+    # shellcheck source=scripts/install.sh
+    . scripts/install.sh >/dev/null 2>&1 || exit 70
+    declare -F skills_allowlist_problems >/dev/null 2>&1 || exit 70
+    skills_allowlist_problems "$f"
+  )
+}
+
+if ! sal_tmp="$(mktemp -d "${TMPDIR:-/tmp}/vc-skills-allowlist.XXXXXX")"; then
+  echo "FAIL: mktemp failed — the external-skills allowlist was not checked"
+  sal_fail=1
+else
+  # <name>|<file body>|<want: refuse or accept>
+  sal_controls=(
+    'a valid allowlist|{"schema":"skills-allowlist/v1","allow":["team-skill","a.b_c"]}|accept'
+    'an empty file||refuse'
+    'a repeated allow key|{"schema":"skills-allowlist/v1","allow":["x"],"allow":[]}|refuse'
+    'another top-level key|{"schema":"skills-allowlist/v1","allow":[],"skills":["x"]}|refuse'
+    'a wrong schema|{"schema":"skills-allowlist/v0","allow":[]}|refuse'
+    'allow not an array|{"schema":"skills-allowlist/v1","allow":"x"}|refuse'
+    'a path as a name|{"schema":"skills-allowlist/v1","allow":["../x"]}|refuse'
+    'a repeated name|{"schema":"skills-allowlist/v1","allow":["x","x"]}|refuse'
+  )
+  sal_n=0
+  for sal_row in "${sal_controls[@]}"; do
+    sal_name="${sal_row%%|*}"
+    sal_rest="${sal_row#*|}"
+    sal_body="${sal_rest%|*}"
+    sal_want="${sal_rest##*|}"
+    printf '%s' "$sal_body" >"$sal_tmp/allow.json"
+    sal_rc=0
+    sal_why="$(skills_allowlist_verdict "$sal_tmp/allow.json")" || sal_rc=$?
+    if { [ "$sal_want" = accept ] && { [ "$sal_rc" -ne 0 ] || [ -n "$sal_why" ]; }; } \
+       || { [ "$sal_want" = refuse ] && { [ "$sal_rc" -ne 1 ] || [ -z "$sal_why" ]; }; }; then
+      echo "FAIL: negative control — skills_allowlist_problems misjudged the built-in fixture for $sal_name (want $sal_want, got exit $sal_rc); the allowlist gate cannot be trusted, so $sal_file was not judged"
+      sal_fail=1
+      break
+    fi
+    sal_n=$((sal_n + 1))
+  done
+  rm -rf "$sal_tmp"
+
+  if [ "$sal_fail" -eq 0 ]; then
+    echo "ok:   negative control — skills_allowlist_problems judged all $sal_n built-in allowlist fixtures correctly (malformed refused, valid accepted), confirming the allowlist gate has teeth"
+    sal_rc=0
+    sal_why="$(skills_allowlist_verdict "$sal_file")" || sal_rc=$?
+    if [ "$sal_rc" -eq 0 ]; then
+      echo "ok:   $sal_file is a well-formed skills-allowlist/v1 artifact allowing $(jq '.allow | length' "$sal_file") external skill(s)"
+    elif [ "$sal_rc" -eq 1 ]; then
+      echo "FAIL: $sal_file $sal_why — install.sh reads it as an EMPTY allowlist and fails"
+      sal_fail=1
+    else
+      echo "FAIL: $sal_file could not be judged — scripts/install.sh did not provide skills_allowlist_problems (exit $sal_rc)"
+      sal_fail=1
+    fi
+  fi
+fi
+
+if ! declare -F hook_path_matches >/dev/null 2>&1 && [ -f home/hooks/lib.sh ]; then
+  # shellcheck source=/dev/null
+  . home/hooks/lib.sh
+fi
+sal_globs=()
+while IFS= read -r sal_g; do
+  [ -n "$sal_g" ] && sal_globs+=("$sal_g")
+done < <(jq -r '.protected[]? | select(type == "string")' .claude/gate.json 2>/dev/null)
+if ! declare -F hook_path_matches >/dev/null 2>&1; then
+  echo "FAIL: home/hooks/lib.sh did not provide hook_path_matches — cannot judge whether $sal_file is protected"
+  sal_fail=1
+elif [ "${#sal_globs[@]}" -gt 0 ] && hook_path_matches "$sal_file" "${sal_globs[@]}"; then
+  echo "ok:   .claude/gate.json protects $sal_file"
+else
+  echo "FAIL: .claude/gate.json declares no protected pattern covering '$sal_file' — the external-skills allowlist could be widened without a work item. Add '$sal_file' to 'protected'."
+  sal_fail=1
+fi
+[ "$sal_fail" -eq 0 ] || fail=1
 
 # scripts/record-verification.sh's TAP parser only recognizes a requirement ID
 # when it is the test name's leading token immediately followed by a colon —
