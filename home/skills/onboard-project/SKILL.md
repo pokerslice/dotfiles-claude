@@ -276,12 +276,17 @@ each, exactly as in steps 3 and 4. It never leaves the choice implicit:
 
 | Choose | Write | Consequence |
 |---|---|---|
-| **bundle** | `feedback.env` from `templates/feedback.env.example` as shipped (`FEEDBACK_TRANSPORT=bundle`) | a report is never sent anywhere: it is saved as a file on the reporter's machine, with plain instructions for filing it later |
-| **github-issues** | the template with `FEEDBACK_TRANSPORT=github-issues` | a report is filed on the harness's public intake as the reporter's own stored `gh` login. **There is no public intake yet (AB#761)**, so today this behaves exactly like bundle and the port says so each time |
+| **github-issues** (recommended) | `feedback.env` from `templates/feedback.env.example` as shipped (`FEEDBACK_TRANSPORT=github-issues`) | an approved report becomes a **public** issue on the harness's pinned intake repository, filed as the reporter's own stored `gh` login (the harness ships no token). The preview names that destination before anything is sent. If `gh` is missing or signed out, or the create fails, the report is kept as a local bundle and the reporter is told where |
+| **bundle** | the template with `FEEDBACK_TRANSPORT=bundle` | a report is never sent anywhere: it is saved as a file on the reporter's machine, with plain instructions for filing it later |
 | **none** | no `feedback.env` | the port uses bundle and announces that no `feedback.env` was found; nothing is sent |
 
-State the choice and its consequence to the operator and STOP for it rather
-than defaulting.
+Recommend **github-issues**: it is the template's default, it is the only
+choice by which a report reaches the maintainer without the reporter filing it
+by hand, and it still sends nothing without the reporter's approval. Choose
+bundle where reports must never leave the machine, or where a public issue is
+not acceptable (a report's text is public once filed). State the
+recommendation and the consequence to the operator and STOP for their choice;
+never write `feedback.env` without it.
 
 What the operator should be told, plainly, about consent: the port sends only
 the exact bytes, to the exact destination, that an approval token from

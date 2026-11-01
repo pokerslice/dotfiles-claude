@@ -14,9 +14,10 @@
 #
 # Offline and credential-free: `gh` is a stub on PATH that logs every call;
 # bundles, pending previews and the origin salt live under $BATS_TEST_TMPDIR.
-# Tests that need a reachable intake run a scratch copy of the harness
-# (scripts/feedback + this skill) with the intake constant set, the reviewed
-# one-line change AB#761 makes.
+# Tests that send run a scratch copy of the harness (scripts/feedback + this
+# skill) with the intake constant pointed at the stub's acme/harness, rewriting
+# the one assignment line whatever its value (the harness ships it pinned:
+# AB#761).
 #
 # WHAT MAKES THIS NON-VACUOUS: each enforcement test has a falsification twin that
 # removes exactly the mechanism under test in a scratch copy (a `# falsify:<class>`
@@ -80,20 +81,22 @@ STUB
 
 # --- helpers -----------------------------------------------------------------
 
-# scratch_harness — a copy of the port and this skill, laid out as the harness
-# is, with the github-issues intake pinned. Sets CONSENT and H to it. Fails
-# loudly if the intake constant line is not found.
+# scratch_harness [<owner/repo>] — a copy of the port and this skill, laid out
+# as the harness is, with the github-issues intake constant set to <owner/repo>
+# (default: the stub's acme/harness; "" empties it). Sets CONSENT and H to it.
+# Fails loudly unless exactly one assignment line exists and now holds it.
 scratch_harness() {
+  local repo="${1-acme/harness}" f n
   H="${T}/harness"
   mkdir -p "${H}/scripts" "${H}/home/skills"
   cp -R "${REPO_ROOT}/scripts/feedback" "${H}/scripts/feedback"
   cp -R "${REPO_ROOT}/home/skills/harness-feedback" "${H}/home/skills/harness-feedback"
-  sed 's|^FEEDBACK_INTAKE_GITHUB_REPO=""$|FEEDBACK_INTAKE_GITHUB_REPO="acme/harness"|' \
-    "${REPO_ROOT}/scripts/feedback/github-issues.sh" >"${H}/scripts/feedback/github-issues.sh"
-  if cmp -s "${REPO_ROOT}/scripts/feedback/github-issues.sh" "${H}/scripts/feedback/github-issues.sh"; then
-    echo "scratch_harness: no empty FEEDBACK_INTAKE_GITHUB_REPO constant to pin" >&2
-    return 1
-  fi
+  f="${H}/scripts/feedback/github-issues.sh"
+  n="$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO="[^"]*"$' "$f" || true)"
+  [ "$n" -eq 1 ] || { echo "scratch_harness: ${n} FEEDBACK_INTAKE_GITHUB_REPO assignments, expected 1" >&2; return 1; }
+  sed "s|^FEEDBACK_INTAKE_GITHUB_REPO=\"[^\"]*\"\$|FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"|" "$f" >"${f}.new"
+  mv "${f}.new" "$f"
+  grep -qxF "FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"" "$f" || { echo "scratch_harness: the intake constant was not rewritten" >&2; return 1; }
   CONSENT="${H}/home/skills/harness-feedback/consent.sh"
 }
 
@@ -185,6 +188,31 @@ with_origin_remote() {
   [ "${#token}" -eq 64 ]
   [[ "$VIEW" != *"$token"* ]] || false
   [[ "$stderr" != *"$token"* ]] || false
+}
+
+# @verifies REQ-652: the view names the harness's real intake before anything is sent.
+@test "REQ-652: through the installed skill, github-issues shows the shipped intake as the destination and sends nothing" {
+  remote_transport
+  show_ok "Which intake will this reach?"
+  [[ "$VIEW" == *"Destination: github-issues github.com/pokerslice/harness-feedback"* ]] || false
+  [[ "$VIEW" == *"filed on the harness's public intake, as your own gh login"* ]] || false
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
+}
+
+# @verifies REQ-652: no transport reachable, no report lost.
+@test "REQ-652: with the intake constant emptied, the view names the bundle and a consented send keeps the report locally" {
+  scratch_harness ""
+  remote_transport
+  show_ok "No intake is pinned here."
+  [[ "$VIEW" == *"Destination: bundle local"* ]] || false
+  run --separate-stderr bash "$CONSENT" send "$ID"
+  [ "$status" -eq 1 ]
+  [ "$(jq -r .outcome <<<"$output")" = "bundled" ]
+  [ "$(jq -r .substituted <<<"$output")" = "true" ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 1 ]
+  grep -q 'No intake is pinned here.' "$(jq -r .location <<<"$output")"
 }
 
 @test "REQ-652: show shows the port's redaction note, so the Reporter sees the text changed" {

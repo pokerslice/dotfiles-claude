@@ -9,10 +9,12 @@
 # the origin salt and every config fixture live under $BATS_TEST_TMPDIR.
 #
 # The harness pins the public intake (github-issues.sh FEEDBACK_INTAKE_GITHUB_REPO)
-# and ships it EMPTY until AB#761. Tests that exercise a reachable intake run a
-# scratch copy of scripts/feedback with the constant set (pin_intake), which is
-# exactly the reviewed one-line change AB#761 will make; nothing a consuming
-# project or the environment controls can set it.
+# and ships it set (AB#761). Tests that send run a scratch copy of
+# scripts/feedback with the constant pointed at a stub intake (pin_intake), so
+# what gh is asked for is known to the stub; tests of the no-intake path run a
+# copy with it emptied (unpin_intake). Both rewrite the one assignment line,
+# whatever its value. Nothing a consuming project or the environment controls
+# can set it.
 #
 # WHAT MAKES THIS NON-VACUOUS:
 #   - The operation set, adapter hooks, declaration keys and the example report
@@ -100,22 +102,41 @@ cfg() {
   export FEEDBACK_CONFIG="${T}/feedback.env"
 }
 
+# set_intake <file> <owner/repo|""> — rewrite the one FEEDBACK_INTAKE_GITHUB_REPO
+# assignment of a scratch github-issues.sh, whatever its value, to <repo>.
+# Fails loudly unless there is exactly one such line and it now holds <repo>.
+set_intake() {
+  local f="$1" repo="$2" n
+  n="$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO="[^"]*"$' "$f" || true)"
+  [ "$n" -eq 1 ] || { echo "set_intake: ${n} FEEDBACK_INTAKE_GITHUB_REPO assignments in ${f}, expected 1" >&2; return 1; }
+  sed "s|^FEEDBACK_INTAKE_GITHUB_REPO=\"[^\"]*\"\$|FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"|" "$f" >"${f}.new"
+  mv "${f}.new" "$f"
+  grep -qxF "FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"" "$f" || { echo "set_intake: the constant was not rewritten" >&2; return 1; }
+}
+
 # pin_intake [<owner/repo>] — run a scratch copy of the port whose github-issues
-# intake constant is set (the reviewed change AB#761 makes). Sets PORT to it.
-# Fails loudly if the constant line is not found.
+# intake constant is <owner/repo> (default: the stub's acme/harness). Sets PORT.
 pin_intake() {
   local repo="${1:-acme/harness}" m
   m="${T}/pinned-${repo//\//-}"
   mkdir -p "${m}/scripts"
   cp -R "$FB" "${m}/scripts/feedback"
-  sed "s|^FEEDBACK_INTAKE_GITHUB_REPO=\"\"\$|FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"|" \
-    "${FB}/github-issues.sh" >"${m}/scripts/feedback/github-issues.sh"
-  if cmp -s "${FB}/github-issues.sh" "${m}/scripts/feedback/github-issues.sh"; then
-    echo "pin_intake: no empty FEEDBACK_INTAKE_GITHUB_REPO constant in github-issues.sh" >&2
-    return 1
-  fi
+  set_intake "${m}/scripts/feedback/github-issues.sh" "$repo" || return 1
   PORT="${m}/scripts/feedback/port.sh"
 }
+
+# unpin_intake — run a scratch copy of the port whose intake constant is empty:
+# the defensive no-intake path. Sets PORT.
+unpin_intake() {
+  local m="${T}/unpinned"
+  mkdir -p "${m}/scripts"
+  cp -R "$FB" "${m}/scripts/feedback"
+  set_intake "${m}/scripts/feedback/github-issues.sh" "" || return 1
+  PORT="${m}/scripts/feedback/port.sh"
+}
+
+# The intake the harness ships pinned (AB#761).
+SHIPPED_INTAKE="pokerslice/harness-feedback"
 
 # preview_ok <text> [extra args] — preview into $T/r.json; sets APPROVAL.
 preview_ok() {
@@ -991,12 +1012,33 @@ sources_allowed() {
 
 # --- feedback.env --------------------------------------------------------------
 
-@test "feedback port: the shipped template validates and selects only a transport" {
+# @verifies REQ-652: a project provisioned from the template declares the github-issues transport, and the port accepts it.
+@test "REQ-652: the shipped template validates, selects only a transport, and defaults to github-issues" {
   run bash "$PORT" validate_config "${REPO_ROOT}/templates/feedback.env.example"
   [ "$status" -eq 0 ]
-  [ "$output" = "ok: ${REPO_ROOT}/templates/feedback.env.example - transport=bundle" ]
+  [ "$output" = "ok: ${REPO_ROOT}/templates/feedback.env.example - transport=github-issues" ]
   run grep -cE '^[[:space:]]*[A-Za-z_]+=' "${REPO_ROOT}/templates/feedback.env.example"
   [ "$output" = "1" ]
+  # the comment no longer says there is no intake, and says what github-issues does
+  flat="$(tr '\n' ' ' <"${REPO_ROOT}/templates/feedback.env.example" | sed 's/ # / /g; s/  */ /g')"
+  [[ "$flat" != *"AB#761"* ]] || { echo "the template still cites AB#761" >&2; false; }
+  [[ "$flat" == *"PUBLIC issue"* ]] || false
+  [[ "$flat" == *"reporter's own stored gh login"* ]] || false
+  [[ "$flat" == *"preview names that destination before anything is sent"* ]] || false
+  [[ "$flat" == *"falls back to a local bundle"* ]] || false
+}
+
+# @verifies REQ-652: a report from a project provisioned from the template goes to the pinned intake, named before sending.
+@test "REQ-652: a feedback.env copied from the template previews to the shipped intake, and nothing is sent or written by preview" {
+  mkdir -p "${T}/consumer"
+  cp "${REPO_ROOT}/templates/feedback.env.example" "${T}/consumer/feedback.env"
+  export FEEDBACK_CONFIG="${T}/consumer/feedback.env"
+  preview_ok "Where does my report go?"
+  [ "$(jq -r .destination <<<"$output")" = "github-issues github.com/${SHIPPED_INTAKE}" ]
+  [ "$(jq -r .transport <<<"$output")" = "github-issues" ]
+  [[ "$stderr" == *"github.com/${SHIPPED_INTAKE}"* ]] || false
+  [ "$(gh_create_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
 }
 
 # @verifies REQ-652: the destination is the harness's; a project cannot choose it.
@@ -1169,13 +1211,31 @@ EOF
   [ "$(bundle_count)" -eq 0 ]
 }
 
-@test "feedback port: only the file configures the port; inherited environment values are ignored" {
+# @verifies REQ-652: the destination is the harness's; a project cannot choose it.
+@test "REQ-652: only the file configures the port; an inherited intake or FEEDBACK_GITHUB_ variable redirects nothing" {
   cfg FEEDBACK_TRANSPORT=bundle
   run env FEEDBACK_GITHUB_OWNER=evil FEEDBACK_GITHUB_REPO=elsewhere FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere bash "$PORT" validate_config
   [ "$status" -eq 0 ]
   [[ "$output" != *"evil"* ]] || false
-  # nor can the environment pin an intake: github-issues stays unavailable
+  # the shipped intake stays the destination, whatever the environment names
   cfg FEEDBACK_TRANSPORT=github-issues
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere FEEDBACK_GITHUB_OWNER=evil FEEDBACK_GITHUB_REPO=elsewhere \
+    bash "$PORT" preview --class bug --skill a --phase b --text x --out "${T}/r.json"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .destination <<<"$output")" = "github-issues github.com/${SHIPPED_INTAKE}" ]
+  [[ "$output$stderr" != *"evil"* ]] || false
+  # and a sent report goes to the pinned intake only
+  pin_intake
+  preview_ok "Where does this go?"
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere FEEDBACK_GITHUB_OWNER=evil FEEDBACK_GITHUB_REPO=elsewhere \
+    bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+  grep -q '^ARGV: <issue> <create> <--repo> <github.com/acme/harness> ' "$GH_LOG"
+  no_evil="$(grep -c 'evil' "$GH_LOG" || true)"
+  [ "$no_evil" -eq 0 ]
+  # nor can the environment pin an intake where the harness has none
+  unpin_intake
   run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere bash "$PORT" preview --class bug --skill a --phase b --text x --out "${T}/r.json"
   [ "$status" -eq 0 ]
   [ "$(jq -r .destination <<<"$output")" = "bundle local" ]
@@ -1223,19 +1283,38 @@ EOF
 }
 
 # @verifies REQ-652: the reporter is told plainly what to do with a bundle; no address is invented.
-@test "feedback port: bundle guidance states there is no public intake yet, names the file, invents no URL, and its command re-files the report" {
+@test "REQ-652: bundle guidance names the pinned intake, never a URL; with none pinned it says there is none" {
+  cfg FEEDBACK_TRANSPORT=bundle
+  preview_ok "Guide me."
+  run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
+  [ "$status" -eq 0 ]
+  path="$(jq -r .location <<<"$output")"
+  [[ "$stderr" == *"$path"* ]] || false
+  [[ "$stderr" == *"public intake (github-issues github.com/${SHIPPED_INTAKE})"* ]] || false
+  [[ "$stderr" != *"no public intake channel"* ]] || false
+  [[ "$stderr" != *"://"* ]] || { echo "guidance names a URL: ${stderr}"; false; }
+  # with the constant emptied, the guidance says there is no channel, and names no host
+  unpin_intake
+  preview_ok "Guide me again."
+  run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"no public intake channel for harness feedback yet"* ]] || false
+  [[ "$stderr" != *"://"* ]] || false
+  [[ "$stderr" != *"github.com"* ]] || false
+}
+
+# @verifies REQ-652: the reporter is told plainly what to do with a bundle; no address is invented.
+@test "feedback port: bundle guidance names the file, invents no URL, and its command re-files the report" {
   cfg FEEDBACK_TRANSPORT=bundle
   preview_ok "Guide me."
   original="$(cat "${T}/r.json")"
   run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
   [ "$status" -eq 0 ]
   path="$(jq -r .location <<<"$output")"
-  [[ "$stderr" == *"no public intake channel for harness feedback yet"* ]] || false
   [[ "$stderr" == *"$path"* ]] || false
   [[ "$stderr" == *"Keep this file."* ]] || false
   [[ "$stderr" == *"preview --from-bundle"* ]] || false
   [[ "$stderr" != *"://"* ]] || { echo "guidance names a URL: ${stderr}"; false; }
-  [[ "$stderr" != *"github.com"* ]] || false
   # the printed command works: it rebuilds the same report for a fresh approval
   run --separate-stderr bash "$PORT" preview --from-bundle "$path" --out "${T}/again.json"
   [ "$status" -eq 0 ]
@@ -1249,13 +1328,28 @@ EOF
   [ "$status" -eq 64 ]
 }
 
+# @verifies REQ-652: the harness ships its public intake pinned, to exactly one valid owner/repo.
+@test "REQ-652: the shipped intake constant is exactly pokerslice/harness-feedback and passes _fb_intake_repo" {
+  [ "$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO=' "${FB}/github-issues.sh")" -eq 1 ]
+  grep -qxF "FEEDBACK_INTAKE_GITHUB_REPO=\"${SHIPPED_INTAKE}\"" "${FB}/github-issues.sh"
+  # the validated accessor accepts it, and an inherited variable of its name changes nothing
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere \
+    bash -c 'source "$1"; _fb_intake_repo' _ "${FB}/github-issues.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$SHIPPED_INTAKE" ]
+  run --separate-stderr bash -c 'source "$1"; _feedback_adapter_destination' _ "${FB}/github-issues.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "github.com/${SHIPPED_INTAKE}" ]
+}
+
 # @verifies REQ-652: with no public intake, github-issues is honestly unavailable and the report is preserved.
-@test "feedback port: as shipped (no intake pinned) github-issues resolves to the bundle at preview, and submit preserves the report locally" {
+@test "REQ-652: with the intake constant emptied, github-issues resolves to the bundle at preview, and submit preserves the report locally" {
+  unpin_intake
   cfg FEEDBACK_TRANSPORT=github-issues
-  preview_ok "Nowhere to file yet."
+  preview_ok "Nowhere to file."
   [ "$(jq -r .destination <<<"$output")" = "bundle local" ]
   [ "$(jq -r .requested <<<"$output")" = "github-issues" ]
-  [[ "$stderr" == *"no public intake repository yet (AB#761)"* ]] || false
+  [[ "$stderr" == *"no public intake repository pinned (no-intake)"* ]] || false
   run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
   [ "$status" -eq 1 ]
   [ "$(jq -r .outcome <<<"$output")" = "bundled" ]

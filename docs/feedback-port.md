@@ -24,8 +24,12 @@ Ships:
   with the sanitizer.
 - Two transports: `bundle` (a local file, the always-works floor) and
   `github-issues` (the harness's public intake, filed as the reporter).
-- `templates/feedback.env.example`, plus the onboarding step that provisions
-  `feedback.env` (`home/skills/onboard-project/SKILL.md`, step 6).
+- `templates/feedback.env.example` (it selects `github-issues`), plus the
+  onboarding step that provisions `feedback.env`
+  (`home/skills/onboard-project/SKILL.md`, step 6).
+- `templates/feedback-intake/`: the intake repository's issue configuration
+  and triage labels, which the maintainer applies by hand (see
+  [Intake repository setup](#intake-repository-setup)).
 - The `/harness-feedback` skill (`home/skills/harness-feedback/`), the calling
   skill: its `consent.sh` is the consent gate in front of `submit` (see
   [What the approval binds](#what-the-approval-binds-and-what-it-does-not)).
@@ -33,14 +37,15 @@ Ships:
   bridge, and the intake triage pass of `/refine`
   (`home/skills/refine/SKILL.md` § 5). See [The intake bridge](#the-intake-bridge-maintainer-side).
 
-Does **not** ship (tracked separately; nothing here claims them):
+Does **not** ship (nothing here claims it):
 
-- the public intake repository itself: AB#761. Until it exists the intake
-  constant is empty, `github-issues` is unavailable, every report is kept
-  as a local bundle (see [Destination](#destination-pinned-by-the-harness)),
-  and the bridge has nothing to read;
 - projection of `scripts/feedback/` into `~/.claude/`. The port runs from the
   harness checkout.
+
+The intake repository itself is not in this repository: creating, configuring
+and moderating it is the maintainer's job
+([Intake repository setup](#intake-repository-setup)). The harness only names
+it, and no agent creates it or edits its settings.
 
 ## Contract version
 
@@ -215,10 +220,19 @@ adapter is sourced, so an inherited variable of that name has no effect. Within
 the [trust assumptions](#trust-assumptions): an environment that runs code of
 its own can do anything the reporter can.
 
-**The constant is empty** until the public intake repository exists (AB#761).
-While it is, `github-issues` is unavailable: preview says so and resolves the
-destination to `bundle local`, and submit preserves the report as a bundle
-(`outcome: bundled`, `requested: github-issues`, `substituted: true`, exit `1`).
+**The pinned intake is `pokerslice/harness-feedback`** on `github.com`
+(AB#761). A report sent with `github-issues` becomes a **public** issue there,
+opened as the reporter's own `gh` login. Preview names that destination
+(`github-issues github.com/pokerslice/harness-feedback`) before anything is
+sent, and the approval token is bound to it.
+
+The adapter still treats an empty constant as "no intake" (a defensive path; the
+harness does not ship it that way): `github-issues` is then unavailable,
+preview says so and resolves the destination to `bundle local`, and submit
+preserves the report as a bundle (`outcome: bundled`, `requested:
+github-issues`, `substituted: true`, exit `1`). The reason it gives carries the
+stable token `(no-intake)`, which the bridge matches to tell "no intake" from a
+malformed constant; the two change together.
 
 ## Report schema
 
@@ -576,8 +590,9 @@ address the harness does not have:
 
 - that the report was **not** sent, and the path of the file;
 - to keep the file;
-- that there is no public intake channel for harness feedback yet (or, once
-  there is one, that it could not be reached now);
+- that it can be filed on the harness's public intake, naming it (`github-issues
+  github.com/<owner>/<repo>`, never a URL), once that is reachable; with no
+  intake pinned, that there is no public intake channel yet;
 - the exact commands that file it once a channel exists: `preview
   --from-bundle <file> --out <file>.json`, then `submit` with the approval that
   preview prints. Filing later is a new approval for the destination that
@@ -607,6 +622,11 @@ never to prompt. There is no harness-shipped token, so a report is filed as the 
 who approved it, or not at all. It is PERFORMED only when gh exits `0` **and**
 returns an issue URL.
 
+The issue is **public**: anyone can read it. It is filed with `gh issue
+create`, which bypasses the intake's issue templates, and **with no label**:
+the transport applies none, and a reporter without triage rights on the intake
+could not apply one. Classes are labelled by the maintainer at triage.
+
 Preflight fails when there is no intake, `gh` is not installed, or
 `gh auth status --hostname github.com` fails. A preflight failure or a failed
 create makes the port **fall back to `bundle`**: the report is preserved, the
@@ -614,6 +634,50 @@ reporter is told the path and how to file it later, and the outcome is DECLINED
 (`1`, `outcome: bundled`, `substituted: true`). A create that exits `0` but
 returns no URL also falls back, with a warning to check the intake before
 filing the bundle, since the issue may exist.
+
+## Intake repository setup
+
+The intake is an ordinary public GitHub repository that the maintainer owns.
+Nothing in the harness creates or configures it, and an agent never runs
+`gh repo create` or changes its settings: this is an operator checklist.
+`templates/feedback-intake/` versions the parts that can be files.
+
+- [ ] **Public**, so any signed-in GitHub account can open an issue (the
+  transport files as the reporter, with no harness credential).
+- [ ] **Issues on.** Wiki, Projects and Discussions **off**: the intake takes
+  reports and nothing else.
+- [ ] **Blank issues off, and the template applied**: copy
+  `templates/feedback-intake/.github/` into the repository root. Its
+  `ISSUE_TEMPLATE/config.yml` sets `blank_issues_enabled: false`, and
+  `ISSUE_TEMPLATE/saved-report.md` is the one form: it tells a reporter who
+  has a saved bundle but no `gh` to paste the bundle's body **verbatim**, from
+  the `<!-- harness-feedback/1 -->` line on, so the bridge parses it as
+  `harness-feedback/1` (a body in any other shape is still imported,
+  `unparsed`). This governs the web form only: `github-issues` uses `gh issue
+  create`, which bypasses templates.
+- [ ] **Labels created** from `templates/feedback-intake/labels.json`: one
+  `class:<class>` label per class `report-schema.jq` accepts (the suite fails
+  when the two differ). They are for the maintainer's manual triage; neither
+  the transport nor the bridge applies or reads them. For example:
+
+  ```sh
+  jq -r '.[] | [.name, .color, .description] | @tsv' templates/feedback-intake/labels.json |
+    while IFS=$'\t' read -r name color desc; do
+      gh label create "$name" --color "$color" --description "$desc" --force --repo <owner>/<repo>
+    done
+  ```
+
+- [ ] **Interaction limits when there is abuse.** GitHub's repository
+  interaction limits (Settings, Moderation) restrict who can open issues for a
+  fixed period. They **expire**, so re-apply them for as long as the abuse
+  lasts. While one is active, reporters it excludes fall back to a local
+  bundle, as for any failed create.
+
+A flood of issues cannot flood the board: the bridge is bounded per run
+(`_BR_LIST_MAX` open issues considered, oldest first, and `_BR_IMPORT_MAX`
+creates attempted; see **Bounded** under
+[The intake bridge](#the-intake-bridge-maintainer-side)), and nothing it
+imports is ready before triage.
 
 ## The intake bridge (maintainer side)
 
@@ -642,9 +706,10 @@ Against a live board:
 
 - **One source.** The intake is the [pinned constant](#destination-pinned-by-the-harness),
   read through `github-issues.sh`'s validated accessor. The bridge takes no
-  option, config key or variable that names another. While the constant is
-  empty it prints `bridge: no intake repository yet (AB#761); nothing imported.`,
-  calls neither `gh` nor the board, and exits `0`.
+  option, config key or variable that names another. Were the constant empty
+  (the defensive path above), it prints
+  `bridge: no intake repository is pinned; nothing imported.`, calls neither
+  `gh` nor the board, and exits `0`.
 - **Read-only on the intake.** `gh issue list` and `gh issue view` only, through
   the adapter's own `gh` wrapper (token variables removed, host pinned to
   `github.com`, the stored login). It never comments on, labels, edits or
@@ -769,7 +834,7 @@ Against a live board:
 
 | Exit | Meaning |
 |---|---|
-| `0` | Done: the issues not yet on the board were imported (possibly none), or there is no intake yet. |
+| `0` | Done: the issues not yet on the board were imported (possibly none), or no intake is pinned. |
 | `1` | Dry run (`BOARD_DRY_RUN` set in the environment or `board.env`, any value but `0`): what would be imported is listed; nothing was created. The bridge honours it whatever the adapter does with it, but it still needs a real `list_items` answer to know what is already imported: on `mock`, and on `azuredevops` with a credential (by the adapter's code; not exercised live: AB#817). On a `github` board the adapter answers `list_items` with a stub in that mode, so a dry run there **fails (exit `3`)**; so does one on `azuredevops` with no credential. |
 | `3` | FAILED: a STOP (nothing, or nothing more, was created; what was is listed) or a SKIP (the issues named on stderr were not imported; the others were). A re-run skips what was imported and retries the rest. |
 | `64` | Any argument (the bridge takes none but `--help`). |
@@ -805,8 +870,10 @@ PATH="<dir holding a bash -> /bin/bash link>:$PATH" bats tests/harness/feedback-
 ```
 
 Offline and credential-free: `gh` is a stub on `PATH`, and bundles, salt and
-config go under `$BATS_TEST_TMPDIR`. Tests that need a reachable intake run a
-scratch copy of `scripts/feedback/` with the intake constant set, which is the
-one-line, reviewed change AB#761 makes. The bash 3.2 end-to-end test needs
+config go under `$BATS_TEST_TMPDIR`. Tests that send run a scratch copy of
+`scripts/feedback/` with the intake constant pointed at the stub's
+`acme/harness`, and the no-intake path runs one with it emptied; both rewrite
+the one assignment line whatever its value. A test pins the shipped value
+itself to `pokerslice/harness-feedback`. The bash 3.2 end-to-end test needs
 `/bin/bash` to be bash 3.x (macOS); elsewhere it is skipped and says so on the
 TAP stream.

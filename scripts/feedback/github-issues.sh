@@ -41,12 +41,13 @@
 #
 # Sourced by the port in a subshell; defines the contract hooks only.
 
-# The harness's public intake: <owner>/<repo> on github.com. EMPTY until the
-# public intake repository exists (AB#761). While it is empty this transport is
-# unavailable, and the port preserves every report as a local bundle and says
-# so. Setting it is a reviewed change to the harness, never a per-project
-# setting.
-FEEDBACK_INTAKE_GITHUB_REPO=""
+# The harness's public intake: <owner>/<repo> on github.com. A report filed
+# here is a PUBLIC issue, opened as the reporter's own gh login. Changing it is
+# a reviewed change to the harness, never a per-project setting. Creating,
+# configuring and moderating that repository is the maintainer's job
+# (docs/feedback-port.md § Intake repository setup); nothing here touches it
+# beyond `gh issue create`.
+FEEDBACK_INTAKE_GITHUB_REPO="pokerslice/harness-feedback"
 
 # _fb_gh <args> — gh as the reporter's stored login, pinned to github.com.
 _fb_gh() {
@@ -56,11 +57,15 @@ _fb_gh() {
 }
 
 # _fb_intake_repo — the pinned intake, validated. 1 (reason on stdout) when
-# there is none or it is malformed.
+# there is none or it is malformed. The empty branch is defensive: the harness
+# ships a pinned intake, but a build that unpins it must still fail closed. Its
+# reason carries the stable token "(no-intake)", which the maintainer-side
+# intake importer matches to tell "no intake" from a broken constant; change
+# both together (docs/feedback-port.md § Destination).
 _fb_intake_repo() {
   local re='^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$'
   if [ -z "$FEEDBACK_INTAKE_GITHUB_REPO" ]; then
-    printf 'the harness has no public intake repository yet (AB#761)\n'
+    printf 'the harness has no public intake repository pinned (no-intake)\n'
     return 1
   fi
   if ! [[ "$FEEDBACK_INTAKE_GITHUB_REPO" =~ $re ]]; then
