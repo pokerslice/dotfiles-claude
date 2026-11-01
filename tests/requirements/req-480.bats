@@ -359,6 +359,36 @@ agent_runs_as() {
 }
 
 # @verifies REQ-871
+@test "REQ-871: a commit in a feature worktree named through a literal assignment is allowed — message from a command substitution" {
+  mk_session_and_worktree
+  local nl=$'\n'
+  # A command substitution in a git argument runs in a subshell and cannot
+  # change WT, so it does not end the lookup for the commands after it.
+  for cmd in \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m \"\$(cat <<'EOF'${nl}fix(x): y (AB#870)${nl}${nl}it's a body: #1 <b>${nl}EOF${nl})\" && git -C \"\$WT\" push -u origin HEAD" \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m \"fix(x): \$(date +%s) done\" && git -C \"\$WT\" push" \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m \"\`date\`\" && git -C \"\$WT\" push" \
+    "MSG=\"\$(date)\"; WT=$ITEM_WT; git -C \"\$WT\" commit -m \"\$MSG\""
+  do
+    run agent_session_runs "$SESSION" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allow for: $cmd (got $status: $output)"; return 1; }
+  done
+}
+
+# @verifies REQ-871
+@test "REQ-871: a commit in a feature worktree named through a literal assignment is allowed — quoted operator in the message" {
+  mk_session_and_worktree
+  for cmd in \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m \";\"" \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m \";\" && git -C \"\$WT\" push" \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m \"&&\" -m \| && git -C \"\$WT\" push"
+  do
+    run agent_session_runs "$SESSION" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allow for: $cmd (got $status: $output)"; return 1; }
+  done
+}
+
+# @verifies REQ-871
 @test "REQ-871: the same shape aimed at the default branch is refused and recorded as a denial" {
   mk_session_and_worktree
   LOG="$HOME/.claude/gate-log.jsonl"
