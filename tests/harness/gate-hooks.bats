@@ -754,6 +754,119 @@ log_lines() {
   fi
 }
 
+# --- REQ-871: git -C "$VAR" resolved against a literal earlier assignment ----
+#
+# The guard looks a `-C "$NAME"` up against a plain NAME=/absolute/path made
+# earlier on the line; it never expands anything. These fixtures pin every way
+# that lookup could name a directory the shell would NOT be in when git runs.
+# Each one is a commit the guard would wrongly ALLOW if it resolved: the
+# session's checkout ($R) is on its default branch, the assigned path ($F) is a
+# feature worktree, and when the assignment has not happened `git -C ""` commits
+# in the cwd — on the default branch.
+
+mk_wt_fixture() {
+  R="$WORK/session"
+  mkrepo_default "$R" trunk
+  F="$WORK/item-wt"
+  git -C "$R" worktree add -q -b fix/item "$F"
+}
+
+# expect_refused <command>... — every command is denied from $R.
+expect_refused() {
+  local c
+  for c in "$@"; do
+    run guard "$R" "$c"
+    [ "$status" -eq 2 ] || { echo "expected refusal for: $c (got $status: $output)"; return 1; }
+  done
+}
+
+# @verifies REQ-871
+@test "REQ-871: positive control — the literal-assignment shape resolves, in both directions" {
+  mk_wt_fixture
+
+  run guard "$R" "WT=$F; git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 0 ]
+  # From a cwd on a feature branch, a resolved target on the default branch is
+  # refused, where falling back to the cwd would have allowed it.
+  run guard "$F" "M=$R; git -C \"\$M\" push"
+  [ "$status" -eq 2 ]
+  run guard "$F" "M=$R && git -C \${M} commit -m x"
+  [ "$status" -eq 2 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: an assignment that may not run, or runs in a subshell, does not resolve" {
+  mk_wt_fixture
+  expect_refused \
+    "false && WT=$F; git -C \"\$WT\" commit -m x" \
+    "true || WT=$F; git -C \"\$WT\" commit -m x" \
+    "false &&"$'\n'"WT=$F"$'\n'"git -C \"\$WT\" commit -m x" \
+    "WT=$F || true; git -C \"\$WT\" commit -m x" \
+    "WT=$F | cat; git -C \"\$WT\" commit -m x" \
+    "WT=$F & git -C \"\$WT\" commit -m x" \
+    "env WT=$F git -C \"\$WT\" commit -m x"
+}
+
+# @verifies REQ-871
+@test "REQ-871: an assignment inside structure the token stream cannot follow does not resolve" {
+  mk_wt_fixture
+  expect_refused \
+    "(WT=$F); git -C \"\$WT\" commit -m x" \
+    "("$'\n'"WT=$F"$'\n'")"$'\n'"git -C \"\$WT\" commit -m x" \
+    "if false; then"$'\n'"WT=$F"$'\n'"fi"$'\n'"git -C \"\$WT\" commit -m x" \
+    "for x in 1; do :; done; WT=$F; git -C \"\$WT\" commit -m x" \
+    "f() {"$'\n'"WT=$F"$'\n'"}"$'\n'"git -C \"\$WT\" commit -m x" \
+    "cat <<EOF"$'\n'"WT=$F"$'\n'"EOF"$'\n'"git -C \"\$WT\" commit -m x" \
+    "X=\$("$'\n'"WT=$F"$'\n'")"$'\n'"git -C \"\$WT\" commit -m x" \
+    "diff <("$'\n'"WT=$F"$'\n'") x"$'\n'"git -C \"\$WT\" commit -m x" \
+    "# note; WT=$F"$'\n'"git -C \"\$WT\" commit -m x" \
+    "{ WT=$F; }; git -C \"\$WT\" commit -m x"
+}
+
+# @verifies REQ-871
+@test "REQ-871: a name the line could have changed since its assignment does not resolve" {
+  mk_wt_fixture
+  expect_refused \
+    "WT=$F; unset WT; git -C \"\$WT\" commit -m x" \
+    "WT=$F; read WT </dev/null; git -C \"\$WT\" commit -m x" \
+    "WT=$F; printf -v WT %s ''; git -C \"\$WT\" commit -m x" \
+    "WT=$F; export WT=; git -C \"\$WT\" commit -m x" \
+    "WT=$F; eval 'unset WT'; git -C \"\$WT\" commit -m x" \
+    "WT=$F; . ./env.sh; git -C \"\$WT\" commit -m x" \
+    "WT=$F; false && WT=$R; git -C \"\$WT\" commit -m x" \
+    "WT=$F; WT=\$(pwd); git -C \"\$WT\" commit -m x" \
+    "IFS=/; WT=$F; git -C \$WT commit -m x" \
+    "PWD=$F; cd $R; git -C \"\$PWD\" commit -m x" \
+    "_=$F; git -C \"\$_\" commit -m x"
+}
+
+# @verifies REQ-871
+@test "REQ-871: only a real assignment and a real expansion resolve, whatever the quote removal hides" {
+  mk_wt_fixture
+  expect_refused \
+    "'WT'=$F; git -C \"\$WT\" commit -m x" \
+    "\"WT\"=$F; git -C \"\$WT\" commit -m x" \
+    "WT=$F; git -C '\$WT' commit -m x" \
+    "WT=$F; git -C \\\$WT commit -m x" \
+    "WT=$F; git -C \"\$\"WT commit -m x" \
+    "echo \";\" WT=$F; git -C \"\$WT\" commit -m x" \
+    "echo \\; WT=$F; git -C \"\$WT\" commit -m x" \
+    "WT=$F; git -C \"\${WT:-$F}\" commit -m x" \
+    "WT=$F; git -C \"\$WT/\" commit -m x"
+}
+
+# @verifies REQ-871
+@test "REQ-871: only a plain absolute path with no expansion in it is taken as the value" {
+  mk_wt_fixture
+  ln -s "$F" "$WORK/link to wt"
+  expect_refused \
+    "WT=\"$WORK/link to wt\"; git -C \"\$WT\" commit -m x" \
+    "WT=$F/\$X; git -C \"\$WT\" commit -m x" \
+    "WT=~/x:$F; git -C \"\$WT\" commit -m x" \
+    "WT=$WORK/item-w?; git -C \"\$WT\" commit -m x" \
+    "WT=$WORK/item-w*; git -C \"\$WT\" commit -m x"
+}
+
 # --- SessionStart advisories ------------------------------------------------
 
 @test "session-context exits 0 and stays silent outside a git repository" {

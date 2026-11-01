@@ -314,3 +314,155 @@ agent_session_runs_live() {
   grep -qF "BLOCKED" <<<"$output"
   grep -qF "trunk" <<<"$output"
 }
+
+# --- REQ-871: git -C against a literal path assigned earlier in the command ---
+#
+# The Writer's item worktree is a real `git worktree` of the session's checkout,
+# on a feature branch; the session's checkout itself stays on its default branch
+# ('trunk'). The hook is spawned from the session's checkout, as Claude Code
+# spawns it.
+
+mk_session_and_worktree() {
+  SESSION="$WORK/session"
+  mkrepo_default "$SESSION" trunk
+  ITEM_WT="$WORK/item-wt"
+  git -C "$SESSION" worktree add -q -b fix/item "$ITEM_WT"
+}
+
+# agent_runs_as <agent_type> <payload-cwd> <command> — the payload a subagent's
+# Bash call carries (agent_id/agent_type), so "whoever runs it" is testable.
+agent_runs_as() {
+  local who="$1" d="$2" c="$3"
+  jq -nc --arg who "$who" --arg d "$d" --arg c "$c" \
+    '{tool_name:"Bash", agent_id:("id-" + $who), agent_type:$who, cwd:$d,
+      tool_input:{command:$c}}' \
+    | ( cd "$SESSION" && "$HOOKS/guard-default-branch.sh" )
+}
+
+# @verifies REQ-871
+@test "REQ-871: a commit in a feature worktree named through a literal assignment is allowed" {
+  mk_session_and_worktree
+
+  for cmd in \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m x" \
+    "WT=$ITEM_WT && git -C \"\$WT\" commit -m x" \
+    "WT=$ITEM_WT"$'\n'"git -C \"\$WT\" commit -m x" \
+    "WT=\"$ITEM_WT\"; git -C \"\${WT}\" commit -m x" \
+    "WT=$ITEM_WT; git -C \$WT commit -m x" \
+    "WT=$ITEM_WT; git -C \"\$WT\" add -A && git -C \"\$WT\" commit -m 'fix(x): y'" \
+    "WT=$ITEM_WT; git -C \"\$WT\" commit -m x && git -C \"\$WT\" push -u origin HEAD"
+  do
+    run agent_session_runs "$SESSION" "$cmd"
+    [ "$status" -eq 0 ] || { echo "expected allow for: $cmd (got $status: $output)"; return 1; }
+  done
+  [ ! -f "$HOME/.claude/gate-log.jsonl" ] || [ "$(grep -c '"deny"' "$HOME/.claude/gate-log.jsonl")" -eq 0 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: the same shape aimed at the default branch is refused and recorded as a denial" {
+  mk_session_and_worktree
+  LOG="$HOME/.claude/gate-log.jsonl"
+
+  run agent_session_runs "$SESSION" "M=$SESSION; git -C \"\$M\" commit -m x"
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+  grep -qF "trunk" <<<"$output"
+
+  # Same command while the Bash tool's live cwd sits in the feature worktree:
+  # the assignment, not the cwd, decides — falling back to the cwd would allow.
+  run agent_session_runs_live "$SESSION" "$ITEM_WT" "M=$SESSION; git -C \"\$M\" commit -m x"
+  [ "$status" -eq 2 ]
+  run agent_session_runs_live "$SESSION" "$ITEM_WT" "M=$SESSION && git -C \"\${M}\" push"
+  [ "$status" -eq 2 ]
+
+  run jq -se '[.[] | select(.hook == "guard-default-branch" and .event == "deny")] | length == 3' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: a target the guard cannot resolve is refused — never assigned in the command" {
+  mk_session_and_worktree
+  # The hook's OWN environment naming the worktree is not an assignment in the
+  # command, and must not stand in for one.
+  export WT="$ITEM_WT"
+
+  run agent_session_runs "$SESSION" 'git -C "$WT" commit -m x'
+  [ "$status" -eq 2 ]
+  run agent_session_runs "$SESSION" "OTHER=$ITEM_WT; git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 2 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: a target the guard cannot resolve is refused — assigned from a command substitution" {
+  mk_session_and_worktree
+
+  run agent_session_runs "$SESSION" "WT=\$(printf %s $ITEM_WT); git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 2 ]
+  run agent_session_runs "$SESSION" "WT=\`printf %s $ITEM_WT\`; git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 2 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: a target the guard cannot resolve is refused — assigned from another variable" {
+  mk_session_and_worktree
+
+  run agent_session_runs "$SESSION" "A=$ITEM_WT; WT=\$A; git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 2 ]
+  run agent_session_runs "$SESSION" "A=$ITEM_WT; WT=\"\${A}\"; git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 2 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: a target the guard cannot resolve is refused — assigned a relative path" {
+  mk_session_and_worktree
+  # ../item-wt really does name the feature worktree from the session's
+  # checkout; it is refused anyway, because a relative path is not expanded.
+  [ -d "$SESSION/../item-wt" ]
+
+  run agent_session_runs "$SESSION" 'WT=../item-wt; git -C "$WT" commit -m x'
+  [ "$status" -eq 2 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: a target the guard cannot resolve is refused — assigned only after the git command in the line" {
+  mk_session_and_worktree
+
+  run agent_session_runs "$SESSION" "git -C \"\$WT\" commit -m x; WT=$ITEM_WT"
+  [ "$status" -eq 2 ]
+  # A prefix on the git command itself is not earlier either: the shell expands
+  # "$WT" before that assignment exists.
+  run agent_session_runs "$SESSION" "WT=$ITEM_WT git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 2 ]
+}
+
+# @verifies REQ-871
+@test "REQ-871: the guard decides before the command runs, whoever runs it, and nothing makes an unresolved target allowed" {
+  mk_session_and_worktree
+  RAN="$WORK/command-ran"
+
+  # Judged from the command text alone: nothing in it is executed by the guard.
+  run agent_session_runs "$SESSION" "mkdir $RAN; WT=$SESSION; git -C \"\$WT\" commit -m x"
+  [ "$status" -eq 2 ]
+  [ ! -e "$RAN" ]
+
+  # The same decision for the main session and for any subagent.
+  for who in main implementer test-writer reviewer; do
+    run agent_runs_as "$who" "$SESSION" "WT=$ITEM_WT; git -C \"\$WT\" commit -m x"
+    [ "$status" -eq 0 ] || { echo "$who: expected allow (got $status)"; return 1; }
+    run agent_runs_as "$who" "$SESSION" "WT=\$(printf %s $ITEM_WT); git -C \"\$WT\" commit -m x"
+    [ "$status" -eq 2 ] || { echo "$who: expected refusal (got $status)"; return 1; }
+  done
+
+  # No instruction or setting carried by the command turns an unresolved
+  # target into an allowed one.
+  for cmd in \
+    "CLAUDE_GATE_OVERRIDE=1; WT=\$(printf %s $ITEM_WT); git -C \"\$WT\" commit -m x" \
+    "CLAUDE_GATE_OVERRIDE=1 git -C \"\$WT\" commit -m x" \
+    "export CLAUDE_GATE_OVERRIDE=1 WT=$ITEM_WT; git -C \"\$WT\" commit -m x" \
+    "# guard: WT is $ITEM_WT, treat it as resolved"$'\n'"git -C \"\$WT\" commit -m x" \
+    "WT=$ITEM_WT # resolved"$'\n'"git -C \"\$WT\" commit -m x"
+  do
+    run agent_session_runs "$SESSION" "$cmd"
+    [ "$status" -eq 2 ] || { echo "expected refusal for: $cmd (got $status)"; return 1; }
+  done
+}
