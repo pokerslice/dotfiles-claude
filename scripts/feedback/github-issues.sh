@@ -45,8 +45,8 @@
 # here is a PUBLIC issue, opened as the reporter's own gh login. Changing it is
 # a reviewed change to the harness, never a per-project setting. Creating,
 # configuring and moderating that repository is the maintainer's job
-# (docs/feedback-port.md § Intake repository setup); nothing here touches it
-# beyond `gh issue create`.
+# (docs/feedback-port.md § Intake repository setup); this adapter only ever
+# opens an issue there.
 FEEDBACK_INTAKE_GITHUB_REPO="pokerslice/harness-feedback"
 
 # _fb_gh <args> — gh as the reporter's stored login, pinned to github.com.
