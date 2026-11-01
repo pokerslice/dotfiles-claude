@@ -488,7 +488,9 @@ sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact a
 @test "REQ-383: AB664 the allowlist artifact gate fails on a missing, malformed, wrong-schema, unsafe or repeated entry, and on an unprotected artifact" {
   sal_fixture
   run_in_fx "$BATS_FILE_TMPDIR/sal-seam.sh"
-  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] && grep -qxF "$(sal_ok_line 0)" <<<"$output" \
+  # 1 = "synced": the fixture copies the SHIPPED artifact, so this pin moves
+  # with it (operator decision 2026-11-01, AB#664) — as does test 16's.
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] && grep -qxF "$(sal_ok_line 1)" <<<"$output" \
     && grep -qxF "ok:   .claude/gate.json protects $ALLOW_REL" <<<"$output" \
     || { echo "$output" >&2; return 1; }
 
@@ -555,7 +557,9 @@ sal_ok_line() { printf 'ok:   %s is a well-formed skills-allowlist/v1 artifact a
   ! grep -q '^FAIL' <<<"$output"
   local sect
   sect="$(S="== ${SAL_GATE} ==" awk '$0 == ENVIRON["S"] { p = 1; next } p && /^== / { exit } p' <<<"$output")"
-  grep -qxF "$(sal_ok_line 0)" <<<"$sect"
+  # The count is pinned on purpose: growing the shipped allowlist must touch
+  # this test too. 1 = "synced" (operator decision 2026-11-01, AB#664).
+  grep -qxF "$(sal_ok_line 1)" <<<"$sect"
   grep -qxF "ok:   .claude/gate.json protects $ALLOW_REL" <<<"$sect"
   jq -e '.protected | index("scripts/skills-allowlist.json")' "$REPO_ROOT/.claude/gate.json" >/dev/null
 }
