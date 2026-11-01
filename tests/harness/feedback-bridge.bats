@@ -75,6 +75,7 @@ setup() { bridge_setup; }
   f="${HROOT}/scripts/feedback/github-issues.sh"
   orig="$(cat "$f")"
   # an outside file reached through "..", with a decoy assignment the rewrite would match
+  # DEFERRED: AB#877 (cleanup is inline, not unconditional)
   outside="$(mktemp -d "${BATS_TEST_TMPDIR}/../intake-guard.XXXXXX")"
   mkdir -p "${outside}/scripts/feedback"
   echo 'FEEDBACK_INTAKE_GITHUB_REPO="keep/me"' >"${outside}/scripts/feedback/github-issues.sh"

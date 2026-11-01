@@ -24,6 +24,7 @@ set_intake_constant() {
 '
   root="$(cd "${BATS_TEST_TMPDIR:?set_intake_constant runs only under bats}" && pwd -P)" || return 1
   dir="$(cd "$(dirname "$f")" 2>/dev/null && pwd -P)" || dir=""
+  # DEFERRED: AB#877 (guard refuses a file directly in BATS_TEST_TMPDIR; consider mktemp for the .new write)
   case "$dir" in
     "$root"/*) ;;
     *) echo "${who}: refusing to rewrite ${f}: not a scratch copy under \$BATS_TEST_TMPDIR" >&2; return 1 ;;

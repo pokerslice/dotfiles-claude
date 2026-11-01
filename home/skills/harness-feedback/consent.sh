@@ -254,6 +254,7 @@ _hf_explain() {
   case "$2" in
     local) printf 'saved as a file on this machine; nothing is sent over the network' ;;
     remote)
+      # DEFERRED: AB#877 (edit-history wording overstates permanence)
       if [ "$1" = "github-issues" ]; then
         printf "PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public"
       else

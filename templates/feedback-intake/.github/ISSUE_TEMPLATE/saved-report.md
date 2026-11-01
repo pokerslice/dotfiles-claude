@@ -12,6 +12,7 @@ not need this form. Ask the `/harness-feedback` skill to file the saved file
 again: it shows you the report, its origin and this public destination before
 anything is sent, and asks you first. Filing by hand skips that.
 
+<!-- DEFERRED: AB#877 (two sentences here are not pinned by a test) -->
 Check the origin first. The body's `- **Origin:**` line says whether the report
 names the repository it came from. You may have chosen that when the report was
 only being saved on your machine; filed here, it is public. Do not edit it out

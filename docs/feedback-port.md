@@ -220,6 +220,7 @@ adapter is sourced, so an inherited variable of that name has no effect. Within
 the [trust assumptions](#trust-assumptions): an environment that runs code of
 its own can do anything the reporter can.
 
+<!-- DEFERRED: AB#877 (edit-history wording overstates permanence) -->
 **The pinned intake is `pokerslice/harness-feedback`** on `github.com`
 (AB#761). A report sent with `github-issues` becomes a **public** issue there,
 opened as the reporter's own `gh` login. Preview names that destination
@@ -693,6 +694,7 @@ Nothing in the harness creates or configures it, and an agent never runs
   fixed period. They **expire**, so re-apply them for as long as the abuse
   lasts. While one is active, reporters it excludes fall back to a local
   bundle, as for any failed create.
+<!-- DEFERRED: AB#877 (not every dry-run exit 3 is the AB#817 gap) -->
 - [ ] **Verified end to end, once it exists.** File one test report through
   `/harness-feedback` with `FEEDBACK_TRANSPORT=github-issues` and confirm the
   issue appears on the intake; then run `BOARD_DRY_RUN=1 bash
