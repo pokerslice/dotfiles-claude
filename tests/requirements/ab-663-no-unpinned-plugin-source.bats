@@ -21,15 +21,17 @@
 # home/settings.base.json, settings.json and settings.example.json and fails on
 # any top-level key outside its allowlist (enabledPlugins,
 # extraKnownMarketplaces, its alias additionalMarketplaces and env included),
-# on syncClaudeAiPlugins absent or not literally false, and on
-# permissions.additionalDirectories.
+# on syncClaudeAiPlugins absent or not literally false, on
+# permissions.additionalDirectories, and on a permissions value that is not an
+# object.
 #
 # Tests named `REQ-383: ...` demonstrate the refusal of a floating plugin or
-# marketplace channel (the alias, env, claude.ai-sync and added-directory
-# routes count) and the full run. The others, named without the prefix so that
-# record-verification.sh does not count them as REQ-383 evidence, are the seam
-# controls, the generic allowlist refusal and the fail-closed hardening that
-# keeps the refusal honest.
+# marketplace channel (the alias, env and claude.ai-sync routes count) and the
+# full run. The others, named without the prefix so that record-verification.sh
+# does not count them as REQ-383 evidence, are the seam controls, the
+# added-directory precaution (that channel is not shown to load a plugin), the
+# generic allowlist refusal and the fail-closed hardening that keeps the
+# refusal honest.
 #
 # COST. The whole linter takes tens of seconds, so every test but one runs the
 # section CUT OUT of validate-config.sh (header to its own verdict line) against
@@ -142,6 +144,8 @@ WHY_EKM='the shared settings declare no marketplace'
 WHY_AM='Claude Code reads it as extraKnownMarketplaces, and the shared settings declare no marketplace'
 WHY_ENV='a settings env block can load a plugin folder (CLAUDE_CODE_PLUGIN_DIRS) or change how plugins and marketplaces load'
 SYNC_WHY='the shared settings set it to false, so no claude.ai-synced plugin loads'
+ADD_DIR='permissions.additionalDirectories is present: a directory added through it can bring its own .claude settings, plugins and marketplaces included'
+PERMS_WHY='not object: this section reads inside permissions to find an added directory, so a shape it cannot read fails'
 
 # --- controls (supporting, not REQ-383 evidence) ----------------------------
 
@@ -259,19 +263,34 @@ SYNC_WHY='the shared settings set it to false, so no claude.ai-synced plugin loa
   done
 }
 
+# --- the generic allowlist and fail-closed hardening (not REQ-383 evidence) --
+
 # @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
-@test "REQ-383: AB663 permissions.additionalDirectories fails, so no added directory brings its own plugins or marketplaces" {
+@test "AB663 permissions.additionalDirectories fails, so no added directory brings its own plugins or marketplaces" {
+  # A precaution: the added-directory channel is not shown to load a plugin,
+  # so this is not REQ-383 evidence.
   local f v
   for f in "${P663_FILES[@]}"; do
     for v in '["/x"]' '[]' '"/x"' 'null'; do
       mutate "$f" ".permissions.additionalDirectories = $v"
-      fails_with "additionalDirectories $v" "$f" \
-        "FAIL: $f: permissions.additionalDirectories is present: a directory added through it can bring its own .claude settings, plugins and marketplaces included"
+      fails_with "additionalDirectories $v" "$f" "FAIL: $f: $ADD_DIR"
     done
   done
 }
 
-# --- the generic allowlist and fail-closed hardening (not REQ-383 evidence) --
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "AB663 a permissions value that is not an object fails, so the added-directory check is never skipped" {
+  local f row v t
+  # Each row: <permissions value>|<its jq type, named in the FAIL line>
+  local -a rows=('[]|array' '["/x"]|array' '"x"|string' 'null|null' '1|number' 'true|boolean')
+  for f in "${P663_FILES[@]}"; do
+    for row in "${rows[@]}"; do
+      v="${row%%|*}" t="${row#*|}"
+      mutate "$f" ".permissions = $v"
+      fails_with "permissions $v" "$f" "FAIL: $f: permissions has type $t, $PERMS_WHY"
+    done
+  done
+}
 
 # @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
 @test "AB663 any other top-level key fails and names it, model outside settings.example.json included" {
@@ -351,10 +370,38 @@ SYNC_WHY='the shared settings set it to false, so no claude.ai-synced plugin loa
     run_seam "$stub"
     [ "$(tail -n 1 <<<"$output")" = 'verdict: fail=1' ] \
       && [ "$(grep -c '^FAIL' <<<"$output")" -eq 1 ] \
-      && grep -qF "FAIL: jq could not judge the built-in plugin-settings fixture $got" <<<"$output" \
+      && grep -qF "FAIL: jq could not judge the built-in plugin-settings fixture for a key off the allowlist $got" <<<"$output" \
       && grep -qF 'a tool failure (jq missing, broken or incompatible), not a defect in the shared settings' <<<"$output" \
       && ! grep -q '^ok:' <<<"$output" \
       || { printf 'stub %q: want one tool-failure FAIL and no per-file verdict, got:\n%s\n' "$body" "$output" >&2; return 1; }
+  done
+}
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "AB663 a jq that misjudges any one branch is caught by the built-in probe and passes no file" {
+  local stub="${BATS_TEST_TMPDIR}/stub" row drop name real
+  real="$(printf '%q' "$(command -v jq)")"
+  mkdir -p "$stub"
+  # Each row: <a line the stub jq drops from real jq's output>|<the probe
+  # fixture that must then fail>. Dropping a line is a jq that passes that
+  # branch: the shipped files never print it, so only the probe can see it.
+  local -a rows=(
+    'not on the shared-settings allowlist|a key off the allowlist'
+    'syncClaudeAiPlugins is absent|syncClaudeAiPlugins absent'
+    ', not false:|syncClaudeAiPlugins not false'
+    'permissions.additionalDirectories is present|permissions.additionalDirectories'
+    'permissions has type|a permissions value that is not an object'
+  )
+  for row in "${rows[@]}"; do
+    drop="${row%%|*}" name="${row#*|}"
+    printf '#!/bin/sh\n%s "$@" | grep -vF %q\nexit 0\n' "$real" "$drop" >"$stub/jq"
+    chmod +x "$stub/jq"
+    run_seam "$stub"
+    [ "$(tail -n 1 <<<"$output")" = 'verdict: fail=1' ] \
+      && [ "$(grep -c '^FAIL' <<<"$output")" -eq 1 ] \
+      && grep -qF "FAIL: jq could not judge the built-in plugin-settings fixture for $name (exit 0; got: )" <<<"$output" \
+      && ! grep -q '^ok:' <<<"$output" \
+      || { printf 'a jq that drops %q: want one tool-failure FAIL for %s and no per-file verdict, got:\n%s\n' "$drop" "$name" "$output" >&2; return 1; }
   done
 }
 
@@ -413,6 +460,24 @@ SYNC_WHY='the shared settings set it to false, so no claude.ai-synced plugin loa
         fi
       done <<<"$output"
     done
+  done
+}
+
+# @falsifies section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
+@test "AB663 a long key or value is printed capped at 200 characters with a truncation marker" {
+  local f long astral cap i
+  long="$(printf 'k%.0s' $(seq 300))"
+  # 100 astral characters: 1200 characters once escaped, cut mid-escape.
+  astral='' cap='"'
+  for i in $(seq 100); do astral="${astral}\\ud83d\\ude00" cap="${cap}\\ud83d\\ude00"; done
+  cap="${cap:0:200}...[truncated]"
+  for f in "${P663_FILES[@]}"; do
+    mutate "$f" ". + {\"$long\": 0} | .syncClaudeAiPlugins = \"v$long\""
+    fails_with 'a 300-character key and value' "$f" \
+      "$(key_fail "$f" "\"$(printf 'k%.0s' $(seq 199))...[truncated]" "$GENERIC")" \
+      "FAIL: $f: syncClaudeAiPlugins is \"v$(printf 'k%.0s' $(seq 198))...[truncated], not false: $SYNC_WHY"
+    mutate "$f" ". + {\"$astral\": 0}"
+    fails_with 'a key of 100 astral characters' "$f" "$(key_fail "$f" "$cap" "$GENERIC")"
   done
 }
 

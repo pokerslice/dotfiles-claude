@@ -702,19 +702,22 @@ key, whatever its value. That covers `enabledPlugins` (even empty or set to
 `false`), `extraKnownMarketplaces`, `additionalMarketplaces` (which Claude Code
 reads as `extraKnownMarketplaces`) and `env` (whose
 `CLAUDE_CODE_PLUGIN_DIRS` loads a plugin folder, enabled, with no
-`enabledPlugins` entry), and it covers a key Claude Code adds later, because a
-key nobody reviewed is refused rather than missed. Adding a key to the
+`enabledPlugins` entry), and it covers a top-level key Claude Code adds later,
+because a key nobody reviewed is refused rather than missed. Adding a key to the
 allowlist is a reviewed change to `scripts/validate-config.sh`. The section
 also fails when `syncClaudeAiPlugins` is absent or anything but literal
-`false`: Claude Code can sync the plugins of the user's claude.ai account and
-load them in every session, and `false` is the only value that closes that
-channel. It fails on `permissions.additionalDirectories`: Claude Code reads
+`false`: Claude Code (as read in the version 2.1.316 binary by the security
+review, not tested at runtime in this repository) can sync the plugins of the
+user's claude.ai account and load them in every session, and `false` is the
+only value that closes that channel. It fails on
+`permissions.additionalDirectories`: Claude Code reads
 `enabledPlugins` and marketplace declarations from the `.claude` settings of a
 directory added with `--add-dir`, a directory added through this key was not
 shown to be treated differently, and so the shared settings add none. It fails
-closed on a file that is missing, unreadable or not exactly
-one JSON object, and a `jq` that cannot judge a built-in fixture is reported
-as a tool failure, and no file passes.
+on a `permissions` value that is not an object, because it cannot look inside
+one. It fails closed on a file that is missing, unreadable or not exactly
+one JSON object, and a `jq` that misjudges any of a set of built-in fixtures,
+one per check above, is reported as a tool failure, and no file passes.
 
 There is no pinned opt-in. Claude Code (as read in version 2.1.316) clones a
 marketplace with `git clone --branch <ref>`, which does not accept a commit
@@ -734,7 +737,13 @@ them; each is a durable place to opt in to a plugin. Claude Code's own
 automatic install of its official marketplace is runtime behaviour, not a
 key in these files, and is not covered here either. The gate does not
 interpret hook commands or permission rules: a hook is a command reviewed with
-the rest of `home/settings.base.json`, and what it runs is not judged here. An
+the rest of `home/settings.base.json`, and what it runs is not judged here.
+The allowlist covers new top-level keys only: below the top level, only
+`permissions.additionalDirectories` and the shape of `permissions` are judged.
+Hooks of every type (`command`, `prompt`, `agent`, `mcp_tool` and `http`) and
+`sandbox` sub-keys that name something Claude Code runs, such as
+`sandbox.ripgrep`, are reviewed code that the gate does not judge; this is an
+accepted risk (operator, AB#663 round 3). An
 operator's `~/.claude/settings.json` is not a durable place:
 `scripts/install.sh` regenerates it from `home/settings.base.json` and the
 machine overlay, so a plugin entry added there is overwritten by the next
