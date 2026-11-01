@@ -66,10 +66,12 @@ _fb_intake_repo() {
   local re='^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$'
   if [ -z "$FEEDBACK_INTAKE_GITHUB_REPO" ]; then
     # "(no-intake)" is matched as "1:"*"(no-intake)"* by the maintainer-side
-    # intake importer's main() (scripts/feedback/, named in docs/feedback-port.md
-    # § Destination; this adapter must not name it). The Reporter also sees it,
-    # in the port's "unavailable" note; that is harmless. Keep it out of the
-    # malformed reason below, which must never match.
+    # intake importer's main(); docs/feedback-port.md § Destination says which
+    # script. This comment leaves that script unnamed only because a test greps
+    # every adapter for its name, to show no adapter is the importer. The
+    # Reporter also sees the token, in the port's "unavailable" note; that is
+    # harmless. Keep it out of the malformed reason below, which must never
+    # match.
     printf 'the harness has no public intake repository pinned (no-intake)\n'
     return 1
   fi

@@ -177,7 +177,7 @@ with_origin_remote() {
   [ "$(gh_calls)" -eq 0 ]
   [ "$(bundle_count)" -eq 0 ]
   [[ "$VIEW" == *"Destination: github-issues github.com/acme/harness"* ]] || false
-  [[ "$VIEW" == *"PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it"* ]] || false
+  [[ "$VIEW" == *"PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public"* ]] || false
   # The body in the view is byte-for-byte the body the port rendered for this payload.
   shown_body="$(awk '/^--- Body \(exactly what will be sent\) ---$/ { f = 1; next } /^=== End of preview / { f = 0 } f' <<<"$VIEW")"
   [ "$shown_body" = "$(jq -r .body "${REC}/preview.json")" ]
@@ -194,7 +194,7 @@ with_origin_remote() {
   remote_transport
   show_ok "Which intake will this reach?"
   [[ "$VIEW" == *"Destination: github-issues github.com/pokerslice/harness-feedback"* ]] || false
-  [[ "$VIEW" == *"PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it"* ]] || false
+  [[ "$VIEW" == *"PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public"* ]] || false
   [ "$(gh_calls)" -eq 0 ]
   [ "$(bundle_count)" -eq 0 ]
 }
@@ -463,17 +463,17 @@ with_origin_remote() {
 }
 
 # @verifies REQ-652: nothing is sent without the Reporter seeing it, and what they approve is named for what it is: a public issue.
-@test "REQ-652: the skill tells the Reporter plainly that a github-issues report is published as a public issue only the maintainer can remove" {
+@test "REQ-652: the skill tells the Reporter plainly that a github-issues report is published as a public issue the Reporter can close or edit but not delete" {
   want="PUBLISHED as a public GitHub issue that anyone can read"
   # the front-matter description
   desc="$(awk 'NR == 1 && /^---$/ { f = 1; next } f && /^---$/ { exit } f' "$SKILL" | awk '/^description:/ { d = 1; next } d && /^[a-z]+:/ { exit } d' | tr '\n' ' ' | sed 's/  */ /g')"
-  [[ "$desc" == *"$want"*"under the Reporter's own gh login"*"only the intake's maintainer can remove it"* ]] || { echo "description: $desc" >&2; false; }
+  [[ "$desc" == *"$want"*"under the Reporter's own gh login"*"they can close or edit it but not delete it, and its edit history stays public"* ]] || { echo "description: $desc" >&2; false; }
   # the intro, before the first numbered section
   intro="$(awk '/^# harness-feedback/ { f = 1; next } f && /^## / { exit } f' "$SKILL" | tr '\n' ' ' | sed 's/  */ /g')"
-  [[ "$intro" == *"published as a public GitHub issue"*"anyone can read"*"own \`gh\` login"*"only the intake's maintainer can remove it"* ]] || { echo "intro: $intro" >&2; false; }
+  [[ "$intro" == *"published as a public GitHub issue"*"anyone can read"*"own \`gh\` login"*"the Reporter can close or edit it but not delete it, and its edit history stays public"* ]] || { echo "intro: $intro" >&2; false; }
   # the one explicit question of section 5
   q="$(awk '/^## 5\./ { f = 1; next } f && /^## / { exit } f' "$SKILL" | awk '/^2\. \*\*Ask one explicit question\*\*/ { f = 1 } f && /^3\. / { exit } f' | tr '\n' ' ' | sed 's/  */ /g')"
-  [[ "$q" == *"publish exactly this as a public GitHub issue that anyone can read"*"under your own gh login"*"only the intake's maintainer can remove"* ]] || { echo "question: $q" >&2; false; }
+  [[ "$q" == *"publish exactly this as a public GitHub issue that anyone can read"*"under your own gh login"*"which you can close or edit but not delete, with its edit history public"* ]] || { echo "question: $q" >&2; false; }
   # and the view says the same, from consent.sh itself
   run bash -c 'source "$1"; _hf_explain github-issues remote' _ "$CONSENT"
   [[ "$output" == "$want"* ]] || false
@@ -961,7 +961,7 @@ two_sends() {
 
 @test "REQ-652: only github-issues is described as a public issue under your gh login; another remote transport is not" {
   run bash -c 'source "$1"; _hf_explain github-issues remote' _ "$CONSENT"
-  [ "$output" = "PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it" ]
+  [ "$output" = "PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public" ]
   run bash -c 'source "$1"; _hf_explain acme-intake remote' _ "$CONSENT"
   [ "$status" -eq 0 ]
   [[ "$output" == *"sent over the network"* ]] || false
@@ -995,7 +995,7 @@ two_sends() {
   # Nor the port's bundle words that the report was not sent, or can be filed later,
   # nor the adapter's hint to deliver the local copy.
   [[ "$stderr" != *"NOT sent"* ]] || false
-  [[ "$stderr" != *"once that is reachable"* ]] || false
+  [[ "$stderr" != *"It can be filed on the harness"* ]] || false
   [[ "$stderr" != *"Check the issues of"* ]] || false
   [[ "$stderr" != *"before delivering the local copy"* ]] || false
   [[ "$stderr" == *"The report MAY HAVE BEEN FILED. A copy is saved, complete, at:"* ]] || false
@@ -1640,7 +1640,7 @@ unmv() {
   [[ "$stderr" != *"show --from-bundle"* ]] || false
   [[ "$stderr" != *"preview --from-bundle"* ]] || false
   [[ "$stderr" != *"NOT sent"* ]] || false
-  [[ "$stderr" != *"once that is reachable"* ]] || false
+  [[ "$stderr" != *"It can be filed on the harness"* ]] || false
   [[ "$stderr" != *"still pending"* ]] || false
   # Not restorable: no record, no claim; a resend is refused.
   [ ! -e "$REC" ]

@@ -191,10 +191,11 @@ _fb_route() {
 # _fb_destination_text — the resolved destination, for the reporter. For
 # github-issues it says plainly that the report is published, not sent
 # privately: anyone can read the issue, it carries the reporter's own gh login,
-# and the reporter cannot take it down (consent.sh _hf_explain says the same).
+# and the reporter can close or edit it but not delete it, with its edit history
+# public (consent.sh _hf_explain says the same).
 _fb_destination_text() {
   if [ "$FB_DELIVERY" = "remote" ] && [ "$FB_TRANSPORT" = "github-issues" ]; then
-    printf "%s (PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it)" "$FB_DEST"
+    printf "%s (PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public)" "$FB_DEST"
   elif [ "$FB_DELIVERY" = "remote" ]; then
     printf '%s (sent over the network, as your own identity)' "$FB_DEST"
   else
@@ -239,7 +240,7 @@ _fb_delivery_instructions() {
   # consent.sh _hf_relay matches these lines (the intake line, the "no channel"
   # line and both "file it by previewing it again" lines); change them together.
   if intake="$(_fb_public_intake)"; then
-    _fb_announce "It can be filed on the harness's public intake (${intake}), as a public issue anyone can read, once that is reachable."
+    _fb_announce "It can be filed on the harness's public intake (${intake}), as a public issue anyone can read."
     _fb_announce "When the intake is reachable, file it by previewing it again and approving what that shows:"
   else
     _fb_announce "There is no public intake channel for harness feedback yet, so it cannot be filed anywhere today."

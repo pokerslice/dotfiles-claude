@@ -227,8 +227,8 @@ opened as the reporter's own `gh` login. Preview names that destination
 sent, and the approval token is bound to it. What the reporter is told says it
 plainly, in the port's preview note and in the `/harness-feedback` view and
 question alike: the report is **published** as a public GitHub issue that
-anyone can read, under their own `gh` login, and only the intake's maintainer
-can remove it.
+anyone can read, under their own `gh` login; they can close or edit it but not
+delete it, and its edit history stays public.
 
 The adapter still treats an empty constant as "no intake" (a defensive path; the
 harness does not ship it that way): `github-issues` is then unavailable,
@@ -597,16 +597,16 @@ address the harness does not have:
 - that the report was **not** sent, and the path of the file;
 - to keep the file;
 - that it can be filed on the harness's public intake, naming it (`github-issues
-  github.com/<owner>/<repo>`, never a URL), as a public issue anyone can read,
-  once that is reachable; with no intake pinned, that there is no public intake
-  channel yet;
+  github.com/<owner>/<repo>`, never a URL), as a public issue anyone can read;
+  with no intake pinned, that there is no public intake channel yet;
 - the exact commands that file it when the intake is reachable (with no intake
   pinned: once a channel exists): `preview --from-bundle <file> --out
-  <file>.json`, then `submit` with the approval that preview prints. Filing later is a new approval for the destination that
-  exists then. When the report went through the `/harness-feedback` skill,
-  its `consent.sh` replaces those two commands with the one route back through
-  its gate, `consent.sh show --from-bundle <file>`, so the reporter is shown the
-  rebuilt report before it can be sent. When that send is UNCERTAIN
+  <file>.json`, then `submit` with the approval that preview prints. Filing
+  later is a new approval for the destination that exists then. When the
+  report went through the `/harness-feedback` skill, its `consent.sh` replaces
+  those two commands with the one route back through its gate, `consent.sh
+  show --from-bundle <file>`, so the reporter is shown the rebuilt report
+  before it can be sent. When that send is UNCERTAIN
   (`consent.sh` exit `4`: the transport may have filed the report before the
   bundle was written), it offers no route at all, and drops or rewrites the
   lines above that say the report was not sent or can be filed later.
@@ -697,7 +697,11 @@ Nothing in the harness creates or configures it, and an agent never runs
   `/harness-feedback` with `FEEDBACK_TRANSPORT=github-issues` and confirm the
   issue appears on the intake; then run `BOARD_DRY_RUN=1 bash
   scripts/feedback/bridge.sh` and confirm it lists that issue as one it would
-  import (exit `1`, nothing created). Close the test issue afterwards.
+  import (exit `1`, nothing created). On an `azuredevops` board the dry run
+  needs a credential, and that path is not yet exercised live (AB#817): a `3`
+  there is that gap, not an intake fault. On a `github` board the dry run exits
+  `3` by design (the bridge's exit table, below). Close the test issue
+  afterwards.
 
 Until the repository exists, nothing is lost but nothing arrives: every project
 onboarded from the template defaults to `github-issues`, so an approved report's

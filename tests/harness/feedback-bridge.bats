@@ -67,6 +67,37 @@ setup() { bridge_setup; }
   [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
 }
 
+# The shared rewrite helper (feedback-intake-pin.bash) touches only a scratch
+# copy: a path that climbs out of $BATS_TEST_TMPDIR through "..", or a value the
+# sourced copy would expand, is refused and the file is left as it was.
+@test "set_intake_constant refuses a .. path out of BATS_TEST_TMPDIR and a value holding \$ or a backtick" {
+  pin_bridge guard
+  f="${HROOT}/scripts/feedback/github-issues.sh"
+  orig="$(cat "$f")"
+  # an outside file reached through "..", with a decoy assignment the rewrite would match
+  outside="$(mktemp -d "${BATS_TEST_TMPDIR}/../intake-guard.XXXXXX")"
+  mkdir -p "${outside}/scripts/feedback"
+  echo 'FEEDBACK_INTAKE_GITHUB_REPO="keep/me"' >"${outside}/scripts/feedback/github-issues.sh"
+  climb="${BATS_TEST_TMPDIR}/../$(basename "$outside")/scripts/feedback/github-issues.sh"
+  [ -f "$climb" ]
+  run set_intake_constant guard "$climb" "acme/other"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"guard: refusing to rewrite ${climb}: not a scratch copy under"* ]] || false
+  grep -qxF 'FEEDBACK_INTAKE_GITHUB_REPO="keep/me"' "${outside}/scripts/feedback/github-issues.sh"
+  rm -rf "$outside"
+  # values the sourced scratch copy would expand
+  # shellcheck disable=SC2016
+  for v in 'acme/$(id)' 'acme/${HOME}' 'acme/`id`'; do
+    run set_intake_constant guard "$f" "$v"
+    [ "$status" -eq 1 ] || { echo "accepted: $v"; false; }
+    [[ "$output" == *"guard: the intake value '${v}' holds a character the rewrite cannot carry"* ]] || false
+  done
+  [ "$(cat "$f")" = "$orig" ]
+  # and a plain value under the scratch root still goes through
+  set_intake_constant guard "$f" "acme/other"
+  grep -qxF 'FEEDBACK_INTAKE_GITHUB_REPO="acme/other"' "$f"
+}
+
 # --- the intake repository's versioned configuration (templates/feedback-intake/) ----
 
 # An issue opened by hand on the intake starts from the saved-report template,
@@ -90,6 +121,13 @@ setup() { bridge_setup; }
   [[ "$flat" == *"VERBATIM"* ]] || false
   [[ "$flat" == *'`### Machine-readable report`'* ]] || false
   [[ "$flat" == *'`Title: `'* ]] || false
+  # it opens by saying the box becomes public, and what the filer can and cannot undo
+  [[ "$flat" == *"becomes a public issue that anyone can read, under your GitHub account."* ]] || false
+  [[ "$flat" == *"You can close or edit it later but not delete it, and its edit history stays public."* ]] || false
+  # it sends the filer to the skill first, which re-asks; filing by hand does not
+  [[ "$flat" == *'Prefer the skill: '*'Ask the `/harness-feedback` skill to file the saved file again'*'and asks you first. Filing by hand skips that.'* ]] || false
+  # it names the Origin line and why editing it out by hand does not remove the origin
+  [[ "$flat" == *'Check the origin first. The body'"'"'s `- **Origin:**` line'*'the `### Machine-readable report` block carries the same origin'* ]] || false
 }
 
 # @verifies REQ-652: a report saved locally and filed by hand reaches the board parsed by schema, like a sent one.

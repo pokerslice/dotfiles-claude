@@ -255,7 +255,7 @@ _hf_explain() {
     local) printf 'saved as a file on this machine; nothing is sent over the network' ;;
     remote)
       if [ "$1" = "github-issues" ]; then
-        printf "PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it"
+        printf "PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public"
       else
         printf 'sent over the network to the destination above'
       fi ;;

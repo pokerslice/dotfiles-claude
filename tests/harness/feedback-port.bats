@@ -1032,7 +1032,7 @@ sources_allowed() {
   [[ "$stderr" == *"github.com/${SHIPPED_INTAKE}"* ]] || false
   # the reporter is told it is published, not sent privately
   # (bats trims the leading spaces of the first stderr line, so match within it)
-  [[ "$stderr" == *"feedback: destination: github-issues github.com/${SHIPPED_INTAKE} (PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; only the intake's maintainer can remove it)"* ]] || false
+  [[ "$stderr" == *"feedback: destination: github-issues github.com/${SHIPPED_INTAKE} (PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public)"* ]] || false
   [ "$(gh_create_calls)" -eq 0 ]
   [ "$(bundle_count)" -eq 0 ]
 }

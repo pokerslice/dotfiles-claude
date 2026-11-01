@@ -4,7 +4,8 @@ about: Paste a report the harness saved on your machine (a harness-feedback-*.md
 title: ""
 ---
 DELETE ALL OF THIS TEXT before you paste. Everything in this box becomes a
-public issue that anyone can read, under your GitHub account.
+public issue that anyone can read, under your GitHub account. You can close or
+edit it later but not delete it, and its edit history stays public.
 
 Prefer the skill: if `gh` is installed and signed in on your machine, you do
 not need this form. Ask the `/harness-feedback` skill to file the saved file

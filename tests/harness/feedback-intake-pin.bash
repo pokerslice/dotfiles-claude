@@ -12,20 +12,24 @@
 
 # set_intake_constant <caller> <file> <owner/repo|""|any value> — rewrite the one
 # FEEDBACK_INTAKE_GITHUB_REPO assignment of <file>, whatever its value, to the
-# given value. Fails loudly, naming <caller>, unless <file> is under
-# $BATS_TEST_TMPDIR, the value holds no character the rewrite cannot carry
-# (| & \ " or a newline), there is exactly one such assignment line, and it now
-# holds the value.
+# given value. Fails loudly, naming <caller>, unless <file>'s directory,
+# resolved physically (so a ".." segment or a symlink cannot climb out), is under
+# the physically resolved $BATS_TEST_TMPDIR, the value holds no character the
+# rewrite cannot carry (| & \ " or a newline) or the sourced copy would expand
+# ($ or a backtick), there is exactly one such assignment line, and it now holds
+# the value.
 set_intake_constant() {
-  local who="$1" f="$2" repo="$3" n nl
+  local who="$1" f="$2" repo="$3" n nl root dir
   nl='
 '
-  case "$f" in
-    "${BATS_TEST_TMPDIR:?set_intake_constant runs only under bats}"/*) ;;
+  root="$(cd "${BATS_TEST_TMPDIR:?set_intake_constant runs only under bats}" && pwd -P)" || return 1
+  dir="$(cd "$(dirname "$f")" 2>/dev/null && pwd -P)" || dir=""
+  case "$dir" in
+    "$root"/*) ;;
     *) echo "${who}: refusing to rewrite ${f}: not a scratch copy under \$BATS_TEST_TMPDIR" >&2; return 1 ;;
   esac
   case "$repo" in
-    *'|'*|*'&'*|*'\'*|*'"'*|*"$nl"*)
+    *'|'*|*'&'*|*'\'*|*'"'*|*'$'*|*'`'*|*"$nl"*)
       echo "${who}: the intake value '${repo}' holds a character the rewrite cannot carry" >&2; return 1 ;;
   esac
   n="$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO="[^"]*"$' "$f" || true)"
