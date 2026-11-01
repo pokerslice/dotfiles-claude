@@ -32,7 +32,6 @@
     "later": []
   },
   "attention": [
-    {"level": "warn", "title": "Stories outside the roadmap", "text": "Some open Stories have no parent, so they do not roll up.", "figure": "unparented_open_stories"},
     {"level": "info", "title": "Fixture only", "text": "This page is built from synthetic data."}
   ]
 }
