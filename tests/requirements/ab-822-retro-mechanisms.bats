@@ -126,6 +126,26 @@ mkdoc() {
 # section_of <doc> [section] [story] -- item-section.jq on a document file.
 section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg story "${3:-}" "$1"; }
 
+# long_plan <file> <n> -- a plan whose STORY-1 Approach is a root-cause line and
+# n filler lines.
+long_plan() {
+  { printf '### [New] STORY-1: x\n\n#### Approach\nRoot cause: Hypothesis: not reproduced — long\n'
+    jq -nr --argjson n "$2" '[range($n)] | map("x") | join("\n")'
+    printf '#### Verify\n`x`\n'; } >"$1"
+}
+
+# cpu_ms <out> <command> [args...] -- the CPU milliseconds (user + system, of the
+# shell and of every child it waited for) the command takes, from the `times`
+# builtin in a fresh subshell, whose counters start at zero; the command's stdout
+# goes to <out>. CPU time, not wall time: a loaded machine slows the clock, not
+# the work (the tests/harness/feedback-port.bats cpu_ms precedent).
+cpu_ms() {
+  local out="$1"; shift
+  ( "$@" >"$out" && times ) >"$BATS_TEST_TMPDIR/cpu-times" || return 1
+  awk '{ for (i = 1; i <= NF; i++) { f = $i; gsub(/,/, ".", f); split(f, p, "m"); sub(/s$/, "", p[2]); t += p[1] * 60 + p[2] } }
+       END { printf "%d\n", t * 1000 }' "$BATS_TEST_TMPDIR/cpu-times"
+}
+
 @test "AB822 currency: change-flow.md names the batch baseline, the five call sites, one check-and-update pair and the teardown" {
   local sec
   sec="$(section "$FLOW" '^### Skill currency check$' '^###? ')"
@@ -764,22 +784,31 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   [ "$(section_of "$p" Approach STORY-3)" = real ]
 }
 
-@test "AB822 item-section.jq (SR-21, CR24, R27): collection is linear -- 120k lines well inside a generous bound -- and a document over 256 KiB is exit 5, a STOP" {
-  local p t0 blk d hdr
+@test "AB822 item-section.jq (SR-21, CR24, R27): collection is linear -- 4x the lines costs well under 8x the CPU time -- and a document over 256 KiB is exit 5, a STOP" {
+  local p q o try small big blk d hdr
   # No array grows inside a reduce or foreach state (quadratic on jq 1.6).
   ! grep -nE '\.[A-Za-z_]+ *\+= *\[' "$SECTION_JQ" || false
   grep -qF 'def CAP: 262144;' "$SECTION_JQ"
-  p="$BATS_TEST_TMPDIR/long-plan.md"
-  { printf '### [New] STORY-1: x\n\n#### Approach\nRoot cause: Hypothesis: not reproduced — long\n'
-    jq -nr '[range(120000)] | map("x") | join("\n")'
-    printf '#### Verify\n`x`\n'; } >"$p"
+  q="$BATS_TEST_TMPDIR/short-plan.md"; p="$BATS_TEST_TMPDIR/long-plan.md"
+  o="$BATS_TEST_TMPDIR/long-out"
+  long_plan "$q" 30000
+  long_plan "$p" 120000
   [ "$(wc -c <"$p")" -lt 262144 ]
-  t0=$SECONDS
-  run section_of "$p" Approach STORY-1
-  [ "$status" -eq 0 ]
-  [ "$((SECONDS - t0))" -le 20 ]
-  [ "$(wc -l <<<"$output")" -eq 120001 ]
-  [ "$(head -1 <<<"$output")" = 'Root cause: Hypothesis: not reproduced — long' ]
+  # A ratio of two CPU times taken in this test, not a wall-clock bound: the
+  # parallel verification bar slows the clock, not the work, and a ratio does not
+  # depend on how fast the machine is. Linear is about 4-5x here (jq's fixed and
+  # allocation costs); quadratic is about 16x. Up to three tries, so one noisy
+  # pair cannot fail it; a superlinear collection fails every one.
+  for try in 1 2 3; do
+    small="$(cpu_ms "$o" section_of "$q" Approach STORY-1)"
+    big="$(cpu_ms "$o" section_of "$p" Approach STORY-1)"
+    echo "# item-section.jq: 30k -> 120k lines: ${small} -> ${big} ms CPU (try ${try})" >&3
+    [ "$small" -gt 0 ] && [ $((big * 100)) -lt $((small * 800)) ] && break
+  done
+  [ "$small" -gt 0 ] && [ $((big * 100)) -lt $((small * 800)) ] ||
+    { echo "CPU time grew ${small} -> ${big} ms when the lines grew 4x: superlinear"; false; }
+  [ "$(wc -l <"$o")" -eq 120001 ]
+  [ "$(head -1 "$o")" = 'Root cause: Hypothesis: not reproduced — long' ]
   # The cap: 262,144 bytes is read; one byte more is exit 5.
   hdr=$'### [New] STORY-1: x\n\n#### Approach\nok\n'
   { printf '%s' "$hdr"; head -c $((262144 - ${#hdr} - 1)) /dev/zero | tr '\0' a; printf '\n'; } >"$p"
