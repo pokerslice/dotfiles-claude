@@ -140,10 +140,15 @@ long_plan() {
 # goes to <out>. CPU time, not wall time: a loaded machine slows the clock, not
 # the work (the tests/harness/feedback-port.bats cpu_ms precedent). A command that
 # fails returns its own exit status and prints nothing.
-# DEFERRED: AB#878 — shared cpu_ms helper; other SECONDS bounds
+# DEFERRED: AB#878 — shared cpu_ms helper, other SECONDS bounds (CR5, R4, R6);
+# scale near the cap (CR10, R9); measurability floor (CR11); locale-proof parse
+# (CR12); retry cost and baseline reuse (CR13, CR17); per-run assertion labels
+# (R11); third-try confirmation, baseline bias, ms rounding (CR14, CR15, CR16);
+# retry semantics and red-path runtime (R12, R13)
 cpu_ms() {
   local out="$1"; shift
   ( "$@" >"$out" && times ) >"$BATS_TEST_TMPDIR/cpu-times" || return $?
+  # DEFERRED: AB#878 (CR12, CR16)
   awk '{ for (i = 1; i <= NF; i++) { f = $i; gsub(/,/, ".", f); split(f, p, "m"); sub(/s$/, "", p[2]); t += p[1] * 60 + p[2] } }
        END { printf "%d\n", t * 1000 }' "$BATS_TEST_TMPDIR/cpu-times"
 }
@@ -792,6 +797,7 @@ cpu_ms() {
   # The bounds, each set once here; the progress line and the failure messages
   # read them. The test title names them in words, not numbers: bats expands a
   # title when it loads the file, before any of these locals exist.
+  # DEFERRED: AB#878 (CR10, R9, CR11)
   local factor=8 lines_small=7500 ratio_bound=16 clear_bound=24 ceiling_ms=20000 floor_ms=20
   local lines_big=$((lines_small * factor))
   # No array grows inside a reduce or foreach state (quadratic on jq 1.6).
@@ -814,6 +820,7 @@ cpu_ms() {
   # linear but far slower collection. Up to three tries, so one noisy try cannot
   # fail it: a try at clear_bound or more, or over the ceiling, ends the tries
   # only when the next try agrees; a lone one is retried.
+  # DEFERRED: AB#878 (CR13, CR14, CR15, CR17, R12, R13)
   prev=
   for try in 1 2 3; do
     cpu=()
@@ -837,6 +844,7 @@ cpu_ms() {
   done
   # Every run's output, the fixed-cost run's included: the root-cause line, then
   # one line per filler line.
+  # DEFERRED: AB#878 (R11)
   for n in 1 "$lines_small" "$lines_big"; do
     [ "$(wc -l <"$BATS_TEST_TMPDIR/out-$n")" -eq $((n + 1)) ]
     [ "$(head -1 "$BATS_TEST_TMPDIR/out-$n")" = 'Root cause: Hypothesis: not reproduced — long' ]
