@@ -262,6 +262,12 @@ _gh_apply_field() {  # <item_id> <key=value>
 # query_stale_claims MUST paginate or they silently truncate on a board with
 # >100 items. Each node carries the fields both consumers need (State, Priority,
 # updatedAt, content number/type/labels). Echoes the array on stdout; exit 2 on error.
+# A Project can hold issues from several repositories, but a work-item id is an
+# issue number in GITHUB_REPO, so another repository's #N would be read back as
+# this repository's #N. Only items whose issue is in GITHUB_OWNER/GITHUB_REPO are
+# kept (compared case-insensitively, as GitHub treats owner and repository
+# names); an item with no such repository (a draft, a pull request) is dropped.
+# This is the one read behind list_items, query_ready and query_stale_claims.
 _gh_fetch_all_items() {
   local after="" f all="[]" page hasNext cursor rc
   local q='query($p:ID!,$after:String){node(id:$p){... on ProjectV2{items(first:100,after:$after){
@@ -270,7 +276,7 @@ _gh_fetch_all_items() {
       updatedAt
       state: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
       prio: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
-      content{... on Issue{number title issueType{name} labels(first:30){nodes{name}}}}
+      content{... on Issue{number title issueType{name} labels(first:30){nodes{name}} repository{nameWithOwner}}}
     }}}}}'
   while :; do
     f="$(mktemp)"; rc=0
@@ -288,7 +294,10 @@ _gh_fetch_all_items() {
     [ "$hasNext" = "true" ] || break
     after="$cursor"
   done
-  printf '%s' "$all"
+  printf '%s' "$all" | jq -c --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
+    ($r | ascii_downcase) as $r
+    | [ .[] | select((.content.repository.nameWithOwner | if type == "string" then ascii_downcase else null end) == $r) ]' \
+    || return 2
 }
 
 # -----------------------------------------------------------------------------
@@ -653,6 +662,10 @@ _adapter_get_item() {
 }
 
 # _adapter_get_relations <id> — parent + sub-issues + Satisfies, as a JSON array.
+# A parent or sub-issue can be in another repository, and a Satisfies text can
+# name `owner/repo#N`; a number is an issue in GITHUB_REPO, so only this
+# repository's (case-insensitive owner/name, a bare `#N` is this repository's)
+# are answered — another repository's #N is never read back as this one's.
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_relations() {
   _gh_require_numeric_id "${1-}" "get_relations" || return 2
@@ -662,16 +675,21 @@ _adapter_get_relations() {
   local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "get relations for #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
-      parent{number}
-      subIssues(first:50){nodes{number}}
+      parent{number repository{nameWithOwner}}
+      subIssues(first:50){nodes{number repository{nameWithOwner}}}
       projectItems(first:20){nodes{project{id} sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue as $i
+  jq --arg p "$GITHUB_PROJECT_ID" --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
+    ($r | ascii_downcase) as $r
+    | def lc: if type == "string" then ascii_downcase else null end;
+      def mine: (.repository.nameWithOwner | lc) == $r;
+    .data.repository.issue as $i
     | ($i.projectItems.nodes[]? | select(.project.id==$p)) as $pi
-    | ( ( if $i.parent then [{type:"Parent", number:$i.parent.number}] else [] end )
-      + [ $i.subIssues.nodes[]? | {type:"Child", number:.number} ]
-      + ( ($pi.sa.text // "") | [ scan("#([0-9]+)") ] | map({type:"Satisfies", number:(.[0]|tonumber)}) ) )' "$f"
+    | ( ( if $i.parent and ($i.parent | mine) then [{type:"Parent", number:$i.parent.number}] else [] end )
+      + [ $i.subIssues.nodes[]? | select(mine) | {type:"Child", number:.number} ]
+      + ( ($pi.sa.text // "") | [ scan("(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([0-9]+)") ]
+          | map(select(.[0] == null or (.[0] | lc) == $r) | {type:"Satisfies", number:(.[1]|tonumber)}) ) )' "$f"
 }
 
 # _adapter_list_items <wit> [state] — enumerate existing items of a type (optionally

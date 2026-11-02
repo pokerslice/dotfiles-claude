@@ -60,7 +60,11 @@ board identity is resolved once; per-item reads run at most 8 at a time):
 the `get_item` and/or `get_relations` reads the platform needs for the hierarchy,
 the dates and the component (on GitHub, `get_relations` per Epic and Feature and
 `get_item` per Story), and `get_comments` per recent Story for the
-`[drain-batch]` markers. Merged and open pull requests come from the projected
+`[drain-batch]` markers. On GitHub a Project can hold issues from several
+repositories; the adapter answers only those of the repository `board.env`
+names (owner and name compared case-insensitively, as GitHub does), so another
+repository's issues, and another repository's parent or sub-issue, are never
+listed, read, dated or shown. Merged and open pull requests come from the projected
 forge port (`~/.claude/forge/port.sh`, `list_proposals`, docs/forge-port.md) for
 the repository `forge.env` names; the collector calls no vendor CLI itself. Type
 names, the component field and the board's coordinates are read through the

@@ -64,7 +64,8 @@
 #     (left_to_other_component). DEFERRED: AB#805 (see the rules in the
 #     assembly below).
 #     On github the repository is the component, nothing is dropped, and
-#     `component_stamped` is null.
+#     `component_stamped` is null: the adapter itself answers only the
+#     configured repository's issues from a Project that holds several.
 #
 # ONE PROCESS, BOUNDED FAN-OUT. The port is sourced ONCE, in a subshell in the
 # project repository, and every board read is a call to its functions — never a
