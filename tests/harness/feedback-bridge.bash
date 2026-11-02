@@ -17,10 +17,12 @@
 # through the board port.
 #
 # The harness pins the intake (github-issues.sh FEEDBACK_INTAKE_GITHUB_REPO) and
-# ships it EMPTY until AB#761. Tests that need an intake run a scratch copy of
-# scripts/ with the constant set (pin_bridge), exactly the one-line reviewed
-# change AB#761 makes; feedback-port.bats does the same (pin_intake). Nothing a
-# consuming project or the environment controls can set it.
+# ships it set (AB#761). Tests that import run a scratch copy of scripts/ with
+# the constant pointed at the stub's acme/harness (pin_bridge); the no-intake
+# path runs a copy with it emptied (unpin_bridge). Both rewrite the one
+# assignment line whatever its value, through the helper feedback-port.bats and
+# harness-feedback.bats share (feedback-intake-pin.bash). Nothing a consuming
+# project or the environment controls can set it.
 #
 # WHAT MAKES THESE NON-VACUOUS: the bridge's guards are lines marked
 # `# falsify:<class>`. A falsification test deletes exactly those lines in a
@@ -30,6 +32,10 @@
 # Loaded by the .bats files: the constants are used there (SC2034), and
 # $output/$stderr/$status are set by bats' `run` (SC2154).
 # shellcheck disable=SC2034,SC2154
+
+# set_intake_constant: the one rewrite of the scratch intake constant.
+# shellcheck source=feedback-intake-pin.bash
+source "${BATS_TEST_DIRNAME}/feedback-intake-pin.bash"
 
 bridge_setup() {
   REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
@@ -108,22 +114,23 @@ STUB
 # --- the bridge under test ------------------------------------------------------
 
 # pin_bridge [<dir-name>] — a scratch copy of scripts/feedback and scripts/boards
-# whose intake constant is set to acme/harness (the reviewed change AB#761
-# makes). Sets BRIDGE and HROOT. Fails loudly if the constant line is not found.
+# whose intake constant is the stub's acme/harness. Sets BRIDGE and HROOT.
 pin_bridge() {
   local name="${1:-pinned}" m
   m="${T}/${name}"
   mkdir -p "${m}/scripts"
   cp -R "$FB" "${m}/scripts/feedback"
   cp -R "${REPO_ROOT}/scripts/boards" "${m}/scripts/boards"
-  sed 's|^FEEDBACK_INTAKE_GITHUB_REPO=""$|FEEDBACK_INTAKE_GITHUB_REPO="acme/harness"|' \
-    "${FB}/github-issues.sh" >"${m}/scripts/feedback/github-issues.sh"
-  if cmp -s "${FB}/github-issues.sh" "${m}/scripts/feedback/github-issues.sh"; then
-    echo "pin_bridge: no empty FEEDBACK_INTAKE_GITHUB_REPO constant in github-issues.sh" >&2
-    return 1
-  fi
+  set_intake_constant pin_bridge "${m}/scripts/feedback/github-issues.sh" "acme/harness" || return 1
   HROOT="$m"
   BRIDGE="${m}/scripts/feedback/bridge.sh"
+}
+
+# unpin_bridge — pin_bridge, then empty the intake constant: the defensive
+# no-intake path. Sets BRIDGE and HROOT.
+unpin_bridge() {
+  pin_bridge unpinned || return 1
+  set_intake_constant unpin_bridge "${HROOT}/scripts/feedback/github-issues.sh" "" || return 1
 }
 
 # mutant <falsify-class|-> [<sed-expr>] — pin_bridge into a fresh copy, then

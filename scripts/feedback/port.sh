@@ -188,9 +188,15 @@ _fb_route() {
   FB_DEST="${FB_TRANSPORT} ${id}"
 }
 
-# _fb_destination_text — the resolved destination, for the reporter.
+# _fb_destination_text — the resolved destination, for the reporter. For
+# github-issues it says plainly that the report is published, not sent
+# privately: anyone can read the issue, it carries the reporter's own gh login,
+# and the reporter can close or edit it but not delete it, with its edit history
+# public (consent.sh _hf_explain says the same).
 _fb_destination_text() {
-  if [ "$FB_DELIVERY" = "remote" ]; then
+  if [ "$FB_DELIVERY" = "remote" ] && [ "$FB_TRANSPORT" = "github-issues" ]; then
+    printf "%s (PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public)" "$FB_DEST"
+  elif [ "$FB_DELIVERY" = "remote" ]; then
     printf '%s (sent over the network, as your own identity)' "$FB_DEST"
   else
     printf '%s (saved as a file on this machine; nothing is sent)' "$FB_DEST"
@@ -231,12 +237,15 @@ _fb_delivery_instructions() {
   _fb_announce "The report was NOT sent. It is saved, complete, at:"
   _fb_announce "  $1"
   _fb_announce "Keep this file."
+  # consent.sh _hf_relay matches these lines (the intake line, the "no channel"
+  # line and both "file it by previewing it again" lines); change them together.
   if intake="$(_fb_public_intake)"; then
-    _fb_announce "It can be filed on the harness's public intake (${intake}) once that is reachable."
+    _fb_announce "It can be filed on the harness's public intake (${intake}), as a public issue anyone can read."
+    _fb_announce "When the intake is reachable, file it by previewing it again and approving what that shows:"
   else
     _fb_announce "There is no public intake channel for harness feedback yet, so it cannot be filed anywhere today."
+    _fb_announce "Once a channel exists, file it by previewing it again and approving what that shows:"
   fi
-  _fb_announce "Once a channel exists, file it by previewing it again and approving what that shows:"
   _fb_announce "  bash $(printf '%q' "$port") preview --from-bundle $(printf '%q' "$1") --out $(printf '%q' "${1%.md}.json")"
   _fb_announce "  bash $(printf '%q' "$port") submit --payload $(printf '%q' "${1%.md}.json") --approve <the approval that preview prints>"
 }
