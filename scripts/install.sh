@@ -592,6 +592,9 @@ skills_dir_usable() {
 # would read, is not exempt.
 SKILLS_EXEMPTED=0
 skills_reserved_exempt() {
+  # DEFERRED: AB#885 — exemption and source-walk readability are judged by
+  # mode bits today; an ACL-hidden or unsearchable folder is handled there
+  # (access(2) checks), operator-signed deferral 2026-11-02 (R3-S12/R3-S13).
   local dir="$1" entry="$2" name="$3"
   case "$name" in
     .trash|.staging) ;;

@@ -459,6 +459,10 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   [ -f "$SKILLS/.trash/synced/acct/old-skill/SKILL.md" ]
 
   # Exact names only: a directory whose name merely contains both is a skill.
+  # DEFERRED: AB#885 — this fixture carries a SKILL.md, so the SKILL.md guard
+  # masks the exact-name pin (a substring-match regression would stay green
+  # here); AB#885 also holds the root-mode skip guard for the search-only test
+  # and the remaining round-3 review residuals.
   skill_dir "$SKILLS/.trash .staging"
   check_skills
   verdict 1 && has_fail "$(unlisted_line "$(printf '%q' '.trash .staging')")" && ! grep -qF "note: $SKILLS/.trash .staging " <<<"$output" \
