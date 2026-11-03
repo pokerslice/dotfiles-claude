@@ -126,6 +126,33 @@ mkdoc() {
 # section_of <doc> [section] [story] -- item-section.jq on a document file.
 section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg story "${3:-}" "$1"; }
 
+# long_plan <file> <n> -- a plan whose STORY-1 Approach is a root-cause line and
+# n filler lines.
+long_plan() {
+  { printf '### [New] STORY-1: x\n\n#### Approach\nRoot cause: Hypothesis: not reproduced — long\n'
+    jq -nr --argjson n "$2" '[range($n)] | map("x") | join("\n")'
+    printf '#### Verify\n`x`\n'; } >"$1"
+}
+
+# cpu_ms <out> <command> [args...] -- the CPU milliseconds (user + system, of the
+# shell and of every child it waited for) the command takes, from the `times`
+# builtin in a fresh subshell, whose counters start at zero; the command's stdout
+# goes to <out>. CPU time, not wall time: a loaded machine slows the clock, not
+# the work (the tests/harness/feedback-port.bats cpu_ms precedent). A command that
+# fails returns its own exit status and prints nothing.
+# DEFERRED: AB#878 — shared cpu_ms helper, other SECONDS bounds (CR5, R4, R6);
+# scale near the cap (CR10, R9); measurability floor (CR11); locale-proof parse
+# (CR12); retry cost and baseline reuse (CR13, CR17); per-run assertion labels
+# (R11); third-try confirmation, baseline bias, ms rounding (CR14, CR15, CR16);
+# retry semantics and red-path runtime (R12, R13)
+cpu_ms() {
+  local out="$1"; shift
+  ( "$@" >"$out" && times ) >"$BATS_TEST_TMPDIR/cpu-times" || return $?
+  # DEFERRED: AB#878 (CR12, CR16)
+  awk '{ for (i = 1; i <= NF; i++) { f = $i; gsub(/,/, ".", f); split(f, p, "m"); sub(/s$/, "", p[2]); t += p[1] * 60 + p[2] } }
+       END { printf "%d\n", t * 1000 }' "$BATS_TEST_TMPDIR/cpu-times"
+}
+
 @test "AB822 currency: change-flow.md names the batch baseline, the five call sites, one check-and-update pair and the teardown" {
   local sec
   sec="$(section "$FLOW" '^### Skill currency check$' '^###? ')"
@@ -764,22 +791,70 @@ section_of() { jq -nRrs -f "$SECTION_JQ" --arg section "${2:-Approach}" --arg st
   [ "$(section_of "$p" Approach STORY-3)" = real ]
 }
 
-@test "AB822 item-section.jq (SR-21, CR24, R27): collection is linear -- 120k lines well inside a generous bound -- and a document over 256 KiB is exit 5, a STOP" {
-  local p t0 blk d hdr
+@test "AB822 item-section.jq (SR-21, CR24, R27): collection is linear -- the CPU time above the fixed cost grows under the ratio bound when the lines grow by the line-count factor, inside a loose CPU ceiling -- and a document over 256 KiB is exit 5, a STOP" {
+  local p n ms try verdict prev small big blk d hdr
+  local -a cpu=()
+  # The bounds, each set once here; the progress line and the failure messages
+  # read them. The test title names them in words, not numbers: bats expands a
+  # title when it loads the file, before any of these locals exist.
+  # DEFERRED: AB#878 (CR10, R9, CR11)
+  local factor=8 lines_small=7500 ratio_bound=16 clear_bound=24 ceiling_ms=20000 floor_ms=20
+  local lines_big=$((lines_small * factor))
   # No array grows inside a reduce or foreach state (quadratic on jq 1.6).
   ! grep -nE '\.[A-Za-z_]+ *\+= *\[' "$SECTION_JQ" || false
   grep -qF 'def CAP: 262144;' "$SECTION_JQ"
   p="$BATS_TEST_TMPDIR/long-plan.md"
-  { printf '### [New] STORY-1: x\n\n#### Approach\nRoot cause: Hypothesis: not reproduced — long\n'
-    jq -nr '[range(120000)] | map("x") | join("\n")'
-    printf '#### Verify\n`x`\n'; } >"$p"
-  [ "$(wc -c <"$p")" -lt 262144 ]
-  t0=$SECONDS
-  run section_of "$p" Approach STORY-1
-  [ "$status" -eq 0 ]
-  [ "$((SECONDS - t0))" -le 20 ]
-  [ "$(wc -l <<<"$output")" -eq 120001 ]
-  [ "$(head -1 <<<"$output")" = 'Root cause: Hypothesis: not reproduced — long' ]
+  # Three plans through the same path: 1 line, whose cost is the fixed cost (bash,
+  # jq start-up, compiling the filter), then lines_small and lines_big lines.
+  for n in 1 "$lines_small" "$lines_big"; do long_plan "$BATS_TEST_TMPDIR/plan-$n.md" "$n"; done
+  [ "$(wc -c <"$BATS_TEST_TMPDIR/plan-$lines_big.md")" -lt 262144 ]
+  # CPU times taken in this test, not a wall-clock bound: the parallel
+  # verification bar slows the clock, not the work. The fixed cost is the least
+  # of three 1-line samples, so one jq start-up slowed by load cannot inflate it,
+  # and it is subtracted before the ratio, so it cannot pull a quadratic ratio
+  # down. Measured on jq 1.6 at 7,500 -> 60,000 lines: fixed cost 44-52 ms; above
+  # it, linear grows 8.8-11.0x (183-206 -> 1,750-1,940 ms, idle and under load)
+  # and quadratic 30x (289 -> 8,762 ms); ratio_bound sits between them, and
+  # clear_bound well above the linear range. The big run must also stay under
+  # ceiling_ms of CPU, about 10x the 1,800-2,000 ms linear costs, which catches a
+  # linear but far slower collection. Up to three tries, so one noisy try cannot
+  # fail it: a try at clear_bound or more, or over the ceiling, ends the tries
+  # only when the next try agrees; a lone one is retried.
+  # DEFERRED: AB#878 (CR13, CR14, CR15, CR17, R12, R13)
+  prev=
+  for try in 1 2 3; do
+    cpu=()
+    for n in 1 1 1 "$lines_small" "$lines_big"; do
+      ms="$(cpu_ms "$BATS_TEST_TMPDIR/out-$n" section_of "$BATS_TEST_TMPDIR/plan-$n.md" Approach STORY-1)" ||
+        { echo "item-section.jq exited $? on the ${n}-line plan"; false; }
+      if [ -z "${cpu[n]:-}" ] || [ "$ms" -lt "${cpu[n]}" ]; then cpu[n]="$ms"; fi
+    done
+    small=$((cpu[lines_small] - cpu[1])); big=$((cpu[lines_big] - cpu[1]))
+    if [ "${cpu[lines_big]}" -ge "$ceiling_ms" ]; then verdict=slow
+    elif [ "$small" -lt "$floor_ms" ]; then verdict=unmeasurable
+    elif [ "$big" -lt $((small * ratio_bound)) ]; then verdict=linear
+    elif [ "$big" -ge $((small * clear_bound)) ]; then verdict=clearly-superlinear
+    else verdict=superlinear; fi
+    echo "# item-section.jq: 1 / ${lines_small} / ${lines_big} lines: ${cpu[1]} / ${cpu[lines_small]} / ${cpu[lines_big]} ms CPU; above the fixed cost ${small} -> ${big} ms (try ${try}: ${verdict})" >&3
+    case "$verdict" in
+      linear) break ;;
+      slow | clearly-superlinear) [ "$verdict" != "$prev" ] || break ;;
+    esac
+    prev="$verdict"
+  done
+  # Every run's output, the fixed-cost run's included: the root-cause line, then
+  # one line per filler line.
+  # DEFERRED: AB#878 (R11)
+  for n in 1 "$lines_small" "$lines_big"; do
+    [ "$(wc -l <"$BATS_TEST_TMPDIR/out-$n")" -eq $((n + 1)) ]
+    [ "$(head -1 "$BATS_TEST_TMPDIR/out-$n")" = 'Root cause: Hypothesis: not reproduced — long' ]
+  done
+  case "$verdict" in
+    linear) ;;
+    slow) echo "item-section.jq took ${cpu[lines_big]} ms CPU on ${lines_big} lines: over the ${ceiling_ms} ms ceiling"; false ;;
+    unmeasurable) echo "the ${lines_small}-line run cost ${small} ms CPU above the fixed cost, under ${floor_ms} ms: too little to measure a ratio, not a superlinear result -- raise the line counts"; false ;;
+    *) echo "CPU time above the fixed cost grew ${small} -> ${big} ms when the lines grew ${factor}x: superlinear (the bound is under ${ratio_bound}x)"; false ;;
+  esac
   # The cap: 262,144 bytes is read; one byte more is exit 5.
   hdr=$'### [New] STORY-1: x\n\n#### Approach\nok\n'
   { printf '%s' "$hdr"; head -c $((262144 - ${#hdr} - 1)) /dev/zero | tr '\0' a; printf '\n'; } >"$p"
