@@ -99,6 +99,18 @@ a client PR can never be mistaken for completing the security scope. If the
 enforce-at-rules-vs-client decision is genuinely open, surface it as an open
 question for a human during refinement — do not bury it in the delivery body.
 
+**A gate over a format another tool consumes names that consumer, and accepts a
+closed set.** A Story that adds a gate over a file another tool reads — Markdown a
+renderer reads, settings Claude Code reads — names that consumer and its version
+in its Approach, and chooses **allowlist polarity**: the gate accepts a closed set
+of shapes and fails on the rest. A denylist (reject the bad shapes, pass
+everything else) is acceptable only when the Approach enumerates the consumer's
+input routes and cites where each is documented; otherwise every review finds a
+route the consumer reads and the gate does not. (Observed: AB#662's heading gate,
+checked against a CommonMark emulator, reopened its bypass class in every review
+round — six rounds, two past the cap; AB#663 moved from a denylist to a top-level
+key allowlist after reviewers found two runtime-confirmed bypasses.)
+
 ## 3. Reconcile the source to the plan (idempotent, non-clobbering)
 
 1. **Parse the plan** into a desired set of items — each with WIT, a stable match

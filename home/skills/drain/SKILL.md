@@ -400,7 +400,21 @@ is the habit this replaces.
   break, so the "one line" shown is one line. No section and a blank one are the
   same answer, no Approach. The filter's exit **5** — a document over 256 KiB, or
   one whose plan it cannot place (a markdown body holding the section only as an
-  `<h2>` tag) — is a failed read, never an empty Approach. `$mode` is § 0 step 2's
+  `<h2>` tag) — is a failed read, never an empty Approach. **So is an Approach
+  the filter cannot place in any other shape**: when it reads none, the block
+  tests the same file — `$ITEM`, or in file mode the Story's own block of
+  `docs/exec-plan.md` (from its `### [<state>] STORY-<id>:` heading to the next
+  heading of level 1-3, so another Story's label never stops this one) — with
+  `jq -e`, nothing echoed back, for an Approach label it does not place, any
+  case: a bold label opening a block (`<p><b>Approach</b>`; `<b>` or `<strong>`
+  with any attributes, holding only `Approach` with spaces, `&nbsp;` or a
+  colon), a line whose first word is `Approach:` (a text line, or straight after
+  a block tag: `<p>Approach: …`), or a line that opens with a markdown bold
+  `**Approach**`. One found names the item and STOPs (`the item names an
+  Approach the extractor cannot place`); a sentence that only uses the word
+  approach matches none of them and still reads as no Approach. (AB#663: a
+  description in `<p><b>` sections read as no Approach, and its plan was framed
+  by hand; the write-time lint is AB#867.) `$mode` is § 0 step 2's
   (`board`, `file` or `ephemeral` — an ephemeral item has no document, so no
   Approach). Exit **1** here is a **STOP** before the gate, never a gate without
   the line:
@@ -418,6 +432,33 @@ is the habit this replaces.
     ephemeral) ;;    # no item document, so no Approach
     *) false ;;
   esac || { echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1; }
+  # None read: does the same file name an Approach in a shape the filter does not place?
+  if [[ ! $approach =~ [^[:space:]] && ${mode:-} != ephemeral ]]; then
+    doc="$ITEM" story=
+    if [ "$mode" = file ]; then doc=docs/exec-plan.md story="STORY-$id"; fi
+    rc=0
+    jq -Rse --arg story "$story" '
+      def lines: split("\r\n") | join("\n") | split("\r") | join("\n");
+      def gap: "(\\s|&nbsp;){0,20}";
+      (if $story == "" then fromjson
+         | if (.fields | type) == "object" and (.fields | has("System.Description")) then .fields["System.Description"]
+           elif has("description") then .description elif has("body") then .body else null end
+       else lines | split("\n") as $l
+         | (first(range(0; $l | length) | select($l[.] | startswith("### [")
+              and (split("] ")[1:] | join("] ") | startswith($story + ":")))) // null) as $s
+         | if $s == null then null
+           else ((first(range($s + 1; $l | length) | select($l[.] | test("\\A {0,3}#{1,3}([ \t]|\\z)")))) // ($l | length)) as $z
+             | $l[($s + 1):$z] | join("\n") end
+       end) as $d
+      | ($d | type) == "string"
+        and ($d | test("(\\A|<(p|div|li|br|td|th|blockquote|h[1-6])(\\s[^>]{0,200})?/?>)" + gap + "(<(b|strong)(\\s[^>]{0,200})?>" + gap + "approach" + gap + ":?" + gap + "</(b|strong)>|approach" + gap + ":)"; "i")
+              or (lines | test("(\\A|\\n)[ \t]*((\\*\\*|__)approach:?(\\*\\*|__)|approach:)"; "i")))' "$doc" >/dev/null || rc=$?
+    case $rc in
+      0) echo "[drain] $id: the item names an Approach the extractor cannot place — STOP"; exit 1 ;;
+      1) ;;
+      *) echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1 ;;
+    esac
+  fi
   first="$(awk 'NF { print; exit }' <<<"$approach")" || exit 1
   re1='^Root cause: Reproduced: `[^`]+` — .+$'
   re2='^Root cause: Hypothesis: not reproduced — .+$'
@@ -584,7 +625,11 @@ heredoc or quoted literal) — and framed by `untrusted-block.jq`, which
 neutralises frame tokens and drops control and bidi characters. An item with
 **no Approach** — a Bug that keeps its content in Repro Steps, an older Story —
 is no STOP: it dispatches with the fixed text `none` in the field (and § 1 showed
-it as `root cause: not labelled`). Only a failed read or a failed build is a
+it as `root cause: not labelled`). "No Approach" means none in any shape: an item
+whose document names an Approach the extractor cannot place — a bold `<b>Approach</b>`
+label, an `Approach:` line, the shapes § 1 lists, tested over the same file with
+`jq -e` and nothing echoed back — is a failed read here as at § 1, named and
+STOPped, never dispatched as `none`. Only a failed read or a failed build is a
 STOP, never a dispatch with an unframed or empty field. The block prints the
 field's value:
 <!-- DEFERRED: AB#827 (CR25, CR30, SR-26) -->
@@ -601,6 +646,33 @@ case "${mode:-}" in
   ephemeral) ;;    # no item document, so no Approach
   *) false ;;
 esac || { echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1; }
+# None read: does the same file name an Approach in a shape the filter does not place?
+if [[ ! $approach =~ [^[:space:]] && ${mode:-} != ephemeral ]]; then
+  doc="$ITEM" story=
+  if [ "$mode" = file ]; then doc=docs/exec-plan.md story="STORY-$id"; fi
+  rc=0
+  jq -Rse --arg story "$story" '
+    def lines: split("\r\n") | join("\n") | split("\r") | join("\n");
+    def gap: "(\\s|&nbsp;){0,20}";
+    (if $story == "" then fromjson
+       | if (.fields | type) == "object" and (.fields | has("System.Description")) then .fields["System.Description"]
+         elif has("description") then .description elif has("body") then .body else null end
+     else lines | split("\n") as $l
+       | (first(range(0; $l | length) | select($l[.] | startswith("### [")
+            and (split("] ")[1:] | join("] ") | startswith($story + ":")))) // null) as $s
+       | if $s == null then null
+         else ((first(range($s + 1; $l | length) | select($l[.] | test("\\A {0,3}#{1,3}([ \t]|\\z)")))) // ($l | length)) as $z
+           | $l[($s + 1):$z] | join("\n") end
+     end) as $d
+    | ($d | type) == "string"
+      and ($d | test("(\\A|<(p|div|li|br|td|th|blockquote|h[1-6])(\\s[^>]{0,200})?/?>)" + gap + "(<(b|strong)(\\s[^>]{0,200})?>" + gap + "approach" + gap + ":?" + gap + "</(b|strong)>|approach" + gap + ":)"; "i")
+            or (lines | test("(\\A|\\n)[ \t]*((\\*\\*|__)approach:?(\\*\\*|__)|approach:)"; "i")))' "$doc" >/dev/null || rc=$?
+  case $rc in
+    0) echo "[drain] $id: the item names an Approach the extractor cannot place — STOP"; exit 1 ;;
+    1) ;;
+    *) echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1 ;;
+  esac
+fi
 if [[ $approach =~ [^[:space:]] ]]; then
   approach_block="$(printf '%s' "$approach" | jq -Rrs -f "$REFS/untrusted-block.jq")" \
     || { echo "[drain] $id: approach could not be built — STOP"; exit 1; }
