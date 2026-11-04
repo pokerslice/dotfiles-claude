@@ -61,8 +61,34 @@
 # Errors (jq exit 5, which the caller turns into a STOP): a document larger than
 # 256 KiB (262,144 bytes), an empty document, one that is not a JSON object, a
 # description that is not text, no such Story block in file mode, the ambiguous
-# case above. An object with none of the three description fields reads as an
-# item with no description: no section.
+# case above, a --arg probe other than `labels`. An object with none of the three
+# description fields reads as an item with no description: no section.
+#
+# Probe mode (--arg probe labels; drain SKILL.md § 1 and § 2c pass it). Nothing
+# changes when a section is placed, blank or not. When NO <section> heading is
+# placed, the filter tests the text it renders for a label it cannot place — the
+# one parser, so the probe and the extractor agree on what is text:
+#   - HTML (the Azure DevOps field, or a description that opens with a tag): the
+#     rendering above, comments dropped, entities decoded — except that table
+#     cells and definition terms (td, th, dt, dd) and the other block-level tags
+#     (section, details, summary, …) end a line too, text inside <pre> and <code>
+#     is left out, and a quoted attribute value is part of its tag, never text;
+#   - markdown (a description that, comments set aside, does not open with a tag,
+#     and file mode's Story block from `story_block`): the md_records lines
+#     outside fences, comments removed, each line cut at its first backtick (code
+#     span text never starts a line), inline tags rendered as above;
+#   - then the code points untrusted-block.jq drops (its `dropped`, copied below)
+#     and the Unicode tag block are dropped, `*` and `_` emphasis marks removed,
+#     Unicode spaces made spaces, case folded.
+# A LABEL is a rendered line — or a markdown table cell — that, after leading
+# list, quote and heading markers (`#`, `-`, `+`, `>`, `1.`, `1)` and spaces), is
+# the section name alone or the name and `:` (spaces allowed before it), with
+# anything after the colon. That closed set is all it matches: a sentence that
+# uses the word is no label, and neither are `Approach — plan`, look-alike letters
+# or `## Approach (draft)`. A label found is exit 6 — distinct from 5 so the
+# caller can name it ("the item names an Approach the extractor cannot place")
+# instead of "could not be read"; jq has no exit 6 of its own. No label: the existing
+# behaviour, no output. The message is fixed; no item text reaches stderr.
 #
 # Cost: the input is attacker-shaped, so every pass is a linear scan or a C builtin
 # (split, join, explode, implode, indices, sort — sorting is the one n log n step,
@@ -72,7 +98,10 @@
 # sections are sliced once by index. Every regex runs on a short, bounded slice or
 # is one scan of a single character class, which cannot backtrack. Measured on jq
 # 1.6, doubling the input a little more than doubles the time (100k lines in about
-# 3 s); the 256 KiB cap bounds what is left.
+# 3 s); the 256 KiB cap bounds what is left. The probe runs only when no section is
+# placed and adds the same kind of passes: one sort of the positions of < > " ',
+# one foreach over them, one explode of the rendered text, and one anchored,
+# possessive regex per line that holds the section name.
 
 def NL: [10] | implode;
 def CAP: 262144;
@@ -213,7 +242,8 @@ def opens_with_tag:
 
 # --- markdown --------------------------------------------------------------
 # Lines are lexed once, from the first line, into records {t: text with comments
-# removed, h: {level, title} for an ATX heading outside a fence, else null}.
+# removed, h: {level, title} for an ATX heading outside a fence, else null; c: true
+# on a fence's lines, its opening and closing lines included}.
 
 # The length of the run of code point $c in $e from $i.
 def run_len($e; $i; $c):
@@ -285,13 +315,13 @@ def md_records:
   | [foreach range(0; $l | length) as $i ({f: null, com: false, o: null};
       $l[$i] as $s
       | .o = null
-      | if .f != null then .f as $f | .o = {t: $s, h: null} | (if $s | fence_close($f) then .f = null else . end)
+      | if .f != null then .f as $f | .o = {t: $s, h: null, c: true} | (if $s | fence_close($f) then .f = null else . end)
         elif .com then
           ($s | explode) as $e | ($e | indices([45, 45, 62])) as $c
           | if ($c | length) == 0 then .                       # the whole line is in the comment
             else ($e[($c[0] + 3):] | implode | md_inline($i < $last)) as $r
               | .o = {t: $r.t, h: null} | .com = $r.open end
-        elif ($s | fence_open) != null then .f = ($s | fence_open) | .o = {t: $s, h: null}
+        elif ($s | fence_open) != null then .f = ($s | fence_open) | .o = {t: $s, h: null, c: true}
         else ($s | md_inline($i < $last)) as $r
           | .o = {t: $r.t, h: (if $s[0:4] | test("\\A {0,3}#") then $r.t | md_heading else null end)}
           | .com = $r.open
@@ -318,14 +348,112 @@ def story_block($story):
     else ((first(range($s + 1; $r | length) | select($r[.].h != null and $r[.].h.level <= 3))) // ($r | length)) as $z
       | $r[($s + 1):$z] end;
 
+# --- probe mode -------------------------------------------------------------
+# untrusted-block.jq's `dropped`, copied (that file has a main body, so it cannot
+# be included); ab-886 pins the two definitions identical.
+def dropped:
+  (. <= 8) or (. >= 11 and . <= 31) or (. >= 127 and . <= 159) or . == 173
+  or . == 847 or . == 6158 or (. >= 8203 and . <= 8207) or (. >= 8234 and . <= 8238)
+  or (. >= 8288 and . <= 8292) or (. >= 8294 and . <= 8297)
+  or (. >= 65024 and . <= 65039) or . == 65279;
+# The probe drops the Unicode tag block too, which untrusted-block.jq keeps.
+def invisible: dropped or (. >= 917504 and . <= 917631);
+def spacey: . == 9 or . == 160 or . == 5760 or (. >= 8192 and . <= 8202) or . == 8239 or . == 8287 or . == 12288;
+
+# A `<` opens a tag only before a letter, `/` or `!`, as in a browser.
+def tag_start: (. >= 65 and . <= 90) or (. >= 97 and . <= 122) or . == 47 or . == 33;
+
+# Tokens as html_tokens makes them, but a quoted attribute value (a `"` or `'`
+# straight after `=`, or `= `) is part of its tag: `<a title="<p>x">` is one tag,
+# never a <p>. One linear pass over the positions of < > " ' ; a tag still open at
+# the end of the document is dropped, as a browser drops it.
+def html_tokens_q:
+  explode as $e
+  | ($e | length) as $n
+  | ([$e | indices([60]), indices([62]), indices([34]), indices([39])] | add | sort) as $ev
+  | [foreach ($ev[], $n) as $p ({m: 0, s: 0, q: 0, o: null};     # m: 0 text, 1 in a tag, 2 in a quoted value
+      .o = null
+      | if $p == $n then (if .m == 0 then .o = {text: ($e[.s:$n] | implode)} else . end)
+        elif .m == 0 then
+          (if $e[$p] == 60 and (($e[$p + 1] // 0) | tag_start)
+           then .o = {text: ($e[.s:$p] | implode)} | .m = 1 | .s = $p + 1 else . end)
+        elif .m == 1 then
+          (if $e[$p] == 62 then .o = {tag: ($e[.s:([.s + 16, $p] | min)] | implode | tagname)} | .m = 0 | .s = $p + 1
+           elif ($e[$p] == 34 or $e[$p] == 39) and ($e[$p - 1] == 61 or ($e[$p - 1] == 32 and $e[$p - 2] == 61))
+           then .m = 2 | .q = $e[$p]
+           else . end)
+        elif $e[$p] == .q then .m = 1
+        else . end;
+      select(.o != null) | .o)];
+
+def probe_break:
+  . as $n
+  | ["td", "th", "dt", "dd", "dl", "hr", "section", "article", "header", "footer", "main", "nav",
+     "aside", "details", "summary", "caption", "figure", "figcaption", "address", "thead",
+     "tbody", "tfoot"] | index([$n]) != null;
+
+# Tokens in, text out: render's rules, with every block-level tag a line break and
+# nothing of <pre> or <code> but the backtick <code> stands for. $md: raw line
+# breaks are kept (markdown lines), else folded to a space (HTML).
+def probe_render($md):
+  [foreach .[] as $k ({c: 0, o: ""};
+     if $k.tag then
+       ($k.tag | ltrimstr("/")) as $t
+       | (if $t == "pre" or $t == "code" then
+            (if $k.tag == $t then .c += 1 elif .c > 0 then .c -= 1 else . end)
+          else . end)
+       | .o = (if $t == "code" then "`" elif ($t | block_tag) or ($t | probe_break) then NL else "" end)
+     elif .c > 0 then .o = ""
+     elif $md then .o = $k.text
+     else .o = ($k.text | split("\n") | join(" ") | split("\r") | join(" ")) end;
+     .o)]
+  | join("");
+
+def html_probe_text: html_comments | html_tokens_q | probe_render(false) | decode_entities | breaks;
+
+# Records in: the lines outside fences, each cut after its first backtick.
+def md_probe_text:
+  map(select(.c != true) | .t | if index("`") == null then . else split("`")[0] + "`" end)
+  | join("\n")
+  | (if index("<") != null then html_tokens_q | probe_render(true) else . end)
+  | decode_entities | breaks;
+
+# Invisible code points and `*`/`_` dropped, Unicode spaces made spaces, case
+# folded. Printable ASCII (with TAB and LF) holds none of the others, so it takes
+# the C builtins; anything else takes the one per-code-point pass.
+def probe_norm:
+  if test("[^\\t\\n -~]") then
+    explode | map(if . == 42 or . == 95 or invisible then empty elif spacey then 32 else . end) | implode
+  else split("*") | join("") | split("_") | join("") | split("\t") | join(" ") end
+  | ascii_downcase;
+
+# Text in: true when a line, or a markdown table cell, is the $name label.
+def labelled($name):
+  ("\\A(?:[ #>+-]|[0-9]{1,9}[.)])*+" + $name + " *+(?::|\\z)") as $re
+  | probe_norm
+  | split("\n")
+  | any(.[]; index($name) != null
+        and (if test("\\A *\\|") then any(split("|")[]; test($re)) else test($re) end));
+
+# {s, d, html, rec} in (see the main body): only when no section was placed.
+def probe_hit($name):
+  (if .d != null and (.html or (.d | opens_with_tag)) then .d | html_probe_text | labelled($name) else false end)
+  or (if .rec != null and (.d == null or (.d | html_comments | opens_with_tag | not))
+      then .rec | md_probe_text | labelled($name) else false end);
+
 ($ARGS.named.section // error("item-section.jq: --arg section is required") | ascii_downcase) as $name
 | ($ARGS.named.story // "") as $story
+| ($ARGS.named.probe // "") as $probe
+| if $probe == "" or ($probe == "labels" and ($name | test("\\A[a-z][a-z ]{0,40}\\z"))) then .
+  else error("item-section.jq: --arg probe takes only labels, with a plain section name") end
 | [inputs] as $in
 | if ($in | length) != 1 or ($in[0] | type) != "string" then error("item-section.jq: run with -nRrs") else $in[0] end
 | if utf8bytelength > CAP then error("item-section.jq: the document is larger than 256 KiB") else . end
 | if test("[^ \t\r\n]") | not then error("item-section.jq: empty item document") else . end
+# {s: the section, null when none is placed; what the probe reads: d the
+# description, html when it is read as HTML, rec its markdown records (file mode: the block's)}
 | if $story != "" then
-    md_records | story_block($story) | md_section($name) // ""
+    md_records | story_block($story) | {s: md_section($name), rec: .}
   else
     # DEFERRED: AB#827 (SR-25)
     fromjson
@@ -335,16 +463,21 @@ def story_block($story):
        elif has("description") then .description
        elif has("body") then .body
        else null end)
-    | if . == null then ""
+    | if . == null then {s: null}
       elif type != "string" then error("item-section.jq: the description is not text")
       else . as $d
-        | ($d | md_records | md_section($name)) as $md
-        | if $md != null then $md
-          elif $az or ($d | opens_with_tag) then $d | html_section($name) // ""
+        | ($d | md_records) as $rec
+        | ($rec | md_section($name)) as $md
+        | if $md != null then {s: $md}
+          elif $az or ($d | opens_with_tag) then {s: ($d | html_section($name)), d: $d, html: true, rec: $rec}
           elif ($d | html_section($name)) != null then
             error("item-section.jq: a markdown description holds its \($name) section only as an <h2> tag — which form is the plan cannot be told")
-          else "" end
+          else {s: null, d: $d, html: false, rec: $rec} end
       end
   end
-| trim_ends
-| if . == "" then empty else . end
+| . as $r
+| ($r.s // "" | trim_ends) as $out
+| if $out != "" then $out
+  elif $probe != "" and $r.s == null and ($r | probe_hit($name)) then
+    "item-section.jq: the document holds the label `\($name)` where this filter cannot place it\n" | halt_error(6)
+  else empty end

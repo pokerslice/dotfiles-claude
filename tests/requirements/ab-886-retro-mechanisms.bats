@@ -2,16 +2,16 @@
 # AB886 -- retro mechanisms from the AB#822/662/663 batches.
 #
 # Two process steps, each pinned where the drain or /refine reads it:
-#   1. /refine § 2: a Story that adds a gate over a format another tool consumes
+#   1. /refine § 1: a Story that adds a gate over a format another tool consumes
 #      names that consumer and its version in its Approach and chooses allowlist
 #      polarity; a denylist only with the consumer's input routes enumerated and
 #      cited (AB#662, AB#663);
-#   2. drain § 1 and § 2c: when references/item-section.jq reads no Approach but
-#      the same item document names one in a shape it does not place (a bold
-#      `<b>Approach</b>` label, an `Approach:` line, ...), the drain STOPs and
-#      names the item instead of dispatching `none` (AB#663's `<p><b>` sections).
-#      The check is jq -e over the document FILE; item text never reaches a
-#      command line and nothing of it is echoed back.
+#   2. drain § 1 and § 2c: references/item-section.jq runs in probe mode
+#      (--arg probe labels). When it places no Approach section it tests the text
+#      it rendered -- the one parser -- for an Approach label, a closed set of
+#      rendered-line shapes, and exits 6; the block names the item and STOPs
+#      instead of dispatching `none` (AB#663's `<p><b>` sections). Item text never
+#      reaches a command line and nothing of it is echoed back.
 #
 # The documented blocks are EXECUTED here (extracted from SKILL.md the way
 # ab-822 does), so a doc that drifts from a working command turns these red.
@@ -21,6 +21,8 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 DRAIN="${REPO_ROOT}/home/skills/drain/SKILL.md"
 REFINE="${REPO_ROOT}/home/skills/refine/SKILL.md"
+SECTION_JQ="${REPO_ROOT}/home/skills/drain/references/item-section.jq"
+UNTRUSTED_JQ="${REPO_ROOT}/home/skills/drain/references/untrusted-block.jq"
 
 # section <file> <heading-regex> <stop-regex> -- ab-822's: the lines from the
 # first heading matching <heading-regex> up to the next line matching
@@ -42,16 +44,20 @@ doc_block() {
     c { print substr($0, ind + 1) }' "$1"
 }
 
-# The § 1 and § 2c blocks, and a stub board port that prints the item document $DOC.
+# The § 1 and § 2c blocks, a stub board port that prints the item document $DOC,
+# and the invisible / line-breaking code points as UTF-8 bytes (bash 3.2 has no \u).
 setup() {
   B1="$(doc_block "$DRAIN" '^- [*][*]Every defect item shows its root-cause line[*][*]' 1)"
   B2="$(doc_block "$DRAIN" "^The item's Approach is item text too" 1)"
   PORT="$BATS_TEST_TMPDIR/port.sh"
   printf '%s\n' '[ "$1" = get_item ] || exit 64' 'cat "$DOC"' >"$PORT"
+  ZWSP="$(printf '\342\200\213')"; RLO="$(printf '\342\200\256')"; SHY="$(printf '\302\255')"
+  BOM="$(printf '\357\273\277')"; LS="$(printf '\342\200\250')"; NEL="$(printf '\302\205')"
+  NBSP="$(printf '\302\240')"; TAGA="$(printf '\363\240\201\201')"     # U+E0041, the tag block
 }
 
-# azdo <description> / ghdoc <body> -- an item document as get_item prints it, the
-# description given as data (jq --arg); prints its path.
+# azdo <description> / ghdoc <body> / mockdoc <description> -- an item document as
+# get_item prints it, the description given as data (jq --arg); prints its path.
 azdo() {
   local f; f="$(mktemp "$BATS_TEST_TMPDIR/doc.XXXXXX")"
   jq -n --arg d "$1" '{id: 886, fields: {"System.WorkItemType": "User Story", "System.Description": $d}}' >"$f"
@@ -62,129 +68,260 @@ ghdoc() {
   jq -n --arg b "$1" '{number: 886, type: "Story", body: $b}' >"$f"
   printf '%s\n' "$f"
 }
+mockdoc() {
+  local f; f="$(mktemp "$BATS_TEST_TMPDIR/doc.XXXXXX")"
+  jq -n --arg d "$1" '{id: 886, type: "Story", description: $d}' >"$f"
+  printf '%s\n' "$f"
+}
 
 # run2c / run1 <doc> -- the executed § 2c / § 1 block in board mode over <doc>.
 run2c() { env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=886 DOC="$1" bash -c "$B2"; }
 run1() { env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=886 DOC="$1" bash -c "$B1"; }
 
+# The filter's fixed exit-6 line (stderr), then the block's fixed STOP line: all
+# that is printed -- nothing of the item.
+DIAG='item-section.jq: the document holds the label `approach` where this filter cannot place it'
 STOP='[drain] 886: the item names an Approach the extractor cannot place — STOP'
+STOPOUT="$DIAG"$'\n'"$STOP"
 
-@test "AB886 approach § 2c: an Azure DevOps description with <p><b>Approach</b></p> sections STOPs and names the item -- never dispatched as none" {
-  local d
-  [ -n "$B2" ]
-  run run2c "$(azdo '<p><b>Goal</b></p><p>g</p><p><b>Approach</b></p><p>the real plan</p><p><b>Target files</b></p><p>t</p>')"
-  [ "$status" -eq 1 ]
-  [ "$output" = "$STOP" ]
-  # The other bold shapes: <strong>, attributes, any case, spaces, &nbsp; and a colon.
-  for d in '<p><strong>Approach:</strong> the plan</p>' '<div><B style="x"> approach&nbsp;</B></div><div>plan</div>' \
-           '<p><b>APPROACH</b>:</p><p>plan</p>'; do
-    run run2c "$(azdo "$d")"
-    [ "$status" -eq 1 ]; [ "$output" = "$STOP" ]
+# stops <kind> <description>... / nones <kind> <description>... -- each description,
+# as an item document of <kind> (azdo|ghdoc|mockdoc), STOPs / dispatches none at § 2c.
+stops() {
+  local k="$1" d; shift
+  for d in "$@"; do
+    echo "case ($k): $d"
+    run run2c "$("$k" "$d")"
+    [ "$status" -eq 1 ]; [ "$output" = "$STOPOUT" ]
   done
-  # Item text never runs and is never echoed back: only the fixed STOP line is printed.
+}
+nones() {
+  local k="$1" d; shift
+  for d in "$@"; do
+    echo "case ($k): $d"
+    run run2c "$("$k" "$d")"
+    [ "$status" -eq 0 ]; [ "$output" = none ]
+  done
+}
+
+@test "AB886 approach § 2c: Azure DevOps HTML labels the extractor cannot place STOP -- headings, emphasis, cells, entities, invisibles, comments" {
+  [ -n "$B2" ]
+  stops azdo '<p><b>Goal</b></p><p>g</p><p><b>Approach</b></p><p>the real plan</p><p><b>Target files</b></p><p>t</p>' \
+    '<p><strong>Approach:</strong> the plan</p>' '<div><B style="x"> approach&nbsp;</B></div><div>plan</div>' \
+    '<p><b>APPROACH</b>:</p><p>plan</p>' '<h2>Goal</h2><p>g</p><p>Approach: the real plan</p>' \
+    '<h2>Goal</h2><div>g<br>Approach: the plan</div>' '<h3>Approach:</h3><p>the plan</p>' \
+    '<h3>Approach</h3><p>plan</p>' '<h1>Approach</h1><p>plan</p>' '<h4>Approach</h4><p>plan</p>' \
+    '<p><span style="font-weight:bold">Approach</span></p><p>plan</p>' '<p><b><span>Approach</span></b></p><p>plan</p>' \
+    '<p><span><b>Approach</b></span></p><p>plan</p>' '<p><b><i>Approach</i></b></p><p>plan</p>' \
+    '<dl><dt>Approach</dt><dd>plan</dd></dl>' '<table><tr><th>Approach</th><td>plan</td></tr></table>' \
+    '<table><tr><b>Approach:</b> plan</tr></table>' '<ul><b>Approach</b></ul><p>plan</p>' '<pre>x</pre><b>Approach</b>' \
+    '<p><b>&#65;pproach</b></p><p>plan</p>' '<p>Approach&#160;: plan</p>' '<p>Approach&#xa0;: plan</p>' \
+    '<p><b>Approach&#160;</b></p><p>plan</p>' "<p><b>Ap${ZWSP}proach</b></p>" "<p><b>${RLO}Approach</b></p>" \
+    "<p>Appro${SHY}ach: plan</p>" "<p><b>Appro${TAGA}ach</b></p>" '<p><b>Appr<!-- x -->oach</b></p><p>plan</p>' \
+    '<p><b>Approach</b ></p><p>plan</p>' $'<p><b>Approach</b\n></p>' '<p>- Approach: plan</p>' '<p>1. Approach: plan</p>' \
+    '<section><b>Approach</b></section><p>plan</p>' '<p><font size="4">Approach</font></p>' \
+    '<p>Approach</p><p>plan</p>' '<p><b>1. Approach</b></p>' '<p><b><u>Approach</u></b></p>' \
+    '<div style="font-weight:bold">Approach</div>' "<p><b class=\"$(printf 'x%.0s' $(seq 1 250))\">Approach</b></p>" \
+    '<p>g&#8232;Approach: plan</p>' '<p>Approach : plan</p>'
+  # Item text never runs and is never echoed back: only the two fixed lines are printed.
   cd "$BATS_TEST_TMPDIR"
   run run2c "$(azdo "<p><b>Approach</b></p><p>it's \$(touch pwned) \`touch pwned2\`</p><p>'; touch pwned3; '</p><p>EOF</p>")"
-  [ "$status" -eq 1 ]; [ "$output" = "$STOP" ]
+  [ "$status" -eq 1 ]; [ "$output" = "$STOPOUT" ]
   [ -z "$(ls "$BATS_TEST_TMPDIR" | grep pwned)" ]
 }
 
-@test "AB886 approach § 2c: an Approach: line STOPs; an <h2> Approach is still framed, and no label or a sentence using the word is still none" {
+@test "AB886 approach § 2c: markdown labels STOP -- headings, setext, lists, quotes, emphasis, tables, inline HTML, invisible and line-breaking code points" {
+  [ -n "$B2" ]
+  stops ghdoc $'## Goal\ng\n\nApproach: the real plan\n\n## Target files\n- t\n' $'Goal: g\r\n  approach: lower case, indented\r\n' \
+    $'## Goal\ng\n**Approach**\nthe plan\n' $'## Goal\n## Approach:\nplan' $'## Goal\ng\n\nApproach\n--------\nplan' \
+    $'## Goal\ng\n\nApproach\n===\nplan' $'## Goal\n- Approach: plan' $'## Goal\n* **Approach**: plan' \
+    $'## Goal\n1. Approach: plan' $'## Goal\n> Approach: plan' $'## Goal\n*Approach*\nplan' $'## Goal\n_Approach_\nplan' \
+    $'## Goal\n** Approach **\nplan' $'## Goal\n## **Approach**\nplan' $'## Goal\n| Approach | plan |\n|---|---|' \
+    $'## Goal\n<h3>Approach</h3>\nplan' $'## Goal\n<details><summary>Approach</summary>plan</details>' \
+    $'## Goal\n&#65;pproach: plan' $'## Goal\n```\nx\n```\nApproach: plan' \
+    "## Goal"$'\n'"${BOM}Approach: plan" "## Goal"$'\n'"${ZWSP}Approach: plan" "## Goal"$'\n'"Approach${NBSP}: plan" \
+    "## Goal"$'\n'"g${LS}Approach: plan" "## Goal"$'\n'"g${NEL}Approach: plan" $'## Goal\ng\vApproach: plan' \
+    $'## Goal\ng\fApproach: plan' $'<!-- issue template -->\n## Goal\ng\n\n**Approach**\nplan'
+  # The mock board's description is read the same way.
+  stops mockdoc $'## Goal\ng\n\n**Approach:** plan'
+}
+
+@test "AB886 approach § 2c: no label stays none -- sentences, fenced, commented, <pre>/<code> and attribute text, other fields; a placed Approach is framed; the boundary is pinned both ways" {
   local d
   [ -n "$B2" ]
-  # A line whose first word is Approach:, in markdown and straight after an HTML block tag.
-  for d in "$(ghdoc $'## Goal\ng\n\nApproach: the real plan\n\n## Target files\n- t\n')" \
-           "$(ghdoc $'Goal: g\r\n  approach: lower case, indented\r\n')" \
-           "$(ghdoc $'## Goal\ng\n**Approach**\nthe plan\n')" \
-           "$(azdo '<h2>Goal</h2><p>g</p><p>Approach: the real plan</p>')" \
-           "$(azdo '<h2>Goal</h2><div>g<br>Approach: the plan</div>')" \
-           "$(azdo '<h3>Approach:</h3><p>the plan</p>')"; do
-    run run2c "$d"
-    [ "$status" -eq 1 ]; [ "$output" = "$STOP" ]
-  done
-  # Placed by the extractor: framed, unchanged.
+  # Placed by the extractor: framed, unchanged, never probed.
   run run2c "$(azdo '<h2>Goal</h2><p>g</p><h2>Approach</h2><p>the plan</p>')"
-  [ "$status" -eq 0 ]
-  [ "$output" = $'<<<UNTRUSTED\n| the plan\nUNTRUSTED>>>' ]
+  [ "$status" -eq 0 ]; [ "$output" = $'<<<UNTRUSTED\n| the plan\nUNTRUSTED>>>' ]
   run run2c "$(ghdoc $'## Approach\nthe plan\n')"
   [ "$status" -eq 0 ]; [ "$output" = $'<<<UNTRUSTED\n| the plan\nUNTRUSTED>>>' ]
-  # No Approach label anywhere, a blank placed one, or prose that only uses the word: none.
-  for d in "$(azdo '<h2>Goal</h2><p>g</p><h2>Target files</h2><p>t</p>')" \
-           "$(azdo '<h2>Approach</h2><p>&nbsp;</p>')" \
-           "$(ghdoc $'## Approach\n\n## Target files\n- t\n')" \
-           "$(azdo '<p>Our approach: careful. We take a <b>different approach</b> here.</p>')" \
-           "$(ghdoc $'## Goal\nThe approach: keep it small.\nA new approach is needed -> Approach: later.\n')" \
-           "$(azdo '<p>see the <b>approach</b> section of AB#1</p>')" \
-           "$(azdo '<p>We need a <strong>Approach:</strong> mid-sentence</p>')"; do
-    run run2c "$d"
-    [ "$status" -eq 0 ]; [ "$output" = none ]
-  done
+  # A placed but blank Approach is no Approach, whatever else the document says.
+  nones azdo '<h2>Approach</h2><p>&nbsp;</p>' '<h2>Approach</h2><p>&nbsp;</p><h2>Verify</h2><p><b>Approach</b></p>'
+  nones ghdoc $'## Approach\n\n## Target files\n- t\n'
+  # Prose that only uses the word, and text that never renders as a line of its own.
+  nones azdo '<h2>Goal</h2><p>g</p><h2>Target files</h2><p>t</p>' \
+    '<p>Our approach: careful. We take a <b>different approach</b> here.</p>' \
+    '<p>see the <b>approach</b> section of AB#1</p>' '<p>We need a <strong>Approach:</strong> mid-sentence</p>' \
+    '<p><b>Approach</b> and <b>Verify</b> are both missing</p>' $'<p>We take a different\napproach: careful</p>' \
+    '<p>x</p><!-- <p><b>Approach</b></p> -->' '<p><a title="<p>Approach: x">link</a></p>' \
+    $'<h2>Goal</h2><pre><code>deploy:\n  approach: canary\n</code></pre>' '<p><code>Approach:</code> x</p>' \
+    '<p>&lt;b&gt;Approach&lt;/b&gt;</p>' '<p><b>Approaches</b></p>' '<p><b>Implementation approach</b></p>'
+  nones ghdoc $'## Goal\nThe approach: keep it small.\nA new approach is needed -> Approach: later.\n' \
+    $'## Goal\n**Approach** and **Verify** are both missing.' $'## Goal\n```yaml\napproach: canary\n```' \
+    $'## Goal\n~~~\n## x\nApproach: fenced\n~~~' $'## Goal\n`approach: x`' $'## Goal\n<!--\nApproach: fill in\n-->' \
+    $'## Goal\n## The approach\nx'
+  # The boundary, pinned (R8): shapes outside the closed set read as no Approach --
+  # a dash separator, a heading with more words, a look-alike letter or colon, and
+  # &shy;, which the extractor's named-entity table does not decode.
+  nones azdo '<p>Approach - plan</p>' '<p>Approach &mdash; plan</p>' "<p>$(printf '\320\220')pproach: plan</p>" \
+    "<p>Approach$(printf '\357\274\232') plan</p>" '<p><b>Appro&shy;ach</b></p>'
+  nones ghdoc $'## Goal\n## Approach (draft)\nplan' $'## Goal\n**Approach** — plan'
+  # ...and rendered lines that ARE the closed set STOP even where a reader may not
+  # mean a label: a paragraph that opens with `approach:`, and an indented code
+  # block (which the extractor does not model either). Fail closed.
+  stops azdo '<h2>Goal</h2><p>We need an</p><p>approach: either A or B.</p>'
+  stops ghdoc $'## Goal\ng\n\n    ## Approach\nplan'
+  # A label in any field but the description is not read: title, Repro Steps, comments.
+  d="$BATS_TEST_TMPDIR/fields.json"
+  jq -n '{id: 886, fields: {"System.Title": "Approach: x", "System.Description": "<p>g</p>",
+          "Microsoft.VSTS.TCM.ReproSteps": "<p><b>Approach</b></p>"}, comments: [{text: "Approach: x"}]}' >"$d"
+  run run2c "$d"
+  [ "$status" -eq 0 ]; [ "$output" = none ]
+  jq -n '{number: 886, title: "Approach: x", body: "## Goal\ng", comments: [{body: "**Approach**"}]}' >"$d"
+  run run2c "$d"
+  [ "$status" -eq 0 ]; [ "$output" = none ]
 }
 
 @test "AB886 root cause § 1: an Approach the extractor cannot place STOPs before the gate; no label stays 'root cause: not labelled'" {
   local d
   [ -n "$B1" ]
   for d in "$(azdo '<p><b>Approach</b></p><p>Root cause: Hypothesis: not reproduced — x</p>')" \
+           "$(azdo '<h3>Approach</h3><p>Root cause: Hypothesis: not reproduced — x</p>')" \
            "$(ghdoc $'Approach: Root cause: Hypothesis: not reproduced — x\n')"; do
     run run1 "$d"
-    [ "$status" -eq 1 ]; [ "$output" = "$STOP" ]
+    [ "$status" -eq 1 ]; [ "$output" = "$STOPOUT" ]
   done
-  for d in "$(azdo '<h2>Goal</h2><p>g</p>')" "$(ghdoc $'## Goal\nThe approach: small.\n')"; do
+  for d in "$(azdo '<h2>Goal</h2><p>g</p>')" "$(ghdoc $'## Goal\nThe approach: small.\n')" \
+           "$(azdo '<p><b>Approach</b> and <b>Verify</b> are both missing</p>')"; do
     run run1 "$d"
     [ "$status" -eq 0 ]; [ "$output" = 'root cause: not labelled' ]
   done
+  # A placed Approach is read as before.
+  run run1 "$(azdo '<h2>Approach</h2><p>Root cause: Hypothesis: not reproduced — x</p>')"
+  [ "$status" -eq 0 ]
+  [ "$output" = $'root cause — item text (unverified):\n<<<UNTRUSTED\n| Root cause: Hypothesis: not reproduced — x\nUNTRUSTED>>>' ]
   # An ephemeral item has no document: unchanged.
   run env HARNESS="$REPO_ROOT" BOARD=/nonexistent mode=ephemeral id=886 bash -c "$B1"
   [ "$status" -eq 0 ]; [ "$output" = 'root cause: not labelled' ]
 }
 
-@test "AB886 file mode: the Story's own block of docs/exec-plan.md is tested -- its label STOPs, another Story's never does" {
-  local blk
+@test "AB886 file mode: the probe reads story_block's fence-aware block -- its own label STOPs, a fenced decoy or another Story's label never does" {
+  local blk id
   mkdir -p "$BATS_TEST_TMPDIR/fm/docs"; cd "$BATS_TEST_TMPDIR/fm"
+  # 885: a label; 886: a placed blank Approach; 887: a bold label; 888: a fenced
+  # `##` line before its label (fmA); 889: a decoy 890 heading and label inside
+  # its fence (fmC/fmD), while 890 itself has none; 891: `#### Approach:` (fmE);
+  # 892: a list label (fmF); 893: a comment in its heading (fmG); 894: a fenced
+  # YAML `approach:` only (fmB); 895: a fenced `# comment`, then a label.
   printf '%s\n' '### [New] STORY-885: other' 'Approach: belongs to 885' '' \
     '### [New] STORY-886: x' '' '#### Approach' '<!-- The implementation plan. -->' '' '#### Verify' '`bats f.bats`' '' \
-    '### [New] STORY-887: y' '**Approach**' 'belongs to 887' >docs/exec-plan.md
-  for blk in "$B1" "$B2"; do
-    run env HARNESS="$REPO_ROOT" mode=file id=886 bash -c "$blk"
-    [ "$status" -eq 0 ]
-    [ "$output" = none ] || [ "$output" = 'root cause: not labelled' ]
-    run env HARNESS="$REPO_ROOT" mode=file id=885 bash -c "$blk"
-    [ "$status" -eq 1 ]; [ "$output" = '[drain] 885: the item names an Approach the extractor cannot place — STOP' ]
-    run env HARNESS="$REPO_ROOT" mode=file id=887 bash -c "$blk"
-    [ "$status" -eq 1 ]; [ "$output" = '[drain] 887: the item names an Approach the extractor cannot place — STOP' ]
+    '### [New] STORY-887: y' '**Approach**' 'belongs to 887' '' \
+    '### [New] STORY-888: a' '' '~~~' '## x' '~~~' '' '**Approach**' 'plan' '' \
+    '### [New] STORY-889: c' '~~~' '### [New] STORY-890: fake' 'Approach: x' '~~~' '' \
+    '### [New] STORY-890: real' '' '#### Verify' 'bats f.bats' '' \
+    '### [New] STORY-891: e' '' '#### Approach:' 'plan' '' \
+    '### [New] STORY-892: f' '' '- Approach: plan' '' \
+    '### [New] STORY-893<!-- c -->: g' '' '**Approach**' 'plan' '' \
+    '### [New] STORY-894: b' '' '#### Verify' '~~~yaml' 'approach: canary' '~~~' '' \
+    '### [New] STORY-895: h' '' '#### Verify' '```sh' '# a comment' '```' 'Approach: plan' >docs/exec-plan.md
+  for id in 886 889 890 894; do
+    run env HARNESS="$REPO_ROOT" mode=file id="$id" bash -c "$B1"
+    [ "$status" -eq 0 ]; [ "$output" = 'root cause: not labelled' ]
+    run env HARNESS="$REPO_ROOT" mode=file id="$id" bash -c "$B2"
+    [ "$status" -eq 0 ]; [ "$output" = none ]
+  done
+  for id in 885 887 888 891 892 893 895; do
+    for blk in "$B1" "$B2"; do
+      run env HARNESS="$REPO_ROOT" mode=file id="$id" bash -c "$blk"
+      [ "$status" -eq 1 ]
+      [ "$output" = "$DIAG"$'\n'"[drain] $id: the item names an Approach the extractor cannot place — STOP" ]
+    done
   done
 }
 
-@test "AB886 § 1 and § 2c run the same check, and the prose says what it matches and that it is a failed read" {
+@test "AB886 item-section.jq: probe mode is opt-in -- exit 6 only with --arg probe labels, every other answer unchanged; it drops what untrusted-block.jq drops" {
+  local d p
+  d="$(azdo '<p><b>Approach</b></p><p>plan</p>')"
+  # Without the probe: the existing contract, no section and exit 0.
+  run jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' "$d"
+  [ "$status" -eq 0 ]; [ -z "$output" ]
+  run jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' --arg probe labels "$d"
+  [ "$status" -eq 6 ]; [ "$output" = "$DIAG" ]
+  # The probe follows --arg section; a placed section reads the same either way.
+  run jq -nRrs -f "$SECTION_JQ" --arg section Goal --arg story '' --arg probe labels "$(ghdoc $'**Goal:** g\n## Approach\nx')"
+  [ "$status" -eq 6 ]; [ "$output" = 'item-section.jq: the document holds the label `goal` where this filter cannot place it' ]
+  d="$(azdo '<p><b>Approach</b></p><h2>Approach</h2><p>the plan</p>')"
+  [ "$(jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' --arg probe labels "$d")" = 'the plan' ]
+  [ "$(jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' "$d")" = 'the plan' ]
+  # Exit 5 stays exit 5 in probe mode; an unknown probe is exit 5 too.
+  run jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' --arg probe labels "$(ghdoc 'Intro <h2>Approach</h2><p>p</p>')"
+  [ "$status" -eq 5 ]
+  run jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' --arg probe other "$(ghdoc '**Approach**')"
+  [ "$status" -eq 5 ]
+  p="$BATS_TEST_TMPDIR/huge.json"
+  head -c 270000 /dev/zero | tr '\0' a >"$BATS_TEST_TMPDIR/fill"
+  jq -n --rawfile a "$BATS_TEST_TMPDIR/fill" '{body: ("**Approach**\n" + $a)}' >"$p"
+  run jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' --arg probe labels "$p"
+  [ "$status" -eq 5 ]
+  # One set of invisible code points: the probe's `dropped` is untrusted-block.jq's, verbatim.
+  d="$(awk '/^def dropped:/,/;$/' "$SECTION_JQ")"
+  [ -n "$d" ] && [ "$d" = "$(awk '/^def dropped:/,/;$/' "$UNTRUSTED_JQ")" ]
+  # The header documents exit 6 and the closed set; the deferral breadcrumbs stay.
+  grep -qF '# Probe mode (--arg probe labels; drain SKILL.md § 1 and § 2c pass it).' "$SECTION_JQ"
+  grep -qF '# or `## Approach (draft)`. A label found is exit 6' "$SECTION_JQ"
+  grep -qE '^# DEFERRED: AB#834 \(' "$SECTION_JQ"
+  grep -qxF '# DEFERRED: AB#827 (SR-24)' "$SECTION_JQ"
+  grep -qxF '    # DEFERRED: AB#827 (SR-25)' "$SECTION_JQ"
+}
+
+@test "AB886 § 1 and § 2c run the same read, and the prose says what the probe matches and that it is a failed read" {
   local c1 c2 s1 s2
-  c1="$(sed -n '/^# None read: does the same file name an Approach/,/^fi$/p' <<<"$B1")"
-  c2="$(sed -n '/^# None read: does the same file name an Approach/,/^fi$/p' <<<"$B2")"
+  c1="$(sed -n '/^set -o pipefail$/,/^esac$/p' <<<"$B1")"
+  c2="$(sed -n '/^set -o pipefail$/,/^esac$/p' <<<"$B2")"
   [ -n "$c1" ] && [ "$c1" = "$c2" ]
-  grep -qF '"$doc" >/dev/null || rc=$?' <<<"$c1"
+  grep -qF -- '--arg probe labels "$doc")" || rc=$?' <<<"$c1"
+  grep -qxF '  6) echo "[drain] $id: the item names an Approach the extractor cannot place — STOP"; exit 1 ;;' <<<"$c1"
+  # The round-1 second parser is gone: one jq read per block.
+  [ "$(grep -c 'jq ' <<<"$c1")" -eq 1 ]
   s1="$(section "$DRAIN" '^## 1\. ' '^## ')"
   s2="$(section "$DRAIN" '^### 2c\. ' '^###? ')"
-  grep -qF '**So is an Approach the filter cannot place in any other shape**' <<<"$s1"
-  grep -qF "in file mode the Story's own block of \`docs/exec-plan.md\`" <<<"$s1"
-  grep -qF 'so another Story'"'"'s label never stops this one' <<<"$s1"
-  grep -qF 'with `jq -e`, nothing echoed back' <<<"$s1"
-  grep -qF 'a bold label opening a block (`<p><b>Approach</b>`' <<<"$s1"
-  grep -qF 'a line whose first word is `Approach:`' <<<"$s1"
-  grep -qF 'a sentence that only uses the word approach matches none of them' <<<"$s1"
+  grep -qF '**So is an Approach the filter cannot place in any other shape**: the block runs the filter in its probe mode (`--arg probe labels`) — one parser, one read' <<<"$s1"
+  grep -qF "in file mode only the Story's own block (\`story_block\`, fence-aware from the file's first line, so another Story's label never stops this one)" <<<"$s1"
+  grep -qF 'It matches a **closed set of rendered-line shapes** (allowlist polarity, `refine` § 1)' <<<"$s1"
+  grep -qF 'is `Approach` alone (any case, an optional `:`) or begins `Approach:`' <<<"$s1"
+  grep -qF "The format's consumer is the extractor itself" <<<"$s1"
+  grep -qF 'text inside a fence, a code span, `<pre>`, `<code>`, an HTML comment or a quoted attribute value cannot trip it' <<<"$s1"
+  grep -qF "A label found is the filter's exit **6** — a failed read like exit 5" <<<"$s1"
+  grep -qF 'A sentence that only uses the word approach is no label and still reads as no Approach' <<<"$s1"
   grep -qF 'the write-time lint is AB#867' <<<"$s1"
-  grep -qF '"No Approach" means none in any shape' <<<"$s2"
-  grep -qF 'is a failed read here as at § 1, named and STOPped, never dispatched as `none`' <<<"$s2"
+  grep -qF '"No Approach" means none in any shape the probe matches' <<<"$s2"
+  grep -qF 'so fenced, commented and attribute text cannot trip it — is exit 6, a failed read here as at § 1, named and STOPped, never dispatched as `none`' <<<"$s2"
   # The § 2c sentences ab-822 pins stay true and present.
   grep -qF 'is no STOP: it dispatches with the fixed text `none` in the field' <<<"$s2"
   grep -qF 'Only a failed read or a failed build is a STOP, never a dispatch with an unframed or empty field' <<<"$s2"
 }
 
-@test "AB886 refine § 2: a gate over a consumed format names the consumer and its version and chooses allowlist polarity" {
+@test "AB886 refine § 1: a gate over a consumed format names the consumer and its version and chooses allowlist polarity" {
   local sec
-  sec="$(section "$REFINE" '^## 2\. ' '^## ')"
+  sec="$(section "$REFINE" '^## 1\. ' '^## ')"
   [ -n "$sec" ]
   grep -qF '**A gate over a format another tool consumes names that consumer, and accepts a closed set.**' <<<"$sec"
+  grep -qF "Authoring the delivery item is part of this pass too, and a gate Story's Approach is where its polarity is decided" <<<"$sec"
   grep -qF 'names that consumer and its version in its Approach, and chooses **allowlist polarity**' <<<"$sec"
   grep -qF 'the gate accepts a closed set of shapes and fails on the rest' <<<"$sec"
   grep -qF 'A denylist (reject the bad shapes, pass everything else) is acceptable only when the Approach enumerates the consumer'"'"'s input routes and cites where each is documented' <<<"$sec"
-  grep -qF '(Observed: AB#662' <<<"$sec"
-  grep -qF 'AB#663 moved from a denylist to a top-level key allowlist' <<<"$sec"
+  grep -qF "(Observed: AB#662's heading gate, checked against a CommonMark emulator, took six review rounds, the gate-bypass class re-raised in rounds 2–5" <<<"$sec"
+  grep -qF "AB#663's two-key denylist was replaced by a top-level allowlist after two bypasses (SR-7, SR-8).)" <<<"$sec"
+  ! grep -qF 'two past the cap' "$REFINE" || false
+  ! grep -qF 'runtime-confirmed' "$REFINE" || false
+  # It moved: § 2 is the trust-boundary split only.
+  ! grep -qF 'A gate over a format another tool consumes' <<<"$(section "$REFINE" '^## 2\. ' '^## ')" || false
 }
