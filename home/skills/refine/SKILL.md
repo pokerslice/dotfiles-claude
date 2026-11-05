@@ -98,9 +98,9 @@ rest. A denylist (reject the bad shapes, pass everything else) is acceptable onl
 when the Approach enumerates the consumer's input routes and cites where each is
 documented; otherwise every review finds a route the consumer reads and the gate
 does not. (Observed: AB#662's heading gate, checked against a CommonMark
-emulator, took six review rounds, the gate-bypass class re-raised in rounds 2–5;
-AB#663's two-key denylist was replaced by a top-level allowlist after two
-bypasses (SR-7, SR-8).)
+emulator, took five fix rounds (six commits), the gate-bypass class re-raised in
+rounds 2–5; AB#663's two-key denylist was replaced by a top-level allowlist after
+two bypasses (SR-7, SR-8).)
 
 ## 2. Split trust-boundary scope into its own tracked item
 

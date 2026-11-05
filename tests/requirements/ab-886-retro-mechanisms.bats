@@ -7,11 +7,13 @@
 #      polarity; a denylist only with the consumer's input routes enumerated and
 #      cited (AB#662, AB#663);
 #   2. drain § 1 and § 2c: references/item-section.jq runs in probe mode
-#      (--arg probe labels). When it places no Approach section it tests the text
-#      it rendered -- the one parser -- for an Approach label, a closed set of
-#      rendered-line shapes, and exits 6; the block names the item and STOPs
-#      instead of dispatching `none` (AB#663's `<p><b>` sections). Item text never
-#      reaches a command line and nothing of it is echoed back.
+#      (--arg probe labels). When it places no Approach section, or a blank one,
+#      it tests its own rendering of the item -- the probe shares the extractor's
+#      comment, entity, record and fence handling and has its own tag renderer --
+#      for an Approach label, a closed set of rendered-line shapes, and exits 6;
+#      the block names the item and STOPs instead of dispatching `none` (AB#663's
+#      `<p><b>` sections). Item text never reaches a command line and nothing of
+#      it is echoed back.
 #
 # The documented blocks are EXECUTED here (extracted from SKILL.md the way
 # ab-822 does), so a doc that drifts from a working command turns these red.
@@ -24,6 +26,7 @@ REFINE="${REPO_ROOT}/home/skills/refine/SKILL.md"
 SECTION_JQ="${REPO_ROOT}/home/skills/drain/references/item-section.jq"
 UNTRUSTED_JQ="${REPO_ROOT}/home/skills/drain/references/untrusted-block.jq"
 
+# DEFERRED: AB#917 (CR7)
 # section <file> <heading-regex> <stop-regex> -- ab-822's: the lines from the
 # first heading matching <heading-regex> up to the next line matching
 # <stop-regex>, whitespace runs folded to one space.
@@ -153,19 +156,20 @@ nones() {
   [ "$status" -eq 0 ]; [ "$output" = $'<<<UNTRUSTED\n| the plan\nUNTRUSTED>>>' ]
   run run2c "$(ghdoc $'## Approach\nthe plan\n')"
   [ "$status" -eq 0 ]; [ "$output" = $'<<<UNTRUSTED\n| the plan\nUNTRUSTED>>>' ]
-  # A placed but blank Approach is no Approach, whatever else the document says.
-  nones azdo '<h2>Approach</h2><p>&nbsp;</p>' '<h2>Approach</h2><p>&nbsp;</p><h2>Verify</h2><p><b>Approach</b></p>'
+  # A placed but blank Approach is no Approach -- its own heading is never the label
+  # (CR14: the rest of the document is probed; the round-3 test pins that half).
+  nones azdo '<h2>Approach</h2><p>&nbsp;</p>' '<h2>Approach</h2><p>&nbsp;</p><h2>Verify</h2><p>v</p>'
   nones ghdoc $'## Approach\n\n## Target files\n- t\n'
   # Prose that only uses the word, and text that never renders as a line of its own.
   nones azdo '<h2>Goal</h2><p>g</p><h2>Target files</h2><p>t</p>' \
     '<p>Our approach: careful. We take a <b>different approach</b> here.</p>' \
     '<p>see the <b>approach</b> section of AB#1</p>' '<p>We need a <strong>Approach:</strong> mid-sentence</p>' \
-    '<p><b>Approach</b> and <b>Verify</b> are both missing</p>' $'<p>We take a different\napproach: careful</p>' \
+    '<p>Approach and Verify are both missing</p>' $'<p>We take a different\napproach: careful</p>' \
     '<p>x</p><!-- <p><b>Approach</b></p> -->' '<p><a title="<p>Approach: x">link</a></p>' \
     $'<h2>Goal</h2><pre><code>deploy:\n  approach: canary\n</code></pre>' '<p><code>Approach:</code> x</p>' \
     '<p>&lt;b&gt;Approach&lt;/b&gt;</p>' '<p><b>Approaches</b></p>' '<p><b>Implementation approach</b></p>'
   nones ghdoc $'## Goal\nThe approach: keep it small.\nA new approach is needed -> Approach: later.\n' \
-    $'## Goal\n**Approach** and **Verify** are both missing.' $'## Goal\n```yaml\napproach: canary\n```' \
+    $'## Goal\nApproach and Verify are both missing.' $'## Goal\n```yaml\napproach: canary\n```' \
     $'## Goal\n~~~\n## x\nApproach: fenced\n~~~' $'## Goal\n`approach: x`' $'## Goal\n<!--\nApproach: fill in\n-->' \
     $'## Goal\n## The approach\nx'
   # The boundary, pinned (R8): shapes outside the closed set read as no Approach --
@@ -173,7 +177,7 @@ nones() {
   # &shy;, which the extractor's named-entity table does not decode.
   nones azdo '<p>Approach - plan</p>' '<p>Approach &mdash; plan</p>' "<p>$(printf '\320\220')pproach: plan</p>" \
     "<p>Approach$(printf '\357\274\232') plan</p>" '<p><b>Appro&shy;ach</b></p>'
-  nones ghdoc $'## Goal\n## Approach (draft)\nplan' $'## Goal\n**Approach** — plan'
+  nones ghdoc $'## Goal\n## Approach (draft)\nplan' $'## Goal\nApproach — plan'
   # ...and rendered lines that ARE the closed set STOP even where a reader may not
   # mean a label: a paragraph that opens with `approach:`, and an indented code
   # block (which the extractor does not model either). Fail closed.
@@ -190,17 +194,94 @@ nones() {
   [ "$status" -eq 0 ]; [ "$output" = none ]
 }
 
+@test "AB886 § 2c round 3: no stray '<', open tag, open quote, open <code>/<pre>, tag-led body or blank placed section hides a label -- each pinned with its control" {
+  [ -n "$B2" ]
+  # R10, SR-4, CR12 -- markdown tags are line-bounded: a `<` whose tag has not closed
+  # by the end of its line is text, and an open quote ends there too.
+  stops ghdoc $'## Goal\nEnsure a<b holds.\n\nApproach: plan' $'## Goal\nEnsure a<b holds.\n\n**Approach**\nplan' \
+    $'Latency should be <half of now.\n\n**Approach**\n\nUse a cache -> done.' $'x <y\nApproach:\nplan' \
+    $'See <a href="x\n\n**Approach**\n\nplan' $'Intro <span title="x\n**Approach**\nThe plan'
+  nones ghdoc $'## Goal\nEnsure a<b holds.\n\nOur approach: plan' $'See <a href="x\n\nOur approach: plan'
+  # ...while a real multi-line <pre>/<code> block in markdown still hides its text,
+  # up to a blank line (where CommonMark ends an HTML block).
+  stops ghdoc $'Wrap output in <pre> tags.\n\n**Approach**\nthe real plan' \
+    $'Use the <code> element here.\n\n**Approach**\n\nplan' $'## Goal\n<pre>\nx\n\nApproach: plan\n</pre>'
+  nones ghdoc $'## Goal\n<pre>\nx\napproach: canary\n</pre>' $'Use the <code> element here.\n**Approach**\nplan'
+  # HTML: any ASCII whitespace before a quoted value; an unterminated quote is read
+  # again as no quote, never the rest of the document (SR-4, CR12).
+  stops azdo '<p class="x>g</p><p><b>Approach</b></p>' '<p title=  "a>b"><b>Approach</b></p>' \
+    $'<p title=\t"a>b"><b>Approach</b></p>' $'<p title=\n"a>b"><b>Approach</b></p>' '<p title=a="b>Approach</p><p>plan</p>'
+  nones azdo '<p title="<b>Approach</b>">x</p>' '<p title=  "<b>Approach</b>">x</p>'
+  # R11, CR11 -- <pre>/<code> depth: reset by any other block-level tag but <br>,
+  # never opened by `<code/>` or `<pre/>`, a stray end tag is nothing; balanced
+  # spans still hide.
+  stops azdo '<p><code>x</p><p><b>Approach</b></p>' '<p>g</p><p><code>x</p><p><b>Approach</b></p><p>the real plan</p>' \
+    '<p><code/></p><p><b>Approach</b></p>' '<p><pre/></p><p><b>Approach</b></p>' '<pre>x<p><b>Approach</b></p>' \
+    '<code>x<p><b>Approach</b></p>' '</code></code>Approach'
+  nones azdo '<p><code>x<b>Approach</b></code></p>' '<pre>x<br>Approach:</pre>' $'<pre>x\n<b>Approach</b></pre>' \
+    '<code></code><code>Approach</code>'
+  # R12, SR-5, CR9 -- a GitHub or mock body that opens with a tag is read as
+  # markdown too; either reading's label STOPs.
+  stops ghdoc $'<div align="center">logo</div>\n\n## Goal\ng\n\n**Approach**\nplan' $'<img src=x>\n## Goal\ng\n\nApproach: plan' \
+    $'<h2>Goal</h2><p>g</p>\n\nApproach\n\nThe plan' $'<b>Approach</b>\nplan'
+  stops mockdoc $'<p align="center"><img src="x"></p>\n\n**Approach**\n\nThe plan'
+  # ...and an Azure DevOps field that holds markdown (opens with no tag) is read
+  # both ways, as round 2 read it.
+  stops azdo $'## Goal\ng\n\nApproach\n-------\nplan' $'## Goal\ng\n- **Approach**: x' $'## Goal\ng\n\n**Approach** the plan'
+  nones azdo $'## Goal\ng\n\nOur approach: plan'
+  nones ghdoc $'<div align="center">logo</div>\n\n## Goal\ng\n\n**Approaches**\nplan' $'<img src=x>\n## Goal\ng\n\nOur approach: plan'
+  # CR10 -- the name as the line's first emphasis run, text after it on the line.
+  # Told by the emphasis boundary alone, so a sentence that opens with the bold
+  # word STOPs too: telling the two apart takes a word list. Fail closed.
+  stops azdo '<p><b>Approach</b> the plan continues</p>' '<p><strong>Approach</strong>&nbsp;We will do X</p>' \
+    '<p><b>Approach</b> &mdash; do X</p>' '<p><em>Approach:</em> do X</p>' '<p><i>Approach</i> do X</p>' \
+    '<p><b>Approach</b> and <b>Verify</b> are both missing</p>'
+  stops ghdoc $'## Goal\n**Approach** the plan continues' $'## Goal\n__Approach__ do X' $'## Goal\n**Approach** — plan' \
+    $'## Goal\n* **Approach** plan' $'## Goal\n**Approach** and **Verify** are both missing.'
+  nones azdo '<p>Approach the plan continues</p>' '<p>The <b>Approach</b> continues</p>' '<p><u>Approach</u> x</p>' \
+    '<p><b>Approaches</b> vary</p>'
+  nones ghdoc $'## Goal\nApproach the plan continues' $'## Goal\nThe **Approach** continues' $'## Goal\n* Approach the plan'
+  # CR14 -- a blank placed section is probed, its own heading set aside; a
+  # non-blank one never is.
+  stops azdo '<h2>Approach</h2><p>&nbsp;</p><h2>Verify</h2><p><b>Approach</b></p>'
+  stops ghdoc $'## Approach\n\n## Verify\n**Approach**\nplan' $'<h2>Approach</h2><p>&nbsp;</p><h2>Verify</h2>\n\n**Approach**\nplan'
+  nones ghdoc $'## Approach\n\n## Verify\nv' $'<h2>Approach</h2><p>&nbsp;</p><h2>Verify</h2>\n\nv'
+  run run2c "$(azdo '<h2>Approach</h2><p>the plan</p><p><b>Approach</b></p>')"
+  [ "$status" -eq 0 ]; [ "$output" = $'<<<UNTRUSTED\n| the plan\n| \n| Approach\nUNTRUSTED>>>' ]
+  # CR15 -- a table cell splits at a `|` no backslash escapes.
+  nones ghdoc $'## Goal\n| a \\| Approach | b |'
+  stops ghdoc $'## Goal\n| a | Approach | b |'
+  # R16 residuals -- shapes outside the closed set read as no Approach...
+  nones ghdoc $'## Goal\n- [ ] Approach: x' $'## Goal\nGoal | Approach\n--- | ---\nx | y' $'## Goal\n**Approach (draft)**\nplan' \
+    $'## Goal\n\360\237\216\257 Approach: plan' $'## Goal\na. Approach: plan' $'## Goal\n2.1 Approach: plan' \
+    $'## Goal\nApproach. plan'
+  nones azdo '<h2>Approach and notes</h2><p>x</p>'
+  # ...and over-matches STOP where a reader may see no label: a wrapped markdown
+  # line that opens `approach:`, tab-indented code, <style>/<script>/<textarea>
+  # text, a table header cell, a code span or a tag that spans lines, markdown
+  # after a `<!--` that never closes (the extractor reads it as text), a literal
+  # `*` in HTML text. Fail closed.
+  stops ghdoc $'## Goal\nWe take a different\napproach: careful' $'## Goal\n\tApproach: x' \
+    $'## Goal\n<style>\nApproach:\n</style>' $'## Goal\n<script>\nApproach:\n</script>' \
+    $'## Goal\n<textarea>\nApproach:\n</textarea>' $'## Goal\n| Approach | Pros |\n|---|---|\n| a | b |' \
+    $'## Goal\n`code\n**Approach**\nend`' $'See <a title="x\n**Approach**">y</a>' \
+    $'## Goal\ng\n\n<!-- open\nApproach: x\nstill open'
+  stops azdo '<p>**Approach** the plan</p>'
+}
+
 @test "AB886 root cause § 1: an Approach the extractor cannot place STOPs before the gate; no label stays 'root cause: not labelled'" {
   local d
   [ -n "$B1" ]
   for d in "$(azdo '<p><b>Approach</b></p><p>Root cause: Hypothesis: not reproduced — x</p>')" \
            "$(azdo '<h3>Approach</h3><p>Root cause: Hypothesis: not reproduced — x</p>')" \
-           "$(ghdoc $'Approach: Root cause: Hypothesis: not reproduced — x\n')"; do
+           "$(ghdoc $'Approach: Root cause: Hypothesis: not reproduced — x\n')" \
+           "$(azdo '<p><b>Approach</b> Root cause: Hypothesis: not reproduced — x</p>')" \
+           "$(azdo '<h2>Approach</h2><p>&nbsp;</p><h2>Verify</h2><p><b>Approach</b></p>')"; do
     run run1 "$d"
     [ "$status" -eq 1 ]; [ "$output" = "$STOPOUT" ]
   done
   for d in "$(azdo '<h2>Goal</h2><p>g</p>')" "$(ghdoc $'## Goal\nThe approach: small.\n')" \
-           "$(azdo '<p><b>Approach</b> and <b>Verify</b> are both missing</p>')"; do
+           "$(azdo '<p>Approach and Verify are both missing</p>')" "$(azdo '<h2>Approach</h2><p>&nbsp;</p>')"; do
     run run1 "$d"
     [ "$status" -eq 0 ]; [ "$output" = 'root cause: not labelled' ]
   done
@@ -220,7 +301,8 @@ nones() {
   # `##` line before its label (fmA); 889: a decoy 890 heading and label inside
   # its fence (fmC/fmD), while 890 itself has none; 891: `#### Approach:` (fmE);
   # 892: a list label (fmF); 893: a comment in its heading (fmG); 894: a fenced
-  # YAML `approach:` only (fmB); 895: a fenced `# comment`, then a label.
+  # YAML `approach:` only (fmB); 895: a fenced `# comment`, then a label; 896: a
+  # blank `#### Approach`, then a bold label further down its block (CR14).
   printf '%s\n' '### [New] STORY-885: other' 'Approach: belongs to 885' '' \
     '### [New] STORY-886: x' '' '#### Approach' '<!-- The implementation plan. -->' '' '#### Verify' '`bats f.bats`' '' \
     '### [New] STORY-887: y' '**Approach**' 'belongs to 887' '' \
@@ -231,14 +313,15 @@ nones() {
     '### [New] STORY-892: f' '' '- Approach: plan' '' \
     '### [New] STORY-893<!-- c -->: g' '' '**Approach**' 'plan' '' \
     '### [New] STORY-894: b' '' '#### Verify' '~~~yaml' 'approach: canary' '~~~' '' \
-    '### [New] STORY-895: h' '' '#### Verify' '```sh' '# a comment' '```' 'Approach: plan' >docs/exec-plan.md
+    '### [New] STORY-895: h' '' '#### Verify' '```sh' '# a comment' '```' 'Approach: plan' '' \
+    '### [New] STORY-896: i' '' '#### Approach' '' '#### Verify' 'v' '' '**Approach** the plan' >docs/exec-plan.md
   for id in 886 889 890 894; do
     run env HARNESS="$REPO_ROOT" mode=file id="$id" bash -c "$B1"
     [ "$status" -eq 0 ]; [ "$output" = 'root cause: not labelled' ]
     run env HARNESS="$REPO_ROOT" mode=file id="$id" bash -c "$B2"
     [ "$status" -eq 0 ]; [ "$output" = none ]
   done
-  for id in 885 887 888 891 892 893 895; do
+  for id in 885 887 888 891 892 893 895 896; do
     for blk in "$B1" "$B2"; do
       run env HARNESS="$REPO_ROOT" mode=file id="$id" bash -c "$blk"
       [ "$status" -eq 1 ]
@@ -276,10 +359,16 @@ nones() {
   [ -n "$d" ] && [ "$d" = "$(awk '/^def dropped:/,/;$/' "$UNTRUSTED_JQ")" ]
   # The header documents exit 6 and the closed set; the deferral breadcrumbs stay.
   grep -qF '# Probe mode (--arg probe labels; drain SKILL.md § 1 and § 2c pass it).' "$SECTION_JQ"
-  grep -qF '# or `## Approach (draft)`. A label found is exit 6' "$SECTION_JQ"
-  grep -qE '^# DEFERRED: AB#834 \(' "$SECTION_JQ"
+  grep -qF "# a label it cannot place. The probe shares the extractor's comment, entity," "$SECTION_JQ"
+  grep -qF '# record and fence handling and has its own tag renderer (html_tokens_q and' "$SECTION_JQ"
+  grep -qF '# anything after it. The emphasis boundary is all that tells that shape' "$SECTION_JQ"
+  grep -qF '# Residuals, read as no label: a task-list `- [ ] Approach:`, a pipe-less GFM' "$SECTION_JQ"
+  grep -qF '# A label found is exit 6 — distinct from 5' "$SECTION_JQ"
+  ! grep -qiE 'one parser|cannot disagree|agree on what is text' "$SECTION_JQ" "$DRAIN" || false
+  grep -qE '^# DEFERRED: AB#834 \(.*SR-9\)$' "$SECTION_JQ"
   grep -qxF '# DEFERRED: AB#827 (SR-24)' "$SECTION_JQ"
   grep -qxF '    # DEFERRED: AB#827 (SR-25)' "$SECTION_JQ"
+  grep -qxF '# DEFERRED: AB#827 (SR-6, SR-7, R14, R15, R21, CR13)' "$SECTION_JQ"
 }
 
 @test "AB886 § 1 and § 2c run the same read, and the prose says what the probe matches and that it is a failed read" {
@@ -291,18 +380,29 @@ nones() {
   grep -qxF '  6) echo "[drain] $id: the item names an Approach the extractor cannot place — STOP"; exit 1 ;;' <<<"$c1"
   # The round-1 second parser is gone: one jq read per block.
   [ "$(grep -c 'jq ' <<<"$c1")" -eq 1 ]
+  # Empty assignments written out (shellcheck SC1007).
+  grep -qxF "approach='' doc='' story=''" <<<"$c1"
   s1="$(section "$DRAIN" '^## 1\. ' '^## ')"
   s2="$(section "$DRAIN" '^### 2c\. ' '^###? ')"
-  grep -qF '**So is an Approach the filter cannot place in any other shape**: the block runs the filter in its probe mode (`--arg probe labels`) — one parser, one read' <<<"$s1"
+  grep -qF '**So is an Approach the filter cannot place in any other shape**: the block runs the filter in its probe mode (`--arg probe labels`) — one read. When the filter places no Approach section, or a blank one, it tests its own rendering of the item for a label. The probe shares the extractor'"'"'s comment, entity, record and fence handling and has its own tag renderer' <<<"$s1"
+  grep -qF 'markdown — every description but an Azure DevOps field that opens with a tag, so a GitHub or mock body that opens with a tag is read both ways —' <<<"$s1"
+  grep -qF 'inline tags bounded by their line (a `<` whose tag has not closed by the end of its line is text)' <<<"$s1"
   grep -qF "in file mode only the Story's own block (\`story_block\`, fence-aware from the file's first line, so another Story's label never stops this one)" <<<"$s1"
+  grep -qF 'a blank section'"'"'s own heading set aside' <<<"$s1"
   grep -qF 'It matches a **closed set of rendered-line shapes** (allowlist polarity, `refine` § 1)' <<<"$s1"
+  grep -qF '(split at each `|` that no backslash escapes)' <<<"$s1"
   grep -qF 'is `Approach` alone (any case, an optional `:`) or begins `Approach:`' <<<"$s1"
+  grep -qF 'opens with `Approach` (an optional `:`) as its first emphasis run — `**`, `__`, `*`, `_`, `<b>`, `<strong>`, `<i>`, `<em>` — whatever follows' <<<"$s1"
+  grep -qF 'told by the emphasis boundary alone, so `**Approach** the plan continues` and `**Approach** and **Verify** are both missing` both STOP: telling them apart takes a word list, and the closed set fails closed instead' <<<"$s1"
   grep -qF "The format's consumer is the extractor itself" <<<"$s1"
-  grep -qF 'text inside a fence, a code span, `<pre>`, `<code>`, an HTML comment or a quoted attribute value cannot trip it' <<<"$s1"
+  grep -qF 'text inside a fence, a single-line code span, a `<pre>` or `<code>` up to its end tag (or the next other block-level tag; in markdown, a blank line), an HTML comment or a quoted attribute value cannot trip it' <<<"$s1"
   grep -qF "A label found is the filter's exit **6** — a failed read like exit 5" <<<"$s1"
   grep -qF 'A sentence that only uses the word approach is no label and still reads as no Approach' <<<"$s1"
+  grep -qF '`Approach — plan`, look-alike letters, `## Approach (draft)`, `**Approach (draft)**`, `<h2>Approach and notes</h2>`, a task-list `- [ ] Approach:`, a pipe-less GFM table row, an emoji before the name, `a.` or `2.1` markers, `Approach.`' <<<"$s1"
+  grep -qF 'Some shapes STOP where a reader may see no label, failing closed: a wrapped markdown line that begins `approach:`, 4-space or tab indented code, text inside `<style>`, `<script>` or `<textarea>`, a table header cell, a code span or a markdown tag that spans lines, markdown after a `<!--` that never closes (the extractor reads it as text too), a literal `*` or `_` in HTML text' <<<"$s1"
   grep -qF 'the write-time lint is AB#867' <<<"$s1"
   grep -qF '"No Approach" means none in any shape the probe matches' <<<"$s2"
+  grep -qF "found by \`item-section.jq\`'s probe mode over its own rendering when no Approach section, or only a blank one, is placed" <<<"$s2"
   grep -qF 'so fenced, commented and attribute text cannot trip it — is exit 6, a failed read here as at § 1, named and STOPped, never dispatched as `none`' <<<"$s2"
   # The § 2c sentences ab-822 pins stay true and present.
   grep -qF 'is no STOP: it dispatches with the fixed text `none` in the field' <<<"$s2"
@@ -318,10 +418,11 @@ nones() {
   grep -qF 'names that consumer and its version in its Approach, and chooses **allowlist polarity**' <<<"$sec"
   grep -qF 'the gate accepts a closed set of shapes and fails on the rest' <<<"$sec"
   grep -qF 'A denylist (reject the bad shapes, pass everything else) is acceptable only when the Approach enumerates the consumer'"'"'s input routes and cites where each is documented' <<<"$sec"
-  grep -qF "(Observed: AB#662's heading gate, checked against a CommonMark emulator, took six review rounds, the gate-bypass class re-raised in rounds 2–5" <<<"$sec"
+  grep -qF "(Observed: AB#662's heading gate, checked against a CommonMark emulator, took five fix rounds (six commits), the gate-bypass class re-raised in rounds 2–5" <<<"$sec"
   grep -qF "AB#663's two-key denylist was replaced by a top-level allowlist after two bypasses (SR-7, SR-8).)" <<<"$sec"
   ! grep -qF 'two past the cap' "$REFINE" || false
   ! grep -qF 'runtime-confirmed' "$REFINE" || false
+  ! grep -qF 'six review rounds' "$REFINE" || false
   # It moved: § 2 is the trust-boundary split only.
   ! grep -qF 'A gate over a format another tool consumes' <<<"$(section "$REFINE" '^## 2\. ' '^## ')" || false
 }

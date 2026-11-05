@@ -402,27 +402,47 @@ is the habit this replaces.
   one whose plan it cannot place (a markdown body holding the section only as an
   `<h2>` tag) — is a failed read, never an empty Approach. **So is an Approach
   the filter cannot place in any other shape**: the block runs the filter in its
-  probe mode (`--arg probe labels`) — one parser, one read. When the filter places
-  no Approach section, it tests the text it has already rendered: HTML with
-  comments dropped, tags stripped, block tags, table cells and definition terms
-  ending a line, entities decoded (named, decimal, hex); markdown as its lines
-  outside fences, comments removed, each cut at its first backtick; in file mode
-  only the Story's own block (`story_block`, fence-aware from the file's first
-  line, so another Story's label never stops this one) — with the code points
-  `untrusted-block.jq` drops (zero-width, bidi, soft hyphen, BOM) and the Unicode
-  tag block dropped first. It matches a **closed set of rendered-line shapes**
-  (allowlist polarity, `refine` § 1): a line, or a markdown table cell, that —
-  after leading `#`, `-`, `*`, `+`, `>`, `1.` and `1)` markers and every `*` or
-  `_` emphasis mark are set aside — is `Approach` alone (any case, an optional `:`)
-  or begins `Approach:`. The format's consumer is the extractor itself: the probe
-  reads `item-section.jq`'s own rendering, so the two cannot disagree about what
-  is text, and text inside a fence, a code span, `<pre>`, `<code>`, an HTML
-  comment or a quoted attribute value cannot trip it. A label found is the
-  filter's exit **6** — a failed read like exit 5 — and the block names the item
-  and STOPs (`the item names an Approach the extractor cannot place`), nothing of
-  the item echoed. A sentence that only uses the word approach is no label and
-  still reads as no Approach, as does a shape outside the set (`Approach — plan`,
-  look-alike letters, `## Approach (draft)`); the write-time lint is AB#867.
+  probe mode (`--arg probe labels`) — one read. When the filter places no Approach
+  section, or a blank one, it tests its own rendering of the item for a label. The
+  probe shares the extractor's comment, entity, record and fence handling and has
+  its own tag renderer (`item-section.jq`'s header lists where they differ): HTML
+  with comments dropped, tags stripped, block tags, table cells and definition
+  terms ending a line, entities decoded (named, decimal, hex); markdown — every
+  description but an Azure DevOps field that opens with a tag, so a GitHub or
+  mock body that opens with a tag is read both ways — as its lines outside
+  fences, comments removed, each cut at its first backtick, inline tags bounded
+  by their line (a `<` whose tag has not closed by the end of its line is text);
+  in file mode only the Story's own block
+  (`story_block`, fence-aware from the file's first line, so another Story's label
+  never stops this one); a blank section's own heading set aside — with the code
+  points `untrusted-block.jq` drops (zero-width, bidi, soft hyphen, BOM) and the
+  Unicode tag block dropped first. It matches a **closed set of rendered-line
+  shapes** (allowlist polarity, `refine` § 1): a line, or a markdown table cell
+  (split at each `|` that no backslash escapes), that — after leading `#`, `-`,
+  `*`, `+`, `>`, `1.` and `1)` markers — either, with every `*` or `_` emphasis
+  mark set aside, is `Approach` alone (any case, an optional `:`) or begins
+  `Approach:`, or opens with `Approach` (an optional `:`) as its first emphasis
+  run — `**`, `__`, `*`, `_`, `<b>`, `<strong>`, `<i>`, `<em>` — whatever follows.
+  That last shape is told by the emphasis boundary alone, so `**Approach** the
+  plan continues` and `**Approach** and **Verify** are both missing` both STOP:
+  telling them apart takes a word list, and the closed set fails closed instead.
+  The format's consumer is the extractor itself: text inside a fence, a
+  single-line code span, a `<pre>` or `<code>` up to its end tag (or the next
+  other block-level tag; in markdown, a blank line), an HTML comment or a quoted
+  attribute value cannot trip it. A label
+  found is the filter's exit **6** — a failed read like exit 5 — and the block
+  names the item and STOPs (`the item names an Approach the extractor cannot
+  place`), nothing of the item echoed. A sentence that only uses the word approach
+  is no label and still reads as no Approach, as does a shape outside the set:
+  `Approach — plan`, look-alike letters, `## Approach (draft)`, `**Approach
+  (draft)**`, `<h2>Approach and notes</h2>`, a task-list `- [ ] Approach:`, a
+  pipe-less GFM table row, an emoji before the name, `a.` or `2.1` markers,
+  `Approach.`. Some shapes STOP where a reader may see no label, failing closed: a
+  wrapped markdown line that begins `approach:`, 4-space or tab indented code,
+  text inside `<style>`, `<script>` or `<textarea>`, a table header cell, a code
+  span or a markdown tag that spans lines, markdown after a `<!--` that never
+  closes (the extractor reads it as text too), a literal `*` or `_` in HTML
+  text; the write-time lint is AB#867.
   (AB#663: a description in `<p><b>` sections read as no Approach, and its plan
   was framed by hand.) `$mode` is § 0 step 2's
   (`board`, `file` or `ephemeral` — an ephemeral item has no document, so no
@@ -434,7 +454,7 @@ is the habit this replaces.
   REFS="$HARNESS/home/skills/drain/references"
   ITEM="$(mktemp "${TMPDIR:-/tmp}/drain-item.XXXXXX")" || exit 1
   trap 'rm -f -- "$ITEM"' EXIT
-  approach= doc= story=
+  approach='' doc='' story=''
   case "${mode:-}" in
     board) doc="$ITEM"; bash "$BOARD" get_item "$id" >"$ITEM" ;;
     file) doc=docs/exec-plan.md story="STORY-$id" ;;
@@ -620,8 +640,9 @@ is no STOP: it dispatches with the fixed text `none` in the field (and § 1 show
 it as `root cause: not labelled`). "No Approach" means none in any shape the
 probe matches: an item whose document names an Approach the extractor cannot
 place — a rendered line that is the `Approach` label, the closed set § 1 lists,
-found by `item-section.jq`'s probe mode over the text it rendered, so fenced,
-commented and attribute text cannot trip it — is exit 6, a failed read here as at
+found by `item-section.jq`'s probe mode over its own rendering when no Approach
+section, or only a blank one, is placed, so fenced, commented and attribute text
+cannot trip it — is exit 6, a failed read here as at
 § 1, named and STOPped, never dispatched as `none`. Only a failed read or a failed build is a
 STOP, never a dispatch with an unframed or empty field. The block prints the
 field's value:
@@ -631,7 +652,7 @@ set -o pipefail
 REFS="$HARNESS/home/skills/drain/references"
 ITEM="$(mktemp "${TMPDIR:-/tmp}/drain-item.XXXXXX")" || exit 1
 trap 'rm -f -- "$ITEM"' EXIT
-approach= doc= story=
+approach='' doc='' story=''
 case "${mode:-}" in
   board) doc="$ITEM"; bash "$BOARD" get_item "$id" >"$ITEM" ;;
   file) doc=docs/exec-plan.md story="STORY-$id" ;;
