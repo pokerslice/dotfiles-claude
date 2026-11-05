@@ -64,7 +64,8 @@
 #     (left_to_other_component). DEFERRED: AB#805 (see the rules in the
 #     assembly below).
 #     On github the repository is the component, nothing is dropped, and
-#     `component_stamped` is null.
+#     `component_stamped` is null: the adapter itself answers only the
+#     configured repository's issues from a Project that holds several.
 #
 # ONE PROCESS, BOUNDED FAN-OUT. The port is sourced ONCE, in a subshell in the
 # project repository, and every board read is a call to its functions — never a
@@ -234,7 +235,8 @@ if [ "$platform" = mock ] || [ "$boards_dir/$platform.sh" -ef "$boards_dir/mock.
 #               bound at the call. changed is the last change of any kind;
 #               state_changed the date the item entered its current state, where
 #               the board records one (null otherwise). Empty: the platform's
-#               get_item carries none of them, so it is not read.
+#               get_item carries none of them, so it is not read (no platform
+#               today; delivery_dates is then false).
 # shellcheck disable=SC2016
 case "$platform" in
   azuredevops)
@@ -256,10 +258,10 @@ case "$platform" in
   github)
     hier_op=get_relations
     children_jq='.[]? | select(.type == "Child") | .number'
-    # DEFERRED: AB#859 — github-delivery-dates: the adapter's get_item carries no
-    # change or state-change date, so no Story is dated (delivery_dates: false)
-    # and the page says where delivery went cannot be computed.
-    item_jq=''
+    # get_item answers state_changed (when the Delivery State value was last
+    # set) and no change date, so every Story is scanned for markers; the
+    # repository is the component, so none is read.
+    item_jq='{changed: (.changed // null), state_changed: (.state_changed // null), component: null}'
     scoped=0
     component="$gh_owner/$gh_repo"
     item_url_base="$(jq -rn --arg o "$gh_owner" --arg r "$gh_repo" '"https://github.com/\($o | @uri)/\($r | @uri)/issues/"')" ;;

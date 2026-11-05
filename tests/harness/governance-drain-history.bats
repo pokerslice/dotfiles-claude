@@ -308,7 +308,8 @@ case "${1:-} ${2:-}" in
   "api graphql")
     jq -nc --arg wit "$GH_STUB_WIT" '{data: {node: {items: {pageInfo: {hasNextPage: false, endCursor: null},
       nodes: [{updatedAt: "2026-10-01T00:00:00Z", state: {name: "Deployed"}, prio: null,
-               content: {number: 7, title: "story 7", issueType: {name: $wit}, labels: {nodes: []}}}]}}}}' ;;
+               content: {number: 7, title: "story 7", repository: {nameWithOwner: "acme/widget"},
+                         issueType: {name: $wit}, labels: {nodes: []}}}]}}}}' ;;
   "issue view")
     jq -nc --arg b "$GH_STUB_BATCH" '{comments: [
       {body: "[drain-batch] \($b) claimed", author: {login: "op"}, createdAt: "2026-10-01T09:00:00Z"},
