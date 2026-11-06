@@ -6,7 +6,8 @@
 #      names that consumer and its version in its Approach and chooses allowlist
 #      polarity; a denylist only with the consumer's input routes enumerated and
 #      cited (AB#662, AB#663);
-#   2. drain § 1 and § 2c: references/item-section.jq runs in mention mode
+#   2. drain § 1 (for every candidate item, defect or not) and § 2c:
+#      references/item-section.jq runs in mention mode
 #      (--arg probe mention). A description is accepted when it places an Approach
 #      section or does not mention the word. Only when NO Approach section is
 #      placed is the description the filter read -- in file mode the Story's own
@@ -59,6 +60,8 @@ setup() {
   ZWSP="$(printf '\342\200\213')"; RLO="$(printf '\342\200\256')"; SHY="$(printf '\302\255')"
   BOM="$(printf '\357\273\277')"; TAGA="$(printf '\363\240\201\201')"     # U+E0041, the tag block
   CYR_A="$(printf '\320\220')"                                           # U+0410, a look-alike A
+  ALM="$(printf '\330\234')"                 # U+061C ARABIC LETTER MARK, outside the dropped set
+  RLM="$(printf '\342\200\217')"             # U+200F RIGHT-TO-LEFT MARK, inside it
 }
 
 # azdo <description> / ghdoc <body> / mockdoc <description> -- an item document as
@@ -86,7 +89,11 @@ run1() { env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=886 DOC="$1" bash 
 # The filter's fixed exit-6 line (stderr), then the block's fixed STOP line: all
 # that is printed -- nothing of the item.
 DIAG='item-section.jq: the description mentions `approach` but holds no readable approach section'
-STOP="[drain] 886: the item's description mentions an Approach, but no Approach section could be read — STOP"
+# stopline <id> -- the block's exit-6 STOP line for item <id>: fixed text, a fixed remedy.
+stopline() {
+  printf '%s' "[drain] $1: the item's description mentions an Approach, but no Approach section could be read — STOP (the author or operator adds a placed Approach section, or rewords)"
+}
+STOP="$(stopline 886)"
 STOPOUT="$DIAG"$'\n'"$STOP"
 
 # stops <kind> <description>... / nones <kind> <description>... -- each description,
@@ -168,7 +175,7 @@ nones() {
     '<h2>Goal</h2><p>g</p><h2>Approach</h2><p> </p>'
   nones ghdoc $'## Approach\n' $'## Approach\n\n## Verify\nv' $'## Approach\n   \n\t\n## Verify\nv'
   # The gate, both ways: a blank placed heading plus the word elsewhere is still
-  # none (the pinned residual: the write-time lint, AB#867, catches it) ...
+  # none (the pinned residual; a write-time lint is tracked as AB#867) ...
   nones azdo '<p><b>Approach</b></p><h2>Goal</h2><p>our approach: cache</p><h2>Approach</h2><p>&nbsp;</p>'
   nones ghdoc $'## Goal\nOur approach: see below.\n## Approach\n\n## Verify\nv' $'**Approach:** cache\n## Approach\n  \n'
   # ... and the same descriptions with no placed heading STOP.
@@ -176,13 +183,32 @@ nones() {
   stops ghdoc $'## Goal\nOur approach: see below.\n\n## Verify\nv' $'**Approach:** cache\n  \n'
 }
 
-@test "AB886 § 2c residuals: a look-alike letter, the word split by markup or a comment, an undecoded named entity -- no mention, none; each with its control" {
+@test "AB886 § 2c residuals: look-alike letters, markup or comment splits, undecoded named or numeric references, bidi reversal, invisibles outside the set, a heading no reader sees, a file-mode comment -- none; each with its control" {
   [ -n "$B2" ]
   nones azdo "<p>${CYR_A}pproach</p>" '<p>App<b>roach</b></p>' '<p>Appr<!-- x -->oach</p>' '<p>Appro&shy;ach</p>'
   nones ghdoc "## Goal"$'\n'"${CYR_A}pproach: plan" $'## Goal\nApp<b>roach</b>' $'## Goal\nAppr<!-- x -->oach'
-  # Controls: the same text without the split, or with a decoded entity, STOPs.
-  stops azdo '<p>Approach</p>' '<p><b>Approach</b></p>' '<p>Appro&#173;ach</p>'
-  stops ghdoc $'## Goal\nApproach: plan'
+  # A numeric reference with no `;`, or with more than 7 decimal digits; bidi-reversed
+  # text; an invisible code point outside the dropped set (U+061C).
+  nones azdo '<p>&#65pproach</p>' '<p>&#00000065;pproach</p>' "<p>${RLO}hcaorppA</p>" \
+    '<p><bdo dir="rtl">hcaorppA</bdo></p>' "<p>Appro${ALM}ach</p>"
+  # A placed heading no reader sees: after an unclosed `<!--`, `## Approach` is placed
+  # (blank), so nothing is tested.
+  nones ghdoc $'**Approach:** plan\n<!--\n## Approach\n'
+  # Controls: the same text without the split, with a decoded entity or reference,
+  # unreversed, with an invisible inside the set, or without the hidden heading, STOPs.
+  stops azdo '<p>Approach</p>' '<p><b>Approach</b></p>' '<p>Appro&#173;ach</p>' \
+    '<p>&#65;pproach</p>' '<p>&#0000065;pproach</p>' "<p>${RLO}Approach</p>" "<p>Appro${RLM}ach</p>"
+  stops ghdoc $'## Goal\nApproach: plan' $'**Approach:** plan\n<!--\n'
+  # File mode: a Story whose only mention is inside an HTML comment is none (its
+  # block's records hold their lines with comments removed); the same word outside a
+  # comment STOPs.
+  mkdir -p "$BATS_TEST_TMPDIR/fm/docs"; cd "$BATS_TEST_TMPDIR/fm"
+  printf '%s\n' '### [New] STORY-5: c' '<!-- Approach: hidden -->' '' '#### Verify' 'v' '' \
+    '### [New] STORY-6: d' 'Approach: shown' '' '#### Verify' 'v' >docs/exec-plan.md
+  run env HARNESS="$REPO_ROOT" mode=file id=5 bash -c "$B2"
+  [ "$status" -eq 0 ]; [ "$output" = none ]
+  run env HARNESS="$REPO_ROOT" mode=file id=6 bash -c "$B2"
+  [ "$status" -eq 1 ]; [ "$output" = "$DIAG"$'\n'"$(stopline 6)" ]
 }
 
 @test "AB886 § 2c hostile payload: a mention document with shell-breaking text prints only the fixed lines and runs nothing" {
@@ -260,7 +286,7 @@ nones() {
     for blk in "$B1" "$B2"; do
       run env HARNESS="$REPO_ROOT" mode=file id="$id" bash -c "$blk"
       [ "$status" -eq 1 ]
-      [ "$output" = "$DIAG"$'\n'"[drain] $id: the item's description mentions an Approach, but no Approach section could be read — STOP" ]
+      [ "$output" = "$DIAG"$'\n'"$(stopline "$id")" ]
     done
   done
 }
@@ -306,36 +332,51 @@ nones() {
   run jq -nRrs -f "$SECTION_JQ" --arg section Approach --arg story '' --arg probe mention "$p"
   [ "$status" -eq 5 ]
   # One set of invisible code points: `dropped` is untrusted-block.jq's, verbatim.
+  # Each extraction is asserted on its own line: an empty one fails the test.
   d="$(awk '/^def dropped:/,/;$/' "$SECTION_JQ")"
-  [ -n "$d" ] && [ "$d" = "$(awk '/^def dropped:/,/;$/' "$UNTRUSTED_JQ")" ]
+  [ -n "$d" ]
+  p="$(awk '/^def dropped:/,/;$/' "$UNTRUSTED_JQ")"
+  [ -n "$p" ]
+  [ "$d" = "$p" ]
   # The label probe is gone: its tokenizer, renderer and matcher.
   ! grep -qE 'html_tokens_q|probe_render|probe_break|skip_h2|md_probe_text|labelled\(|probe_hit|tag_start' "$SECTION_JQ" || false
   ! grep -qE 'probe labels|closed set of rendered-line|probe shares' "$SECTION_JQ" "$DRAIN" || false
-  # The header states the rule, its polarity, that every mention is a hit, and the residuals.
-  grep -qF '# Mention mode (--arg probe mention; drain SKILL.md § 1 and § 2c pass it). A' "$SECTION_JQ"
-  grep -qF '# description is accepted when it places a <section> section or does not mention' "$SECTION_JQ"
-  grep -qF '# and never tested; a blank one is "no Approach" as before. Only when NO section' "$SECTION_JQ"
-  grep -qF '# EVERY mention without a placed section is a hit, on purpose' "$SECTION_JQ"
-  grep -qF '# Residuals, NOT hits: a placed but blank section is "no Approach" as before' "$SECTION_JQ"
-  grep -qF '# write-time lint (AB#867) is where a blank section is caught; look-alike letters' "$SECTION_JQ"
-  grep -qF '# (`App<b>roach</b>`, a comment inside the word), and, in file mode only, text' "$SECTION_JQ"
+  # The header states the rule, its polarity, that every mention is a hit, who
+  # applies the remedy, the residuals and the cost -- read with its `# ` prefixes
+  # removed and whitespace folded.
+  d="$(awk '/^# Mention mode/ { f = 1 } f && !/^#/ { exit } f { sub(/^# ?/, ""); print }' "$SECTION_JQ" | tr -s '[:space:]' ' ')"
+  [ -n "$d" ]
+  grep -qF 'Mention mode (--arg probe mention; drain SKILL.md § 1 and § 2c pass it). A description is accepted when it places a <section> section or does not mention the word' <<<"$d"
+  grep -qF 'and never tested; a blank one is "no Approach" as before. Only when NO section heading is placed' <<<"$d"
+  grep -qF 'EVERY mention without a placed section is a hit, on purpose: prose (`our approach is`), code, a fence, a code span, an attribute value, <pre>, the word inside a longer word (`approaches`, `approach_v2`), and in board mode an HTML comment.' <<<"$d"
+  grep -qF "The remedy for a false stop is the item author's or the operator's, never the drain's — the drain does not edit the item or frame its text by hand; it stops, and releases a claimed item (drain SKILL.md § 3): add a placed section, or reword." <<<"$d"
+  grep -qF 'Residuals, NOT hits: a placed but blank section is "no Approach" as before (AB#822), even when the plan is written elsewhere in the description — a write-time lint that would catch it is tracked as AB#867;' <<<"$d"
+  grep -qF "named entities named_entity's table (below) does not decode (\`&shy;\`), numeric character references without \`;\` or with more than 7 decimal or 6 hex digits (\`&#65pproach\`, \`&#00000065;pproach\` — HTML descriptions only: CommonMark shows them literally), bidi-reversed text (U+202E then the letters reversed, \`<bdo dir=\"rtl\">\`)" <<<"$d"
+  grep -qF '(`App<b>roach</b>`, a comment inside the word), in file mode only text inside an HTML comment' <<<"$d"
+  grep -qF 'and a placed heading a reader cannot see — after an unclosed `<!--` (AB#834) or inside an attribute value (SR-24, AB#827) — whose section is placed (blank), so nothing is tested.' <<<"$d"
+  grep -qF "Without the arg the cost is about base's: an entity-dense placed section costs up to about 0.3 s more" <<<"$d"
+  grep -qF 'it added at most 2.4 s on jq 1.6 and 2.8 s on jq 1.7.1 per run' <<<"$d"
+  ! grep -qE 'within 0\.06 s|the table above|is where a blank section is caught' "$SECTION_JQ" "$DRAIN" || false
   ! grep -qiE 'blank placed heading|a placed one with no text' "$SECTION_JQ" || false
   # The deferral breadcrumbs.
   grep -qE '^# DEFERRED: AB#834 \(.*SR-9\)$' "$SECTION_JQ"
   grep -qxF '# DEFERRED: AB#827 (SR-24)' "$SECTION_JQ"
   grep -qxF '    # DEFERRED: AB#827 (SR-25)' "$SECTION_JQ"
   grep -qxF '    # DEFERRED: AB#827 (R21)' "$SECTION_JQ"
-  grep -qxF '# DEFERRED: AB#827 (SR-6, SR-7, R15)' "$SECTION_JQ"
-  [ "$(grep -A1 -xF '# DEFERRED: AB#827 (SR-6, SR-7, R15)' "$SECTION_JQ" | tail -1)" = 'def mentions($name):' ]
+  grep -qxF '# DEFERRED: AB#827 (SR-6, SR-7, R15, SR-13, SR-14)' "$SECTION_JQ"
+  [ "$(grep -A1 -xF '# DEFERRED: AB#827 (SR-6, SR-7, R15, SR-13, SR-14)' "$SECTION_JQ" | tail -1)" = 'def mentions($name):' ]
 }
 
 @test "AB886 § 1 and § 2c run the same read, and the prose states the rule, its false stops and remedy, and its residuals" {
-  local c1 c2 s1 s2
+  local c1 c2 s1 s2 s
   c1="$(sed -n '/^set -o pipefail$/,/^esac$/p' <<<"$B1")"
   c2="$(sed -n '/^set -o pipefail$/,/^esac$/p' <<<"$B2")"
-  [ -n "$c1" ] && [ "$c1" = "$c2" ]
+  [ -n "$c1" ]
+  [ -n "$c2" ]
+  [ "$c1" = "$c2" ]
   grep -qF -- '--arg probe mention "$doc")" || rc=$?' <<<"$c1"
-  grep -qxF "  6) echo \"[drain] \$id: the item's description mentions an Approach, but no Approach section could be read — STOP\"; exit 1 ;;" <<<"$c1"
+  # The exit-6 line: fixed text, a fixed remedy, `$id` the only variable.
+  grep -qxF "  6) echo \"[drain] \$id: the item's description mentions an Approach, but no Approach section could be read — STOP (the author or operator adds a placed Approach section, or rewords)\"; exit 1 ;;" <<<"$c1"
   grep -qxF "  *) echo \"[drain] \$id: the item's Approach could not be read — STOP\"; exit 1 ;;" <<<"$c1"
   # One jq read per block.
   [ "$(grep -c 'jq ' <<<"$c1")" -eq 1 ]
@@ -347,10 +388,17 @@ nones() {
   grep -qF 'A description is accepted when it places an Approach section or does not mention the word (allowlist polarity, `refine` § 1): only when the filter places NO Approach section does it test the description it read' <<<"$s1"
   grep -qF "in file mode the Story's own block — for the word \`approach\` in any case" <<<"$s1"
   grep -qF "a hit is the filter's exit **6**, a failed read like exit 5" <<<"$s1"
-  grep -qF 'Every mention is a hit on purpose — a sentence (`our approach is`), code, a comment, an attribute value, `approaches` — so an item with no plan in it can STOP' <<<"$s1"
-  grep -qF "the remedy is to add a placed Approach section (\`<h2>Approach</h2>\` on an HTML description, \`## Approach\` in markdown, the Story's \`#### Approach\` heading in file mode), or to reword" <<<"$s1"
-  grep -qF 'A placed section is never tested: a placed but blank section is "no Approach" as before (AB#822), even when the plan is written elsewhere in the description — the write-time lint (AB#867) is where a blank section is caught' <<<"$s1"
-  grep -qF "That, a look-alike letter, an invisible code point outside that set, a named entity the filter does not decode and the word split by markup (\`App<b>roach</b>\`) are the residuals \`item-section.jq\`'s header lists" <<<"$s1"
+  # The read runs for every candidate item at the gate; only the display is defect-only.
+  grep -qF "**Every candidate item's Approach is read at this gate** — every item, defect or not, whatever its class or \`Routing\`: the block under the next bullet runs once per candidate item" <<<"$s1"
+  grep -qF 'So a failed read, exit 6 included, names the item and STOPs here, before the plan is approved and before any claim, never first at § 2c' <<<"$s1"
+  grep -qF 'Only the root-cause display after the read is defect-only' <<<"$s1"
+  # ... and "the next bullet" is the one that holds the block.
+  s="$(grep -E '^- ' "$DRAIN" | grep -A1 -F "Every candidate item's Approach is read at this gate" | sed -n 2p)"
+  [[ $s == '- **Every defect item shows its root-cause line** — '* ]]
+  grep -qF 'Every mention is a hit on purpose — a sentence (`our approach is`), code, an attribute value, `approaches`, and in board mode an HTML comment — so an item with no plan in it can STOP' <<<"$s1"
+  grep -qF "The remedy — the item's author's or the operator's, never the drain's: the drain does not edit the item or frame its text by hand; it STOPs, and releases a claimed item (§ 3) — is to add a placed Approach section (\`<h2>Approach</h2>\` on an HTML description, \`## Approach\` in markdown, the Story's \`#### Approach\` heading in file mode), or to reword" <<<"$s1"
+  grep -qF 'A placed section is never tested: a placed but blank section is "no Approach" as before (AB#822), even when the plan is written elsewhere in the description — a write-time lint that would catch it is tracked as AB#867' <<<"$s1"
+  grep -qF "That, a look-alike letter, an invisible code point outside that set, a named entity the filter does not decode, a numeric reference without \`;\` or with more than 7 decimal or 6 hex digits (HTML descriptions only — CommonMark shows those literally), bidi-reversed text, the word split by markup (\`App<b>roach</b>\`), in file mode text inside an HTML comment (not tested there), and a placed heading a reader cannot see (after an unclosed \`<!--\`, or inside an attribute value) are the residuals \`item-section.jq\`'s header lists" <<<"$s1"
   # The base sentence stays: no section and a blank one are both no Approach.
   grep -qF 'No section and a blank one are the same answer, no Approach' <<<"$s1"
   ! grep -qiE 'blank placed heading|add or fill' <<<"$s1$s2" || false
@@ -358,6 +406,9 @@ nones() {
   ! grep -qiE 'cannot trip it|rendered-line|its own rendering|tag renderer|cut at its first backtick' <<<"$s1$s2" || false
   grep -qF '"No Approach" means a placed but blank Approach section — as before (AB#822), never tested — or no placed Approach section **and** no mention of the word in the description (§ 1)' <<<"$s2"
   grep -qF 'that places no Approach section but mentions the word is exit 6, a failed read here as at § 1, named and STOPped, never dispatched as `none`' <<<"$s2"
+  grep -qF '§ 1 read every candidate item, so an exit 6 here — typically a description edited since — is a single blocked item, released under § 3 while the other tracks continue, never a systemic stop' <<<"$s2"
+  grep -qF 'a Bug that keeps its content in Repro Steps, an item that places no Approach section and never mentions the word — is no STOP' <<<"$s2"
+  ! grep -qF 'an older Story' <<<"$s2" || false
   # The § 2c sentences ab-822 pins stay true and present.
   grep -qF 'is no STOP: it dispatches with the fixed text `none` in the field' <<<"$s2"
   grep -qF 'Only a failed read or a failed build is a STOP, never a dispatch with an unframed or empty field' <<<"$s2"
@@ -372,7 +423,8 @@ nones() {
   grep -qF 'names that consumer and its version in its Approach, and chooses **allowlist polarity**' <<<"$sec"
   grep -qF 'the gate accepts a closed set of shapes and fails on the rest' <<<"$sec"
   grep -qF 'A denylist (reject the bad shapes, pass everything else) is acceptable only when the Approach enumerates the consumer'"'"'s input routes and cites where each is documented' <<<"$sec"
-  grep -qF "(Observed: AB#662's heading gate, checked against a CommonMark emulator, took five fix rounds (six commits), the gate-bypass class re-raised in rounds 2–5" <<<"$sec"
+  grep -qF "(Observed: AB#662's heading gate, checked against a CommonMark emulator, took six commits: fix rounds 2–5 and a test fix, the gate-bypass class re-raised in rounds 2–5" <<<"$sec"
+  ! grep -qF 'five fix rounds' "$REFINE" || false
   grep -qF "AB#663's two-key denylist was replaced by a top-level allowlist after two bypasses (SR-7, SR-8).)" <<<"$sec"
   grep -qF "AB#886's own first design was another case: a probe for label shapes in its own rendering of HTML and markdown was replaced by an allowlist, a placed section or no mention of the word." <<<"$sec"
   ! grep -qF 'two past the cap' "$REFINE" || false

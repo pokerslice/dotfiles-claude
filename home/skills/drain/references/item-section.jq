@@ -79,17 +79,25 @@
 # one fixed stderr line that holds only the section name; jq has no exit 6 of its
 # own. No hit: the existing behaviour, no output.
 # EVERY mention without a placed section is a hit, on purpose: prose (`our
-# approach is`), code, a fence, a code span, an HTML comment, an attribute value,
-# <pre>, the word inside a longer word (`approaches`, `approach_v2`). The remedy
-# for a false stop is to add a placed section, or to reword.
+# approach is`), code, a fence, a code span, an attribute value, <pre>, the word
+# inside a longer word (`approaches`, `approach_v2`), and in board mode an HTML
+# comment. The remedy for a false stop is the item author's or the operator's,
+# never the drain's — the drain does not edit the item or frame its text by hand;
+# it stops, and releases a claimed item (drain SKILL.md § 3): add a placed
+# section, or reword.
 # Residuals, NOT hits: a placed but blank section is "no Approach" as before
-# (AB#822), even when the plan is written elsewhere in the description — the
-# write-time lint (AB#867) is where a blank section is caught; look-alike letters
+# (AB#822), even when the plan is written elsewhere in the description — a
+# write-time lint that would catch it is tracked as AB#867; look-alike letters
 # (a Cyrillic `А`), invisible code points outside the dropped set, named entities
-# the table above does not decode (`&shy;`), the word split by markup
-# (`App<b>roach</b>`, a comment inside the word), and, in file mode only, text
-# inside an HTML comment (story_block's records hold their lines with comments
-# removed).
+# named_entity's table (below) does not decode (`&shy;`), numeric character
+# references without `;` or with more than 7 decimal or 6 hex digits (`&#65pproach`,
+# `&#00000065;pproach` — HTML descriptions only: CommonMark shows them
+# literally), bidi-reversed text (U+202E then the letters reversed, `<bdo
+# dir="rtl">`), the word split by markup (`App<b>roach</b>`, a comment inside the
+# word), in file mode only text inside an HTML comment (story_block's records hold
+# their lines with comments removed), and a placed heading a reader cannot see —
+# after an unclosed `<!--` (AB#834) or inside an attribute value (SR-24, AB#827)
+# — whose section is placed (blank), so nothing is tested.
 #
 # Cost: the input is attacker-shaped, so every pass is a linear scan or a C builtin
 # (split, join, explode, implode, indices, sort — sorting is the one n log n step,
@@ -108,7 +116,9 @@
 # on jq 1.7.1 per run — 256 KiB of bare `&`, one entity piece per byte; 256 KiB
 # of `&#65;` or `&a;` added 0.9-2.2 s, an HTML description 0.6-1.0 s, a file-mode
 # block 1.1-1.3 s — and the drain runs it twice per item (§ 1 and § 2c). Without
-# the arg the cost is base's (within 0.06 s on every corpus measured).
+# the arg the cost is about base's: an entity-dense placed section costs up to
+# about 0.3 s more (the `entity_shaped` test runs before each capture), a run of
+# bare `&` less (no capture runs on it).
 
 def NL: [10] | implode;
 def CAP: 262144;
@@ -376,7 +386,7 @@ def tag_block: . >= 917504 and . <= 917631;
 # Text in: true when, entities decoded, the dropped code points and the tag block
 # removed and ASCII case folded, it contains $name — one plain substring test, no
 # regex over the text.
-# DEFERRED: AB#827 (SR-6, SR-7, R15)
+# DEFERRED: AB#827 (SR-6, SR-7, R15, SR-13, SR-14)
 def mentions($name):
   decode_entities
   | explode | map(select((dropped or tag_block) | not)) | implode
@@ -392,8 +402,9 @@ def mentions($name):
 | if ($in | length) != 1 or ($in[0] | type) != "string" then error("item-section.jq: run with -nRrs") else $in[0] end
 | if utf8bytelength > CAP then error("item-section.jq: the document is larger than 256 KiB") else . end
 | if test("[^ \t\r\n]") | not then error("item-section.jq: empty item document") else . end
-# {s: the section, null when none is placed; d: the text mention mode tests — the
-# description as its raw string, or file mode's Story block records}
+# {s: the section, null when none is placed} and the text mention mode tests:
+# d, the description as its raw string (board mode), or rec, the Story block's
+# records (file mode)
 | if $story != "" then
     md_records | story_block($story) | {s: md_section($name), rec: .}
   else
