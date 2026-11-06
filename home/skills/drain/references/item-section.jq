@@ -375,6 +375,7 @@ def story_block($story):
 # --- mention mode -----------------------------------------------------------
 # untrusted-block.jq's `dropped`, copied (that file has a main body, so it cannot
 # be included); ab-886 pins the two definitions identical.
+# DEFERRED: AB#827 (AB#886 round 4: share `dropped` through a module, not a copy)
 def dropped:
   (. <= 8) or (. >= 11 and . <= 31) or (. >= 127 and . <= 159) or . == 173
   or . == 847 or . == 6158 or (. >= 8203 and . <= 8207) or (. >= 8234 and . <= 8238)

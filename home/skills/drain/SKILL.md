@@ -441,6 +441,7 @@ is the habit this replaces.
   Approach). Exit **1** here is a **STOP** before the gate, never a gate without
   the line:
   <!-- DEFERRED: AB#827 (CR30, SR-23, SR-24, SR-26) -->
+  <!-- DEFERRED: AB#827 (AB#886 round 4: one read helper for § 1 and § 2c, not two copies) -->
   ```sh
   set -o pipefail
   REFS="$HARNESS/home/skills/drain/references"
