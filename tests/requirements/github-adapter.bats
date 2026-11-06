@@ -79,7 +79,7 @@ setup() {
 
 @test "github: port.sh dispatches query_ready to the github adapter" {
   cd "$REPO_ROOT" || exit 1
-  tmp="$(mktemp)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/github-adapter.XXXXXX")"
   cat >"$tmp" <<EOF
 BOARD_PLATFORM=github
 GITHUB_OWNER=pokerslice

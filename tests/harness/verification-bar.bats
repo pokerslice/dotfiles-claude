@@ -9,7 +9,7 @@
 setup() {
   REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
   BAR="${REPO}/scripts/drain/verification-bar.sh"
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/verification-bar-bats.XXXXXX")"
 }
 
 teardown() {

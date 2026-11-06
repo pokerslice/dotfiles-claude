@@ -237,7 +237,7 @@ if [ -n "$(git -C "$_scope_ws" status --porcelain)" ]; then
   _scope_announce "WARNING: the worktree is dirty — uncommitted changes are NOT part of this comparison"
 fi
 
-_scope_tmp="$(mktemp -d)"
+_scope_tmp="$(mktemp -d "${TMPDIR:-/tmp}/check-scope.XXXXXX")"
 trap 'rm -rf "$_scope_tmp"' EXIT
 : >"$_scope_tmp/excess"
 

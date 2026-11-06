@@ -240,7 +240,7 @@ _vbar_run_clean() {
     echo "verification-bar.sh: '$src' is not a git worktree" >&2
     exit 66  # EX_NOINPUT
   }
-  clone="$(mktemp -d)" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 73; }
+  clone="$(mktemp -d "${TMPDIR:-/tmp}/verification-bar-clone.XXXXXX")" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 73; }
   # shellcheck disable=SC2064  # expand $clone now: the path must survive into the trap
   trap "rm -rf '$clone'" EXIT
   echo "### clean-clone: cloning $top (committed HEAD only) ###"

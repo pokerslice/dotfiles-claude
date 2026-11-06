@@ -71,7 +71,7 @@ setup_file() {
 # `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing the
 # directory and fixture_repo_copy recreating it.
 setup_v2_fixture() {
-  V2_PARENT="$(mktemp -d)"; V2_PARENT="$(cd -P "$V2_PARENT" && pwd)"
+  V2_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/req-481-v2-parent.XXXXXX")"; V2_PARENT="$(cd -P "$V2_PARENT" && pwd)"
   V2_REPO="$V2_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$V2_REPO"
 }
@@ -223,7 +223,7 @@ setup_v2_fixture() {
 
 @test "REQ-481: record-verification.sh parses a conforming 'REQ-NNN: ...' test name to Pass" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..1
 ok 1 REQ-509: (a) create_item with a spaced work-item type never puts a literal space in the request URL
@@ -239,7 +239,7 @@ EOF
 
 @test "REQ-481: record-verification.sh still falls back to Fail when a requirement's tests didn't run" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   # No REQ-509 line at all — simulates the "genuinely didn't run" case. The
   # fallback loop (harvesting @verifies annotations straight from the real
   # tests/requirements/*.bats files) must still mark it Fail; that fallback
@@ -270,7 +270,7 @@ EOF
 # REQ-NNN passes; a skip must never be silently absorbed into a Pass.
 @test "REQ-481: record-verification.sh records a requirement whose only test is skipped as Fail, not Pass" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..1
 ok 1 REQ-533: (a) a skipped test # skip AB#534 waiver pending
@@ -287,7 +287,7 @@ EOF
 
 @test "REQ-481: record-verification.sh records Pass when a requirement has a real pass alongside a skip, but surfaces the skip" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..2
 ok 1 REQ-380: (a) the real assertion that actually verifies the requirement
@@ -318,7 +318,7 @@ EOF
 # trailing '# skip'-shaped comment.
 @test "REQ-481: record-verification.sh records Fail when a 'not ok' line carries a skip-shaped comment, even with a passing sibling" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..2
 ok 1 REQ-538: (a) a passing sibling
@@ -340,7 +340,7 @@ EOF
 # failures; this pins that the skip-shaped 'not ok' is no exception.)
 @test "REQ-481: record-verification.sh records Fail when the failing not-ok/skip-shaped line arrives before the passing sibling" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..2
 not ok 1 REQ-539: (a) a genuine failure # skip forged-or-accidental
@@ -366,7 +366,7 @@ EOF
 @test "REQ-481: record-verification.sh recognizes widened skip-directive spellings (SKIP:, skipped, skip_ci)" {
   cd "$REPO_ROOT" || exit 1
 
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   printf '1..1\nok 1 REQ-901: (a) widened form colon-suffixed # SKIP: reason here\n' >"$tap"
   TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
   [ "$status" -eq 0 ]
@@ -374,7 +374,7 @@ EOF
   [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
   rm -f "$tap"
 
-  tap="$(mktemp)"
+  tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   printf '1..1\nok 1 REQ-902: (a) widened form past-tense # skipped for now\n' >"$tap"
   TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
   [ "$status" -eq 0 ]
@@ -382,7 +382,7 @@ EOF
   [[ "$output" =~ "WARNING: 1 skipped/TODO test(s)" ]]
   rm -f "$tap"
 
-  tap="$(mktemp)"
+  tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   printf '1..1\nok 1 REQ-903: (a) widened form underscore-suffixed # skip_ci flaky\n' >"$tap"
   TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
   [ "$status" -eq 0 ]
@@ -402,7 +402,7 @@ EOF
   cd "$REPO_ROOT" || exit 1
 
   # TODO-only requirement: no evidence -> Fail, surfaced.
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   printf '1..1\nok 1 REQ-950: (a) not yet implemented # TODO implement me\n' >"$tap"
   TEST_RESULTS_FILE="$tap" run bash scripts/record-verification.sh --version v1.0.0-test
   [ "$status" -eq 0 ]
@@ -412,7 +412,7 @@ EOF
   rm -f "$tap"
 
   # TODO alongside a real pass: the pass decides, but the TODO is surfaced.
-  tap="$(mktemp)"
+  tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..2
 ok 1 REQ-951: (a) real assertion
@@ -426,7 +426,7 @@ EOF
 
   # A "not ok ... # TODO" is a reported failure, not a TODO -- same
   # forged/accidental-directive reasoning as the SKIP case.
-  tap="$(mktemp)"
+  tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..2
 ok 1 REQ-952: (a) a passing sibling
@@ -452,7 +452,7 @@ EOF
 # plan, a repeated test number, and a test number outside the plan's range.
 @test "REQ-481: record-verification.sh rejects a TAP stream with a forged extra result line beyond the declared plan" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   # A genuine single-test plan (1..1) with a SECOND, forged result line
   # appended -- exactly the "ok 42 REQ-994: forged" attack shape, scaled
   # down to a plan of 1.
@@ -476,7 +476,7 @@ EOF
 
 @test "REQ-481: record-verification.sh accepts a legitimate TAP stream whose result-line count matches its plan" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..2
 ok 1 REQ-995: (a) first real assertion
@@ -493,7 +493,7 @@ EOF
 
 @test "REQ-481: record-verification.sh rejects a TAP stream with a repeated test number" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   # Plan says 2, two result lines are present, but both claim to be test #1
   # -- a legitimate TAP run never reissues a number, so this names forgery
   # even though the raw line COUNT happens to match the plan.
@@ -515,7 +515,7 @@ EOF
 
 @test "REQ-481: record-verification.sh rejects a TAP stream with an out-of-range test number" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   # Plan says 1..1, but the (only) result line claims to be test #42 --
   # outside the declared range, even though there is exactly one result
   # line (a count-only check would miss this).
@@ -536,7 +536,7 @@ EOF
 
 @test "REQ-481: record-verification.sh refuses a TAP stream with no plan line at all" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   printf 'ok 1 REQ-998: a result with no leading 1..N plan
 ' >"$tap"
 
@@ -550,7 +550,7 @@ EOF
 
 @test "REQ-481: record-verification.sh scrubs a CR from a duplicate-number diagnostic line" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   # A CR embedded in the forged line -- terminals treat a bare CR as
   # "return to column 0", which a crafted description could otherwise abuse
   # to overwrite/hide the real diagnostic when echoed. printf's \r and \n
@@ -571,7 +571,7 @@ EOF
 
 @test "REQ-481: record-verification.sh emits a ::warning:: annotation on stdout when skips/TODOs are present" {
   cd "$REPO_ROOT" || exit 1
-  local tap; tap="$(mktemp)"
+  local tap; tap="$(mktemp "${TMPDIR:-/tmp}/req-481.XXXXXX")"
   cat >"$tap" <<'EOF'
 1..1
 ok 1 REQ-993: (a) a waived case # skip AB#534 waiver pending
@@ -592,7 +592,7 @@ EOF
 # @falsifies section:Test-name @verifies contract (record-verification.sh parser)
 @test "REQ-481: validate-config.sh fails when an @test name under tests/requirements contains a hash character" {
   cd "$REPO_ROOT" || exit 1
-  local fixture_dir; fixture_dir="$(mktemp -d)"
+  local fixture_dir; fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/req-481-fixture-dir.XXXXXX")"
   local at="@"
   {
     echo '#!/usr/bin/env bats'
@@ -611,7 +611,7 @@ EOF
 
 @test "REQ-481: validate-config.sh rejects a test name that references a requirement without a leading 'REQ-NNN:'" {
   cd "$REPO_ROOT" || exit 1
-  local fixture_dir; fixture_dir="$(mktemp -d)"
+  local fixture_dir; fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/req-481-fixture-dir.XXXXXX")"
   # Built via concatenation, not a literal heredoc: bats' own file loader
   # preprocesses any line that looks like "@test ..." wherever it appears in
   # the source file, including inside a heredoc, which would otherwise mangle
@@ -635,7 +635,7 @@ EOF
 
 @test "REQ-481: validate-config.sh accepts a conforming 'REQ-NNN: ...' test name" {
   cd "$REPO_ROOT" || exit 1
-  local fixture_dir; fixture_dir="$(mktemp -d)"
+  local fixture_dir; fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/req-481-fixture-dir.XXXXXX")"
   local at="@"
   {
     echo '#!/usr/bin/env bats'

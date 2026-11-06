@@ -116,7 +116,7 @@ setup() {
   REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd -P)"
   PLAN="${REPO}/scripts/drain/plan-tracks.sh"
   SCOPE="${REPO}/scripts/drain/check-scope.sh"
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/drain-parallel.XXXXXX")"
 
   export DRAIN_HOOK_LIB="${REPO}/home/hooks/lib.sh"
   unset DRAIN_SHARED_TAILS_FILE

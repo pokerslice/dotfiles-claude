@@ -8,7 +8,7 @@ setup() {
   REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
   FAL="${REPO}/scripts/drain/falsify.sh"
   BEL="${REPO}/scripts/drain/check-batch-belongs.sh"
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/drain-falsify.XXXXXX")"
 }
 teardown() {
   [ -n "${TMP:-}" ] && rm -rf "$TMP"

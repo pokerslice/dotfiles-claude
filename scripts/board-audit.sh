@@ -124,7 +124,7 @@ auth_curl() {
   curl -s -H "$_AZDO_AUTH_HEADER" "$@"  # board-port-access-ok: same bypass as azdo_base above; retired with the audit in Phase 6c
 }
 
-records_file="$(mktemp)"
+records_file="$(mktemp "${TMPDIR:-/tmp}/board-audit-records-file.XXXXXX")"
 trap 'rm -f "${records_file:-}"' EXIT
 
 # reduce_batch — map a workitemsbatch response to compact NDJSON records.

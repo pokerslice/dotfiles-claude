@@ -129,7 +129,7 @@ run_conformance() {
 # -----------------------------------------------------------------------------
 
 @test "REQ-524: a fallback credential run announces the fallback and its rotation obligation (PAT mode)" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-524-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""
@@ -161,7 +161,7 @@ SH
 }
 
 @test "REQ-524: an ambient-identity run does not announce the legacy PAT fallback (AAD mode)" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-524-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""

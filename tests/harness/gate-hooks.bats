@@ -26,9 +26,9 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 HOOKS="${REPO_ROOT}/home/hooks"
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/gate-hooks-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
-  WORK="$(mktemp -d)"; WORK="$(cd -P "$WORK" && pwd)"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/gate-hooks-work.XXXXXX")"; WORK="$(cd -P "$WORK" && pwd)"
   # The override is an environment knob; a leaked one would silently turn every
   # denial assertion into a vacuous pass. RUNNER_ID is the same shape of hazard
   # for the one-writer tests below: inherited from the invoking shell it could

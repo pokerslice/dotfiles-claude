@@ -65,7 +65,7 @@ write_gate() {
 
 # sandbox — a fresh copy of the template tree, at $SANDBOX.
 sandbox() {
-  SANDBOX_PARENT="$(mktemp -d)"
+  SANDBOX_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/governance-profile-sandbox-parent.XXXXXX")"
   SANDBOX="$SANDBOX_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SANDBOX"
 }

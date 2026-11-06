@@ -16,11 +16,11 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 HOOK="${REPO_ROOT}/home/hooks/session-context.sh"
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/session-context-hook-wiring-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
   mkdir -p "$FAKE_HOME/.claude/hooks"
 
-  R="$(mktemp -d)"; R="$(cd -P "$R" && pwd)"
+  R="$(mktemp -d "${TMPDIR:-/tmp}/session-context-hook-wiring.XXXXXX")"; R="$(cd -P "$R" && pwd)"
   git init -q "$R"
   git -C "$R" config user.email tester@example.com
   git -C "$R" config user.name Tester

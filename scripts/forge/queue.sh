@@ -1284,7 +1284,7 @@ _queue_gate_set() {
     done
   fi
 
-  work="$(mktemp -d)"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/forge-queue-work.XXXXXX")"
   rc=0
   tree="$(_queue_build "$work" "${build_args[@]}")" || rc=$?
   if [ "$rc" -eq 3 ]; then
@@ -1324,7 +1324,7 @@ _queue_gate_set() {
   local chome=""
   local -a _contain_env=() _contain_cmd=()
   if [ "${_QUEUE_CONTAINMENT}" != "none" ]; then
-    chome="$(mktemp -d)" || {
+    chome="$(mktemp -d "${TMPDIR:-/tmp}/forge-queue-chome.XXXXXX")" || {
       echo "ERROR: could not create a throwaway HOME for gate containment" >&2
       rm -rf "$work"; return 1
     }

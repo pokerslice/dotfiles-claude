@@ -12,7 +12,7 @@ REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
 PORT="${REPO_ROOT}/scripts/boards/port.sh"
 
 setup() {
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/req-599.XXXXXX")"
   cat >"$TMP/board.env" <<'EOF'
 BOARD_PLATFORM=azuredevops
 AZDO_ORG=test-org

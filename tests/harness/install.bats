@@ -6,7 +6,7 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 load '../lib/fixture-repo'
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/install-bats-fake-home.XXXXXX")"
   export HOME="$FAKE_HOME"
 }
 
@@ -37,7 +37,7 @@ teardown() {
 # `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing the
 # directory and fixture_repo_copy recreating it.
 make_scratch_repo() {
-  SCRATCH_PARENT="$(mktemp -d)"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
+  SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/install-bats-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
 }
@@ -471,7 +471,7 @@ EOF2
   before="$(git -C "${REPO_ROOT}" config --local --get core.hooksPath 2>/dev/null || true)"
   [ -n "$before" ] || skip "core.hooksPath is currently unset on this checkout — see the UNSET-path test (scratch repo) for that case"
 
-  snap="$(mktemp)"
+  snap="$(mktemp "${TMPDIR:-/tmp}/install-bats-snap.XXXXXX")"
   hookspath_snapshot_capture "${REPO_ROOT}" "$snap"
 
   run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
@@ -497,7 +497,7 @@ EOF2
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath 2>/dev/null || true
 
   local snap
-  snap="$(mktemp)"
+  snap="$(mktemp "${TMPDIR:-/tmp}/install-bats-snap.XXXXXX")"
   hookspath_snapshot_capture "$SCRATCH_REPO" "$snap"
 
   run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp

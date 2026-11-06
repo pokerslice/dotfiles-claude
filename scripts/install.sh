@@ -299,7 +299,7 @@ collect_runtime_entries() {
   RUNTIME_ENTRIES=()
   RUNTIME_PROBE_ERR=''
   local out err rc=0
-  out="$(mktemp)"; err="$(mktemp)"
+  out="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"; err="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"
   git -C "$REPO_DIR" status --porcelain=v1 -z --ignored=matching --untracked-files=normal \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then

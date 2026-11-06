@@ -17,9 +17,9 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 HOOKS="${REPO_ROOT}/home/hooks"
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-479-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
-  WORK="$(mktemp -d)"; WORK="$(cd -P "$WORK" && pwd)"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/req-479-work.XXXXXX")"; WORK="$(cd -P "$WORK" && pwd)"
   unset CLAUDE_GATE_OVERRIDE
   export GIT_CONFIG_GLOBAL="$FAKE_HOME/absent.gitconfig"
   export GIT_CONFIG_NOSYSTEM=1

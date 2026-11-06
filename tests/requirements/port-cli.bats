@@ -7,7 +7,7 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
   cd "$REPO_ROOT" || exit 1
-  BOARD_CFG="$(mktemp)"
+  BOARD_CFG="$(mktemp "${TMPDIR:-/tmp}/port-cli-board-cfg.XXXXXX")"
   cat >"$BOARD_CFG" <<EOF
 BOARD_PLATFORM=github
 GITHUB_OWNER=pokerslice

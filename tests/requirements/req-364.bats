@@ -29,7 +29,7 @@ setup() {
 
 @test "REQ-364: load-config.sh errors when BOARD_PLATFORM is missing" {
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
 
   # Create a board.env missing BOARD_PLATFORM
   cat >"$testdir/board.env" <<'EOF'
@@ -53,7 +53,7 @@ EOF
 
 @test "REQ-364: load-config.sh errors when AZDO_ORG is missing" {
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
 
   cat >"$testdir/board.env" <<'EOF'
 BOARD_PLATFORM=azuredevops
@@ -73,7 +73,7 @@ EOF
 
 @test "REQ-364: load-config.sh errors when AZDO_PROJECT is missing" {
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
 
   cat >"$testdir/board.env" <<'EOF'
 BOARD_PLATFORM=azuredevops
@@ -93,7 +93,7 @@ EOF
 
 @test "REQ-364: load-config.sh errors when AZDO_COMPONENT is missing" {
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
 
   cat >"$testdir/board.env" <<'EOF'
 BOARD_PLATFORM=azuredevops
@@ -113,7 +113,7 @@ EOF
 
 @test "REQ-364: load-config.sh errors when AZDO_COMPONENT_ID is missing" {
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
 
   cat >"$testdir/board.env" <<'EOF'
 BOARD_PLATFORM=azuredevops
@@ -133,7 +133,7 @@ EOF
 
 @test "REQ-364: load-config.sh succeeds when all required fields are present" {
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
 
   cat >"$testdir/board.env" <<'EOF'
 BOARD_PLATFORM=azuredevops
@@ -171,7 +171,7 @@ EOF
 @test "REQ-364: HERMETIC - board operation fails closed without config" {
   # Run from a temp dir with NO board.env, verify port.sh fails closed
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
   cd "$testdir" || exit 1
 
   # No git repo, no board.env — should fail
@@ -190,7 +190,7 @@ EOF
 @test "REQ-364: HERMETIC - record-verification fails closed without config" {
   # Run record-verification from a temp dir with no board.env
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
   cd "$testdir" || exit 1
 
   # Create a minimal TAP file
@@ -219,7 +219,7 @@ EOF
   # Even if the dotfiles repo has a board.env, an operation run from a different
   # directory with no config should fail, not use dotfiles' config.
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
   cd "$testdir" || exit 1
 
   # No board.env here, but dotfiles-claude has one
@@ -238,7 +238,7 @@ EOF
 
 @test "REQ-364: load-config.sh error message includes templates/board.env.example reference" {
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-364-testdir.XXXXXX")"
   cd "$testdir" || exit 1
 
   run bash -c "source '${REPO_ROOT}/scripts/boards/load-config.sh' 2>&1"
