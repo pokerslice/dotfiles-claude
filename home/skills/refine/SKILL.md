@@ -100,7 +100,9 @@ documented; otherwise every review finds a route the consumer reads and the gate
 does not. (Observed: AB#662's heading gate, checked against a CommonMark
 emulator, took five fix rounds (six commits), the gate-bypass class re-raised in
 rounds 2–5; AB#663's two-key denylist was replaced by a top-level allowlist after
-two bypasses (SR-7, SR-8).)
+two bypasses (SR-7, SR-8).) AB#886's own first design was another case: a probe
+for label shapes in its own rendering of HTML and markdown was replaced by an
+allowlist, a placed section or no mention of the word.
 
 ## 2. Split trust-boundary scope into its own tracked item
 

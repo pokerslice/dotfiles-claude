@@ -61,57 +61,35 @@
 # Errors (jq exit 5, which the caller turns into a STOP): a document larger than
 # 256 KiB (262,144 bytes), an empty document, one that is not a JSON object, a
 # description that is not text, no such Story block in file mode, the ambiguous
-# case above, a --arg probe other than `labels`. An object with none of the three
+# case above, a --arg probe other than `mention`. An object with none of the three
 # description fields reads as an item with no description: no section.
 #
-# Probe mode (--arg probe labels; drain SKILL.md § 1 and § 2c pass it). Nothing
-# changes when a non-blank section is placed. When no <section> section is
-# placed, or only a blank one, the filter tests its own rendering of the item for
-# a label it cannot place. The probe shares the extractor's comment, entity,
-# record and fence handling and has its own tag renderer (html_tokens_q and
-# probe_render below):
-#   - HTML (the Azure DevOps field, or a description that opens with a tag): the
-#     rendering above, comments dropped, entities decoded — except that a quoted
-#     attribute value is part of its tag, never text; table cells, definition
-#     terms and the other block-level tags (section, details, summary, …) end a
-#     line too; <b>, <strong>, <i> and <em> are marked `*`; and text inside <pre>
-#     or <code> is left out, up to its end tag or the next block-level tag but <br>;
-#   - markdown (every description but an Azure DevOps field that opens with a tag,
-#     comments set aside — so a GitHub or mock body that opens with a tag is read
-#     both ways — and file mode's Story block from `story_block`): the md_records
-#     lines outside fences, comments removed, each line cut at its first backtick
-#     (code span text never starts a line), inline tags rendered as above but
-#     bounded by their line (a `<` whose tag has not closed by the end of its line
-#     is text, an open quote included), and <pre>/<code> text left out up to a
-#     blank line at most;
-#   - a blank section's own heading (its md_section record, or the first <h2>
-#     titled <section>) is set aside, so it is never the label;
-#   - then the code points untrusted-block.jq drops (its `dropped`, copied below)
-#     and the Unicode tag block are dropped, Unicode spaces made spaces, case folded.
-# A LABEL is a rendered line — or a markdown table cell, split at each `|` that
-# no backslash escapes — that, after leading list, quote and heading markers (`#`,
-# `-`, `+`, `>`, `1.`, `1)` and spaces), is either the section name alone or the
-# name and `:` (spaces allowed before it) with anything after the colon, every
-# `*` and `_` set aside; or the name, an optional `:`, as the line's first
-# emphasis run (`**x**`, `__x__`, `*x*`, `_x_`, <b>, <strong>, <i>, <em>) with
-# anything after it. The emphasis boundary is all that tells that shape:
-# `**Approach** the plan` and `**Approach** and **Verify** are both missing` are
-# both labels, because telling them apart takes a word list, and the set fails
-# closed. That closed set is all it matches: a sentence that uses the word is no
-# label, and neither are `Approach — plan`, look-alike letters or `## Approach
-# (draft)`.
-# Residuals, read as no label: a task-list `- [ ] Approach:`, a pipe-less GFM
-# table row, `<h2>Approach and notes</h2>`, `**Approach (draft)**`, an emoji
-# before the name, `a.` or `2.1` markers, `Approach.`. Over-matches, a STOP where
-# a reader may see no label (fail closed): a wrapped markdown line that begins
-# `approach:`, 4-space or tab indented code, text inside <style>, <script> or
-# <textarea>, a table header cell, a code span or a markdown tag spanning lines,
-# markdown after a `<!--` that never closes (the extractor reads it as text too),
-# a literal `*` or `_` in HTML text (read as an emphasis mark).
-# A label found is exit 6 — distinct from 5 so the caller can name it ("the item
-# names an Approach the extractor cannot place") instead of "could not be read";
-# jq has no exit 6 of its own. No label: the existing behaviour, no output. The
-# message is fixed; no item text reaches stderr.
+# Mention mode (--arg probe mention; drain SKILL.md § 1 and § 2c pass it). A
+# description is accepted when it places a <section> section or does not mention
+# the word. A placed section — with text or blank — is returned as without the arg
+# and never tested; a blank one is "no Approach" as before. Only when NO section
+# heading is placed does the filter test the text it looked in: in board mode
+# the same description field (the same precedence), as its raw string; in file
+# mode the Story's own block from `story_block`, every line of it, fenced lines
+# included. Nothing is tokenized or rendered and HTML is not told from markdown:
+# entities are decoded (decode_entities), the code points untrusted-block.jq drops
+# (its `dropped`, copied below) and the Unicode tag block U+E0000-E007F are
+# removed, ASCII case is folded, and one plain substring test looks for the
+# section name. A hit is exit 6 — distinct from 5 so the caller can name it — with
+# one fixed stderr line that holds only the section name; jq has no exit 6 of its
+# own. No hit: the existing behaviour, no output.
+# EVERY mention without a placed section is a hit, on purpose: prose (`our
+# approach is`), code, a fence, a code span, an HTML comment, an attribute value,
+# <pre>, the word inside a longer word (`approaches`, `approach_v2`). The remedy
+# for a false stop is to add a placed section, or to reword.
+# Residuals, NOT hits: a placed but blank section is "no Approach" as before
+# (AB#822), even when the plan is written elsewhere in the description — the
+# write-time lint (AB#867) is where a blank section is caught; look-alike letters
+# (a Cyrillic `А`), invisible code points outside the dropped set, named entities
+# the table above does not decode (`&shy;`), the word split by markup
+# (`App<b>roach</b>`, a comment inside the word), and, in file mode only, text
+# inside an HTML comment (story_block's records hold their lines with comments
+# removed).
 #
 # Cost: the input is attacker-shaped, so every pass is a linear scan or a C builtin
 # (split, join, explode, implode, indices, sort — sorting is the one n log n step,
@@ -122,21 +100,15 @@
 # is one scan of a single character class, which cannot backtrack. Measured on jq
 # 1.6, doubling the input a little more than doubles the time (100k lines in about
 # 3 s); the 256 KiB cap bounds what is left.
-# The probe runs only when no non-blank section is placed. Per reading it adds one
-# sort of the positions of < > " ' (and LF in markdown), one foreach over them —
-# three at most in HTML, when an attribute quote never closes — one explode of the
-# rendered text, one entity pass that runs its regex only on `;`-bearing pieces
-# that start with `#` or a letter, and at most two anchored, possessive regexes per
-# line that holds the section name. A tag-led GitHub or mock body and an Azure
-# DevOps field holding markdown are read both ways, and the two readings tokenize
-# different text (the raw description; md_records' comment-free, backtick-cut,
-# line-bounded lines), so no token list is shared: two tokenizations. Measured at
-# the cap (user CPU, load average 10-80), the probe added at most 5.0 s on jq 1.6
-# and 5.3 s on jq 1.7.1 per run — a tag-led body of 77k tags behind a quote that
-# never closes and a blank placed heading; 85k `<a>` tags read both ways 4.7-5.2 s;
-# 250k bare `&` read both ways 4.2-4.7 s — and the drain runs it twice per item
-# (§ 1 and § 2c). Without the probe the output is unchanged and the cost within
-# noise (the extractor's entity pass takes the same exact index test).
+# Mention mode adds, only when no section is placed, one entity pass (its regex runs
+# only on `&` pieces whose first 12 characters hold a `;` and that start with `#`
+# or a letter), one explode, filter and implode, ascii_downcase and one substring
+# search, all linear and with no regex over the text. Measured at the cap (user
+# CPU, best of 3, load average 7-10), it added at most 2.4 s on jq 1.6 and 2.8 s
+# on jq 1.7.1 per run — 256 KiB of bare `&`, one entity piece per byte; 256 KiB
+# of `&#65;` or `&a;` added 0.9-2.2 s, an HTML description 0.6-1.0 s, a file-mode
+# block 1.1-1.3 s — and the drain runs it twice per item (§ 1 and § 2c). Without
+# the arg the cost is base's (within 0.06 s on every corpus measured).
 
 def NL: [10] | implode;
 def CAP: 262144;
@@ -285,8 +257,7 @@ def opens_with_tag:
 
 # --- markdown --------------------------------------------------------------
 # Lines are lexed once, from the first line, into records {t: text with comments
-# removed, h: {level, title} for an ATX heading outside a fence, else null; c: true
-# on a fence's lines, its opening and closing lines included}.
+# removed, h: {level, title} for an ATX heading outside a fence, else null}.
 
 # The length of the run of code point $c in $e from $i.
 def run_len($e; $i; $c):
@@ -358,13 +329,13 @@ def md_records:
   | [foreach range(0; $l | length) as $i ({f: null, com: false, o: null};
       $l[$i] as $s
       | .o = null
-      | if .f != null then .f as $f | .o = {t: $s, h: null, c: true} | (if $s | fence_close($f) then .f = null else . end)
+      | if .f != null then .f as $f | .o = {t: $s, h: null} | (if $s | fence_close($f) then .f = null else . end)
         elif .com then
           ($s | explode) as $e | ($e | indices([45, 45, 62])) as $c
           | if ($c | length) == 0 then .                       # the whole line is in the comment
             else ($e[($c[0] + 3):] | implode | md_inline($i < $last)) as $r
               | .o = {t: $r.t, h: null} | .com = $r.open end
-        elif ($s | fence_open) != null then .f = ($s | fence_open) | .o = {t: $s, h: null, c: true}
+        elif ($s | fence_open) != null then .f = ($s | fence_open) | .o = {t: $s, h: null}
         else ($s | md_inline($i < $last)) as $r
           | .o = {t: $r.t, h: (if $s[0:4] | test("\\A {0,3}#") then $r.t | md_heading else null end)}
           | .com = $r.open
@@ -391,7 +362,7 @@ def story_block($story):
     else ((first(range($s + 1; $r | length) | select($r[.].h != null and $r[.].h.level <= 3))) // ($r | length)) as $z
       | $r[($s + 1):$z] end;
 
-# --- probe mode -------------------------------------------------------------
+# --- mention mode -----------------------------------------------------------
 # untrusted-block.jq's `dropped`, copied (that file has a main body, so it cannot
 # be included); ab-886 pins the two definitions identical.
 def dropped:
@@ -399,193 +370,34 @@ def dropped:
   or . == 847 or . == 6158 or (. >= 8203 and . <= 8207) or (. >= 8234 and . <= 8238)
   or (. >= 8288 and . <= 8292) or (. >= 8294 and . <= 8297)
   or (. >= 65024 and . <= 65039) or . == 65279;
-# The probe drops the Unicode tag block too, which untrusted-block.jq keeps.
-def invisible: dropped or (. >= 917504 and . <= 917631);
-def spacey: . == 9 or . == 160 or . == 5760 or (. >= 8192 and . <= 8202) or . == 8239 or . == 8287 or . == 12288;
+# The Unicode tag block, which untrusted-block.jq keeps.
+def tag_block: . >= 917504 and . <= 917631;
 
-# A `<` opens a tag only before a letter, `/` or `!`, as in a browser.
-def tag_start: (. >= 65 and . <= 90) or (. >= 97 and . <= 122) or . == 47 or . == 33;
-
-# ASCII whitespace, which HTML allows between an attribute's `=` and its value.
-def html_space: . == 32 or . == 9 or . == 10 or . == 12 or . == 13;
-
-# The probe's own tokenizer: tokens as html_tokens makes them, except that
-#   - a quoted attribute value (a `"` or `'` after `=` and any ASCII whitespace) is
-#     part of its tag: `<a title="<p>x">` is one tag, never a <p>;
-#   - a tag token carries self: true when `/` ends it (`<code/>`);
-#   - $md (markdown inline HTML, as CommonMark reads it): a tag never spans a line.
-#     A `<` whose tag, quoted values included, has not closed by the end of its
-#     line is text, from the `<` on — `a<b holds.` is text, never a tag that runs
-#     on to the next `>`;
-#   - HTML: a tag still open at the end of the document is dropped, as a browser
-#     drops it — unless an unterminated quoted value holds it open: then that quote
-#     is no quote and the document is read again. No quote of its kind follows an
-#     unterminated quote, so each kind is set aside at most once: three passes at most.
-# One linear pass over the positions of < > " ' (and, in markdown, LF).
-# DEFERRED: AB#827 (SR-6, SR-7, R14, R15, R21, CR13)
-def html_tokens_q($md):
-  explode as $e
-  | ($e | length) as $n
-  | ([$e | indices([60]), indices([62]), indices([34]), indices([39]), (if $md then indices([10]) else empty end)]
-     | add | sort) as $ev
-  | def pass($off):
-      [foreach ($ev[], $n) as $p ({m: 0, s: 0, t: 0, q: 0, qp: 0, o: null};   # m: 0 text, 1 in a tag (its `<` at t), 2 in a quoted value (its quote at qp)
-         .o = null
-         | if $p == $n then
-             (if .m == 0 then .o = {text: ($e[.s:$n] | implode)}
-              elif $md then .o = {text: ($e[.t:$n] | implode)}
-              elif .m == 2 then .o = {redo: .qp}
-              else . end)
-           elif $e[$p] == 10 then (if .m != 0 then .m = 0 | .s = .t else . end)     # markdown: the line ended inside a tag
-           elif .m == 0 then
-             (if $e[$p] == 60 and (($e[$p + 1] // 0) | tag_start)
-              then (if $p > .s then .o = {text: ($e[.s:$p] | implode)} else . end) | .m = 1 | .t = $p | .s = $p + 1 else . end)
-           elif .m == 1 then
-             (if $e[$p] == 62 then
-                .o = {tag: ($e[.s:([.s + 16, $p] | min)] | implode | tagname), self: ($e[$p - 1] == 47)} | .m = 0 | .s = $p + 1
-              elif ($e[$p] == 34 or $e[$p] == 39) and ($off | any(. == $p) | not)
-                   and (((first(range($p - 1; .s - 1; -1) | select($e[.] | html_space | not))) // -1) as $k
-                        | $k >= 0 and $e[$k] == 61)
-              then .m = 2 | .q = $e[$p] | .qp = $p
-              else . end)
-           elif $e[$p] == .q then .m = 1
-           else . end;
-         select(.o != null) | .o)];
-    def go($off):
-      pass($off) as $t
-      | if ($t | length) > 0 and $t[-1].redo != null and ($off | length) < 2 then go($off + [$t[-1].redo])
-        else $t | map(select(.redo == null)) end;
-    go([]);
-
-def probe_break:
-  . as $n
-  | ["td", "th", "dt", "dd", "dl", "hr", "section", "article", "header", "footer", "main", "nav",
-     "aside", "details", "summary", "caption", "figure", "figcaption", "address", "thead",
-     "tbody", "tfoot"] | index([$n]) != null;
-
-def emphasis: . == "b" or . == "strong" or . == "i" or . == "em";
-
-# Tokens in: the placed blank section's own heading — the first <h2> whose text
-# is $name — set aside (a line break), so the probe never finds the heading the
-# extractor placed. Its text is read as html_section reads it.
-def skip_h2($name):
-  . as $k
-  | (first(foreach range(0; $k | length) as $i ({a: null, h: "", r: null};
-       .r = null
-       | if $k[$i].tag == "h2" then .a = $i | .h = ""
-         elif .a != null and $k[$i].tag == "/h2" then
-           (if (.h | heading_text) == $name then .r = {a: .a, z: $i} else . end) | .a = null
-         elif .a != null and $k[$i].text then .h = (.h + $k[$i].text)[0:400]
-         else . end;
-       select(.r != null) | .r)) // null) as $r
-  | if $r == null then . else .[0:$r.a] + [{tag: "h2"}] + .[($r.z + 1):] end;
-
-# Tokens in, text out: render's rules, with every block-level tag a line break,
-# <b>, <strong>, <i> and <em> marked `*` as markdown marks emphasis, and nothing
-# of <pre> or <code> but the backtick a <code> that opens or closes stands for.
-# That depth opens on <pre> or <code> (never on `<code/>` or `<pre/>`), closes on
-# its end tag, and resets on every other block-level tag but <br> (`<p><code>x</p>`
-# hides nothing after the `</p>`) and, in markdown, at a blank line (an HTML block
-# ends there). $md: raw line breaks are kept (markdown lines), else folded to a
-# space (HTML).
-def probe_render($md):
-  [foreach .[] as $k ({c: 0, o: ""};
-     if $k.tag then
-       ($k.tag | ltrimstr("/")) as $t
-       | if $t == "code" then
-           (if $k.tag == "/code" then (if .c > 0 then .c -= 1 | .o = "`" else .o = "" end)
-            elif $k.self then .o = ""
-            else .c += 1 | .o = "`" end)
-         elif $t == "pre" then .c = (if $k.tag == "pre" and ($k.self | not) then 1 else 0 end) | .o = NL
-         elif $t == "br" then .o = NL
-         elif ($t | block_tag) or ($t | probe_break) then .c = 0 | .o = NL
-         elif $t | emphasis then .o = "*"
-         else .o = "" end
-     elif .c > 0 then
-       (if $md then
-          ($k.text | split("\n")) as $l
-          | ((first(range(1; ($l | length) - 1) | select($l[.] | test("\\A[ \t]*+\\z")))) // null) as $b
-          | if $b == null then .o = "" else .c = 0 | .o = ($l[$b:] | join("\n")) end
-        else .o = "" end)
-     elif $md then .o = $k.text
-     else .o = ($k.text | split("\n") | join(" ") | split("\r") | join(" ")) end;
-     .o)]
-  | join("");
-
-# $skip: set the placed blank <h2> heading aside.
-def html_probe_text($skip; $name):
-  html_comments | html_tokens_q(false) | (if $skip then skip_h2($name) else . end)
-  | probe_render(false) | decode_entities | breaks;
-
-# Records in: the lines outside fences, each cut after its first backtick.
-def md_probe_text($skip; $name):
-  map(select(.c != true) | .t | if index("`") == null then . else split("`")[0] + "`" end)
-  | join("\n")
-  | (if index("<") != null
-     then html_tokens_q(true) | (if $skip then skip_h2($name) else . end) | probe_render(true)
-     else . end)
-  | decode_entities | breaks;
-
-# Invisible code points dropped, Unicode spaces made spaces, case folded; `*` and
-# `_` are kept for labelled. Printable ASCII (with TAB and LF) holds none of the
-# others, so it takes the C builtins; anything else takes the one per-code-point pass.
-def probe_norm:
-  if test("[^\\t\\n -~]") then
-    explode | map(if invisible then empty elif spacey then 32 else . end) | implode
-  else split("\t") | join(" ") end
-  | ascii_downcase;
-
-def unemph: split("*") | join("") | split("_") | join("");
-
-# Text in: true when a line, or a markdown table cell (split at each `|` no
-# backslash escapes), is the $name label: after leading list, quote and heading
-# markers, $re — the name alone, or the name and `:`, every `*` and `_` set aside —
-# or $em — the name as the first emphasis run of the line, anything after it.
-def labelled($name):
-  ("\\A(?:[ #>+-]|[0-9]{1,9}[.)])*+" + $name + " *+(?::|\\z)") as $re
-  | ("\\A(?<p>(?:[ #>+*_-]|[0-9]{1,9}[.)])*+)" + $name + " *+:?+ *+[*_]") as $em
-  | probe_norm
-  | split("\n")
-  | any(.[]; (unemph | index($name)) != null
-        and any(if test("\\A *\\|") then split("\\|") | join("\\") | split("|")[] else . end;
-                (unemph | test($re)) or ((([capture($em)] | .[0].p) // "") | test("[*_]"))));
-
-# {d, html, az, rec, via} in (see the main body), when no non-blank section was
-# placed. via "md": a blank section placed from markdown — its heading record is
-# set aside and only the markdown reading is probed; "html": a blank <h2> section —
-# its heading is set aside in both readings; null: nothing placed. The markdown
-# reading runs whenever the extractor read markdown records, unless the description
-# is Azure DevOps' field and opens with a tag (comments set aside) — so a tag-led
-# GitHub or mock body, and an Azure DevOps field holding markdown, are read both
-# ways, and either reading's label is a hit.
-def probe_hit($name):
-  . as $r
-  | (if $r.html == true and $r.via != "md" then $r.d | html_probe_text($r.via == "html"; $name) | labelled($name)
-     else false end)
-    or (if $r.rec != null
-           and ($r.az != true or $r.via == "md" or ($r.d | html_comments | opens_with_tag | not)) then
-          (if $r.via == "md"
-           then $r.rec | (first(range(0; length) as $i | select(.[$i].h != null and .[$i].h.title == $name) | $i) // null) as $at
-                | if $at == null then . else del(.[$at]) end
-           else $r.rec end)
-          | md_probe_text($r.via == "html"; $name) | labelled($name)
-        else false end);
+# Text in: true when, entities decoded, the dropped code points and the tag block
+# removed and ASCII case folded, it contains $name — one plain substring test, no
+# regex over the text.
+# DEFERRED: AB#827 (SR-6, SR-7, R15)
+def mentions($name):
+  decode_entities
+  | explode | map(select((dropped or tag_block) | not)) | implode
+  | ascii_downcase
+  | index($name) != null;
 
 ($ARGS.named.section // error("item-section.jq: --arg section is required") | ascii_downcase) as $name
 | ($ARGS.named.story // "") as $story
 | ($ARGS.named.probe // "") as $probe
-| if $probe == "" or ($probe == "labels" and ($name | test("\\A[a-z][a-z ]{0,40}\\z"))) then .
-  else error("item-section.jq: --arg probe takes only labels, with a plain section name") end
+| if $probe == "" or ($probe == "mention" and ($name | test("\\A[a-z][a-z ]{0,40}\\z"))) then .
+  else error("item-section.jq: --arg probe takes only mention, with a plain section name") end
 | [inputs] as $in
 | if ($in | length) != 1 or ($in[0] | type) != "string" then error("item-section.jq: run with -nRrs") else $in[0] end
 | if utf8bytelength > CAP then error("item-section.jq: the document is larger than 256 KiB") else . end
 | if test("[^ \t\r\n]") | not then error("item-section.jq: empty item document") else . end
-# {s: the section, null when none is placed; what the probe reads: d the
-# description, html when it is read as HTML, az when it is Azure DevOps' field, rec
-# its markdown records (file mode: the block's), via the reading that placed s}
+# {s: the section, null when none is placed; d: the text mention mode tests — the
+# description as its raw string, or file mode's Story block records}
 | if $story != "" then
-    md_records | story_block($story) | md_section($name) as $s | {s: $s, rec: ., via: (if $s != null then "md" else null end)}
+    md_records | story_block($story) | {s: md_section($name), rec: .}
   else
+    # DEFERRED: AB#827 (R21)
     # DEFERRED: AB#827 (SR-25)
     fromjson
     | if type != "object" then error("item-section.jq: not an item document") else . end
@@ -597,20 +409,18 @@ def probe_hit($name):
     | if . == null then {s: null}
       elif type != "string" then error("item-section.jq: the description is not text")
       else . as $d
-        | ($d | md_records) as $rec
-        | ($rec | md_section($name)) as $md
-        | if $md != null then {s: $md, d: $d, html: false, az: $az, rec: $rec, via: "md"}
-          elif $az or ($d | opens_with_tag) then
-            ($d | html_section($name)) as $h
-            | {s: $h, d: $d, html: true, az: $az, rec: $rec, via: (if $h != null then "html" else null end)}
+        | ($d | md_records | md_section($name)) as $md
+        | if $md != null then {s: $md, d: $d}
+          elif $az or ($d | opens_with_tag) then {s: ($d | html_section($name)), d: $d}
           elif ($d | html_section($name)) != null then
             error("item-section.jq: a markdown description holds its \($name) section only as an <h2> tag — which form is the plan cannot be told")
-          else {s: null, d: $d, html: false, az: $az, rec: $rec, via: null} end
+          else {s: null, d: $d} end
       end
   end
 | . as $r
-| ($r.s // "" | trim_ends) as $out
+| ($r.s // "" | trim_ends) as $out     # placed but blank: "" — no Approach, as without the arg
 | if $out != "" then $out
-  elif $probe != "" and ($r | probe_hit($name)) then
-    "item-section.jq: the document holds the label `\($name)` where this filter cannot place it\n" | halt_error(6)
+  elif $probe != "" and $r.s == null      # a placed section, blank or not, is never tested
+       and (if $r.rec != null then $r.rec | map(.t) | join("\n") else $r.d // "" end | mentions($name)) then
+    "item-section.jq: the description mentions `\($name)` but holds no readable \($name) section\n" | halt_error(6)
   else empty end
