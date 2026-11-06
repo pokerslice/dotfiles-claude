@@ -1,5 +1,4 @@
 #!/usr/bin/env bats
-# @verifies REQ-324
 # GitHub adapter — implements the board-port operations against Issues + Projects v2.
 # Hermetic: BOARD_DRY_RUN=1 forces dry-run, so no network/gh calls are made.
 bats_require_minimum_version 1.5.0   # `run --separate-stderr` (AB#643 tests)

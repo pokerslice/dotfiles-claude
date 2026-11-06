@@ -202,8 +202,11 @@ opens that worktree next.
 ## 9. Tear down
 
 ```sh
-cd / && rm -rf "$(dirname "$smoke")"
+cd / && rm -rf "$smoke"
 ```
+
+`$smoke` sits directly under `TMPDIR`; remove it, never its parent (that is
+`TMPDIR` itself).
 
 ## Recording the result
 

@@ -77,27 +77,67 @@ EOF
 
 # AB#869: macOS mktemp without a template ignores TMPDIR, so the agent sandbox
 # cannot run a script or test that calls it. validate-config.sh carries the
-# shell-source lint that keeps every call templated under TMPDIR. This runs it
-# over a COPY of scripts/, home/ and tests/ with three planted calls (a bats
-# file, an extensionless sh script found by its shebang, and a bash fence in a
-# skill) beside decoys it must pass (a templated call, a comment, prose outside
-# a fence), and asserts the section names exactly the planted calls. Exact
-# equality also proves the real trees, this file and the gate itself raise
-# nothing. The word is assembled at run time so this file holds no literal
+# shell-source lint that keeps every call templated under TMPDIR. This test
+# pins the section's OWN verdict, not validate-config.sh's overall exit (a
+# copy of only scripts/, home/ and tests/ fails other sections anyway, which
+# would make an exit-status assertion vacuous): it cuts the section out of
+# validate-config.sh — from its scan function to the end of its negative
+# control — and runs it alone, with `fail=0` before it and `exit "$fail"`
+# after, over a COPY of scripts/, home/ and tests/.
+#   1. Unplanted, the section must exit 0 and print its ok: line — so the real
+#      trees, this file and the gate itself raise nothing.
+#   2. Planted, it must exit 1 and name exactly the planted calls: one per call
+#      shape the gate claims to see (a bats file, an extensionless sh script
+#      found by its shebang, a bash fence in a skill), beside decoys it must
+#      pass (templated calls in the same shapes, a comment, prose outside a
+#      fence). Exit 1 there comes from this section alone, so dropping its
+#      `fail=1` turns this test red.
+# The word is assembled at run time so this file holds no literal
 # template-less call.
 # @falsifies section:No template-less mktemp in scripts/, home/ or tests/ (AB#869)
 @test "lint: validate-config.sh fails on a template-less mktemp and names exactly the planted calls" {
   local w="mk"; w="${w}temp"
-  local T="${BATS_TEST_TMPDIR}/tree"
+  local t='"${TMPDIR:-/tmp}/ok.XXXXXX"'
+  local T="${BATS_TEST_TMPDIR}/tree" seam="${BATS_TEST_TMPDIR}/section.sh"
+  {
+    echo 'set -uo pipefail'
+    echo 'fail=0'
+    sed -n '/^mktemp_untemplated_scan() {$/,/^rm -rf "\$mt_neg_dir"$/p' "${REPO_ROOT}/scripts/validate-config.sh"
+    echo 'exit "$fail"'
+  } >"$seam"
+  grep -q '^echo "== No template-less mktemp in scripts/, home/ or tests/ (AB#869) =="$' "$seam" \
+    || { echo "the section could not be cut out of validate-config.sh"; false; }
   mkdir -p "$T"
   cp -R "${REPO_ROOT}/scripts" "${REPO_ROOT}/home" "${REPO_ROOT}/tests" "$T/"
+
+  run bash -c 'cd "$1" && bash "$2"' _ "$T" "$seam"
+  echo "unplanted: status $status"; echo "$output"
+  [ "$status" -eq 0 ]
+  grep -q '^ok:   no template-less mktemp in scripts/, home/ or tests/' <<<"$output"
+  ! grep -q '^FAIL' <<<"$output"
+
   mkdir -p "$T/tests/planted" "$T/home/skills/planted"
   {
     echo '#!/usr/bin/env bats'
     echo '@test "planted" {'
     echo "  d=\"\$($w -d)\""
-    echo "  ok=\"\$($w \"\${TMPDIR:-/tmp}/ok.XXXXXX\")\""
+    echo "  ok=\"\$($w $t)\""
     echo "  # $w is prose in a comment"
+    echo "  run $w -d"
+    echo "  run $w -d $t"
+    echo "  TMPDIR=/x $w -d"
+    echo "  LC_ALL=C $w -d $t"
+    echo "  i=\$(/usr/bin/$w)"
+    echo "  case \$x in a) $w -d ;; esac"
+    echo "  case \$x in a) $w -d $t ;; esac"
+    echo "  bash -c \"$w\""
+    echo "  sh -c '$w'"
+    echo "  bash -lc '$w -d'"
+    echo "  bash -c '$w -d $t'"
+    echo "  a=\$($w) b=\$($w -d $t)"
+    echo "  g=\$($w 2>\"\$LOG_XXX\")"
+    echo "  h=\$($w -t h.XXXXXX)"
+    echo "  p=\$($w -d 2>/dev/null $t)"
     echo '}'
   } >"$T/tests/planted/planted.bats"
   {
@@ -111,12 +151,14 @@ EOF
     echo '```'
   } >"$T/home/skills/planted/SKILL.md"
 
-  run bash "$T/scripts/validate-config.sh"
-  [ "$status" -ne 0 ]
+  run bash -c 'cd "$1" && bash "$2"' _ "$T" "$seam"
+  echo "planted: status $status"; echo "$output"
+  [ "$status" -eq 1 ]
   local section hits
   section="$(awk '/^== No template-less mktemp/{p=1; next} /^== /{p=0} p' <<<"$output")"
   [ -n "$section" ] || { echo "the section did not run"; false; }
-  hits="$(sed -n 's/^FAIL: \(\.\/[^:]*:[0-9]*\):.*/\1/p' <<<"$section" | LC_ALL=C sort | tr '\n' ' ')"
+  ! grep -q '^ok:   no template-less mktemp' <<<"$section"
+  hits="$(sed -n 's/^FAIL: \(\.\/[^:]*:[0-9]*\):.*/\1/p' <<<"$section" | LC_ALL=C sort -t: -k1,1 -k2,2n | tr '\n' ' ')"
   echo "hits: [$hits]"
-  [ "$hits" = "./home/skills/planted/SKILL.md:3 ./scripts/planted-tool:2 ./tests/planted/planted.bats:3 " ]
+  [ "$hits" = "./home/skills/planted/SKILL.md:3 ./scripts/planted-tool:2 ./tests/planted/planted.bats:3 ./tests/planted/planted.bats:6 ./tests/planted/planted.bats:8 ./tests/planted/planted.bats:10 ./tests/planted/planted.bats:11 ./tests/planted/planted.bats:13 ./tests/planted/planted.bats:14 ./tests/planted/planted.bats:15 ./tests/planted/planted.bats:17 ./tests/planted/planted.bats:18 ./tests/planted/planted.bats:19 " ]
 }

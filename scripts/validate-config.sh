@@ -1712,39 +1712,133 @@ rm -rf "$hash_neg_dir"
 # (named *.sh, *.bash, *.bats or *.zsh, or whose first line is a sh/bash/zsh/
 # bats shebang) and every fenced code block in a *.md file there whose info
 # string is sh, bash, shell, zsh, console or empty (the blocks an agent runs).
-# Heredoc bodies and quoted `bash -c` scripts are part of the shell file, so a
-# call embedded in either is seen.
+# Heredoc bodies and quoted `-c` scripts are part of the shell file, so a call
+# embedded in either is seen.
 #
-# What counts as a call: the word mktemp in COMMAND POSITION — at the start of
-# the (comment-stripped) line, or after one of ( ` ; | & { ! , after one of
-# the keywords then/do/else/elif/if/while/until/exec/command/time, or right
-# after `-c` plus a quote — followed by whitespace, a separator or the end of
-# the line. It is template-less when the rest of that command (up to the next
-# ; | & or backtick) carries no literal XXX.
+# What counts as a call: the word mktemp, bare or path-qualified
+# (/usr/bin/mktemp), in COMMAND POSITION — at the start of the
+# (comment-stripped) line; after one of ( ) ` ; | & { ! (so a case arm
+# `foo) mktemp` counts); after one of the keywords then/do/else/elif/if/while/
+# until/exec/command/time; after the bats `run` prefix and its -N / ! /
+# --flag options; after one or more NAME=value assignment prefixes in any of
+# those positions; or right after the opening quote of a `-c` script (bash -c,
+# sh -c, bash -lc ...) — followed by whitespace, a separator, a quote, a
+# redirection or the end of the line.
+#
+# What makes a call templated: its OWN arguments — read word by word, honouring
+# quotes, ${...} and $(...), up to the unquoted ) ; | & or backtick (or the
+# closing quote of its `-c` script) that ends the call, redirection targets
+# excluded — include a non-option word carrying a literal XXX, and no option
+# carries -t. `mktemp -t prefix.XXXXXX` is template-less here: on macOS -t
+# writes under /var/folders whatever TMPDIR says, the same defect. An XXX that
+# belongs to a second call, a redirection or a later word on the line does not
+# count for the first call.
 #
 # What it does NOT see (disclosed, not assumed covered): files outside the
 # three trees (docs/, templates/, .github/, the repo root); languages other
-# than shell; prose and markdown outside an executable fence; whole-line `#`
-# comments and anything after a blank-preceded `#` (so a call AFTER a quoted
-# " #" on the same line is missed); a template held in a variable or on a
-# continuation line (flagged, fail-closed: put the literal template on the
-# mktemp line); a call reached through a variable or alias (cmd=mktemp;
-# $cmd), or after any prefix not listed above.
+# than shell, and shell carried in JSON (hook commands); prose and markdown
+# outside an executable fence; whole-line `#` comments and anything after a
+# blank-preceded `#` (so a call AFTER a quoted " #" on the same line is
+# missed); a template held in a variable or on a continuation line (flagged,
+# fail-closed: put the literal template on the mktemp line); WHERE the
+# template points (a cwd-relative or /tmp template passes); a call reached
+# through a variable or alias (cmd=mktemp; $cmd), a backslash-escaped or quoted
+# command word, or any prefix not listed above (xargs, nice, timeout, builtin,
+# env, a console `$ ` prompt); nested, long or block-quoted markdown fences.
+# DEFERRED: AB#928 — remaining mktemp-gate detection gaps, TMPDIR semantics, hardcoded /tmp test paths
 mktemp_untemplated_scan() {
-  # Output protocol: one H<TAB>file:line: text per template-less call, then
-  # N<TAB>count-of-files-scanned once at the end. Nothing is trusted unless
-  # awk exits 0 AND printed the N line. LC_ALL=C: every awk reads bytes. The
-  # single quote arrives as -v sq, not as a regex escape, so BWK awk (macOS),
-  # mawk and gawk all read the program the same way.
+  # Output protocol: one H<TAB>file:line: text per line holding a
+  # template-less call, then N<TAB>count-of-files-scanned once at the end.
+  # Nothing is trusted unless awk exits 0 AND printed the N line. LC_ALL=C:
+  # every awk reads bytes. The single quote arrives as -v sq, not as a regex
+  # escape, so BWK awk (macOS), mawk and gawk all read the program the same way.
   LC_ALL=C awk -v sq="'" '
-    function cmdpos(pre,   last) {
-      sub(/[ \t]+$/, "", pre)
-      if (pre == "") return 1
-      if (pre ~ /[(`;|&{!]$/) return 1
-      if (pre ~ /(^|[^A-Za-z0-9_])(then|do|else|elif|if|while|until|exec|command|time)$/) return 1
-      last = substr(pre, length(pre), 1)
-      if ((last == "\"" || last == sq) && substr(pre, 1, length(pre) - 1) ~ /(^|[ \t])-c[ \t]+$/) return 1
-      return 0
+    BEGIN {
+      # a path prefix glued to the word (/usr/bin/), and a NAME=value
+      # assignment word ending the prefix (value bare, "..." or single-quoted)
+      pathre = "[^ \t;|&()`<>=\"" sq "]*/$"
+      asgre = "(^|[ \t])[A-Za-z_][A-Za-z0-9_]*=([^ \t\"" sq "]|\"[^\"]*\"|" sq "[^" sq "]*" sq ")*$"
+    }
+    # cmdpos(pre): is the text before the word a command position?
+    function cmdpos(pre,   blank, c) {
+      while (1) {
+        blank = (pre ~ /[ \t]$/)
+        sub(/[ \t]+$/, "", pre)
+        if (pre == "") return 1
+        if (pre ~ /[()`;|&{!]$/) return 1
+        if (!blank) {
+          c = substr(pre, length(pre), 1)
+          if ((c == "\"" || c == sq) && substr(pre, 1, length(pre) - 1) ~ /(^|[ \t])-[A-Za-z]*c[ \t]+$/) return 1
+          if (c == "/" && match(pre, pathre)) { pre = substr(pre, 1, RSTART - 1); continue }
+          return 0
+        }
+        if (pre ~ /(^|[^A-Za-z0-9_])(then|do|else|elif|if|while|until|exec|command|time)$/) return 1
+        # bats run is a function, never inside a quoted string: prose such as
+        # echo "then run it" is not a call
+        if (pre ~ /(^|[^A-Za-z0-9_])run([ \t]+(-[A-Za-z0-9=-]*|!))*$/) return (openq(pre) == "")
+        if (match(pre, asgre)) { pre = substr(pre, 1, RSTART - 1) " "; continue }
+        return 0
+      }
+    }
+    # openq(s): the quote left open at the end of s ("" when none). $( and (
+    # start a fresh quoting context, as they do in the shell.
+    function openq(s,   n, i, c, cur, stk) {
+      n = length(s); cur = ""; stk = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (cur == sq) { if (c == sq) cur = ""; continue }
+        if (c == "\\") { i++; continue }
+        if (c == "$" && substr(s, i + 1, 1) == "(") { stk = stk (cur == "" ? "n" : "d"); cur = ""; i++; continue }
+        if (cur == "" && c == "(") { stk = stk "n"; continue }
+        if (cur == "" && c == ")" && stk != "") { cur = (substr(stk, length(stk), 1) == "d") ? "\"" : ""; stk = substr(stk, 1, length(stk) - 1); continue }
+        if (c == "\"") { cur = (cur == "\"") ? "" : "\""; continue }
+        if (c == sq && cur == "") cur = sq
+      }
+      return cur
+    }
+    # wend(): close the argument word being read. A redirection target is
+    # dropped; an option carrying -t marks the call; any other word with a
+    # literal XXX is its template.
+    function wend() {
+      if (w_have) {
+        if (w_skip) w_skip = 0
+        else if (w_cur ~ /^-/) { if (w_cur ~ /^-[A-Za-z]*t/) w_tflag = 1 }
+        else if (w_cur ~ /XXX/) w_tmpl = 1
+      }
+      w_cur = ""; w_have = 0
+    }
+    # untemplated(s, q): read the arguments of ONE call (s is the text after
+    # the word; q is the quote its -c script was opened with, if any) and
+    # say whether the call lacks a usable template.
+    function untemplated(s, q,   n, i, c, nx, dq, inq, stk) {
+      n = length(s); i = 1; dq = 0; inq = 0; stk = ""
+      w_cur = ""; w_have = 0; w_skip = 0; w_tmpl = 0; w_tflag = 0
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (inq) { w_cur = w_cur c; if (c == sq) inq = 0; i++; continue }
+        if (c == "\\") { w_cur = w_cur substr(s, i, 2); w_have = 1; i += 2; continue }
+        nx = substr(s, i + 1, 1)
+        if (c == "$" && (nx == "(" || nx == "{")) { stk = stk (nx == "(" ? ")" : "}"); w_cur = w_cur c nx; w_have = 1; i += 2; continue }
+        if (stk != "" && c == substr(stk, length(stk), 1)) { stk = substr(stk, 1, length(stk) - 1); w_cur = w_cur c; i++; continue }
+        if (c == "\"") {
+          if (!dq && stk == "" && q == "\"") break
+          dq = !dq; w_cur = w_cur c; w_have = 1; i++; continue
+        }
+        if (dq || stk != "") { w_cur = w_cur c; w_have = 1; i++; continue }
+        if (c == sq) { if (q == sq) break; inq = 1; w_cur = w_cur c; w_have = 1; i++; continue }
+        if (c == " " || c == "\t") { wend(); i++; continue }
+        if (c ~ /[);|&`]/) break
+        if (c == "<" || c == ">") {
+          wend()
+          while (i <= n && (substr(s, i, 1) == "<" || substr(s, i, 1) == ">")) i++
+          if (substr(s, i, 1) == "&") { i++; while (i <= n && substr(s, i, 1) ~ /[0-9-]/) i++ }
+          else w_skip = 1
+          continue
+        }
+        w_cur = w_cur c; w_have = 1; i++
+      }
+      wend()
+      return (!w_tmpl || w_tflag)
     }
     FNR == 1 {
       mode = 0; fence = ""
@@ -1775,10 +1869,9 @@ mktemp_untemplated_scan() {
       while ((i = index(rest, "mktemp")) > 0) {
         before = pre substr(rest, 1, i - 1)
         after = substr(rest, i + 6)
-        if (cmdpos(before) && (after == "" || after ~ /^[ \t);|&`]/)) {
-          seg = after
-          if (match(seg, /[;|&`]/)) seg = substr(seg, 1, RSTART - 1)
-          if (seg !~ /XXX/) { print "H\t" FILENAME ":" FNR ": " $0; break }
+        if ((after == "" || after ~ /^[ \t);|&`"<>]/ || substr(after, 1, 1) == sq) \
+            && cmdpos(before) && untemplated(after, openq(before))) {
+          print "H\t" FILENAME ":" FNR ": " $0; break
         }
         pre = before "mktemp"; rest = after
       }
@@ -1787,51 +1880,92 @@ mktemp_untemplated_scan() {
   ' "$@"
 }
 
+# mktemp_gate_verdict MIN_FILES FILE... — the section's verdict over FILE...:
+# prints its ok:/FAIL: lines and returns 1 when the gate fails (a template-less
+# call, an incomplete scan, or fewer than MIN_FILES shell/markdown files seen),
+# 0 when it passes. The gate below and its negative control both call it.
+mktemp_gate_verdict() {
+  local min="$1" out="" rc=0 scanned hits h
+  shift
+  if [ "$#" -eq 0 ]; then
+    echo "FAIL: the template-less mktemp scan was given no files — it is not looking where it should"
+    return 1
+  fi
+  out="$(mktemp_untemplated_scan "$@")" || rc=$?
+  scanned="$(printf '%s\n' "$out" | sed -n 's/^N	//p')"
+  if [ "$rc" -ne 0 ] || [ -z "$scanned" ]; then
+    echo "FAIL: the template-less mktemp scan did not complete (awk exit $rc) — nothing it printed can be trusted"
+    return 1
+  fi
+  if [ "$scanned" -lt "$min" ]; then
+    echo "FAIL: the template-less mktemp scan examined only $scanned shell/markdown files — it is not looking where it should"
+    return 1
+  fi
+  hits="$(printf '%s\n' "$out" | sed -n 's/^H	//p')"
+  if [ -z "$hits" ]; then
+    echo "ok:   no template-less mktemp in scripts/, home/ or tests/ ($scanned shell/markdown files scanned)"
+    return 0
+  fi
+  while IFS= read -r h; do echo "FAIL: $h"; done <<<"$hits"
+  echo "      ^ macOS mktemp without a template (or with -t) ignores TMPDIR and"
+  echo "        writes under /var/folders, which the agent sandbox cannot write. Give"
+  echo "        every call a template under TMPDIR: mktemp [-d] \"\${TMPDIR:-/tmp}/<name>.XXXXXX\""
+  return 1
+}
+
 echo "== No template-less mktemp in scripts/, home/ or tests/ (AB#869) =="
 mt_files=()
 while IFS= read -r -d '' f; do mt_files+=("$f"); done \
   < <(find ./scripts ./home ./tests -type f -print0 2>/dev/null)
-mt_out=""; mt_rc=0
-if [ "${#mt_files[@]}" -gt 0 ]; then
-  mt_out="$(mktemp_untemplated_scan "${mt_files[@]}")" || mt_rc=$?
-fi
-mt_scanned="$(printf '%s\n' "$mt_out" | sed -n 's/^N	//p')"
-if [ "$mt_rc" -ne 0 ] || [ -z "$mt_scanned" ]; then
-  echo "FAIL: the template-less mktemp scan did not complete (awk exit $mt_rc) — nothing it printed can be trusted"
+if [ "${#mt_files[@]}" -eq 0 ]; then
+  mktemp_gate_verdict 50 || fail=1
+elif ! mktemp_gate_verdict 50 "${mt_files[@]}"; then
   fail=1
-elif [ "$mt_scanned" -lt 50 ]; then
-  echo "FAIL: the template-less mktemp scan examined only $mt_scanned shell/markdown files — it is not looking where it should"
-  fail=1
-else
-  mt_hits="$(printf '%s\n' "$mt_out" | sed -n 's/^H	//p')"
-  if [ -z "$mt_hits" ]; then
-    echo "ok:   no template-less mktemp in scripts/, home/ or tests/ ($mt_scanned shell/markdown files scanned)"
-  else
-    while IFS= read -r h; do echo "FAIL: $h"; done <<<"$mt_hits"
-    echo "      ^ macOS mktemp without a template ignores TMPDIR and writes under"
-    echo "        /var/folders, which the agent sandbox cannot write. Give every call a"
-    echo "        template under TMPDIR: mktemp [-d] \"\${TMPDIR:-/tmp}/<name>.XXXXXX\""
-    fail=1
-  fi
 fi
 
-# Negative control: prove mktemp_untemplated_scan — the SAME function the
-# check above calls — flags exactly the template-less calls in a fixture and
-# none of its decoys (a templated call, a comment, prose in an echo, prose
-# outside a markdown fence). The fixture lives in an isolated temp dir, never
-# under the scanned trees, and the word is assembled at run time so this
-# file never holds a literal template-less call of its own.
+# Negative control: prove mktemp_gate_verdict — the SAME function the check
+# above calls — FAILS (returns 1) naming exactly the template-less calls in a
+# fixture, one line per call shape it claims to see, and PASSES (returns 0) on
+# a fixture holding only its decoys (templated calls in each of those shapes,
+# a comment, prose in an echo, an assignment of the path, prose outside a
+# markdown fence). The fixtures live in an isolated temp dir, never under the
+# scanned trees, and the word is assembled at run time so this file never
+# holds a literal template-less call of its own.
 mt_neg_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-mktemp-neg.XXXXXX")"
 mt_w="mk"; mt_w="${mt_w}temp"
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
+mt_t='"${TMPDIR:-/tmp}/ok.XXXXXX"'
+{
+  printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' "a=\"\$($mt_w)\""
+  printf '%s\n' "c=\$($mt_w -d 2>/dev/null || $mt_w -d -t tag)"
+  printf '%s\n' "bash -c '$mt_w -u'"
+  printf '%s\n' "e=\$($mt_w) f=\$($mt_w -d $mt_t)"
+  printf '%s\n' "g=\$($mt_w 2>\"\$LOG_XXX\")"
+  printf '%s\n' "h=\$($mt_w -t h.XXXXXX)"
+  printf '%s\n' "run $mt_w -d"
+  printf '%s\n' "TMPDIR=/x $mt_w -d"
+  printf '%s\n' "i=\$(/usr/bin/$mt_w)"
+  printf '%s\n' "case \$x in a) $mt_w -d ;; esac"
+  printf '%s\n' "bash -c \"$mt_w\""
+  printf '%s\n' "sh -c '$mt_w'"
+  printf '%s\n' "bash -lc '$mt_w -d'"
+} >"$mt_neg_dir/fixture.sh"
 {
   printf '%s\n' '#!/usr/bin/env bash'
   printf '%s\n' "# a comment naming $mt_w -d is prose"
-  printf '%s\n' "a=\"\$($mt_w)\""
-  printf '%s\n' "b=\"\$($mt_w -d \"\${TMPDIR:-/tmp}/ok.XXXXXX\")\""
+  printf '%s\n' "b=\"\$($mt_w -d $mt_t)\""
   printf '%s\n' "echo \"an isolated $mt_w fixture\""
-  printf '%s\n' "c=\$($mt_w -d 2>/dev/null || $mt_w -d -t tag)"
-  printf '%s\n' "bash -c '$mt_w -u'"
-} >"$mt_neg_dir/fixture.sh"
+  printf '%s\n' "j=\$($mt_w -d $mt_t) k=\$($mt_w $mt_t)"
+  printf '%s\n' "p=\$($mt_w -d 2>/dev/null $mt_t)"
+  printf '%s\n' "run $mt_w -d $mt_t"
+  printf '%s\n' "LC_ALL=C $mt_w -d $mt_t"
+  printf '%s\n' "q=\$(/usr/bin/$mt_w $mt_t)"
+  printf '%s\n' "case \$x in a) $mt_w -d $mt_t ;; esac"
+  printf '%s\n' "bash -c '$mt_w -d $mt_t'"
+  printf '%s\n' "cmd=/usr/bin/$mt_w"
+  printf '%s\n' "${mt_w}_helper -d"
+} >"$mt_neg_dir/clean.sh"
 {
   printf '%s\n' "$mt_w -d at the start of a prose line"
   printf '%s\n' '```sh'
@@ -1841,12 +1975,17 @@ mt_w="mk"; mt_w="${mt_w}temp"
   printf '%s\n' "$mt_w -d"
   printf '%s\n' '```'
 } >"$mt_neg_dir/fixture.md"
-mt_neg_out="$(mktemp_untemplated_scan "$mt_neg_dir/fixture.sh" "$mt_neg_dir/fixture.md")" || mt_neg_out=""
-mt_neg_got="$(printf '%s\n' "$mt_neg_out" | sed -n 's/^H	[^:]*\/\(fixture\.[a-z]*:[0-9]*\):.*/\1/p' | tr '\n' ' ')"
-if [ "$mt_neg_got" = "fixture.sh:3 fixture.sh:6 fixture.sh:7 fixture.md:3 " ]; then
-  echo "ok:   negative control — mktemp_untemplated_scan flags exactly the three template-less calls in a shell fixture and the one in a markdown sh fence, passing the templated call, comment, echo prose and text outside a fence"
+mt_neg_rc=0
+mt_neg_out="$(mktemp_gate_verdict 3 "$mt_neg_dir/fixture.sh" "$mt_neg_dir/clean.sh" "$mt_neg_dir/fixture.md")" || mt_neg_rc=$?
+mt_neg_got="$(printf '%s\n' "$mt_neg_out" | sed -n 's/^FAIL: [^:]*\/\([a-z]*\.[a-z]*:[0-9]*\):.*/\1/p' | tr '\n' ' ')"
+mt_neg_want="fixture.sh:2 fixture.sh:3 fixture.sh:4 fixture.sh:5 fixture.sh:6 fixture.sh:7 fixture.sh:8 fixture.sh:9 fixture.sh:10 fixture.sh:11 fixture.sh:12 fixture.sh:13 fixture.sh:14 fixture.md:3 "
+mt_pos_rc=0
+mt_pos_out="$(mktemp_gate_verdict 1 "$mt_neg_dir/clean.sh")" || mt_pos_rc=$?
+if [ "$mt_neg_rc" -eq 1 ] && [ "$mt_neg_got" = "$mt_neg_want" ] \
+  && [ "$mt_pos_rc" -eq 0 ] && [ "${mt_pos_out#ok:}" != "$mt_pos_out" ]; then
+  echo "ok:   negative control — mktemp_gate_verdict fails on a fixture naming exactly its 13 template-less call shapes and one markdown sh-fence call, and passes a fixture of their templated twins and decoys"
 else
-  echo "FAIL: negative control — mktemp_untemplated_scan flagged [${mt_neg_got}] instead of exactly fixture.sh:3 6 7 and fixture.md:3; the template-less mktemp scan above cannot be trusted"
+  echo "FAIL: negative control — mktemp_gate_verdict returned $mt_neg_rc flagging [${mt_neg_got}] (want 1 flagging [${mt_neg_want}]) and returned $mt_pos_rc on the decoys (want 0); the template-less mktemp gate above cannot be trusted"
   fail=1
 fi
 rm -rf "$mt_neg_dir"

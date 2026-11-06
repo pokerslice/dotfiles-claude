@@ -27,10 +27,11 @@ setup_file() {
 setup() {
   # Canonicalised (cd -P) so REPO_DIR's plain `pwd` inside install.sh and the
   # `cd -P`-resolved symlink target agree byte-for-byte on this box: mktemp
-  # hands back /var/folders/... and macOS' /var is itself a symlink to
-  # /private/var, so an un-canonicalised path here would make the de-symlink
-  # migration's own foreign-symlink guard misfire on a symlink that is in
-  # fact pointing at the repo. See the defect note in the completion report.
+  # hands back a path under TMPDIR (or /tmp), and on macOS both /var/folders/...
+  # and /tmp sit behind a symlink to /private/..., so an un-canonicalised path
+  # here would make the de-symlink migration's own foreign-symlink guard
+  # misfire on a symlink that is in fact pointing at the repo. See the defect
+  # note in the completion report.
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-475-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
   # AB#540/L1: fresh child name under a just-created mktemp dir, not

@@ -16,10 +16,11 @@ setup_file() {
 }
 
 setup() {
-  # Canonicalise (cd -P): mktemp hands back /var/folders/... and macOS' /var
-  # is itself a symlink to /private/var, which would otherwise make the
-  # foreign-symlink guard's own `cd -P` resolution disagree with install.sh's
-  # plain `pwd` REPO_DIR even when the symlink legitimately points at the repo.
+  # Canonicalise (cd -P): mktemp hands back a path under TMPDIR (or /tmp),
+  # and on macOS both /var/folders/... and /tmp sit behind a symlink to
+  # /private/..., which would otherwise make the foreign-symlink guard's own
+  # `cd -P` resolution disagree with install.sh's plain `pwd` REPO_DIR even
+  # when the symlink legitimately points at the repo.
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-474-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
   # AB#540/L1: a fresh, never-shared child name under a just-created mktemp

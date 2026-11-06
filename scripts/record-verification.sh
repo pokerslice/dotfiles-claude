@@ -124,13 +124,20 @@ if [ -z "$VERSION" ]; then
 fi
 
 # Harvest @verifies annotations and build requirement→result map
-# Use temp files instead of associative arrays (Bash 3.2 compatible)
-req_results_file="$(mktemp "${TMPDIR:-/tmp}/record-verification-req-results-file.XXXXXX")"
-skipped_reqs_file="$(mktemp "${TMPDIR:-/tmp}/record-verification-skipped-reqs-file.XXXXXX")"
-skipped_lines_file="$(mktemp "${TMPDIR:-/tmp}/record-verification-skipped-lines-file.XXXXXX")"
-result_numbers_file="$(mktemp "${TMPDIR:-/tmp}/record-verification-result-numbers-file.XXXXXX")"
-result_lines_file="$(mktemp "${TMPDIR:-/tmp}/record-verification-result-lines-file.XXXXXX")"
-trap 'rm -f "$req_results_file" "$skipped_reqs_file" "$skipped_lines_file" "$result_numbers_file" "$result_lines_file"' EXIT
+# Use temp files instead of associative arrays (Bash 3.2 compatible).
+# They all live in ONE private work directory: mktemp -d creates it 0700 and
+# exclusively, so the fixed names inside it (including the rewrite file
+# req_results_file.tmp below) cannot be pre-created or symlinked by anyone
+# else, even when TMPDIR is unset and the directory sits in shared /tmp.
+rv_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/record-verification.XXXXXX")"
+trap 'rm -rf "$rv_work_dir"' EXIT
+req_results_file="$rv_work_dir/req-results"
+skipped_reqs_file="$rv_work_dir/skipped-reqs"
+skipped_lines_file="$rv_work_dir/skipped-lines"
+result_numbers_file="$rv_work_dir/result-numbers"
+result_lines_file="$rv_work_dir/result-lines"
+: >"$req_results_file"; : >"$skipped_reqs_file"; : >"$skipped_lines_file"
+: >"$result_numbers_file"; : >"$result_lines_file"
 
 # If test results file is provided, parse it; otherwise run the tests
 if [ -n "$TEST_RESULTS" ] && [ -f "$TEST_RESULTS" ]; then
