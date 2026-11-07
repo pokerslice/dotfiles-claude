@@ -11,10 +11,10 @@ setup() {
   BAR="${REPO}/scripts/drain/verification-bar.sh"
   TMP="$(mktemp -d)"
   # The host-wide bar lock (AB#883) must never be the operator's real one:
-  # every bar these tests start takes it HERE. An inherited VBAR_LOCK_HELD
-  # (this suite running inside a bar, or a queue gate) would make the lock
-  # tests vacuous, so it is cleared.
-  export VBAR_LOCK_DIR="$TMP/host-bar.lock"
+  # every bar these tests start takes it HERE (the env -i runs below pass it
+  # explicitly). An inherited VBAR_LOCK_HELD (this suite running inside a bar,
+  # or a queue gate) would make the lock tests vacuous, so it is cleared.
+  export VBAR_LOCK_FILE="$TMP/host-bar.lock"
   unset VBAR_LOCK_HELD VBAR_LOCK_MAX_POLLS
   # Process groups a test started in the background (_bg); teardown kills them
   # even when an assertion failed before the test's own kill/wait (AB#883).
@@ -205,7 +205,7 @@ _fake_repo() {
   bin="$(_bar_bin)"
   _stub_bats "0.0.1-wrong"
   repo="$(_fake_repo)"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 65 ]
   [[ "$output" == *"CONFIGURATION ERROR"* ]]
@@ -221,7 +221,7 @@ _fake_repo() {
 @test "AB#661: a missing bats is refused with a configuration error" {
   bin="$(_bar_bin)"   # no bats in here at all
   repo="$(_fake_repo)"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 65 ]
   [[ "$output" == *"CONFIGURATION ERROR"* ]]
@@ -246,7 +246,7 @@ _fake_repo() {
   [ "$status" -eq 0 ]
 
   repo="$(_fake_repo)"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "run: status=$status output=$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"### BAR GREEN ###"* ]]
@@ -260,7 +260,7 @@ _fake_repo() {
   bin="$(_bar_bin)"
   _stub_bats "$(_pin)"
   repo="$(_fake_repo 65)"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 1 ]
   [[ "$output" == *"step failed (exit 65)"* ]]
@@ -292,7 +292,7 @@ _fake_repo() {
   _stub_bats "$(_pin)"
   repo="$(_fake_repo)"
   printf '#!/usr/bin/env bash\nexit 65\n' >"$repo/scripts/lint-shell.sh"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 1 ]
   [[ "$output" == *"step failed (exit 65)"* ]]
@@ -307,7 +307,7 @@ exit 65
 EOF
   chmod +x "$bin/bats"
   repo="$(_fake_repo)"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 1 ]
   [[ "$output" == *"step failed (exit 65)"* ]]
@@ -318,7 +318,7 @@ EOF
   _stub_bats "0.0.1-wrong"
   repo="$(_fake_repo)"
   printf '#!/usr/bin/env bash\nBATS_PINNED="0.0.1-wrong"\nexit 0\n' >"$repo/scripts/lint-shell.sh"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 65 ]
   [[ "$output" == *"Bats $(_pin)"* ]]
@@ -330,7 +330,7 @@ EOF
   _stub_bats "$(_pin)"
   repo="$(_fake_repo)"
   printf '#!/usr/bin/env bash\nBATS_PINNED="0.0.1-wrong"\nexit 0\n' >"$repo/scripts/lint-shell.sh"
-  run env -i PATH="$bin" bash "$BAR" run "$repo"
+  run env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"### BAR GREEN ###"* ]]
@@ -523,17 +523,19 @@ _pinned_bin() {
 # ---------------------------------------------------------------------------
 # AB#883 — one bar per host. Two drains on one machine must not run two full
 # bars at once: the bar's timing-bound tests then fail on a HOST condition. The
-# lock is setup's VBAR_LOCK_DIR (never the real /tmp/claude one). Every wait
-# below is bounded and synchronised on files, never on wall-clock timing, and
-# every process a test backgrounds is killed (with its process group) in
-# teardown, even when an assertion fails first.
+# lock is a kernel flock(2) on setup's VBAR_LOCK_FILE (never the real
+# /tmp/claude one). Every wait below is bounded and synchronised on files, never
+# on wall-clock timing, and every process a test backgrounds is killed (with its
+# process group) in teardown, even when an assertion fails first.
 # ---------------------------------------------------------------------------
 
 # _lock_bin — a dir with ONLY the pinned stub bats, prepended to the real PATH
-# (the lock needs mkdir/mv/date/find/sleep). A suite run logs "<BAR_TAG> begin"
-# and "<BAR_TAG> end" to $TMP/order.log and, while $TMP/hold-<BAR_TAG> exists,
-# blocks (bounded, ~120s) so the test decides when the holding bar finishes.
-# With LOCK_PROBE set it also logs that lock's owner line and VBAR_LOCK_HELD.
+# (the lock needs python3, find, mkdir, mv, date). A suite run logs
+# "<BAR_TAG> begin" and "<BAR_TAG> end" to $TMP/order.log and, while
+# $TMP/hold-<BAR_TAG> exists, blocks (bounded, ~120s) so the test decides when
+# the holding bar finishes. With LOCK_PROBE set it also logs, from INSIDE the
+# suite: whether fd 9 reached it, the lock's state, the holder info and
+# VBAR_LOCK_HELD.
 _lock_bin() {
   mkdir -p "$TMP/lockbin"
   cat >"$TMP/lockbin/bats" <<EOF
@@ -541,7 +543,9 @@ _lock_bin() {
 if [ "\$1" = "--version" ]; then echo "Bats $(_pin)"; exit 0; fi
 echo "\${BAR_TAG:-?} begin" >>"$TMP/order.log"
 if [ -n "\${LOCK_PROBE:-}" ]; then
-  { cat "\$LOCK_PROBE/owner" || echo "owner=absent"; } >>"$TMP/probe.log" 2>&1
+  if { : >&9; } 2>/dev/null; then echo "fd9=open"; else echo "fd9=closed"; fi >>"$TMP/probe.log"
+  echo "lock=\$(python3 -I -c "\$LOCK_STATE_PY" "\$LOCK_PROBE" 2>&1)" >>"$TMP/probe.log"
+  { cat "\$LOCK_PROBE.info" || echo "info=absent"; } >>"$TMP/probe.log" 2>&1
   echo "held=\${VBAR_LOCK_HELD:-unset}" >>"$TMP/probe.log"
 fi
 n=0
@@ -553,15 +557,23 @@ EOF
   printf '%s' "$TMP/lockbin"
 }
 
-# _ps_bin — a stub `ps` that reports one fixed start time for every pid, so the
-# pid-reuse check is deterministic (and works where a sandbox denies real ps).
-_PS_START="Sat_Nov_7_08:00:00_2026"
-_ps_bin() {
-  mkdir -p "$TMP/psbin"
-  printf '#!/bin/sh\necho "Sat Nov  7 08:00:00 2026"\n' >"$TMP/psbin/ps"
-  chmod +x "$TMP/psbin/ps"
-  printf '%s' "$TMP/psbin"
-}
+# Prints "held" when a NEW open file description cannot take the flock on
+# argv[1] right now, "free" when it can (taken and dropped at once), "absent"
+# when there is no such file. Exported so the stub suite can use it too.
+LOCK_STATE_PY='
+import fcntl, os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY)
+except OSError:
+    print("absent"); sys.exit(0)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    print("held"); sys.exit(0)
+print("free")'
+export LOCK_STATE_PY
+
+_lock_state() { python3 -I -c "$LOCK_STATE_PY" "${1:-$VBAR_LOCK_FILE}"; }
 
 # _lock_repo <name> — a fake repo like _fake_repo, at its own path (so two bars
 # are distinguishable); prints its canonical path.
@@ -588,6 +600,18 @@ _wait_for() {
   done
 }
 
+# _wait_exit <pid> — wait (bounded, ~60s) for a background pid to end; its exit
+# status lands in WAIT_RC. A pid that never ends fails the test, never hangs it.
+_wait_exit() {
+  local n=0
+  while kill -0 "$1" 2>/dev/null; do
+    n=$((n + 1))
+    if [ "$n" -ge 600 ]; then echo "pid $1 did not exit"; return 1; fi
+    sleep 0.1
+  done
+  WAIT_RC=0; wait "$1" || WAIT_RC=$?
+}
+
 # _bg <outfile> <cmd>... — start <cmd> in the background in its OWN process
 # group (job control on just for the fork, so SIGINT is not ignored in it and
 # teardown can kill the whole group); its pid is BG_LAST.
@@ -600,6 +624,23 @@ _bg() {
   BG_PGIDS+=("$BG_LAST")
 }
 
+# _hold [<info-line>] — ANOTHER holder: a python process in its own group that
+# takes the flock on $VBAR_LOCK_FILE (creating it), writes <info-line> ("{pid}"
+# becomes its pid) as the holder info, says "ready", and sleeps (bounded, 300s).
+_hold() {
+  _bg "$TMP/holder.out" python3 -I -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+if sys.argv[2]:
+    with open(sys.argv[1] + ".info", "w") as f:
+        f.write(sys.argv[2].replace("{pid}", str(os.getpid())) + "\n")
+print("ready", flush=True)
+time.sleep(300)' "$VBAR_LOCK_FILE" "${1:-}"
+  HOLDER="$BG_LAST"
+  _wait_for "$TMP/holder.out" ready
+}
+
 # _dead_pid — the pid of a process that has exited and been reaped.
 _dead_pid() {
   local p
@@ -608,9 +649,6 @@ _dead_pid() {
   wait "$p" || true
   printf '%s' "$p"
 }
-
-# _old <path> — backdate <path>'s mtime far past the one-minute staleness rule.
-_old() { touch -t 200001010000 "$1"; }
 
 _skip_if_root() {
   if [ "$(id -u)" -eq 0 ]; then skip "root ignores the permission this test relies on"; fi
@@ -626,25 +664,24 @@ _skip_if_root() {
   apid="$BG_LAST"
   _wait_for "$TMP/order.log" "A begin"
 
-  # A holds the lock and has recorded who it is: pid, host, start, tree.
-  owner="$(cat "$VBAR_LOCK_DIR/owner")"
-  echo "owner=$owner"
-  [[ "$owner" == "pid=$apid host=$HOSTNAME pstart="*" since="* ]]
-  [[ "$owner" == *" path=$a" ]]
+  # A holds the lock and has said who it is: pid, host, start, tree.
+  [ "$(_lock_state)" = "held" ]
+  info="$(cat "$VBAR_LOCK_FILE.info")"
+  echo "info=$info"
+  [[ "$info" == "pid=$apid host="*" since="*" path=$a" ]]
 
   # B's wait is bounded (~2 min) only so a release regression fails, not hangs.
   _bg "$TMP/b.out" env BAR_TAG=B VBAR_LOCK_MAX_POLLS=240 PATH="$bin:$PATH" bash "$BAR" run "$b"
   bpid="$BG_LAST"
-  # B waits, and says on whom (A's pid and tree) and why it does not reclaim.
+  # B waits, and says on whom (A's pid and tree).
   _wait_for "$TMP/b.out" "held by: pid=$apid "
   grep -qF "path=$a" "$TMP/b.out"
-  _wait_for "$TMP/b.out" "not reclaimed: holder pid $apid is running"
   # …and has not started a single suite while A holds the lock.
   [ -z "$(grep 'B begin' "$TMP/order.log" || true)" ]
 
   rm -f "$TMP/hold-A"
-  arc=0; wait "$apid" || arc=$?
-  brc=0; wait "$bpid" || brc=$?
+  _wait_exit "$apid"; arc="$WAIT_RC"
+  _wait_exit "$bpid"; brc="$WAIT_RC"
   echo "A: rc=$arc"; cat "$TMP/a.out"; echo "B: rc=$brc"; cat "$TMP/b.out"; cat "$TMP/order.log"
   [ "$arc" -eq 0 ]
   [ "$brc" -eq 0 ]
@@ -652,339 +689,108 @@ _skip_if_root() {
   grep -qF "acquired after waiting" "$TMP/b.out"
   # Strictly one after the other: both of A's steps, then both of B's.
   [ "$(tr '\n' ',' <"$TMP/order.log")" = "A begin,A end,A begin,A end,B begin,B end,B begin,B end," ]
-  [ ! -e "$VBAR_LOCK_DIR" ]
+  # Released, and the lock FILE is never deleted (that would let two holders
+  # lock two different inodes); the holder info is tidied away.
+  [ "$(_lock_state)" = "free" ]
+  [ -f "$VBAR_LOCK_FILE" ]
+  [ ! -e "$VBAR_LOCK_FILE.info" ]
 }
 
-@test "AB#883: a lock whose holder pid is dead is reclaimed and the bar runs" {
+@test "AB#883: a free lock is simply taken -- no wait banner" {
   bin="$(_lock_bin)"
   repo="$(_lock_repo repo-a)"
-  dead="$(_dead_pid)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  printf 'pid=%s host=%s since=2026-01-01T00:00:00Z path=/gone/tree\n' "$dead" "$HOSTNAME" \
-    >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_MAX_POLLS=20 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"reclaimed the host bar lock"*"holder pid $dead has exited"*"pid=$dead "*"/gone/tree"* ]]
-  [[ "$output" == *"### BAR GREEN ###"* ]]
-  [ ! -e "$VBAR_LOCK_DIR" ]
-  [ ! -e "${VBAR_LOCK_DIR}.reclaim" ]
-}
-
-@test "AB#883: a dead holder recorded under another host name is still reclaimed (the host is not compared)" {
-  # A /tmp lock is single-host; a renamed host (Kjells-MBP -> Kjells-MBP.local)
-  # must not make a dead holder unjudgeable and wedge every later bar.
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  dead="$(_dead_pid)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  printf 'pid=%s host=renamed-host.local pstart=? since=2026-01-01T00:00:00Z path=/renamed\n' "$dead" \
-    >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_MAX_POLLS=20 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"reclaimed the host bar lock"*"host=renamed-host.local"* ]]
-  [ ! -e "$VBAR_LOCK_DIR" ]
-}
-
-@test "AB#883: a live holder is never reclaimed, and the wait says why" {
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  : >"$TMP/order.log"
-  mkdir -p "$VBAR_LOCK_DIR"
-  live="pid=$$ host=$HOSTNAME pstart=? since=2026-01-01T00:00:00Z path=/live/tree"
-  printf '%s\n' "$live" >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_MAX_POLLS=2 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 75 ]
-  [[ "$output" == *"held by: $live"* ]]
-  [[ "$output" == *"not reclaimed: holder pid $$ is running"* ]]
-  [[ "$output" == *"nothing was tested"* ]]
-  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$live" ]
-  [ ! -s "$TMP/order.log" ]
-}
-
-@test "AB#883: a FRESH reclaim mutex is respected; the wait names it and how to clear it" {
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  : >"$TMP/order.log"
-  dead="$(_dead_pid)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  stale="pid=$dead host=$HOSTNAME pstart=? since=2026-01-01T00:00:00Z path=/stale/tree"
-  printf '%s\n' "$stale" >"$VBAR_LOCK_DIR/owner"
-  # Another waiter is mid-reclaim right now: this one must not reclaim too.
-  mkdir "${VBAR_LOCK_DIR}.reclaim"
-  VBAR_LOCK_MAX_POLLS=2 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 75 ]
-  [[ "$output" == *"not reclaimed: another waiter is reclaiming it"* ]]
-  [[ "$output" == *"reclaim mutex present: ${VBAR_LOCK_DIR}.reclaim"* ]]
-  [[ "$output" == *"rm -rf '${VBAR_LOCK_DIR}' '${VBAR_LOCK_DIR}.reclaim'"* ]]
-  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$stale" ]
-  [ -d "${VBAR_LOCK_DIR}.reclaim" ]
-  [ ! -s "$TMP/order.log" ]
-}
-
-@test "AB#883: an ORPHANED (over a minute old) reclaim mutex is removed and the dead holder reclaimed" {
-  # A reclaimer killed between its mkdir and rmdir must not wedge reclaim forever.
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  dead="$(_dead_pid)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  printf 'pid=%s host=%s pstart=? since=2026-01-01T00:00:00Z path=/stale/tree\n' "$dead" "$HOSTNAME" \
-    >"$VBAR_LOCK_DIR/owner"
-  mkdir "${VBAR_LOCK_DIR}.reclaim"
-  _old "${VBAR_LOCK_DIR}.reclaim"
-  VBAR_LOCK_MAX_POLLS=20 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"removed a stale reclaim mutex"* ]]
-  [[ "$output" == *"reclaimed the host bar lock"*"pid=$dead "* ]]
-  [[ "$output" == *"### BAR GREEN ###"* ]]
-  [ ! -e "$VBAR_LOCK_DIR" ]
-  [ ! -e "${VBAR_LOCK_DIR}.reclaim" ]
-}
-
-@test "AB#883: an owner-less lock is waited on while fresh and reclaimed once over a minute old" {
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  # Fresh: its acquirer may be between mkdir and writing the record.
-  VBAR_LOCK_MAX_POLLS=2 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "fresh: status=$status output=$output"
-  [ "$status" -eq 75 ]
-  [[ "$output" == *"not reclaimed: no owner record yet"* ]]
-  [ -d "$VBAR_LOCK_DIR" ]
-  # Over a minute old: its acquirer died before writing one.
-  _old "$VBAR_LOCK_DIR"
-  VBAR_LOCK_MAX_POLLS=20 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "aged: status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"reclaimed the host bar lock"*"no owner record for over a minute"* ]]
-  [ ! -e "$VBAR_LOCK_DIR" ]
-}
-
-@test "AB#883: an EPERM holder (pid 1) is not judged unless its recorded start time disproves it" {
-  # Decision: a pid this user cannot signal may be alive, so it is waited on, and
-  # the wait says so. Only a recorded start time that differs from the live
-  # pid's proves the holder gone (the pid was reused).
-  bin="$(_lock_bin)"
-  psbin="$(_ps_bin)"
-  repo="$(_lock_repo repo-a)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  rec="pid=1 host=$HOSTNAME pstart=? since=2026-01-01T00:00:00Z path=/pid-one"
-  printf '%s\n' "$rec" >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_MAX_POLLS=2 run env PATH="$psbin:$bin:$PATH" bash "$BAR" run "$repo"
-  echo "no start time: status=$status output=$output"
-  [ "$status" -eq 75 ]
-  if kill -0 1 2>/dev/null; then
-    [[ "$output" == *"not reclaimed: holder pid 1 is running"* ]]          # running as root
-  else
-    [[ "$output" == *"not reclaimed: holder pid 1 exists but cannot be signalled from here (EPERM"* ]]
-  fi
-  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$rec" ]
-
-  printf 'pid=1 host=%s pstart=Thu_Jan_1_00:00:00_1970 since=2026-01-01T00:00:00Z path=/pid-one\n' "$HOSTNAME" \
-    >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_MAX_POLLS=20 run env PATH="$psbin:$bin:$PATH" bash "$BAR" run "$repo"
-  echo "start time differs: status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"reclaimed the host bar lock"*"pid 1 is now a different process (started ${_PS_START}"* ]]
-  [ ! -e "$VBAR_LOCK_DIR" ]
-}
-
-@test "AB#883: a reused pid (alive, but started after the holder) is reclaimed; the same start time is not" {
-  bin="$(_lock_bin)"
-  psbin="$(_ps_bin)"
-  repo="$(_lock_repo repo-a)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  same="pid=$$ host=$HOSTNAME pstart=${_PS_START} since=2026-01-01T00:00:00Z path=/same"
-  printf '%s\n' "$same" >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_MAX_POLLS=2 run env PATH="$psbin:$bin:$PATH" bash "$BAR" run "$repo"
-  echo "same start: status=$status output=$output"
-  [ "$status" -eq 75 ]
-  [[ "$output" == *"not reclaimed: holder pid $$ is running"* ]]
-  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$same" ]
-
-  printf 'pid=%s host=%s pstart=Thu_Jan_1_00:00:00_1970 since=2026-01-01T00:00:00Z path=/reused\n' "$$" "$HOSTNAME" \
-    >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_MAX_POLLS=20 run env PATH="$psbin:$bin:$PATH" bash "$BAR" run "$repo"
-  echo "reused: status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"pid $$ is now a different process"* ]]
-  [[ "$output" == *"### BAR GREEN ###"* ]]
-  [ ! -e "$VBAR_LOCK_DIR" ]
-}
-
-@test "AB#883: a directory that is not a lock is never deleted; the bar runs UNSERIALIZED" {
-  # VBAR_LOCK_DIR pointed at a real directory (say ~/.claude): owner-less and
-  # old, so it looks reclaimable -- but reclaim removes only a lock's own names.
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  mkdir -p "$VBAR_LOCK_DIR/sub"
-  echo keep >"$VBAR_LOCK_DIR/data.txt"
-  _old "$VBAR_LOCK_DIR"
-  VBAR_LOCK_MAX_POLLS=20 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"holds files that are not a lock's own"*"running UNSERIALIZED"* ]]
-  [[ "$output" == *"### BAR GREEN ###"* ]]
-  [ "$(cat "$VBAR_LOCK_DIR/data.txt")" = "keep" ]
-  [ -d "$VBAR_LOCK_DIR/sub" ]
-}
-
-@test "AB#883: a symlink at the lock path is never followed, judged or removed" {
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  dead="$(_dead_pid)"
-  mkdir -p "$TMP/target"
-  printf 'pid=%s host=%s pstart=? since=x path=/t\n' "$dead" "$HOSTNAME" >"$TMP/target/owner"
-  _old "$TMP/target"
-  ln -s "$TMP/target" "$TMP/link.lock"
-  VBAR_LOCK_DIR="$TMP/link.lock" VBAR_LOCK_MAX_POLLS=20 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"is a symlink, not a lock this user created"*"running UNSERIALIZED"* ]]
-  [ -L "$TMP/link.lock" ]
-  [ -f "$TMP/target/owner" ]
-}
-
-@test "AB#883: a bar whose lock was replaced mid-run by another holder exits WITHOUT removing it" {
-  # The release ownership check: the bar must remove only the record it wrote.
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  other="pid=$$ host=$HOSTNAME pstart=? since=2026-01-01T00:00:00Z path=/another/bar"
-  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s" >"%s/owner"\n' "$other" "$VBAR_LOCK_DIR" \
-    >"$repo/scripts/lint-shell.sh"
   run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"is no longer this bar's"*"left alone"* ]]
-  [ -d "$VBAR_LOCK_DIR" ]
-  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$other" ]
-}
-
-@test "AB#883: an uncreatable lock fails OPEN -- the bar warns and runs UNSERIALIZED" {
-  _skip_if_root
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  mkdir -p "$TMP/ro"
-  chmod 555 "$TMP/ro"
-  VBAR_LOCK_DIR="$TMP/ro/bar.lock" LOCK_PROBE="$TMP/ro/bar.lock" \
-    run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  chmod 755 "$TMP/ro"
-  echo "status=$status output=$output"; cat "$TMP/probe.log"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"cannot create the host bar lock $TMP/ro/bar.lock"*"running UNSERIALIZED"* ]]
   [[ "$output" == *"### BAR GREEN ###"* ]]
-  # Descendants are still told not to wait (nothing to wait on).
-  grep -qx "held=1" "$TMP/probe.log"
-  [ ! -e "$TMP/ro/bar.lock" ]
+  [[ "$output" != *"waiting for the host-wide bar lock"* ]]
+  [[ "$output" != *"acquired after waiting"* ]]
+  [[ "$output" != *"UNSERIALIZED"* ]]
 }
 
-@test "AB#883: a failed owner write fails OPEN and leaves no lock behind" {
-  _skip_if_root
-  # umask 0277: the lock dir is created without write permission, so the owner
-  # record cannot be written into it.
-  run bash -c '
-    source "$1" >/dev/null 2>&1
-    umask 0277
-    rc=0; _vbar_lock_acquire "t" 2 || rc=$?
-    umask 022
-    echo "rc=$rc held=${VBAR_LOCK_HELD:-unset} owned=${_VBAR_LOCK_OWNED:-none}"
-  ' _ "$BAR"
-  echo "$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"could not record an owner in $VBAR_LOCK_DIR"*"running UNSERIALIZED"* ]]
-  [[ "$output" == *"rc=0 held=1 owned=none"* ]]
-  [ ! -e "$VBAR_LOCK_DIR" ]
+@test "AB#883: a holder killed with SIGKILL releases the lock -- the kernel does it, with nothing to reclaim" {
+  bin="$(_lock_bin)"
+  a="$(_lock_repo repo-a)"
+  b="$(_lock_repo repo-b)"
+  : >"$TMP/order.log"
+  : >"$TMP/hold-A"
+  : >"$TMP/hold-B"
+  _bg "$TMP/a.out" env BAR_TAG=A PATH="$bin:$PATH" bash "$BAR" run "$a"
+  apid="$BG_LAST"
+  _wait_for "$TMP/order.log" "A begin"
+  _bg "$TMP/b.out" env BAR_TAG=B VBAR_LOCK_MAX_POLLS=240 PATH="$bin:$PATH" bash "$BAR" run "$b"
+  bpid="$BG_LAST"
+  _wait_for "$TMP/b.out" "held by: pid=$apid "
+
+  # SIGKILL the holding bar's shell ALONE: no trap runs. Its suite (the stub,
+  # still blocked on hold-A) keeps running -- and must not keep the lock, since
+  # the bar starts its suites with fd 9 closed.
+  kill -KILL "$apid"
+  _wait_for "$TMP/order.log" "B begin"
+  # B got the lock while A's orphaned suite was still running.
+  [ -z "$(grep 'A end' "$TMP/order.log" || true)" ]
+  # A's holder info is now stale, and that is all it is.
+  rm -f "$TMP/hold-A" "$TMP/hold-B"
+  _wait_exit "$bpid"
+  echo "B: rc=$WAIT_RC"; cat "$TMP/b.out"; cat "$TMP/order.log"
+  [ "$WAIT_RC" -eq 0 ]
+  grep -qF "### BAR GREEN ###" "$TMP/b.out"
+  [ "$(_lock_state)" = "free" ]
 }
 
-@test "AB#883: the default lock is /tmp/claude/verification-bar.lock, and an unsafe /tmp/claude fails OPEN untouched" {
-  run bash -c 'source "$1" >/dev/null 2>&1; unset VBAR_LOCK_DIR; _vbar_lock_path' _ "$BAR"
-  [ "$status" -eq 0 ]
-  [ "$output" = "/tmp/claude/verification-bar.lock" ]
-
-  # The default root is redirected (an internal, not an env knob) so the real
-  # /tmp/claude is never touched. Each case: acquire, report, release.
-  _root_case() {
-    run bash -c '
-      source "$1" >/dev/null 2>&1
-      unset VBAR_LOCK_DIR
-      _VBAR_LOCK_ROOT="$2"
-      rc=0; _vbar_lock_acquire "t" 2 || rc=$?
-      echo "rc=$rc held=${VBAR_LOCK_HELD:-unset} owned=${_VBAR_LOCK_OWNED:-none}"
-      [ -n "${_VBAR_LOCK_OWNED:-}" ] && cat "$_VBAR_LOCK_OWNED/owner"
-      _vbar_lock_cleanup
-    ' _ "$BAR" "$1"
-    echo "$1: $output"
-  }
-
-  # Absent: created 0700, the lock taken inside it and released.
-  _root_case "$TMP/fresh-root"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"rc=0 held=1 owned=$TMP/fresh-root/verification-bar.lock"* ]]
-  [[ "$output" == *"pid="*" path=t"* ]]
-  [ -d "$TMP/fresh-root" ]
-  [[ "$(ls -ld "$TMP/fresh-root")" == drwx------* ]]
-  [ ! -e "$TMP/fresh-root/verification-bar.lock" ]
-
-  # A symlink: never followed.
-  mkdir -p "$TMP/elsewhere"
-  ln -s "$TMP/elsewhere" "$TMP/link-root"
-  _root_case "$TMP/link-root"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"$TMP/link-root is a symlink; running UNSERIALIZED"* ]]
-  [[ "$output" == *"rc=0 held=1 owned=none"* ]]
-  [ -z "$(ls -A "$TMP/elsewhere")" ]
-
-  # Not a directory.
-  echo x >"$TMP/file-root"
-  _root_case "$TMP/file-root"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"is not a directory and cannot be created; running UNSERIALIZED"* ]]
-  [ "$(cat "$TMP/file-root")" = "x" ]
-
-  # Owned by another user (root's /): never used. Not runnable as root, where /
-  # IS this user's and the lock would really be made there.
-  if [ "$(id -u)" -ne 0 ]; then
-    _root_case "/"
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"/ is owned by another user; running UNSERIALIZED"* ]]
-    [[ "$output" == *"rc=0 held=1 owned=none"* ]]
-    [ ! -e "/verification-bar.lock" ]
-  fi
-}
-
-@test "AB#883: a relative VBAR_LOCK_DIR is the one beside where the bar STARTED, not inside the tree" {
+@test "AB#883: a live holder is waited on; with a budget the bar gives up with 75 and tests nothing" {
   bin="$(_lock_bin)"
   repo="$(_lock_repo repo-a)"
-  mkdir -p "$TMP/start"
-  run bash -c 'cd "$1" && shift && exec env "$@"' _ "$TMP/start" \
-    VBAR_LOCK_DIR=rel.lock LOCK_PROBE="$TMP/start/rel.lock" PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  : >"$TMP/order.log"
+  _hold "pid={pid} host=elsewhere since=2026-01-01T00:00:00Z path=/live/tree"
+  VBAR_LOCK_MAX_POLLS=2 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"waiting for the host-wide bar lock $VBAR_LOCK_FILE"* ]]
+  [[ "$output" == *"held by: pid=$HOLDER host=elsewhere since=2026-01-01T00:00:00Z path=/live/tree"* ]]
+  [[ "$output" != *"info may be stale"* ]]
+  [[ "$output" == *"nothing was tested"* ]]
+  [ ! -s "$TMP/order.log" ]
+  [ "$(_lock_state)" = "held" ]
+}
+
+@test "AB#883: stale holder info (its pid is gone) is labelled stale and decides nothing" {
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  dead="$(_dead_pid)"
+  # A holder that wrote no info, beside a stale info file from a SIGKILLed one.
+  _hold ""
+  printf 'pid=%s host=gone since=2026-01-01T00:00:00Z path=/gone/tree\n' "$dead" >"$VBAR_LOCK_FILE.info"
+  VBAR_LOCK_MAX_POLLS=2 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  # Still waited: the info file is display, never evidence the lock is free.
+  [ "$status" -eq 75 ]
+  [[ "$output" == *"held by: pid=$dead host=gone"*"(info may be stale: pid $dead is not running)"* ]]
+
+  # The same stale file with the lock FREE: taken at once, the file replaced.
+  kill -TERM "$HOLDER"; _wait_exit "$HOLDER"
+  LOCK_PROBE="$VBAR_LOCK_FILE" run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
   echo "status=$status output=$output"; cat "$TMP/probe.log"
   [ "$status" -eq 0 ]
+  [[ "$output" != *"waiting for the host-wide bar lock"* ]]
   grep -qE "^pid=[0-9]+ host=.* path=${repo}\$" "$TMP/probe.log"
-  [ ! -e "$repo/rel.lock" ]
-  [ ! -e "$TMP/start/rel.lock" ]
+  [ -z "$(grep -F "pid=$dead " "$TMP/probe.log" || true)" ]
 }
 
 @test "AB#883: the lock is held while the bar runs and released when the bar fails" {
   bin="$(_lock_bin)"
   repo="$(_lock_repo repo-a)"
-  # The lint step (the bar's first) records the owner it sees, then FAILS.
-  printf '#!/usr/bin/env bash\ncat "%s/owner" >>"%s/probe.log"\nexit 1\n' "$VBAR_LOCK_DIR" "$TMP" \
-    >"$repo/scripts/lint-shell.sh"
+  # The lint step (the bar's first) records the lock's state, then FAILS.
+  printf '#!/usr/bin/env bash\npython3 -I -c "$LOCK_STATE_PY" "%s" >>"%s/probe.log"\nexit 1\n' \
+    "$VBAR_LOCK_FILE" "$TMP" >"$repo/scripts/lint-shell.sh"
   run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
   echo "status=$status output=$output"; cat "$TMP/probe.log"
   [ "$status" -eq 1 ]
-  grep -qF " path=$repo" "$TMP/probe.log"
-  [ ! -e "$VBAR_LOCK_DIR" ]
+  grep -qx "held" "$TMP/probe.log"
+  [ "$(_lock_state)" = "free" ]
+  [ ! -e "$VBAR_LOCK_FILE.info" ]
 }
 
-# The bar installs ONLY an EXIT trap: bash runs it when TERM or INT ends the
-# shell, so these two prove the EXIT trap (remove it and both fail) and that no
-# INT/TERM handler is needed.
 @test "AB#883: the lock is released when the running bar is TERMinated (exit 143)" {
   bin="$(_lock_bin)"
   repo="$(_lock_repo repo-a)"
@@ -993,14 +799,14 @@ _skip_if_root() {
   _bg "$TMP/a.out" env BAR_TAG=A PATH="$bin:$PATH" bash "$BAR" run "$repo"
   apid="$BG_LAST"
   _wait_for "$TMP/order.log" "A begin"
-  [ -d "$VBAR_LOCK_DIR" ]
+  [ "$(_lock_state)" = "held" ]
   kill -TERM "$apid"
-  # bash acts on the signal once the foreground step returns.
+  _wait_exit "$apid"
+  echo "rc=$WAIT_RC"; cat "$TMP/a.out"
+  [ "$WAIT_RC" -eq 143 ]
+  # Free although the suite (hold-A still present) is still running.
+  [ "$(_lock_state)" = "free" ]
   rm -f "$TMP/hold-A"
-  rc=0; wait "$apid" || rc=$?
-  echo "rc=$rc"; cat "$TMP/a.out"
-  [ "$rc" -eq 143 ]
-  [ ! -e "$VBAR_LOCK_DIR" ]
 }
 
 @test "AB#883: the lock is released when the running bar is INTerrupted like a Ctrl-C (exit 130)" {
@@ -1011,44 +817,292 @@ _skip_if_root() {
   _bg "$TMP/a.out" env BAR_TAG=A PATH="$bin:$PATH" bash "$BAR" run "$repo"
   apid="$BG_LAST"
   _wait_for "$TMP/order.log" "A begin"
-  [ -d "$VBAR_LOCK_DIR" ]
+  [ "$(_lock_state)" = "held" ]
   # Ctrl-C signals the whole foreground process group: the bar and its suite.
   kill -INT -- "-$apid"
-  rc=0; wait "$apid" || rc=$?
-  echo "rc=$rc"; cat "$TMP/a.out"
-  [ "$rc" -eq 130 ]
-  [ ! -e "$VBAR_LOCK_DIR" ]
+  _wait_exit "$apid"
+  echo "rc=$WAIT_RC"; cat "$TMP/a.out"
+  [ "$WAIT_RC" -eq 130 ]
+  [ "$(_lock_state)" = "free" ]
   [ -z "$(grep -F 'A end' "$TMP/order.log" || true)" ]
 }
 
-@test "AB#883: a bar interrupted while WAITING leaves the holder's lock alone" {
+@test "AB#883: a bar interrupted while WAITING exits 130/143 and leaves the holder's lock alone" {
   bin="$(_lock_bin)"
   repo="$(_lock_repo repo-a)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  live="pid=$$ host=$HOSTNAME pstart=? since=2026-01-01T00:00:00Z path=/live/tree"
-  printf '%s\n' "$live" >"$VBAR_LOCK_DIR/owner"
+  : >"$TMP/order.log"
+  _hold "pid={pid} host=elsewhere since=2026-01-01T00:00:00Z path=/live/tree"
   _bg "$TMP/w.out" env PATH="$bin:$PATH" bash "$BAR" run "$repo"
   wpid="$BG_LAST"
-  _wait_for "$TMP/w.out" "held by: $live"
-  kill -TERM "$wpid"
-  rc=0; wait "$wpid" || rc=$?
-  echo "rc=$rc"; cat "$TMP/w.out"
-  [ "$rc" -eq 143 ]
-  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$live" ]
-  [ ! -e "${VBAR_LOCK_DIR}.reclaim" ]
+  _wait_for "$TMP/w.out" "held by: pid=$HOLDER "
+  kill -INT -- "-$wpid"
+  _wait_exit "$wpid"
+  echo "rc=$WAIT_RC"; cat "$TMP/w.out"
+  [ "$WAIT_RC" -eq 130 ]
+  [ ! -s "$TMP/order.log" ]
+  [ "$(_lock_state)" = "held" ]
+  [ -n "$(grep -F "pid=$HOLDER " "$VBAR_LOCK_FILE.info")" ]
 }
 
-@test "AB#883: cleanup removes a reclaim mutex this process holds" {
+@test "AB#883: a caller that holds the lock (VBAR_LOCK_HELD=1) is not made to wait on it" {
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  _hold "pid={pid} host=h since=2026-01-01T00:00:00Z path=/the/queue"
+  VBAR_LOCK_HELD=1 VBAR_LOCK_MAX_POLLS=2 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already held by the caller"* ]]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  [[ "$output" != *"waiting for the host-wide bar lock"* ]]
+  # The caller's lock is the caller's to release.
+  [ "$(_lock_state)" = "held" ]
+}
+
+@test "AB#883: the suites run with the lock held, are told so, and do NOT inherit its descriptor" {
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  LOCK_PROBE="$VBAR_LOCK_FILE" run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"; cat "$TMP/probe.log"
+  [ "$status" -eq 0 ]
+  # Held during the suites, by this bar, for this tree…
+  grep -qx "lock=held" "$TMP/probe.log"
+  grep -qE "^pid=[0-9]+ host=.* since=.* path=${repo}\$" "$TMP/probe.log"
+  # …what runs INSIDE them is told so (a nested bar or queue never waits)…
+  grep -qx "held=1" "$TMP/probe.log"
+  # …and never holds fd 9: a process a suite leaves running cannot keep it.
+  grep -qx "fd9=closed" "$TMP/probe.log"
+  [ -z "$(grep -x 'fd9=open' "$TMP/probe.log" || true)" ]
+  [ "$(_lock_state)" = "free" ]
+}
+
+@test "AB#883: run-clean takes the same host lock and names the source tree" {
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  git -C "$repo" init -q
+  git -C "$repo" config user.email t@e.test
+  git -C "$repo" config user.name Tester
+  git -C "$repo" config commit.gpgsign false
+  git -C "$repo" add -A
+  git -C "$repo" commit -q -m init
+  LOCK_PROBE="$VBAR_LOCK_FILE" run env PATH="$bin:$PATH" bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"; cat "$TMP/probe.log"
+  [ "$status" -eq 0 ]
+  grep -qx "lock=held" "$TMP/probe.log"
+  grep -qF " path=${repo} (clean clone)" "$TMP/probe.log"
+  [ "$(_lock_state)" = "free" ]
+}
+
+@test "AB#883: python3 runs isolated (-I) -- a module planted in the tree cannot hijack the lock" {
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  # The bar takes the lock with its cwd IN the tree under test; without -I a
+  # tree's fcntl.py/errno.py would be imported instead of the standard library.
+  printf 'import sys\nsys.exit(99)\n' >"$repo/fcntl.py"
+  printf 'import sys\nsys.exit(99)\n' >"$repo/errno.py"
+  LOCK_PROBE="$VBAR_LOCK_FILE" PYTHONPATH="$repo" \
+    run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"; cat "$TMP/probe.log"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"UNSERIALIZED"* ]]
+  grep -qx "lock=held" "$TMP/probe.log"
+}
+
+@test "AB#883: no python3, or a failing one, fails OPEN -- the bar warns and runs UNSERIALIZED" {
+  # Absent: the resolved interpreter is "none" (a PATH without python3).
   run bash -c '
     source "$1" >/dev/null 2>&1
-    mkdir "$VBAR_LOCK_DIR.reclaim"
-    _VBAR_RECLAIM_OWNED="$VBAR_LOCK_DIR.reclaim"
-    _vbar_cleanup
-    [ -e "$VBAR_LOCK_DIR.reclaim" ] && echo LEFT || echo GONE
+    _VBAR_PYTHON=none
+    rc=0; _vbar_lock_acquire "t" 2 || rc=$?
+    echo "rc=$rc held=${VBAR_LOCK_HELD:-unset} holding=${_VBAR_LOCK_HOLDING:-none}"
   ' _ "$BAR"
   echo "$output"
   [ "$status" -eq 0 ]
-  [ "$output" = "GONE" ]
+  [[ "$output" == *"python3 is not on PATH"*"running UNSERIALIZED"* ]]
+  [[ "$output" == *"rc=0 held=1 holding=none"* ]]
+  [ ! -e "$VBAR_LOCK_FILE" ]
+
+  # Present but failing for any reason other than "held".
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  printf '#!/bin/sh\necho "broken python" >&2\nexit 1\n' >"$bin/python3"
+  chmod +x "$bin/python3"
+  run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the python3 flock helper failed (exit 1)"*"running UNSERIALIZED"* ]]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+}
+
+@test "AB#883: the default lock is /tmp/claude/verification-bar.lock, and an unsafe directory fails OPEN untouched" {
+  run bash -c 'source "$1" >/dev/null 2>&1; unset VBAR_LOCK_FILE; _vbar_lock_path' _ "$BAR"
+  [ "$status" -eq 0 ]
+  [ "$output" = "/tmp/claude/verification-bar.lock" ]
+
+  # The default root is redirected (an internal, not an env knob) so the real
+  # /tmp/claude is never touched. Each case: acquire, report, release.
+  _root_case() {
+    run bash -c '
+      source "$1" >/dev/null 2>&1
+      unset VBAR_LOCK_FILE
+      _VBAR_LOCK_ROOT="$2"
+      rc=0; _vbar_lock_acquire "t" 2 || rc=$?
+      echo "rc=$rc held=${VBAR_LOCK_HELD:-unset} holding=${_VBAR_LOCK_HOLDING:-none}"
+      [ -n "${_VBAR_LOCK_HOLDING:-}" ] && cat "$_VBAR_LOCK_HOLDING.info"
+      _vbar_lock_release
+    ' _ "$BAR" "$1"
+    echo "$1: $output"
+  }
+
+  # Absent: created 0700, the lock taken inside it and released.
+  _root_case "$TMP/fresh-root"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc=0 held=1 holding=$TMP/fresh-root/verification-bar.lock"* ]]
+  [[ "$output" == *"pid="*" path=t"* ]]
+  [[ "$(ls -ld "$TMP/fresh-root")" == drwx------* ]]
+  [ -f "$TMP/fresh-root/verification-bar.lock" ]
+  [ ! -e "$TMP/fresh-root/verification-bar.lock.info" ]
+
+  # A symlink: never followed.
+  mkdir -p "$TMP/elsewhere"
+  ln -s "$TMP/elsewhere" "$TMP/link-root"
+  _root_case "$TMP/link-root"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$TMP/link-root is a symlink; running UNSERIALIZED"* ]]
+  [[ "$output" == *"rc=0 held=1 holding=none"* ]]
+  [ -z "$(ls -A "$TMP/elsewhere")" ]
+
+  # Not a directory.
+  echo x >"$TMP/file-root"
+  _root_case "$TMP/file-root"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"is not a directory and cannot be created; running UNSERIALIZED"* ]]
+  [ "$(cat "$TMP/file-root")" = "x" ]
+
+  # Writable by group, by other, or sticky world-writable like /tmp itself:
+  # someone else could swap names in it.
+  for mode in 775 757 1777; do
+    mkdir -p "$TMP/open-$mode"
+    chmod "$mode" "$TMP/open-$mode"
+    _root_case "$TMP/open-$mode"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$TMP/open-$mode is writable by group or other; running UNSERIALIZED"* ]]
+    [[ "$output" == *"rc=0 held=1 holding=none"* ]]
+    [ -z "$(ls -A "$TMP/open-$mode")" ]
+  done
+
+  # Owned by another user (root's /): never used. Not runnable as root, where /
+  # IS this user's.
+  if [ "$(id -u)" -ne 0 ]; then
+    _root_case "/"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"/ is owned by another user; running UNSERIALIZED"* ]]
+    [[ "$output" == *"rc=0 held=1 holding=none"* ]]
+    [ ! -e "/verification-bar.lock" ]
+  fi
+}
+
+@test "AB#883: a symlink or a non-file at the lock path is never followed or used; the bar runs UNSERIALIZED" {
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  echo "precious" >"$TMP/target"
+  ln -s "$TMP/target" "$TMP/link.lock"
+  ln -s "$TMP/nowhere" "$TMP/dangling.lock"
+  mkdir "$TMP/dir.lock"
+
+  VBAR_LOCK_FILE="$TMP/link.lock" run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "link: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$TMP/link.lock is a symlink, not a lock this user created (not followed)"*"running UNSERIALIZED"* ]]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  [ -L "$TMP/link.lock" ]
+  [ "$(cat "$TMP/target")" = "precious" ]
+  [ ! -e "$TMP/target.info" ]
+  [ ! -e "$TMP/link.lock.info" ]
+
+  # A dangling symlink: nothing is created at its target.
+  VBAR_LOCK_FILE="$TMP/dangling.lock" run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "dangling: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"is a symlink"*"running UNSERIALIZED"* ]]
+  [ ! -e "$TMP/nowhere" ]
+
+  # A directory: not a lock file.
+  VBAR_LOCK_FILE="$TMP/dir.lock" run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "dir: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not a readable regular file owned by this user"*"running UNSERIALIZED"* ]]
+  [ -d "$TMP/dir.lock" ]
+}
+
+@test "AB#883: the lock file is never written, and the holder info never through a symlink" {
+  echo "precious-1" >"$TMP/target-1"
+  echo "precious-2" >"$TMP/target-2"
+  echo "old content" >"$VBAR_LOCK_FILE"
+  run bash -c '
+    source "$1" >/dev/null 2>&1
+    pid="${BASHPID:-$$}"
+    ln -s "$2" "$VBAR_LOCK_FILE.info"
+    ln -s "$3" "$VBAR_LOCK_FILE.info.$pid"
+    _vbar_lock_acquire "the tree" 0 || exit 9
+    [ -L "$VBAR_LOCK_FILE.info" ] && echo "info=symlink" || echo "info=$(cat "$VBAR_LOCK_FILE.info")"
+    _vbar_lock_release
+    [ -e "$VBAR_LOCK_FILE.info" ] && echo "info-left" || echo "info-gone"
+  ' _ "$BAR" "$TMP/target-1" "$TMP/target-2"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"info=pid="*" path=the tree"* ]]
+  [[ "$output" == *"info-gone"* ]]
+  [ "$(cat "$TMP/target-1")" = "precious-1" ]
+  [ "$(cat "$TMP/target-2")" = "precious-2" ]
+  # The lock file is opened read-only: never truncated or written.
+  [ "$(cat "$VBAR_LOCK_FILE")" = "old content" ]
+}
+
+@test "AB#883: fd 9 already open in the caller fails OPEN rather than clobbering it" {
+  run bash -c '
+    source "$1" >/dev/null 2>&1
+    exec 9</dev/null
+    rc=0; _vbar_lock_acquire "t" 2 || rc=$?
+    echo "rc=$rc held=${VBAR_LOCK_HELD:-unset} holding=${_VBAR_LOCK_HOLDING:-none}"
+  ' _ "$BAR"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fd 9, which the host bar lock uses, is already open"*"running UNSERIALIZED"* ]]
+  [[ "$output" == *"rc=0 held=1 holding=none"* ]]
+}
+
+@test "AB#883: release withdraws the VBAR_LOCK_HELD it exported, so the next acquire really takes the lock" {
+  # The queue takes and releases the lock once per gate set in ONE process.
+  run bash -c '
+    source "$1" >/dev/null 2>&1
+    _vbar_lock_acquire "first" 2 || exit 9
+    echo "1: held=${VBAR_LOCK_HELD:-unset} holding=${_VBAR_LOCK_HOLDING:-none}"
+    _vbar_lock_release
+    echo "1 released: held=${VBAR_LOCK_HELD:-unset}"
+    _vbar_lock_acquire "second" 2 || exit 9
+    echo "2: holding=${_VBAR_LOCK_HOLDING:-none} state=$(python3 -I -c "$LOCK_STATE_PY" "$VBAR_LOCK_FILE")"
+    _vbar_lock_release
+  ' _ "$BAR"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"1: held=1 holding=$VBAR_LOCK_FILE"* ]]
+  [[ "$output" == *"1 released: held=unset"* ]]
+  [[ "$output" == *"2: holding=$VBAR_LOCK_FILE state=held"* ]]
+  [[ "$output" != *"already held by the caller"* ]]
+}
+
+@test "AB#883: a relative VBAR_LOCK_FILE is the one beside where the bar STARTED, not inside the tree" {
+  bin="$(_lock_bin)"
+  repo="$(_lock_repo repo-a)"
+  mkdir -p "$TMP/start"
+  run bash -c 'cd "$1" && shift && exec env "$@"' _ "$TMP/start" \
+    VBAR_LOCK_FILE=rel.lock LOCK_PROBE="$TMP/start/rel.lock" PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"; cat "$TMP/probe.log"
+  [ "$status" -eq 0 ]
+  grep -qx "lock=held" "$TMP/probe.log"
+  grep -qE "^pid=[0-9]+ host=.* path=${repo}\$" "$TMP/probe.log"
+  [ -f "$TMP/start/rel.lock" ]
+  [ ! -e "$repo/rel.lock" ]
 }
 
 @test "AB#883: the bar's EXIT trap composes with a sourcing caller's instead of replacing it" {
@@ -1068,49 +1122,6 @@ _skip_if_root() {
   [[ "$output" == *"trap -- '_vbar_cleanup; echo CALLER-EXIT' EXIT"* ]]
   [[ "$output" == *"sub: trap -- '_vbar_cleanup' EXIT"* ]]
   [ "$(grep -c '^CALLER-EXIT$' <<<"$output")" -eq 1 ]
-  [ ! -e "$VBAR_LOCK_DIR" ]
-}
-
-@test "AB#883: a caller that holds the lock (VBAR_LOCK_HELD=1) is not made to wait on it" {
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  mkdir -p "$VBAR_LOCK_DIR"
-  live="pid=$$ host=$HOSTNAME pstart=? since=2026-01-01T00:00:00Z path=/the/queue"
-  printf '%s\n' "$live" >"$VBAR_LOCK_DIR/owner"
-  VBAR_LOCK_HELD=1 VBAR_LOCK_MAX_POLLS=2 run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"already held by the caller"* ]]
-  [[ "$output" == *"### BAR GREEN ###"* ]]
-  # The caller's lock is the caller's to release.
-  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$live" ]
-}
-
-@test "AB#883: the bar's suites inherit VBAR_LOCK_HELD, so a bar or queue inside them never waits" {
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  LOCK_PROBE="$VBAR_LOCK_DIR" run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
-  echo "status=$status output=$output"; cat "$TMP/probe.log"
-  [ "$status" -eq 0 ]
-  # Held during the suites, by this bar, for this tree…
-  grep -qE "^pid=[0-9]+ host=.* pstart=.* path=${repo}\$" "$TMP/probe.log"
-  # …and what runs INSIDE the suites is told so.
-  grep -qx "held=1" "$TMP/probe.log"
-  [ ! -e "$VBAR_LOCK_DIR" ]
-}
-
-@test "AB#883: run-clean takes the same host lock and names the source tree" {
-  bin="$(_lock_bin)"
-  repo="$(_lock_repo repo-a)"
-  git -C "$repo" init -q
-  git -C "$repo" config user.email t@e.test
-  git -C "$repo" config user.name Tester
-  git -C "$repo" config commit.gpgsign false
-  git -C "$repo" add -A
-  git -C "$repo" commit -q -m init
-  LOCK_PROBE="$VBAR_LOCK_DIR" run env PATH="$bin:$PATH" bash "$BAR" run-clean "$repo"
-  echo "status=$status output=$output"; cat "$TMP/probe.log"
-  [ "$status" -eq 0 ]
-  grep -qF " path=${repo} (clean clone)" "$TMP/probe.log"
-  [ ! -e "$VBAR_LOCK_DIR" ]
+  [ "$(_lock_state)" = "free" ]
+  [ ! -e "$VBAR_LOCK_FILE.info" ]
 }
