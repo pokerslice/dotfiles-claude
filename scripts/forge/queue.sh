@@ -143,11 +143,12 @@
 #   FORGE_QUEUE_GATE_ENV      extra variable NAMES (space separated) to pass
 #                             through the environment scrub to the gate. The
 #                             gate otherwise sees only PATH, HOME, TMPDIR, the
-#                             locale, FORGE_QUEUE_* and VBAR_LOCK_HELD=1.
+#                             locale, FORGE_QUEUE_* and VBAR_LOCK_HELD=1 (when
+#                             the host bar lock is held for it).
 #   VBAR_LOCK_DIR             the host-wide verification-bar lock the queue
-#                             holds around every gate execution (default
-#                             $HOME/.claude/verification-bar.lock; AB#883, see
-#                             _queue_gate_set). Load-shedding, not a control.
+#                             holds around each execution of the TRACKED gate
+#                             (default /tmp/claude/verification-bar.lock; AB#883,
+#                             see _queue_gate_set). Load-shedding, not a control.
 #   FORGE_QUEUE_STATE         queue state file. Default: `.claude/` beside the
 #                             COMMON git directory — i.e. the main checkout's
 #                             <repo>/.claude/integration-queue.json, shared by
@@ -174,8 +175,8 @@
 # The gate is invoked with FORGE_QUEUE_UNIT (space-separated proposal ids),
 # FORGE_QUEUE_BASE (target branch), FORGE_QUEUE_GATED_TIP (the base tip the
 # result was built on), FORGE_QUEUE_TREE (the prospective merged tree, which is
-# also the gate's cwd), FORGE_QUEUE_REPO and VBAR_LOCK_HELD=1 (the queue holds
-# the host-wide bar lock for the gate, AB#883) exported. FORGE_QUEUE_REPO is the
+# also the gate's cwd) and FORGE_QUEUE_REPO exported, plus VBAR_LOCK_HELD=1 when
+# the host-wide bar lock is held for the gate (AB#883). FORGE_QUEUE_REPO is the
 # TRUSTED worktree the queue was invoked from — a gate references its OWN scripts
 # through it ("$FORGE_QUEUE_REPO/scripts/...") so the trusted copy runs even
 # though cwd is the untrusted merged tree; a bare relative path would execute the
@@ -227,7 +228,7 @@ _QUEUE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_QUEUE_DIR}/port.sh"
 
 # The verification bar is SOURCED (its CLI dispatch is inert when sourced) for
-# ONE thing: the host-wide bar lock (_vbar_lock_acquire / _vbar_lock_release,
+# ONE thing: the host-wide bar lock (_vbar_lock_acquire / _vbar_lock_cleanup,
 # AB#883), so the queue and the bar share a single implementation of it. It is
 # the copy beside this file -- the same trusted tree -- never the merged tree's.
 # shellcheck source=/dev/null
@@ -1260,9 +1261,7 @@ _queue_unit_usable() {
 
 _queue_gate_set() {
   local purpose="$1" base="$2"; shift 2
-  local work tree tip rc=0 verdict ids
-  local -a srcs=()
-  local id src
+  local rc=0
 
   _queue_unit_usable "$base" "$@" || return 1
   # Ensure the gate is resolved. integrate resolves it once before the lock; the
@@ -1270,6 +1269,65 @@ _queue_gate_set() {
   if [ -z "${_QUEUE_GATE_EFFECTIVE:-}" ]; then
     _queue_resolve_gate || return $?
   fi
+
+  # HOST-WIDE BAR LOCK (AB#883). One verification bar per host, so concurrent
+  # drains cannot overload the machine and fail the bar's timing-bound tests on a
+  # host condition. The gate runs contained and cannot be trusted to take the
+  # lock for itself, so the QUEUE takes it here, outside the gate, and tells the
+  # gate VBAR_LOCK_HELD=1 (gate_env in _queue_gate_run) so the bar inside does not
+  # wait on its own queue. The sandbox profile is not shaped around it: the lock
+  # is load-shedding, not a security control, and a gate that ignored or faked it
+  # would gain nothing but a contended run of its own.
+  #
+  # ONLY for the governed bar, i.e. the gate resolved from the tracked artifact
+  # (scripts/queue-gate.json). A custom FORGE_QUEUE_GATE / FORGE_QUEUE_GATE_FILE
+  # command is not known to be the bar, and holding a host-wide lock around it
+  # would couple an unrelated gate to every bar on the machine; a custom gate that
+  # does run the bar takes the lock itself, inside the gate.
+  #
+  # Taken BEFORE the prospective tree is built, so a long wait cannot leave the
+  # tree built on a base that has since moved (a stale result and a re-gate).
+  #
+  # LOCK ORDER: integrate's repo writer lock (_queue_lock), THEN this host lock --
+  # always that order. Nothing takes them the other way round: a bar takes only
+  # the host lock, anything run inside a bar inherits VBAR_LOCK_HELD=1 and never
+  # takes it, and a gate is told VBAR_LOCK_HELD=1 whenever the lock is held for
+  # it (a custom gate's own bar takes it while the queue holds the writer lock:
+  # the same order), so there is no cycle to deadlock on. The
+  # writer lock IS held while this waits, so another runner's enqueue/integrate
+  # on the same repo can exhaust FORGE_QUEUE_LOCK_TRIES and stop with "held by
+  # another runner". That is acceptable: it is an error the caller retries, never
+  # an ejection, and that runner could not have gated any sooner anyway -- the
+  # host lock serializes it behind the same bar.
+  #
+  # The wait is unbounded (VBAR_LOCK_MAX_POLLS is not honoured here: an exit 75
+  # from this function would read as a failed gate and eject a good change); it
+  # prints the holder and why it is not reclaimed about every minute. The lock is
+  # held in a SUBSHELL whose own EXIT trap releases it (and any reclaim mutex) on
+  # every exit path, interrupts included. A subshell does not run the caller's
+  # traps, so its trap is set, not composed -- composing would run the caller's
+  # writer-lock release when the subshell exits.
+  if [ "${_QUEUE_GATE_SOURCE:-}" = "tracked" ]; then
+    local gate_repo=""
+    gate_repo="$(_queue_repo_root 2>/dev/null || true)"
+    (
+      trap '_vbar_lock_cleanup' EXIT
+      _vbar_lock_acquire "${gate_repo:-?} (integration queue gate for [$*])" 0 || true
+      _queue_gate_run "$purpose" "$base" "$@"
+    ) || rc=$?
+    return "$rc"
+  fi
+  _queue_gate_run "$purpose" "$base" "$@"
+}
+
+# _queue_gate_run <purpose> <base> <id>... — the body of _queue_gate_set, with the
+# host bar lock already decided: build, gate, record. Same exit contract.
+_queue_gate_run() {
+  local purpose="$1" base="$2"; shift 2
+  local work tree tip rc=0 verdict ids
+  local -a srcs=()
+  local id src
+
   for id in "$@"; do
     srcs+=("$(_queue_field "$id" source_branch)")
   done
@@ -1365,11 +1423,14 @@ _queue_gate_set() {
     "FORGE_QUEUE_TREE=$tree"
     "FORGE_QUEUE_REPO=$gate_repo"
     "FORGE_QUEUE_IN_GATE=1"
-    # The queue holds the host bar lock for the gate (below), so the bar inside
-    # must not wait on it -- it would be waiting on itself. Appended LAST, so a
-    # value smuggled through FORGE_QUEUE_GATE_ENV cannot override it.
-    "VBAR_LOCK_HELD=1"
   )
+  # The host bar lock is held for this gate -- by _queue_gate_set (tracked gate:
+  # acquiring exports VBAR_LOCK_HELD=1), or by an ancestor bar this queue runs
+  # inside -- so a bar inside the gate must not wait on it: it would be waiting
+  # on itself. Appended LAST, so FORGE_QUEUE_GATE_ENV cannot override it. Not
+  # held (a custom gate, no ancestor): the gate is not told so, and a bar it runs
+  # takes the lock itself.
+  if [ "${VBAR_LOCK_HELD:-}" = "1" ]; then gate_env+=("VBAR_LOCK_HELD=1"); fi
   rc=0
   # The gate's OWN output goes to stderr, never this function's stdout: the
   # only thing on stdout is the gated tip below, which the caller captures with
@@ -1379,26 +1440,9 @@ _queue_gate_set() {
   # not moved — the staleness check fires on an UNCHANGED base and re-gates
   # forever. The mock gate writes only to a file, so this was invisible until a
   # real bar ran it (AB#529's landing; AB#593). Redirect the whole subshell.
-  #
-  # HOST-WIDE BAR LOCK (AB#883). One verification bar per host, so concurrent
-  # drains cannot overload the machine and fail the bar's timing-bound tests on a
-  # host condition. The gate runs under containment, where the lock under the
-  # operator's real $HOME/.claude is unreachable (throwaway HOME, sandbox-exec
-  # denying ~/.claude) -- so the QUEUE takes it here, outside the gate, with its
-  # real HOME, and tells the gate VBAR_LOCK_HELD=1 (gate_env above). The sandbox
-  # profile is deliberately NOT widened for it: the lock is load-shedding, not a
-  # security control, and a gate that ignored or faked it would gain nothing but
-  # a contended run of its own. It is taken in this subshell, so the subshell's
-  # own traps release it on every exit path without touching the caller's (the
-  # queue's writer-lock trap, and whatever a sourcing caller installed). It waits
-  # for as long as a live holder runs; it never fails the gate.
   (
     # DEFERRED: AB#732 — gate resolves env/bash/bats via the operator PATH from the tree cwd; pass absolute-only PATH entries and /usr/bin/env by path.
     cd "$tree" || exit 1
-    trap '_vbar_lock_release' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    _vbar_lock_acquire "${gate_repo:-?} (integration queue gate for [${ids}])" 0 || true
     env -i "${gate_env[@]}" \
       ${_contain_cmd[@]+"${_contain_cmd[@]}"} \
       bash -c "${_QUEUE_GATE_EFFECTIVE}"

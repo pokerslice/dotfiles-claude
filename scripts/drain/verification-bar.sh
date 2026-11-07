@@ -163,31 +163,57 @@ _vbar_step() {
 # bar has timing-bound tests: they then fail on a HOST condition and a good change
 # is ejected or a green branch reads red -- the false-negative class AB#594 opened.
 # So only one bar runs per host at a time. A second one WAITS (no budget by
-# default) and prints who holds the lock, once and then about every minute.
+# default) and says who holds the lock and why that holder is not reclaimed, once
+# and then about every minute.
 #
-# The lock is a directory, made with `mkdir` exactly like scripts/forge/queue.sh's
-# writer lock (no flock on macOS; same caveat: mkdir is not exclusive under uutils
-# coreutils, AB#777). It lives at VBAR_LOCK_DIR, default
-# $HOME/.claude/verification-bar.lock, so every clone on the machine shares it.
-# The holder writes one line to <lock>/owner (pid, host, start time, the tree it
-# is gating), via a rename so a reader never sees a half-written record.
+# WHERE. The lock is a directory, default /tmp/claude/verification-bar.lock:
+# writable from a Claude Code Bash sandbox (so an agent-run bar serializes too,
+# not only the queue), shared by every clone on the machine, and cleared at boot
+# (so a lock left by a crash before a reboot cannot wedge the next boot). /tmp is
+# shared by every local user, so the bar trusts /tmp/claude only as a real
+# directory (never a symlink) owned by this uid, creating it 0700 when absent; any
+# other /tmp/claude makes the bar warn and run UNSERIALIZED, without following or
+# touching it. VBAR_LOCK_DIR overrides the location; a relative value is resolved
+# against the directory the bar was STARTED in (before any cd into a tree).
 #
-# A holder whose pid is provably gone (kill -0 says ESRCH -- NOT "operation not
-# permitted", which is what a sandboxed waiter gets for a live process it cannot
-# signal) on THIS host is reclaimed. Reclaim is serialized by a second mkdir
-# mutex, <lock>.reclaim, and the holder is re-checked under it, so two waiters
-# cannot both reclaim, and a waiter cannot delete a lock a live process acquired
-# after the waiter last looked: the lock only goes away by its owner's release or
-# under that mutex. A lock with no owner record for over a minute (its acquirer
-# died between mkdir and the record) is reclaimed the same way.
+# HOW. `mkdir` like scripts/forge/queue.sh's writer lock (no flock on macOS; same
+# caveat: mkdir is not exclusive under uutils coreutils, AB#777). The holder
+# writes one line to <lock>/owner -- pid, host, the pid's start time (pstart), the
+# time it took the lock, the tree it gates -- via a rename, so a reader never sees
+# a half-written record. A lock directory or owner record that is a symlink, not a
+# directory/regular file, or owned by another uid is not ours: the bar never
+# judges, waits on or deletes it, it warns and runs UNSERIALIZED.
+#
+# RECLAIM. A holder is reclaimed when it is provably gone: kill -0 says ESRCH
+# (not EPERM -- another user's process, or a sandboxed waiter's view of a live
+# one), or its pid is alive but `ps -o lstart=` shows a different start time
+# than the one recorded (the pid was reused). A lock with no owner record for
+# over a minute (its acquirer died between mkdir and the record) is reclaimed
+# too. The host name is recorded for the operator but NOT compared: a /tmp lock
+# is single-host by construction, a renamed host must not make a dead holder
+# unjudgeable, and an override shared between hosts at worst lets another
+# host's bar run alongside -- which is no load on THIS host. When ps is
+# unavailable (a sandbox denies it) the start time is unknown and only kill -0
+# judges; that fails toward waiting, never toward deleting a live holder's lock.
+#
+# Reclaim is serialized by a second mkdir mutex, <lock>.reclaim, and the holder
+# is re-judged under it, so a waiter cannot delete a lock a live process took
+# after the waiter last looked. A mutex over a minute old was left by a reclaimer
+# that died (reclaim takes milliseconds) and is removed; a process removes the
+# mutex it holds on every exit path. Removal never uses rm -rf: only the lock's
+# own names (owner, owner.tmp) are removed and then the directory with rmdir, so
+# a directory that is not a lock (VBAR_LOCK_DIR pointed somewhere wrong)
+# survives, and the bar warns and runs UNSERIALIZED instead.
 #
 # NOT A SECURITY CONTROL. The lock is load-shedding: it protects the bar's own
 # timing from contention, nothing else. Anything that can run the bar can skip it
 # (VBAR_LOCK_HELD=1, or VBAR_LOCK_DIR pointed elsewhere), and gains nothing by
 # doing so but a slower, flakier run of its own. That is why the integration
 # queue's gate can be TOLD the lock is held (the queue takes it outside the
-# sandbox, with the real HOME, see scripts/forge/queue.sh) instead of the gate's
-# sandbox profile being widened to reach ~/.claude.
+# sandbox, see scripts/forge/queue.sh) instead of the gate's sandbox profile being
+# shaped around it. For the same reason every lock-plumbing failure fails OPEN
+# (warn, run unserialized): failing the bar on the lock would be the very
+# host-condition false negative this exists to prevent.
 #
 #   VBAR_LOCK_DIR        the lock directory (tests point it under their tmp dir).
 #   VBAR_LOCK_HELD=1     an ancestor already holds the lock: do not take or wait
@@ -197,147 +223,286 @@ _vbar_step() {
 #   VBAR_LOCK_MAX_POLLS  give up after this many 0.5s polls with exit 75
 #                        (EX_TEMPFAIL -- the change was not tested, it did not
 #                        fail). Default 0: wait for as long as the holder lives.
-#
-# When the lock cannot be taken at all (no HOME and no VBAR_LOCK_DIR, or the
-# directory cannot be created -- e.g. a sandbox that cannot write ~/.claude) the
-# bar WARNS and runs unserialized: failing the bar on lock plumbing would be the
-# very host-condition false negative this exists to prevent.
 
-_VBAR_LOCK_OWNED=""   # the lock directory THIS process holds, if any
-_VBAR_LOCK_TOKEN=""   # the owner line it wrote, so release removes only its own
+_VBAR_LOCK_ROOT="/tmp/claude"           # the default lock's parent directory
+_VBAR_LOCK_NAME="verification-bar.lock"
+_VBAR_LOCK_OWNED=""     # the lock directory THIS process holds, if any
+_VBAR_LOCK_TOKEN=""     # the owner line it wrote, so release removes only its own
+_VBAR_RECLAIM_OWNED=""  # the reclaim mutex THIS process holds, if any
+_VBAR_LOCK_WHY=""       # why the last judged lock is (not) reclaimable / usable
 _VBAR_LOCK_POLL=0.5
-_VBAR_CLONE=""        # run-clean's temp dir, removed by _vbar_cleanup
+_VBAR_CLONE=""          # run-clean's temp dir, removed by _vbar_cleanup
+# Where the bar was started, captured at load -- before `run` cds into the tree
+# under test and before the queue cds into the merged tree -- so a relative
+# VBAR_LOCK_DIR means the same lock for every bar started in one place.
+_VBAR_START_PWD="$(pwd 2>/dev/null || printf '/')"
 
-# _vbar_lock_path — the lock directory, or return 1 when there is nowhere to put it.
+# _vbar_lock_path — the absolute lock directory (no trailing slash).
 _vbar_lock_path() {
-  if [ -n "${VBAR_LOCK_DIR:-}" ]; then
-    printf '%s' "$VBAR_LOCK_DIR"
-  elif [ -n "${HOME:-}" ]; then
-    printf '%s/.claude/verification-bar.lock' "$HOME"
-  else
-    return 1
+  local p="${VBAR_LOCK_DIR:-}"
+  if [ -z "$p" ]; then
+    printf '%s/%s' "$_VBAR_LOCK_ROOT" "$_VBAR_LOCK_NAME"
+    return 0
   fi
+  case "$p" in /*) ;; *) p="${_VBAR_START_PWD%/}/${p}" ;; esac
+  while :; do case "$p" in ?*/) p="${p%/}" ;; *) break ;; esac; done
+  printf '%s' "$p"
 }
 
 _vbar_hostname() {
   printf '%s' "${HOSTNAME:-$(uname -n 2>/dev/null || echo unknown)}"
 }
 
-# _vbar_pid_gone <pid> — true ONLY when the pid provably does not exist (ESRCH).
-# A failure for any other reason (EPERM from a sandbox, a malformed pid) is NOT
-# proof of death, so the lock is left alone. LC_ALL=C pins kill's message.
-_vbar_pid_gone() {
-  local out
-  case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
-  out="$(LC_ALL=C; export LC_ALL; kill -0 "$1" 2>&1)" && return 1
-  case "$out" in *"No such process"*|*"no such process"*) return 0 ;; esac
+# _vbar_proc_start <pid> — the pid's start time as one token (lstart's words
+# joined by "_"), or nothing when it cannot be read (no such pid, or ps denied).
+_vbar_proc_start() {
+  local out IFS=$' \t\n'
+  local -a w=()
+  case "${1:-}" in ''|*[!0-9]*) return 0 ;; esac
+  out="$(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null)" || return 0
+  read -r -a w <<<"$out" || true
+  [ "${#w[@]}" -gt 0 ] || return 0
+  IFS=_
+  printf '%s' "${w[*]}"
+}
+
+# _vbar_older_than_a_minute <path> — true when <path>'s mtime is over a minute old.
+_vbar_older_than_a_minute() {
+  [ -n "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ]
+}
+
+# _vbar_lock_root_ok <dir> — the DEFAULT lock's parent must be a real directory
+# owned by this uid: created 0700 when absent, never followed when a symlink.
+_vbar_lock_root_ok() {
+  local d="$1"
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then
+    mkdir -m 700 "$d" 2>/dev/null || true
+  fi
+  if [ -L "$d" ]; then
+    _VBAR_LOCK_WHY="$d is a symlink"; return 1
+  elif [ ! -d "$d" ]; then
+    _VBAR_LOCK_WHY="$d is not a directory and cannot be created"; return 1
+  elif [ ! -O "$d" ]; then
+    _VBAR_LOCK_WHY="$d is owned by another user"; return 1
+  fi
+  return 0
+}
+
+# _vbar_lock_foreign <lock> — true (and _VBAR_LOCK_WHY set) when what sits at the
+# lock path is not a lock this uid made: a symlink, a non-directory, or an object
+# owned by another uid. Such a lock is never judged, waited on or deleted.
+_vbar_lock_foreign() {
+  local p
+  for p in "$1" "$1/owner"; do
+    if [ -L "$p" ]; then
+      _VBAR_LOCK_WHY="$p is a symlink, not a lock this user created"; return 0
+    fi
+    if [ -e "$p" ] && [ ! -O "$p" ]; then
+      _VBAR_LOCK_WHY="$p is owned by another user"; return 0
+    fi
+  done
+  if [ -e "$1" ] && [ ! -d "$1" ]; then
+    _VBAR_LOCK_WHY="$1 is not a directory"; return 0
+  fi
+  if [ -e "$1/owner" ] && [ ! -f "$1/owner" ]; then
+    _VBAR_LOCK_WHY="$1/owner is not a regular file"; return 0
+  fi
   return 1
 }
 
 # _vbar_lock_owner <lock> — print the owner line; return 1 when there is none.
 _vbar_lock_owner() {
   local line=""
+  [ ! -L "$1/owner" ] || return 1
   { IFS= read -r line <"$1/owner"; } 2>/dev/null || return 1
   [ -n "$line" ] || return 1
   printf '%s' "$line"
 }
 
-# _vbar_lock_holder_gone <lock> — true when the lock can be reclaimed: its owner
-# is a pid on THIS host that no longer exists, or it has had no owner record for
-# over a minute. A holder on another host (a shared HOME) is never judged.
-_vbar_lock_holder_gone() {
-  local lock="$1" line pid host
+# _vbar_lock_remove <lock> — remove a lock by its OWN names only, never rm -rf:
+# a directory holding anything else fails the rmdir and survives.
+_vbar_lock_remove() {
+  rm -f "$1/owner" "$1/owner.tmp" 2>/dev/null || true
+  rmdir "$1" 2>/dev/null || true
+}
+
+# _vbar_lock_judge <lock> — may this lock be reclaimed? 0 yes (its holder is
+# gone), 1 no (wait), 2 it is not a lock this uid can judge (fail open).
+# _VBAR_LOCK_WHY says why, for the wait message.
+_vbar_lock_judge() {
+  local lock="$1" line pid rec="" now="" out
+  _VBAR_LOCK_WHY=""
+  _vbar_lock_foreign "$lock" && return 2
   if ! line="$(_vbar_lock_owner "$lock")"; then
-    [ -d "$lock" ] || return 1
-    [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]
-    return
+    if [ ! -d "$lock" ]; then
+      _VBAR_LOCK_WHY="released"; return 1
+    fi
+    if _vbar_older_than_a_minute "$lock"; then
+      _VBAR_LOCK_WHY="no owner record for over a minute (its acquirer died before writing one)"
+      return 0
+    fi
+    _VBAR_LOCK_WHY="no owner record yet (it is being acquired)"; return 1
   fi
-  case "$line" in "pid="*" host="*" since="*" path="*) ;; *) return 1 ;; esac
   pid="${line#pid=}"; pid="${pid%% *}"
-  host="${line#* host=}"; host="${host%% *}"
-  [ "$host" = "$(_vbar_hostname)" ] || return 1
-  _vbar_pid_gone "$pid"
+  case "$line" in
+    "pid="*) ;;
+    *) _VBAR_LOCK_WHY="the owner record is not understood"; return 1 ;;
+  esac
+  case "$pid" in
+    ''|*[!0-9]*) _VBAR_LOCK_WHY="the owner record is not understood"; return 1 ;;
+  esac
+  case "$line" in *" pstart="*) rec="${line#* pstart=}"; rec="${rec%% *}" ;; esac
+  [ "$rec" != "?" ] || rec=""
+  # LC_ALL=C pins kill's message (ESRCH vs EPERM).
+  if ! out="$(LC_ALL=C; export LC_ALL; kill -0 "$pid" 2>&1)"; then
+    case "$out" in
+      *"No such process"*|*"no such process"*)
+        _VBAR_LOCK_WHY="holder pid ${pid} has exited"; return 0 ;;
+    esac
+  else
+    out=""
+  fi
+  # The pid exists (or cannot be signalled). A different start time than the
+  # recorded one means the holder died and the pid now belongs to another process.
+  if [ -n "$rec" ]; then
+    now="$(_vbar_proc_start "$pid")"
+    if [ -n "$now" ] && [ "$now" != "$rec" ]; then
+      _VBAR_LOCK_WHY="pid ${pid} is now a different process (started ${now}; the holder started ${rec})"
+      return 0
+    fi
+  fi
+  if [ -n "$out" ]; then
+    _VBAR_LOCK_WHY="holder pid ${pid} exists but cannot be signalled from here (EPERM: another user's process, or a sandbox), and its start time does not prove it gone, so it is not judged"
+  else
+    _VBAR_LOCK_WHY="holder pid ${pid} is running"
+  fi
+  return 1
 }
 
 # _vbar_lock_reclaim <lock> — remove a stale lock under the reclaim mutex.
-# Returns 0 only when the stale lock is actually gone.
+# 0 the stale lock is gone; 1 not reclaimed (another waiter holds a fresh mutex,
+# or the holder turned out alive); 2 the path is not a lock (fail open).
 _vbar_lock_reclaim() {
-  local lock="$1" mutex="${1}.reclaim" line rc=1
-  mkdir "$mutex" 2>/dev/null || return 1
-  # Re-check under the mutex: only a reclaimer or the owner removes the lock, and
-  # reclaimers are serialized here, so the holder judged gone is still the holder.
-  if _vbar_lock_holder_gone "$lock"; then
-    line="$(_vbar_lock_owner "$lock" || echo 'no owner record')"
-    rm -rf "$lock" 2>/dev/null || true
-    if [ ! -e "$lock" ]; then
-      echo "verification-bar: reclaimed the host bar lock from a holder that is gone (${line})" >&2
-      rc=0
+  local lock="$1" mutex="${1}.reclaim" line rc=1 j=0
+  # DEFERRED: AB#777 — bare mkdir is not exclusive under uutils coreutils (AB#774); see _mock_acquire_dir in scripts/boards/mock.sh
+  if ! mkdir "$mutex" 2>/dev/null; then
+    # A mutex over a minute old belongs to a reclaimer that died mid-reclaim.
+    if [ -d "$mutex" ] && [ ! -L "$mutex" ] && [ -O "$mutex" ] \
+       && _vbar_older_than_a_minute "$mutex" && rmdir "$mutex" 2>/dev/null; then
+      echo "verification-bar: removed a stale reclaim mutex ${mutex} (over a minute old: its reclaimer died)" >&2
+    fi
+    # DEFERRED: AB#777 — bare mkdir is not exclusive under uutils coreutils (AB#774); see _mock_acquire_dir in scripts/boards/mock.sh
+    if ! mkdir "$mutex" 2>/dev/null; then
+      _VBAR_LOCK_WHY="another waiter is reclaiming it (reclaim mutex ${mutex} present)"
+      return 1
     fi
   fi
+  _VBAR_RECLAIM_OWNED="$mutex"
+  # Re-judge under the mutex: only a reclaimer or the owner removes the lock, and
+  # reclaimers are serialized here, so the holder judged gone is still the holder.
+  _vbar_lock_judge "$lock" || j=$?
+  if [ "$j" -eq 0 ]; then
+    line="$(_vbar_lock_owner "$lock" || echo 'no owner record')"
+    _vbar_lock_remove "$lock"
+    if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then
+      echo "verification-bar: reclaimed the host bar lock from a holder that is gone: ${_VBAR_LOCK_WHY} (${line})" >&2
+      rc=0
+    else
+      _VBAR_LOCK_WHY="${lock} holds files that are not a lock's own, so it is not a lock and was left alone"
+      rc=2
+    fi
+  elif [ "$j" -eq 2 ]; then
+    rc=2
+  fi
   rmdir "$mutex" 2>/dev/null || true
+  _VBAR_RECLAIM_OWNED=""
   return "$rc"
+}
+
+# _vbar_lock_unserialized <reason> — the fail-open exit of _vbar_lock_acquire.
+_vbar_lock_unserialized() {
+  echo "verification-bar: WARNING: $1; running UNSERIALIZED (the host bar lock is load-shedding: lock trouble never fails the bar)" >&2
+  export VBAR_LOCK_HELD=1
 }
 
 # _vbar_lock_acquire <what-is-being-gated> [<max-polls>] — take the host-wide bar
 # lock, waiting for a live holder. 0 when held (or deliberately not taken: an
-# ancestor holds it, or there is nowhere to take it); 75 after <max-polls> polls
-# (0 = no limit). Exports VBAR_LOCK_HELD=1 so descendants never wait on it.
+# ancestor holds it, or it cannot be used -- fail open); 75 after <max-polls>
+# polls (0 = no limit). Exports VBAR_LOCK_HELD=1 so descendants never wait on it.
 _vbar_lock_acquire() {
-  local where="$1" max="${2:-0}" lock parent polls=0 absent=0 holder shown="" pid line
+  local where="$1" max="${2:-0}" lock parent polls=0 absent=0 pid pstart line
+  local holder why shown="" j r mutex
   case "$max" in ''|*[!0-9]*) max=0 ;; esac
   if [ "${VBAR_LOCK_HELD:-}" = "1" ]; then
     echo "verification-bar: host bar lock already held by the caller (VBAR_LOCK_HELD=1); not waiting on it" >&2
     return 0
   fi
-  if ! lock="$(_vbar_lock_path)"; then
-    echo "verification-bar: WARNING: neither VBAR_LOCK_DIR nor HOME is set, so there is no host bar lock; running UNSERIALIZED" >&2
-    export VBAR_LOCK_HELD=1
-    return 0
+  lock="$(_vbar_lock_path)"
+  mutex="${lock}.reclaim"
+  if [ -z "${VBAR_LOCK_DIR:-}" ]; then
+    if ! _vbar_lock_root_ok "$_VBAR_LOCK_ROOT"; then
+      _vbar_lock_unserialized "cannot use the host bar lock directory: ${_VBAR_LOCK_WHY}"
+      return 0
+    fi
+  else
+    parent="${lock%/*}"
+    [ -n "$parent" ] || parent="/"
+    mkdir -p "$parent" 2>/dev/null || true
   fi
-  case "$lock" in */*) parent="${lock%/*}" ;; *) parent="." ;; esac
-  [ -n "$parent" ] || parent="/"
-  mkdir -p "$parent" 2>/dev/null || true
   # $$ is the top-level shell even inside a subshell (the queue takes this lock
   # in one); BASHPID is the process that actually holds it. bash 3.2 has no
   # BASHPID, so ask a child for its parent.
   pid="${BASHPID:-}"
   [ -n "$pid" ] || pid="$(exec sh -c 'echo "$PPID"' 2>/dev/null)" || pid="$$"
+  pstart="$(_vbar_proc_start "$pid")"
+  [ -n "$pstart" ] || pstart="?"
   while :; do
+    # DEFERRED: AB#777 — bare mkdir is not exclusive under uutils coreutils (AB#774); see _mock_acquire_dir in scripts/boards/mock.sh
     if mkdir "$lock" 2>/dev/null; then
       _VBAR_LOCK_OWNED="$lock"
-      line="pid=${pid} host=$(_vbar_hostname) since=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown) path=${where//$'\n'/ }"
+      line="pid=${pid} host=$(_vbar_hostname) pstart=${pstart} since=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown) path=${where//$'\n'/ }"
       if { printf '%s\n' "$line" >"$lock/owner.tmp" && mv -f "$lock/owner.tmp" "$lock/owner"; } 2>/dev/null; then
         _VBAR_LOCK_TOKEN="$line"
         export VBAR_LOCK_HELD=1
         [ "$polls" -eq 0 ] || echo "verification-bar: host bar lock acquired after waiting" >&2
         return 0
       fi
-      rm -rf "$lock" 2>/dev/null || true
+      _vbar_lock_remove "$lock"
       _VBAR_LOCK_OWNED=""
-      echo "verification-bar: WARNING: could not record an owner in ${lock}; running UNSERIALIZED" >&2
-      export VBAR_LOCK_HELD=1
+      _vbar_lock_unserialized "could not record an owner in ${lock}"
       return 0
     fi
-    if [ ! -d "$lock" ]; then
+    if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then
       # Not there, yet not creatable. Three misses in a row (not a holder's
       # release racing this mkdir) means this process cannot create it.
       absent=$((absent + 1))
       if [ "$absent" -ge 3 ]; then
-        echo "verification-bar: WARNING: cannot create the host bar lock ${lock} (read-only or sandboxed?); running UNSERIALIZED" >&2
-        export VBAR_LOCK_HELD=1
+        _vbar_lock_unserialized "cannot create the host bar lock ${lock} (read-only or sandboxed?)"
         return 0
       fi
     else
       absent=0
-      if _vbar_lock_holder_gone "$lock" && _vbar_lock_reclaim "$lock"; then
-        continue
+      j=0; _vbar_lock_judge "$lock" || j=$?
+      if [ "$j" -eq 0 ]; then
+        r=0; _vbar_lock_reclaim "$lock" || r=$?
+        [ "$r" -eq 0 ] && continue
+        j="$r"
       fi
-      holder="$(_vbar_lock_owner "$lock" || echo 'unrecorded (no owner record yet)')"
-      if [ "$holder" != "$shown" ] || [ $((polls % 120)) -eq 0 ]; then
+      if [ "$j" -eq 2 ]; then
+        _vbar_lock_unserialized "the host bar lock path is unusable: ${_VBAR_LOCK_WHY}"
+        return 0
+      fi
+      why="$_VBAR_LOCK_WHY"
+      holder="$(_vbar_lock_owner "$lock" || echo 'unrecorded (no owner record)')"
+      if [ "${holder}|${why}" != "$shown" ] || [ $((polls % 120)) -eq 0 ]; then
         echo "verification-bar: waiting for the host-wide bar lock ${lock} -- one bar per host (AB#883)" >&2
         echo "  held by: ${holder}" >&2
-        echo "  A holder that has exited is reclaimed automatically. If it is hung, stop it; if it is not running at all, remove the lock: rm -rf '${lock}'" >&2
-        shown="$holder"
+        echo "  not reclaimed: ${why}" >&2
+        if [ -e "$mutex" ] || [ -L "$mutex" ]; then
+          echo "  reclaim mutex present: ${mutex} (removed automatically once over a minute old)" >&2
+        fi
+        echo "  A holder that is gone is reclaimed automatically. If it is hung, stop it; if it is not running at all, clear the lock: rm -rf '${lock}' '${mutex}'" >&2
+        shown="${holder}|${why}"
       fi
     fi
     polls=$((polls + 1))
@@ -355,26 +520,65 @@ _vbar_lock_release() {
   local lock="${_VBAR_LOCK_OWNED:-}" line=""
   [ -n "$lock" ] || return 0
   _VBAR_LOCK_OWNED=""
-  line="$(_vbar_lock_owner "$lock" || true)"
-  if [ "$line" = "$_VBAR_LOCK_TOKEN" ]; then
-    rm -f "$lock/owner" 2>/dev/null || true
-    rmdir "$lock" 2>/dev/null || true
+  if ! _vbar_lock_foreign "$lock" && line="$(_vbar_lock_owner "$lock")" \
+     && [ "$line" = "$_VBAR_LOCK_TOKEN" ]; then
+    _vbar_lock_remove "$lock"
+  else
+    echo "verification-bar: the host bar lock ${lock} is no longer this bar's (its owner record changed: ${line:-none}); left alone" >&2
   fi
   _VBAR_LOCK_TOKEN=""
   return 0
 }
 
+# _vbar_lock_cleanup — release the lock and any reclaim mutex this process holds.
+# What the queue's gate subshell runs on exit.
+_vbar_lock_cleanup() {
+  _vbar_lock_release
+  if [ -n "${_VBAR_RECLAIM_OWNED:-}" ]; then
+    rmdir "$_VBAR_RECLAIM_OWNED" 2>/dev/null || true
+    _VBAR_RECLAIM_OWNED=""
+  fi
+  return 0
+}
+
 # _vbar_cleanup — every exit path of `run`/`run-clean`: the lock, then the clone.
 _vbar_cleanup() {
-  _vbar_lock_release
+  _vbar_lock_cleanup
   if [ -n "${_VBAR_CLONE:-}" ]; then rm -rf "$_VBAR_CLONE"; _VBAR_CLONE=""; fi
   return 0
 }
 
+# _vbar_trap_add <command> — add <command> to the EXIT trap WITHOUT discarding a
+# handler the caller already had (the pattern of _queue_trap_add in
+# scripts/forge/queue.sh): this file is a sourceable library, and a library that
+# overwrites its caller's EXIT trap silently disables that caller's cleanup.
+# DEFERRED: AB#956 — one shared lock/trap helper across queue.sh, mock.sh and this bar.
+#
+# EXIT alone is enough: bash runs the EXIT trap when INT or TERM terminates it
+# (checked on bash 3.2 and 5), so no INT/TERM handler is installed -- one fewer
+# trap to compose with a caller's, and an interrupt still exits 130/143.
+# In a SUBSHELL, `trap -p` reports the PARENT's handlers, which do not run there;
+# composing one would run the parent's cleanup (say, a queue's writer-lock
+# release) when the subshell exits. So a subshell installs <command> alone.
+_vbar_trap_add() {
+  local cmd="$1" out="" existing=""
+  if [ "${BASH_SUBSHELL:-0}" -eq 0 ]; then
+    out="$(trap -p EXIT 2>/dev/null)" || out=""
+    if [ -n "$out" ]; then
+      existing="$( eval "set -- $out" >/dev/null 2>&1 || exit 0; printf '%s' "${3:-}" )"
+    fi
+  fi
+  # shellcheck disable=SC2064
+  # (the handler is COMPOSED from the caller's and ours at install time.)
+  case "$existing" in
+    ''|"$cmd") trap "$cmd" EXIT ;;
+    *"$cmd"*) ;;
+    *) trap "${cmd}; ${existing}" EXIT ;;
+  esac
+}
+
 _vbar_install_traps() {
-  trap '_vbar_cleanup' EXIT
-  trap '_vbar_cleanup; exit 130' INT
-  trap '_vbar_cleanup; exit 143' TERM
+  _vbar_trap_add '_vbar_cleanup'
 }
 
 _vbar_run() {

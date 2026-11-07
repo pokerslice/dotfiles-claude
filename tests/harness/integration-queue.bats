@@ -36,12 +36,15 @@ setup() {
   unset FORGE_MOCK_AUTH_CAPABILITY FORGE_QUEUE_BATCHING FORGE_QUEUE_MAX_BATCH
   unset FORGE_QUEUE_STRATEGY FORGE_QUEUE_MAX_ROUNDS FORGE_QUEUE_LOCK_TRIES
   unset FORGE_QUEUE_GATE_FILE FORGE_QUEUE_IN_GATE
-  # The queue takes the host-wide bar lock around every gate (AB#883); here it
-  # is a test-owned one, never the operator's real ~/.claude lock, and an
+  # The queue takes the host-wide bar lock around the tracked gate (AB#883);
+  # here it is a test-owned one, never the real /tmp/claude lock, and an
   # inherited VBAR_LOCK_HELD (this suite running inside a bar) must not make the
   # queue skip it.
   export VBAR_LOCK_DIR="$TMP/host-bar.lock"
   unset VBAR_LOCK_HELD VBAR_LOCK_MAX_POLLS
+  # Process groups a test started in the background (_bg); teardown kills them
+  # even when an assertion failed before the test's own kill/wait.
+  BG_PGIDS=()
 
   printf 'FORGE_PLATFORM=mock\n' >"$TMP/forge.env"
   export FORGE_CONFIG="$TMP/forge.env"
@@ -73,6 +76,10 @@ setup() {
 }
 
 teardown() {
+  local p
+  for p in ${BG_PGIDS[@]+"${BG_PGIDS[@]}"}; do
+    kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+  done
   [ -n "${TMP:-}" ] && rm -rf "$TMP"
   true
 }
@@ -1830,10 +1837,13 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# AB#883 — the host-wide verification-bar lock. The gate runs contained, where
-# the operator's ~/.claude lock is unreachable, so the QUEUE holds the lock
-# around each gate execution and tells the gate it is held. Here the lock is
-# setup's VBAR_LOCK_DIR; every wait is bounded and synchronised on files.
+# AB#883 — the host-wide verification-bar lock. The queue holds it around the
+# GOVERNED bar only -- the gate resolved from the tracked artifact -- because
+# the gate runs contained and cannot be trusted to take it; it tells that gate
+# the lock is held. A custom FORGE_QUEUE_GATE is not coupled to it. Here the
+# lock is setup's VBAR_LOCK_DIR; every wait is bounded and synchronised on
+# files, and everything a test backgrounds is killed (whole process group) in
+# teardown even when an assertion fails first.
 # ---------------------------------------------------------------------------
 
 # _wait_for <file> <fixed-string> — poll (bounded, ~60s) until <file> holds it.
@@ -1849,23 +1859,54 @@ _wait_for() {
   done
 }
 
-@test "AB#883: the queue holds the host bar lock across the gate, tells the gate, and releases it" {
-  mock_seed
-  fixture_native_batching
-  ids="$(propose_changes 1)"
-  enqueue_all $ids
+# _bg <outfile> <cmd>... — background <cmd> in its OWN process group, so
+# teardown can kill it and everything it started; its pid is BG_LAST.
+_bg() {
+  local out="$1"; shift
+  set -m
+  "$@" >"$out" 2>&1 3>&- &
+  BG_LAST=$!
+  set +m
+  BG_PGIDS+=("$BG_LAST")
+}
 
+# _tracked_queue <gate-command> — a copy of the TRUSTED scripts (the queue, the
+# forge port + adapters, and the bar it sources the lock from) whose committed
+# scripts/queue-gate.json declares <gate-command>. Run with FORGE_QUEUE_GATE
+# unset, it resolves its gate as `tracked` -- the governed default the drain
+# lands through -- without executing the real bar. Prints the copy's queue.sh.
+_tracked_queue() {
+  local t="$TMP/trusted"
+  mkdir -p "$t/scripts/forge" "$t/scripts/drain"
+  cp "$REPO"/scripts/forge/*.sh "$t/scripts/forge/"
+  cp "$REPO/scripts/drain/verification-bar.sh" "$t/scripts/drain/"
+  jq -n --arg g "$1" '{schema:"queue-gate/v1", gate:$g}' >"$t/scripts/queue-gate.json"
+  printf '%s' "$t/scripts/forge/queue.sh"
+}
+
+# A gate that logs whether it was told the lock is held, and the lock's owner.
+_lock_gate() {
   cat >"$TMP/lock-gate.sh" <<'EOF'
 #!/usr/bin/env bash
 printf 'held=%s\n' "${VBAR_LOCK_HELD:-unset}" >>"$GATE_LOG"
 printf 'owner=%s\n' "$(cat "$VBAR_LOCK_DIR/owner" 2>/dev/null || echo absent)" >>"$GATE_LOG"
 EOF
   chmod +x "$TMP/lock-gate.sh"
+}
 
-  FORGE_QUEUE_GATE_ENV="GATE_LOG VBAR_LOCK_DIR" FORGE_QUEUE_GATE="$TMP/lock-gate.sh" \
-    run bash "$QUEUE" integrate
+@test "AB#883: for the TRACKED gate the queue holds the host bar lock, tells the gate, and releases it" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _lock_gate
+  q="$(_tracked_queue "$TMP/lock-gate.sh")"
+
+  unset FORGE_QUEUE_GATE
+  FORGE_QUEUE_GATE_ENV="GATE_LOG VBAR_LOCK_DIR" run bash "$q" integrate
   echo "$output"; echo "gate log:"; cat "$GATE_LOG"
   [ "$status" -eq 0 ]
+  [ "$(jq -r '.gate_runs[0].gate_source' "$FORGE_QUEUE_STATE")" = "tracked" ]
   # The gate ran with the lock HELD by the queue, for this unit…
   grep -qx "held=1" "$GATE_LOG"
   grep -qE "^owner=pid=[0-9]+ host=.* path=.*\(integration queue gate for \[${ids}\]\)\$" "$GATE_LOG"
@@ -1873,19 +1914,46 @@ EOF
   [ ! -e "$VBAR_LOCK_DIR" ]
 }
 
-@test "AB#883: the queue releases the host bar lock when the gate fails" {
+@test "AB#883: for the TRACKED gate the queue releases the host bar lock when the gate fails" {
   mock_seed
   fixture_native_batching
   ids="$(propose_changes 1)"
   enqueue_all $ids
-  FORGE_QUEUE_GATE="$TMP/failing-gate.sh" run bash "$QUEUE" integrate
+  q="$(_tracked_queue "$TMP/failing-gate.sh")"
+  unset FORGE_QUEUE_GATE
+  run bash "$q" integrate
   echo "$output"
   [ "$status" -ne 0 ]
   [ "$(gate_executions)" -ge 1 ]
   [ ! -e "$VBAR_LOCK_DIR" ]
 }
 
-@test "AB#883: a bar run from the queue gate does not deadlock against the lock its queue holds" {
+@test "AB#883: a CUSTOM FORGE_QUEUE_GATE is not coupled to the host bar lock" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  _lock_gate
+  # A live bar holds the host lock: a custom gate must not wait for it, take it,
+  # or be told it is held. The holder lives at most 30s, so a regression that
+  # does wait (the queue's wait is unbounded) fails the assertions below instead
+  # of hanging the suite.
+  _bg "$TMP/holder.out" sleep 30
+  mkdir -p "$VBAR_LOCK_DIR"
+  live="pid=$BG_LAST host=$HOSTNAME pstart=? since=2026-01-01T00:00:00Z path=/other/bar"
+  printf '%s\n' "$live" >"$VBAR_LOCK_DIR/owner"
+
+  FORGE_QUEUE_GATE_ENV="GATE_LOG VBAR_LOCK_DIR" FORGE_QUEUE_GATE="$TMP/lock-gate.sh" \
+    run bash "$QUEUE" integrate
+  echo "$output"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.gate_runs[0].gate_source' "$FORGE_QUEUE_STATE")" = "override:env" ]
+  grep -qx "held=unset" "$GATE_LOG"
+  [ -z "$(grep -F 'waiting for the host-wide bar lock' <<<"$output" || true)" ]
+  [ "$(cat "$VBAR_LOCK_DIR/owner")" = "$live" ]
+}
+
+@test "AB#883: a bar run from the tracked gate does not deadlock against the lock its queue holds" {
   mock_seed
   fixture_native_batching
   ids="$(propose_changes 1)"
@@ -1911,9 +1979,11 @@ echo ran >>"\$GATE_LOG"
 VBAR_LOCK_MAX_POLLS=3 exec bash "$bar" run "$TMP/fake"
 EOF
   chmod +x "$TMP/bar-gate.sh"
+  q="$(_tracked_queue "$TMP/bar-gate.sh")"
 
+  unset FORGE_QUEUE_GATE
   PATH="$TMP/stubbin:$PATH" FORGE_QUEUE_GATE_ENV="GATE_LOG VBAR_LOCK_DIR" \
-    FORGE_QUEUE_GATE="$TMP/bar-gate.sh" run bash "$QUEUE" integrate
+    run bash "$q" integrate
   echo "$output"
   [ "$status" -eq 0 ]
   [ "$(gate_executions)" -eq 1 ]
@@ -1923,36 +1993,51 @@ EOF
   [ ! -e "$VBAR_LOCK_DIR" ]
 }
 
-@test "AB#883: the queue waits for a bar already holding the host lock before it gates" {
+@test "AB#883: the queue waits for a bar holding the host lock BEFORE it builds the tree, saying who and why" {
   mock_seed
   fixture_native_batching
   ids="$(propose_changes 1)"
   enqueue_all $ids
+  # A builder that logs when it runs: the tree must not be built while waiting
+  # (a long wait would otherwise gate a tree built on a base since moved).
+  cat >"$TMP/build-logged.sh" <<EOF
+#!/usr/bin/env bash
+echo built >>"$TMP/build.log"
+exec "$TMP/build.sh" "\$@"
+EOF
+  chmod +x "$TMP/build-logged.sh"
+  q="$(_tracked_queue "$TMP/gate.sh")"
 
   # Another drain's bar holds the lock (a live process on this host).
-  sleep 300 3>&- &
-  holder=$!
+  _bg "$TMP/holder.out" sleep 300
+  holder="$BG_LAST"
   mkdir -p "$VBAR_LOCK_DIR"
-  printf 'pid=%s host=%s since=2026-01-01T00:00:00Z path=/other/drain\n' "$holder" "$HOSTNAME" \
+  printf 'pid=%s host=%s pstart=? since=2026-01-01T00:00:00Z path=/other/drain\n' "$holder" "$HOSTNAME" \
     >"$VBAR_LOCK_DIR/owner"
 
-  bash "$QUEUE" integrate >"$TMP/q.out" 2>&1 3>&- &
-  qpid=$!
+  # The integrate's exit status lands in q.rc, so the wait for it is bounded
+  # (_wait_for) even if a regression never reclaims the lock.
+  _bg "$TMP/q.out" sh -c '"$@"; echo "rc=$?" >"$0"' "$TMP/q.rc" \
+    env -u FORGE_QUEUE_GATE FORGE_QUEUE_MERGE_BUILDER="$TMP/build-logged.sh" bash "$q" integrate
   _wait_for "$TMP/q.out" "held by: pid=$holder "
-  # Waiting: the gate has not run while the other bar holds the lock.
+  _wait_for "$TMP/q.out" "not reclaimed: holder pid $holder is running"
+  # Waiting: neither the tree nor the gate has run while the other bar holds it.
+  [ ! -e "$TMP/build.log" ]
   [ "$(gate_executions)" -eq 0 ]
 
   # That bar's process ends without releasing (a crash): the queue reclaims
-  # the lock from the dead pid and gates.
+  # the lock from the dead pid, builds and gates.
   kill "$holder"
   wait "$holder" || true
-  rc=0; wait "$qpid" || rc=$?
-  echo "rc=$rc"; cat "$TMP/q.out"
-  [ "$rc" -eq 0 ]
+  _wait_for "$TMP/q.rc" "rc="
+  echo "$(cat "$TMP/q.rc")"; cat "$TMP/q.out"
+  [ "$(cat "$TMP/q.rc")" = "rc=0" ]
   [ "$(gate_executions)" -eq 1 ]
+  grep -qx built "$TMP/build.log"
   grep -qF "reclaimed the host bar lock" "$TMP/q.out"
   [ ! -e "$VBAR_LOCK_DIR" ]
 }
+
 
 @test "REQ-512: a symlinked state file is refused rather than written through" {
   mock_seed
