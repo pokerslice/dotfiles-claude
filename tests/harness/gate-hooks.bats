@@ -790,19 +790,22 @@ load gate-hooks-helpers
   # harness kills on its timeout lets the edit through. The match has a step
   # budget, past which the path is treated as protected, promptly and saying so.
   # "Promptly" is the gate's CPU time, not the wall clock (AB#881): a loaded
-  # host slows the clock, not the work. The wall clock is only a hang guard
-  # (GATE_HOOKS_HANG_S, gate-hooks-helpers.bash).
+  # host slows the clock, not the work. The input is encoded before the
+  # measurement, so jq's share is not counted. A gate that WAITS is caught only
+  # by the hang guard, which kills it at GATE_HOOKS_HANG_S
+  # (gate-hooks-helpers.bash): $killed is asserted 0.
   R="$WORK/gated"
   mkproject "$R"
   printf '{"protected":["**/*/**/*/**/x.k%sy"]}\n' $'\xc3\xa9' >"$R/.claude/gate.json"
   local p="$R" i
   for (( i = 0; i < 45; i++ )); do p="$p/a"; done
-  _cpu_run gate_json Write "$p/y.txt"
-  echo "status=$status cpu=${cpu}ms wall=${wall}s output=$output"
+  gate_input Write "$p/y.txt" >"$WORK/in.json"
+  _cpu_run "$WORK/in.json" "$HOOKS/gate-tracked-edit.sh"
+  echo "status=$status cpu=${cpu}ms wall=${wall}s killed=$killed output=$output"
+  [ "$killed" -eq 0 ]
   [ "$status" -eq 2 ]
   [[ "$output" == *"matcher budget exceeded"* ]]
   [ "$cpu" -lt 30000 ]
-  [ "$wall" -lt "$GATE_HOOKS_HANG_S" ]
   run jq -se 'any(.[]; .event == "deny" and (.reason | test("treated as protected: matcher budget exceeded")))' "$LOG"
   [ "$status" -eq 0 ]
   # a shallow path is judged in full, and this one is not protected

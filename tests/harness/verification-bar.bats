@@ -269,7 +269,18 @@ _serial_parity() {
     [ "$status" -eq 1 ] || { echo "mutation did not apply: $f"; return 1; }
     [ "$(grep -c '^[<>]' <<<"$output")" -eq 2 ] || { echo "mutation changed more than one line: $f"; return 1; }
   done
-  [ "$(grep -cF "$t" "$TMP/ci-both.yml")" -gt "$(grep -cF "$t" "$ci")" ]
+  # each both-sides copy changed exactly its two lines, and parses as intended:
+  # the timing file in that side's serial step AND in its pool exclusions, so
+  # the red below is the "serial on both sides" branch, not a parse mismatch
+  for f in ci-both.yml bar-both.sh; do
+    case "$f" in ci-*) run diff "$ci" "$TMP/$f" ;; *) run diff "$BAR" "$TMP/$f" ;; esac
+    [ "$status" -eq 1 ] || { echo "mutation did not apply: $f"; return 1; }
+    [ "$(grep -c '^[<>]' <<<"$output")" -eq 4 ] || { echo "mutation did not change exactly two lines: $f"; return 1; }
+  done
+  grep -qxF "$t" <<<"$(_ci_serial_files "$TMP/ci-both.yml")"
+  grep -qxF 'gate-hooks-req-710-timing.bats' <<<"$(_ci_pool_excludes "$TMP/ci-both.yml")"
+  grep -qxF "$t" <<<"$(_bar_serial_files "$TMP/bar-both.sh")"
+  grep -qxF "$t" <<<"$(_bar_pool_excludes "$TMP/bar-both.sh")"
   [ "$(_bar_pool_excludes "$TMP/bar-moved.sh" | _basenames)" = "$(_bar_pool_excludes "$BAR" | _basenames)" ]
   grep -qF "! -name 'req-323.bats' ! -name 'port-conformance.bats' -print0" "$TMP/bar-moved.sh"
   [ "$(grep -cF "! -name 'port-conformance.bats'" "$TMP/bar-moved.sh")" -eq 1 ]
@@ -1608,34 +1619,6 @@ _assert_untimed_bar() {
   [[ "$(sed -n 1p "$TMP/bats-runs.log")" == "--timing --report-formatter junit --output "* ]]
   [ -z "$(sed -n 2p "$TMP/bats-runs.log" | grep -E -- '--timing|--report-formatter|--output' || true)" ]
   _assert_table "$output" "$(_expected_partial_table)"
-}
-
-# AB#881 — every gate-hooks file runs in the --jobs pool, which is sound only
-# while none of them bounds the wall clock (the AB#785 flake). The cost bounds
-# live in gate-hooks-helpers.bash's drivers, on CPU time (cpu_ms); the wall
-# clock is read there only for the hang guard.
-@test "AB#881: the pooled gate-hooks suites bound CPU time; the wall clock is only their hang guard" {
-  local f n=0 hits h="${REPO}/tests/harness/gate-hooks-helpers.bash"
-  # no gate-hooks file in either side's serial step
-  [ -z "$(_bar_serial_files "$BAR" | grep 'gate-hooks' || true)" ]
-  [ -z "$(_ci_serial_files "${REPO}/.github/workflows/ci.yml" | grep 'gate-hooks' || true)" ]
-  # no gate-hooks .bats file reads the wall clock itself, or bounds the drivers'
-  # elapsed time ($wall, $_el) by anything but the hang guard
-  for f in "${REPO}"/tests/harness/gate-hooks*.bats; do
-    n=$((n + 1))
-    hits="$(grep -nE 'SECONDS|date \+%s' "$f" || true)"
-    [ -z "$hits" ] || { echo "wall-clock read in ${f##*/}:"; echo "$hits"; return 1; }
-    hits="$(grep -nE '\$\{?(wall|_el)\b.*-(lt|le|ge|gt|eq) ' "$f" | grep -v 'GATE_HOOKS_HANG_S' || true)"
-    [ -z "$hits" ] || { echo "a wall-clock bound in ${f##*/}:"; echo "$hits"; return 1; }
-  done
-  [ "$n" -ge 2 ]
-  # the helpers compare the wall clock only against the hang guard
-  grep -qx 'GATE_HOOKS_HANG_S=120' "$h"
-  hits="$(grep -nE 'SECONDS|date \+%s' "$h" | grep -E -- '-(lt|le|ge|gt|eq) ' | grep -v 'GATE_HOOKS_HANG_S' || true)"
-  [ -z "$hits" ] || { echo "a wall-clock bound in gate-hooks-helpers.bash:"; echo "$hits"; return 1; }
-  # and both cost drivers measure with cpu_ms
-  grep -qF 'cpu_ms "$WORK/cpu-run.out" _cpu_status' "$h"
-  grep -qF 'cpu_ms /dev/null _timed_hook_body' "$h"
 }
 
 @test "AB#793: with the real pinned bats, run-clean VBAR_TIMING=1 puts every file in the table, repo-relative, the slow one first" {

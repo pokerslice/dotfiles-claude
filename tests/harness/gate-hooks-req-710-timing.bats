@@ -9,12 +9,13 @@
 # 2 denies it with the reason on stderr.
 #
 # The REQ-710 tests that assert the hook answers within a bound, split out of
-# gate-hooks-req-710.bats (AB#793). The bound is on the hook's CPU time, with a
-# wall-clock watchdog kept only as a hang guard (AB#881): CPU time is the
-# hook's own work, which a loaded host does not change, so this file runs in
-# the bar's --jobs pool beside the other gate-hooks files. (Its wall-clock
-# bounds flaked under that load, AB#785, and kept it in the serial step until
-# AB#881.)
+# gate-hooks-req-710.bats (AB#793). The bound is on the hook's CPU time (AB#881):
+# CPU time is the hook's own work, which a loaded host does not change, so this
+# file runs in the bar's --jobs pool beside the other gate-hooks files. A hook
+# that WAITS uses no CPU; the only bound on that is the hang guard, which kills
+# the hook's process group at GATE_HOOKS_HANG_S (_killed, asserted 0). (Its
+# wall-clock bounds flaked under that load, AB#785, and kept it in the serial
+# step until AB#881.)
 # The shared setup/teardown, fixtures and hook drivers (_timed_hook, _dense_json,
 # _bashes, QSPLIT) live in gate-hooks-helpers.bash.
 

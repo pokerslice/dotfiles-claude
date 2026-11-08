@@ -428,8 +428,10 @@ load gate-hooks-helpers
   # NUMBER of tokens, not their length (60 KB took ~32s, then ~15s, before the
   # window fixed the per-read walk). Bounds are generous; they assert "not
   # quadratic", nothing finer. They bound the guard's CPU time, not the wall
-  # clock (AB#881): a loaded host slows the clock, not the work. The wall
-  # clock is only a hang guard (GATE_HOOKS_HANG_S, gate-hooks-helpers.bash).
+  # clock (AB#881): a loaded host slows the clock, not the work. Each input is
+  # encoded before the measurement, so jq's share is not counted. A guard that
+  # WAITS is caught only by the hang guard, which kills it at
+  # GATE_HOOKS_HANG_S (gate-hooks-helpers.bash): $killed is asserted 0.
   R="$WORK/trunkrepo"
   mkrepo_default "$R" trunk
 
@@ -438,26 +440,29 @@ load gate-hooks-helpers
   [ "${#dense}" -gt 45000 ]   # ~2300 boundaries, ~50 KB — the shape that hurt
 
   # (a) no git, no quote, no backslash: never scanned at all
-  _cpu_run guard "$R" "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "$dense")"
-  echo "(a) status=$status cpu=${cpu}ms wall=${wall}s"
+  guard_input "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "$dense")" >"$WORK/in.json"
+  _cpu_run "$WORK/in.json" guard_hook "$R"
+  echo "(a) status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+  [ "$killed" -eq 0 ]
   [ "$cpu" -lt 5000 ]
-  [ "$wall" -lt "$GATE_HOOKS_HANG_S" ]
   [ "$status" -eq 0 ]
 
   # (b) the same size, but quote-bearing (an apostrophe in prose is ordinary),
   #     so it takes the full scan
-  _cpu_run guard "$R" "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "${dense//item/it\'s}")"
-  echo "(b) status=$status cpu=${cpu}ms wall=${wall}s"
+  guard_input "$(printf 'cat > %s/notes.md <<EOF\n%sEOF\n' "$WORK" "${dense//item/it\'s}")" >"$WORK/in.json"
+  _cpu_run "$WORK/in.json" guard_hook "$R"
+  echo "(b) status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+  [ "$killed" -eq 0 ]
   [ "$cpu" -lt 10000 ]
-  [ "$wall" -lt "$GATE_HOOKS_HANG_S" ]
   [ "$status" -eq 0 ]
 
   # (c) a large GIT command on the default branch is still denied, not lost
   big="$(head -c 60000 /dev/zero | tr '\0' 'y')"
-  _cpu_run guard "$R" "git commit -m \"$big\""
-  echo "(c) status=$status cpu=${cpu}ms wall=${wall}s"
+  guard_input "git commit -m \"$big\"" >"$WORK/in.json"
+  _cpu_run "$WORK/in.json" guard_hook "$R"
+  echo "(c) status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+  [ "$killed" -eq 0 ]
   [ "$cpu" -lt 10000 ]
-  [ "$wall" -lt "$GATE_HOOKS_HANG_S" ]
   [ "$status" -eq 2 ]
 }
 
