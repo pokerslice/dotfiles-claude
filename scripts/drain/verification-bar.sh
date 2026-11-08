@@ -56,9 +56,14 @@
 # any suite and wait for a bar already running anywhere on this machine -- see
 # § Host-wide serialization below.
 #
-# Per-file timing (AB#793): in both modes the bar log ENDS with one table of
-# per-file bats test time over every bats step, slowest first -- see § Per-file
-# bats timing below. It is display only and never changes the exit status.
+# Per-file timing (AB#793) is OPT-IN and for `run-clean` ONLY:
+#   VBAR_TIMING=1 bash scripts/drain/verification-bar.sh run-clean
+# ends the bar log with one table of per-file bats test time over every bats
+# step, slowest first -- see § Per-file bats timing below. Off (the default,
+# any other value, and always under `run`, the queue gate's mode) the bar runs
+# exactly as it did without it. A timing setup failure only warns and marks the
+# table PARTIAL; a bats report-writer failure the setup probe did not foresee
+# can still make an opt-in run red (a false red, never a false green).
 #
 # `run` executes in REPO (default: $PWD), which is what lets it be the queue
 # gate — the queue invokes it with the working directory set to the prospective
@@ -157,130 +162,216 @@ _vbar_step() {
   "$@" 9<&- || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "verification-bar.sh: step failed (exit ${rc}): $*" >&2
-    # A red run's profile is still a profile: the table of whatever bats ran.
-    _vbar_timing_table
+    # Opt-in timing only (AB#793): a red run's profile is still a profile.
+    if [ -n "${_VBAR_TIMING_WANTED:-}" ]; then _vbar_timing_table red; fi
     exit 1
   fi
 }
 
 # -----------------------------------------------------------------------------
-# Per-file bats timing (AB#793)
+# Per-file bats timing (AB#793) -- OPT-IN, run-clean ONLY
 # -----------------------------------------------------------------------------
 #
-# Every bats step the bar runs (_vbar_bats) writes bats-core's own JUnit report
-# (`--timing --report-formatter junit`) into a per-run temp dir, and the bar
-# ends its log -- green, or red on a failed bats step -- with ONE table over all
-# of them, slowest file first (_vbar_timing_table). `run` and `run-clean` share
-# _vbar_run_suites, so the local bar and the queue gate print the same table.
+# A profiling aid for an operator choosing what to speed up, never part of the
+# gate. It is OFF unless `run-clean` is started with VBAR_TIMING=1 exactly;
+# `run` -- the queue gate's mode (scripts/queue-gate.json) -- never reads the
+# variable, so nothing the queue passes through can turn it on. While it is
+# off (the default) the bar does exactly what it did before AB#793: the same
+# bats command lines, no probe, no temp dir, no table. run-clean consumes the
+# variable (unsets it), so the suites it runs do not inherit it.
+#
+# ON: each bats step (_vbar_step_bats) runs bats-core with its own JUnit report
+# (`--timing --report-formatter junit --output <dir>`, which also turns on
+# bats' -x and -T) and its .bats arguments made absolute; the bar log then ends
+# -- green, or red on a failed step -- with ONE table over every step, slowest
+# file first (_vbar_timing_table).
 #
 # WHAT IS MEASURED: per file, the sum of its tests' durations as `bats --timing`
 # measures them (each test's setup and teardown included; setup_file,
 # teardown_file and loading the file are not). A file's tests run one after
 # another (--no-parallelize-within-files), so this is the file's wall time minus
-# that fixed per-file overhead -- the number to choose what to speed up by.
+# that fixed per-file overhead.
 #
-# DISPLAY ONLY, so it FAILS OPEN: no temp dir, or a host where bats' report
-# writer cannot work, means a warning and an untimed bar -- never a red one.
-# The writer tees the stream through a process substitution (`tee >(...)`); a
-# sandbox that denies writes to /dev/fd/N makes bats itself exit 1 and drop its
-# console output, so that exact construct is probed once first
-# (_vbar_timing_init). The report is written by the tree's own tests' bats run,
-# so the table parser treats it as untrusted text: fixed attribute extraction,
-# non-printable bytes replaced, nothing from it executed or used to decide.
-_VBAR_TIMING_DIR=""     # the per-run report dir, removed by _vbar_cleanup
-_VBAR_TIMING_STEPS=0    # bats steps timed so far (one report subdir each)
+# FILE NAMES: bats names each file by its absolute path minus the directory of
+# the FIRST file argument (the --base-path bats hands its junit formatter).
+# With absolute arguments a name is therefore either absolute or relative to
+# that directory, which the bar records itself as it builds the arguments; the
+# table shows every name repo-relative by stripping only the tree's root.
+#
+# A SETUP FAILURE NEVER FAILS THE BAR: no temp dir, a host where bats' report
+# writer cannot work (it tees the stream through a process substitution,
+# `tee >(...)`, and a sandbox that denies writes to /dev/fd/N makes bats exit 1
+# -- so that exact construct is probed first), or a step whose report dir
+# cannot be made each print a WARNING, and the affected steps run untimed with
+# the very arguments the bar uses when timing is off. The table then says it is
+# PARTIAL, names those steps, and ends in a PARTIAL SUM, never a TOTAL. A step
+# that ran timed but left no readable report is named the same way.
+# What the probe cannot foresee CAN make an opt-in run red: bats' report writer
+# failing after the probe passed fails that bats step (bats runs its pipeline
+# under pipefail). That is accepted for a profiling mode no gate runs: it is a
+# false red, never a false green -- re-run without VBAR_TIMING.
+#
+# The reports are written by the tree's own bats run, so the parser treats them
+# as untrusted text: regular non-symlink files only, fixed attribute
+# extraction, non-printable bytes replaced, nothing executed or used to decide.
+_VBAR_TIMING_WANTED=""    # 1 only when run-clean was started with VBAR_TIMING=1
+_VBAR_TIMING_DIR=""       # the per-run report dir, removed by _vbar_cleanup
+_VBAR_TIMING_ROOT=""      # the tree's root, as the absolute bats arguments spell it
+_VBAR_TIMING_STEPS=0      # bats steps run so far with timing wanted
+_VBAR_TIMING_UNTIMED=""   # "<n> (<label>)" of each step that ran untimed
+_VBAR_TIMING_LABEL=""     # the label of the bats step about to run
+_VBAR_TIMING_BASES=()     # per timed step: the absolute dir of its first .bats file
+_VBAR_TIMING_LABELS=()    # per step: its label
 
-# _vbar_timing_init — create the report dir and probe the report writer; on any
-# failure warn and leave timing off. Idempotent within one bar.
+# _vbar_step_bats <bats-args>... — one bats step of the bar. With timing off
+# (the default, and always in `run`) this is exactly `_vbar_step bats <args>`.
+_vbar_step_bats() {
+  if [ -n "$_VBAR_TIMING_WANTED" ]; then
+    _vbar_step _vbar_bats_timed "$@"
+  else
+    _vbar_step bats "$@"
+  fi
+}
+
+# _vbar_timing_init — with timing wanted, create the report dir and probe the
+# report writer; on either failure warn, and every bats step runs untimed.
+# Idempotent within one bar; does nothing at all when timing is off.
 _vbar_timing_init() {
+  [ -n "$_VBAR_TIMING_WANTED" ] || return 0
   [ -z "$_VBAR_TIMING_DIR" ] || return 0
+  _VBAR_TIMING_ROOT="$PWD"
   local d
   d="$(mktemp -d "${TMPDIR:-/tmp}/vbar-timing.XXXXXX" 2>/dev/null)" || d=""
   if [ -z "$d" ] || [ ! -d "$d" ]; then
-    echo "verification-bar: WARNING: could not create a temp dir for the bats timing reports; running without the per-file timing table (timing never fails the bar)" >&2
+    echo "verification-bar: WARNING: VBAR_TIMING=1: could not create a temp dir for the bats timing reports; every bats step runs untimed and the timing table says so (timing setup never fails the bar)" >&2
     return 0
   fi
   _VBAR_TIMING_DIR="$d"
-  if ! tee >(cat >/dev/null) </dev/null >/dev/null 2>&1 9<&-; then
-    echo "verification-bar: WARNING: this host cannot write through a process substitution (tee >(...)), which bats' timing report needs; running without the per-file timing table (timing never fails the bar)" >&2
+  # The group closes fd 9 for the >(...) child as well; a redirection on `tee`
+  # alone would not, because bash starts that child first (AB#883).
+  if ! { tee >(cat >/dev/null) </dev/null >/dev/null 2>&1; } 9<&-; then
+    echo "verification-bar: WARNING: VBAR_TIMING=1: this host cannot write through a process substitution (tee >(...)), which bats' timing report needs; every bats step runs untimed and the timing table says so (timing setup never fails the bar)" >&2
     rm -rf "$_VBAR_TIMING_DIR"
     _VBAR_TIMING_DIR=""
   fi
   return 0
 }
 
-# _vbar_bats <bats-args>... — bats, with a JUnit timing report when timing is
-# on. The report's own subdir also records the directory of the first .bats
-# argument: bats names a file relative to THAT directory when it is inside it.
-_vbar_bats() {
-  local out a first=""
+# _vbar_bats_timed <bats-args>... — one bats step with timing wanted: bats with
+# a JUnit report and absolute .bats arguments; or, when there is no report dir
+# for it, plain `bats <bats-args>...`, recorded as an untimed step.
+_vbar_bats_timed() {
+  local n out="" a first=""
+  local -a args=()
+  _VBAR_TIMING_STEPS=$((_VBAR_TIMING_STEPS + 1))
+  n="$_VBAR_TIMING_STEPS"
+  _VBAR_TIMING_LABELS[n]="${_VBAR_TIMING_LABEL:-bats}"
   if [ -n "$_VBAR_TIMING_DIR" ]; then
-    _VBAR_TIMING_STEPS=$((_VBAR_TIMING_STEPS + 1))
-    out="${_VBAR_TIMING_DIR}/step-${_VBAR_TIMING_STEPS}"
-    if mkdir "$out" 2>/dev/null; then
-      for a in "$@"; do
-        case "$a" in *.bats) first="$a"; break ;; esac
-      done
-      case "$first" in */*) first="${first%/*}" ;; *) first="." ;; esac
-      printf '%s\n' "$first" >"${out}/base" 2>/dev/null || true
-      bats --timing --report-formatter junit --output "$out" "$@"
-      return
+    out="${_VBAR_TIMING_DIR}/step-${n}"
+    # No -p: a name already there, planted or not, means untimed -- never reuse.
+    if ! mkdir "$out" 2>/dev/null; then
+      echo "verification-bar: WARNING: VBAR_TIMING=1: could not create the timing report dir for bats step ${n} (${_VBAR_TIMING_LABELS[n]}); it runs untimed" >&2
+      out=""
     fi
   fi
-  bats "$@"
+  if [ -z "$out" ]; then
+    _VBAR_TIMING_UNTIMED="${_VBAR_TIMING_UNTIMED:+${_VBAR_TIMING_UNTIMED}, }${n} (${_VBAR_TIMING_LABELS[n]})"
+    bats "$@"
+    return
+  fi
+  for a in "$@"; do
+    case "$a" in
+      -*) ;;
+      *.bats)
+        case "$a" in /*) ;; *) a="${_VBAR_TIMING_ROOT}/${a}" ;; esac
+        [ -n "$first" ] || first="$a"
+        ;;
+    esac
+    args+=("$a")
+  done
+  _VBAR_TIMING_BASES[n]="${first%/*}"
+  bats --timing --report-formatter junit --output "$out" "${args[@]}"
+}
+
+# _vbar_timing_report <n> — print step <n>'s report path when it is a timed
+# step whose report is a regular, non-symlinked file in a non-symlinked dir.
+_vbar_timing_report() {
+  local d="${_VBAR_TIMING_DIR}/step-${1}"
+  if [ -z "$_VBAR_TIMING_DIR" ] || [ -z "${_VBAR_TIMING_BASES[$1]+set}" ]; then return 1; fi
+  if [ ! -d "$d" ] || [ -L "$d" ]; then return 1; fi
+  if [ ! -f "${d}/report.xml" ] || [ -L "${d}/report.xml" ]; then return 1; fi
+  printf '%s' "${d}/report.xml"
 }
 
 # _vbar_timing_rows — one "<ms>\t<tests>\t<file>" line per <testsuite> in every
-# report, the file repo-relative where bats' naming allows. Prints nothing when
-# timing is off or nothing was reported.
+# timed step's report, the file repo-relative.
 _vbar_timing_rows() {
-  if [ -z "$_VBAR_TIMING_DIR" ] || [ ! -d "$_VBAR_TIMING_DIR" ]; then return 0; fi
-  local step base
-  for step in "$_VBAR_TIMING_DIR"/step-*; do
-    [ -f "${step}/report.xml" ] || continue
-    base="$(head -n 1 "${step}/base" 2>/dev/null)" || base=""
-    # ENVIRON, not -v: awk -v would interpret backslashes in the paths.
-    VBAR_T_BASE="$base" VBAR_T_PWD="$PWD" VBAR_T_PPWD="$(pwd -P)" LC_ALL=C awk '
-      function attr(s, k,   i, r) {
-        i = index(s, " " k "=\"")
-        if (!i) return ""
-        r = substr(s, i + length(k) + 3)
-        i = index(r, "\"")
-        return i ? substr(r, 1, i - 1) : ""
-      }
-      function strip(n, p) {
-        if (p != "" && index(n, p "/") == 1) return substr(n, length(p) + 2)
-        return n
-      }
-      /^<testsuite / {
-        name = attr($0, "name"); tests = attr($0, "tests"); t = attr($0, "time")
-        if (name == "" || tests !~ /^[0-9]+$/ || t !~ /^[0-9]+(\.[0-9]+)?$/) next
-        split(t, p, ".")
-        ms = p[1] * 1000 + substr(p[2] "000", 1, 3)
-        gsub(/&lt;/, "<", name); gsub(/&gt;/, ">", name); gsub(/&quot;/, "\"", name)
-        gsub(/&#39;/, "\047", name); gsub(/&amp;/, "\\&", name)
-        b = ENVIRON["VBAR_T_BASE"]
-        if (substr(name, 1, 1) != "/" && b != "" && b != ".") name = b "/" name
-        name = strip(strip(name, ENVIRON["VBAR_T_PWD"]), ENVIRON["VBAR_T_PPWD"])
-        gsub(/[^[:print:]]/, "?", name)
-        printf "%d\t%d\t%s\n", ms, tests, name
-      }' "${step}/report.xml" 2>/dev/null || true
+  local i=1 r
+  while [ "$i" -le "$_VBAR_TIMING_STEPS" ]; do
+    if r="$(_vbar_timing_report "$i")"; then
+      # ENVIRON, not -v: awk -v would interpret backslashes in the paths.
+      VBAR_T_BASE="${_VBAR_TIMING_BASES[i]}" VBAR_T_ROOT="$_VBAR_TIMING_ROOT" LC_ALL=C awk '
+        function attr(s, k,   i, r) {
+          i = index(s, " " k "=\"")
+          if (!i) return ""
+          r = substr(s, i + length(k) + 3)
+          i = index(r, "\"")
+          return i ? substr(r, 1, i - 1) : ""
+        }
+        /^<testsuite / {
+          name = attr($0, "name"); tests = attr($0, "tests"); t = attr($0, "time")
+          if (name == "" || tests !~ /^[0-9]+$/ || t !~ /^[0-9]+(\.[0-9]+)?$/) next
+          split(t, p, ".")
+          ms = p[1] * 1000 + substr(p[2] "000", 1, 3)
+          gsub(/&lt;/, "<", name); gsub(/&gt;/, ">", name); gsub(/&quot;/, "\"", name)
+          gsub(/&#39;/, "\047", name); gsub(/&amp;/, "\\&", name)
+          b = ENVIRON["VBAR_T_BASE"]; root = ENVIRON["VBAR_T_ROOT"]
+          if (substr(name, 1, 1) != "/" && b != "") name = b "/" name
+          if (root != "" && index(name, root "/") == 1) name = substr(name, length(root) + 2)
+          gsub(/[^[:print:]]/, "?", name)
+          printf "%d\t%d\t%s\n", ms, tests, name
+        }' "$r" 2>/dev/null || true
+    fi
+    i=$((i + 1))
   done
 }
 
-# _vbar_timing_table — the bar log's final section: per-file bats time, slowest
-# first (ties by name), then a total. Display only: never fails, never exits.
+# _vbar_timing_table [red] — with timing wanted, the bar log's final section:
+# per-file bats time, slowest first (ties by name), then a TOTAL; or, when any
+# step ran untimed or left no readable report, a PARTIAL note naming it and a
+# PARTIAL SUM instead. Display only: never fails, never exits. Prints nothing
+# when timing is off.
 _vbar_timing_table() {
-  local rows tab
+  [ -n "$_VBAR_TIMING_WANTED" ] || return 0
+  [ "$_VBAR_TIMING_STEPS" -gt 0 ] || return 0
+  local i rows tab partial="$_VBAR_TIMING_UNTIMED"
+  i=1
+  while [ "$i" -le "$_VBAR_TIMING_STEPS" ]; do
+    if [ -n "$_VBAR_TIMING_DIR" ] && [ -n "${_VBAR_TIMING_BASES[i]+set}" ] \
+       && ! _vbar_timing_report "$i" >/dev/null; then
+      partial="${partial:+${partial}, }${i} (${_VBAR_TIMING_LABELS[i]:-bats}; no readable report)"
+    fi
+    i=$((i + 1))
+  done
   tab="$(printf '\t')"
   rows="$(_vbar_timing_rows | LC_ALL=C sort -t "$tab" -k1,1nr -k3,3)" || rows=""
-  [ -n "$rows" ] || return 0
   echo "### bats timing: per-file test time, slowest first (AB#793) ###"
   echo "# sum of each file's test durations (bats --timing); setup_file/teardown_file not included"
-  printf '%s\n' "$rows" | LC_ALL=C awk -F '\t' '
+  if [ -n "$partial" ]; then
+    echo "# PARTIAL: no timing from bats step(s) ${partial}; their files are NOT below, and there is no TOTAL"
+  fi
+  if [ "${1:-}" = "red" ]; then
+    echo "# the bar stopped at a failed step; any bats step after it did not run"
+  fi
+  printf '%s\n' "$rows" | VBAR_T_PARTIAL="$partial" LC_ALL=C awk -F '\t' '
     BEGIN { printf "%10s %6s  %s\n", "seconds", "tests", "file" }
-    { printf "%10.3f %6d  %s\n", $1 / 1000, $2, $3; ms += $1; n += $2 }
-    END { printf "%10.3f %6d  %s\n", ms / 1000, n, "TOTAL (" NR " files)" }' || true
+    NF >= 3 { printf "%10.3f %6d  %s\n", $1 / 1000, $2, $3; ms += $1; n += $2; f++ }
+    END {
+      if (ENVIRON["VBAR_T_PARTIAL"] != "")
+        printf "%10.3f %6d  %s\n", ms / 1000, n, "PARTIAL SUM (" f + 0 " timed files; NOT the bar total)"
+      else
+        printf "%10.3f %6d  %s\n", ms / 1000, n, "TOTAL (" f + 0 " files)"
+    }' || true
   return 0
 }
 
@@ -702,7 +793,8 @@ _vbar_run_suites() {
   _vbar_lock_acquire "${2:-$(pwd -P)}" "${VBAR_LOCK_MAX_POLLS:-0}" || rc=$?
   [ "$rc" -eq 0 ] || exit "$rc"
 
-  # Per-file bats timing (AB#793): after the lock, so a waiting bar makes nothing.
+  # Opt-in per-file bats timing (AB#793; run-clean with VBAR_TIMING=1 only):
+  # after the lock, so a waiting bar makes nothing. A no-op when timing is off.
   _vbar_timing_init
 
   local par
@@ -729,12 +821,18 @@ _vbar_run_suites() {
   #  - port-conformance.bats's REQ-509 claim-race test backgrounds two claim_item
   #    calls that must genuinely OVERLAP to catch a TOCTOU double-claim; sharing a
   #    saturated pool could starve that race window and dilute it into a false pass,
-  #    so it runs alone with all cores free (AB#616 review).
+  #    so it runs alone with all cores free (AB#616 review), and
+  #  - gate-hooks-req-710-timing.bats holds the REQ-710 wall-clock-bound tests,
+  #    which flake under parallel load (AB#785); before AB#793 split gate-hooks.bats
+  #    they at least never shared the pool with the other gate-hooks files.
+  #    DEFERRED: AB#881 — make those bounds load-robust, then return the file to
+  #    the pool. ci.yml's serial step does not list it yet (CI runs it pooled).
   echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
-  _vbar_step _vbar_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
+  _VBAR_TIMING_LABEL="serial-sensitive"
+  _vbar_step_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats
 
   # One --jobs pool over the requirements (minus the serial pair) AND the harness
-  # suite (minus port-conformance): a single bats invocation lets a freed job slot
+  # suite (minus the serial files): a single bats invocation lets a freed job slot
   # pick up the next file regardless of "stage", so the harness long-pole overlaps
   # the requirements phase (better bin-packing, no barrier). `--no-parallelize-
   # within-files` still applies — the parallelism is ACROSS files only. This mirrors
@@ -747,12 +845,14 @@ _vbar_run_suites() {
       ! -name 'req-286.bats' ! -name 'req-323.bats' -print0
   )
   while IFS= read -r -d '' f; do suite+=("$f"); done < <(
-    find tests/harness -name '*.bats' ! -name 'port-conformance.bats' -print0
+    find tests/harness -name '*.bats' ! -name 'port-conformance.bats' \
+      ! -name 'gate-hooks-req-710-timing.bats' -print0
   )
-  _vbar_step _vbar_bats ${bats_par[@]+"${bats_par[@]}"} "${suite[@]}"
+  _VBAR_TIMING_LABEL="pool"
+  _vbar_step_bats ${bats_par[@]+"${bats_par[@]}"} "${suite[@]}"
 
   echo "### BAR GREEN ###"
-  # The bar log's last section, here and on a failed bats step (_vbar_step).
+  # Opt-in timing only: the bar log's last section (also on a failed step).
   _vbar_timing_table
 }
 
@@ -781,6 +881,11 @@ _vbar_run_suites() {
 _vbar_run_clean() {
   local src top clone
   _vbar_assert_bats_version || exit 65
+  # Opt-in per-file timing (AB#793): only VBAR_TIMING=1, and only here --
+  # `run` (the queue gate) never reads it. Consumed, so the suites do not
+  # inherit it (a nested bar a test starts runs untimed).
+  if [ "${VBAR_TIMING:-}" = "1" ]; then _VBAR_TIMING_WANTED=1; fi
+  unset VBAR_TIMING
   src="${1:-$PWD}"
   top="$(git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || {
     echo "verification-bar.sh: '$src' is not a git worktree" >&2

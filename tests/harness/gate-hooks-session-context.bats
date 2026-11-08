@@ -1,9 +1,16 @@
 #!/usr/bin/env bats
 # The SessionStart advisories (home/hooks/session-context.sh).
 #
-# Fixture-level coverage of the Phase 3 governance hooks. Each case is a piece
-# of hook-contract JSON on stdin and an exit code out: 0 allows the tool call,
-# 2 denies it with the reason on stderr.
+# Fixture-level coverage of the Phase 3 governance hooks. session-context is a
+# SessionStart ADVISORY, not a gate: it allows and denies nothing, prints
+# advisory notes, and always exits 0 -- on malformed input too. Each case runs
+# it against a fixture (a repository, or a directory outside one) and checks
+# the notes it prints and that it exits 0; some also check it changed nothing.
+#
+# No @verifies tag: no requirement text in this tree describes these
+# advisories (REQ-490, the one the hook's name appears beside, is the /retro
+# requirement), and the REQ-478..711 tags the unsplit gate-hooks.bats carried at
+# file level were never about them.
 #
 # One of the files tests/harness/gate-hooks.bats was split into by requirement
 # (AB#793), so the bar's --jobs pool can run them in parallel. The shared

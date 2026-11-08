@@ -41,6 +41,10 @@ setup_file() {
     ".claude/gate.json" \
     "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
     "tests/harness/gate-hooks.bats" "tests/harness/gitleaks-precommit.bats" \
+    "tests/harness/gate-hooks-req-479.bats" "tests/harness/gate-hooks-req-480.bats" \
+    "tests/harness/gate-hooks-req-550.bats" "tests/harness/gate-hooks-req-710.bats" \
+    "tests/harness/gate-hooks-req-710-timing.bats" "tests/harness/gate-hooks-req-711.bats" \
+    "tests/harness/gate-hooks-req-871.bats" "tests/harness/gate-hooks-session-context.bats" \
     "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
     "tests/harness/governance-profile.bats" \
     "home/settings.base.json" "settings.json" \

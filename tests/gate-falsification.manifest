@@ -94,9 +94,9 @@ hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: the judgment needs no network
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a change that rewrites its own copy of the currency check does not decide the judgment
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: only the bare integrate shape is allowed and every other shape is refused
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a command just under 16 KB dense in short words is judged within a bound under every bash
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a command over 16 KB that mentions queue is refused by the cap within a bound under every bash
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a 1 MB command without queue passes quickly under every bash
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710-timing.bats|REQ-710: a command just under 16 KB dense in short words is judged within a bound under every bash
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710-timing.bats|REQ-710: a command over 16 KB that mentions queue is refused by the cap within a bound under every bash
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710-timing.bats|REQ-710: a 1 MB command without queue passes quickly under every bash
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a bare integrate is judged at the cwd repository and proceeds when that is current
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: the queue.sh path must resolve inside the repository of the cwd
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: scope is the harness marker on the default branch, not a working-tree installer

@@ -138,7 +138,7 @@ in `home/hooks/`). Limits of what ships:
   shell's state at the start of the command: a function or alias named `git`, a
   DEBUG trap, an attribute set on `NAME` or a non-default `IFS` can make what
   reaches `git -C` differ from the literal path (header of
-  `home/hooks/guard-default-branch.sh`; `tests/harness/gate-hooks.bats`).
+  `home/hooks/guard-default-branch.sh`; `tests/harness/gate-hooks-req-871.bats`).
   `CLAUDE_GATE_OVERRIDE=1` turns the deny/ask hooks into logged `override`
   events with no prompt.
 - `gate-tracked-edit.sh` gates only projects that declare

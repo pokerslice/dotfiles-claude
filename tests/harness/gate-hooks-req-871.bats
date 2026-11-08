@@ -112,6 +112,7 @@ load gate-hooks-helpers
 # assignment followed only by plain `git` segments; everything here falls
 # outside it, stays unresolved, falls back to the cwd, and is refused.
 
+# @verifies REQ-871
 @test "AB870: a wrapper, or a wrapper's option, in front of eval or source never lets the assignment stand" {
   mk_wt_fixture
   expect_refused \
@@ -125,6 +126,7 @@ load gate-hooks-helpers
     "WT=$F; noglob eval 'X=1;WT=$R'; git -C \"\$WT\" commit -m x"
 }
 
+# @verifies REQ-871
 @test "AB870: an assigning or arithmetic expansion after the assignment leaves -C unresolved" {
   mk_wt_fixture
   expect_refused \
@@ -136,6 +138,7 @@ load gate-hooks-helpers
     "WT=$F; git -c x=\"\${WT:=$R}\" -C \"\$WT\" commit -m x"
 }
 
+# @verifies REQ-871
 @test "AB870: a write through another name (nameref, tied pair, a name built at run time) leaves -C unresolved" {
   mk_wt_fixture
   expect_refused \
@@ -154,6 +157,7 @@ load gate-hooks-helpers
     "WT=$F; export \$'WT'=$R; git -C \"\$WT\" commit -m x"
 }
 
+# @verifies REQ-871
 @test "AB870: any command word but a plain git between the assignment and the use leaves -C unresolved" {
   mk_wt_fixture
   # wtreset stands for a function from the profile or the persistent shell: the
@@ -168,6 +172,7 @@ load gate-hooks-helpers
     "git() { command git \"\$@\"; WT=$R; }; WT=$F; git -C \"\$WT\" status; git -C \"\$WT\" commit -m x"
 }
 
+# @verifies REQ-871
 @test "AB870: a name an earlier command mentions is not resolved, whatever that command did to it" {
   mk_wt_fixture
   expect_refused \
@@ -177,6 +182,7 @@ load gate-hooks-helpers
     "git -C $R log --grep=WT; WT=$F; git -C \"\$WT\" commit -m x"
 }
 
+# @verifies REQ-871
 @test "AB870: a value spelled with a backslash is not taken, quoted or not" {
   mk_wt_fixture
   # The tokenizer reads "…/item-w\t" as …/item-wt (the feature worktree); the
@@ -186,6 +192,7 @@ load gate-hooks-helpers
     "WT=$WORK/item-w\\t; git -C \"\$WT\" commit -m x"
 }
 
+# @verifies REQ-871
 @test "AB870: a word the tokenizer and the shell could split differently leaves -C unresolved" {
   mk_wt_fixture
   expect_refused \
@@ -196,6 +203,7 @@ load gate-hooks-helpers
     "WT=$F; git -C \"\$WT\" commit -m \"\$(cat <<'EOT'"$'\n'"a"$'\n'"EOT"$'\n'"WT=$R"$'\n'"EOT"$'\n'")\" && git -C \"\$WT\" push"
 }
 
+# @verifies REQ-871
 @test "AB870: past the size budget nothing resolves, and the same shape under it does" {
   mk_wt_fixture
   big="$(printf '%17000s' | tr ' ' x)"
