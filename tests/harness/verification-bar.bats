@@ -158,6 +158,89 @@ _isolated_bin() {
   ! grep -qE '^\s*- name: BATS harness tests$' "$ci"
 }
 
+# AB#793 — the parity test above matches the serial line by PREFIX, so it cannot
+# see either side drop a trailing serial file (gate-hooks-req-710-timing.bats,
+# whose REQ-710 wall-clock bounds flake under parallel load — AB#785/AB#881).
+# These extractors read each side's serial step and pool `find` exclusions as
+# SETS, with the bar as the source of truth, so ci.yml must match it exactly.
+
+# _bar_serial_files <bar> — the files the bar's serial-sensitive step runs.
+_bar_serial_files() {
+  awk '/_VBAR_TIMING_LABEL="serial-sensitive"/ { f = 1; next }
+       f && /_vbar_step_bats/ { for (i = 1; i <= NF; i++) if ($i ~ /\.bats$/) print $i; exit }' "$1" | sort
+}
+
+# _bar_pool_excludes <bar> — the basenames the bar's pool `find`s exclude.
+_bar_pool_excludes() {
+  awk '/echo "### bats requirements \(rest\) \+ harness/ { f = 1; next }
+       f && /_VBAR_TIMING_LABEL="pool"/ { exit }
+       f' "$1" | grep -oE "! -name '[^']+'" | sed "s/^! -name '//; s/'\$//" | sort
+}
+
+# _ci_serial_files <ci.yml> — the files ci.yml's serial-sensitive step runs.
+_ci_serial_files() {
+  awk '/- name: BATS serial-sensitive/ { f = 1; next }
+       f && /run:/ { for (i = 1; i <= NF; i++) if ($i ~ /\.bats$/) print $i; exit }' "$1" | sort
+}
+
+# _ci_pool_excludes <ci.yml> — the basenames ci.yml's pool `find` excludes.
+_ci_pool_excludes() {
+  awk '/- name: BATS requirements \+ harness \(single --jobs pool\)/ { f = 1; next }
+       f && /^[[:space:]]*- name:/ { exit }
+       f' "$1" | grep -oE "! -name '[^']+'" | sed "s/^! -name '//; s/'\$//" | sort
+}
+
+# _basenames — stdin paths -> sorted basenames.
+_basenames() { sed 's|.*/||' | sort; }
+
+# _serial_parity <bar> <ci.yml> — 0 iff both sides run the SAME serial set, that
+# set holds the REQ-710 timing file, and each side's pool excludes exactly its
+# serial files. Prints the offending sets on failure.
+_serial_parity() {
+  local bar="$1" ci="$2" bs cs bx cx
+  bs="$(_bar_serial_files "$bar")"; cs="$(_ci_serial_files "$ci")"
+  bx="$(_bar_pool_excludes "$bar")"; cx="$(_ci_pool_excludes "$ci")"
+  printf 'bar serial:\n%s\nci serial:\n%s\nbar pool excludes:\n%s\nci pool excludes:\n%s\n' \
+    "$bs" "$cs" "$bx" "$cx"
+  [ -n "$bs" ] && [ -n "$bx" ] || { echo "FAIL: could not parse the bar"; return 1; }
+  grep -qxF 'tests/harness/gate-hooks-req-710-timing.bats' <<<"$bs" \
+    || { echo "FAIL: bar serial step lacks the REQ-710 timing file"; return 1; }
+  [ "$cs" = "$bs" ] || { echo "FAIL: ci.yml serial set != bar serial set"; return 1; }
+  [ "$bx" = "$(_basenames <<<"$bs")" ] \
+    || { echo "FAIL: bar pool excludes != bar serial files"; return 1; }
+  [ "$cx" = "$(_basenames <<<"$cs")" ] \
+    || { echo "FAIL: ci.yml pool excludes != ci.yml serial files"; return 1; }
+}
+
+@test "AB#793: ci.yml runs the bar's exact serial set (incl. REQ-710 timing) and excludes it from the pool" {
+  run _serial_parity "$BAR" "${REPO}/.github/workflows/ci.yml"
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB#793: the serial-parity check has teeth (either side dropping the REQ-710 timing file is red)" {
+  local ci="${REPO}/.github/workflows/ci.yml" t='gate-hooks-req-710-timing\.bats'
+  # Mutate SCRATCH copies only; the tracked files are never edited.
+  sed "s| tests/harness/${t}\$||" "$ci" >"$TMP/ci-serial.yml"
+  sed "s|! -name '${t}'||" "$ci" >"$TMP/ci-pool.yml"
+  sed "s| tests/harness/${t}\$||" "$BAR" >"$TMP/bar-serial.sh"
+  sed "s|! -name '${t}'||" "$BAR" >"$TMP/bar-pool.sh"
+  # each mutation really changed its copy (else the red below would be vacuous);
+  # `run` + status, because a bare `! cmd` never fails a bats test
+  run cmp -s "$ci" "$TMP/ci-serial.yml"; [ "$status" -eq 1 ]
+  run cmp -s "$ci" "$TMP/ci-pool.yml"; [ "$status" -eq 1 ]
+  run cmp -s "$BAR" "$TMP/bar-serial.sh"; [ "$status" -eq 1 ]
+  run cmp -s "$BAR" "$TMP/bar-pool.sh"; [ "$status" -eq 1 ]
+  run _serial_parity "$BAR" "$TMP/ci-serial.yml"; [ "$status" -ne 0 ]
+  [[ "$output" == *"ci.yml serial set != bar serial set"* ]]
+  run _serial_parity "$BAR" "$TMP/ci-pool.yml"; [ "$status" -ne 0 ]
+  [[ "$output" == *"ci.yml pool excludes"* ]]
+  run _serial_parity "$TMP/bar-serial.sh" "$ci"; [ "$status" -ne 0 ]
+  [[ "$output" == *"bar serial step lacks the REQ-710 timing file"* ]]
+  run _serial_parity "$TMP/bar-pool.sh" "$ci"; [ "$status" -ne 0 ]
+  [[ "$output" == *"bar pool excludes"* ]]
+}
+
 # ---------------------------------------------------------------------------
 # AB#661 — version-hermetic bar: CI, the local bar and the queue gate run the
 # pinned bats; anything else is a CONFIGURATION error (exit 65), never a failed

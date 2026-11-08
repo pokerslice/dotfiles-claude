@@ -826,7 +826,8 @@ _vbar_run_suites() {
   #    which flake under parallel load (AB#785); before AB#793 split gate-hooks.bats
   #    they at least never shared the pool with the other gate-hooks files.
   #    DEFERRED: AB#881 — make those bounds load-robust, then return the file to
-  #    the pool. ci.yml's serial step does not list it yet (CI runs it pooled).
+  #    the pool. ci.yml's serial step and pool `find` mirror this (AB#793);
+  #    tests/harness/verification-bar.bats pins the parity on both sides.
   echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
   _VBAR_TIMING_LABEL="serial-sensitive"
   _vbar_step_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats
