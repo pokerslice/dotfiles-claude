@@ -177,8 +177,9 @@ _vbar_step() {
 # `run` -- the queue gate's mode (scripts/queue-gate.json) -- never reads the
 # variable, so nothing the queue passes through can turn it on. While it is
 # off (the default) the bar does exactly what it did before AB#793: the same
-# bats command lines, no probe, no temp dir, no table. run-clean consumes the
-# variable (unsets it), so the suites it runs do not inherit it.
+# bats command lines, no probe, no temp dir, no table. Every mode unsets the
+# variable before anything else runs (run-clean after reading it), so no suite
+# the bar runs, and no bar a suite starts, inherits it.
 #
 # ON: each bats step (_vbar_step_bats) runs bats-core with its own JUnit report
 # (`--timing --report-formatter junit --output <dir>`, which also turns on
@@ -205,7 +206,8 @@ _vbar_step() {
 # cannot be made each print a WARNING, and the affected steps run untimed with
 # the very arguments the bar uses when timing is off. The table then says it is
 # PARTIAL, names those steps, and ends in a PARTIAL SUM, never a TOTAL. A step
-# that ran timed but left no readable report is named the same way.
+# that ran timed but left no readable report is named the same way, and so is a
+# step that never ran because the bar stopped at a failed step before it.
 # What the probe cannot foresee CAN make an opt-in run red: bats' report writer
 # failing after the probe passed fails that bats step (bats runs its pipeline
 # under pipefail). That is accepted for a profiling mode no gate runs: it is a
@@ -220,6 +222,7 @@ _VBAR_TIMING_ROOT=""      # the tree's root, as the absolute bats arguments spel
 _VBAR_TIMING_STEPS=0      # bats steps run so far with timing wanted
 _VBAR_TIMING_UNTIMED=""   # "<n> (<label>)" of each step that ran untimed
 _VBAR_TIMING_LABEL=""     # the label of the bats step about to run
+_VBAR_TIMING_PLAN=""      # the labels of every bats step the bar runs, in order
 _VBAR_TIMING_BASES=()     # per timed step: the absolute dir of its first .bats file
 _VBAR_TIMING_LABELS=()    # per step: its label
 
@@ -290,7 +293,11 @@ _vbar_bats_timed() {
     args+=("$a")
   done
   _VBAR_TIMING_BASES[n]="${first%/*}"
-  bats --timing --report-formatter junit --output "$out" "${args[@]}"
+  # bats names its report ${BATS_REPORT_FILENAME:-report.xml} and has no flag to
+  # set it, so an inherited value would hide the report from
+  # _vbar_timing_report: unset it for this one bats call (a subshell, so the
+  # bar's own environment is untouched).
+  (unset BATS_REPORT_FILENAME; exec bats --timing --report-formatter junit --output "$out" "${args[@]}")
 }
 
 # _vbar_timing_report <n> — print step <n>'s report path when it is a timed
@@ -338,13 +345,13 @@ _vbar_timing_rows() {
 
 # _vbar_timing_table [red] — with timing wanted, the bar log's final section:
 # per-file bats time, slowest first (ties by name), then a TOTAL; or, when any
-# step ran untimed or left no readable report, a PARTIAL note naming it and a
-# PARTIAL SUM instead. Display only: never fails, never exits. Prints nothing
-# when timing is off.
+# step ran untimed, left no readable report or never ran, a PARTIAL note naming
+# it and a PARTIAL SUM instead. Display only: never fails, never exits. Prints
+# nothing when timing is off.
 _vbar_timing_table() {
   [ -n "$_VBAR_TIMING_WANTED" ] || return 0
   [ "$_VBAR_TIMING_STEPS" -gt 0 ] || return 0
-  local i rows tab partial="$_VBAR_TIMING_UNTIMED"
+  local i rows tab partial="$_VBAR_TIMING_UNTIMED" label
   i=1
   while [ "$i" -le "$_VBAR_TIMING_STEPS" ]; do
     if [ -n "$_VBAR_TIMING_DIR" ] && [ -n "${_VBAR_TIMING_BASES[i]+set}" ] \
@@ -352,6 +359,15 @@ _vbar_timing_table() {
       partial="${partial:+${partial}, }${i} (${_VBAR_TIMING_LABELS[i]:-bats}; no readable report)"
     fi
     i=$((i + 1))
+  done
+  # A planned bats step past the last one that ran never ran (the bar stopped
+  # at a failed step): its files are missing too, so no TOTAL either.
+  i=0
+  for label in $_VBAR_TIMING_PLAN; do
+    i=$((i + 1))
+    if [ "$i" -gt "$_VBAR_TIMING_STEPS" ]; then
+      partial="${partial:+${partial}, }${i} (${label}; never ran)"
+    fi
   done
   tab="$(printf '\t')"
   rows="$(_vbar_timing_rows | LC_ALL=C sort -t "$tab" -k1,1nr -k3,3)" || rows=""
@@ -775,6 +791,10 @@ _vbar_install_traps() {
 }
 
 _vbar_run() {
+  # Never read here (timing is run-clean's alone, AB#793) and not passed on:
+  # no suite, and no bar a suite starts, inherits it. (The CLI dispatch drops
+  # it too; this covers a caller that sources the bar and calls _vbar_run.)
+  unset VBAR_TIMING
   # FIRST, before any suite: the host must have the pinned bats.
   _vbar_assert_bats_version || exit 65
   _vbar_run_suites "${1:-$PWD}"
@@ -829,6 +849,9 @@ _vbar_run_suites() {
   #    the pool. ci.yml's serial step and pool `find` mirror this (AB#793);
   #    tests/harness/verification-bar.bats pins the parity on both sides.
   echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
+  # The two bats steps' labels, in order: a step the table never saw run is
+  # named as such (timing only; nothing else reads this).
+  _VBAR_TIMING_PLAN="serial-sensitive pool"
   _VBAR_TIMING_LABEL="serial-sensitive"
   _vbar_step_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats
 
@@ -923,6 +946,9 @@ _vbar_clean_clone() {
 # PATH, BASH_SOURCE is the full path while $0 is the bare name, and that
 # comparison made an EXECUTED bar silently do nothing and exit 0 (AB#661).
 if ! (return 0 2>/dev/null); then
+  # Opt-in timing (AB#793) is run-clean's alone, which reads VBAR_TIMING and
+  # then unsets it; every other mode drops it unread before doing anything.
+  [ "${1:-run}" = "run-clean" ] || unset VBAR_TIMING
   case "${1:-run}" in
     bats-jobs-args)
       _vbar_bats_args
