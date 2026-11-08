@@ -2,10 +2,15 @@
 # hook drivers for the gate-hooks*.bats files (split by requirement, AB#793).
 # Loaded with `load gate-hooks-helpers`; defines no tests.
 #
-# Every definition below moved here unchanged from tests/harness/gate-hooks.bats.
+# Every definition below moved here unchanged from tests/harness/gate-hooks.bats,
+# except the cost-bound drivers (_cpu_run, _timed_hook), which measure CPU time
+# since AB#881.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 HOOKS="${REPO_ROOT}/home/hooks"
+
+# CPU-time measurement (cpu_ms) for the cost bounds the drivers below carry.
+load '../lib/cpu-time'
 
 setup() {
   FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
@@ -265,25 +270,107 @@ _override_file() {
 INTEGRATE="bash scripts/forge/queue.sh integrate"
 OVR() { printf '%s' "$HOME/.claude/gate-override.json"; }
 
-# Latency: a hook the harness kills on its timeout lets the command through, so
-# the hook must finish well inside a bound on EVERY bash it may run under — run
-# here explicitly under macOS /bin/bash 3.2 (where array indexing and appends
-# walk from the head) and under the PATH bash.
-# _timed_hook <bash> <json-file> <bound-s> — runs the projected hook, killing it
-# at the bound; sets _rc, _el (whole seconds) and _killed; output in $WORK/t.out.
+# --- cost bounds: CPU time, with a wall-clock hang guard (AB#881) -----------
+#
+# A hook the harness kills on its timeout lets the command through, so the
+# timing tests bound how much work a hook does on its largest inputs -- bounds
+# that say "not quadratic", nothing finer. They bound the hook's CPU time (user
+# + sys of the hook and of every child it waited for), not the wall clock: a
+# loaded host (the bar's --jobs pool, several bars on one machine) slows the
+# clock while the work stays the same, which is how the wall-clock bounds
+# flaked (AB#785). CPU time does not see a hook that WAITS (a sleep, a blocked
+# read): the wall clock stays only as a hang guard of GATE_HOOKS_HANG_S
+# seconds, far above any real run, so a stalled hook still fails its test
+# rather than passing as cheap.
+GATE_HOOKS_HANG_S=120
+
+# _cpu_status <status-file> <command> [args...] — runs the command with its
+# stderr merged into its stdout, as bats's `run` does, and records its exit
+# status in <status-file>; returns 0 once the status is recorded, so cpu_ms
+# measures a run that ends in a denial (exit 2) rather than refusing it. It
+# turns pipefail off, as under `run` (cpu_ms's subshell turns it on): a hook
+# that answered before reading all its input would otherwise report its
+# writer's SIGPIPE in place of its own status.
+_cpu_status() {
+  local f="$1" rc=0
+  shift
+  set +o pipefail
+  "$@" 2>&1 || rc=$?
+  printf '%s\n' "$rc" >"$f"
+}
+
+# _cpu_run <command> [args...] — bats's `run`, measured: sets $status and
+# $output as `run` does, $cpu to the command's CPU milliseconds (cpu_ms: user +
+# sys of the shell running it and of every child it waited for -- the hook, its
+# jq and git) and $wall to its elapsed whole seconds. Call it plainly -- never
+# under `run`, in a condition or beside && / || (cpu_ms refuses there); a
+# measurement failure ends the test.
+_cpu_run() {
+  local start
+  rm -f "$WORK/cpu-run.rc"
+  start=$SECONDS
+  # Read by the caller, not here.
+  # shellcheck disable=SC2034
+  cpu="$(cpu_ms "$WORK/cpu-run.out" _cpu_status "$WORK/cpu-run.rc" "$@")"
+  # shellcheck disable=SC2034
+  wall=$((SECONDS - start))
+  status="$(cat "$WORK/cpu-run.rc")"
+  output="$(cat "$WORK/cpu-run.out")"
+}
+
+# The REQ-710 timing tests measure under EVERY bash the hook may run under:
+# macOS /bin/bash 3.2 (where array indexing and appends walk from the head) and
+# the PATH bash.
+# _timed_hook <bash> <json-file> — runs the projected currency hook under
+# <bash>, the JSON on its stdin, output in $WORK/t.out. Sets _rc (the hook's
+# exit status), _cpu_ms (its CPU milliseconds, as _cpu_run's $cpu), _el
+# (elapsed whole seconds) and _killed (1 when the hang guard killed it at
+# GATE_HOOKS_HANG_S). The caller asserts _killed = 0 and its bound on _cpu_ms.
+# A measurement failure ends the test.
+#
+# How: cpu_ms runs _timed_hook_body in a backgrounded subshell, leaving this
+# shell free to watch the wall clock. The body starts the hook in the
+# background too, records its pid for the hang guard, and waits for it, so the
+# `times` cpu_ms reads holds the hook's CPU (a waited-for child) plus the
+# body's few builtins -- none of this shell's polling, which is a different
+# process. Killing the hook ends the body's wait, so a hung hook is reported
+# (killed) instead of hanging the run.
 _timed_hook() {
-  local start pid
-  _killed=0; _rc=0
-  start=$(date +%s)
-  "$1" "$HOME/.claude/hooks/gate-runtime-currency.sh" <"$2" >"$WORK/t.out" 2>&1 &
+  local start pid hook mrc=0
+  _killed=0; _rc=""; _cpu_ms=""
+  rm -f "$WORK/t.pid" "$WORK/t.rc" "$WORK/t.ms"
+  start=$SECONDS
+  ( trap - DEBUG ERR
+    cpu_ms /dev/null _timed_hook_body "$1" "$2" >"$WORK/t.ms" ) &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
-    if [ $(( $(date +%s) - start )) -ge "$3" ]; then kill "$pid" 2>/dev/null; _killed=1; break; fi
+    if [ $((SECONDS - start)) -ge "$GATE_HOOKS_HANG_S" ]; then
+      hook="$(cat "$WORK/t.pid" 2>/dev/null || true)"
+      kill "${hook:-$pid}" 2>/dev/null || true
+      _killed=1; break
+    fi
     sleep 0.1
   done
-  wait "$pid" || _rc=$?
-  _el=$(( $(date +%s) - start ))
+  wait "$pid" || mrc=$?
+  _el=$((SECONDS - start))
+  if [ "$mrc" -ne 0 ]; then
+    echo "_timed_hook: the hook under $1 was not measured (cpu_ms exit ${mrc}; its message is on stderr)"
+    return 1
+  fi
+  _rc="$(cat "$WORK/t.rc")"
+  _cpu_ms="$(cat "$WORK/t.ms")"
 }
+
+# _timed_hook_body <bash> <json-file> — _timed_hook's measured subject (above).
+_timed_hook_body() {
+  local hp rc=0
+  "$1" "$HOME/.claude/hooks/gate-runtime-currency.sh" <"$2" >"$WORK/t.out" 2>&1 &
+  hp=$!
+  printf '%s\n' "$hp" >"$WORK/t.pid"
+  wait "$hp" || rc=$?
+  printf '%s\n' "$rc" >"$WORK/t.rc"
+}
+
 # _dense_json <bytes> <tail> <cwd> [unit] — a command of short words (default
 # unit "a ", or e.g. "a;" for one token per byte) padded to <bytes>, ending in
 # <tail>, as hook input in $WORK/dense.json; the raw command in $WORK/cmd.

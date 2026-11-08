@@ -842,20 +842,19 @@ _vbar_run_suites() {
   #  - port-conformance.bats's REQ-509 claim-race test backgrounds two claim_item
   #    calls that must genuinely OVERLAP to catch a TOCTOU double-claim; sharing a
   #    saturated pool could starve that race window and dilute it into a false pass,
-  #    so it runs alone with all cores free (AB#616 review), and
-  #  - gate-hooks-req-710-timing.bats holds the REQ-710 wall-clock-bound tests,
-  #    which flake under parallel load (AB#785); before AB#793 split gate-hooks.bats
-  #    they at least never shared the pool with the other gate-hooks files.
-  #    DEFERRED: AB#881 — make those bounds load-robust, then return the file to
-  #    the pool. ci.yml's serial step and pool `find` mirror this (AB#793);
-  #    tests/harness/verification-bar.bats pins the parity on both sides.
+  #    so it runs alone with all cores free (AB#616 review).
+  # gate-hooks-req-710-timing.bats is NOT here: its REQ-710 bounds are on the
+  # hook's CPU time, which the pool's load does not change, so it runs in the
+  # pool (AB#881; its old wall-clock bounds flaked there, AB#785). ci.yml's
+  # serial step and pool `find` mirror this (AB#793);
+  # tests/harness/verification-bar.bats pins the parity on both sides.
   echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
   # The two bats steps' labels, in order: a step the table never saw run is
   # named as such (timing only; nothing else reads this).
   # DEFERRED: AB#961 — the plan is hand-kept apart from the _vbar_step_bats calls; a red lint/validate step prints no table.
   _VBAR_TIMING_PLAN="serial-sensitive pool"
   _VBAR_TIMING_LABEL="serial-sensitive"
-  _vbar_step_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats
+  _vbar_step_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
 
   # One --jobs pool over the requirements (minus the serial pair) AND the harness
   # suite (minus the serial files): a single bats invocation lets a freed job slot
@@ -871,8 +870,7 @@ _vbar_run_suites() {
       ! -name 'req-286.bats' ! -name 'req-323.bats' -print0
   )
   while IFS= read -r -d '' f; do suite+=("$f"); done < <(
-    find tests/harness -name '*.bats' ! -name 'port-conformance.bats' \
-      ! -name 'gate-hooks-req-710-timing.bats' -print0
+    find tests/harness -name '*.bats' ! -name 'port-conformance.bats' -print0
   )
   _VBAR_TIMING_LABEL="pool"
   _vbar_step_bats ${bats_par[@]+"${bats_par[@]}"} "${suite[@]}"

@@ -2,18 +2,19 @@
 # @verifies REQ-710
 #
 # REQ-710 — no governed merge while the runtime, judged at its projection
-#           source, does not match the default branch: the wall-clock bounds
+#           source, does not match the default branch: the cost bounds
 #
 # Fixture-level coverage of the Phase 3 governance hooks. Each case is a piece
 # of hook-contract JSON on stdin and an exit code out: 0 allows the tool call,
 # 2 denies it with the reason on stderr.
 #
-# The REQ-710 tests that assert the hook answers within a time bound. They were
-# split out of gate-hooks-req-710.bats (AB#793) so the bar can run them in its
-# SERIAL step, uncontended, rather than in the --jobs pool beside the other
-# gate-hooks files: they flake under parallel load (AB#785).
-# DEFERRED: AB#881 — make these bounds load-robust; this file can then rejoin
-# the pool (the serial step in scripts/drain/verification-bar.sh names it).
+# The REQ-710 tests that assert the hook answers within a bound, split out of
+# gate-hooks-req-710.bats (AB#793). The bound is on the hook's CPU time, with a
+# wall-clock watchdog kept only as a hang guard (AB#881): CPU time is the
+# hook's own work, which a loaded host does not change, so this file runs in
+# the bar's --jobs pool beside the other gate-hooks files. (Its wall-clock
+# bounds flaked under that load, AB#785, and kept it in the serial step until
+# AB#881.)
 # The shared setup/teardown, fixtures and hook drivers (_timed_hook, _dense_json,
 # _bashes, QSPLIT) live in gate-hooks-helpers.bash.
 
@@ -31,9 +32,10 @@ load gate-hooks-helpers
   local b n=0
   while IFS= read -r b; do
     n=$((n + 1))
-    _timed_hook "$b" "$WORK/dense.json" 10
-    echo "bash=$b elapsed=${_el}s rc=$_rc killed=$_killed"; tail -n 2 "$WORK/t.out"
+    _timed_hook "$b" "$WORK/dense.json"
+    echo "bash=$b cpu=${_cpu_ms}ms elapsed=${_el}s rc=$_rc killed=$_killed"; tail -n 2 "$WORK/t.out"
     [ "$_killed" -eq 0 ] || return 1
+    [ "$_cpu_ms" -lt 10000 ] || return 1   # 10 s of CPU: "not quadratic"
     [ "$_rc" -eq 2 ] || return 1
     grep -q "integrate must run as its own command" "$WORK/t.out" || return 1
   done < <(_bashes)
@@ -49,9 +51,10 @@ load gate-hooks-helpers
   local b n=0
   while IFS= read -r b; do
     n=$((n + 1))
-    _timed_hook "$b" "$WORK/dense.json" 10
-    echo "bash=$b elapsed=${_el}s rc=$_rc killed=$_killed"; tail -n 2 "$WORK/t.out"
+    _timed_hook "$b" "$WORK/dense.json"
+    echo "bash=$b cpu=${_cpu_ms}ms elapsed=${_el}s rc=$_rc killed=$_killed"; tail -n 2 "$WORK/t.out"
     [ "$_killed" -eq 0 ] || return 1
+    [ "$_cpu_ms" -lt 10000 ] || return 1   # 10 s of CPU: "not quadratic"
     [ "$_rc" -eq 2 ] || return 1
     grep -q "a command mentioning queue.sh over 16 KB" "$WORK/t.out" || return 1
   done < <(_bashes)
@@ -66,9 +69,10 @@ load gate-hooks-helpers
   local b n=0
   while IFS= read -r b; do
     n=$((n + 1))
-    _timed_hook "$b" "$WORK/dense.json" 10
-    echo "bash=$b elapsed=${_el}s rc=$_rc killed=$_killed"
+    _timed_hook "$b" "$WORK/dense.json"
+    echo "bash=$b cpu=${_cpu_ms}ms elapsed=${_el}s rc=$_rc killed=$_killed"
     [ "$_killed" -eq 0 ] || return 1
+    [ "$_cpu_ms" -lt 10000 ] || return 1   # 10 s of CPU: "not quadratic"
     [ "$_rc" -eq 0 ] || return 1
     [ ! -s "$WORK/t.out" ] || return 1
   done < <(_bashes)
