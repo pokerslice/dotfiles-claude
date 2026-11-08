@@ -73,15 +73,19 @@
 #   A workspace has one writer at a time
 #       -> MECHANICAL, and NOT in this file: gate-tracked-edit.sh enforces it,
 #          so its fixtures live with the other hook fixtures —
-#          tests/harness/gate-hooks.bats, the eight "REQ-550: ..." tests
-#          (second runner denied, own writer admitted, marker without a runner
-#          admitted, unset RUNNER_ID denied, override recorded, a CR in the
-#          runner cannot forge the denial, a quote in it cannot poison the
-#          remediation command, a marker rewrite that replaces another holder
-#          is logged as a takeover).
+#          tests/harness/gate-hooks-req-550.bats, the twelve "REQ-550: ..."
+#          tests (second runner denied, own writer admitted, a marker with
+#          drain_skill_sha gating like one without, marker without a runner
+#          admitted, an actor that cannot say who it is not inheriting, a
+#          resumed session's durable RUNNER_ID admitted, CLAUDE_SESSION_ID as
+#          the actor, a non-matching durable id denied, override recorded, a
+#          control character in the runner cannot forge the denial, a quote in
+#          it cannot poison the remediation command, a marker rewrite that
+#          replaces another holder is logged as a takeover).
 #   A reviewer on a branch reads and does not write
 #       -> HALF MECHANICAL: a reviewer acting under its own RUNNER_ID is denied
-#          by the same hook (gate-hooks.bats, "a second runner may not write").
+#          by the same hook (gate-hooks-req-550.bats, "a second runner may not
+#          write").
 #          That a reviewer must not adopt the writer's id, and must send
 #          findings back instead, is PROSE: parallel.md § The reviewer reads.
 #   Parallel dispatch never parallelizes landing

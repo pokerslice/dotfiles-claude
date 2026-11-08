@@ -77,49 +77,49 @@
 # --- hooks (home/hooks/*.sh, excluding lib.sh) + the real git pre-commit hook
 
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|a protected edit without work-item context is denied and says how to get one
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-550: a second runner may not write in a workspace another runner holds
-hook:guard-default-branch|covered|tests/harness/gate-hooks.bats|committing on the default branch is refused, and the denial advises branching
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a current runtime merges from a worktree of the projection source
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a current runtime merges from a worktree of a different clone
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a stale runtime behind the default branch is refused, naming the source and subtree
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a stale runtime with uncommitted projected changes is refused, naming the source
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: an IGNORED file under a projected path makes the runtime stale
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a stale runtime whose projection links are out of sync is refused, naming the link
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: an unresolvable projection source is refused as undeterminable
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a git directory planted inside the source cannot move the projection source
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: nothing from the projection source is executed (installer, fsmonitor, filters)
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: content that cannot be compared with the default branch is refused as undeterminable
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a default-branch name that could steer the ref is refused as undeterminable
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: an emptied or truncated projection list is refused, not judged current
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the judgment needs no network
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a change that rewrites its own copy of the currency check does not decide the judgment
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: only the bare integrate shape is allowed and every other shape is refused
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a command just under 16 KB dense in short words is judged within a bound under every bash
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a command over 16 KB that mentions queue is refused by the cap within a bound under every bash
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a 1 MB command without queue passes quickly under every bash
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a bare integrate is judged at the cwd repository and proceeds when that is current
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the queue.sh path must resolve inside the repository of the cwd
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: scope is the harness marker on the default branch, not a working-tree installer
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the projection list is the install.sh projection set, byte for byte
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: the drain resume check runs the same shared judgment
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-710: a hostile harness-looking cwd is judged without running any of its code
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an Operator-authorized bypass lets ONE merge through, asks the human, and is recorded
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an expired authorization is not honoured
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an authorization that is too long-lived, malformed, misdirected or not a file is refused and consumed
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: one authorization admits exactly one simple integrate command
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: a mere mention of the integrate is refused without consuming the authorization
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an authorization created while the runtime is current does not linger
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: a bypass that cannot be recorded is not honoured, and a mode-000 log is repaired
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: the agent cannot create its own bypass authorization
-hook:gate-runtime-currency|covered|tests/harness/gate-hooks.bats|REQ-711: an inline override setting is not a bypass, and the merge approval still applies
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: a file-tool write to the override authorization is denied, through an alias too
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-550.bats|REQ-550: a second runner may not write in a workspace another runner holds
+hook:guard-default-branch|covered|tests/harness/gate-hooks-req-480.bats|committing on the default branch is refused, and the denial advises branching
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of the projection source
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of a different clone
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a stale runtime behind the default branch is refused, naming the source and subtree
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a stale runtime with uncommitted projected changes is refused, naming the source
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: an IGNORED file under a projected path makes the runtime stale
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a stale runtime whose projection links are out of sync is refused, naming the link
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: an unresolvable projection source is refused as undeterminable
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a git directory planted inside the source cannot move the projection source
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: nothing from the projection source is executed (installer, fsmonitor, filters)
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: content that cannot be compared with the default branch is refused as undeterminable
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a default-branch name that could steer the ref is refused as undeterminable
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: an emptied or truncated projection list is refused, not judged current
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: the judgment needs no network
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a change that rewrites its own copy of the currency check does not decide the judgment
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: only the bare integrate shape is allowed and every other shape is refused
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710-timing.bats|REQ-710: a command just under 16 KB dense in short words is judged within a bound under every bash
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710-timing.bats|REQ-710: a command over 16 KB that mentions queue is refused by the cap within a bound under every bash
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710-timing.bats|REQ-710: a 1 MB command without queue passes quickly under every bash
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a bare integrate is judged at the cwd repository and proceeds when that is current
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: the queue.sh path must resolve inside the repository of the cwd
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: scope is the harness marker on the default branch, not a working-tree installer
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: the projection list is the install.sh projection set, byte for byte
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: the drain resume check runs the same shared judgment
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a hostile harness-looking cwd is judged without running any of its code
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an Operator-authorized bypass lets ONE merge through, asks the human, and is recorded
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an expired authorization is not honoured
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an authorization that is too long-lived, malformed, misdirected or not a file is refused and consumed
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: one authorization admits exactly one simple integrate command
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a mere mention of the integrate is refused without consuming the authorization
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an authorization created while the runtime is current does not linger
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a bypass that cannot be recorded is not honoured, and a mode-000 log is repaired
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: the agent cannot create its own bypass authorization
+hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an inline override setting is not a bypass, and the merge approval still applies
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a file-tool write to the override authorization is denied, through an alias too
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased spelling of a protected path is gated like the canonical one (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased directory on the way to a protected path is not outside the project (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a Unicode-folded spelling of a protected path is gated, and non-ASCII names need a context (AB#741)
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-479: only the marker file itself, under a spelling that resolves to it, is a marker write, and only that is recorded (AB#741)
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: a Unicode-folded or differently-cased spelling of the override authorization is denied (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-479.bats|REQ-479: only the marker file itself, under a spelling that resolves to it, is a marker write, and only that is recorded (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a Unicode-folded or differently-cased spelling of the override authorization is denied (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an aliased spelling is judged the same through every input key, and the explicit override still applies (AB#741)
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: neither a work-item context nor CLAUDE_GATE_OVERRIDE admits a folded spelling of the override authorization (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: neither a work-item context nor CLAUDE_GATE_OVERRIDE admits a folded spelling of the override authorization (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an upper-case protected glob protects its canonical and its aliased spellings (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a firmlink spelling of a project path is judged by inode, inside the project (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an existing name stored with a non-ASCII spelling of a protected name is gated (AB#741)
@@ -128,14 +128,14 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a marker w
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a protected name reached through an existing directory stored under a folded spelling is gated, at any depth (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a non-ASCII glob protects the ASCII spellings a folding filesystem resolves to it (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a wildcard glob still protects a name stored under a folded spelling (AB#741)
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-711: with no ~/.claude directory, absent or a dangling symlink, the authorization it would hold is still refused (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: with no ~/.claude directory, absent or a dangling symlink, the authorization it would hold is still refused (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a realpath that names another file, or echoes the caller's spelling, cannot steer the judgment (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a marker that is a link to another file exempts nothing, and a planted link cannot steer the case probe (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a hard link to a protected file is gated like the file (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a glob with '**' inside a component crosses '/' under folding too (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a fold-aware match that would backtrack too long is cut off and fails closed (AB#741)
 hook:gate-forge-landing|covered|tests/harness/gate-forge-landing.bats|REQ-635: the runtime-path spelling of the landing call is asked, not silently allowed
-hook:session-context|covered|tests/harness/gate-hooks.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
+hook:session-context|covered|tests/harness/gate-hooks-session-context.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
 
 # --- scripts/validate-config.sh gate sections

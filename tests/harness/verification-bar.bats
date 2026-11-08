@@ -16,6 +16,9 @@ setup() {
   # or a queue gate) would make the lock tests vacuous, so it is cleared.
   export VBAR_LOCK_FILE="$TMP/host-bar.lock"
   unset VBAR_LOCK_HELD VBAR_LOCK_MAX_POLLS
+  # Per-file timing is opt-in (AB#793): a VBAR_TIMING inherited from an
+  # operator's run-clean must not decide what a test's bar does.
+  unset VBAR_TIMING
   # Process groups a test started in the background (_bg); teardown kills them
   # even when an assertion failed before the test's own kill/wait (AB#883).
   BG_PGIDS=()
@@ -153,6 +156,113 @@ _isolated_bin() {
   grep -qE "! -name 'port-conformance\.bats'" "$ci"
   # no standalone harness-only step left
   ! grep -qE '^\s*- name: BATS harness tests$' "$ci"
+}
+
+# AB#793 — the parity test above matches the serial line by PREFIX, so it cannot
+# see either side drop a trailing serial file (gate-hooks-req-710-timing.bats,
+# whose REQ-710 wall-clock bounds flake under parallel load — AB#785/AB#881).
+# These extractors read each side's serial step and pool `find` exclusions as
+# SETS, with the bar as the source of truth, so ci.yml must match it exactly.
+
+# _bar_serial_files <bar> — the files the bar's serial-sensitive step runs.
+_bar_serial_files() {
+  awk '/_VBAR_TIMING_LABEL="serial-sensitive"/ { f = 1; next }
+       f && /_vbar_step_bats/ { for (i = 1; i <= NF; i++) if ($i ~ /\.bats$/) print $i; exit }' "$1" | sort
+}
+
+# _bar_pool_excludes <bar> — what the bar's pool `find`s exclude, PER find:
+# "<find root>/<name>" for each `! -name '<name>'` (the root is the find's first
+# path; an exclusion outside a find prints "<no find>/<name>"), so a name moved
+# from one find to the other no longer matches the serial set.
+# DEFERRED: AB#962 — text parser: a comment naming "find …" or a find without -print0 on its line can misattribute the root; replace with one source for the serial list.
+_bar_pool_excludes() {
+  awk '/echo "### bats requirements \(rest\) \+ harness/ { f = 1; next }
+       f && /_VBAR_TIMING_LABEL="pool"/ { exit }
+       !f { next }
+       match($0, /find [^ ]+/) { root = substr($0, RSTART + 5, RLENGTH - 5) }
+       { s = $0
+         while (match(s, /! -name '\''[^'\'']+'\''/)) {
+           print (root == "" ? "<no find>" : root) "/" substr(s, RSTART + 9, RLENGTH - 10)
+           s = substr(s, RSTART + RLENGTH)
+         } }
+       /-print0/ { root = "" }' "$1" | sort
+}
+
+# _ci_serial_files <ci.yml> — the files ci.yml's serial-sensitive step runs.
+_ci_serial_files() {
+  awk '/- name: BATS serial-sensitive/ { f = 1; next }
+       f && /run:/ { for (i = 1; i <= NF; i++) if ($i ~ /\.bats$/) print $i; exit }' "$1" | sort
+}
+
+# _ci_pool_excludes <ci.yml> — the basenames ci.yml's pool `find` excludes.
+_ci_pool_excludes() {
+  awk '/- name: BATS requirements \+ harness \(single --jobs pool\)/ { f = 1; next }
+       f && /^[[:space:]]*- name:/ { exit }
+       f' "$1" | grep -oE "! -name '[^']+'" | sed "s/^! -name '//; s/'\$//" | sort
+}
+
+# _basenames — stdin paths -> sorted basenames.
+_basenames() { sed 's|.*/||' | sort; }
+
+# _serial_parity <bar> <ci.yml> — 0 iff both sides run the SAME serial set, that
+# set holds the REQ-710 timing file, and each side's pool excludes exactly its
+# serial files: the bar's per find (each serial file excluded by the find over
+# its own directory), ci.yml's single find by basename. Prints the offending
+# sets on failure.
+_serial_parity() {
+  local bar="$1" ci="$2" bs cs bx cx
+  bs="$(_bar_serial_files "$bar")"; cs="$(_ci_serial_files "$ci")"
+  bx="$(_bar_pool_excludes "$bar")"; cx="$(_ci_pool_excludes "$ci")"
+  printf 'bar serial:\n%s\nci serial:\n%s\nbar pool excludes:\n%s\nci pool excludes:\n%s\n' \
+    "$bs" "$cs" "$bx" "$cx"
+  [ -n "$bs" ] && [ -n "$bx" ] || { echo "FAIL: could not parse the bar"; return 1; }
+  grep -qxF 'tests/harness/gate-hooks-req-710-timing.bats' <<<"$bs" \
+    || { echo "FAIL: bar serial step lacks the REQ-710 timing file"; return 1; }
+  [ "$cs" = "$bs" ] || { echo "FAIL: ci.yml serial set != bar serial set"; return 1; }
+  [ "$bx" = "$bs" ] \
+    || { echo "FAIL: bar pool excludes (per find) != bar serial files"; return 1; }
+  [ "$cx" = "$(_basenames <<<"$cs")" ] \
+    || { echo "FAIL: ci.yml pool excludes != ci.yml serial files"; return 1; }
+}
+
+@test "AB#793: ci.yml runs the bar's exact serial set (incl. REQ-710 timing) and excludes it from the pool" {
+  run _serial_parity "$BAR" "${REPO}/.github/workflows/ci.yml"
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB#793: the serial-parity check has teeth (either side dropping the REQ-710 timing file, or the bar excluding it from the wrong find, is red)" {
+  local ci="${REPO}/.github/workflows/ci.yml" t='gate-hooks-req-710-timing\.bats'
+  # Mutate SCRATCH copies only; the tracked files are never edited.
+  sed "s| tests/harness/${t}\$||" "$ci" >"$TMP/ci-serial.yml"
+  sed "s|! -name '${t}'||" "$ci" >"$TMP/ci-pool.yml"
+  sed "s| tests/harness/${t}\$||" "$BAR" >"$TMP/bar-serial.sh"
+  sed "s|! -name '${t}'||" "$BAR" >"$TMP/bar-pool.sh"
+  # The exclusion MOVED from the harness find to the requirements find: the
+  # timing file then runs serially AND in the pool, while the pooled set of
+  # excluded names is unchanged.
+  sed -e "s|! -name '${t}' -print0|-print0|" \
+      -e "s|! -name 'req-323\.bats' -print0|! -name 'req-323.bats' ! -name 'gate-hooks-req-710-timing.bats' -print0|" \
+      "$BAR" >"$TMP/bar-moved.sh"
+  # each mutation really changed its copy (else the red below would be vacuous);
+  # `run` + status, because a bare `! cmd` never fails a bats test
+  run cmp -s "$ci" "$TMP/ci-serial.yml"; [ "$status" -eq 1 ]
+  run cmp -s "$ci" "$TMP/ci-pool.yml"; [ "$status" -eq 1 ]
+  run cmp -s "$BAR" "$TMP/bar-serial.sh"; [ "$status" -eq 1 ]
+  run cmp -s "$BAR" "$TMP/bar-pool.sh"; [ "$status" -eq 1 ]
+  [ "$(_bar_pool_excludes "$TMP/bar-moved.sh" | _basenames)" = "$(_bar_pool_excludes "$BAR" | _basenames)" ]
+  grep -qF "! -name 'req-323.bats' ! -name 'gate-hooks-req-710-timing.bats' -print0" "$TMP/bar-moved.sh"
+  [ "$(grep -cF "! -name 'gate-hooks-req-710-timing.bats'" "$TMP/bar-moved.sh")" -eq 1 ]
+  run _serial_parity "$TMP/bar-moved.sh" "$ci"; [ "$status" -ne 0 ]
+  [[ "$output" == *"bar pool excludes (per find)"* ]]
+  run _serial_parity "$BAR" "$TMP/ci-serial.yml"; [ "$status" -ne 0 ]
+  [[ "$output" == *"ci.yml serial set != bar serial set"* ]]
+  run _serial_parity "$BAR" "$TMP/ci-pool.yml"; [ "$status" -ne 0 ]
+  [[ "$output" == *"ci.yml pool excludes"* ]]
+  run _serial_parity "$TMP/bar-serial.sh" "$ci"; [ "$status" -ne 0 ]
+  [[ "$output" == *"bar serial step lacks the REQ-710 timing file"* ]]
+  run _serial_parity "$TMP/bar-pool.sh" "$ci"; [ "$status" -ne 0 ]
+  [[ "$output" == *"bar pool excludes"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -1124,4 +1234,404 @@ _skip_if_root() {
   [ "$(grep -c '^CALLER-EXIT$' <<<"$output")" -eq 1 ]
   [ "$(_lock_state)" = "free" ]
   [ ! -e "$VBAR_LOCK_FILE.info" ]
+}
+
+# ---------------------------------------------------------------------------
+# AB#793 — per-file bats timing is OPT-IN and for run-clean ONLY: with
+# VBAR_TIMING=1, run-clean ends its log with one table of per-file bats test
+# time over every bats step, slowest first. Without it -- and ALWAYS under
+# `run`, the queue gate's mode, whatever VBAR_TIMING says -- the bar runs its
+# bats steps with the untimed arguments, makes no timing dir, runs no probe and
+# prints no table. The stub bats below writes the JUnit report bats-core writes
+# for `--report-formatter junit --output <dir>`, naming each file the way bats
+# does (relative to the directory of the FIRST .bats argument when inside it,
+# absolute otherwise), with times from $TMP/times. The last tests run the real
+# pinned bats.
+# ---------------------------------------------------------------------------
+
+# The serial-sensitive step's exact bats arguments with timing off.
+_SERIAL_ARGS='tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats'
+
+# _skip_unless_report_writer — skip where this host cannot write through a
+# process substitution (a sandbox denying /dev/fd/N): the bar's own probe then
+# turns timing off, so a test that expects a timed table cannot hold. Only the
+# tests that need a table use it; the timing-off and fail-open tests do not.
+_skip_unless_report_writer() {
+  { tee >(cat >/dev/null) </dev/null >/dev/null 2>&1; } 9<&- \
+    || skip "this host cannot write through a process substitution (tee >(...)), which timing needs"
+}
+
+# _timing_bin — a dir with the stub bats, a tee that logs each call and then
+# runs the real one, and a mkdir that fails for a path ending in the name in
+# $TMP/mkdir-fails (when that file exists), all prepended to the real PATH (the
+# bar needs git, python3, mktemp, awk, sort). A suite run logs its argv to
+# $TMP/bats-runs.log, the VBAR_TIMING it sees to $TMP/suite-env.log and its
+# TMPDIR's entries to $TMP/tmpdir.log, writes the report when given --output
+# (named ${BATS_REPORT_FILENAME:-report.xml}, as bats-core does), then exits 1
+# if $TMP/red-on names one of its .bats files, else 0.
+_timing_bin() {
+  mkdir -p "$TMP/timebin"
+  {
+    printf '#!/usr/bin/env bash\nSTUB_TMP=%q\nSTUB_PIN=%q\n' "$TMP" "$(_pin)"
+    cat <<'EOF'
+if [ "$1" = "--version" ]; then echo "Bats $STUB_PIN"; exit 0; fi
+echo "$*" >>"$STUB_TMP/bats-runs.log"
+echo "VBAR_TIMING=${VBAR_TIMING-<unset>}" >>"$STUB_TMP/suite-env.log"
+{ echo "-- TMPDIR during a suite run:"; ls -A "${TMPDIR:-/tmp}" 2>/dev/null; } >>"$STUB_TMP/tmpdir.log" || true
+out=""; files=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift 2; continue ;;
+    *.bats) files+=("$1") ;;
+  esac
+  shift
+done
+if [ -n "$out" ]; then
+  base="$(cd "$(dirname "${files[0]}")" && pwd)/"
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<testsuites time="0">'
+    for f in "${files[@]}"; do
+      abs="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
+      t="$(awk -v k="$(basename "$f")" '$1 == k { print $2 }' "$STUB_TMP/times")"
+      printf '<testsuite name="%s" tests="2" failures="0" errors="0" skipped="0" time="%s" timestamp="x" hostname="h">\n' \
+        "${abs#"$base"}" "${t:-0.001}"
+      printf '    <testcase classname="x" name="a" time="0" />\n</testsuite>\n'
+    done
+    echo '</testsuites>'
+  } >"$out/${BATS_REPORT_FILENAME:-report.xml}"   # as bats-core 1.13.0 names it
+fi
+for f in "${files[@]}"; do
+  if [ -f "$STUB_TMP/red-on" ] && [ "$(basename "$f")" = "$(cat "$STUB_TMP/red-on")" ]; then exit 1; fi
+done
+exit 0
+EOF
+  } >"$TMP/timebin/bats"
+  printf '#!/bin/sh\necho tee >>%q\nexec %q "$@"\n' "$TMP/tee.log" "$(command -v tee)" >"$TMP/timebin/tee"
+  printf '#!/bin/sh\nif [ -f %q ]; then for a in "$@"; do case "$a" in */"$(cat %q)") exit 1 ;; esac; done; fi\nexec %q "$@"\n' \
+    "$TMP/mkdir-fails" "$TMP/mkdir-fails" "$(command -v mkdir)" >"$TMP/timebin/mkdir"
+  chmod +x "$TMP/timebin/bats" "$TMP/timebin/tee" "$TMP/timebin/mkdir"
+  mkdir -p "$TMP/tmpd"
+  printf '%s' "$TMP/timebin"
+}
+
+# _timing_repo [<dir>] — a fake repo with one more pool file than _fake_repo,
+# the per-file times the stub reports, and one commit (run-clean clones it).
+# The serial-sensitive step's four files need not exist for the stub. "3" (no
+# fraction) and the 12.5/3/30.001 spread catch an integer-only or lexical sort.
+_timing_repo() {
+  local r="${1:-$TMP/repo}"
+  mkdir -p "$r/scripts" "$r/tests/requirements" "$r/tests/harness"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$r/scripts/lint-shell.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$r/scripts/validate-config.sh"
+  : >"$r/tests/requirements/req-1.bats"
+  : >"$r/tests/harness/h.bats"
+  : >"$r/tests/harness/slow.bats"
+  printf '%s\n' "req-286.bats 0.500" "req-323.bats 7.250" "port-conformance.bats 3" \
+    "gate-hooks-req-710-timing.bats 1.25" \
+    "req-1.bats 12.5" "h.bats 0.900" "slow.bats 30.001" >"$TMP/times"
+  _timing_commit "$r"
+  (cd "$r" && pwd -P)
+}
+
+# _timing_commit <repo> — (re)commit everything in <repo>.
+_timing_commit() {
+  [ -d "$1/.git" ] || git -C "$1" init -q
+  git -C "$1" config user.email t@e.test
+  git -C "$1" config user.name Tester
+  git -C "$1" config commit.gpgsign false
+  git -C "$1" add -A
+  git -C "$1" commit -q -m "fixture" >/dev/null
+}
+
+# The table those times must produce: both steps' files in ONE table, repo-
+# relative, slowest first, then the total -- and NOTHING after it.
+_expected_table() {
+  cat <<'EOF'
+### bats timing: per-file test time, slowest first (AB#793) ###
+# sum of each file's test durations (bats --timing); setup_file/teardown_file not included
+   seconds  tests  file
+    30.001      2  tests/harness/slow.bats
+    12.500      2  tests/requirements/req-1.bats
+     7.250      2  tests/requirements/req-323.bats
+     3.000      2  tests/harness/port-conformance.bats
+     1.250      2  tests/harness/gate-hooks-req-710-timing.bats
+     0.900      2  tests/harness/h.bats
+     0.500      2  tests/requirements/req-286.bats
+    55.401     14  TOTAL (7 files)
+EOF
+}
+
+# The table when the pool step (2) ran untimed: step 1's files only, a PARTIAL
+# note naming step 2, and a PARTIAL SUM in place of the TOTAL. (A function, not
+# a heredoc inside $(...): bash 3.2 mis-parses the quote in "file's" there.)
+_expected_partial_table() {
+  cat <<'EOF'
+### bats timing: per-file test time, slowest first (AB#793) ###
+# sum of each file's test durations (bats --timing); setup_file/teardown_file not included
+# PARTIAL: no timing from bats step(s) 2 (pool); their files are NOT below, and there is no TOTAL
+   seconds  tests  file
+     7.250      2  tests/requirements/req-323.bats
+     3.000      2  tests/harness/port-conformance.bats
+     1.250      2  tests/harness/gate-hooks-req-710-timing.bats
+     0.500      2  tests/requirements/req-286.bats
+    12.000      8  PARTIAL SUM (4 timed files; NOT the bar total)
+EOF
+}
+
+# _table_of <text> — the bar log from the timing header to its END.
+_table_of() {
+  sed -n '/^### bats timing: per-file test time, slowest first (AB#793) ###$/,$p' <<<"$1"
+}
+
+# _assert_table <bar-output> <want> — the log ends with exactly <want>.
+_assert_table() {
+  local got
+  got="$(_table_of "$1")"
+  [ "$got" = "$2" ] || { printf 'timing table mismatch\n--- want\n%s\n--- got\n%s\n' "$2" "$got"; return 1; }
+}
+
+# _assert_untimed_bar — the bar ran exactly as with timing off: two bats steps
+# with the untimed arguments (the serial step's verbatim, the pool's the
+# host's --jobs args and RELATIVE .bats paths), no --timing/--report-formatter/
+# --output anywhere, no timing dir while the suites ran, no probe, no table.
+_assert_untimed_bar() {
+  local out="$1" bin="$2" par line2 rest files
+  [ "$(awk 'END {print NR}' "$TMP/bats-runs.log")" -eq 2 ]
+  [ "$(sed -n 1p "$TMP/bats-runs.log")" = "$_SERIAL_ARGS" ]
+  line2="$(sed -n 2p "$TMP/bats-runs.log")"
+  par="$(env PATH="$bin:$PATH" bash "$BAR" bats-jobs-args | tr -d '\n')"
+  rest="$line2"
+  if [ -n "$par" ]; then
+    [[ "$line2" == "$par "* ]] || { echo "pool args do not start with '$par': $line2"; return 1; }
+    rest="${line2#"$par "}"
+  fi
+  files="$(tr ' ' '\n' <<<"$rest" | LC_ALL=C sort | tr '\n' ' ')"
+  [ "$files" = "tests/harness/h.bats tests/harness/slow.bats tests/requirements/req-1.bats " ] \
+    || { echo "pool files: [$files]"; return 1; }
+  [ -z "$(grep -E -- '--timing|--report-formatter|--output' "$TMP/bats-runs.log" || true)" ]
+  [ -s "$TMP/tmpdir.log" ]
+  [ -z "$(grep -F 'vbar-timing.' "$TMP/tmpdir.log" || true)" ]
+  [ ! -e "$TMP/tee.log" ]
+  [[ "$out" != *"### bats timing:"* ]]
+  [[ "$out" != *"VBAR_TIMING"* ]]
+}
+
+@test "AB#793: run-clean with VBAR_TIMING=1 ends its log with one per-file timing table over both bats steps, slowest first" {
+  _skip_unless_report_writer
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### clean-clone: ambient core.hooksPath neutralised"* ]]
+  # Both bats steps were timed, each into its own report, with every .bats
+  # argument absolute (inside the clean clone, not the source repo).
+  [ "$(grep -c -- '^--timing --report-formatter junit --output ' "$TMP/bats-runs.log")" -eq 2 ]
+  [ -z "$(tr ' ' '\n' <"$TMP/bats-runs.log" | grep -E '\.bats$' | grep -v '^/' || true)" ]
+  [ -z "$(grep -F -- "$repo/" "$TMP/bats-runs.log" || true)" ]
+  _assert_table "$output" "$(_expected_table)"
+  # The verdict comes first; the table is the log's last section.
+  [[ "$output" == *"### BAR GREEN ###"*"### bats timing:"* ]]
+}
+
+@test "AB#793: run-clean without VBAR_TIMING runs bats untimed, makes no timing dir, runs no probe and prints no table" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  run env -u VBAR_TIMING PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  _assert_untimed_bar "$output" "$bin"
+  # Only the exact value 1 turns it on.
+  rm -f "$TMP/bats-runs.log" "$TMP/tmpdir.log"
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=yes bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  _assert_untimed_bar "$output" "$bin"
+}
+
+@test "AB#793: run ignores VBAR_TIMING=1 -- bats runs untimed, no timing dir, no probe, no table" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  _assert_untimed_bar "$output" "$bin"
+}
+
+@test "AB#793: the queue gate's tracked invocation (scripts/queue-gate.json) ignores VBAR_TIMING=1 -- untimed, no table" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  gate="$(jq -r '.gate' "${REPO}/scripts/queue-gate.json")"
+  [ -n "$gate" ]
+  # As the queue runs it: cwd in the tree under test, the bar from the trusted
+  # worktree named by FORGE_QUEUE_REPO, the gate string run by `bash -c` --
+  # here with VBAR_TIMING=1 handed through, as FORGE_QUEUE_GATE_ENV could.
+  run bash -c 'cd "$1" && shift && exec env "$@"' _ "$repo" \
+    FORGE_QUEUE_REPO="$REPO" PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash -c "$gate"
+  echo "gate=$gate status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  _assert_untimed_bar "$output" "$bin"
+}
+
+@test "AB#793: with VBAR_TIMING=1 a red bats step still ends the log with the table of what ran, and run-clean exits 1" {
+  _skip_unless_report_writer
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  echo "slow.bats" >"$TMP/red-on"     # the pool step fails
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"step failed (exit 1)"* ]]
+  [[ "$output" != *"### BAR GREEN ###"* ]]
+  want="$(_expected_table | sed '2a\
+# the bar stopped at a failed step; any bats step after it did not run')"
+  _assert_table "$output" "$want"
+}
+
+@test "AB#793: with VBAR_TIMING=1 a red serial step leaves the pool unrun, and the table is PARTIAL naming it, with no TOTAL" {
+  _skip_unless_report_writer
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  echo "req-323.bats" >"$TMP/red-on"   # the serial step (1) fails; the pool (2) never runs
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 1 ]
+  [ "$(awk 'END {print NR}' "$TMP/bats-runs.log")" -eq 1 ]
+  want="$(_expected_partial_table | sed 's/step(s) 2 (pool);/step(s) 2 (pool; never ran);/' | sed '3a\
+# the bar stopped at a failed step; any bats step after it did not run')"
+  _assert_table "$output" "$want"
+  [ -z "$(_table_of "$output" | grep -F 'TOTAL (' || true)" ]
+}
+
+@test "AB#793: with VBAR_TIMING=1 an inherited BATS_REPORT_FILENAME does not hide the reports -- the table is still full" {
+  _skip_unless_report_writer
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  # bats-core names its report after an inherited BATS_REPORT_FILENAME; the bar
+  # reads report.xml, so it must not hand an operator's value to its timed bats.
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" BATS_REPORT_FILENAME=junit.xml VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '^--timing --report-formatter junit --output ' "$TMP/bats-runs.log")" -eq 2 ]
+  _assert_table "$output" "$(_expected_table)"
+}
+
+@test "AB#793: no suite inherits VBAR_TIMING -- run and the queue gate drop it unread, run-clean after reading it" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  # The stub bats logs the VBAR_TIMING each suite run sees: a nested bar a test
+  # starts would see the same environment.
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run "$repo"
+  echo "run: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  gate="$(jq -r '.gate' "${REPO}/scripts/queue-gate.json")"
+  [ -n "$gate" ]
+  run bash -c 'cd "$1" && shift && exec env "$@"' _ "$repo" \
+    FORGE_QUEUE_REPO="$REPO" PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash -c "$gate"
+  echo "gate: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  # run-clean reads it first (timed or, where the report writer cannot work,
+  # untimed: either way both suites run).
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "run-clean: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  echo "suite env:"; cat "$TMP/suite-env.log"
+  [ "$(awk 'END {print NR}' "$TMP/suite-env.log")" -eq 6 ]
+  [ -z "$(grep -vxF 'VBAR_TIMING=<unset>' "$TMP/suite-env.log" || true)" ]
+}
+
+@test "AB#793: with VBAR_TIMING=1 where the report writer cannot work, the bar warns, runs every step untimed and green, and the table is PARTIAL with no TOTAL" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  # A host that cannot write through a process substitution (a sandbox denying
+  # /dev/fd/N): bats' own report writer, `tee >(...)`, would exit 1 there.
+  printf '#!/bin/sh\nexit 1\n' >"$bin/tee"
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  [[ "$output" == *"WARNING: VBAR_TIMING=1: this host cannot write through a process substitution"*"every bats step runs untimed"* ]]
+  # Both suites still ran, with the untimed arguments.
+  [ "$(awk 'END {print NR}' "$TMP/bats-runs.log")" -eq 2 ]
+  [ "$(sed -n 1p "$TMP/bats-runs.log")" = "$_SERIAL_ARGS" ]
+  [ -z "$(grep -E -- '--timing|--report-formatter|--output' "$TMP/bats-runs.log" || true)" ]
+  # The table says what it is missing, and claims no total.
+  table="$(_table_of "$output")"
+  echo "table:"; echo "$table"
+  grep -qxF '# PARTIAL: no timing from bats step(s) 1 (serial-sensitive), 2 (pool); their files are NOT below, and there is no TOTAL' <<<"$table"
+  [ -z "$(grep -F 'TOTAL (' <<<"$table" || true)" ]
+  [ "$(tail -n 1 <<<"$table")" = "     0.000      0  PARTIAL SUM (0 timed files; NOT the bar total)" ]
+}
+
+@test "AB#793: with VBAR_TIMING=1 a step whose report dir cannot be made runs untimed, and the table names it as PARTIAL" {
+  _skip_unless_report_writer
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  echo "step-2" >"$TMP/mkdir-fails"   # the pool step gets no report dir
+  run env PATH="$bin:$PATH" TMPDIR="$TMP/tmpd" VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARNING: VBAR_TIMING=1: could not create the timing report dir for bats step 2 (pool); it runs untimed"* ]]
+  # Step 1 timed; step 2 ran with the untimed arguments.
+  [[ "$(sed -n 1p "$TMP/bats-runs.log")" == "--timing --report-formatter junit --output "* ]]
+  [ -z "$(sed -n 2p "$TMP/bats-runs.log" | grep -E -- '--timing|--report-formatter|--output' || true)" ]
+  _assert_table "$output" "$(_expected_partial_table)"
+}
+
+# DEFERRED: AB#881 — the count pin is >=1 and only literal _timed_hook callers are found; revisit when the bounds are load-robust.
+@test "AB#793: the REQ-710 wall-clock-bound tests run in the bar's serial step, out of the --jobs pool (AB#785)" {
+  local serial excl f n=0
+  # The serial step names the file, and the pool's HARNESS find (not the
+  # requirements one) excludes it.
+  grep -qE '_vbar_step_bats tests/requirements/req-286\.bats tests/requirements/req-323\.bats tests/harness/port-conformance\.bats tests/harness/gate-hooks-req-710-timing\.bats$' "$BAR"
+  serial="$(_bar_serial_files "$BAR")"; excl="$(_bar_pool_excludes "$BAR")"
+  grep -qxF 'tests/harness/gate-hooks-req-710-timing.bats' <<<"$excl"
+  [ "$(grep -c '^@test ' "${REPO}/tests/harness/gate-hooks-req-710-timing.bats")" -ge 1 ]
+  # Every gate-hooks .bats file that calls the _timed_hook helper (the REQ-710
+  # timing tests) is in the serial set. Only that helper is checked: other
+  # wall-clock reads in gate-hooks files (SECONDS) are AB#881's to make robust.
+  for f in $(grep -l '_timed_hook' "${REPO}"/tests/harness/gate-hooks*.bats); do
+    n=$((n + 1))
+    grep -qxF "tests/harness/${f##*/}" <<<"$serial" || { echo "not serial: $f"; return 1; }
+  done
+  [ "$n" -ge 1 ]
+}
+
+@test "AB#793: with the real pinned bats, run-clean VBAR_TIMING=1 puts every file in the table, repo-relative, the slow one first" {
+  [ "$(bats --version 2>/dev/null)" = "Bats $(_pin)" ] || skip "the bar requires the pinned bats on PATH"
+  _skip_unless_report_writer
+  repo="$(_timing_repo)"   # lint/validate stubs; the real test files below
+  quick='@test "quick" {\n  true\n}\n'
+  printf "$quick" >"$repo/tests/requirements/req-286.bats"
+  printf "$quick" >"$repo/tests/requirements/req-323.bats"
+  printf "$quick" >"$repo/tests/harness/port-conformance.bats"
+  printf "$quick" >"$repo/tests/harness/gate-hooks-req-710-timing.bats"
+  printf "$quick" >"$repo/tests/requirements/req-1.bats"
+  printf "$quick" >"$repo/tests/harness/h.bats"
+  printf '@test "slow" {\n  sleep 1.5\n}\n' >"$repo/tests/harness/slow.bats"
+  _timing_commit "$repo"
+  # An operator's BATS_REPORT_FILENAME, which the real bats honours, must not
+  # hide the reports from the bar.
+  run env BATS_REPORT_FILENAME=junit.xml VBAR_TIMING=1 bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  table="$(_table_of "$output")"
+  [ -n "$table" ]
+  # Rows: everything after the column header except the TOTAL line.
+  rows="$(sed -n '/^   seconds  tests  file$/,$p' <<<"$table" | sed '1d;$d')"
+  echo "rows:"; echo "$rows"
+  [ "$(awk 'END {print NR}' <<<"$rows")" -eq 7 ]
+  [ "$(awk 'NR == 1 {print $3}' <<<"$rows")" = "tests/harness/slow.bats" ]
+  awk 'NR == 1 { exit !($1 >= 1.4 && $2 == 1) }' <<<"$rows"
+  for f in tests/requirements/req-286.bats tests/requirements/req-323.bats \
+           tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats \
+           tests/requirements/req-1.bats tests/harness/h.bats; do
+    grep -qE "^ +[0-9]+\.[0-9]{3} +1  ${f}\$" <<<"$rows" || { echo "no row for $f"; return 1; }
+  done
+  [[ "$(tail -n 1 <<<"$table")" == *"  TOTAL (7 files)" ]]
+  [ -z "$(grep -F 'PARTIAL' <<<"$table" || true)" ]
 }
