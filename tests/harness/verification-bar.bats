@@ -1125,3 +1125,206 @@ _skip_if_root() {
   [ "$(_lock_state)" = "free" ]
   [ ! -e "$VBAR_LOCK_FILE.info" ]
 }
+
+# ---------------------------------------------------------------------------
+# AB#793 — the bar profiles itself: in BOTH modes (run-clean, and the queue
+# gate's tracked invocation) its log ends with one table of per-file bats test
+# time over every bats step, slowest first. The stub bats below writes the
+# JUnit report bats-core writes for `--report-formatter junit --output <dir>`,
+# naming each file the way bats does (relative to the directory of the FIRST
+# .bats argument when inside it, absolute otherwise), with times from
+# $TMP/times. The last test runs the real pinned bats.
+# ---------------------------------------------------------------------------
+
+# _timing_bin — a dir with ONLY the stub bats, prepended to the real PATH (the
+# timing code needs mktemp, tee, awk, sort). A suite run logs its argv to
+# $TMP/bats-runs.log, writes the report when given --output, then exits 1 if
+# $TMP/red-on names one of its .bats files, else 0.
+_timing_bin() {
+  mkdir -p "$TMP/timebin"
+  {
+    printf '#!/usr/bin/env bash\nSTUB_TMP=%q\nSTUB_PIN=%q\n' "$TMP" "$(_pin)"
+    cat <<'EOF'
+if [ "$1" = "--version" ]; then echo "Bats $STUB_PIN"; exit 0; fi
+echo "$*" >>"$STUB_TMP/bats-runs.log"
+out=""; files=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift 2; continue ;;
+    *.bats) files+=("$1") ;;
+  esac
+  shift
+done
+if [ -n "$out" ]; then
+  base="$(cd "$(dirname "${files[0]}")" && pwd)/"
+  {
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<testsuites time="0">'
+    for f in "${files[@]}"; do
+      abs="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
+      t="$(awk -v k="$(basename "$f")" '$1 == k { print $2 }' "$STUB_TMP/times")"
+      printf '<testsuite name="%s" tests="2" failures="0" errors="0" skipped="0" time="%s" timestamp="x" hostname="h">\n' \
+        "${abs#"$base"}" "${t:-0.001}"
+      printf '    <testcase classname="x" name="a" time="0" />\n</testsuite>\n'
+    done
+    echo '</testsuites>'
+  } >"$out/report.xml"
+fi
+for f in "${files[@]}"; do
+  if [ -f "$STUB_TMP/red-on" ] && [ "$(basename "$f")" = "$(cat "$STUB_TMP/red-on")" ]; then exit 1; fi
+done
+exit 0
+EOF
+  } >"$TMP/timebin/bats"
+  chmod +x "$TMP/timebin/bats"
+  printf '%s' "$TMP/timebin"
+}
+
+# _timing_repo [<dir>] — a fake repo with one more pool file than _fake_repo, and
+# the per-file times the stub reports. The serial-sensitive step's three files
+# (req-286, req-323, port-conformance) need not exist for the stub. "3" (no
+# fraction) and the 12.5/3/30.001 spread catch an integer-only or lexical sort.
+_timing_repo() {
+  local r="${1:-$TMP/repo}"
+  mkdir -p "$r/scripts" "$r/tests/requirements" "$r/tests/harness"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$r/scripts/lint-shell.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$r/scripts/validate-config.sh"
+  : >"$r/tests/requirements/req-1.bats"
+  : >"$r/tests/harness/h.bats"
+  : >"$r/tests/harness/slow.bats"
+  printf '%s\n' "req-286.bats 0.500" "req-323.bats 7.250" "port-conformance.bats 3" \
+    "req-1.bats 12.5" "h.bats 0.900" "slow.bats 30.001" >"$TMP/times"
+  (cd "$r" && pwd -P)
+}
+
+# The table those times must produce: both steps' files in ONE table, repo-
+# relative, slowest first, then the total -- and NOTHING after it.
+_expected_table() {
+  cat <<'EOF'
+### bats timing: per-file test time, slowest first (AB#793) ###
+# sum of each file's test durations (bats --timing); setup_file/teardown_file not included
+   seconds  tests  file
+    30.001      2  tests/harness/slow.bats
+    12.500      2  tests/requirements/req-1.bats
+     7.250      2  tests/requirements/req-323.bats
+     3.000      2  tests/harness/port-conformance.bats
+     0.900      2  tests/harness/h.bats
+     0.500      2  tests/requirements/req-286.bats
+    54.151     12  TOTAL (6 files)
+EOF
+}
+
+# _table_of <text> — the bar log from the timing header to its END.
+_table_of() {
+  sed -n '/^### bats timing: per-file test time, slowest first (AB#793) ###$/,$p' <<<"$1"
+}
+
+# _assert_expected_table <bar-output> — the log ends with exactly _expected_table.
+_assert_expected_table() {
+  local got want
+  got="$(_table_of "$1")"
+  want="$(_expected_table)"
+  [ "$got" = "$want" ] || { printf 'timing table mismatch\n--- want\n%s\n--- got\n%s\n' "$want" "$got"; return 1; }
+}
+
+@test "AB#793: run ends its log with one per-file timing table over both bats steps, slowest first" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  # Both bats steps were timed, each into its own report.
+  [ "$(grep -c -- '--timing --report-formatter junit --output ' "$TMP/bats-runs.log")" -eq 2 ]
+  _assert_expected_table "$output"
+  # The verdict comes first; the table is the log's last section.
+  [[ "$output" == *"### BAR GREEN ###"*"### bats timing:"* ]]
+}
+
+@test "AB#793: the queue gate's tracked invocation (scripts/queue-gate.json) ends its log with the same table" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  gate="$(jq -r '.gate' "${REPO}/scripts/queue-gate.json")"
+  [ -n "$gate" ]
+  # As the queue runs it: cwd in the tree under test, the bar from the trusted
+  # worktree named by FORGE_QUEUE_REPO, the gate string run by `bash -c`.
+  run bash -c 'cd "$1" && shift && exec env "$@"' _ "$repo" \
+    FORGE_QUEUE_REPO="$REPO" PATH="$bin:$PATH" bash -c "$gate"
+  echo "gate=$gate status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  _assert_expected_table "$output"
+}
+
+@test "AB#793: run-clean ends its log with the same table, naming files inside its clean clone repo-relative" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  git -C "$repo" init -q
+  git -C "$repo" config user.email t@e.test
+  git -C "$repo" config user.name Tester
+  git -C "$repo" config commit.gpgsign false
+  git -C "$repo" add -A
+  git -C "$repo" commit -q -m init
+  run env PATH="$bin:$PATH" bash "$BAR" run-clean "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### clean-clone: ambient core.hooksPath neutralised"* ]]
+  _assert_expected_table "$output"
+}
+
+@test "AB#793: a red bats step still ends the log with the table of what ran, and the bar still exits 1" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  echo "slow.bats" >"$TMP/red-on"     # the pool step fails
+  run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"step failed (exit 1)"* ]]
+  [[ "$output" != *"### BAR GREEN ###"* ]]
+  _assert_expected_table "$output"
+}
+
+@test "AB#793: timing fails OPEN -- where bats' report writer cannot work the bar warns and runs green, untimed" {
+  bin="$(_timing_bin)"
+  repo="$(_timing_repo)"
+  # A host that cannot write through a process substitution (a sandbox denying
+  # /dev/fd/N): bats' own report writer, `tee >(...)`, would exit 1 there.
+  printf '#!/bin/sh\nexit 1\n' >"$bin/tee"
+  chmod +x "$bin/tee"
+  run env PATH="$bin:$PATH" bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"### BAR GREEN ###"* ]]
+  [[ "$output" == *"WARNING: this host cannot write through a process substitution"*"running without the per-file timing table"* ]]
+  [[ "$output" != *"### bats timing:"* ]]
+  # Both suites still ran, plain.
+  [ "$(awk 'END {print NR}' "$TMP/bats-runs.log")" -eq 2 ]
+  [ -z "$(grep -F -- '--report-formatter' "$TMP/bats-runs.log" || true)" ]
+}
+
+@test "AB#793: with the real pinned bats, every file is in the table, repo-relative, the slow one first" {
+  [ "$(bats --version 2>/dev/null)" = "Bats $(_pin)" ] || skip "the bar requires the pinned bats on PATH"
+  repo="$(_timing_repo)"
+  quick='@test "quick" {\n  true\n}\n'
+  printf "$quick" >"$repo/tests/requirements/req-286.bats"
+  printf "$quick" >"$repo/tests/requirements/req-323.bats"
+  printf "$quick" >"$repo/tests/harness/port-conformance.bats"
+  printf "$quick" >"$repo/tests/requirements/req-1.bats"
+  printf "$quick" >"$repo/tests/harness/h.bats"
+  printf '@test "slow" {\n  sleep 1.5\n}\n' >"$repo/tests/harness/slow.bats"
+  run bash "$BAR" run "$repo"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  table="$(_table_of "$output")"
+  [ -n "$table" ]
+  # Rows: everything after the column header except the TOTAL line.
+  rows="$(sed -n '/^   seconds  tests  file$/,$p' <<<"$table" | sed '1d;$d')"
+  echo "rows:"; echo "$rows"
+  [ "$(awk 'END {print NR}' <<<"$rows")" -eq 6 ]
+  [ "$(awk 'NR == 1 {print $3}' <<<"$rows")" = "tests/harness/slow.bats" ]
+  awk 'NR == 1 { exit !($1 >= 1.4 && $2 == 1) }' <<<"$rows"
+  for f in tests/requirements/req-286.bats tests/requirements/req-323.bats \
+           tests/harness/port-conformance.bats tests/requirements/req-1.bats tests/harness/h.bats; do
+    grep -qE "^ +[0-9]+\.[0-9]{3} +1  ${f}\$" <<<"$rows" || { echo "no row for $f"; return 1; }
+  done
+  [[ "$(tail -n 1 <<<"$table")" == *"  TOTAL (6 files)" ]]
+}
