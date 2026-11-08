@@ -174,6 +174,7 @@ _bar_serial_files() {
 # "<find root>/<name>" for each `! -name '<name>'` (the root is the find's first
 # path; an exclusion outside a find prints "<no find>/<name>"), so a name moved
 # from one find to the other no longer matches the serial set.
+# DEFERRED: AB#962 — text parser: a comment naming "find …" or a find without -print0 on its line can misattribute the root; replace with one source for the serial list.
 _bar_pool_excludes() {
   awk '/echo "### bats requirements \(rest\) \+ harness/ { f = 1; next }
        f && /_VBAR_TIMING_LABEL="pool"/ { exit }
@@ -1581,6 +1582,7 @@ _assert_untimed_bar() {
   _assert_table "$output" "$(_expected_partial_table)"
 }
 
+# DEFERRED: AB#881 — the count pin is >=1 and only literal _timed_hook callers are found; revisit when the bounds are load-robust.
 @test "AB#793: the REQ-710 wall-clock-bound tests run in the bar's serial step, out of the --jobs pool (AB#785)" {
   local serial excl f n=0
   # The serial step names the file, and the pool's HARNESS find (not the

@@ -177,9 +177,10 @@ _vbar_step() {
 # `run` -- the queue gate's mode (scripts/queue-gate.json) -- never reads the
 # variable, so nothing the queue passes through can turn it on. While it is
 # off (the default) the bar does exactly what it did before AB#793: the same
-# bats command lines, no probe, no temp dir, no table. Every mode unsets the
-# variable before anything else runs (run-clean after reading it), so no suite
-# the bar runs, and no bar a suite starts, inherits it.
+# bats command lines, no probe, no temp dir, no table. Every other mode unsets
+# the variable before anything else runs; run-clean reads and unsets it right
+# after _vbar_assert_bats_version (so `bats --version` still sees it). Either
+# way no suite the bar runs, and no bar a suite starts, inherits it.
 #
 # ON: each bats step (_vbar_step_bats) runs bats-core with its own JUnit report
 # (`--timing --report-formatter junit --output <dir>`, which also turns on
@@ -851,6 +852,7 @@ _vbar_run_suites() {
   echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
   # The two bats steps' labels, in order: a step the table never saw run is
   # named as such (timing only; nothing else reads this).
+  # DEFERRED: AB#961 — the plan is hand-kept apart from the _vbar_step_bats calls; a red lint/validate step prints no table.
   _VBAR_TIMING_PLAN="serial-sensitive pool"
   _VBAR_TIMING_LABEL="serial-sensitive"
   _vbar_step_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats

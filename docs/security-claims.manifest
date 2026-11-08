@@ -140,9 +140,13 @@
 # --- Permissions (R4, REQ-378): the denylist ships, but the section documents
 # literal-prefix matching, fail-open hooks, bypass mode and five DEFERRED items,
 # and deny-by-default itself is aspirational (AB#572) — partial. The section's
-# integrate-gate work bound (16 KB cap, linear loops, deadline) is evidenced by
-# gate-hooks-req-710-timing.bats; the guard-default-branch limits it documents
-# (token parse, the NAME lookup) by gate-hooks-req-480.bats and -req-871.bats.
+# integrate-gate work bound (16 KB cap, linear loops) is evidenced by
+# gate-hooks-req-710-timing.bats, which shows only that the hook finishes within
+# a bound; the deadline itself is evidenced only by the mechanism file
+# (home/hooks/gate-runtime-currency.sh).
+# DEFERRED: AB#963 — no test drives the deadline-deny path.
+# The section's guard-default-branch limits (token parse, the NAME lookup) are
+# evidenced by gate-hooks-req-480.bats and -req-871.bats.
 permissions-denylist|partial|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-710.bats tests/harness/gate-hooks-req-710-timing.bats tests/harness/gate-hooks-req-711.bats tests/harness/gate-hooks-req-871.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh section:Shipped settings (home/settings.base.json)
 
 # --- Sandboxing (REQ-380): the block ships, and gate-hooks-req-711.bats asserts
