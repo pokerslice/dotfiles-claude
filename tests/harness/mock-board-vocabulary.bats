@@ -388,7 +388,6 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   export MOCK_BOARD_STATE="$dir/board.json"
   legacy_board "$MOCK_BOARD_STATE"
   local sum; sum="$(cksum <"$MOCK_BOARD_STATE")"
-  chmod 555 "$dir"   # the file stays writable (LIVE mode); the directory cannot take a lock
 
   # "At once" is pinned structurally, not by a clock: a PATH-stubbed mkdir and
   # sleep log every lock attempt (mkdir of the .lock directory) and every sleep
@@ -403,6 +402,11 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   # work. Measured: ~1.3 s of CPU each; the round-1 spin ~10.6 s (8x). The
   # wall-clock check is only a post-hoc elapsed assertion, read after the reads
   # return: it is not a kill timer. A sample that already fails is not repeated.
+  # DEFERRED: AB#964 — the stubs see only a mkdir whose last argument ends in
+  # .lock and a sleep found on PATH: a spin through another path (a stale-lock
+  # mv, a lock under another name) or a wait they miss (read -t, an absolute
+  # /bin/sleep) goes uncounted; and the least of two unlockable reads against
+  # one locked read leans the CPU ratio toward passing.
   local stub="${BATS_TEST_TMPDIR}/count" log="${BATS_TEST_TMPDIR}/calls" real_mkdir real_sleep
   real_mkdir="$(command -v mkdir)"; real_sleep="$(command -v sleep)"
   mkdir -p "$stub"
@@ -420,6 +424,10 @@ SH
 
   local start=$SECONDS took ms rc=0 n=0 i ro_ms="" rw_ms bad=""
   local -a locks=() sleeps=()
+  # Made unwritable only here, just before the reads, and writable again right
+  # after them: a failure between the two would leave a directory the test
+  # tmpdir cannot remove.
+  chmod 555 "$dir"   # the file stays writable (LIVE mode); the directory cannot take a lock
   for i in 1 2; do
     : >"$log"
     cpu_ms_try ms rc /dev/null read_board "${BATS_TEST_TMPDIR}/ro.$i.err" "$stub"
