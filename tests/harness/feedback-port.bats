@@ -2815,34 +2815,17 @@ worst_case() {
   esac
 }
 
-# cpu_ms <command> [args...] — the CPU milliseconds (user + system, of the shell
-# and of every child it waited for) the command takes, from the `times` builtin
-# in a fresh subshell, whose counters start at zero. CPU time, not wall time: a
-# parallel run slows the clock, not the work.
-cpu_ms() {
-  ( "$@" >/dev/null && times ) >"${T}/cpu-times" || return 1
-  awk '{ for (i = 1; i <= NF; i++) { f = $i; gsub(/,/, ".", f); split(f, p, "m"); sub(/s$/, "", p[2]); t += p[1] * 60 + p[2] } }
-       END { printf "%d\n", t * 1000 }' "${T}/cpu-times"
-}
-
-# scales_linearly <label> <fn> <half-text> <full-text> — 0 when doubling the
-# text at most about doubles <fn>'s CPU time (below 3x; quadratic work grows
-# 4x). Up to three tries, so one noisy pair cannot fail it; a superlinear rule
-# fails every one.
-scales_linearly() {
-  local try a b
-  for try in 1 2 3; do
-    a="$(cpu_ms "$2" "$3")" || return 1
-    b="$(cpu_ms "$2" "$4")" || return 1
-    echo "# $1: ${a} -> ${b} ms CPU (try ${try})" >&3
-    [ $((b * 100)) -lt $((a * 300)) ] && return 0
-  done
-  echo "$1: CPU time grew ${a} -> ${b} ms when the text doubled: superlinear"
-  return 1
-}
+# cpu_ms <out> <command> [args...] — the CPU milliseconds the command takes (not
+# wall time: a parallel run slows the clock, not the work); scales_linearly
+# <label> <fn> <half-text> <full-text> — 0 when doubling the text at most about
+# doubles <fn>'s CPU time (below 3x; quadratic work grows 4x), up to three tries.
+# Both are the shared helper, and both fail loudly when the subject fails.
+# Sanitize is held to the ratio; redact, too cheap per run for a ratio, to a
+# CPU ceiling at the raw cap (see the test).
+load '../lib/cpu-time'
 
 # @verifies REQ-652: no input up to the raw cap can stall the port.
-@test "feedback port: the text rules are bounded: every worst case scales linearly in CPU time up to the raw cap, and the most matches stay bounded" {
+@test "feedback port: the text rules are bounded: every worst case sanitizes in CPU time linear up to the raw cap, and redacts there under a CPU ceiling, the most matches included" {
   # shellcheck source=/dev/null
   source "${FB}/lib.sh"
   n="$FEEDBACK_RAW_MAX"
@@ -2852,16 +2835,33 @@ scales_linearly() {
     worst_case "$w" "$n" >"${T}/w-full"
     half="$(cat "${T}/w-half")"
     full="$(cat "${T}/w-full")"
+    # Sanitize's half runs cost 112-298 ms of CPU (jq 1.6 and 1.7.1 alike):
+    # well over the helper's 10 ms floor, so the ratio is readable.
     scales_linearly "${w}: sanitize" _fb_sanitize_text "$half" "$full"
+    # DEFERRED: AB#964 — both branches repeat one measure/echo/ceiling block; only the limit differs.
     if [ "$w" = "urlcreds" ]; then
       # One match per 8 bytes, the most any text can have. jq 1.6's
       # match(...; "g") and the rebuild each cost O(text x matches) here, so
       # this one is NOT linear; it is bounded because the text is (the raw cap).
-      c="$(cpu_ms _fb_redact_json "$full")"
+      c="$(cpu_ms /dev/null _fb_redact_json "$full")"
       echo "# ${w}: redact ${c} ms CPU at the raw cap (bounded by the cap, not linear)" >&3
       [ "$c" -lt 5000 ] || { echo "${w}: redacting at the raw cap took ${c} ms CPU"; false; }
     else
-      scales_linearly "${w}: redact" _fb_redact_json "$half" "$full"
+      # DEFERRED: AB#966 — docs/feedback-port.md and scripts/feedback/text.jq still say redact scales linearly.
+      # DEFERRED: AB#964 — one fixed ceiling, one try: host-speed dependent, blind to mild superlinearity.
+      # No ratio for redact: its whole run is mostly jq start-up, too little
+      # size-dependent work to divide. Measured at the raw cap (half -> full):
+      # jq 1.6 20-24 -> 21-26 ms; jq 1.7.1 (CI's ubuntu-24.04 jq) 5-9 -> 8-13 ms,
+      # under the 10 ms floor scales_linearly needs. So the full run is held to
+      # a CPU ceiling instead, as urlcreds is: 500 ms is about 20x the slowest
+      # linear run (26 ms) and 10x under a quadratic rule -- dropping the
+      # generic-secret rule's look-behind, so it rescans the run from every
+      # offset, costs 5.2-5.3 s (jq 1.6) and 8.6-8.8 s (jq 1.7.1) on 'letters'
+      # and 'scheme' -- and under urlcreds' O(text x matches) 640-680 ms, so a
+      # rule that grew that costly on one of these texts fails too.
+      c="$(cpu_ms /dev/null _fb_redact_json "$full")"
+      echo "# ${w}: redact ${c} ms CPU at the raw cap" >&3
+      [ "$c" -lt 500 ] || { echo "${w}: redacting at the raw cap took ${c} ms CPU, over the 500 ms ceiling (a linear rule costs 8-26 ms here)"; false; }
     fi
   done
 }
