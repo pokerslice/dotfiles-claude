@@ -134,24 +134,16 @@ long_plan() {
     printf '#### Verify\n`x`\n'; } >"$1"
 }
 
-# cpu_ms <out> <command> [args...] -- the CPU milliseconds (user + system, of the
-# shell and of every child it waited for) the command takes, from the `times`
-# builtin in a fresh subshell, whose counters start at zero; the command's stdout
-# goes to <out>. CPU time, not wall time: a loaded machine slows the clock, not
-# the work (the tests/harness/feedback-port.bats cpu_ms precedent). A command that
-# fails returns its own exit status and prints nothing.
-# DEFERRED: AB#878 — shared cpu_ms helper, other SECONDS bounds (CR5, R4, R6);
-# scale near the cap (CR10, R9); measurability floor (CR11); locale-proof parse
-# (CR12); retry cost and baseline reuse (CR13, CR17); per-run assertion labels
-# (R11); third-try confirmation, baseline bias, ms rounding (CR14, CR15, CR16);
-# retry semantics and red-path runtime (R12, R13)
-cpu_ms() {
-  local out="$1"; shift
-  ( "$@" >"$out" && times ) >"$BATS_TEST_TMPDIR/cpu-times" || return $?
-  # DEFERRED: AB#878 (CR12, CR16)
-  awk '{ for (i = 1; i <= NF; i++) { f = $i; gsub(/,/, ".", f); split(f, p, "m"); sub(/s$/, "", p[2]); t += p[1] * 60 + p[2] } }
-       END { printf "%d\n", t * 1000 }' "$BATS_TEST_TMPDIR/cpu-times"
-}
+# cpu_ms <out> <command> [args...] -- the CPU milliseconds the command takes, its
+# stdout to <out>: the shared helper (tests/lib/cpu-time.bash, AB#878), which
+# parses in the C locale, rounds to the millisecond, and fails loudly -- the
+# command's own exit status, a message on stderr, no number -- when the command
+# fails. CPU time, not wall time: a loaded machine slows the clock, not the work.
+# DEFERRED: AB#878 — scale near the cap (CR10, R9); measurability floor (CR11);
+# retry cost and baseline reuse (CR13, CR17); per-run assertion labels (R11);
+# third-try confirmation, baseline bias (CR14, CR15); retry semantics and
+# red-path runtime (R12, R13)
+load '../lib/cpu-time'
 
 @test "AB822 currency: change-flow.md names the batch baseline, the five call sites, one check-and-update pair and the teardown" {
   local sec

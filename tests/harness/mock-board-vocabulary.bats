@@ -49,6 +49,13 @@ setup() {
 
 mock_port() { env BOARD_CONFIG="$MOCK_CFG" bash "$PORT" "$@"; }
 
+# CPU-time measurement (cpu_ms) for the lock-attempt bound.
+load '../lib/cpu-time'
+
+# read_board <stderr-file> — one port read (list_items Component), its stderr to
+# <stderr-file>; for cpu_ms, which fails loudly when the read fails.
+read_board() { mock_port list_items "$WIT_COMPONENT" 2>"$1"; }
+
 # legacy_board <path> — a state file shaped exactly as the pre-AB#738 mock
 # provisioned one (the old five types, the old seven states with "Review" twice),
 # holding real items, relations, a nextId and a fields list.
@@ -381,15 +388,20 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   chmod 555 "$dir"   # the file stays writable (LIVE mode); the directory cannot take a lock
 
   # The bound separates ONE lock attempt from the round-1 spin (400 tries plus
-  # stale-takeover checks, 30 s or more); it is generous so a loaded machine
-  # cannot fail it. The no-"wedged" and lock-failure-message assertions below
-  # carry the rest.
-  local start=$SECONDS took
-  run --separate-stderr mock_port list_items "$WIT_COMPONENT"
+  # stale-takeover checks, each forking): it is CPU time relative to a baseline
+  # (AB#878), not wall time, so a loaded machine cannot fail it. The baseline is
+  # the later read below, which takes the lock and writes the upgrade -- the
+  # same read with more work. Measured: ~1.3 s of CPU each; the round-1 spin
+  # ~10.6 s (8x, and 35 s of wall). The bound is 3x the baseline. The
+  # no-"wedged" and lock-failure-message assertions below carry the rest; the
+  # wall clock is only a hang watchdog (CPU time cannot see a sleep).
+  local start=$SECONDS took ro_ms rw_ms rc=0
+  ro_ms="$(cpu_ms /dev/null read_board "${BATS_TEST_TMPDIR}/ro.err")" || rc=$?
   took=$((SECONDS - start))
   chmod 755 "$dir"
-  [ "$status" -eq 0 ]
-  [ "$took" -lt 20 ]
+  stderr="$(cat "${BATS_TEST_TMPDIR}/ro.err")"
+  [ "$rc" -eq 0 ]
+  [ "$took" -lt 120 ]
   [[ "$stderr" == *"could not lock the board; will retry on the next read"* ]]
   [[ "$stderr" != *"wedged"* ]]
   [[ "$stderr" != *"no-write mode"* ]]
@@ -397,8 +409,10 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   [ ! -e "${MOCK_BOARD_STATE}.lock" ]
 
   # Retried on the next read, now that the lock can be taken.
-  run --separate-stderr mock_port list_items "$WIT_COMPONENT"
-  [ "$status" -eq 0 ]
+  rw_ms="$(cpu_ms /dev/null read_board "${BATS_TEST_TMPDIR}/rw.err")"
+  stderr="$(cat "${BATS_TEST_TMPDIR}/rw.err")"
+  echo "unlockable read: ${ro_ms} ms CPU (${took}s wall); locked read: ${rw_ms} ms CPU"
+  [ "$ro_ms" -lt $((rw_ms * 3)) ]
   [[ "$stderr" == *"upgraded to the profile's vocabulary"* ]]
   jq -e --arg c "$WIT_COMPONENT" '.board.itemTypes | index($c) != null' "$MOCK_BOARD_STATE"
 }
