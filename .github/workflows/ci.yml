@@ -145,17 +145,21 @@ jobs:
       # req-286/req-323 write into the REAL scripts/boards/ (real-tree writers) and
       # port-conformance.bats's REQ-509 claim-race test needs its two backgrounded
       # claim_item calls to genuinely overlap (a saturated pool could starve the
-      # race window into a false pass). Mirrors verification-bar.sh (AB#616).
+      # race window into a false pass). gate-hooks-req-710-timing.bats holds the
+      # REQ-710 wall-clock-bound tests, which flake under parallel load (AB#785) —
+      # DEFERRED: AB#881 (make the bounds load-robust, then return it to the pool).
+      # Mirrors verification-bar.sh (AB#616, AB#793).
       - name: BATS serial-sensitive (real-tree writers + claim-race timing)
-        run: bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
+        run: bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats tests/harness/gate-hooks-req-710-timing.bats
 
       # One --jobs pool over requirements (minus the serial pair) + harness (minus
-      # port-conformance): the harness long-pole overlaps the requirements phase.
+      # the serial files): the harness long-pole overlaps the requirements phase.
       # Kept in lock-step with the drain's verification-bar.sh merged pool.
       - name: BATS requirements + harness (single --jobs pool)
         run: |
           files=$(find tests/requirements tests/harness -name '*.bats' \
-            ! -name 'req-286.bats' ! -name 'req-323.bats' ! -name 'port-conformance.bats' | sort)
+            ! -name 'req-286.bats' ! -name 'req-323.bats' ! -name 'port-conformance.bats' \
+            ! -name 'gate-hooks-req-710-timing.bats' | sort)
           # shellcheck disable=SC2086
           bats --jobs "$(nproc)" --no-parallelize-within-files $files
 
