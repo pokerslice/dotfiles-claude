@@ -1253,6 +1253,7 @@ _queue_sandbox_profile() {
   lres="$(cd "${ldir:-/}" 2>/dev/null && pwd -P)" \
     || lres="$(cd "${ldir%/*}" 2>/dev/null && pwd -P)/${ldir##*/}" || lres=""
   [ -z "$lres" ] || lres="${lres%/}/${lock##*/}"
+  # DEFERRED: AB#959 — a raw prefix built from VBAR_LOCK_FILE; validate the override or emit anchored rules.
   printf '(deny file-write*\n'
   printf '  (prefix %s)\n' "$(_queue_sbpl_quote "$lock")"
   if [ -n "$lres" ] && [ "$lres" != "$lock" ]; then
@@ -1377,6 +1378,7 @@ _queue_gate_set() {
 # when no writer lock was taken at all (a direct call). A gate subshell whose
 # integrate died, or whose lock was released or taken over, must not write the
 # ledger: that write would race the runner that holds the lock now (AB#883 C15).
+# DEFERRED: AB#958 — passes vacuously once an INT/TERM trap has emptied _QUEUE_LOCK_DIR, and depends on the best-effort owner write.
 _queue_writer_lock_ours() {
   local line=""
   [ -n "${_QUEUE_LOCK_DIR:-}" ] || return 0
@@ -1613,6 +1615,7 @@ _queue_stop_config_error() {
 # lock, since an INT/TERM trap may already have released it -- and no outcome or
 # verdict is recorded against it. The summary is flagged `interrupted: true`;
 # the caller returns <code>.
+# DEFERRED: AB#958 — decide "not tested" from the queue's own observation, not a gate-reachable exit status (a red gate can re-queue itself).
 _queue_stop_interrupted() {
   local code="$1" mode="$2" landed="$3" dry="$4" ej="$5"; shift 5
   if [ -n "${_QUEUE_LOCK_DIR:-}" ] && _queue_writer_lock_ours; then

@@ -253,6 +253,7 @@ _VBAR_START_PWD="$(pwd 2>/dev/null || printf '/')"
 # lock file is not safe to use; 5 the waiting shell is gone; any other code (or
 # a traceback) is a helper failure. Killed by a signal, bash sees 128+n. Messages go to stderr ONLY: the
 # queue captures its gate set's stdout.
+# DEFERRED: AB#959 — holder() must never fail the wait (display-only), and re-check the lock identity after the flock succeeds.
 _VBAR_LOCK_PY='
 import errno, fcntl, os, signal, stat, sys, time
 
