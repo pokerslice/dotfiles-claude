@@ -48,7 +48,13 @@
 # bats missing or not the pin); 1 for any failing bar step -- the steps run code
 # from the tree under test, and a tree must not be able to dress its own red up
 # as a host fault (see _vbar_step); 66 run-clean was given a path that is not a
-# git worktree; 73 run-clean could not create its temp dir or clone; 64 usage.
+# git worktree; 73 run-clean could not create its temp dir or clone; 75 gave up
+# waiting for the host-wide bar lock (only with VBAR_LOCK_MAX_POLLS set, AB#883);
+# 130/143 interrupted; 64 usage.
+#
+# One bar per host (AB#883): `run` and `run-clean` take a host-wide lock before
+# any suite and wait for a bar already running anywhere on this machine -- see
+# § Host-wide serialization below.
 #
 # `run` executes in REPO (default: $PWD), which is what lets it be the queue
 # gate — the queue invokes it with the working directory set to the prospective
@@ -140,13 +146,413 @@ _vbar_assert_bats_version() {
 # the bar, exit 1. Exit 65 belongs to _vbar_assert_bats_version alone: these
 # steps execute the tree's own scripts and tests, so passing their status
 # through would let a tree exit 65 and be left queued instead of ejected.
+# `9<&-`: a step never inherits the host bar lock's descriptor (AB#883, see
+# _VBAR_LOCK_FD), so nothing a suite leaves running can keep the lock held.
 _vbar_step() {
   local rc=0
-  "$@" || rc=$?
+  "$@" 9<&- || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "verification-bar.sh: step failed (exit ${rc}): $*" >&2
     exit 1
   fi
+}
+
+# -----------------------------------------------------------------------------
+# Host-wide serialization (AB#883)
+# -----------------------------------------------------------------------------
+#
+# Two drains on one machine each running a full bar saturate the host, and the
+# bar has timing-bound tests: they then fail on a HOST condition and a good change
+# is ejected or a green branch reads red -- the false-negative class AB#594 opened.
+# So only one bar runs per host at a time. A second one WAITS (no budget by
+# default) and says who holds the lock, once and then about every minute.
+#
+# WHERE. The lock is a regular FILE, default /tmp/claude/verification-bar.lock:
+# writable from a Claude Code Bash sandbox (so an agent-run bar serializes too,
+# not only the queue) and shared by every clone on the machine. Its directory
+# must be a real directory (never a symlink) owned by this uid and NOT writable
+# by group or other -- /tmp is shared by every local user, and a directory they
+# can write is one where they can swap names under us. The default directory is
+# created 0700 when absent. Anything else makes the bar warn and run
+# UNSERIALIZED, without following or touching it. VBAR_LOCK_FILE overrides the
+# location; a relative value is resolved against the directory the bar was
+# STARTED in (before any cd into a tree).
+#
+# HOW. A kernel flock(2) lock on that file. bash cannot call flock(2) and macOS
+# ships no flock(1), so bash opens the file READ-ONLY on fd 9 (_VBAR_LOCK_FD) and
+# one `python3 -I` call (standard library only) runs fcntl.flock() on the
+# INHERITED descriptor. A flock belongs to the open file description, which bash
+# shares with the child, so it stays held after python exits -- and the kernel
+# drops it when the last descriptor on that description closes: when this bar
+# closes fd 9, or EXITS HOWEVER IT EXITS (SIGKILL, a crash, an INT that bash 3.2
+# runs no EXIT trap for). No liveness judging, no stale reclaim, no owner record
+# to trust: a holder that is gone has released by construction. Because every
+# process holding a copy of fd 9 keeps the lock, the bar's suites are started
+# with fd 9 closed (_vbar_step), and so are the queue's builder and gate.
+#
+# The file is opened read-only (flock needs no write access), so opening it
+# through a symlink swapped in at the last moment writes nothing; python then
+# checks that the descriptor is the regular, non-symlinked file at the path,
+# owned by this uid, before it locks. The file is created with noclobber
+# (O_EXCL: never through a symlink, never truncating) and is NEVER deleted by
+# the bar: deleting a flock file lets two holders lock two different inodes.
+#
+# WAITING is that same single python process: it polls LOCK_NB every 0.5s with no
+# fork per poll, and prints the holder from the info file (below) when it first
+# finds the lock taken and again about every minute or when the holder changes.
+# A lock that is free is simply taken; nothing is printed.
+#
+# HOLDER INFO (display only). Once it holds the lock the bar writes one line --
+# pid, host, start time, the tree it gates -- to <lock>.info, created exclusively
+# (noclobber) under a per-pid name and renamed into place, so it is never written
+# through a symlink. NOTHING reads it to decide anything: a stale file (its
+# holder SIGKILLed) only makes the next waiter's message stale, and the waiter
+# says "(info may be stale)" when the pid in it is not running.
+#
+# NOT A SECURITY CONTROL. The lock is load-shedding: it protects the bar's own
+# timing from contention, nothing else. Anything that can run the bar can skip it
+# (VBAR_LOCK_HELD=1, or VBAR_LOCK_FILE pointed elsewhere), and gains nothing by
+# doing so but a slower, flakier run of its own. That is why the integration
+# queue's gate can be TOLD the lock is held (the queue takes it outside the
+# sandbox, see scripts/forge/queue.sh). For the same reason every lock-plumbing
+# failure -- no python3, an unsafe directory, a helper error -- fails OPEN (warn,
+# run unserialized): failing the bar on the lock would be the very host-condition
+# false negative this exists to prevent.
+#
+#   VBAR_LOCK_FILE       the lock file (tests point it under their tmp dir).
+#   VBAR_LOCK_HELD=1     an ancestor already holds the lock: do not take or wait
+#                        on it. Exported by a bar once it holds the lock, so a
+#                        bar or queue run INSIDE the bar's own suites never waits
+#                        on its own ancestor; set by the queue for its gate.
+#   VBAR_LOCK_MAX_POLLS  give up after this many 0.5s polls with exit 75
+#                        (EX_TEMPFAIL -- the change was not tested, it did not
+#                        fail). Default 0: wait for as long as the holder lives.
+
+# Every internal is ASSIGNED here, at load: bash imports any environment variable
+# as a shell variable, so an unassigned "internal" could be preset by a caller.
+_VBAR_LOCK_ROOT="/tmp/claude"           # the default lock's directory
+_VBAR_LOCK_NAME="verification-bar.lock"
+_VBAR_LOCK_FD=9         # documentation: redirections spell the 9 literally (bash 3.2)
+_VBAR_LOCK_HOLDING=""   # the lock file THIS process holds on fd 9, if any
+_VBAR_LOCK_INFO=""      # the info file THIS process wrote, if any
+_VBAR_LOCK_SET_HELD=""  # 1 when THIS process exported VBAR_LOCK_HELD=1
+_VBAR_LOCK_WHY=""       # why the lock cannot be used, for the fail-open warning
+_VBAR_LOCK_POLL=0.5
+_VBAR_PYTHON=""         # the python3 the lock runs, resolved once (_vbar_python)
+_VBAR_CLONE=""          # run-clean's temp dir, removed by _vbar_cleanup
+# Where the bar was started, captured at load -- before `run` cds into the tree
+# under test and before the queue cds into the merged tree -- so a relative
+# VBAR_LOCK_FILE means the same lock for every bar started in one place.
+_VBAR_START_PWD="$(pwd 2>/dev/null || printf '/')"
+
+# The flock helper, run as `python3 -I -c "$_VBAR_LOCK_PY" <fd> <lock> <info>
+# <max-polls> <poll-seconds>`. -I (isolated): no PYTHON* environment, no user
+# site, and neither the cwd nor a script dir on sys.path -- the queue's cwd can
+# be the untrusted merged tree, and a planted fcntl.py there must not load.
+# Standard library only. Exit: 0 locked; 75 gave up after <max-polls>; 3 the
+# lock file is not safe to use; 5 the waiting shell is gone; any other code (or
+# a traceback) is a helper failure. Killed by a signal, bash sees 128+n. Messages go to stderr ONLY: the
+# queue captures its gate set's stdout.
+# DEFERRED: AB#959 — holder() must never fail the wait (display-only), and re-check the lock identity after the flock succeeds.
+_VBAR_LOCK_PY='
+import errno, fcntl, os, signal, stat, sys, time
+
+def say(msg):
+    sys.stderr.write("verification-bar: " + msg + "\n")
+    sys.stderr.flush()
+
+def holder(info):
+    try:
+        fd = os.open(info, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return "unknown (no holder info yet)"
+    try:
+        raw = os.read(fd, 1024)
+    finally:
+        os.close(fd)
+    line = raw.decode("utf-8", "replace").split("\n")[0]
+    line = "".join(c if c.isprintable() else "?" for c in line)[:400]
+    if not line:
+        return "unknown (empty holder info)"
+    word = line.split(" ")[0]
+    if word.startswith("pid=") and word[4:].isdigit():
+        try:
+            os.kill(int(word[4:]), 0)
+        except ProcessLookupError:
+            line += " (info may be stale: pid %s is not running)" % word[4:]
+        except OSError:
+            pass
+    return line
+
+def main(argv):
+    fd, path, info = int(argv[1]), argv[2], argv[3]
+    max_polls, poll = int(argv[4]), float(argv[5])
+    try:
+        st, ln = os.fstat(fd), os.lstat(path)
+    except OSError as e:
+        say("cannot inspect the host bar lock %s: %s" % (path, e.strerror))
+        return 3
+    if (stat.S_ISLNK(ln.st_mode) or not stat.S_ISREG(st.st_mode)
+            or (st.st_dev, st.st_ino) != (ln.st_dev, ln.st_ino)
+            or st.st_uid != os.geteuid()):
+        say("%s is not a regular file owned by this user (or was replaced while it was opened)" % path)
+        return 3
+    polls, shown, last, parent = 0, None, 0.0, os.getppid()
+    while True:
+        # The shell this waits for is gone (killed while waiting): stop, rather
+        # than take a lock nobody will use.
+        if os.getppid() != parent:
+            return 5
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if polls:
+                say("host bar lock acquired after waiting")
+            return 0
+        except OSError as e:
+            if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise
+        who = holder(info)
+        now = time.monotonic()
+        if who != shown or now - last >= 60:
+            say("waiting for the host-wide bar lock %s -- one bar per host (AB#883)" % path)
+            sys.stderr.write("  held by: %s\n" % who)
+            sys.stderr.write("  The kernel releases it when its holder exits, however it exits. If the holder is hung, stop it; never delete the lock file.\n")
+            sys.stderr.flush()
+            shown, last = who, now
+        polls += 1
+        if max_polls > 0 and polls >= max_polls:
+            say("gave up waiting for the host bar lock %s after %d polls (VBAR_LOCK_MAX_POLLS) -- nothing was tested" % (path, polls))
+            return 75
+        time.sleep(poll)
+
+# A Ctrl-C kills the helper by SIGINT (bash sees 130), not a traceback; an
+# inherited ignored SIGINT stays ignored.
+if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+try:
+    sys.exit(main(sys.argv))
+except SystemExit:
+    raise
+except BaseException as e:
+    say("the host bar lock helper failed: %r" % (e,))
+    sys.exit(4)
+'
+
+# _vbar_lock_path — the absolute lock file path.
+_vbar_lock_path() {
+  local p="${VBAR_LOCK_FILE:-}"
+  if [ -z "$p" ]; then
+    printf '%s/%s' "$_VBAR_LOCK_ROOT" "$_VBAR_LOCK_NAME"
+    return 0
+  fi
+  case "$p" in /*) ;; *) p="${_VBAR_START_PWD%/}/${p}" ;; esac
+  printf '%s' "$p"
+}
+
+_vbar_hostname() {
+  printf '%s' "${HOSTNAME:-$(uname -n 2>/dev/null || echo unknown)}"
+}
+
+# _vbar_python — the absolute path of python3, resolved ONCE per process; return
+# 1 when there is none (the lock then fails open).
+_vbar_python() {
+  if [ -z "$_VBAR_PYTHON" ]; then
+    _VBAR_PYTHON="$(command -v python3 2>/dev/null || true)"
+    case "$_VBAR_PYTHON" in /*) ;; *) _VBAR_PYTHON="none" ;; esac
+  fi
+  [ "$_VBAR_PYTHON" != "none" ] || return 1
+  printf '%s' "$_VBAR_PYTHON"
+}
+
+# _vbar_lock_dir_ok <dir> — the lock's directory must be a real directory (not a
+# symlink) owned by this uid and not writable by group or other. The `find
+# -perm -020/-002` test is the portable spelling (BSD and GNU) of "group- or
+# other-writable"; no stat(1), whose flags differ between the two.
+_vbar_lock_dir_ok() {
+  local d="$1"
+  if [ -L "$d" ]; then
+    _VBAR_LOCK_WHY="$d is a symlink"; return 1
+  elif [ ! -d "$d" ]; then
+    _VBAR_LOCK_WHY="$d is not a directory and cannot be created"; return 1
+  elif [ ! -O "$d" ]; then
+    _VBAR_LOCK_WHY="$d is owned by another user"; return 1
+  elif [ -n "$(find "$d" -maxdepth 0 \( -perm -020 -o -perm -002 \) -print 2>/dev/null)" ]; then
+    _VBAR_LOCK_WHY="$d is writable by group or other"; return 1
+  fi
+  return 0
+}
+
+# _vbar_lock_unserialized <reason> — the fail-open exit of _vbar_lock_acquire.
+_vbar_lock_unserialized() {
+  echo "verification-bar: WARNING: $1; running UNSERIALIZED (the host bar lock is load-shedding: lock trouble never fails the bar)" >&2
+  export VBAR_LOCK_HELD=1
+  _VBAR_LOCK_SET_HELD=1
+}
+
+# _vbar_lock_info_write <lock> <what-is-being-gated> — the display-only holder
+# line, written while the lock is held: created with noclobber (O_EXCL, never
+# through a symlink) under a per-pid name, then renamed over <lock>.info (a
+# rename replaces a symlink there rather than following it). Best effort.
+_vbar_lock_info_write() {
+  local lock="$1" info="${1}.info" pid tmp line
+  # The pid of the process holding fd 9. $$ is the top-level shell even in a
+  # subshell (the queue may hold the lock in one); BASHPID is right, and bash
+  # 3.2, which lacks it, asks a child for its parent -- inline, NOT inside a
+  # function called through $(...), whose own subshell would be the answer.
+  pid="${BASHPID:-}"
+  [ -n "$pid" ] || pid="$(exec sh -c 'echo "$PPID"' 2>/dev/null)" || pid="$$"
+  tmp="${info}.${pid}"
+  line="pid=${pid} host=$(_vbar_hostname) since=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown) path=${2//$'\n'/ }"
+  rm -f "$tmp" 2>/dev/null || true
+  if ! ( set -C; printf '%s\n' "$line" >"$tmp" ) 2>/dev/null; then
+    return 0
+  fi
+  if [ -L "$info" ]; then rm -f "$info" 2>/dev/null || true; fi
+  if [ ! -d "$info" ] && mv -f "$tmp" "$info" 2>/dev/null; then
+    _VBAR_LOCK_INFO="$info"
+  else
+    rm -f "$tmp" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# _vbar_lock_acquire <what-is-being-gated> [<max-polls>] — take the host-wide bar
+# lock on fd 9, waiting for a holder. 0 when held (or deliberately not taken: an
+# ancestor holds it, or it cannot be used -- fail open); 75 after <max-polls>
+# polls (0 = no limit); 128+n when the wait was killed by signal n (nothing was
+# tested). Exports VBAR_LOCK_HELD=1 so descendants never wait on it.
+_vbar_lock_acquire() {
+  local where="$1" max="${2:-0}" lock dir py rc=0
+  case "$max" in ''|*[!0-9]*) max=0 ;; esac
+  if [ "${VBAR_LOCK_HELD:-}" = "1" ]; then
+    echo "verification-bar: host bar lock already held by the caller (VBAR_LOCK_HELD=1); not waiting on it" >&2
+    return 0
+  fi
+  [ -z "$_VBAR_LOCK_HOLDING" ] || return 0
+  lock="$(_vbar_lock_path)"
+  dir="${lock%/*}"
+  [ -n "$dir" ] || dir="/"
+  if [ -z "${VBAR_LOCK_FILE:-}" ]; then
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then mkdir -m 700 "$dir" 2>/dev/null || true; fi
+  elif [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+    mkdir -p "$dir" 2>/dev/null || true
+  fi
+  if ! _vbar_lock_dir_ok "$dir"; then
+    _vbar_lock_unserialized "cannot use the host bar lock directory: ${_VBAR_LOCK_WHY}"
+    return 0
+  fi
+  if ! py="$(_vbar_python)"; then
+    _vbar_lock_unserialized "python3 is not on PATH, and the host bar lock needs it for flock(2)"
+    return 0
+  fi
+  if { : >&9; } 2>/dev/null; then
+    _vbar_lock_unserialized "fd 9, which the host bar lock uses, is already open in this process"
+    return 0
+  fi
+  if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then
+    ( set -C; : >"$lock" ) 2>/dev/null || true
+  fi
+  if [ -L "$lock" ]; then
+    _vbar_lock_unserialized "the host bar lock ${lock} is a symlink, not a lock this user created (not followed)"
+    return 0
+  fi
+  if [ ! -f "$lock" ] || [ ! -O "$lock" ] || [ ! -r "$lock" ]; then
+    _vbar_lock_unserialized "cannot create or use the host bar lock ${lock} (not a readable regular file owned by this user)"
+    return 0
+  fi
+  # Read-only: opening it can create or change nothing, whatever is at the path.
+  if ! { exec 9<"$lock"; } 2>/dev/null; then
+    _vbar_lock_unserialized "cannot open the host bar lock ${lock}"
+    return 0
+  fi
+  "$py" -I -c "$_VBAR_LOCK_PY" 9 "$lock" "${lock}.info" "$max" "$_VBAR_LOCK_POLL" || rc=$?
+  case "$rc" in
+    0)
+      _VBAR_LOCK_HOLDING="$lock"
+      export VBAR_LOCK_HELD=1
+      _VBAR_LOCK_SET_HELD=1
+      _vbar_lock_info_write "$lock" "$where"
+      return 0
+      ;;
+    75)
+      exec 9<&-
+      return 75
+      ;;
+  esac
+  exec 9<&-
+  if [ "$rc" -ge 128 ]; then
+    echo "verification-bar: interrupted while waiting for the host bar lock (exit ${rc}) -- nothing was tested" >&2
+    return "$rc"
+  fi
+  if [ "$rc" -eq 3 ]; then
+    _vbar_lock_unserialized "the host bar lock ${lock} is unusable (see above)"
+  else
+    _vbar_lock_unserialized "the python3 flock helper failed (exit ${rc})"
+  fi
+  return 0
+}
+
+# _vbar_lock_release — drop the lock if THIS process holds it: remove the info
+# file it wrote (while still holding, so no later holder's can be removed), then
+# close fd 9, which is what releases the flock. Also withdraws a VBAR_LOCK_HELD=1
+# this process exported, so a caller that takes the lock again (the queue, once
+# per gate set) does not mistake its own old export for an ancestor's lock.
+_vbar_lock_release() {
+  if [ -n "$_VBAR_LOCK_HOLDING" ]; then
+    if [ -n "$_VBAR_LOCK_INFO" ]; then rm -f "$_VBAR_LOCK_INFO" 2>/dev/null || true; fi
+    exec 9<&-
+    _VBAR_LOCK_HOLDING=""
+    _VBAR_LOCK_INFO=""
+  fi
+  if [ -n "$_VBAR_LOCK_SET_HELD" ]; then
+    unset VBAR_LOCK_HELD
+    _VBAR_LOCK_SET_HELD=""
+  fi
+  return 0
+}
+
+# _vbar_cleanup — every exit path of `run`/`run-clean`: the lock, then the clone.
+# The kernel releases the flock when the bar exits however it exits; this trap
+# only tidies the info file early and removes the clone.
+_vbar_cleanup() {
+  _vbar_lock_release
+  if [ -n "${_VBAR_CLONE:-}" ]; then rm -rf "$_VBAR_CLONE"; _VBAR_CLONE=""; fi
+  return 0
+}
+
+# _vbar_trap_add <command> — add <command> to the EXIT trap WITHOUT discarding a
+# handler the caller already had (the pattern of _queue_trap_add in
+# scripts/forge/queue.sh): this file is a sourceable library, and a library that
+# overwrites its caller's EXIT trap silently disables that caller's cleanup.
+# DEFERRED: AB#956 — one shared lock/trap helper across queue.sh, mock.sh and this bar.
+#
+# EXIT alone is installed. The trap only TIDIES (the holder info file, the
+# clone); it is not what releases the host bar lock -- the kernel drops the flock
+# when the process exits, however it exits, including where bash runs no EXIT
+# trap at all (SIGKILL, or SIGINT in a bash 3.2 subshell). A top-level bash 3.2
+# or 5 shell does run it on INT and TERM (exit 130/143).
+# In a SUBSHELL, `trap -p` reports the PARENT's handlers, which do not run there;
+# composing one would run the parent's cleanup (say, a queue's writer-lock
+# release) when the subshell exits. So a subshell installs <command> alone.
+_vbar_trap_add() {
+  local cmd="$1" out="" existing=""
+  if [ "${BASH_SUBSHELL:-0}" -eq 0 ]; then
+    out="$(trap -p EXIT 2>/dev/null)" || out=""
+    if [ -n "$out" ]; then
+      existing="$( eval "set -- $out" >/dev/null 2>&1 || exit 0; printf '%s' "${3:-}" )"
+    fi
+  fi
+  # shellcheck disable=SC2064
+  # (the handler is COMPOSED from the caller's and ours at install time.)
+  case "$existing" in
+    ''|"$cmd") trap "$cmd" EXIT ;;
+    *"$cmd"*) ;;
+    *) trap "${cmd}; ${existing}" EXIT ;;
+  esac
+}
+
+_vbar_install_traps() {
+  _vbar_trap_add '_vbar_cleanup'
 }
 
 _vbar_run() {
@@ -155,11 +561,18 @@ _vbar_run() {
   _vbar_run_suites "${1:-$PWD}"
 }
 
-# _vbar_run_suites <repo> — the bar proper. Callers assert the bats version
-# first (_vbar_run, _vbar_run_clean), exactly once.
+# _vbar_run_suites <repo> [<label>] — the bar proper. Callers assert the bats
+# version first (_vbar_run, _vbar_run_clean), exactly once. <label> names what is
+# being gated in the host lock's holder info (default: the repo path).
 _vbar_run_suites() {
-  local repo="$1"
+  local repo="$1" rc=0
   cd "$repo"
+
+  # Host-wide serialization (AB#883), before any suite and after the version
+  # check, so a host that cannot run the bar never queues behind one that can.
+  _vbar_install_traps
+  _vbar_lock_acquire "${2:-$(pwd -P)}" "${VBAR_LOCK_MAX_POLLS:-0}" || rc=$?
+  [ "$rc" -eq 0 ] || exit "$rc"
 
   local par
   par="$(_vbar_bats_args)"
@@ -241,13 +654,14 @@ _vbar_run_clean() {
     exit 66  # EX_NOINPUT
   }
   clone="$(mktemp -d)" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 73; }
-  # shellcheck disable=SC2064  # expand $clone now: the path must survive into the trap
-  trap "rm -rf '$clone'" EXIT
+  # Removed by _vbar_cleanup on every exit path, together with the host lock.
+  _VBAR_CLONE="$clone"
+  _vbar_install_traps
   echo "### clean-clone: cloning $top (committed HEAD only) ###"
   _vbar_clean_clone "$top" "$clone/repo" \
     || { echo "verification-bar.sh: clone of '$top' failed" >&2; exit 73; }  # EX_CANTCREAT
   echo "### clean-clone: ambient core.hooksPath neutralised; running the bar ###"
-  _vbar_run_suites "$clone/repo"   # version already asserted above
+  _vbar_run_suites "$clone/repo" "${top} (clean clone)"   # version already asserted above
 }
 
 # _vbar_clean_clone <src-toplevel> <dest> — clone with ambient hook config
