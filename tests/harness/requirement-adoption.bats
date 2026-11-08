@@ -1399,8 +1399,9 @@ PY
   # the work. The check costs ~5 s of CPU here (~3 s at 75k entries: linear);
   # 60 s of CPU is the same minute the wall-clock bound allowed, now a measure
   # of the checker alone. cpu_ms measures only the named refusal: any other exit
-  # fails it loudly instead of timing a crash. The wall clock is only a hang
-  # watchdog.
+  # fails it loudly instead of timing a crash. The wall-clock check is only a
+  # post-hoc elapsed assertion, read after the checker returns: it is not a
+  # kill timer, so it catches a slow run, never a hung one.
   start=$SECONDS
   ms="$(cpu_ms "$BATS_TEST_TMPDIR/report" checker_refuses "$repo")"
   elapsed=$(( SECONDS - start ))

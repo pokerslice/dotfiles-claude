@@ -49,12 +49,15 @@ setup() {
 
 mock_port() { env BOARD_CONFIG="$MOCK_CFG" bash "$PORT" "$@"; }
 
-# CPU-time measurement (cpu_ms) for the lock-attempt bound.
+# CPU-time measurement (cpu_ms, cpu_ms_try) for the unlockable-read bound.
 load '../lib/cpu-time'
 
-# read_board <stderr-file> — one port read (list_items Component), its stderr to
-# <stderr-file>; for cpu_ms, which fails loudly when the read fails.
-read_board() { mock_port list_items "$WIT_COMPONENT" 2>"$1"; }
+# read_board <stderr-file> [path-dir] — one port read (list_items Component),
+# its stderr to <stderr-file>, with <path-dir> first on PATH when given (stub
+# commands); for cpu_ms, which fails loudly when the read fails.
+read_board() {
+  env PATH="${2:+$2:}$PATH" BOARD_CONFIG="$MOCK_CFG" bash "$PORT" list_items "$WIT_COMPONENT" 2>"$1"
+}
 
 # legacy_board <path> — a state file shaped exactly as the pre-AB#738 mock
 # provisioned one (the old five types, the old seven states with "Review" twice),
@@ -387,31 +390,70 @@ inode() { ls -i "$1" | awk '{print $1}'; }
   local sum; sum="$(cksum <"$MOCK_BOARD_STATE")"
   chmod 555 "$dir"   # the file stays writable (LIVE mode); the directory cannot take a lock
 
-  # The bound separates ONE lock attempt from the round-1 spin (400 tries plus
-  # stale-takeover checks, each forking): it is CPU time relative to a baseline
-  # (AB#878), not wall time, so a loaded machine cannot fail it. The baseline is
-  # the later read below, which takes the lock and writes the upgrade -- the
-  # same read with more work. Measured: ~1.3 s of CPU each; the round-1 spin
-  # ~10.6 s (8x, and 35 s of wall). The bound is 3x the baseline. The
-  # no-"wedged" and lock-failure-message assertions below carry the rest; the
-  # wall clock is only a hang watchdog (CPU time cannot see a sleep).
-  local start=$SECONDS took ro_ms rw_ms rc=0
-  ro_ms="$(cpu_ms /dev/null read_board "${BATS_TEST_TMPDIR}/ro.err")" || rc=$?
+  # "At once" is pinned structurally, not by a clock: a PATH-stubbed mkdir and
+  # sleep log every lock attempt (mkdir of the .lock directory) and every sleep
+  # the read makes, then run the real command. The read must make exactly ONE
+  # lock attempt and never sleep. That separates it from the round-1 spin (400
+  # tries plus stale-takeover checks, each sleeping 0.05 s) and from any retry
+  # or wait that sleeps -- which no CPU bound can see -- on a host under any
+  # load. The CPU bound beside it (AB#878) catches a spin that neither locks nor
+  # sleeps: the least of two unlockable reads (the read is repeatable while the
+  # directory stays unwritable) must cost under 3x a later read of the same
+  # board that takes the lock and writes the upgrade -- the same read with more
+  # work. Measured: ~1.3 s of CPU each; the round-1 spin ~10.6 s (8x). The
+  # wall-clock check is only a post-hoc elapsed assertion, read after the reads
+  # return: it is not a kill timer. A sample that already fails is not repeated.
+  local stub="${BATS_TEST_TMPDIR}/count" log="${BATS_TEST_TMPDIR}/calls" real_mkdir real_sleep
+  real_mkdir="$(command -v mkdir)"; real_sleep="$(command -v sleep)"
+  mkdir -p "$stub"
+  cat >"$stub/mkdir" <<SH
+#!/bin/bash
+case "\${@: -1}" in *.lock) echo "lock \${@: -1}" >>"$log" ;; esac
+exec "$real_mkdir" "\$@"
+SH
+  cat >"$stub/sleep" <<SH
+#!/bin/bash
+echo "sleep \$*" >>"$log"
+exec "$real_sleep" "\$@"
+SH
+  chmod +x "$stub/mkdir" "$stub/sleep"
+
+  local start=$SECONDS took ms rc=0 n=0 i ro_ms="" rw_ms bad=""
+  local -a locks=() sleeps=()
+  for i in 1 2; do
+    : >"$log"
+    cpu_ms_try ms rc /dev/null read_board "${BATS_TEST_TMPDIR}/ro.$i.err" "$stub"
+    n="$i"
+    locks[i]="$(grep -c '^lock ' "$log" || true)"
+    sleeps[i]="$(grep -c '^sleep ' "$log" || true)"
+    cp "$log" "${BATS_TEST_TMPDIR}/calls.$i"
+    if [ "$rc" -ne 0 ] || [ "${locks[i]}" -ne 1 ] || [ "${sleeps[i]}" -ne 0 ]; then bad=1; break; fi
+    if [ -z "$ro_ms" ] || [ "$ms" -lt "$ro_ms" ]; then ro_ms="$ms"; fi
+  done
   took=$((SECONDS - start))
   chmod 755 "$dir"
-  stderr="$(cat "${BATS_TEST_TMPDIR}/ro.err")"
+  echo "unlockable reads: ${n} taken, least ${ro_ms:-none} ms CPU (${took}s wall); lock attempts ${locks[*]}; sleeps ${sleeps[*]}"
+  if [ -n "$bad" ]; then
+    echo "--- unlockable read ${n}: exit ${rc}; its stderr:"; cat "${BATS_TEST_TMPDIR}/ro.$n.err" || true
+    echo "--- its lock attempts and sleeps:"; cat "${BATS_TEST_TMPDIR}/calls.$n" || true
+  fi
   [ "$rc" -eq 0 ]
+  [ "${locks[n]}" -eq 1 ]
+  [ "${sleeps[n]}" -eq 0 ]
   [ "$took" -lt 120 ]
-  [[ "$stderr" == *"could not lock the board; will retry on the next read"* ]]
-  [[ "$stderr" != *"wedged"* ]]
-  [[ "$stderr" != *"no-write mode"* ]]
+  for i in 1 2; do
+    stderr="$(cat "${BATS_TEST_TMPDIR}/ro.$i.err")"
+    [[ "$stderr" == *"could not lock the board; will retry on the next read"* ]]
+    [[ "$stderr" != *"wedged"* ]]
+    [[ "$stderr" != *"no-write mode"* ]]
+  done
   [ "$(cksum <"$MOCK_BOARD_STATE")" = "$sum" ]
   [ ! -e "${MOCK_BOARD_STATE}.lock" ]
 
   # Retried on the next read, now that the lock can be taken.
-  rw_ms="$(cpu_ms /dev/null read_board "${BATS_TEST_TMPDIR}/rw.err")"
+  rw_ms="$(cpu_ms /dev/null read_board "${BATS_TEST_TMPDIR}/rw.err" "$stub")"
   stderr="$(cat "${BATS_TEST_TMPDIR}/rw.err")"
-  echo "unlockable read: ${ro_ms} ms CPU (${took}s wall); locked read: ${rw_ms} ms CPU"
+  echo "unlockable read: ${ro_ms} ms CPU (least of two); locked read: ${rw_ms} ms CPU"
   [ "$ro_ms" -lt $((rw_ms * 3)) ]
   [[ "$stderr" == *"upgraded to the profile's vocabulary"* ]]
   jq -e --arg c "$WIT_COMPONENT" '.board.itemTypes | index($c) != null' "$MOCK_BOARD_STATE"

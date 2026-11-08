@@ -410,7 +410,9 @@ PROFILES
   # 7.9 -> 31.0 s (3.9x) — so the ratio catches a return to quadratic on a host
   # of any speed, and the ceiling catches a linear but far slower scan. A
   # resolver that exits non-zero fails the measurement outright (cpu_ms never
-  # measures a failed run). The wall clock is only a hang watchdog.
+  # measures a failed run, nor a failing step inside resolve_repo). The
+  # wall-clock check is only a post-hoc elapsed assertion, read after every run
+  # returns: it is not a kill timer, so it catches a slow run, never a hung one.
   half="$BATS_TEST_TMPDIR/half" full="$BATS_TEST_TMPDIR/full"
   mkdir -p "$half/.claude" "$full/.claude"
   jq -n '{governance:"regulated", protected:[range(0;30000)|"src/dir\(.)/**"]}' >"$half/.claude/gate.json"

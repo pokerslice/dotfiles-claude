@@ -134,12 +134,19 @@ long_plan() {
     printf '#### Verify\n`x`\n'; } >"$1"
 }
 
-# cpu_ms <out> <command> [args...] -- the CPU milliseconds the command takes, its
-# stdout to <out>: the shared helper (tests/lib/cpu-time.bash, AB#878), which
-# parses in the C locale, rounds to the millisecond, and fails loudly -- the
-# command's own exit status, a message on stderr, no number -- when the command
-# fails. CPU time, not wall time: a loaded machine slows the clock, not the work.
-# DEFERRED: AB#878 — scale near the cap (CR10, R9); measurability floor (CR11);
+# cpu_ms_try <ms-var> <rc-var> <out> <command> [args...] -- the CPU milliseconds
+# the command takes, its stdout to <out>, and cpu_ms's exit status: the shared
+# helper (tests/lib/cpu-time.bash, AB#878), which parses `times` in the C locale
+# (each field truncated to the millisecond) and fails loudly -- the command's
+# own exit status, a message on stderr, no number -- when the command fails,
+# a failing step inside a function subject included. CPU time, not wall time:
+# a loaded machine slows the clock, not the work.
+# The other SECONDS bounds the AB#822 reviews named (CR5, R4, R6): the
+# requirement-adoption, governance-profile and mock-board-vocabulary ones now
+# bound CPU time (AB#878); the ones left in gate-hooks-req-480.bats and in
+# gate-hooks.bats's REQ-478 test are not done here.
+# DEFERRED: AB#881 — the SECONDS bounds left in gate-hooks-req-480.bats and gate-hooks.bats (REQ-478)
+# DEFERRED: AB#964 — scale near the cap (CR10, R9); measurability floor (CR11);
 # retry cost and baseline reuse (CR13, CR17); per-run assertion labels (R11);
 # third-try confirmation, baseline bias (CR14, CR15); retry semantics and
 # red-path runtime (R12, R13)
@@ -784,12 +791,12 @@ load '../lib/cpu-time'
 }
 
 @test "AB822 item-section.jq (SR-21, CR24, R27): collection is linear -- the CPU time above the fixed cost grows under the ratio bound when the lines grow by the line-count factor, inside a loose CPU ceiling -- and a document over 256 KiB is exit 5, a STOP" {
-  local p n ms try verdict prev small big blk d hdr
+  local p n ms rc try verdict prev small big blk d hdr
   local -a cpu=()
   # The bounds, each set once here; the progress line and the failure messages
   # read them. The test title names them in words, not numbers: bats expands a
   # title when it loads the file, before any of these locals exist.
-  # DEFERRED: AB#878 (CR10, R9, CR11)
+  # DEFERRED: AB#964 (CR10, R9, CR11)
   local factor=8 lines_small=7500 ratio_bound=16 clear_bound=24 ceiling_ms=20000 floor_ms=20
   local lines_big=$((lines_small * factor))
   # No array grows inside a reduce or foreach state (quadratic on jq 1.6).
@@ -812,13 +819,13 @@ load '../lib/cpu-time'
   # linear but far slower collection. Up to three tries, so one noisy try cannot
   # fail it: a try at clear_bound or more, or over the ceiling, ends the tries
   # only when the next try agrees; a lone one is retried.
-  # DEFERRED: AB#878 (CR13, CR14, CR15, CR17, R12, R13)
+  # DEFERRED: AB#964 (CR13, CR14, CR15, CR17, R12, R13)
   prev=
   for try in 1 2 3; do
     cpu=()
     for n in 1 1 1 "$lines_small" "$lines_big"; do
-      ms="$(cpu_ms "$BATS_TEST_TMPDIR/out-$n" section_of "$BATS_TEST_TMPDIR/plan-$n.md" Approach STORY-1)" ||
-        { echo "item-section.jq exited $? on the ${n}-line plan"; false; }
+      cpu_ms_try ms rc "$BATS_TEST_TMPDIR/out-$n" section_of "$BATS_TEST_TMPDIR/plan-$n.md" Approach STORY-1
+      [ "$rc" -eq 0 ] || { echo "item-section.jq exited ${rc} on the ${n}-line plan"; false; }
       if [ -z "${cpu[n]:-}" ] || [ "$ms" -lt "${cpu[n]}" ]; then cpu[n]="$ms"; fi
     done
     small=$((cpu[lines_small] - cpu[1])); big=$((cpu[lines_big] - cpu[1]))
@@ -836,7 +843,7 @@ load '../lib/cpu-time'
   done
   # Every run's output, the fixed-cost run's included: the root-cause line, then
   # one line per filler line.
-  # DEFERRED: AB#878 (R11)
+  # DEFERRED: AB#964 (R11)
   for n in 1 "$lines_small" "$lines_big"; do
     [ "$(wc -l <"$BATS_TEST_TMPDIR/out-$n")" -eq $((n + 1)) ]
     [ "$(head -1 "$BATS_TEST_TMPDIR/out-$n")" = 'Root cause: Hypothesis: not reproduced — long' ]
