@@ -311,8 +311,10 @@ GATE_HOOKS_HANG_S=45
 # subject of both drivers below (cpu_ms runs it). Runs the command with
 # <stdin-file> on its stdin and its stdout and stderr merged into <out>, as
 # bats's `run` merges them, with errexit and pipefail off, as under `run`
-# (cpu_ms's subshell turns both on). Writes "<exit status> <killed: 0|1>" to
-# <status-file>, then returns 0, so cpu_ms measures a run that ends in a denial
+# (cpu_ms's subshell turns both on). Writes "<exit status> <killed: 0|1|2>" to
+# <status-file> (killed 1: the hang guard's time ran out; 2: the command exited
+# but left a process in its group, which was then killed; every caller asserts
+# 0), then returns 0, so cpu_ms measures a run that ends in a denial
 # (exit 2) rather than refusing it. Returns 70 (a measurement failure, before
 # the command starts) when the guard cannot be armed.
 #
@@ -324,14 +326,24 @@ GATE_HOOKS_HANG_S=45
 # wait and, if the command is still running, its WHOLE group -- the command,
 # its pipeline, a git or jq child -- gets SIGKILL: exit status 137, killed 1.
 # KILL, not TERM: nothing in the group can ignore it, so nothing survives to
-# hold a file open, and no grace period needs timing.
+# hold a file open, and no grace period needs timing. A fired watchdog is a
+# timeout (killed 1) even when the command had already ended, and
+# _cpu_guarded counts a run whose wall time reached GATE_HOOKS_HANG_S as one
+# too, so a watchdog that never fired (a broken perl, a signal that came
+# before the wait) cannot pass a stall. A command that never returns with no
+# working watchdog still blocks the wait: that is left to the runner's own
+# timeout.
 #
-# Which process is signalled: only the group (`kill -- -<pgid>`), never a bare
-# pid, and only while bash's job table still shows the command running. Bash
-# marks it done only when it reaps it, and neither its pid nor its group id can
-# be reused before that; a recycled pid is outside the group anyway unless it
-# has become a group leader. The window left is between the job-table read and
-# the kill, two builtins apart. fd 3 (bats's output stream) is closed for the
+# Which process is signalled: the group (`kill -- -<pgid>`), and only while
+# bash's job table still shows the command running. Bash marks it done only
+# when it reaps it, and neither its pid nor its group id can be reused before
+# that; a recycled pid is outside the group anyway unless it has become a
+# group leader. If the group kill fails, the command's own pid -- still this
+# shell's unreaped child -- so the wait that follows is bounded. The window
+# left is between the job-table read and the kill, two builtins apart. After
+# the command is reaped, its group is probed once more: a member still alive
+# (a child it started and did not wait for) is killed with the group and the
+# run reported as killed 2. fd 3 (bats's output stream) is closed for the
 # command and the watchdog, so nothing they leave behind holds a test open.
 # A descendant that leaves the group (setsid, job control of its own) is out of
 # reach; no hook here starts one.
@@ -357,13 +369,28 @@ _guarded() {
   # 2>/dev/null: bash 3.2 reports a job a signal ended ("Killed: 9") here.
   wait "$hp" 2>/dev/null || rc=$?
   if [ "$_gh_fired" -eq 1 ]; then
+    # The guard's time is up: a timeout, whether the command is still running
+    # or ended just before the watchdog fired, or the signal came early and the
+    # wait above blocked until the command ended on its own.
+    killed=1
     # The wait was cut short (rc is 128 + SIGUSR1, not the command's).
     if _gh_running "$hp" "$sf.jobs"; then
-      kill -KILL -- "-$hp" 2>/dev/null || true
-      killed=1
+      # The group; if that fails (the job got no group of its own), the
+      # command's own pid -- still this shell's unreaped child -- so the wait
+      # below ends.
+      kill -KILL -- "-$hp" 2>/dev/null || kill -KILL "$hp" 2>/dev/null || true
     fi
     rc=0
     wait "$hp" 2>/dev/null || rc=$?
+  fi
+  # The command is reaped; anything still in its group is a child it left
+  # behind (`sleep &`), holding its output open. Claude Code waits for a hook's
+  # output to close, so that is a stall this run would not otherwise show: kill
+  # the group and report it (killed 2). While a member lives, the group id
+  # cannot be reused, so the probe reaches only the command's own group.
+  if kill -0 -- "-$hp" 2>/dev/null; then
+    kill -KILL -- "-$hp" 2>/dev/null || true
+    if [ "$killed" -eq 0 ]; then killed=2; fi
   fi
   if _gh_running "$_gh_wd" "$sf.jobs"; then kill "$_gh_wd" 2>/dev/null || true; fi
   wait "$_gh_wd" 2>/dev/null || true
@@ -394,8 +421,9 @@ _gh_running() {
 
 # _cpu_guarded <stdin-file> <out> <command> [args...] — runs the command through
 # _guarded, measured by cpu_ms. Sets _g_cpu (its CPU milliseconds), _g_rc (its
-# exit status), _g_killed (1 when the hang guard killed it) and _g_el (elapsed
-# whole seconds, for the log line only: nothing bounds it). A run that was not
+# exit status), _g_killed (0, or 1 for a timeout, 2 for a process left behind:
+# _guarded) and _g_el (elapsed whole seconds: the log line, and compared to
+# GATE_HOOKS_HANG_S only -- nothing else bounds it). A run that was not
 # measured returns 1, saying why, which ends the test. Call it plainly -- never
 # under `run`, in a condition or beside && / || (cpu_ms refuses there).
 _cpu_guarded() {
@@ -412,13 +440,16 @@ _cpu_guarded() {
   fi
   _g_cpu="$ms"
   read -r _g_rc _g_killed <"$st"
+  # A run that took the guard's time is a timeout even when the watchdog never
+  # fired (a perl that exits at once, a signal that came before the wait).
+  if [ "$_g_el" -ge "$GATE_HOOKS_HANG_S" ] && [ "$_g_killed" -eq 0 ]; then _g_killed=1; fi
 }
 
 # _cpu_run <stdin-file> <command> [args...] — bats's `run`, measured: sets
 # $status, $output and $lines as `run` does (stderr merged into stdout; $lines
 # without the empty lines), $cpu to the command's CPU milliseconds (user + sys
 # of the command and of every child it waited for -- the hook, its jq and git),
-# $killed (1 when the hang guard killed it; the caller asserts 0) and $wall
+# $killed (0, or 1 or 2 as _cpu_guarded's _g_killed; the caller asserts 0) and $wall
 # (elapsed whole seconds, for the log line only). The input is a FILE, so the
 # caller encodes its fixture before the measurement (guard_input, gate_input):
 # only the hook's own work is counted, never the jq that built its JSON. Call
@@ -442,7 +473,7 @@ _cpu_run() {
 # _timed_hook <bash> <json-file> — runs the projected currency hook under
 # <bash>, the JSON on its stdin, output in $WORK/t.out, through _cpu_guarded.
 # Sets _rc (the hook's exit status), _cpu_ms (its CPU milliseconds), _killed
-# (1 when the hang guard killed it) and _el (elapsed whole seconds, for the log
+# (0, or 1 or 2 as _cpu_guarded's _g_killed) and _el (elapsed whole seconds, for the log
 # line only). The caller asserts _killed = 0 and its bound on _cpu_ms.
 _timed_hook() {
   _cpu_guarded "$2" "$WORK/t.out" "$1" "$HOME/.claude/hooks/gate-runtime-currency.sh"

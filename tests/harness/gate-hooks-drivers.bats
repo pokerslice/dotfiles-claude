@@ -38,10 +38,11 @@ EOF
   chmod +x "$1"
 }
 
-# _sleep_stub <path> — a hook that waits 2 s, uses next to no CPU, and allows.
+# _sleep_stub <path> [seconds] — a hook that waits 2 s (or [seconds]), uses
+# next to no CPU, and allows.
 _sleep_stub() {
   mkdir -p "$(dirname "$1")"
-  printf '#!/usr/bin/env bash\nsleep 2\nexit 0\n' >"$1"
+  printf '#!/usr/bin/env bash\nsleep %s\nexit 0\n' "${2:-2}" >"$1"
   chmod +x "$1"
 }
 
@@ -57,6 +58,23 @@ trap '' TERM HUP INT
 d="$(cd "$(dirname "$0")" && pwd)"
 echo "$$" >"$d/leader.pid"
 sh -c 'echo "$$" >"$1/sleep.pid"; exec sleep 600' _ "$d" | sh -c 'echo "$$" >"$1/cat.pid"; exec cat' _ "$d"
+EOF
+  chmod +x "$1"
+}
+
+# _leaver_stub <path> — a hook that says whether fd 3 (bats's output stream) is
+# open in it, starts a child it never waits for -- `sleep 30`, holding the
+# hook's stdout and stderr, and fd 3 if the hook has it -- writes the child's
+# pid beside the stub (child.pid) and exits 0 at once.
+_leaver_stub() {
+  mkdir -p "$(dirname "$1")"
+  cat >"$1" <<'EOF'
+#!/usr/bin/env bash
+d="$(cd "$(dirname "$0")" && pwd)"
+if { : >&3; } 2>/dev/null; then echo fd3=open; else echo fd3=closed; fi
+sleep 30 &
+echo "$!" >"$d/child.pid"
+exit 0
 EOF
   chmod +x "$1"
 }
@@ -134,7 +152,7 @@ _assert_tree_gone() {
 # --- the hang guard -------------------------------------------------------------
 
 @test "AB#881: the hang guard kills a _cpu_run command that never returns, with every process in its group, and the run returns" {
-  GATE_HOOKS_HANG_S=2
+  GATE_HOOKS_HANG_S=5
   _hang_stub "$WORK/hang/stub"
   : >"$WORK/in"
   _cpu_run "$WORK/in" "$WORK/hang/stub"
@@ -150,7 +168,7 @@ _assert_tree_gone() {
 
 @test "AB#881: the hang guard kills a _timed_hook hook that never returns under every bash, with every process in its group" {
   local hook="$HOME/.claude/hooks/gate-runtime-currency.sh" d b n=0
-  GATE_HOOKS_HANG_S=2
+  GATE_HOOKS_HANG_S=5
   d="$(dirname "$hook")"
   _hang_stub "$hook"
   : >"$WORK/in.json"
@@ -165,6 +183,89 @@ _assert_tree_gone() {
     _assert_tree_gone "$d" || return 1
   done < <(_bashes)
   [ "$n" -ge 1 ]
+}
+
+# A watchdog that never fires (a perl on PATH that exits at once) or fires
+# before the wait starts leaves the wait to end only when the command does; a
+# command that stalled that long must still read as a timeout, not as a pass.
+# The two faults are injected by replacing _gh_watch for this test alone.
+@test "AB#881: a stall reads as a timeout when the watchdog never fired, or fired before the wait" {
+  GATE_HOOKS_HANG_S=2
+  _sleep_stub "$WORK/napper" 3
+  : >"$WORK/in"
+  # a watchdog that exits at once and never signals (_guarded calls it)
+  # shellcheck disable=SC2329
+  _gh_watch() { perl -e 1 </dev/null >/dev/null 2>&1 3>&- & _gh_wd=$!; }
+  _cpu_run "$WORK/in" "$WORK/napper"
+  echo "never fired: status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+  [ "$status" -eq 0 ]
+  [ "$wall" -ge "$GATE_HOOKS_HANG_S" ]
+  [ "$killed" -eq 1 ]
+  # a watchdog whose signal reaches this shell before it starts the wait (the
+  # shell held up past the guard's time): the stub's 1 s nap ends the wait,
+  # well inside a guard raised to 10 s, so only the fired signal can say timeout
+  GATE_HOOKS_HANG_S=10
+  _sleep_stub "$WORK/napper" 1
+  _gh_watch() {
+    sh -c 'kill -USR1 "$PPID"'
+    perl -e 'sleep 30' </dev/null >/dev/null 2>&1 3>&- &
+    _gh_wd=$!
+  }
+  _cpu_run "$WORK/in" "$WORK/napper"
+  echo "fired early: status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+  [ "$killed" -eq 1 ]
+}
+
+# A hook that exits but leaves a child holding its output open stalls Claude
+# Code, which waits for the output to close, while the driver's own wait (for
+# the hook's pid) returns at once. The guard probes the hook's group after the
+# wait, kills what is left and reports it (killed 2). The run returns promptly
+# -- a guard that left its watchdog running would return only when it fired,
+# reported as a timeout -- and the hook never had fd 3, so its child cannot
+# hold the test open either.
+@test "AB#881: a command that exits leaving a child in its group is reported, the child killed, and the run returns at once" {
+  local hook="$HOME/.claude/hooks/gate-runtime-currency.sh" d b n=0
+  GATE_HOOKS_HANG_S=20
+  _leaver_stub "$WORK/leave/stub"
+  : >"$WORK/in"
+  _cpu_run "$WORK/in" "$WORK/leave/stub"
+  echo "status=$status cpu=${cpu}ms wall=${wall}s killed=$killed output=[$output]"
+  [ -s "$WORK/leave/child.pid" ]
+  _gone "$(cat "$WORK/leave/child.pid")" || { echo "the stub's child survived the guard"; return 1; }
+  [ "$killed" -eq 2 ]
+  [ "$status" -eq 0 ]
+  [ "$output" = fd3=closed ]
+  # neither at the watchdog nor at the child's 30 s
+  [ "$wall" -lt "$GATE_HOOKS_HANG_S" ]
+  d="$(dirname "$hook")"
+  _leaver_stub "$hook"
+  while IFS= read -r b; do
+    n=$((n + 1))
+    rm -f "$d/child.pid"
+    _timed_hook "$b" "$WORK/in"
+    echo "bash=$b cpu=${_cpu_ms}ms elapsed=${_el}s rc=$_rc killed=$_killed"; cat "$WORK/t.out"
+    [ -s "$d/child.pid" ] || return 1
+    _gone "$(cat "$d/child.pid")" || { echo "the hook's child survived the guard"; return 1; }
+    [ "$_killed" -eq 2 ] || return 1
+    [ "$_rc" -eq 0 ] || return 1
+    grep -qx fd3=closed "$WORK/t.out" || return 1
+    [ "$_el" -lt "$GATE_HOOKS_HANG_S" ] || return 1
+  done < <(_bashes)
+  [ "$n" -ge 1 ]
+}
+
+# The watchdog must not hold fd 3 either: one that outlived its shell would
+# hold the test open for its whole sleep. Here fd 3 is a command
+# substitution's pipe, which returns only once every holder has closed it, so
+# a watchdog that kept fd 3 would be waited for -- and be gone by the time the
+# substitution returned.
+@test "AB#881: the hang guard's watchdog does not hold fd 3 (bats's output stream)" {
+  local wd
+  wd="$( { _gh_watch 10; echo "$_gh_wd"; } 3>&1 )"
+  [ -n "$wd" ]
+  kill -0 "$wd" || { echo "the watchdog had ended: the substitution waited for it"; return 1; }
+  kill "$wd"
+  _gone "$wd"
 }
 
 # Claude Code kills a command hook at its `timeout`, 60 s when the hook sets
