@@ -61,6 +61,7 @@
 # a failing subject is reported instead of ending the caller first (bats sets
 # both). _cpu_restore puts both back; every return after a _cpu_quiet goes
 # through it first.
+# DEFERRED: AB#964 — hidden coupling: a caller missing the locals writes globals; nesting clobbers them.
 _cpu_quiet() {
   _cpu_trap="$(trap -p ERR)"
   case "$-" in *e*) _cpu_e=1 ;; *) _cpu_e="" ;; esac
@@ -98,6 +99,7 @@ _cpu_errexit_ignored() {
 # the foreground.
 cpu_ms() {
   local out="$1" dir times_f rc probe _cpu_e _cpu_trap first=""
+  # DEFERRED: AB#964 — with no arguments at all, this shift fails (exit 1, silent) before the 64.
   shift
   if [ "$#" -eq 0 ]; then
     echo "cpu_ms: no command given" >&2
@@ -116,6 +118,7 @@ cpu_ms() {
   rc=0
   # <out> is opened here first, so a path that cannot be written is reported as
   # the measurement's failure, never as the command exiting non-zero.
+  # DEFERRED: AB#964 — <out> is opened twice (here and below): a FIFO <out> blocks or loses data.
   if ! { : >"$out"; } 2>/dev/null; then
     times_f=""
     echo "cpu_ms: could not write the command's output to '${out}': a measurement failure, not the command's" >&2
@@ -129,6 +132,8 @@ cpu_ms() {
     # failed write of the times output leaves the file short, which the parse
     # below reports as a measurement failure (70) -- it must not become this
     # subshell's status, which is the command's alone.
+    # DEFERRED: AB#964 — pipefail changes the subject's semantics (`| grep -q` can take SIGPIPE 141).
+    # DEFERRED: AB#964 — a subject that exits/execs skips `times` and is blamed as a measurement failure (70).
     ( trap - DEBUG
       set -e -o pipefail
       "$@" >"$out"
@@ -214,6 +219,7 @@ cpu_ms_try() {
 # names otherwise. A caller can hold the full run to a CPU ceiling with them
 # without paying for another run (a plain call is what lets them reach the
 # caller, too).
+# DEFERRED: AB#964 — after a not-measured failure they hold an earlier try's numbers, or are empty.
 #
 # The floor is 10 ms: ten times the 1 ms `times` resolution and above the up
 # to 4 ms its four truncated fields can lose. It is a floor on the WHOLE half

@@ -825,6 +825,7 @@ load '../lib/cpu-time'
     cpu=()
     for n in 1 1 1 "$lines_small" "$lines_big"; do
       cpu_ms_try ms rc "$BATS_TEST_TMPDIR/out-$n" section_of "$BATS_TEST_TMPDIR/plan-$n.md" Approach STORY-1
+      # DEFERRED: AB#964 — this message blames item-section.jq for cpu_ms's own 64/70 too.
       [ "$rc" -eq 0 ] || { echo "item-section.jq exited ${rc} on the ${n}-line plan"; false; }
       if [ -z "${cpu[n]:-}" ] || [ "$ms" -lt "${cpu[n]}" ]; then cpu[n]="$ms"; fi
     done

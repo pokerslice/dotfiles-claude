@@ -34,6 +34,7 @@
 # trap installed -- under every bash on the host (the PATH bash, and macOS's
 # /bin/bash 3.2 when it differs), because bash 3.2 and 5 treat errexit in
 # subshells differently. Small awk loops keep the file to a few seconds.
+# DEFERRED: AB#964 — ~9 s on a Mac (two shells), not "a few"; the 3M/6M inputs ~tripled its CPU per bar run.
 bats_require_minimum_version 1.5.0
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."

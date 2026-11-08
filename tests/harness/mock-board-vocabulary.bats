@@ -427,6 +427,7 @@ SH
   # Made unwritable only here, just before the reads, and writable again right
   # after them: a failure between the two would leave a directory the test
   # tmpdir cannot remove.
+  # DEFERRED: AB#964 — no trap or teardown restores 755 if errexit ends the test between the chmods.
   chmod 555 "$dir"   # the file stays writable (LIVE mode); the directory cannot take a lock
   for i in 1 2; do
     : >"$log"
@@ -442,6 +443,7 @@ SH
   chmod 755 "$dir"
   echo "unlockable reads: ${n} taken, least ${ro_ms:-none} ms CPU (${took}s wall); lock attempts ${locks[*]}; sleeps ${sleeps[*]}"
   if [ -n "$bad" ]; then
+    # DEFERRED: AB#964 — "exit ${rc}" does not say whether read_board or cpu_ms's measurement failed.
     echo "--- unlockable read ${n}: exit ${rc}; its stderr:"; cat "${BATS_TEST_TMPDIR}/ro.$n.err" || true
     echo "--- its lock attempts and sleeps:"; cat "${BATS_TEST_TMPDIR}/calls.$n" || true
   fi

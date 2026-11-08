@@ -1402,6 +1402,7 @@ PY
   # fails it loudly instead of timing a crash. The wall-clock check is only a
   # post-hoc elapsed assertion, read after the checker returns: it is not a
   # kill timer, so it catches a slow run, never a hung one.
+  # DEFERRED: AB#964 — no kill timer: a hung checker hangs the test.
   start=$SECONDS
   ms="$(cpu_ms "$BATS_TEST_TMPDIR/report" checker_refuses "$repo")"
   elapsed=$(( SECONDS - start ))

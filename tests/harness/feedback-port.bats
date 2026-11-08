@@ -2838,6 +2838,7 @@ load '../lib/cpu-time'
     # Sanitize's half runs cost 112-298 ms of CPU (jq 1.6 and 1.7.1 alike):
     # well over the helper's 10 ms floor, so the ratio is readable.
     scales_linearly "${w}: sanitize" _fb_sanitize_text "$half" "$full"
+    # DEFERRED: AB#964 — both branches repeat one measure/echo/ceiling block; only the limit differs.
     if [ "$w" = "urlcreds" ]; then
       # One match per 8 bytes, the most any text can have. jq 1.6's
       # match(...; "g") and the rebuild each cost O(text x matches) here, so
@@ -2846,6 +2847,8 @@ load '../lib/cpu-time'
       echo "# ${w}: redact ${c} ms CPU at the raw cap (bounded by the cap, not linear)" >&3
       [ "$c" -lt 5000 ] || { echo "${w}: redacting at the raw cap took ${c} ms CPU"; false; }
     else
+      # DEFERRED: AB#966 — docs/feedback-port.md and scripts/feedback/text.jq still say redact scales linearly.
+      # DEFERRED: AB#964 — one fixed ceiling, one try: host-speed dependent, blind to mild superlinearity.
       # No ratio for redact: its whole run is mostly jq start-up, too little
       # size-dependent work to divide. Measured at the raw cap (half -> full):
       # jq 1.6 20-24 -> 21-26 ms; jq 1.7.1 (CI's ubuntu-24.04 jq) 5-9 -> 8-13 ms,
