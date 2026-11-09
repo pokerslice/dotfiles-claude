@@ -347,6 +347,7 @@ GATE_HOOKS_HANG_S=45
 # command and the watchdog, so nothing they leave behind holds a test open.
 # A descendant that leaves the group (setsid, job control of its own) is out of
 # reach; no hook here starts one.
+# DEFERRED: AB#969 — group-escape-evidence-gap
 _guarded() {
   local in="$1" out="$2" sf="$3" hp rc=0 killed=0
   shift 3
@@ -378,9 +379,11 @@ _guarded() {
       # The group; if that fails (the job got no group of its own), the
       # command's own pid -- still this shell's unreaped child -- so the wait
       # below ends.
+      # DEFERRED: AB#969 — untested-fallback (the pid kill)
       kill -KILL -- "-$hp" 2>/dev/null || kill -KILL "$hp" 2>/dev/null || true
     fi
     rc=0
+    # DEFERRED: AB#969 — status-lost-at-race, guard-arming-unchecked
     wait "$hp" 2>/dev/null || rc=$?
   fi
   # The command is reaped; anything still in its group is a child it left
@@ -388,6 +391,7 @@ _guarded() {
   # output to close, so that is a stall this run would not otherwise show: kill
   # the group and report it (killed 2). While a member lives, the group id
   # cannot be reused, so the probe reaches only the command's own group.
+  # DEFERRED: AB#969 — zombie-probe-race, pid-reuse-window, overclaiming-comment
   if kill -0 -- "-$hp" 2>/dev/null; then
     kill -KILL -- "-$hp" 2>/dev/null || true
     if [ "$killed" -eq 0 ]; then killed=2; fi
@@ -442,6 +446,7 @@ _cpu_guarded() {
   read -r _g_rc _g_killed <"$st"
   # A run that took the guard's time is a timeout even when the watchdog never
   # fired (a perl that exits at once, a signal that came before the wait).
+  # DEFERRED: AB#969 — seconds-granularity, stale-doc (the "log only" docs)
   if [ "$_g_el" -ge "$GATE_HOOKS_HANG_S" ] && [ "$_g_killed" -eq 0 ]; then _g_killed=1; fi
 }
 
@@ -454,6 +459,7 @@ _cpu_guarded() {
 # caller encodes its fixture before the measurement (guard_input, gate_input):
 # only the hook's own work is counted, never the jq that built its JSON. Call
 # it plainly, as _cpu_guarded.
+# DEFERRED: AB#969 — stale-doc ($wall "for the log line only")
 _cpu_run() {
   local in="$1"
   shift
@@ -475,6 +481,7 @@ _cpu_run() {
 # Sets _rc (the hook's exit status), _cpu_ms (its CPU milliseconds), _killed
 # (0, or 1 or 2 as _cpu_guarded's _g_killed) and _el (elapsed whole seconds, for the log
 # line only). The caller asserts _killed = 0 and its bound on _cpu_ms.
+# DEFERRED: AB#969 — stale-doc (_el "for the log line only")
 _timed_hook() {
   _cpu_guarded "$2" "$WORK/t.out" "$1" "$HOME/.claude/hooks/gate-runtime-currency.sh"
   _cpu_ms="$_g_cpu" _rc="$_g_rc" _killed="$_g_killed" _el="$_g_el"

@@ -193,6 +193,7 @@ _assert_tree_gone() {
   GATE_HOOKS_HANG_S=2
   _sleep_stub "$WORK/napper" 3
   : >"$WORK/in"
+  # DEFERRED: AB#969 — weak-selftest (the never-fired half)
   # a watchdog that exits at once and never signals (_guarded calls it)
   # shellcheck disable=SC2329
   _gh_watch() { perl -e 1 </dev/null >/dev/null 2>&1 3>&- & _gh_wd=$!; }
@@ -261,6 +262,7 @@ _assert_tree_gone() {
 # substitution returned.
 @test "AB#881: the hang guard's watchdog does not hold fd 3 (bats's output stream)" {
   local wd
+  # DEFERRED: AB#969 — selftest-flake-window (the 10 s watchdog-alive check)
   wd="$( { _gh_watch 10; echo "$_gh_wd"; } 3>&1 )"
   [ -n "$wd" ]
   kill -0 "$wd" || { echo "the watchdog had ended: the substitution waited for it"; return 1; }
