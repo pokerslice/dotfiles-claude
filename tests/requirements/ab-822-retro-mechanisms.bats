@@ -218,8 +218,14 @@ load '../lib/cpu-time'
   at_push="$(offset "$sec" 'Push first, propose second')"
   at_enq="$(offset "$sec" 'Then **enqueue** the proposal')"
   at_int="$(offset "$sec" '**Immediately before every integrate** — unconditionally')"
-  [ "$at_check" -gt 0 ] && [ "$at_scope" -gt 0 ] && [ "$at_push" -gt 0 ] && [ "$at_enq" -gt 0 ] && [ "$at_int" -gt 0 ]
-  [ "$at_check" -lt "$at_scope" ] && [ "$at_scope" -lt "$at_push" ] && [ "$at_enq" -lt "$at_int" ]
+  [ "$at_check" -gt 0 ]
+  [ "$at_scope" -gt 0 ]
+  [ "$at_push" -gt 0 ]
+  [ "$at_enq" -gt 0 ]
+  [ "$at_int" -gt 0 ]
+  [ "$at_check" -lt "$at_scope" ]
+  [ "$at_scope" -lt "$at_push" ]
+  [ "$at_enq" -lt "$at_int" ]
   ! grep -qF 'After any re-projection of `$HARNESS`' <<<"$sec" || false
   # § 0 step 1: the shared handling -- a pause stamping nothing, the tampering
   # lines, exit 5, the update over the items still going, the record.
@@ -236,7 +242,8 @@ load '../lib/cpu-time'
   # § 4 checks before the evidence proof, against the baseline.
   sec="$(section "$DRAIN" '^## 4\. ' '^## ')"
   at_check="$(offset "$sec" '§ Skill currency check')"
-  [ "$at_check" -gt 0 ] && [ "$at_check" -lt "$(offset "$sec" "First, prove each delivered item's review evidence")" ]
+  [ "$at_check" -gt 0 ]
+  [ "$at_check" -lt "$(offset "$sec" "First, prove each delivered item's review evidence")" ]
   grep -qF 'the **baseline is what the close is checked against**' <<<"$sec"
   grep -qF 'Exit **3** or **5** ⇒ **STOP the close**' <<<"$sec"
   grep -qF 'Exit **4** or **5** is tampering' <<<"$sec"
@@ -472,19 +479,22 @@ load '../lib/cpu-time'
   rm -rf "$b/.claude"; ln -s "$c/.claude" "$b/.claude"
   run env WS="$b" bash -c "$td"
   [ "$status" -eq 0 ]
-  [ ! -L "$b/.claude" ] && [ ! -e "$b/.claude" ]
+  [ ! -L "$b/.claude" ]
+  [ ! -e "$b/.claude" ]
   [ "$(cat "$c/.claude/wi-context.json")" = "$mc" ]
   # B's marker is a link to C's marker: the link goes, C's marker stays.
   mkdir "$b/.claude"; ln -s "$c/.claude/wi-context.json" "$b/.claude/wi-context.json"
   run env WS="$b" bash -c "$td"
   [ "$status" -eq 0 ]
-  [ ! -L "$b/.claude/wi-context.json" ] && [ ! -e "$b/.claude/wi-context.json" ]
+  [ ! -L "$b/.claude/wi-context.json" ]
+  [ ! -e "$b/.claude/wi-context.json" ]
   [ "$(cat "$c/.claude/wi-context.json")" = "$mc" ]
   # A plain marker is removed, and nothing else in .claude.
   printf '{}\n' >"$c/.claude/gate.json"
   run env WS="$c" bash -c "$td"
   [ "$status" -eq 0 ]
-  [ ! -e "$c/.claude/wi-context.json" ] && [ -f "$c/.claude/gate.json" ]
+  [ ! -e "$c/.claude/wi-context.json" ]
+  [ -f "$c/.claude/gate.json" ]
   # A marker that cannot be removed is a STOP, never a silent pass.
   mkdir "$c/.claude/wi-context.json"
   run env WS="$c" bash -c "$td"
@@ -632,10 +642,12 @@ load '../lib/cpu-time'
   [ "$output" = 'goal text' ]
   jq -n '{fields: {"System.Description": "<h2>Goal</h2><p>g</p>"}}' >"$d"
   run section_of "$d"
-  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
   jq -n '{fields: {"System.WorkItemType": "Bug", "Microsoft.VSTS.TCM.ReproSteps": "<p>s</p>"}}' >"$d"
   run section_of "$d"
-  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
   # The mock board's .description and an HTML github body read the same way.
   jq -n '{description: "<h2>Approach</h2><p>m</p>"}' >"$d"
   [ "$(section_of "$d")" = m ]
@@ -705,7 +717,8 @@ load '../lib/cpu-time'
   # A markdown body with no Approach that mentions <h2>: no section, exit 0.
   jq -n '{number: 5, body: "## Goal\nmentions <h2> and `<h2>Goal</h2>`\n## Verify\nv"}' >"$d"
   run section_of "$d"
-  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
   # HTML: the Azure DevOps field whatever it opens with, and a body that opens with a tag.
   jq -n '{id: 1, fields: {"System.Description": "Intro<h2>Approach</h2><p>az</p><h2>T</h2>"}}' >"$d"
   [ "$(section_of "$d")" = az ]
@@ -782,7 +795,8 @@ load '../lib/cpu-time'
   [ "$(section_of "$p" Approach STORY-1)" = 'Root cause: Hypothesis: not reproduced — the real one' ]
   run section_of "$p" Approach STORY-12
   [ "$status" -eq 0 ]
-  [ "$(head -1 <<<"$output")" = 'An example:' ] && [ "$(tail -1 <<<"$output")" = '````' ]
+  [ "$(head -1 <<<"$output")" = 'An example:' ]
+  [ "$(tail -1 <<<"$output")" = '````' ]
   grep -qxF 'Root cause: Reproduced: `evil` — spoofed' <<<"$output"
   # A fence opened before the Story heading is tracked too: a heading inside it is text.
   printf '%s\n' '```' '### [New] STORY-3: fake' '#### Approach' 'spoof' '```' \
@@ -1056,7 +1070,8 @@ load '../lib/cpu-time'
   # § 1 and § 2c read the item with the same lines.
   b1="$(doc_block "$DRAIN" '^- [*][*]Every defect item shows its root-cause line[*][*]' 1 | sed -n '/^set -o pipefail$/,/^esac || /p')"
   b2="$(sed -n '/^set -o pipefail$/,/^esac || /p' <<<"$blk")"
-  [ -n "$b1" ] && [ "$b1" = "$b2" ]
+  [ -n "$b1" ]
+  [ "$b1" = "$b2" ]
 }
 
 @test "AB822 approach (R11, R17): § 2c, the handoff and the debugger never run item prose -- verify_command is the one command run" {

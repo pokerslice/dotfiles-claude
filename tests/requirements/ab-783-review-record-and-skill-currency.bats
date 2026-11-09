@@ -421,8 +421,11 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   cond=$(grep -n 'only when \*\*at least one Story completed\*\*' "$DRAIN" | head -1 | cut -d: -f1)
   gate=$(grep -n "First, prove each delivered item's review evidence" "$DRAIN" | head -1 | cut -d: -f1)
   trig=$(grep -n '^Trigger \*\*`/retro`\*\*' "$DRAIN" | head -1 | cut -d: -f1)
-  [ -n "$cond" ] && [ -n "$gate" ] && [ -n "$trig" ]
-  [ "$cond" -lt "$gate" ] && [ "$gate" -lt "$trig" ]
+  [ -n "$cond" ]
+  [ -n "$gate" ]
+  [ -n "$trig" ]
+  [ "$cond" -lt "$gate" ]
+  [ "$gate" -lt "$trig" ]
   sec=$(sed -n "${gate},${trig}p" "$DRAIN" | tr -s '[:space:]' ' ')
   grep -qF 'with `final=true`' <<<"$sec"
   grep -qF 'STOPs the batch close** before `/retro` starts' <<<"$sec"
@@ -455,7 +458,8 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   # An uncommitted change to a references page changes it.
   printf '\nchanged\n' >>"$h/home/skills/drain/references/handoff.md"
   b="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"
-  [ -n "$b" ] && [ "$b" != "$a" ]
+  [ -n "$b" ]
+  [ "$b" != "$a" ]
 }
 
 @test "AB783 marker (N9): the stamp writes nothing into the harness .git -- it works with .git read-only" {
@@ -504,7 +508,8 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
   resume="$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)"
   upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
-  [ -n "$fn" ] && [ -n "$upd" ]
+  [ -n "$fn" ]
+  [ -n "$upd" ]
   env WS="$ws" HARNESS="$h" id=783 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
   b="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"   # the batch baseline
 
@@ -588,7 +593,8 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   [ "$status" -eq 4 ]
   grep -qF 'tampering' <<<"$output"
   [ -L "$ws/.claude/wi-context.json" ]
-  [ "$(jq -r .runner "$victim")" = attacker ] && [ "$(jq -r '.drain_skill_sha // "none"' "$victim")" = none ]
+  [ "$(jq -r .runner "$victim")" = attacker ]
+  [ "$(jq -r '.drain_skill_sha // "none"' "$victim")" = none ]
   # The resume check refuses it too, before reading it.
   run env HARNESS="$h" baseline="$cur" bash -c "$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)" chk "$ws"
   [ "$status" -eq 4 ]

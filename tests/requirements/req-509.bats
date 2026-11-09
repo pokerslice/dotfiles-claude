@@ -31,8 +31,8 @@ run_conformance() {
   local plan count
   plan="$(grep -m1 -oE '^1\.\.[0-9]+' <<<"$output")"
   count="${plan#1..}"
-  [ -n "$count" ] && [ "$count" -gt 0 ] \
-    || { echo "the conformance filter '$1' selected no tests — this assertion would pass vacuously"; return 1; }
+  [ -n "$count" ] || { echo "the conformance filter '$1' printed no TAP plan — this assertion would pass vacuously"; return 1; }
+  [ "$count" -gt 0 ] || { echo "the conformance filter '$1' selected no tests — this assertion would pass vacuously"; return 1; }
 }
 
 @test "REQ-509: the port's contract is normative and carries a version" {
