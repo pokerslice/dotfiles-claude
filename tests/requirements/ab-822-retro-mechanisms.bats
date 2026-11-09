@@ -143,9 +143,9 @@ long_plan() {
 # a loaded machine slows the clock, not the work.
 # The other SECONDS bounds the AB#822 reviews named (CR5, R4, R6): the
 # requirement-adoption, governance-profile and mock-board-vocabulary ones now
-# bound CPU time (AB#878); the ones left in gate-hooks-req-480.bats and in
-# gate-hooks.bats's REQ-478 test are not done here.
-# DEFERRED: AB#881 — the SECONDS bounds left in gate-hooks-req-480.bats and gate-hooks.bats (REQ-478)
+# bound CPU time (AB#878), and so do the ones in gate-hooks-req-480.bats,
+# gate-hooks.bats's REQ-478 test and gate-hooks-req-710-timing.bats (AB#881,
+# through gate-hooks-helpers.bash's drivers).
 # DEFERRED: AB#964 — scale near the cap (CR10, R9); measurability floor (CR11);
 # retry cost and baseline reuse (CR13, CR17); per-run assertion labels (R11);
 # third-try confirmation, baseline bias (CR14, CR15); retry semantics and
