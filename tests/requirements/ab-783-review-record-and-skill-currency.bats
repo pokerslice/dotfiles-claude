@@ -486,6 +486,7 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   local h ws block victim elsewhere
   h="$BATS_TEST_TMPDIR/harness"; mkharness "$h"; h=$(cd -P "$h" && pwd)
   block="$(doc_block "$FLOW" '^## The work-item marker' 1)"
+  [ -n "$block" ]
   victim="$BATS_TEST_TMPDIR/victim.json"; printf '{"keep":1}\n' >"$victim"
   ws="$BATS_TEST_TMPDIR/ws1"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
   mkdir -p "$ws/.claude"; ln -s "$victim" "$ws/.claude/wi-context.json"
@@ -501,17 +502,21 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
 }
 
 @test "AB783 resume: skill currency exits 0 current, 3 changed or absent, 4 tampered -- never feeding git the raw value" {
-  local h ws mk fn resume upd victim m b cur
+  local h ws mk fn chk resume upd victim m b cur
   h="$BATS_TEST_TMPDIR/harness"; mkharness "$h"; h=$(cd -P "$h" && pwd)
   ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
   mk="$(doc_block "$FLOW" '^## The work-item marker' 1)"
+  [ -n "$mk" ]
   fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
-  resume="$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)"
-  upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
   [ -n "$fn" ]
+  chk="$(doc_block "$FLOW" '^### Skill currency check' 1)"
+  [ -n "$chk" ]
+  resume="$fn"$'\n'"$chk"
+  upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
   [ -n "$upd" ]
   env WS="$ws" HARNESS="$h" id=783 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
   b="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"   # the batch baseline
+  [ -n "$b" ]
 
   run env HARNESS="$h" baseline="$b" bash -c "$resume" chk "$ws"
   [ "$status" -eq 0 ]
@@ -527,6 +532,7 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   # Key-only update: the stamp changes, nothing else does; it prints the new
   # baseline, and with it recorded the resume is current.
   cur="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"
+  [ -n "$cur" ]
   run env cur="$cur" bash -c "$upd" upd "$ws"
   [ "$status" -eq 0 ]
   grep -qF "baseline=$cur" <<<"$output"
@@ -568,15 +574,22 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
 }
 
 @test "AB783 resume (L-1/N4): the key-only update refuses an unset stamp and a symlinked marker or .claude" {
-  local h ws mk fn upd cur victim before
+  local h ws mk fn chk upd cur victim before
   h="$BATS_TEST_TMPDIR/harness"; mkharness "$h"; h=$(cd -P "$h" && pwd)
   ws="$BATS_TEST_TMPDIR/ws"; git init -q "$ws"; ws=$(cd -P "$ws" && pwd)
   mk="$(doc_block "$FLOW" '^## The work-item marker' 1)"
+  [ -n "$mk" ]
   fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$mk")"
+  [ -n "$fn" ]
+  chk="$(doc_block "$FLOW" '^### Skill currency check' 1)"
+  [ -n "$chk" ]
   upd="$(doc_block "$FLOW" '^### Skill currency check' 2)"
+  [ -n "$upd" ]
   env WS="$ws" HARNESS="$h" id=783 title=t branch=fix/x RUNNER_ID=r1 bash -c "$mk"
   cur="$(HARNESS="$h" bash -c "$fn"$'\n''drain_skill_tree')"
+  [ -n "$cur" ]
   before="$(cat "$ws/.claude/wi-context.json")"
+  [ -n "$before" ]
 
   # N4: a fresh shell with no $cur (or a malformed one) never writes an empty stamp.
   for c in '' 'deadbeef' $'0123456789abcdef0123456789abcdef01234567\nx'; do
@@ -596,7 +609,7 @@ code-review: no findings · reviewer: APPROVE · security-reviewer: PASS"
   [ "$(jq -r .runner "$victim")" = attacker ]
   [ "$(jq -r '.drain_skill_sha // "none"' "$victim")" = none ]
   # The resume check refuses it too, before reading it.
-  run env HARNESS="$h" baseline="$cur" bash -c "$fn"$'\n'"$(doc_block "$FLOW" '^### Skill currency check' 1)" chk "$ws"
+  run env HARNESS="$h" baseline="$cur" bash -c "$fn"$'\n'"$chk" chk "$ws"
   [ "$status" -eq 4 ]
 
   # A symlinked .claude directory is refused the same way.

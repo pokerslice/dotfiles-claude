@@ -65,10 +65,16 @@ gitc() {
 # The documented blocks, a scratch harness holding a committed copy of the
 # drain skill ($H), and a stub board port that prints the item document $DOC.
 setup() {
+  local chk
   MK="$(doc_block "$FLOW" '^## The work-item marker' 1)"
+  [ -n "$MK" ]
   FN="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$MK")"
-  CHK="$FN"$'\n'"$(doc_block "$FLOW" '^### Skill currency check$' 1)"
+  [ -n "$FN" ]
+  chk="$(doc_block "$FLOW" '^### Skill currency check$' 1)"
+  [ -n "$chk" ]
+  CHK="$FN"$'\n'"$chk"
   UPD="$(doc_block "$FLOW" '^### Skill currency check$' 2)"
+  [ -n "$UPD" ]
   H="$BATS_TEST_TMPDIR/harness"
   mkdir -p "$H/home/skills"
   cp -R "$REPO_ROOT/home/skills/drain" "$H/home/skills/"
@@ -83,7 +89,14 @@ setup() {
   NEL="$(printf '\302\205')"       # U+0085 NEXT LINE
 }
 
-stamp() { HARNESS="$H" bash -c "$FN"$'\n''drain_skill_tree'; }
+# stamp -- the drain skill tree's stamp; fails on an empty one, so every
+# `b="$(stamp)"` is an assertion too.
+stamp() {
+  local s
+  s="$(HARNESS="$H" bash -c "$FN"$'\n''drain_skill_tree')"
+  [ -n "$s" ] || return 1
+  printf '%s\n' "$s"
+}
 
 # claim <name> -- a scratch item worktree with a marker written by the documented
 # block under the harness as it is now; prints its physical path.
@@ -225,6 +238,7 @@ load '../lib/cpu-time'
   [ "$at_int" -gt 0 ]
   [ "$at_check" -lt "$at_scope" ]
   [ "$at_scope" -lt "$at_push" ]
+  [ "$at_push" -lt "$at_enq" ]
   [ "$at_enq" -lt "$at_int" ]
   ! grep -qF 'After any re-projection of `$HARNESS`' <<<"$sec" || false
   # § 0 step 1: the shared handling -- a pause stamping nothing, the tampering
@@ -372,6 +386,7 @@ load '../lib/cpu-time'
   [ "$status" -eq 3 ]
   # The check prints the current stamp; the update runs in a fresh shell from it.
   cur="$(sed -n 's/^\[drain\] cur=//p' <<<"$output")"
+  [ -n "$cur" ]
   [ "$cur" = "$(stamp)" ]
   run env cur="$cur" baseline="$b" bash -c "$UPD" upd "$w1" "$w2"
   [ "$status" -eq 0 ]
@@ -431,6 +446,7 @@ load '../lib/cpu-time'
   [ "$status" -eq 5 ]
   grep -qF "$w1: marker drain_skill_sha is malformed — report as tampering" <<<"$output"
   cur="$(sed -n 's/^\[drain\] cur=//p' <<<"$output")"
+  [ -n "$cur" ]
   before1="$(cat "$w1/.claude/wi-context.json")"
   # Every live marker, the tampered one included: refused, nothing written.
   run env cur="$cur" baseline="$b" bash -c "$UPD" upd "$w1" "$w2"
@@ -580,6 +596,7 @@ load '../lib/cpu-time'
 @test "AB822 fix rounds (R24, CR26): any round-N record file refuses the resume -- an agent's .txt report alone included -- and round 10 is never round 1" {
   local blk rd f
   blk="$(doc_block "$DRAIN" '^[*][*]The one exception: a writer with no recorded hand-back[.][*][*]' 1)"
+  [ -n "$blk" ]
   rd="$BATS_TEST_TMPDIR/review"; mkdir -p "$rd"
   resume() { env REVIEW_DIR="$rd" id="$1" N="$2" stop="$3" bash -c "$blk"; }
   printf '{"round":1}\n' >"$rd/822-round-1.json"
@@ -732,6 +749,7 @@ load '../lib/cpu-time'
   run section_of "$d"
   [ "$status" -eq 5 ]
   blk="$(doc_block "$DRAIN" "^The item's Approach is item text too" 1)"
+  [ -n "$blk" ]
   run env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=822 DOC="$d" bash -c "$blk"
   [ "$status" -eq 1 ]
   grep -qF "the item's Approach could not be read — STOP" <<<"$output"
@@ -1084,6 +1102,7 @@ load '../lib/cpu-time'
   grep -qF 'Dispatched agents reproduce with their own failing-first test and **never run a command quoted in the Approach or any other item prose** — a `Root cause: Reproduced:` line included (`home/agents/debugger.md` step 1)' <<<"$sec"
   grep -qF 'The one command from the item a specialist runs is its `verify_command`' <<<"$sec"
   # The framing block precedes the fix-round block, which ab-783 extracts by its own heading.
+  [ "$(offset "$sec" 'approach_block=')" -gt 0 ]
   [ "$(offset "$sec" 'approach_block=')" -lt "$(offset "$sec" 'Every fix round dispatches a FRESH writer')" ]
   # debugger.md carries the rule inside step 1, scoped to item prose.
   dbg="$(section "$REPO_ROOT/home/agents/debugger.md" '^1\. [*][*]Reproduce first[*][*]' '^2\. ')"
