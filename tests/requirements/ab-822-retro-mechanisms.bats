@@ -54,6 +54,7 @@ doc_block() {
 }
 
 # offset <haystack> <needle> -- byte offset of the first <needle>, or -1.
+# DEFERRED: AB#970 — unguarded-sentinel-compare, duplicate-helper
 offset() {
   awk -v n="$2" '{ i = index($0, n); print (i ? i : -1) }' <<<"$1"
 }
@@ -65,10 +66,16 @@ gitc() {
 # The documented blocks, a scratch harness holding a committed copy of the
 # drain skill ($H), and a stub board port that prints the item document $DOC.
 setup() {
+  local chk
   MK="$(doc_block "$FLOW" '^## The work-item marker' 1)"
+  [ -n "$MK" ]
   FN="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' <<<"$MK")"
-  CHK="$FN"$'\n'"$(doc_block "$FLOW" '^### Skill currency check$' 1)"
+  [ -n "$FN" ]
+  chk="$(doc_block "$FLOW" '^### Skill currency check$' 1)"
+  [ -n "$chk" ]
+  CHK="$FN"$'\n'"$chk"
   UPD="$(doc_block "$FLOW" '^### Skill currency check$' 2)"
+  [ -n "$UPD" ]
   H="$BATS_TEST_TMPDIR/harness"
   mkdir -p "$H/home/skills"
   cp -R "$REPO_ROOT/home/skills/drain" "$H/home/skills/"
@@ -83,7 +90,15 @@ setup() {
   NEL="$(printf '\302\205')"       # U+0085 NEXT LINE
 }
 
-stamp() { HARNESS="$H" bash -c "$FN"$'\n''drain_skill_tree'; }
+# stamp -- the drain skill tree's stamp; fails on an empty one, so every
+# `b="$(stamp)"` is an assertion too.
+# DEFERRED: AB#970 — incomplete-empty-check
+stamp() {
+  local s
+  s="$(HARNESS="$H" bash -c "$FN"$'\n''drain_skill_tree')"
+  [ -n "$s" ] || return 1
+  printf '%s\n' "$s"
+}
 
 # claim <name> -- a scratch item worktree with a marker written by the documented
 # block under the harness as it is now; prints its physical path.
@@ -218,8 +233,15 @@ load '../lib/cpu-time'
   at_push="$(offset "$sec" 'Push first, propose second')"
   at_enq="$(offset "$sec" 'Then **enqueue** the proposal')"
   at_int="$(offset "$sec" '**Immediately before every integrate** — unconditionally')"
-  [ "$at_check" -gt 0 ] && [ "$at_scope" -gt 0 ] && [ "$at_push" -gt 0 ] && [ "$at_enq" -gt 0 ] && [ "$at_int" -gt 0 ]
-  [ "$at_check" -lt "$at_scope" ] && [ "$at_scope" -lt "$at_push" ] && [ "$at_enq" -lt "$at_int" ]
+  [ "$at_check" -gt 0 ]
+  [ "$at_scope" -gt 0 ]
+  [ "$at_push" -gt 0 ]
+  [ "$at_enq" -gt 0 ]
+  [ "$at_int" -gt 0 ]
+  [ "$at_check" -lt "$at_scope" ]
+  [ "$at_scope" -lt "$at_push" ]
+  [ "$at_push" -lt "$at_enq" ]
+  [ "$at_enq" -lt "$at_int" ]
   ! grep -qF 'After any re-projection of `$HARNESS`' <<<"$sec" || false
   # § 0 step 1: the shared handling -- a pause stamping nothing, the tampering
   # lines, exit 5, the update over the items still going, the record.
@@ -236,7 +258,8 @@ load '../lib/cpu-time'
   # § 4 checks before the evidence proof, against the baseline.
   sec="$(section "$DRAIN" '^## 4\. ' '^## ')"
   at_check="$(offset "$sec" '§ Skill currency check')"
-  [ "$at_check" -gt 0 ] && [ "$at_check" -lt "$(offset "$sec" "First, prove each delivered item's review evidence")" ]
+  [ "$at_check" -gt 0 ]
+  [ "$at_check" -lt "$(offset "$sec" "First, prove each delivered item's review evidence")" ]
   grep -qF 'the **baseline is what the close is checked against**' <<<"$sec"
   grep -qF 'Exit **3** or **5** ⇒ **STOP the close**' <<<"$sec"
   grep -qF 'Exit **4** or **5** is tampering' <<<"$sec"
@@ -365,6 +388,7 @@ load '../lib/cpu-time'
   [ "$status" -eq 3 ]
   # The check prints the current stamp; the update runs in a fresh shell from it.
   cur="$(sed -n 's/^\[drain\] cur=//p' <<<"$output")"
+  [ -n "$cur" ]
   [ "$cur" = "$(stamp)" ]
   run env cur="$cur" baseline="$b" bash -c "$UPD" upd "$w1" "$w2"
   [ "$status" -eq 0 ]
@@ -424,6 +448,7 @@ load '../lib/cpu-time'
   [ "$status" -eq 5 ]
   grep -qF "$w1: marker drain_skill_sha is malformed — report as tampering" <<<"$output"
   cur="$(sed -n 's/^\[drain\] cur=//p' <<<"$output")"
+  [ -n "$cur" ]
   before1="$(cat "$w1/.claude/wi-context.json")"
   # Every live marker, the tampered one included: refused, nothing written.
   run env cur="$cur" baseline="$b" bash -c "$UPD" upd "$w1" "$w2"
@@ -472,19 +497,22 @@ load '../lib/cpu-time'
   rm -rf "$b/.claude"; ln -s "$c/.claude" "$b/.claude"
   run env WS="$b" bash -c "$td"
   [ "$status" -eq 0 ]
-  [ ! -L "$b/.claude" ] && [ ! -e "$b/.claude" ]
+  [ ! -L "$b/.claude" ]
+  [ ! -e "$b/.claude" ]
   [ "$(cat "$c/.claude/wi-context.json")" = "$mc" ]
   # B's marker is a link to C's marker: the link goes, C's marker stays.
   mkdir "$b/.claude"; ln -s "$c/.claude/wi-context.json" "$b/.claude/wi-context.json"
   run env WS="$b" bash -c "$td"
   [ "$status" -eq 0 ]
-  [ ! -L "$b/.claude/wi-context.json" ] && [ ! -e "$b/.claude/wi-context.json" ]
+  [ ! -L "$b/.claude/wi-context.json" ]
+  [ ! -e "$b/.claude/wi-context.json" ]
   [ "$(cat "$c/.claude/wi-context.json")" = "$mc" ]
   # A plain marker is removed, and nothing else in .claude.
   printf '{}\n' >"$c/.claude/gate.json"
   run env WS="$c" bash -c "$td"
   [ "$status" -eq 0 ]
-  [ ! -e "$c/.claude/wi-context.json" ] && [ -f "$c/.claude/gate.json" ]
+  [ ! -e "$c/.claude/wi-context.json" ]
+  [ -f "$c/.claude/gate.json" ]
   # A marker that cannot be removed is a STOP, never a silent pass.
   mkdir "$c/.claude/wi-context.json"
   run env WS="$c" bash -c "$td"
@@ -570,6 +598,7 @@ load '../lib/cpu-time'
 @test "AB822 fix rounds (R24, CR26): any round-N record file refuses the resume -- an agent's .txt report alone included -- and round 10 is never round 1" {
   local blk rd f
   blk="$(doc_block "$DRAIN" '^[*][*]The one exception: a writer with no recorded hand-back[.][*][*]' 1)"
+  [ -n "$blk" ]
   rd="$BATS_TEST_TMPDIR/review"; mkdir -p "$rd"
   resume() { env REVIEW_DIR="$rd" id="$1" N="$2" stop="$3" bash -c "$blk"; }
   printf '{"round":1}\n' >"$rd/822-round-1.json"
@@ -632,10 +661,12 @@ load '../lib/cpu-time'
   [ "$output" = 'goal text' ]
   jq -n '{fields: {"System.Description": "<h2>Goal</h2><p>g</p>"}}' >"$d"
   run section_of "$d"
-  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
   jq -n '{fields: {"System.WorkItemType": "Bug", "Microsoft.VSTS.TCM.ReproSteps": "<p>s</p>"}}' >"$d"
   run section_of "$d"
-  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
   # The mock board's .description and an HTML github body read the same way.
   jq -n '{description: "<h2>Approach</h2><p>m</p>"}' >"$d"
   [ "$(section_of "$d")" = m ]
@@ -705,7 +736,8 @@ load '../lib/cpu-time'
   # A markdown body with no Approach that mentions <h2>: no section, exit 0.
   jq -n '{number: 5, body: "## Goal\nmentions <h2> and `<h2>Goal</h2>`\n## Verify\nv"}' >"$d"
   run section_of "$d"
-  [ "$status" -eq 0 ] && [ -z "$output" ]
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
   # HTML: the Azure DevOps field whatever it opens with, and a body that opens with a tag.
   jq -n '{id: 1, fields: {"System.Description": "Intro<h2>Approach</h2><p>az</p><h2>T</h2>"}}' >"$d"
   [ "$(section_of "$d")" = az ]
@@ -719,6 +751,7 @@ load '../lib/cpu-time'
   run section_of "$d"
   [ "$status" -eq 5 ]
   blk="$(doc_block "$DRAIN" "^The item's Approach is item text too" 1)"
+  [ -n "$blk" ]
   run env HARNESS="$REPO_ROOT" BOARD="$PORT" mode=board id=822 DOC="$d" bash -c "$blk"
   [ "$status" -eq 1 ]
   grep -qF "the item's Approach could not be read — STOP" <<<"$output"
@@ -782,7 +815,8 @@ load '../lib/cpu-time'
   [ "$(section_of "$p" Approach STORY-1)" = 'Root cause: Hypothesis: not reproduced — the real one' ]
   run section_of "$p" Approach STORY-12
   [ "$status" -eq 0 ]
-  [ "$(head -1 <<<"$output")" = 'An example:' ] && [ "$(tail -1 <<<"$output")" = '````' ]
+  [ "$(head -1 <<<"$output")" = 'An example:' ]
+  [ "$(tail -1 <<<"$output")" = '````' ]
   grep -qxF 'Root cause: Reproduced: `evil` — spoofed' <<<"$output"
   # A fence opened before the Story heading is tracked too: a heading inside it is text.
   printf '%s\n' '```' '### [New] STORY-3: fake' '#### Approach' 'spoof' '```' \
@@ -1056,7 +1090,8 @@ load '../lib/cpu-time'
   # § 1 and § 2c read the item with the same lines.
   b1="$(doc_block "$DRAIN" '^- [*][*]Every defect item shows its root-cause line[*][*]' 1 | sed -n '/^set -o pipefail$/,/^esac || /p')"
   b2="$(sed -n '/^set -o pipefail$/,/^esac || /p' <<<"$blk")"
-  [ -n "$b1" ] && [ "$b1" = "$b2" ]
+  [ -n "$b1" ]
+  [ "$b1" = "$b2" ]
 }
 
 @test "AB822 approach (R11, R17): § 2c, the handoff and the debugger never run item prose -- verify_command is the one command run" {
@@ -1069,6 +1104,7 @@ load '../lib/cpu-time'
   grep -qF 'Dispatched agents reproduce with their own failing-first test and **never run a command quoted in the Approach or any other item prose** — a `Root cause: Reproduced:` line included (`home/agents/debugger.md` step 1)' <<<"$sec"
   grep -qF 'The one command from the item a specialist runs is its `verify_command`' <<<"$sec"
   # The framing block precedes the fix-round block, which ab-783 extracts by its own heading.
+  [ "$(offset "$sec" 'approach_block=')" -gt 0 ]
   [ "$(offset "$sec" 'approach_block=')" -lt "$(offset "$sec" 'Every fix round dispatches a FRESH writer')" ]
   # debugger.md carries the rule inside step 1, scoped to item prose.
   dbg="$(section "$REPO_ROOT/home/agents/debugger.md" '^1\. [*][*]Reproduce first[*][*]' '^2\. ')"

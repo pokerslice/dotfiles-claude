@@ -25,14 +25,16 @@ setup() {
   source scripts/boards/contract.sh
 }
 
+# DEFERRED: AB#970 — duplicate-helper
 run_conformance() {
   run env BOARD_CONFORMANCE_ADAPTER=mock bats -f "$1" --tap tests/harness/port-conformance.bats
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   local plan count
-  plan="$(grep -m1 -oE '^1\.\.[0-9]+' <<<"$output")"
+  # No plan line falls through to the check below, which names it.
+  plan="$(grep -m1 -oE '^1\.\.[0-9]+' <<<"$output" || true)"
   count="${plan#1..}"
-  [ -n "$count" ] && [ "$count" -gt 0 ] \
-    || { echo "the conformance filter '$1' selected no tests — this assertion would pass vacuously"; return 1; }
+  [ -n "$count" ] || { echo "the conformance filter '$1' printed no TAP plan — this assertion would pass vacuously"; return 1; }
+  [ "$count" -gt 0 ] || { echo "the conformance filter '$1' selected no tests — this assertion would pass vacuously"; return 1; }
 }
 
 @test "REQ-524: committed configuration carries coordinates, never credentials" {
@@ -129,6 +131,7 @@ run_conformance() {
 # -----------------------------------------------------------------------------
 
 @test "REQ-524: a fallback credential run announces the fallback and its rotation obligation (PAT mode)" {
+  # DEFERRED: AB#970 — leaked-tempdir
   local stubdir; stubdir="$(mktemp -d)"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
@@ -161,7 +164,9 @@ SH
 }
 
 @test "REQ-524: an ambient-identity run does not announce the legacy PAT fallback (AAD mode)" {
+  # DEFERRED: AB#970 — leaked-tempdir
   local stubdir; stubdir="$(mktemp -d)"
+  # DEFERRED: AB#970 — unchecked-stub-input
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""
@@ -189,8 +194,8 @@ SH
 
   [ "$status" -eq 0 ]
   [ "$output" = '{"id": 1}' ]
-  ! grep -qi 'NOTICE' <<<"$stderr"
-  ! grep -q 'AZURE_DEVOPS_EXT_PAT' <<<"$stderr"
+  ! grep -qi 'NOTICE' <<<"$stderr" || false
+  ! grep -q 'AZURE_DEVOPS_EXT_PAT' <<<"$stderr" || false
 
   rm -rf "$stubdir"
 }
