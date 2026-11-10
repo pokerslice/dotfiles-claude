@@ -10,7 +10,7 @@
 #
 # Always read raw (-R), whole (-s) and with -n: the filter parses the document
 # itself, so an empty or truncated file is an error, never an empty section.
-# DEFERRED: AB#834 (R30, R32, SR-29, SR-30, SR-31, SR-32, CR31, CR32, CR33, CR34, CR35, CR36, CR37, CR39, CR40)
+# DEFERRED: AB#834 (R30, R32, SR-29, SR-30, SR-31, SR-32, CR31, CR32, CR33, CR34, CR35, CR36, CR37, CR39, CR40, SR-9)
 #   --arg story ''        the file is the JSON document `get_item` printed. Its
 #                         description is .fields["System.Description"]
 #                         (azuredevops), .description (mock) or .body (github);
@@ -61,8 +61,43 @@
 # Errors (jq exit 5, which the caller turns into a STOP): a document larger than
 # 256 KiB (262,144 bytes), an empty document, one that is not a JSON object, a
 # description that is not text, no such Story block in file mode, the ambiguous
-# case above. An object with none of the three description fields reads as an
-# item with no description: no section.
+# case above, a --arg probe other than `mention`. An object with none of the three
+# description fields reads as an item with no description: no section.
+#
+# Mention mode (--arg probe mention; drain SKILL.md § 1 and § 2c pass it). A
+# description is accepted when it places a <section> section or does not mention
+# the word. A placed section — with text or blank — is returned as without the arg
+# and never tested; a blank one is "no Approach" as before. Only when NO section
+# heading is placed does the filter test the text it looked in: in board mode
+# the same description field (the same precedence), as its raw string; in file
+# mode the Story's own block from `story_block`, every line of it, fenced lines
+# included. Nothing is tokenized or rendered and HTML is not told from markdown:
+# entities are decoded (decode_entities), the code points untrusted-block.jq drops
+# (its `dropped`, copied below) and the Unicode tag block U+E0000-E007F are
+# removed, ASCII case is folded, and one plain substring test looks for the
+# section name. A hit is exit 6 — distinct from 5 so the caller can name it — with
+# one fixed stderr line that holds only the section name; jq has no exit 6 of its
+# own. No hit: the existing behaviour, no output.
+# EVERY mention without a placed section is a hit, on purpose: prose (`our
+# approach is`), code, a fence, a code span, an attribute value, <pre>, the word
+# inside a longer word (`approaches`, `approach_v2`), and in board mode an HTML
+# comment. The remedy for a false stop is the item author's or the operator's,
+# never the drain's — the drain does not edit the item or frame its text by hand;
+# it stops, and releases a claimed item (drain SKILL.md § 3): add a placed
+# section, or reword.
+# Residuals, NOT hits: a placed but blank section is "no Approach" as before
+# (AB#822), even when the plan is written elsewhere in the description — a
+# write-time lint that would catch it is tracked as AB#867; look-alike letters
+# (a Cyrillic `А`), invisible code points outside the dropped set, named entities
+# named_entity's table (below) does not decode (`&shy;`), numeric character
+# references without `;` or with more than 7 decimal or 6 hex digits (`&#65pproach`,
+# `&#00000065;pproach` — HTML descriptions only: CommonMark shows them
+# literally), bidi-reversed text (U+202E then the letters reversed, `<bdo
+# dir="rtl">`), the word split by markup (`App<b>roach</b>`, a comment inside the
+# word), in file mode only text inside an HTML comment (story_block's records hold
+# their lines with comments removed), and a placed heading a reader cannot see —
+# after an unclosed `<!--` (AB#834) or inside an attribute value (SR-24, AB#827)
+# — whose section is placed (blank), so nothing is tested.
 #
 # Cost: the input is attacker-shaped, so every pass is a linear scan or a C builtin
 # (split, join, explode, implode, indices, sort — sorting is the one n log n step,
@@ -73,6 +108,17 @@
 # is one scan of a single character class, which cannot backtrack. Measured on jq
 # 1.6, doubling the input a little more than doubles the time (100k lines in about
 # 3 s); the 256 KiB cap bounds what is left.
+# Mention mode adds, only when no section is placed, one entity pass (its regex runs
+# only on `&` pieces whose first 12 characters hold a `;` and that start with `#`
+# or a letter), one explode, filter and implode, ascii_downcase and one substring
+# search, all linear and with no regex over the text. Measured at the cap (user
+# CPU, best of 3, load average 7-10), it added at most 2.4 s on jq 1.6 and 2.8 s
+# on jq 1.7.1 per run — 256 KiB of bare `&`, one entity piece per byte; 256 KiB
+# of `&#65;` or `&a;` added 0.9-2.2 s, an HTML description 0.6-1.0 s, a file-mode
+# block 1.1-1.3 s — and the drain runs it twice per item (§ 1 and § 2c). Without
+# the arg the cost is about base's: an entity-dense placed section costs up to
+# about 0.3 s more (the `entity_shaped` test runs before each capture), a run of
+# bare `&` less (no capture runs on it).
 
 def NL: [10] | implode;
 def CAP: 262144;
@@ -99,18 +145,26 @@ def codepoint:
   if . >= 1 and . <= 1114111 and (. < 55296 or . > 57343) then [.] | implode
   else "�" end;
 
-# One pass over the `&` pieces: `&amp;lt;` decodes to `&lt;`, never to `<`.
+# One pass over the `&` pieces: `&amp;lt;` decodes to `&lt;`, never to `<`. A
+# piece takes the capture only when its first 12 characters hold a `;` and it
+# starts with `#` or an ASCII letter — plain index tests, true of every piece the
+# capture can match — so a run of bare `&` costs no regex call.
+def entity_shaped:
+  .[0:12] as $h
+  | ($h | index(";")) != null
+    and ($h | explode | .[0] // 0 | . == 35 or (. >= 65 and . <= 90) or (. >= 97 and . <= 122));
 def decode_entities:
   split("&")
   | .[0] + (.[1:] | map(
       . as $p
-      | ([$p[0:12] | capture("^(?<e>#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,7});")]
+      | if ($p | entity_shaped) | not then "&" + $p else
+        ([$p[0:12] | capture("^(?<e>#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,7});")]
          | .[0].e) as $e
       | if $e == null then "&" + $p
         elif ($e | startswith("#x")) or ($e | startswith("#X")) then ($e[2:] | hexval | codepoint) + $p[($e | length) + 1:]
         elif $e | startswith("#") then ($e[1:] | tonumber | codepoint) + $p[($e | length) + 1:]
         elif ($e | named_entity) != null then ($e | named_entity) + $p[($e | length) + 1:]
-        else "&" + $p end) | join(""));
+        else "&" + $p end end) | join(""));
 
 # Linear trims (explode + index): a regex trim backtracks on a long run of spaces.
 def trim_ws:
@@ -318,15 +372,44 @@ def story_block($story):
     else ((first(range($s + 1; $r | length) | select($r[.].h != null and $r[.].h.level <= 3))) // ($r | length)) as $z
       | $r[($s + 1):$z] end;
 
+# --- mention mode -----------------------------------------------------------
+# untrusted-block.jq's `dropped`, copied (that file has a main body, so it cannot
+# be included); ab-886 pins the two definitions identical.
+# DEFERRED: AB#827 (AB#886 round 4: share `dropped` through a module, not a copy)
+def dropped:
+  (. <= 8) or (. >= 11 and . <= 31) or (. >= 127 and . <= 159) or . == 173
+  or . == 847 or . == 6158 or (. >= 8203 and . <= 8207) or (. >= 8234 and . <= 8238)
+  or (. >= 8288 and . <= 8292) or (. >= 8294 and . <= 8297)
+  or (. >= 65024 and . <= 65039) or . == 65279;
+# The Unicode tag block, which untrusted-block.jq keeps.
+def tag_block: . >= 917504 and . <= 917631;
+
+# Text in: true when, entities decoded, the dropped code points and the tag block
+# removed and ASCII case folded, it contains $name — one plain substring test, no
+# regex over the text.
+# DEFERRED: AB#827 (SR-6, SR-7, R15, SR-13, SR-14)
+def mentions($name):
+  decode_entities
+  | explode | map(select((dropped or tag_block) | not)) | implode
+  | ascii_downcase
+  | index($name) != null;
+
 ($ARGS.named.section // error("item-section.jq: --arg section is required") | ascii_downcase) as $name
 | ($ARGS.named.story // "") as $story
+| ($ARGS.named.probe // "") as $probe
+| if $probe == "" or ($probe == "mention" and ($name | test("\\A[a-z][a-z ]{0,40}\\z"))) then .
+  else error("item-section.jq: --arg probe takes only mention, with a plain section name") end
 | [inputs] as $in
 | if ($in | length) != 1 or ($in[0] | type) != "string" then error("item-section.jq: run with -nRrs") else $in[0] end
 | if utf8bytelength > CAP then error("item-section.jq: the document is larger than 256 KiB") else . end
 | if test("[^ \t\r\n]") | not then error("item-section.jq: empty item document") else . end
+# {s: the section, null when none is placed} and the text mention mode tests:
+# d, the description as its raw string (board mode), or rec, the Story block's
+# records (file mode)
 | if $story != "" then
-    md_records | story_block($story) | md_section($name) // ""
+    md_records | story_block($story) | {s: md_section($name), rec: .}
   else
+    # DEFERRED: AB#827 (R21)
     # DEFERRED: AB#827 (SR-25)
     fromjson
     | if type != "object" then error("item-section.jq: not an item document") else . end
@@ -335,16 +418,21 @@ def story_block($story):
        elif has("description") then .description
        elif has("body") then .body
        else null end)
-    | if . == null then ""
+    | if . == null then {s: null}
       elif type != "string" then error("item-section.jq: the description is not text")
       else . as $d
         | ($d | md_records | md_section($name)) as $md
-        | if $md != null then $md
-          elif $az or ($d | opens_with_tag) then $d | html_section($name) // ""
+        | if $md != null then {s: $md, d: $d}
+          elif $az or ($d | opens_with_tag) then {s: ($d | html_section($name)), d: $d}
           elif ($d | html_section($name)) != null then
             error("item-section.jq: a markdown description holds its \($name) section only as an <h2> tag — which form is the plan cannot be told")
-          else "" end
+          else {s: null, d: $d} end
       end
   end
-| trim_ends
-| if . == "" then empty else . end
+| . as $r
+| ($r.s // "" | trim_ends) as $out     # placed but blank: "" — no Approach, as without the arg
+| if $out != "" then $out
+  elif $probe != "" and $r.s == null      # a placed section, blank or not, is never tested
+       and (if $r.rec != null then $r.rec | map(.t) | join("\n") else $r.d // "" end | mentions($name)) then
+    "item-section.jq: the description mentions `\($name)` but holds no readable \($name) section\n" | halt_error(6)
+  else empty end

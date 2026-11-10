@@ -25,14 +25,16 @@ setup() {
 # run_conformance <filter> — run the conformance suite against the reference
 # adapter, restricted to matching tests. Fails if the suite fails OR if the
 # filter selected nothing.
+# DEFERRED: AB#970 — duplicate-helper
 run_conformance() {
   run env BOARD_CONFORMANCE_ADAPTER=mock bats -f "$1" --tap tests/harness/port-conformance.bats
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   local plan count
-  plan="$(grep -m1 -oE '^1\.\.[0-9]+' <<<"$output")"
+  # No plan line falls through to the check below, which names it.
+  plan="$(grep -m1 -oE '^1\.\.[0-9]+' <<<"$output" || true)"
   count="${plan#1..}"
-  [ -n "$count" ] && [ "$count" -gt 0 ] \
-    || { echo "the conformance filter '$1' selected no tests — this assertion would pass vacuously"; return 1; }
+  [ -n "$count" ] || { echo "the conformance filter '$1' printed no TAP plan — this assertion would pass vacuously"; return 1; }
+  [ "$count" -gt 0 ] || { echo "the conformance filter '$1' selected no tests — this assertion would pass vacuously"; return 1; }
 }
 
 @test "REQ-509: the port's contract is normative and carries a version" {

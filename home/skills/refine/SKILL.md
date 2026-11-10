@@ -88,6 +88,23 @@ Genuinely no product Requirement (pure infra/tooling/QA/docs) → set `Satisfies
 **`N/A`** with a one-line justification in the body, as part of refinement. Never
 invent a thin Requirement to satisfy the gate.
 
+**A gate over a format another tool consumes names that consumer, and accepts a
+closed set.** Authoring the delivery item is part of this pass too, and a gate
+Story's Approach is where its polarity is decided. A Story that adds a gate over
+a file another tool reads — Markdown a renderer reads, settings Claude Code
+reads — names that consumer and its version in its Approach, and chooses
+**allowlist polarity**: the gate accepts a closed set of shapes and fails on the
+rest. A denylist (reject the bad shapes, pass everything else) is acceptable only
+when the Approach enumerates the consumer's input routes and cites where each is
+documented; otherwise every review finds a route the consumer reads and the gate
+does not. (Observed: AB#662's heading gate, checked against a CommonMark
+emulator, took six commits: fix rounds 2–5 and a test fix, the gate-bypass
+class re-raised in rounds 2–5; AB#663's two-key denylist was replaced by a
+top-level allowlist after two bypasses (SR-7, SR-8).) AB#886's own first design
+was another case: a probe
+for label shapes in its own rendering of HTML and markdown was replaced by an
+allowlist, a placed section or no mention of the word.
+
 ## 2. Split trust-boundary scope into its own tracked item
 
 When an item's scope mixes a client-facing change with a trust-boundary/security

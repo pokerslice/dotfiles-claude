@@ -145,12 +145,15 @@ jobs:
       # req-286/req-323 write into the REAL scripts/boards/ (real-tree writers) and
       # port-conformance.bats's REQ-509 claim-race test needs its two backgrounded
       # claim_item calls to genuinely overlap (a saturated pool could starve the
-      # race window into a false pass). Mirrors verification-bar.sh (AB#616).
+      # race window into a false pass). gate-hooks-req-710-timing.bats runs in the
+      # pool: its REQ-710 bounds are on the hook's CPU time, which parallel load
+      # does not change (AB#881; its old wall-clock bounds flaked there, AB#785).
+      # Mirrors verification-bar.sh (AB#616, AB#793).
       - name: BATS serial-sensitive (real-tree writers + claim-race timing)
         run: bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
 
       # One --jobs pool over requirements (minus the serial pair) + harness (minus
-      # port-conformance): the harness long-pole overlaps the requirements phase.
+      # the serial files): the harness long-pole overlaps the requirements phase.
       # Kept in lock-step with the drain's verification-bar.sh merged pool.
       - name: BATS requirements + harness (single --jobs pool)
         run: |

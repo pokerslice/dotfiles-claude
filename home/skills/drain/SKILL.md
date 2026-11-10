@@ -370,6 +370,15 @@ is where a human sees the command the drain would execute); every
 and the resolved base branch. Approve once, then act — per-item re-approval
 is the habit this replaces.
 
+- **Every candidate item's Approach is read at this gate** — every item, defect
+  or not, whatever its class or `Routing`: the block under the next bullet runs
+  once per candidate item, and its read — everything through the `case $rc` map,
+  the same lines § 2c runs after the claim — applies the mention rule described
+  there. So a failed read, exit 6 included, names the item and STOPs here, before
+  the plan is approved and before any claim, never first at § 2c. Only the
+  root-cause display after the read is defect-only: for an item that is not a
+  defect, the line the block prints is not shown.
+
 - **Every defect item shows its root-cause line** — every item of the Bug type
   and every item `dispatch.md` classifies `bug`, whatever its `Routing`, shows
   the first non-blank line of its Approach when that line is one of the two forms
@@ -400,24 +409,61 @@ is the habit this replaces.
   break, so the "one line" shown is one line. No section and a blank one are the
   same answer, no Approach. The filter's exit **5** — a document over 256 KiB, or
   one whose plan it cannot place (a markdown body holding the section only as an
-  `<h2>` tag) — is a failed read, never an empty Approach. `$mode` is § 0 step 2's
+  `<h2>` tag) — is a failed read, never an empty Approach. **So is a description
+  that mentions an Approach but places no Approach section**: the block runs the
+  filter with `--arg probe mention` — one read. A description is accepted when it
+  places an Approach section or does not mention the word (allowlist polarity,
+  `refine` § 1): only when the filter places NO Approach section does it test the
+  description it read — in file mode the Story's own block — for the word
+  `approach` in any case, entities decoded and the code points
+  `untrusted-block.jq` drops (and the Unicode tag block) removed first, and a hit
+  is the filter's exit **6**, a failed read like exit 5: the block names the item
+  and STOPs, nothing of the item echoed. Every mention is a hit on purpose — a
+  sentence (`our approach is`), code, an attribute value, `approaches`, and in
+  board mode an HTML comment — so an item with no plan in it can STOP. The remedy
+  — the item's author's or the operator's, never the drain's: the drain does not
+  edit the item or frame its text by hand; it STOPs, and releases a claimed item
+  (§ 3) — is to add a placed Approach section (`<h2>Approach</h2>` on an HTML
+  description, `## Approach` in markdown, the Story's `#### Approach` heading in
+  file mode), or to reword. A placed section is never tested: a placed but
+  blank section is "no Approach" as before (AB#822), even when the plan is written
+  elsewhere in the description — a write-time lint that would catch it is tracked
+  as AB#867. That, a look-alike letter, an invisible code point outside that set,
+  a named entity the filter does not decode, a numeric reference without `;` or
+  with more than 7 decimal or 6 hex digits (HTML descriptions only — CommonMark
+  shows those literally), bidi-reversed text, the word split by markup
+  (`App<b>roach</b>`), in file mode text inside an HTML comment (not tested
+  there), and a placed heading a reader cannot see (after an unclosed `<!--`, or
+  inside an attribute value) are the residuals `item-section.jq`'s header lists.
+  (AB#663: a description in `<p><b>` sections read as no Approach, and
+  its plan was framed by hand.) `$mode` is § 0 step 2's
   (`board`, `file` or `ephemeral` — an ephemeral item has no document, so no
   Approach). Exit **1** here is a **STOP** before the gate, never a gate without
   the line:
   <!-- DEFERRED: AB#827 (CR30, SR-23, SR-24, SR-26) -->
+  <!-- DEFERRED: AB#827 (AB#886 round 4: one read helper for § 1 and § 2c, not two copies) -->
   ```sh
   set -o pipefail
   REFS="$HARNESS/home/skills/drain/references"
   ITEM="$(mktemp "${TMPDIR:-/tmp}/drain-item.XXXXXX")" || exit 1
   trap 'rm -f -- "$ITEM"' EXIT
-  approach=
+  approach='' doc='' story=''
   case "${mode:-}" in
-    board) bash "$BOARD" get_item "$id" >"$ITEM" \
-             && approach="$(jq -nRrs -f "$REFS/item-section.jq" --arg section Approach --arg story '' "$ITEM")" ;;
-    file) approach="$(jq -nRrs -f "$REFS/item-section.jq" --arg section Approach --arg story "STORY-$id" docs/exec-plan.md)" ;;
+    board) doc="$ITEM"; bash "$BOARD" get_item "$id" >"$ITEM" ;;
+    file) doc=docs/exec-plan.md story="STORY-$id" ;;
     ephemeral) ;;    # no item document, so no Approach
     *) false ;;
   esac || { echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1; }
+  # One read: exit 6 = no Approach text, but the description mentions the word.
+  rc=0
+  if [ -n "$doc" ]; then
+    approach="$(jq -nRrs -f "$REFS/item-section.jq" --arg section Approach --arg story "$story" --arg probe mention "$doc")" || rc=$?
+  fi
+  case $rc in
+    0) ;;
+    6) echo "[drain] $id: the item's description mentions an Approach, but no Approach section could be read — STOP (the author or operator adds a placed Approach section, or rewords)"; exit 1 ;;
+    *) echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1 ;;
+  esac
   first="$(awk 'NF { print; exit }' <<<"$approach")" || exit 1
   re1='^Root cause: Reproduced: `[^`]+` — .+$'
   re2='^Root cause: Hypothesis: not reproduced — .+$'
@@ -582,25 +628,42 @@ item document by `item-section.jq` exactly as in § 1 — the same lines, never
 text pasted into the command (§ 1: item text never appears in a command line,
 heredoc or quoted literal) — and framed by `untrusted-block.jq`, which
 neutralises frame tokens and drops control and bidi characters. An item with
-**no Approach** — a Bug that keeps its content in Repro Steps, an older Story —
-is no STOP: it dispatches with the fixed text `none` in the field (and § 1 showed
-it as `root cause: not labelled`). Only a failed read or a failed build is a
-STOP, never a dispatch with an unframed or empty field. The block prints the
-field's value:
+**no Approach** — a Bug that keeps its content in Repro Steps, an item that
+places no Approach section and never mentions the word — is no STOP: it
+dispatches with the fixed text `none` in the field (and § 1 showed
+it as `root cause: not labelled`). "No Approach" means a placed but blank
+Approach section — as before (AB#822), never tested — or no placed Approach
+section **and** no mention of the word in the description (§ 1): a description
+that places no Approach section but mentions the word is exit 6, a failed read
+here as at § 1, named and STOPped, never dispatched as `none`. § 1 read every
+candidate item, so an exit 6 here — typically a description edited since — is a
+single blocked item, released under § 3 while the other tracks continue, never a
+systemic stop. Only a failed read or a
+failed build is a STOP, never a dispatch with an unframed or empty field. The
+block prints the field's value:
 <!-- DEFERRED: AB#827 (CR25, CR30, SR-26) -->
 ```sh
 set -o pipefail
 REFS="$HARNESS/home/skills/drain/references"
 ITEM="$(mktemp "${TMPDIR:-/tmp}/drain-item.XXXXXX")" || exit 1
 trap 'rm -f -- "$ITEM"' EXIT
-approach=
+approach='' doc='' story=''
 case "${mode:-}" in
-  board) bash "$BOARD" get_item "$id" >"$ITEM" \
-           && approach="$(jq -nRrs -f "$REFS/item-section.jq" --arg section Approach --arg story '' "$ITEM")" ;;
-  file) approach="$(jq -nRrs -f "$REFS/item-section.jq" --arg section Approach --arg story "STORY-$id" docs/exec-plan.md)" ;;
+  board) doc="$ITEM"; bash "$BOARD" get_item "$id" >"$ITEM" ;;
+  file) doc=docs/exec-plan.md story="STORY-$id" ;;
   ephemeral) ;;    # no item document, so no Approach
   *) false ;;
 esac || { echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1; }
+# One read: exit 6 = no Approach text, but the description mentions the word.
+rc=0
+if [ -n "$doc" ]; then
+  approach="$(jq -nRrs -f "$REFS/item-section.jq" --arg section Approach --arg story "$story" --arg probe mention "$doc")" || rc=$?
+fi
+case $rc in
+  0) ;;
+  6) echo "[drain] $id: the item's description mentions an Approach, but no Approach section could be read — STOP (the author or operator adds a placed Approach section, or rewords)"; exit 1 ;;
+  *) echo "[drain] $id: the item's Approach could not be read — STOP"; exit 1 ;;
+esac
 if [[ $approach =~ [^[:space:]] ]]; then
   approach_block="$(printf '%s' "$approach" | jq -Rrs -f "$REFS/untrusted-block.jq")" \
     || { echo "[drain] $id: approach could not be built — STOP"; exit 1; }

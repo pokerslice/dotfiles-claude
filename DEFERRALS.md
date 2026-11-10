@@ -10,7 +10,6 @@ to its item, it is not a second record.
 - AB#686 — Routing field: agent name vs classification — site: home/skills/drain/references/dispatch.md
 - AB#687 — live board adapters' query/list reads return a lying empty without credentials — site: scripts/boards/
 - AB#776 — one-writer gate can't tell two clones' drains apart (machine-wide runner-id) — site: scripts/boards/resolve-runner-id.sh
-- AB#785 — REQ-710 timing test flakes under parallel bar load — site: tests/harness/gate-hooks.bats
 - AB#797 — install.sh should refuse to run from a linked worktree — site: scripts/install.sh
 - AB#801 — install.sh hooks step should refuse when the environment hides git config — site: scripts/install.sh
 - AB#826 — Azure DevOps get_comments reads one page, never following its continuation token — site: scripts/boards/azuredevops.sh
