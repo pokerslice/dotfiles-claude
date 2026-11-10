@@ -25,6 +25,7 @@ setup() {
 # run_conformance <filter> — run the conformance suite against the reference
 # adapter, restricted to matching tests. Fails if the suite fails OR if the
 # filter selected nothing.
+# DEFERRED: AB#970 — duplicate-helper
 run_conformance() {
   run env BOARD_CONFORMANCE_ADAPTER=mock bats -f "$1" --tap tests/harness/port-conformance.bats
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }

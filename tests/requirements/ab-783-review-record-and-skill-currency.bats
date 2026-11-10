@@ -50,6 +50,7 @@ teardown() {
 
 # doc_block <file> <heading-regex> [n] -- the n-th ```sh block (default 1) after
 # the first line matching <heading-regex>; an indented block is de-indented.
+# DEFERRED: AB#970 — incomplete-empty-check, duplicate-helper
 doc_block() {
   awk -v want="${3:-1}" -v h="$2" '
     !f && $0 ~ h { f = 1; next }

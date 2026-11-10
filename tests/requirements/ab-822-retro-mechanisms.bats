@@ -54,6 +54,7 @@ doc_block() {
 }
 
 # offset <haystack> <needle> -- byte offset of the first <needle>, or -1.
+# DEFERRED: AB#970 — unguarded-sentinel-compare, duplicate-helper
 offset() {
   awk -v n="$2" '{ i = index($0, n); print (i ? i : -1) }' <<<"$1"
 }
@@ -91,6 +92,7 @@ setup() {
 
 # stamp -- the drain skill tree's stamp; fails on an empty one, so every
 # `b="$(stamp)"` is an assertion too.
+# DEFERRED: AB#970 — incomplete-empty-check
 stamp() {
   local s
   s="$(HARNESS="$H" bash -c "$FN"$'\n''drain_skill_tree')"

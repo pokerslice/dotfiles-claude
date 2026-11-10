@@ -25,6 +25,7 @@ setup() {
   source scripts/boards/contract.sh
 }
 
+# DEFERRED: AB#970 — duplicate-helper
 run_conformance() {
   run env BOARD_CONFORMANCE_ADAPTER=mock bats -f "$1" --tap tests/harness/port-conformance.bats
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
@@ -130,6 +131,7 @@ run_conformance() {
 # -----------------------------------------------------------------------------
 
 @test "REQ-524: a fallback credential run announces the fallback and its rotation obligation (PAT mode)" {
+  # DEFERRED: AB#970 — leaked-tempdir
   local stubdir; stubdir="$(mktemp -d)"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
@@ -162,7 +164,9 @@ SH
 }
 
 @test "REQ-524: an ambient-identity run does not announce the legacy PAT fallback (AAD mode)" {
+  # DEFERRED: AB#970 — leaked-tempdir
   local stubdir; stubdir="$(mktemp -d)"
+  # DEFERRED: AB#970 — unchecked-stub-input
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""
