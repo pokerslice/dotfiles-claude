@@ -138,6 +138,18 @@ EOF
     echo "  g=\$($w 2>\"\$LOG_XXX\")"
     echo "  h=\$($w -t h.XXXXXX)"
     echo "  p=\$($w -d 2>/dev/null $t)"
+    echo "  env -i PATH=/x $w -d"
+    echo "  timeout 10 $w -d"
+    echo "  find . | xargs -0 $w"
+    echo "  y=\$(\"$w\" -d)"
+    echo "  \\$w -d"
+    echo "  eval \"$w -d\""
+    echo "  m=\$($w -d -p \"\$LOG_XXX\")"
+    echo "  n=\$($w \"\$TMPL_XXX\")"
+    echo "  command -v $w >/dev/null"
+    echo "  env -i PATH=/x $w -d $t"
+    echo "  y=\$(\"$w\" -d $t)"
+    echo "  m=\$($w -d -p \"\$TMPDIR\" $t)"
     echo '}'
   } >"$T/tests/planted/planted.bats"
   {
@@ -160,5 +172,5 @@ EOF
   ! grep -q '^ok:   no template-less mktemp' <<<"$section"
   hits="$(sed -n 's/^FAIL: \(\.\/[^:]*:[0-9]*\):.*/\1/p' <<<"$section" | LC_ALL=C sort -t: -k1,1 -k2,2n | tr '\n' ' ')"
   echo "hits: [$hits]"
-  [ "$hits" = "./home/skills/planted/SKILL.md:3 ./scripts/planted-tool:2 ./tests/planted/planted.bats:3 ./tests/planted/planted.bats:6 ./tests/planted/planted.bats:8 ./tests/planted/planted.bats:10 ./tests/planted/planted.bats:11 ./tests/planted/planted.bats:13 ./tests/planted/planted.bats:14 ./tests/planted/planted.bats:15 ./tests/planted/planted.bats:17 ./tests/planted/planted.bats:18 ./tests/planted/planted.bats:19 " ]
+  [ "$hits" = "./home/skills/planted/SKILL.md:3 ./scripts/planted-tool:2 ./tests/planted/planted.bats:3 ./tests/planted/planted.bats:6 ./tests/planted/planted.bats:8 ./tests/planted/planted.bats:10 ./tests/planted/planted.bats:11 ./tests/planted/planted.bats:13 ./tests/planted/planted.bats:14 ./tests/planted/planted.bats:15 ./tests/planted/planted.bats:17 ./tests/planted/planted.bats:18 ./tests/planted/planted.bats:19 ./tests/planted/planted.bats:21 ./tests/planted/planted.bats:22 ./tests/planted/planted.bats:23 ./tests/planted/planted.bats:24 ./tests/planted/planted.bats:25 ./tests/planted/planted.bats:26 ./tests/planted/planted.bats:27 ./tests/planted/planted.bats:28 " ]
 }

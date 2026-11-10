@@ -1715,36 +1715,51 @@ rm -rf "$hash_neg_dir"
 # Heredoc bodies and quoted `-c` scripts are part of the shell file, so a call
 # embedded in either is seen.
 #
-# What counts as a call: the word mktemp, bare or path-qualified
-# (/usr/bin/mktemp), in COMMAND POSITION — at the start of the
+# What counts as a call: the word mktemp — bare, path-qualified
+# (/usr/bin/mktemp), backslash-escaped (\mktemp) or quoted as the command word
+# ("mktemp", 'mktemp') — in COMMAND POSITION: at the start of the
 # (comment-stripped) line; after one of ( ) ` ; | & { ! (so a case arm
 # `foo) mktemp` counts); after one of the keywords then/do/else/elif/if/while/
 # until/exec/command/time; after the bats `run` prefix and its -N / ! /
-# --flag options; after one or more NAME=value assignment prefixes in any of
-# those positions; or right after the opening quote of a `-c` script (bash -c,
-# sh -c, bash -lc ...) — followed by whitespace, a separator, a quote, a
-# redirection or the end of the line.
+# --flag options; after one or more NAME=value assignment prefixes; after a
+# command wrapper — env, nice, nohup, timeout, xargs, builtin or eval, bare or
+# path-qualified, itself in command position — and its options (-flags,
+# numbers and durations, NAME=value, an UPPERCASE name such as env -u FOO);
+# or right after the opening quote of a `-c` script (bash -c, sh -c,
+# bash -lc ...) or of an eval string — followed by whitespace, a separator, a
+# quote, a redirection or the end of the line.
 #
 # What makes a call templated: its OWN arguments — read word by word, honouring
 # quotes, ${...} and $(...), up to the unquoted ) ; | & or backtick (or the
 # closing quote of its `-c` script) that ends the call, redirection targets
-# excluded — include a non-option word carrying a literal XXX, and no option
-# carries -t. `mktemp -t prefix.XXXXXX` is template-less here: on macOS -t
-# writes under /var/folders whatever TMPDIR says, the same defect. An XXX that
-# belongs to a second call, a redirection or a later word on the line does not
-# count for the first call.
+# and the directory after -p excluded — include a non-option word carrying a
+# literal XXX outside a parameter name, and no option carries -t.
+# `mktemp -t prefix.XXXXXX` is template-less here: on macOS -t writes under
+# /var/folders whatever TMPDIR says, the same defect. An XXX that belongs to a
+# second call, a redirection, the -p directory, a parameter name ("$LOG_XXX")
+# or a later word on the line does not count for the call.
 #
 # What it does NOT see (disclosed, not assumed covered): files outside the
 # three trees (docs/, templates/, .github/, the repo root); languages other
-# than shell, and shell carried in JSON (hook commands); prose and markdown
-# outside an executable fence; whole-line `#` comments and anything after a
-# blank-preceded `#` (so a call AFTER a quoted " #" on the same line is
-# missed); a template held in a variable or on a continuation line (flagged,
-# fail-closed: put the literal template on the mktemp line); WHERE the
-# template points (a cwd-relative or /tmp template passes); a call reached
-# through a variable or alias (cmd=mktemp; $cmd), a backslash-escaped or quoted
-# command word, or any prefix not listed above (xargs, nice, timeout, builtin,
-# env, a console `$ ` prompt); nested, long or block-quoted markdown fences.
+# than shell, and shell carried in JSON (hook commands); extensionless files
+# whose shebang names another shell (dash, ksh) or ends in CR, and *.ksh
+# files; prose and markdown outside an executable fence, fences whose info
+# string is not one of those listed (Bash, shell-session, bats), indented code
+# blocks, and nested, long or block-quoted fences; whole-line `#` comments and
+# anything after a blank-preceded `#` (so a call AFTER a quoted " #" on the
+# same line is missed); a template on a continuation line, or held in a
+# variable (both flagged, fail-closed: put the literal template on the mktemp
+# line); WHERE the template points (a cwd-relative or /tmp template passes); a
+# call reached through a variable or alias (cmd=mktemp; $cmd), through a
+# wrapper not listed above (sudo, doas, stdbuf, a function) or through a
+# wrapper option that takes a lowercase argument (sudo -u bob); a console
+# `$ ` prompt; and any read failure inside the find below (its errors are
+# discarded; the scan-count floor is the only guard).
+# What it flags that is NOT a call (fail-closed, no per-line opt-out — reword,
+# or assemble the word at run time as the control below does): a heredoc body
+# or other prose line inside a shell file or runnable fence that begins with
+# the word; a case pattern line that begins `mktemp)`; an array element
+# a=(mktemp ...) or a=("mktemp" ...).
 # DEFERRED: AB#928 — remaining mktemp-gate detection gaps, TMPDIR semantics, hardcoded /tmp test paths
 mktemp_untemplated_scan() {
   # Output protocol: one H<TAB>file:line: text per line holding a
@@ -1758,6 +1773,9 @@ mktemp_untemplated_scan() {
       # assignment word ending the prefix (value bare, "..." or single-quoted)
       pathre = "[^ \t;|&()`<>=\"" sq "]*/$"
       asgre = "(^|[ \t])[A-Za-z_][A-Za-z0-9_]*=([^ \t\"" sq "]|\"[^\"]*\"|" sq "[^" sq "]*" sq ")*$"
+      # a command wrapper (bare or path-qualified) that runs the word after
+      # its options: -flags, numbers/durations, NAME=value, an UPPERCASE name
+      wrapre = "(^|[ \t;|&(){}`!])([^ \t;|&()`<>=\"" sq "]*/)?(env|nice|nohup|timeout|xargs|builtin|eval)([ \t]+(-[^ \t]*|[0-9][^ \t]*|[A-Za-z_][A-Za-z0-9_]*=[^ \t]*|[A-Z_][A-Z0-9_]*))*$"
     }
     # cmdpos(pre): is the text before the word a command position?
     function cmdpos(pre,   blank, c) {
@@ -1768,7 +1786,7 @@ mktemp_untemplated_scan() {
         if (pre ~ /[()`;|&{!]$/) return 1
         if (!blank) {
           c = substr(pre, length(pre), 1)
-          if ((c == "\"" || c == sq) && substr(pre, 1, length(pre) - 1) ~ /(^|[ \t])-[A-Za-z]*c[ \t]+$/) return 1
+          if ((c == "\"" || c == sq) && substr(pre, 1, length(pre) - 1) ~ /((^|[ \t])-[A-Za-z]*c|(^|[^A-Za-z0-9_])eval)[ \t]+$/) return 1
           if (c == "/" && match(pre, pathre)) { pre = substr(pre, 1, RSTART - 1); continue }
           return 0
         }
@@ -1777,6 +1795,16 @@ mktemp_untemplated_scan() {
         # echo "then run it" is not a call
         if (pre ~ /(^|[^A-Za-z0-9_])run([ \t]+(-[A-Za-z0-9=-]*|!))*$/) return (openq(pre) == "")
         if (match(pre, asgre)) { pre = substr(pre, 1, RSTART - 1) " "; continue }
+        # a wrapper counts only where it is itself in command position, so
+        # prose such as echo "use env mktemp" is not a call
+        if (match(pre, wrapre)) {
+          c = substr(pre, RSTART, 1)
+          if (c ~ /[;|&(){}`!]/) pre = substr(pre, 1, RSTART)
+          else if (c ~ /[ \t]/) pre = substr(pre, 1, RSTART - 1)
+          else pre = ""
+          pre = pre " "
+          continue
+        }
         return 0
       }
     }
@@ -1796,14 +1824,21 @@ mktemp_untemplated_scan() {
       }
       return cur
     }
-    # wend(): close the argument word being read. A redirection target is
-    # dropped; an option carrying -t marks the call; any other word with a
-    # literal XXX is its template.
-    function wend() {
+    # wend(): close the argument word being read. A redirection target, and
+    # the directory after a -p option, are dropped; an option carrying -t
+    # marks the call; any other word with a literal XXX outside a parameter
+    # name ($LOG_XXX, ${TMPL_XXX}) is its template.
+    function wend(   t) {
       if (w_have) {
         if (w_skip) w_skip = 0
-        else if (w_cur ~ /^-/) { if (w_cur ~ /^-[A-Za-z]*t/) w_tflag = 1 }
-        else if (w_cur ~ /XXX/) w_tmpl = 1
+        else if (w_cur ~ /^-/) {
+          if (w_cur ~ /^-[A-Za-z]*t/) w_tflag = 1
+          else if (w_cur ~ /^-[A-Za-z]*p$/) w_skip = 1
+        } else {
+          t = w_cur
+          gsub(/\$\{[^}]*\}/, "", t); gsub(/\$[A-Za-z_][A-Za-z0-9_]*/, "", t)
+          if (t ~ /XXX/) w_tmpl = 1
+        }
       }
       w_cur = ""; w_have = 0
     }
@@ -1840,6 +1875,12 @@ mktemp_untemplated_scan() {
       wend()
       return (!w_tmpl || w_tflag)
     }
+    # iscall(b, a): the word, with b before it and a after it, is a call
+    # with no usable template.
+    function iscall(b, a) {
+      return ((a == "" || a ~ /^[ \t);|&`"<>]/ || substr(a, 1, 1) == sq) \
+        && cmdpos(b) && untemplated(a, openq(b)))
+    }
     FNR == 1 {
       mode = 0; fence = ""
       if (FILENAME ~ /\.md$/) mode = 2
@@ -1869,8 +1910,12 @@ mktemp_untemplated_scan() {
       while ((i = index(rest, "mktemp")) > 0) {
         before = pre substr(rest, 1, i - 1)
         after = substr(rest, i + 6)
-        if ((after == "" || after ~ /^[ \t);|&`"<>]/ || substr(after, 1, 1) == sq) \
-            && cmdpos(before) && untemplated(after, openq(before))) {
+        # the word as written, then as a backslash-escaped (\mktemp) or a
+        # quoted (double- or single-quoted) command word
+        c = substr(before, length(before), 1); b2 = substr(before, 1, length(before) - 1)
+        if (iscall(before, after) \
+            || (c == "\\" && iscall(b2, after)) \
+            || ((c == "\"" || c == sq) && substr(after, 1, 1) == c && iscall(b2, substr(after, 2)))) {
           print "H\t" FILENAME ":" FNR ": " $0; break
         }
         pre = before "mktemp"; rest = after
@@ -1950,6 +1995,14 @@ mt_t='"${TMPDIR:-/tmp}/ok.XXXXXX"'
   printf '%s\n' "bash -c \"$mt_w\""
   printf '%s\n' "sh -c '$mt_w'"
   printf '%s\n' "bash -lc '$mt_w -d'"
+  printf '%s\n' "env -i PATH=/x $mt_w -d"
+  printf '%s\n' "timeout 10 $mt_w -d"
+  printf '%s\n' "find . | xargs -0 $mt_w"
+  printf '%s\n' "y=\$(\"$mt_w\" -d)"
+  printf '%s\n' "\\$mt_w -d"
+  printf '%s\n' "eval \"$mt_w -d\""
+  printf '%s\n' "m=\$($mt_w -d -p \"\$LOG_XXX\")"
+  printf '%s\n' "n=\$($mt_w \"\$TMPL_XXX\")"
 } >"$mt_neg_dir/fixture.sh"
 {
   printf '%s\n' '#!/usr/bin/env bash'
@@ -1965,6 +2018,11 @@ mt_t='"${TMPDIR:-/tmp}/ok.XXXXXX"'
   printf '%s\n' "bash -c '$mt_w -d $mt_t'"
   printf '%s\n' "cmd=/usr/bin/$mt_w"
   printf '%s\n' "${mt_w}_helper -d"
+  printf '%s\n' "command -v $mt_w >/dev/null"
+  printf '%s\n' "echo \"eval $mt_w\""
+  printf '%s\n' "env -i PATH=/x $mt_w -d $mt_t"
+  printf '%s\n' "y=\$(\"$mt_w\" -d $mt_t)"
+  printf '%s\n' "m=\$($mt_w -d -p \"\$TMPDIR\" $mt_t)"
 } >"$mt_neg_dir/clean.sh"
 {
   printf '%s\n' "$mt_w -d at the start of a prose line"
@@ -1978,12 +2036,12 @@ mt_t='"${TMPDIR:-/tmp}/ok.XXXXXX"'
 mt_neg_rc=0
 mt_neg_out="$(mktemp_gate_verdict 3 "$mt_neg_dir/fixture.sh" "$mt_neg_dir/clean.sh" "$mt_neg_dir/fixture.md")" || mt_neg_rc=$?
 mt_neg_got="$(printf '%s\n' "$mt_neg_out" | sed -n 's/^FAIL: [^:]*\/\([a-z]*\.[a-z]*:[0-9]*\):.*/\1/p' | tr '\n' ' ')"
-mt_neg_want="fixture.sh:2 fixture.sh:3 fixture.sh:4 fixture.sh:5 fixture.sh:6 fixture.sh:7 fixture.sh:8 fixture.sh:9 fixture.sh:10 fixture.sh:11 fixture.sh:12 fixture.sh:13 fixture.sh:14 fixture.md:3 "
+mt_neg_want="fixture.sh:2 fixture.sh:3 fixture.sh:4 fixture.sh:5 fixture.sh:6 fixture.sh:7 fixture.sh:8 fixture.sh:9 fixture.sh:10 fixture.sh:11 fixture.sh:12 fixture.sh:13 fixture.sh:14 fixture.sh:15 fixture.sh:16 fixture.sh:17 fixture.sh:18 fixture.sh:19 fixture.sh:20 fixture.sh:21 fixture.sh:22 fixture.md:3 "
 mt_pos_rc=0
 mt_pos_out="$(mktemp_gate_verdict 1 "$mt_neg_dir/clean.sh")" || mt_pos_rc=$?
 if [ "$mt_neg_rc" -eq 1 ] && [ "$mt_neg_got" = "$mt_neg_want" ] \
   && [ "$mt_pos_rc" -eq 0 ] && [ "${mt_pos_out#ok:}" != "$mt_pos_out" ]; then
-  echo "ok:   negative control — mktemp_gate_verdict fails on a fixture naming exactly its 13 template-less call shapes and one markdown sh-fence call, and passes a fixture of their templated twins and decoys"
+  echo "ok:   negative control — mktemp_gate_verdict fails on a fixture naming exactly its 21 template-less call shapes and one markdown sh-fence call, and passes a fixture of their templated twins and decoys"
 else
   echo "FAIL: negative control — mktemp_gate_verdict returned $mt_neg_rc flagging [${mt_neg_got}] (want 1 flagging [${mt_neg_want}]) and returned $mt_pos_rc on the decoys (want 0); the template-less mktemp gate above cannot be trusted"
   fail=1
