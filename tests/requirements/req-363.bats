@@ -91,7 +91,7 @@ setup() {
 @test "REQ-363: HERMETIC - adapter uses fake config, NOT dotfiles defaults" {
   # Create a temp directory with a fake board.env
   local testdir
-  testdir="$(mktemp -d)"
+  testdir="$(mktemp -d "${TMPDIR:-/tmp}/req-363-testdir.XXXXXX")"
   cd "$testdir" || exit 1
   git init -q
 
@@ -147,7 +147,7 @@ SH
 
   # Create a minimal TAP file with a passing test
   local testfile
-  testfile="$(mktemp)"
+  testfile="$(mktemp "${TMPDIR:-/tmp}/req-363-testfile.XXXXXX")"
   cat >"$testfile" <<'EOF'
 1..1
 ok 1 REQ-999: test scenario

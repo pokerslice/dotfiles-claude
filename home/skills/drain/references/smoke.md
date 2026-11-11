@@ -26,7 +26,7 @@ together are the coverage; neither alone is.
 ## 1. Build the scratch repo
 
 ```sh
-smoke="$(mktemp -d)"
+smoke="$(mktemp -d "${TMPDIR:-/tmp}/drain-smoke.XXXXXX")"
 git init -q --bare "$smoke/origin.git"          # a REAL remote to push to
 git init -q "$smoke/repo" && cd "$smoke/repo"
 git commit -q --allow-empty -m "root"
@@ -202,8 +202,11 @@ opens that worktree next.
 ## 9. Tear down
 
 ```sh
-cd / && rm -rf "$(dirname "$smoke")"
+cd / && rm -rf "$smoke"
 ```
+
+`$smoke` sits directly under `TMPDIR`; remove it, never its parent (that is
+`TMPDIR` itself).
 
 ## Recording the result
 

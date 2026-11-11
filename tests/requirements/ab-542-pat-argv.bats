@@ -135,7 +135,7 @@ SH
   # to a variable FIRST and only invoke curl on success).
   cd "$REPO_ROOT" || exit 1
   setup_adapter_env
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   # A curl stub that is itself the assertion: if curl is invoked AT ALL
   # while the PAT is malformed, the test must fail.
   cat >"${stubdir}/curl" <<'SH'
@@ -165,7 +165,7 @@ SH
 @test "AB542: GET (http_get) authenticates the PAT via stdin, never argv" {
   cd "$REPO_ROOT" || exit 1
   setup_adapter_env
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   write_pat_argv_stub "$stubdir" "s3cret-token-1"
   write_az_fail_stub "$stubdir"
 
@@ -182,7 +182,7 @@ SH
 @test "AB542: POST (create_item, multi-line -X/-H/-d) authenticates the PAT via stdin, never argv" {
   cd "$REPO_ROOT" || exit 1
   setup_adapter_env
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   write_pat_argv_stub "$stubdir" "s3cret-token-2"
   write_az_fail_stub "$stubdir"
 
@@ -199,7 +199,7 @@ SH
 @test "AB542: PATCH (claim_item, multi-line -X/-H/-d) authenticates the PAT via stdin, never argv" {
   cd "$REPO_ROOT" || exit 1
   setup_adapter_env
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   write_pat_argv_stub "$stubdir" "s3cret-token-3"
   write_az_fail_stub "$stubdir"
 
@@ -238,7 +238,7 @@ SH
   # race, not just the first iteration.
   cd "$REPO_ROOT" || exit 1
   setup_adapter_env
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   cat >"${stubdir}/curl" <<'SH'
 #!/bin/bash
 # Deliberately never touches stdin -- exits immediately with a distinctive
@@ -265,7 +265,7 @@ SH
 @test "AB542: DELETE authenticates the PAT via stdin, never argv" {
   cd "$REPO_ROOT" || exit 1
   setup_adapter_env
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   write_pat_argv_stub "$stubdir" "s3cret-token-4"
   write_az_fail_stub "$stubdir"
 
@@ -289,7 +289,7 @@ SH
   export FIELD_RESULT=Custom.VerificationResult FIELD_METHOD=Custom.VerificationMethod
   export FIELD_DATE=Custom.VerificationDate FIELD_VERSION=Custom.VerificationVersion
   export FIELD_TARGET_COMPONENT_ID=Custom.targetComponentID
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   cat >"${stubdir}/curl" <<'SH'
 #!/bin/bash
 for arg in "$@"; do
@@ -374,7 +374,7 @@ teardown() {
   cd "$REPO_ROOT" || exit 1
   local funcs_only; funcs_only="$(source_detect_candidates_functions)"
 
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   cat >"${stubdir}/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""
@@ -409,7 +409,7 @@ SH
   cd "$REPO_ROOT" || exit 1
   local funcs_only; funcs_only="$(source_detect_candidates_functions)"
 
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/ab-542-pat-argv-stubdir.XXXXXX")"
   cat >"${stubdir}/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""

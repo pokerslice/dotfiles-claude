@@ -112,7 +112,7 @@ done
 # calls — actually rejects invalid JSON, using an isolated mktemp file —
 # never any tracked *.example.json — so a concurrent validate-config.sh run
 # scanning the real tree can never observe it (the AB#544 lesson).
-json_neg_fixture="$(mktemp)"
+json_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-json-neg-fixture.XXXXXX")"
 printf '{ invalid json' >"$json_neg_fixture"
 if json_file_valid "$json_neg_fixture"; then
   echo "FAIL: negative control — json_file_valid accepted a deliberately malformed JSON fixture; the JSON gate above cannot be trusted"
@@ -177,7 +177,7 @@ else
   # Negative control: prove permission_list_is_array — the SAME function the
   # check above calls — rejects a string-typed list and accepts an array one,
   # using an isolated mktemp fixture (the AB#544 lesson).
-  shape_neg_fixture="$(mktemp)"
+  shape_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-shape-neg-fixture.XXXXXX")"
   printf '%s' '{"permissions":{"deny":"Bash(sudo:*) Edit(//**/.ssh/**)","ask":["Bash(gh pr merge:*)"]}}' >"$shape_neg_fixture"
   if ! permission_list_is_array "$shape_neg_fixture" deny && permission_list_is_array "$shape_neg_fixture" ask; then
     echo "ok:   negative control — permission_list_is_array rejects a string-typed deny list and accepts an array ask list in an isolated mktemp fixture, confirming the list-shape check above has teeth"
@@ -331,7 +331,7 @@ DENY
   # string-typed list, using isolated mktemp fixtures — never a tracked
   # settings file — so a concurrent validate-config.sh run can never observe
   # them (the AB#544 lesson).
-  dead_neg_fixture="$(mktemp)"
+  dead_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-dead-neg-fixture.XXXXXX")"
   printf '%s' '{"permissions":{"allow":["Write(*)"],"deny":["Write(*)","Edit(//**/.ssh/**)","Write(//**/.ssh/**)","Write(content:AKIA*)","Write(file_path://x)","Write(C:/secrets/**)","NotebookEdit(edit_mode:delete)"],"ask":["Edit(//**/.aws/**)","MultiEdit(//**/.aws/**)","NotebookEdit(*)","NotebookEdit(cell_type:code)"]}}' >"$dead_neg_fixture"
   dead_neg_want="$(printf '%s\n' 'Write(//**/.ssh/**)' 'Write(file_path://x)' 'Write(C:/secrets/**)' 'MultiEdit(//**/.aws/**)')"
   if dead_neg_got="$(dead_path_rules "$dead_neg_fixture")" && [ "$dead_neg_got" = "$dead_neg_want" ]; then
@@ -444,7 +444,7 @@ fi
 # isolated mktemp dir — never settings.json or home/ — so a concurrent
 # validate-config.sh run can never observe these fixtures (the AB#544
 # lesson).
-mirror_neg_dir="$(mktemp -d)"
+mirror_neg_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-mirror-neg-dir.XXXXXX")"
 printf '{"a":1}' >"$mirror_neg_dir/base.json"
 printf '{"a":2}' >"$mirror_neg_dir/mirror.json"
 if settings_mirror_matches "$mirror_neg_dir/mirror.json" "$mirror_neg_dir/base.json"; then
@@ -583,7 +583,7 @@ p663_last_line() { sed '/^[[:space:]]*$/d' | tail -n 1 | LC_ALL=C tr -cd '[:prin
 
 p663_fail=0
 # DEFERRED: AB#865 - no trap removes this temp file if the run is interrupted.
-if ! p663_err="$(mktemp)"; then
+if ! p663_err="$(mktemp "${TMPDIR:-/tmp}/validate-config-p663-err.XXXXXX")"; then
   echo "FAIL: mktemp failed — no shared settings file was checked for plugins"
   p663_fail=1
 else
@@ -714,7 +714,7 @@ fi
 # key, using an isolated mktemp file — never scripts/boards/default-process.json
 # or board-process.json — so a concurrent validate-config.sh run can never
 # observe it (the AB#544 lesson).
-profile_neg_fixture="$(mktemp)"
+profile_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-profile-neg-fixture.XXXXXX")"
 printf '{"workItemTypes":[],"fields":[],"states":[]}' >"$profile_neg_fixture"
 profile_neg_missing="$(process_profile_missing_keys "$profile_neg_fixture")"
 if [ -z "$profile_neg_missing" ]; then
@@ -771,7 +771,7 @@ done < <(find home/agents -name '*.md' -print0)
 # loop above calls — actually fires, using an isolated mktemp file — never
 # home/agents/ — so a concurrent validate-config.sh run can never observe
 # it (the AB#544 lesson).
-agent_fm_neg_fixture="$(mktemp)"
+agent_fm_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-agent-fm-neg-fixture.XXXXXX")"
 printf 'no frontmatter fence here\n' >"$agent_fm_neg_fixture"
 if has_frontmatter_fence "$agent_fm_neg_fixture"; then
   echo "FAIL: negative control — has_frontmatter_fence accepted a fixture with no opening fence; the agent-frontmatter fence check above cannot be trusted"
@@ -862,7 +862,7 @@ fi
 # mktemp file — never under home/ or templates/ — so a concurrent
 # validate-config.sh run scanning those real trees can never observe it
 # (the AB#544 lesson).
-issue_ref_neg_fixture="$(mktemp)"
+issue_ref_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-issue-ref-neg-fixture.XXXXXX")"
 printf 'see #1234 for details\n' >"$issue_ref_neg_fixture"
 issue_ref_neg_hits="$(portable_issue_ref_hits "$issue_ref_neg_fixture")"
 if [ -n "$issue_ref_neg_hits" ]; then
@@ -908,7 +908,7 @@ fi
 # loop above calls — actually fires, using an isolated mktemp file — never
 # under home/ or templates/ — so a concurrent validate-config.sh run
 # scanning those real trees can never observe it (the AB#544 lesson).
-stack_neg_fixture="$(mktemp)"
+stack_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-stack-neg-fixture.XXXXXX")"
 printf 'run flutter test to verify\n' >"$stack_neg_fixture"
 if [ -n "$(portable_single_stack_hits "$stack_neg_fixture")" ]; then
   echo "ok:   negative control — portable_single_stack_hits catches a 'flutter'-shaped fixture, confirming the single-stack scan above has teeth"
@@ -947,7 +947,7 @@ fi
 # individual agent file again, fed via an isolated mktemp file — never
 # README.md itself — so this cannot race a concurrent validate-config.sh
 # run reading the real README (the AB#544 lesson).
-readme_tree_neg_fixture="$(mktemp)"
+readme_tree_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-readme-tree-neg-fixture.XXXXXX")"
 printf '│   ├── agents/\n│   │   └── reviewer.md\n│   ├── hooks/\n' >"$readme_tree_neg_fixture"
 if readme_tree_lists_agents "$readme_tree_neg_fixture"; then
   echo "ok:   negative control — readme_tree_lists_agents catches a fixture tree listing an individual agent file, confirming the README-tree scan above has teeth"
@@ -991,8 +991,8 @@ else
   if [ "$current_block" = "$expected_block" ]; then
     echo "ok:   README component inventory is current"
   elif [ "$fix" -eq 1 ]; then
-    tmp_block="$(mktemp)"
-    tmp_readme="$(mktemp)"
+    tmp_block="$(mktemp "${TMPDIR:-/tmp}/validate-config-tmp-block.XXXXXX")"
+    tmp_readme="$(mktemp "${TMPDIR:-/tmp}/validate-config-tmp-readme.XXXXXX")"
     printf '%s\n' "$expected_block" >"$tmp_block"
     awk -v blockfile="$tmp_block" '
       /^<!-- components:begin -->$/ { while ((getline line < blockfile) > 0) print line; skip=1; next }
@@ -1032,7 +1032,7 @@ fi
 # An extractor that finds no table in a file it was pointed at has drifted, and
 # that is a failure in itself.
 echo "== Dispatch tables route only to agents that exist =="
-dispatch_tmp="$(mktemp)"
+dispatch_tmp="$(mktemp "${TMPDIR:-/tmp}/validate-config-dispatch-tmp.XXXXXX")"
 dispatch_drift=0
 
 # The two table shapes, as separate literal awk programs: passing these regexes
@@ -1187,7 +1187,7 @@ fi
 # above calls — actually fires, using an isolated mktemp file — never
 # scripts/git-hooks/pre-commit — so a concurrent validate-config.sh run can
 # never observe it (the AB#544 lesson).
-precommit_neg_fixture="$(mktemp)"
+precommit_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-precommit-neg-fixture.XXXXXX")"
 chmod -x "$precommit_neg_fixture"
 if is_executable_file "$precommit_neg_fixture"; then
   echo "FAIL: negative control — is_executable_file reported a chmod -x fixture as executable; the pre-commit executable check above cannot be trusted"
@@ -1236,7 +1236,7 @@ fi
 # output) — never home/settings.base.json or home/hooks/ — so a concurrent
 # validate-config.sh run can never observe these fixtures (the AB#544
 # lesson).
-wire_neg_dir="$(mktemp -d)"
+wire_neg_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-wire-neg-dir.XXXXXX")"
 mkdir -p "$wire_neg_dir/hooks"
 printf '#!/usr/bin/env bash\n' >"$wire_neg_dir/hooks/a.sh"
 printf '#!/usr/bin/env bash\n' >"$wire_neg_dir/hooks/c.sh"
@@ -1680,7 +1680,7 @@ fi
 # using an isolated mktemp dir — never tests/requirements/ — so a
 # concurrent validate-config.sh run scanning the real suite can never
 # observe it (the AB#544 lesson).
-hash_neg_dir="$(mktemp -d)"
+hash_neg_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-hash-neg-dir.XXXXXX")"
 printf '@test "REQ-1: does a thing # skip-shaped" {\n  true\n}\n' >"$hash_neg_dir/fixture.bats"
 hash_neg_hit=0
 while IFS= read -r hn_name; do
@@ -1694,6 +1694,359 @@ else
   fail=1
 fi
 rm -rf "$hash_neg_dir"
+
+# =============================================================================
+# Temporary files are made under TMPDIR (AB#869)
+# =============================================================================
+#
+# macOS mktemp called WITHOUT a template ignores TMPDIR and creates its file
+# under the per-user /var/folders directory. Inside the agent sandbox that
+# directory is not writable, so every template-less call fails with
+# "Operation not permitted" and the script or test around it dies in setup.
+# GNU mktemp honours TMPDIR, so CI never sees the defect. The fix is one
+# spelling everywhere: a template under TMPDIR,
+#   mktemp [-d] "${TMPDIR:-/tmp}/<name>.XXXXXX"
+# and this gate keeps it that way.
+#
+# What it scans: every file under scripts/, home/ and tests/ that is shell
+# (named *.sh, *.bash, *.bats or *.zsh, or whose first line is a sh/bash/zsh/
+# bats shebang) and every fenced code block in a *.md file there whose info
+# string is sh, bash, shell, zsh, console or empty (the blocks an agent runs).
+# Heredoc bodies and quoted `-c` scripts are part of the shell file, so a call
+# embedded in either is seen.
+#
+# What counts as a call: the word mktemp — bare, path-qualified
+# (/usr/bin/mktemp), backslash-escaped (\mktemp) or quoted as the command word
+# ("mktemp", 'mktemp') — in COMMAND POSITION: at the start of the
+# (comment-stripped) line; after one of ( ) ` ; | & { ! (so a case arm
+# `foo) mktemp` counts); after one of the keywords then/do/else/elif/if/while/
+# until/exec/command/time; after the bats `run` prefix and its -N / ! /
+# --flag options; after one or more NAME=value assignment prefixes; after a
+# command wrapper — env, nice, nohup, timeout, xargs, builtin or eval, bare or
+# path-qualified, itself in command position — and its options (-flags,
+# numbers and durations, NAME=value, an UPPERCASE name such as env -u FOO);
+# or right after the opening quote of a `-c` script (bash -c, sh -c,
+# bash -lc ...) or of an eval string — followed by whitespace, a separator, a
+# quote, a redirection or the end of the line.
+#
+# What makes a call templated: its OWN arguments — read word by word, honouring
+# quotes, ${...} and $(...), up to the unquoted ) ; | & or backtick (or the
+# closing quote of its `-c` script) that ends the call, redirection targets
+# and the directory after -p excluded — include a non-option word carrying a
+# literal XXX outside a parameter name, and no option carries -t.
+# `mktemp -t prefix.XXXXXX` is template-less here: on macOS -t writes under
+# /var/folders whatever TMPDIR says, the same defect. An XXX that belongs to a
+# second call, a redirection, the -p directory, a parameter name ("$LOG_XXX")
+# or a later word on the line does not count for the call.
+#
+# What it does NOT see (disclosed, not assumed covered): files outside the
+# three trees (docs/, templates/, .github/, the repo root); languages other
+# than shell, and shell carried in JSON (hook commands); extensionless files
+# whose shebang names another shell (dash, ksh) or ends in CR, and *.ksh
+# files; prose and markdown outside an executable fence, fences whose info
+# string is not one of those listed (Bash, shell-session, bats), indented code
+# blocks, and nested, long or block-quoted fences; whole-line `#` comments and
+# anything after a blank-preceded `#` (so a call AFTER a quoted " #" on the
+# same line is missed); a template on a continuation line, or held in a
+# variable (both flagged, fail-closed: put the literal template on the mktemp
+# line); WHERE the template points (a cwd-relative or /tmp template passes); a
+# call reached through a variable or alias (cmd=mktemp; $cmd), through a
+# wrapper not listed above (sudo, doas, stdbuf, a function) or through a
+# wrapper option that takes a lowercase argument (sudo -u bob); a console
+# `$ ` prompt; and any read failure inside the find below (its errors are
+# discarded; the scan-count floor is the only guard).
+# What it flags that is NOT a call (fail-closed, no per-line opt-out — reword,
+# or assemble the word at run time as the control below does): a heredoc body
+# or other prose line inside a shell file or runnable fence that begins with
+# the word; a case pattern line that begins `mktemp)`; an array element
+# a=(mktemp ...) or a=("mktemp" ...).
+# DEFERRED: AB#928 — remaining mktemp-gate detection gaps, TMPDIR semantics, hardcoded /tmp test paths
+mktemp_untemplated_scan() {
+  # Output protocol: one H<TAB>file:line: text per line holding a
+  # template-less call, then N<TAB>count-of-files-scanned once at the end.
+  # Nothing is trusted unless awk exits 0 AND printed the N line. LC_ALL=C:
+  # every awk reads bytes. The single quote arrives as -v sq, not as a regex
+  # escape, so BWK awk (macOS), mawk and gawk all read the program the same way.
+  LC_ALL=C awk -v sq="'" '
+    BEGIN {
+      # a path prefix glued to the word (/usr/bin/), and a NAME=value
+      # assignment word ending the prefix (value bare, "..." or single-quoted)
+      pathre = "[^ \t;|&()`<>=\"" sq "]*/$"
+      asgre = "(^|[ \t])[A-Za-z_][A-Za-z0-9_]*=([^ \t\"" sq "]|\"[^\"]*\"|" sq "[^" sq "]*" sq ")*$"
+      # a command wrapper (bare or path-qualified) that runs the word after
+      # its options: -flags, numbers/durations, NAME=value, an UPPERCASE name
+      wrapre = "(^|[ \t;|&(){}`!])([^ \t;|&()`<>=\"" sq "]*/)?(env|nice|nohup|timeout|xargs|builtin|eval)([ \t]+(-[^ \t]*|[0-9][^ \t]*|[A-Za-z_][A-Za-z0-9_]*=[^ \t]*|[A-Z_][A-Z0-9_]*))*$"
+    }
+    # cmdpos(pre): is the text before the word a command position?
+    function cmdpos(pre,   blank, c) {
+      while (1) {
+        blank = (pre ~ /[ \t]$/)
+        sub(/[ \t]+$/, "", pre)
+        if (pre == "") return 1
+        if (pre ~ /[()`;|&{!]$/) return 1
+        if (!blank) {
+          c = substr(pre, length(pre), 1)
+          if ((c == "\"" || c == sq) && substr(pre, 1, length(pre) - 1) ~ /((^|[ \t])-[A-Za-z]*c|(^|[^A-Za-z0-9_])eval)[ \t]+$/) return 1
+          if (c == "/" && match(pre, pathre)) { pre = substr(pre, 1, RSTART - 1); continue }
+          return 0
+        }
+        if (pre ~ /(^|[^A-Za-z0-9_])(then|do|else|elif|if|while|until|exec|command|time)$/) return 1
+        # bats run is a function, never inside a quoted string: prose such as
+        # echo "then run it" is not a call
+        if (pre ~ /(^|[^A-Za-z0-9_])run([ \t]+(-[A-Za-z0-9=-]*|!))*$/) return (openq(pre) == "")
+        if (match(pre, asgre)) { pre = substr(pre, 1, RSTART - 1) " "; continue }
+        # a wrapper counts only where it is itself in command position, so
+        # prose such as echo "use env mktemp" is not a call
+        if (match(pre, wrapre)) {
+          c = substr(pre, RSTART, 1)
+          if (c ~ /[;|&(){}`!]/) pre = substr(pre, 1, RSTART)
+          else if (c ~ /[ \t]/) pre = substr(pre, 1, RSTART - 1)
+          else pre = ""
+          pre = pre " "
+          continue
+        }
+        return 0
+      }
+    }
+    # openq(s): the quote left open at the end of s ("" when none). $( and (
+    # start a fresh quoting context, as they do in the shell.
+    function openq(s,   n, i, c, cur, stk) {
+      n = length(s); cur = ""; stk = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (cur == sq) { if (c == sq) cur = ""; continue }
+        if (c == "\\") { i++; continue }
+        if (c == "$" && substr(s, i + 1, 1) == "(") { stk = stk (cur == "" ? "n" : "d"); cur = ""; i++; continue }
+        if (cur == "" && c == "(") { stk = stk "n"; continue }
+        if (cur == "" && c == ")" && stk != "") { cur = (substr(stk, length(stk), 1) == "d") ? "\"" : ""; stk = substr(stk, 1, length(stk) - 1); continue }
+        if (c == "\"") { cur = (cur == "\"") ? "" : "\""; continue }
+        if (c == sq && cur == "") cur = sq
+      }
+      return cur
+    }
+    # wend(): close the argument word being read. A redirection target, and
+    # the directory after a -p option, are dropped; an option carrying -t
+    # marks the call; any other word with a literal XXX outside a parameter
+    # name ($LOG_XXX, ${TMPL_XXX}) is its template.
+    function wend(   t) {
+      if (w_have) {
+        if (w_skip) w_skip = 0
+        else if (w_cur ~ /^-/) {
+          if (w_cur ~ /^-[A-Za-z]*t/) w_tflag = 1
+          else if (w_cur ~ /^-[A-Za-z]*p$/) w_skip = 1
+        } else {
+          t = w_cur
+          gsub(/\$\{[^}]*\}/, "", t); gsub(/\$[A-Za-z_][A-Za-z0-9_]*/, "", t)
+          if (t ~ /XXX/) w_tmpl = 1
+        }
+      }
+      w_cur = ""; w_have = 0
+    }
+    # untemplated(s, q): read the arguments of ONE call (s is the text after
+    # the word; q is the quote its -c script was opened with, if any) and
+    # say whether the call lacks a usable template.
+    function untemplated(s, q,   n, i, c, nx, dq, inq, stk) {
+      n = length(s); i = 1; dq = 0; inq = 0; stk = ""
+      w_cur = ""; w_have = 0; w_skip = 0; w_tmpl = 0; w_tflag = 0
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (inq) { w_cur = w_cur c; if (c == sq) inq = 0; i++; continue }
+        if (c == "\\") { w_cur = w_cur substr(s, i, 2); w_have = 1; i += 2; continue }
+        nx = substr(s, i + 1, 1)
+        if (c == "$" && (nx == "(" || nx == "{")) { stk = stk (nx == "(" ? ")" : "}"); w_cur = w_cur c nx; w_have = 1; i += 2; continue }
+        if (stk != "" && c == substr(stk, length(stk), 1)) { stk = substr(stk, 1, length(stk) - 1); w_cur = w_cur c; i++; continue }
+        if (c == "\"") {
+          if (!dq && stk == "" && q == "\"") break
+          dq = !dq; w_cur = w_cur c; w_have = 1; i++; continue
+        }
+        if (dq || stk != "") { w_cur = w_cur c; w_have = 1; i++; continue }
+        if (c == sq) { if (q == sq) break; inq = 1; w_cur = w_cur c; w_have = 1; i++; continue }
+        if (c == " " || c == "\t") { wend(); i++; continue }
+        if (c ~ /[);|&`]/) break
+        if (c == "<" || c == ">") {
+          wend()
+          while (i <= n && (substr(s, i, 1) == "<" || substr(s, i, 1) == ">")) i++
+          if (substr(s, i, 1) == "&") { i++; while (i <= n && substr(s, i, 1) ~ /[0-9-]/) i++ }
+          else w_skip = 1
+          continue
+        }
+        w_cur = w_cur c; w_have = 1; i++
+      }
+      wend()
+      return (!w_tmpl || w_tflag)
+    }
+    # iscall(b, a): the word, with b before it and a after it, is a call
+    # with no usable template.
+    function iscall(b, a) {
+      return ((a == "" || a ~ /^[ \t);|&`"<>]/ || substr(a, 1, 1) == sq) \
+        && cmdpos(b) && untemplated(a, openq(b)))
+    }
+    FNR == 1 {
+      mode = 0; fence = ""
+      if (FILENAME ~ /\.md$/) mode = 2
+      else if (FILENAME ~ /\.(sh|bash|bats|zsh)$/) mode = 1
+      else if ($0 ~ /^#!.*([^A-Za-z0-9_]|^)(sh|bash|zsh|bats)([ \t]|$)/) mode = 1
+      if (mode) scanned++
+    }
+    mode == 0 { next }
+    mode == 2 {
+      if (fence == "") {
+        if (match($0, /^[ \t]*(```|~~~)/)) {
+          fence = substr($0, RSTART + RLENGTH - 3, 3)
+          info = substr($0, RSTART + RLENGTH)
+          sub(/^[`~ \t]*/, "", info); sub(/[^A-Za-z0-9_-].*$/, "", info)
+          runnable = (info ~ /^(sh|bash|shell|zsh|console)?$/)
+        }
+        next
+      }
+      if (index($0, fence) && $0 ~ /^[ \t]*(```|~~~)/) { fence = ""; next }
+      if (!runnable) next
+    }
+    {
+      line = $0
+      if (line ~ /^[ \t]*#/) next
+      sub(/[ \t]#.*$/, "", line)
+      rest = line; pre = ""
+      while ((i = index(rest, "mktemp")) > 0) {
+        before = pre substr(rest, 1, i - 1)
+        after = substr(rest, i + 6)
+        # the word as written, then as a backslash-escaped (\mktemp) or a
+        # quoted (double- or single-quoted) command word
+        c = substr(before, length(before), 1); b2 = substr(before, 1, length(before) - 1)
+        if (iscall(before, after) \
+            || (c == "\\" && iscall(b2, after)) \
+            || ((c == "\"" || c == sq) && substr(after, 1, 1) == c && iscall(b2, substr(after, 2)))) {
+          print "H\t" FILENAME ":" FNR ": " $0; break
+        }
+        pre = before "mktemp"; rest = after
+      }
+    }
+    END { print "N\t" scanned + 0 }
+  ' "$@"
+}
+
+# mktemp_gate_verdict MIN_FILES FILE... — the section's verdict over FILE...:
+# prints its ok:/FAIL: lines and returns 1 when the gate fails (a template-less
+# call, an incomplete scan, or fewer than MIN_FILES shell/markdown files seen),
+# 0 when it passes. The gate below and its negative control both call it.
+mktemp_gate_verdict() {
+  local min="$1" out="" rc=0 scanned hits h
+  shift
+  if [ "$#" -eq 0 ]; then
+    echo "FAIL: the template-less mktemp scan was given no files — it is not looking where it should"
+    return 1
+  fi
+  out="$(mktemp_untemplated_scan "$@")" || rc=$?
+  scanned="$(printf '%s\n' "$out" | sed -n 's/^N	//p')"
+  if [ "$rc" -ne 0 ] || [ -z "$scanned" ]; then
+    echo "FAIL: the template-less mktemp scan did not complete (awk exit $rc) — nothing it printed can be trusted"
+    return 1
+  fi
+  if [ "$scanned" -lt "$min" ]; then
+    echo "FAIL: the template-less mktemp scan examined only $scanned shell/markdown files — it is not looking where it should"
+    return 1
+  fi
+  hits="$(printf '%s\n' "$out" | sed -n 's/^H	//p')"
+  if [ -z "$hits" ]; then
+    echo "ok:   no template-less mktemp in scripts/, home/ or tests/ ($scanned shell/markdown files scanned)"
+    return 0
+  fi
+  while IFS= read -r h; do echo "FAIL: $h"; done <<<"$hits"
+  echo "      ^ macOS mktemp without a template (or with -t) ignores TMPDIR and"
+  echo "        writes under /var/folders, which the agent sandbox cannot write. Give"
+  echo "        every call a template under TMPDIR: mktemp [-d] \"\${TMPDIR:-/tmp}/<name>.XXXXXX\""
+  return 1
+}
+
+echo "== No template-less mktemp in scripts/, home/ or tests/ (AB#869) =="
+mt_files=()
+while IFS= read -r -d '' f; do mt_files+=("$f"); done \
+  < <(find ./scripts ./home ./tests -type f -print0 2>/dev/null)
+if [ "${#mt_files[@]}" -eq 0 ]; then
+  mktemp_gate_verdict 50 || fail=1
+elif ! mktemp_gate_verdict 50 "${mt_files[@]}"; then
+  fail=1
+fi
+
+# Negative control: prove mktemp_gate_verdict — the SAME function the check
+# above calls — FAILS (returns 1) naming exactly the template-less calls in a
+# fixture, one line per call shape it claims to see, and PASSES (returns 0) on
+# a fixture holding only its decoys (templated calls in each of those shapes,
+# a comment, prose in an echo, an assignment of the path, prose outside a
+# markdown fence). The fixtures live in an isolated temp dir, never under the
+# scanned trees, and the word is assembled at run time so this file never
+# holds a literal template-less call of its own.
+mt_neg_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-mktemp-neg.XXXXXX")"
+mt_w="mk"; mt_w="${mt_w}temp"
+# shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
+mt_t='"${TMPDIR:-/tmp}/ok.XXXXXX"'
+{
+  printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' "a=\"\$($mt_w)\""
+  printf '%s\n' "c=\$($mt_w -d 2>/dev/null || $mt_w -d -t tag)"
+  printf '%s\n' "bash -c '$mt_w -u'"
+  printf '%s\n' "e=\$($mt_w) f=\$($mt_w -d $mt_t)"
+  printf '%s\n' "g=\$($mt_w 2>\"\$LOG_XXX\")"
+  printf '%s\n' "h=\$($mt_w -t h.XXXXXX)"
+  printf '%s\n' "run $mt_w -d"
+  printf '%s\n' "TMPDIR=/x $mt_w -d"
+  printf '%s\n' "i=\$(/usr/bin/$mt_w)"
+  printf '%s\n' "case \$x in a) $mt_w -d ;; esac"
+  printf '%s\n' "bash -c \"$mt_w\""
+  printf '%s\n' "sh -c '$mt_w'"
+  printf '%s\n' "bash -lc '$mt_w -d'"
+  printf '%s\n' "env -i PATH=/x $mt_w -d"
+  printf '%s\n' "timeout 10 $mt_w -d"
+  printf '%s\n' "find . | xargs -0 $mt_w"
+  printf '%s\n' "y=\$(\"$mt_w\" -d)"
+  printf '%s\n' "\\$mt_w -d"
+  printf '%s\n' "eval \"$mt_w -d\""
+  printf '%s\n' "m=\$($mt_w -d -p \"\$LOG_XXX\")"
+  printf '%s\n' "n=\$($mt_w \"\$TMPL_XXX\")"
+} >"$mt_neg_dir/fixture.sh"
+{
+  printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' "# a comment naming $mt_w -d is prose"
+  printf '%s\n' "b=\"\$($mt_w -d $mt_t)\""
+  printf '%s\n' "echo \"an isolated $mt_w fixture\""
+  printf '%s\n' "j=\$($mt_w -d $mt_t) k=\$($mt_w $mt_t)"
+  printf '%s\n' "p=\$($mt_w -d 2>/dev/null $mt_t)"
+  printf '%s\n' "run $mt_w -d $mt_t"
+  printf '%s\n' "LC_ALL=C $mt_w -d $mt_t"
+  printf '%s\n' "q=\$(/usr/bin/$mt_w $mt_t)"
+  printf '%s\n' "case \$x in a) $mt_w -d $mt_t ;; esac"
+  printf '%s\n' "bash -c '$mt_w -d $mt_t'"
+  printf '%s\n' "cmd=/usr/bin/$mt_w"
+  printf '%s\n' "${mt_w}_helper -d"
+  printf '%s\n' "command -v $mt_w >/dev/null"
+  printf '%s\n' "echo \"eval $mt_w\""
+  printf '%s\n' "env -i PATH=/x $mt_w -d $mt_t"
+  printf '%s\n' "y=\$(\"$mt_w\" -d $mt_t)"
+  printf '%s\n' "m=\$($mt_w -d -p \"\$TMPDIR\" $mt_t)"
+} >"$mt_neg_dir/clean.sh"
+{
+  printf '%s\n' "$mt_w -d at the start of a prose line"
+  printf '%s\n' '```sh'
+  printf '%s\n' "d=\"\$($mt_w)\""
+  printf '%s\n' '```'
+  printf '%s\n' '```json'
+  printf '%s\n' "$mt_w -d"
+  printf '%s\n' '```'
+} >"$mt_neg_dir/fixture.md"
+mt_neg_rc=0
+mt_neg_out="$(mktemp_gate_verdict 3 "$mt_neg_dir/fixture.sh" "$mt_neg_dir/clean.sh" "$mt_neg_dir/fixture.md")" || mt_neg_rc=$?
+mt_neg_got="$(printf '%s\n' "$mt_neg_out" | sed -n 's/^FAIL: [^:]*\/\([a-z]*\.[a-z]*:[0-9]*\):.*/\1/p' | tr '\n' ' ')"
+mt_neg_want="fixture.sh:2 fixture.sh:3 fixture.sh:4 fixture.sh:5 fixture.sh:6 fixture.sh:7 fixture.sh:8 fixture.sh:9 fixture.sh:10 fixture.sh:11 fixture.sh:12 fixture.sh:13 fixture.sh:14 fixture.sh:15 fixture.sh:16 fixture.sh:17 fixture.sh:18 fixture.sh:19 fixture.sh:20 fixture.sh:21 fixture.sh:22 fixture.md:3 "
+mt_pos_rc=0
+mt_pos_out="$(mktemp_gate_verdict 1 "$mt_neg_dir/clean.sh")" || mt_pos_rc=$?
+if [ "$mt_neg_rc" -eq 1 ] && [ "$mt_neg_got" = "$mt_neg_want" ] \
+  && [ "$mt_pos_rc" -eq 0 ] && [ "${mt_pos_out#ok:}" != "$mt_pos_out" ]; then
+  echo "ok:   negative control — mktemp_gate_verdict fails on a fixture naming exactly its 21 template-less call shapes and one markdown sh-fence call, and passes a fixture of their templated twins and decoys"
+else
+  echo "FAIL: negative control — mktemp_gate_verdict returned $mt_neg_rc flagging [${mt_neg_got}] (want 1 flagging [${mt_neg_want}]) and returned $mt_pos_rc on the decoys (want 0); the template-less mktemp gate above cannot be trusted"
+  fail=1
+fi
+rm -rf "$mt_neg_dir"
 
 # =============================================================================
 # Shipped scripts parse under /bin/bash (AB#518 round 2; scripts/drain/ added by AB#529)
@@ -1741,7 +2094,7 @@ if [ -x /bin/bash ]; then
   # there, so asserting rejection would itself be a false test; note and
   # skip instead of faking a result.
   if /bin/bash --version 2>/dev/null | head -1 | grep -qE 'version 3\.'; then
-    neg_fixture="$(mktemp)"
+    neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-neg-fixture.XXXXXX")"
     cat >"$neg_fixture" <<'FIXTURE'
 #!/usr/bin/env bash
 foo() {
@@ -2080,7 +2433,7 @@ else
   # is overridable expressly for this) — never docs/board-port.md — so a
   # concurrent validate-config.sh run reading the real contract can never
   # observe it (the AB#544 lesson).
-  board_neg_dir="$(mktemp -d)"
+  board_neg_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-board-neg-dir.XXXXXX")"
   board_neg_doc="$board_neg_dir/board-port-fixture.md"
   cat >"$board_neg_doc" <<'BOARDFIXTURE'
 Contract version: 1.0.0
@@ -2116,7 +2469,7 @@ BOARDFIXTURE
   # the real gate performs (via board_setup_definitions | awk, exactly as
   # board_setup_definition itself does) comes back empty for a real
   # platform when pointed at the fixture directory.
-  board_neg_setup_empty_dir="$(mktemp -d)"
+  board_neg_setup_empty_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-board-neg-setup-empty-dir.XXXXXX")"
   board_neg_setup_hit="$(board_setup_definitions "$board_neg_setup_empty_dir" 2>/dev/null | awk -F'\t' -v p="github" '$1 == p {print $2; exit}')"
   if [ -n "$board_neg_setup_hit" ]; then
     echo "FAIL: negative control — a setup definition was found in a deliberately empty fixture directory; the platform-mapping/setup check above cannot be trusted"
@@ -2295,7 +2648,7 @@ else
   # version line is mutated — never the tracked file itself — so a
   # concurrent validate-config.sh run can never observe it (the AB#544
   # lesson).
-  forge_ver_neg_fixture="$(mktemp)"
+  forge_ver_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-forge-ver-neg-fixture.XXXXXX")"
   sed 's/^Contract-Version:.*/Contract-Version: 0.0.0-fixture/' "$forge_doc" >"$forge_ver_neg_fixture"
   forge_ver_neg_doc_version="$(forge_contract_version_of "$forge_ver_neg_fixture")"
   if [ -n "$forge_ver_neg_doc_version" ] && [ "$forge_ver_neg_doc_version" != "$forge_port_version" ]; then
@@ -2338,7 +2691,7 @@ done
 # an isolated mktemp file — never forge.env or templates/forge.env*.example
 # — so a concurrent validate-config.sh run can never observe it (the
 # AB#544 lesson).
-forge_cred_neg_fixture="$(mktemp)"
+forge_cred_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-forge-cred-neg-fixture.XXXXXX")"
 printf 'GH_TOKEN=ghp_deadbeef\n' >"$forge_cred_neg_fixture"
 if grep -qE "^[[:space:]]*(export[[:space:]]+)?(${forge_cred_vars})=" "$forge_cred_neg_fixture"; then
   echo "ok:   negative control — a fixture assigning GH_TOKEN is caught by the forge-credential scan above, confirming it has teeth"
@@ -2376,7 +2729,7 @@ done
 # board config too, using an isolated mktemp file — never board.env or
 # templates/board.env*.example — so a concurrent validate-config.sh run can
 # never observe it (the AB#544 lesson).
-board_cred_neg_fixture="$(mktemp)"
+board_cred_neg_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-board-cred-neg-fixture.XXXXXX")"
 printf 'AZURE_DEVOPS_PAT=abc123\n' >"$board_cred_neg_fixture"
 if grep -qE "^[[:space:]]*(export[[:space:]]+)?(${forge_cred_vars})=" "$board_cred_neg_fixture"; then
   echo "ok:   negative control — a fixture assigning AZURE_DEVOPS_PAT is caught by the board-credential scan above, confirming it has teeth"
@@ -2488,7 +2841,7 @@ done
 # it reports is discarded.
 forge_walk_err=""
 forge_walk_rc=0
-if ! forge_walk_files="$(mktemp)"; then
+if ! forge_walk_files="$(mktemp "${TMPDIR:-/tmp}/validate-config-forge-walk-files.XXXXXX")"; then
   echo "FAIL: could not make a temp file for the code-host-access walk; the scan below scanned nothing"
   forge_walk_files=/dev/null
   forge_walk_rc=1
@@ -2598,7 +2951,7 @@ fi
 # `gh pr merge` added fails it. And the gate's pin lookup must answer "no pin"
 # for a file that has none, or the unpinned-entry FAIL above could never fire.
 pin_ctl_re='^gh[[:space:]]+pr[[:space:]]+list$'
-if ! pin_fixture="$(mktemp)"; then
+if ! pin_fixture="$(mktemp "${TMPDIR:-/tmp}/validate-config-pin-fixture.XXXXXX")"; then
   echo "FAIL: negative control — could not make a fixture to test the per-file pin; the pin above is unproven"
   fail=1
 else
@@ -2813,7 +3166,7 @@ fi
 # pipe_mask_path_check fail-closed control below. An isolated mktemp -d,
 # entirely outside home/hooks/ and home/skills/drain/, proves the same thing
 # with zero risk of a concurrent sibling run ever seeing it.
-pipe_mask_trav_dir="$(mktemp -d 2>/dev/null || mktemp -d -t pipe-mask-544)"
+pipe_mask_trav_dir="$(mktemp -d "${TMPDIR:-/tmp}/pipe-mask-544.XXXXXX")"
 pipe_mask_trav_fixture="$pipe_mask_trav_dir/traversal-fixture.sh"
 # shellcheck disable=SC2016 # single-quoted on purpose: literal fixture text, never meant to expand
 printf '#!/usr/bin/env bash\nchecks | tail && land_proposal "$id"\n' >"$pipe_mask_trav_fixture"
@@ -3370,7 +3723,7 @@ gate_falsification_check() {
 # validate-config.sh's own "adapter declarations" and "operation set" checks
 # were invisible to this gate) — so a new section that ships without a
 # manifest line fails this gate the same run it was added.
-real_gates="$(mktemp)"
+real_gates="$(mktemp "${TMPDIR:-/tmp}/validate-config-real-gates.XXXXXX")"
 find home/hooks -name '*.sh' ! -name 'lib.sh' -exec basename {} .sh \; \
   | sed 's/^/hook:/' >>"$real_gates"
 if [ -f scripts/git-hooks/pre-commit ]; then
@@ -3398,7 +3751,7 @@ meta_fixture_all_ok=1
 meta_fixture_check() {
   local desc="$1" gates_content="$2" manifest_content="$3" baseline_content="$4" want="$5"
   local gf mf bf out
-  gf="$(mktemp)"; mf="$(mktemp)"; bf="$(mktemp)"
+  gf="$(mktemp "${TMPDIR:-/tmp}/validate-config.XXXXXX")"; mf="$(mktemp "${TMPDIR:-/tmp}/validate-config.XXXXXX")"; bf="$(mktemp "${TMPDIR:-/tmp}/validate-config.XXXXXX")"
   printf '%s' "$gates_content" >"$gf"
   printf '%s' "$manifest_content" >"$mf"
   printf '%s' "$baseline_content" >"$bf"
@@ -3558,7 +3911,7 @@ meta_fixture_check "stale baseline pair (comm -13)" \
 # Sandbox them in an mktemp dir, entirely outside the scanned tree (home/**,
 # scripts/**, tests/**), so a concurrent `bats --jobs` run can never observe
 # them (the AB#544 raced-fixture lesson).
-_gfc_bats_dir="$(mktemp -d 2>/dev/null || mktemp -d -t gfc-bats-549)"
+_gfc_bats_dir="$(mktemp -d "${TMPDIR:-/tmp}/gfc-bats-549.XXXXXX")"
 printf '@test "an unrelated fixture test name" {\n}\n' >"$_gfc_bats_dir/nomatch.bats"
 meta_fixture_check "bats anchor matches no @test name" \
   "section:bats-nomatch fixture
@@ -3587,7 +3940,7 @@ rm -rf "$_gfc_bats_dir"
 
 # Two arms fire on a MISSING input FILE, not a malformed line — the fixture is
 # the absent path itself, so they go through meta_direct_check.
-_gfc_dir_ok="$(mktemp -d 2>/dev/null || mktemp -d -t gfc-dir-549)"
+_gfc_dir_ok="$(mktemp -d "${TMPDIR:-/tmp}/gfc-dir-549.XXXXXX")"
 : >"$_gfc_dir_ok/gates"
 printf '# no allowlisted entries\n' >"$_gfc_dir_ok/manifest"
 : >"$_gfc_dir_ok/baseline"
@@ -3626,7 +3979,7 @@ fi
 # so a concurrent `bats --jobs` run cannot see them. (Full dynamic closure —
 # mutate a real referenced control against a live gate and assert it goes red —
 # remains the documented follow-up; this narrowing is the interim step.)
-_cn_dir="$(mktemp -d 2>/dev/null || mktemp -d -t gfc-cn-549)"
+_cn_dir="$(mktemp -d "${TMPDIR:-/tmp}/gfc-cn-549.XXXXXX")"
 # Rejected (rc 3): a bare unconditional echo, AND — the AB#549 review BLOCKER —
 # an unconditional echo whose lower-indent predecessor merely ENDS in ")":
 # a `$(...)` command substitution and an `arr=(...)` array literal. Before the

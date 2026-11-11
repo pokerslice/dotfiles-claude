@@ -41,7 +41,7 @@ setup() {
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Stub az to return a fake AAD token
   cat >"$stubdir/az" <<'SH'
@@ -88,7 +88,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Stub az to return a token (but it should be ignored)
   cat >"$stubdir/az" <<'SH'
@@ -145,7 +145,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # No az stub (command not found)
 
@@ -190,7 +190,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Stub az to exit successfully but return empty output
   cat >"$stubdir/az" <<'SH'
@@ -243,7 +243,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Stub az to fail
   cat >"$stubdir/az" <<'SH'
@@ -288,7 +288,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Stub az to return a fake AAD token
   cat >"$stubdir/az" <<'SH'
@@ -336,7 +336,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Stub az to return AAD token
   cat >"$stubdir/az" <<'SH'
@@ -447,7 +447,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   export RUNNER_ID=history-runner
 
@@ -509,7 +509,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   export RUNNER_ID=create-runner
 
@@ -553,7 +553,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   export RUNNER_ID=update-runner
 
@@ -604,7 +604,7 @@ SH
   # are deterministic and do not make live network calls
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Stub az to exit non-zero (simulates unavailable/not-logged-in); it records any
   # call, because with AZDO_DISABLE_AAD=1 (setup) az must not even be consulted.
@@ -654,7 +654,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-377-stubdir.XXXXXX")"
 
   # Even if az is stubbed to return a token, it should be ignored
   cat >"$stubdir/az" <<'SH'

@@ -915,7 +915,7 @@ _vbar_run_clean() {
     echo "verification-bar.sh: '$src' is not a git worktree" >&2
     exit 66  # EX_NOINPUT
   }
-  clone="$(mktemp -d)" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 73; }
+  clone="$(mktemp -d "${TMPDIR:-/tmp}/verification-bar-clone.XXXXXX")" || { echo "verification-bar.sh: could not create a temp dir" >&2; exit 73; }
   # Removed by _vbar_cleanup on every exit path, together with the host lock.
   _VBAR_CLONE="$clone"
   _vbar_install_traps

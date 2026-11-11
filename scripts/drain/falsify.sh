@@ -150,7 +150,7 @@ for _rel in "${_fal_impls[@]}"; do
   fi
 done
 
-_fal_snap="$(mktemp -d)" || _fal_stop "could not create a snapshot directory"
+_fal_snap="$(mktemp -d "${TMPDIR:-/tmp}/falsify-snap.XXXXXX")" || _fal_stop "could not create a snapshot directory"
 
 # Restore runs on EVERY exit: the tree must come back exactly as it was, whether
 # the test failed, passed, or the script itself died between swap and restore.

@@ -134,7 +134,7 @@ _refuse_if_query_unsupported() {
 # one degraded call is an acceptable trade against killing the scan.
 _get_item_quiet() {
   local out rc=0 errfile=""
-  errfile="$(mktemp 2>/dev/null)" || errfile=""
+  errfile="$(mktemp "${TMPDIR:-/tmp}/detect-candidates-errfile.XXXXXX" 2>/dev/null)" || errfile=""
   if [ -n "$errfile" ]; then
     out="$(get_item "$@" 2>"$errfile")" || rc=$?
     grep -i 'NOTICE' "$errfile" >&2 || true

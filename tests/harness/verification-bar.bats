@@ -9,7 +9,7 @@
 setup() {
   REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
   BAR="${REPO}/scripts/drain/verification-bar.sh"
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/verification-bar-bats.XXXXXX")"
   # The host-wide bar lock (AB#883) must never be the operator's real one:
   # every bar these tests start takes it HERE (the env -i runs below pass it
   # explicitly). An inherited VBAR_LOCK_HELD (this suite running inside a bar,

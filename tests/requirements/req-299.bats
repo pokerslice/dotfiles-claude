@@ -157,7 +157,7 @@ EOF
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-299-stubdir.XXXXXX")"
 
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
@@ -199,7 +199,7 @@ EOF
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-299-stubdir.XXXXXX")"
 
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash

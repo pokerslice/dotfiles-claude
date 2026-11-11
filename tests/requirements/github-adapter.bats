@@ -1,5 +1,4 @@
 #!/usr/bin/env bats
-# @verifies REQ-324
 # GitHub adapter — implements the board-port operations against Issues + Projects v2.
 # Hermetic: BOARD_DRY_RUN=1 forces dry-run, so no network/gh calls are made.
 bats_require_minimum_version 1.5.0   # `run --separate-stderr` (AB#643 tests)
@@ -79,7 +78,7 @@ setup() {
 
 @test "github: port.sh dispatches query_ready to the github adapter" {
   cd "$REPO_ROOT" || exit 1
-  tmp="$(mktemp)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/github-adapter.XXXXXX")"
   cat >"$tmp" <<EOF
 BOARD_PLATFORM=github
 GITHUB_OWNER=pokerslice

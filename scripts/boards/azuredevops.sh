@@ -318,7 +318,7 @@ http_patch() {
 
   # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
-  response_file="$(mktemp)" || { echo "  ERROR: $context: cannot allocate temp file" >&2; return 2; }
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: $context: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${response_file:-}"' RETURN
 
   local http_status curl_rc=0
@@ -462,7 +462,7 @@ record_verification() {
   # Query for child work items (RDs) of the requirement
   local relations_url="${azdo_base_url}/wit/workitems/${req_work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local relations_file
-  relations_file="$(mktemp)"
+  relations_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-relations-file.XXXXXX")"
   trap 'rm -f "${relations_file:-}"' RETURN
 
   local rc=0
@@ -497,7 +497,7 @@ record_verification() {
     # Check if this child is an RD
     local child_url="${azdo_base_url}/wit/workitems/${child_id}?api-version=${AZDO_API_VERSION}"
     local child_file
-    child_file="$(mktemp)"
+    child_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-child-file.XXXXXX")"
 
     # curl own exit status is checked explicitly, same as http_get above
     # (AB#542 closed the prior silent-exit gap at this site). PAT basic auth
@@ -588,7 +588,7 @@ record_verification() {
   # Check existing relations
   local rd_relations_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local rd_relations_file
-  rd_relations_file="$(mktemp)"
+  rd_relations_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-rd-relations-file.XXXXXX")"
   trap 'rm -f "${rd_relations_file:-}"' RETURN
 
   rc=0
@@ -822,7 +822,7 @@ _adapter_create_item() {
   # A temp-file failure is FAILED (2): under `set -e` a bare failing
   # assignment would exit 1, which reads as a benign DECLINED skip.
   local response_file
-  response_file="$(mktemp)" || { echo "  ERROR: create_item: cannot allocate temp file" >&2; return 2; }
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: create_item: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${response_file:-}"' RETURN
 
   # curl's own exit status (as opposed to the HTTP status captured via -w)
@@ -1089,7 +1089,7 @@ _adapter_query_ready() {
   query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
 
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1181,7 +1181,7 @@ _adapter_query_stale_claims() {
   # precision"), because WIQL date comparisons default to day precision.
   # query_ready's WIQL has no date/time comparison so it doesn't need this.
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1223,7 +1223,7 @@ _adapter_claim_item() {
   local get_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
 
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1255,7 +1255,7 @@ _adapter_claim_item() {
   local update_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
 
   local claim_response_file
-  claim_response_file="$(mktemp)"
+  claim_response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-claim-response-file.XXXXXX")"
   trap 'rm -f "${claim_response_file:-}"' RETURN
 
   # curl's own exit status is checked explicitly — see http_get above
@@ -1349,7 +1349,7 @@ _adapter_query() {
   query_payload="$(jq -n --arg q "$wiql" '{query: $q}')"
 
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1380,7 +1380,7 @@ _adapter_get_item() {
   local get_url="${azdo_base_url}/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
 
   local response_file
-  response_file="$(mktemp)"
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1411,7 +1411,7 @@ _adapter_get_relations() {
 
   # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
-  response_file="$(mktemp)" || { echo "  ERROR: get relations for $work_item_id: cannot allocate temp file" >&2; return 2; }
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: get relations for $work_item_id: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1481,7 +1481,7 @@ _adapter_list_items() {
   # `{}`, a missing .value or a short one would otherwise read as fewer items.
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local f acc rc2 chunk batch_url want
-  f="$(mktemp)"; acc="$(mktemp)"; trap 'rm -f "${f:-}" "${acc:-}"' RETURN
+  f="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; acc="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${f:-}" "${acc:-}"' RETURN
   for chunk in "${chunk_list[@]}"; do
     batch_url="${azdo_base_url}/wit/workitems?ids=${chunk}&fields=System.Id,System.Title,System.State&api-version=${AZDO_API_VERSION}"
     rc2=0
@@ -1527,7 +1527,7 @@ _adapter_delete_item() {
   local del_url="${azdo_base_url}/wit/workitems/${id}?api-version=${AZDO_API_VERSION}"
   [ -n "$destroy" ] && del_url="${del_url}&destroy=true"
 
-  local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
+  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"' RETURN
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
     # PAT basic auth — credential goes to curl via stdin (-K -), never argv
@@ -1573,7 +1573,7 @@ _adapter_add_comment() {
   local payload
   payload="$(jq -n --arg t "$text" '{text: $t}')"
 
-  local response_file; response_file="$(mktemp)"; trap 'rm -f "${response_file:-}"' RETURN
+  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"' RETURN
   http_post "$comment_url" "application/json" "$payload" "$response_file" "add comment to work item $work_item_id"
 }
 
@@ -1593,7 +1593,7 @@ _adapter_get_comments() {
 
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local url="${azdo_base_url}/wit/workItems/${work_item_id}/comments?api-version=7.1-preview.3"
-  local rf; rf="$(mktemp)"; trap 'rm -f "${rf:-}"' RETURN
+  local rf; rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${rf:-}"' RETURN
   local rc=0
   http_get "$url" "$rf" "get comments for work item $work_item_id" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"

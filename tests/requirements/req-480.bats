@@ -16,9 +16,9 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 HOOKS="${REPO_ROOT}/home/hooks"
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-480-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
-  WORK="$(mktemp -d)"; WORK="$(cd -P "$WORK" && pwd)"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/req-480-work.XXXXXX")"; WORK="$(cd -P "$WORK" && pwd)"
   unset CLAUDE_GATE_OVERRIDE
   # Hermetic git: the guard resolves the default branch from config, and this
   # machine's SYSTEM gitconfig (Xcode ships init.defaultBranch=main) is not

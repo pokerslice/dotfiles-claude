@@ -39,7 +39,7 @@ FIXTURE_FORGE_PAT="vQ24rzYyoBezVQAa3DnIgwYbxTxaqK0jcBlreWjzRU0x5PKEkF24"
 FIXTURE_FIGD_PAT="figd_NxakieS4p6rwz5rktNRWihS7hyJPlJtG7A2oOFmJwbbY" # gitleaks:allow
 
 setup() {
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/gitleaks-precommit.XXXXXX")"
   SCRATCH="$TMP/scratch-repo"
   mkdir -p "$SCRATCH/scripts/git-hooks"
   git init -q "$SCRATCH"

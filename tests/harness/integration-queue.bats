@@ -29,7 +29,7 @@ setup() {
   REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
   PORT="${REPO}/scripts/forge/port.sh"
   QUEUE="${REPO}/scripts/forge/queue.sh"
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/integration-queue.XXXXXX")"
 
   # A knob leaked in from the invoking shell turns these assertions vacuous.
   unset FORGE_DRY_RUN FORGE_MOCK_NO_IDENTITY FORGE_MOCK_IDENTITY_REJECTED
@@ -122,7 +122,7 @@ if [ -n "${STATUS_PROBE:-}" ]; then
 fi
 if [ -n "${ADVANCE_ONCE:-}" ] && [ ! -f "$ADVANCE_ONCE" ]; then
   : >"$ADVANCE_ONCE"
-  tmp="$(mktemp)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/integration-queue.XXXXXX")"
   jq --arg b "$FORGE_QUEUE_BASE" \
      '.branch_tips[$b] = "tip-hijacked"' "$FORGE_MOCK_STATE" >"$tmp" && mv "$tmp" "$FORGE_MOCK_STATE"
 fi
@@ -146,7 +146,7 @@ EOF
 jq -r --arg b "$1" '.branch_tips[$b] // "none"' "$FORGE_MOCK_STATE"
 if [ -n "${MOVE_AFTER_FIRST_READ:-}" ] && [ ! -f "$MOVE_AFTER_FIRST_READ" ]; then
   : >"$MOVE_AFTER_FIRST_READ"
-  tmp="$(mktemp)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/integration-queue.XXXXXX")"
   jq --arg b "$1" '.branch_tips[$b] = "tip-moved"' "$FORGE_MOCK_STATE" >"$tmp" \
     && mv "$tmp" "$FORGE_MOCK_STATE"
 fi
@@ -2664,7 +2664,7 @@ setup_file() {
 # run's output; returns its exit status.
 plant_and_validate() {
   local rel="$1" content="$2" parent sandbox rc=0
-  parent="$(mktemp -d)"
+  parent="$(mktemp -d "${TMPDIR:-/tmp}/integration-queue-parent.XXXXXX")"
   sandbox="$parent/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$sandbox"
   mkdir -p "$(dirname "$sandbox/$rel")"

@@ -22,7 +22,7 @@ setup() {
   DOC="${REPO}/docs/forge-port.md"
   PORT="${REPO}/scripts/forge/port.sh"
   ADAPTER="${FORGE_CONFORMANCE_ADAPTER:-mock}"
-  TMP="$(mktemp -d)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/forge-conformance.XXXXXX")"
 
   # A leaked knob from the invoking shell would turn assertions vacuous.
   unset FORGE_DRY_RUN FORGE_MOCK_NO_IDENTITY FORGE_MOCK_AUTH_CAPABILITY
