@@ -15,7 +15,7 @@
 #   load '../lib/fixture-repo'
 #   setup_file() { fixture_repo_build_template "$REPO_ROOT" "$BATS_FILE_TMPDIR/template" "scripts/install.sh"; }
 #   setup()      {
-#     local parent; parent="$(mktemp -d)"
+#     local parent; parent="$(mktemp -d "${TMPDIR:-/tmp}/fixture.XXXXXX")"
 #     SCRATCH_REPO="$parent/repo"   # never independently created/removed — no
 #                                   # mktemp-then-rmdir TOCTOU window for
 #                                   # something else to occupy the name first

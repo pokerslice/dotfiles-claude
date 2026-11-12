@@ -13,7 +13,7 @@ RESOLVER="${REPO_ROOT}/scripts/boards/resolve-runner-id.sh"
 HOOK="${REPO_ROOT}/home/hooks/gate-tracked-edit.sh"
 
 setup() {
-  TMP="$(mktemp -d)"; TMP="$(cd -P "$TMP" && pwd)"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/req-337-runner-id.XXXXXX")"; TMP="$(cd -P "$TMP" && pwd)"
   CFG="$TMP/cfg"; mkdir -p "$CFG"
 }
 

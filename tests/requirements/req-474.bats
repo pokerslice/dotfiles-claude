@@ -16,17 +16,18 @@ setup_file() {
 }
 
 setup() {
-  # Canonicalise (cd -P): mktemp hands back /var/folders/... and macOS' /var
-  # is itself a symlink to /private/var, which would otherwise make the
-  # foreign-symlink guard's own `cd -P` resolution disagree with install.sh's
-  # plain `pwd` REPO_DIR even when the symlink legitimately points at the repo.
-  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  # Canonicalise (cd -P): mktemp hands back a path under TMPDIR (or /tmp),
+  # and on macOS both /var/folders/... and /tmp sit behind a symlink to
+  # /private/..., which would otherwise make the foreign-symlink guard's own
+  # `cd -P` resolution disagree with install.sh's plain `pwd` REPO_DIR even
+  # when the symlink legitimately points at the repo.
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-474-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
   # AB#540/L1: a fresh, never-shared child name under a just-created mktemp
   # dir, not `mktemp -d` followed by `rmdir` — the latter has a TOCTOU window
   # between removing the directory and fixture_repo_copy recreating it where
   # something else could occupy the name first.
-  SCRATCH_PARENT="$(mktemp -d)"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
+  SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/req-474-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
 }
@@ -39,7 +40,7 @@ teardown() {
 }
 
 @test "REQ-474: ~/.claude symlinked to a directory that is not this repo aborts installation and touches nothing" {
-  ELSEWHERE="$(mktemp -d)"; ELSEWHERE="$(cd -P "$ELSEWHERE" && pwd)"
+  ELSEWHERE="$(mktemp -d "${TMPDIR:-/tmp}/req-474-elsewhere.XXXXXX")"; ELSEWHERE="$(cd -P "$ELSEWHERE" && pwd)"
   printf 'pre-existing\n' >"$ELSEWHERE/marker.txt"
   ln -s "$ELSEWHERE" "$FAKE_HOME/.claude"
 

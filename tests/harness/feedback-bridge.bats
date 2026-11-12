@@ -16,24 +16,216 @@ load feedback-bridge
 
 setup() { bridge_setup; }
 
-# --- no intake yet ----------------------------------------------------------------
+# --- the intake it reads -------------------------------------------------------------
 
-# @verifies REQ-652: until the public intake exists the bridge does nothing, and the environment cannot name one.
-@test "REQ-652: as shipped (no intake pinned) the bridge says so in one line, exits 0, and touches neither gh nor the board" {
+# @verifies REQ-652: the bridge reads the harness's pinned intake and only it; the environment cannot name another.
+@test "REQ-652: as shipped the bridge reads the pinned intake, and an inherited FEEDBACK_INTAKE_GITHUB_REPO does not redirect it" {
   mock_board
   before="$(cat "$MOCK_BOARD_STATE")"
-  run --separate-stderr bash "${FB}/bridge.sh"
+  export GH_STUB_REPO="pokerslice/harness-feedback"
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere bash "${FB}/bridge.sh"
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+  # every gh call named the pinned intake, none the inherited one
+  [ "$(grep -c '^ARGV: <issue> <list> ' "$GH_LOG")" -eq 1 ]
+  grep -qF '<--repo> <github.com/pokerslice/harness-feedback>' "$GH_LOG"
+  no_match "$GH_LOG" 'evil'
+  # an empty intake imports nothing
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
+# @verifies REQ-652: with no intake pinned the bridge does nothing, and the environment cannot name one.
+@test "REQ-652: with the intake constant emptied the bridge says so in one line, exits 0, and touches neither gh nor the board" {
+  unpin_bridge
+  mock_board
+  before="$(cat "$MOCK_BOARD_STATE")"
+  run --separate-stderr bash "$BRIDGE"
   [ "$status" -eq 0 ]
-  [ "$output" = "bridge: no intake repository yet (AB#761); nothing imported." ]
+  [ "$output" = "bridge: no intake repository is pinned; nothing imported." ]
   [ "$(gh_calls)" -eq 0 ]
   [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
 
   # an inherited variable of the constant's name selects nothing
-  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere GH_STUB_REPO=evil/elsewhere bash "${FB}/bridge.sh"
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere GH_STUB_REPO=evil/elsewhere bash "$BRIDGE"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"no intake repository yet (AB#761)"* ]] || false
+  [ "$output" = "bridge: no intake repository is pinned; nothing imported." ]
   [ "$(gh_calls)" -eq 0 ]
   [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
+# @verifies REQ-652: a broken intake constant is never read as "no intake": the bridge fails loudly and touches nothing.
+@test "REQ-652: a malformed intake constant, even one carrying the no-intake token, stops the bridge with exit 3 and touches neither gh nor the board" {
+  pin_bridge malformed
+  set_intake_constant malformed "${HROOT}/scripts/feedback/github-issues.sh" "bad value (no-intake)"
+  mock_board
+  before="$(cat "$MOCK_BOARD_STATE")"
+  run --separate-stderr bash "$BRIDGE"
+  [ "$status" -eq 3 ] || { echo "status ${status}: ${output} / ${stderr}"; false; }
+  [ "$stderr" = "ERROR: the harness intake cannot be resolved: the harness intake constant is not an owner/repo name" ]
+  [[ "$output" != *"no intake repository is pinned"* ]] || false
+  [ -z "$output" ]
+  [ "$(gh_calls)" -eq 0 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
+# The shared rewrite helper (feedback-intake-pin.bash) touches only a scratch
+# copy: a path that climbs out of $BATS_TEST_TMPDIR through "..", or a value the
+# sourced copy would expand, is refused and the file is left as it was.
+@test "set_intake_constant refuses a .. path out of BATS_TEST_TMPDIR and a value holding \$ or a backtick" {
+  pin_bridge guard
+  f="${HROOT}/scripts/feedback/github-issues.sh"
+  orig="$(cat "$f")"
+  # an outside file reached through "..", with a decoy assignment the rewrite would match
+  # DEFERRED: AB#877 (cleanup is inline, not unconditional)
+  outside="$(mktemp -d "${BATS_TEST_TMPDIR}/../intake-guard.XXXXXX")"
+  mkdir -p "${outside}/scripts/feedback"
+  echo 'FEEDBACK_INTAKE_GITHUB_REPO="keep/me"' >"${outside}/scripts/feedback/github-issues.sh"
+  climb="${BATS_TEST_TMPDIR}/../$(basename "$outside")/scripts/feedback/github-issues.sh"
+  [ -f "$climb" ]
+  run set_intake_constant guard "$climb" "acme/other"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"guard: refusing to rewrite ${climb}: not a scratch copy under"* ]] || false
+  grep -qxF 'FEEDBACK_INTAKE_GITHUB_REPO="keep/me"' "${outside}/scripts/feedback/github-issues.sh"
+  rm -rf "$outside"
+  # values the sourced scratch copy would expand
+  # shellcheck disable=SC2016
+  for v in 'acme/$(id)' 'acme/${HOME}' 'acme/`id`'; do
+    run set_intake_constant guard "$f" "$v"
+    [ "$status" -eq 1 ] || { echo "accepted: $v"; false; }
+    [[ "$output" == *"guard: the intake value '${v}' holds a character the rewrite cannot carry"* ]] || false
+  done
+  [ "$(cat "$f")" = "$orig" ]
+  # and a plain value under the scratch root still goes through
+  set_intake_constant guard "$f" "acme/other"
+  grep -qxF 'FEEDBACK_INTAKE_GITHUB_REPO="acme/other"' "$f"
+}
+
+# --- the intake repository's versioned configuration (templates/feedback-intake/) ----
+
+# An issue opened by hand on the intake starts from the saved-report template,
+# not a blank form (a static check of the config; the next test exercises the
+# delivery path the template describes).
+@test "REQ-652: the intake's issue config disables blank issues and offers exactly one template, for a saved report" {
+  d="${REPO_ROOT}/templates/feedback-intake/.github/ISSUE_TEMPLATE"
+  grep -qx 'blank_issues_enabled: false' "${d}/config.yml"
+  [ "$(grep -c '^blank_issues_enabled:' "${d}/config.yml")" -eq 1 ]
+  # it says the transport bypasses templates, so nobody reads it as governing gh's issues
+  grep -q 'bypasses issue templates' "${d}/config.yml"
+  [ "$(find "$d" -type f -name '*.md' | wc -l | tr -d ' ')" -eq 1 ]
+  t="${d}/saved-report.md"
+  [ "$(sed -n 1p "$t")" = "---" ]
+  grep -q '^name: ' "$t"
+  grep -q '^about: ' "$t"
+  # the template applies no label: classes are labelled at triage
+  no_match "$t" '^labels:'
+  flat="$(tr '\n' ' ' <"$t" | sed 's/  */ /g')"
+  [[ "$flat" == *'`<!-- harness-feedback/1 -->`'* ]] || false
+  [[ "$flat" == *"VERBATIM"* ]] || false
+  [[ "$flat" == *'`### Machine-readable report`'* ]] || false
+  [[ "$flat" == *'`Title: `'* ]] || false
+  # it opens by saying the box becomes public, and what the filer can and cannot undo
+  [[ "$flat" == *"becomes a public issue that anyone can read, under your GitHub account."* ]] || false
+  [[ "$flat" == *"You can close or edit it later but not delete it, and its edit history stays public."* ]] || false
+  # it sends the filer to the skill first, which re-asks; filing by hand does not
+  [[ "$flat" == *'Prefer the skill: '*'Ask the `/harness-feedback` skill to file the saved file again'*'and asks you first. Filing by hand skips that.'* ]] || false
+  # it names the Origin line and why editing it out by hand does not remove the origin
+  [[ "$flat" == *'Check the origin first. The body'"'"'s `- **Origin:**` line'*'the `### Machine-readable report` block carries the same origin'* ]] || false
+}
+
+# @verifies REQ-652: a report saved locally and filed by hand reaches the board parsed by schema, like a sent one.
+@test "REQ-652: a saved bundle pasted as the intake template instructs is imported parsed as harness-feedback/1" {
+  # a real bundle, from the port's bundle floor (no feedback.env)
+  run --separate-stderr bash "${FB}/port.sh" preview --class friction --skill drain --phase publish \
+    --text "No network on the train; filing this later." --out "${T}/r.json"
+  [ "$status" -eq 0 ]
+  approval="$(jq -r .approval <<<"$output")"
+  run --separate-stderr bash "${FB}/port.sh" submit --payload "${T}/r.json" --approve "$approval"
+  [ "$status" -eq 0 ]
+  path="$(jq -r .location <<<"$output")"
+  # where the bundle really puts each part: the marker, the Title: line, the body's first line
+  [ "$(grep -nxF '<!-- harness-feedback-bundle/1 -->' "$path" | cut -d: -f1)" = "1" ]
+  title_n="$(grep -n '^Title: ' "$path" | head -n 1 | cut -d: -f1)"
+  body_n="$(grep -nxF '<!-- harness-feedback/1 -->' "$path" | head -n 1 | cut -d: -f1)"
+  [[ "$title_n" =~ ^[0-9]+$ ]] && [[ "$body_n" =~ ^[0-9]+$ ]] || { echo "bundle layout: title ${title_n:-none}, body ${body_n:-none}"; false; }
+  # the template names exactly those lines, so a reporter following it cuts the bundle there
+  ordinal() { case "$1" in 1) echo first ;; 2) echo second ;; 3) echo third ;; 4) echo fourth ;; 5) echo fifth ;; 6) echo sixth ;; *) echo "line-$1" ;; esac; }
+  tflat="$(tr '\n' ' ' <"${REPO_ROOT}/templates/feedback-intake/.github/ISSUE_TEMPLATE/saved-report.md" | sed 's/  */ /g')"
+  [[ "$tflat" == *'its first line is `<!-- harness-feedback-bundle/1 -->`'* ]] || { echo "template: no first-line marker"; false; }
+  [[ "$tflat" == *'copy the text after `Title: ` on its '"$(ordinal "$title_n")"' line'* ]] || { echo "template does not name the bundle's Title: line, the $(ordinal "$title_n")"; false; }
+  [[ "$tflat" == *'`<!-- harness-feedback/1 -->` (its '"$(ordinal "$body_n")"' line) to the end'* ]] || { echo "template does not name the body's first line, the $(ordinal "$body_n")"; false; }
+  # what the template says, applied to the bundle: the title after "Title: ", the body from that line on, verbatim
+  title="$(sed -n "${title_n}p" "$path")"
+  title="${title#Title: }"
+  body="$(tail -n +"$body_n" "$path")"
+  [ "$(sed -n 1p <<<"$body")" = "<!-- harness-feedback/1 -->" ]
+  pin_bridge
+  mock_board
+  issue 31 "$title" "$body"
+  run --separate-stderr bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+  [[ "$output" == *"imported acme/harness#31 as board item "*" (harness-feedback/1)"* ]] || false
+  desc="$(story 31 | jq -r '.description')"
+  [[ "$desc" == *"<p>intake-parse: harness-feedback/1</p>"* ]] || false
+  [[ "$desc" == *"No network on the train; filing this later."* ]] || false
+}
+
+# The triage labels and the report classes cannot drift apart (a drift guard:
+# neither the transport nor the bridge applies a label).
+@test "REQ-652: the intake's class labels are exactly the classes report-schema.jq accepts, one label each" {
+  labels="${REPO_ROOT}/templates/feedback-intake/labels.json"
+  schema="${FB}/report-schema.jq"
+  # the classes the schema accepts: its literal list, which must agree with the
+  # list its own error message names, and each of which it really accepts
+  src="$(grep -oE 'any\(\["[a-z", ]+\]\[\]; \. == \$c\)' "$schema" | grep -oE '"[a-z]+"' | tr -d '"' | LC_ALL=C sort)"
+  [ "$(grep -c . <<<"$src")" -ge 2 ]
+  run --separate-stderr bash "${FB}/port.sh" preview --class bug --skill drain --phase publish --text "a class probe" --out "${T}/r.json"
+  [ "$status" -eq 0 ]
+  msg="$(jq -c '.class = "not-a-class"' "${T}/r.json" | jq -r -f "$schema" | jq -r '.[]' | sed -n 's/^class must be one of //p' | tr '|' '\n' | LC_ALL=C sort)"
+  [ "$src" = "$msg" ] || { echo "schema list: ${src} / message: ${msg}" >&2; false; }
+  while IFS= read -r c; do
+    [ "$(jq -c --arg c "$c" '.class = $c' "${T}/r.json" | jq -c -f "$schema")" = "[]" ] || { echo "schema refuses ${c}" >&2; false; }
+  done <<<"$src"
+  # the labels: valid JSON, one per class, named class:<class>, each with a colour and a description
+  jq -e 'type == "array" and all(.[]; type == "object" and (keys == ["color", "description", "name"])
+           and (.color | test("^[0-9a-f]{6}$")) and (.description | length > 0))' "$labels" >/dev/null
+  got="$(jq -r '.[].name' "$labels" | LC_ALL=C sort)"
+  want="$(sed 's/^/class:/' <<<"$src" | LC_ALL=C sort)"
+  [ "$got" = "$want" ] || { echo "labels: ${got} / classes: ${want}" >&2; false; }
+  [ "$(jq 'length' "$labels")" -eq "$(grep -c . <<<"$src")" ]
+}
+
+@test "REQ-652: the documented label loop, run by a POSIX sh, creates exactly the labels in labels.json" {
+  labels="${REPO_ROOT}/templates/feedback-intake/labels.json"
+  doc="${REPO_ROOT}/docs/feedback-port.md"
+  # the block between the markers, without its fences, with the placeholder filled
+  block="$(awk '/<!-- intake-labels:begin -->/ { f = 1; next } /<!-- intake-labels:end -->/ { f = 0 } f && !/^ *```/' "$doc")"
+  [ "$(grep -c 'gh label create' <<<"$block")" -eq 1 ]
+  grep -qF -- '--repo <owner>/<repo>' <<<"$block"
+  block="${block//<owner>\/<repo>/acme/harness}"
+  printf '%s\n' "$block" >"${T}/labels.sh"
+  # a gh that logs each label create, one argument per line (descriptions hold spaces)
+  mkdir -p "${T}/lbin"
+  cat >"${T}/lbin/gh" <<'STUB'
+#!/bin/sh
+[ "$1 $2" = "label create" ] || { echo "label stub: unexpected gh $*" >&2; exit 99; }
+{ printf 'CREATE'; for a in "$@"; do printf '\t%s' "$a"; done; printf '\n'; } >>"$LABEL_LOG"
+STUB
+  chmod +x "${T}/lbin/gh"
+  # dash where there is one (no bash-isms survive it), else the system sh
+  shell="$(command -v dash || command -v sh)"
+  # run from anywhere but the harness checkout, labels.json is not there: it fails, and creates nothing
+  : >"${T}/labels.log"
+  run --separate-stderr env PATH="${T}/lbin:${PATH}" LABEL_LOG="${T}/labels.log" "$shell" "${T}/labels.sh"
+  [ "$status" -ne 0 ] || { echo "the loop succeeded with no labels.json"; false; }
+  [ ! -s "${T}/labels.log" ]
+  # from the harness checkout, as documented
+  run --separate-stderr env PATH="${T}/lbin:${PATH}" LABEL_LOG="${T}/labels.log" \
+    "$shell" -c 'cd "$1" && . "$2"' _ "$REPO_ROOT" "${T}/labels.sh"
+  [ "$status" -eq 0 ] || { echo "${shell}: ${stderr}"; false; }
+  # exactly one create per label, with its name, colour and description, forced, on the given repo
+  want="$(jq -r '.[] | ["CREATE", "label", "create", .name, "--color", .color, "--description", .description, "--force", "--repo", "acme/harness"] | join("\t")' "$labels" | LC_ALL=C sort)"
+  got="$(LC_ALL=C sort "${T}/labels.log")"
+  [ "$got" = "$want" ] || { echo "got: ${got}"; echo "want: ${want}"; false; }
+  [ "$(grep -c . "${T}/labels.log")" -eq "$(jq 'length' "$labels")" ]
 }
 
 @test "REQ-652: the bridge takes no option at all: there is no way to name another intake" {

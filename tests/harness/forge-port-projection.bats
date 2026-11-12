@@ -44,9 +44,9 @@ setup_file() {
 }
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/forge-port-projection-fake-home.XXXXXX")"
   export HOME="$FAKE_HOME"
-  SCRATCH_PARENT="$(mktemp -d)"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
+  SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/forge-port-projection-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
   FORGE_DIR="$FAKE_HOME/.claude/forge"

@@ -143,7 +143,7 @@ setup() {
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-324-stubdir.XXXXXX")"
 
   # Create curl stub that returns work item in InDevelopment state
   cat >"$stubdir/curl" <<'SH'
@@ -188,7 +188,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-324-stubdir.XXXXXX")"
 
   # Create curl stub that simulates successful atomic claim
   cat >"$stubdir/curl" <<'SH'
@@ -235,7 +235,7 @@ SH
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-324-stubdir.XXXXXX")"
 
   # Create curl stub that simulates revision conflict
   cat >"$stubdir/curl" <<'SH'

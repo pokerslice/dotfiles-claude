@@ -1,0 +1,10 @@
+# The issue chooser of the harness's public feedback intake repository.
+# The maintainer copies templates/feedback-intake/.github/ into that repository
+# (docs/feedback-port.md § Intake repository setup); nothing applies it
+# automatically.
+#
+# Blank issues are off, so an issue opened by hand starts from the one
+# template, which files a saved report. This governs the web form only: the
+# github-issues transport files with `gh issue create --title ... --body-file -`,
+# which bypasses issue templates entirely.
+blank_issues_enabled: false

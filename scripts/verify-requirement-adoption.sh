@@ -487,7 +487,7 @@ if [ "$_adopt_harness_root" = "$_adopt_repo_abs" ]; then
   _adopt_harness_is_target=true
 fi
 
-_adopt_tmpd="$(mktemp -d 2>/dev/null)" || _adopt_stop "could not create a temporary directory"
+_adopt_tmpd="$(mktemp -d "${TMPDIR:-/tmp}/verify-requirement-adoption.XXXXXX" 2>/dev/null)" || _adopt_stop "could not create a temporary directory"
 trap 'rm -rf "$_adopt_tmpd"' EXIT
 
 # -----------------------------------------------------------------------------

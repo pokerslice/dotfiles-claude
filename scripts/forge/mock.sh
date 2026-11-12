@@ -121,7 +121,7 @@ _mock_update() {
   local filter="$1"; shift
   local f tmp
   f="$(_mock_state_path)"
-  tmp="$(mktemp)" || { echo "ERROR: mock forge state update could not create a temporary file" >&2; return 1; }
+  tmp="$(mktemp "${TMPDIR:-/tmp}/forge-mock.XXXXXX")" || { echo "ERROR: mock forge state update could not create a temporary file" >&2; return 1; }
   if jq "$@" "$filter" "$f" >"$tmp"; then
     mv "$tmp" "$f"
     return 0

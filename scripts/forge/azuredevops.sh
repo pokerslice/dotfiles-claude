@@ -297,7 +297,7 @@ _adapter_propose_change() {
   # exact) would not be the same text. jq --rawfile preserves the file verbatim,
   # and this is the same --in-file path the completion below already uses.
   local body rc=0 out
-  body="$(mktemp)" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
+  body="$(mktemp "${TMPDIR:-/tmp}/forge-azdo-body.XXXXXX")" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
   if ! jq -n --rawfile d "$body_file" --arg t "$title" \
         --arg s "refs/heads/${branch}" --arg g "refs/heads/${base}" \
         '{sourceRefName:$s, targetRefName:$g, title:$t, description:$d}' >"$body"; then
@@ -457,7 +457,7 @@ _adapter_land_proposal() {
   # Completing through the REST resource states the strategy exactly, so the
   # port never reports "landed with rebase" over a merge commit.
   local body rc=0 out
-  body="$(mktemp)" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
+  body="$(mktemp "${TMPDIR:-/tmp}/forge-azdo-body.XXXXXX")" || { echo "ERROR: could not create a temporary file for the request body" >&2; return 1; }
   if ! jq -n --arg ms "$merge_strategy" \
         '{status:"completed", completionOptions:{mergeStrategy:$ms, deleteSourceBranch:false}}' >"$body"; then
     rm -f "$body"

@@ -49,7 +49,7 @@ setup() {
   source "${REPO_ROOT}/scripts/boards/azuredevops.sh"
 
   # board.env fixtures for full port.sh dispatch tests.
-  AZ_CFG="$(mktemp)"
+  AZ_CFG="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-az-cfg.XXXXXX")"
   cat >"$AZ_CFG" <<EOF
 BOARD_PLATFORM=azuredevops
 AZDO_ORG=dummy-org
@@ -58,7 +58,7 @@ AZDO_COMPONENT=dummy
 AZDO_COMPONENT_ID=1
 EOF
 
-  GH_CFG="$(mktemp)"
+  GH_CFG="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-gh-cfg.XXXXXX")"
   cat >"$GH_CFG" <<EOF
 BOARD_PLATFORM=github
 GITHUB_OWNER=pokerslice
@@ -81,8 +81,8 @@ teardown() {
 # -----------------------------------------------------------------------------
 
 @test "REQ-509: (a) create_item with a spaced work-item type never puts a literal space in the request URL" {
-  local stubdir; stubdir="$(mktemp -d)"
-  local url_file; url_file="$(mktemp)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
+  local url_file; url_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-url-file.XXXXXX")"
 
   cat >"$stubdir/curl" <<SH
 #!/bin/bash
@@ -116,7 +116,7 @@ SH
 }
 
 @test "REQ-509: (a) create_item surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
 
   # Simulate a curl-level failure (e.g. CURLE_URL_MALFORMAT): curl still
   # prints the -w placeholder but exits non-zero, as real curl does.
@@ -148,8 +148,8 @@ SH
 # -----------------------------------------------------------------------------
 
 @test "REQ-509: (b) create_item produces a valid JSON payload for a description containing newlines and quotes" {
-  local stubdir; stubdir="$(mktemp -d)"
-  local payload_file; payload_file="$(mktemp)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
+  local payload_file; payload_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-payload-file.XXXXXX")"
 
   cat >"$stubdir/curl" <<SH
 #!/bin/bash
@@ -189,8 +189,8 @@ SH
 }
 
 @test "REQ-509: (b) update_item produces a valid JSON payload for a field value containing a newline" {
-  local stubdir; stubdir="$(mktemp -d)"
-  local payload_file; payload_file="$(mktemp)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
+  local payload_file; payload_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-payload-file.XXXXXX")"
 
   cat >"$stubdir/curl" <<SH
 #!/bin/bash
@@ -251,9 +251,9 @@ SH
 }
 
 @test "REQ-509: (c) azdo add_comment posts to the comments API with a jq-escaped text body" {
-  local stubdir; stubdir="$(mktemp -d)"
-  local payload_file; payload_file="$(mktemp)"
-  local url_file; url_file="$(mktemp)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
+  local payload_file; payload_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-payload-file.XXXXXX")"
+  local url_file; url_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-url-file.XXXXXX")"
 
   cat >"$stubdir/curl" <<SH
 #!/bin/bash
@@ -312,7 +312,7 @@ SH
 # -----------------------------------------------------------------------------
 
 @test "REQ-509: (d) claim_item surfaces an identity-requirement diagnostic on HTTP 400 (AssignedTo rejected)" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
 
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
@@ -389,8 +389,8 @@ SH
 # -----------------------------------------------------------------------------
 
 @test "REQ-509: (g) query_stale_claims sends timePrecision=true so AzDO accepts the ChangedDate/time comparison" {
-  local stubdir; stubdir="$(mktemp -d)"
-  local url_file; url_file="$(mktemp)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
+  local url_file; url_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-url-file.XXXXXX")"
 
   # Recorded-fixture stub: behaves exactly like the real AzDO wit/wiql
   # endpoint did on 2026-09-20 — 400 with the captured
@@ -435,7 +435,7 @@ SH
 }
 
 @test "REQ-509: (g) query_stale_claims surfaces the real AzDO 400 diagnostic and exits non-zero, never a success-lie" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
 
   # Simulates a regression back to the pre-fix request shape (no
   # timePrecision=true): AzDO rejects it every time, and the adapter must
@@ -465,7 +465,7 @@ SH
 }
 
 @test "REQ-509: (g) port.sh query_stale_claims exits non-zero end-to-end on a 400, not just the adapter function" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
 
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
@@ -503,7 +503,7 @@ SH
 @test "REQ-509: (h) create_item with no --field does not abort with 'unbound variable' under bash 3.2" {
   [ -x /bin/bash ] || skip "no /bin/bash on this platform"
 
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""
@@ -536,7 +536,7 @@ SH
 @test "REQ-509: (h) update_item with no --field does not abort with 'unbound variable' under bash 3.2" {
   [ -x /bin/bash ] || skip "no /bin/bash on this platform"
 
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 out=""; prev=""
@@ -581,7 +581,7 @@ SH
 # -----------------------------------------------------------------------------
 
 @test "REQ-509: (j) http_get surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 printf '%s' "000"
@@ -589,7 +589,7 @@ exit 6
 SH
   chmod +x "$stubdir/curl"
 
-  local outfile; outfile="$(mktemp)"
+  local outfile; outfile="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-outfile.XXXXXX")"
   AZURE_DEVOPS_EXT_PAT=dummy
   _AZDO_AUTH_HEADER=PAT
   PATH="$stubdir:$PATH" run http_get "https://example.invalid/x" "$outfile" "test get"
@@ -602,7 +602,7 @@ SH
 }
 
 @test "REQ-509: (j) http_patch surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 printf '%s' "000"
@@ -622,7 +622,7 @@ SH
 }
 
 @test "REQ-509: (j) query_ready surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 printf '%s' "000"
@@ -646,7 +646,7 @@ SH
 }
 
 @test "REQ-509: (j) query_stale_claims surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 printf '%s' "000"
@@ -670,7 +670,7 @@ SH
 }
 
 @test "REQ-509: (j) delete_item surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 printf '%s' "000"
@@ -694,7 +694,7 @@ SH
 }
 
 @test "REQ-509: (j) query (WIQL passthrough) surfaces a curl-level failure as a stderr diagnostic, never a silent bare exit" {
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 printf '%s' "000"
@@ -720,7 +720,7 @@ SH
 @test "REQ-509: (j) http_post exists as a shared POST wrapper and diagnoses a curl-level failure" {
   declare -F http_post >/dev/null
 
-  local stubdir; stubdir="$(mktemp -d)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
   cat >"$stubdir/curl" <<'SH'
 #!/bin/bash
 printf '%s' "000"
@@ -728,7 +728,7 @@ exit 6
 SH
   chmod +x "$stubdir/curl"
 
-  local outfile; outfile="$(mktemp)"
+  local outfile; outfile="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-outfile.XXXXXX")"
   AZURE_DEVOPS_EXT_PAT=dummy
   _AZDO_AUTH_HEADER=PAT
   PATH="$stubdir:$PATH" run http_post "https://example.invalid/x" "application/json" '{"a":1}' "$outfile" "test post"
@@ -748,9 +748,9 @@ SH
 }
 
 @test "REQ-509: (j) add_comment still posts to the comments API correctly after the http_post refactor" {
-  local stubdir; stubdir="$(mktemp -d)"
-  local payload_file; payload_file="$(mktemp)"
-  local url_file; url_file="$(mktemp)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
+  local payload_file; payload_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-payload-file.XXXXXX")"
+  local url_file; url_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-url-file.XXXXXX")"
 
   cat >"$stubdir/curl" <<SH
 #!/bin/bash
@@ -796,8 +796,8 @@ SH
 }
 
 @test "REQ-509: (j) create_item does not double-encode a work-item type that already contains a percent sign" {
-  local stubdir; stubdir="$(mktemp -d)"
-  local url_file; url_file="$(mktemp)"
+  local stubdir; stubdir="$(mktemp -d "${TMPDIR:-/tmp}/board-port-adapter-defects-stubdir.XXXXXX")"
+  local url_file; url_file="$(mktemp "${TMPDIR:-/tmp}/board-port-adapter-defects-url-file.XXXXXX")"
 
   cat >"$stubdir/curl" <<SH
 #!/bin/bash

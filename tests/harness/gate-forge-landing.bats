@@ -31,9 +31,9 @@ HOOK="${HOOKS}/gate-forge-landing.sh"
 OP='land_proposal'
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/gate-forge-landing-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
-  WORK="$(mktemp -d)"; WORK="$(cd -P "$WORK" && pwd)"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/gate-forge-landing-work.XXXXXX")"; WORK="$(cd -P "$WORK" && pwd)"
   # A leaked override would turn every ask assertion below into a vacuous pass.
   unset CLAUDE_GATE_OVERRIDE
   LOG="$FAKE_HOME/.claude/gate-log.jsonl"

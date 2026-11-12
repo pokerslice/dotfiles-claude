@@ -1,5 +1,4 @@
 #!/usr/bin/env bats
-# @verifies REQ-324
 # GitHub adapter — implements the board-port operations against Issues + Projects v2.
 # Hermetic: BOARD_DRY_RUN=1 forces dry-run, so no network/gh calls are made.
 bats_require_minimum_version 1.5.0   # `run --separate-stderr` (AB#643 tests)
@@ -79,7 +78,7 @@ setup() {
 
 @test "github: port.sh dispatches query_ready to the github adapter" {
   cd "$REPO_ROOT" || exit 1
-  tmp="$(mktemp)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/github-adapter.XXXXXX")"
   cat >"$tmp" <<EOF
 BOARD_PLATFORM=github
 GITHUB_OWNER=pokerslice
@@ -205,7 +204,7 @@ fi
 if [ "\$1 \$2" = "api graphql" ]; then
   case "\$*" in
     *subIssues*)
-      echo '{"data":{"repository":{"issue":{"parent":{"number":7},"subIssues":{"nodes":[{"number":11}]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"sa":{"text":"#42"}}]}}}}}' ;;
+      echo '{"data":{"repository":{"issue":{"parent":{"number":7,"repository":{"nameWithOwner":"o/r"}},"subIssues":{"nodes":[{"number":11,"repository":{"nameWithOwner":"o/r"}}]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"sa":{"text":"#42"}}]}}}}}' ;;
     *)
       echo '{"data":{"repository":{"issue":{"number":123,"title":"real title","body":"b","state":"OPEN","issueType":{"name":"Story"},"labels":{"nodes":[]},"assignees":{"nodes":[]},"projectItems":{"nodes":[{"project":{"id":"PVT_x"},"st":{"name":"New"},"pr":{"number":3},"sa":{"text":null}}]}}}}}' ;;
   esac
@@ -307,4 +306,162 @@ STUB
       [ ! -s "$BATS_TEST_TMPDIR/gh.log" ]
     done
   done
+}
+
+# -----------------------------------------------------------------------------
+# AB#859 — get_item answers `state_changed`: when the item entered its current
+# state. On this board the state is the Project v2 "Delivery State" field, so it
+# is the time that field value was last set (its updatedAt), and null where the
+# item has no state value or GitHub answers no such time. The time is untrusted
+# transport data: only a strict ISO-8601 UTC timestamp is passed on, anything
+# else is null. The gh transport is stubbed — nothing here touches a real board.
+# -----------------------------------------------------------------------------
+
+# _ab859_gh_stub — a gh whose get_item answer carries the Delivery State value
+# $GH_STUB_ST (JSON, or null), with its updatedAt only when the query selects it
+# INSIDE the `st:` Delivery State single-select fragment (as GraphQL does: an
+# unselected field is never answered), so moving updatedAt to another fragment,
+# or dropping it there, answers no date. Prints the stub dir.
+_ab859_gh_stub() {
+  local stub="$BATS_TEST_TMPDIR/bin"; mkdir -p "$stub"
+  cat >"$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1 $2" = "auth status" ]; then exit 0; fi
+if [ "$1 $2" = "api graphql" ]; then
+  q=""
+  for a in "$@"; do case "$a" in query=*) q="${a#query=}" ;; esac; done
+  sel=false
+  if printf '%s' "$q" | tr '\n\t' '  ' | grep -qE 'st:[[:space:]]*fieldValueByName\(name:[[:space:]]*"Delivery State"\)[[:space:]]*\{[[:space:]]*\.\.\.[[:space:]]*on[[:space:]]+ProjectV2ItemFieldSingleSelectValue[[:space:]]*\{([^{}]*[^{}A-Za-z0-9_])?updatedAt([^{}A-Za-z0-9_][^{}]*)?\}'; then
+    sel=true
+  fi
+  jq -cn --argjson st "$GH_STUB_ST" --argjson sel "$sel" '
+    {data: {repository: {issue: {number: 123, title: "t", body: "b", state: "OPEN", issueType: {name: "Story"},
+      labels: {nodes: []}, assignees: {nodes: []},
+      projectItems: {nodes: [{project: {id: "PVT_x"},
+        st: (if $st == null or $sel then $st else ($st | del(.updatedAt)) end),
+        pr: null, sa: null}]}}}}}'
+  exit 0
+fi
+exit 0
+STUB
+  chmod +x "$stub/gh"
+  echo "$stub"
+}
+
+@test "AB859: get_item answers state_changed, the time its Delivery State value was last set" {
+  local stub; stub="$(_ab859_gh_stub)"
+  cd "$REPO_ROOT" || exit 1
+  run env PATH="$stub:$PATH" GH_STUB_ST='{"name":"Deployed","updatedAt":"2026-07-01T09:00:00Z"}' \
+    bash -c "$_ab643_cfg; _adapter_get_item 123"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.fields.State' <<<"$output")" = "Deployed" ]
+  [ "$(jq -r '.state_changed' <<<"$output")" = "2026-07-01T09:00:00Z" ]
+  # A fractional second is still the strict shape; the collector cuts it.
+  run env PATH="$stub:$PATH" GH_STUB_ST='{"name":"Released","updatedAt":"2026-07-01T09:00:00.125Z"}' \
+    bash -c "$_ab643_cfg; _adapter_get_item 123"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.state_changed' <<<"$output")" = "2026-07-01T09:00:00.125Z" ]
+}
+
+@test "AB859: get_item answers state_changed null when the item has no state value or no usable time" {
+  local stub st; stub="$(_ab859_gh_stub)"
+  cd "$REPO_ROOT" || exit 1
+  for st in 'null' '{"name":"Deployed"}' '{"name":"Deployed","updatedAt":null}' \
+            '{"updatedAt":"2026-07-01T09:00:00Z"}' \
+            '{"name":"Deployed","updatedAt":""}' \
+            '{"name":"Deployed","updatedAt":"yesterday"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01 09:00:00Z"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01T09:00:00+02:00"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01T09:00Z"}' \
+            '{"name":"Deployed","updatedAt":"2026-07-01T09:00:00Z\n<script>"}' \
+            '{"name":"Deployed","updatedAt":" 2026-07-01T09:00:00Z"}' \
+            '{"name":"Deployed","updatedAt":1751360400}' \
+            '{"name":"Deployed","updatedAt":["2026-07-01T09:00:00Z"]}'; do
+    run env PATH="$stub:$PATH" GH_STUB_ST="$st" bash -c "$_ab643_cfg; _adapter_get_item 123"
+    echo "st=$st: status=$status output=$output"
+    [ "$status" -eq 0 ]
+    # Present and null: the board was read and gives no date, not a missing key.
+    jq -e 'has("state_changed") and .state_changed == null' <<<"$output"
+  done
+}
+
+# -----------------------------------------------------------------------------
+# AB#859 — one GitHub Project can hold issues from several repositories, but a
+# work-item id is an issue number in GITHUB_REPO. The project-item read keeps
+# only this repository's issues (owner/name compared case-insensitively, as
+# GitHub does), so another repository's number never reaches get_item,
+# get_relations, get_comments, a claim or a page; get_relations likewise answers
+# only this repository's parent, sub-issues and Satisfies references.
+# -----------------------------------------------------------------------------
+
+# _ab859_multirepo_stub — a gh serving a Project that holds issues of o/r (named
+# "O/R" by the Project, to prove the case-insensitive match), of other
+# repositories, and a non-Issue item; and an issue whose parent, sub-issues and
+# Satisfies text cross repositories. The repository is answered only when the
+# query selects it. Prints the stub dir.
+_ab859_multirepo_stub() {
+  local stub="$BATS_TEST_TMPDIR/bin"; mkdir -p "$stub"
+  cat >"$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1 $2" = "auth status" ]; then exit 0; fi
+[ "$1 $2" = "api graphql" ] || exit 0
+q=""
+for a in "$@"; do case "$a" in query=*) q="${a#query=}" ;; esac; done
+case "$q" in *nameWithOwner*) sel=true ;; *) sel=false ;; esac
+case "$q" in
+  *"items(first:100"*)
+    jq -cn --argjson sel "$sel" '
+      def node($n; $repo; $state; $labels):
+        {updatedAt: "2020-01-01T00:00:00Z", state: {name: $state}, prio: null,
+         content: ({number: $n, title: "t\($n)", issueType: {name: "Story"}, labels: {nodes: [$labels[] | {name: .}]}}
+                   + if $sel then {repository: {nameWithOwner: $repo}} else {} end)};
+      {data: {node: {items: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: [
+        node(5; "O/R"; "New"; ["agent-ready"]),
+        node(6; "o/other"; "New"; ["agent-ready"]),
+        node(7; "o/r2"; "New"; ["agent-ready"]),
+        node(8; "oo/r"; "New"; ["agent-ready"]),
+        node(9; "o/r"; "InDevelopment"; []),
+        node(10; "o/other"; "InDevelopment"; []),
+        {updatedAt: "2020-01-01T00:00:00Z", state: {name: "InDevelopment"}, prio: null, content: {}}
+      ]}}}}' ;;
+  *subIssues*)
+    jq -cn --argjson sel "$sel" '
+      def r($repo): if $sel then {repository: {nameWithOwner: $repo}} else {} end;
+      {data: {repository: {issue: {parent: ({number: 7} + r("o/other")),
+        subIssues: {nodes: [({number: 11} + r("O/r")), ({number: 12} + r("o/other")), {number: 13}]},
+        projectItems: {nodes: [{project: {id: "PVT_x"}, sa: {text: "#42 o/other#43 O/R#44 oo/r#45"}}]}}}}}' ;;
+esac
+exit 0
+STUB
+  chmod +x "$stub/gh"
+  echo "$stub"
+}
+
+@test "AB859: list_items, query_ready and query_stale_claims answer only this repository's issues from a Project that holds several" {
+  local stub; stub="$(_ab859_multirepo_stub)"
+  cd "$REPO_ROOT" || exit 1
+  run --separate-stderr env -u BOARD_DRY_RUN PATH="$stub:$PATH" bash -c "$_ab643_cfg; _adapter_list_items Story"
+  echo "list_items: status=$status output=$output stderr=$stderr"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[].id]' <<<"$output")" = "[5,9]" ]
+  run --separate-stderr env -u BOARD_DRY_RUN PATH="$stub:$PATH" bash -c "$_ab643_cfg; _adapter_query_ready"
+  echo "query_ready: status=$status output=$output stderr=$stderr"
+  [ "$status" -eq 0 ]
+  [ "$output" = "5" ]
+  run --separate-stderr env -u BOARD_DRY_RUN PATH="$stub:$PATH" bash -c "$_ab643_cfg; _adapter_query_stale_claims 60"
+  echo "query_stale_claims: status=$status output=$output stderr=$stderr"
+  [ "$status" -eq 0 ]
+  [ "$output" = "9" ]
+}
+
+@test "AB859: get_relations answers only this repository's parent, sub-issues and Satisfies references" {
+  local stub; stub="$(_ab859_multirepo_stub)"
+  cd "$REPO_ROOT" || exit 1
+  run --separate-stderr env -u BOARD_DRY_RUN PATH="$stub:$PATH" bash -c "$_ab643_cfg; _adapter_get_relations 1"
+  echo "get_relations: status=$status output=$output stderr=$stderr"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | select(.type == "Parent")]' <<<"$output")" = "[]" ]
+  [ "$(jq -c '[.[] | select(.type == "Child") | .number]' <<<"$output")" = "[11]" ]
+  [ "$(jq -c '[.[] | select(.type == "Satisfies") | .number]' <<<"$output")" = "[42,44]" ]
 }

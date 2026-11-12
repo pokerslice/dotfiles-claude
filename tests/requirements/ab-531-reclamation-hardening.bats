@@ -452,7 +452,7 @@ setup_github() {
 
 @test "AB531 (bonus): classify_http_status surfaces the response body's .message on an unexpected 4xx" {
   setup_azdo
-  local body; body="$(mktemp)"
+  local body; body="$(mktemp "${TMPDIR:-/tmp}/ab-531-body.XXXXXX")"
   printf '%s' '{"message":"You cannot supply a time with the date when running a query using date precision."}' > "$body"
   run classify_http_status 400 "query stale claims" "$body"
   [ "$status" -eq 2 ]
@@ -462,7 +462,7 @@ setup_github() {
 
 @test "AB531 (bonus): classify_http_status degrades cleanly when there is no message field" {
   setup_azdo
-  local body; body="$(mktemp)"
+  local body; body="$(mktemp "${TMPDIR:-/tmp}/ab-531-body.XXXXXX")"
   printf '%s' '{"other":"field"}' > "$body"
   run classify_http_status 400 "query stale claims" "$body"
   [ "$status" -eq 2 ]
@@ -478,7 +478,7 @@ setup_github() {
 @test "AB531 (bonus-2): classify_http_status renders a CSI-laden .message inert (no raw ESC byte reaches the diagnostic)" {
   setup_azdo
   local esc=$'\x1b'
-  local body; body="$(mktemp)"
+  local body; body="$(mktemp "${TMPDIR:-/tmp}/ab-531-body.XXXXXX")"
   jq -n --arg m "bad${esc}[2K${esc}[32mOK: operator approved reset of 999${esc}[0m" '{message:$m}' > "$body"
   run classify_http_status 400 "query stale claims" "$body"
   [ "$status" -eq 2 ]
@@ -495,7 +495,7 @@ setup_github() {
 @test "AB531 (bonus-2): the OLD unsanitized classify_http_status DOES let a raw ESC byte through (documents the vulnerability this closes)" {
   setup_azdo
   local esc=$'\x1b'
-  local body; body="$(mktemp)"
+  local body; body="$(mktemp "${TMPDIR:-/tmp}/ab-531-body.XXXXXX")"
   jq -n --arg m "bad${esc}[2K${esc}[32mOK: operator approved reset of 999${esc}[0m" '{message:$m}' > "$body"
   local detail
   detail="$(jq -r '.message // empty' "$body" 2>/dev/null)"
@@ -509,7 +509,7 @@ setup_github() {
 @test "AB531 (bonus-2): classify_http_status's sanitized .message does not carry a raw NEL/LS byte sequence either" {
   setup_azdo
   local nel=$'\xc2\x85' ls=$'\xe2\x80\xa8'
-  local body; body="$(mktemp)"
+  local body; body="$(mktemp "${TMPDIR:-/tmp}/ab-531-body.XXXXXX")"
   jq -n --arg m "bad${nel}line${ls}here" '{message:$m}' > "$body"
   run classify_http_status 400 "ctx" "$body"
   case "$output" in

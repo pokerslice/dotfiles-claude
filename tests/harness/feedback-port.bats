@@ -9,10 +9,12 @@
 # the origin salt and every config fixture live under $BATS_TEST_TMPDIR.
 #
 # The harness pins the public intake (github-issues.sh FEEDBACK_INTAKE_GITHUB_REPO)
-# and ships it EMPTY until AB#761. Tests that exercise a reachable intake run a
-# scratch copy of scripts/feedback with the constant set (pin_intake), which is
-# exactly the reviewed one-line change AB#761 will make; nothing a consuming
-# project or the environment controls can set it.
+# and ships it set (AB#761). Tests that send run a scratch copy of
+# scripts/feedback with the constant pointed at a stub intake (pin_intake), so
+# what gh is asked for is known to the stub; tests of the no-intake path run a
+# copy with it emptied (unpin_intake). Both rewrite the one assignment line,
+# whatever its value, through the shared helper (feedback-intake-pin.bash).
+# Nothing a consuming project or the environment controls can set it.
 #
 # WHAT MAKES THIS NON-VACUOUS:
 #   - The operation set, adapter hooks, declaration keys and the example report
@@ -100,22 +102,33 @@ cfg() {
   export FEEDBACK_CONFIG="${T}/feedback.env"
 }
 
+# set_intake_constant: the one rewrite of the scratch intake constant, shared
+# with feedback-bridge.bash and harness-feedback.bats.
+load feedback-intake-pin
+
 # pin_intake [<owner/repo>] — run a scratch copy of the port whose github-issues
-# intake constant is set (the reviewed change AB#761 makes). Sets PORT to it.
-# Fails loudly if the constant line is not found.
+# intake constant is <owner/repo> (default: the stub's acme/harness). Sets PORT.
 pin_intake() {
   local repo="${1:-acme/harness}" m
   m="${T}/pinned-${repo//\//-}"
   mkdir -p "${m}/scripts"
   cp -R "$FB" "${m}/scripts/feedback"
-  sed "s|^FEEDBACK_INTAKE_GITHUB_REPO=\"\"\$|FEEDBACK_INTAKE_GITHUB_REPO=\"${repo}\"|" \
-    "${FB}/github-issues.sh" >"${m}/scripts/feedback/github-issues.sh"
-  if cmp -s "${FB}/github-issues.sh" "${m}/scripts/feedback/github-issues.sh"; then
-    echo "pin_intake: no empty FEEDBACK_INTAKE_GITHUB_REPO constant in github-issues.sh" >&2
-    return 1
-  fi
+  set_intake_constant pin_intake "${m}/scripts/feedback/github-issues.sh" "$repo" || return 1
   PORT="${m}/scripts/feedback/port.sh"
 }
+
+# unpin_intake — run a scratch copy of the port whose intake constant is empty:
+# the defensive no-intake path. Sets PORT.
+unpin_intake() {
+  local m="${T}/unpinned"
+  mkdir -p "${m}/scripts"
+  cp -R "$FB" "${m}/scripts/feedback"
+  set_intake_constant unpin_intake "${m}/scripts/feedback/github-issues.sh" "" || return 1
+  PORT="${m}/scripts/feedback/port.sh"
+}
+
+# The intake the harness ships pinned (AB#761).
+SHIPPED_INTAKE="pokerslice/harness-feedback"
 
 # preview_ok <text> [extra args] — preview into $T/r.json; sets APPROVAL.
 preview_ok() {
@@ -991,12 +1004,37 @@ sources_allowed() {
 
 # --- feedback.env --------------------------------------------------------------
 
-@test "feedback port: the shipped template validates and selects only a transport" {
+# A project provisioned from the template declares the github-issues transport,
+# and the port accepts it (REQ-652's Given; test 2 below exercises the outcome).
+@test "REQ-652: the shipped template validates, selects only a transport, and defaults to github-issues" {
   run bash "$PORT" validate_config "${REPO_ROOT}/templates/feedback.env.example"
   [ "$status" -eq 0 ]
-  [ "$output" = "ok: ${REPO_ROOT}/templates/feedback.env.example - transport=bundle" ]
+  [ "$output" = "ok: ${REPO_ROOT}/templates/feedback.env.example - transport=github-issues" ]
   run grep -cE '^[[:space:]]*[A-Za-z_]+=' "${REPO_ROOT}/templates/feedback.env.example"
   [ "$output" = "1" ]
+  # the comment no longer says there is no intake, and says what github-issues does
+  flat="$(tr '\n' ' ' <"${REPO_ROOT}/templates/feedback.env.example" | sed 's/ # / /g; s/  */ /g')"
+  [[ "$flat" != *"AB#761"* ]] || { echo "the template still cites AB#761" >&2; false; }
+  [[ "$flat" == *"PUBLIC issue"* ]] || false
+  [[ "$flat" == *"reporter's own stored gh login"* ]] || false
+  [[ "$flat" == *"preview names that destination before anything is sent"* ]] || false
+  [[ "$flat" == *"falls back to a local bundle"* ]] || false
+}
+
+# @verifies REQ-652: a report from a project provisioned from the template goes to the pinned intake, named before sending.
+@test "REQ-652: a feedback.env copied from the template previews to the shipped intake, and nothing is sent or written by preview" {
+  mkdir -p "${T}/consumer"
+  cp "${REPO_ROOT}/templates/feedback.env.example" "${T}/consumer/feedback.env"
+  export FEEDBACK_CONFIG="${T}/consumer/feedback.env"
+  preview_ok "Where does my report go?"
+  [ "$(jq -r .destination <<<"$output")" = "github-issues github.com/${SHIPPED_INTAKE}" ]
+  [ "$(jq -r .transport <<<"$output")" = "github-issues" ]
+  [[ "$stderr" == *"github.com/${SHIPPED_INTAKE}"* ]] || false
+  # the reporter is told it is published, not sent privately
+  # (bats trims the leading spaces of the first stderr line, so match within it)
+  [[ "$stderr" == *"feedback: destination: github-issues github.com/${SHIPPED_INTAKE} (PUBLISHED as a public GitHub issue that anyone can read, under your own gh login; you can close or edit it but not delete it, and its edit history stays public)"* ]] || false
+  [ "$(gh_create_calls)" -eq 0 ]
+  [ "$(bundle_count)" -eq 0 ]
 }
 
 # @verifies REQ-652: the destination is the harness's; a project cannot choose it.
@@ -1169,13 +1207,31 @@ EOF
   [ "$(bundle_count)" -eq 0 ]
 }
 
-@test "feedback port: only the file configures the port; inherited environment values are ignored" {
+# @verifies REQ-652: the destination is the harness's; a project cannot choose it.
+@test "REQ-652: only the file configures the port; an inherited intake or FEEDBACK_GITHUB_ variable redirects nothing" {
   cfg FEEDBACK_TRANSPORT=bundle
   run env FEEDBACK_GITHUB_OWNER=evil FEEDBACK_GITHUB_REPO=elsewhere FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere bash "$PORT" validate_config
   [ "$status" -eq 0 ]
   [[ "$output" != *"evil"* ]] || false
-  # nor can the environment pin an intake: github-issues stays unavailable
+  # the shipped intake stays the destination, whatever the environment names
   cfg FEEDBACK_TRANSPORT=github-issues
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere FEEDBACK_GITHUB_OWNER=evil FEEDBACK_GITHUB_REPO=elsewhere \
+    bash "$PORT" preview --class bug --skill a --phase b --text x --out "${T}/r.json"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .destination <<<"$output")" = "github-issues github.com/${SHIPPED_INTAKE}" ]
+  [[ "$output$stderr" != *"evil"* ]] || false
+  # and a sent report goes to the pinned intake only
+  pin_intake
+  preview_ok "Where does this go?"
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere FEEDBACK_GITHUB_OWNER=evil FEEDBACK_GITHUB_REPO=elsewhere \
+    bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
+  [ "$status" -eq 0 ]
+  [ "$(gh_create_calls)" -eq 1 ]
+  grep -q '^ARGV: <issue> <create> <--repo> <github.com/acme/harness> ' "$GH_LOG"
+  no_evil="$(grep -c 'evil' "$GH_LOG" || true)"
+  [ "$no_evil" -eq 0 ]
+  # nor can the environment pin an intake where the harness has none
+  unpin_intake
   run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere bash "$PORT" preview --class bug --skill a --phase b --text x --out "${T}/r.json"
   [ "$status" -eq 0 ]
   [ "$(jq -r .destination <<<"$output")" = "bundle local" ]
@@ -1223,19 +1279,43 @@ EOF
 }
 
 # @verifies REQ-652: the reporter is told plainly what to do with a bundle; no address is invented.
-@test "feedback port: bundle guidance states there is no public intake yet, names the file, invents no URL, and its command re-files the report" {
+@test "REQ-652: bundle guidance names the pinned intake, never a URL; with none pinned it says there is none" {
+  cfg FEEDBACK_TRANSPORT=bundle
+  preview_ok "Guide me."
+  run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
+  [ "$status" -eq 0 ]
+  path="$(jq -r .location <<<"$output")"
+  [[ "$stderr" == *"$path"* ]] || false
+  [[ "$stderr" == *"public intake (github-issues github.com/${SHIPPED_INTAKE}), as a public issue anyone can read"* ]] || false
+  [[ "$stderr" != *"no public intake channel"* ]] || false
+  # with an intake pinned, the refile line does not say there is no channel
+  [[ "$stderr" == *"When the intake is reachable, file it by previewing it again"* ]] || false
+  [[ "$stderr" != *"Once a channel exists"* ]] || false
+  [[ "$stderr" != *"://"* ]] || { echo "guidance names a URL: ${stderr}"; false; }
+  # with the constant emptied, the guidance says there is no channel, and names no host
+  unpin_intake
+  preview_ok "Guide me again."
+  run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"no public intake channel for harness feedback yet"* ]] || false
+  [[ "$stderr" == *"Once a channel exists, file it by previewing it again"* ]] || false
+  [[ "$stderr" != *"When the intake is reachable"* ]] || false
+  [[ "$stderr" != *"://"* ]] || false
+  [[ "$stderr" != *"github.com"* ]] || false
+}
+
+# @verifies REQ-652: the reporter is told plainly what to do with a bundle; no address is invented.
+@test "feedback port: bundle guidance names the file, invents no URL, and its command re-files the report" {
   cfg FEEDBACK_TRANSPORT=bundle
   preview_ok "Guide me."
   original="$(cat "${T}/r.json")"
   run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
   [ "$status" -eq 0 ]
   path="$(jq -r .location <<<"$output")"
-  [[ "$stderr" == *"no public intake channel for harness feedback yet"* ]] || false
   [[ "$stderr" == *"$path"* ]] || false
   [[ "$stderr" == *"Keep this file."* ]] || false
   [[ "$stderr" == *"preview --from-bundle"* ]] || false
   [[ "$stderr" != *"://"* ]] || { echo "guidance names a URL: ${stderr}"; false; }
-  [[ "$stderr" != *"github.com"* ]] || false
   # the printed command works: it rebuilds the same report for a fresh approval
   run --separate-stderr bash "$PORT" preview --from-bundle "$path" --out "${T}/again.json"
   [ "$status" -eq 0 ]
@@ -1249,13 +1329,28 @@ EOF
   [ "$status" -eq 64 ]
 }
 
+# @verifies REQ-652: the harness ships its public intake pinned, to exactly one valid owner/repo.
+@test "REQ-652: the shipped intake constant is exactly pokerslice/harness-feedback and passes _fb_intake_repo" {
+  [ "$(grep -c '^FEEDBACK_INTAKE_GITHUB_REPO=' "${FB}/github-issues.sh")" -eq 1 ]
+  grep -qxF "FEEDBACK_INTAKE_GITHUB_REPO=\"${SHIPPED_INTAKE}\"" "${FB}/github-issues.sh"
+  # the validated accessor accepts it, and an inherited variable of its name changes nothing
+  run --separate-stderr env FEEDBACK_INTAKE_GITHUB_REPO=evil/elsewhere \
+    bash -c 'source "$1"; _fb_intake_repo' _ "${FB}/github-issues.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$SHIPPED_INTAKE" ]
+  run --separate-stderr bash -c 'source "$1"; _feedback_adapter_destination' _ "${FB}/github-issues.sh"
+  [ "$status" -eq 0 ]
+  [ "$output" = "github.com/${SHIPPED_INTAKE}" ]
+}
+
 # @verifies REQ-652: with no public intake, github-issues is honestly unavailable and the report is preserved.
-@test "feedback port: as shipped (no intake pinned) github-issues resolves to the bundle at preview, and submit preserves the report locally" {
+@test "REQ-652: with the intake constant emptied, github-issues resolves to the bundle at preview, and submit preserves the report locally" {
+  unpin_intake
   cfg FEEDBACK_TRANSPORT=github-issues
-  preview_ok "Nowhere to file yet."
+  preview_ok "Nowhere to file."
   [ "$(jq -r .destination <<<"$output")" = "bundle local" ]
   [ "$(jq -r .requested <<<"$output")" = "github-issues" ]
-  [[ "$stderr" == *"no public intake repository yet (AB#761)"* ]] || false
+  [[ "$stderr" == *"no public intake repository pinned (no-intake)"* ]] || false
   run --separate-stderr bash "$PORT" submit --payload "${T}/r.json" --approve "$APPROVAL"
   [ "$status" -eq 1 ]
   [ "$(jq -r .outcome <<<"$output")" = "bundled" ]
@@ -1993,10 +2088,19 @@ isolation_hits() {
   [ "$n" -eq 12 ]
 }
 
-@test "feedback port: no board coordinate or credential in the port files, the template, or a provisioned feedback.env" {
-  # the files scanned: every port source (including the schema and text rules) and the template
+@test "feedback port: no board coordinate or credential in the port files, the templates, or a provisioned feedback.env" {
+  # the files scanned: every port source (including the schema and text rules),
+  # the feedback.env template, and the intake repository's versioned
+  # configuration (templates/feedback-intake/, which the maintainer copies to a
+  # public repository)
   files="$(find "$FB" -type f | LC_ALL=C sort)"
   [ "$(printf '%s\n' "$files" | grep -c .)" -ge 7 ]
+  intake="$(find "${REPO_ROOT}/templates/feedback-intake" -type f | LC_ALL=C sort)"
+  for want in .github/ISSUE_TEMPLATE/config.yml .github/ISSUE_TEMPLATE/saved-report.md labels.json; do
+    grep -qxF "${REPO_ROOT}/templates/feedback-intake/${want}" <<<"$intake" || { echo "not scanned: ${want}" >&2; false; }
+  done
+  files="${files}
+${intake}"
   # a provisioned feedback.env is the template as shipped (onboard-project SKILL.md, section 6)
   mkdir -p "${T}/consumer"
   cp "${REPO_ROOT}/templates/feedback.env.example" "${T}/consumer/feedback.env"
@@ -2711,34 +2815,17 @@ worst_case() {
   esac
 }
 
-# cpu_ms <command> [args...] — the CPU milliseconds (user + system, of the shell
-# and of every child it waited for) the command takes, from the `times` builtin
-# in a fresh subshell, whose counters start at zero. CPU time, not wall time: a
-# parallel run slows the clock, not the work.
-cpu_ms() {
-  ( "$@" >/dev/null && times ) >"${T}/cpu-times" || return 1
-  awk '{ for (i = 1; i <= NF; i++) { f = $i; gsub(/,/, ".", f); split(f, p, "m"); sub(/s$/, "", p[2]); t += p[1] * 60 + p[2] } }
-       END { printf "%d\n", t * 1000 }' "${T}/cpu-times"
-}
-
-# scales_linearly <label> <fn> <half-text> <full-text> — 0 when doubling the
-# text at most about doubles <fn>'s CPU time (below 3x; quadratic work grows
-# 4x). Up to three tries, so one noisy pair cannot fail it; a superlinear rule
-# fails every one.
-scales_linearly() {
-  local try a b
-  for try in 1 2 3; do
-    a="$(cpu_ms "$2" "$3")" || return 1
-    b="$(cpu_ms "$2" "$4")" || return 1
-    echo "# $1: ${a} -> ${b} ms CPU (try ${try})" >&3
-    [ $((b * 100)) -lt $((a * 300)) ] && return 0
-  done
-  echo "$1: CPU time grew ${a} -> ${b} ms when the text doubled: superlinear"
-  return 1
-}
+# cpu_ms <out> <command> [args...] — the CPU milliseconds the command takes (not
+# wall time: a parallel run slows the clock, not the work); scales_linearly
+# <label> <fn> <half-text> <full-text> — 0 when doubling the text at most about
+# doubles <fn>'s CPU time (below 3x; quadratic work grows 4x), up to three tries.
+# Both are the shared helper, and both fail loudly when the subject fails.
+# Sanitize is held to the ratio; redact, too cheap per run for a ratio, to a
+# CPU ceiling at the raw cap (see the test).
+load '../lib/cpu-time'
 
 # @verifies REQ-652: no input up to the raw cap can stall the port.
-@test "feedback port: the text rules are bounded: every worst case scales linearly in CPU time up to the raw cap, and the most matches stay bounded" {
+@test "feedback port: the text rules are bounded: every worst case sanitizes in CPU time linear up to the raw cap, and redacts there under a CPU ceiling, the most matches included" {
   # shellcheck source=/dev/null
   source "${FB}/lib.sh"
   n="$FEEDBACK_RAW_MAX"
@@ -2748,16 +2835,33 @@ scales_linearly() {
     worst_case "$w" "$n" >"${T}/w-full"
     half="$(cat "${T}/w-half")"
     full="$(cat "${T}/w-full")"
+    # Sanitize's half runs cost 112-298 ms of CPU (jq 1.6 and 1.7.1 alike):
+    # well over the helper's 10 ms floor, so the ratio is readable.
     scales_linearly "${w}: sanitize" _fb_sanitize_text "$half" "$full"
+    # DEFERRED: AB#964 — both branches repeat one measure/echo/ceiling block; only the limit differs.
     if [ "$w" = "urlcreds" ]; then
       # One match per 8 bytes, the most any text can have. jq 1.6's
       # match(...; "g") and the rebuild each cost O(text x matches) here, so
       # this one is NOT linear; it is bounded because the text is (the raw cap).
-      c="$(cpu_ms _fb_redact_json "$full")"
+      c="$(cpu_ms /dev/null _fb_redact_json "$full")"
       echo "# ${w}: redact ${c} ms CPU at the raw cap (bounded by the cap, not linear)" >&3
       [ "$c" -lt 5000 ] || { echo "${w}: redacting at the raw cap took ${c} ms CPU"; false; }
     else
-      scales_linearly "${w}: redact" _fb_redact_json "$half" "$full"
+      # DEFERRED: AB#966 — docs/feedback-port.md and scripts/feedback/text.jq still say redact scales linearly.
+      # DEFERRED: AB#964 — one fixed ceiling, one try: host-speed dependent, blind to mild superlinearity.
+      # No ratio for redact: its whole run is mostly jq start-up, too little
+      # size-dependent work to divide. Measured at the raw cap (half -> full):
+      # jq 1.6 20-24 -> 21-26 ms; jq 1.7.1 (CI's ubuntu-24.04 jq) 5-9 -> 8-13 ms,
+      # under the 10 ms floor scales_linearly needs. So the full run is held to
+      # a CPU ceiling instead, as urlcreds is: 500 ms is about 20x the slowest
+      # linear run (26 ms) and 10x under a quadratic rule -- dropping the
+      # generic-secret rule's look-behind, so it rescans the run from every
+      # offset, costs 5.2-5.3 s (jq 1.6) and 8.6-8.8 s (jq 1.7.1) on 'letters'
+      # and 'scheme' -- and under urlcreds' O(text x matches) 640-680 ms, so a
+      # rule that grew that costly on one of these texts fails too.
+      c="$(cpu_ms /dev/null _fb_redact_json "$full")"
+      echo "# ${w}: redact ${c} ms CPU at the raw cap" >&3
+      [ "$c" -lt 500 ] || { echo "${w}: redacting at the raw cap took ${c} ms CPU, over the 500 ms ceiling (a linear rule costs 8-26 ms here)"; false; }
     fi
   done
 }

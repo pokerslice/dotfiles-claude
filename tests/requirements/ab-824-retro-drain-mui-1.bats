@@ -479,7 +479,7 @@ comments_block() { doc_block "$DRAIN" "Read every candidate item's comments befo
   [ -f "$DEFER" ]
   has "$(tr -s '[:space:]' ' ' <"$DEFER")" 'The board is the source of truth' || false
   has "$(tr -s '[:space:]' ' ' <"$DEFER")" '`home/skills/drain/SKILL.md` § 1' || false
-  for id in 685 686 687 776 785 797 801 826 829 830; do
+  for id in 685 686 687 776 797 801 826 829 830; do
     entry="$(grep -E "^- AB#${id} — .+ — site: [^ ]+$" "$DEFER")" \
       || { echo "no well-formed line for AB#$id"; return 1; }
     [ "$(grep -c "AB#${id} " "$DEFER")" -eq 1 ]

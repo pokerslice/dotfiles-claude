@@ -10,7 +10,7 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
   cd "$REPO_ROOT" || exit 1
-  GH_CFG="$(mktemp)"
+  GH_CFG="$(mktemp "${TMPDIR:-/tmp}/board-port-crud-gh-cfg.XXXXXX")"
   cat >"$GH_CFG" <<EOF
 BOARD_PLATFORM=github
 GITHUB_OWNER=pokerslice
@@ -21,7 +21,7 @@ GH_FIELD_PRIORITY_ID=PVTF_dummyP
 GH_FIELD_SATISFIES_ID=PVTF_dummyS
 GH_FIELD_VERIFICATION_ID=PVTF_dummyV
 EOF
-  AZ_CFG="$(mktemp)"
+  AZ_CFG="$(mktemp "${TMPDIR:-/tmp}/board-port-crud-az-cfg.XXXXXX")"
   cat >"$AZ_CFG" <<EOF
 BOARD_PLATFORM=azuredevops
 AZDO_ORG=dummy-org

@@ -41,6 +41,10 @@ setup_file() {
     ".claude/gate.json" \
     "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
     "tests/harness/gate-hooks.bats" "tests/harness/gitleaks-precommit.bats" \
+    "tests/harness/gate-hooks-req-479.bats" "tests/harness/gate-hooks-req-480.bats" \
+    "tests/harness/gate-hooks-req-550.bats" "tests/harness/gate-hooks-req-710.bats" \
+    "tests/harness/gate-hooks-req-710-timing.bats" "tests/harness/gate-hooks-req-711.bats" \
+    "tests/harness/gate-hooks-req-871.bats" "tests/harness/gate-hooks-session-context.bats" \
     "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
     "tests/harness/governance-profile.bats" \
     "home/settings.base.json" "settings.json" \
@@ -63,9 +67,15 @@ write_gate() {
   printf '%s' "$dir"
 }
 
+# CPU-time measurement (cpu_ms, scales_linearly) for the cost bounds below.
+load '../lib/cpu-time'
+
+# resolve_repo <repo> — the resolver on <repo>, for scales_linearly.
+resolve_repo() { bash "$RESOLVER" --repo "$1"; }
+
 # sandbox — a fresh copy of the template tree, at $SANDBOX.
 sandbox() {
-  SANDBOX_PARENT="$(mktemp -d)"
+  SANDBOX_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/governance-profile-sandbox-parent.XXXXXX")"
   SANDBOX="$SANDBOX_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SANDBOX"
 }
@@ -385,28 +395,40 @@ PROFILES
 }
 
 @test "REQ-644: the duplicate scan stays linear — a large protected array resolves promptly" {
-  local repo big elapsed start
+  local half full elapsed start
   # The DoS the first detector introduced: it accumulated one key per ARRAY
   # INDEX, and jq's persistent object update made that quadratic — a 5 MB
   # gate.json effectively hung. Any target repo this is pointed at could hand it
   # such a file.
   #
-  # The size is chosen so this is a real differential rather than a bound
-  # nothing can trip: at 60k elements (~1.3 MB) the quadratic version takes
-  # ~29.7s and the linear one ~1.2s, both measured. The 20s bound therefore sits
-  # ~17x above the current cost and below the regression — generous enough not
-  # to police a few hundred milliseconds on a loaded CI box, tight enough that a
-  # return to quadratic behaviour cannot pass.
-  big="$(jq -n '{governance:"regulated", protected:[range(0;60000)|"src/dir\(.)/**"]}')"
-  repo="$(write_gate "$big")"
+  # CPU time, not wall time (AB#878): a loaded host slows the clock, not the
+  # work, and the drain's bar runs suites in parallel. Two bounds, both on the
+  # resolver's CPU: doubling the array (30k -> 60k elements, ~1.3 MB) must at
+  # most about double it (scales_linearly: under 3x, three tries), and the 60k
+  # run must stay under 20 s of CPU. Measured on jq 1.6: linear 0.9 -> 1.1 s
+  # (1.3x; a ~0.65 s fixed cost is in both), the per-index quadratic version
+  # 7.9 -> 31.0 s (3.9x) — so the ratio catches a return to quadratic on a host
+  # of any speed, and the ceiling catches a linear but far slower scan. A
+  # resolver that exits non-zero fails the measurement outright (cpu_ms never
+  # measures a failed run, nor a failing step inside resolve_repo). The
+  # wall-clock check is only a post-hoc elapsed assertion, read after every run
+  # returns: it is not a kill timer, so it catches a slow run, never a hung one.
+  # DEFERRED: AB#964 — no kill timer or structural check bounds a resolver that
+  # stalls (a blocking read, a sleep loop); only the post-hoc elapsed check does.
+  # DEFERRED: AB#964 — this test's cost: two resolver runs (~1 s of CPU each)
+  # when the first try passes, but a red result always pays all six.
+  half="$BATS_TEST_TMPDIR/half" full="$BATS_TEST_TMPDIR/full"
+  mkdir -p "$half/.claude" "$full/.claude"
+  jq -n '{governance:"regulated", protected:[range(0;30000)|"src/dir\(.)/**"]}' >"$half/.claude/gate.json"
+  jq -n '{governance:"regulated", protected:[range(0;60000)|"src/dir\(.)/**"]}' >"$full/.claude/gate.json"
 
   start=$SECONDS
-  run bash "$RESOLVER" --repo "$repo"
+  scales_linearly "duplicate scan" resolve_repo "$half" "$full"
   elapsed=$(( SECONDS - start ))
-  echo "elapsed: ${elapsed}s"
+  echo "60k elements: ${SCALES_LINEARLY_FULL_MS} ms CPU; ${elapsed}s wall for every run"
 
-  [ "$status" -eq 0 ]
-  [ "$elapsed" -lt 20 ]
+  [ "$SCALES_LINEARLY_FULL_MS" -lt 20000 ]
+  [ "$elapsed" -lt 300 ]
 }
 
 @test "REQ-644: a repeated ARRAY element is not mistaken for a duplicate key" {

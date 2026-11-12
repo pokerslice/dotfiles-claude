@@ -1,0 +1,6 @@
+[
+  {"name": "class:question", "color": "d876e3", "description": "Harness feedback report of class question (applied at triage)"},
+  {"name": "class:bug", "color": "d73a4a", "description": "Harness feedback report of class bug (applied at triage)"},
+  {"name": "class:feature", "color": "a2eeef", "description": "Harness feedback report of class feature (applied at triage)"},
+  {"name": "class:friction", "color": "fbca04", "description": "Harness feedback report of class friction (applied at triage)"}
+]

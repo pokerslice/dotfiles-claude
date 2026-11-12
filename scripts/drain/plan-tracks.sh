@@ -445,7 +445,7 @@ else
   _PLAN_TAILS_SOURCE="default"
 fi
 
-_PLAN_TMP="$(mktemp -d)"
+_PLAN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/plan-tracks.XXXXXX")"
 trap 'rm -rf "$_PLAN_TMP"' EXIT
 
 _PLAN_IDS=()

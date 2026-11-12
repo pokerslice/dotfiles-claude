@@ -27,8 +27,8 @@
 #   - ONE SOURCE. The intake is the harness's pinned constant
 #     (github-issues.sh FEEDBACK_INTAKE_GITHUB_REPO, read through that adapter's
 #     validated _fb_intake_repo). There is no flag, config key or variable that
-#     names another. While the constant is empty (until AB#761) the bridge says
-#     so in one line, touches nothing, and exits 0.
+#     names another. Were the constant ever empty (the harness ships it pinned),
+#     the bridge says so in one line, touches nothing, and exits 0.
 #   - READ-ONLY ON THE INTAKE. gh is asked for `issue list` and `issue view`,
 #     nothing else, through the adapter's _fb_gh (the stored login, token
 #     variables removed, host pinned to github.com). The bridge never comments
@@ -89,7 +89,7 @@
 #     is read as a report only up to _BR_BODY_MAX bytes.
 #
 # Outcome vocabulary (the port's):
-#   0 PERFORMED (including "nothing to import" and "no intake yet")
+#   0 PERFORMED (including "nothing to import" and "no intake pinned")
 #   1 DECLINED  (a dry run: BOARD_DRY_RUN set; nothing created)
 #   3 FAILED    (STOP: the intake, the board or its configuration could not be
 #                trusted, so nothing more was created — before the first create
@@ -554,8 +554,9 @@ main() {
   repo="$(_fb_adapter_call github-issues _fb_intake_repo)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     case "$rc:$repo" in
-      "1:"*"(AB#761)"*)
-        echo "bridge: no intake repository yet (AB#761); nothing imported."
+      # The stable token of _fb_intake_repo's no-intake reason (github-issues.sh).
+      "1:"*"(no-intake)"*)
+        echo "bridge: no intake repository is pinned; nothing imported."
         return 0 ;;
     esac
     echo "ERROR: the harness intake cannot be resolved: $(_fb_flatten "$repo")" >&2

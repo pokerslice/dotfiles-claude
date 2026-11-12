@@ -17,7 +17,7 @@ setup() {
   export AZDO_DISABLE_AAD=1
 
   # Create temp directory for stubs
-  STUBDIR="$(mktemp -d)"
+  STUBDIR="$(mktemp -d "${TMPDIR:-/tmp}/req-353-stubdir.XXXXXX")"
   export STUBDIR
 
   # Create board.env for tests

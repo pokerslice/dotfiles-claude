@@ -145,7 +145,7 @@ _gh_check_config() {
 # Usage: _gh_gql <output_file> <context> -f query='...' [-f/-F var=val ...]
 _gh_gql() {
   local out_file="$1" context="$2"; shift 2
-  local err_file; err_file="$(mktemp)"
+  local err_file; err_file="$(mktemp "${TMPDIR:-/tmp}/board-github-err-file.XXXXXX")"
   if gh api graphql "$@" >"$out_file" 2>"$err_file"; then
     rm -f "$err_file"; return 0
   fi
@@ -169,7 +169,7 @@ _gh_state_opt_id() {
 # _gh_load_state_opts — populate _GH_STATE_OPT_MAP (name -> option id) once
 _gh_load_state_opts() {
   [ -n "$_GH_STATE_OPT_LOADED" ] && return 0
-  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   local rc=0
   # Load options from the single-select field GH_FIELD_STATE_ID points at (by node
   # id — NOT by field(name:"State"), which does not exist on this board: the real
@@ -191,7 +191,7 @@ _gh_load_state_opts() {
 # _gh_issue_node — issue number -> issue node id (skip 1 if missing)
 _gh_issue_node() {
   local num="$1" f rc=0
-  f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "lookup issue #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
@@ -204,7 +204,7 @@ _gh_issue_node() {
 # _gh_item_id — issue number -> Project v2 item id, adding it to the project if absent
 _gh_item_id() {
   local num="$1" f rc=0
-  f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "resolve project item for #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id projectItems(first:20){nodes{id project{id}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
@@ -213,7 +213,7 @@ _gh_item_id() {
   [ -z "$issue_node" ] && { echo "  WARN: issue #$num not found" >&2; return 1; }
   local item; item="$(jq -r --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue.projectItems.nodes[]? | select(.project.id==$p) | .id' "$f" | head -n1)"
   if [ -z "$item" ]; then
-    local af; af="$(mktemp)"
+    local af; af="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"
     _gh_gql "$af" "add #$num to project" \
       -f query='mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}' \
       -f p="$GITHUB_PROJECT_ID" -f c="$issue_node" || { rm -f "$af"; return 2; }
@@ -224,13 +224,13 @@ _gh_item_id() {
 
 # _gh_set_text / _gh_set_number / _gh_set_state — write a Project v2 field value
 _gh_set_text() {  # <item_id> <field_id> <value>
-  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "set text field" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -f v="$3"
 }
 _gh_set_number() {  # <item_id> <field_id> <number>
-  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "set number field" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:Float!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{number:$v}}){projectV2Item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -F v="$3"
@@ -239,7 +239,7 @@ _gh_set_state() {  # <item_id> <state_name>
   _gh_load_state_opts || return 2
   local oid; oid="$(_gh_state_opt_id "$2")"
   if [ -z "$oid" ]; then echo "  ERROR: unknown State option '$2'" >&2; return 2; fi
-  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "set State=$2" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){projectV2Item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$GH_FIELD_STATE_ID" -f o="$oid"
@@ -262,6 +262,12 @@ _gh_apply_field() {  # <item_id> <key=value>
 # query_stale_claims MUST paginate or they silently truncate on a board with
 # >100 items. Each node carries the fields both consumers need (State, Priority,
 # updatedAt, content number/type/labels). Echoes the array on stdout; exit 2 on error.
+# A Project can hold issues from several repositories, but a work-item id is an
+# issue number in GITHUB_REPO, so another repository's #N would be read back as
+# this repository's #N. Only items whose issue is in GITHUB_OWNER/GITHUB_REPO are
+# kept (compared case-insensitively, as GitHub treats owner and repository
+# names); an item with no such repository (a draft, a pull request) is dropped.
+# This is the one read behind list_items, query_ready and query_stale_claims.
 _gh_fetch_all_items() {
   local after="" f all="[]" page hasNext cursor rc
   local q='query($p:ID!,$after:String){node(id:$p){... on ProjectV2{items(first:100,after:$after){
@@ -270,10 +276,10 @@ _gh_fetch_all_items() {
       updatedAt
       state: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
       prio: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
-      content{... on Issue{number title issueType{name} labels(first:30){nodes{name}}}}
+      content{... on Issue{number title issueType{name} labels(first:30){nodes{name}} repository{nameWithOwner}}}
     }}}}}'
   while :; do
-    f="$(mktemp)"; rc=0
+    f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; rc=0
     if [ -z "$after" ]; then
       _gh_gql "$f" "list project items" -f query="$q" -f p="$GITHUB_PROJECT_ID" || rc=$?
     else
@@ -288,7 +294,10 @@ _gh_fetch_all_items() {
     [ "$hasNext" = "true" ] || break
     after="$cursor"
   done
-  printf '%s' "$all"
+  printf '%s' "$all" | jq -c --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
+    ($r | ascii_downcase) as $r
+    | [ .[] | select((.content.repository.nameWithOwner | if type == "string" then ascii_downcase else null end) == $r) ]' \
+    || return 2
 }
 
 # -----------------------------------------------------------------------------
@@ -336,7 +345,7 @@ _adapter_create_item() {
   local -a args=(repos/"$GITHUB_OWNER"/"$GITHUB_REPO"/issues -f title="$title" -f type="$wit")
   [ -n "$body" ] && args+=(-f body="$body")
   local l; for l in ${labels[@]+"${labels[@]}"}; do args+=(-f "labels[]=$l"); done
-  local resp; resp="$(mktemp)"; trap 'rm -f "${resp:-}"' RETURN
+  local resp; resp="$(mktemp "${TMPDIR:-/tmp}/board-github-resp.XXXXXX")"; trap 'rm -f "${resp:-}"' RETURN
   if ! gh api "${args[@]}" >"$resp" 2>/dev/null; then
     echo "  ERROR: failed to create issue (type='$wit')" >&2; return 2
   fi
@@ -405,7 +414,7 @@ _adapter_link_items() {
       local pnode cnode rc=0
       pnode="$(_gh_issue_node "$parent_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       cnode="$(_gh_issue_node "$child_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
-      local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+      local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
       _gh_gql "$f" "add sub-issue #$child_num under #$parent_num" \
         -f query='mutation($p:ID!,$c:ID!){addSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
         -f p="$pnode" -f c="$cnode"
@@ -413,7 +422,7 @@ _adapter_link_items() {
     satisfies)
       # Record on the "from" (Story) item's Satisfies field; append if present.
       local item rc=0; item="$(_gh_item_id "$from")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
-      local cur f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+      local cur f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
       _gh_gql "$f" "read Satisfies for #$from" \
         -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){projectItems(first:20){nodes{fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
         -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$from" || true
@@ -456,7 +465,7 @@ _adapter_get_comments() {
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
-  local rf ef; rf="$(mktemp)"; ef="$(mktemp)"; trap 'rm -f "${rf:-}" "${ef:-}"' RETURN
+  local rf ef; rf="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; ef="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${rf:-}" "${ef:-}"' RETURN
   if ! gh issue view "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --json comments >"$rf" 2>"$ef"; then
     # Distinguish "not found" (DECLINED, skip) from any OTHER failure (error) — auth
     # expiry, rate limiting, a 5xx, a network drop. Collapsing them into skip would
@@ -522,7 +531,7 @@ _adapter_claim_item() {
     echo "  [DRY-RUN] Would claim #$num for $owner"; return 0
   fi
 
-  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "read #$num for claim" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
       assignees(first:5){nodes{login}}
@@ -618,51 +627,69 @@ _adapter_query() {
 }
 
 # _adapter_get_item <id> — issue + its Project v2 field values as one JSON object.
+# `state_changed` is when the item entered its current state (fields.State): the
+# time its "Delivery State" value was last set (the field value's updatedAt), or
+# null when it has no state value or GitHub answers no such time. The time is
+# transport data, so only a strict ISO-8601 UTC timestamp is passed on; any other
+# shape is null, never repaired (AB#859).
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_item() {
   _gh_require_numeric_id "${1-}" "get_item" || return 2
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
-  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "get #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
       number title body state issueType{name}
       labels(first:30){nodes{name}} assignees(first:5){nodes{login}}
       projectItems(first:20){nodes{project{id}
-        st: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name}}
+        st: fieldValueByName(name:"Delivery State"){... on ProjectV2ItemFieldSingleSelectValue{name updatedAt}}
         pr: fieldValueByName(name:"Priority"){... on ProjectV2ItemFieldNumberValue{number}}
         sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue as $i
+  jq --arg p "$GITHUB_PROJECT_ID" '
+    def iso_utc: if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z\\z")
+      then . else null end;
+    .data.repository.issue as $i
     | ($i.projectItems.nodes[]? | select(.project.id==$p)) as $pi
     | { number: $i.number, title: $i.title, state: $i.state, type: $i.issueType.name,
         labels: [ $i.labels.nodes[]?.name ], assignees: [ $i.assignees.nodes[]?.login ],
         fields: { State: ($pi.st.name // null), Priority: ($pi.pr.number // null), Satisfies: ($pi.sa.text // null) },
+        state_changed: (if ($pi.st.name // null) == null then null else ($pi.st.updatedAt | iso_utc) end),
         body: $i.body }' "$f"
 }
 
 # _adapter_get_relations <id> — parent + sub-issues + Satisfies, as a JSON array.
+# A parent or sub-issue can be in another repository, and a Satisfies text can
+# name `owner/repo#N`; a number is an issue in GITHUB_REPO, so only this
+# repository's (case-insensitive owner/name, a bare `#N` is this repository's)
+# are answered — another repository's #N is never read back as this one's.
 # Exit: 0 success, 1 skip (404), 2 error.
 _adapter_get_relations() {
   _gh_require_numeric_id "${1-}" "get_relations" || return 2
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
-  local f rc=0; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "get relations for #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
-      parent{number}
-      subIssues(first:50){nodes{number}}
+      parent{number repository{nameWithOwner}}
+      subIssues(first:50){nodes{number repository{nameWithOwner}}}
       projectItems(first:20){nodes{project{id} sa: fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  jq --arg p "$GITHUB_PROJECT_ID" '.data.repository.issue as $i
+  jq --arg p "$GITHUB_PROJECT_ID" --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
+    ($r | ascii_downcase) as $r
+    | def lc: if type == "string" then ascii_downcase else null end;
+      def mine: (.repository.nameWithOwner | lc) == $r;
+    .data.repository.issue as $i
     | ($i.projectItems.nodes[]? | select(.project.id==$p)) as $pi
-    | ( ( if $i.parent then [{type:"Parent", number:$i.parent.number}] else [] end )
-      + [ $i.subIssues.nodes[]? | {type:"Child", number:.number} ]
-      + ( ($pi.sa.text // "") | [ scan("#([0-9]+)") ] | map({type:"Satisfies", number:(.[0]|tonumber)}) ) )' "$f"
+    | ( ( if $i.parent and ($i.parent | mine) then [{type:"Parent", number:$i.parent.number}] else [] end )
+      + [ $i.subIssues.nodes[]? | select(mine) | {type:"Child", number:.number} ]
+      + ( ($pi.sa.text // "") | [ scan("(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([0-9]+)") ]
+          | map(select(.[0] == null or (.[0] | lc) == $r) | {type:"Satisfies", number:(.[1]|tonumber)}) ) )' "$f"
 }
 
 # _adapter_list_items <wit> [state] — enumerate existing items of a type (optionally
@@ -709,7 +736,7 @@ _adapter_delete_item() {
 
   if [ -n "$destroy" ]; then
     local node rc=0; node="$(_gh_issue_node "$num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
-    local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+    local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
     _gh_gql "$f" "delete issue #$num" \
       -f query='mutation($id:ID!){deleteIssue(input:{issueId:$id}){repository{id}}}' \
       -f id="$node" || return 2
@@ -722,7 +749,7 @@ _adapter_delete_item() {
   fi
   local item rc=0; item="$(_gh_item_id "$num")" || rc=$?
   [ "$rc" -ne 0 ] && return 0   # issue closed; item not on board — nothing to archive
-  local f; f="$(mktemp)"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
   _gh_gql "$f" "archive project item for #$num" \
     -f query='mutation($p:ID!,$i:ID!){archiveProjectV2Item(input:{projectId:$p,itemId:$i}){item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$item" || \

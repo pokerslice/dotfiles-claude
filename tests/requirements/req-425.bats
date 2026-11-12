@@ -111,7 +111,7 @@ setup() {
   cd "$REPO_ROOT" || exit 1
 
   local tmpfile
-  tmpfile="$(mktemp)"
+  tmpfile="$(mktemp "${TMPDIR:-/tmp}/req-425-tmpfile.XXXXXX")"
   echo "{ invalid json" > "$tmpfile"
   export BOARD_PROFILE="$tmpfile"
 
@@ -127,7 +127,7 @@ setup() {
   cd "$REPO_ROOT" || exit 1
 
   local tmpfile
-  tmpfile="$(mktemp)"
+  tmpfile="$(mktemp "${TMPDIR:-/tmp}/req-425-tmpfile.XXXXXX")"
   # Missing fields and states sections
   echo '{"workItemTypes": {"story": "User Story"}, "readyTag": "ready"}' > "$tmpfile"
   export BOARD_PROFILE="$tmpfile"
@@ -149,7 +149,7 @@ setup() {
   cd "$REPO_ROOT" || exit 1
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-425-stubdir.XXXXXX")"
 
   # Stub curl to capture the WIQL query
   cat >"$stubdir/curl" <<'SH'
@@ -221,7 +221,7 @@ SH
 
   # Create custom profile with different names
   local tmpprofile
-  tmpprofile="$(mktemp)"
+  tmpprofile="$(mktemp "${TMPDIR:-/tmp}/req-425-tmpprofile.XXXXXX")"
   cat >"$tmpprofile" <<'JSON'
 {
   "workItemTypes": {
@@ -262,7 +262,7 @@ JSON
   export BOARD_PROFILE="$tmpprofile"
 
   local stubdir
-  stubdir="$(mktemp -d)"
+  stubdir="$(mktemp -d "${TMPDIR:-/tmp}/req-425-stubdir.XXXXXX")"
 
   # Stub curl to capture WIQL for query_ready
   cat >"$stubdir/curl" <<'SH'
@@ -330,7 +330,7 @@ SH
 
   # Create custom profile
   local tmpprofile
-  tmpprofile="$(mktemp)"
+  tmpprofile="$(mktemp "${TMPDIR:-/tmp}/req-425-tmpprofile.XXXXXX")"
   cat >"$tmpprofile" <<'JSON'
 {
   "workItemTypes": {

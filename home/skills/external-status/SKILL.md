@@ -57,9 +57,14 @@ The collector reads the board only through the projected board port
 (`~/.claude/boards/port.sh`), which it sources once and calls in one process (the
 board identity is resolved once; per-item reads run at most 8 at a time):
 `list_items` for the process profile's Epic, Feature and Story types, then per item
-the `get_item` or `get_relations` read the platform needs for the hierarchy, the
-change date and the component, and `get_comments` per recent Story for the
-`[drain-batch]` markers. Merged and open pull requests come from the projected
+the `get_item` and/or `get_relations` reads the platform needs for the hierarchy,
+the dates and the component (on GitHub, `get_relations` per Epic and Feature and
+`get_item` per Story), and `get_comments` per recent Story for the
+`[drain-batch]` markers. On GitHub a Project can hold issues from several
+repositories; the adapter answers only those of the repository `board.env`
+names (owner and name compared case-insensitively, as GitHub does), so another
+repository's issues, and another repository's parent or sub-issue, are never
+listed, read, dated or shown. Merged and open pull requests come from the projected
 forge port (`~/.claude/forge/port.sh`, `list_proposals`, docs/forge-port.md) for
 the repository `forge.env` names; the collector calls no vendor CLI itself. Type
 names, the component field and the board's coordinates are read through the
@@ -141,13 +146,19 @@ What the snapshot holds:
   lowest id first.
 - A Story's dates: `changed` (its last change of any kind) and `state_changed`
   (when it entered its current state: Azure DevOps'
-  `Microsoft.VSTS.Common.StateChangeDate`), each `null` when the board gives
-  none or one more than a day after the snapshot. `state_changed` is the
-  Story's latest state change, not its first delivery: a Story that moves from
-  one delivered state to another (Deployed, then Released) is dated by the
-  second move. `board.delivery_dates` is
-  `false` where the platform's projection reads no dates at all (GitHub today,
-  `DEFERRED: AB#859`).
+  `Microsoft.VSTS.Common.StateChangeDate`; on GitHub, when the Project's
+  `Delivery State` value was last set, which the adapter's `get_item` answers
+  as `state_changed`), each `null` when the board gives none, one that is not
+  a strict ISO-8601 UTC time, or one more than a day after the snapshot.
+  GitHub gives no `changed`, so a GitHub Story with no `state_changed` is not
+  placed in the window, and every GitHub Story is scanned for batch markers.
+  `state_changed` is the Story's latest state change, not its first delivery:
+  a Story that moves from one delivered state to another (Deployed, then
+  Released) is dated by the second move. `board.delivery_dates` is `false`
+  where the platform's projection reads no dates at all (no platform today; a
+  snapshot from before GitHub was dated carries it), and the page then says
+  the window cannot be computed — as it does when no delivered Story carries
+  a date.
 - The process profile's delivered states (its Deployed and Released,
   `delivered_states`), in-progress state (`in_progress_states`; only its
   InProgress state, `DEFERRED: AB#860`) and open state (its Ready state,
@@ -249,7 +260,7 @@ from the snapshot as a peer of the Epics:
   Story that moved from one delivered state to another in the window counts in
   it even when it was first delivered earlier, and the page says so. Epics and
   Features with no delivery in the window are not rows, and the page says how
-  many. When the board gives no date for any delivered Story (GitHub), the page
+  many. When the board gives no date for any delivered Story, the page
   says the window cannot be computed: it never shows an unknown as a zero.
   A row is labelled by your first roadmap `label` for that Epic or Feature that
   has any text, else by its board title only when the board names this

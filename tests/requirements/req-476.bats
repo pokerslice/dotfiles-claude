@@ -11,7 +11,7 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
-  FAKE_HOME="$(mktemp -d)"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
+  FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-476-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
 }
 

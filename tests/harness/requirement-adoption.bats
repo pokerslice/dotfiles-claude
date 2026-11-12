@@ -215,6 +215,24 @@ err_only() {
   OUT="$(cat "$BATS_TEST_TMPDIR/out.$$")"
 }
 
+# CPU-time measurement (cpu_ms) for the cost bound below.
+load '../lib/cpu-time'
+
+# checker_refuses <repo> — the checker on <repo>, its stdout on stdout, its
+# stderr in $BATS_TEST_TMPDIR/checker.err and its exit status in
+# $BATS_TEST_TMPDIR/checker.rc. Succeeds ONLY on the named refusal (exit 3), so
+# cpu_ms measures that and fails loudly on any other exit — a crash is fast,
+# and must never pass a cost bound.
+checker_refuses() {
+  local rc=0
+  bash "$CHECKER" --repo "$1" 2>"$BATS_TEST_TMPDIR/checker.err" || rc=$?
+  printf '%s\n' "$rc" >"$BATS_TEST_TMPDIR/checker.rc"
+  [ "$rc" -eq 3 ] && return 0
+  echo "checker_refuses: the checker exited ${rc}, not 3 (the named refusal); its stderr:" >&2
+  cat "$BATS_TEST_TMPDIR/checker.err" >&2
+  return 1
+}
+
 # --- the happy path, in every recognized form -------------------------------
 
 @test "REQ-636: a repo with a manifest and requirement-named tests proceeds" {
@@ -1365,7 +1383,7 @@ PY
 # --- cost and argv, so a hostile manifest cannot be a denial of service ----
 
 @test "REQ-636: a 150k-entry manifest produces a FULL report, a bounded stderr and a named refusal" {
-  local repo big elapsed start
+  local repo big elapsed start ms
   # HIGH-3. `--argjson` put the whole unmapped list on the report builder's
   # ARGV; at this size that is "Argument list too long", which exited 126 (bash
   # 5) or 1 (bash 3.2) with EMPTY stdout and not one drain[adoption]: line —
@@ -1376,14 +1394,27 @@ PY
   big="$(jq -n '{requirements:[range(0;150000)|{id:"REQ-\(.)"}]}')"
   manifest "$repo" "$big"
 
+  # The cost bound is CPU time, not wall time (AB#878): this bound once failed
+  # with three verification bars sharing the host, which slows the clock, not
+  # the work. The check costs ~5 s of CPU here (~3 s at 75k entries: linear);
+  # 60 s of CPU is the same minute the wall-clock bound allowed, now a measure
+  # of the checker alone. cpu_ms measures only the named refusal: any other exit
+  # fails it loudly instead of timing a crash. The wall-clock check is only a
+  # post-hoc elapsed assertion, read after the checker returns: it is not a
+  # kill timer, so it catches a slow run, never a hung one.
+  # DEFERRED: AB#964 — no kill timer: a hung checker hangs the test.
   start=$SECONDS
-  err_only bash "$CHECKER" --repo "$repo"
+  ms="$(cpu_ms "$BATS_TEST_TMPDIR/report" checker_refuses "$repo")"
   elapsed=$(( SECONDS - start ))
-  echo "elapsed: ${elapsed}s rc=$RC"
+  RC="$(cat "$BATS_TEST_TMPDIR/checker.rc")"
+  OUT="$(cat "$BATS_TEST_TMPDIR/report")"
+  ERR="$(cat "$BATS_TEST_TMPDIR/checker.err")"
+  echo "cpu: ${ms} ms, elapsed: ${elapsed}s rc=$RC"
   echo "--- stderr: $ERR"
 
   [ "$RC" -eq 3 ]
-  [ "$elapsed" -lt 60 ]
+  [ "$ms" -lt 60000 ]
+  [ "$elapsed" -lt 300 ]
   # The REPORT is complete — a report that silently truncated its own findings
   # would be worse than a long one.
   [ "$(jq -r '.unmapped_requirements | length' <<<"$OUT")" -eq 149999 ]

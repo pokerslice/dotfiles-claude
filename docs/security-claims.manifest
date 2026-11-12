@@ -139,15 +139,22 @@
 
 # --- Permissions (R4, REQ-378): the denylist ships, but the section documents
 # literal-prefix matching, fail-open hooks, bypass mode and five DEFERRED items,
-# and deny-by-default itself is aspirational (AB#572) — partial.
-permissions-denylist|partial|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh section:Shipped settings (home/settings.base.json)
+# and deny-by-default itself is aspirational (AB#572) — partial. The section's
+# integrate-gate work bound (16 KB cap, linear loops) is evidenced by
+# gate-hooks-req-710-timing.bats, which shows only that the hook's work (its
+# CPU time) stays within a bound; the deadline itself is evidenced only by the
+# mechanism file (home/hooks/gate-runtime-currency.sh).
+# DEFERRED: AB#963 — no test drives the deadline-deny path.
+# The section's guard-default-branch limits (token parse, the NAME lookup) are
+# evidenced by gate-hooks-req-480.bats and -req-871.bats.
+permissions-denylist|partial|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-710.bats tests/harness/gate-hooks-req-710-timing.bats tests/harness/gate-hooks-req-711.bats tests/harness/gate-hooks-req-871.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh section:Shipped settings (home/settings.base.json)
 
-# --- Sandboxing (REQ-380): the block ships, and gate-hooks.bats asserts its
-# write grants (REQ-711); containment itself is not exercised at runtime and
+# --- Sandboxing (REQ-380): the block ships, and gate-hooks-req-711.bats asserts
+# its write grants (REQ-711); containment itself is not exercised at runtime and
 # the write confinement is unproven (AB#733). req-380.bats is not cited: it
 # greps docs/security.md, and labels its own tests "not sandbox-verification
 # evidence".
-sandboxing|partial|home/settings.base.json tests/harness/gate-hooks.bats
+sandboxing|partial|home/settings.base.json tests/harness/gate-hooks-req-711.bats
 sandbox-assurance-levels|partial|home/settings.base.json scripts/forge/queue.sh tests/harness/integration-queue.bats
 
 # --- Input isolation (R3, REQ-379): guidance-grade, except the drain's
@@ -164,8 +171,8 @@ input-isolation|partial|home/skills/drain/references/untrusted-block.jq scripts/
 enforced-approval|partial|home/settings.base.json home/hooks/gate-forge-landing.sh tests/harness/gate-forge-landing.bats section:Shipped settings (home/settings.base.json)
 
 # --- Observability (R5, REQ-381)
-observability|partial|home/hooks/lib.sh tests/harness/gate-hooks.bats
-observability-ships-today|partial|home/hooks/lib.sh tests/harness/gate-hooks.bats scripts/boards/azuredevops.sh scripts/boards/resolve-runner-id.sh tests/requirements/req-377.bats
+observability|partial|home/hooks/lib.sh tests/harness/gate-hooks.bats tests/harness/gate-hooks-req-479.bats tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-550.bats
+observability-ships-today|partial|home/hooks/lib.sh tests/harness/gate-hooks.bats tests/harness/gate-hooks-req-479.bats tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-550.bats scripts/boards/azuredevops.sh scripts/boards/resolve-runner-id.sh tests/requirements/req-377.bats
 observability-target-state|aspirational|
 observability-otel-opt-in|aspirational|
 observability-target-captures|aspirational|
@@ -193,7 +200,7 @@ external-skills-allowlist|partial|scripts/install.sh scripts/skills-allowlist.js
 
 # --- Config and memory integrity (R8, REQ-384)
 config-memory-integrity|partial|home/hooks/guard-default-branch.sh .github/workflows/ci.yml
-config-integrity|partial|home/hooks/guard-default-branch.sh tests/harness/gate-hooks.bats .github/workflows/ci.yml scripts/git-hooks/pre-commit tests/harness/gitleaks-precommit.bats section:git pre-commit hook is executable
+config-integrity|partial|home/hooks/guard-default-branch.sh tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-871.bats .github/workflows/ci.yml scripts/git-hooks/pre-commit tests/harness/gitleaks-precommit.bats section:git pre-commit hook is executable
 memory-integrity|aspirational|
 
 # --- Governance (REQ-385): no managed settings ship; the action catalogue is
