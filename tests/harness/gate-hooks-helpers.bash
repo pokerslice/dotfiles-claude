@@ -6,7 +6,8 @@
 # except the cost-bound drivers (_cpu_run, _timed_hook and what they share),
 # which measure CPU time behind a hang guard since AB#881, and the input
 # encoders guard() and gate_json() now share with them (guard_input,
-# gate_input). gate-hooks-drivers.bats tests the drivers themselves.
+# gate_input), and _harness_fixture's seed, which carries the external-skills
+# allowlist since AB#664. gate-hooks-drivers.bats tests the drivers themselves.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 HOOKS="${REPO_ROOT}/home/hooks"
@@ -225,6 +226,9 @@ _harness_fixture() {
     "$seed/templates" "$seed/docs"
   cp "$HOOKS/lib.sh" "$HOOKS/gate-runtime-currency.sh" "$HOOKS/projection.list" "$seed/home/hooks/"
   cp "$REPO_ROOT/scripts/install.sh" "$seed/scripts/install.sh"
+  # AB#664: install.sh fails on a missing external-skills allowlist, so the
+  # seed carries the shipped empty artifact (s1 is first-party and needs no entry).
+  printf '{"schema":"skills-allowlist/v1","allow":[]}\n' >"$seed/scripts/skills-allowlist.json"
   printf '# fixture\n' >"$seed/home/CLAUDE.md"
   printf 'agent v1\n' >"$seed/home/agents/a.md"
   printf -- '---\nname: s1\ndescription: fixture\n---\n' >"$seed/home/skills/s1/SKILL.md"

@@ -70,6 +70,11 @@ teardown() {
 
   mkdir -p "$FAKE_HOME/.claude/skills/local-only-skill"
   printf 'machine-local\n' >"$FAKE_HOME/.claude/skills/local-only-skill/SKILL.md"
+  # AB#664: at the top rung (this repo's) a skill that is not projected from
+  # home/skills must be named in the tracked external-skills allowlist, or
+  # install fails on it (tests/requirements/ab-664-external-skills-allowlist.bats).
+  printf '{"schema":"skills-allowlist/v1","allow":["local-only-skill"]}\n' \
+    >"$SCRATCH_REPO/scripts/skills-allowlist.json"
 
   run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
   [ "$status" -eq 0 ]

@@ -8,6 +8,7 @@
     "board.env",
     "forge.env",
     "scripts/queue-gate.json",
+    "scripts/skills-allowlist.json",
     ".claude/gate.json",
     ".claude/requirements.json"
   ],

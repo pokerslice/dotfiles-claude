@@ -1,0 +1,5 @@
+{
+  "//": "AB#664 (REQ-383): the external skills allowed in ~/.claude/skills beside the first-party skills scripts/install.sh projects from home/skills. One skill directory name per entry; in ~/.claude/skills a name is admitted as a real directory, or as the exact link install.sh projects to home/skills/<name>, and never as any other symlink. Empty means no external skill is allowed. Adding a name is a reviewed change to this protected file, and every entry must carry its recorded rationale (the work item and the reason it is trusted) in that change; that rule is a review convention, not yet checked mechanically.",
+  "schema": "skills-allowlist/v1",
+  "allow": []
+}
