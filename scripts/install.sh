@@ -396,7 +396,7 @@ skills_allowlist_load() {
   if ! why="$(skills_allowlist_path_problems "$f")"; then
     :
   elif ! snap="$(mktemp "${TMPDIR:-/tmp}/install-skills-allowlist.XXXXXX" 2>/dev/null)"; then
-    why="could not be snapshotted (mktemp failed)"
+    why="could not be snapshotted (the mktemp call failed)"
   else
     if ! cat -- "$f" >"$snap" 2>/dev/null || [ -L "$f" ]; then
       why="could not be read"
