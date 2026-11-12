@@ -15,3 +15,4 @@ to its item, it is not a second record.
 - AB#826 — Azure DevOps get_comments reads one page, never following its continuation token — site: scripts/boards/azuredevops.sh
 - AB#829 — enforce bash for every executed drain reference block (zsh fail-open in protected-path trigger and verify_allowlist) — site: home/skills/drain/references/change-flow.md
 - AB#830 — harden review-worktree teardown and comment holds (AB#824 round-3 findings) — site: home/skills/drain/references/change-flow.md
+- AB#873 — port credential broker: sandboxed sessions never touch credential stores (board/forge port calls run sandbox-disabled until then) — site: scripts/boards/azuredevops.sh
