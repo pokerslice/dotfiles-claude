@@ -906,7 +906,11 @@ _adapter_link_items() {
 }
 
 # _adapter_query_ready [k=v ...] — ready Stories: ready state + readiness marker.
-# stdout: newline-separated ids. 0 PERFORMED (empty is valid) · 3 FAILED.
+# stdout: newline-separated ids in backlog order (AB#988): the item's value for
+# the profile's rank field (fields.rank) ascending, then id; an item whose rank
+# is absent, empty or not a number comes after every ranked one. With no rank
+# field in the profile the order is id ascending, and one NOTE line on stderr
+# says so. 0 PERFORMED (empty is valid) · 3 FAILED.
 _adapter_query_ready() {
   # shellcheck disable=SC2016  # a jq program: $wit/$ready/$tag are jq --arg names, not shell vars
   local state filter jqf='[ .items[] | select(.type == $wit) | select(.state == $ready)
@@ -935,6 +939,21 @@ _adapter_query_ready() {
     i=$((i + 1))
   done
   if [ "${_MOCK_DEBUG:-}" = "1" ]; then echo "  [mock] query_ready filter: $jqf" >&2; fi
+  # Backlog order: an explicit rule, the reference for every adapter. A rank is
+  # a JSON number or a decimal numeral string (how --field stores it); anything
+  # else is "unranked", which sorts after every ranked item.
+  if [ -z "${FIELD_RANK:-}" ]; then
+    echo "NOTE: query_ready — the process profile declares no fields.rank; ready Stories are returned in id order" >&2
+  fi
+  args+=(--arg rankf "${FIELD_RANK:-}")
+  # shellcheck disable=SC2016  # a jq program: $rankf is a jq --arg name
+  jqf="$jqf"' | map(. as $i
+      | (if $rankf == "" then null else ($i.fields[$rankf] // null) end) as $r
+      | {id: $i.id,
+         rank: (if ($r | type) == "number" then $r
+                elif ($r | type) == "string" and ($r | test("^-?[0-9]+(\\.[0-9]+)?$")) then ($r | tonumber)
+                else null end)})
+    | sort_by([(if .rank == null then 1 else 0 end), (.rank // 0), .id])'
   printf '%s' "$state" | jq -r "${args[@]}" "$jqf | .[] | .id" || return 3
 }
 

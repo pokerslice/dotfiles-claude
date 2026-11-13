@@ -481,8 +481,33 @@ query_ready [filter ...]
 #           - in the ready state, and
 #           - carrying the readiness marker, and
 #           - linked to an approved Requirement
+#         in backlog order (below)
 # 0 PERFORMED (empty list is valid) · 2 UNSUPPORTED · 3 FAILED
 ```
+
+**Order (AB#988).** The list is the order the drain works in. The rule is the
+process profile's optional `fields.rank` field, ascending, then the id; an item
+with no rank comes after every ranked one. That placement is an explicit rule
+in the adapter, never the platform's ordering of empty values. A profile with
+no `fields.rank` gets id order, and the adapter prints one `NOTE` line on stderr
+saying so. Per platform:
+
+- **`azuredevops`** — `fields.rank` is `Microsoft.VSTS.Common.StackRank` in the
+  shipped profile. The WIQL carries `ORDER BY [<rank>] ASC, [System.Id] ASC`,
+  and the adapter then re-sorts the returned ids by the rule above, reading the
+  ranks in one batched request (`POST wit/workitemsbatch`) per 200 ids, never
+  one request per item. A rank read that does not return every ready item is
+  FAILED, never a partial list.
+- **`mock`** — the rank is the item's value for the `fields.rank` field. A
+  number or a decimal numeral is a rank; an absent, empty or non-numeric value
+  is unranked.
+- **`github`** — no rank. `github-process.json` declares no `fields.rank`, and
+  the order is the adapter's own, unchanged: the Project's `Priority` number
+  field ascending (an item with no `Priority` sorts as 9999), ties in the
+  Project's item order.
+
+`fields.size` and `fields.value` are recorded for `/refine` and `/retro`; no
+adapter orders by them.
 
 ### claim_item
 

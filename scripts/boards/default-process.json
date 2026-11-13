@@ -17,7 +17,10 @@
     "pipelineUrl": "Custom.PipelineUrl",
     "pipelineId": "Custom.PipelineId",
     "componentId": "Custom.targetComponentID",
-    "validFrom": "Custom.ValidFrom"
+    "validFrom": "Custom.ValidFrom",
+    "rank": "Microsoft.VSTS.Common.StackRank",
+    "size": "Microsoft.VSTS.Scheduling.StoryPoints",
+    "value": "Microsoft.VSTS.Common.BusinessValue"
   },
   "states": {
     "storyReady": "New",

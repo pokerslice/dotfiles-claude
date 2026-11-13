@@ -1057,10 +1057,27 @@ _adapter_link_items() {
 }
 
 # _adapter_query_ready — query for Stories ready to be claimed
-# Returns: newline-separated work item IDs on stdout
+# Returns: newline-separated work item IDs on stdout, in backlog order (AB#988):
+#   the profile's rank field (fields.rank, Stack Rank) ascending, then id; an
+#   item with no rank comes after every ranked one. With no rank field in the
+#   profile the order is id ascending, and one NOTE line on stderr says so.
 # Exit: 0 success (empty list is valid), 1 skip, 2 error
 _adapter_query_ready() {
   _check_config || return 2
+
+  # The rank field is spliced into the WIQL and the batch read, so it must be a
+  # field reference name (letters, digits, '.', '_') and nothing else.
+  local rank_field="${FIELD_RANK:-}"
+  if [ -n "$rank_field" ] && ! [[ "$rank_field" =~ ^[A-Za-z][A-Za-z0-9_.]*$ ]]; then
+    echo "  ERROR: query_ready — the process profile's fields.rank '$(sanitize_untrusted_text "$rank_field")' is not a field reference name; refusing to build a query from it" >&2
+    return 2
+  fi
+  local order_by="ORDER BY [System.Id]"
+  if [ -n "$rank_field" ]; then
+    order_by="ORDER BY [${rank_field}] ASC, [System.Id] ASC"
+  else
+    echo "NOTE: query_ready — the process profile declares no fields.rank; ready Stories are returned in id order" >&2
+  fi
 
   # Scope the ready query to THIS board's configuration (AB#597 / REQ-599), so a
   # drain for one component is never handed another component's ready work:
@@ -1073,7 +1090,7 @@ _adapter_query_ready() {
   #     enforced in the query the board evaluates, not by filtering afterwards.
   local ready_tag="${AZDO_READY_TAG:-$READY_TAG}"
   local comp_scope="([${FIELD_TARGET_COMPONENT_ID}] = '${AZDO_COMPONENT}' OR [${FIELD_TARGET_COMPONENT_ID}] = '')"
-  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [System.Tags] CONTAINS '$ready_tag' AND ${comp_scope} ORDER BY [System.Id]"
+  local wiql_query="SELECT [System.Id] FROM WorkItems WHERE [System.WorkItemType] = '$WIT_STORY' AND [System.State] = '$STATE_STORY_READY' AND [System.Tags] CONTAINS '$ready_tag' AND ${comp_scope} ${order_by}"
 
   # DRY-RUN: if no credentials available, log the intended query and return.
   _resolve_auth
@@ -1099,9 +1116,74 @@ _adapter_query_ready() {
     return "$rc"
   fi
 
-  # Extract work item IDs from response
-  jq -r '.workItems[]?.id // empty' "$response_file"
+  # The ids become the batch read's request body, so every one must be a plain
+  # positive integer; anything else is FAILED, never filtered out.
+  local ids
+  if ! ids="$(jq -c '[.workItems[]?.id]
+      | if all(.[]; type == "number" and . >= 1 and . == floor and . < 1e12) then . else error("non-numeric id") end' \
+      "$response_file" 2>/dev/null)"; then
+    echo "  ERROR: query_ready — the WIQL answer is not a list of numeric work-item ids" >&2
+    return 2
+  fi
+  if [ -z "$rank_field" ]; then
+    printf '%s' "$ids" | jq -r '.[]'
+    return 0
+  fi
+  _azdo_order_by_rank "$rank_field" "$ids"
 }
+
+# _azdo_order_by_rank <rank-field> <ids-json-array> — print the ids in backlog
+# order: ranked ascending, ties by id, unranked after every ranked one (AB#988).
+# The order is applied here by an explicit rule rather than trusted to WIQL,
+# whose placement of empty ranks is the platform's choice. Ranks come from ONE
+# batched fields read per chunk of at most 200 ids (POST wit/workitemsbatch,
+# the API's per-request cap) — never one call per item. Only ids the WIQL
+# answer named are printed, and every one of them must come back from the
+# batch, or the whole read is FAILED (2): no partial or padded ready list.
+# A subshell body, so its temp-file cleanup is an EXIT trap of its own and does
+# not replace the caller's RETURN trap.
+_azdo_order_by_rank() (
+  local rank_field="$1" ids="$2"
+  local n
+  n="$(printf '%s' "$ids" | jq 'length')"
+  [ "$n" -gt 0 ] || return 0
+
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local batch_file acc
+  batch_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-rank-batch.XXXXXX")" || { echo "  ERROR: query_ready: cannot allocate temp file" >&2; return 2; }
+  acc="$(mktemp "${TMPDIR:-/tmp}/board-azdo-rank-acc.XXXXXX")" || { rm -f "$batch_file"; echo "  ERROR: query_ready: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${batch_file:-}" "${acc:-}"' EXIT
+
+  local max_ids=200 start chunk body rc
+  for ((start = 0; start < n; start += max_ids)); do
+    chunk="$(printf '%s' "$ids" | jq -c --argjson s "$start" --argjson m "$max_ids" '.[$s:($s + $m)]')"
+    body="$(jq -n -c --argjson ids "$chunk" --arg f "$rank_field" '{ids: $ids, fields: ["System.Id", $f]}')"
+    rc=0
+    http_post "${azdo_base_url}/wit/workitemsbatch?api-version=${AZDO_API_VERSION}" \
+      "application/json" "$body" "$batch_file" "query ready stories: rank batch read" || rc=$?
+    [ "$rc" -ne 0 ] && return "$rc"
+    if ! jq -s -e 'length == 1 and (.[0] | type == "object" and (.value | type == "array"))' \
+        "$batch_file" >/dev/null 2>&1; then
+      echo "  ERROR: query_ready rank batch read — the board's answer is not a work-item batch; refusing to report an order" >&2
+      return 2
+    fi
+    jq -c '.value' "$batch_file" >>"$acc"
+  done
+
+  # id -> rank (a number, or null when the item carries none).
+  jq -r -s --argjson ids "$ids" --arg f "$rank_field" '
+    (add | map({key: (.id | tostring),
+                value: (.fields[$f] | if type == "number" then . else null end)})
+         | from_entries) as $rank
+    | if all($ids[]; tostring as $k | $rank | has($k)) then . else error("missing") end
+    | $ids
+    | map(tostring as $k | {id: ., rank: $rank[$k]})
+    | sort_by([(if .rank == null then 1 else 0 end), (.rank // 0), .id])
+    | .[].id' "$acc" 2>/dev/null || {
+    echo "  ERROR: query_ready rank batch read — the board did not return every ready item; refusing to report a partial or reordered list" >&2
+    exit 2
+  }
+)
 
 # _adapter_query_stale_claims — find Stories with stale claims
 # Usage: _adapter_query_stale_claims <minutes>
