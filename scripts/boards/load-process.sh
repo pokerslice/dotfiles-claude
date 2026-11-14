@@ -16,8 +16,9 @@
 #   WIT_STORY, WIT_REQUIREMENT, WIT_RD, WIT_EPIC, WIT_FEATURE, WIT_COMPONENT
 #   FIELD_TARGET_COMPONENT_ID, FIELD_RESULT, FIELD_METHOD, FIELD_DATE, FIELD_VERSION,
 #   FIELD_PIPELINE_URL, FIELD_PIPELINE_ID, FIELD_COMPONENT_ID, FIELD_VALID_FROM
-#   FIELD_RANK, FIELD_SIZE, FIELD_VALUE — OPTIONAL: empty when the profile has
-#     no fields.rank / fields.size / fields.value (AB#988)
+#   FIELD_RANK — OPTIONAL: empty when the profile has no fields.rank (AB#988).
+#     fields.size / fields.value are recorded profile data with no reader, so
+#     they are not exported.
 #   STATE_STORY_READY, STATE_STORY_IN_PROGRESS, STATE_STORY_DEPLOYED, STATE_STORY_RELEASED,
 #   STATE_REQ_DRAFT, STATE_REQ_REVIEW, STATE_REQ_APPROVED,
 #   STATE_RD_UNRELEASED, STATE_RD_RELEASED, STATE_RD_FAILING
@@ -205,15 +206,12 @@ FIELD_COMPONENT_ID="$(jq -r '.fields.componentId' "$_process_profile_file")"
 export FIELD_VALID_FROM
 FIELD_VALID_FROM="$(jq -r '.fields.validFrom' "$_process_profile_file")"
 
-# OPTIONAL roles (AB#988): not in the required set above, so a profile without
-# them still loads. Empty when absent; the adapters treat an empty FIELD_RANK as
-# "this board has no backlog rank" and say so, never guess a field name.
+# OPTIONAL role (AB#988): not in the required set above, so a profile without
+# it still loads. Empty when absent; the adapters treat an empty FIELD_RANK as
+# "this board has no backlog rank" and say so, never guess a field name. The
+# optional size and value roles have no reader and are not exported.
 export FIELD_RANK
 FIELD_RANK="$(jq -r '.fields.rank // empty' "$_process_profile_file")"
-export FIELD_SIZE
-FIELD_SIZE="$(jq -r '.fields.size // empty' "$_process_profile_file")"
-export FIELD_VALUE
-FIELD_VALUE="$(jq -r '.fields.value // empty' "$_process_profile_file")"
 
 export STATE_STORY_READY
 STATE_STORY_READY="$(jq -r '.states.storyReady' "$_process_profile_file")"

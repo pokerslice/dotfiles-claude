@@ -1061,7 +1061,13 @@ _adapter_link_items() {
 #   the profile's rank field (fields.rank, Stack Rank) ascending, then id; an
 #   item with no rank comes after every ranked one. With no rank field in the
 #   profile the order is id ascending, and one NOTE line on stderr says so.
-# Exit: 0 success (empty list is valid), 1 skip, 2 error
+#   The WIQL also carries ORDER BY rank, id, but the order printed is the
+#   explicit re-sort below, never the WIQL's.
+# Exit: 0 success (empty list is valid), 2 FAILED (this adapter declares
+#   legacy-exit2, so FAILED is 2). Every failure of the rank read — a 404
+#   included — is 2 with nothing on stdout, never a skip or an empty list. The
+#   WIQL request itself still passes http_post's status through (1 on a 404),
+#   as it did before AB#988.
 _adapter_query_ready() {
   _check_config || return 2
 
@@ -1106,7 +1112,8 @@ _adapter_query_ready() {
   query_payload="$(jq -n --arg q "$wiql_query" '{query: $q}')"
 
   local response_file
-  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
+  response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" \
+    || { echo "  ERROR: query_ready: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${response_file:-}"' RETURN
 
   local rc=0
@@ -1117,19 +1124,30 @@ _adapter_query_ready() {
   fi
 
   # The ids become the batch read's request body, so every one must be a plain
-  # positive integer; anything else is FAILED, never filtered out.
+  # positive integer, and the answer must be exactly one JSON document whose
+  # workItems is an array. Anything else — no workItems, an empty body, two
+  # documents — is FAILED, never read as "nothing ready".
   local ids
-  if ! ids="$(jq -c '[.workItems[]?.id]
+  if ! ids="$(jq -c -s 'if length == 1 and (.[0] | type == "object" and (.workItems | type == "array"))
+        then .[0].workItems | map(.id) else error("not a WIQL answer") end
       | if all(.[]; type == "number" and . >= 1 and . == floor and . < 1e12) then . else error("non-numeric id") end' \
-      "$response_file" 2>/dev/null)"; then
+      "$response_file" 2>/dev/null)" || [ -z "$ids" ]; then
     echo "  ERROR: query_ready — the WIQL answer is not a list of numeric work-item ids" >&2
     return 2
   fi
   if [ -z "$rank_field" ]; then
-    printf '%s' "$ids" | jq -r '.[]'
+    printf '%s' "$ids" | jq -r '.[]' || return 2
     return 0
   fi
-  _azdo_order_by_rank "$rank_field" "$ids"
+  # Capture the rc and return it explicitly: port.sh runs under set -e, so a
+  # failing call left as the function's last command would exit the shell
+  # before the RETURN trap above removes the WIQL response file.
+  rc=0
+  _azdo_order_by_rank "$rank_field" "$ids" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    return 2
+  fi
+  return 0
 }
 
 # _azdo_order_by_rank <rank-field> <ids-json-array> — print the ids in backlog
@@ -1140,12 +1158,18 @@ _adapter_query_ready() {
 # the API's per-request cap) — never one call per item. Only ids the WIQL
 # answer named are printed, and every one of them must come back from the
 # batch, or the whole read is FAILED (2): no partial or padded ready list.
+# Every failure — an HTTP error of any status (a 404 included: one ready item
+# deleted between the WIQL and the batch read fails the whole batch), a
+# malformed answer, a missing item — returns 2 and prints nothing. The caller
+# runs this in an `|| rc=$?` context, where errexit is off, so every step
+# checks its own status.
 # A subshell body, so its temp-file cleanup is an EXIT trap of its own and does
 # not replace the caller's RETURN trap.
 _azdo_order_by_rank() (
   local rank_field="$1" ids="$2"
   local n
-  n="$(printf '%s' "$ids" | jq 'length')"
+  n="$(printf '%s' "$ids" | jq 'length' 2>/dev/null)" || return 2
+  [[ "$n" =~ ^[0-9]+$ ]] || return 2
   [ "$n" -gt 0 ] || return 0
 
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
@@ -1154,35 +1178,46 @@ _azdo_order_by_rank() (
   acc="$(mktemp "${TMPDIR:-/tmp}/board-azdo-rank-acc.XXXXXX")" || { rm -f "$batch_file"; echo "  ERROR: query_ready: cannot allocate temp file" >&2; return 2; }
   trap 'rm -f "${batch_file:-}" "${acc:-}"' EXIT
 
+  # The id list heads the accumulator, so the final jq reads it from the file,
+  # not from one command-line argument (no argv cap on a large ready set).
+  printf '%s\n' "$ids" >"$acc" || return 2
+
   local max_ids=200 start chunk body rc
   for ((start = 0; start < n; start += max_ids)); do
-    chunk="$(printf '%s' "$ids" | jq -c --argjson s "$start" --argjson m "$max_ids" '.[$s:($s + $m)]')"
-    body="$(jq -n -c --argjson ids "$chunk" --arg f "$rank_field" '{ids: $ids, fields: ["System.Id", $f]}')"
+    chunk="$(printf '%s' "$ids" | jq -c --argjson s "$start" --argjson m "$max_ids" '.[$s:($s + $m)]')" || return 2
+    body="$(jq -n -c --argjson ids "$chunk" --arg f "$rank_field" '{ids: $ids, fields: ["System.Id", $f]}')" || return 2
     rc=0
     http_post "${azdo_base_url}/wit/workitemsbatch?api-version=${AZDO_API_VERSION}" \
       "application/json" "$body" "$batch_file" "query ready stories: rank batch read" || rc=$?
-    [ "$rc" -ne 0 ] && return "$rc"
+    if [ "$rc" -ne 0 ]; then
+      echo "  ERROR: query_ready rank batch read failed; refusing to report a partial or empty ready list" >&2
+      return 2
+    fi
     if ! jq -s -e 'length == 1 and (.[0] | type == "object" and (.value | type == "array"))' \
         "$batch_file" >/dev/null 2>&1; then
       echo "  ERROR: query_ready rank batch read — the board's answer is not a work-item batch; refusing to report an order" >&2
       return 2
     fi
-    jq -c '.value' "$batch_file" >>"$acc"
+    jq -c '.value' "$batch_file" >>"$acc" || return 2
   done
 
-  # id -> rank (a number, or null when the item carries none).
-  jq -r -s --argjson ids "$ids" --arg f "$rank_field" '
-    (add | map({key: (.id | tostring),
-                value: (.fields[$f] | if type == "number" then . else null end)})
+  # .[0] is the WIQL id list; .[1:] the batch values. id -> rank (a number, or
+  # null when the item carries none).
+  local ordered
+  if ! ordered="$(jq -r -s --arg f "$rank_field" '
+    .[0] as $ids
+    | (.[1:] | add | map({key: (.id | tostring),
+                          value: (.fields[$f] | if type == "number" then . else null end)})
          | from_entries) as $rank
     | if all($ids[]; tostring as $k | $rank | has($k)) then . else error("missing") end
     | $ids
     | map(tostring as $k | {id: ., rank: $rank[$k]})
     | sort_by([(if .rank == null then 1 else 0 end), (.rank // 0), .id])
-    | .[].id' "$acc" 2>/dev/null || {
+    | .[].id' "$acc" 2>/dev/null)"; then
     echo "  ERROR: query_ready rank batch read — the board did not return every ready item; refusing to report a partial or reordered list" >&2
-    exit 2
-  }
+    return 2
+  fi
+  printf '%s\n' "$ordered"
 )
 
 # _adapter_query_stale_claims — find Stories with stale claims

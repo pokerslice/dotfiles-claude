@@ -166,6 +166,16 @@ re-sort them.
 - An **unranked** Story (no Stack Rank) comes after every ranked one, by id.
   That is an explicit rule in the adapter, not the board's handling of empty
   values.
+- **Rank the backlog.** A backlog with no ranked ready Stories degrades to id
+  order, with no warning: every Story is unranked, so the lowest id is taken
+  first. On Azure DevOps only Stack Rank orders the drain;
+  `Microsoft.VSTS.Common.Priority` does not.
+- On Azure DevOps the WIQL keeps an `ORDER BY` on the rank field, then id, but
+  the order that counts is the adapter's explicit re-sort of the answer, not
+  the WIQL's.
+- There is no secondary order by work-item kind. The earlier "Bugs > Features >
+  Chores > Docs" rule was never implemented (`query_ready` returns only
+  Stories) and is retired: ties on rank go to the lower id.
 - Size (`Microsoft.VSTS.Scheduling.StoryPoints`) and value
   (`Microsoft.VSTS.Common.BusinessValue`) are recorded for `/refine` and
   `/retro` only. The drain computes nothing from them.

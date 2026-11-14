@@ -941,7 +941,9 @@ _adapter_query_ready() {
   if [ "${_MOCK_DEBUG:-}" = "1" ]; then echo "  [mock] query_ready filter: $jqf" >&2; fi
   # Backlog order: an explicit rule, the reference for every adapter. A rank is
   # a JSON number or a decimal numeral string (how --field stores it); anything
-  # else is "unranked", which sorts after every ranked item.
+  # else is "unranked", which sorts after every ranked item. The numeral is
+  # anchored to the whole string (\A..\z, not the line anchors ^..$), so "5\n"
+  # is unranked rather than ranked 5 or a jq error.
   if [ -z "${FIELD_RANK:-}" ]; then
     echo "NOTE: query_ready — the process profile declares no fields.rank; ready Stories are returned in id order" >&2
   fi
@@ -951,7 +953,7 @@ _adapter_query_ready() {
       | (if $rankf == "" then null else ($i.fields[$rankf] // null) end) as $r
       | {id: $i.id,
          rank: (if ($r | type) == "number" then $r
-                elif ($r | type) == "string" and ($r | test("^-?[0-9]+(\\.[0-9]+)?$")) then ($r | tonumber)
+                elif ($r | type) == "string" and ($r | test("\\A-?[0-9]+(\\.[0-9]+)?\\z")) then ($r | tonumber)
                 else null end)})
     | sort_by([(if .rank == null then 1 else 0 end), (.rank // 0), .id])'
   printf '%s' "$state" | jq -r "${args[@]}" "$jqf | .[] | .id" || return 3

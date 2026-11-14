@@ -144,7 +144,10 @@ ids_line() { printf '%s\n' "$output" | grep -E '^[0-9]+$' | tr '\n' ' ' | sed 's
 # stub that answers the WIQL POST from $STUB_WIQL (a JSON id array, in the order
 # the platform would return it) and each workitemsbatch POST from $STUB_RANKS
 # ({"<id>": <rank>}; an id absent from it has no rank). $STUB_DROP names one id
-# the batch answer leaves out. Every request is logged to $STUB_LOG as
+# the batch answer leaves out. Failure knobs: $STUB_WIQL_BODY / $STUB_BATCH_BODY
+# name a file served verbatim instead of the built answer, $STUB_BATCH_STATUS
+# replaces the batch's HTTP status, and $STUB_BATCH_CURL_FAIL=1 makes curl itself
+# fail on the batch. Every request is logged to $STUB_LOG as
 # "<METHOD> <URL> <BODY>".
 azdo_setup() {
   export AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1
@@ -157,6 +160,7 @@ azdo_setup() {
   mkdir -p "$STUBDIR"
   export STUB_LOG="${BATS_TEST_TMPDIR}/curl.log" STUB_WIQL="${BATS_TEST_TMPDIR}/wiql.json"
   export STUB_RANKS="${BATS_TEST_TMPDIR}/ranks.json" STUB_DROP=""
+  export STUB_WIQL_BODY="" STUB_BATCH_BODY="" STUB_BATCH_STATUS="" STUB_BATCH_CURL_FAIL=""
   : >"$STUB_LOG"
   echo '{}' >"$STUB_RANKS"
   cat >"$STUBDIR/curl" <<'SH'
@@ -170,14 +174,20 @@ url="${*: -1}"
 printf '%s %s %s\n' "$method" "$url" "$data" >>"$STUB_LOG"
 case "$url" in
   */_apis/wit/wiql\?*)
-    jq -c '{workItems: map({id: .})}' "$STUB_WIQL" >"$out" ;;
+    if [ -n "${STUB_WIQL_BODY:-}" ]; then cat "$STUB_WIQL_BODY" >"$out"
+    else jq -c '{workItems: map({id: .})}' "$STUB_WIQL" >"$out"; fi ;;
   */_apis/wit/workitemsbatch\?*)
+    [ -z "${STUB_BATCH_CURL_FAIL:-}" ] || exit 7
+    if [ -n "${STUB_BATCH_BODY:-}" ]; then cat "$STUB_BATCH_BODY" >"$out"
+    else
     printf '%s' "$data" | jq -c --slurpfile r "$STUB_RANKS" --arg drop "$STUB_DROP" '
       .fields[1] as $f
       | {value: [ .ids[] | tostring as $k | select($k != $drop)
                   | {id: ., fields: ({"System.Id": .}
                       + (if ($r[0] | has($k)) then {($f): $r[0][$k]} else {} end))} ]}
-      | .count = (.value | length)' >"$out" ;;
+      | .count = (.value | length)' >"$out"
+    fi
+    if [ -n "${STUB_BATCH_STATUS:-}" ]; then printf '%s' "$STUB_BATCH_STATUS"; exit 0; fi ;;
   *)
     echo '{"message":"unexpected request in stub"}' >"$out"; printf '404'; exit 0 ;;
 esac
@@ -283,4 +293,138 @@ azdo_run_live() { PATH="$STUBDIR:$PATH" AZURE_DEVOPS_EXT_PAT=dummy run --separat
   [ "$status" -eq 0 ]
   [ -z "$(ids_line)" ]
   [ "$(grep -c 'workitemsbatch' "$STUB_LOG")" -eq 0 ]
+}
+
+# --------------------------------------------------------------------------
+# AB988 robustness: every failure of the rank read is FAILED — exit 2 on this
+# legacy-exit2 adapter — with nothing on stdout. Never 1 (a skip), never 0 with
+# an empty list ("nothing ready").
+# --------------------------------------------------------------------------
+
+# assert_failed_empty — the last run was FAILED (2) and printed nothing.
+assert_failed_empty() {
+  [ "$status" -eq 2 ]
+  [ -z "$output" ]
+}
+
+@test "AB988 azuredevops — a rank batch read answered 404 is FAILED (2), not a skip" {
+  azdo_setup
+  echo '[601,602,603]' >"$STUB_WIQL"
+  echo '{"601": 1, "602": 2, "603": 3}' >"$STUB_RANKS"
+  export STUB_BATCH_STATUS=404
+  azdo_run_live
+  assert_failed_empty
+  [[ "$stderr" == *"rank batch read returned 404"* ]]
+  [ "$(grep -c '^POST .*/_apis/wit/workitemsbatch?' "$STUB_LOG")" -eq 1 ]
+}
+
+@test "AB988 azuredevops — a rank batch read answered 500, 401 or a curl failure is FAILED (2)" {
+  azdo_setup
+  echo '[611,612]' >"$STUB_WIQL"
+  echo '{"611": 1, "612": 2}' >"$STUB_RANKS"
+  local st
+  for st in 500 401; do
+    export STUB_BATCH_STATUS="$st"
+    azdo_run_live
+    assert_failed_empty
+  done
+  export STUB_BATCH_STATUS="" STUB_BATCH_CURL_FAIL=1
+  azdo_run_live
+  assert_failed_empty
+}
+
+@test "AB988 azuredevops — a malformed rank batch answer is FAILED (2), never an order" {
+  azdo_setup
+  echo '[621,622]' >"$STUB_WIQL"
+  echo '{"621": 1, "622": 2}' >"$STUB_RANKS"
+  export STUB_BATCH_BODY="${BATS_TEST_TMPDIR}/batch-body"
+  local body
+  for body in '<html>oops</html>' '' '{}' '{"value":null}' '[]' \
+              '{"value":[]}{"value":[]}' '{"value":[1,2]}'; do
+    printf '%s' "$body" >"$STUB_BATCH_BODY"
+    azdo_run_live
+    assert_failed_empty
+  done
+}
+
+@test "AB988 azuredevops — a WIQL 200 answer that is not one document with a workItems array is FAILED (2)" {
+  azdo_setup
+  export STUB_WIQL_BODY="${BATS_TEST_TMPDIR}/wiql-body"
+  local body
+  for body in '{}' '{"message":"proxy says hi"}' '{"workItems":null}' \
+              '{"workItems":"x"}' '{"workItems":{"a":{"id":3}}}' '' \
+              '{"workItems":[]}{"workItems":[]}' '{"workItems":[{"id":"7"}]}' \
+              '{"workItems":[{"id":1.5}]}' '{"workItems":[3]}'; do
+    printf '%s' "$body" >"$STUB_WIQL_BODY"
+    azdo_run_live
+    assert_failed_empty
+  done
+  # Not one of them reached the batch read.
+  [ "$(grep -c 'workitemsbatch' "$STUB_LOG")" -eq 0 ]
+  # The same shapes fail without a rank field, where no batch read follows.
+  azdo_setup "$NORANK_PROFILE"
+  export STUB_WIQL_BODY="${BATS_TEST_TMPDIR}/wiql-body"
+  printf '%s' '{}' >"$STUB_WIQL_BODY"
+  azdo_run_live
+  assert_failed_empty
+}
+
+@test "AB988 azuredevops — an invalid fields.rank name is FAILED (2) before any request" {
+  azdo_setup
+  echo '[631]' >"$STUB_WIQL"
+  local bad
+  # $'Rank\n': bash's =~ anchors ^..$ to the whole string, so a trailing
+  # newline is refused too (the class the mock's \A..\z anchors close).
+  for bad in 'System.Id] > 0 OR [System.Id' 'Rank-Field' '9Rank' $'Rank\nX' $'Rank\n' 'Rank '; do
+    FIELD_RANK="$bad" azdo_run_live
+    assert_failed_empty
+    [[ "$stderr" == *"is not a field reference name"* ]]
+  done
+  [ ! -s "$STUB_LOG" ]
+}
+
+@test "AB988 azuredevops — exactly 200 ready ids are read in one batch request" {
+  azdo_setup
+  jq -n -c '[range(1; 201)]' >"$STUB_WIQL"
+  jq -n -c '[range(1; 201) | {key: tostring, value: (1000 - .)}] | from_entries' >"$STUB_RANKS"
+  azdo_run_live
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -cE '^[0-9]+$')" -eq 200 ]
+  [ "$(printf '%s\n' "$output" | head -1)" = "200" ]
+  [ "$(grep -c '^POST .*/_apis/wit/workitemsbatch?' "$STUB_LOG")" -eq 1 ]
+  [ "$(grep '^POST .*/_apis/wit/workitemsbatch?' "$STUB_LOG" | sed 's/^[^{]*//' | jq -r '.ids | length')" = "200" ]
+}
+
+@test "AB988 azuredevops — through port.sh (set -e), a failed rank read leaves no temp file behind" {
+  azdo_setup
+  echo '[641,642,643]' >"$STUB_WIQL"
+  echo '{"641": 1, "642": 2, "643": 3}' >"$STUB_RANKS"
+  local cfg="${BATS_TEST_TMPDIR}/board-azdo.env" priv="${BATS_TEST_TMPDIR}/private-tmp"
+  printf '%s\n' BOARD_PLATFORM=azuredevops AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
+    AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 AZDO_DISABLE_AAD=1 >"$cfg"
+  mkdir -p "$priv"
+  local how
+  for how in status:404 status:500 drop:642; do
+    export STUB_BATCH_STATUS="" STUB_DROP=""
+    case "$how" in
+      status:*) export STUB_BATCH_STATUS="${how#status:}" ;;
+      drop:*)   export STUB_DROP="${how#drop:}" ;;
+    esac
+    : >"$STUB_LOG"
+    run --separate-stderr env BOARD_CONFIG="$cfg" PATH="$STUBDIR:$PATH" \
+      AZURE_DEVOPS_EXT_PAT=dummy TMPDIR="$priv" bash "$PORT" query_ready
+    [ "$status" -eq 2 ]
+    [ -z "$output" ]
+    # The rank read was reached, so the WIQL response file existed.
+    [ "$(grep -c '^POST .*/_apis/wit/workitemsbatch?' "$STUB_LOG")" -eq 1 ]
+    [ -z "$(find "$priv" -name 'board-azdo-*' -print)" ]
+  done
+}
+
+@test "AB988 mock — a rank numeral followed by a newline is unranked, not ranked or a failure" {
+  ready_story $'5\n' >/dev/null   # id 1: "5" plus a trailing newline
+  ready_story 10 >/dev/null       # id 2
+  run --separate-stderr mock_port query_ready
+  [ "$status" -eq 0 ]
+  [ "$(ids_line)" = "2 1" ]
 }
