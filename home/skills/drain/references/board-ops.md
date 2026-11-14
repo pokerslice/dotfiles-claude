@@ -151,15 +151,36 @@ hard-coded, so a board that renames its states still drains correctly.
 
 ### Prioritize
 
-The drain selects the **highest-priority ready Story across all plans**, not the
-first one returned and not per-plan. The board is a **unified backlog**: a drain
+The drain selects the **highest-priority ready Story across all plans**, not
+per-plan. The board is a **unified backlog**: a drain
 selects from the full set of ready (`New` + `agent-ready`) Stories with `Approved`
 linked Requirements, regardless of which plan or refinement session authored them.
 
-- Order by `Microsoft.VSTS.Common.Priority` (present on all WITs in the Agile
-  process; **lower number = higher priority**, so `1` is highest), then by id or
-  age when priorities match.
-- Secondary order within the same priority: Bugs > Features > Chores > Docs.
+**Priority is the order `query_ready` returns** (AB#988): the drain takes the
+ready ids in the order given, skipping the ineligible ones below, and does not
+re-sort them.
+
+- The order is the process profile's `fields.rank` ascending, then id. On Azure
+  DevOps that field is **Stack Rank** (`Microsoft.VSTS.Common.StackRank`): a
+  lower Stack Rank is a higher priority, which is the board's backlog order.
+- An **unranked** Story (no Stack Rank) comes after every ranked one, by id.
+  That is an explicit rule in the adapter, not the board's handling of empty
+  values.
+- **Rank the backlog.** A backlog with no ranked ready Stories degrades to id
+  order, with no warning: every Story is unranked, so the lowest id is taken
+  first. On Azure DevOps only Stack Rank orders the drain;
+  `Microsoft.VSTS.Common.Priority` does not.
+- On Azure DevOps the WIQL keeps an `ORDER BY` on the rank field, then id, but
+  the order that counts is the adapter's explicit re-sort of the answer, not
+  the WIQL's.
+- There is no secondary order by work-item kind. The earlier "Bugs > Features >
+  Chores > Docs" rule was never implemented (`query_ready` returns only
+  Stories) and is retired: ties on rank go to the lower id.
+- Size (`Microsoft.VSTS.Scheduling.StoryPoints`) and value
+  (`Microsoft.VSTS.Common.BusinessValue`) are recorded for `/refine` and
+  `/retro` only. The drain computes nothing from them.
+- GitHub has no rank field: its adapter keeps its own order (the Project's
+  `Priority` number, ascending). See `docs/board-port.md` § query_ready.
 - Skip items tagged `blocked`, and respect **Dependencies**: skip a Story whose
   dependency Stories are not yet `Deployed`/`Released`, unless it is gated behind
   its own **Feature toggle** (then it is independently shippable and may proceed).

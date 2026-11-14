@@ -481,8 +481,45 @@ query_ready [filter ...]
 #           - in the ready state, and
 #           - carrying the readiness marker, and
 #           - linked to an approved Requirement
+#         in backlog order (below)
 # 0 PERFORMED (empty list is valid) · 2 UNSUPPORTED · 3 FAILED
 ```
+
+**Order (AB#988).** The list is the order the drain works in. The rule is the
+process profile's optional `fields.rank` field, ascending, then the id; an item
+with no rank comes after every ranked one. That placement is an explicit rule
+in the adapter, never the platform's ordering of empty values. A profile with
+no `fields.rank` gets id order, and the adapter prints one `NOTE` line on stderr
+saying so. A board where no ready Story carries a rank also gets id order,
+with no `NOTE`: every Story is unranked, so the id decides. Rank the backlog,
+or "highest priority" means "lowest id". Per platform:
+
+- **`azuredevops`** — `fields.rank` is `Microsoft.VSTS.Common.StackRank` in the
+  shipped profile. The WIQL keeps `ORDER BY [<rank>] ASC, [System.Id] ASC`, but
+  that clause does not decide the result: the adapter re-sorts the returned ids
+  by the rule above, and that re-sort is the order printed. Ranks are read in
+  one batched request (`POST wit/workitemsbatch`) per 200 ids, never one
+  request per item. A rank read that does not return every ready item is
+  FAILED, never a partial list. So is every other failure of that read: an HTTP
+  error of any status (a 404 included, which `classify_http_status` otherwise
+  reports as a skip), a malformed batch answer, an invalid `fields.rank` name,
+  or a WIQL answer that is not exactly one JSON document whose `workItems` is
+  an array. This adapter declares `@failure-vocabulary: legacy-exit2`, so
+  FAILED is exit `2` here (not `3`), with nothing on stdout. A 404 on the WIQL
+  request itself still exits `1`, as it did before AB#988.
+- **`mock`** — the rank is the item's value for the `fields.rank` field. A
+  number or a decimal numeral is a rank; an absent, empty or non-numeric value
+  (a numeral with a trailing newline included) is unranked.
+- **`github`** — no rank. `github-process.json` declares no `fields.rank`, and
+  the order is the adapter's own, unchanged: the Project's `Priority` number
+  field ascending (an item with no `Priority` sorts as 9999), ties in the
+  Project's item order.
+
+`fields.size` and `fields.value` are recorded for `/refine` and `/retro`; no
+adapter orders by them. Nor does any adapter order by work-item kind: the
+secondary order "Bugs > Features > Chores > Docs" that `board-ops.md` once
+listed was never implemented (`query_ready` returns only Stories) and is
+retired. Ties on rank go to the lower id.
 
 ### claim_item
 

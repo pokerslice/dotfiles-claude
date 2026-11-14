@@ -19,7 +19,9 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 # AB#614: DEFAULT_PROFILE_SHA moved when states.requirementDraft was corrected
 # from "Draft" (a state the Agent Enabled Requirement type does not have, and
 # which HTTP 400s on write) to "Review" (its real pre-approval state).
-DEFAULT_PROFILE_SHA=5f4e33f71951418685f3b3432f3a07126ab4a013
+# AB#988: DEFAULT_PROFILE_SHA moved again when the optional rank/size/value
+# field roles were added to the default profile.
+DEFAULT_PROFILE_SHA=b6accdc28cc7f69692442073b1fbd5d212432d55
 GITHUB_PROFILE_SHA=563d7172d71caaf7f99500cb551f34c50e178e93
 
 setup() {

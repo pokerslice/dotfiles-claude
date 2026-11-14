@@ -128,6 +128,22 @@ working, sets `Deployed` when the work is ready for prod, and the item reaches
 > Epics and Features use a different workflow — `New → Active → Resolved → Closed`
 > — since they organize rather than get built directly.
 
+### Story order, size and value (board fields)
+
+The process profile names these as the optional `fields.rank`, `fields.size` and
+`fields.value` roles (`scripts/boards/default-process.json`); the adapters read
+the names from there, never hardcoded (AB#988).
+
+| Concept | Profile role | Field | Notes |
+|---|---|---|---|
+| Rank (backlog order) | `rank` | `Microsoft.VSTS.Common.StackRank` | `query_ready` returns ready Stories by rank ascending, then id; an unranked Story comes after every ranked one. This is the order the drain follows. |
+| Size | `size` | `Microsoft.VSTS.Scheduling.StoryPoints` | Effort, complexity and dependency range: `1`, `2`, `3`, `5`, `8`. Recorded for `/refine` and `/retro`; the drain computes nothing from it. |
+| Value | `value` | `Microsoft.VSTS.Common.BusinessValue` | `1`, `3`, `5`. Recorded for `/refine` and `/retro`; the drain computes nothing from it. |
+
+These are standard Agile-process fields, not `Custom.*` fields. The GitHub
+profile declares none of them; its ordering is in `docs/board-port.md`
+§ query_ready.
+
 ### Story ↔ Requirement linking
 
 A Story links to its Requirement(s) via the **Satisfies** relationship
@@ -182,7 +198,8 @@ leaving only the fields above. Gone from the RD include `Custom.ComponentIDs`,
 `Custom.LatestVersion`, `Custom.LastVerified`. After the trim: the **RD** keeps the 7 fields
 above; the **Requirement** keeps `targetComponentID` + `ValidFrom`; the **Component** keeps
 `targetComponentID` + `ComponentOwner` + `BusinessApplication` + `RepoUrl`; and **Epic /
-Feature / Story** carry **no** custom fields (System.* only).
+Feature / Story** carry **no** custom fields (System.* and the standard
+`Microsoft.VSTS.*` fields only, such as the Story's rank, size and value above).
 
 ### How the RD is filled
 

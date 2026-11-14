@@ -20,14 +20,21 @@ BOARD_OPS="${REPO_ROOT}/home/skills/drain/references/board-ops.md"
   grep -qE "across all plans|across.*all plans" <<<"$content"
 }
 
-@test "REQ-338: board-ops.md documents prioritization by Microsoft.VSTS.Common.Priority" {
-  content=$(cat "$BOARD_OPS")
-  grep -qE "Microsoft\.VSTS\.Common\.Priority" <<<"$content"
+# AB#988: priority is the backlog rank. These two pin the docs wording of the
+# mechanism (supporting evidence); the behavioral proof that query_ready returns
+# that order is tests/requirements/ab-988-ready-order-by-rank.bats.
+@test "REQ-338: board-ops.md documents prioritization by Stack Rank (Microsoft.VSTS.Common.StackRank)" {
+  content=$(sed -n '/^### Prioritize/,/^### /p' "$BOARD_OPS")
+  [ -n "$content" ]   # an empty extraction must fail, not pass vacuously
+  grep -qF "Microsoft.VSTS.Common.StackRank" <<<"$content"
+  grep -qE "fields\.rank\` ascending, then id" <<<"$content"
 }
 
-@test "REQ-338: board-ops.md documents Priority field ordering (lower number = higher priority)" {
-  content=$(cat "$BOARD_OPS")
-  grep -qE "lower number.*higher priority|1.*highest" <<<"$content"
+@test "REQ-338: board-ops.md documents rank ordering (lower Stack Rank = higher priority; unranked last)" {
+  content=$(sed -n '/^### Prioritize/,/^### /p' "$BOARD_OPS")
+  [ -n "$content" ]   # an empty extraction must fail, not pass vacuously
+  grep -qE "lower Stack Rank is a higher priority" <<<"$content"
+  grep -qE "unranked.*after every ranked one" <<<"$content"
 }
 
 @test "REQ-338: board-ops.md documents that drain selects from unified backlog (not per-plan)" {

@@ -500,6 +500,9 @@ _adapter_get_comments() {
 # _adapter_query_ready [filter ...]
 # Stories with State=storyReady + agent-ready label, not blocked. Issue numbers,
 # ordered by Priority asc (lower = higher). Exit: 0 (empty ok), 1 skip, 2 error.
+# AB#988: the backlog rank (fields.rank) that orders azuredevops and mock has no
+# counterpart on this board (github-process.json declares none), so this order
+# is deliberately unchanged; docs/board-port.md § query_ready states it.
 _adapter_query_ready() {
   _gh_check_config || return 2
   if [ "$_GH_MODE" = "DRY-RUN" ]; then

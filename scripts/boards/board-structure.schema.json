@@ -111,7 +111,7 @@
     },
     "fields": {
       "type": "object",
-      "description": "The fields that carry verification evidence and component identity. A platform may host several of these roles on ONE field; that is a legal mapping, but it must be declared in fieldCollapse so it reads as a stated compromise rather than a copy-paste error.",
+      "description": "The fields that carry verification evidence and component identity, and optionally a story's backlog rank, size and value (not required: a platform without them still hosts the workflow). A platform may host several of these roles on ONE field; that is a legal mapping, but it must be declared in fieldCollapse so it reads as a stated compromise rather than a copy-paste error.",
       "required": [
         "targetComponentId",
         "verificationResult",
@@ -160,6 +160,18 @@
         "validFrom": {
           "$ref": "#/$defs/platformName",
           "description": "When a requirement's current wording took effect."
+        },
+        "rank": {
+          "$ref": "#/$defs/platformName",
+          "description": "OPTIONAL. The backlog order: query_ready returns ready stories by this field ascending, then by id, with unranked stories after every ranked one (AB#988). A platform without it keeps its adapter's own order, which the port contract states."
+        },
+        "size": {
+          "$ref": "#/$defs/platformName",
+          "description": "OPTIONAL. A story's size (effort, complexity and dependency range). Recorded for refinement and retrospectives; the drain computes nothing from it."
+        },
+        "value": {
+          "$ref": "#/$defs/platformName",
+          "description": "OPTIONAL. A story's business value. Recorded for refinement and retrospectives; the drain computes nothing from it."
         }
       }
     },
@@ -185,7 +197,10 @@
             "pipelineUrl",
             "pipelineId",
             "componentId",
-            "validFrom"
+            "validFrom",
+            "rank",
+            "size",
+            "value"
           ]
         }
       }
