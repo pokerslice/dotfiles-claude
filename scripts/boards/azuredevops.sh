@@ -988,7 +988,8 @@ _adapter_link_items() {
 
   # Map port link types to AzDO relationship types
   local rel_type
-  case "${link_type,,}" in
+  # Lowercase via tr, not ${var,,}: bash 3.2 has no case expansion (AB#989).
+  case "$(printf '%s' "$link_type" | tr '[:upper:]' '[:lower:]')" in
     parent)
       rel_type="System.LinkTypes.Hierarchy-Forward"
       ;;
@@ -996,7 +997,7 @@ _adapter_link_items() {
       rel_type="System.LinkTypes.Related"
       ;;
     *)
-      echo "Error: Unsupported link type: $link_type" >&2
+      echo "Error: Unsupported link type: $(_azdo_shown "$link_type")" >&2
       return 2
       ;;
   esac
@@ -1739,17 +1740,54 @@ _adapter_get_comments() {
   printf '%s\n' "$out"
 }
 
+# _AZDO_INVISIBLE_CHARS — the invisible and bidi formatting characters (U+061C ALM,
+# U+200B-200F zero-width and LRM/RLM, U+202A-202E embeddings and overrides,
+# U+2066-2069 isolates) as UTF-8 byte strings. sanitize_untrusted_text leaves
+# them in place, and they can reorder or hide what an operator reads (AB#989).
+_AZDO_INVISIBLE_CHARS=(
+  $'\xd8\x9c' $'\xe2\x80\x8b' $'\xe2\x80\x8c' $'\xe2\x80\x8d' $'\xe2\x80\x8e' $'\xe2\x80\x8f'
+  $'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae'
+  $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9'
+)
+
+# _azdo_shown <text> — <text> as it is safe to echo: sanitize_untrusted_text,
+# then every character in _AZDO_INVISIBLE_CHARS replaced by '?'. Byte-wise
+# (LC_ALL=C in a subshell body), so the result does not depend on the
+# caller's locale and the caller's locale is untouched.
+_azdo_shown() (
+  export LC_ALL=C
+  local out s
+  out="$(sanitize_untrusted_text "${1-}")"
+  for s in "${_AZDO_INVISIBLE_CHARS[@]}"; do out="${out//"$s"/?}"; done
+  printf '%s' "$out"
+)
+
 # _azdo_check_tag <operation> <tag> — a tag is one non-empty name: no ';' (the
 # separator of System.Tags) or ',', no control character, no leading or
 # trailing whitespace (Azure DevOps trims those, so the name would not be the
-# one asked for). Anything else is FAILED (2) before any request.
-_azdo_check_tag() {
-  case "${2-}" in
-    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*)
-      echo "  ERROR: $1 — '$(sanitize_untrusted_text "${2-}")' is not one tag name (empty, a separator, a control character, or surrounding whitespace); refusing before any request" >&2
-      return 2 ;;
+# one asked for). An accepted tag is echoed as it is, so it must also be
+# terminal-inert already (AB#738): _azdo_shown must leave it unchanged — nothing
+# sanitize_untrusted_text would rewrite (C0/C1 controls, DEL, NEL, U+2028/2029,
+# a run of whitespace) and no character in _AZDO_INVISIBLE_CHARS. Anything else
+# is FAILED (2) before any request, and is shown only through _azdo_shown.
+_azdo_check_tag() (
+  local LC_ALL=C   # bash's own pattern matching, on bytes; _shown sets its own
+  local tag="${2-}"
+  case "$tag" in
+    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*) ;;
+    *) [ "$(_azdo_shown "$tag")" = "$tag" ] && return 0 ;;
   esac
-  return 0
+  echo "  ERROR: $1 — '$(_azdo_shown "$tag")' is not one tag name (empty, a separator, a control, invisible or bidi character, or surrounding or repeated whitespace); refusing before any request" >&2
+  return 2
+)
+
+# _azdo_canon_id <digits> — the id without leading zeros ("09" -> "9", "0" ->
+# "0"), so an id is compared as the number it names. Textual, not $((10#…)):
+# a long digit string must not wrap to a different id. Call it only on an id
+# _require_numeric_id has accepted.
+_azdo_canon_id() {
+  local id="${1#"${1%%[!0]*}"}"
+  printf '%s' "${id:-0}"
 }
 
 # _adapter_remove_tag <id> <tag> — remove one tag and keep every other tag
@@ -1769,7 +1807,8 @@ _adapter_remove_tag() (
   fi
   _azdo_check_tag "remove_tag" "$2" || return 2
   _check_config || return 2
-  local work_item_id="$1" tag="$2"
+  local work_item_id tag="$2"
+  work_item_id="$(_azdo_canon_id "$1")"
 
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would remove tag '$tag' from work item $work_item_id"
@@ -1789,8 +1828,11 @@ _adapter_remove_tag() (
   # Exactly one work item with an integer revision and a string (or absent)
   # System.Tags, or nothing is written. The patch is built here, from the same
   # parse, so the revision tested is the one the tag list was read at.
+  # System.History is an HTML field and the tag is caller (and board) text, so
+  # it goes in HTML-escaped; RUNNER_ID is the operator's own, as in every other
+  # History entry this adapter writes.
   local plan
-  if ! plan="$(jq -s -c --arg t "$tag" --arg h "Tag '${tag}' removed by ${RUNNER_ID}" '
+  if ! plan="$(jq -s -c --arg t "$tag" --arg h "${RUNNER_ID}" '
       if length == 1 and (.[0] | type == "object")
          and (.[0].rev | type == "number" and . == floor and . >= 1)
          and ((.[0].fields["System.Tags"] // "") | type == "string")
@@ -1804,7 +1846,8 @@ _adapter_remove_tag() (
           patch: [ {op: "test", path: "/rev", value: $rev},
                    {op: "replace", path: "/fields/System.Tags",
                     value: ($tags | map(select(ascii_downcase != $lt)) | join("; "))},
-                   {op: "add", path: "/fields/System.History", value: $h} ] }' "$rf" 2>/dev/null)"; then
+                   {op: "add", path: "/fields/System.History",
+                    value: ("Tag '"'"'" + ($t | @html) + "'"'"' removed by " + $h)} ] }' "$rf" 2>/dev/null)"; then
     echo "  ERROR: remove_tag $work_item_id — the board's answer is not a work item with a revision and a tag list; refusing to write" >&2
     return 2
   fi
@@ -1816,10 +1859,19 @@ _adapter_remove_tag() (
   rc=0
   http_patch "$item_url" "$(printf '%s' "$plan" | jq -c '.patch')" "remove tag from work item $work_item_id" || rc=$?
   if [ "$rc" -eq 2 ]; then
-    echo "  ERROR: remove_tag $work_item_id — the write was refused; if the item changed after it was read (rev $(printf '%s' "$plan" | jq -r '.rev')), nothing was overwritten: read it again and retry" >&2
+    _azdo_write_not_done "remove_tag $work_item_id" "$(printf '%s' "$plan" | jq -r '.rev')"
   fi
   return "$rc"
 )
+
+# _azdo_write_not_done <what> <rev> — the diagnostic for a guarded PATCH that
+# exited 2. Exit 2 covers a refused `test /rev` (nothing was written) but also
+# a transport failure, a 5xx or an auth error, after which whether the write
+# landed is not known — so this says which case is which, and never that
+# nothing was written.
+_azdo_write_not_done() {
+  echo "  ERROR: $1 — the write did not report success (see the error above). If it was refused because the item changed after it was read (rev $2), nothing was overwritten; after a transport or server error its outcome is unknown. Read the item again before retrying." >&2
+}
 
 # _adapter_unlink_items <from_id> <to_id> <Parent|Related> — remove the one
 # link that link_items <from_id> <to_id> <type> makes (AB#989): the relation on
@@ -1837,12 +1889,18 @@ _adapter_unlink_items() (
     echo "  ERROR: unlink_items requires <from_id> <to_id> <link_type>" >&2
     return 2
   fi
-  local from_id="$1" to_id="$2" link_type="$3" rel_type
-  case "${link_type,,}" in
-    parent)  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
-    related) rel_type="System.LinkTypes.Related" ;;
+  # Ids without leading zeros: to_id is matched against the end of a relation
+  # URL, where "09" would never match ".../9".
+  local from_id to_id link_type rel_type
+  from_id="$(_azdo_canon_id "$1")"
+  to_id="$(_azdo_canon_id "$2")"
+  # Lowercase via tr, not ${var,,}: bash 3.2 (stock macOS) has no case
+  # expansion, and a "bad substitution" there exits 1, which reads as DECLINED.
+  case "$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')" in
+    parent)  link_type=Parent;  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
+    related) link_type=Related; rel_type="System.LinkTypes.Related" ;;
     *)
-      echo "  ERROR: unlink_items — unknown link type '$(sanitize_untrusted_text "$link_type")' (Parent|Related)" >&2
+      echo "  ERROR: unlink_items — unknown link type '$(_azdo_shown "$3")' (Parent|Related)" >&2
       return 2 ;;
   esac
   _check_config || return 2
@@ -1870,6 +1928,8 @@ _adapter_unlink_items() (
   # none), or nothing is written. The target is matched as link_items matches
   # it: trailing /_apis/wit/workitems/<id>, ignoring case. Every matching index
   # is removed, highest first, so an earlier removal cannot shift a later one.
+  # The History text (an HTML field) carries only the two canonical ids, the
+  # canonical type name and RUNNER_ID — no caller spelling.
   local plan
   if ! plan="$(jq -s -c --arg rel "$rel_type" --arg id "$to_id" \
       --arg h "Link ${from_id} -> ${to_id} (${link_type}) removed by ${RUNNER_ID}" '
@@ -1901,7 +1961,7 @@ _adapter_unlink_items() (
   http_patch "${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}" \
     "$(printf '%s' "$plan" | jq -c '.patch')" "unlink work items $from_id -> $to_id" || rc=$?
   if [ "$rc" -eq 2 ]; then
-    echo "  ERROR: unlink_items $from_id -> $to_id — the write was refused; if the item changed after it was read (rev $(printf '%s' "$plan" | jq -r '.rev')), nothing was overwritten: read it again and retry" >&2
+    _azdo_write_not_done "unlink_items $from_id -> $to_id" "$(printf '%s' "$plan" | jq -r '.rev')"
   fi
   return "$rc"
 )

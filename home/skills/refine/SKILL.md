@@ -173,7 +173,13 @@ source scripts/boards/port.sh
 create_item "<WIT display name>" "<title>" --field State=New
 update_item <id> --state <s> --field k=v
 link_items <from> <to> Parent|Related|Satisfies   # after both ends exist
-remove_tag <id> <tag>; unlink_items <from> <to> Parent|Related   # remove ONE tag / ONE link (exit 1: absent; 2: unsupported, e.g. Related on GitHub)
+remove_tag <id> <tag>; unlink_items <from> <to> Parent|Related   # remove ONE tag / ONE link
+#   ANY non-zero exit = NOT removed; never proceed as if it were. 1: not there.
+#   On azuredevops/github, 2 = unsupported OR failed (a stale-revision refusal
+#   included) — stderr names which ("UNSUPPORTED:" vs "ERROR:"). mock: 2
+#   unsupported, 3 failed.
+#   After exit 0, re-read the item (get_item / get_relations) and confirm the
+#   tag/link is gone before relying on it.
 list_items <wit> [state]                           # enumerate to match the plan
 query_ready [--component <c>] [--state <s>]        # enumerate ready items to reconcile
 delete_item <id> [--destroy]                        # retire (reversible) / permanent

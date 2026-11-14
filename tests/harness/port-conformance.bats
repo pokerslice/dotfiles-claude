@@ -812,13 +812,15 @@ conformance_seed_tagged() {
 @test "REQ-509: remove_tag reports success only when that one tag is gone and every other tag remains (AB#989)" {
   conformance_requires_lane
   conformance_requires_reference
-  local id; id="$(conformance_seed_tagged "agent-ready,keep-me,Drop-Me")"
+  # Neighbours that contain the tag, or that it contains, are other tags.
+  local id; id="$(conformance_seed_tagged "agent-ready,keep-me,Drop-Me,drop-me-v2,drop,xdrop-me")"
   local other; other="$(conformance_seed_tagged "drop-me,untouched")"
 
   # Matched ignoring ASCII case, as the platforms compare tag names.
   port_run remove_tag "$id" drop-me
   [ "$status" -eq 0 ] || { echo "remove_tag exited $status: $output"; return 1; }
-  [ "$(jq -c --arg id "$id" '.items[$id].tags' "$MOCK_BOARD_STATE")" = '["agent-ready","keep-me"]' ]
+  [ "$(jq -c --arg id "$id" '.items[$id].tags' "$MOCK_BOARD_STATE")" = '["agent-ready","keep-me","drop-me-v2","drop","xdrop-me"]' ] \
+    || { echo "remove_tag removed more or less than the one tag: $(jq -c --arg id "$id" '.items[$id].tags' "$MOCK_BOARD_STATE")"; return 1; }
   # Another item carrying the same tag is not touched.
   [ "$(jq -c --arg id "$other" '.items[$id].tags' "$MOCK_BOARD_STATE")" = '["drop-me","untouched"]' ]
 }
@@ -831,6 +833,11 @@ conformance_seed_tagged() {
 
   port_run remove_tag "$id" not-there
   [ "$status" -eq 1 ] || { echo "removing an absent tag exited $status, not 1 (DECLINED): $output"; return 1; }
+  # A substring or superstring of a tag on the item is not that tag.
+  port_run remove_tag "$id" agent
+  [ "$status" -eq 1 ] || { echo "removing a substring of a tag exited $status, not 1 (DECLINED): $output"; return 1; }
+  port_run remove_tag "$id" keep-me-too
+  [ "$status" -eq 1 ] || { echo "removing a superstring of a tag exited $status, not 1 (DECLINED): $output"; return 1; }
   [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ] || { echo "a DECLINED remove_tag changed the board"; return 1; }
 
   # A missing item is DECLINED too; a value that is not one tag name is FAILED.

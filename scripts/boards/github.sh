@@ -760,17 +760,55 @@ _adapter_delete_item() {
   return 0
 }
 
+# _GH_INVISIBLE_CHARS — the invisible and bidi formatting characters (U+061C ALM,
+# U+200B-200F zero-width and LRM/RLM, U+202A-202E embeddings and overrides,
+# U+2066-2069 isolates) as UTF-8 byte strings. sanitize_untrusted_text leaves
+# them in place, and they can reorder or hide what an operator reads (AB#989).
+_GH_INVISIBLE_CHARS=(
+  $'\xd8\x9c' $'\xe2\x80\x8b' $'\xe2\x80\x8c' $'\xe2\x80\x8d' $'\xe2\x80\x8e' $'\xe2\x80\x8f'
+  $'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae'
+  $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9'
+)
+
+# _gh_shown <text> — <text> as it is safe to echo: sanitize_untrusted_text,
+# then every character in _GH_INVISIBLE_CHARS replaced by '?'. Byte-wise
+# (LC_ALL=C in a subshell body), so the result does not depend on the
+# caller's locale and the caller's locale is untouched.
+_gh_shown() (
+  export LC_ALL=C
+  local out s
+  out="$(sanitize_untrusted_text "${1-}")"
+  for s in "${_GH_INVISIBLE_CHARS[@]}"; do out="${out//"$s"/?}"; done
+  printf '%s' "$out"
+)
+
 # _gh_check_tag <operation> <tag> — a tag (label) is one non-empty name: no ','
-# (which `gh issue edit --remove-label` reads as a list separator) or ';', no
-# control character, no leading or trailing whitespace. Anything else is FAILED
-# (2) before any gh call.
-_gh_check_tag() {
-  case "${2-}" in
-    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*)
-      echo "  ERROR: $1 — '$(sanitize_untrusted_text "${2-}")' is not one tag name (empty, a separator, a control character, or surrounding whitespace); refusing before any request" >&2
-      return 2 ;;
+# or '"' (`gh issue edit --remove-label` parses its value as one CSV record, so
+# a comma splits it and a double quote is unquoted: '"agent-ready"' would
+# remove agent-ready) and no ';', no control character, no leading or trailing
+# whitespace. An accepted tag is echoed as it is, so it must also be
+# terminal-inert already (AB#738): _gh_shown must leave it unchanged — nothing
+# sanitize_untrusted_text would rewrite (C0/C1 controls, DEL, NEL, U+2028/2029,
+# a run of whitespace) and no character in _GH_INVISIBLE_CHARS. Anything else is
+# FAILED (2) before any gh call, and is shown only through _gh_shown.
+_gh_check_tag() (
+  local LC_ALL=C   # bash's own pattern matching, on bytes; _shown sets its own
+  local tag="${2-}"
+  case "$tag" in
+    ''|*[,\;\"]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*) ;;
+    *) [ "$(_gh_shown "$tag")" = "$tag" ] && return 0 ;;
   esac
-  return 0
+  echo "  ERROR: $1 — '$(_gh_shown "$tag")' is not one tag name (empty, a separator or double quote, a control, invisible or bidi character, or surrounding or repeated whitespace); refusing before any request" >&2
+  return 2
+)
+
+# _gh_canon_id <digits> — the issue number without leading zeros ("09" -> "9"),
+# so it is compared as the number it names. Textual, not $((10#…)): a long
+# digit string must not wrap to a different number. Call it only on a number
+# _gh_require_numeric_id has accepted.
+_gh_canon_id() {
+  local id="${1#"${1%%[!0]*}"}"
+  printf '%s' "${id:-0}"
 }
 
 # _adapter_remove_tag <id> <tag> — remove one label from an issue (AB#989),
@@ -788,7 +826,8 @@ _adapter_remove_tag() {
   fi
   _gh_check_tag "remove_tag" "$2" || return 2
   _gh_check_config || return 2
-  local num="$1" tag="$2"
+  local num tag="$2"
+  num="$(_gh_canon_id "$1")"
 
   if [ "$_GH_MODE" = "DRY-RUN" ]; then
     echo "  [DRY-RUN] Would remove label '$tag' from #$num"
@@ -802,21 +841,18 @@ _adapter_remove_tag() {
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){labels(first:100){nodes{name}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
-  # One verdict object, so no label name can be mistaken for a sentinel.
+  # One verdict object, so no label name can be mistaken for a sentinel. A
+  # missing issue is NOT_FOUND, which _gh_gql has already returned as 1; a
+  # successful answer without an issue object in it ({}, "data": null, a null
+  # repository or issue) is malformed — FAILED, never "not found".
   local verdict name
   if ! verdict="$(jq -c --arg t "$tag" '
       .data.repository.issue as $i
-      | if $i == null then {found: false, name: ""}
-        elif ($i | type) == "object" and (($i.labels.nodes // []) | type) == "array"
-        then {found: true,
-              name: ([ $i.labels.nodes[]?.name | select(type == "string" and ascii_downcase == ($t | ascii_downcase)) ] | first // "")}
+      | if ($i | type) == "object" and (($i.labels.nodes // []) | type) == "array"
+        then {name: ([ $i.labels.nodes[]?.name | select(type == "string" and ascii_downcase == ($t | ascii_downcase)) ] | first // "")}
         else error("not an issue") end' "$f" 2>/dev/null)" || [ -z "$verdict" ]; then
     echo "  ERROR: remove_tag #$num — the answer is not an issue with a label list; refusing to write" >&2
     return 2
-  fi
-  if [ "$(printf '%s' "$verdict" | jq -r '.found')" != "true" ]; then
-    echo "  WARN: remove_tag #$num — issue not found, skipping" >&2
-    return 1
   fi
   name="$(printf '%s' "$verdict" | jq -r '.name')"
   if [ -z "$name" ]; then
@@ -836,7 +872,8 @@ _adapter_remove_tag() {
 # cross-reference comment, and there is no link to remove — the caller decides
 # whether to proceed without it.
 # Exit: 0 removed, 1 skip (no such link, or an issue not found), 2 error or
-# UNSUPPORTED.
+# UNSUPPORTED — the same code under this adapter's registered legacy-exit2
+# deviation; only the "UNSUPPORTED:" line on stderr tells them apart.
 _adapter_unlink_items() {
   _gh_require_numeric_id "${1-}" "unlink_items (from_id)" || return 2
   _gh_require_numeric_id "${2-}" "unlink_items (to_id)" || return 2
@@ -844,7 +881,11 @@ _adapter_unlink_items() {
     echo "  ERROR: unlink_items requires <from_id> <to_id> <link_type>" >&2
     return 2
   fi
-  local from="$1" to="$2" type="$3" type_lc
+  # Numbers without leading zeros: from is compared with the parent's number,
+  # where "09" would never equal 9.
+  local from to type="$3" type_lc
+  from="$(_gh_canon_id "$1")"
+  to="$(_gh_canon_id "$2")"
   # Lowercase via tr, as link_items does: this adapter stays usable on bash 3.2 (AB#622).
   type_lc="$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')"
   case "$type_lc" in
@@ -853,7 +894,7 @@ _adapter_unlink_items() {
       echo "  UNSUPPORTED: unlink_items Related is not supported on the github adapter — a Related link there is a cross-reference comment, not a relation that can be removed" >&2
       return 2 ;;
     *)
-      echo "  ERROR: unlink_items — unknown link type '$(sanitize_untrusted_text "$type")' (Parent|Related)" >&2
+      echo "  ERROR: unlink_items — unknown link type '$(_gh_shown "$type")' (Parent|Related)" >&2
       return 2 ;;
   esac
   _gh_check_config || return 2
@@ -872,36 +913,36 @@ _adapter_unlink_items() {
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$to" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
   # One verdict object: an empty or malformed answer is FAILED, never "no link".
+  # A missing issue is NOT_FOUND, which _gh_gql has already returned as 1; a
+  # successful answer without an issue object in it ({}, "data": null, a null
+  # repository or issue) is malformed — FAILED too. The parent's number is
+  # compared as a number.
   local verdict
   if ! verdict="$(jq -c --arg p "$from" --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
       .data.repository.issue as $i
-      | if $i == null then {found: false}
-        elif ($i | type) != "object" or ($i.id | type) != "string" then error("not an issue")
+      | if ($i | type) != "object" or ($i.id | type) != "string" then error("not an issue")
         elif ($i.parent | type) == "object"
-             and ($i.parent.number | tostring) == $p
+             and ($i.parent.number | type) == "number"
+             and $i.parent.number == ($p | tonumber)
              and ($i.parent.id | type) == "string"
              and (($i.parent.repository.nameWithOwner // "") | ascii_downcase) == ($r | ascii_downcase)
-        then {found: true, linked: true, p: $i.parent.id, c: $i.id}
-        else {found: true, linked: false} end' "$f" 2>/dev/null)" || [ -z "$verdict" ]; then
+        then {linked: true, p: $i.parent.id, c: $i.id}
+        else {linked: false} end' "$f" 2>/dev/null)" || [ -z "$verdict" ]; then
     echo "  ERROR: unlink_items #$from -> #$to — the answer is not an issue with a parent; refusing to write" >&2
     return 2
-  fi
-  if [ "$(printf '%s' "$verdict" | jq -r '.found')" != "true" ]; then
-    echo "  WARN: unlink_items — issue #$to not found, skipping" >&2
-    return 1
   fi
   if [ "$(printf '%s' "$verdict" | jq -r '.linked')" != "true" ]; then
     echo "  INFO: unlink_items — #$to is not a sub-issue of #$from; nothing to remove" >&2
     return 1
   fi
-  local pnode cnode mf
+  local pnode cnode
   pnode="$(printf '%s' "$verdict" | jq -r '.p')"
   cnode="$(printf '%s' "$verdict" | jq -r '.c')"
-  mf="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: unlink_items: cannot allocate temp file" >&2; return 2; }
+  # The mutation's answer reuses $f (the read is consumed), so the one RETURN
+  # trap above covers every temp file this function makes.
   rc=0
-  _gh_gql "$mf" "remove sub-issue #$to from #$from" \
+  _gh_gql "$f" "remove sub-issue #$to from #$from" \
     -f query='mutation($p:ID!,$c:ID!){removeSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
     -f p="$pnode" -f c="$cnode" || rc=$?
-  rm -f "$mf"
   return "$rc"
 }

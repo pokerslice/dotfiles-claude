@@ -468,7 +468,9 @@ would otherwise reject the duplicate relation.
     duplicate rejection then makes the call FAILED. It never wrongly reports
     PERFORMED.
 - **`mock`** treats Related as symmetric, and treats `Parent(a,b)` and
-  `Child(b,a)` as the same link.
+  `Child(b,a)` as the same link. It matches `link_type` ignoring case, as the
+  live adapters do and as `unlink_items` does, and stores the canonical
+  spelling.
 - **`github`** is not idempotent: a repeated Related adds another cross-reference
   comment. A repeated Satisfies, though, is already deduplicated.
 
@@ -714,21 +716,33 @@ remove_tag <id> <tag>
 A tag that is not on the item is DECLINED, and nothing is written. A `<tag>`
 that is not one tag name — empty, containing `,` or `;` (the separators of a
 tag list), a control character, or leading or trailing whitespace — is FAILED
-before any request.
+before any request. So is a `<tag>` that is not already terminal-inert, because
+an adapter echoes an accepted tag as it is: one that `sanitize_untrusted_text`
+would rewrite (C0 or C1 controls, DEL, NEL, U+2028/U+2029, a run of
+whitespace), or one carrying an invisible or bidi formatting character
+(U+061C, U+200B–U+200F, U+202A–U+202E, U+2066–U+2069). The check is on bytes,
+whatever the caller's locale. `<id>` is a plain integer; leading zeros are
+ignored (`09` names item 9), on `unlink_items` too.
 
 - **Azure DevOps** — reads the item with its revision, splits `System.Tags` on
   `;`, drops every tag equal to `<tag>` ignoring ASCII case, and writes the rest
   in one PATCH: `test /rev`, `replace /fields/System.Tags`, and a
-  `System.History` entry naming the runner. If the item changed after it was
-  read, the `test` fails the write: FAILED (exit `2` on this `legacy-exit2`
-  adapter), and the concurrent change is not overwritten. A read that is not
+  `System.History` entry naming the runner (the tag name in it is
+  HTML-escaped: `System.History` is an HTML field). If the item changed after
+  it was read, the `test` fails the write: FAILED (exit `2` on this
+  `legacy-exit2` adapter), and the concurrent change is not overwritten. A
+  transport or server error on the write is FAILED too, but then whether the
+  write landed is unknown, and the diagnostic says so. A read that is not
   one work item with an integer `rev` and a string (or absent) `System.Tags` is
   FAILED, with nothing written. With no credential it announces a `DRY-RUN`
   and exits `0`.
 - **GitHub** — removes the label (`gh issue edit --remove-label`) under the
   spelling the issue carries. GitHub caps an issue at 100 labels, so one read
   is the whole set. Best-effort, like every write on this adapter: GitHub has
-  no conditional write.
+  no conditional write. `gh` parses the `--remove-label` value as one CSV
+  record, so a `<tag>` containing `"` is FAILED before any call, as `,` is. A
+  missing issue is DECLINED (GitHub's `NOT_FOUND`); an answer that succeeds
+  but carries no issue object is FAILED, never "not found".
 - **mock** — removes the tag from the item's `tags` array under the board
   lock.
 
@@ -758,6 +772,13 @@ written.
 | `github` | supported (sub-issue removal) | **UNSUPPORTED** (exit `2`) |
 | `mock` | supported | supported |
 
+GitHub's `Related` UNSUPPORTED falls under the registered `legacy-exit2`
+deviation (see *Known deviations*): on that adapter FAILED is exit `2`
+too, so the exit code alone does not tell "the platform cannot" from "the call
+failed". Only stderr does — an `UNSUPPORTED:` line for the first, `ERROR:` for
+the second. A caller that cannot read stderr treats every non-zero exit as
+"not removed".
+
 - **Azure DevOps** — reads `from_id`'s relations with its revision, finds the
   relation whose `rel` is the type (`System.LinkTypes.Hierarchy-Forward` or
   `System.LinkTypes.Related`) and whose target is `to_id` (matched as
@@ -766,12 +787,16 @@ written.
   the reverse end itself, so both ends go. A stale revision is FAILED (exit `2`)
   and nothing is overwritten. A read that is not one work item with an integer
   `rev` and a relation array (or none) is FAILED, with nothing written. Ids
-  must be plain integers. With no credential it announces a `DRY-RUN`.
+  must be plain integers. Every relation that matches is removed, highest
+  index first. The `System.History` entry carries only the two ids, the
+  canonical type name and the runner. With no credential it announces a
+  `DRY-RUN`.
 - **GitHub** — `Parent` removes the native sub-issue relation (`removeSubIssue`)
   when `to_id`'s parent is `from_id` in the configured repository. `Related`
   is UNSUPPORTED: `link_items` records it as a cross-reference comment, and a
   comment is not a link that can be removed. The caller decides whether to
-  proceed without it.
+  proceed without it. An answer that succeeds but carries no issue object is
+  FAILED, never "no link".
 - **mock** — removes the relation under the board lock. Related is symmetric,
   and `Parent(a,b)` is the same link as `Child(b,a)`, as in `link_items`.
 
