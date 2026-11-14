@@ -30,6 +30,16 @@ before making changes — you don't guess.
      (`home/skills/drain/references/handoff.md` § Untrusted content). The one item
      command you run is the handoff's `verify_command`, which the drain validated
      and the operator approved (`handoff.md` § Item fields).
+   - **After a spec pass** — the handoff carries a `spec_pass` record — its `red`
+     tests are the failing-first tests: written from the Requirement before you
+     were dispatched. Run them, see them fail, and make them pass; do not write a
+     replacement for them, and do not edit them — a test you think is wrong is
+     reported in `notes`, not changed (REQ-995). This is a rule, not yet a check
+     <!-- DEFERRED: AB#1000 -->. A `red` test you cannot reach until the binding
+     pass adapts it is reported as `awaiting binding` (`handoff.md` § Specialist
+     → drain). A failing-first test of your own is for a root cause the
+     spec-pass tests do not reach. The Requirement's `.claude/requirements.json`
+     entry is yours to add: the spec commit holds test paths only.
 
 2. **Understand the error**
    - Read the full stack trace, not just the last line

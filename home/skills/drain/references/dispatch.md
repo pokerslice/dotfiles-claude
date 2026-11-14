@@ -29,10 +29,10 @@ specification error worth surfacing, not routing around.
 
 ## 2. Classification table
 
-| Classification | Agent(s) | Add test-writer? |
+| Classification | Agent(s) | Add test-writer? (an item that satisfies no Requirement — otherwise: twice, below) |
 |----------------|----------|------------------|
-| feature | implementer, test-writer | Always — new behavior needs proving tests. Twice when the item satisfies a Requirement: spec pass, then binding pass. |
-| bug | debugger, test-writer | Always — reproduce with a failing-first test. Twice when the item satisfies a Requirement: spec pass, then binding pass. |
+| feature | implementer, test-writer | Always — new behavior needs proving tests. |
+| bug | debugger, test-writer | Always — reproduce with a failing-first test. |
 | chore / refactor | implementer | Only if observable behavior changes; a pure refactor is proven by the existing suite staying green. |
 | docs | implementer | No — unless the docs describe a behavior that is not yet covered. |
 | infra / ci | implementer | Only if the change alters what the pipeline enforces. |
@@ -42,13 +42,19 @@ The four former build agents (feature-builder, refactor-advisor, docs-writer,
 devops-engineer) are one `implementer` now (AB#502); the class still selects
 which of its per-class checklists applies.
 
-**Order, when the test-writer runs twice** (REQ-995): a `feature` or `bug` item
-whose `Satisfies` is not `N/A` dispatches **test-writer (spec pass) → implementer
-or debugger → test-writer (binding pass)**. The spec pass writes the failing
-expectations from the Requirement alone, before any implementation commit; the
-writer's target is those tests. Every other item records `spec_pass: n/a
-(<reason>)` and keeps the order above. SKILL.md § 2c runs it and checks the
-history with `scripts/drain/check-spec-pass.sh`.
+**Twice, whatever the row says, when the item satisfies a Requirement**
+(REQ-995): every item whose `Satisfies` is not `N/A`, in any class, dispatches
+**test-writer (spec pass) → the row's agent → test-writer (binding pass)**. The
+spec pass writes the failing expectations from the Requirement alone, before any
+implementation commit; the writer's target is those tests. For the rows that add
+the test-writer only conditionally (chore / refactor, docs, infra / ci) or not
+at all (security), that means the condition does not apply to such an item: the
+test-writer runs, twice. A pure refactor's spec-pass tests then read
+`pre-satisfied` — the record that the behaviour was already there. The rows'
+conditions govern only an item that satisfies no Requirement, which records
+`spec_pass: n/a (no Satisfies)` — the one exemption — and keeps the order above.
+SKILL.md § 2c runs it and checks it with the harness checkout's copy,
+`"$HARNESS/scripts/drain/check-spec-pass.sh"`.
 
 **How to classify.** Read the item's type field first (Bug vs Story vs Task); if
 the source has no type, classify by the deliverable, not the file paths: new

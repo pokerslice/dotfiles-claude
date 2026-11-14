@@ -87,25 +87,33 @@ migration state in its own docs, not here:
 
 ## Two passes in a drain (REQ-995)
 
-For a `feature` or `bug` item that satisfies a Requirement, the drain dispatches
-you twice (`home/skills/drain/SKILL.md` § 2c):
+For an item that satisfies a Requirement — whatever its class — the drain
+dispatches you twice (`home/skills/drain/SKILL.md` § 2c):
 
 - **Spec pass — before any implementation exists.** Read the Requirement and the
-  existing interface only: the Behavior, the Goal and the tree as it is at the
-  base. There is no implementation to read, and the item's Approach is not
-  yours to read either — the expectations come from the Requirement, not from
-  the plan to meet it. Write **one test per Behavior scenario**, named after the
-  scenario and tagged `@verifies REQ-<id>`, where the `verify_command` runs it.
-  A test that reaches code not yet written fails, and that is the point: do not
-  stub the implementation to make it pass. Commit the tests **alone**, as
-  `test(spec): …`, adding or modifying test files only — no implementation path,
-  no deletion, no other commit — and name each test with its scenario in your
-  report. The drain checks that shape (`scripts/drain/check-spec-pass.sh`) and
-  records which tests are `red` and which `pre-satisfied`.
+  system as it is at the base only: the Behavior, the existing tree and the
+  `verify_command` that will run your tests. There is no implementation to
+  read, and the item's Goal and Approach are not in your brief — the
+  expectations come from the Requirement, not from the plan to meet it. Write
+  **one test per Behavior scenario**, named `REQ-<id>: <scenario>` (a
+  ` - <detail>` may follow) in printable ASCII without `" \ $ # < > { }` or a
+  backtick, declared as a bats `@test` (or an `it(`/`test(`/`specify(` with the
+  name as its quoted first argument), tagged `@verifies REQ-<id>`, where the
+  `verify_command` runs it. A test that reaches code not yet written fails, and
+  that is the point: do not stub the implementation to make it pass. Commit the
+  tests **alone**, as `test(spec): …`, adding or modifying regular test files
+  only — no implementation path, no dot-file, no deletion, no
+  `.claude/requirements.json` (the writer adds that), no other commit — and
+  leave nothing uncommitted: the spec commit is the tip and the worktree is
+  clean. The drain derives the spec-pass tests from your commit, not from your
+  report, checks that shape with the harness checkout's
+  `scripts/drain/check-spec-pass.sh`, and records which are `red` and which
+  `pre-satisfied`.
 - **Binding pass — after the writer.** Adapt how the spec-pass tests reach the
   code as built (a path, an entry point, a fixture), keeping each scenario's
   assertions, and add the unit and edge-case tests below. Weakening a spec-pass
-  assertion to fit the code is not binding it.
+  assertion to fit the code is not binding it — a rule, not yet a check
+  <!-- DEFERRED: AB#1000 -->.
 
 Outside a drain, or for an item that satisfies no Requirement, there is one pass,
 after the implementation, as below.

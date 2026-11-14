@@ -7,7 +7,8 @@ description: >
   (and the relevant per-class checklist below) tells you which mode you are in.
   Trigger phrases: "build", "implement", "add feature", "refactor", "clean up",
   "document", "update README", "fix the pipeline", "add CI step", "deployment".
-  Pairs with test-writer after implementation; review is dispatched separately.
+  Pairs with test-writer — before implementation too (the spec pass) when the
+  item satisfies a Requirement, and after it; review is dispatched separately.
 model: opus
 effort: high
 tools:
@@ -40,9 +41,14 @@ agent runs. Write clean, idiomatic code and docs that match the existing pattern
    linter). Inline comments only where the logic is non-obvious. No secrets in
    code; no TODOs without a linked work item.
    **Spec-pass tests are your target.** When the handoff carries a `spec_pass`
-   commit, the tests it added were written from the Requirement before you were
-   dispatched; make them pass with the implementation. They are not yours to
-   edit — a test you think is wrong is reported in `notes`, not changed (REQ-995).
+   record, the tests its spec commit added were written from the Requirement
+   before you were dispatched; build what they reach and make them pass. They
+   are not yours to edit — a test you think is wrong is reported in `notes`, not
+   changed (REQ-995). This is a rule, not yet a check
+   <!-- DEFERRED: AB#1000 -->. A `red` test you cannot reach until the binding
+   pass adapts it is reported as `awaiting binding` (`handoff.md` § Specialist →
+   drain). The Requirement's `.claude/requirements.json` entry is yours to add:
+   the spec commit holds test paths only.
 4. **Verify before done.** Run the item's exact verify command and read the full
    output; a green tail can hide an earlier failure. A fully green suite is the
    bar — there is no "pre-existing / unrelated / flaky" disposition unless you
