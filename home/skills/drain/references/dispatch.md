@@ -29,7 +29,7 @@ specification error worth surfacing, not routing around.
 
 ## 2. Classification table
 
-| Classification | Agent(s) | Add test-writer? (an item that satisfies no Requirement — otherwise: twice, below) |
+| Classification | Agent(s) | Add test-writer? |
 |----------------|----------|------------------|
 | feature | implementer, test-writer | Always — new behavior needs proving tests. |
 | bug | debugger, test-writer | Always — reproduce with a failing-first test. |
@@ -37,6 +37,9 @@ specification error worth surfacing, not routing around.
 | docs | implementer | No — unless the docs describe a behavior that is not yet covered. |
 | infra / ci | implementer | Only if the change alters what the pipeline enforces. |
 | security | security-reviewer | No — this row is for items whose deliverable *is* a review or a hardening finding. |
+
+The **Add test-writer?** column governs only an item that satisfies no
+Requirement; any other item gets the test-writer twice (below).
 
 The four former build agents (feature-builder, refactor-advisor, docs-writer,
 devops-engineer) are one `implementer` now (AB#502); the class still selects

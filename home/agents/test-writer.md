@@ -95,20 +95,28 @@ dispatches you twice (`home/skills/drain/SKILL.md` § 2c):
   `verify_command` that will run your tests. There is no implementation to
   read, and the item's Goal and Approach are not in your brief — the
   expectations come from the Requirement, not from the plan to meet it. Write
-  **one test per Behavior scenario**, named `REQ-<id>: <scenario>` (a
-  ` - <detail>` may follow) in printable ASCII without `" \ $ # < > { }` or a
-  backtick, declared as a bats `@test` (or an `it(`/`test(`/`specify(` with the
-  name as its quoted first argument), tagged `@verifies REQ-<id>`, where the
-  `verify_command` runs it. A test that reaches code not yet written fails, and
-  that is the point: do not stub the implementation to make it pass. Commit the
-  tests **alone**, as `test(spec): …`, adding or modifying regular test files
-  only — no implementation path, no dot-file, no deletion, no
-  `.claude/requirements.json` (the writer adds that), no other commit — and
-  leave nothing uncommitted: the spec commit is the tip and the worktree is
-  clean. The drain derives the spec-pass tests from your commit, not from your
-  report, checks that shape with the harness checkout's
-  `scripts/drain/check-spec-pass.sh`, and records which are `red` and which
-  `pre-satisfied`.
+  **one test per scenario this item delivers** — a Story may deliver only some
+  of a Requirement's scenarios — named `REQ-<id>: <scenario>` (a ` - <detail>`
+  may follow), tagged `@verifies REQ-<id>`, where the `verify_command` runs it,
+  and never skipped. A test that reaches code not yet written fails, and that is
+  the point: do not stub the implementation to make it pass. In `notes`, say
+  which scenarios you covered, and which you left to other Stories and why; the
+  reviewer judges that. The drain checks the shape below with the harness
+  checkout's `scripts/drain/check-spec-pass.sh`, runs the `verify_command`, and
+  records from its output which tests are `red` and which `pre-satisfied`. A
+  slip in the shape STOPs the item — there is no second spec pass — so check
+  all of it before you hand back:
+  - exactly one new commit, `test(spec): …`, whose only parent is the commit
+    you were dispatched on, and it is the worktree's `HEAD`;
+  - it adds or modifies regular files under the base's test roots only (the
+    base's `.claude/requirements.json` `test_roots`, else `tests`, `test`,
+    `spec`): no implementation path, no deletion, no symlink or submodule, no
+    file or directory below a root whose name starts with `.`, and no
+    `.claude/requirements.json` (the writer adds that);
+  - nothing uncommitted anywhere in the worktree: nothing staged, modified or
+    untracked — an untracked `.gitignore`, `.gitattributes` or `.gitmodules`
+    counts even when ignored, and only the spec commit's committed `.gitignore`
+    files ignore anything — the work-item marker alone excepted.
 - **Binding pass — after the writer.** Adapt how the spec-pass tests reach the
   code as built (a path, an entry point, a fixture), keeping each scenario's
   assertions, and add the unit and edge-case tests below. Weakening a spec-pass
