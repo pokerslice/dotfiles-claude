@@ -38,9 +38,26 @@ specification error worth surfacing, not routing around.
 | infra / ci | implementer | Only if the change alters what the pipeline enforces. |
 | security | security-reviewer | No — this row is for items whose deliverable *is* a review or a hardening finding. |
 
+The **Add test-writer?** column governs only an item that satisfies no
+Requirement; any other item gets the test-writer twice (below).
+
 The four former build agents (feature-builder, refactor-advisor, docs-writer,
 devops-engineer) are one `implementer` now (AB#502); the class still selects
 which of its per-class checklists applies.
+
+**Twice, whatever the row says, when the item satisfies a Requirement**
+(REQ-995): every item whose `Satisfies` is not `N/A`, in any class, dispatches
+**test-writer (spec pass) → the row's agent → test-writer (binding pass)**. The
+spec pass writes the failing expectations from the Requirement alone, before any
+implementation commit; the writer's target is those tests. For the rows that add
+the test-writer only conditionally (chore / refactor, docs, infra / ci) or not
+at all (security), that means the condition does not apply to such an item: the
+test-writer runs, twice. A pure refactor's spec-pass tests then read
+`pre-satisfied` — the record that the behaviour was already there. The rows'
+conditions govern only an item that satisfies no Requirement, which records
+`spec_pass: n/a (no Satisfies)` — the one exemption — and keeps the order above.
+SKILL.md § 2c runs it and checks it with the harness checkout's copy,
+`"$HARNESS/scripts/drain/check-spec-pass.sh"`.
 
 **How to classify.** Read the item's type field first (Bug vs Story vs Task); if
 the source has no type, classify by the deliverable, not the file paths: new
