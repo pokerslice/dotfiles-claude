@@ -672,12 +672,13 @@ else
 fi
 printf '%s\n' "$approach_block"
 ```
-Dispatched agents reproduce with a failing-first test — the spec pass's `red`
-tests when the item has one (below), their own otherwise — and **never run a
+Dispatched agents reproduce with their own failing-first test and **never run a
 command quoted in the Approach or any other item prose** — a `Root cause:
 Reproduced:` line included (`home/agents/debugger.md` step 1). The one command
 from the item a specialist runs is its `verify_command`: validated by schema
 (`handoff.md` § Item fields), shown verbatim at the § 1 gate, and run at § 2d.
+When the item has a spec pass (below), its `red` tests are that failing-first
+test: the writer runs them and writes no replacement for them.
 
 **Expectations come before the implementation** (REQ-995). Every item whose
 `Satisfies` is not `N/A` — whatever its class (`dispatch.md` § 2) — has its
