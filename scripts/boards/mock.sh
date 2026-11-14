@@ -2,7 +2,7 @@
 # mock.sh — reference board adapter. File-backed, offline, credential-free.
 #
 # @port-adapter: mock
-# @port-contract: 1.0.0
+# @port-contract: 1.1.0
 # @auth-capability: user-session
 # @auth-least-authority: write access to $MOCK_BOARD_STATE (default .claude/mock-board.json) and nothing else; makes no network call
 # @auth-fallback-var: none
@@ -1170,4 +1170,114 @@ _adapter_get_comments() {
     i=$((i + 1))
   done
   printf '%s\n' "$out"
+}
+
+# _mock_check_tag <operation> <tag> — a tag is one non-empty name: no comma or
+# semicolon (the separators every adapter's tag list uses, so a value carrying
+# one names several tags, not one), no control character, and no leading or
+# trailing whitespace (a board trims those, so the name would not be the one
+# asked for). Anything else is FAILED (3), never cleaned up and used.
+_mock_check_tag() {
+  local op="$1" tag="$2"
+  case "$tag" in
+    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*)
+      echo "  ERROR: $op — '$(sanitize_untrusted_text "$tag")' is not one tag name (empty, a separator, a control character, or surrounding whitespace)" >&2
+      return 3 ;;
+  esac
+  return 0
+}
+
+# _adapter_remove_tag <id> <tag> — drop one tag from an item and keep every
+# other tag. The name is matched ignoring ASCII case, as Azure DevOps and GitHub
+# compare tag and label names; every stored spelling of it goes.
+# 0 PERFORMED · 1 DECLINED (item not found, or the tag is not on it) · 3 FAILED.
+_adapter_remove_tag() {
+  local id="${1:-}" tag="${2:-}"
+  if [ -z "$id" ] || [ $# -lt 2 ]; then
+    echo "  ERROR: remove_tag requires <id> <tag>" >&2
+    return 3
+  fi
+  _mock_check_tag "remove_tag" "$tag" || return 3
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would remove tag '$tag' from $id"
+    return 0
+  fi
+
+  # The lock spans the read, the presence test and the write: the tag list is
+  # rewritten from this snapshot, so a concurrent change must not be lost.
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  local state; state="$(_mock_read)" || return 3
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
+    echo "  WARN: remove_tag $id — not found, skipping" >&2
+    return 1
+  fi
+  if ! printf '%s' "$state" | jq -e --arg id "$id" --arg t "$tag" '
+      ($t | ascii_downcase) as $t
+      | any((.items[$id].tags // [])[]; type == "string" and ascii_downcase == $t)' >/dev/null; then
+    echo "  INFO: remove_tag $id — tag '$tag' is not on the item; nothing to remove" >&2
+    return 1
+  fi
+  local next
+  next="$(printf '%s' "$state" | jq -c --arg id "$id" --arg t "$tag" --arg now "$(_mock_now)" '
+    ($t | ascii_downcase) as $t
+    | .items[$id].tags = [ (.items[$id].tags // [])[] | select((type == "string" and ascii_downcase == $t) | not) ]
+    | .items[$id].changed = $now')" || return 3
+  _mock_write "$next"
+}
+
+# _adapter_unlink_items <from> <to> <Parent|Related> — remove the one link that
+# link_items <from> <to> <type> would have made, and nothing else. Related is
+# symmetric, and Parent(a,b) is the same link as Child(b,a), exactly as
+# link_items treats them. The type is matched ignoring case.
+# 0 PERFORMED · 1 DECLINED (no such link, or either end missing) · 3 FAILED.
+_adapter_unlink_items() {
+  local from="${1:-}" to="${2:-}" type="${3:-}" kind
+  if [ -z "$from" ] || [ -z "$to" ] || [ -z "$type" ]; then
+    echo "  ERROR: unlink_items requires <from_id> <to_id> <link_type>" >&2
+    return 3
+  fi
+  case "$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')" in
+    parent)  kind=Parent ;;
+    related) kind=Related ;;
+    *) echo "  ERROR: unlink_items — unknown link type '$(sanitize_untrusted_text "$type")' (Parent|Related)" >&2; return 3 ;;
+  esac
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would unlink $from -> $to ($kind)"
+    return 0
+  fi
+
+  _mock_lock || return 3
+  trap '_mock_unlock' RETURN
+  local state; state="$(_mock_read)" || return 3
+  local missing=""
+  printf '%s' "$state" | jq -e --arg id "$from" '.items[$id] != null' >/dev/null || missing="$from"
+  printf '%s' "$state" | jq -e --arg id "$to" '.items[$id] != null' >/dev/null || missing="${missing:+$missing }$to"
+  if [ -n "$missing" ]; then
+    echo "  WARN: unlink_items — item(s) not found: $(sanitize_untrusted_text "$missing"), skipping" >&2
+    return 1
+  fi
+
+  # The one rule for "this relation is the named link", shared by the test and
+  # the removal so they cannot disagree.
+  # shellcheck disable=SC2016  # a jq program: $a/$b/$k are jq bindings
+  local def_link='def is_link($a; $b; $k):
+      (.from == $a and .to == $b and .type == $k)
+      or ($k == "Related" and .type == "Related" and .from == $b and .to == $a)
+      or ($k == "Parent" and .type == "Child" and .from == $b and .to == $a);'
+  # shellcheck disable=SC2016
+  if ! printf '%s' "$state" | jq -e --arg f "$from" --arg t "$to" --arg k "$kind" "$def_link"'
+      ($f|tonumber) as $a | ($t|tonumber) as $b
+      | any((.relations // [])[]; is_link($a; $b; $k))' >/dev/null 2>&1; then
+    echo "  INFO: unlink_items — no $kind link $from -> $to; nothing to remove" >&2
+    return 1
+  fi
+  local next
+  # shellcheck disable=SC2016
+  next="$(printf '%s' "$state" | jq -c --arg f "$from" --arg t "$to" --arg k "$kind" "$def_link"'
+    ($f|tonumber) as $a | ($t|tonumber) as $b
+    | .relations = [ (.relations // [])[] | select(is_link($a; $b; $k) | not) ]')" || return 3
+  _mock_write "$next"
 }

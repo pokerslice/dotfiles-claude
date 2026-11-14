@@ -260,6 +260,32 @@ get_comments() {
   _adapter_get_comments "$@"
 }
 
+# remove_tag — remove one tag from a work item (AB#989)
+# Usage: remove_tag <id> <tag>
+# The tag is matched ignoring ASCII case; every other tag is left as it was.
+# Exit: 0 removed, 1 skip (tag not on the item, or item not found), 2 error
+# (or not-implemented)
+remove_tag() {
+  if ! declare -F _adapter_remove_tag >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_remove_tag" >&2
+    return 2
+  fi
+  _adapter_remove_tag "$@"
+}
+
+# unlink_items — remove one relationship between two work items (AB#989)
+# Usage: unlink_items <from_id> <to_id> <Parent|Related>
+# The mirror of link_items: the same (from, to, type) names the same link.
+# Exit: 0 removed, 1 skip (no such link, or either end not found), 2 error
+# (or not supported on this platform, e.g. Related on GitHub)
+unlink_items() {
+  if ! declare -F _adapter_unlink_items >/dev/null; then
+    echo "Error: Adapter $BOARD_PLATFORM does not implement _adapter_unlink_items" >&2
+    return 2
+  fi
+  _adapter_unlink_items "$@"
+}
+
 # -----------------------------------------------------------------------------
 # CLI dispatch — active ONLY when the file is executed, not when sourced.
 # The documented path is `source port.sh` then call a function. But executing
@@ -267,7 +293,7 @@ get_comments() {
 # no dispatch), which read as "empty result" rather than "wrong invocation" and
 # caused a false-positive in board-setup verification. Dispatch or fail loudly —
 # never a silent no-op.
-_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations list_items delete_item add_comment get_comments"
+_PORT_PUBLIC_FNS="create_item update_item link_items query_ready claim_item query_stale_claims query get_item get_relations list_items delete_item add_comment get_comments remove_tag unlink_items"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   _cmd="${1:-}"; shift || true
   if [ -n "$_cmd" ] && case " $_PORT_PUBLIC_FNS " in *" $_cmd "*) true ;; *) false ;; esac; then

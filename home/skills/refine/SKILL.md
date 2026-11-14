@@ -173,6 +173,7 @@ source scripts/boards/port.sh
 create_item "<WIT display name>" "<title>" --field State=New
 update_item <id> --state <s> --field k=v
 link_items <from> <to> Parent|Related|Satisfies   # after both ends exist
+remove_tag <id> <tag>; unlink_items <from> <to> Parent|Related   # remove ONE tag / ONE link (exit 1: absent; 2: unsupported, e.g. Related on GitHub)
 list_items <wit> [state]                           # enumerate to match the plan
 query_ready [--component <c>] [--state <s>]        # enumerate ready items to reconcile
 delete_item <id> [--destroy]                        # retire (reversible) / permanent

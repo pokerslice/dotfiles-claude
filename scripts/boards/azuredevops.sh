@@ -2,14 +2,14 @@
 # azuredevops.sh — Azure DevOps board platform adapter for verification recording.
 #
 # @port-adapter: azuredevops
-# @port-contract: 1.0.0
+# @port-contract: 1.1.0
 # @auth-capability: federated
 # @auth-least-authority: Work Items read & write on the configured Azure DevOps project; no repository, build, release or service-connection scope
 # @auth-fallback-var: AZURE_DEVOPS_EXT_PAT
 # @failure-vocabulary: legacy-exit2
 #
 # The block above is this adapter's machine-readable declaration against
-# contract 1.0.0 (docs/board-port.md). It is what identifies this file as an
+# contract 1.1.0 (docs/board-port.md). It is what identifies this file as an
 # adapter to the conformance suite and to validate-config.sh, and it is read
 # WITHOUT sourcing — asking an adapter what authority it provides must not
 # require executing it. `legacy-exit2` records that this adapter predates the
@@ -1738,3 +1738,170 @@ _adapter_get_comments() {
   done
   printf '%s\n' "$out"
 }
+
+# _azdo_check_tag <operation> <tag> — a tag is one non-empty name: no ';' (the
+# separator of System.Tags) or ',', no control character, no leading or
+# trailing whitespace (Azure DevOps trims those, so the name would not be the
+# one asked for). Anything else is FAILED (2) before any request.
+_azdo_check_tag() {
+  case "${2-}" in
+    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*)
+      echo "  ERROR: $1 — '$(sanitize_untrusted_text "${2-}")' is not one tag name (empty, a separator, a control character, or surrounding whitespace); refusing before any request" >&2
+      return 2 ;;
+  esac
+  return 0
+}
+
+# _adapter_remove_tag <id> <tag> — remove one tag and keep every other tag
+# (AB#989). Reads the item with its revision, drops the tag from System.Tags
+# (matched ignoring ASCII case, as Azure DevOps compares tags), and writes the
+# rest back in ONE PATCH that opens with `test /rev`: if the item changed after
+# it was read, the write fails rather than overwrite that change.
+# Exit: 0 removed, 1 skip (item not found, or the tag is not on it), 2 error
+# (FAILED, legacy-exit2 — a stale revision included).
+# A subshell body, so its temp-file cleanup is an EXIT trap of its own and runs
+# on every path, set -e exits included (the _azdo_order_by_rank pattern).
+_adapter_remove_tag() (
+  _require_numeric_id "${1-}" "remove_tag" || return 2
+  if [ $# -lt 2 ]; then
+    echo "  ERROR: remove_tag requires <id> <tag>" >&2
+    return 2
+  fi
+  _azdo_check_tag "remove_tag" "$2" || return 2
+  _check_config || return 2
+  local work_item_id="$1" tag="$2"
+
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would remove tag '$tag' from work item $work_item_id"
+    return 0
+  fi
+
+  local item_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
+  local rf
+  rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo-remove-tag.XXXXXX")" \
+    || { echo "  ERROR: remove_tag: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${rf:-}"' EXIT
+
+  local rc=0
+  http_get "$item_url" "$rf" "read work item $work_item_id for remove_tag" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  # Exactly one work item with an integer revision and a string (or absent)
+  # System.Tags, or nothing is written. The patch is built here, from the same
+  # parse, so the revision tested is the one the tag list was read at.
+  local plan
+  if ! plan="$(jq -s -c --arg t "$tag" --arg h "Tag '${tag}' removed by ${RUNNER_ID}" '
+      if length == 1 and (.[0] | type == "object")
+         and (.[0].rev | type == "number" and . == floor and . >= 1)
+         and ((.[0].fields["System.Tags"] // "") | type == "string")
+      then .[0]
+      else error("not a work item with a revision and a tag list") end
+      | .rev as $rev
+      | ((.fields["System.Tags"] // "") | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $tags
+      | ($t | ascii_downcase) as $lt
+      | { present: any($tags[]; ascii_downcase == $lt),
+          rev: $rev,
+          patch: [ {op: "test", path: "/rev", value: $rev},
+                   {op: "replace", path: "/fields/System.Tags",
+                    value: ($tags | map(select(ascii_downcase != $lt)) | join("; "))},
+                   {op: "add", path: "/fields/System.History", value: $h} ] }' "$rf" 2>/dev/null)"; then
+    echo "  ERROR: remove_tag $work_item_id — the board's answer is not a work item with a revision and a tag list; refusing to write" >&2
+    return 2
+  fi
+  if [ "$(printf '%s' "$plan" | jq -r '.present')" != "true" ]; then
+    echo "  INFO: remove_tag $work_item_id — tag '$tag' is not on the item; nothing to remove" >&2
+    return 1
+  fi
+
+  rc=0
+  http_patch "$item_url" "$(printf '%s' "$plan" | jq -c '.patch')" "remove tag from work item $work_item_id" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "  ERROR: remove_tag $work_item_id — the write was refused; if the item changed after it was read (rev $(printf '%s' "$plan" | jq -r '.rev')), nothing was overwritten: read it again and retry" >&2
+  fi
+  return "$rc"
+)
+
+# _adapter_unlink_items <from_id> <to_id> <Parent|Related> — remove the one
+# link that link_items <from_id> <to_id> <type> makes (AB#989): the relation on
+# from_id whose rel is that type and whose target is to_id. Azure DevOps keeps
+# the reverse end itself, so removing it here removes both ends. One PATCH,
+# opening with `test /rev`, so a concurrent edit fails the write rather than
+# shift the relation index under it.
+# Exit: 0 removed, 1 skip (no such link, or from_id not found), 2 error
+# (FAILED, legacy-exit2 — a stale revision included).
+# A subshell body for the same reason as _adapter_remove_tag.
+_adapter_unlink_items() (
+  _require_numeric_id "${1-}" "unlink_items (from_id)" || return 2
+  _require_numeric_id "${2-}" "unlink_items (to_id)" || return 2
+  if [ $# -lt 3 ]; then
+    echo "  ERROR: unlink_items requires <from_id> <to_id> <link_type>" >&2
+    return 2
+  fi
+  local from_id="$1" to_id="$2" link_type="$3" rel_type
+  case "${link_type,,}" in
+    parent)  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
+    related) rel_type="System.LinkTypes.Related" ;;
+    *)
+      echo "  ERROR: unlink_items — unknown link type '$(sanitize_untrusted_text "$link_type")' (Parent|Related)" >&2
+      return 2 ;;
+  esac
+  _check_config || return 2
+
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would unlink work items:"
+    echo "    From: $from_id"
+    echo "    To: $to_id"
+    echo "    Type: $link_type ($rel_type)"
+    return 0
+  fi
+
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local rf
+  rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo-unlink.XXXXXX")" \
+    || { echo "  ERROR: unlink_items: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${rf:-}"' EXIT
+
+  local rc=0
+  http_get "${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}&\$expand=relations" \
+    "$rf" "read work item $from_id for unlink_items" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  # Exactly one work item with an integer revision and a relation array (or
+  # none), or nothing is written. The target is matched as link_items matches
+  # it: trailing /_apis/wit/workitems/<id>, ignoring case. Every matching index
+  # is removed, highest first, so an earlier removal cannot shift a later one.
+  local plan
+  if ! plan="$(jq -s -c --arg rel "$rel_type" --arg id "$to_id" \
+      --arg h "Link ${from_id} -> ${to_id} (${link_type}) removed by ${RUNNER_ID}" '
+      if length == 1 and (.[0] | type == "object")
+         and (.[0].rev | type == "number" and . == floor and . >= 1)
+         and ((.[0].relations // []) | type == "array")
+      then .[0]
+      else error("not a work item with a revision and a relation array") end
+      | .rev as $rev
+      | [ (.relations // []) | to_entries[]
+          | select(.value.rel == $rel
+                   and ((.value.url // "") | type == "string")
+                   and ((.value.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))
+          | .key ] as $idx
+      | { present: ($idx | length > 0),
+          rev: $rev,
+          patch: ( [ {op: "test", path: "/rev", value: $rev} ]
+                   + ($idx | sort | reverse | map({op: "remove", path: "/relations/\(.)"}))
+                   + [ {op: "add", path: "/fields/System.History", value: $h} ] ) }' "$rf" 2>/dev/null)"; then
+    echo "  ERROR: unlink_items $from_id -> $to_id — the board's answer is not a work item with a revision and a relation array; refusing to write" >&2
+    return 2
+  fi
+  if [ "$(printf '%s' "$plan" | jq -r '.present')" != "true" ]; then
+    echo "  INFO: unlink_items — no $link_type link $from_id -> $to_id; nothing to remove" >&2
+    return 1
+  fi
+
+  rc=0
+  http_patch "${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}" \
+    "$(printf '%s' "$plan" | jq -c '.patch')" "unlink work items $from_id -> $to_id" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "  ERROR: unlink_items $from_id -> $to_id — the write was refused; if the item changed after it was read (rev $(printf '%s' "$plan" | jq -r '.rev')), nothing was overwritten: read it again and retry" >&2
+  fi
+  return "$rc"
+)

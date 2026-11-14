@@ -6,14 +6,14 @@
 # github.sh — GitHub Issues + Projects v2 board adapter.
 #
 # @port-adapter: github
-# @port-contract: 1.0.0
+# @port-contract: 1.1.0
 # @auth-capability: user-session
 # @auth-least-authority: Issues read & write and Projects v2 read & write on the configured repository and project; no admin, no org-wide write, no packages
 # @auth-fallback-var: none
 # @failure-vocabulary: legacy-exit2
 #
 # The block above is this adapter's machine-readable declaration against
-# contract 1.0.0 (docs/board-port.md). It is what identifies this file as an
+# contract 1.1.0 (docs/board-port.md). It is what identifies this file as an
 # adapter to the conformance suite and to validate-config.sh, and it is read
 # WITHOUT sourcing — asking an adapter what authority it provides must not
 # require executing it. `user-session` is the `gh` CLI's logged-in session;
@@ -758,4 +758,150 @@ _adapter_delete_item() {
     -f p="$GITHUB_PROJECT_ID" -f i="$item" || \
     echo "  WARN: closed #$num but could not archive its project item" >&2
   return 0
+}
+
+# _gh_check_tag <operation> <tag> — a tag (label) is one non-empty name: no ','
+# (which `gh issue edit --remove-label` reads as a list separator) or ';', no
+# control character, no leading or trailing whitespace. Anything else is FAILED
+# (2) before any gh call.
+_gh_check_tag() {
+  case "${2-}" in
+    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*)
+      echo "  ERROR: $1 — '$(sanitize_untrusted_text "${2-}")' is not one tag name (empty, a separator, a control character, or surrounding whitespace); refusing before any request" >&2
+      return 2 ;;
+  esac
+  return 0
+}
+
+# _adapter_remove_tag <id> <tag> — remove one label from an issue (AB#989),
+# leaving every other label. The label is matched ignoring ASCII case, as GitHub
+# compares label names, and removed under its own spelling. GitHub caps an issue
+# at 100 labels, so the one page read here is the whole set. Best-effort, like
+# every write on this adapter: GitHub has no conditional write, so a label
+# re-added between the read and the removal is removed.
+# Exit: 0 removed, 1 skip (issue not found, or the label is not on it), 2 error.
+_adapter_remove_tag() {
+  _gh_require_numeric_id "${1-}" "remove_tag" || return 2
+  if [ $# -lt 2 ]; then
+    echo "  ERROR: remove_tag requires <id> <tag>" >&2
+    return 2
+  fi
+  _gh_check_tag "remove_tag" "$2" || return 2
+  _gh_check_config || return 2
+  local num="$1" tag="$2"
+
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would remove label '$tag' from #$num"
+    return 0
+  fi
+
+  local f rc=0
+  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: remove_tag: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "read labels of #$num" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){labels(first:100){nodes{name}}}}}' \
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  # One verdict object, so no label name can be mistaken for a sentinel.
+  local verdict name
+  if ! verdict="$(jq -c --arg t "$tag" '
+      .data.repository.issue as $i
+      | if $i == null then {found: false, name: ""}
+        elif ($i | type) == "object" and (($i.labels.nodes // []) | type) == "array"
+        then {found: true,
+              name: ([ $i.labels.nodes[]?.name | select(type == "string" and ascii_downcase == ($t | ascii_downcase)) ] | first // "")}
+        else error("not an issue") end' "$f" 2>/dev/null)" || [ -z "$verdict" ]; then
+    echo "  ERROR: remove_tag #$num — the answer is not an issue with a label list; refusing to write" >&2
+    return 2
+  fi
+  if [ "$(printf '%s' "$verdict" | jq -r '.found')" != "true" ]; then
+    echo "  WARN: remove_tag #$num — issue not found, skipping" >&2
+    return 1
+  fi
+  name="$(printf '%s' "$verdict" | jq -r '.name')"
+  if [ -z "$name" ]; then
+    echo "  INFO: remove_tag #$num — label '$tag' is not on the issue; nothing to remove" >&2
+    return 1
+  fi
+  if gh issue edit "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --remove-label "$name" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "  ERROR: could not remove label '$tag' from #$num (gh call failed)" >&2
+  return 2
+}
+
+# _adapter_unlink_items <from_id> <to_id> <Parent|Related> — remove one link
+# (AB#989). Parent (from is the parent of to) removes the native sub-issue
+# relation. Related is UNSUPPORTED here (exit 2): link_items records it as a
+# cross-reference comment, and there is no link to remove — the caller decides
+# whether to proceed without it.
+# Exit: 0 removed, 1 skip (no such link, or an issue not found), 2 error or
+# UNSUPPORTED.
+_adapter_unlink_items() {
+  _gh_require_numeric_id "${1-}" "unlink_items (from_id)" || return 2
+  _gh_require_numeric_id "${2-}" "unlink_items (to_id)" || return 2
+  if [ $# -lt 3 ]; then
+    echo "  ERROR: unlink_items requires <from_id> <to_id> <link_type>" >&2
+    return 2
+  fi
+  local from="$1" to="$2" type="$3" type_lc
+  # Lowercase via tr, as link_items does: this adapter stays usable on bash 3.2 (AB#622).
+  type_lc="$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')"
+  case "$type_lc" in
+    parent) ;;
+    related)
+      echo "  UNSUPPORTED: unlink_items Related is not supported on the github adapter — a Related link there is a cross-reference comment, not a relation that can be removed" >&2
+      return 2 ;;
+    *)
+      echo "  ERROR: unlink_items — unknown link type '$(sanitize_untrusted_text "$type")' (Parent|Related)" >&2
+      return 2 ;;
+  esac
+  _gh_check_config || return 2
+
+  if [ "$_GH_MODE" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would remove sub-issue #$to from #$from (Parent)"
+    return 0
+  fi
+
+  # The link exists when #to's parent is #from in this repository.
+  local f rc=0
+  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: unlink_items: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${f:-}"' RETURN
+  _gh_gql "$f" "read parent of #$to" \
+    -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id parent{id number repository{nameWithOwner}}}}}' \
+    -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$to" || rc=$?
+  [ "$rc" -ne 0 ] && return "$rc"
+  # One verdict object: an empty or malformed answer is FAILED, never "no link".
+  local verdict
+  if ! verdict="$(jq -c --arg p "$from" --arg r "$GITHUB_OWNER/$GITHUB_REPO" '
+      .data.repository.issue as $i
+      | if $i == null then {found: false}
+        elif ($i | type) != "object" or ($i.id | type) != "string" then error("not an issue")
+        elif ($i.parent | type) == "object"
+             and ($i.parent.number | tostring) == $p
+             and ($i.parent.id | type) == "string"
+             and (($i.parent.repository.nameWithOwner // "") | ascii_downcase) == ($r | ascii_downcase)
+        then {found: true, linked: true, p: $i.parent.id, c: $i.id}
+        else {found: true, linked: false} end' "$f" 2>/dev/null)" || [ -z "$verdict" ]; then
+    echo "  ERROR: unlink_items #$from -> #$to — the answer is not an issue with a parent; refusing to write" >&2
+    return 2
+  fi
+  if [ "$(printf '%s' "$verdict" | jq -r '.found')" != "true" ]; then
+    echo "  WARN: unlink_items — issue #$to not found, skipping" >&2
+    return 1
+  fi
+  if [ "$(printf '%s' "$verdict" | jq -r '.linked')" != "true" ]; then
+    echo "  INFO: unlink_items — #$to is not a sub-issue of #$from; nothing to remove" >&2
+    return 1
+  fi
+  local pnode cnode mf
+  pnode="$(printf '%s' "$verdict" | jq -r '.p')"
+  cnode="$(printf '%s' "$verdict" | jq -r '.c')"
+  mf="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: unlink_items: cannot allocate temp file" >&2; return 2; }
+  rc=0
+  _gh_gql "$mf" "remove sub-issue #$to from #$from" \
+    -f query='mutation($p:ID!,$c:ID!){removeSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
+    -f p="$pnode" -f c="$cnode" || rc=$?
+  rm -f "$mf"
+  return "$rc"
 }
