@@ -31,8 +31,8 @@ specification error worth surfacing, not routing around.
 
 | Classification | Agent(s) | Add test-writer? |
 |----------------|----------|------------------|
-| feature | implementer, test-writer | Always — new behavior needs proving tests. |
-| bug | debugger, test-writer | Always — reproduce with a failing-first test. |
+| feature | implementer, test-writer | Always — new behavior needs proving tests. Twice when the item satisfies a Requirement: spec pass, then binding pass. |
+| bug | debugger, test-writer | Always — reproduce with a failing-first test. Twice when the item satisfies a Requirement: spec pass, then binding pass. |
 | chore / refactor | implementer | Only if observable behavior changes; a pure refactor is proven by the existing suite staying green. |
 | docs | implementer | No — unless the docs describe a behavior that is not yet covered. |
 | infra / ci | implementer | Only if the change alters what the pipeline enforces. |
@@ -41,6 +41,14 @@ specification error worth surfacing, not routing around.
 The four former build agents (feature-builder, refactor-advisor, docs-writer,
 devops-engineer) are one `implementer` now (AB#502); the class still selects
 which of its per-class checklists applies.
+
+**Order, when the test-writer runs twice** (REQ-995): a `feature` or `bug` item
+whose `Satisfies` is not `N/A` dispatches **test-writer (spec pass) → implementer
+or debugger → test-writer (binding pass)**. The spec pass writes the failing
+expectations from the Requirement alone, before any implementation commit; the
+writer's target is those tests. Every other item records `spec_pass: n/a
+(<reason>)` and keeps the order above. SKILL.md § 2c runs it and checks the
+history with `scripts/drain/check-spec-pass.sh`.
 
 **How to classify.** Read the item's type field first (Bug vs Story vs Task); if
 the source has no type, classify by the deliverable, not the file paths: new

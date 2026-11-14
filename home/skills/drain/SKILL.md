@@ -678,6 +678,45 @@ Reproduced:` line included (`home/agents/debugger.md` step 1). The one command
 from the item a specialist runs is its `verify_command`: validated by schema
 (`handoff.md` § Item fields), shown verbatim at the § 1 gate, and run at § 2d.
 
+**Expectations come before the implementation** (REQ-995). For an item of a class
+whose `dispatch.md` row adds the test-writer (`feature`, `bug`) and whose
+`Satisfies` is not `N/A`, the order is:
+1. **Spec pass.** Record `spec_base`, the worktree's `HEAD` (a full sha), then
+   dispatch the `test-writer` into the worktree, before any implementation
+   commit. Its brief carries the linked Requirement's Behavior (framed, as
+   above), the item's Goal and its `verify_command` — not the Approach: the
+   Requirement and the system as it was are its only sources. It writes one test
+   per Behavior scenario, named after the scenario and tagged `@verifies`, and
+   commits them alone as `test(spec): …`; its report names each test with its
+   scenario. Record `spec`, the worktree's `HEAD` after it.
+2. **Check, then record.** Run the block below. Then run the validated
+   `verify_command` at the spec commit and read each named test's own result
+   from the runner's per-test output (bats: TAP `ok` / `not ok`): a failing test
+   is `red` (it constrains the change), a passing one `pre-satisfied`; a named
+   test missing from the output is a STOP, never either. Write `spec_pass`
+   (`handoff.md`) into the in-session record and every later handoff for the item.
+3. **Writer** — the implementer or debugger, as above. The spec-pass tests are
+   its target, not its to edit.
+4. **Binding pass.** The `test-writer` again: it adapts how the spec-pass tests
+   reach the code as built and adds unit and edge-case tests.
+
+Any other item records `spec_pass: n/a (<reason>)` — `no Satisfies`, or `class
+<class> has no test-writer row` — in the in-session record and its handoffs, and
+skips the spec pass and its check. The check judges git history only, with the
+**harness checkout's copy** (never the worktree's, which the item could
+rewrite): the history is linear, the spec commit is the first after
+`spec_base`, it adds or modifies only files under a test root, and every later
+commit descends from it (`scripts/drain/check-spec-pass.sh` header). Any
+non-zero exit — **3** not that shape, **64**/**65** never "in order" — is a
+STOP for the item (§ 3), here before the writer is dispatched and again at § 2f:
+```sh
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+[[ $spec_base =~ $re && $spec =~ $re ]] || { echo "[drain] $id: spec_pass shas not recorded — STOP"; exit 1; }
+tip="$(git -C "$WS" rev-parse --verify HEAD)" || { echo "[drain] $id: no HEAD — STOP"; exit 1; }
+bash "$HARNESS/scripts/drain/check-spec-pass.sh" --worktree "$WS" --base "$spec_base" --spec "$spec" --head "$tip" \
+  || { echo "[drain] $id: the history is not the spec-pass shape — STOP"; exit 1; }
+```
+
 **Every fix round dispatches a FRESH writer** — a new specialist agent, never a
 resumed or messaged prior writer: a writer's `SubagentHandback` is one-shot, so a
 resumed implementer cannot report a second time and its completion report is
@@ -807,7 +846,10 @@ nothing. Evidence returns in a ```completion-report``` block.
 ### 2e. Independent review (never self-certified)
 1. Native `/code-review` on the diff.
 2. The `reviewer` agent — judging the diff **against the linked Requirement's
-   behavior**, not the implementer's description of it.
+   behavior**, not the implementer's description of it. Its brief carries the
+   item's `spec_pass` (§ 2c) and names each `pre-satisfied` spec-pass test: it
+   passed before the change, so it constrains nothing, and the reviewer says
+   whether it proves its scenario at all.
 3. The `security-reviewer` agent **whenever the diff touches a protected
    path** — trigger and base-vs-branch rule: `change-flow.md` §
    Protected-path trigger. Never by eye.
@@ -971,6 +1013,13 @@ also **tampering**: reported, never re-stamped, and the item in the worktree a
 tampering line names goes on to no push — it is blocked (§ 3) and left out of
 the update — while every other item's results stand; a line naming the batch
 baseline is a systemic STOP (§ 3). Under `--auto`, STOP and report.
+
+Then, unless the item's `spec_pass` is `n/a`, re-run § 2c's spec-pass check
+against the worktree's `HEAD`: history changed since — a rebase, a merge, a
+commit off the spec line — is caught before the push, and any non-zero exit is a
+STOP for the item. The proposal body states `spec_pass` as the spec commit with
+its count of `red` and `pre-satisfied` tests, or `n/a (<reason>)` — never a
+test's name.
 
 Then prove the diff is inside the surface that bought this item its track: `bash
 scripts/drain/check-scope.sh --worktree "$WS" --base "$base" --item "AB#${id}"

@@ -39,6 +39,10 @@ agent runs. Write clean, idiomatic code and docs that match the existing pattern
 3. **Implement in logical chunks**, following existing style exactly (run the
    linter). Inline comments only where the logic is non-obvious. No secrets in
    code; no TODOs without a linked work item.
+   **Spec-pass tests are your target.** When the handoff carries a `spec_pass`
+   commit, the tests it added were written from the Requirement before you were
+   dispatched; make them pass with the implementation. They are not yours to
+   edit — a test you think is wrong is reported in `notes`, not changed (REQ-995).
 4. **Verify before done.** Run the item's exact verify command and read the full
    output; a green tail can hide an earlier failure. A fully green suite is the
    bar — there is no "pre-existing / unrelated / flaky" disposition unless you

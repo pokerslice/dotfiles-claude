@@ -147,6 +147,12 @@ routing:         <agent>
 isolation:       worktree
 workspace:       <absolute path to the item's worktree>
 branch:          <the item's branch>
+spec_pass:       |                          # after the spec pass (SKILL.md § 2c), or `n/a (<reason>)`
+  commit: <full sha of the test(spec) commit>
+  <<<UNTRUSTED
+  | red <test name>
+  | pre-satisfied <test name>
+  UNTRUSTED>>>
 findings:        |                          # fix rounds only (SKILL.md § 2c)
   <id> <severity> <class> → <disposition>   # one per finding, review-comment.jq
 prior_rounds:    |                          # fix rounds only (SKILL.md § 2c)
@@ -166,6 +172,17 @@ can move under a live writer, and a bare `git archive HEAD` then reads the wrong
 checkout (LF PoC drain, 2026-10-05: a fix round's falsification extract briefly
 came from `main`; the 2d re-run and 2f clean-clone bar are the backstops that
 would catch a wrong-tree commit, not this rule).
+
+`spec_pass` is the record of the expectations written before the
+implementation (REQ-995): every dispatch after the spec pass carries it. For a
+`feature` or `bug` item that satisfies a Requirement it is the spec commit and,
+per spec-pass test, `red` (it failed against the system before the change, so it
+constrains the change) or `pre-satisfied` (it already passed) — the verdict
+first, then the test's name. Test names are written by an agent that read the
+untrusted Behavior, so the lines travel framed by `untrusted-block.jq`. Every
+other item carries `n/a (<reason>)`, the reason one of `no Satisfies` or `class
+<class> has no test-writer row`. The writer treats the spec-pass tests as its
+target and does not edit them; the reviewer is named the `pre-satisfied` ones.
 
 ## Specialist → drain: the `completion-report` block
 
@@ -338,8 +355,8 @@ The specialists the drain dispatches to, and what each consumes and produces:
 
 | Agent | Consumes | Produces |
 |-------|----------|----------|
-| implementer | Story + linked Requirement BDD | implementation + changed files (feature / chore-refactor / docs / infra-ci, per its per-class checklist) |
-| test-writer | implemented change + Requirement BDD | tests proving each scenario, coverage |
+| implementer | Story + linked Requirement BDD + `spec_pass` | implementation + changed files (feature / chore-refactor / docs / infra-ci, per its per-class checklist) |
+| test-writer | spec pass: Requirement BDD + Goal + the system before the change · binding pass: implemented change + Requirement BDD | spec pass: one failing test per scenario, committed alone · binding pass: tests reaching the built code, unit and edge cases |
 | debugger | failing test / error | fix + passing test |
 | reviewer | a diff + linked Requirement BDD | review verdict (APPROVE / REQUEST CHANGES) |
 | security-reviewer | auth/PII/payment/protected-path changes | findings, second-pass sign-off |

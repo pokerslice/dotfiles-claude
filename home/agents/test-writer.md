@@ -1,7 +1,8 @@
 ---
 name: test-writer
 description: >
-  Invoke after the implementer completes, or when asked to add tests, improve
+  Invoke before the implementer (the drain's spec pass) and after it (the binding
+  pass), or when asked to add tests, improve
   coverage, or write acceptance/integration tests. Trigger phrases: "write tests",
   "add coverage", "test this". Writes behaviour/acceptance tests in the Screenplay
   pattern — actors, abilities, tasks, questions — sharing the actor+task vocabulary
@@ -83,6 +84,31 @@ migration state in its own docs, not here:
    fixture or UI mechanics inline in a handler.
 4. **Keep the suite green feature-by-feature.** A migration that greens by *skipping*
    scenarios is not done — the scenario count before and after must match.
+
+## Two passes in a drain (REQ-995)
+
+For a `feature` or `bug` item that satisfies a Requirement, the drain dispatches
+you twice (`home/skills/drain/SKILL.md` § 2c):
+
+- **Spec pass — before any implementation exists.** Read the Requirement and the
+  existing interface only: the Behavior, the Goal and the tree as it is at the
+  base. There is no implementation to read, and the item's Approach is not
+  yours to read either — the expectations come from the Requirement, not from
+  the plan to meet it. Write **one test per Behavior scenario**, named after the
+  scenario and tagged `@verifies REQ-<id>`, where the `verify_command` runs it.
+  A test that reaches code not yet written fails, and that is the point: do not
+  stub the implementation to make it pass. Commit the tests **alone**, as
+  `test(spec): …`, adding or modifying test files only — no implementation path,
+  no deletion, no other commit — and name each test with its scenario in your
+  report. The drain checks that shape (`scripts/drain/check-spec-pass.sh`) and
+  records which tests are `red` and which `pre-satisfied`.
+- **Binding pass — after the writer.** Adapt how the spec-pass tests reach the
+  code as built (a path, an entry point, a fixture), keeping each scenario's
+  assertions, and add the unit and edge-case tests below. Weakening a spec-pass
+  assertion to fit the code is not binding it.
+
+Outside a drain, or for an item that satisfies no Requirement, there is one pass,
+after the implementation, as below.
 
 ## Process
 
