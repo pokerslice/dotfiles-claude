@@ -111,6 +111,7 @@
 # own status runs in that submodule's repository, with its config. Every other
 # `git -C "$WS"` call the drain makes shares these hazards; they are not this
 # script's to close.
+# DEFERRED: AB#1015 harden this gate (round-3 security findings SR-40, SR-41, SR-42, SR-45, SR-46, SR-48; R43)
 #
 # Cost: one local fetch of the history reaching the four commits per run (about
 # 1.5 s for this repository); --pre-writer adds a full status of the worktree
@@ -312,6 +313,7 @@ for _sp_pair in "base:$_sp_base" "spec:$_sp_spec" "head:$_sp_head" "upstream:$_s
 done
 
 # --- clean (pre-writer): the worktree against a fresh index of the spec commit -------
+# DEFERRED: AB#1017 false stops, record lifecycle and test hygiene (round-3 findings R40-R42, R44-R49, SR-47, CC-40..CC-49)
 _sp_marker=".claude/wi-context.json"
 _sp_untracked=0
 if [ "$_sp_pre" -eq 1 ]; then

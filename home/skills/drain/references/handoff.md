@@ -57,6 +57,7 @@ the mechanism until it stops "misbehaving", which is not.
 The check, run per item before it is claimed:
 
 <!-- DEFERRED: AB#827 (R23) -->
+<!-- DEFERRED: AB#1016 verify_command validation (round-3 security findings SR-43, SR-44) -->
 ```sh
 vc="$(jq -r '.verify_command' <<<"$item_json")"
 

@@ -753,6 +753,7 @@ check. The check and the run — `$WS` and `$id` are the item's; the
 `verify_command` comes from the record file, never typed, and is checked again
 against § 1's reject class (`handoff.md` § The `verify_allowlist`), so a command
 the operator let past that class at § 1 STOPs here:
+<!-- DEFERRED: AB#1017 (R42, R44, R48, CC-40, CC-42..CC-45), AB#1015 (SR-41, SR-42, R43) -->
 ```sh
 set -o pipefail
 CHECK="$HARNESS/scripts/drain/check-spec-pass.sh"
