@@ -911,8 +911,19 @@ store_resolve() {
     /*) ;;
     *) bad "$STORE_ENV='$s' is not an absolute path — name the release store absolutely"; return 1 ;;
   esac
+  # Repeated slashes are only spelling (macOS's $TMPDIR ends in one, so a HOME
+  # built from it reads ".../T//home"): collapse them so every link names the
+  # store the same way. '.' and '..' are refused, not resolved. (The slash is
+  # a variable: bash 3.2 keeps a backslash-escaped one in the replacement.)
+  local sl=/
+  while :; do
+    case "$s" in
+      *//*) s="${s//$sl$sl/$sl}" ;;
+      *) break ;;
+    esac
+  done
   case "$s/" in
-    */./*|*/../*|*//*) bad "$STORE_ENV='$s' has a '.', '..' or empty component — name the release store plainly"; return 1 ;;
+    */./*|*/../*) bad "$STORE_ENV='$s' has a '.' or '..' component — name the release store plainly"; return 1 ;;
   esac
   s="${s%/}"
   [ -n "$s" ] || { bad "the release store cannot be the filesystem root"; return 1; }
