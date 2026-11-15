@@ -55,23 +55,87 @@ infra, data-access rules). Two non-negotiables:
 Optionally seed `verify_allowlist` with the project's real test/lint commands, so a
 headless drain can match an item's `verify_command` against it.
 
-### The governance profile — write it, never leave it implied (REQ-644)
+### The governance profile — the Operator chooses the rung, and the choice is recorded (REQ-644, REQ-1034)
 
 `gate.json` also declares **how governed** the repo is, in its `governance` key.
-Write it explicitly. The ladder:
+That rung is the Operator's choice, never the template's, so ask it **before**
+writing `gate.json`: an `ungated` answer means no `gate.json` is written at all.
 
-| Rung | Profile | What the repo is signing up for |
+**Offer every rung, ungated included, with what the project signs up for on
+each.** Take the consequences from the harness, not from memory — the resolver
+and the record script live in the harness checkout (neither is projected into
+`~/.claude`):
+
+```bash
+# from your dotfiles-claude checkout
+bash scripts/governance-profile.sh --print-table   # every dial each rung sets
+bash scripts/onboard/record.sh rungs               # the rungs you may record
+```
+
+Present the ladder to the Operator as:
+
+| Rung | Choose | What the project signs up for |
 |---|---|---|
-| **R1** | `adopting` | **the default for a fresh onboarding** — gates announce rather than deny, falsification evidence is recorded rather than required, changes land as a PR with required checks |
-| **R2** | `governed` | most-governed, except that batches may run unattended and a throwaway-home containment floor is accepted |
+| **R0** | `ungated` | no protected paths, so no edit gate: every edit proceeds unchecked, no governance key is declared and no work-item marker is ever required — a legitimate choice for a scratch repo, never a silent default |
+| **R1** | `adopting` | **proposed — the default for a fresh onboarding**: gates announce rather than deny, falsification evidence is recorded rather than required, changes land as a PR with required checks |
+| **R2** | `governed` | most-governed, except that batches may run unattended and a throwaway-home containment floor is accepted; requirement adoption is enforced, so step 5 stops onboarding until the repo adopts it or the Operator overrides that one dial |
 | **R3** | `regulated` | every dial at its most-governed value; nothing is waived |
 
-R0 is not a profile you write — it is what a repo *is* when it declares no
-protected paths at all (ungated, per the trade-off stated above).
+Propose `adopting`, the fresh-onboarding default, and STOP for the Operator's
+answer: it must name one rung. Then, in this order:
 
-Take `"governance": "adopting"` from `templates/gate.json.example` unless the
-operator asks for a higher rung. Two consequences to state out loud, because
-both run against intuition:
+1. **Record the choice** with the record script. The record names the rung, who
+   chose it and when: `chosen_by` is the target repository's git `user.name`,
+   `chosen_at` the UTC time, and the record also carries the harness release
+   it was onboarded with. It is the only writer of the record, and it refuses a
+   rung outside the resolver's vocabulary and a repository with no git
+   `user.name`:
+
+   ```bash
+   # from your dotfiles-claude checkout
+   bash scripts/onboard/record.sh set-rung --repo /path/to/target-repo --rung <ungated|adopting|governed|regulated>
+   ```
+
+2. **Declare the recorded rung**, and only once the record script has accepted
+   it. For `ungated`, write no `gate.json` and so no governance key; the
+   record says the Operator chose it. For `adopting`, write
+   `"governance": "adopting"` as `templates/gate.json.example` ships it. For
+   `governed` or `regulated`, write that profile together with the `landing`
+   override below.
+3. **Protect the record with the declaration.** `templates/gate.json.example`
+   lists `.claude/onboarding.json` in `protected` beside `.claude/gate.json`;
+   keep both, so a later change to either is a tracked edit.
+
+**No choice, nothing declared.** If the Operator makes no choice — declines,
+defers, or answers with something that is not a rung — do not run the record
+script and write no `governance` key, and report the governance posture as
+**undecided** in the onboarding summary. Never fall back to the proposal: an
+undecided gated repo still resolves (as `regulated`, with a warning naming the
+omission), but nobody chose that.
+
+**Re-onboarding never changes the rung silently.** When onboarding a project
+again, show the recorded rung, who chose it and when, before asking anything:
+
+```bash
+bash scripts/onboard/record.sh show --repo /path/to/target-repo   # status "recorded" or "undecided"
+```
+
+The rung stays unchanged unless the Operator chooses another; choosing the
+recorded one again rewrites nothing. A higher rung is recorded as above, but on
+a gated repository both files are protected, so declaring it is a tracked edit
+(a work item and its marker), the same as any promotion.
+
+**A lower rung is not reached through onboarding.** If the Operator chooses a
+rung below the recorded one — or below what the existing declaration already
+holds (any protected path is above `ungated`; an explicit `governance` key
+sets its own rung) — the record script refuses it (exit 3), and the declared
+posture and the record stay unchanged until the rule for lowering a rung is
+met: a tracked work item that edits the self-protected declaration under
+review (see the harness's `docs/governance-profile.md`, § Demotion and
+promotion). Do not edit either file to get round the refusal.
+
+Two consequences of a declared profile to state out loud, because both run
+against intuition:
 
 - **A dial you do not declare is not unset.** It resolves to the value the
   declared profile prescribes — the most-governed value *that profile* allows.
@@ -108,9 +172,9 @@ the target repo as an argument:
 bash scripts/governance-profile.sh --repo /path/to/target-repo
 ```
 
-Promotion to a higher rung is a tracked work item later, never an edit nobody
-reviewed. The dial table and the full resolution rules are in this repository's
-`docs/governance-profile.md`.
+Promotion to a higher rung after onboarding is a tracked work item, never an
+edit nobody reviewed. The dial table and the full resolution rules are in the
+harness's `docs/governance-profile.md`.
 
 ## 3. Work-tracking mode — choose it explicitly (REQ-482)
 
@@ -320,7 +384,8 @@ not been made yet, include `feedback.env` in it.
 ## After onboarding
 
 The repo now has: `.claude/CLAUDE.md`, a self-protecting `.claude/gate.json` (if
-gated), a declared tracking mode, a declared delivery path
+gated), a governance rung the Operator chose, recorded in
+`.claude/onboarding.json` (or a posture reported as undecided), a declared tracking mode, a declared delivery path
 (`forge.env` + a recorded landing route), a known requirement-adoption
 result — adopted, or a gap the operator has seen and either carries (warn) or
 has overridden as a recorded deviation — and an explicit harness-feedback

@@ -135,11 +135,67 @@ informational entry in `.warnings`. The full picture is the triple
 }
 ```
 
-`templates/gate.json.example` ships with `"governance": "adopting"` — the rung a
-freshly onboarded repo starts on. `scripts/validate-config.sh` requires that
+`templates/gate.json.example` ships with `"governance": "adopting"` — the rung
+onboarding proposes for a fresh repo, written only once the Operator has chosen
+it (next section). `scripts/validate-config.sh` requires that
 template, and this repository's own `.claude/gate.json`, to carry a valid
 `governance` key, and validates any `dials` values through the resolver rather
 than against a second hand-kept list.
+
+## Choosing the rung at onboarding — the record
+
+REQ-1034. The rung a repository starts on is the Operator's choice, made with
+every rung's consequences shown (`onboard-project` § 2), and the choice is
+**recorded** in the target repository's `.claude/onboarding.json`:
+
+```json
+{
+  "schema": "onboarding/v1",
+  "harness_release": "v0.72.0",
+  "governance": { "rung": "adopting", "chosen_by": "A. Operator", "chosen_at": "2026-11-15T10:00:00Z" },
+  "legacy": []
+}
+```
+
+- `governance.rung` is `ungated` (R0) or a profile name from the table above.
+  It is absent until the Operator has chosen; an absent key is how the record
+  says *undecided*.
+- `chosen_by` is the target repository's git `user.name`; `chosen_at` is UTC.
+- `harness_release` is `git describe --tags --always` of the harness checkout
+  the record was written from (`unknown` when it cannot be read).
+- `legacy` is kept as found; no other key is accepted.
+
+The record has one writer,
+[`scripts/onboard/record.sh`](../scripts/onboard/record.sh), run from the
+harness checkout against the target:
+
+```sh
+bash scripts/onboard/record.sh rungs                                   # the vocabulary, lowest first
+bash scripts/onboard/record.sh set-rung --repo <target> --rung adopting
+bash scripts/onboard/record.sh show --repo <target>                    # "recorded" or "undecided", as JSON
+bash scripts/onboard/record.sh validate --repo <target>                # shape only; silent when valid
+```
+
+It reads the rung vocabulary from the resolver (`--with-vocabulary`) rather
+than keeping its own list, and it refuses:
+
+- a rung that is not in that vocabulary, and a repository with no git
+  `user.name` (exit 1);
+- a record that does not read the way it parses: a symlink, not exactly one
+  JSON object, a repeated key, an unknown key, a wrong schema, or a malformed
+  value (exit 1) — such a record is fixed, never overwritten;
+- a rung **lower** than the recorded one, or than what the target's `gate.json`
+  already declares — R1 for any protected path, the declared profile when
+  `governance` is explicit (exit 3). Choosing the recorded rung again rewrites
+  nothing.
+
+It never edits `gate.json`: the onboarding step declares the posture once the
+record script has accepted the choice. `templates/gate.json.example` protects
+`.claude/onboarding.json` beside `.claude/gate.json`, and
+`scripts/validate-config.sh` holds `record.sh validate` to built-in fixtures.
+Refusing a lower rung keeps onboarding from being a demotion route; noticing a
+lowered profile that reached `gate.json` some other way is still AB#745's (next
+section).
 
 ## Demotion and promotion
 
