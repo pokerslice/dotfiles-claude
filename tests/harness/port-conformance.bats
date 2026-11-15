@@ -115,6 +115,7 @@ conformance_probe_args() {
       '<title>'|'<text>') out+=("port conformance probe") ;;
       '<id>'|'<from_id>'|'<to_id>') out+=("$PROBE_ID") ;;
       '<link_type>')      out+=("Related") ;;
+      '<tag>')            out+=("conformance-probe-tag") ;;
       '<wiql>')           out+=("SELECT [System.Id] FROM WorkItems") ;;
       *)
         echo "the contract declares argument '$token' for '$op', which this suite cannot synthesise" >&2
@@ -799,6 +800,93 @@ FIXTURE
   port_run delete_item "$id" --destroy
   [ "$status" -eq 0 ]
   [ "$(jq -r --arg id "$id" '.items[$id] // "gone"' "$MOCK_BOARD_STATE")" = "gone" ]
+}
+
+# conformance_seed_tagged <tags> — a ready Story carrying exactly <tags> (comma
+# list); echoes its id.
+conformance_seed_tagged() {
+  env BOARD_PLATFORM=mock bash "$PORT" create_item "Agent Enabled User Story" \
+    "conformance tagged" --field State=New --field "Tags=$1"
+}
+
+@test "REQ-509: remove_tag reports success only when that one tag is gone and every other tag remains (AB#989)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  # Neighbours that contain the tag, or that it contains, are other tags.
+  local id; id="$(conformance_seed_tagged "agent-ready,keep-me,Drop-Me,drop-me-v2,drop,xdrop-me")"
+  local other; other="$(conformance_seed_tagged "drop-me,untouched")"
+
+  # Matched ignoring ASCII case, as the platforms compare tag names.
+  port_run remove_tag "$id" drop-me
+  [ "$status" -eq 0 ] || { echo "remove_tag exited $status: $output"; return 1; }
+  [ "$(jq -c --arg id "$id" '.items[$id].tags' "$MOCK_BOARD_STATE")" = '["agent-ready","keep-me","drop-me-v2","drop","xdrop-me"]' ] \
+    || { echo "remove_tag removed more or less than the one tag: $(jq -c --arg id "$id" '.items[$id].tags' "$MOCK_BOARD_STATE")"; return 1; }
+  # Another item carrying the same tag is not touched.
+  [ "$(jq -c --arg id "$other" '.items[$id].tags' "$MOCK_BOARD_STATE")" = '["drop-me","untouched"]' ]
+}
+
+@test "REQ-509: remove_tag of a tag the item does not carry is DECLINED and changes nothing (AB#989)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local id; id="$(conformance_seed_tagged "agent-ready,keep-me")"
+  local before; before="$(cat "$MOCK_BOARD_STATE")"
+
+  port_run remove_tag "$id" not-there
+  [ "$status" -eq 1 ] || { echo "removing an absent tag exited $status, not 1 (DECLINED): $output"; return 1; }
+  # A substring or superstring of a tag on the item is not that tag.
+  port_run remove_tag "$id" agent
+  [ "$status" -eq 1 ] || { echo "removing a substring of a tag exited $status, not 1 (DECLINED): $output"; return 1; }
+  port_run remove_tag "$id" keep-me-too
+  [ "$status" -eq 1 ] || { echo "removing a superstring of a tag exited $status, not 1 (DECLINED): $output"; return 1; }
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ] || { echo "a DECLINED remove_tag changed the board"; return 1; }
+
+  # A missing item is DECLINED too; a value that is not one tag name is FAILED.
+  port_run remove_tag 999999 agent-ready
+  [ "$status" -eq 1 ]
+  port_run remove_tag "$id" "agent-ready,keep-me"
+  [ "$status" -eq 3 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
+@test "REQ-509: unlink_items removes exactly the named link and no other (AB#989)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local a b c
+  a="$(conformance_seed_story)"; b="$(conformance_seed_story)"; c="$(conformance_seed_story)"
+  port_run link_items "$a" "$b" Parent;  [ "$status" -eq 0 ]
+  port_run link_items "$a" "$b" Related; [ "$status" -eq 0 ]
+  port_run link_items "$a" "$c" Related; [ "$status" -eq 0 ]
+
+  # Related is symmetric: naming it from the other end names the same link.
+  port_run unlink_items "$b" "$a" Related
+  [ "$status" -eq 0 ] || { echo "unlink_items exited $status: $output"; return 1; }
+  [ "$(jq -c '[.relations[] | [.from, .to, .type]] | sort' "$MOCK_BOARD_STATE")" = \
+    "$(jq -nc --argjson a "$a" --argjson b "$b" --argjson c "$c" '[[$a,$b,"Parent"],[$a,$c,"Related"]] | sort')" ] \
+    || { echo "unlink removed more or less than the named link: $(jq -c .relations "$MOCK_BOARD_STATE")"; return 1; }
+
+  port_run unlink_items "$a" "$b" parent
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.relations[] | [.from, .to, .type]]' "$MOCK_BOARD_STATE")" = \
+    "$(jq -nc --argjson a "$a" --argjson c "$c" '[[$a,$c,"Related"]]')" ]
+}
+
+@test "REQ-509: unlink_items of a link that does not exist is DECLINED and changes nothing (AB#989)" {
+  conformance_requires_lane
+  conformance_requires_reference
+  local a b
+  a="$(conformance_seed_story)"; b="$(conformance_seed_story)"
+  port_run link_items "$a" "$b" Related; [ "$status" -eq 0 ]
+  local before; before="$(cat "$MOCK_BOARD_STATE")"
+
+  # Same pair, other type; and the Parent direction reversed.
+  port_run unlink_items "$a" "$b" Parent
+  [ "$status" -eq 1 ] || { echo "unlinking a missing link exited $status, not 1 (DECLINED): $output"; return 1; }
+  port_run unlink_items 999999 "$a" Related
+  [ "$status" -eq 1 ]
+  # A link type the contract does not unlink is FAILED, not DECLINED.
+  port_run unlink_items "$a" "$b" Satisfies
+  [ "$status" -eq 3 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ] || { echo "a non-PERFORMED unlink_items changed the board"; return 1; }
 }
 
 @test "REQ-509: get_comments reads back what add_comment wrote, and sanitizes untrusted text (AB#628)" {

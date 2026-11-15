@@ -2,14 +2,14 @@
 # azuredevops.sh — Azure DevOps board platform adapter for verification recording.
 #
 # @port-adapter: azuredevops
-# @port-contract: 1.0.0
+# @port-contract: 1.1.0
 # @auth-capability: federated
 # @auth-least-authority: Work Items read & write on the configured Azure DevOps project; no repository, build, release or service-connection scope
 # @auth-fallback-var: AZURE_DEVOPS_EXT_PAT
 # @failure-vocabulary: legacy-exit2
 #
 # The block above is this adapter's machine-readable declaration against
-# contract 1.0.0 (docs/board-port.md). It is what identifies this file as an
+# contract 1.1.0 (docs/board-port.md). It is what identifies this file as an
 # adapter to the conformance suite and to validate-config.sh, and it is read
 # WITHOUT sourcing — asking an adapter what authority it provides must not
 # require executing it. `legacy-exit2` records that this adapter predates the
@@ -62,6 +62,13 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # 
 # it ever reaches the operator's terminal.
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"
+
+# Every RETURN trap in this adapter clears itself: trap '…; trap - RETURN' RETURN.
+# bash keeps a RETURN trap set after the function that set it returns, so a
+# plain one runs again as each calling function returns — and its
+# "${response_file:-}" then names the CALLER's variable of that name, deleting
+# the caller's file, and it replaces the caller's own RETURN trap (AB#989).
+# Self-clearing, it runs once, in its own function, on bash 3.2 and 5.
 
 # _resolve_auth — resolve authentication header (once per run)
 # Returns: sets _AZDO_AUTH_HEADER to either "Authorization: Bearer <token>", "PAT", or "DRY-RUN"
@@ -319,7 +326,7 @@ http_patch() {
   # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: $context: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
@@ -463,7 +470,7 @@ record_verification() {
   local relations_url="${azdo_base_url}/wit/workitems/${req_work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local relations_file
   relations_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-relations-file.XXXXXX")"
-  trap 'rm -f "${relations_file:-}"' RETURN
+  trap 'rm -f "${relations_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$relations_url" "$relations_file" "requirement $req_id lookup" || rc=$?
@@ -589,7 +596,7 @@ record_verification() {
   local rd_relations_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local rd_relations_file
   rd_relations_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-rd-relations-file.XXXXXX")"
-  trap 'rm -f "${rd_relations_file:-}"' RETURN
+  trap 'rm -f "${rd_relations_file:-}"; trap - RETURN' RETURN
 
   rc=0
   http_get "$rd_relations_url" "$rd_relations_file" "RD $rd_id relations lookup" || rc=$?
@@ -823,7 +830,7 @@ _adapter_create_item() {
   # assignment would exit 1, which reads as a benign DECLINED skip.
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: create_item: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   # curl's own exit status (as opposed to the HTTP status captured via -w)
   # must be checked explicitly: under `set -e`, an unguarded failing command
@@ -988,7 +995,8 @@ _adapter_link_items() {
 
   # Map port link types to AzDO relationship types
   local rel_type
-  case "${link_type,,}" in
+  # Lowercase via tr, not ${var,,}: bash 3.2 has no case expansion (AB#989).
+  case "$(printf '%s' "$link_type" | tr '[:upper:]' '[:lower:]')" in
     parent)
       rel_type="System.LinkTypes.Hierarchy-Forward"
       ;;
@@ -996,7 +1004,7 @@ _adapter_link_items() {
       rel_type="System.LinkTypes.Related"
       ;;
     *)
-      echo "Error: Unsupported link type: $link_type" >&2
+      echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$link_type")")" >&2
       return 2
       ;;
   esac
@@ -1114,7 +1122,7 @@ _adapter_query_ready() {
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" \
     || { echo "  ERROR: query_ready: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_post "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}" \
@@ -1299,7 +1307,7 @@ _adapter_query_stale_claims() {
   # query_ready's WIQL has no date/time comparison so it doesn't need this.
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_post "${azdo_base_url}/wit/wiql?timePrecision=true&api-version=${AZDO_API_VERSION}" \
@@ -1341,7 +1349,7 @@ _adapter_claim_item() {
 
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$get_url" "$response_file" "read work item $work_item_id for claim" || rc=$?
@@ -1373,7 +1381,7 @@ _adapter_claim_item() {
 
   local claim_response_file
   claim_response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-claim-response-file.XXXXXX")"
-  trap 'rm -f "${claim_response_file:-}"' RETURN
+  trap 'rm -f "${claim_response_file:-}"; trap - RETURN' RETURN
 
   # curl's own exit status is checked explicitly — see http_get above
   # (AB#542 closed the prior silent-exit gap at this site). PAT basic auth
@@ -1467,7 +1475,7 @@ _adapter_query() {
 
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_post "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}" \
@@ -1498,7 +1506,7 @@ _adapter_get_item() {
 
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$get_url" "$response_file" "get work item $work_item_id" || rc=$?
@@ -1529,7 +1537,7 @@ _adapter_get_relations() {
   # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: get relations for $work_item_id: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$get_url" "$response_file" "get relations for $work_item_id" || rc=$?
@@ -1598,7 +1606,7 @@ _adapter_list_items() {
   # `{}`, a missing .value or a short one would otherwise read as fewer items.
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local f acc rc2 chunk batch_url want
-  f="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; acc="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${f:-}" "${acc:-}"' RETURN
+  f="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; acc="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${f:-}" "${acc:-}"; trap - RETURN' RETURN
   for chunk in "${chunk_list[@]}"; do
     batch_url="${azdo_base_url}/wit/workitems?ids=${chunk}&fields=System.Id,System.Title,System.State&api-version=${AZDO_API_VERSION}"
     rc2=0
@@ -1644,7 +1652,7 @@ _adapter_delete_item() {
   local del_url="${azdo_base_url}/wit/workitems/${id}?api-version=${AZDO_API_VERSION}"
   [ -n "$destroy" ] && del_url="${del_url}&destroy=true"
 
-  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"' RETURN
+  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
     # PAT basic auth — credential goes to curl via stdin (-K -), never argv
@@ -1690,7 +1698,7 @@ _adapter_add_comment() {
   local payload
   payload="$(jq -n --arg t "$text" '{text: $t}')"
 
-  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"' RETURN
+  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
   http_post "$comment_url" "application/json" "$payload" "$response_file" "add comment to work item $work_item_id"
 }
 
@@ -1710,7 +1718,7 @@ _adapter_get_comments() {
 
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local url="${azdo_base_url}/wit/workItems/${work_item_id}/comments?api-version=7.1-preview.3"
-  local rf; rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${rf:-}"' RETURN
+  local rf; rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${rf:-}"; trap - RETURN' RETURN
   local rc=0
   http_get "$url" "$rf" "get comments for work item $work_item_id" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
@@ -1738,3 +1746,238 @@ _adapter_get_comments() {
   done
   printf '%s\n' "$out"
 }
+
+# _AZDO_INVISIBLE_CHARS — the invisible and bidi formatting characters (U+061C ALM,
+# U+200B-200F zero-width and LRM/RLM, U+202A-202E embeddings and overrides,
+# U+2066-2069 isolates) as UTF-8 byte strings. sanitize_untrusted_text leaves
+# them in place, and they can reorder or hide what an operator reads (AB#989).
+_AZDO_INVISIBLE_CHARS=(
+  $'\xd8\x9c' $'\xe2\x80\x8b' $'\xe2\x80\x8c' $'\xe2\x80\x8d' $'\xe2\x80\x8e' $'\xe2\x80\x8f'
+  $'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae'
+  $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9'
+)
+
+# _azdo_shown <text> — <text> as it is safe to echo: sanitize_untrusted_text,
+# then every character in _AZDO_INVISIBLE_CHARS replaced by '?'. Byte-wise
+# (LC_ALL=C in a subshell body), so the result does not depend on the
+# caller's locale and the caller's locale is untouched.
+_azdo_shown() (
+  export LC_ALL=C
+  local out s
+  out="$(sanitize_untrusted_text "${1-}")"
+  for s in "${_AZDO_INVISIBLE_CHARS[@]}"; do out="${out//"$s"/?}"; done
+  printf '%s' "$out"
+)
+
+# _azdo_quoted <text> — <text> as one JSON string ("a'b", with a '"' or '\' in
+# it escaped), the one form every message shows a caller's tag or link type in:
+# a quote character inside the value cannot end it early and make the rest of
+# the line read as the adapter's own words (AB#989). Quote only text that is
+# already terminal-inert — an accepted tag, or the _azdo_shown form of one.
+_azdo_quoted() {
+  jq -nr --arg t "${1-}" '$t | @json'
+}
+
+# _azdo_check_tag <operation> <tag> — a tag is one non-empty name: no ';' (the
+# separator of System.Tags) or ',', no control character, no leading or
+# trailing whitespace (Azure DevOps trims those, so the name would not be the
+# one asked for). An accepted tag is echoed as it is, so it must also be
+# terminal-inert already (AB#738): _azdo_shown must leave it unchanged — nothing
+# sanitize_untrusted_text would rewrite (C0/C1 controls, DEL, NEL, U+2028/2029,
+# a run of whitespace) and no character in _AZDO_INVISIBLE_CHARS. Anything else
+# is FAILED (2) before any request, and is shown only through _azdo_shown.
+_azdo_check_tag() (
+  local LC_ALL=C   # bash's own pattern matching, on bytes; _shown sets its own
+  local tag="${2-}"
+  case "$tag" in
+    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*) ;;
+    *) [ "$(_azdo_shown "$tag")" = "$tag" ] && return 0 ;;
+  esac
+  echo "  ERROR: $1 — $(_azdo_quoted "$(_azdo_shown "$tag")") is not one tag name (empty, a separator, a control, invisible or bidi character, or surrounding or repeated whitespace); refusing before any request" >&2
+  return 2
+)
+
+# _azdo_canon_id <digits> — the id without leading zeros ("09" -> "9", "0" ->
+# "0"), so an id is compared as the number it names. Textual, not $((10#…)):
+# a long digit string must not wrap to a different id. Call it only on an id
+# _require_numeric_id has accepted.
+_azdo_canon_id() {
+  local id="${1#"${1%%[!0]*}"}"
+  printf '%s' "${id:-0}"
+}
+
+# _adapter_remove_tag <id> <tag> — remove one tag and keep every other tag
+# (AB#989). Reads the item with its revision, drops the tag from System.Tags
+# (matched ignoring ASCII case, as Azure DevOps compares tags), and writes the
+# rest back in ONE PATCH that opens with `test /rev`: if the item changed after
+# it was read, the write fails rather than overwrite that change.
+# Exit: 0 removed, 1 skip (item not found, or the tag is not on it), 2 error
+# (FAILED, legacy-exit2 — a stale revision included).
+# A subshell body, so its temp-file cleanup is an EXIT trap of its own and runs
+# on every path, set -e exits included (the _azdo_order_by_rank pattern).
+_adapter_remove_tag() (
+  _require_numeric_id "${1-}" "remove_tag" || return 2
+  if [ $# -lt 2 ]; then
+    echo "  ERROR: remove_tag requires <id> <tag>" >&2
+    return 2
+  fi
+  _azdo_check_tag "remove_tag" "$2" || return 2
+  _check_config || return 2
+  local work_item_id tag="$2"
+  work_item_id="$(_azdo_canon_id "$1")"
+
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would remove tag $(_azdo_quoted "$tag") from work item $work_item_id"
+    return 0
+  fi
+
+  local item_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis/wit/workitems/${work_item_id}?api-version=${AZDO_API_VERSION}"
+  local rf
+  rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo-remove-tag.XXXXXX")" \
+    || { echo "  ERROR: remove_tag: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${rf:-}"' EXIT
+
+  local rc=0
+  http_get "$item_url" "$rf" "read work item $work_item_id for remove_tag" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  # Exactly one work item with an integer revision and a string (or absent)
+  # System.Tags, or nothing is written. The patch is built here, from the same
+  # parse, so the revision tested is the one the tag list was read at.
+  # System.History is an HTML field and the tag is caller (and board) text, so
+  # it goes in HTML-escaped; RUNNER_ID is the operator's own, as in every other
+  # History entry this adapter writes.
+  local plan
+  if ! plan="$(jq -s -c --arg t "$tag" --arg h "${RUNNER_ID}" '
+      if length == 1 and (.[0] | type == "object")
+         and (.[0].rev | type == "number" and . == floor and . >= 1)
+         and ((.[0].fields["System.Tags"] // "") | type == "string")
+      then .[0]
+      else error("not a work item with a revision and a tag list") end
+      | .rev as $rev
+      | ((.fields["System.Tags"] // "") | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $tags
+      | ($t | ascii_downcase) as $lt
+      | { present: any($tags[]; ascii_downcase == $lt),
+          rev: $rev,
+          patch: [ {op: "test", path: "/rev", value: $rev},
+                   {op: "replace", path: "/fields/System.Tags",
+                    value: ($tags | map(select(ascii_downcase != $lt)) | join("; "))},
+                   {op: "add", path: "/fields/System.History",
+                    value: ("Tag '"'"'" + ($t | @html) + "'"'"' removed by " + $h)} ] }' "$rf" 2>/dev/null)"; then
+    echo "  ERROR: remove_tag $work_item_id — the board's answer is not a work item with a revision and a tag list; refusing to write" >&2
+    return 2
+  fi
+  if [ "$(printf '%s' "$plan" | jq -r '.present')" != "true" ]; then
+    echo "  INFO: remove_tag $work_item_id — tag $(_azdo_quoted "$tag") is not on the item; nothing to remove" >&2
+    return 1
+  fi
+
+  rc=0
+  http_patch "$item_url" "$(printf '%s' "$plan" | jq -c '.patch')" "remove tag from work item $work_item_id" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    _azdo_write_not_done "remove_tag $work_item_id" "$(printf '%s' "$plan" | jq -r '.rev')"
+  fi
+  return "$rc"
+)
+
+# _azdo_write_not_done <what> <rev> — the diagnostic for a guarded PATCH that
+# exited 2. Exit 2 covers a refused `test /rev` (nothing was written) but also
+# a transport failure, a 5xx or an auth error, after which whether the write
+# landed is not known — so this says which case is which, and never that
+# nothing was written.
+_azdo_write_not_done() {
+  echo "  ERROR: $1 — the write did not report success (see the error above). If it was refused because the item changed after it was read (rev $2), nothing was overwritten; after a transport or server error its outcome is unknown. Read the item again before retrying." >&2
+}
+
+# _adapter_unlink_items <from_id> <to_id> <Parent|Related> — remove the one
+# link that link_items <from_id> <to_id> <type> makes (AB#989): the relation on
+# from_id whose rel is that type and whose target is to_id. Azure DevOps keeps
+# the reverse end itself, so removing it here removes both ends. One PATCH,
+# opening with `test /rev`, so a concurrent edit fails the write rather than
+# shift the relation index under it.
+# Exit: 0 removed, 1 skip (no such link, or from_id not found), 2 error
+# (FAILED, legacy-exit2 — a stale revision included).
+# A subshell body for the same reason as _adapter_remove_tag.
+_adapter_unlink_items() (
+  _require_numeric_id "${1-}" "unlink_items (from_id)" || return 2
+  _require_numeric_id "${2-}" "unlink_items (to_id)" || return 2
+  if [ $# -lt 3 ]; then
+    echo "  ERROR: unlink_items requires <from_id> <to_id> <link_type>" >&2
+    return 2
+  fi
+  # Ids without leading zeros: to_id is matched against the end of a relation
+  # URL, where "09" would never match ".../9".
+  local from_id to_id link_type rel_type
+  from_id="$(_azdo_canon_id "$1")"
+  to_id="$(_azdo_canon_id "$2")"
+  # Lowercase via tr, not ${var,,}: bash 3.2 (stock macOS) has no case
+  # expansion, and a "bad substitution" there exits 1, which reads as DECLINED.
+  case "$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')" in
+    parent)  link_type=Parent;  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
+    related) link_type=Related; rel_type="System.LinkTypes.Related" ;;
+    *)
+      echo "  ERROR: unlink_items — unknown link type $(_azdo_quoted "$(_azdo_shown "$3")") (Parent|Related)" >&2
+      return 2 ;;
+  esac
+  _check_config || return 2
+
+  if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
+    echo "  [DRY-RUN] Would unlink work items:"
+    echo "    From: $from_id"
+    echo "    To: $to_id"
+    echo "    Type: $link_type ($rel_type)"
+    return 0
+  fi
+
+  local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
+  local rf
+  rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo-unlink.XXXXXX")" \
+    || { echo "  ERROR: unlink_items: cannot allocate temp file" >&2; return 2; }
+  trap 'rm -f "${rf:-}"' EXIT
+
+  local rc=0
+  http_get "${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}&\$expand=relations" \
+    "$rf" "read work item $from_id for unlink_items" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+
+  # Exactly one work item with an integer revision and a relation array (or
+  # none), or nothing is written. The target is matched as link_items matches
+  # it: trailing /_apis/wit/workitems/<id>, ignoring case. Every matching index
+  # is removed, highest first, so an earlier removal cannot shift a later one.
+  # The History text (an HTML field) carries only the two canonical ids, the
+  # canonical type name and RUNNER_ID — no caller spelling.
+  local plan
+  if ! plan="$(jq -s -c --arg rel "$rel_type" --arg id "$to_id" \
+      --arg h "Link ${from_id} -> ${to_id} (${link_type}) removed by ${RUNNER_ID}" '
+      if length == 1 and (.[0] | type == "object")
+         and (.[0].rev | type == "number" and . == floor and . >= 1)
+         and ((.[0].relations // []) | type == "array")
+      then .[0]
+      else error("not a work item with a revision and a relation array") end
+      | .rev as $rev
+      | [ (.relations // []) | to_entries[]
+          | select(.value.rel == $rel
+                   and ((.value.url // "") | type == "string")
+                   and ((.value.url // "") | ascii_downcase | endswith("/_apis/wit/workitems/" + $id)))
+          | .key ] as $idx
+      | { present: ($idx | length > 0),
+          rev: $rev,
+          patch: ( [ {op: "test", path: "/rev", value: $rev} ]
+                   + ($idx | sort | reverse | map({op: "remove", path: "/relations/\(.)"}))
+                   + [ {op: "add", path: "/fields/System.History", value: $h} ] ) }' "$rf" 2>/dev/null)"; then
+    echo "  ERROR: unlink_items $from_id -> $to_id — the board's answer is not a work item with a revision and a relation array; refusing to write" >&2
+    return 2
+  fi
+  if [ "$(printf '%s' "$plan" | jq -r '.present')" != "true" ]; then
+    echo "  INFO: unlink_items — no $link_type link $from_id -> $to_id; nothing to remove" >&2
+    return 1
+  fi
+
+  rc=0
+  http_patch "${azdo_base_url}/wit/workitems/${from_id}?api-version=${AZDO_API_VERSION}" \
+    "$(printf '%s' "$plan" | jq -c '.patch')" "unlink work items $from_id -> $to_id" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    _azdo_write_not_done "unlink_items $from_id -> $to_id" "$(printf '%s' "$plan" | jq -r '.rev')"
+  fi
+  return "$rc"
+)

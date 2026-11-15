@@ -16,7 +16,7 @@ adapter clauses of REQ-524 (authority resolved at runtime from ambient identity)
 
 ## Contract version
 
-Contract version: 1.0.0
+Contract version: 1.1.0
 
 The version is a property of *this document*: the operation set, the argument
 shapes, the outcome vocabulary and the configuration contract below. A change to
@@ -328,12 +328,15 @@ matching `### <operation>` section, and the set must equal the dispatcher's
 | `delete_item` | `<id> [--destroy]` | *(none)* | the item is retired (reversibly) or destroyed (irreversibly) |
 | `add_comment` | `<id> <text>` | *(none)* | the comment is on the item's discussion |
 | `get_comments` | `<id>` | JSON array of `{text,author,date}` | the array is the item's discussion comments, comment text sanitized |
+| `remove_tag` | `<id> <tag>` | *(none)* | the tag is no longer on the item, and every other tag still is |
+| `unlink_items` | `<from_id> <to_id> <link_type>` | *(none)* | the named relationship no longer exists, and every other one still does |
 
 <!-- contract:operations:end -->
 
-Thirteen operations: the eleven named when this contract was commissioned, plus
-`add_comment` (the adapter-defect fixes, AB#517) and its read mirror `get_comments`
-(AB#628). The set is not "eleven plus special cases" — it is thirteen, and the
+Fifteen operations: the eleven named when this contract was commissioned, plus
+`add_comment` (the adapter-defect fixes, AB#517), its read mirror `get_comments`
+(AB#628), and the two removals `remove_tag` and `unlink_items` (AB#989, contract
+1.1.0). The set is not "eleven plus special cases" — it is fifteen, and the
 conformance suite makes no distinction between them.
 
 ### create_item
@@ -465,7 +468,9 @@ would otherwise reject the duplicate relation.
     duplicate rejection then makes the call FAILED. It never wrongly reports
     PERFORMED.
 - **`mock`** treats Related as symmetric, and treats `Parent(a,b)` and
-  `Child(b,a)` as the same link.
+  `Child(b,a)` as the same link. It matches `link_type` ignoring case, as the
+  live adapters do and as `unlink_items` does, and stores the canonical
+  spelling.
 - **`github`** is not idempotent: a repeated Related adds another cross-reference
   comment. A repeated Satisfies, though, is already deduplicated.
 
@@ -692,6 +697,113 @@ through `sanitize_untrusted_text` before it is returned. `author` and `date` are
 - **Azure DevOps** — the work-item comments REST API (`api-version=7.1-preview.3`).
 - **GitHub** — `gh issue view --json comments`.
 - **mock** — read from the item's `comments` array.
+
+### remove_tag
+
+Remove one tag from a work item and leave every other tag as it was (AB#989).
+The mirror of setting `--field Tags=…` on create or update, for the case where a
+caller must take one tag off without knowing or rewriting the rest — for
+example, the readiness marker.
+
+```sh
+remove_tag <id> <tag>
+# tag — one tag name, matched ignoring ASCII case
+#
+# 0 PERFORMED (removed) · 1 DECLINED (the tag is not on the item, or the item
+#   is not found) · 2 UNSUPPORTED · 3 FAILED
+```
+
+A tag that is not on the item is DECLINED, and nothing is written. A `<tag>`
+that is not one tag name — empty, containing `,` or `;` (the separators of a
+tag list), a control character, or leading or trailing whitespace — is FAILED
+before any request. So is a `<tag>` that is not already terminal-inert, because
+an adapter echoes an accepted tag as it is: one that `sanitize_untrusted_text`
+would rewrite (C0 or C1 controls, DEL, NEL, U+2028/U+2029, a run of
+whitespace), or one carrying an invisible or bidi formatting character
+(U+061C, U+200B–U+200F, U+202A–U+202E, U+2066–U+2069). The check is on bytes,
+whatever the caller's locale. Every message shows the tag as one JSON string
+(`"agent-ready"`, with a `"` or `\` in it escaped), so a quote inside the tag
+cannot end it early and make the rest of the line read as the adapter's own
+words; a refused tag is shown the same way, with the characters above
+replaced by `?`. A link type `unlink_items` does not know is shown in the same
+form. `<id>` is a plain integer; leading zeros are ignored (`09` names item 9),
+on `unlink_items` too.
+
+- **Azure DevOps** — reads the item with its revision, splits `System.Tags` on
+  `;`, drops every tag equal to `<tag>` ignoring ASCII case, and writes the rest
+  in one PATCH: `test /rev`, `replace /fields/System.Tags`, and a
+  `System.History` entry naming the runner (the tag name in it is
+  HTML-escaped: `System.History` is an HTML field). If the item changed after
+  it was read, the `test` fails the write: FAILED (exit `2` on this
+  `legacy-exit2` adapter), and the concurrent change is not overwritten. A
+  transport or server error on the write is FAILED too, but then whether the
+  write landed is unknown, and the diagnostic says so. A read that is not
+  one work item with an integer `rev` and a string (or absent) `System.Tags` is
+  FAILED, with nothing written. With no credential it announces a `DRY-RUN`
+  and exits `0`.
+- **GitHub** — removes the label (`gh issue edit --remove-label`) under the
+  spelling the issue carries. GitHub caps an issue at 100 labels, so one read
+  is the whole set. Best-effort, like every write on this adapter: GitHub has
+  no conditional write. `gh` parses the `--remove-label` value as one CSV
+  record, so a `<tag>` containing `"` is FAILED before any call, as `,` is. A
+  missing issue is DECLINED (GitHub's `NOT_FOUND`); an answer that succeeds
+  but carries no issue object is FAILED, never "not found".
+- **mock** — removes the tag from the item's `tags` array under the board
+  lock.
+
+### unlink_items
+
+Remove one relationship between two work items: the mirror of `link_items`
+(AB#989). The same `<from_id> <to_id> <link_type>` names the same link, and no
+other link between the two items is touched.
+
+```sh
+unlink_items <from_id> <to_id> <link_type>
+# link_type — Parent  (from is parent of to)
+#             Related (bidirectional)
+#             matched ignoring case
+#
+# 0 PERFORMED (removed) · 1 DECLINED (no such link, or an end not found)
+# 2 UNSUPPORTED · 3 FAILED
+```
+
+Any other `link_type` (`Child`, `Satisfies`, …) is FAILED: unlinking it is not
+part of the contract. A link that does not exist is DECLINED, and nothing is
+written.
+
+| Platform | `Parent` | `Related` |
+|---|---|---|
+| `azuredevops` | supported | supported |
+| `github` | supported (sub-issue removal) | **UNSUPPORTED** (exit `2`) |
+| `mock` | supported | supported |
+
+GitHub's `Related` UNSUPPORTED falls under the registered `legacy-exit2`
+deviation (see *Known deviations*): on that adapter FAILED is exit `2`
+too, so the exit code alone does not tell "the platform cannot" from "the call
+failed". Only stderr does — an `UNSUPPORTED:` line for the first, `ERROR:` for
+the second. A caller that cannot read stderr treats every non-zero exit as
+"not removed".
+
+- **Azure DevOps** — reads `from_id`'s relations with its revision, finds the
+  relation whose `rel` is the type (`System.LinkTypes.Hierarchy-Forward` or
+  `System.LinkTypes.Related`) and whose target is `to_id` (matched as
+  `link_items` matches it), and removes it in one PATCH: `test /rev`,
+  `remove /relations/<index>`, and a `System.History` entry. Azure DevOps keeps
+  the reverse end itself, so both ends go. A stale revision is FAILED (exit `2`)
+  and nothing is overwritten. A read that is not one work item with an integer
+  `rev` and a relation array (or none) is FAILED, with nothing written. Ids
+  must be plain integers. Every relation that matches is removed, highest
+  index first. The `System.History` entry carries only the two ids, the
+  canonical type name and the runner. With no credential it announces a
+  `DRY-RUN`.
+- **GitHub** — `Parent` removes the native sub-issue relation (`removeSubIssue`)
+  when `to_id`'s parent is `from_id` in the configured repository. `Related`
+  is UNSUPPORTED: `link_items` records it as a cross-reference comment, and a
+  comment is not a link that can be removed. The caller decides whether to
+  proceed without it. An answer that succeeds but carries no issue object is
+  FAILED, never "no link".
+- **mock** — removes the relation under the board lock. Related is symmetric,
+  and `Parent(a,b)` is the same link as `Child(b,a)`, as in `link_items`.
 
 ---
 
@@ -944,4 +1056,4 @@ guard.
 
 `record_verification` (used by `scripts/record-verification.sh`) is a
 specialized update operation. It remains in the Azure DevOps adapter and is not
-part of the port's operation set at contract 1.0.0.
+part of the port's operation set at contract 1.1.0.

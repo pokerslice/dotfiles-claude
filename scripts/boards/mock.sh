@@ -2,7 +2,7 @@
 # mock.sh — reference board adapter. File-backed, offline, credential-free.
 #
 # @port-adapter: mock
-# @port-contract: 1.0.0
+# @port-contract: 1.1.0
 # @auth-capability: user-session
 # @auth-least-authority: write access to $MOCK_BOARD_STATE (default .claude/mock-board.json) and nothing else; makes no network call
 # @auth-fallback-var: none
@@ -42,6 +42,13 @@ fi
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # durable RUNNER_ID (AB#595)
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"   # get_comments sanitizes untrusted comment prose (AB#628)
+
+# Every RETURN trap in this adapter clears itself: trap '…; trap - RETURN' RETURN.
+# bash keeps a RETURN trap set after the function that set it returns, so a
+# plain one runs again as each calling function returns, and it replaces the
+# caller's own RETURN trap (AB#989). _mock_unlock is idempotent, but the
+# caller's trap is still lost. Self-clearing, it runs once, in its own
+# function, on bash 3.2 and 5.
 
 # Resolve the state path once: $MOCK_BOARD_STATE, else .claude/mock-board.json
 # at the git toplevel, else in the working directory.
@@ -764,7 +771,7 @@ _adapter_create_item() {
   # Live: the id this item gets is decided from the same snapshot that is
   # written back, so two concurrent creates cannot be handed the same one.
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   state="$(_mock_read)" || return 3
   _mock_check_type "$state" "$wit" || return 3
   id="$(printf '%s' "$state" | jq -r '.nextId')"
@@ -832,7 +839,7 @@ _adapter_update_item() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: update_item $id — not found, skipping" >&2
@@ -864,9 +871,14 @@ _adapter_link_items() {
     echo "  ERROR: link_items requires <from_id> <to_id> <link_type>" >&2
     return 3
   fi
-  case "$type" in
-    Parent|Child|Related|Satisfies) ;;
-    *) echo "  ERROR: unknown link type '$type' (Parent|Child|Related|Satisfies)" >&2; return 3 ;;
+  # Matched ignoring case, as the live adapters and unlink_items match it, and
+  # stored under its canonical spelling (AB#989).
+  case "$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')" in
+    parent)    type=Parent ;;
+    child)     type=Child ;;
+    related)   type=Related ;;
+    satisfies) type=Satisfies ;;
+    *) echo "  ERROR: unknown link type $(_mock_quoted "$(_mock_shown "$type")") (Parent|Child|Related|Satisfies)" >&2; return 3 ;;
   esac
 
   if _mock_is_dry_run; then
@@ -875,7 +887,7 @@ _adapter_link_items() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   local missing=""
   printf '%s' "$state" | jq -e --arg id "$from" '.items[$id] != null' >/dev/null || missing="$from"
@@ -975,7 +987,7 @@ _adapter_claim_item() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: claim_item $id — not found, skipping" >&2
@@ -1094,7 +1106,7 @@ _adapter_delete_item() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: delete_item $id — not found, skipping" >&2
@@ -1129,7 +1141,7 @@ _adapter_add_comment() {
   # WHOLE board, so an unlocked read would let a concurrent write to a
   # different item be overwritten by this one's stale copy of it.
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: add_comment $id — not found, skipping" >&2
@@ -1170,4 +1182,204 @@ _adapter_get_comments() {
     i=$((i + 1))
   done
   printf '%s\n' "$out"
+}
+
+# _MOCK_INVISIBLE_CHARS — the invisible and bidi formatting characters (U+061C ALM,
+# U+200B-200F zero-width and LRM/RLM, U+202A-202E embeddings and overrides,
+# U+2066-2069 isolates) as UTF-8 byte strings. sanitize_untrusted_text leaves
+# them in place, and they can reorder or hide what an operator reads (AB#989).
+_MOCK_INVISIBLE_CHARS=(
+  $'\xd8\x9c' $'\xe2\x80\x8b' $'\xe2\x80\x8c' $'\xe2\x80\x8d' $'\xe2\x80\x8e' $'\xe2\x80\x8f'
+  $'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae'
+  $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9'
+)
+
+# _mock_shown <text> — <text> as it is safe to echo: sanitize_untrusted_text,
+# then every character in _MOCK_INVISIBLE_CHARS replaced by '?'. Byte-wise
+# (LC_ALL=C in a subshell body), so the result does not depend on the
+# caller's locale and the caller's locale is untouched.
+_mock_shown() (
+  export LC_ALL=C
+  local out s
+  out="$(sanitize_untrusted_text "${1-}")"
+  for s in "${_MOCK_INVISIBLE_CHARS[@]}"; do out="${out//"$s"/?}"; done
+  printf '%s' "$out"
+)
+
+# _mock_quoted <text> — <text> as one JSON string ("a'b", with a '"' or '\' in
+# it escaped), the one form every message shows a caller's tag, link type or
+# refused id in: a quote character inside the value cannot end it early and
+# make the rest of the line read as the adapter's own words (AB#989). Quote
+# only text that is already terminal-inert — an accepted tag, or the
+# _mock_shown form of a value.
+_mock_quoted() {
+  jq -nr --arg t "${1-}" '$t | @json'
+}
+
+# _mock_check_tag <operation> <tag> — a tag is one non-empty name: no comma or
+# semicolon (the separators every adapter's tag list uses, so a value carrying
+# one names several tags, not one), no control character, and no leading or
+# trailing whitespace (a board trims those, so the name would not be the one
+# asked for). An accepted tag is echoed as it is, so it must also be
+# terminal-inert already (AB#738): _mock_shown must leave it unchanged — nothing
+# sanitize_untrusted_text would rewrite (C0/C1 controls, DEL, NEL, U+2028/2029,
+# a run of whitespace) and no character in _MOCK_INVISIBLE_CHARS. Anything else
+# is FAILED (3), never cleaned up and used, and is shown only through
+# _mock_shown.
+_mock_check_tag() (
+  local LC_ALL=C   # bash's own pattern matching, on bytes; _shown sets its own
+  local op="$1" tag="$2"
+  case "$tag" in
+    ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*) ;;
+    *) [ "$(_mock_shown "$tag")" = "$tag" ] && return 0 ;;
+  esac
+  echo "  ERROR: $op — $(_mock_quoted "$(_mock_shown "$tag")") is not one tag name (empty, a separator, a control, invisible or bidi character, or surrounding or repeated whitespace)" >&2
+  return 3
+)
+
+# _mock_check_id <operation> <id> — an id for remove_tag / unlink_items is a
+# plain integer (digits only), as on the live adapters; anything else is FAILED
+# (3) before the board is read. On success prints the id without leading zeros
+# ("09" -> "9"): items are keyed by that spelling and relations hold numbers,
+# so both lookups must see the same id. Textual, so no digit string wraps.
+_mock_check_id() {
+  case "${2-}" in
+    ''|*[!0-9]*)
+      echo "  ERROR: $1 — work item id must be a plain integer (digits only), got $(_mock_quoted "$(_mock_shown "${2-}")")" >&2
+      return 3 ;;
+  esac
+  local id="${2#"${2%%[!0]*}"}"
+  printf '%s' "${id:-0}"
+}
+
+# _mock_jq_test <jq-args...> — run `jq -e` on the board state ($state, from the
+# caller) and tell its answers apart: 0 true, 1 false or null, 3 the program
+# errored (a malformed board). A bare `jq -e … || …` reads an error as "false",
+# which would turn a FAILED read into a DECLINED one.
+_mock_jq_test() {
+  local rc=0
+  printf '%s' "$state" | jq -e "$@" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) echo "  ERROR: the mock board state could not be evaluated (jq exit $rc)" >&2; return 3 ;;
+  esac
+}
+
+# _adapter_remove_tag <id> <tag> — drop one tag from an item and keep every
+# other tag. The name is matched ignoring ASCII case, as Azure DevOps and GitHub
+# compare tag and label names; every stored spelling of it goes.
+# 0 PERFORMED · 1 DECLINED (item not found, or the tag is not on it) · 3 FAILED.
+_adapter_remove_tag() {
+  if [ $# -lt 2 ]; then
+    echo "  ERROR: remove_tag requires <id> <tag>" >&2
+    return 3
+  fi
+  local id tag="$2" rc
+  id="$(_mock_check_id "remove_tag" "$1")" || return 3
+  _mock_check_tag "remove_tag" "$tag" || return 3
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would remove tag $(_mock_quoted "$tag") from $id"
+    return 0
+  fi
+
+  # The lock spans the read, the presence test and the write: the tag list is
+  # rewritten from this snapshot, so a concurrent change must not be lost.
+  _mock_lock || return 3
+  trap '_mock_unlock; trap - RETURN' RETURN
+  local state; state="$(_mock_read)" || return 3
+  rc=0
+  # shellcheck disable=SC2016  # a jq program: $id/$t are jq variables
+  _mock_jq_test --arg id "$id" '.items[$id] != null' || rc=$?
+  case "$rc" in
+    0) ;;
+    1) echo "  WARN: remove_tag $id — not found, skipping" >&2; return 1 ;;
+    *) return 3 ;;
+  esac
+  rc=0
+  # shellcheck disable=SC2016  # a jq program: $id/$t are jq variables
+  _mock_jq_test --arg id "$id" --arg t "$tag" '
+      ($t | ascii_downcase) as $t
+      | any((.items[$id].tags // [])[]; type == "string" and ascii_downcase == $t)' || rc=$?
+  case "$rc" in
+    0) ;;
+    1) echo "  INFO: remove_tag $id — tag $(_mock_quoted "$tag") is not on the item; nothing to remove" >&2; return 1 ;;
+    *) return 3 ;;
+  esac
+  local next
+  next="$(printf '%s' "$state" | jq -c --arg id "$id" --arg t "$tag" --arg now "$(_mock_now)" '
+    ($t | ascii_downcase) as $t
+    | .items[$id].tags = [ (.items[$id].tags // [])[] | select((type == "string" and ascii_downcase == $t) | not) ]
+    | .items[$id].changed = $now')" || return 3
+  _mock_write "$next"
+}
+
+# _adapter_unlink_items <from> <to> <Parent|Related> — remove the one link that
+# link_items <from> <to> <type> would have made, and nothing else. Related is
+# symmetric, and Parent(a,b) is the same link as Child(b,a), exactly as
+# link_items treats them. The type is matched ignoring case, as link_items
+# matches it.
+# 0 PERFORMED · 1 DECLINED (no such link, or either end missing) · 3 FAILED.
+_adapter_unlink_items() {
+  if [ $# -lt 3 ] || [ -z "${3:-}" ]; then
+    echo "  ERROR: unlink_items requires <from_id> <to_id> <link_type>" >&2
+    return 3
+  fi
+  local from to kind rc
+  from="$(_mock_check_id "unlink_items (from_id)" "$1")" || return 3
+  to="$(_mock_check_id "unlink_items (to_id)" "$2")" || return 3
+  case "$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')" in
+    parent)  kind=Parent ;;
+    related) kind=Related ;;
+    *) echo "  ERROR: unlink_items — unknown link type $(_mock_quoted "$(_mock_shown "$3")") (Parent|Related)" >&2; return 3 ;;
+  esac
+
+  if _mock_is_dry_run; then
+    echo "  [DRY-RUN] Would unlink $from -> $to ($kind)"
+    return 0
+  fi
+
+  _mock_lock || return 3
+  trap '_mock_unlock; trap - RETURN' RETURN
+  local state; state="$(_mock_read)" || return 3
+  local missing="" end
+  for end in "$from" "$to"; do
+    rc=0
+    # shellcheck disable=SC2016  # a jq program: $id/$t are jq variables
+    _mock_jq_test --arg id "$end" '.items[$id] != null' || rc=$?
+    case "$rc" in
+      0) ;;
+      1) missing="${missing:+$missing }$end" ;;
+      *) return 3 ;;
+    esac
+  done
+  if [ -n "$missing" ]; then
+    echo "  WARN: unlink_items — item(s) not found: $missing, skipping" >&2
+    return 1
+  fi
+
+  # The one rule for "this relation is the named link", shared by the test and
+  # the removal so they cannot disagree.
+  # shellcheck disable=SC2016  # a jq program: $a/$b/$k are jq bindings
+  local def_link='def is_link($a; $b; $k):
+      (.from == $a and .to == $b and .type == $k)
+      or ($k == "Related" and .type == "Related" and .from == $b and .to == $a)
+      or ($k == "Parent" and .type == "Child" and .from == $b and .to == $a);'
+  rc=0
+  # shellcheck disable=SC2016
+  _mock_jq_test --arg f "$from" --arg t "$to" --arg k "$kind" "$def_link"'
+      ($f|tonumber) as $a | ($t|tonumber) as $b
+      | any((.relations // [])[]; is_link($a; $b; $k))' || rc=$?
+  case "$rc" in
+    0) ;;
+    1) echo "  INFO: unlink_items — no $kind link $from -> $to; nothing to remove" >&2; return 1 ;;
+    *) return 3 ;;
+  esac
+  local next
+  # shellcheck disable=SC2016
+  next="$(printf '%s' "$state" | jq -c --arg f "$from" --arg t "$to" --arg k "$kind" "$def_link"'
+    ($f|tonumber) as $a | ($t|tonumber) as $b
+    | .relations = [ (.relations // [])[] | select(is_link($a; $b; $k) | not) ]')" || return 3
+  _mock_write "$next"
 }

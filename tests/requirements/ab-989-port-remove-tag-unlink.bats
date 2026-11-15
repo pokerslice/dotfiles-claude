@@ -1,0 +1,1062 @@
+#!/usr/bin/env bats
+# @verifies REQ-509
+#
+# AB#989 — the board port can remove ONE tag from an item (remove_tag) and ONE
+# link between two items (unlink_items), on every adapter, under the normative
+# contract (docs/board-port.md, contract 1.1.0).
+#
+#   remove_tag   <id> <tag>                          0 removed · 1 not on the item
+#   unlink_items <from_id> <to_id> <Parent|Related>  0 removed · 1 no such link
+#
+# Proven through:
+#   - the contract document and the dispatcher (the operations are declared,
+#     exposed, and an adapter that lacks one is UNSUPPORTED, exit 2);
+#   - mock (scripts/boards/mock.sh), the reference adapter, through port.sh,
+#     by inspecting the board file directly;
+#   - azuredevops, sourced, with curl stubbed on PATH as a request-recording
+#     stub (dummy PAT, AZDO_DISABLE_AAD=1): one PATCH that opens with
+#     `test /rev`, a stale revision is FAILED, and nothing is written when the
+#     tag or link is absent;
+#   - github, sourced, with gh stubbed on PATH: the label is removed under its
+#     own spelling, Parent removes the sub-issue, Related is UNSUPPORTED.
+#
+# Tests named "REQ-509: ..." demonstrate the contract's behavior; "AB989 ..."
+# tests are robustness coverage of the adapters' read-then-write paths.
+#
+# Hermetic: no network, no live board, no credential. Temp files live under
+# BATS_TEST_TMPDIR only.
+bats_require_minimum_version 1.5.0
+
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+PORT="${REPO_ROOT}/scripts/boards/port.sh"
+PROFILE="${REPO_ROOT}/scripts/boards/default-process.json"
+
+setup() {
+  cd "$REPO_ROOT" || exit 1
+  # Never inherit a developer's board selection, coordinates, profile or state.
+  unset AZDO_ORG AZDO_PROJECT AZDO_COMPONENT AZDO_COMPONENT_ID AZDO_READY_TAG
+  unset AZURE_DEVOPS_EXT_PAT BOARD_DRY_RUN BOARD_PROFILE BOARD_PLATFORM BOARD_CONFIG
+  unset GITHUB_OWNER GITHUB_REPO GITHUB_PROJECT_ID GH_TOKEN GITHUB_TOKEN
+  unset MOCK_BOARD_STATE CLAUDE_SESSION_ID
+  export RUNNER_ID=ab989-test-runner
+
+  WIT_STORY="$(jq -r '.workItemTypes.story' "$PROFILE")"
+  export MOCK_BOARD_STATE="${BATS_TEST_TMPDIR}/mock-board.json"
+  MOCK_CFG="${BATS_TEST_TMPDIR}/board-mock.env"
+  printf 'BOARD_PLATFORM=mock\n' >"$MOCK_CFG"
+}
+
+# --------------------------------------------------------------------------
+# contract and dispatcher
+# --------------------------------------------------------------------------
+
+@test "REQ-509: the contract declares remove_tag and unlink_items, each with its own section, at a version that says so" {
+  # shellcheck source=/dev/null
+  source scripts/boards/contract.sh
+  local ops; ops="$(board_contract_operations)"
+  grep -qx remove_tag <<<"$ops"
+  grep -qx unlink_items <<<"$ops"
+  [ "$(board_contract_operation_args remove_tag)" = "<id> <tag>" ]
+  [ "$(board_contract_operation_args unlink_items)" = "<from_id> <to_id> <link_type>" ]
+  grep -qE '^### remove_tag$' docs/board-port.md
+  grep -qE '^### unlink_items$' docs/board-port.md
+  # Adding operations is a minor change (the document's own rule): the contract
+  # is at 1.1 or later within major 1, and every adapter answers to it.
+  local v; v="$(board_contract_version)"
+  [ "${v%%.*}" = "1" ]
+  local minor="${v#*.}"; minor="${minor%%.*}"
+  [ "$minor" -ge 1 ] || { echo "contract $v still carries the version that lacked these operations"; return 1; }
+  local adapter declared dminor
+  while IFS= read -r adapter; do
+    declared="$(board_adapter_declaration "$adapter" port-contract)"
+    dminor="${declared#*.}"; dminor="${dminor%%.*}"
+    [ "${declared%%.*}" = "1" ] && [ "$dminor" -ge 1 ] \
+      || { echo "$adapter declares contract $declared, written before remove_tag/unlink_items existed"; return 1; }
+  done < <(board_adapter_files)
+}
+
+@test "REQ-509: the dispatcher exposes both operations, and every shipped adapter implements them" {
+  # shellcheck source=/dev/null
+  source scripts/boards/contract.sh
+  local pub; pub="$(board_port_public_operations)"
+  grep -qx remove_tag <<<"$pub"
+  grep -qx unlink_items <<<"$pub"
+  local p
+  for p in azuredevops github mock; do
+    board_adapter_declares_operation "$p" remove_tag || { echo "$p does not implement remove_tag"; return 1; }
+    board_adapter_declares_operation "$p" unlink_items || { echo "$p does not implement unlink_items"; return 1; }
+  done
+}
+
+@test "REQ-509: an adapter without remove_tag or unlink_items is UNSUPPORTED (exit 2), naming the operation" {
+  local dst="${BATS_TEST_TMPDIR}/boards"
+  mkdir -p "$dst"
+  cp scripts/boards/*.sh scripts/boards/*.json "$dst/"
+  cat >"$dst/bare.sh" <<'EOF'
+#!/usr/bin/env bash
+# @port-adapter: bare
+# @port-contract: 1.1.0
+# @auth-capability: user-session
+# @auth-least-authority: none at all, this is a fixture
+# @auth-fallback-var: none
+# @failure-vocabulary: strict
+set -euo pipefail
+_adapter_get_item() { echo '{}'; }
+EOF
+  local cfg="${BATS_TEST_TMPDIR}/bare.env"
+  printf 'BOARD_PLATFORM=bare\n' >"$cfg"
+  run env BOARD_CONFIG="$cfg" BOARD_PLATFORM=bare bash "$dst/port.sh" remove_tag 1 some-tag
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"does not implement _adapter_remove_tag"* ]]
+  run env BOARD_CONFIG="$cfg" BOARD_PLATFORM=bare bash "$dst/port.sh" unlink_items 1 2 Related
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"does not implement _adapter_unlink_items"* ]]
+}
+
+@test "REQ-509: /refine's port verb list names remove_tag and unlink_items" {
+  grep -qE '^remove_tag <id> <tag>' home/skills/refine/SKILL.md
+  grep -qE 'unlink_items <from> <to> Parent\|Related' home/skills/refine/SKILL.md
+}
+
+@test "AB989 /refine is told that any non-zero exit is 'not removed', that 2 is ambiguous on the live adapters, and to re-read after 0" {
+  local block
+  block="$(awk '/^remove_tag <id> <tag>/ {on=1} on && !/^(remove_tag|#)/ {exit} on' home/skills/refine/SKILL.md)"
+  [ -n "$block" ]
+  grep -qi 'any non-zero exit = NOT removed' <<<"$block"
+  grep -q 'azuredevops/github, 2 = unsupported OR failed' <<<"$block"
+  grep -q 'stderr names which' <<<"$block"
+  grep -qi 'after exit 0, re-read the item' <<<"$block"
+  # The old reading, "2 means unsupported", must not survive anywhere in it.
+  run ! grep -q '2: unsupported' <<<"$block"
+}
+
+# --------------------------------------------------------------------------
+# mock adapter (the reference) — board state inspected directly
+# --------------------------------------------------------------------------
+
+# BOARD_PLATFORM pinned too: an azdo_setup/gh_setup earlier in a test exports
+# another platform, and the port must never reach a live board from here.
+mock_port() { env BOARD_PLATFORM=mock BOARD_CONFIG="$MOCK_CFG" bash "$PORT" "$@"; }
+mock_story() { mock_port create_item "$WIT_STORY" "ab989 story" --field State=New ${1:+--field "Tags=$1"}; }
+tags_of() { jq -c --arg id "$1" '.items[$id].tags' "$MOCK_BOARD_STATE"; }
+links() { jq -c '[.relations[] | [.from, .to, .type]] | sort' "$MOCK_BOARD_STATE"; }
+
+@test "REQ-509: mock — remove_tag removes the one tag (ASCII case ignored) and leaves the others" {
+  local id other
+  # Neighbours that contain the tag, or that it contains, are other tags.
+  id="$(mock_story "agent-ready,Keep,Drop-Me,drop-me-v2,drop,xdrop-me,other")"
+  other="$(mock_story "drop-me")"
+  run --separate-stderr mock_port remove_tag "$id" DROP-me
+  [ "$status" -eq 0 ]
+  [ "$(tags_of "$id")" = '["agent-ready","Keep","drop-me-v2","drop","xdrop-me","other"]' ]
+  [ "$(tags_of "$other")" = '["drop-me"]' ]
+}
+
+@test "REQ-509: mock — removing a tag the item does not carry returns 1 and changes nothing" {
+  local id; id="$(mock_story "agent-ready,Keep")"
+  local before; before="$(cat "$MOCK_BOARD_STATE")"
+  run --separate-stderr mock_port remove_tag "$id" absent-tag
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"not on the item"* ]]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+  run --separate-stderr mock_port remove_tag 4242 Keep
+  [ "$status" -eq 1 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+  # Only neighbours of the tag: a superstring and a substring are not the tag.
+  local near; near="$(mock_story "drop-me-v2,xdrop-me,drop")"
+  before="$(cat "$MOCK_BOARD_STATE")"
+  run --separate-stderr mock_port remove_tag "$near" drop-me
+  [ "$status" -eq 1 ]
+  run --separate-stderr mock_port remove_tag "$near" dro
+  [ "$status" -eq 1 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
+@test "REQ-509: mock — unlink_items removes exactly the named link" {
+  local a b c
+  a="$(mock_story)"; b="$(mock_story)"; c="$(mock_story)"
+  mock_port link_items "$a" "$b" Parent
+  mock_port link_items "$a" "$b" Related
+  mock_port link_items "$a" "$c" Related
+  mock_port link_items "$c" "$b" Child          # Parent(b,c), stored as Child(c,b)
+
+  run --separate-stderr mock_port unlink_items "$a" "$b" Related
+  [ "$status" -eq 0 ]
+  [ "$(links)" = "$(jq -nc --argjson a "$a" --argjson b "$b" --argjson c "$c" \
+      '[[$a,$b,"Parent"],[$a,$c,"Related"],[$c,$b,"Child"]] | sort')" ]
+
+  # Parent(b,c) names the link stored as Child(c,b); case is ignored.
+  run --separate-stderr mock_port unlink_items "$b" "$c" PARENT
+  [ "$status" -eq 0 ]
+  [ "$(links)" = "$(jq -nc --argjson a "$a" --argjson b "$b" --argjson c "$c" \
+      '[[$a,$b,"Parent"],[$a,$c,"Related"]] | sort')" ]
+}
+
+@test "REQ-509: mock — unlinking a link that does not exist returns 1 and changes nothing" {
+  local a b
+  a="$(mock_story)"; b="$(mock_story)"
+  mock_port link_items "$a" "$b" Parent
+  local before; before="$(cat "$MOCK_BOARD_STATE")"
+  run --separate-stderr mock_port unlink_items "$b" "$a" Parent   # the reverse direction
+  [ "$status" -eq 1 ]
+  run --separate-stderr mock_port unlink_items "$a" "$b" Related  # the other type
+  [ "$status" -eq 1 ]
+  run --separate-stderr mock_port unlink_items "$a" 4242 Parent   # an end not found
+  [ "$status" -eq 1 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
+@test "AB989 mock — malformed input is FAILED (3), and no-write mode writes nothing" {
+  local a b
+  a="$(mock_story "agent-ready,Keep")"; b="$(mock_story)"
+  mock_port link_items "$a" "$b" Related
+  local before; before="$(cat "$MOCK_BOARD_STATE")"
+  local bad
+  for bad in "" "a,b" "a;b" " Keep" "Keep " $'Ke\tep'; do
+    run --separate-stderr mock_port remove_tag "$a" "$bad"
+    [ "$status" -eq 3 ] || { echo "tag '$bad' exited $status"; return 1; }
+  done
+  run --separate-stderr mock_port remove_tag "$a"
+  [ "$status" -eq 3 ]
+  run --separate-stderr mock_port unlink_items "$a" "$b" Satisfies
+  [ "$status" -eq 3 ]
+  run --separate-stderr mock_port unlink_items "$a" "$b"
+  [ "$status" -eq 3 ]
+  BOARD_DRY_RUN=1 run --separate-stderr mock_port remove_tag "$a" Keep
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Would remove tag"* ]]
+  BOARD_DRY_RUN=1 run --separate-stderr mock_port unlink_items "$a" "$b" Related
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Would unlink"* ]]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+}
+
+@test "AB989 mock — an id that is not a plain integer is FAILED (3), a zero-padded id names the same item, and a board that cannot be evaluated is FAILED, not DECLINED" {
+  local a b
+  a="$(mock_story "agent-ready,Keep")"; b="$(mock_story)"
+  mock_port link_items "$a" "$b" Parent
+  local before; before="$(cat "$MOCK_BOARD_STATE")"
+  run --separate-stderr mock_port remove_tag x Keep
+  [ "$status" -eq 3 ] || { echo "remove_tag x exited $status"; return 1; }
+  run --separate-stderr mock_port unlink_items "$a" x Parent
+  [ "$status" -eq 3 ] || { echo "unlink_items $a x exited $status"; return 1; }
+  run --separate-stderr mock_port unlink_items "../$a" "$b" Parent
+  [ "$status" -eq 3 ]
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+
+  # "0<id>" is item <id>: the item lookup and the relation lookup agree.
+  run --separate-stderr mock_port unlink_items "0$a" "00$b" Parent
+  [ "$status" -eq 0 ] || { echo "zero-padded unlink exited $status: $stderr"; return 1; }
+  [ "$(links)" = '[]' ]
+  run --separate-stderr mock_port remove_tag "0$a" keep
+  [ "$status" -eq 0 ] || { echo "zero-padded remove_tag exited $status: $stderr"; return 1; }
+  [ "$(tags_of "$a")" = '["agent-ready"]' ]
+
+  # A tag list or relation list of the wrong shape is a board that cannot be
+  # read: FAILED, never "the tag/link is not there".
+  jq --arg id "$a" '.items[$id].tags = "agent-ready"' "$MOCK_BOARD_STATE" >"$MOCK_BOARD_STATE.new"
+  mv "$MOCK_BOARD_STATE.new" "$MOCK_BOARD_STATE"
+  run --separate-stderr mock_port remove_tag "$a" agent-ready
+  [ "$status" -eq 3 ] || { echo "remove_tag on a string tag list exited $status"; return 1; }
+  jq '.relations = "x"' "$MOCK_BOARD_STATE" >"$MOCK_BOARD_STATE.new"
+  mv "$MOCK_BOARD_STATE.new" "$MOCK_BOARD_STATE"
+  run --separate-stderr mock_port unlink_items "$a" "$b" Parent
+  [ "$status" -eq 3 ] || { echo "unlink_items on a string relation list exited $status"; return 1; }
+}
+
+@test "AB989 mock — link_items matches the type ignoring case, as unlink_items does, and stores it canonically" {
+  local a b
+  a="$(mock_story)"; b="$(mock_story)"
+  run --separate-stderr mock_port link_items "$a" "$b" parent
+  [ "$status" -eq 0 ] || { echo "link_items parent exited $status: $stderr"; return 1; }
+  [ "$(links)" = "$(jq -nc --argjson a "$a" --argjson b "$b" '[[$a,$b,"Parent"]]')" ]
+  run --separate-stderr mock_port unlink_items "$a" "$b" PARENT
+  [ "$status" -eq 0 ]
+  [ "$(links)" = '[]' ]
+}
+
+# --------------------------------------------------------------------------
+# azuredevops adapter — curl stubbed on PATH, every request recorded
+# --------------------------------------------------------------------------
+
+# azdo_setup — configure and source the adapter, and install a curl stub that
+# answers a GET of a work item from $STUB_ITEM (served verbatim) and a PATCH
+# with 200. $STUB_GET_STATUS / $STUB_PATCH_STATUS replace those statuses (the
+# PATCH body is then an AzDO-style error message). Every request is logged to
+# $STUB_LOG as "<METHOD> <URL> <BODY>", one per line.
+azdo_setup() {
+  export AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1
+  export BOARD_PLATFORM=azuredevops AZDO_DISABLE_AAD=1
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/scripts/boards/azuredevops.sh"
+  STUBDIR="${BATS_TEST_TMPDIR}/stub"
+  mkdir -p "$STUBDIR"
+  export STUB_LOG="${BATS_TEST_TMPDIR}/curl.log" STUB_ITEM="${BATS_TEST_TMPDIR}/item.json"
+  export STUB_GET_STATUS="" STUB_PATCH_STATUS=""
+  : >"$STUB_LOG"
+  cat >"$STUBDIR/curl" <<'SH'
+#!/bin/bash
+method=GET out="" data="" prev=""
+for a in "$@"; do
+  case "$prev" in -X) method="$a" ;; -o) out="$a" ;; -d) data="$a" ;; esac
+  prev="$a"
+done
+url="${*: -1}"
+printf '%s %s %s\n' "$method" "$url" "$data" >>"$STUB_LOG"
+case "$method" in
+  GET)
+    if [ -n "${STUB_GET_STATUS:-}" ]; then echo '{"message":"stub"}' >"$out"; printf '%s' "$STUB_GET_STATUS"; exit 0; fi
+    cat "$STUB_ITEM" >"$out"; printf '200' ;;
+  PATCH)
+    if [ -n "${STUB_PATCH_STATUS:-}" ]; then
+      echo '{"message":"TF401289: the test operation on /rev failed"}' >"$out"; printf '%s' "$STUB_PATCH_STATUS"; exit 0
+    fi
+    echo '{}' >"$out"; printf '200' ;;
+  *) echo '{"message":"unexpected request in stub"}' >"$out"; printf '404' ;;
+esac
+SH
+  chmod +x "$STUBDIR/curl"
+}
+
+azdo_live() { PATH="$STUBDIR:$PATH" AZURE_DEVOPS_EXT_PAT=dummy run --separate-stderr "$@"; }
+patches() { grep -c '^PATCH ' "$STUB_LOG" || true; }
+patch_body() { grep '^PATCH ' "$STUB_LOG" | tail -1 | sed 's/^PATCH [^ ]* //'; }
+
+@test "REQ-509: azuredevops — remove_tag writes the other tags back in ONE PATCH guarded by test /rev" {
+  azdo_setup
+  echo '{"id":7,"rev":12,"fields":{"System.Tags":"agent-ready; Keep-Me; Drop-Me; drop-me-v2; drop; xDrop-me"}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 drop-me
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(grep -c '^GET .*/_apis/wit/workitems/7?' "$STUB_LOG")" -eq 1 ]
+  [ "$(patches)" -eq 1 ]
+  grep -q '^PATCH https://dev.azure.com/dummy-org/DummyProject/_apis/wit/workitems/7?' "$STUB_LOG"
+  local body; body="$(patch_body)"
+  # The revision test comes first, and is the revision the tags were read at.
+  [ "$(jq -c '.[0]' <<<"$body")" = '{"op":"test","path":"/rev","value":12}' ]
+  [ "$(jq -r '[.[] | select(.path == "/fields/System.Tags")] | length' <<<"$body")" -eq 1 ]
+  [ "$(jq -r '.[] | select(.path == "/fields/System.Tags") | .op' <<<"$body")" = "replace" ]
+  # A superstring or substring of the tag is another tag, and stays.
+  [ "$(jq -r '.[] | select(.path == "/fields/System.Tags") | .value' <<<"$body")" = "agent-ready; Keep-Me; drop-me-v2; drop; xDrop-me" ]
+  [[ "$(jq -r '.[] | select(.path == "/fields/System.History") | .value' <<<"$body")" == *"ab989-test-runner"* ]]
+}
+
+@test "REQ-509: azuredevops — remove_tag of a tag the item does not carry returns 1 and sends no write" {
+  azdo_setup
+  echo '{"id":7,"rev":3,"fields":{"System.Tags":"agent-ready; keep"}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 absent
+  [ "$status" -eq 1 ]
+  [ "$(patches)" -eq 0 ]
+  # An item with no tags at all is the same answer.
+  echo '{"id":7,"rev":3,"fields":{}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 keep
+  [ "$status" -eq 1 ]
+  # Only neighbours of the tag (a superstring, a substring): not the tag.
+  echo '{"id":7,"rev":3,"fields":{"System.Tags":"drop-me-v2; xdrop-me; drop"}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 drop-me
+  [ "$status" -eq 1 ]
+  azdo_live _adapter_remove_tag 7 dro
+  [ "$status" -eq 1 ]
+  [ "$(patches)" -eq 0 ]
+}
+
+@test "AB989 azuredevops — removing the only tag sends replace System.Tags with an empty value (request shape only; AzDO's handling of it is not verified here)" {
+  azdo_setup
+  echo '{"id":7,"rev":2,"fields":{"System.Tags":"agent-ready"}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 Agent-Ready
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  local body; body="$(patch_body)"
+  [ "$(jq -c '.[0]' <<<"$body")" = '{"op":"test","path":"/rev","value":2}' ]
+  [ "$(jq -c '[.[] | select(.path == "/fields/System.Tags")]' <<<"$body")" = '[{"op":"replace","path":"/fields/System.Tags","value":""}]' ]
+}
+
+@test "AB989 azuredevops — the tag in the System.History entry is HTML-escaped, and unlink's entry carries no caller spelling" {
+  azdo_setup
+  local tag="<a href='x'>ok</a>&b"
+  jq -nc --arg t "$tag" '{id: 7, rev: 3, fields: {"System.Tags": ("keep; " + $t)},
+      relations: [{rel: "System.LinkTypes.Related", url: "https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 "$tag"
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  local h; h="$(jq -r '.[] | select(.path == "/fields/System.History") | .value' <<<"$(patch_body)")"
+  # jq spells an escaped quote &#39; or &apos; by version; the markup is what matters.
+  [[ "$h" == "Tag '&lt;a href=&"*"x&"*"&gt;ok&lt;/a&gt;&amp;b' removed by ab989-test-runner" ]] \
+    || { echo "History: $h"; return 1; }
+  [[ "$h" != *"<"* && "$h" != *">"* && "$h" != *"'x'"* ]] || { echo "History: $h"; return 1; }
+
+  : >"$STUB_LOG"
+  azdo_live _adapter_unlink_items 07 9 rElAtEd
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  h="$(jq -r '.[] | select(.path == "/fields/System.History") | .value' <<<"$(patch_body)")"
+  [ "$h" = "Link 7 -> 9 (Related) removed by ab989-test-runner" ] || { echo "History: $h"; return 1; }
+}
+
+@test "REQ-509: azuredevops — a stale revision fails remove_tag and unlink_items instead of overwriting" {
+  azdo_setup
+  local st
+  for st in 412 409 400; do
+    export STUB_PATCH_STATUS="$st"
+    : >"$STUB_LOG"
+    echo '{"id":7,"rev":5,"fields":{"System.Tags":"a; b"},"relations":[{"rel":"System.LinkTypes.Related","url":"https://dev.azure.com/dummy-org/x/_apis/wit/workItems/9"}]}' >"$STUB_ITEM"
+    azdo_live _adapter_remove_tag 7 b
+    [ "$status" -eq 2 ] || { echo "remove_tag on a $st exited $status"; return 1; }
+    [[ "$stderr" == *"changed after it was read (rev 5)"* ]]
+    [ "$(jq -c '.[0]' <<<"$(patch_body)")" = '{"op":"test","path":"/rev","value":5}' ]
+
+    : >"$STUB_LOG"
+    azdo_live _adapter_unlink_items 7 9 Related
+    [ "$status" -eq 2 ] || { echo "unlink_items on a $st exited $status"; return 1; }
+    [[ "$stderr" == *"changed after it was read (rev 5)"* ]]
+    [ "$(jq -c '.[0]' <<<"$(patch_body)")" = '{"op":"test","path":"/rev","value":5}' ]
+  done
+}
+
+@test "REQ-509: azuredevops — unlink_items removes exactly the matching relation index, guarded by test /rev" {
+  azdo_setup
+  local base="https://dev.azure.com/dummy-org/0f1e-guid/_apis/wit/workItems"
+  jq -n -c --arg b "$base" '{id: 7, rev: 4, relations: [
+      {rel: "System.LinkTypes.Related",           url: "\($b)/9"},
+      {rel: "System.LinkTypes.Hierarchy-Forward", url: "\($b)/9"},
+      {rel: "System.LinkTypes.Hierarchy-Forward", url: "\($b)/19"},
+      {rel: "System.LinkTypes.Related",           url: "\($b)/8"},
+      {rel: "AttachedFile",                       url: "https://example.invalid/a"}]}' >"$STUB_ITEM"
+
+  azdo_live _adapter_unlink_items 7 9 Parent
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(patches)" -eq 1 ]
+  grep -q '^GET .*/_apis/wit/workitems/7?.*expand=relations' "$STUB_LOG"
+  local body; body="$(patch_body)"
+  [ "$(jq -c '.[0]' <<<"$body")" = '{"op":"test","path":"/rev","value":4}' ]
+  [ "$(jq -c '[.[] | select(.op == "remove") | .path]' <<<"$body")" = '["/relations/1"]' ]
+  [[ "$(jq -r '.[] | select(.path == "/fields/System.History") | .value' <<<"$body")" == *"removed by ab989-test-runner"* ]]
+
+  : >"$STUB_LOG"
+  azdo_live _adapter_unlink_items 7 9 related
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | select(.op == "remove") | .path]' <<<"$(patch_body)")" = '["/relations/0"]' ]
+}
+
+@test "REQ-509: azuredevops — unlinking a link that does not exist returns 1 and sends no write" {
+  azdo_setup
+  jq -n -c '{id: 7, rev: 4, relations: [
+      {rel: "System.LinkTypes.Related", url: "https://dev.azure.com/o/p/_apis/wit/workItems/19"}]}' >"$STUB_ITEM"
+  azdo_live _adapter_unlink_items 7 9 Related     # 19 is not 9
+  [ "$status" -eq 1 ]
+  azdo_live _adapter_unlink_items 7 19 Parent     # right target, other type
+  [ "$status" -eq 1 ]
+  echo '{"id":7,"rev":4}' >"$STUB_ITEM"           # no relations at all
+  azdo_live _adapter_unlink_items 7 19 Related
+  [ "$status" -eq 1 ]
+  [ "$(patches)" -eq 0 ]
+}
+
+@test "REQ-509: azuredevops — unlink_items removes every relation that is the named link, highest index first" {
+  azdo_setup
+  local base="https://dev.azure.com/dummy-org/0f1e-guid/_apis/wit/workItems"
+  jq -n -c --arg b "$base" '{id: 7, rev: 6, relations: [
+      {rel: "System.LinkTypes.Related",           url: "\($b)/9"},
+      {rel: "System.LinkTypes.Hierarchy-Forward", url: "\($b)/9"},
+      {rel: "System.LinkTypes.Related",           url: "\($b)/19"},
+      {rel: "System.LinkTypes.Related",           url: "\($b)/9"},
+      {rel: "System.LinkTypes.Related",           url: "\($b)/8"}]}' >"$STUB_ITEM"
+  azdo_live _adapter_unlink_items 7 9 Related
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(patches)" -eq 1 ]
+  local body; body="$(patch_body)"
+  [ "$(jq -c '.[0]' <<<"$body")" = '{"op":"test","path":"/rev","value":6}' ]
+  [ "$(jq -c '[.[] | select(.op == "remove") | .path]' <<<"$body")" = '["/relations/3","/relations/0"]' ]
+}
+
+@test "AB989 azuredevops — a zero-padded id names the same item and the same link" {
+  azdo_setup
+  jq -n -c '{id: 7, rev: 4, fields: {"System.Tags": "a; b"}, relations: [
+      {rel: "System.LinkTypes.Related", url: "https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$STUB_ITEM"
+  azdo_live _adapter_unlink_items 007 09 Related
+  [ "$status" -eq 0 ] || { echo "unlink 007 09 exited $status: $stderr"; return 1; }
+  grep -q '^GET https://dev.azure.com/dummy-org/DummyProject/_apis/wit/workitems/7?' "$STUB_LOG"
+  grep -q '^PATCH https://dev.azure.com/dummy-org/DummyProject/_apis/wit/workitems/7?' "$STUB_LOG"
+  [ "$(jq -c '[.[] | select(.op == "remove") | .path]' <<<"$(patch_body)")" = '["/relations/0"]' ]
+  : >"$STUB_LOG"
+  azdo_live _adapter_remove_tag 07 b
+  [ "$status" -eq 0 ] || { echo "remove_tag 07 exited $status: $stderr"; return 1; }
+  grep -q '^PATCH https://dev.azure.com/dummy-org/DummyProject/_apis/wit/workitems/7?' "$STUB_LOG"
+}
+
+@test "AB989 azuredevops — a write that fails for a reason other than a stale revision does not claim nothing was written" {
+  azdo_setup
+  echo '{"id":7,"rev":5,"fields":{"System.Tags":"a; b"},"relations":[{"rel":"System.LinkTypes.Related","url":"https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$STUB_ITEM"
+  export STUB_PATCH_STATUS=503
+  azdo_live _adapter_remove_tag 7 b
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"outcome is unknown"* ]] || { echo "$stderr"; return 1; }
+  [[ "$stderr" != *"the write was refused"* ]]
+  azdo_live _adapter_unlink_items 7 9 Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"outcome is unknown"* ]] || { echo "$stderr"; return 1; }
+}
+
+@test "AB989 azuredevops — link-type matching uses no bash-4-only case expansion, so link_items and unlink_items run on bash 3.2" {
+  # ${v,,} ${v^^} ${v,} ${v^} are "bad substitution" on bash 3.2 (stock macOS),
+  # which exits 1 — DECLINED — instead of doing the work.
+  # Code lines only: a comment may name the construct it avoids.
+  local hits
+  hits="$(grep -nE '\$\{[A-Za-z_][A-Za-z_0-9]*(,,?|\^\^?)\}' scripts/boards/azuredevops.sh | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+  [ -z "$hits" ] || { echo "bash-4-only case expansion in azuredevops.sh: $hits"; return 1; }
+  # And on whatever /bin/bash is (3.2 on macOS), both verbs give the real answer.
+  azdo_setup
+  jq -n -c '{id: 7, rev: 4, relations: [
+      {rel: "System.LinkTypes.Related", url: "https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$STUB_ITEM"
+  local cfg="${BATS_TEST_TMPDIR}/board-azdo32.env"
+  printf '%s\n' BOARD_PLATFORM=azuredevops AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
+    AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 AZDO_DISABLE_AAD=1 >"$cfg"
+  run --separate-stderr env BOARD_CONFIG="$cfg" PATH="$STUBDIR:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    /bin/bash "$PORT" unlink_items 7 9 related
+  [ "$status" -eq 0 ] || { echo "unlink_items under /bin/bash ($(/bin/bash -c 'echo $BASH_VERSION')) exited $status: $stderr"; return 1; }
+  run --separate-stderr env BOARD_CONFIG="$cfg" PATH="$STUBDIR:$PATH" AZURE_DEVOPS_EXT_PAT=dummy \
+    /bin/bash "$PORT" unlink_items 7 8 RELATED
+  [ "$status" -eq 1 ] || { echo "unlinking a missing link under /bin/bash exited $status: $stderr"; return 1; }
+}
+
+@test "AB989 azuredevops — a read that is not a work item is FAILED, a 404 is DECLINED, and neither writes" {
+  azdo_setup
+  local body
+  # Not one work item with an integer revision: FAILED for both verbs.
+  for body in '' '[]' 'not json' '{"id":7}' '{"id":7,"rev":"5"}' '{"id":7,"rev":2.5}' \
+      '{"id":7,"rev":5} {"id":7,"rev":5}'; do
+    printf '%s' "$body" >"$STUB_ITEM"
+    azdo_live _adapter_remove_tag 7 x
+    [ "$status" -eq 2 ] || { echo "remove_tag on '$body' exited $status"; return 1; }
+    azdo_live _adapter_unlink_items 7 9 Related
+    [ "$status" -eq 2 ] || { echo "unlink_items on '$body' exited $status"; return 1; }
+  done
+  # The part each verb reads, malformed: FAILED for that verb.
+  echo '{"id":7,"rev":5,"fields":{"System.Tags":["x"]}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 x
+  [ "$status" -eq 2 ]
+  echo '{"id":7,"rev":5,"relations":"x"}' >"$STUB_ITEM"
+  azdo_live _adapter_unlink_items 7 9 Related
+  [ "$status" -eq 2 ]
+  export STUB_GET_STATUS=404
+  azdo_live _adapter_remove_tag 7 x
+  [ "$status" -eq 1 ]
+  azdo_live _adapter_unlink_items 7 9 Related
+  [ "$status" -eq 1 ]
+  export STUB_GET_STATUS=500
+  azdo_live _adapter_remove_tag 7 x
+  [ "$status" -eq 2 ]
+  [ "$(patches)" -eq 0 ]
+}
+
+@test "AB989 azuredevops — invalid input is refused before any request, and no credential is a DRY-RUN" {
+  azdo_setup
+  echo '{"id":7,"rev":1,"fields":{"System.Tags":"a"}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7x a;           [ "$status" -eq 2 ]
+  azdo_live _adapter_remove_tag 7 "a;b";        [ "$status" -eq 2 ]
+  azdo_live _adapter_remove_tag 7 "";           [ "$status" -eq 2 ]
+  azdo_live _adapter_remove_tag 7;              [ "$status" -eq 2 ]
+  azdo_live _adapter_unlink_items 7 ../9 Related; [ "$status" -eq 2 ]
+  azdo_live _adapter_unlink_items 7 9 Satisfies;  [ "$status" -eq 2 ]
+  azdo_live _adapter_unlink_items 7 9;            [ "$status" -eq 2 ]
+  [ ! -s "$STUB_LOG" ] || { echo "a request was made: $(cat "$STUB_LOG")"; return 1; }
+
+  PATH="$STUBDIR:$PATH" run --separate-stderr _adapter_remove_tag 7 a
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would remove tag \"a\" from work item 7"* ]]
+  PATH="$STUBDIR:$PATH" run --separate-stderr _adapter_unlink_items 7 9 Parent
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would unlink"* ]]
+  [ ! -s "$STUB_LOG" ]
+}
+
+@test "AB989 azuredevops — through port.sh (set -e), every path leaves no temp file behind" {
+  azdo_setup
+  local cfg="${BATS_TEST_TMPDIR}/board-azdo.env" priv="${BATS_TEST_TMPDIR}/private-tmp"
+  printf '%s\n' BOARD_PLATFORM=azuredevops AZDO_ORG=dummy-org AZDO_PROJECT=DummyProject \
+    AZDO_COMPONENT=dummy AZDO_COMPONENT_ID=1 AZDO_DISABLE_AAD=1 >"$cfg"
+  mkdir -p "$priv"
+  echo '{"id":7,"rev":5,"fields":{"System.Tags":"a; b"},"relations":[{"rel":"System.LinkTypes.Related","url":"https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$STUB_ITEM"
+  local how want
+  for how in ok:0 stale:2 absent:1 malformed:2; do
+    export STUB_PATCH_STATUS=""
+    want="${how#*:}"
+    case "$how" in
+      stale:*) export STUB_PATCH_STATUS=412 ;;
+      malformed:*) printf '[]' >"$STUB_ITEM" ;;
+    esac
+    local tag=b; [ "${how%%:*}" = absent ] && tag=zzz
+    run --separate-stderr env BOARD_CONFIG="$cfg" PATH="$STUBDIR:$PATH" \
+      AZURE_DEVOPS_EXT_PAT=dummy TMPDIR="$priv" bash "$PORT" remove_tag 7 "$tag"
+    [ "$status" -eq "$want" ] || { echo "remove_tag $how exited $status"; return 1; }
+    run --separate-stderr env BOARD_CONFIG="$cfg" PATH="$STUBDIR:$PATH" \
+      AZURE_DEVOPS_EXT_PAT=dummy TMPDIR="$priv" bash "$PORT" unlink_items 7 "$([ "$tag" = b ] && echo 9 || echo 99)" Related
+    [ "$status" -eq "$want" ] || { echo "unlink_items $how exited $status"; return 1; }
+    [ -z "$(find "$priv" -name 'board-azdo-*' -print)" ] \
+      || { echo "temp file left after $how: $(find "$priv" -name 'board-azdo-*')"; return 1; }
+  done
+}
+
+# --------------------------------------------------------------------------
+# github adapter — gh stubbed on PATH, every call recorded
+# --------------------------------------------------------------------------
+
+# gh_setup — configure and source the adapter, and install a gh stub that
+# reports a logged-in session, answers the labels query from $STUB_LABELS and
+# the parent query from $STUB_PARENT (a file holding just NOT_FOUND answers as
+# gh does for a missing issue: an error, exit 1), accepts removeSubIssue and
+# `issue edit`, and logs every call's argv (one per line) to $STUB_LOG.
+gh_setup() {
+  export GITHUB_OWNER=Dummy-Owner GITHUB_REPO=dummy-repo GITHUB_PROJECT_ID=PVT_dummy BOARD_PLATFORM=github
+  # shellcheck source=/dev/null
+  source "${REPO_ROOT}/scripts/boards/github.sh"
+  STUBDIR="${BATS_TEST_TMPDIR}/ghstub"
+  mkdir -p "$STUBDIR"
+  export STUB_LOG="${BATS_TEST_TMPDIR}/gh.log"
+  export STUB_LABELS="${BATS_TEST_TMPDIR}/labels.json" STUB_PARENT="${BATS_TEST_TMPDIR}/parent.json"
+  : >"$STUB_LOG"
+  cat >"$STUBDIR/gh" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STUB_LOG"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "issue edit") [ -z "${STUB_EDIT_FAIL:-}" ] || exit 1; exit 0 ;;
+  "api graphql")
+    case "$*" in
+      *removeSubIssue*) echo '{"data":{"removeSubIssue":{"issue":{"number":1}}}}'; exit 0 ;;
+      *labels*) src="$STUB_LABELS" ;;
+      *parent*) src="$STUB_PARENT" ;;
+      *) echo "unexpected query" >&2; exit 1 ;;
+    esac
+    # The file holding NOT_FOUND answers as gh does for a missing issue.
+    if [ "$(cat "$src")" = NOT_FOUND ]; then
+      echo "GraphQL: Could not resolve to an issue or pull request with the number of 999. (repository.issue)" >&2
+      exit 1
+    fi
+    cat "$src" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac
+SH
+  chmod +x "$STUBDIR/gh"
+}
+
+gh_live() { PATH="$STUBDIR:$PATH" run --separate-stderr "$@"; }
+
+@test "REQ-509: github — remove_tag removes the label under the spelling the issue carries, and only that label" {
+  gh_setup
+  # Neighbours that contain the label, or that it contains, are other labels.
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"agent-ready"},{"name":"drop-me-too"},{"name":"drop"},{"name":"xdrop-me"},{"name":"Drop-Me"}]}}}}}' >"$STUB_LABELS"
+  gh_live _adapter_remove_tag 5 drop-me
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(grep -c '^issue edit' "$STUB_LOG")" -eq 1 ]
+  grep -qx 'issue edit 5 --repo Dummy-Owner/dummy-repo --remove-label Drop-Me' "$STUB_LOG"
+}
+
+@test "REQ-509: github — remove_tag of a label the issue does not carry returns 1 and edits nothing" {
+  gh_setup
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"agent-ready"}]}}}}}' >"$STUB_LABELS"
+  gh_live _adapter_remove_tag 5 missing
+  [ "$status" -eq 1 ]
+  # A label literally named like a sentinel is still just a label.
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"missing"}]}}}}}' >"$STUB_LABELS"
+  gh_live _adapter_remove_tag 5 other
+  [ "$status" -eq 1 ]
+  # Only neighbours of the label (a superstring, a substring): not the label.
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"drop-me-too"},{"name":"xdrop-me"},{"name":"drop"}]}}}}}' >"$STUB_LABELS"
+  gh_live _adapter_remove_tag 5 drop-me
+  [ "$status" -eq 1 ]
+  # A missing issue is GitHub's NOT_FOUND error: DECLINED.
+  echo NOT_FOUND >"$STUB_LABELS"
+  gh_live _adapter_remove_tag 5 agent-ready
+  [ "$status" -eq 1 ]
+  # A successful answer with no issue object in it is malformed: FAILED.
+  for body in '' '{}' '{"data":null}' '{"data":{"repository":null}}' '{"data":{"repository":{"issue":null}}}' \
+      '{"data":{"repository":{"issue":{"labels":{"nodes":"x"}}}}}'; do
+    printf '%s' "$body" >"$STUB_LABELS"
+    gh_live _adapter_remove_tag 5 agent-ready
+    [ "$status" -eq 2 ] || { echo "labels answer '$body' exited $status"; return 1; }
+  done
+  [ "$(grep -c '^issue edit' "$STUB_LOG" || true)" -eq 0 ]
+}
+
+@test "REQ-509: github — unlink_items Parent removes the sub-issue only when that link exists" {
+  gh_setup
+  echo '{"data":{"repository":{"issue":{"id":"I_child","parent":{"id":"I_parent","number":4,"repository":{"nameWithOwner":"dummy-owner/DUMMY-repo"}}}}}}' >"$STUB_PARENT"
+  gh_live _adapter_unlink_items 4 5 Parent
+  [ "$status" -eq 0 ] || { echo "$stderr"; return 1; }
+  [ "$(grep -c 'removeSubIssue' "$STUB_LOG")" -eq 1 ]
+  grep 'removeSubIssue' "$STUB_LOG" | grep -q -- '-f p=I_parent -f c=I_child'
+
+  : >"$STUB_LOG"
+  gh_live _adapter_unlink_items 3 5 Parent            # #5's parent is #4, not #3
+  [ "$status" -eq 1 ]
+  echo '{"data":{"repository":{"issue":{"id":"I_child","parent":{"id":"I_x","number":4,"repository":{"nameWithOwner":"other/repo"}}}}}}' >"$STUB_PARENT"
+  gh_live _adapter_unlink_items 4 5 Parent            # #4 of another repository
+  [ "$status" -eq 1 ]
+  echo '{"data":{"repository":{"issue":{"id":"I_child","parent":null}}}}' >"$STUB_PARENT"
+  gh_live _adapter_unlink_items 4 5 Parent
+  [ "$status" -eq 1 ]
+  printf '' >"$STUB_PARENT"
+  gh_live _adapter_unlink_items 4 5 Parent            # an empty answer is not "no link"
+  [ "$status" -eq 2 ]
+  local body
+  for body in '{}' '{"data":null}' '{"data":{"repository":null}}' '{"data":{"repository":{"issue":null}}}'; do
+    printf '%s' "$body" >"$STUB_PARENT"
+    gh_live _adapter_unlink_items 4 5 Parent
+    [ "$status" -eq 2 ] || { echo "parent answer '$body' exited $status"; return 1; }
+  done
+  echo NOT_FOUND >"$STUB_PARENT"                      # #5 does not exist
+  gh_live _adapter_unlink_items 4 5 Parent
+  [ "$status" -eq 1 ]
+  [ "$(grep -c 'removeSubIssue' "$STUB_LOG" || true)" -eq 0 ]
+}
+
+@test "AB989 github — zero-padded numbers name the same issues, and unlink leaves no temp file on any path" {
+  gh_setup
+  echo '{"data":{"repository":{"issue":{"id":"I_child","parent":{"id":"I_parent","number":4,"repository":{"nameWithOwner":"Dummy-Owner/dummy-repo"}}}}}}' >"$STUB_PARENT"
+  gh_live _adapter_unlink_items 004 05 Parent
+  [ "$status" -eq 0 ] || { echo "unlink 004 05 exited $status: $stderr"; return 1; }
+  grep 'parent' "$STUB_LOG" | grep -q -- '-F n=5$'
+  [ "$(grep -c 'removeSubIssue' "$STUB_LOG")" -eq 1 ]
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"agent-ready"}]}}}}}' >"$STUB_LABELS"
+  : >"$STUB_LOG"
+  gh_live _adapter_remove_tag 0005 agent-ready
+  [ "$status" -eq 0 ] || { echo "remove_tag 0005 exited $status: $stderr"; return 1; }
+  grep -qx 'issue edit 5 --repo Dummy-Owner/dummy-repo --remove-label agent-ready' "$STUB_LOG"
+
+  # Through the port, with a private TMPDIR: removed, not linked, and a failed
+  # mutation all leave nothing behind.
+  local cfg="${BATS_TEST_TMPDIR}/board-gh.env" priv="${BATS_TEST_TMPDIR}/private-tmp"
+  printf '%s\n' BOARD_PLATFORM=github GITHUB_OWNER=Dummy-Owner GITHUB_REPO=dummy-repo GITHUB_PROJECT_ID=PVT_dummy >"$cfg"
+  mkdir -p "$priv"
+  local from want
+  for from in 4:0 3:1; do
+    want="${from#*:}"
+    run --separate-stderr env BOARD_CONFIG="$cfg" PATH="$STUBDIR:$PATH" TMPDIR="$priv" bash "$PORT" unlink_items "${from%%:*}" 5 Parent
+    [ "$status" -eq "$want" ] || { echo "unlink from ${from%%:*} exited $status: $stderr"; return 1; }
+  done
+  [ -z "$(find "$priv" -name 'board-github*' -print)" ] || { echo "temp file left: $(find "$priv" -name 'board-github*')"; return 1; }
+}
+
+@test "REQ-509: github — unlink_items Related is UNSUPPORTED (exit 2; under legacy-exit2 told apart from FAILED by stderr only), and calls nothing" {
+  gh_setup
+  gh_live _adapter_unlink_items 4 5 Related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"UNSUPPORTED"* ]]
+  [[ "$stderr" == *"not supported"* ]]
+  [ ! -s "$STUB_LOG" ]
+  # The same answer through the port, in either write mode.
+  local cfg="${BATS_TEST_TMPDIR}/board-gh.env"
+  printf '%s\n' BOARD_PLATFORM=github GITHUB_OWNER=Dummy-Owner GITHUB_REPO=dummy-repo GITHUB_PROJECT_ID=PVT_dummy >"$cfg"
+  run --separate-stderr env BOARD_CONFIG="$cfg" PATH="$STUBDIR:$PATH" bash "$PORT" unlink_items 4 5 related
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"UNSUPPORTED"* ]]
+  run --separate-stderr env BOARD_CONFIG="$cfg" BOARD_DRY_RUN=1 PATH="$STUBDIR:$PATH" bash "$PORT" unlink_items 4 5 Related
+  [ "$status" -eq 2 ]
+  # An unknown type is an error, not UNSUPPORTED.
+  gh_live _adapter_unlink_items 4 5 Satisfies
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"UNSUPPORTED"* ]]
+}
+
+@test "AB989 github — no-write mode announces both writes and makes no board call" {
+  gh_setup
+  BOARD_DRY_RUN=1 gh_live _adapter_remove_tag 5 agent-ready
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would remove label \"agent-ready\" from #5"* ]]
+  BOARD_DRY_RUN=1 gh_live _adapter_unlink_items 4 5 Parent
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would remove sub-issue #5 from #4"* ]]
+  [ ! -s "$STUB_LOG" ]
+  gh_live _adapter_remove_tag 5 "a,b"
+  [ "$status" -eq 2 ]
+  gh_live _adapter_unlink_items x 5 Parent
+  [ "$status" -eq 2 ]
+  [ ! -s "$STUB_LOG" ]
+}
+
+@test "AB989 github — a tag containing a double quote is FAILED before any gh call, because gh re-reads the label value as CSV" {
+  gh_setup
+  # gh would unquote '"agent-ready"' to agent-ready and remove the real label.
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"\"agent-ready\""},{"name":"agent-ready"}]}}}}}' >"$STUB_LABELS"
+  local bad
+  for bad in '"agent-ready"' 'a"b' '"'; do
+    gh_live _adapter_remove_tag 5 "$bad"
+    [ "$status" -eq 2 ] || { echo "tag '$bad' exited $status"; return 1; }
+  done
+  [ ! -s "$STUB_LOG" ] || { echo "a gh call was made: $(cat "$STUB_LOG")"; return 1; }
+}
+
+# The tags every adapter must refuse before any request, because an accepted tag
+# is echoed as it is: C0/C1 controls (CSI U+009B, NEL), U+2028/2029, bidi
+# overrides and isolates, invisible characters, and a run of whitespace that
+# sanitize_untrusted_text would collapse.
+ab989_unsafe_tags() {
+  printf '%s\n' $'a\xc2\x9b2Kb' $'a\xc2\x85b' $'a\xe2\x80\xa8b' $'a\xe2\x80\xa9b' \
+    $'a\xe2\x80\xaeb' $'a\xe2\x80\x8eb' $'a\xe2\x81\xa6b' $'a\xe2\x81\xa9b' $'a\xe2\x80\x8bb' \
+    $'a\xd8\x9cb' $'a\x1b[2Kb' $'a\x7fb' 'a  b'
+}
+# A UTF-8 locale this host has, if any, so the refusal is shown in both kinds.
+ab989_utf8_locale() { locale -a 2>/dev/null | grep -iE '^(C|en_US)\.utf-?8$' | head -n 1; }
+
+@test "AB989 every adapter refuses a tag that is not terminal-inert, in any locale, and accepts ordinary non-ASCII tags" {
+  local locales=(C) l bad
+  l="$(ab989_utf8_locale)"; [ -n "$l" ] && locales+=("$l")
+
+  # mock, sourced (a port process per tag is slow; the end-to-end path is
+  # shown below): FAILED (3), board unchanged.
+  local id; id="$(mock_story "agent-ready,étape,größe")"
+  local before; before="$(cat "$MOCK_BOARD_STATE")"
+  (
+    export BOARD_PLATFORM=mock
+    # shellcheck source=/dev/null
+    source "${REPO_ROOT}/scripts/boards/mock.sh"
+    for l in "${locales[@]}"; do
+      while IFS= read -r bad; do
+        rc=0; LC_ALL="$l" _adapter_remove_tag "$id" "$bad" 2>/dev/null || rc=$?
+        [ "$rc" -eq 3 ] || { echo "mock ($l): tag $(printf '%q' "$bad") exited $rc"; exit 1; }
+      done < <(ab989_unsafe_tags)
+    done
+  )
+  local rlo=$'\xe2\x80\xae'
+  run --separate-stderr mock_port remove_tag "$id" "a${rlo}b"
+  [ "$status" -eq 3 ]
+  # A refused value is shown with the formatting character neutralised, never raw.
+  [[ "$stderr" == *"\"a?b\""* && "$stderr" != *"$rlo"* ]] || { echo "shown: $(printf '%q' "$stderr")"; return 1; }
+  run --separate-stderr mock_port unlink_items "$id" "$id" "Rel${rlo}ated"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" != *"$rlo"* ]] || { echo "shown: $(printf '%q' "$stderr")"; return 1; }
+  [ "$(cat "$MOCK_BOARD_STATE")" = "$before" ]
+  # Ordinary tags, non-ASCII included, still work, in either locale.
+  run --separate-stderr env LC_ALL="${locales[0]}" BOARD_PLATFORM=mock BOARD_CONFIG="$MOCK_CFG" bash "$PORT" remove_tag "$id" "étape"
+  [ "$status" -eq 0 ] || { echo "mock (${locales[0]}): étape exited $status: $stderr"; return 1; }
+  l="${locales[${#locales[@]}-1]}"
+  run --separate-stderr env LC_ALL="$l" BOARD_PLATFORM=mock BOARD_CONFIG="$MOCK_CFG" bash "$PORT" remove_tag "$id" "größe"
+  [ "$status" -eq 0 ] || { echo "mock ($l): größe exited $status: $stderr"; return 1; }
+  [ "$(tags_of "$id")" = '["agent-ready"]' ] || { echo "tags left: $(tags_of "$id")"; return 1; }
+
+  # azuredevops and github, sourced: FAILED (2) before any request.
+  azdo_setup
+  echo '{"id":7,"rev":1,"fields":{"System.Tags":"x"}}' >"$STUB_ITEM"
+  for l in "${locales[@]}"; do
+    while IFS= read -r bad; do
+      LC_ALL="$l" azdo_live _adapter_remove_tag 7 "$bad"
+      [ "$status" -eq 2 ] || { echo "azuredevops ($l): tag $(printf '%q' "$bad") exited $status"; return 1; }
+    done < <(ab989_unsafe_tags)
+  done
+  [ ! -s "$STUB_LOG" ] || { echo "azuredevops made a request: $(cat "$STUB_LOG")"; return 1; }
+  # A refused value is shown with the formatting character neutralised, never raw.
+  azdo_live _adapter_remove_tag 7 "a${rlo}b"
+  [[ "$stderr" == *"\"a?b\""* && "$stderr" != *"$rlo"* ]] || { echo "shown: $(printf '%q' "$stderr")"; return 1; }
+  azdo_live _adapter_unlink_items 7 9 "Rel${rlo}ated"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"$rlo"* ]] || { echo "shown: $(printf '%q' "$stderr")"; return 1; }
+  gh_setup
+  for l in "${locales[@]}"; do
+    while IFS= read -r bad; do
+      LC_ALL="$l" gh_live _adapter_remove_tag 5 "$bad"
+      [ "$status" -eq 2 ] || { echo "github ($l): tag $(printf '%q' "$bad") exited $status"; return 1; }
+    done < <(ab989_unsafe_tags)
+  done
+  [ ! -s "$STUB_LOG" ] || { echo "github made a gh call: $(cat "$STUB_LOG")"; return 1; }
+  gh_live _adapter_remove_tag 5 "a${rlo}b"
+  [[ "$stderr" == *"\"a?b\""* && "$stderr" != *"$rlo"* ]] || { echo "shown: $(printf '%q' "$stderr")"; return 1; }
+  gh_live _adapter_unlink_items 4 5 "Rel${rlo}ated"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" != *"$rlo"* ]] || { echo "shown: $(printf '%q' "$stderr")"; return 1; }
+
+  # And on azuredevops: a single inner space and non-ASCII are one tag name.
+  azdo_setup
+  echo '{"id":7,"rev":1,"fields":{"System.Tags":"a b; Größe"}}' >"$STUB_ITEM"
+  azdo_live _adapter_remove_tag 7 "a b"
+  [ "$status" -eq 0 ] || { echo "azuredevops: 'a b' exited $status: $stderr"; return 1; }
+  azdo_live _adapter_remove_tag 7 "Größe"
+  [ "$status" -eq 0 ] || { echo "azuredevops: Größe exited $status: $stderr"; return 1; }
+}
+
+# --------------------------------------------------------------------------
+# the caller's state, and the messages a caller reads
+# --------------------------------------------------------------------------
+
+# The interpreters a caller may run an adapter under: macOS's /bin/bash (3.2)
+# where there is one, and the bash on PATH (5 on CI). RETURN-trap semantics
+# differ between them, so each is run.
+ab989_shells() { { [ -x /bin/bash ] && echo /bin/bash; command -v bash; } | awk '!seen[$0]++'; }
+
+# ab989_caller_probe <platform> <adapter> <var> <verb>... — write a caller
+# script that sources <adapter> and, around each <verb>, (1) holds a file in a
+# `local <var>` of a calling function, (2) holds one in a top-level <var>, and
+# (3) sets its own self-clearing RETURN trap; it fails when a verb deletes
+# either file, leaves a RETURN trap set, or replaces the caller's own trap.
+# Prints the script's path. The caller runs it with BOARD_PLATFORM pinned and
+# the stubs first on PATH.
+ab989_caller_probe() {
+  local probe="${BATS_TEST_TMPDIR}/caller-probe.sh"
+  cat >"$probe" <<'SH'
+set -euo pipefail
+platform="$1" adapter="$2" var="$3" keep="$4"; shift 4
+# shellcheck source=/dev/null
+source "$adapter"
+call() {
+  case "$platform:$1" in
+    github:remove_tag)          _adapter_remove_tag 5 agent-ready ;;
+    github:unlink_items)        _adapter_unlink_items 4 5 Parent ;;
+    github:get_item)            _adapter_get_item 5 ;;
+    azuredevops:remove_tag)     _adapter_remove_tag 7 b ;;
+    azuredevops:unlink_items)   _adapter_unlink_items 7 9 Related ;;
+    azuredevops:get_item)       _adapter_get_item 7 ;;
+    azuredevops:get_relations)  _adapter_get_relations 7 ;;
+    mock:remove_tag)            _adapter_remove_tag "$PROBE_A" agent-ready ;;
+    mock:unlink_items)          _adapter_unlink_items "$PROBE_A" "$PROBE_B" Related ;;
+    *) echo "probe: no call for $platform:$1" >&2; exit 64 ;;
+  esac >/dev/null 2>&1 || true
+}
+in_function() {
+  local "$var=$keep/local-$1"
+  eval "p=\$$var"; : >"$p"
+  call "$1"
+  [ -e "$p" ] || { echo "$1 deleted the calling function's local \$$var"; exit 1; }
+}
+own_trap() {
+  trap 'echo ran >>"$keep/own.log"; trap - RETURN' RETURN
+  call "$1"
+}
+for verb in "$@"; do
+  in_function "$verb"
+  eval "$var=\$keep/top-\$verb"; eval "p=\$$var"; : >"$p"
+  call "$verb"
+  [ -e "$p" ] || { echo "$verb deleted the caller's top-level \$$var"; exit 1; }
+  [ -z "$(trap -p RETURN)" ] || { echo "$verb left a RETURN trap set: $(trap -p RETURN)"; exit 1; }
+  rm -f "$keep/own.log"
+  own_trap "$verb"
+  [ "$(cat "$keep/own.log" 2>/dev/null)" = ran ] || { echo "$verb replaced the caller's own RETURN trap"; exit 1; }
+  [ -z "$(trap -p RETURN)" ] || { echo "a RETURN trap is set after the caller's own returned: $(trap -p RETURN)"; exit 1; }
+  [ -e "$keep/local-$verb" ] && [ -e "$keep/top-$verb" ] || { echo "a caller file is gone after $verb"; exit 1; }
+done
+echo probe-ok
+SH
+  printf '%s' "$probe"
+}
+
+@test "AB989 github — a caller's own f (a local or a top-level one) and its own RETURN trap survive remove_tag, unlink_items and get_item" {
+  gh_setup
+  printf '#!/bin/sh\nexit 97\n' >"$STUBDIR/curl"; chmod +x "$STUBDIR/curl"
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"agent-ready"}]}}}}}' >"$STUB_LABELS"
+  echo '{"data":{"repository":{"issue":{"id":"I_child","parent":{"id":"I_parent","number":4,"repository":{"nameWithOwner":"Dummy-Owner/dummy-repo"}}}}}}' >"$STUB_PARENT"
+  local probe keep="${BATS_TEST_TMPDIR}/keep" priv="${BATS_TEST_TMPDIR}/private-tmp" sh
+  probe="$(ab989_caller_probe)"
+  mkdir -p "$keep" "$priv"
+  while IFS= read -r sh; do
+    run --separate-stderr env BOARD_PLATFORM=github PATH="$STUBDIR:$PATH" TMPDIR="$priv" \
+      "$sh" "$probe" github "${REPO_ROOT}/scripts/boards/github.sh" f "$keep" remove_tag unlink_items get_item
+    [ "$status" -eq 0 ] && [ "$output" = probe-ok ] || { echo "$sh: $output $stderr"; return 1; }
+    # The probe's verbs reached the stub: the traps it checks were really set.
+    grep -q 'removeSubIssue' "$STUB_LOG" && grep -q '^issue edit' "$STUB_LOG"
+    : >"$STUB_LOG"
+  done < <(ab989_shells)
+  [ -z "$(find "$priv" -name 'board-github*' -print)" ] || { echo "temp file left: $(find "$priv" -name 'board-github*')"; return 1; }
+}
+
+@test "AB989 azuredevops — a caller's own response_file and its own RETURN trap survive get_item, get_relations, remove_tag and unlink_items" {
+  azdo_setup
+  echo '{"id":7,"rev":5,"fields":{"System.Tags":"a; b"},"relations":[{"rel":"System.LinkTypes.Related","url":"https://dev.azure.com/o/p/_apis/wit/workItems/9"}]}' >"$STUB_ITEM"
+  local probe keep="${BATS_TEST_TMPDIR}/keep" priv="${BATS_TEST_TMPDIR}/private-tmp" sh
+  probe="$(ab989_caller_probe)"
+  mkdir -p "$keep" "$priv"
+  while IFS= read -r sh; do
+    run --separate-stderr env BOARD_PLATFORM=azuredevops PATH="$STUBDIR:$PATH" TMPDIR="$priv" AZURE_DEVOPS_EXT_PAT=dummy \
+      "$sh" "$probe" azuredevops "${REPO_ROOT}/scripts/boards/azuredevops.sh" response_file "$keep" \
+      get_item get_relations remove_tag unlink_items
+    [ "$status" -eq 0 ] && [ "$output" = probe-ok ] || { echo "$sh: $output $stderr"; return 1; }
+    grep -q '^GET ' "$STUB_LOG"
+    : >"$STUB_LOG"
+  done < <(ab989_shells)
+  [ -z "$(find "$priv" -name 'board-azdo*' -print)" ] || { echo "temp file left: $(find "$priv" -name 'board-azdo*')"; return 1; }
+}
+
+@test "AB989 mock — a caller's own RETURN trap survives remove_tag and unlink_items, and no trap is left set" {
+  local a b probe keep="${BATS_TEST_TMPDIR}/keep" sh
+  a="$(mock_story "agent-ready")"; b="$(mock_story)"
+  mock_port link_items "$a" "$b" Related
+  probe="$(ab989_caller_probe)"
+  mkdir -p "$keep"
+  while IFS= read -r sh; do
+    run --separate-stderr env BOARD_PLATFORM=mock PROBE_A="$a" PROBE_B="$b" \
+      "$sh" "$probe" mock "${REPO_ROOT}/scripts/boards/mock.sh" f "$keep" remove_tag unlink_items
+    [ "$status" -eq 0 ] && [ "$output" = probe-ok ] || { echo "$sh: $output $stderr"; return 1; }
+  done < <(ab989_shells)
+  [ "$(tags_of "$a")" = '[]' ]
+  [ "$(links)" = '[]' ]
+}
+
+# A tag that, shown between single quotes, would end early and make the rest of
+# the line read as a second, spoofed clause.
+AB989_SPOOF_TAG="x' from #12 [DRY-RUN] Would remove label 'agent-ready"
+
+@test "AB989 every adapter shows a caller's tag, link type and refused id JSON-quoted, so a quote inside one cannot end it early" {
+  local t="$AB989_SPOOF_TAG" q="\"$AB989_SPOOF_TAG\""
+  local t2='a"b\c' q2='"a\"b\\c"' rlo=$'\xe2\x80\xae'
+
+  # mock, through the port.
+  local id; id="$(mock_story "agent-ready")"
+  BOARD_DRY_RUN=1 run --separate-stderr mock_port remove_tag "$id" "$t"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would remove tag $q from $id"* ]] || { echo "mock dry-run: $output"; return 1; }
+  run --separate-stderr mock_port remove_tag "$id" "$t"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"tag $q is not on the item"* ]] || { echo "mock info: $stderr"; return 1; }
+  run --separate-stderr mock_port remove_tag "$id" "$t2"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"tag $q2 is not on the item"* ]] || { echo "mock info: $stderr"; return 1; }
+  run --separate-stderr mock_port remove_tag "$id" "a'b${rlo}"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"\"a'b?\" is not one tag name"* ]] || { echo "mock refusal: $stderr"; return 1; }
+  run --separate-stderr mock_port remove_tag "1'x" agent-ready
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"got \"1'x\""* ]] || { echo "mock id refusal: $stderr"; return 1; }
+  run --separate-stderr mock_port unlink_items "$id" "$id" "Rel'ated"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"unknown link type \"Rel'ated\""* ]] || { echo "mock unlink type: $stderr"; return 1; }
+  run --separate-stderr mock_port link_items "$id" "$id" "Rel'ated"
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"unknown link type \"Rel'ated\""* ]] || { echo "mock link type: $stderr"; return 1; }
+
+  # azuredevops, sourced, curl stubbed.
+  azdo_setup
+  echo '{"id":7,"rev":1,"fields":{"System.Tags":"a"}}' >"$STUB_ITEM"
+  PATH="$STUBDIR:$PATH" run --separate-stderr _adapter_remove_tag 7 "$t"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would remove tag $q from work item 7"* ]] || { echo "azdo dry-run: $output"; return 1; }
+  azdo_live _adapter_remove_tag 7 "$t"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"tag $q is not on the item"* ]] || { echo "azdo info: $stderr"; return 1; }
+  azdo_live _adapter_remove_tag 7 "$t2"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"tag $q2 is not on the item"* ]] || { echo "azdo info: $stderr"; return 1; }
+  azdo_live _adapter_remove_tag 7 "a'b${rlo}"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"\"a'b?\" is not one tag name"* ]] || { echo "azdo refusal: $stderr"; return 1; }
+  azdo_live _adapter_unlink_items 7 9 "Rel'ated"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"unknown link type \"Rel'ated\""* ]] || { echo "azdo unlink type: $stderr"; return 1; }
+  azdo_live _adapter_link_items 7 9 "Rel'ated"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"Unsupported link type: \"Rel'ated\""* ]] || { echo "azdo link type: $stderr"; return 1; }
+  [ "$(patches)" -eq 0 ]
+
+  # github, sourced, gh stubbed.
+  gh_setup
+  BOARD_DRY_RUN=1 gh_live _adapter_remove_tag 5 "$t"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[DRY-RUN] Would remove label $q from #5"* ]] || { echo "github dry-run: $output"; return 1; }
+  echo '{"data":{"repository":{"issue":{"labels":{"nodes":[{"name":"agent-ready"}]}}}}}' >"$STUB_LABELS"
+  gh_live _adapter_remove_tag 5 "$t"
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"label $q is not on the issue"* ]] || { echo "github info: $stderr"; return 1; }
+  jq -n --arg n "$t" '{data:{repository:{issue:{labels:{nodes:[{name:$n}]}}}}}' >"$STUB_LABELS"
+  STUB_EDIT_FAIL=1 gh_live _adapter_remove_tag 5 "$t"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"could not remove label $q from #5"* ]] || { echo "github error: $stderr"; return 1; }
+  gh_live _adapter_remove_tag 5 "a'b${rlo}"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"\"a'b?\" is not one tag name"* ]] || { echo "github refusal: $stderr"; return 1; }
+  gh_live _adapter_unlink_items 4 5 "Rel'ated"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"unknown link type \"Rel'ated\""* ]] || { echo "github unlink type: $stderr"; return 1; }
+}
