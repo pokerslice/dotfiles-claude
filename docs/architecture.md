@@ -7,7 +7,7 @@ config projected into `~/.claude/`, governed by mechanisms rather than prose.
 ## Shape
 
 ```
-home/                    # projected into ~/.claude/ by scripts/install.sh
+home/                    # projected into ~/.claude/ from a release by scripts/install.sh
 ├── CLAUDE.md            # global config — a short pointer list, line-capped
 ├── settings.base.json   # the shipped permission/sandbox source of truth
 ├── agents/              # 5 specialists, dispatched by classification
@@ -17,6 +17,36 @@ scripts/                 # board port, forge port, validators, install, drain he
 tests/                   # requirements/ (REQ-*) + harness/ (mechanism conformance)
 docs/                    # this map + the references that survive as contracts
 ```
+
+## Releases, not workspaces, are in effect
+
+The harness sessions run is a **published release** (REQ AB#1029, AB#1045),
+never a clone of this repo. `scripts/install.sh --release <tag>` verifies the
+tag is published (it names the same commit on `origin` and is reachable from
+`origin`'s default branch), exports its tree into a release store outside every
+checkout and outside `~/.claude`, and points `~/.claude` at it:
+
+```
+~/.claude-harness/                 # the store ($CLAUDE_HARNESS_STORE overrides)
+├── releases/<tag>/                # the tag's tree, no .git
+│   └── .release.json              # tag, commit, tree, sha256 of every file
+├── current  -> releases/<tag>     # the release in effect
+└── previous -> releases/<tag>     # what --rollback puts back
+~/.claude/{CLAUDE.md,agents,hooks,boards,templates,skills/*,forge/*}
+                                   # links through ~/.claude-harness/current/…
+```
+
+Putting a release into effect is one rename of `current`, after the staged
+release has been verified against its tree and judged against the machine, so
+an interrupted rollout leaves the previous release whole and a rollout rewrites
+no existing link in `~/.claude`. `install.sh --check` judges the machine
+against the store's manifest and names the release in effect, giving the same
+answer from every clone; what describes a clone (its `core.hooksPath`, runtime
+leftovers in its tree) is `install.sh --check-workspace`'s. No flag, environment
+variable or setting puts a workspace into effect, and `--check` fails on any
+installed artifact that resolves into a git checkout. A change is exercised by
+running its tests from its workspace, and reaches sessions only by being
+released and rolled out.
 
 ## The loop
 

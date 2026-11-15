@@ -3,9 +3,11 @@
 Personal Claude Code configuration — agents, the `/drain` loop, and global standards.
 
 This repo is the **source** tree; `~/.claude` is the **runtime** tree. `scripts/install.sh`
-projects the authored config under `home/` into a real `~/.claude` directory via symlinks.
-Runtime state (sessions, history, telemetry, caches) lives only in `~/.claude` and never
-enters git.
+rolls a published **release** (a tag on `origin`'s default branch) out into a release store
+outside every clone (`~/.claude-harness`) and projects it into a real `~/.claude` directory
+via symlinks through `~/.claude-harness/current`. A clone is never the harness in effect:
+its branch, uncommitted edits or removal change nothing sessions run. Runtime state
+(sessions, history, telemetry, caches) lives only in `~/.claude` and never enters git.
 
 See **[Architecture](docs/architecture.md)** for the harness map and the **[Security model](docs/security.md)** for the Zero Trust controls (permissions: allow-by-default + denylist, sandboxing, observability/audit logging, enforced approval, supply-chain, incident response).
 
@@ -24,7 +26,8 @@ dotfiles-claude/
 │   └── skills/                      # One directory per skill, linked individually
 │
 ├── scripts/
-│   ├── install.sh                   # Projects home/ into ~/.claude (--dry-run, --check)
+│   ├── install.sh                   # Rolls a release out into ~/.claude (--release,
+│                                    #   --rollback, --check, --check-workspace)
 │   ├── validate-config.sh           # Config + agent linter (CI gate)
 │   ├── boards/                      # Board port, adapters, contract parser and
 │                                    #   board-structure schema → ~/.claude/boards
@@ -47,7 +50,7 @@ dotfiles-claude/
 The transitional root `agents`, `hooks`, `skills` and `CLAUDE.md` symlinks are gone as of
 Phase 2. A machine still on the old whole-repo symlink (`~/.claude` → this repo) now has a
 **degraded harness**: hooks and agent discovery no longer resolve, because those paths only
-exist under `home/` now. That machine **must run `bash scripts/install.sh`** before further
+exist under `home/` now. That machine **must run `bash scripts/install.sh --release <tag>`** before further
 use. The repo-root `settings.json` is kept a little longer, purely so a `git pull` on such a
 machine doesn't leave Claude Code without settings entirely — it is a transitional real-file
 copy of `home/settings.base.json` (see below) and it, too, is removed once every machine is
@@ -102,10 +105,10 @@ combination reduces to one row from each table.
 
 | # | You have | Do |
 |---|---|---|
-| M1 | No `~/.claude` at all | Clone + `bash scripts/install.sh` — see [Setup (new machine)](#setup-new-machine) |
-| M2 | A plain `~/.claude` from a vanilla Claude Code install | Run `install.sh`. It **never overwrites**: a real file/dir where a projection link belongs (own `CLAUDE.md`, `agents/`, `skills/`, …) stops the run with "exists and is not a symlink — move it aside and re-run". Move those aside (fold anything you want to keep into this repo's `home/`), re-run. Runtime state (sessions, history, caches) is untouched; a hand-made `~/.claude/settings.json` is backed up to `settings.json.pre-install.<timestamp>`, machine-local preferences move to `~/.claude/settings.machine.json` |
-| M3 | The legacy whole-repo symlink (`~/.claude` → this repo) | Run `install.sh` — the de-symlink migration is automatic and moves runtime state into a real `~/.claude` first |
-| M4 | An installed machine, repo has new commits | `git pull`, re-run `install.sh` — see [Sync across machines](#sync-across-machines) |
+| M1 | No `~/.claude` at all | Clone + `bash scripts/install.sh --release <tag>` — see [Setup (new machine)](#setup-new-machine) |
+| M2 | A plain `~/.claude` from a vanilla Claude Code install | Run `install.sh --release <tag>`. It **never overwrites**: a real file/dir where a projection link belongs (own `CLAUDE.md`, `agents/`, `skills/`, …) stops the run with "exists and is not a symlink — move it aside and re-run". Move those aside (fold anything you want to keep into this repo's `home/`), re-run. Runtime state (sessions, history, caches) is untouched; a hand-made `~/.claude/settings.json` is backed up to `settings.json.pre-install.<timestamp>`, machine-local preferences move to `~/.claude/settings.machine.json` |
+| M3 | The legacy whole-repo symlink (`~/.claude` → this repo), or links that still point into a clone | Run `install.sh --release <tag>` from that clone — the migration is automatic: runtime state moves into a real `~/.claude` first, and every link is moved onto the release store |
+| M4 | An installed machine, a newer release is published | `git fetch --tags`, then `install.sh --release <new tag>` — see [Sync across machines](#sync-across-machines) |
 
 Machine prerequisites, in order of how loudly things break without them: **`jq`**
 (hard requirement — without it every governance hook is inert and `install.sh`
@@ -137,17 +140,25 @@ checkpoint, not an inherited permission.
 ```bash
 git clone git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
 cd ~/git/dotfiles-claude
-bash scripts/install.sh
+bash scripts/install.sh --release vX.Y.Z
 ```
 
 `install.sh` is idempotent and self-verifying:
 
 | Command | Effect |
 |---------|--------|
-| `bash scripts/install.sh` | Applies the projection (migrating a legacy `~/.claude` symlink on first run) |
-| `bash scripts/install.sh --dry-run` | Prints every action, changes nothing |
-| `bash scripts/install.sh --check` | Verifies links, generated settings and source-tree purity; non-zero exit on drift |
-| `bash scripts/install.sh --no-mcp` | Skips MCP server registration |
+| `bash scripts/install.sh --release <tag>` | Rolls out a **published release**: the tag must exist in this clone, name the same commit on `origin`, and be reachable from `origin`'s default branch — a branch, a commit, a local-only tag or a path is refused with the reason. The tag's tree is exported (no `.git`) into `~/.claude-harness/releases/<tag>/`, verified blob by blob against the tag, given a manifest (`.release.json`: tag, commit, tree, sha256 of every file), judged against this machine, and only then put into effect by replacing `~/.claude-harness/current` with one rename — an interrupted rollout leaves the previous release whole. Migrates a legacy `~/.claude` symlink, or links into a clone, on first run |
+| `bash scripts/install.sh --rollback` | Puts the previous release back (`current` ⇄ `previous`) |
+| `bash scripts/install.sh` | Repairs the installation of the release in effect; with none in effect it refuses. It never installs the clone it runs from |
+| `bash scripts/install.sh --check` | Verifies the **machine** against the release in effect — links resolve through `current` and into no git checkout, the files the manifest declares are present, the rendered settings match — and names that release. Same answer from every clone, including one without the tag |
+| `bash scripts/install.sh --check-workspace` | Verifies **this clone**: no runtime (git-ignored) entries in its tree, its `core.hooksPath` wiring |
+| `--dry-run` / `--no-mcp` | Print every action and change nothing / skip MCP server registration |
+
+The store is `~/.claude-harness` unless `CLAUDE_HARNESS_STORE` names another absolute path;
+a store inside `~/.claude` or inside any git checkout is refused. There is **no** way to put
+a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, no
+`harnessSource` setting (each is refused by name). A change is exercised by running its
+tests from the workspace, and reaches sessions only by being released and rolled out.
 
 Then edit `~/.claude/secrets.env` with your AzDO credentials and re-run to register MCP servers.
 
@@ -161,9 +172,11 @@ home/settings.base.json  +  ~/.claude/settings.machine.json  →  ~/.claude/sett
 ```
 
 The overlay is untracked and unreviewed, so it is confined to an **allowlist**: only
-`model`, `effortLevel` and `tui` are honoured, seeded from
+`model`, `effortLevel` and `tui` are honoured, and only as plain names (a value that is a
+path, starting with `/` or `~`, is dropped), seeded from
 `home/settings.machine.example.json` on first install. Any other key is dropped with a
-warning naming it — the overlay can never weaken `permissions.deny`/`ask` or replace the
+warning naming it (a `harnessSource` key fails the run: no setting can name a workspace as
+the source of the harness) — the overlay can never weaken `permissions.deny`/`ask` or replace the
 hooks block. Shared policy (permissions, hooks) lives in `settings.base.json` where
 it is reviewed, and `validate-config.sh` gates its security content in CI, including an
 allowlist of its top-level keys that keeps plugins and marketplaces out (AB#663). The overlay is
@@ -176,8 +189,9 @@ path. Set those in the tracked, reviewed `settings.base.json` instead; a top-lev
 does not carry yet, such as `statusLine`, must first be added to that allowlist in
 `validate-config.sh`, itself a reviewed change.
 
-`install.sh --check` re-renders the merge and compares it against the installed file, so a
-hand-edit of `~/.claude/settings.json` is caught even if it keeps the `_generated` marker.
+`install.sh --check` re-renders the merge from the release in effect and compares it against
+the installed file, so a hand-edit of `~/.claude/settings.json` is caught even if it keeps
+the `_generated` marker; the failure names the top-level keys that differ.
 
 The repo-root `settings.json` is a transitional **real-file copy** of `settings.base.json`,
 not a symlink: until `install.sh` has run, `~/.claude` is still the whole-repo symlink, and a
@@ -216,11 +230,12 @@ reserved supply-chain slot rather than a safe one.
 
 ## Sync across machines
 
-Plain git — there is no auto-commit wrapper:
+Plain git to learn of a release, then a rollout — pulling a clone changes nothing in effect:
 
 ```bash
-cd ~/git/dotfiles-claude && git pull
-bash scripts/install.sh      # only needed when the projection map changed
+cd ~/git/dotfiles-claude && git fetch origin --tags
+bash scripts/install.sh --release vX.Y.Z    # put the new release into effect
+bash scripts/install.sh --check             # names the release in effect
 ```
 
 ## Onboarding a project (`/onboard-project`)
@@ -472,7 +487,9 @@ not fail the release).
 ### Installing a released version
 
 ```bash
-git clone --branch vX.Y.Z --depth 1 \
-  git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
-cd ~/git/dotfiles-claude && bash scripts/install.sh
+git clone git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
+cd ~/git/dotfiles-claude && bash scripts/install.sh --release vX.Y.Z
 ```
+
+(A full clone, not `--depth 1`: the rollout checks the tag is reachable from `origin`'s
+default branch, which needs that branch's history.)
