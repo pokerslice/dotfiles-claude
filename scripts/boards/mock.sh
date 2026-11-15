@@ -43,6 +43,13 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # 
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"   # get_comments sanitizes untrusted comment prose (AB#628)
 
+# Every RETURN trap in this adapter clears itself: trap '…; trap - RETURN' RETURN.
+# bash keeps a RETURN trap set after the function that set it returns, so a
+# plain one runs again as each calling function returns, and it replaces the
+# caller's own RETURN trap (AB#989). _mock_unlock is idempotent, but the
+# caller's trap is still lost. Self-clearing, it runs once, in its own
+# function, on bash 3.2 and 5.
+
 # Resolve the state path once: $MOCK_BOARD_STATE, else .claude/mock-board.json
 # at the git toplevel, else in the working directory.
 _mock_default_state() {
@@ -764,7 +771,7 @@ _adapter_create_item() {
   # Live: the id this item gets is decided from the same snapshot that is
   # written back, so two concurrent creates cannot be handed the same one.
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   state="$(_mock_read)" || return 3
   _mock_check_type "$state" "$wit" || return 3
   id="$(printf '%s' "$state" | jq -r '.nextId')"
@@ -832,7 +839,7 @@ _adapter_update_item() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: update_item $id — not found, skipping" >&2
@@ -871,7 +878,7 @@ _adapter_link_items() {
     child)     type=Child ;;
     related)   type=Related ;;
     satisfies) type=Satisfies ;;
-    *) echo "  ERROR: unknown link type '$(_mock_shown "$type")' (Parent|Child|Related|Satisfies)" >&2; return 3 ;;
+    *) echo "  ERROR: unknown link type $(_mock_quoted "$(_mock_shown "$type")") (Parent|Child|Related|Satisfies)" >&2; return 3 ;;
   esac
 
   if _mock_is_dry_run; then
@@ -880,7 +887,7 @@ _adapter_link_items() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   local missing=""
   printf '%s' "$state" | jq -e --arg id "$from" '.items[$id] != null' >/dev/null || missing="$from"
@@ -980,7 +987,7 @@ _adapter_claim_item() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: claim_item $id — not found, skipping" >&2
@@ -1099,7 +1106,7 @@ _adapter_delete_item() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: delete_item $id — not found, skipping" >&2
@@ -1134,7 +1141,7 @@ _adapter_add_comment() {
   # WHOLE board, so an unlocked read would let a concurrent write to a
   # different item be overwritten by this one's stale copy of it.
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   if ! printf '%s' "$state" | jq -e --arg id "$id" '.items[$id] != null' >/dev/null; then
     echo "  WARN: add_comment $id — not found, skipping" >&2
@@ -1199,6 +1206,16 @@ _mock_shown() (
   printf '%s' "$out"
 )
 
+# _mock_quoted <text> — <text> as one JSON string ("a'b", with a '"' or '\' in
+# it escaped), the one form every message shows a caller's tag, link type or
+# refused id in: a quote character inside the value cannot end it early and
+# make the rest of the line read as the adapter's own words (AB#989). Quote
+# only text that is already terminal-inert — an accepted tag, or the
+# _mock_shown form of a value.
+_mock_quoted() {
+  jq -nr --arg t "${1-}" '$t | @json'
+}
+
 # _mock_check_tag <operation> <tag> — a tag is one non-empty name: no comma or
 # semicolon (the separators every adapter's tag list uses, so a value carrying
 # one names several tags, not one), no control character, and no leading or
@@ -1216,7 +1233,7 @@ _mock_check_tag() (
     ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*) ;;
     *) [ "$(_mock_shown "$tag")" = "$tag" ] && return 0 ;;
   esac
-  echo "  ERROR: $op — '$(_mock_shown "$tag")' is not one tag name (empty, a separator, a control, invisible or bidi character, or surrounding or repeated whitespace)" >&2
+  echo "  ERROR: $op — $(_mock_quoted "$(_mock_shown "$tag")") is not one tag name (empty, a separator, a control, invisible or bidi character, or surrounding or repeated whitespace)" >&2
   return 3
 )
 
@@ -1228,7 +1245,7 @@ _mock_check_tag() (
 _mock_check_id() {
   case "${2-}" in
     ''|*[!0-9]*)
-      echo "  ERROR: $1 — work item id must be a plain integer (digits only), got '$(_mock_shown "${2-}")'" >&2
+      echo "  ERROR: $1 — work item id must be a plain integer (digits only), got $(_mock_quoted "$(_mock_shown "${2-}")")" >&2
       return 3 ;;
   esac
   local id="${2#"${2%%[!0]*}"}"
@@ -1263,14 +1280,14 @@ _adapter_remove_tag() {
   _mock_check_tag "remove_tag" "$tag" || return 3
 
   if _mock_is_dry_run; then
-    echo "  [DRY-RUN] Would remove tag '$tag' from $id"
+    echo "  [DRY-RUN] Would remove tag $(_mock_quoted "$tag") from $id"
     return 0
   fi
 
   # The lock spans the read, the presence test and the write: the tag list is
   # rewritten from this snapshot, so a concurrent change must not be lost.
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   rc=0
   # shellcheck disable=SC2016  # a jq program: $id/$t are jq variables
@@ -1287,7 +1304,7 @@ _adapter_remove_tag() {
       | any((.items[$id].tags // [])[]; type == "string" and ascii_downcase == $t)' || rc=$?
   case "$rc" in
     0) ;;
-    1) echo "  INFO: remove_tag $id — tag '$tag' is not on the item; nothing to remove" >&2; return 1 ;;
+    1) echo "  INFO: remove_tag $id — tag $(_mock_quoted "$tag") is not on the item; nothing to remove" >&2; return 1 ;;
     *) return 3 ;;
   esac
   local next
@@ -1315,7 +1332,7 @@ _adapter_unlink_items() {
   case "$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')" in
     parent)  kind=Parent ;;
     related) kind=Related ;;
-    *) echo "  ERROR: unlink_items — unknown link type '$(_mock_shown "$3")' (Parent|Related)" >&2; return 3 ;;
+    *) echo "  ERROR: unlink_items — unknown link type $(_mock_quoted "$(_mock_shown "$3")") (Parent|Related)" >&2; return 3 ;;
   esac
 
   if _mock_is_dry_run; then
@@ -1324,7 +1341,7 @@ _adapter_unlink_items() {
   fi
 
   _mock_lock || return 3
-  trap '_mock_unlock' RETURN
+  trap '_mock_unlock; trap - RETURN' RETURN
   local state; state="$(_mock_read)" || return 3
   local missing="" end
   for end in "$from" "$to"; do

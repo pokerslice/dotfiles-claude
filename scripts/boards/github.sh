@@ -65,6 +65,13 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # 
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"   # get_comments sanitizes untrusted comment prose (AB#628)
 
+# Every RETURN trap in this adapter clears itself: trap '…; trap - RETURN' RETURN.
+# bash keeps a RETURN trap set after the function that set it returns, so a
+# plain one runs again as each calling function returns — and its "${f:-}"
+# then names the CALLER's variable of that name, deleting the caller's file, and
+# it replaces the caller's own RETURN trap (AB#989). Self-clearing, it runs
+# once, in its own function, on bash 3.2 and 5.
+
 # Resolved once per run: LIVE or DRY-RUN (the WRITE mode)
 _GH_MODE=""
 # Resolved lazily, once per run, by the read gate: 1 = a usable gh session exists,
@@ -169,7 +176,7 @@ _gh_state_opt_id() {
 # _gh_load_state_opts — populate _GH_STATE_OPT_MAP (name -> option id) once
 _gh_load_state_opts() {
   [ -n "$_GH_STATE_OPT_LOADED" ] && return 0
-  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   local rc=0
   # Load options from the single-select field GH_FIELD_STATE_ID points at (by node
   # id — NOT by field(name:"State"), which does not exist on this board: the real
@@ -191,7 +198,7 @@ _gh_load_state_opts() {
 # _gh_issue_node — issue number -> issue node id (skip 1 if missing)
 _gh_issue_node() {
   local num="$1" f rc=0
-  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "lookup issue #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
@@ -204,7 +211,7 @@ _gh_issue_node() {
 # _gh_item_id — issue number -> Project v2 item id, adding it to the project if absent
 _gh_item_id() {
   local num="$1" f rc=0
-  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "resolve project item for #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id projectItems(first:20){nodes{id project{id}}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
@@ -224,13 +231,13 @@ _gh_item_id() {
 
 # _gh_set_text / _gh_set_number / _gh_set_state — write a Project v2 field value
 _gh_set_text() {  # <item_id> <field_id> <value>
-  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "set text field" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -f v="$3"
 }
 _gh_set_number() {  # <item_id> <field_id> <number>
-  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "set number field" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$v:Float!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{number:$v}}){projectV2Item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$2" -F v="$3"
@@ -239,7 +246,7 @@ _gh_set_state() {  # <item_id> <state_name>
   _gh_load_state_opts || return 2
   local oid; oid="$(_gh_state_opt_id "$2")"
   if [ -z "$oid" ]; then echo "  ERROR: unknown State option '$2'" >&2; return 2; fi
-  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "set State=$2" \
     -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){projectV2Item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$1" -f f="$GH_FIELD_STATE_ID" -f o="$oid"
@@ -345,7 +352,7 @@ _adapter_create_item() {
   local -a args=(repos/"$GITHUB_OWNER"/"$GITHUB_REPO"/issues -f title="$title" -f type="$wit")
   [ -n "$body" ] && args+=(-f body="$body")
   local l; for l in ${labels[@]+"${labels[@]}"}; do args+=(-f "labels[]=$l"); done
-  local resp; resp="$(mktemp "${TMPDIR:-/tmp}/board-github-resp.XXXXXX")"; trap 'rm -f "${resp:-}"' RETURN
+  local resp; resp="$(mktemp "${TMPDIR:-/tmp}/board-github-resp.XXXXXX")"; trap 'rm -f "${resp:-}"; trap - RETURN' RETURN
   if ! gh api "${args[@]}" >"$resp" 2>/dev/null; then
     echo "  ERROR: failed to create issue (type='$wit')" >&2; return 2
   fi
@@ -414,7 +421,7 @@ _adapter_link_items() {
       local pnode cnode rc=0
       pnode="$(_gh_issue_node "$parent_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
       cnode="$(_gh_issue_node "$child_num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
-      local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+      local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
       _gh_gql "$f" "add sub-issue #$child_num under #$parent_num" \
         -f query='mutation($p:ID!,$c:ID!){addSubIssue(input:{issueId:$p,subIssueId:$c}){issue{number}}}' \
         -f p="$pnode" -f c="$cnode"
@@ -422,7 +429,7 @@ _adapter_link_items() {
     satisfies)
       # Record on the "from" (Story) item's Satisfies field; append if present.
       local item rc=0; item="$(_gh_item_id "$from")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
-      local cur f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+      local cur f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
       _gh_gql "$f" "read Satisfies for #$from" \
         -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){projectItems(first:20){nodes{fieldValueByName(name:"Satisfies"){... on ProjectV2ItemFieldTextValue{text}}}}}}}' \
         -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$from" || true
@@ -465,7 +472,7 @@ _adapter_get_comments() {
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
-  local rf ef; rf="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; ef="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${rf:-}" "${ef:-}"' RETURN
+  local rf ef; rf="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; ef="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${rf:-}" "${ef:-}"; trap - RETURN' RETURN
   if ! gh issue view "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --json comments >"$rf" 2>"$ef"; then
     # Distinguish "not found" (DECLINED, skip) from any OTHER failure (error) — auth
     # expiry, rate limiting, a 5xx, a network drop. Collapsing them into skip would
@@ -534,7 +541,7 @@ _adapter_claim_item() {
     echo "  [DRY-RUN] Would claim #$num for $owner"; return 0
   fi
 
-  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "read #$num for claim" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
       assignees(first:5){nodes{login}}
@@ -641,7 +648,7 @@ _adapter_get_item() {
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
-  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "get #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
       number title body state issueType{name}
@@ -675,7 +682,7 @@ _adapter_get_relations() {
   _gh_check_config || return 2
   local num="$1"
   _gh_require_read_auth || return 2
-  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f rc=0; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "get relations for #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
       parent{number repository{nameWithOwner}}
@@ -739,7 +746,7 @@ _adapter_delete_item() {
 
   if [ -n "$destroy" ]; then
     local node rc=0; node="$(_gh_issue_node "$num")" || rc=$?; [ "$rc" -ne 0 ] && return "$rc"
-    local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+    local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
     _gh_gql "$f" "delete issue #$num" \
       -f query='mutation($id:ID!){deleteIssue(input:{issueId:$id}){repository{id}}}' \
       -f id="$node" || return 2
@@ -752,7 +759,7 @@ _adapter_delete_item() {
   fi
   local item rc=0; item="$(_gh_item_id "$num")" || rc=$?
   [ "$rc" -ne 0 ] && return 0   # issue closed; item not on board — nothing to archive
-  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"' RETURN
+  local f; f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")"; trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "archive project item for #$num" \
     -f query='mutation($p:ID!,$i:ID!){archiveProjectV2Item(input:{projectId:$p,itemId:$i}){item{id}}}' \
     -f p="$GITHUB_PROJECT_ID" -f i="$item" || \
@@ -782,6 +789,15 @@ _gh_shown() (
   printf '%s' "$out"
 )
 
+# _gh_quoted <text> — <text> as one JSON string ("a'b", with a '"' or '\' in it
+# escaped), the one form every message shows a caller's tag or link type in:
+# a quote character inside the value cannot end it early and make the rest of
+# the line read as the adapter's own words (AB#989). Quote only text that is
+# already terminal-inert — an accepted tag, or the _gh_shown form of one.
+_gh_quoted() {
+  jq -nr --arg t "${1-}" '$t | @json'
+}
+
 # _gh_check_tag <operation> <tag> — a tag (label) is one non-empty name: no ','
 # or '"' (`gh issue edit --remove-label` parses its value as one CSV record, so
 # a comma splits it and a double quote is unquoted: '"agent-ready"' would
@@ -798,7 +814,7 @@ _gh_check_tag() (
     ''|*[,\;\"]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*) ;;
     *) [ "$(_gh_shown "$tag")" = "$tag" ] && return 0 ;;
   esac
-  echo "  ERROR: $1 — '$(_gh_shown "$tag")' is not one tag name (empty, a separator or double quote, a control, invisible or bidi character, or surrounding or repeated whitespace); refusing before any request" >&2
+  echo "  ERROR: $1 — $(_gh_quoted "$(_gh_shown "$tag")") is not one tag name (empty, a separator or double quote, a control, invisible or bidi character, or surrounding or repeated whitespace); refusing before any request" >&2
   return 2
 )
 
@@ -830,13 +846,13 @@ _adapter_remove_tag() {
   num="$(_gh_canon_id "$1")"
 
   if [ "$_GH_MODE" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would remove label '$tag' from #$num"
+    echo "  [DRY-RUN] Would remove label $(_gh_quoted "$tag") from #$num"
     return 0
   fi
 
   local f rc=0
   f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: remove_tag: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${f:-}"' RETURN
+  trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "read labels of #$num" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){labels(first:100){nodes{name}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$num" || rc=$?
@@ -856,13 +872,13 @@ _adapter_remove_tag() {
   fi
   name="$(printf '%s' "$verdict" | jq -r '.name')"
   if [ -z "$name" ]; then
-    echo "  INFO: remove_tag #$num — label '$tag' is not on the issue; nothing to remove" >&2
+    echo "  INFO: remove_tag #$num — label $(_gh_quoted "$tag") is not on the issue; nothing to remove" >&2
     return 1
   fi
   if gh issue edit "$num" --repo "$GITHUB_OWNER/$GITHUB_REPO" --remove-label "$name" >/dev/null 2>&1; then
     return 0
   fi
-  echo "  ERROR: could not remove label '$tag' from #$num (gh call failed)" >&2
+  echo "  ERROR: could not remove label $(_gh_quoted "$tag") from #$num (gh call failed)" >&2
   return 2
 }
 
@@ -894,7 +910,7 @@ _adapter_unlink_items() {
       echo "  UNSUPPORTED: unlink_items Related is not supported on the github adapter — a Related link there is a cross-reference comment, not a relation that can be removed" >&2
       return 2 ;;
     *)
-      echo "  ERROR: unlink_items — unknown link type '$(_gh_shown "$type")' (Parent|Related)" >&2
+      echo "  ERROR: unlink_items — unknown link type $(_gh_quoted "$(_gh_shown "$type")") (Parent|Related)" >&2
       return 2 ;;
   esac
   _gh_check_config || return 2
@@ -907,7 +923,7 @@ _adapter_unlink_items() {
   # The link exists when #to's parent is #from in this repository.
   local f rc=0
   f="$(mktemp "${TMPDIR:-/tmp}/board-github.XXXXXX")" || { echo "  ERROR: unlink_items: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${f:-}"' RETURN
+  trap 'rm -f "${f:-}"; trap - RETURN' RETURN
   _gh_gql "$f" "read parent of #$to" \
     -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){id parent{id number repository{nameWithOwner}}}}}' \
     -f o="$GITHUB_OWNER" -f r="$GITHUB_REPO" -F n="$to" || rc=$?

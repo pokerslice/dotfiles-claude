@@ -63,6 +63,13 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-runner-id.sh"   # 
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sanitize-untrusted-text.sh"
 
+# Every RETURN trap in this adapter clears itself: trap '…; trap - RETURN' RETURN.
+# bash keeps a RETURN trap set after the function that set it returns, so a
+# plain one runs again as each calling function returns — and its
+# "${response_file:-}" then names the CALLER's variable of that name, deleting
+# the caller's file, and it replaces the caller's own RETURN trap (AB#989).
+# Self-clearing, it runs once, in its own function, on bash 3.2 and 5.
+
 # _resolve_auth — resolve authentication header (once per run)
 # Returns: sets _AZDO_AUTH_HEADER to either "Authorization: Bearer <token>", "PAT", or "DRY-RUN"
 # Exit: 0 always (DRY-RUN when no credentials available)
@@ -319,7 +326,7 @@ http_patch() {
   # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: $context: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
@@ -463,7 +470,7 @@ record_verification() {
   local relations_url="${azdo_base_url}/wit/workitems/${req_work_item_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local relations_file
   relations_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-relations-file.XXXXXX")"
-  trap 'rm -f "${relations_file:-}"' RETURN
+  trap 'rm -f "${relations_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$relations_url" "$relations_file" "requirement $req_id lookup" || rc=$?
@@ -589,7 +596,7 @@ record_verification() {
   local rd_relations_url="${azdo_base_url}/wit/workitems/${rd_id}?api-version=${AZDO_API_VERSION}&\$expand=relations"
   local rd_relations_file
   rd_relations_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-rd-relations-file.XXXXXX")"
-  trap 'rm -f "${rd_relations_file:-}"' RETURN
+  trap 'rm -f "${rd_relations_file:-}"; trap - RETURN' RETURN
 
   rc=0
   http_get "$rd_relations_url" "$rd_relations_file" "RD $rd_id relations lookup" || rc=$?
@@ -823,7 +830,7 @@ _adapter_create_item() {
   # assignment would exit 1, which reads as a benign DECLINED skip.
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: create_item: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   # curl's own exit status (as opposed to the HTTP status captured via -w)
   # must be checked explicitly: under `set -e`, an unguarded failing command
@@ -997,7 +1004,7 @@ _adapter_link_items() {
       rel_type="System.LinkTypes.Related"
       ;;
     *)
-      echo "Error: Unsupported link type: $(_azdo_shown "$link_type")" >&2
+      echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$link_type")")" >&2
       return 2
       ;;
   esac
@@ -1115,7 +1122,7 @@ _adapter_query_ready() {
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" \
     || { echo "  ERROR: query_ready: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_post "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}" \
@@ -1300,7 +1307,7 @@ _adapter_query_stale_claims() {
   # query_ready's WIQL has no date/time comparison so it doesn't need this.
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_post "${azdo_base_url}/wit/wiql?timePrecision=true&api-version=${AZDO_API_VERSION}" \
@@ -1342,7 +1349,7 @@ _adapter_claim_item() {
 
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$get_url" "$response_file" "read work item $work_item_id for claim" || rc=$?
@@ -1374,7 +1381,7 @@ _adapter_claim_item() {
 
   local claim_response_file
   claim_response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-claim-response-file.XXXXXX")"
-  trap 'rm -f "${claim_response_file:-}"' RETURN
+  trap 'rm -f "${claim_response_file:-}"; trap - RETURN' RETURN
 
   # curl's own exit status is checked explicitly — see http_get above
   # (AB#542 closed the prior silent-exit gap at this site). PAT basic auth
@@ -1468,7 +1475,7 @@ _adapter_query() {
 
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_post "${azdo_base_url}/wit/wiql?api-version=${AZDO_API_VERSION}" \
@@ -1499,7 +1506,7 @@ _adapter_get_item() {
 
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$get_url" "$response_file" "get work item $work_item_id" || rc=$?
@@ -1530,7 +1537,7 @@ _adapter_get_relations() {
   # A temp-file failure is FAILED (2), never a bare set -e exit 1 (DECLINED).
   local response_file
   response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")" || { echo "  ERROR: get relations for $work_item_id: cannot allocate temp file" >&2; return 2; }
-  trap 'rm -f "${response_file:-}"' RETURN
+  trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
 
   local rc=0
   http_get "$get_url" "$response_file" "get relations for $work_item_id" || rc=$?
@@ -1599,7 +1606,7 @@ _adapter_list_items() {
   # `{}`, a missing .value or a short one would otherwise read as fewer items.
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local f acc rc2 chunk batch_url want
-  f="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; acc="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${f:-}" "${acc:-}"' RETURN
+  f="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; acc="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${f:-}" "${acc:-}"; trap - RETURN' RETURN
   for chunk in "${chunk_list[@]}"; do
     batch_url="${azdo_base_url}/wit/workitems?ids=${chunk}&fields=System.Id,System.Title,System.State&api-version=${AZDO_API_VERSION}"
     rc2=0
@@ -1645,7 +1652,7 @@ _adapter_delete_item() {
   local del_url="${azdo_base_url}/wit/workitems/${id}?api-version=${AZDO_API_VERSION}"
   [ -n "$destroy" ] && del_url="${del_url}&destroy=true"
 
-  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"' RETURN
+  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
   local http_status curl_rc=0
   if [ "$_AZDO_AUTH_HEADER" = "PAT" ]; then
     # PAT basic auth — credential goes to curl via stdin (-K -), never argv
@@ -1691,7 +1698,7 @@ _adapter_add_comment() {
   local payload
   payload="$(jq -n --arg t "$text" '{text: $t}')"
 
-  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"' RETURN
+  local response_file; response_file="$(mktemp "${TMPDIR:-/tmp}/board-azdo-response-file.XXXXXX")"; trap 'rm -f "${response_file:-}"; trap - RETURN' RETURN
   http_post "$comment_url" "application/json" "$payload" "$response_file" "add comment to work item $work_item_id"
 }
 
@@ -1711,7 +1718,7 @@ _adapter_get_comments() {
 
   local azdo_base_url="https://dev.azure.com/${AZDO_ORG}/${AZDO_PROJECT}/_apis"
   local url="${azdo_base_url}/wit/workItems/${work_item_id}/comments?api-version=7.1-preview.3"
-  local rf; rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${rf:-}"' RETURN
+  local rf; rf="$(mktemp "${TMPDIR:-/tmp}/board-azdo.XXXXXX")"; trap 'rm -f "${rf:-}"; trap - RETURN' RETURN
   local rc=0
   http_get "$url" "$rf" "get comments for work item $work_item_id" || rc=$?
   [ "$rc" -ne 0 ] && return "$rc"
@@ -1762,6 +1769,15 @@ _azdo_shown() (
   printf '%s' "$out"
 )
 
+# _azdo_quoted <text> — <text> as one JSON string ("a'b", with a '"' or '\' in
+# it escaped), the one form every message shows a caller's tag or link type in:
+# a quote character inside the value cannot end it early and make the rest of
+# the line read as the adapter's own words (AB#989). Quote only text that is
+# already terminal-inert — an accepted tag, or the _azdo_shown form of one.
+_azdo_quoted() {
+  jq -nr --arg t "${1-}" '$t | @json'
+}
+
 # _azdo_check_tag <operation> <tag> — a tag is one non-empty name: no ';' (the
 # separator of System.Tags) or ',', no control character, no leading or
 # trailing whitespace (Azure DevOps trims those, so the name would not be the
@@ -1777,7 +1793,7 @@ _azdo_check_tag() (
     ''|*[,\;]*|[[:space:]]*|*[[:space:]]|*[[:cntrl:]]*) ;;
     *) [ "$(_azdo_shown "$tag")" = "$tag" ] && return 0 ;;
   esac
-  echo "  ERROR: $1 — '$(_azdo_shown "$tag")' is not one tag name (empty, a separator, a control, invisible or bidi character, or surrounding or repeated whitespace); refusing before any request" >&2
+  echo "  ERROR: $1 — $(_azdo_quoted "$(_azdo_shown "$tag")") is not one tag name (empty, a separator, a control, invisible or bidi character, or surrounding or repeated whitespace); refusing before any request" >&2
   return 2
 )
 
@@ -1811,7 +1827,7 @@ _adapter_remove_tag() (
   work_item_id="$(_azdo_canon_id "$1")"
 
   if [ "$_AZDO_AUTH_HEADER" = "DRY-RUN" ]; then
-    echo "  [DRY-RUN] Would remove tag '$tag' from work item $work_item_id"
+    echo "  [DRY-RUN] Would remove tag $(_azdo_quoted "$tag") from work item $work_item_id"
     return 0
   fi
 
@@ -1852,7 +1868,7 @@ _adapter_remove_tag() (
     return 2
   fi
   if [ "$(printf '%s' "$plan" | jq -r '.present')" != "true" ]; then
-    echo "  INFO: remove_tag $work_item_id — tag '$tag' is not on the item; nothing to remove" >&2
+    echo "  INFO: remove_tag $work_item_id — tag $(_azdo_quoted "$tag") is not on the item; nothing to remove" >&2
     return 1
   fi
 
@@ -1900,7 +1916,7 @@ _adapter_unlink_items() (
     parent)  link_type=Parent;  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
     related) link_type=Related; rel_type="System.LinkTypes.Related" ;;
     *)
-      echo "  ERROR: unlink_items — unknown link type '$(_azdo_shown "$3")' (Parent|Related)" >&2
+      echo "  ERROR: unlink_items — unknown link type $(_azdo_quoted "$(_azdo_shown "$3")") (Parent|Related)" >&2
       return 2 ;;
   esac
   _check_config || return 2

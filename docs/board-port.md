@@ -721,8 +721,13 @@ an adapter echoes an accepted tag as it is: one that `sanitize_untrusted_text`
 would rewrite (C0 or C1 controls, DEL, NEL, U+2028/U+2029, a run of
 whitespace), or one carrying an invisible or bidi formatting character
 (U+061C, U+200B–U+200F, U+202A–U+202E, U+2066–U+2069). The check is on bytes,
-whatever the caller's locale. `<id>` is a plain integer; leading zeros are
-ignored (`09` names item 9), on `unlink_items` too.
+whatever the caller's locale. Every message shows the tag as one JSON string
+(`"agent-ready"`, with a `"` or `\` in it escaped), so a quote inside the tag
+cannot end it early and make the rest of the line read as the adapter's own
+words; a refused tag is shown the same way, with the characters above
+replaced by `?`. A link type `unlink_items` does not know is shown in the same
+form. `<id>` is a plain integer; leading zeros are ignored (`09` names item 9),
+on `unlink_items` too.
 
 - **Azure DevOps** — reads the item with its revision, splits `System.Tags` on
   `;`, drops every tag equal to `<tag>` ignoring ASCII case, and writes the rest
