@@ -17,7 +17,12 @@
 #   line 1  `Independent review (round N)` — or `… — waiver` for an operator waiver;
 #   line 2  the verdicts, each an enum (§ 4 compares this line) — or the waiver line;
 #   then    one line per finding, `<id> <severity> <class> → <disposition>`, or
-#           `no findings`.
+#           `no findings` — with fixed `[…]` markers between class and arrow for
+#           the fields review-triage.jq reads: `[blocking]`, `[audit FORGED]`,
+#           `[audit WEAK]`, and `[orchestrator-judged defect: scenario in the local
+#           record]` (the `violates` scenario name itself is never rendered);
+#   last    on a confirm round, `confirmed: <id> closed|still open · …` — ids by
+#           pattern, states by enum.
 # A finding's `summary`, an accepted risk's `reason`, a waiver's `reason` and every
 # agent's report stay in the local record (board-ops.md § Write-back, redaction),
 # for EVERY source: a reviewer quoting a file:line or a payload publishes it as
@@ -45,7 +50,15 @@ def DATE:   "[0-9]{4}-[0-9]{2}-[0-9]{2}";
 def SHA:    "\\A[0-9a-f]{40}([0-9a-f]{24})?\\z";
 def SEVERITIES: ["CRITICAL", "HIGH", "MEDIUM", "LOW", "BLOCKING", "MINOR", "NIT", "INFO"];
 def BLOCKING_SECURITY: ["CRITICAL", "HIGH", "MEDIUM", "BLOCKING"];
+def ID: "\\A[A-Z]{1,4}-?[0-9]{1,3}\\z";
+# The violated scenario's name (review-triage.jq): validated, kept local.
+def SCENARIO: "\\A[^\\x00-\\x1f\\x7f]{1,200}\\z";
 def signoff: field("signoff"; "\\A\(HANDLE) \(DATE)\\z");
+# A reviewer-blocking finding or a FORGED trace is the reviewer's verdict, as a
+# security finding is the security-reviewer's: deferring one needs the operator.
+def verdict_kind:
+  (.source == "reviewer" and (.blocking == true or .severity == "BLOCKING"))
+  or .audit == "FORGED";
 
 def disposition($n):
   oneof("disposition"; ["fix-next-round", "deferred", "accepted-risk"]) as $d
@@ -54,6 +67,8 @@ def disposition($n):
       field("follow_up"; "\\AAB#[0-9]{1,7}\\z") as $f
       | if .source == "security-reviewer"
         then "deferred to \($f) (security finding: operator sign-off \(signoff))"
+        elif verdict_kind
+        then "deferred to \($f) (blocking finding: operator sign-off \(signoff))"
         else "deferred to \($f)" end
     else
       # The reason is required, and stays local.
@@ -70,7 +85,33 @@ def finding($n):
   # slashes, colons or spaces, so no file:line, path or sentence fits in it.
   | field("class"; "\\A[a-z]+(-[a-z]+){0,4}\\z") as $c
   | if ($c | length) > 48 then bad("finding \($id): class is longer than 48") else . end
-  | "\($id) \($sev) \($c) → \(disposition($n))";
+  # Triage fields (review-triage.jq): each an enum, rendered only as fixed text.
+  | (if has("blocking") and (.blocking | type) != "boolean"
+     then bad("finding \($id): blocking must be true or false")
+     elif .blocking == true then " [blocking]" else "" end) as $b
+  | (if has("audit") then " [audit \(oneof("audit"; ["FORGED", "WEAK"]))]" else "" end) as $a
+  | (if has("judged_by") or has("violates") then
+       oneof("judged_by"; ["orchestrator"]) as $by
+       | field("violates"; SCENARIO) as $kept_local
+       | if ($kept_local | test("\\S")) then . else bad("finding \($id): violates is blank") end
+       | " [orchestrator-judged defect: scenario in the local record]"
+     else "" end) as $j
+  | "\($id) \($sev) \($c)\($b)\($a)\($j) → \(disposition($n))";
+
+# confirmed — a confirm round's line: the reviewer's state for each finding the
+# previous round sent to the fix round (review-triage.jq checks the set).
+def confirmed:
+  if .round_kind != "confirm" then empty
+  else
+    field("since"; SHA) as $validated_not_rendered
+    | if (.confirms | type) != "object" or (.confirms | length) == 0
+      then bad("confirms must be a non-empty object on a confirm round") else . end
+    | "confirmed: " + ([ .confirms | to_entries[]
+        | if (.key | test(ID)) | not then bad("a confirms key does not match \(ID)") else . end
+        | if (.value as $v | ["closed", "still open"] | index([$v])) == null
+          then bad("confirms \(.key) is not closed or still open") else . end
+        | "\(.key) \(.value)" ] | join(" · "))
+  end;
 
 # security_reviewer is DERIVED, not copied (board-ops.md § Review-round record):
 # FAIL while any security-reviewer finding of MEDIUM or higher is still
@@ -110,6 +151,8 @@ else . end
          + " · reviewer: \(oneof("reviewer"; ["APPROVE", "REQUEST CHANGES"]))"
          + " · security-reviewer: \(security_verdict)"),
         (if (.findings | length) == 0 then "no findings"
-         else .findings[] | finding($n) end)
+         else .findings[] | finding($n) end),
+        (if has("round_kind") then oneof("round_kind"; ["full", "confirm"]) as $k | confirmed
+         else empty end)
     end ]
 | join("\n")

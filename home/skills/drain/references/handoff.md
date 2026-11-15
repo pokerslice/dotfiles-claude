@@ -206,6 +206,22 @@ in it: the Requirement and the system as it was are the test-writer's only
 sources. `verify_command` is — the command that will run its tests is part of
 that system.
 
+## Drain → reviewer: `round_kind`
+
+The `reviewer`'s brief names its round (SKILL.md § 2e step 2,
+`home/agents/reviewer.md` § Round kinds):
+- **`round_kind: full`** on round 1 — the base diff, the linked Requirement's
+  Behavior and the item's `spec_pass`; native `/code-review` runs beside it.
+- **`round_kind: confirm`** on every fix round — `since`, the last reviewed
+  head, so the diff is `<since>..HEAD`, and `open`, the findings the last round
+  sent to the fix round, by id and class. Both are printed by
+  `review-triage.jq --arg mode brief` from the local review record, never
+  typed. `/code-review` is not re-run; the `security-reviewer`, when
+  triggered, keeps the full base diff. The report classifies each open finding
+  `closed` or `still open`; a classified set that differs from `open` is
+  re-dispatched, not accepted. Confirm narrows what is read, not what may be
+  found: a new defect in the delta is a finding, triaged like any other.
+
 ## Specialist → drain: the `completion-report` block
 
 ```completion-report
@@ -389,7 +405,7 @@ The specialists the drain dispatches to, and what each consumes and produces:
 | implementer | Story + linked Requirement BDD + `spec_pass` | implementation + changed files (feature / chore-refactor / docs / infra-ci, per its per-class checklist) |
 | test-writer | spec pass: Requirement BDD + the system before the change · binding pass: implemented change + Requirement BDD + `spec_pass` | spec pass: one test per scenario the item delivers, committed alone, and the scenarios left to other Stories · binding pass: tests reaching the built code, unit and edge cases |
 | debugger | failing test / error (+ `spec_pass`: its `red` tests are the reproduction) | fix + passing test |
-| reviewer | a diff + linked Requirement BDD | review verdict (APPROVE / REQUEST CHANGES) |
+| reviewer | full round: a diff + linked Requirement BDD · confirm round: `<since>..HEAD` + the open findings | review verdict (APPROVE / REQUEST CHANGES) · confirm round: each open finding `closed` or `still open` |
 | security-reviewer | auth/PII/payment/protected-path changes | findings, second-pass sign-off |
 
 The four former build agents (feature-builder, refactor-advisor, docs-writer,

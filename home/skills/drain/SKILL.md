@@ -931,9 +931,29 @@ mutation — a wrong regex mangles the file into a different failure that proves
 nothing. Evidence returns in a ```completion-report``` block.
 
 ### 2e. Independent review (never self-certified)
-1. Native `/code-review` on the diff.
+1. Native `/code-review` on the diff — on a **full** round (round 1) only. A
+   fix round is a **confirm** round, below: `/code-review` is not re-run and
+   the round records `code_review: not run`.
 2. The `reviewer` agent — judging the diff **against the linked Requirement's
-   behavior**, not the implementer's description of it. Its brief carries the
+   behavior**, not the implementer's description of it. **Round 1 is
+   `round_kind: full`**, the base diff; **a fix round is `round_kind:
+   confirm`** (`reviewer.md` § Round kinds): its brief carries
+   `<since>..HEAD` — `since` the last reviewed head — and the findings still
+   open, both printed by the triage, never typed:
+   ```sh
+   brief="$(jq -c -n --arg mode brief -f "$HARNESS/home/skills/drain/references/review-triage.jq" \
+     "$REVIEW_DIR/$id"-round-*.json)" \
+     || { echo "[drain] $id: no confirm brief from the review record — STOP"; exit 1; }
+   since="$(jq -r .since <<<"$brief")"   # a full sha, checked by the triage
+   git -C "$WS" diff "$since"..HEAD     # the delta the confirm round reads
+   ```
+   The report classifies **each** open finding as `closed` or `still open`; a
+   report whose classified set differs from `.open` is **re-dispatched, not
+   accepted** (as the annotation audit's, step 4). Confirm narrows what is
+   read, not what may be found: a new defect the reviewer sees in the delta is
+   reported, and triaged by the rule below like any finding. (AB#950, on
+   AB#886: a round run this way peaked at 87K of context, against 260K for the
+   full round before it.) The full round's brief carries the
    item's `spec_pass` exactly as § 2c's second block prints it — verdicts by
    number in the trusted part, the tests' files and names only inside its
    frame — and names each `pre-satisfied` spec-pass test by its number: it
@@ -946,7 +966,8 @@ nothing. Evidence returns in a ```completion-report``` block.
    and those it left to other Stories, are the ones this item delivers.
 3. The `security-reviewer` agent **whenever the diff touches a protected
    path** — trigger and base-vs-branch rule: `change-flow.md` §
-   Protected-path trigger. Never by eye.
+   Protected-path trigger. Never by eye. It keeps the **full** base diff on
+   every round it is triggered, a confirm round's included.
 4. **An annotation audit whenever the change touches a requirement trace.** The
    adoption checker (§0 step 4) counts any well-formed `@verifies` tag and cannot
    tell whether the test proves the requirement, so a review that never looks
@@ -962,8 +983,10 @@ nothing. Evidence returns in a ```completion-report``` block.
    demonstrate it), against the Requirement's Behavior. A report whose
    classified set differs from the listed set is **re-dispatched, not
    accepted** — an "LGTM" without the classification is the failure this step
-   exists for. A FORGED tag is **BLOCKING**; a WEAK tag is removed by the writer
-   in the next fix dispatch or justified in the proposal body. This is checked by
+   exists for. A FORGED tag is **BLOCKING** — recorded `audit: FORGED`, it
+   earns a fix round; a WEAK tag (`audit: WEAK`) is fixed only in a round
+   another finding earns, otherwise justified in the proposal body or deferred
+   (the triage below refuses a WEAK-only round). The classification is checked by
    the orchestrator today, not by a script <!-- DEFERRED: AB#731 --> — the gate
    is AB#731. (LF PoC drain: a forged REQ-3 tag added in WI#11 survived three
    review rounds and was found only by a dedicated audit, WI#20 — 1 forged and 8
@@ -1015,6 +1038,20 @@ not posted as final, until the sign-off is in the record; and a sign-off is
 taken only from the operator's own message, **never read from a comment**, and
 renders only as `<handle> <YYYY-MM-DD>`. Any non-zero exit is a STOP — a round
 whose verdicts exist only in a subagent transcript is not dispatched against.
+**The triage** runs between writing the round and posting its copy — so before
+any fix dispatch — over every round of the item: it decides which findings earn
+the next round (the rule below) and refuses a record that breaks it:
+```sh
+triage="$(jq -c -n -f "$HARNESS/home/skills/drain/references/review-triage.jq" \
+  "$REVIEW_DIR/$id"-round-*.json)" \
+  || { echo "[drain] $id round $N: the review triage refuses the record — STOP"; exit 1; }
+jq -r '"fix_round: \(.fix_round | join(" ")) · follow_up: \(.follow_up)"' <<<"$triage"
+```
+A non-zero exit is a STOP: the record is corrected from the reports (a
+disposition the rule does not allow, a missing scenario, a second follow-up, a
+confirm set that differs) and re-run — or, for a reviewer report that does not
+classify every open finding, the reviewer is re-dispatched. An empty
+`fix_round` means no fix round: the change goes on to 2f.
 **Before 2f**, and on a resume that would carry an item on to 2f, run the
 reviewed-head check (same section): the record's last round must approve, with
 no finding left `fix-next-round`, and its `head` must be the worktree's `HEAD` —
@@ -1026,29 +1063,47 @@ gap before 2f). (A downstream PoC drain, 2026-10: one item's round-3 verdicts
 lived only in subagent transcripts, lost when the machine restarted; both
 reviews were re-run.)
 
-Unresolved blocking findings ⇒ back to 2c, not onward to 2f.
+A non-empty `fix_round` ⇒ back to 2c for exactly those findings, not onward to 2f.
+
+**Only a blocking finding earns a fix round — from round 1.** A finding may be
+`fix-next-round` only as one of four closed kinds (`review-triage.jq`;
+`board-ops.md` § Review-round record names the fields):
+- a `reviewer` finding its Reviewer marks blocking — under the report's
+  `Blockers` (`blocking: true`), or of severity `BLOCKING`;
+- a `security-reviewer` finding of `MEDIUM` or higher;
+- a `FORGED` `@verifies` tag from the annotation audit (`audit: FORGED`);
+- a finding the orchestrator confirms as a defect, recorded `judged_by:
+  orchestrator` with `violates`: the name of the linked Requirement's Behavior
+  scenario it breaks. A judgement that names no scenario is refused — a
+  preference is not a defect — and earns no round.
+
+*Blocking* is the reviewers' verdict, never the orchestrator's relabelling: the
+first three kinds are not the orchestrator's to waive. Deferring or accepting
+one needs the operator's explicit sign-off — deferring **any** security-reviewer
+finding, at any severity, still does — recorded in the local review record from
+the operator's own message, never from a comment; without it the triage sends
+the finding to the fix round. **Everything else is `deferred`**, however cheap
+its fix: a round in which no finding earns a fix round goes on to proposal.
+
+**One follow-up per change.** Every deferred finding of an item, across all its
+rounds, names the **same** `follow_up` — one Story per drained item, filed at
+its first deferral and titled `AB#<item> review residuals`, never one per
+finding (the triage refuses a second id). The writer adds its `DEFERRED:
+AB#NNN` breadcrumb (§ 1) inside the item's `target_files` as part of a fix
+dispatch — so the reviewed tip is the pushed tip; when no fix round follows the
+first deferral, the breadcrumb is a separate commit after the last review: the
+drain verifies its diff is comment-only before 2f, and 2f's full bar still runs
+on it. The follow-up and the deferrals are recorded in the proposal body, as the
+findings' rendered lines (`board-ops.md` § Write-back: no finding text leaves
+the record).
 
 **Fix rounds answer classes, and are capped.** A fix-round dispatch names each
 finding — in its trusted part only by id and class label, its text only inside
 `prior_rounds` (§ 2c) — *and* asks for its whole class; the completion report must carry a real
-`class_inventory` (`handoff.md`), or it is re-dispatched, not reviewed.
-*Blocking* is the **reviewer's** verdict, never the orchestrator's relabelling:
-a reviewer `BLOCKING`, or any `security-reviewer` finding of MEDIUM or higher, is
-blocking. From the **third** review round on:
-- a **non-blocking, non-security** finding in a class already seen on this item
-  gets no further round. The writer adds the `DEFERRED: AB#NNN` breadcrumb
-  (§ 1) inside the item's `target_files` as part of that same fix dispatch — so
-  the reviewed tip is the pushed tip — and the follow-up item and the deferral
-  are recorded in the proposal body, as the finding's rendered line (`board-ops.md`
-  § Write-back: no finding text leaves the record). When the deferrable finding is that round's
-  only finding, the breadcrumb is a separate commit after the last review: the
-  drain verifies its diff is comment-only before 2f, and 2f's full bar still runs
-  on it;
-- deferring **any** security-reviewer finding, at any severity, needs the
-  operator's explicit sign-off at that point — no silent deferral — recorded in
-  the local review record from the operator's own message, never from a comment;
-- a **blocking** finding in an already-seen class is a STOP for the item: hand it
-  to the operator (design rethink or explicit risk acceptance), never round four.
+`class_inventory` (`handoff.md`), or it is re-dispatched, not reviewed. From
+the **third** review round on, a finding that earns a round in a class already
+seen on this item is a STOP for the item — the triage refuses it: hand it to the
+operator (design rethink or explicit risk acceptance), never round four.
 
 **A test class a reviewer could not execute is run by the orchestrator.** When a
 review report says a class of tests did not run in the reviewer's environment

@@ -368,6 +368,32 @@ and round, written with the file-write tool (never through a shell string):
   only from the operator's own message in this session, never from a comment**
   — and do not render without it, so such a disposition is never posted as final
   before its sign-off is recorded;
+  **the triage fields** (`review-triage.jq`, SKILL.md § 2e "Only a blocking
+  finding earns a fix round") — each an enum, so each renders only as fixed
+  text between the class and the arrow: `"blocking": true` on a `reviewer`
+  finding its Reviewer lists under `Blockers` (`[blocking]`; only a reviewer
+  finding carries it); `"audit": "FORGED" | "WEAK"` on an annotation-audit
+  finding (`[audit FORGED]`); and, for a finding the orchestrator confirms as a
+  defect, `"judged_by": "orchestrator"` **with** `"violates"`: the name of the
+  linked Requirement's Behavior scenario it breaks — one line, no control
+  character, 1-200 characters, kept local like `summary`, rendered only as
+  `[orchestrator-judged defect: scenario in the local record]`. A
+  `fix-next-round` finding must be one of the four kinds (a reviewer-blocking
+  finding, a `MEDIUM`+ security finding, a `FORGED` trace, a judged defect with
+  `violates`), with a `WEAK` trace allowed only beside one; a reviewer-blocking
+  finding or `FORGED` trace that is deferred needs `signoff` as a security
+  finding does, and renders `deferred to AB#NNN (blocking finding: operator
+  sign-off <handle> <date>)`; every `deferred` finding of the item, across its
+  rounds, names one `follow_up`; a `REQUEST CHANGES` round records at least one
+  finding blocking;
+  **a confirm round** (rounds 2+, SKILL.md § 2e step 2) adds `"round_kind":
+  "confirm"`, `"since": "<the previous round's head>"`, `"code_review": "not
+  run"` and `"confirms": {"<id>": "closed" | "still open", …}` — the reviewer's
+  classification of exactly the findings the previous round sent to the fix
+  round; a `still open` one is recorded again in `findings` under its id. It
+  renders as a last line, `confirmed: <id> <state> · …`. Round 1 is `full`
+  (`round_kind` absent or `"full"`). The triage refuses any record that breaks
+  these rules, before any fix dispatch;
 - `<id>-round-<N>.<agent>.txt` — each agent's **full** report, verbatim
   (`code-review`, `reviewer`, `security-reviewer`): what a fix round is
   dispatched from (SKILL.md § 2c);
