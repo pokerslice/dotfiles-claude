@@ -210,17 +210,21 @@ that system.
 
 The `reviewer`'s brief names its round (SKILL.md § 2e step 2,
 `home/agents/reviewer.md` § Round kinds):
-- **`round_kind: full`** on round 1 — the base diff, the linked Requirement's
-  Behavior and the item's `spec_pass`; native `/code-review` runs beside it.
+- **`round_kind: full`** on round 1 — and on the round after an operator
+  waiver, and a re-review of commits after an approval — the base diff, the
+  linked Requirement's Behavior and the item's `spec_pass`; native
+  `/code-review` runs beside it.
 - **`round_kind: confirm`** on every fix round — `since`, the last reviewed
-  head, so the diff is `<since>..HEAD`, and `open`, the findings the last round
-  sent to the fix round, by id and class. Both are printed by
-  `review-triage.jq --arg mode brief` from the local review record, never
-  typed. `/code-review` is not re-run; the `security-reviewer`, when
-  triggered, keeps the full base diff. The report classifies each open finding
-  `closed` or `still open`; a classified set that differs from `open` is
-  re-dispatched, not accepted. Confirm narrows what is read, not what may be
-  found: a new defect in the delta is a finding, triaged like any other.
+  head, so the diff is `<since>..HEAD`, and the findings the last round sent to
+  the fix round, by id and class (`open`, and `carry` with each one's class).
+  All are printed by `review-triage.jq --arg mode brief` from the local review
+  record, never typed. `/code-review` is not re-run; the `security-reviewer`,
+  once it has run on the item, runs on every later round with the full base
+  diff. The report classifies each open finding `closed` or `still open`; a
+  classified set that differs from `open` is re-dispatched, not accepted, and a
+  `still open` finding is recorded again with the fields `carry` holds for it.
+  Confirm narrows what is read, not what may be found: a new defect in the
+  delta is a finding, triaged like any other.
 
 ## Specialist → drain: the `completion-report` block
 

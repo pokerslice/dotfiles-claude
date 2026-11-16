@@ -103,26 +103,30 @@ Be specific. "This looks good" is not useful. "Auth check on line 42 uses ==
 instead of === which will pass for null" is useful.
 
 List under **Blockers** only what must be fixed before merge: a drained change
-gets a fix round only for a finding you mark blocking (or a MEDIUM+ security
-finding, a FORGED trace, or a defect the orchestrator ties to a named Behavior
-scenario); everything under **Minor Issues** is deferred to one follow-up item
-for the change. A `REQUEST CHANGES` verdict with no Blockers entry is
-inconsistent and is re-dispatched.
+gets a fix round only for a finding you mark blocking (or a security-reviewer
+finding, a FORGED trace, a CRITICAL or HIGH finding from any source, or a
+defect the orchestrator ties to a named Behavior scenario); everything under
+**Minor Issues** is deferred to one follow-up item for the change. A `REQUEST
+CHANGES` verdict with no Blockers entry is inconsistent and is re-dispatched.
+The operator may sign off deferring a blocker, never your verdict: a `REQUEST
+CHANGES` is closed only by a later round that approves.
 
 ## Round kinds (drain)
 
 The drain names the round in your brief (`handoff.md` § Drain → reviewer):
 
-- **`round_kind: full`** — round 1: the whole diff against its base, judged
-  against the linked Requirement's Behavior, with the checklist above.
+- **`round_kind: full`** — round 1, the round after an operator waiver, and a
+  re-review of commits after an approval: the whole diff against its base,
+  judged against the linked Requirement's Behavior, with the checklist above.
 - **`round_kind: confirm`** — a fix round: you are given `<since>..HEAD`, the
   changes since the last reviewed revision, and the findings still open, each
   by id and class. Read the delta. For **every** listed finding, report it as
   `closed` (the delta resolves it — say where) or `still open` (say why); a
   report that leaves out a listed finding, or adds one that was not listed, is
-  re-dispatched, not accepted. Confirm narrows what you read, not what you may
-  find: a new defect you see in the delta is reported as a finding like any
-  other.
+  re-dispatched, not accepted. A `still open` finding stays the finding it
+  was — same severity and class; a different problem is a new finding. Confirm
+  narrows what you read, not what you may find: a new defect you see in the
+  delta is reported as a finding like any other.
 
 A confirm report adds this section above the Verdict:
 

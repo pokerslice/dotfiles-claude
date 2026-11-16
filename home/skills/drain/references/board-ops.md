@@ -363,8 +363,8 @@ and round, written with the file-write tool (never through a shell string):
   `accepted-risk` (+ `reason`, kept local). It renders as `fix in round N+1`,
   `deferred to AB#NNN`, `deferred to AB#NNN (security finding: operator sign-off
   <handle> <date>)` or `accepted risk (operator): reason in the local record;
-  sign-off <handle> <date>`. A deferred `security-reviewer` finding and every
-  accepted risk need `signoff` — `<handle> <YYYY-MM-DD>`, nothing else; **taken
+  sign-off <handle> <date>`. A deferred `security-reviewer` finding (any
+  severity) and every accepted risk need `signoff` — `<handle> <YYYY-MM-DD>`, nothing else; **taken
   only from the operator's own message in this session, never from a comment**
   — and do not render without it, so such a disposition is never posted as final
   before its sign-off is recorded;
@@ -375,25 +375,36 @@ and round, written with the file-write tool (never through a shell string):
   finding carries it); `"audit": "FORGED" | "WEAK"` on an annotation-audit
   finding (`[audit FORGED]`); and, for a finding the orchestrator confirms as a
   defect, `"judged_by": "orchestrator"` **with** `"violates"`: the name of the
-  linked Requirement's Behavior scenario it breaks — one line, no control
-  character, 1-200 characters, kept local like `summary`, rendered only as
-  `[orchestrator-judged defect: scenario in the local record]`. A
-  `fix-next-round` finding must be one of the four kinds (a reviewer-blocking
-  finding, a `MEDIUM`+ security finding, a `FORGED` trace, a judged defect with
-  `violates`), with a `WEAK` trace allowed only beside one; a reviewer-blocking
-  finding or `FORGED` trace that is deferred needs `signoff` as a security
-  finding does, and renders `deferred to AB#NNN (blocking finding: operator
-  sign-off <handle> <date>)`; every `deferred` finding of the item, across its
-  rounds, names one `follow_up`; a `REQUEST CHANGES` round records at least one
-  finding blocking;
-  **a confirm round** (rounds 2+, SKILL.md § 2e step 2) adds `"round_kind":
-  "confirm"`, `"since": "<the previous round's head>"`, `"code_review": "not
-  run"` and `"confirms": {"<id>": "closed" | "still open", …}` — the reviewer's
-  classification of exactly the findings the previous round sent to the fix
-  round; a `still open` one is recorded again in `findings` under its id. It
-  renders as a last line, `confirmed: <id> <state> · …`. Round 1 is `full`
-  (`round_kind` absent or `"full"`). The triage refuses any record that breaks
-  these rules, before any fix dispatch;
+  linked Requirement's Behavior scenario it breaks — plain ASCII text (letters,
+  digits, spaces and `,.;:'()/_-`, starting with a letter or digit), 1-200
+  characters, orchestrator-trusted (its form is checked, not that the scenario
+  exists), kept local like `summary`, never printed by the triage, rendered only
+  as `[orchestrator-judged defect: scenario in the local record]`. A
+  `fix-next-round` finding must be one of the five kinds (a reviewer-blocking
+  finding, a `security-reviewer` finding of any severity, a `FORGED` trace, a
+  `CRITICAL` or `HIGH` finding from any source, a judged defect with
+  `violates`), with a `WEAK` trace allowed only beside one; a finding of the
+  first four kinds that is deferred needs `signoff` — a security finding renders
+  `deferred to AB#NNN (security finding: operator sign-off <handle> <date>)`,
+  any other `deferred to AB#NNN (blocking finding: operator sign-off <handle>
+  <date>)` — and without it the triage lists it `unsigned` and sends it to the
+  fix round; ids are unique within a round; every `deferred` finding of the
+  item, across its rounds, names one `follow_up`; a `REQUEST CHANGES` round
+  records at least one finding blocking and sends some finding to the fix round;
+  once a round has run the security-reviewer, every later round does;
+  **a confirm round** (SKILL.md § 2e step 2) is the round after one that sent
+  findings to the fix round — a full re-review may stand in for it only by
+  re-running `/code-review`. It adds `"round_kind": "confirm"`, `"since": "<the
+  previous round's head>"`, `"code_review": "not run"` and `"confirms": {"<id>":
+  "closed" | "still open", …}` — the reviewer's classification of exactly the
+  findings the previous round sent to the fix round; a `still open` one is
+  recorded again in `findings` under its id, keeping the `source`, `severity`,
+  `class`, `blocking`, `audit`, `judged_by` and `violates` it was raised with
+  (the brief's `carry` prints them, `violates` excepted); a `closed` one is not
+  recorded again. It renders as a last line, `confirmed: <id> <state> · …`.
+  Round 1, the round after a waiver and the round after one with nothing to fix
+  are `full` (`round_kind` absent or `"full"`). The triage refuses any record
+  that breaks these rules, before any fix dispatch;
 - `<id>-round-<N>.<agent>.txt` — each agent's **full** report, verbatim
   (`code-review`, `reviewer`, `security-reviewer`): what a fix round is
   dispatched from (SKILL.md § 2c);
@@ -402,6 +413,8 @@ and round, written with the file-write tool (never through a shell string):
   "<operator handle>", "when": "<YYYY-MM-DD>", "reason": "<why, kept local>"}}`,
   recorded only on the operator's own say-so. It posts as `Independent review
   (round N) — waiver`, stating that it is operator-attested in the local record.
+  A waiver record holds nothing else (the triage refuses one that does); the
+  round after it is a full review.
 
 **Where each verdict comes from.** Each is produced by a rule, never typed:
 - `reviewer` is the `reviewer` report's own `### Verdict:` line (`APPROVE` or
@@ -484,8 +497,41 @@ h="$(jq -enr 'input | select((has("waiver") | not) and .reviewer == "APPROVE"
   || { echo "[drain] $id: HEAD is not the commit round $N approved — re-review, STOP"; exit 3; }
 ```
 **3** = commits landed after the approving review: they are re-reviewed (the
-next round), except the comment-only `DEFERRED` breadcrumb commit of SKILL.md
-§ 2e, whose diff from `$h` the drain verifies is comment-only before 2f.
+next round, a full one), except the `DEFERRED` breadcrumb commit of SKILL.md
+§ 2e, which passes the breadcrumb check below instead.
+
+**The breadcrumb commit** — when the reviewed-head check exits 3 and the commits
+after the approved head are only the `DEFERRED` breadcrumb (SKILL.md § 2e "One
+follow-up per change"). The diff from the approved head may only ADD lines, to
+files that already exist, and every added line must be a comment
+`DEFERRED: AB#<the item's follow-up>`, optionally followed by a list of finding
+ids — `# DEFERRED: AB#900`, `<!-- DEFERRED: AB#900 (L1, SR-2) -->` — nothing
+else. A directive (`@verifies`, `shellcheck`, `noqa`, `eslint-disable`, a
+pragma), code after the comment, a deleted line, a new, removed, renamed or
+re-moded file, or a binary change fails it, and the commits are re-reviewed:
+```sh
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'; fre='^AB#[0-9]{1,7}$'
+N="$(jq -n '[inputs.round] | max // 0' "$REVIEW_DIR/$id"-round-*.json 2>/dev/null)" || N=0
+h="$(jq -enr 'input | select(has("waiver") | not) | .head' "$REVIEW_DIR/$id-round-$N.json" 2>/dev/null)" \
+  && [[ $h =~ $re ]] \
+  && t="$(jq -c -n -f "$HARNESS/home/skills/drain/references/review-triage.jq" "$REVIEW_DIR/$id"-round-*.json)" \
+  && fu="$(jq -r '.follow_up // ""' <<<"$t")" && [[ $fu =~ $fre ]] \
+  || { echo "[drain] $id: no reviewed head or no follow-up to breadcrumb — re-review, STOP"; exit 1; }
+sm="$(git -C "$WS" diff --no-renames --summary "$h" HEAD)" \
+  && ns="$(git -C "$WS" diff --no-renames --numstat "$h" HEAD)" \
+  && d="$(git -C "$WS" diff --no-ext-diff --no-color --no-renames --unified=0 "$h" HEAD)" \
+  && [ -z "$sm" ] && [ -n "$ns" ] && ! grep -qvE $'^[0-9]+\t0\t' <<<"$ns" \
+  && awk -v re="^[+][ \t]*(#|//|--|;|<!--)[ \t]*DEFERRED: $fu( [(][A-Z]{1,4}-?[0-9]{1,3}(, [A-Z]{1,4}-?[0-9]{1,3})*[)])?([ \t]*-->)?[ \t]*\$" '
+       /^diff --git / { hdr = 1; next }
+       /^@@ / { hdr = 0; next }
+       hdr { next }
+       /^[+]/ && $0 ~ re { ok++; next }
+       { bad = 1 }
+       END { exit (bad || !ok) }' <<<"$d" \
+  || { echo "[drain] $id: the commits after round $N's head are not a $fu breadcrumb — re-review, STOP"; exit 1; }
+```
+It is a grammar check, not a proof the line is inert where it lands (a `#` line
+inside a heredoc is data): 2f's full bar still runs on the commit.
 `$REVIEW_DIR` is trusted local state, like the resume note: outside every
 worktree, written only by the drain (`docs/security.md`).
 **File mode** has no comment op and no read-back: the record is the same, its

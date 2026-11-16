@@ -27,10 +27,55 @@
 # agent's report stay in the local record (board-ops.md § Write-back, redaction),
 # for EVERY source: a reviewer quoting a file:line or a payload publishes it as
 # surely as a security-reviewer would. A disposition that needs the operator's
-# sign-off does not render until the record carries one, and a sign-off renders
-# only as `<handle> <YYYY-MM-DD>`.
+# sign-off — deferring a finding `needs_signoff` names (shared with
+# review-triage.jq), or accepting any risk — does not render until the record
+# carries one, and a sign-off renders only as `<handle> <YYYY-MM-DD>`.
 
 def bad($m): error("review record: " + $m);
+# ---- shared rules: byte-identical in review-triage.jq and review-comment.jq ----
+# One rule set, two programs: tests/requirements/req-979-review-triage.bats
+# compares this block across both files, so the triage and the renderer cannot
+# drift on what a record may hold or on which finding needs the operator.
+def ID:         "\\A[A-Z]{1,4}-?[0-9]{1,3}\\z";
+def SHA:        "\\A[0-9a-f]{40}([0-9a-f]{24})?\\z";
+def FOLLOW_UP:  "\\AAB#[0-9]{1,7}\\z";
+def HANDLE:     "[A-Za-z][A-Za-z0-9_-]{0,31}";
+def DATE:       "[0-9]{4}-[0-9]{2}-[0-9]{2}";
+def SIGNOFF:    "\\A\(HANDLE) \(DATE)\\z";
+# A class is a short kebab label of lower-case words, at most 48 characters: no
+# digits, dots, slashes, colons or spaces, so no file:line, path or sentence fits.
+def CLASS:      "\\A[a-z]+(-[a-z]+){0,4}\\z";
+def CLASS_MAX:  48;
+def CODE_REVIEW: "\\A(not run|no findings|[1-9][0-9]{0,2} findings?)\\z";
+# The violated scenario's name (`violates`): ASCII letters, digits, spaces and
+# , . ; : ' ( ) / _ - only, starting with a letter or digit, 1-200 characters.
+# It is orchestrator-trusted — the form is checked, not that the Requirement has
+# such a scenario — kept in the local record and never rendered or printed.
+def SCENARIO:   "\\A[A-Za-z0-9][A-Za-z0-9 ,.;:'()/_-]{0,199}\\z";
+def SOURCES:    ["security-reviewer", "reviewer", "code-review"];
+def SEVERITIES: ["CRITICAL", "HIGH", "MEDIUM", "LOW", "BLOCKING", "MINOR", "NIT", "INFO"];
+def DISPOSITIONS: ["fix-next-round", "deferred", "accepted-risk"];
+def VERDICTS:   ["APPROVE", "REQUEST CHANGES"];
+def SECURITY_VERDICTS: ["PASS", "FAIL", "not triggered"];
+def ROUND_KINDS: ["full", "confirm"];
+def CONFIRM_STATES: ["closed", "still open"];
+def AUDITS:     ["FORGED", "WEAK"];
+# A security-reviewer finding of one of these, still to fix, makes the round FAIL.
+def BLOCKING_SECURITY: ["CRITICAL", "HIGH", "MEDIUM", "BLOCKING"];
+def HIGH_SEVERITY: ["CRITICAL", "HIGH"];
+# in_set($set) — is `.` one of $set (exact, by JSON equality)?
+def in_set($set): . as $v | any($set[]; . == $v);
+def reviewer_blocking: .source == "reviewer" and (.blocking == true or .severity == "BLOCKING");
+# needs_signoff — a finding that is a reviewer's verdict, never the orchestrator's
+# to waive: deferring it needs the operator's sign-off. Each may also be
+# `fix-next-round`, and earns the round when it is (SKILL.md § 2e).
+def needs_signoff:
+  reviewer_blocking
+  or .source == "security-reviewer"
+  or .audit == "FORGED"
+  or (.severity | in_set(HIGH_SEVERITY));
+# ---- end shared rules ----
+
 # field($k; $re) — .[$k], a string matching $re as a whole, else an error. The
 # value is tested raw: nothing is normalized first, so a newline, a control byte
 # or any character outside the pattern fails rather than being folded into it.
@@ -42,32 +87,19 @@ def field($k; $re):
     else bad("\($k) is missing or does not match \($re)") end;
 def oneof($k; $set):
   .[$k] as $v
-  | if ($set | index([$v])) != null then $v
+  | if ($v | in_set($set)) then $v
     else bad("\($k) is missing or is not one of \($set | join(", "))") end;
 
-def HANDLE: "[A-Za-z][A-Za-z0-9_-]{0,31}";
-def DATE:   "[0-9]{4}-[0-9]{2}-[0-9]{2}";
-def SHA:    "\\A[0-9a-f]{40}([0-9a-f]{24})?\\z";
-def SEVERITIES: ["CRITICAL", "HIGH", "MEDIUM", "LOW", "BLOCKING", "MINOR", "NIT", "INFO"];
-def BLOCKING_SECURITY: ["CRITICAL", "HIGH", "MEDIUM", "BLOCKING"];
-def ID: "\\A[A-Z]{1,4}-?[0-9]{1,3}\\z";
-# The violated scenario's name (review-triage.jq): validated, kept local.
-def SCENARIO: "\\A[^\\x00-\\x1f\\x7f]{1,200}\\z";
-def signoff: field("signoff"; "\\A\(HANDLE) \(DATE)\\z");
-# A reviewer-blocking finding or a FORGED trace is the reviewer's verdict, as a
-# security finding is the security-reviewer's: deferring one needs the operator.
-def verdict_kind:
-  (.source == "reviewer" and (.blocking == true or .severity == "BLOCKING"))
-  or .audit == "FORGED";
+def signoff: field("signoff"; SIGNOFF);
 
 def disposition($n):
-  oneof("disposition"; ["fix-next-round", "deferred", "accepted-risk"]) as $d
+  oneof("disposition"; DISPOSITIONS) as $d
   | if $d == "fix-next-round" then "fix in round \($n + 1)"
     elif $d == "deferred" then
-      field("follow_up"; "\\AAB#[0-9]{1,7}\\z") as $f
+      field("follow_up"; FOLLOW_UP) as $f
       | if .source == "security-reviewer"
         then "deferred to \($f) (security finding: operator sign-off \(signoff))"
-        elif verdict_kind
+        elif needs_signoff
         then "deferred to \($f) (blocking finding: operator sign-off \(signoff))"
         else "deferred to \($f)" end
     else
@@ -78,22 +110,19 @@ def disposition($n):
 
 def finding($n):
   if type != "object" then bad("a finding is not an object") else . end
-  | field("id"; "\\A[A-Z]{1,4}-?[0-9]{1,3}\\z") as $id
-  | oneof("source"; ["security-reviewer", "reviewer", "code-review"]) as $src
+  | field("id"; ID) as $id
+  | oneof("source"; SOURCES) as $src
   | oneof("severity"; SEVERITIES) as $sev
-  # A class is a short kebab label of lower-case words: no digits, dots,
-  # slashes, colons or spaces, so no file:line, path or sentence fits in it.
-  | field("class"; "\\A[a-z]+(-[a-z]+){0,4}\\z") as $c
-  | if ($c | length) > 48 then bad("finding \($id): class is longer than 48") else . end
+  | field("class"; CLASS) as $c
+  | if ($c | length) > CLASS_MAX then bad("finding \($id): class is longer than \(CLASS_MAX)") else . end
   # Triage fields (review-triage.jq): each an enum, rendered only as fixed text.
   | (if has("blocking") and (.blocking | type) != "boolean"
      then bad("finding \($id): blocking must be true or false")
      elif .blocking == true then " [blocking]" else "" end) as $b
-  | (if has("audit") then " [audit \(oneof("audit"; ["FORGED", "WEAK"]))]" else "" end) as $a
+  | (if has("audit") then " [audit \(oneof("audit"; AUDITS))]" else "" end) as $a
   | (if has("judged_by") or has("violates") then
        oneof("judged_by"; ["orchestrator"]) as $by
        | field("violates"; SCENARIO) as $kept_local
-       | if ($kept_local | test("\\S")) then . else bad("finding \($id): violates is blank") end
        | " [orchestrator-judged defect: scenario in the local record]"
      else "" end) as $j
   | "\($id) \($sev) \($c)\($b)\($a)\($j) → \(disposition($n))";
@@ -108,7 +137,7 @@ def confirmed:
       then bad("confirms must be a non-empty object on a confirm round") else . end
     | "confirmed: " + ([ .confirms | to_entries[]
         | if (.key | test(ID)) | not then bad("a confirms key does not match \(ID)") else . end
-        | if (.value as $v | ["closed", "still open"] | index([$v])) == null
+        | if (.value | in_set(CONFIRM_STATES)) | not
           then bad("confirms \(.key) is not closed or still open") else . end
         | "\(.key) \(.value)" ] | join(" · "))
   end;
@@ -118,13 +147,12 @@ def confirmed:
 # `fix-next-round`, PASS otherwise; `not triggered` carries no security finding.
 def security_verdict:
   [ .findings[] | objects | select(.source == "security-reviewer") ] as $s
-  | oneof("security_reviewer"; ["PASS", "FAIL", "not triggered"]) as $v
+  | oneof("security_reviewer"; SECURITY_VERDICTS) as $v
   | if $v == "not triggered" then
       if ($s | length) == 0 then $v
       else bad("security_reviewer is \"not triggered\" but the round has security findings") end
     else
-      (if any($s[]; (.severity as $x | BLOCKING_SECURITY | index([$x])) != null
-                    and .disposition == "fix-next-round")
+      (if any($s[]; (.severity | in_set(BLOCKING_SECURITY)) and .disposition == "fix-next-round")
        then "FAIL" else "PASS" end) as $want
       | if $v == $want then $v
         else bad("security_reviewer is \($v) but its findings make it \($want)") end
@@ -147,12 +175,12 @@ else . end
       field("head"; SHA) as $validated_not_rendered
       | if (.findings | type) != "array" then bad("findings must be an array") else . end
       | "Independent review (round \($n))",
-        ("code-review: \(field("code_review"; "\\A(not run|no findings|[1-9][0-9]{0,2} findings?)\\z"))"
-         + " · reviewer: \(oneof("reviewer"; ["APPROVE", "REQUEST CHANGES"]))"
+        ("code-review: \(field("code_review"; CODE_REVIEW))"
+         + " · reviewer: \(oneof("reviewer"; VERDICTS))"
          + " · security-reviewer: \(security_verdict)"),
         (if (.findings | length) == 0 then "no findings"
          else .findings[] | finding($n) end),
-        (if has("round_kind") then oneof("round_kind"; ["full", "confirm"]) as $k | confirmed
+        (if has("round_kind") then oneof("round_kind"; ROUND_KINDS) as $k | confirmed
          else empty end)
     end ]
 | join("\n")
