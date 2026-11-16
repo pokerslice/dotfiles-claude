@@ -151,6 +151,7 @@ def confirmed:
         | "\(.key) \(.value)" ] | join(" · "))
   end;
 
+# DEFERRED: AB#1053 (C11)
 # security_reviewer is DERIVED, not copied (board-ops.md § Review-round record):
 # FAIL while any security-reviewer finding of MEDIUM or higher is still
 # `fix-next-round`, PASS otherwise; `not triggered` carries no security finding.

@@ -959,6 +959,7 @@ SEC_FAIL='{"id":"SR-1","source":"security-reviewer","severity":"HIGH","class":"p
 @test "round 3: each finding deferred to the follow-up has a breadcrumb at its site" {
   grep -qF '# DEFERRED: AB#1053 (C19, RN-6)' "$TRIAGE"
   grep -qF '# DEFERRED: AB#1053 (C19, RN-6)' "$COMMENT"
+  grep -qF '# DEFERRED: AB#1053 (C11)' "$COMMENT"
   grep -qF '# DEFERRED: AB#1053 (C12)' "$TRIAGE"
   grep -qF '# DEFERRED: AB#1053 (C16)' "$TRIAGE"
   for t in C14 N10 RN-3 RN-5; do grep -qF "<!-- DEFERRED: AB#1053 ($t) -->" "$DRAIN" || { echo "no breadcrumb: $t"; return 1; }; done
