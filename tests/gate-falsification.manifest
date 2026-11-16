@@ -177,6 +177,8 @@ section:Shared settings carry only allowlisted top-level keys and no plugin or m
 # AB#664: the tracked external-skills allowlist install.sh enforces.
 section:External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664)|covered|tests/requirements/ab-664-external-skills-allowlist.bats|REQ-383: AB664 the allowlist artifact gate fails on a missing, malformed, wrong-schema, unsafe or repeated entry, and on an unprotected artifact
 section:External-skills allowlist artifact is well-formed (scripts/skills-allowlist.json, AB#664)|covered|tests/requirements/ab-664-external-skills-allowlist.bats|AB664 the allowlist artifact gate's built-in fixtures catch a predicate that accepts everything, misses a trailing newline, or cannot be reached
+# AB#1042: the onboarding record (REQ-1034).
+section:Onboarding record is well-formed (.claude/onboarding.json, REQ-1034)|covered|tests/requirements/req-1034.bats|hardening (supporting, proves no scenario): the onboarding-record gate fails on a missing writer, a misjudging validator, a refused own record and an unprotected template
 section:Process profiles|covered|scripts/validate-config.sh|negative control — process_profile_missing_keys reports '$profile_neg_missing' missing on an isolated mktemp fixture, confirming the process-profile check above has teeth
 section:Agent frontmatter|covered|scripts/validate-config.sh|negative control — has_frontmatter_fence rejects a fixture with no opening fence, confirming the agent-frontmatter fence check above has teeth
 section:Skill frontmatter|covered|tests/requirements/req-481.bats|validate-config.sh fails when a skill's SKILL.md is missing its frontmatter
