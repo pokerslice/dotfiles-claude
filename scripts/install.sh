@@ -1863,7 +1863,7 @@ check_projection() {
         '($a[0]) as $a | if ($b | type) == "object" then
            [(($a | keys) + ($b | keys)) | unique[] | select($a[.] != $b[.])] | join(", ")
          else "" end' 2>/dev/null)" || keys=''
-      bad "$out differs from the settings of release $CHECK_TAG${keys:+ (keys: $keys)} (hand-edited, or its inputs changed) — repair with 'bash scripts/install.sh'"
+      bad "$out differs from what install.sh would generate for release $CHECK_TAG${keys:+ (keys: $keys)} (hand-edited, or its inputs changed) — repair with 'bash scripts/install.sh'"
     fi
     check_rendered_policy "$out"
   fi
@@ -2635,24 +2635,19 @@ repair() {
   apply_pass
 }
 
-# The clone's own git-hooks wiring, after the machine's work: it is about the
-# workspace, not the harness in effect, so its findings are reported as
-# warnings and never change the machine's verdict (see --check-workspace).
+# The clone's own git-hooks wiring (AB#523/AB#706), after the machine's step
+# has succeeded. It describes the workspace, not the harness in effect, so it
+# never decides WHICH release is in effect — but a wiring install.sh refuses
+# (a real hook it will not shadow, an override it cannot write over, a write
+# git refuses) is a failure of this run, never a warning: the run exits
+# non-zero with the summary, and that summary names the release in effect and
+# says the rollout, rollback or repair itself reported no problem (main).
 WORKSPACE_FINDINGS=0
 workspace_step() {
-  local before="${#failures[@]}" f0="$fail"
+  local before="${#failures[@]}"
   [ -e "$REPO_DIR/.git" ] || return 0
   install_git_hooks
-  if [ "${#failures[@]}" -gt "$before" ]; then
-    WORKSPACE_FINDINGS=$(( ${#failures[@]} - before ))
-    if [ "$before" -eq 0 ]; then
-      failures=()
-    else
-      failures=("${failures[@]:0:$before}")
-    fi
-    fail="$f0"
-    warn "this clone's git wiring needs attention ($WORKSPACE_FINDINGS finding(s) above) — not the machine's harness; see: bash scripts/install.sh --check-workspace"
-  fi
+  WORKSPACE_FINDINGS=$(( ${#failures[@]} - before ))
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -2698,14 +2693,22 @@ main() {
     esac
   fi
 
+  # The workspace step runs only after a machine step that succeeded, so its
+  # findings are the only failures when it reports any (the summary relies on
+  # that). After a failed machine step the clone is left alone and not judged.
   if [ "$fail" -eq 0 ]; then
     workspace_step
     deprecation_notice
+  elif [ -e "$REPO_DIR/.git" ]; then
+    say "(this clone's git wiring was not judged: the $MODE step failed — see: bash scripts/install.sh --check-workspace)"
   fi
 
   if [ "$fail" -ne 0 ]; then
     say "install FAILED (${#failures[@]} problem(s)) — release in effect: $(current_or_none):"
     printf '  - %s\n' "${failures[@]}"
+    if [ "$WORKSPACE_FINDINGS" -gt 0 ]; then
+      say "  The $MODE step itself reported no problem; every problem above is this clone's git wiring ($REPO_DIR), and nothing there was clobbered — resolve it, then re-run (see: bash scripts/install.sh --check-workspace)."
+    fi
     return 1
   fi
 

@@ -154,6 +154,13 @@ bash scripts/install.sh --release vX.Y.Z
 | `bash scripts/install.sh --check-workspace` | Verifies **this clone**: no runtime (git-ignored) entries in its tree, its `core.hooksPath` wiring |
 | `--dry-run` / `--no-mcp` | Print every action and change nothing / skip MCP server registration |
 
+After a rollout, rollback or repair succeeds, `install.sh` also wires the clone it runs from
+(`core.hooksPath` → `scripts/git-hooks`). It never clobbers a hook it would shadow or a value
+set where it cannot write: such a refusal makes the run exit non-zero with the summary, which
+still names the release in effect and says the rollout, rollback or repair itself reported no
+problem. After a failed rollout, rollback or repair the clone is left alone (`--check-workspace`
+judges it).
+
 The store is `~/.claude-harness` unless `CLAUDE_HARNESS_STORE` names another absolute path;
 a store inside `~/.claude` or inside any git checkout is refused. There is **no** way to put
 a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, no

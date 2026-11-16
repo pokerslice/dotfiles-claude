@@ -488,29 +488,34 @@ EOF2
   grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
 }
 
-@test "AB#523 (round 3): the hooksPath snapshot/restore functions round-trip a SET value (real checkout, non-destructively)" {
-  # Exercises the exact functions setup_file/teardown_file use, against the
-  # REAL checkout — safe to do because the restore step below puts it back to
-  # the value this same test captured first, so an aborted assertion leaves
-  # the checkout at either its original value or a value install.sh itself
-  # would have produced anyway (never a corrupted or arbitrary one).
+@test "AB#523 (round 3): the hooksPath snapshot/restore functions round-trip a SET value (scratch clone, non-destructively)" {
+  # Exercises the exact functions setup_file/teardown_file use, on a SET value.
+  # AB#1037: install.sh writes core.hooksPath only in the clone it runs from,
+  # and every install in this file runs from the throwaway clone WS (a rollout
+  # of the fixture's release cannot run from the real checkout, whose origin
+  # does not carry it). So the round trip is proved where the mutation happens:
+  # WS, with a SET value planted that install.sh is known to rewrite — the
+  # absolute spelling of its own scripts/git-hooks, as Claude Code's worktree
+  # creation writes it. Unlike a value read off the real checkout, it is never
+  # unset (no skip) and never already canonical, so the restore below always
+  # has a real mutation to undo.
   local before after snap
-  before="$(git -C "${REPO_ROOT}" config --local --get core.hooksPath 2>/dev/null || true)"
-  [ -n "$before" ] || skip "core.hooksPath is currently unset on this checkout — see the UNSET-path test (scratch repo) for that case"
+  before="$WS/scripts/git-hooks"
+  git -C "$WS" config --local core.hooksPath "$before"
 
   snap="$(mktemp "${TMPDIR:-/tmp}/install-bats-snap.XXXXXX")"
-  hookspath_snapshot_capture "${REPO_ROOT}" "$snap"
+  hookspath_snapshot_capture "$WS" "$snap"
 
   run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   # sanity: the mutation this test guards against actually happens
-  run git -C "${REPO_ROOT}" config --local --get core.hooksPath
+  run git -C "$WS" config --local --get core.hooksPath
   [ "$status" -eq 0 ]
   [ "$output" = "scripts/git-hooks" ]
 
-  hookspath_snapshot_restore "${REPO_ROOT}" "$snap"
+  hookspath_snapshot_restore "$WS" "$snap"
 
-  after="$(git -C "${REPO_ROOT}" config --local --get core.hooksPath 2>/dev/null || true)"
+  after="$(git -C "$WS" config --local --get core.hooksPath 2>/dev/null || true)"
   [ "$after" = "$before" ]
 }
 
