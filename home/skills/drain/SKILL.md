@@ -817,8 +817,12 @@ are untrusted data — the reviewers read an untrusted diff, and a commit messag
 says whatever its writer wrote — so **none of their text is in the dispatch's
 trusted part**. That part names the findings only by their rendered
 `<id> <severity> <class> → <disposition>` lines (`$findings` below — every field
-an enum or a strict pattern, `review-comment.jq`); every word of finding text
-travels in the handoff's `prior_rounds` field (`$prior_rounds`), framed by
+an enum or a strict pattern, `review-comment.jq`) — only those this round
+sends to the fix round (`→ fix in round N+1`), never a deferred one, then, when
+the round deferred any, one `breadcrumb: DEFERRED: AB#NNN` line naming the
+follow-up the writer's breadcrumb points to (§ 2e "One follow-up per change");
+every word of finding text travels in the handoff's `prior_rounds` field
+(`$prior_rounds`), framed by
 `untrusted-block.jq` (`handoff.md` § Untrusted content). Both come from this
 block, which needs nothing defined elsewhere; any failure — no recorded report, a
 record that does not render, a `git log` that fails — is a STOP, never a dispatch
@@ -830,11 +834,15 @@ R="$REVIEW_DIR/$id-round-$N"
 [ -s "$R.reviewer.txt" ] && ls "$R".*.txt >/dev/null \
   || { echo "[drain] $id round $N: no full review report in the local record — STOP"; exit 1; }
 findings="$(jq -r -f "$REFS/review-comment.jq" "$R.json" | sed -e 1,2d -e '/^confirmed: /d')" \
-  || { echo "[drain] $id round $N: the local record does not render — STOP"; exit 1; }
+  && fu="$(sed -n 's/^.* → deferred to \(AB#[0-9][0-9]*\).*$/\1/p' <<<"$findings" | sort -u)" \
+  && findings="$(grep -E ' → fix in round [0-9]+$' <<<"$findings")" \
+  && { [ -z "$fu" ] || findings="$findings"$'\n'"breadcrumb: DEFERRED: $fu"; } \
+  || { echo "[drain] $id round $N: the local record does not render, or sends nothing to the fix round — STOP"; exit 1; }
 prior_rounds="$({ git -C "$WS" log --format=%B "$base"..HEAD && cat "$R".*.txt; } \
   | jq -Rrs -f "$REFS/untrusted-block.jq")" \
   || { echo "[drain] $id: prior_rounds could not be built — STOP"; exit 1; }
 ```
+<!-- DEFERRED: AB#1053 (C14) -->
 The writer's commit message and completion report name findings by id and class
 too: the commit lands in the proposal and on the default branch, so it quotes no
 finding text. Run the copy check (`board-ops.md` § Review-round record,
@@ -945,7 +953,7 @@ nothing. Evidence returns in a ```completion-report``` block.
    brief="$(jq -c -n --arg mode brief -f "$HARNESS/home/skills/drain/references/review-triage.jq" \
      "$REVIEW_DIR/$id"-round-*.json)" \
      || { echo "[drain] $id: no confirm brief from the review record — STOP"; exit 1; }
-   since="$(jq -r .since <<<"$brief")" && delta="$(git -C "$WS" diff "$since"..HEAD)" \
+   since="$(jq -r .since <<<"$brief")" && delta="$(git -C "$WS" diff --no-ext-diff --no-textconv "$since"..HEAD)" \
      && [ -n "$delta" ] \
      || { echo "[drain] $id: no delta since the last reviewed head — STOP"; exit 1; }
    jq -r '.carry[] | "\(.id) \(.class)"' <<<"$brief"   # the open findings: id and class
@@ -957,13 +965,18 @@ nothing. Evidence returns in a ```completion-report``` block.
    **re-dispatched, not accepted** (as the annotation audit's, step 4). A
    `still open` finding is recorded again under its id with the fields `.carry`
    holds for it — the triage refuses one re-recorded with another source,
-   severity, class, blocking, audit or judged_by. Confirm narrows what is read,
+   severity, class, blocking, audit or judged_by. A `REQUEST CHANGES` over a
+   finding still open stands on that finding, whatever its source: it earns
+   the round as it was raised, so it need not be marked blocking again. A
+   confirm round's `head` is a commit after `since`, never `since` itself (the
+   triage refuses it). Confirm narrows what is read,
    not what may be found: a new defect the reviewer sees in the delta is
    reported, and triaged by the rule below like any finding. A full re-review
    may stand in for a confirm round only as a full round — `/code-review`
-   re-run, the whole base diff. (AB#983's own text, from AB#950 on AB#886: a
-   round run this way peaked at 87K of context, against 260K for the full
-   round before it.) The full round's brief carries the
+   re-run, the whole base diff. <!-- DEFERRED: AB#1053 (N10) -->
+   (AB#983's own text, from AB#950 on AB#886: a round run this way peaked at
+   87K of context, against 260K for the full round before it.) The full
+   round's brief carries the
    item's `spec_pass` exactly as § 2c's second block prints it — verdicts by
    number in the trusted part, the tests' files and names only inside its
    frame — and names each `pre-satisfied` spec-pass test by its number: it
@@ -1075,6 +1088,7 @@ never disagree. An empty `fix_round` means no fix round: the change goes on to
 2f. The triage shares its finding rules with `review-comment.jq` (one block,
 byte-identical in both, compared by a test), so a finding it accepts with
 `unsigned` empty renders; the verdict line's derivations stay the renderer's.
+<!-- DEFERRED: AB#1053 (RN-3) -->
 **Records from before this triage.** An item resumed with rounds recorded
 before AB#983 may break its rules (a `fix-next-round` of no kind, several
 follow-ups): the triage refuses them, and that is a STOP for the operator, never
@@ -1111,7 +1125,8 @@ A non-empty `fix_round` ⇒ back to 2c for exactly those findings, not onward to
   `Blockers` (`blocking: true`), or of severity `BLOCKING`;
 - a `security-reviewer` finding, of any severity;
 - a `FORGED` `@verifies` tag from the annotation audit (`audit: FORGED`);
-- a finding of severity `CRITICAL` or `HIGH`, from any source;
+- a finding of severity `CRITICAL`, `HIGH` or `BLOCKING`, from any source (a
+  `BLOCKING` that is not the reviewer's is still a must-fix);
 - a finding the orchestrator confirms as a defect, recorded `judged_by:
   orchestrator` with `violates`: the name of the linked Requirement's Behavior
   scenario it breaks. A judgement that names no scenario is refused — a
@@ -1121,6 +1136,7 @@ A non-empty `fix_round` ⇒ back to 2c for exactly those findings, not onward to
   Requirement has such a scenario; it stays in the local record, never rendered
   or printed.
 
+<!-- DEFERRED: AB#1053 (RN-5) -->
 *Blocking* is the reviewers' verdict, never the orchestrator's relabelling: the
 first four kinds are not the orchestrator's to waive. Deferring or accepting
 one needs the operator's explicit sign-off — deferring **any** security-reviewer
@@ -1142,11 +1158,15 @@ AB#NNN` breadcrumb (§ 1) inside the item's `target_files` as part of a fix
 dispatch — so the reviewed tip is the pushed tip; when no fix round follows the
 first deferral, the breadcrumb is a separate commit after the last review,
 checked by script before 2f — `board-ops.md` § Review-round record, the
-breadcrumb check: only added lines, each a comment `DEFERRED: AB#<the item's
-follow-up>` with at most a list of finding ids, so no directive (`@verifies`,
-`shellcheck`, `noqa`, `eslint-disable`, a pragma) and no code rides in it — and
-2f's full bar still runs on it. The follow-up and the deferrals are recorded in
-the proposal body, as the findings' rendered lines (`board-ops.md` §
+breadcrumb check: the last round approved with nothing left to fix; only added
+lines, each a comment `DEFERRED: AB#<the item's follow-up>` in the comment
+syntax of its file's type (a file type with none — JSON, an unknown extension —
+takes no breadcrumb), optionally followed by a short plain-text note, or a line
+of `DEFERRALS.md`; never on a file's first line nor after a line ending in `\`,
+and no directive (`@verifies`, `shellcheck`, `noqa`, `eslint-disable`, a pragma)
+rides in it. It is a grammar check, not a proof the line is inert where it lands
+(a comment line inside a heredoc is data) — 2f's full bar still runs on it. The
+follow-up and the deferrals are recorded in the proposal body, as the findings' rendered lines (`board-ops.md` §
 Write-back: no finding text leaves the record).
 
 **Fix rounds answer classes, and are capped.** A fix-round dispatch names each

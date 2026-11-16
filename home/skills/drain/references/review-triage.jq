@@ -24,6 +24,10 @@
 # verdict line's derivation (`security_reviewer` from the findings) is the
 # renderer's alone; the triage reads a round as having run the security-reviewer
 # when it says so or holds a security-reviewer finding.
+# DEFERRED: AB#1053 (C16)
+# The triage does reconcile `code_review` with the record in the direction that
+# loses a finding: a round counting more /code-review findings than it records
+# (a still-open one re-recorded on a confirm round aside) is refused.
 #
 # A finding EARNS a fix round only as one of five closed kinds (allowlist polarity):
 #   1. reviewer-blocking  — source `reviewer`, marked blocking by its Reviewer
@@ -31,7 +35,9 @@
 #   2. security           — source `security-reviewer`, any severity;
 #   3. forged trace       — `audit: "FORGED"`, a `@verifies` tag the annotation
 #                           audit found does not demonstrate its Requirement;
-#   4. high severity      — severity `CRITICAL` or `HIGH`, from any source;
+#   4. high severity      — severity `CRITICAL`, `HIGH` or `BLOCKING`, from any
+#                           source (a `BLOCKING` that is not the reviewer's is
+#                           still a must-fix);
 #   5. judged defect      — `judged_by: "orchestrator"` with `violates`, the name of
 #                           the linked Requirement's Behavior scenario it breaks.
 # Kinds 1-4 are the reviewers' verdicts, never the orchestrator's relabelling
@@ -46,12 +52,14 @@
 # every deferred finding of the item, across all its rounds, names the SAME
 # `follow_up` (one follow-up Story per item).
 #
+# DEFERRED: AB#1053 (C12)
 # Which round may follow which: round 1 and the round after a waiver are full
 # reviews; the round after one whose fix set is empty is a full review; the round
 # after a fix round is a confirm round (`round_kind: "confirm"`) — or a full
 # re-review that re-runs /code-review (`code_review` not "not run"). A confirm
 # round must: not re-run /code-review (`code_review: "not run"`); carry `since`,
-# the previous round's `head`; and carry `confirms`, the reviewer's `closed` /
+# the previous round's `head`, and review a later one (`head` is not `since`);
+# and carry `confirms`, the reviewer's `closed` /
 # `still open` for EXACTLY the findings the previous round sent to the fix round —
 # a different set is a re-dispatch, never accepted. A `still open` finding is
 # recorded again in the round's `findings` under the same id, keeping the source,
@@ -59,17 +67,19 @@
 # and is triaged like any other; a `closed` one is not recorded again.
 #
 # Every reviewed round, too: a `REQUEST CHANGES` verdict carries at least one
-# reviewer-blocking finding, and some finding of it earns a fix round (a sign-off
-# defers a blocker, never the verdict); once the security-reviewer ran on an item,
-# it runs on every later round; and from round 3 on, a finding that earns a round
-# in a class an earlier round sent to a fix round is refused — the operator's
-# STOP, never round four.
+# reviewer-blocking finding — on a confirm round, a `still open` finding that
+# earns the round, of any source, stands for it — and some finding of it earns a
+# fix round (a sign-off defers a blocker, never the verdict); once the
+# security-reviewer ran on an item, it runs on every later round; and from round
+# 3 on, a finding that earns a round in a class an earlier round sent to a fix
+# round is refused — the operator's STOP, never round four.
 
 def bad($m): error("review triage: " + $m);
 # ---- shared rules: byte-identical in review-triage.jq and review-comment.jq ----
 # One rule set, two programs: tests/requirements/req-979-review-triage.bats
 # compares this block across both files, so the triage and the renderer cannot
 # drift on what a record may hold or on which finding needs the operator.
+# DEFERRED: AB#1053 (C19, RN-6)
 def ID:         "\\A[A-Z]{1,4}-?[0-9]{1,3}\\z";
 def SHA:        "\\A[0-9a-f]{40}([0-9a-f]{24})?\\z";
 def FOLLOW_UP:  "\\AAB#[0-9]{1,7}\\z";
@@ -96,7 +106,10 @@ def CONFIRM_STATES: ["closed", "still open"];
 def AUDITS:     ["FORGED", "WEAK"];
 # A security-reviewer finding of one of these, still to fix, makes the round FAIL.
 def BLOCKING_SECURITY: ["CRITICAL", "HIGH", "MEDIUM", "BLOCKING"];
-def HIGH_SEVERITY: ["CRITICAL", "HIGH"];
+# Severities whose deferral needs the operator, from ANY source: a `BLOCKING`
+# from /code-review or the security-reviewer is as much a must-fix as one from
+# the reviewer, so it is fixed or signed off, never deferred by the orchestrator.
+def HIGH_SEVERITY: ["CRITICAL", "HIGH", "BLOCKING"];
 # in_set($set) — is `.` one of $set (exact, by JSON equality)?
 def in_set($set): . as $v | any($set[]; . == $v);
 def reviewer_blocking: .source == "reviewer" and (.blocking == true or .severity == "BLOCKING");
@@ -165,7 +178,7 @@ def fix_round:
         elif .disposition == "fix-next-round" then
           if .audit == "WEAK" and $any then .id
           elif .audit == "WEAK" then bad("finding \(.id): a WEAK trace is fixed only in a round another finding earns; justify it in the proposal body or defer it")
-          else bad("finding \(.id): fix-next-round is not earned (not reviewer-blocking, not a security-reviewer finding, not a FORGED trace, not CRITICAL or HIGH, not an orchestrator-judged defect naming the scenario it violates)") end
+          else bad("finding \(.id): fix-next-round is not earned (not reviewer-blocking, not a security-reviewer finding, not a FORGED trace, not CRITICAL, HIGH or BLOCKING, not an orchestrator-judged defect naming the scenario it violates)") end
         else empty end ];
 
 def record:
@@ -194,6 +207,14 @@ def record:
         then bad("round \($n): round_kind must be full or confirm") else . end
       | if .round_kind != "confirm" and (has("since") or has("confirms"))
         then bad("round \($n): since and confirms are recorded only on a confirm round") else . end
+      # A /code-review finding left out of the record would be dropped with no
+      # sign-off: the count recorded is at most the code-review findings recorded
+      # (a still-open one re-recorded on a confirm round is not a new one).
+      | (if (.confirms | type) == "object" then [ .confirms | to_entries[] | select(.value == "still open") | .key ] else [] end) as $again
+      | (.code_review | capture("\\A(?<n>[0-9]+) ").n // "0" | tonumber) as $counted
+      | if $counted > ([ .findings[] | select(.source == "code-review" and (.id | in_set($again) | not)) ] | length)
+        then bad("round \($n): code_review counts more findings than the round records from /code-review — record every one")
+        else . end
     end;
 
 ($ARGS.named.mode // "triage") as $mode
@@ -211,7 +232,13 @@ def record:
     | (if $i == 0 then null else $rs[$i - 1] end) as $prev
     # A REQUEST CHANGES verdict records its blockers, and is answered by a fix
     # round: a sign-off defers a blocker, never the reviewer's verdict.
-    | if .reviewer == "REQUEST CHANGES" and (any(.findings[]; reviewer_blocking) | not)
+    # On a confirm round the reviewer's blocker may be a finding still open from
+    # the round before, of any source: re-recorded as raised, it cannot be marked
+    # blocking, and it earns the round as what it is.
+    | (if .round_kind == "confirm" and (.confirms | type) == "object"
+       then [ .confirms | to_entries[] | select(.value == "still open") | .key ] else [] end) as $still
+    | if .reviewer == "REQUEST CHANGES"
+         and (any(.findings[]; reviewer_blocking or ((.id | in_set($still)) and earns)) | not)
       then bad("round \($n): the reviewer requests changes but no finding of it is recorded blocking — record its blockers, or re-dispatch an inconsistent report")
       else . end
     | if .reviewer == "REQUEST CHANGES" and ($fx[$i] | length) == 0
@@ -248,6 +275,8 @@ def record:
     | if .code_review != "not run" then bad("round \($n): a confirm round does not re-run /code-review (code_review must be \"not run\")") else . end
     | if .since != $rs[$i - 1].head
       then bad("round \($n): since must be round \($n - 1)'s head") else . end
+    | if .head == .since
+      then bad("round \($n): a confirm round reviews the commits after since — its head cannot be since itself") else . end
     | if (.confirms | type) != "object" then bad("round \($n): confirms must be an object") else . end
     | if (.confirms | keys) != ($fx[$i - 1] | unique)
       then bad("round \($n): confirms must classify exactly the findings round \($n - 1) sent to the fix round — re-dispatch the reviewer") else . end
@@ -271,7 +300,9 @@ def record:
       then bad("the deferred findings name \($fu | length) follow-ups; every deferred finding of an item names one (AB#<item> review residuals)")
       else . end
     | $rs[-1] as $last
-    | [ $all[] | select(unsigned) | .id ] | unique as $unsigned
+    # Scoped like fix_round, to the last round: an earlier round's unsigned
+    # deferral went to that round's fix round, and its confirm round accounts for it.
+    | [ $last.findings[]? | select(unsigned) | .id ] | unique as $unsigned
     | if $mode == "triage" then
         { round: $last.round,
           fix_round: $fx[-1],

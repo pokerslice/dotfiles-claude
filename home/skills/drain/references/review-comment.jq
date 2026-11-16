@@ -29,13 +29,16 @@
 # surely as a security-reviewer would. A disposition that needs the operator's
 # sign-off — deferring a finding `needs_signoff` names (shared with
 # review-triage.jq), or accepting any risk — does not render until the record
-# carries one, and a sign-off renders only as `<handle> <YYYY-MM-DD>`.
+# carries one, and a sign-off renders only as `<handle> <YYYY-MM-DD>`, after a
+# fixed label naming why it was needed: `security finding`, `blocking finding`
+# (a reviewer's blocker), `forged trace` or `high-severity finding`.
 
 def bad($m): error("review record: " + $m);
 # ---- shared rules: byte-identical in review-triage.jq and review-comment.jq ----
 # One rule set, two programs: tests/requirements/req-979-review-triage.bats
 # compares this block across both files, so the triage and the renderer cannot
 # drift on what a record may hold or on which finding needs the operator.
+# DEFERRED: AB#1053 (C19, RN-6)
 def ID:         "\\A[A-Z]{1,4}-?[0-9]{1,3}\\z";
 def SHA:        "\\A[0-9a-f]{40}([0-9a-f]{24})?\\z";
 def FOLLOW_UP:  "\\AAB#[0-9]{1,7}\\z";
@@ -62,7 +65,10 @@ def CONFIRM_STATES: ["closed", "still open"];
 def AUDITS:     ["FORGED", "WEAK"];
 # A security-reviewer finding of one of these, still to fix, makes the round FAIL.
 def BLOCKING_SECURITY: ["CRITICAL", "HIGH", "MEDIUM", "BLOCKING"];
-def HIGH_SEVERITY: ["CRITICAL", "HIGH"];
+# Severities whose deferral needs the operator, from ANY source: a `BLOCKING`
+# from /code-review or the security-reviewer is as much a must-fix as one from
+# the reviewer, so it is fixed or signed off, never deferred by the orchestrator.
+def HIGH_SEVERITY: ["CRITICAL", "HIGH", "BLOCKING"];
 # in_set($set) — is `.` one of $set (exact, by JSON equality)?
 def in_set($set): . as $v | any($set[]; . == $v);
 def reviewer_blocking: .source == "reviewer" and (.blocking == true or .severity == "BLOCKING");
@@ -97,11 +103,14 @@ def disposition($n):
   | if $d == "fix-next-round" then "fix in round \($n + 1)"
     elif $d == "deferred" then
       field("follow_up"; FOLLOW_UP) as $f
-      | if .source == "security-reviewer"
-        then "deferred to \($f) (security finding: operator sign-off \(signoff))"
-        elif needs_signoff
-        then "deferred to \($f) (blocking finding: operator sign-off \(signoff))"
-        else "deferred to \($f)" end
+      # The fixed label names the kind that needs the operator, first match.
+      | (if .source == "security-reviewer" then "security finding"
+         elif reviewer_blocking then "blocking finding"
+         elif .audit == "FORGED" then "forged trace"
+         elif needs_signoff then "high-severity finding"
+         else null end) as $kind
+      | if $kind == null then "deferred to \($f)"
+        else "deferred to \($f) (\($kind): operator sign-off \(signoff))" end
     else
       # The reason is required, and stays local.
       field("reason"; "\\S") as $kept_local

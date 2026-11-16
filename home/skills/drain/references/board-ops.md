@@ -382,20 +382,24 @@ and round, written with the file-write tool (never through a shell string):
   as `[orchestrator-judged defect: scenario in the local record]`. A
   `fix-next-round` finding must be one of the five kinds (a reviewer-blocking
   finding, a `security-reviewer` finding of any severity, a `FORGED` trace, a
-  `CRITICAL` or `HIGH` finding from any source, a judged defect with
+  `CRITICAL`, `HIGH` or `BLOCKING` finding from any source, a judged defect with
   `violates`), with a `WEAK` trace allowed only beside one; a finding of the
-  first four kinds that is deferred needs `signoff` — a security finding renders
-  `deferred to AB#NNN (security finding: operator sign-off <handle> <date>)`,
-  any other `deferred to AB#NNN (blocking finding: operator sign-off <handle>
-  <date>)` — and without it the triage lists it `unsigned` and sends it to the
-  fix round; ids are unique within a round; every `deferred` finding of the
+  first four kinds that is deferred needs `signoff` — it renders `deferred to
+  AB#NNN (<kind>: operator sign-off <handle> <date>)`, the kind a fixed label,
+  first match: `security finding`, `blocking finding` (a reviewer's blocker),
+  `forged trace`, `high-severity finding` — and without it the triage lists it
+  `unsigned` (in the last round, the round `fix_round` is read from) and sends
+  it to the fix round; ids are unique within a round; every `deferred` finding of the
   item, across its rounds, names one `follow_up`; a `REQUEST CHANGES` round
-  records at least one finding blocking and sends some finding to the fix round;
+  records at least one finding blocking — on a confirm round, a `still open`
+  finding that earns the round, of any source, stands for it — and sends some
+  finding to the fix round;
   once a round has run the security-reviewer, every later round does;
   **a confirm round** (SKILL.md § 2e step 2) is the round after one that sent
   findings to the fix round — a full re-review may stand in for it only by
   re-running `/code-review`. It adds `"round_kind": "confirm"`, `"since": "<the
-  previous round's head>"`, `"code_review": "not run"` and `"confirms": {"<id>":
+  previous round's head>"` (its own `head` is a later commit, never `since`
+  itself), `"code_review": "not run"` and `"confirms": {"<id>":
   "closed" | "still open", …}` — the reviewer's classification of exactly the
   findings the previous round sent to the fix round; a `still open` one is
   recorded again in `findings` under its id, keeping the `source`, `severity`,
@@ -428,7 +432,9 @@ and round, written with the file-write tool (never through a shell string):
   `security-reviewer` finding. `review-comment.jq` recomputes it and fails on a
   record that disagrees;
 - `code_review` is `not run`, `no findings` or the count of `/code-review`
-  findings.
+  findings — every one recorded: the triage refuses a count higher than the
+  round's `code-review` findings (a `still open` one re-recorded on a confirm
+  round is not counted), so none is dropped without a sign-off.
 
 **Post the copy.** Rendered by jq from the record — no reviewer prose ever sits
 in a shell string, where a finding quoting `$(…)` or a backtick would execute:
@@ -502,30 +508,76 @@ next round, a full one), except the `DEFERRED` breadcrumb commit of SKILL.md
 
 **The breadcrumb commit** — when the reviewed-head check exits 3 and the commits
 after the approved head are only the `DEFERRED` breadcrumb (SKILL.md § 2e "One
-follow-up per change"). The diff from the approved head may only ADD lines, to
-files that already exist, and every added line must be a comment
-`DEFERRED: AB#<the item's follow-up>`, optionally followed by a list of finding
-ids — `# DEFERRED: AB#900`, `<!-- DEFERRED: AB#900 (L1, SR-2) -->` — nothing
-else. A directive (`@verifies`, `shellcheck`, `noqa`, `eslint-disable`, a
-pragma), code after the comment, a deleted line, a new, removed, renamed or
-re-moded file, or a binary change fails it, and the commits are re-reviewed:
+follow-up per change"). The block checks for itself that the last round
+approved — reviewer `APPROVE`, security-reviewer `PASS` or `not triggered`,
+nothing left `fix-next-round`, nothing the triage still sends to a fix round —
+so run alone, on a resume, it passes no unapproved head. The diff from the
+approved head may only ADD lines, to files that already exist (or a new
+`DEFERRALS.md` at the root), and every added line must be a breadcrumb in its
+file's comment syntax — `#` in `.sh`, `.bash`, `.bats`, `.zsh`, `.jq`, `.py`,
+`.rb`, `.pl`, `.yml`, `.yaml`, `.toml`; `<!-- … -->` in `.md`, `.markdown`,
+`.html`, `.htm`; `//` in C-family, JS/TS, Go, JVM, Swift, Dart, Rust and PHP
+sources; `--` in `.sql`, `.lua` — reading `DEFERRED: AB#<the item's
+follow-up>`, optionally followed by a short note of plain words (letters,
+digits, spaces, `,.;()/'_-` and an em dash): `# DEFERRED: AB#900`, `# DEFERRED:
+AB#900 — split from the round-2 review`, `<!-- DEFERRED: AB#900 (L1, SR-2) -->`;
+or, in `DEFERRALS.md`, a line `- AB#<the follow-up> — <plain text>` (its `#
+Deferrals` title and blank lines aside). A file type with no comment syntax
+here (JSON, an unknown extension, a quoted path) takes no breadcrumb. A
+breadcrumb on a file's first line (it can displace a shebang) or after a line
+ending in `\` (it would split a continued command) fails; so do a directive
+word (`noqa`, `shellcheck`, `eslint`, `pragma`, `nolint`, `istanbul`,
+`prettier`, `verifies`, `jshint`, `ts-ignore`, `ts-expect`), code after the
+comment, a deleted line, a new (other than `DEFERRALS.md`), removed, renamed or
+re-moded file, or a binary change — and the commits are re-reviewed:
 ```sh
 re='^[0-9a-f]{40}([0-9a-f]{24})?$'; fre='^AB#[0-9]{1,7}$'
 N="$(jq -n '[inputs.round] | max // 0' "$REVIEW_DIR/$id"-round-*.json 2>/dev/null)" || N=0
-h="$(jq -enr 'input | select(has("waiver") | not) | .head' "$REVIEW_DIR/$id-round-$N.json" 2>/dev/null)" \
+h="$(jq -enr 'input | select((has("waiver") | not) and .reviewer == "APPROVE"
+                 and (.security_reviewer == "PASS" or .security_reviewer == "not triggered")
+                 and ([.findings[]? | select(.disposition == "fix-next-round")] | length) == 0)
+              | .head' "$REVIEW_DIR/$id-round-$N.json" 2>/dev/null)" \
   && [[ $h =~ $re ]] \
   && t="$(jq -c -n -f "$HARNESS/home/skills/drain/references/review-triage.jq" "$REVIEW_DIR/$id"-round-*.json)" \
+  && jq -en 'input | .fix_round == [] and .unsigned == []' <<<"$t" >/dev/null \
   && fu="$(jq -r '.follow_up // ""' <<<"$t")" && [[ $fu =~ $fre ]] \
-  || { echo "[drain] $id: no reviewed head or no follow-up to breadcrumb — re-review, STOP"; exit 1; }
-sm="$(git -C "$WS" diff --no-renames --summary "$h" HEAD)" \
-  && ns="$(git -C "$WS" diff --no-renames --numstat "$h" HEAD)" \
-  && d="$(git -C "$WS" diff --no-ext-diff --no-color --no-renames --unified=0 "$h" HEAD)" \
-  && [ -z "$sm" ] && [ -n "$ns" ] && ! grep -qvE $'^[0-9]+\t0\t' <<<"$ns" \
-  && awk -v re="^[+][ \t]*(#|//|--|;|<!--)[ \t]*DEFERRED: $fu( [(][A-Z]{1,4}-?[0-9]{1,3}(, [A-Z]{1,4}-?[0-9]{1,3})*[)])?([ \t]*-->)?[ \t]*\$" '
-       /^diff --git / { hdr = 1; next }
-       /^@@ / { hdr = 0; next }
+  || { echo "[drain] $id: round $N is not an approving review of a recorded head, or there is no follow-up to breadcrumb — re-review, STOP"; exit 1; }
+g=(git -C "$WS" diff --no-ext-diff --no-textconv --no-color --no-renames)
+nt="( (—|[A-Za-z0-9,.;()/'_-]+))*"
+it="[A-Za-z0-9,.:;()/'_-]+( (—|[A-Za-z0-9,.:;()/'_-]+))*"
+sm="$("${g[@]}" --summary "$h" HEAD)" \
+  && ns="$("${g[@]}" --numstat "$h" HEAD)" \
+  && d="$("${g[@]}" --unified=1 "$h" HEAD)" \
+  && { [ -z "$sm" ] || [ "$sm" = " create mode 100644 DEFERRALS.md" ]; } \
+  && [ -n "$ns" ] && ! grep -qvE $'^[0-9]+\t0\t' <<<"$ns" \
+  && awk -v fu="$fu" -v nt="$nt" -v it="$it" '
+       BEGIN {
+         body = "[ \t]*DEFERRED: " fu nt "[ \t]*"
+         rx["#"] = "^[+][ \t]*#" body "$";   rx["//"] = "^[+][ \t]*//" body "$"
+         rx["--"] = "^[+][ \t]*--" body "$"; rx["<!--"] = "^[+][ \t]*<!--" body "-->[ \t]*$"
+         rx["list"] = "^[+]- " fu " — " it "$"
+         deny = "noqa|shellcheck|eslint|pragma|nolint|istanbul|prettier|verifies|jshint|ts-ignore|ts-expect"
+       }
+       function kind(p) {
+         if (p == "b/DEFERRALS.md") return "list"
+         if (p ~ /[.](sh|bash|bats|zsh|jq|py|rb|pl|yml|yaml|toml)$/) return "#"
+         if (p ~ /[.](md|markdown|html|htm)$/) return "<!--"
+         if (p ~ /[.](js|jsx|mjs|cjs|ts|tsx|go|java|kt|kts|swift|dart|c|h|cc|cpp|hpp|cs|rs|scala|php)$/) return "//"
+         if (p ~ /[.](sql|lua)$/) return "--"
+         return ""
+       }
+       /^diff --git / { hdr = 1; k = ""; next }
+       hdr && /^[+][+][+] / { k = kind(substr($0, 5)); next }
+       /^@@ / { hdr = 0; prev = ""; split($3, a, ","); nl = substr(a[1], 2) + 0; next }
        hdr { next }
-       /^[+]/ && $0 ~ re { ok++; next }
+       /^ / { prev = $0; nl++; next }
+       /^[+]/ {
+         if (k == "list" && ($0 == "+# Deferrals" || $0 == "+")) { prev = $0; nl++; next }
+         if (k == "" || $0 !~ rx[k] || tolower($0) ~ deny) bad = 1
+         else if (k != "list" && (nl == 1 || prev ~ /\\$/)) bad = 1
+         else ok++
+         prev = $0; nl++; next
+       }
        { bad = 1 }
        END { exit (bad || !ok) }' <<<"$d" \
   || { echo "[drain] $id: the commits after round $N's head are not a $fu breadcrumb — re-review, STOP"; exit 1; }

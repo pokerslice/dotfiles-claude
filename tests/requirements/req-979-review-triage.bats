@@ -444,7 +444,7 @@ SEC_FAIL='{"id":"SR-1","source":"security-reviewer","severity":"HIGH","class":"p
   [ "$(jq -c '.fix_round' <<<"$output")" = '[]' ]
   run jq -r -f "$COMMENT" "$r"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"H2 HIGH auth-bypass → deferred to AB#900 (blocking finding: operator sign-off kjell 2026-11-16)"* ]]
+  [[ "$output" == *"H2 HIGH auth-bypass → deferred to AB#900 (high-severity finding: operator sign-off kjell 2026-11-16)"* ]]
 }
 
 # signed-off-blocker-deadlock: a REQUEST CHANGES round is answered by a fix round
@@ -674,7 +674,8 @@ SEC_FAIL='{"id":"SR-1","source":"security-reviewer","severity":"HIGH","class":"p
   try s.sh '  # DEFERRED: AB#900 (L1)';        [ "$status" -eq 0 ]
   try d.md '<!-- DEFERRED: AB#900 (L1, SR-2) -->'; [ "$status" -eq 0 ]
   try s.sh '# DEFERRED: AB#901';               [ "$status" -ne 0 ]   # not the item's follow-up
-  try s.sh '# DEFERRED: AB#900 because x';     [ "$status" -ne 0 ]   # free text
+  try s.sh '# DEFERRED: AB#900 because x';     [ "$status" -eq 0 ]   # a plain note
+  try s.sh '# DEFERRED: AB#900 x=$(id)';       [ "$status" -ne 0 ]   # not plain words
   try s.sh "# @$(echo verifies) REQ-979";      [ "$status" -ne 0 ]   # spelled apart: not a trace
   try s.sh '# shellcheck disable=SC2086';      [ "$status" -ne 0 ]
   try s.sh '# DEFERRED: AB#900 # noqa';        [ "$status" -ne 0 ]
@@ -730,11 +731,235 @@ SEC_FAIL='{"id":"SR-1","source":"security-reviewer","severity":"HIGH","class":"p
   REVIEW_DIR="$BATS_TEST_TMPDIR/rd"; mkdir -p "$REVIEW_DIR"
   jq -n --arg h "$H2" --arg s "$H1" '{round:2, head:$h, code_review:"not run", reviewer:"REQUEST CHANGES", security_reviewer:"not triggered",
     round_kind:"confirm", since:$s, confirms:{"M1":"still open"},
-    findings:[{id:"M1",source:"reviewer",severity:"MEDIUM",class:"fail-open-check",summary:"y",blocking:true,disposition:"fix-next-round"}]}' \
+    findings:[{id:"M1",source:"reviewer",severity:"MEDIUM",class:"fail-open-check",summary:"y",blocking:true,disposition:"fix-next-round"},
+              {id:"L5",source:"reviewer",severity:"LOW",class:"stale-wording",summary:"y",disposition:"deferred",follow_up:"AB#900"}]}' \
     >"$REVIEW_DIR/7-round-2.json"
   printf '### Verdict: REQUEST CHANGES\n' >"$REVIEW_DIR/7-round-2.reviewer.txt"
   run env WS="$ws" HARNESS="$REPO_ROOT" REVIEW_DIR="$REVIEW_DIR" id=7 N=2 base="$base" \
     bash -c "$block"$'\n''printf "%s\n" "$findings"'
   [ "$status" -eq 0 ]
-  [ "$output" = 'M1 MEDIUM fail-open-check [blocking] → fix in round 3' ]
+  # Only the finding the round sends to the fix round; the deferred one is named
+  # by its follow-up alone, for the writer's breadcrumb (fix-brief-lists-deferred).
+  [ "$output" = $'M1 MEDIUM fail-open-check [blocking] → fix in round 3\nbreadcrumb: DEFERRED: AB#900' ]
+}
+
+# ---- AB#983 round 3: one test per fixed finding class -----------------------
+
+# blocking-severity-below-high: a BLOCKING from any source is a must-fix
+@test "triage: a code-review or security BLOCKING earns the round; deferring it needs the sign-off" {
+  for src in code-review security-reviewer; do
+    c="$(jq -c -n --arg s "$src" '{id:"C1",source:$s,severity:"BLOCKING",class:"command-injection",summary:"x",disposition:"fix-next-round"}')"
+    sv='{"code_review":"1 finding"}'; [ "$src" = code-review ] || sv='{"security_reviewer":"FAIL"}'
+    r="$(round 1 $H1 APPROVE "[$c]" "$sv")"
+    run jq -c -n -f "$TRIAGE" "$r"
+    [ "$status" -eq 0 ]
+    [ "$(jq -c '.fix_round' <<<"$output")" = '["C1"]' ]
+    r="$(round 1 $H1 APPROVE "[$(jq -c '.disposition = "deferred" | .follow_up = "AB#900"' <<<"$c")]" \
+      "$(jq -c 'if .security_reviewer then .security_reviewer = "PASS" else . end' <<<"$sv")")"
+    run jq -c -n -f "$TRIAGE" "$r"
+    [ "$status" -eq 0 ]
+    [ "$(jq -c '[.fix_round, .unsigned, .deferred]' <<<"$output")" = '[["C1"],["C1"],[]]' ]
+    run jq -r -f "$COMMENT" "$r"
+    [ "$status" -ne 0 ]
+  done
+  # Signed off, the code-review BLOCKING renders under its own kind's label.
+  r="$(round 1 $H1 APPROVE '[{"id":"C1","source":"code-review","severity":"BLOCKING","class":"command-injection","summary":"x",
+    "disposition":"deferred","follow_up":"AB#900","signoff":"kjell 2026-11-16"}]' '{"code_review":"1 finding"}')"
+  run jq -r -f "$COMMENT" "$r"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"C1 BLOCKING command-injection → deferred to AB#900 (high-severity finding: operator sign-off kjell 2026-11-16)"* ]]
+}
+
+# signoff-label-misstates-kind: the sign-off label names the kind that needed it
+@test "comment: a signed-off deferral is labelled by its kind, never 'blocking' for a non-blocker" {
+  f='{"id":"L1","source":"code-review","severity":"LOW","class":"forged-trace","summary":"x","audit":"FORGED",
+      "disposition":"deferred","follow_up":"AB#900","signoff":"kjell 2026-11-16"}'
+  run jq -r -f "$COMMENT" "$(round 1 $H1 APPROVE "[$f]" '{"code_review":"1 finding"}')"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"L1 LOW forged-trace [audit FORGED] → deferred to AB#900 (forged trace: operator sign-off kjell 2026-11-16)"* ]]
+  f='{"id":"C2","source":"code-review","severity":"CRITICAL","class":"auth-bypass","summary":"x",
+      "disposition":"deferred","follow_up":"AB#900","signoff":"kjell 2026-11-16"}'
+  run jq -r -f "$COMMENT" "$(round 1 $H1 APPROVE "[$f]" '{"code_review":"1 finding"}')"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"→ deferred to AB#900 (high-severity finding: operator sign-off kjell 2026-11-16)"* ]]
+  [[ "$output" != *"blocking finding"* ]]
+}
+
+# code-review-count-unreconciled: a counted /code-review finding is recorded
+@test "triage: a code_review count above the recorded code-review findings is refused" {
+  for cr in "1 finding" "3 findings"; do
+    r="$(round 1 $H1 APPROVE '[]' "{\"code_review\":\"$cr\"}")"
+    run jq -c -n -f "$TRIAGE" "$r"
+    refused "code_review counts more findings than the round records from /code-review"
+  done
+  # A finding from another source does not stand in for a counted one.
+  r="$(round 1 $H1 APPROVE '[{"id":"L1","source":"reviewer","severity":"LOW","class":"naming-nit","summary":"y",
+    "disposition":"deferred","follow_up":"AB#900"}]' '{"code_review":"1 finding"}')"
+  run jq -c -n -f "$TRIAGE" "$r"
+  refused "code_review counts more findings"
+  # Every counted finding recorded: accepted.
+  r="$(round 1 $H1 APPROVE '[{"id":"L1","source":"code-review","severity":"LOW","class":"naming-nit","summary":"y",
+    "disposition":"deferred","follow_up":"AB#900"}]' '{"code_review":"1 finding"}')"
+  run jq -c -n -f "$TRIAGE" "$r"
+  [ "$status" -eq 0 ]
+  # A still-open code-review finding re-recorded on a confirm round is not a new count.
+  c='{"id":"C1","source":"code-review","severity":"HIGH","class":"command-injection","summary":"x","disposition":"fix-next-round"}'
+  r1="$(round 1 $H1 APPROVE "[$c]" '{"code_review":"1 finding"}')"
+  r2="$(round 2 $H2 APPROVE "[$c]" "{\"round_kind\":\"confirm\",\"since\":\"$H1\",\"code_review\":\"not run\",\"confirms\":{\"C1\":\"still open\"}}")"
+  run jq -c -n -f "$TRIAGE" "$r1" "$r2"
+  [ "$status" -eq 0 ]
+}
+
+# confirm-head-equals-since: a confirm round reviews commits after since
+@test "triage: a confirm round whose head is since itself is refused" {
+  confirm_fixture '{"M1":"closed"}' '[]' "{\"head\":\"$H1\"}"
+  run jq -c -n -f "$TRIAGE" "$r1" "$r2"
+  refused "its head cannot be since itself"
+  run grep -cF 'git -C "$WS" diff --no-ext-diff --no-textconv "$since"..HEAD' "$DRAIN"
+  [ "$output" = 1 ]
+}
+
+# confirm-request-changes-impossible: a still-open finding of any source stands for the blocker
+@test "triage: a confirm round may request changes over a still-open finding of any source" {
+  for c in "$SEC_FAIL" '{"id":"C1","source":"code-review","severity":"HIGH","class":"command-injection","summary":"x","disposition":"fix-next-round"}' \
+           '{"id":"L1","source":"code-review","severity":"LOW","class":"forged-trace","summary":"x","audit":"FORGED","disposition":"fix-next-round"}'; do
+    id="$(jq -r .id <<<"$c")"
+    sv='not triggered'; [ "$(jq -r .source <<<"$c")" != security-reviewer ] || sv=FAIL
+    cr='no findings'; [ "$(jq -r .source <<<"$c")" != code-review ] || cr='1 finding'
+    r1="$(round 1 $H1 APPROVE "[$c]" "{\"security_reviewer\":\"$sv\",\"code_review\":\"$cr\"}")"
+    r2="$(round 2 $H2 "REQUEST CHANGES" "[$c]" "{\"round_kind\":\"confirm\",\"since\":\"$H1\",\"code_review\":\"not run\",\"security_reviewer\":\"$sv\",\"confirms\":{\"$id\":\"still open\"}}")"
+    run jq -c -n -f "$TRIAGE" "$r1" "$r2"
+    [ "$status" -eq 0 ] || { echo "$id: $output"; return 1; }
+    [ "$(jq -c '.fix_round' <<<"$output")" = "[\"$id\"]" ]
+  done
+  # Closed, it no longer stands for one: REQUEST CHANGES with no blocker is refused.
+  r2="$(round 2 $H2 "REQUEST CHANGES" '[]' "{\"round_kind\":\"confirm\",\"since\":\"$H1\",\"code_review\":\"not run\",\"security_reviewer\":\"PASS\",\"confirms\":{\"SR-1\":\"closed\"}}")"
+  r1="$(round 1 $H1 APPROVE "[$SEC_FAIL]" '{"security_reviewer":"FAIL"}')"
+  run jq -c -n -f "$TRIAGE" "$r1" "$r2"
+  refused "the reviewer requests changes but no finding of it is recorded blocking"
+  # On a full round the reviewer's verdict still needs its own blocker.
+  r1="$(round 1 $H1 "REQUEST CHANGES" "[$SEC_FAIL]" '{"security_reviewer":"FAIL"}')"
+  run jq -c -n -f "$TRIAGE" "$r1"
+  refused "the reviewer requests changes but no finding of it is recorded blocking"
+}
+
+# unsigned-spans-all-rounds: unsigned is scoped like fix_round, to the last round
+@test "triage: an unsigned deferral a later confirm round closed no longer blocks" {
+  d='{"id":"D1","source":"reviewer","severity":"MEDIUM","class":"fail-open-check","summary":"x","blocking":true,"disposition":"deferred","follow_up":"AB#900"}'
+  r1="$(round 1 $H1 "REQUEST CHANGES" "[$d]")"
+  r2="$(round 2 $H2 APPROVE '[]' "{\"round_kind\":\"confirm\",\"since\":\"$H1\",\"code_review\":\"not run\",\"confirms\":{\"D1\":\"closed\"}}")"
+  run jq -c -n -f "$TRIAGE" "$r1" "$r2"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.fix_round, .unsigned]' <<<"$output")" = '[[],[]]' ]
+  # Round 1 alone still lists it, and sends it to the fix round.
+  run jq -c -n -f "$TRIAGE" "$r1"
+  [ "$(jq -c '[.fix_round, .unsigned]' <<<"$output")" = '[["D1"],["D1"]]' ]
+}
+
+# identity-components-untested: audit, judged_by and violates are part of a still-open finding's identity
+@test "triage: a still-open finding re-recorded with another audit, judged_by or violates is refused" {
+  l='{"id":"L1","source":"code-review","severity":"LOW","class":"forged-trace","summary":"x","audit":"FORGED","disposition":"fix-next-round"}'
+  m='{"id":"M2","source":"reviewer","severity":"MEDIUM","class":"wrong-default","summary":"x","judged_by":"orchestrator","violates":"A blocking finding earns a fix round","disposition":"fix-next-round"}'
+  r1="$(round 1 $H1 APPROVE "[$l,$m]" '{"code_review":"1 finding"}')"
+  sign='.disposition = "deferred" | .follow_up = "AB#900" | .signoff = "kjell 2026-11-16"'
+  cf="{\"round_kind\":\"confirm\",\"since\":\"$H1\",\"code_review\":\"not run\",\"confirms\":{\"L1\":\"still open\",\"M2\":\"still open\"}}"
+  for change in 'L1|del(.audit)' 'L1|.audit = "WEAK"' 'M2|.violates = "Findings beyond the first round share one follow-up"' \
+                'M2|del(.judged_by, .violates)'; do
+    which="${change%%|*}"; f="${change#*|}"
+    l2="$l"; m2="$m"
+    if [ "$which" = L1 ]; then l2="$(jq -c "$f | $sign" <<<"$l")"; else m2="$(jq -c "$f | $sign" <<<"$m")"; fi
+    r2="$(round 2 $H2 APPROVE "[$l2,$m2]" "$cf")"
+    run jq -c -n -f "$TRIAGE" "$r1" "$r2"
+    refused "finding $which is still open, so it keeps the source, severity, class, blocking, audit, judged_by and violates"
+  done
+  # Kept as raised: accepted.
+  r2="$(round 2 $H2 APPROVE "[$l,$m]" "$cf")"
+  run jq -c -n -f "$TRIAGE" "$r1" "$r2"
+  [ "$status" -eq 0 ]
+}
+
+# breadcrumb-check-skips-approval, breadcrumb-grammar-not-file-aware,
+# breadcrumb-refuses-sanctioned-forms, breadcrumb-binary-guard-untested
+@test "board-ops: the breadcrumb check needs an approved last round, a file-aware comment, and no binary change" {
+  local ws block base
+  block="$(doc_block "$OPS" '^[*][*]The breadcrumb commit[*][*]' 1)"
+  [ -n "$block" ]
+  ws="$BATS_TEST_TMPDIR/ws"
+  git init -q "$ws"
+  printf '#!/bin/bash\necho "$1"\n' >"$ws/s.sh"
+  printf '#!/bin/bash\ncurl -s x \\\n  --dry-run\n' >"$ws/t.sh"
+  printf '# T\n' >"$ws/d.md"
+  printf '{}\n' >"$ws/c.json"
+  printf 'x\000y\n' >"$ws/b.bin"
+  printf '# Deferrals\n\n- AB#1 — x — site: s.sh\n' >"$ws/DEFERRALS.md"
+  git -C "$ws" add -A
+  gc() { git -C "$ws" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q "$@"; }
+  gc -m base
+  base="$(git -C "$ws" rev-parse HEAD)"
+  REVIEW_DIR="$BATS_TEST_TMPDIR/rd"; mkdir -p "$REVIEW_DIR"
+  rec() { # <reviewer> <findings-json>
+    jq -n --arg h "$base" --arg v "$1" --argjson f "$2" '{round:1, head:$h, code_review:"no findings", reviewer:$v,
+      security_reviewer:"not triggered", findings:$f}' >"$REVIEW_DIR/7-round-1.json"
+  }
+  L1='{"id":"L1","source":"reviewer","severity":"LOW","class":"naming-nit","summary":"y","disposition":"deferred","follow_up":"AB#900"}'
+  rec APPROVE "[$L1]"
+  bc() { env WS="$ws" HARNESS="$REPO_ROOT" REVIEW_DIR="$REVIEW_DIR" id=7 bash -c "$block"; }
+  put() { # <file> <printf-content> -- replace one file on top of the approved head, commit, run the check
+    git -C "$ws" reset -q --hard "$base"
+    printf "$2" >"$ws/$1"
+    git -C "$ws" add -A
+    gc -m crumb
+    run bc
+  }
+  try() { # <file> <line> -- append one line on top of the approved head, commit, run the check
+    git -C "$ws" reset -q --hard "$base"
+    printf '%s\n' "$2" >>"$ws/$1"
+    gc -am crumb
+    run bc
+  }
+  # The sanctioned forms pass.
+  try s.sh '# DEFERRED: AB#900 — split from the round-2 review'; [ "$status" -eq 0 ]
+  try s.sh '# DEFERRED: AB#900 scopes that; this gate cannot.';   [ "$status" -eq 0 ]
+  try d.md '<!-- DEFERRED: AB#900 (L1) -->';                      [ "$status" -eq 0 ]
+  try DEFERRALS.md '- AB#900 — review residuals, can'"'"'t wait (C11) — site: s.sh'; [ "$status" -eq 0 ]
+  # A new DEFERRALS.md at the root passes; any other new file does not.
+  git -C "$ws" reset -q --hard "$base"; git -C "$ws" rm -q DEFERRALS.md; gc -m nodefer; local nb; nb="$(git -C "$ws" rev-parse HEAD)"
+  rec APPROVE "[$L1]"; jq --arg h "$nb" '.head = $h' "$REVIEW_DIR/7-round-1.json" >"$BATS_TEST_TMPDIR/x" && mv "$BATS_TEST_TMPDIR/x" "$REVIEW_DIR/7-round-1.json"
+  printf '# Deferrals\n\n- AB#900 — review residuals — site: s.sh\n' >"$ws/DEFERRALS.md"; git -C "$ws" add DEFERRALS.md; gc -m crumb
+  run bc; [ "$status" -eq 0 ]
+  rec APPROVE "[$L1]"
+  # File-aware: the opener must be the file type's own comment syntax.
+  try s.sh '  // DEFERRED: AB#900';         [ "$status" -ne 0 ]
+  try s.sh '  -- DEFERRED: AB#900';         [ "$status" -ne 0 ]
+  try s.sh '<!-- DEFERRED: AB#900 -->';     [ "$status" -ne 0 ]
+  try d.md '# DEFERRED: AB#900';            [ "$status" -ne 0 ]   # a heading in markdown
+  try d.md '<!-- DEFERRED: AB#900';         [ "$status" -ne 0 ]   # an unclosed comment hides what follows
+  try c.json '// DEFERRED: AB#900';         [ "$status" -ne 0 ]   # JSON has no comments
+  try DEFERRALS.md '- AB#901 — x';          [ "$status" -ne 0 ]   # not the item's follow-up
+  try s.sh '# DEFERRED: AB#900 noqa';       [ "$status" -ne 0 ]   # a directive word in the note
+  # Never after a continued line, never on the first line.
+  put t.sh '#!/bin/bash\ncurl -s x \\\n# DEFERRED: AB#900\n  --dry-run\n'; [ "$status" -ne 0 ]
+  put t.sh '#!/bin/bash\ncurl -s x \\\n  --dry-run\n# DEFERRED: AB#900\n'; [ "$status" -eq 0 ]
+  put s.sh '# DEFERRED: AB#900\n#!/bin/bash\necho "$1"\n';           [ "$status" -ne 0 ]
+  # A binary change beside a valid breadcrumb is refused (the numstat guard).
+  git -C "$ws" reset -q --hard "$base"
+  printf '# DEFERRED: AB#900\n' >>"$ws/s.sh"; printf 'x\000z\n' >"$ws/b.bin"; gc -am crumb
+  run bc; [ "$status" -ne 0 ]
+  # The last round must approve with nothing left to fix — the block checks it itself.
+  try s.sh '# DEFERRED: AB#900';            [ "$status" -eq 0 ]
+  rec "REQUEST CHANGES" "[$L1,$BLOCK_M1]"
+  run bc; [ "$status" -ne 0 ]
+  [[ "$output" == *"is not an approving review of a recorded head"* ]]
+  rec APPROVE "[$L1,"'{"id":"SR-1","source":"security-reviewer","severity":"LOW","class":"log-noise","summary":"x","disposition":"fix-next-round"}]'
+  jq '.security_reviewer = "PASS"' "$REVIEW_DIR/7-round-1.json" >"$BATS_TEST_TMPDIR/x" && mv "$BATS_TEST_TMPDIR/x" "$REVIEW_DIR/7-round-1.json"
+  run bc; [ "$status" -ne 0 ]
+}
+
+# the deferral breadcrumbs for the findings this round defers to AB#1053
+@test "round 3: each finding deferred to the follow-up has a breadcrumb at its site" {
+  grep -qF '# DEFERRED: AB#1053 (C19, RN-6)' "$TRIAGE"
+  grep -qF '# DEFERRED: AB#1053 (C19, RN-6)' "$COMMENT"
+  grep -qF '# DEFERRED: AB#1053 (C12)' "$TRIAGE"
+  grep -qF '# DEFERRED: AB#1053 (C16)' "$TRIAGE"
+  for t in C14 N10 RN-3 RN-5; do grep -qF "<!-- DEFERRED: AB#1053 ($t) -->" "$DRAIN" || { echo "no breadcrumb: $t"; return 1; }; done
 }

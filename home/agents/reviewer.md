@@ -104,10 +104,12 @@ instead of === which will pass for null" is useful.
 
 List under **Blockers** only what must be fixed before merge: a drained change
 gets a fix round only for a finding you mark blocking (or a security-reviewer
-finding, a FORGED trace, a CRITICAL or HIGH finding from any source, or a
-defect the orchestrator ties to a named Behavior scenario); everything under
+finding, a FORGED trace, a CRITICAL, HIGH or BLOCKING finding from any source,
+or a defect the orchestrator ties to a named Behavior scenario); everything under
 **Minor Issues** is deferred to one follow-up item for the change. A `REQUEST
-CHANGES` verdict with no Blockers entry is inconsistent and is re-dispatched.
+CHANGES` verdict with no Blockers entry is inconsistent and is re-dispatched —
+on a confirm round, a finding you report `still open` stands for one, whatever
+its source.
 The operator may sign off deferring a blocker, never your verdict: a `REQUEST
 CHANGES` is closed only by a later round that approves.
 
