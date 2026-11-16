@@ -351,10 +351,17 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
 @test "AB664 apply and --check reach the skills functions the tests drive" {
   # $0 is not the file sourced, so install.sh's run-when-executed guard stays
   # closed and nothing is installed.
-  run bash -c 'f="$1"; set --; . "$f"; declare -f main project_tree check_projection' _ "$FX_REPO/scripts/install.sh"
+  run bash -c 'f="$1"; set --; . "$f"; declare -f main apply_pass rollout rollback repair project_tree check_projection' _ "$FX_REPO/scripts/install.sh"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  # main runs project_tree on apply and check_projection on --check; those run
-  # the two skills functions.
+  # AB#1037: every apply is a rollout, a rollback or a repair of the release in
+  # effect; main dispatches to those three, each runs apply_pass, and apply_pass
+  # runs project_tree. --check is still check_projection, called by main. Those
+  # run the two skills functions, so the allowlist still gates both.
+  local fn
+  for fn in rollout rollback repair; do
+    grep -qE "^[[:space:]]+${fn};?\$" <<<"$output" || { echo "main does not dispatch to $fn" >&2; return 1; }
+  done
+  [ "$(grep -cE '^[[:space:]]+apply_pass;?$' <<<"$output")" -ge 3 ]
   grep -qE '^[[:space:]]+project_tree;?$' <<<"$output"
   grep -qE '^[[:space:]]+check_projection;?$' <<<"$output"
   grep -qE '^[[:space:]]+project_skills;?$' <<<"$output"
@@ -659,7 +666,16 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   name="$(printf 'd\nFAIL: forged-name')"
   target="$(printf 'gone\nFAIL: forged-target')"
   ln -s "$target" "$SKILLS/$name"
-  run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" check check_projection
+  # AB#1037: --check judges the machine against the release in effect, so the
+  # fixture holds one in a store (a copy of the fixture repo with a manifest),
+  # and store_resolve points the check at it, as main does.
+  local store="$FAKE_HOME/.claude-harness"
+  mkdir -p "$store/releases/v1"
+  cp -R "$FX_REPO/." "$store/releases/v1/"
+  jq -n '{schema: "harness-release/v1", tag: "v1", commit: "0000000", tree: "0000000",
+          files: [{path: "scripts/install.sh", sha256: "0"}], links: []}' >"$store/releases/v1/.release.json"
+  ln -s releases/v1 "$store/current"
+  run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" check store_resolve check_projection
   grep -F 'warn: ' <<<"$output" | grep -qF "$SKILLS/\$'d\\nFAIL: forged-name' is a dangling symlink → \$'gone\\nFAIL: forged-target'" \
     && ! grep -q '^FAIL: forged' <<<"$output" \
     || { echo "$output" >&2; return 1; }

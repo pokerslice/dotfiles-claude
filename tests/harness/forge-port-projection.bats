@@ -41,6 +41,31 @@ setup_file() {
     "scripts/install.sh" "scripts/forge" "scripts/git-hooks/pre-commit" \
     ".gitleaks.toml" "templates" "$SKILL_REL"
   chmod +x "${BATS_FILE_TMPDIR}/template/scripts/git-hooks/pre-commit"
+  # AB#1037: the harness in effect is a published RELEASE (REQ-1029), so every
+  # install here is `install.sh --release $REL` from the throwaway clone, whose
+  # bare origin carries the tag. The release is cut in the template, before any
+  # test mutates a scratch copy, and a test that needs a different source tree
+  # cuts a new release (cut_release).
+  fx_git -C "${BATS_FILE_TMPDIR}/template" checkout -q -B main
+  fx_git -C "${BATS_FILE_TMPDIR}/template" add -A
+  fx_git -C "${BATS_FILE_TMPDIR}/template" commit -q --allow-empty -m "fixture release"
+  fx_git -C "${BATS_FILE_TMPDIR}/template" tag "$REL"
+}
+
+REL=v9.9.9
+fx_git() {
+  git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false \
+      -c user.name=fixture -c user.email=fixture@example.invalid "$@"
+}
+
+# cut_release <tag> <path...> -- commit the given scratch-repo paths as a new
+# release and publish it (the tag and the default branch's tip) to the origin.
+cut_release() {
+  local tag="$1"; shift
+  fx_git -C "$SCRATCH_REPO" add -- "$@"
+  fx_git -C "$SCRATCH_REPO" commit -q -m "release $tag"
+  fx_git -C "$SCRATCH_REPO" tag "$tag"
+  fx_git -C "$SCRATCH_REPO" push -q origin HEAD:refs/heads/main "refs/tags/$tag"
 }
 
 setup() {
@@ -49,7 +74,10 @@ setup() {
   SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/forge-port-projection-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
+  fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
+  fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
   FORGE_DIR="$FAKE_HOME/.claude/forge"
+  STORE="$FAKE_HOME/.claude-harness"
 }
 
 teardown() {
@@ -59,7 +87,7 @@ teardown() {
 }
 
 install_scratch() {
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 }
 
@@ -84,7 +112,8 @@ install_scratch() {
   local f
   for f in port.sh load-config.sh lib.sh github.sh azuredevops.sh mock.sh; do
     [ -L "$FORGE_DIR/$f" ]
-    [ "$(readlink "$FORGE_DIR/$f")" = "$SCRATCH_REPO/scripts/forge/$f" ]
+    # AB#1037: through the release store's `current`, never back into the clone
+    [ "$(readlink "$FORGE_DIR/$f")" = "$STORE/current/scripts/forge/$f" ]
     [ -e "$FORGE_DIR/$f" ]
   done
 }
@@ -134,7 +163,7 @@ install_scratch() {
 }
 
 @test "REQ-635: install.sh --dry-run does not create the forge projection" {
-  run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
 }
@@ -228,7 +257,7 @@ install_scratch() {
   mkdir -p "$FAKE_HOME/.claude" "$FAKE_HOME/elsewhere"
   ln -sfn "$FAKE_HOME/elsewhere" "$FORGE_DIR"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -ne 0 ]
   [[ "$output" == *"forge is a symlink"* ]]
   # nothing was laundered into the link's target
@@ -243,7 +272,7 @@ install_scratch() {
   mkdir -p "$FAKE_HOME/.claude"
   printf 'not a directory\n' >"$FORGE_DIR"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -ne 0 ]
   [[ "$output" == *"exists and is not a directory"* ]]
   [[ "$output" != *"File exists"* ]]
@@ -256,7 +285,7 @@ install_scratch() {
   install_scratch
   ln -sfn "$SCRATCH_REPO/scripts/forge/queue.sh" "$FORGE_DIR/queue.sh"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -ne 0 ]
   [[ "$output" == *"integration queue must NOT be projected"* ]]
   # reported, never deleted — these are files in the user's home directory
@@ -264,7 +293,7 @@ install_scratch() {
 
   rm "$FORGE_DIR/queue.sh"
   printf '#!/usr/bin/env bash\n: stray\n' >"$FORGE_DIR/evil.sh"
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -ne 0 ]
   [[ "$output" == *"evil.sh"* ]]
   [[ "$output" == *"selectable platform"* ]]
@@ -286,7 +315,7 @@ install_scratch() {
   [ "$status" -ne 0 ]
   [[ "$output" == *".evil.sh"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -ne 0 ]
   [[ "$output" == *".evil.sh"* ]]
 }
@@ -295,13 +324,21 @@ install_scratch() {
   # `[ -f ]` follows symlinks, so a committed scripts/forge/x.sh -> /outside
   # would be laundered into ~/.claude/forge as a legitimate-looking adapter that
   # port.sh will source.
+  # AB#1037: a release holding such a link is refused at rollout, and the
+  # release in effect (here: none yet) is not changed ...
   ln -sfn /etc/hosts "$SCRATCH_REPO/scripts/forge/evilhost.sh"
+  cut_release v9.9.10 scripts/forge/evilhost.sh
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release v9.9.10
   [ "$status" -ne 0 ]
   [[ "$output" == *"evilhost.sh is a symlink"* ]]
   [ ! -e "$FORGE_DIR/evilhost.sh" ]
+  [ ! -e "$STORE/current" ]
 
+  # ... and --check, judging the release in effect, reports a link planted in
+  # it afterwards just the same.
+  install_scratch
+  ln -sfn /etc/hosts "$STORE/current/scripts/forge/evilhost.sh"
   run bash "$SCRATCH_REPO/scripts/install.sh" --check
   [ "$status" -ne 0 ]
   [[ "$output" == *"evilhost.sh is a symlink"* ]]

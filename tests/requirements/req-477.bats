@@ -2,14 +2,39 @@
 # @verifies REQ-477
 # REQ-477 — "Installation is idempotent and self-verifying"
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+load '../lib/fixture-repo'
+
+# AB#1037: the harness in effect is a published RELEASE (REQ-1029), so
+# installing means `install.sh --release $REL`, run from a throwaway clone
+# (never the live checkout) whose bare origin carries the tag. The clone has
+# the working tree's install.sh laid over it, so a fix in progress reads as
+# green and a regression as red, as it did when this ran the live checkout.
+REL=v9.9.9
+fx_git() {
+  git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false \
+      -c user.name=fixture -c user.email=fixture@example.invalid "$@"
+}
+setup_file() {
+  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" "scripts/install.sh"
+  fx_git -C "${BATS_FILE_TMPDIR}/template" checkout -q -B main
+  fx_git -C "${BATS_FILE_TMPDIR}/template" add -A
+  fx_git -C "${BATS_FILE_TMPDIR}/template" commit -q --allow-empty -m "fixture release"
+  fx_git -C "${BATS_FILE_TMPDIR}/template" tag "$REL"
+}
 
 setup() {
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-477-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
+  SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/req-477-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
+  SCRATCH_REPO="$SCRATCH_PARENT/repo"
+  fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
+  fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
+  fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
 }
 
 teardown() {
   [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${SCRATCH_PARENT:-}" ] && rm -rf "$SCRATCH_PARENT"
   true
 }
 
@@ -23,11 +48,11 @@ snapshot() {
 }
 
 @test "REQ-477: a second install run is byte-identical and creates no backup files" {
-  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   before_tree="$(snapshot "$FAKE_HOME/.claude")"
   before_settings="$(cat "$FAKE_HOME/.claude/settings.json")"
 
-  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   after_tree="$(snapshot "$FAKE_HOME/.claude")"
@@ -39,20 +64,20 @@ snapshot() {
   run bash -c 'compgen -G "'"$FAKE_HOME"'/.claude/*.pre-install.*"'
   [ "$status" -ne 0 ]
 
-  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check
   [ "$status" -eq 0 ]
 }
 
 @test "REQ-477: --dry-run against a never-installed HOME changes nothing (repo and fake HOME both untouched)" {
-  before_repo="$(cd "$REPO_ROOT" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
+  before_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
   before_home="$(snapshot "$FAKE_HOME")"
 
-  run bash "${REPO_ROOT}/scripts/install.sh" --dry-run --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   grep -qF "dry run — nothing was changed." <<<"$output"
   [ ! -e "$FAKE_HOME/.claude" ]
 
-  after_repo="$(cd "$REPO_ROOT" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
+  after_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
   after_home="$(snapshot "$FAKE_HOME")"
 
   [ "$before_repo" = "$after_repo" ]
@@ -60,16 +85,16 @@ snapshot() {
 }
 
 @test "REQ-477: --dry-run against an already-installed HOME changes nothing" {
-  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
 
-  before_repo="$(cd "$REPO_ROOT" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
+  before_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
   before_home="$(snapshot "$FAKE_HOME")"
 
-  run bash "${REPO_ROOT}/scripts/install.sh" --dry-run --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   grep -qF "dry run — nothing was changed." <<<"$output"
 
-  after_repo="$(cd "$REPO_ROOT" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
+  after_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
   after_home="$(snapshot "$FAKE_HOME")"
 
   [ "$before_repo" = "$after_repo" ]

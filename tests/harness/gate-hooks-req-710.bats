@@ -17,6 +17,54 @@
 
 load gate-hooks-helpers
 
+# AB#1037: this file tests how the merge-to-main currency gate judges a runtime
+# whose projection links resolve into a git CHECKOUT (the projection source).
+# gate-hooks-helpers.bash builds that runtime with a plain `install.sh`, which is
+# now a repair of the release in effect and never installs the clone it runs from
+# (REQ-1029, REQ-1045), so here the fixture lays the legacy link layout down
+# DIRECTLY, through the installer's own projection step, sourced the documented
+# test way (its projection functions default to the checkout they sit in). It is
+# a fixture for the HOOK's judgment, not a way to install: no machine can reach
+# this layout with install.sh any more, and `install.sh --check` (the AB#629
+# control in the third test) rightly fails on it.
+# Same seed and clone as the shared helper's _harness_fixture, which it replaces
+# for this file.
+_harness_fixture() {
+  local seed="$WORK/seed"
+  mkdir -p "$seed/home/hooks" "$seed/home/agents" "$seed/home/skills/s1" \
+    "$seed/scripts/boards" "$seed/scripts/forge" "$seed/scripts/git-hooks" \
+    "$seed/templates" "$seed/docs"
+  cp "$HOOKS/lib.sh" "$HOOKS/gate-runtime-currency.sh" "$HOOKS/projection.list" "$seed/home/hooks/"
+  cp "$REPO_ROOT/scripts/install.sh" "$seed/scripts/install.sh"
+  # AB#664: install.sh fails on a missing external-skills allowlist, so the
+  # seed carries the shipped empty artifact (s1 is first-party and needs no entry).
+  printf '{"schema":"skills-allowlist/v1","allow":[]}\n' >"$seed/scripts/skills-allowlist.json"
+  printf '# fixture\n' >"$seed/home/CLAUDE.md"
+  printf 'agent v1\n' >"$seed/home/agents/a.md"
+  printf -- '---\nname: s1\ndescription: fixture\n---\n' >"$seed/home/skills/s1/SKILL.md"
+  printf '{"permissions":{"deny":[]},"hooks":{"PreToolUse":[]}}\n' >"$seed/home/settings.base.json"
+  printf '{}\n' >"$seed/home/settings.machine.example.json"
+  printf '#!/usr/bin/env bash\n' >"$seed/scripts/boards/port.sh"
+  printf '#!/usr/bin/env bash\n' >"$seed/scripts/forge/port.sh"
+  printf '#!/usr/bin/env bash\necho queue\n' >"$seed/scripts/forge/queue.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$seed/scripts/git-hooks/pre-commit"
+  chmod +x "$seed"/home/hooks/*.sh "$seed"/scripts/*.sh "$seed"/scripts/*/*.sh "$seed/scripts/git-hooks/pre-commit"
+  printf 't\n' >"$seed/templates/t.md"
+  printf 'notes v1\n' >"$seed/docs/notes.md"
+  printf 'cache/\n' >"$seed/.gitignore"          # an unanchored ignore, as in the real repo
+  : >"$seed/secrets.env.example"
+  git init -q -b main "$seed"
+  git -C "$seed" config user.email t@t; git -C "$seed" config user.name t
+  git -C "$seed" config commit.gpgsign false
+  git -C "$seed" add -A; git -C "$seed" commit -qm base
+  UP="$WORK/up.git"
+  git clone -q --bare "$seed" "$UP"
+  SRC="$WORK/src"
+  _clone "$UP" "$SRC"
+  ( cd / && bash -c 'f="$1"; set --; . "$f"; project_tree' _ "$SRC/scripts/install.sh" ) >"$WORK/install.out" 2>&1 \
+    || { cat "$WORK/install.out"; return 1; }
+}
+
 # (Regression guard, not falsification evidence: AB#629's judgment allowed this
 # case too.)
 @test "REQ-710: a current runtime merges from the projection source itself" {
