@@ -45,7 +45,9 @@
 # carrying the operator's `signoff`. Deferred without it, it earns the round anyway:
 # `fix_round` and `unsigned` list it, and the drain corrects the record (the
 # finding becomes `fix-next-round`, or the operator's sign-off is recorded) before
-# posting — the renderer refuses an unsigned deferral. Kind 5 earns a round only
+# posting — the renderer refuses an unsigned deferral. A round before the last
+# that still holds one is refused ("correct round k's record"), so neither a later
+# full round nor a waiver drops it unsigned. Kind 5 earns a round only
 # when the orchestrator records it `fix-next-round`. A `fix-next-round` finding of
 # no kind is refused — with one exception: a WEAK trace (`audit: "WEAK"`) rides
 # along in a round some other finding earns. Everything else is `deferred`, and
@@ -67,8 +69,10 @@
 # and is triaged like any other; a `closed` one is not recorded again.
 #
 # Every reviewed round, too: a `REQUEST CHANGES` verdict carries at least one
-# reviewer-blocking finding — on a confirm round, a `still open` finding that
-# earns the round, of any source, stands for it — and some finding of it earns a
+# reviewer-blocking finding — on a confirm round that records no new reviewer
+# finding, a `still open` finding that earns the round, of any source, stands for
+# it; one that records a new reviewer finding needs a new reviewer finding that is
+# recorded blocking or earns the round — and some finding of it earns a
 # fix round (a sign-off defers a blocker, never the verdict); once the
 # security-reviewer ran on an item, it runs on every later round; and from round
 # 3 on, a finding that earns a round in a class an earlier round sent to a fix
@@ -234,12 +238,24 @@ def record:
     # round: a sign-off defers a blocker, never the reviewer's verdict.
     # On a confirm round the reviewer's blocker may be a finding still open from
     # the round before, of any source: re-recorded as raised, it cannot be marked
-    # blocking, and it earns the round as what it is.
+    # blocking, and it earns the round as what it is. It stands for the verdict
+    # only when the round records no NEW reviewer finding: a new one may be the
+    # blocker the verdict names, so a new reviewer finding must then be recorded
+    # blocking, or earn the round otherwise.
     | (if .round_kind == "confirm" and (.confirms | type) == "object"
        then [ .confirms | to_entries[] | select(.value == "still open") | .key ] else [] end) as $still
+    | [ .findings[] | select(.source == "reviewer" and (.id | in_set($still) | not)) ] as $new
     | if .reviewer == "REQUEST CHANGES"
-         and (any(.findings[]; reviewer_blocking or ((.id | in_set($still)) and earns)) | not)
+         and (if .round_kind == "confirm" and ($new | length) > 0
+              then any($new[]; reviewer_blocking or earns)
+              else any(.findings[]; reviewer_blocking or ((.id | in_set($still)) and earns)) end | not)
       then bad("round \($n): the reviewer requests changes but no finding of it is recorded blocking — record its blockers, or re-dispatch an inconsistent report")
+      else . end
+    # A deferral that needs the operator is corrected in its own round's record
+    # before the next round is recorded, so no later round drops it unsigned.
+    | (if $i < ($rs | length) - 1 then [ .findings[] | select(unsigned) | .id ] else [] end) as $u
+    | if ($u | length) > 0
+      then bad("round \($n): finding \($u[0]) is deferred without the operator's sign-off and a later round is recorded — correct round \($n)'s record (fix-next-round, or the sign-off)")
       else . end
     | if .reviewer == "REQUEST CHANGES" and ($fx[$i] | length) == 0
       then bad("round \($n): the reviewer requests changes but no finding earns a fix round — a sign-off defers a blocker, never the verdict: STOP for the operator")
@@ -300,8 +316,8 @@ def record:
       then bad("the deferred findings name \($fu | length) follow-ups; every deferred finding of an item names one (AB#<item> review residuals)")
       else . end
     | $rs[-1] as $last
-    # Scoped like fix_round, to the last round: an earlier round's unsigned
-    # deferral went to that round's fix round, and its confirm round accounts for it.
+    # Scoped like fix_round, to the last round: an earlier round still holding
+    # an unsigned deferral is refused above ("correct round k's record").
     | [ $last.findings[]? | select(unsigned) | .id ] | unique as $unsigned
     | if $mode == "triage" then
         { round: $last.round,

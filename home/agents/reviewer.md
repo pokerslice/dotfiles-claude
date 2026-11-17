@@ -109,7 +109,8 @@ or a defect the orchestrator ties to a named Behavior scenario); everything unde
 **Minor Issues** is deferred to one follow-up item for the change. A `REQUEST
 CHANGES` verdict with no Blockers entry is inconsistent and is re-dispatched —
 on a confirm round, a finding you report `still open` stands for one, whatever
-its source.
+its source, only when you raise no new finding; a new finding of yours on a
+confirm round that requests changes is the blocker, so mark it blocking.
 The operator may sign off deferring a blocker, never your verdict: a `REQUEST
 CHANGES` is closed only by a later round that approves.
 

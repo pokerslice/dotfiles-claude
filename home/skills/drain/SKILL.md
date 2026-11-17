@@ -1084,8 +1084,9 @@ the reviewer is re-dispatched. A non-empty `unsigned` names findings the
 operator has not signed off: each goes to the fix round, so the record says so
 (`fix-next-round`) — or the operator's sign-off is recorded — before the copy is
 posted; the renderer refuses an unsigned deferral, so the record and its copy
-never disagree. An empty `fix_round` means no fix round: the change goes on to
-2f. The triage shares its finding rules with `review-comment.jq` (one block,
+never disagree, and the triage refuses an earlier round still holding one
+("correct round k's record"), so no later round drops it. An empty `fix_round`
+means no fix round: the change goes on to 2f. The triage shares its finding rules with `review-comment.jq` (one block,
 byte-identical in both, compared by a test), so a finding it accepts with
 `unsigned` empty renders; the verdict line's derivations stay the renderer's.
 <!-- DEFERRED: AB#1053 (RN-3) -->
@@ -1161,11 +1162,16 @@ checked by script before 2f — `board-ops.md` § Review-round record, the
 breadcrumb check: the last round approved with nothing left to fix; only added
 lines, each a comment `DEFERRED: AB#<the item's follow-up>` in the comment
 syntax of its file's type (a file type with none — JSON, an unknown extension —
-takes no breadcrumb), optionally followed by a short plain-text note, or a line
-of `DEFERRALS.md`; never on a file's first line nor after a line ending in `\`,
-and no directive (`@verifies`, `shellcheck`, `noqa`, `eslint-disable`, a pragma)
-rides in it. It is a grammar check, not a proof the line is inert where it lands
-(a comment line inside a heredoc is data) — 2f's full bar still runs on it. The
+takes no breadcrumb), optionally followed by finding ids and class labels and
+nothing else, or a `DEFERRALS.md` line `- AB#NNN — <class>[, <class>] — site:
+<path>`; at most 120 bytes a line; never on a file's first line nor after a line
+ending in `\`, and no directive (`@verifies`, `shellcheck`, `noqa`,
+`eslint-disable`, a pragma) rides in it. No prose rides in it either — this
+commit has no independent review, so its grammar is an allowlist; a note in
+words rides only in a breadcrumb the writer adds inside a fix dispatch, where
+the next round reviews it. It is a grammar check, not a proof the line is inert
+where it lands (a comment line inside a heredoc is data) — 2f's full bar still
+runs on it. The
 follow-up and the deferrals are recorded in the proposal body, as the findings' rendered lines (`board-ops.md` §
 Write-back: no finding text leaves the record).
 

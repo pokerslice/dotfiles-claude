@@ -389,10 +389,14 @@ and round, written with the file-write tool (never through a shell string):
   first match: `security finding`, `blocking finding` (a reviewer's blocker),
   `forged trace`, `high-severity finding` — and without it the triage lists it
   `unsigned` (in the last round, the round `fix_round` is read from) and sends
-  it to the fix round; ids are unique within a round; every `deferred` finding of the
+  it to the fix round — an earlier round still holding one is refused (correct
+  that round's record before the next is recorded, so no later full round or
+  waiver drops it); ids are unique within a round; every `deferred` finding of the
   item, across its rounds, names one `follow_up`; a `REQUEST CHANGES` round
-  records at least one finding blocking — on a confirm round, a `still open`
-  finding that earns the round, of any source, stands for it — and sends some
+  records at least one finding blocking — on a confirm round that records no new
+  reviewer finding, a `still open` finding that earns the round, of any source,
+  stands for it; one that records a new reviewer finding needs a new reviewer
+  finding recorded blocking or earning the round — and sends some
   finding to the fix round;
   once a round has run the security-reviewer, every later round does;
   **a confirm round** (SKILL.md § 2e step 2) is the round after one that sent
@@ -518,18 +522,26 @@ file's comment syntax — `#` in `.sh`, `.bash`, `.bats`, `.zsh`, `.jq`, `.py`,
 `.rb`, `.pl`, `.yml`, `.yaml`, `.toml`; `<!-- … -->` in `.md`, `.markdown`,
 `.html`, `.htm`; `//` in C-family, JS/TS, Go, JVM, Swift, Dart, Rust and PHP
 sources; `--` in `.sql`, `.lua` — reading `DEFERRED: AB#<the item's
-follow-up>`, optionally followed by a short note of plain words (letters,
-digits, spaces, `,.;()/'_-` and an em dash): `# DEFERRED: AB#900`, `# DEFERRED:
-AB#900 — split from the round-2 review`, `<!-- DEFERRED: AB#900 (L1, SR-2) -->`;
-or, in `DEFERRALS.md`, a line `- AB#<the follow-up> — <plain text>` (its `#
-Deferrals` title and blank lines aside). A file type with no comment syntax
-here (JSON, an unknown extension, a quoted path) takes no breadcrumb. A
-breadcrumb on a file's first line (it can displace a shebang) or after a line
-ending in `\` (it would split a continued command) fails; so do a directive
-word (`noqa`, `shellcheck`, `eslint`, `pragma`, `nolint`, `istanbul`,
-`prettier`, `verifies`, `jshint`, `ts-ignore`, `ts-expect`), code after the
-comment, a deleted line, a new (other than `DEFERRALS.md`), removed, renamed or
-re-moded file, or a binary change — and the commits are re-reviewed:
+follow-up>` and, optionally, nothing but finding ids and class labels (the
+shared ID and CLASS patterns of `review-triage.jq`): a parenthesised list, an
+em-dash list, or both — `# DEFERRED: AB#900`,
+`<!-- DEFERRED: AB#900 (L1, SR-2) -->`, `# DEFERRED: AB#900 — duplicate-helper`;
+or, in `DEFERRALS.md`, a line
+`- AB#<the follow-up> — <class>[, <class>] — site: <path>`, the path of
+`A-Za-z0-9._/-` only (its `# Deferrals` title and blank lines aside). No added
+line is longer than 120 bytes or holds a carriage return. **No prose rides in
+this commit**: it is the one commit after the last review, written by the
+orchestrator, so its grammar is an allowlist — a note in words belongs in a
+breadcrumb the writer adds inside a fix dispatch, which the next round
+reviews. A file type with no comment syntax here (JSON, an unknown extension, a
+quoted path) takes no breadcrumb. A breadcrumb on a file's first line (it can
+displace a shebang) or after a line ending in `\` (it would split a continued
+command; spaces, tabs or a carriage return after the `\` count as the same) fails;
+so do a directive word (`noqa`, `shellcheck`, `eslint`, `pragma`, `nolint`,
+`istanbul`, `prettier`, `verifies`, `jshint`, `ts-ignore`, `ts-expect`, `nosec`,
+`nosemgrep`, `nosonar`, `gitleaks`), code after the comment, a deleted line, a
+new (other than `DEFERRALS.md`), removed, renamed or re-moded file, or a binary
+change — and the commits are re-reviewed:
 ```sh
 re='^[0-9a-f]{40}([0-9a-f]{24})?$'; fre='^AB#[0-9]{1,7}$'
 N="$(jq -n '[inputs.round] | max // 0' "$REVIEW_DIR/$id"-round-*.json 2>/dev/null)" || N=0
@@ -543,20 +555,21 @@ h="$(jq -enr 'input | select((has("waiver") | not) and .reviewer == "APPROVE"
   && fu="$(jq -r '.follow_up // ""' <<<"$t")" && [[ $fu =~ $fre ]] \
   || { echo "[drain] $id: round $N is not an approving review of a recorded head, or there is no follow-up to breadcrumb — re-review, STOP"; exit 1; }
 g=(git -C "$WS" diff --no-ext-diff --no-textconv --no-color --no-renames)
-nt="( (—|[A-Za-z0-9,.;()/'_-]+))*"
-it="[A-Za-z0-9,.:;()/'_-]+( (—|[A-Za-z0-9,.:;()/'_-]+))*"
+li="([A-Z][A-Z]?[A-Z]?[A-Z]?-?[0-9][0-9]?[0-9]?|[a-z]+(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?)"
+lc="[a-z]+(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?"
 sm="$("${g[@]}" --summary "$h" HEAD)" \
   && ns="$("${g[@]}" --numstat "$h" HEAD)" \
   && d="$("${g[@]}" --unified=1 "$h" HEAD)" \
   && { [ -z "$sm" ] || [ "$sm" = " create mode 100644 DEFERRALS.md" ]; } \
   && [ -n "$ns" ] && ! grep -qvE $'^[0-9]+\t0\t' <<<"$ns" \
-  && awk -v fu="$fu" -v nt="$nt" -v it="$it" '
+  && LC_ALL=C awk -v fu="$fu" -v li="$li" -v lc="$lc" '
        BEGIN {
-         body = "[ \t]*DEFERRED: " fu nt "[ \t]*"
+         ls = li "(, " li ")*"
+         body = "[ \t]*DEFERRED: " fu "( [(]" ls "[)])?( — " ls ")?[ \t]*"
          rx["#"] = "^[+][ \t]*#" body "$";   rx["//"] = "^[+][ \t]*//" body "$"
          rx["--"] = "^[+][ \t]*--" body "$"; rx["<!--"] = "^[+][ \t]*<!--" body "-->[ \t]*$"
-         rx["list"] = "^[+]- " fu " — " it "$"
-         deny = "noqa|shellcheck|eslint|pragma|nolint|istanbul|prettier|verifies|jshint|ts-ignore|ts-expect"
+         rx["list"] = "^[+]- " fu " — " lc "(, " lc ")* — site: [A-Za-z0-9._/-]+$"
+         deny = "noqa|shellcheck|eslint|pragma|nolint|istanbul|prettier|verifies|jshint|ts-ignore|ts-expect|nosec|nosemgrep|nosonar|gitleaks"
        }
        function kind(p) {
          if (p == "b/DEFERRALS.md") return "list"
@@ -573,8 +586,8 @@ sm="$("${g[@]}" --summary "$h" HEAD)" \
        /^ / { prev = $0; nl++; next }
        /^[+]/ {
          if (k == "list" && ($0 == "+# Deferrals" || $0 == "+")) { prev = $0; nl++; next }
-         if (k == "" || $0 !~ rx[k] || tolower($0) ~ deny) bad = 1
-         else if (k != "list" && (nl == 1 || prev ~ /\\$/)) bad = 1
+         if (k == "" || $0 ~ /\r/ || length($0) > 121 || $0 !~ rx[k] || tolower($0) ~ deny) bad = 1
+         else if (k != "list" && (nl == 1 || prev ~ /\\[ \t\r]*$/)) bad = 1
          else ok++
          prev = $0; nl++; next
        }
