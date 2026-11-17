@@ -7,7 +7,9 @@
 # which measure CPU time behind a hang guard since AB#881, and the input
 # encoders guard() and gate_json() now share with them (guard_input,
 # gate_input), and _harness_fixture's seed, which carries the external-skills
-# allowlist since AB#664. gate-hooks-drivers.bats tests the drivers themselves.
+# allowlist since AB#664, and its projection step, which lays the legacy
+# checkout layout down directly since AB#1037 (WHICH LAYOUT, below).
+# gate-hooks-drivers.bats tests the drivers themselves.
 
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 HOOKS="${REPO_ROOT}/home/hooks"
@@ -189,9 +191,24 @@ mkproject_741() {
 # The fixtures build a minimal REAL harness (the hook, lib.sh, projection.list
 # and install.sh under test, copied from this tree), publish it to a bare
 # "origin", clone it as the projection source $SRC, and project $SRC into the
-# throwaway $HOME with its own install.sh. The hook is then invoked through
-# $HOME/.claude/hooks — the symlink Claude Code runs — so the projection source
-# is resolved exactly as it is in a session.
+# throwaway $HOME through its own install.sh's projection step. The hook is then
+# invoked through $HOME/.claude/hooks — the symlink Claude Code runs — so the
+# projection source is resolved exactly as it is in a session.
+#
+# WHICH LAYOUT, AND WHY (AB#1037). The judgment under test
+# (hook_runtime_currency, lib.sh) derives the projection source from the hook's
+# own resolved path and requires it to be the top of a git CHECKOUT. Since
+# REQ-1029/REQ-1045 the installer puts a published RELEASE into effect instead —
+# a tree exported WITHOUT .git under ~/.claude-harness/releases/<tag> — and a
+# plain `install.sh` only repairs that release, never installs the clone it runs
+# from. On a release-installed runtime the hook cannot determine its source at
+# all (open under AB#1037; home/hooks is out of this fixture's reach). These
+# suites test the judgment of a runtime projected from a checkout, so the
+# fixture lays that LEGACY link layout down directly: install.sh is sourced with
+# no arguments (its documented test affordance; LINK_ROOT then defaults to the
+# checkout it sits in) and only project_tree runs. No machine reaches this
+# layout through install.sh any more, and `install.sh --check` rightly fails on
+# it; the fixture's own control is the hook's judgment instead (below).
 
 # Direct invocation of THIS tree's hook (no projection).
 currency_gate() {  # currency_gate <cwd> <command>
@@ -218,7 +235,8 @@ _pwn_script() {  # _pwn_script <path>
   chmod +x "$1"
 }
 
-# Sets UP (bare origin) and SRC (the projection source, projected into $HOME).
+# Sets UP (bare origin) and SRC (the projection source, projected into $HOME in
+# the legacy checkout layout: WHICH LAYOUT, above).
 _harness_fixture() {
   local seed="$WORK/seed"
   mkdir -p "$seed/home/hooks" "$seed/home/agents" "$seed/home/skills/s1" \
@@ -251,10 +269,16 @@ _harness_fixture() {
   git clone -q --bare "$seed" "$UP"
   SRC="$WORK/src"
   _clone "$UP" "$SRC"
-  ( cd / && bash "$SRC/scripts/install.sh" --no-mcp ) >"$WORK/install.out" 2>&1 \
-    || { cat "$WORK/install.out"; return 1; }
-  bash "$SRC/scripts/install.sh" --check >"$WORK/check.out" 2>&1 \
-    || { cat "$WORK/check.out"; return 1; }
+  # The legacy checkout layout (WHICH LAYOUT, above), never a plain install.
+  ( cd / && bash -c 'f="$1"; set --; . "$f"; project_tree' _ "$SRC/scripts/install.sh" ) \
+    >"$WORK/install.out" 2>&1 || { cat "$WORK/install.out"; return 1; }
+  # The control `install.sh --check` used to be: the runtime just laid down is
+  # judged current from $SRC by this tree's own (read-only) judgment, so a
+  # fixture that projected nothing, or the wrong thing, fails here rather than
+  # as a misleading verdict inside the test.
+  bash -c '. "$1/lib.sh"; hook_runtime_currency "$2" "$2"; rc=$?; printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc' \
+    _ "$HOOKS" "$SRC" >"$WORK/check.out" 2>&1 \
+    || { cat "$WORK/install.out" "$WORK/check.out"; return 1; }
 }
 
 # Publish a commit to the origin from a scratch clone: <path> <content|--delete>.
