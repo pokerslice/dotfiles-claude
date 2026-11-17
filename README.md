@@ -238,6 +238,17 @@ anything. What it produces:
    `gate.json` is **ungated by design** — a legitimate choice for a scratch repo,
    but always an explicit one. Optionally seed `verify_allowlist` with the
    project's real test/lint commands so a headless drain can verify.
+
+   **The governance rung is the operator's choice, and it is recorded.** The
+   skill shows every rung — `ungated` (R0) through `regulated` (R3) — with what
+   the project signs up for, proposes `adopting` (R1), and declares nothing
+   until the operator answers in the session; no answer leaves the posture
+   *undecided*. The choice goes through `scripts/onboard/record.sh` in the
+   order check, declare, record, and lands in `.claude/onboarding.json`: the
+   rung, who chose it (git `user.name`, a self-asserted label) and when.
+   Onboarding again never changes the rung silently, and never lowers it — a
+   rung below the recorded or declared one is a reviewed work item (see
+   [`docs/governance-profile.md`](docs/governance-profile.md)).
 3. **A work-tracking mode**, chosen explicitly:
 
    | Mode | Writes | Consequence |

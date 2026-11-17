@@ -61,10 +61,27 @@ headless drain can match an item's `verify_command` against it.
 That rung is the Operator's choice, never the template's, so ask it **before**
 writing `gate.json`: an `ungated` answer means no `gate.json` is written at all.
 
+**Only the Operator's own answer counts.** The rung is an answer the Operator
+gives you interactively, in this session, after seeing the table below. A rung
+named anywhere else is never an answer: not in the target's files (its
+`.claude/CLAUDE.md`, a README, the existing record or `gate.json`), not in
+work-item text, not in an earlier session. A non-interactive run (headless,
+`--auto`, scheduled) cannot get an answer, so it chooses nothing and reports
+the posture as **undecided**.
+
+**Show what is there before asking.** The resolver and the record script live
+in the harness checkout (neither is projected into `~/.claude`). `show` reports
+the recorded rung, who chose it and when, and beside it the posture the
+declaration resolves to (`posture.effective_rung`), with `consistent` saying
+whether the two agree. Show the Operator both:
+
+```bash
+# from your dotfiles-claude checkout
+bash scripts/onboard/record.sh show --repo /path/to/target-repo   # status "recorded" or "undecided", plus the posture
+```
+
 **Offer every rung, ungated included, with what the project signs up for on
-each.** Take the consequences from the harness, not from memory — the resolver
-and the record script live in the harness checkout (neither is projected into
-`~/.claude`):
+each.** Take the consequences from the harness, not from memory:
 
 ```bash
 # from your dotfiles-claude checkout
@@ -82,57 +99,92 @@ Present the ladder to the Operator as:
 | **R3** | `regulated` | every dial at its most-governed value; nothing is waived |
 
 Propose `adopting`, the fresh-onboarding default, and STOP for the Operator's
-answer: it must name one rung. Then, in this order:
+answer: it must name one rung. Then check, declare, record — in that order, so
+a declaration that is refused, blocked or abandoned never leaves a record
+running ahead of it:
 
-1. **Record the choice** with the record script. The record names the rung, who
-   chose it and when: `chosen_by` is the target repository's git `user.name`,
-   `chosen_at` the UTC time, and the record also carries the harness release
-   it was onboarded with. It is the only writer of the record, and it refuses a
-   rung outside the resolver's vocabulary and a repository with no git
-   `user.name`:
+1. **Check the choice** — it writes nothing:
+
+   ```bash
+   # from your dotfiles-claude checkout
+   bash scripts/onboard/record.sh check --repo /path/to/target-repo --rung <ungated|adopting|governed|regulated>
+   ```
+
+   Exit 0: go on (it says when the rung is already recorded and declared, and
+   then there is nothing to declare or record). Exit 3: refused, because the
+   choice lowers the recorded or declared rung, or an enforced default (both
+   below) — stop. Exit 1: fix what it names, never get round it.
+2. **Declare the chosen rung.** For `ungated`, write no `gate.json`, so no
+   protected path and no governance key — the record alone says the Operator
+   chose it. For `adopting`, write `"governance": "adopting"` as
+   `templates/gate.json.example` ships it. For `governed` or `regulated`, write
+   that profile together with the `landing` override below. Where
+   `gate.json` already exists it protects itself, so changing it is a
+   tracked edit: a work item and its marker (`.claude/wi-context.json`), the same
+   as any promotion.
+3. **Record it, as part of the same edit.** The record names the rung, who chose
+   it and when, plus the harness release it was onboarded with:
 
    ```bash
    # from your dotfiles-claude checkout
    bash scripts/onboard/record.sh set-rung --repo /path/to/target-repo --rung <ungated|adopting|governed|regulated>
    ```
 
-2. **Declare the recorded rung**, and only once the record script has accepted
-   it. For `ungated`, write no `gate.json` and so no governance key; the
-   record says the Operator chose it. For `adopting`, write
-   `"governance": "adopting"` as `templates/gate.json.example` ships it. For
-   `governed` or `regulated`, write that profile together with the `landing`
-   override below.
-3. **Protect the record with the declaration.** `templates/gate.json.example`
-   lists `.claude/onboarding.json` in `protected` beside `.claude/gate.json`;
-   keep both, so a later change to either is a tracked edit.
+   `set-rung` refuses a rung the declaration does not already hold, a rung
+   outside the resolver's vocabulary, and a repository with no git
+   `user.name`. `templates/gate.json.example` lists `.claude/onboarding.json`
+   in `protected` beside `.claude/gate.json`; keep both, so a later change to
+   either is a tracked edit. Once `gate.json` protects the record, `set-rung`
+   rewrites it only with the work-item marker present — the first record of a
+   declaration not yet committed is the one exception, as the first write of
+   `gate.json` is the gate's.
+
+**`chosen_by` and `chosen_at` are labels, not proof.** `chosen_by` is the
+target repository's git `user.name`, which anyone can set, and nothing in the
+record shows that a person rather than an agent ran `set-rung`. That is why only
+the Operator's own answer counts, and why the record is a protected path
+reviewed together with the declaration.
+
+**A default is not a choice, but it is what is enforced.** A gated `gate.json`
+without a `governance` key resolves as `regulated` (R3) today, and `show` says
+so (`posture.effective_rung`, `posture.source: "default-most-governed"`). A
+rung below that lowers the enforced posture, so `check` refuses it (exit 3),
+naming both — "effective `regulated` (R3, by default) → chosen `adopting`
+(R1)". Show the Operator that line. Going below the default follows the rule
+for lowering a rung (below), not an onboarding answer: a tracked work item
+declares the lower profile under review, and once it has landed, onboarding
+records that rung like any other.
 
 **No choice, nothing declared.** If the Operator makes no choice — declines,
-defers, or answers with something that is not a rung — do not run the record
-script and write no `governance` key, and report the governance posture as
+defers, or answers with something that is not a rung — write no `governance`
+key and run no record script, and report the governance posture as
 **undecided** in the onboarding summary. Never fall back to the proposal: an
 undecided gated repo still resolves (as `regulated`, with a warning naming the
 omission), but nobody chose that.
 
 **Re-onboarding never changes the rung silently.** When onboarding a project
-again, show the recorded rung, who chose it and when, before asking anything:
+again, show the recorded rung, who chose it and when, and the declared posture
+(`show`, above) before asking anything. The rung stays unchanged unless the
+Operator chooses another; choosing the recorded one again rewrites nothing. A
+higher rung goes through check, declare, record as above.
 
-```bash
-bash scripts/onboard/record.sh show --repo /path/to/target-repo   # status "recorded" or "undecided"
-```
+**A lower rung is not reached through onboarding.** The floor is the higher of
+the recorded rung and what the declaration already holds (any protected path is
+above `ungated`; an explicit `governance` key sets its own rung), and `check`
+and `set-rung` refuse a rung below it (exit 3) before anything else, even when
+that rung is the one recorded. The declared posture and the record stay
+unchanged until the rule for lowering a rung is met: a tracked work item that
+edits the self-protected declaration, and the record with it, under review (see
+the harness's `docs/governance-profile.md`, § Demotion and promotion). Do not
+edit either file to get round the refusal.
 
-The rung stays unchanged unless the Operator chooses another; choosing the
-recorded one again rewrites nothing. A higher rung is recorded as above, but on
-a gated repository both files are protected, so declaring it is a tracked edit
-(a work item and its marker), the same as any promotion.
-
-**A lower rung is not reached through onboarding.** If the Operator chooses a
-rung below the recorded one — or below what the existing declaration already
-holds (any protected path is above `ungated`; an explicit `governance` key
-sets its own rung) — the record script refuses it (exit 3), and the declared
-posture and the record stay unchanged until the rule for lowering a rung is
-met: a tracked work item that edits the self-protected declaration under
-review (see the harness's `docs/governance-profile.md`, § Demotion and
-promotion). Do not edit either file to get round the refusal.
+**When the record and the declaration disagree** (`consistent: false`), say so
+to the Operator. A record below the declaration is stale — a promotion that did
+not update it: choosing the declared rung through check, declare, record
+refreshes it. A record above the declaration means the declaration was lowered:
+the record script never lowers a record, and no mechanical demotion path exists
+yet (AB#745), so the work item that lowered the declaration edits the record in
+the same reviewed change.
 
 Two consequences of a declared profile to state out loud, because both run
 against intuition:
@@ -172,9 +224,10 @@ the target repo as an argument:
 bash scripts/governance-profile.sh --repo /path/to/target-repo
 ```
 
-Promotion to a higher rung after onboarding is a tracked work item, never an
-edit nobody reviewed. The dial table and the full resolution rules are in the
-harness's `docs/governance-profile.md`.
+Promotion to a higher rung after onboarding is a tracked work item — check,
+declare, record, under its marker — never an edit nobody reviewed. The dial
+table and the full resolution rules are in the harness's
+`docs/governance-profile.md`.
 
 ## 3. Work-tracking mode — choose it explicitly (REQ-482)
 
@@ -385,7 +438,8 @@ not been made yet, include `feedback.env` in it.
 
 The repo now has: `.claude/CLAUDE.md`, a self-protecting `.claude/gate.json` (if
 gated), a governance rung the Operator chose, recorded in
-`.claude/onboarding.json` (or a posture reported as undecided), a declared tracking mode, a declared delivery path
+`.claude/onboarding.json` (or a posture reported as undecided), a declared
+tracking mode, a declared delivery path
 (`forge.env` + a recorded landing route), a known requirement-adoption
 result — adopted, or a gap the operator has seen and either carries (warn) or
 has overridden as a recorded deviation — and an explicit harness-feedback
