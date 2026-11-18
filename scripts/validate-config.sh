@@ -1640,9 +1640,10 @@ fi
 # must be named on stderr and each valid one must not, and the run must exit 1.
 # One misjudged fixture is one FAIL, and this repository's own record is then
 # not judged. Whether the template protects the record is judged by
-# `record.sh protects` — the same predicate set-rung's work-item-marker rule
-# uses, built on the edit gate's own matcher — so this section needs no copy of
-# the lib.sh sourcing guard.
+# `record.sh protects`, which asks the edit gate itself (gate-tracked-edit.sh,
+# on a would-be write of the record in a scratch repository) — the same
+# question set-rung asks before it writes — so this section needs no copy of
+# the gate's matcher.
 # THIS SECTION FAILS ON:
 #   - scripts/onboard/record.sh missing;
 #   - a built-in fixture misjudged, or the validate run not exiting 1;
@@ -1682,6 +1683,10 @@ else
     'a chooser with a newline|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\nb","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
     'a chooser with a C1 control|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\u009bb","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
     'a chooser with a bidi override|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a‮b","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser hiding Unicode tag characters|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\udb40\udc41\udb40\udc42b","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a line separator|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\u2028b","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a blank chooser|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"   ","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a non-ASCII letter|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"\u00d6sten \u00c5str\u00f6m","chosen_at":"2026-01-02T03:04:05Z"}}|accept'
     'no time of choice|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a"}}|refuse'
     'a time that is not UTC|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-01-02T03:04:05+02:00"}}|refuse'
     'a time with a trailing newline|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z\n"}}|refuse'
