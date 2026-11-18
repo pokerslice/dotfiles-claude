@@ -98,10 +98,28 @@ Present the ladder to the Operator as:
 | **R2** | `governed` | most-governed, except that batches may run unattended and a throwaway-home containment floor is accepted; requirement adoption is enforced, so step 5 stops onboarding until the repo adopts it or the Operator overrides that one dial |
 | **R3** | `regulated` | every dial at its most-governed value; nothing is waived |
 
-Propose `adopting`, the fresh-onboarding default, and STOP for the Operator's
-answer: it must name one rung. Then check, declare, record — in that order, so
-a declaration that is refused, blocked or abandoned never leaves a record
-running ahead of it:
+What to propose depends on what the repository already enforces (`show`,
+`posture`):
+
+- **A fresh repository** — no `gate.json`, or one that declares no protected
+  path. Propose `adopting`, the fresh-onboarding default, and STOP for the
+  Operator's answer: it must name one rung.
+- **A gated `gate.json` without a `governance` key** (`posture.source:
+  "default-most-governed"`). The resolver already enforces `regulated` there by
+  default, so propose `regulated`, say so, and STOP for the Operator's answer.
+  A lower answer, `adopting` included, is refused (exit 3): going lower is a
+  reviewed work item (AB#745), not an onboarding answer. This narrows REQ-1034's
+  "the fresh-onboarding rung becomes the declared rung" to repositories that do
+  not already enforce more — an Operator decision.
+- **A gated `gate.json` with a `governance` key** — propose the declared rung
+  (re-onboarding, below).
+
+Then check, declare, record — in that order, so a declaration that is refused,
+blocked or abandoned never leaves a record running ahead of it. For any rung
+but `ungated`, write the onboarding work item's marker first
+(`.claude/wi-context.json` with its `id`, the work item step 3 uses too): from
+the moment `gate.json` exists and protects the record, `set-rung` writes the
+record only with it.
 
 1. **Check the choice** — it writes nothing:
 
@@ -113,7 +131,11 @@ running ahead of it:
    Exit 0: go on (it says when the rung is already recorded and declared, and
    then there is nothing to declare or record). Exit 3: refused, because the
    choice lowers the recorded or declared rung, or an enforced default (both
-   below) — stop. Exit 1: fix what it names, never get round it.
+   below) — stop. Exit 1: fix what it names, never get round it; that includes
+   what `set-rung` would refuse after the declaration — no git `user.name`, or
+   no work-item marker the edit gate accepts — so nothing is declared ahead of
+   a record that cannot follow it. When `gate.json` already declares the rung,
+   it says so: there is nothing to declare, only to record.
 2. **Declare the chosen rung.** For `ungated`, write no `gate.json`, so no
    protected path and no governance key — the record alone says the Operator
    chose it. For `adopting`, write `"governance": "adopting"` as
@@ -121,7 +143,9 @@ running ahead of it:
    that profile together with the `landing` override below. Where
    `gate.json` already exists it protects itself, so changing it is a
    tracked edit: a work item and its marker (`.claude/wi-context.json`), the same
-   as any promotion.
+   as any promotion. Where `gate.json` already exists and does not yet list
+   `.claude/onboarding.json` in `protected`, add it in the same tracked edit,
+   so the record is protected from its first write, as in a fresh onboarding.
 3. **Record it, as part of the same edit.** The record names the rung, who chose
    it and when, plus the harness release it was onboarded with:
 
@@ -134,10 +158,15 @@ running ahead of it:
    outside the resolver's vocabulary, and a repository with no git
    `user.name`. `templates/gate.json.example` lists `.claude/onboarding.json`
    in `protected` beside `.claude/gate.json`; keep both, so a later change to
-   either is a tracked edit. Once `gate.json` protects the record, `set-rung`
-   rewrites it only with the work-item marker present — the first record of a
-   declaration not yet committed is the one exception, as the first write of
-   `gate.json` is the gate's.
+   either is a tracked edit. Whether `set-rung` may write the record is the
+   edit gate's own answer: it runs `gate-tracked-edit.sh` on the would-be
+   write, so once `gate.json` protects the record the marker must be valid
+   (its first JSON value an object with a non-empty `id`) and name no other
+   runner. The edit gate's only exemption applies: a write made while no
+   `gate.json` exists, as for `ungated`. The marker is a process guard the
+   runner can satisfy, not a boundary: `set-rung` runs through Bash, where
+   writing a marker is neither gated nor logged, so review of the change is the
+   control. Every record written is logged in the gate's evidence log.
 
 **`chosen_by` and `chosen_at` are labels, not proof.** `chosen_by` is the
 target repository's git `user.name`, which anyone can set, and nothing in the
@@ -170,21 +199,28 @@ higher rung goes through check, declare, record as above.
 
 **A lower rung is not reached through onboarding.** The floor is the higher of
 the recorded rung and what the declaration already holds (any protected path is
-above `ungated`; an explicit `governance` key sets its own rung), and `check`
-and `set-rung` refuse a rung below it (exit 3) before anything else, even when
-that rung is the one recorded. The declared posture and the record stay
-unchanged until the rule for lowering a rung is met: a tracked work item that
-edits the self-protected declaration, and the record with it, under review (see
-the harness's `docs/governance-profile.md`, § Demotion and promotion). Do not
-edit either file to get round the refusal.
+above `ungated`; an explicit `governance` key sets its own rung; a `gate.json`
+with no protected path is `ungated`, whatever its key says), each read both in
+the work tree and as committed at HEAD — deleting or lowering either file
+without committing that change lowers nothing. `check` and `set-rung` refuse a
+rung below it (exit 3) before anything else, even when that rung is the one
+recorded. The declared posture and the record stay unchanged until the rule for
+lowering a rung is met: a tracked work item that edits the self-protected
+declaration, and removes the record, under review (see the harness's
+`docs/governance-profile.md`, § Demotion and promotion). Do not edit either
+file to get round the refusal.
 
 **When the record and the declaration disagree** (`consistent: false`), say so
 to the Operator. A record below the declaration is stale — a promotion that did
-not update it: choosing the declared rung through check, declare, record
-refreshes it. A record above the declaration means the declaration was lowered:
-the record script never lowers a record, and no mechanical demotion path exists
-yet (AB#745), so the work item that lowered the declaration edits the record in
-the same reviewed change.
+not update it. Check, declare, record refreshes it only when the Operator,
+shown the stale record, chooses that rung; never as housekeeping, and never
+with the rung read from `gate.json`. A record above the declaration means the
+declaration was lowered. The record script never lowers a record, and nobody
+writes it by hand: the work item that lowers the declaration removes the record
+in the same reviewed change (`git rm`, under its marker), and the posture stays
+undecided until the next interactive onboarding asks the Operator. So every
+recorded `chosen_by` stays an Operator's own answer; an Operator-only lowering
+path is AB#745's.
 
 Two consequences of a declared profile to state out loud, because both run
 against intuition:

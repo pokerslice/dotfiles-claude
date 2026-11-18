@@ -187,41 +187,69 @@ bash scripts/onboard/record.sh validate --repo <target>                # shape o
 It reads the rung vocabulary from the resolver (`--with-vocabulary`) rather
 than keeping its own list, and it refuses:
 
-- a rung **lower than the floor** (exit 3): the floor is the higher of the
-  recorded rung and what the target's `gate.json` declares — the declared
-  profile when `governance` is explicit, R1 for any protected path. This is
-  decided before anything else, so a record that fell behind a later promotion
-  cannot be used to re-declare the lower rung (the refusal says the record is
-  stale). Choosing the recorded rung again, at or above the floor, rewrites
-  nothing;
+- a rung **lower than the floor** (exit 3). The floor is the highest of four
+  levels: the recorded rung and what the target's `gate.json` enforces, each
+  read in the work tree *and* as committed at HEAD. A `gate.json` enforces its
+  explicit `governance` profile when it declares protected paths, the
+  resolver's most-governed default when it declares protected paths but no
+  profile, and `ungated` (R0) when it declares no protected path — the edit
+  gate is then off, whatever the key says. The committed versions are judged by
+  the same validators as the working ones; one that does not validate, or a
+  HEAD git cannot read, is a refusal (exit 1), never a zero. So an uncommitted
+  deletion or lowering of either file lowers nothing until a reviewed change
+  commits it. The floor is decided before anything else, so a record that fell
+  behind a later promotion cannot be used to re-declare the lower rung (the
+  refusal says the record is stale). Choosing the recorded rung again, at or
+  above the floor, rewrites nothing;
 - a rung below the **most-governed default** a gated `gate.json` without a
   `governance` key resolves to (exit 3), naming it ("effective `regulated` (R3,
   by default) → chosen `adopting` (R1)"). The default is what that repository's
   edits run under today, so going below it is a lowering and follows the rule
   for lowering a rung (next section); once a reviewed work item has declared
-  the lower profile, onboarding records it like any other rung;
+  the lower profile and committed it, onboarding records it like any other
+  rung;
 - in `set-rung`, a rung the declaration does not already hold (exit 1), so a
   declaration that is refused, blocked or abandoned never leaves a record ahead
   of the posture;
-- in `set-rung`, rewriting a record that the target's `gate.json` protects
-  without the work-item marker `.claude/wi-context.json` (exit 1) — the first
-  record of a declaration not yet committed is the one exception, the same
-  bootstrap the edit gate grants the first write of `gate.json`;
-- a rung that is not in the vocabulary, and a repository with no git
-  `user.name` (exit 1);
-- a `--repo` that is not the git toplevel, and a `.claude` that is a symlink or
-  resolves outside the repository (exit 1);
+- in `set-rung`, a write the **edit gate** refuses (exit 1). Whether the record
+  may be written is asked of `home/hooks/gate-tracked-edit.sh` itself, run on a
+  would-be Write of the record, so its whole predicate applies with no copy:
+  the protected-path match (fold-aware for non-ASCII names), the work-item
+  marker `.claude/wi-context.json` read as its first JSON value with a
+  non-empty string `id`, the one-writer `runner` rule, and its only exemption —
+  a write made while no `gate.json` exists. `record.sh` is stricter in two
+  ways: a symlinked marker is refused, and `CLAUDE_GATE_OVERRIDE` is not
+  honoured. Every record written is logged to the gate's evidence log. The
+  marker is a process guard the runner can satisfy, not a boundary:
+  `record.sh` runs through Bash, where writing a marker is neither gated nor
+  logged, so review of the change remains the control;
+- a rung that is not in the vocabulary, and a repository whose git `user.name`
+  is empty once invisible characters are stripped and whitespace trimmed
+  (exit 1);
+- a `--repo` that is not the git toplevel, a `.claude` that is a symlink or
+  resolves outside the repository, and a `.claude/gate.json` that is a symlink
+  (exit 1) — the floor never comes from a file outside the repository's review;
 - a record that does not read the way it parses: a symlink, not exactly one
   JSON object, a repeated key, an unknown key, a wrong schema, or a malformed
-  value — a control, C1 or bidirectional character, a trailing newline, a time
-  that is not a real calendar time (exit 1). Such a record is never
-  overwritten: restore it from version control or repair it under a tracked
-  work item. Deleting it is no remedy — that erases the recorded floor.
+  value — a character of Unicode class Cc, Cf (tag characters included), Zl,
+  Zp, Co or Cn, a variation selector or a Hangul filler, a blank `chosen_by`,
+  a trailing newline, a time that is not a real calendar time (exit 1). Such a
+  record is never overwritten: restore it from version control or repair it
+  under a tracked work item. Deleting it is no remedy — that erases the
+  recorded floor.
+
+`check` judges the choice before anything is declared, and refuses what
+`set-rung` would refuse after the declaration — no usable `user.name`, no
+marker the edit gate accepts — so a declaration is never written ahead of a
+record that cannot follow it. When `gate.json` already declares the rung it
+says so: there is nothing to declare, only to record.
 
 The write is a temporary file in the same `.claude` directory renamed over the
-record (atomic), under a lock directory (`.claude/.onboarding.json.lock`), so
-neither an interrupted nor a concurrent onboarding leaves a torn record or
-loses a higher choice.
+record (atomic), under a lock directory (`.claude/.onboarding.json.lock`)
+holding the writer's PID, so neither an interrupted nor a concurrent onboarding
+leaves a torn record or loses a higher choice. The lock is released on HUP,
+INT, PIPE and TERM as well as on exit; a lock whose process is gone is broken,
+and a lock directory holding anything but that PID is refused.
 
 It never edits `gate.json`. `templates/gate.json.example` protects
 `.claude/onboarding.json` beside `.claude/gate.json`, and
@@ -234,13 +262,16 @@ reached `gate.json` some other way is still AB#745's (next section).
 
 Both are meant to be *tracked changes*, not configuration drift. **The rule for
 lowering a rung:** a rung is lowered only by a tracked work item whose reviewed
-change edits the self-protected `.claude/gate.json` — and, where one exists,
-the `.claude/onboarding.json` record with it — under that item's marker; never
-by an onboarding answer, and never by an edit made without the marker. No
-mechanical lowering path exists yet: `scripts/onboard/record.sh` refuses to
-lower a record, so the demotion item edits the record by hand in the same
-change, and nothing yet notices a demotion that skipped review (AB#745). One
-half ships today:
+change edits the self-protected `.claude/gate.json` under that item's marker;
+never by an onboarding answer, and never by an edit made without the marker.
+`scripts/onboard/record.sh` refuses to lower a record, and nobody writes the
+record by hand — that would bypass its validation and put a `chosen_by` on a
+choice no Operator made interactively. So the demotion item removes the record
+in the same reviewed change (`git rm .claude/onboarding.json`, under its
+marker), and the posture stays undecided until the next interactive onboarding
+asks the Operator, who chooses at or above the new, committed floor. No
+mechanical, Operator-only lowering path exists yet, and nothing yet notices a
+demotion that skipped review (AB#745). One half ships today:
 
 - **Promotion is verifiable and tracked — shipped.**
   [`scripts/governance-promotion.sh`](../scripts/governance-promotion.sh)
