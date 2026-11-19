@@ -504,6 +504,11 @@ onboard() {
   choose governed
   [ "$status" -eq 0 ]
   rung_is governed
+  # A rung still to be declared will be protected: check wants the marker.
+  rec check --repo "$TARGET" --rung regulated
+  [ "$status" -eq 1 ]
+  grep -q 'set-rung would be refused' <<<"$output"
+  mark
   rec check --repo "$TARGET" --rung regulated
   [ "$status" -eq 0 ]
   rec set-rung --repo "$TARGET" --rung regulated
@@ -526,6 +531,7 @@ onboard() {
   rec set-rung --repo "$TARGET" --rung adopting
   [ "$status" -eq 3 ]
   [ "$(snapshot)" = "$before" ]
+  mark
   rec check --repo "$TARGET" --rung regulated
   [ "$status" -eq 0 ]
   # Once a reviewed work item has declared the lower profile, it is recorded
