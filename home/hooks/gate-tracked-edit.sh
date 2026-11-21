@@ -163,6 +163,38 @@ if [ "$_same_dir" -eq 1 ]; then
   fi
 fi
 
+# The release store (AB#1037): the harness in effect is a release exported into
+# <store>/releases/<tag>, which every ~/.claude link resolves into, and no edit
+# tool writes there — through a ~/.claude alias, <store>/current, or the
+# physical path. It holds no .git, so the toplevel lookup below would allow it.
+# Candidates: CLAUDE_HARNESS_STORE when absolute, the default ~/.claude-harness,
+# and the store this hook itself runs from (found by its physical path, so a
+# non-default store is covered even where the variable is not exported). Each is
+# compared BY INODE with every ancestor of the resolved path (hook_rel_under).
+# Fails closed; CLAUDE_GATE_OVERRIDE does not apply: only install.sh writes a
+# release.
+_stores=()
+case "${CLAUDE_HARNESS_STORE:-}" in
+  /*) _stores+=("$CLAUDE_HARNESS_STORE") ;;
+esac
+[ -z "${HOME:-}" ] || _stores+=("$HOME/.claude-harness")
+_self="$(cd -P -- "$HOOK_DIR" 2>/dev/null && pwd)" || _self=""
+case "$_self" in
+  */releases/*/home/hooks)
+    _s="${_self%/releases/*/home/hooks}"
+    [ -L "$_s/current" ] && _stores+=("$_s")
+    ;;
+esac
+for _s in ${_stores[@]+"${_stores[@]}"}; do
+  [ -d "$_s" ] || continue
+  if hook_rel_under "$abs" "$_s" >/dev/null; then
+    hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
+      "write into the release store $_s — only install.sh writes a release (AB#1037)" "$tool"
+    echo "BLOCKED: '$file' lies in the release store ($_s), which holds the harness in effect. Only install.sh writes there: change the harness in a workspace, release it, and roll the release out (bash scripts/install.sh --release <tag>)." >&2
+    exit 2
+  fi
+done
+
 # DEFERRED: AB#747 — a failed toplevel lookup (planted .git, paths inside .git/) allows.
 top="$(hook_git_toplevel "$abs")" || exit 0
 [ -n "$top" ] || exit 0
