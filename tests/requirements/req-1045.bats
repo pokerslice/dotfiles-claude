@@ -103,19 +103,29 @@ assert_release_in_effect() {
   echo "unreleased" > "$WS/home/hooks/release-marker"
   # Every explicit ask for the workspace itself is refused, naming the reason,
   # and changes nothing: a workspace flag, and a path given as the release.
+  local want
   for ask in "--workspace" "--from-workspace" "--source $WS" "--dev" "--release $WS" "--release $WS/home"; do
     # shellcheck disable=SC2086  # the words of $ask are the arguments
     run bash "$WS/scripts/install.sh" --no-mcp $ask
     [ "$status" -ne 0 ] || { echo "'$ask' was not refused" >&2; return 1; }
     grep -qiE 'workspace' <<<"$output" || { echo "'$ask' was refused without naming the reason: $output" >&2; return 1; }
+    # the refusal sentence itself, not the header's "workspace:" line (R3)
+    case "$ask" in
+      --release*) want="'${ask#--release }' names a path, not a release — a workspace is never put into effect" ;;
+      *) want="install.sh: '${ask%% *}' asks for a workspace to be put into effect — refused." ;;
+    esac
+    grep -qF "$want" <<<"$output" || { echo "'$ask' was refused without its reason ($want): $output" >&2; return 1; }
     [ "$(effect_fingerprint)" = "$before" ] || { echo "'$ask' changed what is in effect" >&2; return 1; }
   done
   assert_release_in_effect "$REL_A"
   # A plain run is a repair of the release in effect: it succeeds, installs
-  # nothing from the workspace it runs from, and says so.
+  # nothing from the workspace it runs from, and says so (R8: the operator's
+  # reading, 2026-11-19 — README § the modes table).
   run bash "$WS/scripts/install.sh" --no-mcp
   [ "$status" -eq 0 ]
   grep -qiE 'workspace' <<<"$output"
+  grep -qxF "== Repair: release in effect $REL_A (the workspace $WS is not installed) ==" <<<"$output"
+  grep -qxF "Done — release in effect: $REL_A. Verify with: bash scripts/install.sh --check" <<<"$output"
   [ "$(effect_fingerprint)" = "$before" ]
   ! grep -q '^unreleased$' "$CLAUDE_DIR/hooks/lib.sh"
   assert_release_in_effect "$REL_A"
@@ -166,6 +176,8 @@ assert_release_in_effect() {
   [ "$status" -ne 0 ]
   grep -q 'hooks' <<<"$output"
   grep -qiE 'workspace' <<<"$output"
+  # the finding itself, not the header's "workspace:" line (R4)
+  grep -qF "$CLAUDE_DIR/hooks resolves into a workspace ($WS) — the harness in effect must come from the release store" <<<"$output"
 }
 
 # @verifies REQ-1045
@@ -250,6 +262,36 @@ assert_release_in_effect() {
   [ "$status" -ne 0 ]
   grep -q 'CLAUDE.md' <<<"$output"
   grep -qi 'workspace' <<<"$output"
+  grep -qF "$CLAUDE_DIR/CLAUDE.md resolves into a workspace ($WS)" <<<"$output"
+}
+
+# hardening (supporting, proves no scenario): R4 — judged by where it resolves, not by its link text
+@test "hardening (supporting, proves no scenario): a projected link with the expected text that resolves into a checkout fails the check" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local r="$STORE/releases/$REL_A"
+  rm -rf "$r/home/hooks"
+  ln -s "$WS/home/hooks" "$r/home/hooks"
+  # ~/.claude/hooks still reads exactly as install.sh wrote it ...
+  [ "$(readlink "$CLAUDE_DIR/hooks")" = "$STORE/current/home/hooks" ]
+  run bash "$WS/scripts/install.sh" --no-mcp --check
+  [ "$status" -ne 0 ]
+  # ... and is still judged by where it resolves
+  grep -qF "$CLAUDE_DIR/hooks resolves into a workspace ($WS) — the harness in effect must come from the release store" <<<"$output"
+}
+
+# hardening (supporting, proves no scenario): R14 — a source setting nested in the settings
+@test "hardening (supporting, proves no scenario): a harness-source variable nested under env in a setting fails the check" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  printf '{"env": {"HARNESS_SOURCE": "%s"}}\n' "$WS" > "$CLAUDE_DIR/settings.machine.json"
+  run bash "$WS/scripts/install.sh" --no-mcp --check
+  [ "$status" -ne 0 ]
+  grep -qF "$CLAUDE_DIR/settings.machine.json sets env.HARNESS_SOURCE — no setting can substitute a workspace" <<<"$output"
+  rm "$CLAUDE_DIR/settings.machine.json"
+  mkdir -p "$PARENT/project/.claude"
+  printf '{"env": {"CLAUDE_HARNESS_SOURCE": "%s"}}\n' "$WS" > "$PARENT/project/.claude/settings.json"
+  run bash -c "cd '$PARENT/project' && bash '$WS/scripts/install.sh' --no-mcp --check"
+  [ "$status" -ne 0 ]
+  grep -qF "$PARENT/project/.claude/settings.json sets env.CLAUDE_HARNESS_SOURCE" <<<"$output"
 }
 
 # hardening (supporting, proves no scenario): a rollout migrates a link that points into a clone
