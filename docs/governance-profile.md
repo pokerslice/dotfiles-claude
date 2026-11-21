@@ -196,8 +196,11 @@ than keeping its own list, and it refuses:
   gate is then off, whatever the key says. The committed versions are judged by
   the same validators as the working ones; one that does not validate, or a
   HEAD git cannot read, is a refusal (exit 1), never a zero. So an uncommitted
-  deletion or lowering of either file lowers nothing until a reviewed change
-  commits it. The floor is decided before anything else, so a record that fell
+  deletion or lowering of either file lowers nothing until a lowering is
+  committed. The floor follows what is committed at HEAD — whoever committed
+  it, on whatever branch is checked out; that a lowering is committed only
+  through a reviewed work item is the process's rule, which `record.sh` cannot
+  see. The floor is decided before anything else, so a record that fell
   behind a later promotion cannot be used to re-declare the lower rung (the
   refusal says the record is stale). Choosing the recorded rung again, at or
   above the floor, rewrites nothing;
@@ -205,9 +208,9 @@ than keeping its own list, and it refuses:
   `governance` key resolves to (exit 3), naming it ("effective `regulated` (R3,
   by default) → chosen `adopting` (R1)"). The default is what that repository's
   edits run under today, so going below it is a lowering and follows the rule
-  for lowering a rung (next section); once a reviewed work item has declared
-  the lower profile and committed it, onboarding records it like any other
-  rung;
+  for lowering a rung (next section); once the lower profile is declared and
+  committed (by the tracked work item that rule requires), onboarding records
+  it like any other rung;
 - in `set-rung`, a rung the declaration does not already hold (exit 1), so a
   declaration that is refused, blocked or abandoned never leaves a record ahead
   of the posture;
@@ -219,20 +222,35 @@ than keeping its own list, and it refuses:
   non-empty string `id`, the one-writer `runner` rule, and its only exemption —
   a write made while no `gate.json` exists. `record.sh` is stricter in two
   ways: a symlinked marker is refused, and `CLAUDE_GATE_OVERRIDE` is not
-  honoured. Every record written is logged to the gate's evidence log. The
+  honoured. The gate's answer is read strictly: a refusal is an exit 2 that
+  carries its `BLOCKED:` line, and an exit 0 counts as allowed only once
+  `record.sh` has established what the gate needs to judge — `jq`, the
+  repository's toplevel as the gate will find it from `.claude`, and a
+  `gate.json` it can parse — because the gate allows every write on those
+  faults. Anything else (a crash, a fault, another exit) means the gate could
+  not be asked, and is a refusal. `check`'s dry run logs nowhere but sees the
+  user's own global git configuration, so it answers as `set-rung` will. Every record written is logged to the gate's evidence log. The
   marker is a process guard the runner can satisfy, not a boundary:
   `record.sh` runs through Bash, where writing a marker is neither gated nor
   logged, so review of the change remains the control;
 - a rung that is not in the vocabulary, and a repository whose git `user.name`
   is empty once invisible characters are stripped and whitespace trimmed
   (exit 1);
-- a `--repo` that is not the git toplevel, a `.claude` that is a symlink or
-  resolves outside the repository, and a `.claude/gate.json` that is a symlink
-  (exit 1) — the floor never comes from a file outside the repository's review;
+- a `--repo` that is not the git toplevel, a `.claude` that is a symlink,
+  resolves outside the repository, or is a repository of its own (a nested
+  `git init`, a submodule, a planted `.git`), a `.claude` committed at HEAD as
+  anything but a directory (a gitlink, say), and a `.claude/gate.json` that is
+  a symlink (exit 1) — the floor never comes from a file outside the
+  repository's review, and the edit gate judges the record by this
+  repository's `gate.json`;
 - a record that does not read the way it parses: a symlink, not exactly one
   JSON object, a repeated key, an unknown key, a wrong schema, or a malformed
-  value — a character of Unicode class Cc, Cf (tag characters included), Zl,
-  Zp, Co or Cn, a variation selector or a Hangul filler, a blank `chosen_by`,
+  value — a control or format character (tag characters included), a line or
+  paragraph separator, a private-use character, a noncharacter or a Hangul
+  filler (each listed by code point, so validity does not depend on the
+  Unicode version of the `jq` at hand; an unassigned code point and a
+  variation selector after a visible character are accepted), a `chosen_by`
+  that is blank or nothing but variation selectors,
   a trailing newline, a time that is not a real calendar time (exit 1). Such a
   record is never overwritten: restore it from version control or repair it
   under a tracked work item. Deleting it is no remedy — that erases the
@@ -248,8 +266,13 @@ The write is a temporary file in the same `.claude` directory renamed over the
 record (atomic), under a lock directory (`.claude/.onboarding.json.lock`)
 holding the writer's PID, so neither an interrupted nor a concurrent onboarding
 leaves a torn record or loses a higher choice. The lock is released on HUP,
-INT, PIPE and TERM as well as on exit; a lock whose process is gone is broken,
-and a lock directory holding anything but that PID is refused.
+INT, PIPE and TERM as well as on exit, and only by the process whose PID it
+holds. A lock whose process is gone, or an empty one more than two seconds old
+(a run killed between creating it and writing its PID), is broken by moving it
+aside — one rename, so of several waiters exactly one breaks it — and removing
+it only if what was moved still holds what was judged stale; a live lock moved
+by mistake is put back. A lock directory holding anything but a PID is
+refused.
 
 It never edits `gate.json`. `templates/gate.json.example` protects
 `.claude/onboarding.json` beside `.claude/gate.json`, and

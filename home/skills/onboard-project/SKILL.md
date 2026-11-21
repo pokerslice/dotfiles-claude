@@ -121,6 +121,17 @@ but `ungated`, write the onboarding work item's marker first
 the moment `gate.json` exists and protects the record, `set-rung` writes the
 record only with it.
 
+**Where that id comes from:** the onboarding's own work item, in the tracking
+mode step 3 declares. So for any rung but `ungated`, settle step 3's mode
+question with the Operator first, before `check`: `board` or `file`, because
+`ephemeral` is forbidden for a gated repo and an id that lives only in this
+session is no id. In `board` mode the id is the board item that tracks this
+onboarding; in `file` mode it is the onboarding's entry in
+`docs/exec-plan.md`, seeded now from `templates/exec-plan.md` (no `gate.json`
+exists yet, so that write needs no marker). Write the marker with that id, then
+check. If the Operator has no durable id to give, STOP: a gated rung is not
+declared without one.
+
 1. **Check the choice** — it writes nothing:
 
    ```bash
@@ -202,7 +213,10 @@ the recorded rung and what the declaration already holds (any protected path is
 above `ungated`; an explicit `governance` key sets its own rung; a `gate.json`
 with no protected path is `ungated`, whatever its key says), each read both in
 the work tree and as committed at HEAD — deleting or lowering either file
-without committing that change lowers nothing. `check` and `set-rung` refuse a
+without committing that change lowers nothing. The floor follows what is
+committed at HEAD, not what was reviewed: that a lowering is committed only
+through the reviewed work item below is the process's rule, not something the
+record script can see. `check` and `set-rung` refuse a
 rung below it (exit 3) before anything else, even when that rung is the one
 recorded. The declared posture and the record stay unchanged until the rule for
 lowering a rung is met: a tracked work item that edits the self-protected
@@ -268,7 +282,10 @@ table and the full resolution rules are in the harness's
 ## 3. Work-tracking mode — choose it explicitly (REQ-482)
 
 Onboarding **picks the mode on the declared ladder** and tells the operator the
-consequence of each — it never leaves the choice implicit:
+consequence of each — it never leaves the choice implicit. If step 2 declared a
+gated rung, the mode was settled there, before the marker was written (the
+marker's id came from it): finish what that mode needs here, and do not ask
+again.
 
 | Choose | Write | Consequence |
 |---|---|---|

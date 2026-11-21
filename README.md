@@ -246,7 +246,10 @@ anything. What it produces:
    until the operator answers in the session; no answer leaves the posture
    *undecided*. The choice goes through `scripts/onboard/record.sh` in the
    order check, declare, record, and lands in `.claude/onboarding.json`: the
-   rung, who chose it (git `user.name`, a self-asserted label) and when.
+   rung, who chose it (git `user.name`, a self-asserted label) and when. For
+   a gated rung the tracking mode (next) is settled first: the record is
+   written under the onboarding work item's marker, and its id comes from
+   that mode's board or `docs/exec-plan.md`.
    Onboarding again never changes the rung silently, and never lowers it — a
    rung below the recorded or declared one, in the work tree or as committed,
    is a reviewed work item (see
