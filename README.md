@@ -113,7 +113,9 @@ combination reduces to one row from each table.
 Machine prerequisites, in order of how loudly things break without them: **`jq`**
 (hard requirement — without it every governance hook is inert and `install.sh`
 fails), **git ≥ 2.31** (older git cannot report which hooks directory it
-searches, so the hooks step fails closed), the **Claude Code CLI** (needed for
+searches, so the hooks step fails closed), **`perl`** (hard requirement — it
+exports a release, resolves where an installed artifact really lies and makes
+every switch one rename; `install.sh --check` fails without it), the **Claude Code CLI** (needed for
 MCP registration; `install.sh` skips that step with a warning otherwise), **`gh`**
 authenticated for GitHub-hosted work, and **`az` + `az login`** for anything Azure
 DevOps (board port, MCP — see [MCP credentials](#mcp-credentials)).
@@ -147,10 +149,10 @@ bash scripts/install.sh --release vX.Y.Z
 
 | Command | Effect |
 |---------|--------|
-| `bash scripts/install.sh --release <tag>` | Rolls out a **published release**: the tag must exist in this clone, name the same commit on `origin`, and be reachable from `origin`'s default branch — a branch, a commit, a local-only tag or a path is refused with the reason. The tag's tree is exported (no `.git`) into `~/.claude-harness/releases/<tag>/`, verified blob by blob against the tag, given a manifest (`.release.json`: tag, commit, tree, sha256 of every file), judged against this machine, and only then put into effect by replacing `~/.claude-harness/current` with one rename — an interrupted rollout leaves the previous release whole. Migrates a legacy `~/.claude` symlink, or links into a clone, on first run |
-| `bash scripts/install.sh --rollback` | Puts the previous release back (`current` ⇄ `previous`) |
-| `bash scripts/install.sh` | Repairs the installation of the release in effect; with none in effect it refuses. It never installs the clone it runs from |
-| `bash scripts/install.sh --check` | Verifies the **machine** against the release in effect — links resolve through `current` and into no git checkout, the files the manifest declares are present, the rendered settings match — and names that release. Same answer from every clone, including one without the tag |
+| `bash scripts/install.sh --release <tag>` | Rolls out a **published release**: the tag must exist in this clone, name the same commit on `origin` (the URL this clone's config names, asked from a fresh config-less repository, and printed), and be reachable from `origin`'s default branch — a branch, a commit, a local-only tag or a path is refused with the reason, as is a clone carrying a replace ref or a grafts file. The tag's tree is written from the clone's objects as stored (no filter or attribute applies; a symlink that could leave the release is refused) into `~/.claude-harness/releases/<tag>/`, read-only, verified blob by blob against the tag, given a manifest (`.release.json`: tag, commit, tree; path, git blob id and sha256 of every file; target of every link), and judged against this machine — every finding, its settings rendered — before anything changes. Then `~/.claude-harness/current` is replaced with one rename (the commit point), the rendered settings replace `settings.json` with one rename, the links are made, and `previous` is written; a failure there, or an interrupted run, puts `current`, `previous` and the settings back. Migrates a legacy `~/.claude` symlink, or links into a clone, on first run |
+| `bash scripts/install.sh --rollback` | Puts the previous release back (`current` ⇄ `previous`), only after re-verifying it against its manifest and against the commit it names in this clone |
+| `bash scripts/install.sh` | Repairs the installation of the release in effect, re-verified against its manifest; with none in effect it refuses. Run from a workspace, it repairs the release in effect and **installs nothing from that workspace** — it never installs the clone it runs from |
+| `bash scripts/install.sh --check` | Verifies the **machine** against the release in effect — every file of the release re-hashed against its manifest (nothing missing, changed or extra; the manifest checked against the commit it names where this clone has it), links resolve through `current` and into no git checkout, the rendered settings match and deny every edit into the store — and names that release. Same verdict from every clone, including one without the tag |
 | `bash scripts/install.sh --check-workspace` | Verifies **this clone**: no runtime (git-ignored) entries in its tree, its `core.hooksPath` wiring |
 | `--dry-run` / `--no-mcp` | Print every action and change nothing / skip MCP server registration |
 
@@ -162,10 +164,23 @@ problem. After a failed rollout, rollback or repair the clone is left alone (`--
 judges it).
 
 The store is `~/.claude-harness` unless `CLAUDE_HARNESS_STORE` names another absolute path;
-a store inside `~/.claude` or inside any git checkout is refused. There is **no** way to put
+a store inside `~/.claude`, inside the clone `install.sh` runs from, or inside any other git
+checkout that does not ignore it is refused (a home directory that is itself a checkout
+keeps the default store by ignoring `/.claude-harness/`), as is a store or `releases/` that
+is a symlink, not yours, or writable by group or others. One run changes the store at a
+time (`<store>/.lock`, broken when its holder is gone); a run killed mid-switch leaves
+`<store>/.switch`, which the next run finishes or drops and `--check` reports. Neither the
+edit tools nor the rendered settings can write into the store. There is **no** way to put
 a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, no
 `harnessSource` setting (each is refused by name). A change is exercised by running its
 tests from the workspace, and reaches sessions only by being released and rolled out.
+
+**Known limitations (transitional).** The merge gate and the drain's runtime preflight
+cannot yet judge a release-installed runtime: they fail closed (a governed merge is refused)
+until AB#1041. `--check` no longer runs the clone checks — run `--check-workspace` for those —
+and a release is verified against whatever origin URL the clone names, by the clone's own
+installer: a pinned origin or signed tags, and handing off to the verified release's own
+installer, are pending (AB#1056).
 
 Then edit `~/.claude/secrets.env` with your AzDO credentials and re-run to register MCP servers.
 

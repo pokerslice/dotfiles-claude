@@ -22,31 +22,56 @@ docs/                    # this map + the references that survive as contracts
 
 The harness sessions run is a **published release** (REQ AB#1029, AB#1045),
 never a clone of this repo. `scripts/install.sh --release <tag>` verifies the
-tag is published (it names the same commit on `origin` and is reachable from
-`origin`'s default branch), exports its tree into a release store outside every
-checkout and outside `~/.claude`, and points `~/.claude` at it:
+tag is published (it names the same commit on `origin` — the URL the clone's
+config names, asked from a fresh, config-less repository and printed — and is
+reachable from `origin`'s default branch), exports its tree from the clone's
+objects as stored (no filter or attribute applies; a clone with a replace ref
+or a grafts file is refused), and points `~/.claude` at a release store
+outside every checkout and outside `~/.claude`:
 
 ```
 ~/.claude-harness/                 # the store ($CLAUDE_HARNESS_STORE overrides)
-├── releases/<tag>/                # the tag's tree, no .git
-│   └── .release.json              # tag, commit, tree, sha256 of every file
+├── releases/<tag>/                # the tag's tree, no .git, files read-only
+│   └── .release.json              # tag, commit, tree; path, blob id, sha256
+│                                  # of every file; target of every link
 ├── current  -> releases/<tag>     # the release in effect
-└── previous -> releases/<tag>     # what --rollback puts back
+├── previous -> releases/<tag>     # what --rollback puts back
+├── .lock/                         # held by the one run changing the store
+└── .switch                        # journal of a switch in progress
 ~/.claude/{CLAUDE.md,agents,hooks,boards,templates,skills/*,forge/*}
                                    # links through ~/.claude-harness/current/…
 ```
 
-Putting a release into effect is one rename of `current`, after the staged
-release has been verified against its tree and judged against the machine, so
-an interrupted rollout leaves the previous release whole and a rollout rewrites
-no existing link in `~/.claude`. `install.sh --check` judges the machine
-against the store's manifest and names the release in effect, giving the same
-answer from every clone; what describes a clone (its `core.hooksPath`, runtime
-leftovers in its tree) is `install.sh --check-workspace`'s. No flag, environment
-variable or setting puts a workspace into effect, and `--check` fails on any
-installed artifact that resolves into a git checkout. A change is exercised by
-running its tests from its workspace, and reaches sessions only by being
-released and rolled out.
+Every finding about the release and the machine is made before the commit
+point (the preflight, which also renders the settings). The commit point is
+one rename of `current`; then the rendered settings replace `settings.json`
+with one rename, the links are made (and links made for a release no longer
+in effect removed), and `previous` is written. If any of that fails, or the
+run dies, `current`, `previous` and `settings.json` are put back and the old
+release's links re-made; a run killed outright leaves `.switch`, which the
+next run finishes or drops. Secrets seeding and the MCP registration come
+after the switch and never undo it.
+
+`install.sh --check` re-hashes the release in effect against its manifest
+(every file, every link, nothing extra), anchors the manifest to the clone's
+git where it can, and names the release in effect, giving the same verdict
+from every clone; a rollback and a re-rollout of the same tag require that
+check to pass against git. What describes a clone (its `core.hooksPath`,
+runtime leftovers in its tree) is `install.sh --check-workspace`'s. No flag,
+environment variable or setting puts a workspace into effect, `--check` fails
+on any installed artifact that resolves into a git checkout, and the edit gate
+and the rendered settings refuse every edit into the store. A change is
+exercised by running its tests from its workspace, and reaches sessions only
+by being released and rolled out.
+
+**Known limitations (transitional).** The merge gate (`gate-runtime-currency.sh`)
+and the drain's runtime preflight cannot yet judge a release-installed runtime:
+they fail closed — a governed merge is refused — until AB#1041 teaches them the
+release layout. `--check` callers no longer get the clone checks
+(`--check-workspace` has them), the origin a release is verified against is
+whatever URL the clone's config names (no pinned origin or signed tag yet), and
+the installer that runs is the invoking clone's, not the verified release's
+own (all AB#1056).
 
 ## The loop
 
