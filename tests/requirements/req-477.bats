@@ -25,6 +25,7 @@ setup_file() {
 setup() {
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-477-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/req-477-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"

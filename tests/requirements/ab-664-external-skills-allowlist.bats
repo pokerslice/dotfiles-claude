@@ -99,6 +99,7 @@ setup() {
   OUTSIDE="$t/outside"
   mkdir -p "$FAKE_HOME" "$OUTSIDE" "$FX_REPO/scripts" "$FX_REPO/.claude" "$FX_REPO/home/skills"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   SKILLS="$FAKE_HOME/.claude/skills"
   cp "$REPO_ROOT/scripts/install.sh" "$REPO_ROOT/scripts/governance-profile.sh" "$FX_REPO/scripts/"
   cp "$REPO_ROOT/$ALLOW_REL" "$FX_REPO/$ALLOW_REL"

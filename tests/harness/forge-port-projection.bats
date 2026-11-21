@@ -75,6 +75,7 @@ setup() {
   # "$STORE/current/…" must not depend on how $TMPDIR happens to be spelled.
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/forge-port-projection-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/forge-port-projection-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"

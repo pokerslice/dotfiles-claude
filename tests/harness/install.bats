@@ -8,6 +8,7 @@ load '../lib/fixture-repo'
 setup() {
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/install-bats-fake-home.XXXXXX")"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   setup_ws
 }
 # (the per-test WS clone is made after make_scratch_repo is defined, below)
@@ -61,29 +62,15 @@ fx_git() {
       -c user.name=fixture -c user.email=fixture@example.invalid "$@"
 }
 
-# ── AB#523 round 3: the file-level core.hooksPath safety net ────────────────
-# PR review round 2 reproduced the residual side effect: make_scratch_repo
-# (above) covers the tests written FOR AB#523, but roughly a dozen
-# PRE-EXISTING tests below (predating AB#523 entirely) run install.sh's
-# main() straight against $REPO_ROOT — the real, reviewed checkout — with only
-# $HOME faked. Since AB#523 made install_git_hooks unconditional in main(),
-# every one of those runs sets core.hooksPath=scripts/git-hooks on the real
-# checkout's own .git/config as a side effect of running this test FILE, full
-# stop, independent of anything AB#523-specific added below. Rewriting every
-# pre-existing test to use a scratch clone was rejected as the wrong scope for
-# a security round-3 patch (more churn/risk than the finding warrants); the
-# cheapest robust fix is a file-level snapshot/restore around the whole run.
-#
-# setup_file/teardown_file run ONCE per file (not per test) in bats — exactly
-# the right scope for "this file's tests, collectively, must not leave the
-# reviewed checkout's git config different from how they found it". The
-# actual capture/restore logic is factored into two functions, both taking
-# the repo root AND the snapshot file as explicit arguments (not read from a
-# shared global), so this file's own proof test (below) can exercise them
-# standalone against a scratch repo without racing setup_file/teardown_file's
-# own snapshot file.
-HOOKSPATH_SNAPSHOT_FILE="${BATS_RUN_TMPDIR:-${TMPDIR:-/tmp}}/ab523-install-bats-hookspath.snapshot"
-
+# ── AB#523 round 3: the core.hooksPath snapshot/restore pair ────────────────
+# Two helpers, both taking the repo AND the snapshot file as explicit
+# arguments, that capture a clone's local core.hooksPath and put it back. They
+# once wrapped this whole FILE (setup_file/teardown_file) around the real
+# checkout, because pre-existing tests ran install.sh's main() against it.
+# No test does any more — every install here runs from a throwaway clone with
+# its own origin (AB#1037) — so that file-level write to the real checkout's
+# .git/config is gone (SR-12); the round-trip tests below still prove the pair
+# against scratch clones.
 hookspath_snapshot_capture() {
   local root="$1" file="$2" val
   if val="$(git -C "$root" config --local --get core.hooksPath 2>/dev/null)"; then
@@ -107,17 +94,11 @@ hookspath_snapshot_restore() {
 }
 
 setup_file() {
-  # AB#540/M3: roughly a dozen tests below run install.sh's main() straight
-  # against the real checkout's .git/config (that is the whole reason the
-  # snapshot/restore above exists), which is only safe run SERIALLY relative
-  # to each other. `bats --jobs` fans tests out within a file by default —
-  # the CLI's --no-parallelize-within-files is the primary guard (see
-  # ci.yml), but this file also sets the singular bats variable itself
-  # (belt-and-braces): a future invocation that forgets the flag, or a
-  # per-invocation override, still can't race this file's own real-checkout
-  # writes against each other.
+  # AB#540/M3: kept serial within the file (belt-and-braces with the CLI's
+  # --no-parallelize-within-files, see ci.yml). Nothing here writes the real
+  # checkout any more; the guard stays because some tests share the per-file
+  # template and redefine functions in-process.
   export BATS_NO_PARALLELIZE_WITHIN_FILE=1
-  hookspath_snapshot_capture "${REPO_ROOT}" "$HOOKSPATH_SNAPSHOT_FILE"
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
     "scripts/install.sh" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
   chmod +x "${BATS_FILE_TMPDIR}/template/scripts/git-hooks/pre-commit"
@@ -130,10 +111,6 @@ setup_file() {
 # Every test gets the clone WS up front (an installer to run); a test that
 # builds its own scratch repo reuses the same one.
 setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
-
-teardown_file() {
-  hookspath_snapshot_restore "${REPO_ROOT}" "$HOOKSPATH_SNAPSHOT_FILE"
-}
 
 @test "install.sh --dry-run changes nothing" {
   run bash "$WS/scripts/install.sh" --dry-run --no-mcp --release "$REL"
@@ -489,7 +466,7 @@ EOF2
 }
 
 @test "AB#523 (round 3): the hooksPath snapshot/restore functions round-trip a SET value (scratch clone, non-destructively)" {
-  # Exercises the exact functions setup_file/teardown_file use, on a SET value.
+  # Exercises the snapshot/restore pair on a SET value.
   # AB#1037: install.sh writes core.hooksPath only in the clone it runs from,
   # and every install in this file runs from the throwaway clone WS (a rollout
   # of the fixture's release cannot run from the real checkout, whose origin
@@ -1446,4 +1423,31 @@ assert_hooks_dir_refused() {
   run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
   [ "$status" -ne 0 ]
   [ -x "$d/pre-push" ]
+}
+
+# ── AB#1037 R2/SR-7: the installer suites are hermetic ──────────────────────
+# Every installer suite's setup() calls fixture_installer_env, so a store or a
+# source variable exported by whoever runs the tests never reaches a fixture
+# rollout. Without it, an exported CLAUDE_HARNESS_STORE had the fixtures roll
+# their releases into THAT store and flip its `current`.
+@test "AB#1037 (R2/SR-7): an exported release store is never touched by a fixture rollout" {
+  local outer="$FAKE_HOME/outer-store"
+  mkdir -p "$outer"
+  export CLAUDE_HARNESS_STORE="$outer" HARNESS_SOURCE="$WS" CLAUDE_HARNESS_SOURCE="$WS"
+  fixture_installer_env
+  [ -z "${HARNESS_SOURCE+set}" ]
+  [ -z "${CLAUDE_HARNESS_SOURCE+set}" ]
+  [ "$CLAUDE_HARNESS_STORE" = "$HOME/.claude-harness" ]
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$outer")" ]
+  [ "$(readlink "$HOME/.claude-harness/current")" = "releases/$REL" ]
+}
+
+@test "AB#1037 (R2/SR-7): fixture_installer_env refuses to pin a store under the real home" {
+  local real
+  real="$(perl -e 'print((getpwuid($<))[7])')"
+  run env HOME="$real" bash -c "source '${BATS_TEST_DIRNAME}/../lib/fixture-repo.bash'; fixture_installer_env"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"HOME is not a fake home"* ]]
 }

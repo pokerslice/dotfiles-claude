@@ -46,6 +46,34 @@ fixture_repo_build_template() {
   done
 }
 
+# fixture_installer_env — make the CURRENT test's environment hermetic for
+# scripts/install.sh (AB#1037). Call it from every installer suite's setup(),
+# AFTER `export HOME=<fake home>`.
+#
+# The installer reads its release store from CLAUDE_HARNESS_STORE (default
+# $HOME/.claude-harness) and refuses HARNESS_SOURCE / CLAUDE_HARNESS_SOURCE.
+# A developer or CI job that exports any of them would otherwise reach every
+# fixture rollout: an exported store means the tests roll their fixture
+# releases into THAT store (the real one, on a developer's machine), and an
+# exported source variable turns every rollout into a refusal. So all three
+# are unset, and the store is pinned explicitly under the fake HOME.
+#
+# Fails (non-zero, with the reason) when HOME is still the real home of the
+# user running the tests: that is a setup() that forgot to fake it, and the
+# store pinned under it would be the real one.
+fixture_installer_env() {
+  local real_home
+  unset CLAUDE_HARNESS_STORE HARNESS_SOURCE CLAUDE_HARNESS_SOURCE
+  # The account's home from the password database, not from $HOME.
+  real_home="$(perl -e 'print((getpwuid($<))[7])' 2>/dev/null)" || real_home=''
+  [ -z "$real_home" ] || real_home="$(cd "$real_home" 2>/dev/null && pwd -P)" || real_home=''
+  if [ -z "${HOME:-}" ] || { [ -n "$real_home" ] && [ "$(cd "$HOME" 2>/dev/null && pwd -P)" = "$real_home" ]; }; then
+    echo "fixture_installer_env: HOME is not a fake home (${HOME:-unset}) — export a throwaway HOME first" >&2
+    return 1
+  fi
+  export CLAUDE_HARNESS_STORE="$HOME/.claude-harness"
+}
+
 # fixture_repo_copy TEMPLATE_DIR DEST_DIR
 #
 # DEST_DIR must not already exist (its parent must, and must not be shared

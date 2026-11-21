@@ -16,10 +16,13 @@ HOOKS="${REPO_ROOT}/home/hooks"
 
 # CPU-time measurement (cpu_ms) for the cost bounds the drivers below carry.
 load '../lib/cpu-time'
+# fixture_installer_env: the fixture below runs the installer's projection step.
+load '../lib/fixture-repo'
 
 setup() {
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/gate-hooks-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/gate-hooks-work.XXXXXX")"; WORK="$(cd -P "$WORK" && pwd)"
   # The override is an environment knob; a leaked one would silently turn every
   # denial assertion into a vacuous pass. RUNNER_ID is the same shape of hazard

@@ -62,9 +62,9 @@ setup_file() {
 }
 
 setup() {
-  unset CLAUDE_HARNESS_STORE HARNESS_SOURCE CLAUDE_HARNESS_SOURCE
   PARENT="$BATS_TEST_TMPDIR/p"; mkdir -p "$PARENT"; PARENT="$(cd -P "$PARENT" && pwd)"
   export HOME="$BATS_TEST_TMPDIR/home"; mkdir -p "$HOME"; HOME="$(cd -P "$HOME" && pwd)"
+  fixture_installer_env
   CLAUDE_DIR="$HOME/.claude"
   STORE="$HOME/.claude-harness"
   mkdir -p "$CLAUDE_DIR"

@@ -47,6 +47,7 @@ setup() {
   # note in the completion report.
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-475-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   # AB#540/L1: fresh child name under a just-created mktemp dir, not
   # `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing
   # the directory and fixture_repo_copy recreating it.
