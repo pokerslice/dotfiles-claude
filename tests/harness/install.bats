@@ -1451,3 +1451,35 @@ assert_hooks_dir_refused() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"HOME is not a fake home"* ]]
 }
+
+# ── AB#1037: the first rollout migrates first-party skill links off a clone ──
+# The layout before releases linked ~/.claude/skills/<name> straight into a
+# clone. The rollout's preflight writes nothing, so it must judge such a link
+# as the projected link the apply pass replaces it with — not as an external
+# skill, which at the top rung refused every first rollout on a machine that
+# had installed from a clone (the gate-hooks R11 fixture's failure). A link
+# under a name the release does not have is still an unlisted external skill,
+# refused with its FAIL line before anything changes.
+@test "AB#1037: a first-party skill linked into a clone is migrated by the rollout at the top rung; any other link is still refused" {
+  [ "$(jq -r '.governance' "$WS/.claude/gate.json")" = regulated ]   # the top rung
+  mkdir -p "$FAKE_HOME/.claude/skills"
+  ln -s "$WS/home/skills/drain" "$FAKE_HOME/.claude/skills/drain"
+  ln -s "$WS/home/skills/drain" "$FAKE_HOME/.claude/skills/not-a-release-skill"
+
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: $FAKE_HOME/.claude/skills/not-a-release-skill is an external skill that scripts/skills-allowlist.json does not name" <<<"$output"
+  [[ "$output" != *"skills/drain is an external skill"* ]]
+  grep -qF "rollout of $REL refused — the release in effect is unchanged (none)" <<<"$output"
+  [ ! -e "$FAKE_HOME/.claude-harness/current" ]
+  [ ! -L "$FAKE_HOME/.claude-harness/current" ]
+  [ "$(readlink "$FAKE_HOME/.claude/skills/drain")" = "$WS/home/skills/drain" ]
+
+  rm "$FAKE_HOME/.claude/skills/not-a-release-skill"
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(cd -P "$FAKE_HOME/.claude/skills/drain" && pwd)" = "$(cd -P "$FAKE_HOME/.claude-harness/releases/$REL/home/skills/drain" && pwd)" ]
+  [[ "$(readlink "$FAKE_HOME/.claude/skills/drain")" == */.claude-harness/current/home/skills/drain ]]
+  run bash "$WS/scripts/install.sh" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
