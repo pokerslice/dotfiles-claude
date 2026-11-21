@@ -35,6 +35,9 @@ INSTALL_SELF_REL="$(basename "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")/$(
 # the release being judged, LINK_ROOT at <store>/current.
 SRC_DIR="$REPO_DIR"
 LINK_ROOT="$REPO_DIR"
+# How a message names SRC_DIR when its path is not one to show: a rollout
+# judges the release in its staging directory, which is gone when the run ends.
+SRC_LABEL=''
 
 MODE=repair
 DRY_RUN=0
@@ -357,8 +360,10 @@ forge_port_file_set() {
 # symlinked parent, is a finding on its own: at the top rung nothing is
 # projected from it.
 #
-# Severity follows the governance rung of this repo
-# (scripts/governance-profile.sh, from its .claude/gate.json): at the TOP rung
+# Severity follows the governance rung of the release being judged
+# (scripts/governance-profile.sh, from its .claude/gate.json, both read from
+# SRC_DIR — a rollout's staged export, never the clone this runs from, whose
+# state does not decide the harness in effect, REQ-1029): at the TOP rung
 # an unlisted entry is a failure, and apply does not link an unlisted source
 # link; below the top rung it is a warning and the projection proceeds as
 # before. A per-dial override does not lower it: only lowering the rung does,
@@ -538,7 +543,7 @@ skills_resolve_severity() {
   fi
   if [ -z "$profile" ] || [ -z "$top" ]; then
     SKILLS_SEVERITY=fail
-    SKILLS_RUNG_NOTE="the governance rung of $SRC_DIR could not be resolved, so the top rung applies"
+    SKILLS_RUNG_NOTE="the governance rung of ${SRC_LABEL:-$SRC_DIR} could not be resolved, so the top rung applies"
   elif [ "$profile" = "$top" ]; then
     SKILLS_SEVERITY=fail
     SKILLS_RUNG_NOTE="top rung '$top'"
@@ -688,6 +693,24 @@ skills_reserved_exempt() {
   return 0
 }
 
+# The names project_skills just linked — or, when it writes nothing (a
+# rollout's preflight, a dry run), WOULD have linked: link_to replaces whatever
+# symlink sits there. skills_link_pending <name> — is <name> one of them in a
+# pass that wrote nothing? Then the runtime entry is judged as the projected
+# link the apply pass leaves there, not as the link it replaces (one into a
+# clone, from the layout before releases), so the preflight and the apply pass
+# reach the same verdict. A pass that writes has replaced it already, and
+# --check (which projects nothing) judges what is there.
+SKILLS_LINKED=()
+skills_link_pending() {
+  local n
+  [ "$MODE" != check ] && ! do_apply || return 1
+  for n in ${SKILLS_LINKED[@]+"${SKILLS_LINKED[@]}"}; do
+    [ "$n" = "$1" ] && return 0
+  done
+  return 1
+}
+
 # skills_report_unlisted <dir> — report every entry of the runtime skills
 # directory that is not admitted. Admitted are: the projected link to a
 # home/skills entry that is first-party or allowlisted; an allowlisted name as
@@ -708,7 +731,8 @@ skills_report_unlisted() {
       continue
     fi
     base="${entry##*/}"
-    if [ -L "$entry" ] && [ "$(readlink "$entry")" = "$LINK_ROOT/$SKILLS_SRC_REL/$base" ]; then
+    if [ -L "$entry" ] && { [ "$(readlink "$entry")" = "$LINK_ROOT/$SKILLS_SRC_REL/$base" ] \
+                            || skills_link_pending "$base"; }; then
       # A projected link whose skill the release no longer has: install.sh made
       # it for an earlier release, so the apply pass removes it (R1).
       if [ ! -e "$SRC_DIR/$SKILLS_SRC_REL/$base" ] && [ ! -L "$SRC_DIR/$SKILLS_SRC_REL/$base" ]; then
@@ -1963,6 +1987,7 @@ project_tree() {
 # skills the external-skills allowlist names (AB#664, see above).
 project_skills() {
   local entry name dir="$CLAUDE_DIR/$SKILLS_LINK_REL" project=1
+  SKILLS_LINKED=()
   skills_allowlist_load
   # Both directories are judged BEFORE anything is written. After a virtual
   # (dry-run) migration nothing is on disk to judge (project_forge_port's
@@ -1983,6 +2008,7 @@ project_skills() {
     skills_source_admitted "$name" || continue
     [ "$project" -eq 1 ] && [ -d "$entry" ] || continue
     link_to "$dir/$name" "$LINK_ROOT/$SKILLS_SRC_REL/$name"
+    SKILLS_LINKED+=("$name")
   done
   # Reported by APPLY too, not only by --check: a projector that leaves an
   # unlisted skill loading in every session and exits 0 has said the runtime
@@ -3252,11 +3278,13 @@ machine_steps() {
 # harness-source key in the machine overlay — CR-6), settings that do not
 # render. Every machine-state finding is made here, before the commit point, so
 # any failure keeps the release in effect unchanged. Its output is the apply
-# pass's, so it is not shown; its failures are listed by the run's summary. It
-# runs with errexit suspended, so an unexpected error is a recorded failure,
-# never a silent end of the run (CR-2). Returns 1 when it found anything.
+# pass's, so it is not shown — except its failures: each is printed as the
+# `FAIL:` line the apply pass would have printed (the line --check prints for
+# the same finding), and listed by the run's summary. It runs with errexit
+# suspended, so an unexpected error is a recorded failure, never a silent end
+# of the run (CR-2). Returns 1 when it found anything.
 preflight() {
-  local saved="$APPLY" rc=0 log before="${#failures[@]}"
+  local saved="$APPLY" rc=0 log i before="${#failures[@]}"
   if ! log="$(mktemp "${TMPDIR:-/tmp}/install-preflight.XXXXXX")"; then
     bad "could not create a temp file for the preflight — nothing was changed"
     return 1
@@ -3265,6 +3293,9 @@ preflight() {
   { migrate_from_symlink || true; project_tree; settings_stage; } >"$log" 2>&1 || rc=$?
   APPLY="$saved" PREFLIGHT=0 PREFLIGHT_WRITES=0 VIRTUAL_MIGRATION=0
   VIRTUAL_MIGRATED_PATHS=()
+  for ((i = before; i < ${#failures[@]}; i++)); do
+    echo "FAIL: ${failures[$i]}" >&2
+  done
   if [ "$rc" -ne 0 ] && [ "${#failures[@]}" -eq "$before" ]; then
     bad "the preflight stopped unexpectedly (exit $rc) — nothing was changed: $(tail -n 3 "$log" | tr '\n' ' ')"
   fi
@@ -3432,7 +3463,7 @@ rollout() {
   release_export "$REL_COMMIT" "$STAGE" "$tag" || return 0
   ok "exported $tag from this clone's objects as stored (no filter or attribute applied), read-only, and verified it against its tree ($REL_TREE)"
 
-  SRC_DIR="$STAGE"
+  SRC_DIR="$STAGE" SRC_LABEL="release $tag"
   if ! preflight; then
     say "  rollout of $tag refused — the release in effect is unchanged (${cur:-none})"
     return 0
