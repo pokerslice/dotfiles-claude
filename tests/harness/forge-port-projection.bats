@@ -330,11 +330,24 @@ install_scratch() {
   # would be laundered into ~/.claude/forge as a legitimate-looking adapter that
   # port.sh will source.
   # AB#1037: a release holding such a link is refused at rollout, and the
-  # release in effect (here: none yet) is not changed ...
+  # release in effect (here: none yet) is not changed. A link OUT of the release
+  # never reaches the forge rule: the export refuses every link that could
+  # leave the release (SR-11), naming it ...
   ln -sfn /etc/hosts "$SCRATCH_REPO/scripts/forge/evilhost.sh"
   cut_release v9.9.10 scripts/forge/evilhost.sh
 
   run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release v9.9.10
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"the link scripts/forge/evilhost.sh has an absolute target (/etc/hosts)"* ]]
+  [ ! -e "$FORGE_DIR/evilhost.sh" ]
+  [ ! -e "$STORE/current" ]
+
+  # ... and one the export admits (it stays inside the release) is refused by
+  # the forge rule itself: a forge source that is a symlink, named.
+  ln -sfn port.sh "$SCRATCH_REPO/scripts/forge/evilhost.sh"
+  cut_release v9.9.11 scripts/forge/evilhost.sh
+
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release v9.9.11
   [ "$status" -ne 0 ]
   [[ "$output" == *"evilhost.sh is a symlink"* ]]
   [ ! -e "$FORGE_DIR/evilhost.sh" ]
