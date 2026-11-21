@@ -694,7 +694,7 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   mkdir -p "$store/releases/v1"
   cp -R "$FX_REPO/." "$store/releases/v1/"
   jq -n '{schema: "harness-release/v1", tag: "v1", commit: "0000000", tree: "0000000",
-          files: [{path: "scripts/install.sh", sha256: "0"}], links: []}' >"$store/releases/v1/.release.json"
+          files: [{path: "scripts/install.sh", sha256: "0", blob: "0"}], links: []}' >"$store/releases/v1/.release.json"
   ln -s releases/v1 "$store/current"
   run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" check store_resolve check_projection
   grep -F 'warn: ' <<<"$output" | grep -qF "$SKILLS/\$'d\\nFAIL: forged-name' is a dangling symlink → \$'gone\\nFAIL: forged-target'" \
