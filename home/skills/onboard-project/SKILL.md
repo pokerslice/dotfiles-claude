@@ -121,6 +121,7 @@ but `ungated`, write the onboarding work item's marker first
 the moment `gate.json` exists and protects the record, `set-rung` writes the
 record only with it.
 
+<!-- DEFERRED: AB#1055 (CR-34 marker-before-tracking-mode) -->
 **Where that id comes from:** the onboarding's own work item, in the tracking
 mode step 3 declares. So for any rung but `ungated`, settle step 3's mode
 question with the Operator first, before `check`: `board` or `file`, because

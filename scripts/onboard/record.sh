@@ -203,6 +203,8 @@ TAB="$(printf '\t')"
 # characters only (e.g. U+2800, U+034F, U+17B4) is not blank yet.
 # DEFERRED: AB#1055 (SR-20 incomplete-invisible-character-filter) — U+034F,
 # U+17B4/17B5, U+180B-180D and U+2800 still pass the filter.
+# DEFERRED: AB#1055 (SR-22/CR-29/R33 incomplete-invisible-character-filter)
+# DEFERRED: AB#1055 (R39 invisible-ranges-unpinned)
 JQ_DEFS='def unsafe_re: "[\u0000-\u001f\u007f-\u009f­؀-؅؜۝܏࢐࢑࣢ᅟᅠ᠎​-‏ -‮⁠-⁯ㅤ-﷐-﷯﻿ﾠ￹-￻￾￿𑂽𑃍𓐰-𓐿𛲠-𛲣𝅳-𝅺󠀀-󠁿🿾-🿿𯿾-𯿿𿿾-𿿿񏿾-񏿿񟿾-񟿿񯿾-񯿿񿿾-񿿿򏿾-򏿿򟿾-򟿿򯿾-򯿿򿿾-򿿿󏿾-󏿿󟿾-󟿿󯿾-󯿿󰀀-􏿿]";
 def vs_re: "[︀-️󠄀-󠇯]";
 def ws_re: "[\t\n\u000b\f\r \u0085   -     　]";
@@ -278,6 +280,7 @@ harness_release() {
 # need_hook_lib — the edit gate's helper library, sourced once (its own name
 # matching, and its evidence log). A missing or broken library is a refusal:
 # without it the edit gate itself cannot judge anything, and fails open.
+# DEFERRED: AB#1055 (R37/CR-36 dead-hook-requirement)
 need_hook_lib() {
   if ! declare -F hook_maybe_same_name >/dev/null 2>&1; then
     [ -f "$HOOK_LIB" ] || refuse "the edit gate's library ($(clean "$HOOK_LIB")) is missing — nothing can be judged as the edit gate judges it"
@@ -450,6 +453,7 @@ dry_home() {
   scratch_dir
   DRY_HOME="$scratch/home"
   mkdir -p "$DRY_HOME" || refuse "cannot create a scratch HOME in $(clean "$scratch") — nothing was judged"
+  # DEFERRED: AB#1055 (R34/CR-33 dry-home-include-divergence)
   if [ -e "$REAL_HOME/.gitconfig" ]; then
     ln -s "$REAL_HOME/.gitconfig" "$DRY_HOME/.gitconfig" \
       || refuse "cannot link the global git configuration into a scratch HOME — nothing was judged"
@@ -472,10 +476,12 @@ gate_preconditions() {
   d="$top/.claude"; [ -d "$d" ] || d="$top"
   t="$(cd -P "$d" 2>/dev/null && gate_env "$home" git rev-parse --show-toplevel 2>/dev/null)" || t=""
   if [ -n "$t" ]; then tphys="$(cd "$t" 2>/dev/null && pwd -P)" || tphys=""; fi
+  # DEFERRED: AB#1055 (R36 toplevel-precondition-not-pinned)
   if [ "$tphys" != "$top" ]; then
     gate_why="in the edit gate's environment git does not name $(clean "$top") as the toplevel of $(clean "$d") (it answers '$(san "$t")'), and where the gate finds no toplevel or another one it allows every write"
     return 1
   fi
+  # DEFERRED: AB#1055 (CR-31 gate-fault-reads-as-allow)
   if [ -e "$g" ] || [ -L "$g" ]; then
     if [ -L "$g" ] || [ ! -f "$g" ] \
        || ! jq -e 'type == "object" and ((.protected // []) | type == "array")' "$g" >/dev/null 2>&1; then
@@ -697,6 +703,7 @@ match_entries() {
   local tree="$1" out line
   shift
   MATCHES=()
+  # DEFERRED: AB#1055 (SR-23/CR-30 head-name-fold-undermatch)
   # ascii_downcase folds A-Z only; a name git prints that is not UTF-8 reaches
   # jq with replacement characters, which no ASCII name matches.
   out="$(_git_clean -C "$repo" ls-tree -z "$tree" 2>/dev/null \
@@ -751,6 +758,7 @@ read_head() {
     meta="${m#*"$TAB"}"
     case "$meta" in
       "040000 tree "*) trees+=("${meta##* }") ;;
+      # DEFERRED: AB#1055 (CR-35 head-name-case-collision)
       *) refuse "the committed .claude (HEAD) is not a directory (mode $(san "${meta%% *}")) — a submodule, symlink or file there cannot be judged, and the floor is not judged without it" ;;
     esac
   done
@@ -887,11 +895,14 @@ LOCK_EMPTY_STALE_SECONDS=2
 # (Left open, as in mock.sh: a lock name taken in the instant between the check
 # that it is free and the move back makes the moved lock a stray entry inside
 # the new one, which the next run refuses as a lock it did not make.)
+# DEFERRED: AB#1055 (CR-37 duplicated-lock-helper)
 break_stale_lock() {
   local seen="$1" why="$2" aside now
+  # DEFERRED: AB#1055 (R38 stray-lock-aside-dir)
   aside="$lock.stale.$$.${RANDOM}"
   mv "$lock" "$aside" 2>/dev/null || return 1
   now="$(cat "$aside/pid" 2>/dev/null || true)"
+  # DEFERRED: AB#1055 (CR-32 stale-lock-break-race)
   if [ "$now" = "$seen" ]; then
     rm -f "$aside/pid" 2>/dev/null || true
     rmdir "$aside" 2>/dev/null \
@@ -1062,6 +1073,7 @@ case "$cmd" in
       refuse "cannot build a scratch repository — cannot judge whether $(clean "$gate_file") protects '$RECORD_REL'"
     fi
     edit_gate_verdict "$sr" "$DRY_HOME" "record.sh protects" || prc=$?
+    # DEFERRED: AB#1055 (R35 protects-any-block-reads-protected)
     case "$prc" in
       1) exit 0 ;;
       0) refuse "$(clean "$gate_file") declares no protected pattern covering '$RECORD_REL'" ;;
@@ -1147,6 +1159,7 @@ if [ "$cmd" = check ]; then
     [ -n "$(chooser)" ] || refuse "set-rung would be refused: $(clean "$repo") $NO_CHOOSER — declare nothing until it is set"
     # What set-rung's edit-gate run will need on this repository, in the
     # environment it will run in (the real HOME): established here too.
+    # DEFERRED: AB#1055 (CR-38 redundant-precondition-work)
     gate_preconditions "$repo" "$REAL_HOME" \
       || refuse "set-rung would be refused: $gate_why — declare nothing until it can be judged"
     dry_home
@@ -1175,6 +1188,7 @@ if [ "$cmd" = check ]; then
     fi
     case "$vrc" in
       0) ;;
+      # DEFERRED: AB#1055 (R40 diagnostic-cosmetics)
       1) refuse "set-rung would be refused once the declaration protects $RECORD_REL: the edit gate says: $gate_why. Write the marker of the onboarding's work item (.claude/wi-context.json) first — declare nothing until then" ;;
       *) refuse "set-rung would be refused: $gate_why — declare nothing until it can be judged" ;;
     esac
