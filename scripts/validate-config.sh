@@ -1627,6 +1627,146 @@ else
   fi
 fi
 
+# REQ-1034 (AB#1042): onboarding records the rung the Operator chose — which
+# rung, who chose it, when — in the target repository's .claude/onboarding.json
+# (schema onboarding/v1), and scripts/onboard/record.sh is its one writer. A
+# later onboarding reads the recorded rung to decide whether a new choice would
+# LOWER it, so a record that parses differently from how it reads (a repeated
+# key, an unknown key, a rung outside the vocabulary) is a silent downgrade
+# route, exactly as it was for gate.json (AB#646).
+# The shape is judged by `record.sh validate` itself — never by a second copy
+# of its rules here (the AB#535 lesson). Built-in fixtures run through it first,
+# ALL IN ONE RUN (one resolver call, not one per fixture): each malformed one
+# must be named on stderr and each valid one must not, and the run must exit 1.
+# One misjudged fixture is one FAIL, and this repository's own record is then
+# not judged. Whether the template protects the record is judged by
+# `record.sh protects`, which asks the edit gate itself (gate-tracked-edit.sh,
+# on a would-be write of the record in a scratch repository) — the same
+# question set-rung asks before it writes — so this section needs no copy of
+# the gate's matcher.
+# THIS SECTION FAILS ON:
+#   - scripts/onboard/record.sh missing;
+#   - a built-in fixture misjudged, or the validate run not exiting 1;
+#   - this repository's own .claude/onboarding.json, when present, refused;
+#   - templates/gate.json.example not protecting .claude/onboarding.json (a
+#     record onboarding writes but does not protect could be rewritten without
+#     a work item).
+echo "== Onboarding record is well-formed (.claude/onboarding.json, REQ-1034) =="
+obr_script="scripts/onboard/record.sh"
+obr_fail=0
+if [ ! -f "$obr_script" ]; then
+  echo "FAIL: $obr_script not found — onboarding has no writer for the rung record, and no record can be judged"
+  obr_fail=1
+elif ! obr_tmp="$(mktemp -d "${TMPDIR:-/tmp}/vc-onboarding-record.XXXXXX")"; then
+  echo "FAIL: mktemp failed — the onboarding record was not checked"
+  obr_fail=1
+else
+  # <name>|<file body, or @symlink: a symlink to a valid record>|<want: refuse or accept>
+  obr_controls=(
+    'a chosen rung|{"schema":"onboarding/v1","harness_release":"v1.2.3","governance":{"rung":"adopting","chosen_by":"A. Operator","chosen_at":"2026-01-02T03:04:05Z"},"legacy":[]}|accept'
+    'an ungated choice|{"schema":"onboarding/v1","harness_release":"v1.2.3-4-gabc","governance":{"rung":"ungated","chosen_by":"A. Operator","chosen_at":"2026-01-02T03:04:05Z"},"legacy":[]}|accept'
+    'an undecided record|{"schema":"onboarding/v1","harness_release":"unknown","legacy":[]}|accept'
+    'a leap day|{"schema":"onboarding/v1","harness_release":"v1","governance":{"rung":"regulated","chosen_by":"A. Operator","chosen_at":"2024-02-29T23:59:59Z"},"legacy":[]}|accept'
+    'an empty file||refuse'
+    'a symlinked record|@symlink|refuse'
+    'two top-level values|{"schema":"onboarding/v1","harness_release":"v1","legacy":[]} {}|refuse'
+    'a top-level array|[]|refuse'
+    'a repeated governance key|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"regulated","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"},"governance":{"rung":"ungated","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a repeated rung key|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"regulated","rung":"ungated","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'an unknown key|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"posture":"x"}|refuse'
+    'a wrong schema|{"schema":"onboarding/v0","harness_release":"v1","legacy":[]}|refuse'
+    'no harness release|{"schema":"onboarding/v1","legacy":[]}|refuse'
+    'a harness release with a trailing newline|{"schema":"onboarding/v1","harness_release":"v1\n","legacy":[]}|refuse'
+    'legacy not an array|{"schema":"onboarding/v1","harness_release":"v1","legacy":{}}|refuse'
+    'a rung outside the vocabulary|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"lax","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'no chooser|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a newline|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\nb","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a C1 control|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\u009bb","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a bidi override|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a‮b","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser hiding Unicode tag characters|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\udb40\udc41\udb40\udc42b","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a line separator|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\u2028b","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a blank chooser|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"   ","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a non-ASCII letter|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"\u00d6sten \u00c5str\u00f6m","chosen_at":"2026-01-02T03:04:05Z"}}|accept'
+    'a chooser with an emoji and its variation selector|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"A. Operator \u2764\ufe0f","chosen_at":"2026-01-02T03:04:05Z"}}|accept'
+    'a chooser of variation selectors only|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"\ufe0f \ufe0e","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'a chooser with a noncharacter|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\ufdd0b","chosen_at":"2026-01-02T03:04:05Z"}}|refuse'
+    'no time of choice|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a"}}|refuse'
+    'a time that is not UTC|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-01-02T03:04:05+02:00"}}|refuse'
+    'a time with a trailing newline|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z\n"}}|refuse'
+    'a time out of range|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"9999-99-99T99:99:99Z"}}|refuse'
+    'a day the month does not have|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-02-29T00:00:00Z"}}|refuse'
+    'a governance key beyond the three|{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"governed","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z","note":"x"}}|refuse'
+  )
+  obr_args=()
+  obr_n=0
+  for obr_row in "${obr_controls[@]}"; do
+    obr_n=$((obr_n + 1))
+    obr_rest="${obr_row#*|}"
+    obr_body="${obr_rest%|*}"
+    if [ "$obr_body" = "@symlink" ]; then
+      printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[]}' >"$obr_tmp/$obr_n.target"
+      ln -s "$obr_n.target" "$obr_tmp/$obr_n.json"
+    else
+      printf '%s' "$obr_body" >"$obr_tmp/$obr_n.json"
+    fi
+    obr_args+=(--file "$obr_tmp/$obr_n.json")
+  done
+  obr_own=0
+  if [ -e .claude/onboarding.json ] || [ -L .claude/onboarding.json ]; then
+    obr_own=1
+    obr_args+=(--file .claude/onboarding.json)
+  fi
+  obr_rc=0
+  obr_out="$(bash "$obr_script" validate "${obr_args[@]}" 2>&1)" || obr_rc=$?
+  if [ "$obr_rc" -ne 1 ]; then
+    echo "FAIL: negative control — record.sh validate exited $obr_rc on the built-in onboarding-record fixtures (want 1: some are malformed); the record check cannot be trusted, so no record was judged"
+    printf '%s\n' "$obr_out" | sed 's/^/      /'
+    obr_fail=1
+  else
+    obr_n=0
+    for obr_row in "${obr_controls[@]}"; do
+      obr_n=$((obr_n + 1))
+      obr_name="${obr_row%%|*}"
+      obr_want="${obr_row##*|}"
+      obr_got=accept
+      if printf '%s\n' "$obr_out" | grep -qF "onboard-record: $obr_tmp/$obr_n.json "; then obr_got=refuse; fi
+      if [ "$obr_got" != "$obr_want" ]; then
+        echo "FAIL: negative control — record.sh validate misjudged the built-in onboarding-record fixture for $obr_name (want $obr_want, got $obr_got); the record check cannot be trusted, so no record was judged"
+        printf '%s\n' "$obr_out" | sed 's/^/      /'
+        obr_fail=1
+        break
+      fi
+    done
+  fi
+  rm -rf "$obr_tmp"
+
+  if [ "$obr_fail" -eq 0 ]; then
+    echo "ok:   negative control — record.sh validate judged every built-in onboarding-record fixture correctly ($obr_n, in one run: malformed refused, valid accepted), confirming the record check has teeth"
+    if [ "$obr_own" -eq 0 ]; then
+      echo "ok:   no .claude/onboarding.json in this repository — nothing to judge beyond the fixtures"
+    elif printf '%s\n' "$obr_out" | grep -qF "onboard-record: .claude/onboarding.json "; then
+      echo "FAIL: .claude/onboarding.json is refused by $obr_script:"
+      printf '%s\n' "$obr_out" | grep -F "onboard-record: .claude/onboarding.json " | sed 's/^/      /'
+      obr_fail=1
+    else
+      echo "ok:   .claude/onboarding.json is a well-formed onboarding/v1 record"
+    fi
+  fi
+fi
+
+if [ -f "$obr_script" ]; then
+  obr_rc=0
+  obr_why="$(bash "$obr_script" protects --gate-file templates/gate.json.example 2>&1)" || obr_rc=$?
+  if [ "$obr_rc" -eq 0 ]; then
+    echo "ok:   templates/gate.json.example protects .claude/onboarding.json"
+  else
+    echo "FAIL: record.sh protects does not confirm that templates/gate.json.example covers '.claude/onboarding.json' (exit $obr_rc) — an onboarded repo's rung record could be rewritten without a work item. Add '.claude/onboarding.json' to 'protected', or fix what is named below."
+    printf '%s\n' "$obr_why" | sed 's/^/      /'
+    obr_fail=1
+  fi
+fi
+[ "$obr_fail" -eq 0 ] || fail=1
+
 # AB#664 (REQ-383): scripts/install.sh lets an external skill sit in
 # ~/.claude/skills (where Claude Code loads it in every session) only when the
 # tracked artifact scripts/skills-allowlist.json names it; at the top

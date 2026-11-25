@@ -1,0 +1,1611 @@
+#!/usr/bin/env bats
+#
+# @verifies REQ-1034
+# REQ-1034 — onboarding makes the Operator CHOOSE the governance rung: every rung
+#   is offered with its consequences, the fresh-onboarding rung is the proposal,
+#   the choice is declared and recorded (rung, who, when), no choice declares
+#   nothing, re-onboarding never changes the rung silently, and a lower rung is
+#   not reached through onboarding.
+# Under test: home/skills/onboard-project/SKILL.md — the Operator-facing procedure
+#   the onboarding agent follows. The governance-posture section is everything
+#   from "The governance profile" up to the next "## " step heading.
+# Actor: the Operator; task: Onboard the project; questions: the rungs offered,
+#   the declared posture, the recorded choice.
+
+REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
+SKILL="${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
+
+# The posture section, flattened to one line so phrases may wrap across lines.
+posture() {
+  awk '/^###? .*[Gg]overnance profile/{f=1;next} f&&/^## /{exit} f' "$SKILL" | tr '\n' ' '
+}
+
+# PATTERN must appear in the posture section.
+has() { posture | grep -qiE "$1"; }
+
+# PATTERN must appear in the posture section with every run of spaces squeezed
+# to one — so a step's OWN sentence can be matched across its line wrapping,
+# rather than a phrase that happens to occur somewhere in the section.
+sentence() { posture | tr -s ' ' | grep -qE "$1"; }
+
+# row LEVEL RUNG — the ladder table has a row for that rung whose consequence
+# column says something (at least 40 characters), not just a header.
+row() {
+  awk '/^###? .*[Gg]overnance profile/{f=1;next} f&&/^## /{exit} f' "$SKILL" \
+    | grep -qE "^\| \*\*$1\*\* \| \`$2\` \| [^|]{40,} \|\$"
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The rungs are offered with their consequences - every rung is offered to the Operator" {
+  [ -f "$SKILL" ]
+  has 'offer'
+  has 'ungated'
+  has 'adopting'
+  has 'governed'
+  has 'regulated'
+  sentence 'Offer every rung, ungated included, with what the project signs up for on each'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The rungs are offered with their consequences - each states what the project signs up for, ungated included" {
+  # The table covers R1-R3; the ungated rung must be offered in the same breath,
+  # not only explained away as "not a profile you write".
+  has 'offer[^.]*(ungated|R0)|(ungated|R0)[^.]*offer'
+  has 'signing up for|signs up for'
+  run has 'R0 is not a profile you write'
+  [ "$status" -ne 0 ]
+  # Each rung's own row states its consequence — the header alone is not that.
+  row R0 ungated
+  row R1 adopting
+  row R2 governed
+  row R3 regulated
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The rungs are offered with their consequences - the fresh-onboarding rung is the one proposed" {
+  has 'propos'
+  has 'adopting[^.]*(propos|default)|(propos|default)[^.]*adopting'
+  has 'propos[^.]*(fresh|default)|fresh[^.]*propos'
+  sentence 'Propose `adopting`, the fresh-onboarding default, and STOP for the Operator.s answer'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - ungated" {
+  has 'ungated[^.]*(no .?governance|declare|record)'
+  has 'chose|chosen|choice'
+  has 'who[^.]*when|when[^.]*who|chosen by'
+  # Anchored to the declare step's own sentence for ungated, and the record step.
+  sentence 'Declare the chosen rung\.\*\* For `ungated`, write no `gate\.json`, so no protected path and no governance key — the record alone says the Operator chose it'
+  sentence 'Record it, as part of the same edit\.\*\* The record names the rung, who chose it and when'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - the fresh-onboarding rung" {
+  has 'governance.{0,12}adopting'
+  has 'record[^.]*(rung|choice)|(rung|choice)[^.]*record'
+  has 'who[^.]*when|when[^.]*who|chosen by'
+  sentence 'For `adopting`, write `"governance": "adopting"` as `templates/gate\.json\.example` ships it'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a higher rung" {
+  has 'governed|regulated'
+  has 'record[^.]*(rung|choice)|(rung|choice)[^.]*record'
+  has 'name[sd]? the rung'
+  has 'who[^.]*when|when[^.]*who|chosen by'
+  sentence 'For `governed` or `regulated`, write that profile together with the `landing` override below'
+  sentence '\{ "governance": "governed", "dials": \{ "landing": "pr-ci" \} \}'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Nothing is declared without a choice - no posture is written and onboarding reports it undecided" {
+  has 'no choice|not chosen|without a choice|declin'
+  has 'undecided'
+  has 'not write|never write|no .?governance'
+  # Both Thens in the no-choice step's own sentence, and the answer rule.
+  sentence 'If the Operator makes no choice — declines, defers, or answers with something that is not a rung — write no `governance` key and run no record script, and report the governance posture as \*\*undecided\*\* in the onboarding summary'
+  sentence 'A non-interactive run \(headless, `--auto`, scheduled\) cannot get an answer, so it chooses nothing and reports the posture as \*\*undecided\*\*'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Onboarding again does not change the rung silently - the recorded rung is shown and kept" {
+  has 're-?onboard|onboard(ing|s)? (the project )?again|already (has a )?recorded'
+  has 'show[^.]*recorded|recorded[^.]*shown'
+  has 'unchanged'
+  sentence 'When onboarding a project again, show the recorded rung, who chose it and when, and the declared posture'
+  sentence 'The rung stays unchanged unless the Operator chooses another; choosing the recorded one again rewrites nothing'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - the lowering rule governs and the declaration stays" {
+  has 'lower(ing)? (a|the)? ?rung|demot'
+  has 'unchanged until|stays? (as|at)|remains'
+  has 'not (applied|written|reached)|never[^.]*lower'
+  sentence 'The floor is the higher of the recorded rung and what the declaration already holds'
+  sentence 'refuse a rung below it \(exit 3\) before anything else, even when that rung is the one recorded'
+  sentence 'The declared posture and the record stay unchanged until the rule for lowering a rung is met'
+}
+
+# ===========================================================================
+# BEHAVIOUR — scripts/onboard/record.sh against a throwaway target repository.
+#
+# The tests above read the skill's prose. The ones below drive the script that
+# is the ONE writer of the record (.claude/onboarding.json, schema
+# onboarding/v1), in the order the skill prescribes — check, declare, record —
+# and assert what an Operator can observe: the posture the RESOLVER reports for
+# the declaration, the rung recorded, who chose it, when, what `show` reports,
+# and that a refused choice leaves the record and the declaration byte for byte
+# as they were.
+#
+# The script never writes gate.json; the declare step here (declare_posture)
+# writes exactly what the skill's "Declare the chosen rung" step prescribes:
+# nothing for ungated, the template for adopting, the template with that
+# profile and the `landing` override for a higher rung.
+#
+# HERMETIC: target repos live under BATS_TEST_TMPDIR; HOME and git's global and
+# system config are pointed away, so the operator's identity never leaks in.
+# ===========================================================================
+
+RECORD_SH="${REPO_ROOT}/scripts/onboard/record.sh"
+RESOLVER_SH="${REPO_ROOT}/scripts/governance-profile.sh"
+TEMPLATE="${REPO_ROOT}/templates/gate.json.example"
+SEAM_GATE='Onboarding record is well-formed (.claude/onboarding.json, REQ-1034)'
+SEAM_HEADER="echo \"== ${SEAM_GATE} ==\""
+SEAM_END='[ "$obr_fail" -eq 0 ] || fail=1'
+
+setup() {
+  export HOME="${BATS_TEST_TMPDIR}/home"
+  mkdir -p "$HOME"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+  # The edit gate's one-writer rule reads these; none may leak in from the
+  # session running the tests.
+  unset RUNNER_ID CLAUDE_SESSION_ID CLAUDE_CONFIG_DIR CLAUDE_GATE_OVERRIDE
+  TARGET="${BATS_TEST_TMPDIR}/target"
+}
+
+# mk_target [NAME] — a git repo at $TARGET whose local user.name is NAME
+# (default "Ola Operator"); NAME="" leaves it unset.
+mk_target() {
+  mkdir -p "$TARGET"
+  git -C "$TARGET" init -q
+  if [ "${1-Ola Operator}" != "" ]; then git -C "$TARGET" config user.name "${1-Ola Operator}"; fi
+}
+
+# put_gate JSON — write the target's .claude/gate.json.
+put_gate() {
+  mkdir -p "$TARGET/.claude"
+  printf '%s\n' "$1" >"$TARGET/.claude/gate.json"
+}
+
+# put_record RUNG — a hand-written, valid record that names RUNG: the Given
+# "a project with a recorded rung", with no declaration behind it.
+put_record() {
+  mkdir -p "$TARGET/.claude"
+  printf '{"schema":"onboarding/v1","harness_release":"v1","governance":{"rung":"%s","chosen_by":"Ola Operator","chosen_at":"2026-01-02T03:04:05Z"},"legacy":[]}' "$1" \
+    >"$TARGET/.claude/onboarding.json"
+}
+
+# declare_posture RUNG — what the skill's "Declare the chosen rung" step writes.
+declare_posture() {
+  case "$1" in
+    ungated) rm -f "$TARGET/.claude/gate.json" ;;
+    adopting) mkdir -p "$TARGET/.claude"; cp "$TEMPLATE" "$TARGET/.claude/gate.json" ;;
+    *) mkdir -p "$TARGET/.claude"
+       jq --arg r "$1" '.governance = $r | .dials = {"landing": "pr-ci"}' "$TEMPLATE" >"$TARGET/.claude/gate.json" ;;
+  esac
+}
+
+# mark — the work-item marker a tracked edit carries.
+mark() {
+  mkdir -p "$TARGET/.claude"
+  printf '%s\n' '{"id":"AB#1","title":"t","branch":"b"}' >"$TARGET/.claude/wi-context.json"
+}
+
+# commit_all — commit the target's tree (so its gate.json is at HEAD).
+commit_all() {
+  git -C "$TARGET" add -A
+  git -C "$TARGET" -c user.email=o@example.invalid -c commit.gpgsign=false commit -qm c
+}
+
+rec() { run bash "$RECORD_SH" "$@"; }
+rec_file() { printf '%s/.claude/onboarding.json' "$TARGET"; }
+posture_of() { bash "$RESOLVER_SH" --repo "$TARGET" | jq -c "$1"; }
+inode() { ls -i "$1" | awk '{print $1}'; }
+
+# snapshot — a digest of the record and gate.json (or their absence).
+snapshot() {
+  local f
+  for f in "$TARGET/.claude/onboarding.json" "$TARGET/.claude/gate.json"; do
+    if [ -e "$f" ]; then cksum <"$f"; else echo absent; fi
+  done
+}
+
+# rung_is RUNG — the record names RUNG, the target's git user, and a UTC time
+# between $T0 and $T1 (set by `choose` around the set-rung).
+rung_is() {
+  local f at; f="$(rec_file)"
+  [ "$(jq -r '.schema' "$f")" = "onboarding/v1" ] || return 1
+  [ "$(jq -r '.governance.rung' "$f")" = "$1" ] || return 1
+  [ "$(jq -r '.governance.chosen_by' "$f")" = "Ola Operator" ] || return 1
+  at="$(jq -r '.governance.chosen_at' "$f")"
+  [[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+  [[ ! "$at" < "$T0" ]] && [[ ! "$at" > "$T1" ]]
+}
+
+choose() {
+  T0="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  rec set-rung --repo "$TARGET" --rung "$1"
+  T1="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+
+# onboard RUNG — the skill's order: check, declare, record. Leaves set-rung's
+# status and output. A gated rung's declaration protects the record, so — as
+# the skill says — the onboarding's work-item marker is written first (and
+# removed afterwards, when this helper wrote it).
+onboard() {
+  local made=0
+  if [ "$1" != ungated ] && [ ! -e "$TARGET/.claude/wi-context.json" ]; then mark; made=1; fi
+  rec check --repo "$TARGET" --rung "$1"
+  if [ "$status" -ne 0 ]; then
+    echo "check $1: exit $status: $output" >&2
+    [ "$made" -eq 0 ] || rm -f "$TARGET/.claude/wi-context.json"
+    return 1
+  fi
+  declare_posture "$1"
+  choose "$1"
+  [ "$made" -eq 0 ] || rm -f "$TARGET/.claude/wi-context.json"
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The rungs are offered with their consequences - the script's vocabulary is every rung, ungated lowest" {
+  rec rungs
+  [ "$status" -eq 0 ]
+  [ "$(cut -f1 <<<"$output" | tr '\n' ' ')" = "ungated adopting governed regulated " ]
+  [ "$(grep -c . <<<"$output")" -eq 4 ]
+  [ "$(sed -n 1p <<<"$output")" = "$(printf 'ungated\tR0')" ]
+  [ "$(sed -n 2p <<<"$output")" = "$(printf 'adopting\tR1')" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - ungated: no gate.json, the resolver reports it ungated, and the record names rung, who and when" {
+  mk_target
+  onboard ungated
+  [ "$status" -eq 0 ]
+  [ ! -e "$TARGET/.claude/gate.json" ]
+  [ "$(posture_of '.gated')" = "false" ]
+  rung_is ungated
+  rec show --repo "$TARGET"
+  [ "$(jq -r '.status' <<<"$output")" = "recorded" ]
+  [ "$(jq -r '.rung' <<<"$output")" = "ungated" ]
+  [ "$(jq -r '.chosen_by' <<<"$output")" = "Ola Operator" ]
+  [ "$(jq -r '.posture.declared_rung' <<<"$output")" = "ungated" ]
+  [ "$(jq -r '.consistent' <<<"$output")" = "true" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - the fresh-onboarding rung: the resolver reports adopting as declared, and the record names rung, who and when" {
+  mk_target
+  onboard adopting
+  [ "$status" -eq 0 ]
+  [ "$(posture_of '[.gated, .profile, .profile_source]')" = '[true,"adopting","declared"]' ]
+  rung_is adopting
+  rec show --repo "$TARGET"
+  [ "$(jq -r '.rung' <<<"$output")" = "adopting" ]
+  [ "$(jq -r '.chosen_at' <<<"$output")" = "$(jq -r '.governance.chosen_at' "$(rec_file)")" ]
+  [ "$(jq -r '.consistent' <<<"$output")" = "true" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a higher rung: the resolver reports it as declared, with landing at pr-ci, and the record names rung, who and when" {
+  local r
+  for r in governed regulated; do
+    TARGET="${BATS_TEST_TMPDIR}/target-$r"
+    mk_target
+    onboard "$r"
+    [ "$status" -eq 0 ]
+    [ "$(posture_of '[.gated, .profile, .profile_source, .dials.landing.value]')" = "[true,\"$r\",\"declared\",\"pr-ci\"]" ]
+    rung_is "$r"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Nothing is declared without a choice - show reports undecided and nothing is written" {
+  mk_target
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.status' <<<"$output")" = "undecided" ]
+  [ "$(jq -r '.present' <<<"$output")" = "false" ]
+  [ "$(jq 'has("rung")' <<<"$output")" = "false" ]
+  [ "$(jq -r '.consistent' <<<"$output")" = "null" ]
+  [ ! -e "$TARGET/.claude/onboarding.json" ]
+  [ ! -e "$TARGET/.claude/gate.json" ]
+  [ ! -d "$TARGET/.claude" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Nothing is declared without a choice - a set-rung with no rung is a usage error and writes nothing" {
+  mk_target
+  rec set-rung --repo "$TARGET"
+  [ "$status" -eq 2 ]
+  rec check --repo "$TARGET"
+  [ "$status" -eq 2 ]
+  [ ! -e "$TARGET/.claude/onboarding.json" ]
+  [ ! -d "$TARGET/.claude" ]
+  rec show --repo "$TARGET"
+  [ "$(jq -r '.status' <<<"$output")" = "undecided" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Onboarding again does not change the rung silently - choosing the recorded rung rewrites nothing" {
+  mk_target
+  onboard adopting
+  [ "$status" -eq 0 ]
+  local before bytes ino; before="$(snapshot)"
+  bytes="$(cat "$(rec_file)")"
+  ino="$(inode "$(rec_file)")"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  grep -q 'nothing to declare or record' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  grep -q 'already recorded' <<<"$output"
+  # A rewrite renames a new file over the record, so it would change the inode
+  # even within the same second as the first write.
+  [ "$(inode "$(rec_file)")" = "$ino" ]
+  [ "$(snapshot)" = "$before" ]
+  [ "$(cat "$(rec_file)")" = "$bytes" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Onboarding again does not change the rung silently - the recorded rung is shown with the declared posture, unchanged by showing" {
+  mk_target
+  onboard governed
+  [ "$status" -eq 0 ]
+  local before; before="$(snapshot)"
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.status' <<<"$output")" = "recorded" ]
+  [ "$(jq -r '.rung' <<<"$output")" = "governed" ]
+  [ "$(jq -r '.chosen_by' <<<"$output")" = "Ola Operator" ]
+  [ "$(jq -c '.posture | [.declared_rung, .effective_rung, .effective_level, .source]' <<<"$output")" = '["governed","governed","R2","declared"]' ]
+  [ "$(jq -r '.consistent' <<<"$output")" = "true" ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Onboarding again does not change the rung silently - another, higher rung is accepted and the record says so" {
+  mk_target
+  onboard adopting
+  [ "$status" -eq 0 ]
+  mark
+  onboard regulated
+  [ "$status" -eq 0 ]
+  grep -q "was 'adopting'" <<<"$output"
+  rung_is regulated
+  [ "$(posture_of '[.profile, .profile_source]')" = '["regulated","declared"]' ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - below the recorded rung, with no gate.json, check and set-rung exit 3 and record and declaration are byte for byte unchanged" {
+  mk_target
+  put_record governed
+  local before posture lower; before="$(snapshot)"
+  posture="$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')"
+  [ -n "$posture" ]
+  for lower in adopting ungated; do
+    rec check --repo "$TARGET" --rung "$lower"
+    [ "$status" -eq 3 ]
+    grep -q "the recorded rung 'governed'" <<<"$output"
+    grep -q 'Demotion and promotion' <<<"$output"
+    rec set-rung --repo "$TARGET" --rung "$lower"
+    [ "$status" -eq 3 ]
+    grep -q 'Demotion and promotion' <<<"$output"
+    [ "$(snapshot)" = "$before" ]
+    [ "$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')" = "$posture" ]
+  done
+  [ "$(jq -r '.governance.rung' "$(rec_file)")" = "governed" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - a record that fell behind a promoted gate.json cannot re-declare its lower rung (exit 3, stale)" {
+  mk_target
+  put_gate '{"governance":"adopting","protected":["src/**"]}'
+  choose adopting
+  [ "$status" -eq 0 ]
+  # A later tracked promotion edits gate.json and leaves the record behind.
+  put_gate '{"governance":"regulated","protected":["src/**"]}'
+  local before; before="$(snapshot)"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -q "the rung 'regulated' that .claude/gate.json declares" <<<"$output"
+  grep -q 'The record is stale' <<<"$output"
+  [ "$(snapshot)" = "$before" ]
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  rec show --repo "$TARGET"
+  [ "$(jq -r '.rung' <<<"$output")" = "adopting" ]
+  [ "$(jq -r '.posture.declared_rung' <<<"$output")" = "regulated" ]
+  [ "$(jq -r '.consistent' <<<"$output")" = "false" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - an ungated record does not let ungated be chosen again over a governed gate.json (exit 3)" {
+  mk_target
+  choose ungated
+  [ "$status" -eq 0 ]
+  put_gate '{"governance":"governed","protected":["src/**"]}'
+  local before; before="$(snapshot)"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+  grep -q 'The record is stale' <<<"$output"
+  [ "$(snapshot)" = "$before" ]
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+}
+
+# ---------------------------------------------------------------------------
+# Hardening — supporting tests, prove no scenario.
+# ---------------------------------------------------------------------------
+
+@test "hardening (supporting, proves no scenario): set-rung never edits gate.json itself" {
+  mk_target
+  put_gate '{"governance":"governed","protected":["src/**"]}'
+  local before; before="$(cksum <"$TARGET/.claude/gate.json")"
+  choose governed
+  [ "$status" -eq 0 ]
+  rung_is governed
+  [ "$(cksum <"$TARGET/.claude/gate.json")" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): a rung outside the vocabulary is refused and writes nothing" {
+  mk_target
+  rec set-rung --repo "$TARGET" --rung lax
+  [ "$status" -eq 1 ]
+  grep -q 'not a rung' <<<"$output"
+  [ ! -e "$TARGET/.claude/onboarding.json" ]
+  rec check --repo "$TARGET" --rung lax
+  [ "$status" -eq 1 ]
+  choose ungated
+  [ "$status" -eq 0 ]
+  local before; before="$(snapshot)"
+  rec set-rung --repo "$TARGET" --rung "R3"
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): the record never runs ahead of the declaration — set-rung refuses a rung gate.json does not declare yet" {
+  mk_target
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'declare the posture first' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  [ ! -d "$TARGET/.claude" ]
+  put_gate '{"governance":"adopting","protected":["src/**"]}'
+  rec set-rung --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ]
+  grep -q "declares 'adopting', not 'governed'" <<<"$output"
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): an explicit governance profile in gate.json sets the floor; at or above it check passes and set-rung waits for the declaration" {
+  mk_target
+  put_gate '{"governance":"governed","protected":["src/**"]}'
+  local before; before="$(snapshot)"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$(rec_file)" ]
+  choose governed
+  [ "$status" -eq 0 ]
+  rung_is governed
+  # A rung still to be declared will be protected: check wants the marker.
+  rec check --repo "$TARGET" --rung regulated
+  [ "$status" -eq 1 ]
+  grep -q 'set-rung would be refused' <<<"$output"
+  mark
+  rec check --repo "$TARGET" --rung regulated
+  [ "$status" -eq 0 ]
+  rec set-rung --repo "$TARGET" --rung regulated
+  [ "$status" -eq 1 ]
+  rung_is governed
+}
+
+@test "hardening (supporting, proves no scenario): a gated gate.json without a governance key enforces its default — a rung below it is refused, naming the effective rung" {
+  mk_target
+  put_gate '{"protected":["src/**"]}'
+  local before; before="$(snapshot)"
+  rec show --repo "$TARGET"
+  [ "$(jq -c '.posture | [.declared_rung, .effective_rung, .effective_level, .source]' <<<"$output")" = '[null,"regulated","R3","default-most-governed"]' ]
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF "effective 'regulated' (R3, by default) -> chosen 'adopting' (R1)" <<<"$output"
+  grep -q 'Demotion and promotion' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  [ "$(snapshot)" = "$before" ]
+  mark
+  rec check --repo "$TARGET" --rung regulated
+  [ "$status" -eq 0 ]
+  # Once a reviewed work item has declared the lower profile, it is recorded
+  # like any other rung.
+  put_gate '{"governance":"adopting","protected":["src/**"]}'
+  choose adopting
+  [ "$status" -eq 0 ]
+  rung_is adopting
+}
+
+@test "hardening (supporting, proves no scenario): a gate.json the resolver cannot read refuses even the recorded rung, and names the resolver command in full" {
+  mk_target
+  put_record adopting
+  printf '%s' '{not json' >"$TARGET/.claude/gate.json"
+  local before resolver; before="$(snapshot)"
+  resolver="$(cd "$REPO_ROOT" && pwd -P)/scripts/governance-profile.sh"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -qF "bash $resolver --repo" <<<"$output"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  rec show --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): once a committed gate.json protects the record, rewriting it needs the work-item marker" {
+  mk_target
+  onboard adopting                    # under the onboarding's marker, removed again
+  [ "$status" -eq 0 ]
+  commit_all
+  declare_posture governed            # the tracked promotion's declaration
+  local before; before="$(cksum <"$(rec_file)")"
+  rec set-rung --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ]
+  grep -q 'refused by the edit gate' <<<"$output"
+  grep -q 'no work-item context' <<<"$output"
+  [ "$(cksum <"$(rec_file)")" = "$before" ]
+  # A marker that is a symlink, or names no work item, is no marker.
+  printf '%s' '{"id":"AB#1"}' >"${BATS_TEST_TMPDIR}/m.json"
+  ln -s "${BATS_TEST_TMPDIR}/m.json" "$TARGET/.claude/wi-context.json"
+  rec set-rung --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ]
+  rm "$TARGET/.claude/wi-context.json"
+  printf '%s' '{"title":"x"}' >"$TARGET/.claude/wi-context.json"
+  rec set-rung --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ]
+  [ "$(cksum <"$(rec_file)")" = "$before" ]
+  mark
+  choose governed
+  [ "$status" -eq 0 ]
+  rung_is governed
+}
+
+@test "hardening (supporting, proves no scenario): the first record of an already-committed protecting gate.json needs the marker; a gate.json that does not protect the record does not" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'refused by the edit gate' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  TARGET="${BATS_TEST_TMPDIR}/target-unprotected"
+  mk_target
+  put_gate '{"governance":"adopting","protected":["src/**",".claude/gate.json"]}'
+  commit_all
+  choose adopting
+  [ "$status" -eq 0 ]
+  rung_is adopting
+}
+
+@test "hardening (supporting, proves no scenario): a symlinked .claude is refused — nothing is read or written through it" {
+  mk_target
+  mkdir -p "${BATS_TEST_TMPDIR}/outside"
+  ln -s ../outside "$TARGET/.claude"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'symlink' <<<"$output"
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  rec show --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  [ -z "$(ls -A "${BATS_TEST_TMPDIR}/outside")" ]
+}
+
+@test "hardening (supporting, proves no scenario): --repo must be the git toplevel; a symlink to the toplevel is followed to it" {
+  mk_target
+  mkdir -p "$TARGET/sub"
+  rec show --repo "$TARGET/sub"
+  [ "$status" -eq 1 ]
+  grep -q 'toplevel' <<<"$output"
+  rec set-rung --repo "$TARGET/sub" --rung ungated
+  [ "$status" -eq 1 ]
+  [ ! -e "$TARGET/sub/.claude" ]
+  mkdir -p "${BATS_TEST_TMPDIR}/plain"
+  rec show --repo "${BATS_TEST_TMPDIR}/plain"
+  [ "$status" -eq 1 ]
+  ln -s "$TARGET" "${BATS_TEST_TMPDIR}/link"
+  rec set-rung --repo "${BATS_TEST_TMPDIR}/link" --rung ungated
+  [ "$status" -eq 0 ]
+  [ -f "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): the record is written beside itself and renamed — an unborn repository needs no TMPDIR, a committed one is refused without it; no temporary file or lock left behind" {
+  mk_target
+  TMPDIR="${BATS_TEST_TMPDIR}/no-such-dir" choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+  [ "$(ls -A "$TARGET/.claude")" = "onboarding.json" ]
+  # With a commit, the committed versions are read into a scratch directory:
+  # without a TMPDIR to make it in, nothing is judged and nothing written.
+  TARGET="${BATS_TEST_TMPDIR}/t-committed"
+  mk_target
+  git -C "$TARGET" -c user.email=o@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m init
+  TMPDIR="${BATS_TEST_TMPDIR}/no-such-dir" choose ungated
+  [ "$status" -eq 1 ]
+  grep -q 'cannot create a scratch directory' <<<"$output"
+  [ ! -e "$TARGET/.claude" ]
+}
+
+@test "hardening (supporting, proves no scenario): a held lock refuses the write and writes nothing; a refused choice releases the lock" {
+  mk_target
+  mkdir -p "$TARGET/.claude/.onboarding.json.lock"
+  ONBOARD_RECORD_LOCK_TRIES=2 rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'another onboarding holds' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  [ -d "$TARGET/.claude/.onboarding.json.lock" ]
+  rmdir "$TARGET/.claude/.onboarding.json.lock"
+  put_record governed
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  [ ! -e "$TARGET/.claude/.onboarding.json.lock" ]
+}
+
+@test "hardening (supporting, proves no scenario): a repo with no git user.name is refused and nothing is written" {
+  mk_target ""
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'no git user.name' <<<"$output"
+  [ ! -e "$TARGET/.claude/onboarding.json" ]
+  [ ! -d "$TARGET/.claude" ]
+}
+
+@test "hardening (supporting, proves no scenario): chosen_by is the target repo's user.name, not a global one" {
+  printf '[user]\n\tname = Wrong Person\n' >"${BATS_TEST_TMPDIR}/global.gitconfig"
+  export GIT_CONFIG_GLOBAL="${BATS_TEST_TMPDIR}/global.gitconfig"
+  mk_target "Target Person"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "Target Person" ]
+}
+
+@test "hardening (supporting, proves no scenario): a user.name carrying control, C1 or bidirectional characters is recorded without them" {
+  mk_target ""
+  git -C "$TARGET" config user.name "$(printf 'Ola\r\342\200\256Op\302\233erator')"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "OlaOperator" ]
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 0 ]
+}
+
+@test "hardening (supporting, proves no scenario): a long user.name is cut by character, never through a multi-byte one" {
+  local name i
+  name=""; for i in $(seq 127); do name="${name}x"; done
+  mk_target "$(printf '%s\303\266zz' "$name")"
+  LC_ALL=C rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "$(printf '%s\303\266' "$name")" ]
+  [ "$(jq -r '.governance.chosen_by | length' "$(rec_file)")" -eq 128 ]
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 0 ]
+}
+
+@test "hardening (supporting, proves no scenario): an untrusted value in a diagnostic loses its bidirectional and C1 characters" {
+  mk_target
+  rec set-rung --repo "$TARGET" --rung "$(printf 'la\342\200\256x\302\233y')"
+  [ "$status" -eq 1 ]
+  grep -q 'not a rung' <<<"$output"
+  # `! cmd` alone never fails a bats test (errexit ignores it); `|| false` does.
+  ! printf '%s' "$output" | LC_ALL=C grep -qF "$(printf '\342\200\256')" || false
+  ! printf '%s' "$output" | LC_ALL=C grep -qF "$(printf '\302\233')" || false
+}
+
+@test "hardening (supporting, proves no scenario): a new record carries an empty legacy list, the harness release and only the four known keys" {
+  mk_target
+  choose ungated
+  [ "$(jq -c '.legacy' "$(rec_file)")" = "[]" ]
+  [[ "$(jq -r '.harness_release' "$(rec_file)")" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]
+  [ "$(jq -S -c 'keys' "$(rec_file)")" = '["governance","harness_release","legacy","schema"]' ]
+  [ "$(jq -S -c '.governance | keys' "$(rec_file)")" = '["chosen_at","chosen_by","rung"]' ]
+}
+
+@test "hardening (supporting, proves no scenario): a changed rung keeps the legacy list it found" {
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[{"a":1}]}' >"$(rec_file)"
+  choose ungated
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.legacy' "$(rec_file)")" = '[{"a":1}]' ]
+}
+
+@test "hardening (supporting, proves no scenario): an undecided record (no governance key) is reported undecided and may be chosen into" {
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[]}' >"$(rec_file)"
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.status' <<<"$output")" = "undecided" ]
+  [ "$(jq -r '.present' <<<"$output")" = "true" ]
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+}
+
+@test "hardening (supporting, proves no scenario): validate judges several files in one run and names only the refused one" {
+  mk_target
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[]}' >"${BATS_TEST_TMPDIR}/good.json"
+  printf '%s' '{"schema":"onboarding/v0","harness_release":"v1","legacy":[]}' >"${BATS_TEST_TMPDIR}/bad.json"
+  ln -s "${BATS_TEST_TMPDIR}/good.json" "${BATS_TEST_TMPDIR}/link.json"
+  rec validate --file "${BATS_TEST_TMPDIR}/good.json" --file "${BATS_TEST_TMPDIR}/bad.json" --file "${BATS_TEST_TMPDIR}/link.json"
+  [ "$status" -eq 1 ]
+  [ "$(grep -c '^onboard-record:' <<<"$output")" -eq 2 ]
+  grep -qF "onboard-record: ${BATS_TEST_TMPDIR}/bad.json does not declare schema" <<<"$output"
+  grep -qF "onboard-record: ${BATS_TEST_TMPDIR}/link.json is a symlink" <<<"$output"
+  ! grep -qF "good.json" <<<"$output" || false
+  rec validate --file "${BATS_TEST_TMPDIR}/good.json"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "hardening (supporting, proves no scenario): protects judges a gate.json with the edit gate's matcher" {
+  rec protects --gate-file "$TEMPLATE"
+  [ "$status" -eq 0 ]
+  printf '%s' '{"protected":["src/**",".claude/gate.json"]}' >"${BATS_TEST_TMPDIR}/g1.json"
+  rec protects --gate-file "${BATS_TEST_TMPDIR}/g1.json"
+  [ "$status" -eq 1 ]
+  grep -q 'declares no protected pattern' <<<"$output"
+  printf '%s' '{"protected":[".claude/**"]}' >"${BATS_TEST_TMPDIR}/g2.json"
+  rec protects --gate-file "${BATS_TEST_TMPDIR}/g2.json"
+  [ "$status" -eq 0 ]
+  printf '%s' '{"protected":[".CLAUDE/Onboarding.JSON"]}' >"${BATS_TEST_TMPDIR}/g3.json"
+  rec protects --gate-file "${BATS_TEST_TMPDIR}/g3.json"
+  [ "$status" -eq 0 ]
+  printf '%s' '{"protected":"x"}' >"${BATS_TEST_TMPDIR}/g4.json"
+  rec protects --gate-file "${BATS_TEST_TMPDIR}/g4.json"
+  [ "$status" -eq 1 ]
+  grep -q 'cannot judge' <<<"$output"
+}
+
+# bad_record NAME BODY WHY — a malformed record is refused by validate, show and
+# set-rung alike, named in the diagnostic, and never overwritten; the diagnostic
+# points at restoring it, never at deleting it.
+bad_record() {
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf '%s' "$2" >"$(rec_file)"
+  local before; before="$(cksum <"$(rec_file)")"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ] || { echo "validate of $1: status $status: $output" >&2; return 1; }
+  grep -qF "$3" <<<"$output" || { echo "validate of $1: want '$3' in: $output" >&2; return 1; }
+  rec show --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  rec set-rung --repo "$TARGET" --rung regulated
+  [ "$status" -eq 1 ]
+  grep -qF 'never overwritten' <<<"$output"
+  grep -qF 'Restore it from version control' <<<"$output"
+  ! grep -qiE 'or remove it|remove the record' <<<"$output" || return 1
+  [ "$(cksum <"$(rec_file)")" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): a record with a repeated governance key is refused, not read as the last occurrence" {
+  bad_record dup '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"regulated","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"},"governance":{"rung":"ungated","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"}}' 'repeats key'
+}
+
+@test "hardening (supporting, proves no scenario): a record with a repeated rung key is refused" {
+  bad_record duprung '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"regulated","rung":"ungated","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"}}' 'governance.rung'
+}
+
+@test "hardening (supporting, proves no scenario): a record with an unknown key is refused" {
+  bad_record unknown '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"posture":"x"}' 'carries a key other than'
+}
+
+@test "hardening (supporting, proves no scenario): a record with the wrong schema is refused" {
+  bad_record schema '{"schema":"onboarding/v0","harness_release":"v1","legacy":[]}' 'does not declare schema onboarding/v1'
+}
+
+@test "hardening (supporting, proves no scenario): a record with a non-UTC time of choice is refused" {
+  bad_record tz '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-01-02T03:04:05+02:00"}}' 'chosen_at'
+}
+
+@test "hardening (supporting, proves no scenario): a record whose time of choice is out of range, or a day the month lacks, is refused" {
+  bad_record range '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"9999-99-99T99:99:99Z"}}' 'not a real UTC'
+  bad_record feb30 '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-02-30T00:00:00Z"}}' 'not a real UTC'
+}
+
+@test "hardening (supporting, proves no scenario): a record value with a trailing newline is refused" {
+  bad_record nlat '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z\n"}}' 'chosen_at'
+  bad_record nlrel '{"schema":"onboarding/v1","harness_release":"v1\n","legacy":[]}' 'harness_release'
+}
+
+@test "hardening (supporting, proves no scenario): a record whose chosen_by carries a C1 or bidirectional character is refused" {
+  bad_record c1 '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\u009bb","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+  bad_record bidi '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a‮b","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+}
+
+@test "hardening (supporting, proves no scenario): an empty record file is refused" {
+  bad_record empty '' 'top-level JSON values'
+}
+
+@test "hardening (supporting, proves no scenario): a record that is a JSON array is refused" {
+  bad_record array '[]' 'not a JSON object'
+}
+
+@test "hardening (supporting, proves no scenario): a record holding two JSON values is refused" {
+  bad_record two '{"schema":"onboarding/v1","harness_release":"v1","legacy":[]} {}' '2 top-level JSON values'
+}
+
+@test "hardening (supporting, proves no scenario): a record whose chosen_by carries a newline is refused and the diagnostic stays on one line" {
+  bad_record nl '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a\nb","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+  rec validate --repo "$TARGET"
+  [ "$(grep -c '^onboard-record:' <<<"$output")" -eq 1 ]
+  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 1 ]
+}
+
+@test "hardening (supporting, proves no scenario): a record whose rung is outside the vocabulary is refused" {
+  bad_record lax '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"lax","chosen_by":"a","chosen_at":"2026-01-02T03:04:05Z"}}' 'not in the vocabulary'
+}
+
+@test "hardening (supporting, proves no scenario): a record that is a symlink is refused and never followed" {
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[]}' >"${BATS_TEST_TMPDIR}/elsewhere.json"
+  ln -s "${BATS_TEST_TMPDIR}/elsewhere.json" "$(rec_file)"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'symlink' <<<"$output"
+  [ -L "$(rec_file)" ]
+  [ "$(cat "${BATS_TEST_TMPDIR}/elsewhere.json")" = '{"schema":"onboarding/v1","harness_release":"v1","legacy":[]}' ]
+}
+
+@test "hardening (supporting, proves no scenario): usage errors exit 2" {
+  mk_target
+  rec
+  [ "$status" -eq 2 ]
+  rec frobnicate
+  [ "$status" -eq 2 ]
+  rec set-rung --rung adopting
+  [ "$status" -eq 2 ]
+  rec set-rung --repo
+  [ "$status" -eq 2 ]
+  rec check --rung adopting
+  [ "$status" -eq 2 ]
+  rec show
+  [ "$status" -eq 2 ]
+  rec show --repo "$TARGET" --rung adopting
+  [ "$status" -eq 2 ]
+  rec rungs --repo "$TARGET"
+  [ "$status" -eq 2 ]
+  rec validate
+  [ "$status" -eq 2 ]
+  rec validate --repo "$TARGET" --file x
+  [ "$status" -eq 2 ]
+  rec show --repo "$TARGET" --bogus
+  [ "$status" -eq 2 ]
+  rec protects
+  [ "$status" -eq 2 ]
+  rec protects --gate-file "$TEMPLATE" --repo "$TARGET"
+  [ "$status" -eq 2 ]
+  rec show --repo "$TARGET" --gate-file "$TEMPLATE"
+  [ "$status" -eq 2 ]
+  [ ! -e "$TARGET/.claude/onboarding.json" ]
+}
+
+@test "hardening (supporting, proves no scenario): a target that is not a directory is refused" {
+  rec show --repo "${BATS_TEST_TMPDIR}/nowhere"
+  [ "$status" -eq 1 ]
+  rec set-rung --repo "${BATS_TEST_TMPDIR}/nowhere" --rung adopting
+  [ "$status" -eq 1 ]
+  rec check --repo "${BATS_TEST_TMPDIR}/nowhere" --rung adopting
+  [ "$status" -eq 1 ]
+}
+
+# ---------------------------------------------------------------------------
+# The validate-config.sh gate section for the record.
+# The section is CUT OUT of validate-config.sh and run in a fixture tree (the
+# seam the AB#663/AB#664 tests use), so each mutation below is judged by the
+# real section code and nothing else in the linter has to pass.
+# ---------------------------------------------------------------------------
+
+obr_seam_build() {
+  {
+    printf '%s\n' 'set -uo pipefail' 'fail=0'
+    CS_H="$SEAM_HEADER" CS_E="$SEAM_END" \
+      awk '$0 == ENVIRON["CS_H"] { on = 1 } on { print } on && $0 == ENVIRON["CS_E"] { on = 0 }' \
+      "${REPO_ROOT}/scripts/validate-config.sh"
+    # shellcheck disable=SC2016  # expanded by the seam, not here
+    printf '%s\n' 'echo "verdict: fail=$fail"'
+  } >"${BATS_TEST_TMPDIR}/obr-seam.sh"
+  grep -qxF "$SEAM_HEADER" "${BATS_TEST_TMPDIR}/obr-seam.sh" \
+    && grep -qxF "$SEAM_END" "${BATS_TEST_TMPDIR}/obr-seam.sh" \
+    || { echo "the onboarding-record section was not found in validate-config.sh" >&2; return 1; }
+}
+
+obr_fixture() {
+  FX="${BATS_TEST_TMPDIR}/fx"
+  rm -rf "$FX"
+  mkdir -p "$FX/scripts/onboard" "$FX/home/hooks" "$FX/templates" "$FX/.claude"
+  cp "$RECORD_SH" "$FX/scripts/onboard/record.sh"
+  cp "$RESOLVER_SH" "$FX/scripts/governance-profile.sh"
+  cp "${REPO_ROOT}/home/hooks/lib.sh" "$FX/home/hooks/lib.sh"
+  cp "${REPO_ROOT}/home/hooks/gate-tracked-edit.sh" "$FX/home/hooks/gate-tracked-edit.sh"
+  cp "${REPO_ROOT}/templates/gate.json.example" "$FX/templates/gate.json.example"
+}
+
+# obr_run — run the cut-out section in the fixture; sets status and output.
+obr_run() {
+  obr_seam_build || return 1
+  cd "$FX" || return 1
+  run bash "${BATS_TEST_TMPDIR}/obr-seam.sh"
+  cd "$BATS_TEST_DIRNAME" || return 1
+}
+
+# @falsifies section:Onboarding record is well-formed (.claude/onboarding.json, REQ-1034)
+@test "hardening (supporting, proves no scenario): the onboarding-record gate fails on a missing writer, a misjudging validator, a refused own record and an unprotected template" {
+  obr_fixture
+
+  # 1. Clean fixture: passes, and says what it judged.
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] \
+    && grep -q '^ok:   negative control — record.sh validate judged every built-in onboarding-record fixture correctly' <<<"$output" \
+    && grep -qxF 'ok:   templates/gate.json.example protects .claude/onboarding.json' <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+  if grep -q '^FAIL' <<<"$output"; then echo "$output" >&2; return 1; fi
+
+  # 2. record.sh missing.
+  rm "$FX/scripts/onboard/record.sh"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q '^FAIL: scripts/onboard/record.sh not found' <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+
+  # 3. A validator that accepts everything misjudges a built-in fixture.
+  obr_fixture
+  printf '%s\n' '#!/usr/bin/env bash' 'exit 0' >"$FX/scripts/onboard/record.sh"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q '^FAIL: negative control — record.sh validate' <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+  if grep -q '^ok:   negative control' <<<"$output"; then echo "$output" >&2; return 1; fi
+
+  # 3b. A validator that refuses every file misjudges a valid fixture.
+  # shellcheck disable=SC2016  # the stub's own expansions
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'for a in "$@"; do case "$a" in validate|--file) ;; *) echo "onboard-record: $a bad" >&2 ;; esac; done' \
+    'exit 1' >"$FX/scripts/onboard/record.sh"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q '^FAIL: negative control — record.sh validate misjudged the built-in onboarding-record fixture for a chosen rung (want accept, got refuse)' <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+
+  # 4. This repository's own record, when present and malformed, is refused.
+  obr_fixture
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"posture":"x"}' >"$FX/.claude/onboarding.json"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q '^FAIL: .claude/onboarding.json is refused by scripts/onboard/record.sh' <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+
+  # 5. A well-formed own record passes.
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[]}' >"$FX/.claude/onboarding.json"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] \
+    && grep -qxF 'ok:   .claude/onboarding.json is a well-formed onboarding/v1 record' <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+
+  # 6. A template that does not protect the record is refused.
+  rm "$FX/.claude/onboarding.json"
+  jq '.protected = ["src/**", ".claude/gate.json"]' "$FX/templates/gate.json.example" >"$FX/t.json"
+  mv "$FX/t.json" "$FX/templates/gate.json.example"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q "^FAIL: record.sh protects does not confirm that templates/gate.json.example covers '.claude/onboarding.json'" <<<"$output" \
+    && grep -q "declares no protected pattern covering '.claude/onboarding.json'" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+
+  # 7. Without the edit gate (or its library) the template cannot be judged: FAIL.
+  local gone
+  for gone in lib.sh gate-tracked-edit.sh; do
+    obr_fixture
+    rm "$FX/home/hooks/$gone"
+    obr_run
+    [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+      && grep -q "^FAIL: record.sh protects does not confirm" <<<"$output" \
+      && grep -q 'cannot judge' <<<"$output" \
+      || { echo "without $gone: $output" >&2; return 1; }
+  done
+}
+
+# ---------------------------------------------------------------------------
+# The edit gate decides whether the record may be written; the floor includes
+# what is committed at HEAD; the skill's proposal follows the enforced posture.
+# ---------------------------------------------------------------------------
+
+# committed_governed — a target whose governed gate.json (protecting the
+# record) and governed record are both committed, with no marker left behind.
+committed_governed() {
+  mk_target
+  onboard governed
+  [ "$status" -eq 0 ] || return 1
+  commit_all
+}
+
+DOCS="${REPO_ROOT}/docs/governance-profile.md"
+
+# gate_log_writable — whether a process here may write a gate evidence log
+# under $HOME. A sandbox can forbid that file name outright (this harness's own
+# does), and then the log assertions cannot run; everywhere else they do.
+gate_log_writable() {
+  mkdir -p "$HOME/.claude" && { : >>"$HOME/.claude/gate-log.jsonl"; } 2>/dev/null
+}
+
+@test "hardening (supporting, proves no scenario): an empty, a whitespace, a multi-value or another runner's marker is no marker — the edit gate's own predicate decides" {
+  committed_governed
+  declare_posture regulated
+  local before m; before="$(cksum <"$(rec_file)")"
+  for m in '' '   ' '{"id":""} {"id":"AB#1"}' '{"id":"AB#1","runner":"someone-else"}'; do
+    printf '%s' "$m" >"$TARGET/.claude/wi-context.json"
+    rec set-rung --repo "$TARGET" --rung regulated
+    [ "$status" -eq 1 ] || { echo "marker [$m]: exit $status: $output" >&2; return 1; }
+    grep -q 'refused by the edit gate' <<<"$output"
+    [ "$(cksum <"$(rec_file)")" = "$before" ]
+  done
+  grep -q 'already has a writer' <<<"$output"
+  # The runner's own marker is its grant.
+  printf '%s' '{"id":"AB#7","runner":"me"}' >"$TARGET/.claude/wi-context.json"
+  export RUNNER_ID=me
+  choose regulated
+  unset RUNNER_ID
+  [ "$status" -eq 0 ]
+  rung_is regulated
+}
+
+@test "hardening (supporting, proves no scenario): the edit gate's refusal of the record and the record's write are both in the gate's evidence log" {
+  # Skipped, and saying so, where the log cannot be written: a green run there
+  # has not checked the log.
+  gate_log_writable \
+    || skip "the gate evidence log under \$HOME cannot be written here (a sandbox forbids that file) — the evidence-log assertions did not run"
+  committed_governed
+  declare_posture regulated
+  printf '%s' '{"id":"AB#1","runner":"someone-else"}' >"$TARGET/.claude/wi-context.json"
+  rec set-rung --repo "$TARGET" --rung regulated
+  [ "$status" -eq 1 ]
+  grep -q '"event":"deny".*"hook":"gate-tracked-edit"' "$HOME/.claude/gate-log.jsonl"
+  printf '%s' '{"id":"AB#7","runner":"me"}' >"$TARGET/.claude/wi-context.json"
+  export RUNNER_ID=me
+  choose regulated
+  unset RUNNER_ID
+  [ "$status" -eq 0 ]
+  grep '"hook":"onboard-record"' "$HOME/.claude/gate-log.jsonl" \
+    | grep -q "rung 'regulated' (was 'governed').*work item: AB#7"
+}
+
+@test "hardening (supporting, proves no scenario): the first record of a just-written protecting gate.json needs the marker too — the edit gate exempts only writes made while no gate.json exists" {
+  mk_target
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'set-rung would be refused' <<<"$output"
+  declare_posture adopting
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'refused by the edit gate' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  mark
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  choose adopting
+  [ "$status" -eq 0 ]
+  rung_is adopting
+}
+
+@test "hardening (supporting, proves no scenario): check reports the refusals set-rung would add, and says 'already declared' when gate.json holds the rung" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'set-rung would be refused' <<<"$output"
+  mark
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  grep -qF "it is already declared in .claude/gate.json; record it with set-rung" <<<"$output"
+  ! grep -q 'declare it in' <<<"$output" || false
+  git -C "$TARGET" config user.name '   '
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'no git user.name' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): a user.name that is blank once stripped and trimmed is no chooser; one with spaces around it is recorded trimmed" {
+  mk_target "$(printf ' \342\200\213 \t ')"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'no git user.name' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  git -C "$TARGET" config user.name '  Ola Operator  '
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+}
+
+@test "hardening (supporting, proves no scenario): a record whose chosen_by is blank is refused" {
+  bad_record blank '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"   ","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+}
+
+@test "hardening (supporting, proves no scenario): a record whose chosen_by hides Unicode tag characters or a line separator is refused" {
+  bad_record tag '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"Kjell󠁁󠁂","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+  bad_record lsep '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a b","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+}
+
+@test "hardening (supporting, proves no scenario): tag characters in a user.name are stripped, and show never prints an invisible character in a path" {
+  mk_target "$(printf 'Ola\363\240\201\201\363\240\201\202 Operator')"
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+  TARGET="${BATS_TEST_TMPDIR}/t$(printf '\342\200\256')x"
+  mk_target
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  ! printf '%s' "$output" | LC_ALL=C grep -qF "$(printf '\342\200\256')" || false
+  [ "$(jq -r '.status' <<<"$output")" = "undecided" ]
+}
+
+@test "hardening (supporting, proves no scenario): a run killed by SIGPIPE leaves no lock behind" {
+  mk_target
+  put_record governed
+  # `true` reads nothing and exits at once, so the refusal's first line hits a
+  # closed pipe while the lock is held.
+  bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated 2>&1 | true
+  [ ! -e "$TARGET/.claude/.onboarding.json.lock" ]
+  ONBOARD_RECORD_LOCK_TRIES=1 rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+}
+
+@test "hardening (supporting, proves no scenario): a lock whose process is gone is broken; a live holder's is not; a lock holding anything else is refused" {
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock" dead
+  mkdir -p "$lk"
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead" || true
+  printf '%s\n' "$dead" >"$lk/pid"
+  export ONBOARD_RECORD_LOCK_TRIES=3
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+  [ ! -e "$lk" ]
+  mkdir "$lk"
+  printf '%s\n' "$$" >"$lk/pid"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'another onboarding holds' <<<"$output"
+  [ "$(cat "$lk/pid")" = "$$" ]
+  rm -rf "$lk"
+  mkdir "$lk"
+  : >"$lk/README"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'holds files this script never writes' <<<"$output"
+  [ -e "$lk/README" ]
+  unset ONBOARD_RECORD_LOCK_TRIES
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - deleting the record in the work tree does not lower the floor its committed version holds (exit 3, record and declaration unchanged)" {
+  committed_governed
+  # An uncommitted lowering of the declaration and deletion of the record.
+  declare_posture adopting
+  rm "$(rec_file)"
+  mark
+  local before posture; before="$(snapshot)"
+  posture="$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF "the rung 'governed' that the committed record (HEAD:.claude/onboarding.json) holds" <<<"$output"
+  grep -q 'Demotion and promotion' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  [ "$(snapshot)" = "$before" ]
+  [ "$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')" = "$posture" ]
+  [ "$(git -C "$TARGET" show HEAD:.claude/onboarding.json | jq -r '.governance.rung')" = "governed" ]
+}
+
+@test "hardening (supporting, proves no scenario): on an orphan branch with the record deleted, recording the lowered declaration still needs the marker" {
+  committed_governed
+  declare_posture adopting
+  rm "$(rec_file)"
+  git -C "$TARGET" checkout -q --orphan scratch
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'refused by the edit gate' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+}
+
+@test "hardening (supporting, proves no scenario): deleting a committed gate.json in the work tree lowers nothing — explicit, defaulted, or committed under another letter case" {
+  mk_target
+  put_gate '{"governance":"governed","protected":["src/**",".claude/gate.json"]}'
+  commit_all
+  rm "$TARGET/.claude/gate.json"
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+  grep -qF "the rung 'governed' that the committed .claude/gate.json (HEAD) declares" <<<"$output"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+  [ ! -e "$(rec_file)" ]
+
+  TARGET="${BATS_TEST_TMPDIR}/t-default"
+  mk_target
+  put_gate '{"protected":["src/**"]}'
+  commit_all
+  rm "$TARGET/.claude/gate.json"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF "the most-governed default 'regulated' that the committed .claude/gate.json (HEAD) resolves to" <<<"$output"
+
+  TARGET="${BATS_TEST_TMPDIR}/t-case"
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf '%s' '{"governance":"governed","protected":["src/**"]}' >"$TARGET/.claude/Gate.json"
+  commit_all
+  rm "$TARGET/.claude/Gate.json"
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 3 ]
+}
+
+@test "hardening (supporting, proves no scenario): a HEAD git cannot read, or a committed record or gate.json that does not validate, is a refusal, never a zero" {
+  local ref
+  mk_target
+  put_gate '{"governance":"governed","protected":["src/**"]}'
+  commit_all
+  rm "$TARGET/.claude/gate.json"
+  ref="$(git -C "$TARGET" symbolic-ref HEAD)"
+  printf 'garbage\n' >"$TARGET/.git/$ref"
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'HEAD of .* cannot be read' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  [ ! -e "$(rec_file)" ]
+
+  TARGET="${BATS_TEST_TMPDIR}/t-badrec"
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf '%s' '{"schema":"onboarding/v0","harness_release":"v1","legacy":[]}' >"$(rec_file)"
+  commit_all
+  rm "$(rec_file)"
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -qF 'the committed record (HEAD:.claude/onboarding.json) does not declare schema' <<<"$output"
+
+  TARGET="${BATS_TEST_TMPDIR}/t-badgate"
+  mk_target
+  put_gate '{not json'
+  commit_all
+  rm "$TARGET/.claude/gate.json"
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -qF 'the committed .claude/gate.json (HEAD) cannot be resolved' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a gate.json with a governance key but no protected path is ungated — ungated is not a lowering there, and no other rung is recorded for it" {
+  mk_target
+  put_gate '{"governance":"regulated","protected":[]}'
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.posture | [.gated, .declared_rung, .effective_rung, .effective_level, .source]' <<<"$output")" = '[false,"ungated","ungated","R0","none"]' ]
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ]
+  grep -q 'already declared' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung regulated
+  [ "$status" -eq 1 ]
+  grep -q 'declares no protected path' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+  rec show --repo "$TARGET"
+  [ "$(jq -r '.consistent' <<<"$output")" = "true" ]
+}
+
+@test "hardening (supporting, proves no scenario): a protected glob whose non-ASCII spelling folds onto the record protects it — the edit gate's fold-aware match decides" {
+  mk_target
+  put_gate "$(printf '{"governance":"adopting","protected":[".claude/gate.json",".claude/onboarding.j\305\277on"]}')"
+  commit_all
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'refused by the edit gate' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  rec protects --gate-file "$TARGET/.claude/gate.json"
+  [ "$status" -eq 0 ]
+  mark
+  choose adopting
+  [ "$status" -eq 0 ]
+  rung_is adopting
+}
+
+@test "hardening (supporting, proves no scenario): a symlinked gate.json is refused by every subcommand — the floor never comes from a file outside the repository" {
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf '%s' '{"governance":"regulated","protected":["src/**"]}' >"${BATS_TEST_TMPDIR}/outside-gate.json"
+  ln -s "${BATS_TEST_TMPDIR}/outside-gate.json" "$TARGET/.claude/gate.json"
+  local c
+  for c in check set-rung; do
+    rec "$c" --repo "$TARGET" --rung regulated
+    [ "$status" -eq 1 ]
+    grep -q 'gate.json is a symlink' <<<"$output"
+  done
+  rec show --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  rec protects --gate-file "$TARGET/.claude/gate.json"
+  [ "$status" -eq 1 ]
+  grep -q 'symlink' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): --help prints the whole Exit paragraph" {
+  rec --help
+  [ "$status" -eq 0 ]
+  grep -q '^Usage:' <<<"$output"
+  grep -q '2 usage; 3 refused: the choice would' <<<"$output"
+  grep -q '^lower the rung\.$' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): the skill proposes the rung a gated repository already enforces, and says why" {
+  sentence 'A gated `gate\.json` without a `governance` key\*\* \(`posture\.source: "default-most-governed"`\)\. The resolver already enforces `regulated` there by default, so propose `regulated`, say so, and STOP for the Operator.s answer'
+  sentence 'going lower is a reviewed work item \(AB#745\), not an onboarding answer'
+  sentence 'This narrows REQ-1034'
+}
+
+@test "hardening (supporting, proves no scenario): the declare step protects the record in an existing gate.json too" {
+  sentence 'Where `gate\.json` already exists and does not yet list `\.claude/onboarding\.json` in `protected`, add it in the same tracked edit'
+}
+
+@test "hardening (supporting, proves no scenario): nobody is told to hand-edit the record — a demotion removes it, and a stale record is refreshed only on the Operator's own choice" {
+  ! cat "$SKILL" "$DOCS" | tr "\n" " " | tr -s " " | grep -qiE "edits? the record (by hand|in the same)" || false
+  sentence 'the work item that lowers the declaration removes the record in the same reviewed change'
+  sentence 'only when the Operator, shown the stale record, chooses that rung'
+  tr "\n" " " <"$DOCS" | tr -s " " | grep -q "removes the record in the same reviewed change"
+}
+
+@test "hardening (supporting, proves no scenario): the marker is stated as a process guard the runner can satisfy, not a boundary" {
+  ! grep -qF 'exactly as an edit-tool write would' "$RECORD_SH" "$SKILL" "$DOCS" || false
+  grep -q 'PROCESS GUARD, NOT A BOUNDARY' "$RECORD_SH"
+  sentence 'The marker is a process guard the runner can satisfy, not a boundary'
+  tr "\n" " " <"$DOCS" | tr -s " " | grep -q "process guard the runner can satisfy, not a boundary"
+}
+
+# ---------------------------------------------------------------------------
+# Review round 3: the edit gate's answer is read strictly; .claude is a plain
+# directory of the repository, now and at HEAD; committed names are exact; the
+# character set does not depend on jq's Unicode tables; the lock break has one
+# winner; the skill says where the marker's id comes from.
+# ---------------------------------------------------------------------------
+
+# broken_gate — the fixture's edit gate with a syntax error on its second line:
+# bash exits 2 on it, the same status as a deny.
+broken_gate() {
+  local g="$FX/home/hooks/gate-tracked-edit.sh"
+  { sed -n '1p' "$g"; printf 'fi\n'; sed '1d' "$g"; } >"$g.broken"
+  mv "$g.broken" "$g"
+}
+
+@test "hardening (supporting, proves no scenario): an edit gate that exits 2 without its BLOCKED: line has crashed, not refused — protects does not report protection, check and set-rung cannot ask it" {
+  obr_fixture
+  broken_gate
+  run bash "$FX/home/hooks/gate-tracked-edit.sh" </dev/null
+  [ "$status" -eq 2 ]
+  ! grep -q '^BLOCKED:' <<<"$output" || false
+  local fx_rec="$FX/scripts/onboard/record.sh"
+  run bash "$fx_rec" protects --gate-file "$TEMPLATE"
+  [ "$status" -eq 1 ]
+  grep -q 'without its BLOCKED: line' <<<"$output"
+  grep -q 'cannot judge' <<<"$output"
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  run bash "$fx_rec" check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'without its BLOCKED: line' <<<"$output"
+  run bash "$fx_rec" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'without its BLOCKED: line' <<<"$output"
+  grep -q 'whether the record may be written is unknown' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  # The template check of validate-config.sh fails with it.
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q "^FAIL: record.sh protects does not confirm" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a gate.json the edit gate cannot parse is no allowance — the gate fails open on it, so check and set-rung refuse" {
+  mk_target
+  put_gate '{"protected":"x"}'
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'allows every write it cannot parse' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'allows every write it cannot parse' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): check's dry run sees the user's global git configuration — where only safe.directory lets git in, check refuses what set-rung refuses" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # git's ownership check, forced: the repository reads as another user's, and
+  # only the global safe.directory lets git into it.
+  unset GIT_CONFIG_GLOBAL
+  printf '[safe]\n\tdirectory = *\n' >"$HOME/.gitconfig"
+  export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+  if HOME="${BATS_TEST_TMPDIR}/nohome" git -C "$TARGET" rev-parse --show-toplevel >/dev/null 2>&1; then
+    skip "this git does not honour GIT_TEST_ASSUME_DIFFERENT_OWNER — the ownership divergence cannot be staged"
+  fi
+  git -C "$TARGET" rev-parse --show-toplevel >/dev/null
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'set-rung would be refused' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -q 'refused by the edit gate' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  mark
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  choose adopting
+  [ "$status" -eq 0 ]
+  rung_is adopting
+}
+
+@test "hardening (supporting, proves no scenario): a .claude that is a repository of its own — planted git init, or a .git file — is refused; the edit gate would look for its gate.json inside it" {
+  committed_governed
+  declare_posture regulated
+  local before; before="$(cksum <"$(rec_file)")"
+  git init -q "$TARGET/.claude"
+  local c
+  for c in check set-rung; do
+    rec "$c" --repo "$TARGET" --rung regulated
+    [ "$status" -eq 1 ] || { echo "$c: exit $status: $output" >&2; return 1; }
+    grep -q 'holds a .git of its own' <<<"$output"
+  done
+  [ "$(cksum <"$(rec_file)")" = "$before" ]
+  rm -rf "$TARGET/.claude/.git"
+  printf 'gitdir: %s\n' "${BATS_TEST_TMPDIR}/elsewhere.git" >"$TARGET/.claude/.git"
+  rec set-rung --repo "$TARGET" --rung regulated
+  [ "$status" -eq 1 ]
+  grep -q 'holds a .git of its own' <<<"$output"
+  [ "$(cksum <"$(rec_file)")" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): a .claude committed as a submodule (a gitlink) at HEAD is refused, never skipped — the floor is not judged without it" {
+  mk_target
+  git -C "$TARGET" -c user.email=o@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m init
+  git -C "$TARGET" update-index --add --cacheinfo "160000,$(git -C "$TARGET" rev-parse HEAD),.claude"
+  git -C "$TARGET" -c user.email=o@example.invalid -c commit.gpgsign=false commit -qm submodule
+  [ "$(git -C "$TARGET" ls-tree HEAD .claude | cut -d' ' -f1)" = "160000" ]
+  # The work tree's .claude is a plain directory declaring a lower rung that
+  # does not protect the record.
+  put_gate '{"governance":"adopting","protected":[".claude/gate.json"]}'
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -qF 'the committed .claude (HEAD) is not a directory (mode 160000)' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): committed names are matched exactly but for ASCII case — non-ASCII files at the root or in .claude are not a record or a gate.json" {
+  mk_target
+  mkdir -p "$TARGET/文档" "$TARGET/.claude"
+  printf '{}' >"$TARGET/文档/配置.json"
+  printf '{}' >"$TARGET/.claude/設定.json"
+  commit_all
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ]
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+}
+
+@test "hardening (supporting, proves no scenario): a chosen_by with an emoji's variation selector, or a character newer than this jq's Unicode tables, is a valid record" {
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"Ola ❤️","chosen_at":"2026-01-02T03:04:05Z"}}' >"${BATS_TEST_TMPDIR}/vs.json"
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"Ola 🫨","chosen_at":"2026-01-02T03:04:05Z"}}' >"${BATS_TEST_TMPDIR}/new.json"
+  rec validate --file "${BATS_TEST_TMPDIR}/vs.json" --file "${BATS_TEST_TMPDIR}/new.json"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -z "$output" ]
+  mk_target "$(printf 'Ola \342\235\244\357\270\217')"
+  choose ungated
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "$(printf 'Ola \342\235\244\357\270\217')" ]
+}
+
+@test "hardening (supporting, proves no scenario): a chosen_by of variation selectors only is blank; a noncharacter or a private-use character is refused" {
+  bad_record vsonly '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"️ ︎","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+  bad_record nonchar '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"a﷐b","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+  bad_record privuse '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"ab","chosen_at":"2026-01-02T03:04:05Z"}}' 'chosen_by'
+  TARGET="${BATS_TEST_TMPDIR}/t-vs"
+  mk_target "$(printf '\357\270\217 \357\270\216')"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'no git user.name' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): an empty lock directory older than a moment is a holder killed before it wrote its PID — broken, and the record written" {
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock"
+  mkdir -p "$lk"
+  touch -t 200001010000 "$lk"
+  ONBOARD_RECORD_LOCK_TRIES=3 choose ungated
+  [ "$status" -eq 0 ]
+  grep -q 'broke a stale lock' <<<"$output"
+  rung_is ungated
+  [ "$(ls -A "$TARGET/.claude")" = "onboarding.json" ]
+}
+
+@test "hardening (supporting, proves no scenario): several waiters on a dead holder's lock — exactly one breaks it, and no lock or moved-aside lock is left" {
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock" dead i n pids=()
+  mkdir -p "$lk"
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead" || true
+  printf '%s\n' "$dead" >"$lk/pid"
+  for i in 1 2 3 4 5 6; do
+    bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated >"${BATS_TEST_TMPDIR}/w$i.out" 2>&1 &
+    pids+=("$!")
+  done
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || true
+  done
+  n="$(cat "${BATS_TEST_TMPDIR}"/w*.out | grep -c 'broke a stale lock' || true)"
+  [ "$n" -eq 1 ] || { cat "${BATS_TEST_TMPDIR}"/w*.out >&2; return 1; }
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.governance.rung' "$(rec_file)")" = ungated ]
+  [ "$(ls -A "$TARGET/.claude")" = "onboarding.json" ] \
+    || { ls -lA "$TARGET/.claude" >&2; cat "${BATS_TEST_TMPDIR}"/w*.out >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): the skill says where the onboarding work item's id comes from before the marker is written — step 3's mode, settled first" {
+  sentence '\*\*Where that id comes from:\*\* the onboarding.s own work item, in the tracking mode step 3 declares\. So for any rung but `ungated`, settle step 3.s mode question with the Operator first, before `check`'
+  sentence 'In `board` mode the id is the board item that tracks this onboarding; in `file` mode it is the onboarding.s entry in `docs/exec-plan\.md`'
+  sentence 'If the Operator has no durable id to give, STOP: a gated rung is not declared without one'
+  # Step 3 does not ask a second time.
+  awk '/^## 3\. /{f=1} f&&/^## 4\. /{exit} f' "$SKILL" | tr '\n' ' ' | tr -s ' ' \
+    | grep -qF 'If step 2 declared a gated rung, the mode was settled there, before the marker was written'
+}
+
+@test "hardening (supporting, proves no scenario): a commit at HEAD is not called a review — the floor follows what is committed" {
+  ! cat "$RECORD_SH" "$SKILL" "$DOCS" | tr '\n#' '  ' | tr -s ' ' | grep -qE 'until a reviewed change commits|That commit is a reviewed change' || false
+  grep -q 'The floor follows' "$RECORD_SH"
+  sentence 'The floor follows what is committed at HEAD, not what was reviewed'
+  tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -q 'The floor follows what is committed at HEAD'
+}

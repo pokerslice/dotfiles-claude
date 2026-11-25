@@ -1,0 +1,1293 @@
+#!/usr/bin/env bash
+# record.sh — the onboarding record of a target repository (REQ-1034, AB#1042).
+#
+# THE PROBLEM. Onboarding used to copy `"governance": "adopting"` out of the
+# gate.json template unless somebody asked for more. The rung a repository runs
+# on was therefore whatever the template said, nobody could later tell whether
+# an Operator had ever chosen it, and onboarding the same repository again could
+# quietly hand it a different rung. REQ-1034 makes the rung a CHOICE the
+# Operator makes with every rung's consequences in front of them, and makes
+# that choice a record: which rung, who chose it, and when.
+#
+# THE RECORD. `.claude/onboarding.json` in the TARGET repository:
+#   {
+#     "schema":          "onboarding/v1",
+#     "harness_release": "<git describe --tags --always of this harness>",
+#     "governance":      { "rung": "<ungated|profile>",
+#                          "chosen_by": "<the target repo's git user.name>",
+#                          "chosen_at": "<UTC, YYYY-MM-DDThh:mm:ssZ>" },
+#     "legacy":          [ ... ]
+#   }
+# `governance` is ABSENT until the Operator has chosen: an absent key is how the
+# record says "undecided", and `show` reports exactly that. `legacy` is kept as
+# it is found; filling it is a later Story's. No other key is accepted.
+#
+# `chosen_by` and `chosen_at` are SELF-ASSERTED LABELS, not proof. `chosen_by`
+# is whatever git reports as user.name in the target repository — any scope,
+# including the environment — and nothing here can tell an Operator who answered
+# from an agent that ran this script unprompted. The record is a protected path
+# reviewed with the declaration; that review, not the label, is the assurance.
+#
+# ORDER: CHECK -> DECLARE -> RECORD. The onboarding step (home/skills/
+# onboard-project/SKILL.md § 2) runs `check`, then writes the declaration
+# (gate.json, or none for `ungated`), then runs `set-rung`. `set-rung` refuses a
+# rung the declaration does not already hold, so a declaration that is refused,
+# blocked or abandoned never leaves a record running ahead of the posture.
+# `check` also reports the refusals `set-rung` would add later (no git
+# user.name, no usable work-item marker), so a declaration is not written ahead
+# of a record that cannot follow it.
+#
+# The rules live here and not in skill prose:
+#   * The rung must be in the resolver's vocabulary — `ungated` (R0, a repo
+#     that declares no protected paths) or a profile scripts/governance-profile.sh
+#     lists. The vocabulary is read from the resolver (`--with-vocabulary`),
+#     never retyped here: a second copy stays green after the original changes
+#     (AB#535).
+#   * THE FLOOR is the highest of four levels: the recorded rung and what
+#     gate.json enforces, each read in the WORK TREE and as COMMITTED AT HEAD.
+#     What a gate.json enforces is its explicit `governance` profile when it
+#     declares protected paths; the resolver's most-governed default when it
+#     declares protected paths but no profile; and R0 when it declares no
+#     protected path (the edit gate is then off, whatever `governance` says).
+#     The committed versions are judged by the same validators as the working
+#     ones, and one that cannot be judged — or a HEAD git cannot read — is a
+#     refusal, never a zero: an uncommitted deletion or lowering of either file
+#     does not lower the floor until a lowering is committed. The floor follows
+#     whatever is committed at HEAD — of the branch checked out, by whoever
+#     committed it; that the commit was reviewed is the process's to ensure,
+#     not something this script can see (R32). A rung below
+#     the floor is refused (exit 3) BEFORE anything else is decided — including
+#     "already recorded, unchanged" — so a record that fell behind a later
+#     promotion cannot be used to re-declare the lower rung. Lowering a rung is
+#     a tracked work item editing the self-protected gate.json under review
+#     (docs/governance-profile.md § Demotion and promotion), never an answer to
+#     an onboarding question.
+#     DEFERRED: AB#1055 (CR-23/SR-18 deleted-record-launders-lowering) — an
+#     orphan or detached HEAD carrying the work-tree changes lowers the floor
+#     with only the marker in the way.
+#   * A DEFAULT IS NOT A CHOICE, BUT IT IS WHAT IS ENFORCED. A gated gate.json
+#     without a `governance` key resolves to the most-governed profile, and
+#     that is the posture its edits run under today. A rung below it is refused
+#     (exit 3), naming the effective default. Once a lower profile is declared
+#     and committed (by the tracked work item the lowering rule requires), that
+#     declaration is the floor, and the rung it declares is recorded like any
+#     other.
+#   * Choosing the rung already recorded changes nothing: no rewrite, no new
+#     timestamp. Onboarding again never changes a rung silently.
+#   * THE WORK-ITEM MARKER. Whether the record may be written is asked of the
+#     edit gate itself (home/hooks/gate-tracked-edit.sh, run as a subprocess on
+#     a would-be Write of the record), so its whole predicate applies with no
+#     copy here: the protected-path match, fold-aware for non-ASCII names; the
+#     marker read as its FIRST JSON value, an object with a non-empty string
+#     `id`; the one-writer `runner` rule; and its only bootstrap — writes made
+#     while no gate.json exists at all. Stricter than the edit gate, a marker
+#     that is a symlink is refused, and CLAUDE_GATE_OVERRIDE is not honoured.
+#     Every record written is logged to the gate's evidence log
+#     (hook_log_event).
+#     DEFERRED: AB#1055 (R29/CR-26 evidence-log-claim-overstated) — that log
+#     write is best-effort, after the rename.
+#     This is a PROCESS GUARD, NOT A BOUNDARY: this script
+#     runs through Bash, where writing the marker is neither gated nor logged,
+#     so whoever runs it can satisfy the guard. It keeps a careful agent on the
+#     tracked path; review of the change is the control.
+#   * A first record — none in the work tree and none at HEAD — can lower
+#     nothing that is enforced, because the floor above includes both
+#     gate.json versions; what it cannot restore is a floor that only a record
+#     deleted and committed away used to hold. That takes a commit; whether it
+#     was reviewed is not something this script can see.
+#     DEFERRED: AB#1055 (R31 unborn-head-floor) — an unborn HEAD (a fresh
+#     orphan branch included) has no committed floor at all.
+#   * `chosen_by` is the target repository's git user.name, stripped of
+#     invisible characters and trimmed. With none left the choice is refused.
+#
+# WHAT THIS SCRIPT TRUSTS. The record, the target's gate.json and the marker are
+# UNTRUSTED input: they are tracked in a repository someone else can write to,
+# and the recorded rung decides what a later onboarding may lower. So:
+#   * --repo must be the repository's git toplevel, and its `.claude` must be a
+#     real directory inside it — never a symlink, never a path that leaves the
+#     repository, never a repository of its own (a nested `git init`, a
+#     submodule, a planted .git), and committed at HEAD as a directory, never
+#     a gitlink — and its gate.json is never a symlink either, so the record
+#     and the declaration are read and written where the edit gate looks and
+#     the floor never depends on a file outside the repository's review;
+#   * the record must read the way it parses (one JSON object, no duplicate key
+#     — jq keeps the last occurrence while a reviewer sees the first), and it is
+#     never followed through a symlink;
+#   * the record is written to a temporary file in the same `.claude` directory
+#     and renamed over the old one (atomic), under a lock directory that holds
+#     the writer's PID: a lock whose process is gone, or an empty one more than
+#     a moment old, is broken by moving it aside (one rename, so one waiter
+#     wins) and checking what was moved; a lock that holds anything else is
+#     refused; the lock is released on HUP, INT, PIPE and TERM as well as on
+#     exit, and only by the process whose PID it holds;
+#   * every untrusted value echoed into a diagnostic is stripped of every
+#     control and format character (tag characters included), the line and
+#     paragraph separators, private-use characters, noncharacters and the
+#     Hangul fillers — each listed by code point (JQ_DEFS below), never by a
+#     Unicode property whose extent depends on the jq at hand — and bounded in
+#     length by character; the record's validator rejects the same characters;
+#   * the edit gate's answer is read strictly: a deny is an exit 2 with its
+#     `BLOCKED:` line, and an allow is an exit 0 only once this script has
+#     established what the gate needs to judge (jq, the repository's toplevel
+#     as the gate will find it, a gate.json it can parse); anything else means
+#     the gate could not be asked, and is a refusal.
+#
+# NOT DONE HERE. This script never edits gate.json: declaring the posture there
+# is the onboarding step's, between `check` and `set-rung`.
+#
+# Usage:
+#   record.sh check --repo <dir> --rung <ungated|profile>
+#       Judge a choice BEFORE it is declared. Writes nothing. Prints one line;
+#       refuses what set-rung would refuse (floor, chooser, marker).
+#   record.sh set-rung --repo <dir> --rung <ungated|profile>
+#       Record the Operator's choice, once the declaration holds it.
+#   record.sh show --repo <dir>
+#       Print the record and the declared posture as JSON: "status"
+#       ("recorded"|"undecided"), "file", "present", when recorded "rung",
+#       "chosen_by", "chosen_at", "harness_release" whenever a record exists,
+#       "posture" (what the working gate.json declares and what it enforces)
+#       and "consistent" (true when the recorded rung is the declared one,
+#       false when not, null when undecided).
+#   record.sh validate (--repo <dir> | --file <path> [--file <path> ...])
+#       Validate records' shape, several in one run. Silent + exit 0 when all are
+#       valid; one `onboard-record: <path> <reason>` line on stderr per refused
+#       file + exit 1 otherwise (scripts/validate-config.sh calls this).
+#   record.sh protects --gate-file <path>
+#       Exit 0 when that gate.json protects .claude/onboarding.json, judged by
+#       the edit gate itself in a scratch repository; exit 1, with the reason,
+#       when it does not or cannot be judged.
+#   record.sh rungs
+#       Print the rung vocabulary, lowest first, one `<rung>\t<R-level>` line each.
+#
+# Exit: 0 ok; 1 refused (invalid record, unknown rung, no chooser, an unreadable
+# declaration or HEAD, a declaration that does not hold the rung yet, the edit
+# gate refusing the write, a held lock); 2 usage; 3 refused: the choice would
+# lower the rung.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+HARNESS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+RESOLVER="$HARNESS_ROOT/scripts/governance-profile.sh"
+HOOK_LIB="$HARNESS_ROOT/home/hooks/lib.sh"
+EDIT_GATE="$HARNESS_ROOT/home/hooks/gate-tracked-edit.sh"
+RECORD_SCHEMA="onboarding/v1"
+RECORD_REL=".claude/onboarding.json"
+UNGATED="ungated"
+TAB="$(printf '\t')"
+
+# Characters never let through into a diagnostic or a recorded name, listed
+# CODE POINT BY CODE POINT rather than by Unicode property (\p{...}), so that
+# whether a record is valid never depends on which Unicode version the jq at
+# hand was built with — a property class grows with every version, and a record
+# one machine accepts must not be refused on another (R27/CR-24):
+#   * every control: C0, DEL, C1 including the 8-bit CSI (the whole of Cc, which
+#     is closed);
+#   * every format character of Unicode 15.1 (Cf): soft hyphen, the Arabic and
+#     Syriac number signs, zero-width and bidirectional marks, embeddings,
+#     overrides and isolates, invisible operators, BOM, interlinear annotation,
+#     Egyptian, shorthand and musical format controls, and the whole TAG block
+#     (U+E0000-E007F), which spells hidden text;
+#   * the line and paragraph separators (U+2028, U+2029);
+#   * every private-use code point (the BMP area and planes 15-16, whose ranges
+#     are fixed) and every noncharacter (U+FDD0-FDEF and U+xFFFE/xFFFF of each
+#     plane, also fixed) — neither renders as anything a reviewer can read;
+#   * the Hangul fillers, which render as nothing.
+# Unassigned code points are NOT refused (that set shrinks with every Unicode
+# version: a newer emoji would be valid on one machine and refused on another).
+# Variation selectors are not refused either: they shape the character before
+# them (U+FE0F in "❤️") and a name that carries one is a normal name. A name
+# made of nothing else is `blank`, below. One jq definition, used by the
+# sanitizers and by the record's validator alike. `blank`: nothing but
+# whitespace, separators and variation selectors (also listed, not a class).
+# DEFERRED: AB#1055 (R26 invisible-set-incomplete) — a name of other invisible
+# characters only (e.g. U+2800, U+034F, U+17B4) is not blank yet.
+# DEFERRED: AB#1055 (SR-20 incomplete-invisible-character-filter) — U+034F,
+# U+17B4/17B5, U+180B-180D and U+2800 still pass the filter.
+# DEFERRED: AB#1055 (SR-22/CR-29/R33 incomplete-invisible-character-filter)
+# DEFERRED: AB#1055 (R39 invisible-ranges-unpinned)
+JQ_DEFS='def unsafe_re: "[\u0000-\u001f\u007f-\u009f­؀-؅؜۝܏࢐࢑࣢ᅟᅠ᠎​-‏ -‮⁠-⁯ㅤ-﷐-﷯﻿ﾠ￹-￻￾￿𑂽𑃍𓐰-𓐿𛲠-𛲣𝅳-𝅺󠀀-󠁿🿾-🿿𯿾-𯿿𿿾-𿿿񏿾-񏿿񟿾-񟿿񯿾-񯿿񿿾-񿿿򏿾-򏿿򟿾-򟿿򯿾-򯿿򿿾-򿿿󏿾-󏿿󟿾-󟿿󯿾-󯿿󰀀-􏿿]";
+def vs_re: "[︀-️󠄀-󠇯]";
+def ws_re: "[\t\n\u000b\f\r \u0085   -     　]";
+def blank: gsub(vs_re; "") | test("\\A" + ws_re + "*\\z");
+def trimmed: sub("\\A" + ws_re + "+"; "") | sub(ws_re + "+\\z"; "");'
+
+say() { printf 'onboard-record: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177')" >&2; }
+refuse() { say "$1"; exit 1; }
+usage_error() { say "$1"; exit 2; }
+
+command -v jq >/dev/null 2>&1 || refuse "jq is not on PATH — the record cannot be read or written"
+
+# ---------------------------------------------------------------------------
+# Cleanup, for every subcommand: the scratch directory, the temporary record,
+# the lock. Signals are turned into exits so the EXIT trap runs for them too —
+# a run killed by SIGPIPE (`record.sh ... | head -1`) must not leave its lock.
+# ---------------------------------------------------------------------------
+created_claude=0; locked=0; tmp=""; lock=""; scratch=""; claude=""
+cleanup() {
+  [ -z "$tmp" ] || rm -f "$tmp"
+  # Only a lock that still holds this process's PID is this process's to
+  # remove: one moved aside and replaced meanwhile belongs to another run.
+  if [ "$locked" -eq 1 ] && lock_kept; then
+    rm -f "$lock/pid" 2>/dev/null || true
+    rmdir "$lock" 2>/dev/null || true
+  fi
+  [ "$created_claude" -eq 0 ] || rmdir "$claude" 2>/dev/null || true
+  [ -z "$scratch" ] || rm -rf "$scratch"
+}
+# A signal trap cleans up itself rather than relying on `exit` to run the EXIT
+# trap: bash 5 does not run the EXIT trap for an `exit` made from a SIGPIPE
+# trap (bash 3.2 does), and that is exactly the `| head -1` case.
+on_signal() { trap - EXIT; cleanup; exit "$1"; }
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 141' PIPE
+trap 'on_signal 143' TERM
+
+# clean <string> [max] — the string with every unsafe character removed; when
+# max > 0, bounded to max CHARACTERS (never a cut through a multi-byte one),
+# a cut marked so it cannot pass for the whole. Paths this script was given
+# are cleaned unbounded, so a command it suggests stays runnable.
+clean() {
+  printf '%s' "$1" | jq -Rrs --argjson max "${2:-0}" "$JQ_DEFS"'
+    gsub(unsafe_re; "") | if $max > 0 and length > $max then .[:$max] + "..." else . end'
+}
+# san <string> — an UNTRUSTED value made safe for a diagnostic.
+san() { clean "$1" 80; }
+
+# _git_clean — git against exactly one repository: the variables that would
+# point git at another repository, work tree, index or object store are removed
+# first, so an inherited GIT_DIR cannot make the record name another repo's
+# release or another repo's user. (Configuration injected through the
+# environment is NOT removed — a sandbox may depend on it — which is one more
+# reason chosen_by is a label.)
+_git_clean() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+      -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE \
+      git "$@"
+}
+
+# harness_release — the release of the harness this script ships in; `unknown`
+# when it cannot be read or is not well-formed (the same rule the feedback
+# port applies to the version it reports).
+harness_release() {
+  local v re='^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+  v="$(_git_clean -C "$HARNESS_ROOT" describe --tags --always 2>/dev/null || true)"
+  [[ "$v" =~ $re ]] || v="unknown"
+  printf '%s' "$v"
+}
+
+# need_hook_lib — the edit gate's helper library, sourced once (its own name
+# matching, and its evidence log). A missing or broken library is a refusal:
+# without it the edit gate itself cannot judge anything, and fails open.
+# DEFERRED: AB#1055 (R37/CR-36 dead-hook-requirement)
+need_hook_lib() {
+  if ! declare -F hook_maybe_same_name >/dev/null 2>&1; then
+    [ -f "$HOOK_LIB" ] || refuse "the edit gate's library ($(clean "$HOOK_LIB")) is missing — nothing can be judged as the edit gate judges it"
+    # shellcheck source=/dev/null
+    . "$HOOK_LIB" || refuse "the edit gate's library ($(clean "$HOOK_LIB")) cannot be loaded"
+  fi
+  local fn
+  for fn in hook_maybe_same_name hook_log_event; do
+    declare -F "$fn" >/dev/null 2>&1 || refuse "the edit gate's library ($(clean "$HOOK_LIB")) has no $fn"
+  done
+}
+
+# scratch_dir — a private scratch directory (created on first use, removed on
+# exit) for the committed versions read out of HEAD and for the scratch
+# repositories the edit gate is asked about. Never inside the target.
+scratch_dir() {
+  if [ -z "$scratch" ]; then
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/onboard-record.XXXXXX" 2>/dev/null)" \
+      || { scratch=""; refuse "cannot create a scratch directory in ${TMPDIR:-/tmp} — nothing was judged"; }
+    scratch="$(cd "$scratch" && pwd -P)"
+  fi
+}
+
+# load_vocabulary — set VOCAB to `<rung>\t<level>` lines, LOWEST first:
+# `ungated` (0), then every profile the resolver knows, by its R-level, and
+# LEVELS_JSON to the same as {"<rung>": level}. Read from the resolver; a
+# resolver that answers nothing, or answers something malformed, is a refusal,
+# never an empty vocabulary that would let any rung — or none — through. Called
+# ONCE, in the main shell (never inside a $(...), where both the refusal and the
+# cached value would be lost), before anything reads the vocabulary.
+VOCAB=""
+LEVELS_JSON=""
+load_vocabulary() {
+  local out rows
+  [ -f "$RESOLVER" ] || refuse "the governance resolver is missing ($(clean "$RESOLVER")) — the rung vocabulary cannot be read"
+  # Only the vocabulary is wanted, so resolve a gate file that cannot exist:
+  # nothing can be created below /dev/null, so no repository is read and no
+  # temporary file is needed.
+  if ! out="$(bash "$RESOLVER" --with-vocabulary --gate-file /dev/null/absent-gate.json 2>/dev/null)"; then
+    refuse "the governance resolver failed — the rung vocabulary cannot be read"
+  fi
+  # Every profile must be well-formed; one that is not makes the whole answer
+  # unusable rather than silently shrinking the vocabulary.
+  if ! rows="$(printf '%s' "$out" | jq -r '
+        .vocabulary.profiles
+        | if type == "array" and length > 0
+             and all(.[]; (.name | type == "string") and (.name | test("\\A[a-z][a-z0-9-]{0,31}\\z"))
+                          and (.rung | type == "string") and (.rung | test("\\AR[1-9]\\z")))
+          then .[] | "\(.name)\t\(.rung | ltrimstr("R"))"
+          else error("malformed vocabulary") end' 2>/dev/null)" || [ -z "$rows" ]; then
+    refuse "the governance resolver returned no usable profile vocabulary"
+  fi
+  if printf '%s\n' "$rows" | cut -f1 | grep -qx "$UNGATED"; then
+    refuse "the governance resolver names a profile '$UNGATED', which collides with rung R0"
+  fi
+  VOCAB="$(printf '%s\t0\n%s\n' "$UNGATED" "$rows" | sort -t "$TAB" -k2,2n)"
+  LEVELS_JSON="$(printf '%s\n' "$VOCAB" | jq -R -s -c '
+    split("\n") | map(select(length > 0) | split("\t") | {(.[0]): (.[1] | tonumber)}) | add')"
+}
+
+rung_vocabulary() { printf '%s\n' "$VOCAB"; }
+
+# rung_level <rung> — the rung's level; returns 1 when it is not in the vocabulary.
+rung_level() {
+  # A plain loop over the lines rather than a here-document or here-string:
+  # bash 3.2 backs both with a temp file, which a sandboxed run may not create.
+  # The lines hold only names and digits the loader validated, so the unquoted
+  # split cannot glob.
+  local line IFS='
+'
+  for line in $VOCAB; do
+    if [ "${line%%"$TAB"*}" = "$1" ]; then printf '%s' "${line#*"$TAB"}"; return 0; fi
+  done
+  return 1
+}
+
+rung_list_text() {
+  rung_vocabulary | cut -f1 | tr '\n' ' ' | sed 's/ $//; s/ /, /g'
+}
+
+# record_problems <file> — the SINGLE predicate for "is this a well-formed
+# onboarding/v1 record". Prints one reason and returns 1 when it is not;
+# silent, return 0 when it is. Every jq pattern is anchored with \A...\z: jq's
+# `$` also matches before a final newline, so "…Z\n" would otherwise pass.
+record_problems() {
+  local f="$1" n dup why
+  if [ -L "$f" ]; then printf '%s' "is a symlink — a record is never read through one"; return 1; fi
+  if [ ! -f "$f" ]; then printf '%s' "is not a regular file"; return 1; fi
+  if [ ! -r "$f" ]; then printf '%s' "is not readable"; return 1; fi
+  if ! n="$(jq -s 'length' "$f" 2>/dev/null)"; then printf '%s' "is not valid JSON"; return 1; fi
+  if [ "$n" -ne 1 ]; then printf '%s' "holds $n top-level JSON values, not exactly one"; return 1; fi
+  if ! jq -e 'type == "object"' "$f" >/dev/null 2>&1; then printf '%s' "is not a JSON object"; return 1; fi
+  # Duplicate keys at the top level and inside `governance`, counted per key
+  # occurrence over jq's event stream (which, unlike the parsed object, still
+  # holds both) — the same technique, and the same reason, as the resolver's.
+  if ! dup="$(jq -rn --stream '
+        def occ($depth): select((length == 2 and (.[0]|length) == $depth)
+                             or (length == 1 and (.[0]|length) == $depth + 1));
+        reduce (inputs | (occ(1) | ["top", .[0][0]]),
+                         (occ(2) | select(.[0][0] == "governance") | ["gov", .[0][1]])) as $k
+          ({}; .[$k[0]][$k[1] | tostring] += 1)
+        | [ (.top // {} | to_entries | map(select(.value > 1) | .key)),
+            (.gov // {} | to_entries | map(select(.value > 1) | "governance." + .key)) ]
+        | add | join(", ")' "$f" 2>/dev/null)"; then
+    printf '%s' "could not be scanned for duplicate keys"; return 1
+  fi
+  if [ -n "$dup" ]; then printf '%s' "repeats key(s) [$(san "$dup")] — the last occurrence would silently win"; return 1; fi
+  why="$(jq -r --arg schema "$RECORD_SCHEMA" --argjson levels "$LEVELS_JSON" "$JQ_DEFS"'
+      # A real UTC calendar time: the shape, then every field in its range
+      # (a 9999-99-99T99:99:99Z or a February 30th is not a time anybody chose).
+      def iso:
+        if type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z") then
+          [.[0:4], .[5:7], .[8:10], .[11:13], .[14:16], .[17:19]] | map(tonumber) as [$y, $mo, $d, $h, $mi, $s]
+          | $y >= 1970 and $mo >= 1 and $mo <= 12 and $d >= 1
+            and $d <= ([31, (if ($y % 4 == 0 and $y % 100 != 0) or $y % 400 == 0 then 29 else 28 end),
+                        31, 30, 31, 30, 31, 31, 30, 31, 30, 31][$mo - 1])
+            and $h <= 23 and $mi <= 59 and $s <= 59
+        else false end;
+      def plain: type == "string" and length > 0 and length <= 128
+                 and (test(unsafe_re) | not) and (blank | not);
+      def rung_ok: type == "string" and (. as $r | $levels | has($r));
+      if (keys - ["schema", "harness_release", "governance", "legacy"]) | length > 0 then
+        "carries a key other than schema, harness_release, governance and legacy"
+      elif .schema != $schema then "does not declare schema \($schema)"
+      elif (.harness_release | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\\z")) | not then
+        "has no well-formed harness_release"
+      elif (.legacy | type) != "array" then "has no legacy array"
+      elif has("governance") | not then ""
+      elif (.governance | type) != "object" then "has a governance value that is not an object"
+      elif (.governance | keys) != ["chosen_at", "chosen_by", "rung"] then
+        "has a governance object without exactly rung, chosen_by and chosen_at"
+      elif (.governance.rung | rung_ok) | not then
+        "names a governance.rung that is not in the vocabulary (\($levels | to_entries | sort_by(.value) | map(.key) | join(", ")))"
+      elif (.governance.chosen_by | plain) | not then
+        "has a governance.chosen_by that is not a plain, non-blank name of at most 128 characters"
+      elif (.governance.chosen_at | iso) | not then
+        "has a governance.chosen_at that is not a real UTC YYYY-MM-DDThh:mm:ssZ time"
+      else "" end' "$f" 2>/dev/null)" || { printf '%s' "could not be judged"; return 1; }
+  if [ -n "$why" ]; then printf '%s' "$why"; return 1; fi
+  return 0
+}
+
+# gate_env <home> <command> [args...] — run a command in exactly the
+# environment the edit gate is run in: no variable that points git at another
+# repository, no CLAUDE_GATE_OVERRIDE (the record has no override; the marker
+# is the only grant), HOME = <home>. CLAUDE_CONFIG_DIR and XDG_CONFIG_HOME keep
+# the values the real HOME gives them, so git's global configuration is the
+# same whichever HOME the gate logs under.
+# DEFERRED: AB#1055 (SR-17 gate-subprocess-env-steerable) — the rest of the
+# environment (GIT_CEILING_DIRECTORIES, BASH_ENV, BASH_FUNC_*) is inherited.
+REAL_HOME="${HOME:-/nonexistent}"
+gate_env() {
+  local home="$1"; shift
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+      -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE \
+      -u CLAUDE_GATE_OVERRIDE HOME="$home" \
+      CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$REAL_HOME/.claude}" \
+      XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$REAL_HOME/.config}" \
+      "$@"
+}
+
+# dry_home — the HOME a dry run of the edit gate logs under (so a dry run's
+# refusal is evidence nowhere), set in DRY_HOME. It sees the user's own global
+# git configuration through a link to ~/.gitconfig, so git answers the gate's
+# toplevel lookup there exactly as it will for the real write — safe.directory
+# included — and `check` cannot say yes where `set-rung` refuses (CR-21).
+DRY_HOME=""
+dry_home() {
+  [ -z "$DRY_HOME" ] || return 0
+  scratch_dir
+  DRY_HOME="$scratch/home"
+  mkdir -p "$DRY_HOME" || refuse "cannot create a scratch HOME in $(clean "$scratch") — nothing was judged"
+  # DEFERRED: AB#1055 (R34/CR-33 dry-home-include-divergence)
+  if [ -e "$REAL_HOME/.gitconfig" ]; then
+    ln -s "$REAL_HOME/.gitconfig" "$DRY_HOME/.gitconfig" \
+      || refuse "cannot link the global git configuration into a scratch HOME — nothing was judged"
+  fi
+}
+
+# gate_preconditions <toplevel> <home> — has this script itself established
+# what the edit gate needs to judge a write of <toplevel>/.claude/onboarding.json?
+# The gate ALLOWS (exit 0) on its own faults: jq missing, a toplevel git cannot
+# find, a gate.json it cannot parse. So an exit 0 counts as "allowed" only once
+# all three are known to hold, in the environment the gate runs in; otherwise
+# the gate cannot be asked (gate_why says why; return 1).
+gate_preconditions() {
+  local top="$1" home="$2" d t tphys="" g="$1/.claude/gate.json"
+  if ! command -v jq >/dev/null 2>&1; then
+    gate_why="jq is not on PATH, and without it the edit gate allows every write"; return 1
+  fi
+  # The gate looks the toplevel up from the record's directory (its parent,
+  # while .claude does not exist yet).
+  d="$top/.claude"; [ -d "$d" ] || d="$top"
+  t="$(cd -P "$d" 2>/dev/null && gate_env "$home" git rev-parse --show-toplevel 2>/dev/null)" || t=""
+  if [ -n "$t" ]; then tphys="$(cd "$t" 2>/dev/null && pwd -P)" || tphys=""; fi
+  # DEFERRED: AB#1055 (R36 toplevel-precondition-not-pinned)
+  if [ "$tphys" != "$top" ]; then
+    gate_why="in the edit gate's environment git does not name $(clean "$top") as the toplevel of $(clean "$d") (it answers '$(san "$t")'), and where the gate finds no toplevel or another one it allows every write"
+    return 1
+  fi
+  # DEFERRED: AB#1055 (CR-31 gate-fault-reads-as-allow)
+  if [ -e "$g" ] || [ -L "$g" ]; then
+    if [ -L "$g" ] || [ ! -f "$g" ] \
+       || ! jq -e 'type == "object" and ((.protected // []) | type == "array")' "$g" >/dev/null 2>&1; then
+      gate_why="$(clean "$g") is not a JSON object with a protected list, and the edit gate allows every write it cannot parse"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# edit_gate_verdict <toplevel> <log-home> <tool> — would the edit gate let an
+# edit tool write <toplevel>/.claude/onboarding.json now? The gate itself is
+# run, as Claude Code runs it, on a would-be Write of the record. Its answer is
+# read strictly:
+#   0 allowed — only after gate_preconditions has established that an exit 0
+#     is the gate's judgement and not one of its faults;
+#   1 refused — exit 2 WITH the gate's own `BLOCKED:` line, which is put in
+#     gate_why (a deny is the only exit 2 that carries one);
+#   2 it could not be asked — anything else: the gate or its library missing,
+#     a precondition not met, an exit 2 with no `BLOCKED:` line (bash exits 2
+#     on a syntax error too, and a crash is not a refusal), any other exit.
+# <log-home> is the HOME the gate logs under: the real one for a real write (a
+# refusal is evidence), DRY_HOME for a dry run.
+gate_why=""
+edit_gate_verdict() {
+  local top="$1" home="$2" tool="$3" input out rc=0 blocked
+  gate_why=""
+  if [ ! -f "$EDIT_GATE" ] || [ ! -f "$HOOK_LIB" ]; then
+    gate_why="the edit gate ($(clean "$EDIT_GATE")) or its library is missing"; return 2
+  fi
+  gate_preconditions "$top" "$home" || return 2
+  input="$(jq -nc --arg f "$top/$RECORD_REL" --arg t "$tool" '{tool_name: $t, tool_input: {file_path: $f}}')"
+  out="$(cd "$top" && printf '%s' "$input" | gate_env "$home" bash "$EDIT_GATE" 2>&1 >/dev/null)" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) blocked="$(printf '%s\n' "$out" | sed -n 's/^BLOCKED: //p' | sed -n '1p')"
+       if [ -z "$blocked" ]; then
+         gate_why="the edit gate exited 2 without its BLOCKED: line — a crash, not a refusal ($(san "$(printf '%s\n' "$out" | sed -n '1p')"))"
+         return 2
+       fi
+       gate_why="$(clean "$blocked" 400)"
+       return 1 ;;
+    *) gate_why="the edit gate failed (exit $rc)"; return 2 ;;
+  esac
+}
+
+# scratch_repo <name> <gate-file> [<marker>] — a throwaway git repository in
+# the scratch directory whose .claude/gate.json is a copy of <gate-file> (and
+# whose marker, when given, a copy of <marker>). Prints its physical path.
+scratch_repo() {
+  local d
+  scratch_dir
+  d="$scratch/$1"
+  mkdir -p "$d/.claude" || return 1
+  _git_clean init -q "$d" >/dev/null 2>&1 || return 1
+  cp "$2" "$d/.claude/gate.json" || return 1
+  if [ -n "${3:-}" ]; then cp "$3" "$d/.claude/wi-context.json" || return 1; fi
+  (cd "$d" && pwd -P)
+}
+
+# resolve_repo — --repo must be the git toplevel, reached physically, its
+# `.claude` (when it exists) a real directory inside it, and its gate.json (when
+# it exists) not a symlink. Sets repo (physical), claude, record.
+resolve_repo() {
+  local phys top tphys cphys ctop
+  [ -d "$repo" ] || refuse "$(clean "$repo") is not a directory"
+  phys="$(cd "$repo" && pwd -P)" || refuse "$(clean "$repo") cannot be entered"
+  top="$(_git_clean -C "$phys" rev-parse --show-toplevel 2>/dev/null)" || top=""
+  [ -n "$top" ] || refuse "$(clean "$repo") is not inside a git work tree — the record belongs at a repository's toplevel"
+  tphys="$(cd "$top" && pwd -P)" || refuse "the toplevel of $(clean "$repo") cannot be entered"
+  if [ "$phys" != "$tphys" ]; then
+    refuse "$(clean "$repo") is not the repository's toplevel ($(clean "$tphys")) — pass --repo $(clean "$tphys"); a record anywhere else is one the edit gate and every later onboarding ignore"
+  fi
+  repo="$phys"
+  claude="$repo/.claude"
+  record="$repo/$RECORD_REL"
+  if [ -L "$claude" ]; then
+    refuse "$(clean "$claude") is a symlink — the record and the declaration are never read or written through one"
+  fi
+  if [ -e "$claude" ]; then
+    [ -d "$claude" ] || refuse "$(clean "$claude") is not a directory"
+    cphys="$(cd "$claude" && pwd -P)" || refuse "$(clean "$claude") cannot be entered"
+    [ "$cphys" = "$repo/.claude" ] || refuse "$(clean "$claude") resolves to $(clean "$cphys"), outside the repository — refused"
+    # The edit gate takes the toplevel of the record's own directory. A .claude
+    # that is a repository of its own — a nested `git init`, a submodule, a
+    # .git file or directory planted in it — would have the gate look for
+    # .claude/.claude/gate.json, find none, and allow every write (R25, SR-16).
+    if [ -e "$claude/.git" ] || [ -L "$claude/.git" ]; then
+      refuse "$(clean "$claude") holds a .git of its own (a nested repository or a submodule), so the edit gate would judge the record by a gate.json inside it — refused; .claude must be a plain directory of $(clean "$repo")"
+    fi
+    ctop="$(_git_clean -C "$claude" rev-parse --show-toplevel 2>/dev/null)" || ctop=""
+    if [ -n "$ctop" ]; then ctop="$(cd "$ctop" 2>/dev/null && pwd -P)" || ctop=""; fi
+    if [ "$ctop" != "$repo" ]; then
+      refuse "git names '$(san "$ctop")', not $(clean "$repo"), as the toplevel of $(clean "$claude"), so the edit gate would judge the record by another repository's gate.json — refused"
+    fi
+  fi
+  # The edit gate and the resolver would both follow it, so the posture — and
+  # the floor — would come from a file outside the repository's review.
+  if [ -L "$claude/gate.json" ]; then
+    refuse "$(clean "$claude/gate.json") is a symlink — the declaration is never read through one; replace it with the file itself, under a tracked work item"
+  fi
+}
+
+# read_record — validate an existing record and read its choice. A record that
+# exists must be valid before anything reads a rung out of it: an unreadable
+# record is repaired, never overwritten, because the rung it holds is what
+# decides whether a new choice lowers it.
+read_record() {
+  local why
+  existing=0; recorded=""; rec_level=0; recorded_by=""; recorded_at=""; harness_rel=""
+  if [ -e "$record" ] || [ -L "$record" ]; then
+    existing=1
+    if ! why="$(record_problems "$record")"; then
+      refuse "$(clean "$record") $why — it is never overwritten. Restore it from version control, or repair it under a tracked work item; deleting it is no remedy, because that erases the recorded rung, and the record is a protected path"
+    fi
+    harness_rel="$(jq -r '.harness_release' "$record")"
+    if jq -e 'has("governance")' "$record" >/dev/null 2>&1; then
+      recorded="$(jq -r '.governance.rung' "$record")"
+      recorded_by="$(jq -r '.governance.chosen_by' "$record")"
+      recorded_at="$(jq -r '.governance.chosen_at' "$record")"
+      rec_level="$(rung_level "$recorded")"
+    fi
+  fi
+}
+
+# gate_posture <resolver output> — sets gp_gated, gp_profile, gp_source and
+# gp_level: what that gate.json ENFORCES. Gated with an explicit profile: that
+# profile. Gated without one: the resolver's most-governed default. Not gated
+# (no protected path), whatever its `governance` key says: the edit gate is
+# off, so `ungated`, R0 — the record never names a rung the edit gate does not
+# enforce, and a true `ungated` is not mistaken for a lowering.
+# DEFERRED: AB#1055 (SR-19 ungated-governance-floor) — "gated" is the
+# resolver's (any non-empty protected array), not the edit gate's (at least one
+# non-empty string glob).
+gate_posture() {
+  local gated_raw
+  gated_raw="$(printf '%s' "$1" | jq -r '.gated // false')"
+  gp_profile="$(printf '%s' "$1" | jq -r '.profile // ""')"
+  gp_source="$(printf '%s' "$1" | jq -r '.profile_source // "none"')"
+  gp_gated=false
+  [ "$gated_raw" = true ] && gp_gated=true
+  if [ "$gp_gated" != true ]; then
+    gp_profile="$UNGATED"; gp_source="none"; gp_level=0
+    return 0
+  fi
+  gp_level="$(rung_level "$gp_profile")" || return 1
+}
+
+# read_posture — what the WORKING gate.json declares, through the resolver.
+#   declared_rung: the rung the declaration puts the repo on — `ungated` with no
+#                  gate.json or no protected path, the profile when it is gated
+#                  and `governance` is explicit, EMPTY for a gated file that
+#                  omits it;
+#   eff_rung / eff_level: what is enforced today (for a gated file without the
+#                  key, the resolver's most-governed default).
+read_posture() {
+  local g="$claude/gate.json" posture
+  gate_present=0; gated=false; declared_rung="$UNGATED"; eff_rung="$UNGATED"; eff_level=0
+  posture_source="none"
+  if [ -e "$g" ] || [ -L "$g" ]; then
+    gate_present=1
+    if ! posture="$(bash "$RESOLVER" --repo "$repo" 2>/dev/null)"; then
+      refuse "$(clean "$g") cannot be resolved — fix the declaration before choosing a rung (run: bash $(clean "$RESOLVER") --repo $(clean "$repo") — it names the problem)"
+    fi
+    gate_posture "$posture" || refuse "$(clean "$g") resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
+    gated="$gp_gated"; eff_rung="$gp_profile"; eff_level="$gp_level"; posture_source="$gp_source"
+    if [ "$gated" = true ] && [ "$posture_source" != declared ]; then
+      declared_rung=""
+    else
+      declared_rung="$eff_rung"
+    fi
+  fi
+}
+
+# head_state — HEAD's commit (head_commit), or empty for an unborn branch (a
+# repository with no commit yet, where nothing is committed). Any other answer
+# git gives — a broken ref, a missing object — is a refusal: a HEAD that cannot
+# be read is not a HEAD with nothing in it.
+head_commit=""
+head_state() {
+  local ref out loose why="HEAD does not name a commit"
+  if head_commit="$(_git_clean -C "$repo" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"; then
+    return 0
+  fi
+  head_commit=""
+  # Unborn only when HEAD names a branch git does not have AT ALL: no loose ref
+  # file, and nothing for-each-ref lists or calls broken. A branch that exists
+  # but does not resolve is an error.
+  if ref="$(_git_clean -C "$repo" symbolic-ref -q HEAD 2>/dev/null)" && [ -n "$ref" ]; then
+    loose="$(_git_clean -C "$repo" rev-parse --git-path "$ref" 2>/dev/null)" || loose=""
+    case "$loose" in ''|/*) ;; *) loose="$repo/$loose" ;; esac
+    if [ -n "$loose" ] && { [ -e "$loose" ] || [ -L "$loose" ]; }; then
+      why="the branch $ref exists but does not resolve to a commit"
+    elif out="$(LC_ALL=C _git_clean -C "$repo" for-each-ref --format='%(refname)' "$ref" 2>&1)"; then
+      case "$out" in
+        *"$ref"*|*broken*) why="the branch $ref exists but does not resolve to a commit" ;;
+        *) return 0 ;;   # unborn: the branch HEAD names does not exist yet
+      esac
+    fi
+  fi
+  refuse "HEAD of $(clean "$repo") cannot be read — the committed record and declaration are part of the floor, so nothing is judged without them ($(san "$why"))"
+}
+
+# match_entries <tree-ish> <name> [<name> ...] — set MATCHES to the entries of
+# <tree-ish> named <name> (one of them), one `<name>\t<mode> <type> <object>`
+# line each, <name> as asked. A name in a committed tree is exact bytes, so it
+# is compared exactly, except for ASCII letter case: on a case-insensitive
+# filesystem (macOS's default) a committed .Claude/Gate.json checks out as the
+# very file the edit gate reads as .claude/gate.json, and on a case-sensitive
+# one counting it can only raise the floor, never lower it. Non-ASCII names are
+# never folded here (CR-22): the edit gate's fold-aware comparison judges names
+# that do not exist yet, and as a matcher of committed names it took any
+# non-ASCII name for any other, so an unrelated committed file was judged as a
+# record and onboarding refused.
+# One git and one jq process per tree, whatever its size (CR-28). Runs in the
+# main shell, so a tree git cannot list is a refusal, never an empty list.
+MATCHES=()
+match_entries() {
+  local tree="$1" out line
+  shift
+  MATCHES=()
+  # DEFERRED: AB#1055 (SR-23/CR-30 head-name-fold-undermatch)
+  # ascii_downcase folds A-Z only; a name git prints that is not UTF-8 reaches
+  # jq with replacement characters, which no ASCII name matches.
+  out="$(_git_clean -C "$repo" ls-tree -z "$tree" 2>/dev/null \
+    | jq -Rrs --arg want "$*" '
+        ($want | split(" ")) as $w
+        | split("\u0000")[] | select(length > 0)
+        | index("\t") as $i | select($i != null)
+        | (.[$i + 1:] | ascii_downcase) as $name
+        | select(any($w[]; . == $name))
+        | "\($name)\t\(.[:$i])"')" \
+    || refuse "the committed tree $(san "$tree") of $(clean "$repo") cannot be listed — the floor is not judged without it"
+  local IFS='
+'
+  for line in $out; do MATCHES+=("$line"); done
+}
+
+# committed_blob <mode type object> <what> — copy the committed file into the
+# scratch directory (which must already exist) and set BLOB to its path.
+# Anything but a regular file is refused: the working copy of either file is
+# never a symlink or a directory either.
+BLOB=""
+committed_blob() {
+  local mode type obj
+  mode="${1%% *}"; type="${1#* }"; obj="${type#* }"; type="${type%% *}"
+  case "$mode $type" in
+    "100644 blob"|"100755 blob") ;;
+    *) refuse "the committed $2 (HEAD) is not a regular file (mode $(san "$mode"), $(san "$type")) — it cannot be judged, and the floor is not judged without it" ;;
+  esac
+  BLOB="$(mktemp "$scratch/head.XXXXXX")" || refuse "cannot create a scratch file — nothing was judged"
+  _git_clean -C "$repo" cat-file blob "$obj" >"$BLOB" 2>/dev/null \
+    || refuse "the committed $2 (HEAD) cannot be read — the floor is not judged without it"
+}
+
+# read_head — the committed record and gate.json, judged by the same
+# validators as the working ones. Sets head_rec_level/head_rec_rung and
+# head_gate_level/head_gate_rung/head_gate_default (1 when the level is the
+# resolver's default for a gated file without a profile).
+read_head() {
+  local t m meta why r lvl posture
+  local trees=() recs=() gates=()
+  head_rec_level=0; head_rec_rung=""; head_gate_level=0; head_gate_rung=""; head_gate_default=0
+  head_state
+  [ -n "$head_commit" ] || return 0
+  scratch_dir
+  match_entries "$head_commit" .claude
+  for m in ${MATCHES[@]+"${MATCHES[@]}"}; do
+    # Only a directory (mode 040000) can hold the files. A .claude committed as
+    # anything else — a submodule (a gitlink, mode 160000), a symlink, a file —
+    # cannot be judged, as committed_blob refuses a record or gate.json that is
+    # not a regular file: a submodule's own commit could hold a floor this
+    # repository's history does not show (SR-16).
+    meta="${m#*"$TAB"}"
+    case "$meta" in
+      "040000 tree "*) trees+=("${meta##* }") ;;
+      # DEFERRED: AB#1055 (CR-35 head-name-case-collision)
+      *) refuse "the committed .claude (HEAD) is not a directory (mode $(san "${meta%% *}")) — a submodule, symlink or file there cannot be judged, and the floor is not judged without it" ;;
+    esac
+  done
+  for t in ${trees[@]+"${trees[@]}"}; do
+    recs=(); gates=()
+    match_entries "$t" onboarding.json gate.json
+    for m in ${MATCHES[@]+"${MATCHES[@]}"}; do
+      case "${m%%"$TAB"*}" in
+        onboarding.json) recs+=("${m#*"$TAB"}") ;;
+        *) gates+=("${m#*"$TAB"}") ;;
+      esac
+    done
+    for m in ${recs[@]+"${recs[@]}"}; do
+      committed_blob "$m" "record .claude/onboarding.json"
+      if ! why="$(record_problems "$BLOB")"; then
+        refuse "the committed record (HEAD:.claude/onboarding.json) $why — the floor is not judged without it; repair it under a tracked work item"
+      fi
+      if jq -e 'has("governance")' "$BLOB" >/dev/null 2>&1; then
+        r="$(jq -r '.governance.rung' "$BLOB")"
+        lvl="$(rung_level "$r")"
+        if [ "$lvl" -gt "$head_rec_level" ]; then head_rec_level="$lvl"; head_rec_rung="$r"; fi
+      fi
+    done
+    for m in ${gates[@]+"${gates[@]}"}; do
+      committed_blob "$m" ".claude/gate.json"
+      if ! posture="$(bash "$RESOLVER" --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
+        refuse "the committed .claude/gate.json (HEAD) cannot be resolved — the floor is not judged without it (run: git -C $(clean "$repo") show HEAD:.claude/gate.json > <file>; bash $(clean "$RESOLVER") --gate-file <file>)"
+      fi
+      gate_posture "$posture" || refuse "the committed .claude/gate.json (HEAD) resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
+      if [ "$gp_level" -gt "$head_gate_level" ]; then
+        head_gate_level="$gp_level"; head_gate_rung="$gp_profile"; head_gate_default=0
+        if [ "$gp_gated" = true ] && [ "$gp_source" != declared ]; then head_gate_default=1; fi
+      fi
+    done
+  done
+}
+
+# judge — the floor: the highest of the working record, the working gate.json,
+# the committed record and the committed gate.json. On a tie the first named
+# here is the one the refusal names.
+judge() {
+  read_record
+  read_posture
+  read_head
+  floor_level=0; floor_why=""; floor_kind=""; stale_note=""
+  if [ -n "$recorded" ]; then
+    floor_level="$rec_level"; floor_kind=record
+    floor_why="the recorded rung '$recorded' (chosen by $(san "$recorded_by") at $recorded_at)"
+  fi
+  if [ "$eff_level" -gt "$floor_level" ]; then
+    floor_level="$eff_level"
+    if [ -n "$declared_rung" ]; then
+      floor_kind=declared; floor_why="the rung '$declared_rung' that .claude/gate.json declares"
+    else
+      floor_kind=default; floor_why="the most-governed default '$eff_rung' that .claude/gate.json resolves to"
+    fi
+    if [ -n "$recorded" ]; then
+      stale_note="The record is stale: it says '$recorded' (R$rec_level), but .claude/gate.json holds the repository at R$eff_level — a change that did not update the record."
+    fi
+  fi
+  if [ "$head_rec_level" -gt "$floor_level" ]; then
+    floor_level="$head_rec_level"; floor_kind="head"
+    floor_why="the rung '$head_rec_rung' that the committed record (HEAD:.claude/onboarding.json) holds"
+  fi
+  if [ "$head_gate_level" -gt "$floor_level" ]; then
+    floor_level="$head_gate_level"; floor_kind="head"
+    if [ "$head_gate_default" -eq 1 ]; then
+      floor_why="the most-governed default '$head_gate_rung' that the committed .claude/gate.json (HEAD) resolves to"
+    else
+      floor_why="the rung '$head_gate_rung' that the committed .claude/gate.json (HEAD) declares"
+    fi
+  fi
+}
+
+LOWERING_RULE="Lowering a rung is not reached through onboarding: it is a tracked work item that edits the self-protected .claude/gate.json (and removes this record) under review — see docs/governance-profile.md § Demotion and promotion. The declared posture and this record stay unchanged until it lands."
+
+# decide — the refusal `check` and `set-rung` share, before any "unchanged"
+# exit: a rung below the floor (exit 3).
+decide() {
+  [ "$want_level" -lt "$floor_level" ] || return 0
+  if [ "$floor_kind" = default ]; then
+    say "refused: effective '$eff_rung' (R$eff_level, by default) -> chosen '$rung' (R$want_level). .claude/gate.json declares protected paths but no governance profile, so the resolver enforces its most-governed default, '$eff_rung', today; choosing '$rung' lowers what is enforced, and a default is not a choice anybody can be shown to have made."
+  else
+    say "refused: '$rung' (R$want_level) is lower than $floor_why (R$floor_level)."
+  fi
+  [ -z "$stale_note" ] || say "$stale_note"
+  if [ "$floor_kind" = head ]; then
+    say "The floor follows what is committed at HEAD: an uncommitted deletion or edit of the record or of .claude/gate.json lowers nothing; only a committed lowering, made under the rule below, does."
+  fi
+  say "$LOWERING_RULE"
+  exit 3
+}
+
+# chooser — the target repository's git user.name, without the characters a
+# record may not hold, trimmed, and cut to 128 characters; empty when nothing
+# is left of it.
+chooser() {
+  local raw
+  raw="$(_git_clean -C "$repo" config user.name 2>/dev/null || true)"
+  printf '%s' "$raw" | jq -Rrs "$JQ_DEFS"' gsub(unsafe_re; "") | trimmed | .[:128] | trimmed | if blank then "" else . end'
+}
+
+NO_CHOOSER="has no git user.name with a visible character in it — the record must name who chose the rung; set it (git config user.name) and choose again"
+
+# lock_mtime <dir> — its modification time in epoch seconds, or empty. GNU stat
+# first: BSD stat rejects -c loudly, but GNU stat ACCEPTS -f %m and "succeeds"
+# with non-epoch text, so the answer is checked to be a number either way (the
+# approach of scripts/boards/mock.sh's _mock_mtime).
+lock_mtime() {
+  local m
+  m="$(stat -c %Y "$1" 2>/dev/null)" || m="$(stat -f %m "$1" 2>/dev/null)" || m=""
+  case "$m" in ''|*[!0-9]*) m="" ;; esac
+  printf '%s' "$m"
+}
+
+# An empty lock directory is a holder that is taking the lock this instant (its
+# PID follows the mkdir at once) or one killed between the two. Older than this
+# many seconds it is the second.
+LOCK_EMPTY_STALE_SECONDS=2
+
+# break_stale_lock <pid-seen> <why> — take a stale lock out of the way. It is
+# MOVED aside first, to a name only this process uses: one rename(2), so of
+# several waiters that judged the same lock stale exactly one moves it and the
+# others find nothing to move (CR-25; scripts/boards/mock.sh
+# _mock_break_stale_lock takes the same approach). What was moved is then
+# checked again: it is removed only if it still holds what was judged stale
+# (<pid-seen>, or nothing for an empty lock). If another waiter broke the stale
+# lock and took a new one between this one's look and its move, a newer lock
+# was moved: it is put back at once when its holder is alive and the lock name
+# still free, and otherwise removed. Its holder waits out such a moment
+# (claim_lock, lock_kept), checks before it renames the record that the lock
+# still holds its PID and refuses if not, and its cleanup never removes a lock
+# that is not its own. Returns 0 when it removed a stale lock, 1 otherwise.
+# (Left open, as in mock.sh: a lock name taken in the instant between the check
+# that it is free and the move back makes the moved lock a stray entry inside
+# the new one, which the next run refuses as a lock it did not make.)
+# DEFERRED: AB#1055 (CR-37 duplicated-lock-helper)
+break_stale_lock() {
+  local seen="$1" why="$2" aside now
+  # DEFERRED: AB#1055 (R38 stray-lock-aside-dir)
+  aside="$lock.stale.$$.${RANDOM}"
+  mv "$lock" "$aside" 2>/dev/null || return 1
+  now="$(cat "$aside/pid" 2>/dev/null || true)"
+  # DEFERRED: AB#1055 (CR-32 stale-lock-break-race)
+  if [ "$now" = "$seen" ]; then
+    rm -f "$aside/pid" 2>/dev/null || true
+    rmdir "$aside" 2>/dev/null \
+      || refuse "moved a stale lock aside to $(clean "$aside") but cannot remove it — nothing was recorded; check it and remove it"
+    say "broke a stale lock: $why"
+    return 0
+  fi
+  # A newer lock was moved. Put it back while its holder is alive (or has not
+  # written its PID yet) and the name is free. Otherwise it is nobody's any
+  # more: a holder that is gone left it, or the name has been taken by a third
+  # run; its holder, if alive, finds its PID gone from the lock and refuses
+  # before it renames anything. So it is removed rather than left lying about.
+  local alive=1 msg
+  if [ -n "$now" ]; then
+    msg=""
+    if [[ "$now" =~ ^[1-9][0-9]{0,9}$ ]]; then msg="$(LC_ALL=C kill -0 "$now" 2>&1 || true)"; else alive=0; fi
+    if [[ "$msg" == *"No such process"* ]]; then alive=0; fi
+  fi
+  if [ "$alive" -eq 1 ] && [ ! -e "$lock" ] && [ ! -L "$lock" ] && mv "$aside" "$lock" 2>/dev/null; then
+    return 1
+  fi
+  rm -f "$aside/pid" 2>/dev/null || true
+  rmdir "$aside" 2>/dev/null \
+    || refuse "moved a lock aside to $(clean "$aside") while breaking a stale one and cannot remove it — nothing was recorded; check it and remove it"
+  return 1
+}
+
+# claim_lock — after this process's mkdir of the lock: write its PID, which is
+# the claim. The file is created only if absent (noclobber: O_CREAT|O_EXCL), so
+# where two runs each believe they made the directory — one of them after a
+# waiter moved the first aside and put it back — exactly one holds it, as with
+# scripts/boards/mock.sh's claim file. A directory that is gone a moment (moved
+# aside by a waiter, which puts a live lock back) is waited for briefly.
+claim_lock() {
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ( set -C; printf '%s\n' "$$" >"$lock/pid" ) 2>/dev/null; then return 0; fi
+    { [ -e "$lock/pid" ] || [ -L "$lock/pid" ]; } && return 1   # another run's claim
+    sleep 0.05
+  done
+  return 1
+}
+
+# lock_still_held — the lock directory still holds this process's PID. Read
+# with the `read` builtin, not $(cat ...): it also runs from the signal trap's
+# cleanup, where a command substitution is not to be relied on.
+lock_still_held() {
+  local p=""
+  [ "$locked" -eq 1 ] || return 1
+  { IFS= read -r p <"$lock/pid"; } 2>/dev/null || true
+  [ "$p" = "$$" ]
+}
+
+# lock_kept — lock_still_held, waiting out a moment in which the lock name is
+# empty: a waiter that moved this live lock aside by mistake puts it back at
+# once (break_stale_lock). A lock name another run has taken is an answer.
+lock_kept() {
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    lock_still_held && return 0
+    { [ -e "$lock" ] || [ -L "$lock" ]; } && return 1
+    sleep 0.05
+  done
+  return 1
+}
+
+# acquire_lock — the lock directory, holding this process's PID. A lock whose
+# PID names no running process (a run killed outright), or an empty one older
+# than LOCK_EMPTY_STALE_SECONDS (a run killed between mkdir and writing its
+# PID), is broken; a lock directory holding anything else is not this script's
+# and is refused.
+acquire_lock() {
+  local tries n=0 entries pid msg stale mt age
+  lock="$claude/.onboarding.json.lock"
+  tries="${ONBOARD_RECORD_LOCK_TRIES:-50}"
+  [[ "$tries" =~ ^[1-9][0-9]{0,2}$ ]] || tries=50
+  while :; do
+    if mkdir "$lock" 2>/dev/null && claim_lock; then
+      locked=1
+      return 0
+    fi
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
+      refuse "$(clean "$lock") exists and is not a lock directory — nothing was recorded. Remove it (not the record) once you have checked what it is, and choose again"
+    fi
+    # (Gone again already — released, or moved aside by another waiter — and
+    # the next round's mkdir decides; every round counts towards the limit.)
+    entries="$(find "$lock" -mindepth 1 -maxdepth 1 -print 2>/dev/null | sed 's#^.*/##' | LC_ALL=C sort | tr '\n' ' ')"
+    case "$entries" in
+      ''|'pid ') ;;
+      *) refuse "$(clean "$lock") holds files this script never writes ($(san "$entries")) — it is not a lock an onboarding made; nothing was recorded. Check it, remove that directory (not the record), and choose again" ;;
+    esac
+    pid="$(cat "$lock/pid" 2>/dev/null || true)"
+    stale=""
+    if [ ! -d "$lock" ]; then
+      :
+    elif [ -n "$pid" ]; then
+      # `kill -0` fails for a process that is gone ("No such process") and for
+      # one this process may not signal ("Operation not permitted" — another
+      # user's, or outside a sandbox): only the first is a dead holder.
+      msg=""
+      if [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]]; then msg="$(LC_ALL=C kill -0 "$pid" 2>&1 || true)"; fi
+      if [[ "$msg" == *"No such process"* ]]; then
+        stale="left by process $pid, which is no longer running"
+      fi
+    elif [ -z "$entries" ]; then
+      mt="$(lock_mtime "$lock")"
+      if [ -n "$mt" ]; then
+        age=$(( $(date +%s) - mt ))
+        if [ "$age" -gt "$LOCK_EMPTY_STALE_SECONDS" ]; then
+          stale="an empty lock directory ${age}s old, left by a run killed before it wrote its PID"
+        fi
+      fi
+    fi
+    if [ -n "$stale" ] && break_stale_lock "$pid" "$stale"; then continue; fi
+    n=$((n + 1))
+    if [ "$n" -ge "$tries" ]; then
+      refuse "another onboarding holds $(clean "$lock")${pid:+ (process $(san "$pid"))} — nothing was recorded. If none is running, remove that directory (not the record) and choose again"
+    fi
+    sleep 0.1
+  done
+}
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+[ "$#" -ge 1 ] || usage_error "usage: record.sh check|set-rung|show|validate|protects|rungs [options] (see --help)"
+cmd="$1"; shift
+case "$cmd" in
+  -h|--help)
+    # From "Usage:" to the end of the header comment, the whole Exit paragraph
+    # included.
+    awk '/^# Usage:/ { f = 1 } f && !/^#/ { exit } f' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+  check|set-rung|show|validate|protects|rungs) ;;
+  *) usage_error "unknown command: $(san "$cmd")" ;;
+esac
+
+repo=""; rung=""; gate_file=""
+files=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo) [ "$#" -ge 2 ] || usage_error "--repo needs a directory"; repo="$2"; shift 2 ;;
+    --rung) [ "$#" -ge 2 ] || usage_error "--rung needs a rung"; rung="$2"; shift 2 ;;
+    --file) [ "$#" -ge 2 ] || usage_error "--file needs a path"; files+=("$2"); shift 2 ;;
+    --gate-file) [ "$#" -ge 2 ] || usage_error "--gate-file needs a path"; gate_file="$2"; shift 2 ;;
+    *) usage_error "unknown option: $(san "$1")" ;;
+  esac
+done
+nfiles="${#files[@]}"
+
+case "$cmd" in
+  protects)
+    { [ -z "$repo" ] && [ -z "$rung" ] && [ "$nfiles" -eq 0 ]; } \
+      || usage_error "protects takes only --gate-file"
+    [ -n "$gate_file" ] || usage_error "protects needs --gate-file <path>"
+    [ ! -L "$gate_file" ] || refuse "$(clean "$gate_file") is a symlink — a declaration is never read through one; cannot judge whether it protects '$RECORD_REL'"
+    [ -f "$gate_file" ] || refuse "$(clean "$gate_file") is not a file"
+    if ! jq -e 'type == "object" and ((.protected // []) | type == "array")' "$gate_file" >/dev/null 2>&1; then
+      refuse "$(clean "$gate_file") cannot be read as a gate.json — cannot judge whether it protects '$RECORD_REL'"
+    fi
+    # Asked of the edit gate itself, with no marker, in a scratch repository
+    # holding a copy of the file: a refusal (its BLOCKED: line) means the
+    # record is protected; a crash or a fault is no answer either way.
+    prc=0
+    scratch_dir
+    dry_home
+    if ! sr="$(scratch_repo protects "$gate_file")"; then
+      refuse "cannot build a scratch repository — cannot judge whether $(clean "$gate_file") protects '$RECORD_REL'"
+    fi
+    edit_gate_verdict "$sr" "$DRY_HOME" "record.sh protects" || prc=$?
+    # DEFERRED: AB#1055 (R35 protects-any-block-reads-protected)
+    case "$prc" in
+      1) exit 0 ;;
+      0) refuse "$(clean "$gate_file") declares no protected pattern covering '$RECORD_REL'" ;;
+      *) refuse "$gate_why — cannot judge whether $(clean "$gate_file") protects '$RECORD_REL'" ;;
+    esac ;;
+esac
+[ -z "$gate_file" ] || usage_error "--gate-file belongs to protects"
+
+load_vocabulary
+
+case "$cmd" in
+  rungs)
+    { [ -z "$repo" ] && [ -z "$rung" ] && [ "$nfiles" -eq 0 ]; } || usage_error "rungs takes no options"
+    rung_vocabulary | sed "s/$TAB/${TAB}R/"
+    exit 0 ;;
+  validate)
+    [ -z "$rung" ] || usage_error "validate takes no --rung"
+    if [ -n "$repo" ] && [ "$nfiles" -gt 0 ]; then usage_error "--repo and --file are mutually exclusive"; fi
+    if [ "$nfiles" -eq 0 ]; then
+      [ -n "$repo" ] || usage_error "validate needs --repo <dir> or --file <path>"
+      resolve_repo
+      files=("$record")
+    fi
+    vrc=0
+    for f in "${files[@]}"; do
+      if ! why="$(record_problems "$f")"; then
+        say "$(clean "$f") $why"
+        vrc=1
+      fi
+    done
+    exit "$vrc" ;;
+esac
+
+# check, show and set-rung all act on a repository.
+[ "$nfiles" -eq 0 ] || usage_error "$cmd takes --repo, not --file"
+[ -n "$repo" ] || usage_error "$cmd needs --repo <dir>"
+
+if [ "$cmd" = show ]; then
+  [ -z "$rung" ] || usage_error "show takes no --rung"
+  resolve_repo
+  read_record
+  read_posture
+  jq -n -c --arg file "$(clean "$record")" --argjson present "$([ "$existing" -eq 1 ] && echo true || echo false)" \
+        --arg rung "$recorded" --arg by "$recorded_by" --arg at "$recorded_at" \
+        --arg rel "$harness_rel" --argjson gate "$([ "$gate_present" -eq 1 ] && echo true || echo false)" \
+        --argjson gated "$gated" --arg declared "$declared_rung" --arg eff "$eff_rung" \
+        --arg efflevel "R$eff_level" --arg source "$posture_source" '
+    (if $rung == "" then {status: "undecided"} else {status: "recorded"} end)
+    + {file: $file, present: $present}
+    + (if $rung == "" then {} else {rung: $rung, chosen_by: $by, chosen_at: $at} end)
+    + (if $present then {harness_release: $rel} else {} end)
+    + {posture: {gate_json: $gate, gated: $gated,
+                 declared_rung: (if $declared == "" then null else $declared end),
+                 effective_rung: $eff, effective_level: $efflevel, source: $source},
+       consistent: (if $rung == "" then null else ($rung == $declared) end)}'
+  exit 0
+fi
+
+# ---- check / set-rung -----------------------------------------------------
+[ -n "$rung" ] || usage_error "$cmd needs --rung <$(rung_list_text | sed 's/, /|/g')>"
+if ! want_level="$(rung_level "$rung")"; then
+  refuse "'$(san "$rung")' is not a rung — choose one of: $(rung_list_text)"
+fi
+
+resolve_repo
+need_hook_lib
+marker="$claude/wi-context.json"
+if [ -L "$marker" ]; then
+  refuse "$(clean "$marker") is a symlink — a work-item marker is never read through one; nothing was judged"
+fi
+
+if [ "$cmd" = check ]; then
+  judge
+  decide
+  if [ "$rung" = "$recorded" ] && [ "$declared_rung" = "$rung" ]; then
+    printf "onboarding: rung '%s' is already recorded (chosen by %s at %s) and declared — unchanged; nothing to declare or record\n" \
+      "$rung" "$(san "$recorded_by")" "$recorded_at"
+    exit 0
+  fi
+  [ -z "$stale_note" ] || say "$stale_note"
+  # What set-rung would refuse after the declaration has been written.
+  if [ "$rung" != "$recorded" ]; then
+    [ -n "$(chooser)" ] || refuse "set-rung would be refused: $(clean "$repo") $NO_CHOOSER — declare nothing until it is set"
+    # What set-rung's edit-gate run will need on this repository, in the
+    # environment it will run in (the real HOME): established here too.
+    # DEFERRED: AB#1055 (CR-38 redundant-precondition-work)
+    gate_preconditions "$repo" "$REAL_HOME" \
+      || refuse "set-rung would be refused: $gate_why — declare nothing until it can be judged"
+    dry_home
+    vrc=0
+    if [ "$declared_rung" = "$rung" ]; then
+      # Already declared: the record's write is judged exactly as set-rung's
+      # will be, on this repository (a dry run: logged nowhere).
+      edit_gate_verdict "$repo" "$DRY_HOME" "record.sh check" || vrc=$?
+    else
+      # Not declared yet, so not `ungated`: a repository not already on
+      # ungated has a floor above it and decide has refused (exit 3). Still to
+      # be declared, and the declaration protects the record (the template
+      # does; § 2 adds it to an existing gate.json): judged by the edit gate in
+      # a scratch repository holding such a declaration and a copy of this
+      # repository's marker.
+      [ "$rung" != "$UNGATED" ] || refuse "internal: '$UNGATED' is not declared here, yet no floor refused it — nothing was judged"
+      printf '%s' '{"protected":[".claude/gate.json",".claude/onboarding.json"]}' >"$scratch/protecting-gate.json"
+      sr=""
+      if [ -f "$marker" ]; then sr="$(scratch_repo check "$scratch/protecting-gate.json" "$marker")" || sr=""
+      else sr="$(scratch_repo check "$scratch/protecting-gate.json")" || sr=""; fi
+      if [ -z "$sr" ]; then
+        gate_why="cannot build a scratch repository"; vrc=2
+      else
+        edit_gate_verdict "$sr" "$DRY_HOME" "record.sh check" || vrc=$?
+      fi
+    fi
+    case "$vrc" in
+      0) ;;
+      # DEFERRED: AB#1055 (R40 diagnostic-cosmetics)
+      1) refuse "set-rung would be refused once the declaration protects $RECORD_REL: the edit gate says: $gate_why. Write the marker of the onboarding's work item (.claude/wi-context.json) first — declare nothing until then" ;;
+      *) refuse "set-rung would be refused: $gate_why — declare nothing until it can be judged" ;;
+    esac
+  fi
+  if [ "$rung" = "$UNGATED" ] && [ "$gate_present" -eq 0 ]; then
+    printf "onboarding: '%s' may be chosen — write no .claude/gate.json, then record it: record.sh set-rung --repo %s --rung %s\n" \
+      "$rung" "$(clean "$repo")" "$rung"
+  elif [ "$rung" = "$UNGATED" ]; then
+    printf "onboarding: '%s' may be chosen — it is already declared: .claude/gate.json declares no protected path; record it with set-rung: record.sh set-rung --repo %s --rung %s\n" \
+      "$rung" "$(clean "$repo")" "$rung"
+  elif [ "$declared_rung" = "$rung" ]; then
+    printf "onboarding: '%s' may be chosen — it is already declared in .claude/gate.json; record it with set-rung: record.sh set-rung --repo %s --rung %s\n" \
+      "$rung" "$(clean "$repo")" "$rung"
+  else
+    printf "onboarding: '%s' may be chosen — declare it in .claude/gate.json (protecting %s), then record it: record.sh set-rung --repo %s --rung %s\n" \
+      "$rung" "$RECORD_REL" "$(clean "$repo")" "$rung"
+  fi
+  exit 0
+fi
+
+# ---- set-rung: under the lock, from here to the rename ---------------------
+# The lock is a directory (mkdir is atomic everywhere), held from before the
+# record is read until after it is renamed into place, so two onboardings
+# cannot both pass the floor on the same old record and the last rename win.
+if [ ! -d "$claude" ]; then
+  mkdir "$claude" || refuse "cannot create $(clean "$claude")"
+  created_claude=1
+fi
+acquire_lock
+
+judge
+decide
+
+# The record never runs ahead of the declaration.
+if [ "$declared_rung" != "$rung" ]; then
+  if [ "$gate_present" -eq 0 ]; then
+    refuse "refused: no .claude/gate.json declares '$rung' yet — declare the posture first (check, declare, then record); a record is never written ahead of the declaration"
+  fi
+  if [ "$gated" != true ]; then
+    refuse "refused: .claude/gate.json declares no protected path, so the edit gate is off and the repository is ungated (R0) whatever its governance key says — not '$rung'. Declare the posture first (check, declare, then record); a record is never written ahead of the declaration"
+  fi
+  refuse "refused: .claude/gate.json declares '${declared_rung:-no governance profile}', not '$rung' — declare the posture first (check, declare, then record); a record is never written ahead of the declaration"
+fi
+
+if [ "$rung" = "$recorded" ]; then
+  printf "onboarding: rung '%s' is already recorded (chosen by %s at %s) — unchanged\n" \
+    "$rung" "$(san "$recorded_by")" "$recorded_at"
+  exit 0
+fi
+
+chosen_by="$(chooser)"
+[ -n "$chosen_by" ] || refuse "$(clean "$repo") $NO_CHOOSER"
+
+# Whether the record may be written is the edit gate's answer (see the header):
+# a refusal is logged by the gate, as any denied edit is.
+vrc=0; edit_gate_verdict "$repo" "$REAL_HOME" "record.sh set-rung" || vrc=$?
+case "$vrc" in
+  0) ;;
+  1) refuse "refused by the edit gate: $gate_why. Record the rung as part of the tracked edit that declares it, under its work-item marker (.claude/wi-context.json); nothing was recorded" ;;
+  *) refuse "refused: $gate_why, so whether the record may be written is unknown; nothing was recorded" ;;
+esac
+
+chosen_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+release="$(harness_release)"
+legacy='[]'
+if [ "$existing" -eq 1 ]; then legacy="$(jq -c '.legacy' "$record")"; fi
+
+# Written beside the record and renamed over it: one rename(2) in one directory,
+# so an interrupted write leaves the old record or the new one, never a torn one.
+tmp="$(mktemp "$claude/.onboarding.json.XXXXXX")" || refuse "mktemp in $(clean "$claude") failed — nothing was recorded"
+jq -n --arg schema "$RECORD_SCHEMA" --arg release "$release" --arg rung "$rung" \
+      --arg by "$chosen_by" --arg at "$chosen_at" --argjson legacy "$legacy" \
+  '{schema: $schema, harness_release: $release,
+    governance: {rung: $rung, chosen_by: $by, chosen_at: $at},
+    legacy: $legacy}' >"$tmp"
+# The record this script writes passes the predicate it holds others to.
+if ! why="$(record_problems "$tmp")"; then
+  refuse "internal: the record about to be written $why — nothing was recorded"
+fi
+chmod 644 "$tmp"
+lock_kept || refuse "the lock $(clean "$lock") was taken over while this run held it — nothing was recorded; choose again"
+mv -f "$tmp" "$record" || refuse "cannot write $(clean "$record") — nothing was recorded"
+tmp=""
+
+# Evidence: every record written, and the work item it was written under.
+# DEFERRED: AB#1055 (SR-21 unchecked-evidence-log) — best-effort hook_log_event
+# after the rename, not hook_log_event_checked before it.
+wi_id=""
+if [ -f "$marker" ]; then
+  wi_id="$(jq -rn 'input | if type == "object" and (.id? | type == "string") then .id else "" end' "$marker" 2>/dev/null || true)"
+fi
+hook_log_event context onboard-record "$repo" "$RECORD_REL" \
+  "onboarding record written by record.sh set-rung: rung '$rung' (was '${recorded:-undecided}'), chosen_by '$chosen_by'; work item: $(san "${wi_id:-none}")" \
+  "record.sh set-rung"
+
+if [ -n "$recorded" ]; then
+  printf "onboarding: rung '%s' recorded (was '%s'), chosen by %s at %s, in %s\n" \
+    "$rung" "$recorded" "$chosen_by" "$chosen_at" "$(clean "$record")"
+else
+  printf "onboarding: rung '%s' recorded, chosen by %s at %s, in %s\n" \
+    "$rung" "$chosen_by" "$chosen_at" "$(clean "$record")"
+fi
