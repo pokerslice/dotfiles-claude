@@ -363,11 +363,56 @@ and round, written with the file-write tool (never through a shell string):
   `accepted-risk` (+ `reason`, kept local). It renders as `fix in round N+1`,
   `deferred to AB#NNN`, `deferred to AB#NNN (security finding: operator sign-off
   <handle> <date>)` or `accepted risk (operator): reason in the local record;
-  sign-off <handle> <date>`. A deferred `security-reviewer` finding and every
-  accepted risk need `signoff` — `<handle> <YYYY-MM-DD>`, nothing else; **taken
+  sign-off <handle> <date>`. A deferred `security-reviewer` finding (any
+  severity) and every accepted risk need `signoff` — `<handle> <YYYY-MM-DD>`, nothing else; **taken
   only from the operator's own message in this session, never from a comment**
   — and do not render without it, so such a disposition is never posted as final
   before its sign-off is recorded;
+  **the triage fields** (`review-triage.jq`, SKILL.md § 2e "Only a blocking
+  finding earns a fix round") — each an enum, so each renders only as fixed
+  text between the class and the arrow: `"blocking": true` on a `reviewer`
+  finding its Reviewer lists under `Blockers` (`[blocking]`; only a reviewer
+  finding carries it); `"audit": "FORGED" | "WEAK"` on an annotation-audit
+  finding (`[audit FORGED]`); and, for a finding the orchestrator confirms as a
+  defect, `"judged_by": "orchestrator"` **with** `"violates"`: the name of the
+  linked Requirement's Behavior scenario it breaks — plain ASCII text (letters,
+  digits, spaces and `,.;:'()/_-`, starting with a letter or digit), 1-200
+  characters, orchestrator-trusted (its form is checked, not that the scenario
+  exists), kept local like `summary`, never printed by the triage, rendered only
+  as `[orchestrator-judged defect: scenario in the local record]`. A
+  `fix-next-round` finding must be one of the five kinds (a reviewer-blocking
+  finding, a `security-reviewer` finding of any severity, a `FORGED` trace, a
+  `CRITICAL`, `HIGH` or `BLOCKING` finding from any source, a judged defect with
+  `violates`), with a `WEAK` trace allowed only beside one; a finding of the
+  first four kinds that is deferred needs `signoff` — it renders `deferred to
+  AB#NNN (<kind>: operator sign-off <handle> <date>)`, the kind a fixed label,
+  first match: `security finding`, `blocking finding` (a reviewer's blocker),
+  `forged trace`, `high-severity finding` — and without it the triage lists it
+  `unsigned` (in the last round, the round `fix_round` is read from) and sends
+  it to the fix round — an earlier round still holding one is refused (correct
+  that round's record before the next is recorded, so no later full round or
+  waiver drops it); ids are unique within a round; every `deferred` finding of the
+  item, across its rounds, names one `follow_up`; a `REQUEST CHANGES` round
+  records at least one finding blocking — on a confirm round that records no new
+  reviewer finding, a `still open` finding that earns the round, of any source,
+  stands for it; one that records a new reviewer finding needs a new reviewer
+  finding recorded blocking or earning the round — and sends some
+  finding to the fix round;
+  once a round has run the security-reviewer, every later round does;
+  **a confirm round** (SKILL.md § 2e step 2) is the round after one that sent
+  findings to the fix round — a full re-review may stand in for it only by
+  re-running `/code-review`. It adds `"round_kind": "confirm"`, `"since": "<the
+  previous round's head>"` (its own `head` is a later commit, never `since`
+  itself), `"code_review": "not run"` and `"confirms": {"<id>":
+  "closed" | "still open", …}` — the reviewer's classification of exactly the
+  findings the previous round sent to the fix round; a `still open` one is
+  recorded again in `findings` under its id, keeping the `source`, `severity`,
+  `class`, `blocking`, `audit`, `judged_by` and `violates` it was raised with
+  (the brief's `carry` prints them, `violates` excepted); a `closed` one is not
+  recorded again. It renders as a last line, `confirmed: <id> <state> · …`.
+  Round 1, the round after a waiver and the round after one with nothing to fix
+  are `full` (`round_kind` absent or `"full"`). The triage refuses any record
+  that breaks these rules, before any fix dispatch;
 - `<id>-round-<N>.<agent>.txt` — each agent's **full** report, verbatim
   (`code-review`, `reviewer`, `security-reviewer`): what a fix round is
   dispatched from (SKILL.md § 2c);
@@ -376,6 +421,8 @@ and round, written with the file-write tool (never through a shell string):
   "<operator handle>", "when": "<YYYY-MM-DD>", "reason": "<why, kept local>"}}`,
   recorded only on the operator's own say-so. It posts as `Independent review
   (round N) — waiver`, stating that it is operator-attested in the local record.
+  A waiver record holds nothing else (the triage refuses one that does); the
+  round after it is a full review.
 
 **Where each verdict comes from.** Each is produced by a rule, never typed:
 - `reviewer` is the `reviewer` report's own `### Verdict:` line (`APPROVE` or
@@ -389,7 +436,9 @@ and round, written with the file-write tool (never through a shell string):
   `security-reviewer` finding. `review-comment.jq` recomputes it and fails on a
   record that disagrees;
 - `code_review` is `not run`, `no findings` or the count of `/code-review`
-  findings.
+  findings — every one recorded: the triage refuses a count higher than the
+  round's `code-review` findings (a `still open` one re-recorded on a confirm
+  round is not counted), so none is dropped without a sign-off.
 
 **Post the copy.** Rendered by jq from the record — no reviewer prose ever sits
 in a shell string, where a finding quoting `$(…)` or a backtick would execute:
@@ -458,8 +507,96 @@ h="$(jq -enr 'input | select((has("waiver") | not) and .reviewer == "APPROVE"
   || { echo "[drain] $id: HEAD is not the commit round $N approved — re-review, STOP"; exit 3; }
 ```
 **3** = commits landed after the approving review: they are re-reviewed (the
-next round), except the comment-only `DEFERRED` breadcrumb commit of SKILL.md
-§ 2e, whose diff from `$h` the drain verifies is comment-only before 2f.
+next round, a full one), except the `DEFERRED` breadcrumb commit of SKILL.md
+§ 2e, which passes the breadcrumb check below instead.
+
+**The breadcrumb commit** — when the reviewed-head check exits 3 and the commits
+after the approved head are only the `DEFERRED` breadcrumb (SKILL.md § 2e "One
+follow-up per change"). The block checks for itself that the last round
+approved — reviewer `APPROVE`, security-reviewer `PASS` or `not triggered`,
+nothing left `fix-next-round`, nothing the triage still sends to a fix round —
+so run alone, on a resume, it passes no unapproved head. The diff from the
+approved head may only ADD lines, to files that already exist (or a new
+`DEFERRALS.md` at the root), and every added line must be a breadcrumb in its
+file's comment syntax — `#` in `.sh`, `.bash`, `.bats`, `.zsh`, `.jq`, `.py`,
+`.rb`, `.pl`, `.yml`, `.yaml`, `.toml`; `<!-- … -->` in `.md`, `.markdown`,
+`.html`, `.htm`; `//` in C-family, JS/TS, Go, JVM, Swift, Dart, Rust and PHP
+sources; `--` in `.sql`, `.lua` — reading `DEFERRED: AB#<the item's
+follow-up>` and, optionally, nothing but finding ids and class labels (the
+shared ID and CLASS patterns of `review-triage.jq`): a parenthesised list, an
+em-dash list, or both — `# DEFERRED: AB#900`,
+`<!-- DEFERRED: AB#900 (L1, SR-2) -->`, `# DEFERRED: AB#900 — duplicate-helper`;
+or, in `DEFERRALS.md`, a line
+`- AB#<the follow-up> — <class>[, <class>] — site: <path>`, the path of
+`A-Za-z0-9._/-` only (its `# Deferrals` title and blank lines aside). No added
+line is longer than 120 bytes or holds a carriage return. **No prose rides in
+this commit**: it is the one commit after the last review, written by the
+orchestrator, so its grammar is an allowlist — a note in words belongs in a
+breadcrumb the writer adds inside a fix dispatch, which the next round
+reviews. A file type with no comment syntax here (JSON, an unknown extension, a
+quoted path) takes no breadcrumb. A breadcrumb on a file's first line (it can
+displace a shebang) or after a line ending in `\` (it would split a continued
+command; spaces, tabs or a carriage return after the `\` count as the same) fails;
+so do a directive word (`noqa`, `shellcheck`, `eslint`, `pragma`, `nolint`,
+`istanbul`, `prettier`, `verifies`, `jshint`, `ts-ignore`, `ts-expect`, `nosec`,
+`nosemgrep`, `nosonar`, `gitleaks`), code after the comment, a deleted line, a
+new (other than `DEFERRALS.md`), removed, renamed or re-moded file, or a binary
+change — and the commits are re-reviewed:
+```sh
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'; fre='^AB#[0-9]{1,7}$'
+N="$(jq -n '[inputs.round] | max // 0' "$REVIEW_DIR/$id"-round-*.json 2>/dev/null)" || N=0
+h="$(jq -enr 'input | select((has("waiver") | not) and .reviewer == "APPROVE"
+                 and (.security_reviewer == "PASS" or .security_reviewer == "not triggered")
+                 and ([.findings[]? | select(.disposition == "fix-next-round")] | length) == 0)
+              | .head' "$REVIEW_DIR/$id-round-$N.json" 2>/dev/null)" \
+  && [[ $h =~ $re ]] \
+  && t="$(jq -c -n -f "$HARNESS/home/skills/drain/references/review-triage.jq" "$REVIEW_DIR/$id"-round-*.json)" \
+  && jq -en 'input | .fix_round == [] and .unsigned == []' <<<"$t" >/dev/null \
+  && fu="$(jq -r '.follow_up // ""' <<<"$t")" && [[ $fu =~ $fre ]] \
+  || { echo "[drain] $id: round $N is not an approving review of a recorded head, or there is no follow-up to breadcrumb — re-review, STOP"; exit 1; }
+g=(git -C "$WS" diff --no-ext-diff --no-textconv --no-color --no-renames)
+li="([A-Z][A-Z]?[A-Z]?[A-Z]?-?[0-9][0-9]?[0-9]?|[a-z]+(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?)"
+lc="[a-z]+(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?(-[a-z]+)?"
+sm="$("${g[@]}" --summary "$h" HEAD)" \
+  && ns="$("${g[@]}" --numstat "$h" HEAD)" \
+  && d="$("${g[@]}" --unified=1 "$h" HEAD)" \
+  && { [ -z "$sm" ] || [ "$sm" = " create mode 100644 DEFERRALS.md" ]; } \
+  && [ -n "$ns" ] && ! grep -qvE $'^[0-9]+\t0\t' <<<"$ns" \
+  && LC_ALL=C awk -v fu="$fu" -v li="$li" -v lc="$lc" '
+       BEGIN {
+         ls = li "(, " li ")*"
+         body = "[ \t]*DEFERRED: " fu "( [(]" ls "[)])?( — " ls ")?[ \t]*"
+         rx["#"] = "^[+][ \t]*#" body "$";   rx["//"] = "^[+][ \t]*//" body "$"
+         rx["--"] = "^[+][ \t]*--" body "$"; rx["<!--"] = "^[+][ \t]*<!--" body "-->[ \t]*$"
+         rx["list"] = "^[+]- " fu " — " lc "(, " lc ")* — site: [A-Za-z0-9._/-]+$"
+         deny = "noqa|shellcheck|eslint|pragma|nolint|istanbul|prettier|verifies|jshint|ts-ignore|ts-expect|nosec|nosemgrep|nosonar|gitleaks"
+       }
+       function kind(p) {
+         if (p == "b/DEFERRALS.md") return "list"
+         if (p ~ /[.](sh|bash|bats|zsh|jq|py|rb|pl|yml|yaml|toml)$/) return "#"
+         if (p ~ /[.](md|markdown|html|htm)$/) return "<!--"
+         if (p ~ /[.](js|jsx|mjs|cjs|ts|tsx|go|java|kt|kts|swift|dart|c|h|cc|cpp|hpp|cs|rs|scala|php)$/) return "//"
+         if (p ~ /[.](sql|lua)$/) return "--"
+         return ""
+       }
+       /^diff --git / { hdr = 1; k = ""; next }
+       hdr && /^[+][+][+] / { k = kind(substr($0, 5)); next }
+       /^@@ / { hdr = 0; prev = ""; split($3, a, ","); nl = substr(a[1], 2) + 0; next }
+       hdr { next }
+       /^ / { prev = $0; nl++; next }
+       /^[+]/ {
+         if (k == "list" && ($0 == "+# Deferrals" || $0 == "+")) { prev = $0; nl++; next }
+         if (k == "" || $0 ~ /\r/ || length($0) > 121 || $0 !~ rx[k] || tolower($0) ~ deny) bad = 1
+         else if (k != "list" && (nl == 1 || prev ~ /\\[ \t\r]*$/)) bad = 1
+         else ok++
+         prev = $0; nl++; next
+       }
+       { bad = 1 }
+       END { exit (bad || !ok) }' <<<"$d" \
+  || { echo "[drain] $id: the commits after round $N's head are not a $fu breadcrumb — re-review, STOP"; exit 1; }
+```
+It is a grammar check, not a proof the line is inert where it lands (a `#` line
+inside a heredoc is data): 2f's full bar still runs on the commit.
 `$REVIEW_DIR` is trusted local state, like the resume note: outside every
 worktree, written only by the drain (`docs/security.md`).
 **File mode** has no comment op and no read-back: the record is the same, its
