@@ -68,6 +68,10 @@ setup() {
   g -C "$WS" remote set-url origin "$ORIGIN"
 }
 
+# A rollout seals the release's directories read-only (SR-20); bats removes the
+# test's temp directory itself, so it is made writable again first.
+teardown() { chmod -R u+w "$BATS_TEST_TMPDIR" 2>/dev/null || true; }
+
 rollout()  { run bash "$WS/scripts/install.sh" --no-mcp --release "$1"; }
 realp()    { python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 
@@ -186,6 +190,7 @@ assert_release_in_effect() {
   local before; before="$(effect_fingerprint)"
   printf '\nunreleased_probe() { echo workspace-code; }\n' >> "$WS/home/hooks/lib.sh"
   g -C "$WS" add -A; g -C "$WS" commit -q -m "unreleased change"
+  # DEFERRED: AB#1056 (R31)
   # the change's tests run from the workspace and see the workspace's code ...
   run bash -c "source '$WS/home/hooks/lib.sh' >/dev/null 2>&1; unreleased_probe"
   [ "$status" -eq 0 ]
@@ -269,7 +274,9 @@ assert_release_in_effect() {
 @test "hardening (supporting, proves no scenario): a projected link with the expected text that resolves into a checkout fails the check" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   local r="$STORE/releases/$REL_A"
-  rm -rf "$r/home/hooks"
+  # the release is sealed read-only (SR-20): unsealed to be tampered with
+  chmod u+w "$r/home"
+  fixture_rm_rf "$r/home/hooks"
   ln -s "$WS/home/hooks" "$r/home/hooks"
   # ~/.claude/hooks still reads exactly as install.sh wrote it ...
   [ "$(readlink "$CLAUDE_DIR/hooks")" = "$STORE/current/home/hooks" ]

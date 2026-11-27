@@ -14,7 +14,7 @@ setup() {
 # (the per-test WS clone is made after make_scratch_repo is defined, below)
 
 teardown() {
-  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${FAKE_HOME:-}" ] && fixture_rm_rf "$FAKE_HOME"
   # AB#523's git-hooks tests use this — cleaned up here (not just at the end
   # of each test body) so a failed assertion mid-test can never abort before
   # cleanup runs and leave scratch state behind. Unset/empty in every other

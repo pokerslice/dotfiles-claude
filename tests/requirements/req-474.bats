@@ -61,7 +61,7 @@ setup() {
 }
 
 teardown() {
-  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${FAKE_HOME:-}" ] && fixture_rm_rf "$FAKE_HOME"
   [ -n "${SCRATCH_PARENT:-}" ] && rm -rf "$SCRATCH_PARENT"
   [ -n "${ELSEWHERE:-}" ] && rm -rf "$ELSEWHERE"
   true
@@ -141,8 +141,10 @@ teardown() {
 
   # The link itself is exactly what install.sh would have written; only the
   # target underneath it has since vanished (AB#1037: from the release in
-  # effect in the store; removing it from the clone changes nothing).
-  rm -rf "$STORE/current/templates"
+  # effect in the store; removing it from the clone changes nothing). The
+  # release is sealed read-only (SR-20), so it is unsealed to be damaged.
+  chmod u+w "$STORE/current/"
+  fixture_rm_rf "$STORE/current/templates"
 
   run bash "$SCRATCH_REPO/scripts/install.sh" --check
   [ "$status" -ne 0 ]

@@ -47,7 +47,7 @@ setup() {
 }
 
 teardown() {
-  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${FAKE_HOME:-}" ] && fixture_rm_rf "$FAKE_HOME"
   [ -n "${WORK:-}" ] && rm -rf "$WORK"
   true
 }

@@ -86,7 +86,7 @@ setup() {
 }
 
 teardown() {
-  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${FAKE_HOME:-}" ] && fixture_rm_rf "$FAKE_HOME"
   [ -n "${SCRATCH_PARENT:-}" ] && rm -rf "$SCRATCH_PARENT"
   true
 }
@@ -354,8 +354,10 @@ install_scratch() {
   [ ! -e "$STORE/current" ]
 
   # ... and --check, judging the release in effect, reports a link planted in
-  # it afterwards just the same.
+  # it afterwards just the same. (The release's directories are sealed read-only,
+  # AB#1037 SR-20: the plant needs its directory unsealed first.)
   install_scratch
+  chmod u+w "$STORE/current/scripts/forge"
   ln -sfn /etc/hosts "$STORE/current/scripts/forge/evilhost.sh"
   run bash "$SCRATCH_REPO/scripts/install.sh" --check
   [ "$status" -ne 0 ]

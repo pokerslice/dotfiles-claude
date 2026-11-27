@@ -85,6 +85,10 @@ setup() {
   done
 }
 
+# A rollout seals the release's directories read-only (SR-20); bats removes the
+# test's temp directory itself, so it is made writable again first.
+teardown() { chmod -R u+w "$BATS_TEST_TMPDIR" 2>/dev/null || true; }
+
 rollout()  { run bash "$WS/scripts/install.sh" --no-mcp --release "$1"; }
 realp()    { python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 
@@ -558,6 +562,8 @@ edit_attempt() {  # <tool> <path> [env assignments...]
   grep -qF "the release in effect, $REL_A, has home/hooks/lib.sh whose content is not what its manifest records" <<<"$output"
   cp "$PARENT/lib.sh.orig" "$f"; chmod a-w "$f"
   check; [ "$status" -eq 0 ]
+  # the release's directories are sealed too (SR-20): unsealed to plant a file
+  chmod u+w "$STORE/releases/$REL_A/home/hooks"
   echo planted > "$STORE/releases/$REL_A/home/hooks/planted.sh"
   check
   [ "$status" -ne 0 ]
@@ -579,8 +585,12 @@ edit_attempt() {  # <tool> <path> [env assignments...]
   # the manifest forged to agree with the change is caught against git
   if command -v sha256sum >/dev/null 2>&1; then sha="$(sha256sum "$f" | cut -c1-64)"; else sha="$(shasum -a 256 "$f" | cut -c1-64)"; fi
   blob="$(git hash-object --no-filters "$f")"
+  # the release directory is sealed (SR-20): opened to forge the manifest, then
+  # sealed again so the forgery is judged on its own
+  chmod u+w "$r"
   jq --arg s "$sha" --arg b "$blob" '(.files[] | select(.path == "home/hooks/lib.sh")) |= (.sha256 = $s | .blob = $b)' "$m" > "$m.new"
   mv "$m.new" "$m"
+  chmod a-w "$r"
   rollback
   [ "$status" -ne 0 ]
   grep -qF "the previous release $REL_A has a manifest that does not match commit" <<<"$output"
@@ -797,4 +807,301 @@ edit_attempt() {  # <tool> <path> [env assignments...]
   grep -qxF "  (projection not judged: no release in effect)" <<<"$output"
   grep -qF "check FAILED" <<<"$output"
   grep -qF "no release is in effect on this machine ($STORE/current is missing)" <<<"$output"
+}
+
+# --- Hardening, AB#1037 round 3 (supporting, proves no scenario) --------------
+
+# A PATH directory whose <cmd> fails when its first or last argument matches
+# <glob>, and otherwise runs the real <cmd>.
+shim() {  # <dir> <cmd> <first|last> <glob>
+  local real; real="$(command -v "$2")"
+  mkdir -p "$1"
+  if [ "$3" = first ]; then
+    printf '#!/bin/sh\ncase "$1" in %s) echo "%s: refused" >&2; exit 1 ;; esac\nexec %s "$@"\n' "$4" "$2" "$real" > "$1/$2"
+  else
+    printf '#!/bin/sh\nfor a; do last="$a"; done\ncase "$last" in %s) echo "%s: refused" >&2; exit 1 ;; esac\nexec %s "$@"\n' "$4" "$2" "$real" > "$1/$2"
+  fi
+  chmod +x "$1/$2"
+}
+
+# One write by the edit gate <hook> to <path>; the rest are env(1) arguments.
+gate_write() {  # <hook> <path> [env args...]
+  local hook="$1" path="$2"
+  shift 2
+  printf '{"tool_name":"Write","tool_input":{"file_path":"%s"}}' "$path" | env "$@" "$hook"
+}
+
+# hardening (supporting, proves no scenario): R20 / CR-11 — origin is asked as the operator's git would ask it
+@test "hardening (supporting, proves no scenario): R20 CR-11 the origin is asked with the operator's global git config, and git's own error is shown when it cannot be" {
+  # a private origin reached through an insteadOf in the operator's global config
+  printf '[url "%s"]\n\tinsteadOf = https://harness.example.invalid/harness.git\n' "$ORIGIN" > "$HOME/.gitconfig"
+  g -C "$WS" remote set-url origin https://harness.example.invalid/harness.git
+  run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # an origin that cannot be asked: refused, with git's own words
+  g -C "$WS" remote set-url origin "$PARENT/nowhere.git"
+  run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B"
+  [ "$status" -ne 0 ]
+  grep -qF "could not ask origin ($PARENT/nowhere.git) whether release $REL_B is published — git ls-remote failed: " <<<"$output"
+  grep -qE "fatal: .*nowhere.git" <<<"$output"
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): SR-16 — a tree substituted in the clone's object store is not exported
+@test "hardening (supporting, proves no scenario): SR-16 a tree object overwritten in the clone's object store does not reach the release" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local real evil blob obj="$WS/.git/objects"
+  real="$(g -C "$WS" rev-parse "$REL_B:home/hooks")"
+  blob="$(echo planted | g -C "$WS" hash-object -w --stdin)"
+  evil="$({ g -C "$WS" ls-tree "$real"; printf '100644 blob %s\tplanted-by-tree.sh\n' "$blob"; } | g -C "$WS" mktree)"
+  [ -f "$obj/${real:0:2}/${real:2}" ] && [ -f "$obj/${evil:0:2}/${evil:2}" ]
+  chmod u+w "$obj/${real:0:2}/${real:2}"
+  cp "$obj/${evil:0:2}/${evil:2}" "$obj/${real:0:2}/${real:2}"
+  # control: the clone's recursive listing of the release commit — the read the
+  # export once made from the clone — now names the planted file (git checks
+  # no hash on that path)
+  g -C "$WS" ls-tree -r --full-tree "$REL_B" | grep -q 'home/hooks/planted-by-tree.sh'
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ ! -e "$STORE/releases/$REL_B/home/hooks/planted-by-tree.sh" ]
+  [ ! -e "$CLAUDE_DIR/hooks/planted-by-tree.sh" ]
+  assert_artifacts_from "$REL_B"
+}
+
+# hardening (supporting, proves no scenario): SR-17 — reachability is walked in origin's commits, not the clone's
+@test "hardening (supporting, proves no scenario): SR-17 reachability is judged from the commits fetched from origin, not from the clone's object store" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  # origin's default branch moves on from a clone this workspace never fetched
+  local pusher="$PARENT/pusher" tip
+  git clone -q "$ORIGIN" "$pusher"
+  echo more > "$pusher/home/hooks/more"
+  g -C "$pusher" add -A; g -C "$pusher" commit -q -m more; g -C "$pusher" push -q origin HEAD:main
+  tip="$(g -C "$ORIGIN" rev-parse main)"
+  ! g -C "$WS" cat-file -e "$tip^{commit}" 2>/dev/null
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  # a tag off the default branch is still refused, judged there, whatever the
+  # clone's own commit-graph says
+  g -C "$WS" checkout -q -b side "$REL_A"
+  echo side > "$WS/home/hooks/side-only"; g -C "$WS" add -A; g -C "$WS" commit -q -m side
+  g -C "$WS" tag v9.9.1
+  g -C "$WS" commit-graph write --reachable
+  g -C "$WS" push -q origin side refs/tags/v9.9.1
+  rollout v9.9.1
+  [ "$status" -ne 0 ]
+  grep -qF "'v9.9.1' ($(g -C "$WS" rev-parse v9.9.1)) is not reachable from origin's default branch main" <<<"$output"
+  assert_artifacts_from "$REL_B"
+}
+
+# hardening (supporting, proves no scenario): SR-18 — a clone that fetches missing objects on demand is refused
+@test "hardening (supporting, proves no scenario): SR-18 a partial clone is refused before anything is read from it" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  g -C "$WS" config remote.origin.promisor true
+  g -C "$WS" config remote.origin.partialclonefilter blob:none
+  rollout "$REL_B"
+  [ "$status" -ne 0 ]
+  grep -qF "$WS is a partial clone (remote.origin.promisor)" <<<"$output"
+  assert_artifacts_from "$REL_A"
+  g -C "$WS" config --unset remote.origin.promisor
+  g -C "$WS" config --unset remote.origin.partialclonefilter
+  g -C "$WS" config core.repositoryformatversion 1
+  g -C "$WS" config extensions.partialClone origin
+  rollout "$REL_B"
+  [ "$status" -ne 0 ]
+  grep -qF "$WS is a partial clone (extensions.partialclone)" <<<"$output"
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): SR-15 — only a release origin still publishes is put back, repaired or passes --check
+@test "hardening (supporting, proves no scenario): SR-15 rollback, repair and --check refuse a stored release its origin does not publish" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  # a copy of A re-labelled as an unpublished commit with the very same tree
+  local side r="$STORE/releases/v9.9.9" m
+  side="$(g -C "$WS" commit-tree -p "$REL_A" -m unpublished "$REL_A^{tree}")"
+  cp -R "$STORE/releases/$REL_A" "$r"
+  chmod -R u+w "$r"
+  m="$r/.release.json"
+  jq --arg c "$side" '.tag = "v9.9.9" | .commit = $c' "$m" > "$PARENT/m.json"
+  cp "$PARENT/m.json" "$m"
+  chmod 444 "$m"
+  find "$r" -type d -exec chmod 555 {} +
+  rm "$STORE/previous"; ln -s releases/v9.9.9 "$STORE/previous"
+  rollback
+  [ "$status" -ne 0 ]
+  grep -qF "the previous release v9.9.9 is not a published release: its origin ($ORIGIN) has no tag v9.9.9" <<<"$output"
+  assert_artifacts_from "$REL_B"
+  # in effect: --check fails, and a plain run does not repair it
+  rm "$STORE/current"; ln -s releases/v9.9.9 "$STORE/current"
+  check
+  [ "$status" -ne 0 ]
+  grep -qF "the release in effect, v9.9.9, is not a published release: its origin ($ORIGIN) has no tag v9.9.9" <<<"$output"
+  run bash "$WS/scripts/install.sh" --no-mcp
+  [ "$status" -ne 0 ]
+  grep -qF "the release in effect, v9.9.9, is not a published release" <<<"$output"
+  # a published tag moved at origin no longer names the release in the store
+  rm "$STORE/current"; ln -s "releases/$REL_B" "$STORE/current"
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  g -C "$ORIGIN" tag -f "$REL_B" "$REL_A" >/dev/null
+  check
+  [ "$status" -ne 0 ]
+  grep -qF "the release in effect, $REL_B, is not the published release: its origin's ($ORIGIN) tag $REL_B names $(g -C "$WS" rev-parse "$REL_A")" <<<"$output"
+}
+
+# hardening (supporting, proves no scenario): R22 / CR-10 / SR-19 — a failed first rollout leaves nothing dangling
+@test "hardening (supporting, proves no scenario): R22 CR-10 SR-19 a first rollout that fails after the commit point keeps its release in effect and leaves no link or hook dangling" {
+  # the layout before releases: links straight into the clone
+  local l
+  for l in CLAUDE.md:home/CLAUDE.md agents:home/agents hooks:home/hooks boards:scripts/boards templates:templates; do
+    ln -s "$WS/${l#*:}" "$CLAUDE_DIR/${l%%:*}"
+  done
+  # a link the apply pass makes late (after hooks and agents moved onto the store) cannot be made
+  shim "$PARENT/shim" ln last '*/skills/drain'
+  PATH="$PARENT/shim:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -ne 0 ]
+  grep -qF "the first rollout of $REL_A stopped before it was whole — $REL_A stays in effect" <<<"$output"
+  grep -qF "install FAILED" <<<"$output"
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  [ ! -e "$STORE/.switch" ]
+  # nothing in ~/.claude dangles, and every hook the settings name is there
+  [ -z "$(find "$CLAUDE_DIR" -type l ! -exec test -e {} \; -print)" ]
+  local cmd n=0
+  while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    n=$((n + 1))
+    [ -e "${cmd%% *}" ] || { echo "the settings name a missing hook: $cmd" >&2; return 1; }
+  done < <(jq -r '.hooks[]?[]?.hooks[]?.command' "$CLAUDE_DIR/settings.json")
+  [ "$n" -gt 0 ]
+  # a plain run finishes it
+  run bash "$WS/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): CR-14 / R28 — a stale copy moved aside is put back
+@test "hardening (supporting, proves no scenario): CR-14 R28 re-rolling a stored release whose new copy cannot be moved in puts the earlier copy back" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  shim "$PARENT/shim" mv first '*/.staging.*'
+  PATH="$PARENT/shim:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -ne 0 ]
+  grep -qF "the earlier releases/$REL_A is back in place" <<<"$output"
+  [ -d "$STORE/releases/$REL_A" ] && [ ! -L "$STORE/releases/$REL_A" ]
+  [ -z "$(find "$STORE" -mindepth 1 -maxdepth 1 -name '.retired.*' -print)" ]
+  [ "$(readlink "$STORE/current")" = "releases/$REL_B" ]
+  [ -e "$STORE/previous/.release.json" ]
+  rollback; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): SR-22 / CR-14 — what a killed run left aside is put back
+@test "hardening (supporting, proves no scenario): SR-22 CR-14 a release copy a killed run moved aside is put back by the next run" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  # killed between moving releases/A aside and moving its new copy in
+  chmod u+w "$STORE/releases/$REL_A"
+  mv "$STORE/releases/$REL_A" "$STORE/.retired.$REL_A.99999"
+  mkdir -m 755 "$STORE/.staging.killed"
+  run bash "$WS/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "note: put back releases/$REL_A, which an interrupted run had moved aside to replace" <<<"$output"
+  [ ! -e "$STORE/.retired.$REL_A.99999" ] && [ ! -e "$STORE/.staging.killed" ]
+  rollback; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): CR-12 — the preflight finds what --check would find
+@test "hardening (supporting, proves no scenario): CR-12 a nested harness-source setting refuses the rollout before the commit point, as --check would fail it" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A.json"
+  # in the machine overlay
+  printf '{"env": {"HARNESS_SOURCE": "%s"}}\n' "$WS" > "$CLAUDE_DIR/settings.machine.json"
+  rollout "$REL_B"
+  [ "$status" -ne 0 ]
+  grep -qF "rollout of $REL_B refused — the release in effect is unchanged ($REL_A)" <<<"$output"
+  grep -qF "FAIL: $CLAUDE_DIR/settings.machine.json sets env.HARNESS_SOURCE — no setting can substitute a workspace" <<<"$output"
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A.json"
+  rm "$CLAUDE_DIR/settings.machine.json"
+  # in the project settings of the directory the run starts in
+  mkdir -p "$PARENT/project/.claude"
+  printf '{"env": {"CLAUDE_HARNESS_SOURCE": "%s"}}\n' "$WS" > "$PARENT/project/.claude/settings.local.json"
+  run bash -c "cd '$PARENT/project' && bash '$WS/scripts/install.sh' --no-mcp --release '$REL_B'"
+  [ "$status" -ne 0 ]
+  grep -qF "$PARENT/project/.claude/settings.local.json sets env.CLAUDE_HARNESS_SOURCE" <<<"$output"
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  rm -rf "$PARENT/project"
+  # in the settings the release itself renders
+  jq '.env.HARNESS_SOURCE = "/somewhere"' "$WS/home/settings.base.json" > "$PARENT/base.json"
+  cp "$PARENT/base.json" "$WS/home/settings.base.json"
+  release_ws v9.8.5
+  rollout v9.8.5
+  [ "$status" -ne 0 ]
+  grep -qF "the settings release v9.8.5 renders set env.HARNESS_SOURCE" <<<"$output"
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A.json"
+}
+
+# hardening (supporting, proves no scenario): CR-13 — the edit gate covers a store that does not exist yet
+@test "hardening (supporting, proves no scenario): CR-13 the edit gate refuses writes that would create the release store or anything in it" {
+  local hook="$REPO_ROOT/home/hooks/gate-tracked-edit.sh" p alt="$BATS_TEST_TMPDIR/not-yet-a-store"
+  [ ! -e "$STORE" ] && [ ! -e "$alt" ]
+  for p in "$STORE" "$STORE/current" "$STORE/releases/v1/home/hooks/lib.sh" "$STORE/releases/v1/.release.json" \
+           "$STORE/.lock/pid" "$HOME/.CLAUDE-HARNESS/current"; do
+    run gate_write "$hook" "$p" -u CLAUDE_HARNESS_STORE
+    [ "$status" -eq 2 ] || { echo "a write to $p was not refused ($status): $output" >&2; return 1; }
+    grep -qF "lies in the release store ($STORE)" <<<"$output"
+  done
+  run gate_write "$hook" "$alt/current" CLAUDE_HARNESS_STORE="$alt"
+  [ "$status" -eq 2 ]
+  # controls: a sibling name and an ordinary path are not refused
+  for p in "$HOME/.claude-harness-notes/x.md" "$PARENT/notes.txt"; do
+    run gate_write "$hook" "$p" -u CLAUDE_HARNESS_STORE
+    [ "$status" -eq 0 ] || { echo "a write to $p was refused: $output" >&2; return 1; }
+  done
+}
+
+# hardening (supporting, proves no scenario): SR-20 — a release's directories are sealed
+@test "hardening (supporting, proves no scenario): SR-20 every directory of a release is read-only, --check fails on a writable one, and a sealed release is still replaced" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  [ -z "$(find "$STORE/releases/$REL_A" -type d -perm -200 -print)" ]
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  chmod u+w "$STORE/releases/$REL_A/home/hooks"
+  check
+  [ "$status" -ne 0 ]
+  grep -qF "the release in effect, $REL_A, holds the directory home/hooks writable" <<<"$output"
+  chmod a-w "$STORE/releases/$REL_A/home/hooks"
+  check; [ "$status" -eq 0 ]
+  # re-rolling A once B is in effect replaces its sealed copy
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -z "$(find "$STORE" -mindepth 1 -maxdepth 1 -name '.retired.*' -print)" ]
+  [ -z "$(find "$STORE/releases/$REL_A" -type d -perm -200 -print)" ]
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): SR-21 — a store path the deny rules cannot name exactly
+@test "hardening (supporting, proves no scenario): SR-21 a store path holding a glob or rule character is refused and nothing is created" {
+  local s
+  for s in "$BATS_TEST_TMPDIR/st[ore]" "$BATS_TEST_TMPDIR/st*re" "$BATS_TEST_TMPDIR/st(re)" "$BATS_TEST_TMPDIR/st{a,b}"; do
+    CLAUDE_HARNESS_STORE="$s" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+    [ "$status" -ne 0 ] || { echo "$s was not refused" >&2; return 1; }
+    grep -qF "holds a character a permission rule reads as a pattern" <<<"$output"
+    [ ! -e "$s" ]
+  done
+  [ ! -e "$CLAUDE_DIR/hooks" ]
+}
+
+# hardening (supporting, proves no scenario): SR-22 — a planted pointer cannot forge a line
+@test "hardening (supporting, proves no scenario): SR-22 a planted current link is named quoted, never printed raw" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rm "$STORE/current"
+  ln -s "$(printf 'releases/x\nFAIL: forged')" "$STORE/current"
+  check
+  [ "$status" -ne 0 ]
+  grep -qF "which is not a release name" <<<"$output"
+  ! grep -q '^FAIL: forged' <<<"$output"
 }

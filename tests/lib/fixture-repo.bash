@@ -65,6 +65,7 @@ fixture_installer_env() {
   local real_home
   unset CLAUDE_HARNESS_STORE HARNESS_SOURCE CLAUDE_HARNESS_SOURCE
   # The account's home from the password database, not from $HOME.
+  # DEFERRED: AB#1056 (R27)
   real_home="$(perl -e 'print((getpwuid($<))[7])' 2>/dev/null)" || real_home=''
   [ -z "$real_home" ] || real_home="$(cd "$real_home" 2>/dev/null && pwd -P)" || real_home=''
   if [ -z "${HOME:-}" ] || { [ -n "$real_home" ] && [ "$(cd "$HOME" 2>/dev/null && pwd -P)" = "$real_home" ]; }; then
@@ -72,6 +73,21 @@ fixture_installer_env() {
     return 1
   fi
   export CLAUDE_HARNESS_STORE="$HOME/.claude-harness"
+}
+
+# fixture_rm_rf PATH... — remove fixture trees that may hold a release store.
+# install.sh seals every directory of a release read-only (AB#1037, SR-20), so
+# a plain `rm -rf` of a fake HOME that a rollout wrote into fails; each tree is
+# made writable first. A symlink operand is removed, never followed.
+fixture_rm_rf() {
+  local p
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    if [ -L "$p" ]; then rm -f "$p"; continue; fi
+    [ -e "$p" ] || continue
+    chmod -R u+w "$p" 2>/dev/null || true
+    rm -rf "$p"
+  done
 }
 
 # fixture_repo_copy TEMPLATE_DIR DEST_DIR
