@@ -172,8 +172,13 @@ fi
 # non-default store is covered even where the variable is not exported). Each is
 # compared BY INODE with every ancestor of the resolved path (hook_rel_under).
 # Fails closed; CLAUDE_GATE_OVERRIDE does not apply: only install.sh writes a
-# release.
+# release. A candidate that does not exist YET (or is a dangling link) is
+# covered too (CR-13): it is where install.sh will create the store, so an edit
+# tool creating it — or a forged releases/<tag>, manifest, current link or lock
+# in it — is refused the same way. Its deepest existing ancestor is compared by
+# inode, the names below it one by one (hook_maybe_same_name).
 _stores=()
+# DEFERRED: AB#1056 (R25)
 case "${CLAUDE_HARNESS_STORE:-}" in
   /*) _stores+=("$CLAUDE_HARNESS_STORE") ;;
 esac
@@ -185,9 +190,36 @@ case "$_self" in
     [ -L "$_s/current" ] && _stores+=("$_s")
     ;;
 esac
+# DEFERRED: AB#1056 (R24)
 for _s in ${_stores[@]+"${_stores[@]}"}; do
-  [ -d "$_s" ] || continue
-  if hook_rel_under "$abs" "$_s" >/dev/null; then
+  _in_store=0
+  if [ -d "$_s" ]; then
+    hook_rel_under "$abs" "$_s" >/dev/null && _in_store=1
+  elif _sp="$(hook_abs_path "$_s")"; then
+    _tail="$(hook_missing_tail "$_sp")"
+    if [ -n "$_tail" ]; then
+      _base="${_sp%/"$_tail"}"
+      [ -n "$_base" ] || _base="/"
+      if _below="$(hook_rel_under "$abs" "$_base")"; then
+        _in_store=1
+        while [ -n "$_tail" ]; do
+          _x="${_tail%%/*}" _y="${_below%%/*}"
+          # Names of different lengths with no non-ASCII byte cannot fold onto
+          # each other: decided without a fork (every edit under the store's
+          # parent passes here).
+          if [ -z "$_below" ] \
+             || { [ "$_x" != "$_y" ] && [ "${#_x}" -ne "${#_y}" ] && ! hook_has_non_ascii "$_x$_y"; } \
+             || { [ "$_x" != "$_y" ] && ! hook_maybe_same_name "$_x" "$_y"; }; then
+            _in_store=0
+            break
+          fi
+          case "$_tail" in */*) _tail="${_tail#*/}" ;; *) _tail="" ;; esac
+          case "$_below" in */*) _below="${_below#*/}" ;; *) _below="" ;; esac
+        done
+      fi
+    fi
+  fi
+  if [ "$_in_store" -eq 1 ]; then
     hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
       "write into the release store $_s — only install.sh writes a release (AB#1037)" "$tool"
     echo "BLOCKED: '$file' lies in the release store ($_s), which holds the harness in effect. Only install.sh writes there: change the harness in a workspace, release it, and roll the release out (bash scripts/install.sh --release <tag>)." >&2
