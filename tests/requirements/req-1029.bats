@@ -1199,23 +1199,31 @@ sr23_run() {  # <install.sh args...>
 
 # hardening (supporting, proves no scenario): SR-26 — no user-info of an http(s) origin reaches the store or the output
 @test "hardening (supporting, proves no scenario): SR-26 a token given as the user name of an https origin is never written to the manifest or printed" {
-  local plain=https://harness.example.invalid/harness.git
-  printf '[url "%s"]\n\tinsteadOf = https://ghp_SR26token@harness.example.invalid/harness.git\n\tinsteadOf = https://x-access-token:ghp_SR26pass@harness.example.invalid/harness.git\n\tinsteadOf = %s\n' \
-    "$ORIGIN" "$plain" > "$HOME/.gitconfig"
-  g -C "$WS" remote set-url origin https://ghp_SR26token@harness.example.invalid/harness.git
+  local plain=https://harness.example.invalid/harness.git tok user pass
+  # The secrets are made at run time, never spelled in this file: a release
+  # exports the committed tree, this test file included, so a literal here
+  # would sit in every release's copy and match the store-wide assertion.
+  tok="ghp_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  user="usr$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  pass="pw$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  [ "${#tok}" -eq 20 ] && [ "${#user}" -eq 19 ] && [ "${#pass}" -eq 18 ]
+  printf '[url "%s"]\n\tinsteadOf = https://%s@harness.example.invalid/harness.git\n\tinsteadOf = https://%s:%s@harness.example.invalid/harness.git\n\tinsteadOf = %s\n' \
+    "$ORIGIN" "$tok" "$user" "$pass" "$plain" > "$HOME/.gitconfig"
+  g -C "$WS" remote set-url origin "https://$tok@harness.example.invalid/harness.git"
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   [ "$(jq -r '.origin' "$STORE/releases/$REL_A/.release.json")" = "$plain" ]
-  lacks ghp_SR26token "$STORE"
-  lacks ghp_SR26token -
+  lacks "$tok" "$STORE"
+  lacks "$tok" -
   # user and password: both dropped
-  g -C "$WS" remote set-url origin https://x-access-token:ghp_SR26pass@harness.example.invalid/harness.git
+  g -C "$WS" remote set-url origin "https://$user:$pass@harness.example.invalid/harness.git"
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   [ "$(jq -r '.origin' "$STORE/releases/$REL_B/.release.json")" = "$plain" ]
-  lacks ghp_SR26pass "$STORE"
-  lacks ghp_SR26pass -
-  lacks x-access-token -
+  lacks "$user" "$STORE"
+  lacks "$pass" "$STORE"
+  lacks "$user" -
+  lacks "$pass" -
   # the recorded origin is the one rollback and --check ask
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --check
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
