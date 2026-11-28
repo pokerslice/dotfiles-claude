@@ -933,14 +933,32 @@ remove_tree() {
 }
 
 # run_work — create the run's private work directory once (mode 700) and print
-# nothing; 1 when it cannot be made. A run that holds the store's lock keeps it
-# IN the store (outside every agent's write reach, like the releases); --check
-# and a dry run, which write nothing to the store, use $TMPDIR.
+# nothing; 1 when it cannot be made, RUN_WORK_WHY saying why. It is always IN
+# the release store, outside every agent's write reach like the releases — for
+# --check and every dry run too, which hold no lock (SR-23): the fresh
+# repository origin is fetched into, whose config git reads, and the temp files
+# a verdict is computed from never sit in $TMPDIR or anywhere else an agent can
+# write. The store must exist and pass the store's own checks
+# (store_path_problem); there is no fallback. The directory goes when the run
+# ends (release_cleanup); one a killed run left is removed by the next locked
+# run's store_sweep.
+RUN_WORK_WHY=''
 run_work() {
   [ -z "$RUN_WORK" ] || return 0
-  local base="${TMPDIR:-/tmp}"
-  [ "$LOCK_HELD" -eq 0 ] || base="$STORE"
-  RUN_WORK="$(mktemp -d "$base/.install-work.XXXXXX")" || { RUN_WORK=''; return 1; }
+  local why
+  RUN_WORK_WHY=''
+  if [ -z "$STORE" ] || { [ ! -e "$STORE" ] && [ ! -L "$STORE" ]; }; then
+    RUN_WORK_WHY="the release store ${STORE:-(none)} does not exist, and install.sh works only inside it (never in \$TMPDIR, which agents can write)"
+    return 1
+  fi
+  if ! why="$(store_path_problem "$STORE")"; then
+    RUN_WORK_WHY="$why, so no work directory is made in the release store"
+    return 1
+  fi
+  RUN_WORK="$(mktemp -d "$STORE/.install-work.XXXXXX")" || {
+    RUN_WORK='' RUN_WORK_WHY="mktemp could not create a work directory in the release store $STORE"
+    return 1
+  }
   chmod 700 "$RUN_WORK"
 }
 
@@ -984,6 +1002,7 @@ fresh_git() {
 # helper, an insteadOf rewrite or a proxy for a private origin lives, and no
 # agent can write it. The environment still cannot select a repository or inject
 # configuration (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT).
+# DEFERRED: AB#1056 (SR-27)
 ORIGIN_NET_ENV=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR
   -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
   -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT
@@ -1005,6 +1024,7 @@ fresh_repo() {
 # and fd:: transports are off whatever any config says (an insteadOf rewrite
 # into ext:: included); the working directory is the clone, so a relative
 # origin URL resolves as git would there.
+# DEFERRED: AB#1056 (SR-27)
 origin_net() {
   local dir="$REPO_DIR"
   [ -d "$dir" ] || dir=/
@@ -1023,13 +1043,13 @@ origin_err() {
   if [ -f "$RUN_WORK/origin.err" ]; then
     e="$(grep -v '^[[:space:]]*$' "$RUN_WORK/origin.err" | head -n 3 | LC_ALL=C tr '\n' ' ' | LC_ALL=C tr -d '[:cntrl:]')" || e=''
   fi
-  e="$(printf '%s' "$e" | sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@ ]*@#\1***@#g')"
+  e="$(printf '%s' "$e" | sed -E 's|([A-Za-z][A-Za-z0-9+.-]*://)[^/?# ]*@|\1***@|g')"
   printf '%s' "${e:-git printed nothing}"
 }
 
 # origin_show <url> — the URL as it may be printed: any user-info is masked.
 origin_show() {
-  printf '%s' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1***@#'
+  printf '%s' "$1" | sed -E 's|^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@|\1***@|'
 }
 
 # origin_url_problem <url> — why install.sh would not ask <url> (and return 1):
@@ -1045,10 +1065,24 @@ origin_url_problem() {
   return 0
 }
 
+# origin_drop_userinfo <http(s) URL> — the URL with ALL its user-info (a user
+# name, a password, a token given as either) removed: everything between the
+# scheme and the last '@' of the authority (which ends at the first '/', '?' or
+# '#').
+origin_drop_userinfo() {
+  local u="$1" scheme rest auth tail
+  scheme="${u%%://*}" rest="${u#*://}"
+  auth="${rest%%[/?#]*}" tail="${rest#"$auth"}"
+  printf '%s://%s%s' "$scheme" "${auth##*@}" "$tail"
+}
+
 # release_origin_url — read origin's URL from this clone's config, once, into
 # ORIGIN_URL, and the spelling a manifest records into ORIGIN_RECORD: a local
-# path made absolute (so the check can ask the same origin from any directory),
-# a password in the URL dropped (never written to the store).
+# path made absolute (so the check can ask the same origin from any directory);
+# an http(s) URL with all its user-info dropped (a token is often given as the
+# user name: SR-26) and any other URL with its password dropped, so no
+# credential is ever written to the store. Every refusal is named with bad()
+# before it returns 1 (SR-25): a caller may return on it without a word.
 ORIGIN_URL=''
 ORIGIN_RECORD=''
 release_origin_url() {
@@ -1059,11 +1093,13 @@ release_origin_url() {
     return 1
   fi
   if ! why="$(origin_url_problem "$u")"; then
+    # DEFERRED: AB#1056 (R35)
     bad "this clone's origin URL ($why"
     return 1
   fi
   ORIGIN_URL="$u" ORIGIN_RECORD="$u"
   case "$u" in
+    [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) ORIGIN_RECORD="$(origin_drop_userinfo "$u")" ;;
     *://*) ORIGIN_RECORD="$(printf '%s' "$u" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)([^/@:]*):[^/@]*@#\1\2@#')" ;;
     /*) ;;
     *)
@@ -1071,12 +1107,18 @@ release_origin_url() {
       case "${u%%/*}" in
         *:*) ;;
         *)
-          d="$(cd "$REPO_DIR" 2>/dev/null && cd -P "$(dirname "$u")" 2>/dev/null && pwd)" \
-            && ORIGIN_RECORD="${d%/}/$(basename "$u")"
+          # DEFERRED: AB#1056 (SR-24)
+          if ! d="$(cd "$REPO_DIR" 2>/dev/null && cd -P "$(dirname "$u")" 2>/dev/null && pwd)"; then
+            ORIGIN_URL='' ORIGIN_RECORD=''
+            bad "this clone's origin URL $(origin_show "$u") is a relative path whose directory does not resolve from $REPO_DIR — refused: the manifest records origin as an absolute path, so rollback, repair and --check can ask the same origin from anywhere; set origin to an absolute path or a URL"
+            return 1
+          fi
+          ORIGIN_RECORD="${d%/}/$(basename "$u")"
           ;;
       esac
       ;;
   esac
+  return 0
 }
 
 # origin_ask <url> <tag> <full|tip> — ask origin for release <tag> and fetch it
@@ -1093,7 +1135,7 @@ origin_ask() {
   local -a spec=("+refs/tags/$tag:refs/tags/$tag") shallow=()
   ORIGIN_TAG_COMMIT='' ORIGIN_HEAD='' ORIGIN_HEAD_NAME='' ORIGIN_WHY=''
   if ! fresh_repo; then
-    ORIGIN_WHY="could not create a fresh repository to fetch it into"
+    ORIGIN_WHY="could not create a fresh repository to fetch it into${RUN_WORK_WHY:+: $RUN_WORK_WHY}"
     return 1
   fi
   if ! out="$(origin_net ls-remote --symref "$url" HEAD "refs/tags/$tag" "refs/tags/$tag^{}")"; then
@@ -1625,7 +1667,10 @@ release_verify_copy() (
   local dir="$1" tag="$2" t why commit tree n_files n_links p want got lt
   why="$(release_manifest_problem "$dir" "$tag")" || { echo "$why"; exit 1; }
   release_hasher || { echo "cannot be re-hashed: neither sha256sum nor shasum is on PATH"; exit 1; }
-  t="$(mktemp -d "${RUN_WORK:-${TMPDIR:-/tmp}}/install-verify.XXXXXX")" || { echo "cannot be verified: no temp directory"; exit 1; }
+  # Its temp files live in the run's work directory in the store (SR-23): with
+  # none, there is nothing to verify against, and nowhere else is used.
+  [ -n "$RUN_WORK" ] && [ -d "$RUN_WORK" ] || { echo "cannot be verified: the run has no work directory in the release store${RUN_WORK_WHY:+ ($RUN_WORK_WHY)}"; exit 1; }
+  t="$(mktemp -d "$RUN_WORK/install-verify.XXXXXX")" || { echo "cannot be verified: no temp directory in the run's work directory"; exit 1; }
   trap 'rm -rf "$t"' EXIT
   if [ -n "$(find "$dir" ! -user "$(id -u)" -print 2>/dev/null | head -n 1)" ] \
      || [ -n "$(find "$dir" \( -perm -020 -o -perm -002 \) ! -type l -print 2>/dev/null | head -n 1)" ]; then
@@ -1747,9 +1792,10 @@ release_verify_copy() (
 # repository (origin_ask), and everything after — the commit's tree, the
 # ancestry, the export — is read from there, never from the clone's objects or
 # commit-graph (SR-16, SR-17). Sets REL_COMMIT and REL_TREE.
+REL_UNASKED=0
 release_verify_tag() {
   local tag="$1" commit remote why rc=0
-  REL_COMMIT='' REL_TREE=''
+  REL_COMMIT='' REL_TREE='' REL_UNASKED=0
   case "$tag" in
     .|..|*/*|'~'*)
       bad "'$tag' names a path, not a release — a workspace is never put into effect; roll out a published release tag"
@@ -1761,6 +1807,7 @@ release_verify_tag() {
     return 1
   fi
   if ! why="$(release_clone_problem)"; then
+    # DEFERRED: AB#1056 (R36)
     bad "$REPO_DIR $why — refused: a release's content is read from this clone, and nothing in it may substitute what a commit holds. Remove it, or roll out from a clean clone"
     return 1
   fi
@@ -1769,6 +1816,14 @@ release_verify_tag() {
     return 1
   fi
   release_origin_url || return 1
+  # A dry run before any store exists has nowhere to fetch origin into: the
+  # fresh repository lives only in the store, never in $TMPDIR (SR-23). It does
+  # not ask; the rollout, which creates the store, verifies the tag in full.
+  if [ "$DRY_RUN" -eq 1 ] && [ "$LOCK_HELD" -eq 0 ] && [ -n "$STORE" ] \
+     && [ ! -e "$STORE" ] && [ ! -L "$STORE" ]; then
+    REL_COMMIT="$commit" REL_UNASKED=1
+    return 0
+  fi
   origin_ask "$ORIGIN_URL" "$tag" full || rc=$?
   case "$rc" in
     0) ;;
@@ -1907,7 +1962,7 @@ exit 0;
 # writable).
 release_export() {
   local commit="$1" dir="$2" tag="$3" rec meta path mode oid p n why x
-  run_work || { bad "could not create a work directory"; return 1; }
+  run_work || { bad "could not create a work directory: $RUN_WORK_WHY"; return 1; }
   x="$(mktemp -d "$RUN_WORK/export.XXXXXX")" || { bad "could not create a temp directory"; return 1; }
   if ! fresh_git ls-tree -r -z --full-tree "$commit" >"$x/tree" 2>/dev/null; then
     bad "could not list the tree of $tag ($commit) as fetched from origin"
@@ -3719,7 +3774,11 @@ rollout() {
   local tag="$RELEASE_TAG" rc=0 cur='' curdir='' retired='' built why other
   say "== Release $tag =="
   release_verify_tag "$tag" || return 0
-  ok "$tag is published: on origin ($(origin_show "$ORIGIN_URL"), the URL this clone names) at $REL_COMMIT, reachable from its default branch"
+  if [ "$REL_UNASKED" -eq 1 ]; then
+    say "  note: no release store exists yet ($STORE), so this dry run did not ask origin ($(origin_show "$ORIGIN_RECORD")) whether $tag is published — install.sh fetches from origin only into a work directory inside the store, never into \$TMPDIR; the rollout creates the store and verifies $tag before anything is put into effect"
+  else
+    ok "$tag is published: on origin ($(origin_show "$ORIGIN_URL"), the URL this clone names) at $REL_COMMIT, reachable from its default branch"
+  fi
   release_pointer current || rc=$?
   case "$rc" in
     0) cur="$REL_TAG" curdir="$REL_DIR" ;;
@@ -3954,7 +4013,8 @@ main() {
 
   if [ "$MODE" = check ]; then
     # The check fetches the release in effect from its origin into a fresh
-    # repository in $TMPDIR; it goes when the check ends, however it ends.
+    # repository in a work directory inside the store (run_work, never
+    # $TMPDIR: SR-23); it goes when the check ends, however it ends.
     trap release_cleanup EXIT
     check_projection
     return $?
