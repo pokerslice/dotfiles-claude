@@ -26,7 +26,10 @@ tag is published (it names the same commit on `origin` — the URL the clone's
 config names, printed — and is reachable from `origin`'s default branch). The
 tag and the default branch are fetched into a fresh, throwaway bare repository
 (no clone config, hooks, commit-graph or on-demand fetching; the operator's own
-global git config supplies credentials), and the reachability, the tree and
+global git config supplies credentials) in a private work directory inside the
+store — for `--check` and every dry run too, never `$TMPDIR` or anywhere else
+an agent can write (a dry run before any store exists does not ask origin, and
+says so) — and the reachability, the tree and
 every file are read from there, never from the clone's object store (a clone
 with a replace ref, a grafts file or a promisor remote is refused outright).
 The tree is exported as stored (no filter or attribute applies), sealed
@@ -36,11 +39,15 @@ checkout and outside `~/.claude`:
 ```
 ~/.claude-harness/                 # the store ($CLAUDE_HARNESS_STORE overrides)
 ├── releases/<tag>/                # the tag's tree, no .git, read-only
-│   └── .release.json              # tag, commit, tree, origin; path, blob id,
-│                                  # sha256 of every file; target of every link
+│   └── .release.json              # tag, commit, tree, origin (no credential:
+│                                  # an http(s) URL's user-info is dropped);
+│                                  # path, blob id, sha256 of every file;
+│                                  # target of every link
 ├── current  -> releases/<tag>     # the release in effect
 ├── previous -> releases/<tag>     # what --rollback puts back
 ├── .lock/                         # held by the one run changing the store
+├── .install-work.*/               # a run's work directory (mode 700), removed
+│                                  # when it ends, swept by the next locked run
 └── .switch                        # journal of a switch in progress
 ~/.claude/{CLAUDE.md,agents,hooks,boards,templates,skills/*,forge/*}
                                    # links through ~/.claude-harness/current/…
