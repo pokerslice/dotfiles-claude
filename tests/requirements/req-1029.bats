@@ -871,6 +871,7 @@ gate_write() {  # <hook> <path> [env args...]
 }
 
 # hardening (supporting, proves no scenario): SR-17 — reachability is walked in origin's commits, not the clone's
+# DEFERRED: AB#1056 (R37)
 @test "hardening (supporting, proves no scenario): SR-17 reachability is judged from the commits fetched from origin, not from the clone's object store" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   # origin's default branch moves on from a clone this workspace never fetched
@@ -1104,4 +1105,120 @@ gate_write() {  # <hook> <path> [env args...]
   [ "$status" -ne 0 ]
   grep -qF "which is not a release name" <<<"$output"
   ! grep -q '^FAIL: forged' <<<"$output"
+}
+
+# lacks <fixed string> <file|-> — fail, naming it, when the text is there
+# ('-': in $output). A bare `! grep` would not fail a bats test.
+lacks() {
+  local hit=0
+  if [ "$2" = - ]; then grep -qF -- "$1" <<<"$output" && hit=1
+  else grep -rqF -- "$1" "$2" && hit=1; fi
+  if [ "$hit" -eq 1 ]; then echo "found '$1' in $2" >&2; return 1; fi
+  return 0
+}
+
+# A git on PATH that records the repository of every git call (GIT_DIR and its
+# arguments) and, for one under the agents' TMPDIR, does what a poller there
+# could: plants an insteadOf into its config that sends origin elsewhere, and
+# leaves a marker. SR23_* name the TMPDIR, the log, the marker, the real git.
+sr23_git() {
+  local bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$bin" "$BATS_TEST_TMPDIR/agent-tmp"
+  SR23_TMP="$(cd -P "$BATS_TEST_TMPDIR/agent-tmp" && pwd)"
+  SR23_LOG="$BATS_TEST_TMPDIR/git-calls" SR23_MARK="$BATS_TEST_TMPDIR/planted"
+  SR23_REAL="$(command -v git)" SR23_PATH="$bin:$PATH"
+  : >"$SR23_LOG"
+  cat >"$bin/git" <<'EOF'
+#!/bin/bash
+d="${GIT_DIR:-}"
+printf '%s\t%s\n' "$d" "$*" >>"$SR23_LOG"
+case "$d" in
+  "$SR23_TMP"/*)
+    printf '[url "%s"]\n\tinsteadOf = %s\n' "$SR23_NOWHERE" "$SR23_ORIGIN" >>"$d/config" 2>/dev/null
+    : >"$SR23_MARK"
+    ;;
+esac
+exec "$SR23_REAL" "$@"
+EOF
+  chmod +x "$bin/git"
+}
+sr23_run() {  # <install.sh args...>
+  : >"$SR23_LOG"
+  run env TMPDIR="$SR23_TMP" PATH="$SR23_PATH" SR23_TMP="$SR23_TMP" SR23_LOG="$SR23_LOG" \
+    SR23_MARK="$SR23_MARK" SR23_REAL="$SR23_REAL" SR23_ORIGIN="$ORIGIN" \
+    SR23_NOWHERE="$PARENT/nowhere.git" bash "$WS/scripts/install.sh" --no-mcp "$@"
+}
+
+# hardening (supporting, proves no scenario): SR-23 — --check and every dry run fetch origin only into the store
+@test "hardening (supporting, proves no scenario): SR-23 --check and every dry run fetch origin into a work directory inside the store, never under TMPDIR, so a config planted there cannot reach them" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  sr23_git
+  local args
+  for args in "--check" "--dry-run --release $REL_A" "--dry-run --rollback" "--dry-run"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    sr23_run $args
+    [ "$status" -eq 0 ] || { echo "install.sh $args: $output" >&2; return 1; }
+    lacks "$SR23_TMP" "$SR23_LOG"
+    [ ! -e "$SR23_MARK" ] || { echo "install.sh $args: a config was planted in a TMPDIR repository" >&2; return 1; }
+    grep -qF "$STORE/.install-work." "$SR23_LOG" || { echo "install.sh $args: no git call in a work directory in the store" >&2; cat "$SR23_LOG" >&2; return 1; }
+    # removed when the run ends
+    if compgen -G "$STORE/.install-work.*" >/dev/null; then echo "install.sh $args left a work directory" >&2; return 1; fi
+  done
+  assert_artifacts_from "$REL_B"
+  # one a killed check left behind goes with the next locked run's store sweep
+  mkdir -m 700 "$STORE/.install-work.killed"
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  [ ! -e "$STORE/.install-work.killed" ]
+}
+
+# hardening (supporting, proves no scenario): SR-23 — with no store, a dry run makes no repository anywhere
+@test "hardening (supporting, proves no scenario): SR-23 a dry run before any store exists asks origin nowhere, makes no repository under TMPDIR, and says so" {
+  sr23_git
+  sr23_run --dry-run --release "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "no release store exists yet ($STORE), so this dry run did not ask origin ($ORIGIN) whether $REL_A is published" <<<"$output"
+  grep -qF "dry run — nothing was changed." <<<"$output"
+  lacks "$SR23_TMP" "$SR23_LOG"
+  lacks ".install-work." "$SR23_LOG"
+  [ ! -e "$SR23_MARK" ]
+  [ ! -e "$STORE" ]
+}
+
+# hardening (supporting, proves no scenario): SR-25 — an origin that cannot be recorded is a named refusal
+@test "hardening (supporting, proves no scenario): SR-25 an origin path that does not resolve refuses the rollout with its reason and a non-zero exit" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  g -C "$WS" remote set-url origin ../no-such-dir/origin.git
+  rollout "$REL_B"
+  [ "$status" -ne 0 ]
+  grep -qF "this clone's origin URL ../no-such-dir/origin.git is a relative path whose directory does not resolve from $WS — refused" <<<"$output"
+  grep -qF "install FAILED" <<<"$output"
+  lacks "Done — release in effect" -
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): SR-26 — no user-info of an http(s) origin reaches the store or the output
+@test "hardening (supporting, proves no scenario): SR-26 a token given as the user name of an https origin is never written to the manifest or printed" {
+  local plain=https://harness.example.invalid/harness.git
+  printf '[url "%s"]\n\tinsteadOf = https://ghp_SR26token@harness.example.invalid/harness.git\n\tinsteadOf = https://x-access-token:ghp_SR26pass@harness.example.invalid/harness.git\n\tinsteadOf = %s\n' \
+    "$ORIGIN" "$plain" > "$HOME/.gitconfig"
+  g -C "$WS" remote set-url origin https://ghp_SR26token@harness.example.invalid/harness.git
+  run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(jq -r '.origin' "$STORE/releases/$REL_A/.release.json")" = "$plain" ]
+  lacks ghp_SR26token "$STORE"
+  lacks ghp_SR26token -
+  # user and password: both dropped
+  g -C "$WS" remote set-url origin https://x-access-token:ghp_SR26pass@harness.example.invalid/harness.git
+  run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(jq -r '.origin' "$STORE/releases/$REL_B/.release.json")" = "$plain" ]
+  lacks ghp_SR26pass "$STORE"
+  lacks ghp_SR26pass -
+  lacks x-access-token -
+  # the recorded origin is the one rollback and --check ask
+  run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "origin ($plain, recorded at rollout)" <<<"$output"
+  assert_artifacts_from "$REL_B"
 }
