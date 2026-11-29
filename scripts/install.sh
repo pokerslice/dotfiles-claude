@@ -477,6 +477,7 @@ skills_allowlist_load() {
   local f="$SRC_DIR/$SKILLS_ALLOWLIST_REL" why='' snap names name
   if ! why="$(skills_allowlist_path_problems "$f")"; then
     :
+  # DEFERRED: AB#1056 (SR-28)
   elif ! snap="$(mktemp "${TMPDIR:-/tmp}/install-skills-allowlist.XXXXXX" 2>/dev/null)"; then
     why="could not be snapshotted (the mktemp call failed)"
   else
@@ -833,6 +834,7 @@ collect_runtime_entries() {
   RUNTIME_ENTRIES=()
   RUNTIME_PROBE_ERR=''
   local out err rc=0
+  # DEFERRED: AB#1056 (SR-29)
   out="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"; err="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"
   # DEFERRED: AB#1056 (R21)
   git -C "$REPO_DIR" status --porcelain=v1 -z --ignored=matching --untracked-files=normal \
@@ -1479,6 +1481,7 @@ store_sweep() {
     fi
     remove_tree "$p"
   done
+  # DEFERRED: AB#1056 (SR-30, R39)
   for p in "$STORE"/.staging.* "$STORE"/.install-work.* "$STORE"/.lock.stale.* \
            "$STORE/.current.new" "$STORE/.previous.new" "$STORE/$SWITCH_JOURNAL.new"; do
     [ -e "$p" ] || [ -L "$p" ] || continue
@@ -3625,6 +3628,7 @@ machine_steps() {
 # of the run (CR-2). Returns 1 when it found anything.
 preflight() {
   local saved="$APPLY" rc=0 log i before="${#failures[@]}"
+  # DEFERRED: AB#1056 (SR-28, R38)
   if ! log="$(mktemp "${TMPDIR:-/tmp}/install-preflight.XXXXXX")"; then
     bad "could not create a temp file for the preflight — nothing was changed"
     return 1

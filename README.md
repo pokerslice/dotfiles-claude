@@ -148,6 +148,7 @@ bash scripts/install.sh --release vX.Y.Z
 `install.sh` is idempotent and self-verifying:
 
 <!-- DEFERRED: AB#1056 (R32) -->
+<!-- DEFERRED: AB#1056 (R40) -->
 
 | Command | Effect |
 |---------|--------|
