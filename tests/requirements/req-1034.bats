@@ -1609,3 +1609,68 @@ broken_gate() {
   sentence 'The floor follows what is committed at HEAD, not what was reviewed'
   tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -q 'The floor follows what is committed at HEAD'
 }
+
+# ---------------------------------------------------------------------------
+# AB#1069 — the "who chose it" of the record stays READABLE: a name made of
+# invisible, look-alike-hiding characters the filter lists do not yet cover is
+# not recorded or shown as if it were plain (REQ-1034 / REQ-379).
+# ---------------------------------------------------------------------------
+
+# Invisible characters, as UTF-8 bytes (bash 3.2 has no \u): combining grapheme
+# joiner, Khmer inherent vowels, Mongolian free variation selectors, blank braille.
+hidden_chars() {
+  printf '%s\n' '\315\217' '\341\236\264' '\341\236\265' '\341\240\213' '\341\240\214' '\341\240\215' '\342\240\200'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - the record names who chose it, never with an invisible character inside the name" {
+  local esc
+  while IFS= read -r esc; do
+    TARGET="${BATS_TEST_TMPDIR}/t-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target "$(printf "Ola${esc}Operator")"
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -eq 0 ] || { echo "name with $esc: status $status: $output" >&2; return 1; }
+    [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "OlaOperator" ] || { echo "name with $esc was recorded as: $(jq -r '.governance.chosen_by' "$(rec_file)")" >&2; return 1; }
+  done < <(hidden_chars)
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a name of nothing but invisible characters names nobody, so nothing is recorded" {
+  local esc
+  while IFS= read -r esc; do
+    TARGET="${BATS_TEST_TMPDIR}/n-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target "$(printf "${esc}")"
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -eq 1 ] || { echo "name of only $esc: status $status: $output" >&2; return 1; }
+    grep -q 'no git user.name' <<<"$output" || { echo "name of only $esc: $output" >&2; return 1; }
+    [ ! -e "$(rec_file)" ]
+  done < <(hidden_chars)
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a record whose chosen_by hides such a character is not a valid record" {
+  local esc name
+  while IFS= read -r esc; do
+    name="$(printf "Ola${esc}Operator")"
+    TARGET="${BATS_TEST_TMPDIR}/v-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target
+    mkdir -p "$TARGET/.claude"
+    jq -n --arg n "$name" '{schema:"onboarding/v1",harness_release:"v1",legacy:[],governance:{rung:"adopting",chosen_by:$n,chosen_at:"2026-01-02T03:04:05Z"}}' >"$(rec_file)"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "record hiding $esc: validate status $status: $output" >&2; return 1; }
+    grep -qF 'chosen_by' <<<"$output"
+  done < <(hidden_chars)
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - an untrusted value is shown as data, with no invisible character carried into the diagnostic" {
+  local esc
+  while IFS= read -r esc; do
+    TARGET="${BATS_TEST_TMPDIR}/d-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target
+    rec set-rung --repo "$TARGET" --rung "$(printf "la${esc}x")"
+    [ "$status" -eq 1 ]
+    grep -q 'not a rung' <<<"$output"
+    ! printf '%s' "$output" | LC_ALL=C grep -qF "$(printf "${esc}")" || { echo "diagnostic carries $esc: $output" >&2; return 1; }
+  done < <(hidden_chars)
+}
