@@ -21,16 +21,27 @@
 # --- jq availability --------------------------------------------------------
 #
 # Every hook parses its stdin with jq. Without jq the hooks cannot read the tool
-# call at all, so they allow everything — and the evidence log, which is also
-# built with jq, cannot even record that it happened. That is a silent, total
-# loss of governance, so it gets a loud warning and a jq-free log line.
+# call properly, so most of them allow everything — and the evidence log, which
+# is also built with jq, cannot even record that it happened. That is a silent,
+# total loss of governance, so it gets a loud warning and a jq-free log line.
+#
+# The one exception is the tracked-edit gate in a GATED project (AB#986): there
+# a missing jq denies, because a gate that a missing host tool switches off is a
+# gate that can be switched off. It finds the edited path without jq
+# (hook_nojq_tool_paths) and asks only whether its toplevel holds
+# .claude/gate.json, which needs git and a file test, not a JSON parser.
 
-# hook_log_raw_fault <hook> — append a fault record WITHOUT jq. Only static
-# strings and a timestamp are interpolated, so hand-escaping is trivially safe;
-# nothing from the tool call reaches this line.
-hook_log_raw_fault() {
-  local hook="$1" log dir ts
+# hook_log_raw_event <event> <hook> <reason> — append a record WITHOUT jq. The
+# caller passes STATIC strings only — nothing from the tool call reaches this
+# line — and any '"', '\' or control character is dropped anyway, so the
+# hand-built JSON stays valid whatever is passed.
+hook_log_raw_event() {
+  local LC_ALL=C event hook reason log dir ts
+  local drop=$'["\\\\\x01-\x1f\x7f]'
   [ -n "${HOME:-}" ] || return 0
+  event="${1//$drop/}"
+  hook="${2//$drop/}"
+  reason="${3//$drop/}"
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || ts="1970-01-01T00:00:00Z"
   log="$HOME/.claude/gate-log.jsonl"
   dir="${log%/*}"  # pure bash: the log helpers must not need coreutils on PATH
@@ -41,11 +52,16 @@ hook_log_raw_fault() {
     (
       umask 077
       mkdir -p "$dir" &&
-        printf '{"ts":"%s","event":"fault","hook":"%s","reason":"jq is not on PATH — governance hooks are INERT"}\n' \
-          "$ts" "$hook" >>"$log"
+        printf '{"ts":"%s","event":"%s","hook":"%s","reason":"%s"}\n' \
+          "$ts" "$event" "$hook" "$reason" >>"$log"
     )
   } 2>/dev/null || true
   return 0
+}
+
+# hook_log_raw_fault <hook> — the jq-is-missing fault record, without jq.
+hook_log_raw_fault() {
+  hook_log_raw_event fault "$1" "jq is not on PATH — governance hooks are INERT"
 }
 
 # hook_require_jq <hook> — returns non-zero when jq is missing, after warning on
@@ -54,11 +70,53 @@ hook_require_jq() {
   local hook="$1"
   command -v jq >/dev/null 2>&1 && return 0
   echo "WARNING: $hook cannot run: jq is not on PATH (PATH=${PATH:-unset})." >&2
-  echo "         The tracked-edit gate and the default-branch guard are INERT for this" >&2
-  echo "         session — protected paths and the default branch are NOT being enforced." >&2
-  echo "         Install jq, or start the session from a shell whose PATH includes it." >&2
+  echo "         The default-branch guard is INERT for this session, and so is the" >&2
+  echo "         tracked-edit gate outside projects that declare .claude/gate.json" >&2
+  echo "         (inside one it refuses every edit) — the default branch is NOT being" >&2
+  echo "         enforced. Install jq, or start the session from a shell whose PATH" >&2
+  echo "         includes it." >&2
   hook_log_raw_fault "$hook"
   return 1
+}
+
+# hook_nojq_tool_paths <json> — every string member named file_path,
+# notebook_path or path in a PreToolUse document, found WITHOUT jq and
+# JSON-unescaped, into the array HOOK_NOJQ_PATHS (no subshell: a path may hold
+# any byte but NUL). Returns 1 when some such member holds an escape other than
+# \" \\ \/ (that member is left out): it cannot be decoded here, so the caller
+# must not judge by it. A serializer emits such an escape only for a control
+# character, which no legitimate path holds.
+#
+# Sound for the documents the harness writes: their KEYS are emitted plainly (a
+# JSON serializer escapes only '"', '\' and control characters), and inside a
+# JSON string every '"' is escaped, so text in a value such as Write's content
+# can never read as one of these keys. Every member found is returned, not the
+# first: the caller judges each, so an extra match can add a denial, never
+# remove one.
+HOOK_NOJQ_PATHS=()
+hook_nojq_tool_paths() {
+  local LC_ALL=C s="$1" v out i ch rc=0
+  local re='"(file_path|notebook_path|path)"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
+  HOOK_NOJQ_PATHS=()
+  while [[ "$s" =~ $re ]]; do
+    v="${BASH_REMATCH[2]}"
+    s="${s#*"${BASH_REMATCH[0]}"}"
+    out=""
+    for (( i = 0; i < ${#v}; i++ )); do
+      ch="${v:i:1}"
+      if [ "$ch" = "\\" ]; then
+        i=$((i + 1))
+        ch="${v:i:1}"
+        case "$ch" in
+          '"'|"\\"|'/') ;;
+          *) rc=1; continue 2 ;;
+        esac
+      fi
+      out+="$ch"
+    done
+    HOOK_NOJQ_PATHS+=("$out")
+  done
+  return "$rc"
 }
 
 # Extract one field from a JSON document. Prints nothing (and still returns 0)

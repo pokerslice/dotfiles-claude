@@ -61,9 +61,19 @@
 # worktree), or take the logged override.
 #
 # What this does NOT do: stop a second actor from editing through Bash, or
-# from rewriting the marker. It is a gate on the edit tools, like the rest of
-# this hook — the marker is still the grant, and forging one is still the
-# cheapest bypass, which is why writing it is itself logged (below).
+# from rewriting the marker through Bash. It is a gate on the edit tools, like
+# the rest of this hook — the marker is still the grant.
+#
+# THE EDIT TOOLS NEVER WRITE THE MARKER (AB#986). Writing a marker is how a
+# session grants itself protected-path access, so an edit-tool write to
+# .claude/wi-context.json — or to the drain's .claude/.wi-context.* temp file,
+# which becomes the marker by rename — is refused in EVERY project, gated or
+# not, before anything else is judged; CLAUDE_GATE_OVERRIDE does not apply. The
+# drain writes the marker through the shell (change-flow.md § The work-item
+# marker), which this hook does not see: that is a documented residual, not a
+# claim. The project's own marker is also matched BY INODE, so a write through
+# a symlink to it, a hard link of it, or the target a symlinked marker points at
+# is refused too.
 #
 # Escape hatch: CLAUDE_GATE_OVERRIDE=1 allows the edit — and records it. An
 # unlogged override would convert this gate back into prose within a week.
@@ -71,6 +81,16 @@
 # FAILS OPEN on its own faults (unreadable/unparseable gate.json). A gate that
 # fails closed on a typo bricks every session in the project, which guarantees
 # it gets deleted. The fault is recorded instead.
+#
+# FAILS CLOSED WITHOUT jq IN A GATED PROJECT (AB#986). jq is a host
+# prerequisite, not part of the project's declaration, and a gate that a missing
+# tool switches off can be switched off by anyone who controls PATH. Without jq
+# the edited path is found by hook_nojq_tool_paths and the edit is refused when
+# its git toplevel holds .claude/gate.json at all — the declaration cannot be
+# read, so every path in it is treated as protected (CLAUDE_GATE_OVERRIDE=1
+# still applies, and is recorded). Outside a gated project the edit is allowed,
+# loudly, so an ungated project stays usable on a machine without jq. The marker
+# and override-authorization refusals hold without jq as well.
 
 set -uo pipefail
 
@@ -80,35 +100,53 @@ HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 input="$(cat)"
 
-hook_require_jq gate-tracked-edit || exit 0
+HAVE_JQ=1
+command -v jq >/dev/null 2>&1 || HAVE_JQ=0
 
-tool="$(hook_json_str "$input" '.tool_name')"
-file="$(hook_json_str "$input" '.tool_input.file_path')"
-[ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.notebook_path')"
-[ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.path')"
-[ -n "$file" ] || exit 0
+# _log_deny <project> <path> <reason> <tool> — evidence for a refusal. Without
+# jq only <reason> is recorded, so callers pass a STATIC reason (no path, no
+# value from the tool call).
+_log_deny() {
+  if [ "$HAVE_JQ" -eq 1 ]; then
+    hook_log_event deny gate-tracked-edit "$1" "$2" "$3" "$4"
+  else
+    hook_log_raw_event deny gate-tracked-edit "$3"
+  fi
+}
 
-abs="$(hook_canonical_path "$file")"
-resolve_rc=$?
-if [ "$resolve_rc" -eq 2 ]; then
-  # An embedded newline, a symlink loop, or an unreadable link: the path cannot
-  # be resolved, so it cannot be judged. Unlike a typo'd gate.json this is
-  # attacker-shaped input, not an operator mistake, so it fails CLOSED.
-  hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
-    "path could not be safely resolved (embedded newline, symlink loop, or unreadable link) — failing closed" "$tool"
-  echo "BLOCKED: '$file' could not be safely resolved (embedded newline, symlink loop, or unreadable link), so the tracked-edit gate cannot judge it. Edit the real path instead." >&2
-  exit 2
-fi
-# 3 = resolved, but the existing part of the path could not be re-spelled from
-# the filesystem (no usable realpath), so none of its spelling is verified and
-# every non-ASCII name in it is treated as unjudgeable below (AB#741).
-spelling_verified=1
-case "$resolve_rc" in
-  0) ;;
-  3) spelling_verified=0 ;;
-  *) exit 0 ;;
-esac
+# _resolve <file> — sets abs, spelling_verified, _a_dir and _a_leaf. Refuses
+# (exit 2) a path that cannot be safely resolved; returns 1 when there is
+# nothing to judge.
+_resolve() {
+  local resolve_rc
+  abs="$(hook_canonical_path "$1")"
+  resolve_rc=$?
+  if [ "$resolve_rc" -eq 2 ]; then
+    # An embedded newline, a symlink loop, or an unreadable link: the path cannot
+    # be resolved, so it cannot be judged. Unlike a typo'd gate.json this is
+    # attacker-shaped input, not an operator mistake, so it fails CLOSED.
+    _log_deny "${PWD}" "$1" \
+      "path could not be safely resolved (embedded newline, symlink loop, or unreadable link) — failing closed" "$tool"
+    echo "BLOCKED: '$1' could not be safely resolved (embedded newline, symlink loop, or unreadable link), so the tracked-edit gate cannot judge it. Edit the real path instead." >&2
+    exit 2
+  fi
+  # 3 = resolved, but the existing part of the path could not be re-spelled from
+  # the filesystem (no usable realpath), so none of its spelling is verified and
+  # every non-ASCII name in it is treated as unjudgeable below (AB#741).
+  spelling_verified=1
+  case "$resolve_rc" in
+    0) ;;
+    3) spelling_verified=0 ;;
+    *) return 1 ;;
+  esac
+  _a_dir="${abs%/*}"
+  [ -n "$_a_dir" ] || _a_dir="/"
+  _a_leaf="${abs##*/}"
+  return 0
+}
 
+# _refuse_override_authorization <file>
+#
 # The runtime-currency bypass authorization (AB#698 / REQ-711) is the Operator's
 # to create, never the agent's — whatever project, marker or override is in
 # effect. permissions.deny names its literal path; this catches an ALIAS. The
@@ -125,24 +163,24 @@ esac
 # The directory test is builtins only (-d, -ef: no fork), so every other edit
 # pays two stat calls here. It is deliberately NOT keyed on the parent's NAME:
 # $abs is fully resolved, and where ~/.claude is a symlink (to a dotfiles
-# checkout, say) the resolved parent is named anything at all.
-_a_dir="${abs%/*}"
-[ -n "$_a_dir" ] || _a_dir="/"
-_a_leaf="${abs##*/}"
-_same_dir=0
-if [ -n "${HOME:-}" ]; then
-  if [ -d "$HOME/.claude" ]; then
-    [ -d "$_a_dir" ] && [ "$_a_dir" -ef "$HOME/.claude" ] && _same_dir=1
-  else
-    # No ~/.claude directory — absent, or a DANGLING symlink: this write may
-    # create it. Compare with where it would be (hook_abs_path follows a
-    # dangling link to its target): the deepest existing ancestors by inode,
-    # the not-yet-existing names one by one (hook_maybe_same_path).
-    _ovr_dir="$(hook_abs_path "$HOME/.claude")" &&
-      hook_maybe_same_path "$_a_dir" "$_ovr_dir" && _same_dir=1
+# checkout, say) the resolved parent is named anything at all. Sets _same_dir
+# (the edited file sits directly in ~/.claude), which the marker refusal reuses.
+_refuse_override_authorization() {
+  local _ovr_dir _ovr_why
+  _same_dir=0
+  if [ -n "${HOME:-}" ]; then
+    if [ -d "$HOME/.claude" ]; then
+      [ -d "$_a_dir" ] && [ "$_a_dir" -ef "$HOME/.claude" ] && _same_dir=1
+    else
+      # No ~/.claude directory — absent, or a DANGLING symlink: this write may
+      # create it. Compare with where it would be (hook_abs_path follows a
+      # dangling link to its target): the deepest existing ancestors by inode,
+      # the not-yet-existing names one by one (hook_maybe_same_path).
+      _ovr_dir="$(hook_abs_path "$HOME/.claude")" &&
+        hook_maybe_same_path "$_a_dir" "$_ovr_dir" && _same_dir=1
+    fi
   fi
-fi
-if [ "$_same_dir" -eq 1 ]; then
+  [ "$_same_dir" -eq 1 ] || return 0
   _ovr_why=""
   if [ "$(hook_lc "$_a_leaf")" = "gate-override.json" ] ||
      { [ -e "$abs" ] && [ "$abs" -ef "$HOME/.claude/gate-override.json" ]; }; then
@@ -151,93 +189,160 @@ if [ "$_same_dir" -eq 1 ]; then
     _ovr_why=may
   fi
   if [ "$_ovr_why" = is ]; then
-    hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
+    _log_deny "${PWD}" "$1" \
       "write to the runtime-currency override authorization — only the Operator creates it (AB#698)" "$tool"
-    echo "BLOCKED: '$file' is the runtime-currency override authorization. Only the Operator creates it, in their own terminal — never the agent." >&2
+    echo "BLOCKED: '$1' is the runtime-currency override authorization. Only the Operator creates it, in their own terminal — never the agent." >&2
     exit 2
   elif [ "$_ovr_why" = may ]; then
-    hook_log_event deny gate-tracked-edit "${PWD}" "$file" \
+    _log_deny "${PWD}" "$1" \
       "non-ASCII name in ~/.claude that a case-insensitive filesystem could fold onto the runtime-currency override authorization — refused, not judged (AB#698, AB#741)" "$tool"
-    echo "BLOCKED: '$file' is refused because its non-ASCII name, on a case-insensitive filesystem, could fold onto the runtime-currency override authorization (~/.claude/gate-override.json), which only the Operator creates. Use an ASCII name for any other file there." >&2
+    echo "BLOCKED: '$1' is refused because its non-ASCII name, on a case-insensitive filesystem, could fold onto the runtime-currency override authorization (~/.claude/gate-override.json), which only the Operator creates. Use an ASCII name for any other file there." >&2
     exit 2
   fi
-fi
+}
+
+# _deny_marker_write <file> <project> <how> — refuse an edit-tool write of a
+# work-item context marker (AB#986). <how> says why the write is one.
+_deny_marker_write() {
+  _log_deny "$2" "$1" \
+    "edit-tool write to a work-item context marker — the edit tools never write it (AB#986)" "$tool"
+  cat >&2 <<MSG
+BLOCKED: '$1' $3.
+
+The marker is the grant the tracked-edit gate reads: a session that could write
+it with an edit tool could grant itself protected-path access. So the edit tools
+never write it, in any project. The drain writes it when it claims a work item
+(home/skills/drain/references/change-flow.md § The work-item marker) and removes
+it when the item is done. CLAUDE_GATE_OVERRIDE does not apply here.
+MSG
+  exit 2
+}
+
+# _refuse_marker_by_name <file> — the edited file sits directly in a .claude
+# directory (by its stored name, or ~/.claude by inode) and is named
+# wi-context.json or .wi-context.* in any ASCII case, is the marker beside it by
+# inode (a hard link), or is a NON-ASCII name with no stored spelling to recover
+# that could fold onto wi-context.json (APFS folds wi-context.j<U+017F>on onto
+# it). A non-ASCII name cannot fold onto a temp name its ASCII spelling does not
+# already match: no character folds or decomposes onto any of '.wi-context.',
+# the only fixed part of that name.
+_refuse_marker_by_name() {
+  local lc_dir lc_leaf how=""
+  lc_dir="$(hook_lc "${_a_dir##*/}")"
+  [ "$lc_dir" = ".claude" ] || [ "$_same_dir" -eq 1 ] || return 0
+  lc_leaf="$(hook_lc "$_a_leaf")"
+  case "$lc_leaf" in
+    wi-context.json) how="is a work-item context marker (.claude/wi-context.json)" ;;
+    .wi-context.*) how="is a work-item context marker temp file (.claude/.wi-context.*), which becomes the marker by rename" ;;
+  esac
+  if [ -z "$how" ] && [ -e "$abs" ] && [ -e "$_a_dir/wi-context.json" ] &&
+     [ "$abs" -ef "$_a_dir/wi-context.json" ]; then
+    how="is another name of the work-item context marker beside it (.claude/wi-context.json)"
+  fi
+  if [ -z "$how" ] && hook_has_non_ascii "$_a_leaf" &&
+     { [ ! -e "$abs" ] || [ "$spelling_verified" -eq 0 ]; } &&
+     hook_maybe_same_name "$_a_leaf" "wi-context.json"; then
+    how="is a non-ASCII name that a case-insensitive filesystem could fold onto the work-item context marker (.claude/wi-context.json)"
+  fi
+  [ -z "$how" ] || _deny_marker_write "$1" "${PWD}" "$how"
+}
+
+# _refuse_marker_of_project <file> — the project's own marker, matched BY INODE
+# (or, for a dangling symlinked marker, by where it would be created): a write
+# through a symlink pointing at the marker resolves to it and was refused by
+# name already; this catches a MARKER that is itself a link — a symlink or hard
+# link to docs/ctx.json makes an edit of docs/ctx.json a marker write.
+_refuse_marker_of_project() {
+  local mk="$top/.claude/wi-context.json" mk_abs
+  if [ -L "$mk" ]; then
+    mk_abs="$(hook_canonical_path "$mk")"
+    case $? in 0|3) ;; *) return 0 ;; esac
+    hook_maybe_same_path "$abs" "$mk_abs" || return 0
+  elif [ -e "$mk" ] && [ -e "$abs" ] && [ "$abs" -ef "$mk" ]; then
+    :
+  else
+    return 0
+  fi
+  _deny_marker_write "$1" "$top" "is the work-item context marker of $top under another name (a link)"
+}
+
+# _nojq_decide — the whole decision when jq is missing (AB#986). Exits.
+_nojq_decide() {
+  local re='"tool_name"[[:space:]]*:[[:space:]]*"([A-Za-z]+)"' c n=0 gated="" undecodable=0 pwd_top
+  tool=""
+  [[ "$input" =~ $re ]] && tool="${BASH_REMATCH[1]}"
+  hook_nojq_tool_paths "$input" || undecodable=1
+  for c in ${HOOK_NOJQ_PATHS[@]+"${HOOK_NOJQ_PATHS[@]}"}; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    _resolve "$c" || continue
+    _refuse_override_authorization "$c"
+    _refuse_marker_by_name "$c"
+    top="$(hook_git_toplevel "$abs")" || continue
+    [ -n "$top" ] || continue
+    _refuse_marker_of_project "$c"
+    [ -n "$gated" ] || { [ -f "$top/.claude/gate.json" ] && gated="$top"; }
+  done
+  if [ "$undecodable" -eq 1 ]; then
+    hook_log_raw_event deny gate-tracked-edit \
+      "jq is not on PATH and the edited path holds a JSON escape that cannot be decoded without it — failing closed (AB#986)"
+    echo "BLOCKED: jq is not on PATH, and the edited path holds an escaped character that cannot be decoded without it, so the tracked-edit gate cannot tell which file this writes. Install jq, or start the session from a shell whose PATH includes it." >&2
+    exit 2
+  fi
+  # No path found at all: judge by where the session runs.
+  if [ "$n" -eq 0 ] && pwd_top="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null)" &&
+     [ -n "$pwd_top" ] && [ -f "$pwd_top/.claude/gate.json" ]; then
+    gated="$pwd_top"
+  fi
+  if [ -z "$gated" ]; then
+    hook_require_jq gate-tracked-edit
+    exit 0
+  fi
+  if [ "${CLAUDE_GATE_OVERRIDE:-}" = "1" ]; then
+    hook_log_raw_event override gate-tracked-edit \
+      "edit in a project that declares .claude/gate.json, with jq not on PATH, under CLAUDE_GATE_OVERRIDE=1 (AB#986)"
+    exit 0
+  fi
+  hook_log_raw_event deny gate-tracked-edit \
+    "jq is not on PATH and the edit is in a project that declares .claude/gate.json — failing closed (AB#986)"
+  cat >&2 <<MSG
+BLOCKED: jq is not on PATH, and this edit is in $gated, which declares protected
+paths (.claude/gate.json).
+
+Without jq the tracked-edit gate cannot read that declaration, or the work-item
+context in .claude/wi-context.json, so it cannot judge the edit. In a gated
+project it refuses it rather than allow it unjudged: a gate that a missing tool
+switches off is a gate anyone who controls PATH can switch off.
+
+Install jq, or start the session from a shell whose PATH includes it. If this
+edit genuinely is not tracked work, re-run it with an explicit, recorded
+override:  CLAUDE_GATE_OVERRIDE=1
+MSG
+  exit 2
+}
+
+[ "$HAVE_JQ" -eq 1 ] || _nojq_decide
+
+tool="$(hook_json_str "$input" '.tool_name')"
+file="$(hook_json_str "$input" '.tool_input.file_path')"
+[ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.notebook_path')"
+[ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.path')"
+[ -n "$file" ] || exit 0
+
+_resolve "$file" || exit 0
+_refuse_override_authorization "$file"
+_refuse_marker_by_name "$file"
 
 # DEFERRED: AB#747 — a failed toplevel lookup (planted .git, paths inside .git/) allows.
 top="$(hook_git_toplevel "$abs")" || exit 0
 [ -n "$top" ] || exit 0
 
+_refuse_marker_of_project "$file"
+
 gate="$top/.claude/gate.json"
 [ -f "$gate" ] || exit 0
 
 marker="$top/.claude/wi-context.json"
-# The marker itself is never gated, or a project that protects '**' could never
-# acquire the context that would let it be edited. It IS recorded, though:
-# writing a marker is how a session grants itself permission, so leaving it the
-# quietest path in the system would make forging one cheaper than the logged
-# override it replaces.
-#
-# Which write IS the marker (AB#741). The exemption is for the marker FILE, so
-# every condition below is about that file, and a write is exempt only when ALL
-# hold:
-#   * it lands directly in <toplevel>/.claude (that directory, by inode);
-#   * an existing marker is neither a symlink nor a hard link (one link) — a
-#     marker that is another file's second name would otherwise exempt THAT
-#     file (.claude/wi-context.json linked to home/hooks/x.sh);
-#   * an existing marker is the written file BY INODE, under a name that is
-#     wi-context.json in some ASCII case or a non-ASCII (folded) spelling — so
-#     repairing a marker first written as WI-CONTEXT.JSON is a marker write;
-#   * a marker that does not exist yet is the exact name, or — on a
-#     case-insensitive filesystem only — the name in another ASCII case, which
-#     creates the marker. The filesystem is probed with gate.json (which exists
-#     here), and the probe refuses to be steered: a planted GATE.JSON that is a
-#     symlink, or a gate.json with a second hard link, reads as case-SENSITIVE,
-#     the conservative answer.
-# On a case-sensitive filesystem a differently-cased name is an unrelated file
-# and is judged as one.
-_fs_folds_case() {
-  [ ! -L "$top/.claude/GATE.JSON" ] && hook_single_link "$gate" &&
-    [ "$top/.claude/GATE.JSON" -ef "$gate" ]
-}
-is_marker=0
-if [ "$_a_dir" -ef "$top/.claude" ]; then
-  if [ -e "$marker" ] || [ -L "$marker" ]; then
-    if [ ! -L "$marker" ] && [ -e "$abs" ] && [ "$abs" -ef "$marker" ] &&
-       hook_single_link "$marker" &&
-       { [ "$(hook_lc "$_a_leaf")" = "wi-context.json" ] || hook_has_non_ascii "$_a_leaf"; }; then
-      is_marker=1
-    fi
-  elif [ "$_a_leaf" = "wi-context.json" ]; then
-    is_marker=1
-  elif [ "$(hook_lc "$_a_leaf")" = "wi-context.json" ] && _fs_folds_case; then
-    is_marker=1
-  fi
-fi
-if [ "$is_marker" -eq 1 ]; then
-  # A marker write is either a fresh claim or a TAKEOVER, and the two used to
-  # produce the same fixed log line — so the one event that can silently strip
-  # another runner's write-exclusivity was indistinguishable, in the evidence
-  # log, from an ordinary claim. When a marker already exists and names a
-  # different holder, the record says whose claim is being replaced.
-  #
-  # "The new holder" is read as the ACTING session's RUNNER_ID rather than
-  # parsed out of the pending tool input: at PreToolUse the new content is not
-  # written yet, and only some tools (Write) carry it whole. The actor is who
-  # will hold the workspace after this write, which is the fact worth logging.
-  marker_note="work-item context marker written — the session is granting itself protected-path access"
-  if [ -f "$marker" ]; then
-    prev_holder="$(jq -r 'if (.runner? | type) == "string" then .runner else "" end' \
-      "$marker" 2>/dev/null)"
-    prev_holder="$(printf '%s' "$prev_holder" | tr -d '[:cntrl:]' | cut -c1-64)"
-    new_holder="$(printf '%s' "${RUNNER_ID:-}" | tr -d '[:cntrl:]' | cut -c1-64)"
-    if [ -n "$prev_holder" ] && [ "$prev_holder" != "$new_holder" ]; then
-      marker_note="${marker_note} — REPLACING HOLDER '${prev_holder}' with '${new_holder:-<unset: RUNNER_ID is not exported>}'"
-    fi
-  fi
-  hook_log_event context gate-tracked-edit "$top" ".claude/wi-context.json" \
-    "$marker_note" "$tool"
-  exit 0
-fi
 
 # Where the edited file sits in the project, decided BY INODE (AB#741): the walk
 # from $abs's deepest existing ancestor looks for the directory that IS $top, so
@@ -613,13 +718,13 @@ Protected paths change only as part of tracked work. Diff size is not a reason
 to skip that — "it's only a few lines" and "I'm just finishing existing work"
 are the two rationalizations this gate exists to make impossible.
 
-To obtain a work-item context, write the marker for the item you are draining
-(id is required; title and branch are optional):
+To obtain a work-item context, drain the item: the drain writes the marker
 
   $marker
-  {"id": "AB#123", "title": "<story title>", "branch": "<branch>"}
 
-The marker lives in THIS worktree and travels with it — inheriting a worktree
+when it claims the item (home/skills/drain/references/change-flow.md § The
+work-item marker). The edit tools never write it — it is the grant this gate
+reads. The marker lives in THIS worktree and travels with it — inheriting a worktree
 someone else started is a fresh checkpoint, not a waiver.
 
 If this edit genuinely is not tracked work, re-run it with an explicit,
