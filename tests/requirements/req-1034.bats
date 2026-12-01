@@ -1855,3 +1855,196 @@ record_hiding() {
   grep -qF 'include "text" {search: "./"};' <<<"$defs"
   if grep -qE 'DEFERRED: AB#1055 \((R26|SR-20|SR-22/CR-29/R33|R39)' "$RECORD_SH"; then false; fi
 }
+
+# ---------------------------------------------------------------------------
+# AB#1069, binding pass — the decisions the module's rules left to record.sh,
+# the early refusal without the module, and what the working directory, HOME
+# and the library path cannot steer.
+# ---------------------------------------------------------------------------
+
+# chosen_as NAME — set-rung with the user name NAME at a fresh $TARGET; prints
+# the recorded chosen_by (fails the test when nothing was recorded).
+chosen_as() {
+  rm -rf "$TARGET"
+  mk_target "$1"
+  run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "set-rung refused '$1': $output" >&2; return 1; }
+  jq -r '.governance.chosen_by' "$(rec_file)"
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - C1 controls and the blank symbols vanish from the name (OlaOperator), while a no-break or other space separator stays a space between words" {
+  local c
+  for c in 0085 009F 2800 1D159; do
+    [ "$(chosen_as "Ola$(cp_utf8 $c)Operator")" = "OlaOperator" ] || { echo "U+$c did not vanish" >&2; return 1; }
+  done
+  for c in 0009 00A0 1680 2003 2028 2029 202F 205F 3000; do
+    [ "$(chosen_as "Ola$(cp_utf8 $c)Operator")" = "Ola Operator" ] || { echo "U+$c did not become a space" >&2; return 1; }
+  done
+  # a line feed inside the name is dropped, never recorded
+  [ "$(chosen_as "$(printf 'Ola\nOperator')")" = "OlaOperator" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a presentation selector is kept once after a visible character, and dropped at the start, doubled, or after a space" {
+  local vs15 vs16 nb
+  vs15="$(cp_utf8 FE0E)"
+  vs16="$(cp_utf8 FE0F)"
+  nb="$(cp_utf8 00A0)"
+  [ "$(chosen_as "A${vs16}${vs16}")" = "A${vs16}" ]
+  [ "$(chosen_as "A${vs16}${vs15}${vs16}")" = "A${vs16}" ]
+  [ "$(chosen_as "${vs16}Ola")" = "Ola" ]
+  [ "$(chosen_as "Ola ${vs16}")" = "Ola" ]
+  [ "$(chosen_as "Ola${nb}${vs15}")" = "Ola" ]
+  # a hidden character between the name and the selector is dropped first; the
+  # selector then follows a visible character, and what is recorded is valid
+  [ "$(chosen_as "Ola$(cp_utf8 200B)${vs16}")" = "Ola${vs16}" ]
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a user name of spaces, space separators or a lone selector names nobody; a record whose chosen_by is only spaces is refused" {
+  local n
+  for n in "   " "$(cp_utf8 3000)$(cp_utf8 00A0)" "$(cp_utf8 FE0F)" " $(cp_utf8 FE0E) "; do
+    rm -rf "$TARGET"
+    mk_target "$n"
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -eq 1 ] || { echo "recorded for a blank name: $output" >&2; return 1; }
+    grep -q 'no git user.name' <<<"$output"
+    [ ! -e "$(rec_file)" ]
+  done
+  record_hiding "     "
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'chosen_by' <<<"$output"
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a record whose chosen_by holds a tab, a line feed, a C1 control, a no-break space or a separator is refused" {
+  local c
+  mk_target
+  for c in 0001 0009 000A 007F 0085 00A0 2028 3000; do
+    # (a line feed is built by printf: command substitution would swallow it)
+    if [ "$c" = 000A ]; then record_hiding "$(printf 'Ola\nOperator')"; else record_hiding "Ola$(cp_utf8 "$c")Operator"; fi
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "accepted U+$c: $output" >&2; return 1; }
+    grep -qF 'chosen_by' <<<"$output"
+  done
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - the cut at 128 is by character, after the hidden ones are gone: a long payload never splits a character or spends the budget" {
+  local name got
+  # 100 x, 100 hidden, 100 y: the hidden ones cost nothing, the cut falls in the y's
+  name="$(jq -nj '"x" * 100 + ([range(917760; 917860)] | implode) + "y" * 100')"
+  got="$(chosen_as "$name")"
+  [ "$got" = "$(jq -nj '"x" * 100 + "y" * 28')" ] || { echo "recorded: $got" >&2; return 1; }
+  # three-byte and four-byte characters: 200 of them are cut at 128 characters, whole
+  for name in "$(jq -nj '[range(200) | 26085] | implode')" "$(jq -nj '[range(200) | 128512] | implode')"; do
+    got="$(chosen_as "$name")"
+    [ "$(printf '%s' "$got" | jq -Rrs 'explode | length')" -eq 128 ] || { echo "not 128 characters" >&2; return 1; }
+    printf '%s' "$got" | iconv -f UTF-8 -t UTF-8 >/dev/null
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  done
+  # a space falling on the cut is trimmed, not recorded
+  [ "$(chosen_as "$(jq -nj '"a" * 127 + " b"')")" = "$(jq -nj '"a" * 127')" ]
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - a value mixing controls, spaces, format and tag characters is shown as one clean line, and the cut at 80 counts only what is shown" {
+  local mixed shown
+  mk_target
+  mixed="$(printf 'a\tb%sc\xc2\x85d%se\nZ%s' "$(cp_utf8 200B)" "$(cp_utf8 2800)" "$(cp_utf8 E0041)")"
+  rec set-rung --repo "$TARGET" --rung "$mixed"
+  [ "$status" -eq 1 ]
+  [ "${#lines[@]}" -eq 1 ] || { echo "diagnostic is not one line: $output" >&2; return 1; }
+  grep -qF "'a bc d eZ' is not a rung" <<<"$output" || { echo "$output" >&2; return 1; }
+  # 100 visible characters with 100 hidden ones between: 80 shown, then the mark
+  mixed="$(jq -nj '"x" * 50 + ([range(917760; 917860)] | implode) + "y" * 50')"
+  rec set-rung --repo "$TARGET" --rung "$mixed"
+  [ "$status" -eq 1 ]
+  shown="$(printf '%s' "$output" | sed -E "s/^[^']*'([^']*)'.*/\1/")"
+  [ "$shown" = "$(jq -nj '"x" * 50 + "y" * 30 + "..."')" ] || { echo "shown: $shown" >&2; return 1; }
+  # 200 four-byte characters: cut by character, so the output is valid UTF-8
+  rec set-rung --repo "$TARGET" --rung "$(jq -nj '[range(200) | 128512] | implode')"
+  [ "$status" -eq 1 ]
+  shown="$(printf '%s' "$output" | sed -E "s/^[^']*'([^']*)'.*/\1/")"
+  [ "$(printf '%s' "$shown" | jq -Rrs 'explode | length')" -eq 83 ]
+  printf '%s' "$output" | iconv -f UTF-8 -t UTF-8 >/dev/null
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - a relative --file naming a hiding record is refused, and a path with a hidden character in it is shown without it" {
+  local ch
+  ch="$(cp_utf8 202E)"
+  mk_target
+  record_hiding "Ola$(cp_utf8 034F)Operator"
+  run bash -c 'cd "$1" && bash "$2" validate --file .claude/onboarding.json' _ "$TARGET" "$RECORD_SH"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  grep -qF 'chosen_by' <<<"$output"
+  # from a subdirectory, by a ..-relative path
+  mkdir -p "$TARGET/sub"
+  run bash -c 'cd "$1" && bash "$2" validate --file ../.claude/onboarding.json' _ "$TARGET/sub" "$RECORD_SH"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  grep -qF 'chosen_by' <<<"$output"
+  # a path whose name hides a character: the diagnostic names it without the character
+  cp "$(rec_file)" "$TARGET/rec${ch}ord.json"
+  run bash -c 'cd "$1" && bash "$2" validate --file "$3"' _ "$TARGET" "$RECORD_SH" "rec${ch}ord.json"
+  [ "$status" -eq 1 ]
+  grep -qF 'record.json' <<<"$output" || { echo "$output" >&2; return 1; }
+  ! printf '%s' "$output" | LC_ALL=C grep -qF "$ch"
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - a decoy .jq in the working directory or in the caller's HOME, and a decoy on JQ_LIBRARY_PATH, change neither the cleaning nor the judging" {
+  local decoy="${BATS_TEST_TMPDIR}/decoy2" shy
+  shy="$(cp_utf8 034F)"
+  mkdir -p "$decoy/lib" "$decoy/home"
+  # a .jq that does not even compile, in the cwd; a .jq in the caller's HOME that forbids nothing
+  # (a broken one there would also break the resolver, which is not under test); a text.jq that forbids nothing
+  printf '%s\n' 'def (' >"$decoy/.jq"
+  printf '%s\n' 'def fb_forbidden_cp: false;' >"$decoy/home/.jq"
+  printf '%s\n' 'def fb_invisible_cp: false; def fb_space_cp: false; def fb_removed_cp: false; def fb_forbidden_cp: false; def fb_trim_cps($s): .;' >"$decoy/lib/text.jq"
+  mk_target "Ola${shy}Operator"
+  run env HOME="$decoy/home" JQ_LIBRARY_PATH="$decoy/lib" bash -c 'cd "$1" && bash "$2" set-rung --repo "$3" --rung ungated' _ "$decoy" "$RECORD_SH" "$TARGET"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "OlaOperator" ]
+  rm -f "$(rec_file)"
+  record_hiding "Ola${shy}Operator"
+  run env HOME="$decoy/home" JQ_LIBRARY_PATH="$decoy/lib" bash -c 'cd "$1" && bash "$2" validate --repo "$3"' _ "$decoy" "$RECORD_SH" "$TARGET"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  grep -qF 'chosen_by' <<<"$output"
+  run env HOME="$decoy/home" JQ_LIBRARY_PATH="$decoy/lib" bash -c 'cd "$1" && bash "$2" set-rung --repo "$3" --rung "$4"' _ "$decoy" "$RECORD_SH" "$TARGET" "la${shy}x"
+  [ "$status" -eq 1 ]
+  grep -q 'not a rung' <<<"$output"
+  ! printf '%s' "$output" | LC_ALL=C grep -qF "$shy"
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - without the harness's text rules every subcommand refuses at once, naming the missing module, and writes nothing" {
+  local fx="${BATS_TEST_TMPDIR}/nomod"
+  mkdir -p "$fx/scripts/onboard" "$fx/scripts/feedback"
+  cp "$RECORD_SH" "$fx/scripts/onboard/record.sh"
+  cp "$RESOLVER_SH" "$fx/scripts/governance-profile.sh"
+  mk_target
+  run bash "$fx/scripts/onboard/record.sh" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  { grep -qF 'text rules' <<<"$output" && grep -qF 'text.jq' <<<"$output" && grep -qF 'missing' <<<"$output"; } || { echo "$output" >&2; return 1; }
+  [ ! -e "$(rec_file)" ]
+  record_hiding "Ola Operator"
+  run bash "$fx/scripts/onboard/record.sh" validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'text.jq' <<<"$output"
+  run bash "$fx/scripts/onboard/record.sh" show --repo "$TARGET"
+  [ "$status" -ne 0 ]
+  # a text.jq that cannot be read is no better: nothing is recorded and the run fails
+  cp "${REPO_ROOT}/scripts/feedback/text.jq" "$fx/scripts/feedback/text.jq"
+  chmod 000 "$fx/scripts/feedback/text.jq"
+  rm -f "$(rec_file)"
+  run bash "$fx/scripts/onboard/record.sh" set-rung --repo "$TARGET" --rung ungated
+  chmod 644 "$fx/scripts/feedback/text.jq"
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+}
