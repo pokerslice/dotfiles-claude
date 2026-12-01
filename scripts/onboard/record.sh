@@ -175,47 +175,87 @@ RECORD_REL=".claude/onboarding.json"
 UNGATED="ungated"
 TAB="$(printf '\t')"
 
-# Characters never let through into a diagnostic or a recorded name, listed
-# CODE POINT BY CODE POINT rather than by Unicode property (\p{...}), so that
-# whether a record is valid never depends on which Unicode version the jq at
-# hand was built with — a property class grows with every version, and a record
-# one machine accepts must not be refused on another (R27/CR-24):
-#   * every control: C0, DEL, C1 including the 8-bit CSI (the whole of Cc, which
-#     is closed);
-#   * every format character of Unicode 15.1 (Cf): soft hyphen, the Arabic and
-#     Syriac number signs, zero-width and bidirectional marks, embeddings,
-#     overrides and isolates, invisible operators, BOM, interlinear annotation,
-#     Egyptian, shorthand and musical format controls, and the whole TAG block
-#     (U+E0000-E007F), which spells hidden text;
-#   * the line and paragraph separators (U+2028, U+2029);
-#   * every private-use code point (the BMP area and planes 15-16, whose ranges
-#     are fixed) and every noncharacter (U+FDD0-FDEF and U+xFFFE/xFFFF of each
-#     plane, also fixed) — neither renders as anything a reviewer can read;
-#   * the Hangul fillers, which render as nothing.
+# Characters never let through into a diagnostic or a recorded name. There is
+# ONE list of them, and it is not kept here: scripts/feedback/text.jq (the
+# feedback port's text rules) defines fb_invisible_cp, fb_space_cp and
+# fb_forbidden_cp on CODE POINTS, one commented range per line, complete for
+# Unicode 16 (every Default_Ignorable_Code_Point, every Cf, Co and
+# noncharacter), and tests/harness/feedback-port.bats checks every code point
+# against a fixed range list. This script includes that module and copies
+# nothing from it, so a code point added there is refused here too, and a
+# reviewer reads one list. The list is by code point, never by a Unicode
+# property (\p{...}), so whether a record is valid does not depend on the
+# Unicode version of the jq at hand.
+#   * a diagnostic (`clean`/`san`): each space-like code point (fb_space_cp:
+#     TAB, C1 controls, NBSP and the other space separators, U+2028/2029, the
+#     blank symbols) becomes one space, every other forbidden one
+#     (fb_removed_cp: controls, format characters, variation selectors, tags,
+#     private use, noncharacters, the fillers) is dropped, and so is LF, which
+#     the feedback text keeps and a one-line diagnostic cannot; then the cut by
+#     character.
+#   * the recorded name (`chooser`): the same, except that the C1 controls
+#     (U+0080-009F) and the two blank symbols (U+2800, U+1D159) are DROPPED
+#     rather than made a space — they render as nothing, so
+#     "Ola<U+2800>Operator" is "OlaOperator", not two words; and U+FE0E/U+FE0F is kept where the validator accepts it (right
+#     after a code point that is neither forbidden nor a space, as the output
+#     then stands), so an emoji keeps its presentation selector and no more
+#     than one selector follows any visible character; then trimmed. It is
+#     empty when nothing but U+0020 is left.
+#   * the validator (`rec_plain`): a code point of fb_forbidden_cp, or LF,
+#     anywhere refuses the name — with one exception: U+FE0E or U+FE0F directly
+#     after a code point that is neither forbidden nor a space is accepted, so
+#     a name with an emoji in text or emoji presentation stays valid. A
+#     selector at the start, two in a row, or after anything else is refused. A
+#     name of U+0020 only is refused too.
 # Unassigned code points are NOT refused (that set shrinks with every Unicode
 # version: a newer emoji would be valid on one machine and refused on another).
-# Variation selectors are not refused either: they shape the character before
-# them (U+FE0F in "❤️") and a name that carries one is a normal name. A name
-# made of nothing else is `blank`, below. One jq definition, used by the
-# sanitizers and by the record's validator alike. `blank`: nothing but
-# whitespace, separators and variation selectors (also listed, not a class).
-# DEFERRED: AB#1055 (R26 invisible-set-incomplete) — a name of other invisible
-# characters only (e.g. U+2800, U+034F, U+17B4) is not blank yet.
-# DEFERRED: AB#1055 (SR-20 incomplete-invisible-character-filter) — U+034F,
-# U+17B4/17B5, U+180B-180D and U+2800 still pass the filter.
-# DEFERRED: AB#1055 (SR-22/CR-29/R33 incomplete-invisible-character-filter)
-# DEFERRED: AB#1055 (R39 invisible-ranges-unpinned)
-JQ_DEFS='def unsafe_re: "[\u0000-\u001f\u007f-\u009f­؀-؅؜۝܏࢐࢑࣢ᅟᅠ᠎​-‏ -‮⁠-⁯ㅤ-﷐-﷯﻿ﾠ￹-￻￾￿𑂽𑃍𓐰-𓐿𛲠-𛲣𝅳-𝅺󠀀-󠁿🿾-🿿𯿾-𯿿𿿾-𿿿񏿾-񏿿񟿾-񟿿񯿾-񯿿񿿾-񿿿򏿾-򏿿򟿾-򟿿򯿾-򯿿򿿾-򿿿󏿾-󏿿󟿾-󟿿󯿾-󯿿󰀀-􏿿]";
-def vs_re: "[︀-️󠄀-󠇯]";
-def ws_re: "[\t\n\u000b\f\r \u0085   -     　]";
-def blank: gsub(vs_re; "") | test("\\A" + ws_re + "*\\z");
-def trimmed: sub("\\A" + ws_re + "+"; "") | sub(ws_re + "+\\z"; "");'
+#
+# The module is included the way the feedback port includes it (lib.sh _fb_jq):
+# jq runs from the module's own directory with `include "text" {search: "./"}`,
+# because jq 1.6 searches the working directory before any -L path, so a text.jq
+# in the caller's directory could otherwise stand in for it (see _rec_jq).
+FEEDBACK_DIR="$HARNESS_ROOT/scripts/feedback"
+# shellcheck disable=SC2016  # $c and $i are jq variables, not shell expansions
+JQ_DEFS='include "text" {search: "./"};
+def rec_gone: . == 10 or fb_removed_cp;
+def rec_blank_symbol: . == 10240 or . == 119129;
+def rec_c1: . >= 128 and . <= 159;
+def rec_forbidden: . == 10 or fb_forbidden_cp;
+def rec_clean: explode | map(if rec_gone then empty elif fb_space_cp then 32 else . end) | implode;
+def rec_selector: . == 65038 or . == 65039;
+def rec_shapes: . != 32 and (rec_forbidden | not);
+def rec_chooser:
+  reduce explode[] as $c ([];
+    if ($c | rec_selector) then (if length > 0 and (.[-1] | rec_shapes) then . + [$c] else . end)
+    elif ($c | rec_gone or rec_blank_symbol or rec_c1) then .
+    elif ($c | fb_space_cp) then . + [32]
+    else . + [$c] end)
+  | fb_trim_cps([32]) | .[:128] | fb_trim_cps([32])
+  | if length == 0 then "" else implode end;
+def rec_plain:
+  type == "string" and length > 0 and length <= 128
+  and (explode as $c
+       | ($c | any(.[]; . != 32))
+         and all(range(0; $c | length);
+                 . as $i | ($c[$i] | rec_forbidden | not)
+                 or (($c[$i] | rec_selector) and $i > 0 and ($c[$i - 1] | rec_shapes))));'
+
+# _rec_jq <jq args> — jq with the shared text rules in scope, run from the
+# module's own directory and with HOME there too (it holds no .jq), as the
+# feedback port's _fb_jq does. File arguments must be absolute paths.
+_rec_jq() {
+  (
+    cd "$FEEDBACK_DIR" || exit 3
+    HOME="$FEEDBACK_DIR" exec jq "$@"
+  )
+}
 
 say() { printf 'onboard-record: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177')" >&2; }
 refuse() { say "$1"; exit 1; }
 usage_error() { say "$1"; exit 2; }
 
 command -v jq >/dev/null 2>&1 || refuse "jq is not on PATH — the record cannot be read or written"
+[ -f "$FEEDBACK_DIR/text.jq" ] || refuse "the harness's text rules ($FEEDBACK_DIR/text.jq) are missing — nothing can be cleaned or judged"
 
 # ---------------------------------------------------------------------------
 # Cleanup, for every subcommand: the scratch directory, the temporary record,
@@ -249,8 +289,9 @@ trap 'on_signal 143' TERM
 # a cut marked so it cannot pass for the whole. Paths this script was given
 # are cleaned unbounded, so a command it suggests stays runnable.
 clean() {
-  printf '%s' "$1" | jq -Rrs --argjson max "${2:-0}" "$JQ_DEFS"'
-    gsub(unsafe_re; "") | if $max > 0 and length > $max then .[:$max] + "..." else . end'
+  # shellcheck disable=SC2016  # $max is a jq variable, not a shell expansion
+  printf '%s' "$1" | _rec_jq -Rrs --argjson max "${2:-0}" "$JQ_DEFS"'
+    rec_clean | if $max > 0 and length > $max then .[:$max] + "..." else . end'
 }
 # san <string> — an UNTRUSTED value made safe for a diagnostic.
 san() { clean "$1" 80; }
@@ -388,7 +429,10 @@ record_problems() {
     printf '%s' "could not be scanned for duplicate keys"; return 1
   fi
   if [ -n "$dup" ]; then printf '%s' "repeats key(s) [$(san "$dup")] — the last occurrence would silently win"; return 1; fi
-  why="$(jq -r --arg schema "$RECORD_SCHEMA" --argjson levels "$LEVELS_JSON" "$JQ_DEFS"'
+  # The record is read on stdin: _rec_jq runs from another directory, and a
+  # relative --file path would not be found from there.
+  # shellcheck disable=SC2016  # $schema and $levels are jq variables, not shell expansions
+  why="$(_rec_jq -r --arg schema "$RECORD_SCHEMA" --argjson levels "$LEVELS_JSON" "$JQ_DEFS"'
       # A real UTC calendar time: the shape, then every field in its range
       # (a 9999-99-99T99:99:99Z or a February 30th is not a time anybody chose).
       def iso:
@@ -399,8 +443,7 @@ record_problems() {
                         31, 30, 31, 30, 31, 31, 30, 31, 30, 31][$mo - 1])
             and $h <= 23 and $mi <= 59 and $s <= 59
         else false end;
-      def plain: type == "string" and length > 0 and length <= 128
-                 and (test(unsafe_re) | not) and (blank | not);
+      def plain: rec_plain;
       def rung_ok: type == "string" and (. as $r | $levels | has($r));
       if (keys - ["schema", "harness_release", "governance", "legacy"]) | length > 0 then
         "carries a key other than schema, harness_release, governance and legacy"
@@ -418,7 +461,7 @@ record_problems() {
         "has a governance.chosen_by that is not a plain, non-blank name of at most 128 characters"
       elif (.governance.chosen_at | iso) | not then
         "has a governance.chosen_at that is not a real UTC YYYY-MM-DDThh:mm:ssZ time"
-      else "" end' "$f" 2>/dev/null)" || { printf '%s' "could not be judged"; return 1; }
+      else "" end' <"$f" 2>/dev/null)" || { printf '%s' "could not be judged"; return 1; }
   if [ -n "$why" ]; then printf '%s' "$why"; return 1; fi
   return 0
 }
@@ -858,7 +901,7 @@ decide() {
 chooser() {
   local raw
   raw="$(_git_clean -C "$repo" config user.name 2>/dev/null || true)"
-  printf '%s' "$raw" | jq -Rrs "$JQ_DEFS"' gsub(unsafe_re; "") | trimmed | .[:128] | trimmed | if blank then "" else . end'
+  printf '%s' "$raw" | _rec_jq -Rrs "$JQ_DEFS"' rec_chooser'
 }
 
 NO_CHOOSER="has no git user.name with a visible character in it — the record must name who chose the rung; set it (git config user.name) and choose again"
