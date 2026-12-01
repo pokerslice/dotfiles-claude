@@ -164,16 +164,32 @@ load gate-hooks-helpers
   [ "$status" -eq 0 ]
 }
 
-@test "REQ-478: the marker file itself is never gated, so a fully protected project can still acquire context" {
+@test "REQ-478: a fully protected project acquires context through the drain's marker, never an edit-tool write of it (AB#986)" {
   R="$WORK/allprotected"
   mkproject "$R"
   printf '{"protected":["**"]}\n' >"$R/.claude/gate.json"
 
-  run gate Write "$R/.claude/wi-context.json"
-  [ "$status" -eq 0 ]
-
+  # No context: every edit is protected, so it is denied and says how to get one.
   run gate Write "$R/docs/readme.md"
   [ "$status" -eq 2 ]
+  grep -qF ".claude/wi-context.json" <<<"$output"
+
+  # The edit tools cannot grant the context themselves — not even with the
+  # override — and the denial points at the drain, which writes the marker.
+  run gate Write "$R/.claude/wi-context.json"
+  [ "$status" -eq 2 ]
+  grep -qF "never write" <<<"$output"
+  grep -qF "drain" <<<"$output"
+  run env CLAUDE_GATE_OVERRIDE=1 bash -c \
+    "printf '{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$R/.claude/wi-context.json\"}}' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 2 ]
+  [ ! -e "$R/.claude/wi-context.json" ]
+
+  # The marker the drain writes (through the shell) is the context, and with it
+  # the fully protected project is editable.
+  mkmarker "$R"
+  run gate Write "$R/docs/readme.md"
+  [ "$status" -eq 0 ]
 }
 
 # ---------------------------------------------------------------------------

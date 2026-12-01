@@ -119,7 +119,7 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a 
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased spelling of a protected path is gated like the canonical one (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased directory on the way to a protected path is not outside the project (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a Unicode-folded spelling of a protected path is gated, and non-ASCII names need a context (AB#741)
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-479.bats|REQ-479: only the marker file itself, under a spelling that resolves to it, is a marker write, and only that is recorded (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-479.bats|REQ-479: an edit-tool write to the marker, under any spelling that resolves to it, is denied and recorded as a marker denial, and only that is (AB#741, AB#986)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a Unicode-folded or differently-cased spelling of the override authorization is denied (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an aliased spelling is judged the same through every input key, and the explicit override still applies (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: neither a work-item context nor CLAUDE_GATE_OVERRIDE admits a folded spelling of the override authorization (AB#741)
