@@ -269,3 +269,175 @@ agent_session_without_jq_modifies() {  # <path>
   run jq -se 'any(.[]; .event == "override")' "$LOG"
   [ "$status" -eq 0 ]
 }
+
+# --- AB#986 binding pass: edge cases of the jq-free path --------------------
+
+# the raw PreToolUse document, as given, with no jq on PATH; <cwd> is where the
+# session runs.
+agent_session_without_jq_sends() {  # <cwd> <json>
+  ( cd "$1" && printf '%s' "$2" | env -i HOME="$HOME" PATH="$NOJQ_BIN" "$HOOKS/gate-tracked-edit.sh" )
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq a path holding an undecodable escape is denied, even in an ungated project" {
+  a_path_without_jq
+  U="$WORK/ungated"; a_project_that_declares_nothing "$U"
+
+  run agent_session_without_jq_sends "$U" \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$U/docs/\\u0061.md\"}}"
+
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+  grep -qF "escaped character" <<<"$output"
+  run jq -se 'length == 1 and .[0].event == "deny" and (.[0].reason | test("cannot be decoded"))' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq an escaped quote or backslash in a path is decoded, not refused" {
+  a_path_without_jq
+  U="$WORK/ungated"; a_project_that_declares_nothing "$U"
+
+  run agent_session_without_jq_sends "$U" \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$U/docs/a\\\\b\\\"c\\/d.md\"}}"
+
+  [ "$status" -eq 0 ]
+  grep -qF "jq is not on PATH" <<<"$output"
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq a marker path in a second field is refused though the first field is harmless" {
+  a_path_without_jq
+  U="$WORK/ungated"; a_project_that_declares_nothing "$U"
+
+  run agent_session_without_jq_sends "$U" \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$U/docs/ok.md\",\"path\":\"$U/.claude/wi-context.json\"}}"
+
+  [ "$status" -eq 2 ]
+  grep -qF "never write" <<<"$output"
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq every path field is judged, so a gated one denies whatever its siblings are" {
+  a_path_without_jq
+  G="$WORK/gated"; U="$WORK/ungated"
+  a_project_that_declares_protected_paths "$G"
+  a_project_that_declares_nothing "$U"
+
+  run agent_session_without_jq_sends "$WORK" \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$U/docs/a.md\",\"notebook_path\":\"$G/docs/readme.md\"}}"
+
+  [ "$status" -eq 2 ]
+  grep -qF "jq is not on PATH" <<<"$output"
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq a gated project's nested subdirectory and a not-yet-existing path are denied" {
+  a_path_without_jq
+  G="$WORK/gated"; a_project_that_declares_protected_paths "$G"
+  mkdir -p "$G/docs/deep/er"
+
+  run agent_session_without_jq_modifies "$G/docs/deep/er/new.md"
+  [ "$status" -eq 2 ]
+  run agent_session_without_jq_modifies "$G/not/yet/there/new.md"
+  [ "$status" -eq 2 ]
+}
+
+@test "AB986: without jq a file outside any git work tree is allowed, loudly" {
+  a_path_without_jq
+  mkdir -p "$WORK/plain"
+
+  run agent_session_without_jq_modifies "$WORK/plain/file.txt"
+
+  [ "$status" -eq 0 ]
+  grep -qF "jq is not on PATH" <<<"$output"
+  run jq -se 'any(.[]; .event == "fault")' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq a document with no path field is judged by the session's own project" {
+  a_path_without_jq
+  G="$WORK/gated"; U="$WORK/ungated"
+  a_project_that_declares_protected_paths "$G"
+  a_project_that_declares_nothing "$U"
+  local doc='{"tool_name":"Edit","tool_input":{"old_string":"a","new_string":"b"}}'
+
+  run agent_session_without_jq_sends "$G/docs" "$doc"
+  [ "$status" -eq 2 ]
+  grep -qF "jq is not on PATH" <<<"$output"
+
+  run agent_session_without_jq_sends "$U/docs" "$doc"
+  [ "$status" -eq 0 ]
+
+  run agent_session_without_jq_sends "$WORK" "$doc"      # not in any project
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq text in a Write's content that looks like a path field is not taken for one" {
+  a_path_without_jq
+  G="$WORK/gated"; U="$WORK/ungated"
+  a_project_that_declares_protected_paths "$G"
+  a_project_that_declares_nothing "$U"
+
+  # content mentions a gated path, but only as an escaped string value
+  run agent_session_without_jq_sends "$U" \
+    "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$U/docs/n.md\",\"content\":\"{\\\"file_path\\\":\\\"$G/docs/readme.md\\\"}\"}}"
+
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq the log record stays valid JSON and carries nothing from the tool call" {
+  a_path_without_jq
+  G="$WORK/gated"; a_project_that_declares_protected_paths "$G"
+  mkdir -p "$G/docs/q\"uo\\te"
+
+  run agent_session_without_jq_sends "$WORK" \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$G/docs/q\\\"uo\\\\te/f.md\"}}"
+
+  [ "$status" -eq 2 ]
+  run jq -se 'length == 1 and (.[0] | keys | sort) == ["event","hook","reason","ts"]
+              and (.[0].reason | contains("quo") | not)' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB986: hook_log_raw_event drops quotes, backslashes and control characters" {
+  run bash -c '
+    . "$1/lib.sh"
+    hook_log_raw_event "de\"ny" $'"'"'ho\\ok\x01'"'"' $'"'"'a"b\\c\x1fd\x7fe\nf\tg'"'"'
+  ' _ "$HOOKS"
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$LOG" | tr -d ' ')" -eq 1 ]
+  run jq -se 'length == 1 and .[0].event == "deny" and .[0].hook == "hook"
+              and .[0].reason == "abcdefg"' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB986: hook_nojq_tool_paths reports an undecodable escape and still returns the decodable members" {
+  run bash -c '
+    . "$1/lib.sh"
+    hook_nojq_tool_paths "{\"file_path\":\"/a/\\n.md\",\"path\":\"/b\\\\c\",\"notebook_path\":\"/d\"}"
+    echo "rc=$? n=${#HOOK_NOJQ_PATHS[@]}"
+    printf "<%s>\n" "${HOOK_NOJQ_PATHS[@]}"
+  ' _ "$HOOKS"
+  [ "$status" -eq 0 ]
+  grep -qF "rc=1 n=2" <<<"$output"
+  grep -qF '<'"/b\\c"'>' <<<"$output"
+  grep -qF "</d>" <<<"$output"
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: with jq a malformed gate.json still degrades open while a marker write is still refused" {
+  R="$WORK/proj"; a_project_that_declares_protected_paths "$R"
+  printf '{"protected": [ , ]\n' >"$R/.claude/gate.json"
+
+  run agent_session_attempts_to_modify "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
+
+  run env CLAUDE_GATE_OVERRIDE=1 bash -c \
+    "printf '{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$R/.claude/wi-context.json\"}}' | '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 2 ]
+  [ ! -e "$R/.claude/wi-context.json" ]
+}
