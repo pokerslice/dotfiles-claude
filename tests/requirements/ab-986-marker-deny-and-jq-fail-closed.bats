@@ -389,7 +389,7 @@ agent_session_without_jq_sends() {  # <cwd> <json>
 }
 
 # @falsifies hook:gate-tracked-edit
-@test "AB986: without jq the log record stays valid JSON and carries nothing from the tool call" {
+@test "AB986: without jq the denial record stays valid JSON, its reason static and its path stripped" {
   a_path_without_jq
   G="$WORK/gated"; a_project_that_declares_protected_paths "$G"
   mkdir -p "$G/docs/q\"uo\\te"
@@ -398,8 +398,11 @@ agent_session_without_jq_sends() {  # <cwd> <json>
     "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$G/docs/q\\\"uo\\\\te/f.md\"}}"
 
   [ "$status" -eq 2 ]
-  run jq -se 'length == 1 and (.[0] | keys | sort) == ["event","hook","reason","ts"]
-              and (.[0].reason | contains("quo") | not)' "$LOG"
+  run jq -se --arg g "$G" 'length == 1
+              and (.[0] | keys | sort) == ["detail","event","hook","path","project","reason","ts"]
+              and (.[0].reason | contains("quo") | not)
+              and .[0].project == $g and .[0].path == ($g + "/docs/quote/f.md")
+              and .[0].detail == "Edit"' "$LOG"
   [ "$status" -eq 0 ]
 }
 
@@ -440,4 +443,156 @@ agent_session_without_jq_sends() {  # <cwd> <json>
     "printf '{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$R/.claude/wi-context.json\"}}' | '$HOOKS/gate-tracked-edit.sh'"
   [ "$status" -eq 2 ]
   [ ! -e "$R/.claude/wi-context.json" ]
+}
+
+# --- AB#986 fix round 2 -------------------------------------------------------
+
+# a protected edit's exit status, with jq: the context question, asked plainly.
+protected_edit_rc() {  # <root>
+  local rc=0
+  agent_session_runs_tool Edit "$1/home/hooks/x.sh" >/dev/null 2>&1 || rc=$?
+  echo "$rc"
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: a symlinked .claude makes no marker the edit tools can create, and no context" {
+  OUT="$WORK/outside"; mkdir -p "$OUT"
+
+  # in-tree target, another name: .claude -> cfg
+  R="$WORK/in-other"; a_project_that_declares_protected_paths "$R"
+  mv "$R/.claude" "$R/cfg"; ln -s cfg "$R/.claude"
+  every_edit_tool_on "$WORK" "$R/.claude/wi-context.json" 2        # as given
+  every_edit_tool_on "$WORK" "$R/cfg/wi-context.json" 2            # its target
+  every_edit_tool_on "$WORK" "$R/cfg/WI-CONTEXT.JSON" 2
+  every_edit_tool_on "$WORK" "$R/cfg/.wi-context.Ab12Cd" 2
+  every_edit_tool_on "$WORK" "$R/cfg/other.json" 0
+  [ ! -e "$R/cfg/wi-context.json" ]
+  printf '{"id":"AB#500"}\n' >"$R/cfg/wi-context.json"             # a shell-written one
+  run agent_session_runs_tool Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  grep -qF "reached through a link" <<<"$output"
+
+  # in-tree target, the same name: .claude -> sub/.claude
+  R="$WORK/in-same"; a_project_that_declares_protected_paths "$R"
+  mkdir -p "$R/sub"; mv "$R/.claude" "$R/sub/.claude"; ln -s sub/.claude "$R/.claude"
+  every_edit_tool_on "$WORK" "$R/.claude/wi-context.json" 2
+  every_edit_tool_on "$WORK" "$R/sub/.claude/wi-context.json" 2
+  printf '{"id":"AB#500"}\n' >"$R/sub/.claude/wi-context.json"
+  [ "$(protected_edit_rc "$R")" -eq 2 ]
+
+  # out-of-tree target, the same name and another name
+  local name
+  for name in .claude cfg; do
+    R="$WORK/out-$name"; a_project_that_declares_protected_paths "$R"
+    mkdir -p "$OUT/$name-of-$name"
+    mv "$R/.claude" "$OUT/$name-of-$name/$name"; ln -s "$OUT/$name-of-$name/$name" "$R/.claude"
+    every_edit_tool_on "$WORK" "$R/.claude/wi-context.json" 2      # as given: refused
+    [ ! -e "$OUT/$name-of-$name/$name/wi-context.json" ]
+    # its target outside every project cannot be tied to $R; it is no context
+    printf '{"id":"AB#500"}\n' >"$OUT/$name-of-$name/$name/wi-context.json"
+    run agent_session_runs_tool Edit "$R/home/hooks/x.sh"
+    [ "$status" -eq 2 ]
+    grep -qF "reached through a link" <<<"$output"
+  done
+
+  # the control: a plain .claude with the same shell-written marker is context
+  R="$WORK/plain"; a_project_that_declares_protected_paths "$R"
+  an_active_work_item_context_for "$R"
+  [ "$(protected_edit_rc "$R")" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: a marker that is a link to a file outside the project is no context, and the link is refused as written" {
+  OUT="$WORK/outside"; mkdir -p "$OUT"
+  R="$WORK/proj"; a_project_that_declares_protected_paths "$R"
+
+  # a dangling symlinked marker to an out-of-tree target
+  ln -s "$OUT/ctx.json" "$R/.claude/wi-context.json"
+  every_edit_tool_on "$WORK" "$R/.claude/wi-context.json" 2
+  [ ! -e "$OUT/ctx.json" ]
+  printf '{"id":"AB#500"}\n' >"$OUT/ctx.json"                      # created outside the gate
+  run agent_session_runs_tool Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  grep -qF "reached through a link" <<<"$output"
+  run jq -se 'any(.[]; .event == "deny" and (.reason | test("reached through a link")))' "$LOG"
+  [ "$status" -eq 0 ]
+
+  # a hard link to the project's marker that lives outside the project
+  rm "$R/.claude/wi-context.json"
+  an_active_work_item_context_for "$R"
+  [ "$(protected_edit_rc "$R")" -eq 0 ]                            # the control
+  ln "$R/.claude/wi-context.json" "$OUT/hard.json"
+  [ "$(protected_edit_rc "$R")" -eq 2 ]
+  rm "$OUT/hard.json"
+  [ "$(protected_edit_rc "$R")" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq a symlinked .claude's target is refused as a marker too" {
+  a_path_without_jq
+  U="$WORK/ungated"; a_project_that_declares_nothing "$U"
+  mv "$U/.claude" "$U/cfg"; ln -s cfg "$U/.claude"
+
+  run agent_session_without_jq_modifies "$U/cfg/wi-context.json"
+  [ "$status" -eq 2 ]
+  grep -qF "never write" <<<"$output"
+  run agent_session_without_jq_modifies "$U/.claude/wi-context.json"
+  [ "$status" -eq 2 ]
+  run agent_session_without_jq_modifies "$U/cfg/other.json"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq a project whose gate.json is the empty list is not gated, and only that one" {
+  a_path_without_jq
+  G="$WORK/gated"; a_project_that_declares_protected_paths "$G"
+  local doc
+  for doc in '{"protected":[]}' $' { "protected" :\t[ \r\n ] }\n'; do
+    printf '%s' "$doc" >"$G/.claude/gate.json"
+    run agent_session_without_jq_modifies "$G/home/hooks/x.sh"
+    [ "$status" -eq 0 ]
+    grep -qF "jq is not on PATH" <<<"$output"                       # loudly
+    # the marker stays refused there
+    run agent_session_without_jq_modifies "$G/.claude/wi-context.json"
+    [ "$status" -eq 2 ]
+  done
+
+  # anything not provably that empty list stays a denial, saying so
+  for doc in '{"protected":["home/**"]}' '{"protected":[],"protected":["home/**"]}' \
+             '{"protected":[],"x":1}' "$(printf '{"\134u0070rotected":[]}')" '{"protected": [ , ]' \
+             '' '[]' '{"protected":{}}'; do
+    printf '%s' "$doc" >"$G/.claude/gate.json"
+    run agent_session_without_jq_modifies "$G/home/hooks/x.sh"
+    echo "gate.json <$doc> -> $status"
+    [ "$status" -eq 2 ]
+    grep -qF "cannot be shown without jq to declare none" <<<"$output"
+  done
+  printf '{"protected":[]}\0{"protected":["home/**"]}' >"$G/.claude/gate.json"   # a NUL
+  run agent_session_without_jq_modifies "$G/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  { printf '{"protected":['; head -c 2000 /dev/zero | tr '\0' ' '; printf ']}'; } >"$G/.claude/gate.json"
+  run agent_session_without_jq_modifies "$G/home/hooks/x.sh"         # over 1 KB
+  [ "$status" -eq 2 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: without jq the override record carries the project, path and tool, stripped, cut and valid JSON" {
+  a_path_without_jq
+  G="$WORK/gated"; a_project_that_declares_protected_paths "$G"
+  mkdir -p "$G/docs/q\"uo\\te"
+  local long; long="$(head -c 400 /dev/zero | tr '\0' 'a')"
+
+  run bash -c "printf '%s' \"\$1\" | env -i HOME='$HOME' PATH='$NOJQ_BIN' CLAUDE_GATE_OVERRIDE=1 '$HOOKS/gate-tracked-edit.sh'" _ \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$G/docs/q\\\"uo\\\\te/é.md\"}}"
+  [ "$status" -eq 0 ]
+  run bash -c "printf '%s' \"\$1\" | env -i HOME='$HOME' PATH='$NOJQ_BIN' CLAUDE_GATE_OVERRIDE=1 '$HOOKS/gate-tracked-edit.sh'" _ \
+    "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$G/docs/$long.md\"}}"
+  [ "$status" -eq 0 ]
+
+  run jq -se --arg g "$G" '
+    length == 2 and all(.[]; .event == "override" and .project == $g)
+    and .[0].path == ($g + "/docs/quote/??.md") and .[0].detail == "Edit"
+    and (.[1].path | endswith("...[truncated]") and length == 300 + 14)
+    and .[1].detail == "Write"' "$LOG"
+  [ "$status" -eq 0 ]
 }

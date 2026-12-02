@@ -81,6 +81,11 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-550.bats|REQ-550: a 
 hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: no edit tool writes the work-item marker, by any spelling, gated or not
 hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: a marker that is a link makes the file it names unwritable by the edit tools
 hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq an edit in a gated project is denied and an edit in an ungated project is allowed
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: a symlinked .claude makes no marker the edit tools can create, and no context
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: a marker that is a link to a file outside the project is no context, and the link is refused as written
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq a project whose gate.json is the empty list is not gated, and only that one
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq the override record carries the project, path and tool, stripped, cut and valid JSON
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a huge document or an over-long path is judged promptly, with jq and without (AB#986)
 hook:guard-default-branch|covered|tests/harness/gate-hooks-req-480.bats|committing on the default branch is refused, and the denial advises branching
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of the projection source
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of a different clone

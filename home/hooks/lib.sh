@@ -28,20 +28,34 @@
 # The one exception is the tracked-edit gate in a GATED project (AB#986): there
 # a missing jq denies, because a gate that a missing host tool switches off is a
 # gate that can be switched off. It finds the edited path without jq
-# (hook_nojq_tool_paths) and asks only whether its toplevel holds
-# .claude/gate.json, which needs git and a file test, not a JSON parser.
+# (hook_nojq_tool_paths) and asks only whether its toplevel holds a
+# .claude/gate.json other than the literal empty declaration {"protected":[]},
+# which needs git and a file read, not a JSON parser.
 
-# hook_log_raw_event <event> <hook> <reason> — append a record WITHOUT jq. The
-# caller passes STATIC strings only — nothing from the tool call reaches this
-# line — and any '"', '\' or control character is dropped anyway, so the
-# hand-built JSON stays valid whatever is passed.
+# hook_log_raw_event <event> <hook> <reason> [<project> <path> [<tool>]] —
+# append a record WITHOUT jq. <event>, <hook> and <reason> are STATIC strings.
+# <project>, <path> and <tool> may come from the tool call (AB#986): given, the
+# record carries them as project, path and detail, the keys hook_log_event
+# writes, each cut to HOOK_LOG_FIELD_MAX bytes first. In every field any '"',
+# '\' or control character is dropped, and in the three caller-supplied ones
+# every non-ASCII byte becomes '?' (a cut can split a UTF-8 sequence, and a
+# path need not be UTF-8 at all), so the hand-built JSON stays valid whatever
+# is passed.
 hook_log_raw_event() {
-  local LC_ALL=C event hook reason log dir ts
+  local LC_ALL=C event hook reason log dir ts extra=""
   local drop=$'["\\\\\x01-\x1f\x7f]'
   [ -n "${HOME:-}" ] || return 0
   event="${1//$drop/}"
   hook="${2//$drop/}"
   reason="${3//$drop/}"
+  if [ "$#" -ge 4 ]; then
+    _hook_raw_field "${4:-}"
+    extra=",\"project\":\"$HOOK_RAW_FIELD\""
+    _hook_raw_field "${5:-}"
+    extra+=",\"path\":\"$HOOK_RAW_FIELD\""
+    _hook_raw_field "${6:-}"
+    [ -z "$HOOK_RAW_FIELD" ] || extra+=",\"detail\":\"$HOOK_RAW_FIELD\""
+  fi
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || ts="1970-01-01T00:00:00Z"
   log="$HOME/.claude/gate-log.jsonl"
   dir="${log%/*}"  # pure bash: the log helpers must not need coreutils on PATH
@@ -52,11 +66,26 @@ hook_log_raw_event() {
     (
       umask 077
       mkdir -p "$dir" &&
-        printf '{"ts":"%s","event":"%s","hook":"%s","reason":"%s"}\n' \
-          "$ts" "$event" "$hook" "$reason" >>"$log"
+        printf '{"ts":"%s","event":"%s","hook":"%s","reason":"%s"%s}\n' \
+          "$ts" "$event" "$hook" "$reason" "$extra" >>"$log"
     )
   } 2>/dev/null || true
   return 0
+}
+
+# _hook_raw_field <value> — <value> made safe for hook_log_raw_event's
+# hand-built JSON, into HOOK_RAW_FIELD (no subshell). Cut BEFORE the
+# replacements, so their cost is bounded by the cap, not by the input.
+HOOK_RAW_FIELD=""
+_hook_raw_field() {
+  local LC_ALL=C v="$1" cut=""
+  local drop=$'["\\\\\x01-\x1f\x7f]' high=$'[\x80-\xff]'
+  if [ "${#v}" -gt "$HOOK_LOG_FIELD_MAX" ]; then
+    v="${v:0:$HOOK_LOG_FIELD_MAX}"
+    cut="...[truncated]"
+  fi
+  v="${v//$drop/}"
+  HOOK_RAW_FIELD="${v//$high/?}$cut"
 }
 
 # hook_log_raw_fault <hook> — the jq-is-missing fault record, without jq.
@@ -71,8 +100,8 @@ hook_require_jq() {
   command -v jq >/dev/null 2>&1 && return 0
   echo "WARNING: $hook cannot run: jq is not on PATH (PATH=${PATH:-unset})." >&2
   echo "         The default-branch guard is INERT for this session, and so is the" >&2
-  echo "         tracked-edit gate outside projects that declare .claude/gate.json" >&2
-  echo "         (inside one it refuses every edit) — the default branch is NOT being" >&2
+  echo "         tracked-edit gate outside projects that declare protected paths in" >&2
+  echo "         .claude/gate.json (inside one it refuses every edit) — the default branch is NOT being" >&2
   echo "         enforced. Install jq, or start the session from a shell whose PATH" >&2
   echo "         includes it." >&2
   hook_log_raw_fault "$hook"
@@ -93,30 +122,63 @@ hook_require_jq() {
 # can never read as one of these keys. Every member found is returned, not the
 # first: the caller judges each, so an extra match can add a denial, never
 # remove one.
+#
+# COST BOUND (AB#986 S1). A hook the harness kills on its timeout lets the edit
+# through, so this must stay cheap on any document. The members are found from
+# the END: a greedy '^(.*)' before the key makes the regex report the LAST
+# member, and the text before it is BASH_REMATCH[1], so each step is one linear
+# regex scan and one copy — never a pattern strip such as ${s#*match}, which
+# bash runs in time quadratic in the stripped length. (Keys cannot overlap, so
+# the members found are the same set either way; they are returned in document
+# order.) Returns 2, with nothing judged, past the bound: a member longer than
+# HOOK_PATH_MAX bytes (longer than any path a filesystem takes, and the
+# per-character decode below must stay bounded) or more than
+# HOOK_NOJQ_MAX_MEMBERS members (a real call carries one or two).
+HOOK_PATH_MAX=4096
+HOOK_NOJQ_MAX_MEMBERS=16
 HOOK_NOJQ_PATHS=()
 hook_nojq_tool_paths() {
-  local LC_ALL=C s="$1" v out i ch rc=0
-  local re='"(file_path|notebook_path|path)"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
+  local LC_ALL=C s="$1" v out i len ch rc=0 members=0
+  local re='^(.*)"(file_path|notebook_path|path)"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
   HOOK_NOJQ_PATHS=()
   while [[ "$s" =~ $re ]]; do
-    v="${BASH_REMATCH[2]}"
-    s="${s#*"${BASH_REMATCH[0]}"}"
-    out=""
-    for (( i = 0; i < ${#v}; i++ )); do
-      ch="${v:i:1}"
-      if [ "$ch" = "\\" ]; then
-        i=$((i + 1))
-        ch="${v:i:1}"
-        case "$ch" in
-          '"'|"\\"|'/') ;;
-          *) rc=1; continue 2 ;;
-        esac
-      fi
-      out+="$ch"
-    done
-    HOOK_NOJQ_PATHS+=("$out")
+    v="${BASH_REMATCH[3]}"
+    s="${BASH_REMATCH[1]}"
+    members=$((members + 1))
+    len=${#v}
+    if [ "$members" -gt "$HOOK_NOJQ_MAX_MEMBERS" ] || [ "$len" -gt "$HOOK_PATH_MAX" ]; then
+      HOOK_NOJQ_PATHS=()
+      return 2
+    fi
+    case "$v" in
+      *"\\"*)
+        out=""
+        for (( i = 0; i < len; i++ )); do
+          ch="${v:i:1}"
+          if [ "$ch" = "\\" ]; then
+            i=$((i + 1))
+            ch="${v:i:1}"
+            case "$ch" in
+              '"'|"\\"|'/') ;;
+              *) rc=1; continue 2 ;;
+            esac
+          fi
+          out+="$ch"
+        done
+        ;;
+      *) out="$v" ;;
+    esac
+    HOOK_NOJQ_PATHS=("$out" ${HOOK_NOJQ_PATHS[@]+"${HOOK_NOJQ_PATHS[@]}"})
   done
   return "$rc"
+}
+
+# hook_path_too_long <path> — 0 when <path> is longer than HOOK_PATH_MAX BYTES:
+# no filesystem takes such a path, and resolving it component by component
+# costs more than a hook can spend (AB#986 S1).
+hook_path_too_long() {
+  local LC_ALL=C
+  [ "${#1}" -gt "$HOOK_PATH_MAX" ]
 }
 
 # Extract one field from a JSON document. Prints nothing (and still returns 0)
@@ -399,12 +461,20 @@ hook_single_link() {
 hook_git_toplevel() {
   local p="$1" d
   [ -n "$p" ] || return 1
-  d="$(dirname -- "$p")"
+  # Builtins only (AB#986 S1): a dirname fork per missing component made a path
+  # of thousands of them cost seconds, and dirname(1) REFUSES a path over
+  # PATH_MAX (1024 bytes on macOS), printing nothing — the walk then asked git
+  # about the cwd, found no project, and the edit was allowed ungated.
+  case "$p" in
+    */*) d="${p%/*}"; [ -n "$d" ] || d="/" ;;
+    *) d="." ;;
+  esac
   while [ ! -d "$d" ]; do
     case "$d" in
       /|.) break ;;
+      */*) d="${d%/*}"; [ -n "$d" ] || d="/" ;;
+      *) d="." ;;
     esac
-    d="$(dirname -- "$d")"
   done
   [ -d "$d" ] || return 1
   d="$(cd -P -- "$d" 2>/dev/null && pwd)" || return 1

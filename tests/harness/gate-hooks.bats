@@ -829,6 +829,60 @@ load gate-hooks-helpers
   [ "$status" -eq 0 ]
 }
 
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: a huge document or an over-long path is judged promptly, with jq and without (AB#986)" {
+  # A hook the harness kills on its timeout lets the edit through, so no input
+  # may make the gate run that long: the jq-free parser was quadratic in how far
+  # into the document a path field sits, and path resolution in the path's
+  # length. "Promptly" is the gate's CPU time, as in the matcher-budget test
+  # above; $killed is asserted 0. Inputs are encoded before the measurement.
+  R="$WORK/gated"; mkproject "$R"
+  U="$WORK/ungated"; mkproject "$U"; rm "$U/.claude/gate.json"
+  BIN="$WORK/bin"; mkdir -p "$BIN"
+  local t p i deep="" bound=10000
+  for t in bash date mkdir git cat readlink dirname basename ls chmod grep sed wc tr head env; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$BIN/$t"
+  done
+  [ ! -e "$BIN/jq" ]
+  nojq_gate() { env -i HOME="$FAKE_HOME" PATH="$BIN" "$HOOKS/gate-tracked-edit.sh"; }
+  measured() {  # <want> <input-file> <command...>
+    local want="$1"; shift
+    _cpu_run "$@"
+    echo "$2 $1: status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+    [ "$killed" -eq 0 ] && [ "$status" -eq "$want" ] && [ "$cpu" -lt "$bound" ]
+  }
+
+  # 1 MB of Write content BEFORE file_path, full of quotes, backslashes and
+  # escaped look-alike path keys
+  awk -v g="$R/home/hooks/y" 'BEGIN { for (i = 0; i < 16000; i++) printf "a\"b\\c \"file_path\":\"%s\" ", g }' >"$WORK/pad"
+  for p in "$R" "$U"; do
+    jq -cn --rawfile c "$WORK/pad" --arg p "$p/docs/new.md" \
+      '{tool_name:"Write",tool_input:{content:$c,file_path:$p}}' >"$WORK/in-$(basename "$p").json"
+  done
+  [ "$(wc -c <"$WORK/in-gated.json")" -gt 1000000 ]
+  measured 2 "$WORK/in-gated.json" nojq_gate        # a gated project: denied
+  grep -qF "jq is not on PATH" <<<"$output"
+  measured 0 "$WORK/in-ungated.json" nojq_gate      # parsed in full, not capped
+  grep -qF "jq is not on PATH" <<<"$output"
+
+  # a path of ~100 KB: refused unresolved, with jq and without
+  for (( i = 0; i < 50000; i++ )); do deep="${deep}a/"; done
+  gate_input Write "$R/docs/${deep}x.md" >"$WORK/long.json"
+  measured 2 "$WORK/long.json" "$HOOKS/gate-tracked-edit.sh"
+  [[ "$output" == *"longer than 4096 bytes"* ]]
+  measured 2 "$WORK/long.json" nojq_gate
+  run jq -se '[.[] | select(.event == "deny") | .reason]
+              | any(test("longer than 4096 bytes")) and any(test("past what the jq-free parser judges"))' "$LOG"
+  [ "$status" -eq 0 ]
+
+  # just under the cap, thousands of not-yet-existing components: judged in full
+  deep="${deep:0:3900}"
+  gate_input Write "$R/docs/${deep}x.md" >"$WORK/under.json"
+  measured 0 "$WORK/under.json" "$HOOKS/gate-tracked-edit.sh"
+  gate_input Write "$R/home/${deep}x.md" >"$WORK/under.json"
+  measured 2 "$WORK/under.json" "$HOOKS/gate-tracked-edit.sh"
+}
+
 @test "REQ-478: a NotebookEdit is gated like any other edit" {
   R="$WORK/gated"
   mkproject "$R"
