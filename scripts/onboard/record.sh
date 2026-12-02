@@ -120,6 +120,7 @@
 #     wins) and checking what was moved; a lock that holds anything else is
 #     refused; the lock is released on HUP, INT, PIPE and TERM as well as on
 #     exit, and only by the process whose PID it holds;
+#     DEFERRED: AB#1082 (CR-4 header-comment-stale)
 #   * every untrusted value echoed into a diagnostic is stripped of every
 #     control and format character (tag characters included), the line and
 #     paragraph separators, private-use characters, noncharacters and the
@@ -159,9 +160,10 @@
 #   record.sh rungs
 #       Print the rung vocabulary, lowest first, one `<rung>\t<R-level>` line each.
 #
-# Exit: 0 ok; 1 refused (invalid record, unknown rung, no chooser, an unreadable
-# declaration or HEAD, a declaration that does not hold the rung yet, the edit
-# gate refusing the write, a held lock); 2 usage; 3 refused: the choice would
+# Exit: 0 ok; 1 refused (invalid record, unknown rung, no chooser, text rules
+# that cannot be applied, an unreadable declaration or HEAD, a declaration that
+# does not hold the rung yet, the edit gate refusing the write, a held lock);
+# 2 usage; 3 refused: the choice would
 # lower the rung.
 set -euo pipefail
 
@@ -196,17 +198,20 @@ TAB="$(printf '\t')"
 #   * the recorded name (`chooser`): the same, except that the C1 controls
 #     (U+0080-009F) and the two blank symbols (U+2800, U+1D159) are DROPPED
 #     rather than made a space — they render as nothing, so
-#     "Ola<U+2800>Operator" is "OlaOperator", not two words; and U+FE0E/U+FE0F is kept where the validator accepts it (right
-#     after a code point that is neither forbidden nor a space, as the output
-#     then stands), so an emoji keeps its presentation selector and no more
-#     than one selector follows any visible character; then trimmed. It is
-#     empty when nothing but U+0020 is left.
+#     "Ola<U+2800>Operator" is "OlaOperator", not two words. Every U+FE0E and
+#     U+FE0F is dropped too (they are in the module's invisible set), so a name
+#     recorded now never carries a presentation selector: "<heart><U+FE0F>" is
+#     recorded as "<heart>", and "Ola" and "Ola<U+FE0F>" cannot be two names
+#     that read alike. Then trimmed. It is empty when nothing but U+0020 is left.
 #   * the validator (`rec_plain`): a code point of fb_forbidden_cp, or LF,
 #     anywhere refuses the name — with one exception: U+FE0E or U+FE0F directly
 #     after a code point that is neither forbidden nor a space is accepted, so
-#     a name with an emoji in text or emoji presentation stays valid. A
-#     selector at the start, two in a row, or after anything else is refused. A
-#     name of U+0020 only is refused too.
+#     a record already holding an emoji with its presentation selector stays
+#     valid (the chooser no longer writes one). A selector at the start, two in
+#     a row, or after anything else is refused. A name of U+0020 only is
+#     refused too. A refused name is named by code point and position, and a
+#     record only an older writer could have written is told so (see
+#     REFUSED_MARK).
 # Unassigned code points are NOT refused (that set shrinks with every Unicode
 # version: a newer emoji would be valid on one machine and refused on another).
 #
@@ -215,6 +220,7 @@ TAB="$(printf '\t')"
 # because jq 1.6 searches the working directory before any -L path, so a text.jq
 # in the caller's directory could otherwise stand in for it (see _rec_jq).
 FEEDBACK_DIR="$HARNESS_ROOT/scripts/feedback"
+# DEFERRED: AB#1082 (R4 local-code-point-literals)
 # shellcheck disable=SC2016  # $c and $i are jq variables, not shell expansions
 JQ_DEFS='include "text" {search: "./"};
 def rec_gone: . == 10 or fb_removed_cp;
@@ -226,28 +232,42 @@ def rec_selector: . == 65038 or . == 65039;
 def rec_shapes: . != 32 and (rec_forbidden | not);
 def rec_chooser:
   reduce explode[] as $c ([];
-    if ($c | rec_selector) then (if length > 0 and (.[-1] | rec_shapes) then . + [$c] else . end)
-    elif ($c | rec_gone or rec_blank_symbol or rec_c1) then .
+    if ($c | rec_gone or rec_blank_symbol or rec_c1) then .
     elif ($c | fb_space_cp) then . + [32]
     else . + [$c] end)
   | fb_trim_cps([32]) | .[:128] | fb_trim_cps([32])
   | if length == 0 then "" else implode end;
+def rec_refused($c; $i):
+  ($c[$i] | rec_forbidden)
+  and ((($c[$i] | rec_selector) and $i > 0 and ($c[$i - 1] | rec_shapes)) | not);
 def rec_plain:
   type == "string" and length > 0 and length <= 128
   and (explode as $c
        | ($c | any(.[]; . != 32))
-         and all(range(0; $c | length);
-                 . as $i | ($c[$i] | rec_forbidden | not)
-                 or (($c[$i] | rec_selector) and $i > 0 and ($c[$i - 1] | rec_shapes))));'
+         and all(range(0; $c | length); rec_refused($c; .) | not));
+def rec_first_refused:
+  explode as $c | first(range(0; $c | length) | select(rec_refused($c; .))) // null;
+def rec_hex:
+  if . < 16 then "0123456789ABCDEF"[.:. + 1]
+  else ((. / 16 | floor) | rec_hex) + "0123456789ABCDEF"[(. % 16):(. % 16) + 1] end;
+def rec_cp: "U+" + (rec_hex | if length < 4 then ("0" * (4 - length)) + . else . end);'
+
+# JQ_PROBE — what the startup check runs: every entry point of JQ_DEFS, once. (jq
+# drops a definition nothing refers to before it binds names, so a module that
+# lacks what a definition needs is only found out by calling the definition.)
+JQ_PROBE='("a" | rec_clean, rec_chooser, rec_plain, rec_first_refused), (65 | rec_cp)'
 
 # _rec_jq <jq args> — jq with the shared text rules in scope, run from the
 # module's own directory and with HOME there too (it holds no .jq), as the
-# feedback port's _fb_jq does. File arguments must be absolute paths.
+# feedback port's _fb_jq does. File arguments must be absolute paths. Every
+# failure is status 1, never jq's own: 3 is jq's "compile error" and this
+# script's "the choice would lower the rung", and a fault of the text rules must
+# never read as that.
 _rec_jq() {
   (
-    cd "$FEEDBACK_DIR" || exit 3
+    cd "$FEEDBACK_DIR" 2>/dev/null || exit 1
     HOME="$FEEDBACK_DIR" exec jq "$@"
-  )
+  ) || return 1
 }
 
 say() { printf 'onboard-record: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177')" >&2; }
@@ -256,6 +276,18 @@ usage_error() { say "$1"; exit 2; }
 
 command -v jq >/dev/null 2>&1 || refuse "jq is not on PATH — the record cannot be read or written"
 [ -f "$FEEDBACK_DIR/text.jq" ] || refuse "the harness's text rules ($FEEDBACK_DIR/text.jq) are missing — nothing can be cleaned or judged"
+
+# What a fault of the text rules is called, wherever it is met: a refusal (exit
+# 1) that names the module — never a blame of the record, of git's user.name or
+# of a path, and never exit 3.
+TEXT_RULES_FAULT="the harness's text rules ($FEEDBACK_DIR/text.jq) cannot be applied — nothing can be cleaned or judged, so nothing was recorded"
+# The module is there, but is it usable? Compile the definitions once, before
+# anything is judged: a text.jq that cannot be read or does not compile refuses
+# here, at once, whatever the subcommand. (A fault that appears after this
+# point is handled where it is met: clean, chooser, record_verdict.)
+if ! rules_err="$(_rec_jq -n "$JQ_DEFS $JQ_PROBE" 2>&1 >/dev/null)"; then
+  refuse "$TEXT_RULES_FAULT: ${rules_err%%$'\n'*}"
+fi
 
 # ---------------------------------------------------------------------------
 # Cleanup, for every subcommand: the scratch directory, the temporary record,
@@ -288,10 +320,14 @@ trap 'on_signal 143' TERM
 # max > 0, bounded to max CHARACTERS (never a cut through a multi-byte one),
 # a cut marked so it cannot pass for the whole. Paths this script was given
 # are cleaned unbounded, so a command it suggests stays runnable.
+# DEFERRED: AB#1082 (CR-2 path-clean-changes-visible-characters)
+# Should the text rules fail after the startup check, nothing of the value is
+# shown (a marker is) — never a blank, never the value unfiltered.
 clean() {
   # shellcheck disable=SC2016  # $max is a jq variable, not a shell expansion
   printf '%s' "$1" | _rec_jq -Rrs --argjson max "${2:-0}" "$JQ_DEFS"'
-    rec_clean | if $max > 0 and length > $max then .[:$max] + "..." else . end'
+    rec_clean | if $max > 0 and length > $max then .[:$max] + "..." else . end' \
+    || printf '%s' "<text rules unavailable>"
 }
 # san <string> — an UNTRUSTED value made safe for a diagnostic.
 san() { clean "$1" 80; }
@@ -365,6 +401,7 @@ load_vocabulary() {
   fi
   # Every profile must be well-formed; one that is not makes the whole answer
   # unusable rather than silently shrinking the vocabulary.
+  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   if ! rows="$(printf '%s' "$out" | jq -r '
         .vocabulary.profiles
         | if type == "array" and length > 0
@@ -402,12 +439,21 @@ rung_list_text() {
   rung_vocabulary | cut -f1 | tr '\n' ' ' | sed 's/ $//; s/ /, /g'
 }
 
+# REFUSED_MARK — the phrase that ends the reason given for a chosen_by that holds
+# a character the harness's text rules refuse (see record_problems), so the
+# callers that tell the Operator what to do about a record can tell that case
+# from the others.
+REFUSED_MARK="the harness's text rules refuse in a name"
+
 # record_problems <file> — the SINGLE predicate for "is this a well-formed
-# onboarding/v1 record". Prints one reason and returns 1 when it is not;
-# silent, return 0 when it is. Every jq pattern is anchored with \A...\z: jq's
-# `$` also matches before a final newline, so "…Z\n" would otherwise pass.
+# onboarding/v1 record". Prints one reason and returns 1 when it is not, or 2
+# when the text rules themselves cannot be applied (the reason is then
+# TEXT_RULES_FAULT); silent, return 0 when it is. Every jq pattern is anchored
+# with \A...\z: jq's `$` also matches before a final newline, so "…Z\n" would
+# otherwise pass. Call it through record_verdict.
 record_problems() {
   local f="$1" n dup why
+  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   if [ -L "$f" ]; then printf '%s' "is a symlink — a record is never read through one"; return 1; fi
   if [ ! -f "$f" ]; then printf '%s' "is not a regular file"; return 1; fi
   if [ ! -r "$f" ]; then printf '%s' "is not readable"; return 1; fi
@@ -431,8 +477,9 @@ record_problems() {
   if [ -n "$dup" ]; then printf '%s' "repeats key(s) [$(san "$dup")] — the last occurrence would silently win"; return 1; fi
   # The record is read on stdin: _rec_jq runs from another directory, and a
   # relative --file path would not be found from there.
+  # DEFERRED: AB#1082 (CR-3 redirect-order-raw-path)
   # shellcheck disable=SC2016  # $schema and $levels are jq variables, not shell expansions
-  why="$(_rec_jq -r --arg schema "$RECORD_SCHEMA" --argjson levels "$LEVELS_JSON" "$JQ_DEFS"'
+  why="$(_rec_jq -r --arg schema "$RECORD_SCHEMA" --arg mark "$REFUSED_MARK" --argjson levels "$LEVELS_JSON" "$JQ_DEFS"'
       # A real UTC calendar time: the shape, then every field in its range
       # (a 9999-99-99T99:99:99Z or a February 30th is not a time anybody chose).
       def iso:
@@ -459,11 +506,34 @@ record_problems() {
         "names a governance.rung that is not in the vocabulary (\($levels | to_entries | sort_by(.value) | map(.key) | join(", ")))"
       elif (.governance.chosen_by | plain) | not then
         "has a governance.chosen_by that is not a plain, non-blank name of at most 128 characters"
+        # A name a character of which the rules refuse is told by code point and
+        # position: an older writer kept some (NBSP, U+3000, U+2800, U+034F, a
+        # doubled selector), and that record is then repaired, not guessed at.
+        + (.governance.chosen_by
+           | if type == "string" then
+               (rec_first_refused) as $i
+               | if $i == null then ""
+                 else " (character \($i + 1) is \(explode[$i] | rec_cp), which \($mark))" end
+             else "" end)
       elif (.governance.chosen_at | iso) | not then
         "has a governance.chosen_at that is not a real UTC YYYY-MM-DDThh:mm:ssZ time"
-      else "" end' <"$f" 2>/dev/null)" || { printf '%s' "could not be judged"; return 1; }
+      else "" end' <"$f" 2>/dev/null)" || {
+    # Not the record's fault when the text rules themselves are what fails now.
+    if _rec_jq -n "$JQ_DEFS $JQ_PROBE" >/dev/null 2>&1; then printf '%s' "could not be judged"; return 1; fi
+    printf '%s' "$TEXT_RULES_FAULT"; return 2
+  }
   if [ -n "$why" ]; then printf '%s' "$why"; return 1; fi
   return 0
+}
+
+# record_verdict <file> — record_problems, with its reason in `why` (the
+# caller's variable) and its status 0 or 1; a fault of the text rules is not a
+# verdict on the record, so it refuses here (exit 1) in the main shell.
+record_verdict() {
+  local rc=0
+  why="$(record_problems "$1")" || rc=$?
+  [ "$rc" -ne 2 ] || refuse "$why"
+  return "$rc"
 }
 
 # gate_env <home> <command> [args...] — run a command in exactly the
@@ -526,6 +596,7 @@ gate_preconditions() {
   fi
   # DEFERRED: AB#1055 (CR-31 gate-fault-reads-as-allow)
   if [ -e "$g" ] || [ -L "$g" ]; then
+    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
     if [ -L "$g" ] || [ ! -f "$g" ] \
        || ! jq -e 'type == "object" and ((.protected // []) | type == "array")' "$g" >/dev/null 2>&1; then
       gate_why="$(clean "$g") is not a JSON object with a protected list, and the edit gate allows every write it cannot parse"
@@ -556,6 +627,7 @@ edit_gate_verdict() {
     gate_why="the edit gate ($(clean "$EDIT_GATE")) or its library is missing"; return 2
   fi
   gate_preconditions "$top" "$home" || return 2
+  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   input="$(jq -nc --arg f "$top/$RECORD_REL" --arg t "$tool" '{tool_name: $t, tool_input: {file_path: $f}}')"
   out="$(cd "$top" && printf '%s' "$input" | gate_env "$home" bash "$EDIT_GATE" 2>&1 >/dev/null)" || rc=$?
   case "$rc" in
@@ -637,9 +709,16 @@ read_record() {
   existing=0; recorded=""; rec_level=0; recorded_by=""; recorded_at=""; harness_rel=""
   if [ -e "$record" ] || [ -L "$record" ]; then
     existing=1
-    if ! why="$(record_problems "$record")"; then
+    if ! record_verdict "$record"; then
+      if [[ "$why" == *"$REFUSED_MARK"* ]]; then
+        # Fail-closed, and not mended by guessing: the record is neither
+        # rewritten nor read as no floor. An older writer kept characters the
+        # rules now refuse, so what was committed is what is refused.
+        refuse "$(clean "$record") $why — nothing is lowered and it is never overwritten. Restore it from version control, or repair it under a tracked work item. A record written before this rule can hold such a character, and restoring it will not help when HEAD holds the same bytes: then re-record the choice under a tracked work item, by repairing chosen_by in .claude/onboarding.json (without that character), and commit it. Deleting it is no remedy, because that erases the recorded rung, and the record is a protected path"
+      fi
       refuse "$(clean "$record") $why — it is never overwritten. Restore it from version control, or repair it under a tracked work item; deleting it is no remedy, because that erases the recorded rung, and the record is a protected path"
     fi
+    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
     harness_rel="$(jq -r '.harness_release' "$record")"
     if jq -e 'has("governance")' "$record" >/dev/null 2>&1; then
       recorded="$(jq -r '.governance.rung' "$record")"
@@ -661,6 +740,7 @@ read_record() {
 # non-empty string glob).
 gate_posture() {
   local gated_raw
+  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   gated_raw="$(printf '%s' "$1" | jq -r '.gated // false')"
   gp_profile="$(printf '%s' "$1" | jq -r '.profile // ""')"
   gp_source="$(printf '%s' "$1" | jq -r '.profile_source // "none"')"
@@ -749,6 +829,7 @@ match_entries() {
   # DEFERRED: AB#1055 (SR-23/CR-30 head-name-fold-undermatch)
   # ascii_downcase folds A-Z only; a name git prints that is not UTF-8 reaches
   # jq with replacement characters, which no ASCII name matches.
+  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   out="$(_git_clean -C "$repo" ls-tree -z "$tree" 2>/dev/null \
     | jq -Rrs --arg want "$*" '
         ($want | split(" ")) as $w
@@ -816,9 +897,13 @@ read_head() {
     done
     for m in ${recs[@]+"${recs[@]}"}; do
       committed_blob "$m" "record .claude/onboarding.json"
-      if ! why="$(record_problems "$BLOB")"; then
+      if ! record_verdict "$BLOB"; then
+        if [[ "$why" == *"$REFUSED_MARK"* ]]; then
+          refuse "the committed record (HEAD:.claude/onboarding.json) $why — the floor is not judged without it, and nothing is lowered. A record written before this rule can hold such a character; repairing the working copy is not enough while HEAD holds it: re-record the choice under a tracked work item (repair chosen_by in .claude/onboarding.json, without that character) and commit it"
+        fi
         refuse "the committed record (HEAD:.claude/onboarding.json) $why — the floor is not judged without it; repair it under a tracked work item"
       fi
+      # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
       if jq -e 'has("governance")' "$BLOB" >/dev/null 2>&1; then
         r="$(jq -r '.governance.rung' "$BLOB")"
         lvl="$(rung_level "$r")"
@@ -897,12 +982,19 @@ decide() {
 
 # chooser — the target repository's git user.name, without the characters a
 # record may not hold, trimmed, and cut to 128 characters; empty when nothing
-# is left of it.
+# is left of it. A failure (status 1) is the text rules failing, never "no name":
+# call it through pick_chooser.
 chooser() {
   local raw
   raw="$(_git_clean -C "$repo" config user.name 2>/dev/null || true)"
   printf '%s' "$raw" | _rec_jq -Rrs "$JQ_DEFS"' rec_chooser'
 }
+
+# pick_chooser — chooser's answer in CHOSEN; a fault of the text rules refuses
+# (exit 1), where set -e would otherwise leave jq's own status (3 for a compile
+# error: the "would lower the rung" code) or an empty name ("no git user.name").
+CHOSEN=""
+pick_chooser() { CHOSEN="$(chooser)" || refuse "$TEXT_RULES_FAULT"; }
 
 NO_CHOOSER="has no git user.name with a visible character in it — the record must name who chose the rung; set it (git config user.name) and choose again"
 
@@ -1089,7 +1181,15 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo) [ "$#" -ge 2 ] || usage_error "--repo needs a directory"; repo="$2"; shift 2 ;;
     --rung) [ "$#" -ge 2 ] || usage_error "--rung needs a rung"; rung="$2"; shift 2 ;;
-    --file) [ "$#" -ge 2 ] || usage_error "--file needs a path"; files+=("$2"); shift 2 ;;
+    --file)
+      [ "$#" -ge 2 ] || usage_error "--file needs a path"
+      # Refused, not rewritten: a path that starts with '-' is read as an option
+      # or as stdin by some of the readers below and as a file by the others, so
+      # one --file would be two sources. (A file of that name: --file ./<path>.)
+      case "$2" in
+        -*) usage_error "--file takes a path that does not start with '-' — refused: $(san "$2"); write ./<path> for a file of that name ('-' is not read as stdin)" ;;
+      esac
+      files+=("$2"); shift 2 ;;
     --gate-file) [ "$#" -ge 2 ] || usage_error "--gate-file needs a path"; gate_file="$2"; shift 2 ;;
     *) usage_error "unknown option: $(san "$1")" ;;
   esac
@@ -1103,6 +1203,7 @@ case "$cmd" in
     [ -n "$gate_file" ] || usage_error "protects needs --gate-file <path>"
     [ ! -L "$gate_file" ] || refuse "$(clean "$gate_file") is a symlink — a declaration is never read through one; cannot judge whether it protects '$RECORD_REL'"
     [ -f "$gate_file" ] || refuse "$(clean "$gate_file") is not a file"
+    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
     if ! jq -e 'type == "object" and ((.protected // []) | type == "array")' "$gate_file" >/dev/null 2>&1; then
       refuse "$(clean "$gate_file") cannot be read as a gate.json — cannot judge whether it protects '$RECORD_REL'"
     fi
@@ -1142,7 +1243,7 @@ case "$cmd" in
     fi
     vrc=0
     for f in "${files[@]}"; do
-      if ! why="$(record_problems "$f")"; then
+      if ! record_verdict "$f"; then
         say "$(clean "$f") $why"
         vrc=1
       fi
@@ -1159,6 +1260,7 @@ if [ "$cmd" = show ]; then
   resolve_repo
   read_record
   read_posture
+  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   jq -n -c --arg file "$(clean "$record")" --argjson present "$([ "$existing" -eq 1 ] && echo true || echo false)" \
         --arg rung "$recorded" --arg by "$recorded_by" --arg at "$recorded_at" \
         --arg rel "$harness_rel" --argjson gate "$([ "$gate_present" -eq 1 ] && echo true || echo false)" \
@@ -1199,7 +1301,8 @@ if [ "$cmd" = check ]; then
   [ -z "$stale_note" ] || say "$stale_note"
   # What set-rung would refuse after the declaration has been written.
   if [ "$rung" != "$recorded" ]; then
-    [ -n "$(chooser)" ] || refuse "set-rung would be refused: $(clean "$repo") $NO_CHOOSER — declare nothing until it is set"
+    pick_chooser
+    [ -n "$CHOSEN" ] || refuse "set-rung would be refused: $(clean "$repo") $NO_CHOOSER — declare nothing until it is set"
     # What set-rung's edit-gate run will need on this repository, in the
     # environment it will run in (the real HOME): established here too.
     # DEFERRED: AB#1055 (CR-38 redundant-precondition-work)
@@ -1282,7 +1385,8 @@ if [ "$rung" = "$recorded" ]; then
   exit 0
 fi
 
-chosen_by="$(chooser)"
+pick_chooser
+chosen_by="$CHOSEN"
 [ -n "$chosen_by" ] || refuse "$(clean "$repo") $NO_CHOOSER"
 
 # Whether the record may be written is the edit gate's answer (see the header):
@@ -1297,6 +1401,7 @@ esac
 chosen_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 release="$(harness_release)"
 legacy='[]'
+# DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
 if [ "$existing" -eq 1 ]; then legacy="$(jq -c '.legacy' "$record")"; fi
 
 # Written beside the record and renamed over it: one rename(2) in one directory,
@@ -1308,7 +1413,7 @@ jq -n --arg schema "$RECORD_SCHEMA" --arg release "$release" --arg rung "$rung" 
     governance: {rung: $rung, chosen_by: $by, chosen_at: $at},
     legacy: $legacy}' >"$tmp"
 # The record this script writes passes the predicate it holds others to.
-if ! why="$(record_problems "$tmp")"; then
+if ! record_verdict "$tmp"; then
   refuse "internal: the record about to be written $why — nothing was recorded"
 fi
 chmod 644 "$tmp"
@@ -1321,6 +1426,7 @@ tmp=""
 # after the rename, not hook_log_event_checked before it.
 wi_id=""
 if [ -f "$marker" ]; then
+  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   wi_id="$(jq -rn 'input | if type == "object" and (.id? | type == "string") then .id else "" end' "$marker" 2>/dev/null || true)"
 fi
 hook_log_event context onboard-record "$repo" "$RECORD_REL" \
