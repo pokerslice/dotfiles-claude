@@ -2266,3 +2266,111 @@ NAMES
   run bash -c 'cd "$1" && bash "$2" validate --file ./-x' _ "${BATS_TEST_TMPDIR}/dash" "$RECORD_SH"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
 }
+
+# ---------------------------------------------------------------------------
+# AB#1069, fix round 3 — what is told, and how much work is done for it, never
+# follows from the content of an untrusted value.
+# ---------------------------------------------------------------------------
+
+# dup_key_record KEY — a record that repeats the top-level key KEY (the rest is
+# valid), at $TARGET.
+dup_key_record() {
+  mkdir -p "$TARGET/.claude"
+  printf '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"%s":1,"%s":2,"governance":{"rung":"adopting","chosen_by":"Ola Operator","chosen_at":"2026-01-02T03:04:05Z"}}' "$1" "$1" >"$(rec_file)"
+}
+
+# no_hint — the output holds the plain repair advice and none of the older-writer hint.
+no_hint() {
+  grep -qF 'Restore it from version control' <<<"$output" || { echo "no plain advice: $output" >&2; return 1; }
+  if grep -qE 'will not help|before this rule|without that character|repairing the working copy' <<<"$output"; then
+    echo "older-writer hint on a repeated key: $output" >&2; return 1
+  fi
+}
+
+@test "hardening (supporting, proves no scenario): a record whose repeated key is spelled like the refusal text is refused for the repeated key and gets no older-writer hint, in the working tree and at HEAD" {
+  local key cmd
+  key="the harness's text rules refuse in a name"
+  mk_target
+  dup_key_record "$key"
+  for cmd in "set-rung --rung ungated" "check --rung ungated" "show"; do
+    rec $cmd --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "$cmd: status $status: $output" >&2; return 1; }
+    grep -qF 'repeats key' <<<"$output" || { echo "$cmd: $output" >&2; return 1; }
+    no_hint
+  done
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'repeats key' <<<"$output"
+  # the same record committed: HEAD holds it, the working copy is mended
+  commit_all
+  record_hiding "Ola Operator"
+  for cmd in "set-rung --rung ungated" "check --rung ungated"; do
+    rec $cmd --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "HEAD $cmd: status $status: $output" >&2; return 1; }
+    grep -qF 'repeats key' <<<"$output" || { echo "HEAD $cmd: $output" >&2; return 1; }
+    grep -qF 'repair it under a tracked work item' <<<"$output"
+    if grep -qE 'before this rule|without that character|repairing the working copy' <<<"$output"; then
+      echo "HEAD $cmd: older-writer hint on a repeated key: $output" >&2; return 1
+    fi
+  done
+  # a refused character that is really there still gets the hint (the signal is not lost)
+  record_hiding "Ola$(cp_utf8 00A0)X"
+  rec show --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'will not help' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a chosen_by or a repeated key of 2,000,000 characters is refused quickly, and a refused character is named only within the first 129" {
+  local big start n=0 want
+  big="$(head -c 2000000 /dev/zero | tr '\0' a)"
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  # no refused character at all; the same with one at the very end (past the bound); the same with one first
+  for want in "chosen_by that is not a plain|-" "chosen_by that is not a plain|-" "character 1 is U+00A0|+"; do
+    n=$((n + 1))
+    case "$n" in
+      1) printf '%s' "$big" ;;
+      2) printf '%s%s' "$big" "$(cp_utf8 00A0)" ;;
+      3) printf '%s%s' "$(cp_utf8 00A0)" "$big" ;;
+    esac | jq -Rs '{schema:"onboarding/v1",harness_release:"v1",legacy:[],governance:{rung:"adopting",chosen_by:.,chosen_at:"2026-01-02T03:04:05Z"}}' >"$(rec_file)"
+    start="$SECONDS"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "case $n: status $status" >&2; return 1; }
+    [ "$((SECONDS - start))" -lt 20 ] || { echo "case $n: took $((SECONDS - start))s" >&2; return 1; }
+    grep -qF "${want%|*}" <<<"$output" || { echo "case $n: $(printf '%s' "$output" | cut -c1-300)" >&2; return 1; }
+    case "$want" in
+      *"|-") if grep -q 'character [0-9]* is U+' <<<"$output"; then echo "case $n named a character" >&2; return 1; fi ;;
+    esac
+  done
+  # a repeated key of that length: refused, and shown cut
+  printf '{"schema":"onboarding/v1","%s":1,"%s":2}' "$big" "$big" >"$(rec_file)"
+  start="$SECONDS"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  [ "$((SECONDS - start))" -lt 20 ] || { echo "repeated key: took $((SECONDS - start))s" >&2; return 1; }
+  grep -qF 'repeats key' <<<"$output"
+  [ "${#output}" -lt 1000 ]
+}
+
+@test "hardening (supporting, proves no scenario): the per-character work for a refused name, a shown value and a chosen name is bounded by what each can show, not by the value's length" {
+  local defs fx v counts filter
+  defs="$(awk "/^JQ_DEFS='/{f=1} f{print} f&&/;'\$/{exit}" "$RECORD_SH")"
+  [ -n "$defs" ]
+  eval "$defs"
+  # a copy of the module whose fb_removed_cp reports on stderr each time it is asked
+  fx="${BATS_TEST_TMPDIR}/counting-module"
+  mkdir -p "$fx"
+  sed 's/^def fb_removed_cp:$/def fb_removed_cp: (0 | debug) as $tick |/' "$FEEDBACK_DIR/text.jq" >"$fx/text.jq"
+  grep -qF 'def fb_removed_cp: (0 | debug) as $tick |' "$fx/text.jq"
+  v="$(head -c 40000 /dev/zero | tr '\0' a)"
+  # sanity: the count sees the work of an unbounded filter over this value
+  counts="$(cd "$fx" && HOME="$fx" jq -n --arg v "$v" "$JQ_DEFS"'$v | rec_clean | length' 2>&1 >/dev/null | grep -c DEBUG)"
+  [ "$counts" -ge 40000 ] || { echo "the counter does not count: $counts" >&2; return 1; }
+  for filter in 'rec_plain' 'rec_first_refused' 'rec_clean_max(80)' 'rec_clean_max(400)' 'rec_chooser'; do
+    counts="$(cd "$fx" && HOME="$fx" jq -n --arg v "$v" "$JQ_DEFS"'$v | '"$filter"' | tostring | length' 2>&1 >/dev/null | grep -c DEBUG || true)"
+    [ "$counts" -lt 13000 ] || { echo "$filter asked fb_removed_cp $counts times for a 40000-character value" >&2; return 1; }
+  done
+  # and what a diagnostic and a chosen name can show is unchanged
+  [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_clean_max(80) | length')" = 83 ]
+  [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_chooser | length')" = 128 ]
+}
