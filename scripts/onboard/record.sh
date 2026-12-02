@@ -228,25 +228,42 @@ def rec_blank_symbol: . == 10240 or . == 119129;
 def rec_c1: . >= 128 and . <= 159;
 def rec_forbidden: . == 10 or fb_forbidden_cp;
 def rec_clean: explode | map(if rec_gone then empty elif fb_space_cp then 32 else . end) | implode;
+# What a diagnostic or a recorded name can show is bounded, and so is the work
+# done for it: no per-character filter runs over more than rec_scan times what
+# can be shown, whatever the length of the untrusted value (the whole value is
+# only measured and sliced, which jq does in C, in one pass).
+def rec_scan: 32;
+def rec_name_max: 128;
+def rec_clean_max($max):
+  (.[:$max * rec_scan]) as $head
+  | ($head | rec_clean) as $c
+  | if ($c | length) > $max then $c[:$max] + "..."
+    elif ($head | length) < length then $c + "..."
+    else $c end;
 def rec_selector: . == 65038 or . == 65039;
 def rec_shapes: . != 32 and (rec_forbidden | not);
 def rec_chooser:
-  reduce explode[] as $c ([];
+  reduce (.[:rec_name_max * rec_scan] | explode)[] as $c ([];
     if ($c | rec_gone or rec_blank_symbol or rec_c1) then .
     elif ($c | fb_space_cp) then . + [32]
     else . + [$c] end)
-  | fb_trim_cps([32]) | .[:128] | fb_trim_cps([32])
+  | fb_trim_cps([32]) | .[:rec_name_max] | fb_trim_cps([32])
   | if length == 0 then "" else implode end;
 def rec_refused($c; $i):
   ($c[$i] | rec_forbidden)
   and ((($c[$i] | rec_selector) and $i > 0 and ($c[$i - 1] | rec_shapes)) | not);
 def rec_plain:
-  type == "string" and length > 0 and length <= 128
+  type == "string" and length > 0 and length <= rec_name_max
   and (explode as $c
        | ($c | any(.[]; . != 32))
          and all(range(0; $c | length); rec_refused($c; .) | not));
+# The first refused character, looked for in the first rec_name_max + 1
+# characters only: a name longer than rec_name_max is refused for its length
+# whatever follows, and whether character i is refused depends on character
+# i - 1 alone, so a prefix gives the same answer for the positions it holds.
 def rec_first_refused:
-  explode as $c | first(range(0; $c | length) | select(rec_refused($c; .))) // null;
+  (.[:rec_name_max + 1] | explode) as $c
+  | first(range(0; $c | length) | select(rec_refused($c; .))) // null;
 def rec_hex:
   if . < 16 then "0123456789ABCDEF"[.:. + 1]
   else ((. / 16 | floor) | rec_hex) + "0123456789ABCDEF"[(. % 16):(. % 16) + 1] end;
@@ -255,7 +272,7 @@ def rec_cp: "U+" + (rec_hex | if length < 4 then ("0" * (4 - length)) + . else .
 # JQ_PROBE — what the startup check runs: every entry point of JQ_DEFS, once. (jq
 # drops a definition nothing refers to before it binds names, so a module that
 # lacks what a definition needs is only found out by calling the definition.)
-JQ_PROBE='("a" | rec_clean, rec_chooser, rec_plain, rec_first_refused), (65 | rec_cp)'
+JQ_PROBE='("a" | rec_clean, rec_clean_max(8), rec_chooser, rec_plain, rec_first_refused), (65 | rec_cp)'
 
 # _rec_jq <jq args> — jq with the shared text rules in scope, run from the
 # module's own directory and with HOME there too (it holds no .jq), as the
@@ -318,15 +335,18 @@ trap 'on_signal 143' TERM
 
 # clean <string> [max] — the string with every unsafe character removed; when
 # max > 0, bounded to max CHARACTERS (never a cut through a multi-byte one),
-# a cut marked so it cannot pass for the whole. Paths this script was given
-# are cleaned unbounded, so a command it suggests stays runnable.
+# a cut marked so it cannot pass for the whole; the work done is bounded with it
+# (rec_clean_max looks at no more than max * rec_scan characters of the value).
+# Paths this script was given are cleaned unbounded (they are the caller's own
+# argument, not a value read from a record), so a command it suggests stays
+# runnable.
 # DEFERRED: AB#1082 (CR-2 path-clean-changes-visible-characters)
 # Should the text rules fail after the startup check, nothing of the value is
 # shown (a marker is) — never a blank, never the value unfiltered.
 clean() {
   # shellcheck disable=SC2016  # $max is a jq variable, not a shell expansion
   printf '%s' "$1" | _rec_jq -Rrs --argjson max "${2:-0}" "$JQ_DEFS"'
-    rec_clean | if $max > 0 and length > $max then .[:$max] + "..." else . end' \
+    if $max > 0 then rec_clean_max($max) else rec_clean end' \
     || printf '%s' "<text rules unavailable>"
 }
 # san <string> — an UNTRUSTED value made safe for a diagnostic.
@@ -440,19 +460,23 @@ rung_list_text() {
 }
 
 # REFUSED_MARK — the phrase that ends the reason given for a chosen_by that holds
-# a character the harness's text rules refuse (see record_problems), so the
-# callers that tell the Operator what to do about a record can tell that case
-# from the others.
+# a character the harness's text rules refuse (see record_problems). It is TEXT
+# only: nothing is ever chosen by searching a reason for it, because a reason can
+# embed text taken from the record (the repeated-key reason does, sanitised, but
+# a record can still spell the phrase). That case is told structurally:
+# record_problems returns 4 for it, and record_verdict sets WHY_REFUSED_CHAR.
 REFUSED_MARK="the harness's text rules refuse in a name"
 
 # record_problems <file> — the SINGLE predicate for "is this a well-formed
-# onboarding/v1 record". Prints one reason and returns 1 when it is not, or 2
-# when the text rules themselves cannot be applied (the reason is then
-# TEXT_RULES_FAULT); silent, return 0 when it is. Every jq pattern is anchored
+# onboarding/v1 record". Prints one reason and returns 1 when it is not, 4 when
+# it is not because chosen_by holds a character the text rules refuse (the same
+# reason, told apart by the status the jq program itself raised, never by
+# reading the reason), or 2 when the text rules themselves cannot be applied (the
+# reason is then TEXT_RULES_FAULT); silent, return 0 when it is. Every jq pattern is anchored
 # with \A...\z: jq's `$` also matches before a final newline, so "…Z\n" would
 # otherwise pass. Call it through record_verdict.
 record_problems() {
-  local f="$1" n dup why
+  local f="$1" n dup why out
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   if [ -L "$f" ]; then printf '%s' "is a symlink — a record is never read through one"; return 1; fi
   if [ ! -f "$f" ]; then printf '%s' "is not a regular file"; return 1; fi
@@ -479,7 +503,7 @@ record_problems() {
   # relative --file path would not be found from there.
   # DEFERRED: AB#1082 (CR-3 redirect-order-raw-path)
   # shellcheck disable=SC2016  # $schema and $levels are jq variables, not shell expansions
-  why="$(_rec_jq -r --arg schema "$RECORD_SCHEMA" --arg mark "$REFUSED_MARK" --argjson levels "$LEVELS_JSON" "$JQ_DEFS"'
+  out="$(_rec_jq -r --arg schema "$RECORD_SCHEMA" --arg mark "$REFUSED_MARK" --argjson levels "$LEVELS_JSON" "$JQ_DEFS"'
       # A real UTC calendar time: the shape, then every field in its range
       # (a 9999-99-99T99:99:99Z or a February 30th is not a time anybody chose).
       def iso:
@@ -505,23 +529,25 @@ record_problems() {
       elif (.governance.rung | rung_ok) | not then
         "names a governance.rung that is not in the vocabulary (\($levels | to_entries | sort_by(.value) | map(.key) | join(", ")))"
       elif (.governance.chosen_by | plain) | not then
-        "has a governance.chosen_by that is not a plain, non-blank name of at most 128 characters"
+        "has a governance.chosen_by that is not a plain, non-blank name of at most 128 characters" as $base
         # A name a character of which the rules refuse is told by code point and
         # position: an older writer kept some (NBSP, U+3000, U+2800, U+034F, a
         # doubled selector), and that record is then repaired, not guessed at.
-        + (.governance.chosen_by
-           | if type == "string" then
-               (rec_first_refused) as $i
-               | if $i == null then ""
-                 else " (character \($i + 1) is \(explode[$i] | rec_cp), which \($mark))" end
-             else "" end)
+        # This branch alone answers an array: [true, reason], the status the
+        # caller acts on; every other reason is a string.
+        | (.governance.chosen_by | if type == "string" then rec_first_refused else null end) as $i
+        | if $i == null then $base
+          else [true, $base + " (character \($i + 1) is \(.governance.chosen_by | .[$i:$i + 1] | explode[0] | rec_cp), which \($mark))"] end
       elif (.governance.chosen_at | iso) | not then
         "has a governance.chosen_at that is not a real UTC YYYY-MM-DDThh:mm:ssZ time"
-      else "" end' <"$f" 2>/dev/null)" || {
+      else "" end
+      | if type == "array" then "1" + .[1] else "0" + . end' <"$f" 2>/dev/null)" || {
     # Not the record's fault when the text rules themselves are what fails now.
     if _rec_jq -n "$JQ_DEFS $JQ_PROBE" >/dev/null 2>&1; then printf '%s' "could not be judged"; return 1; fi
     printf '%s' "$TEXT_RULES_FAULT"; return 2
   }
+  why="${out:1}"
+  if [ "${out:0:1}" = 1 ]; then printf '%s' "$why"; return 4; fi
   if [ -n "$why" ]; then printf '%s' "$why"; return 1; fi
   return 0
 }
@@ -529,10 +555,16 @@ record_problems() {
 # record_verdict <file> — record_problems, with its reason in `why` (the
 # caller's variable) and its status 0 or 1; a fault of the text rules is not a
 # verdict on the record, so it refuses here (exit 1) in the main shell.
+# WHY_REFUSED_CHAR is 1 after a verdict that the chosen_by holds a refused
+# character (and only then), else 0: the callers choose their advice by it, never
+# by what the reason says.
+WHY_REFUSED_CHAR=0
 record_verdict() {
   local rc=0
+  WHY_REFUSED_CHAR=0
   why="$(record_problems "$1")" || rc=$?
   [ "$rc" -ne 2 ] || refuse "$why"
+  if [ "$rc" -eq 4 ]; then WHY_REFUSED_CHAR=1; rc=1; fi
   return "$rc"
 }
 
@@ -710,7 +742,7 @@ read_record() {
   if [ -e "$record" ] || [ -L "$record" ]; then
     existing=1
     if ! record_verdict "$record"; then
-      if [[ "$why" == *"$REFUSED_MARK"* ]]; then
+      if [ "$WHY_REFUSED_CHAR" -eq 1 ]; then
         # Fail-closed, and not mended by guessing: the record is neither
         # rewritten nor read as no floor. An older writer kept characters the
         # rules now refuse, so what was committed is what is refused.
@@ -898,7 +930,7 @@ read_head() {
     for m in ${recs[@]+"${recs[@]}"}; do
       committed_blob "$m" "record .claude/onboarding.json"
       if ! record_verdict "$BLOB"; then
-        if [[ "$why" == *"$REFUSED_MARK"* ]]; then
+        if [ "$WHY_REFUSED_CHAR" -eq 1 ]; then
           refuse "the committed record (HEAD:.claude/onboarding.json) $why — the floor is not judged without it, and nothing is lowered. A record written before this rule can hold such a character; repairing the working copy is not enough while HEAD holds it: re-record the choice under a tracked work item (repair chosen_by in .claude/onboarding.json, without that character) and commit it"
         fi
         refuse "the committed record (HEAD:.claude/onboarding.json) $why — the floor is not judged without it; repair it under a tracked work item"
