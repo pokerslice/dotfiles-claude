@@ -401,7 +401,7 @@ agent_session_without_jq_sends() {  # <cwd> <json>
   run jq -se --arg g "$G" 'length == 1
               and (.[0] | keys | sort) == ["detail","event","hook","path","project","reason","ts"]
               and (.[0].reason | contains("quo") | not)
-              and .[0].project == $g and .[0].path == ($g + "/docs/quote/f.md")
+              and .[0].project == $g and .[0].path == "docs/quote/f.md"
               and .[0].detail == "Edit"' "$LOG"
   [ "$status" -eq 0 ]
 }
@@ -591,8 +591,57 @@ protected_edit_rc() {  # <root>
 
   run jq -se --arg g "$G" '
     length == 2 and all(.[]; .event == "override" and .project == $g)
-    and .[0].path == ($g + "/docs/quote/??.md") and .[0].detail == "Edit"
+    and .[0].path == "docs/quote/??.md" and .[0].detail == "Edit"
     and (.[1].path | endswith("...[truncated]") and length == 300 + 14)
     and .[1].detail == "Write"' "$LOG"
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies hook:gate-tracked-edit
+@test "AB986: every record names the file by its resolved path, so padding cannot hide it, and every gated field is recorded" {
+  # The log keeps the first 300 bytes of a path: a record of the path AS GIVEN
+  # lets './' or '..' padding push the file's name out of it.
+  a_path_without_jq
+  G="$WORK/gated"; H="$WORK/gated-too"
+  a_project_that_declares_protected_paths "$G"
+  a_project_that_declares_protected_paths "$H"
+  mkdir -p "$HOME/.claude"
+  local pad="" dd="" i doc
+  for (( i = 0; i < 300; i++ )); do pad="${pad}./"; done
+  for (( i = 0; i < 100; i++ )); do dd="${dd}docs/../"; done
+  with_jq_sends() { ( cd "$1" && printf '%s' "$2" | "$HOOKS/gate-tracked-edit.sh" ); }
+
+  # without jq: one override record per gated field, each in its own project
+  run bash -c "printf '%s' \"\$1\" | env -i HOME='$HOME' PATH='$NOJQ_BIN' CLAUDE_GATE_OVERRIDE=1 '$HOOKS/gate-tracked-edit.sh'" _ \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$G/${pad}home/hooks/lib.sh\",\"path\":\"$H/${dd}home/hooks/x.sh\"}}"
+  [ "$status" -eq 0 ]
+  # ... and the denial
+  run agent_session_without_jq_sends "$WORK" \
+    "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$G/${dd}${pad}docs/readme.md\"}}"
+  [ "$status" -eq 2 ]
+  run jq -se --arg g "$G" --arg h "$H" '
+    length == 3
+    and .[0].event == "override" and .[0].project == $g and .[0].path == "home/hooks/lib.sh"
+    and .[1].event == "override" and .[1].project == $h and .[1].path == "home/hooks/x.sh"
+    and .[2].event == "deny" and .[2].project == $g and .[2].path == "docs/readme.md"
+    and all(.[]; .detail == "Edit")' "$LOG"
+  [ "$status" -eq 0 ]
+
+  # a refused marker or override-authorization write names that file, with jq
+  # and without
+  rm -f "$LOG"
+  doc="{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"${pad}.claude/wi-context.json\"}}"
+  run agent_session_without_jq_sends "$G" "$doc"
+  [ "$status" -eq 2 ]
+  run with_jq_sends "$G" "$doc"
+  [ "$status" -eq 2 ]
+  doc="{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$HOME/.claude/${pad}gate-override.json\"}}"
+  run agent_session_without_jq_sends "$WORK" "$doc"
+  [ "$status" -eq 2 ]
+  run with_jq_sends "$WORK" "$doc"
+  [ "$status" -eq 2 ]
+  run jq -se --arg m "$G/.claude/wi-context.json" --arg o "$HOME/.claude/gate-override.json" '
+    length == 4 and all(.[]; .event == "deny")
+    and .[0].path == $m and .[1].path == $m and .[2].path == $o and .[3].path == $o' "$LOG"
   [ "$status" -eq 0 ]
 }

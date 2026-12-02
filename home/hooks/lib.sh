@@ -132,13 +132,18 @@ hook_require_jq() {
 # the members found are the same set either way; they are returned in document
 # order.) Returns 2, with nothing judged, past the bound: a member longer than
 # HOOK_PATH_MAX bytes (longer than any path a filesystem takes, and the
-# per-character decode below must stay bounded) or more than
-# HOOK_NOJQ_MAX_MEMBERS members (a real call carries one or two).
+# per-character decode below must stay bounded), more than
+# HOOK_NOJQ_MAX_MEMBERS members (a real call carries one), or members that
+# together decode to more than HOOK_NOJQ_PATHS_MAX bytes (AB#986 S7). The caller
+# resolves every member, at a cost that grows with its length, so the bound is
+# on the TOTAL: all the members of one call cost no more to judge than the
+# longest path the jq path resolves, plus a fixed cost per member.
 HOOK_PATH_MAX=4096
-HOOK_NOJQ_MAX_MEMBERS=16
+HOOK_NOJQ_MAX_MEMBERS=4
+HOOK_NOJQ_PATHS_MAX=$HOOK_PATH_MAX
 HOOK_NOJQ_PATHS=()
 hook_nojq_tool_paths() {
-  local LC_ALL=C s="$1" v out i len ch rc=0 members=0
+  local LC_ALL=C s="$1" v out i len ch rc=0 members=0 total=0
   local re='^(.*)"(file_path|notebook_path|path)"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
   HOOK_NOJQ_PATHS=()
   while [[ "$s" =~ $re ]]; do
@@ -168,6 +173,11 @@ hook_nojq_tool_paths() {
         ;;
       *) out="$v" ;;
     esac
+    total=$((total + ${#out}))
+    if [ "$total" -gt "$HOOK_NOJQ_PATHS_MAX" ]; then
+      HOOK_NOJQ_PATHS=()
+      return 2
+    fi
     HOOK_NOJQ_PATHS=("$out" ${HOOK_NOJQ_PATHS[@]+"${HOOK_NOJQ_PATHS[@]}"})
   done
   return "$rc"

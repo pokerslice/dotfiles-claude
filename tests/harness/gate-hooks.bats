@@ -883,6 +883,56 @@ load gate-hooks-helpers
   measured 2 "$WORK/under.json" "$HOOKS/gate-tracked-edit.sh"
 }
 
+# @falsifies hook:gate-tracked-edit
+@test "REQ-478: without jq all the path fields of one call cost no more to judge than one path, however many there are (AB#986)" {
+  # Without jq EVERY path field of the call is resolved, at a cost that grows
+  # with its length, and a hook the harness kills on its timeout lets the edit
+  # through. So the fields are capped in number and in total bytes, as much as
+  # one path: past either the call is refused at once, and up to them it is
+  # judged in full within one path's cost. CPU time, under every bash the hook
+  # may run under; $killed is asserted 0. The fields are not-yet-existing deep
+  # paths, the costliest to resolve, in a project that declares nothing, so a
+  # call that is judged is allowed and one that is refused is not.
+  U="$WORK/ungated"; mkproject "$U"; rm "$U/.claude/gate.json"
+  BIN="$WORK/bin"; mkdir -p "$BIN"
+  local t p b k n len s deep="" keys=(file_path notebook_path path path)
+  for t in date mkdir git cat readlink dirname basename ls chmod grep sed wc tr head env; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$BIN/$t"
+  done
+  nojq_gate() { env -i HOME="$FAKE_HOME" PATH="$BIN" "$HOOKS/gate-tracked-edit.sh"; }
+  for (( k = 0; k < 2100; k++ )); do deep="${deep}a/"; done
+  # fields <count> <bytes> — a Write carrying <count> path fields of <bytes> each
+  fields() {
+    printf '{"tool_name":"Write","tool_input":{"content":"x"'
+    for (( k = 0; k < $1; k++ )); do
+      s="$U/docs/m$k/$deep"; s="${s:0:$(($2 - 5))}"
+      printf ',"%s":"%s/x.md"' "${keys[k % 4]}" "${s%/}"
+    done
+    printf '}}'
+  }
+  fields 4 4096 >"$WORK/over.json"     # the most fields, each at the path cap
+  fields 4 1024 >"$WORK/at.json"       # the most fields, at the total cap
+  fields 5 64 >"$WORK/many.json"       # one field too many
+  [ "$(grep -o '/x\.md"' "$WORK/over.json" | wc -l | tr -d ' ')" -eq 4 ]
+  for b in $(_bashes); do
+    ln -sf "$b" "$BIN/bash"
+    for n in over many; do
+      _cpu_run "$WORK/$n.json" nojq_gate
+      echo "$b $n: status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+      [ "$killed" -eq 0 ]
+      [ "$status" -eq 2 ]
+      [[ "$output" == *"path fields over 4096 bytes together"* ]]
+      [ "$cpu" -lt 2000 ]
+    done
+    _cpu_run "$WORK/at.json" nojq_gate
+    echo "$b at: status=$status cpu=${cpu}ms wall=${wall}s killed=$killed"
+    [ "$killed" -eq 0 ]
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"jq is not on PATH"* ]]
+    [ "$cpu" -lt 10000 ]
+  done
+}
+
 @test "REQ-478: a NotebookEdit is gated like any other edit" {
   R="$WORK/gated"
   mkproject "$R"

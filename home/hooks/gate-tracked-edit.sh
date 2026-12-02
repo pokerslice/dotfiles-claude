@@ -94,12 +94,17 @@
 # its git toplevel holds a .claude/gate.json other than the literal empty
 # declaration {"protected":[]} — the declaration cannot be read, so every path
 # in it is treated as protected (CLAUDE_GATE_OVERRIDE=1 still applies, and is
-# recorded with the project and path). A project that declares nothing, by no
+# recorded: one record per gated path, naming its project and its RESOLVED path
+# under it, so './' or '..' padding cannot push the file name past the log's
+# field cut). A project that declares nothing, by no
 # gate.json or by that empty list, is allowed, loudly, as is any edit outside a
 # gated project, so it stays usable on a machine without jq. The marker and
 # override-authorization refusals hold without jq as well. Both paths are COST
 # BOUNDED: a path longer than HOOK_PATH_MAX bytes is refused unresolved, and
-# the jq-free parser is linear in the document (hook_nojq_tool_paths).
+# the jq-free parser is linear in the document and refuses a call whose path
+# fields together run past HOOK_NOJQ_PATHS_MAX bytes or HOOK_NOJQ_MAX_MEMBERS
+# fields (hook_nojq_tool_paths), so resolving them all costs no more than the
+# longest single path.
 
 set -uo pipefail
 
@@ -115,6 +120,11 @@ command -v jq >/dev/null 2>&1 || HAVE_JQ=0
 # _log_deny <project> <path> <reason> <tool> — evidence for a refusal. Callers
 # pass a STATIC <reason>. Without jq the record is hand-built
 # (hook_log_raw_event), which strips and cuts <project>, <path> and <tool>.
+# Once the path is resolved, callers pass the RESOLVED path ($abs): the record
+# keeps only the first HOOK_LOG_FIELD_MAX bytes, and './' or '..' padding in
+# the path as given would push the file's name past them (AB#986 S9). A path
+# refused BEFORE it is resolved (over HOOK_PATH_MAX, or unresolvable) is
+# recorded as given: nothing is written, and there is no resolved name.
 _log_deny() {
   if [ "$HAVE_JQ" -eq 1 ]; then
     hook_log_event deny gate-tracked-edit "$1" "$2" "$3" "$4"
@@ -207,12 +217,12 @@ _refuse_override_authorization() {
     _ovr_why=may
   fi
   if [ "$_ovr_why" = is ]; then
-    _log_deny "${PWD}" "$1" \
+    _log_deny "${PWD}" "$abs" \
       "write to the runtime-currency override authorization — only the Operator creates it (AB#698)" "$tool"
     echo "BLOCKED: '$1' is the runtime-currency override authorization. Only the Operator creates it, in their own terminal — never the agent." >&2
     exit 2
   elif [ "$_ovr_why" = may ]; then
-    _log_deny "${PWD}" "$1" \
+    _log_deny "${PWD}" "$abs" \
       "non-ASCII name in ~/.claude that a case-insensitive filesystem could fold onto the runtime-currency override authorization — refused, not judged (AB#698, AB#741)" "$tool"
     echo "BLOCKED: '$1' is refused because its non-ASCII name, on a case-insensitive filesystem, could fold onto the runtime-currency override authorization (~/.claude/gate-override.json), which only the Operator creates. Use an ASCII name for any other file there." >&2
     exit 2
@@ -220,9 +230,10 @@ _refuse_override_authorization() {
 }
 
 # _deny_marker_write <file> <project> <how> — refuse an edit-tool write of a
-# work-item context marker (AB#986). <how> says why the write is one.
+# work-item context marker (AB#986). <how> says why the write is one. The
+# record names the resolved path ($abs), the message the path as given.
 _deny_marker_write() {
-  _log_deny "$2" "$1" \
+  _log_deny "$2" "$abs" \
     "edit-tool write to a work-item context marker — the edit tools never write it (AB#986)" "$tool"
   cat >&2 <<MSG
 BLOCKED: '$1' $3.
@@ -359,19 +370,34 @@ _nojq_gated() {
   [ -f "$1/.claude/gate.json" ] && ! _gate_provably_empty "$1/.claude/gate.json"
 }
 
+# _nojq_log_gated <event> <reason> — one record per gated path field: its
+# project and its resolved path under it (AB#986 S9), or, when the call named no
+# path, the session's project alone. At most HOOK_NOJQ_MAX_MEMBERS records.
+_nojq_log_gated() {
+  local i
+  if [ "${#gated_tops[@]}" -eq 0 ]; then
+    hook_log_raw_event "$1" gate-tracked-edit "$2" "$gated" "" "$tool"
+    return 0
+  fi
+  for (( i = 0; i < ${#gated_tops[@]}; i++ )); do
+    hook_log_raw_event "$1" gate-tracked-edit "$2" "${gated_tops[i]}" "${gated_files[i]}" "$tool"
+  done
+}
+
 # _nojq_decide — the whole decision when jq is missing (AB#986). Exits.
 # DEFERRED: AB#1081
 _nojq_decide() {
-  local re='"tool_name"[[:space:]]*:[[:space:]]*"([A-Za-z]+)"' c n=0 gated="" gated_file="" undecodable=0 pwd_top prc=0
+  local re='"tool_name"[[:space:]]*:[[:space:]]*"([A-Za-z]+)"' c n=0 gated="" rel undecodable=0 pwd_top prc=0
+  local gated_tops=() gated_files=()
   tool=""
   [[ "$input" =~ $re ]] && tool="${BASH_REMATCH[1]}"
   hook_nojq_tool_paths "$input" || prc=$?
   if [ "$prc" -eq 2 ]; then
     # Past the jq-free parser's cost bound: no real call is (AB#986 S1).
     hook_log_raw_event deny gate-tracked-edit \
-      "jq is not on PATH and the tool call is past what the jq-free parser judges (a path field over $HOOK_PATH_MAX bytes, or over $HOOK_NOJQ_MAX_MEMBERS path fields) — failing closed (AB#986)" \
+      "jq is not on PATH and the tool call is past what the jq-free parser judges (a path field over $HOOK_PATH_MAX bytes, over $HOOK_NOJQ_MAX_MEMBERS path fields, or path fields over $HOOK_NOJQ_PATHS_MAX bytes together) — failing closed (AB#986)" \
       "${PWD}" "" "$tool"
-    echo "BLOCKED: jq is not on PATH, and this tool call carries a path field over $HOOK_PATH_MAX bytes or over $HOOK_NOJQ_MAX_MEMBERS path fields, more than the tracked-edit gate judges without jq. Install jq, or start the session from a shell whose PATH includes it." >&2
+    echo "BLOCKED: jq is not on PATH, and this tool call carries a path field over $HOOK_PATH_MAX bytes, over $HOOK_NOJQ_MAX_MEMBERS path fields, or path fields over $HOOK_NOJQ_PATHS_MAX bytes together, more than the tracked-edit gate judges without jq. Install jq, or start the session from a shell whose PATH includes it." >&2
     exit 2
   fi
   [ "$prc" -eq 0 ] || undecodable=1
@@ -384,9 +410,12 @@ _nojq_decide() {
     top="$(hook_git_toplevel "$abs")" || continue
     [ -n "$top" ] || continue
     _refuse_marker_of_project "$c"
-    if [ -z "$gated" ] && _nojq_gated "$top"; then
-      gated="$top"
-      gated_file="$c"
+    if _nojq_gated "$top"; then
+      [ -n "$gated" ] || gated="$top"
+      # The resolved path, not the path as given (AB#986 S9).
+      if ! rel="$(hook_rel_under "$abs" "$top")" || [ -z "$rel" ]; then rel="$abs"; fi
+      gated_tops+=("$top")
+      gated_files+=("$rel")
     fi
   done
   if [ "$undecodable" -eq 1 ]; then
@@ -406,14 +435,12 @@ _nojq_decide() {
     exit 0
   fi
   if [ "${CLAUDE_GATE_OVERRIDE:-}" = "1" ]; then
-    hook_log_raw_event override gate-tracked-edit \
-      "edit in a project whose .claude/gate.json may declare protected paths, with jq not on PATH, under CLAUDE_GATE_OVERRIDE=1 (AB#986)" \
-      "$gated" "$gated_file" "$tool"
+    _nojq_log_gated override \
+      "edit in a project whose .claude/gate.json may declare protected paths, with jq not on PATH, under CLAUDE_GATE_OVERRIDE=1 (AB#986)"
     exit 0
   fi
-  hook_log_raw_event deny gate-tracked-edit \
-    "jq is not on PATH and the edit is in a project whose .claude/gate.json may declare protected paths — failing closed (AB#986)" \
-    "$gated" "$gated_file" "$tool"
+  _nojq_log_gated deny \
+    "jq is not on PATH and the edit is in a project whose .claude/gate.json may declare protected paths — failing closed (AB#986)"
   cat >&2 <<MSG
 BLOCKED: jq is not on PATH, and this edit is in $gated, whose .claude/gate.json
 declares protected paths, or cannot be shown without jq to declare none.

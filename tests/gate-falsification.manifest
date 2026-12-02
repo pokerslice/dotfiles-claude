@@ -86,6 +86,9 @@ hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail
 hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq a project whose gate.json is the empty list is not gated, and only that one
 hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq the override record carries the project, path and tool, stripped, cut and valid JSON
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a huge document or an over-long path is judged promptly, with jq and without (AB#986)
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq the denial record stays valid JSON, its reason static and its path stripped
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: every record names the file by its resolved path, so padding cannot hide it, and every gated field is recorded
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: without jq all the path fields of one call cost no more to judge than one path, however many there are (AB#986)
 hook:guard-default-branch|covered|tests/harness/gate-hooks-req-480.bats|committing on the default branch is refused, and the denial advises branching
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of the projection source
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of a different clone
