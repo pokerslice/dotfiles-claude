@@ -242,6 +242,7 @@ def rec_clean_max($max):
     else $c end;
 def rec_selector: . == 65038 or . == 65039;
 def rec_shapes: . != 32 and (rec_forbidden | not);
+# DEFERRED: AB#1082 (R10, chooser-bound-truncates-name-silently)
 def rec_chooser:
   reduce (.[:rec_name_max * rec_scan] | explode)[] as $c ([];
     if ($c | rec_gone or rec_blank_symbol or rec_c1) then .

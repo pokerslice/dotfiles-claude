@@ -2320,6 +2320,7 @@ no_hint() {
   grep -qF 'will not help' <<<"$output"
 }
 
+# DEFERRED: AB#1082 (R11, timing-guard-weak)
 @test "hardening (supporting, proves no scenario): a chosen_by or a repeated key of 2,000,000 characters is refused quickly, and a refused character is named only within the first 129" {
   local big start n=0 want
   big="$(head -c 2000000 /dev/zero | tr '\0' a)"
