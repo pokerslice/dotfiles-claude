@@ -1035,6 +1035,39 @@ obr_run() {
   done
 }
 
+# The gate reads record.sh's verdicts from a captured output. If it read them
+# through `printf | grep -q` under the linter's `set -o pipefail`, a reader that
+# exits at its first match would cut the writer off (SIGPIPE, status 141) and a
+# refusal would read as an acceptance, or an own record's refusal as well-formed.
+# An output far larger than any pipe buffer, with the refusals first, makes that
+# cut-off certain rather than a matter of load.
+@test "hardening (supporting, proves no scenario): the onboarding-record gate judges a refusal that comes early in an output far larger than a pipe buffer, for a fixture and for the own record" {
+  obr_fixture
+  mv "$FX/scripts/onboard/record.sh" "$FX/scripts/onboard/real.sh"
+  # shellcheck disable=SC2016  # the stub's own expansions
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
+    'out="$(bash "$here/real.sh" "$@" 2>&1)"; rc=$?' \
+    'printf "%s\n" "$out"' \
+    'awk '"'"'BEGIN { for (i = 0; i < 60000; i++) print "padding line " i " after every verdict" }'"'"'' \
+    'exit "$rc"' >"$FX/scripts/onboard/record.sh"
+
+  # A clean fixture set: every verdict is judged right although the output is ~2 MB.
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] \
+    && grep -q '^ok:   negative control — record.sh validate judged every built-in onboarding-record fixture correctly' <<<"$output" \
+    || { echo "${output:0:2000}" >&2; return 1; }
+  if grep -q '^FAIL' <<<"$output"; then echo "${output:0:2000}" >&2; return 1; fi
+
+  # The own record is malformed: its refusal is printed before the padding, and is seen.
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"posture":"x"}' >"$FX/.claude/onboarding.json"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q '^FAIL: .claude/onboarding.json is refused by scripts/onboard/record.sh' <<<"$output" \
+    || { echo "${output:0:2000}" >&2; return 1; }
+  if grep -q '^ok:   .claude/onboarding.json is a well-formed' <<<"$output"; then echo "${output:0:2000}" >&2; return 1; fi
+}
+
 # ---------------------------------------------------------------------------
 # The edit gate decides whether the record may be written; the floor includes
 # what is committed at HEAD; the skill's proposal follows the enforced posture.
