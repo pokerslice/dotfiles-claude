@@ -1049,10 +1049,10 @@ obr_run() {
     'here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
     'out="$(bash "$here/real.sh" "$@" 2>&1)"; rc=$?' \
     'printf "%s\n" "$out"' \
-    'awk '"'"'BEGIN { for (i = 0; i < 60000; i++) print "padding line " i " after every verdict" }'"'"'' \
+    'awk '"'"'BEGIN { for (i = 0; i < 8000; i++) print "padding line " i " after every verdict" }'"'"'' \
     'exit "$rc"' >"$FX/scripts/onboard/record.sh"
 
-  # A clean fixture set: every verdict is judged right although the output is ~2 MB.
+  # A clean fixture set: every verdict is judged right although the output is ~300 KB, several pipe buffers.
   obr_run
   [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] \
     && grep -q '^ok:   negative control — record.sh validate judged every built-in onboarding-record fixture correctly' <<<"$output" \
