@@ -1747,6 +1747,7 @@ else
     echo "ok:   negative control — record.sh validate judged every built-in onboarding-record fixture correctly ($obr_n, in one run: malformed refused, valid accepted), confirming the record check has teeth"
     if [ "$obr_own" -eq 0 ]; then
       echo "ok:   no .claude/onboarding.json in this repository — nothing to judge beyond the fixtures"
+    # DEFERRED: AB#1082 (SR-9, verdict-by-absence-status-mask)
     elif grep -qF "onboard-record: .claude/onboarding.json " <<<"$obr_out"; then
       echo "FAIL: .claude/onboarding.json is refused by $obr_script:"
       printf '%s\n' "$obr_out" | grep -F "onboard-record: .claude/onboarding.json " | sed 's/^/      /'
