@@ -1729,7 +1729,10 @@ else
       obr_name="${obr_row%%|*}"
       obr_want="${obr_row##*|}"
       obr_got=accept
-      if printf '%s\n' "$obr_out" | grep -qF "onboard-record: $obr_tmp/$obr_n.json "; then obr_got=refuse; fi
+      # A here-string, never `printf | grep -q`: under `set -o pipefail` an early
+      # match closes the pipe, SIGPIPEs the writer, and the pipeline's 141 reads a
+      # refusal as an acceptance (the same race as gate_falsification_check below).
+      if grep -qF "onboard-record: $obr_tmp/$obr_n.json " <<<"$obr_out"; then obr_got=refuse; fi
       if [ "$obr_got" != "$obr_want" ]; then
         echo "FAIL: negative control — record.sh validate misjudged the built-in onboarding-record fixture for $obr_name (want $obr_want, got $obr_got); the record check cannot be trusted, so no record was judged"
         printf '%s\n' "$obr_out" | sed 's/^/      /'
@@ -1744,7 +1747,8 @@ else
     echo "ok:   negative control — record.sh validate judged every built-in onboarding-record fixture correctly ($obr_n, in one run: malformed refused, valid accepted), confirming the record check has teeth"
     if [ "$obr_own" -eq 0 ]; then
       echo "ok:   no .claude/onboarding.json in this repository — nothing to judge beyond the fixtures"
-    elif printf '%s\n' "$obr_out" | grep -qF "onboard-record: .claude/onboarding.json "; then
+    # DEFERRED: AB#1082 (SR-9, verdict-by-absence-status-mask)
+    elif grep -qF "onboard-record: .claude/onboarding.json " <<<"$obr_out"; then
       echo "FAIL: .claude/onboarding.json is refused by $obr_script:"
       printf '%s\n' "$obr_out" | grep -F "onboard-record: .claude/onboarding.json " | sed 's/^/      /'
       obr_fail=1

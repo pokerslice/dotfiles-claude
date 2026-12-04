@@ -942,8 +942,9 @@ obr_seam_build() {
 obr_fixture() {
   FX="${BATS_TEST_TMPDIR}/fx"
   rm -rf "$FX"
-  mkdir -p "$FX/scripts/onboard" "$FX/home/hooks" "$FX/templates" "$FX/.claude"
+  mkdir -p "$FX/scripts/onboard" "$FX/scripts/feedback" "$FX/home/hooks" "$FX/templates" "$FX/.claude"
   cp "$RECORD_SH" "$FX/scripts/onboard/record.sh"
+  cp "${REPO_ROOT}/scripts/feedback/text.jq" "$FX/scripts/feedback/text.jq"
   cp "$RESOLVER_SH" "$FX/scripts/governance-profile.sh"
   cp "${REPO_ROOT}/home/hooks/lib.sh" "$FX/home/hooks/lib.sh"
   cp "${REPO_ROOT}/home/hooks/gate-tracked-edit.sh" "$FX/home/hooks/gate-tracked-edit.sh"
@@ -1032,6 +1033,39 @@ obr_run() {
       && grep -q 'cannot judge' <<<"$output" \
       || { echo "without $gone: $output" >&2; return 1; }
   done
+}
+
+# The gate reads record.sh's verdicts from a captured output. If it read them
+# through `printf | grep -q` under the linter's `set -o pipefail`, a reader that
+# exits at its first match would cut the writer off (SIGPIPE, status 141) and a
+# refusal would read as an acceptance, or an own record's refusal as well-formed.
+# An output far larger than any pipe buffer, with the refusals first, makes that
+# cut-off certain rather than a matter of load.
+@test "hardening (supporting, proves no scenario): the onboarding-record gate judges a refusal that comes early in an output far larger than a pipe buffer, for a fixture and for the own record" {
+  obr_fixture
+  mv "$FX/scripts/onboard/record.sh" "$FX/scripts/onboard/real.sh"
+  # shellcheck disable=SC2016  # the stub's own expansions
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"' \
+    'out="$(bash "$here/real.sh" "$@" 2>&1)"; rc=$?' \
+    'printf "%s\n" "$out"' \
+    'awk '"'"'BEGIN { for (i = 0; i < 8000; i++) print "padding line " i " after every verdict" }'"'"'' \
+    'exit "$rc"' >"$FX/scripts/onboard/record.sh"
+
+  # A clean fixture set: every verdict is judged right although the output is ~300 KB, several pipe buffers.
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] \
+    && grep -q '^ok:   negative control — record.sh validate judged every built-in onboarding-record fixture correctly' <<<"$output" \
+    || { echo "${output:0:2000}" >&2; return 1; }
+  if grep -q '^FAIL' <<<"$output"; then echo "${output:0:2000}" >&2; return 1; fi
+
+  # The own record is malformed: its refusal is printed before the padding, and is seen.
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"posture":"x"}' >"$FX/.claude/onboarding.json"
+  obr_run
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+    && grep -q '^FAIL: .claude/onboarding.json is refused by scripts/onboard/record.sh' <<<"$output" \
+    || { echo "${output:0:2000}" >&2; return 1; }
+  if grep -q '^ok:   .claude/onboarding.json is a well-formed' <<<"$output"; then echo "${output:0:2000}" >&2; return 1; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1534,7 +1568,7 @@ broken_gate() {
   rung_is ungated
 }
 
-@test "hardening (supporting, proves no scenario): a chosen_by with an emoji's variation selector, or a character newer than this jq's Unicode tables, is a valid record" {
+@test "hardening (supporting, proves no scenario): a chosen_by with an emoji's variation selector, or a character newer than this jq's Unicode tables, is a valid record; a name chosen now is recorded without the selector" {
   printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"Ola ❤️","chosen_at":"2026-01-02T03:04:05Z"}}' >"${BATS_TEST_TMPDIR}/vs.json"
   printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"adopting","chosen_by":"Ola 🫨","chosen_at":"2026-01-02T03:04:05Z"}}' >"${BATS_TEST_TMPDIR}/new.json"
   rec validate --file "${BATS_TEST_TMPDIR}/vs.json" --file "${BATS_TEST_TMPDIR}/new.json"
@@ -1543,7 +1577,7 @@ broken_gate() {
   mk_target "$(printf 'Ola \342\235\244\357\270\217')"
   choose ungated
   [ "$status" -eq 0 ]
-  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "$(printf 'Ola \342\235\244\357\270\217')" ]
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "$(printf 'Ola \342\235\244')" ]
 }
 
 @test "hardening (supporting, proves no scenario): a chosen_by of variation selectors only is blank; a noncharacter or a private-use character is refused" {
@@ -1608,4 +1642,769 @@ broken_gate() {
   grep -q 'The floor follows' "$RECORD_SH"
   sentence 'The floor follows what is committed at HEAD, not what was reviewed'
   tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -q 'The floor follows what is committed at HEAD'
+}
+
+# ---------------------------------------------------------------------------
+# AB#1069 — the "who chose it" of the record stays READABLE: a name made of
+# invisible, look-alike-hiding characters the filter lists do not yet cover is
+# not recorded or shown as if it were plain (REQ-1034 / REQ-379).
+# ---------------------------------------------------------------------------
+
+# Invisible characters, as UTF-8 bytes (bash 3.2 has no \u): combining grapheme
+# joiner, Khmer inherent vowels, Mongolian free variation selectors, blank braille.
+hidden_chars() {
+  printf '%s\n' '\315\217' '\341\236\264' '\341\236\265' '\341\240\213' '\341\240\214' '\341\240\215' '\342\240\200'
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - the record names who chose it, never with an invisible character inside the name" {
+  local esc
+  while IFS= read -r esc; do
+    TARGET="${BATS_TEST_TMPDIR}/t-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target "$(printf "Ola${esc}Operator")"
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -eq 0 ] || { echo "name with $esc: status $status: $output" >&2; return 1; }
+    [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "OlaOperator" ] || { echo "name with $esc was recorded as: $(jq -r '.governance.chosen_by' "$(rec_file)")" >&2; return 1; }
+  done < <(hidden_chars)
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a name of nothing but invisible characters names nobody, so nothing is recorded" {
+  local esc
+  while IFS= read -r esc; do
+    TARGET="${BATS_TEST_TMPDIR}/n-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target "$(printf "${esc}")"
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -eq 1 ] || { echo "name of only $esc: status $status: $output" >&2; return 1; }
+    grep -q 'no git user.name' <<<"$output" || { echo "name of only $esc: $output" >&2; return 1; }
+    [ ! -e "$(rec_file)" ]
+  done < <(hidden_chars)
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a record whose chosen_by hides such a character is not a valid record" {
+  local esc name
+  while IFS= read -r esc; do
+    name="$(printf "Ola${esc}Operator")"
+    TARGET="${BATS_TEST_TMPDIR}/v-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target
+    mkdir -p "$TARGET/.claude"
+    jq -n --arg n "$name" '{schema:"onboarding/v1",harness_release:"v1",legacy:[],governance:{rung:"adopting",chosen_by:$n,chosen_at:"2026-01-02T03:04:05Z"}}' >"$(rec_file)"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "record hiding $esc: validate status $status: $output" >&2; return 1; }
+    grep -qF 'chosen_by' <<<"$output"
+  done < <(hidden_chars)
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - an untrusted value is shown as data, with no invisible character carried into the diagnostic" {
+  local esc
+  while IFS= read -r esc; do
+    TARGET="${BATS_TEST_TMPDIR}/d-$(printf '%s' "$esc" | tr -d '\\')"
+    mk_target
+    rec set-rung --repo "$TARGET" --rung "$(printf "la${esc}x")"
+    [ "$status" -eq 1 ]
+    grep -q 'not a rung' <<<"$output"
+    ! printf '%s' "$output" | LC_ALL=C grep -qF "$(printf "${esc}")" || { echo "diagnostic carries $esc: $output" >&2; return 1; }
+  done < <(hidden_chars)
+}
+
+# ---------------------------------------------------------------------------
+# AB#1069 — ONE reviewable list of invisible characters. record.sh no longer
+# keeps its own: it includes the harness's code-point module
+# (scripts/feedback/text.jq), and these tests enumerate the same fixed range
+# list tests/harness/feedback-port.bats checks that module against.
+# ---------------------------------------------------------------------------
+
+FEEDBACK_BATS="${REPO_ROOT}/tests/harness/feedback-port.bats"
+FEEDBACK_DIR="${REPO_ROOT}/scripts/feedback"
+
+# hidden_ranges — the "lo-hi" (hex) ranges of the Default_Ignorable_Code_Point
+# row and of the blank-symbol row of feedback-port.bats's fixed Unicode 16
+# list: every code point there renders as nothing. The reviewers' reproductions
+# (U+FE00-FE0D, U+E0100-E01EF, U+E0080-E00FF, U+E01F0-E0FFF, U+FFF0-FFF8,
+# U+034F, U+17B4/17B5, U+180B-180F, U+2800) are inside it.
+hidden_ranges() {
+  awk "/^UNICODE16_SANITIZED='/{f=1;next} f&&/^'/{exit} f" "$FEEDBACK_BATS" \
+    | awk '$1 == "DI" || $1 == "blank" { for (i = 2; i <= NF; i++) print $i }'
+}
+
+# hidden_ranges_json — the same, as a JSON array of [lo, hi] pairs.
+hidden_ranges_json() {
+  local r lo hi out=""
+  for r in $(hidden_ranges); do
+    lo="${r%-*}"
+    hi="${r#*-}"
+    out="${out}[$((16#$lo)),$((16#$hi))],"
+  done
+  printf '[%s]' "${out%,}"
+}
+
+# cp_utf8 HEX — that code point, as UTF-8.
+cp_utf8() { jq -nj --argjson c "$((16#$1))" '[$c] | implode'; }
+
+# record_hiding NAME — a record whose chosen_by is NAME, at $TARGET.
+record_hiding() {
+  mkdir -p "$TARGET/.claude"
+  jq -n --arg n "$1" '{schema:"onboarding/v1",harness_release:"v1",legacy:[],governance:{rung:"adopting",chosen_by:$n,chosen_at:"2026-01-02T03:04:05Z"}}' >"$(rec_file)"
+}
+
+# DEFERRED: AB#1082 (R6 test-name-overclaim)
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - every code point of the harness's invisible list is refused in chosen_by and stripped from the chosen name, the list read from the feedback port's fixed ranges" {
+  local defs result
+  defs="$(awk "/^JQ_DEFS='/{f=1} f{print} f&&/;'\$/{exit}" "$RECORD_SH")"
+  [ -n "$defs" ]
+  eval "$defs"
+  result="$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nc --argjson r "$(hidden_ranges_json)" "$JQ_DEFS"'
+    ([$r[] | range(.[0]; .[1] + 1)] | unique) as $cps
+    | {n: ($cps | length),
+       accepted: [$cps[] | select(("Ola " + ([.] | implode) + "x") | rec_plain)][0:20],
+       accepted_alone: [$cps[] | select(([.] | implode) | rec_plain)][0:20],
+       kept: [$cps[] | ("Ola" + ([.] | implode) + "Operator") as $n
+                      | select(($n | rec_chooser) != "OlaOperator" or (($n | rec_chooser) | rec_plain | not))][0:20],
+       after_space: [$cps[] | select(("Ola " + ([.] | implode) + "x" | rec_chooser) != "Ola x")][0:20],
+       named: [$cps[] | select(([.] | implode) | rec_chooser != "")][0:20],
+       shown: [$cps[] | select(("la" + ([.] | implode) + "x" | rec_clean | explode | any(.[]; . == 847 or (. >= 65024 and . <= 65039) or . >= 917504)))][0:20]}')"
+  [ "$(jq -r .n <<<"$result")" -gt 4000 ] || { echo "too few code points: $result" >&2; return 1; }
+  [ "$(jq -c .accepted <<<"$result")" = "[]" ] || { echo "validator accepts: $result" >&2; return 1; }
+  [ "$(jq -c .accepted_alone <<<"$result")" = "[]" ] || { echo "validator accepts alone: $result" >&2; return 1; }
+  [ "$(jq -c .kept <<<"$result")" = "[]" ] || { echo "chooser keeps: $result" >&2; return 1; }
+  [ "$(jq -c .after_space <<<"$result")" = "[]" ] || { echo "chooser keeps after a space: $result" >&2; return 1; }
+  [ "$(jq -c .named <<<"$result")" = "[]" ] || { echo "chooser names nobody by: $result" >&2; return 1; }
+  [ "$(jq -c .shown <<<"$result")" = "[]" ] || { echo "diagnostic keeps: $result" >&2; return 1; }
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - the first and last code point of every range of the invisible list is refused by validate and stripped by set-rung, end to end" {
+  local r lo hi hex ch want
+  for r in $(hidden_ranges); do
+    lo="${r%-*}"
+    hi="${r#*-}"
+    for hex in "$lo" "$hi"; do
+      ch="$(cp_utf8 "$hex")"
+      TARGET="${BATS_TEST_TMPDIR}/e-$hex"
+      mk_target
+      record_hiding "Ola ${ch}x"
+      rec validate --repo "$TARGET"
+      [ "$status" -eq 1 ] || { echo "U+$hex: validate status $status: $output" >&2; return 1; }
+      grep -qF 'chosen_by' <<<"$output"
+      rm -f "$(rec_file)"
+      git -C "$TARGET" config user.name "Ola${ch}Operator"
+      rec set-rung --repo "$TARGET" --rung ungated
+      [ "$status" -eq 0 ] || { echo "U+$hex: set-rung status $status: $output" >&2; return 1; }
+      # no exception, the presentation selectors U+FE0E/FE0F included: the chooser drops them
+      want="OlaOperator"
+      [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "$want" ] || { echo "U+$hex recorded as $(jq -r '.governance.chosen_by' "$(rec_file)")" >&2; return 1; }
+    done
+  done
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - 64 hidden variation selectors after a name do not travel into the record, and a record holding them is refused" {
+  local tail name
+  tail="$(jq -nj '[range(917760; 917824)] | implode')"
+  [ "$(printf '%s' "$tail" | jq -Rrs 'explode | length')" -eq 64 ]
+  name="Ola${tail}"
+  mk_target
+  record_hiding "$name"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'chosen_by' <<<"$output"
+  rm -f "$(rec_file)"
+  git -C "$TARGET" config user.name "$name"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "Ola" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a user.name made only of U+2800 (with spaces) names nobody, and validate refuses it too" {
+  local braille
+  braille="$(cp_utf8 2800)"
+  mk_target "${braille}${braille} ${braille}"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -q 'no git user.name' <<<"$output"
+  [ ! -e "$(rec_file)" ]
+  record_hiding "$braille"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'chosen_by' <<<"$output"
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a record with an emoji and U+FE0F stays valid, a selector at the start, doubled, after a space or after a hidden character is refused, and the chooser records the emoji without its selector" {
+  local heart vs15 vs16 n
+  heart="$(cp_utf8 2764)"
+  vs15="$(cp_utf8 FE0E)"
+  vs16="$(cp_utf8 FE0F)"
+  mk_target
+  for n in "A. Operator ${heart}${vs16}" "A. Operator ${heart}${vs15}" "${heart}${vs16}"; do
+    record_hiding "$n"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 0 ] || { echo "refused '$n': $output" >&2; return 1; }
+  done
+  for n in "${vs16}Ola" "${vs15}Ola" "Ola ${vs16}" "Ola${vs16}${vs16}" "Ola${vs16}${vs15}" "Ola$(cp_utf8 200B)${vs16}" "Ola$(cp_utf8 2800)${vs16}"; do
+    record_hiding "$n"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "accepted '$n': $output" >&2; return 1; }
+  done
+  # the chosen name itself: the emoji is recorded without its presentation selector
+  rm -f "$(rec_file)"
+  git -C "$TARGET" config user.name "A. Operator ${heart}${vs16}"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "A. Operator ${heart}" ]
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 0 ]
+}
+
+@test "hardening (supporting, proves no scenario): a text.jq in the working directory cannot replace the harness's invisible list, and a relative --file still validates" {
+  local decoy="${BATS_TEST_TMPDIR}/decoy" shy
+  shy="$(cp_utf8 034F)"
+  mkdir -p "$decoy"
+  printf '%s\n' 'def fb_invisible_cp: false;' 'def fb_space_cp: false;' 'def fb_removed_cp: false;' 'def fb_forbidden_cp: false;' \
+    'def fb_trim_cps($set): .;' >"$decoy/text.jq"
+  mk_target "Ola${shy}Operator"
+  run bash -c 'cd "$1" && bash "$2" set-rung --repo "$3" --rung ungated' _ "$decoy" "$RECORD_SH" "$TARGET"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "OlaOperator" ]
+  # a relative --file is read from where it was given, not from the module's directory
+  run bash -c 'cd "$1" && bash "$2" validate --file .claude/onboarding.json' _ "$TARGET" "$RECORD_SH"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): record.sh keeps no invisible character list of its own, and carries none of the retired deferrals" {
+  local defs
+  defs="$(awk "/^JQ_DEFS='/{f=1} f{print} f&&/;'\$/{exit}" "$RECORD_SH")"
+  [ -n "$defs" ]
+  # no raw character, no \u escape: the list is the module's, by code point
+  if printf '%s\n' "$defs" | LC_ALL=C grep -q '[^ -~]'; then false; fi
+  if printf '%s\n' "$defs" | grep -qE '\\u[0-9a-fA-F]{4}|unsafe_re|vs_re|ws_re'; then false; fi
+  grep -qF 'include "text" {search: "./"};' <<<"$defs"
+  if grep -qE 'DEFERRED: AB#1055 \((R26|SR-20|SR-22/CR-29/R33|R39)' "$RECORD_SH"; then false; fi
+}
+
+# ---------------------------------------------------------------------------
+# AB#1069, binding pass — the decisions the module's rules left to record.sh,
+# the early refusal without the module, and what the working directory, HOME
+# and the library path cannot steer.
+# ---------------------------------------------------------------------------
+
+# chosen_as NAME — set-rung with the user name NAME at a fresh $TARGET; prints
+# the recorded chosen_by (fails the test when nothing was recorded).
+chosen_as() {
+  rm -rf "$TARGET"
+  mk_target "$1"
+  run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "set-rung refused '$1': $output" >&2; return 1; }
+  jq -r '.governance.chosen_by' "$(rec_file)"
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - C1 controls and the blank symbols vanish from the name (OlaOperator), while a no-break or other space separator stays a space between words" {
+  local c
+  for c in 0085 009F 2800 1D159; do
+    [ "$(chosen_as "Ola$(cp_utf8 $c)Operator")" = "OlaOperator" ] || { echo "U+$c did not vanish" >&2; return 1; }
+  done
+  for c in 0009 00A0 1680 2003 2028 2029 202F 205F 3000; do
+    [ "$(chosen_as "Ola$(cp_utf8 $c)Operator")" = "Ola Operator" ] || { echo "U+$c did not become a space" >&2; return 1; }
+  done
+  # a line feed inside the name is dropped, never recorded
+  [ "$(chosen_as "$(printf 'Ola\nOperator')")" = "OlaOperator" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a presentation selector is never recorded: dropped after a letter, an emoji, a combining mark, a space or a hidden character, at the start, and doubled" {
+  local vs15 vs16 nb heart acute grave
+  vs15="$(cp_utf8 FE0E)"
+  vs16="$(cp_utf8 FE0F)"
+  nb="$(cp_utf8 00A0)"
+  heart="$(cp_utf8 2764)"
+  acute="$(cp_utf8 0301)"
+  grave="$(cp_utf8 0302)"
+  [ "$(chosen_as "A${vs16}")" = "A" ]
+  [ "$(chosen_as "A${vs16}${vs16}")" = "A" ]
+  [ "$(chosen_as "A${vs16}${vs15}${vs16}")" = "A" ]
+  [ "$(chosen_as "A. Operator ${heart}${vs16}")" = "A. Operator ${heart}" ]
+  [ "$(chosen_as "A. Operator ${heart}${vs15}")" = "A. Operator ${heart}" ]
+  # one visible character with marks and several selectors: the marks stay, no selector does (x has no precomposed form, which git would otherwise fold to on macOS)
+  [ "$(chosen_as "x${acute}${vs16}${grave}${vs15}${vs16}")" = "x${acute}${grave}" ]
+  [ "$(chosen_as "${vs16}Ola")" = "Ola" ]
+  [ "$(chosen_as "Ola ${vs16}")" = "Ola" ]
+  [ "$(chosen_as "Ola${nb}${vs15}")" = "Ola" ]
+  [ "$(chosen_as "O${vs16}l${vs15}a${vs16} Op${vs16}")" = "Ola Op" ]
+  # a hidden character between the name and the selector goes too
+  [ "$(chosen_as "Ola$(cp_utf8 200B)${vs16}")" = "Ola" ]
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # "Ola" and "Ola" + a selector are one name once recorded
+  [ "$(chosen_as "Ola")" = "$(chosen_as "Ola${vs16}")" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a user name of spaces, space separators or a lone selector names nobody; a record whose chosen_by is only spaces is refused" {
+  local n
+  for n in "   " "$(cp_utf8 3000)$(cp_utf8 00A0)" "$(cp_utf8 FE0F)" " $(cp_utf8 FE0E) "; do
+    rm -rf "$TARGET"
+    mk_target "$n"
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -eq 1 ] || { echo "recorded for a blank name: $output" >&2; return 1; }
+    grep -q 'no git user.name' <<<"$output"
+    [ ! -e "$(rec_file)" ]
+  done
+  record_hiding "     "
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'chosen_by' <<<"$output"
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - a record whose chosen_by holds a tab, a line feed, a C1 control, a no-break space or a separator is refused" {
+  local c
+  mk_target
+  for c in 0001 0009 000A 007F 0085 00A0 2028 3000; do
+    # (a line feed is built by printf: command substitution would swallow it)
+    if [ "$c" = 000A ]; then record_hiding "$(printf 'Ola\nOperator')"; else record_hiding "Ola$(cp_utf8 "$c")Operator"; fi
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "accepted U+$c: $output" >&2; return 1; }
+    grep -qF 'chosen_by' <<<"$output"
+  done
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - the cut at 128 is by character, after the hidden ones are gone: a long payload never splits a character or spends the budget" {
+  local name got
+  # 100 x, 100 hidden, 100 y: the hidden ones cost nothing, the cut falls in the y's
+  name="$(jq -nj '"x" * 100 + ([range(917760; 917860)] | implode) + "y" * 100')"
+  got="$(chosen_as "$name")"
+  [ "$got" = "$(jq -nj '"x" * 100 + "y" * 28')" ] || { echo "recorded: $got" >&2; return 1; }
+  # three-byte and four-byte characters: 200 of them are cut at 128 characters, whole
+  for name in "$(jq -nj '[range(200) | 26085] | implode')" "$(jq -nj '[range(200) | 128512] | implode')"; do
+    got="$(chosen_as "$name")"
+    [ "$(printf '%s' "$got" | jq -Rrs 'explode | length')" -eq 128 ] || { echo "not 128 characters" >&2; return 1; }
+    printf '%s' "$got" | iconv -f UTF-8 -t UTF-8 >/dev/null
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  done
+  # a space falling on the cut is trimmed, not recorded
+  [ "$(chosen_as "$(jq -nj '"a" * 127 + " b"')")" = "$(jq -nj '"a" * 127')" ]
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - a value mixing controls, spaces, format and tag characters is shown as one clean line, and the cut at 80 counts only what is shown" {
+  local mixed shown
+  mk_target
+  mixed="$(printf 'a\tb%sc\xc2\x85d%se\nZ%s' "$(cp_utf8 200B)" "$(cp_utf8 2800)" "$(cp_utf8 E0041)")"
+  rec set-rung --repo "$TARGET" --rung "$mixed"
+  [ "$status" -eq 1 ]
+  [ "${#lines[@]}" -eq 1 ] || { echo "diagnostic is not one line: $output" >&2; return 1; }
+  grep -qF "'a bc d eZ' is not a rung" <<<"$output" || { echo "$output" >&2; return 1; }
+  # 100 visible characters with 100 hidden ones between: 80 shown, then the mark
+  mixed="$(jq -nj '"x" * 50 + ([range(917760; 917860)] | implode) + "y" * 50')"
+  rec set-rung --repo "$TARGET" --rung "$mixed"
+  [ "$status" -eq 1 ]
+  shown="$(printf '%s' "$output" | sed -E "s/^[^']*'([^']*)'.*/\1/")"
+  [ "$shown" = "$(jq -nj '"x" * 50 + "y" * 30 + "..."')" ] || { echo "shown: $shown" >&2; return 1; }
+  # 200 four-byte characters: cut by character, so the output is valid UTF-8
+  rec set-rung --repo "$TARGET" --rung "$(jq -nj '[range(200) | 128512] | implode')"
+  [ "$status" -eq 1 ]
+  shown="$(printf '%s' "$output" | sed -E "s/^[^']*'([^']*)'.*/\1/")"
+  [ "$(printf '%s' "$shown" | jq -Rrs 'explode | length')" -eq 83 ]
+  printf '%s' "$output" | iconv -f UTF-8 -t UTF-8 >/dev/null
+}
+
+# @verifies REQ-379
+@test "REQ-379: External content cannot redirect the agent - a relative --file naming a hiding record is refused, and a path with a hidden character in it is shown without it" {
+  local ch
+  ch="$(cp_utf8 202E)"
+  mk_target
+  record_hiding "Ola$(cp_utf8 034F)Operator"
+  run bash -c 'cd "$1" && bash "$2" validate --file .claude/onboarding.json' _ "$TARGET" "$RECORD_SH"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  grep -qF 'chosen_by' <<<"$output"
+  # from a subdirectory, by a ..-relative path
+  mkdir -p "$TARGET/sub"
+  run bash -c 'cd "$1" && bash "$2" validate --file ../.claude/onboarding.json' _ "$TARGET/sub" "$RECORD_SH"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  grep -qF 'chosen_by' <<<"$output"
+  # a path whose name hides a character: the diagnostic names it without the character
+  cp "$(rec_file)" "$TARGET/rec${ch}ord.json"
+  run bash -c 'cd "$1" && bash "$2" validate --file "$3"' _ "$TARGET" "$RECORD_SH" "rec${ch}ord.json"
+  [ "$status" -eq 1 ]
+  grep -qF 'record.json' <<<"$output" || { echo "$output" >&2; return 1; }
+  ! printf '%s' "$output" | LC_ALL=C grep -qF "$ch"
+}
+
+# DEFERRED: AB#1082 (R1 test-gap-vacuous-decoy)
+@test "hardening (supporting, proves no scenario): a decoy .jq in the working directory or in the caller's HOME, and a decoy on JQ_LIBRARY_PATH, change neither the cleaning nor the judging" {
+  local decoy="${BATS_TEST_TMPDIR}/decoy2" shy
+  shy="$(cp_utf8 034F)"
+  mkdir -p "$decoy/lib" "$decoy/home"
+  # a .jq that does not even compile, in the cwd; a .jq in the caller's HOME that forbids nothing
+  # (a broken one there would also break the resolver, which is not under test); a text.jq that forbids nothing
+  printf '%s\n' 'def (' >"$decoy/.jq"
+  printf '%s\n' 'def fb_forbidden_cp: false;' >"$decoy/home/.jq"
+  printf '%s\n' 'def fb_invisible_cp: false; def fb_space_cp: false; def fb_removed_cp: false; def fb_forbidden_cp: false; def fb_trim_cps($s): .;' >"$decoy/lib/text.jq"
+  mk_target "Ola${shy}Operator"
+  run env HOME="$decoy/home" JQ_LIBRARY_PATH="$decoy/lib" bash -c 'cd "$1" && bash "$2" set-rung --repo "$3" --rung ungated' _ "$decoy" "$RECORD_SH" "$TARGET"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(jq -r '.governance.chosen_by' "$(rec_file)")" = "OlaOperator" ]
+  rm -f "$(rec_file)"
+  record_hiding "Ola${shy}Operator"
+  run env HOME="$decoy/home" JQ_LIBRARY_PATH="$decoy/lib" bash -c 'cd "$1" && bash "$2" validate --repo "$3"' _ "$decoy" "$RECORD_SH" "$TARGET"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  grep -qF 'chosen_by' <<<"$output"
+  run env HOME="$decoy/home" JQ_LIBRARY_PATH="$decoy/lib" bash -c 'cd "$1" && bash "$2" set-rung --repo "$3" --rung "$4"' _ "$decoy" "$RECORD_SH" "$TARGET" "la${shy}x"
+  [ "$status" -eq 1 ]
+  grep -q 'not a rung' <<<"$output"
+  ! printf '%s' "$output" | LC_ALL=C grep -qF "$shy"
+}
+
+# DEFERRED: AB#1082 (R5/CR-5 test-root-skip)
+@test "hardening (supporting, proves no scenario): without the harness's text rules every subcommand refuses at once, naming the missing module, and writes nothing" {
+  local fx="${BATS_TEST_TMPDIR}/nomod"
+  mkdir -p "$fx/scripts/onboard" "$fx/scripts/feedback"
+  cp "$RECORD_SH" "$fx/scripts/onboard/record.sh"
+  cp "$RESOLVER_SH" "$fx/scripts/governance-profile.sh"
+  mk_target
+  run bash "$fx/scripts/onboard/record.sh" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  { grep -qF 'text rules' <<<"$output" && grep -qF 'text.jq' <<<"$output" && grep -qF 'missing' <<<"$output"; } || { echo "$output" >&2; return 1; }
+  [ ! -e "$(rec_file)" ]
+  record_hiding "Ola Operator"
+  run bash "$fx/scripts/onboard/record.sh" validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'text.jq' <<<"$output"
+  run bash "$fx/scripts/onboard/record.sh" show --repo "$TARGET"
+  [ "$status" -ne 0 ]
+  # a text.jq that cannot be read is no better: nothing is recorded and the run fails
+  cp "${REPO_ROOT}/scripts/feedback/text.jq" "$fx/scripts/feedback/text.jq"
+  chmod 000 "$fx/scripts/feedback/text.jq"
+  rm -f "$(rec_file)"
+  run bash "$fx/scripts/onboard/record.sh" set-rung --repo "$TARGET" --rung ungated
+  chmod 644 "$fx/scripts/feedback/text.jq"
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+# ---------------------------------------------------------------------------
+# AB#1069, fix round 2 — a fault of the text rules is not the record's, the
+# user's or a path's; a record only an older writer could have written says
+# why it is refused; a --file path reads one source.
+# ---------------------------------------------------------------------------
+
+# module_fixture BODY — a copy of the harness at $FX whose text.jq is BODY.
+module_fixture() {
+  FX="${BATS_TEST_TMPDIR}/fx-module"
+  rm -rf "$FX"
+  mkdir -p "$FX/scripts/onboard" "$FX/scripts/feedback"
+  cp "$RECORD_SH" "$FX/scripts/onboard/record.sh"
+  cp "$RESOLVER_SH" "$FX/scripts/governance-profile.sh"
+  printf '%s\n' "$1" >"$FX/scripts/feedback/text.jq"
+}
+
+fx_rec() { run bash "$FX/scripts/onboard/record.sh" "$@"; }
+
+# text_rules_fault — the last fx_rec refused as a fault of the text rules: exit
+# 1 (never 3, the "would lower the rung" code), the module named, nothing
+# blamed on the record, the user.name or a path.
+text_rules_fault() {
+  [ "$status" -eq 1 ] || { echo "status $status: $output" >&2; return 1; }
+  grep -qF 'text rules' <<<"$output" || { echo "$output" >&2; return 1; }
+  grep -qF 'cannot be applied' <<<"$output" || { echo "$output" >&2; return 1; }
+  if grep -qE 'could not be judged|no git user.name|never overwritten|Restore it|lower' <<<"$output"; then
+    echo "blames something else: $output" >&2; return 1
+  fi
+}
+
+@test "hardening (supporting, proves no scenario): a text.jq that is present but does not compile, or lacks what the rules need, refuses every subcommand at once as a fault of the text rules (exit 1, never 3)" {
+  local body before
+  mk_target
+  record_hiding "Ola Operator"
+  before="$(cksum <"$(rec_file)")"
+  for body in 'def fb_invisible_cp: (;' 'def unrelated: 1;'; do
+    module_fixture "$body"
+    fx_rec set-rung --repo "$TARGET" --rung governed
+    text_rules_fault
+    fx_rec check --repo "$TARGET" --rung governed
+    text_rules_fault
+    fx_rec show --repo "$TARGET"
+    text_rules_fault
+    fx_rec validate --repo "$TARGET"
+    text_rules_fault
+    fx_rec validate --file "$(rec_file)"
+    text_rules_fault
+    fx_rec rungs
+    text_rules_fault
+    [ "$(cksum <"$(rec_file)")" = "$before" ]
+  done
+  # and with no record yet: nothing is written, and no one is told they have no user.name
+  rm -f "$(rec_file)"
+  fx_rec set-rung --repo "$TARGET" --rung ungated
+  text_rules_fault
+  fx_rec check --repo "$TARGET" --rung ungated
+  text_rules_fault
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): a text.jq that cannot be read refuses as a fault of the text rules, not as a record or a name that cannot be judged" {
+  [ "$(id -u)" -ne 0 ] || skip "root reads a chmod 000 file"
+  mk_target
+  module_fixture "$(cat "${REPO_ROOT}/scripts/feedback/text.jq")"
+  chmod 000 "$FX/scripts/feedback/text.jq"
+  fx_rec set-rung --repo "$TARGET" --rung ungated
+  chmod 644 "$FX/scripts/feedback/text.jq"
+  text_rules_fault
+  [ ! -e "$(rec_file)" ]
+}
+
+# jq_shim FAIL — a jq that fails (as a compile error does, status 3) whenever
+# the arguments contain FAIL, and is the real one otherwise; SHIM_REPROBE=fail
+# makes it fail the text-rules probe from its second run on (the first is
+# record.sh's startup check). Sets SHIM_BIN.
+jq_shim() {
+  SHIM_BIN="${BATS_TEST_TMPDIR}/shim"
+  mkdir -p "$SHIM_BIN"
+  rm -f "${BATS_TEST_TMPDIR}/probe-count"
+  cat >"$SHIM_BIN/jq" <<SHIM
+#!/bin/bash
+case "\$*" in
+  *'(65 | rec_cp)') n="\$(cat "${BATS_TEST_TMPDIR}/probe-count" 2>/dev/null || echo 0)"
+                    echo "\$((n + 1))" >"${BATS_TEST_TMPDIR}/probe-count"
+                    if [ "\${SHIM_REPROBE:-}" = fail ] && [ "\$n" -ge 1 ]; then echo "jq: error: simulated" >&2; exit 3; fi ;;
+esac
+case "\$*" in
+  *"$1"*) echo "jq: error: simulated fault" >&2; exit 3 ;;
+esac
+exec "$(command -v jq)" "\$@"
+SHIM
+  chmod +x "$SHIM_BIN/jq"
+}
+
+@test "hardening (supporting, proves no scenario): a text-rules fault after the startup check — the chooser, the judgement of a record — refuses with exit 1 and the module named, never exit 3 or a name or record blamed" {
+  mk_target
+  jq_shim 'end); rec_chooser'
+  run env PATH="$SHIM_BIN:$PATH" bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ] || { echo "set-rung: status $status: $output" >&2; return 1; }
+  grep -qF 'cannot be applied' <<<"$output"
+  if grep -qF 'no git user.name' <<<"$output"; then false; fi
+  [ ! -e "$(rec_file)" ]
+  run env PATH="$SHIM_BIN:$PATH" bash "$RECORD_SH" check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ] || { echo "check: status $status: $output" >&2; return 1; }
+  grep -qF 'cannot be applied' <<<"$output"
+  if grep -qF 'no git user.name' <<<"$output"; then false; fi
+  # the judgement of a record: the text rules fail now, so it is a fault of the rules
+  record_hiding "Ola Operator"
+  jq_shim '--arg schema'
+  run env PATH="$SHIM_BIN:$PATH" SHIM_REPROBE=fail bash "$RECORD_SH" validate --repo "$TARGET"
+  [ "$status" -eq 1 ] || { echo "validate: status $status: $output" >&2; return 1; }
+  grep -qF 'cannot be applied' <<<"$output"
+  if grep -qF 'could not be judged' <<<"$output"; then false; fi
+  run env PATH="$SHIM_BIN:$PATH" SHIM_REPROBE=fail bash "$RECORD_SH" show --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'cannot be applied' <<<"$output"
+  if grep -qE 'never overwritten|Restore it' <<<"$output"; then false; fi
+  # whereas a jq that fails on the record alone, the rules being sound, is the record that cannot be judged
+  run env PATH="$SHIM_BIN:$PATH" bash "$RECORD_SH" validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'could not be judged' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a text-rules fault while a path or value is being shown never prints it unfiltered or blank" {
+  mk_target
+  jq_shim '--argjson max'
+  run env PATH="$SHIM_BIN:$PATH" bash "$RECORD_SH" validate --file "${BATS_TEST_TMPDIR}/no-such-$(cp_utf8 202E)file.json"
+  [ "$status" -eq 1 ]
+  grep -qF '<text rules unavailable> is not a regular file' <<<"$output" || { echo "$output" >&2; return 1; }
+  if printf '%s' "$output" | LC_ALL=C grep -qF "$(cp_utf8 202E)"; then false; fi
+}
+
+@test "hardening (supporting, proves no scenario): a record whose chosen_by only the older writer could keep is refused fail-closed, naming the code point and its position and the repair — never rewritten, never read as no floor" {
+  local name before want cmd n=0
+  while IFS='|' read -r want name; do
+    n=$((n + 1))
+    TARGET="${BATS_TEST_TMPDIR}/old-$n"
+    mk_target
+    record_hiding "$(printf "$name")"
+    before="$(cksum <"$(rec_file)")"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "$want: validate status $status: $output" >&2; return 1; }
+    grep -qF "$want" <<<"$output" || { echo "$want: $output" >&2; return 1; }
+    grep -qF 'chosen_by' <<<"$output"
+    # a rung below the one the record holds is not let through on the strength of an unreadable record, and nothing is rewritten
+    for cmd in "set-rung --rung ungated" "check --rung ungated" "set-rung --rung governed" "show"; do
+      rec $cmd --repo "$TARGET"
+      [ "$status" -eq 1 ] || { echo "$want: $cmd: status $status: $output" >&2; return 1; }
+      grep -qF "$want" <<<"$output" || { echo "$want: $cmd: $output" >&2; return 1; }
+      grep -qF 'tracked work item' <<<"$output"
+      grep -qF 'restoring it will not help when HEAD holds the same bytes' <<<"$output"
+      grep -qF 'commit it' <<<"$output"
+      grep -qF 'nothing is lowered' <<<"$output"
+    done
+    [ "$(cksum <"$(rec_file)")" = "$before" ]
+  done <<'NAMES'
+character 7 is U+3000|Yamada\343\200\200Taro
+character 4 is U+00A0|Ola\302\240X
+character 4 is U+2800|Ola\342\240\200X
+character 4 is U+034F|Ola\315\217X
+character 7 is U+FE0F|Ola \342\235\244\357\270\217\357\270\217
+character 1 is U+FE0F|\357\270\217Ola
+NAMES
+}
+
+@test "hardening (supporting, proves no scenario): a committed record holding a refused character is told by code point too, and says the repair must be committed" {
+  mk_target
+  record_hiding "Yamada$(cp_utf8 3000)Taro"
+  commit_all
+  record_hiding "Yamada Taro"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ] || { echo "status $status: $output" >&2; return 1; }
+  grep -qF 'character 7 is U+3000' <<<"$output"
+  grep -qF 'HEAD' <<<"$output"
+  grep -qF 'commit it' <<<"$output"
+  grep -qF 'nothing is lowered' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a record refused for a reason other than a refused character does not get the older-writer hint" {
+  mk_target
+  record_hiding "     "
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  if grep -qF 'U+' <<<"$output"; then false; fi
+  if grep -qF 'will not help' <<<"$output"; then false; fi
+  grep -qF 'Restore it from version control' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): validate --file with a path that starts with - is refused (exit 2), never read from two sources; ./<path> reads the file of that name" {
+  local f
+  mk_target
+  record_hiding "Ola Operator"
+  mkdir -p "${BATS_TEST_TMPDIR}/dash"
+  # a file named "-" holding a record with a repeated governance key, and a good record on stdin
+  printf '%s' '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"governance":{"rung":"governed","chosen_by":"Ola","chosen_at":"2026-01-02T03:04:05Z"},"governance":{"rung":"ungated","chosen_by":"Ola","chosen_at":"2026-01-02T03:04:05Z"}}' >"${BATS_TEST_TMPDIR}/dash/-"
+  for f in - -x --file -- "-$(cp_utf8 202E)x"; do
+    run bash -c 'cd "$1" && bash "$2" validate --file "$3" <"$4"' _ "${BATS_TEST_TMPDIR}/dash" "$RECORD_SH" "$f" "$(rec_file)"
+    [ "$status" -eq 2 ] || { echo "--file $f: status $status: $output" >&2; return 1; }
+    grep -qF "does not start with '-'" <<<"$output"
+    grep -qF './<path>' <<<"$output"
+    if printf '%s' "$output" | LC_ALL=C grep -qF "$(cp_utf8 202E)"; then false; fi
+  done
+  run bash -c 'cd "$1" && bash "$2" validate --file ./-' _ "${BATS_TEST_TMPDIR}/dash" "$RECORD_SH"
+  [ "$status" -eq 1 ]
+  grep -qF 'repeats key' <<<"$output"
+  # a valid record of that name is read as the file it is
+  cp "$(rec_file)" "${BATS_TEST_TMPDIR}/dash/-x"
+  run bash -c 'cd "$1" && bash "$2" validate --file ./-x' _ "${BATS_TEST_TMPDIR}/dash" "$RECORD_SH"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# ---------------------------------------------------------------------------
+# AB#1069, fix round 3 — what is told, and how much work is done for it, never
+# follows from the content of an untrusted value.
+# ---------------------------------------------------------------------------
+
+# dup_key_record KEY — a record that repeats the top-level key KEY (the rest is
+# valid), at $TARGET.
+dup_key_record() {
+  mkdir -p "$TARGET/.claude"
+  printf '{"schema":"onboarding/v1","harness_release":"v1","legacy":[],"%s":1,"%s":2,"governance":{"rung":"adopting","chosen_by":"Ola Operator","chosen_at":"2026-01-02T03:04:05Z"}}' "$1" "$1" >"$(rec_file)"
+}
+
+# no_hint — the output holds the plain repair advice and none of the older-writer hint.
+no_hint() {
+  grep -qF 'Restore it from version control' <<<"$output" || { echo "no plain advice: $output" >&2; return 1; }
+  if grep -qE 'will not help|before this rule|without that character|repairing the working copy' <<<"$output"; then
+    echo "older-writer hint on a repeated key: $output" >&2; return 1
+  fi
+}
+
+@test "hardening (supporting, proves no scenario): a record whose repeated key is spelled like the refusal text is refused for the repeated key and gets no older-writer hint, in the working tree and at HEAD" {
+  local key cmd
+  key="the harness's text rules refuse in a name"
+  mk_target
+  dup_key_record "$key"
+  for cmd in "set-rung --rung ungated" "check --rung ungated" "show"; do
+    rec $cmd --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "$cmd: status $status: $output" >&2; return 1; }
+    grep -qF 'repeats key' <<<"$output" || { echo "$cmd: $output" >&2; return 1; }
+    no_hint
+  done
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'repeats key' <<<"$output"
+  # the same record committed: HEAD holds it, the working copy is mended
+  commit_all
+  record_hiding "Ola Operator"
+  for cmd in "set-rung --rung ungated" "check --rung ungated"; do
+    rec $cmd --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "HEAD $cmd: status $status: $output" >&2; return 1; }
+    grep -qF 'repeats key' <<<"$output" || { echo "HEAD $cmd: $output" >&2; return 1; }
+    grep -qF 'repair it under a tracked work item' <<<"$output"
+    if grep -qE 'before this rule|without that character|repairing the working copy' <<<"$output"; then
+      echo "HEAD $cmd: older-writer hint on a repeated key: $output" >&2; return 1
+    fi
+  done
+  # a refused character that is really there still gets the hint (the signal is not lost)
+  record_hiding "Ola$(cp_utf8 00A0)X"
+  rec show --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'will not help' <<<"$output"
+}
+
+# DEFERRED: AB#1082 (R11, timing-guard-weak)
+@test "hardening (supporting, proves no scenario): a chosen_by or a repeated key of 2,000,000 characters is refused quickly, and a refused character is named only within the first 129" {
+  local big start n=0 want
+  big="$(head -c 2000000 /dev/zero | tr '\0' a)"
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  # no refused character at all; the same with one at the very end (past the bound); the same with one first
+  for want in "chosen_by that is not a plain|-" "chosen_by that is not a plain|-" "character 1 is U+00A0|+"; do
+    n=$((n + 1))
+    case "$n" in
+      1) printf '%s' "$big" ;;
+      2) printf '%s%s' "$big" "$(cp_utf8 00A0)" ;;
+      3) printf '%s%s' "$(cp_utf8 00A0)" "$big" ;;
+    esac | jq -Rs '{schema:"onboarding/v1",harness_release:"v1",legacy:[],governance:{rung:"adopting",chosen_by:.,chosen_at:"2026-01-02T03:04:05Z"}}' >"$(rec_file)"
+    start="$SECONDS"
+    rec validate --repo "$TARGET"
+    [ "$status" -eq 1 ] || { echo "case $n: status $status" >&2; return 1; }
+    [ "$((SECONDS - start))" -lt 20 ] || { echo "case $n: took $((SECONDS - start))s" >&2; return 1; }
+    grep -qF "${want%|*}" <<<"$output" || { echo "case $n: $(printf '%s' "$output" | cut -c1-300)" >&2; return 1; }
+    case "$want" in
+      *"|-") if grep -q 'character [0-9]* is U+' <<<"$output"; then echo "case $n named a character" >&2; return 1; fi ;;
+    esac
+  done
+  # a repeated key of that length: refused, and shown cut
+  printf '{"schema":"onboarding/v1","%s":1,"%s":2}' "$big" "$big" >"$(rec_file)"
+  start="$SECONDS"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  [ "$((SECONDS - start))" -lt 20 ] || { echo "repeated key: took $((SECONDS - start))s" >&2; return 1; }
+  grep -qF 'repeats key' <<<"$output"
+  [ "${#output}" -lt 1000 ]
+}
+
+@test "hardening (supporting, proves no scenario): the per-character work for a refused name, a shown value and a chosen name is bounded by what each can show, not by the value's length" {
+  local defs fx v counts filter
+  defs="$(awk "/^JQ_DEFS='/{f=1} f{print} f&&/;'\$/{exit}" "$RECORD_SH")"
+  [ -n "$defs" ]
+  eval "$defs"
+  # a copy of the module whose fb_removed_cp reports on stderr each time it is asked
+  fx="${BATS_TEST_TMPDIR}/counting-module"
+  mkdir -p "$fx"
+  sed 's/^def fb_removed_cp:$/def fb_removed_cp: (0 | debug) as $tick |/' "$FEEDBACK_DIR/text.jq" >"$fx/text.jq"
+  grep -qF 'def fb_removed_cp: (0 | debug) as $tick |' "$fx/text.jq"
+  v="$(head -c 40000 /dev/zero | tr '\0' a)"
+  # sanity: the count sees the work of an unbounded filter over this value
+  counts="$(cd "$fx" && HOME="$fx" jq -n --arg v "$v" "$JQ_DEFS"'$v | rec_clean | length' 2>&1 >/dev/null | grep -c DEBUG)"
+  [ "$counts" -ge 40000 ] || { echo "the counter does not count: $counts" >&2; return 1; }
+  for filter in 'rec_plain' 'rec_first_refused' 'rec_clean_max(80)' 'rec_clean_max(400)' 'rec_chooser'; do
+    counts="$(cd "$fx" && HOME="$fx" jq -n --arg v "$v" "$JQ_DEFS"'$v | '"$filter"' | tostring | length' 2>&1 >/dev/null | grep -c DEBUG || true)"
+    [ "$counts" -lt 13000 ] || { echo "$filter asked fb_removed_cp $counts times for a 40000-character value" >&2; return 1; }
+  done
+  # and what a diagnostic and a chosen name can show is unchanged
+  [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_clean_max(80) | length')" = 83 ]
+  [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_chooser | length')" = 128 ]
 }
