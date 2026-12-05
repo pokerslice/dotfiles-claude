@@ -2882,6 +2882,19 @@ gate_fixture() {
   grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
 }
 
+@test "hardening (supporting, proves no scenario): an alias in the caller's BASH_ENV that stands in for env and answers the gate's verdict itself is removed - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s\n' 'shopt -s expand_aliases' \
+    'alias env='"'"'echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; true'"'"'' \
+    >"${BATS_TEST_TMPDIR}/be-alias.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-alias.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
 @test "hardening (supporting, proves no scenario): a hook_log_event_checked the caller exported is not the evidence writer - the record's entry is in the gate's log, written by the gate's own library" {
   spec_log_needed
   mk_target
