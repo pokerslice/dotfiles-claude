@@ -62,7 +62,7 @@
 #     a tracked work item editing the self-protected gate.json under review
 #     (docs/governance-profile.md § Demotion and promotion), never an answer to
 #     an onboarding question.
-#     DEFERRED: AB#1055 (CR-23/SR-18 deleted-record-launders-lowering) — an
+#     DEFERRED: AB#1084 (CR-23/SR-18 deleted-record-launders-lowering) — an
 #     orphan or detached HEAD carrying the work-tree changes lowers the floor
 #     with only the marker in the way.
 #   * A DEFAULT IS NOT A CHOICE, BUT IT IS WHAT IS ENFORCED. A gated gate.json
@@ -82,10 +82,27 @@
 #     `id`; the one-writer `runner` rule; and its only bootstrap — writes made
 #     while no gate.json exists at all. Stricter than the edit gate, a marker
 #     that is a symlink is refused, and CLAUDE_GATE_OVERRIDE is not honoured.
-#     Every record written is logged to the gate's evidence log
-#     (hook_log_event).
-#     DEFERRED: AB#1055 (R29/CR-26 evidence-log-claim-overstated) — that log
-#     write is best-effort, after the rename.
+# DEFERRED: AB#1084 (R2, R15, SR-9, CR-5)
+#     Unless the scrub below is defeated, every record written is logged to the
+#     gate's evidence log (hook_log_event_checked), BEFORE the rename: the
+#     entry is written and read back, and a log that cannot take it means no
+#     record. The gate is run
+#     with --verdict and only its explicit `VERDICT:` line is read — `allow`
+#     is allowed, `deny protected-no-marker` is "no marker", and anything else
+#     (a fault, no line, a line outside its vocabulary) is "could not be asked"
+#     and a refusal; the gate's OWN process runs under `env -i` with an
+#     allowlist (gate_env), so nothing the caller exported steers the gate.
+#     This script's own shell — the one that starts the gate, reads its verdict
+#     and writes the evidence — is the caller's: before its first ordinary
+#     command it switches tracing off, clears the DEBUG, RETURN, ERR and CHLD
+#     traps, and drops every function and alias it inherited (exported or
+#     defined in BASH_ENV), and refuses — "nothing was done" — when a function
+#     cannot be dropped (a readonly one). That is complete for exported
+#     functions and for functions and aliases a BASH_ENV merely defines; a
+#     BASH_ENV, or the caller's variables and options, can defeat it, which
+#     stays inside the declared trust (like any script a runner calls), and a
+#     caller who defeats it can also leave no evidence entry. The scrub, below,
+#     says exactly what is and is not covered.
 #     This is a PROCESS GUARD, NOT A BOUNDARY: this script
 #     runs through Bash, where writing the marker is neither gated nor logged,
 #     so whoever runs it can satisfy the guard. It keeps a careful agent on the
@@ -95,7 +112,7 @@
 #     gate.json versions; what it cannot restore is a floor that only a record
 #     deleted and committed away used to hold. That takes a commit; whether it
 #     was reviewed is not something this script can see.
-#     DEFERRED: AB#1055 (R31 unborn-head-floor) — an unborn HEAD (a fresh
+#     DEFERRED: AB#1084 (R31 unborn-head-floor) — an unborn HEAD (a fresh
 #     orphan branch included) has no committed floor at all.
 #   * `chosen_by` is the target repository's git user.name, stripped of
 #     invisible characters and trimmed. With none left the choice is refused.
@@ -165,6 +182,82 @@
 # does not hold the rung yet, the edit gate refusing the write, a held lock);
 # 2 usage; 3 refused: the choice would
 # lower the rung.
+# The shell this script runs in is its caller's: a function the caller exported
+# (BASH_FUNC_*) or defined in BASH_ENV, or an alias, would replace a command
+# this script — and the edit gate's library it sources — calls by name, among
+# them the ones that start the gate, read its verdict and write the evidence
+# entry. The scrub below drops them, in this order:
+#   1. POSIX mode, entered by the one assignment no function can stand in for
+#      (POSIXLY_CORRECT=y), finds the SPECIAL builtins before any function, so
+#      `\set`, `\trap`, `\unset` and `\exit` below are the shell's own whatever
+#      the caller defined. Posix mode is checked (SHELLOPTS) before it is relied
+#      on; when it was not entered, the shell ends there with nothing done, by
+#      an expansion (${var:?}) rather than a command (readonly variables of the
+#      caller's can defeat that check, below).
+#   2. Tracing and the traps that run between commands are switched off FIRST
+#      (`\set +xv`; DEBUG, RETURN, ERR and CHLD cleared), so that no trace and
+#      no trap runs between the commands that follow. A DEBUG trap runs before the command
+#      that clears it, so it can still define a function there; step 3 drops
+#      what it defined.
+#   3. The one function name the rest of the scrub needs is dropped:
+#      `builtin`. A `builtin` that cannot be dropped (readonly) ends the shell
+#      — a refusal, nothing done. Posix mode is then left again (it is not the
+#      mode this script is written for; `unset POSIXLY_CORRECT` leaves it on
+#      /bin/bash 3.2.57 and bash 5.3 alike, and the tests run on both).
+#      Aliases are live in posix mode, so each command word from `\unset` to
+#      the aliases' removal is backslash-escaped (an alias is never expanded
+#      for it); only the `case` word before them could still be one, and an
+#      alias on it is the caller's own code running before the scrub (below).
+#   4. Every command from here on that could be a function — read, unset,
+#      declare, unalias — is called as `builtin <name>`, aliases are removed
+#      (and leaving posix mode turns their expansion off again), and every
+#      function still defined is unset, one by one. Nothing runs after a
+#      failed `unset -f` (no `|| true`, which a readonly `true` would answer):
+#      a function that cannot be dropped is never called, only found by 5.
+#   5. What is left is CHECKED, not assumed: a function that survived (a
+#      `readonly -f` one, which `unset -f` cannot remove) is a refusal, with
+#      nothing done and nothing written.
+# What this holds, and what it does not. It is complete for functions the
+# caller exported (BASH_FUNC_*) and for functions and aliases a BASH_ENV merely
+# defines — a DEBUG trap that defines one, too, up to the command that clears
+# it: none of them is run, and a readonly one makes this script refuse. It is
+# NOT a boundary against a caller who controls this shell's startup, variables
+# or options: a BASH_ENV, or the caller's shell variables and options, can
+# defeat it. The means shown are `enable -n unset` (a disabled special
+# builtin, so a function stands in for `\unset`); `shopt -s extdebug` turned on
+# from a DEBUG trap that then returns non-zero, which skips the scrub's own
+# commands; `readonly POSIXLY_CORRECT` with `readonly _scrub_ok`, which lets
+# the posix check pass without posix mode; and an exported SHELLOPTS=xtrace
+# with a PS4 that runs commands (bash 5.3's `${ cmd; }` runs in this shell),
+# which run until `\set +xv` has switched tracing off. A signal trap other than
+# the CHLD one cleared above is not stopped either (not shown: a signal the
+# caller delivers runs it). What a BASH_ENV, an alias, a trap or a PS4 ran
+# before the commands that clear them is the caller's own code running before
+# the scrub. That stays inside the declared trust — a caller who controls this
+# shell controls this script (gate_env bounds only the gate's own process) —
+# and a caller who defeats the scrub can also leave no evidence entry. The
+# posix round trip leaves two things as they are, and neither is claimed away:
+# bash 5 leaves inherit_errexit on after it, and a caller's POSIXLY_CORRECT is
+# not passed on to the children.
+# DEFERRED: AB#1084 (R10, R11, R12, R16, R17)
+POSIXLY_CORRECT=y
+case ":${SHELLOPTS-}:" in *:posix:*) _scrub_ok=1;; *) _scrub_ok=;; esac
+_scrub_ok=${_scrub_ok:?record.sh: could not enter the shell mode its scrub needs — nothing was done}
+\set +xv
+\trap - DEBUG RETURN ERR CHLD
+\unset -f builtin || \exit 1
+\builtin unalias -a 2>/dev/null
+builtin unset POSIXLY_CORRECT
+while IFS= builtin read -r _inherited_fn; do
+  builtin unset -f -- "${_inherited_fn#declare -f* }" 2>/dev/null
+done < <(builtin declare -F)
+builtin unset _inherited_fn _scrub_ok
+case "$(builtin declare -F)" in
+  "") ;;
+  *) builtin echo "record.sh: a shell function inherited from the caller could not be dropped — nothing was done" >&2
+     builtin exit 1;;
+esac
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -359,10 +452,15 @@ san() { clean "$1" 80; }
 # release or another repo's user. (Configuration injected through the
 # environment is NOT removed — a sandbox may depend on it — which is one more
 # reason chosen_by is a label.)
+# The names are ONE list (GIT_REPO_VARS); gate_env's allowlist leaves out every
+# GIT_* variable, these included, so what the two let git see cannot drift.
+GIT_REPO_VARS=(GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+               GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE)
 _git_clean() {
-  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
-      -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE \
-      git "$@"
+  local -a unset_args=()
+  local v
+  for v in "${GIT_REPO_VARS[@]}"; do unset_args+=(-u "$v"); done
+  env "${unset_args[@]}" git "$@"
 }
 
 # harness_release — the release of the harness this script ships in; `unknown`
@@ -375,20 +473,18 @@ harness_release() {
   printf '%s' "$v"
 }
 
-# need_hook_lib — the edit gate's helper library, sourced once (its own name
-# matching, and its evidence log). A missing or broken library is a refusal:
-# without it the edit gate itself cannot judge anything, and fails open.
-# DEFERRED: AB#1055 (R37/CR-36 dead-hook-requirement)
+# need_hook_lib — the edit gate's helper library, sourced here, for its
+# evidence log: a record is written only once its entry is in it. Always
+# sourced, never taken as already loaded: a hook_log_event_checked that was
+# already defined is not the gate's own. A missing or broken library is a
+# refusal — without it the record has no evidence, and the edit gate itself
+# cannot judge anything.
 need_hook_lib() {
-  if ! declare -F hook_maybe_same_name >/dev/null 2>&1; then
-    [ -f "$HOOK_LIB" ] || refuse "the edit gate's library ($(clean "$HOOK_LIB")) is missing — nothing can be judged as the edit gate judges it"
-    # shellcheck source=/dev/null
-    . "$HOOK_LIB" || refuse "the edit gate's library ($(clean "$HOOK_LIB")) cannot be loaded"
-  fi
-  local fn
-  for fn in hook_maybe_same_name hook_log_event; do
-    declare -F "$fn" >/dev/null 2>&1 || refuse "the edit gate's library ($(clean "$HOOK_LIB")) has no $fn"
-  done
+  [ -f "$HOOK_LIB" ] || refuse "the edit gate's library ($(clean "$HOOK_LIB")) is missing — nothing can be judged as the edit gate judges it"
+  # shellcheck source=/dev/null
+  . "$HOOK_LIB" || refuse "the edit gate's library ($(clean "$HOOK_LIB")) cannot be loaded"
+  declare -F hook_log_event_checked >/dev/null 2>&1 \
+    || refuse "the edit gate's library ($(clean "$HOOK_LIB")) has no hook_log_event_checked"
 }
 
 # scratch_dir — a private scratch directory (created on first use, removed on
@@ -570,19 +666,27 @@ record_verdict() {
 }
 
 # gate_env <home> <command> [args...] — run a command in exactly the
-# environment the edit gate is run in: no variable that points git at another
-# repository, no CLAUDE_GATE_OVERRIDE (the record has no override; the marker
-# is the only grant), HOME = <home>. CLAUDE_CONFIG_DIR and XDG_CONFIG_HOME keep
-# the values the real HOME gives them, so git's global configuration is the
-# same whichever HOME the gate logs under.
-# DEFERRED: AB#1055 (SR-17 gate-subprocess-env-steerable) — the rest of the
-# environment (GIT_CEILING_DIRECTORIES, BASH_ENV, BASH_FUNC_*) is inherited.
+# environment the edit gate is run in: `env -i` plus an ALLOWLIST, so nothing
+# the caller exported steers the gate's process — not the variables that point git at
+# another repository (GIT_REPO_VARS, and every other GIT_*), not
+# GIT_CEILING_DIRECTORIES, not BASH_ENV or BASH_FUNC_* (code run in the gate's
+# own shell before its first line), not CLAUDE_GATE_OVERRIDE (the record has no
+# override; the marker is the only grant). What is let through is what the gate
+# and git need to do their work: PATH, TMPDIR, the locale, and who is acting
+# (RUNNER_ID, CLAUDE_SESSION_ID — the one-writer rule reads them). HOME is
+# <home>; CLAUDE_CONFIG_DIR and XDG_CONFIG_HOME keep the values the real HOME
+# gives them, so git's global configuration is the same whichever HOME the gate
+# logs under. PATH is the caller's: this script finds jq and git by it too.
+GATE_ENV_KEEP=(PATH TMPDIR LANG LANGUAGE RUNNER_ID CLAUDE_SESSION_ID)
 REAL_HOME="${HOME:-/nonexistent}"
+# DEFERRED: AB#1084 (R5, CR-1)
 gate_env() {
-  local home="$1"; shift
-  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
-      -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE \
-      -u CLAUDE_GATE_OVERRIDE HOME="$home" \
+  local home="$1" v; shift
+  local -a keep=()
+  for v in "${GATE_ENV_KEEP[@]}" $(compgen -v LC_ || true); do
+    if [ -n "${!v+x}" ]; then keep+=("$v=${!v}"); fi
+  done
+  env -i ${keep[@]+"${keep[@]}"} HOME="$home" \
       CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$REAL_HOME/.claude}" \
       XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$REAL_HOME/.config}" \
       "$@"
@@ -599,80 +703,111 @@ dry_home() {
   scratch_dir
   DRY_HOME="$scratch/home"
   mkdir -p "$DRY_HOME" || refuse "cannot create a scratch HOME in $(clean "$scratch") — nothing was judged"
-  # DEFERRED: AB#1055 (R34/CR-33 dry-home-include-divergence)
+  # DEFERRED: AB#1084 (R34/CR-33 dry-home-include-divergence)
   if [ -e "$REAL_HOME/.gitconfig" ]; then
     ln -s "$REAL_HOME/.gitconfig" "$DRY_HOME/.gitconfig" \
       || refuse "cannot link the global git configuration into a scratch HOME — nothing was judged"
   fi
 }
 
-# gate_preconditions <toplevel> <home> — has this script itself established
-# what the edit gate needs to judge a write of <toplevel>/.claude/onboarding.json?
-# The gate ALLOWS (exit 0) on its own faults: jq missing, a toplevel git cannot
-# find, a gate.json it cannot parse. So an exit 0 counts as "allowed" only once
-# all three are known to hold, in the environment the gate runs in; otherwise
-# the gate cannot be asked (gate_why says why; return 1).
+# gate_preconditions <toplevel> <home> — the ONE thing the edit gate's own
+# verdict cannot tell this script: whether the toplevel it judged by is the
+# repository this script means. The gate finds the toplevel of the record's
+# directory with git; where git, in the gate's environment, names another one
+# (or none), the gate judges another repository's declaration — and says
+# DEFERRED: AB#1084 (R19, R21, CR-6, CR-9, CR-11, CR-12, CR-13)
+# "allow", truthfully, about a path that is not this one. So, in the
+# environment the gate runs in (gate_env, <home>), git must name <toplevel>.
+# Everything else the gate can fail on (jq missing, a gate.json it cannot
+# parse, a path it cannot resolve) it reports itself, as a `fault` verdict:
+# this script keeps no copy of those conditions (they drifted: AB#1055).
 gate_preconditions() {
-  local top="$1" home="$2" d t tphys="" g="$1/.claude/gate.json"
-  if ! command -v jq >/dev/null 2>&1; then
-    gate_why="jq is not on PATH, and without it the edit gate allows every write"; return 1
-  fi
+  local top="$1" home="$2" d t tphys=""
   # The gate looks the toplevel up from the record's directory (its parent,
   # while .claude does not exist yet).
   d="$top/.claude"; [ -d "$d" ] || d="$top"
   t="$(cd -P "$d" 2>/dev/null && gate_env "$home" git rev-parse --show-toplevel 2>/dev/null)" || t=""
   if [ -n "$t" ]; then tphys="$(cd "$t" 2>/dev/null && pwd -P)" || tphys=""; fi
-  # DEFERRED: AB#1055 (R36 toplevel-precondition-not-pinned)
   if [ "$tphys" != "$top" ]; then
-    gate_why="in the edit gate's environment git does not name $(clean "$top") as the toplevel of $(clean "$d") (it answers '$(san "$t")'), and where the gate finds no toplevel or another one it allows every write"
+    gate_why="in the edit gate's environment git does not name $(clean "$top") as the toplevel of $(clean "$d") (it answers '$(san "$t")'), and where the gate finds no toplevel or another one it judges another repository's declaration"
     return 1
-  fi
-  # DEFERRED: AB#1055 (CR-31 gate-fault-reads-as-allow)
-  if [ -e "$g" ] || [ -L "$g" ]; then
-    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
-    if [ -L "$g" ] || [ ! -f "$g" ] \
-       || ! jq -e 'type == "object" and ((.protected // []) | type == "array")' "$g" >/dev/null 2>&1; then
-      gate_why="$(clean "$g") is not a JSON object with a protected list, and the edit gate allows every write it cannot parse"
-      return 1
-    fi
   fi
   return 0
 }
 
-# edit_gate_verdict <toplevel> <log-home> <tool> — would the edit gate let an
-# edit tool write <toplevel>/.claude/onboarding.json now? The gate itself is
-# run, as Claude Code runs it, on a would-be Write of the record. Its answer is
-# read strictly:
-#   0 allowed — only after gate_preconditions has established that an exit 0
-#     is the gate's judgement and not one of its faults;
-#   1 refused — exit 2 WITH the gate's own `BLOCKED:` line, which is put in
-#     gate_why (a deny is the only exit 2 that carries one);
-#   2 it could not be asked — anything else: the gate or its library missing,
-#     a precondition not met, an exit 2 with no `BLOCKED:` line (bash exits 2
-#     on a syntax error too, and a crash is not a refusal), any other exit.
+# edit_gate_verdict <toplevel> <log-home> <tool> [<precondition-home>] — would
+# the edit gate let an edit tool write <toplevel>/.claude/onboarding.json now?
+# The gate itself is run, as Claude Code runs it, on a would-be Write of the
+# record, with --verdict: its LAST stderr line is then one closed-vocabulary
+# `VERDICT: allow|deny|fault <reason>`, and that line — not the exit code, which
+# is 0 both for "allowed" and for "failed open" — is what is read, strictly:
+#   0 allowed — `allow` with a reason that is a judgement of this path: no-gate
+#     (the bootstrap: no gate.json exists at all), not-protected or marker-ok;
+#   1 refused for want of the marker — `deny protected-no-marker`, the gate's
+#     own `BLOCKED:` line in gate_why;
+#   3 refused for another reason — any other `deny` (another runner holds the
+#     workspace, a name that cannot be judged, ...): the gate's own `BLOCKED:`
+#     line in gate_why, and no advice about a marker, which would misname it;
+#   2 it could not be asked — everything else: a `fault`, an `allow` that is not
+#     a judgement of this path, no verdict line or more than one, a line outside
+#     the vocabulary, an exit code that disagrees with the line, the gate or its
+#     library missing, the toplevel precondition not met.
 # <log-home> is the HOME the gate logs under: the real one for a real write (a
-# refusal is evidence), DRY_HOME for a dry run.
+# refusal is evidence), DRY_HOME for a dry run. <precondition-home> is the HOME
+# the toplevel precondition is judged under (default <log-home>).
 gate_why=""
 edit_gate_verdict() {
-  local top="$1" home="$2" tool="$3" input out rc=0 blocked
+  local top="$1" home="$2" tool="$3" phome="${4:-$2}" input out rc=0 blocked line n kind reason
   gate_why=""
   if [ ! -f "$EDIT_GATE" ] || [ ! -f "$HOOK_LIB" ]; then
     gate_why="the edit gate ($(clean "$EDIT_GATE")) or its library is missing"; return 2
   fi
-  gate_preconditions "$top" "$home" || return 2
-  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
+  gate_preconditions "$top" "$phome" || return 2
   input="$(jq -nc --arg f "$top/$RECORD_REL" --arg t "$tool" '{tool_name: $t, tool_input: {file_path: $f}}')"
-  out="$(cd "$top" && printf '%s' "$input" | gate_env "$home" bash "$EDIT_GATE" 2>&1 >/dev/null)" || rc=$?
-  case "$rc" in
-    0) return 0 ;;
-    2) blocked="$(printf '%s\n' "$out" | sed -n 's/^BLOCKED: //p' | sed -n '1p')"
-       if [ -z "$blocked" ]; then
-         gate_why="the edit gate exited 2 without its BLOCKED: line — a crash, not a refusal ($(san "$(printf '%s\n' "$out" | sed -n '1p')"))"
-         return 2
+  out="$(cd "$top" && printf '%s' "$input" | gate_env "$home" bash --noprofile --norc "$EDIT_GATE" --verdict 2>&1 >/dev/null)" || rc=$?
+  n="$(printf '%s\n' "$out" | grep -c '^VERDICT: ' || true)"
+  line="$(printf '%s\n' "$out" | tail -n 1)"
+  kind=""; reason=""
+  if [ "$n" = 1 ] && [[ "$line" =~ ^VERDICT:\ (allow|deny|fault)\ ([a-z]+(-[a-z]+)*)$ ]]; then
+    kind="${BASH_REMATCH[1]}"; reason="${BASH_REMATCH[2]}"
+  fi
+  case "$kind:$reason" in
+    allow:no-path|allow:no-gate|allow:not-protected|allow:marker-ok|allow:outside-project|allow:override) ;;
+    deny:protected-no-marker|deny:unjudged-name|deny:workspace-held|deny:unresolvable-path|deny:path-too-long|deny:override-authorization|deny:marker-write|deny:no-jq-gated|deny:no-jq-path-bound|deny:no-jq-undecodable-path) ;;
+    fault:no-jq|fault:path-unresolved|fault:no-toplevel|fault:bad-gate-json) ;;
+    *) gate_why="the edit gate gave no usable verdict (exit $rc; it must end with exactly one 'VERDICT:' line of its closed vocabulary, and it ended with '$(san "$line")')"
+       # An exit 2 is what a deny looks like, and what bash exits with on a
+       # syntax error: with neither verdict nor BLOCKED line it is a crash.
+       if [ "$rc" -eq 2 ] && ! printf '%s\n' "$out" | grep -q '^BLOCKED: '; then
+         gate_why="the edit gate exited 2 without its BLOCKED: line and without a verdict — a crash, not a refusal ($(san "$line"))"
        fi
-       gate_why="$(clean "$blocked" 400)"
-       return 1 ;;
-    *) gate_why="the edit gate failed (exit $rc)"; return 2 ;;
+       return 2 ;;
+  esac
+  case "$kind:$rc" in
+    allow:0|fault:0|deny:2) ;;
+    *) gate_why="the edit gate's exit code ($rc) disagrees with its verdict ($kind $reason)"; return 2 ;;
+  esac
+  blocked="$(printf '%s\n' "$out" | sed -n 's/^BLOCKED: //p' | sed -n '1p')"
+  case "$kind" in
+    allow)
+      case "$reason" in
+        no-gate|not-protected|marker-ok) return 0 ;;
+      esac
+      gate_why="the edit gate allowed on grounds that are not a judgement of the record's path ($reason)"
+      return 2 ;;
+    deny)
+      if [ -n "$blocked" ]; then gate_why="$(clean "$blocked" 400)"
+      else gate_why="the edit gate denied the write ($reason) and gave no reason"; fi
+      [ "$reason" = protected-no-marker ] && return 1
+      return 3 ;;
+    *)
+      case "$reason" in
+        no-jq) gate_why="jq is not on PATH in the edit gate's environment, and without it the edit gate cannot read a project's declaration, so it did not judge the record's path" ;;
+        no-toplevel) gate_why="the edit gate found no git toplevel for the record, and where it finds none it allows every write" ;;
+        bad-gate-json) gate_why="the edit gate cannot read .claude/gate.json as a JSON object with a protected list, and it allows every write it cannot parse" ;;
+        *) gate_why="the edit gate could not judge the record's path ($reason) and allowed it by failing open" ;;
+      esac
+      return 2 ;;
   esac
 }
 
@@ -768,7 +903,7 @@ read_record() {
 # (no protected path), whatever its `governance` key says: the edit gate is
 # off, so `ungated`, R0 — the record never names a rung the edit gate does not
 # enforce, and a true `ungated` is not mistaken for a lowering.
-# DEFERRED: AB#1055 (SR-19 ungated-governance-floor) — "gated" is the
+# DEFERRED: AB#1084 (SR-19 ungated-governance-floor) — "gated" is the
 # resolver's (any non-empty protected array), not the edit gate's (at least one
 # non-empty string glob).
 gate_posture() {
@@ -859,7 +994,7 @@ match_entries() {
   local tree="$1" out line
   shift
   MATCHES=()
-  # DEFERRED: AB#1055 (SR-23/CR-30 head-name-fold-undermatch)
+  # DEFERRED: AB#1084 (SR-23/CR-30 head-name-fold-undermatch)
   # ascii_downcase folds A-Z only; a name git prints that is not UTF-8 reaches
   # jq with replacement characters, which no ASCII name matches.
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
@@ -915,7 +1050,7 @@ read_head() {
     meta="${m#*"$TAB"}"
     case "$meta" in
       "040000 tree "*) trees+=("${meta##* }") ;;
-      # DEFERRED: AB#1055 (CR-35 head-name-case-collision)
+      # DEFERRED: AB#1084 (CR-35 head-name-case-collision)
       *) refuse "the committed .claude (HEAD) is not a directory (mode $(san "${meta%% *}")) — a submodule, symlink or file there cannot be judged, and the floor is not judged without it" ;;
     esac
   done
@@ -1063,14 +1198,14 @@ LOCK_EMPTY_STALE_SECONDS=2
 # (Left open, as in mock.sh: a lock name taken in the instant between the check
 # that it is free and the move back makes the moved lock a stray entry inside
 # the new one, which the next run refuses as a lock it did not make.)
-# DEFERRED: AB#1055 (CR-37 duplicated-lock-helper)
+# DEFERRED: AB#1084 (CR-37 duplicated-lock-helper)
 break_stale_lock() {
   local seen="$1" why="$2" aside now
-  # DEFERRED: AB#1055 (R38 stray-lock-aside-dir)
+  # DEFERRED: AB#1084 (R38 stray-lock-aside-dir)
   aside="$lock.stale.$$.${RANDOM}"
   mv "$lock" "$aside" 2>/dev/null || return 1
   now="$(cat "$aside/pid" 2>/dev/null || true)"
-  # DEFERRED: AB#1055 (CR-32 stale-lock-break-race)
+  # DEFERRED: AB#1084 (CR-32 stale-lock-break-race)
   if [ "$now" = "$seen" ]; then
     rm -f "$aside/pid" 2>/dev/null || true
     rmdir "$aside" 2>/dev/null \
@@ -1236,13 +1371,10 @@ case "$cmd" in
     [ -n "$gate_file" ] || usage_error "protects needs --gate-file <path>"
     [ ! -L "$gate_file" ] || refuse "$(clean "$gate_file") is a symlink — a declaration is never read through one; cannot judge whether it protects '$RECORD_REL'"
     [ -f "$gate_file" ] || refuse "$(clean "$gate_file") is not a file"
-    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
-    if ! jq -e 'type == "object" and ((.protected // []) | type == "array")' "$gate_file" >/dev/null 2>&1; then
-      refuse "$(clean "$gate_file") cannot be read as a gate.json — cannot judge whether it protects '$RECORD_REL'"
-    fi
     # Asked of the edit gate itself, with no marker, in a scratch repository
-    # holding a copy of the file: a refusal (its BLOCKED: line) means the
-    # record is protected; a crash or a fault is no answer either way.
+    # holding a copy of the file: ONLY its `deny protected-no-marker` means the
+    # record is protected. Any other answer — a gate.json it cannot understand,
+    # a path it cannot resolve, a crash — is no answer either way.
     prc=0
     scratch_dir
     dry_home
@@ -1250,7 +1382,6 @@ case "$cmd" in
       refuse "cannot build a scratch repository — cannot judge whether $(clean "$gate_file") protects '$RECORD_REL'"
     fi
     edit_gate_verdict "$sr" "$DRY_HOME" "record.sh protects" || prc=$?
-    # DEFERRED: AB#1055 (R35 protects-any-block-reads-protected)
     case "$prc" in
       1) exit 0 ;;
       0) refuse "$(clean "$gate_file") declares no protected pattern covering '$RECORD_REL'" ;;
@@ -1336,17 +1467,13 @@ if [ "$cmd" = check ]; then
   if [ "$rung" != "$recorded" ]; then
     pick_chooser
     [ -n "$CHOSEN" ] || refuse "set-rung would be refused: $(clean "$repo") $NO_CHOOSER — declare nothing until it is set"
-    # What set-rung's edit-gate run will need on this repository, in the
-    # environment it will run in (the real HOME): established here too.
-    # DEFERRED: AB#1055 (CR-38 redundant-precondition-work)
-    gate_preconditions "$repo" "$REAL_HOME" \
-      || refuse "set-rung would be refused: $gate_why — declare nothing until it can be judged"
     dry_home
     vrc=0
     if [ "$declared_rung" = "$rung" ]; then
       # Already declared: the record's write is judged exactly as set-rung's
-      # will be, on this repository (a dry run: logged nowhere).
-      edit_gate_verdict "$repo" "$DRY_HOME" "record.sh check" || vrc=$?
+      # will be, on this repository (a dry run: logged nowhere) — its toplevel
+      # in the environment set-rung's run will have (the real HOME).
+      edit_gate_verdict "$repo" "$DRY_HOME" "record.sh check" "$REAL_HOME" || vrc=$?
     else
       # Not declared yet, so not `ungated`: a repository not already on
       # ungated has a floor above it and decide has refused (exit 3). Still to
@@ -1356,10 +1483,16 @@ if [ "$cmd" = check ]; then
       # repository's marker.
       [ "$rung" != "$UNGATED" ] || refuse "internal: '$UNGATED' is not declared here, yet no floor refused it — nothing was judged"
       printf '%s' '{"protected":[".claude/gate.json",".claude/onboarding.json"]}' >"$scratch/protecting-gate.json"
+      # What set-rung's run will need on this repository, in the environment it
+      # will run in (the real HOME): the scratch repository stands in for the
+      # gate's verdict only.
+      gate_preconditions "$repo" "$REAL_HOME" || vrc=2
       sr=""
       if [ -f "$marker" ]; then sr="$(scratch_repo check "$scratch/protecting-gate.json" "$marker")" || sr=""
       else sr="$(scratch_repo check "$scratch/protecting-gate.json")" || sr=""; fi
-      if [ -z "$sr" ]; then
+      if [ "$vrc" -ne 0 ]; then
+        :  # the precondition above said why (gate_why)
+      elif [ -z "$sr" ]; then
         gate_why="cannot build a scratch repository"; vrc=2
       else
         edit_gate_verdict "$sr" "$DRY_HOME" "record.sh check" || vrc=$?
@@ -1367,7 +1500,8 @@ if [ "$cmd" = check ]; then
     fi
     case "$vrc" in
       0) ;;
-      # DEFERRED: AB#1055 (R40 diagnostic-cosmetics)
+      # DEFERRED: AB#1084 (R40 diagnostic-cosmetics)
+      3) refuse "set-rung would be refused: the edit gate says: $gate_why — declare nothing until that is resolved" ;;
       1) refuse "set-rung would be refused once the declaration protects $RECORD_REL: the edit gate says: $gate_why. Write the marker of the onboarding's work item (.claude/wi-context.json) first — declare nothing until then" ;;
       *) refuse "set-rung would be refused: $gate_why — declare nothing until it can be judged" ;;
     esac
@@ -1428,6 +1562,7 @@ vrc=0; edit_gate_verdict "$repo" "$REAL_HOME" "record.sh set-rung" || vrc=$?
 case "$vrc" in
   0) ;;
   1) refuse "refused by the edit gate: $gate_why. Record the rung as part of the tracked edit that declares it, under its work-item marker (.claude/wi-context.json); nothing was recorded" ;;
+  3) refuse "refused by the edit gate: $gate_why; nothing was recorded" ;;
   *) refuse "refused: $gate_why, so whether the record may be written is unknown; nothing was recorded" ;;
 esac
 
@@ -1450,21 +1585,30 @@ if ! record_verdict "$tmp"; then
   refuse "internal: the record about to be written $why — nothing was recorded"
 fi
 chmod 644 "$tmp"
-lock_kept || refuse "the lock $(clean "$lock") was taken over while this run held it — nothing was recorded; choose again"
-mv -f "$tmp" "$record" || refuse "cannot write $(clean "$record") — nothing was recorded"
-tmp=""
+# DEFERRED: AB#1084 (SR-10, CR-8)
+# DEFERRED: AB#1084 (R8, CR-2, CR-3)
 
-# Evidence: every record written, and the work item it was written under.
-# DEFERRED: AB#1055 (SR-21 unchecked-evidence-log) — best-effort hook_log_event
-# after the rename, not hook_log_event_checked before it.
+# Evidence BEFORE effect: every record written is in the gate's evidence log,
+# and the work item it was written under. The entry is written and read back
+# (hook_log_event_checked) before the rename; a log that cannot take it means
+# no record. (The gate's own decisions are never held up by its log — this is
+# the record's rule, not the gate's: a record is a grant, and a grant that
+# leaves no trace is the thing the log is there to rule out.)
 wi_id=""
 if [ -f "$marker" ]; then
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   wi_id="$(jq -rn 'input | if type == "object" and (.id? | type == "string") then .id else "" end' "$marker" 2>/dev/null || true)"
 fi
-hook_log_event context onboard-record "$repo" "$RECORD_REL" \
+hook_log_event_checked context onboard-record "$repo" "$RECORD_REL" \
   "onboarding record written by record.sh set-rung: rung '$rung' (was '${recorded:-undecided}'), chosen_by '$chosen_by'; work item: $(san "${wi_id:-none}")" \
-  "record.sh set-rung"
+  "record.sh set-rung" \
+  || refuse "the evidence log ($(clean "$REAL_HOME")/.claude/gate-log.jsonl) cannot take the entry for this record — nothing was recorded"
+
+# The lock is checked last — after the entry, immediately before the rename — so
+# nothing slow sits between "still held" and the rename that needs it.
+lock_kept || refuse "the lock $(clean "$lock") was taken over while this run held it — nothing was recorded (its evidence entry was already written); choose again"
+mv -f "$tmp" "$record" || refuse "cannot write $(clean "$record") — nothing was recorded (its evidence entry was already written)"
+tmp=""
 
 if [ -n "$recorded" ]; then
   printf "onboarding: rung '%s' recorded (was '%s'), chosen by %s at %s, in %s\n" \

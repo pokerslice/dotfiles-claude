@@ -222,14 +222,51 @@ than keeping its own list, and it refuses:
   non-empty string `id`, the one-writer `runner` rule, and its only exemption —
   a write made while no `gate.json` exists. `record.sh` is stricter in two
   ways: a symlinked marker is refused, and `CLAUDE_GATE_OVERRIDE` is not
-  honoured. The gate's answer is read strictly: a refusal is an exit 2 that
-  carries its `BLOCKED:` line, and an exit 0 counts as allowed only once
-  `record.sh` has established what the gate needs to judge — `jq`, the
-  repository's toplevel as the gate will find it from `.claude`, and a
-  `gate.json` it can parse — because the gate allows every write on those
-  faults. Anything else (a crash, a fault, another exit) means the gate could
-  not be asked, and is a refusal. `check`'s dry run logs nowhere but sees the
-  user's own global git configuration, so it answers as `set-rung` will. Every record written is logged to the gate's evidence log. The
+  honoured. The gate is run with `--verdict`, which makes its last stderr line
+  one `VERDICT: allow|deny|fault <reason>` from a closed vocabulary, and only
+  that line is read: `allow` (for the record's own path) is allowed, `deny
+  protected-no-marker` is a refusal for want of the marker, any other `deny`
+  (another runner holds the workspace, a name the gate cannot judge) is a
+  refusal for that reason, and everything else — a `fault` (the gate allows
+  what it cannot judge: no `jq` in a project that declares nothing — in a gated
+  project the gate refuses without `jq`, a `deny` — no toplevel, a `gate.json`
+  it cannot parse), no line, a line outside the vocabulary, an exit code that disagrees
+  with the line — means the gate could not be asked, and is a refusal. `record.sh`
+  also checks that, in the gate's environment, git names the repository it
+  means as the toplevel. The gate's own process runs under `env -i` with an
+  allowlist (`PATH`, `TMPDIR`, the locale, `RUNNER_ID`, `CLAUDE_SESSION_ID`,
+  and `HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` as set by `record.sh`), so
+  nothing the caller exported — `BASH_ENV`, exported functions,
+  `GIT_CEILING_DIRECTORIES`, any `GIT_*` — steers the gate. `record.sh`'s own
+  shell, which starts the gate, reads its verdict and writes the evidence, is
+  the caller's: before its first ordinary command it enters posix mode (whose
+  special builtins no function can replace), switches `xtrace` and `verbose`
+  off, clears the `DEBUG`, `RETURN`, `ERR` and `CHLD` traps, drops `builtin`,
+  then drops every function and alias it inherited, and refuses — "nothing
+  was done" — if any function is still defined afterwards (a `readonly -f`
+  one cannot be dropped). That scrub is complete for exported functions
+  (`BASH_FUNC_*`) and for functions and aliases a `BASH_ENV` merely defines,
+  a `DEBUG` trap that defines one included (it is dropped with the rest). It
+  is not a boundary against a `BASH_ENV`, or the caller's shell variables and
+  options, which can defeat it: `enable -n unset`, `extdebug` turned on from
+  a `DEBUG` trap that then returns non-zero (which skips the scrub's own
+  commands), `readonly POSIXLY_CORRECT` with a readonly `_scrub_ok`, and an
+  exported `SHELLOPTS=xtrace` with a `PS4` that runs commands (until tracing
+  is switched off); a signal trap other than `CHLD` is not stopped either.
+  What the caller's `BASH_ENV`, an alias, a trap or a `PS4` ran before the
+  commands that clear them is the caller's own code running before the
+  scrub. All of that stays inside the declared trust, like any script a
+  runner calls — a caller who controls the shell controls `record.sh` — and a
+  caller who defeats the scrub can also leave no evidence entry. The scrub
+  does not undo two effects of its posix round trip: bash 5 leaves
+  `inherit_errexit` on, and a caller's `POSIXLY_CORRECT` is not passed on to
+  children. It trusts the rest of its
+  caller's shell too (`PATH`, `IFS`, `SHELLOPTS`). `protects` answers
+  yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere but
+  sees the user's own global git configuration, so it answers as `set-rung`
+  will. Unless the scrub is defeated, every record written is in the gate's
+  evidence log before it takes effect: the entry is written and read back
+  first, and a log that cannot take it means nothing is recorded. The
   marker is a process guard the runner can satisfy, not a boundary:
   `record.sh` runs through Bash, where writing a marker is neither gated nor
   logged, so review of the change remains the control;

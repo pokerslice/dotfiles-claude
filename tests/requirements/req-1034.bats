@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# DEFERRED: AB#1084 (R14, CR-4)
 #
 # @verifies REQ-1034
 # REQ-1034 — onboarding makes the Operator CHOOSE the governance rung: every rung
@@ -656,13 +657,20 @@ onboard() {
 
 @test "hardening (supporting, proves no scenario): a held lock refuses the write and writes nothing; a refused choice releases the lock" {
   mk_target
+  # Held by a live process (this test's own): the lock names a PID that is
+  # running, so it is held however long the run takes to reach it. An EMPTY
+  # lock directory is only "held" for LOCK_EMPTY_STALE_SECONDS and then broken
+  # as a holder killed before it wrote its PID — a race against the machine's
+  # load, not a held lock.
   mkdir -p "$TARGET/.claude/.onboarding.json.lock"
+  printf '%s\n' "$$" >"$TARGET/.claude/.onboarding.json.lock/pid"
   ONBOARD_RECORD_LOCK_TRIES=2 rec set-rung --repo "$TARGET" --rung ungated
   [ "$status" -eq 1 ]
   grep -q 'another onboarding holds' <<<"$output"
   [ ! -e "$(rec_file)" ]
   [ -d "$TARGET/.claude/.onboarding.json.lock" ]
-  rmdir "$TARGET/.claude/.onboarding.json.lock"
+  [ "$(cat "$TARGET/.claude/.onboarding.json.lock/pid")" = "$$" ]
+  rm -rf "$TARGET/.claude/.onboarding.json.lock"
   put_record governed
   rec set-rung --repo "$TARGET" --rung adopting
   [ "$status" -eq 3 ]
@@ -2407,4 +2415,589 @@ no_hint() {
   # and what a diagnostic and a chosen name can show is unchanged
   [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_clean_max(80) | length')" = 83 ]
   [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_chooser | length')" = 128 ]
+}
+
+# ---------------------------------------------------------------------------
+# SPEC PASS (AB#1055): how record.sh uses the edit gate (REQ-478) and the gate
+# evidence log (REQ-479) when it records the Operator's rung (REQ-1034).
+# Scenarios left to other Stories: the rung-offering text and the proposal
+# (REQ-1034 "rungs are offered"), which the skill-text tests above already
+# cover; REQ-478's gate-internal scenarios (unprotected paths, a project that
+# declares nothing, inherited workspace, context not leaking between projects)
+# and REQ-479's gate-internal logging, which belong to the gate's own tests.
+# ---------------------------------------------------------------------------
+
+# spec_log — the gate evidence log of the test's HOME.
+spec_log() { printf '%s/.claude/gate-log.jsonl' "$HOME"; }
+
+# spec_log_needed — the evidence-log tests need a writable log; where it cannot
+# be written they FAIL, naming why, rather than skip.
+spec_log_needed() {
+  gate_log_writable || { echo "the gate evidence log under \$HOME cannot be written here (a sandbox?) — run these outside it" >&2; return 1; }
+}
+
+# (AB#1055 round 2: not a scenario test — it does not demonstrate the scenario it was tagged for)
+@test "hardening (supporting, proves no scenario): record.sh does not read the gate's fault as permission: a gate.json the gate cannot understand records nothing, even with a marker" {
+  mk_target
+  put_gate '{"protected":"x"}'
+  mark
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  put_gate '{"protected": ['
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+# @verifies REQ-479
+@test "REQ-479: Each decision that is not a plain allowance is recorded - a fault in the gate's own inputs, met while recording, is in the evidence log with the project and the path" {
+  spec_log_needed
+  mk_target
+  put_gate '{"protected":"x"}'
+  mark
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -ne 0 ]
+  [ -f "$(spec_log)" ]
+  local top; top="$(cd -P "$TARGET" && pwd -P)"
+  # jq -e on a log with no line at all exits 0 (the filter never runs), so the
+  # entry is asked for with `any(inputs; ...)`, which is false on an empty log.
+  jq -en --arg p "$top" 'any(inputs; select(.event == "fault" and .project == $p and .path == ".claude/onboarding.json" and (.reason | length) > 0 and (.ts | test("^[0-9]{4}-.*Z$"))) | true)' \
+    "$(spec_log)" >/dev/null
+}
+
+# (AB#1055 round 2: not a scenario test — it does not demonstrate the scenario it was tagged for)
+@test "hardening (supporting, proves no scenario): the caller's BASH_ENV cannot make the gate answer 'allowed' without judging" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # no marker. A BASH_ENV that makes only the gate's own bash exit 0 at start.
+  printf 'case "$0" in *gate-tracked-edit.sh) exit 0;; esac\n' >"${BATS_TEST_TMPDIR}/be.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+# (AB#1055 round 2: not a scenario test — it does not demonstrate the scenario it was tagged for)
+@test "hardening (supporting, proves no scenario): not through the caller's environment into record.sh: CLAUDE_GATE_OVERRIDE and a git ceiling change nothing about the gate's decision" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  CLAUDE_GATE_OVERRIDE=1 run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  # refused for want of the marker, not on the gate's "override" allowance
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+  GIT_CEILING_DIRECTORIES="$TARGET" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  GIT_DIR="${BATS_TEST_TMPDIR}/nowhere" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  # With the marker, the same environment records (the decision is the gate's).
+  mark
+  CLAUDE_GATE_OVERRIDE= run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  [ -e "$(rec_file)" ]
+}
+
+# @verifies REQ-478
+@test "REQ-478: A protected edit without work-item context is denied - a refusal for another reason (another runner's marker) is not reported as a missing marker or as protection" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s' '{"id":"AB#1","runner":"someone-else"}' >"$TARGET/.claude/wi-context.json"
+  export RUNNER_ID=me
+  rec check --repo "$TARGET" --rung adopting
+  local c_status="$status" c_out="$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  unset RUNNER_ID
+  [ "$c_status" -ne 0 ]
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  local o
+  for o in "$c_out" "$output"; do
+    grep -q 'already has a writer' <<<"$o"
+    # the marker exists: advice to write one, or a claim of a protected path,
+    # would misname the cause
+    ! grep -qiE 'write the marker|under its work-item marker|protected path' <<<"$o" || { echo "$o" >&2; return 1; }
+  done
+}
+
+# (AB#1055 round 2: not a scenario test — it does not demonstrate the scenario it was tagged for)
+@test "hardening (supporting, proves no scenario): a record that takes effect leaves an entry with when, project, path and reason" {
+  spec_log_needed
+  mk_target
+  onboard adopting
+  [ "$status" -eq 0 ]
+  local top; top="$(cd -P "$TARGET" && pwd -P)"
+  run jq -c --arg p "$top" 'select(.hook == "onboard-record" and .event == "context" and .project == $p and .path == ".claude/onboarding.json" and (.reason | length) > 0 and (.ts | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$")))' "$(spec_log)"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]
+}
+
+# (AB#1055 round 2: not a scenario test — it does not demonstrate the scenario it was tagged for)
+@test "hardening (supporting, proves no scenario): a record whose evidence cannot be written is not made: with the evidence log unwritable, nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  mkdir -p "$HOME/.claude/gate-log.jsonl"   # a directory where the log must be a file
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -qi 'evidence' <<<"$output"
+}
+
+# @verifies REQ-479
+@test "REQ-479: The record survives the session that produced it and is machine-readable - a denial then a record, in that order, one JSON object per line, told apart by event" {
+  spec_log_needed
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s' '{"id":"AB#1","runner":"someone-else"}' >"$TARGET/.claude/wi-context.json"
+  export RUNNER_ID=me
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  printf '%s' '{"id":"AB#1","runner":"me"}' >"$TARGET/.claude/wi-context.json"
+  choose adopting
+  unset RUNNER_ID
+  [ "$status" -eq 0 ]
+  # every line parses; the denial precedes the record; the events differ
+  jq -e . "$(spec_log)" >/dev/null
+  [ "$(jq -r 'select(.hook == "gate-tracked-edit" or .hook == "onboard-record") | .event' "$(spec_log)" | paste -sd, -)" = "deny,context" ]
+}
+
+# ---------------------------------------------------------------------------
+# AB#1055, binding pass — record.sh reads the edit gate's explicit verdict, and
+# nothing else, as the answer to "may the record be written".
+# ---------------------------------------------------------------------------
+
+# gate_fixture STUB_BODY — a copy of the harness at $FX whose edit gate is a
+# stub running STUB_BODY (the real hook library stays); sets FXREC.
+gate_fixture() {
+  FX="${BATS_TEST_TMPDIR}/fx-gate"
+  rm -rf "$FX"
+  mkdir -p "$FX/scripts/onboard" "$FX/home/hooks"
+  cp -R "${REPO_ROOT}/scripts/feedback" "$FX/scripts/feedback"
+  cp "$RECORD_SH" "$FX/scripts/onboard/record.sh"
+  cp "$RESOLVER_SH" "$FX/scripts/governance-profile.sh"
+  cp "${REPO_ROOT}/home/hooks/lib.sh" "$FX/home/hooks/lib.sh"
+  { printf '#!/usr/bin/env bash\n'; printf '%s\n' "$1"; } >"$FX/home/hooks/gate-tracked-edit.sh"
+  FXREC="$FX/scripts/onboard/record.sh"
+}
+
+@test "REQ-478: A gate.json the gate reports as a fault is not an allowance - '{}', a null or false 'protected' record nothing, with a marker, for set-rung and check alike" {
+  local g
+  for g in '{}' '{"protected":null}' '{"protected":false}' '{"protected":{}}' '[]'; do
+    rm -rf "$TARGET"
+    mk_target
+    put_gate "$g"
+    mark
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -ne 0 ] || { echo "$g: recorded: $output" >&2; return 1; }
+    [ ! -e "$(rec_file)" ] || { echo "$g: a record was written" >&2; return 1; }
+    rec check --repo "$TARGET" --rung ungated
+    [ "$status" -ne 0 ] || { echo "$g: check agreed: $output" >&2; return 1; }
+  done
+}
+
+@test "REQ-478: Only an explicit allowance from the gate is one - a gate that exits 0 without a VERDICT line, with two, or whose exit disagrees with its line, records nothing" {
+  mk_target
+  put_gate '{"protected":[]}'
+  mark
+  local body
+  for body in \
+    'exit 0' \
+    'echo "VERDICT: allow marker-ok" >&2; echo "VERDICT: allow marker-ok" >&2; exit 0' \
+    'echo "VERDICT: allow marker-ok" >&2; echo "trailing" >&2; exit 0' \
+    'echo "VERDICT: allow marker-ok" >&2; exit 2' \
+    'echo "VERDICT: deny protected-no-marker" >&2; exit 0' \
+    'echo "VERDICT: allow marker-ok please" >&2; exit 0' \
+    'echo "VERDICT: allow anything" >&2; exit 0' \
+    'echo "VERDICT: allow marker-write" >&2; exit 0' \
+    'echo "VERDICT: fault bad-gate-json" >&2; exit 0'; do
+    gate_fixture "$body"
+    run bash "$FXREC" set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -ne 0 ] || { echo "'$body' was read as an allowance: $output" >&2; return 1; }
+    [ ! -e "$(rec_file)" ] || { echo "'$body': a record was written" >&2; return 1; }
+  done
+  # the control: the same stub with a verdict of the gate's own records
+  gate_fixture 'echo "VERDICT: allow not-protected" >&2; exit 0'
+  run bash "$FXREC" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -e "$(rec_file)" ]
+}
+
+@test "REQ-478: A gate that denies for another reason than the marker is not a missing marker - the gate's own words, no advice to write one" {
+  mk_target
+  put_gate '{"protected":[]}'
+  mark
+  gate_fixture 'echo "BLOCKED: the stub holds this workspace." >&2; echo "VERDICT: deny workspace-held" >&2; exit 2'
+  run bash "$FXREC" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  [ ! -e "$(rec_file)" ]
+  grep -qF 'the stub holds this workspace' <<<"$output"
+  if grep -qiE 'marker' <<<"$output"; then echo "$output" >&2; return 1; fi
+}
+
+@test "REQ-478: protects answers 'protected' only on the gate's deny for the missing marker - a TMPDIR the gate cannot resolve is no answer" {
+  local nl="${BATS_TEST_TMPDIR}/nl"$'\n'"dir"
+  mkdir -p "$nl"
+  printf '%s' '{"protected":["docs/**"]}' >"${BATS_TEST_TMPDIR}/narrow.json"
+  printf '%s' '{"protected":[".claude/onboarding.json"]}' >"${BATS_TEST_TMPDIR}/wide.json"
+  run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/narrow.json"
+  [ "$status" -eq 1 ]
+  grep -q 'declares no protected pattern' <<<"$output"
+  run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/wide.json"
+  [ "$status" -eq 0 ]
+  # the gate cannot resolve a path with a newline in it and refuses it: that
+  # is not "the record is protected"
+  TMPDIR="$nl" run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/narrow.json"
+  [ "$status" -ne 0 ]
+  ! grep -q 'declares no protected pattern' <<<"$output" || { echo "$output" >&2; return 1; }
+  grep -q 'cannot judge' <<<"$output" || { echo "$output" >&2; return 1; }
+  TMPDIR="$nl" run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/wide.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "REQ-478: A toplevel the gate would find elsewhere is no judgement of this repository - where git names another, nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  local real shim="${BATS_TEST_TMPDIR}/shim"
+  real="$(command -v git)"
+  mkdir -p "$shim"
+  # git answers a different toplevel to the bare `rev-parse --show-toplevel`
+  # the precondition asks in the gate's environment (every other call, the
+  # gate's own included, goes to the real git)
+  printf '#!/bin/sh\nif [ "$1" = rev-parse ] && [ "$2" = --show-toplevel ]; then echo /nonexistent; exit 0; fi\nexec %s "$@"\n' "$real" >"$shim/git"
+  chmod +x "$shim/git"
+  PATH="$shim:$PATH" rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'does not name' <<<"$output"
+  PATH="$shim:$PATH" rec check --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  grep -q 'does not name' <<<"$output"
+  # without the shim the same repository records
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-479: A record's evidence is in the log before the record is - the entry names the work item, and a refused write leaves no entry for a record that was not made" {
+  spec_log_needed
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'select(.hook == "onboard-record" and .event == "context" and (.reason | test("work item: AB#1"))) | .event' "$(spec_log)")" = context ]
+  # a refusal before the write (no marker) leaves no onboard-record entry
+  rm -f "$(rec_file)" "$TARGET/.claude/wi-context.json"
+  : >"$(spec_log)"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  [ "$(jq -r 'select(.hook == "onboard-record") | .event' "$(spec_log)" | grep -c .)" -eq 0 ]
+}
+
+# (AB#1055 round 2: not a scenario test — it does not demonstrate the scenario it was tagged for)
+@test "hardening (supporting, proves no scenario): a function the caller exported (BASH_FUNC_*) cannot make the gate answer without judging" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # no marker. An exported `cat` that hands the gate an empty tool call, which
+  # the gate allows ("no path") at exit 0 - if the gate's shell inherits it.
+  cat() { printf '{}'; }
+  export -f cat
+  run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  unset -f cat
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+# ---------------------------------------------------------------------------
+# AB#1055, fix round 2 — what the caller's shell and environment can and cannot
+# steer: the gate's own process (env -i), and record.sh's own shell.
+# ---------------------------------------------------------------------------
+
+# @verifies REQ-478
+@test "REQ-478: A protected edit without work-item context is denied - a caller's BASH_ENV that forges the gate's own 'allow' verdict is not read as one: no marker, nothing is recorded, and protects does not answer 'protected' on a forged deny" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # no marker. A BASH_ENV that, in the gate's own bash only, prints a valid
+  # allow verdict and exits 0: the gate "answers" without judging, if its shell
+  # inherits it.
+  printf 'case "$0" in *gate-tracked-edit.sh) echo "VERDICT: allow not-protected" >&2; exit 0;; esac\n' >"${BATS_TEST_TMPDIR}/forge-allow.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/forge-allow.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  # refused as the gate itself denies it: for want of the marker
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+  # and the other way: a forged deny for a gate.json that protects nothing
+  printf '%s' '{"protected":["docs/**"]}' >"${BATS_TEST_TMPDIR}/narrow.json"
+  printf 'case "$0" in *gate-tracked-edit.sh) echo "BLOCKED: forged" >&2; echo "VERDICT: deny protected-no-marker" >&2; exit 2;; esac\n' >"${BATS_TEST_TMPDIR}/forge-deny.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/forge-deny.sh" run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/narrow.json"
+  [ "$status" -eq 1 ]
+  grep -q 'declares no protected pattern' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# @verifies REQ-478
+@test "REQ-478: A protected edit without work-item context is denied - a function the caller exported (BASH_FUNC_*) that forges the gate's 'allow' verdict from inside the gate's shell is not read as one" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # no marker. `set` is the gate's first command: an exported `set` that, in the
+  # gate's own bash only, prints a valid allow verdict and exits 0.
+  run bash -c '
+    set() { case "$0" in *gate-tracked-edit.sh) echo "VERDICT: allow not-protected" >&2; exit 0;; esac; builtin set "$@"; }
+    export -f set
+    exec bash "$@"' _ "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): what the caller exports to record.sh does not reach the gate - with the marker, a CLAUDE_GATE_OVERRIDE and a GIT_DIR change nothing, and the record is made" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  # Each is a way to make the gate answer differently if it reached it: the
+  # override would make it allow on the override (which record.sh refuses as no
+  # judgement of the path), GIT_DIR would name another repository. A
+  # GIT_CEILING_DIRECTORIES is not tried here: one that hides the repository
+  # from the gate hides it from record.sh's own git as well, which refuses at
+  # once, so it cannot tell whether the gate was reached.
+  CLAUDE_GATE_OVERRIDE=1 GIT_DIR="${BATS_TEST_TMPDIR}/nowhere" \
+    run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -e "$(rec_file)" ]
+}
+
+# SR-1: record.sh's OWN shell, which starts the gate, reads its verdict and
+# writes the evidence, drops what it inherited from its caller.
+@test "hardening (supporting, proves no scenario): an env the caller exported, or its BASH_ENV defined as a function, cannot forge the gate's verdict for record.sh - nothing is recorded without the marker" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # no marker: the honest verdict is `deny protected-no-marker`. A function
+  # named env that answers the gate's --verdict call itself, with an allow.
+  local forge='env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }'
+  run bash -c "$forge"'
+    export -f env
+    exec bash "$@"' _ "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+  printf '%s\n' "$forge" >"${BATS_TEST_TMPDIR}/be-env.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-env.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+  # protects: the forged deny is no answer on a gate.json that protects nothing
+  printf '%s' '{"protected":["docs/**"]}' >"${BATS_TEST_TMPDIR}/narrow.json"
+  run bash -c 'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: deny protected-no-marker" >&2; return 2;; esac; command env "$@"; }
+    export -f env
+    exec bash "$@"' _ "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/narrow.json"
+  [ "$status" -eq 1 ]
+  grep -q 'declares no protected pattern' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# SR-4: the scrub itself is not steered by what it scrubs. It calls only
+# builtin-qualified commands (after dropping `builtin` through the special
+# builtin `unset`, found before functions in posix mode), clears the traps that
+# could put a function back, and refuses when any function is still defined.
+# Each test builds its function environment in a child shell, so the shell bats
+# runs in is not polluted, and runs record.sh on the default bash.
+@test "hardening (supporting, proves no scenario): an exported read that unsets itself and returns 1, with a forged env, is no way past the scrub - the honest gate refuses and nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  run bash -c '
+    read() { builtin unset -f read; return 1; }
+    env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }
+    export -f read env
+    exec bash "$@"' _ "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): an exported builtin, unset and declare, with a forged env, are no way past the scrub - the honest gate refuses and nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  run bash -c '
+    builtin() { return 1; }
+    unset() { return 0; }
+    declare() { return 0; }
+    env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }
+    export -f builtin unset declare env
+    exec bash "$@"' _ "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a readonly function defined in the caller's BASH_ENV cannot be dropped, so record.sh refuses - nothing is recorded, nothing is done" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # a forged env that cannot be unset: the scrub's `unset -f` fails on it
+  printf '%s\n' 'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    'readonly -f env' >"${BATS_TEST_TMPDIR}/be-ro.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-ro.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+  # a readonly `builtin`, the scrub's own means, cannot be dropped either: with
+  # it standing, nothing else could be, and the forged env would answer
+  printf '%s\n' 'builtin() { return 1; }' 'readonly -f builtin' \
+    'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    >"${BATS_TEST_TMPDIR}/be-rob.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-rob.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  # and the read-only commands refuse the same way
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-ro.sh" run bash "$RECORD_SH" show --repo "$TARGET"
+  [ "$status" -ne 0 ]
+  grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a DEBUG trap in the caller's BASH_ENV that puts a forged env back before every command is cleared - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # the trap defines the forging env before every command except the one that
+  # lists functions, so a scrub that merely checked once would pass it
+  printf '%s\n' 'trap '"'"'case "$BASH_COMMAND" in *declare*) ;; *) env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; };; esac'"'"' DEBUG' \
+    >"${BATS_TEST_TMPDIR}/be-trap.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-trap.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# SR-7: the scrub's loop calls nothing but builtin-qualified commands. A
+# readonly function named like the loop's old fallback (`true`) cannot be
+# dropped, so it must not be called either: it would put a forged builtin and
+# env back, after which the survivor check and the gate's verdict are the
+# caller's.
+@test "hardening (supporting, proves no scenario): a readonly true in the caller's BASH_ENV that defines a forged builtin and env is never called by the scrub - record.sh refuses and nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s\n' \
+    'true() {' \
+    '  builtin() { case "$1" in declare|unset) return 0;; esac; command builtin "$@"; }' \
+    '  env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    '  return 0' \
+    '}' \
+    'readonly -f true' >"${BATS_TEST_TMPDIR}/be-rotrue.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-rotrue.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# SR-5: a DEBUG trap runs before every command, including the one that clears
+# it. The traps are cleared BEFORE `builtin` is dropped, so a `builtin` the trap
+# defines on its last run is dropped with it; cleared after, it would survive
+# (`builtin` is not a special builtin) and answer the survivor check itself.
+@test "hardening (supporting, proves no scenario): a DEBUG trap that defines a forging builtin after builtin is dropped, with a forged env, is no way past the scrub - refused, nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # the forging builtin answers `declare -F` with nothing and `unset -f` with
+  # success, so a surviving one would hide the forged env from the check
+  printf '%s\n' 'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    '_fb() { builtin() { case "$1" in declare) [ "${2-}" = -F ] && return 0;; unset) [ "${2-}" = -f ] && return 0;; esac; command "$@"; }; }' \
+    "trap '_fb' DEBUG" >"${BATS_TEST_TMPDIR}/be-dbg.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-dbg.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a CHLD trap in the caller's BASH_ENV that puts a forged env back once a child has exited is cleared - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  local forge='env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }'
+  printf '%s\n' "$forge" "trap '$forge' CHLD" >"${BATS_TEST_TMPDIR}/be-chld.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-chld.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): an exported SHELLOPTS=xtrace with a PS4 that defines a forged env once the scrub has run is switched off by the scrub - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # a PS4 runs in the traced shell before each command it shows; one that
+  # defines the forged env only once the script has set SCRIPT_DIR, the first
+  # thing after the scrub, is past the survivor check, and would stand in for
+  # the gate's env if tracing were still on. Only bash 5.3 can run commands in a
+  # PS4 in the current shell (${ cmd; }); elsewhere the PS4 is a plain string
+  # and the test passes without proving anything.
+  printf '%s\n' 'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    >"${BATS_TEST_TMPDIR}/forge-ps4.sh"
+  run bash -c 'exec 9>/dev/null
+    exec /usr/bin/env SHELLOPTS=xtrace BASH_XTRACEFD=9 "PS4=+ \${ case \"\${SCRIPT_DIR+x}\" in x) . ${0};; esac; }" bash "$@"' "${BATS_TEST_TMPDIR}/forge-ps4.sh" "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): an alias in the caller's BASH_ENV that stands in for env and answers the gate's verdict itself is removed - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s\n' 'shopt -s expand_aliases' \
+    'alias env='"'"'echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; true'"'"'' \
+    >"${BATS_TEST_TMPDIR}/be-alias.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-alias.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a hook_log_event_checked the caller exported is not the evidence writer - the record's entry is in the gate's log, written by the gate's own library" {
+  spec_log_needed
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  run bash -c '
+    hook_log_event_checked() { return 0; }
+    export -f hook_log_event_checked
+    exec bash "$@"' _ "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -e "$(rec_file)" ]
+  [ "$(jq -r 'select(.hook == "onboard-record" and .event == "context") | .event' "$(spec_log)" | grep -c .)" -eq 1 ]
+}
+
+@test "hardening (supporting, proves no scenario): the evidence entry is written before the lock is last checked, and the check is the last thing before the rename" {
+  # The order, in the script: entry, lock check, rename — nothing slow between
+  # the lock check and the rename that needs it.
+  local ent lock mv_
+  ent="$(grep -n '^hook_log_event_checked context onboard-record' "$RECORD_SH" | head -1 | cut -d: -f1)"
+  lock="$(grep -n '^lock_kept || refuse' "$RECORD_SH" | tail -1 | cut -d: -f1)"
+  mv_="$(grep -n '^mv -f "\$tmp" "\$record"' "$RECORD_SH" | head -1 | cut -d: -f1)"
+  [ -n "$ent" ] && [ -n "$lock" ] && [ -n "$mv_" ]
+  [ "$ent" -lt "$lock" ]
+  # the check is the line before the rename: nothing sits between them
+  [ "$mv_" -eq "$((lock + 1))" ]
+}
+
+@test "hardening (supporting, proves no scenario): record.sh and the skill keep no deferral to the item that does not close them - the follow-up Story's is named" {
+  if grep -rn 'DEFERRED: AB#1055' "$RECORD_SH" "${REPO_ROOT}/home/skills/onboard-project/SKILL.md" "${REPO_ROOT}/docs/governance-profile.md"; then false; fi
+  [ "$(grep -c 'DEFERRED: AB#1084' "$RECORD_SH")" -ge 10 ]
+  grep -q 'DEFERRED: AB#1084' "${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
 }

@@ -121,7 +121,7 @@ but `ungated`, write the onboarding work item's marker first
 the moment `gate.json` exists and protects the record, `set-rung` writes the
 record only with it.
 
-<!-- DEFERRED: AB#1055 (CR-34 marker-before-tracking-mode) -->
+<!-- DEFERRED: AB#1084 (CR-34 marker-before-tracking-mode) -->
 **Where that id comes from:** the onboarding's own work item, in the tracking
 mode step 3 declares. So for any rung but `ungated`, settle step 3's mode
 question with the Operator first, before `check`: `board` or `file`, because
@@ -178,7 +178,10 @@ declared without one.
    `gate.json` exists, as for `ungated`. The marker is a process guard the
    runner can satisfy, not a boundary: `set-rung` runs through Bash, where
    writing a marker is neither gated nor logged, so review of the change is the
-   control. Every record written is logged in the gate's evidence log.
+   control. Every record written is in the gate's evidence log before it takes
+   effect: `set-rung` writes the entry and reads it back first, and a log that
+   cannot take it means nothing is recorded.
+<!-- DEFERRED: AB#1084 (SR-8, R15) -->
 
 **`chosen_by` and `chosen_at` are labels, not proof.** `chosen_by` is the
 target repository's git `user.name`, which anyone can set, and nothing in the
