@@ -2832,7 +2832,7 @@ gate_fixture() {
   declare_posture adopting
   commit_all
   run bash -c '
-    builtin() { return 0; }
+    builtin() { return 1; }
     unset() { return 0; }
     declare() { return 0; }
     env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }
@@ -2854,8 +2854,11 @@ gate_fixture() {
   [ "$status" -ne 0 ]
   [ ! -e "$(rec_file)" ]
   grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
-  # a readonly `builtin`, the scrub's own means, cannot be dropped either
-  printf '%s\n' 'builtin() { return 0; }' 'readonly -f builtin' >"${BATS_TEST_TMPDIR}/be-rob.sh"
+  # a readonly `builtin`, the scrub's own means, cannot be dropped either: with
+  # it standing, nothing else could be, and the forged env would answer
+  printf '%s\n' 'builtin() { return 1; }' 'readonly -f builtin' \
+    'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    >"${BATS_TEST_TMPDIR}/be-rob.sh"
   BASH_ENV="${BATS_TEST_TMPDIR}/be-rob.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
   [ "$status" -ne 0 ]
   [ ! -e "$(rec_file)" ]
