@@ -100,32 +100,50 @@ load gate-hooks-helpers
 }
 
 # @falsifies hook:gate-tracked-edit
-@test "REQ-479: only the marker file itself, under a spelling that resolves to it, is a marker write, and only that is recorded (AB#741)" {
+@test "REQ-479: an edit-tool write to the marker, under any spelling that resolves to it, is denied and recorded as a marker denial, and only that is (AB#741, AB#986)" {
   R="$WORK/allprotected"
   mkproject "$R"
   printf '{"protected":["**"]}\n' >"$R/.claude/gate.json"
 
-  run gate_json Write "$R/.claude/WI-CONTEXT.json"
-  if fs_case_insensitive; then
-    # that write CREATES the marker: it is the never-gated marker write
-    [ "$status" -eq 0 ]
-    run jq -se 'any(.[]; .event == "context" and .path == ".claude/wi-context.json")' "$LOG"
-    [ "$status" -eq 0 ]
-  else
-    # an unrelated file: judged as an edit, and no false "marker written" record
-    [ "$status" -eq 2 ]
-    run jq -se 'any(.[]; .event == "context")' "$LOG"
-    [ "$status" -eq 1 ]
-  fi
+  # marker_denials — how many records are denials of a marker write.
+  marker_denials() {
+    jq -s '[.[] | select(.event == "deny" and (.reason | test("work-item context marker")))] | length' "$LOG"
+  }
 
-  # A marker first created under another spelling is repaired through the
-  # canonical name: matched by inode, not string, so it is still a marker write.
+  # Spellings that resolve to the marker on some filesystem — another ASCII
+  # case (which, on a case-insensitive one, CREATES the marker) and a Unicode
+  # spelling APFS folds onto it — are each refused, and each refusal is one
+  # marker-denial record. None claims a marker was written.
+  local p n=0
+  for p in .claude/WI-CONTEXT.json ".claude/wi-context.j${LONG_S}on" .claude/wi-context.json; do
+    run gate_json Write "$R/$p"
+    echo "$p -> $status"
+    [ "$status" -eq 2 ] || return 1
+    n=$((n + 1))
+    [ "$(marker_denials)" -eq "$n" ] || return 1
+  done
+  [ "$(log_lines)" -eq "$n" ]
+  run jq -se 'any(.[]; .event == "context")' "$LOG"
+  [ "$status" -eq 1 ]
+  [ ! -e "$R/.claude/wi-context.json" ]
+
+  # A marker first created under another spelling (outside the edit tools) is
+  # not repairable through the canonical name either: still a marker denial.
   printf '{"note":"broken"}\n' >"$R/.claude/WI-CONTEXT.JSON"
   : >"$LOG"
   run gate_json Write "$R/.claude/wi-context.json"
-  [ "$status" -eq 0 ]
-  run jq -se 'any(.[]; .event == "context")' "$LOG"
-  [ "$status" -eq 0 ]
+  [ "$status" -eq 2 ]
+  [ "$(marker_denials)" -eq 1 ]
+  rm "$R/.claude/WI-CONTEXT.JSON"
+
+  # A file merely NAMED like the marker, outside a .claude directory, is not a
+  # marker write: it is judged as the protected edit it is, and its denial does
+  # not read as a marker denial.
+  : >"$LOG"
+  run gate_json Write "$R/home/hooks/wi-context.json"
+  [ "$status" -eq 2 ]
+  [ "$(log_lines)" -eq 1 ]
+  [ "$(marker_denials)" -eq 0 ]
 }
 
 @test "REQ-479: a QUOTED credential value is redacted whole" {
@@ -143,10 +161,12 @@ load gate-hooks-helpers
   grep -qF "GIT_TOKEN=[redacted] AWS_KEY=[redacted] git push origin trunk" <<<"$output"
 }
 
-@test "REQ-479: without jq the hooks allow, say so loudly, and still record the fault" {
+@test "REQ-479: without jq every hook says so loudly and leaves a record; the gate denies in a gated project and allows elsewhere (AB#986)" {
   # Verified failure: with jq off PATH every hook exited 0 with no stderr and no
-  # log line — governance silently absent. The fallback record is built without
-  # jq, from static strings only.
+  # log line — governance silently absent. The fallback records are built
+  # without jq, from static strings only. Since AB#986 the tracked-edit gate
+  # fails CLOSED in a project that declares .claude/gate.json, and that denial
+  # is recorded too.
   BIN="$WORK/bin"
   mkdir -p "$BIN"
   for t in bash date mkdir git cat readlink dirname basename ls chmod grep sed wc tr head env; do
@@ -155,8 +175,18 @@ load gate-hooks-helpers
   [ ! -e "$BIN/jq" ]
   R="$WORK/gated"
   mkproject "$R"
+  U="$WORK/ungated"
+  mkproject "$U"
+  rm "$U/.claude/gate.json"
 
+  # gated project: denied, saying why
   run bash -c "printf '{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$R/home/hooks/x.sh\"}}' | env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/gate-tracked-edit.sh'"
+  [ "$status" -eq 2 ]
+  grep -qF "BLOCKED" <<<"$output"
+  grep -qF "jq is not on PATH" <<<"$output"
+
+  # ungated project: allowed, loudly
+  run bash -c "printf '{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$U/home/hooks/x.sh\"}}' | env -i HOME='$FAKE_HOME' PATH='$BIN' '$HOOKS/gate-tracked-edit.sh'"
   [ "$status" -eq 0 ]
   grep -qF "jq is not on PATH" <<<"$output"
   grep -qF "INERT" <<<"$output"
@@ -169,9 +199,12 @@ load gate-hooks-helpers
   [ "$status" -eq 0 ]
   grep -qF "INERT" <<<"$output"
 
-  # two fault records (the SessionStart advisory only warns), still valid JSONL
-  [ "$(log_lines)" -eq 2 ]
-  run jq -e -s 'length == 2 and all(.[]; .event == "fault" and (.reason | test("jq")))' "$LOG"
+  # one denial and two fault records (the SessionStart advisory only warns),
+  # in order, still valid JSONL
+  [ "$(log_lines)" -eq 3 ]
+  run jq -e -s 'length == 3 and all(.[]; (.reason | test("jq")))
+    and ([.[].event] == ["deny", "fault", "fault"])
+    and ([.[].hook] == ["gate-tracked-edit", "gate-tracked-edit", "guard-default-branch"])' "$LOG"
   [ "$status" -eq 0 ]
   run bash -c "ls -l '$LOG' | cut -c1-10"
   [ "$output" = "-rw-------" ]
@@ -238,18 +271,29 @@ load gate-hooks-helpers
   [ "$(jq -r '.path' "$LOG" | sort -u | wc -l | tr -d ' ')" -eq 50 ]
 }
 
-@test "REQ-479: writing the work-item marker is itself recorded" {
-  # The marker is the one file the gate never blocks — writing one is how a
-  # session grants itself protected-path access. Leaving that the quietest path
-  # in the system would make forging a marker cheaper than the logged override.
+@test "REQ-479: an edit-tool attempt to write the work-item marker is refused and recorded, gated project or not (AB#986)" {
+  # Writing a marker is how a session grants itself protected-path access, so
+  # the edit tools never write it (the drain does, through the shell). An
+  # attempt is a blocked decision like any other, and leaves evidence — in a
+  # project that declares nothing as well, where no other edit is recorded.
   R="$WORK/gated"
   mkproject "$R"
+  U="$WORK/ungated"
+  mkproject "$U"
+  rm "$U/.claude/gate.json"
 
-  run gate Write "$R/.claude/wi-context.json"
-  [ "$status" -eq 0 ]
-
-  run jq -e 'select(.path == ".claude/wi-context.json") | .event == "context"' "$LOG"
-  [ "$status" -eq 0 ]
+  local p
+  for p in "$R" "$U"; do
+    rm -f "$LOG"
+    run gate Write "$p/.claude/wi-context.json"
+    [ "$status" -eq 2 ]
+    [ ! -e "$p/.claude/wi-context.json" ]
+    [ "$(log_lines)" -eq 1 ]
+    run jq -e '(.event == "deny") and (.hook == "gate-tracked-edit")
+      and (.reason | test("work-item context marker"))
+      and (.path | endswith(".claude/wi-context.json"))' "$LOG"
+    [ "$status" -eq 0 ]
+  done
 }
 
 @test "REQ-479: a backslash-escaped credential value is redacted whole" {

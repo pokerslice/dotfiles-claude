@@ -222,27 +222,38 @@ load gate-hooks-helpers
   [[ "$output" == *"export RUNNER_ID='runner-a'"* ]]
 }
 
-# A marker rewrite is how one runner takes a workspace from another. It is not
-# blocked (the marker is the grant, and writing it is how any claim is made),
-# so the evidence log has to at least tell the two apart.
-@test "REQ-550: a marker rewrite that replaces another holder is logged as a takeover" {
+# A marker rewrite is how one runner would take a workspace from another. Since
+# AB#986 the edit tools never write the marker (the drain does, through the
+# shell), so a second runner cannot rewrite the holder's marker with them: the
+# attempt is refused and recorded, the override does not admit it, and the
+# workspace keeps its one writer.
+@test "REQ-550: an edit-tool marker rewrite cannot take a held workspace from its holder (AB#986)" {
   R="$WORK/held"
   mkproject "$R"
-
-  # A fresh claim: no previous holder, the ordinary record.
-  export RUNNER_ID="runner-a"
-  run gate Write "$R/.claude/wi-context.json"
-  [ "$status" -eq 0 ]
-  run jq -r '.event + " | " + .reason' "$LOG"
-  [[ "$output" == "context | "* ]]
-  [[ "$output" != *"REPLACING HOLDER"* ]]
-
-  # Now a real marker naming runner-a, rewritten by runner-b.
   mkmarker_runner "$R" "runner-a"
-  : >"$LOG"
+  local held
+  held="$(cat "$R/.claude/wi-context.json")"
+
   export RUNNER_ID="runner-b"
   run gate Write "$R/.claude/wi-context.json"
+  [ "$status" -eq 2 ]
+  grep -qF "never write" <<<"$output"
+  CLAUDE_GATE_OVERRIDE=1 run gate Write "$R/.claude/wi-context.json"
+  [ "$status" -eq 2 ]
+
+  # Both attempts are recorded as denials; nothing records a claim.
+  [ "$(log_lines)" -eq 2 ]
+  run jq -se 'all(.[]; .event == "deny" and (.reason | test("work-item context marker")))' "$LOG"
   [ "$status" -eq 0 ]
-  run jq -r '.reason' "$LOG"
-  [[ "$output" == *"REPLACING HOLDER 'runner-a' with 'runner-b'"* ]]
+
+  # The holder is unchanged: runner-a still holds the workspace, so runner-b's
+  # protected edit is still the wrong-writer denial naming it, and runner-a's
+  # own edit is still admitted.
+  [ "$(cat "$R/.claude/wi-context.json")" = "$held" ]
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"runner-a"* ]]
+  export RUNNER_ID="runner-a"
+  run gate Edit "$R/home/hooks/x.sh"
+  [ "$status" -eq 0 ]
 }

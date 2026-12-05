@@ -78,6 +78,17 @@
 
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|a protected edit without work-item context is denied and says how to get one
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-550.bats|REQ-550: a second runner may not write in a workspace another runner holds
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: no edit tool writes the work-item marker, by any spelling, gated or not
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: a marker that is a link makes the file it names unwritable by the edit tools
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq an edit in a gated project is denied and an edit in an ungated project is allowed
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: a symlinked .claude makes no marker the edit tools can create, and no context
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: a marker that is a link to a file outside the project is no context, and the link is refused as written
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq a project whose gate.json is the empty list is not gated, and only that one
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq the override record carries the project, path and tool, stripped, cut and valid JSON
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a huge document or an over-long path is judged promptly, with jq and without (AB#986)
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: without jq the denial record stays valid JSON, its reason static and its path stripped
+hook:gate-tracked-edit|covered|tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats|AB986: every record names the file by its resolved path, so padding cannot hide it, and every gated field is recorded
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: without jq all the path fields of one call cost no more to judge than one path, however many there are (AB#986)
 hook:guard-default-branch|covered|tests/harness/gate-hooks-req-480.bats|committing on the default branch is refused, and the denial advises branching
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of the projection source
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-710.bats|REQ-710: a current runtime merges from a worktree of a different clone
@@ -116,7 +127,7 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a 
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased spelling of a protected path is gated like the canonical one (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a differently-cased directory on the way to a protected path is not outside the project (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a Unicode-folded spelling of a protected path is gated, and non-ASCII names need a context (AB#741)
-hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-479.bats|REQ-479: only the marker file itself, under a spelling that resolves to it, is a marker write, and only that is recorded (AB#741)
+hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-479.bats|REQ-479: an edit-tool write to the marker, under any spelling that resolves to it, is denied and recorded as a marker denial, and only that is (AB#741, AB#986)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: a Unicode-folded or differently-cased spelling of the override authorization is denied (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: an aliased spelling is judged the same through every input key, and the explicit override still applies (AB#741)
 hook:gate-tracked-edit|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: neither a work-item context nor CLAUDE_GATE_OVERRIDE admits a folded spelling of the override authorization (AB#741)
