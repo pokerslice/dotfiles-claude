@@ -104,3 +104,315 @@ operator_checks_adoption() {
   [ "$status" -eq 3 ]                                  # the exit status is the gate
   [ "$(jq -r '.excess | index(".claude/requirements.json") != null' <<<"$output")" = "true" ]
 }
+
+# --- AB#985 writer cases: the closed shape, rule by rule ----------------------
+#
+# Every refusal below asserts the RULE that refused (`.not_admitted[0].code`),
+# not only the exit status: before AB#985 every manifest edit outside the
+# surface was excess, so an exit-3 assertion alone would pass without the
+# admission existing and prove nothing about which rule holds the line.
+
+manifest_with() {  # <id>... — the fixture manifest, declaring exactly these ids
+  local ids="" i
+  mkdir -p "$WS/.claude"
+  for i in "$@"; do ids="${ids:+$ids,}{\"id\":\"REQ-$i\"}"; done
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[%s]}' "$ids" \
+    >"$WS/.claude/requirements.json"
+}
+
+# Test declarations naming an id, assembled at runtime for the same reason as
+# ann(): a literal one here would enrol the fixture id in this repo's scan.
+bats_test_naming() { printf '@%s "REQ-%s: fixture" { true; }\n' 'test' "$1"; }
+it_naming() { printf '%s("REQ-%s: fixture", () => {});\n' 'it' "$1"; }
+
+on_the_base() {  # <message> — commit what the caller wrote to the base branch
+  git -C "$WS" add -f -A
+  git -C "$WS" stash -q
+  git -C "$WS" checkout -q main
+  git -C "$WS" stash pop -q
+  git -C "$WS" add -f -A
+  git -C "$WS" commit -q -m "$1"
+  git -C "$WS" checkout -q change
+  git -C "$WS" merge -q --ff-only main
+}
+
+scope_verdict() { run --separate-stderr operator_checks_scope_of_change; }
+refused_by() { [ "$(jq -r '.not_admitted[0].code' <<<"$output")" = "$1" ]; }
+manifest_is_excess() {
+  [ "$(jq -r '.excess | index(".claude/requirements.json") != null' <<<"$output")" = "true" ]
+}
+
+@test "AB985: an added id named by a new verifies tag is admitted, and the finding records it" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9001 9002
+  a_change_commits "add REQ-9002 with its test"
+
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.excess' <<<"$output")" = '[]' ]
+  [ "$(jq -r '.admitted[0].path' <<<"$output")" = ".claude/requirements.json" ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+  [ "$(jq -c '.not_admitted' <<<"$output")" = '[]' ]
+  [[ "$stderr" == *"admitted outside the surface"* ]]
+}
+
+@test "AB985: an added id named by a new REQ-NNN test name is admitted, in bats and in a quoted-name framework, wherever it is inserted" {
+  a_project_with_requirement_mapped_verification
+  bats_test_naming 9000 >"$WS/tests/front.bats"
+  it_naming 9002 >"$WS/tests/back.test.js"
+  manifest_with 9000 9001 9002
+  a_change_commits "add ids before and after the existing one"
+
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9000","REQ-9002"]' ]
+}
+
+@test "AB985: the comparison is of parsed JSON - a reformatted manifest that adds a named id is admitted" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  jq --indent 4 '{requirements: (.requirements + [{id: "REQ-9002"}]), test_roots, component}' \
+    "$WS/.claude/requirements.json" >"$WS/new.json"
+  mv "$WS/new.json" "$WS/.claude/requirements.json"
+  a_change_commits "reformat and add"
+
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+}
+
+@test "AB985: an added id without a tag stops, even beside one that is named" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9001 9002 9004
+  a_change_commits "add one named and one unnamed id"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by unnamed-id
+  [[ "$(jq -r '.not_admitted[0].reason' <<<"$output")" == *"REQ-9004"* ]]
+  [[ "$(jq -r '.not_admitted[0].reason' <<<"$output")" != *"REQ-9002"* ]]
+}
+
+@test "AB985: an id only a pre-existing test names stops, even when the change touches that test" {
+  a_project_with_requirement_mapped_verification
+  ann 9006 >"$WS/tests/old-9006.bats"
+  on_the_base "a test naming an id the manifest does not declare"
+  printf '# a later edit\n' >>"$WS/tests/old-9006.bats"
+  manifest_with 9001 9006
+  a_change_commits "declare the id an existing test already names"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by unnamed-id
+}
+
+@test "AB985: a removed id stops" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9002
+  a_change_commits "add one id, drop another"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by existing-entries-changed
+}
+
+@test "AB985: a changed component field stops" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  printf '{"component":"another","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "add an id and rename the component"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by other-field-changed
+}
+
+@test "AB985: a reordered array stops, whether or not it also adds a named id" {
+  a_project_with_requirement_mapped_verification
+  ann 9005 >"$WS/tests/sample-9005.bats"
+  manifest_with 9001 9005
+  on_the_base "two declared ids"
+
+  manifest_with 9005 9001
+  a_change_commits "reorder"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by existing-entries-changed
+
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9005 9001 9002
+  a_change_commits "reorder and add"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by existing-entries-changed
+}
+
+@test "AB985: a manifest edit that adds no id is not admitted" {
+  a_project_with_requirement_mapped_verification
+  jq . "$WS/.claude/requirements.json" >"$WS/new.json"
+  mv "$WS/new.json" "$WS/.claude/requirements.json"
+  a_change_commits "reformat only"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by adds-nothing
+}
+
+@test "AB985: a duplicate key stops, at the top level and inside an entry" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  # the text a reviewer reads first is the base array; jq keeps the last
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"}],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "a repeated top-level key"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by duplicate-key
+
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9003","id":"REQ-9002"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "a repeated key inside an added entry"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by duplicate-key
+}
+
+@test "AB985: an added entry that is not exactly an id, or an id added twice, stops" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002","note":"x"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "an entry with an extra field"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by entry-shape
+
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},"REQ-9002"]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "a bare string entry"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by entry-shape
+
+  manifest_with 9001 9002 9002
+  a_change_commits "the same id twice"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by duplicate-id
+}
+
+@test "AB985: a naming outside a test file, not at line start, under .claude or over-long is not this change's test" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/notes-9002.md"                     # a doc, not a test
+  ann 9002 >"$WS/tests/helper-9002.sh"                    # not a test-file name
+  mkdir -p "$WS/tests/.claude"
+  ann 9002 >"$WS/tests/.claude/hidden.bats"               # under .claude
+  printf 'run echo "%s"\n' "$(ann 9002)" >"$WS/tests/quoted.bats"  # not at line start
+  ann 1234567890123456789 >"$WS/tests/long.bats"          # 19 digits names nothing
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"},{"id":"REQ-123456789012345678"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "namings that are not tests"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by unnamed-id
+  [[ "$(jq -r '.not_admitted[0].reason' <<<"$output")" == *"REQ-9002"* ]]
+  [[ "$(jq -r '.not_admitted[0].reason' <<<"$output")" == *"REQ-123456789012345678"* ]]
+}
+
+@test "AB985: a naming in a test outside the declared surface names nothing" {
+  a_project_with_requirement_mapped_verification
+  mkdir -p "$WS/spec"
+  ann 9002 >"$WS/spec/sample-9002.bats"
+  manifest_with 9001 9002
+  a_change_commits "the test is outside the surface"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by unnamed-id
+}
+
+@test "AB985: a manifest the change creates is not admitted" {
+  a_project_with_requirement_mapped_verification
+  git -C "$WS" rm -q .claude/requirements.json
+  on_the_base "no manifest yet"
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9001 9002
+  a_change_commits "create the manifest"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by not-modified
+}
+
+@test "AB985: a manifest the change turns into a link is not admitted" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    >"$WS/tests/target.json"
+  rm "$WS/.claude/requirements.json"
+  ln -s ../tests/target.json "$WS/.claude/requirements.json"
+  a_change_commits "the manifest becomes a link to an additive manifest"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by not-modified
+}
+
+@test "AB985: a manifest that is not one JSON object stops as excess, never as clean" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  printf 'not json' >"$WS/.claude/requirements.json"
+  a_change_commits "garbage"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by not-one-object
+
+  printf '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}{"requirements":[{"id":"REQ-9002"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "two values"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by not-one-object
+}
+
+@test "AB985: admitting the manifest hides no other excess" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9001 9002
+  printf 'sneaky\n' >"$WS/README.md"
+  a_change_commits "an admitted manifest beside an out-of-scope file"
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  [ "$(jq -c '.excess' <<<"$output")" = '["README.md"]' ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+}
+
+@test "AB985: the annotation grammar and excluded extensions are the adoption check's, byte for byte" {
+  local a s
+  a="$(sed -n 's/^_ADOPT_ANNOTATION=//p' "$ADOPT")"
+  s="$(sed -n 's/^_SCOPE_ANNOTATION=//p' "$SCOPE")"
+  [ -n "$a" ]
+  [ "$a" = "$s" ]
+  a="$(sed -n 's/^_ADOPT_EXCLUDED_EXTS=//p' "$ADOPT")"
+  s="$(sed -n 's/^_SCOPE_EXCLUDED_EXTS=//p' "$SCOPE")"
+  [ -n "$a" ]
+  [ "$a" = "$s" ]
+}
