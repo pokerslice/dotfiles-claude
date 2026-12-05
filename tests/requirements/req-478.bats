@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# DEFERRED: AB#1084 (R18)
 # @verifies REQ-478
 # REQ-478 — "Edits to protected paths require an active work-item context"
 #

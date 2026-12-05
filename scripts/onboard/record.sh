@@ -715,6 +715,7 @@ dry_home() {
 # repository this script means. The gate finds the toplevel of the record's
 # directory with git; where git, in the gate's environment, names another one
 # (or none), the gate judges another repository's declaration — and says
+# DEFERRED: AB#1084 (R19, R21, CR-6, CR-9, CR-11, CR-12, CR-13)
 # "allow", truthfully, about a path that is not this one. So, in the
 # environment the gate runs in (gate_env, <home>), git must name <toplevel>.
 # Everything else the gate can fail on (jq missing, a gate.json it cannot
@@ -1584,6 +1585,7 @@ if ! record_verdict "$tmp"; then
   refuse "internal: the record about to be written $why — nothing was recorded"
 fi
 chmod 644 "$tmp"
+# DEFERRED: AB#1084 (SR-10, CR-8)
 # DEFERRED: AB#1084 (R8, CR-2, CR-3)
 
 # Evidence BEFORE effect: every record written is in the gate's evidence log,
