@@ -606,7 +606,7 @@ manifest_is_excess() {
   [ "$status" -eq 65 ]
 }
 
-@test "AB985: an admitted manifest is not reported as reaching another track" {
+@test "AB985: a manifest another in-flight track declares is not admitted, and that track is told to stop" {
   a_project_with_requirement_mapped_verification
   ann 9002 >"$WS/tests/sample-9002.bats"
   manifest_with 9001 9002
@@ -614,10 +614,240 @@ manifest_is_excess() {
   cat >"$BATS_TEST_TMPDIR/map.json" <<'JSON'
 {"items":[
  {"id":"AB#985","track":"A","origin":"declared","surface":["tests/**"]},
- {"id":"AB#999","track":"B","origin":"declared","surface":[".claude/requirements.json"]}]}
+ {"id":"AB#999","track":"B","origin":"declared","surface":[".claude/**"]}]}
+JSON
+  run --separate-stderr bash "$SCOPE" --worktree "$WS" --base main --item "AB#985" \
+    --conflict-map "$BATS_TEST_TMPDIR/map.json"
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by another-track-declares-it
+  [ "$(jq -c '.intersects' <<<"$output")" = '[{"item":"AB#999","track":"B","paths":[".claude/requirements.json"]}]' ]
+  [ "$(jq -c '.admitted' <<<"$output")" = '[]' ]
+  [[ "$stderr" == *"STOP THAT TRACK TOO: B (AB#999)"* ]]
+}
+
+@test "AB985: with a conflict map, a manifest no other track declares is admitted and reaches no track" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9001 9002
+  a_change_commits "add a named id"
+  cat >"$BATS_TEST_TMPDIR/map.json" <<'JSON'
+{"items":[
+ {"id":"AB#985","track":"A","origin":"declared","surface":["tests/**"]},
+ {"id":"AB#999","track":"B","origin":"declared","surface":["docs/**"]}]}
 JSON
   run --separate-stderr bash "$SCOPE" --worktree "$WS" --base main --item "AB#985" \
     --conflict-map "$BATS_TEST_TMPDIR/map.json"
   [ "$status" -eq 0 ]
   [ "$(jq -c '.intersects' <<<"$output")" = '[]' ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+}
+
+# --- AB#985 fix round 2: one reading, exact literals, test roots, bounds -------
+
+# A manifest of the given text on the base branch, then the change's test for
+# 9002 beside a head manifest of the second text. printf formats, so a \0 or
+# \x.. in either arrives as that byte.
+base_and_head_manifests() {  # <base-printf-format> <head-printf-format>
+  a_project_with_requirement_mapped_verification
+  # shellcheck disable=SC2059
+  printf "$1" >"$WS/.claude/requirements.json"
+  if [ -n "$(git -C "$WS" status --porcelain)" ]; then on_the_base "the base manifest"; fi
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  # shellcheck disable=SC2059
+  printf "$2" >"$WS/.claude/requirements.json"
+  a_change_commits "add a named id"
+}
+
+@test "AB985: a NUL byte in the manifest is refused before any parser reads it" {
+  base_and_head_manifests \
+    '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}\0{"test_roots":["."]}'
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by unsafe-bytes
+}
+
+@test "AB985: a NUL that hides a later key from one jq reader is refused, not compared" {
+  # jq 1.6 reads its main input in 4095-byte pieces and drops the rest of a
+  # newline-free piece after a NUL, while --slurpfile reads every byte. Laid
+  # out so the piece ends just before the requirements key, the main-input
+  # reading has no test_roots and the whole-file reading has them unchanged.
+  local pre='{"component":"fixture","n":1' mid=',"test_roots":["tests"],"pad":"' pad
+  pad="$(head -c $((4094 - ${#pre} - 1 - ${#mid})) /dev/zero | tr '\0' x)"
+  base_and_head_manifests \
+    "${pre}${mid}${pad}\",\"requirements\":[{\"id\":\"REQ-9001\"}]}" \
+    "${pre}\\0${mid}${pad}\",\"requirements\":[{\"id\":\"REQ-9001\"},{\"id\":\"REQ-9002\"}]}"
+
+  # the two readers really do disagree: the adoption check sees no test_roots
+  run --separate-stderr operator_checks_adoption
+  [ "$(jq -r '.test_roots_declared' <<<"$output")" = "false" ]
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by unsafe-bytes
+}
+
+@test "AB985: a control byte or invalid UTF-8 in the manifest is refused before any parser reads it" {
+  base_and_head_manifests \
+    '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}\x1b'
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by unsafe-bytes
+
+  printf '{"component":"fix\xfeture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "invalid UTF-8"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by unsafe-bytes
+}
+
+@test "AB985: a changed digit jq cannot tell apart is not admitted - numbers must be spelt exactly as jq reads them" {
+  base_and_head_manifests \
+    '{"component":"fixture","schema":100000000000000000001,"test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"component":"fixture","schema":100000000000000000002,"test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}'
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by inexact-literal
+
+  printf '{"component":"fixture","schema":1.0,"test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    >"$WS/.claude/requirements.json"
+  a_change_commits "1 becomes 1.0"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by inexact-literal
+}
+
+@test "AB985: a number spelt as jq reads it is admitted when unchanged" {
+  base_and_head_manifests \
+    '{"component":"fixture","schema":3,"weight":0.5,"on":true,"x":null,"test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"component":"fixture","schema":3,"weight":0.5,"on":true,"x":null,"test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}'
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+}
+
+@test "AB985: a surrogate escape jq reads as U+FFFD is not admitted" {
+  base_and_head_manifests \
+    '{"component":"\\udc00","test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"component":"\\udc01","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}'
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by inexact-literal
+}
+
+@test "AB985: a naming test inside the surface but outside the test roots names nothing" {
+  a_project_with_requirement_mapped_verification
+  mkdir -p "$WS/scripts"
+  ann 9002 >"$WS/scripts/helper_test.sh"
+  manifest_with 9001 9002
+  a_change_commits "the only naming test is outside test_roots"
+
+  run --separate-stderr bash "$SCOPE" --worktree "$WS" --base main --item "AB#985" \
+    --glob 'tests/**' --glob 'scripts/**'
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by unnamed-id
+}
+
+@test "AB985: without test_roots the adoption check's default roots apply" {
+  a_project_with_requirement_mapped_verification
+  printf '{"component":"fixture","requirements":[{"id":"REQ-9001"}]}' >"$WS/.claude/requirements.json"
+  on_the_base "no test_roots"
+  mkdir -p "$WS/checks" "$WS/spec"
+  ann 9002 >"$WS/checks/sample-9002.bats"
+  printf '{"component":"fixture","requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' >"$WS/.claude/requirements.json"
+  a_change_commits "named only outside every default root"
+  run --separate-stderr bash "$SCOPE" --worktree "$WS" --base main --item "AB#985" \
+    --glob 'tests/**' --glob 'checks/**' --glob 'spec/**'
+  [ "$status" -eq 3 ]
+  refused_by unnamed-id
+
+  ann 9002 >"$WS/spec/sample-9002.bats"
+  a_change_commits "named under a default root too"
+  run --separate-stderr bash "$SCOPE" --worktree "$WS" --base main --item "AB#985" \
+    --glob 'tests/**' --glob 'checks/**' --glob 'spec/**'
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+}
+
+@test "AB985: a test root is normalised as the adoption check resolves it" {
+  base_and_head_manifests \
+    '{"component":"fixture","test_roots":["./tests/"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"component":"fixture","test_roots":["./tests/"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}'
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+}
+
+@test "AB985: test roots the adoption check refuses are not guessed at" {
+  base_and_head_manifests \
+    '{"component":"fixture","test_roots":["tests","tests/unit"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"component":"fixture","test_roots":["tests","tests/unit"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}'
+  scope_verdict
+  [ "$status" -eq 3 ]
+  refused_by test-roots-unusable
+}
+
+@test "AB985: the default test roots and the root limit are the adoption check's" {
+  local a s
+  a="$(sed -n "/^_ADOPT_DEFAULT_ROOTS='/,/'\$/p" "$ADOPT" | sed '1s/^_ADOPT_DEFAULT_ROOTS=//')"
+  s="$(sed -n "/^_SCOPE_DEFAULT_ROOTS='/,/'\$/p" "$SCOPE" | sed '1s/^_SCOPE_DEFAULT_ROOTS=//')"
+  [ -n "$a" ]
+  [ "$a" = "$s" ]
+  a="$(sed -n 's/^_ADOPT_MAX_ROOTS=//p' "$ADOPT")"
+  s="$(sed -n 's/^_SCOPE_MAX_ROOTS=//p' "$SCOPE")"
+  [ -n "$a" ]
+  [ "$a" = "$s" ]
+}
+
+@test "AB985: a manifest over the size cap is not admitted, and is never parsed" {
+  local pad
+  pad="$(head -c 1100000 /dev/zero | tr '\0' x)"
+  base_and_head_manifests \
+    "{\"component\":\"${pad}\",\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"}]}" \
+    "{\"component\":\"${pad}\",\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"},{\"id\":\"REQ-9002\"}]}"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by too-large
+}
+
+@test "AB985: up to the cap of added ids is admitted; one more is not" {
+  a_project_with_requirement_mapped_verification
+  local i ids=(9001)
+  for i in $(seq 10001 10100); do ids+=("$i"); done
+  for i in "${ids[@]:1}"; do ann "$i"; done >"$WS/tests/many.bats"
+  manifest_with "${ids[@]}"
+  a_change_commits "one hundred named ids"
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq '.admitted[0].added_ids | length' <<<"$output")" -eq 100 ]
+
+  ann 10101 >>"$WS/tests/many.bats"
+  manifest_with "${ids[@]}" 10101
+  a_change_commits "one hundred and one"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by too-many-ids
+}
+
+@test "AB985: a file named like the revision range does not stop the diff" {
+  a_project_with_requirement_mapped_verification
+  ann 9002 >"$WS/tests/sample-9002.bats"
+  manifest_with 9001 9002
+  a_change_commits "add a named id"
+  : >"$WS/main...HEAD"
+
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
 }

@@ -43,21 +43,29 @@
 # the backstop, and it is an ALLOWLIST of exactly one shape. The manifest, when
 # outside the surface, is admitted only if:
 #
+#   * no other in-flight track's surface covers it (a file two tracks write is
+#     that track's stop too, whatever this change does to it; see .intersects);
 #   * the change MODIFIES it as a regular file (not created, deleted, retyped
 #     or turned into a symlink);
-#   * base and head each parse as exactly one JSON object with no duplicate key
-#     at any depth (jq keeps the LAST of two equal keys while a reviewer reads
-#     the first, so a duplicate would let the text say one thing and the
-#     comparison see another);
-#   * the PARSED documents are equal apart from `.requirements`, and removing
-#     the added entries from head's `.requirements` leaves base's array exactly,
+#   * base and head are each at most _SCOPE_MAX_MANIFEST_BYTES, asked of git
+#     before either is read, and each is UTF-8 text with no NUL or other
+#     control byte but TAB, LF and CR, checked before any parser sees it;
+#   * each side is read ONCE, by one jq stream reading, and that one reading
+#     is what is counted, typed, scanned for duplicate keys and compared: it
+#     is exactly one JSON object with no duplicate key at any depth (jq keeps
+#     the LAST of two equal keys while a reviewer reads the first), and every
+#     number or literal in it is spelt exactly as jq reads it, so equal values
+#     mean equal text;
+#   * the documents are equal apart from `.requirements`, and removing the
+#     added entries from head's `.requirements` leaves base's array exactly,
 #     in order — nothing removed, edited or reordered;
 #   * every added entry is exactly `{"id": "REQ-N"}`, an id base does not
-#     declare, added once; and at least one is added;
+#     declare, added once; at least one and at most _SCOPE_MAX_ADDED_IDS;
 #   * every added id is NAMED BY THIS CHANGE: a test file inside the declared
-#     surface carries an annotation for it at head that the same file did not
-#     carry at base. An id that only a pre-existing test names is not "its own
-#     new test", and stays excess.
+#     surface AND under the manifest's test roots (as the adoption check
+#     validates them, defaults included) carries an annotation for it at head
+#     that the same file did not carry at base. An id that only a pre-existing
+#     test names is not "its own new test", and stays excess.
 #
 # Everything else about the manifest stays excess (exit 3), with the rule that
 # refused it in `.not_admitted`. The manifest and the test files are written by
@@ -65,8 +73,8 @@
 # parsed by jq or matched by grep, never evaluated, sourced or glob-expanded.
 # A git step that fails here is "cannot compare" (exit 65), never "admitted".
 #
-# What counts as an annotation, and which files can carry one, is the adoption
-# check's vocabulary, COPIED here (this script must stay self-contained beside
+# What counts as an annotation, which files can carry one and where they may
+# live, is the adoption check's vocabulary, COPIED here (this script must stay self-contained beside
 # plan-tracks.sh). A test asserts the copies are identical; see
 # _SCOPE_ANNOTATION. The admission proves the id is NAMED by a new test, not
 # that the test is honest or passes — that is the adoption check's and the
@@ -155,6 +163,23 @@ _SCOPE_ID_RE='^REQ-[0-9]{1,18}$'
 _SCOPE_ID_JQ='\AREQ-[0-9]{1,18}\z'
 _SCOPE_OID_RE='^[0-9a-f]{40}([0-9a-f]{24})?$'
 
+# COPIED from scripts/verify-requirement-adoption.sh (_ADOPT_DEFAULT_ROOTS and
+# _ADOPT_MAX_ROOTS): where the adoption scan looks for tests when the manifest
+# declares no `test_roots`, and how many declared roots it accepts. A naming
+# test counts only under these roots, because only there does the adoption
+# check see it. The same drift test covers these copies.
+_SCOPE_DEFAULT_ROOTS='tests
+test
+spec'
+_SCOPE_MAX_ROOTS=64
+
+# Bounds, checked BEFORE the manifest is parsed (bytes) and before any test is
+# read (ids). Past either, the manifest is not admitted and stays excess: the
+# admission is a backstop for a Story that adds a few requirements, not a path
+# for bulk manifest rewrites, and every step below stays linear inside them.
+_SCOPE_MAX_MANIFEST_BYTES=1048576
+_SCOPE_MAX_ADDED_IDS=100
+
 _scope_refusal_code=""
 _scope_refusal_reason=""
 
@@ -204,30 +229,196 @@ _scope_ids_in_blob() {
   LC_ALL=C sort -u "$_scope_tmp/ann.ids" >"$2" 2>/dev/null || return 1
 }
 
-# _scope_one_object <file> <side> — exactly one JSON value, an object, with no
-# key repeated at ANY depth. Duplicates are found off jq's --stream events,
-# which still carry both occurrences: each key occurrence yields exactly one
-# event — its scalar leaf, or the close event of its container (whose path is
-# the container's last child, so the key's path is that minus one step).
-# Array indices never repeat, so only a repeated object key is reported.
-_scope_one_object() {
-  local f="$1" side="$2" n dups
-  n="$(jq -s 'length' "$f" 2>/dev/null)" \
-    || { _scope_refuse not-one-object "its ${side} content is not valid JSON"; return 1; }
-  [ "$n" = "1" ] \
-    || { _scope_refuse not-one-object "its ${side} content holds ${n} JSON values, not one"; return 1; }
-  jq -e 'type == "object"' "$f" >/dev/null 2>&1 \
-    || { _scope_refuse not-one-object "its ${side} content is not a JSON object"; return 1; }
-  dups="$(jq -rn --stream '
-            inputs
-            | if length == 2 then .[0]
-              elif (.[0] | length) >= 2 then .[0][:-1]
-              else empty end
-            | tojson' "$f" 2>/dev/null | LC_ALL=C sort | uniq -d)" \
-    || { _scope_refuse not-one-object "its ${side} content could not be scanned for duplicate keys"; return 1; }
-  [ -z "$dups" ] \
-    || { _scope_refuse duplicate-key "its ${side} content repeats a key, and only the last occurrence is read"; return 1; }
-  return 0
+# _scope_plain_text <file> <side> — the blob is UTF-8 text with no NUL and no
+# other C0 control byte but TAB, LF and CR; checked BEFORE any jq call.
+# jq 1.6's main-input reader drops the rest of a line after a NUL while
+# --slurpfile and --rawfile read past it, and it turns invalid UTF-8 into
+# U+FFFD; either way two readers of one blob would see two documents. So
+# such a blob is never parsed at all. `od` turns every byte into a number and
+# the awk below is a strict UTF-8 decoder (no overlong forms, no surrogates,
+# nothing past U+10FFFF); it exits 3 for a control byte, 4 for bad UTF-8.
+# shellcheck disable=SC2016  # awk source, not shell expansions
+_SCOPE_BYTES_AWK='
+{
+  for (i = 1; i <= NF; i++) {
+    b = $i + 0
+    if (need > 0) {
+      if (b < lo || b > hi) { bad = 4; exit }
+      lo = 128; hi = 191; need--
+      continue
+    }
+    if (b < 32) {
+      if (b == 9 || b == 10 || b == 13) continue
+      bad = 3; exit
+    }
+    if (b < 128) continue
+    if (b >= 194 && b <= 223) { need = 1; lo = 128; hi = 191 }
+    else if (b == 224) { need = 2; lo = 160; hi = 191 }
+    else if (b >= 225 && b <= 236) { need = 2; lo = 128; hi = 191 }
+    else if (b == 237) { need = 2; lo = 128; hi = 159 }
+    else if (b == 238 || b == 239) { need = 2; lo = 128; hi = 191 }
+    else if (b == 240) { need = 3; lo = 144; hi = 191 }
+    else if (b >= 241 && b <= 243) { need = 3; lo = 128; hi = 191 }
+    else if (b == 244) { need = 3; lo = 128; hi = 143 }
+    else { bad = 4; exit }
+  }
+}
+END { if (!bad && need > 0) bad = 4; exit bad + 0 }'
+
+_scope_plain_text() {
+  local f="$1" side="$2" rc=0
+  LC_ALL=C od -An -v -tu1 "$f" | LC_ALL=C awk "$_SCOPE_BYTES_AWK" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) _scope_refuse unsafe-bytes "its ${side} content holds a NUL or another control byte"; return 1 ;;
+    4) _scope_refuse unsafe-bytes "its ${side} content is not valid UTF-8"; return 1 ;;
+    *) _scope_stop "the ${side} content of ${_SCOPE_MANIFEST_REL} could not be checked byte by byte" ;;
+  esac
+}
+
+# _SCOPE_READ_JQ — ONE reading of one side, from which every judgement about
+# that side is taken: run as `jq -n --stream --rawfile text F <prog> F`, it
+# turns jq's --stream events into the value count, the type, the duplicate-key
+# scan and the normalised document the comparison reads. Nothing re-parses the
+# blob another way afterwards.
+#
+#   * Duplicates: each key occurrence yields exactly one event — its scalar
+#     leaf, or the close event of its container (whose path is the container's
+#     last child, so the key's path is that minus one step). Array indices
+#     never repeat, so only a repeated object key is reported.
+#   * The document is its LEAF events (path, scalar-or-empty-container); with
+#     no duplicate key they determine the value exactly, and sorted they ignore
+#     key order. `top` holds the leaves outside `.requirements`; `req` each
+#     requirements entry as its own sorted leaves, in array order (null when
+#     `.requirements` is not an array).
+#   * Literals are EXACT. jq reads a number as a double (so 100000000000000000001
+#     and ...002 compare equal) and is lax about spelling (01, 1., +1, NaN). The
+#     raw text, read once more as a string, is cut into its literal tokens
+#     outside strings, and that list must equal, in order, the stream's
+#     non-string scalars as jq would print them (a number through `+ 0`, which
+#     forces a double on every jq version). Each number is therefore written as
+#     the one canonical spelling of its value, and equal values mean equal text.
+#     The cut is split-based, not regex-based: jq 1.6's global regex match is
+#     quadratic. A \u escape for a surrogate is refused too: jq reads a lone low
+#     surrogate as U+FFFD, so two different escapes would compare equal.
+#   * `roots` is this side's `test_roots` as the adoption check validates it:
+#     its defaults when absent; otherwise a non-empty array of at most
+#     $max_roots printable-ASCII, relative paths without `..`, none containing
+#     the manifest and none equal to or nested in another. Each is normalised
+#     (empty and `.` segments dropped), as the adoption check's `cd -P` would.
+#     Any other value is `roots_error`, and no root is guessed at.
+# shellcheck disable=SC2016  # jq source, not shell expansions
+_SCOPE_READ_JQ='
+def refuse($c; $r): {code: $c, reason: $r};
+def cat: add // "";
+def sep($s): [.[] | ., $s] | cat;
+def roots($leaves):
+  [$leaves[] | select(.[0][0] == "test_roots")] as $t
+  | if ($t | length) == 0 then {roots: ($default_roots | split("\n") | map(select(length > 0)))}
+    elif any($t[]; (.[0] | length) != 2 or (.[0][1] | type) != "number" or (.[1] | type) != "string")
+      then {roots_error: "test_roots is not a non-empty array of paths"}
+    elif ($t | length) > $max_roots
+      then {roots_error: "test_roots declares more than \($max_roots) roots"}
+    else [$t[] | .[1]] as $raw
+      | if any($raw[]; length == 0 or (explode | any(.[]; . < 32 or . > 126)))
+          then {roots_error: "a test root is empty or not printable ASCII"}
+        elif any($raw[]; startswith("/"))
+          then {roots_error: "a test root is absolute"}
+        else [$raw[] | split("/") | map(select(. != "" and . != "."))] as $segs
+          | if any($segs[]; any(.[]; . == ".."))
+              then {roots_error: "a test root escapes with .."}
+            else [$segs[] | [.[] | ., "/"] | .[:-1] | cat] as $norm
+              | if any($norm[]; . == "" or . == ".claude")
+                  then {roots_error: "a test root contains the manifest"}
+                elif any(range(0; $norm | length) as $i | range(0; $norm | length) as $j
+                         | select($i != $j)
+                         | $norm[$i] == $norm[$j] or ($norm[$i] | startswith($norm[$j] + "/")); .)
+                  then {roots_error: "a test root is declared twice or nested in another"}
+                else {roots: $norm} end
+            end
+        end
+    end;
+[inputs] as $ev
+| ([$ev[] | select((length == 2 and (.[0] | length) == 0)
+                   or (length == 1 and (.[0] | length) == 1))] | length) as $n
+| if $n != 1 then refuse("not-one-object"; "holds \($n) JSON values, not one")
+  elif ($ev[0] | if (.[0] | length) == 0 then .[1] != {} else (.[0][0] | type) != "string" end)
+    then refuse("not-one-object"; "is not a JSON object")
+  elif ([$ev[] | if length == 2 then .[0] elif (.[0] | length) >= 2 then .[0][:-1] else empty end]
+        | group_by(.) | any(.[]; length > 1))
+    then refuse("duplicate-key"; "repeats a key, and only the last occurrence is read")
+  else
+    [$ev[] | select(length == 2)] as $leaves
+    | ($text | ltrimstr("﻿") | split("\\\\") | cat | split("\\\"") | cat
+       | split("\"")) as $parts
+    | ([range(0; $parts | length; 2) as $i | $parts[$i]] | sep(" ")
+       | reduce ("{", "}", "[", "]", ":", ",", "\t", "\n", "\r") as $c (.; split($c) | sep(" "))
+       | split(" ") | map(select(length > 0))) as $literals
+    | if $literals
+         != [$leaves[] | .[1] | select(type == "number" or type == "boolean" or type == "null")
+             | if type == "number" then . + 0 else . end | tojson]
+        then refuse("inexact-literal"; "spells a number or literal other than as jq reads it (for example 1.0, 01, NaN, or more digits than a double holds)")
+      elif any(range(1; $parts | length; 2) as $i | $parts[$i]; test("\\\\u[dD][89a-fA-F]"))
+        then refuse("inexact-literal"; "escapes a surrogate code point")
+      else
+        [$leaves[] | select(.[0][0] == "requirements")] as $r
+        | {code: null,
+           top: ([$leaves[] | select(.[0][0] != "requirements")] | sort),
+           req: (if $r == [[["requirements"], []]] then []
+                 elif ($r | length) > 0
+                      and all($r[]; (.[0] | length) >= 2 and (.[0][1] | type) == "number")
+                   then $r | group_by(.[0][1]) | map(map([.[0][2:], .[1]]) | sort)
+                 else null end)}
+        + roots($leaves)
+      end
+  end'
+
+# _scope_read_side <file> <side> <out> — 0 with the side read into <out>; 1
+# with the refusal set. The size is bounded by the caller before the blob is
+# read, and the bytes are checked before jq sees them.
+_scope_read_side() {
+  local f="$1" side="$2" out="$3" code reason
+  _scope_plain_text "$f" "$side" || return 1
+  if ! jq -n --stream --rawfile text "$f" \
+         --arg default_roots "$_SCOPE_DEFAULT_ROOTS" --argjson max_roots "$_SCOPE_MAX_ROOTS" \
+         "$_SCOPE_READ_JQ" "$f" >"$out" 2>/dev/null; then
+    _scope_refuse not-one-object "its ${side} content is not valid JSON"
+    return 1
+  fi
+  code="$(jq -r '.code // empty' "$out")" \
+    || _scope_stop "the ${side} reading of ${_SCOPE_MANIFEST_REL} could not be read back"
+  [ -z "$code" ] && return 0
+  reason="$(jq -r '.reason' "$out")" \
+    || _scope_stop "the ${side} reading of ${_SCOPE_MANIFEST_REL} could not be read back"
+  case "$code" in
+    not-one-object|duplicate-key|inexact-literal) _scope_refuse "$code" "its ${side} content ${reason}" ;;
+    *) _scope_stop "the ${side} reading of ${_SCOPE_MANIFEST_REL} returned an unknown result" ;;
+  esac
+  return 1
+}
+
+# _scope_blob_size_ok <object-id> <side> — the blob is no larger than the cap,
+# asked of git before a byte of it is read.
+_scope_blob_size_ok() {
+  local size
+  size="$(git -C "$_scope_ws" cat-file -s "$1" 2>/dev/null)" \
+    || _scope_stop "the ${2} size of ${_SCOPE_MANIFEST_REL} could not be read"
+  case "$size" in ''|*[!0-9]*) _scope_stop "the ${2} size of ${_SCOPE_MANIFEST_REL} is not a number" ;; esac
+  [ "${#size}" -le 12 ] && [ "$size" -le "$_SCOPE_MAX_MANIFEST_BYTES" ] && return 0
+  _scope_refuse too-large "its ${2} content is larger than ${_SCOPE_MAX_MANIFEST_BYTES} bytes"
+  return 1
+}
+
+# _scope_under_roots <path> — the path lies below one of the validated test
+# roots in $_scope_tmp/roots (one per line, printable ASCII, normalised).
+# `case` compares strings; a quoted root is matched literally, never as a glob.
+_scope_under_roots() {
+  local r
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    case "$1" in "$r"/*) return 0 ;; esac
+  done <"$_scope_tmp/roots"
+  return 1
 }
 
 # _scope_raw_fields <meta> — split one `git diff --raw` record header
@@ -269,43 +460,51 @@ _scope_admit_manifest() {
   m_so="$_sr_so"
   m_do="$_sr_do"
 
-  # 2. Both sides, as data.
+  # 2. Both sides, as data: bounded in size before a byte is read, checked
+  #    byte by byte before jq sees them, then each read ONCE (_SCOPE_READ_JQ).
+  _scope_blob_size_ok "$m_so" base || return 1
+  _scope_blob_size_ok "$m_do" changed || return 1
+  # DEFERRED: AB#1085 S5 S7 S8 R2 R3 R5 R6 R7
   git -C "$_scope_ws" cat-file blob "$m_so" >"$_scope_tmp/manifest.base" 2>/dev/null \
     || _scope_stop "the base content of ${_SCOPE_MANIFEST_REL} could not be read"
   git -C "$_scope_ws" cat-file blob "$m_do" >"$_scope_tmp/manifest.head" 2>/dev/null \
     || _scope_stop "the changed content of ${_SCOPE_MANIFEST_REL} could not be read"
-  _scope_one_object "$_scope_tmp/manifest.base" base || return 1
-  _scope_one_object "$_scope_tmp/manifest.head" changed || return 1
+  _scope_read_side "$_scope_tmp/manifest.base" base "$_scope_tmp/side.base" || return 1
+  _scope_read_side "$_scope_tmp/manifest.head" changed "$_scope_tmp/side.head" || return 1
 
-  # 3. The parsed comparison. Head's array, with the added entries taken out,
-  #    must BE base's array: walking head, an element equal to base's next one
-  #    is kept; anything else must be a well-formed new entry. An added entry's
-  #    id is never one base declares, so an added entry never equals a base
-  #    entry and the walk has exactly one reading.
-  jq -n --slurpfile b "$_scope_tmp/manifest.base" --slurpfile h "$_scope_tmp/manifest.head" \
-        --arg re "$_SCOPE_ID_JQ" '
+  # 3. The comparison, of the two readings (never of the blobs again). Head's
+  #    array, with the added entries taken out, must BE base's array: walking
+  #    head, an entry equal to base's next one is kept; anything else must be a
+  #    well-formed new entry. An added entry's id is never one base declares,
+  #    so an added entry never equals a base entry and the walk has exactly one
+  #    reading. The walk's state is one index, so it is linear: no array or
+  #    object grows inside it (jq 1.6 copies either on every update).
+  jq -n --slurpfile b "$_scope_tmp/side.base" --slurpfile h "$_scope_tmp/side.head" \
+        --arg re "$_SCOPE_ID_JQ" --argjson max "$_SCOPE_MAX_ADDED_IDS" '
     $b[0] as $B | $h[0] as $H
-    | if ($B.requirements | type) != "array" or ($H.requirements | type) != "array" then
-        {code: "no-requirements-array"}
-      elif ($B | del(.requirements)) != ($H | del(.requirements)) then
-        {code: "other-field-changed"}
+    | if $B.req == null or $H.req == null then {code: "no-requirements-array"}
+      elif $B.top != $H.top then {code: "other-field-changed"}
       else
-        $B.requirements as $BR
-        | ($BR | map(select(type == "object" and (.id | type) == "string") | {key: .id, value: true})
-               | from_entries) as $declared
-        | reduce $H.requirements[] as $e ({i: 0, added: [], seen: {}, code: null};
-            if .code != null then .
-            elif .i < ($BR | length) and $e == $BR[.i] then .i += 1
-            elif ($e | type) != "object" or ($e | keys) != ["id"] or ($e.id | type) != "string"
-                 or ($e.id | test($re) | not) then .code = "entry-shape"
-            elif $declared[$e.id] == true then .code = "existing-entries-changed"
-            elif .seen[$e.id] == true then .code = "duplicate-id"
-            else .added += [$e.id] | .seen[$e.id] = true
-            end)
-        | if .code != null then {code: .code}
-          elif .i != ($BR | length) then {code: "existing-entries-changed"}
-          elif (.added | length) == 0 then {code: "adds-nothing"}
-          else {code: null, added: .added}
+        $B.req as $BR | ($BR | length) as $nb
+        | ([$BR[][] | select(.[0] == ["id"] and (.[1] | type) == "string") | {key: .[1], value: true}]
+           | from_entries) as $declared
+        | (reduce $H.req[] as $e (0; if . < $nb and $e == $BR[.] then . + 1 else . end)) as $kept
+        | [foreach $H.req[] as $e ([0, false];
+             if .[0] < $nb and $e == $BR[.[0]] then [.[0] + 1, true] else [.[0], false] end;
+             if .[1] then empty
+             elif ($e | length) == 1 and $e[0][0] == ["id"] and ($e[0][1] | type) == "string"
+                  and ($e[0][1] | test($re))
+               then (if $declared[$e[0][1]] == true then {code: "existing-entries-changed"}
+                     else {id: $e[0][1]} end)
+             else {code: "entry-shape"} end)] as $extra
+        | [$extra[] | .id // empty] as $ids
+        | (first($extra[] | .code // empty) // null) as $bad
+        | if $bad != null then {code: $bad}
+          elif $kept != $nb then {code: "existing-entries-changed"}
+          elif ($ids | length) == 0 then {code: "adds-nothing"}
+          elif ($ids | length) > $max then {code: "too-many-ids"}
+          elif ($ids | unique | length) != ($ids | length) then {code: "duplicate-id"}
+          else {code: null, added: $ids}
           end
       end' >"$_scope_tmp/compare" 2>/dev/null \
     || _scope_stop "the base and changed ${_SCOPE_MANIFEST_REL} could not be compared"
@@ -326,20 +525,33 @@ _scope_admit_manifest() {
       _scope_refuse "$code" "an id is added more than once"; return 1 ;;
     adds-nothing)
       _scope_refuse "$code" "it adds no requirement id"; return 1 ;;
+    too-many-ids)
+      _scope_refuse "$code" "it adds more than ${_SCOPE_MAX_ADDED_IDS} requirement ids"; return 1 ;;
     *) _scope_stop "the manifest comparison returned an unknown result" ;;
   esac
   jq -r '.added[]' "$_scope_tmp/compare" >"$_scope_tmp/added" \
     || _scope_stop "the added ids could not be read back"
 
+  # 3b. Where a naming test may live: the base manifest's test roots, as the
+  #     adoption check validates them (identical at head: no other field
+  #     changed). A test outside them is one the adoption scan never reads.
+  if [ "$(jq -r 'has("roots")' "$_scope_tmp/side.base")" != "true" ]; then
+    _scope_refuse test-roots-unusable "$(jq -r '.roots_error // "its test_roots could not be read"' "$_scope_tmp/side.base")"
+    return 1
+  fi
+  jq -r '.roots[]' "$_scope_tmp/side.base" >"$_scope_tmp/roots" \
+    || _scope_stop "the test roots could not be read back"
+
   # 4. Every added id is named by this change: an annotation at head, in a
-  #    test file inside the declared surface, that the same path did not
-  #    carry at base.
+  #    test file inside the declared surface AND under a test root, that the
+  #    same path did not carry at base.
   : >"$_scope_tmp/named"
   while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     [ "$path" != "$_SCOPE_MANIFEST_REL" ] || continue
     _scope_raw_fields "$meta" || _scope_stop "a diff record is not in the expected form"
     case "$_sr_dm" in 100644|100755) ;; *) continue ;; esac
     _scope_is_test_file "$path" || continue
+    _scope_under_roots "$path" || continue
     hook_path_matches "$path" "${_scope_globs[@]}" || continue
     _scope_ids_in_blob "$_sr_do" "$_scope_tmp/ids.head" \
       || _scope_stop "a changed test file could not be read for the ids it names"
@@ -504,7 +716,7 @@ esac
 # nobody declared is exactly the out-of-scope change this check exists to
 # catch, and rename detection is what would hide it. With --no-renames both
 # halves are reported, and the excess is visible.
-_scope_changed="$(git -C "$_scope_ws" diff --name-only --no-renames "${_scope_base}"...HEAD)" \
+_scope_changed="$(git -C "$_scope_ws" diff --name-only --no-renames "${_scope_base}"...HEAD --)" \
   || _scope_stop "the diff against '${_scope_base}' could not be computed"
 
 # Uncommitted work is invisible to base...HEAD. Publishing already requires a
@@ -526,45 +738,17 @@ while IFS= read -r _f; do
   fi
 done <<<"$_scope_changed"
 
-# --- the one admitted edit outside the surface -------------------------------
-#
-# Only ever REMOVES the manifest from the excess, and only when every rule in
-# the header holds; it adds nothing to the surface and judges no other file.
-: >"$_scope_tmp/admitted"
-: >"$_scope_tmp/not_admitted"
-if grep -qxF -- "$_SCOPE_MANIFEST_REL" "$_scope_tmp/excess"; then
-  git -C "$_scope_ws" diff --raw -z --no-abbrev --no-renames "${_scope_base}"...HEAD >"$_scope_tmp/raw" \
-    || _scope_stop "the diff records against '${_scope_base}' could not be computed"
-  if _scope_admit_manifest; then
-    _scope_rc=0
-    grep -vxF -- "$_SCOPE_MANIFEST_REL" "$_scope_tmp/excess" >"$_scope_tmp/excess.kept" || _scope_rc=$?
-    [ "$_scope_rc" -le 1 ] || _scope_stop "the admitted manifest could not be taken out of the excess"
-    mv "$_scope_tmp/excess.kept" "$_scope_tmp/excess" \
-      || _scope_stop "the admitted manifest could not be taken out of the excess"
-    jq -Rsc --arg path "$_SCOPE_MANIFEST_REL" \
-      '{path:$path, rule:"adds-ids-its-own-new-tests-name", added_ids:(split("\n") | map(select(length > 0)))}' \
-      <"$_scope_tmp/added" >"$_scope_tmp/admitted" \
-      || _scope_stop "the admission could not be recorded"
-    _scope_announce "admitted outside the surface: ${_SCOPE_MANIFEST_REL} only adds $(tr '\n' ' ' <"$_scope_tmp/added")— each named by a test this change adds"
-  else
-    jq -nc --arg path "$_SCOPE_MANIFEST_REL" --arg code "$_scope_refusal_code" \
-          --arg reason "$_scope_refusal_reason" '{path:$path, code:$code, reason:$reason}' \
-      >"$_scope_tmp/not_admitted" \
-      || _scope_stop "the refused admission could not be recorded"
-    _scope_announce "${_SCOPE_MANIFEST_REL} is not admitted outside the surface (${_scope_refusal_code}): ${_scope_refusal_reason}"
-  fi
-fi
-
-_scope_excess_json="$(jq -Rsc 'split("\n") | map(select(length > 0))' <"$_scope_tmp/excess")"
-_scope_excess_n="$(printf '%s' "$_scope_excess_json" | jq 'length')"
-
 # --- whose track does the excess reach into? ---------------------------------
 #
 # An excess file is this item's problem; an excess file that another in-flight
 # item declared is THAT TRACK's problem too, and it has to stop as well — it
 # may already be writing the same file.
+#
+# Computed on the WHOLE excess, BEFORE the manifest admission below: a
+# manifest another track declares is a file two tracks write, whatever shape
+# this change gives it, so it is never admitted and that track is told too.
 : >"$_scope_tmp/intersects"
-if [ -n "$_scope_map" ] && [ "$_scope_excess_n" -gt 0 ]; then
+if [ -n "$_scope_map" ] && [ -s "$_scope_tmp/excess" ]; then
   while IFS= read -r _other; do
     [ -n "$_other" ] || continue
     [ "$_other" = "$_scope_item" ] && continue
@@ -588,6 +772,56 @@ if [ -n "$_scope_map" ] && [ "$_scope_excess_n" -gt 0 ]; then
       <"$_scope_tmp/hit" >>"$_scope_tmp/intersects"
   done < <(jq -r '.items[]?.id' "$_scope_map")
 fi
+
+# --- the one admitted edit outside the surface -------------------------------
+#
+# Only ever REMOVES the manifest from the excess, and only when every rule in
+# the header holds; it adds nothing to the surface and judges no other file.
+# An admitted manifest is in no `.intersects` entry (see above), so the
+# intersects stay true of the excess that is left.
+: >"$_scope_tmp/admitted"
+: >"$_scope_tmp/not_admitted"
+_scope_admitted=no
+if grep -qxF -- "$_SCOPE_MANIFEST_REL" "$_scope_tmp/excess"; then
+  _scope_rc=0
+  if [ -s "$_scope_tmp/intersects" ]; then
+    jq -e -s --arg path "$_SCOPE_MANIFEST_REL" 'any(.[]; any(.paths[]; . == $path))' \
+      "$_scope_tmp/intersects" >/dev/null 2>&1 || _scope_rc=$?
+  else
+    _scope_rc=1
+  fi
+  case "$_scope_rc" in
+    0) _scope_refuse another-track-declares-it \
+         "another in-flight track's surface covers it, so two tracks would write it (see .intersects)" \
+         || true
+       _scope_admitted=no ;;
+    1) git -C "$_scope_ws" diff --raw -z --no-abbrev --no-renames "${_scope_base}"...HEAD -- >"$_scope_tmp/raw" \
+         || _scope_stop "the diff records against '${_scope_base}' could not be computed"
+       if _scope_admit_manifest; then _scope_admitted=yes; else _scope_admitted=no; fi ;;
+    *) _scope_stop "the tracks the excess intersects could not be read back" ;;
+  esac
+  if [ "$_scope_admitted" = yes ]; then
+    _scope_rc=0
+    grep -vxF -- "$_SCOPE_MANIFEST_REL" "$_scope_tmp/excess" >"$_scope_tmp/excess.kept" || _scope_rc=$?
+    [ "$_scope_rc" -le 1 ] || _scope_stop "the admitted manifest could not be taken out of the excess"
+    mv "$_scope_tmp/excess.kept" "$_scope_tmp/excess" \
+      || _scope_stop "the admitted manifest could not be taken out of the excess"
+    jq -Rsc --arg path "$_SCOPE_MANIFEST_REL" \
+      '{path:$path, rule:"adds-ids-its-own-new-tests-name", added_ids:(split("\n") | map(select(length > 0)))}' \
+      <"$_scope_tmp/added" >"$_scope_tmp/admitted" \
+      || _scope_stop "the admission could not be recorded"
+    _scope_announce "admitted outside the surface: ${_SCOPE_MANIFEST_REL} only adds $(tr '\n' ' ' <"$_scope_tmp/added")— each named by a test this change adds"
+  else
+    jq -nc --arg path "$_SCOPE_MANIFEST_REL" --arg code "$_scope_refusal_code" \
+          --arg reason "$_scope_refusal_reason" '{path:$path, code:$code, reason:$reason}' \
+      >"$_scope_tmp/not_admitted" \
+      || _scope_stop "the refused admission could not be recorded"
+    _scope_announce "${_SCOPE_MANIFEST_REL} is not admitted outside the surface (${_scope_refusal_code}): ${_scope_refusal_reason}"
+  fi
+fi
+
+_scope_excess_json="$(jq -Rsc 'split("\n") | map(select(length > 0))' <"$_scope_tmp/excess")"
+_scope_excess_n="$(printf '%s' "$_scope_excess_json" | jq 'length')"
 
 # The finding names the SURFACE it judged against and where that surface came
 # from. Without those two fields "within_surface: true" is unfalsifiable after
