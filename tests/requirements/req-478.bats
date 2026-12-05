@@ -392,3 +392,27 @@ nojq_verdict_of() {
   rc=0; out="$(agent_session_attempts_to_edit Write "$WORK/p/home/hooks/x.sh" 2>&1 >/dev/null)" || rc=$?
   [ "$rc" -eq 0 ]; [ -z "$out" ]
 }
+
+# @verifies REQ-478
+@test "REQ-478: --verdict adds one line and changes nothing else - stdout, exit and stderr of a plain run are the run's with --verdict, less that last line" {
+  mkproject "$WORK/p"
+  local target withmarker input plain_out plain_err plain_rc verd_out verd_err verd_rc
+  for target in "$WORK/p/home/hooks/x.sh" "$WORK/p/docs/y.md" "$WORK/p/.claude/wi-context.json" "$WORK/nowhere/z"; do
+    for withmarker in 0 1; do
+      rm -f "$WORK/p/.claude/wi-context.json"
+      if [ "$withmarker" -eq 1 ] && [ "$target" != "$WORK/p/.claude/wi-context.json" ]; then mkmarker "$WORK/p"; fi
+      input="$(printf '{"tool_name":"Write","tool_input":{"file_path":"%s"}}' "$target")"
+      plain_rc=0
+      plain_out="$(printf '%s' "$input" | "$HOOKS/gate-tracked-edit.sh" 2>"$WORK/plain.err")" || plain_rc=$?
+      plain_err="$(cat "$WORK/plain.err")"
+      verd_rc=0
+      verd_out="$(printf '%s' "$input" | "$HOOKS/gate-tracked-edit.sh" --verdict 2>"$WORK/verd.err")" || verd_rc=$?
+      verd_err="$(sed '$d' "$WORK/verd.err")"
+      [ "$plain_rc" -eq "$verd_rc" ] || { echo "$target: exit $plain_rc vs $verd_rc" >&2; return 1; }
+      [ "$plain_out" = "$verd_out" ] || { echo "$target: stdout differs" >&2; return 1; }
+      [ "$plain_err" = "$verd_err" ] || { echo "$target: stderr differs" >&2; return 1; }
+      tail -n 1 "$WORK/verd.err" | grep -q '^VERDICT: ' || { echo "$target: no verdict line" >&2; return 1; }
+      ! grep -q '^VERDICT:' "$WORK/plain.err"
+    done
+  done
+}

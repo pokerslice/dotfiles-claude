@@ -2452,8 +2452,10 @@ spec_log_needed() {
   [ "$status" -ne 0 ]
   [ -f "$(spec_log)" ]
   local top; top="$(cd -P "$TARGET" && pwd -P)"
-  jq -e --arg p "$top" 'select(.event == "fault" and .project == $p and .path == ".claude/onboarding.json" and (.reason | length) > 0 and (.ts | test("^[0-9]{4}-.*Z$")))' \
-    "$(spec_log)" | grep -q true
+  # jq -e on a log with no line at all exits 0 (the filter never runs), so the
+  # entry is asked for with `any(inputs; ...)`, which is false on an empty log.
+  jq -en --arg p "$top" 'any(inputs; select(.event == "fault" and .project == $p and .path == ".claude/onboarding.json" and (.reason | length) > 0 and (.ts | test("^[0-9]{4}-.*Z$"))) | true)' \
+    "$(spec_log)" >/dev/null
 }
 
 # @verifies REQ-478
@@ -2690,4 +2692,19 @@ gate_fixture() {
   [ "$status" -ne 0 ]
   [ ! -e "$(rec_file)" ]
   [ "$(jq -r 'select(.hook == "onboard-record") | .event' "$(spec_log)" | grep -c .)" -eq 0 ]
+}
+
+# @verifies REQ-478
+@test "REQ-478: A protected edit without work-item context is denied - a function the caller exported (BASH_FUNC_*) cannot make the gate answer without judging" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # no marker. An exported `cat` that hands the gate an empty tool call, which
+  # the gate allows ("no path") at exit 0 - if the gate's shell inherits it.
+  cat() { printf '{}'; }
+  export -f cat
+  run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  unset -f cat
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
 }
