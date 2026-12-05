@@ -2761,15 +2761,18 @@ gate_fixture() {
   grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
 }
 
-@test "hardening (supporting, proves no scenario): what the caller exports to record.sh does not reach the gate - with the marker, a CLAUDE_GATE_OVERRIDE, a git ceiling at the record's directory and a GIT_DIR change nothing, and the record is made" {
+@test "hardening (supporting, proves no scenario): what the caller exports to record.sh does not reach the gate - with the marker, a CLAUDE_GATE_OVERRIDE and a GIT_DIR change nothing, and the record is made" {
   mk_target
   declare_posture adopting
   commit_all
   mark
   # Each is a way to make the gate answer differently if it reached it: the
-  # override would make it allow on the override; the ceiling would hide the
-  # repository from git in the record's directory; GIT_DIR would name another.
-  CLAUDE_GATE_OVERRIDE=1 GIT_CEILING_DIRECTORIES="$TARGET/.claude" GIT_DIR="${BATS_TEST_TMPDIR}/nowhere" \
+  # override would make it allow on the override (which record.sh refuses as no
+  # judgement of the path), GIT_DIR would name another repository. A
+  # GIT_CEILING_DIRECTORIES is not tried here: one that hides the repository
+  # from the gate hides it from record.sh's own git as well, which refuses at
+  # once, so it cannot tell whether the gate was reached.
+  CLAUDE_GATE_OVERRIDE=1 GIT_DIR="${BATS_TEST_TMPDIR}/nowhere" \
     run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   [ -e "$(rec_file)" ]
