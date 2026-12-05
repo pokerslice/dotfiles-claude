@@ -82,6 +82,7 @@
 #     `id`; the one-writer `runner` rule; and its only bootstrap — writes made
 #     while no gate.json exists at all. Stricter than the edit gate, a marker
 #     that is a symlink is refused, and CLAUDE_GATE_OVERRIDE is not honoured.
+# DEFERRED: AB#1084 (R2, R15, SR-9, CR-5)
 #     Unless the scrub below is defeated, every record written is logged to the
 #     gate's evidence log (hook_log_event_checked), BEFORE the rename: the
 #     entry is written and read back, and a log that cannot take it means no
@@ -238,6 +239,7 @@
 # posix round trip leaves two things as they are, and neither is claimed away:
 # bash 5 leaves inherit_errexit on after it, and a caller's POSIXLY_CORRECT is
 # not passed on to the children.
+# DEFERRED: AB#1084 (R10, R11, R12, R16, R17)
 POSIXLY_CORRECT=y
 case ":${SHELLOPTS-}:" in *:posix:*) _scrub_ok=1;; *) _scrub_ok=;; esac
 _scrub_ok=${_scrub_ok:?record.sh: could not enter the shell mode its scrub needs — nothing was done}
@@ -677,6 +679,7 @@ record_verdict() {
 # logs under. PATH is the caller's: this script finds jq and git by it too.
 GATE_ENV_KEEP=(PATH TMPDIR LANG LANGUAGE RUNNER_ID CLAUDE_SESSION_ID)
 REAL_HOME="${HOME:-/nonexistent}"
+# DEFERRED: AB#1084 (R5, CR-1)
 gate_env() {
   local home="$1" v; shift
   local -a keep=()
@@ -1581,6 +1584,7 @@ if ! record_verdict "$tmp"; then
   refuse "internal: the record about to be written $why — nothing was recorded"
 fi
 chmod 644 "$tmp"
+# DEFERRED: AB#1084 (R8, CR-2, CR-3)
 
 # Evidence BEFORE effect: every record written is in the gate's evidence log,
 # and the work item it was written under. The entry is written and read back

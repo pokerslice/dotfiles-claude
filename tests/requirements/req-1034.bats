@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# DEFERRED: AB#1084 (R14, CR-4)
 #
 # @verifies REQ-1034
 # REQ-1034 — onboarding makes the Operator CHOOSE the governance rung: every rung

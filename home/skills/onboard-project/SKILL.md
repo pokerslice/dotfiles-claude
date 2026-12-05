@@ -181,6 +181,7 @@ declared without one.
    control. Every record written is in the gate's evidence log before it takes
    effect: `set-rung` writes the entry and reads it back first, and a log that
    cannot take it means nothing is recorded.
+<!-- DEFERRED: AB#1084 (SR-8, R15) -->
 
 **`chosen_by` and `chosen_at` are labels, not proof.** `chosen_by` is the
 target repository's git `user.name`, which anyone can set, and nothing in the
