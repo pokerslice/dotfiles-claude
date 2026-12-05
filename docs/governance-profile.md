@@ -233,13 +233,19 @@ than keeping its own list, and it refuses:
   it cannot parse), no line, a line outside the vocabulary, an exit code that disagrees
   with the line — means the gate could not be asked, and is a refusal. `record.sh`
   also checks that, in the gate's environment, git names the repository it
-  means as the toplevel. The gate runs under `env -i` with an allowlist (`PATH`,
-  `TMPDIR`, the locale, `RUNNER_ID`, `CLAUDE_SESSION_ID`, and `HOME`,
-  `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` as set by `record.sh`), so nothing the
-  caller exported — `BASH_ENV`, `GIT_CEILING_DIRECTORIES`, any `GIT_*` — steers
-  it. `protects` answers yes only on `deny protected-no-marker`. `check`'s dry
-  run logs nowhere but sees the user's own global git configuration, so it
-  answers as `set-rung` will. Every record written is in the gate's evidence
+  means as the toplevel. The gate's own process runs under `env -i` with an
+  allowlist (`PATH`, `TMPDIR`, the locale, `RUNNER_ID`, `CLAUDE_SESSION_ID`,
+  and `HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` as set by `record.sh`), so
+  nothing the caller exported — `BASH_ENV`, exported functions,
+  `GIT_CEILING_DIRECTORIES`, any `GIT_*` — steers the gate. `record.sh`'s own
+  shell, which starts the gate, reads its verdict and writes the evidence, is
+  the caller's: it drops the functions and aliases it inherited (exported or
+  defined in `BASH_ENV`) before its first command, and trusts the rest of its
+  caller's shell — `PATH`, `BASH_ENV`'s other effects, the shell's own
+  variables and options — like any script a runner calls. `protects` answers
+  yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere but
+  sees the user's own global git configuration, so it answers as `set-rung`
+  will. Every record written is in the gate's evidence
   log before it takes effect: the entry is written and read back first, and a
   log that cannot take it means nothing is recorded. The
   marker is a process guard the runner can satisfy, not a boundary:
