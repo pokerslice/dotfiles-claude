@@ -92,12 +92,15 @@
 #     allowlist (gate_env), so nothing the caller exported steers the gate.
 #     This script's own shell — the one that starts the gate, reads its verdict
 #     and writes the evidence — is the caller's: before its first ordinary
-#     command it drops every function and alias it inherited (exported or
-#     defined in BASH_ENV), clears the DEBUG, RETURN and ERR traps, and refuses
-#     — "nothing was done" — when a function cannot be dropped (a readonly one);
-#     it trusts the rest of its caller's shell (PATH, BASH_ENV's variables and
-#     options, the shell's own variables) like any script a runner calls (the
-#     scrub, below, says exactly what is and is not covered).
+#     command it switches tracing off, clears the DEBUG, RETURN, ERR and CHLD
+#     traps, and drops every function and alias it inherited (exported or
+#     defined in BASH_ENV), and refuses — "nothing was done" — when a function
+#     cannot be dropped (a readonly one). That is complete for exported
+#     functions and for functions and aliases a BASH_ENV merely defines; a
+#     BASH_ENV, or the caller's variables and options, can defeat it, which
+#     stays inside the declared trust (like any script a runner calls) with the
+#     evidence log naming the run. The scrub, below, says exactly what is and
+#     is not covered.
 #     This is a PROCESS GUARD, NOT A BOUNDARY: this script
 #     runs through Bash, where writing the marker is neither gated nor logged,
 #     so whoever runs it can satisfy the guard. It keeps a careful agent on the
@@ -181,14 +184,20 @@
 # (BASH_FUNC_*) or defined in BASH_ENV, or an alias, would replace a command
 # this script — and the edit gate's library it sources — calls by name, among
 # them the ones that start the gate, read its verdict and write the evidence
-# entry. None is wanted, and none is left standing:
+# entry. The scrub below drops them, in this order:
 #   1. POSIX mode, entered by the one assignment no function can stand in for
 #      (POSIXLY_CORRECT=y), finds the SPECIAL builtins before any function, so
-#      `\unset`, `\trap` and `\exit` below are the shell's own whatever the
-#      caller defined. Posix mode is checked (SHELLOPTS) before it is relied
-#      on, and a shell that could not enter it ends here, with no command
-#      called, by an expansion (${var:?}) that is not a command either.
-#   2. The one function name the rest of the scrub needs is dropped there:
+#      `\set`, `\trap`, `\unset` and `\exit` below are the shell's own whatever
+#      the caller defined. Posix mode is checked (SHELLOPTS) before it is relied
+#      on; when it was not entered, the shell ends there with nothing done, by
+#      an expansion (${var:?}) rather than a command (readonly variables of the
+#      caller's can defeat that check, below).
+#   2. Tracing and the traps that run between commands are switched off FIRST
+#      (`\set +xv`; DEBUG, RETURN, ERR and CHLD cleared), so that no trace and
+#      no trap runs between the commands that follow. A DEBUG trap runs before the command
+#      that clears it, so it can still define a function there; step 3 drops
+#      what it defined.
+#   3. The one function name the rest of the scrub needs is dropped:
 #      `builtin`. A `builtin` that cannot be dropped (readonly) ends the shell
 #      — a refusal, nothing done. Posix mode is then left again (it is not the
 #      mode this script is written for; `unset POSIXLY_CORRECT` leaves it on
@@ -197,27 +206,41 @@
 #      the aliases' removal is backslash-escaped (an alias is never expanded
 #      for it); only the `case` word before them could still be one, and an
 #      alias on it is the caller's own code running before the scrub (below).
-#   3. Every command from here on that could be a function — read, unset,
-#      declare, unalias — is called as `builtin <name>`, so an exported `read`
-#      that unsets itself and returns 1, an `unset`, a `declare` are never
-#      run. The DEBUG, RETURN and ERR traps are cleared (a trap that defines a
-#      function before each command would otherwise put one back), aliases are
-#      removed (and leaving posix mode turns their expansion off again), and
-#      every function still defined is unset, one by one.
-#   4. What is left is CHECKED, not assumed: a function that survived (a
+#   4. Every command from here on that could be a function — read, unset,
+#      declare, unalias — is called as `builtin <name>`, aliases are removed
+#      (and leaving posix mode turns their expansion off again), and every
+#      function still defined is unset, one by one.
+#   5. What is left is CHECKED, not assumed: a function that survived (a
 #      `readonly -f` one, which `unset -f` cannot remove) is a refusal, with
 #      nothing done and nothing written.
-# What remains the caller's, and is trusted: its variables and shell options
-# (PATH, IFS, SHELLOPTS, BASH_ENV's other effects and the like), and whatever
-# its BASH_ENV, an alias or a DEBUG trap ran BEFORE `\unset -f builtin` below —
-# a caller who controls this shell controls this script (gate_env bounds only
-# the gate's own process). A DEBUG trap is cleared, not refused: it is not a
-# function and nothing here can tell what it did, only stop it running again.
+# What this holds, and what it does not. It is complete for functions the
+# caller exported (BASH_FUNC_*) and for functions and aliases a BASH_ENV merely
+# defines — a DEBUG trap that defines one, too, up to the command that clears
+# it: none of them is run, and a readonly one makes this script refuse. It is
+# NOT a boundary against a caller who controls this shell's startup, variables
+# or options: a BASH_ENV, or the caller's shell variables and options, can
+# defeat it. The means shown are `enable -n unset` (a disabled special
+# builtin, so a function stands in for `\unset`); `shopt -s extdebug` turned on
+# from a DEBUG trap that then returns non-zero, which skips the scrub's own
+# commands; `readonly POSIXLY_CORRECT` with `readonly _scrub_ok`, which lets
+# the posix check pass without posix mode; and an exported SHELLOPTS=xtrace
+# with a PS4 that runs commands (bash 5.3's `${ cmd; }` runs in this shell),
+# which run until `\set +xv` has switched tracing off. A signal trap other than
+# the CHLD one cleared above is not stopped either (not shown: a signal the
+# caller delivers runs it). What a BASH_ENV, an alias, a trap or a PS4 ran
+# before the commands that clear them is the caller's own code running before
+# the scrub. That stays inside the declared trust — a caller who controls this
+# shell controls this script (gate_env bounds only the gate's own process) —
+# and the evidence log still names the run. The posix round trip leaves two
+# things as they are, and neither is claimed away: bash 5 leaves
+# inherit_errexit on after it, and a caller's POSIXLY_CORRECT is not passed on
+# to the children.
 POSIXLY_CORRECT=y
 case ":${SHELLOPTS-}:" in *:posix:*) _scrub_ok=1;; *) _scrub_ok=;; esac
 _scrub_ok=${_scrub_ok:?record.sh: could not enter the shell mode its scrub needs — nothing was done}
+\set +xv
+\trap - DEBUG RETURN ERR CHLD
 \unset -f builtin || \exit 1
-\trap - DEBUG RETURN ERR
 \builtin unalias -a 2>/dev/null
 builtin unset POSIXLY_CORRECT
 while IFS= builtin read -r _inherited_fn; do

@@ -2882,6 +2882,56 @@ gate_fixture() {
   grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
 }
 
+# SR-5: a DEBUG trap runs before every command, including the one that clears
+# it. The traps are cleared BEFORE `builtin` is dropped, so a `builtin` the trap
+# defines on its last run is dropped with it; cleared after, it would survive
+# (`builtin` is not a special builtin) and answer the survivor check itself.
+@test "hardening (supporting, proves no scenario): a DEBUG trap that defines a forging builtin after builtin is dropped, with a forged env, is no way past the scrub - refused, nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # the forging builtin answers `declare -F` with nothing and `unset -f` with
+  # success, so a surviving one would hide the forged env from the check
+  printf '%s\n' 'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    '_fb() { builtin() { case "$1" in declare) [ "${2-}" = -F ] && return 0;; unset) [ "${2-}" = -f ] && return 0;; esac; command "$@"; }; }' \
+    "trap '_fb' DEBUG" >"${BATS_TEST_TMPDIR}/be-dbg.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-dbg.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a CHLD trap in the caller's BASH_ENV that puts a forged env back once a child has exited is cleared - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  local forge='env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }'
+  printf '%s\n' "$forge" "trap '$forge' CHLD" >"${BATS_TEST_TMPDIR}/be-chld.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-chld.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): an exported SHELLOPTS=xtrace with a PS4 that defines a forged env once the scrub has run is switched off by the scrub - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # a PS4 runs in the traced shell before each command it shows; one that
+  # defines the forged env only once the script has set SCRIPT_DIR, the first
+  # thing after the scrub, is past the survivor check, and would stand in for
+  # the gate's env if tracing were still on. Only bash 5.3 can run commands in a
+  # PS4 in the current shell (${ cmd; }); elsewhere the PS4 is a plain string
+  # and the test passes without proving anything.
+  printf '%s\n' 'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    >"${BATS_TEST_TMPDIR}/forge-ps4.sh"
+  run bash -c 'exec 9>/dev/null
+    exec /usr/bin/env SHELLOPTS=xtrace BASH_XTRACEFD=9 "PS4=+ \${ case \"\${SCRIPT_DIR+x}\" in x) . ${0};; esac; }" bash "$@"' "${BATS_TEST_TMPDIR}/forge-ps4.sh" "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
 @test "hardening (supporting, proves no scenario): an alias in the caller's BASH_ENV that stands in for env and answers the gate's verdict itself is removed - nothing is recorded" {
   mk_target
   declare_posture adopting

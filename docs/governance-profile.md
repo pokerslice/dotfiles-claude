@@ -239,16 +239,28 @@ than keeping its own list, and it refuses:
   nothing the caller exported — `BASH_ENV`, exported functions,
   `GIT_CEILING_DIRECTORIES`, any `GIT_*` — steers the gate. `record.sh`'s own
   shell, which starts the gate, reads its verdict and writes the evidence, is
-  the caller's: before its first ordinary command it drops every function and
-  alias it inherited (exported or defined in `BASH_ENV`), using only
-  shell-builtin commands that a function of the caller's cannot stand in for,
-  clears the `DEBUG`, `RETURN` and `ERR` traps, and refuses — "nothing was
-  done" — if any function is still defined afterwards (a `readonly -f` one
-  cannot be dropped). It trusts the rest of its caller's shell — `PATH`,
-  `BASH_ENV`'s variables and options, the shell's own variables — and
-  whatever the caller's `BASH_ENV`, an alias or a `DEBUG` trap itself ran
-  before the scrub had dropped `builtin`, like any script a runner calls; a
-  `DEBUG` trap is cleared, not refused. `protects` answers
+  the caller's: before its first ordinary command it enters posix mode (whose
+  special builtins no function can replace), switches `xtrace` and `verbose`
+  off, clears the `DEBUG`, `RETURN`, `ERR` and `CHLD` traps, drops `builtin`,
+  then drops every function and alias it inherited, and refuses — "nothing
+  was done" — if any function is still defined afterwards (a `readonly -f`
+  one cannot be dropped). That scrub is complete for exported functions
+  (`BASH_FUNC_*`) and for functions and aliases a `BASH_ENV` merely defines,
+  a `DEBUG` trap that defines one included (it is dropped with the rest). It
+  is not a boundary against a `BASH_ENV`, or the caller's shell variables and
+  options, which can defeat it: `enable -n unset`, `extdebug` turned on from
+  a `DEBUG` trap that then returns non-zero (which skips the scrub's own
+  commands), `readonly POSIXLY_CORRECT` with a readonly `_scrub_ok`, and an
+  exported `SHELLOPTS=xtrace` with a `PS4` that runs commands (until tracing
+  is switched off); a signal trap other than `CHLD` is not stopped either.
+  What the caller's `BASH_ENV`, an alias, a trap or a `PS4` ran before the
+  commands that clear them is the caller's own code running before the
+  scrub. All of that stays inside the declared trust, like any script a
+  runner calls — a caller who controls the shell controls `record.sh` — and
+  the evidence log still names the run. The scrub does not undo two effects
+  of its posix round trip: bash 5 leaves `inherit_errexit` on, and a caller's
+  `POSIXLY_CORRECT` is not passed on to children. It trusts the rest of its
+  caller's shell too (`PATH`, `IFS`, `SHELLOPTS`). `protects` answers
   yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere but
   sees the user's own global git configuration, so it answers as `set-rung`
   will. Every record written is in the gate's evidence
