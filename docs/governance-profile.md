@@ -222,14 +222,26 @@ than keeping its own list, and it refuses:
   non-empty string `id`, the one-writer `runner` rule, and its only exemption —
   a write made while no `gate.json` exists. `record.sh` is stricter in two
   ways: a symlinked marker is refused, and `CLAUDE_GATE_OVERRIDE` is not
-  honoured. The gate's answer is read strictly: a refusal is an exit 2 that
-  carries its `BLOCKED:` line, and an exit 0 counts as allowed only once
-  `record.sh` has established what the gate needs to judge — `jq`, the
-  repository's toplevel as the gate will find it from `.claude`, and a
-  `gate.json` it can parse — because the gate allows every write on those
-  faults. Anything else (a crash, a fault, another exit) means the gate could
-  not be asked, and is a refusal. `check`'s dry run logs nowhere but sees the
-  user's own global git configuration, so it answers as `set-rung` will. Every record written is logged to the gate's evidence log. The
+  honoured. The gate is run with `--verdict`, which makes its last stderr line
+  one `VERDICT: allow|deny|fault <reason>` from a closed vocabulary, and only
+  that line is read: `allow` (for the record's own path) is allowed, `deny
+  protected-no-marker` is a refusal for want of the marker, any other `deny`
+  (another runner holds the workspace, a name the gate cannot judge) is a
+  refusal for that reason, and everything else — a `fault` (the gate allows
+  what it cannot judge: no `jq` in a project that declares nothing — in a gated
+  project the gate refuses without `jq`, a `deny` — no toplevel, a `gate.json`
+  it cannot parse), no line, a line outside the vocabulary, an exit code that disagrees
+  with the line — means the gate could not be asked, and is a refusal. `record.sh`
+  also checks that, in the gate's environment, git names the repository it
+  means as the toplevel. The gate runs under `env -i` with an allowlist (`PATH`,
+  `TMPDIR`, the locale, `RUNNER_ID`, `CLAUDE_SESSION_ID`, and `HOME`,
+  `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` as set by `record.sh`), so nothing the
+  caller exported — `BASH_ENV`, `GIT_CEILING_DIRECTORIES`, any `GIT_*` — steers
+  it. `protects` answers yes only on `deny protected-no-marker`. `check`'s dry
+  run logs nowhere but sees the user's own global git configuration, so it
+  answers as `set-rung` will. Every record written is in the gate's evidence
+  log before it takes effect: the entry is written and read back first, and a
+  log that cannot take it means nothing is recorded. The
   marker is a process guard the runner can satisfy, not a boundary:
   `record.sh` runs through Bash, where writing a marker is neither gated nor
   logged, so review of the change remains the control;

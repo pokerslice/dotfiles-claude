@@ -2555,3 +2555,139 @@ spec_log_needed() {
   jq -e . "$(spec_log)" >/dev/null
   [ "$(jq -r 'select(.hook == "gate-tracked-edit" or .hook == "onboard-record") | .event' "$(spec_log)" | paste -sd, -)" = "deny,context" ]
 }
+
+# ---------------------------------------------------------------------------
+# AB#1055, binding pass — record.sh reads the edit gate's explicit verdict, and
+# nothing else, as the answer to "may the record be written".
+# ---------------------------------------------------------------------------
+
+# gate_fixture STUB_BODY — a copy of the harness at $FX whose edit gate is a
+# stub running STUB_BODY (the real hook library stays); sets FXREC.
+gate_fixture() {
+  FX="${BATS_TEST_TMPDIR}/fx-gate"
+  rm -rf "$FX"
+  mkdir -p "$FX/scripts/onboard" "$FX/home/hooks"
+  cp -R "${REPO_ROOT}/scripts/feedback" "$FX/scripts/feedback"
+  cp "$RECORD_SH" "$FX/scripts/onboard/record.sh"
+  cp "$RESOLVER_SH" "$FX/scripts/governance-profile.sh"
+  cp "${REPO_ROOT}/home/hooks/lib.sh" "$FX/home/hooks/lib.sh"
+  { printf '#!/usr/bin/env bash\n'; printf '%s\n' "$1"; } >"$FX/home/hooks/gate-tracked-edit.sh"
+  FXREC="$FX/scripts/onboard/record.sh"
+}
+
+@test "REQ-478: A gate.json the gate reports as a fault is not an allowance - '{}', a null or false 'protected' record nothing, with a marker, for set-rung and check alike" {
+  local g
+  for g in '{}' '{"protected":null}' '{"protected":false}' '{"protected":{}}' '[]'; do
+    rm -rf "$TARGET"
+    mk_target
+    put_gate "$g"
+    mark
+    rec set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -ne 0 ] || { echo "$g: recorded: $output" >&2; return 1; }
+    [ ! -e "$(rec_file)" ] || { echo "$g: a record was written" >&2; return 1; }
+    rec check --repo "$TARGET" --rung ungated
+    [ "$status" -ne 0 ] || { echo "$g: check agreed: $output" >&2; return 1; }
+  done
+}
+
+@test "REQ-478: Only an explicit allowance from the gate is one - a gate that exits 0 without a VERDICT line, with two, or whose exit disagrees with its line, records nothing" {
+  mk_target
+  put_gate '{"protected":[]}'
+  mark
+  local body
+  for body in \
+    'exit 0' \
+    'echo "VERDICT: allow marker-ok" >&2; echo "VERDICT: allow marker-ok" >&2; exit 0' \
+    'echo "VERDICT: allow marker-ok" >&2; echo "trailing" >&2; exit 0' \
+    'echo "VERDICT: allow marker-ok" >&2; exit 2' \
+    'echo "VERDICT: deny protected-no-marker" >&2; exit 0' \
+    'echo "VERDICT: allow marker-ok please" >&2; exit 0' \
+    'echo "VERDICT: allow anything" >&2; exit 0' \
+    'echo "VERDICT: allow marker-write" >&2; exit 0' \
+    'echo "VERDICT: fault bad-gate-json" >&2; exit 0'; do
+    gate_fixture "$body"
+    run bash "$FXREC" set-rung --repo "$TARGET" --rung ungated
+    [ "$status" -ne 0 ] || { echo "'$body' was read as an allowance: $output" >&2; return 1; }
+    [ ! -e "$(rec_file)" ] || { echo "'$body': a record was written" >&2; return 1; }
+  done
+  # the control: the same stub with a verdict of the gate's own records
+  gate_fixture 'echo "VERDICT: allow not-protected" >&2; exit 0'
+  run bash "$FXREC" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -e "$(rec_file)" ]
+}
+
+@test "REQ-478: A gate that denies for another reason than the marker is not a missing marker - the gate's own words, no advice to write one" {
+  mk_target
+  put_gate '{"protected":[]}'
+  mark
+  gate_fixture 'echo "BLOCKED: the stub holds this workspace." >&2; echo "VERDICT: deny workspace-held" >&2; exit 2'
+  run bash "$FXREC" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  [ ! -e "$(rec_file)" ]
+  grep -qF 'the stub holds this workspace' <<<"$output"
+  if grep -qiE 'marker' <<<"$output"; then echo "$output" >&2; return 1; fi
+}
+
+@test "REQ-478: protects answers 'protected' only on the gate's deny for the missing marker - a TMPDIR the gate cannot resolve is no answer" {
+  local nl="${BATS_TEST_TMPDIR}/nl"$'\n'"dir"
+  mkdir -p "$nl"
+  printf '%s' '{"protected":["docs/**"]}' >"${BATS_TEST_TMPDIR}/narrow.json"
+  printf '%s' '{"protected":[".claude/onboarding.json"]}' >"${BATS_TEST_TMPDIR}/wide.json"
+  run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/narrow.json"
+  [ "$status" -eq 1 ]
+  grep -q 'declares no protected pattern' <<<"$output"
+  run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/wide.json"
+  [ "$status" -eq 0 ]
+  # the gate cannot resolve a path with a newline in it and refuses it: that
+  # is not "the record is protected"
+  TMPDIR="$nl" run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/narrow.json"
+  [ "$status" -ne 0 ]
+  ! grep -q 'declares no protected pattern' <<<"$output" || { echo "$output" >&2; return 1; }
+  grep -q 'cannot judge' <<<"$output" || { echo "$output" >&2; return 1; }
+  TMPDIR="$nl" run bash "$RECORD_SH" protects --gate-file "${BATS_TEST_TMPDIR}/wide.json"
+  [ "$status" -ne 0 ]
+}
+
+@test "REQ-478: A toplevel the gate would find elsewhere is no judgement of this repository - where git names another, nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  local real shim="${BATS_TEST_TMPDIR}/shim"
+  real="$(command -v git)"
+  mkdir -p "$shim"
+  # git answers a different toplevel to the bare `rev-parse --show-toplevel`
+  # the precondition asks in the gate's environment (every other call, the
+  # gate's own included, goes to the real git)
+  printf '#!/bin/sh\nif [ "$1" = rev-parse ] && [ "$2" = --show-toplevel ]; then echo /nonexistent; exit 0; fi\nexec %s "$@"\n' "$real" >"$shim/git"
+  chmod +x "$shim/git"
+  PATH="$shim:$PATH" rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'does not name' <<<"$output"
+  PATH="$shim:$PATH" rec check --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  grep -q 'does not name' <<<"$output"
+  # without the shim the same repository records
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-479: A record's evidence is in the log before the record is - the entry names the work item, and a refused write leaves no entry for a record that was not made" {
+  spec_log_needed
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'select(.hook == "onboard-record" and .event == "context" and (.reason | test("work item: AB#1"))) | .event' "$(spec_log)")" = context ]
+  # a refusal before the write (no marker) leaves no onboard-record entry
+  rm -f "$(rec_file)" "$TARGET/.claude/wi-context.json"
+  : >"$(spec_log)"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  [ "$(jq -r 'select(.hook == "onboard-record") | .event' "$(spec_log)" | grep -c .)" -eq 0 ]
+}

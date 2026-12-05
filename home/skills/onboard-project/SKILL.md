@@ -178,7 +178,9 @@ declared without one.
    `gate.json` exists, as for `ungated`. The marker is a process guard the
    runner can satisfy, not a boundary: `set-rung` runs through Bash, where
    writing a marker is neither gated nor logged, so review of the change is the
-   control. Every record written is logged in the gate's evidence log.
+   control. Every record written is in the gate's evidence log before it takes
+   effect: `set-rung` writes the entry and reads it back first, and a log that
+   cannot take it means nothing is recorded.
 
 **`chosen_by` and `chosen_at` are labels, not proof.** `chosen_by` is the
 target repository's git `user.name`, which anyone can set, and nothing in the

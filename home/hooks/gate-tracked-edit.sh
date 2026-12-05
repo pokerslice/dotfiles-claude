@@ -108,6 +108,32 @@
 
 set -uo pipefail
 
+# --verdict (AB#1055): with this one argument the hook ends every run with ONE
+# closed-vocabulary line as the LAST thing on stderr,
+#     VERDICT: allow|deny|fault <reason>
+# so a caller that asks (scripts/onboard/record.sh) reads the gate's judgement
+# instead of inferring it from an exit code, which cannot tell "allowed" from
+# "failed open" (both exit 0). Claude Code never passes an argument to a hook,
+# so a normal run is byte for byte what it was: same exits, same stderr, same
+# log. Every exit in this file goes through gate_exit, so none is left without
+# a verdict. A run that ends without the line (a crash, a syntax error) is a
+# run that gave none, which the caller must not read as an allowance.
+#
+#   allow   exit 0   no-path no-gate not-protected marker-ok outside-project
+#                    override
+#   deny    exit 2   protected-no-marker unjudged-name workspace-held
+#                    unresolvable-path path-too-long override-authorization
+#                    marker-write no-jq-gated no-jq-path-bound
+#                    no-jq-undecodable-path
+#   fault   exit 0   no-jq path-unresolved no-toplevel bad-gate-json
+VERDICT_MODE=0
+[ "${1:-}" != "--verdict" ] || VERDICT_MODE=1
+# DEFERRED: AB#1084 (R4, R7)
+gate_exit() {  # gate_exit <exit code> <allow|deny|fault> <reason>
+  if [ "$VERDICT_MODE" -eq 1 ]; then printf 'VERDICT: %s %s\n' "$2" "$3" >&2; fi
+  exit "$1"
+}
+
 HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091  # sibling helper, resolved at runtime
 . "$HOOK_DIR/lib.sh"
@@ -145,7 +171,7 @@ _resolve() {
     _log_deny "${PWD}" "$1" \
       "path longer than $HOOK_PATH_MAX bytes, which no filesystem takes — not resolved, failing closed (AB#986)" "$tool"
     echo "BLOCKED: the edited path is longer than $HOOK_PATH_MAX bytes, longer than any path a filesystem takes, so the tracked-edit gate does not resolve it. Edit the real path instead." >&2
-    exit 2
+    gate_exit 2 deny path-too-long
   fi
   abs="$(hook_canonical_path "$1")"
   resolve_rc=$?
@@ -156,7 +182,7 @@ _resolve() {
     _log_deny "${PWD}" "$1" \
       "path could not be safely resolved (embedded newline, symlink loop, or unreadable link) — failing closed" "$tool"
     echo "BLOCKED: '$1' could not be safely resolved (embedded newline, symlink loop, or unreadable link), so the tracked-edit gate cannot judge it. Edit the real path instead." >&2
-    exit 2
+    gate_exit 2 deny unresolvable-path
   fi
   # 3 = resolved, but the existing part of the path could not be re-spelled from
   # the filesystem (no usable realpath), so none of its spelling is verified and
@@ -220,12 +246,12 @@ _refuse_override_authorization() {
     _log_deny "${PWD}" "$abs" \
       "write to the runtime-currency override authorization — only the Operator creates it (AB#698)" "$tool"
     echo "BLOCKED: '$1' is the runtime-currency override authorization. Only the Operator creates it, in their own terminal — never the agent." >&2
-    exit 2
+    gate_exit 2 deny override-authorization
   elif [ "$_ovr_why" = may ]; then
     _log_deny "${PWD}" "$abs" \
       "non-ASCII name in ~/.claude that a case-insensitive filesystem could fold onto the runtime-currency override authorization — refused, not judged (AB#698, AB#741)" "$tool"
     echo "BLOCKED: '$1' is refused because its non-ASCII name, on a case-insensitive filesystem, could fold onto the runtime-currency override authorization (~/.claude/gate-override.json), which only the Operator creates. Use an ASCII name for any other file there." >&2
-    exit 2
+    gate_exit 2 deny override-authorization
   fi
 }
 
@@ -244,7 +270,7 @@ never write it, in any project. The drain writes it when it claims a work item
 (home/skills/drain/references/change-flow.md § The work-item marker) and removes
 it when the item is done. CLAUDE_GATE_OVERRIDE does not apply here.
 MSG
-  exit 2
+  gate_exit 2 deny marker-write
 }
 
 # _marker_how <dir> <leaf> — sets _mk_how (empty: not a marker write) for a
@@ -398,7 +424,7 @@ _nojq_decide() {
       "jq is not on PATH and the tool call is past what the jq-free parser judges (a path field over $HOOK_PATH_MAX bytes, over $HOOK_NOJQ_MAX_MEMBERS path fields, or path fields over $HOOK_NOJQ_PATHS_MAX bytes together) — failing closed (AB#986)" \
       "${PWD}" "" "$tool"
     echo "BLOCKED: jq is not on PATH, and this tool call carries a path field over $HOOK_PATH_MAX bytes, over $HOOK_NOJQ_MAX_MEMBERS path fields, or path fields over $HOOK_NOJQ_PATHS_MAX bytes together, more than the tracked-edit gate judges without jq. Install jq, or start the session from a shell whose PATH includes it." >&2
-    exit 2
+    gate_exit 2 deny no-jq-path-bound
   fi
   [ "$prc" -eq 0 ] || undecodable=1
   for c in ${HOOK_NOJQ_PATHS[@]+"${HOOK_NOJQ_PATHS[@]}"}; do
@@ -423,7 +449,7 @@ _nojq_decide() {
       "jq is not on PATH and the edited path holds a JSON escape that cannot be decoded without it — failing closed (AB#986)" \
       "${PWD}" "" "$tool"
     echo "BLOCKED: jq is not on PATH, and the edited path holds an escaped character that cannot be decoded without it, so the tracked-edit gate cannot tell which file this writes. Install jq, or start the session from a shell whose PATH includes it." >&2
-    exit 2
+    gate_exit 2 deny no-jq-undecodable-path
   fi
   # No path found at all: judge by where the session runs.
   if [ "$n" -eq 0 ] && pwd_top="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null)" &&
@@ -432,12 +458,12 @@ _nojq_decide() {
   fi
   if [ -z "$gated" ]; then
     hook_require_jq gate-tracked-edit
-    exit 0
+    gate_exit 0 fault no-jq
   fi
   if [ "${CLAUDE_GATE_OVERRIDE:-}" = "1" ]; then
     _nojq_log_gated override \
       "edit in a project whose .claude/gate.json may declare protected paths, with jq not on PATH, under CLAUDE_GATE_OVERRIDE=1 (AB#986)"
-    exit 0
+    gate_exit 0 allow override
   fi
   _nojq_log_gated deny \
     "jq is not on PATH and the edit is in a project whose .claude/gate.json may declare protected paths — failing closed (AB#986)"
@@ -455,7 +481,7 @@ Install jq, or start the session from a shell whose PATH includes it. If this
 edit genuinely is not tracked work, re-run it with an explicit, recorded
 override:  CLAUDE_GATE_OVERRIDE=1
 MSG
-  exit 2
+  gate_exit 2 deny no-jq-gated
 }
 
 [ "$HAVE_JQ" -eq 1 ] || _nojq_decide
@@ -464,20 +490,26 @@ tool="$(hook_json_str "$input" '.tool_name')"
 file="$(hook_json_str "$input" '.tool_input.file_path')"
 [ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.notebook_path')"
 [ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.path')"
-[ -n "$file" ] || exit 0
+[ -n "$file" ] || gate_exit 0 allow no-path
 
-_resolve "$file" || exit 0
+_resolve "$file" || gate_exit 0 fault path-unresolved
 _refuse_override_authorization "$file"
 _refuse_marker_by_name "$file"
 
 # DEFERRED: AB#747 — a failed toplevel lookup (planted .git, paths inside .git/) allows.
-top="$(hook_git_toplevel "$abs")" || exit 0
-[ -n "$top" ] || exit 0
+top="$(hook_git_toplevel "$abs")" || gate_exit 0 fault no-toplevel
+[ -n "$top" ] || gate_exit 0 fault no-toplevel
 
 _refuse_marker_of_project "$file"
 
 gate="$top/.claude/gate.json"
-[ -f "$gate" ] || exit 0
+if [ ! -f "$gate" ]; then
+  # Something is at the declaration's path but it is not a file: not "nothing
+  # declared". Exit and logging are unchanged (allow, no record); the verdict
+  # says it is a fault, so a caller that asks is not told "no gate".
+  if [ -e "$gate" ] || [ -L "$gate" ]; then gate_exit 0 fault bad-gate-json; fi
+  gate_exit 0 allow no-gate
+fi
 
 marker="$top/.claude/wi-context.json"
 
@@ -488,7 +520,7 @@ marker="$top/.claude/wi-context.json"
 # merely reports another toplevel for (a GIT_DIR/GIT_WORK_TREE leaking into the
 # environment) is genuinely outside and allowed, as it always was. The part
 # below $top keeps $abs's spelling, re-spelled as stored where it exists.
-rel="$(hook_rel_under "$abs" "$top")" || exit 0   # not under the toplevel
+rel="$(hook_rel_under "$abs" "$top")" || gate_exit 0 allow outside-project   # not under the toplevel
 
 # A name with no stored spelling to recover — a component that does not exist
 # yet, or any component when realpath was unavailable — cannot be judged when it
@@ -520,13 +552,13 @@ fi
 if ! jq -e 'type == "object"' "$gate" >/dev/null 2>&1; then
   hook_log_event fault gate-tracked-edit "$top" "$rel" \
     "gate.json is not parseable JSON — failing open" "$tool"
-  exit 0
+  gate_exit 0 fault bad-gate-json
 fi
 
 if ! jq -e 'has("protected") and (.protected | type == "array")' "$gate" >/dev/null 2>&1; then
   hook_log_event fault gate-tracked-edit "$top" "$rel" \
     "gate.json has no 'protected' array — failing open" "$tool"
-  exit 0
+  gate_exit 0 fault bad-gate-json
 fi
 
 # Matched ASCII case-insensitively, path AND globs (AB#741): on a
@@ -540,7 +572,7 @@ while IFS= read -r g; do
   [ -n "$g" ] && globs_raw+=("$g")
 done < <(jq -r '.protected[] | select(type == "string")' "$gate" 2>/dev/null)
 
-[ "${#globs_raw[@]}" -gt 0 ] || exit 0
+[ "${#globs_raw[@]}" -gt 0 ] || gate_exit 0 allow not-protected
 globs=()
 while IFS= read -r g; do
   globs+=("$g")
@@ -724,7 +756,7 @@ elif _fold_match_any; then
     prot_note="protected: a name on its path is a spelling the filesystem resolves to, or may fold onto, a protected path"
   fi
 else
-  exit 0
+  gate_exit 0 allow not-protected
 fi
 
 # --- the path is protected from here down -----------------------------------
@@ -802,7 +834,7 @@ if [ "$marker_linked" -eq 0 ] && [ -f "$marker" ] && jq -en 'input | type == "ob
       if [ "${CLAUDE_GATE_OVERRIDE:-}" = "1" ]; then
         hook_log_event override gate-tracked-edit "$top" "$rel" \
           "workspace held by '$holder_show'; edit made by '$actor_show' under CLAUDE_GATE_OVERRIDE=1${prot_note:+ ($prot_note)}" "$tool"
-        exit 0
+        gate_exit 0 allow override
       fi
 
       hook_log_event deny gate-tracked-edit "$top" "$rel" \
@@ -834,17 +866,17 @@ the worktree) rather than writing beside it.
 If this edit genuinely is not the workspace's tracked work, re-run it with an
 explicit, recorded override:  CLAUDE_GATE_OVERRIDE=1
 EOF
-      exit 2
+      gate_exit 2 deny workspace-held
     fi
   fi
 
-  exit 0
+  gate_exit 0 allow marker-ok
 fi
 
 if [ "${CLAUDE_GATE_OVERRIDE:-}" = "1" ]; then
   hook_log_event override gate-tracked-edit "$top" "$rel" \
     "protected path edited without a work-item context under CLAUDE_GATE_OVERRIDE=1${prot_note:+ ($prot_note)}" "$tool"
-  exit 0
+  gate_exit 0 allow override
 fi
 
 if [ "$marker_linked" -eq 1 ]; then
@@ -882,4 +914,5 @@ If this edit genuinely is not tracked work, re-run it with an explicit,
 recorded override:  CLAUDE_GATE_OVERRIDE=1
 EOF
 
-exit 2
+if [ -n "$unjudged" ]; then gate_exit 2 deny unjudged-name; fi
+gate_exit 2 deny protected-no-marker
