@@ -851,3 +851,110 @@ base_and_head_manifests() {  # <base-printf-format> <head-printf-format>
   [ "$status" -eq 0 ]
   [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
 }
+
+# --- AB#985 fix round 3: the strict parse first, then depth and path weight ----
+
+@test "AB985: text only jq's stream reader accepts is not admitted - a chained key, a container where a key belongs" {
+  # `"x":"component":...` - the stream reader drops "x" and reads exactly the
+  # base document; jq's normal parser, and so the adoption check, refuse it.
+  base_and_head_manifests \
+    '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}' \
+    '{"x":"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}'
+  run --separate-stderr operator_checks_adoption
+  [ "$status" -eq 3 ]
+
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by not-one-object
+
+  local head
+  for head in \
+    '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"x":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    '{"component":"fixture",{},"test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    '{"component":"fixture","test_roots":["tests"],{"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}}' \
+    '{"component":"fixture",[],"test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}'; do
+    printf '%s' "$head" >"$WS/.claude/requirements.json"
+    a_change_commits "a stream-only form"
+    scope_verdict
+    [ "$status" -eq 3 ]
+    manifest_is_excess
+    refused_by not-one-object
+  done
+}
+
+nested() {  # <levels> <innermost> — that many arrays around the innermost text
+  local open close
+  open="$(head -c "$1" /dev/zero | tr '\0' '[')"
+  close="$(head -c "$1" /dev/zero | tr '\0' ']')"
+  printf '%s%s%s' "$open" "$2" "$close"
+}
+
+@test "AB985: a value nested deeper than the depth bound is not admitted; one at the bound is" {
+  # "meta" is one step and each array one more: 15 arrays put the 0 sixteen
+  # keys or indices deep, the bound; 16 arrays put it one past.
+  local at past
+  at="$(nested 15 0)"
+  past="$(nested 16 0)"
+  base_and_head_manifests \
+    "{\"component\":\"fixture\",\"meta\":${at},\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"}]}" \
+    "{\"component\":\"fixture\",\"meta\":${at},\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"},{\"id\":\"REQ-9002\"}]}"
+  scope_verdict
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.admitted[0].added_ids' <<<"$output")" = '["REQ-9002"]' ]
+
+  rm -rf "$WS"
+  base_and_head_manifests \
+    "{\"component\":\"fixture\",\"meta\":${past},\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"}]}" \
+    "{\"component\":\"fixture\",\"meta\":${past},\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"},{\"id\":\"REQ-9002\"}]}"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by too-deep
+}
+
+@test "AB985: a deeply nested head is refused at once, before the stream reader runs" {
+  # Twenty thousand levels is 40 KB, far inside the size cap. Read event by
+  # event, every event carries its whole path, so the cost grows with the
+  # square of the depth: about 15 s here, hours near the size cap. Refused on
+  # the strict parse, the whole check takes about a second.
+  local deep start
+  deep="$(nested 20000 '')"
+  base_and_head_manifests \
+    '{"component":"fixture","test_roots":["tests"],"requirements":[{"id":"REQ-9001"}]}' \
+    "{\"component\":\"fixture\",\"meta\":${deep},\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"},{\"id\":\"REQ-9002\"}]}"
+  start=$SECONDS
+  scope_verdict
+  [ "$((SECONDS - start))" -lt 10 ]
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by too-deep
+}
+
+@test "AB985: one long key over many values is refused by its path weight, before the stream reader runs" {
+  # Each value's path repeats the key: 2100 values under a 2000-byte key are
+  # about 4.2 MB of paths from 6 KB of text, past the 4 MiB weight bound.
+  local key vals start
+  key="$(head -c 2000 /dev/zero | tr '\0' k)"
+  vals="$(printf '0,%.0s' $(seq 2099))0"
+  base_and_head_manifests \
+    "{\"component\":\"fixture\",\"meta\":{\"${key}\":[${vals}]},\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"}]}" \
+    "{\"component\":\"fixture\",\"meta\":{\"${key}\":[${vals}]},\"test_roots\":[\"tests\"],\"requirements\":[{\"id\":\"REQ-9001\"},{\"id\":\"REQ-9002\"}]}"
+  scope_verdict
+  [ "$status" -eq 3 ]
+  manifest_is_excess
+  refused_by too-large
+
+  # The same shape at scale: a 300 KB key over 100 000 values is 30 GB of
+  # paths from 500 KB of text, refused before any of them is built.
+  key="$(head -c 300000 /dev/zero | tr '\0' k)"
+  vals="$(head -c 100000 /dev/zero | tr '\0' 0 | sed 's/0/0,/g')0"
+  printf '{"component":"fixture","meta":{"%s":[%s]},"test_roots":["tests"],"requirements":[{"id":"REQ-9001"},{"id":"REQ-9002"}]}' \
+    "$key" "$vals" >"$WS/.claude/requirements.json"
+  a_change_commits "a long key over many values, head only"
+  start=$SECONDS
+  scope_verdict
+  [ "$((SECONDS - start))" -lt 10 ]
+  [ "$status" -eq 3 ]
+  refused_by too-large
+}

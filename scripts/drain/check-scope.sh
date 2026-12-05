@@ -50,7 +50,12 @@
 #   * base and head are each at most _SCOPE_MAX_MANIFEST_BYTES, asked of git
 #     before either is read, and each is UTF-8 text with no NUL or other
 #     control byte but TAB, LF and CR, checked before any parser sees it;
-#   * each side is read ONCE, by one jq stream reading, and that one reading
+#   * each side parses with jq's STRICT parser as exactly one JSON value (the
+#     stream reader alone accepts some text no other reader does), nested at
+#     most _SCOPE_MAX_MANIFEST_DEPTH deep and with key paths that weigh at
+#     most _SCOPE_MAX_PATH_BYTES, all checked before the stream reader runs;
+#   * each side is read ONCE, by one jq stream reading that must agree with
+#     the strict parse, and that one reading
 #     is what is counted, typed, scanned for duplicate keys and compared: it
 #     is exactly one JSON object with no duplicate key at any depth (jq keeps
 #     the LAST of two equal keys while a reviewer reads the first), and every
@@ -173,11 +178,27 @@ test
 spec'
 _SCOPE_MAX_ROOTS=64
 
-# Bounds, checked BEFORE the manifest is parsed (bytes) and before any test is
-# read (ids). Past either, the manifest is not admitted and stays excess: the
-# admission is a backstop for a Story that adds a few requirements, not a path
-# for bulk manifest rewrites, and every step below stays linear inside them.
+# Bounds, checked BEFORE the manifest is parsed (bytes), before it is read
+# event by event (depth) and before any test is read (ids). Past any of them,
+# the manifest is not admitted and stays excess: the admission is a backstop
+# for a Story that adds a few requirements, not a path for bulk manifest
+# rewrites. jq's --stream reader has no depth limit of its own and every event
+# it yields carries its FULL key path, which the reading then sorts, compares
+# and writes out once per value: its cost is not the size of the text but the
+# size of all those paths. So two more bounds hold the paths, both checked on
+# the strict parse before a single stream event is read:
+#   * depth: no value lies more than _SCOPE_MAX_MANIFEST_DEPTH keys or indices
+#     deep (the real manifest's deepest is 3);
+#   * path weight: summed over every scalar or empty container, its key path
+#     counts each key's UTF-8 bytes plus one, and each index as one; the total
+#     is at most _SCOPE_MAX_PATH_BYTES (the real manifest's is about 1 KB).
+#     Without it, one long key above many values is copied into every one of
+#     their paths: 1 MiB of text becomes gigabytes of paths.
+# Inside these bounds every step below is linear in the bytes it reads, or
+# n log n where it sorts.
 _SCOPE_MAX_MANIFEST_BYTES=1048576
+_SCOPE_MAX_MANIFEST_DEPTH=16
+_SCOPE_MAX_PATH_BYTES=4194304
 _SCOPE_MAX_ADDED_IDS=100
 
 _scope_refusal_code=""
@@ -282,6 +303,24 @@ _scope_plain_text() {
 # scan and the normalised document the comparison reads. Nothing re-parses the
 # blob another way afterwards.
 #
+#   * STRICT FIRST. jq's stream reader is laxer than its normal parser, which
+#     is what the adoption check (`jq empty`) and every other reader use: it
+#     accepts a chained key (`{"a":"b":1}`, the first string dropped) on jq 1.6
+#     and 1.7.1, and on 1.6 a container where a key belongs (`{"a":1,{"b":2}}`,
+#     `{[]}`), and 1.6 aborts on some other malformed input. So before a single
+#     stream event is read, the raw text must parse with jq's normal parser
+#     (`fromjson`, which strips one leading byte-order mark exactly as the main
+#     input reader does, and refuses a second, trailing data and a second
+#     value) as exactly one value; anything else is not-one-object. The strict
+#     parser refuses nesting past 256 levels (on these builds) and the parsed
+#     value is then held to $max_depth by a walk that visits each value once
+#     and stops after $max_depth levels; either is too-deep. Its key paths are
+#     then weighed (`weight`, one visit per value, at most $max_depth calls
+#     deep); over $max_path_bytes is too-large. Only then is `inputs` read, so
+#     the stream reader never runs on an unbounded depth or path weight.
+#   * The two readings must AGREE: the stream's leaf events must equal, in
+#     order, the strict value's leaves, so what is compared below is the value
+#     every strict reader sees. A disagreement is not-one-object.
 #   * Duplicates: each key occurrence yields exactly one event — its scalar
 #     leaf, or the close event of its container (whose path is the container's
 #     last child, so the key's path is that minus one step). Array indices
@@ -338,6 +377,29 @@ def roots($leaves):
             end
         end
     end;
+def too_deep($max):
+  reduce range(0; $max) as $_ ([.]; [.[] | .[]?])
+  | any(.[]; (type == "array" or type == "object") and length > 0);
+def weight:
+  if (type == "array" or type == "object") and length > 0
+  then . as $v
+    | reduce keys_unsorted[] as $k ([0, 0];
+        ($v[$k] | weight) as $c
+        | [.[0] + $c[0],
+           .[1] + $c[1] + $c[0] * (if ($k | type) == "string" then ($k | utf8bytelength) + 1 else 1 end)])
+  else [1, 0] end;
+def leaves: path(..) as $p | getpath($p)
+  | select((type != "array" and type != "object") or length == 0) | [$p, .];
+(try ($text | fromjson | [.])
+ catch (if type == "string" and startswith("Exceeds depth limit for parsing") then "deep" else "bad" end)
+) as $strict
+| if $strict == "bad"
+    then refuse("not-one-object"; "is not exactly one JSON value to the strict JSON parser")
+  elif $strict == "deep" or ($strict[0] | too_deep($max_depth))
+    then refuse("too-deep"; "nests a value more than \($max_depth) keys or indices deep")
+  elif ($strict[0] | weight | .[1]) > $max_path_bytes
+    then refuse("too-large"; "spells out more than \($max_path_bytes) bytes of key paths, counted once per value")
+  else
 [inputs] as $ev
 | ([$ev[] | select((length == 2 and (.[0] | length) == 0)
                    or (length == 1 and (.[0] | length) == 1))] | length) as $n
@@ -360,6 +422,8 @@ def roots($leaves):
         then refuse("inexact-literal"; "spells a number or literal other than as jq reads it (for example 1.0, 01, NaN, or more digits than a double holds)")
       elif any(range(1; $parts | length; 2) as $i | $parts[$i]; test("\\\\u[dD][89a-fA-F]"))
         then refuse("inexact-literal"; "escapes a surrogate code point")
+      elif $leaves != [$strict[0] | leaves]
+        then refuse("not-one-object"; "is read differently by the stream reader and the strict JSON parser")
       else
         [$leaves[] | select(.[0][0] == "requirements")] as $r
         | {code: null,
@@ -371,6 +435,7 @@ def roots($leaves):
                  else null end)}
         + roots($leaves)
       end
+  end
   end'
 
 # _scope_read_side <file> <side> <out> — 0 with the side read into <out>; 1
@@ -381,6 +446,7 @@ _scope_read_side() {
   _scope_plain_text "$f" "$side" || return 1
   if ! jq -n --stream --rawfile text "$f" \
          --arg default_roots "$_SCOPE_DEFAULT_ROOTS" --argjson max_roots "$_SCOPE_MAX_ROOTS" \
+         --argjson max_depth "$_SCOPE_MAX_MANIFEST_DEPTH" --argjson max_path_bytes "$_SCOPE_MAX_PATH_BYTES" \
          "$_SCOPE_READ_JQ" "$f" >"$out" 2>/dev/null; then
     _scope_refuse not-one-object "its ${side} content is not valid JSON"
     return 1
@@ -391,7 +457,7 @@ _scope_read_side() {
   reason="$(jq -r '.reason' "$out")" \
     || _scope_stop "the ${side} reading of ${_SCOPE_MANIFEST_REL} could not be read back"
   case "$code" in
-    not-one-object|duplicate-key|inexact-literal) _scope_refuse "$code" "its ${side} content ${reason}" ;;
+    not-one-object|too-deep|too-large|duplicate-key|inexact-literal) _scope_refuse "$code" "its ${side} content ${reason}" ;;
     *) _scope_stop "the ${side} reading of ${_SCOPE_MANIFEST_REL} returned an unknown result" ;;
   esac
   return 1
