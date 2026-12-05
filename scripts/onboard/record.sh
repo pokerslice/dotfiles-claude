@@ -202,7 +202,8 @@
 #      that unsets itself and returns 1, an `unset`, a `declare` are never
 #      run. The DEBUG, RETURN and ERR traps are cleared (a trap that defines a
 #      function before each command would otherwise put one back), aliases are
-#      removed, and every function still defined is unset, one by one.
+#      removed (and leaving posix mode turns their expansion off again), and
+#      every function still defined is unset, one by one.
 #   4. What is left is CHECKED, not assumed: a function that survived (a
 #      `readonly -f` one, which `unset -f` cannot remove) is a refusal, with
 #      nothing done and nothing written.
@@ -219,7 +220,7 @@ _scrub_ok=${_scrub_ok:?record.sh: could not enter the shell mode its scrub needs
 \trap - DEBUG RETURN ERR
 \builtin unalias -a 2>/dev/null
 builtin unset POSIXLY_CORRECT
-while builtin read -r _inherited_fn; do
+while IFS= builtin read -r _inherited_fn; do
   builtin unset -f -- "${_inherited_fn#declare -f* }" 2>/dev/null || true
 done < <(builtin declare -F)
 builtin unset _inherited_fn _scrub_ok

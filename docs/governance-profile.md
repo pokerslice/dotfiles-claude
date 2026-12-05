@@ -247,8 +247,8 @@ than keeping its own list, and it refuses:
   cannot be dropped). It trusts the rest of its caller's shell — `PATH`,
   `BASH_ENV`'s variables and options, the shell's own variables — and
   whatever the caller's `BASH_ENV`, an alias or a `DEBUG` trap itself ran
-  before the scrub's first line, like any script a runner calls; a `DEBUG`
-  trap is cleared, not refused. `protects` answers
+  before the scrub had dropped `builtin`, like any script a runner calls; a
+  `DEBUG` trap is cleared, not refused. `protects` answers
   yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere but
   sees the user's own global git configuration, so it answers as `set-rung`
   will. Every record written is in the gate's evidence
