@@ -681,9 +681,15 @@ base_and_head_manifests() {  # <base-printf-format> <head-printf-format>
     "${pre}${mid}${pad}\",\"requirements\":[{\"id\":\"REQ-9001\"}]}" \
     "${pre}\\0${mid}${pad}\",\"requirements\":[{\"id\":\"REQ-9001\"},{\"id\":\"REQ-9002\"}]}"
 
-  # the two readers really do disagree: the adoption check sees no test_roots
-  run --separate-stderr operator_checks_adoption
-  [ "$(jq -r '.test_roots_declared' <<<"$output")" = "false" ]
+  # Where the jq on PATH reads its main input that way (jq 1.6, Apple's jq
+  # 1.7.1; not upstream 1.7.1), the two readers really do disagree: the
+  # adoption check sees no test_roots. The probe is the adoption check's own
+  # main-input reading of this manifest; on any other jq the precondition does
+  # not hold and is not asserted, but the refusal below always is.
+  if [ "$(jq -c 'has("test_roots")' "$WS/.claude/requirements.json" 2>/dev/null)" = "false" ]; then
+    run --separate-stderr operator_checks_adoption
+    [ "$(jq -r '.test_roots_declared' <<<"$output")" = "false" ]
+  fi
 
   scope_verdict
   [ "$status" -eq 3 ]
