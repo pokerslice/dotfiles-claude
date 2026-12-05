@@ -2807,6 +2807,78 @@ gate_fixture() {
   grep -q 'declares no protected pattern' <<<"$output" || { echo "$output" >&2; return 1; }
 }
 
+# SR-4: the scrub itself is not steered by what it scrubs. It calls only
+# builtin-qualified commands (after dropping `builtin` through the special
+# builtin `unset`, found before functions in posix mode), clears the traps that
+# could put a function back, and refuses when any function is still defined.
+# Each test builds its function environment in a child shell, so the shell bats
+# runs in is not polluted, and runs record.sh on the default bash.
+@test "hardening (supporting, proves no scenario): an exported read that unsets itself and returns 1, with a forged env, is no way past the scrub - the honest gate refuses and nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  run bash -c '
+    read() { builtin unset -f read; return 1; }
+    env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }
+    export -f read env
+    exec bash "$@"' _ "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): an exported builtin, unset and declare, with a forged env, are no way past the scrub - the honest gate refuses and nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  run bash -c '
+    builtin() { return 0; }
+    unset() { return 0; }
+    declare() { return 0; }
+    env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }
+    export -f builtin unset declare env
+    exec bash "$@"' _ "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a readonly function defined in the caller's BASH_ENV cannot be dropped, so record.sh refuses - nothing is recorded, nothing is done" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # a forged env that cannot be unset: the scrub's `unset -f` fails on it
+  printf '%s\n' 'env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    'readonly -f env' >"${BATS_TEST_TMPDIR}/be-ro.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-ro.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+  # a readonly `builtin`, the scrub's own means, cannot be dropped either
+  printf '%s\n' 'builtin() { return 0; }' 'readonly -f builtin' >"${BATS_TEST_TMPDIR}/be-rob.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-rob.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  # and the read-only commands refuse the same way
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-ro.sh" run bash "$RECORD_SH" show --repo "$TARGET"
+  [ "$status" -ne 0 ]
+  grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a DEBUG trap in the caller's BASH_ENV that puts a forged env back before every command is cleared - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # the trap defines the forging env before every command except the one that
+  # lists functions, so a scrub that merely checked once would pass it
+  printf '%s\n' 'trap '"'"'case "$BASH_COMMAND" in *declare*) ;; *) env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; };; esac'"'"' DEBUG' \
+    >"${BATS_TEST_TMPDIR}/be-trap.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-trap.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
 @test "hardening (supporting, proves no scenario): a hook_log_event_checked the caller exported is not the evidence writer - the record's entry is in the gate's log, written by the gate's own library" {
   spec_log_needed
   mk_target

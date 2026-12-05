@@ -239,10 +239,16 @@ than keeping its own list, and it refuses:
   nothing the caller exported — `BASH_ENV`, exported functions,
   `GIT_CEILING_DIRECTORIES`, any `GIT_*` — steers the gate. `record.sh`'s own
   shell, which starts the gate, reads its verdict and writes the evidence, is
-  the caller's: it drops the functions and aliases it inherited (exported or
-  defined in `BASH_ENV`) before its first command, and trusts the rest of its
-  caller's shell — `PATH`, `BASH_ENV`'s other effects, the shell's own
-  variables and options — like any script a runner calls. `protects` answers
+  the caller's: before its first ordinary command it drops every function and
+  alias it inherited (exported or defined in `BASH_ENV`), using only
+  shell-builtin commands that a function of the caller's cannot stand in for,
+  clears the `DEBUG`, `RETURN` and `ERR` traps, and refuses — "nothing was
+  done" — if any function is still defined afterwards (a `readonly -f` one
+  cannot be dropped). It trusts the rest of its caller's shell — `PATH`,
+  `BASH_ENV`'s variables and options, the shell's own variables — and
+  whatever the caller's `BASH_ENV`, an alias or a `DEBUG` trap itself ran
+  before the scrub's first line, like any script a runner calls; a `DEBUG`
+  trap is cleared, not refused. `protects` answers
   yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere but
   sees the user's own global git configuration, so it answers as `set-rung`
   will. Every record written is in the gate's evidence

@@ -91,10 +91,13 @@
 #     and a refusal; the gate's OWN process runs under `env -i` with an
 #     allowlist (gate_env), so nothing the caller exported steers the gate.
 #     This script's own shell — the one that starts the gate, reads its verdict
-#     and writes the evidence — is the caller's: it drops the functions and
-#     aliases it inherited before its first command (below), and trusts the
-#     rest of its caller's shell (PATH, BASH_ENV, the shell's own variables and
-#     options) like any script a runner calls.
+#     and writes the evidence — is the caller's: before its first ordinary
+#     command it drops every function and alias it inherited (exported or
+#     defined in BASH_ENV), clears the DEBUG, RETURN and ERR traps, and refuses
+#     — "nothing was done" — when a function cannot be dropped (a readonly one);
+#     it trusts the rest of its caller's shell (PATH, BASH_ENV's variables and
+#     options, the shell's own variables) like any script a runner calls (the
+#     scrub, below, says exactly what is and is not covered).
 #     This is a PROCESS GUARD, NOT A BOUNDARY: this script
 #     runs through Bash, where writing the marker is neither gated nor logged,
 #     so whoever runs it can satisfy the guard. It keeps a careful agent on the
@@ -178,17 +181,53 @@
 # (BASH_FUNC_*) or defined in BASH_ENV, or an alias, would replace a command
 # this script — and the edit gate's library it sources — calls by name, among
 # them the ones that start the gate, read its verdict and write the evidence
-# entry. None is wanted: drop them all before the first command that is not one
-# of these. What this cannot drop is the means of dropping them (a function
-# named `builtin`, `unset` or `declare`), a PATH that names other commands, or
-# the shell's own variables and options: that is the stated trust boundary —
-# a caller who controls this shell controls this script; gate_env bounds only
-# the gate's process.
-builtin unalias -a 2>/dev/null || true
-while IFS= read -r _inherited_fn; do
+# entry. None is wanted, and none is left standing:
+#   1. POSIX mode, entered by the one assignment no function can stand in for
+#      (POSIXLY_CORRECT=y), finds the SPECIAL builtins before any function, so
+#      `\unset`, `\trap` and `\exit` below are the shell's own whatever the
+#      caller defined. Posix mode is checked (SHELLOPTS) before it is relied
+#      on, and a shell that could not enter it ends here, with no command
+#      called, by an expansion (${var:?}) that is not a command either.
+#   2. The one function name the rest of the scrub needs is dropped there:
+#      `builtin`. A `builtin` that cannot be dropped (readonly) ends the shell
+#      — a refusal, nothing done. Posix mode is then left again (it is not the
+#      mode this script is written for; `unset POSIXLY_CORRECT` leaves it on
+#      /bin/bash 3.2.57 and bash 5.3 alike, and the tests run on both).
+#      Aliases are live in posix mode, so each command word from `\unset` to
+#      the aliases' removal is backslash-escaped (an alias is never expanded
+#      for it); only the `case` word before them could still be one, and an
+#      alias on it is the caller's own code running before the scrub (below).
+#   3. Every command from here on that could be a function — read, unset,
+#      declare, unalias — is called as `builtin <name>`, so an exported `read`
+#      that unsets itself and returns 1, an `unset`, a `declare` are never
+#      run. The DEBUG, RETURN and ERR traps are cleared (a trap that defines a
+#      function before each command would otherwise put one back), aliases are
+#      removed, and every function still defined is unset, one by one.
+#   4. What is left is CHECKED, not assumed: a function that survived (a
+#      `readonly -f` one, which `unset -f` cannot remove) is a refusal, with
+#      nothing done and nothing written.
+# What remains the caller's, and is trusted: its variables and shell options
+# (PATH, IFS, SHELLOPTS, BASH_ENV's other effects and the like), and whatever
+# its BASH_ENV, an alias or a DEBUG trap ran BEFORE `\unset -f builtin` below —
+# a caller who controls this shell controls this script (gate_env bounds only
+# the gate's own process). A DEBUG trap is cleared, not refused: it is not a
+# function and nothing here can tell what it did, only stop it running again.
+POSIXLY_CORRECT=y
+case ":${SHELLOPTS-}:" in *:posix:*) _scrub_ok=1;; *) _scrub_ok=;; esac
+_scrub_ok=${_scrub_ok:?record.sh: could not enter the shell mode its scrub needs — nothing was done}
+\unset -f builtin || \exit 1
+\trap - DEBUG RETURN ERR
+\builtin unalias -a 2>/dev/null
+builtin unset POSIXLY_CORRECT
+while builtin read -r _inherited_fn; do
   builtin unset -f -- "${_inherited_fn#declare -f* }" 2>/dev/null || true
 done < <(builtin declare -F)
-unset _inherited_fn
+builtin unset _inherited_fn _scrub_ok
+case "$(builtin declare -F)" in
+  "") ;;
+  *) builtin echo "record.sh: a shell function inherited from the caller could not be dropped — nothing was done" >&2
+     builtin exit 1;;
+esac
 
 set -euo pipefail
 
