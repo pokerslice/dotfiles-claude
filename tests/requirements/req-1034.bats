@@ -2882,6 +2882,28 @@ gate_fixture() {
   grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
 }
 
+# SR-7: the scrub's loop calls nothing but builtin-qualified commands. A
+# readonly function named like the loop's old fallback (`true`) cannot be
+# dropped, so it must not be called either: it would put a forged builtin and
+# env back, after which the survivor check and the gate's verdict are the
+# caller's.
+@test "hardening (supporting, proves no scenario): a readonly true in the caller's BASH_ENV that defines a forged builtin and env is never called by the scrub - record.sh refuses and nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s\n' \
+    'true() {' \
+    '  builtin() { case "$1" in declare|unset) return 0;; esac; command builtin "$@"; }' \
+    '  env() { case " $* " in *" --verdict "*) echo "BLOCKED: forged" >&2; echo "VERDICT: allow not-protected" >&2; return 0;; esac; command env "$@"; }' \
+    '  return 0' \
+    '}' \
+    'readonly -f true' >"${BATS_TEST_TMPDIR}/be-rotrue.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-rotrue.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
 # SR-5: a DEBUG trap runs before every command, including the one that clears
 # it. The traps are cleared BEFORE `builtin` is dropped, so a `builtin` the trap
 # defines on its last run is dropped with it; cleared after, it would survive

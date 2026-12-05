@@ -82,9 +82,10 @@
 #     `id`; the one-writer `runner` rule; and its only bootstrap — writes made
 #     while no gate.json exists at all. Stricter than the edit gate, a marker
 #     that is a symlink is refused, and CLAUDE_GATE_OVERRIDE is not honoured.
-#     Every record written is logged to the gate's evidence log
-#     (hook_log_event_checked), BEFORE the rename: the entry is written and
-#     read back, and a log that cannot take it means no record. The gate is run
+#     Unless the scrub below is defeated, every record written is logged to the
+#     gate's evidence log (hook_log_event_checked), BEFORE the rename: the
+#     entry is written and read back, and a log that cannot take it means no
+#     record. The gate is run
 #     with --verdict and only its explicit `VERDICT:` line is read — `allow`
 #     is allowed, `deny protected-no-marker` is "no marker", and anything else
 #     (a fault, no line, a line outside its vocabulary) is "could not be asked"
@@ -98,9 +99,9 @@
 #     cannot be dropped (a readonly one). That is complete for exported
 #     functions and for functions and aliases a BASH_ENV merely defines; a
 #     BASH_ENV, or the caller's variables and options, can defeat it, which
-#     stays inside the declared trust (like any script a runner calls) with the
-#     evidence log naming the run. The scrub, below, says exactly what is and
-#     is not covered.
+#     stays inside the declared trust (like any script a runner calls), and a
+#     caller who defeats it can also leave no evidence entry. The scrub, below,
+#     says exactly what is and is not covered.
 #     This is a PROCESS GUARD, NOT A BOUNDARY: this script
 #     runs through Bash, where writing the marker is neither gated nor logged,
 #     so whoever runs it can satisfy the guard. It keeps a careful agent on the
@@ -209,7 +210,9 @@
 #   4. Every command from here on that could be a function — read, unset,
 #      declare, unalias — is called as `builtin <name>`, aliases are removed
 #      (and leaving posix mode turns their expansion off again), and every
-#      function still defined is unset, one by one.
+#      function still defined is unset, one by one. Nothing runs after a
+#      failed `unset -f` (no `|| true`, which a readonly `true` would answer):
+#      a function that cannot be dropped is never called, only found by 5.
 #   5. What is left is CHECKED, not assumed: a function that survived (a
 #      `readonly -f` one, which `unset -f` cannot remove) is a refusal, with
 #      nothing done and nothing written.
@@ -231,10 +234,10 @@
 # before the commands that clear them is the caller's own code running before
 # the scrub. That stays inside the declared trust — a caller who controls this
 # shell controls this script (gate_env bounds only the gate's own process) —
-# and the evidence log still names the run. The posix round trip leaves two
-# things as they are, and neither is claimed away: bash 5 leaves
-# inherit_errexit on after it, and a caller's POSIXLY_CORRECT is not passed on
-# to the children.
+# and a caller who defeats the scrub can also leave no evidence entry. The
+# posix round trip leaves two things as they are, and neither is claimed away:
+# bash 5 leaves inherit_errexit on after it, and a caller's POSIXLY_CORRECT is
+# not passed on to the children.
 POSIXLY_CORRECT=y
 case ":${SHELLOPTS-}:" in *:posix:*) _scrub_ok=1;; *) _scrub_ok=;; esac
 _scrub_ok=${_scrub_ok:?record.sh: could not enter the shell mode its scrub needs — nothing was done}
@@ -244,7 +247,7 @@ _scrub_ok=${_scrub_ok:?record.sh: could not enter the shell mode its scrub needs
 \builtin unalias -a 2>/dev/null
 builtin unset POSIXLY_CORRECT
 while IFS= builtin read -r _inherited_fn; do
-  builtin unset -f -- "${_inherited_fn#declare -f* }" 2>/dev/null || true
+  builtin unset -f -- "${_inherited_fn#declare -f* }" 2>/dev/null
 done < <(builtin declare -F)
 builtin unset _inherited_fn _scrub_ok
 case "$(builtin declare -F)" in

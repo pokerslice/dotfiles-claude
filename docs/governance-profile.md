@@ -256,16 +256,17 @@ than keeping its own list, and it refuses:
   What the caller's `BASH_ENV`, an alias, a trap or a `PS4` ran before the
   commands that clear them is the caller's own code running before the
   scrub. All of that stays inside the declared trust, like any script a
-  runner calls — a caller who controls the shell controls `record.sh` — and
-  the evidence log still names the run. The scrub does not undo two effects
-  of its posix round trip: bash 5 leaves `inherit_errexit` on, and a caller's
-  `POSIXLY_CORRECT` is not passed on to children. It trusts the rest of its
+  runner calls — a caller who controls the shell controls `record.sh` — and a
+  caller who defeats the scrub can also leave no evidence entry. The scrub
+  does not undo two effects of its posix round trip: bash 5 leaves
+  `inherit_errexit` on, and a caller's `POSIXLY_CORRECT` is not passed on to
+  children. It trusts the rest of its
   caller's shell too (`PATH`, `IFS`, `SHELLOPTS`). `protects` answers
   yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere but
   sees the user's own global git configuration, so it answers as `set-rung`
-  will. Every record written is in the gate's evidence
-  log before it takes effect: the entry is written and read back first, and a
-  log that cannot take it means nothing is recorded. The
+  will. Unless the scrub is defeated, every record written is in the gate's
+  evidence log before it takes effect: the entry is written and read back
+  first, and a log that cannot take it means nothing is recorded. The
   marker is a process guard the runner can satisfy, not a boundary:
   `record.sh` runs through Bash, where writing a marker is neither gated nor
   logged, so review of the change remains the control;
