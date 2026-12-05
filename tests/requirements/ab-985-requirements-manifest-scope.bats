@@ -431,7 +431,7 @@ manifest_is_excess() {
   [ "$a" = "$s" ]
 }
 
-@test "AB985: ids of unusual but valid shape are admitted - REQ-0, leading zeros, 18 digits" {
+@test "AB985: ids of unusual but valid shape are admitted - a zero id, leading zeros, 18 digits" {
   a_project_with_requirement_mapped_verification
   ann 0 >"$WS/tests/zero.bats"
   ann 0007 >"$WS/tests/zeros.bats"
