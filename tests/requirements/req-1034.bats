@@ -2832,7 +2832,7 @@ gate_fixture() {
   [ "$mv_" -eq "$((lock + 1))" ]
 }
 
-@test "hardening (supporting, proves no scenario): record.sh keeps no AB#1055 deferral - what this item does not close is AB#1084's, and the skill's too" {
+@test "hardening (supporting, proves no scenario): record.sh and the skill keep no deferral to the item that does not close them - the follow-up Story's is named" {
   if grep -rn 'DEFERRED: AB#1055' "$RECORD_SH" "${REPO_ROOT}/home/skills/onboard-project/SKILL.md" "${REPO_ROOT}/docs/governance-profile.md"; then false; fi
   [ "$(grep -c 'DEFERRED: AB#1084' "$RECORD_SH")" -ge 10 ]
   grep -q 'DEFERRED: AB#1084' "${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
