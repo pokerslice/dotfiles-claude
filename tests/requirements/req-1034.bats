@@ -656,13 +656,20 @@ onboard() {
 
 @test "hardening (supporting, proves no scenario): a held lock refuses the write and writes nothing; a refused choice releases the lock" {
   mk_target
+  # Held by a live process (this test's own): the lock names a PID that is
+  # running, so it is held however long the run takes to reach it. An EMPTY
+  # lock directory is only "held" for LOCK_EMPTY_STALE_SECONDS and then broken
+  # as a holder killed before it wrote its PID — a race against the machine's
+  # load, not a held lock.
   mkdir -p "$TARGET/.claude/.onboarding.json.lock"
+  printf '%s\n' "$$" >"$TARGET/.claude/.onboarding.json.lock/pid"
   ONBOARD_RECORD_LOCK_TRIES=2 rec set-rung --repo "$TARGET" --rung ungated
   [ "$status" -eq 1 ]
   grep -q 'another onboarding holds' <<<"$output"
   [ ! -e "$(rec_file)" ]
   [ -d "$TARGET/.claude/.onboarding.json.lock" ]
-  rmdir "$TARGET/.claude/.onboarding.json.lock"
+  [ "$(cat "$TARGET/.claude/.onboarding.json.lock/pid")" = "$$" ]
+  rm -rf "$TARGET/.claude/.onboarding.json.lock"
   put_record governed
   rec set-rung --repo "$TARGET" --rung adopting
   [ "$status" -eq 3 ]
