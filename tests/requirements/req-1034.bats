@@ -2408,3 +2408,150 @@ no_hint() {
   [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_clean_max(80) | length')" = 83 ]
   [ "$(cd "$FEEDBACK_DIR" && HOME="$FEEDBACK_DIR" jq -nr --arg v "$v" "$JQ_DEFS"'$v | rec_chooser | length')" = 128 ]
 }
+
+# ---------------------------------------------------------------------------
+# SPEC PASS (AB#1055): how record.sh uses the edit gate (REQ-478) and the gate
+# evidence log (REQ-479) when it records the Operator's rung (REQ-1034).
+# Scenarios left to other Stories: the rung-offering text and the proposal
+# (REQ-1034 "rungs are offered"), which the skill-text tests above already
+# cover; REQ-478's gate-internal scenarios (unprotected paths, a project that
+# declares nothing, inherited workspace, context not leaking between projects)
+# and REQ-479's gate-internal logging, which belong to the gate's own tests.
+# ---------------------------------------------------------------------------
+
+# spec_log — the gate evidence log of the test's HOME.
+spec_log() { printf '%s/.claude/gate-log.jsonl' "$HOME"; }
+
+# spec_log_needed — the evidence-log tests need a writable log; where it cannot
+# be written they FAIL, naming why, rather than skip.
+spec_log_needed() {
+  gate_log_writable || { echo "the gate evidence log under \$HOME cannot be written here (a sandbox?) — run these outside it" >&2; return 1; }
+}
+
+# @verifies REQ-478
+@test "REQ-478: The gate degrades open, never closed, on its own faults - record.sh does not read the gate's fault as permission: a gate.json the gate cannot understand records nothing, even with a marker" {
+  mk_target
+  put_gate '{"protected":"x"}'
+  mark
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  put_gate '{"protected": ['
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+# @verifies REQ-479
+@test "REQ-479: Each decision that is not a plain allowance is recorded - a fault in the gate's own inputs, met while recording, is in the evidence log with the project and the path" {
+  spec_log_needed
+  mk_target
+  put_gate '{"protected":"x"}'
+  mark
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -ne 0 ]
+  [ -f "$(spec_log)" ]
+  local top; top="$(cd -P "$TARGET" && pwd -P)"
+  jq -e --arg p "$top" 'select(.event == "fault" and .project == $p and .path == ".claude/onboarding.json" and (.reason | length) > 0 and (.ts | test("^[0-9]{4}-.*Z$")))' \
+    "$(spec_log)" | grep -q true
+}
+
+# @verifies REQ-478
+@test "REQ-478: A protected edit without work-item context is denied - the caller's BASH_ENV cannot make the gate answer 'allowed' without judging" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  # no marker. A BASH_ENV that makes only the gate's own bash exit 0 at start.
+  printf 'case "$0" in *gate-tracked-edit.sh) exit 0;; esac\n' >"${BATS_TEST_TMPDIR}/be.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+# @verifies REQ-478
+@test "REQ-478: An explicit override is possible - but not through the caller's environment into record.sh: CLAUDE_GATE_OVERRIDE and a git ceiling change nothing about the gate's decision" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  CLAUDE_GATE_OVERRIDE=1 run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  GIT_CEILING_DIRECTORIES="$TARGET" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  GIT_DIR="${BATS_TEST_TMPDIR}/nowhere" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  # With the marker, the same environment records (the decision is the gate's).
+  mark
+  CLAUDE_GATE_OVERRIDE= run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+  [ -e "$(rec_file)" ]
+}
+
+# @verifies REQ-478
+@test "REQ-478: A protected edit without work-item context is denied - a refusal for another reason (another runner's marker) is not reported as a missing marker or as protection" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s' '{"id":"AB#1","runner":"someone-else"}' >"$TARGET/.claude/wi-context.json"
+  export RUNNER_ID=me
+  rec check --repo "$TARGET" --rung adopting
+  local c_status="$status" c_out="$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  unset RUNNER_ID
+  [ "$c_status" -ne 0 ]
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  local o
+  for o in "$c_out" "$output"; do
+    grep -q 'already has a writer' <<<"$o"
+    # the marker exists: advice to write one, or a claim of a protected path,
+    # would misname the cause
+    ! grep -qiE 'write the marker|under its work-item marker|protected path' <<<"$o" || { echo "$o" >&2; return 1; }
+  done
+}
+
+# @verifies REQ-479
+@test "REQ-479: Each decision that is not a plain allowance is recorded - a record that takes effect leaves an entry with when, project, path and reason" {
+  spec_log_needed
+  mk_target
+  onboard adopting
+  [ "$status" -eq 0 ]
+  local top; top="$(cd -P "$TARGET" && pwd -P)"
+  run jq -c --arg p "$top" 'select(.hook == "onboard-record" and .event == "context" and .project == $p and .path == ".claude/onboarding.json" and (.reason | length) > 0 and (.ts | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$")))' "$(spec_log)"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]
+}
+
+# @verifies REQ-479
+@test "REQ-479: Recording never blocks work - and a record whose evidence cannot be written is not made: with the evidence log unwritable, nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mark
+  mkdir -p "$HOME/.claude/gate-log.jsonl"   # a directory where the log must be a file
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -qi 'evidence' <<<"$output"
+}
+
+# @verifies REQ-479
+@test "REQ-479: The record survives the session that produced it and is machine-readable - a denial then a record, in that order, one JSON object per line, told apart by event" {
+  spec_log_needed
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s' '{"id":"AB#1","runner":"someone-else"}' >"$TARGET/.claude/wi-context.json"
+  export RUNNER_ID=me
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  printf '%s' '{"id":"AB#1","runner":"me"}' >"$TARGET/.claude/wi-context.json"
+  choose adopting
+  unset RUNNER_ID
+  [ "$status" -eq 0 ]
+  # every line parses; the denial precedes the record; the events differ
+  jq -e . "$(spec_log)" >/dev/null
+  [ "$(jq -r 'select(.hook == "gate-tracked-edit" or .hook == "onboard-record") | .event' "$(spec_log)" | paste -sd, -)" = "deny,context" ]
+}
