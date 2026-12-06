@@ -2936,6 +2936,33 @@ gate_fixture() {
   grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
 }
 
+# AB#1087: the resolver is a bash child of record.sh, and a child bash runs the
+# caller's BASH_ENV before its first line. The CHLD trap above, defined there,
+# fires in the resolver whenever one of ITS children exits, and on Linux the
+# trap's own text is then sometimes parsed in the middle of the resolver's
+# command substitution ("unexpected EOF while looking for matching `)'", exit
+# 2): record.sh refused with "the governance resolver failed" in about half the
+# runs, on ubuntu-24.04's bash 5.2. Whether it happens is a race, so this test
+# does not wait for it: it asks the deterministic question, whether the caller's
+# BASH_ENV runs in the resolver at all. It must not (the resolver is the
+# harness's own script, and nothing the caller exported steers it).
+@test "hardening (supporting, proves no scenario): the caller's BASH_ENV is not run in the governance resolver record.sh calls" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s\n' 'printf "%s\n" "$0" >>"${BE_LOG:?}"' >"${BATS_TEST_TMPDIR}/be-log.sh"
+  : >"${BATS_TEST_TMPDIR}/be.log"
+  BE_LOG="${BATS_TEST_TMPDIR}/be.log" BASH_ENV="${BATS_TEST_TMPDIR}/be-log.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  # the caller's BASH_ENV did run in record.sh itself (the log is not empty, so
+  # this test is not vacuous) ...
+  [ -s "${BATS_TEST_TMPDIR}/be.log" ]
+  # ... and in no bash child that runs the resolver
+  if grep -q 'governance-profile' "${BATS_TEST_TMPDIR}/be.log"; then
+    cat "${BATS_TEST_TMPDIR}/be.log" >&2
+    return 1
+  fi
+}
+
 @test "hardening (supporting, proves no scenario): an exported SHELLOPTS=xtrace with a PS4 that defines a forged env once the scrub has run is switched off by the scrub - nothing is recorded" {
   mk_target
   declare_posture adopting

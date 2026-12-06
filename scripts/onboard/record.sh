@@ -498,6 +498,19 @@ scratch_dir() {
   fi
 }
 
+# run_resolver <args...> — run the governance resolver, a bash child of this
+# script, WITHOUT the caller's BASH_ENV: a child bash runs the file BASH_ENV
+# names before its first line, and the scrub above only cleans THIS shell. A
+# CHLD trap the caller's BASH_ENV sets fires in the resolver whenever one of its
+# children exits, and on Linux (bash 5.2) the trap's text is then sometimes
+# parsed in the middle of the resolver's command substitution — "unexpected EOF
+# while looking for matching `)'", exit 2 — so record.sh refused, about half the
+# time, with "the governance resolver failed" (AB#1087). The resolver is the
+# harness's own script: nothing the caller exported steers it.
+run_resolver() {
+  BASH_ENV='' bash "$RESOLVER" "$@"
+}
+
 # load_vocabulary — set VOCAB to `<rung>\t<level>` lines, LOWEST first:
 # `ungated` (0), then every profile the resolver knows, by its R-level, and
 # LEVELS_JSON to the same as {"<rung>": level}. Read from the resolver; a
@@ -513,7 +526,7 @@ load_vocabulary() {
   # Only the vocabulary is wanted, so resolve a gate file that cannot exist:
   # nothing can be created below /dev/null, so no repository is read and no
   # temporary file is needed.
-  if ! out="$(bash "$RESOLVER" --with-vocabulary --gate-file /dev/null/absent-gate.json 2>/dev/null)"; then
+  if ! out="$(run_resolver --with-vocabulary --gate-file /dev/null/absent-gate.json 2>/dev/null)"; then
     refuse "the governance resolver failed — the rung vocabulary cannot be read"
   fi
   # Every profile must be well-formed; one that is not makes the whole answer
@@ -934,7 +947,7 @@ read_posture() {
   posture_source="none"
   if [ -e "$g" ] || [ -L "$g" ]; then
     gate_present=1
-    if ! posture="$(bash "$RESOLVER" --repo "$repo" 2>/dev/null)"; then
+    if ! posture="$(run_resolver --repo "$repo" 2>/dev/null)"; then
       refuse "$(clean "$g") cannot be resolved — fix the declaration before choosing a rung (run: bash $(clean "$RESOLVER") --repo $(clean "$repo") — it names the problem)"
     fi
     gate_posture "$posture" || refuse "$(clean "$g") resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
@@ -1080,7 +1093,7 @@ read_head() {
     done
     for m in ${gates[@]+"${gates[@]}"}; do
       committed_blob "$m" ".claude/gate.json"
-      if ! posture="$(bash "$RESOLVER" --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
+      if ! posture="$(run_resolver --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
         refuse "the committed .claude/gate.json (HEAD) cannot be resolved — the floor is not judged without it (run: git -C $(clean "$repo") show HEAD:.claude/gate.json > <file>; bash $(clean "$RESOLVER") --gate-file <file>)"
       fi
       gate_posture "$posture" || refuse "the committed .claude/gate.json (HEAD) resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
