@@ -1314,6 +1314,48 @@ gate_log_writable() {
   [ "$(git -C "$TARGET" show HEAD:.claude/onboarding.json | jq -r '.governance.rung')" = "governed" ]
 }
 
+# assert_lowering_refused — the Given of AB#1068 (set up by each test): the committed governed rung is
+# on a branch of the project, HEAD is then moved off it, and the work tree
+# carries the lowered declaration with the record deleted. The work-item marker
+# is present, so the edit gate is no obstacle: only the floor can refuse.
+assert_lowering_refused() {
+  local before posture; before="$(snapshot)"
+  posture="$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -q 'Demotion and promotion' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$(rec_file)" ]
+  [ "$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')" = "$posture" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - moving HEAD to an orphan branch carrying the lowered declaration does not lower the floor (exit 3, even with the marker)" {
+  committed_governed
+  declare_posture adopting
+  rm "$(rec_file)"
+  git -C "$TARGET" checkout -q --orphan scratch
+  mark
+  assert_lowering_refused
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - moving HEAD to an earlier commit that never held the rung does not lower the floor (exit 3, even with the marker)" {
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  onboard governed
+  [ "$status" -eq 0 ]
+  commit_all
+  git -C "$TARGET" checkout -q --detach HEAD~1
+  [ ! -e "$(rec_file)" ]
+  declare_posture adopting
+  mark
+  assert_lowering_refused
+}
+
 @test "hardening (supporting, proves no scenario): on an orphan branch with the record deleted, recording the lowered declaration still needs the marker" {
   committed_governed
   declare_posture adopting
