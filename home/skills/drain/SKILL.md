@@ -623,7 +623,7 @@ checkout to run its own commands: a specialist's shell can inherit the move, and
 its relative git calls then target the wrong checkout. Need to run something
 elsewhere meanwhile? Use an explicit path (`git -C <literal path>`, `cd` inside
 one command). Entering a **new** track's worktree for its own dispatch is §2b
-itself and stays allowed <!-- DEFERRED: AB#713 --> (accepted with operator
+itself and stays allowed <!-- DEFERRED: AB#987 --> (accepted with operator
 sign-off, 2026-10-06; explicit-path track worktrees are AB#713). Teardown of a
 finished item (§2g, §3) removes its marker immediately but defers the
 `ExitWorktree` until no other writer is live. The writer's side is

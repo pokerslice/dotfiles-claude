@@ -121,15 +121,35 @@ in `home/hooks/`). Limits of what ships:
   warning — but bypass mode itself is **not disabled**
   (`permissions.disableBypassPermissionsMode` is not set), and a session started
   with `--dangerously-skip-permissions` skips the `ask` prompts.
-- The hooks **fail open**: with `jq` missing from `PATH`, on their own parse
-  faults (e.g. an unparseable `gate.json`), or if a hook is killed on timeout,
-  the tool call proceeds (README § "What this gate does and does not stop";
-  `home/hooks/gate-tracked-edit.sh` "failing open"). `guard-default-branch.sh`
-  tokenizes the command; it does not implement a shell grammar, so it also fails
-  open on `eval`, `xargs`, command substitution and refspec forms outside its
-  fixed set, and a quote it reads differently from the shell inside `$(…)` or
-  `$'…'` can hide a later command from it (pre-existing, AB#876; same README
-  table, "Token-parse evasion"). It expands no variable: a `git -C "$NAME"` (or
+- The hooks are **guardrails, not a boundary**, and they **fail open**: on
+  their own parse faults (e.g. an unparseable `gate.json`), or if a hook is
+  killed on timeout, the tool call proceeds (README § "What this gate does and
+  does not stop"; header of `home/hooks/gate-tracked-edit.sh`). With `jq`
+  missing from `PATH`, `guard-default-branch.sh`, `gate-runtime-currency.sh`
+  and `gate-forge-landing.sh` allow every call, with a warning and a `fault`
+  record (`hook_require_jq` in `home/hooks/lib.sh`). `gate-tracked-edit.sh` is
+  the exception since AB#986: without `jq` it **fails closed** for an edit in a
+  project whose `gate.json` declares protected paths, or cannot be shown without
+  `jq` to declare none, and it still refuses an edit-tool write of the
+  work-item marker or the override authorization; any other edit is allowed
+  with a warning
+  (`tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats`). What keeps
+  an unreviewed change off the default branch is server-side branch protection on
+  the code host, which this repo does not declare (see
+  [Config integrity](#config-integrity)).
+- **Residual — default-branch guard bypass classes.** `guard-default-branch.sh`
+  tokenizes the command; it does not implement a shell grammar, so it fails
+  open on whole classes of shape: evaluation at run time (`eval`, `xargs`, a
+  nested shell given the git command as text, command substitution); git
+  subcommands other than `commit` and `push` — porcelain or plumbing — that
+  write history or move a ref on the default branch, since only those two are
+  judged; refspec forms outside its fixed set; a quote it reads differently
+  from the shell inside `$(…)` or `$'…'`, which can hide a later command from
+  it; and a backslash-newline continuation inside a word, which the tokenizer
+  keeps where the shell removes it, so a git subcommand split that way is not
+  recognised. The last two were accepted as risk with the tokenizer frozen at
+  the 2026-11-11 triage (AB#876); same README table, "Token-parse evasion".
+  Unenforced. It expands no variable: a `git -C "$NAME"` (or
   `${NAME}`) resolves to a literal `NAME=/absolute/path` assigned earlier in the
   same command only in one allowlisted shape — that assignment alone in its
   segment, followed exclusively by plain `git` segments, every word's raw
@@ -159,10 +179,7 @@ in `home/hooks/`). Limits of what ships:
   existing file with more than one link is not judged by its name. A glob
   component with `**` inside it (`**.key`) crosses `/` here as in the plain
   match, and the component-wise match has a step budget past which the path is
-  treated as protected, so a slow match cannot run into the hook timeout. The
-  marker exemption applies only to
-  the marker file itself: in `.claude`, not a symlink, a single link, under its
-  own name in some ASCII case or a folded spelling of it.
+  treated as protected, so a slow match cannot run into the hook timeout.
   The cost is deliberate over-denial, each case needing a work-item context:
   - **creating a non-ASCII name in a gated project, even in an unprotected area**
     (`docs/café.md`) — a deliberate deviation from REQ-478's "unprotected paths
@@ -190,6 +207,32 @@ in `home/hooks/`). Limits of what ships:
   unenforced write path. The rule counts links with `find(1)`; a missing or
   unsupported `find` makes every edit of an existing file in a gated project a
   denial (fail-closed).
+- `gate-tracked-edit.sh` never lets the edit tools write the work-item marker
+  (AB#986): an `Edit`/`Write`/`MultiEdit`/`NotebookEdit` of
+  `.claude/wi-context.json`, or of the drain's `.claude/.wi-context.*` temp
+  file that becomes the marker by rename, is refused in **every** project,
+  gated or not, before anything else is judged, and `CLAUDE_GATE_OVERRIDE`
+  does not apply. The name is checked as resolved and as given, and the
+  project's own marker and `.claude` are matched by inode, so a write through a
+  symlink, to a hard link, or to a case or Unicode-folded alias of the marker
+  is refused too. On the read side, a marker reached through a link (a
+  symlinked `.claude` or marker, or a marker with another hard link) is no
+  work-item context (`tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats`).
+  **Residual:** writing the marker through **Bash** is not seen by any hook, so
+  a session can still grant itself a work-item context that way; the drain
+  writes its marker through the shell by design (`change-flow.md` § The
+  work-item marker). Unenforced. More broadly, every Bash write to a protected
+  path is outside this gate (README table, first row).
+- **Residual — parallel-track session move** (accepted as risk at the
+  2026-11-11 triage, AB#713). While one track's writer is live, a dispatch
+  that enters another track's worktree can still move the orchestrator's
+  session, and a specialist's shell can inherit that move so its relative git calls target
+  the wrong checkout. No hook refuses this; it is unenforced. The backstops
+  are one skill rule and two checks: the writer's `git -C "<workspace>"` rule
+  (`handoff.md`, an instruction), the drain's verify re-run (§ 2d), and
+  `scripts/drain/check-scope.sh` with the clean-clone bar before publishing
+  (§ 2f), both in `home/skills/drain/SKILL.md`. The checks are scripts, but
+  they run because the skill says so; nothing forces them.
 
 Real deny-by-default — a minimal allowlist with least agency — is the top-rung
 target, tracked under **AB#572**. **Status:** Aspirational.
@@ -357,6 +400,16 @@ into the shipped ones.
    with `dangerouslyDisableSandbox` falls back to the ordinary permission rules,
    where `Bash(*)` is allowed. Nothing in the shipped sandbox is
    non-overridable.
+   **Residual — model-optional sandbox escape.** Whether a Bash command runs
+   outside the sandbox is chosen by the model, per call, through the
+   `dangerouslyDisableSandbox` parameter; the ordinary permission rules then
+   decide, and the shipped `Bash(*)` allow admits it. Nothing in the harness
+   refuses that choice: unenforced. Closing it is an **operator choice**,
+   not a shipped default: `sandbox.allowUnsandboxedCommands: false` makes
+   Claude Code ignore the parameter, so every command runs sandboxed unless
+   it is listed in `sandbox.excludedCommands`, at the cost that a command the
+   sandbox breaks fails instead of being retried outside it (Claude Code
+   behaviour, not verified by anything in this repo).
 3. **Managed, non-overridable allowlist** (not shipped — **Aspirational**) — the
    same lists deployed through managed settings, with the stricter managed
    options (`sandbox.filesystem.allowManagedReadPathsOnly`,

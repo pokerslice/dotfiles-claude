@@ -7,7 +7,7 @@ projects the authored config under `home/` into a real `~/.claude` directory via
 Runtime state (sessions, history, telemetry, caches) lives only in `~/.claude` and never
 enters git.
 
-See **[Architecture](docs/architecture.md)** for the harness map and the **[Security model](docs/security.md)** for the Zero Trust controls (permissions: allow-by-default + denylist, sandboxing, observability/audit logging, enforced approval, supply-chain, incident response).
+See **[Architecture](docs/architecture.md)** for the harness map and the **[Security model](docs/security.md)** for each control, classified at the strength the shipped default enforces and with its residuals (permissions: allow-by-default + denylist, sandboxing, observability/audit logging, approval prompts, supply-chain, incident response). The PreToolUse hooks in `home/hooks/` are **guardrails** against drift, not a security boundary: each refuses the shapes it recognises and fails open on others ([what the tracked-edit gate does and does not stop](#what-this-gate-does-and-does-not-stop)). What keeps an unreviewed change off the default branch is **server-side branch protection** on the code host — for this repo, the `protect-main` ruleset described in [`change-flow.md`](home/skills/drain/references/change-flow.md), which lives on the forge and is neither declared nor checked by anything in this tree.
 
 ## Structure
 
@@ -352,18 +352,31 @@ deliberately **not** tracked):
 
 The marker is resolved from the **edited file's** toplevel, so it travels with a
 worktree and never leaks between projects: inheriting a half-finished worktree is
-a fresh checkpoint, not an inherited permission. A project with no `gate.json` is
-not gated at all, and a `gate.json` the hook cannot parse fails **open** (a gate
-that bricks a session on a typo is a gate that gets deleted) — with the fault
-recorded. `CLAUDE_GATE_OVERRIDE=1` allows a single gated edit and records it.
+a fresh checkpoint, not an inherited permission. The edit tools never write the
+marker: an `Edit`/`Write`/`MultiEdit`/`NotebookEdit` of `.claude/wi-context.json`,
+or of the drain's `.claude/.wi-context.*` temp file, is refused in **every**
+project, gated or not, also when the path reaches it through a link, and
+`CLAUDE_GATE_OVERRIDE` does not apply to that refusal. A marker reached through a
+link (a symlinked `.claude` or marker, or a marker with another hard link) is not
+a work-item context. The marker is written through the shell instead, which this
+hook does not see (see the table below).
+
+A project with no `gate.json` is not gated at all. A `gate.json` the hook cannot
+parse fails **open** (a gate that bricks a session on a typo is a gate that gets
+deleted) — with the fault recorded. Without `jq` on `PATH` the gate fails
+**closed** for an edit in a project whose `gate.json` declares protected paths
+(or cannot be shown without `jq` to declare none), and allows, with a warning, an
+edit anywhere else. `CLAUDE_GATE_OVERRIDE=1` allows a single gated edit and
+records it.
 
 The edited path is resolved the way the kernel would — symlinks followed to the
 last component, `..` collapsed — so an alias of a protected file (`~/.claude/CLAUDE.md`,
 or `repo/zz/../home/x`) is judged as the file it actually writes.
 
-Denials, overrides, faults and work-item-marker writes — never routine allowances
-— are appended as one JSON object per line to `~/.claude/gate-log.jsonl` (mode
-0600, outside any repo). That log is the only unbiased signal for where the
+Denials (an edit-tool write of the marker among them), overrides and faults —
+never routine allowances, and never a marker written through Bash — are
+appended as one JSON object per line to `~/.claude/gate-log.jsonl` (mode 0600,
+outside any repo). That log is the only unbiased signal for where the
 governed process is fighting the work rather than protecting it, and an override
 that leaves no trace turns the gate back into prose within a week.
 
@@ -375,11 +388,12 @@ as a known, deliberate limit rather than a bug to report:
 | Not stopped | Why |
 |---|---|
 | Writes made through the **Bash tool** (`printf > lib/x`, `sed -i`, `tee`) | Only the edit tools are gated. Gating writes inside arbitrary shell is a false-positive machine, and a gate people disable protects nothing. |
-| **Token-parse evasion** in the branch guard — `eval`, `xargs`, command substitution, a refspec form outside the fixed set, a quote read differently inside `$(…)` or `$'…'` | The guard tokenizes; it does not implement a shell grammar. Every unrecognised shape fails **open**, by design. A quote the tokenizer and the shell disagree on inside `$(…)` or `$'…'` (e.g. `echo "$(echo '"')"; git commit …`) can swallow the rest of the line into one word and hide a later command from the guard — pre-existing, tracked as AB#876. Variables are never expanded: a `git -C "$NAME"` (or `${NAME}`) resolves to a literal path only in one allowlisted shape — a plain `NAME=/absolute/path` segment followed exclusively by plain `git` segments joined by `;`, `&&` or a newline, every word's raw spelling checked (the rules are in the header of `home/hooks/guard-default-branch.sh`) — and anything else is judged against the working directory, as before. That lookup trusts the shell's state at the start of the command: a function or alias named `git`, a DEBUG trap, an attribute set on `NAME` (readonly, integer, case-folding) or a non-default `IFS` left by the profile or an earlier Bash call can make what reaches `git -C` differ from the literal path. |
+| A **work-item marker written through Bash** | The edit tools are refused on the marker (above); a shell write of `.claude/wi-context.json` is not seen by any hook, so a session can still grant itself a work-item context that way. The drain writes its marker through the shell by design. Unenforced — a residual, not a claim. |
+| **Token-parse evasion** in the branch guard — `eval`, `xargs`, nested shells, command substitution, any git subcommand other than `commit` and `push` that writes history or moves a ref on the default branch (porcelain or plumbing — only those two are judged), a refspec form outside the fixed set, a quote read differently inside `$(…)` or `$'…'`, a backslash-newline continuation inside a word | The guard tokenizes; it does not implement a shell grammar. Every unrecognised shape fails **open**, by design. A quote the tokenizer and the shell disagree on inside `$(…)` or `$'…'` can swallow the rest of the line into one word and hide a later command from the guard. The tokenizer keeps a backslash-newline continuation inside the word, where the shell removes it, so a git subcommand split that way is not recognised. Both are accepted as risk, with the tokenizer frozen, at the 2026-11-11 triage (AB#876). Variables are never expanded: a `git -C "$NAME"` (or `${NAME}`) resolves to a literal path only in one allowlisted shape — a plain `NAME=/absolute/path` segment followed exclusively by plain `git` segments joined by `;`, `&&` or a newline, every word's raw spelling checked (the rules are in the header of `home/hooks/guard-default-branch.sh`) — and anything else is judged against the working directory, as before. That lookup trusts the shell's state at the start of the command: a function or alias named `git`, a DEBUG trap, an attribute set on `NAME` (readonly, integer, case-folding) or a non-default `IFS` left by the profile or an earlier Bash call can make what reaches `git -C` differ from the literal path. |
 | A **very large command** costs real time to judge | Cost is linear in size, but bash string handling makes the constant visible: a command containing no `git`, quote or backslash is decided without scanning (≈0.04s at any size), while one that must be scanned runs ≈12–22 µs/KB — about **0.7–1.3s for a dense 60 KB heredoc**. It stays correct; it is not instant. Above 16 KB or 2048 tokens the guard skips the `-C "$NAME"` lookup entirely, so a crafted line cannot make that lookup the slow part; such a `-C` is judged against the working directory, as before. If a hook were ever killed on timeout, the tool call proceeds **unguarded**, so this is a bound worth keeping an eye on rather than a solved problem. |
 | **Truncating or deleting the evidence log** with Bash (`rm`, `>`) | Append-only is a convention here, not an enforced property. `Write`/`Edit` of the log, the installed hooks and the generated `settings.json` are denied in `settings.base.json`, which closes the edit-tool half only. |
 | Redirecting the log by changing **`HOME`** | There is deliberately no dedicated env override of the log path, but `HOME` still moves it — loudly, since it moves the whole runtime tree. |
-| Anything at all when **jq is missing** from `PATH` | The hooks cannot parse their input, so they allow. They say so on stderr and write a jq-free `fault` line; `install.sh --check` and `validate-config.sh` both fail when jq is absent. |
+| Almost everything when **jq is missing** from `PATH` | The default-branch guard, the runtime-currency gate and the forge-landing gate cannot parse their input, so they allow. The tracked-edit gate is the exception: it fails **closed** for an edit in a project whose `gate.json` declares protected paths, and still refuses an edit-tool write of the marker or of the override authorization; any other edit is allowed. Every hook says so on stderr and writes a jq-free record (`fault`, or `deny` where the tracked-edit gate refuses); `install.sh --check` and `validate-config.sh` both fail when jq is absent. |
 | A project that declares **no `gate.json`** | Not gated at all — opting in is per project, on purpose. |
 
 ## Work item sources
