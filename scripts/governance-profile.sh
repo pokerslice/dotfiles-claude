@@ -560,6 +560,20 @@ if [ -e "$gate_file" ]; then
     fatal "$(san_path "$gate_file"): duplicate key(s) [$(san "$dup_keys")] — the last occurrence silently wins, so the file does not read the way it resolves; remove the duplicate rather than relying on parser order"
   fi
 
+  # ONE MEANING OF "GATED" (SR-19). The edit gate protects a path only through a
+  # non-empty STRING glob — it drops every other element of `protected`
+  # (gate-tracked-edit.sh) — and treats a file with no such glob as
+  # not-protected. A `protected` that counted as gated here while holding no
+  # glob ([""], [1], [null], [{}]) would then be a repository this resolver
+  # (and the onboarding floor built on it) calls governed while the edit gate
+  # lets every write through. Refuse that declaration rather than let the two
+  # readings differ: after this, "gated" is "at least one glob", which is how
+  # the edit gate reads it. A `protected` that is not an array at all is not
+  # gated here, and the edit gate fails open on it too, so the two agree.
+  if ! jq -e '(.protected? // null) | if type == "array" then all(.[]; type == "string" and length > 0) else true end' \
+        "$gate_file" >/dev/null 2>&1; then
+    fatal "$(san_path "$gate_file"): 'protected' must hold only non-empty strings (path globs) — an empty, non-string or null entry is read differently by this resolver and by the edit gate, so the file is refused rather than guessed at"
+  fi
   if jq -e '(.protected? // []) | (type == "array") and (length > 0)' "$gate_file" >/dev/null 2>&1; then
     gated=true
   fi

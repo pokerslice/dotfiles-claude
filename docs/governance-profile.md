@@ -110,6 +110,11 @@ message, in `--validate` as well as in resolution:
   this resolver reads.
 - **More than one top-level JSON value.** `{…} {…}` is a valid jq stream; only
   the last would be read.
+- **A `protected` array that holds anything but non-empty strings.** `[""]`,
+  `[1]`, `[null]` and `[{}]` are a non-empty array, so a resolver that counted
+  elements would call the repo gated, while the edit gate protects only through
+  non-empty string globs and finds none. The two must read a file alike, so the
+  file is refused. "Gated" means at least one glob, as the edit gate reads it.
 - **An empty or whitespace-only file.** It holds no JSON value at all, and a
   shape probe over no input succeeds vacuously.
 - **A top-level value that is not a JSON object**, and a path that exists but is
@@ -187,9 +192,11 @@ bash scripts/onboard/record.sh validate --repo <target>                # shape o
 It reads the rung vocabulary from the resolver (`--with-vocabulary`) rather
 than keeping its own list, and it refuses:
 
-- a rung **lower than the floor** (exit 3). The floor is the highest of four
-  levels: the recorded rung and what the target's `gate.json` enforces, each
-  read in the work tree *and* as committed at HEAD. A `gate.json` enforces its
+- a rung **lower than the floor** (exit 3). The floor is the highest level of
+  the recorded rung and of what the target's `gate.json` enforces, each read in
+  the work tree *and* as committed — at HEAD, at every local branch tip
+  (`refs/heads/*`) and, when `refs/remotes/origin/HEAD` exists, at the remote
+  default branch. A `gate.json` enforces its
   explicit `governance` profile when it declares protected paths, the
   resolver's most-governed default when it declares protected paths but no
   profile, and `ungated` (R0) when it declares no protected path — the edit
@@ -197,13 +204,27 @@ than keeping its own list, and it refuses:
   the same validators as the working ones; one that does not validate, or a
   HEAD git cannot read, is a refusal (exit 1), never a zero. So an uncommitted
   deletion or lowering of either file lowers nothing until a lowering is
-  committed. The floor follows what is committed at HEAD — whoever committed
-  it, on whatever branch is checked out; that a lowering is committed only
-  through a reviewed work item is the process's rule, which `record.sh` cannot
-  see. The floor is decided before anything else, so a record that fell
-  behind a later promotion cannot be used to re-declare the lower rung (the
-  refusal says the record is stale). Choosing the recorded rung again, at or
-  above the floor, rewrites nothing;
+  committed. The floor follows what is committed — whoever committed it, on
+  whichever refs hold it; whether a commit was reviewed is the process's
+  concern, which `record.sh` cannot see. Moving HEAD does not lower it: an
+  orphan or unborn branch, a detached HEAD on a commit from before onboarding
+  and a replace ref (`git replace`, which every git call here ignores) leave the
+  other refs where they were, and the refusal names the ref that set the floor.
+  The floor falls only once the lowering is on every one of those refs — a
+  branch that still holds the higher rung is the one to merge or delete. An
+  unborn HEAD is a repository with nothing committed only when it has no refs
+  at all (a brand-new one); with refs it takes the floor from them, and with
+  nothing among them to read it from it is a refusal (exit 1). Committed names
+  are matched with ASCII case folded, and with the two non-ASCII letters whose
+  Unicode case folding is a single ASCII letter, U+017F (`ſ`, folds to `s`) and
+  U+212A (the Kelvin sign, folds to `k`), which macOS's APFS folds as well — so
+  a committed `gate.jſon` is read as `gate.json`. A committed non-directory
+  named exactly `.claude` is always a refusal; one that matches only after case
+  folding (`.CLAUDE`) is a refusal only where the repository's filesystem folds
+  case, and an unrelated file elsewhere. The floor is decided before anything
+  else, so a record that fell behind a later promotion cannot be used to
+  re-declare the lower rung (the refusal says the record is stale). Choosing
+  the recorded rung again, at or above the floor, rewrites nothing;
 - a rung below the **most-governed default** a gated `gate.json` without a
   `governance` key resolves to (exit 3), naming it ("effective `regulated` (R3,
   by default) → chosen `adopting` (R1)"). The default is what that repository's
@@ -275,7 +296,7 @@ than keeping its own list, and it refuses:
   (exit 1);
 - a `--repo` that is not the git toplevel, a `.claude` that is a symlink,
   resolves outside the repository, or is a repository of its own (a nested
-  `git init`, a submodule, a planted `.git`), a `.claude` committed at HEAD as
+  `git init`, a submodule, a planted `.git`), a `.claude` committed as
   anything but a directory (a gitlink, say), and a `.claude/gate.json` that is
   a symlink (exit 1) — the floor never comes from a file outside the
   repository's review, and the edit gate judges the record by this

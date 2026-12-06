@@ -43,28 +43,38 @@
 #     lists. The vocabulary is read from the resolver (`--with-vocabulary`),
 #     never retyped here: a second copy stays green after the original changes
 #     (AB#535).
-#   * THE FLOOR is the highest of four levels: the recorded rung and what
-#     gate.json enforces, each read in the WORK TREE and as COMMITTED AT HEAD.
+#   * THE FLOOR is the highest level of the recorded rung and of what gate.json
+#     enforces, each read in the WORK TREE and as COMMITTED — at HEAD, at every
+#     local branch tip (refs/heads/*) and, when refs/remotes/origin/HEAD exists,
+#     at the remote default branch. Moving HEAD (an orphan or unborn branch, a
+#     detached HEAD on an older commit, a replace ref) therefore chooses no
+#     history for the floor to see: every git call here ignores replace refs
+#     (GIT_NO_REPLACE_OBJECTS), and the highest level of all those refs is the
+#     floor. The refusal names the ref that set it. An unborn HEAD is a
+#     repository with nothing committed only when it has no refs at all (a
+#     brand-new repository); with refs, the floor is what they hold, and
+#     nothing to read them from is a refusal.
 #     What a gate.json enforces is its explicit `governance` profile when it
 #     declares protected paths; the resolver's most-governed default when it
 #     declares protected paths but no profile; and R0 when it declares no
 #     protected path (the edit gate is then off, whatever `governance` says).
-#     The committed versions are judged by the same validators as the working
-#     ones, and one that cannot be judged — or a HEAD git cannot read — is a
-#     refusal, never a zero: an uncommitted deletion or lowering of either file
-#     does not lower the floor until a lowering is committed. The floor follows
-#     whatever is committed at HEAD — of the branch checked out, by whoever
-#     committed it; that the commit was reviewed is the process's to ensure,
-#     not something this script can see (R32). A rung below
+#     "Declares protected paths" means at least one non-empty string glob, as
+#     the edit gate reads it; the resolver refuses a `protected` array that
+#     holds anything else. The committed versions are judged by the same
+#     validators as the working ones, and one that cannot be judged — or a HEAD
+#     git cannot read — is a refusal, never a zero: an uncommitted deletion or
+#     lowering of either file does not lower the floor until a lowering is
+#     committed. The floor follows whatever is committed at those refs, by
+#     whoever committed it; whether a commit was reviewed is not something this
+#     script can see (R32). A rung below
 #     the floor is refused (exit 3) BEFORE anything else is decided — including
 #     "already recorded, unchanged" — so a record that fell behind a later
 #     promotion cannot be used to re-declare the lower rung. Lowering a rung is
 #     a tracked work item editing the self-protected gate.json under review
 #     (docs/governance-profile.md § Demotion and promotion), never an answer to
-#     an onboarding question.
-#     DEFERRED: AB#1084 (CR-23/SR-18 deleted-record-launders-lowering) — an
-#     orphan or detached HEAD carrying the work-tree changes lowers the floor
-#     with only the marker in the way.
+#     an onboarding question. The floor falls only once the lowering is on
+#     every one of those refs; a branch that still holds the higher rung keeps
+#     it, and is the one to merge or delete.
 #   * A DEFAULT IS NOT A CHOICE, BUT IT IS WHAT IS ENFORCED. A gated gate.json
 #     without a `governance` key resolves to the most-governed profile, and
 #     that is the posture its edits run under today. A rung below it is refused
@@ -107,13 +117,11 @@
 #     runs through Bash, where writing the marker is neither gated nor logged,
 #     so whoever runs it can satisfy the guard. It keeps a careful agent on the
 #     tracked path; review of the change is the control.
-#   * A first record — none in the work tree and none at HEAD — can lower
+#   * A first record — none in the work tree and none committed — can lower
 #     nothing that is enforced, because the floor above includes both
 #     gate.json versions; what it cannot restore is a floor that only a record
-#     deleted and committed away used to hold. That takes a commit; whether it
-#     was reviewed is not something this script can see.
-#     DEFERRED: AB#1084 (R31 unborn-head-floor) — an unborn HEAD (a fresh
-#     orphan branch included) has no committed floor at all.
+#     deleted and committed away used to hold. That takes a commit on every
+#     ref above; whether it was reviewed is not something this script can see.
 #   * `chosen_by` is the target repository's git user.name, stripped of
 #     invisible characters and trimmed. With none left the choice is refused.
 #
@@ -123,7 +131,7 @@
 #   * --repo must be the repository's git toplevel, and its `.claude` must be a
 #     real directory inside it — never a symlink, never a path that leaves the
 #     repository, never a repository of its own (a nested `git init`, a
-#     submodule, a planted .git), and committed at HEAD as a directory, never
+#     submodule, a planted .git), and committed as a directory, never
 #     a gitlink — and its gate.json is never a symlink either, so the record
 #     and the declaration are read and written where the edit gate looks and
 #     the floor never depends on a file outside the repository's review;
@@ -536,7 +544,11 @@ _git_clean() {
   local -a unset_args=()
   local v
   for v in "${GIT_REPO_VARS[@]}"; do unset_args+=(-u "$v"); done
-  env "${unset_args[@]}" git "$@"
+  # GIT_NO_REPLACE_OBJECTS: a replace ref (refs/replace/*) swaps one object for
+  # another wherever git reads it, so a tree or commit this script judges could
+  # be a different one from the history the repository holds. Every read here
+  # is of the real objects.
+  env "${unset_args[@]}" GIT_NO_REPLACE_OBJECTS=1 git "$@"
 }
 
 # harness_release — the release of the harness this script ships in; `unknown`
@@ -1009,9 +1021,9 @@ read_record() {
 # (no protected path), whatever its `governance` key says: the edit gate is
 # off, so `ungated`, R0 — the record never names a rung the edit gate does not
 # enforce, and a true `ungated` is not mistaken for a lowering.
-# DEFERRED: AB#1084 (SR-19 ungated-governance-floor) — "gated" is the
-# resolver's (any non-empty protected array), not the edit gate's (at least one
-# non-empty string glob).
+# "Gated" is the resolver's word, and the resolver refuses a `protected` array
+# that holds anything but non-empty strings, so a gated answer here always
+# means at least one glob — the edit gate's own reading (SR-19).
 gate_posture() {
   local gated_raw
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
@@ -1084,42 +1096,54 @@ head_state() {
 
 # match_entries <tree-ish> <name> [<name> ...] — set MATCHES to the entries of
 # <tree-ish> named <name> (one of them), one `<name>\t<mode> <type> <object>`
-# line each, <name> as asked. A name in a committed tree is exact bytes, so it
-# is compared exactly, except for ASCII letter case: on a case-insensitive
-# filesystem (macOS's default) a committed .Claude/Gate.json checks out as the
-# very file the edit gate reads as .claude/gate.json, and on a case-sensitive
-# one counting it can only raise the floor, never lower it. Non-ASCII names are
-# never folded here (CR-22): the edit gate's fold-aware comparison judges names
-# that do not exist yet, and as a matcher of committed names it took any
-# non-ASCII name for any other, so an unrelated committed file was judged as a
-# record and onboarding refused.
+# line each, <name> as asked, and MATCH_EXACT to 1 for an entry whose bytes ARE
+# one of the names asked and 0 for one that matches only after folding. A name
+# in a committed tree is exact bytes, so it is compared exactly, except for
+# letter case: on a case-insensitive filesystem (macOS's default) a committed
+# .Claude/Gate.json checks out as the very file the edit gate reads as
+# .claude/gate.json, and on a case-sensitive one counting it can only raise the
+# floor, never lower it. The folding is ASCII case plus the few non-ASCII code
+# points whose Unicode case folding (CaseFolding.txt) is a single ASCII letter,
+# which APFS folds onto that letter too: U+017F LATIN SMALL LETTER LONG S -> s
+# and U+212A KELVIN SIGN -> k (a committed gate.jſon is the file gate.json on
+# macOS; SR-23, CR-30). That is the whole list — the others, such as U+0130,
+# fold to two characters or only in Turkic tailoring — and the jq below is one
+# place to look. Other non-ASCII names are never folded here (CR-22): the edit
+# gate's fold-aware comparison judges names that do not exist yet, and as a
+# matcher of committed names it took any non-ASCII name for any other, so an
+# unrelated committed file was judged as a record and onboarding refused.
+# A name git prints that is not UTF-8 reaches jq with replacement characters,
+# which no ASCII name matches.
 # One git and one jq process per tree, whatever its size (CR-28). Runs in the
 # main shell, so a tree git cannot list is a refusal, never an empty list.
 MATCHES=()
+MATCH_EXACT=()
 match_entries() {
   local tree="$1" out line
   shift
-  MATCHES=()
-  # DEFERRED: AB#1084 (SR-23/CR-30 head-name-fold-undermatch)
-  # ascii_downcase folds A-Z only; a name git prints that is not UTF-8 reaches
-  # jq with replacement characters, which no ASCII name matches.
+  MATCHES=(); MATCH_EXACT=()
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   out="$(_git_clean -C "$repo" ls-tree -z "$tree" 2>/dev/null \
     | jq -Rrs --arg want "$*" '
+        def ascii_fold: explode | map(if . == 383 then 115 elif . == 8490 then 107 else . end) | implode;
         ($want | split(" ")) as $w
         | split("\u0000")[] | select(length > 0)
         | index("\t") as $i | select($i != null)
-        | (.[$i + 1:] | ascii_downcase) as $name
+        | .[$i + 1:] as $raw
+        | ($raw | ascii_fold | ascii_downcase) as $name
         | select(any($w[]; . == $name))
-        | "\($name)\t\(.[:$i])"')" \
+        | "\($name)\t\(.[:$i])\t\(if any($w[]; . == $raw) then 1 else 0 end)"')" \
     || refuse "the committed tree $(san "$tree") of $(clean "$repo") cannot be listed — the floor is not judged without it"
   local IFS='
 '
-  for line in $out; do MATCHES+=("$line"); done
+  for line in $out; do
+    MATCHES+=("${line%"$TAB"?}")
+    MATCH_EXACT+=("${line##*"$TAB"}")
+  done
 }
 
-# committed_blob <mode type object> <what> — copy the committed file into the
-# scratch directory (which must already exist) and set BLOB to its path.
+# committed_blob <mode type object> <what> <ref> — copy the committed file into
+# the scratch directory (which must already exist) and set BLOB to its path.
 # Anything but a regular file is refused: the working copy of either file is
 # never a symlink or a directory either.
 BLOB=""
@@ -1128,83 +1152,184 @@ committed_blob() {
   mode="${1%% *}"; type="${1#* }"; obj="${type#* }"; type="${type%% *}"
   case "$mode $type" in
     "100644 blob"|"100755 blob") ;;
-    *) refuse "the committed $2 (HEAD) is not a regular file (mode $(san "$mode"), $(san "$type")) — it cannot be judged, and the floor is not judged without it" ;;
+    *) refuse "the committed $2 ($(san "$3")) is not a regular file (mode $(san "$mode"), $(san "$type")) — it cannot be judged, and the floor is not judged without it" ;;
   esac
   BLOB="$(mktemp "$scratch/head.XXXXXX")" || refuse "cannot create a scratch file — nothing was judged"
   _git_clean -C "$repo" cat-file blob "$obj" >"$BLOB" 2>/dev/null \
-    || refuse "the committed $2 (HEAD) cannot be read — the floor is not judged without it"
+    || refuse "the committed $2 ($(san "$3")) cannot be read — the floor is not judged without it"
 }
 
-# read_head — the committed record and gate.json, judged by the same
-# validators as the working ones. Sets head_rec_level/head_rec_rung and
-# head_gate_level/head_gate_rung/head_gate_default (1 when the level is the
-# resolver's default for a gated file without a profile).
-read_head() {
-  local t m meta why r lvl posture
-  local trees=() recs=() gates=()
-  head_rec_level=0; head_rec_rung=""; head_gate_level=0; head_gate_rung=""; head_gate_default=0
+# fs_folds_case — whether the repository's own filesystem folds letter case,
+# probed once and read-only: its .git answers to the name .GIT only where it
+# does. A committed name that matches .claude only after folding checks out as
+# .claude there, and as a different file anywhere else.
+FS_FOLDS=""
+fs_folds_case() {
+  if [ -z "$FS_FOLDS" ]; then
+    if [ "$repo/.GIT" -ef "$repo/.git" ]; then FS_FOLDS=1; else FS_FOLDS=0; fi
+  fi
+  [ "$FS_FOLDS" = 1 ]
+}
+
+# committed_refs — REF_NAMES/REF_COMMITS (parallel arrays, one entry per
+# distinct commit): the refs the committed floor is read from. HEAD first (so a
+# tie is named HEAD), then every local branch tip (refs/heads/*), then the
+# remote default branch when refs/remotes/origin/HEAD exists. Whoever can
+# switch branches can choose what HEAD names — an orphan or unborn branch, a
+# detached HEAD on a commit from before onboarding — so the floor is not
+# HEAD's alone (CR-23, SR-18, R31). A ref that exists but does not name a
+# commit is a refusal, as is an unborn HEAD in a repository that has refs but
+# nothing here to read them from; an unborn HEAD in a repository with no refs
+# at all (a brand-new one) has nothing committed, and no floor from it.
+REF_NAMES=()
+REF_COMMITS=()
+_add_ref() {
+  local i
+  for ((i = 0; i < ${#REF_COMMITS[@]}; i++)); do
+    if [ "${REF_COMMITS[$i]}" = "$2" ]; then return 0; fi
+  done
+  REF_NAMES+=("$1"); REF_COMMITS+=("$2")
+}
+committed_refs() {
+  local out line oid ref c any
+  REF_NAMES=(); REF_COMMITS=()
   head_state
-  [ -n "$head_commit" ] || return 0
-  scratch_dir
-  match_entries "$head_commit" .claude
+  if [ -n "$head_commit" ]; then _add_ref HEAD "$head_commit"; fi
+  out="$(LC_ALL=C _git_clean -C "$repo" for-each-ref --format='%(objectname) %(refname)' refs/heads 2>&1)" \
+    || refuse "the branches of $(clean "$repo") cannot be listed — the floor is not judged without them"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      [0-9a-f]*" refs/heads/"*) ;;
+      *) refuse "a branch of $(clean "$repo") cannot be read ($(san "$line")) — the floor is not judged without it" ;;
+    esac
+    oid="${line%% *}"; ref="${line#* }"
+    c="$(_git_clean -C "$repo" rev-parse -q --verify "$oid^{commit}" 2>/dev/null)" \
+      || refuse "the branch $(san "$ref") does not name a commit — the floor is not judged without it"
+    _add_ref "$ref" "$c"
+  done <<<"$out"
+  if c="$(_git_clean -C "$repo" rev-parse -q --verify 'refs/remotes/origin/HEAD^{commit}' 2>/dev/null)"; then
+    _add_ref refs/remotes/origin/HEAD "$c"
+  elif _git_clean -C "$repo" rev-parse -q --verify refs/remotes/origin/HEAD >/dev/null 2>&1; then
+    refuse "refs/remotes/origin/HEAD of $(clean "$repo") does not name a commit — the floor is not judged without it"
+  fi
+  if [ "${#REF_COMMITS[@]}" -eq 0 ]; then
+    any="$(_git_clean -C "$repo" for-each-ref --count=1 --format='%(refname)' 2>/dev/null)" \
+      || refuse "the refs of $(clean "$repo") cannot be listed — the floor is not judged without them"
+    [ -n "$any" ] || return 0
+    out="$(_git_clean -C "$repo" for-each-ref --count=5 --format='%(refname)' 2>/dev/null | tr '\n' ' ')" || out=""
+    refuse "HEAD of $(clean "$repo") names a branch that does not exist yet, and the repository has refs ($(san "$out")) but no local branch and no remote default branch to read a committed floor from — nothing is judged without one"
+  fi
+}
+
+# judge_claude_tree <.claude tree> <ref> — the committed record and gate.json of
+# one `.claude` tree, judged by the same validators as the working ones, folded
+# into the highest levels seen so far (head_rec_*, head_gate_*), each naming the
+# first ref that held it.
+judge_claude_tree() {
+  local t="$1" cref="$2" m r lvl posture rf why
+  local recs=() gates=()
+  match_entries "$t" onboarding.json gate.json
   for m in ${MATCHES[@]+"${MATCHES[@]}"}; do
-    # Only a directory (mode 040000) can hold the files. A .claude committed as
-    # anything else — a submodule (a gitlink, mode 160000), a symlink, a file —
-    # cannot be judged, as committed_blob refuses a record or gate.json that is
-    # not a regular file: a submodule's own commit could hold a floor this
-    # repository's history does not show (SR-16).
-    meta="${m#*"$TAB"}"
-    case "$meta" in
-      "040000 tree "*) trees+=("${meta##* }") ;;
-      # DEFERRED: AB#1084 (CR-35 head-name-case-collision)
-      *) refuse "the committed .claude (HEAD) is not a directory (mode $(san "${meta%% *}")) — a submodule, symlink or file there cannot be judged, and the floor is not judged without it" ;;
+    case "${m%%"$TAB"*}" in
+      onboarding.json) recs+=("${m#*"$TAB"}") ;;
+      *) gates+=("${m#*"$TAB"}") ;;
     esac
   done
-  for t in ${trees[@]+"${trees[@]}"}; do
-    recs=(); gates=()
-    match_entries "$t" onboarding.json gate.json
-    for m in ${MATCHES[@]+"${MATCHES[@]}"}; do
-      case "${m%%"$TAB"*}" in
-        onboarding.json) recs+=("${m#*"$TAB"}") ;;
-        *) gates+=("${m#*"$TAB"}") ;;
+  rf="$(san "$cref")"
+  for m in ${recs[@]+"${recs[@]}"}; do
+    committed_blob "$m" "record .claude/onboarding.json" "$cref"
+    if ! record_verdict "$BLOB"; then
+      if [ "$WHY_REFUSED_CHAR" -eq 1 ]; then
+        refuse "the committed record ($rf:.claude/onboarding.json) $why — the floor is not judged without it, and nothing is lowered. A record written before this rule can hold such a character; repairing the working copy is not enough while $rf holds it: re-record the choice under a tracked work item (repair chosen_by in .claude/onboarding.json, without that character) and commit it"
+      fi
+      refuse "the committed record ($rf:.claude/onboarding.json) $why — the floor is not judged without it; repair it under a tracked work item"
+    fi
+    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
+    if jq -e 'has("governance")' "$BLOB" >/dev/null 2>&1; then
+      r="$(jq -r '.governance.rung' "$BLOB")"
+      lvl="$(rung_level "$r")"
+      if [ "$lvl" -gt "$head_rec_level" ]; then head_rec_level="$lvl"; head_rec_rung="$r"; head_rec_ref="$cref"; fi
+    fi
+  done
+  for m in ${gates[@]+"${gates[@]}"}; do
+    committed_blob "$m" ".claude/gate.json" "$cref"
+    if ! posture="$(run_resolver --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
+      refuse "the committed .claude/gate.json ($rf) cannot be resolved — the floor is not judged without it (run: git -C $(clean "$repo") show $rf:.claude/gate.json > <file>; bash $(clean "$RESOLVER") --gate-file <file>)"
+    fi
+    gate_posture "$posture" || refuse "the committed .claude/gate.json ($rf) resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
+    if [ "$gp_level" -gt "$head_gate_level" ]; then
+      head_gate_level="$gp_level"; head_gate_rung="$gp_profile"; head_gate_ref="$cref"; head_gate_default=0
+      if [ "$gp_gated" = true ] && [ "$gp_source" != declared ]; then head_gate_default=1; fi
+    fi
+  done
+}
+
+# read_committed — the committed record and gate.json of HEAD, every local
+# branch tip and the remote default branch, judged by the same validators as
+# the working ones. Sets head_rec_level/head_rec_rung/head_rec_ref and
+# head_gate_level/head_gate_rung/head_gate_ref/head_gate_default (1 when the
+# level is the resolver's default for a gated file without a profile).
+# A repository with many branches costs one ls-tree per DISTINCT root tree and
+# one per distinct `.claude` tree, and no blob is read twice for the same tree.
+read_committed() {
+  local i j m meta t cref root out line
+  local seen_roots=" " seen_trees=" "
+  local args=() roots=() dir_m=() dir_x=()
+  head_rec_level=0; head_rec_rung=""; head_rec_ref=""
+  head_gate_level=0; head_gate_rung=""; head_gate_ref=""; head_gate_default=0
+  committed_refs
+  [ "${#REF_COMMITS[@]}" -gt 0 ] || return 0
+  scratch_dir
+  for ((i = 0; i < ${#REF_COMMITS[@]}; i++)); do args+=("${REF_COMMITS[$i]}^{tree}"); done
+  out="$(_git_clean -C "$repo" rev-parse "${args[@]}" 2>/dev/null)" \
+    || refuse "the committed trees of $(clean "$repo") cannot be read — the floor is not judged without them"
+  while IFS= read -r line; do roots+=("$line"); done <<<"$out"
+  [ "${#roots[@]}" -eq "${#REF_COMMITS[@]}" ] \
+    || refuse "the committed trees of $(clean "$repo") cannot be read — the floor is not judged without them"
+  for ((i = 0; i < ${#REF_COMMITS[@]}; i++)); do
+    cref="${REF_NAMES[$i]}"; root="${roots[$i]}"
+    case "$seen_roots" in *" $root "*) continue ;; esac
+    seen_roots="$seen_roots$root "
+    match_entries "$root" .claude
+    dir_m=(); dir_x=()
+    for m in ${MATCHES[@]+"${MATCHES[@]}"}; do dir_m+=("$m"); done
+    for m in ${MATCH_EXACT[@]+"${MATCH_EXACT[@]}"}; do dir_x+=("$m"); done
+    for ((j = 0; j < ${#dir_m[@]}; j++)); do
+      m="${dir_m[$j]}"
+      # Only a directory (mode 040000) can hold the files. A .claude committed as
+      # anything else — a submodule (a gitlink, mode 160000), a symlink, a file —
+      # cannot be judged, as committed_blob refuses a record or gate.json that is
+      # not a regular file: a submodule's own commit could hold a floor this
+      # repository's history does not show (SR-16).
+      meta="${m#*"$TAB"}"
+      case "$meta" in
+        "040000 tree "*)
+          t="${meta##* }"
+          case "$seen_trees" in
+            *" $t "*) ;;
+            *) seen_trees="$seen_trees$t "; judge_claude_tree "$t" "$cref" ;;
+          esac ;;
+        *)
+          # A name that matches only after folding case is another file on a
+          # case-sensitive filesystem (an unrelated .CLAUDE), and .claude on a
+          # folding one (CR-35). Exactly `.claude` is refused wherever it is.
+          if [ "${dir_x[$j]}" = 1 ] || fs_folds_case; then
+            refuse "the committed .claude ($(san "$cref")) is not a directory (mode $(san "${meta%% *}")) — a submodule, symlink or file there cannot be judged, and the floor is not judged without it"
+          fi ;;
       esac
-    done
-    for m in ${recs[@]+"${recs[@]}"}; do
-      committed_blob "$m" "record .claude/onboarding.json"
-      if ! record_verdict "$BLOB"; then
-        if [ "$WHY_REFUSED_CHAR" -eq 1 ]; then
-          refuse "the committed record (HEAD:.claude/onboarding.json) $why — the floor is not judged without it, and nothing is lowered. A record written before this rule can hold such a character; repairing the working copy is not enough while HEAD holds it: re-record the choice under a tracked work item (repair chosen_by in .claude/onboarding.json, without that character) and commit it"
-        fi
-        refuse "the committed record (HEAD:.claude/onboarding.json) $why — the floor is not judged without it; repair it under a tracked work item"
-      fi
-      # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
-      if jq -e 'has("governance")' "$BLOB" >/dev/null 2>&1; then
-        r="$(jq -r '.governance.rung' "$BLOB")"
-        lvl="$(rung_level "$r")"
-        if [ "$lvl" -gt "$head_rec_level" ]; then head_rec_level="$lvl"; head_rec_rung="$r"; fi
-      fi
-    done
-    for m in ${gates[@]+"${gates[@]}"}; do
-      committed_blob "$m" ".claude/gate.json"
-      if ! posture="$(run_resolver --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
-        refuse "the committed .claude/gate.json (HEAD) cannot be resolved — the floor is not judged without it (run: git -C $(clean "$repo") show HEAD:.claude/gate.json > <file>; bash $(clean "$RESOLVER") --gate-file <file>)"
-      fi
-      gate_posture "$posture" || refuse "the committed .claude/gate.json (HEAD) resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
-      if [ "$gp_level" -gt "$head_gate_level" ]; then
-        head_gate_level="$gp_level"; head_gate_rung="$gp_profile"; head_gate_default=0
-        if [ "$gp_gated" = true ] && [ "$gp_source" != declared ]; then head_gate_default=1; fi
-      fi
     done
   done
 }
 
 # judge — the floor: the highest of the working record, the working gate.json,
-# the committed record and the committed gate.json. On a tie the first named
+# the committed record and the committed gate.json (each the highest over HEAD,
+# the local branches and the remote default branch). On a tie the first named
 # here is the one the refusal names.
 judge() {
   read_record
   read_posture
-  read_head
+  read_committed
   floor_level=0; floor_why=""; floor_kind=""; stale_note=""
   if [ -n "$recorded" ]; then
     floor_level="$rec_level"; floor_kind=record
@@ -1223,14 +1348,14 @@ judge() {
   fi
   if [ "$head_rec_level" -gt "$floor_level" ]; then
     floor_level="$head_rec_level"; floor_kind="head"
-    floor_why="the rung '$head_rec_rung' that the committed record (HEAD:.claude/onboarding.json) holds"
+    floor_why="the rung '$head_rec_rung' that the committed record ($(san "$head_rec_ref"):.claude/onboarding.json) holds"
   fi
   if [ "$head_gate_level" -gt "$floor_level" ]; then
     floor_level="$head_gate_level"; floor_kind="head"
     if [ "$head_gate_default" -eq 1 ]; then
-      floor_why="the most-governed default '$head_gate_rung' that the committed .claude/gate.json (HEAD) resolves to"
+      floor_why="the most-governed default '$head_gate_rung' that the committed .claude/gate.json ($(san "$head_gate_ref")) resolves to"
     else
-      floor_why="the rung '$head_gate_rung' that the committed .claude/gate.json (HEAD) declares"
+      floor_why="the rung '$head_gate_rung' that the committed .claude/gate.json ($(san "$head_gate_ref")) declares"
     fi
   fi
 }
@@ -1248,7 +1373,7 @@ decide() {
   fi
   [ -z "$stale_note" ] || say "$stale_note"
   if [ "$floor_kind" = head ]; then
-    say "The floor follows what is committed at HEAD: an uncommitted deletion or edit of the record or of .claude/gate.json lowers nothing; only a committed lowering, made under the rule below, does."
+    say "The floor follows what is committed — at HEAD, on every local branch and on the remote default branch — and that ref set it. Moving HEAD, or an uncommitted deletion or edit of the record or of .claude/gate.json, lowers nothing; only a lowering committed on all of those refs, made under the rule below, does."
   fi
   say "$LOWERING_RULE"
   exit 3
