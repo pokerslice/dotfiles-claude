@@ -570,9 +570,15 @@ if [ -e "$gate_file" ]; then
   # readings differ: after this, "gated" is "at least one glob", which is how
   # the edit gate reads it. A `protected` that is not an array at all is not
   # gated here, and the edit gate fails open on it too, so the two agree.
-  if ! jq -e '(.protected? // null) | if type == "array" then all(.[]; type == "string" and length > 0) else true end' \
+  # The edit gate also reads the globs one LINE at a time (`jq -r`, then `read`)
+  # and drops the empty ones, so a string made only of newlines, or holding a
+  # NUL, is no glob to it while it is a non-empty string here (SR-4): a glob
+  # holding any control character (U+0000 to U+001F) is refused too, rather than
+  # parsed the way one reader happens to.
+  # DEFERRED: AB#1086 (CR-9 mixed-array-now-fatal)
+  if ! jq -e '(.protected? // null) | if type == "array" then all(.[]; type == "string" and length > 0 and all(explode[]; . >= 32)) else true end' \
         "$gate_file" >/dev/null 2>&1; then
-    fatal "$(san_path "$gate_file"): 'protected' must hold only non-empty strings (path globs) — an empty, non-string or null entry is read differently by this resolver and by the edit gate, so the file is refused rather than guessed at"
+    fatal "$(san_path "$gate_file"): 'protected' must hold only non-empty strings (path globs) without control characters — an empty, non-string, null or control-character entry is read differently by this resolver and by the edit gate, so the file is refused rather than guessed at"
   fi
   if jq -e '(.protected? // []) | (type == "array") and (length > 0)' "$gate_file" >/dev/null 2>&1; then
     gated=true

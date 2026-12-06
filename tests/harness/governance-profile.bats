@@ -341,6 +341,7 @@ PROFILES
   # [null] and [{}] gave the resolver "gated" (a non-empty array) while the
   # edit gate saw no glob and let every write through; a mixed array carries
   # the same ambiguity. Fatal in both modes, and nothing resolved.
+  # DEFERRED: AB#1086 (CR-7 vacuous-negated-assertion)
   for bad in '[""]' '[1]' '[null]' '[{}]' '["src/**",""]' '["src/**",null]'; do
     repo="$(write_gate "{\"governance\":\"adopting\",\"protected\":${bad}}")"
     run bash "$RESOLVER" --repo "$repo"
@@ -352,6 +353,27 @@ PROFILES
   done
   # What the edit gate reads as globs still resolves, and stays gated.
   repo="$(write_gate '{"governance":"adopting","protected":["src/**"]}')"
+  run bash "$RESOLVER" --repo "$repo"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.gated' <<<"$output")" = "true" ]
+}
+
+@test "REQ-644: a glob that holds a control character is refused, because the edit gate reads globs a line at a time and a glob of newlines is none to it" {
+  local repo bad
+  # {"protected":["\n"]} was gated here (one non-empty string) while the edit
+  # gate dropped the empty line it reads and allowed every write as
+  # not-protected: a repository that read as governed protecting nothing.
+  for bad in '["\n"]' '["\n\n"]' '["\u0000"]' '["src/**\u0000"]' '["a\tb"]' '["\u001f"]'; do
+    repo="$(write_gate "{\"governance\":\"regulated\",\"protected\":${bad}}")"
+    run bash "$RESOLVER" --repo "$repo"
+    [ "$status" -ne 0 ] || { echo "protected=$bad resolved: $output" >&2; return 1; }
+    grep -qF "without control characters" <<<"$output" || { echo "protected=$bad: $output" >&2; return 1; }
+    ! grep -qF '"gated"' <<<"$output" || false
+    run bash "$RESOLVER" --validate --repo "$repo"
+    [ "$status" -ne 0 ] || { echo "protected=$bad validated" >&2; return 1; }
+  done
+  # What the edit gate reads as a glob still resolves, and stays gated.
+  repo="$(write_gate '{"governance":"regulated","protected":["src/**","docs/x y/**"]}')"
   run bash "$RESOLVER" --repo "$repo"
   [ "$status" -eq 0 ]
   [ "$(jq -r '.gated' <<<"$output")" = "true" ]

@@ -44,27 +44,56 @@
 #     never retyped here: a second copy stays green after the original changes
 #     (AB#535).
 #   * THE FLOOR is the highest level of the recorded rung and of what gate.json
-#     enforces, each read in the WORK TREE and as COMMITTED — at HEAD, at every
-#     local branch tip (refs/heads/*) and, when refs/remotes/origin/HEAD exists,
-#     at the remote default branch. Moving HEAD (an orphan or unborn branch, a
-#     detached HEAD on an older commit, a replace ref) therefore chooses no
-#     history for the floor to see: every git call here ignores replace refs
-#     (GIT_NO_REPLACE_OBJECTS), and the highest level of all those refs is the
-#     floor. The refusal names the ref that set it. An unborn HEAD is a
-#     repository with nothing committed only when it has no refs at all (a
-#     brand-new repository); with refs, the floor is what they hold, and
-#     nothing to read them from is a refusal.
+#     enforces, each read in the WORK TREE and as COMMITTED. "Committed" is read
+#     from every place the rung can still be found, not from HEAD alone: HEAD;
+#     every ref (local branches, remote-tracking branches, tags — anything under
+#     refs/ but refs/stash, refs/notes and refs/replace); the HEAD of every other
+#     worktree; and every commit a ref or a HEAD was MOVED OFF, read from the
+#     reflogs, that no ref reaches now. Moving HEAD (an orphan or unborn branch,
+#     a detached HEAD on an older commit, a replace ref), resetting a branch,
+#     deleting one, unsetting origin/HEAD or fetching over a remote-tracking
+#     branch therefore chooses no history for the floor to see: every git call
+#     here ignores replace refs (GIT_NO_REPLACE_OBJECTS and `-c
+#     core.useReplaceRefs=false` — the environment alone is overridden by a
+#     repository's own setting on some older git), and the highest level over all
+#     of those is the floor. The refusal names the ref that set it, or the commit
+#     when no ref holds it. A commit a ref was only moved FORWARD from is not read
+#     as moved: it is an ancestor of what the ref names now, and what is
+#     committed since is what counts — a lowering made by a commit. A ref git
+#     ignores as broken, or one that names an object it does not hold, is a
+#     refusal: a ref that cannot be read hides what it holds; so is a graft
+#     file (info/grafts), which rewrites parent links whatever
+#     GIT_NO_REPLACE_OBJECTS says. An unborn HEAD is
+#     a repository with nothing committed only when it has no ref, no HEAD
+#     reflog and no commit object at all (a brand-new repository); with any of
+#     them, and nothing to read the floor from, it is a refusal (exit 1), and so
+#     is a detached HEAD that is all there is to read.
+#     WHAT THIS DOES NOT CLOSE. A session that rewrites or deletes every ref and
+#     reflog that holds the rung (`git update-ref -d`, `git reflog expire
+#     --expire=now --all`, `git gc --prune=now`, `core.logAllRefUpdates=false`
+#     from the start), that replaces the .git directory (`mv .git aside; git
+#     init` is an empty repository to this script), or that forges objects in the
+#     object store (git does not re-hash what it reads: a blob or tree rewritten
+#     in place under its own id reads as the committed one — the claim is
+#     "the objects git reads", not "verified objects") can still lower the floor.
+#     The reftable backend's reflogs are read through git (HEAD's only while
+#     HEAD is born; other worktrees' not at all). No local check can close
+#     these routes; only the process prevents that: the lowering is a tracked
+#     work item under review. This is a process guard that narrows what one
+#     command can do, not a guarantee.
 #     What a gate.json enforces is its explicit `governance` profile when it
 #     declares protected paths; the resolver's most-governed default when it
 #     declares protected paths but no profile; and R0 when it declares no
 #     protected path (the edit gate is then off, whatever `governance` says).
 #     "Declares protected paths" means at least one non-empty string glob, as
 #     the edit gate reads it; the resolver refuses a `protected` array that
-#     holds anything else. The committed versions are judged by the same
+#     holds anything else, and a glob with a control character in it (the edit
+#     gate reads globs a line at a time and drops the empty ones, so a glob of
+#     newlines is none to it). The committed versions are judged by the same
 #     validators as the working ones, and one that cannot be judged — or a HEAD
 #     git cannot read — is a refusal, never a zero: an uncommitted deletion or
 #     lowering of either file does not lower the floor until a lowering is
-#     committed. The floor follows whatever is committed at those refs, by
+#     committed. The floor follows whatever is committed at those places, by
 #     whoever committed it; whether a commit was reviewed is not something this
 #     script can see (R32). A rung below
 #     the floor is refused (exit 3) BEFORE anything else is decided — including
@@ -72,9 +101,10 @@
 #     promotion cannot be used to re-declare the lower rung. Lowering a rung is
 #     a tracked work item editing the self-protected gate.json under review
 #     (docs/governance-profile.md § Demotion and promotion), never an answer to
-#     an onboarding question. The floor falls only once the lowering is on
-#     every one of those refs; a branch that still holds the higher rung keeps
+#     an onboarding question. The floor falls only once the lowering is a commit
+#     on every ref that held the higher rung; a branch that still holds it keeps
 #     it, and is the one to merge or delete.
+# DEFERRED: AB#1086 (R1, CR-6 skill-floor-text-stale, R7)
 #   * A DEFAULT IS NOT A CHOICE, BUT IT IS WHAT IS ENFORCED. A gated gate.json
 #     without a `governance` key resolves to the most-governed profile, and
 #     that is the posture its edits run under today. A rung below it is refused
@@ -547,8 +577,13 @@ _git_clean() {
   # GIT_NO_REPLACE_OBJECTS: a replace ref (refs/replace/*) swaps one object for
   # another wherever git reads it, so a tree or commit this script judges could
   # be a different one from the history the repository holds. Every read here
-  # is of the real objects.
-  env "${unset_args[@]}" GIT_NO_REPLACE_OBJECTS=1 git "$@"
+  # is of the objects the repository stores under their own ids, not their
+  # replacements. The setting is also passed as `-c core.useReplaceRefs=false`:
+  # on a git older than 2.43 a repository's own core.useReplaceRefs=true can
+  # turn replace refs back on over the environment variable (SR-5). That is the
+  # whole of it — git does not re-hash an object it reads, so an object store
+  # whose files were rewritten in place is read as it stands (SR-3).
+  env "${unset_args[@]}" GIT_NO_REPLACE_OBJECTS=1 git -c core.useReplaceRefs=false "$@"
 }
 
 # harness_release — the release of the harness this script ships in; `unknown`
@@ -1022,8 +1057,9 @@ read_record() {
 # off, so `ungated`, R0 — the record never names a rung the edit gate does not
 # enforce, and a true `ungated` is not mistaken for a lowering.
 # "Gated" is the resolver's word, and the resolver refuses a `protected` array
-# that holds anything but non-empty strings, so a gated answer here always
-# means at least one glob — the edit gate's own reading (SR-19).
+# that holds anything but non-empty strings without control characters, so a
+# gated answer here always means at least one glob — the edit gate's own
+# reading (SR-19, SR-4).
 gate_posture() {
   local gated_raw
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
@@ -1118,14 +1154,16 @@ head_state() {
 # main shell, so a tree git cannot list is a refusal, never an empty list.
 MATCHES=()
 MATCH_EXACT=()
+# The one jq definition of the folding, used wherever committed names are matched.
+# DEFERRED: AB#1086 (R5 fold-list-brittle)
+FOLD_JQ='def ascii_fold: explode | map(if . == 383 then 115 elif . == 8490 then 107 else . end) | implode;'
 match_entries() {
   local tree="$1" out line
   shift
   MATCHES=(); MATCH_EXACT=()
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   out="$(_git_clean -C "$repo" ls-tree -z "$tree" 2>/dev/null \
-    | jq -Rrs --arg want "$*" '
-        def ascii_fold: explode | map(if . == 383 then 115 elif . == 8490 then 107 else . end) | implode;
+    | jq -Rrs --arg want "$*" "$FOLD_JQ"'
         ($want | split(" ")) as $w
         | split("\u0000")[] | select(length > 0)
         | index("\t") as $i | select($i != null)
@@ -1171,54 +1209,200 @@ fs_folds_case() {
   [ "$FS_FOLDS" = 1 ]
 }
 
-# committed_refs — REF_NAMES/REF_COMMITS (parallel arrays, one entry per
-# distinct commit): the refs the committed floor is read from. HEAD first (so a
-# tie is named HEAD), then every local branch tip (refs/heads/*), then the
-# remote default branch when refs/remotes/origin/HEAD exists. Whoever can
-# switch branches can choose what HEAD names — an orphan or unborn branch, a
-# detached HEAD on a commit from before onboarding — so the floor is not
-# HEAD's alone (CR-23, SR-18, R31). A ref that exists but does not name a
-# commit is a refusal, as is an unborn HEAD in a repository that has refs but
-# nothing here to read them from; an unborn HEAD in a repository with no refs
-# at all (a brand-new one) has nothing committed, and no floor from it.
-REF_NAMES=()
-REF_COMMITS=()
-_add_ref() {
-  local i
-  for ((i = 0; i < ${#REF_COMMITS[@]}; i++)); do
-    if [ "${REF_COMMITS[$i]}" = "$2" ]; then return 0; fi
-  done
-  REF_NAMES+=("$1"); REF_COMMITS+=("$2")
-}
-committed_refs() {
-  local out line oid ref c any
-  REF_NAMES=(); REF_COMMITS=()
-  head_state
-  if [ -n "$head_commit" ]; then _add_ref HEAD "$head_commit"; fi
-  out="$(LC_ALL=C _git_clean -C "$repo" for-each-ref --format='%(objectname) %(refname)' refs/heads 2>&1)" \
-    || refuse "the branches of $(clean "$repo") cannot be listed — the floor is not judged without them"
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    case "$line" in
-      [0-9a-f]*" refs/heads/"*) ;;
-      *) refuse "a branch of $(clean "$repo") cannot be read ($(san "$line")) — the floor is not judged without it" ;;
-    esac
-    oid="${line%% *}"; ref="${line#* }"
-    c="$(_git_clean -C "$repo" rev-parse -q --verify "$oid^{commit}" 2>/dev/null)" \
-      || refuse "the branch $(san "$ref") does not name a commit — the floor is not judged without it"
-    _add_ref "$ref" "$c"
-  done <<<"$out"
-  if c="$(_git_clean -C "$repo" rev-parse -q --verify 'refs/remotes/origin/HEAD^{commit}' 2>/dev/null)"; then
-    _add_ref refs/remotes/origin/HEAD "$c"
-  elif _git_clean -C "$repo" rev-parse -q --verify refs/remotes/origin/HEAD >/dev/null 2>&1; then
-    refuse "refs/remotes/origin/HEAD of $(clean "$repo") does not name a commit — the floor is not judged without it"
+# committed_refs — COMMITS, a file of `<commit>\t<name>` rows, one per DISTINCT
+# commit the committed floor is read from, in the order that decides which name
+# a tie gets, and NCOMMITS, their number. The sources, in that order:
+#   1. HEAD;
+#   2. every ref there is — local branches, remote-tracking branches, tags,
+#      anything under refs/ (refs/stash, refs/notes and refs/replace are not
+#      history of the project and are left out) — and the HEAD of every other
+#      worktree, each named by what it is;
+#   3. every commit a ref or a HEAD was MOVED OFF, read from the reflogs (HEAD's,
+#      each ref's and every worktree's HEAD's) — the commits named there that no
+#      ref above reaches — named by their own id.
+# Whoever can switch branches, reset one, delete one or fetch over one can
+# choose what any ref names, and `git reset --hard <earlier>` or `git checkout
+# -B <name> <earlier>` leaves the higher floor on no ref at all, only in the
+# reflog; so the floor is not HEAD's alone, nor the tips' (CR-23, SR-18, R31,
+# SR-1, CR-1). A commit a ref has simply been moved FORWARD from is not read:
+# it is an ancestor of what the ref names now, and what is committed since is
+# what counts — a lowering made by a commit.
+# A ref git cannot read — one it ignores as broken, one naming an object it does
+# not hold, a branch or origin/HEAD that is not a commit — and a graft file
+# (info/grafts, which rewrites parent links) are refusals, never a
+# ref with nothing in it. A tag (or other ref) that names a tree or a blob has no
+# history and is skipped. An unborn HEAD in a repository with nothing to read
+# is a brand-new repository (nothing is committed, so no floor from it) only when
+# it has no ref, no HEAD reflog and no commit object at all; with any of them it
+# is a refusal. A detached HEAD that is the only thing there is to read is a
+# refusal too: the history it was detached from is not shown.
+# The reads are batched (one git process per kind of question, whatever the
+# number of refs; no argument list grows with it) and de-duplicated with sort
+# and awk (SR-6).
+COMMITS=""
+NCOMMITS=0
+
+# reflog_ids — every commit id (old or new) named in a reflog, one per line, not
+# de-duplicated. The files backend keeps reflogs as plain files, which are read
+# as files because `git reflog show HEAD` fails on an unborn HEAD — the very state
+# an orphan checkout leaves; the reftable backend has no such files and is asked
+# through git (HEAD's reflog only while HEAD is born).
+reflog_ids() {
+  local fmt common gd logs
+  fmt="$(_git_clean -C "$repo" rev-parse --show-ref-format 2>/dev/null || true)"
+  if [ "$fmt" = reftable ]; then
+    {
+      if [ -n "$head_commit" ]; then _git_clean -C "$repo" reflog show HEAD --format='%H' 2>/dev/null || true; fi
+      _git_clean -C "$repo" reflog show --all --format='%H %gD' 2>/dev/null \
+        | awk '$2 !~ /^refs\/(replace\/|notes\/)/ && $2 !~ /^refs\/stash@/ { print $1 }' || true
+    } | awk 'length($1) >= 40 && $1 ~ /^[0-9a-f]+$/ && $1 !~ /^0+$/ { print $1 }'
+    return 0
   fi
-  if [ "${#REF_COMMITS[@]}" -eq 0 ]; then
-    any="$(_git_clean -C "$repo" for-each-ref --count=1 --format='%(refname)' 2>/dev/null)" \
-      || refuse "the refs of $(clean "$repo") cannot be listed — the floor is not judged without them"
-    [ -n "$any" ] || return 0
+  common="$(_git_clean -C "$repo" rev-parse --git-common-dir 2>/dev/null)" || common=""
+  gd="$(_git_clean -C "$repo" rev-parse --git-dir 2>/dev/null)" || gd=""
+  [ -n "$common" ] && [ -n "$gd" ] \
+    || refuse "the git directory of $(clean "$repo") cannot be found — the reflogs are not read, and the floor is not judged without them"
+  case "$common" in /*) ;; *) common="$repo/$common" ;; esac
+  case "$gd" in /*) ;; *) gd="$repo/$gd" ;; esac
+  logs="$common/logs"
+  # shellcheck disable=SC2016  # the awk program's $i is awk's, not the shell's
+  {
+    # HEAD's own (per worktree), the shared refs', and every other worktree's HEAD's.
+    if [ -f "$gd/logs/HEAD" ]; then printf '%s\0' "$gd/logs/HEAD"; fi
+    if [ -d "$logs/refs" ]; then
+      find "$logs/refs" -type f ! -path "$logs/refs/stash" ! -path "$logs/refs/replace/*" ! -path "$logs/refs/notes/*" -print0 2>/dev/null || true
+    fi
+    if [ -d "$common/worktrees" ]; then
+      find "$common/worktrees" -mindepth 3 -maxdepth 3 -path '*/logs/HEAD' -type f -print0 2>/dev/null || true
+    fi
+  } | xargs -0 awk '
+      { for (i = 1; i <= 2; i++) if (length($i) >= 40 && $i ~ /^[0-9a-f]+$/ && $i !~ /^0+$/) print $i }' 2>/dev/null || true
+}
+
+# repo_has_history — status 0 when the repository shows any sign of earlier work:
+# a ref, a HEAD reflog or a commit object. Sets HIST_REF/HIST_LOG/HIST_COMMIT (1
+# or empty) for the message. A brand-new repository has none of the three.
+HIST_REF=""; HIST_LOG=""; HIST_COMMIT=""
+repo_has_history() {
+  local o
+  HIST_REF=""; HIST_LOG=""; HIST_COMMIT=""
+  o="$(_git_clean -C "$repo" for-each-ref --count=1 --format='%(refname)' 2>/dev/null)" \
+    || refuse "the refs of $(clean "$repo") cannot be listed — the floor is not judged without them"
+  [ -z "$o" ] || HIST_REF=1
+  if _git_clean -C "$repo" reflog exists HEAD >/dev/null 2>&1; then HIST_LOG=1; fi
+  o="$(_git_clean -C "$repo" cat-file --batch-all-objects --batch-check='%(objecttype)' 2>/dev/null \
+    | awk '$1 == "commit" { print "yes"; exit }' || true)"
+  [ -z "$o" ] || HIST_COMMIT=1
+  [ -n "$HIST_REF$HIST_LOG$HIST_COMMIT" ]
+}
+
+committed_refs() {
+  local cand peeled err out headed nrefrows grafts pr oid kind name c ty
+  COMMITS=""; NCOMMITS=0
+  head_state
+  # An unborn HEAD in a repository that never held anything needs nothing
+  # from the scratch directory: no floor, and no TMPDIR required.
+  if [ -z "$head_commit" ] && ! repo_has_history; then return 0; fi
+  scratch_dir
+  cand="$scratch/cand"; peeled="$scratch/peeled"; err="$scratch/refs.err"
+  COMMITS="$scratch/commits"
+  : >"$cand"; : >"$COMMITS"
+  # A graft file rewrites parent links wherever git walks history, and
+  # GIT_NO_REPLACE_OBJECTS does not turn it off: it could make a commit a ref was
+  # moved off look like an ancestor of what the ref names now. It is deprecated
+  # (git replace --convert-graft-file), and a refusal is the safe answer.
+  grafts="$(_git_clean -C "$repo" rev-parse --git-path info/grafts 2>/dev/null)" || grafts=""
+  case "$grafts" in ''|/*) ;; *) grafts="$repo/$grafts" ;; esac
+  if [ -n "$grafts" ] && [ -s "$grafts" ]; then
+    refuse "$(clean "$repo") has a graft file ($(clean "$grafts")), which rewrites the history the floor is read from and which git no longer supports — remove it (git replace --convert-graft-file turns it into replace refs, which are ignored here), and the floor is judged again"
+  fi
+  if [ -n "$head_commit" ]; then printf '%s\t%s\t%s\n' "$head_commit" tip HEAD >>"$cand"; fi
+  # Every ref. git prints a warning, and leaves out of the list, a ref it
+  # ignores as broken (a file that is not an object id): such a ref hides what
+  # it holds, so any word on its stderr is a refusal.
+  : >"$err"
+  out="$(LC_ALL=C _git_clean -C "$repo" for-each-ref --format='%(objectname) %(refname)' 2>"$err")" \
+    || refuse "the refs of $(clean "$repo") cannot be listed — the floor is not judged without them"
+  if [ -s "$err" ]; then
+    refuse "a ref of $(clean "$repo") cannot be read ($(san "$(head -n 1 "$err")")) — a ref git ignores hides what it holds, and the floor is not judged without it"
+  fi
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | awk '
+      NF == 2 && $1 ~ /^[0-9a-f]+$/ && index($2, "refs/") == 1 {
+        n = $2
+        if (n ~ /^refs\/(replace|notes)\// || n == "refs/stash") next
+        k = (n ~ /^refs\/heads\// || n == "refs/remotes/origin/HEAD") ? "tip" : "soft"
+        printf "%s\t%s\t%s\n", $1, k, n; next }
+      NF > 0 { printf "!\t!\t%s\n", $0 }' >>"$cand"
+    if grep -q '^!' "$cand"; then
+      refuse "a ref of $(clean "$repo") cannot be read ($(san "$(grep -m1 '^!' "$cand" | cut -f3)")) — the floor is not judged without it"
+    fi
+  fi
+  # The HEAD of every worktree: a linked worktree may sit on a commit no branch
+  # holds.
+  out="$(_git_clean -C "$repo" worktree list --porcelain 2>/dev/null)" \
+    || refuse "the worktrees of $(clean "$repo") cannot be listed — the floor is not judged without them"
+  printf '%s\n' "$out" | awk '
+    /^worktree / { p = substr($0, 10) }
+    /^HEAD / && $2 ~ /^[0-9a-f]+$/ && $2 !~ /^0+$/ { printf "%s\twt\t%s\n", $2, p }' >>"$cand"
+  nrefrows="$(awk -F'\t' '$3 ~ /^refs\// { n++ } END { print n + 0 }' "$cand")"
+  headed=0; _git_clean -C "$repo" symbolic-ref -q HEAD >/dev/null 2>&1 || headed=1   # 1: HEAD is detached
+  # Peel everything to a commit in ONE call. A line is `<commit> commit`, or
+  # `<input> missing` for anything that is not (or does not reach) a commit.
+  : >"$peeled"
+  if [ -s "$cand" ]; then
+    awk -F'\t' '{ print $1 "^{commit}" }' "$cand" \
+      | _git_clean -C "$repo" cat-file --batch-check='%(objectname) %(objecttype)' >"$peeled" 2>/dev/null \
+      || refuse "the refs of $(clean "$repo") cannot be peeled to commits — the floor is not judged without them"
+    [ "$(wc -l <"$peeled")" -eq "$(wc -l <"$cand")" ] \
+      || refuse "the refs of $(clean "$repo") cannot be peeled to commits — the floor is not judged without them"
+    while IFS="$TAB" read -r pr oid kind name; do
+      c="${pr%% *}"; ty="${pr#* }"
+      if [ "$ty" = commit ]; then
+        # another worktree's HEAD has no ref name of its own: it is named by its commit
+        if [ "$kind" = wt ]; then printf '%s\t%s\n' "$c" "$c"; else printf '%s\t%s\n' "$c" "$name"; fi
+        continue
+      fi
+      if [ "$kind" = tip ]; then
+        refuse "the ref $(san "$name") does not name a commit — the floor is not judged without it"
+      fi
+      # A tag of a tree or a blob has no history; an object that is not there is
+      # a ref that cannot be read.
+      _git_clean -C "$repo" cat-file -e "$oid^{}" 2>/dev/null \
+        || refuse "the ref $(san "$name") names an object $(clean "$repo") does not hold — the floor is not judged without it"
+    done < <(paste -d "$TAB" "$peeled" "$cand") >"$COMMITS.tips"
+    awk -F'\t' '!s[$1]++' "$COMMITS.tips" >"$COMMITS"
+  fi
+  # The commits a ref was moved off: named in a reflog, reached by no ref above.
+  # `rev-list R --not T` lists what R reaches that T does not; those of R that
+  # come out are the ones moved away from. Should rev-list fail (a parent that
+  # is not there), every commit of R is read — the safe side.
+  reflog_ids | LC_ALL=C sort -u >"$scratch/log.ids" || true
+  if [ -s "$scratch/log.ids" ]; then
+    _git_clean -C "$repo" cat-file --batch-check='%(objectname) %(objecttype)' <"$scratch/log.ids" 2>/dev/null \
+      | awk '$2 == "commit" { print $1 }' >"$scratch/log.commits" || true
+    if [ -s "$scratch/log.commits" ]; then
+      if { cat "$scratch/log.commits"; awk -F'\t' '{ print "^" $1 }' "$COMMITS"; } \
+           | _git_clean -C "$repo" rev-list --stdin >"$scratch/log.gone" 2>/dev/null; then
+        awk 'NR == FNR { g[$1] = 1; next } ($1 in g) { print $1 "\t" $1 }' "$scratch/log.gone" "$scratch/log.commits" >"$scratch/log.rows"
+      else
+        awk '{ print $1 "\t" $1 }' "$scratch/log.commits" >"$scratch/log.rows"
+      fi
+      cat "$scratch/log.rows" >>"$COMMITS"
+      awk -F'\t' '!s[$1]++' "$COMMITS" >"$COMMITS.d" && mv -f "$COMMITS.d" "$COMMITS"
+    fi
+  fi
+  NCOMMITS="$(wc -l <"$COMMITS" | tr -d ' ')"
+  if [ "$NCOMMITS" -eq 0 ]; then
+    # Nothing to read. Brand-new only if nothing ever happened here.
+    if ! repo_has_history; then return 0; fi
     out="$(_git_clean -C "$repo" for-each-ref --count=5 --format='%(refname)' 2>/dev/null | tr '\n' ' ')" || out=""
-    refuse "HEAD of $(clean "$repo") names a branch that does not exist yet, and the repository has refs ($(san "$out")) but no local branch and no remote default branch to read a committed floor from — nothing is judged without one"
+    refuse "$(clean "$repo") has no commit a ref names, yet it has history (refs: $(san "$out"); a HEAD reflog or commit objects) — what was committed there cannot be read from here, so nothing is judged. A repository whose refs were all deleted or whose .git was replaced is not a brand-new one"
+  fi
+  # A detached HEAD with nothing else to read: the commit it sits on was reached
+  # from somewhere no ref shows.
+  if [ "$headed" -eq 1 ] && [ -n "$head_commit" ] && [ "$nrefrows" -eq 0 ] && [ "$NCOMMITS" -le 1 ]; then
+    refuse "HEAD of $(clean "$repo") is detached and no ref and no reflog names anything else — the history it was detached from is not shown, and the floor is not judged without it"
   fi
 }
 
@@ -1265,61 +1449,89 @@ judge_claude_tree() {
   done
 }
 
-# read_committed — the committed record and gate.json of HEAD, every local
-# branch tip and the remote default branch, judged by the same validators as
-# the working ones. Sets head_rec_level/head_rec_rung/head_rec_ref and
+# read_committed — the committed record and gate.json of every commit
+# committed_refs reads (HEAD, every ref, every worktree's HEAD, every commit a
+# ref was moved off), judged by the same validators as the working ones. Sets
+# head_rec_level/head_rec_rung/head_rec_ref and
 # head_gate_level/head_gate_rung/head_gate_ref/head_gate_default (1 when the
 # level is the resolver's default for a gated file without a profile).
-# A repository with many branches costs one ls-tree per DISTINCT root tree and
-# one per distinct `.claude` tree, and no blob is read twice for the same tree.
+# The cost does not grow with the number of refs: the root trees are listed in
+# ONE git process and ONE jq (git diff-tree --stdin against the empty tree —
+# `ls-tree` takes one tree per process), a `.claude` tree is listed once however
+# many commits hold it, and nothing is passed on a command line (SR-6).
+# DEFERRED: AB#1086 (CR-3 stale-branch-blocks-onboarding, CR-4 fold-only-inner-entry-refused, CR-10 refusal-names-wrong-path, R4)
 read_committed() {
-  local i j m meta t cref root out line
-  local seen_roots=" " seen_trees=" "
-  local args=() roots=() dir_m=() dir_x=()
+  local empty name mode oid exact
   head_rec_level=0; head_rec_rung=""; head_rec_ref=""
   head_gate_level=0; head_gate_rung=""; head_gate_ref=""; head_gate_default=0
   committed_refs
-  [ "${#REF_COMMITS[@]}" -gt 0 ] || return 0
-  scratch_dir
-  for ((i = 0; i < ${#REF_COMMITS[@]}; i++)); do args+=("${REF_COMMITS[$i]}^{tree}"); done
-  out="$(_git_clean -C "$repo" rev-parse "${args[@]}" 2>/dev/null)" \
+  [ "$NCOMMITS" -gt 0 ] || return 0
+  # The root tree of every commit: `<tree> tree` on one line, or `... missing`.
+  awk -F'\t' '{ print $1 "^{tree}" }' "$COMMITS" \
+    | _git_clean -C "$repo" cat-file --batch-check='%(objectname) %(objecttype)' >"$scratch/roots" 2>/dev/null \
     || refuse "the committed trees of $(clean "$repo") cannot be read — the floor is not judged without them"
-  while IFS= read -r line; do roots+=("$line"); done <<<"$out"
-  [ "${#roots[@]}" -eq "${#REF_COMMITS[@]}" ] \
+  [ "$(wc -l <"$scratch/roots")" -eq "$NCOMMITS" ] \
     || refuse "the committed trees of $(clean "$repo") cannot be read — the floor is not judged without them"
-  for ((i = 0; i < ${#REF_COMMITS[@]}; i++)); do
-    cref="${REF_NAMES[$i]}"; root="${roots[$i]}"
-    case "$seen_roots" in *" $root "*) continue ;; esac
-    seen_roots="$seen_roots$root "
-    match_entries "$root" .claude
-    dir_m=(); dir_x=()
-    for m in ${MATCHES[@]+"${MATCHES[@]}"}; do dir_m+=("$m"); done
-    for m in ${MATCH_EXACT[@]+"${MATCH_EXACT[@]}"}; do dir_x+=("$m"); done
-    for ((j = 0; j < ${#dir_m[@]}; j++)); do
-      m="${dir_m[$j]}"
-      # Only a directory (mode 040000) can hold the files. A .claude committed as
-      # anything else — a submodule (a gitlink, mode 160000), a symlink, a file —
-      # cannot be judged, as committed_blob refuses a record or gate.json that is
-      # not a regular file: a submodule's own commit could hold a floor this
-      # repository's history does not show (SR-16).
-      meta="${m#*"$TAB"}"
-      case "$meta" in
-        "040000 tree "*)
-          t="${meta##* }"
-          case "$seen_trees" in
-            *" $t "*) ;;
-            *) seen_trees="$seen_trees$t "; judge_claude_tree "$t" "$cref" ;;
-          esac ;;
-        *)
-          # A name that matches only after folding case is another file on a
-          # case-sensitive filesystem (an unrelated .CLAUDE), and .claude on a
-          # folding one (CR-35). Exactly `.claude` is refused wherever it is.
-          if [ "${dir_x[$j]}" = 1 ] || fs_folds_case; then
-            refuse "the committed .claude ($(san "$cref")) is not a directory (mode $(san "${meta%% *}")) — a submodule, symlink or file there cannot be judged, and the floor is not judged without it"
-          fi ;;
-      esac
-    done
-  done
+  # One row per DISTINCT root tree, named by the first ref that holds it.
+  paste -d "$TAB" "$scratch/roots" "$COMMITS" \
+    | awk -F'\t' '{ split($1, a, " "); if (a[2] != "tree") { print "!"; next } if (!s[a[1]]++) print a[1] "\t" $3 }' >"$scratch/rootrows"
+  if grep -q '^!' "$scratch/rootrows"; then
+    refuse "the committed trees of $(clean "$repo") cannot be read — the floor is not judged without them"
+  fi
+  empty="$(_git_clean -C "$repo" hash-object -t tree /dev/null 2>/dev/null)" \
+    || refuse "git cannot name the empty tree of $(clean "$repo") — the floor is not judged without it"
+  # Every top-level entry of every distinct root, as `<tree1> <tree2>` headers
+  # and NUL-terminated raw entries (an entry that is added: against the empty
+  # tree, all of them are). Submodules are never left out of it.
+  awk -F'\t' -v e="$empty" '{ print e " " $1 }' "$scratch/rootrows" \
+    | _git_clean -C "$repo" diff-tree -z --raw --no-abbrev --no-renames --ignore-submodules=none --stdin >"$scratch/roots.diff" 2>/dev/null \
+    || refuse "the committed trees of $(clean "$repo") cannot be listed — the floor is not judged without them"
+  # The entries named `.claude` (the folding of match_entries), as
+  # `<root>\t<mode>\t<object>\t<1 if the name is exactly .claude>`. A token that
+  # is a raw entry is followed by its name; the first one of a tree also starts
+  # with the `<tree1> <tree2>` header line.
+  jq -Rrs "$FOLD_JQ"'
+      split("\u0000") as $t
+      | foreach range(0; $t | length) as $i
+          ({root: null, want: null, emit: null};
+           (.emit = null)
+           | if .want != null then
+               .emit = [.root, .want[0], .want[1], $t[$i]] | .want = null
+             else
+               ([$t[$i] | capture("^(?:(?<h1>[0-9a-f]+) (?<h2>[0-9a-f]+)\n)?:(?<m1>[0-7]+) (?<m2>[0-7]+) (?<o1>[0-9a-f]+) (?<o2>[0-9a-f]+) (?<st>[A-Z]+)$")] | .[0]) as $c
+               | if $c == null then .
+                 else (if $c.h2 != null then .root = $c.h2 else . end) | .want = [$c.m2, $c.o2] end
+             end;
+           .emit)
+      | select(. != null)
+      | select((.[3] | ascii_fold | ascii_downcase) == ".claude")
+      | "\(.[0])\t\(.[1])\t\(.[2])\t\(if .[3] == ".claude" then 1 else 0 end)"' \
+      "$scratch/roots.diff" >"$scratch/claude.rows" 2>/dev/null \
+    || refuse "the committed trees of $(clean "$repo") cannot be listed — the floor is not judged without them"
+  # In ref order: `<ref>\t<mode>\t<object>\t<exact>` per `.claude` entry, a
+  # directory only the first time its tree is met.
+  awk -F'\t' '
+    NR == FNR { n[$1]++; mo[$1, n[$1]] = $2; ob[$1, n[$1]] = $3; ex[$1, n[$1]] = $4; next }
+    { r = $1
+      for (i = 1; i <= n[r]; i++) {
+        if (mo[r, i] == "040000" && seen[ob[r, i]]++) continue
+        print $2 "\t" mo[r, i] "\t" ob[r, i] "\t" ex[r, i] } }' \
+    "$scratch/claude.rows" "$scratch/rootrows" >"$scratch/claude.todo"
+  while IFS="$TAB" read -r -u 3 name mode oid exact; do
+    # Only a directory (mode 040000) can hold the files. A .claude committed as
+    # anything else — a submodule (a gitlink, mode 160000), a symlink, a file —
+    # cannot be judged, as committed_blob refuses a record or gate.json that is
+    # not a regular file: a submodule's own commit could hold a floor this
+    # repository's history does not show (SR-16).
+    if [ "$mode" = 040000 ]; then
+      judge_claude_tree "$oid" "$name"
+    # A name that matches only after folding case is another file on a
+    # case-sensitive filesystem (an unrelated .CLAUDE), and .claude on a
+    # folding one (CR-35). Exactly `.claude` is refused wherever it is.
+    elif [ "$exact" = 1 ] || fs_folds_case; then
+      refuse "the committed .claude ($(san "$name")) is not a directory (mode $(san "$mode")) — a submodule, symlink or file there cannot be judged, and the floor is not judged without it"
+    fi
+  done 3<"$scratch/claude.todo"
 }
 
 # judge — the floor: the highest of the working record, the working gate.json,
@@ -1330,7 +1542,7 @@ judge() {
   read_record
   read_posture
   read_committed
-  floor_level=0; floor_why=""; floor_kind=""; stale_note=""
+  floor_level=0; floor_why=""; floor_kind=""; stale_note=""; floor_ref_name=""
   if [ -n "$recorded" ]; then
     floor_level="$rec_level"; floor_kind=record
     floor_why="the recorded rung '$recorded' (chosen by $(san "$recorded_by") at $recorded_at)"
@@ -1347,11 +1559,11 @@ judge() {
     fi
   fi
   if [ "$head_rec_level" -gt "$floor_level" ]; then
-    floor_level="$head_rec_level"; floor_kind="head"
+    floor_level="$head_rec_level"; floor_kind="head"; floor_ref_name="$head_rec_ref"
     floor_why="the rung '$head_rec_rung' that the committed record ($(san "$head_rec_ref"):.claude/onboarding.json) holds"
   fi
   if [ "$head_gate_level" -gt "$floor_level" ]; then
-    floor_level="$head_gate_level"; floor_kind="head"
+    floor_level="$head_gate_level"; floor_kind="head"; floor_ref_name="$head_gate_ref"
     if [ "$head_gate_default" -eq 1 ]; then
       floor_why="the most-governed default '$head_gate_rung' that the committed .claude/gate.json ($(san "$head_gate_ref")) resolves to"
     else
@@ -1373,7 +1585,11 @@ decide() {
   fi
   [ -z "$stale_note" ] || say "$stale_note"
   if [ "$floor_kind" = head ]; then
-    say "The floor follows what is committed — at HEAD, on every local branch and on the remote default branch — and that ref set it. Moving HEAD, or an uncommitted deletion or edit of the record or of .claude/gate.json, lowers nothing; only a lowering committed on all of those refs, made under the rule below, does."
+    say "The floor follows what is committed — at HEAD, on every ref (branches, remote-tracking branches, tags), in every worktree's HEAD and in the commits a ref was moved off (the reflogs) — and the ref or commit named above set it. Moving HEAD or a branch, deleting one, or an uncommitted deletion or edit of the record or of .claude/gate.json, lowers nothing; only a lowering committed on all of those, made under the rule below, does."
+    case "$floor_ref_name" in
+      *[!0-9a-f]*|"") ;;
+      *) say "That commit is named by its own id because no ref holds it: it is another worktree's HEAD, or one that a ref or HEAD was moved off (see git reflog)." ;;
+    esac
   fi
   say "$LOWERING_RULE"
   exit 3

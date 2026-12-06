@@ -115,6 +115,9 @@ message, in `--validate` as well as in resolution:
   elements would call the repo gated, while the edit gate protects only through
   non-empty string globs and finds none. The two must read a file alike, so the
   file is refused. "Gated" means at least one glob, as the edit gate reads it.
+  The edit gate reads the globs a line at a time and drops the empty ones, so a
+  glob holding a control character (U+0000 to U+001F — a string of newlines
+  is no glob to it) is refused as well.
 - **An empty or whitespace-only file.** It holds no JSON value at all, and a
   shape probe over no input succeeds vacuously.
 - **A top-level value that is not a JSON object**, and a path that exists but is
@@ -194,27 +197,52 @@ than keeping its own list, and it refuses:
 
 - a rung **lower than the floor** (exit 3). The floor is the highest level of
   the recorded rung and of what the target's `gate.json` enforces, each read in
-  the work tree *and* as committed — at HEAD, at every local branch tip
-  (`refs/heads/*`) and, when `refs/remotes/origin/HEAD` exists, at the remote
-  default branch. A `gate.json` enforces its
+  the work tree *and* as committed. "Committed" is read from every place the
+  rung can still be found, not from HEAD alone: HEAD; every ref (local branches,
+  remote-tracking branches, tags — anything under `refs/` except `refs/stash`,
+  `refs/notes` and `refs/replace`); the HEAD of every other worktree; and every
+  commit a ref or HEAD was **moved off** (read from the reflogs) that no ref
+  reaches now. A `gate.json` enforces its
   explicit `governance` profile when it declares protected paths, the
   resolver's most-governed default when it declares protected paths but no
   profile, and `ungated` (R0) when it declares no protected path — the edit
   gate is then off, whatever the key says. The committed versions are judged by
-  the same validators as the working ones; one that does not validate, or a
-  HEAD git cannot read, is a refusal (exit 1), never a zero. So an uncommitted
+  the same validators as the working ones; one that does not validate, a ref git
+  ignores as broken or one that names an object it does not hold, a graft file
+  (`info/grafts`, which rewrites parent links whatever the replace-ref setting),
+  or a HEAD git cannot read, is a refusal (exit 1), never a zero. So an uncommitted
   deletion or lowering of either file lowers nothing until a lowering is
   committed. The floor follows what is committed — whoever committed it, on
   whichever refs hold it; whether a commit was reviewed is the process's
-  concern, which `record.sh` cannot see. Moving HEAD does not lower it: an
-  orphan or unborn branch, a detached HEAD on a commit from before onboarding
-  and a replace ref (`git replace`, which every git call here ignores) leave the
-  other refs where they were, and the refusal names the ref that set the floor.
-  The floor falls only once the lowering is on every one of those refs — a
-  branch that still holds the higher rung is the one to merge or delete. An
-  unborn HEAD is a repository with nothing committed only when it has no refs
-  at all (a brand-new one); with refs it takes the floor from them, and with
-  nothing among them to read it from it is a refusal (exit 1). Committed names
+  concern, which `record.sh` cannot see. Moving HEAD does not lower it, and
+  neither do these: an orphan or unborn branch, a detached HEAD on a commit from
+  before onboarding, `git reset --hard` or `git checkout -B` to an earlier
+  commit, deleting a branch, unsetting `origin/HEAD`, and a replace ref (`git
+  replace`, which every git call here ignores, in its arguments as well as its
+  environment). The refusal names the ref that set the floor, or the commit when
+  no ref holds it. A commit a ref was only moved *forward* from is not "moved
+  off": it is an ancestor of what the ref names now, and what is committed since
+  is what counts — a lowering made by a commit. A commit that was moved off for
+  an innocent reason (a rebased or amended branch, a force-pushed remote branch,
+  a deleted side branch) stays in the reflog for as long as git keeps it, and
+  holds the floor meanwhile; the refusal names it, and clearing it is the
+  Operator's act under the same work item, never a change this script makes. The
+  floor falls only once the lowering is a commit on every ref that held the
+  higher rung — a branch that still holds it is the one to merge or delete. An unborn HEAD is a repository
+  with nothing committed only when it has no ref, no HEAD reflog and no commit
+  object at all (a brand-new one); with any of them, and nothing to read the
+  floor from, it is a refusal (exit 1), and so is a detached HEAD that is all
+  there is to read.
+  **What this does not close.** A session that rewrites or deletes every ref and
+  reflog that holds the rung (`git update-ref -d`, `git reflog expire
+  --expire=now --all`, `git gc --prune=now`), that replaces the `.git`
+  directory (`mv .git aside; git init` is an empty repository to this script),
+  or that forges objects in the object store can still lower the floor: git
+  does not re-hash what it reads, so a blob or tree rewritten in place under its
+  own id is read as the committed one. No local check can close those routes;
+  only the process prevents that — the lowering is a tracked work item under
+  review. The floor is a process guard that narrows what one command can do, not
+  a guarantee. Committed names
   are matched with ASCII case folded, and with the two non-ASCII letters whose
   Unicode case folding is a single ASCII letter, U+017F (`ſ`, folds to `s`) and
   U+212A (the Kelvin sign, folds to `k`), which macOS's APFS folds as well — so
