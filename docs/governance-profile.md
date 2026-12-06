@@ -201,8 +201,10 @@ than keeping its own list, and it refuses:
   rung can still be found, not from HEAD alone: HEAD; every ref (local branches,
   remote-tracking branches, tags — anything under `refs/` except `refs/stash`,
   `refs/notes` and `refs/replace`); the HEAD of every other worktree; and every
-  commit a ref or HEAD was **moved off** (read from the reflogs) that no ref
-  reaches now. A `gate.json` enforces its
+  commit a ref or HEAD was **moved off**, read from the reflogs: every reflog
+  git keeps is read — the main worktree's HEAD reflog, every linked worktree's,
+  and every ref's — whichever worktree `--repo` names, so the answer from a
+  linked worktree is the answer from the main one. A `gate.json` enforces its
   explicit `governance` profile when it declares protected paths, the
   resolver's most-governed default when it declares protected paths but no
   profile, and `ungated` (R0) when it declares no protected path — the edit
@@ -217,29 +219,61 @@ than keeping its own list, and it refuses:
   concern, which `record.sh` cannot see. Moving HEAD does not lower it, and
   neither do these: an orphan or unborn branch, a detached HEAD on a commit from
   before onboarding, `git reset --hard` or `git checkout -B` to an earlier
-  commit, deleting a branch, unsetting `origin/HEAD`, and a replace ref (`git
+  commit, deleting a branch (only while something else still holds the commit —
+  another ref or a HEAD reflog; deleting a branch deletes its own reflog), unsetting `origin/HEAD`, and a replace ref (`git
   replace`, which every git call here ignores, in its arguments as well as its
   environment). The refusal names the ref that set the floor, or the commit when
   no ref holds it. A commit a ref was only moved *forward* from is not "moved
   off": it is an ancestor of what the ref names now, and what is committed since
-  is what counts — a lowering made by a commit. A commit that was moved off for
+  is what counts — a lowering made by a commit. "Moved off" is a rule per ref:
+  a commit named in a ref's own reflog counts unless it is that ref's current
+  value or an ancestor of it — whatever else reaches it. A stash, a detached
+  HEAD on a stash, or a lowering committed on another branch does not clear a
+  commit a branch was reset off; only what is committed on that branch does. A
+  worktree's HEAD reflog is read against all the tips, since a HEAD is wherever
+  its worktree stood: a commit counts there unless some ref or worktree HEAD
+  reaches it. A commit that was moved off for
   an innocent reason (a rebased or amended branch, a force-pushed remote branch,
   a deleted side branch) stays in the reflog for as long as git keeps it, and
   holds the floor meanwhile; the refusal names it, and clearing it is the
   Operator's act under the same work item, never a change this script makes. The
   floor falls only once the lowering is a commit on every ref that held the
-  higher rung — a branch that still holds it is the one to merge or delete. An unborn HEAD is a repository
+  higher rung — a branch that still holds it is the one to merge or delete. A
+  reflog that cannot be read is a refusal (exit 1), never "nothing there": a
+  reflog directory or file git cannot open, a line that is not `<old> <new> …`,
+  an object a reflog names that the repository does not hold, a word git says
+  about a reflog, or a question git fails to answer. An unborn HEAD is a repository
   with nothing committed only when it has no ref, no HEAD reflog and no commit
   object at all (a brand-new one); with any of them, and nothing to read the
   floor from, it is a refusal (exit 1), and so is a detached HEAD that is all
   there is to read.
   **What this does not close.** A session that rewrites or deletes every ref and
   reflog that holds the rung (`git update-ref -d`, `git reflog expire
-  --expire=now --all`, `git gc --prune=now`), that replaces the `.git`
-  directory (`mv .git aside; git init` is an empty repository to this script),
-  or that forges objects in the object store can still lower the floor: git
-  does not re-hash what it reads, so a blob or tree rewritten in place under its
-  own id is read as the committed one. No local check can close those routes;
+  --expire=now --all`, `git gc --prune=now`, `core.logAllRefUpdates=false` from
+  the start, which keeps no reflog to read), that deletes a branch while nothing
+  else still holds the commit (the branch's own reflog goes with it), that
+  replaces the `.git` directory (`mv .git aside; git init` is an empty
+  repository to this script), or that forges objects in the object store can
+  still lower the floor: git does not re-hash what it reads, so a blob or tree
+  rewritten in place under its own id is read as the committed one — the claim
+  is "the objects git reads", not "verified objects". Git also expires a reflog
+  entry by itself (`gc.reflogExpire`, `gc.reflogExpireUnreachable`), and the
+  hold ends with it. The derived data git
+  trusts on read — the commit-graph, the multi-pack-index, pack bitmaps and
+  reverse indexes — is not read at all (every git call here switches it off), so
+  a forged one is no route; a pack, its `.idx` and a loose object are the object
+  store itself. The environment the caller exports is not a
+  route either: every `GIT_*` variable but git's own configuration
+  (`GIT_CONFIG_*`) and `GIT_EXEC_PATH` is dropped, and the `-c` settings sit
+  above that configuration. The reflogs of the reftable backend are read through
+  git, not as files: a ref's by the new value of each entry, the old values and
+  every HEAD's (an unborn HEAD's included) by `git rev-list --reflog`, which
+  cannot leave out `refs/stash`, so a stash whose tree holds a higher rung holds
+  the floor there. `ORIG_HEAD`, `MERGE_HEAD` and the other pseudo-refs are not
+  read: each is overwritten by the next command, and names a commit a reflog
+  already does; nor are the refs git keeps per worktree (`refs/bisect`,
+  `refs/rewritten`, `refs/worktree/*`) of another worktree, which git lists only
+  from that worktree (their reflogs are read). No local check can close those routes;
   only the process prevents that — the lowering is a tracked work item under
   review. The floor is a process guard that narrows what one command can do, not
   a guarantee. Committed names
