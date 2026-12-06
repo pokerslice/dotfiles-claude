@@ -357,6 +357,18 @@ PROFILES
   [ "$(jq -r '.gated' <<<"$output")" = "true" ]
 }
 
+@test "REQ-644: a protected that is not an array stays not gated, in resolve and validate mode, as the edit gate reads it" {
+  local repo bad
+  for bad in '"src/**"' '{"a":"b"}' 'null' '5' 'true'; do
+    repo="$(write_gate "{\"governance\":\"regulated\",\"protected\":${bad}}")"
+    run bash "$RESOLVER" --repo "$repo"
+    [ "$status" -eq 0 ] || { echo "protected=$bad: $output" >&2; return 1; }
+    [ "$(jq -r '.gated' <<<"$output")" = "false" ] || { echo "protected=$bad: $output" >&2; return 1; }
+    run bash "$RESOLVER" --validate --repo "$repo"
+    [ "$status" -eq 0 ] || { echo "protected=$bad validate: $output" >&2; return 1; }
+  done
+}
+
 @test "REQ-644: a duplicate governance key is caught even when one occurrence is a container" {
   local repo
   # The headline case was closed by a leaf-path count only while BOTH

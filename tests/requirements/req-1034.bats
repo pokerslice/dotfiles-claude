@@ -1458,6 +1458,76 @@ fs_folds() { [ "$TARGET/.GIT" -ef "$TARGET/.git" ]; }
   [ "$(snapshot)" = "$before" ]
 }
 
+@test "hardening (supporting, proves no scenario): a tie between HEAD and another branch is named HEAD, at the same commit and at a different one" {
+  committed_governed
+  git -C "$TARGET" branch keep
+  declare_posture adopting
+  rm "$(rec_file)"
+  mark
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF '(HEAD:.claude/onboarding.json)' <<<"$output"
+  ! grep -qF 'refs/heads/keep' <<<"$output" || false
+  # HEAD moves on to a commit of its own; `keep` holds the same level at the old one.
+  git -C "$TARGET" -c user.email=o@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m next
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF '(HEAD:.claude/onboarding.json)' <<<"$output"
+  ! grep -qF 'refs/heads/keep' <<<"$output" || false
+}
+
+@test "hardening (supporting, proves no scenario): a branch that does not name a commit is a refusal, not a zero, and nothing is written" {
+  committed_governed
+  # update-ref refuses a non-commit under refs/heads, so the loose ref is written by hand.
+  git -C "$TARGET" rev-parse 'HEAD^{tree}' >"$TARGET/.git/refs/heads/treeref"
+  declare_posture adopting
+  rm "$(rec_file)"
+  mark
+  local before; before="$(snapshot)"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -qF 'refs/heads/treeref' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): a dangling refs/remotes/origin/HEAD is skipped, and the floor still holds from the other refs" {
+  committed_governed
+  git -C "$TARGET" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone
+  declare_posture adopting
+  rm "$(rec_file)"
+  mark
+  assert_lowering_refused
+  # Not a refusal of its own: the rung the floor holds is still recordable.
+  declare_posture governed
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): with several branches present, recording the same rung or a higher one still works, and a branch at a lower rung does not hold it back" {
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  git -C "$TARGET" branch old-ungated
+  onboard adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  commit_all
+  git -C "$TARGET" branch keep-adopting
+  # The same rung again, with branches at the old and at the same level: unchanged.
+  mark
+  local before; before="$(snapshot)"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(snapshot)" = "$before" ]
+  # A higher rung is reached the ordinary way.
+  declare_posture regulated
+  choose regulated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rung_is regulated
+}
+
 @test "hardening (supporting, proves no scenario): a brand-new repository with no commit and no ref still records, gated or not" {
   mk_target
   onboard adopting
