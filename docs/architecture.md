@@ -33,20 +33,28 @@ port) and flows **plan → refine → drain → release**:
   `security-reviewer`) consume a Story via the handoff contract and report back
   via the completion-report block.
 
-## Governance is mechanism, not prose
+## Governance: mechanism over prose
 
-Every rule is either a **gate at the moment of action** (a hook in
-`home/hooks/`, or a section of `scripts/validate-config.sh` run in CI) or an
-**invariant about the harness's own config** that a validator checks. Hooks
-enforce tracked-edit context, default-branch protection, and session context;
-`validate-config.sh` enforces that the shipped config still hangs together
+A rule is a **gate at the moment of action** (a hook in `home/hooks/`, or a
+section of `scripts/validate-config.sh` run in CI), an **invariant about the
+harness's own config** that a validator checks, or — where neither exists yet —
+a skill instruction that nothing enforces. The hooks are **guardrails, not a
+security boundary**: the PreToolUse hooks (the tracked-edit gate, the
+default-branch guard, the runtime-currency and forge-landing gates) refuse, or
+ask on, the shapes they recognise and let others through, and the
+session-context hook only reports state at session start — a missing or stale
+work-item marker among it — and refuses nothing. What each one
+misses is listed in [`security.md`](security.md#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378).
+`validate-config.sh` checks that the shipped config still hangs together
 (JSON validity, agent/skill frontmatter, dispatch targets exist, the board/forge
 ports agree with their contracts, and this README's component inventory is
 current).
 
 ## Reference documents
 
-- [`security.md`](security.md) — the Zero Trust model (R1–R9).
+- [`security.md`](security.md) — the security model, organised by the Zero
+  Trust requirements R1–R9: each control at the strength the shipped default
+  enforces, with its residuals.
 - [`board-port.md`](board-port.md) — the board abstraction and per-project process profile.
 - [`board-audit.md`](board-audit.md) — the on-demand board-hygiene audit (`/audit-board`).
 - [`work-item-schema.md`](work-item-schema.md) — the Requirement/Story/RD model.

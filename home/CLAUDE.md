@@ -24,13 +24,18 @@ Where a project declares `.claude/gate.json`, `gate-tracked-edit.sh` is a guardr
 tools only: they are refused on a declared path unless `.claude/wi-context.json` holds a
 work-item context, and are refused on that marker itself in every project. Writes made
 through Bash — the marker included — are not gated; there, and in every project without a
-`gate.json`, the rule is identical but unenforced, so it is on you.
+`gate.json`, the rule is identical but unenforced, so it is on you. Only the skill step that
+claimed the work item (the drain's claim, an onboarding step) writes the marker; a marker
+written to get past a refusal is not a work-item context but the violation the gate exists
+to prevent.
 
 ## Git & PR
 - Branch `type/short-description`; conventional commits (`feat:`, `fix:`, `chore:`, `docs:`).
 - Never commit to or push the default branch. `guard-default-branch.sh` is a guardrail that
-  refuses the shapes it recognises; it fails open on others and without jq. The merge control
-  is server-side branch protection on the code host, where the project has configured it.
+  refuses the shapes it recognises; it fails open on others and without jq. Server-side branch
+  protection, where configured, gates landing only on what it requires (dotfiles-claude's
+  `protect-main`: a PR and a green `quality` check, zero approvals). Independent review is
+  the drain's § 2e battery, a process step that nothing enforces.
 - Always link a PR to its work item; tests are required for non-trivial changes.
 - Work-item sources in priority order: the board (`scripts/boards/port.sh`),
   then `docs/exec-plan.md` in the repo.

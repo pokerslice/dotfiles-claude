@@ -104,7 +104,11 @@ not deny-by-default. The installed source of truth is
   that one rule covers every file-editing tool (Write and MultiEdit included).
   `scripts/validate-config.sh` refuses a dead path-scoped
   `Write`/`MultiEdit`/`NotebookEdit(path)` rule in any shipped settings file
-  (AB#766).
+  (AB#766). **Residual:** a project's `.claude/settings.local.json` is on
+  neither this list nor this repo's `gate.json`, so an edit tool can write it —
+  a key such as `disableAllHooks` included — without a prompt; whether a later
+  session honours that key is Claude Code behaviour, not verified here. Open,
+  tracked in AB#1089.
 - `permissions.ask` forces a prompt for the high-risk actions listed under
   [Approval gates](#approval-gates-for-high-risk-actions-partial-r6-req-382).
 
@@ -133,10 +137,28 @@ in `home/hooks/`). Limits of what ships:
   `jq` to declare none, and it still refuses an edit-tool write of the
   work-item marker or the override authorization; any other edit is allowed
   with a warning
-  (`tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats`). What keeps
-  an unreviewed change off the default branch is server-side branch protection on
-  the code host, which this repo does not declare (see
-  [Config integrity](#config-integrity)).
+  (`tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats`). That
+  fail-closed rule, like every judgement of the gate, needs the path's
+  work-tree toplevel (next item).
+- **Residual — paths with no work-tree toplevel.** `gate-tracked-edit.sh`
+  finds a path's project by its work-tree toplevel. When that lookup fails —
+  anything inside a repository's `.git/` (its `config`, its hooks), or under a
+  planted `.git` — the path is not judged and the edit is allowed, with or
+  without `jq`: with `jq` it is recorded as a `fault` (`no-toplevel`), without
+  it the path is skipped as belonging to no gated project. The refusal of the
+  work-item marker by name runs before the lookup and still applies.
+  Unenforced (the `DEFERRED: AB#747` note in `home/hooks/gate-tracked-edit.sh`;
+  README table, "no work-tree toplevel").
+- **Server-side branch protection gates landing, not review.** For this repo
+  it is the `protect-main` ruleset on the forge: a pull request is required,
+  the `quality` check is a required status check, there are no bypass actors,
+  merges are squash-only, and **zero approving reviews** are required
+  (`home/skills/drain/references/change-flow.md` § Verification tiers;
+  `scripts/forge/queue.sh`). It keeps off the default branch a change that
+  skips the pull request or the required check, not an unreviewed one.
+  Independent review is the drain's § 2e battery, a process step that nothing
+  enforces. The ruleset is configured on the forge, not declared in this tree
+  (see [Config integrity](#config-integrity)).
 - **Residual — default-branch guard bypass classes.** `guard-default-branch.sh`
   tokenizes the command; it does not implement a shell grammar, so it fails
   open on whole classes of shape: evaluation at run time (`eval`, `xargs`, a
@@ -161,6 +183,16 @@ in `home/hooks/`). Limits of what ships:
   `home/hooks/guard-default-branch.sh`; `tests/harness/gate-hooks-req-871.bats`).
   `CLAUDE_GATE_OVERRIDE=1` turns the deny/ask hooks into logged `override`
   events with no prompt.
+- **Residual — the default branch is read from mutable local state.**
+  `guard-default-branch.sh` takes the default branch from the `origin/HEAD`
+  symbolic ref, then from `init.defaultBranch` (`hook_default_branch` in
+  `home/hooks/lib.sh`). Both are local refs and config that any Bash call can
+  change (`git remote set-head`, `git symbolic-ref`, `git config`), and the
+  guard judges none of those commands. When neither resolves, the guard
+  allows, and it allows on a detached HEAD. This is not a parse-evasion shape,
+  so the item above does not cover it. Unenforced; the server-side ruleset
+  still refuses a direct push to this repo's default branch, but a project
+  with no branch protection has nothing behind the guard.
 - `gate-tracked-edit.sh` gates only projects that declare
   `.claude/gate.json`; a project without one is not gated at all.
 - `gate-tracked-edit.sh` judges the file a path actually writes on a
@@ -221,10 +253,16 @@ in `home/hooks/`). Limits of what ships:
   **Residual:** writing the marker through **Bash** is not seen by any hook, so
   a session can still grant itself a work-item context that way; the drain
   writes its marker through the shell by design (`change-flow.md` § The
-  work-item marker). Unenforced. More broadly, every Bash write to a protected
+  work-item marker). Only the claim step of the skill that owns the work item
+  (the drain's claim, an onboarding step) writes one; a marker written to get
+  past a refusal is the violation the gate exists to prevent, not a work-item
+  context. Unenforced. More broadly, every Bash write to a protected
   path is outside this gate (README table, first row).
-- **Residual — parallel-track session move** (accepted as risk at the
-  2026-11-11 triage, AB#713). While one track's writer is live, a dispatch
+- **Residual — parallel-track session move.** Two decisions stand behind
+  it: an operator sign-off on 2026-10-06 kept entering a new track's worktree
+  for its dispatch allowed and deferred explicit-path track worktrees to
+  AB#713 (drain `SKILL.md` § 2b), and the 2026-11-11 triage accepted AB#713 as
+  risk, to be documented here. While one track's writer is live, a dispatch
   that enters another track's worktree can still move the orchestrator's
   session, and a specialist's shell can inherit that move so its relative git calls target
   the wrong checkout. No hook refuses this; it is unenforced. The backstops
@@ -545,8 +583,13 @@ runtime. None carries a runner-id field. A `permissions.ask` prompt such as
 
 - **Gate-decision logging.** The PreToolUse hooks append one JSON line per
   gate event to `~/.claude/gate-log.jsonl` (`hook_log_event` in
-  `home/hooks/lib.sh`): `deny`, `ask`, `override`, `fault` and `context`
-  events with timestamp, hook, project, path, reason and a truncated detail.
+  `home/hooks/lib.sh`): `deny`, `ask`, `override` and `fault` events with
+  timestamp, hook, project, path, reason and a truncated detail. No hook
+  records a work-item marker write: since AB#986 an edit-tool write of the
+  marker is refused and logged as a `deny`, and a marker written through Bash
+  is logged by nothing. The only `context` event is written by
+  `scripts/onboard/record.sh` (`onboard-record`), which is not a hook, before
+  an onboarding record takes effect.
   Routine allowances are deliberately **not** recorded (the comment above
   `hook_log_event`). Redaction is narrow: only the values of leading
   `NAME=VALUE` env-prefix assignments are replaced (`hook_redact_env`); a
@@ -953,10 +996,15 @@ Agent and configuration files are version-controlled in git (this repo's
 gate, and `home/hooks/guard-default-branch.sh` denies agent commits and pushes
 onto the default branch (subject to the fail-open and override limits under
 [Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378)).
-Server-side branch protection is not declared in this repo. The CI gate
+Server-side branch protection is configured on the forge, not declared in this
+repo: the `protect-main` ruleset requires a pull request and a green `quality`
+check, with no bypass actors, squash-only merges and zero approving reviews;
+the forge port only probes whether required checks are enforced
+(`required_checks_enforcement`, `docs/forge-port.md`). The CI gate
 runs ShellCheck, config/agent lint, BATS requirement tests, and gitleaks (a
 history scan, a working-tree scan, and a local `pre-commit` hook). Changes that
-take that path are reviewed, tested, and auditable via git history. A green
+take that path are tested and auditable via git history; they are reviewed
+only because the drain's § 2e battery says so, which nothing enforces. A green
 BATS run proves less than its count suggests until AB#727 lands: up to ~146
 mid-test `!` assertions in `tests/**` may be vacuous, because bats does not fail
 a test on them.
@@ -970,7 +1018,8 @@ a test on them.
   [Governance](#governance-managed-settings-aspirational-req-385) below.
 - **Cryptographic signing (noted as Enterprise upgrade).** Cryptographic signing
   of configuration and agents is a future Enterprise-tier capability;
-  integrity today relies on git version control, PR review, and the CI gate.
+  integrity today relies on git version control, the CI gate, and the
+  drain's unenforced review step.
   **Status:** Guidance-grade — there is no runtime enforcement preventing a user
   from editing their local `~/.claude/` files outside git, and a pull does not
   detect such edits. Edits made through the files `install.sh` projects from
@@ -1129,8 +1178,9 @@ managed settings); stale or rogue runner claims; and telemetry gaps for a
 session that should have exported traces.
 
 What is machine-recorded today, without opt-in: hook gate events in
-`~/.claude/gate-log.jsonl` (deny/ask/override/fault/context — not permission
-denials raised by `permissions.deny`, and not allowed calls), board
+`~/.claude/gate-log.jsonl` (deny/ask/override/fault, plus `record.sh`'s
+`context` entry for an onboarding record — not permission denials raised by
+`permissions.deny`, not allowed calls, and not a marker written through Bash), board
 `System.History` attribution, git/PR history, and Claude Code's own local
 session transcripts (`~/.claude/projects/*/*.jsonl` — tool calls and their
 results, on by default; `home/skills/retro/SKILL.md` relies on them). The
