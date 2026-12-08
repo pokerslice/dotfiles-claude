@@ -499,16 +499,29 @@ scratch_dir() {
 }
 
 # run_resolver <args...> — run the governance resolver, a bash child of this
-# script, WITHOUT the caller's BASH_ENV: a child bash runs the file BASH_ENV
-# names before its first line, and the scrub above only cleans THIS shell. A
-# CHLD trap the caller's BASH_ENV sets fires in the resolver whenever one of its
+# script, in the edit gate's environment (gate_env: `env -i` plus an allowlist,
+# below) with HOME at the harness's own scripts/feedback directory (which holds
+# no .jq: _rec_jq relies on the same). The scrub above only cleans THIS shell,
+# and a child bash runs the file BASH_ENV names before its first line, so the
+# variable is removed outside the shell, where nothing the caller's startup code
+# does to it (`readonly BASH_ENV` included, on bash 3.2) can keep it. A CHLD
+# trap the caller's BASH_ENV sets would fire in the resolver whenever one of its
 # children exits, and on Linux (bash 5.2) the trap's text is then sometimes
 # parsed in the middle of the resolver's command substitution — "unexpected EOF
 # while looking for matching `)'", exit 2 — so record.sh refused, about half the
-# time, with "the governance resolver failed" (AB#1087). The resolver is the
-# harness's own script: nothing the caller exported steers it.
+# time, with "the governance resolver failed" (AB#1087).
+# What the caller cannot steer: BASH_ENV, ENV, SHELLOPTS, BASHOPTS, BASH_FUNC_*,
+# GIT_*, HOME (jq 1.6 loads $HOME/.jq into every program, and a definition there
+# overrides a builtin). What it still can: PATH (the resolver finds bash, jq, tr,
+# cut and head by it, as the rest of this script does), TMPDIR, the locale, and
+# who is acting (GATE_ENV_KEEP).
+# DEFERRED: AB#1088 — the same class stays open in the four other scripts that
+# start the resolver (validate-config.sh, install.sh, governance-promotion.sh,
+# verify-requirement-adoption.sh), in the edit gate's own HOME (the caller's, see
+# AB#1084) and in `bash` itself, which is found by PATH rather than being
+# "$BASH".
 run_resolver() {
-  BASH_ENV='' bash "$RESOLVER" "$@"
+  gate_env "$FEEDBACK_DIR" bash "$RESOLVER" "$@"
 }
 
 # load_vocabulary — set VOCAB to `<rung>\t<level>` lines, LOWEST first:

@@ -211,6 +211,26 @@ commit_all() {
 
 rec() { run bash "$RECORD_SH" "$@"; }
 rec_file() { printf '%s/.claude/onboarding.json' "$TARGET"; }
+
+# mk_bash_spy — a `bash` on PATH that records, for every run of the governance
+# resolver, the startup-relevant variables the resolver was handed (SPY_LOG, one
+# line per run), then runs the real bash. It makes "the resolver ran" and "this
+# is what it was given" observable without a process listing (ps is not always
+# there). The paths are baked in: the resolver's environment is `env -i`.
+mk_bash_spy() {
+  SPY_BIN="${BATS_TEST_TMPDIR}/spy-bin"
+  SPY_LOG="${BATS_TEST_TMPDIR}/spy.log"
+  mkdir -p "$SPY_BIN"
+  : >"$SPY_LOG"
+  {
+    printf '#!/bin/sh\n'
+    printf 'case "$*" in *governance-profile*)\n'
+    printf '  env | grep -E "^(HOME|BASH_ENV|ENV|SHELLOPTS|BASHOPTS)=" | sort | tr "\\n" " " >>"%s"; echo >>"%s" ;;\n' "$SPY_LOG" "$SPY_LOG"
+    printf 'esac\n'
+    printf 'exec "%s" "$@"\n' "$(command -v bash)"
+  } >"$SPY_BIN/bash"
+  chmod +x "$SPY_BIN/bash"
+}
 posture_of() { bash "$RESOLVER_SH" --repo "$TARGET" | jq -c "$1"; }
 inode() { ls -i "$1" | awk '{print $1}'; }
 
@@ -2945,22 +2965,71 @@ gate_fixture() {
 # runs, on ubuntu-24.04's bash 5.2. Whether it happens is a race, so this test
 # does not wait for it: it asks the deterministic question, whether the caller's
 # BASH_ENV runs in the resolver at all. It must not (the resolver is the
-# harness's own script, and nothing the caller exported steers it).
+# harness's own script). What else the caller cannot steer in it, and what it
+# still can, is in run_resolver's comment in record.sh.
+# The refusal at the end (no marker) shows the run got past every resolver call,
+# and the spy's log shows the resolver ran (so the single BASH_ENV log line, the
+# one record.sh's own shell wrote, means something). The log is counted rather
+# than read: a bash 3.2 sets $0 to `bash` while it runs BASH_ENV.
 @test "hardening (supporting, proves no scenario): the caller's BASH_ENV is not run in the governance resolver record.sh calls" {
   mk_target
   declare_posture adopting
   commit_all
+  mk_bash_spy
   printf '%s\n' 'printf "%s\n" "$0" >>"${BE_LOG:?}"' >"${BATS_TEST_TMPDIR}/be-log.sh"
   : >"${BATS_TEST_TMPDIR}/be.log"
-  BE_LOG="${BATS_TEST_TMPDIR}/be.log" BASH_ENV="${BATS_TEST_TMPDIR}/be-log.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
-  # the caller's BASH_ENV did run in record.sh itself (the log is not empty, so
-  # this test is not vacuous) ...
-  [ -s "${BATS_TEST_TMPDIR}/be.log" ]
-  # ... and in no bash child that runs the resolver
-  if grep -q 'governance-profile' "${BATS_TEST_TMPDIR}/be.log"; then
-    cat "${BATS_TEST_TMPDIR}/be.log" >&2
-    return 1
-  fi
+  PATH="$SPY_BIN:$PATH" BE_LOG="${BATS_TEST_TMPDIR}/be.log" BASH_ENV="${BATS_TEST_TMPDIR}/be-log.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  # the run got past all three resolver calls (vocabulary, --repo, --gate-file)
+  # and was refused only by the edit gate: no marker, nothing recorded
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+  # the resolver did run, three times ...
+  [ "$(wc -l <"$SPY_LOG")" -eq 3 ] || { cat "$SPY_LOG" >&2; return 1; }
+  # ... the caller's BASH_ENV did run in record.sh itself, once ...
+  [ "$(wc -l <"${BATS_TEST_TMPDIR}/be.log")" -eq 1 ] || { cat "${BATS_TEST_TMPDIR}/be.log" >&2; return 1; }
+}
+
+# The same, when the caller's BASH_ENV marks BASH_ENV readonly: a `BASH_ENV=''`
+# prefix assignment then fails (bash 3.2 runs the command anyway, with the
+# caller's BASH_ENV still set; bash 5 under errexit fails closed with a refusal
+# no marker explains), so the variable has to be removed outside the shell.
+@test "hardening (supporting, proves no scenario): a caller's BASH_ENV that marks BASH_ENV readonly is still not run in the governance resolver" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mk_bash_spy
+  printf '%s\n' 'printf "%s\n" "$0" >>"${BE_LOG:?}"' 'readonly BASH_ENV' >"${BATS_TEST_TMPDIR}/be-ro.sh"
+  : >"${BATS_TEST_TMPDIR}/be.log"
+  PATH="$SPY_BIN:$PATH" BE_LOG="${BATS_TEST_TMPDIR}/be.log" BASH_ENV="${BATS_TEST_TMPDIR}/be-ro.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+  [ "$(wc -l <"$SPY_LOG")" -eq 3 ] || { cat "$SPY_LOG" >&2; return 1; }
+  [ "$(wc -l <"${BATS_TEST_TMPDIR}/be.log")" -eq 1 ] || { cat "${BATS_TEST_TMPDIR}/be.log" >&2; return 1; }
+}
+
+# What the resolver is handed: the harness's own directory as HOME (jq 1.6 loads
+# $HOME/.jq into every program, and a definition there overrides a builtin, so a
+# .jq in the caller's HOME could change the posture the resolver reports), and
+# none of the caller's BASH_ENV, ENV, SHELLOPTS or BASHOPTS. (record.sh's own
+# jq calls, which keep the caller's HOME, are AB#1082 and out of this test.)
+@test "hardening (supporting, proves no scenario): the governance resolver is handed the harness's directory as HOME and none of the caller's shell startup variables" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mk_bash_spy
+  printf '%s\n' ':' >"${BATS_TEST_TMPDIR}/be-noop.sh"
+  # (through env: SHELLOPTS and BASHOPTS are readonly in this shell)
+  run env PATH="$SPY_BIN:$PATH" ENV="${BATS_TEST_TMPDIR}/be-noop.sh" BASH_ENV="${BATS_TEST_TMPDIR}/be-noop.sh" \
+    SHELLOPTS=noglob BASHOPTS=nocasematch bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
+  [ "$(wc -l <"$SPY_LOG")" -eq 3 ] || { cat "$SPY_LOG" >&2; return 1; }
+  # every run was handed HOME=<the harness's scripts/feedback>, and nothing else
+  # of the variables the spy reports
+  [ "$(grep -cE '^HOME=[^ ]*/scripts/feedback $' "$SPY_LOG")" -eq 3 ] || { cat "$SPY_LOG" >&2; return 1; }
 }
 
 @test "hardening (supporting, proves no scenario): an exported SHELLOPTS=xtrace with a PS4 that defines a forged env once the scrub has run is switched off by the scrub - nothing is recorded" {
