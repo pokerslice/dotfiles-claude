@@ -71,6 +71,7 @@
 #     committed since is what counts — a lowering made by a commit. A ref git
 #     ignores as broken, or one that names an object it does not hold, is a
 #     refusal: a ref that cannot be read hides what it holds; so is a graft
+#     file (info/grafts), which rewrites parent links whatever
 #     GIT_NO_REPLACE_OBJECTS says. A reflog that cannot be read is a refusal
 #     too, never "nothing there" (SR-8): a reflog directory or file git cannot
 #     open, a line that is not `<old> <new> ...`, an object a reflog names that
@@ -85,14 +86,21 @@
 #     --expire=now --all`, `git gc --prune=now`, `core.logAllRefUpdates=false`
 #     from the start, which keeps no reflog to read), that deletes a branch when
 #     nothing else holds the commit (deleting a branch lowers nothing only while
-#     something else still holds the commit — another ref or a HEAD reflog —
-#     because the branch's own reflog goes with it), that replaces the .git
-#     directory (`mv .git aside; git init` is an empty repository to this
-#     script), or that forges objects in the object store (git does not re-hash
-#     what it reads: a blob or tree rewritten in place under its own id reads as
-#     the committed one — the claim is "the objects git reads", not "verified
-#     objects") can still lower the floor.
-# DEFERRED: AB#1086 (R9 delete-branch-claim-overbroad)
+#     something else still holds the commit — another ref, or a HEAD reflog that
+#     no ref and no HEAD has since moved past: a HEAD reflog holds a commit only
+#     until some ref or a HEAD, in any worktree, reaches a commit descending from
+#     it, and the branch's own reflog goes with the branch; a stash is a commit,
+#     so `git stash`, `git checkout --detach` on the stash and deleting the
+#     branch lets the floor fall, and that counts as a lowering made by a
+#     commit), that deletes a reflog or a ref's holder by another name (`git
+#     worktree remove` or `git worktree prune`, which drop a linked worktree's
+#     HEAD reflog; `git remote remove`, which drops a remote's tracking refs and
+#     their reflogs; `git refs migrate --no-reflog`, which keeps none), that
+#     replaces the .git directory (`mv .git aside; git init` is an empty
+#     repository to this script), or that forges objects in the object store (git
+#     does not re-hash what it reads: a blob or tree rewritten in place under its
+#     own id reads as the committed one — the claim is "the objects git reads",
+#     not "verified objects") can still lower the floor.
 #     Git also expires a reflog entry by
 #     itself (gc.reflogExpire, gc.reflogExpireUnreachable), and the hold ends
 #     with it. The derived data git trusts on read — the commit-graph, the
@@ -105,14 +113,18 @@
 #     through git, not as files: a ref's by the new value of each entry, the old
 #     values and every HEAD's (an unborn HEAD's included) by `git rev-list
 #     --reflog`, which cannot leave out refs/stash, so a stash whose tree holds a
-#     higher rung holds the floor there. ORIG_HEAD, MERGE_HEAD and the other
-#     pseudo-refs are not read: each is overwritten by the next command and
-#     names a commit a reflog already does; nor are the refs git keeps PER
-#     WORKTREE (refs/bisect, refs/rewritten, refs/worktree/*) of another
-#     worktree, which git lists only from that worktree (their reflogs are read). No local check can close these
-#     routes; only the process prevents that: the lowering is a tracked work
-#     item under review. This is a process guard that narrows what one command
-#     can do, not a guarantee.
+#     higher rung holds the floor there; a repository with no reflog entry at all
+#     (a brand-new one, or one that keeps none) has nothing to read there and is
+#     not refused for it, while any other failure of that read still is.
+#     ORIG_HEAD, MERGE_HEAD and the other pseudo-refs are not read: each is
+#     overwritten by the next command and names a commit a reflog already does;
+#     nor are the refs git keeps PER WORKTREE (refs/bisect, refs/rewritten,
+#     refs/worktree/*) of another worktree, which git lists only from that
+#     worktree (their reflogs are read). No local check can close these routes;
+#     only the process prevents that: the lowering is a tracked work item under
+#     review. This is a process guard that narrows what one command can do, not a
+#     guarantee.
+# DEFERRED: AB#1086 (R9 delete-branch-claim-overbroad, SR-8 residual, SR-15, SR-16, R13, R14)
 #     What a gate.json enforces is its explicit `governance` profile when it
 #     declares protected paths; the resolver's most-governed default when it
 #     declares protected paths but no profile; and R0 when it declares no
@@ -1358,7 +1370,7 @@ reflog_collect() {
 # a reflog names that the repository does not hold, a word git says about it —
 # each is a refusal, never "nothing there" (SR-8).
 reflog_rows() {
-  local list="$scratch/rl.list" err="$scratch/rl.err" d dirs="$scratch/rl.dirs"
+  local list="$scratch/rl.list" err="$scratch/rl.err" d dirs="$scratch/rl.dirs" rc
   git_dirs
   if [ "$REFFMT" = reftable ]; then
     : >"$err"
@@ -1375,8 +1387,16 @@ reflog_rows() {
         if (index(d, "refs/") == 1) print "ref\t" d "\t" $1; else print "head\t-\t" $1 }' "$scratch/rl.show" \
       || refuse "a reflog of $(clean "$repo") holds a line git does not write — the floor is not judged without it"
     : >"$err"
-    _git_clean --git-dir="$GITC" rev-list --reflog --no-walk >"$scratch/rl.walk" 2>"$err" \
-      || refuse "the reflogs of $(clean "$repo") cannot be read ($(san "$(head -n 1 "$err")")) — the floor is not judged without them"
+    rc=0
+    LC_ALL=C _git_clean --git-dir="$GITC" rev-list --reflog --no-walk >"$scratch/rl.walk" 2>"$err" || rc=$?
+    # A repository with no reflog entry at all leaves rev-list nothing to walk: it
+    # prints its usage and exits 129. That, and only that, is "no reflog" (R12,
+    # SR-17); every other failure is a refusal.
+    if reflog_none "$rc" "$(head -c 1 "$scratch/rl.walk")" "$(head -n 1 "$err")"; then
+      : >"$err"
+    elif [ "$rc" != 0 ]; then
+      refuse "the reflogs of $(clean "$repo") cannot be read ($(san "$(head -n 1 "$err")")) — the floor is not judged without them"
+    fi
     # git only WARNS of a reflog that names a pruned commit, and goes on.
     [ ! -s "$err" ] || refuse "a reflog of $(clean "$repo") cannot be read ($(san "$(head -n 1 "$err")")) — the floor is not judged without it"
     # shellcheck disable=SC2016
@@ -1415,14 +1435,27 @@ reflog_rows() {
     || refuse "a reflog of $(clean "$repo") cannot be read ($(san "$(head -n 1 "$err")")) — a reflog that cannot be read hides what it holds, and the floor is not judged without it"
 }
 
+# reflog_none <rc> <stdout> <first line of stderr> — status 0 when `git rev-list
+# --reflog --no-walk` said, in so many words, that there is nothing to walk: exit
+# 129 with git's usage (run under LC_ALL=C) and nothing on stdout. A 129 that is a
+# signal (SIGHUP) prints no usage, so it is not mistaken for it. The ask is not
+# whether `reflog show --all` is empty: it lists no unborn HEAD's reflog, which
+# can hold the only commit there is.
+reflog_none() {
+  [ "$1" = 129 ] && [ -z "$2" ] && [[ "$3" == "usage: git rev-list"* ]]
+}
+
 # reflog_exists — status 0 when any reflog of this repository holds an entry,
 # asked without a scratch directory (it is used before one is made). An error is
 # a refusal.
 reflog_exists() {
-  local o d
+  local o d rc=0
   git_dirs
   if [ "$REFFMT" = reftable ]; then
-    o="$(_git_clean --git-dir="$GITC" rev-list --reflog --no-walk 2>/dev/null)" \
+    o="$(LC_ALL=C _git_clean --git-dir="$GITC" rev-list --reflog --no-walk 2>&1)" || rc=$?
+    # Nothing to walk is "no reflog" (R12, SR-17); any other failure is a refusal.
+    if reflog_none "$rc" "" "${o%%$'\n'*}"; then return 1; fi
+    [ "$rc" = 0 ] \
       || refuse "the reflogs of $(clean "$repo") cannot be read — the floor is not judged without them"
     [ -n "$o" ]
     return
@@ -1836,7 +1869,7 @@ decide() {
   fi
   [ -z "$stale_note" ] || say "$stale_note"
   if [ "$floor_kind" = head ]; then
-    say "The floor follows what is committed — at HEAD, on every ref (branches, remote-tracking branches, tags), in every worktree's HEAD and in the commits a ref was moved off (the reflogs) — and the ref or commit named above set it. Moving HEAD or a branch, deleting one, or an uncommitted deletion or edit of the record or of .claude/gate.json, lowers nothing; only a lowering committed on all of those, made under the rule below, does."
+    say "The floor follows what is committed — at HEAD, on every ref (branches, remote-tracking branches, tags), in every worktree's HEAD and in the commits a ref was moved off (the reflogs) — and the ref or commit named above set it. Moving HEAD or a branch, or an uncommitted deletion or edit of the record or of .claude/gate.json, lowers nothing, and neither does deleting a branch while a ref or a HEAD reflog still holds the commit. A HEAD reflog holds a commit only until some ref or a HEAD (any worktree) reaches a commit descending from it: a stash is a commit, so a stash, a detach onto it and the branch deleted lets the floor fall, and that is a lowering made by a commit. Only a lowering committed on all of those, made under the rule below, lowers it."
     case "$floor_ref_name" in
       *[!0-9a-f]*|"") ;;
       *) say "That commit is named by its own id because no ref holds it: it is another worktree's HEAD, or one that a ref or HEAD was moved off (see git reflog)." ;;

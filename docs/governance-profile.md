@@ -220,7 +220,12 @@ than keeping its own list, and it refuses:
   neither do these: an orphan or unborn branch, a detached HEAD on a commit from
   before onboarding, `git reset --hard` or `git checkout -B` to an earlier
   commit, deleting a branch (only while something else still holds the commit —
-  another ref or a HEAD reflog; deleting a branch deletes its own reflog), unsetting `origin/HEAD`, and a replace ref (`git
+  another ref, or a HEAD reflog that no ref and no HEAD has since moved past: a
+  HEAD reflog holds a commit only until some ref or a HEAD, in any worktree,
+  reaches a commit descending from it, and deleting a branch deletes its own
+  reflog; a stash is a commit, so `git stash`, `git checkout --detach` on the
+  stash and deleting the branch lets the floor fall, and that counts as a
+  lowering made by a commit), unsetting `origin/HEAD`, and a replace ref (`git
   replace`, which every git call here ignores, in its arguments as well as its
   environment). The refusal names the ref that set the floor, or the commit when
   no ref holds it. A commit a ref was only moved *forward* from is not "moved
@@ -251,7 +256,16 @@ than keeping its own list, and it refuses:
   reflog that holds the rung (`git update-ref -d`, `git reflog expire
   --expire=now --all`, `git gc --prune=now`, `core.logAllRefUpdates=false` from
   the start, which keeps no reflog to read), that deletes a branch while nothing
-  else still holds the commit (the branch's own reflog goes with it), that
+  else still holds the commit (another ref, or a HEAD reflog that no ref and no
+  HEAD has since moved past: a HEAD reflog holds a commit only until some ref or
+  a HEAD, in any worktree, reaches a commit descending from it, and the
+  branch's own reflog goes with the branch; a stash is a commit, so `git
+  stash`, `git checkout --detach` on the stash and deleting the branch lets the
+  floor fall, and that counts as a lowering made by a commit), that deletes a
+  reflog or a ref's holder by another name (`git worktree remove` or `git
+  worktree prune`, which drop a linked worktree's HEAD reflog; `git remote
+  remove`, which drops a remote's tracking refs and their reflogs; `git refs
+  migrate --no-reflog`, which keeps none), that
   replaces the `.git` directory (`mv .git aside; git init` is an empty
   repository to this script), or that forges objects in the object store can
   still lower the floor: git does not re-hash what it reads, so a blob or tree
@@ -269,7 +283,9 @@ than keeping its own list, and it refuses:
   git, not as files: a ref's by the new value of each entry, the old values and
   every HEAD's (an unborn HEAD's included) by `git rev-list --reflog`, which
   cannot leave out `refs/stash`, so a stash whose tree holds a higher rung holds
-  the floor there. `ORIG_HEAD`, `MERGE_HEAD` and the other pseudo-refs are not
+  the floor there; a repository with no reflog entry at all (a brand-new one, or
+  one that keeps none) has nothing to read there and is not refused for it,
+  while any other failure of that read still is. `ORIG_HEAD`, `MERGE_HEAD` and the other pseudo-refs are not
   read: each is overwritten by the next command, and names a commit a reflog
   already does; nor are the refs git keeps per worktree (`refs/bisect`,
   `refs/rewritten`, `refs/worktree/*`) of another worktree, which git lists only

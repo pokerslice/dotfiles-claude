@@ -169,7 +169,9 @@ setup() {
 # (default "Ola Operator"); NAME="" leaves it unset.
 mk_target() {
   mkdir -p "$TARGET"
-  git -C "$TARGET" init -q
+  # A repository already there (a reftable one the test made) is not initialised
+  # again: a plain `git init` over it fails on newer git (R16).
+  [ -e "$TARGET/.git" ] || git -C "$TARGET" init -q
   if [ "${1-Ola Operator}" != "" ]; then git -C "$TARGET" config user.name "${1-Ola Operator}"; fi
 }
 
@@ -2319,6 +2321,85 @@ main_loses_gov() {
   assert_lowering_refused
 }
 
+# reftable_target — $TARGET is a reftable repository, or the test is skipped.
+reftable_target() {
+  git init -q --ref-format=reftable "${BATS_TEST_TMPDIR}/probe" 2>/dev/null || skip "this git has no reftable backend"
+  mkdir -p "$TARGET"
+  git -C "$TARGET" init -q --ref-format=reftable
+}
+
+@test "hardening (supporting, proves no scenario): a brand-new reftable repository, which has no reflog at all, is not refused for having none (R12, SR-17)" {
+  reftable_target
+  mk_target
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "check exited $status: $output" >&2; return 1; }
+  onboard adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rung_is adopting
+}
+
+@test "hardening (supporting, proves no scenario): a reftable repository that keeps no reflog (core.logAllRefUpdates=false, or migrated with --no-reflog) is judged as the files backend judges it: at its floor, unchanged (R12, SR-17)" {
+  local files="${BATS_TEST_TMPDIR}/files" fout
+  # the files backend, no reflog kept: the answer to match
+  TARGET="$files"
+  mk_target
+  git -C "$TARGET" config core.logAllRefUpdates false
+  floor_history
+  [ ! -e "$TARGET/.git/logs" ]
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "files: check exited $status: $output" >&2; return 1; }
+  fout="$output"
+  # the reftable backend, no reflog kept
+  TARGET="${BATS_TEST_TMPDIR}/target"
+  reftable_target
+  mk_target
+  git -C "$TARGET" config core.logAllRefUpdates false
+  floor_history
+  [ -z "$(git -C "$TARGET" reflog show --all)" ]
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "reftable: check exited $status: $output" >&2; return 1; }
+  grep -qF 'unchanged' <<<"$output"
+  [ "$(printf '%s' "$output" | sed -e "s|$TARGET|T|g" -e 's/at [0-9TZ:-]*)/at X)/')" = "$(printf '%s' "$fout" | sed -e "s|$files|T|g" -e 's/at [0-9TZ:-]*)/at X)/')" ] \
+    || { echo "files: $fout / reftable: $output" >&2; return 1; }
+  # and the floor still holds there, from the committed history alone
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): a reftable repository migrated with --no-reflog is judged as one that keeps none (R12, SR-17)" {
+  floor_history
+  git -C "$TARGET" refs migrate --ref-format=reftable --no-reflog 2>/dev/null || skip "this git cannot migrate with --no-reflog"
+  [ "$(git -C "$TARGET" rev-parse --show-ref-format)" = reftable ]
+  [ -z "$(git -C "$TARGET" reflog show --all)" ]
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "check exited $status: $output" >&2; return 1; }
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): on reftable only 'nothing to walk' is no reflog — any other failure of the reflog walk is still a refusal (SR-8, R12, exit 1)" {
+  reftable_target
+  mk_target
+  git -C "$TARGET" config core.logAllRefUpdates false
+  floor_history
+  lowered_in_tree
+  local bin="${BATS_TEST_TMPDIR}/walkbin" real before body
+  real="$(command -v git)"
+  mkdir -p "$bin"
+  before="$(snapshot)"
+  # a walk that fails the way git fails; one that exits 129 without git's usage (a signal)
+  for body in 'echo "fatal: injected failure" >&2; exit 128' 'exit 129' 'echo "usage: not the one" >&2; exit 129'; do
+    printf '#!/bin/sh\nfor a in "$@"; do if [ "$a" = --reflog ]; then %s; fi; done\nexec "%s" "$@"\n' "$body" "$real" >"$bin/git"
+    chmod +x "$bin/git"
+    PATH="$bin:$PATH" run bash "$RECORD_SH" check --repo "$TARGET" --rung adopting
+    [ "$status" -eq 1 ] || { echo "check exited $status ($body): $output" >&2; return 1; }
+    PATH="$bin:$PATH" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+    [ "$status" -eq 1 ] || { echo "set-rung exited $status ($body): $output" >&2; return 1; }
+    [ "$(snapshot)" = "$before" ]
+    [ ! -e "$(rec_file)" ]
+  done
+}
+
 @test "hardening (supporting, proves no scenario): a worktree's own HEAD reflog holds the floor when --repo is another linked worktree (SR-7)" {
   floor_history
   git -C "$TARGET" worktree add -q --detach "${BATS_TEST_TMPDIR}/wt-a" HEAD
@@ -2546,10 +2627,23 @@ $2" 2>/dev/null
   local f p
   for f in "$RECORD_SH" "$DOCS"; do
     for p in 'core.logAllRefUpdates=false' 'reftable' 'only while something else still holds the commit' \
-             'derived' 'forges objects' 'HEAD reflog' 'moved off'; do
+             'derived' 'forges objects' 'HEAD reflog' 'moved off' \
+             'reaches a commit descending from it' 'a stash is a commit' 'git checkout --detach' \
+             'counts as a lowering made by a commit' \
+             'git worktree remove' 'git worktree prune' 'git remote remove' 'git refs migrate --no-reflog'; do
       tr '\n#' '  ' <"$f" | tr -s ' ' | grep -qF -- "$p" || { echo "$f: does not say '$p'" >&2; return 1; }
     done
   done
+}
+
+@test "hardening (supporting, proves no scenario): the refusal says a HEAD reflog holds a commit only until a ref or HEAD reaches a commit descending from it, and that a stash is one (SR-14)" {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  tr '\n' ' ' <<<"$output" | tr -s ' ' | grep -qF 'a stash is a commit' || { echo "$output" >&2; return 1; }
+  tr '\n' ' ' <<<"$output" | tr -s ' ' | grep -qF 'reaches a commit descending from it'
 }
 
 @test "hardening (supporting, proves no scenario): the header and the docs say plainly that a session that rewrites or deletes every ref and reflog holding the rung can still lower it, and that git does not re-hash what it reads (SR-1, SR-3)" {
