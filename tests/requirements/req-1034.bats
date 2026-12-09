@@ -491,6 +491,46 @@ onboard() {
   [ "$status" -eq 3 ]
 }
 
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - once the lowering is a reviewed commit that removes the record, onboarding records the lower rung and the declared posture follows" {
+  mk_target
+  onboard governed
+  [ "$status" -eq 0 ]
+  commit_all
+  # Refused while the rule is unmet.
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  # The rule met: a committed change edits the declaration and removes the record.
+  git -C "$TARGET" rm -q -f .claude/onboarding.json
+  declare_posture adopting
+  commit_all
+  [ "$(posture_of '[.gated, .profile, .profile_source]')" = '[true,"adopting","declared"]' ]
+  rec show --repo "$TARGET"
+  [ "$(jq -r '.status' <<<"$output")" = "undecided" ]
+  # The next interactive onboarding records the lower rung like any other.
+  onboard adopting
+  [ "$status" -eq 0 ]
+  rung_is adopting
+  rec show --repo "$TARGET"
+  [ "$(jq -r '.consistent' <<<"$output")" = "true" ]
+  [ "$(jq -r '.posture.declared_rung' <<<"$output")" = "adopting" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: Nothing is declared without a choice - a gated gate.json with no governance key and no record is reported undecided, and showing writes nothing" {
+  mk_target
+  put_gate '{"protected":["src/**"]}'
+  local before; before="$(snapshot)"
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.status' <<<"$output")" = "undecided" ]
+  [ "$(jq -r '.present' <<<"$output")" = "false" ]
+  [ "$(jq -r '.posture.source' <<<"$output")" = "default-most-governed" ]
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$TARGET/.claude/onboarding.json" ]
+  ! jq -e 'has("governance")' "$TARGET/.claude/gate.json" >/dev/null
+}
+
 # ---------------------------------------------------------------------------
 # Hardening — supporting tests, prove no scenario.
 # ---------------------------------------------------------------------------
