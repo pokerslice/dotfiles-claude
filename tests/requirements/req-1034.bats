@@ -4347,3 +4347,144 @@ gate_fixture() {
   ! grep -qF '..' <<<"$output" || false
   ! grep -qE 'R40 diagnostic-cosmetics' "$RECORD_SH" || false
 }
+
+# ---------------------------------------------------------------------------
+# AB#1071 binding pass — the edges of `show`'s dials and of `validate --repo`.
+# ---------------------------------------------------------------------------
+
+# dials_fixture MODE — a harness copy whose governance resolver answers the
+# vocabulary as the real one does, and answers every other question as MODE says:
+# fail (exit 1), empty ({}), noprofile / nosource (one of the two keys missing),
+# blank (both keys, empty), or real. Every non-vocabulary run is logged.
+dials_fixture() {
+  gate_fixture 'exit 0'
+  mv "$FX/scripts/governance-profile.sh" "$FX/scripts/governance-profile.real.sh"
+  printf '%s\n' "$1" >"$FX/mode"
+  : >"$FX/runs"
+  cat >"$FX/scripts/governance-profile.sh" <<'STUB'
+#!/usr/bin/env bash
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+case "$*" in *--with-vocabulary*) exec bash "$here/governance-profile.real.sh" "$@" ;; esac
+echo run >>"$here/../runs"
+case "$(cat "$here/../mode")" in
+  fail) echo "boom" >&2; exit 1 ;;
+  empty) echo '{}' ;;
+  noprofile) echo '{"profile_source":"declared"}' ;;
+  nosource) echo '{"profile":"regulated"}' ;;
+  blank) echo '{"profile":"","profile_source":""}' ;;
+  *) exec bash "$here/governance-profile.real.sh" "$@" ;;
+esac
+STUB
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): show refuses, and writes nothing, when the resolver fails or names no profile or no profile_source - never empty dials" {
+  mk_target
+  local mode before
+  before="$(snapshot)"
+  for mode in fail empty noprofile nosource blank; do
+    dials_fixture "$mode"
+    run bash "$FXREC" show --repo "$TARGET"
+    [ "$status" -ne 0 ] || { echo "$mode: show answered: $output" >&2; return 1; }
+    ! grep -qF '"dials"' <<<"$output" || { echo "$mode: dials printed: $output" >&2; return 1; }
+    grep -qE 'resolver' <<<"$output" || { echo "$mode: $output" >&2; return 1; }
+    [ "$(snapshot)" = "$before" ]
+    [ ! -d "$TARGET/.claude" ]
+  done
+  # the same for a repository that has a gate.json: the dials are not left empty
+  put_gate '{"protected":[]}'
+  before="$(snapshot)"
+  for mode in empty noprofile nosource blank; do
+    dials_fixture "$mode"
+    run bash "$FXREC" show --repo "$TARGET"
+    [ "$status" -ne 0 ] || { echo "gated $mode: show answered: $output" >&2; return 1; }
+    ! grep -qF '"dials"' <<<"$output" || { echo "gated $mode: $output" >&2; return 1; }
+    [ "$(snapshot)" = "$before" ]
+  done
+  # control: a resolver that answers as the real one does is accepted
+  dials_fixture real
+  run bash "$FXREC" show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.posture.dials.profile' <<<"$output")" = "regulated" ]
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): show's dials are exactly the resolver's profile and profile_source for every declared rung" {
+  mk_target
+  local r
+  for r in adopting governed regulated; do
+    declare_posture "$r"
+    rec show --repo "$TARGET"
+    [ "$status" -eq 0 ]
+    [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ] || { echo "$r: $output" >&2; return 1; }
+    [ "$(jq -r '.posture.dials.profile' <<<"$output")" = "$r" ]
+    [ "$(jq -r '.posture.dials.profile_source' <<<"$output")" = "declared" ]
+  done
+  # a gated file that omits the key: the resolver's own default and its source
+  put_gate '{"protected":[".claude/onboarding.json"]}'
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): with no gate.json only show starts the extra resolver run - check, rungs and validate start none" {
+  mk_target
+  put_record adopting
+  dials_fixture real
+  local c
+  : >"$FX/runs"
+  bash "$FXREC" show --repo "$TARGET" >/dev/null
+  [ "$(wc -l <"$FX/runs" | tr -d ' ')" -eq 1 ]
+  for c in "check --repo $TARGET --rung adopting" "rungs" "validate --repo $TARGET" "check --repo $TARGET --rung ungated"; do
+    : >"$FX/runs"
+    # shellcheck disable=SC2086
+    run bash "$FXREC" $c
+    [ ! -s "$FX/runs" ] || { echo "$c: the resolver ran for the posture: $(cat "$FX/runs")" >&2; return 1; }
+  done
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): validate --repo says undecided only for a record that is truly absent - a malformed record and a directory keep their reasons" {
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  printf 'not json' >"$TARGET/.claude/onboarding.json"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  ! grep -qF 'undecided' <<<"$output" || { echo "$output" >&2; return 1; }
+  rm -f "$TARGET/.claude/onboarding.json"
+  mkdir "$TARGET/.claude/onboarding.json"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  ! grep -qF 'undecided' <<<"$output" || { echo "$output" >&2; return 1; }
+  rmdir "$TARGET/.claude/onboarding.json"
+  # absent again: undecided, exit 1, and nothing written
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'the repository is undecided (see show)' <<<"$output"
+  [ ! -e "$TARGET/.claude/onboarding.json" ]
+  # a valid record: silent, exit 0
+  put_record adopting
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): the new refusals and the undecided line print the repository's path as text and advise no command built from it" {
+  TARGET="${BATS_TEST_TMPDIR}/t\$(touch pwned);'x"
+  mk_target
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF 'does not exist — the repository is undecided (see show)' <<<"$output"
+  ! grep -qE 'run:|bash ' <<<"$output" || { echo "$output" >&2; return 1; }
+  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 1 ]
+  local mode
+  for mode in fail empty; do
+    dials_fixture "$mode"
+    run bash "$FXREC" show --repo "$TARGET"
+    [ "$status" -ne 0 ]
+    ! grep -qE 'run:|bash ' <<<"$output" || { echo "$mode: $output" >&2; return 1; }
+  done
+  [ ! -e "$PWD/pwned" ] && [ ! -e "$TARGET/pwned" ] && [ ! -e "${BATS_TEST_TMPDIR}/pwned" ]
+}
