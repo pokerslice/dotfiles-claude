@@ -231,6 +231,27 @@ mk_bash_spy() {
   } >"$SPY_BIN/bash"
   chmod +x "$SPY_BIN/bash"
 }
+
+# run_bounded SECONDS COMMAND... — `run`, but a command still running after
+# SECONDS is killed (status 137), so a hang is a failed test, not a stuck suite.
+# (No `timeout` on macOS.) The command runs in a process group of its own and the
+# whole group is killed: a hung record.sh is a subshell spinning in a loop, and
+# killing only its parent leaves it running (and bats waiting for it). The
+# command gets no stdin and none of bats's descriptors. The watcher polls, so it
+# is gone a second after the command is.
+run_bounded() {
+  local secs="$1" pid wd out="${BATS_TEST_TMPDIR}/bounded.out"; shift
+  set -m
+  ( exec "$@" >"$out" 2>&1 </dev/null 3>&- ) &
+  pid=$!
+  set +m
+  ( i=0; while [ "$i" -lt "$secs" ] && kill -0 "$pid" 2>/dev/null; do sleep 1; i=$((i+1)); done
+    kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null ) >/dev/null 2>&1 3>&- &
+  wd=$!
+  status=0; wait "$pid" || status=$?
+  wait "$wd" 2>/dev/null || true
+  output="$(cat "$out")"
+}
 posture_of() { bash "$RESOLVER_SH" --repo "$TARGET" | jq -c "$1"; }
 inode() { ls -i "$1" | awk '{print $1}'; }
 
@@ -2993,8 +3014,12 @@ gate_fixture() {
 # The same, when the caller's BASH_ENV marks BASH_ENV readonly: a `BASH_ENV=''`
 # prefix assignment then fails (bash 3.2 runs the command anyway, with the
 # caller's BASH_ENV still set; bash 5 under errexit fails closed with a refusal
-# no marker explains), so the variable has to be removed outside the shell.
-@test "hardening (supporting, proves no scenario): a caller's BASH_ENV that marks BASH_ENV readonly is still not run in the governance resolver" {
+# no marker explains), which is why the resolver's BASH_ENV is removed outside the
+# shell (env -i). Since AB#1087 round 3 the run does not get that far: BASH_ENV
+# is not one of the variables bash itself makes readonly, so record.sh refuses at
+# the start (the readonly-variable check, step 6 of its scrub), and the resolver
+# is never run. The caller's BASH_ENV ran once, in record.sh's own shell.
+@test "hardening (supporting, proves no scenario): a caller's BASH_ENV that marks BASH_ENV readonly is refused before the governance resolver is run" {
   mk_target
   declare_posture adopting
   commit_all
@@ -3004,9 +3029,108 @@ gate_fixture() {
   PATH="$SPY_BIN:$PATH" BE_LOG="${BATS_TEST_TMPDIR}/be.log" BASH_ENV="${BATS_TEST_TMPDIR}/be-ro.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
   [ "$status" -ne 0 ]
   [ ! -e "$(rec_file)" ]
-  grep -q 'work-item marker' <<<"$output" || { echo "$output" >&2; return 1; }
-  [ "$(wc -l <"$SPY_LOG")" -eq 3 ] || { cat "$SPY_LOG" >&2; return 1; }
+  grep -q 'made readonly (BASH_ENV)' <<<"$output" || { echo "$output" >&2; return 1; }
+  grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+  # nothing ran after the refusal: no resolver, and no marker refusal either
+  [ "$(wc -l <"$SPY_LOG")" -eq 0 ] || { cat "$SPY_LOG" >&2; return 1; }
+  ! grep -q 'work-item marker' <<<"$output"
+  # the caller's BASH_ENV did run in record.sh's own shell, once
   [ "$(wc -l <"${BATS_TEST_TMPDIR}/be.log")" -eq 1 ] || { cat "${BATS_TEST_TMPDIR}/be.log" >&2; return 1; }
+}
+
+# AB#1087 round 3 (S5): a caller's BASH_ENV runs in record.sh's shell before the
+# scrub, so it can mark ANY shell variable readonly, and a function's
+# `local x=...` on it then fails silently and the function carries on with the
+# caller's value. `readonly home=<dir>` made gate_env hand the resolver that
+# directory as HOME, and jq 1.6 loads a .jq there (a `select` that adds a row
+# forged a rung into `rungs`, exit 0). The class is closed by one check after the
+# scrub: a readonly variable bash does not mark readonly itself is a refusal,
+# nothing done and nothing written, before any function that has a `local` runs.
+# Each case below sets one; the control has the same BASH_ENV minus `readonly`.
+# A caller-defined `declare` that prints nothing cannot hide it (the scrub drops
+# it, and the check runs the builtin).
+@test "hardening (supporting, proves no scenario): a caller's BASH_ENV that marks a variable of record.sh's functions readonly (home, with a .jq that forges a rung) is refused - no forged rung, nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  mk_bash_spy
+  mkdir -p "${BATS_TEST_TMPDIR}/jqhome"
+  printf '%s\n' 'def select(f): if f then ., (if type=="array" and .[0]=="P" and .[1]=="adopting" then ["P","pwned","R1"] else empty end) else empty end;' \
+    >"${BATS_TEST_TMPDIR}/jqhome/.jq"
+  # control: the same variable, not readonly — the functions' locals win, the
+  # vocabulary is the real one, and the run is not refused
+  printf '%s\n' "home=${BATS_TEST_TMPDIR}/jqhome" >"${BATS_TEST_TMPDIR}/be-plain.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-plain.sh" run bash "$RECORD_SH" rungs
+  [ "$status" -eq 0 ]
+  ! grep -q pwned <<<"$output"
+  grep -q '^regulated	R3$' <<<"$output"
+  printf '%s\n' "readonly home=${BATS_TEST_TMPDIR}/jqhome" >"${BATS_TEST_TMPDIR}/be-home.sh"
+  printf '%s\n' 'declare() { :; }' "readonly home=${BATS_TEST_TMPDIR}/jqhome" >"${BATS_TEST_TMPDIR}/be-home-decl.sh"
+  local f
+  for f in be-home be-home-decl; do
+    PATH="$SPY_BIN:$PATH" BASH_ENV="${BATS_TEST_TMPDIR}/$f.sh" run bash "$RECORD_SH" rungs
+    [ "$status" -ne 0 ]
+    ! grep -q pwned <<<"$output"
+    grep -q 'made readonly (home)' <<<"$output" || { echo "$output" >&2; return 1; }
+    grep -q 'nothing was done' <<<"$output" || { echo "$output" >&2; return 1; }
+    PATH="$SPY_BIN:$PATH" BASH_ENV="${BATS_TEST_TMPDIR}/$f.sh" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+    [ "$status" -ne 0 ]
+    [ ! -e "$(rec_file)" ]
+    ! grep -q pwned <<<"$output"
+    grep -q 'made readonly (home)' <<<"$output" || { echo "$output" >&2; return 1; }
+    # the refusal came before any resolver call
+    [ "$(wc -l <"$SPY_LOG")" -eq 0 ] || { cat "$SPY_LOG" >&2; return 1; }
+  done
+}
+
+# A readonly `keep` hung bash 3.2 at the first resolver call (gate_env's
+# `local -a keep=()` failed, and the loop that follows never ended). The run is
+# bounded, so a regression fails the test instead of hanging the suite.
+@test "hardening (supporting, proves no scenario): a caller's BASH_ENV that marks keep readonly is refused, not hung on - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  printf '%s\n' 'readonly keep' >"${BATS_TEST_TMPDIR}/be-keep.sh"
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-keep.sh" run_bounded 30 bash "$RECORD_SH" rungs
+  [ "$status" -ne 137 ] || { echo "hung: killed after 30 seconds" >&2; return 1; }
+  [ "$status" -ne 0 ]
+  grep -q 'made readonly (keep)' <<<"$output" || { echo "$output" >&2; return 1; }
+  BASH_ENV="${BATS_TEST_TMPDIR}/be-keep.sh" run_bounded 30 bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -ne 137 ] || { echo "hung: killed after 30 seconds" >&2; return 1; }
+  [ "$status" -ne 0 ]
+  [ ! -e "$(rec_file)" ]
+  grep -q 'made readonly (keep)' <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# A readonly global of record.sh's own (it sets them after the scrub): on bash
+# 3.2 a readonly GATE_ENV_KEEP made record.sh stop with status 0 and no output,
+# so set-rung looked like it had succeeded. All of them are refused, with a
+# non-zero status and a message.
+@test "hardening (supporting, proves no scenario): a caller's BASH_ENV that marks a global of record.sh's own readonly (GATE_ENV_KEEP, RESOLVER, FEEDBACK_DIR, REAL_HOME) is refused with a non-zero status - nothing is recorded" {
+  mk_target
+  declare_posture adopting
+  commit_all
+  local v
+  for v in GATE_ENV_KEEP RESOLVER FEEDBACK_DIR REAL_HOME; do
+    printf '%s\n' "readonly $v" >"${BATS_TEST_TMPDIR}/be-$v.sh"
+    BASH_ENV="${BATS_TEST_TMPDIR}/be-$v.sh" run_bounded 30 bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+    [ "$status" -ne 137 ] || { echo "hung: $v" >&2; return 1; }
+    [ "$status" -ne 0 ] || { echo "status 0 with readonly $v: $output" >&2; return 1; }
+    [ ! -e "$(rec_file)" ]
+    grep -q "made readonly ($v)" <<<"$output" || { echo "$v: $output" >&2; return 1; }
+  done
+}
+
+# What bash itself marks readonly is not a refusal (BASH_VERSINFO, EUID, PPID,
+# SHELLOPTS, UID, and BASHOPTS on bash 4.1 and later): a run with those, and an
+# exported SHELLOPTS, goes through. (Every other test here depends on it too.)
+@test "hardening (supporting, proves no scenario): the variables bash itself makes readonly are no refusal - rungs is answered, with or without an exported SHELLOPTS and BASHOPTS" {
+  run bash "$RECORD_SH" rungs
+  [ "$status" -eq 0 ]
+  grep -q '^regulated	R3$' <<<"$output"
+  run env SHELLOPTS=noglob BASHOPTS=nocasematch bash "$RECORD_SH" rungs
+  [ "$status" -eq 0 ]
+  grep -q '^regulated	R3$' <<<"$output"
 }
 
 # What the resolver is handed: the harness's own directory as HOME (jq 1.6 loads
