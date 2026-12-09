@@ -217,6 +217,26 @@
 #   5. What is left is CHECKED, not assumed: a function that survived (a
 #      `readonly -f` one, which `unset -f` cannot remove) is a refusal, with
 #      nothing done and nothing written.
+#   6. So is every READONLY VARIABLE the caller's BASH_ENV left behind: bash
+#      itself marks only a few readonly (BASH_VERSINFO, EUID, PPID, SHELLOPTS,
+#      UID, and BASHOPTS from bash 4.1), and any other is a refusal, with
+#      nothing done and nothing written. Why a refusal and not a fix: a
+#      function's `local x=...` on a variable the caller made readonly fails
+#      silently, and the function carries on with the CALLER'S value of x (the
+#      names this script's functions use, `home` and `keep` among them), a
+#      readonly `keep` hangs bash 3.2, and a readonly GATE_ENV_KEEP, RESOLVER
+#      or FEEDBACK_DIR ends the script early with status 0 and no output on
+#      bash 3.2. No variable of this script's is safe to assign to once the
+#      caller has marked it, so the check comes before the first one is set.
+#      Relied on for the list: `declare -r` in a fresh shell of the bash 3.2.57
+#      and 5.3.15 this was run with (3.2.57: the five without BASHOPTS), the
+#      5.3 manual, which calls exactly these six "read-only" (BASH_ARGV0,
+#      BASHPID, GROUPS and the rest are not), and the 5.3 CHANGES file, which
+#      adds or removes none between 5.2 and 5.3 — so the bash 5.2 of
+#      ubuntu-24.04, which could not be run, is taken to mark the same six. Not
+#      read: bash's source. Not covered: another attribute the caller gives a
+#      name this script uses (a nameref, say) — that is a caller who controls
+#      this shell, which the next paragraph says this scrub is not a boundary for.
 # What this holds, and what it does not. It is complete for functions the
 # caller exported (BASH_FUNC_*) and for functions and aliases a BASH_ENV merely
 # defines — a DEBUG trap that defines one, too, up to the command that clears
@@ -257,6 +277,62 @@ case "$(builtin declare -F)" in
   *) builtin echo "record.sh: a shell function inherited from the caller could not be dropped — nothing was done" >&2
      builtin exit 1;;
 esac
+
+# Step 6 of the scrub (header): a readonly variable bash did not make readonly
+# itself is a refusal. It runs in a subshell, so its own variables are gone
+# afterwards, and it assigns to none that it has not first unset (a readonly one
+# cannot be: that is a refusal too). Nothing it decides is read back from a
+# variable the caller could have pre-set, no function is called (all dropped
+# above, and `builtin` is the shell's own), and `declare -r` is run by the
+# builtin, so a caller's `declare` function cannot fake the listing. A listing
+# that cannot be read (a readonly IFS, say, makes `read` fail) is a refusal, not
+# a pass: the sentinel is BASH_VERSINFO, which every bash lists. The listing is
+# in `declare -r` form, or `readonly` form while posix mode is still on; a
+# continuation line of a multi-line value can add a name to the refusal, never
+# take one away. Names are shown only if they are plain identifiers.
+if ! (
+  builtin unset -v _ro_line _ro_name _ro_ok _ro_seen _ro_bad _ro_n 2>/dev/null || {
+    builtin echo "record.sh: a shell variable the caller made readonly (one of the _ro_ variables of this check) is not one bash makes readonly itself — nothing was done" >&2
+    builtin exit 1
+  }
+  _ro_ok=" BASH_VERSINFO EUID PPID SHELLOPTS UID "
+  case "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" in
+    [0-3].*|4.0) ;;
+    *) _ro_ok="${_ro_ok}BASHOPTS " ;;
+  esac
+  _ro_seen=; _ro_bad=; _ro_n=0
+  while IFS= builtin read -r _ro_line; do
+    case $_ro_line in
+      "declare -"*" "*) _ro_name=${_ro_line#declare -* } ;;
+      "readonly -"*" "*) _ro_name=${_ro_line#readonly -* } ;;
+      "readonly "*) _ro_name=${_ro_line#readonly } ;;
+      *) continue ;;
+    esac
+    _ro_name=${_ro_name%%=*}
+    case $_ro_name in
+      BASH_VERSINFO) _ro_seen=1 ;;
+    esac
+    case $_ro_name in
+      "") _ro_name="?" ;;
+      *[!A-Za-z0-9_]*) _ro_name="?" ;;
+      *) case $_ro_ok in *" $_ro_name "*) continue ;; esac ;;
+    esac
+    _ro_n=$((_ro_n + 1))
+    if [ "$_ro_n" -le 8 ]; then _ro_bad="${_ro_bad:+$_ro_bad, }$_ro_name"; fi
+  done < <(builtin declare -r)
+  case $_ro_seen in
+    1) ;;
+    *) builtin echo "record.sh: the list of readonly variables could not be read — nothing was done" >&2
+       builtin exit 1 ;;
+  esac
+  case $_ro_n in
+    0) ;;
+    *) builtin echo "record.sh: a shell variable the caller made readonly (${_ro_bad}) is not one bash makes readonly itself — a function's local of that name would silently keep the caller's value — nothing was done" >&2
+       builtin exit 1 ;;
+  esac
+); then
+  builtin exit 1
+fi
 
 set -euo pipefail
 
@@ -498,6 +574,36 @@ scratch_dir() {
   fi
 }
 
+# run_resolver <args...> — run the governance resolver, a bash child of this
+# script, in the edit gate's environment (gate_env: `env -i` plus an allowlist,
+# below) with HOME at the harness's own scripts/feedback directory (which holds
+# no .jq: _rec_jq relies on the same). The scrub above only cleans THIS shell,
+# and a child bash runs the file BASH_ENV names before its first line, so the
+# variable is removed outside the shell, where nothing the caller's startup code
+# does to it (`readonly BASH_ENV` included, on bash 3.2) can keep it. A CHLD
+# trap the caller's BASH_ENV sets would fire in the resolver whenever one of its
+# children exits, and on Linux (bash 5.2) the trap's text is then sometimes
+# parsed in the middle of the resolver's command substitution — "unexpected EOF
+# while looking for matching `)'", exit 2 — so record.sh refused, about half the
+# time, with "the governance resolver failed" (AB#1087).
+# What the caller cannot steer: BASH_ENV, ENV, SHELLOPTS, BASHOPTS, BASH_FUNC_*,
+# GIT_*, HOME (jq 1.6 loads $HOME/.jq into every program, and a definition there
+# overrides a builtin) — HOME included only because of the readonly-variable
+# check at the top of this script (step 6 of the scrub): without it a caller's
+# BASH_ENV could `readonly home=<dir with a .jq>`, gate_env's `local home="$1"`
+# would then fail silently and hand the resolver that directory (AB#1087, S5).
+# What it still can: PATH (the resolver finds bash, jq, tr,
+# cut and head by it, as the rest of this script does), TMPDIR, the locale, and
+# who is acting (GATE_ENV_KEEP).
+# DEFERRED: AB#1088 — the same class stays open in the four other scripts that
+# start the resolver (validate-config.sh, install.sh, governance-promotion.sh,
+# verify-requirement-adoption.sh), in the edit gate's own HOME (the caller's, see
+# AB#1084) and in `bash` itself, which is found by PATH rather than being
+# "$BASH".
+run_resolver() {
+  gate_env "$FEEDBACK_DIR" bash "$RESOLVER" "$@"
+}
+
 # load_vocabulary — set VOCAB to `<rung>\t<level>` lines, LOWEST first:
 # `ungated` (0), then every profile the resolver knows, by its R-level, and
 # LEVELS_JSON to the same as {"<rung>": level}. Read from the resolver; a
@@ -513,7 +619,7 @@ load_vocabulary() {
   # Only the vocabulary is wanted, so resolve a gate file that cannot exist:
   # nothing can be created below /dev/null, so no repository is read and no
   # temporary file is needed.
-  if ! out="$(bash "$RESOLVER" --with-vocabulary --gate-file /dev/null/absent-gate.json 2>/dev/null)"; then
+  if ! out="$(run_resolver --with-vocabulary --gate-file /dev/null/absent-gate.json 2>/dev/null)"; then
     refuse "the governance resolver failed — the rung vocabulary cannot be read"
   fi
   # Every profile must be well-formed; one that is not makes the whole answer
@@ -934,7 +1040,7 @@ read_posture() {
   posture_source="none"
   if [ -e "$g" ] || [ -L "$g" ]; then
     gate_present=1
-    if ! posture="$(bash "$RESOLVER" --repo "$repo" 2>/dev/null)"; then
+    if ! posture="$(run_resolver --repo "$repo" 2>/dev/null)"; then
       refuse "$(clean "$g") cannot be resolved — fix the declaration before choosing a rung (run: bash $(clean "$RESOLVER") --repo $(clean "$repo") — it names the problem)"
     fi
     gate_posture "$posture" || refuse "$(clean "$g") resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
@@ -1080,7 +1186,7 @@ read_head() {
     done
     for m in ${gates[@]+"${gates[@]}"}; do
       committed_blob "$m" ".claude/gate.json"
-      if ! posture="$(bash "$RESOLVER" --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
+      if ! posture="$(run_resolver --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
         refuse "the committed .claude/gate.json (HEAD) cannot be resolved — the floor is not judged without it (run: git -C $(clean "$repo") show HEAD:.claude/gate.json > <file>; bash $(clean "$RESOLVER") --gate-file <file>)"
       fi
       gate_posture "$posture" || refuse "the committed .claude/gate.json (HEAD) resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
