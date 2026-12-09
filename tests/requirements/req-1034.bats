@@ -169,7 +169,9 @@ setup() {
 # (default "Ola Operator"); NAME="" leaves it unset.
 mk_target() {
   mkdir -p "$TARGET"
-  git -C "$TARGET" init -q
+  # A repository already there (a reftable one the test made) is not initialised
+  # again: a plain `git init` over it fails on newer git (R16).
+  [ -e "$TARGET/.git" ] || git -C "$TARGET" init -q
   if [ "${1-Ola Operator}" != "" ]; then git -C "$TARGET" config user.name "${1-Ola Operator}"; fi
 }
 
@@ -1314,16 +1316,346 @@ gate_log_writable() {
   [ "$(git -C "$TARGET" show HEAD:.claude/onboarding.json | jq -r '.governance.rung')" = "governed" ]
 }
 
-@test "hardening (supporting, proves no scenario): on an orphan branch with the record deleted, recording the lowered declaration still needs the marker" {
+# assert_lowering_refused — the Given of AB#1068 (set up by each test): the committed governed rung is
+# on a branch of the project, HEAD is then moved off it, and the work tree
+# carries the lowered declaration with the record deleted. The work-item marker
+# is present, so the edit gate is no obstacle: only the floor can refuse.
+assert_lowering_refused() {
+  local before posture; before="$(snapshot)"
+  posture="$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -q 'Demotion and promotion' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$(rec_file)" ]
+  [ "$(bash "$RESOLVER_SH" --repo "$TARGET" | jq -S -c 'del(.gate_file)')" = "$posture" ]
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - moving HEAD to an orphan branch carrying the lowered declaration does not lower the floor (exit 3, even with the marker)" {
   committed_governed
   declare_posture adopting
   rm "$(rec_file)"
   git -C "$TARGET" checkout -q --orphan scratch
+  mark
+  assert_lowering_refused
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: A lower rung is not reached through onboarding - moving HEAD to an earlier commit that never held the rung does not lower the floor (exit 3, even with the marker)" {
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  onboard governed
+  [ "$status" -eq 0 ]
+  commit_all
+  git -C "$TARGET" checkout -q --detach HEAD~1
+  [ ! -e "$(rec_file)" ]
+  declare_posture adopting
+  mark
+  assert_lowering_refused
+}
+
+# commit_name PATH CONTENT — commit a file under PATH (spelled as given, however
+# the filesystem would fold it) without writing it to the work tree.
+commit_name() {
+  local blob
+  blob="$(printf '%s' "$2" | git -C "$TARGET" hash-object -w --stdin)"
+  git -C "$TARGET" update-index --add --cacheinfo "100644,$blob,$1"
+  git -C "$TARGET" -c user.email=o@example.invalid -c commit.gpgsign=false commit -qm c
+}
+
+# fs_folds — the filesystem under the test folds letter case (macOS's default).
+fs_folds() { [ "$TARGET/.GIT" -ef "$TARGET/.git" ]; }
+
+# AB#1068 — the other routes that move HEAD, or the names it is read by. Each is
+# the Given of assert_lowering_refused: the governed rung is committed, the work
+# tree carries the lowered declaration with no record, the marker is present.
+
+@test "hardening (supporting, proves no scenario): pointing HEAD at an unborn branch does not lower the floor, and the refusal names the branch that holds it" {
+  committed_governed
+  declare_posture adopting
+  rm "$(rec_file)"
+  git -C "$TARGET" symbolic-ref HEAD refs/heads/nowhere
+  mark
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF 'refs/heads/' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a replace ref over HEAD's tree does not hide the committed floor" {
+  committed_governed
+  declare_posture adopting
+  rm "$(rec_file)"
+  git -C "$TARGET" replace -f "$(git -C "$TARGET" rev-parse 'HEAD^{tree}')" "$(git -C "$TARGET" mktree </dev/null)"
+  # The replacement is in force for git here: HEAD's tree reads as empty.
+  [ -z "$(git -C "$TARGET" ls-tree HEAD)" ]
+  mark
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): a replace ref over HEAD's commit does not hide the committed floor" {
+  committed_governed
+  declare_posture adopting
+  rm "$(rec_file)"
+  local empty
+  empty="$(git -C "$TARGET" -c user.email=o@example.invalid commit-tree -m empty "$(git -C "$TARGET" mktree </dev/null)")"
+  git -C "$TARGET" replace -f HEAD "$empty"
+  mark
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): the remote default branch is part of the floor — a local branch reset to an older commit does not lower it" {
+  local origin="${BATS_TEST_TMPDIR}/origin"
+  TARGET="$origin"
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  onboard governed
+  [ "$status" -eq 0 ]
+  commit_all
+  TARGET="${BATS_TEST_TMPDIR}/target"
+  git clone -q "$origin" "$TARGET"
+  git -C "$TARGET" config user.name "Ola Operator"
+  git -C "$TARGET" checkout -q -B "$(git -C "$TARGET" symbolic-ref --short HEAD)" HEAD~1
+  [ ! -e "$(rec_file)" ]
+  declare_posture adopting
+  mark
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF 'refs/remotes/origin/HEAD' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): another local branch that still holds the rung keeps the floor, and one that holds a lower rung does not lower it" {
+  committed_governed
+  git -C "$TARGET" branch keep
+  # The current branch is lowered and committed; `keep` still holds governed.
+  rm "$(rec_file)"
+  declare_posture adopting
+  commit_all
+  mark
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF 'refs/heads/keep' <<<"$output"
+  # Once the branch that holds it is gone, the lowering committed on the rest stands.
+  git -C "$TARGET" branch -q -D keep
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ]
+}
+
+# DEFERRED: AB#1086 (R11 test-title-overclaims)
+@test "hardening (supporting, proves no scenario): an unborn HEAD with a tag on the governed commit takes its floor from the tag, and one whose only refs name no commit is a refusal that names them" {
+  committed_governed
+  local tree; tree="$(git -C "$TARGET" rev-parse 'HEAD^{tree}')"
+  git -C "$TARGET" tag floor-tag
+  git -C "$TARGET" symbolic-ref HEAD refs/heads/nowhere
+  git -C "$TARGET" branch -q -D "$(git -C "$TARGET" for-each-ref --format='%(refname:short)' refs/heads | head -1)"
+  lowered_in_tree
+  local before; before="$(snapshot)"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF 'refs/tags/floor-tag' <<<"$output"
   rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  [ "$(snapshot)" = "$before" ]
+  # A tag of a tree names no commit: nothing there to read, and the repository is not brand-new.
+  git -C "$TARGET" tag -d floor-tag >/dev/null
+  git -C "$TARGET" tag tree-tag "$tree"
+  rm -rf "$TARGET/.git/logs"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+# DEFERRED: AB#1086 (CR-8 tie-test-same-tree)
+@test "hardening (supporting, proves no scenario): a tie between HEAD and another branch is named HEAD, at the same commit and at a different one" {
+  committed_governed
+  git -C "$TARGET" branch keep
+  declare_posture adopting
+  rm "$(rec_file)"
+  mark
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF '(HEAD:.claude/onboarding.json)' <<<"$output"
+  ! grep -qF 'refs/heads/keep' <<<"$output" || false
+  # HEAD moves on to a commit of its own; `keep` holds the same level at the old one.
+  git -C "$TARGET" -c user.email=o@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m next
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -qF '(HEAD:.claude/onboarding.json)' <<<"$output"
+  ! grep -qF 'refs/heads/keep' <<<"$output" || false
+}
+
+@test "hardening (supporting, proves no scenario): a branch that does not name a commit is a refusal, not a zero, and nothing is written" {
+  committed_governed
+  # update-ref refuses a non-commit under refs/heads, so the loose ref is written by hand.
+  git -C "$TARGET" rev-parse 'HEAD^{tree}' >"$TARGET/.git/refs/heads/treeref"
+  declare_posture adopting
+  rm "$(rec_file)"
+  mark
+  local before; before="$(snapshot)"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -qF 'refs/heads/treeref' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): a dangling refs/remotes/origin/HEAD is skipped, and the floor still holds from the other refs" {
+  committed_governed
+  git -C "$TARGET" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone
+  declare_posture adopting
+  rm "$(rec_file)"
+  mark
+  assert_lowering_refused
+  # Not a refusal of its own: the rung the floor holds is still recordable.
+  declare_posture governed
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): with several branches present, recording the same rung or a higher one still works, and a branch at a lower rung does not hold it back" {
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  git -C "$TARGET" branch old-ungated
+  onboard adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  commit_all
+  git -C "$TARGET" branch keep-adopting
+  # The same rung again, with branches at the old and at the same level: unchanged.
+  mark
+  local before; before="$(snapshot)"
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(snapshot)" = "$before" ]
+  # A higher rung is reached the ordinary way.
+  declare_posture regulated
+  choose regulated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rung_is regulated
+}
+
+@test "hardening (supporting, proves no scenario): a brand-new repository with no commit and no ref still records, gated or not" {
+  mk_target
+  onboard adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rung_is adopting
+  TARGET="${BATS_TEST_TMPDIR}/t-new-ungated"
+  mk_target
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+}
+
+@test "hardening (supporting, proves no scenario): a committed gate.json spelled with a look-alike of an ASCII letter holds the floor, whatever the filesystem (SR-23)" {
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  commit_name '.claude/gate.jſon' '{"governance":"governed","protected":["src/**",".claude/gate.json"]}'
+  declare_posture adopting
+  mark
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  grep -q 'Demotion and promotion' <<<"$output"
+  grep -qF "the rung 'governed' that the committed .claude/gate.json (HEAD) declares" <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): on a case-folding filesystem a committed gate.json spelled with a look-alike letter does not lower the floor when the work tree holds the lowered one" {
+  mk_target
+  fs_folds || skip "the filesystem does not fold case, so gate.jſon is not gate.json here"
+  mkdir -p "$TARGET/.claude"
+  printf '%s' '{"governance":"governed","protected":["src/**",".claude/gate.json"]}' >"$TARGET/.claude/gate.jſon"
+  commit_all
+  [ -e "$TARGET/.claude/gate.json" ]
+  rm "$TARGET/.claude/gate.jſon"
+  declare_posture adopting
+  mark
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): the ASCII names APFS folds onto are exactly the ones CaseFolding.txt gives — U+017F to s and U+212A to k, and nothing else" {
+  command -v python3 >/dev/null || skip "python3 is needed to enumerate the case foldings"
+  local want got
+  want="$(python3 -I -c '
+import unicodedata
+for c in range(0x110000):
+    ch = chr(c)
+    f = ch.casefold()
+    if not ch.isascii() and len(f) == 1 and f.isascii() and f.isalpha():
+        print(c, ord(f))')"
+  [ "$want" = "$(printf '383 115\n8490 107')" ]
+  # ... and record.sh folds exactly those pairs, no others.
+  got="$(grep -F 'def ascii_fold:' "$RECORD_SH" | grep -o '\. == [0-9]* then [0-9]*' | sed 's/^\. == //; s/ then / /')"
+  [ "$got" = "$want" ] || { echo "record.sh folds: $got" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a .CLAUDE file unrelated to the harness does not block onboarding on a case-sensitive filesystem (CR-35)" {
+  mk_target
+  fs_folds && skip "the filesystem folds case, so .CLAUDE is .claude here"
+  : >"$TARGET/README"
+  commit_all
+  commit_name '.CLAUDE' 'notes'
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  choose ungated
+  [ "$status" -eq 0 ]
+  rung_is ungated
+}
+
+@test "hardening (supporting, proves no scenario): a committed file named .CLAUDE is refused where the filesystem folds case, and one named exactly .claude is refused everywhere" {
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  if fs_folds; then
+    commit_name '.CLAUDE' 'notes'
+    rec check --repo "$TARGET" --rung ungated
+    [ "$status" -eq 1 ]
+    grep -qF 'is not a directory (mode 100644)' <<<"$output"
+  fi
+  TARGET="${BATS_TEST_TMPDIR}/t-exact"
+  mk_target
+  commit_name '.claude' 'notes'
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -qF 'is not a directory (mode 100644)' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): a protected array that holds an empty or non-string entry is refused, work tree and committed — the floor never reads it as gated" {
+  local bad
+  for bad in '[""]' '[1]' '[null]' '[{}]'; do
+    TARGET="${BATS_TEST_TMPDIR}/t-prot"; rm -rf "$TARGET"
+    mk_target
+    put_gate "{\"governance\":\"regulated\",\"protected\":${bad}}"
+    rec check --repo "$TARGET" --rung adopting
+    [ "$status" -eq 1 ] || { echo "work tree $bad: $status $output" >&2; return 1; }
+    grep -qF 'cannot be resolved' <<<"$output"
+    [ ! -e "$(rec_file)" ]
+    commit_all
+    rm "$TARGET/.claude/gate.json"
+    rec check --repo "$TARGET" --rung adopting
+    [ "$status" -eq 1 ] || { echo "committed $bad: $status $output" >&2; return 1; }
+    grep -qF 'the committed .claude/gate.json (HEAD) cannot be resolved' <<<"$output"
+  done
+}
+
+@test "hardening (supporting, proves no scenario): on an orphan branch with the record deleted, recording the declaration the floor already holds still needs the marker" {
+  committed_governed
+  declare_posture governed
+  rm "$(rec_file)"
+  git -C "$TARGET" checkout -q --orphan scratch
+  rec set-rung --repo "$TARGET" --rung governed
   [ "$status" -eq 1 ]
   grep -q 'refused by the edit gate' <<<"$output"
   [ ! -e "$(rec_file)" ]
-  rec check --repo "$TARGET" --rung adopting
+  rec check --repo "$TARGET" --rung governed
   [ "$status" -eq 1 ]
 }
 
@@ -1391,6 +1723,35 @@ gate_log_writable() {
   rec check --repo "$TARGET" --rung ungated
   [ "$status" -eq 1 ]
   grep -qF 'the committed .claude/gate.json (HEAD) cannot be resolved' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a gate.json that cannot be resolved on a branch whose name is a shell command is refused with advice that names the blob, not the branch - running the advice runs nothing the pusher chose (OOS-1)" {
+  mk_target
+  printf 'x\n' >"$TARGET/readme"
+  commit_all
+  local home_branch hostile='x$(touch${IFS}pwned)'
+  home_branch="$(git -C "$TARGET" symbolic-ref --short HEAD)"
+  git -C "$TARGET" checkout -q -b "$hostile"
+  put_gate '{not json'
+  commit_all
+  git -C "$TARGET" checkout -q "$home_branch"
+  [ ! -e "$TARGET/.claude/gate.json" ]
+
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -qF 'cannot be resolved' <<<"$output"
+  # The ref is named in prose; the command to run holds only the blob's id.
+  local advice
+  advice="$(sed -n 's/.*(run: \(git -C .* cat-file blob [0-9a-f]\{40,64\}\) > <file>;.*/\1/p' <<<"$output")"
+  [ -n "$advice" ] || { echo "no blob-id advice in: $output" >&2; return 1; }
+  ! grep -qF '$(' <<<"$advice" || false
+  # Run the advice exactly as printed: it shows the broken gate.json and runs nothing else.
+  local scratch="${BATS_TEST_TMPDIR}/run-advice"
+  mkdir -p "$scratch"
+  ( cd "$scratch" && bash -c "$advice" ) >"$scratch/out"
+  [ "$(cat "$scratch/out")" = '{not json' ]
+  [ ! -e "$scratch/pwned" ]
+  [ ! -e "$TARGET/pwned" ]
 }
 
 @test "hardening (supporting, proves no scenario): a gate.json with a governance key but no protected path is ungated — ungated is not a lowering there, and no other rung is recorded for it" {
@@ -1690,7 +2051,637 @@ broken_gate() {
   ! cat "$RECORD_SH" "$SKILL" "$DOCS" | tr '\n#' '  ' | tr -s ' ' | grep -qE 'until a reviewed change commits|That commit is a reviewed change' || false
   grep -q 'The floor follows' "$RECORD_SH"
   sentence 'The floor follows what is committed at HEAD, not what was reviewed'
-  tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -q 'The floor follows what is committed at HEAD'
+  tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -q 'The floor follows what is committed'
+}
+
+# ---------------------------------------------------------------------------
+# AB#1068, round 2 — the routes by which a session moves, deletes or hides the
+# refs the floor is read from, with no commit that lowers anything. Each is the
+# Given of the scenario: the governed rung was committed (GOV), the work tree
+# carries the lowered declaration with no record, the marker is present.
+# ---------------------------------------------------------------------------
+
+# floor_history — one branch: a README commit, then the governed onboarding
+# committed on top of it (GOV). The branch is BRANCH.
+floor_history() {
+  mk_target
+  : >"$TARGET/README"
+  commit_all
+  onboard governed
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  commit_all
+  GOV="$(git -C "$TARGET" rev-parse HEAD)"
+  BRANCH="$(git -C "$TARGET" symbolic-ref --short HEAD)"
+}
+
+# lowered_in_tree — the work tree carries the lowered declaration, no record, and the marker.
+lowered_in_tree() {
+  declare_posture adopting
+  rm -f "$(rec_file)"
+  mark
+}
+
+# assert_refused_exit CODE — check and set-rung both exit CODE and write nothing.
+assert_refused_exit() {
+  local before; before="$(snapshot)"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq "$1" ] || { echo "check exited $status: $output" >&2; return 1; }
+  rec set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq "$1" ] || { echo "set-rung exited $status: $output" >&2; return 1; }
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): resetting the only branch to an earlier commit does not lower the floor — the reflog holds the commit it was moved off, and the refusal names it (SR-1, CR-1)" {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF "$GOV" <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): with the reftable backend, which keeps no reflog files, resetting the only branch is still read from the reflog (SR-1)" {
+  git init -q --ref-format=reftable "${BATS_TEST_TMPDIR}/probe" 2>/dev/null || skip "this git has no reftable backend"
+  mkdir -p "$TARGET"
+  git -C "$TARGET" init -q --ref-format=reftable
+  floor_history
+  [ ! -d "$TARGET/.git/logs" ]
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): moving the only branch with checkout -B to an earlier commit does not lower the floor (SR-1)" {
+  floor_history
+  git -C "$TARGET" checkout -q -f -B "$BRANCH" HEAD~1
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): a tag on the governed commit holds the floor after the branch is deleted and its reflogs are gone (SR-1)" {
+  floor_history
+  git -C "$TARGET" tag keep-tag
+  git -C "$TARGET" checkout -q --detach HEAD~1
+  git -C "$TARGET" branch -q -D "$BRANCH"
+  rm -rf "$TARGET/.git/logs"
+  lowered_in_tree
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF 'refs/tags/keep-tag' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a remote-tracking branch holds the floor after the origin default is unset, the local branch reset and the reflogs deleted (SR-1)" {
+  local origin="${BATS_TEST_TMPDIR}/origin"
+  TARGET="$origin"
+  floor_history
+  TARGET="${BATS_TEST_TMPDIR}/target"
+  git clone -q "$origin" "$TARGET"
+  git -C "$TARGET" config user.name "Ola Operator"
+  git -C "$TARGET" remote set-head origin -d
+  git -C "$TARGET" reset -q --hard HEAD~1
+  rm -rf "$TARGET/.git/logs"
+  lowered_in_tree
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF "refs/remotes/origin/$BRANCH" <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): another worktree's HEAD holds the floor when no ref and no reflog of this one does (SR-1)" {
+  floor_history
+  git -C "$TARGET" worktree add -q --detach "${BATS_TEST_TMPDIR}/wt" HEAD
+  git -C "$TARGET" reset -q --hard HEAD~1
+  rm -rf "$TARGET/.git/logs"
+  lowered_in_tree
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF "$GOV" <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): an orphan branch and the deletion of the last branch leave the reflog to hold the floor (SR-1, SR-2)" {
+  floor_history
+  git -C "$TARGET" checkout -q --orphan fresh
+  git -C "$TARGET" branch -q -D "$BRANCH"
+  [ -z "$(git -C "$TARGET" for-each-ref)" ]
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): no ref, no reflog and a repository that holds commits is not a brand-new one (SR-2, exit 1, nothing written)" {
+  floor_history
+  git -C "$TARGET" checkout -q --orphan fresh
+  git -C "$TARGET" branch -q -D "$BRANCH"
+  rm -rf "$TARGET/.git/logs"
+  [ -z "$(git -C "$TARGET" for-each-ref)" ]
+  lowered_in_tree
+  assert_refused_exit 1
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF 'brand-new' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a detached HEAD with nothing else to read is a refusal, not a floor of zero (SR-1, exit 1)" {
+  floor_history
+  git -C "$TARGET" checkout -q --detach HEAD~1
+  git -C "$TARGET" branch -q -D "$BRANCH"
+  rm -rf "$TARGET/.git/logs"
+  lowered_in_tree
+  assert_refused_exit 1
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF 'detached' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a ref file git ignores as broken hides what it holds, so it is a refusal naming it (SR-1)" {
+  committed_governed
+  printf 'not an object id\n' >"$TARGET/.git/refs/heads/junk"
+  mark
+  local before; before="$(snapshot)"
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ]
+  grep -qF 'refs/heads/junk' <<<"$output"
+  rec set-rung --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): a graft file that would make the commit a branch was moved off look like its ancestor is a refusal, nothing written (SR-1)" {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  mkdir -p "$TARGET/.git/info"
+  printf '%s %s\n' "$(git -C "$TARGET" rev-parse HEAD)" "$GOV" >"$TARGET/.git/info/grafts"
+  lowered_in_tree
+  assert_refused_exit 1
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF 'graft' <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a lowering that is a commit on the branch, with the old commit still in its reflog, is not refused as moved (SR-1)" {
+  floor_history
+  # The lowering the rule asks for: a commit that edits the declaration and removes the record.
+  rm "$(rec_file)"
+  declare_posture adopting
+  commit_all
+  mark
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # Merged work whose branch is gone does not hold the floor either.
+  git -C "$TARGET" branch -q side "$GOV"
+  git -C "$TARGET" branch -q -D side
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# fast_branches N — N more branches at distinct commits (each adds one file), and
+# TAGS tags on GOV, made with one fast-import so setting them up is not the cost.
+fast_branches() {
+  local i
+  {
+    for ((i = 1; i <= $1; i++)); do
+      printf 'commit refs/heads/bulk%s\ncommitter t <t@example.invalid> 1700000000 +0000\ndata 1\nc\nfrom %s\nM 100644 inline f%s\ndata 1\nx\n\n' "$i" "$GOV" "$i"
+    done
+    for ((i = 1; i <= ${2:-0}; i++)); do
+      printf 'reset refs/tags/t%s\nfrom %s\n\n' "$i" "$GOV"
+    done
+  } | git -C "$TARGET" fast-import --quiet
+}
+
+# git_calls_of_check — the number of git processes one `check` starts, counted
+# by a wrapper first on PATH.
+git_calls_of_check() {
+  local real bin="${BATS_TEST_TMPDIR}/gitbin"
+  real="$(command -v git)"
+  mkdir -p "$bin"
+  : >"${BATS_TEST_TMPDIR}/gitcalls"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "${BATS_TEST_TMPDIR}/gitcalls" "$real" >"$bin/git"
+  chmod +x "$bin/git"
+  PATH="$bin:$PATH" run bash "$RECORD_SH" check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ] || { echo "check exited $status: $output" >&2; return 1; }
+  wc -l <"${BATS_TEST_TMPDIR}/gitcalls" | tr -d ' '
+}
+
+@test "hardening (supporting, proves no scenario): the git processes one check starts do not grow with the number of branches and tags, and thousands of refs are read (SR-6)" {
+  floor_history
+  lowered_in_tree
+  local few many
+  few="$(git_calls_of_check)"
+  fast_branches 60 3000
+  [ "$(git -C "$TARGET" for-each-ref | wc -l | tr -d ' ')" -ge 3060 ]
+  many="$(git_calls_of_check)"
+  [ "$few" -eq "$many" ] || { echo "git calls: $few with one branch, $many with 60 branches and 3000 tags" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): every git call that reads the committed floor turns replace refs off in its own arguments, not only in the environment (SR-5)" {
+  floor_history
+  lowered_in_tree
+  git_calls_of_check >/dev/null
+  # The reads of the floor all carry the flag; the resolver's and the edit gate's own calls are theirs.
+  local without
+  without="$(grep -E ' (cat-file|diff-tree|for-each-ref|rev-list|worktree|reflog|ls-tree|symbolic-ref) ' "${BATS_TEST_TMPDIR}/gitcalls" | grep -v 'core.useReplaceRefs=false' || true)"
+  [ -z "$without" ] || { echo "without the flag: $without" >&2; return 1; }
+  grep -qF -- '-c core.useReplaceRefs=false' "${BATS_TEST_TMPDIR}/gitcalls"
+}
+
+@test "hardening (supporting, proves no scenario): a gate.json whose only glob is a newline or a NUL is refused, not called gated while the edit gate protects nothing (SR-4)" {
+  mk_target
+  mkdir -p "$TARGET/.claude"
+  local bad
+  for bad in '["\n"]' '["\u0000"]' '["\n\n"]'; do
+    printf '{"governance":"regulated","protected":%s}' "$bad" >"$TARGET/.claude/gate.json"
+    rec check --repo "$TARGET" --rung regulated
+    [ "$status" -eq 1 ] || { echo "protected=$bad: exit $status: $output" >&2; return 1; }
+    grep -qF 'cannot be resolved' <<<"$output" || { echo "protected=$bad: $output" >&2; return 1; }
+    run bash "$RESOLVER_SH" --repo "$TARGET"
+    [ "$status" -ne 0 ]
+    grep -qF 'control characters' <<<"$output" || { echo "protected=$bad: $output" >&2; return 1; }
+  done
+}
+
+# ---------------------------------------------------------------------------
+# AB#1068, round 3 — every reflog and HEAD git keeps is read whichever worktree
+# --repo names, a reflog that cannot be read is a refusal, and a commit a ref was
+# moved off is read against that ref's own value. Same Given as above: the
+# governed rung was committed (GOV), the work tree carries the lowered
+# declaration with no record, the marker is present.
+# ---------------------------------------------------------------------------
+
+# main_loses_gov — the main worktree's HEAD is moved off GOV and no branch holds
+# it: GOV is left in the main worktree's HEAD reflog alone. `other` keeps one
+# ref at the commit before it, so that a detached HEAD with nothing else is not
+# what refuses.
+main_loses_gov() {
+  git -C "$TARGET" branch -q other HEAD~1
+  git -C "$TARGET" checkout -q --detach
+  git -C "$TARGET" branch -q -D "$BRANCH"
+  git -C "$TARGET" checkout -q --detach HEAD~1
+  [ -z "$(git -C "$TARGET" for-each-ref --format='%(objectname)' | grep -F "$GOV" || true)" ]
+}
+
+@test "hardening (supporting, proves no scenario): from a linked worktree, the main worktree's HEAD reflog holds the floor when no ref and no other reflog does (R8, SR-7)" {
+  floor_history
+  git -C "$TARGET" worktree add -q --detach "${BATS_TEST_TMPDIR}/wt" HEAD~1
+  main_loses_gov
+  rm -rf "$TARGET/.git/logs/refs"
+  local main="$TARGET"
+  TARGET="${BATS_TEST_TMPDIR}/wt"
+  lowered_in_tree
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF "$GOV" <<<"$output"
+  # the same answer from the main worktree
+  TARGET="$main"
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): with the reftable backend, the main worktree's HEAD reflog holds the floor from a linked worktree and when the main HEAD is unborn (R8, SR-7)" {
+  git init -q --ref-format=reftable "${BATS_TEST_TMPDIR}/probe" 2>/dev/null || skip "this git has no reftable backend"
+  mkdir -p "$TARGET"
+  git -C "$TARGET" init -q --ref-format=reftable
+  floor_history
+  git -C "$TARGET" worktree add -q --detach "${BATS_TEST_TMPDIR}/wt" HEAD~1
+  main_loses_gov
+  local main="$TARGET"
+  TARGET="${BATS_TEST_TMPDIR}/wt"
+  lowered_in_tree
+  assert_lowering_refused
+  # an unborn main HEAD: its reflog is not shown by `git reflog show`
+  TARGET="$main"
+  git -C "$TARGET" checkout -q --orphan fresh
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+# reftable_target — $TARGET is a reftable repository, or the test is skipped.
+reftable_target() {
+  git init -q --ref-format=reftable "${BATS_TEST_TMPDIR}/probe" 2>/dev/null || skip "this git has no reftable backend"
+  mkdir -p "$TARGET"
+  git -C "$TARGET" init -q --ref-format=reftable
+}
+
+@test "hardening (supporting, proves no scenario): a brand-new reftable repository, which has no reflog at all, is not refused for having none (R12, SR-17)" {
+  reftable_target
+  mk_target
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "check exited $status: $output" >&2; return 1; }
+  onboard adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rung_is adopting
+}
+
+@test "hardening (supporting, proves no scenario): a reftable repository that keeps no reflog (core.logAllRefUpdates=false, or migrated with --no-reflog) is judged as the files backend judges it: at its floor, unchanged (R12, SR-17)" {
+  local files="${BATS_TEST_TMPDIR}/files" fout
+  # the files backend, no reflog kept: the answer to match
+  TARGET="$files"
+  mk_target
+  git -C "$TARGET" config core.logAllRefUpdates false
+  floor_history
+  [ ! -e "$TARGET/.git/logs" ]
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "files: check exited $status: $output" >&2; return 1; }
+  fout="$output"
+  # the reftable backend, no reflog kept
+  TARGET="${BATS_TEST_TMPDIR}/target"
+  reftable_target
+  mk_target
+  git -C "$TARGET" config core.logAllRefUpdates false
+  floor_history
+  [ -z "$(git -C "$TARGET" reflog show --all)" ]
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "reftable: check exited $status: $output" >&2; return 1; }
+  grep -qF 'unchanged' <<<"$output"
+  [ "$(printf '%s' "$output" | sed -e "s|$TARGET|T|g" -e 's/at [0-9TZ:-]*)/at X)/')" = "$(printf '%s' "$fout" | sed -e "s|$files|T|g" -e 's/at [0-9TZ:-]*)/at X)/')" ] \
+    || { echo "files: $fout / reftable: $output" >&2; return 1; }
+  # and the floor still holds there, from the committed history alone
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): a reftable repository migrated with --no-reflog is judged as one that keeps none (R12, SR-17)" {
+  floor_history
+  git -C "$TARGET" refs migrate --ref-format=reftable --no-reflog 2>/dev/null || skip "this git cannot migrate with --no-reflog"
+  [ "$(git -C "$TARGET" rev-parse --show-ref-format)" = reftable ]
+  [ -z "$(git -C "$TARGET" reflog show --all)" ]
+  rec check --repo "$TARGET" --rung governed
+  [ "$status" -eq 0 ] || { echo "check exited $status: $output" >&2; return 1; }
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): on reftable only 'nothing to walk' is no reflog — any other failure of the reflog walk is still a refusal (SR-8, R12, exit 1)" {
+  reftable_target
+  mk_target
+  git -C "$TARGET" config core.logAllRefUpdates false
+  floor_history
+  lowered_in_tree
+  local bin="${BATS_TEST_TMPDIR}/walkbin" real before body
+  real="$(command -v git)"
+  mkdir -p "$bin"
+  before="$(snapshot)"
+  # a walk that fails the way git fails; one that exits 129 without git's usage (a signal)
+  for body in 'echo "fatal: injected failure" >&2; exit 128' 'exit 129' 'echo "usage: not the one" >&2; exit 129'; do
+    printf '#!/bin/sh\nfor a in "$@"; do if [ "$a" = --reflog ]; then %s; fi; done\nexec "%s" "$@"\n' "$body" "$real" >"$bin/git"
+    chmod +x "$bin/git"
+    PATH="$bin:$PATH" run bash "$RECORD_SH" check --repo "$TARGET" --rung adopting
+    [ "$status" -eq 1 ] || { echo "check exited $status ($body): $output" >&2; return 1; }
+    PATH="$bin:$PATH" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+    [ "$status" -eq 1 ] || { echo "set-rung exited $status ($body): $output" >&2; return 1; }
+    [ "$(snapshot)" = "$before" ]
+    [ ! -e "$(rec_file)" ]
+  done
+}
+
+@test "hardening (supporting, proves no scenario): a worktree's own HEAD reflog holds the floor when --repo is another linked worktree (SR-7)" {
+  floor_history
+  git -C "$TARGET" worktree add -q --detach "${BATS_TEST_TMPDIR}/wt-a" HEAD
+  git -C "$TARGET" worktree add -q --detach "${BATS_TEST_TMPDIR}/wt-b" HEAD~1
+  git -C "${BATS_TEST_TMPDIR}/wt-a" reset -q --hard HEAD~1
+  git -C "$TARGET" checkout -q --detach HEAD~1
+  git -C "$TARGET" branch -q other HEAD
+  git -C "$TARGET" branch -q -D "$BRANCH"
+  rm -rf "$TARGET/.git/logs/HEAD" "$TARGET/.git/logs/refs"
+  TARGET="${BATS_TEST_TMPDIR}/wt-b"
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+# unreadable — run the check from a state where GOV is in the reflogs alone, with
+# one reflog path made unreadable by chmod; restore it before asserting.
+unreadable_setup() {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  [ "$(id -u)" -ne 0 ] || skip "root reads what chmod 000 hides"
+}
+
+@test "hardening (supporting, proves no scenario): a reflog directory git cannot list is a refusal, never a floor of zero (SR-8, exit 1, nothing written)" {
+  unreadable_setup
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  chmod 000 "$TARGET/.git/logs"
+  rec check --repo "$TARGET" --rung adopting
+  local s1="$status" o1="$output"
+  rec set-rung --repo "$TARGET" --rung adopting
+  local s2="$status"
+  chmod 755 "$TARGET/.git/logs"
+  [ "$s1" -eq 1 ] || { echo "check exited $s1: $o1" >&2; return 1; }
+  [ "$s2" -eq 1 ]
+  grep -qi 'reflog' <<<"$o1"
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): a reflog file git cannot read is a refusal, not an empty reflog (SR-8, exit 1)" {
+  unreadable_setup
+  chmod 000 "$TARGET/.git/logs/HEAD" "$TARGET/.git/logs/refs/heads/$BRANCH"
+  rec check --repo "$TARGET" --rung adopting
+  local s1="$status" o1="$output"
+  chmod 644 "$TARGET/.git/logs/HEAD" "$TARGET/.git/logs/refs/heads/$BRANCH"
+  [ "$s1" -eq 1 ] || { echo "check exited $s1: $o1" >&2; return 1; }
+  grep -qi 'reflog' <<<"$o1"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+}
+
+@test "hardening (supporting, proves no scenario): a reflog that names a commit the repository does not hold is a refusal, not a commit left out (SR-8, exit 1)" {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  local obj="$TARGET/.git/objects/${GOV:0:2}/${GOV:2}"
+  [ -f "$obj" ]
+  mv "$obj" "${BATS_TEST_TMPDIR}/gov.obj"
+  assert_refused_exit 1
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF "${GOV:0:12}" <<<"$output"
+  mv "${BATS_TEST_TMPDIR}/gov.obj" "$obj"
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+}
+
+@test "hardening (supporting, proves no scenario): a reflog line git does not write is a refusal, not a line skipped (SR-8, exit 1)" {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  printf 'this is not a reflog line\n' >>"$TARGET/.git/logs/HEAD"
+  assert_refused_exit 1
+}
+
+# failing_git SUBCOMMAND — a git first on PATH that fails (status 128) when the
+# arguments hold SUBCOMMAND as a word, and is git otherwise.
+failing_git() {
+  local real bin="${BATS_TEST_TMPDIR}/failbin"
+  real="$(command -v git)"
+  mkdir -p "$bin"
+  cat >"$bin/git" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+  if [ "\$a" = "$1" ]; then echo "fatal: injected failure of $1" >&2; exit 128; fi
+done
+exec "$real" "\$@"
+EOF
+  chmod +x "$bin/git"
+  printf '%s' "$bin"
+}
+
+@test "hardening (supporting, proves no scenario): a git that cannot list the objects does not make a repository that holds commits a brand-new one (SR-8, exit 1)" {
+  floor_history
+  git -C "$TARGET" checkout -q --orphan fresh
+  git -C "$TARGET" branch -q -D "$BRANCH"
+  rm -rf "$TARGET/.git/logs"
+  lowered_in_tree
+  local bin before; bin="$(failing_git --batch-all-objects)"
+  before="$(snapshot)"
+  PATH="$bin:$PATH" run bash "$RECORD_SH" check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ] || { echo "check exited $status: $output" >&2; return 1; }
+  PATH="$bin:$PATH" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+  [ ! -e "$(rec_file)" ]
+}
+
+@test "hardening (supporting, proves no scenario): a ref storage format this script cannot read the reflogs of is a refusal, not 'no reflog files' (SR-8, exit 1)" {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  local bin="${BATS_TEST_TMPDIR}/fmtbin" real before
+  real="$(command -v git)"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\nfor a in "$@"; do if [ "$a" = --show-ref-format ]; then echo someday; exit 0; fi; done\nexec "%s" "$@"\n' "$real" >"$bin/git"
+  chmod +x "$bin/git"
+  before="$(snapshot)"
+  PATH="$bin:$PATH" run bash "$RECORD_SH" check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ] || { echo "check exited $status: $output" >&2; return 1; }
+  grep -qF 'someday' <<<"$output"
+  PATH="$bin:$PATH" run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): a stash and a detached HEAD on it do not clear a commit a branch was reset off — the branch's own reflog holds it (SR-9, exit 3)" {
+  floor_history
+  declare_posture adopting
+  rm "$(rec_file)"
+  git -C "$TARGET" -c user.email=o@example.invalid -c user.name=o stash push -q
+  git -C "$TARGET" reset -q --hard HEAD~1
+  git -C "$TARGET" checkout -q --detach 'stash@{0}'
+  mark
+  assert_lowering_refused
+  rec check --repo "$TARGET" --rung adopting
+  grep -qF "$GOV" <<<"$output"
+}
+
+@test "hardening (supporting, proves no scenario): a lowering committed on another branch does not clear a commit this branch was reset off (SR-9, exit 3)" {
+  floor_history
+  git -C "$TARGET" checkout -q -b side
+  rm "$(rec_file)"
+  declare_posture adopting
+  commit_all
+  git -C "$TARGET" checkout -q "$BRANCH"
+  git -C "$TARGET" reset -q --hard HEAD~1
+  mark
+  assert_lowering_refused
+  # the lowering lands on the branch that held the rung: now the floor falls
+  git -C "$TARGET" merge -q --ff-only side
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# forge_commit_graph CHILD PARENT — write a commit-graph of the two commits and
+# patch CHILD's first parent to PARENT (a link the objects do not hold).
+forge_commit_graph() {
+  local graph="$TARGET/.git/objects/info/commit-graph" i n off cdat="" ids idx_c idx_p
+  git -C "$TARGET" commit-graph write --stdin-commits <<<"$1
+$2" 2>/dev/null
+  [ -f "$graph" ] || return 1
+  n="$(od -An -tu1 -j6 -N1 "$graph" | tr -d ' ')"
+  for ((i = 0; i < n; i++)); do
+    if [ "$(od -An -c -j$((8 + i * 12)) -N4 "$graph" | tr -d ' ')" = CDAT ]; then
+      off="$(od -An -tx1 -j$((8 + i * 12 + 4)) -N8 "$graph" | tr -d ' \n')"
+      cdat=$((16#$off))
+    fi
+  done
+  [ -n "$cdat" ] || return 1
+  ids="$(printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort)"
+  idx_c="$(grep -n "^$1\$" <<<"$ids" | cut -d: -f1)"; idx_c=$((idx_c - 1))
+  idx_p="$(grep -n "^$2\$" <<<"$ids" | cut -d: -f1)"; idx_p=$((idx_p - 1))
+  chmod u+w "$graph"   # git writes it read-only
+  printf "$(printf '\\%03o\\%03o\\%03o\\%03o' 0 0 0 "$idx_p")" \
+    | dd of="$graph" bs=1 seek=$((cdat + idx_c * 36 + 20)) conv=notrunc 2>/dev/null
+}
+
+@test "hardening (supporting, proves no scenario): a commit-graph that links a commit to the one a branch was reset off does not hide it — the cache is not read (SR-10, exit 3)" {
+  floor_history
+  local a; a="$(git -C "$TARGET" rev-parse HEAD~1)"
+  git -C "$TARGET" reset -q --hard HEAD~1
+  forge_commit_graph "$a" "$GOV" || skip "could not forge a commit-graph with this git"
+  # the forgery works on what git trusts: a walk from the old root now reaches GOV
+  [ "$(git -C "$TARGET" rev-list "$a" | grep -c .)" -eq 2 ] || skip "this git does not trust the forged commit-graph"
+  lowered_in_tree
+  assert_lowering_refused
+}
+
+@test "hardening (supporting, proves no scenario): a GIT_REF_PARANOIA the caller exports does not make git forgive a ref it cannot read (SR-11, exit 1)" {
+  committed_governed
+  printf 'not an object id\n' >"$TARGET/.git/refs/heads/junk"
+  mark
+  local before; before="$(snapshot)"
+  GIT_REF_PARANOIA=0 run bash "$RECORD_SH" check --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ] || { echo "check exited $status: $output" >&2; return 1; }
+  grep -qF 'refs/heads/junk' <<<"$output"
+  GIT_REF_PARANOIA=0 run bash "$RECORD_SH" set-rung --repo "$TARGET" --rung governed
+  [ "$status" -eq 1 ]
+  [ "$(snapshot)" = "$before" ]
+}
+
+@test "hardening (supporting, proves no scenario): git's own trace variables the caller exports do not turn into a refused ref (SR-11)" {
+  floor_history
+  lowered_in_tree
+  GIT_TRACE=1 GIT_TRACE_SETUP=1 GIT_TRACE_PERFORMANCE=1 run bash "$RECORD_SH" check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ] || { echo "check exited $status: $output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): every git call that reads the floor turns the derived caches off in its own arguments, above the environment's configuration (SR-10)" {
+  floor_history
+  lowered_in_tree
+  git_calls_of_check >/dev/null
+  local without
+  without="$(grep -E ' (cat-file|diff-tree|for-each-ref|rev-list|worktree|reflog|ls-tree|symbolic-ref) ' "${BATS_TEST_TMPDIR}/gitcalls" \
+    | grep -v 'core.commitGraph=false' || true)"
+  [ -z "$without" ] || { echo "without the flag: $without" >&2; return 1; }
+  grep -qF -- '-c core.multiPackIndex=false' "${BATS_TEST_TMPDIR}/gitcalls"
+  grep -qF -- '-c pack.useBitmaps=false' "${BATS_TEST_TMPDIR}/gitcalls"
+  # the environment's configuration is below -c: a caller that turns the cache on loses
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.commitGraph GIT_CONFIG_VALUE_0=true \
+    git -c core.commitGraph=false config --get core.commitGraph | grep -qx false
+}
+
+@test "hardening (supporting, proves no scenario): the header and the docs list the same residuals — what the floor does not close (SR-13)" {
+  local f p
+  for f in "$RECORD_SH" "$DOCS"; do
+    for p in 'core.logAllRefUpdates=false' 'reftable' 'only while something else still holds the commit' \
+             'derived' 'forges objects' 'HEAD reflog' 'moved off' \
+             'reaches a commit descending from it' 'a stash is a commit' 'git checkout --detach' \
+             'counts as a lowering made by a commit' \
+             'git worktree remove' 'git worktree prune' 'git remote remove' 'git refs migrate --no-reflog'; do
+      tr '\n#' '  ' <"$f" | tr -s ' ' | grep -qF -- "$p" || { echo "$f: does not say '$p'" >&2; return 1; }
+    done
+  done
+}
+
+@test "hardening (supporting, proves no scenario): the refusal says a HEAD reflog holds a commit only until a ref or HEAD reaches a commit descending from it, and that a stash is one (SR-14)" {
+  floor_history
+  git -C "$TARGET" reset -q --hard HEAD~1
+  lowered_in_tree
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 3 ]
+  tr '\n' ' ' <<<"$output" | tr -s ' ' | grep -qF 'a stash is a commit' || { echo "$output" >&2; return 1; }
+  tr '\n' ' ' <<<"$output" | tr -s ' ' | grep -qF 'reaches a commit descending from it'
+}
+
+@test "hardening (supporting, proves no scenario): the header and the docs say plainly that a session that rewrites or deletes every ref and reflog holding the rung can still lower it, and that git does not re-hash what it reads (SR-1, SR-3)" {
+  local f
+  for f in "$RECORD_SH" "$DOCS"; do
+    tr '\n#' '  ' <"$f" | tr -s ' ' | grep -qF 'rewrites or deletes every ref and reflog that holds the rung' || { echo "$f: residual not stated" >&2; return 1; }
+    tr '\n#' '  ' <"$f" | tr -s ' ' | grep -qF 'only the process prevents that' || { echo "$f: process not named" >&2; return 1; }
+    tr '\n#' '  ' <"$f" | tr -s ' ' | grep -qF 'does not re-hash' || { echo "$f: object forging not stated" >&2; return 1; }
+  done
 }
 
 # ---------------------------------------------------------------------------

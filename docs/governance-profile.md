@@ -110,6 +110,14 @@ message, in `--validate` as well as in resolution:
   this resolver reads.
 - **More than one top-level JSON value.** `{…} {…}` is a valid jq stream; only
   the last would be read.
+- **A `protected` array that holds anything but non-empty strings.** `[""]`,
+  `[1]`, `[null]` and `[{}]` are a non-empty array, so a resolver that counted
+  elements would call the repo gated, while the edit gate protects only through
+  non-empty string globs and finds none. The two must read a file alike, so the
+  file is refused. "Gated" means at least one glob, as the edit gate reads it.
+  The edit gate reads the globs a line at a time and drops the empty ones, so a
+  glob holding a control character (U+0000 to U+001F — a string of newlines
+  is no glob to it) is refused as well.
 - **An empty or whitespace-only file.** It holds no JSON value at all, and a
   shape probe over no input succeeds vacuously.
 - **A top-level value that is not a JSON object**, and a path that exists but is
@@ -187,23 +195,114 @@ bash scripts/onboard/record.sh validate --repo <target>                # shape o
 It reads the rung vocabulary from the resolver (`--with-vocabulary`) rather
 than keeping its own list, and it refuses:
 
-- a rung **lower than the floor** (exit 3). The floor is the highest of four
-  levels: the recorded rung and what the target's `gate.json` enforces, each
-  read in the work tree *and* as committed at HEAD. A `gate.json` enforces its
+- a rung **lower than the floor** (exit 3). The floor is the highest level of
+  the recorded rung and of what the target's `gate.json` enforces, each read in
+  the work tree *and* as committed. "Committed" is read from every place the
+  rung can still be found, not from HEAD alone: HEAD; every ref (local branches,
+  remote-tracking branches, tags — anything under `refs/` except `refs/stash`,
+  `refs/notes` and `refs/replace`); the HEAD of every other worktree; and every
+  commit a ref or HEAD was **moved off**, read from the reflogs: every reflog
+  git keeps is read — the main worktree's HEAD reflog, every linked worktree's,
+  and every ref's — whichever worktree `--repo` names, so the answer from a
+  linked worktree is the answer from the main one. A `gate.json` enforces its
   explicit `governance` profile when it declares protected paths, the
   resolver's most-governed default when it declares protected paths but no
   profile, and `ungated` (R0) when it declares no protected path — the edit
   gate is then off, whatever the key says. The committed versions are judged by
-  the same validators as the working ones; one that does not validate, or a
-  HEAD git cannot read, is a refusal (exit 1), never a zero. So an uncommitted
+  the same validators as the working ones; one that does not validate, a ref git
+  ignores as broken or one that names an object it does not hold, a graft file
+  (`info/grafts`, which rewrites parent links whatever the replace-ref setting),
+  or a HEAD git cannot read, is a refusal (exit 1), never a zero. So an uncommitted
   deletion or lowering of either file lowers nothing until a lowering is
-  committed. The floor follows what is committed at HEAD — whoever committed
-  it, on whatever branch is checked out; that a lowering is committed only
-  through a reviewed work item is the process's rule, which `record.sh` cannot
-  see. The floor is decided before anything else, so a record that fell
-  behind a later promotion cannot be used to re-declare the lower rung (the
-  refusal says the record is stale). Choosing the recorded rung again, at or
-  above the floor, rewrites nothing;
+  committed. The floor follows what is committed — whoever committed it, on
+  whichever refs hold it; whether a commit was reviewed is the process's
+  concern, which `record.sh` cannot see. Moving HEAD does not lower it, and
+  neither do these: an orphan or unborn branch, a detached HEAD on a commit from
+  before onboarding, `git reset --hard` or `git checkout -B` to an earlier
+  commit, deleting a branch (only while something else still holds the commit —
+  another ref, or a HEAD reflog that no ref and no HEAD has since moved past: a
+  HEAD reflog holds a commit only until some ref or a HEAD, in any worktree,
+  reaches a commit descending from it, and deleting a branch deletes its own
+  reflog; a stash is a commit, so `git stash`, `git checkout --detach` on the
+  stash and deleting the branch lets the floor fall, and that counts as a
+  lowering made by a commit), unsetting `origin/HEAD`, and a replace ref (`git
+  replace`, which every git call here ignores, in its arguments as well as its
+  environment). The refusal names the ref that set the floor, or the commit when
+  no ref holds it. A commit a ref was only moved *forward* from is not "moved
+  off": it is an ancestor of what the ref names now, and what is committed since
+  is what counts — a lowering made by a commit. "Moved off" is a rule per ref:
+  a commit named in a ref's own reflog counts unless it is that ref's current
+  value or an ancestor of it — whatever else reaches it. A stash, a detached
+  HEAD on a stash, or a lowering committed on another branch does not clear a
+  commit a branch was reset off; only what is committed on that branch does. A
+  worktree's HEAD reflog is read against all the tips, since a HEAD is wherever
+  its worktree stood: a commit counts there unless some ref or worktree HEAD
+  reaches it. A commit that was moved off for
+  an innocent reason (a rebased or amended branch, a force-pushed remote branch,
+  a deleted side branch) stays in the reflog for as long as git keeps it, and
+  holds the floor meanwhile; the refusal names it, and clearing it is the
+  Operator's act under the same work item, never a change this script makes. The
+  floor falls only once the lowering is a commit on every ref that held the
+  higher rung — a branch that still holds it is the one to merge or delete. A
+  reflog that cannot be read is a refusal (exit 1), never "nothing there": a
+  reflog directory or file git cannot open, a line that is not `<old> <new> …`,
+  an object a reflog names that the repository does not hold, a word git says
+  about a reflog, or a question git fails to answer. An unborn HEAD is a repository
+  with nothing committed only when it has no ref, no HEAD reflog and no commit
+  object at all (a brand-new one); with any of them, and nothing to read the
+  floor from, it is a refusal (exit 1), and so is a detached HEAD that is all
+  there is to read.
+  **What this does not close.** A session that rewrites or deletes every ref and
+  reflog that holds the rung (`git update-ref -d`, `git reflog expire
+  --expire=now --all`, `git gc --prune=now`, `core.logAllRefUpdates=false` from
+  the start, which keeps no reflog to read), that deletes a branch while nothing
+  else still holds the commit (another ref, or a HEAD reflog that no ref and no
+  HEAD has since moved past: a HEAD reflog holds a commit only until some ref or
+  a HEAD, in any worktree, reaches a commit descending from it, and the
+  branch's own reflog goes with the branch; a stash is a commit, so `git
+  stash`, `git checkout --detach` on the stash and deleting the branch lets the
+  floor fall, and that counts as a lowering made by a commit), that deletes a
+  reflog or a ref's holder by another name (`git worktree remove` or `git
+  worktree prune`, which drop a linked worktree's HEAD reflog; `git remote
+  remove`, which drops a remote's tracking refs and their reflogs; `git refs
+  migrate --no-reflog`, which keeps none), that
+  replaces the `.git` directory (`mv .git aside; git init` is an empty
+  repository to this script), or that forges objects in the object store can
+  still lower the floor: git does not re-hash what it reads, so a blob or tree
+  rewritten in place under its own id is read as the committed one — the claim
+  is "the objects git reads", not "verified objects". Git also expires a reflog
+  entry by itself (`gc.reflogExpire`, `gc.reflogExpireUnreachable`), and the
+  hold ends with it. The derived data git
+  trusts on read — the commit-graph, the multi-pack-index, pack bitmaps and
+  reverse indexes — is not read at all (every git call here switches it off), so
+  a forged one is no route; a pack, its `.idx` and a loose object are the object
+  store itself. The environment the caller exports is not a
+  route either: every `GIT_*` variable but git's own configuration
+  (`GIT_CONFIG_*`) and `GIT_EXEC_PATH` is dropped, and the `-c` settings sit
+  above that configuration. The reflogs of the reftable backend are read through
+  git, not as files: a ref's by the new value of each entry, the old values and
+  every HEAD's (an unborn HEAD's included) by `git rev-list --reflog`, which
+  cannot leave out `refs/stash`, so a stash whose tree holds a higher rung holds
+  the floor there; a repository with no reflog entry at all (a brand-new one, or
+  one that keeps none) has nothing to read there and is not refused for it,
+  while any other failure of that read still is. `ORIG_HEAD`, `MERGE_HEAD` and the other pseudo-refs are not
+  read: each is overwritten by the next command, and names a commit a reflog
+  already does; nor are the refs git keeps per worktree (`refs/bisect`,
+  `refs/rewritten`, `refs/worktree/*`) of another worktree, which git lists only
+  from that worktree (their reflogs are read). No local check can close those routes;
+  only the process prevents that — the lowering is a tracked work item under
+  review. The floor is a process guard that narrows what one command can do, not
+  a guarantee. Committed names
+  are matched with ASCII case folded, and with the two non-ASCII letters whose
+  Unicode case folding is a single ASCII letter, U+017F (`ſ`, folds to `s`) and
+  U+212A (the Kelvin sign, folds to `k`), which macOS's APFS folds as well — so
+  a committed `gate.jſon` is read as `gate.json`. A committed non-directory
+  named exactly `.claude` is always a refusal; one that matches only after case
+  folding (`.CLAUDE`) is a refusal only where the repository's filesystem folds
+  case, and an unrelated file elsewhere. The floor is decided before anything
+  else, so a record that fell behind a later promotion cannot be used to
+  re-declare the lower rung (the refusal says the record is stale). Choosing
+  the recorded rung again, at or above the floor, rewrites nothing;
 - a rung below the **most-governed default** a gated `gate.json` without a
   `governance` key resolves to (exit 3), naming it ("effective `regulated` (R3,
   by default) → chosen `adopting` (R1)"). The default is what that repository's
@@ -275,7 +374,7 @@ than keeping its own list, and it refuses:
   (exit 1);
 - a `--repo` that is not the git toplevel, a `.claude` that is a symlink,
   resolves outside the repository, or is a repository of its own (a nested
-  `git init`, a submodule, a planted `.git`), a `.claude` committed at HEAD as
+  `git init`, a submodule, a planted `.git`), a `.claude` committed as
   anything but a directory (a gitlink, say), and a `.claude/gate.json` that is
   a symlink (exit 1) — the floor never comes from a file outside the
   repository's review, and the edit gate judges the record by this
