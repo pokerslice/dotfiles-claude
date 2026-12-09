@@ -76,6 +76,11 @@ CI block a delivery item with no `Satisfies` link; deferring turns into a
 merge-time scramble). For each delivery item, in the same pass either link an
 existing Requirement or author the one it needs, then set `Satisfies`.
 
+A Story that adds a Requirement's first test lists `.claude/requirements.json`
+in its Target files: the new id goes into the manifest in the same change. The
+drain's scope check admits that manifest edit when it only adds ids the change's
+own new tests name, but it is a backstop for a missed target, not the plan.
+
 Author Requirement acceptance in the **Screenplay pattern** — actors pursuing goals
 through tasks, with observable questions as the assertions — per
 `references/requirement-authoring.md`. Reuse the actor lexicon so tests key off the
