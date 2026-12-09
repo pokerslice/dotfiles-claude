@@ -496,7 +496,7 @@ _resolve "$file" || gate_exit 0 fault path-unresolved
 _refuse_override_authorization "$file"
 _refuse_marker_by_name "$file"
 
-# DEFERRED: AB#747 — a failed toplevel lookup (planted .git, paths inside .git/) allows.
+# DEFERRED: AB#747 — a failed lookup (inside .git/, or a planted .git with no work tree) allows; a valid planted .git re-roots the path into a nested project, allowed as no-gate below when it has no gate.json.
 top="$(hook_git_toplevel "$abs")" || gate_exit 0 fault no-toplevel
 [ -n "$top" ] || gate_exit 0 fault no-toplevel
 

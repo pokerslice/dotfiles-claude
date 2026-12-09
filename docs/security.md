@@ -138,17 +138,33 @@ in `home/hooks/`). Limits of what ships:
   work-item marker or the override authorization; any other edit is allowed
   with a warning
   (`tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats`). That
-  fail-closed rule, like every judgement of the gate, needs the path's
-  work-tree toplevel (next item).
-- **Residual — paths with no work-tree toplevel.** `gate-tracked-edit.sh`
-  finds a path's project by its work-tree toplevel. When that lookup fails —
-  anything inside a repository's `.git/` (its `config`, its hooks), or under a
-  planted `.git` — the path is not judged and the edit is allowed, with or
-  without `jq`: with `jq` it is recorded as a `fault` (`no-toplevel`), without
-  it the path is skipped as belonging to no gated project. The refusal of the
-  work-item marker by name runs before the lookup and still applies.
-  Unenforced (the `DEFERRED: AB#747` note in `home/hooks/gate-tracked-edit.sh`;
-  README table, "no work-tree toplevel").
+  fail-closed rule, like every judgement of the gate, rests on finding the
+  path's project from its work-tree toplevel (next item).
+- **Residual — paths inside `.git/` or under a planted `.git`.**
+  `gate-tracked-edit.sh` finds a path's project by its work-tree toplevel
+  (`hook_git_toplevel` in `home/hooks/lib.sh`), and two routes keep such a path
+  from being judged against the project's `gate.json`, with or without `jq`:
+  - **The lookup fails.** It does for anything inside a repository's `.git/`
+    (its `config`, its hooks), and under a planted `.git` from which git gets
+    no work tree (an invalid gitfile, for one). With `jq` the edit is then
+    allowed silently: nothing is logged or printed, and `no-toplevel` is only
+    the verdict that a `--verdict` caller (`scripts/onboard/record.sh`) reads.
+  - **The lookup succeeds somewhere else.** A planted `.git` that git accepts
+    as a repository with a work tree re-roots the path into a nested project,
+    the directory that holds the `.git`. Where that directory has no
+    `.claude/gate.json` of its own, the edit is allowed like any edit in an
+    ungated project: with `jq` as `no-gate`, and nothing is logged.
+
+  Without `jq`, a path on either route is skipped as belonging to no gated
+  project; unless another path in the call is gated, the hook writes its
+  generic no-`jq` warning and `fault` record (`hook_require_jq`).
+
+  A `.git` directory that git does not recognise as a repository is ignored,
+  and the path is judged as usual. The refusal of the work-item marker by name
+  runs before the lookup and still applies. Unenforced: the code fix, the
+  valid-`.git` route included, is open in AB#747 (the `DEFERRED: AB#747` note
+  in `home/hooks/gate-tracked-edit.sh`; README table, "under a planted
+  `.git`").
 - **Server-side branch protection gates landing, not review.** For this repo
   it is the `protect-main` ruleset on the forge: a pull request is required,
   the `quality` check is a required status check, there are no bypass actors,
