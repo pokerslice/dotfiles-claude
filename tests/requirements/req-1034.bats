@@ -4261,7 +4261,6 @@ gate_fixture() {
 # record, and two claims (the docs' dry run, a doubled full stop).
 # ---------------------------------------------------------------------------
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): the skill's id for the marker is settled per case - an already gated file-mode repository picks its STORY id first, writes the marker, then the entry" {
   # The fresh case keeps the exec-plan seeding, and only there is "no marker needed" true.
   sentence 'Fresh repository\*\* \(no `gate\.json`\): the onboarding.s entry in `docs/exec-plan\.md`, seeded now from `templates/exec-plan\.md`; no `gate\.json` exists yet, so that write needs no marker'
@@ -4274,7 +4273,6 @@ gate_fixture() {
   ! grep -q 'CR-34' "$SKILL" || false
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): show reports the dials the drain enforces, from the resolver, for a repository with no gate.json" {
   mk_target
   rec show --repo "$TARGET"
@@ -4286,7 +4284,6 @@ gate_fixture() {
   [ ! -d "$TARGET/.claude" ]
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): show reports the dials for a gate.json with no protected path, and for a gated one" {
   mk_target
   put_gate '{"protected":[]}'
@@ -4301,13 +4298,11 @@ gate_fixture() {
   [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): the skill's proposal step shows posture.dials beside the rung, and the usage text documents the key" {
   sentence 'Show the Operator `posture\.dials` beside the rung: for a repository that is not gated, `posture\.effective_rung` says `ungated` while the drain enforces the dials of `posture\.dials\.profile` \(the resolver.s most-governed default, `regulated`, with `posture\.dials\.profile_source`\), and choosing `adopting` relaxes them'
   grep -qE '^#.*"dials"' "$RECORD_SH"
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): validate --repo on a repository with no record says it is undecided, not that it is not a regular file; --file keeps its wording" {
   mk_target
   rec validate --repo "$TARGET"
@@ -4329,7 +4324,6 @@ gate_fixture() {
   ! grep -qF 'undecided' <<<"$output" || false
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): the docs do not claim check's dry run always answers as set-rung will" {
   ! tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'so it answers as `set-rung` will' || false
   tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'a `~/`-relative `include` or `includeIf` can make `check` refuse where `set-rung` would succeed'
@@ -4337,7 +4331,6 @@ gate_fixture() {
   ! grep -qE 'R34/CR-33' "$RECORD_SH" || false
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): check's refusal for a declaration that will protect the record has one full stop after the gate's reason" {
   # $gate_why ends in a full stop already
   mk_target
@@ -4377,7 +4370,6 @@ esac
 STUB
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): show refuses, and writes nothing, when the resolver fails or names no profile or no profile_source - never empty dials" {
   mk_target
   local mode before
@@ -4408,7 +4400,6 @@ STUB
   [ "$(jq -r '.posture.dials.profile' <<<"$output")" = "regulated" ]
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): show's dials are exactly the resolver's profile and profile_source for every declared rung" {
   mk_target
   local r
@@ -4427,7 +4418,6 @@ STUB
   [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): with no gate.json only show starts the extra resolver run - check, rungs and validate start none" {
   mk_target
   put_record adopting
@@ -4444,7 +4434,6 @@ STUB
   done
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): validate --repo says undecided only for a record that is truly absent - a malformed record and a directory keep their reasons" {
   mk_target
   mkdir -p "$TARGET/.claude"
@@ -4470,7 +4459,6 @@ STUB
   [ -z "$output" ]
 }
 
-# @verifies REQ-1034
 @test "hardening (supporting, proves no scenario): the new refusals and the undecided line print the repository's path as text and advise no command built from it" {
   TARGET="${BATS_TEST_TMPDIR}/t\$(touch pwned);'x"
   mk_target
