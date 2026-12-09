@@ -245,13 +245,18 @@
 #       Print the record and the declared posture as JSON: "status"
 #       ("recorded"|"undecided"), "file", "present", when recorded "rung",
 #       "chosen_by", "chosen_at", "harness_release" whenever a record exists,
-#       "posture" (what the working gate.json declares and what it enforces)
+#       "posture" (what the working gate.json declares and what it enforces;
+#       its "dials" is {"profile", "profile_source"} as the resolver reports
+#       them, i.e. the dials the drain enforces — for a repository with no
+#       protected path that is the most-governed default, not "ungated")
 #       and "consistent" (true when the recorded rung is the declared one,
 #       false when not, null when undecided).
 #   record.sh validate (--repo <dir> | --file <path> [--file <path> ...])
 #       Validate records' shape, several in one run. Silent + exit 0 when all are
 #       valid; one `onboard-record: <path> <reason>` line on stderr per refused
-#       file + exit 1 otherwise (scripts/validate-config.sh calls this).
+#       file + exit 1 otherwise (scripts/validate-config.sh calls this). With
+#       --repo and no record there, the repository is undecided: that is said
+#       so, and it is exit 1.
 #   record.sh protects --gate-file <path>
 #       Exit 0 when that gate.json protects .claude/onboarding.json, judged by
 #       the edit gate itself in a scratch repository; exit 1, with the reason,
@@ -922,7 +927,6 @@ dry_home() {
   scratch_dir
   DRY_HOME="$scratch/home"
   mkdir -p "$DRY_HOME" || refuse "cannot create a scratch HOME in $(clean "$scratch") — nothing was judged"
-  # DEFERRED: AB#1084 (R34/CR-33 dry-home-include-divergence)
   if [ -e "$REAL_HOME/.gitconfig" ]; then
     ln -s "$REAL_HOME/.gitconfig" "$DRY_HOME/.gitconfig" \
       || refuse "cannot link the global git configuration into a scratch HOME — nothing was judged"
@@ -1147,16 +1151,36 @@ gate_posture() {
 #                  and `governance` is explicit, EMPTY for a gated file that
 #                  omits it;
 #   eff_rung / eff_level: what is enforced today (for a gated file without the
-#                  key, the resolver's most-governed default).
+#                  key, the resolver's most-governed default);
+#   dials_profile / dials_source: the resolver's own `profile` and
+#                  `profile_source` — the dials the drain enforces. For a
+#                  repository that is not gated they are NOT `ungated`: the
+#                  resolver answers its most-governed default. Read, for a
+#                  repository with no gate.json, only when WANT_DIALS=1 (show),
+#                  so no other command starts another resolver run.
+WANT_DIALS=0
+dials_profile=""; dials_source=""
+
+# read_dials <resolver output> — set dials_profile and dials_source from the
+# resolver's own answer. Read through _rec_jq (a jq started with a HOME that
+# holds no .jq), and failing closed: an answer with no usable profile is a
+# refusal, never an empty dial.
+read_dials() {
+  dials_profile="$(printf '%s' "$1" | _rec_jq -r '.profile // ""')" \
+    && dials_source="$(printf '%s' "$1" | _rec_jq -r '.profile_source // ""')" \
+    && [ -n "$dials_profile" ] && [ -n "$dials_source" ] \
+    || refuse "the governance resolver's answer for $(clean "$repo") names no profile — nothing was judged"
+}
 read_posture() {
   local g="$claude/gate.json" posture
   gate_present=0; gated=false; declared_rung="$UNGATED"; eff_rung="$UNGATED"; eff_level=0
-  posture_source="none"
+  posture_source="none"; dials_profile=""; dials_source=""
   if [ -e "$g" ] || [ -L "$g" ]; then
     gate_present=1
     if ! posture="$(run_resolver --repo "$repo" 2>/dev/null)"; then
       refuse "$(clean "$g") cannot be resolved — fix the declaration before choosing a rung (run: bash $(clean "$RESOLVER") --repo $(clean "$repo") — it names the problem)"
     fi
+    read_dials "$posture"
     gate_posture "$posture" || refuse "$(clean "$g") resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
     gated="$gp_gated"; eff_rung="$gp_profile"; eff_level="$gp_level"; posture_source="$gp_source"
     if [ "$gated" = true ] && [ "$posture_source" != declared ]; then
@@ -1164,6 +1188,11 @@ read_posture() {
     else
       declared_rung="$eff_rung"
     fi
+  elif [ "$WANT_DIALS" -eq 1 ]; then
+    if ! posture="$(run_resolver --repo "$repo" 2>/dev/null)"; then
+      refuse "the governance resolver cannot report the dials of $(clean "$repo") — nothing was judged"
+    fi
+    read_dials "$posture"
   fi
 }
 
@@ -2140,6 +2169,12 @@ case "$cmd" in
       [ -n "$repo" ] || usage_error "validate needs --repo <dir> or --file <path>"
       resolve_repo
       files=("$record")
+      # No record at all (not even a dangling symlink) is a repository that has
+      # not decided, not a malformed file.
+      if [ ! -e "$record" ] && [ ! -L "$record" ]; then
+        say "$(clean "$record") does not exist — the repository is undecided (see show)"
+        exit 1
+      fi
     fi
     vrc=0
     for f in "${files[@]}"; do
@@ -2159,9 +2194,10 @@ if [ "$cmd" = show ]; then
   [ -z "$rung" ] || usage_error "show takes no --rung"
   resolve_repo
   read_record
+  WANT_DIALS=1
   read_posture
   # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
-  jq -n -c --arg file "$(clean "$record")" --argjson present "$([ "$existing" -eq 1 ] && echo true || echo false)" \
+  jq -n -c --arg dprofile "$dials_profile" --arg dsource "$dials_source" --arg file "$(clean "$record")" --argjson present "$([ "$existing" -eq 1 ] && echo true || echo false)" \
         --arg rung "$recorded" --arg by "$recorded_by" --arg at "$recorded_at" \
         --arg rel "$harness_rel" --argjson gate "$([ "$gate_present" -eq 1 ] && echo true || echo false)" \
         --argjson gated "$gated" --arg declared "$declared_rung" --arg eff "$eff_rung" \
@@ -2172,7 +2208,8 @@ if [ "$cmd" = show ]; then
     + (if $present then {harness_release: $rel} else {} end)
     + {posture: {gate_json: $gate, gated: $gated,
                  declared_rung: (if $declared == "" then null else $declared end),
-                 effective_rung: $eff, effective_level: $efflevel, source: $source},
+                 effective_rung: $eff, effective_level: $efflevel, source: $source,
+                 dials: {profile: $dprofile, profile_source: $dsource}},
        consistent: (if $rung == "" then null else ($rung == $declared) end)}'
   exit 0
 fi
@@ -2236,9 +2273,8 @@ if [ "$cmd" = check ]; then
     fi
     case "$vrc" in
       0) ;;
-      # DEFERRED: AB#1084 (R40 diagnostic-cosmetics)
       3) refuse "set-rung would be refused: the edit gate says: $gate_why — declare nothing until that is resolved" ;;
-      1) refuse "set-rung would be refused once the declaration protects $RECORD_REL: the edit gate says: $gate_why. Write the marker of the onboarding's work item (.claude/wi-context.json) first — declare nothing until then" ;;
+      1) refuse "set-rung would be refused once the declaration protects $RECORD_REL: the edit gate says: $gate_why Write the marker of the onboarding's work item (.claude/wi-context.json) first — declare nothing until then" ;;
       *) refuse "set-rung would be refused: $gate_why — declare nothing until it can be judged" ;;
     esac
   fi

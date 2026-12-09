@@ -184,7 +184,7 @@ harness checkout against the target's git toplevel, in the order **check →
 declare → record**:
 
 ```sh
-bash scripts/onboard/record.sh show --repo <target>                    # the record AND the declared posture, with "consistent"
+bash scripts/onboard/record.sh show --repo <target>                    # record, declared posture, enforced dials
 bash scripts/onboard/record.sh rungs                                   # the vocabulary, lowest first
 bash scripts/onboard/record.sh check --repo <target> --rung adopting   # judges the choice; writes nothing
 #   ... declare it in <target>/.claude/gate.json (nothing, for ungated) ...
@@ -361,9 +361,10 @@ than keeping its own list, and it refuses:
   `inherit_errexit` on, and a caller's `POSIXLY_CORRECT` is not passed on to
   children. It trusts the rest of its
   caller's shell too (`PATH`, `IFS`, `SHELLOPTS`). `protects` answers
-  yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere but
-  sees the user's own global git configuration, so it answers as `set-rung`
-  will. Unless the scrub is defeated, every record written is in the gate's
+  yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere and
+  sees only `~/.gitconfig`, so a `~/`-relative `include` or `includeIf`
+  can make `check` refuse where `set-rung` would succeed. It never makes
+  `check` say yes where `set-rung` refuses. Unless the scrub is defeated, every record written is in the gate's
   evidence log before it takes effect: the entry is written and read back
   first, and a log that cannot take it means nothing is recorded. The
   marker is a process guard the runner can satisfy, not a boundary:

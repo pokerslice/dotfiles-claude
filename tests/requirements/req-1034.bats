@@ -2080,7 +2080,8 @@ broken_gate() {
 
 @test "hardening (supporting, proves no scenario): the skill says where the onboarding work item's id comes from before the marker is written — step 3's mode, settled first" {
   sentence '\*\*Where that id comes from:\*\* the onboarding.s own work item, in the tracking mode step 3 declares\. So for any rung but `ungated`, settle step 3.s mode question with the Operator first, before `check`'
-  sentence 'In `board` mode the id is the board item that tracks this onboarding; in `file` mode it is the onboarding.s entry in `docs/exec-plan\.md`'
+  sentence 'the onboarding.s entry in `docs/exec-plan\.md`, seeded now from `templates/exec-plan\.md`'
+  sentence 'In `board` mode the id is the board item that tracks this onboarding'
   sentence 'If the Operator has no durable id to give, STOP: a gated rung is not declared without one'
   # Step 3 does not ask a second time.
   awk '/^## 3\. /{f=1} f&&/^## 4\. /{exit} f' "$SKILL" | tr '\n' ' ' | tr -s ' ' \
@@ -4249,6 +4250,100 @@ gate_fixture() {
 
 @test "hardening (supporting, proves no scenario): record.sh and the skill keep no deferral to the item that does not close them - the follow-up Story's is named" {
   if grep -rn 'DEFERRED: AB#1055' "$RECORD_SH" "${REPO_ROOT}/home/skills/onboard-project/SKILL.md" "${REPO_ROOT}/docs/governance-profile.md"; then false; fi
-  [ "$(grep -c 'DEFERRED: AB#1084' "$RECORD_SH")" -ge 10 ]
+  [ "$(grep -c 'DEFERRED: AB#1084' "$RECORD_SH")" -ge 9 ]
   grep -q 'DEFERRED: AB#1084' "${REPO_ROOT}/home/skills/onboard-project/SKILL.md"
+}
+
+# ---------------------------------------------------------------------------
+# AB#1071 — onboarding says what it enforces. Four defects: the skill's order
+# for an already gated repository, `show`'s silence about the dials the drain
+# enforces for an ungated one, `validate`'s wording for a repository with no
+# record, and two claims (the docs' dry run, a doubled full stop).
+# ---------------------------------------------------------------------------
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): the skill's id for the marker is settled per case - an already gated file-mode repository picks its STORY id first, writes the marker, then the entry" {
+  # The fresh case keeps the exec-plan seeding, and only there is "no marker needed" true.
+  sentence 'Fresh repository\*\* \(no `gate\.json`\): the onboarding.s entry in `docs/exec-plan\.md`, seeded now from `templates/exec-plan\.md`; no `gate\.json` exists yet, so that write needs no marker'
+  sentence 'Already gated, `board` mode:\*\* the id is the board item that tracks the re-onboarding; create it first'
+  # The gated file-mode case: no cycle between the marker and the protected entry.
+  sentence 'Already gated, `file` mode:\*\* the entry in `docs/exec-plan\.md` is usually protected, so choose its `STORY-<id>` first, following `templates/exec-plan\.md`\. Write the marker with that id, then add the entry under that marker, then run `check`'
+  sentence 'The edit gate needs only a non-empty `id`, so this order has no cycle'
+  # "no marker needed" is said of the fresh case alone.
+  [ "$(posture | tr -s ' ' | grep -oF 'so that write needs no marker' | wc -l | tr -d ' ')" -eq 1 ]
+  ! grep -q 'CR-34' "$SKILL" || false
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): show reports the dials the drain enforces, from the resolver, for a repository with no gate.json" {
+  mk_target
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.posture.effective_rung' <<<"$output")" = "ungated" ]
+  [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
+  [ "$(jq -r '.posture.dials.profile' <<<"$output")" = "regulated" ]
+  [ "$(jq -r '.posture.dials.profile_source' <<<"$output")" = "default-most-governed" ]
+  [ ! -d "$TARGET/.claude" ]
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): show reports the dials for a gate.json with no protected path, and for a gated one" {
+  mk_target
+  put_gate '{"protected":[]}'
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.posture.effective_rung' <<<"$output")" = "ungated" ]
+  [ "$(jq -c '.posture.dials' <<<"$output")" = '{"profile":"regulated","profile_source":"default-most-governed"}' ]
+  declare_posture adopting
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.posture.dials' <<<"$output")" = '{"profile":"adopting","profile_source":"declared"}' ]
+  [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): the skill's proposal step shows posture.dials beside the rung, and the usage text documents the key" {
+  sentence 'Show the Operator `posture\.dials` beside the rung: for a repository that is not gated, `posture\.effective_rung` says `ungated` while the drain enforces the dials of `posture\.dials\.profile` \(the resolver.s most-governed default, `regulated`, with `posture\.dials\.profile_source`\), and choosing `adopting` relaxes them'
+  grep -qE '^#.*"dials"' "$RECORD_SH"
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): validate --repo on a repository with no record says it is undecided, not that it is not a regular file; --file keeps its wording" {
+  mk_target
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  # (the path is the physical one, so only its tail is compared)
+  [[ "$output" == "onboard-record: "*"/target/.claude/onboarding.json does not exist — the repository is undecided (see show)" ]]
+  [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 1 ]
+  ! grep -qF 'regular file' <<<"$output" || false
+  [ ! -d "$TARGET/.claude" ]
+  rec validate --file "${BATS_TEST_TMPDIR}/nowhere.json"
+  [ "$status" -eq 1 ]
+  grep -qF "nowhere.json is not a regular file" <<<"$output"
+  # a record that is a dangling symlink is still a symlink, never "undecided"
+  mkdir -p "$TARGET/.claude"
+  ln -s "${BATS_TEST_TMPDIR}/nowhere.json" "$TARGET/.claude/onboarding.json"
+  rec validate --repo "$TARGET"
+  [ "$status" -eq 1 ]
+  grep -qF "is a symlink" <<<"$output"
+  ! grep -qF 'undecided' <<<"$output" || false
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): the docs do not claim check's dry run always answers as set-rung will" {
+  ! tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'so it answers as `set-rung` will' || false
+  tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'a `~/`-relative `include` or `includeIf` can make `check` refuse where `set-rung` would succeed'
+  tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'never makes `check` say yes where `set-rung` refuses'
+  ! grep -qE 'R34/CR-33' "$RECORD_SH" || false
+}
+
+# @verifies REQ-1034
+@test "hardening (supporting, proves no scenario): check's refusal for a declaration that will protect the record has one full stop after the gate's reason" {
+  # $gate_why ends in a full stop already
+  mk_target
+  rec check --repo "$TARGET" --rung adopting
+  [ "$status" -eq 1 ]
+  grep -qF 'once the declaration protects' <<<"$output"
+  ! grep -qF '..' <<<"$output" || false
+  ! grep -qE 'R40 diagnostic-cosmetics' "$RECORD_SH" || false
 }

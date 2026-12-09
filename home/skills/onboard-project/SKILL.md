@@ -80,6 +80,13 @@ whether the two agree. Show the Operator both:
 bash scripts/onboard/record.sh show --repo /path/to/target-repo   # status "recorded" or "undecided", plus the posture
 ```
 
+Show the Operator `posture.dials` beside the rung: for a repository that is not
+gated, `posture.effective_rung` says `ungated` while the drain enforces the
+dials of `posture.dials.profile` (the resolver's most-governed default,
+`regulated`, with `posture.dials.profile_source`), and choosing `adopting`
+relaxes them. Say so before the Operator answers; it is the resolver's own
+answer, never yours to restate from memory.
+
 **Offer every rung, ungated included, with what the project signs up for on
 each.** Take the consequences from the harness, not from memory:
 
@@ -121,17 +128,27 @@ but `ungated`, write the onboarding work item's marker first
 the moment `gate.json` exists and protects the record, `set-rung` writes the
 record only with it.
 
-<!-- DEFERRED: AB#1084 (CR-34 marker-before-tracking-mode) -->
 **Where that id comes from:** the onboarding's own work item, in the tracking
 mode step 3 declares. So for any rung but `ungated`, settle step 3's mode
 question with the Operator first, before `check`: `board` or `file`, because
 `ephemeral` is forbidden for a gated repo and an id that lives only in this
-session is no id. In `board` mode the id is the board item that tracks this
-onboarding; in `file` mode it is the onboarding's entry in
-`docs/exec-plan.md`, seeded now from `templates/exec-plan.md` (no `gate.json`
-exists yet, so that write needs no marker). Write the marker with that id, then
-check. If the Operator has no durable id to give, STOP: a gated rung is not
-declared without one.
+session is no id. What follows depends on the repository:
+
+- **Fresh repository** (no `gate.json`): the onboarding's entry in
+  `docs/exec-plan.md`, seeded now from `templates/exec-plan.md`; no `gate.json`
+  exists yet, so that write needs no marker. In `board` mode the id is the board
+  item that tracks this onboarding. Write the marker with that id, then check.
+- **Already gated, `board` mode:** the id is the board item that tracks the
+  re-onboarding; create it first. Write the marker with that id, then check.
+- **Already gated, `file` mode:** the entry in `docs/exec-plan.md` is usually
+  protected, so choose its `STORY-<id>` first, following
+  `templates/exec-plan.md`. Write the marker with that id, then add the entry
+  under that marker, then run `check`. The edit gate needs only a non-empty
+  `id`, so this order has no cycle; seeding the entry first would need the
+  marker that needs its id.
+
+If the Operator has no durable id to give, STOP: a gated rung is not declared
+without one.
 
 1. **Check the choice** — it writes nothing:
 
