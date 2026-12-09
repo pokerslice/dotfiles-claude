@@ -1725,6 +1725,35 @@ for c in range(0x110000):
   grep -qF 'the committed .claude/gate.json (HEAD) cannot be resolved' <<<"$output"
 }
 
+@test "hardening (supporting, proves no scenario): a gate.json that cannot be resolved on a branch whose name is a shell command is refused with advice that names the blob, not the branch - running the advice runs nothing the pusher chose (OOS-1)" {
+  mk_target
+  printf 'x\n' >"$TARGET/readme"
+  commit_all
+  local home_branch hostile='x$(touch${IFS}pwned)'
+  home_branch="$(git -C "$TARGET" symbolic-ref --short HEAD)"
+  git -C "$TARGET" checkout -q -b "$hostile"
+  put_gate '{not json'
+  commit_all
+  git -C "$TARGET" checkout -q "$home_branch"
+  [ ! -e "$TARGET/.claude/gate.json" ]
+
+  rec check --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  grep -qF 'cannot be resolved' <<<"$output"
+  # The ref is named in prose; the command to run holds only the blob's id.
+  local advice
+  advice="$(sed -n 's/.*(run: \(git -C .* cat-file blob [0-9a-f]\{40,64\}\) > <file>;.*/\1/p' <<<"$output")"
+  [ -n "$advice" ] || { echo "no blob-id advice in: $output" >&2; return 1; }
+  ! grep -qF '$(' <<<"$advice" || false
+  # Run the advice exactly as printed: it shows the broken gate.json and runs nothing else.
+  local scratch="${BATS_TEST_TMPDIR}/run-advice"
+  mkdir -p "$scratch"
+  ( cd "$scratch" && bash -c "$advice" ) >"$scratch/out"
+  [ "$(cat "$scratch/out")" = '{not json' ]
+  [ ! -e "$scratch/pwned" ]
+  [ ! -e "$TARGET/pwned" ]
+}
+
 @test "hardening (supporting, proves no scenario): a gate.json with a governance key but no protected path is ungated — ungated is not a lowering there, and no other rung is recorded for it" {
   mk_target
   put_gate '{"governance":"regulated","protected":[]}'

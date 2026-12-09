@@ -1693,7 +1693,7 @@ committed_refs() {
 # into the highest levels seen so far (head_rec_*, head_gate_*), each naming the
 # first ref that held it.
 judge_claude_tree() {
-  local t="$1" cref="$2" m r lvl posture rf why
+  local t="$1" cref="$2" m r lvl posture rf why oid
   local recs=() gates=()
   match_entries "$t" onboarding.json gate.json
   for m in ${MATCHES[@]+"${MATCHES[@]}"}; do
@@ -1721,7 +1721,12 @@ judge_claude_tree() {
   for m in ${gates[@]+"${gates[@]}"}; do
     committed_blob "$m" ".claude/gate.json" "$cref"
     if ! posture="$(run_resolver --gate-file "$BLOB" 2>/dev/null </dev/null)"; then
-      refuse "the committed .claude/gate.json ($rf) cannot be resolved — the floor is not judged without it (run: git -C $(clean "$repo") show $rf:.claude/gate.json > <file>; bash $(clean "$RESOLVER") --gate-file <file>)"
+      # The command offered names the blob by its object id, never by the ref:
+      # a ref name is whatever was pushed (`x$(…)` is a valid one), and a
+      # command the reader is told to run must hold nothing a pusher chose.
+      oid="${m##* }"
+      case "$oid" in ""|*[!0-9a-f]*) oid="<object id>" ;; esac
+      refuse "the committed .claude/gate.json ($rf) cannot be resolved — the floor is not judged without it (run: git -C $(clean "$repo") cat-file blob $oid > <file>; bash $(clean "$RESOLVER") --gate-file <file>)"
     fi
     gate_posture "$posture" || refuse "the committed .claude/gate.json ($rf) resolves to '$(san "$gp_profile")', which the vocabulary does not hold"
     if [ "$gp_level" -gt "$head_gate_level" ]; then
