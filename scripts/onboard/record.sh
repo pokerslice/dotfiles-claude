@@ -249,9 +249,9 @@
 #       its "profile" and "profile_source" are the resolver's — the profile its
 #       dials start from, which for a repository with no protected path is
 #       the most-governed default, not "ungated"; its "dials", "deviations"
-#       and "warnings" are the resolver's own, unchanged: each dial's value as
-#       a gate.json `dials` override leaves it, and every dial an override
-#       moved off the profile — gated or not)
+#       and "warnings" are the resolver's own (a warning without invisible
+#       characters): each dial's value as a gate.json `dials` override leaves
+#       it, and every dial an override moved off the profile — gated or not)
 #       and "consistent" (true when the recorded rung is the declared one,
 #       false when not, null when undecided).
 #   record.sh validate (--repo <dir> | --file <path> [--file <path> ...])
@@ -1168,7 +1168,8 @@ gate_posture() {
 #                  a `dials` override in gate.json moves a dial off it.
 #   dials_json / deviations_json / warnings_json: the resolver's own `dials`
 #                  (each dial's value, source, profile_value, deviation),
-#                  `deviations` and `warnings`, unchanged — what a consumer of
+#                  `deviations` and `warnings` (invisible characters removed
+#                  from the text) — what a consumer of
 #                  the resolver reads. Read, for a repository with no
 #                  gate.json, only when WANT_DIALS=1 (show), so no other
 #                  command starts another resolver run; for one with a
@@ -1181,7 +1182,9 @@ dials_json="{}"; deviations_json="[]"; warnings_json="[]"
 # own answer. Read through _rec_jq (a jq started with a HOME that holds no .jq),
 # and failing closed: an answer with no usable profile is a refusal, never an
 # empty dial; and for show (WANT_DIALS=1), so is one whose dials, deviations or
-# warnings are not an object, an array and an array.
+# warnings are not an object, an array and an array of strings. A warning can
+# carry the repository's path as the resolver was given it, so its text rules
+# (rec_clean) are applied to each; nothing else is changed.
 read_dials() {
   dials_profile="$(printf '%s' "$1" | _rec_jq -r '.profile // ""')" \
     && dials_source="$(printf '%s' "$1" | _rec_jq -r '.profile_source // ""')" \
@@ -1190,7 +1193,7 @@ read_dials() {
   [ "$WANT_DIALS" -eq 1 ] || return 0
   dials_json="$(printf '%s' "$1" | _rec_jq -c 'if (.dials | type) == "object" then .dials else empty end')" \
     && deviations_json="$(printf '%s' "$1" | _rec_jq -c 'if (.deviations | type) == "array" then .deviations else empty end')" \
-    && warnings_json="$(printf '%s' "$1" | _rec_jq -c 'if (.warnings | type) == "array" then .warnings else empty end')" \
+    && warnings_json="$(printf '%s' "$1" | _rec_jq -c "$JQ_DEFS"'if (.warnings | type) == "array" and all(.warnings[]; type == "string") then .warnings | map(rec_clean) else empty end')" \
     && [ -n "$dials_json" ] && [ -n "$deviations_json" ] && [ -n "$warnings_json" ] \
     || refuse "the governance resolver's answer for $(clean "$repo") has no dials, deviations or warnings — nothing was judged"
 }
