@@ -291,3 +291,4 @@ section:security.md claims trace to evidence (AB#662)|covered|tests/requirements
 
 section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|every recursive self-control fixture of the falsification meta-check (one per failure arm) fired for its stated reason
 section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|conditional-narrowing control — unconditional in-file control echoes (bare, command-substitution-prefixed, array-prefixed) are rejected (rc 3) while an if-branch, a genuine case-arm, and a live in-file anchor are accepted (rc 0)
+section:jq runs HOME-neutral (AB#1054)|covered|scripts/validate-config.sh|every refused-shape fixture of the jq HOME-neutral scan was refused for its stated reason
