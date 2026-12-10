@@ -362,6 +362,15 @@ fx() { cat >"$FXT/scripts/$1"; }
   printf "#!/usr/bin/env bash\n%s\nbash -c 'jq -n 1'\n" "$src" | fx zzfx-bashc.sh
   printf '#!/usr/bin/env bash\njq -n 1\n%s\n' "$src" | fx zzfx-late.sh
   printf '#!/usr/bin/env bash\nf() {\n  %s\n}\nf\njq -n 1\n' "$src" | fx zzfx-fnsource.sh
+  # round 2: an arithmetic shift, time's option, a launcher not on any list, an
+  # unterminated here-document, a lib.sh reached by climbing out of the directory
+  printf '#!/usr/bin/env bash\n%s\n(( x << y ))\ncommand jq -n 1\n' "$src" | fx zzfx-shift.sh
+  printf '#!/usr/bin/env bash\n%s\ntime -p command jq -n 1\n' "$src" | fx zzfx-time.sh
+  printf '#!/usr/bin/env bash\n%s\narch -arm64 jq -n 1\n' "$src" | fx zzfx-arch.sh
+  printf '#!/usr/bin/env bash\n%s\ncat <<EOF\nnever closed\n' "$src" | fx zzfx-heredoc.sh
+  printf '#!/usr/bin/env bash\n. "$(dirname -- "${BASH_SOURCE[0]}")/../feedback/lib.sh"\njq -n 1\n' | fx forge/zzfx-climb.sh
+  # the original holds more than the one definition (the forge copy differs below anyway)
+  printf 'jq() { command jq "$@"; }\n' >>"$FXT/home/hooks/jq-neutral.sh"
   # the decoy: jq only in comments, strings and quoted here-documents, properly sourced
   {
     printf '#!/usr/bin/env bash\n# command jq, exec jq, env jq and bash -c jq in a comment\n%s\n' "$src"
@@ -382,7 +391,9 @@ fx() { cat >"$FXT/scripts/$1"; }
   local want
   for want in 'zzfx-command.sh:3: [command]' 'zzfx-exec.sh:3: [exec]' 'zzfx-path.sh:3: [path]' \
               'zzfx-env.sh:3: [launcher]' 'zzfx-bashc.sh:3: [shell]' 'zzfx-late.sh:2: [late-source]' \
-              'zzfx-fnsource.sh:6: [no-source]' 'scripts/forge/jq-neutral.sh is not byte-equal'; do
+              'zzfx-fnsource.sh:6: [no-source]' 'scripts/forge/jq-neutral.sh is not byte-equal' \
+              'zzfx-shift.sh:4: [command]' 'zzfx-time.sh:3: [command]' 'zzfx-arch.sh:3: [launcher]' \
+              'zzfx-heredoc.sh:4: [lexer]' 'zzfx-climb.sh:2: [lib]' 'must hold exactly one line'; do
     grep -F "FAIL: " <<<"$sec" | grep -qF -- "$want" || { echo "no FAIL for '$want' in the section:"; echo "$sec"; false; }
   done
   # the decoy is never named in a FAIL line
@@ -391,17 +402,37 @@ fx() { cat >"$FXT/scripts/$1"; }
 
 # --- the fallback ----------------------------------------------------------------
 
-@test "with jq-neutral.sh missing, a sourcing script still runs on the bare jq, and a poisoned ~/.jq then changes its answer (supporting, proves no scenario)" {
-  local s="${BATS_TEST_TMPDIR}/fallback"
+@test "with jq-neutral.sh missing, the hooks and the forge port define the neutral jq inline, and a poisoned ~/.jq changes none of their answers" {
+  local s="${BATS_TEST_TMPDIR}/fallback" r="${BATS_TEST_TMPDIR}/gated" in
+  scratch_tree "$s"
+  rm -f "$s/home/hooks/jq-neutral.sh" "$s/scripts/forge/jq-neutral.sh"
+  mk_gated "$r"
+  in="$(edit_input "$r")"
+  same_answer "$BAD_HOME" "$r" "$in" "$s/home/hooks/gate-tracked-edit.sh"
+  [ "$CLEAN_RC" -eq 2 ] || { echo "clean exit $CLEAN_RC: $CLEAN_OUT"; false; }
+  local gate_rc="$CLEAN_RC" gate_out="$CLEAN_OUT"
+  printf 'FORGE_PLATFORM=mock\n' >"$BATS_TEST_TMPDIR/forge.env"
+  export FORGE_CONFIG="$BATS_TEST_TMPDIR/forge.env" FORGE_PLATFORM=mock FORGE_MOCK_STATE="$BATS_TEST_TMPDIR/forge-state.json"
+  same_answer "$BAD_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$s/scripts/forge/port.sh" get_capability --all
+  [ "$CLEAN_RC" -eq 0 ] || { echo "$CLEAN_OUT"; false; }
+  # not vacuous: without the inline definition the same hook does answer differently
+  awk '/^\[ -f "\$_hook_lib_dir\/jq-neutral.sh" \] \|\| \{$/{skip=1} !skip{print} skip&&/^\}$/{skip=0}' "$s/home/hooks/lib.sh" >"$s/lib.new"
+  ! cmp -s "$s/lib.new" "$s/home/hooks/lib.sh" || { echo "the inline fallback block was not found in lib.sh"; false; }
+  cat "$s/lib.new" >"$s/home/hooks/lib.sh"
+  as_home "$BAD_HOME" "$r" "$in" "$s/home/hooks/gate-tracked-edit.sh"
+  { [ "$RC" -ne "$gate_rc" ] || [ "$OUT" != "$gate_out" ]; } || { echo "the gate answered alike without the fallback: $OUT"; false; }
+}
+
+@test "a script that sources jq-neutral.sh itself has no fallback: with the file missing it runs on the bare jq, and a poisoned ~/.jq changes its answer (the documented residual)" {
+  local s="${BATS_TEST_TMPDIR}/residual"
   scratch_tree "$s"
   rm -f "$s/home/hooks/jq-neutral.sh"
   printf '{"governance":"governed","protected":["src/**"]}\n' >"$BATS_TEST_TMPDIR/gate.json"
   as_home "$CLEAN_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$s/scripts/governance-profile.sh" --gate-file "$BATS_TEST_TMPDIR/gate.json"
   [ "$RC" -eq 0 ] || { echo "rc=$RC: $OUT"; false; }
   [ "$(jq -r '.profile' <<<"$OUT")" = "governed" ] || { echo "$OUT"; false; }
-  # poisoned HOME: nothing neutralises the jq, so the answer differs (documented, not endorsed)
   as_home "$BAD_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$s/scripts/governance-profile.sh" --gate-file "$BATS_TEST_TMPDIR/gate.json"
-  [ "$RC" -ne 0 ] || { echo "the missing-file fallback was neutral anyway: $OUT"; false; }
+  [ "$RC" -ne 0 ] || { echo "the missing-file case was neutral anyway: $OUT"; false; }
 }
 
 # =============================================================================

@@ -23,15 +23,21 @@
 # Every jq below, and in every hook and script that sources this file, is the
 # function jq-neutral.sh defines: jq run with HOME=/dev/null, so a ~/.jq cannot
 # redefine a builtin under a gate's verdict. Found beside this file by pure
-# bash (no fork: the hooks run on every tool call). A missing file (a partial
-# copy of this directory) leaves the bare jq, as before AB#1054, rather than
-# aborting the caller; validate-config.sh holds the file present in the tree.
+# bash (no fork: the hooks run on every tool call). When the file is missing (a
+# partial copy of this directory) the SAME one-line function is defined inline
+# below, never the bare jq: the jq a gate runs is neutral either way, and a
+# source of a missing file would abort a caller under bash 3.2 `set -e`.
+# validate-config.sh holds the file present in the tree and this one line equal
+# to the file's definition (an exact allowlist entry).
 case "${BASH_SOURCE[0]}" in
   */*) _hook_lib_dir="${BASH_SOURCE[0]%/*}" ;;
   *) _hook_lib_dir=. ;;
 esac
 # shellcheck source=/dev/null
 [ ! -f "$_hook_lib_dir/jq-neutral.sh" ] || . "$_hook_lib_dir/jq-neutral.sh"
+[ -f "$_hook_lib_dir/jq-neutral.sh" ] || {
+  jq() { HOME=/dev/null command jq "$@"; }
+}
 unset _hook_lib_dir
 
 # --- jq availability --------------------------------------------------------

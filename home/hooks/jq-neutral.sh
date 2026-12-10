@@ -17,8 +17,13 @@
 # HOME-neutral (AB#1054)": `command jq`, `exec jq`, a path to jq, a launcher in
 # front of jq (env, xargs, find -exec, timeout, nice, nohup, stdbuf, ...), and a
 # child shell (bash -c, sh -c), which does not inherit the function. A presence
-# check must be `type -P jq`: `command -v jq` finds this function, and so
-# answers "installed" when no jq binary is.
+# check must be `type -P jq` AND `jq -n true`: `command -v jq` finds this
+# function, and so answers "installed" when no jq binary is, and a jq found on
+# PATH that cannot run with HOME=/dev/null (a version-manager shim that finds
+# its jq through $HOME) fails every call, which a gate would read as "no match".
+# When this file is missing, home/hooks/lib.sh and scripts/forge/lib.sh define
+# the line below inline; validate-config.sh holds those lines equal to it and
+# this file to exactly that one line besides comments.
 #
 # A projected unit that cannot reach home/hooks/ by its own resolved path
 # (scripts/forge/, projected file by file) carries a byte-identical copy; the

@@ -19,6 +19,13 @@ case "${BASH_SOURCE[0]}" in
 esac
 # shellcheck source=/dev/null
 [ ! -f "$_forge_lib_dir/jq-neutral.sh" ] || . "$_forge_lib_dir/jq-neutral.sh"
+# Missing (a stale projection: the runtime forge directory holds this lib.sh before
+# install.sh has linked jq-neutral.sh beside it): the same one-line function
+# inline, never the bare jq. validate-config.sh holds this line equal to the
+# file's definition.
+[ -f "$_forge_lib_dir/jq-neutral.sh" ] || {
+  jq() { HOME=/dev/null command jq "$@"; }
+}
 unset _forge_lib_dir
 
 [ -n "${_FORGE_LIB_LOADED:-}" ] && return 0
