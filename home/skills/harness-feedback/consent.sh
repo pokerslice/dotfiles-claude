@@ -110,8 +110,11 @@ HF_ATTEMPTED_RE="^  feedback: '[a-z0-9_-]+' could not send \\(the send failed"
 _hf_say() { echo "  harness-feedback: $*" >&2; }
 
 # jq never loads a ~/.jq here (the port's own rule, docs/feedback-port.md § jq
-# runs only the harness's code).
-_hf_jq() { HOME="$HF_DIR" jq "$@"; }
+# runs only the harness's code): the jq is the neutral function sourced above,
+# which sets jq's HOME to /dev/null itself. No HOME prefix here: under bash's
+# POSIX mode a prefix assignment on a FUNCTION call persists in the caller, and
+# it would no longer be jq's HOME anyway (AB#1054).
+_hf_jq() { jq "$@"; }
 
 _hf_usage() {
   echo "usage: consent.sh show --class <c> --skill <s> --phase <p> [--origin none|fingerprint|url] [--transport <t>] <text-file" >&2

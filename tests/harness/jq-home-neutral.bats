@@ -472,6 +472,22 @@ mk_shim_jq() {
   grep -F "FAIL: " <<<"$output" | grep -qF "does not run with HOME=/dev/null" || { echo "$output"; false; }
 }
 
+@test "consent.sh's _hf_jq leaves the caller's HOME alone under bash's POSIX mode, where a prefix assignment on a function call persists (supporting, proves no scenario)" {
+  local def
+  def="$(grep -E '^_hf_jq\(\)' "$REPO_ROOT/home/skills/harness-feedback/consent.sh")"
+  [ -n "$def" ] || { echo "no _hf_jq definition found"; false; }
+  # no HOME= prefix in front of the jq it runs: it would not be jq's HOME (the
+  # neutral function sets that), and in POSIX mode a prefix on a call can persist
+  ! grep -qE 'HOME=' <<<"$def" || { echo "_hf_jq still sets HOME: $def"; false; }
+  run env HOME="$CLEAN_HOME" SHELLOPTS=posix bash -c '
+    . "$1"
+    eval "$2"
+    _hf_jq -n 1 >/dev/null
+    printf "%s" "$HOME"
+  ' _ "$NEUTRAL" "$def"
+  [ "$output" = "$CLEAN_HOME" ] || { echo "HOME after _hf_jq: $output"; false; }
+}
+
 @test "hook_require_jq still reports a missing jq when a function named jq exists and the PATH holds none, and records the fault under the test's HOME (supporting, proves no scenario)" {
   # the round-1 guarantee, kept: `type -P` AND runs
   local nojq="${BATS_TEST_TMPDIR}/nojq-bin"
