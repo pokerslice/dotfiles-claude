@@ -394,7 +394,7 @@ resolver="$harness_root/scripts/governance-profile.sh"
 [ ! -f "$harness_root/home/hooks/jq-neutral.sh" ] \
   || . "$harness_root/home/hooks/jq-neutral.sh"
 # "Installed" is the neutral jq RUNNING, after the source (AB#1054).
-type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || stop "jq is not on PATH (or does not run with HOME=/dev/null)"
+{ type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; } || stop "jq is not on PATH (or does not run with HOME=/dev/null)"
 adopt="$harness_root/scripts/verify-requirement-adoption.sh"
 forge_loader="$harness_root/scripts/forge/load-config.sh"
 for f in "$resolver" "$adopt" "$forge_loader"; do
