@@ -225,3 +225,184 @@ section_lines() {
   [ "$RC" -ne 0 ] || { echo "validate-config passed on the mutated tree"; false; }
   section_lines "${BATS_TEST_TMPDIR}/vc-after.txt" | grep -q '^FAIL' || { echo "no FAIL in the '${SECTION}' section"; false; }
 }
+
+# =============================================================================
+# Binding pass (AB#1054): the neutral function, its copy, the gate's refused
+# shapes, the forge and board ports, the presence checks, and the fallback.
+# =============================================================================
+
+NEUTRAL="${REPO_ROOT}/home/hooks/jq-neutral.sh"
+
+# scratch_tree <dir> — a git archive of HEAD as a git repo of its own (validate-config
+# reads the tree it sits in); never the worktree.
+scratch_tree() {
+  mkdir -p "$1"
+  git -C "$REPO_ROOT" archive HEAD | tar -x -C "$1"
+  git -C "$1" init -q
+}
+
+# no_jq_path <dir> — a PATH directory holding every tool of /usr/bin and /bin except jq.
+no_jq_path() {
+  local f b
+  mkdir -p "$1"
+  for f in /usr/bin/* /bin/*; do
+    b="${f##*/}"
+    [ "$b" = jq ] || ln -sf "$f" "$1/$b" 2>/dev/null || true
+  done
+}
+
+# contract_probe <bash> — sources the neutral file, then records what the function
+# kept: stdin -> stdout, jq's stderr, jq's exit statuses, the caller's HOME.
+contract_probe() {
+  local d="${BATS_TEST_TMPDIR:?}/probe"
+  rm -rf "$d"
+  mkdir -p "$d"
+  "$1" -c '
+    . "$1"
+    printf "%s" "{\"a\":7}" | jq -r ".a" >"$2/out" 2>"$2/err"; echo "rc_ok=$?" >"$2/rc"
+    printf "%s" "{" | jq . >/dev/null 2>"$2/err2"; echo "rc_bad=$?" >>"$2/rc"
+    jq -n -e "false" >/dev/null 2>&1; echo "rc_false=$?" >>"$2/rc"
+    echo "home=$HOME" >>"$2/rc"
+    jq -rn "\"x\"" | { read -r l; echo "piped=$l" >>"$2/rc"; }
+  ' _ "$NEUTRAL" "$d"
+}
+
+check_contract() {
+  local sh="$1" h="$2" d="${BATS_TEST_TMPDIR:?}/probe"
+  HOME="$h" contract_probe "$sh"
+  [ "$(cat "$d/out")" = "7" ] || { echo "stdin->stdout: $(cat "$d/out")"; return 1; }
+  grep -qx 'rc_ok=0' "$d/rc" || { cat "$d/rc"; return 1; }
+  { grep -q '^rc_bad=' "$d/rc" && ! grep -qx -e 'rc_bad=0' -e 'rc_bad=3' "$d/rc"; } || { cat "$d/rc"; return 1; }
+  grep -qx 'rc_false=1' "$d/rc" || { cat "$d/rc"; return 1; }
+  grep -qx "home=$h" "$d/rc" || { echo "caller's HOME changed:"; cat "$d/rc"; return 1; }
+  grep -qx 'piped=x' "$d/rc" || { cat "$d/rc"; return 1; }
+  [ -s "$d/err2" ] || { echo "jq's stderr was not kept"; return 1; }
+}
+
+@test "the neutral jq keeps stdin, stdout, stderr and exit status, leaves the caller's HOME, and ignores a poisoned ~/.jq under the PATH bash (supporting, proves no scenario)" {
+  check_contract bash "$BAD_HOME"
+  check_contract bash "$TRUE_HOME"
+  # not vacuous: the bare binary does choke on this HOME
+  run env HOME="$BAD_HOME" jq -n 1
+  [ "$status" -eq 3 ]
+}
+
+@test "the neutral jq keeps stdin, stdout, stderr and exit status, leaves the caller's HOME, and ignores a poisoned ~/.jq under /bin/bash 3.2 (supporting, proves no scenario)" {
+  [ -x /bin/bash ] || skip "no /bin/bash on this machine"
+  case "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" in 3) ;; *) skip "/bin/bash is not bash 3.x here" ;; esac
+  check_contract /bin/bash "$BAD_HOME"
+  check_contract /bin/bash "$TRUE_HOME"
+}
+
+@test "scripts/forge/jq-neutral.sh is byte-equal to home/hooks/jq-neutral.sh (supporting, proves no scenario)" {
+  cmp -s "$REPO_ROOT/scripts/forge/jq-neutral.sh" "$NEUTRAL"
+}
+
+# --- a forge script and a board script under a poisoned HOME ----------------------
+
+@test "the forge port answers get_capability --all under a poisoned HOME as under a clean one (supporting, proves no scenario)" {
+  printf 'FORGE_PLATFORM=mock\n' >"$BATS_TEST_TMPDIR/forge.env"
+  export FORGE_CONFIG="$BATS_TEST_TMPDIR/forge.env" FORGE_PLATFORM=mock
+  export FORGE_MOCK_STATE="$BATS_TEST_TMPDIR/forge-state.json"
+  same_answer "$BAD_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$REPO_ROOT/scripts/forge/port.sh" get_capability --all
+  [ "$CLEAN_RC" -eq 0 ] || { echo "$CLEAN_OUT"; false; }
+  [ "$(jq -r '.strategy_squash' <<<"$CLEAN_OUT")" = "true" ] || { echo "$CLEAN_OUT"; false; }
+}
+
+@test "the board port answers create_item and list_items Component on a mock board under a poisoned HOME as under a clean one (supporting, proves no scenario)" {
+  printf 'BOARD_PLATFORM=mock\n' >"$BATS_TEST_TMPDIR/board.env"
+  export BOARD_CONFIG="$BATS_TEST_TMPDIR/board.env"
+  unset BOARD_PLATFORM BOARD_PROFILE BOARD_DRY_RUN
+  local comp c_rc c_out
+  comp="$(jq -r '.workItemTypes.component' "$REPO_ROOT/scripts/boards/default-process.json")"
+  local port="$REPO_ROOT/scripts/boards/port.sh" ops=0
+  # each home gets its own fresh board, so the two answers are comparable
+  while [ "$ops" -lt 2 ]; do
+    ops=$((ops + 1))
+    if [ "$ops" -eq 1 ]; then set -- create_item "$comp" probe; else set -- list_items "$comp"; fi
+    MOCK_BOARD_STATE="$BATS_TEST_TMPDIR/b-clean.json" as_home "$CLEAN_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$port" "$@"
+    c_rc="$RC"; c_out="$OUT"
+    MOCK_BOARD_STATE="$BATS_TEST_TMPDIR/b-bad.json" as_home "$BAD_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$port" "$@"
+    { [ "$RC" -eq "$c_rc" ] && [ "$OUT" = "$c_out" ]; } || { echo "$1: clean($c_rc): $c_out"; echo "poisoned($RC): $OUT"; false; }
+    [ "$c_rc" -eq 0 ] || { echo "$1: $c_out"; false; }
+  done
+  grep -qF "probe" <<<"$c_out" || { echo "$c_out"; false; }
+}
+
+# --- the presence checks (type -P) ---------------------------------------------
+
+@test "record.sh reports jq missing when no jq binary is on PATH, though the neutral jq function is sourced (supporting, proves no scenario)" {
+  local d="${BATS_TEST_TMPDIR}/nojq"
+  no_jq_path "$d"
+  [ ! -e "$d/jq" ]
+  run env PATH="$d" bash "$RECORD_SH" validate --file /dev/null
+  [ "$status" -eq 1 ] || { echo "status $status: $output"; false; }
+  grep -qF "jq is not on PATH" <<<"$output" || { echo "$output"; false; }
+}
+
+@test "validate-config.sh's Prerequisites check reports jq missing when no jq binary is on PATH, though the neutral jq function is sourced (supporting, proves no scenario)" {
+  local d="${BATS_TEST_TMPDIR}/nojq"
+  no_jq_path "$d"
+  # the first lines only: the rest of a run without jq is not the subject
+  run env PATH="$d" bash -c 'cd "$1" && bash scripts/validate-config.sh 2>&1 | head -3' _ "$REPO_ROOT"
+  grep -qF "FAIL: jq is not on PATH" <<<"$output" || { echo "$output"; false; }
+}
+
+# --- the validate-config section over a fixture tree ------------------------------
+
+# fx <name> — stdin becomes scripts/<name> in the scratch tree $FXT.
+fx() { cat >"$FXT/scripts/$1"; }
+
+# @verifies REQ-481
+@test "REQ-481: the jq HOME-neutral section rejects each bypass class and a differing copy with a reason, and passes a decoy" {
+  FXT="${BATS_TEST_TMPDIR}/fxt"
+  scratch_tree "$FXT"
+  local src='[ ! -f "$(dirname -- "${BASH_SOURCE[0]}")/../home/hooks/jq-neutral.sh" ] || . "$(dirname -- "${BASH_SOURCE[0]}")/../home/hooks/jq-neutral.sh"'
+  printf '#!/usr/bin/env bash\n%s\ncommand jq -n 1\n' "$src" | fx zzfx-command.sh
+  printf '#!/usr/bin/env bash\n%s\nexec jq -n 1\n' "$src" | fx zzfx-exec.sh
+  printf '#!/usr/bin/env bash\n%s\n/usr/bin/jq -n 1\n' "$src" | fx zzfx-path.sh
+  printf '#!/usr/bin/env bash\n%s\nenv jq -n 1\n' "$src" | fx zzfx-env.sh
+  printf "#!/usr/bin/env bash\n%s\nbash -c 'jq -n 1'\n" "$src" | fx zzfx-bashc.sh
+  printf '#!/usr/bin/env bash\njq -n 1\n%s\n' "$src" | fx zzfx-late.sh
+  printf '#!/usr/bin/env bash\nf() {\n  %s\n}\nf\njq -n 1\n' "$src" | fx zzfx-fnsource.sh
+  # the decoy: jq only in comments, strings and quoted here-documents, properly sourced
+  {
+    printf '#!/usr/bin/env bash\n# command jq, exec jq, env jq and bash -c jq in a comment\n%s\n' "$src"
+    printf "msg='exec jq and env jq are refused'\n"
+    printf 'cat <<'"'"'EOF'"'"'\n  command jq -n 1\n  bash -c "jq -n 1"\nEOF\n'
+    printf 'echo "$msg" | jq -R .\n'
+  } | fx zzfx-decoy.sh
+  # a copy that differs from the original
+  printf '%s\n' 'jq() { command jq "$@"; }' >"$FXT/scripts/forge/jq-neutral.sh"
+  git -C "$FXT" add -A
+  git -C "$FXT" -c user.email=t@example.com -c user.name=T -c commit.gpgsign=false commit -q -m scratch
+
+  as_home "$CLEAN_HOME" "$FXT" /dev/null bash scripts/validate-config.sh
+  printf '%s\n' "$OUT" >"${BATS_TEST_TMPDIR}/vc-fx.txt"
+  local sec
+  sec="$(section_lines "${BATS_TEST_TMPDIR}/vc-fx.txt")"
+  [ -n "$sec" ] || { echo "no '== ${SECTION} ==' section"; false; }
+  local want
+  for want in 'zzfx-command.sh:3: [command]' 'zzfx-exec.sh:3: [exec]' 'zzfx-path.sh:3: [path]' \
+              'zzfx-env.sh:3: [launcher]' 'zzfx-bashc.sh:3: [shell]' 'zzfx-late.sh:2: [late-source]' \
+              'zzfx-fnsource.sh:6: [no-source]' 'scripts/forge/jq-neutral.sh is not byte-equal'; do
+    grep -F "FAIL: " <<<"$sec" | grep -qF -- "$want" || { echo "no FAIL for '$want' in the section:"; echo "$sec"; false; }
+  done
+  # the decoy is never named in a FAIL line
+  ! grep -F "FAIL: " <<<"$sec" | grep -qF 'zzfx-decoy.sh' || { echo "$sec"; false; }
+}
+
+# --- the fallback ----------------------------------------------------------------
+
+@test "with jq-neutral.sh missing, a sourcing script still runs on the bare jq, and a poisoned ~/.jq then changes its answer (supporting, proves no scenario)" {
+  local s="${BATS_TEST_TMPDIR}/fallback"
+  scratch_tree "$s"
+  rm -f "$s/home/hooks/jq-neutral.sh"
+  printf '{"governance":"governed","protected":["src/**"]}\n' >"$BATS_TEST_TMPDIR/gate.json"
+  as_home "$CLEAN_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$s/scripts/governance-profile.sh" --gate-file "$BATS_TEST_TMPDIR/gate.json"
+  [ "$RC" -eq 0 ] || { echo "rc=$RC: $OUT"; false; }
+  [ "$(jq -r '.profile' <<<"$OUT")" = "governed" ] || { echo "$OUT"; false; }
+  # poisoned HOME: nothing neutralises the jq, so the answer differs (documented, not endorsed)
+  as_home "$BAD_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$s/scripts/governance-profile.sh" --gate-file "$BATS_TEST_TMPDIR/gate.json"
+  [ "$RC" -ne 0 ] || { echo "the missing-file fallback was neutral anyway: $OUT"; false; }
+}
