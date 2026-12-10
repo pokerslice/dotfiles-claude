@@ -18,6 +18,20 @@
 #     that wedges every session, so helpers return non-zero instead of exiting.
 #   * Never let bookkeeping change a decision. hook_log_event always returns 0.
 
+# --- the neutral jq (AB#1054) -----------------------------------------------
+#
+# Every jq below, and in every hook and script that sources this file, is the
+# function jq-neutral.sh defines: jq run with HOME=/dev/null, so a ~/.jq cannot
+# redefine a builtin under a gate's verdict. Found beside this file by pure
+# bash (no fork: the hooks run on every tool call).
+case "${BASH_SOURCE[0]}" in
+  */*) _hook_lib_dir="${BASH_SOURCE[0]%/*}" ;;
+  *) _hook_lib_dir=. ;;
+esac
+# shellcheck source=/dev/null
+. "$_hook_lib_dir/jq-neutral.sh"
+unset _hook_lib_dir
+
 # --- jq availability --------------------------------------------------------
 #
 # Every hook parses its stdin with jq. Without jq the hooks cannot read the tool
@@ -95,9 +109,11 @@ hook_log_raw_fault() {
 
 # hook_require_jq <hook> — returns non-zero when jq is missing, after warning on
 # stderr and recording the fault. Callers then exit 0 (fail open, but loudly).
+# `type -P`, not `command -v`: the latter finds the neutral jq FUNCTION and so
+# answers "present" when no jq binary is installed (AB#1054).
 hook_require_jq() {
   local hook="$1"
-  command -v jq >/dev/null 2>&1 && return 0
+  type -P jq >/dev/null 2>&1 && return 0
   echo "WARNING: $hook cannot run: jq is not on PATH (PATH=${PATH:-unset})." >&2
   echo "         The default-branch guard is INERT for this session, and so is the" >&2
   echo "         tracked-edit gate outside projects that declare protected paths in" >&2
