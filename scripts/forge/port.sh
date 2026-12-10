@@ -44,7 +44,8 @@ _FORGE_CAPABILITY_KEYS="native_merge_queue batched_merging required_checks_enfor
 # _forge_available_platforms — adapters actually present on disk
 #
 # The exclusions are the files in this directory that are NOT platforms: the
-# dispatcher, its config loader, the shared library, and queue.sh — the
+# dispatcher, its config loader, the shared library, the neutral jq
+# (jq-neutral.sh, AB#1054), and queue.sh — the
 # integration queue, which is a CALLER of this port sitting above it, not a
 # code host behind it. Left unexcluded, `FORGE_PLATFORM=queue` would be
 # accepted as a platform name and the dispatcher would source the queue as an
@@ -52,6 +53,7 @@ _FORGE_CAPABILITY_KEYS="native_merge_queue batched_merging required_checks_enfor
 _forge_available_platforms() {
   find "$FORGE_PORT_DIR" -maxdepth 1 -name '*.sh' \
     ! -name 'port.sh' ! -name 'load-config.sh' ! -name 'lib.sh' ! -name 'queue.sh' \
+    ! -name 'jq-neutral.sh' \
     -exec basename {} .sh \; | LC_ALL=C sort | tr '\n' ' '
 }
 

@@ -163,7 +163,11 @@ out_dir="$(dirname -- "$out")"
 [ ! -d "$out" ] || die 64 "--out is a directory"
 # From here on, whatever happens, no earlier run's snapshot is left to publish.
 rm -f -- "$out" || die 65 "the previous snapshot at --out could not be removed"
-command -v jq >/dev/null 2>&1 || die 65 "jq is required"
+type -P jq >/dev/null 2>&1 || die 65 "jq is required"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh,
+# reached through the projection symlink (the kernel resolves the path).
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/../../hooks/jq-neutral.sh" 2>/dev/null || true
 
 for ov in EXTERNAL_STATUS_BOARD EXTERNAL_STATUS_FORGE FORGE_CONFIG; do
   if [ -n "${!ov:-}" ]; then

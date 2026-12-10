@@ -15,6 +15,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+. "${SCRIPT_DIR}/../home/hooks/jq-neutral.sh" 2>/dev/null || true
 
 # _has_credential — mirror scripts/boards/azuredevops.sh's _resolve_auth probe:
 # proceed if either an AAD bearer token is obtainable via the logged-in az CLI

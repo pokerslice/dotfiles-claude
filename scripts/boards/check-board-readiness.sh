@@ -28,6 +28,9 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" 2>/dev/null || true
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -38,7 +41,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-command -v jq >/dev/null 2>&1 || { echo "ERROR: jq is required" >&2; exit 2; }
+type -P jq >/dev/null 2>&1 || { echo "ERROR: jq is required" >&2; exit 2; }
 
 # The port loads config and the process profile, and exposes the operations this
 # check probes with. Sourcing it is the only supported way in: a readiness check

@@ -7,6 +7,20 @@
 #
 # See docs/forge-port.md for the contract these helpers serve.
 
+# Every jq in the forge port runs without the user's ~/.jq (AB#1054). Sourced
+# BEFORE the load guard, so a _FORGE_LIB_LOADED that arrives from the
+# environment cannot skip it. The file is a byte-identical copy of
+# home/hooks/jq-neutral.sh kept beside this one: ~/.claude/forge is projected
+# file by file, so from there home/hooks/ is not reachable by this file's own
+# path (validate-config.sh holds the two equal).
+case "${BASH_SOURCE[0]}" in
+  */*) _forge_lib_dir="${BASH_SOURCE[0]%/*}" ;;
+  *) _forge_lib_dir=. ;;
+esac
+# shellcheck source=/dev/null
+. "$_forge_lib_dir/jq-neutral.sh" 2>/dev/null || true
+unset _forge_lib_dir
+
 [ -n "${_FORGE_LIB_LOADED:-}" ] && return 0
 _FORGE_LIB_LOADED=1
 

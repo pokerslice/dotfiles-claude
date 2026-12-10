@@ -19,6 +19,9 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+. "$REPO_DIR/home/hooks/jq-neutral.sh" 2>/dev/null || true
 CLAUDE_DIR="$HOME/.claude"
 # This script's own repo-relative path. Derived, not spelled, because
 # --print-projection lists it: the projection DEFINITION is projected content
@@ -1278,7 +1281,7 @@ check_projection() {
   # tool call at all, so they allow everything — and their evidence log, also
   # built with jq, cannot record that they did. A harness whose gates are inert
   # is not an installed harness, so this is a failure, not a warning.
-  if command -v jq >/dev/null 2>&1; then
+  if type -P jq >/dev/null 2>&1; then
     ok "jq is available — the governance hooks can run"
   else
     bad "jq is not on PATH — the projected hooks would be INERT (every gate allows, nothing is logged)"

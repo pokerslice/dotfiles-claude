@@ -82,6 +82,9 @@ set -euo pipefail
 # same harness checkout as this script, never one the environment points at.
 HF_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HF_ROOT="$(cd -P "${HF_DIR}/../../.." && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054), _hf_jq's included.
+# shellcheck source=/dev/null
+. "${HF_ROOT}/home/hooks/jq-neutral.sh" 2>/dev/null || true
 HF_PORT="${HF_ROOT}/scripts/feedback/port.sh"
 
 HF_ID_RE='^[0-9a-f]{16}$'

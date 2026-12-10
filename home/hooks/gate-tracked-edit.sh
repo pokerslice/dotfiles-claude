@@ -141,7 +141,7 @@ HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 input="$(cat)"
 
 HAVE_JQ=1
-command -v jq >/dev/null 2>&1 || HAVE_JQ=0
+type -P jq >/dev/null 2>&1 || HAVE_JQ=0  # the binary, not the neutral function (AB#1054)
 
 # _log_deny <project> <path> <reason> <tool> — evidence for a refusal. Callers
 # pass a STATIC <reason>. Without jq the record is hand-built

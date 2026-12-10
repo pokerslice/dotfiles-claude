@@ -22,7 +22,7 @@ input="$(cat 2>/dev/null || true)"
 
 # Without jq nothing below can read its inputs, and — far more importantly —
 # neither gate runs at all. Say so and stop; never imply enforcement is active.
-if ! command -v jq >/dev/null 2>&1; then
+if ! type -P jq >/dev/null 2>&1; then  # the binary, not the neutral function (AB#1054)
   echo "session-context: jq is not on PATH — the tracked-edit gate and the default-branch guard are INERT this session." >&2
   exit 0
 fi

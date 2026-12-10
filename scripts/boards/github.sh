@@ -50,6 +50,9 @@
 # claims need an external authority (e.g. a Firestore transactional lock); the
 # claim is structured so that authority can be swapped into _gh_try_lock later.
 set -euo pipefail
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" 2>/dev/null || true
 
 # Load process profile (WIT types, states, ready tag) — sourced once at load.
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

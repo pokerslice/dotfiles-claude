@@ -428,6 +428,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 HARNESS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+# Every jq here runs without the caller's ~/.jq (AB#1054), as the edit gate's
+# own do: the neutral jq of home/hooks/jq-neutral.sh. _rec_jq (below) keeps its
+# own fixed HOME and working directory, which the text rules' include needs.
+# shellcheck source=/dev/null
+. "$HARNESS_ROOT/home/hooks/jq-neutral.sh" 2>/dev/null || true
 RESOLVER="$HARNESS_ROOT/scripts/governance-profile.sh"
 HOOK_LIB="$HARNESS_ROOT/home/hooks/lib.sh"
 EDIT_GATE="$HARNESS_ROOT/home/hooks/gate-tracked-edit.sh"
@@ -551,7 +556,7 @@ say() { printf 'onboard-record: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177
 refuse() { say "$1"; exit 1; }
 usage_error() { say "$1"; exit 2; }
 
-command -v jq >/dev/null 2>&1 || refuse "jq is not on PATH — the record cannot be read or written"
+type -P jq >/dev/null 2>&1 || refuse "jq is not on PATH — the record cannot be read or written"
 [ -f "$FEEDBACK_DIR/text.jq" ] || refuse "the harness's text rules ($FEEDBACK_DIR/text.jq) are missing — nothing can be cleaned or judged"
 
 # What a fault of the text rules is called, wherever it is met: a refusal (exit
@@ -745,7 +750,6 @@ load_vocabulary() {
   fi
   # Every profile must be well-formed; one that is not makes the whole answer
   # unusable rather than silently shrinking the vocabulary.
-  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   if ! rows="$(printf '%s' "$out" | jq -r '
         .vocabulary.profiles
         | if type == "array" and length > 0
@@ -801,7 +805,6 @@ REFUSED_MARK="the harness's text rules refuse in a name"
 # otherwise pass. Call it through record_verdict.
 record_problems() {
   local f="$1" n dup why out
-  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   if [ -L "$f" ]; then printf '%s' "is a symlink — a record is never read through one"; return 1; fi
   if [ ! -f "$f" ]; then printf '%s' "is not a regular file"; return 1; fi
   if [ ! -r "$f" ]; then printf '%s' "is not readable"; return 1; fi
@@ -1117,7 +1120,6 @@ read_record() {
       fi
       refuse "$(clean "$record") $why — it is never overwritten. Restore it from version control, or repair it under a tracked work item; deleting it is no remedy, because that erases the recorded rung, and the record is a protected path"
     fi
-    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
     harness_rel="$(jq -r '.harness_release' "$record")"
     if jq -e 'has("governance")' "$record" >/dev/null 2>&1; then
       recorded="$(jq -r '.governance.rung' "$record")"
@@ -1140,7 +1142,6 @@ read_record() {
 # reading (SR-19, SR-4).
 gate_posture() {
   local gated_raw
-  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   gated_raw="$(printf '%s' "$1" | jq -r '.gated // false')"
   gp_profile="$(printf '%s' "$1" | jq -r '.profile // ""')"
   gp_source="$(printf '%s' "$1" | jq -r '.profile_source // "none"')"
@@ -1283,7 +1284,6 @@ match_entries() {
   local tree="$1" out line
   shift
   MATCHES=(); MATCH_EXACT=()
-  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   out="$(_git_clean -C "$repo" ls-tree -z "$tree" 2>/dev/null \
     | jq -Rrs --arg want "$*" "$FOLD_JQ"'
         ($want | split(" ")) as $w
@@ -1767,7 +1767,6 @@ judge_claude_tree() {
       fi
       refuse "the committed record ($rf:.claude/onboarding.json) $why — the floor is not judged without it; repair it under a tracked work item"
     fi
-    # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
     if jq -e 'has("governance")' "$BLOB" >/dev/null 2>&1; then
       r="$(jq -r '.governance.rung' "$BLOB")"
       lvl="$(rung_level "$r")"
@@ -2223,7 +2222,6 @@ if [ "$cmd" = show ]; then
   read_record
   WANT_DIALS=1
   read_posture
-  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   jq -n -c --arg dprofile "$dials_profile" --arg dsource "$dials_source" --argjson dials "$dials_json" --argjson deviations "$deviations_json" --argjson warnings "$warnings_json" --arg file "$(clean "$record")" --argjson present "$([ "$existing" -eq 1 ] && echo true || echo false)" \
         --arg rung "$recorded" --arg by "$recorded_by" --arg at "$recorded_at" \
         --arg rel "$harness_rel" --argjson gate "$([ "$gate_present" -eq 1 ] && echo true || echo false)" \
@@ -2370,7 +2368,6 @@ esac
 chosen_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 release="$(harness_release)"
 legacy='[]'
-# DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
 if [ "$existing" -eq 1 ]; then legacy="$(jq -c '.legacy' "$record")"; fi
 
 # Written beside the record and renamed over it: one rename(2) in one directory,
@@ -2397,7 +2394,6 @@ chmod 644 "$tmp"
 # leaves no trace is the thing the log is there to rule out.)
 wi_id=""
 if [ -f "$marker" ]; then
-  # DEFERRED: AB#1082 (SR-4 partial-jq-isolation)
   wi_id="$(jq -rn 'input | if type == "object" and (.id? | type == "string") then .id else "" end' "$marker" 2>/dev/null || true)"
 fi
 hook_log_event_checked context onboard-record "$repo" "$RECORD_REL" \

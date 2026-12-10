@@ -47,6 +47,9 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 
 set -euo pipefail
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" 2>/dev/null || true
 
 _bel_quiet=0
 _bel_announce() {
@@ -85,7 +88,7 @@ done
 [ -n "$_bel_field" ] || _bel_usage
 [ -n "$_bel_value" ] || _bel_usage
 
-command -v jq >/dev/null 2>&1 || _bel_stop "jq is required"
+type -P jq >/dev/null 2>&1 || _bel_stop "jq is required"
 
 if [ "$_bel_items" = "-" ]; then
   _bel_input="$(cat)"

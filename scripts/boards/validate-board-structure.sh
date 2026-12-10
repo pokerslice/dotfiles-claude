@@ -22,6 +22,9 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" 2>/dev/null || true
 SCHEMA="${BOARD_STRUCTURE_SCHEMA:-${SCRIPT_DIR}/board-structure.schema.json}"
 
 usage() {
@@ -40,7 +43,7 @@ while [ $# -gt 0 ]; do
 done
 [ "${#profiles[@]}" -gt 0 ] || usage
 
-if ! command -v jq >/dev/null 2>&1; then
+if ! type -P jq >/dev/null 2>&1; then
   echo "ERROR: jq is required to validate board structure" >&2
   exit 2
 fi

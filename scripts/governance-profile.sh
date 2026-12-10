@@ -86,6 +86,9 @@
 #
 # Exit: 0 ok, 1 invalid declaration (or an internal table defect), 2 usage.
 set -euo pipefail
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/../home/hooks/jq-neutral.sh" 2>/dev/null || true
 
 # -----------------------------------------------------------------------------
 # The authoritative tables. Values are listed MOST-GOVERNED FIRST — that order
@@ -443,7 +446,7 @@ if [ -z "$gate_file" ]; then
   gate_file="${repo_dir:-.}/.claude/gate.json"
 fi
 
-command -v jq >/dev/null 2>&1 || fatal "jq is not on PATH — the posture cannot be read"
+type -P jq >/dev/null 2>&1 || fatal "jq is not on PATH — the posture cannot be read"
 
 # -----------------------------------------------------------------------------
 # Read the declaration.
