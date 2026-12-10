@@ -20,14 +20,22 @@ A tracked work item, a change to a trust boundary (auth, payments, PII, data-acc
 CI/release, production config), or anything that ships to production goes through the
 governed process — classify, dispatch a specialist, independent review, PR — regardless of
 how small the diff is or who opened the branch.
-Where a project declares `.claude/gate.json`, this is enforced by `gate-tracked-edit.sh`, not
-by your memory: a declared path either has a work-item context in `.claude/wi-context.json` or
-the edit does not happen. Everywhere else — and for writes made through Bash rather than the
-edit tools — the rule is identical but unenforced, so it is on you.
+Where a project declares `.claude/gate.json`, `gate-tracked-edit.sh` is a guardrail on the edit
+tools only: they are refused on a declared path unless `.claude/wi-context.json` holds a
+work-item context, and are refused on that marker itself in every project. Writes made
+through Bash — the marker included — are not gated; there, and in every project without a
+`gate.json`, the rule is identical but unenforced, so it is on you. Only the skill step that
+claimed the work item (the drain's claim, an onboarding step) writes the marker; a marker
+written to get past a refusal is not a work-item context but the violation the gate exists
+to prevent.
 
 ## Git & PR
 - Branch `type/short-description`; conventional commits (`feat:`, `fix:`, `chore:`, `docs:`).
-- Never commit to or push the default branch — enforced by `guard-default-branch.sh`.
+- Never commit to or push the default branch. `guard-default-branch.sh` is a guardrail that
+  refuses the shapes it recognises; it fails open on others and without jq. Server-side branch
+  protection, where configured, gates landing only on what it requires (dotfiles-claude's
+  `protect-main`: a PR and a green `quality` check, zero approvals). Independent review is
+  the drain's § 2e battery, a process step that nothing enforces.
 - Always link a PR to its work item; tests are required for non-trivial changes.
 - Work-item sources in priority order: the board (`scripts/boards/port.sh`),
   then `docs/exec-plan.md` in the repo.
