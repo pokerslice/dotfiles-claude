@@ -175,6 +175,21 @@ script:check-completion-report|covered|tests/requirements/ab-984-completion-self
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a fix round needs a class_inventory line for every dispatched finding, with its class
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a complete fix-round inventory is accepted, every instance dispositioned
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a malformed handoff is a STOP (65), never accepted
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: exit_on_base is accepted at 125 and refused at 126, and awaiting binding needs a positive pass number
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a falsifying command that does not name falsify.sh, or a run with exit_on_base 0, is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a WEAK tag verdict and the unicode arrow are accepted; a lowercase verdict is not
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: test-file naming conventions all demand a test entry, and a plain source file does not
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a test entry for one file does not cover a different changed test file
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: changed_files given as a YAML list or comma list is read, and .claude/hooks counts as a hook directory
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a live entry for one hook does not cover another, and a live entry needs a hook and ts in the gate-log object
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a doc entry with no mechanism, and a placeholder in a class_inventory line, are refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a report with two self_review fields, two report blocks, or an unclosed block is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a report with no changed_files field is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a refusal prints JSON with accepted false on stdout and the violation list
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a fix-round inventory line with not-applicable and no reason is refused, and its finding stays uncovered
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a handoff whose ids and findings disagree, a duplicate id, or a bad round is a STOP (65)
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: usage errors exit 64 - no handoff argument, an unknown flag, a flag with no value
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a column-0 round: line in the hand-back does not change the round the handoff dispatched
 
 # --- scripts/validate-config.sh gate sections
 

@@ -25,7 +25,7 @@ HANDOFF="${REPO}/home/skills/drain/references/handoff.md"
 states_live_fire_rule() {
   local f=$1
   grep -qiE 'live[- ]fire' "$f" || return 1
-  tr '\n' ' ' <"$f" | tr -s ' ' | grep -qiE 'live[- ]fire[^.]{0,400}gate-log|gate-log[^.]{0,400}live[- ]fire' || return 2
+  tr '\n' ' ' <"$f" | tr -s ' ' | grep -qiE 'live[- ]fire[^.]{0,255}gate-log|gate-log[^.]{0,255}live[- ]fire' || return 2
   tr '\n' ' ' <"$f" | tr -s ' ' | grep -qiE 'fixture[- ]pass|fixture (run )?alone|fixture pass alone|fixtures? alone' || return 3
 }
 
@@ -256,6 +256,221 @@ DOC='  doc README.md: the gate refuses x => scripts/x.sh'
   [ "$status" -eq 65 ]
   run --separate-stderr bash "$CCR" --handoff "$BATS_TEST_TMPDIR/absent" <"$BATS_TEST_TMPDIR/report"
   [ "$status" -eq 65 ]
+}
+
+# --- binding pass: edge cases of check-completion-report.sh ------------------
+
+# @falsifies script:check-completion-report
+@test "AB984: exit_on_base is accepted at 125 and refused at 126, and awaiting binding needs a positive pass number" {
+  handoff_round1
+  report "tests/x.bats" "  test tests/x.bats: x => bash scripts/drain/falsify.sh --impl a --test b => falsified, exit_on_base 125"
+  run --separate-stderr check
+  [ "$status" -eq 0 ]
+  report "tests/x.bats" "  test tests/x.bats: x => bash scripts/drain/falsify.sh --impl a --test b => falsified, exit_on_base 126"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"exit_on_base 126 is not a test failure"* ]]
+  report "tests/x.bats" "  test tests/x.bats: x => awaiting binding 2"
+  run --separate-stderr check
+  [ "$status" -eq 0 ]
+  report "tests/x.bats" "  test tests/x.bats: x => awaiting binding 0"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"names no falsifying run"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a falsifying command that does not name falsify.sh, or a run with exit_on_base 0, is refused" {
+  handoff_round1
+  report "tests/x.bats" "  test tests/x.bats: x => bats tests/x.bats => falsified, exit_on_base 1"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"names no falsifying run"* ]]
+  report "tests/x.bats" "  test tests/x.bats: x => bash scripts/drain/falsify.sh --impl a --test b => falsified, exit_on_base 0"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"exit_on_base 0 is not a test failure"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a WEAK tag verdict and the unicode arrow are accepted; a lowercase verdict is not" {
+  handoff_round1
+  report "scripts/x.sh" "  tag tests/x.bats: x → REQ-9001 WEAK"
+  run --separate-stderr check
+  [ "$status" -eq 0 ]
+  report "scripts/x.sh" "  tag tests/x.bats: x => REQ-9001 genuine"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"not a self_review entry"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: test-file naming conventions all demand a test entry, and a plain source file does not" {
+  handoff_round1
+  for f in a/b.test.ts a/b.spec.js a/b_test.go a/b_spec.rb a/test_b.py a/BTest.java a/BTests.cs a/BSpec.kt; do
+    report "$f" "$DOC"
+    run --separate-stderr check
+    [ "$status" -eq 3 ]
+    [[ $output == *"changed test file $f has no self_review test entry"* ]]
+  done
+  report "src/contest.py src/latest.sh" "$DOC"
+  run --separate-stderr check
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a test entry for one file does not cover a different changed test file" {
+  handoff_round1
+  report "tests/x.bats tests/y.bats" "$FAL"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"changed test file tests/y.bats has no self_review test entry"* ]]
+  [[ $output != *"tests/x.bats has no"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: changed_files given as a YAML list or comma list is read, and .claude/hooks counts as a hook directory" {
+  handoff_round1
+  {
+    printf '```completion-report\nstory_id: AB#1\nstatus: done\nchanged_files:\n  - scripts/x.sh\n  - .claude/hooks/h.sh\n'
+    printf 'self_review: |\n  doc README.md: x => scripts/x.sh\nnotes: none\n```\n'
+  } >"$BATS_TEST_TMPDIR/report"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"changed hook .claude/hooks/h.sh has no self_review live entry"* ]]
+  report "scripts/x.sh,home/hooks/h.sh" "$DOC"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"changed hook home/hooks/h.sh has no self_review live entry"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a live entry for one hook does not cover another, and a live entry needs a hook and ts in the gate-log object" {
+  handoff_round1
+  report "home/hooks/a.sh home/hooks/b.sh" "  live home/hooks/a.sh: r => pending: after merge"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"changed hook home/hooks/b.sh has no self_review live entry"* ]]
+  [[ $output != *"hooks/a.sh has no"* ]]
+  report "home/hooks/a.sh" '  live home/hooks/a.sh: r => gate-log {"event":"deny"}'
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  report "home/hooks/a.sh" "  live home/hooks/a.sh: r => pending:"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a doc entry with no mechanism, and a placeholder in a class_inventory line, are refused" {
+  handoff_round1
+  report "README.md" "  doc README.md: the gate refuses x =>"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"not a self_review entry"* ]]
+  handoff_round2
+  report "scripts/x.sh" "  none: n" "  R1 exec-call: <instance> => fixed"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"class_inventory entry holds a template placeholder"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a report with two self_review fields, two report blocks, or an unclosed block is refused" {
+  handoff_round1
+  printf '```completion-report\nstory_id: AB#1\nchanged_files: x.sh\nself_review: |\n  none: a\nself_review: |\n  none: b\n```\n' >"$BATS_TEST_TMPDIR/report"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"self_review appears twice"* ]]
+  printf '```completion-report\nchanged_files: x.sh\nself_review: |\n  none: a\n```\n```completion-report\nchanged_files: x.sh\nself_review: |\n  none: a\n```\n' >"$BATS_TEST_TMPDIR/report"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"more than one"* ]]
+  printf '```completion-report\nchanged_files: x.sh\nself_review: |\n  none: a\n' >"$BATS_TEST_TMPDIR/report"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"no closed"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a report with no changed_files field is refused" {
+  handoff_round1
+  printf '```completion-report\nstory_id: AB#1\nself_review: |\n  none: a\n```\n' >"$BATS_TEST_TMPDIR/report"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"changed_files is missing"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a refusal prints JSON with accepted false on stdout and the violation list" {
+  handoff_round1
+  report "scripts/x.sh" ""
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [ "$(jq -r .accepted <<<"$output")" = false ]
+  [ "$(jq -r '.violations | length' <<<"$output")" -ge 1 ]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a fix-round inventory line with not-applicable and no reason is refused, and its finding stays uncovered" {
+  handoff_round2
+  report "scripts/x.sh" "  none: n" \
+    "  R1 exec-call: a.sh:1 => not-applicable:"$'\n'"  SR-2 schema-ref: a.json => fixed"
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"not a class_inventory entry"* ]]
+  [[ $output == *"dispatched finding R1 has no class_inventory entry"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a handoff whose ids and findings disagree, a duplicate id, or a bad round is a STOP (65)" {
+  report "scripts/x.sh" "  none: n"
+  printf '```handoff\nround: 2\nfinding_ids: [R1, R1]\nfindings: |\n  R1 HIGH exec-call → x\n```\n' >"$BATS_TEST_TMPDIR/handoff"
+  run --separate-stderr check
+  [ "$status" -eq 65 ]
+  printf '```handoff\nround: 2\nfinding_ids: none\n```\n' >"$BATS_TEST_TMPDIR/handoff"
+  run --separate-stderr check
+  [ "$status" -eq 65 ]
+  printf '```handoff\nround: zero\nfinding_ids: none\n```\n' >"$BATS_TEST_TMPDIR/handoff"
+  run --separate-stderr check
+  [ "$status" -eq 65 ]
+  printf '```handoff\nround: 0\nfinding_ids: none\n```\n' >"$BATS_TEST_TMPDIR/handoff"
+  run --separate-stderr check
+  [ "$status" -eq 65 ]
+  printf '```handoff\nround: 1\nfinding_ids: none\n```\n```handoff\nround: 1\nfinding_ids: none\n```\n' >"$BATS_TEST_TMPDIR/handoff"
+  run --separate-stderr check
+  [ "$status" -eq 65 ]
+  printf '```handoff\nround: 1\nfinding_ids: none\nfindings: |\n  R1 HIGH exec-call → x\n```\n' >"$BATS_TEST_TMPDIR/handoff"
+  run --separate-stderr check
+  [ "$status" -eq 65 ]
+  printf 'no handoff here\n' >"$BATS_TEST_TMPDIR/handoff"
+  run --separate-stderr check
+  [ "$status" -eq 65 ]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: usage errors exit 64 - no handoff argument, an unknown flag, a flag with no value" {
+  run --separate-stderr bash "$CCR" </dev/null
+  [ "$status" -eq 64 ]
+  run --separate-stderr bash "$CCR" --bogus </dev/null
+  [ "$status" -eq 64 ]
+  run --separate-stderr bash "$CCR" --handoff </dev/null
+  [ "$status" -eq 64 ]
+  run --separate-stderr bash "$CCR" --help </dev/null
+  [ "$status" -eq 64 ]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a column-0 round: line in the hand-back does not change the round the handoff dispatched" {
+  handoff_round1
+  {
+    printf 'round: 1\n```completion-report\nstory_id: AB#1\nchanged_files: scripts/x.sh\nself_review: |\n  none: n\n```\n'
+  } >"$BATS_TEST_TMPDIR/report"
+  run --separate-stderr check
+  [ "$status" -eq 0 ]
+  handoff_round2
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"class_inventory is missing on fix round 2"* ]]
 }
 
 # --- AB#984: the REQ-543 meta-check discovers check-completion-report.sh ----
