@@ -2271,9 +2271,10 @@ if [ "$cmd" = check ]; then
     dry_home
     vrc=0
     if [ "$declared_rung" = "$rung" ]; then
-      # Already declared: the record's write is judged exactly as set-rung's
-      # will be, on this repository (a dry run: logged nowhere) — its toplevel
-      # in the environment set-rung's run will have (the real HOME).
+      # Already declared: the record's write is judged as set-rung's will be,
+      # on this repository (a dry run: logged nowhere; dry_home says what
+      # differs) — its toplevel in the environment set-rung's run will have
+      # (the real HOME).
       edit_gate_verdict "$repo" "$DRY_HOME" "record.sh check" "$REAL_HOME" || vrc=$?
     else
       # Not declared yet, so not `ungated`: a repository not already on
