@@ -4273,34 +4273,86 @@ gate_fixture() {
   ! grep -q 'CR-34' "$SKILL" || false
 }
 
-@test "hardening (supporting, proves no scenario): show reports the dials the drain enforces, from the resolver, for a repository with no gate.json" {
+# show_matches_resolver — the last `show` output carries the resolver's own
+# profile, profile_source, per-dial values, deviations and warnings, unchanged.
+show_matches_resolver() {
+  [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '.dials')" ] || { echo "dials: $output" >&2; return 1; }
+  [ "$(jq -c '.posture.deviations' <<<"$output")" = "$(posture_of '.deviations')" ] || { echo "deviations: $output" >&2; return 1; }
+  # (warnings name the repository by its physical path, as record.sh does)
+  [ "$(jq -c '.posture.warnings' <<<"$output")" = "$(bash "$RESOLVER_SH" --repo "$(cd -P "$TARGET" && pwd -P)" | jq -c '.warnings')" ] || { echo "warnings: $output" >&2; return 1; }
+  [ "$(jq -c '[.posture.profile, .posture.profile_source]' <<<"$output")" = "$(posture_of '[.profile, .profile_source]')" ] || { echo "profile: $output" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): show reports the posture the resolver reports - profile, per-dial values, deviations, warnings - for a repository with no gate.json" {
   mk_target
   rec show --repo "$TARGET"
   [ "$status" -eq 0 ]
   [ "$(jq -r '.posture.effective_rung' <<<"$output")" = "ungated" ]
-  [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
-  [ "$(jq -r '.posture.dials.profile' <<<"$output")" = "regulated" ]
-  [ "$(jq -r '.posture.dials.profile_source' <<<"$output")" = "default-most-governed" ]
+  show_matches_resolver
+  [ "$(jq -r '.posture.profile' <<<"$output")" = "regulated" ]
+  [ "$(jq -r '.posture.profile_source' <<<"$output")" = "default-most-governed" ]
+  [ "$(jq -r '.posture.dials.adoption.value' <<<"$output")" = "enforce" ]
+  [ "$(jq -c '.posture.deviations' <<<"$output")" = "[]" ]
   [ ! -d "$TARGET/.claude" ]
 }
 
-@test "hardening (supporting, proves no scenario): show reports the dials for a gate.json with no protected path, and for a gated one" {
+@test "hardening (supporting, proves no scenario): show reports the profile and dials for a gate.json with no protected path, and for a gated one" {
   mk_target
   put_gate '{"protected":[]}'
   rec show --repo "$TARGET"
   [ "$status" -eq 0 ]
   [ "$(jq -r '.posture.effective_rung' <<<"$output")" = "ungated" ]
-  [ "$(jq -c '.posture.dials' <<<"$output")" = '{"profile":"regulated","profile_source":"default-most-governed"}' ]
+  [ "$(jq -c '[.posture.profile, .posture.profile_source]' <<<"$output")" = '["regulated","default-most-governed"]' ]
+  show_matches_resolver
   declare_posture adopting
   rec show --repo "$TARGET"
   [ "$status" -eq 0 ]
-  [ "$(jq -c '.posture.dials' <<<"$output")" = '{"profile":"adopting","profile_source":"declared"}' ]
-  [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
+  [ "$(jq -c '[.posture.profile, .posture.profile_source]' <<<"$output")" = '["adopting","declared"]' ]
+  [ "$(jq -r '.posture.dials.adoption.value' <<<"$output")" = "warn" ]
+  show_matches_resolver
 }
 
-@test "hardening (supporting, proves no scenario): the skill's proposal step shows posture.dials beside the rung, and the usage text documents the key" {
-  sentence 'Show the Operator `posture\.dials` beside the rung: for a repository that is not gated, `posture\.effective_rung` says `ungated` while the drain enforces the dials of `posture\.dials\.profile` \(the resolver.s most-governed default, `regulated`, with `posture\.dials\.profile_source`\), and choosing `adopting` relaxes them'
+@test "hardening (supporting, proves no scenario): show reports a dials override that disagrees with the profile - ungated and gated - as the resolver does, with the deviation" {
+  mk_target
+  # ungated: the edit gate is off, yet the drain reads the override
+  put_gate '{"protected":[],"dials":{"adoption":"warn","coverage":"record","containment":"none"}}'
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.posture.effective_rung' <<<"$output")" = "ungated" ]
+  [ "$(jq -r '.posture.profile' <<<"$output")" = "regulated" ]
+  [ "$(jq -r '.posture.dials.adoption.value' <<<"$output")" = "warn" ]
+  [ "$(jq -r '.posture.dials.adoption.profile_value' <<<"$output")" = "enforce" ]
+  [ "$(jq -r '.posture.dials.adoption.deviation' <<<"$output")" = "true" ]
+  [ "$(jq -r '.posture.dials.containment.value' <<<"$output")" = "none" ]
+  [ "$(jq -c '.posture.deviations' <<<"$output")" = '["adoption","coverage","containment"]' ]
+  show_matches_resolver
+  # gated and governed, with a loosening override
+  put_gate '{"protected":[".claude/onboarding.json"],"governance":"governed","dials":{"adoption":"warn","coverage":"record"}}'
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.posture.effective_rung' <<<"$output")" = "governed" ]
+  [ "$(jq -r '.posture.profile' <<<"$output")" = "governed" ]
+  [ "$(jq -r '.posture.dials.adoption.value' <<<"$output")" = "warn" ]
+  [ "$(jq -r '.posture.dials.coverage.value' <<<"$output")" = "record" ]
+  [ "$(jq -c '.posture.deviations' <<<"$output")" = '["adoption","coverage"]' ]
+  show_matches_resolver
+  # an override equal to the profile's own value is no deviation
+  put_gate '{"protected":[".claude/onboarding.json"],"governance":"governed","dials":{"adoption":"enforce"}}'
+  rec show --repo "$TARGET"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.posture.deviations' <<<"$output")" = "[]" ]
+  show_matches_resolver
+}
+
+@test "hardening (supporting, proves no scenario): the skill's proposal step names every deviation and warning from show, and says what ungated and adopting each switch; the usage text documents the keys" {
+  sentence 'Show the Operator `posture\.profile`, `posture\.dials`, `posture\.deviations` and `posture\.warnings` beside the rung'
+  sentence 'Name every entry of `posture\.deviations` and every `posture\.warnings` entry before the Operator answers'
+  sentence '`ungated` means no edit gate'
+  sentence '`adopting` adds the edit gate and relaxes `adoption` and `coverage`'
+  sentence 'the drain reads `posture\.dials\.adoption` and promotion reads `posture\.dials\.coverage`'
+  ! sentence 'the drain enforces the dials of' || false
   grep -qE '^#.*"dials"' "$RECORD_SH"
+  ! grep -qE 'the dials the drain enforces' "$RECORD_SH" || false
 }
 
 @test "hardening (supporting, proves no scenario): validate --repo on a repository with no record says it is undecided, not that it is not a regular file; --file keeps its wording" {
@@ -4326,9 +4378,29 @@ gate_fixture() {
 
 @test "hardening (supporting, proves no scenario): the docs do not claim check's dry run always answers as set-rung will" {
   ! tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'so it answers as `set-rung` will' || false
-  tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'a `~/`-relative `include` or `includeIf` can make `check` refuse where `set-rung` would succeed'
-  tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -qF 'never makes `check` say yes where `set-rung` refuses'
+  local flat
+  flat="$(tr '\n' ' ' <"$DOCS" | tr -s ' ')"
+  # what the scratch HOME changes, and what it does not
+  grep -qF 'a `~/`-relative `include` or `includeIf`' <<<"$flat"
+  grep -qF 'a relative `include.path`' <<<"$flat"
+  grep -qF '`~/` in `safe.directory`' <<<"$flat"
+  grep -qF '`~/` paths inside the XDG git config' <<<"$flat"
+  grep -qF 'The XDG and system git configs are read in both runs' <<<"$flat"
+  # the direction, and no promise that check never says yes where set-rung refuses
+  grep -qF 'Such a difference only ever errs toward refusing' <<<"$flat"
+  grep -qF '`check` does not consult the evidence log' <<<"$flat"
+  ! grep -qF 'never makes `check` say yes' <<<"$flat" || false
+  ! grep -qF 'sees only `~/.gitconfig`' <<<"$flat" || false
   ! grep -qE 'R34/CR-33' "$RECORD_SH" || false
+}
+
+@test "hardening (supporting, proves no scenario): the docs' dry-run paragraph keeps to 80 columns, and the dry_home comment claims no exact parity with the real write" {
+  local over
+  over="$(awk '/^  children\. It trusts the rest of its/{f=1} f&&length($0)>80{print NR": "length($0)} /logged, so review of the change remains the control/{exit}' "$DOCS")"
+  [ -z "$over" ] || { echo "$over" >&2; return 1; }
+  ! grep -qE 'exactly as it will for the real write' "$RECORD_SH" || false
+  grep -qF 'DRY_HOME=""' "$RECORD_SH"
+  awk '/^# dry_home —/{f=1} f&&/^DRY_HOME=/{exit} f' "$RECORD_SH" | grep -qF 'not exactly'
 }
 
 @test "hardening (supporting, proves no scenario): check's refusal for a declaration that will protect the record has one full stop after the gate's reason" {
@@ -4348,7 +4420,8 @@ gate_fixture() {
 # dials_fixture MODE — a harness copy whose governance resolver answers the
 # vocabulary as the real one does, and answers every other question as MODE says:
 # fail (exit 1), empty ({}), noprofile / nosource (one of the two keys missing),
-# blank (both keys, empty), or real. Every non-vocabulary run is logged.
+# blank (both keys, empty), nodials / nodeviations / nowarnings (the profile but
+# not that key), or real. Every non-vocabulary run is logged.
 dials_fixture() {
   gate_fixture 'exit 0'
   mv "$FX/scripts/governance-profile.sh" "$FX/scripts/governance-profile.real.sh"
@@ -4365,16 +4438,19 @@ case "$(cat "$here/../mode")" in
   noprofile) echo '{"profile_source":"declared"}' ;;
   nosource) echo '{"profile":"regulated"}' ;;
   blank) echo '{"profile":"","profile_source":""}' ;;
+  nodials) echo '{"profile":"regulated","profile_source":"declared","deviations":[],"warnings":[]}' ;;
+  nodeviations) echo '{"profile":"regulated","profile_source":"declared","dials":{},"warnings":[]}' ;;
+  nowarnings) echo '{"profile":"regulated","profile_source":"declared","dials":{},"deviations":[]}' ;;
   *) exec bash "$here/governance-profile.real.sh" "$@" ;;
 esac
 STUB
 }
 
-@test "hardening (supporting, proves no scenario): show refuses, and writes nothing, when the resolver fails or names no profile or no profile_source - never empty dials" {
+@test "hardening (supporting, proves no scenario): show refuses, and writes nothing, when the resolver fails or leaves out the profile, profile_source, dials, deviations or warnings - never empty dials" {
   mk_target
   local mode before
   before="$(snapshot)"
-  for mode in fail empty noprofile nosource blank; do
+  for mode in fail empty noprofile nosource blank nodials nodeviations nowarnings; do
     dials_fixture "$mode"
     run bash "$FXREC" show --repo "$TARGET"
     [ "$status" -ne 0 ] || { echo "$mode: show answered: $output" >&2; return 1; }
@@ -4386,7 +4462,7 @@ STUB
   # the same for a repository that has a gate.json: the dials are not left empty
   put_gate '{"protected":[]}'
   before="$(snapshot)"
-  for mode in empty noprofile nosource blank; do
+  for mode in empty noprofile nosource blank nodials nodeviations nowarnings; do
     dials_fixture "$mode"
     run bash "$FXREC" show --repo "$TARGET"
     [ "$status" -ne 0 ] || { echo "gated $mode: show answered: $output" >&2; return 1; }
@@ -4397,7 +4473,7 @@ STUB
   dials_fixture real
   run bash "$FXREC" show --repo "$TARGET"
   [ "$status" -eq 0 ]
-  [ "$(jq -r '.posture.dials.profile' <<<"$output")" = "regulated" ]
+  [ "$(jq -r '.posture.profile' <<<"$output")" = "regulated" ]
 }
 
 @test "hardening (supporting, proves no scenario): show's dials are exactly the resolver's profile and profile_source for every declared rung" {
@@ -4407,15 +4483,15 @@ STUB
     declare_posture "$r"
     rec show --repo "$TARGET"
     [ "$status" -eq 0 ]
-    [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ] || { echo "$r: $output" >&2; return 1; }
-    [ "$(jq -r '.posture.dials.profile' <<<"$output")" = "$r" ]
-    [ "$(jq -r '.posture.dials.profile_source' <<<"$output")" = "declared" ]
+    show_matches_resolver
+    [ "$(jq -r '.posture.profile' <<<"$output")" = "$r" ]
+    [ "$(jq -r '.posture.profile_source' <<<"$output")" = "declared" ]
   done
   # a gated file that omits the key: the resolver's own default and its source
   put_gate '{"protected":[".claude/onboarding.json"]}'
   rec show --repo "$TARGET"
   [ "$status" -eq 0 ]
-  [ "$(jq -c '.posture.dials' <<<"$output")" = "$(posture_of '{profile, profile_source}')" ]
+  show_matches_resolver
 }
 
 @test "hardening (supporting, proves no scenario): with no gate.json only show starts the extra resolver run - check, rungs and validate start none" {

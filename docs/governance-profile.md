@@ -184,7 +184,7 @@ harness checkout against the target's git toplevel, in the order **check →
 declare → record**:
 
 ```sh
-bash scripts/onboard/record.sh show --repo <target>                    # record, declared posture, enforced dials
+bash scripts/onboard/record.sh show --repo <target>                    # record, posture, dials, deviations
 bash scripts/onboard/record.sh rungs                                   # the vocabulary, lowest first
 bash scripts/onboard/record.sh check --repo <target> --rung adopting   # judges the choice; writes nothing
 #   ... declare it in <target>/.claude/gate.json (nothing, for ungated) ...
@@ -359,12 +359,18 @@ than keeping its own list, and it refuses:
   caller who defeats the scrub can also leave no evidence entry. The scrub
   does not undo two effects of its posix round trip: bash 5 leaves
   `inherit_errexit` on, and a caller's `POSIXLY_CORRECT` is not passed on to
-  children. It trusts the rest of its
-  caller's shell too (`PATH`, `IFS`, `SHELLOPTS`). `protects` answers
-  yes only on `deny protected-no-marker`. `check`'s dry run logs nowhere and
-  sees only `~/.gitconfig`, so a `~/`-relative `include` or `includeIf`
-  can make `check` refuse where `set-rung` would succeed. It never makes
-  `check` say yes where `set-rung` refuses. Unless the scrub is defeated, every record written is in the gate's
+  children. It trusts the rest of its caller's shell too (`PATH`, `IFS`,
+  `SHELLOPTS`). `protects` answers yes only on `deny protected-no-marker`.
+  `check`'s dry run logs nowhere, and runs the edit gate with a scratch
+  `HOME` that holds only a link to `~/.gitconfig`. Whatever git resolves
+  against `HOME` differs from the real write: a relative `include.path`, a
+  `~/`-relative `include` or `includeIf`, `~/` in `safe.directory`, and
+  `~/` paths inside the XDG git config. The XDG and system git configs are
+  read in both runs. Such a difference only ever errs toward refusing, so
+  `check` can refuse where `set-rung` would succeed. That is not a promise
+  that `check` never says yes where `set-rung` refuses: `check` does not
+  consult the evidence log, and a `~/.jq` is read only by the real write.
+  Unless the scrub is defeated, every record written is in the gate's
   evidence log before it takes effect: the entry is written and read back
   first, and a log that cannot take it means nothing is recorded. The
   marker is a process guard the runner can satisfy, not a boundary:

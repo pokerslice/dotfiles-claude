@@ -80,12 +80,21 @@ whether the two agree. Show the Operator both:
 bash scripts/onboard/record.sh show --repo /path/to/target-repo   # status "recorded" or "undecided", plus the posture
 ```
 
-Show the Operator `posture.dials` beside the rung: for a repository that is not
-gated, `posture.effective_rung` says `ungated` while the drain enforces the
-dials of `posture.dials.profile` (the resolver's most-governed default,
-`regulated`, with `posture.dials.profile_source`), and choosing `adopting`
-relaxes them. Say so before the Operator answers; it is the resolver's own
-answer, never yours to restate from memory.
+Show the Operator `posture.profile`, `posture.dials`, `posture.deviations` and
+`posture.warnings` beside the rung. They are the resolver's own answer, never
+yours to restate from memory: `posture.profile` (with `posture.profile_source`)
+is the profile the dials start from, and `posture.dials` holds each dial's
+value as a `dials` override in `gate.json` leaves it, whether or not the
+repository is gated. Name every entry of `posture.deviations` and every
+`posture.warnings` entry before the Operator answers: a dial the repository
+has moved off its profile is what the drain reads, whatever the profile says.
+
+Say what the rung question changes, and no more than that. Only some dials are
+read by anything: the drain reads `posture.dials.adoption` and promotion reads
+`posture.dials.coverage`. `ungated` means no edit gate; for a repository that
+is not gated, `posture.effective_rung` says `ungated` however strict
+`posture.profile` is. `adopting` adds the edit gate and relaxes `adoption` and
+`coverage`. Do not describe any other dial as enforced from this answer.
 
 **Offer every rung, ungated included, with what the project signs up for on
 each.** Take the consequences from the harness, not from memory:
