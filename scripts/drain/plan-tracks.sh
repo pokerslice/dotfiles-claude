@@ -97,7 +97,8 @@ _PLAN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _PLAN_REPO="$(cd "${_PLAN_DIR}/../.." && pwd)"
 # Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
 # shellcheck source=/dev/null
-. "${_PLAN_REPO}/home/hooks/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "${_PLAN_REPO}/home/hooks/jq-neutral.sh" ] \
+  || . "${_PLAN_REPO}/home/hooks/jq-neutral.sh"
 
 # The shared tails: files so many items touch that treating them as ordinary
 # overlaps would serialize every batch. They are DATA, not a judgement — and

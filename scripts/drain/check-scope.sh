@@ -123,7 +123,8 @@ set -euo pipefail
 _SCOPE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
 # shellcheck source=/dev/null
-. "${_SCOPE_DIR}/../../home/hooks/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "${_SCOPE_DIR}/../../home/hooks/jq-neutral.sh" ] \
+  || . "${_SCOPE_DIR}/../../home/hooks/jq-neutral.sh"
 
 # The matcher loader, the glob primitives and the untrusted-glob validation all
 # live in plan-tracks.sh, which is sourceable: one copy, one behaviour.

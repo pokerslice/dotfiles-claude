@@ -31,7 +31,7 @@ case "${BASH_SOURCE[0]}" in
   *) _hook_lib_dir=. ;;
 esac
 # shellcheck source=/dev/null
-. "$_hook_lib_dir/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "$_hook_lib_dir/jq-neutral.sh" ] || . "$_hook_lib_dir/jq-neutral.sh"
 unset _hook_lib_dir
 
 # --- jq availability --------------------------------------------------------

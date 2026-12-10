@@ -18,7 +18,7 @@ case "${BASH_SOURCE[0]}" in
   *) _forge_lib_dir=. ;;
 esac
 # shellcheck source=/dev/null
-. "$_forge_lib_dir/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "$_forge_lib_dir/jq-neutral.sh" ] || . "$_forge_lib_dir/jq-neutral.sh"
 unset _forge_lib_dir
 
 [ -n "${_FORGE_LIB_LOADED:-}" ] && return 0

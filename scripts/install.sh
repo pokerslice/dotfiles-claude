@@ -21,7 +21,8 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
 # shellcheck source=/dev/null
-. "$REPO_DIR/home/hooks/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "$REPO_DIR/home/hooks/jq-neutral.sh" ] \
+  || . "$REPO_DIR/home/hooks/jq-neutral.sh"
 CLAUDE_DIR="$HOME/.claude"
 # This script's own repo-relative path. Derived, not spelled, because
 # --print-projection lists it: the projection DEFINITION is projected content

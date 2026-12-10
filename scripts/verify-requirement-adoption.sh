@@ -477,7 +477,8 @@ _adopt_harness_root="$(cd -P -- "$(dirname -- "$_adopt_self")/.." 2>/dev/null &&
 _adopt_resolver="$_adopt_harness_root/scripts/governance-profile.sh"
 # Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
 # shellcheck source=/dev/null
-. "$_adopt_harness_root/home/hooks/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "$_adopt_harness_root/home/hooks/jq-neutral.sh" ] \
+  || . "$_adopt_harness_root/home/hooks/jq-neutral.sh"
 
 # Running out of the tree being judged is LEGITIMATE and necessary — it is how
 # the harness checks itself, and how any repo that vendors the harness checks

@@ -432,7 +432,8 @@ HARNESS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 # own do: the neutral jq of home/hooks/jq-neutral.sh. _rec_jq (below) keeps its
 # own fixed HOME and working directory, which the text rules' include needs.
 # shellcheck source=/dev/null
-. "$HARNESS_ROOT/home/hooks/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "$HARNESS_ROOT/home/hooks/jq-neutral.sh" ] \
+  || . "$HARNESS_ROOT/home/hooks/jq-neutral.sh"
 RESOLVER="$HARNESS_ROOT/scripts/governance-profile.sh"
 HOOK_LIB="$HARNESS_ROOT/home/hooks/lib.sh"
 EDIT_GATE="$HARNESS_ROOT/home/hooks/gate-tracked-edit.sh"

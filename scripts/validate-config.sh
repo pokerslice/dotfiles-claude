@@ -43,7 +43,7 @@ VC_SECTIONS="$(sed -nE 's/^[[:space:]]*echo "== (.*) =="$/\1/p' "${BASH_SOURCE[0
 cd "$ROOT" || exit 1
 # Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
 # shellcheck source=/dev/null
-. home/hooks/jq-neutral.sh 2>/dev/null || true
+[ ! -f home/hooks/jq-neutral.sh ] || . home/hooks/jq-neutral.sh
 fail=0
 fix=0
 
@@ -2352,9 +2352,11 @@ rm -rf "$mt_neg_dir"
 #   * it has no jq command word, and none of the refused shapes below; or
 #   * it sources jq-neutral.sh, or lib.sh from its OWN directory where that
 #     lib.sh itself sources jq-neutral.sh, before its first jq command word:
-#     a `.`/`source` that is the first command of its list (not after &&, ||
-#     or |), at the top level of the file, outside any function, if, loop,
-#     case, { } or ( ) — a source that may not run does not count; and
+#     a `.`/`source` at the top level of the file, outside any function, if,
+#     loop, case, { } or ( ), that is the first command of its list, or comes
+#     only after a test of that same file's existence (`[ ! -f P ] || . P`,
+#     `[ -f P ] && . P`) — a source that may not run when its file is there
+#     does not count; and
 #   * the only refused shape in it is one the allowlist names, by file,
 #     enclosing function and shape: _fb_jq (scripts/feedback/lib.sh) and
 #     _rec_jq (scripts/onboard/record.sh), which `exec jq` from a fixed
@@ -2385,10 +2387,12 @@ rm -rf "$mt_neg_dir"
 # $x points); jq run by a file outside these three trees, or by a non-shell
 # program; and jq in the fenced shell blocks of SKILL.md and references/*.md,
 # which the agent runs in its own shell (AB#1079). Nor does it check that a
-# sourced file exists when the script runs: every source line is tolerant
-# (`2>/dev/null || true`, so a partial copy of a directory still runs), and a
-# missing file leaves the bare jq — the copies check holds the files present in
-# the tree, `install.sh --check` the projected ones. It is a lexer, not bash: a
+# sourced file exists when the script runs: the harness guards each source with
+# `[ ! -f P ] ||` (a partial copy of a directory still runs; bash 3.2 under
+# `set -e` exits on a `.` of a missing file, `|| true` or not), so a missing
+# file leaves the bare jq — the copies check holds the files present in the
+# tree, `install.sh --check` the projected ones. The guard's path is compared
+# as lexed, each $(...) in it read as one "$". It is a lexer, not bash: a
 # construct it misreads could hide a call (it fails CLOSED only where the
 # misreading surfaces a jq command word); the decoy control below holds the
 # constructs this tree uses, and docs/security.md states the residual.
@@ -2421,7 +2425,7 @@ jqn_scan() {
       cur[l] = ""; inw[l] = 0; nw[l] = 0; w1[l] = ""; rt[l] = 0; arr[l] = 0
       pd[l] = 0; sb[l] = 0; cd[l] = 0; launch[l] = ""; lname[l] = ""
       lsub[l] = 0; srcp[l] = 0; lastsep[l] = "nl"; cmdsep[l] = "nl"; casen[l] = 0
-      skipa[l] = 0; ar[l] = 0; pipesh[l] = ""
+      skipa[l] = 0; ar[l] = 0; pipesh[l] = ""; cw[l] = ""; pw[l] = ""; psep[l] = "nl"
     }
     # Contexts: C the file, P $( ) <( ) >( ), B backticks, D double quotes,
     # S single quotes, A $-single quotes, V ${ }, H a here-document body.
@@ -2452,10 +2456,22 @@ jqn_scan() {
       if (v == "." || v == "source") srcp[l] = 1
     }
     function cs(l) { return casen[l] ? cst[l, casen[l]] : 0 }
+    # surely: the source of v runs whenever v exists. It is the first command
+    # of its list, or the second after a test of exactly that file, which
+    # itself is first: `[ -f v ] && . v` or `[ ! -f v ] || . v`.
+    function first(s) { return s != "&&" && s != "||" && s != "|" }
+    function surely(l, v) {
+      if (first(cmdsep[l])) return 1
+      if (!first(psep[l])) return 0
+      if (cmdsep[l] == "&&" && (pw[l] == "[ -f " v " ]" || pw[l] == "test -f " v)) return 1
+      if (cmdsep[l] == "||" && (pw[l] == "[ ! -f " v " ]" || pw[l] == "test ! -f " v)) return 1
+      return 0
+    }
     function endcmd(l, sep) {
       nw[l] = 0; w1[l] = ""; launch[l] = ""; lname[l] = ""; lsub[l] = 0; srcp[l] = 0
       rt[l] = 0; skipa[l] = 0; lastsep[l] = sep
       if (sep != "|") pipesh[l] = ""
+      pw[l] = cw[l]; psep[l] = cmdsep[l]; cw[l] = ""; cmdsep[l] = sep
     }
     function opened(l) { cd[l]++; if (l == 1 && cd[1] == 1 && pfn != "") { fn = pfn; pfn = "" } }
     function closed(l) { if (cd[l] > 0) cd[l]--; if (l == 1 && cd[1] == 0) fn = "" }
@@ -2467,6 +2483,7 @@ jqn_scan() {
       if (!inw[l]) return
       v = cur[l]; cur[l] = ""; inw[l] = 0
       if (rt[l]) { rt[l] = 0; return }
+      cw[l] = (cw[l] == "") ? v : cw[l] " " v
       if (arr[l] > 0) return
       k = cs(l)
       if (k == 2) {
@@ -2492,8 +2509,7 @@ jqn_scan() {
       if (fnext) { fnext = 0; fndef(l, v); return }
       if (srcp[l] && nw[l] == 2) {
         srcp[l] = 0
-        if (v ~ /(^|\/)(jq-neutral|lib)\.sh$/ && l == 1 && cd[1] == 0 && fn == "" \
-            && cmdsep[l] != "&&" && cmdsep[l] != "||" && cmdsep[l] != "|") {
+        if (v ~ /(^|\/)(jq-neutral|lib)\.sh$/ && l == 1 && cd[1] == 0 && fn == "" && surely(l, v)) {
           if (!firstjq && !srcline) { srcline = FNR; srckind = (v ~ /jq-neutral\.sh$/) ? "N" : "L" }
           else if (!latesrc) latesrc = FNR
         }
@@ -2898,7 +2914,11 @@ v="$(jq -n 1)"
 . "$d/jq-neutral.sh"
 JQNFIX
 jqn_fixture cond-source.sh <<'JQNFIX'
-[ -f "$d/jq-neutral.sh" ] && . "$d/jq-neutral.sh"
+[ -n "$want" ] && . "$d/jq-neutral.sh"
+jq -n 1
+JQNFIX
+jqn_fixture other-guard.sh <<'JQNFIX'
+[ ! -f "$d/other.sh" ] || . "$d/jq-neutral.sh"
 jq -n 1
 JQNFIX
 jqn_fixture fn-source.sh <<'JQNFIX'
@@ -2940,7 +2960,8 @@ jqn_control fndef "function named jq" "$jqn_dir/fndef.sh"
 jqn_control unset "unset -f jq" "$jqn_dir/unset.sh"
 jqn_control no-source "missing source line" "$jqn_dir/no-source.sh"
 jqn_control late-source "late source line" "$jqn_dir/late-source.sh"
-jqn_control no-source "source after &&" "$jqn_dir/cond-source.sh"
+jqn_control no-source "source after an unrelated &&" "$jqn_dir/cond-source.sh"
+jqn_control no-source "source guarded by another file" "$jqn_dir/other-guard.sh"
 jqn_control no-source "source inside a function" "$jqn_dir/fn-source.sh"
 jqn_control no-source "source inside an if" "$jqn_dir/if-source.sh"
 jqn_control lib "lib.sh that does not source jq-neutral.sh" "$jqn_dir/plainlib/lib.sh" "$jqn_dir/plainlib/hook.sh"
@@ -2952,7 +2973,8 @@ jqn_fixture decoy.sh <<'JQNFIX'
 #!/usr/bin/env bash
 # command jq, exec jq, env jq, /usr/bin/jq and bash -c 'jq' in a comment
 set -euo pipefail
-. "$(dirname -- "${BASH_SOURCE[0]}")/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "$(dirname -- "${BASH_SOURCE[0]}")/jq-neutral.sh" ] \
+  || . "$(dirname -- "${BASH_SOURCE[0]}")/jq-neutral.sh"
 type -P jq >/dev/null 2>&1 || { echo "jq is not on PATH; command jq would fail" >&2; exit 1; }
 msg='exec jq and xargs jq are refused'
 x="$(printf '{"a":1}' | jq -r '.a | tostring | test("jq")')"

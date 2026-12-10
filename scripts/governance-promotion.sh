@@ -393,7 +393,8 @@ harness_root="$(cd -P -- "$(dirname -- "$self")/.." 2>/dev/null && pwd -P)" || s
 resolver="$harness_root/scripts/governance-profile.sh"
 # Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
 # shellcheck source=/dev/null
-. "$harness_root/home/hooks/jq-neutral.sh" 2>/dev/null || true
+[ ! -f "$harness_root/home/hooks/jq-neutral.sh" ] \
+  || . "$harness_root/home/hooks/jq-neutral.sh"
 adopt="$harness_root/scripts/verify-requirement-adoption.sh"
 forge_loader="$harness_root/scripts/forge/load-config.sh"
 for f in "$resolver" "$adopt" "$forge_loader"; do
