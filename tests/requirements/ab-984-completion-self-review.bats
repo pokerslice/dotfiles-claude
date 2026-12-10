@@ -257,3 +257,43 @@ DOC='  doc README.md: the gate refuses x => scripts/x.sh'
   run --separate-stderr bash "$CCR" --handoff "$BATS_TEST_TMPDIR/absent" <"$BATS_TEST_TMPDIR/report"
   [ "$status" -eq 65 ]
 }
+
+# --- AB#984: the REQ-543 meta-check discovers check-completion-report.sh ----
+#
+# scripts/validate-config.sh discovers a scripts/drain/check-*.sh tagged
+# `# @enforcement-gate` as the gate script:<name>, which then needs a row in
+# tests/gate-falsification.manifest. validate-config.sh runs from its own
+# location, so each test runs a clone of the tree (tests/lib/fixture-repo)
+# with the files this mechanism reads laid on top, and mutates the clone.
+
+load '../lib/fixture-repo'
+
+meta_fixture() {
+  FX="$BATS_TEST_TMPDIR/repo"
+  fixture_repo_build_template "$REPO" "$FX" \
+    scripts/validate-config.sh scripts/drain/check-completion-report.sh \
+    tests/gate-falsification.manifest tests/gate-falsification.baseline \
+    tests/requirements/ab-984-completion-self-review.bats
+}
+
+# @falsifies section:Enforcement gates carry a falsification artifact (REQ-543)
+@test "AB984: validate-config fails when the manifest loses the check-completion-report rows" {
+  meta_fixture
+  grep -q '^script:check-completion-report|' "$FX/tests/gate-falsification.manifest"
+  grep -v '^script:check-completion-report|' "$FX/tests/gate-falsification.manifest" >"$BATS_TEST_TMPDIR/m"
+  cp "$BATS_TEST_TMPDIR/m" "$FX/tests/gate-falsification.manifest"
+  run bash "$FX/scripts/validate-config.sh"
+  [ "$status" -ne 0 ]
+  [[ $output == *"FAIL: gate 'script:check-completion-report' has no entry in tests/gate-falsification.manifest"* ]]
+}
+
+# @falsifies section:Enforcement gates carry a falsification artifact (REQ-543)
+@test "AB984: validate-config fails when check-completion-report loses its enforcement-gate tag and keeps its rows" {
+  meta_fixture
+  grep -q '^# @enforcement-gate$' "$FX/scripts/drain/check-completion-report.sh"
+  grep -v '^# @enforcement-gate$' "$FX/scripts/drain/check-completion-report.sh" >"$BATS_TEST_TMPDIR/s"
+  cp "$BATS_TEST_TMPDIR/s" "$FX/scripts/drain/check-completion-report.sh"
+  run bash "$FX/scripts/validate-config.sh"
+  [ "$status" -ne 0 ]
+  [[ $output == *"names gate 'script:check-completion-report', which no longer exists"* ]]
+}

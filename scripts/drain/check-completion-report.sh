@@ -22,6 +22,11 @@
 # AB#984 at its 2026-11-11 triage). The drain runs the HARNESS checkout's copy
 # on every writer hand-back (SKILL.md § 2c) and re-dispatches on exit 3.
 #
+# The tag below makes scripts/validate-config.sh's REQ-543 meta-check discover
+# this script as the gate script:check-completion-report, which then needs a
+# row in tests/gate-falsification.manifest.
+# @enforcement-gate
+#
 # ---------------------------------------------------------------------------
 # I/O
 # ---------------------------------------------------------------------------

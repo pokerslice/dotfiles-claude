@@ -327,8 +327,9 @@ to its base content and asserts the test goes red — NOT an ad-hoc sed/perl
 mutation of the source, which mangles the file into a different failure that
 proves nothing about the test's dependence on the change. This repo's
 mechanically-checked scope for that rule today is `home/hooks/*.sh`,
-`scripts/git-hooks/pre-commit`, and named `== ... ==` sections in
-`scripts/validate-config.sh` — see `tests/gate-falsification.manifest`'s
+`scripts/git-hooks/pre-commit`, named `== ... ==` sections in
+`scripts/validate-config.sh`, and each `scripts/drain/check-*.sh` that opts in
+with a `# @enforcement-gate` line — see `tests/gate-falsification.manifest`'s
 header for the exact boundary. `.github/workflows/*.yml` step-level gates are
 real enforcement too but are NOT yet in that mechanically-checked set; treat
 the rule as applying to them by convention, not by an automated backstop,

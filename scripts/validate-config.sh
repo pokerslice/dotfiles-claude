@@ -4667,13 +4667,14 @@ FALSIFICATION_MANIFEST="tests/gate-falsification.manifest"
 FALSIFICATION_BASELINE="tests/gate-falsification.baseline"
 MIN_ANCHOR_LEN=20
 
-# gate_title <gate-id> — strip the hook:/section: prefix, for the self-header
-# anchor ban below.
+# gate_title <gate-id> — strip the hook:/section:/script: prefix, for the
+# self-header anchor ban below.
 # shellcheck disable=SC2329  # called by gfc_check_row, a gfc_rows callback
 gate_title() {
   case "$1" in
     hook:*) printf '%s' "${1#hook:}" ;;
     section:*) printf '%s' "${1#section:}" ;;
+    script:*) printf '%s' "${1#script:}" ;;
     *) printf '%s' "$1" ;;
   esac
 }
@@ -5060,7 +5061,8 @@ gate_falsification_check() {
 # missed 4 indented sections inside the board-port contract's else-branch:
 # validate-config.sh's own "adapter declarations" and "operation set" checks
 # were invisible to this gate) — so a new section that ships without a
-# manifest line fails this gate the same run it was added.
+# manifest line fails this gate the same run it was added — and every drain
+# check script tagged `# @enforcement-gate` (see below).
 real_gates="$(mktemp "${TMPDIR:-/tmp}/validate-config-real-gates.XXXXXX")"
 find home/hooks -name '*.sh' ! -name 'lib.sh' ! -name 'jq-neutral.sh' -exec basename {} .sh \; \
   | sed 's/^/hook:/' >>"$real_gates"
@@ -5068,6 +5070,19 @@ if [ -f scripts/git-hooks/pre-commit ]; then
   echo "hook:git-pre-commit" >>"$real_gates"
 fi
 sed -n 's/^\(..*\)$/section:\1/p' <<<"$VC_SECTIONS" >>"$real_gates"
+# AB#984: a drain check script (scripts/drain/check-*.sh) that carries a
+# `# @enforcement-gate` line is a gate too, as script:<name>. Opt-in, not every
+# check-*.sh: check-scope.sh, check-spec-pass.sh and check-batch-belongs.sh
+# have tests but none tagged `@falsifies script:<name>`, so discovering them
+# all would fail this gate on scripts this change does not touch. The tag
+# cannot be dropped quietly: a row whose script lost its tag fails below as a
+# gate "which no longer exists".
+for _gfc_script in scripts/drain/check-*.sh; do
+  [ -f "$_gfc_script" ] || continue
+  if grep -qE '^# @enforcement-gate[[:space:]]*$' "$_gfc_script"; then
+    printf 'script:%s\n' "$(basename "$_gfc_script" .sh)" >>"$real_gates"
+  fi
+done
 
 if gfc_out="$(gate_falsification_check "$real_gates" "$FALSIFICATION_MANIFEST" "$FALSIFICATION_BASELINE")"; then
   covered_n="$(printf '%s\n' "$gfc_out" | grep -c '^ok:.*— covered')"
