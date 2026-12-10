@@ -1025,6 +1025,17 @@ BATS run proves less than its count suggests until AB#727 lands: up to ~146
 mid-test `!` assertions in `tests/**` may be vacuous, because bats does not fail
 a test on them.
 
+jq loads `~/.jq` into every program it runs, where a definition can replace a
+builtin, so a planted or broken `~/.jq` could change a gate's verdict. Every jq
+that a shell file under `scripts/`, `home/hooks/` or `home/skills/` runs is the
+function in `home/hooks/jq-neutral.sh`, which runs jq with `HOME=/dev/null`
+(AB#1054); `scripts/validate-config.sh` § "jq runs HOME-neutral (AB#1054)" holds
+that statically, and refuses the routes around the function (`command jq`,
+`exec jq`, a path to jq, a launcher, a child shell). **Residual:** jq in the
+fenced shell blocks of `SKILL.md` and `references/*.md` files, which the agent
+runs in its own shell, still loads the user's `~/.jq` (AB#1079); and the check is
+a lexer, not bash, so a jq command word built at run time is not seen.
+
 - **Managed settings (non-overridable) — when deployed.** OS-level managed
   settings take precedence over user, project, and local settings, cannot be
   bypassed by users, and are cumulative for deny lists — so security-critical
