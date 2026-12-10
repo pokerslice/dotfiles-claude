@@ -30,6 +30,18 @@
 # as debt, not silently assumed covered. Do not read "every enforcement
 # mechanism" in the docs as "every CI step" until that gap is closed.
 #
+# The same boundary leaves out the drain's own check scripts. The meta-check
+# discovers only hook: and section: ids, and it FAILS a row naming any other
+# id ("which no longer exists"), so scripts/drain/check-completion-report.sh
+# (AB#984: the completion report's self_review and fix-round class_inventory)
+# cannot have a row here until that discovery reaches scripts/drain/check-*.sh.
+# Its falsifier exists and is runnable today, recorded here so it is not lost:
+#   bash scripts/drain/falsify.sh --worktree . --base <the item's base> \
+#     --impl scripts/drain/check-completion-report.sh \
+#     --test 'bats -f AB984 tests/requirements/ab-984-completion-self-review.bats'
+# Its tests carry `# @falsifies script:check-completion-report` so the row can
+# be added without re-tagging them.
+#
 # scripts/validate-config.sh's "Falsification manifest is current" gate reads
 # this file MECHANICALLY, and verifies each `covered` line points at a REAL,
 # SPECIFIC, ALREADY-RUNNING control — not just that some string exists in some

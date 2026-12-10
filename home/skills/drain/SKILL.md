@@ -916,10 +916,41 @@ printf 'AB#%s round %s: finish this round and hand back once. Stopped by: %s.\n'
 ```
 
 The resumed writer's report is round N's completion report only after the
-checks every completion report gets (`handoff.md`: `class_inventory`, changed
-files against `target_files`, the verify result). (AB#800 round 3: the round's
-writer stopped before handing back, and the rule above left no way to finish the
-round.)
+checks every completion report gets (`handoff.md`: the report check below,
+changed files against `target_files`, the verify result). (AB#800 round 3: the
+round's writer stopped before handing back, and the rule above left no way to
+finish the round.)
+
+**Every writer hand-back is checked before it is accepted** (AB#984, absorbing
+AB#709). Every writer handoff — the first dispatch and each fix round — carries
+`round:` (the dispatch round, N above) and `finding_ids:` (`none` on round 1; on
+a fix round, the ids of its `$findings` lines, the breadcrumb line excluded).
+Before the dispatch, the orchestrator writes the handoff block exactly as sent
+to `$REVIEW_DIR/$id-dispatch-$N.handoff`; on the hand-back, it writes the
+writer's whole final message to `$REVIEW_DIR/$id-dispatch-$N.report` — both with
+the file-write tool. They are named `dispatch`, not `round`, so the resume rule
+above, which refuses on any `$id-round-$N.*` file, does not see them. Then:
+```sh
+set -o pipefail
+D="$REVIEW_DIR/$id-dispatch-$N"
+rc=0
+bash "$HARNESS/scripts/drain/check-completion-report.sh" --handoff "$D.handoff" <"$D.report" || rc=$?
+case $rc in
+  0) ;;
+  3) echo "[drain] $id round $N: completion report refused — fresh dispatch of the same round" ;;
+  *) echo "[drain] $id round $N: the report could not be judged (the handoff is malformed) — STOP"; exit 1 ;;
+esac
+```
+Exit **3** refuses the report: the round goes to a fresh writer with the same
+handoff, and the refusal's `violations` lines — the script's own text, which
+quotes report lines and is therefore framed by `untrusted-block.jq` — travel in
+its `prior_rounds`. The script requires a `self_review` (the writer's own pass
+against the reviewer's standard, `implementer.md` § Before you hand back) with a
+falsifying run for every changed test file and a `live` entry for every changed
+hook, and, on a fix round, a `class_inventory` line for every dispatched finding
+id with its dispatched class. Its header lists the shapes and what it does not
+check. The spec pass's test-writer report is not checked here: it is judged by
+`check-spec-pass.sh` and its `red` verdicts, above.
 
 ### 2d. Verify
 Run the item's validated `verify_command`; read the **full** output, not the

@@ -150,6 +150,8 @@ routing:         <agent>
 isolation:       worktree
 workspace:       <absolute path to the item's worktree>
 branch:          <the item's branch>
+round:           <n>                        # writer dispatches: 1 for the first, N+1 for the fix round after review round N
+finding_ids:     none | [<id>, ...]         # writer dispatches: none on round 1; on a fix round, the ids of the `findings` lines
 spec_pass:       |                          # after the spec pass (SKILL.md § 2c's second block prints it), or `n/a (no Satisfies)`
   commit: <full sha of the spec commit>
   base:   <full sha of the commit the worktree was created from (SKILL.md § 2b)>
@@ -237,20 +239,68 @@ verify_command: <exact command>
 verify_result:  pass | fail
 verifies:       [REQ-<id>, ...]   # from @verifies annotations on the tests
 test_evidence:  <output summary>
-class_inventory: <fix rounds only — see below>
+self_review:    |                 # required on every report — see below
+  tag <file>: <test> => REQ-<id> GENUINE | WEAK
+  test <file>: <test> => <falsify.sh command> => falsified, exit_on_base <n>
+  doc <file>: <claim> => <mechanism> | unenforced
+  live <hook file>: <rule> => gate-log <the entry's JSON line> | pending: <why>
+class_inventory: |                # fix rounds only — see below
+  <finding id> <class>: <instance> => fixed | not-applicable: <why>
 notes:          <anything the drain must know>
 ```
+
+**The drain checks every writer's report with a script.** Each writer
+hand-back — the first dispatch and every fix round — is piped to the harness
+checkout's `scripts/drain/check-completion-report.sh --handoff <the handoff
+sent>` (SKILL.md § 2c). Exit 3 refuses the report and the writer is
+re-dispatched; exit 65 means the drain's own handoff is malformed, a STOP. The
+script's header lists the exact entry shapes it accepts and what it does not
+check. The spec pass's test-writer hand-back is checked by
+`check-spec-pass.sh` and its recorded `red` verdicts instead (SKILL.md § 2c).
+
+**`self_review` is required on every report.** It is the writer's own pass
+against the reviewer's standard (`home/agents/implementer.md` § Before you hand
+back), one entry per line (`→` is accepted for `=>`):
+- `tag` — each `@verifies` tag the change adds, or whose test body it changes,
+  with the writer's verdict, GENUINE or WEAK, as SKILL.md § 2e step 4 defines
+  them. A FORGED tag is fixed before hand-back, and the script refuses one.
+- `test` — each new or changed test, with its falsifying run: the
+  `scripts/drain/falsify.sh` command and its red result (`falsified,
+  exit_on_base <n>`, the test's exit on the reverted tree). A spec-pass test
+  still awaiting binding is listed as `=> awaiting binding <n>` instead.
+- `doc` — each new claim a doc or comment makes, with the mechanism that
+  enforces it, or `unenforced`.
+- `live` — each changed hook. Live-fire outranks a fixture pass for an
+  enforcement claim: a hook's claim is complete only with a live-fire denial,
+  a real session's tool call refused by the installed hook, evidenced by the
+  real gate-log entry it wrote (its JSON line from `~/.claude/gate-log.jsonl`).
+  A fixture pass alone is not that evidence. Until the hook is installed, the
+  entry is `pending: <why>` and the report calls the hook fixture-verified, not
+  enforced.
+- `none: <why>` — only as the one entry, for a change with no tag, test, claim
+  or hook.
+
+The script refuses a report with no `self_review`, an empty one, a line that is
+none of these shapes or still holds a `<placeholder>`, a test file in
+`changed_files` with no `test` entry, and a hook (`home/hooks/*.sh` but
+`lib.sh`, or `.claude/hooks/*.sh`) with no `live` entry. It reads the report,
+not the diff: that every tag and every claim is listed, that a falsify command
+was really run and that a gate-log line is real are left to § 2e's reviewer and
+annotation audit, unenforced by the script.
 
 **`class_inventory` is required on every fix round** (a dispatch that answers
 review findings). For each finding, it names the finding's *class* and lists
 every instance of that class in the change — each with its disposition (fixed,
 not-applicable + why) — not only the instance the reviewer quoted. A literal
-placeholder, or one instance per class, is not an inventory. Process step: the
-orchestrator checks the inventory against the findings it dispatched before it
-sends the fix to confirm review, and re-dispatches when it is missing or covers
-only the quoted instances. This is orchestrator-checked today, not script-checked
-— <!-- DEFERRED: AB#709 --> the gate (a `round:`/`finding_ids:` handoff pair and
-`scripts/drain/check-completion-report.sh`) is AB#709. (LF PoC drain,
+placeholder, or one instance per class, is not an inventory. The handoff's
+`round:`/`finding_ids:` pair makes it checkable: on a round of 2 or more,
+`check-completion-report.sh` refuses the report unless every dispatched finding
+id has at least one `<id> <class>: <instance> => fixed | not-applicable: <why>`
+line, with the class the handoff's `findings` line gave it, and no line names a
+finding the round did not dispatch; the drain re-dispatches it before it sends
+the fix to confirm review. Whether the lines cover *every* instance of the class,
+rather than the quoted one, is still the confirm reviewer's judgement — no shape
+check makes it. (LF PoC drain,
 2026-10-02..05: three protected items took 3–4 review rounds each on a single
 class — schema `$ref` forms, module-file-only assertions, in-container probes —
 because each round fixed the quoted instance. The round dispatched with an
