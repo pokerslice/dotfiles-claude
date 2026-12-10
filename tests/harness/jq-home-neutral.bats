@@ -406,3 +406,86 @@ fx() { cat >"$FXT/scripts/$1"; }
   as_home "$BAD_HOME" "$BATS_TEST_TMPDIR" /dev/null bash "$s/scripts/governance-profile.sh" --gate-file "$BATS_TEST_TMPDIR/gate.json"
   [ "$RC" -ne 0 ] || { echo "the missing-file fallback was neutral anyway: $OUT"; false; }
 }
+
+# =============================================================================
+# Fix round 2 (AB#1054): a jq that does not RUN with HOME=/dev/null is not a jq.
+# =============================================================================
+
+# mk_shim_jq — a jq the way a version manager (asdf, mise) installs it: a shim
+# first on PATH that finds the real binary through $HOME. Under the neutral jq's
+# HOME=/dev/null it cannot, and exits non-zero on every call. Sets SHIM_HOME (the
+# HOME it works under) and SHIM_PATH (a PATH with the shim first).
+mk_shim_jq() {
+  local real
+  real="$(type -P jq)"
+  SHIM_HOME="${BATS_TEST_TMPDIR}/shim-home"
+  mkdir -p "$SHIM_HOME/.fakevm" "${BATS_TEST_TMPDIR}/shim-bin"
+  ln -sf "$real" "$SHIM_HOME/.fakevm/jq"
+  printf '#!/bin/sh\nexec "$HOME/.fakevm/jq" "$@"\n' >"${BATS_TEST_TMPDIR}/shim-bin/jq"
+  chmod +x "${BATS_TEST_TMPDIR}/shim-bin/jq"
+  SHIM_PATH="${BATS_TEST_TMPDIR}/shim-bin:$PATH"
+  # the premise: the shim works under its HOME and fails under HOME=/dev/null
+  [ "$(HOME="$SHIM_HOME" PATH="$SHIM_PATH" jq -n 1)" = "1" ]
+  ! HOME=/dev/null PATH="$SHIM_PATH" jq -n 1 >/dev/null 2>&1
+}
+
+# @verifies REQ-384
+@test "REQ-384: with a jq that needs \$HOME to find its binary, the edit gate takes the no-jq path and denies a protected edit instead of allowing it silently" {
+  mk_shim_jq
+  local r="${BATS_TEST_TMPDIR}/gated" in
+  mk_gated "$r"
+  in="$(edit_input "$r")"
+  as_home "$SHIM_HOME" "$r" "$in" env PATH="$SHIM_PATH" "$HOOKS/gate-tracked-edit.sh"
+  [ "$RC" -eq 2 ] || { echo "exit $RC (a silent allow is 0): $OUT"; false; }
+  grep -qF "BLOCKED" <<<"$OUT" || { echo "$OUT"; false; }
+  grep -qF "does not run with HOME=/dev/null" <<<"$OUT" || { echo "the cause is not named: $OUT"; false; }
+}
+
+# @verifies REQ-384
+@test "REQ-384: with a jq that needs \$HOME to find its binary, the default-branch guard warns that it is INERT and records a fault instead of exiting silently" {
+  mk_shim_jq
+  local r="${BATS_TEST_TMPDIR}/trunkrepo"
+  mk_trunk "$r"
+  printf '{"tool_name":"Bash","tool_input":{"command":"git commit -m wip"}}' >"${BATS_TEST_TMPDIR}/guard.json"
+  as_home "$SHIM_HOME" "$r" "${BATS_TEST_TMPDIR}/guard.json" env PATH="$SHIM_PATH" "$HOOKS/guard-default-branch.sh"
+  grep -qF "INERT" <<<"$OUT" || { echo "no INERT warning (rc=$RC): $OUT"; false; }
+  grep -qF "does not run with HOME=/dev/null" <<<"$OUT" || { echo "the cause is not named: $OUT"; false; }
+  grep -qF '"event":"fault"' "$SHIM_HOME/.claude/gate-log.jsonl" || { echo "no fault recorded"; false; }
+}
+
+@test "session-context.sh says the gates are INERT when jq does not run with HOME=/dev/null (supporting, proves no scenario)" {
+  mk_shim_jq
+  local r="${BATS_TEST_TMPDIR}/gated"
+  mk_gated "$r"
+  printf '{"cwd":"%s"}' "$r" >"${BATS_TEST_TMPDIR}/sc.json"
+  as_home "$SHIM_HOME" "$r" "${BATS_TEST_TMPDIR}/sc.json" env PATH="$SHIM_PATH" "$HOOKS/session-context.sh"
+  grep -qF "INERT" <<<"$OUT" || { echo "$OUT"; false; }
+}
+
+@test "install.sh --check fails and names the cause when the jq on PATH does not run with HOME=/dev/null (supporting, proves no scenario)" {
+  mk_shim_jq
+  as_home "$SHIM_HOME" "$BATS_TEST_TMPDIR" /dev/null env PATH="$SHIM_PATH" bash "$REPO_ROOT/scripts/install.sh" --check
+  grep -F "does not run with HOME=/dev/null" <<<"$OUT" | grep -qF "jq" || { echo "$OUT"; false; }
+  ! grep -qF "jq is available" <<<"$OUT" || { echo "--check said jq is available: $OUT"; false; }
+}
+
+@test "validate-config.sh's Prerequisites check fails and names the cause when the jq on PATH does not run with HOME=/dev/null (supporting, proves no scenario)" {
+  mk_shim_jq
+  run env HOME="$SHIM_HOME" PATH="$SHIM_PATH" bash -c 'cd "$1" && bash scripts/validate-config.sh 2>&1 | head -3' _ "$REPO_ROOT"
+  grep -F "FAIL: " <<<"$output" | grep -qF "does not run with HOME=/dev/null" || { echo "$output"; false; }
+}
+
+@test "hook_require_jq still reports a missing jq when a function named jq exists and the PATH holds none, and records the fault under the test's HOME (supporting, proves no scenario)" {
+  # the round-1 guarantee, kept: `type -P` AND runs
+  local nojq="${BATS_TEST_TMPDIR}/nojq-bin"
+  no_jq_path "$nojq"
+  run env HOME="${BATS_TEST_TMPDIR}/h-empty" bash -c '
+    jq() { :; }
+    source "$1/lib.sh"
+    PATH="$2"
+    hook_require_jq probe-hook
+  ' _ "$HOOKS" "$nojq"
+  [ "$status" -ne 0 ]
+  grep -qF "jq is not on PATH" <<<"$output" || { echo "$output"; false; }
+  grep -qF '"hook":"probe-hook"' "${BATS_TEST_TMPDIR}/h-empty/.claude/gate-log.jsonl" || { echo "fault not recorded under the test's HOME"; false; }
+}

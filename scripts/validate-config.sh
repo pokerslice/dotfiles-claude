@@ -69,11 +69,16 @@ echo "== Prerequisites =="
 # re-implements 'type -P jq' inline instead of calling this function can
 # stay green after the real check regresses (the AB#535 lesson; pr-review
 # round 2 on AB#548 caught 11 controls doing exactly that retyped-copy dodge).
-# `type -P`: `command -v jq` finds the neutral jq FUNCTION (AB#1054).
-jq_available() { type -P jq >/dev/null 2>&1; }
+# `type -P` AND runs: `command -v jq` finds the neutral jq FUNCTION, and a jq
+# that is found but cannot run with HOME=/dev/null (a version-manager shim that
+# needs $HOME) fails every call the hooks make (AB#1054).
+jq_available() { type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; }
 
 if jq_available; then
   echo "ok:   jq is available ($(jq --version 2>/dev/null))"
+elif jq_bin="$(type -P jq 2>/dev/null)" && [ -n "$jq_bin" ]; then
+  echo "FAIL: jq at $jq_bin does not run with HOME=/dev/null — the governance hooks run every jq that way, so they would be inert and this linter cannot run"
+  fail=1
 else
   echo "FAIL: jq is not on PATH — the governance hooks would be inert and this linter cannot run"
   fail=1
@@ -90,6 +95,19 @@ if (PATH="/nonexistent-prereq-548-$$" jq_available); then
 else
   echo "ok:   negative control — jq_available reports jq missing on a PATH stripped of it, confirming the Prerequisites gate above has teeth"
 fi
+# ...and a jq that is FOUND but cannot run with HOME=/dev/null (a version-manager
+# shim: it resolves the real jq through $HOME) is missing too (AB#1054). The
+# shim is a one-line script in a scratch directory put first on PATH.
+jq_shim_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-jqshim.XXXXXX")"
+printf '#!/bin/sh\nexec "$HOME/.fakevm/jq" "$@"\n' >"$jq_shim_dir/jq"
+chmod +x "$jq_shim_dir/jq"
+if (PATH="$jq_shim_dir:$PATH" jq_available); then
+  echo "FAIL: negative control — jq_available reported a jq that cannot run with HOME=/dev/null as present; the Prerequisites gate above would pass a shim host"
+  fail=1
+else
+  echo "ok:   negative control — jq_available reports a jq that is found but does not run with HOME=/dev/null as missing"
+fi
+rm -rf "$jq_shim_dir"
 
 echo "== JSON =="
 # Examples live at the repo root (legacy) and under home/ (projected config).

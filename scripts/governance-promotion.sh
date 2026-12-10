@@ -385,8 +385,6 @@ if [ "$mode" != check ] && [ -n "$target" ]; then
   usage_error "--to applies only to the eligibility check"
 fi
 
-type -P jq >/dev/null 2>&1 || stop "jq is not on PATH"
-
 self="$(resolve_self "${BASH_SOURCE[0]}")" || stop "this script's own path could not be resolved"
 [ "$self" -ef "${BASH_SOURCE[0]}" ] || stop "this script resolved to a file that is not the one executing"
 harness_root="$(cd -P -- "$(dirname -- "$self")/.." 2>/dev/null && pwd -P)" || stop "the harness root could not be resolved"
@@ -395,6 +393,8 @@ resolver="$harness_root/scripts/governance-profile.sh"
 # shellcheck source=/dev/null
 [ ! -f "$harness_root/home/hooks/jq-neutral.sh" ] \
   || . "$harness_root/home/hooks/jq-neutral.sh"
+# "Installed" is the neutral jq RUNNING, after the source (AB#1054).
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || stop "jq is not on PATH (or does not run with HOME=/dev/null)"
 adopt="$harness_root/scripts/verify-requirement-adoption.sh"
 forge_loader="$harness_root/scripts/forge/load-config.sh"
 for f in "$resolver" "$adopt" "$forge_loader"; do

@@ -109,14 +109,33 @@ hook_log_raw_fault() {
   hook_log_raw_event fault "$1" "jq is not on PATH — governance hooks are INERT"
 }
 
+# hook_jq_runs — a jq binary is on PATH AND the neutral jq (HOME=/dev/null)
+# actually runs it. `type -P` alone is not enough: with the function defined,
+# `command -v jq` finds the function when no binary exists, and a binary that is
+# a version-manager shim (asdf, mise) finds the real jq through $HOME, so under
+# HOME=/dev/null it is found by `type -P` and then fails every call — each gate
+# that asks `jq` then reads a failure as "no match" and allows (AB#1054). Both
+# must hold: a function-only jq is missing, and a shim that cannot run is missing.
+hook_jq_runs() { type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; }
+
+# hook_jq_cause — why hook_jq_runs failed, one line (call only after it did).
+hook_jq_cause() {
+  local b
+  if b="$(type -P jq 2>/dev/null)" && [ -n "$b" ]; then
+    printf 'the jq at %s does not run with HOME=/dev/null (a version-manager shim finds its jq through the HOME variable)' "$b"
+  else
+    printf 'jq is not on PATH (PATH=%s)' "${PATH:-unset}"
+  fi
+}
+
 # hook_require_jq <hook> — returns non-zero when jq is missing, after warning on
 # stderr and recording the fault. Callers then exit 0 (fail open, but loudly).
-# `type -P`, not `command -v`: the latter finds the neutral jq FUNCTION and so
+# hook_jq_runs, not `command -v`: the latter finds the neutral jq FUNCTION and so
 # answers "present" when no jq binary is installed (AB#1054).
 hook_require_jq() {
   local hook="$1"
-  type -P jq >/dev/null 2>&1 && return 0
-  echo "WARNING: $hook cannot run: jq is not on PATH (PATH=${PATH:-unset})." >&2
+  hook_jq_runs && return 0
+  echo "WARNING: $hook cannot run: $(hook_jq_cause)." >&2
   echo "         The default-branch guard is INERT for this session, and so is the" >&2
   echo "         tracked-edit gate outside projects that declare protected paths in" >&2
   echo "         .claude/gate.json (inside one it refuses every edit) — the default branch is NOT being" >&2

@@ -677,7 +677,7 @@ done
 [ -n "$_scope_ws" ] || _scope_usage
 [ -n "$_scope_base" ] || _scope_usage
 
-type -P jq >/dev/null 2>&1 || _scope_stop "jq is required"
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || _scope_stop "jq is required"
 
 # --- the worktree ------------------------------------------------------------
 #

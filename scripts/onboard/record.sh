@@ -557,7 +557,7 @@ say() { printf 'onboard-record: %s\n' "$(printf '%s' "$1" | tr -d '\000-\037\177
 refuse() { say "$1"; exit 1; }
 usage_error() { say "$1"; exit 2; }
 
-type -P jq >/dev/null 2>&1 || refuse "jq is not on PATH — the record cannot be read or written"
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || refuse "jq is not on PATH — the record cannot be read or written"
 [ -f "$FEEDBACK_DIR/text.jq" ] || refuse "the harness's text rules ($FEEDBACK_DIR/text.jq) are missing — nothing can be cleaned or judged"
 
 # What a fault of the text rules is called, wherever it is met: a refusal (exit

@@ -442,8 +442,6 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-type -P jq >/dev/null 2>&1 || _adopt_stop "jq is required to read the requirements manifest"
-
 [ -d "$_adopt_repo" ] || _adopt_stop "--repo '$(san_path "$_adopt_repo")' is not a directory"
 _adopt_repo_abs="$(cd -P -- "$_adopt_repo" 2>/dev/null && pwd -P)" \
   || _adopt_stop "--repo '$(san_path "$_adopt_repo")' could not be entered"
@@ -479,6 +477,8 @@ _adopt_resolver="$_adopt_harness_root/scripts/governance-profile.sh"
 # shellcheck source=/dev/null
 [ ! -f "$_adopt_harness_root/home/hooks/jq-neutral.sh" ] \
   || . "$_adopt_harness_root/home/hooks/jq-neutral.sh"
+# "Installed" is the neutral jq RUNNING, after the source (AB#1054).
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || _adopt_stop "jq is required to read the requirements manifest"
 
 # Running out of the tree being judged is LEGITIMATE and necessary — it is how
 # the harness checks itself, and how any repo that vendors the harness checks

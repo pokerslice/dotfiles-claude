@@ -96,7 +96,7 @@ done
 [ -n "$_fal_test" ] || _fal_usage
 [ "${#_fal_impls[@]}" -gt 0 ] || { echo "falsify.sh: at least one --impl is required" >&2; _fal_usage; }
 
-type -P jq >/dev/null 2>&1 || _fal_stop "jq is required"
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || _fal_stop "jq is required"
 
 # The worktree toplevel must BE the given directory: a path one level inside the
 # main checkout is a valid repository and would revert the wrong tree's files.

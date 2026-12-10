@@ -447,7 +447,7 @@ if [ -z "$gate_file" ]; then
   gate_file="${repo_dir:-.}/.claude/gate.json"
 fi
 
-type -P jq >/dev/null 2>&1 || fatal "jq is not on PATH — the posture cannot be read"
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || fatal "jq is not on PATH — the posture cannot be read"
 
 # -----------------------------------------------------------------------------
 # Read the declaration.

@@ -89,7 +89,7 @@ done
 [ -n "$_bel_field" ] || _bel_usage
 [ -n "$_bel_value" ] || _bel_usage
 
-type -P jq >/dev/null 2>&1 || _bel_stop "jq is required"
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || _bel_stop "jq is required"
 
 if [ "$_bel_items" = "-" ]; then
   _bel_input="$(cat)"

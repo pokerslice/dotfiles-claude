@@ -42,7 +42,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-type -P jq >/dev/null 2>&1 || { echo "ERROR: jq is required" >&2; exit 2; }
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || { echo "ERROR: jq is required" >&2; exit 2; }
 
 # The port loads config and the process profile, and exposes the operations this
 # check probes with. Sourcing it is the only supported way in: a readiness check

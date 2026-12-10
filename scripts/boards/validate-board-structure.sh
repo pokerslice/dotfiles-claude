@@ -44,7 +44,7 @@ while [ $# -gt 0 ]; do
 done
 [ "${#profiles[@]}" -gt 0 ] || usage
 
-if ! type -P jq >/dev/null 2>&1; then
+if ! { type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; }; then
   echo "ERROR: jq is required to validate board structure" >&2
   exit 2
 fi

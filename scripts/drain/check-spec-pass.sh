@@ -250,7 +250,7 @@ for _sp_v in ${!GIT_@}; do
   unset "$_sp_v"
 done
 
-type -P jq >/dev/null 2>&1 || _sp_stop "jq is required"
+type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1 || _sp_stop "jq is required"
 command -v git >/dev/null 2>&1 || _sp_stop "git is required"
 
 # GIT_CONFIG_GLOBAL (git 2.32) is what keeps the global config out; an older git
