@@ -7,7 +7,6 @@
 # function (home/hooks/jq-neutral.sh) that runs `HOME=/dev/null command jq`, sourced
 # by every jq-using shell file, and a validate-config section that holds that.
 #
-# @verifies REQ-384
 # Actor: the Operator, whose ~/.jq is hostile (or just broken); task: run the
 # harness's gates; question: does each answer exactly as under a clean HOME?
 #
@@ -27,7 +26,7 @@ setup() {
   TRUE_HOME="${BATS_TEST_TMPDIR}/true-home"
   mkdir -p "$CLEAN_HOME" "$BAD_HOME" "$TRUE_HOME"
   printf '%s\n' 'def (((' >"${BAD_HOME}/.jq"
-  printf '%s\n' 'def test($re): true;' >"${TRUE_HOME}/.jq"
+  printf '%s\n' 'def select(f): empty;' >"${TRUE_HOME}/.jq"
   # hermetic git, as the gate-hooks suites: this machine's system gitconfig is not
   # neutralised by HOME alone
   export GIT_CONFIG_GLOBAL="${BATS_TEST_TMPDIR}/absent.gitconfig"
@@ -116,7 +115,7 @@ edit_input() {
   [ "$CLEAN_RC" -eq 2 ] || { echo "clean exit $CLEAN_RC: $CLEAN_OUT"; false; }
   # and the planted definition really is live for an un-neutralised jq, so the
   # case above is not vacuous
-  [ "$(cd "$r" && HOME="$TRUE_HOME" command jq -n '"abc" | test("^z")')" = "true" ]
+  [ "$(cd "$r" && HOME="$TRUE_HOME" command jq -nc '[1, 2] | map(select(. > 1))')" = "[]" ]
 }
 
 # --- the default-branch guard --------------------------------------------------
@@ -132,7 +131,6 @@ edit_input() {
 
 # --- onboarding record validation ----------------------------------------------
 
-# @verifies REQ-384
 @test "REQ-384: a ~/.jq that is a syntax error does not change record.sh validate - a valid record is accepted" {
   local f="${BATS_TEST_TMPDIR}/ok.json"
   printf '{"schema":"onboarding/v1","harness_release":"v1","governance":{"rung":"adopting","chosen_by":"Ola Operator","chosen_at":"2026-01-02T03:04:05Z"},"legacy":[]}\n' >"$f"
@@ -151,7 +149,6 @@ edit_input() {
 
 # --- the governance resolver ---------------------------------------------------
 
-# @verifies REQ-384
 @test "REQ-384: a ~/.jq that is a syntax error does not change the posture governance-profile.sh --gate-file resolves" {
   local g="${BATS_TEST_TMPDIR}/gate.json"
   printf '{"governance":"governed","protected":["src/**"]}\n' >"$g"
