@@ -19,6 +19,10 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "$REPO_DIR/home/hooks/jq-neutral.sh" ] \
+  || . "$REPO_DIR/home/hooks/jq-neutral.sh"
 CLAUDE_DIR="$HOME/.claude"
 # This script's own repo-relative path. Derived, not spelled, because
 # --print-projection lists it: the projection DEFINITION is projected content
@@ -1278,10 +1282,16 @@ check_projection() {
   # tool call at all, so they allow everything — and their evidence log, also
   # built with jq, cannot record that they did. A harness whose gates are inert
   # is not an installed harness, so this is a failure, not a warning.
-  if command -v jq >/dev/null 2>&1; then
-    ok "jq is available — the governance hooks can run"
-  else
+  # "Available" is the neutral jq RUNNING (AB#1054): a jq that is only found, such
+  # as a version-manager shim that needs $HOME, fails every call under the
+  # hooks' HOME=/dev/null, and the gates read each failure as "no match".
+  local jq_bin
+  if ! jq_bin="$(type -P jq 2>/dev/null)" || [ -z "$jq_bin" ]; then
     bad "jq is not on PATH — the projected hooks would be INERT (every gate allows, nothing is logged)"
+  elif ! jq -n true >/dev/null 2>&1; then
+    bad "jq at $jq_bin does not run with HOME=/dev/null — the projected hooks run every jq that way, so they would be INERT (a version-manager shim that finds its jq through \$HOME does this)"
+  else
+    ok "jq is available — the governance hooks can run"
   fi
 
   if [ -L "$CLAUDE_DIR" ]; then

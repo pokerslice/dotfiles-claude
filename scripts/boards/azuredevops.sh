@@ -33,6 +33,10 @@
 # Resilience: HTTP 404 (missing work item or RD) is logged and skipped, not fatal.
 # Genuine errors (auth/connectivity/5xx) still fail the script.
 set -euo pipefail
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" ] \
+  || . "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh"
 
 # Load process profile (WIT types, fields, states, tags) — sourced once at script load
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

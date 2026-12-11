@@ -18,6 +18,28 @@
 #     that wedges every session, so helpers return non-zero instead of exiting.
 #   * Never let bookkeeping change a decision. hook_log_event always returns 0.
 
+# --- the neutral jq (AB#1054) -----------------------------------------------
+#
+# Every jq below, and in every hook and script that sources this file, is the
+# function jq-neutral.sh defines: jq run with HOME=/dev/null, so a ~/.jq cannot
+# redefine a builtin under a gate's verdict. Found beside this file by pure
+# bash (no fork: the hooks run on every tool call). When the file is missing (a
+# partial copy of this directory) the SAME one-line function is defined inline
+# below, never the bare jq: the jq a gate runs is neutral either way, and a
+# source of a missing file would abort a caller under bash 3.2 `set -e`.
+# validate-config.sh holds the file present in the tree and this one line equal
+# to the file's definition (an exact allowlist entry).
+case "${BASH_SOURCE[0]}" in
+  */*) _hook_lib_dir="${BASH_SOURCE[0]%/*}" ;;
+  *) _hook_lib_dir=. ;;
+esac
+# shellcheck source=/dev/null
+[ ! -f "$_hook_lib_dir/jq-neutral.sh" ] || . "$_hook_lib_dir/jq-neutral.sh"
+[ -f "$_hook_lib_dir/jq-neutral.sh" ] || {
+  jq() { HOME=/dev/null command jq "$@"; }
+}
+unset _hook_lib_dir
+
 # --- jq availability --------------------------------------------------------
 #
 # Every hook parses its stdin with jq. Without jq the hooks cannot read the tool
@@ -89,16 +111,38 @@ _hook_raw_field() {
 }
 
 # hook_log_raw_fault <hook> — the jq-is-missing fault record, without jq.
+# DEFERRED: AB#1091 (R11) — fault-reason-names-path
 hook_log_raw_fault() {
   hook_log_raw_event fault "$1" "jq is not on PATH — governance hooks are INERT"
 }
 
+# hook_jq_runs — a jq binary is on PATH AND the neutral jq (HOME=/dev/null)
+# actually runs it. `type -P` alone is not enough: with the function defined,
+# `command -v jq` finds the function when no binary exists, and a binary that is
+# a version-manager shim (asdf, mise) finds the real jq through $HOME, so under
+# HOME=/dev/null it is found by `type -P` and then fails every call — each gate
+# that asks `jq` then reads a failure as "no match" and allows (AB#1054). Both
+# must hold: a function-only jq is missing, and a shim that cannot run is missing.
+hook_jq_runs() { type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; }
+
+# hook_jq_cause — why hook_jq_runs failed, one line (call only after it did).
+hook_jq_cause() {
+  local b
+  if b="$(type -P jq 2>/dev/null)" && [ -n "$b" ]; then
+    printf 'the jq at %s does not run with HOME=/dev/null (a version-manager shim finds its jq through the HOME variable)' "$b"
+  else
+    printf 'jq is not on PATH (PATH=%s)' "${PATH:-unset}"
+  fi
+}
+
 # hook_require_jq <hook> — returns non-zero when jq is missing, after warning on
 # stderr and recording the fault. Callers then exit 0 (fail open, but loudly).
+# hook_jq_runs, not `command -v`: the latter finds the neutral jq FUNCTION and so
+# answers "present" when no jq binary is installed (AB#1054).
 hook_require_jq() {
   local hook="$1"
-  command -v jq >/dev/null 2>&1 && return 0
-  echo "WARNING: $hook cannot run: jq is not on PATH (PATH=${PATH:-unset})." >&2
+  hook_jq_runs && return 0
+  echo "WARNING: $hook cannot run: $(hook_jq_cause)." >&2
   echo "         The default-branch guard is INERT for this session, and so is the" >&2
   echo "         tracked-edit gate outside projects that declare protected paths in" >&2
   echo "         .claude/gate.json (inside one it refuses every edit) — the default branch is NOT being" >&2

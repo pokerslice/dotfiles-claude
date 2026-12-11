@@ -75,6 +75,7 @@ Regenerate with `bash scripts/validate-config.sh --fix`.
 - `gate-runtime-currency.sh`
 - `gate-tracked-edit.sh`
 - `guard-default-branch.sh`
+- `jq-neutral.sh`
 - `lib.sh`
 - `session-context.sh`
 

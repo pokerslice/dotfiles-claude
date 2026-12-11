@@ -95,6 +95,10 @@ set -euo pipefail
 
 _PLAN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _PLAN_REPO="$(cd "${_PLAN_DIR}/../.." && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "${_PLAN_REPO}/home/hooks/jq-neutral.sh" ] \
+  || . "${_PLAN_REPO}/home/hooks/jq-neutral.sh"
 
 # The shared tails: files so many items touch that treating them as ordinary
 # overlaps would serialize every batch. They are DATA, not a judgement — and
@@ -413,7 +417,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-command -v jq >/dev/null 2>&1 || {
+{ type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; } || {
   echo "plan-tracks.sh: jq is required" >&2
   exit 65  # EX_CONFIG
 }

@@ -141,7 +141,15 @@ HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 input="$(cat)"
 
 HAVE_JQ=1
-command -v jq >/dev/null 2>&1 || HAVE_JQ=0
+# A jq that is found but does not RUN with HOME=/dev/null (a version-manager shim)
+# is no jq: every call would fail and read as "no match" (AB#1054).
+if ! hook_jq_runs; then
+  HAVE_JQ=0
+  # (a jq that is simply absent is named by the no-jq path's own messages)
+  if type -P jq >/dev/null 2>&1; then
+    echo "gate-tracked-edit: $(hook_jq_cause) — judging as if jq were missing." >&2
+  fi
+fi
 
 # _log_deny <project> <path> <reason> <tool> — evidence for a refusal. Callers
 # pass a STATIC <reason>. Without jq the record is hand-built

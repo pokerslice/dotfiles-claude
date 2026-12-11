@@ -221,6 +221,9 @@ fi
 set -euo pipefail
 
 _QUEUE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "${_QUEUE_DIR}/jq-neutral.sh" ] || . "${_QUEUE_DIR}/jq-neutral.sh"
 
 # The port is SOURCED, so the queue calls the same gated functions a CLI caller
 # would — the landing gate, the capability gate and the no-write resolution all

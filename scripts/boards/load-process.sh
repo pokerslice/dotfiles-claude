@@ -27,6 +27,10 @@
 #
 # Usage: source this file before calling board adapters.
 set -euo pipefail
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" ] \
+  || . "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh"
 
 # Resolve process profile file location
 _process_profile_file="${BOARD_PROFILE:-}"

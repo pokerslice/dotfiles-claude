@@ -22,8 +22,8 @@ input="$(cat 2>/dev/null || true)"
 
 # Without jq nothing below can read its inputs, and — far more importantly —
 # neither gate runs at all. Say so and stop; never imply enforcement is active.
-if ! command -v jq >/dev/null 2>&1; then
-  echo "session-context: jq is not on PATH — the tracked-edit gate and the default-branch guard are INERT this session." >&2
+if ! hook_jq_runs; then  # the neutral jq must RUN, not merely be found (AB#1054)
+  echo "session-context: $(hook_jq_cause) — the tracked-edit gate and the default-branch guard are INERT this session." >&2
   exit 0
 fi
 

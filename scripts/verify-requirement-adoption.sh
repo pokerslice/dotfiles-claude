@@ -442,7 +442,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-command -v jq >/dev/null 2>&1 || _adopt_stop "jq is required to read the requirements manifest"
+type -P jq >/dev/null 2>&1 || _adopt_stop "jq is required to read the requirements manifest"
 
 [ -d "$_adopt_repo" ] || _adopt_stop "--repo '$(san_path "$_adopt_repo")' is not a directory"
 _adopt_repo_abs="$(cd -P -- "$_adopt_repo" 2>/dev/null && pwd -P)" \
@@ -475,6 +475,13 @@ _adopt_self="$(_adopt_resolve_self "${BASH_SOURCE[0]}")" \
 _adopt_harness_root="$(cd -P -- "$(dirname -- "$_adopt_self")/.." 2>/dev/null && pwd -P)" \
   || _adopt_stop "the harness root could not be resolved from $(san_path "$_adopt_self")"
 _adopt_resolver="$_adopt_harness_root/scripts/governance-profile.sh"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "$_adopt_harness_root/home/hooks/jq-neutral.sh" ] \
+  || . "$_adopt_harness_root/home/hooks/jq-neutral.sh"
+# "Installed" is the neutral jq RUNNING, after the source (AB#1054); the plain
+# presence check above stays first, before anything needs a tool of PATH.
+{ type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; } || _adopt_stop "jq is required to read the requirements manifest (the jq on PATH does not run with HOME=/dev/null)"
 
 # Running out of the tree being judged is LEGITIMATE and necessary — it is how
 # the harness checks itself, and how any repo that vendors the harness checks

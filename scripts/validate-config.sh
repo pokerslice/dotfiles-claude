@@ -41,6 +41,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # WHITESPACE-TOLERANT on purpose; see the REQ-543 discovery comment below.
 VC_SECTIONS="$(sed -nE 's/^[[:space:]]*echo "== (.*) =="$/\1/p' "${BASH_SOURCE[0]}")"
 cd "$ROOT" || exit 1
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f home/hooks/jq-neutral.sh ] || . home/hooks/jq-neutral.sh
 fail=0
 fix=0
 
@@ -63,13 +66,19 @@ done
 echo "== Prerequisites =="
 # jq_available — the SINGLE source of truth for "is jq on PATH", used by both
 # the real check below AND its own negative control, so a control that
-# re-implements 'command -v jq' inline instead of calling this function can
+# re-implements 'type -P jq' inline instead of calling this function can
 # stay green after the real check regresses (the AB#535 lesson; pr-review
 # round 2 on AB#548 caught 11 controls doing exactly that retyped-copy dodge).
-jq_available() { command -v jq >/dev/null 2>&1; }
+# `type -P` AND runs: `command -v jq` finds the neutral jq FUNCTION, and a jq
+# that is found but cannot run with HOME=/dev/null (a version-manager shim that
+# needs $HOME) fails every call the hooks make (AB#1054).
+jq_available() { type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; }
 
 if jq_available; then
   echo "ok:   jq is available ($(jq --version 2>/dev/null))"
+elif jq_bin="$(type -P jq 2>/dev/null)" && [ -n "$jq_bin" ]; then
+  echo "FAIL: jq at $jq_bin does not run with HOME=/dev/null — the governance hooks run every jq that way, so they would be inert and this linter cannot run"
+  fail=1
 else
   echo "FAIL: jq is not on PATH — the governance hooks would be inert and this linter cannot run"
   fail=1
@@ -86,6 +95,20 @@ if (PATH="/nonexistent-prereq-548-$$" jq_available); then
 else
   echo "ok:   negative control — jq_available reports jq missing on a PATH stripped of it, confirming the Prerequisites gate above has teeth"
 fi
+# ...and a jq that is FOUND but cannot run with HOME=/dev/null (a version-manager
+# shim: it resolves the real jq through $HOME) is missing too (AB#1054). The
+# shim is a one-line script in a scratch directory put first on PATH.
+jq_shim_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-jqshim.XXXXXX")"
+# shellcheck disable=SC2016  # the shim's own $HOME and "$@" are written, not expanded
+printf '#!/bin/sh\nexec "$HOME/.fakevm/jq" "$@"\n' >"$jq_shim_dir/jq"
+chmod +x "$jq_shim_dir/jq"
+if (PATH="$jq_shim_dir:$PATH" jq_available); then
+  echo "FAIL: negative control — jq_available reported a jq that cannot run with HOME=/dev/null as present; the Prerequisites gate above would pass a shim host"
+  fail=1
+else
+  echo "ok:   negative control — jq_available reports a jq that is found but does not run with HOME=/dev/null as missing"
+fi
+rm -rf "$jq_shim_dir"
 
 echo "== JSON =="
 # Examples live at the repo root (legacy) and under home/ (projected config).
@@ -1231,7 +1254,8 @@ hooks_wired_from_settings() {
     | sed 's#.*/##' | LC_ALL=C sort -u
 }
 hooks_on_disk() {
-  find "$1" -name '*.sh' -exec basename {} \; | grep -v '^lib.sh$' | LC_ALL=C sort -u
+  # lib.sh and jq-neutral.sh (AB#1054) are libraries the hooks source, not hooks
+  find "$1" -name '*.sh' -exec basename {} \; | grep -v -e '^lib.sh$' -e '^jq-neutral.sh$' | LC_ALL=C sort -u
 }
 
 wired="$(hooks_wired_from_settings home/settings.base.json)"
@@ -2325,6 +2349,1041 @@ else
   fail=1
 fi
 rm -rf "$mt_neg_dir"
+
+# =============================================================================
+# jq runs HOME-neutral (AB#1054)
+# DEFERRED: AB#1091 (SR-6, SR-7, R9, R8)
+# =============================================================================
+#
+# jq loads $HOME/.jq into every program it compiles, and a definition there
+# replaces a builtin, so a ~/.jq could change any verdict a gate reaches with
+# jq. home/hooks/jq-neutral.sh defines ONE shell function `jq` that runs the
+# binary with HOME=/dev/null; this section holds that every jq a shell file of
+# the harness runs is that function.
+#
+# THE SCAN (jqn_check). Every *.sh under scripts/, home/hooks/ and home/skills/
+# is lexed as bash reads it (jqn_scan, one awk pass): comments, single- and
+# double-quoted text, $'...', ${...}, the body of a quoted here-document, and
+# the literal text of an unquoted one are NOT commands, so a jq there is never
+# judged; $(...), `...`, <(...) and >(...) ARE, wherever they sit (in a
+# double-quoted string or an unquoted here-document too). Arithmetic commands
+# (( ... )), the header of a C-style for ((...)) and $(( ... )) are arithmetic:
+# a << in them is a shift, never a here-document. After `time`, its options
+# (-p, --) are skipped to the command word. A JQ COMMAND WORD is the first word
+# of a simple command after its assignments and redirections, with quotes
+# removed ('jq', "jq" and \jq are all jq). A file is accepted when:
+#   * it has no jq command word, and none of the refused shapes below; or
+#   * it sources jq-neutral.sh, or a lib.sh that itself sources jq-neutral.sh
+#     (the file its source line NAMES, resolved: a leading $VAR is the scanned
+#     file's own directory, "." and ".." segments are folded, and the result
+#     must be a scanned file that sources jq-neutral.sh), before its first jq
+#     command word:
+#     a `.`/`source` at the top level of the file, outside any function, if,
+#     loop, case, { } or ( ), that is the first command of its list, or comes
+#     only after a test of that same file's existence (`[ ! -f P ] || . P`,
+#     `[ -f P ] && . P`) — a source that may not run when its file is there
+#     does not count; and
+#   * the only refused shape in it is one the allowlist names, by file,
+#     enclosing function and shape: _fb_jq (scripts/feedback/lib.sh) and
+#     _rec_jq (scripts/onboard/record.sh), which `exec jq` from a fixed
+#     working directory with HOME at a harness directory holding no .jq, for
+#     the text rules' include. An allowlist entry that matches nothing fails.
+#     One more definition of a function named jq is let stand: JQN_DEFINITION
+#     itself, line for line, once, in a file JQN_INLINE names (home/hooks/lib.sh
+#     and scripts/forge/lib.sh, whose fallback it is); an entry whose file holds
+#     no such line fails too.
+# REFUSED, wherever they appear: the routes bash takes AROUND a function —
+#   [command]  `command jq`, `builtin jq`, and `command -v jq` (a presence check
+#              that finds the function: it must be `type -P jq`);
+#   [exec]     `exec jq`;
+#   [path]     a command word that is a path to jq (/usr/bin/jq, "$d/jq");
+#   [launcher] jq, or a path to it, as an ARGUMENT of any command but the few
+#              that do not run their arguments (NOARGRUN: type, printf, echo,
+#              grep, [, test, for, chmod, ... and the jq wrappers, and find
+#              unless after -exec/-execdir/-ok): env, xargs, find -exec, timeout,
+#              nice, sudo, sandbox-exec, arch, ssh, bwrap, ... and any other
+#              program that could run it. A launcher in front of one of those
+#              commands (timeout 5 grep jq f, xargs echo jq) is let through;
+#   [lexer]    a file the lexer cannot read to a clean end: it finishes inside a
+#              here-document, a $( ), backtick, quote or ${ } context, or an
+#              arithmetic command, or meets a (( ... ) ... that bash reads as
+#              nested subshells. Such a file is not judged by it at all;
+#   [shell]    jq inside an argument of a child shell (bash -c, sh -c, eval,
+#              also behind a launcher: xargs sh -c, find -exec sh -c), or in a
+#              here-document fed to one, directly or down its pipeline — a
+#              child shell does not inherit the function;
+#   [fndef]    a function named jq other than the neutral one;
+#   [unset]    `unset jq` / `unset -f jq`;
+#   [no-source] / [late-source]  a jq command word before any qualifying source.
+# The scan does NOT see (stated, not guessed): a command word built at run time
+# ("$cmd" holding jq or a path to it, eval of a variable, `command -v "$t"` in a
+# loop over tool names); a script handed to a shell other than by a literal
+# argument or a here-document (`printf %s "$s" | bash`); jq named only in a trap
+# string or a coproc; a sourced path it cannot resolve (a source line is
+# judged by its last path component, so `. "$x/jq-neutral.sh"` counts whatever
+# $x is — the copies check below holds what such a file may contain, not where
+# $x points); jq run by a file outside these three trees, or by a non-shell
+# program; and jq in the fenced shell blocks of SKILL.md and references/*.md,
+# which the agent runs in its own shell (AB#1079). Nor does it check that a
+# sourced file exists when the script runs: the harness guards each source with
+# `[ ! -f P ] ||` (a partial copy of a directory still runs; bash 3.2 under
+# `set -e` exits on a `.` of a missing file, `|| true` or not). When the file is
+# missing, the two lib.sh files that carry the shared jq (home/hooks/lib.sh,
+# scripts/forge/lib.sh) define the same one-line function inline, so every hook
+# and every forge script stays neutral; a script that sources jq-neutral.sh
+# ITSELF (the boards, the skills, the governance and drain scripts) reaches them
+# through a projection SYMLINK, which resolves into this tree, so only a partial
+# copy of the tree lacks the file — and then jq is the bare binary there. The
+# copies check holds the files present in the tree, `install.sh --check` the
+# projected ones. The source guard's path is compared as lexed, each $(...) in
+# it read as one "$". It is a lexer, not bash: a construct it misreads could
+# hide a call, though a file it cannot read to a clean end is refused ([lexer]);
+# known misreadings are all in the refusing direction (an array subscript with a
+# shift, v[1<<2]=3, reads as a here-document and so is refused at the end of the
+# file). A directory a source names by a variable that does not hold the scanned
+# file's own directory is read as that directory. The decoy control below holds
+# the constructs this tree uses, and docs/security.md states the residual.
+#
+# THE COPIES. home/hooks/jq-neutral.sh is the original and must hold exactly
+# JQN_DEFINITION as its one line besides comments and blank lines. A projected unit that cannot reach home/hooks/ by its own
+# resolved path carries a copy beside it (JQN_COPIES: scripts/forge/, which
+# install.sh projects into ~/.claude/forge file by file); every jq-neutral.sh
+# under scripts/ and home/ must be byte-equal to the original.
+echo "== jq runs HOME-neutral (AB#1054) =="
+JQN_ORIGINAL="home/hooks/jq-neutral.sh"
+JQN_COPIES="scripts/forge/jq-neutral.sh"
+# shellcheck disable=SC2016  # the definition is matched as text, not expanded
+JQN_DEFINITION='jq() { HOME=/dev/null command jq "$@"; }'
+JQN_ALLOWLIST='scripts/feedback/lib.sh|_fb_jq|exec
+scripts/onboard/record.sh|_rec_jq|exec'
+# The one other definition of a function named jq the scan lets stand: the
+# neutral definition itself, JQN_DEFINITION, line for line, once, in each file
+# listed here. These two files source jq-neutral.sh from beside them, and when
+# it is not there (a stale projection: ~/.claude/forge holds lib.sh before
+# install.sh has linked jq-neutral.sh) they define the same function inline,
+# rather than let every jq fall back to the binary that loads ~/.jq.
+JQN_INLINE='home/hooks/lib.sh
+scripts/forge/lib.sh'
+
+# jqn_scan <file>... — the lexer (see the section header). Prints, per file:
+#   R<TAB>file<TAB>line<TAB>shape<TAB>why   a refused shape
+#   A<TAB>file<TAB>line<TAB>shape<TAB>fn    a refused shape the allowlist names
+#   U<TAB>file<TAB>line                     its first jq command word
+#   N|L<TAB>file<TAB>line                   its qualifying source of
+#                                           jq-neutral.sh (N) or lib.sh (L)
+# The allowlist arrives as JQN_ALLOW (file|function|shape lines). LC_ALL=C: BWK
+# awk on macOS, mawk and gawk then all read bytes, the same way.
+jqn_scan() {
+  LC_ALL=C awk '
+    function codectx(t) { return t == "C" || t == "P" || t == "B" }
+    function initcode(l) {
+      cur[l] = ""; inw[l] = 0; nw[l] = 0; w1[l] = ""; rt[l] = 0; arr[l] = 0
+      pd[l] = 0; sb[l] = 0; cd[l] = 0; launch[l] = ""; lname[l] = ""
+      lsub[l] = 0; srcp[l] = 0; lastsep[l] = "nl"; cmdsep[l] = "nl"; casen[l] = 0
+      skipa[l] = 0; ar[l] = 0; pipesh[l] = ""; cw[l] = ""; pw[l] = ""; psep[l] = "nl"
+      arc[l] = 0; ad[l] = 0; arx[l] = 0; timeopt[l] = 0; fexec[l] = 0; noarg[l] = 0
+    }
+    # Contexts: C the file, P $( ) <( ) >( ), B backticks, D double quotes,
+    # S single quotes, A $-single quotes, V ${ }, H a here-document body.
+    function push(t, o) { sp++; ctx[sp] = t; own[sp] = o; vd[sp] = 0; if (codectx(t)) initcode(sp) }
+    function pop() { if (sp > 1) sp-- }
+    # pushp: at "$(" (i on the "$"). "$((" opens an arithmetic expansion, whose
+    # body is read as arithmetic up to its "))" and then the context closes;
+    # anything else is a command substitution, read as commands to its ")".
+    function pushp() {
+      push("P", 0)
+      if (substr(L, i + 2, 1) == "(") { ar[sp] = 1; arc[sp] = 1; ad[sp] = 0; arx[sp] = 1; i += 3 }
+      else i += 2
+    }
+    # addc: the character joins the word its owning code context is building.
+    function addc(c,   o) {
+      if (codectx(ctx[sp])) { cur[sp] = cur[sp] c; inw[sp] = 1; return }
+      o = own[sp]
+      if (o > 0) { cur[o] = cur[o] c; inw[o] = 1 }
+    }
+    function refuse(shape, msg,   key) {
+      if (shape == "command" && inl && inl == FNR) return
+      key = FILENAME "|" fn "|" shape
+      if (index(ALLOW, "\n" key "\n")) { print "A\t" FILENAME "\t" FNR "\t" shape "\t" fn; return }
+      print "R\t" FILENAME "\t" FNR "\t" shape "\t" msg
+    }
+    function plainjq() { if (!firstjq) firstjq = FNR }
+    # cmdword: v is in command-name position in context l.
+    function cmdword(l, v,   b) {
+      if (v == "jq") { plainjq(); return }
+      if (v ~ /\/jq$/) { refuse("path", "runs the jq binary by its path (" v "), around the neutral jq"); return }
+      b = v; sub(/.*\//, "", b)
+      if (v == "command" || v == "builtin") { launch[l] = "command"; lname[l] = v; lsub[l] = 1; return }
+      if (v == "exec") { launch[l] = "exec"; lname[l] = v; lsub[l] = 1; return }
+      if (index(LAUNCHERS, " " b " ")) { launch[l] = "launcher"; lname[l] = b; return }
+      if (index(SHELLS, " " b " ")) { launch[l] = "shell"; lname[l] = b; pipesh[l] = b; return }
+      if (v == "unset") { launch[l] = "unset"; return }
+      if (v == "." || v == "source") srcp[l] = 1
+    }
+    function cs(l) { return casen[l] ? cst[l, casen[l]] : 0 }
+    # surely: the source of v runs whenever v exists. It is the first command
+    # of its list, or the second after a test of exactly that file, which
+    # itself is first: `[ -f v ] && . v` or `[ ! -f v ] || . v`.
+    function first(s) { return s != "&&" && s != "||" && s != "|" }
+    function surely(l, v) {
+      if (first(cmdsep[l])) return 1
+      if (!first(psep[l])) return 0
+      if (cmdsep[l] == "&&" && (pw[l] == "[ -f " v " ]" || pw[l] == "test -f " v)) return 1
+      if (cmdsep[l] == "||" && (pw[l] == "[ ! -f " v " ]" || pw[l] == "test ! -f " v)) return 1
+      return 0
+    }
+    function endcmd(l, sep) {
+      nw[l] = 0; w1[l] = ""; launch[l] = ""; lname[l] = ""; lsub[l] = 0; srcp[l] = 0
+      rt[l] = 0; skipa[l] = 0; lastsep[l] = sep
+      timeopt[l] = 0; fexec[l] = 0; noarg[l] = 0
+      if (sep != "|") pipesh[l] = ""
+      pw[l] = cw[l]; psep[l] = cmdsep[l]; cw[l] = ""; cmdsep[l] = sep
+    }
+    function opened(l) { cd[l]++; if (l == 1 && cd[1] == 1 && pfn != "") { fn = pfn; pfn = "" } }
+    function closed(l) { if (cd[l] > 0) cd[l]--; if (l == 1 && cd[1] == 0) fn = "" }
+    function trimmed(   t) { t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
+    function fndef(l, v) {
+      if (v == "jq") {
+        # the ONE exception: the neutral definition itself, line for line, in a
+        # file the inline list names (the fallback of a lib.sh), once
+        if (index(INLINE, "\n" FILENAME "\n") && trimmed() == DEF && !ninl) { ninl++; inl = FNR }
+        else refuse("fndef", "defines a function named jq, which replaces the neutral one")
+      }
+      if (l == 1 && cd[1] == 0) pfn = v
+    }
+    function endword(l,   v, k) {
+      if (!inw[l]) return
+      v = cur[l]; cur[l] = ""; inw[l] = 0
+      if (arc[l] > 0) return
+      if (rt[l]) { rt[l] = 0; return }
+      cw[l] = (cw[l] == "") ? v : cw[l] " " v
+      if (arr[l] > 0) return
+      k = cs(l)
+      if (k == 2) {
+        # a case pattern: its words are patterns, never commands
+        if (v == "esac") { casen[l]--; closed(l); nw[l] = 1; w1[l] = v }
+        return
+      }
+      if (nw[l] == 0) {
+        if (timeopt[l]) { if (v == "-p" || v == "--") return; timeopt[l] = 0 }
+        if (v ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?[+]?=/) return
+        if (v == "time") { timeopt[l] = 1; return }
+        if (v == "then" || v == "do" || v == "else" || v == "elif" || v == "!") return
+        if (v == "if" || v == "while" || v == "until" || v == "{") { opened(l); return }
+        if (v == "}" || v == "fi" || v == "done") { closed(l); nw[l] = 1; w1[l] = v; return }
+        if (v == "esac" && casen[l]) { casen[l]--; closed(l); nw[l] = 1; w1[l] = v; return }
+        if (v == "case") { opened(l); casen[l]++; cst[l, casen[l]] = 1; nw[l] = 1; w1[l] = v; return }
+        if (v == "for" || v == "select") { opened(l); nw[l] = 1; w1[l] = v; return }
+        if (v == "function") { nw[l] = 1; w1[l] = v; fnext = 1; return }
+        nw[l] = 1; w1[l] = v; cmdsep[l] = lastsep[l]
+        cmdword(l, v)
+        return
+      }
+      nw[l]++
+      if (w1[l] == "case" && v == "in" && k == 1) { cst[l, casen[l]] = 2; nw[l] = 0; return }
+      if (fnext) { fnext = 0; fndef(l, v); return }
+      if (srcp[l] && nw[l] == 2) {
+        srcp[l] = 0
+        if (v ~ /(^|\/)(jq-neutral|lib)\.sh$/ && l == 1 && cd[1] == 0 && fn == "" && surely(l, v)) {
+          if (!firstjq && !srcline) { srcline = FNR; srckind = (v ~ /jq-neutral\.sh$/) ? "N" : "L"; srcpath = v }
+          else if (!latesrc) latesrc = FNR
+        }
+        return
+      }
+      if (lsub[l]) {
+        if (skipa[l]) { skipa[l] = 0; return }
+        if (v ~ /^-/) { if (launch[l] == "exec" && v == "-a") skipa[l] = 1; if (v ~ /[vV]/) lname[l] = lname[l] " " v; return }
+        lsub[l] = 0
+        if (v == "jq" || v ~ /\/jq$/) {
+          if (lname[l] ~ / -/) refuse("command", "`" lname[l] " jq` answers for the neutral jq FUNCTION, not the binary: a presence check must be `type -P jq`")
+          else refuse(launch[l], "`" lname[l] " jq` reaches the jq binary around the neutral jq")
+          return
+        }
+        launch[l] = ""; lname[l] = ""
+        cmdword(l, v)
+        return
+      }
+      isjq = (v == "jq" || v ~ /\/jq$/)
+      b = v; sub(/.*\//, "", b)
+      if (launch[l] == "launcher") {
+        if (v ~ /^-(exec|execdir|ok|okdir)$/) fexec[l] = 1
+        if (isjq && lname[l] == "find" && !fexec[l]) return
+        if (isjq && !noarg[l]) refuse("launcher", lname[l] " runs the jq binary, around the neutral jq (a function is not a program)")
+        else if (index(SHELLS, " " v " ")) { launch[l] = "shell"; lname[l] = lname[l] " " v; pipesh[l] = v }
+        else if (!isjq && v !~ /^-/ && index(NOARGRUN, " " b " ")) noarg[l] = 1
+      }
+      else if (launch[l] == "shell") { if (v ~ JQRE) refuse("shell", lname[l] " runs jq in a child shell, which does not inherit the neutral jq") }
+      else if (launch[l] == "unset") { if (v == "jq") refuse("unset", "unsets the neutral jq") }
+      else if (isjq) {
+        # any other command: a jq in an ARGUMENT position may be run by it, and
+        # what it runs is the binary, around the neutral function
+        c1 = w1[l]; sub(/.*\//, "", c1)
+        if (!index(NOARGRUN, " " c1 " ")) refuse("launcher", "`" c1 "` is given jq as an argument and may run it: the binary, around the neutral jq (a function is not a program)")
+      }
+    }
+    function startfile() {
+      curfile = FILENAME; sp = 1; ctx[1] = "C"; own[1] = 0; initcode(1)
+      fn = ""; pfn = ""; fnext = 0; firstjq = 0; srcline = 0; srckind = ""; latesrc = 0
+      nhq = 0; hqi = 0; ninl = 0; inl = 0; srcpath = ""
+    }
+    function ctxname(t) {
+      if (t == "H") return "here-document"
+      if (t == "P") return "$( ) or process substitution"
+      if (t == "B") return "backtick substitution"
+      if (t == "D") return "double-quoted string"
+      if (t == "S" || t == "A") return "single-quoted string"
+      if (t == "V") return "${ } expansion"
+      return "context"
+    }
+    function endfile() {
+      if (curfile == "") return
+      if (firstjq) print "U\t" curfile "\t" firstjq
+      if (srcline) print srckind "\t" curfile "\t" srcline "\t" srcpath
+      if (ninl) print "I\t" curfile "\t" inl
+      # a file the lexer cannot read to a clean end is not judged by it: refused,
+      # whatever else it holds (an arithmetic command or here-document it
+      # misread would otherwise swallow the rest of the file)
+      if (sp > 1) print "R\t" curfile "\t" lastfnr "\tlexer\tends inside an unclosed " ctxname(ctx[sp]) " — the lexer lost sync, so nothing after the point where it did is judged"
+      else if (arc[1] > 0) print "R\t" curfile "\t" lastfnr "\tlexer\tends inside an unclosed arithmetic command (( ... )) — the lexer lost sync"
+      if (firstjq && !srcline) {
+        if (latesrc) print "R\t" curfile "\t" firstjq "\tlate-source\truns jq at line " firstjq " but sources jq-neutral.sh (or lib.sh) only at line " latesrc ", after it"
+        else print "R\t" curfile "\t" firstjq "\tno-source\truns jq (first at line " firstjq ") with no source of jq-neutral.sh or lib.sh before it that is sure to run (top level, outside any function or compound command, first in its list)"
+      }
+    }
+    # heredoc: at "<<" (i on the first "<"); queues the body, returns the index
+    # past the delimiter. An empty or numeric delimiter is a shift, not a body.
+    function heredoc(l, L, i,   strip, q, d, c) {
+      i += 2; strip = 0; q = 0; d = ""
+      if (substr(L, i, 1) == "-") { strip = 1; i++ }
+      while (substr(L, i, 1) == " " || substr(L, i, 1) == "\t") i++
+      while (i <= length(L)) {
+        c = substr(L, i, 1)
+        if (c == " " || c == "\t" || c == "\n" || c == ";" || c == "|" || c == "&" || c == "<" || c == ">" || c == "(" || c == ")") break
+        if (c == SQ || c == "\"" || c == "\\") { q = 1; i++; continue }
+        d = d c; i++
+      }
+      if (d == "" || d ~ /^[0-9]+$/) return i
+      nhq++; hqd[nhq] = d; hqs[nhq] = strip; hqq[nhq] = q
+      hqsh[nhq] = (launch[l] == "shell") ? lname[l] : ""
+      return i
+    }
+    function startbody() { if (hqi < nhq) { hqi++; push("H", -1); hcur[sp] = hqi } else { nhq = 0; hqi = 0 } }
+    BEGIN {
+      SQ = "\047"
+      LAUNCHERS = " env xargs find timeout gtimeout nice nohup stdbuf time gtime sudo doas chroot ionice taskset setsid flock caffeinate unbuffer watch parallel strace ltrace chrt nocache script "
+      SHELLS = " bash sh zsh dash ksh mksh eval su "
+      # commands that do not run their arguments: a bare jq after them is data
+      NOARGRUN = " type printf echo grep egrep fgrep rg [ [[ test for select which whereis hash chmod jq _fb_jq _rec_jq _hf_jq "
+      JQRE = "(^|[^A-Za-z0-9_.-])jq([^A-Za-z0-9_.-]|$)"
+      ALLOW = "\n" ENVIRON["JQN_ALLOW"] "\n"
+      INLINE = "\n" ENVIRON["JQN_INLINE"] "\n"
+      DEF = ENVIRON["JQN_DEF"]
+    }
+    FNR == 1 { endfile(); startfile() }
+    {
+      lastfnr = FNR
+      L = $0 "\n"; n = length(L); i = 1
+      if (ctx[sp] == "H") {
+        h = hcur[sp]; t = $0
+        if (hqs[h]) sub(/^\t+/, "", t)
+        if (t == hqd[h]) { pop(); startbody(); next }
+        if (hqsh[h] != "" && $0 ~ JQRE) refuse("shell", hqsh[h] " is fed jq through a here-document: a child shell does not inherit the neutral jq")
+        if (hqq[h]) next
+      }
+      while (i <= n) {
+        t = ctx[sp]; c = substr(L, i, 1)
+        if (t == "S") {
+          j = index(substr(L, i), SQ)
+          if (!j) { addc(substr(L, i)); i = n + 1; continue }
+          addc(substr(L, i, j - 1)); pop(); i += j; continue
+        }
+        if (t == "A") {
+          if (c == "\\") { addc(substr(L, i + 1, 1)); i += 2; continue }
+          if (c == SQ) { pop(); i++; continue }
+          addc(c); i++; continue
+        }
+        if (t == "D") {
+          if (c == "\\") {
+            nc = substr(L, i + 1, 1)
+            if (nc == "\"" || nc == "\\" || nc == "$" || nc == "`") { addc(nc); i += 2 }
+            else if (nc == "\n") i += 2
+            else { addc(c); i++ }
+            continue
+          }
+          if (c == "\"") { pop(); i++; continue }
+          if (c == "$" && substr(L, i + 1, 1) == "(") { addc("$"); pushp(); continue }
+          if (c == "$" && substr(L, i + 1, 1) == "{") { addc("$"); push("V", -1); i += 2; continue }
+          if (c == "`") { addc("$"); push("B", 0); i++; continue }
+          addc(c); i++; continue
+        }
+        if (t == "V" || t == "H") {
+          if (c == "\\") { i += 2; continue }
+          if (c == "$" && substr(L, i + 1, 1) == "(") { pushp(); continue }
+          if (c == "$" && substr(L, i + 1, 1) == "{") { push("V", -1); i += 2; continue }
+          if (c == "`") { push("B", 0); i++; continue }
+          if (t == "V") {
+            if (c == "{") { vd[sp]++; i++; continue }
+            if (c == "}") { if (vd[sp]) vd[sp]--; else pop(); i++; continue }
+            if (c == "\"") { push("D", -1); i++; continue }
+            if (c == SQ && codectx(ctx[sp - 1])) { push("S", -1); i++; continue }
+          }
+          i++; continue
+        }
+        # a code context
+        l = sp
+        if (arc[l] > 0) {
+          # inside (( ... )): words are names, < > ; | & # are operators, and a
+          # << is a shift, never a here-document. $(...), backticks and quotes
+          # still open their contexts below, so a command in them is still seen.
+          if (c == "(") { ad[l]++; i++; continue }
+          if (c == ")") {
+            if (ad[l] > 0) { ad[l]--; i++; continue }
+            if (substr(L, i + 1, 1) == ")") {
+              arc[l] = 0; cur[l] = ""; inw[l] = 0; i += 2
+              if (arx[l]) { arx[l] = 0; pop() }
+              continue
+            }
+            # "(( ... ) ...": bash falls back to nested subshells, which this
+            # lexer does not follow
+            refuse("lexer", "a (( ... ) ... construct bash reads as nested subshells — the lexer cannot follow it")
+            arc[l] = 0; cur[l] = ""; inw[l] = 0; i++; continue
+          }
+          if (c == "<" || c == ">" || c == ";" || c == "|" || c == "&" || c == "#") { if (c != "#") { cur[l] = ""; inw[l] = 0 } i++; continue }
+        }
+        if (c == "(" && substr(L, i + 1, 1) == "(" && !inw[l] && cs(l) != 2 && arr[l] == 0 && (nw[l] == 0 || (nw[l] == 1 && w1[l] == "for"))) {
+          # an arithmetic command, or the header of a C-style for
+          if (nw[l] == 0) { nw[l] = 1; w1[l] = "(("; cmdsep[l] = lastsep[l] }
+          arc[l] = 1; ad[l] = 0; i += 2; continue
+        }
+        if (match(substr(L, i), /^[A-Za-z0-9_.\/:=+,%@~^!*?{}-]+/)) { cur[l] = cur[l] substr(L, i, RLENGTH); inw[l] = 1; i += RLENGTH; continue }
+        if (c == "\\") { nc = substr(L, i + 1, 1); if (nc != "\n") addc(nc); i += 2; continue }
+        if (c == SQ) { inw[l] = 1; push("S", l); i++; continue }
+        if (c == "\"") { inw[l] = 1; push("D", l); i++; continue }
+        if (c == "$") {
+          nc = substr(L, i + 1, 1)
+          if (nc == "(") { addc("$"); pushp(); continue }
+          if (nc == "{") { addc("$"); push("V", -1); i += 2; continue }
+          if (nc == SQ) { inw[l] = 1; push("A", l); i += 2; continue }
+          if (nc == "\"") { inw[l] = 1; push("D", l); i += 2; continue }
+          addc("$"); i++; continue
+        }
+        if (c == "`") {
+          if (t == "B") { endword(l); endcmd(l, "nl"); pop(); i++; continue }
+          addc("$"); push("B", 0); i++; continue
+        }
+        if (c == "#" && !inw[l]) { i = n; continue }
+        if (c == " " || c == "\t") { endword(l); i++; continue }
+        if (c == "\n") {
+          endword(l)
+          # a here-document whose pipeline runs on into a shell feeds that shell
+          if (pipesh[l] != "") for (k = hqi + 1; k <= nhq; k++) if (hqsh[k] == "") hqsh[k] = pipesh[l]
+          if (cs(l) != 2) endcmd(l, "nl")
+          i++; if (nhq > hqi) startbody(); continue
+        }
+        if (c == ";") {
+          endword(l)
+          nc = substr(L, i + 1, 1)
+          if (nc == ";" || nc == "&") { if (casen[l]) cst[l, casen[l]] = 2; i++; if (substr(L, i + 1, 1) == "&") i++ }
+          endcmd(l, ";"); i++; continue
+        }
+        if (c == "&") {
+          endword(l); nc = substr(L, i + 1, 1)
+          if (nc == "&") { endcmd(l, "&&"); i += 2; continue }
+          if (nc == ">") { rt[l] = 1; i += 2; if (substr(L, i, 1) == ">") i++; continue }
+          endcmd(l, "&"); i++; continue
+        }
+        if (c == "|") {
+          endword(l)
+          if (cs(l) == 2) { i++; continue }
+          nc = substr(L, i + 1, 1)
+          if (nc == "|") { endcmd(l, "||"); i += 2; continue }
+          endcmd(l, "|"); i++; if (nc == "&") i++
+          continue
+        }
+        if (c == "<" || c == ">") {
+          if (inw[l] && cur[l] ~ /^[0-9]+$/) { cur[l] = ""; inw[l] = 0 } else endword(l)
+          nc = substr(L, i + 1, 1)
+          if (nc == "(") { inw[l] = 1; addc("$"); push("P", 0); i += 2; continue }
+          if (c == "<" && nc == "<" && substr(L, i + 2, 1) == "<") { rt[l] = 1; i += 3; continue }
+          if (c == "<" && nc == "<" && ar[l]) { i += 2; continue }
+          if (c == "<" && nc == "<") { i = heredoc(l, L, i); continue }
+          i++
+          if (nc == ">" || nc == "|" || nc == "&" || (c == "<" && nc == ">")) i++
+          rt[l] = 1; continue
+        }
+        if (c == "(") {
+          if (inw[l] && cur[l] ~ /=$/) { cur[l] = ""; inw[l] = 0; arr[l]++; i++; continue }
+          r = substr(L, i + 1); sub(/^[ \t]*/, "", r)
+          if (inw[l] && nw[l] == 0 && cs(l) != 2 && substr(r, 1, 1) == ")") {
+            v = cur[l]; cur[l] = ""; inw[l] = 0; fndef(l, v)
+            i = index(substr(L, i), ")") + i; endcmd(l, "nl"); continue
+          }
+          endword(l)
+          if (cs(l) == 2) { i++; continue }
+          if (nw[l] == 1 && substr(r, 1, 1) == ")") {
+            fndef(l, w1[l]); i = index(substr(L, i), ")") + i; endcmd(l, "nl"); continue
+          }
+          if (nw[l] == 0) { sb[l]++; opened(l) } else pd[l]++
+          i++; continue
+        }
+        if (c == ")") {
+          endword(l)
+          if (cs(l) == 2) { cst[l, casen[l]] = 3; endcmd(l, "nl"); i++; continue }
+          if (arr[l] > 0) { arr[l]--; i++; continue }
+          if (sb[l] > 0) { sb[l]--; closed(l); i++; continue }
+          if (pd[l] > 0) { pd[l]--; i++; continue }
+          if (t == "P") { endcmd(l, "nl"); pop(); i++; continue }
+          i++; continue
+        }
+        addc(c); i++
+      }
+    }
+    END { endfile() }
+  ' "$@"
+}
+
+# jqn_resolve <scanned file> <lexed sourced path> — the path a source line names,
+# normalized, as the scan sees it: a leading $VAR, ${VAR} or $(...) (lexed to
+# "$" and the variable's name) is taken to be the scanned file's own directory,
+# the way every hook and script of this tree spells it; a relative path is
+# relative to that directory too. The result has no "." or ".." segment, so a
+# path that climbs out of the directory (`$d/../boards/lib.sh`) names the file it
+# reaches, not the one beside the scanned file.
+jqn_resolve() {
+  local f="$1" p="$2" d
+  case "$f" in */*) d="${f%/*}" ;; *) d=. ;; esac
+  case "$p" in
+    /*) ;;
+    '$'*)
+      p="${p#'$'}"
+      while [ -n "$p" ]; do
+        case "${p:0:1}" in [A-Za-z0-9_]) p="${p:1}" ;; *) break ;; esac
+      done
+      p="$d/$p" ;;
+    *) p="$d/$p" ;;
+  esac
+  jqn_norm "$p"
+}
+
+# jqn_norm <path> — the path with no "//", "." or ".." segment (textually; a
+# relative path stays relative, ".." above its start is kept).
+jqn_norm() {
+  local p="$1" abs="" seg out="" i n=0 parts=() IFS=/
+  case "$p" in /*) abs=/ ;; esac
+  set -f
+  for seg in $p; do
+    case "$seg" in
+      ""|.) ;;
+      ..) if [ "$n" -gt 0 ] && [ "${parts[n-1]}" != .. ]; then n=$((n - 1)); elif [ -z "$abs" ]; then parts[n]=..; n=$((n + 1)); fi ;;
+      *) parts[n]="$seg"; n=$((n + 1)) ;;
+    esac
+  done
+  set +f
+  for ((i = 0; i < n; i++)); do out="$out${out:+/}${parts[i]}"; done
+  printf '%s%s' "$abs" "$out"
+}
+
+# jqn_check <file>... — THE verdict, used by the real scan below AND by every
+# negative control (the AB#535 lesson: a control that retypes the check can stay
+# green after it regresses). Prints a FAIL: line per refusal, an ok: line per
+# allowlisted use; returns 1 on any refusal. JQN_ALLOWLIST is the allowlist.
+jqn_check() {
+  local out rc=0 kind f line shape why lib fnname tab=$'\t' nl=$'\n' nset=$'\n'
+  for f in "$@"; do
+    # awk reads a directory or an unreadable path as an empty file: never a pass
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then echo "FAIL: $f: [unreadable] is not a readable file — not scanned"; rc=1; fi
+  done
+  [ "$rc" -eq 0 ] || return 1
+  out="$(JQN_ALLOW="$JQN_ALLOWLIST" JQN_INLINE="$JQN_INLINE" JQN_DEF="$JQN_DEFINITION" jqn_scan "$@")" || { echo "FAIL: the jq scan itself failed"; return 1; }
+  # the files that source jq-neutral.sh themselves
+  while IFS="$tab" read -r kind f line shape why; do
+    [ "$kind" = N ] && nset="$nset$(jqn_norm "$f")$nl"
+  done <<<"$out"
+  while IFS="$tab" read -r kind f line shape why; do
+    case "$kind" in
+      R) echo "FAIL: $f:$line: [$shape] $why"; rc=1 ;;
+      A) echo "ok:   $f:$line: [$shape] allowlisted by name ($why)" ;;
+      I) echo "ok:   $f:$line: [fndef] the neutral definition, inline, as the fallback of a missing jq-neutral.sh (exact allowlist entry)" ;;
+      L)
+        # Only a file that runs jq leans on a lib.sh: the one its source line
+        # NAMES, resolved (jqn_resolve), which must be a scanned file that
+        # sources jq-neutral.sh itself. $shape holds the lexed path.
+        case "$nl$out" in *"${nl}U$tab$f$tab"*) ;; *) continue ;; esac
+        lib="$(jqn_resolve "$f" "$shape")"
+        case "$nset" in
+          *"$nl$lib$nl"*) ;;
+          *) echo "FAIL: $f:$line: [lib] reaches jq-neutral.sh only through $lib (the lib.sh its source line names), which is not a scanned file that sources jq-neutral.sh itself"; rc=1 ;;
+        esac
+        ;;
+    esac
+  done <<<"$out"
+  # Two-sided: an inline entry for a file scanned here must match exactly one
+  # definition line in it, and an allowlist entry that matches no use is stale.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case " $* " in *" $f "*) ;; *) continue ;; esac
+    case "$nl$out" in
+      *"${nl}I$tab$f$tab"*) ;;
+      *) echo "FAIL: inline entry '$f' matches no line of exactly: $JQN_DEFINITION — delete it, or restore the fallback"; rc=1 ;;
+    esac
+  done <<<"$JQN_INLINE"
+  while IFS='|' read -r f fnname shape; do
+    [ -n "$f" ] || continue
+    case " $* " in *" $f "*) ;; *) continue ;; esac
+    case "$nl$out" in
+      *"${nl}A$tab$f$tab"*"$tab$shape$tab$fnname$nl"*|*"${nl}A$tab$f$tab"*"$tab$shape$tab$fnname") ;;
+      *) echo "FAIL: allowlist entry '$f|$fnname|$shape' matches no use in $f — delete it"; rc=1 ;;
+    esac
+  done <<<"$JQN_ALLOWLIST"
+  return "$rc"
+}
+
+# jqn_copies <original> <file>... — every copy byte-equal to the original, and
+# the original defines the neutral jq exactly. The same function the copy
+# control below calls.
+jqn_copies() {
+  local orig="$1" f rc=0
+  shift
+  if [ ! -f "$orig" ]; then
+    echo "FAIL: $orig is missing — nothing defines the neutral jq"
+    return 1
+  fi
+  # exactly: its comments and blank lines aside, the ONE definition line. A
+  # file that also redefines jq, unsets it or defines another function would
+  # reach every jq (and, byte for byte, every copy of it).
+  local line t n=0 bad=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    t="${line#"${line%%[![:space:]]*}"}"
+    case "$t" in ""|"#"*) continue ;; esac
+    n=$((n + 1))
+    [ "$line" = "$JQN_DEFINITION" ] || bad="$line"
+  done <"$orig"
+  if [ "$n" -ne 1 ] || [ -n "$bad" ]; then
+    echo "FAIL: $orig must hold exactly one line besides comments and blanks — $JQN_DEFINITION — and holds $n${bad:+ (one is: $bad)}"
+    rc=1
+  fi
+  for f in "$@"; do
+    if [ ! -f "$f" ]; then
+      echo "FAIL: $f is missing — the unit beside it cannot reach $orig by its own path"
+      rc=1
+    elif ! cmp -s -- "$orig" "$f"; then
+      echo "FAIL: $f is not byte-equal to $orig — every copy is the original, verbatim"
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+
+# The copies: the declared ones, and any other jq-neutral.sh in the tree.
+jqn_copy_list=()
+for f in $JQN_COPIES; do jqn_copy_list+=("$f"); done
+while IFS= read -r -d '' f; do
+  f="${f#./}"
+  case " $JQN_COPIES $JQN_ORIGINAL " in *" $f "*) continue ;; esac
+  jqn_copy_list+=("$f")
+done < <(find scripts home -name 'jq-neutral.sh' -print0 2>/dev/null)
+if jqn_out="$(jqn_copies "$JQN_ORIGINAL" ${jqn_copy_list[@]+"${jqn_copy_list[@]}"})"; then
+  echo "ok:   $JQN_ORIGINAL defines the neutral jq, and its ${#jqn_copy_list[@]} copies are byte-equal to it"
+else
+  printf '%s\n' "$jqn_out"
+  fail=1
+fi
+
+# The scan: every *.sh under scripts/, home/hooks/ and home/skills/, except the
+# copies of the neutral file (held equal above).
+jqn_files=()
+while IFS= read -r -d '' f; do
+  jqn_files+=("${f#./}")
+done < <(find scripts home/hooks home/skills -name '*.sh' ! -name 'jq-neutral.sh' -print0 2>/dev/null | LC_ALL=C sort -z)
+if [ "${#jqn_files[@]}" -eq 0 ]; then
+  echo "FAIL: no shell file found under scripts/, home/hooks/ or home/skills/ — nothing was scanned"
+  fail=1
+elif jqn_out="$(jqn_check "${jqn_files[@]}")"; then
+  [ -z "$jqn_out" ] || printf '%s\n' "$jqn_out"
+  echo "ok:   every jq in the ${#jqn_files[@]} shell files under scripts/, home/hooks/ and home/skills/ runs HOME-neutral"
+else
+  printf '%s\n' "$jqn_out"
+  fail=1
+fi
+
+# Negative controls (REQ-543): one fixture per refused shape, each refused by
+# jqn_check — the function the scan above calls — for its stated reason; a
+# decoy file of everything the scan must NOT judge passes; and a copy that
+# differs is refused by jqn_copies. Fixtures live in an isolated mktemp dir.
+jqn_dir="$(mktemp -d "${TMPDIR:-/tmp}/validate-config-jqn.XXXXXX")"
+jqn_ctl_ok=1
+# jqn_control <shape> <description> <fixture>... — the fixtures must be refused
+# as [<shape>].
+jqn_control() {
+  local want="$1" desc="$2" out
+  shift 2
+  if out="$(jqn_check "$@")"; then
+    echo "FAIL: negative control — the jq scan accepted the $desc fixture; it must be refused as [$want]"
+    jqn_ctl_ok=0; fail=1
+  elif [[ "$out" == *"[$want]"* ]]; then
+    echo "ok:   negative control — the jq scan refuses the $desc fixture as [$want]"
+  else
+    echo "FAIL: negative control — the jq scan refused the $desc fixture, but not as [$want]:"
+    printf '%s\n' "$out" | sed 's/^/      /'
+    jqn_ctl_ok=0; fail=1
+  fi
+}
+# jqn_fixture <name> — stdin becomes the fixture file <name> in the control dir.
+jqn_fixture() {
+  case "$1" in */*) mkdir -p "$jqn_dir/${1%/*}" || return 1 ;; esac
+  cat >"$jqn_dir/$1"
+}
+
+jqn_fixture command.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+x="$(printf 1 | command jq .)"
+JQNFIX
+jqn_fixture presence.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+command -v jq >/dev/null || exit 1
+JQNFIX
+jqn_fixture exec.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+f() { ( cd /; exec jq -n 1 ); }
+JQNFIX
+jqn_fixture path.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+v="$("$bin"/jq -n 1)"
+JQNFIX
+jqn_fixture env.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+env HOME="$h" jq -n 1
+JQNFIX
+jqn_fixture xargs.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+printf '%s\n' a b | xargs -n1 jq -n
+JQNFIX
+jqn_fixture find.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+find . -name '*.json' -exec jq . {} \;
+JQNFIX
+jqn_fixture timeout.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+if timeout 5 jq -n 1 >/dev/null; then :; fi
+JQNFIX
+jqn_fixture bash-c.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+bash -c 'jq -n 1'
+JQNFIX
+jqn_fixture sh-c.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+out="$(sh -c "printf 1 | jq .")"
+JQNFIX
+jqn_fixture xargs-sh.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+find . -name '*.json' -print0 | xargs -0 -I{} sh -c 'jq . "$1"' _ {}
+JQNFIX
+jqn_fixture heredoc-shell.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+bash -s <<'EOF'
+printf 1 | jq .
+EOF
+JQNFIX
+jqn_fixture heredoc-pipe.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+cat <<EOF | sh
+jq -n 1
+EOF
+JQNFIX
+jqn_fixture fndef.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+jq() { HOME="$h" "$bin" "$@"; }
+JQNFIX
+jqn_fixture unset.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+unset -f jq
+JQNFIX
+jqn_fixture no-source.sh <<'JQNFIX'
+#!/usr/bin/env bash
+v="$(jq -n 1)"
+JQNFIX
+jqn_fixture late-source.sh <<'JQNFIX'
+v="$(jq -n 1)"
+. "$d/jq-neutral.sh"
+JQNFIX
+jqn_fixture cond-source.sh <<'JQNFIX'
+[ -n "$want" ] && . "$d/jq-neutral.sh"
+jq -n 1
+JQNFIX
+jqn_fixture other-guard.sh <<'JQNFIX'
+[ ! -f "$d/other.sh" ] || . "$d/jq-neutral.sh"
+jq -n 1
+JQNFIX
+jqn_fixture fn-source.sh <<'JQNFIX'
+load() { . "$d/jq-neutral.sh"; }
+load
+jq -n 1
+JQNFIX
+jqn_fixture if-source.sh <<'JQNFIX'
+if [ -f "$d/jq-neutral.sh" ]; then
+  . "$d/jq-neutral.sh"
+fi
+jq -n 1
+JQNFIX
+jqn_fixture plainlib/lib.sh <<'JQNFIX'
+helper() { :; }
+JQNFIX
+jqn_fixture plainlib/hook.sh <<'JQNFIX'
+. "$HOOK_DIR/lib.sh"
+jq -n 1
+JQNFIX
+jqn_fixture allowname.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+_fb_jq() { ( cd /; HOME=/ exec jq "$@" ); }
+JQNFIX
+# Round 2 (AB#1054): the lexer's own blind spots, and the launcher denylist.
+jqn_fixture arith-shift.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+(( x << y ))
+command jq -n 1
+JQNFIX
+jqn_fixture arith-shift-assign.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+(( n <<= 1 ))
+bash -c 'jq -n 1'
+JQNFIX
+jqn_fixture for-arith.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+for ((i = 0; i << y; i++)); do :; done
+env jq -n 1
+JQNFIX
+jqn_fixture heredoc-eof.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+cat <<EOF
+the here-document is never closed
+JQNFIX
+jqn_fixture open-subst.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+x=$(echo hi
+JQNFIX
+jqn_fixture open-arith.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+(( x = 1
+JQNFIX
+jqn_fixture time-p.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+time -p command jq -n 1
+JQNFIX
+jqn_fixture time-dd.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+time -- command jq -n 1
+JQNFIX
+jqn_fixture libother/boards/lib.sh <<'JQNFIX'
+helper() { :; }
+JQNFIX
+jqn_fixture libother/forge/lib.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+JQNFIX
+jqn_fixture libother/forge/new.sh <<'JQNFIX'
+. "$d/../boards/lib.sh"
+jq -n 1
+JQNFIX
+jqn_fixture libother/forge/ok.sh <<'JQNFIX'
+. "$d/lib.sh"
+jq -n 1
+JQNFIX
+jqn_fixture sandbox-exec.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+sandbox-exec -p "$profile" jq -n 1
+JQNFIX
+jqn_fixture arch.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+arch -arm64 jq -n 1
+JQNFIX
+jqn_fixture ssh.sh <<'JQNFIX'
+. "$d/jq-neutral.sh"
+ssh host jq -n 1
+JQNFIX
+jqn_fixture arith-sync.sh <<'JQNFIX'
+#!/usr/bin/env bash
+(( n <<= 1 ))
+for ((i = 0; i < 2; i++)); do :; done
+m=$(( (n + 1) << 2 ))
+jq -n 1
+JQNFIX
+jqn_fixture inline-ok.sh <<'JQNFIX'
+[ -f "$d/jq-neutral.sh" ] || {
+  jq() { HOME=/dev/null command jq "$@"; }
+}
+JQNFIX
+jqn_fixture inline-variant.sh <<'JQNFIX'
+[ -f "$d/jq-neutral.sh" ] || {
+  jq() { command jq "$@"; }
+}
+JQNFIX
+jqn_fixture inline-twice.sh <<'JQNFIX'
+jq() { HOME=/dev/null command jq "$@"; }
+jq() { HOME=/dev/null command jq "$@"; }
+JQNFIX
+# jqn_inline_control <accept|want-text> <desc> <inline-list> <fixture>... — the
+# fixtures judged with JQN_INLINE set to the list: accepted, or refused with
+# <want-text> in the verdict.
+jqn_inline_control() {
+  local want="$1" desc="$2" list="$3" out
+  shift 3
+  if out="$(JQN_INLINE="$list" jqn_check "$@")"; then
+    if [ "$want" = accept ]; then echo "ok:   negative control — the jq scan accepts $desc"
+    else echo "FAIL: negative control — the jq scan accepted $desc; it must be refused ($want)"; jqn_ctl_ok=0; fail=1; fi
+  elif [ "$want" != accept ] && [[ "$out" == *"$want"* ]]; then
+    echo "ok:   negative control — the jq scan refuses $desc ($want)"
+  else
+    echo "FAIL: negative control — the jq scan judged $desc wrongly (wanted: $want):"
+    printf '%s\n' "$out" | sed 's/^/      /'
+    jqn_ctl_ok=0; fail=1
+  fi
+}
+jqn_control command "command jq" "$jqn_dir/command.sh"
+jqn_control command "command -v jq presence check" "$jqn_dir/presence.sh"
+jqn_control exec "exec jq" "$jqn_dir/exec.sh"
+jqn_control path "path to jq" "$jqn_dir/path.sh"
+jqn_control launcher "env launcher" "$jqn_dir/env.sh"
+jqn_control launcher "xargs launcher" "$jqn_dir/xargs.sh"
+jqn_control launcher "find -exec launcher" "$jqn_dir/find.sh"
+jqn_control launcher "timeout launcher" "$jqn_dir/timeout.sh"
+jqn_control shell "bash -c child shell" "$jqn_dir/bash-c.sh"
+jqn_control shell "sh -c child shell" "$jqn_dir/sh-c.sh"
+jqn_control shell "child shell under a launcher" "$jqn_dir/xargs-sh.sh"
+jqn_control shell "here-document fed to a child shell" "$jqn_dir/heredoc-shell.sh"
+jqn_control shell "here-document piped into a child shell" "$jqn_dir/heredoc-pipe.sh"
+jqn_control fndef "function named jq" "$jqn_dir/fndef.sh"
+jqn_control unset "unset -f jq" "$jqn_dir/unset.sh"
+jqn_control no-source "missing source line" "$jqn_dir/no-source.sh"
+jqn_control late-source "late source line" "$jqn_dir/late-source.sh"
+jqn_control no-source "source after an unrelated &&" "$jqn_dir/cond-source.sh"
+jqn_control no-source "source guarded by another file" "$jqn_dir/other-guard.sh"
+jqn_control no-source "source inside a function" "$jqn_dir/fn-source.sh"
+jqn_control no-source "source inside an if" "$jqn_dir/if-source.sh"
+jqn_control lib "lib.sh that does not source jq-neutral.sh" "$jqn_dir/plainlib/lib.sh" "$jqn_dir/plainlib/hook.sh"
+jqn_control exec "allowlisted function name in another file" "$jqn_dir/allowname.sh"
+jqn_control command "(( x << y )) followed by command jq" "$jqn_dir/arith-shift.sh"
+jqn_control shell "(( n <<= 1 )) followed by bash -c" "$jqn_dir/arith-shift-assign.sh"
+jqn_control launcher "for (( ... << ... )) followed by env jq" "$jqn_dir/for-arith.sh"
+jqn_control lexer "unterminated here-document" "$jqn_dir/heredoc-eof.sh"
+jqn_control lexer "unterminated command substitution" "$jqn_dir/open-subst.sh"
+jqn_control lexer "unterminated arithmetic command" "$jqn_dir/open-arith.sh"
+jqn_control command "time -p command jq" "$jqn_dir/time-p.sh"
+jqn_control command "time -- command jq" "$jqn_dir/time-dd.sh"
+jqn_control lib "source of a lib.sh that is not the sibling" "$jqn_dir/libother/boards/lib.sh" "$jqn_dir/libother/forge/lib.sh" "$jqn_dir/libother/forge/new.sh"
+jqn_control launcher "sandbox-exec in front of jq" "$jqn_dir/sandbox-exec.sh"
+jqn_control launcher "arch in front of jq" "$jqn_dir/arch.sh"
+jqn_control launcher "ssh in front of jq" "$jqn_dir/ssh.sh"
+# the sibling lib.sh, named as such, is accepted: the lib check resolves the path
+if jqn_out="$(jqn_check "$jqn_dir/libother/forge/lib.sh" "$jqn_dir/libother/forge/ok.sh")"; then
+  echo "ok:   negative control — the jq scan accepts a source of the sibling lib.sh that itself sources jq-neutral.sh"
+else
+  echo "FAIL: negative control — the jq scan refused a source of the sibling lib.sh (a false positive):"
+  printf '%s\n' "$jqn_out" | sed 's/^/      /'
+  jqn_ctl_ok=0; fail=1
+fi
+# the lexer stays in sync past (( x << y )), (( n <<= 1 )), for (( ... )) and
+# $(( ... << ... )): the jq after them is judged
+if jqn_dec_out="$(jqn_check "$jqn_dir/arith-sync.sh")"; then
+  echo "FAIL: negative control — the jq scan accepted an unsourced jq after arithmetic commands: it lost sync at a (( ... ))"
+  jqn_ctl_ok=0; fail=1
+elif [[ "$jqn_dec_out" == *"arith-sync.sh:5: [no-source]"* ]]; then
+  echo "ok:   negative control — the jq scan reads arithmetic commands and expansions (with << shifts) as arithmetic and refuses the unsourced jq after them, on line 5"
+else
+  echo "FAIL: negative control — the jq scan refused the arithmetic fixture, but not at its jq call (line 5):"
+  printf '%s\n' "$jqn_dec_out" | sed 's/^/      /'
+  jqn_ctl_ok=0; fail=1
+fi
+# the inline definition: exact, once, in a listed file only; an entry needs its line
+jqn_inline_control "[fndef]" "the neutral definition inline in a file no inline entry names" "" "$jqn_dir/inline-ok.sh"
+jqn_inline_control accept "the neutral definition inline, exactly, in a file an inline entry names" "$jqn_dir/inline-ok.sh" "$jqn_dir/inline-ok.sh"
+jqn_inline_control "[fndef]" "a variant of the inline definition in a file an inline entry names" "$jqn_dir/inline-variant.sh" "$jqn_dir/inline-variant.sh"
+jqn_inline_control "[fndef]" "the inline definition twice in one file" "$jqn_dir/inline-twice.sh" "$jqn_dir/inline-twice.sh"
+jqn_inline_control "inline entry" "an inline entry for a file that holds no such line" "$jqn_dir/time-p.sh" "$jqn_dir/time-p.sh"
+
+# The decoy: every place a jq is NOT a command the scan must leave alone, and
+# every accepted spelling of a real call after a sure source.
+jqn_fixture decoy.sh <<'JQNFIX'
+#!/usr/bin/env bash
+# command jq, exec jq, env jq, /usr/bin/jq and bash -c 'jq' in a comment
+set -euo pipefail
+[ ! -f "$(dirname -- "${BASH_SOURCE[0]}")/jq-neutral.sh" ] \
+  || . "$(dirname -- "${BASH_SOURCE[0]}")/jq-neutral.sh"
+type -P jq >/dev/null 2>&1 || { echo "jq is not on PATH; command jq would fail" >&2; exit 1; }
+msg='exec jq and xargs jq are refused'
+x="$(printf '{"a":1}' | jq -r '.a | tostring | test("jq")')"
+y=$(echo "${x#jq}" | "jq" .)
+cat <<'EOF'
+  command jq -n 1
+  bash -c 'jq -n 1'
+EOF
+cat <<EOF
+  env jq is only text here, $(printf 1 | jq .) is a call
+EOF
+case "$x" in
+  jq|*/jq) echo "a pattern, not a command" ;;
+esac
+n=$(( 1 << 2 ))
+v=(jq -n)
+if jq -e . <<<"$x" >/dev/null; then :; fi
+(( n <<= 1 ))
+(( x = n << 2, n++ ))
+for ((i = 0; i < 2; i++)); do (( n += i << 1 )); done
+if (( n << 1 > 4 )); then :; fi
+m=$(( (n + 1) << 2 ))
+printf '%s\n' "$msg $y $n $m ${v[0]}" | jq -R .
+JQNFIX
+if jqn_dec_out="$(jqn_check "$jqn_dir/decoy.sh")"; then
+  echo "ok:   negative control — the jq scan accepts a decoy of comments, strings, here-documents, case patterns, arithmetic shifts and sure-sourced calls"
+else
+  echo "FAIL: negative control — the jq scan refused a decoy that runs every jq through the neutral one (a false positive):"
+  printf '%s\n' "$jqn_dec_out" | sed 's/^/      /'
+  jqn_ctl_ok=0; fail=1
+fi
+# ...and not because it saw no call: without its source line, the same decoy is
+# refused at line 6, its first real jq (lines 2, 5 and 6 before it only MENTION
+# jq, in a comment and in strings).
+grep -v 'jq-neutral' "$jqn_dir/decoy.sh" >"$jqn_dir/decoy-unsourced.sh"
+if jqn_dec_out="$(jqn_check "$jqn_dir/decoy-unsourced.sh")"; then
+  echo "FAIL: negative control — the jq scan accepted the decoy with its source line removed: it sees none of the decoy's jq calls"
+  jqn_ctl_ok=0; fail=1
+elif [[ "$jqn_dec_out" == *"decoy-unsourced.sh:6: [no-source]"* ]]; then
+  echo "ok:   negative control — the jq scan refuses the unsourced decoy at its first real jq call (line 6), not at a mention"
+else
+  echo "FAIL: negative control — the jq scan refused the unsourced decoy, but not at its first real jq call (line 6):"
+  printf '%s\n' "$jqn_dec_out" | sed 's/^/      /'
+  jqn_ctl_ok=0; fail=1
+fi
+printf '%s\n' "$JQN_DEFINITION" >"$jqn_dir/original.sh"
+printf '%s\n' 'jq() { command jq "$@"; }' >"$jqn_dir/copy.sh"
+if jqn_copies "$jqn_dir/original.sh" "$jqn_dir/copy.sh" >/dev/null; then
+  echo "FAIL: negative control — jqn_copies accepted a copy that differs from the original"
+  jqn_ctl_ok=0; fail=1
+elif jqn_copies "$jqn_dir/original.sh" "$jqn_dir/original.sh" >/dev/null; then
+  echo "ok:   negative control — jqn_copies refuses a copy that is not byte-equal to the original and accepts one that is"
+else
+  echo "FAIL: negative control — jqn_copies refused a byte-equal copy"
+  jqn_ctl_ok=0; fail=1
+fi
+# the original must hold exactly the one definition: an extra redefinition, or an
+# unset, is refused, and (the copy being byte-equal) in every copy
+printf '%s\n%s\n' "$JQN_DEFINITION" 'jq() { command jq "$@"; }' >"$jqn_dir/original-extra.sh"
+printf '%s\n%s\n' "$JQN_DEFINITION" 'unset -f jq' >"$jqn_dir/original-unset.sh"
+printf '%s\n%s\n%s\n\n' '#!/usr/bin/env bash' '# a comment' "$JQN_DEFINITION" >"$jqn_dir/original-comments.sh"
+if jqn_copies "$jqn_dir/original-extra.sh" "$jqn_dir/original-extra.sh" >/dev/null \
+   || jqn_copies "$jqn_dir/original-unset.sh" "$jqn_dir/original-unset.sh" >/dev/null; then
+  echo "FAIL: negative control — jqn_copies accepted an original that holds more than the one neutral definition"
+  jqn_ctl_ok=0; fail=1
+elif ! jqn_copies "$jqn_dir/original-comments.sh" "$jqn_dir/original-comments.sh" >/dev/null; then
+  echo "FAIL: negative control — jqn_copies refused an original of the definition, comments and blank lines"
+  jqn_ctl_ok=0; fail=1
+else
+  echo "ok:   negative control — jqn_copies refuses an original (and so its copies) that holds more than the one definition line, and accepts one with only comments and blanks besides"
+fi
+if [ "$jqn_ctl_ok" -eq 1 ]; then
+  echo "ok:   negative control — every refused-shape fixture of the jq HOME-neutral scan was refused for its stated reason"
+else
+  echo "FAIL: negative control — a fixture of the jq HOME-neutral scan was not judged as stated; the scan above cannot be trusted"
+fi
+rm -rf "$jqn_dir"
 
 # =============================================================================
 # Shipped scripts parse under /bin/bash (AB#518 round 2; scripts/drain/ added by AB#529)
@@ -3991,7 +5050,8 @@ gate_falsification_check() {
   return "$rc"
 }
 
-# Discover today's real gates: every home/hooks/*.sh except lib.sh, the real
+# Discover today's real gates: every home/hooks/*.sh except the two libraries
+# (lib.sh, and jq-neutral.sh of AB#1054), the real
 # git pre-commit hook (scripts/git-hooks/pre-commit — a different mechanism
 # than the home/hooks/ Claude Code hooks, but the same class of trust-boundary
 # enforcement: AB#523's gitleaks backstop), and every named `== ... ==`
@@ -4002,7 +5062,7 @@ gate_falsification_check() {
 # were invisible to this gate) — so a new section that ships without a
 # manifest line fails this gate the same run it was added.
 real_gates="$(mktemp "${TMPDIR:-/tmp}/validate-config-real-gates.XXXXXX")"
-find home/hooks -name '*.sh' ! -name 'lib.sh' -exec basename {} .sh \; \
+find home/hooks -name '*.sh' ! -name 'lib.sh' ! -name 'jq-neutral.sh' -exec basename {} .sh \; \
   | sed 's/^/hook:/' >>"$real_gates"
 if [ -f scripts/git-hooks/pre-commit ]; then
   echo "hook:git-pre-commit" >>"$real_gates"

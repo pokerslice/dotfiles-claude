@@ -40,6 +40,10 @@ set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "${SCRIPT_DIR}/../home/hooks/jq-neutral.sh" ] \
+  || . "${SCRIPT_DIR}/../home/hooks/jq-neutral.sh"
 
 DUP_WINDOW_MIN="${DUP_WINDOW_MIN:-15}"
 STALE_DAYS="${STALE_DAYS:-14}"

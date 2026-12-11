@@ -163,7 +163,14 @@ out_dir="$(dirname -- "$out")"
 [ ! -d "$out" ] || die 64 "--out is a directory"
 # From here on, whatever happens, no earlier run's snapshot is left to publish.
 rm -f -- "$out" || die 65 "the previous snapshot at --out could not be removed"
-command -v jq >/dev/null 2>&1 || die 65 "jq is required"
+type -P jq >/dev/null 2>&1 || die 65 "jq is required"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh,
+# reached through the projection symlink (the kernel resolves the path).
+# shellcheck source=/dev/null
+[ ! -f "$(dirname -- "${BASH_SOURCE[0]}")/../../hooks/jq-neutral.sh" ] \
+  || . "$(dirname -- "${BASH_SOURCE[0]}")/../../hooks/jq-neutral.sh"
+# "Installed" is the neutral jq RUNNING, after the source (AB#1054).
+{ type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; } || die 65 "jq is required (the jq on PATH does not run with HOME=/dev/null)"
 
 for ov in EXTERNAL_STATUS_BOARD EXTERNAL_STATUS_FORGE FORGE_CONFIG; do
   if [ -n "${!ov:-}" ]; then
@@ -667,6 +674,7 @@ else
   branch="$(git -C "$top" rev-parse --abbrev-ref HEAD 2>/dev/null </dev/null)"
   sha="$(git -C "$top" rev-parse --short HEAD 2>/dev/null </dev/null)"
 fi
+# DEFERRED: AB#1091 (CR-7) — status-counts-libs-as-hooks
 count() { find "$top/$1" -maxdepth "$2" "${@:3}" 2>/dev/null | wc -l | tr -d ' '; }
 
 # --- assemble ------------------------------------------------------------------

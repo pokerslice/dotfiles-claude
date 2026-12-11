@@ -1025,6 +1025,33 @@ BATS run proves less than its count suggests until AB#727 lands: up to ~146
 mid-test `!` assertions in `tests/**` may be vacuous, because bats does not fail
 a test on them.
 
+jq loads `~/.jq` into every program it runs, where a definition can replace a
+builtin, so a planted or broken `~/.jq` could change a gate's verdict. Every jq
+that a shell file under `scripts/`, `home/hooks/` or `home/skills/` runs is the
+function in `home/hooks/jq-neutral.sh`, which runs jq with `HOME=/dev/null`
+(AB#1054); `scripts/validate-config.sh` § "jq runs HOME-neutral (AB#1054)" holds
+that statically, and refuses the routes around the function (`command jq`,
+`exec jq`, a path to jq, `jq` as an argument of any command that could run it, a
+child shell) and any file its lexer cannot read to a clean end. **Fallback:**
+when `jq-neutral.sh` is missing — after a pull, before `install.sh` has linked it
+into `~/.claude/forge/` — `home/hooks/lib.sh` and `scripts/forge/lib.sh` define the
+same one-line function inline, so every hook and forge script stays neutral; the
+section holds those two lines equal to the file's definition, holds the file
+itself to that one line, and `install.sh --check` reports a missing link. A script
+that sources `jq-neutral.sh` itself (the boards, skills, governance and drain
+scripts, reaching it through a projection symlink into the repository) has no
+inline fallback: run from a partial copy of the repository without
+`home/hooks/`, its jq is the bare binary and loads `~/.jq`. **A jq that cannot
+run:** a jq on `PATH` that fails with `HOME=/dev/null` (a version-manager shim
+that finds its real jq through `$HOME`) counts as missing, not as present: the
+edit gate then denies every edit in a gated project, the default-branch guard
+warns that it is INERT and records a fault, and `install.sh --check` and
+`validate-config.sh` fail naming it. **Residual:** jq in the fenced shell blocks
+of `SKILL.md` and `references/*.md` files, which the agent runs in its own shell,
+still loads the user's `~/.jq` (AB#1079); the check is a lexer, not bash, so a jq
+command word built at run time is not seen, and the directory a `lib.sh` source
+names through a variable is taken to be the sourcing file's own.
+
 - **Managed settings (non-overridable) — when deployed.** OS-level managed
   settings take precedence over user, project, and local settings, cannot be
   bypassed by users, and are cumulative for deny lists — so security-critical

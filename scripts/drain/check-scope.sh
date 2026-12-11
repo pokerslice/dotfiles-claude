@@ -121,6 +121,10 @@ fi
 set -euo pipefail
 
 _SCOPE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "${_SCOPE_DIR}/../../home/hooks/jq-neutral.sh" ] \
+  || . "${_SCOPE_DIR}/../../home/hooks/jq-neutral.sh"
 
 # The matcher loader, the glob primitives and the untrusted-glob validation all
 # live in plan-tracks.sh, which is sourceable: one copy, one behaviour.
@@ -673,7 +677,7 @@ done
 [ -n "$_scope_ws" ] || _scope_usage
 [ -n "$_scope_base" ] || _scope_usage
 
-command -v jq >/dev/null 2>&1 || _scope_stop "jq is required"
+{ type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; } || _scope_stop "jq is required"
 
 # --- the worktree ------------------------------------------------------------
 #

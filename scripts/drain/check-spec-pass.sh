@@ -182,6 +182,10 @@ if shopt -qo posix 2>/dev/null; then
 fi
 
 set -euo pipefail
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# shellcheck source=/dev/null
+[ ! -f "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" ] \
+  || . "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh"
 export LC_ALL=C
 
 _sp_quiet=0
@@ -246,7 +250,7 @@ for _sp_v in ${!GIT_@}; do
   unset "$_sp_v"
 done
 
-command -v jq >/dev/null 2>&1 || _sp_stop "jq is required"
+{ type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; } || _sp_stop "jq is required"
 command -v git >/dev/null 2>&1 || _sp_stop "git is required"
 
 # GIT_CONFIG_GLOBAL (git 2.32) is what keeps the global config out; an older git
