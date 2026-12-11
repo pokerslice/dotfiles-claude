@@ -126,178 +126,254 @@ _isolated_bin() {
   [ "$(git -C "$TMP/clean" config core.hooksPath)" = "/dev/null" ]
 }
 
-# AB#616 — requirements-rest and harness run in ONE --jobs pool (the harness
-# long-pole overlaps the requirements phase), while the serial-sensitive files
-# (real-tree writers req-286/req-323 + port-conformance's claim-race timing test)
-# run uncontended OUT of the pool. Falsifies a regression to two sequential pools
-# and a regression that would drop port-conformance into the contended pool.
-# NOTE: these are source-structure guards; the BEHAVIORAL proof (both suites ran,
-# a red test still fails the bar) is the run-clean bar itself.
-@test "AB#616: the bar runs requirements + harness in a single --jobs pool" {
-  # harness files are folded into the requirement suite via find, one bats call
-  grep -qE "find tests/harness -name '\*\.bats' ! -name 'port-conformance\.bats'" "$BAR"
-  grep -qE 'bats \$\{bats_par\[@\]\+"\$\{bats_par\[@\]\}"\} "\$\{suite\[@\]\}"' "$BAR"
-  # the old separate '### bats harness ###' stage must be gone
-  ! grep -qE '^\s*echo "### bats harness ###"' "$BAR"
+# AB#962 — ONE serial list, and both sides run every .bats file exactly once.
+# The serial-sensitive files (real-tree writers req-286/req-323, port-
+# conformance's claim-race test; AB#616) are listed once, in the bar's
+# _VBAR_SERIAL_FILES, and ci.yml reads them through `verification-bar.sh
+# bats-serial-files`. The parity is checked by RUNNING each side, not by parsing
+# its text: the bar end to end and ci.yml's two bats steps, each against a
+# mirror of this repo's tests/ tree with a bats stub that logs its arguments,
+# and each side's runs compared to the full `find tests -name '*.bats'`. So a
+# file dropped by any means (grep -v, -path, a narrowed find root, a shortened
+# serial step), or run in the pool AND the serial step, is red on the side that
+# did it. This replaces the AB#616/AB#793 text parsers. AB#881 still holds: the
+# REQ-710 timing file runs in the pool on both sides (its bounds are on CPU
+# time, which pool load does not change).
+
+# The two ci.yml steps that run the bats suites, by their exact names. A rename
+# makes the extraction below fail loudly, never pass vacuously.
+_CI_SERIAL_STEP='BATS serial-sensitive files (verification-bar.sh bats-serial-files)'
+_CI_POOL_STEP='BATS requirements + harness minus the serial-sensitive files (single --jobs pool)'
+_TIMING_FILE='tests/harness/gate-hooks-req-710-timing.bats'
+
+# _all_bats — every .bats file under tests/ in THIS repo, sorted: what the two
+# steps of each side must run between them, each exactly once.
+_all_bats() { (cd "$REPO" && find tests -name '*.bats' | LC_ALL=C sort); }
+
+# _mirror — $TMP/mirror: every path _all_bats prints (as an empty file),
+# passing lint/validate stubs (lint-shell.sh also carries the pin, which the bar
+# reads next to itself), and this repo's bar at scripts/drain/. Echoes its path.
+_mirror() {
+  local m="$TMP/mirror" f
+  rm -rf "$m"
+  mkdir -p "$m/scripts/drain"
+  printf 'BATS_PINNED="%s"\nexit 0\n' "$(_pin)" >"$m/scripts/lint-shell.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$m/scripts/validate-config.sh"
+  cp "$BAR" "$m/scripts/drain/verification-bar.sh"
+  while IFS= read -r f; do
+    mkdir -p "$m/${f%/*}"
+    : >"$m/$f"
+  done < <(_all_bats)
+  printf '%s' "$m"
 }
 
-@test "AB#616: port-conformance's claim-race test runs OUT of the contended pool" {
-  # it runs in the serial-sensitive step, not the --jobs pool
-  grep -qE 'bats tests/requirements/req-286\.bats tests/requirements/req-323\.bats tests/harness/port-conformance\.bats' "$BAR"
+# _bar_runs <mirror> — run the mirror's bar end to end (`run`) with the stub
+# bats; print each bats run's arguments, one run per line.
+_bar_runs() {
+  local m="$1" bin
+  bin="$(_bar_bin)"
+  _stub_bats "$(_pin)"
+  rm -f "$TMP/bats-runs.log"
+  env -i PATH="$bin" VBAR_LOCK_FILE="$VBAR_LOCK_FILE" \
+    bash "$m/scripts/drain/verification-bar.sh" run "$m" >"$TMP/bar.out" 2>&1 \
+    || { echo "FAIL: the bar exited non-zero:"; cat "$TMP/bar.out"; return 1; }
+  cat "$TMP/bats-runs.log"
 }
 
-@test "AB#616: ci.yml mirrors the bar's merged pool (gate<->CI parity)" {
-  local ci="${REPO}/.github/workflows/ci.yml"
-  [ -f "$ci" ]
-  # same serial-sensitive step (real-tree pair + port-conformance)
-  grep -qE 'bats tests/requirements/req-286\.bats tests/requirements/req-323\.bats tests/harness/port-conformance\.bats' "$ci"
-  # same single merged pool over requirements + harness minus the three serial files
-  grep -qE "find tests/requirements tests/harness -name '\*\.bats'" "$ci"
-  grep -qE "! -name 'port-conformance\.bats'" "$ci"
-  # no standalone harness-only step left
-  ! grep -qE '^\s*- name: BATS harness tests$' "$ci"
+# _ci_step_run <ci.yml> <step name> — the `run:` script of the step named
+# exactly <step name>, dedented (an inline `run: x` or a `run: |` block).
+_ci_step_run() {
+  awk -v want="$2" '
+    function ind(s) { match(s, /^ */); return RLENGTH }
+    !f && /^ *- name: / { n = $0; sub(/^ *- name: */, "", n)
+                          if (n == want) { f = 1; si = ind($0) }
+                          next }
+    f == 1 && !/^ *$/ && ind($0) <= si { exit }
+    f == 1 && /^ *run: *\| *$/ { f = 2; ri = ind($0); next }
+    f == 1 && /^ *run: / { s = $0; sub(/^ *run: */, "", s); print s; exit }
+    f == 2 && !/^ *$/ && ind($0) <= ri { exit }
+    f == 2 { if (!bi && !/^ *$/) bi = ind($0); print substr($0, bi + 1) }' "$1"
 }
 
-# AB#793 — the parity test above matches the serial line by PREFIX, so it cannot
-# see either side add or drop a trailing serial file. These extractors read each
-# side's serial step and pool `find` exclusions as SETS, with the bar as the
-# source of truth, so ci.yml must match it exactly. AB#881 returned
-# gate-hooks-req-710-timing.bats to the pool on both sides (its REQ-710 bounds
-# are on CPU time now, which pool load does not change), so the parity check
-# also pins that it is serial on NEITHER side: the two sides re-adding it
-# together is red, not only one side alone.
-
-# _bar_serial_files <bar> — the files the bar's serial-sensitive step runs.
-_bar_serial_files() {
-  awk '/_VBAR_TIMING_LABEL="serial-sensitive"/ { f = 1; next }
-       f && /_vbar_step_bats/ { for (i = 1; i <= NF; i++) if ($i ~ /\.bats$/) print $i; exit }' "$1" | sort
+# _ci_runs <ci.yml> <mirror> — run ci.yml's two bats steps, in order, from the
+# mirror's root as Actions does (`bash -e <script>`: ci.yml sets no `shell:`),
+# with a stub bats (and a stub nproc, which macOS lacks); print each bats run's
+# arguments, one run per line.
+_ci_runs() {
+  local ci="$1" m="$2" name script
+  mkdir -p "$TMP/cibin"
+  printf '#!/usr/bin/env bash\necho "$*" >>%q\n' "$TMP/ci-runs.log" >"$TMP/cibin/bats"
+  printf '#!/bin/sh\necho 4\n' >"$TMP/cibin/nproc"
+  chmod +x "$TMP/cibin/bats" "$TMP/cibin/nproc"
+  rm -f "$TMP/ci-runs.log"
+  for name in "$_CI_SERIAL_STEP" "$_CI_POOL_STEP"; do
+    script="$(_ci_step_run "$ci" "$name")"
+    [ -n "$script" ] || { echo "FAIL: ci.yml has no step named '$name' with a run: script"; return 1; }
+    printf '%s\n' "$script" >"$TMP/ci-step.sh"
+    (cd "$m" && PATH="$TMP/cibin:$PATH" bash -e "$TMP/ci-step.sh") \
+      || { echo "FAIL: ci.yml step '$name' failed"; return 1; }
+  done
+  cat "$TMP/ci-runs.log"
 }
 
-# _bar_pool_excludes <bar> — what the bar's pool `find`s exclude, PER find:
-# "<find root>/<name>" for each `! -name '<name>'` (the root is the find's first
-# path; an exclusion outside a find prints "<no find>/<name>"), so a name moved
-# from one find to the other no longer matches the serial set.
-# DEFERRED: AB#962 — text parser: a comment naming "find …" or a find without -print0 on its line can misattribute the root; replace with one source for the serial list.
-_bar_pool_excludes() {
-  awk '/echo "### bats requirements \(rest\) \+ harness/ { f = 1; next }
-       f && /_VBAR_TIMING_LABEL="pool"/ { exit }
-       !f { next }
-       match($0, /find [^ ]+/) { root = substr($0, RSTART + 5, RLENGTH - 5) }
-       { s = $0
-         while (match(s, /! -name '\''[^'\'']+'\''/)) {
-           print (root == "" ? "<no find>" : root) "/" substr(s, RSTART + 9, RLENGTH - 10)
-           s = substr(s, RSTART + RLENGTH)
-         } }
-       /-print0/ { root = "" }' "$1" | sort
-}
+# _bats_files <line> — the .bats arguments of one logged bats run, sorted.
+_bats_files() { tr ' ' '\n' <<<"$1" | grep '\.bats$' | LC_ALL=C sort || true; }
 
-# _ci_serial_files <ci.yml> — the files ci.yml's serial-sensitive step runs.
-_ci_serial_files() {
-  awk '/- name: BATS serial-sensitive/ { f = 1; next }
-       f && /run:/ { for (i = 1; i <= NF; i++) if ($i ~ /\.bats$/) print $i; exit }' "$1" | sort
-}
-
-# _ci_pool_excludes <ci.yml> — the basenames ci.yml's pool `find` excludes.
-_ci_pool_excludes() {
-  awk '/- name: BATS requirements \+ harness \(single --jobs pool\)/ { f = 1; next }
-       f && /^[[:space:]]*- name:/ { exit }
-       f' "$1" | grep -oE "! -name '[^']+'" | sed "s/^! -name '//; s/'\$//" | sort
-}
-
-# _basenames — stdin paths -> sorted basenames.
-_basenames() { sed 's|.*/||' | sort; }
-
-# _serial_parity <bar> <ci.yml> — 0 iff each side's pool excludes exactly its
-# serial files (the bar's per find, each serial file excluded by the find over
-# its own directory; ci.yml's single find by basename), both sides run the SAME
-# serial set, and that set does NOT hold the REQ-710 timing file (AB#881: it
-# runs in the pool). Prints the offending sets on failure.
-_serial_parity() {
-  local bar="$1" ci="$2" bs cs bx cx
-  bs="$(_bar_serial_files "$bar")"; cs="$(_ci_serial_files "$ci")"
-  bx="$(_bar_pool_excludes "$bar")"; cx="$(_ci_pool_excludes "$ci")"
-  printf 'bar serial:\n%s\nci serial:\n%s\nbar pool excludes:\n%s\nci pool excludes:\n%s\n' \
-    "$bs" "$cs" "$bx" "$cx"
-  [ -n "$bs" ] && [ -n "$bx" ] || { echo "FAIL: could not parse the bar"; return 1; }
-  [ "$bx" = "$bs" ] \
-    || { echo "FAIL: bar pool excludes (per find) != bar serial files"; return 1; }
-  [ "$cs" = "$bs" ] || { echo "FAIL: ci.yml serial set != bar serial set"; return 1; }
-  [ "$cx" = "$(_basenames <<<"$cs")" ] \
-    || { echo "FAIL: ci.yml pool excludes != ci.yml serial files"; return 1; }
-  # Both sides agree here, so the bar's set speaks for all four.
-  if grep -qxF 'tests/harness/gate-hooks-req-710-timing.bats' <<<"$bs"; then
-    echo "FAIL: the REQ-710 timing file is serial (out of the pool) on both sides; its bounds are on CPU time, so it runs in the pool (AB#881)"
+# _check_runs <side> <mirror> <runs> — 0 iff <runs> (one bats run per line) is
+# exactly two runs: first the serial step, whose files are exactly the mirror
+# bar's `bats-serial-files` and which is not a --jobs run; then the pool, which
+# holds the REQ-710 timing file; and together they run every .bats file under
+# tests/ exactly once. Prints what is wrong on failure.
+_check_runs() {
+  local side="$1" m="$2" runs="$3" serial n s1 s2 all want
+  serial="$(bash "$m/scripts/drain/verification-bar.sh" bats-serial-files | LC_ALL=C sort)"
+  want="$(_all_bats)"
+  [ -n "$serial" ] || { echo "FAIL: bats-serial-files printed nothing"; return 1; }
+  n="$(awk 'END { print NR }' <<<"$runs")"
+  [ "$n" -eq 2 ] \
+    || { printf 'FAIL: %s: %s bats runs, want 2 (the serial step, then one pool):\n%s\n' "$side" "$n" "$runs"; return 1; }
+  s1="$(_bats_files "$(sed -n 1p <<<"$runs")")"
+  s2="$(_bats_files "$(sed -n 2p <<<"$runs")")"
+  [ "$s1" = "$serial" ] \
+    || { printf 'FAIL: %s: the serial step ran:\n%s\nbut bats-serial-files is:\n%s\n' "$side" "$s1" "$serial"; return 1; }
+  [[ "$(sed -n 1p <<<"$runs")" != *--jobs* ]] \
+    || { echo "FAIL: $side: the serial step runs in a --jobs pool"; return 1; }
+  all="$(printf '%s\n%s\n' "$s1" "$s2" | LC_ALL=C sort)"
+  if [ "$all" != "$want" ]; then
+    echo "FAIL: $side: the serial step + the pool do not run every .bats file under tests/ exactly once"
+    echo "never run:"
+    comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$all" | uniq)
+    echo "run twice:"
+    uniq -d <<<"$all"
+    echo "not a .bats file under tests/:"
+    comm -13 <(printf '%s\n' "$want") <(printf '%s\n' "$all" | uniq)
     return 1
   fi
+  grep -qxF "$_TIMING_FILE" <<<"$s2" \
+    || { echo "FAIL: $side: the REQ-710 timing file is not in the pool; its bounds are on CPU time, so it runs there (AB#881)"; return 1; }
 }
 
-@test "AB#881: ci.yml runs the bar's exact serial set, excludes it from the pool, and pools the REQ-710 timing file" {
-  run _serial_parity "$BAR" "${REPO}/.github/workflows/ci.yml"
+@test "AB#962: bats-serial-files prints the one serial list -- existing files, no gate-hooks file -- and neither ci.yml nor the bar names it anywhere else" {
+  local ci="${REPO}/.github/workflows/ci.yml" f n=0 hits
+  run bash "$BAR" bats-serial-files
   echo "$output"
   [ "$status" -eq 0 ]
-  # the timing file exists where the harness pool `find` (both sides) picks it up
-  [ "$(grep -c '^@test ' "${REPO}/tests/harness/gate-hooks-req-710-timing.bats")" -ge 1 ]
+  while IFS= read -r f; do
+    n=$((n + 1))
+    [ -f "${REPO}/$f" ] || { echo "not a file: $f"; return 1; }
+    [[ "$f" == tests/requirements/*.bats || "$f" == tests/harness/*.bats ]] || { echo "outside the two suites: $f"; return 1; }
+    # AB#881: every gate-hooks file runs in the pool (CPU-time bounds)
+    [[ "${f##*/}" != gate-hooks* ]] || { echo "a gate-hooks file is serial: $f"; return 1; }
+    # one copy: ci.yml names no serial file outside its comments, and the bar
+    # names each exactly once outside its comments (in the list itself)
+    hits="$(grep -v '^[[:space:]]*#' "$ci" | grep -F "${f##*/}" || true)"
+    [ -z "$hits" ] || { echo "ci.yml names $f itself: $hits"; return 1; }
+    [ "$(grep -v '^[[:space:]]*#' "$BAR" | grep -cF "${f##*/}")" -eq 1 ] \
+      || { echo "the bar names $f more than once outside comments"; return 1; }
+  done <<<"$output"
+  [ "$n" -eq 3 ]
 }
 
-@test "AB#881: the serial-parity check has teeth (either side alone, or both together, making the REQ-710 timing file serial is red; so is the bar excluding a file from the wrong find)" {
-  local ci="${REPO}/.github/workflows/ci.yml" t='tests/harness/gate-hooks-req-710-timing.bats'
-  local serial_add pool_ci pool_bar
-  # Mutate SCRATCH copies only; the tracked files are never edited.
-  # Re-add the timing file to the end of a serial line (it ends in port-conformance).
-  serial_add="s#\(tests/harness/port-conformance\.bats\)\$#\1 ${t}#"
-  # Re-add its exclusion to a pool find (ci.yml's one, the bar's harness one).
-  pool_ci="s#! -name 'port-conformance\.bats' | sort)#! -name 'port-conformance.bats' ! -name 'gate-hooks-req-710-timing.bats' | sort)#"
-  pool_bar="s#! -name 'port-conformance\.bats' -print0#! -name 'port-conformance.bats' ! -name 'gate-hooks-req-710-timing.bats' -print0#"
-  sed "$serial_add" "$ci" >"$TMP/ci-serial.yml"
-  sed "$pool_ci" "$ci" >"$TMP/ci-pool.yml"
-  sed -e "$serial_add" -e "$pool_ci" "$ci" >"$TMP/ci-both.yml"
-  sed "$serial_add" "$BAR" >"$TMP/bar-serial.sh"
-  sed "$pool_bar" "$BAR" >"$TMP/bar-pool.sh"
-  sed -e "$serial_add" -e "$pool_bar" "$BAR" >"$TMP/bar-both.sh"
-  # The port-conformance exclusion MOVED from the harness find to the
-  # requirements find: that file then runs serially AND in the pool, while the
-  # pooled set of excluded names is unchanged.
-  sed -e "s#! -name 'port-conformance\.bats' -print0#-print0#" \
-      -e "s#! -name 'req-323\.bats' -print0#! -name 'req-323.bats' ! -name 'port-conformance.bats' -print0#" \
-      "$BAR" >"$TMP/bar-moved.sh"
-  # each mutation changed exactly its one line (else the red below would be
-  # vacuous, or red for another reason); `run` + status, because a bare `! cmd`
-  # never fails a bats test
-  local f
-  for f in ci-serial.yml ci-pool.yml bar-serial.sh bar-pool.sh; do
-    case "$f" in ci-*) run diff "$ci" "$TMP/$f" ;; *) run diff "$BAR" "$TMP/$f" ;; esac
-    [ "$status" -eq 1 ] || { echo "mutation did not apply: $f"; return 1; }
-    [ "$(grep -c '^[<>]' <<<"$output")" -eq 2 ] || { echo "mutation changed more than one line: $f"; return 1; }
-  done
-  # each both-sides copy changed exactly its two lines, and parses as intended:
-  # the timing file in that side's serial step AND in its pool exclusions, so
-  # the red below is the "serial on both sides" branch, not a parse mismatch
-  for f in ci-both.yml bar-both.sh; do
-    case "$f" in ci-*) run diff "$ci" "$TMP/$f" ;; *) run diff "$BAR" "$TMP/$f" ;; esac
-    [ "$status" -eq 1 ] || { echo "mutation did not apply: $f"; return 1; }
-    [ "$(grep -c '^[<>]' <<<"$output")" -eq 4 ] || { echo "mutation did not change exactly two lines: $f"; return 1; }
-  done
-  grep -qxF "$t" <<<"$(_ci_serial_files "$TMP/ci-both.yml")"
-  grep -qxF 'gate-hooks-req-710-timing.bats' <<<"$(_ci_pool_excludes "$TMP/ci-both.yml")"
-  grep -qxF "$t" <<<"$(_bar_serial_files "$TMP/bar-both.sh")"
-  grep -qxF "$t" <<<"$(_bar_pool_excludes "$TMP/bar-both.sh")"
-  [ "$(_bar_pool_excludes "$TMP/bar-moved.sh" | _basenames)" = "$(_bar_pool_excludes "$BAR" | _basenames)" ]
-  grep -qF "! -name 'req-323.bats' ! -name 'port-conformance.bats' -print0" "$TMP/bar-moved.sh"
-  [ "$(grep -cF "! -name 'port-conformance.bats'" "$TMP/bar-moved.sh")" -eq 1 ]
-  run _serial_parity "$TMP/bar-moved.sh" "$ci"; [ "$status" -ne 0 ]
-  [[ "$output" == *"bar pool excludes (per find)"* ]]
-  # one side alone
-  run _serial_parity "$BAR" "$TMP/ci-serial.yml"; [ "$status" -ne 0 ]
-  [[ "$output" == *"ci.yml serial set != bar serial set"* ]]
-  run _serial_parity "$BAR" "$TMP/ci-pool.yml"; [ "$status" -ne 0 ]
-  [[ "$output" == *"ci.yml pool excludes"* ]]
-  run _serial_parity "$TMP/bar-serial.sh" "$ci"; [ "$status" -ne 0 ]
-  [[ "$output" == *"bar pool excludes (per find) != bar serial files"* ]]
-  run _serial_parity "$TMP/bar-pool.sh" "$ci"; [ "$status" -ne 0 ]
-  [[ "$output" == *"bar pool excludes (per find) != bar serial files"* ]]
-  # both sides together, consistently: still red
-  run _serial_parity "$TMP/bar-both.sh" "$TMP/ci-both.yml"; [ "$status" -ne 0 ]
-  [[ "$output" == *"the REQ-710 timing file is serial (out of the pool) on both sides"* ]]
+@test "AB#962: the bar and ci.yml each run every .bats file under tests/ exactly once -- the serial list alone first, then ONE pool (AB#616) holding the REQ-710 timing file (AB#881)" {
+  local ci="${REPO}/.github/workflows/ci.yml" m runs
+  [ "$(grep -c '^@test ' "${REPO}/${_TIMING_FILE}")" -ge 1 ]
+  m="$(_mirror)"
+  runs="$(_bar_runs "$m")" || { echo "$runs"; return 1; }
+  run _check_runs bar "$m" "$runs"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  runs="$(_ci_runs "$ci" "$m")" || { echo "$runs"; return 1; }
+  run _check_runs ci.yml "$m" "$runs"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  # ci.yml's pool is a --jobs pool that keeps each file's tests in order (AB#540)
+  [[ "$(sed -n 2p <<<"$runs")" == "--jobs 4 --no-parallelize-within-files "* ]]
+}
+
+# _mutate <src> <dst> <sed-expr> — <dst> is <src> with exactly ONE line changed
+# by <sed-expr> (else the red that follows would be vacuous, or red for another
+# reason); `run` + status, because a bare `! cmd` never fails a bats test.
+_mutate() {
+  sed "$3" "$1" >"$2"
+  run diff "$1" "$2"
+  [ "$status" -eq 1 ] || { echo "mutation did not apply: $3"; return 1; }
+  [ "$(grep -c '^[<>]' <<<"$output")" -eq 2 ] || { echo "mutation changed other than one line: $3"; return 1; }
+}
+
+# _red <side> <mirror> <runs> <want-substring> — _check_runs is red on <runs>,
+# and says <want-substring>.
+_red() {
+  run _check_runs "$1" "$2" "$3"
+  echo "$output"
+  [ "$status" -ne 0 ] || { echo "NOT RED: $4"; return 1; }
+  [[ "$output" == *"$4"* ]] || { echo "red, but not for: $4"; return 1; }
+}
+
+@test "AB#962: the run-based parity has teeth -- a file dropped by either side (a narrowed find root, -path, grep -v, a short serial step), a file run twice, or the REQ-710 file made serial is red" {
+  local ci="${REPO}/.github/workflows/ci.yml" m runs d='tests/harness/install.bats'
+  local nl=$'\n'
+  [ -f "${REPO}/${d}" ]
+  m="$(_mirror)"
+
+  # --- the bar: scratch copies, run from the mirror ---
+  # a narrowed find root: the harness suite is never run
+  _mutate "$BAR" "$TMP/bar.sh" "s#(find tests/requirements tests/harness -name '\*\.bats' -print0)#(find tests/requirements -name '*.bats' -print0)#"
+  cp "$TMP/bar.sh" "$m/scripts/drain/verification-bar.sh"
+  runs="$(_bar_runs "$m")" || { echo "$runs"; return 1; }
+  _red bar "$m" "$runs" "never run:${nl}tests/harness/"
+  _red bar "$m" "$runs" "${nl}${d}${nl}"
+  # a -path exclusion drops one file
+  _mutate "$BAR" "$TMP/bar.sh" "s#-name '\*\.bats' -print0)#-name '*.bats' ! -path '*/install.bats' -print0)#"
+  cp "$TMP/bar.sh" "$m/scripts/drain/verification-bar.sh"
+  runs="$(_bar_runs "$m")" || { echo "$runs"; return 1; }
+  _red bar "$m" "$runs" "never run:${nl}${d}${nl}run twice:${nl}not a"
+  # the pool no longer leaves the serial files out: they run twice
+  _mutate "$BAR" "$TMP/bar.sh" 's#_vbar_is_serial "\$f" || suite+=#suite+=#'
+  cp "$TMP/bar.sh" "$m/scripts/drain/verification-bar.sh"
+  runs="$(_bar_runs "$m")" || { echo "$runs"; return 1; }
+  _red bar "$m" "$runs" "never run:${nl}run twice:${nl}tests/harness/port-conformance.bats${nl}"
+  # the serial step drops the list's first file
+  _mutate "$BAR" "$TMP/bar.sh" 's#_vbar_step_bats "\${_VBAR_SERIAL_FILES\[@\]}"#_vbar_step_bats "${_VBAR_SERIAL_FILES[@]:1}"#'
+  cp "$TMP/bar.sh" "$m/scripts/drain/verification-bar.sh"
+  runs="$(_bar_runs "$m")" || { echo "$runs"; return 1; }
+  _red bar "$m" "$runs" "FAIL: bar: the serial step ran:"
+  # the REQ-710 timing file added to the one list: both sides agree, still red
+  _mutate "$BAR" "$TMP/bar.sh" "s#^  tests/harness/port-conformance\.bats\$#  tests/harness/port-conformance.bats ${_TIMING_FILE}#"
+  cp "$TMP/bar.sh" "$m/scripts/drain/verification-bar.sh"
+  runs="$(_bar_runs "$m")" || { echo "$runs"; return 1; }
+  _red bar "$m" "$runs" "FAIL: bar: the REQ-710 timing file is not in the pool"
+  runs="$(_ci_runs "$ci" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "FAIL: ci.yml: the REQ-710 timing file is not in the pool"
+
+  # --- ci.yml: scratch copies, run with the mirror's (real) bar ---
+  cp "$BAR" "$m/scripts/drain/verification-bar.sh"
+  # grep -v drops one file from the pool
+  _mutate "$ci" "$TMP/ci.yml" 's#| sort | grep -vxF "\$serial")#| sort | grep -v install.bats | grep -vxF "$serial")#'
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "never run:${nl}${d}${nl}run twice:${nl}not a"
+  # a -path exclusion drops one file from the pool
+  _mutate "$ci" "$TMP/ci.yml" "s#-name '\*\.bats' | sort#-name '*.bats' ! -path '*/install.bats' | sort#"
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "never run:${nl}${d}${nl}run twice:${nl}not a"
+  # a narrowed find root: the harness suite is never run
+  _mutate "$ci" "$TMP/ci.yml" "s#find tests/requirements tests/harness -name '\*\.bats' | sort#find tests/requirements -name '*.bats' | sort#"
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "never run:${nl}tests/harness/"
+  _red ci.yml "$m" "$runs" "${nl}${d}${nl}"
+  # the serial step drops the list's last file
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1bats $(head -n 2 <<<"$serial")#'
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "FAIL: ci.yml: the serial step ran:"
+  # the pool no longer leaves the serial files out: they run twice
+  _mutate "$ci" "$TMP/ci.yml" 's#| sort | grep -vxF "\$serial")#| sort)#'
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "never run:${nl}run twice:${nl}tests/harness/port-conformance.bats${nl}"
+  # a renamed step is not found: red, never a vacuous pass
+  _mutate "$ci" "$TMP/ci.yml" "s#- name: ${_CI_POOL_STEP}\$#- name: BATS pool#"
+  run _ci_runs "$TMP/ci.yml" "$m"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL: ci.yml has no step named '${_CI_POOL_STEP}'"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -1284,8 +1360,13 @@ _skip_if_root() {
 # pinned bats.
 # ---------------------------------------------------------------------------
 
-# The serial-sensitive step's exact bats arguments with timing off.
-_SERIAL_ARGS='tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats'
+# _serial_args — the serial-sensitive step's exact bats arguments with timing
+# off: the bar's one list (`bats-serial-files`, AB#962), space-joined in order.
+_serial_args() {
+  local s
+  s="$(bash "$BAR" bats-serial-files)"
+  printf '%s' "${s//$'\n'/ }"
+}
 
 # _skip_unless_report_writer — skip where this host cannot write through a
 # process substitution (a sandbox denying /dev/fd/N): the bar's own probe then
@@ -1436,7 +1517,7 @@ _assert_table() {
 _assert_untimed_bar() {
   local out="$1" bin="$2" par line2 rest files
   [ "$(awk 'END {print NR}' "$TMP/bats-runs.log")" -eq 2 ]
-  [ "$(sed -n 1p "$TMP/bats-runs.log")" = "$_SERIAL_ARGS" ]
+  [ "$(sed -n 1p "$TMP/bats-runs.log")" = "$(_serial_args)" ]
   line2="$(sed -n 2p "$TMP/bats-runs.log")"
   par="$(env PATH="$bin:$PATH" bash "$BAR" bats-jobs-args | tr -d '\n')"
   rest="$line2"
@@ -1596,7 +1677,7 @@ _assert_untimed_bar() {
   [[ "$output" == *"WARNING: VBAR_TIMING=1: this host cannot write through a process substitution"*"every bats step runs untimed"* ]]
   # Both suites still ran, with the untimed arguments.
   [ "$(awk 'END {print NR}' "$TMP/bats-runs.log")" -eq 2 ]
-  [ "$(sed -n 1p "$TMP/bats-runs.log")" = "$_SERIAL_ARGS" ]
+  [ "$(sed -n 1p "$TMP/bats-runs.log")" = "$(_serial_args)" ]
   [ -z "$(grep -E -- '--timing|--report-formatter|--output' "$TMP/bats-runs.log" || true)" ]
   # The table says what it is missing, and claims no total.
   table="$(_table_of "$output")"
