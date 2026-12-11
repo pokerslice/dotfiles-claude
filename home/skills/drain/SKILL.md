@@ -603,6 +603,16 @@ live protected-path grant in the main checkout) — it must exist **before the
 first Edit/Write**, or the gate denies it, and the cheapest recovery from a
 denial is the logged override this design exists to prevent.
 
+**The base record, for every item** (AB#984): once the worktree is created,
+before anything is dispatched into it, write `$REVIEW_DIR/<id>-base` — beside
+the review record, outside every worktree — with the file-write tool, holding
+only the full sha `git -C "$WS" rev-parse --verify HEAD` prints: the commit the
+worktree was created from, the same sha a spec-pass record's `base` holds. It is
+the base § 2c's report check lists the item's changed files from. Write it only
+for a worktree and branch created here, and never over an existing record; a
+resume uses the one it finds. An item with neither this record nor a spec-pass
+record cannot have its reports checked: the check STOPs, never guesses a base.
+
 **The spec-pass record starts here** (REQ-995, § 2c), for an item whose
 `Satisfies` is not `N/A`: once the worktree is created, before anything is
 dispatched into it, write `$REVIEW_DIR/<id>-spec-pass.json` — beside the review
@@ -938,19 +948,56 @@ above, which refuses on any `$id-round-$N.*` file, does not see them. Then the
 block below lists the changed files **from git, never from the report's
 `changed_files`** (as `change-flow.md` does for the mirror check), runs the
 check, and on a refusal frames its violations. The list is the item's whole
-committed change since its base (§ 2b), so a fix round's report covers every
-test file and hook the item has changed, spec-pass tests included (as falsified
-or `awaiting binding`), not only that round's; a file left uncommitted is not
-in it, and is not part of the change the drain pushes either:
+committed change since its base, so a fix round's report covers every test file
+and hook the item has changed, spec-pass tests included (as falsified or
+`awaiting binding`), not only that round's; a file left uncommitted is not in
+it, and is not part of the change the drain pushes either. The list is only as
+true as the three things it is taken between, so the block takes none of them
+from shell state it has not checked: **the worktree** is `$WS` only when it is
+set, is a checkout's top level, and is the `workspace:` the recorded handoff
+was dispatched into (another track's worktree would list another item's
+change); **the head** is the commit of the item branch `$branch` — the branch
+the push ships — named by the recorded handoff's `branch:`, and the worktree's
+`HEAD` must be that commit (a worktree switched off its branch would list
+nothing); **the base** is the item's § 2b record — the `base` of
+`$REVIEW_DIR/$id-spec-pass.json` for an item with a spec pass, and
+`$REVIEW_DIR/$id-base` for every item, the two equal where both exist — a full
+sha the head descends from (`git merge-base --is-ancestor`). It is never the
+default-branch name `change-flow.md` § The base branch calls `$base`, never the
+last reviewed head, and never typed. Any of these failing is a STOP, never an
+empty list:
 ```sh
 set -o pipefail
 REFS="$HARNESS/home/skills/drain/references"
+re='^[0-9a-f]{40}([0-9a-f]{24})?$'
 [[ $id =~ ^[1-9][0-9]*$ && $DR =~ ^[1-9][0-9]*$ ]] \
   || { echo "[drain] report check: id or dispatch round is not a number — STOP"; exit 1; }
-[[ $base =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || { echo "[drain] $id: the base is not a sha — STOP"; exit 1; }
 D="$REVIEW_DIR/$id-dispatch-$DR"
-head="$(git -C "$WS" rev-parse --verify HEAD)" \
-  && git -C "$WS" diff --no-ext-diff --no-renames --diff-filter=d --name-only "$base" "$head" >"$D.files" \
+# hv <field> — the one column-0 <field>: value of the handoff this round sent
+hv() { awk -v k="$1:" 'index($0, k) == 1 { v = substr($0, length(k) + 1); gsub(/^[ \t]+|[ \t]+$/, "", v); print v; n++ }
+                       END { exit n != 1 }' "$D.handoff"; }
+# the worktree: set, a top level, and the one this round was dispatched into
+[ -n "${WS:-}" ] && [ "$(git -C "$WS" rev-parse --show-toplevel)" = "$WS" ] && [ "$(hv workspace)" = "$WS" ] \
+  || { echo "[drain] $id round $DR: \$WS is not the worktree this round was dispatched into — STOP"; exit 1; }
+# the head: the item branch's commit, the one the push ships, and the worktree is on it
+[ -n "${branch:-}" ] && [ "$(hv branch)" = "$branch" ] && git check-ref-format "refs/heads/$branch" \
+  && head="$(git -C "$WS" rev-parse --verify --quiet "refs/heads/${branch}^{commit}")" && [[ $head =~ $re ]] \
+  && [ "$(git -C "$WS" rev-parse --verify HEAD)" = "$head" ] \
+  || { echo "[drain] $id round $DR: the worktree HEAD is not the commit of the item branch — STOP"; exit 1; }
+# the base: the item's § 2b record, never a variable
+ibase=""
+[ ! -e "$REVIEW_DIR/$id-spec-pass.json" ] \
+  || ibase="$(jq -nr '[inputs] | if length == 1 and (.[0] | type) == "object" then .[0].base | strings
+                     else error("record") end' "$REVIEW_DIR/$id-spec-pass.json")" \
+  || { echo "[drain] $id: the spec-pass record does not read — STOP"; exit 1; }
+if [ -e "$REVIEW_DIR/$id-base" ]; then
+  b="$(cat "$REVIEW_DIR/$id-base")" && { [ -z "$ibase" ] || [ "$b" = "$ibase" ]; } \
+    || { echo "[drain] $id: the base record and the spec-pass record's base disagree — STOP"; exit 1; }
+  ibase="$b"
+fi
+[[ $ibase =~ $re ]] && git -C "$WS" merge-base --is-ancestor "$ibase" "$head" \
+  || { echo "[drain] $id round $DR: no § 2b base record, or a base the head does not descend from — STOP"; exit 1; }
+git -C "$WS" diff --no-ext-diff --no-renames --diff-filter=d --name-only "$ibase" "$head" >"$D.files" \
   || { echo "[drain] $id round $DR: the changed files could not be listed — STOP"; exit 1; }
 rc=0
 out="$(bash "$HARNESS/scripts/drain/check-completion-report.sh" \
@@ -967,7 +1014,8 @@ esac
 Exit **3** refuses the report, and the block exits 3 too, never 0: the round is
 not accepted. The round goes to a fresh writer with the same handoff plus a
 `prior_rounds` field carrying `$D.refusal` — the violations are the script's
-own text, which quotes report lines, so they travel only framed. On round 1,
+own text and quote no report line (they cite one by its position), but they
+name paths git listed, which a writer chose, so they travel only framed. On round 1,
 whose handoff otherwise has no `prior_rounds`, that field holds the refusal
 alone; on a fix round, the refusal is appended after the round's own
 `prior_rounds` frame. The re-dispatch overwrites `$D.handoff` and `$D.report`;

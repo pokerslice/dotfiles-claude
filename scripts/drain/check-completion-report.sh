@@ -48,8 +48,9 @@
 #   --changed-files  the files the change touches, AS GIT LISTS THEM: one
 #                    repo-relative path per line, from
 #                    `git diff --name-only --no-renames --diff-filter=d
-#                    <base> <head>` (SKILL.md § 2c: the item's base, so the
-#                    whole item's committed change). This list, not the
+#                    <base> <head>` (SKILL.md § 2c: base from the item's § 2b
+#                    record, head the item branch's commit, so the whole
+#                    item's committed change). This list, not the
 #                    report's own `changed_files`, decides which test files and
 #                    hooks need an entry (change-flow.md takes the file list
 #                    "from git, never from the completion report's
@@ -101,8 +102,15 @@
 # a live-fire denial), hook the changed hook's own name (its file name without
 # .sh), ts an ISO-8601 UTC second (YYYY-MM-DDTHH:MM:SSZ), reason a string. A
 # gate-log line's project, path and detail fields can hold a credential
-# (docs/security.md § Gate-decision logging), so they are refused, and a
-# refusal never quotes a line that holds a gate-log object.
+# (docs/security.md § Gate-decision logging), so they are refused.
+#
+# A refusal never quotes the report, on stdout or stderr: any report line can
+# hold a pasted gate-log object or a secret, and a refusal travels on to the
+# next writer. It cites the line by position — `self_review line <n>` or
+# `class_inventory line <n>`, the n-th non-blank line of that field, its
+# inline value counted — with a fixed description. The only names a violation
+# carries come from the drain's own inputs: a path from the git list, a
+# finding id or class from the handoff, the round.
 #
 # The git list (--changed-files) — every TEST file in it needs at least one
 # `test <file>:` entry naming that exact path; every Claude Code HOOK file in
@@ -208,7 +216,7 @@ JQ_LIVE='(try fromjson catch null) as $o
     elif ($o | keys) != ["event", "hook", "reason", "ts"]
       then "is not exactly the fields ts, event, hook and reason (paste only those: project, path and detail can hold a credential)"
     elif $o.event != "deny" then "is not a deny event (a fault, ask or override is not a live-fire denial)"
-    elif $o.hook != $hook then "is not an entry of the hook \($hook)"
+    elif $o.hook != $hook then "is not an entry of the hook that line names"
     elif ($o.ts | type) != "string" then "has no well-formed ts (YYYY-MM-DDTHH:MM:SSZ)"
     elif ($o.ts | test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\\z") | not)
       then "has no well-formed ts (YYYY-MM-DDTHH:MM:SSZ)"
@@ -250,15 +258,6 @@ field() {
 
 # is_path <s> — a bare repo-relative path.
 is_path() { [[ $1 =~ $PATH_RE ]] && [[ ! $1 =~ $DOTSEG_RE ]]; }
-
-# shown <line> — a report line as a violation may quote it: never one holding
-# a gate-log object, whose fields can carry a credential.
-shown() {
-  case "$1" in
-    *gate-log*) printf '%s' "(line not quoted: it holds a gate-log object)" ;;
-    *) printf '%s' "$1" ;;
-  esac
-}
 
 violations=()
 refuse() { violations+=("$1"); }
@@ -392,12 +391,13 @@ if [ "$rrc" -eq 0 ]; then
     while IFS= read -r e; do
       [ -n "$e" ] || continue
       n_entries=$((n_entries + 1))
-      # A live entry first: it is judged whole and never quoted.
+      # Every refusal below names the line by its position, never by its text.
+      at="self_review line $n_entries"
       if [[ $e =~ $LIVE_ANY_RE ]]; then
-        lp="" what="a live entry"
+        lp="" what="$at (a live entry)"
         if [[ $e =~ $LIVE_PATH_RE ]]; then
           c="${BASH_REMATCH[1]}"   # is_path's own match resets BASH_REMATCH
-          if is_path "$c"; then lp="$c" what="the live entry for $c"; fi
+          if is_path "$c"; then lp="$c"; fi
         fi
         if [ -z "$lp" ]; then
           refuse "$what names no bare repo-relative hook file"
@@ -419,35 +419,35 @@ if [ "$rrc" -eq 0 ]; then
         continue
       fi
       if [[ $e =~ $PLACEHOLDER_RE ]]; then
-        refuse "self_review entry holds a template placeholder: $(shown "$e")"
+        refuse "$at holds a template placeholder"
         continue
       fi
       if [[ $e =~ $TAG_RE ]]; then
         :
       elif [[ $e =~ $TAG_FORGED_RE ]]; then
-        refuse "self_review reports a FORGED tag — fix or remove it before hand-back: $(shown "$e")"
+        refuse "$at reports a FORGED tag — fix or remove it before hand-back"
       elif [[ $e =~ $TEST_FALSIFIED_RE ]]; then
         p="${BASH_REMATCH[1]}" rc="${BASH_REMATCH[3]}"
         if [ "$rc" -ge 1 ] && [ "$rc" -le 125 ]; then
           test_paths+=("$p")
         else
-          refuse "self_review test entry's exit_on_base $rc is not a test failure (1-125): $(shown "$e")"
+          refuse "$at is a test entry whose exit_on_base is not a test failure (1-125)"
         fi
       elif [[ $e =~ $TEST_AWAITING_RE ]]; then
         p="${BASH_REMATCH[1]}" n="${BASH_REMATCH[2]}"
         if spec_test "$n" "$p"; then
           test_paths+=("$p")
         else
-          refuse "self_review test entry is awaiting binding $n, but the handoff's spec_pass has no test $n in that file: $(shown "$e")"
+          refuse "$at is awaiting binding a test number the handoff's spec_pass does not carry for that file"
         fi
       elif [[ $e =~ $TEST_ANY_RE ]]; then
-        refuse "self_review test entry names no falsifying run (a falsify.sh command and 'falsified, exit_on_base <n>'): $(shown "$e")"
+        refuse "$at is a test entry that names no falsifying run (a falsify.sh command and 'falsified, exit_on_base <n>')"
       elif [[ $e =~ $DOC_RE ]]; then
         :
       elif [[ $e =~ $NONE_RE ]]; then
         n_none=$((n_none + 1))
       else
-        refuse "not a self_review entry (tag / test / doc / live / none): $(shown "$e")"
+        refuse "$at is not a self_review entry (tag / test / doc / live / none)"
       fi
     done <<<"$sr"
     if [ "$n_none" -gt 0 ] && [ "$n_entries" -gt 1 ]; then
@@ -485,12 +485,14 @@ if [ "$rrc" -eq 0 ]; then
       4) refuse "class_inventory appears twice" ;;
       *) refuse "class_inventory is missing on fix round $round" ;;
     esac
-    covered=()
+    covered=() n_inv=0
     if [ "$irc" -eq 0 ]; then
       while IFS= read -r e; do
         [ -n "$e" ] || continue
+        n_inv=$((n_inv + 1))
+        at="class_inventory line $n_inv"
         if [[ $e =~ $PLACEHOLDER_RE ]]; then
-          refuse "class_inventory entry holds a template placeholder: $(shown "$e")"
+          refuse "$at holds a template placeholder"
           continue
         fi
         if [[ $e =~ $INVENTORY_RE ]]; then
@@ -499,13 +501,13 @@ if [ "$rrc" -eq 0 ]; then
             if [ "$icl" = "$want" ]; then
               covered+=("$iid")
             else
-              refuse "class_inventory gives $iid class '$icl'; the handoff dispatched it as '$want'"
+              refuse "$at gives $iid a class other than the one the handoff dispatched it as, '$want'"
             fi
           else
-            refuse "class_inventory names $iid, which this round did not dispatch"
+            refuse "$at names a finding this round did not dispatch"
           fi
         else
-          refuse "not a class_inventory entry ('<id> <class>: <instance> => fixed | not-applicable: <why>'): $(shown "$e")"
+          refuse "$at is not a class_inventory entry ('<id> <class>: <instance> => fixed | not-applicable: <why>')"
         fi
       done <<<"$inv"
     fi

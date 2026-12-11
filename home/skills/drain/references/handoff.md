@@ -298,9 +298,11 @@ The script refuses a report with no `self_review`, an empty one, a line that is
 none of these shapes or still holds a `<placeholder>`, a test file in git's list
 of changed files with no `test` entry naming that exact path, and a hook in it
 (`home/hooks/*.sh` but `lib.sh`, or `.claude/hooks/*.sh`) with no `live` entry
-naming that exact path. **Unenforced — nothing checks these:** that a falsify
-command was really run, that a gate-log line is real, and that every tag and
-every claim is listed. The script reads the report and git's file list, not the
+naming that exact path. A refusal names a report line by its position
+(`self_review line <n>`, `class_inventory line <n>`), never by its text: any
+line can hold a pasted gate-log object or a secret. **Unenforced — nothing
+checks these:** that a falsify command was really run, that a gate-log line is
+real, and that every tag and every claim is listed. The script reads the report and git's file list, not the
 diff's content, and opens neither falsify.sh nor the gate log; no reviewer step
 checks them either (`reviewer.md` and SKILL.md § 2e give the reviewer no
 `self_review` to compare, and § 2e step 4's annotation audit lists the diff's

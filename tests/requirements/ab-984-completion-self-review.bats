@@ -197,7 +197,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "tests/x.bats" "  test tests/x.bats: the gate refuses x => bash scripts/drain/falsify.sh --impl a --test b => falsified, exit_on_base 127"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"exit_on_base 127 is not a test failure"* ]]
+  [[ $output == *"self_review line 1 is a test entry whose exit_on_base is not a test failure"* ]]
 }
 
 # @falsifies script:check-completion-report
@@ -254,7 +254,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   bad=(
     '{"ts":"2026-12-10T10:00:00Z","event":"fault","hook":"gate-x","reason":"jq missing"}|is not a deny event'
     '{"ts":"2026-12-10T10:00:00Z","event":"ask","hook":"gate-x","reason":"x"}|is not a deny event'
-    '{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"some-other-hook","reason":"x"}|is not an entry of the hook gate-x'
+    '{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"some-other-hook","reason":"x"}|is not an entry of the hook that line names'
     '{"ts":"1","event":"deny","hook":"gate-x","reason":"x"}|has no well-formed ts'
     '{"ts":"2026-12-10 10:00:00","event":"deny","hook":"gate-x","reason":"x"}|has no well-formed ts'
     '{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":7}|has a reason that is not a string'
@@ -267,7 +267,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
     report "home/hooks/gate-x.sh" "  live home/hooks/gate-x.sh: x is denied => gate-log ${c%|*}"
     run --separate-stderr check
     [ "$status" -eq 3 ]
-    [[ $output == *"live entry for home/hooks/gate-x.sh: its gate-log object ${c#*|}"* ]]
+    [[ $output == *"self_review line 1 (a live entry): its gate-log object ${c#*|}"* ]]
     [[ $output == *"changed hook home/hooks/gate-x.sh has no self_review live entry"* ]]
     # the line is never quoted back: its fields can carry a credential
     [[ $output != *"s3cr3t"* ]]
@@ -277,7 +277,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "scripts/x.sh" '  Live fire: gate-log {"detail":"TOKEN=s3cr3t-value"}'
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"line not quoted"* ]]
+  [[ $output == *"self_review line 1 is not a self_review entry"* ]]
   [[ $output != *"s3cr3t"* ]]
   [[ $stderr != *"s3cr3t"* ]]
   # A .claude/hooks hook is named by its own file name too.
@@ -301,12 +301,12 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
     "  R1 exec-call: scripts/x.sh:10 => fixed"$'\n'"  SR-2 exec-call: scripts/x.sh:30 => fixed"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"gives SR-2 class 'exec-call'; the handoff dispatched it as 'schema-ref'"* ]]
+  [[ $output == *"class_inventory line 2 gives SR-2 a class other than the one the handoff dispatched it as, 'schema-ref'"* ]]
   report "scripts/x.sh" "  none: no test changed" \
     "  R1 exec-call: scripts/x.sh:10 => fixed"$'\n'"  SR-2 schema-ref: a.json => fixed"$'\n'"  Q9 exec-call: b.sh => fixed"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"names Q9, which this round did not dispatch"* ]]
+  [[ $output == *"class_inventory line 3 names a finding this round did not dispatch"* ]]
 }
 
 # @falsifies script:check-completion-report
@@ -360,7 +360,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "tests/x.bats" "  test tests/x.bats: x => bash scripts/drain/falsify.sh --impl a --test b => falsified, exit_on_base 126"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"exit_on_base 126 is not a test failure"* ]]
+  [[ $output == *"self_review line 1 is a test entry whose exit_on_base is not a test failure"* ]]
   report "tests/x.bats" "  test tests/x.bats: x => awaiting binding 1"
   run --separate-stderr check
   [ "$status" -eq 0 ]
@@ -380,13 +380,13 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "tests/x.bats" "  test tests/x.bats: x => awaiting binding 999"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"awaiting binding 999, but the handoff's spec_pass has no test 999 in that file"* ]]
+  [[ $output == *"self_review line 1 is awaiting binding a test number the handoff's spec_pass does not carry for that file"* ]]
   [[ $output == *"changed test file tests/x.bats has no self_review test entry"* ]]
   # a real number, but another file's test
   report "tests/w.bats" "  test tests/w.bats: w => awaiting binding 1"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"has no test 1 in that file"* ]]
+  [[ $output == *"does not carry for that file"* ]]
   # a framed line is never a verdict: test 3 names a file but has no trusted line
   report "tests/z.bats" "  test tests/z.bats: z => awaiting binding 3"
   run --separate-stderr check
@@ -396,11 +396,11 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "tests/x.bats" "  test tests/x.bats: x => awaiting binding 1"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"has no test 1 in that file"* ]]
+  [[ $output == *"does not carry for that file"* ]]
   printf '```handoff\nround: 1\nfinding_ids: none\nspec_pass: n/a (no Satisfies)\n```\n' >"$BATS_TEST_TMPDIR/handoff"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"has no test 1 in that file"* ]]
+  [[ $output == *"does not carry for that file"* ]]
 }
 
 # @falsifies script:check-completion-report
@@ -413,7 +413,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "tests/x.bats" "  test tests/x.bats: x => bash scripts/drain/falsify.sh --impl a --test b => falsified, exit_on_base 0"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"exit_on_base 0 is not a test failure"* ]]
+  [[ $output == *"self_review line 1 is a test entry whose exit_on_base is not a test failure"* ]]
 }
 
 # @falsifies script:check-completion-report
@@ -522,7 +522,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "home/hooks/a.sh" "  live home/hooks/a.sh: r => pending: <why>"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"live entry for home/hooks/a.sh holds a template placeholder"* ]]
+  [[ $output == *"self_review line 1 (a live entry) holds a template placeholder"* ]]
 }
 
 # @falsifies script:check-completion-report
@@ -536,7 +536,7 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   report "scripts/x.sh" "  none: n" "  R1 exec-call: <instance> => fixed"
   run --separate-stderr check
   [ "$status" -eq 3 ]
-  [[ $output == *"class_inventory entry holds a template placeholder"* ]]
+  [[ $output == *"class_inventory line 1 holds a template placeholder"* ]]
 }
 
 # @falsifies script:check-completion-report
@@ -680,6 +680,222 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   run --separate-stderr check
   [ "$status" -eq 3 ]
   [[ $output == *"class_inventory is missing on fix round 2"* ]]
+}
+
+# --- AB#984 round 3: a refusal never quotes the report ----------------------
+#
+# Any report line can hold a pasted gate-log object, whose detail can carry a
+# credential, or a secret typed by hand; a refusal goes to stdout, stderr and
+# the next writer's prior_rounds. So a refusal cites a line by position only.
+
+# @falsifies script:check-completion-report
+@test "AB984: a gate-log object on the line after a live entry is never quoted, on stdout or stderr" {
+  handoff_round1
+  report "home/hooks/gate-x.sh" '  live home/hooks/gate-x.sh: denies X => gate-log
+    {"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x","project":"/Users/u/p","path":"/Users/u/p/a.sh","detail":"curl -H Authorization: Bearer sk-SECRET-123"}'
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"self_review line 1 (a live entry) is neither"* ]]
+  [[ $output == *"self_review line 2 is not a self_review entry"* ]]
+  [[ $output == *"changed hook home/hooks/gate-x.sh has no self_review live entry"* ]]
+  for s in sk-SECRET-123 Bearer Authorization detail /Users/u/p '"ts"'; do
+    [[ $output != *"$s"* ]]
+    [[ $stderr != *"$s"* ]]
+  done
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: a secret on a continuation line that is no entry is never quoted, on stdout or stderr" {
+  handoff_round1
+  report "README.md" "$DOC"$'\n''    export GITHUB_TOKEN=ghp_SECRETvalue999'
+  run --separate-stderr check
+  [ "$status" -eq 3 ]
+  [[ $output == *"self_review line 2 is not a self_review entry"* ]]
+  [[ $output != *"SECRETvalue"* ]] && [[ $output != *"GITHUB_TOKEN"* ]]
+  [[ $stderr != *"SECRETvalue"* ]] && [[ $stderr != *"GITHUB_TOKEN"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: no refusal of a self_review or class_inventory line quotes any of its text" {
+  handoff_round1
+  sr=(
+    '  tag tests/x.bats: TOKEN=SECRETVALUE => REQ-9001 FORGED|reports a FORGED tag'
+    '  doc README.md: TOKEN=SECRETVALUE <claim> => x|holds a template placeholder'
+    '  test tests/x.bats: TOKEN=SECRETVALUE => passes|names no falsifying run'
+    '  test tests/x.bats: TOKEN=SECRETVALUE => bash scripts/drain/falsify.sh x => falsified, exit_on_base 0|exit_on_base is not a test failure'
+    '  test tests/x.bats: TOKEN=SECRETVALUE => awaiting binding 1|awaiting binding a test number'
+    '  live home/hooks/gate-x.sh: TOKEN=SECRETVALUE => gate-log {"k":"SECRETVALUE"}|its gate-log object is not exactly the fields'
+    '  live home/hooks/gate-x.sh: <rule> SECRETVALUE => pending: y|holds a template placeholder'
+    '  live home/hooks/gate-x.sh: TOKEN=SECRETVALUE => fixture passed|is neither'
+    '  live SECRETVALUE x: r => pending: y|names no bare repo-relative hook file'
+    '  TOKEN=SECRETVALUE|is not a self_review entry'
+  )
+  for c in "${sr[@]}"; do
+    report "scripts/x.sh" "${c%|*}"
+    run --separate-stderr check
+    [ "$status" -eq 3 ]
+    [[ $output == *"self_review line 1"*"${c#*|}"* ]]
+    [[ $output != *SECRETVALUE* ]]
+    [[ $stderr != *SECRETVALUE* ]]
+  done
+  # the writer-chosen class token is not echoed either; the dispatched one is
+  handoff_round2
+  inv=(
+    '  SR-2 secretvalue: TOKEN=SECRETVALUE => fixed|gives SR-2 a class other than'
+    '  Q9 exec-call: TOKEN=SECRETVALUE => fixed|names a finding this round did not dispatch'
+    '  R1 exec-call: TOKEN=SECRETVALUE <instance> => fixed|holds a template placeholder'
+    '  R1 exec-call: TOKEN=SECRETVALUE => done|is not a class_inventory entry'
+  )
+  for c in "${inv[@]}"; do
+    report "scripts/x.sh" "  none: n" "${c%|*}"
+    run --separate-stderr check
+    [ "$status" -eq 3 ]
+    [[ $output == *"class_inventory line 1 ${c#*|}"* ]]
+    [[ $output != *SECRETVALUE* ]] && [[ $output != *secretvalue* ]]
+    [[ $stderr != *SECRETVALUE* ]] && [[ $stderr != *secretvalue* ]]
+  done
+}
+
+# --- AB#984 round 3: SKILL.md § 2c's report-check block ----------------------
+#
+# The block lists the changed files the script judges. The list is only as true
+# as the worktree, head and base it is taken between, so each test runs the
+# block itself, extracted from SKILL.md, against a throwaway repository: a
+# change that adds a test file and a hook, recorded the way § 2b and § 2c
+# record them. `base` is set to the right sha in the environment too: the block
+# must read the base from the § 2b record, not from it.
+
+block_fixture() {
+  awk '/^```sh$/ { buf = ""; inb = 1; next }
+       inb && /^```$/ { inb = 0; if (buf ~ /check-completion-report\.sh/) { printf "%s", buf; n++ } next }
+       inb { buf = buf $0 "\n" }
+       END { exit n != 1 }' "$REPO/home/skills/drain/SKILL.md" >"$BATS_TEST_TMPDIR/block.sh"
+  mkdir -p "$BATS_TEST_TMPDIR/wt" "$BATS_TEST_TMPDIR/rd" "$BATS_TEST_TMPDIR/other"
+  WSD="$(cd "$BATS_TEST_TMPDIR/wt" && pwd -P)"
+  RD="$BATS_TEST_TMPDIR/rd"
+  OTHER="$(cd "$BATS_TEST_TMPDIR/other" && pwd -P)"
+  g() { git -C "$WSD" -c user.name=t -c user.email=t@example.invalid -c core.hooksPath=/dev/null \
+    -c commit.gpgsign=false "$@"; }
+  g init -q -b trunk
+  echo a >"$WSD/a.txt"
+  g add a.txt && g commit -qm base
+  BASE="$(g rev-parse HEAD)"
+  g switch -qc item
+  mkdir -p "$WSD/tests" "$WSD/home/hooks"
+  echo t >"$WSD/tests/x.bats"; echo h >"$WSD/home/hooks/gate-new.sh"
+  g add tests home && g commit -qm item
+  git -C "$OTHER" init -q -b trunk
+  printf '%s\n' "$BASE" >"$RD/7-base"
+  printf '```handoff\nstory_id:        AB#7\nround:           1\nfinding_ids:     none\nworkspace:       %s\nbranch:          item\n```\n' \
+    "$WSD" >"$RD/7-dispatch-1.handoff"
+  printf '```completion-report\nstory_id: AB#7\nself_review: |\n  none: n\n```\n' >"$RD/7-dispatch-1.report"
+}
+
+# run_block [VAR=value]... — the block, with the drain's variables (later
+# assignments override), from a directory that is no repository.
+run_block() {
+  run env HARNESS="$REPO" REVIEW_DIR="$RD" id=7 DR=1 WS="$WSD" branch=item base="$BASE" "$@" \
+    bash -c 'cd "$1" && bash "$2"' _ "$BATS_TEST_TMPDIR" "$BATS_TEST_TMPDIR/block.sh"
+}
+
+# The block lists the item's change and the script refuses its report: the
+# positive control every STOP below is measured against.
+block_lists_the_change() {
+  [ "$status" -eq 3 ]
+  [[ $output == *"completion report refused"* ]]
+  [ "$(cat "$RD/7-dispatch-1.files")" = "home/hooks/gate-new.sh"$'\n'"tests/x.bats" ]
+}
+
+block_stops() {
+  [ "$status" -eq 1 ]
+  [[ $output == *"STOP"* ]]
+  [[ $output != *"accepted"* ]]
+  [[ $output != *"refused"* ]]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: the report-check block lists the change from the item's worktree, branch and base record, and refuses the report" {
+  block_fixture
+  run_block
+  block_lists_the_change
+  # the base is the record's: a shell variable named base, empty or another
+  # sha, changes nothing
+  run_block base=
+  block_lists_the_change
+  run_block base="$(git -C "$WSD" rev-parse HEAD)"
+  block_lists_the_change
+  # a complete report for that change is accepted
+  printf '```completion-report\nstory_id: AB#7\nself_review: |\n  %s\n  %s\n```\n' \
+    "test tests/x.bats: t => bash scripts/drain/falsify.sh --impl a --test b => falsified, exit_on_base 1" \
+    "live home/hooks/gate-new.sh: r => pending: after merge" >"$RD/7-dispatch-1.report"
+  run_block
+  [ "$status" -eq 0 ]
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: the report-check block STOPs on a worktree that is unset, not a top level, or not the one dispatched into" {
+  block_fixture
+  run_block WS=
+  block_stops
+  run_block WS="$WSD/tests"
+  block_stops
+  run_block WS="$OTHER"
+  block_stops
+  run_block
+  block_lists_the_change
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: the report-check block STOPs unless the worktree HEAD is the commit of the item branch the handoff names" {
+  block_fixture
+  git -C "$WSD" switch -q --detach "$BASE"
+  run_block
+  block_stops
+  git -C "$WSD" switch -q item
+  run_block branch=
+  block_stops
+  run_block branch=trunk
+  block_stops
+  run_block branch=nope
+  block_stops
+  run_block
+  block_lists_the_change
+}
+
+# @falsifies script:check-completion-report
+@test "AB984: the report-check block STOPs on a missing or malformed base record, one the head does not descend from, or records that disagree" {
+  block_fixture
+  rm "$RD/7-base"
+  run_block
+  block_stops
+  printf 'trunk\n' >"$RD/7-base"
+  run_block
+  block_stops
+  git -C "$WSD" switch -q trunk
+  echo b >"$WSD/b.txt"
+  git -C "$WSD" -c user.name=t -c user.email=t@example.invalid -c core.hooksPath=/dev/null \
+    -c commit.gpgsign=false add b.txt
+  git -C "$WSD" -c user.name=t -c user.email=t@example.invalid -c core.hooksPath=/dev/null \
+    -c commit.gpgsign=false commit -qm side
+  side="$(git -C "$WSD" rev-parse HEAD)"
+  git -C "$WSD" switch -q item
+  printf '%s\n' "$side" >"$RD/7-base"
+  run_block base="$side"
+  block_stops
+  # a spec-pass record: its base serves alone, and must equal a base record
+  rm "$RD/7-base"
+  printf '{"base":"%s","verify_command":"bats tests"}\n' "$BASE" >"$RD/7-spec-pass.json"
+  run_block
+  block_lists_the_change
+  printf '%s\n' "$side" >"$RD/7-base"
+  run_block
+  block_stops
+  printf '%s\n' "$BASE" >"$RD/7-base"
+  run_block
+  block_lists_the_change
+  printf 'not json\n' >"$RD/7-spec-pass.json"
+  run_block
+  block_stops
 }
 
 # --- AB#984: the REQ-543 meta-check discovers check-completion-report.sh ----
