@@ -922,35 +922,66 @@ round's writer stopped before handing back, and the rule above left no way to
 finish the round.)
 
 **Every writer hand-back is checked before it is accepted** (AB#984, absorbing
-AB#709). Every writer handoff — the first dispatch and each fix round — carries
-`round:` (the dispatch round, N above) and `finding_ids:` (`none` on round 1; on
-a fix round, the ids of its `$findings` lines, the breadcrumb line excluded).
-Before the dispatch, the orchestrator writes the handoff block exactly as sent
-to `$REVIEW_DIR/$id-dispatch-$N.handoff`; on the hand-back, it writes the
-writer's whole final message to `$REVIEW_DIR/$id-dispatch-$N.report` — both with
-the file-write tool. They are named `dispatch`, not `round`, so the resume rule
-above, which refuses on any `$id-round-$N.*` file, does not see them. Then:
+AB#709). **Process step (orchestrator-checked):** the orchestrator follows the
+steps below; nothing forces them to run, and no later step reads their result.
+Here **`$DR` is the dispatch round**: one more than the review rounds already
+recorded (the first dispatch is round 1) — the fresh-writer block's N plus one
+on a fix round, never that N itself, which is the last *reviewed* round. Every
+writer handoff — the first dispatch and each fix round — carries `round: $DR`
+and `finding_ids:` (`none` on round 1; on a fix round, the ids of its
+`$findings` lines, the breadcrumb line excluded). Before the dispatch, the
+orchestrator writes the handoff block exactly as sent to
+`$REVIEW_DIR/$id-dispatch-$DR.handoff`; on the hand-back, it writes the writer's
+whole final message to `$REVIEW_DIR/$id-dispatch-$DR.report` — both with the
+file-write tool. They are named `dispatch`, not `round`, so the resume rule
+above, which refuses on any `$id-round-$N.*` file, does not see them. Then the
+block below lists the changed files **from git, never from the report's
+`changed_files`** (as `change-flow.md` does for the mirror check), runs the
+check, and on a refusal frames its violations. The list is the item's whole
+committed change since its base (§ 2b), so a fix round's report covers every
+test file and hook the item has changed, spec-pass tests included (as falsified
+or `awaiting binding`), not only that round's; a file left uncommitted is not
+in it, and is not part of the change the drain pushes either:
 ```sh
 set -o pipefail
-D="$REVIEW_DIR/$id-dispatch-$N"
+REFS="$HARNESS/home/skills/drain/references"
+[[ $id =~ ^[1-9][0-9]*$ && $DR =~ ^[1-9][0-9]*$ ]] \
+  || { echo "[drain] report check: id or dispatch round is not a number — STOP"; exit 1; }
+[[ $base =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || { echo "[drain] $id: the base is not a sha — STOP"; exit 1; }
+D="$REVIEW_DIR/$id-dispatch-$DR"
+head="$(git -C "$WS" rev-parse --verify HEAD)" \
+  && git -C "$WS" diff --no-ext-diff --no-renames --diff-filter=d --name-only "$base" "$head" >"$D.files" \
+  || { echo "[drain] $id round $DR: the changed files could not be listed — STOP"; exit 1; }
 rc=0
-bash "$HARNESS/scripts/drain/check-completion-report.sh" --handoff "$D.handoff" <"$D.report" || rc=$?
+out="$(bash "$HARNESS/scripts/drain/check-completion-report.sh" \
+  --handoff "$D.handoff" --changed-files "$D.files" --round "$DR" <"$D.report")" || rc=$?
 case $rc in
   0) ;;
-  3) echo "[drain] $id round $N: completion report refused — fresh dispatch of the same round" ;;
-  *) echo "[drain] $id round $N: the report could not be judged (the handoff is malformed) — STOP"; exit 1 ;;
+  3) jq -r '.violations[]' <<<"$out" | jq -Rrs -f "$REFS/untrusted-block.jq" >"$D.refusal" \
+       || { echo "[drain] $id round $DR: the refusal could not be framed — STOP"; exit 1; }
+     echo "[drain] $id round $DR: completion report refused — fresh dispatch of round $DR, violations framed in $D.refusal"
+     exit 3 ;;
+  *) echo "[drain] $id round $DR: the report could not be judged (exit $rc: the handoff, the file list or the call is wrong) — STOP"; exit 1 ;;
 esac
 ```
-Exit **3** refuses the report: the round goes to a fresh writer with the same
-handoff, and the refusal's `violations` lines — the script's own text, which
-quotes report lines and is therefore framed by `untrusted-block.jq` — travel in
-its `prior_rounds`. The script requires a `self_review` (the writer's own pass
-against the reviewer's standard, `implementer.md` § Before you hand back) with a
-falsifying run for every changed test file and a `live` entry for every changed
-hook, and, on a fix round, a `class_inventory` line for every dispatched finding
-id with its dispatched class. Its header lists the shapes and what it does not
-check. The spec pass's test-writer report is not checked here: it is judged by
-`check-spec-pass.sh` and its `red` verdicts, above.
+Exit **3** refuses the report, and the block exits 3 too, never 0: the round is
+not accepted. The round goes to a fresh writer with the same handoff plus a
+`prior_rounds` field carrying `$D.refusal` — the violations are the script's
+own text, which quotes report lines, so they travel only framed. On round 1,
+whose handoff otherwise has no `prior_rounds`, that field holds the refusal
+alone; on a fix round, the refusal is appended after the round's own
+`prior_rounds` frame. The re-dispatch overwrites `$D.handoff` and `$D.report`;
+only the latest refusal is kept. Any other exit is a STOP. The script requires a
+`self_review` (the writer's own pass against the reviewer's standard,
+`implementer.md` § Before you hand back) with a falsifying run for every test
+file in git's list and a `live` entry for every hook in it, and, on a fix round,
+a `class_inventory` line for every dispatched finding id with its dispatched
+class. Its header lists the shapes and what it does not check — that a
+falsify.sh run happened, that a gate-log line is real, that every tag and claim
+is listed: nothing checks those, no reviewer step included, and a `live …
+pending` entry is never escalated. The spec pass's test-writer report is not
+checked here: it is judged by `check-spec-pass.sh` and its `red` verdicts,
+above.
 
 ### 2d. Verify
 Run the item's validated `verify_command`; read the **full** output, not the
