@@ -639,6 +639,35 @@ DENY='{"ts":"2026-12-10T10:00:00Z","event":"deny","hook":"gate-x","reason":"x"}'
   [[ $stderr == *"changed-files list"*"is not a readable file"* ]]
 }
 
+# The script sources home/hooks/jq-neutral.sh by its own path (AB#1054), so a
+# copy of it in a scratch tree shows each case: the file missing, the file
+# defining no jq, and the file present under a HOME whose ~/.jq breaks every
+# jq that loads it.
+# @falsifies script:check-completion-report
+@test "AB984: the report check STOPs (65) without the neutral jq, and a ~/.jq does not change its answer" {
+  local t="$BATS_TEST_TMPDIR/tree" bad="$BATS_TEST_TMPDIR/bad-home"
+  mkdir -p "$t/scripts/drain" "$t/home/hooks" "$bad"
+  cp "$CCR" "$t/scripts/drain/check-completion-report.sh"
+  printf 'def x: ;\n' >"$bad/.jq"
+  handoff_round1
+  report "README.md" "$DOC"
+  run --separate-stderr bash "$t/scripts/drain/check-completion-report.sh" --handoff "$BATS_TEST_TMPDIR/handoff" \
+    --changed-files "$BATS_TEST_TMPDIR/changed" --round 1 <"$BATS_TEST_TMPDIR/report"
+  [ "$status" -eq 65 ]
+  [ -z "$output" ]
+  [[ $stderr == *"jq-neutral.sh is missing"* ]]
+  printf '# defines nothing\n' >"$t/home/hooks/jq-neutral.sh"
+  run --separate-stderr bash "$t/scripts/drain/check-completion-report.sh" --handoff "$BATS_TEST_TMPDIR/handoff" \
+    --changed-files "$BATS_TEST_TMPDIR/changed" --round 1 <"$BATS_TEST_TMPDIR/report"
+  [ "$status" -eq 65 ]
+  [[ $stderr == *"did not define the neutral jq"* ]]
+  cp "$REPO/home/hooks/jq-neutral.sh" "$t/home/hooks/jq-neutral.sh"
+  HOME="$bad" run --separate-stderr bash "$t/scripts/drain/check-completion-report.sh" --handoff "$BATS_TEST_TMPDIR/handoff" \
+    --changed-files "$BATS_TEST_TMPDIR/changed" --round 1 <"$BATS_TEST_TMPDIR/report"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.accepted' <<<"$output")" = true ]
+}
+
 # @falsifies script:check-completion-report
 @test "AB984: usage errors exit 64 - a missing argument, an unknown flag, a flag with no value, a round that is not a number" {
   handoff_round1

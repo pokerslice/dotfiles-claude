@@ -71,7 +71,8 @@
 #   0   accepted
 #   3   refused: the report breaks a rule below — re-dispatch the writer
 #   64  usage error (a missing argument, a --round that is not a number)
-#   65  cannot judge (fail closed): jq missing, the handoff or the
+#   65  cannot judge (fail closed): jq missing or not runnable with
+#       HOME=/dev/null, home/hooks/jq-neutral.sh missing, the handoff or the
 #       changed-files list unreadable or not the shape above (no single round,
 #       a round other than --round, finding_ids that disagree with the
 #       findings lines, a fix round with no ids, a changed-files line that is
@@ -177,7 +178,17 @@ if [[ ! $_ccr_round =~ ^[1-9][0-9]{0,3}$ ]]; then
   _ccr_usage
 fi
 
-command -v jq >/dev/null 2>&1 || _ccr_stop "jq is required"
+# Every jq here runs without the user's ~/.jq (AB#1054): see home/hooks/jq-neutral.sh.
+# Unlike the `[ ! -f P ] || . P` guard of the other drain scripts, a missing
+# file is a STOP here, not a run on the bare jq: a ~/.jq could otherwise turn a
+# refusal into "accepted", and this script fails closed on what it cannot judge.
+[ -f "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh" ] \
+  || _ccr_stop "home/hooks/jq-neutral.sh is missing, so jq cannot run without the user's ~/.jq"
+# shellcheck source=/dev/null
+. "$(dirname -- "${BASH_SOURCE[0]}")/../../home/hooks/jq-neutral.sh"
+[ "$(type -t jq)" = function ] || _ccr_stop "home/hooks/jq-neutral.sh did not define the neutral jq"
+# "Installed" is the neutral jq RUNNING, after the source (AB#1054).
+{ type -P jq >/dev/null 2>&1 && jq -n true >/dev/null 2>&1; } || _ccr_stop "jq is required"
 [ -f "$_ccr_handoff" ] && [ -r "$_ccr_handoff" ] || _ccr_stop "the handoff '$_ccr_handoff' is not a readable file"
 [ -f "$_ccr_changed" ] && [ -r "$_ccr_changed" ] || _ccr_stop "the changed-files list '$_ccr_changed' is not a readable file"
 

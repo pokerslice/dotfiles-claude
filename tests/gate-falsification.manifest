@@ -194,6 +194,7 @@ script:check-completion-report|covered|tests/requirements/ab-984-completion-self
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: awaiting binding is accepted only for a spec-pass test number and file the handoff's spec_pass carries
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a changed-files line that is not a bare repo-relative path is a STOP (65), never skipped
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a handoff whose round is not the dispatched --round, or an unreadable changed-files list, is a STOP (65)
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the report check STOPs (65) without the neutral jq, and a ~/.jq does not change its answer
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a gate-log object on the line after a live entry is never quoted, on stdout or stderr
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a secret on a continuation line that is no entry is never quoted, on stdout or stderr
 script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: no refusal of a self_review or class_inventory line quotes any of its text
