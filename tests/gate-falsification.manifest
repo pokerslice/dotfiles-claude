@@ -9,7 +9,8 @@
 # (scripts/git-hooks/pre-commit — AB#523's gitleaks backstop), and each named
 # gate SECTION in scripts/validate-config.sh (an `echo "== ... =="` line, at
 # any indent — see the meta-check's own comment for why "at any indent"
-# matters). This is a manifest, not a bare naming convention, because the
+# matters), and each drain check script scripts/drain/check-*.sh that carries
+# a `# @enforcement-gate` line, as `script:<name>` (AB#984). This is a manifest, not a bare naming convention, because the
 # falsification evidence that already exists for these gates is spread across
 # two RUNNABLE shapes — an in-file self-test that executes right next to the
 # checker function it verifies (the :783-style `ok:`/`FAIL: ... control`
@@ -29,6 +30,16 @@
 # explicit CI-gate ledger analogous to this one — refinement's call, tracked
 # as debt, not silently assumed covered. Do not read "every enforcement
 # mechanism" in the docs as "every CI step" until that gap is closed.
+#
+# The drain's check scripts are in scope only when they opt in. A
+# scripts/drain/check-*.sh with no `# @enforcement-gate` line is not
+# discovered, so it needs no row and none checks it: today that is
+# check-scope.sh, check-spec-pass.sh and check-batch-belongs.sh, which have
+# tests but none tagged `@falsifies script:<name>`. Opting one in means
+# tagging the script and its falsifying tests and adding its row in the same
+# change. A tagged script's row cannot be dropped alone (its gate then has no
+# entry), and its tag cannot be dropped alone (its row then names a gate
+# "which no longer exists").
 #
 # scripts/validate-config.sh's "Falsification manifest is current" gate reads
 # this file MECHANICALLY, and verifies each `covered` line points at a REAL,
@@ -66,6 +77,8 @@
 #                                                hook:git-pre-commit for the
 #                                                real git hook
 #   section:<exact "== ... ==" inner text>    — for scripts/validate-config.sh
+#   script:<basename without .sh>             — for a scripts/drain/check-*.sh
+#                                                tagged `# @enforcement-gate`
 #
 # Coverage today (see the meta-check's own `ok: every discovered gate (N
 # covered, M allowlisted)` line for the authoritative, current count — it is
@@ -148,6 +161,47 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a fold-awa
 hook:gate-forge-landing|covered|tests/harness/gate-forge-landing.bats|REQ-635: the runtime-path spelling of the landing call is asked, not silently allowed
 hook:session-context|covered|tests/harness/gate-hooks-session-context.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
+
+# --- drain check scripts tagged `# @enforcement-gate` (scripts/drain/check-*.sh)
+
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a complete first-round report is accepted, and an indented frame line is not read as the round
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a report with no self_review, or an empty one, is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a hand-back with no completion-report block is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a changed test file with no test entry is refused, whatever else is listed
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a test entry with no falsifying run, or a run that did not go red, is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a FORGED tag verdict, or a template placeholder, is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a line that is no entry shape is refused, and none is valid only alone
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a changed hook needs a live entry - a gate-log denial or pending - and lib.sh does not
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a fix round needs a class_inventory line for every dispatched finding, with its class
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a complete fix-round inventory is accepted, every instance dispositioned
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a malformed handoff is a STOP (65), never accepted
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: exit_on_base is accepted at 125 and refused at 126, and awaiting binding needs a positive pass number
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a falsifying command that does not name falsify.sh, or a run with exit_on_base 0, is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a WEAK tag verdict and the unicode arrow are accepted; a lowercase verdict is not
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: test-file naming conventions all demand a test entry, and a plain source file does not
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a test entry for one file does not cover a different changed test file
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the report's own changed_files is not read - a test file or hook git lists needs its entry whatever form the report writes it in
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a live entry for one hook does not cover another, and a live entry needs a hook and ts in the gate-log object
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a doc entry with no mechanism, and a placeholder in a class_inventory line, are refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a report with two self_review fields, two report blocks, or an unclosed block is refused
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the git list decides even when the report has no changed_files field, and an empty git list asks for no entry
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a refusal prints JSON with accepted false on stdout and the violation list
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a fix-round inventory line with not-applicable and no reason is refused, and its finding stays uncovered
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a handoff whose ids and findings disagree, a duplicate id, or a bad round is a STOP (65)
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: usage errors exit 64 - a missing argument, an unknown flag, a flag with no value, a round that is not a number
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a column-0 round: line in the hand-back does not change the round the handoff dispatched
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a live gate-log entry counts only as a deny of that same hook, with a well-formed ts and only the four pasted fields
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: awaiting binding is accepted only for a spec-pass test number and file the handoff's spec_pass carries
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a changed-files line that is not a bare repo-relative path is a STOP (65), never skipped
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a handoff whose round is not the dispatched --round, or an unreadable changed-files list, is a STOP (65)
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the report check STOPs (65) without the neutral jq, and a ~/.jq does not change its answer
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a gate-log object on the line after a live entry is never quoted, on stdout or stderr
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: a secret on a continuation line that is no entry is never quoted, on stdout or stderr
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: no refusal of a self_review or class_inventory line quotes any of its text
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the report-check block lists the change from the item's worktree, branch and base record, and refuses the report
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the report-check block STOPs on a worktree that is unset, not a top level, or not the one dispatched into
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the report-check block STOPs unless the worktree HEAD is the commit of the item branch the handoff names
+script:check-completion-report|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: the report-check block STOPs on a missing or malformed base record, one the head does not descend from, or records that disagree
 
 # --- scripts/validate-config.sh gate sections
 
@@ -292,3 +346,5 @@ section:security.md claims trace to evidence (AB#662)|covered|tests/requirements
 section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|every recursive self-control fixture of the falsification meta-check (one per failure arm) fired for its stated reason
 section:Enforcement gates carry a falsification artifact (REQ-543)|covered|scripts/validate-config.sh|conditional-narrowing control — unconditional in-file control echoes (bare, command-substitution-prefixed, array-prefixed) are rejected (rc 3) while an if-branch, a genuine case-arm, and a live in-file anchor are accepted (rc 0)
 section:jq runs HOME-neutral (AB#1054)|covered|scripts/validate-config.sh|every refused-shape fixture of the jq HOME-neutral scan was refused for its stated reason
+section:Enforcement gates carry a falsification artifact (REQ-543)|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: validate-config fails when the manifest loses the check-completion-report rows
+section:Enforcement gates carry a falsification artifact (REQ-543)|covered|tests/requirements/ab-984-completion-self-review.bats|AB984: validate-config fails when check-completion-report loses its enforcement-gate tag and keeps its rows

@@ -71,6 +71,15 @@ Stop and report:
 Do not loop indefinitely.
 
 ## Before signaling done
+- **Self-review before you hand back.** Your fix is held to the reviewer's
+  standard as written in `implementer.md` § Before you hand back. Follow that
+  section, which is the one source for it. Record the pass in the completion
+  report's `self_review` field (`handoff.md` § Specialist → drain, which gives
+  the entry shapes). Process step (orchestrator-checked): the drain runs
+  every writer's hand-back, a debugger's included, through
+  `scripts/drain/check-completion-report.sh` and re-dispatches a round it
+  refuses (SKILL.md § 2c); nothing forces it to. The script's header lists
+  what it refuses and what nothing checks.
 - **Review is a property of the change, not the path.** If your fix touches a trust boundary or ships to prod (data-access rules/policies, auth, payments, PII, CI/release, prod config), it is NOT done until an independent reviewer/security-reviewer pass has run. Report `status: needs-review` in the completion report so the /drain loop dispatches it — never self-certify a risky fix as done.
 - A bug that shipped because a test *couldn't* catch it (e.g. a fake/mock that doesn't enforce the real constraint) is only half-fixed: file a follow-up WI for the missing gate, don't just patch the instance.
 
