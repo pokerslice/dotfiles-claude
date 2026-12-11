@@ -111,6 +111,7 @@ _hook_raw_field() {
 }
 
 # hook_log_raw_fault <hook> — the jq-is-missing fault record, without jq.
+# DEFERRED: AB#1091 (R11) — fault-reason-names-path
 hook_log_raw_fault() {
   hook_log_raw_event fault "$1" "jq is not on PATH — governance hooks are INERT"
 }

@@ -674,6 +674,7 @@ else
   branch="$(git -C "$top" rev-parse --abbrev-ref HEAD 2>/dev/null </dev/null)"
   sha="$(git -C "$top" rev-parse --short HEAD 2>/dev/null </dev/null)"
 fi
+# DEFERRED: AB#1091 (CR-7) — status-counts-libs-as-hooks
 count() { find "$top/$1" -maxdepth "$2" "${@:3}" 2>/dev/null | wc -l | tr -d ' '; }
 
 # --- assemble ------------------------------------------------------------------

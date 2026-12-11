@@ -2352,6 +2352,7 @@ rm -rf "$mt_neg_dir"
 
 # =============================================================================
 # jq runs HOME-neutral (AB#1054)
+# DEFERRED: AB#1091 (SR-6, SR-7, R9, R8)
 # =============================================================================
 #
 # jq loads $HOME/.jq into every program it compiles, and a definition there

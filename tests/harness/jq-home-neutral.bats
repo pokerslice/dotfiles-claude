@@ -13,6 +13,7 @@
 # Every subject is run under a clean HOME and under a HOME whose .jq is a syntax
 # error (an un-neutralised jq exits 3 there). The test's own jq calls never see
 # the poisoned HOME: only the subject's environment carries it.
+# DEFERRED: AB#1091 (CR-5, CR-6, R10, R12)
 
 REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
 HOOKS="${REPO_ROOT}/home/hooks"
