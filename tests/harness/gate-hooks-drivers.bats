@@ -336,13 +336,9 @@ _clock_bounds() {
 # hang guard.
 @test "AB#881: the pooled gate-hooks suites bound CPU time; nothing bounds the wall clock but the hang guard" {
   local f n=0 hits names h="${REPO_ROOT}/tests/harness/gate-hooks-helpers.bash"
-  local bar="${REPO_ROOT}/scripts/drain/verification-bar.sh" ci="${REPO_ROOT}/.github/workflows/ci.yml" serial
-  # no gate-hooks file in either side's serial step (each parsed non-empty)
-  serial="$(awk '/_VBAR_TIMING_LABEL="serial-sensitive"/ { f = 1; next }
-                 f && /_vbar_step_bats/ { print; exit }' "$bar")"
-  [[ "$serial" == *port-conformance.bats* ]]
-  [[ "$serial" != *gate-hooks* ]]
-  serial="$(awk '/- name: BATS serial-sensitive/ { f = 1; next } f && /run:/ { print; exit }' "$ci")"
+  local serial
+  # no gate-hooks file in the serial list the bar and CI both run (read non-empty)
+  serial="$(bash "${REPO_ROOT}/scripts/drain/verification-bar.sh" bats-serial-files)"
   [[ "$serial" == *port-conformance.bats* ]]
   [[ "$serial" != *gate-hooks* ]]
   names="$(_clock_names "$h")"
