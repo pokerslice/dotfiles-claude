@@ -139,9 +139,11 @@ _isolated_bin() {
 # did it. Each side's two runs are pinned to their exact arguments (the serial
 # list alone; the pool flags, then only .bats paths), and each CI step must fail
 # when its bats does, so a CI step that runs fewer tests than its files, or
-# ignores a bats failure, is red too. This replaces the AB#616/AB#793 text
-# parsers. AB#881 still holds: the REQ-710 timing file runs in the pool on both
-# sides (its bounds are on CPU time, which pool load does not change).
+# ignores a bats failure, is red too. The CI steps run in the environment
+# Actions gives them, and may read no variable but their own, so a step that
+# branches on the CI environment is red as well. This replaces the AB#616/AB#793
+# text parsers. AB#881 still holds: the REQ-710 timing file runs in the pool on
+# both sides (its bounds are on CPU time, which pool load does not change).
 
 # The two ci.yml steps that run the bats suites, by their exact names. A rename
 # makes the extraction below fail loudly, never pass vacuously.
@@ -198,20 +200,35 @@ _ci_step_run() {
     f == 2 { if (!bi && !/^ *$/) bi = ind($0); print substr($0, bi + 1) }' "$1"
 }
 
+# The environment Actions gives every step of ci.yml's quality job, whatever
+# triggered it: CI and GITHUB_ACTIONS, and the hosted ubuntu-24.04 runner's
+# RUNNER_OS, RUNNER_ARCH, RUNNER_ENVIRONMENT and ImageOS (_ci_runs adds the two
+# per-run paths, GITHUB_WORKSPACE and RUNNER_TEMP). A step that branches on one
+# of these is modelled on the branch CI takes. Variables whose value depends on
+# the trigger (pull_request or a release's workflow_call: GITHUB_EVENT_NAME,
+# GITHUB_REF, ...) are left out, since no one value models every run; _ci_vars
+# makes a step that reads any of them red instead.
+_CI_ENV=(CI=true GITHUB_ACTIONS=true RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_ENVIRONMENT=github-hosted ImageOS=ubuntu24)
+
+# The shell variables ci.yml's two bats steps read, and the only ones they may.
+_CI_STEP_VARS='files serial'
+
 # _ci_runs <ci.yml> <mirror> — run ci.yml's two bats steps, in order, from the
 # mirror's root as Actions does (`bash -e <script>`: ci.yml sets no `shell:`),
-# with a stub bats (and a stub nproc, which macOS lacks) in an otherwise empty
-# environment; print each bats run's arguments, one run per line (each argument
-# `%q`-quoted, so one argument holding a space is not two paths).
+# with a stub bats (and a stub nproc, which macOS lacks) in an environment of
+# only PATH, HOME and _CI_ENV, whatever this test itself runs under; print each
+# bats run's arguments, one run per line (each argument `%q`-quoted, so one
+# argument holding a space is not two paths).
 # Each step runs twice. First its bats FAILS once (exit 3, then it would pass):
 # the step must fail, so `|| true`, `|| <retry>`, `| tee`, `set +e`, `!`, a
 # background `&` and the like are red. Then bats passes, and the step's runs are
 # logged. Any BATS_* variable bats sees is red too (an env-prefixed bats, e.g.
 # BATS_NO_FAIL_FOCUS_RUN=1, is a command-line change the arguments do not show).
-# DEFERRED: AB#1100 (R2 R3 R4 R5)
+# DEFERRED: AB#1100 (R2 R3 R4 R5 R6)
 _ci_runs() {
   local ci="$1" m="$2" name script
-  mkdir -p "$TMP/cibin"
+  local -a ce=(PATH="$TMP/cibin:$PATH" HOME="$HOME" "${_CI_ENV[@]}" GITHUB_WORKSPACE="$m" RUNNER_TEMP="$TMP/runner-temp")
+  mkdir -p "$TMP/cibin" "$TMP/runner-temp"
   cat >"$TMP/cibin/bats" <<EOF
 #!/usr/bin/env bash
 env | grep '^BATS_' >>"$TMP/ci-env.log"
@@ -231,7 +248,7 @@ EOF
     # bats fails once: the step must fail (its runs are not kept)
     cp "$TMP/ci-runs.log" "$TMP/ci-runs.keep"
     : >"$TMP/ci-fail-once"
-    if (cd "$m" && env -i PATH="$TMP/cibin:$PATH" HOME="$HOME" bash -e "$TMP/ci-step.sh") >"$TMP/ci-step.out" 2>&1; then
+    if (cd "$m" && env -i "${ce[@]}" bash -e "$TMP/ci-step.sh") >"$TMP/ci-step.out" 2>&1; then
       echo "FAIL: ci.yml step '$name' exits 0 when bats fails"
       return 1
     fi
@@ -239,11 +256,44 @@ EOF
       || { echo "FAIL: ci.yml step '$name' failed before it ran bats:"; cat "$TMP/ci-step.out"; return 1; }
     cp "$TMP/ci-runs.keep" "$TMP/ci-runs.log"
     # bats passes: the step must pass, and its runs are logged
-    (cd "$m" && env -i PATH="$TMP/cibin:$PATH" HOME="$HOME" bash -e "$TMP/ci-step.sh") \
+    (cd "$m" && env -i "${ce[@]}" bash -e "$TMP/ci-step.sh") \
       || { echo "FAIL: ci.yml step '$name' failed"; return 1; }
   done
   [ ! -s "$TMP/ci-env.log" ] || { echo "FAIL: ci.yml runs bats with BATS_* set:"; cat "$TMP/ci-env.log"; return 1; }
   cat "$TMP/ci-runs.log"
+}
+
+# _ci_reads <script> — what a step's `run:` script reads from its environment,
+# one per line, sorted: each variable it names as $NAME, ${NAME…}, ${#NAME},
+# ${!NAME…} or in a `-v NAME` test; `env` or `printenv` where either is run as a
+# command; and `((arithmetic))` for any (( or let, which read variables by bare
+# name. Read from the text, so a read in a comment or a quoted string counts.
+_ci_reads() {
+  {
+    grep -oE '\$[{]?[#!]?[A-Za-z_][A-Za-z0-9_]*' <<<"$1" | sed -E 's/^\$[{]?[#!]?//' || true
+    grep -oE '(\[\[?|test)[[:space:]]+-v[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' <<<"$1" | sed -E 's/.*-v[[:space:]]+//' || true
+    grep -oE '(^|[;&|({[:space:]])(env|printenv)([;&|)[:space:]]|$)' <<<"$1" | grep -oE 'env|printenv' || true
+    grep -qE '[(][(]|(^|[;&|({[:space:]])let[[:space:]]' <<<"$1" && echo '((arithmetic))' || true
+  } | LC_ALL=C sort -u
+}
+
+# _ci_vars <ci.yml> — 0 iff each of ci.yml's two bats steps reads no variable
+# but _CI_STEP_VARS (_ci_reads). A step that branches on a variable _CI_ENV does
+# not set (or sets to one value of several) would be modelled by _ci_runs on a
+# branch CI may not take; this makes any such read red, whichever it is.
+_ci_vars() {
+  local ci="$1" name script v bad
+  for name in "$_CI_SERIAL_STEP" "$_CI_POOL_STEP"; do
+    script="$(_ci_step_run "$ci" "$name")"
+    [ -n "$script" ] || { echo "FAIL: ci.yml has no step named '$name' with a run: script"; return 1; }
+    bad=""
+    while IFS= read -r v; do
+      [ -n "$v" ] || continue
+      case " $_CI_STEP_VARS " in *" $v "*) ;; *) bad="$bad $v" ;; esac
+    done < <(_ci_reads "$script")
+    [ -z "$bad" ] \
+      || { echo "FAIL: ci.yml step '$name' reads more than ${_CI_STEP_VARS// /, }:$bad"; return 1; }
+  done
 }
 
 # _bats_files <line> — the .bats arguments of one logged bats run, sorted.
@@ -329,12 +379,15 @@ _check_runs() {
   [ "$n" -eq 3 ]
 }
 
-@test "AB#962: the bar and ci.yml each run every .bats file under tests/ exactly once -- the serial list alone first, then ONE pool (AB#616) holding the REQ-710 timing file (AB#881)" {
+@test "AB#962: the bar and ci.yml each run every .bats file under tests/ exactly once -- the serial list alone first, then ONE pool (AB#616) holding the REQ-710 timing file (AB#881); ci.yml's steps read no variable but their own" {
   local ci="${REPO}/.github/workflows/ci.yml" m runs
   [ "$(grep -c '^@test ' "${REPO}/${_TIMING_FILE}")" -ge 1 ]
   m="$(_mirror)"
   runs="$(_bar_runs "$m")" || { echo "$runs"; return 1; }
   run _check_runs bar "$m" "$runs"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  run _ci_vars "$ci"
   echo "$output"
   [ "$status" -eq 0 ]
   runs="$(_ci_runs "$ci" "$m")" || { echo "$runs"; return 1; }
@@ -371,7 +424,16 @@ _ci_red() {
   [[ "$output" == *"$3"* ]] || { echo "red, but not for: $3"; return 1; }
 }
 
-@test "AB#962: the run-based parity has teeth -- a file dropped by either side (a narrowed find root, -path, grep -v, a short serial step), a file run twice, the REQ-710 file made serial, a CI step that runs fewer tests (filter, count, env) or ignores a bats failure is red" {
+# _vars_red <ci.yml> <want-substring> — _ci_vars is red on <ci.yml>, and says
+# <want-substring>.
+_vars_red() {
+  run _ci_vars "$1"
+  echo "$output"
+  [ "$status" -ne 0 ] || { echo "NOT RED: $2"; return 1; }
+  [[ "$output" == *"$2"* ]] || { echo "red, but not for: $2"; return 1; }
+}
+
+@test "AB#962: the run-based parity has teeth -- a file dropped by either side (a narrowed find root, -path, grep -v, a short serial step), a file run twice, the REQ-710 file made serial, a CI step that runs fewer tests (filter, count, env), ignores a bats failure or branches on the CI environment is red" {
   local ci="${REPO}/.github/workflows/ci.yml" m runs d='tests/harness/install.bats'
   local nl=$'\n'
   [ -f "${REPO}/${d}" ]
@@ -466,6 +528,34 @@ _ci_red() {
   # a pipe without pipefail: the step's status is the last command's
   _mutate "$ci" "$TMP/ci.yml" 's#--no-parallelize-within-files \$files$#--no-parallelize-within-files $files | cat#'
   _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_POOL_STEP}' exits 0 when bats fails"
+
+  # --- ci.yml: a step that branches on the CI environment (S2) ---
+  local vs="FAIL: ci.yml step '${_CI_SERIAL_STEP}' reads more than files, serial:"
+  local vp="FAIL: ci.yml step '${_CI_POOL_STEP}' reads more than files, serial:"
+  # the serial step skips its tests on CI: _ci_runs takes CI's branch (CI=true)
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1[ -z "${CI:-}" ] || exit 0; bats $serial#'
+  _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_SERIAL_STEP}' exits 0 when bats fails"
+  _vars_red "$TMP/ci.yml" "$vs CI"
+  # the pool filters its tests only on Actions: _ci_runs sees the filter
+  _mutate "$ci" "$TMP/ci.yml" "s#--no-parallelize-within-files \\\$files\$#--no-parallelize-within-files \${GITHUB_ACTIONS:+--filter-tags '!slow'} \$files#"
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "FAIL: ci.yml: the pool runs \"--filter-tags\" after its flags"
+  _vars_red "$TMP/ci.yml" "$vp GITHUB_ACTIONS"
+  # a branch on a variable whose value depends on the trigger, which _CI_ENV
+  # leaves out: the model runs it green, so only _ci_vars can see it
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1[ "${GITHUB_EVENT_NAME:-}" != pull_request ] || exit 0; bats $serial#'
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  run _check_runs ci.yml "$m" "$runs"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  _vars_red "$TMP/ci.yml" "$vs GITHUB_EVENT_NAME"
+  # reads that name no $variable: a -v test, printenv, arithmetic
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1[[ -v RUNNER_DEBUG ]] \&\& exit 0; bats $serial#'
+  _vars_red "$TMP/ci.yml" "$vs RUNNER_DEBUG"
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1printenv RUNNER_DEBUG >/dev/null \&\& exit 0; bats $serial#'
+  _vars_red "$TMP/ci.yml" "$vs printenv"
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1(( RUNNER_DEBUG )) \&\& exit 0; bats $serial#'
+  _vars_red "$TMP/ci.yml" "$vs ((arithmetic))"
 }
 
 # ---------------------------------------------------------------------------
