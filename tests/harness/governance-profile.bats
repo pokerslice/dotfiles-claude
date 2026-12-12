@@ -33,24 +33,10 @@ load '../lib/fixture-repo'
 # files on disk, the settings mirror against its base, and the new governance
 # section against the resolver, the template and the doc. A clone missing any
 # of them is internally inconsistent and would go red for reasons no test here
-# is about. (Same list req-481.bats keeps, plus this change's four files.)
+# is about. (The one list req-481.bats shares: tests/lib/fixture-repo.bash,
+# fixture_repo_build_validate_template, AB#962.)
 setup_file() {
-  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
-    "scripts/validate-config.sh" "scripts/governance-profile.sh" \
-    "templates/gate.json.example" "docs/governance-profile.md" \
-    ".claude/gate.json" \
-    "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
-    "tests/harness/gate-hooks.bats" "tests/harness/gitleaks-precommit.bats" \
-    "tests/harness/gate-hooks-req-479.bats" "tests/harness/gate-hooks-req-480.bats" \
-    "tests/harness/gate-hooks-req-550.bats" "tests/harness/gate-hooks-req-710.bats" \
-    "tests/harness/gate-hooks-req-710-timing.bats" "tests/harness/gate-hooks-req-711.bats" \
-    "tests/harness/gate-hooks-req-871.bats" "tests/harness/gate-hooks-session-context.bats" \
-    "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
-    "tests/harness/governance-profile.bats" \
-    "home/settings.base.json" "settings.json" \
-    "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
-    "README.md"
-  chmod +x "${BATS_FILE_TMPDIR}/template/home/hooks/gate-forge-landing.sh"
+  fixture_repo_build_validate_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template"
 }
 
 teardown() {

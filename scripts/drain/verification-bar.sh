@@ -14,8 +14,9 @@
 # whether `parallel` exists and selects `bats --jobs N` or serial `bats`
 # accordingly. Everything else mirrors the CI bar (.github/workflows/ci.yml):
 # lint, config validation, then the requirement and harness suites, with the
-# real-tree board-adapter writers (req-286/req-323) kept in their own serial
-# step (their fixtures write into the real scripts/boards/). The gitleaks
+# serial-sensitive files (_VBAR_SERIAL_FILES) kept in their own serial step.
+# That list is the ONE copy: ci.yml reads it through `bats-serial-files` (AB#962).
+# The gitleaks
 # secret-scan CI steps are deliberately NOT duplicated here: they run in the
 # required `quality` check independently of FORGE_QUEUE_GATE, and (like the
 # drain's own 2d/2f bar) secret scanning was never part of this gate.
@@ -32,6 +33,10 @@
 #   bash scripts/drain/verification-bar.sh bats-version-check # assert this host's
 #                                                         # bats is the pinned one
 #                                                         # (exit 65 if not)
+#   bash scripts/drain/verification-bar.sh bats-serial-files # print the
+#                                                         # serial-sensitive .bats
+#                                                         # files, one per line
+#                                                         # (ci.yml reads it)
 #
 # Version-hermetic for BATS (AB#661): before anything runs (`run`, `run-clean`),
 # the bar asserts that `bats --version` is exactly BATS_PINNED from
@@ -91,6 +96,37 @@ _vbar_bats_args() {
     printf -- '--jobs %s --no-parallelize-within-files' "$n"
   fi
   # No `parallel`: print nothing, so the caller runs bats serially.
+}
+
+# The serial-sensitive bats files: the ONE list (AB#962). The bar's serial step
+# runs exactly these, uncontended and OUT of the --jobs pool, and its pool is
+# every other .bats file; ci.yml's two bats steps read the same list through the
+# `bats-serial-files` subcommand. Why each is here:
+#  - req-286/req-323 write throwaway adapter stubs into the REAL scripts/boards/
+#    (real-tree writers -- must not race other tree readers), and
+#  - port-conformance.bats's REQ-509 claim-race test backgrounds two claim_item
+#    calls that must genuinely OVERLAP to catch a TOCTOU double-claim; sharing a
+#    saturated pool could starve that race window and dilute it into a false
+#    pass, so it runs alone with all cores free (AB#616 review).
+# gate-hooks-req-710-timing.bats is NOT here: its REQ-710 bounds are on the
+# hook's CPU time, which the pool's load does not change, so it runs in the pool
+# (AB#881; its old wall-clock bounds flaked there, AB#785). Repo-relative paths,
+# spelled as `find tests/...` prints them. tests/harness/verification-bar.bats
+# runs both sides against the full `find` and fails on any file either one
+# drops or runs twice.
+_VBAR_SERIAL_FILES=(
+  tests/requirements/req-286.bats
+  tests/requirements/req-323.bats
+  tests/harness/port-conformance.bats
+)
+
+# _vbar_is_serial <path> — 0 iff <path> is one of _VBAR_SERIAL_FILES.
+_vbar_is_serial() {
+  local s
+  for s in "${_VBAR_SERIAL_FILES[@]}"; do
+    [ "$s" = "$1" ] && return 0
+  done
+  return 1
 }
 
 # This script's own directory. The pin is read relative to IT, not to the repo
@@ -836,42 +872,30 @@ _vbar_run_suites() {
   echo "### validate-config.sh ###"
   _vbar_step bash scripts/validate-config.sh
 
-  # Serial-sensitive files run first, uncontended, OUT of the --jobs pool:
-  #  - req-286/req-323 write throwaway adapter stubs into the REAL scripts/boards/
-  #    (real-tree writers — must not race other tree readers), and
-  #  - port-conformance.bats's REQ-509 claim-race test backgrounds two claim_item
-  #    calls that must genuinely OVERLAP to catch a TOCTOU double-claim; sharing a
-  #    saturated pool could starve that race window and dilute it into a false pass,
-  #    so it runs alone with all cores free (AB#616 review).
-  # gate-hooks-req-710-timing.bats is NOT here: its REQ-710 bounds are on the
-  # hook's CPU time, which the pool's load does not change, so it runs in the
-  # pool (AB#881; its old wall-clock bounds flaked there, AB#785). ci.yml's
-  # serial step and pool `find` mirror this (AB#793);
-  # tests/harness/verification-bar.bats pins the parity on both sides.
+  # Serial-sensitive files (_VBAR_SERIAL_FILES, the one list -- see there for
+  # why each is serial) run first, uncontended, OUT of the --jobs pool. ci.yml
+  # reads the same list (`bats-serial-files`, AB#962).
   echo "### bats: serial-sensitive (real-tree writers + claim-race timing) ###"
   # The two bats steps' labels, in order: a step the table never saw run is
   # named as such (timing only; nothing else reads this).
   # DEFERRED: AB#961 — the plan is hand-kept apart from the _vbar_step_bats calls; a red lint/validate step prints no table.
   _VBAR_TIMING_PLAN="serial-sensitive pool"
   _VBAR_TIMING_LABEL="serial-sensitive"
-  _vbar_step_bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
+  _vbar_step_bats "${_VBAR_SERIAL_FILES[@]}"
 
-  # One --jobs pool over the requirements (minus the serial pair) AND the harness
-  # suite (minus the serial files): a single bats invocation lets a freed job slot
-  # pick up the next file regardless of "stage", so the harness long-pole overlaps
-  # the requirements phase (better bin-packing, no barrier). `--no-parallelize-
-  # within-files` still applies — the parallelism is ACROSS files only. This mirrors
-  # ci.yml's merged step; keep the two in lock-step (this file's header contract).
+  # One --jobs pool over the requirements AND the harness suite, minus the
+  # serial files: a single bats invocation lets a freed job slot pick up the next
+  # file regardless of "stage", so the harness long-pole overlaps the
+  # requirements phase (better bin-packing, no barrier). `--no-parallelize-
+  # within-files` still applies — the parallelism is ACROSS files only. ci.yml's
+  # pool step runs the same `find` minus the same list; verification-bar.bats
+  # runs both sides against every .bats file under tests/ (AB#962).
   echo "### bats requirements (rest) + harness (single --jobs pool) ###"
   local -a suite=()
   local f
-  while IFS= read -r -d '' f; do suite+=("$f"); done < <(
-    find tests/requirements -name '*.bats' \
-      ! -name 'req-286.bats' ! -name 'req-323.bats' -print0
-  )
-  while IFS= read -r -d '' f; do suite+=("$f"); done < <(
-    find tests/harness -name '*.bats' ! -name 'port-conformance.bats' -print0
-  )
+  while IFS= read -r -d '' f; do
+    _vbar_is_serial "$f" || suite+=("$f")
+  done < <(find tests/requirements tests/harness -name '*.bats' -print0)
   _VBAR_TIMING_LABEL="pool"
   _vbar_step_bats ${bats_par[@]+"${bats_par[@]}"} "${suite[@]}"
 
@@ -954,6 +978,9 @@ if ! (return 0 2>/dev/null); then
       _vbar_bats_args
       echo
       ;;
+    bats-serial-files)
+      printf '%s\n' "${_VBAR_SERIAL_FILES[@]}"
+      ;;
     bats-version-check)
       _vbar_assert_bats_version || exit 65
       echo "bats OK: Bats $(_vbar_pinned_bats) (pinned)"
@@ -967,7 +994,7 @@ if ! (return 0 2>/dev/null); then
       _vbar_run_clean "${1:-$PWD}"
       ;;
     *)
-      echo "usage: verification-bar.sh [run [REPO] | run-clean [REPO] | bats-jobs-args | bats-version-check]" >&2
+      echo "usage: verification-bar.sh [run [REPO] | run-clean [REPO] | bats-jobs-args | bats-serial-files | bats-version-check]" >&2
       exit 64
       ;;
   esac
