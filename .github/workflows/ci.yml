@@ -148,17 +148,25 @@ jobs:
       # race window into a false pass). gate-hooks-req-710-timing.bats runs in the
       # pool: its REQ-710 bounds are on the hook's CPU time, which parallel load
       # does not change (AB#881; its old wall-clock bounds flaked there, AB#785).
-      # Mirrors verification-bar.sh (AB#616, AB#793).
-      - name: BATS serial-sensitive (real-tree writers + claim-race timing)
-        run: bats tests/requirements/req-286.bats tests/requirements/req-323.bats tests/harness/port-conformance.bats
-
-      # One --jobs pool over requirements (minus the serial pair) + harness (minus
-      # the serial files): the harness long-pole overlaps the requirements phase.
-      # Kept in lock-step with the drain's verification-bar.sh merged pool.
-      - name: BATS requirements + harness (single --jobs pool)
+      # The list is NOT kept here: both bats steps read it from the drain's bar
+      # (verification-bar.sh bats-serial-files, _VBAR_SERIAL_FILES), so the bar
+      # and CI cannot disagree on it. tests/harness/verification-bar.bats runs
+      # these two steps against every .bats file under tests/ (AB#962).
+      - name: BATS serial-sensitive files (verification-bar.sh bats-serial-files)
         run: |
-          files=$(find tests/requirements tests/harness -name '*.bats' \
-            ! -name 'req-286.bats' ! -name 'req-323.bats' ! -name 'port-conformance.bats' | sort)
+          serial="$(bash scripts/drain/verification-bar.sh bats-serial-files)"
+          [ -n "$serial" ] || { echo "verification-bar.sh bats-serial-files printed nothing" >&2; exit 1; }
+          # shellcheck disable=SC2086
+          bats $serial
+
+      # One --jobs pool over requirements + harness minus the serial files: the
+      # harness long-pole overlaps the requirements phase. The same find and the
+      # same list as the drain's verification-bar.sh pool.
+      - name: BATS requirements + harness minus the serial-sensitive files (single --jobs pool)
+        run: |
+          serial="$(bash scripts/drain/verification-bar.sh bats-serial-files)"
+          [ -n "$serial" ] || { echo "verification-bar.sh bats-serial-files printed nothing" >&2; exit 1; }
+          files=$(find tests/requirements tests/harness -name '*.bats' | sort | grep -vxF "$serial")
           # shellcheck disable=SC2086
           bats --jobs "$(nproc)" --no-parallelize-within-files $files
 

@@ -38,37 +38,14 @@ teardown() {
 # same validate-config.sh/gate.json overlay), so it is built ONCE in
 # setup_file (below) and each call here is just a cheap copy of that template.
 #
-# AB#639: the overlay list is not a convenience — validate-config.sh CROSS-CHECKS
-# these files against each other (the falsification manifest against the hooks on
-# disk and their evidence files; the required-ask list against
-# home/settings.base.json; settings.json against that base). Overlay a
-# working-tree validate-config.sh and manifest onto a clone carrying the
-# COMMITTED hooks and settings and the fixture is internally inconsistent: the
-# two "…is valid / …satisfies the check" tests below, which assert exit 0, then
-# fail on findings that have nothing to do with what they mutate. Every file
-# that participates in one of those cross-checks belongs here, which is why
-# adding ONE hook means adding five paths: the hook, its manifest evidence file,
-# the settings that wire it, the root settings mirror, and the README whose
-# generated component inventory enumerates it.
+# AB#639: the working-tree overlay is not a convenience — validate-config.sh
+# cross-checks those files against each other, so the two "…is valid /
+# …satisfies the check" tests below, which assert exit 0, need every one of
+# them. The list lives once, in tests/lib/fixture-repo.bash
+# (fixture_repo_build_validate_template, AB#962), shared with
+# governance-profile.bats; a new cross-checked file is added THERE.
 setup_file() {
-  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
-    "scripts/validate-config.sh" ".claude/gate.json" \
-    "tests/gate-falsification.manifest" "tests/gate-falsification.baseline" \
-    "tests/harness/gate-hooks.bats" "tests/harness/gitleaks-precommit.bats" \
-    "tests/harness/gate-hooks-req-479.bats" "tests/harness/gate-hooks-req-480.bats" \
-    "tests/harness/gate-hooks-req-550.bats" "tests/harness/gate-hooks-req-710.bats" \
-    "tests/harness/gate-hooks-req-710-timing.bats" "tests/harness/gate-hooks-req-711.bats" \
-    "tests/harness/gate-hooks-req-871.bats" "tests/harness/gate-hooks-session-context.bats" \
-    "tests/harness/port-conformance.bats" "tests/requirements/req-481.bats" \
-    "scripts/governance-profile.sh" "templates/gate.json.example" \
-    "docs/governance-profile.md" "tests/harness/governance-profile.bats" \
-    "home/settings.base.json" "settings.json" "settings.example.json" \
-    "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
-    "README.md"
-  # The hook must arrive EXECUTABLE: validate-config.sh fails a shipped hook
-  # that is not, and a copy that silently dropped the bit would turn this
-  # fixture red for a reason no test here is about.
-  chmod +x "${BATS_FILE_TMPDIR}/template/home/hooks/gate-forge-landing.sh"
+  fixture_repo_build_validate_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template"
 }
 
 # AB#540/L1: fresh child name under a just-created mktemp dir, not
