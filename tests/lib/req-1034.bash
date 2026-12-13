@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # tests/lib/req-1034.bash — AB#1099
 # DEFERRED: AB#1084 (R14, CR-4)
+# DEFERRED: AB#1107 (R1, R6, comment-inaccuracy, weak-annotations)
 #
 # The setup and helpers shared by the tests/requirements/req-1034-*.bats files,
 # which were one req-1034.bats until AB#1099 split it by area (the DEFERRED line
