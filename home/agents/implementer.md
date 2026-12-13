@@ -54,12 +54,63 @@ agent runs. Write clean, idiomatic code and docs that match the existing pattern
    bar — there is no "pre-existing / unrelated / flaky" disposition unless you
    prove it fails identically on the base branch.
 5. **Handoff.** Return the completion report from `home/skills/drain/references/handoff.md`:
-   what changed, files, verify result, follow-ups. Signal test-writer to cover
+   what changed, files, verify result, follow-ups, and the `self_review` from
+   § Before you hand back. Signal test-writer to cover
    new behavior. **Review is a property of the change, not the path:** if the
    change touches a trust boundary or ships to prod (data-access rules/policies,
    auth, payments, PII, CI/release, prod config), report `status: needs-review` —
    the drain dispatches an independent reviewer/security-reviewer pass; never
    self-certify.
+
+## Before you hand back (every class)
+
+The reviewer holds your change to a standard. It is written here so you meet it
+before review, not learn it from a fix round. Your completion report's
+`self_review` field (`handoff.md` § Specialist → drain) records this pass, and
+`scripts/drain/check-completion-report.sh` refuses a report that has none, or
+that leaves a test file or a hook git lists as changed without its entry.
+Process step (orchestrator-checked): the drain runs that script on your
+hand-back and re-dispatches a refused round (SKILL.md § 2c); nothing forces it
+to. Self-review is not review: the independent pass still runs.
+
+- **The reviewer's checklist.** Run `home/agents/reviewer.md` § Review Checklist
+  on your own diff. It is not copied here, so there is one source.
+- **The annotation audit.** For every `@verifies` tag your change adds, or whose
+  test body it changes, give the verdict the audit gives
+  (`home/skills/drain/SKILL.md` § 2e step 4): GENUINE if its assertions
+  demonstrate the tagged Requirement's scenario, WEAK if they only support it,
+  FORGED if they do not demonstrate it. Do not hand back a FORGED tag: fix the
+  test or remove the tag. List each tag as a `tag` entry with its verdict. The
+  script checks the verdict's shape. That every tag is listed is unenforced:
+  nothing compares `self_review` with the diff (the reviewer's audit lists
+  the diff's tags on its own).
+- **Every new or changed test is shown to fail without the change.** Run
+  `scripts/drain/falsify.sh` with your implementation as `--impl` and the test
+  as `--test`. Exit 0 (`falsified`) is the evidence; exit 3 means the test
+  passes without your change and proves nothing about it. List each test as a
+  `test` entry with the command and its `exit_on_base`. A green run alone is
+  not evidence. Nothing re-runs that command: that it ran is unenforced, so
+  it rests on your report being true.
+- **Every claim a doc or comment makes names the mechanism that enforces it, or
+  says it is unenforced.** "The drain refuses X" names the script, hook or gate
+  section that refuses it. A rule only prose holds says so ("a rule, not yet a
+  check"). List each new claim as a `doc` entry.
+- **Live-fire outranks a fixture pass for an enforcement claim.** A hook's
+  fixture test shows the script denies a crafted input, not that the installed
+  hook fires in a real session. An enforcement claim for a hook is complete
+  only with a live-fire denial: a tool call in a real session, denied by the
+  installed hook, and the real gate-log entry that denial wrote to
+  `~/.claude/gate-log.jsonl`. A fixture pass alone does not make the claim
+  complete. List each changed hook as a `live` entry with that gate-log
+  entry, or with `pending: <why>` (a hook is usually installed only after
+  merge). Paste only the entry's `ts`, `event`, `hook` and `reason`, as one
+  JSON object, never its `project`, `path` or `detail`: those can hold a
+  credential (`docs/security.md` § Gate-decision logging). The script accepts
+  it only as a `deny` of that same hook with a well-formed `ts`; that the line
+  is real is unenforced (nothing opens the log, and the log is not
+  tamper-proof). While it is pending, call the hook "fixture-verified,
+  live-fire pending", not "enforced": nothing ever comes back for a pending
+  live-fire.
 
 ## Feature (new observable behavior)
 
