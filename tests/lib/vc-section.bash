@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # tests/lib/vc-section.bash — AB#926
+# DEFERRED: AB#1108 (R1, R2, R3, R6, weak-pass-control-narrowed, partial-conversion-no-followup)
 #
 # Run ONE named section of scripts/validate-config.sh against a fixture, not
 # the whole linter. The whole linter takes tens of seconds; most sections take
