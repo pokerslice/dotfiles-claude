@@ -34,36 +34,20 @@
 # refusal honest.
 #
 # COST. The whole linter takes tens of seconds, so every test but one runs the
-# section CUT OUT of validate-config.sh (header to its own verdict line) against
-# a copy of the three shared settings files under BATS_TEST_TMPDIR -- the AB#800
-# forge-walk seam (tests/harness/validate-config-forge-walk.bats). Each failure
+# section ALONE (tests/lib/vc-section.bash, AB#926: the linter's preamble and
+# this section, ROOT at the fixture) against a copy of the three shared
+# settings files under BATS_TEST_TMPDIR. Each failure
 # test applies every shape to EACH file in turn and asserts, per shape, the
 # exact FAIL line(s) naming the file and the key, that there is one FAIL per
 # defect, and that the file's ok line is absent. One test runs the whole linter.
 
 REPO_ROOT="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
+load '../lib/vc-section'
 P663_GATE='Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)'
-P663_HEADER="echo \"== ${P663_GATE} ==\""
-P663_END='[ "$p663_fail" -eq 0 ] || fail=1'
 P663_FILES=(home/settings.base.json settings.json settings.example.json)
 SHA=0123456789abcdef0123456789abcdef01234567
 
-setup_file() {
-  local vc="${REPO_ROOT}/scripts/validate-config.sh" seam="${BATS_FILE_TMPDIR}/seam.sh"
-  {
-    printf '%s\n' 'set -uo pipefail' 'fail=0'
-    P663_H="$P663_HEADER" P663_E="$P663_END" \
-      awk '$0 == ENVIRON["P663_H"] { on = 1 } on { print } on && $0 == ENVIRON["P663_E"] { on = 0 }' "$vc"
-    # shellcheck disable=SC2016  # expanded by the seam, not here
-    printf '%s\n' 'echo "verdict: fail=$fail"'
-  } >"$seam"
-  grep -qxF "$P663_HEADER" "$seam" && grep -qxF "$P663_END" "$seam" \
-    && grep -q '^plugin_settings_violations() {$' "$seam" \
-    || { echo "could not cut the AB#663 section out of $vc" >&2; return 1; }
-}
-
 setup() {
-  SEAM="${BATS_FILE_TMPDIR}/seam.sh"
   FX="${BATS_TEST_TMPDIR}/fx"
   ORIG="${BATS_TEST_TMPDIR}/orig"
   mkdir -p "$FX/home" "$ORIG/home"
@@ -86,15 +70,14 @@ mutate() {
   jq "$2" "$ORIG/$1" >"$FX/$1" || { echo "fixture filter failed: $2" >&2; return 1; }
 }
 
-# run_seam [PATH-PREFIX] -- run the cut-out section from the fixture root.
+# run_seam [PATH-PREFIX] -- run the section alone against the fixture root
+# (tests/lib/vc-section.bash); its last output line is its verdict.
 run_seam() {
-  cd "$FX" || return 1
   if [ -n "${1:-}" ]; then
-    PATH="$1:$PATH" run bash "$SEAM"
+    PATH="$1:$PATH" run vc_section "$FX" "$P663_GATE"
   else
-    run bash "$SEAM"
+    run vc_section "$FX" "$P663_GATE"
   fi
-  cd "$BATS_TEST_DIRNAME" || return 1
 }
 
 ok_line() { printf 'ok:   %s carries only allowlisted top-level keys, so no plugin, marketplace or env key, sets syncClaudeAiPlugins and syncClaudeAiSkills to false and adds no directory' "$1"; }

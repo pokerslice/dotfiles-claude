@@ -14,6 +14,7 @@
 #      name before it ever reaches a release run.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 load '../lib/fixture-repo'
+load '../lib/vc-section'
 
 setup() {
   export AZDO_DISABLE_AAD=1
@@ -44,6 +45,15 @@ teardown() {
 # them. The list lives once, in tests/lib/fixture-repo.bash
 # (fixture_repo_build_validate_template, AB#962), shared with
 # governance-profile.bats; a new cross-checked file is added THERE.
+#
+# AB#926: the whole linter takes tens of seconds, so a test that checks one
+# section's verdict runs that section ALONE against the fixture
+# (tests/lib/vc-section.bash: the linter's preamble and the one section, ROOT
+# at the fixture). Three tests still run the whole linter: the README
+# inventory and '#'-in-a-name tests, whose sections read state an earlier
+# section sets (the helper's header lists them), and the broader '.claude/**'
+# test at the end, the control that a section's verdict holds inside a full
+# run on this fixture.
 setup_file() {
   fixture_repo_build_validate_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template"
 }
@@ -62,7 +72,7 @@ setup_v2_fixture() {
   setup_v2_fixture
   for i in $(seq 1 70); do echo "line $i"; done >"$V2_REPO/home/CLAUDE.md"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "home/CLAUDE.md line cap"
 
   [ "$status" -ne 0 ]
   grep -qF "home/CLAUDE.md is" <<<"$output"
@@ -75,7 +85,7 @@ setup_v2_fixture() {
   local base="$V2_REPO/home/settings.base.json"
   jq '. + {"model": "opus"}' "$base" >"$base.tmp" && mv "$base.tmp" "$base"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Shipped settings (home/settings.base.json)"
 
   [ "$status" -ne 0 ]
   grep -qF "contains machine-local key 'model'" <<<"$output"
@@ -89,7 +99,7 @@ setup_v2_fixture() {
   local base="$V2_REPO/home/settings.base.json"
   jq '.permissions.deny += ["Write(//**/.ssh/**)"]' "$base" >"$base.tmp" && mv "$base.tmp" "$base"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Shipped settings (home/settings.base.json)"
 
   [ "$status" -ne 0 ]
   grep -qF "FAIL: home/settings.base.json has dead path-scoped rule Write(//**/.ssh/**) — Claude Code ignores Write(path) in file-path checks; use Edit(//**/.ssh/**) (covers all file-editing tools)" <<<"$output"
@@ -103,7 +113,7 @@ setup_v2_fixture() {
   local ex="$V2_REPO/settings.example.json"
   jq '.permissions.ask += ["MultiEdit(//**/.aws/**)"]' "$ex" >"$ex.tmp" && mv "$ex.tmp" "$ex"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Shipped settings (home/settings.base.json)"
 
   [ "$status" -ne 0 ]
   grep -qF "FAIL: settings.example.json has dead path-scoped rule MultiEdit(//**/.aws/**) — Claude Code ignores MultiEdit(path) in file-path checks; use Edit(//**/.aws/**) (covers all file-editing tools)" <<<"$output"
@@ -120,7 +130,7 @@ setup_v2_fixture() {
   # Non-vacuous: the rule really is in the deny list the validator reads.
   jq -e '.permissions.deny | index("NotebookEdit(edit_mode:delete)")' "$ex" >/dev/null
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Shipped settings (home/settings.base.json)"
 
   grep -qxF "ok:   settings.example.json has no dead path-scoped Write/MultiEdit/NotebookEdit(...) deny/ask rule" <<<"$output"
   if grep -F "edit_mode:delete" <<<"$output" | grep -q '^FAIL'; then
@@ -133,7 +143,7 @@ setup_v2_fixture() {
   setup_v2_fixture
   rm "$V2_REPO/settings.example.json"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Shipped settings (home/settings.base.json)"
 
   [ "$status" -ne 0 ]
   grep -qF "FAIL: settings.example.json not found — cannot verify it carries no dead path-scoped rule" <<<"$output"
@@ -146,7 +156,7 @@ setup_v2_fixture() {
   # check's negative controls must have run in the same pass.
   setup_v2_fixture
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Shipped settings (home/settings.base.json)"
 
   local f
   for f in home/settings.base.json settings.json settings.example.json; do
@@ -165,7 +175,7 @@ setup_v2_fixture() {
   setup_v2_fixture
   chmod -x "$V2_REPO/home/hooks/guard-default-branch.sh"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Hooks are executable, syntactically valid and shellcheck-clean"
 
   [ "$status" -ne 0 ]
   grep -qF "home/hooks/guard-default-branch.sh is not executable" <<<"$output"
@@ -178,7 +188,7 @@ setup_v2_fixture() {
   # finds skills by name/description in the fence, so this ships invisible.
   printf '# new-wi\n\nStart a fresh work item.\n' >"$V2_REPO/home/skills/new-wi/SKILL.md"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Skill frontmatter"
 
   [ "$status" -ne 0 ]
   grep -qF "home/skills/new-wi/SKILL.md missing opening '---' frontmatter fence" <<<"$output"
@@ -605,7 +615,7 @@ EOF
     echo "}"
   } >"$fixture_dir/bad.bats"
 
-  REQ_BATS_DIR="$fixture_dir" run bash scripts/validate-config.sh
+  REQ_BATS_DIR="$fixture_dir" run vc_section "$REPO_ROOT" "Test-name @verifies contract (record-verification.sh parser)"
 
   [ "$status" -ne 0 ]
   grep -qF 'REQ-1(a): a nonconforming name' <<<"$output"
@@ -625,7 +635,7 @@ EOF
     echo "}"
   } >"$fixture_dir/good.bats"
 
-  REQ_BATS_DIR="$fixture_dir" run bash scripts/validate-config.sh
+  REQ_BATS_DIR="$fixture_dir" run vc_section "$REPO_ROOT" "Test-name @verifies contract (record-verification.sh parser)"
 
   [ "$status" -eq 0 ]
 
@@ -644,7 +654,7 @@ EOF
   local dispatch_md="$V2_REPO/home/skills/drain/references/dispatch.md"
   sed -i.bak 's/| feature | implementer, test-writer | Always.*/| feature | ghost-writer, test-writer | Always -- new behavior needs proving tests. |/' "$dispatch_md"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Dispatch tables route only to agents that exist"
 
   [ "$status" -ne 0 ]
   grep -qF "dispatch tables route to 'ghost-writer', which has no file under home/agents/" <<<"$output"
@@ -661,7 +671,7 @@ EOF
   sed -i.bak 's/^| Classification | Agent(s) | Add test-writer? |$/| Classification | Agents | Add test-writer? |/' "$dispatch_md"
   grep -qF '| Classification | Agents |' "$dispatch_md"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Dispatch tables route only to agents that exist"
 
   [ "$status" -ne 0 ]
   grep -qF "has no parsable dispatch table" <<<"$output"
@@ -676,7 +686,7 @@ EOF
   local gate="$V2_REPO/.claude/gate.json"
   jq '.verify_allowlist = "bats"' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Gate configuration (.claude/gate.json)"
 
   [ "$status" -ne 0 ]
   grep -qF "'verify_allowlist' must be a non-empty array of non-empty strings" <<<"$output"
@@ -687,7 +697,7 @@ EOF
   local gate="$V2_REPO/.claude/gate.json"
   jq 'del(.verify_allowlist)' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Gate configuration (.claude/gate.json)"
 
   [ "$status" -eq 0 ]
 }
@@ -700,7 +710,7 @@ EOF
   local gate="$V2_REPO/.claude/gate.json"
   jq '.protected = (.protected - [".claude/gate.json"])' "$gate" >"$gate.tmp" && mv "$gate.tmp" "$gate"
 
-  run bash "$V2_REPO/scripts/validate-config.sh"
+  run vc_section "$V2_REPO" "Gate configuration (.claude/gate.json)"
 
   [ "$status" -ne 0 ]
   grep -qF "declares no pattern covering '.claude/gate.json'" <<<"$output"
