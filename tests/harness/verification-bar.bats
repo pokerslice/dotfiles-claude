@@ -426,6 +426,9 @@ _check_runs() {
 
 @test "AB#962: bats-serial-files prints the one serial list -- existing files, no gate-hooks file -- and neither ci.yml, its shard assigner nor the bar names it anywhere else" {
   local ci="${REPO}/.github/workflows/ci.yml" shard="${REPO}/scripts/ci/shard.sh" f n=0 hits
+  # the greps below swallow a missing file (`|| true`), so it must exist
+  [ -f "$ci" ] || { echo "no $ci"; return 1; }
+  [ -f "$shard" ] || { echo "no $shard"; return 1; }
   run bash "$BAR" bats-serial-files
   echo "$output"
   [ "$status" -eq 0 ]
