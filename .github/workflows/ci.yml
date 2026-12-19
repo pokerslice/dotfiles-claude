@@ -2,6 +2,12 @@ name: ci
 
 # Quality gate for dotfiles-claude. Runs on every PR, and is reused by the release
 # workflow (workflow_call) so a release can never publish without these passing.
+#
+# AB#1097: three jobs. `lint` (shellcheck, config validation, the secret scans)
+# and `bats` (the suites, split across a matrix of runners by measured time)
+# run side by side; `quality`, the one check the protect-main ruleset requires,
+# needs both and is green only when every job it needs succeeded.
+# tests/harness/ci-shard.bats pins that wiring.
 on:
   pull_request:
   workflow_call:
@@ -10,11 +16,11 @@ permissions:
   contents: read
 
 jobs:
-  quality:
+  lint:
     # pinned: ubuntu-latest → 26.04 ships uutils coreutils (mkdir swallows EEXIST); DEFERRED: AB#778
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0   # full history so gitleaks can scan past commits
 
@@ -22,9 +28,10 @@ jobs:
       # it. AB#774 was first misdiagnosed as bash 5.3 from the runner
       # provisioner's version rather than the image's; the real cause was
       # ubuntu-26.04's uutils mkdir. Diagnostic only -- every probe is guarded
-      # so it can never fail the job. The bats that runs the suites is printed
-      # by "Toolchain fingerprint (pinned bats)" once it is installed. Order and
-      # behaviour are pinned by tests/harness/ci-runner-pin.bats.
+      # so it can never fail the job. The `bats` job runs the same block, and
+      # prints the bats that runs the suites in "Toolchain fingerprint (pinned
+      # bats)" once it is installed. Order, behaviour and the two copies being
+      # identical are pinned by tests/harness/ci-runner-pin.bats.
       - name: Toolchain fingerprint
         run: |
           grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release || true
@@ -37,7 +44,8 @@ jobs:
       # the local verification bar lint with the SAME tool. The runner image's
       # bundled shellcheck is unpinned and drifts; AB#627 shipped local-green/
       # CI-red purely from that version skew. The pinned version is read back
-      # out of lint-shell.sh so there is exactly one place to bump it.
+      # out of lint-shell.sh so there is exactly one place to bump it. The
+      # `bats` job runs the same block (suites call shellcheck too).
       - name: Install pinned ShellCheck
         run: |
           scv="$(sed -n 's/^SHELLCHECK_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
@@ -54,6 +62,60 @@ jobs:
 
       - name: Validate config & agents
         run: bash scripts/validate-config.sh
+
+      - name: Secret scan (gitleaks, history)
+        run: |
+          ver=8.18.4
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" \
+            | tar -xz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
+
+      # AB#523: the history scan above replays committed history only, so it
+      # cannot see anything the local pre-commit hook (scripts/git-hooks/pre-commit)
+      # is the sole line of defense for on a machine where gitleaks isn't
+      # installed or the hook was bypassed. --no-git scans the checked-out
+      # working tree instead, closing that gap for CI's own copy of the repo.
+      - name: Secret scan (gitleaks, working tree)
+        run: /tmp/gitleaks detect --no-git --source . --config .gitleaks.toml --redact --no-banner
+
+  # AB#1097: the bats suites, split across the matrix's runners. Each runner
+  # runs the files scripts/ci/shard.sh assigns to its index: every tracked
+  # .bats file under tests/ goes to exactly one runner, packed by the measured
+  # time in tests/bar-timing.tsv, and the serial-sensitive files all go to one.
+  # SHARD_INDEX and SHARD_COUNT come from `strategy`, which Actions numbers
+  # itself (0 .. job-total - 1), so an edited matrix changes how many runners
+  # share the files, never which files run.
+  bats:
+    # pinned: ubuntu-latest → 26.04 ships uutils coreutils (mkdir swallows EEXIST); DEFERRED: AB#778
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false   # every shard reports, so one red file does not hide another
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SHARD_INDEX: ${{ strategy.job-index }}
+      SHARD_COUNT: ${{ strategy.job-total }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0   # the same full history the suites ran against in one job
+
+      - name: Toolchain fingerprint
+        run: |
+          grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release || true
+          echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          bash --version | head -1 || true
+          mkdir --version | head -1 || true   # GNU coreutils vs uutils
+          jq --version || true
+
+      - name: Install pinned ShellCheck
+        run: |
+          scv="$(sed -n 's/^SHELLCHECK_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+          test -n "$scv" || { echo "could not read SHELLCHECK_PINNED from scripts/lint-shell.sh" >&2; exit 1; }
+          url="https://github.com/koalaman/shellcheck/releases/download/v${scv}/shellcheck-v${scv}.linux.x86_64.tar.xz"
+          curl -fsSL "$url" | tar -xJf -
+          sudo install "shellcheck-v${scv}/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
 
       # Pin bats to BATS_PINNED / BATS_PINNED_SHA in scripts/lint-shell.sh
       # (AB#661), read back with the same sed the local verification bar uses,
@@ -103,44 +165,13 @@ jobs:
       - name: Install GNU parallel (for bats --jobs)
         run: sudo apt-get update && sudo apt-get install -y parallel
 
-      # AB#540: --jobs parallelizes ACROSS files by default (the real win here,
-      # per-file fixture templates); --no-parallelize-within-files keeps it
-      # from also fanning out tests INSIDE a single file, which the shared-
-      # state audit found unsafe for tests/harness/install.bats (roughly a
-      # dozen pre-existing tests run install.sh's main() straight against the
-      # real checkout — fine serially, races against each other).
-      #
-      # Shared-state audit summary (full per-file table: commit 9ce7a12's
-      # message, not a separate doc): real-tree WRITERS are serialized —
-      # req-286.bats/req-323.bats get their own step below, install.bats's
-      # intra-file races are contained by --no-parallelize-within-files plus
-      # its own BATS_NO_PARALLELIZE_WITHIN_FILE export. Every other file
-      # writes only under its own BATS_TEST_TMPDIR/mktemp fixture, or only
-      # reads the real tree, so both across- and within-file parallelism are
-      # safe for it once the two writers above are pulled out.
-      #
-      # AB#540 M3 (re-audit for ACROSS-file mode): req-286.bats and
-      # req-323.bats each write throwaway adapter stubs directly into the
-      # REAL scripts/boards/ (e.g. req-286.bats:40/72/105, req-323.bats:
-      # 103/139) and remove them at the end of the same test — safe run
-      # alone or serially against each other, but not concurrently with any
-      # file that reads that same real directory while a stub can transiently
-      # exist there: req-477.bats snapshots real-tree `git status` before/
-      # after install.sh and asserts no diff; req-524.bats:216 globs
-      # `scripts/boards/*.sh`; req-425.bats and req-481.bats both drive
-      # `validate-config.sh` (which walks the real `scripts/boards/`) either
-      # directly or via a real-tree clone. Any of those overlapping in time
-      # with an in-flight stub write/removal is the intermittent
-      # fail-closed-red flake pattern that teaches people to "just re-run
-      # it". Neither adapter-resolution script (record-verification.sh's
-      # REPO_ROOT, port.sh's BOARD_PORT_DIR) accepts a search-path override
-      # without editing scripts/boards/ logic, which is out of scope here —
-      # so req-286.bats/req-323.bats run in their own SERIAL step, excluded
-      # from the parallel bulk run below. GitHub Actions steps execute one at
-      # a time, so this fully removes the overlap; every other file audited
-      # in this round writes only under its own BATS_TEST_TMPDIR/mktemp
-      # fixture and is safe under both across- and within-file parallelism
-      # once req-286/req-323 are pulled out.
+      # Fails unless the SHARD_COUNT shards, listed exactly as the two steps
+      # below list them, run every tracked .bats file under tests/ exactly once
+      # with the serial-sensitive files in one shard; prints each shard's
+      # estimated seconds. Cheap, so every shard runs it.
+      - name: Shard check (every tracked .bats file in exactly one shard)
+        run: bash scripts/ci/shard.sh --check --of "$SHARD_COUNT"
+
       # Serial-sensitive files run first, uncontended, OUT of the --jobs pool:
       # req-286/req-323 write into the REAL scripts/boards/ (real-tree writers) and
       # port-conformance.bats's REQ-509 claim-race test needs its two backgrounded
@@ -148,39 +179,58 @@ jobs:
       # race window into a false pass). gate-hooks-req-710-timing.bats runs in the
       # pool: its REQ-710 bounds are on the hook's CPU time, which parallel load
       # does not change (AB#881; its old wall-clock bounds flaked there, AB#785).
-      # The list is NOT kept here: both bats steps read it from the drain's bar
+      # The list is NOT kept here: shard.sh reads it from the drain's bar
       # (verification-bar.sh bats-serial-files, _VBAR_SERIAL_FILES), so the bar
-      # and CI cannot disagree on it. tests/harness/verification-bar.bats runs
-      # these two steps against every .bats file under tests/ (AB#962).
+      # and CI cannot disagree on it, and puts all of it in ONE shard; the other
+      # shards' serial step runs nothing. GitHub Actions steps execute one at a
+      # time, so the serial files never overlap that shard's pool.
+      # tests/harness/verification-bar.bats runs these two steps for every shard
+      # against every .bats file under tests/ (AB#962, AB#1097).
       - name: BATS serial-sensitive files (verification-bar.sh bats-serial-files)
         run: |
-          serial="$(bash scripts/drain/verification-bar.sh bats-serial-files)"
-          [ -n "$serial" ] || { echo "verification-bar.sh bats-serial-files printed nothing" >&2; exit 1; }
+          files="$(bash scripts/ci/shard.sh --index "$SHARD_INDEX" --of "$SHARD_COUNT" --part serial)"
+          if [ -z "$files" ]; then
+            echo "shard $SHARD_INDEX of $SHARD_COUNT holds no serial-sensitive file"
+            exit 0
+          fi
           # shellcheck disable=SC2086
-          bats $serial
+          bats $files
 
-      # One --jobs pool over requirements + harness minus the serial files: the
-      # harness long-pole overlaps the requirements phase. The same find and the
-      # same list as the drain's verification-bar.sh pool.
+      # AB#540: --jobs parallelizes ACROSS files (per-file fixture templates);
+      # --no-parallelize-within-files keeps it from also fanning out tests
+      # INSIDE a single file, which the shared-state audit (commit 9ce7a12's
+      # message) found unsafe for tests/harness/install.bats: roughly a dozen of
+      # its tests run install.sh's main() straight against the real checkout.
+      # Every other pooled file writes only under its own BATS_TEST_TMPDIR or
+      # mktemp fixture, or only reads the real tree. The shard's pool is the
+      # same --jobs pool the drain's verification-bar.sh runs, over this
+      # shard's files.
       - name: BATS requirements + harness minus the serial-sensitive files (single --jobs pool)
         run: |
-          serial="$(bash scripts/drain/verification-bar.sh bats-serial-files)"
-          [ -n "$serial" ] || { echo "verification-bar.sh bats-serial-files printed nothing" >&2; exit 1; }
-          files=$(find tests/requirements tests/harness -name '*.bats' | sort | grep -vxF "$serial")
+          files="$(bash scripts/ci/shard.sh --index "$SHARD_INDEX" --of "$SHARD_COUNT" --part pool)"
+          if [ -z "$files" ]; then
+            echo "shard $SHARD_INDEX of $SHARD_COUNT holds no pool file"
+            exit 0
+          fi
           # shellcheck disable=SC2086
           bats --jobs "$(nproc)" --no-parallelize-within-files $files
 
-      - name: Secret scan (gitleaks, history)
-        run: |
-          ver=8.18.4
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" \
-            | tar -xz -C /tmp gitleaks
-          /tmp/gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
+  # The one check the protect-main ruleset requires. It needs every other job
+  # and runs even when one failed or was cancelled (`if: always()`), so a red
+  # or skipped job turns it red instead of leaving it skipped: shard.sh --needs
+  # passes only when every needed result is exactly `success`.
+  # tests/harness/ci-shard.bats checks that `needs` names every other job.
+  quality:
+    needs: [lint, bats]
+    if: always()
+    # pinned: ubuntu-latest → 26.04 ships uutils coreutils (mkdir swallows EEXIST); DEFERRED: AB#778
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # AB#523: the history scan above replays committed history only, so it
-      # cannot see anything the local pre-commit hook (scripts/git-hooks/pre-commit)
-      # is the sole line of defense for on a machine where gitleaks isn't
-      # installed or the hook was bypassed. --no-git scans the checked-out
-      # working tree instead, closing that gap for CI's own copy of the repo.
-      - name: Secret scan (gitleaks, working tree)
-        run: /tmp/gitleaks detect --no-git --source . --config .gitleaks.toml --redact --no-banner
+      - name: Every needed job succeeded
+        env:
+          NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          # shellcheck disable=SC2086
+          bash scripts/ci/shard.sh --needs $NEEDS_RESULTS
