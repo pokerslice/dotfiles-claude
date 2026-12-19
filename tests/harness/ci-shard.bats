@@ -9,8 +9,11 @@
 # `verification-bar.sh bats-serial-files`) all in one shard. `shard.sh --needs`
 # is the `quality` job's verdict over its needed jobs' results. These tests run
 # shard.sh against throwaway git repos (fixtures) and against this tree, run
-# the real `quality` step against fixtures of `needs` results, and parse ci.yml
-# (ruby's YAML, as ci-runner-pin.bats does) for the wiring those rely on.
+# the real `quality` step against fixtures of `needs` results, and run
+# `shard.sh --wiring` (ruby's YAML, as ci-runner-pin.bats does) on ci.yml and on
+# mutated copies of it for the wiring those rely on. ci.yml's `lint` and
+# `quality` jobs run that same --wiring, so the wiring is also checked outside
+# the `bats` shards.
 # tests/harness/verification-bar.bats runs ci.yml's two bats steps once per
 # shard and checks that together they run every .bats file exactly once.
 
@@ -86,8 +89,8 @@ _mutated() {
   echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"shard 3/4:"*"est"* ]]
-  # the same, read independently of --check
-  want="$(git -C "$REPO" ls-files tests | grep '\.bats$' | LC_ALL=C sort)"
+  # the same, read independently of --check and of git
+  want="$(cd "$REPO" && find tests -name '*.bats' | LC_ALL=C sort)"
   serial="$(bash "${REPO}/scripts/drain/verification-bar.sh" bats-serial-files)"
   got=""
   for i in 0 1 2 3; do
@@ -200,6 +203,52 @@ _mutated() {
   [[ "$output" == *"FAIL: 3 shards hold the serial-sensitive files, want exactly 1"* ]]
 }
 
+@test "AB#1097: --check holds the shards to find's .bats files, not to the tracked listing it splits -- a file that listing drops, or one git does not track, is red" {
+  local nl=$'\n'
+  _fixture "tests/s.bats" tests/s.bats tests/a.bats tests/b.bats tests/c.bats
+  _table "1 1 tests/s.bats" "3 1 tests/a.bats" "2 1 tests/b.bats" "1 1 tests/c.bats"
+  run bash "$FX/scripts/ci/shard.sh" --check --of 2
+  echo "$output"
+  [ "$status" -eq 0 ]
+  # the tracked listing loses b: every shard and the listing agree, find does not
+  _mutated "s#/\\\\[.]bats[$]/' | LC_ALL=C sort#/[.]bats\$/ \\&\\& !/b[.]bats/' | LC_ALL=C sort#"
+  run bash "$FX/scripts/ci/shard.sh" --check --of 2
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"never run:${nl}tests/b.bats${nl}run twice:${nl}not a"* ]]
+  # a .bats file on disk that git does not track runs in no shard
+  cp "$SHARD" "$FX/scripts/ci/shard.sh"
+  : >"$FX/tests/stray.bats"
+  run bash "$FX/scripts/ci/shard.sh" --check --of 2
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"never run:${nl}tests/stray.bats${nl}run twice:"* ]]
+}
+
+@test "AB#1097: a tracked .bats path holding anything outside [A-Za-z0-9._/-] is refused (65), never dropped or globbed -- a quote, a backslash, a tab, a newline, a glob character, a space, a non-ASCII letter" {
+  local name
+  for name in 'q"x.bats' 'b\x.bats' $'t\tx.bats' $'n\nx.bats' $'x.bats\n' '[a].bats' 'a*.bats' 'a b.bats' $'\xc3\xa9.bats'; do
+    _fixture "tests/s.bats" tests/s.bats tests/a.bats
+    _table "1 1 tests/s.bats" "2 1 tests/a.bats"
+    : >"$FX/tests/$name"
+    git -C "$FX" add -A
+    run bash "$FX/scripts/ci/shard.sh" --index 0 --of 2
+    echo "$(printf '%q' "$name"): $status: $output"
+    [ "$status" -eq 65 ]
+    [[ "$output" == *"a tracked .bats path holds a character outside [A-Za-z0-9._/-]"* ]]
+    run bash "$FX/scripts/ci/shard.sh" --check --of 2
+    [ "$status" -eq 65 ]
+  done
+  # a tracked file that does not name .bats may hold anything; it is not run
+  _fixture "tests/s.bats" tests/s.bats tests/a.bats
+  _table "1 1 tests/s.bats" "2 1 tests/a.bats"
+  : >"$FX/tests/notes with space.txt"
+  git -C "$FX" add -A
+  run bash "$FX/scripts/ci/shard.sh" --check --of 2
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
 @test "AB#1097: the quality verdict passes only when every needed result is success -- a failed, skipped or cancelled shard, or no result at all, is red" {
   run bash "$SHARD" --needs success success
   echo "$output"
@@ -217,12 +266,13 @@ _mutated() {
   [[ "$output" == *"refusing a vacuous pass"* ]]
 }
 
-# _quality_step — the run: block of ci.yml's quality job's one step that runs.
+# _quality_step — the run: block of ci.yml's quality job's verdict step: its one
+# step whose env carries NEEDS_RESULTS.
 _quality_step() {
   ruby -ryaml -e '
     steps = YAML.safe_load(File.read(ARGV[0]), aliases: true)["jobs"]["quality"]["steps"]
-    runs = steps.select { |s| s.is_a?(Hash) && s.key?("run") }
-    abort("#{runs.size} run steps in jobs.quality, expected 1") unless runs.size == 1
+    runs = steps.select { |s| s.is_a?(Hash) && s.key?("run") && (s["env"] || {}).key?("NEEDS_RESULTS") }
+    abort("#{runs.size} verdict steps in jobs.quality, expected 1") unless runs.size == 1
     print runs[0]["run"]' "$CI_YML"
 }
 
@@ -246,82 +296,144 @@ _quality_step() {
   done
 }
 
-# The wiring the tests above rely on, checked on a parsed ci.yml: `quality`
-# needs every other job, runs always, and feeds the verdict the joined needs
-# results; the bats job is a fail-fast-off matrix of 4 shards whose SHARD_INDEX
-# and SHARD_COUNT are Actions' own strategy numbers, and runs the shard check
-# before its first suite; every action is checkout pinned by full commit sha;
-# the workflow reads contents only and never runs on pull_request_target.
-_wiring_rb() {
-  cat <<'RUBY'
-wf = YAML.safe_load(File.read(ARGV[0]), aliases: true)
-bad = []
-jobs = wf["jobs"]
-others = jobs.keys - ["quality"]
-q = jobs["quality"] || {}
-needs = Array(q["needs"]).sort
-bad << "quality.needs is #{needs.inspect}, want every other job #{others.sort.inspect}" unless needs == others.sort && !others.empty?
-bad << "quality.if is #{q["if"].inspect}, want always()" unless q["if"].to_s.strip == "always()"
-qruns = Array(q["steps"]).select { |s| s.is_a?(Hash) && s.key?("run") }
-qenv = qruns.map { |s| (s["env"] || {})["NEEDS_RESULTS"] }
-bad << "quality's step env NEEDS_RESULTS is #{qenv.inspect}" unless qenv == ["${{ join(needs.*.result, ' ') }}"]
-bad << "quality's step does not run shard.sh --needs $NEEDS_RESULTS" unless qruns.size == 1 && qruns[0]["run"].lines.map(&:strip).include?("bash scripts/ci/shard.sh --needs $NEEDS_RESULTS")
-b = jobs["bats"] || {}
-st = b["strategy"] || {}
-bad << "bats.strategy.fail-fast is #{st["fail-fast"].inspect}, want false" unless st["fail-fast"] == false
-m = st["matrix"]
-bad << "bats.strategy.matrix is #{m.inspect}, want shard: [0, 1, 2, 3]" unless m == { "shard" => [0, 1, 2, 3] }
-env = b["env"] || {}
-bad << "bats.env.SHARD_INDEX is #{env["SHARD_INDEX"].inspect}" unless env["SHARD_INDEX"] == "${{ strategy.job-index }}"
-bad << "bats.env.SHARD_COUNT is #{env["SHARD_COUNT"].inspect}" unless env["SHARD_COUNT"] == "${{ strategy.job-total }}"
-steps = Array(b["steps"])
-chk = steps.index { |s| s.is_a?(Hash) && s["run"].to_s.strip == 'bash scripts/ci/shard.sh --check --of "$SHARD_COUNT"' }
-suite = steps.index { |s| s.is_a?(Hash) && s["run"].to_s.lines.any? { |l| l =~ /\A\s*bats\s+(?!--version)/ } }
-bad << "bats runs no shard check before its first suite (check #{chk.inspect}, suite #{suite.inspect})" unless chk && suite && chk < suite
-jobs.each do |id, j|
-  Array(j["steps"]).each do |s|
-    next unless s.is_a?(Hash) && s.key?("uses")
-    bad << "jobs.#{id} uses #{s["uses"]}, want actions/checkout pinned by full sha" unless s["uses"] =~ /\Aactions\/checkout@[0-9a-f]{40}\z/
-  end
-  bad << "jobs.#{id} sets its own permissions" if j.key?("permissions")
-end
-bad << "permissions is #{wf["permissions"].inspect}, want contents: read" unless wf["permissions"] == { "contents" => "read" }
-on = wf["on"] || wf[true]
-bad << "runs on pull_request_target" if on.is_a?(Hash) && on.key?("pull_request_target")
-puts bad
-exit(bad.empty? ? 0 : 1)
-RUBY
-}
+# The wiring the tests above rely on is checked by `shard.sh --wiring`, which
+# ci.yml's `lint` job (it needs nothing) and `quality` itself run as well: a
+# check that ran only here, inside a `bats` shard, could be the very failure
+# that a broken wiring stops `quality` from reading. See shard.sh's _wiring_rb
+# for what it checks; the tests below run it on ci.yml and on mutated copies.
+_wiring() { bash "$SHARD" --wiring "$1"; }
 
-_wiring() { ruby -ryaml -e "$(_wiring_rb)" "$1"; }
-
-@test "AB#1097: ci.yml wires quality to need every other job, always, on the joined results; 4 fail-fast-off shards on Actions' own index; checkout pinned by sha; contents: read" {
+@test "AB#1097: ci.yml is wired: quality needs every other job, always, runs the wiring check and the verdict; lint runs the wiring check and needs nothing; 4 fail-fast-off shards; nothing skips or softens a job" {
   run _wiring "$CI_YML"
   echo "$output"
   [ "$status" -eq 0 ]
-  [ -z "$output" ]
+  [ "$output" = "ok:   $CI_YML is wired; --needs passes only all-success" ]
+  # with no argument it checks this tree's ci.yml, as the lint and quality steps call it
+  run bash "$SHARD" --wiring
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+# _red_wiring <sed-expr> <expected line> — ci.yml with one line edited is red,
+# for the expected reason.
+_red_wiring() {
+  local w="${BATS_TEST_TMPDIR}/ci.yml"
+  sed "$1" "$CI_YML" >"$w"
+  ! cmp -s "$CI_YML" "$w" || { echo "mutation did not apply: $1"; return 1; }
+  run _wiring "$w"
+  echo "$output"
+  [ "$status" -eq 1 ] || { echo "NOT RED: $1"; return 1; }
+  [[ "$output" == *"$2"* ]] || { echo "red, but not for: $2"; return 1; }
+}
+
+# _red_wiring_rb <ruby statement on wf> <expected line> — ci.yml, parsed, edited
+# by the statement and written back as YAML, is red for the expected reason.
+# The same round trip with no edit must stay green, so only the edit is judged.
+_red_wiring_rb() {
+  local w="${BATS_TEST_TMPDIR}/ci-rb.yml"
+  ruby -ryaml -e '
+    wf = YAML.safe_load(File.read(ARGV[0]), aliases: true)
+    before = wf.to_yaml
+    eval(ARGV[2]) unless ARGV[2].empty?
+    abort("mutation did not apply: #{ARGV[2]}") if !ARGV[2].empty? && wf.to_yaml == before
+    File.write(ARGV[1], wf.to_yaml)' "$CI_YML" "$w" "$1" || return 1
+  run _wiring "$w"
+  echo "$output"
+  if [ -z "$1" ]; then
+    [ "$status" -eq 0 ] || { echo "the unedited round trip is red"; return 1; }
+    return 0
+  fi
+  [ "$status" -eq 1 ] || { echo "NOT RED: $1"; return 1; }
+  [[ "$output" == *"$2"* ]] || { echo "red, but not for: $2"; return 1; }
 }
 
 @test "AB#1097: the wiring check has teeth -- a quality that skips a job's result, may itself be skipped, or a shard count from the matrix value, fail-fast, an unpinned checkout or no shard check is red" {
-  local w="${BATS_TEST_TMPDIR}/ci.yml"
-  _red_wiring() {
-    sed "$1" "$CI_YML" >"$w"
-    ! cmp -s "$CI_YML" "$w" || { echo "mutation did not apply: $1"; return 1; }
-    run _wiring "$w"
-    echo "$output"
-    [ "$status" -eq 1 ] || { echo "NOT RED: $1"; return 1; }
-    [[ "$output" == *"$2"* ]] || { echo "red, but not for: $2"; return 1; }
-  }
   _red_wiring 's#^    needs: \[lint, bats\]$#    needs: [lint]#' "quality.needs is"
   _red_wiring 's#^    if: always()$#    if: success()#' "quality.if is"
   _red_wiring 's#^    if: always()$#    if: ${{ !cancelled() }}#' "quality.if is"
-  _red_wiring "s#join(needs.\*.result, ' ')#join(needs.lint.result, ' ')#" "NEEDS_RESULTS is"
+  _red_wiring "s#join(needs.\*.result, ' ')#join(needs.lint.result, ' ')#" "quality's step env is"
   _red_wiring 's#^      fail-fast: false .*#      fail-fast: true#' "fail-fast is true"
   _red_wiring 's#^      SHARD_INDEX: .*#      SHARD_INDEX: ${{ matrix.shard }}#' "bats.env.SHARD_INDEX is"
   _red_wiring 's#^      SHARD_COUNT: .*#      SHARD_COUNT: 4#' "bats.env.SHARD_COUNT is"
   _red_wiring 's#^        shard: \[0, 1, 2, 3\]$#        shard: [0, 1, 2]#' "bats.strategy.matrix is"
   _red_wiring 's#actions/checkout@[0-9a-f]\{40\}#actions/checkout@v4#' "uses actions/checkout@v4"
   _red_wiring 's#bash scripts/ci/shard.sh --check --of "\$SHARD_COUNT"#true#' "runs no shard check"
+}
+
+@test "AB#1097: the wiring check refuses what would skip or soften a job quality reads -- continue-on-error, a non-quality if or needs, a step if or shell, defaults, a lint or quality without the check, a weakened verdict, an edited suite step" {
+  local pool='wf["jobs"]["bats"]["steps"].find { |s| s["name"].to_s.start_with?("BATS requirements") }'
+  local verdict='wf["jobs"]["quality"]["steps"].find { |s| s["name"] == "Every needed job succeeded" }'
+  local w_lint='wf["jobs"]["lint"]["steps"].reject! { |s| s["run"].to_s.strip == "bash scripts/ci/shard.sh --wiring" }'
+  local w_q='wf["jobs"]["quality"]["steps"].reject! { |s| s["run"].to_s.strip == "bash scripts/ci/shard.sh --wiring" }'
+  _red_wiring_rb '' ''
+  _red_wiring_rb 'wf["jobs"]["bats"]["continue-on-error"] = true' "jobs.bats.continue-on-error is true"
+  _red_wiring_rb 'wf["jobs"]["lint"]["continue-on-error"] = "${{ true }}"' "jobs.lint.continue-on-error is"
+  _red_wiring_rb 'wf["jobs"]["quality"]["continue-on-error"] = true' "jobs.quality.continue-on-error is true"
+  _red_wiring_rb "${pool}[\"continue-on-error\"] = true" "sets continue-on-error: true"
+  _red_wiring_rb "${verdict}[\"continue-on-error\"] = true" "(Every needed job succeeded) sets continue-on-error: true"
+  _red_wiring_rb 'wf["jobs"]["lint"]["if"] = "github.event_name == '"'"'push'"'"'"' "jobs.lint.if is"
+  _red_wiring_rb 'wf["jobs"]["bats"]["if"] = "always()"' "jobs.bats.if is"
+  _red_wiring_rb "${pool}[\"if\"] = \"false\"" "sets if: \"false\""
+  _red_wiring_rb "${verdict}[\"if\"] = \"success()\"" "(Every needed job succeeded) sets if:"
+  _red_wiring_rb 'wf["jobs"]["lint"]["needs"] = ["bats"]' "jobs.lint.needs is"
+  _red_wiring_rb 'wf["jobs"]["bats"]["needs"] = "lint"' "jobs.bats.needs is"
+  _red_wiring_rb "${pool}[\"shell\"] = \"bash {0} || true\"" "sets shell:"
+  _red_wiring_rb 'wf["defaults"] = { "run" => { "shell" => "bash {0} || true" } }' "workflow sets defaults"
+  _red_wiring_rb 'wf["jobs"]["bats"]["defaults"] = { "run" => { "shell" => "bash {0} || true" } }' "jobs.bats sets defaults"
+  _red_wiring_rb "$w_lint" "jobs.lint does not run \`bash scripts/ci/shard.sh --wiring\`"
+  _red_wiring_rb "$w_q" "quality's run steps are"
+  _red_wiring_rb "${verdict}[\"run\"] = \"bash scripts/ci/shard.sh --needs success\\n\"" "quality's run steps are"
+  _red_wiring_rb "${verdict}[\"env\"][\"EXTRA\"] = \"x\"" "quality's step env is"
+  _red_wiring_rb "${pool}[\"run\"] = ${pool}[\"run\"].sub(\" --no-parallelize-within-files\", \"\")" "suite steps are not exactly"
+  _red_wiring_rb 'wf["jobs"]["bats"]["steps"].find { |s| s["name"].to_s.start_with?("BATS serial") }["run"] += "true\n"' "suite steps are not exactly"
+  _red_wiring_rb 'wf["jobs"]["bats"]["steps"] << { "name" => "x", "run" => "bats tests/harness/ci-shard.bats\n" }' "suite steps are not exactly"
+}
+
+@test "AB#1097: --wiring also proves the verdict -- a --needs that passes a skipped, failed or missing result is red there, before quality trusts it" {
+  _fixture "tests/s.bats" tests/s.bats
+  run bash "$FX/scripts/ci/shard.sh" --wiring "$CI_YML"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  # a skipped need passes
+  _mutated 's#if \[ "\$r" = success \]; then#if [ "$r" = success ] || [ "$r" = skipped ]; then#'
+  run bash "$FX/scripts/ci/shard.sh" --wiring "$CI_YML"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--needs is green on: success skipped"* ]]
+  # every verdict passes
+  _mutated 's#^  return "\$bad"$#  return 0#'
+  run bash "$FX/scripts/ci/shard.sh" --wiring "$CI_YML"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--needs is green on: failure success"* ]]
+  # no result at all passes
+  _mutated 's#^    return 1$#    return 0#'
+  run bash "$FX/scripts/ci/shard.sh" --wiring "$CI_YML"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--needs is green on no result"* ]]
+  # main's --needs branch ignores the verdict
+  _mutated 's#^    _needs "\$@"$#    _needs "$@" || true#'
+  run bash "$FX/scripts/ci/shard.sh" --wiring "$CI_YML"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--needs is green on: success failure"* ]]
+}
+
+@test "AB#1097: --wiring fails closed (65) with no ruby or no ci.yml, and refuses extra arguments (64)" {
+  local bin="${BATS_TEST_TMPDIR}/noruby"
+  mkdir -p "$bin"
+  ln -s "$(command -v dirname)" "$bin/dirname"
+  run env PATH="$bin" "$BASH" "$SHARD" --wiring "$CI_YML"
+  echo "$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"ruby is required"* ]]
+  run bash "$SHARD" --wiring "${BATS_TEST_TMPDIR}/absent.yml"
+  echo "$output"
+  [ "$status" -eq 65 ]
+  [[ "$output" == *"no ci.yml at"* ]]
+  run bash "$SHARD" --wiring "$CI_YML" extra
+  [ "$status" -eq 64 ]
 }
 
 @test "AB#1097: bad input is refused -- usage (64) for a missing or out-of-range argument, bad data (65) for a malformed or repeated row, an untracked serial file, a path with a space, or no .bats file" {
@@ -370,7 +482,7 @@ _wiring() { ruby -ryaml -e "$(_wiring_rb)" "$1"; }
   run bash "$sh" --index 0 --of 2
   echo "$output"
   [ "$status" -eq 65 ]
-  [[ "$output" == *"holds whitespace"* ]]
+  [[ "$output" == *"holds a character outside [A-Za-z0-9._/-]"* ]]
   # no tracked .bats file at all
   _fixture "tests/s.bats" tests/notes.txt
   run bash "$FX/scripts/ci/shard.sh" --check --of 2

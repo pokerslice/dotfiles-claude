@@ -3,11 +3,14 @@ name: ci
 # Quality gate for dotfiles-claude. Runs on every PR, and is reused by the release
 # workflow (workflow_call) so a release can never publish without these passing.
 #
-# AB#1097: three jobs. `lint` (shellcheck, config validation, the secret scans)
-# and `bats` (the suites, split across a matrix of runners by measured time)
-# run side by side; `quality`, the one check the protect-main ruleset requires,
-# needs both and is green only when every job it needs succeeded.
-# tests/harness/ci-shard.bats pins that wiring.
+# AB#1097: three jobs. `lint` (the wiring check, shellcheck, config validation,
+# the secret scans) and `bats` (the suites, split across a matrix of runners by
+# measured time) run side by side; `quality`, the one check the protect-main
+# ruleset requires, needs both and is green only when every job it needs
+# succeeded. `bash scripts/ci/shard.sh --wiring` checks that wiring. It runs in
+# `lint` and in `quality`, not only inside a `bats` shard (where
+# tests/harness/ci-shard.bats runs it too): a `bats` shard is one of the jobs
+# whose result that wiring decides whether `quality` reads.
 on:
   pull_request:
   workflow_call:
@@ -40,12 +43,22 @@ jobs:
           mkdir --version | head -1 || true   # GNU coreutils vs uutils
           jq --version || true
 
+      # The wiring check (scripts/ci/shard.sh, _wiring_rb): quality needs every
+      # other job, always runs and judges every result; no other job has
+      # `needs` or `if:`; nothing has continue-on-error, a step `if:`, a
+      # `shell:` or `defaults`; the bats steps run as written. It runs here, in
+      # a job that needs nothing, so breaking that wiring turns lint red, and
+      # quality, which needs lint, red with it.
+      - name: CI wiring (quality reads every job; nothing skips or softens one)
+        run: bash scripts/ci/shard.sh --wiring
+
       # Pin shellcheck to the version scripts/lint-shell.sh declares, so CI and
       # the local verification bar lint with the SAME tool. The runner image's
       # bundled shellcheck is unpinned and drifts; AB#627 shipped local-green/
       # CI-red purely from that version skew. The pinned version is read back
       # out of lint-shell.sh so there is exactly one place to bump it. The
       # `bats` job runs the same block (suites call shellcheck too).
+      # DEFERRED: AB#1109 (S3, unverified-tool-download)
       - name: Install pinned ShellCheck
         run: |
           scv="$(sed -n 's/^SHELLCHECK_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
@@ -218,8 +231,13 @@ jobs:
   # The one check the protect-main ruleset requires. It needs every other job
   # and runs even when one failed or was cancelled (`if: always()`), so a red
   # or skipped job turns it red instead of leaving it skipped: shard.sh --needs
-  # passes only when every needed result is exactly `success`.
-  # tests/harness/ci-shard.bats checks that `needs` names every other job.
+  # passes only when every needed result is exactly `success`. It runs the
+  # wiring check itself first, so a weakened verdict step is red here even
+  # when every job it needs is green.
+  # Residual, unenforced: deleting or narrowing `if: always()` turns lint red,
+  # and a red need then SKIPS quality, which GitHub reads as passing.
+  # Requiring `lint` as well in protect-main would close it; that ruleset is
+  # configured on the forge, not in this tree.
   quality:
     needs: [lint, bats]
     if: always()
@@ -227,6 +245,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: CI wiring (quality reads every job; nothing skips or softens one)
+        run: bash scripts/ci/shard.sh --wiring
 
       - name: Every needed job succeeded
         env:
