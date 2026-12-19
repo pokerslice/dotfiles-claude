@@ -360,7 +360,7 @@ _red_wiring_rb() {
   _red_wiring 's#bash scripts/ci/shard.sh --check --of "\$SHARD_COUNT"#true#' "runs no shard check"
 }
 
-@test "AB#1097: the wiring check refuses what would skip or soften a job quality reads -- continue-on-error, a non-quality if or needs, a step if or shell, defaults, a lint or quality without the check, a weakened verdict, an edited suite step, an env that overrides what a pinned step runs" {
+@test "AB#1097: the wiring check refuses what would skip or soften a job quality reads -- continue-on-error, a non-quality if or needs, a step if or shell, defaults, a lint or quality without the check, a weakened verdict, an edited suite step, an env that overrides what a pinned step runs, a checkout of another tree" {
   local pool='wf["jobs"]["bats"]["steps"].find { |s| s["name"].to_s.start_with?("BATS requirements") }'
   local verdict='wf["jobs"]["quality"]["steps"].find { |s| s["name"] == "Every needed job succeeded" }'
   local w_lint='wf["jobs"]["lint"]["steps"].reject! { |s| s["run"].to_s.strip == "bash scripts/ci/shard.sh --wiring" }'
@@ -395,6 +395,12 @@ _red_wiring_rb() {
   _red_wiring_rb 'wf["jobs"]["lint"]["env"] = { "BASH_ENV" => "x" }' "jobs.lint sets env"
   _red_wiring_rb 'wf["jobs"]["quality"]["env"] = { "NEEDS_RESULTS" => "success" }' "jobs.quality sets env"
   _red_wiring_rb 'wf["env"] = { "BASH_ENV" => "x" }' "workflow sets env"
+  # a checkout of another ref or repository: every pinned step, the wiring
+  # check and verification-bar.bats included, would run on that tree instead
+  _red_wiring_rb 'wf["jobs"]["bats"]["steps"][0]["with"]["ref"] = "main"' "jobs.bats.steps[0] (actions/checkout@"
+  _red_wiring_rb 'wf["jobs"]["lint"]["steps"][0]["with"]["repository"] = "someone/fork"' "jobs.lint.steps[0] (actions/checkout@"
+  _red_wiring_rb 'wf["jobs"]["quality"]["steps"][0]["with"] = { "ref" => "main" }' "jobs.quality.steps[0] (actions/checkout@"
+  _red_wiring_rb "${pool}[\"working-directory\"] = \"tests\"" "sets working-directory: \"tests\""
 }
 
 @test "AB#1097: --wiring also proves the verdict -- a --needs that passes a skipped, failed or missing result is red there, before quality trusts it" {

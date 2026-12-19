@@ -277,8 +277,9 @@ _needs() {
 # - `quality` needs every other job, runs `if: always()`, runs this check and
 #   then the verdict, which reads `join(needs.*.result, ' ')`;
 # - no other job has `needs` or an `if:`, and no job or step anywhere has
-#   `continue-on-error`, a step `if:`, `defaults` or a step `shell:`, so
-#   nothing can skip or soften a job `quality` reads, or a step in it;
+#   `continue-on-error`, a step `if:`, `defaults`, a step `shell:` or a step
+#   `working-directory`, so nothing can skip or soften a job `quality` reads,
+#   or a step in it;
 # - nothing sets `env` but `bats` (exactly SHARD_INDEX and SHARD_COUNT) and
 #   the verdict step (exactly NEEDS_RESULTS): a step `env` would override the
 #   job's shard numbers under the pinned run text (every leg running shard 0
@@ -291,7 +292,9 @@ _needs() {
 #   its first suite, and runs exactly two suite steps, the serial step and the
 #   pool step, each exactly as written below (verification-bar.bats runs them;
 #   this pins them from a job that does not depend on their result);
-# - every action is actions/checkout pinned by full commit sha, no job sets
+# - every action is actions/checkout pinned by full commit sha, with no
+#   `with:` but `fetch-depth: 0` (a `ref:` or `repository:` there would have
+#   every pinned step, this check included, run on another tree), no job sets
 #   its own permissions, the workflow reads contents only and never runs on
 #   pull_request_target.
 _wiring_rb() {
@@ -356,7 +359,7 @@ jobs.each do |id, j|
       bad << "jobs.#{id}.steps[#{i}] is #{s.inspect}, not a step mapping"
       next
     end
-    %w[if continue-on-error shell].each do |k|
+    %w[if continue-on-error shell working-directory].each do |k|
       bad << "jobs.#{id}.steps[#{i}] (#{s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip}) sets #{k}: #{s[k].inspect}" if s.key?(k)
     end
     if s.key?("env") && !(id == "quality" && s["run"] == VERDICT_RUN)
@@ -364,6 +367,9 @@ jobs.each do |id, j|
     end
     if s.key?("uses") && s["uses"] !~ /\Aactions\/checkout@[0-9a-f]{40}\z/
       bad << "jobs.#{id} uses #{s["uses"]}, want actions/checkout pinned by full sha"
+    end
+    if s.key?("with") && s["with"] != { "fetch-depth" => 0 }
+      bad << "jobs.#{id}.steps[#{i}] (#{s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip}) sets with: #{s["with"].inspect}; want none, or only fetch-depth: 0"
     end
   end
 end
