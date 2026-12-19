@@ -274,32 +274,106 @@ _needs() {
 
 # _wiring_rb — the ci.yml wiring check, run as `ruby -ryaml -e "$(_wiring_rb)"
 # <ci.yml>`; prints one line per fault and exits 1 if there is any. It checks:
-# - `quality` needs every other job, runs `if: always()`, runs this check and
-#   then the verdict, which reads `join(needs.*.result, ' ')`;
-# - no other job has `needs` or an `if:`, and no job or step anywhere has
-#   `continue-on-error`, a step `if:`, `defaults`, a step `shell:` or a step
-#   `working-directory`, so nothing can skip or soften a job `quality` reads,
-#   or a step in it;
-# - nothing sets `env` but `bats` (exactly SHARD_INDEX and SHARD_COUNT) and
-#   the verdict step (exactly NEEDS_RESULTS): a step `env` would override the
-#   job's shard numbers under the pinned run text (every leg running shard 0
-#   drops the other shards' files, and verification-bar.bats, which sets the
-#   numbers itself, would not see it), and an `env` elsewhere (BASH_ENV, say)
-#   would change what a pinned step runs;
-# - `lint` runs this check;
-# - `bats` is a fail-fast-off matrix of 4 shards whose SHARD_INDEX and
-#   SHARD_COUNT are Actions' own strategy numbers, runs the shard check before
-#   its first suite, and runs exactly two suite steps, the serial step and the
-#   pool step, each exactly as written below (verification-bar.bats runs them;
-#   this pins them from a job that does not depend on their result);
-# - every action is actions/checkout pinned by full commit sha, with no
-#   `with:` but `fetch-depth: 0` (a `ref:` or `repository:` there would have
-#   every pinned step, this check included, run on another tree), no job sets
-#   its own permissions, the workflow reads contents only and never runs on
-#   pull_request_target.
+# - ci.yml is exactly one YAML document with no duplicate key and no merge key
+#   (`<<`), each of which ruby reads silently (the first document; the last of
+#   two keys; the merged keys), so ruby never checks a different workflow from
+#   the one GitHub reads (what GitHub does with each is not verified here, so
+#   all three are refused);
+# - the workflow sets only name, on, permissions and jobs; it reads contents
+#   only; it triggers on exactly pull_request and workflow_call, with no
+#   filter, type or input on either, whether `on` is a string, a list or a
+#   mapping (so never on pull_request_target);
+# - the jobs are exactly lint, bats and quality, each on runs-on ubuntu-24.04
+#   and setting only its own keys (JOB_KEYS): no job `name` (protect-main
+#   requires the check by that name, so `name: quality` on lint would answer
+#   for quality), no container, no reusable workflow, no permissions;
+# - every job's steps are exactly the steps pinned below (STEPS), in order and
+#   with no key but a step name besides: the one actions/checkout (CHECKOUT,
+#   this check's one copy of its full sha) with no `with:` but
+#   `fetch-depth: 0` (a `ref:` or `repository:` would have every pinned step,
+#   this check included, run on another tree), and run steps whose text is
+#   exactly as written here. So no step can write GITHUB_ENV or GITHUB_PATH
+#   and change what a later pinned step runs (a SHARD_INDEX=0 would have every
+#   leg run shard 0; a BASH_ENV or a stub bats first on PATH would run anything
+#   under the pinned text): only the pinned bats install writes GITHUB_PATH,
+#   putting the bats it verified first. Changing a step in ci.yml means
+#   changing it here too; --wiring names the step that differs;
+# - and, each with its own message: `quality` needs every other job, runs
+#   `if: always()`, runs this check and then the verdict, which reads
+#   `join(needs.*.result, ' ')`; no other job has `needs` or an `if:`; no job
+#   or step has `continue-on-error`, `defaults`, a step `if:`, `shell:` or
+#   `working-directory`; nothing sets `env` but `bats` (exactly SHARD_INDEX and
+#   SHARD_COUNT, Actions' own strategy numbers) and the verdict step (exactly
+#   NEEDS_RESULTS); `lint` runs this check; `bats` is a fail-fast-off matrix of
+#   4 shards with no other strategy key, runs the shard check before its first
+#   suite, and runs exactly the serial step and the pool step
+#   (verification-bar.bats runs them; this pins them from a job that does not
+#   depend on their result).
+# Unenforced: code a pinned step runs from the tree (the suites,
+# verification-bar.sh, lint-shell.sh) can still write GITHUB_ENV or
+# GITHUB_PATH. That code is in the change's diff, not in ci.yml's wiring, and
+# this check does not read it.
 _wiring_rb() {
   cat <<'RUBY'
 WIRING = "bash scripts/ci/shard.sh --wiring"
+CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+RUNNER = "ubuntu-24.04"
+TRIGGERS = %w[pull_request workflow_call]
+JOB_KEYS = {
+  "lint" => %w[runs-on steps],
+  "bats" => %w[runs-on strategy env steps],
+  "quality" => %w[needs if runs-on steps],
+}
+FINGERPRINT_RUN = <<~'EOS'
+  grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release || true
+  echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+  bash --version | head -1 || true
+  mkdir --version | head -1 || true   # GNU coreutils vs uutils
+  jq --version || true
+EOS
+# DEFERRED: AB#1109 (S3, unverified-tool-download)
+SHELLCHECK_RUN = <<~'EOS'
+  scv="$(sed -n 's/^SHELLCHECK_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+  test -n "$scv" || { echo "could not read SHELLCHECK_PINNED from scripts/lint-shell.sh" >&2; exit 1; }
+  url="https://github.com/koalaman/shellcheck/releases/download/v${scv}/shellcheck-v${scv}.linux.x86_64.tar.xz"
+  curl -fsSL "$url" | tar -xJf -
+  sudo install "shellcheck-v${scv}/shellcheck" /usr/local/bin/shellcheck
+  shellcheck --version
+EOS
+GITLEAKS_RUN = <<~'EOS'
+  ver=8.18.4
+  curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" \
+    | tar -xz -C /tmp gitleaks
+  /tmp/gitleaks detect --source . --config .gitleaks.toml --redact --no-banner
+EOS
+GITLEAKS_TREE_RUN = "/tmp/gitleaks detect --no-git --source . --config .gitleaks.toml --redact --no-banner"
+BATS_RUN = <<~'EOS'
+  batsv="$(sed -n 's/^BATS_PINNED="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+  batssha="$(sed -n 's/^BATS_PINNED_SHA="\(.*\)"/\1/p' scripts/lint-shell.sh)"
+  if [ -z "$batsv" ] || [ -z "$batssha" ]; then
+    echo "could not read BATS_PINNED / BATS_PINNED_SHA from scripts/lint-shell.sh" >&2
+    exit 1
+  fi
+  dest="${RUNNER_TEMP}/bats"
+  git clone --depth 1 --branch "v${batsv}" https://github.com/bats-core/bats-core.git "$dest"
+  got="$(git -C "$dest" rev-parse HEAD)"
+  if [ "$got" != "$batssha" ]; then
+    echo "bats-core v${batsv} resolved to ${got}, expected ${batssha} (tag moved?)" >&2
+    exit 1
+  fi
+  have="$("$dest/bin/bats" --version)"
+  if [ "$have" != "Bats ${batsv}" ]; then
+    echo "installed '${have}' != pinned 'Bats ${batsv}'" >&2
+    exit 1
+  fi
+  echo "$dest/bin" >> "$GITHUB_PATH"
+EOS
+BATS_FINGERPRINT_RUN = <<~'EOS'
+  command -v bats || echo "bats: not on PATH"
+  bats --version || echo "bats: --version failed"
+EOS
+PARALLEL_RUN = "sudo apt-get update && sudo apt-get install -y parallel"
+SHARD_CHECK_RUN = 'bash scripts/ci/shard.sh --check --of "$SHARD_COUNT"'
 SERIAL_RUN = <<~'EOS'
   files="$(bash scripts/ci/shard.sh --index "$SHARD_INDEX" --of "$SHARD_COUNT" --part serial)"
   if [ -z "$files" ]; then
@@ -322,30 +396,104 @@ VERDICT_RUN = <<~'EOS'
   # shellcheck disable=SC2086
   bash scripts/ci/shard.sh --needs $NEEDS_RESULTS
 EOS
+VERDICT_ENV = { "NEEDS_RESULTS" => "${{ join(needs.*.result, ' ') }}" }
+STEPS = {
+  "lint" => [
+    { "uses" => CHECKOUT, "with" => { "fetch-depth" => 0 } },
+    { "run" => FINGERPRINT_RUN },
+    { "run" => WIRING },
+    { "run" => SHELLCHECK_RUN },
+    { "run" => "bash scripts/lint-shell.sh" },
+    { "run" => "bash scripts/validate-config.sh" },
+    { "run" => GITLEAKS_RUN },
+    { "run" => GITLEAKS_TREE_RUN },
+  ],
+  "bats" => [
+    { "uses" => CHECKOUT, "with" => { "fetch-depth" => 0 } },
+    { "run" => FINGERPRINT_RUN },
+    { "run" => SHELLCHECK_RUN },
+    { "run" => BATS_RUN },
+    { "run" => BATS_FINGERPRINT_RUN },
+    { "run" => PARALLEL_RUN },
+    { "run" => SHARD_CHECK_RUN },
+    { "run" => SERIAL_RUN },
+    { "run" => POOL_RUN },
+  ],
+  "quality" => [
+    { "uses" => CHECKOUT },
+    { "run" => WIRING },
+    { "env" => VERDICT_ENV, "run" => VERDICT_RUN },
+  ],
+}
+bad = []
 begin
-  wf = YAML.safe_load(File.read(ARGV[0]), aliases: true)
+  src = File.read(ARGV[0])
+  stream = YAML.parse_stream(src)
+  wf = YAML.safe_load(src, aliases: true)
 rescue StandardError => e
   puts "#{ARGV[0]}: not readable YAML: #{e.message.lines.first.to_s.strip}"
   exit 1
 end
+# What ruby would read differently from GitHub: a second document, a key given
+# twice, a merge key. A plain key's identity is its YAML 1.1 value, as ruby
+# reads it (`on` and `true` are one key).
+docs = stream.children
+bad << "#{ARGV[0]} holds #{docs.size} YAML documents, want exactly 1" unless docs.size == 1
+kid = lambda do |k|
+  next [:str, k.value] unless k.plain && k.tag.nil?
+  case k.value
+  when /\A(yes|true|on)\z/i then [:bool, true]
+  when /\A(no|false|off)\z/i then [:bool, false]
+  else [:str, k.value]
+  end
+end
+walk = lambda do |n, path|
+  if n.is_a?(Psych::Nodes::Mapping)
+    seen = {}
+    n.children.each_slice(2) do |k, v|
+      if !k.is_a?(Psych::Nodes::Scalar)
+        bad << "#{path}: a #{k.class.name.split("::").last} key, want a scalar"
+      elsif k.value == "<<"
+        bad << "#{path}: a merge key (<<); write the keys out"
+      else
+        id = kid.call(k)
+        bad << "#{path}: key #{k.value} appears twice" if seen[id]
+        seen[id] = true
+      end
+      walk.call(v, "#{path}.#{k.is_a?(Psych::Nodes::Scalar) ? k.value : "?"}")
+    end
+  elsif n.is_a?(Psych::Nodes::Node) && n.children
+    n.children.each_with_index { |c, i| walk.call(c, "#{path}[#{i}]") }
+  end
+end
+docs.each_with_index { |d, i| walk.call(d.root, "document #{i}") }
 jobs = wf.is_a?(Hash) ? wf["jobs"] : nil
 unless jobs.is_a?(Hash) && !jobs.empty? && jobs.values.all? { |j| j.is_a?(Hash) }
+  puts bad
   puts "jobs is #{jobs.inspect}, want a mapping of job mappings"
   exit 1
 end
-bad = []
+lab = ->(s) { (s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip).to_s }
+top = wf.keys - ["name", "on", true, "permissions", "jobs"]
+bad << "workflow sets #{top.map(&:to_s).join(", ")}; it may set only name, on, permissions and jobs" unless top.empty?
+bad << "jobs are #{jobs.keys.map(&:to_s).sort.join(", ")}; want exactly #{JOB_KEYS.keys.sort.join(", ")}" unless jobs.keys.all? { |k| k.is_a?(String) } && jobs.keys.sort == JOB_KEYS.keys.sort
 others = jobs.keys - ["quality"]
 q = jobs["quality"] || {}
-needs = Array(q["needs"]).sort
-bad << "quality.needs is #{needs.inspect}, want every other job #{others.sort.inspect}" unless needs == others.sort && !others.empty?
+needs = Array(q["needs"]).map(&:to_s).sort
+bad << "quality.needs is #{needs.inspect}, want every other job #{others.map(&:to_s).sort.inspect}" unless needs == others.map(&:to_s).sort && !others.empty?
 bad << "quality.if is #{q["if"].inspect}, want always()" unless q["if"].to_s.strip == "always()"
 qruns = Array(q["steps"]).select { |s| s.is_a?(Hash) && s.key?("run") }
 bad << "quality's run steps are #{qruns.map { |s| s["run"] }.inspect}, want `#{WIRING}` then the verdict" unless qruns.size == 2 && qruns[0]["run"].to_s.strip == WIRING && qruns[1]["run"] == VERDICT_RUN
 qenv = qruns.map { |s| s["env"] }
-bad << "quality's step env is #{qenv.inspect}, want only the verdict's NEEDS_RESULTS" unless qenv == [nil, { "NEEDS_RESULTS" => "${{ join(needs.*.result, ' ') }}" }]
+bad << "quality's step env is #{qenv.inspect}, want only the verdict's NEEDS_RESULTS" unless qenv == [nil, VERDICT_ENV]
 bad << "workflow sets defaults #{wf["defaults"].inspect}" if wf.key?("defaults")
 bad << "workflow sets env #{wf["env"].inspect}; only bats.env and the verdict step may set env" if wf.key?("env")
 jobs.each do |id, j|
+  if JOB_KEYS.key?(id)
+    extra = j.keys - JOB_KEYS[id]
+    bad << "jobs.#{id} sets #{extra.map(&:to_s).join(", ")}; #{id} may set only #{JOB_KEYS[id].join(", ")}" unless extra.empty?
+  end
+  bad << "jobs.#{id}.runs-on is #{j["runs-on"].inspect}, want #{RUNNER}" unless j["runs-on"] == RUNNER
   bad << "jobs.#{id}.continue-on-error is #{j["continue-on-error"].inspect}" if j.key?("continue-on-error")
   bad << "jobs.#{id} sets defaults #{j["defaults"].inspect}" if j.key?("defaults")
   bad << "jobs.#{id} sets its own permissions" if j.key?("permissions")
@@ -360,38 +508,66 @@ jobs.each do |id, j|
       next
     end
     %w[if continue-on-error shell working-directory].each do |k|
-      bad << "jobs.#{id}.steps[#{i}] (#{s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip}) sets #{k}: #{s[k].inspect}" if s.key?(k)
+      bad << "jobs.#{id}.steps[#{i}] (#{lab.call(s)}) sets #{k}: #{s[k].inspect}" if s.key?(k)
     end
     if s.key?("env") && !(id == "quality" && s["run"] == VERDICT_RUN)
-      bad << "jobs.#{id}.steps[#{i}] (#{s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip}) sets env: #{s["env"].inspect}; only bats.env and the verdict step may set env"
+      bad << "jobs.#{id}.steps[#{i}] (#{lab.call(s)}) sets env: #{s["env"].inspect}; only bats.env and the verdict step may set env"
     end
-    if s.key?("uses") && s["uses"] !~ /\Aactions\/checkout@[0-9a-f]{40}\z/
-      bad << "jobs.#{id} uses #{s["uses"]}, want actions/checkout pinned by full sha"
+    if s.key?("uses") && s["uses"] != CHECKOUT
+      bad << "jobs.#{id} uses #{s["uses"]}, want #{CHECKOUT}"
     end
     if s.key?("with") && s["with"] != { "fetch-depth" => 0 }
-      bad << "jobs.#{id}.steps[#{i}] (#{s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip}) sets with: #{s["with"].inspect}; want none, or only fetch-depth: 0"
+      bad << "jobs.#{id}.steps[#{i}] (#{lab.call(s)}) sets with: #{s["with"].inspect}; want none, or only fetch-depth: 0"
     end
+  end
+  want = STEPS[id]
+  next unless want
+  got = j["steps"]
+  unless got.is_a?(Array)
+    bad << "jobs.#{id}.steps is not a list of steps"
+    next
+  end
+  bad << "jobs.#{id} has #{got.size} steps; scripts/ci/shard.sh pins #{want.size}" unless got.size == want.size
+  got.each_with_index do |s, i|
+    next unless s.is_a?(Hash)
+    bad << "jobs.#{id}.steps[#{i}] has a name that is not a string" if s.key?("name") && !s["name"].is_a?(String)
+    next if s.reject { |k, _| k == "name" } == want[i]
+    bad << "jobs.#{id}.steps[#{i}] (#{lab.call(s)}) is not step #{i} of jobs.#{id} as pinned in scripts/ci/shard.sh"
   end
 end
 l = jobs["lint"] || {}
 bad << "jobs.lint does not run `#{WIRING}`" unless Array(l["steps"]).any? { |s| s.is_a?(Hash) && s["run"].to_s.strip == WIRING }
 b = jobs["bats"] || {}
-st = b["strategy"] || {}
+st = b["strategy"].is_a?(Hash) ? b["strategy"] : {}
 bad << "bats.strategy.fail-fast is #{st["fail-fast"].inspect}, want false" unless st["fail-fast"] == false
 m = st["matrix"]
 bad << "bats.strategy.matrix is #{m.inspect}, want shard: [0, 1, 2, 3]" unless m == { "shard" => [0, 1, 2, 3] }
-env = b["env"] || {}
+bad << "bats.strategy sets #{(st.keys - %w[fail-fast matrix]).map(&:to_s).join(", ")}; want only fail-fast and matrix" unless (st.keys - %w[fail-fast matrix]).empty?
+env = b["env"].is_a?(Hash) ? b["env"] : {}
 bad << "bats.env.SHARD_INDEX is #{env["SHARD_INDEX"].inspect}" unless env["SHARD_INDEX"] == "${{ strategy.job-index }}"
 bad << "bats.env.SHARD_COUNT is #{env["SHARD_COUNT"].inspect}" unless env["SHARD_COUNT"] == "${{ strategy.job-total }}"
 bad << "bats.env also sets #{(env.keys - %w[SHARD_INDEX SHARD_COUNT]).inspect}; want only SHARD_INDEX and SHARD_COUNT" unless (env.keys - %w[SHARD_INDEX SHARD_COUNT]).empty?
 steps = Array(b["steps"])
-chk = steps.index { |s| s.is_a?(Hash) && s["run"].to_s.strip == 'bash scripts/ci/shard.sh --check --of "$SHARD_COUNT"' }
+chk = steps.index { |s| s.is_a?(Hash) && s["run"].to_s.strip == SHARD_CHECK_RUN }
 suites = steps.each_index.select { |i| steps[i].is_a?(Hash) && steps[i]["run"].to_s.lines.any? { |l| l =~ /\A\s*bats\s+(?!--version)/ } }
 bad << "bats runs no shard check before its first suite (check #{chk.inspect}, suites #{suites.inspect})" unless chk && !suites.empty? && chk < suites[0]
 bad << "bats' suite steps are not exactly the serial step then the pool step as written in scripts/ci/shard.sh" unless suites.map { |i| steps[i]["run"] } == [SERIAL_RUN, POOL_RUN]
 bad << "permissions is #{wf["permissions"].inspect}, want contents: read" unless wf["permissions"] == { "contents" => "read" }
-on = wf["on"] || wf[true]
-bad << "runs on pull_request_target" if on.is_a?(Hash) && on.key?("pull_request_target")
+onk = wf.keys.select { |k| k == "on" || k == true }
+on = onk.size == 1 ? wf[onk[0]] : nil
+trig = case on
+       when String then [on]
+       when Array then on
+       when Hash then on.keys
+       end
+if onk.size != 1
+  bad << "the workflow has #{onk.size} `on` keys, want 1"
+elsif !trig.is_a?(Array) || !trig.all? { |t| t.is_a?(String) } || trig.sort != TRIGGERS
+  bad << "runs on pull_request_target" if trig.is_a?(Array) && trig.include?("pull_request_target")
+  bad << "on: triggers #{trig.inspect}, want exactly #{TRIGGERS.join(" and ")}"
+elsif on.is_a?(Hash) && !on.values.all?(&:nil?)
+  bad << "on: sets #{on.reject { |_, v| v.nil? }.keys.join(", ")} with a filter, type or input; want #{TRIGGERS.join(" and ")} with none"
+end
 puts bad
 exit(bad.empty? ? 0 : 1)
 RUBY

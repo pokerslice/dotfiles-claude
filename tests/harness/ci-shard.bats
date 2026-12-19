@@ -403,6 +403,70 @@ _red_wiring_rb() {
   _red_wiring_rb "${pool}[\"working-directory\"] = \"tests\"" "sets working-directory: \"tests\""
 }
 
+@test "AB#1097: the wiring check pins every job's steps -- a step that writes GITHUB_ENV or GITHUB_PATH, an edited install, fingerprint or scan, a dropped, moved or extra step, or an extra step key is red" {
+  local bats_install='wf["jobs"]["bats"]["steps"].find { |s| s["name"] == "Install pinned bats" }'
+  # a step writing the job's env file under the pinned shard steps: every leg
+  # would run shard 0, or BASH_ENV would run anything first
+  _red_wiring_rb 'wf["jobs"]["bats"]["steps"].insert(6, { "name" => "x", "run" => %q(echo "SHARD_INDEX=0" >> "$GITHUB_ENV") + "\n" })' "jobs.bats.steps[6] (x) is not step 6 of jobs.bats as pinned in scripts/ci/shard.sh"
+  _red_wiring_rb 'wf["jobs"]["bats"]["steps"].insert(1, { "name" => "x", "run" => %q(echo "BASH_ENV=$PWD/x.sh" >> "$GITHUB_ENV") + "\n" })' "jobs.bats.steps[1] (x) is not step 1 of jobs.bats"
+  _red_wiring_rb 'wf["jobs"]["lint"]["steps"].insert(2, { "run" => %q(echo "BASH_ENV=$PWD/x.sh" >> "$GITHUB_ENV") + "\n" })' "jobs.lint.steps[2] (echo "
+  # a stub bats first on PATH, from the pinned install or from a step of its own
+  _red_wiring_rb "${bats_install}[\"run\"] = ${bats_install}[\"run\"].sub('\"\$dest/bin\"', '\"\$GITHUB_WORKSPACE/stub\"')" "(Install pinned bats) is not step 3 of jobs.bats"
+  _red_wiring_rb 'wf["jobs"]["quality"]["steps"].insert(2, { "run" => %q(echo "$PWD/stub" >> "$GITHUB_PATH") + "\n" })' "jobs.quality.steps[2] (echo "
+  # an edited fingerprint or secret scan
+  _red_wiring_rb 'wf["jobs"]["lint"]["steps"][1]["run"] += %q(echo "X=1" >> "$GITHUB_ENV") + "\n"' "jobs.lint.steps[1] (Toolchain fingerprint) is not step 1 of jobs.lint"
+  _red_wiring_rb 'wf["jobs"]["lint"]["steps"].find { |s| s["name"] == "Secret scan (gitleaks, history)" }["run"].sub!("--redact", "--exit-code 0 --redact")' "(Secret scan (gitleaks, history)) is not step 6 of jobs.lint"
+  # a dropped, moved or extra step, an extra step key
+  _red_wiring_rb 'wf["jobs"]["lint"]["steps"].reject! { |s| s["name"] == "Validate config & agents" }' "jobs.lint has 7 steps; scripts/ci/shard.sh pins 8"
+  _red_wiring_rb 's = wf["jobs"]["bats"]["steps"]; s[5], s[6] = s[6], s[5]' "jobs.bats.steps[5] (Shard check"
+  _red_wiring_rb 'wf["jobs"]["quality"]["steps"] << { "run" => "true" }' "jobs.quality has 4 steps; scripts/ci/shard.sh pins 3"
+  _red_wiring_rb 'wf["jobs"]["bats"]["steps"][1]["id"] = "fp"' "jobs.bats.steps[1] (Toolchain fingerprint) is not step 1 of jobs.bats"
+}
+
+@test "AB#1097: the wiring check allowlists the jobs and their keys -- a job name (another job answering as quality), another job or reusable workflow, a container, another runner, strategy key or checkout sha is red" {
+  _red_wiring_rb 'wf["jobs"]["lint"]["name"] = "quality"' "jobs.lint sets name; lint may set only runs-on, steps"
+  _red_wiring_rb 'wf["jobs"]["quality"]["name"] = "aggregator"' "jobs.quality sets name; quality may set only needs, if, runs-on, steps"
+  _red_wiring_rb 'wf["jobs"]["bats"]["name"] = "bats"' "jobs.bats sets name; bats may set only runs-on, strategy, env, steps"
+  _red_wiring_rb 'wf["jobs"]["quality"]["container"] = "ubuntu:latest"' "jobs.quality sets container;"
+  _red_wiring_rb 'wf["jobs"]["bats"]["services"] = { "db" => { "image" => "postgres" } }' "jobs.bats sets services;"
+  _red_wiring_rb 'wf["jobs"]["lint"]["timeout-minutes"] = 1' "jobs.lint sets timeout-minutes;"
+  _red_wiring_rb 'wf["jobs"]["extra"] = { "uses" => "someorg/somerepo/.github/workflows/x.yml@main", "secrets" => "inherit" }; wf["jobs"]["quality"]["needs"] << "extra"' "jobs are bats, extra, lint, quality; want exactly bats, lint, quality"
+  _red_wiring_rb 'wf["jobs"]["quality"]["runs-on"] = "ubuntu-latest"' "jobs.quality.runs-on is \"ubuntu-latest\", want ubuntu-24.04"
+  _red_wiring_rb 'wf["jobs"]["bats"]["runs-on"] = ["self-hosted"]' "jobs.bats.runs-on is"
+  _red_wiring_rb 'wf["jobs"]["bats"]["strategy"]["max-parallel"] = 1' "bats.strategy sets max-parallel; want only fail-fast and matrix"
+  _red_wiring_rb 'wf["jobs"]["quality"]["steps"][0]["uses"] = "actions/checkout@" + "a" * 40' "jobs.quality uses actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, want actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+  _red_wiring_rb 'wf["concurrency"] = { "group" => "x", "cancel-in-progress" => true }' "workflow sets concurrency; it may set only name, on, permissions and jobs"
+}
+
+@test "AB#1097: the wiring check reads every form of on -- pull_request_target or another trigger as a mapping key, a list or a string, or a filtered trigger, is red; the same two triggers as a list are green" {
+  local w="${BATS_TEST_TMPDIR}/ci.yml" on='(wf["on"] || wf[true])'
+  _red_wiring 's#^  pull_request:$#  pull_request_target:#' "runs on pull_request_target"
+  _red_wiring '/^  pull_request:$/d;/^  workflow_call:$/d;s#^on:$#on: [pull_request, pull_request_target, workflow_call]#' "runs on pull_request_target"
+  _red_wiring '/^  pull_request:$/d;/^  workflow_call:$/d;s#^on:$#on: pull_request_target#' "runs on pull_request_target"
+  _red_wiring '/^  pull_request:$/d;/^  workflow_call:$/d;s#^on:$#on: [pull_request, workflow_call, workflow_dispatch]#' "want exactly pull_request and workflow_call"
+  _red_wiring '/^  pull_request:$/d;/^  workflow_call:$/d;s#^on:$#on: pull_request#' "want exactly pull_request and workflow_call"
+  _red_wiring_rb "${on}[\"pull_request\"] = { \"types\" => [\"closed\"] }" "on: sets pull_request with a filter, type or input"
+  _red_wiring_rb "${on}[\"workflow_call\"] = { \"secrets\" => { \"t\" => { \"required\" => false } } }" "on: sets workflow_call with a filter, type or input"
+  # the two triggers written as a list, in either order, are the same triggers
+  sed '/^  pull_request:$/d;/^  workflow_call:$/d;s#^on:$#on: [workflow_call, pull_request]#' "$CI_YML" >"$w"
+  ! cmp -s "$CI_YML" "$w"
+  run _wiring "$w"
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "AB#1097: the wiring check refuses YAML ruby reads silently -- a second document, a duplicate key (on and true included) or a merge key, each of which ruby reads silently, is red" {
+  local w="${BATS_TEST_TMPDIR}/ci.yml"
+  { cat "$CI_YML"; printf -- '---\non: pull_request_target\n'; } >"$w"
+  run _wiring "$w"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"holds 2 YAML documents, want exactly 1"* ]]
+  _red_wiring '/^  contents: read$/d;s#^permissions:$#permissions: {contents: write, contents: read}#' "document 0.permissions: key contents appears twice"
+  _red_wiring 's#^name: ci$#true: [pull_request_target]#' "key on appears twice"
+  _red_wiring 's#^  contents: read$#  <<: {contents: read}#' "document 0.permissions: a merge key (<<)"
+}
+
 @test "AB#1097: --wiring also proves the verdict -- a --needs that passes a skipped, failed or missing result is red there, before quality trusts it" {
   _fixture "tests/s.bats" tests/s.bats
   run bash "$FX/scripts/ci/shard.sh" --wiring "$CI_YML"

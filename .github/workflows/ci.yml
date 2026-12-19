@@ -48,8 +48,15 @@ jobs:
       # `needs` or `if:`; nothing has continue-on-error, a step `if:`, a
       # `shell:`, a `working-directory` or `defaults`; only bats (its shard
       # numbers) and the verdict step set `env`; no checkout takes a `with:`
-      # but fetch-depth 0, so none checks out another ref or repository; the
-      # bats steps run as written. It runs here, in
+      # but fetch-depth 0, so none checks out another ref or repository. It
+      # also pins this file's shape: one YAML document with no duplicate or
+      # merge key; exactly the triggers pull_request and workflow_call; exactly
+      # the jobs lint, bats and quality, each on ubuntu-24.04 with only its own
+      # keys (no job `name`, so no other job answers as `quality`); and every
+      # job's steps, in order, as shard.sh writes them (the checkout by the
+      # sha below, and each run text exactly), so no added step can write
+      # GITHUB_ENV or GITHUB_PATH under the pinned ones. Changing a step here
+      # means changing it in shard.sh too. It runs here, in
       # a job that needs nothing, so breaking that wiring turns lint red, and
       # quality, which needs lint, red with it.
       - name: CI wiring (quality reads every job; nothing skips or softens one)
