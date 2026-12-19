@@ -360,7 +360,7 @@ _red_wiring_rb() {
   _red_wiring 's#bash scripts/ci/shard.sh --check --of "\$SHARD_COUNT"#true#' "runs no shard check"
 }
 
-@test "AB#1097: the wiring check refuses what would skip or soften a job quality reads -- continue-on-error, a non-quality if or needs, a step if or shell, defaults, a lint or quality without the check, a weakened verdict, an edited suite step" {
+@test "AB#1097: the wiring check refuses what would skip or soften a job quality reads -- continue-on-error, a non-quality if or needs, a step if or shell, defaults, a lint or quality without the check, a weakened verdict, an edited suite step, an env that overrides what a pinned step runs" {
   local pool='wf["jobs"]["bats"]["steps"].find { |s| s["name"].to_s.start_with?("BATS requirements") }'
   local verdict='wf["jobs"]["quality"]["steps"].find { |s| s["name"] == "Every needed job succeeded" }'
   local w_lint='wf["jobs"]["lint"]["steps"].reject! { |s| s["run"].to_s.strip == "bash scripts/ci/shard.sh --wiring" }'
@@ -387,6 +387,14 @@ _red_wiring_rb() {
   _red_wiring_rb "${pool}[\"run\"] = ${pool}[\"run\"].sub(\" --no-parallelize-within-files\", \"\")" "suite steps are not exactly"
   _red_wiring_rb 'wf["jobs"]["bats"]["steps"].find { |s| s["name"].to_s.start_with?("BATS serial") }["run"] += "true\n"' "suite steps are not exactly"
   _red_wiring_rb 'wf["jobs"]["bats"]["steps"] << { "name" => "x", "run" => "bats tests/harness/ci-shard.bats\n" }' "suite steps are not exactly"
+  # an env override under the pinned run text: every leg running shard 0 of 4
+  # drops shards 1-3's files, and verification-bar.bats sets the numbers itself
+  _red_wiring_rb "${pool}[\"env\"] = { \"SHARD_INDEX\" => \"0\", \"SHARD_COUNT\" => \"4\" }" "(BATS requirements + harness minus the serial-sensitive files (single --jobs pool)) sets env:"
+  _red_wiring_rb 'wf["jobs"]["bats"]["steps"].find { |s| s["name"].to_s.start_with?("Shard check") }["env"] = { "SHARD_COUNT" => "1" }' "(Shard check (every tracked .bats file in exactly one shard)) sets env:"
+  _red_wiring_rb 'wf["jobs"]["bats"]["env"]["BASH_ENV"] = "x"' "bats.env also sets [\"BASH_ENV\"]"
+  _red_wiring_rb 'wf["jobs"]["lint"]["env"] = { "BASH_ENV" => "x" }' "jobs.lint sets env"
+  _red_wiring_rb 'wf["jobs"]["quality"]["env"] = { "NEEDS_RESULTS" => "success" }' "jobs.quality sets env"
+  _red_wiring_rb 'wf["env"] = { "BASH_ENV" => "x" }' "workflow sets env"
 }
 
 @test "AB#1097: --wiring also proves the verdict -- a --needs that passes a skipped, failed or missing result is red there, before quality trusts it" {

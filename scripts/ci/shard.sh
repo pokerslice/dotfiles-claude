@@ -279,6 +279,12 @@ _needs() {
 # - no other job has `needs` or an `if:`, and no job or step anywhere has
 #   `continue-on-error`, a step `if:`, `defaults` or a step `shell:`, so
 #   nothing can skip or soften a job `quality` reads, or a step in it;
+# - nothing sets `env` but `bats` (exactly SHARD_INDEX and SHARD_COUNT) and
+#   the verdict step (exactly NEEDS_RESULTS): a step `env` would override the
+#   job's shard numbers under the pinned run text (every leg running shard 0
+#   drops the other shards' files, and verification-bar.bats, which sets the
+#   numbers itself, would not see it), and an `env` elsewhere (BASH_ENV, say)
+#   would change what a pinned step runs;
 # - `lint` runs this check;
 # - `bats` is a fail-fast-off matrix of 4 shards whose SHARD_INDEX and
 #   SHARD_COUNT are Actions' own strategy numbers, runs the shard check before
@@ -335,10 +341,12 @@ bad << "quality's run steps are #{qruns.map { |s| s["run"] }.inspect}, want `#{W
 qenv = qruns.map { |s| s["env"] }
 bad << "quality's step env is #{qenv.inspect}, want only the verdict's NEEDS_RESULTS" unless qenv == [nil, { "NEEDS_RESULTS" => "${{ join(needs.*.result, ' ') }}" }]
 bad << "workflow sets defaults #{wf["defaults"].inspect}" if wf.key?("defaults")
+bad << "workflow sets env #{wf["env"].inspect}; only bats.env and the verdict step may set env" if wf.key?("env")
 jobs.each do |id, j|
   bad << "jobs.#{id}.continue-on-error is #{j["continue-on-error"].inspect}" if j.key?("continue-on-error")
   bad << "jobs.#{id} sets defaults #{j["defaults"].inspect}" if j.key?("defaults")
   bad << "jobs.#{id} sets its own permissions" if j.key?("permissions")
+  bad << "jobs.#{id} sets env #{j["env"].inspect}; only bats.env and the verdict step may set env" if j.key?("env") && id != "bats"
   if id != "quality"
     bad << "jobs.#{id}.if is #{j["if"].inspect}; only quality may carry an if" if j.key?("if")
     bad << "jobs.#{id}.needs is #{j["needs"].inspect}; only quality may need a job" if j.key?("needs")
@@ -350,6 +358,9 @@ jobs.each do |id, j|
     end
     %w[if continue-on-error shell].each do |k|
       bad << "jobs.#{id}.steps[#{i}] (#{s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip}) sets #{k}: #{s[k].inspect}" if s.key?(k)
+    end
+    if s.key?("env") && !(id == "quality" && s["run"] == VERDICT_RUN)
+      bad << "jobs.#{id}.steps[#{i}] (#{s["name"] || s["uses"] || s["run"].to_s.lines.first.to_s.strip}) sets env: #{s["env"].inspect}; only bats.env and the verdict step may set env"
     end
     if s.key?("uses") && s["uses"] !~ /\Aactions\/checkout@[0-9a-f]{40}\z/
       bad << "jobs.#{id} uses #{s["uses"]}, want actions/checkout pinned by full sha"
@@ -366,6 +377,7 @@ bad << "bats.strategy.matrix is #{m.inspect}, want shard: [0, 1, 2, 3]" unless m
 env = b["env"] || {}
 bad << "bats.env.SHARD_INDEX is #{env["SHARD_INDEX"].inspect}" unless env["SHARD_INDEX"] == "${{ strategy.job-index }}"
 bad << "bats.env.SHARD_COUNT is #{env["SHARD_COUNT"].inspect}" unless env["SHARD_COUNT"] == "${{ strategy.job-total }}"
+bad << "bats.env also sets #{(env.keys - %w[SHARD_INDEX SHARD_COUNT]).inspect}; want only SHARD_INDEX and SHARD_COUNT" unless (env.keys - %w[SHARD_INDEX SHARD_COUNT]).empty?
 steps = Array(b["steps"])
 chk = steps.index { |s| s.is_a?(Hash) && s["run"].to_s.strip == 'bash scripts/ci/shard.sh --check --of "$SHARD_COUNT"' }
 suites = steps.each_index.select { |i| steps[i].is_a?(Hash) && steps[i]["run"].to_s.lines.any? { |l| l =~ /\A\s*bats\s+(?!--version)/ } }

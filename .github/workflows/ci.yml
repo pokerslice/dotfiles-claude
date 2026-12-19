@@ -46,7 +46,8 @@ jobs:
       # The wiring check (scripts/ci/shard.sh, _wiring_rb): quality needs every
       # other job, always runs and judges every result; no other job has
       # `needs` or `if:`; nothing has continue-on-error, a step `if:`, a
-      # `shell:` or `defaults`; the bats steps run as written. It runs here, in
+      # `shell:` or `defaults`; only bats (its shard numbers) and the verdict
+      # step set `env`; the bats steps run as written. It runs here, in
       # a job that needs nothing, so breaking that wiring turns lint red, and
       # quality, which needs lint, red with it.
       - name: CI wiring (quality reads every job; nothing skips or softens one)
