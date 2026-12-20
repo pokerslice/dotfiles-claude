@@ -129,21 +129,25 @@ _isolated_bin() {
 # AB#962 — ONE serial list, and both sides run every .bats file exactly once.
 # The serial-sensitive files (real-tree writers req-286/req-323, port-
 # conformance's claim-race test; AB#616) are listed once, in the bar's
-# _VBAR_SERIAL_FILES, and ci.yml reads them through `verification-bar.sh
-# bats-serial-files`. The parity is checked by RUNNING each side, not by parsing
-# its text: the bar end to end and ci.yml's two bats steps, each against a
-# mirror of this repo's tests/ tree with a bats stub that logs its arguments,
-# and each side's runs compared to the full `find tests -name '*.bats'`. So a
-# file dropped by any means (grep -v, -path, a narrowed find root, a shortened
-# serial step), or run in the pool AND the serial step, is red on the side that
-# did it. Each side's two runs are pinned to their exact arguments (the serial
-# list alone; the pool flags, then only .bats paths), and each CI step must fail
-# when its bats does, so a CI step that runs fewer tests than its files, or
-# ignores a bats failure, is red too. The CI steps run in the environment
-# Actions gives them, and may read no variable but their own, so a step that
-# branches on the CI environment is red as well. This replaces the AB#616/AB#793
-# text parsers. AB#881 still holds: the REQ-710 timing file runs in the pool on
-# both sides (its bounds are on CPU time, which pool load does not change).
+# _VBAR_SERIAL_FILES, and ci.yml reads them through scripts/ci/shard.sh, which
+# reads `verification-bar.sh bats-serial-files`. The parity is checked by
+# RUNNING each side, not by parsing its text: the bar end to end, and ci.yml's
+# two bats steps once per shard of its `bats` matrix (AB#1097: SHARD_INDEX and
+# SHARD_COUNT as Actions sets them), each against a mirror of this repo's
+# tests/ tree with a bats stub that logs its arguments, and each side's runs
+# compared to the full `find tests -name '*.bats'`. So a file dropped by any
+# means (grep -v, a narrowed find root, a fixed or miscounted shard, a shortened
+# serial step), or run in a pool AND the serial step, or in two shards, is red
+# on the side that did it. Each side runs the serial list exactly once, alone
+# and in order, and every pool run is pinned to its exact arguments (the pool
+# flags, then only .bats paths); each CI step must fail when its bats does, so
+# a CI step that runs fewer tests than its files, or ignores a bats failure, is
+# red too (a shard with no file for a step may skip bats, and must exit 0). The
+# CI steps run in the environment Actions gives them, and may read no variable
+# but their own, so a step that branches on the CI environment is red as well.
+# This replaces the AB#616/AB#793 text parsers. AB#881 still holds: the REQ-710
+# timing file runs in a pool on both sides (its bounds are on CPU time, which
+# pool load does not change).
 
 # The two ci.yml steps that run the bats suites, by their exact names. A rename
 # makes the extraction below fail loudly, never pass vacuously.
@@ -157,18 +161,24 @@ _all_bats() { (cd "$REPO" && find tests -name '*.bats' | LC_ALL=C sort); }
 
 # _mirror — $TMP/mirror: every path _all_bats prints (as an empty file),
 # passing lint/validate stubs (lint-shell.sh also carries the pin, which the bar
-# reads next to itself), and this repo's bar at scripts/drain/. Echoes its path.
+# reads next to itself), this repo's bar at scripts/drain/, and its CI shard
+# assigner and timing table; all of it in a git index, since the assigner's
+# file set is `git ls-files` (as on CI's checkout). Echoes its path.
 _mirror() {
   local m="$TMP/mirror" f
   rm -rf "$m"
-  mkdir -p "$m/scripts/drain"
+  mkdir -p "$m/scripts/drain" "$m/scripts/ci"
   printf 'BATS_PINNED="%s"\nexit 0\n' "$(_pin)" >"$m/scripts/lint-shell.sh"
   printf '#!/usr/bin/env bash\nexit 0\n' >"$m/scripts/validate-config.sh"
   cp "$BAR" "$m/scripts/drain/verification-bar.sh"
+  cp "${REPO}/scripts/ci/shard.sh" "$m/scripts/ci/shard.sh"
   while IFS= read -r f; do
     mkdir -p "$m/${f%/*}"
     : >"$m/$f"
   done < <(_all_bats)
+  cp "${REPO}/tests/bar-timing.tsv" "$m/tests/bar-timing.tsv"
+  git -C "$m" init -q
+  git -C "$m" add -A
   printf '%s' "$m"
 }
 
@@ -200,40 +210,61 @@ _ci_step_run() {
     f == 2 { if (!bi && !/^ *$/) bi = ind($0); print substr($0, bi + 1) }' "$1"
 }
 
-# The environment Actions gives every step of ci.yml's quality job, whatever
+# The environment Actions gives every step of ci.yml's bats job, whatever
 # triggered it: CI and GITHUB_ACTIONS, and the hosted ubuntu-24.04 runner's
 # RUNNER_OS, RUNNER_ARCH, RUNNER_ENVIRONMENT and ImageOS (_ci_runs adds the two
-# per-run paths, GITHUB_WORKSPACE and RUNNER_TEMP). A step that branches on one
+# per-run paths, GITHUB_WORKSPACE and RUNNER_TEMP, and the job's per-shard
+# SHARD_INDEX and SHARD_COUNT). A step that branches on one
 # of these is modelled on the branch CI takes. Variables whose value depends on
 # the trigger (pull_request or a release's workflow_call: GITHUB_EVENT_NAME,
 # GITHUB_REF, ...) are left out, since no one value models every run; _ci_vars
 # makes a step that reads any of them red instead.
-_CI_ENV=(CI=true GITHUB_ACTIONS=true RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_ENVIRONMENT=github-hosted ImageOS=ubuntu24)
+# LANG=C.UTF-8 is the hosted runner's locale (taken as given; nothing here
+# checks it). It is also load-bearing on macOS: with no locale at all, Homebrew
+# bash 5.3 was seen to die of SIGSEGV in about 1 in 12 runs of scripts/ci/shard.sh
+# (AB#1097), which would read as a step failing before it ran bats.
+_CI_ENV=(CI=true GITHUB_ACTIONS=true RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_ENVIRONMENT=github-hosted ImageOS=ubuntu24 LANG=C.UTF-8)
 
 # The shell variables ci.yml's two bats steps read, and the only ones they may.
-_CI_STEP_VARS='files serial'
+_CI_STEP_VARS='files SHARD_COUNT SHARD_INDEX'
 
-# _ci_runs <ci.yml> <mirror> — run ci.yml's two bats steps, in order, from the
-# mirror's root as Actions does (`bash -e <script>`: ci.yml sets no `shell:`),
-# with a stub bats (and a stub nproc, which macOS lacks) in an environment of
-# only PATH, HOME and _CI_ENV, whatever this test itself runs under; print each
-# bats run's arguments, one run per line (each argument `%q`-quoted, so one
-# argument holding a space is not two paths).
+# _ci_shards <ci.yml> — how many runners the bats job's matrix starts: the
+# length of its one `shard` list. Actions numbers them itself (strategy.job-index
+# 0 .. job-total - 1), and ci-shard.bats pins the job's SHARD_INDEX and
+# SHARD_COUNT to exactly those.
+_ci_shards() {
+  ruby -ryaml -e '
+    m = YAML.safe_load(File.read(ARGV[0]), aliases: true).dig("jobs", "bats", "strategy", "matrix")
+    abort("jobs.bats.strategy.matrix is not one `shard` list: #{m.inspect}") unless m.is_a?(Hash) && m.keys == ["shard"] && m["shard"].is_a?(Array) && !m["shard"].empty?
+    print m["shard"].size' "$1"
+}
+
+# _ci_runs <ci.yml> <mirror> — run ci.yml's two bats steps, in order, once per
+# shard of the bats matrix (_ci_shards), from the mirror's root as Actions does
+# (`bash -e <script>`: ci.yml sets no `shell:`), with a stub bats (and a stub
+# nproc, which macOS lacks) in an environment of only PATH, HOME, _CI_ENV and
+# the shard's SHARD_INDEX and SHARD_COUNT, whatever this test itself runs under;
+# print each bats run as `serial <args>` or `pool <args>` by the step that ran
+# it, one run per line (each argument `%q`-quoted, so one argument holding a
+# space is not two paths).
 # Each step runs twice. First its bats FAILS once (exit 3, then it would pass):
 # the step must fail, so `|| true`, `|| <retry>`, `| tee`, `set +e`, `!`, a
-# background `&` and the like are red. Then bats passes, and the step's runs are
+# background `&` and the like are red. A step that never ran bats (its shard
+# holds no file for it) must exit 0 and is logged as running nothing; one that
+# failed before it ran bats is red. Then bats passes, and the step's runs are
 # logged. Any BATS_* variable bats sees is red too (an env-prefixed bats, e.g.
 # BATS_NO_FAIL_FOCUS_RUN=1, is a command-line change the arguments do not show).
 # DEFERRED: AB#1100 (R2 R3 R4 R5 R6)
 _ci_runs() {
-  local ci="$1" m="$2" name script
+  local ci="$1" m="$2" name script kind n i rc
   local -a ce=(PATH="$TMP/cibin:$PATH" HOME="$HOME" "${_CI_ENV[@]}" GITHUB_WORKSPACE="$m" RUNNER_TEMP="$TMP/runner-temp")
+  n="$(_ci_shards "$ci" 2>&1)" || { echo "FAIL: ci.yml: $n"; return 1; }
   mkdir -p "$TMP/cibin" "$TMP/runner-temp"
   cat >"$TMP/cibin/bats" <<EOF
 #!/usr/bin/env bash
 env | grep '^BATS_' >>"$TMP/ci-env.log"
 printf -v a '%q ' "\$@"
-printf '%s\n' "\${a% }" >>"$TMP/ci-runs.log"
+printf '%s\n' "\${a% }" >>"$TMP/ci-step-runs.log"
 if [ -e "$TMP/ci-fail-once" ]; then rm -f "$TMP/ci-fail-once"; exit 3; fi
 exit 0
 EOF
@@ -241,23 +272,35 @@ EOF
   chmod +x "$TMP/cibin/bats" "$TMP/cibin/nproc"
   : >"$TMP/ci-runs.log"
   rm -f "$TMP/ci-env.log"
-  for name in "$_CI_SERIAL_STEP" "$_CI_POOL_STEP"; do
-    script="$(_ci_step_run "$ci" "$name")"
-    [ -n "$script" ] || { echo "FAIL: ci.yml has no step named '$name' with a run: script"; return 1; }
-    printf '%s\n' "$script" >"$TMP/ci-step.sh"
-    # bats fails once: the step must fail (its runs are not kept)
-    cp "$TMP/ci-runs.log" "$TMP/ci-runs.keep"
-    : >"$TMP/ci-fail-once"
-    if (cd "$m" && env -i "${ce[@]}" bash -e "$TMP/ci-step.sh") >"$TMP/ci-step.out" 2>&1; then
-      echo "FAIL: ci.yml step '$name' exits 0 when bats fails"
-      return 1
-    fi
-    [ ! -e "$TMP/ci-fail-once" ] \
-      || { echo "FAIL: ci.yml step '$name' failed before it ran bats:"; cat "$TMP/ci-step.out"; return 1; }
-    cp "$TMP/ci-runs.keep" "$TMP/ci-runs.log"
-    # bats passes: the step must pass, and its runs are logged
-    (cd "$m" && env -i "${ce[@]}" bash -e "$TMP/ci-step.sh") \
-      || { echo "FAIL: ci.yml step '$name' failed"; return 1; }
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    for name in "$_CI_SERIAL_STEP" "$_CI_POOL_STEP"; do
+      kind=pool
+      [ "$name" != "$_CI_SERIAL_STEP" ] || kind=serial
+      script="$(_ci_step_run "$ci" "$name")"
+      [ -n "$script" ] || { echo "FAIL: ci.yml has no step named '$name' with a run: script"; return 1; }
+      printf '%s\n' "$script" >"$TMP/ci-step.sh"
+      # bats fails once: the step must fail (its runs are not kept), unless it
+      # never ran bats, when it must pass
+      : >"$TMP/ci-step-runs.log"
+      : >"$TMP/ci-fail-once"
+      rc=0
+      (cd "$m" && env -i "${ce[@]}" SHARD_INDEX="$i" SHARD_COUNT="$n" bash -e "$TMP/ci-step.sh") >"$TMP/ci-step.out" 2>&1 || rc=$?
+      if [ -e "$TMP/ci-fail-once" ]; then
+        rm -f "$TMP/ci-fail-once"
+        [ "$rc" -eq 0 ] \
+          || { echo "FAIL: ci.yml step '$name' failed before it ran bats (shard $i of $n, exit $rc):"; cat "$TMP/ci-step.out"; return 1; }
+      elif [ "$rc" -eq 0 ]; then
+        echo "FAIL: ci.yml step '$name' exits 0 when bats fails (shard $i of $n)"
+        return 1
+      fi
+      # bats passes: the step must pass, and its runs are logged
+      : >"$TMP/ci-step-runs.log"
+      (cd "$m" && env -i "${ce[@]}" SHARD_INDEX="$i" SHARD_COUNT="$n" bash -e "$TMP/ci-step.sh") >"$TMP/ci-step.out" 2>&1 \
+        || { echo "FAIL: ci.yml step '$name' failed (shard $i of $n, exit $?):"; cat "$TMP/ci-step.out"; return 1; }
+      sed "s/^/$kind /" "$TMP/ci-step-runs.log" >>"$TMP/ci-runs.log"
+    done
+    i=$((i + 1))
   done
   [ ! -s "$TMP/ci-env.log" ] || { echo "FAIL: ci.yml runs bats with BATS_* set:"; cat "$TMP/ci-env.log"; return 1; }
   cat "$TMP/ci-runs.log"
@@ -310,40 +353,63 @@ _pool_flags() {
   esac
 }
 
-# _check_runs <side> <mirror> <runs> — 0 iff <runs> (one bats run per line) is
-# exactly two runs: first the serial step, whose arguments are exactly the
-# mirror bar's `bats-serial-files` in order and nothing else; then the pool,
-# whose arguments are exactly <side>'s pool flags followed only by tests/ .bats
-# paths, and which holds the REQ-710 timing file; and together they run every
-# .bats file under tests/ exactly once. Prints what is wrong on failure.
+# _check_runs <side> <mirror> <runs> — 0 iff <runs> (one bats run per line) has
+# exactly one serial-step run, whose arguments are exactly the mirror bar's
+# `bats-serial-files` in order and nothing else; at least one pool run, each
+# with exactly <side>'s pool flags followed only by tests/ .bats paths, one of
+# them holding the REQ-710 timing file; and together they run every .bats file
+# under tests/ exactly once. The bar's <runs> are its two bats runs, the serial
+# step then its one pool; ci.yml's are _ci_runs' `serial <args>` / `pool <args>`
+# lines over every shard. Prints what is wrong on failure.
 _check_runs() {
-  local side="$1" m="$2" runs="$3" serial n l1 l2 flags rest t s1 s2 all want
+  local side="$1" m="$2" runs="$3" serial n l kind args flags rest t ns=0 np=0 sargs="" pfiles="" all want
   local -a toks=()
   serial="$(bash "$m/scripts/drain/verification-bar.sh" bats-serial-files)"
   want="$(_all_bats)"
   [ -n "$serial" ] || { echo "FAIL: bats-serial-files printed nothing"; return 1; }
-  n="$(awk 'END { print NR }' <<<"$runs")"
-  [ "$n" -eq 2 ] \
-    || { printf 'FAIL: %s: %s bats runs, want 2 (the serial step, then one pool):\n%s\n' "$side" "$n" "$runs"; return 1; }
-  l1="$(sed -n 1p <<<"$runs")"
-  l2="$(sed -n 2p <<<"$runs")"
-  [ "$l1" = "${serial//$'\n'/ }" ] \
-    || { printf 'FAIL: %s: the serial step ran:\n%s\nbut bats-serial-files is:\n%s\n' "$side" "$l1" "${serial//$'\n'/ }"; return 1; }
-  flags="$(_pool_flags "$side" "$m")"
-  rest="$l2"
-  if [ -n "$flags" ]; then
-    [[ "$l2" == "$flags "* ]] \
-      || { printf 'FAIL: %s: the pool does not run with exactly "%s" before its files:\n%s\n' "$side" "$flags" "$l2"; return 1; }
-    rest="${l2#"$flags "}"
+  if [ "$side" = bar ]; then
+    n="$(awk 'END { print NR }' <<<"$runs")"
+    [ "$n" -eq 2 ] \
+      || { printf 'FAIL: %s: %s bats runs, want 2 (the serial step, then one pool):\n%s\n' "$side" "$n" "$runs"; return 1; }
+    runs="serial $(sed -n 1p <<<"$runs")"$'\n'"pool $(sed -n 2p <<<"$runs")"
   fi
-  read -r -a toks <<<"$rest" || true
-  for t in ${toks[@]+"${toks[@]}"}; do
-    [[ "$t" == tests/*.bats ]] \
-      || { printf 'FAIL: %s: the pool runs "%s" after its flags, which is not a tests/ .bats path:\n%s\n' "$side" "$t" "$l2"; return 1; }
-  done
-  s1="$(_bats_files "$l1")"
-  s2="$(_bats_files "$rest")"
-  all="$(printf '%s\n%s\n' "$s1" "$s2" | LC_ALL=C sort)"
+  flags="$(_pool_flags "$side" "$m")"
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    kind="${l%% *}"
+    args=""
+    [ "$kind" = "$l" ] || args="${l#* }"
+    case "$kind" in
+      serial)
+        ns=$((ns + 1))
+        sargs="$args"
+        ;;
+      pool)
+        np=$((np + 1))
+        rest="$args"
+        if [ -n "$flags" ]; then
+          [[ "$args" == "$flags "* ]] \
+            || { printf 'FAIL: %s: the pool does not run with exactly "%s" before its files:\n%s\n' "$side" "$flags" "$args"; return 1; }
+          rest="${args#"$flags "}"
+        fi
+        toks=()
+        read -r -a toks <<<"$rest" || true
+        for t in ${toks[@]+"${toks[@]}"}; do
+          [[ "$t" == tests/*.bats ]] \
+            || { printf 'FAIL: %s: the pool runs "%s" after its flags, which is not a tests/ .bats path:\n%s\n' "$side" "$t" "$args"; return 1; }
+        done
+        pfiles="${pfiles}$(_bats_files "$rest")"$'\n'
+        ;;
+      *) printf 'FAIL: %s: a bats run from no known step: %s\n' "$side" "$l"; return 1 ;;
+    esac
+  done <<<"$runs"
+  [ "$ns" -eq 1 ] \
+    || { printf 'FAIL: %s: %s serial-step runs, want exactly 1 (every serial-sensitive file in one shard, run once):\n%s\n' "$side" "$ns" "$runs"; return 1; }
+  [ "$np" -ge 1 ] || { printf 'FAIL: %s: no pool run:\n%s\n' "$side" "$runs"; return 1; }
+  [ "$sargs" = "${serial//$'\n'/ }" ] \
+    || { printf 'FAIL: %s: the serial step ran:\n%s\nbut bats-serial-files is:\n%s\n' "$side" "$sargs" "${serial//$'\n'/ }"; return 1; }
+  pfiles="$(grep -v '^$' <<<"$pfiles" || true)"
+  all="$(printf '%s\n%s\n' "$(_bats_files "$sargs")" "$pfiles" | grep -v '^$' | LC_ALL=C sort)"
   if [ "$all" != "$want" ]; then
     echo "FAIL: $side: the serial step + the pool do not run every .bats file under tests/ exactly once"
     echo "never run:"
@@ -354,12 +420,15 @@ _check_runs() {
     comm -13 <(printf '%s\n' "$want") <(printf '%s\n' "$all" | uniq)
     return 1
   fi
-  grep -qxF "$_TIMING_FILE" <<<"$s2" \
+  grep -qxF "$_TIMING_FILE" <<<"$pfiles" \
     || { echo "FAIL: $side: the REQ-710 timing file is not in the pool; its bounds are on CPU time, so it runs there (AB#881)"; return 1; }
 }
 
-@test "AB#962: bats-serial-files prints the one serial list -- existing files, no gate-hooks file -- and neither ci.yml nor the bar names it anywhere else" {
-  local ci="${REPO}/.github/workflows/ci.yml" f n=0 hits
+@test "AB#962: bats-serial-files prints the one serial list -- existing files, no gate-hooks file -- and neither ci.yml, its shard assigner nor the bar names it anywhere else" {
+  local ci="${REPO}/.github/workflows/ci.yml" shard="${REPO}/scripts/ci/shard.sh" f n=0 hits
+  # the greps below swallow a missing file (`|| true`), so it must exist
+  [ -f "$ci" ] || { echo "no $ci"; return 1; }
+  [ -f "$shard" ] || { echo "no $shard"; return 1; }
   run bash "$BAR" bats-serial-files
   echo "$output"
   [ "$status" -eq 0 ]
@@ -373,13 +442,16 @@ _check_runs() {
     # names each exactly once outside its comments (in the list itself)
     hits="$(grep -v '^[[:space:]]*#' "$ci" | grep -F "${f##*/}" || true)"
     [ -z "$hits" ] || { echo "ci.yml names $f itself: $hits"; return 1; }
+    # AB#1097: nor does scripts/ci/shard.sh, which reads the list from the bar
+    hits="$(grep -v '^[[:space:]]*#' "$shard" | grep -F "${f##*/}" || true)"
+    [ -z "$hits" ] || { echo "scripts/ci/shard.sh names $f itself: $hits"; return 1; }
     [ "$(grep -v '^[[:space:]]*#' "$BAR" | grep -cF "${f##*/}")" -eq 1 ] \
       || { echo "the bar names $f more than once outside comments"; return 1; }
   done <<<"$output"
   [ "$n" -eq 3 ]
 }
 
-@test "AB#962: the bar and ci.yml each run every .bats file under tests/ exactly once -- the serial list alone first, then ONE pool (AB#616) holding the REQ-710 timing file (AB#881); ci.yml's steps read no variable but their own" {
+@test "AB#962: the bar and ci.yml each run every .bats file under tests/ exactly once -- the serial list once, alone and first, then ONE pool on the bar (AB#616) and one pool per CI shard (AB#1097), holding the REQ-710 timing file (AB#881); ci.yml's steps read no variable but their own" {
   local ci="${REPO}/.github/workflows/ci.yml" m runs
   [ "$(grep -c '^@test ' "${REPO}/${_TIMING_FILE}")" -ge 1 ]
   m="$(_mirror)"
@@ -433,7 +505,7 @@ _vars_red() {
   [[ "$output" == *"$2"* ]] || { echo "red, but not for: $2"; return 1; }
 }
 
-@test "AB#962: the run-based parity has teeth -- a file dropped by either side (a narrowed find root, -path, grep -v, a short serial step), a file run twice, the REQ-710 file made serial, a CI step that runs fewer tests (filter, count, env), ignores a bats failure or branches on the CI environment is red" {
+@test "AB#962: the run-based parity has teeth -- a file dropped by either side (a narrowed find root, -path, grep -v, a fixed or miscounted shard, a short serial step), a file run twice, the serial list run in every shard, the REQ-710 file made serial, a CI step that runs fewer tests (filter, count, env), ignores a bats failure or branches on the CI environment is red" {
   local ci="${REPO}/.github/workflows/ci.yml" m runs d='tests/harness/install.bats'
   local nl=$'\n'
   [ -f "${REPO}/${d}" ]
@@ -471,34 +543,45 @@ _vars_red() {
 
   # --- ci.yml: scratch copies, run with the mirror's (real) bar ---
   cp "$BAR" "$m/scripts/drain/verification-bar.sh"
-  # grep -v drops one file from the pool
-  _mutate "$ci" "$TMP/ci.yml" 's#| sort | grep -vxF "\$serial")#| sort | grep -v install.bats | grep -vxF "$serial")#'
+  local pool_line='files="$(bash scripts/ci/shard.sh --index "$SHARD_INDEX" --of "$SHARD_COUNT" --part pool)"'
+  local serial_line='files="$(bash scripts/ci/shard.sh --index "$SHARD_INDEX" --of "$SHARD_COUNT" --part serial)"'
+  grep -qF "$pool_line" "$ci"
+  grep -qF "$serial_line" "$ci"
+  # grep -v drops one file from a pool
+  _mutate "$ci" "$TMP/ci.yml" 's#--part pool)"$#--part pool | grep -v install.bats)"#'
   runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
   _red ci.yml "$m" "$runs" "never run:${nl}${d}${nl}run twice:${nl}not a"
-  # a -path exclusion drops one file from the pool
-  _mutate "$ci" "$TMP/ci.yml" "s#-name '\*\.bats' | sort#-name '*.bats' ! -path '*/install.bats' | sort#"
+  # a fixed index: every runner runs shard 0's pool, the other pools never run
+  _mutate "$ci" "$TMP/ci.yml" 's#--index "\$SHARD_INDEX" --of "\$SHARD_COUNT" --part pool#--index 0 --of "$SHARD_COUNT" --part pool#'
   runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
-  _red ci.yml "$m" "$runs" "never run:${nl}${d}${nl}run twice:${nl}not a"
-  # a narrowed find root: the harness suite is never run
-  _mutate "$ci" "$TMP/ci.yml" "s#find tests/requirements tests/harness -name '\*\.bats' | sort#find tests/requirements -name '*.bats' | sort#"
+  _red ci.yml "$m" "$runs" "never run:${nl}tests/"
+  _red ci.yml "$m" "$runs" "run twice:${nl}tests/"
+  # a miscounted split: the pools of shards 4..7 of 8 never run
+  _mutate "$ci" "$TMP/ci.yml" 's#--of "\$SHARD_COUNT" --part pool#--of 8 --part pool#'
   runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
-  _red ci.yml "$m" "$runs" "never run:${nl}tests/harness/"
-  _red ci.yml "$m" "$runs" "${nl}${d}${nl}"
+  _red ci.yml "$m" "$runs" "never run:${nl}tests/"
   # the serial step drops the list's last file
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1bats $(head -n 2 <<<"$serial")#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1bats $(head -n 2 <<<"$files")#'
   runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
   _red ci.yml "$m" "$runs" "FAIL: ci.yml: the serial step ran:"
   # the pool no longer leaves the serial files out: they run twice
-  _mutate "$ci" "$TMP/ci.yml" 's#| sort | grep -vxF "\$serial")#| sort)#'
+  _mutate "$ci" "$TMP/ci.yml" 's#--part pool)"$#--part all)"#'
   runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
   _red ci.yml "$m" "$runs" "never run:${nl}run twice:${nl}tests/harness/port-conformance.bats${nl}"
+  # the serial step reads the list itself: every shard runs it
+  _mutate "$ci" "$TMP/ci.yml" 's#--part serial)"$#--part serial)"; files="$(bash scripts/drain/verification-bar.sh bats-serial-files)"#'
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "FAIL: ci.yml: 4 serial-step runs, want exactly 1"
   # a renamed step is not found: red, never a vacuous pass
   _mutate "$ci" "$TMP/ci.yml" "s#- name: ${_CI_POOL_STEP}\$#- name: BATS pool#"
   _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml has no step named '${_CI_POOL_STEP}'"
+  # a matrix that is not one shard list is not modelled: red
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)shard: \[0, 1, 2, 3\]$#\1shard: 4#'
+  _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml: jobs.bats.strategy.matrix is not one \`shard\` list"
 
   # --- ci.yml: a step that runs fewer tests than its files (S1) ---
   # the serial step filters its tests: its arguments are exactly the list
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1bats --filter x $serial#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1bats --filter x $files#'
   runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
   _red ci.yml "$m" "$runs" "FAIL: ci.yml: the serial step ran:"
   # the pool filters by tag: real bats runs `1..0` and exits 0
@@ -518,23 +601,28 @@ _vars_red() {
   _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml runs bats with BATS_* set:${nl}BATS_NO_FAIL_FOCUS_RUN=1"
 
   # --- ci.yml: a step that ignores a bats failure (S1) ---
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1bats $serial || true#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1bats $files || true#'
   _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_SERIAL_STEP}' exits 0 when bats fails"
   # a retry hides a failure as well as `|| true` does
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1bats $serial || bats $serial#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1bats $files || bats $files#'
   _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_SERIAL_STEP}' exits 0 when bats fails"
   _mutate "$ci" "$TMP/ci.yml" 's#--no-parallelize-within-files \$files$#--no-parallelize-within-files $files || true#'
   _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_POOL_STEP}' exits 0 when bats fails"
   # a pipe without pipefail: the step's status is the last command's
   _mutate "$ci" "$TMP/ci.yml" 's#--no-parallelize-within-files \$files$#--no-parallelize-within-files $files | cat#'
   _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_POOL_STEP}' exits 0 when bats fails"
+  # a shard with no file for a step skips bats; one that fails instead is red
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)echo "shard \$SHARD_INDEX of \$SHARD_COUNT holds no serial-sensitive file"$#\1false#'
+  _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_SERIAL_STEP}' failed before it ran bats"
 
   # --- ci.yml: a step that branches on the CI environment (S2) ---
-  local vs="FAIL: ci.yml step '${_CI_SERIAL_STEP}' reads more than files, serial:"
-  local vp="FAIL: ci.yml step '${_CI_POOL_STEP}' reads more than files, serial:"
-  # the serial step skips its tests on CI: _ci_runs takes CI's branch (CI=true)
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1[ -z "${CI:-}" ] || exit 0; bats $serial#'
-  _ci_red "$TMP/ci.yml" "$m" "FAIL: ci.yml step '${_CI_SERIAL_STEP}' exits 0 when bats fails"
+  local vs="FAIL: ci.yml step '${_CI_SERIAL_STEP}' reads more than files, SHARD_COUNT, SHARD_INDEX:"
+  local vp="FAIL: ci.yml step '${_CI_POOL_STEP}' reads more than files, SHARD_COUNT, SHARD_INDEX:"
+  # the serial step skips its tests on CI: _ci_runs takes CI's branch (CI=true),
+  # so the serial list never runs
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1[ -z "${CI:-}" ] || exit 0; bats $files#'
+  runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
+  _red ci.yml "$m" "$runs" "FAIL: ci.yml: 0 serial-step runs, want exactly 1"
   _vars_red "$TMP/ci.yml" "$vs CI"
   # the pool filters its tests only on Actions: _ci_runs sees the filter
   _mutate "$ci" "$TMP/ci.yml" "s#--no-parallelize-within-files \\\$files\$#--no-parallelize-within-files \${GITHUB_ACTIONS:+--filter-tags '!slow'} \$files#"
@@ -543,18 +631,18 @@ _vars_red() {
   _vars_red "$TMP/ci.yml" "$vp GITHUB_ACTIONS"
   # a branch on a variable whose value depends on the trigger, which _CI_ENV
   # leaves out: the model runs it green, so only _ci_vars can see it
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1[ "${GITHUB_EVENT_NAME:-}" != pull_request ] || exit 0; bats $serial#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1[ "${GITHUB_EVENT_NAME:-}" != pull_request ] || exit 0; bats $files#'
   runs="$(_ci_runs "$TMP/ci.yml" "$m")" || { echo "$runs"; return 1; }
   run _check_runs ci.yml "$m" "$runs"
   echo "$output"
   [ "$status" -eq 0 ]
   _vars_red "$TMP/ci.yml" "$vs GITHUB_EVENT_NAME"
   # reads that name no $variable: a -v test, printenv, arithmetic
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1[[ -v RUNNER_DEBUG ]] \&\& exit 0; bats $serial#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1[[ -v RUNNER_DEBUG ]] \&\& exit 0; bats $files#'
   _vars_red "$TMP/ci.yml" "$vs RUNNER_DEBUG"
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1printenv RUNNER_DEBUG >/dev/null \&\& exit 0; bats $serial#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1printenv RUNNER_DEBUG >/dev/null \&\& exit 0; bats $files#'
   _vars_red "$TMP/ci.yml" "$vs printenv"
-  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$serial$#\1(( RUNNER_DEBUG )) \&\& exit 0; bats $serial#'
+  _mutate "$ci" "$TMP/ci.yml" 's#^\( *\)bats \$files$#\1(( RUNNER_DEBUG )) \&\& exit 0; bats $files#'
   _vars_red "$TMP/ci.yml" "$vs ((arithmetic))"
 }
 
@@ -777,7 +865,7 @@ echo "stub git: unexpected: $*" >&2
 exit 1
 EOF
   chmod +x "$TMP/gitbin/git"
-  _install_step "${REPO}/.github/workflows/ci.yml" quality >"$TMP/step.sh"
+  _install_step "${REPO}/.github/workflows/ci.yml" bats >"$TMP/step.sh"
   cd "$TMP/wd"
   # GitHub runs a bare `run:` block with `bash -e`.
   run env PATH="$TMP/gitbin:$PATH" RUNNER_TEMP="$TMP/rt" GITHUB_PATH="$TMP/ghpath" \
@@ -789,7 +877,7 @@ EOF
 _pin_sha() { sed -n 's/^BATS_PINNED_SHA="\(.*\)"/\1/p' "${REPO}/scripts/lint-shell.sh"; }
 
 @test "AB#661: ci.yml and release.yml run the identical bats install step and it installs the pin" {
-  ci_step="$(_install_step "${REPO}/.github/workflows/ci.yml" quality)"
+  ci_step="$(_install_step "${REPO}/.github/workflows/ci.yml" bats)"
   rel_step="$(_install_step "${REPO}/.github/workflows/release.yml" release)"
   [ -n "$ci_step" ]
   [ "$ci_step" = "$rel_step" ]

@@ -1,0 +1,155 @@
+# tests/bar-timing.tsv -- measured per-file bats test time: the weights
+# scripts/ci/shard.sh packs CI's bats shards by (AB#1097).
+#
+# Rows: <seconds> <tab> <tests> <tab> <path>. <seconds> is the sum of the file's
+# test durations as `bats --timing` reports them (setup_file/teardown_file not
+# included); shard.sh reads only <seconds> and <path>. `#` lines and blank lines
+# are comments.
+#
+# Source: the per-file timing table of one drain bar (VBAR_TIMING=1 run-clean),
+# run unsandboxed on macOS on 2026-12-14 with main at 66831e6: 129 files, 2834
+# tests, 10769.4 s in total. The pool's files were timed under the bar's --jobs
+# load and the serial-sensitive files alone, so the weights rank the files;
+# they are not CI seconds.
+#
+# A stale or partial table worsens the balance, never the coverage: shard.sh
+# gives a tracked file the table does not list the median weight and ignores a
+# row for a file that is no longer tracked, and `shard.sh --check` (a step in
+# every CI shard) fails unless the shards run every tracked .bats file exactly
+# once.
+#
+# Refresh (from a clean worktree at the base you want measured):
+#   VBAR_TIMING=1 bash scripts/drain/verification-bar.sh run-clean >bar.log 2>&1
+#   awk '/^### bats timing/ { t = 1; next }
+#        t && $1 ~ /^[0-9.]+$/ && $3 ~ /\.bats$/ { print $1 "\t" $2 "\t" $3 }' bar.log
+# then replace every row below with that output, update the Source paragraph
+# above, and run `bash scripts/ci/shard.sh --check --of 4` to see the new balance.
+541.588	85	tests/harness/external-status.bats
+540.367	82	tests/harness/integration-queue.bats
+481.226	120	tests/harness/feedback-port.bats
+435.787	60	tests/requirements/ab-662-security-claim-traceability.bats
+392.765	22	tests/requirements/req-1034-floor-reflog.bats
+390.462	32	tests/requirements/req-1034-floor-head.bats
+384.803	34	tests/harness/governance-profile.bats
+309.419	11	tests/requirements/req-1034-chosen-by.bats
+294.387	67	tests/harness/requirement-adoption.bats
+294.047	83	tests/harness/harness-feedback.bats
+293.636	54	tests/harness/port-conformance.bats
+278.195	15	tests/requirements/req-1034-floor-refs.bats
+274.856	17	tests/harness/feedback-bridge-hostile.bats
+250.660	17	tests/harness/feedback-bridge-failclosed.bats
+239.055	34	tests/requirements/req-481.bats
+229.125	24	tests/harness/feedback-bridge.bats
+217.025	38	tests/requirements/ab-989-port-remove-tag-unlink.bats
+205.803	28	tests/requirements/ab-664-external-skills-allowlist.bats
+196.500	20	tests/requirements/req-1034-text-rules.bats
+193.322	25	tests/harness/jq-home-neutral.bats
+184.497	17	tests/requirements/ab-663-no-unpinned-plugin-source.bats
+177.817	55	tests/harness/install.bats
+176.483	15	tests/requirements/req-1034-edit-gate.bats
+147.699	23	tests/requirements/req-1034-rungs.bats
+138.929	43	tests/harness/board-port-component-stamp.bats
+137.364	22	tests/requirements/req-1034-set-rung.bats
+136.668	42	tests/requirements/ab-984-completion-self-review.bats
+133.730	18	tests/requirements/req-1034-validate.bats
+129.380	24	tests/harness/gate-hooks-req-710.bats
+128.763	3	tests/harness/feedback-bridge-caps.bats
+128.590	14	tests/requirements/req-1034-show.bats
+128.256	31	tests/harness/governance-promotion.bats
+122.947	41	tests/harness/gate-hooks.bats
+112.673	10	tests/harness/ab-926-vc-section.bats
+112.019	22	tests/requirements/github-adapter.bats
+111.665	10	tests/requirements/req-1034-floor-committed.bats
+105.341	12	tests/requirements/req-1034-strict.bats
+98.925	34	tests/requirements/board-port-adapter-defects.bats
+98.820	15	tests/harness/mock-board-vocabulary.bats
+92.824	23	tests/requirements/req-1034-caller-env.bats
+90.490	54	tests/requirements/ab-985-requirements-manifest-scope.bats
+85.982	21	tests/requirements/ab-988-ready-order-by-rank.bats
+78.627	23	tests/requirements/ab-783-review-record-and-skill-currency.bats
+76.637	13	tests/harness/gate-hooks-req-711.bats
+73.666	63	tests/harness/forge-conformance.bats
+63.065	11	tests/requirements/req-425.bats
+60.399	73	tests/requirements/req-979-review-triage.bats
+58.450	6	tests/requirements/req-509.bats
+50.779	29	tests/requirements/ab-986-marker-deny-and-jq-fail-closed.bats
+49.491	17	tests/requirements/ab-542-pat-argv.bats
+49.019	23	tests/harness/forge-port-projection.bats
+45.632	38	tests/harness/drain-parallel.bats
+44.325	61	tests/harness/verification-bar.bats
+43.446	12	tests/requirements/req-524.bats
+40.072	28	tests/requirements/ab-822-retro-mechanisms.bats
+39.242	39	tests/harness/governance-drain-history.bats
+37.897	13	tests/requirements/req-299.bats
+36.417	24	tests/harness/gate-hooks-req-480.bats
+35.713	17	tests/requirements/req-476.bats
+34.413	63	tests/requirements/req-995.bats
+33.125	19	tests/requirements/req-324.bats
+32.673	6	tests/requirements/req-285.bats
+32.533	27	tests/requirements/req-480.bats
+32.487	39	tests/requirements/ab-531-reclamation-hardening.bats
+32.076	14	tests/harness/gate-hooks-req-871.bats
+30.071	16	tests/requirements/board-port-crud.bats
+28.535	18	tests/requirements/req-337.bats
+28.401	11	tests/harness/gate-hooks-drivers.bats
+27.920	11	tests/requirements/req-475.bats
+26.316	16	tests/requirements/req-377.bats
+25.529	30	tests/requirements/req-478.bats
+25.304	23	tests/requirements/req-352.bats
+25.175	3	tests/harness/gate-hooks-req-710-timing.bats
+23.857	10	tests/requirements/ab-886-retro-mechanisms.bats
+23.262	9	tests/requirements/req-510.bats
+20.398	6	tests/requirements/req-353.bats
+16.886	3	tests/harness/mock-update-description.bats
+15.488	14	tests/harness/gate-hooks-req-479.bats
+13.490	6	tests/requirements/req-474.bats
+12.729	19	tests/harness/cpu-time.bats
+11.328	12	tests/harness/gate-hooks-req-550.bats
+9.765	13	tests/harness/gitleaks-precommit.bats
+8.440	12	tests/harness/gate-forge-landing.bats
+8.090	15	tests/requirements/ab-824-retro-drain-mui-1.bats
+7.821	17	tests/requirements/req-363.bats
+7.627	3	tests/requirements/req-477.bats
+6.939	24	tests/harness/board-config-parsed.bats
+6.657	7	tests/harness/gate-hooks-session-context.bats
+6.601	14	tests/harness/drain-falsify.bats
+6.275	7	tests/requirements/req-479.bats
+5.857	4	tests/requirements/port-cli.bats
+5.546	7	tests/requirements/req-286.bats
+4.391	6	tests/harness/session-context-hook-wiring.bats
+4.039	3	tests/requirements/req-599.bats
+3.835	6	tests/harness/validate-config-forge-walk.bats
+2.611	17	tests/harness/board-config-refusal.bats
+2.040	12	tests/requirements/req-364.bats
+1.932	12	tests/requirements/ab-620-runtime-projection-currency.bats
+1.890	13	tests/harness/ci-runner-pin.bats
+1.593	7	tests/harness/lint-shell.bats
+1.026	29	tests/requirements/req-379.bats
+0.827	22	tests/requirements/req-380.bats
+0.806	4	tests/requirements/req-337-runner-id.bats
+0.705	22	tests/requirements/req-381.bats
+0.695	29	tests/requirements/req-323.bats
+0.523	12	tests/requirements/req-615.bats
+0.497	20	tests/requirements/req-382.bats
+0.483	14	tests/requirements/board-audit.bats
+0.471	23	tests/requirements/req-385.bats
+0.424	21	tests/requirements/req-490.bats
+0.377	14	tests/requirements/req-482.bats
+0.341	10	tests/requirements/req-378.bats
+0.308	12	tests/requirements/req-383.bats
+0.266	11	tests/requirements/req-322.bats
+0.265	13	tests/requirements/req-384.bats
+0.240	10	tests/requirements/req-338.bats
+0.234	12	tests/requirements/req-351.bats
+0.179	8	tests/requirements/req-317.bats
+0.159	2	tests/requirements/req-307.bats
+0.154	6	tests/requirements/req-294.bats
+0.141	8	tests/requirements/req-336.bats
+0.134	7	tests/requirements/req-304.bats
+0.114	17	tests/requirements/req-365.bats
+0.096	9	tests/requirements/req-425b.bats
+0.076	2	tests/requirements/req-305.bats
+0.057	4	tests/requirements/req-275.bats
+0.042	6	tests/requirements/req-276.bats
+0.028	3	tests/requirements/req-277.bats
+0.018	3	tests/requirements/req-306.bats

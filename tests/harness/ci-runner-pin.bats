@@ -132,14 +132,16 @@ _first_suite_index() {
     print i' "$@"
 }
 
-# _exec_step <step name> <PATH dir> [VAR=value ...] — run ci.yml's quality-job
-# step of that exact name the way a stricter-than-GitHub runner would
-# (`bash -eo pipefail`), with a clean environment and PATH set to <PATH dir>
-# only. Extra VAR=value pairs are passed into the environment.
+# _exec_step <step name> <PATH dir> [VAR=value ...] — run ci.yml's bats-job
+# step of that exact name (the job that runs the suites; AB#1097) the way a
+# stricter-than-GitHub runner would (`bash -eo pipefail`), with a clean
+# environment and PATH set to <PATH dir> only. Extra VAR=value pairs are passed
+# into the environment. The lint job's copy of the fingerprint step is pinned
+# identical to this one by the test below that compares the two.
 _exec_step() {
   local name="$1" pathdir="$2"
   shift 2
-  _step_run "$CI_YML" quality "$name" >"${BATS_TEST_TMPDIR}/step.sh"
+  _step_run "$CI_YML" bats "$name" >"${BATS_TEST_TMPDIR}/step.sh"
   [ -s "${BATS_TEST_TMPDIR}/step.sh" ]
   run env -i PATH="$pathdir" "$@" "$BASH" -eo pipefail "${BATS_TEST_TMPDIR}/step.sh"
 }
@@ -331,15 +333,32 @@ EOF
 # --- toolchain fingerprint ----------------------------------------------------
 
 @test "toolchain fingerprint: OS/tool step precedes the installs; pinned-bats step sits between the bats install and the first suite" {
-  early="$(_step_index "$CI_YML" quality "Toolchain fingerprint")"
-  shellcheck_install="$(_step_index "$CI_YML" quality "Install pinned ShellCheck")"
-  bats_install="$(_step_index "$CI_YML" quality "Install pinned bats")"
-  pinned="$(_step_index "$CI_YML" quality "Toolchain fingerprint (pinned bats)")"
-  suite="$(_first_suite_index "$CI_YML" quality)"
+  # the bats job (AB#1097: the job that runs the suites) carries the whole order
+  early="$(_step_index "$CI_YML" bats "Toolchain fingerprint")"
+  shellcheck_install="$(_step_index "$CI_YML" bats "Install pinned ShellCheck")"
+  bats_install="$(_step_index "$CI_YML" bats "Install pinned bats")"
+  pinned="$(_step_index "$CI_YML" bats "Toolchain fingerprint (pinned bats)")"
+  suite="$(_first_suite_index "$CI_YML" bats)"
   echo "early=$early shellcheck_install=$shellcheck_install bats_install=$bats_install pinned=$pinned suite=$suite"
   [ "$early" -lt "$shellcheck_install" ]
   [ "$bats_install" -lt "$pinned" ]
   [ "$pinned" -lt "$suite" ]
+  # the lint job, too, prints the fingerprint before it installs anything
+  early="$(_step_index "$CI_YML" lint "Toolchain fingerprint")"
+  shellcheck_install="$(_step_index "$CI_YML" lint "Install pinned ShellCheck")"
+  echo "lint: early=$early shellcheck_install=$shellcheck_install"
+  [ "$early" -lt "$shellcheck_install" ]
+}
+
+@test "toolchain fingerprint: the lint and bats jobs run the identical fingerprint and ShellCheck install blocks" {
+  local name a b
+  for name in "Toolchain fingerprint" "Install pinned ShellCheck"; do
+    a="$(_step_run "$CI_YML" lint "$name")"
+    b="$(_step_run "$CI_YML" bats "$name")"
+    echo "== $name"
+    [ -n "$a" ]
+    [ "$a" = "$b" ] || { echo "lint and bats differ in '$name'"; diff <(printf '%s\n' "$a") <(printf '%s\n' "$b"); return 1; }
+  done
 }
 
 @test "toolchain fingerprint: with no tool on PATH every probe fails and the step still exits 0" {
