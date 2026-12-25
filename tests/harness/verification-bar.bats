@@ -2006,3 +2006,33 @@ _assert_untimed_bar() {
   [[ "$(tail -n 1 <<<"$table")" == *"  TOTAL (7 files)" ]]
   [ -z "$(grep -F 'PARTIAL' <<<"$table" || true)" ]
 }
+
+# AB#1114 — the bar's cleanup runs while its cwd is INSIDE the clone it is about
+# to delete (run-clean cd's into $clone/repo). Once that directory is gone every
+# later command the trap forks (the timing dir's rm, which only a timed run has)
+# starts from a removed cwd, and bash 5.3 warns on stderr: "shell-init: error
+# retrieving current directory: getcwd: cannot access parent directories". The
+# cleanup must step out of the tree first. This drives _vbar_cleanup directly, so
+# it needs no report writer and holds on every host; the same-shaped exit trap
+# under a timed run is what failed the six AB#793 tests on macOS.
+# DEFERRED: AB#1118 (R1, R3, A1)
+@test "AB#1114: the bar's cleanup leaves the clone before removing it, so nothing runs from a removed cwd and stderr stays empty" {
+  mkdir -p "$TMP/clone/repo/sub" "$TMP/timing/step-1"
+  run bash -c '
+    # shellcheck disable=SC1090
+    source "$1"
+    _VBAR_CLONE="$2/clone"
+    _VBAR_TIMING_DIR="$2/timing"
+    cd "$2/clone/repo/sub" || exit 90
+    _vbar_cleanup 2>"$2/cleanup.err"
+    echo "rc=$?"
+    # Both trees are gone, and the shell is not left standing in a deleted dir.
+    [ ! -e "$2/clone" ] && [ ! -e "$2/timing" ] || { echo "not removed"; exit 91; }
+    [ -d . ] || { echo "cwd was removed under the shell"; exit 92; }
+    # An external command forked after the cleanup (what a trap would run next).
+    rm -rf "$2/never-there" 2>>"$2/cleanup.err"
+  ' _ "$BAR" "$TMP"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ -z "$(cat "$TMP/cleanup.err")" ] || { echo "stderr: $(cat "$TMP/cleanup.err")"; return 1; }
+}

@@ -785,7 +785,14 @@ _vbar_lock_release() {
 # _vbar_cleanup — every exit path of `run`/`run-clean`: the lock, then the clone.
 # The kernel releases the flock when the bar exits however it exits; this trap
 # only tidies the info file early and removes the clone.
+#
+# FIRST step out of the tree: run-clean's cwd is inside the clone it removes
+# here, and a command forked after that (the timing dir's rm, only in a timed
+# run) would start from a removed directory -- bash 5.3 then warns "shell-init:
+# error retrieving current directory" on stderr (AB#1114). `/` always exists.
+# DEFERRED: AB#1118 (S1, S2, CR1, R2, R4)
 _vbar_cleanup() {
+  cd / 2>/dev/null || true
   _vbar_lock_release
   if [ -n "${_VBAR_CLONE:-}" ]; then rm -rf "$_VBAR_CLONE"; _VBAR_CLONE=""; fi
   if [ -n "${_VBAR_TIMING_DIR:-}" ]; then rm -rf "$_VBAR_TIMING_DIR"; _VBAR_TIMING_DIR=""; fi
