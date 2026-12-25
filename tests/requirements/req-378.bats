@@ -75,12 +75,25 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
   grep -qE '\.claude\.json' <<<"$deny_list"
 }
 
-@test "REQ-378: broad allow list is still present (autonomy preserved)" {
+# AB#1110: the file-tool wildcards (Read(*)/Write(*)/Edit(*)/MultiEdit(*)) are
+# gone. Bash(*) stays, so Bash autonomy is pinned here. File edits are
+# pre-approved by one cwd-anchored rule, Edit(./**): Claude Code matches Write,
+# NotebookEdit and legacy MultiEdit against Edit(path) rules, and a `./path`
+# pattern is relative to the current directory (docs: permissions § How path
+# patterns match). Reads need no rule inside the working directories.
+@test "REQ-378: allow list keeps Bash(*) and pre-approves file edits only under the working directory (autonomy preserved)" {
   allow_list=$(jq -r '.permissions.allow[]' "$SETTINGS")
-  grep -qE '^Bash\(\*\)$' <<<"$allow_list"
-  grep -qE '^Read\(\*\)$' <<<"$allow_list"
-  grep -qE '^Write\(\*\)$' <<<"$allow_list"
-  grep -qE '^Edit\(\*\)$' <<<"$allow_list"
+  grep -qxF 'Bash(*)' <<<"$allow_list"
+  grep -qxF 'Edit(./**)' <<<"$allow_list"
+  for rule in 'Read(*)' 'Write(*)' 'Edit(*)' 'MultiEdit(*)'; do
+    # `! grep` would not fail the test (errexit ignores a negated command).
+    if grep -qxF "$rule" <<<"$allow_list"; then
+      echo "wildcard file-tool allow still present: $rule" >&2
+      return 1
+    fi
+  done
+  # Exactly these two allow rules: a new allow entry is a widening, not a refactor.
+  [ "$(jq '.permissions.allow | length' "$SETTINGS")" -eq 2 ]
 }
 
 # --- Spec pass (AB#1110): the allow list must not blanket-grant file tools ---
