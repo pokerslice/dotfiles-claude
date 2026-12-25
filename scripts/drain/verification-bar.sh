@@ -790,6 +790,7 @@ _vbar_lock_release() {
 # here, and a command forked after that (the timing dir's rm, only in a timed
 # run) would start from a removed directory -- bash 5.3 then warns "shell-init:
 # error retrieving current directory" on stderr (AB#1114). `/` always exists.
+# DEFERRED: AB#1118 (S1, S2, CR1, R2, R4)
 _vbar_cleanup() {
   cd / 2>/dev/null || true
   _vbar_lock_release

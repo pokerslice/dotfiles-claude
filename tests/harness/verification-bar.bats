@@ -2015,6 +2015,7 @@ _assert_untimed_bar() {
 # cleanup must step out of the tree first. This drives _vbar_cleanup directly, so
 # it needs no report writer and holds on every host; the same-shaped exit trap
 # under a timed run is what failed the six AB#793 tests on macOS.
+# DEFERRED: AB#1118 (R1, R3, A1)
 @test "AB#1114: the bar's cleanup leaves the clone before removing it, so nothing runs from a removed cwd and stderr stays empty" {
   mkdir -p "$TMP/clone/repo/sub" "$TMP/timing/step-1"
   run bash -c '
