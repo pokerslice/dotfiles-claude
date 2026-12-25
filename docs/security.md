@@ -99,19 +99,26 @@ not deny-by-default. The installed source of truth is
   session's current directory runs without a prompt. Claude Code matches every
   file-editing tool (Write, NotebookEdit and legacy MultiEdit included) against
   `Edit(path)` rules, and anchors a `./path` pattern at the current directory,
-  not at the settings file. An edit anywhere else, an `--add-dir` directory
-  included, gets the permission mode's default, which in Manual mode is a
-  prompt. Reads have no allow rule: Claude Code reads without a prompt inside
-  the working directories and prompts outside them. That is Claude Code
-  behaviour, not verified by anything in this repo. The file-tool wildcards
-  `Read(*)`, `Write(*)`, `Edit(*)` and `MultiEdit(*)` are gone. Claude Code
-  before v2.1.317 reads a file-tool `(*)` allow rule as the bare tool name,
-  which allows every path; later versions narrow it to the working
-  directories and warn at startup. `tests/requirements/req-378.bats` asserts
-  the allow list's shape: exactly these two rules, and no file-tool wildcard
-  or unscoped file-tool entry. That `Edit(./**)` pre-approves an in-repo edit,
-  and that the startup warnings are gone, is unverified until a session is
-  started on the re-installed settings (open, AB#1110).
+  not at the settings file. The current directory is not fixed at launch: it
+  follows `/cd`, and a Bash `cd` within the working directories, so it can be
+  an `--add-dir` directory. An edit outside the current directory gets the
+  permission mode's default, which in Manual mode is a prompt. Reads have no
+  allow rule: Claude Code reads without a prompt inside the working
+  directories and prompts outside them. That is Claude Code behaviour, not
+  verified by anything in this repo. Allow rules only pre-approve; they
+  confine nothing. An edit outside `./**` still runs once the prompt is
+  approved, or when the permission mode approves it. The setting that
+  enforces confinement is `permissions.blockWritesOutsideWorkingDirectories`,
+  and it is not used here: no shipped settings file sets it, and no test
+  checks that. The file-tool wildcards `Read(*)`, `Write(*)`, `Edit(*)` and
+  `MultiEdit(*)` are gone. Claude Code before v2.1.317 reads a file-tool
+  `(*)` allow rule as the bare tool name, which allows every path; later
+  versions narrow it to the working directories and warn at startup.
+  `tests/requirements/req-378.bats` asserts the allow list's shape: exactly
+  these two rules, and no file-tool wildcard or unscoped file-tool entry. That
+  `Edit(./**)` pre-approves an in-repo edit, and that the startup warnings are
+  gone, is unverified until a session is started on the re-installed settings
+  (open, AB#1121).
 - `permissions.deny` blocks `Bash(sudo:*)`; read/write/edit of the credential
   stores (`secrets.env`, `~/.ssh/**`, `~/.aws/**`, `~/.claude.json`); and
   Write/Edit of the governance files (`~/.claude/settings.json`,
@@ -435,13 +442,27 @@ What the shipped `sandbox` block configures:
    allow rule shipped until AB#1110, since Claude Code merges the paths of
    `Edit(...)` allow rules into the sandbox write allowlist; not confirmed —
    which makes the write confinement unproven (**AB#733**). AB#1110 replaced
-   that rule with `Edit(./**)`, which adds only the current directory; whether
-   the `*` is gone from a session started on the re-installed settings is not
-   yet observed (AB#769). *Reads* are **not** an allowlist: the sandbox read
-   policy is deny-only, so Bash can read any path that is not explicitly
-   denied; `allowRead` entries only re-allow paths inside a denied region. The
-   credential-store `Read(…)` deny rules are what keep `~/.ssh`, `~/.aws`,
-   `secrets.env` and `~/.claude.json` out of reach.
+   that rule with `Edit(./**)`. That rule is expected to add the current
+   directory to the sandbox write allowlist; this is not yet observed. No
+   Claude Code document says which anchor an `Edit(./**)` allow rule from user
+   settings takes as a sandbox path, and Claude Code's settings reference
+   resolves a `./` sandbox path in user settings against `~/.claude` (Claude
+   Code behaviour, not verified by anything in this repo). The check that
+   settles it runs **before** AB#1110 merges: the operator starts a session on
+   the worktree's settings, opens `/sandbox`, and confirms that the
+   writes-allowed list has no bare `*` and no `~/.claude` path other than
+   `gate-log.jsonl` and the two inert `${…}` literals. A `~/.claude` path
+   there means the change does not land. That check is a process step;
+   nothing in this repo runs or enforces it. The bare `*` was already absent
+   from the sandbox write list before the change, on Claude Code 2.1.358 with
+   the old `Edit(*)` rule still installed, so its absence afterwards cannot
+   confirm the AB#769 hypothesis that `Edit(*)` was its source. The live check
+   on a session started on the re-installed settings is open (AB#1121).
+   *Reads* are **not** an allowlist: the sandbox read policy is deny-only, so
+   Bash can read any path that is not explicitly denied; `allowRead` entries
+   only re-allow paths inside a denied region. The credential-store `Read(…)`
+   deny rules are what keep `~/.ssh`, `~/.aws`, `secrets.env` and
+   `~/.claude.json` out of reach.
 2. **Network isolation** — sandboxed Bash reaches the domains in
    `sandbox.network.allowedDomains` (`dev.azure.com`, `github.com`, and the
    GitHub content CDNs for dependency downloads) without a prompt. An unlisted
