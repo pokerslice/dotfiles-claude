@@ -82,3 +82,32 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
   grep -qE '^Write\(\*\)$' <<<"$allow_list"
   grep -qE '^Edit\(\*\)$' <<<"$allow_list"
 }
+
+# --- Spec pass (AB#1110): the allow list must not blanket-grant file tools ---
+
+# @verifies REQ-378
+@test "REQ-378: Default-deny permissions - allow list has no blanket Read/Write/Edit/MultiEdit grant" {
+  # An action not explicitly permitted is denied by default, so the file tools
+  # must not be allowed wholesale with a bare wildcard.
+  run jq -r '.permissions.allow[]' "$SETTINGS"
+  [ "$status" -eq 0 ]
+  for tool in Read Write Edit MultiEdit; do
+    if grep -qxF "${tool}(*)" <<<"$output"; then
+      echo "blanket allow still present: ${tool}(*)" >&2
+      return 1
+    fi
+  done
+}
+
+# @verifies REQ-378
+@test "REQ-378: Least agency per agent - no file-tool allow entry is unscoped" {
+  # Any remaining Read/Write/Edit/MultiEdit allow must be scoped, not a bare
+  # tool name or a match-everything pattern.
+  run jq -r '.permissions.allow[]' "$SETTINGS"
+  [ "$status" -eq 0 ]
+  bad=$(grep -E '^(Read|Write|Edit|MultiEdit)(\((\*|\*\*|//\*\*|/\*\*)?\))?$' <<<"$output" || true)
+  if [ -n "$bad" ]; then
+    echo "unscoped file-tool allow entries: $bad" >&2
+    return 1
+  fi
+}
