@@ -124,3 +124,54 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
     return 1
   fi
 }
+
+# --- Binding pass (AB#1110): edge cases ---
+
+# @verifies REQ-378
+@test "REQ-378: Default-deny permissions - settings.base.json, settings.json and settings.example.json carry the same allow list" {
+  base=$(jq -c '.permissions.allow | sort' "$SETTINGS")
+  for f in settings.json settings.example.json; do
+    other=$(jq -c '.permissions.allow | sort' "${REPO_ROOT}/${f}")
+    if [ "$base" != "$other" ]; then
+      echo "allow list in ${f} differs: ${other} vs ${base}" >&2
+      return 1
+    fi
+  done
+}
+
+# @verifies REQ-378
+@test "REQ-378: Least agency per agent - Edit(./**) is the only file-tool allow entry and no file tool has a match-everything pattern" {
+  for f in "$SETTINGS" "${REPO_ROOT}/settings.json" "${REPO_ROOT}/settings.example.json"; do
+    run jq -r '.permissions.allow[] | select(test("^(Read|Write|Edit|MultiEdit|NotebookEdit)(\\(|$)"))' "$f"
+    [ "$status" -eq 0 ]
+    if [ "$output" != 'Edit(./**)' ]; then
+      echo "file-tool allow entries in ${f}: ${output}" >&2
+      return 1
+    fi
+  done
+}
+
+# @verifies REQ-378
+@test "REQ-378: Default-deny permissions - every deny entry from before the allow-list change is still present" {
+  # 15 deny entries at base f159b5c; the allow change must not drop any. The
+  # security-critical ones are named above; this pins the rest by count and by
+  # the Read/Edit credential-path families.
+  # settings.example.json is a smaller reference template (9 deny entries, not
+  # touched by AB#1110), so only the two 15-entry files are checked here.
+  for f in "$SETTINGS" "${REPO_ROOT}/settings.json"; do
+    [ "$(jq '.permissions.deny | length' "$f")" -ge 15 ]
+    for rule in 'Bash(sudo:*)' \
+      'Read(//**/.claude/secrets.env)' 'Edit(//**/.claude/secrets.env)' \
+      'Read(secrets.env)' 'Edit(secrets.env)' \
+      'Read(//**/.ssh/**)' 'Edit(//**/.ssh/**)' \
+      'Read(//**/.aws/**)' 'Edit(//**/.aws/**)' \
+      'Read(//**/.claude.json)' 'Edit(//**/.claude.json)' \
+      'Edit(//**/.claude/settings.json)' 'Edit(//**/.claude/hooks/**)' \
+      'Edit(//**/.claude/gate-log.jsonl)'; do
+      if ! jq -e --arg r "$rule" '.permissions.deny | index($r)' "$f" >/dev/null; then
+        echo "deny entry missing from ${f}: ${rule}" >&2
+        return 1
+      fi
+    done
+  done
+}
