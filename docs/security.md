@@ -448,16 +448,32 @@ What the shipped `sandbox` block configures:
    settings takes as a sandbox path, and Claude Code's settings reference
    resolves a `./` sandbox path in user settings against `~/.claude` (Claude
    Code behaviour, not verified by anything in this repo). The check that
-   settles it runs **before** AB#1110 merges: the operator starts a session on
-   the worktree's settings, opens `/sandbox`, and confirms that the
-   writes-allowed list has no bare `*` and no `~/.claude` path other than
-   `gate-log.jsonl` and the two inert `${…}` literals. A `~/.claude` path
-   there means the change does not land. That check is a process step;
-   nothing in this repo runs or enforces it. The bare `*` was already absent
-   from the sandbox write list before the change, on Claude Code 2.1.358 with
-   the old `Edit(*)` rule still installed, so its absence afterwards cannot
-   confirm the AB#769 hypothesis that `Edit(*)` was its source. The live check
-   on a session started on the re-installed settings is open (AB#1121).
+   settles it runs **before** AB#1110 merges, and it is valid only with the
+   candidate rule at **user scope**, because the open question is how a `./`
+   sandbox path resolves in user settings. The operator (1) backs up
+   `~/.claude/settings.json`; (2) edits only its `permissions.allow`, to
+   `["Bash(*)","Edit(./**)"]`; (3) confirms with
+   `jq .permissions.allow ~/.claude/settings.json` that no `Read(*)`,
+   `Write(*)`, `Edit(*)` or `MultiEdit(*)` remains; (4) starts a fresh session
+   and reads its sandbox write list in `/sandbox`; and (5) restores the
+   backup. A session started with `claude --settings …` or on a project-scope
+   settings file does **not** count: it tests another scope while the old
+   user-scope rules still merge in. Running the worktree's
+   `scripts/install.sh` is not a way to set it up either: it would re-project
+   the runtime from the worktree. The check is a comparison against a
+   baseline, not an absolute rule. The baseline is the sandbox write list of a
+   drain session on the old settings (Claude Code 2.1.358), whose `~/.claude`
+   entries are `~/.claude/debug` (built in), `~/.claude/${PROJECT_DIR}`,
+   `~/.claude/${TMPDIR}` and `~/.claude/gate-log.jsonl`. The change does not
+   land if the list on the candidate settings has any `~/.claude` entry that
+   is not in that baseline, above all `~/.claude` itself or a glob over it
+   such as `~/.claude/**`, or has a bare `*` anywhere. That check is a process
+   step; nothing in this repo runs or enforces it. The bare `*` was already
+   absent from the sandbox write list before the change, on Claude Code
+   2.1.358 with the old `Edit(*)` rule still installed, so its absence
+   afterwards cannot confirm the AB#769 hypothesis that `Edit(*)` was its
+   source. The live check on a session started on the re-installed settings
+   is open (AB#1121).
    *Reads* are **not** an allowlist: the sandbox read policy is deny-only, so
    Bash can read any path that is not explicitly denied; `allowRead` entries
    only re-allow paths inside a denied region. The credential-store `Read(…)`
