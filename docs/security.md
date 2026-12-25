@@ -65,8 +65,9 @@ the two differ the section and its manifest row win.
   [Observability → What the harness provides today](#what-the-harness-provides-today-partial)).
 - **R3 (REQ-379)** — untrusted content is isolated from agent instructions
   ([Input isolation](#input-isolation-untrusted-content-r3-req-379), partial).
-- **R4 (REQ-378)** — permissions: allow-by-default with an explicit denylist
-  today; deny-by-default with least agency is the target (AB#572)
+- **R4 (REQ-378)** — permissions: allow-by-default for Bash with an explicit
+  denylist today, file edits pre-approved only under the session's current
+  directory (AB#1110); deny-by-default with least agency is the target (AB#572)
   ([Permissions](#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378), partial).
 - **R5 (REQ-381)** — observability: gate-decision logging today; full action
   logging, traceability and OpenTelemetry tracing are target-state
@@ -93,8 +94,24 @@ not deny-by-default. The installed source of truth is
 [`home/settings.base.json`](../home/settings.base.json) — the file
 `scripts/install.sh` renders into every machine's `~/.claude/settings.json`:
 
-- `permissions.allow` grants `Bash(*)`, `Read(*)`, `Write(*)`, `Edit(*)` and
-  `MultiEdit(*)` — anything not denied or asked runs without a prompt.
+- `permissions.allow` holds two rules (AB#1110). `Bash(*)`: any Bash command
+  not denied or asked runs without a prompt. `Edit(./**)`: an edit under the
+  session's current directory runs without a prompt. Claude Code matches every
+  file-editing tool (Write, NotebookEdit and legacy MultiEdit included) against
+  `Edit(path)` rules, and anchors a `./path` pattern at the current directory,
+  not at the settings file. An edit anywhere else, an `--add-dir` directory
+  included, gets the permission mode's default, which in Manual mode is a
+  prompt. Reads have no allow rule: Claude Code reads without a prompt inside
+  the working directories and prompts outside them. That is Claude Code
+  behaviour, not verified by anything in this repo. The file-tool wildcards
+  `Read(*)`, `Write(*)`, `Edit(*)` and `MultiEdit(*)` are gone. Claude Code
+  before v2.1.317 reads a file-tool `(*)` allow rule as the bare tool name,
+  which allows every path; later versions narrow it to the working
+  directories and warn at startup. `tests/requirements/req-378.bats` asserts
+  the allow list's shape: exactly these two rules, and no file-tool wildcard
+  or unscoped file-tool entry. That `Edit(./**)` pre-approves an in-repo edit,
+  and that the startup warnings are gone, is unverified until a session is
+  started on the re-installed settings (open, AB#1110).
 - `permissions.deny` blocks `Bash(sudo:*)`; read/write/edit of the credential
   stores (`secrets.env`, `~/.ssh/**`, `~/.aws/**`, `~/.claude.json`); and
   Write/Edit of the governance files (`~/.claude/settings.json`,
@@ -414,9 +431,13 @@ What the shipped `sandbox` block configures:
    — an observed drain session's effective sandbox lists them as the literal
    paths `~/.claude/${PROJECT_DIR}` and `~/.claude/${TMPDIR}`, so they grant
    nothing. The same observed policy also contains a bare `*` write allow from
-   a settings layer not yet identified — possibly derived from the
-   `Write(*)`/`Edit(*)`/`MultiEdit(*)` allow rules; not confirmed — which makes
-   the write confinement unproven (**AB#733**). *Reads* are **not** an allowlist: the sandbox read
+   a settings layer not yet identified — possibly derived from the `Edit(*)`
+   allow rule shipped until AB#1110, since Claude Code merges the paths of
+   `Edit(...)` allow rules into the sandbox write allowlist; not confirmed —
+   which makes the write confinement unproven (**AB#733**). AB#1110 replaced
+   that rule with `Edit(./**)`, which adds only the current directory; whether
+   the `*` is gone from a session started on the re-installed settings is not
+   yet observed (AB#769). *Reads* are **not** an allowlist: the sandbox read
    policy is deny-only, so Bash can read any path that is not explicitly
    denied; `allowRead` entries only re-allow paths inside a denied region. The
    credential-store `Read(…)` deny rules are what keep `~/.ssh`, `~/.aws`,
