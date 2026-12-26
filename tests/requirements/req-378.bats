@@ -151,6 +151,7 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
   done
 }
 
+# DEFERRED: AB#1121 (R1, R7, R8, A1, A2)
 # @verifies REQ-378
 @test "REQ-378: Default-deny permissions - every deny entry from before the allow-list change is still present" {
   # 15 deny entries at base f159b5c; the allow change must not drop any. The

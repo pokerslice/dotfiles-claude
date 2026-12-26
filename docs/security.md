@@ -479,6 +479,7 @@ What the shipped `sandbox` block configures:
    only re-allow paths inside a denied region. The credential-store `Read(…)`
    deny rules are what keep `~/.ssh`, `~/.aws`, `secrets.env` and
    `~/.claude.json` out of reach.
+   <!-- DEFERRED: AB#1121 (S7, S8, R9, R10, R11, R12, R13, R14) -->
 2. **Network isolation** — sandboxed Bash reaches the domains in
    `sandbox.network.allowedDomains` (`dev.azure.com`, `github.com`, and the
    GitHub content CDNs for dependency downloads) without a prompt. An unlisted
