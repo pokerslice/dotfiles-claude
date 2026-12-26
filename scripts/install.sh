@@ -42,7 +42,14 @@ LINK_ROOT="$REPO_DIR"
 # How a message names SRC_DIR when its path is not one to show: a rollout
 # judges the release in its staging directory, which is gone when the run ends.
 SRC_LABEL=''
+# Why the copy SRC_DIR names is NOT known to be the published release: it failed
+# its verification, or was not verified in this run. While it is set nothing in
+# that copy is run (SR-33): skills_resolve_severity, the one place install.sh
+# runs a script of a release, takes the strictest severity instead of asking it.
+# Set wherever SRC_DIR is pointed at such a copy.
+SRC_UNVERIFIED=''
 
+# DEFERRED: AB#1056 (CR-20, CR-21, CR-23..CR-27, SR-31, SR-34, R41..R49)
 MODE=repair
 DRY_RUN=0
 DO_MCP=1
@@ -534,11 +541,18 @@ skills_show() {
 
 # The severity of an unlisted external skill, resolved once per run and only
 # when there is something to report: SKILLS_SEVERITY is fail or warn, and
-# SKILLS_RUNG_NOTE says why. Called directly, never in $(…), so the globals
-# survive.
+# SKILLS_RUNG_NOTE says why. Resolving it RUNS the release's own
+# scripts/governance-profile.sh, so a copy that is not verified (SRC_UNVERIFIED)
+# is not asked: the top rung applies, whatever was resolved before. Called
+# directly, never in $(…), so the globals survive.
 SKILLS_SEVERITY=''
 SKILLS_RUNG_NOTE=''
 skills_resolve_severity() {
+  if [ -n "$SRC_UNVERIFIED" ]; then
+    SKILLS_SEVERITY=fail
+    SKILLS_RUNG_NOTE="$SRC_UNVERIFIED, so nothing in it is run to resolve its governance rung, and the top rung applies"
+    return 0
+  fi
   [ -n "$SKILLS_SEVERITY" ] && return 0
   local posture='' profile='' top='' rc=0
   posture="$(bash "$SRC_DIR/scripts/governance-profile.sh" --repo "$SRC_DIR" --with-vocabulary 2>/dev/null)" || rc=$?
@@ -633,13 +647,15 @@ skills_source_admitted() {
 # repository's reviewed files. So is a symlink ABOVE it (home -> elsewhere):
 # its physical path is compared with the repository's. Reported once (not per
 # skill); returns 1 at fail severity, where the caller projects nothing from it.
+# A release without the directory fails at every rung (target_missing).
 skills_source_dir_usable() {
   local src="$SRC_DIR/$SKILLS_SRC_REL" phys repo
   if [ -L "$src" ]; then
     skills_finding "$src is a symlink (→ $(skills_show "$(readlink "$src")")) — every skill projected from it would be external content, not this repository's reviewed files, and at the top rung nothing is projected from it. Replace the link with the directory"
     return
   fi
-  [ -d "$src" ] || return 0
+  # Missing: no skill would be projected, and the run would say it was done.
+  [ -d "$src" ] || { target_missing "$CLAUDE_DIR/$SKILLS_LINK_REL" "$SKILLS_SRC_REL"; return 1; }
   phys="$(cd -P "$src" 2>/dev/null && pwd)" || phys=''
   repo="$(cd -P "$SRC_DIR" 2>/dev/null && pwd)" || repo=''
   [ -n "$phys" ] && [ -n "$repo" ] && [ "$phys" = "$repo/$SKILLS_SRC_REL" ] && return 0
@@ -1043,19 +1059,50 @@ origin_net() {
 
 # origin_err — git's own words from origin_net, as they may be printed: its
 # first lines (git names the cause first and generic advice after), one line,
-# no control character, any user-info in a URL masked.
-origin_err() {
-  local e=''
+# no control character, all user-info masked: the user-info of <url>, the origin
+# asked, wherever it is quoted (its spelling may hold a space or a quote), and
+# then every word up to its last '@' (a URL git or ssh rewrote, or shortened to
+# user@host).
+origin_err() {  # <url>
+  local e='' ui out=''
   if [ -f "$RUN_WORK/origin.err" ]; then
     e="$(grep -v '^[[:space:]]*$' "$RUN_WORK/origin.err" | head -n 3 | LC_ALL=C tr '\n' ' ' | LC_ALL=C tr -d '[:cntrl:]')" || e=''
   fi
-  e="$(printf '%s' "$e" | sed -E 's|([A-Za-z][A-Za-z0-9+.-]*://)[^/?# ]*@|\1***@|g')"
+  if [ "$(origin_show "$1")" != "$1" ]; then
+    ui="${1%@*}@"
+    [[ ! "$ui" =~ $ORIGIN_SCHEME_RE ]] || ui="${ui#"${BASH_REMATCH[0]}"}"
+    while [ "$ui" != @ ]; do
+      case "$e" in
+        *"$ui"*) out="$out${e%%"$ui"*}***@" e="${e#*"$ui"}" ;;
+        *) break ;;
+      esac
+    done
+    e="$out$e"
+  fi
+  e="$(printf '%s' "$e" | LC_ALL=C sed -E "s|([A-Za-z][A-Za-z0-9+.-]*://)?[^[:space:]'\"]*@|\\1***@|g")"
   printf '%s' "${e:-git printed nothing}"
 }
 
-# origin_show <url> — the URL as it may be printed: any user-info is masked.
+# origin_show <url> — the URL as it may be printed, a refused one included: no
+# user-info, whatever the URL's shape (SR-35) — with a scheme, behind a transport
+# helper (ext::https://…), scp-like (user@host:path), without a scheme, holding a
+# '/', a space or a newline in the password. Everything before the LAST '@' is
+# masked but a leading '<scheme>://', so an '@' in a URL's path hides the host
+# too. Only an absolute or ./ ../ path is shown as it is, and only when no ':'
+# comes before the '@'. No other function prints an origin URL.
+ORIGIN_SCHEME_RE='^[A-Za-z][A-Za-z0-9+.-]*://'
 origin_show() {
-  printf '%s' "$1" | sed -E 's|^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@|\1***@|'
+  local u="$1" pre=''
+  case "$u" in
+    *@*) ;;
+    *) printf '%s' "$u"; return 0 ;;
+  esac
+  case "$u" in
+    //*|*:*@*) ;;
+    /*|./*|../*) printf '%s' "$u"; return 0 ;;
+  esac
+  [[ ! "$u" =~ $ORIGIN_SCHEME_RE ]] || pre="${BASH_REMATCH[0]}"
+  printf '%s***@%s' "$pre" "${u##*@}"
 }
 
 # origin_url_problem <url> — why install.sh would not ask <url> (and return 1):
@@ -1145,7 +1192,7 @@ origin_ask() {
     return 1
   fi
   if ! out="$(origin_net ls-remote --symref "$url" HEAD "refs/tags/$tag" "refs/tags/$tag^{}")"; then
-    ORIGIN_WHY="git ls-remote failed: $(origin_err)"
+    ORIGIN_WHY="git ls-remote failed: $(origin_err "$url")"
     return 1
   fi
   while IFS= read -r line; do
@@ -1171,7 +1218,7 @@ origin_ask() {
   fi
   if ! origin_net fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
          ${shallow[@]+"${shallow[@]}"} "$url" "${spec[@]}" >/dev/null; then
-    ORIGIN_WHY="git fetch failed: $(origin_err)"
+    ORIGIN_WHY="git fetch failed: $(origin_err "$url")"
     return 1
   fi
   if ! got="$(fresh_git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)" \
@@ -1216,9 +1263,10 @@ release_clone_problem() {
     echo "carries a replace ref ($r), which substitutes one object for another"
     return 1
   fi
-  r="$(rel_git config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor|remote\..*\.partialclonefilter)$' 2>/dev/null | head -n 1)" || r=''
+  r="$(rel_git config --name-only --get-regexp '^(extensions\.partialclone|remote\..*\.promisor|remote\..*\.partialclonefilter)$' 2>/dev/null | head -n 1)" || r=''
   if [ -n "$r" ]; then
-    echo "is a partial clone (${r%% *}), whose missing objects git fetches on demand through the clone's own configuration"
+    # The key can hold a URL: git names an unnamed remote by it (SR-35).
+    echo "is a partial clone ($(origin_show "$r")), whose missing objects git fetches on demand through the clone's own configuration"
     return 1
   fi
   return 0
@@ -1658,6 +1706,30 @@ release_published() {
   return 0
 }
 
+# release_exec_problem <dir> <paths file> — print the first file under <dir>
+# whose execute bit is not what the release's tree records, and return 1 (SR-32);
+# nothing and 0 when none differs. <paths file> lists the tree's executable files
+# (git mode 100755), one per line, sorted (LC_ALL=C). As release_export writes
+# them, an executable has all three execute bits (0555) and any other file, the
+# manifest included, has none (0444): a hook without its bit exits 126, which
+# Claude Code does not read as a refusal.
+release_exec_problem() {
+  local p
+  p="$( (cd "$1" && find . -type f -perm -111 -print) | sed 's|^\./||' | LC_ALL=C sort \
+        | LC_ALL=C comm -23 "$2" -)" || { printf 'its execute bits could not be read'; return 1; }
+  if [ -n "$p" ]; then
+    printf '%s is not executable, but the release has it executable' "${p%%$'\n'*}"
+    return 1
+  fi
+  p="$( (cd "$1" && find . -type f \( -perm -100 -o -perm -010 -o -perm -001 \) -print) | sed 's|^\./||' | LC_ALL=C sort \
+        | LC_ALL=C comm -13 "$2" -)" || { printf 'its execute bits could not be read'; return 1; }
+  if [ -n "$p" ]; then
+    printf '%s is executable, but the release does not have it executable' "${p%%$'\n'*}"
+    return 1
+  fi
+  return 0
+}
+
 # release_verify_copy <dir> <tag> — is the copy of release <tag> in the store
 # exactly what its manifest says (SR-5, R5)? Every file is re-hashed (sha256
 # and git blob id) and every link re-read; anything the manifest does not list
@@ -1668,8 +1740,8 @@ release_published() {
 # from the fresh repository that commit was fetched into from origin
 # (release_published, or release_verify_tag for a re-rolled tag — never the
 # clone's objects, SR-16): that commit's tree must be the manifest's, file by
-# file. Prints the problem and returns 1, or prints a one-line summary and
-# returns 0.
+# file, and every file's execute bit the tree's (release_exec_problem). Prints
+# the problem and returns 1, or prints a one-line summary and returns 0.
 release_verify_copy() (
   local dir="$1" tag="$2" t why commit tree n_files n_links p want got lt
   why="$(release_manifest_problem "$dir" "$tag")" || { echo "$why"; exit 1; }
@@ -1767,8 +1839,12 @@ release_verify_copy() (
     echo "has a manifest naming commit $commit, whose tree is not the manifest's $tree"
     exit 1
   fi
+  : >"$t/exec.git"
   fresh_git ls-tree -r -z --full-tree "$commit" 2>/dev/null | while IFS= read -r -d '' p; do
     lt="${p%%$'\t'*}"
+    case "${lt%% *}" in
+      100755) printf '%s\n' "${p#*$'\t'}" >>"$t/exec.git" ;;
+    esac
     case "${lt%% *}" in
       120000) printf '%s\tL%s\n' "${p#*$'\t'}" "${lt##* }" ;;
       *) printf '%s\t%s\n' "${p#*$'\t'}" "${lt##* }" ;;
@@ -1784,6 +1860,11 @@ release_verify_copy() (
   } | LC_ALL=C sort >"$t/man.tsv"
   if ! cmp -s "$t/git.tsv" "$t/man.tsv"; then
     echo "has a manifest that does not match commit $commit file by file ($(LC_ALL=C comm -3 "$t/git.tsv" "$t/man.tsv" | head -n 1 | cut -f1 | tr -d '\t'))"
+    exit 1
+  fi
+  LC_ALL=C sort -o "$t/exec.git" "$t/exec.git"
+  if ! why="$(release_exec_problem "$dir" "$t/exec.git")"; then
+    echo "does not have the file modes of commit $commit: $why"
     exit 1
   fi
   echo "release $tag matches its manifest ($n_files files, $n_links links), and the manifest matches commit $commit as origin publishes it"
@@ -1854,6 +1935,53 @@ release_verify_tag() {
   fi
   REL_COMMIT="$commit"
   REL_TREE="$(fresh_git rev-parse "$commit^{tree}")"
+}
+
+# release_tree_entry <commit> <path> — what <path> of the fetched commit is, its
+# symlinks followed inside the tree, as "<blob|tree> <object id>", and 0; 1 when
+# it is not there, dangles, or leaves the tree.
+release_tree_entry() {
+  local out
+  out="$(printf '%s:%s\n' "$1" "$2" \
+    | fresh_git cat-file --batch-check='%(objecttype) %(objectname)' --follow-symlinks 2>/dev/null)" || return 1
+  case "$out" in
+    'blob '*|'tree '*) printf '%s' "$out" ;;
+    *) return 1 ;;
+  esac
+}
+
+# release_tree_targets <commit> — the target_missing findings a rollout's
+# preflight would make (CR-22), made on the tree fetched from origin, for a dry
+# run, which exports nothing: every entry of the projection map, home/skills and
+# each link in it, and the forge port. Returns 1 when it found any.
+release_tree_targets() {
+  local commit="$1" link target dir rec name found=0 before="${#failures[@]}"
+  while IFS='|' read -r link target; do
+    [ -n "$link" ] || continue
+    release_tree_entry "$commit" "$target" >/dev/null || target_missing "$CLAUDE_DIR/$link" "$target"
+  done < <(projections)
+  # Dot-named entries are skipped: the preflight's globs do not see them.
+  if dir="$(release_tree_entry "$commit" "$SKILLS_SRC_REL")" && [ "${dir%% *}" = tree ]; then
+    while IFS= read -r -d '' rec; do
+      name="${rec#*$'\t'}"
+      case "$name" in .*) continue ;; esac
+      case "$rec" in 120000\ *) ;; *) continue ;; esac
+      release_tree_entry "$commit" "$SKILLS_SRC_REL/$name" >/dev/null \
+        || target_missing "$CLAUDE_DIR/$SKILLS_LINK_REL/$name" "$SKILLS_SRC_REL/$name"
+    done < <(fresh_git ls-tree -z "${dir#* }" 2>/dev/null)
+  else
+    target_missing "$CLAUDE_DIR/$SKILLS_LINK_REL" "$SKILLS_SRC_REL"
+  fi
+  if dir="$(release_tree_entry "$commit" "$FORGE_SRC_REL")" && [ "${dir%% *}" = tree ]; then
+    while IFS= read -r -d '' rec; do
+      name="${rec#*$'\t'}"
+      case "$rec" in 100*) ;; *) continue ;; esac
+      # shellcheck disable=SC2254  # FORGE_PORT_GLOB is a pattern
+      case "$name" in "$FORGE_NOT_PROJECTED"|.*) ;; $FORGE_PORT_GLOB) found=1 ;; esac
+    done < <(fresh_git ls-tree -z "${dir#* }" 2>/dev/null)
+  fi
+  [ "$found" -eq 1 ] || target_missing "$CLAUDE_DIR/$FORGE_LINK_REL/$FORGE_PORT_GLOB" "$FORGE_SRC_REL/$FORGE_PORT_GLOB"
+  [ "${#failures[@]}" -eq "$before" ]
 }
 
 # The materialiser release_export runs (perl, a dependency): it reads the
@@ -2005,6 +2133,14 @@ release_export() {
   n="$(wc -l <"$x/want" | tr -d ' ')"
   if [ "$n" -eq 0 ] || ! cmp -s "$x/want" "$x/got"; then
     bad "the export of $tag does not match its tree ($(diff "$x/want" "$x/got" | grep '^[<>]' | head -n 1))"
+    return 1
+  fi
+  # Its modes: the execute bit of every file, as in the tree (SR-32).
+  while IFS= read -r -d '' rec; do
+    case "$rec" in 100755\ *) printf '%s\n' "${rec#*$'\t'}" ;; esac
+  done <"$x/tree" | LC_ALL=C sort >"$x/exec"
+  if ! why="$(release_exec_problem "$dir" "$x/exec")"; then
+    bad "the export of $tag does not have the file modes of its tree: $why"
     return 1
   fi
   # The manifest: per file its path, sha256 and blob id; per link its target;
@@ -2295,8 +2431,24 @@ migrate_from_symlink() {
 }
 
 # ── Step B: projection symlinks ───────────────────────────────────────────────
+# target_missing <link> <repo path> — record that the release being judged holds
+# nothing at <repo path>, so <link> would dangle (CR-22). A rollout, rollback or
+# repair makes this finding in its preflight, before the commit point, and is
+# refused on it; a rollout's dry run makes it on the tree fetched from origin
+# (release_tree_targets).
+target_missing() {
+  bad "${SRC_LABEL:-$SRC_DIR} holds no $(skills_show "$2"), so $(skills_show "$1") would point at nothing — a release that lacks an artifact this installer projects is not put into effect. What is projected is this clone's map ($REPO_DIR): run install.sh from a clone at that release, or roll out one that holds it"
+}
+
+# link_to <link> <repo path> — link ~/.claude's <link> to <repo path> of the
+# release in effect, through LINK_ROOT. Judged first of all, an existing link
+# included: SRC_DIR must hold <repo path>.
 link_to() {
-  local link="$1" target="$2"
+  local link="$1" target="$LINK_ROOT/$2"
+  if [ ! -e "$SRC_DIR/$2" ]; then
+    target_missing "$link" "$2"
+    return 0
+  fi
   # After a virtual (dry-run) migration the runtime dir doesn't exist yet, so
   # inspecting $link would follow the stale symlink into the repo.
   if [ "$VIRTUAL_MIGRATION" -eq 1 ]; then
@@ -2333,7 +2485,7 @@ project_tree() {
   local entry link target
   while IFS='|' read -r link target; do
     [ -n "$link" ] || continue
-    link_to "$CLAUDE_DIR/$link" "$LINK_ROOT/$target"
+    link_to "$CLAUDE_DIR/$link" "$target"
   done < <(projections)
 
   project_skills
@@ -2365,8 +2517,10 @@ project_skills() {
     [ -L "$entry" ] || [ -d "$entry" ] || continue
     name="${entry##*/}"
     skills_source_admitted "$name" || continue
+    # A link in home/skills that resolves to nothing in the release (CR-22).
+    [ -e "$entry" ] || { target_missing "$dir/$name" "$SKILLS_SRC_REL/$name"; continue; }
     [ "$project" -eq 1 ] && [ -d "$entry" ] || continue
-    link_to "$dir/$name" "$LINK_ROOT/$SKILLS_SRC_REL/$name"
+    link_to "$dir/$name" "$SKILLS_SRC_REL/$name"
     SKILLS_LINKED+=("$name")
   done
   # Reported by APPLY too, not only by --check: a projector that leaves an
@@ -2400,7 +2554,7 @@ project_forge_port() {
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     found=1
-    link_to "$dir/$name" "$LINK_ROOT/$FORGE_SRC_REL/$name"
+    link_to "$dir/$name" "$FORGE_SRC_REL/$name"
   done < <(forge_port_files)
   if [ "$found" -eq 0 ]; then
     bad "no forge port files found under $SRC_DIR/$FORGE_SRC_REL — an onboarded project would have no code-host port to publish through"
@@ -2902,7 +3056,9 @@ check_projection() {
         CHECK_TAG="$REL_TAG"
         if why="$(release_manifest_problem "$REL_DIR" "$REL_TAG")"; then
           have_release=1
-          SRC_DIR="$REL_DIR"
+          # Judged below whatever the verification says, but not run until it
+          # has passed (SR-33).
+          SRC_DIR="$REL_DIR" SRC_UNVERIFIED="the copy of $REL_TAG in the store is not verified"
           ok "release in effect: $REL_TAG (commit $(jq -r '.commit' "$REL_DIR/$RELEASE_MANIFEST"), $STORE/current)"
           # Still published at the origin it was verified against (SR-15);
           # then its content, file by file and link by link, anchored to the
@@ -2910,6 +3066,7 @@ check_projection() {
           if ! release_published "$REL_DIR" "$REL_TAG"; then
             bad "the release in effect, $REL_TAG, $REL_PUB_WHY — only a published release may be in effect: roll out a published one"
           elif why="$(release_verify_copy "$REL_DIR" "$REL_TAG")"; then
+            SRC_UNVERIFIED=''
             ok "$REL_TAG is published: origin ($(origin_show "$REL_PUB_ORIGIN"), recorded at rollout) names commit $(jq -r '.commit' "$REL_DIR/$RELEASE_MANIFEST") as $REL_TAG"
             ok "$why"
           else
@@ -3199,6 +3356,8 @@ check_skills_projection() {
     [ -L "$entry" ] || [ -d "$entry" ] || continue
     name="${entry##*/}"
     skills_source_admitted "$name" || continue
+    # A link in home/skills that resolves to nothing in the release (CR-22).
+    [ -e "$entry" ] || { target_missing "$dir/$name" "$SKILLS_SRC_REL/$name"; continue; }
     [ "$project" -eq 1 ] && [ -d "$entry" ] || continue
     check_link "$dir/$name" "$LINK_ROOT/$SKILLS_SRC_REL/$name"
   done
@@ -3758,7 +3917,9 @@ switch_undo() {
   settings_restore || whole=0
   if [ "$whole" -eq 1 ]; then
     journal_clear
-    SRC_DIR="$(cd -P "$STORE/current" && pwd)"
+    # Its copy was not verified in this run: only the new release was (SR-33).
+    SRC_DIR="$(cd -P "$STORE/current" && pwd)" SRC_LABEL="release $SWITCH_FROM"
+    SRC_UNVERIFIED="the copy of $SWITCH_FROM in the store was not verified in this run"
     { project_tree; } || true
     say "  the switch to $SWITCH_TO was undone — the release in effect is $SWITCH_FROM again, with its settings and links"
   else
@@ -3789,7 +3950,7 @@ rollout() {
   say "== Release $tag =="
   release_verify_tag "$tag" || return 0
   if [ "$REL_UNASKED" -eq 1 ]; then
-    say "  note: no release store exists yet ($STORE), so this dry run did not ask origin ($(origin_show "$ORIGIN_RECORD")) whether $tag is published — install.sh fetches from origin only into a work directory inside the store, never into \$TMPDIR; the rollout creates the store and verifies $tag before anything is put into effect"
+    say "  note: no release store exists yet ($STORE), so this dry run did not ask origin ($(origin_show "$ORIGIN_RECORD")) whether $tag is published, nor judge whether it holds every artifact to project — install.sh fetches from origin only into a work directory inside the store, never into \$TMPDIR; the rollout creates the store and verifies $tag before anything is put into effect"
   else
     ok "$tag is published: on origin ($(origin_show "$ORIGIN_URL"), the URL this clone names) at $REL_COMMIT, reachable from its default branch"
   fi
@@ -3830,6 +3991,13 @@ rollout() {
 
   # DEFERRED: AB#1056 (R26)
   if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$REL_UNASKED" -eq 0 ]; then
+      SRC_LABEL="release $tag"
+      if ! release_tree_targets "$REL_COMMIT"; then
+        say "  a rollout of $tag would be refused — the release in effect is unchanged (${cur:-none})"
+        return 0
+      fi
+    fi
     act "export $tag ($REL_COMMIT) into $STORE/releases/$tag"
     act "point $STORE/current at releases/$tag${cur:+ (previous: $cur)}"
     say ""

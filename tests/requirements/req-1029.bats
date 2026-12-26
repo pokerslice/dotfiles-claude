@@ -1372,3 +1372,329 @@ sr23_run() {  # <install.sh args...>
   grep -qF "origin ($plain, recorded at rollout)" <<<"$output"
   assert_artifacts_from "$REL_B"
 }
+
+# --- Hardening, AB#1037 round 5's findings (supporting, proves no scenario) ----
+
+# refused_unchanged <label> <release in effect> <repo path> — the last run was
+# refused because the release holds no <repo path>, said nothing was done, and
+# left <release in effect> in effect.
+refused_unchanged() {
+  [ "$status" -ne 0 ] || { echo "$1: not refused: $output" >&2; return 1; }
+  grep -qE "^FAIL: .* holds no $3, so .* would point at nothing" <<<"$output" \
+    || { echo "$1: the missing $3 is not named: $output" >&2; return 1; }
+  lacks "Done — release in effect" - || return 1
+  lacks "dry run — nothing was changed." - || return 1
+  [ "$(readlink "$STORE/current")" = "releases/$2" ] || { echo "$1: current moved" >&2; return 1; }
+}
+# This clone's installer projects one more thing than any release holds.
+newer_map() {
+  awk '{ print } $0 == "templates|templates" { print "rules|home/rules" }' "$WS/scripts/install.sh" > "$PARENT/install.new"
+  cp "$PARENT/install.new" "$WS/scripts/install.sh"
+  bash "$WS/scripts/install.sh" --print-projection | grep -qxF 'link|home/rules|rules||'
+}
+
+# hardening (supporting, proves no scenario): CR-22 — a target the release lacks is found before the commit point
+@test "hardening (supporting, proves no scenario): CR-22 a rollout, rollback or repair whose release lacks a projected artifact is refused before anything changes, and so is its dry run" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.B.json"
+  newer_map
+  local args
+  for args in "" "--rollback" "--release $REL_A" "--release $REL_B" \
+              "--dry-run" "--dry-run --rollback" "--dry-run --release $REL_A" "--dry-run --release $REL_B"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    run bash "$WS/scripts/install.sh" --no-mcp $args
+    refused_unchanged "install.sh $args" "$REL_B" home/rules
+    [ "$(readlink "$STORE/previous")" = "releases/$REL_A" ]
+    [ ! -L "$CLAUDE_DIR/rules" ] && [ ! -e "$CLAUDE_DIR/rules" ]
+    cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.B.json"
+  done
+  # a link that is already right is judged as well: it dangles all the same
+  ln -s "$STORE/current/home/rules" "$CLAUDE_DIR/rules"
+  run bash "$WS/scripts/install.sh" --no-mcp
+  refused_unchanged "a repair with the link already made" "$REL_B" home/rules
+}
+
+# hardening (supporting, proves no scenario): CR-22 — a first rollout has no release to fall back on
+@test "hardening (supporting, proves no scenario): CR-22 a first rollout of a release that lacks a projected artifact puts nothing into effect, and a dry run before any store exists says it did not judge that" {
+  newer_map
+  run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "nor judge whether it holds every artifact to project" <<<"$output"
+  rollout "$REL_A"
+  [ "$status" -ne 0 ]
+  grep -qF "holds no home/rules" <<<"$output"
+  [ ! -e "$STORE/current" ] && [ ! -L "$STORE/current" ]
+  [ ! -L "$CLAUDE_DIR/hooks" ]
+}
+
+# hardening (supporting, proves no scenario): CR-22 — the skills and the forge port alike
+@test "hardening (supporting, proves no scenario): CR-22 a release whose skills or forge port are missing, or whose skill link resolves to nothing, is refused, by its dry run too" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local tag want
+  # an allowlisted home/skills link into the release, whose target is gone
+  printf '{"schema":"skills-allowlist/v1","allow":["linked"]}\n' > "$WS/scripts/skills-allowlist.json"
+  ln -s ../../vendor/linked "$WS/home/skills/linked"
+  release_ws v9.10.0
+  rm "$WS/home/skills/linked"
+  mv "$WS/home/skills" "$WS/skills-elsewhere"
+  release_ws v9.10.1
+  mv "$WS/skills-elsewhere" "$WS/home/skills"
+  rm -rf "$WS/scripts/forge"
+  release_ws v9.10.2
+  for tag in v9.10.0:home/skills/linked v9.10.1:home/skills v9.10.2:; do
+    want="${tag#*:}" tag="${tag%%:*}"
+    run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$tag"
+    if [ -n "$want" ]; then refused_unchanged "dry run of $tag" "$REL_A" "$want"
+    else [ "$status" -ne 0 ]; grep -qF 'holds no scripts/forge/' <<<"$output"; fi
+    grep -qF "a rollout of $tag would be refused — the release in effect is unchanged ($REL_A)" <<<"$output"
+    rollout "$tag"
+    if [ -n "$want" ]; then refused_unchanged "rollout of $tag" "$REL_A" "$want"
+    else [ "$status" -ne 0 ]; grep -qF 'no forge port files found under' <<<"$output"; fi
+    [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+    [ ! -e "$STORE/releases/$tag" ]
+  done
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): CR-22 — --check names the same skill link
+@test "hardening (supporting, proves no scenario): CR-22 --check fails on a projected skill whose link in the release resolves to nothing" {
+  run bash -c '
+    f="$1"; set --; . "$f"
+    MODE=check APPLY=0 SRC_DIR="$HOME/rel" LINK_ROOT="$HOME/rel" CLAUDE_DIR="$HOME/.claude"
+    mkdir -p "$SRC_DIR/scripts" "$SRC_DIR/home/skills" "$CLAUDE_DIR/skills"
+    printf "%s" "{\"schema\":\"skills-allowlist/v1\",\"allow\":[\"gone\"]}" >"$SRC_DIR/scripts/skills-allowlist.json"
+    ln -s ../../vendor/gone "$SRC_DIR/home/skills/gone"
+    ln -s "$SRC_DIR/home/skills/gone" "$CLAUDE_DIR/skills/gone"
+    check_skills_projection; echo "fail=$fail"' _ "$WS/scripts/install.sh"
+  grep -qF 'holds no home/skills/gone' <<<"$output" || { echo "$output" >&2; return 1; }
+  grep -qxF 'fail=1' <<<"$output"
+}
+
+# hardening (supporting, proves no scenario): SR-32 — the execute bit is part of a release
+@test "hardening (supporting, proves no scenario): SR-32 a release copy whose file lost or gained its execute bit fails --check, and is neither repaired nor put back" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local r="$STORE/releases/$REL_A" f want
+  for f in "a-x home/hooks/gate-tracked-edit.sh:is not executable, but the release has it executable" \
+           "g-x home/hooks/lib.sh:is not executable, but the release has it executable" \
+           "u+x home/CLAUDE.md:is executable, but the release does not have it executable" \
+           "o+x home/hooks/projection.list:is executable, but the release does not have it executable" \
+           "u+x .release.json:is executable, but the release does not have it executable"; do
+    want="${f#*:}" f="${f%%:*}"
+    chmod "${f%% *}" "$r/${f#* }"
+    check
+    [ "$status" -ne 0 ] || { echo "chmod $f: --check passed" >&2; return 1; }
+    grep -F "the release in effect, $REL_A, does not have the file modes of commit " <<<"$output" \
+      | grep -qF ": ${f#* } $want" || { echo "chmod $f: $output" >&2; return 1; }
+    run bash "$WS/scripts/install.sh" --no-mcp
+    [ "$status" -ne 0 ]
+    grep -qF "${f#* } $want" <<<"$output"
+    case "$want" in "is not"*) chmod a+x "$r/${f#* }" ;; *) chmod a-x "$r/${f#* }" ;; esac
+    check; [ "$status" -eq 0 ] || { echo "after undoing chmod $f: $output" >&2; return 1; }
+  done
+  # a previous release that lost one is not put back
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  chmod a-x "$r/home/hooks/gate-tracked-edit.sh"
+  rollback
+  [ "$status" -ne 0 ]
+  grep -qF "the previous release $REL_A does not have the file modes of commit " <<<"$output"
+  assert_artifacts_from "$REL_B"
+}
+
+# hardening (supporting, proves no scenario): SR-32 — the export is proved to have the tree's modes
+@test "hardening (supporting, proves no scenario): SR-32 an export that did not get the tree's execute bits is not put into effect" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  # a perl whose export leaves one hook without its bit, as a filesystem that drops modes would
+  local bin="$PARENT/perl-shim" real; real="$(command -v perl)"
+  mkdir -p "$bin"
+  printf '#!/bin/bash\n"%s" "$@"; rc=$?\n[ ! -f "${3:-}/home/hooks/lib.sh" ] || chmod a-x "$3/home/hooks/lib.sh"\nexit $rc\n' "$real" > "$bin/perl"
+  chmod +x "$bin/perl"
+  run env PATH="$bin:$PATH" bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "the export of $REL_B does not have the file modes of its tree: home/hooks/lib.sh is not executable" <<<"$output"
+  [ ! -e "$STORE/releases/$REL_B" ]
+  assert_artifacts_from "$REL_A"
+}
+
+# plant_resolver <release dir> — a governance resolver, in a store copy, that
+# leaves $PARENT/RAN when it is run.
+plant_resolver() {
+  chmod u+w "$1/scripts/governance-profile.sh"
+  printf '#!/usr/bin/env bash\n: >"%s"\n' "$PARENT/RAN" > "$1/scripts/governance-profile.sh"
+  chmod a-w "$1/scripts/governance-profile.sh"
+}
+
+# hardening (supporting, proves no scenario): SR-33 — --check runs nothing from a copy it could not verify
+@test "hardening (supporting, proves no scenario): SR-33 --check runs nothing from a release copy that failed verification or could not be verified, and judges at the top rung" {
+  # a release below the top rung, so the strictest severity is not the one it asks for
+  jq '.governance = "adopting" | del(.dials)' "$WS/.claude/gate.json" > "$PARENT/gate.json"
+  cp "$PARENT/gate.json" "$WS/.claude/gate.json"
+  release_ws v9.11.0
+  rollout v9.11.0; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  mkdir -p "$CLAUDE_DIR/skills/unlisted"; echo x > "$CLAUDE_DIR/skills/unlisted/SKILL.md"
+  local line="FAIL: $CLAUDE_DIR/skills/unlisted is an external skill"
+  # control: a verified copy is asked for its rung, and the skill is a warning there
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "[rung 'adopting' is below the top rung" <<<"$output"
+  # could not be verified: origin is gone
+  mv "$ORIGIN" "$ORIGIN.away"
+  check
+  [ "$status" -ne 0 ]
+  grep -F "$line" <<<"$output" | grep -qF "and the top rung applies]" || { echo "$output" >&2; return 1; }
+  plant_resolver "$STORE/releases/v9.11.0"
+  check
+  [ "$status" -ne 0 ]
+  [ ! -e "$PARENT/RAN" ] || { echo "a copy that could not be verified was run" >&2; return 1; }
+  # failed verification
+  mv "$ORIGIN.away" "$ORIGIN"
+  check
+  [ "$status" -ne 0 ]
+  grep -qF "has scripts/governance-profile.sh whose content is not what its manifest records" <<<"$output"
+  grep -F "$line" <<<"$output" | grep -qF "and the top rung applies]" || { echo "$output" >&2; return 1; }
+  [ ! -e "$PARENT/RAN" ] || { echo "a copy that failed verification was run" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-33 — nor does undoing a switch, back to a copy this run did not verify
+@test "hardening (supporting, proves no scenario): SR-33 an undone switch runs nothing from the earlier release's copy, which the run did not verify" {
+  # the earlier release offers an allowlisted skill link the later one drops
+  printf '{"schema":"skills-allowlist/v1","allow":["linked"]}\n' > "$WS/scripts/skills-allowlist.json"
+  ln -s ../../templates "$WS/home/skills/linked"
+  release_ws v9.12.0
+  rm "$WS/home/skills/linked"
+  printf '{"schema":"skills-allowlist/v1","allow":[]}\n' > "$WS/scripts/skills-allowlist.json"
+  mkdir -p "$WS/home/skills/newer-skill"
+  printf -- '---\nname: newer-skill\ndescription: fixture\n---\n' > "$WS/home/skills/newer-skill/SKILL.md"
+  release_ws v9.12.1
+  rollout v9.12.0; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  plant_resolver "$STORE/releases/v9.12.0"
+  shim "$PARENT/shim" ln last '*/skills/newer-skill'
+  PATH="$PARENT/shim:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.12.1
+  [ "$status" -ne 0 ]
+  grep -qF "the switch to v9.12.1 was undone" <<<"$output"
+  [ ! -e "$PARENT/RAN" ] || { echo "the unverified earlier copy was run" >&2; return 1; }
+  grep -qF "the copy of v9.12.0 in the store was not verified in this run, so nothing in it is run" <<<"$output" \
+    || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-35 — an origin URL is printed without its user-info, whatever its shape
+@test "hardening (supporting, proves no scenario): SR-35 no origin URL is printed with user-info, whatever its shape, in a refusal or in git's own words" {
+  local u nl=$'\n'
+  # made at run time: this file is part of every release's copy
+  local S; S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  local -a shapes=(
+    "https://u:$S@h.invalid/x" "https://$S@h.invalid/x" "HTTPS://u:$S@h.invalid/x" "ssh://$S@h.invalid/x"
+    "https://u:$S/more@h.invalid/x" "https://u:a?$S#b@h.invalid/x" "https://u:a@$S@h.invalid/x" "https://u:a $S@h.invalid/x"
+    "ext::https://u:$S@h.invalid/x" "ext::sh -c curl% https://u:$S@h.invalid/x" "fd::ssh://$S@h.invalid/x"
+    "$S::pw@h.invalid:x" "u:$S@h.invalid:x" "$S@h.invalid:x" "u:$S@h.invalid/x" "$S@h.invalid/x"
+    "//u:$S@h.invalid/x" "/u:$S@h.invalid/x" "./u:$S@h.invalid/x" "-u:$S@h.invalid/x" "https:/u:$S@h.invalid/x" "1x://u:$S@h.invalid/x"
+    "https://u:$S${nl}more@h.invalid/x"
+  )
+  cat > "$PARENT/show.sh" <<'SH'
+f="$1" u="$2" err="$3"; set --; . "$f"
+echo "show=$(origin_show "$u")"
+echo "refused=$(origin_url_problem "$u")"
+RUN_WORK="$err"
+echo "err=$(origin_err "$u")"
+SH
+  mkdir -p "$PARENT/err"
+  for u in "${shapes[@]}"; do
+    printf "fatal: '%s' does not appear to be a git repository\nfatal: unable to access '%s/': no\n" "$u" "$u" > "$PARENT/err/origin.err"
+    # one with a control character is refused before git is asked: git prints none
+    case "$u" in *[[:cntrl:]]*) : > "$PARENT/err/origin.err" ;; esac
+    run bash "$PARENT/show.sh" "$WS/scripts/install.sh" "$u" "$PARENT/err"
+    [ "$status" -eq 0 ]
+    lacks "$S" - || { printf 'shape %q: %s\n' "$u" "$output" >&2; return 1; }
+    grep -qE '^show=.*h\.invalid' <<<"$output" || { printf 'shape %q hides the host: %s\n' "$u" "$output" >&2; return 1; }
+  done
+  # ssh's short form, and a URL an insteadOf rewrote
+  printf '%s@h.invalid: Permission denied\nfatal: https://u:%s@other.invalid/x\n' "$S" "$S" > "$PARENT/err/origin.err"
+  run bash "$PARENT/show.sh" "$WS/scripts/install.sh" "https://h.invalid/x" "$PARENT/err"
+  lacks "$S" -
+  grep -qF 'https://***@other.invalid/x' <<<"$output"
+  # controls: what has no user-info is shown as it is
+  : > "$PARENT/err/origin.err"
+  for u in "https://h.invalid/x.git" "/srv/me@corp/x.git" "../a@b/x.git" "h.invalid:x.git"; do
+    run bash "$PARENT/show.sh" "$WS/scripts/install.sh" "$u" "$PARENT/err"
+    grep -qxF "show=$u" <<<"$output" || { echo "$u: $output" >&2; return 1; }
+  done
+  # end to end: a refused transport helper, and a partial clone's remote named by its URL
+  g -C "$WS" remote set-url origin "ext::https://u:$S@h.invalid/x"
+  rollout "$REL_A"
+  [ "$status" -ne 0 ]
+  grep -qF "a transport helper ('<helper>::')" <<<"$output"
+  lacks "$S" -
+  g -C "$WS" remote set-url origin "$ORIGIN"
+  g -C "$WS" config "remote.https://u:a $S@h.invalid/x.promisor" true
+  rollout "$REL_A"
+  [ "$status" -ne 0 ]
+  grep -qF "is a partial clone (" <<<"$output"
+  lacks "$S" -
+}
+
+# two_paths <tool> <key> <path> <key> <path>
+two_paths() { printf '{"tool_name":"%s","tool_input":{"%s":"%s","%s":"%s"}}' "$@"; }
+
+# hardening (supporting, proves no scenario): SR-36 — with jq too, every path field of a call is judged
+@test "hardening (supporting, proves no scenario): SR-36 with or without jq a path field in the release store or naming a marker is refused behind a harmless one" {
+  local hook="$REPO_ROOT/home/hooks/gate-tracked-edit.sh" ok="$PARENT/notes.txt" p="$PARENT/proj" row want doc mode o
+  local rows=() envs=()
+  nojq_path
+  mkdir -p "$p/.claude" "$p/docs"; g init -q "$p"
+  printf 'x\n' > "$p/docs/linked.json"; ln -s ../docs/linked.json "$p/.claude/wi-context.json"
+  rows=(
+    "release-store|$(two_paths NotebookEdit file_path "$ok" notebook_path "$STORE/releases/v1/x")"
+    "release-store|$(two_paths Write file_path "$ok" path "$STORE/current/x")"
+    "release-store|$(two_paths Write notebook_path "$ok" path "$STORE/current/x")"
+    "release-store|$(two_paths Write path "$STORE/current/x" file_path "$ok")"
+    "release-store|$(two_paths Write file_path "$p/docs/a.md" path "$STORE/current/x")"
+    "release-store|$(two_paths Write file_path "$STORE/current/x" file_path "$ok")"
+    "release-store|{\"tool_name\":\"MultiEdit\",\"tool_input\":{\"file_path\":\"$ok\",\"edits\":[{\"file_path\":\"$STORE/current/x\"}]}}"
+    "release-store|{\"tool_name\":\"MultiEdit\",\"tool_input\":{\"edits\":[{\"path\":\"$STORE/current/x\"}]}}"
+    "marker-write|$(two_paths Edit file_path "$ok" path "$PARENT/p2/.claude/wi-context.json")"
+    "marker-write|$(two_paths Edit file_path "$ok" notebook_path "$PARENT/p2/.claude/.wi-context.Ab12")"
+    "marker-write|$(two_paths Edit file_path "$ok" path "$p/docs/linked.json")"
+    # the edited file's own refusal keeps its verdict, whatever its sibling is
+    "marker-write|$(two_paths Write file_path "$p/.claude/wi-context.json" path "$STORE/current/x")"
+    "marker-write|$(two_paths Write file_path "$p/docs/linked.json" path "$STORE/current/x")"
+    "release-store|$(two_paths Write file_path "$STORE/current/x" path "$p/.claude/wi-context.json")"
+  )
+  for row in "${rows[@]}"; do
+    want="${row%%|*}" doc="${row#*|}"
+    for mode in jq nojq; do
+      envs=(-u CLAUDE_HARNESS_STORE)
+      [ "$mode" = jq ] || envs=(-i HOME="$HOME" PATH="$NOJQ")
+      for o in 0 1; do
+        store_gate "$hook" "$doc" "${envs[@]}" CLAUDE_GATE_OVERRIDE="$o"
+        [ "$rc" -eq 2 ] && [ "$vline" = "VERDICT: deny $want" ] \
+          || { echo "$mode, override $o, want $want: exit $rc: $vout ($doc)" >&2; return 1; }
+      done
+    done
+  done
+}
+
+# hardening (supporting, proves no scenario): SR-36 — what the other fields add, and what they leave alone
+@test "hardening (supporting, proves no scenario): SR-36 with jq harmless path fields change no verdict, and a call with more of them than the gate judges is refused" {
+  local hook="$REPO_ROOT/home/hooks/gate-tracked-edit.sh" ok="$PARENT/notes.txt" p="$PARENT/proj" long
+  mkdir -p "$p/.claude" "$p/home"; g init -q "$p"
+  printf '{"protected":["home/**"]}\n' > "$p/.claude/gate.json"
+  v() {  # <want> <json> [env...]
+    local want="$1" json="$2"; shift 2
+    store_gate "$hook" "$json" -u CLAUDE_HARNESS_STORE "$@"
+    [ "$vline" = "VERDICT: $want" ] || { echo "want $want: exit $rc: $vout ($json)" >&2; return 1; }
+  }
+  v "fault no-toplevel" "$(two_paths Write file_path "$ok" path "$PARENT/other.txt")"
+  v "allow not-protected" "$(two_paths Write file_path "$p/README.md" path "$ok")"
+  v "allow no-path" '{"tool_name":"Write","tool_input":{"content":"x"}}'
+  # the edited file is still the one gate.json is judged for, after its siblings were looked at
+  v "deny protected-no-marker" "$(two_paths Write file_path "$p/home/x" path "$ok")"
+  v "allow override" "$(two_paths Write file_path "$p/home/x" path "$ok")" CLAUDE_GATE_OVERRIDE=1
+  # a path spelled in the content is no path field
+  v "allow not-protected" "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$p/README.md\",\"content\":\"{\\\"path\\\":\\\"$STORE/x\\\"}\"}}"
+  # a second path that cannot be resolved is refused, as an only one is
+  v "deny unresolvable-path" "$(two_paths Write file_path "$ok" path "$PARENT/a\\nb")"
+  # the same bounds as without jq: four paths are judged, a fifth is not
+  v "fault no-toplevel" "{\"tool_input\":{\"file_path\":\"$ok\",\"path\":\"$ok\",\"notebook_path\":\"/a\",\"x\":{\"path\":\"/b\"},\"y\":{\"path\":\"/c\"}}}"
+  v "deny path-too-long" "{\"tool_input\":{\"file_path\":\"$ok\",\"notebook_path\":\"/a\",\"x\":{\"path\":\"/b\"},\"y\":{\"path\":\"/c\"},\"z\":{\"path\":\"/d\"}}}"
+  long="$(printf 'a/%.0s' $(seq 1 1100))"
+  v "deny path-too-long" "$(two_paths Write file_path "/$long" path "/b/$long")"
+}

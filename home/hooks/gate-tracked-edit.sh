@@ -100,11 +100,22 @@
 # gate.json or by that empty list, is allowed, loudly, as is any edit outside a
 # gated project, so it stays usable on a machine without jq. The marker,
 # override-authorization and release-store refusals hold without jq as well.
+#
+# EVERY PATH FIELD OF THE CALL IS JUDGED (AB#1037, SR-36), with jq or without: the
+# override-authorization, marker and release-store refusals apply to each
+# file_path, notebook_path and path the document holds, so a harmless first
+# field does not carry a second one past them (_refuse_path_field, called for
+# each by both paths). The project's own gate.json is judged for every field only
+# without jq; with jq it is judged for the field the edit is about (the first
+# non-empty of tool_input's file_path, notebook_path and path) — unenforced for
+# another field that names a protected path.
+#
 # Both paths are COST BOUNDED: a path longer than HOOK_PATH_MAX bytes is refused
 # unresolved, and the jq-free parser is linear in the document and refuses a
 # call whose path fields together run past HOOK_NOJQ_PATHS_MAX bytes or
 # HOOK_NOJQ_MAX_MEMBERS fields (hook_nojq_tool_paths), so resolving them all
-# costs no more than the longest single path.
+# costs no more than the longest single path. With jq the same two bounds hold
+# for the distinct paths of one call (_refuse_other_path_fields).
 
 set -uo pipefail
 
@@ -454,6 +465,75 @@ _refuse_release_store_write() {
   return 0
 }
 
+# _refuse_path_field <file> — the refusals that hold for ANY path field of a
+# call, in their one order, for both decision paths. Exits on a refusal. Sets
+# what _resolve sets, and top. Returns 0; 1 when the path does not resolve to
+# anything to judge; 2 when it lies in no git work tree.
+_refuse_path_field() {
+  top=""
+  _resolve "$1" || return 1
+  _refuse_override_authorization "$1"
+  _refuse_marker_by_name "$1"
+  _refuse_release_store_write "$1"
+  # DEFERRED: AB#747 — a failed lookup (inside .git/, or a planted .git with no work tree) allows; a valid planted .git re-roots the path into a nested project, allowed as no-gate below when it has no gate.json.
+  top="$(hook_git_toplevel "$abs")" || top=""
+  [ -n "$top" ] || return 2
+  _refuse_marker_of_project "$1"
+  return 0
+}
+
+# _path_bytes <path> — its length in BYTES, into _pb (no fork).
+_path_bytes() { local LC_ALL=C; _pb=${#1}; }
+
+# _refuse_other_path_fields <file> — with jq: _refuse_path_field for every path
+# field of the call but <file>, the one already judged (SR-36). The fields are
+# the ones the jq-free parser finds: every string member named file_path,
+# notebook_path or path, at any depth, a repeated key included (--stream sees
+# each occurrence, where a plain query sees only the last). What it resolves is
+# local, so the caller goes on with <file>'s own. More distinct paths, or more
+# bytes of them, than the jq-free parser takes are refused unresolved: a hook
+# the harness kills on its timeout lets the edit through.
+_refuse_other_path_fields() {
+  local c line seen dup out n=0 total _pb
+  local abs spelling_verified _a_dir _a_leaf _same_dir _mk_how _lx_dir _lx_leaf top
+  local others=()
+  # A path holding a newline is marked (N) and handed on with one: _resolve
+  # refuses it, as it does the caller's.
+  out="$(printf '%s' "$input" | jq -r --stream '
+      select(length == 2 and (.[1] | type) == "string")
+      | .[0][-1] as $k
+      | select($k == "file_path" or $k == "notebook_path" or $k == "path")
+      | .[1] | select(length > 0)
+      | if contains("\n") then "N" + (split("\n") | join(" ")) else "P" + . end' 2>/dev/null)" || return 0
+  _path_bytes "$1"
+  total=$_pb
+  [ -z "$1" ] || n=1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    c="${line#?}"
+    case "$line" in N*) c="$c"$'\n' ;; esac
+    dup=0
+    for seen in "$1" ${others[@]+"${others[@]}"}; do
+      [ "$seen" != "$c" ] || { dup=1; break; }
+    done
+    [ "$dup" -eq 0 ] || continue
+    others+=("$c")
+    n=$((n + 1))
+    _path_bytes "$c"
+    total=$((total + _pb))
+    if [ "$n" -gt "$HOOK_NOJQ_MAX_MEMBERS" ] || [ "$total" -gt "$HOOK_NOJQ_PATHS_MAX" ]; then
+      _log_deny "${PWD}" "$c" \
+        "the tool call holds more than $HOOK_NOJQ_MAX_MEMBERS distinct paths, or more than $HOOK_NOJQ_PATHS_MAX bytes of them — not resolved, failing closed (AB#1037)" "$tool"
+      echo "BLOCKED: this tool call holds more than $HOOK_NOJQ_MAX_MEMBERS distinct paths in its path fields, or more than $HOOK_NOJQ_PATHS_MAX bytes of them, more than the tracked-edit gate judges. No edit names more than one." >&2
+      gate_exit 2 deny path-too-long
+    fi
+  done <<<"$out"
+  for c in ${others[@]+"${others[@]}"}; do
+    _refuse_path_field "$c" || true
+  done
+  return 0
+}
+
 # _gate_provably_empty <gate.json> — without jq: 0 only when the file is, byte
 # for byte, one object whose ONLY member is "protected" holding an empty array
 # ({"protected":[]}, JSON whitespace between any tokens). That declares nothing,
@@ -508,13 +588,7 @@ _nojq_decide() {
   for c in ${HOOK_NOJQ_PATHS[@]+"${HOOK_NOJQ_PATHS[@]}"}; do
     [ -n "$c" ] || continue
     n=$((n + 1))
-    _resolve "$c" || continue
-    _refuse_override_authorization "$c"
-    _refuse_marker_by_name "$c"
-    _refuse_release_store_write "$c"
-    top="$(hook_git_toplevel "$abs")" || continue
-    [ -n "$top" ] || continue
-    _refuse_marker_of_project "$c"
+    _refuse_path_field "$c" || continue
     if _nojq_gated "$top"; then
       [ -n "$gated" ] || gated="$top"
       # The resolved path, not the path as given (AB#986 S9).
@@ -569,18 +643,21 @@ tool="$(hook_json_str "$input" '.tool_name')"
 file="$(hook_json_str "$input" '.tool_input.file_path')"
 [ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.notebook_path')"
 [ -n "$file" ] || file="$(hook_json_str "$input" '.tool_input.path')"
-[ -n "$file" ] || gate_exit 0 allow no-path
+if [ -z "$file" ]; then
+  _refuse_other_path_fields ""
+  gate_exit 0 allow no-path
+fi
 
-_resolve "$file" || gate_exit 0 fault path-unresolved
-_refuse_override_authorization "$file"
-_refuse_marker_by_name "$file"
-_refuse_release_store_write "$file"
-
-# DEFERRED: AB#747 — a failed lookup (inside .git/, or a planted .git with no work tree) allows; a valid planted .git re-roots the path into a nested project, allowed as no-gate below when it has no gate.json.
-top="$(hook_git_toplevel "$abs")" || gate_exit 0 fault no-toplevel
-[ -n "$top" ] || gate_exit 0 fault no-toplevel
-
-_refuse_marker_of_project "$file"
+# The refusals no override opens, for the edited file first (so its own verdict
+# is what it always was), then for every other path field of the call, before
+# anything below can allow it.
+field_rc=0
+_refuse_path_field "$file" || field_rc=$?
+_refuse_other_path_fields "$file"
+case "$field_rc" in
+  1) gate_exit 0 fault path-unresolved ;;
+  2) gate_exit 0 fault no-toplevel ;;
+esac
 
 gate="$top/.claude/gate.json"
 if [ ! -f "$gate" ]; then

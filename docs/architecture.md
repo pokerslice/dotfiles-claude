@@ -54,7 +54,10 @@ checkout and outside `~/.claude`:
 ```
 
 Every finding about the release and the machine is made before the commit
-point (the preflight, which also renders the settings). The commit point is
+point (the preflight, which also renders the settings), a projected artifact
+the release does not hold included: a rollout, rollback or repair is refused on
+it, and so is its dry run (one before any store exists has fetched nothing, and
+says it did not judge that). The commit point is
 one rename of `current`; then the rendered settings replace `settings.json`
 with one rename, the links are made (and links made for a release no longer
 in effect removed), and `previous` is written. If any of that fails, or the
@@ -70,9 +73,13 @@ after the switch and never undo it.
 release in effect is still published (its tag names the manifest's commit),
 re-hashes the release against its manifest (every file, every link, nothing
 extra, every directory read-only), anchors the manifest to that commit as
-fetched from origin, and names the release in effect, giving the same verdict
+fetched from origin (its files' execute bits too), and names the release in
+effect, giving the same verdict
 from every clone; a rollback, a repair and a re-rollout of the same tag
-require the same. What describes a clone (its `core.hooksPath`,
+require the same. `install.sh` executes nothing from a store copy that failed
+that verification or was not verified in the run: it takes the top governance
+rung instead of asking the copy's own resolver. No origin URL is printed with its
+user-info. What describes a clone (its `core.hooksPath`,
 runtime leftovers in its tree) is `install.sh --check-workspace`'s. No flag,
 environment variable or setting puts a workspace into effect, `--check` fails
 on any installed artifact that resolves into a git checkout, and the edit gate
