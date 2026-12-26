@@ -105,10 +105,10 @@ CONVENTIONS="${REPO_ROOT}/docs/security.md"  # AB#508: approval standard re-home
 
 @test "REQ-382: home/settings.base.json allow/deny blocks are intact (autonomy preserved)" {
   allow_list=$(jq -r '.permissions.allow[]' "$SETTINGS")
+  # AB#1110 replaced the Read(*)/Write(*)/Edit(*)/MultiEdit(*) allows with one
+  # cwd-scoped Edit(./**); req-378.bats pins that shape.
   grep -qE '^Bash\(\*\)$' <<<"$allow_list"
-  grep -qE '^Read\(\*\)$' <<<"$allow_list"
-  grep -qE '^Write\(\*\)$' <<<"$allow_list"
-  grep -qE '^Edit\(\*\)$' <<<"$allow_list"
+  grep -qxF 'Edit(./**)' <<<"$allow_list"
 
   deny_list=$(jq -r '.permissions.deny[]' "$SETTINGS")
   grep -qE 'sudo' <<<"$deny_list"

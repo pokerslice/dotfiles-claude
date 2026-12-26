@@ -75,10 +75,104 @@ TEMPLATE="${REPO_ROOT}/settings.example.json"
   grep -qE '\.claude\.json' <<<"$deny_list"
 }
 
-@test "REQ-378: broad allow list is still present (autonomy preserved)" {
+# AB#1110: the file-tool wildcards (Read(*)/Write(*)/Edit(*)/MultiEdit(*)) are
+# gone. Bash(*) stays, so Bash autonomy is pinned here. File edits are
+# pre-approved by one cwd-anchored rule, Edit(./**): Claude Code matches Write,
+# NotebookEdit and legacy MultiEdit against Edit(path) rules, and a `./path`
+# pattern is relative to the current directory (docs: permissions § How path
+# patterns match). Reads need no rule inside the working directories.
+@test "REQ-378: allow list keeps Bash(*) and pre-approves file edits only under the working directory (autonomy preserved)" {
   allow_list=$(jq -r '.permissions.allow[]' "$SETTINGS")
-  grep -qE '^Bash\(\*\)$' <<<"$allow_list"
-  grep -qE '^Read\(\*\)$' <<<"$allow_list"
-  grep -qE '^Write\(\*\)$' <<<"$allow_list"
-  grep -qE '^Edit\(\*\)$' <<<"$allow_list"
+  grep -qxF 'Bash(*)' <<<"$allow_list"
+  grep -qxF 'Edit(./**)' <<<"$allow_list"
+  for rule in 'Read(*)' 'Write(*)' 'Edit(*)' 'MultiEdit(*)'; do
+    # `! grep` would not fail the test (errexit ignores a negated command).
+    if grep -qxF "$rule" <<<"$allow_list"; then
+      echo "wildcard file-tool allow still present: $rule" >&2
+      return 1
+    fi
+  done
+  # Exactly these two allow rules: a new allow entry is a widening, not a refactor.
+  [ "$(jq '.permissions.allow | length' "$SETTINGS")" -eq 2 ]
+}
+
+# --- Spec pass (AB#1110): the allow list must not blanket-grant file tools ---
+
+# @verifies REQ-378
+@test "REQ-378: Default-deny permissions - allow list has no blanket Read/Write/Edit/MultiEdit grant" {
+  # An action not explicitly permitted is denied by default, so the file tools
+  # must not be allowed wholesale with a bare wildcard.
+  run jq -r '.permissions.allow[]' "$SETTINGS"
+  [ "$status" -eq 0 ]
+  for tool in Read Write Edit MultiEdit; do
+    if grep -qxF "${tool}(*)" <<<"$output"; then
+      echo "blanket allow still present: ${tool}(*)" >&2
+      return 1
+    fi
+  done
+}
+
+# @verifies REQ-378
+@test "REQ-378: Least agency per agent - no file-tool allow entry is unscoped" {
+  # Any remaining Read/Write/Edit/MultiEdit allow must be scoped, not a bare
+  # tool name or a match-everything pattern.
+  run jq -r '.permissions.allow[]' "$SETTINGS"
+  [ "$status" -eq 0 ]
+  bad=$(grep -E '^(Read|Write|Edit|MultiEdit)(\((\*|\*\*|//\*\*|/\*\*)?\))?$' <<<"$output" || true)
+  if [ -n "$bad" ]; then
+    echo "unscoped file-tool allow entries: $bad" >&2
+    return 1
+  fi
+}
+
+# --- Binding pass (AB#1110): edge cases ---
+
+# @verifies REQ-378
+@test "REQ-378: Default-deny permissions - settings.base.json, settings.json and settings.example.json carry the same allow list" {
+  base=$(jq -c '.permissions.allow | sort' "$SETTINGS")
+  for f in settings.json settings.example.json; do
+    other=$(jq -c '.permissions.allow | sort' "${REPO_ROOT}/${f}")
+    if [ "$base" != "$other" ]; then
+      echo "allow list in ${f} differs: ${other} vs ${base}" >&2
+      return 1
+    fi
+  done
+}
+
+# @verifies REQ-378
+@test "REQ-378: Least agency per agent - Edit(./**) is the only file-tool allow entry and no file tool has a match-everything pattern" {
+  for f in "$SETTINGS" "${REPO_ROOT}/settings.json" "${REPO_ROOT}/settings.example.json"; do
+    run jq -r '.permissions.allow[] | select(test("^(Read|Write|Edit|MultiEdit|NotebookEdit)(\\(|$)"))' "$f"
+    [ "$status" -eq 0 ]
+    if [ "$output" != 'Edit(./**)' ]; then
+      echo "file-tool allow entries in ${f}: ${output}" >&2
+      return 1
+    fi
+  done
+}
+
+# DEFERRED: AB#1121 (R1, R7, R8, A1, A2)
+# @verifies REQ-378
+@test "REQ-378: Default-deny permissions - every deny entry from before the allow-list change is still present" {
+  # 15 deny entries at base f159b5c; the allow change must not drop any. The
+  # security-critical ones are named above; this pins the rest by count and by
+  # the Read/Edit credential-path families.
+  # settings.example.json is a smaller reference template (9 deny entries, not
+  # touched by AB#1110), so only the two 15-entry files are checked here.
+  for f in "$SETTINGS" "${REPO_ROOT}/settings.json"; do
+    [ "$(jq '.permissions.deny | length' "$f")" -ge 15 ]
+    for rule in 'Bash(sudo:*)' \
+      'Read(//**/.claude/secrets.env)' 'Edit(//**/.claude/secrets.env)' \
+      'Read(secrets.env)' 'Edit(secrets.env)' \
+      'Read(//**/.ssh/**)' 'Edit(//**/.ssh/**)' \
+      'Read(//**/.aws/**)' 'Edit(//**/.aws/**)' \
+      'Read(//**/.claude.json)' 'Edit(//**/.claude.json)' \
+      'Edit(//**/.claude/settings.json)' 'Edit(//**/.claude/hooks/**)' \
+      'Edit(//**/.claude/gate-log.jsonl)'; do
+      if ! jq -e --arg r "$rule" '.permissions.deny | index($r)' "$f" >/dev/null; then
+        echo "deny entry missing from ${f}: ${rule}" >&2
+        return 1
+      fi
+    done
+  done
 }
