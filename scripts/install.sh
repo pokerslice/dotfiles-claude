@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-# install.sh — project this repo into a real ~/.claude directory.
+# install.sh — put a RELEASE of this harness into effect in ~/.claude.
 #
-# The repo is the SOURCE tree; ~/.claude is the RUNTIME tree. Authored config
-# (home/**, templates/, scripts/boards/) is symlinked out of the repo into
-# ~/.claude; everything Claude Code writes at runtime (projects/, telemetry/,
-# history.jsonl, sessions/, …) lives only in ~/.claude and never sees git.
-#
-# Replaces setup.sh (whole-repo symlink) and shell-sync.sh (auto-commit wrapper).
+# Releases are kept side by side in a store outside every workspace and outside
+# ~/.claude (default ~/.claude-harness; override: CLAUDE_HARNESS_STORE, an
+# absolute path outside every git checkout). Each release is a published tag's
+# tree, exported without a git directory. ~/.claude links through
+# <store>/current, so the harness in effect is the release rolled out — never
+# the clone this script runs from, whatever its branch or state (REQ-1029,
+# REQ-1045). Everything Claude Code writes at runtime stays in ~/.claude.
 #
 # Usage:
-#   bash scripts/install.sh              apply the projection
-#   bash scripts/install.sh --dry-run    print every action, change nothing
-#   bash scripts/install.sh --check      verify only, non-zero exit on drift
-#   bash scripts/install.sh --no-mcp     skip MCP server registration
-#   bash scripts/install.sh --print-projection
-#                                        print the repo paths the runtime is
-#                                        projected from, change nothing
+#   bash scripts/install.sh --release <tag>  roll out a published release
+#   bash scripts/install.sh --rollback       put the previous release back
+#   bash scripts/install.sh                  repair the release in effect
+#   bash scripts/install.sh --check          verify the machine against the
+#                                            release in effect (any clone)
+#   bash scripts/install.sh --check-workspace  verify THIS clone (runtime
+#                                            leftovers, core.hooksPath)
+#   --dry-run  print every action, change nothing;  --no-mcp  skip MCP
+#   bash scripts/install.sh --print-projection  print what is projected
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,25 +32,71 @@ CLAUDE_DIR="$HOME/.claude"
 # too (see print_projection).
 INSTALL_SELF_REL="$(basename "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")/$(basename "${BASH_SOURCE[0]}")"
 
-MODE=apply
-DO_MCP=1
+# Where projected content is READ from (SRC_DIR) and what the runtime links
+# point THROUGH (LINK_ROOT). Both default to this checkout so a test that
+# sources this file and calls one projection function still sees its fixture;
+# main() points them at the release store before any mode runs — SRC_DIR at
+# the release being judged, LINK_ROOT at <store>/current.
+SRC_DIR="$REPO_DIR"
+LINK_ROOT="$REPO_DIR"
+# How a message names SRC_DIR when its path is not one to show: a rollout
+# judges the release in its staging directory, which is gone when the run ends.
+SRC_LABEL=''
 
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run) MODE=dry-run ;;
+MODE=repair
+DRY_RUN=0
+DO_MCP=1
+RELEASE_TAG=''
+
+# Asking for a workspace to be put into effect is refused with the reason, not
+# met with "unknown argument" (REQ-1045): there is no such mode.
+refuse_workspace_request() {
+  echo "install.sh: '$1' asks for a workspace to be put into effect — refused. The harness in effect is always a published release from the store (install.sh --release <tag>); a workspace's change is exercised by running its tests from the workspace, and reaches sessions only by being released." >&2
+  exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
     --check)   MODE=check ;;
+    --check-workspace) MODE=check-workspace ;;
     --no-mcp)  DO_MCP=0 ;;
+    --rollback) MODE=rollback ;;
+    --release)
+      [ "$#" -ge 2 ] || { echo "install.sh: --release needs a tag (try --help)" >&2; exit 2; }
+      MODE=release RELEASE_TAG="$2"
+      shift
+      ;;
+    --release=*) MODE=release RELEASE_TAG="${1#--release=}" ;;
     --print-projection) MODE=print-projection ;;
+    --workspace|--workspace=*|--from-workspace|--source|--source=*|--dev|--link-workspace)
+      refuse_workspace_request "$1"
+      ;;
     -h|--help)
-      sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
-      echo "install.sh: unknown argument '$arg' (try --help)" >&2
+      echo "install.sh: unknown argument '$1' (try --help)" >&2
       exit 2
       ;;
   esac
+  shift
 done
+
+# Writes happen only in a mode that writes, and never under --dry-run. The
+# checks and the rollout's preflight clear APPLY themselves.
+APPLY=1
+case "$MODE" in
+  check|check-workspace|print-projection) APPLY=0 ;;
+esac
+[ "$DRY_RUN" -eq 0 ] || APPLY=0
+# Set while a release is judged BEFORE it is put into effect (preflight). Every
+# finding is made there — what already sits in ~/.claude included — so a
+# finding keeps the release in effect unchanged (CR-6); the one thing it leaves
+# to the apply pass is removing links install.sh made for an earlier release
+# (stale_link).
+PREFLIGHT=0
 
 fail=0
 failures=()
@@ -60,7 +109,7 @@ bad()  { failures+=("$1"); fail=1; echo "FAIL: $1" >&2; }
 
 # Everything that mutates the filesystem funnels through here so --dry-run and
 # --check are pure by construction rather than by remembering to guard.
-do_apply() { [ "$MODE" = apply ]; }
+do_apply() { [ "$APPLY" -eq 1 ]; }
 
 # Set when --dry-run *would* have replaced a ~/.claude symlink with a real
 # directory but didn't. Without this, every later existence test still resolves
@@ -137,7 +186,7 @@ FORGE_PORT_GLOB='*.sh'
 # forge_refuse_source_symlinks.
 forge_port_files() {
   local f name
-  for f in "$REPO_DIR/$FORGE_SRC_REL"/$FORGE_PORT_GLOB; do
+  for f in "$SRC_DIR/$FORGE_SRC_REL"/$FORGE_PORT_GLOB; do
     [ -L "$f" ] && continue
     [ -f "$f" ] || continue
     name="${f##*/}"
@@ -152,7 +201,7 @@ forge_port_files() {
 # deliberately drops.
 forge_source_symlinks() {
   local f
-  for f in "$REPO_DIR/$FORGE_SRC_REL"/$FORGE_PORT_GLOB; do
+  for f in "$SRC_DIR/$FORGE_SRC_REL"/$FORGE_PORT_GLOB; do
     [ -L "$f" ] || continue
     printf '%s\n' "${f##*/}"
   done
@@ -165,7 +214,7 @@ forge_refuse_source_symlinks() {
   local name
   while IFS= read -r name; do
     [ -n "$name" ] || continue
-    bad "$REPO_DIR/$FORGE_SRC_REL/$name is a symlink (→ $(readlink "$REPO_DIR/$FORGE_SRC_REL/$name")) — refusing to project it; the forge port must be real files in this repo, not a pointer outside it. Replace the link with the file, or delete it."
+    bad "$SRC_DIR/$FORGE_SRC_REL/$name is a symlink (→ $(readlink "$SRC_DIR/$FORGE_SRC_REL/$name")) — refusing to project it; the forge port must be real files in this repo, not a pointer outside it. Replace the link with the file, or delete it."
   done < <(forge_source_symlinks)
   return 0
 }
@@ -188,8 +237,39 @@ forge_strays() {
     case "$projected" in
       *" $base "*) continue ;;
     esac
+    # A link install.sh made for an earlier release is not a stray: it is
+    # removed (or, by --check, reported) by forge_prune_stale.
+    forge_link_is_ours "$entry" && continue
     printf '%s\n' "$base"
   done < <(find "$dir" -maxdepth 1 -name "$FORGE_PORT_GLOB" -print0 2>/dev/null)
+}
+
+# forge_link_is_ours <entry> — is <entry> exactly the link install.sh makes for
+# a forge file of that name (through LINK_ROOT)? queue.sh never is: it is never
+# projected, so a link by that name is always reported, never removed.
+forge_link_is_ours() {
+  local base="${1##*/}"
+  [ "$base" != "$FORGE_NOT_PROJECTED" ] && [ -L "$1" ] \
+    && [ "$(readlink "$1")" = "$LINK_ROOT/$FORGE_SRC_REL/$base" ]
+}
+
+# forge_prune_stale <dir> — the links install.sh made for forge files the
+# release in effect no longer has (R1): removed by the apply pass before strays
+# are judged, so a rollout or rollback between releases with different adapters
+# leaves only the new release's port behind; failed by --check (stale_link).
+forge_prune_stale() {
+  local dir="$1" projected entry base
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  projected="$(forge_port_file_set)"
+  while IFS= read -r -d '' entry; do
+    base="${entry##*/}"
+    case "$projected" in
+      *" $base "*) continue ;;
+    esac
+    forge_link_is_ours "$entry" || continue
+    stale_link "$entry"
+  done < <(find "$dir" -maxdepth 1 -name "$FORGE_PORT_GLOB" -print0 2>/dev/null)
+  return 0
 }
 
 # Report the strays found in <dir>. Shared by apply and --check so the two can
@@ -245,12 +325,12 @@ forge_port_file_set() {
 # executable content: its instructions run with the session's permissions. Only
 # two kinds of entry may sit there:
 #   * a first-party skill — the link this script makes to
-#     $REPO_DIR/home/skills/<name> (reviewed content in this repo), and
+#     $SRC_DIR/home/skills/<name> (reviewed content in this repo), and
 #   * an external skill whose name scripts/skills-allowlist.json lists, and
 #     only as a REAL directory: an allowlisted name that is a symlink is a
 #     finding, because the name was reviewed, not wherever the link points.
 #     The one admitted symlink form is the exact projected link
-#     ~/.claude/skills/<name> -> $REPO_DIR/home/skills/<name>, for a
+#     ~/.claude/skills/<name> -> $SRC_DIR/home/skills/<name>, for a
 #     home/skills entry that is first-party or allowlisted; when an allowlisted
 #     home/skills entry is itself a symlink it is projected with a `note:` line
 #     naming where it resolves.
@@ -280,12 +360,14 @@ forge_port_file_set() {
 # now, a missing target included, since `[ -d ]` follows links and a dangling
 # one can resolve later) or when it is a real directory that CONTAINS a symlink
 # anywhere inside it, or a directory it cannot fully search. home/skills being
-# a symlink, or resolving anywhere but $REPO_DIR/home/skills through a
+# a symlink, or resolving anywhere but $SRC_DIR/home/skills through a
 # symlinked parent, is a finding on its own: at the top rung nothing is
 # projected from it.
 #
-# Severity follows the governance rung of this repo
-# (scripts/governance-profile.sh, from its .claude/gate.json): at the TOP rung
+# Severity follows the governance rung of the release being judged
+# (scripts/governance-profile.sh, from its .claude/gate.json, both read from
+# SRC_DIR — a rollout's staged export, never the clone this runs from, whose
+# state does not decide the harness in effect, REQ-1029): at the TOP rung
 # an unlisted entry is a failure, and apply does not link an unlisted source
 # link; below the top rung it is a warning and the projection proceeds as
 # before. A per-dial override does not lower it: only lowering the rung does,
@@ -396,9 +478,10 @@ skills_allowlist_load() {
   [ "$SKILLS_ALLOW_LOADED" -eq 1 ] && return 0
   SKILLS_ALLOW_LOADED=1
   SKILLS_ALLOW=' '
-  local f="$REPO_DIR/$SKILLS_ALLOWLIST_REL" why='' snap names name
+  local f="$SRC_DIR/$SKILLS_ALLOWLIST_REL" why='' snap names name
   if ! why="$(skills_allowlist_path_problems "$f")"; then
     :
+  # DEFERRED: AB#1056 (SR-28)
   elif ! snap="$(mktemp "${TMPDIR:-/tmp}/install-skills-allowlist.XXXXXX" 2>/dev/null)"; then
     why="could not be snapshotted (the mktemp call failed)"
   else
@@ -458,14 +541,14 @@ SKILLS_RUNG_NOTE=''
 skills_resolve_severity() {
   [ -n "$SKILLS_SEVERITY" ] && return 0
   local posture='' profile='' top='' rc=0
-  posture="$(bash "$REPO_DIR/scripts/governance-profile.sh" --repo "$REPO_DIR" --with-vocabulary 2>/dev/null)" || rc=$?
+  posture="$(bash "$SRC_DIR/scripts/governance-profile.sh" --repo "$SRC_DIR" --with-vocabulary 2>/dev/null)" || rc=$?
   if [ "$rc" -eq 0 ]; then
     profile="$(jq -r '.profile // empty' <<<"$posture" 2>/dev/null)" || profile=''
     top="$(jq -r '.vocabulary.profiles[0].name // empty' <<<"$posture" 2>/dev/null)" || top=''
   fi
   if [ -z "$profile" ] || [ -z "$top" ]; then
     SKILLS_SEVERITY=fail
-    SKILLS_RUNG_NOTE="the governance rung of $REPO_DIR could not be resolved, so the top rung applies"
+    SKILLS_RUNG_NOTE="the governance rung of ${SRC_LABEL:-$SRC_DIR} could not be resolved, so the top rung applies"
   elif [ "$profile" = "$top" ]; then
     SKILLS_SEVERITY=fail
     SKILLS_RUNG_NOTE="top rung '$top'"
@@ -502,7 +585,7 @@ skills_finding() {
 # Returns 1 for a real directory with no symlink in it, and for a name with no
 # such entry.
 skills_source_offered() {
-  local src="$REPO_DIR/$SKILLS_SRC_REL/$1" hit
+  local src="$SRC_DIR/$SKILLS_SRC_REL/$1" hit
   if [ -L "$src" ]; then
     printf 'is a symlink (→ %s)' "$(skills_show "$(readlink "$src")")"
     return 0
@@ -529,7 +612,7 @@ skills_source_offered() {
 # allowlist reviewed the name, not the link's target — otherwise reported, and
 # refused at fail severity.
 skills_source_admitted() {
-  local name="$1" why src="$REPO_DIR/$SKILLS_SRC_REL/$1" to
+  local name="$1" why src="$SRC_DIR/$SKILLS_SRC_REL/$1" to
   why="$(skills_source_offered "$name")" || return 0
   if skills_is_allowed "$name"; then
     if [ -L "$src" ]; then
@@ -539,10 +622,10 @@ skills_source_admitted() {
         why="$why, which resolves to no directory now"
       fi
     fi
-    say "note: $REPO_DIR/$SKILLS_SRC_REL/$(skills_show "$name") $why — allowlisted, so it is projected; the allowlist reviewed the name, not where it resolves"
+    say "note: $SRC_DIR/$SKILLS_SRC_REL/$(skills_show "$name") $why — allowlisted, so it is projected; the allowlist reviewed the name, not where it resolves"
     return 0
   fi
-  skills_finding "$REPO_DIR/$SKILLS_SRC_REL/$(skills_show "$name") $why: an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — at the top rung it is not projected. Name it in the allowlist (a reviewed change) or replace the link with the skill's files"
+  skills_finding "$SRC_DIR/$SKILLS_SRC_REL/$(skills_show "$name") $why: an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — at the top rung it is not projected. Name it in the allowlist (a reviewed change) or replace the link with the skill's files"
 }
 
 # skills_source_dir_usable — is home/skills itself a real directory? A symlink
@@ -551,14 +634,14 @@ skills_source_admitted() {
 # its physical path is compared with the repository's. Reported once (not per
 # skill); returns 1 at fail severity, where the caller projects nothing from it.
 skills_source_dir_usable() {
-  local src="$REPO_DIR/$SKILLS_SRC_REL" phys repo
+  local src="$SRC_DIR/$SKILLS_SRC_REL" phys repo
   if [ -L "$src" ]; then
     skills_finding "$src is a symlink (→ $(skills_show "$(readlink "$src")")) — every skill projected from it would be external content, not this repository's reviewed files, and at the top rung nothing is projected from it. Replace the link with the directory"
     return
   fi
   [ -d "$src" ] || return 0
   phys="$(cd -P "$src" 2>/dev/null && pwd)" || phys=''
-  repo="$(cd -P "$REPO_DIR" 2>/dev/null && pwd)" || repo=''
+  repo="$(cd -P "$SRC_DIR" 2>/dev/null && pwd)" || repo=''
   [ -n "$phys" ] && [ -n "$repo" ] && [ "$phys" = "$repo/$SKILLS_SRC_REL" ] && return 0
   if [ -n "$phys" ]; then
     phys="resolves to $(skills_show "$phys") through a symlinked parent"
@@ -615,6 +698,24 @@ skills_reserved_exempt() {
   return 0
 }
 
+# The names project_skills just linked — or, when it writes nothing (a
+# rollout's preflight, a dry run), WOULD have linked: link_to replaces whatever
+# symlink sits there. skills_link_pending <name> — is <name> one of them in a
+# pass that wrote nothing? Then the runtime entry is judged as the projected
+# link the apply pass leaves there, not as the link it replaces (one into a
+# clone, from the layout before releases), so the preflight and the apply pass
+# reach the same verdict. A pass that writes has replaced it already, and
+# --check (which projects nothing) judges what is there.
+SKILLS_LINKED=()
+skills_link_pending() {
+  local n
+  [ "$MODE" != check ] && ! do_apply || return 1
+  for n in ${SKILLS_LINKED[@]+"${SKILLS_LINKED[@]}"}; do
+    [ "$n" = "$1" ] && return 0
+  done
+  return 1
+}
+
 # skills_report_unlisted <dir> — report every entry of the runtime skills
 # directory that is not admitted. Admitted are: the projected link to a
 # home/skills entry that is first-party or allowlisted; an allowlisted name as
@@ -635,7 +736,14 @@ skills_report_unlisted() {
       continue
     fi
     base="${entry##*/}"
-    if [ -L "$entry" ] && [ "$(readlink "$entry")" = "$REPO_DIR/$SKILLS_SRC_REL/$base" ]; then
+    if [ -L "$entry" ] && { [ "$(readlink "$entry")" = "$LINK_ROOT/$SKILLS_SRC_REL/$base" ] \
+                            || skills_link_pending "$base"; }; then
+      # A projected link whose skill the release no longer has: install.sh made
+      # it for an earlier release, so the apply pass removes it (R1).
+      if [ ! -e "$SRC_DIR/$SKILLS_SRC_REL/$base" ] && [ ! -L "$SRC_DIR/$SKILLS_SRC_REL/$base" ]; then
+        stale_link "$entry"
+        continue
+      fi
       # The projected link: first-party unless its source is offered for
       # projection and not allowlisted (a link made earlier, at a lower rung
       # or by hand, to a source that is a symlink or holds one, a dangling
@@ -643,7 +751,7 @@ skills_report_unlisted() {
       if ! skills_source_offered "$base" >/dev/null || skills_is_allowed "$base"; then
         continue
       fi
-      skills_finding "$dir/$(skills_show "$base") links to $REPO_DIR/$SKILLS_SRC_REL/$(skills_show "$base"), an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — Claude Code loads it in every session. Remove the link, or name it in the allowlist (a reviewed change)" || true
+      skills_finding "$dir/$(skills_show "$base") links to $LINK_ROOT/$SKILLS_SRC_REL/$(skills_show "$base"), an external skill offered for projection that $SKILLS_ALLOWLIST_REL does not name — Claude Code loads it in every session. Remove the link, or name it in the allowlist (a reviewed change)" || true
       continue
     fi
     skills_reserved_exempt "$dir" "$entry" "$base" && continue
@@ -730,7 +838,9 @@ collect_runtime_entries() {
   RUNTIME_ENTRIES=()
   RUNTIME_PROBE_ERR=''
   local out err rc=0
+  # DEFERRED: AB#1056 (SR-29)
   out="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"; err="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"
+  # DEFERRED: AB#1056 (R21)
   git -C "$REPO_DIR" status --porcelain=v1 -z --ignored=matching --untracked-files=normal \
     >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -770,6 +880,1342 @@ collect_runtime_entries() {
   return 0
 }
 
+# ── Release store (AB#1037 / REQ-1029, REQ-1045) ─────────────────────────────
+# The harness in effect is a RELEASE, never a workspace. Releases live side by
+# side in a store this script owns, outside every git checkout and outside
+# ~/.claude:
+#
+#   <store>/releases/<tag>/                the tag's tree as origin holds it,
+#                                          fetched into a fresh repository and
+#                                          exported without .git; its files and
+#                                          directories are read-only (a-w)
+#   <store>/releases/<tag>/.release.json   manifest: tag, commit, tree, the
+#                                          origin it was verified against; per
+#                                          file its path, git blob id and
+#                                          sha256; per symlink its target
+#   <store>/current  -> releases/<tag>     the release in effect
+#   <store>/previous -> releases/<tag>     what --rollback puts back
+#   <store>/.lock/                         held by the one run changing the store
+#   <store>/.switch                        journal of a switch in progress
+#
+# Every link in ~/.claude points THROUGH <store>/current, so what is in effect
+# changes with one rename(2) of `current`, and nothing in a clone — its branch,
+# its uncommitted edits, its removal — is ever part of what sessions run. There
+# is deliberately no mode, flag, environment variable or setting that makes a
+# workspace the source: each way of asking for one is refused with the reason
+# (REQ-1045).
+STORE_ENV='CLAUDE_HARNESS_STORE'
+STORE=''
+STORE_PHYS=''
+RELEASE_MANIFEST='.release.json'
+RELEASE_SCHEMA='harness-release/v1'
+SWITCH_JOURNAL='.switch'
+# Names someone might reach for to make a workspace the source. None is
+# honoured; setting one is refused instead of silently ignored.
+SOURCE_OVERRIDE_VARS='HARNESS_SOURCE CLAUDE_HARNESS_SOURCE'
+# A settings key naming a harness source (any case, `_` optional, with or
+# without a CLAUDE_ prefix), at any depth of a settings file.
+SOURCE_SETTING_RE='^(claude_?)?harness_?source$'
+# The rollout's staging directory, removed on every exit path until it has been
+# renamed into releases/; the run's private work directory (RUN_WORK: the fresh
+# repository origin is fetched into, temp files).
+STAGE=''
+RUN_WORK=''
+ORIGIN_GITDIR=''
+release_cleanup() {
+  [ -z "$STAGE" ] || remove_tree "$STAGE"
+  [ -z "$RUN_WORK" ] || remove_tree "$RUN_WORK"
+  [ -z "$SETTINGS_STAGED" ] || rm -f "$SETTINGS_STAGED"
+  STAGE='' RUN_WORK='' ORIGIN_GITDIR='' SETTINGS_STAGED=''
+}
+
+# remove_tree <path> — remove a tree install.sh made, read-only directories
+# (a sealed release, SR-20) included. A link is removed, never followed.
+remove_tree() {
+  if [ -L "$1" ]; then rm -f "$1"; return; fi
+  [ -e "$1" ] || return 0
+  chmod -R u+w "$1" 2>/dev/null || true
+  rm -rf "$1"
+}
+
+# run_work — create the run's private work directory once (mode 700) and print
+# nothing; 1 when it cannot be made, RUN_WORK_WHY saying why. It is always IN
+# the release store, outside every agent's write reach like the releases — for
+# --check and every dry run too, which hold no lock (SR-23): the fresh
+# repository origin is fetched into, whose config git reads, and the temp files
+# a verdict is computed from never sit in $TMPDIR or anywhere else an agent can
+# write. The store must exist and pass the store's own checks
+# (store_path_problem); there is no fallback. The directory goes when the run
+# ends (release_cleanup); one a killed run left is removed by the next locked
+# run's store_sweep.
+RUN_WORK_WHY=''
+run_work() {
+  [ -z "$RUN_WORK" ] || return 0
+  local why
+  RUN_WORK_WHY=''
+  if [ -z "$STORE" ] || { [ ! -e "$STORE" ] && [ ! -L "$STORE" ]; }; then
+    RUN_WORK_WHY="the release store ${STORE:-(none)} does not exist, and install.sh works only inside it (never in \$TMPDIR, which agents can write)"
+    return 1
+  fi
+  if ! why="$(store_path_problem "$STORE")"; then
+    RUN_WORK_WHY="$why, so no work directory is made in the release store"
+    return 1
+  fi
+  RUN_WORK="$(mktemp -d "$STORE/.install-work.XXXXXX")" || {
+    RUN_WORK='' RUN_WORK_WHY="mktemp could not create a work directory in the release store $STORE"
+    return 1
+  }
+  chmod 700 "$RUN_WORK"
+}
+
+# Every git call that judges or reads a release — the clone's refs, the fresh
+# repository's objects — runs under this environment and these options (SR-2,
+# SR-4, SR-17, SR-18): nothing from the environment selects the repository, its
+# objects, its refs or its configuration; no system or global config is read;
+# replace refs and commit-graphs are ignored; a missing object is never fetched
+# on demand (a promisor remote's lazy fetch would run the clone's transport
+# configuration); no hook, fsmonitor, pager or prompt runs.
+REL_GIT_ENV=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR
+  -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
+  -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_CONFIG_SYSTEM
+  -u GIT_REPLACE_REF_BASE -u GIT_NAMESPACE -u GIT_GRAFT_FILE -u GIT_SHALLOW_FILE
+  -u GIT_ATTR_SOURCE -u GIT_EXTERNAL_DIFF
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+  GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_OPTIONAL_LOCKS=0)
+REL_GIT_OPTS=(--no-replace-objects --no-pager -c core.hooksPath=/dev/null -c core.fsmonitor=false
+  -c core.commitGraph=false)
+
+# git on the clone this script runs from — read-only use only: its origin URL
+# and its tag of a release's name. No release content is read from it.
+rel_git() {
+  "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$REPO_DIR" "$@"
+}
+
+# git on the FRESH repository a release is fetched into (fresh_repo), with no
+# configuration at all: every object in it arrived through git's own transfer,
+# which computes each object's id from its content, so a tree or commit read
+# here is the one origin holds (SR-16), and ancestry is walked from those
+# commits, never from a commit-graph (SR-17).
+fresh_git() {
+  "${REL_GIT_ENV[@]}" GIT_DIR="$ORIGIN_GITDIR" git "${REL_GIT_OPTS[@]}" "$@"
+}
+
+# The environment for talking to ORIGIN (R20, SR-4, CR-5, SR-18). The fresh
+# repository holds no configuration, so nothing the CLONE's config says applies
+# — no remote.*.uploadpack, core.sshCommand, url.*.insteadOf, credential helper,
+# proxy or promisor — but the operator's own system and global config are read,
+# as they are by every git command the operator runs: that is where a credential
+# helper, an insteadOf rewrite or a proxy for a private origin lives, and no
+# agent can write it. The environment still cannot select a repository or inject
+# configuration (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT).
+# DEFERRED: AB#1056 (SR-27)
+ORIGIN_NET_ENV=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR
+  -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
+  -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT
+  -u GIT_REPLACE_REF_BASE -u GIT_NAMESPACE -u GIT_GRAFT_FILE -u GIT_SHALLOW_FILE
+  -u GIT_ATTR_SOURCE -u GIT_EXTERNAL_DIFF
+  GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_PAGER=cat)
+
+# fresh_repo — make the run's fresh, bare repository (no template, no hooks, no
+# config beyond git init's own) once; 1 when it cannot be made.
+fresh_repo() {
+  [ -z "$ORIGIN_GITDIR" ] || return 0
+  run_work || return 1
+  "${REL_GIT_ENV[@]}" git init -q --bare --template= "$RUN_WORK/origin.git" >/dev/null 2>&1 || return 1
+  ORIGIN_GITDIR="$RUN_WORK/origin.git"
+}
+
+# origin_net <git args...> — git ls-remote / fetch against origin, in the fresh
+# repository, its stderr kept in $RUN_WORK/origin.err for origin_err. The ext::
+# and fd:: transports are off whatever any config says (an insteadOf rewrite
+# into ext:: included); the working directory is the clone, so a relative
+# origin URL resolves as git would there.
+# DEFERRED: AB#1056 (SR-27)
+origin_net() {
+  local dir="$REPO_DIR"
+  [ -d "$dir" ] || dir=/
+  ( cd "$dir" && "${ORIGIN_NET_ENV[@]}" GIT_DIR="$ORIGIN_GITDIR" \
+      git --no-replace-objects --no-pager -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+        -c core.commitGraph=false -c fetch.writeCommitGraph=false -c gc.auto=0 \
+        -c maintenance.auto=false -c protocol.ext.allow=never -c protocol.fd.allow=never \
+        "$@" ) 2>"$RUN_WORK/origin.err"
+}
+
+# origin_err — git's own words from origin_net, as they may be printed: its
+# first lines (git names the cause first and generic advice after), one line,
+# no control character, any user-info in a URL masked.
+origin_err() {
+  local e=''
+  if [ -f "$RUN_WORK/origin.err" ]; then
+    e="$(grep -v '^[[:space:]]*$' "$RUN_WORK/origin.err" | head -n 3 | LC_ALL=C tr '\n' ' ' | LC_ALL=C tr -d '[:cntrl:]')" || e=''
+  fi
+  e="$(printf '%s' "$e" | sed -E 's|([A-Za-z][A-Za-z0-9+.-]*://)[^/?# ]*@|\1***@|g')"
+  printf '%s' "${e:-git printed nothing}"
+}
+
+# origin_show <url> — the URL as it may be printed: any user-info is masked.
+origin_show() {
+  printf '%s' "$1" | sed -E 's|^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@|\1***@|'
+}
+
+# origin_url_problem <url> — why install.sh would not ask <url> (and return 1):
+# a leading '-' (an option), a transport helper ('<helper>::<address>', ext::
+# among them) or a control character.
+origin_url_problem() {
+  case "$1" in
+    ''|-*|*::*|*[[:cntrl:]]*)
+      echo "$(origin_show "$1" | LC_ALL=C tr -d '[:cntrl:]') is not one install.sh asks: a leading '-', a transport helper ('<helper>::') or a control character is refused"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+# origin_drop_userinfo <http(s) URL> — the URL with ALL its user-info (a user
+# name, a password, a token given as either) removed: everything between the
+# scheme and the last '@' of the authority (which ends at the first '/', '?' or
+# '#').
+origin_drop_userinfo() {
+  local u="$1" scheme rest auth tail
+  scheme="${u%%://*}" rest="${u#*://}"
+  auth="${rest%%[/?#]*}" tail="${rest#"$auth"}"
+  printf '%s://%s%s' "$scheme" "${auth##*@}" "$tail"
+}
+
+# release_origin_url — read origin's URL from this clone's config, once, into
+# ORIGIN_URL, and the spelling a manifest records into ORIGIN_RECORD: a local
+# path made absolute (so the check can ask the same origin from any directory);
+# an http(s) URL with all its user-info dropped (a token is often given as the
+# user name: SR-26) and any other URL with its password dropped, so no
+# credential is ever written to the store. Every refusal is named with bad()
+# before it returns 1 (SR-25): a caller may return on it without a word.
+ORIGIN_URL=''
+ORIGIN_RECORD=''
+release_origin_url() {
+  local u why d
+  ORIGIN_URL='' ORIGIN_RECORD=''
+  if ! u="$(rel_git config --get remote.origin.url 2>/dev/null)" || [ -z "$u" ]; then
+    bad "could not ask origin whether the release is published (this clone names no origin) — a release is verified against origin before it is put into effect"
+    return 1
+  fi
+  if ! why="$(origin_url_problem "$u")"; then
+    # DEFERRED: AB#1056 (R35)
+    bad "this clone's origin URL ($why"
+    return 1
+  fi
+  ORIGIN_URL="$u" ORIGIN_RECORD="$u"
+  case "$u" in
+    [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) ORIGIN_RECORD="$(origin_drop_userinfo "$u")" ;;
+    *://*) ORIGIN_RECORD="$(printf '%s' "$u" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)([^/@:]*):[^/@]*@#\1\2@#')" ;;
+    /*) ;;
+    *)
+      # scp-like (host:path) when a ':' comes before the first '/'; else a path.
+      case "${u%%/*}" in
+        *:*) ;;
+        *)
+          # DEFERRED: AB#1056 (SR-24)
+          if ! d="$(cd "$REPO_DIR" 2>/dev/null && cd -P "$(dirname "$u")" 2>/dev/null && pwd)"; then
+            ORIGIN_URL='' ORIGIN_RECORD=''
+            bad "this clone's origin URL $(origin_show "$u") is a relative path whose directory does not resolve from $REPO_DIR — refused: the manifest records origin as an absolute path, so rollback, repair and --check can ask the same origin from anywhere; set origin to an absolute path or a URL"
+            return 1
+          fi
+          ORIGIN_RECORD="${d%/}/$(basename "$u")"
+          ;;
+      esac
+      ;;
+  esac
+  return 0
+}
+
+# origin_ask <url> <tag> <full|tip> — ask origin for release <tag> and fetch it
+# into the fresh repository. Sets ORIGIN_TAG_COMMIT (the commit origin's tag
+# names, peeled), ORIGIN_HEAD and ORIGIN_HEAD_NAME (its default branch; `full`
+# only). `full` fetches the tag and the default branch with their history (a
+# rollout judges reachability); `tip` fetches the tag's commit alone (rollback,
+# repair and --check anchor a stored release to it). Returns 0; 3 when origin
+# has no such tag; 1 when origin could not be asked (ORIGIN_WHY says why, with
+# git's own stderr).
+ORIGIN_TAG_COMMIT='' ORIGIN_HEAD='' ORIGIN_HEAD_NAME='' ORIGIN_WHY=''
+origin_ask() {
+  local url="$1" tag="$2" how="$3" out line sha name plain='' peeled='' hsha='' got
+  local -a spec=("+refs/tags/$tag:refs/tags/$tag") shallow=()
+  ORIGIN_TAG_COMMIT='' ORIGIN_HEAD='' ORIGIN_HEAD_NAME='' ORIGIN_WHY=''
+  if ! fresh_repo; then
+    ORIGIN_WHY="could not create a fresh repository to fetch it into${RUN_WORK_WHY:+: $RUN_WORK_WHY}"
+    return 1
+  fi
+  if ! out="$(origin_net ls-remote --symref "$url" HEAD "refs/tags/$tag" "refs/tags/$tag^{}")"; then
+    ORIGIN_WHY="git ls-remote failed: $(origin_err)"
+    return 1
+  fi
+  while IFS= read -r line; do
+    sha="${line%%$'\t'*}" name="${line#*$'\t'}"
+    case "$sha" in
+      'ref: '*) [ "$name" != HEAD ] || ORIGIN_HEAD_NAME="${sha#ref: refs/heads/}"; continue ;;
+    esac
+    case "$name" in
+      HEAD) hsha="$sha" ;;
+      "refs/tags/$tag") plain="$sha" ;;
+      "refs/tags/$tag^{}") peeled="$sha" ;;
+    esac
+  done <<<"$out"
+  [ -n "$plain" ] || return 3
+  if [ "$how" = full ]; then
+    if [ -z "$hsha" ]; then
+      ORIGIN_WHY="origin names no default branch"
+      return 1
+    fi
+    spec+=("+HEAD:refs/heads/origin-default")
+  else
+    shallow=(--depth=1)
+  fi
+  if ! origin_net fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
+         ${shallow[@]+"${shallow[@]}"} "$url" "${spec[@]}" >/dev/null; then
+    ORIGIN_WHY="git fetch failed: $(origin_err)"
+    return 1
+  fi
+  if ! got="$(fresh_git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)" \
+     || [ "$got" != "${peeled:-$plain}" ]; then
+    ORIGIN_WHY="its tag $tag does not name a commit, or moved while it was being fetched"
+    return 1
+  fi
+  ORIGIN_TAG_COMMIT="$got"
+  if [ "$how" = full ]; then
+    if ! got="$(fresh_git rev-parse -q --verify "refs/heads/origin-default^{commit}" 2>/dev/null)" \
+       || [ "$got" != "$hsha" ]; then
+      ORIGIN_WHY="its default branch moved while it was being fetched"
+      return 1
+    fi
+    ORIGIN_HEAD="$got"
+  fi
+  return 0
+}
+
+# release_clone_problem — why this clone may not name a release (and return 1),
+# or nothing and 0. No release content is read from the clone any more, but a
+# clone that can substitute objects or ancestry (a replace ref, a grafts file:
+# SR-2) or fetch missing objects on demand through its own configuration (a
+# partial clone's promisor remote: SR-18) is refused outright: what it says a
+# tag names cannot be taken at its word.
+release_clone_problem() {
+  local common r
+  if ! common="$(rel_git rev-parse --git-common-dir 2>/dev/null)" \
+     || ! common="$(cd "$REPO_DIR" && cd "$common" 2>/dev/null && pwd)"; then
+    echo "is not a git repository install.sh can read"
+    return 1
+  fi
+  if [ -e "$common/info/grafts" ] || [ -L "$common/info/grafts" ]; then
+    echo "has a grafts file ($common/info/grafts), which rewrites commit ancestry"
+    return 1
+  fi
+  if ! r="$(rel_git for-each-ref --count=1 --format='%(refname)' refs/replace/ 2>/dev/null)"; then
+    echo "could not list its refs"
+    return 1
+  fi
+  if [ -n "$r" ]; then
+    echo "carries a replace ref ($r), which substitutes one object for another"
+    return 1
+  fi
+  r="$(rel_git config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor|remote\..*\.partialclonefilter)$' 2>/dev/null | head -n 1)" || r=''
+  if [ -n "$r" ]; then
+    echo "is a partial clone (${r%% *}), whose missing objects git fetches on demand through the clone's own configuration"
+    return 1
+  fi
+  return 0
+}
+
+# phys_path <absolute path> — its physical path: the longest existing prefix
+# resolved with `cd -P`, the rest appended as spelled (it does not exist yet).
+phys_path() {
+  local p="$1" rest='' base
+  while [ ! -d "$p" ]; do
+    base="${p##*/}"
+    rest="/$base$rest"
+    p="${p%/*}"
+    [ -n "$p" ] || p=/
+  done
+  p="$(cd -P "$p" 2>/dev/null && pwd)" || return 1
+  [ "$p" != / ] || p=''
+  printf '%s%s' "$p" "$rest"
+}
+
+# phys_of <existing path> — where it resolves, through every symlink. A
+# directory by `cd -P`; anything else by the C library's realpath via perl
+# (`readlink -f` is not on every macOS, `realpath(1)` not on every Linux image).
+# perl is a dependency of install.sh (README § Requirements; --check fails
+# without it).
+phys_of() {
+  if [ -d "$1" ]; then
+    (cd -P "$1" 2>/dev/null && pwd)
+  else
+    perl -MCwd -e 'my $p = Cwd::abs_path($ARGV[0]); defined $p or exit 1; print $p' "$1" 2>/dev/null
+  fi
+}
+
+# workspace_root_of <physical path> — print the git checkout <path> is inside
+# (the nearest ancestor holding a .git entry) and return 0; 1 when it is in
+# none. Pure path inspection: nothing in the checkout is asked or run.
+workspace_root_of() {
+  local d="$1"
+  while [ -n "$d" ]; do
+    if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then
+      printf '%s' "$d"
+      return 0
+    fi
+    d="${d%/*}"
+  done
+  if [ -e /.git ]; then printf '/'; return 0; fi
+  return 1
+}
+
+# in_workspace <physical path> — workspace_root_of, except that the release
+# store is never "a workspace": it was judged as a whole by store_resolve, which
+# admits a store inside a checkout only when that checkout ignores it (CR-4).
+in_workspace() {
+  if [ -n "$STORE_PHYS" ]; then
+    case "$1/" in
+      "$STORE_PHYS"/*) return 1 ;;
+    esac
+  fi
+  workspace_root_of "$1"
+}
+
+# store_resolve — validate the store location and set STORE / STORE_PHYS. It
+# must be absolute, outside ~/.claude (and not around it), and outside every
+# workspace: never in the clone this script runs from, and inside any other git
+# checkout only where that checkout IGNORES it and tracks nothing under it — a
+# home directory that is itself a checkout keeps the default store usable by
+# ignoring /.claude-harness/ (CR-4). A store a checkout does not ignore would be
+# part of that workspace's content, so it would make that workspace the source.
+store_resolve() {
+  local s claude_phys ws rel self_ws=''
+  s="${CLAUDE_HARNESS_STORE:-$HOME/.claude-harness}"
+  case "$s" in
+    /*) ;;
+    *) bad "$STORE_ENV='$s' is not an absolute path — name the release store absolutely"; return 1 ;;
+  esac
+  # Repeated slashes are only spelling (macOS's $TMPDIR ends in one, so a HOME
+  # built from it reads ".../T//home"): collapse them so every link names the
+  # store the same way. '.' and '..' are refused, not resolved. (The slash is
+  # a variable: bash 3.2 keeps a backslash-escaped one in the replacement.)
+  local sl=/
+  while :; do
+    case "$s" in
+      *//*) s="${s//$sl$sl/$sl}" ;;
+      *) break ;;
+    esac
+  done
+  case "$s/" in
+    */./*|*/../*) bad "$STORE_ENV='$s' has a '.' or '..' component — name the release store plainly"; return 1 ;;
+  esac
+  s="${s%/}"
+  [ -n "$s" ] || { bad "the release store cannot be the filesystem root"; return 1; }
+  STORE_PHYS="$(phys_path "$s")" || { bad "the release store $s cannot be resolved to a physical path"; return 1; }
+  # The store is named, as written and physically, in the rendered settings'
+  # deny rules (store_deny_rules), where a glob or rule character would make
+  # the rule match something else, or nothing (SR-21): such a path is refused,
+  # not escaped (an escape the permission matcher reads differently would fail
+  # open, and --check compares the rule as a string).
+  case "$s$STORE_PHYS" in
+    *[][*?{}\(\)\\]*|*[[:cntrl:]]*)
+      bad "the release store $(skills_show "$s") (physically $(skills_show "$STORE_PHYS")) holds a character a permission rule reads as a pattern (* ? [ ] { } ( ) or a backslash) or a control character — the settings could not deny edits into it; name the release store without them ($STORE_ENV)"
+      STORE_PHYS=''
+      return 1
+      ;;
+  esac
+  STORE="$s"
+  claude_phys="$(phys_path "$CLAUDE_DIR")" || claude_phys="$CLAUDE_DIR"
+  case "$STORE_PHYS/" in
+    "$claude_phys"/*) bad "the release store $s is inside $CLAUDE_DIR — it must be outside the runtime it projects into ($STORE_ENV)"; STORE='' STORE_PHYS=''; return 1 ;;
+  esac
+  case "$claude_phys/" in
+    "$STORE_PHYS"/*) bad "the release store $s contains $CLAUDE_DIR — it must be beside the runtime, not around it ($STORE_ENV)"; STORE='' STORE_PHYS=''; return 1 ;;
+  esac
+  if ws="$(workspace_root_of "$STORE_PHYS")"; then
+    self_ws="$(workspace_root_of "$(cd -P "$REPO_DIR" 2>/dev/null && pwd)")" || self_ws=''
+    rel="${STORE_PHYS#"$ws"/}"
+    if [ "$ws" = "$self_ws" ]; then
+      bad "the release store $s is inside a git checkout ($ws), the workspace install.sh runs from — a workspace can never hold the harness in effect; choose a store outside every checkout ($STORE_ENV)"
+      STORE='' STORE_PHYS=''
+      return 1
+    fi
+    if [ "$ws" = / ] || ! "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$ws" check-ignore -q --no-index -- "$rel/" >/dev/null 2>&1 \
+       || [ -n "$("${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$ws" ls-files -- "$rel" 2>/dev/null | head -n 1)" ]; then
+      bad "the release store $s is inside a git checkout ($ws) that does not ignore it — a workspace can never hold the harness in effect; choose a store outside every checkout ($STORE_ENV), or have that checkout ignore it (e.g. '/$rel/' in $ws/.gitignore)"
+      STORE='' STORE_PHYS=''
+      return 1
+    fi
+    say "note: the release store $s is inside the git checkout $ws, which ignores it"
+  fi
+  return 0
+}
+
+# owner_of <path> — its owner's uid (BSD and GNU stat, as perms below).
+owner_of() {
+  local out
+  out="$(stat -c '%u' "$1" 2>/dev/null)" && { printf '%s\n' "$out"; return; }
+  stat -f '%u' "$1"
+}
+
+# store_path_problem <path> — why <path> (the store, its releases/) cannot be
+# trusted to hold the harness in effect, or nothing: a symlink, not a
+# directory, someone else's, or writable by group or others (SR-5). A path that
+# does not exist yet is fine: it is created.
+store_path_problem() {
+  local p="$1" m o
+  [ -e "$p" ] || [ -L "$p" ] || return 0
+  if [ -L "$p" ]; then echo "$p is a symlink (→ $(skills_show "$(readlink "$p")"))"; return 1; fi
+  if [ ! -d "$p" ]; then echo "$p is not a directory"; return 1; fi
+  o="$(owner_of "$p")" || o='?'
+  if [ "$o" != "$(id -u)" ]; then echo "$p is owned by uid $o, not by you ($(id -u))"; return 1; fi
+  m="$(perms "$p")" || m='?'
+  case "$m" in
+    *[2367][0-7]|*[0-7][2367]|'?') echo "$p is writable by group or others (mode $m)"; return 1 ;;
+  esac
+  return 0
+}
+
+# store_secure — judge the store and its releases/ (store_path_problem); a
+# finding is a failure in every mode. Returns 1 on a finding.
+store_secure() {
+  local p why rc=0
+  [ -n "$STORE" ] || return 0
+  for p in "$STORE" "$STORE/releases"; do
+    if ! why="$(store_path_problem "$p")"; then
+      bad "$why — the release store must be a real directory of yours that only you can write; fix it by hand, then re-run"
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+
+# store_prepare — create the store and its releases/ (mode 755, never through a
+# symlink: store_secure has judged both) for a run that writes.
+store_prepare() {
+  [ -n "$STORE" ] || return 1
+  if [ ! -d "$STORE" ]; then
+    mkdir -p "${STORE%/*}" 2>/dev/null || true
+    mkdir -m 755 "$STORE" || { bad "could not create the release store $STORE"; return 1; }
+  fi
+  if [ ! -e "$STORE/releases" ] && [ ! -L "$STORE/releases" ]; then
+    mkdir -m 755 "$STORE/releases" || { bad "could not create $STORE/releases"; return 1; }
+  fi
+  store_secure
+}
+
+# One run changes the store at a time (R6): <store>/.lock is a directory made
+# with mkdir(2) — atomic — holding the owner's pid. A second run refuses while
+# the holder lives; a dead holder's lock is moved aside and taken.
+LOCK_HELD=0
+# DEFERRED: AB#1056 (CR-15, R27)
+pid_alive() {
+  # EPERM is a live process this user may not signal (or a sandbox's view).
+  perl -e 'exit((kill(0, $ARGV[0]) || $!{EPERM}) ? 0 : 1)' "$1" 2>/dev/null
+}
+store_lock() {
+  local lock="$STORE/.lock" pid aside age
+  if mkdir "$lock" 2>/dev/null; then
+    printf '%s\n' "$$" >"$lock/pid"
+    LOCK_HELD=1
+    return 0
+  fi
+  if [ -L "$lock" ] || [ ! -d "$lock" ]; then
+    bad "$lock is not a lock install.sh made — remove it by hand, then re-run"
+    return 1
+  fi
+  pid="$(head -n 1 "$lock/pid" 2>/dev/null)" || pid=''
+  case "$pid" in ''|*[!0-9]*) pid='' ;; esac
+  if [ -n "$pid" ] && pid_alive "$pid"; then
+    bad "another install.sh (pid $pid) is changing the release store $STORE — wait for it to finish; if no install.sh is running, remove $lock"
+    return 1
+  fi
+  if [ -z "$pid" ]; then
+    # Made a moment ago by a run that has not written its pid yet?
+    age=$(( $(date +%s) - $(mtime "$lock") ))
+    if [ "$age" -lt 60 ]; then
+      bad "another install.sh is taking the lock on the release store ($lock) — wait for it to finish; if none is running, remove $lock"
+      return 1
+    fi
+  fi
+  aside="$STORE/.lock.stale.$$"
+  if ! mv "$lock" "$aside" 2>/dev/null \
+     || [ "$(head -n 1 "$aside/pid" 2>/dev/null)" != "$pid" ]; then
+    [ ! -d "$aside" ] || mv "$aside" "$lock" 2>/dev/null || true
+    bad "the lock on the release store ($lock) changed hands while it was being broken — re-run"
+    return 1
+  fi
+  rm -rf "$aside"
+  say "note: broke the lock of an install.sh that is no longer running (pid ${pid:-unrecorded})"
+  if mkdir "$lock" 2>/dev/null; then
+    printf '%s\n' "$$" >"$lock/pid"
+    LOCK_HELD=1
+    return 0
+  fi
+  bad "another install.sh took the lock on the release store ($lock) first — re-run"
+  return 1
+}
+store_unlock() {
+  [ "$LOCK_HELD" -eq 1 ] || return 0
+  rm -rf "$STORE/.lock"
+  LOCK_HELD=0
+}
+
+# store_sweep — with the lock held, finish what a killed run left in the store
+# (SR-22, CR-14): a release copy moved aside to be replaced (.retired.<tag>.<pid>)
+# goes back when releases/<tag> is missing — a `previous` naming it would
+# otherwise dangle — and is removed when it was replaced; a staging directory,
+# a work directory, a half-made pointer and a broken lock's remains are removed.
+# What it puts back is still verified before it is ever put into effect.
+store_sweep() {
+  local p name tag
+  [ "$LOCK_HELD" -eq 1 ] || return 0
+  for p in "$STORE"/.retired.*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    name="${p##*/}" tag="${name#.retired.}" tag="${tag%.*}"
+    if release_name_ok "$tag" && [ ! -e "$STORE/releases/$tag" ] && [ ! -L "$STORE/releases/$tag" ] \
+       && [ -d "$p" ] && [ ! -L "$p" ]; then
+      chmod u+w "$p" 2>/dev/null || true
+      if mv "$p" "$STORE/releases/$tag" 2>/dev/null; then
+        chmod a-w "$STORE/releases/$tag" 2>/dev/null || true
+        say "note: put back releases/$tag, which an interrupted run had moved aside to replace"
+        continue
+      fi
+      bad "could not put $p back as $STORE/releases/$tag — move it back by hand, then re-run"
+      continue
+    fi
+    remove_tree "$p"
+  done
+  # DEFERRED: AB#1056 (SR-30, R39)
+  for p in "$STORE"/.staging.* "$STORE"/.install-work.* "$STORE"/.lock.stale.* \
+           "$STORE/.current.new" "$STORE/.previous.new" "$STORE/$SWITCH_JOURNAL.new"; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    remove_tree "$p"
+  done
+  return 0
+}
+
+# A release name: a tag that is also a plain directory name.
+release_name_ok() {
+  case "$1" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*|*.lock|*..*) return 1 ;;
+  esac
+  [ "${#1}" -le 128 ]
+}
+
+# release_case_collision <tag> — print the release in the store whose name
+# differs from <tag> only in letter case, and return 0; 1 when there is none.
+# On a case-insensitive filesystem they are ONE directory, so rolling one out
+# would retire the other (R16).
+release_case_collision() {
+  local tag="$1" d name lc
+  lc="$(printf '%s' "$tag" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  for d in "$STORE/releases"/*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    name="${d##*/}"
+    [ "$name" != "$tag" ] || continue
+    if [ "$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')" = "$lc" ]; then
+      printf '%s' "$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# release_pointer <current|previous> — read <store>/<name>. Sets REL_TAG and
+# REL_DIR (physical). Returns 1 when there is no such pointer, 2 when it is
+# malformed (REL_WHY says how): not a link, not to releases/<tag>, or resolving
+# anywhere but the store's own releases/<tag>.
+release_pointer() {
+  local p="$STORE/$1" t
+  REL_TAG='' REL_DIR='' REL_WHY=''
+  if [ ! -L "$p" ]; then
+    if [ -e "$p" ]; then REL_WHY="$p is not a link to a release"; return 2; fi
+    return 1
+  fi
+  # The link text is printed quoted (SR-22): a planted link cannot forge a line.
+  t="$(readlink "$p")"
+  case "$t" in
+    releases/*) REL_TAG="${t#releases/}" ;;
+    *) REL_WHY="$p points to $(skills_show "$t"), not to releases/<tag> in the store"; return 2 ;;
+  esac
+  if ! release_name_ok "$REL_TAG"; then
+    REL_WHY="$p points to $(skills_show "$t"), which is not a release name"; REL_TAG=''; return 2
+  fi
+  if [ -L "$STORE/releases/$REL_TAG" ] || [ ! -d "$STORE/releases/$REL_TAG" ]; then
+    REL_WHY="$p points to releases/$REL_TAG, which is not a directory in the store"; REL_TAG=''; return 2
+  fi
+  REL_DIR="$(cd -P "$STORE/releases/$REL_TAG" 2>/dev/null && pwd)" || REL_DIR=''
+  if [ "$REL_DIR" != "$STORE_PHYS/releases/$REL_TAG" ]; then
+    REL_WHY="$p resolves to ${REL_DIR:-nothing}, not into the store's releases/"; REL_TAG='' REL_DIR=''; return 2
+  fi
+  return 0
+}
+
+# release_manifest_problem <dir> <tag> — print why <dir> is not release <tag> by
+# its manifest's shape, and return 1; nothing and 0 when the manifest describes
+# it. Content is judged by release_verify_copy.
+release_manifest_problem() {
+  local m="$1/$RELEASE_MANIFEST"
+  if [ -L "$m" ] || [ ! -f "$m" ]; then
+    echo "has no manifest ($RELEASE_MANIFEST)"
+    return 1
+  fi
+  if ! jq -e --arg tag "$2" --arg schema "$RELEASE_SCHEMA" \
+      '.schema == $schema and .tag == $tag and (.commit | type == "string")
+       and (.tree | type == "string")
+       and (.files | type == "array") and (.files | length > 0)
+       and (.files | all(type == "object" and (.path | type == "string")
+                         and (.sha256 | type == "string") and (.blob | type == "string")))
+       and ((.links // []) | type == "array")
+       and ((.links // []) | all(type == "object" and (.path | type == "string") and (.target | type == "string")))' \
+      "$m" >/dev/null 2>&1; then
+    echo "has a manifest that does not describe release $2"
+    return 1
+  fi
+  return 0
+}
+
+# link_target_problem <link path in the release> <target> — why a symlink in a
+# release could point outside it (SR-11), or nothing. Admitted: a relative
+# target whose leading '..' components climb no higher than the release root,
+# followed by no '..' at all. That shape stays inside the release however other
+# links inside it resolve (each obeys the same rule), where a '..' after a
+# component could climb out through a link to a shallower directory.
+link_target_problem() {
+  local path="$1" target="$2" depth=0 c seen_name=0
+  local -a parts=()
+  case "$target" in
+    '') echo "has an empty target"; return 1 ;;
+    /*) echo "has an absolute target ($target)"; return 1 ;;
+  esac
+  IFS=/ read -r -a parts <<<"$path"
+  for c in ${parts[@]+"${parts[@]}"}; do
+    [ -z "$c" ] || depth=$((depth + 1))
+  done
+  depth=$((depth - 1))
+  parts=()
+  IFS=/ read -r -a parts <<<"$target"
+  for c in ${parts[@]+"${parts[@]}"}; do
+    case "$c" in
+      ''|.) ;;
+      ..)
+        if [ "$seen_name" -eq 1 ]; then echo "has a '..' after a name in its target ($target)"; return 1; fi
+        depth=$((depth - 1))
+        if [ "$depth" -lt 0 ]; then echo "points above the release ($target)"; return 1; fi
+        ;;
+      *) seen_name=1 ;;
+    esac
+  done
+  return 0
+}
+
+# The hasher for sha256, as an array in RELEASE_HASHER (sha256sum, else shasum).
+RELEASE_HASHER=()
+release_hasher() {
+  [ "${#RELEASE_HASHER[@]}" -eq 0 ] || return 0
+  if command -v sha256sum >/dev/null 2>&1; then
+    RELEASE_HASHER=(sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then
+    RELEASE_HASHER=(shasum -a 256)
+  else
+    return 1
+  fi
+}
+
+# release_published <dir> <tag> — is the copy of release <tag> in the store
+# still a PUBLISHED release (SR-15)? Its manifest names the commit it was
+# exported from and the origin it was verified against at rollout; that origin
+# is asked now, and its tag <tag> must name that commit. The commit is fetched
+# into the run's fresh repository, where release_verify_copy anchors the
+# manifest to it. The origin is the manifest's, not the invoking clone's, so the
+# verdict is the same from every clone (REQ-1029). Sets REL_PUB_WHY and returns
+# 1 on a finding; 0 with REL_PUB_ORIGIN set.
+REL_PUB_WHY='' REL_PUB_ORIGIN=''
+release_published() {
+  local dir="$1" tag="$2" commit url why rc=0
+  REL_PUB_WHY='' REL_PUB_ORIGIN=''
+  commit="$(jq -r '.commit // empty' "$dir/$RELEASE_MANIFEST" 2>/dev/null)" || commit=''
+  url="$(jq -r '.origin // empty' "$dir/$RELEASE_MANIFEST" 2>/dev/null)" || url=''
+  if [ -z "$url" ]; then
+    REL_PUB_WHY="has a manifest that records no origin, so whether it is published cannot be asked"
+    return 1
+  fi
+  if ! why="$(origin_url_problem "$url")"; then
+    REL_PUB_WHY="has a manifest whose origin $why"
+    return 1
+  fi
+  origin_ask "$url" "$tag" tip || rc=$?
+  case "$rc" in
+    0) ;;
+    3) REL_PUB_WHY="is not a published release: its origin ($(origin_show "$url")) has no tag $tag"; return 1 ;;
+    *) REL_PUB_WHY="could not be verified as published: its origin ($(origin_show "$url")) could not be asked — $ORIGIN_WHY"; return 1 ;;
+  esac
+  if [ "$ORIGIN_TAG_COMMIT" != "$commit" ]; then
+    REL_PUB_WHY="is not the published release: its origin's ($(origin_show "$url")) tag $tag names $ORIGIN_TAG_COMMIT, but the store's copy was exported from ${commit:-an unknown commit}"
+    return 1
+  fi
+  REL_PUB_ORIGIN="$url"
+  return 0
+}
+
+# release_verify_copy <dir> <tag> — is the copy of release <tag> in the store
+# exactly what its manifest says (SR-5, R5)? Every file is re-hashed (sha256
+# and git blob id) and every link re-read; anything the manifest does not list
+# — a file, a link, a directory, a fifo — is refused, as is a link target that
+# could leave the release (SR-11), anything not owned by you or writable by
+# group/others, and a directory you can write (a release is sealed read-only,
+# SR-20). The manifest itself is then anchored to the commit it names, read
+# from the fresh repository that commit was fetched into from origin
+# (release_published, or release_verify_tag for a re-rolled tag — never the
+# clone's objects, SR-16): that commit's tree must be the manifest's, file by
+# file. Prints the problem and returns 1, or prints a one-line summary and
+# returns 0.
+release_verify_copy() (
+  local dir="$1" tag="$2" t why commit tree n_files n_links p want got lt
+  why="$(release_manifest_problem "$dir" "$tag")" || { echo "$why"; exit 1; }
+  release_hasher || { echo "cannot be re-hashed: neither sha256sum nor shasum is on PATH"; exit 1; }
+  # Its temp files live in the run's work directory in the store (SR-23): with
+  # none, there is nothing to verify against, and nowhere else is used.
+  [ -n "$RUN_WORK" ] && [ -d "$RUN_WORK" ] || { echo "cannot be verified: the run has no work directory in the release store${RUN_WORK_WHY:+ ($RUN_WORK_WHY)}"; exit 1; }
+  t="$(mktemp -d "$RUN_WORK/install-verify.XXXXXX")" || { echo "cannot be verified: no temp directory in the run's work directory"; exit 1; }
+  trap 'rm -rf "$t"' EXIT
+  if [ -n "$(find "$dir" ! -user "$(id -u)" -print 2>/dev/null | head -n 1)" ] \
+     || [ -n "$(find "$dir" \( -perm -020 -o -perm -002 \) ! -type l -print 2>/dev/null | head -n 1)" ]; then
+    echo "holds an entry that is not yours, or that group or others can write"
+    exit 1
+  fi
+  if ! jq -r '.files[] | [.path, .sha256, .blob] | @tsv' "$dir/$RELEASE_MANIFEST" >"$t/files.tsv" \
+     || ! jq -r '(.links // [])[] | [.path, .target] | @tsv' "$dir/$RELEASE_MANIFEST" >"$t/links.tsv"; then
+    echo "has a manifest that cannot be read"
+    exit 1
+  fi
+  cut -f1 "$t/files.tsv" >"$t/fpaths"
+  cut -f1 "$t/links.tsv" >"$t/lpaths"
+  n_files="$(wc -l <"$t/fpaths" | tr -d ' ')" n_links="$(wc -l <"$t/lpaths" | tr -d ' ')"
+  # What is there, by type, against what the manifest lists.
+  { cat "$t/fpaths"; printf '%s\n' "$RELEASE_MANIFEST"; } | LC_ALL=C sort >"$t/want.f"
+  LC_ALL=C sort "$t/lpaths" >"$t/want.l"
+  (cd "$dir" && find . -mindepth 1 -type f -print) | sed 's|^\./||' | LC_ALL=C sort >"$t/got.f"
+  (cd "$dir" && find . -mindepth 1 -type l -print) | sed 's|^\./||' | LC_ALL=C sort >"$t/got.l"
+  (cd "$dir" && find . -mindepth 1 ! -type f ! -type l ! -type d -print) | sed 's|^\./||' >"$t/got.o"
+  if ! cmp -s "$t/want.f" "$t/got.f" || ! cmp -s "$t/want.l" "$t/got.l" || [ -s "$t/got.o" ]; then
+    # DEFERRED: AB#1056 (CR-16)
+    p="$(LC_ALL=C comm -3 "$t/want.f" "$t/got.f" | head -n 1)"
+    [ -n "$p" ] || p="$(LC_ALL=C comm -3 "$t/want.l" "$t/got.l" | head -n 1)"
+    [ -n "$p" ] || p="$(head -n 1 "$t/got.o")"
+    case "$p" in
+      $'\t'*) echo "holds ${p#$'\t'}, which its manifest does not list (or not as that type)" ;;
+      *) echo "is missing $p, which its manifest lists (or holds it as another type)" ;;
+    esac
+    exit 1
+  fi
+  # Directories: only the parents of what the manifest lists.
+  { cat "$t/fpaths" "$t/lpaths"; } | while IFS= read -r p; do
+    while :; do
+      case "$p" in */*) p="${p%/*}"; printf '%s\n' "$p" ;; *) break ;; esac
+    done
+  done | LC_ALL=C sort -u >"$t/want.d"
+  (cd "$dir" && find . -mindepth 1 -type d -print) | sed 's|^\./||' | LC_ALL=C sort >"$t/got.d"
+  if ! cmp -s "$t/want.d" "$t/got.d"; then
+    echo "holds the directory $(LC_ALL=C comm -13 "$t/want.d" "$t/got.d" | head -n 1), which its manifest does not account for"
+    exit 1
+  fi
+  # Sealed: no directory of a release may be written, by you either (SR-20).
+  p="$(cd "$dir" && find . -type d -perm -200 -print 2>/dev/null | head -n 1)"
+  if [ -n "$p" ]; then
+    p="${p#./}"
+    echo "holds the directory ${p:-.} writable — a release is sealed read-only once exported"
+    exit 1
+  fi
+  # Content: sha256 and git blob id of every file.
+  # DEFERRED: AB#1056 (R23)
+  (cd "$dir" && tr '\n' '\0' <"$t/fpaths" | xargs -0 "${RELEASE_HASHER[@]}") 2>/dev/null \
+    | cut -c1-64 >"$t/sha" || { echo "could not be re-hashed"; exit 1; }
+  # Hashed inside the release dir with discovery stopped above it: no clone is
+  # needed (an installer run from anywhere can verify), and none is read.
+  (cd "$dir" && "${REL_GIT_ENV[@]}" GIT_CEILING_DIRECTORIES="${dir%/*}" \
+     git "${REL_GIT_OPTS[@]}" hash-object --no-filters --stdin-paths <"$t/fpaths") \
+     >"$t/blob" 2>/dev/null || { echo "could not be re-hashed (git hash-object)"; exit 1; }
+  paste "$t/fpaths" "$t/sha" "$t/blob" >"$t/got.tsv"
+  if ! cmp -s "$t/files.tsv" "$t/got.tsv"; then
+    p="$(paste -d '\n' "$t/files.tsv" "$t/got.tsv" | paste - - | awk -F'\t' '$1"\t"$2"\t"$3 != $4"\t"$5"\t"$6 { print $1; exit }')"
+    echo "has ${p:-a file} whose content is not what its manifest records"
+    exit 1
+  fi
+  # Links: the recorded target, of a shape that stays inside the release.
+  while IFS=$'\t' read -r p want; do
+    [ -n "$p" ] || continue
+    got="$(readlink "$dir/$p")"
+    if [ "$got" != "$want" ]; then
+      echo "has the link $p pointing to $got, not to $want as its manifest records"
+      exit 1
+    fi
+    if ! why="$(link_target_problem "$p" "$got")"; then
+      echo "has the link $p, which $why"
+      exit 1
+    fi
+  done <"$t/links.tsv"
+  # Anchor the manifest to the commit as origin holds it: fetched into the
+  # fresh repository by the caller (no clone is read).
+  # DEFERRED: AB#1056 (R29)
+  commit="$(jq -r '.commit' "$dir/$RELEASE_MANIFEST")" tree="$(jq -r '.tree' "$dir/$RELEASE_MANIFEST")"
+  if [ -z "$ORIGIN_GITDIR" ] || ! fresh_git cat-file -e "$commit^{commit}" 2>/dev/null; then
+    echo "cannot be re-verified: commit $commit was not fetched from origin"
+    exit 1
+  fi
+  if [ "$(fresh_git rev-parse "$commit^{tree}" 2>/dev/null)" != "$tree" ]; then
+    echo "has a manifest naming commit $commit, whose tree is not the manifest's $tree"
+    exit 1
+  fi
+  fresh_git ls-tree -r -z --full-tree "$commit" 2>/dev/null | while IFS= read -r -d '' p; do
+    lt="${p%%$'\t'*}"
+    case "${lt%% *}" in
+      120000) printf '%s\tL%s\n' "${p#*$'\t'}" "${lt##* }" ;;
+      *) printf '%s\t%s\n' "${p#*$'\t'}" "${lt##* }" ;;
+    esac
+  done | LC_ALL=C sort >"$t/git.tsv"
+  {
+    cut -f1,3 "$t/files.tsv"
+    # DEFERRED: AB#1056 (CR-18)
+    while IFS=$'\t' read -r p lt; do
+      [ -n "$p" ] || continue
+      printf '%s\tL%s\n' "$p" "$(printf '%s' "$lt" | fresh_git hash-object --stdin)"
+    done <"$t/links.tsv"
+  } | LC_ALL=C sort >"$t/man.tsv"
+  if ! cmp -s "$t/git.tsv" "$t/man.tsv"; then
+    echo "has a manifest that does not match commit $commit file by file ($(LC_ALL=C comm -3 "$t/git.tsv" "$t/man.tsv" | head -n 1 | cut -f1 | tr -d '\t'))"
+    exit 1
+  fi
+  echo "release $tag matches its manifest ($n_files files, $n_links links), and the manifest matches commit $commit as origin publishes it"
+  exit 0
+)
+
+# release_verify_tag <name> — is <name> a PUBLISHED release? A tag in this
+# clone, naming the same commit on origin, reachable from origin's default
+# branch. Anything else — a branch, a commit, a path, a local-only or moved tag
+# — is refused with the reason. A clone that could substitute objects (a
+# replace ref, a grafts file) or fetch them on demand (a partial clone) is
+# refused first. The tag and origin's default branch are FETCHED into a fresh
+# repository (origin_ask), and everything after — the commit's tree, the
+# ancestry, the export — is read from there, never from the clone's objects or
+# commit-graph (SR-16, SR-17). Sets REL_COMMIT and REL_TREE.
+REL_UNASKED=0
+release_verify_tag() {
+  local tag="$1" commit remote why rc=0
+  REL_COMMIT='' REL_TREE='' REL_UNASKED=0
+  case "$tag" in
+    .|..|*/*|'~'*)
+      bad "'$tag' names a path, not a release — a workspace is never put into effect; roll out a published release tag"
+      return 1
+      ;;
+  esac
+  if ! release_name_ok "$tag" || ! rel_git check-ref-format "refs/tags/$tag" >/dev/null 2>&1; then
+    bad "'$tag' is not a release tag this installer can store (letters, digits, '.', '_', '+', '-'; at most 128)"
+    return 1
+  fi
+  if ! why="$(release_clone_problem)"; then
+    # DEFERRED: AB#1056 (R36)
+    bad "$REPO_DIR $why — refused: a release's content is read from this clone, and nothing in it may substitute what a commit holds. Remove it, or roll out from a clean clone"
+    return 1
+  fi
+  if ! commit="$(rel_git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; then
+    bad "'$tag' is not a published release: $REPO_DIR has no tag of that name (a branch, a commit or a workspace is never rolled out)"
+    return 1
+  fi
+  release_origin_url || return 1
+  # A dry run before any store exists has nowhere to fetch origin into: the
+  # fresh repository lives only in the store, never in $TMPDIR (SR-23). It does
+  # not ask; the rollout, which creates the store, verifies the tag in full.
+  if [ "$DRY_RUN" -eq 1 ] && [ "$LOCK_HELD" -eq 0 ] && [ -n "$STORE" ] \
+     && [ ! -e "$STORE" ] && [ ! -L "$STORE" ]; then
+    REL_COMMIT="$commit" REL_UNASKED=1
+    return 0
+  fi
+  origin_ask "$ORIGIN_URL" "$tag" full || rc=$?
+  case "$rc" in
+    0) ;;
+    3)
+      bad "'$tag' is not a published release: origin has no tag $tag (a local-only tag is never rolled out)"
+      return 1
+      ;;
+    *)
+      bad "could not ask origin ($(origin_show "$ORIGIN_URL")) whether release $tag is published — $ORIGIN_WHY; a release is verified against origin before it is put into effect"
+      return 1
+      ;;
+  esac
+  remote="$ORIGIN_TAG_COMMIT"
+  if [ "$remote" != "$commit" ]; then
+    bad "'$tag' is not the published release: origin's $tag names $remote, this clone's names $commit"
+    return 1
+  fi
+  if ! fresh_git merge-base --is-ancestor "$commit" "$ORIGIN_HEAD" 2>/dev/null; then
+    bad "'$tag' ($commit) is not reachable from origin's default branch ${ORIGIN_HEAD_NAME:-HEAD} — only a release on the default branch is published"
+    return 1
+  fi
+  REL_COMMIT="$commit"
+  REL_TREE="$(fresh_git rev-parse "$commit^{tree}")"
+}
+
+# The materialiser release_export runs (perl, a dependency): it reads the
+# tree listing (`ls-tree -r -z`) and writes each blob AS STORED, taken from
+# `git cat-file --batch` (no attribute, filter, eol conversion or export-ignore
+# applies: SR-4), regular files first with their modes set explicitly
+# (0444/0555, so no umask decides them), symlinks last — so no file is ever
+# written through a link, and on a case-insensitive filesystem a link that
+# folds onto a directory already written fails rather than redirecting it. A
+# path with an unsafe component, or a link whose target could leave the
+# release (link_target_problem's rule), is refused. Argument vector:
+# <release dir> <tree listing> <git cat-file --batch command...>.
+# DEFERRED: AB#1056 (CR-17)
+# shellcheck disable=SC2016  # perl source, not shell
+RELEASE_EXPORT_PL='
+use strict; use warnings;
+use IPC::Open2; use IO::Handle; use Fcntl;
+my ($dir, $list, @git) = @ARGV;
+open(my $lf, "<", $list) or die "cannot read the tree listing\n";
+my @recs;
+{ local $/ = "\0"; while (my $r = <$lf>) { chomp $r; push @recs, $r if length $r; } }
+close $lf;
+my (@files, @links);
+for my $r (@recs) {
+  my ($meta, $path) = split /\t/, $r, 2;
+  defined $path or die "the tree listing is malformed\n";
+  my ($mode, $type, $oid) = split / /, $meta;
+  die "the tree holds a path a release cannot store (a newline, tab or backslash in a name)\n"
+    if $path =~ /[\n\t\\]/;
+  for my $c (split m{/}, $path, -1) {
+    die "the tree holds an unsafe path ($path)\n"
+      if $c eq "" || $c eq "." || $c eq ".." || lc($c) eq ".git";
+  }
+  if ($mode eq "100644" || $mode eq "100755") { push @files, [$mode, $oid, $path]; }
+  elsif ($mode eq "120000") { push @links, [$oid, $path]; }
+  else { die "the tree holds a $type at $path, which a release cannot store (a submodule?)\n"; }
+}
+my $pid = open2(my $out, my $in, @git);
+binmode $out; binmode $in; $in->autoflush(1);
+sub blob {
+  my ($oid) = @_;
+  print {$in} "$oid\n";
+  my $hdr = <$out>;
+  defined $hdr or die "git cat-file stopped early\n";
+  chomp $hdr;
+  my ($got, $type, $size) = split / /, $hdr;
+  die "object $oid is not a blob in the repository fetched from origin\n"
+    unless defined $size && $type eq "blob" && $got eq $oid;
+  my ($data, $left) = ("", $size);
+  while ($left > 0) {
+    my $n = read($out, my $buf, $left);
+    die "git cat-file stopped early\n" unless $n;
+    $data .= $buf; $left -= $n;
+  }
+  read($out, my $nl, 1);
+  return $data;
+}
+sub parent {
+  my ($p) = @_;
+  my $d = $dir;
+  my @c = split m{/}, $p; pop @c;
+  for my $c (@c) {
+    $d .= "/$c";
+    die "refusing to write through $d: it is not a plain directory\n" if -l $d;
+    next if -d $d;
+    mkdir($d) or die "cannot create $d: $!\n";
+    chmod(0755, $d) or die "cannot set the mode of $d: $!\n";
+  }
+}
+for my $f (@files) {
+  my ($mode, $oid, $path) = @$f;
+  my $data = blob($oid);
+  parent($path);
+  my $target = "$dir/$path";
+  sysopen(my $fh, $target, O_WRONLY | O_CREAT | O_EXCL, 0600)
+    or die "cannot create $path in the release: $!\n";
+  binmode $fh;
+  print {$fh} $data or die "cannot write $path: $!\n";
+  close $fh or die "cannot write $path: $!\n";
+  chmod(($mode eq "100755" ? 0555 : 0444), $target) or die "cannot set the mode of $path: $!\n";
+}
+for my $l (@links) {
+  my ($oid, $path) = @$l;
+  my $t = blob($oid);
+  die "the link $path has an empty target or a newline in it\n" if $t eq "" || $t =~ /[\0\n]/;
+  die "the link $path has an absolute target ($t)\n" if $t =~ m{^/};
+  my @base = split m{/}, $path; pop @base;
+  my ($depth, $named) = (scalar(@base), 0);
+  for my $c (split m{/}, $t) {
+    next if $c eq "" || $c eq ".";
+    if ($c eq "..") {
+      die "the link $path has a .. after a name in its target ($t)\n" if $named;
+      $depth--;
+      die "the link $path points above the release ($t)\n" if $depth < 0;
+    } else { $named = 1; }
+  }
+  parent($path);
+  symlink($t, "$dir/$path") or die "cannot create the link $path: $!\n";
+}
+close $in;
+waitpid($pid, 0);
+exit 0;
+'
+
+# release_export <commit> <dir> <tag> — write the commit's tree into <dir> from
+# the FRESH repository it was fetched into from origin (release_verify_tag;
+# never the clone's object store, SR-16) with RELEASE_EXPORT_PL, then PROVE the
+# result is exactly that tree: every file's blob id (hashed with --no-filters)
+# and every symlink's target must equal the tree's, and nothing else may be
+# there. Then write the manifest (with blob ids, R17, and the origin it was
+# verified against, SR-15) and seal every directory below <dir> read-only
+# (SR-20; <dir> itself is sealed once it is in releases/, as a rename needs it
+# writable).
+release_export() {
+  local commit="$1" dir="$2" tag="$3" rec meta path mode oid p n why x
+  run_work || { bad "could not create a work directory: $RUN_WORK_WHY"; return 1; }
+  x="$(mktemp -d "$RUN_WORK/export.XXXXXX")" || { bad "could not create a temp directory"; return 1; }
+  if ! fresh_git ls-tree -r -z --full-tree "$commit" >"$x/tree" 2>/dev/null; then
+    bad "could not list the tree of $tag ($commit) as fetched from origin"
+    return 1
+  fi
+  if ! why="$("${REL_GIT_ENV[@]}" GIT_DIR="$ORIGIN_GITDIR" perl -e "$RELEASE_EXPORT_PL" "$dir" "$x/tree" \
+                 git "${REL_GIT_OPTS[@]}" cat-file --batch 2>&1 >/dev/null)"; then
+    bad "could not export $tag ($commit): ${why:-the export failed} — nothing was put into effect"
+    return 1
+  fi
+  # What the tree holds: "<blob id> <path>" for files, "L<blob id> <path>" for
+  # symlinks.
+  while IFS= read -r -d '' rec; do
+    meta="${rec%%$'\t'*}" path="${rec#*$'\t'}"
+    mode="${meta%% *}" oid="${meta##* }"
+    case "$mode" in
+      100644|100755) printf '%s %s\n' "$oid" "$path" ;;
+      120000) printf 'L%s %s\n' "$oid" "$path" ;;
+      *) printf 'unsupported-%s %s\n' "$mode" "$path" ;;
+    esac
+  done <"$x/tree" | LC_ALL=C sort >"$x/want"
+  # What was exported, described the same way.
+  (cd "$dir" && find . -type f -print) | sed 's|^\./||' | LC_ALL=C sort >"$x/files"
+  while IFS= read -r p; do printf '%s/%s\n' "$dir" "$p"; done <"$x/files" \
+    | fresh_git hash-object --no-filters --stdin-paths >"$x/oids" || { bad "could not hash the export of $tag"; return 1; }
+  paste -d ' ' "$x/oids" "$x/files" >"$x/got"
+  (cd "$dir" && find . -type l -print) | sed 's|^\./||' | LC_ALL=C sort >"$x/links"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    printf 'L%s %s\n' "$(printf '%s' "$(readlink "$dir/$p")" | fresh_git hash-object --stdin)" "$p"
+  done <"$x/links" >>"$x/got"
+  LC_ALL=C sort -o "$x/got" "$x/got"
+  n="$(wc -l <"$x/want" | tr -d ' ')"
+  if [ "$n" -eq 0 ] || ! cmp -s "$x/want" "$x/got"; then
+    bad "the export of $tag does not match its tree ($(diff "$x/want" "$x/got" | grep '^[<>]' | head -n 1))"
+    return 1
+  fi
+  # The manifest: per file its path, sha256 and blob id; per link its target;
+  # the origin it was verified against (a password in its URL dropped).
+  if ! release_hasher; then
+    bad "neither sha256sum nor shasum is on PATH — the manifest of $tag cannot be written"
+    return 1
+  fi
+  # DEFERRED: AB#1056 (R23)
+  (cd "$dir" && tr '\n' '\0' <"$x/files" | xargs -0 "${RELEASE_HASHER[@]}") | cut -c1-64 >"$x/sums" \
+    || { bad "could not compute sha256 of the export of $tag"; return 1; }
+  paste "$x/files" "$x/sums" "$x/oids" >"$x/filemap"
+  : >"$x/linkmap"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    printf '%s\t%s\n' "$p" "$(readlink "$dir/$p")" >>"$x/linkmap"
+  done <"$x/links"
+  if ! jq -n --arg schema "$RELEASE_SCHEMA" --arg tag "$tag" --arg commit "$commit" \
+      --arg tree "$REL_TREE" --arg origin "$ORIGIN_RECORD" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      --rawfile files "$x/filemap" --rawfile links "$x/linkmap" '
+      {schema: $schema, tag: $tag, commit: $commit, tree: $tree, origin: $origin, installed_at: $at,
+       files: [$files | split("\n")[] | select(length > 0) | split("\t")
+               | {path: .[0], sha256: .[1], blob: .[2]}],
+       links: [$links | split("\n")[] | select(length > 0) | split("\t") | {path: .[0], target: .[1]}]}' \
+      >"$dir/$RELEASE_MANIFEST"; then
+    bad "could not write the manifest of $tag"
+    return 1
+  fi
+  chmod 444 "$dir/$RELEASE_MANIFEST"
+  if ! find "$dir" -mindepth 1 -type d -exec chmod 555 {} +; then
+    bad "could not seal the export of $tag read-only"
+    return 1
+  fi
+  rm -rf "$x"
+  return 0
+}
+
+# atomic_rename <from> <to> — rename(2), replacing <to> (a link included) in one
+# step. mv cannot do it portably: handed an existing link to a directory, BSD
+# and GNU mv both move the source INTO that directory (GNU's -T and BSD's -h
+# are not shared), and `ln -sfn` unlinks before it links. perl's rename() is the
+# system call itself.
+atomic_rename() {
+  perl -e 'rename($ARGV[0], $ARGV[1]) or die "$!\n"' "$1" "$2"
+}
+
+# store_point <current|previous> <tag> — point <store>/<name> at releases/<tag>
+# with ONE rename(2) over the old link, so a reader sees the old release or the
+# new one, never neither.
+store_point() {
+  local name="$1" tag="$2" tmp="$STORE/.$1.new"
+  rm -f "$tmp"
+  ln -s "releases/$tag" "$tmp" || { bad "could not create $tmp"; return 1; }
+  if ! atomic_rename "$tmp" "$STORE/$name"; then
+    rm -f "$tmp"
+    bad "could not point $STORE/$name at releases/$tag"
+    return 1
+  fi
+}
+
+# ── The switch journal (CR-7) ────────────────────────────────────────────────
+# A switch writes `current` FIRST (the commit point) and `previous` after it. A
+# run killed between the two would leave `previous` naming the release before
+# last, so the rollback target would be lost; the journal, written before
+# `current` and removed once the switch is whole, lets the next run that takes
+# the lock finish it (current already switched: point previous at the release
+# it replaced) or drop it (current never switched: nothing changed). --check
+# reports a journal left behind.
+journal_write() {  # <from> <to> <previous before the switch>
+  local tmp="$STORE/$SWITCH_JOURNAL.new"
+  if ! printf 'from=%s\nto=%s\nprev=%s\n' "$1" "$2" "$3" >"$tmp" \
+     || ! atomic_rename "$tmp" "$STORE/$SWITCH_JOURNAL"; then
+    rm -f "$tmp"
+    bad "could not write the switch journal $STORE/$SWITCH_JOURNAL"
+    return 1
+  fi
+}
+journal_clear() { rm -f "$STORE/$SWITCH_JOURNAL"; }
+# journal_read — set J_FROM, J_TO, J_PREV from the journal; 1 when it is not
+# one install.sh wrote.
+journal_read() {
+  local line k v n=0
+  J_FROM='' J_TO='' J_PREV=''
+  while IFS= read -r line; do
+    k="${line%%=*}" v="${line#*=}"
+    [ -z "$v" ] || release_name_ok "$v" || return 1
+    case "$k" in
+      from) J_FROM="$v" ;; to) J_TO="$v" ;; prev) J_PREV="$v" ;; *) return 1 ;;
+    esac
+    n=$((n + 1))
+  done <"$STORE/$SWITCH_JOURNAL"
+  [ "$n" -eq 3 ] && [ -n "$J_TO" ]
+}
+journal_recover() {
+  local rc=0 cur=''
+  [ -e "$STORE/$SWITCH_JOURNAL" ] || [ -L "$STORE/$SWITCH_JOURNAL" ] || return 0
+  if [ -L "$STORE/$SWITCH_JOURNAL" ] || ! journal_read; then
+    bad "$STORE/$SWITCH_JOURNAL is not a switch journal install.sh wrote — inspect it, remove it by hand, then re-run"
+    return 1
+  fi
+  release_pointer current || rc=$?
+  [ "$rc" -ne 0 ] || cur="$REL_TAG"
+  if [ "$cur" = "$J_TO" ]; then
+    if [ -n "$J_FROM" ]; then
+      store_point previous "$J_FROM" || return 1
+    fi
+    say "note: an interrupted switch to $J_TO is finished: previous is ${J_FROM:-unset}; this run repairs its settings and links"
+  elif [ "$rc" -le 1 ] && [ "$cur" = "$J_FROM" ]; then
+    say "note: an interrupted switch to $J_TO never took effect; ${J_FROM:-no release} stays in effect (previous: ${J_PREV:-unset})"
+  else
+    bad "$STORE/$SWITCH_JOURNAL records a switch from ${J_FROM:-none} to $J_TO, but current names ${cur:-nothing} — resolve by hand, then remove the journal"
+    return 1
+  fi
+  journal_clear
+}
+
+# Environment variables that would name a harness source are refused, in every
+# mode: there is no override, and an ignored one would read as honoured.
+refuse_source_overrides() {
+  local v
+  for v in $SOURCE_OVERRIDE_VARS; do
+    printenv "$v" >/dev/null 2>&1 || continue
+    bad "$v is set — the installer has no source override: the harness in effect is always the release rolled out into the store, never a workspace. Unset $v."
+  done
+  return 0
+}
+
+# source_setting_keys <min depth> — read settings JSON on stdin; print the
+# dotted paths of every key naming a harness source at <min depth> or deeper
+# (1 = top level), comma-separated; nothing when there is none.
+source_setting_keys() {
+  jq -r --arg re "$SOURCE_SETTING_RE" --argjson min "$1" \
+    '[paths | select(length >= $min and (.[-1] | type == "string") and (.[-1] | ascii_downcase | test($re)))
+      | map(tostring) | join(".")] | unique | join(", ")' 2>/dev/null || true
+}
+
+# check_source_settings [rendered] — a machine or project setting naming a
+# harness source is rejected, at ANY depth (env.HARNESS_SOURCE included, R14):
+# the machine's settings, its overlay, and the project settings of the
+# directory the check runs in. The same judgment runs in a rollout's, a
+# rollback's and a repair's preflight (CR-12), so nothing --check would fail on
+# is found only after the commit point; there, `rendered` judges the settings
+# the release WILL write (SETTINGS_RENDERED) in place of the settings.json it
+# replaces, and the overlay's top-level keys are left to warn_rejected_machine_keys,
+# which has already refused them by name.
+check_source_settings() {
+  local f keys seen=' ' min
+  if [ "${1:-}" = rendered ]; then
+    keys="$(printf '%s' "$SETTINGS_RENDERED" | source_setting_keys 1)"
+    [ -z "$keys" ] || bad "the settings ${SRC_LABEL:-this release} renders set $keys — no setting can substitute a workspace for the release: the harness in effect is always the release rolled out into the store. Remove it from the release."
+  fi
+  for f in "$CLAUDE_DIR/settings.json" "$CLAUDE_DIR/settings.machine.json" \
+           "$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json"; do
+    case "$seen" in *" $f "*) continue ;; esac
+    seen="$seen$f "
+    min=1
+    if [ "${1:-}" = rendered ]; then
+      [ "$f" != "$CLAUDE_DIR/settings.json" ] || continue
+      [ "$f" != "$CLAUDE_DIR/settings.machine.json" ] || min=2
+    fi
+    [ -f "$f" ] || continue
+    keys="$(source_setting_keys "$min" <"$f")"
+    [ -n "$keys" ] || continue
+    bad "$f sets $keys — no setting can substitute a workspace for the release: the harness in effect is always the release rolled out into the store. Remove it."
+  done
+  return 0
+}
+
+# check_tools — the tools the installed harness and this installer depend on.
+# Run by --check and by every preflight (CR-12).
+check_tools() {
+  # The projected hooks parse their stdin with jq. Without it they cannot read a
+  # tool call at all, so they allow everything — and their evidence log, also
+  # built with jq, cannot record that they did. A harness whose gates are inert
+  # is not an installed harness, so this is a failure, not a warning.
+  # "Available" is the neutral jq RUNNING (AB#1054): a jq that is only found, such
+  # as a version-manager shim that needs $HOME, fails every call under the
+  # hooks' HOME=/dev/null, and the gates read each failure as "no match".
+  local jq_bin
+  if ! jq_bin="$(type -P jq 2>/dev/null)" || [ -z "$jq_bin" ]; then
+    bad "jq is not on PATH — the projected hooks would be INERT (every gate allows, nothing is logged)"
+  elif ! jq -n true >/dev/null 2>&1; then
+    bad "jq at $jq_bin does not run with HOME=/dev/null — the projected hooks run every jq that way, so they would be INERT (a version-manager shim that finds its jq through \$HOME does this)"
+  else
+    ok "jq is available — the governance hooks can run"
+  fi
+  # perl resolves where an artifact really lies (phys_of) and makes every
+  # switch one rename(2); without it the workspace judgment is blind (R10).
+  if command -v perl >/dev/null 2>&1; then
+    ok "perl is available — artifacts can be resolved and the store switched atomically"
+  else
+    bad "perl is not on PATH — install.sh cannot resolve where an artifact lies, export a release or switch the store; install perl"
+  fi
+}
+
+# A link install.sh made for a release no longer in effect: the projection it
+# belonged to no longer has its source. Only a link whose text is exactly the
+# one install.sh writes (through <store>/current) qualifies — a hand-made entry
+# is never removed. The apply pass removes it before strays are judged (R1);
+# a rollout's preflight leaves it to that pass; --check fails on it.
+stale_link() {
+  local link="$1"
+  if [ "$MODE" = check ]; then
+    bad "$(skills_show "$link") is a link install.sh made for a release no longer in effect (→ $(skills_show "$(readlink "$link")")) — repair with 'bash scripts/install.sh'"
+  elif [ "$PREFLIGHT" -eq 0 ]; then
+    act "remove $(skills_show "$link") (the release in effect no longer projects it)"
+    do_apply && rm -f "$link"
+  fi
+  return 0
+}
+
 # ── Step A: de-symlink migration (one-time) ───────────────────────────────────
 # Historically ~/.claude WAS a symlink to this repo, so runtime state landed in
 # the working tree. Move it out, then make ~/.claude a real directory.
@@ -782,6 +2228,7 @@ migrate_from_symlink() {
     bad "$CLAUDE_DIR is a symlink that does not resolve — remove it and re-run"
     return 1
   fi
+  # DEFERRED: AB#1056 (R33)
   if [ "$target" != "$REPO_DIR" ]; then
     bad "$CLAUDE_DIR is a symlink to $target, not to this repo ($REPO_DIR). Refusing to touch it — resolve by hand and re-run."
     return 1
@@ -860,12 +2307,22 @@ link_to() {
     ok "$link → $target"
     return 0
   fi
+  # Recorded, not returned: under errexit a non-zero return here would end the
+  # run with no summary (CR-2); the caller's verdict reads the failure.
   if [ -e "$link" ] && [ ! -L "$link" ]; then
     bad "$link exists and is not a symlink — move it aside and re-run"
-    return 1
+    return 0
+  fi
+  # The pre-release layout linked straight into a clone; say so when one is
+  # moved over to the store, so the migration is visible in the log.
+  local was ws
+  if [ -L "$link" ] && was="$(phys_of "$link")" && ws="$(in_workspace "$was")"; then
+    act "migrate $link off the workspace $ws onto the release store"
   fi
   act "link $link → $target"
-  do_apply && ln -sfn "$target" "$link"
+  if do_apply && ! ln -sfn "$target" "$link"; then
+    bad "could not link $link → $target"
+  fi
   return 0
 }
 
@@ -876,7 +2333,7 @@ project_tree() {
   local entry link target
   while IFS='|' read -r link target; do
     [ -n "$link" ] || continue
-    link_to "$CLAUDE_DIR/$link" "$REPO_DIR/$target"
+    link_to "$CLAUDE_DIR/$link" "$LINK_ROOT/$target"
   done < <(projections)
 
   project_skills
@@ -889,6 +2346,7 @@ project_tree() {
 # skills the external-skills allowlist names (AB#664, see above).
 project_skills() {
   local entry name dir="$CLAUDE_DIR/$SKILLS_LINK_REL" project=1
+  SKILLS_LINKED=()
   skills_allowlist_load
   # Both directories are judged BEFORE anything is written. After a virtual
   # (dry-run) migration nothing is on disk to judge (project_forge_port's
@@ -903,16 +2361,20 @@ project_skills() {
   # Every source entry is judged, even when nothing is projected: a source
   # finding is about the repository. `*`, not `*/`: a symlink whose target is
   # missing or not a directory is still offered for projection.
-  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*; do
+  for entry in "$SRC_DIR/$SKILLS_SRC_REL"/*; do
     [ -L "$entry" ] || [ -d "$entry" ] || continue
     name="${entry##*/}"
     skills_source_admitted "$name" || continue
     [ "$project" -eq 1 ] && [ -d "$entry" ] || continue
-    link_to "$dir/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
+    link_to "$dir/$name" "$LINK_ROOT/$SKILLS_SRC_REL/$name"
+    SKILLS_LINKED+=("$name")
   done
   # Reported by APPLY too, not only by --check: a projector that leaves an
   # unlisted skill loading in every session and exits 0 has said the runtime
-  # is installed as reviewed when it is not (the forge strays' reasoning).
+  # is installed as reviewed when it is not (the forge strays' reasoning). And
+  # by a rollout's preflight, so a finding keeps the release in effect unchanged
+  # instead of failing the run after the switch (CR-6); a link install.sh made
+  # for an earlier release is not one — the apply pass removes it (stale_link).
   if [ "$VIRTUAL_MIGRATION" -eq 0 ]; then
     skills_report_unlisted "$dir"
   fi
@@ -938,10 +2400,10 @@ project_forge_port() {
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     found=1
-    link_to "$dir/$name" "$REPO_DIR/$FORGE_SRC_REL/$name"
+    link_to "$dir/$name" "$LINK_ROOT/$FORGE_SRC_REL/$name"
   done < <(forge_port_files)
   if [ "$found" -eq 0 ]; then
-    bad "no forge port files found under $REPO_DIR/$FORGE_SRC_REL — an onboarded project would have no code-host port to publish through"
+    bad "no forge port files found under $SRC_DIR/$FORGE_SRC_REL — an onboarded project would have no code-host port to publish through"
     return 0
   fi
 
@@ -949,8 +2411,12 @@ project_forge_port() {
   # leaves a planted queue.sh or a planted adapter sitting in the runtime and
   # exits 0 has told the operator the port is correctly installed while it is
   # not — and `install.sh` is what people run, `--check` is what they run when
-  # they already suspect something.
-  [ "$VIRTUAL_MIGRATION" -eq 0 ] && forge_report_strays "$dir"
+  # they already suspect something. Judged in a rollout's preflight too (CR-6),
+  # after the links install.sh made for an earlier release are removed (R1).
+  if [ "$VIRTUAL_MIGRATION" -eq 0 ]; then
+    forge_prune_stale "$dir"
+    forge_report_strays "$dir"
+  fi
   return 0
 }
 
@@ -962,7 +2428,7 @@ seed_machine_settings() {
   runtime_path_present "settings.machine.json" && return 0
   act "seed $machine from home/settings.machine.example.json (minus _comment)"
   if do_apply; then
-    jq 'del(._comment)' "$REPO_DIR/home/settings.machine.example.json" >"$machine"
+    jq 'del(._comment)' "$SRC_DIR/home/settings.machine.example.json" >"$machine"
   fi
 }
 
@@ -988,23 +2454,26 @@ rejected_machine_keys() {
     'keys_unsorted - ["_comment"] - $allow | .[]' "$src" 2>/dev/null || true
 }
 
-# Allowlisted keys whose VALUE is not a plain string (one "key|type" per line).
-# Dropped by render_settings, so they must be reported too — otherwise the
-# overlay could smuggle structure into an allowlisted name with no warning.
+# Allowlisted keys whose VALUE is not a plain string (one "key|type" per line),
+# or is a string naming a PATH ("key|path": it starts with / or ~). Dropped by
+# render_settings, so they must be reported too — otherwise the overlay could
+# smuggle structure into an allowlisted name with no warning. A path is refused
+# because the overlay's values are names; a path is how a setting would name a
+# workspace as the source of the harness (REQ-1045).
 rejected_machine_values() {
   local src="$1"
   jq -r --argjson allow "$MACHINE_KEY_ALLOWLIST" \
     'to_entries
      | map(select(.key | IN($allow[])))
-     | map(select(.value | type != "string"))
-     | .[] | "\(.key)|\(.value | type)"' "$src" 2>/dev/null || true
+     | map(select((.value | type != "string") or (.value | startswith("/") or startswith("~"))))
+     | .[] | "\(.key)|\(if (.value | type) == "string" then "path" else (.value | type) end)"' "$src" 2>/dev/null || true
 }
 
 machine_source() {
   # In --dry-run the overlay may not have been seeded yet; fall back to the
   # example so the rendered preview still reflects what apply would write.
   local machine_src="$CLAUDE_DIR/settings.machine.json"
-  [ -f "$machine_src" ] || machine_src="$REPO_DIR/home/settings.machine.example.json"
+  [ -f "$machine_src" ] || machine_src="$SRC_DIR/home/settings.machine.example.json"
   printf '%s' "$machine_src"
 }
 
@@ -1041,22 +2510,62 @@ render_settings() {
   # hooks write the gate log to, outside ${PROJECT_DIR}/${TMPDIR}) must
   # become a real absolute path in the rendered settings.json or the write
   # allowlist silently fails to match and the hook's write is blocked.
-  local machine_src
+  #
+  # AB#1037 (SR-1): the store deny rules (store_deny_rules) are appended to
+  # permissions.deny here, after the merge, so no input can drop them.
+  local machine_src store_rules
   machine_src="$(machine_source)"
+  store_rules="$(store_deny_rules)" || return 1
   jq -S -n --arg note "$GENERATED_NOTE" \
     --arg home "$HOME" \
     --argjson allow "$MACHINE_KEY_ALLOWLIST" \
-    --slurpfile base "$REPO_DIR/$SETTINGS_BASE_REL" \
+    --argjson store "$store_rules" \
+    --slurpfile base "$SRC_DIR/$SETTINGS_BASE_REL" \
     --slurpfile machine "$machine_src" \
     '
      def abshome: if startswith("$HOME/") then $home + "/" + ltrimstr("$HOME/") else . end;
      (($base[0] * ($machine[0]
        | with_entries(select(.key | IN($allow[]))
-                      | select(.value | type == "string")))) + {_generated: $note})
+                      | select(.value | type == "string")
+                      | select(.value | (startswith("/") or startswith("~")) | not)))) + {_generated: $note})
      | (.hooks[]?[]?.hooks[]?.command) |= abshome
      | (.sandbox.filesystem.allowRead[]?) |= abshome
      | (.sandbox.filesystem.allowWrite[]?) |= abshome
+     | if ($store | length) > 0 then
+         .permissions.deny = ((.permissions.deny // []) as $d | $d + [$store[] | select(. as $r | $d | index($r) | not)])
+       else . end
     '
+}
+
+# store_deny_rules — the permissions.deny rules that keep every edit tool out
+# of the release store (SR-1), as a JSON array: the store itself (default
+# spelling, as named, and physically), and every ~/.claude alias into it — each
+# projected link, the forge directory, and each projected skill by name (not
+# ~/.claude/skills as a whole: an allowlisted external skill there is the
+# machine's own). Empty when no store is resolved (a sourced test). The edit
+# gate (home/hooks/gate-tracked-edit.sh) refuses the same writes by where they
+# resolve; these rules are the settings' half.
+store_deny_rules() {
+  local -a r=()
+  local link target entry name
+  if [ -z "$STORE" ]; then
+    printf '[]'
+    return 0
+  fi
+  r+=('Edit(~/.claude-harness/**)' "Edit(/$STORE/**)")
+  [ -z "$STORE_PHYS" ] || [ "$STORE_PHYS" = "$STORE" ] || r+=("Edit(/$STORE_PHYS/**)")
+  while IFS='|' read -r link target; do
+    [ -n "$link" ] || continue
+    if [ -d "$SRC_DIR/$target" ]; then r+=("Edit(~/.claude/$link/**)"); else r+=("Edit(~/.claude/$link)"); fi
+  done < <(projections)
+  r+=("Edit(~/.claude/$FORGE_LINK_REL/**)")
+  for entry in "$SRC_DIR/$SKILLS_SRC_REL"/*; do
+    [ -L "$entry" ] || [ -d "$entry" ] || continue
+    name="${entry##*/}"
+    printf '%s' "$name" | grep -Eq "$SKILLS_NAME_ERE" || continue
+    r+=("Edit(~/.claude/$SKILLS_LINK_REL/$name/**)")
+  done
+  jq -cn '$ARGS.positional' --args "${r[@]}"
 }
 
 # Warn loudly about anything the overlay tried to set that we dropped.
@@ -1065,6 +2574,13 @@ warn_rejected_machine_keys() {
   machine_src="$(machine_source)"
   while IFS= read -r key; do
     [ -n "$key" ] || continue
+    # A key naming a harness source is not merely dropped: it asks for a
+    # workspace to be put into effect, which is refused (REQ-1045) — by a
+    # rollout's preflight too, so the release in effect stays unchanged (CR-6).
+    if printf '%s' "$key" | LC_ALL=C tr '[:upper:]' '[:lower:]' | grep -Eq "$SOURCE_SETTING_RE"; then
+      bad "$machine_src sets '$key' — no setting can substitute a workspace for the release; it is rejected (not merged). Remove it."
+      continue
+    fi
     warn "ignoring '$key' in $machine_src — the machine overlay may only set: model, effortLevel, tui (shared policy lives in home/settings.base.json)"
   done < <(rejected_machine_keys "$machine_src")
 
@@ -1072,18 +2588,66 @@ warn_rejected_machine_keys() {
     [ -n "$entry" ] || continue
     key="${entry%%|*}"
     vtype="${entry##*|}"
+    if [ "$vtype" = path ]; then
+      warn "ignoring '$key' in $machine_src — its value names a path, and the machine overlay may only set plain names (a path is how a setting would name a workspace as the source of the harness)"
+      continue
+    fi
     warn "ignoring '$key' in $machine_src — its value is a $vtype, and the machine overlay may only set plain string values (a structured value could carry a command)"
   done < <(rejected_machine_values "$machine_src")
 }
 
-generate_settings() {
+# Settings are rendered BEFORE a release is put into effect and put into place
+# right after it (SR-9, R7): settings_stage runs in the preflight — a release
+# whose settings do not render is refused while the old one is still in effect
+# — and fixes the content (SETTINGS_RENDERED), writing it to a temp file in
+# ~/.claude when ~/.claude is already a real directory; settings_commit, in the
+# apply pass that follows the switch of `current`, renames it over
+# settings.json in one rename(2), keeping the old file until the switch is
+# whole so an undone switch puts it back (settings_restore).
+SETTINGS_RENDERED=''
+SETTINGS_STAGED=''
+SETTINGS_OLD=''
+SETTINGS_WAS_ABSENT=0
+SETTINGS_TOUCHED=0
+PREFLIGHT_WRITES=0
+settings_stage() {
+  say "== Settings =="
+  warn_rejected_machine_keys
+  local rendered
+  SETTINGS_RENDERED=''
+  [ -z "$SETTINGS_STAGED" ] || rm -f "$SETTINGS_STAGED"
+  SETTINGS_STAGED=''
+  # Reported, not left to errexit (which a preflight runs without): this is the
+  # refusal that keeps the old release in effect.
+  if ! rendered="$(render_settings 2>/dev/null)" || [ -z "$rendered" ]; then
+    bad "the release's $SETTINGS_BASE_REL (or the machine overlay $(machine_source)) does not render into settings — is it valid JSON?"
+    say ""
+    return 0
+  fi
+  SETTINGS_RENDERED="$rendered"
+  if [ "$PREFLIGHT_WRITES" -eq 1 ] && [ -d "$CLAUDE_DIR" ] && [ ! -L "$CLAUDE_DIR" ]; then
+    SETTINGS_STAGED="$CLAUDE_DIR/.settings.json.new.$$"
+    if ! printf '%s\n' "$rendered" >"$SETTINGS_STAGED"; then
+      rm -f "$SETTINGS_STAGED"
+      SETTINGS_STAGED=''
+      bad "could not stage the rendered settings in $CLAUDE_DIR"
+    fi
+  fi
+  say ""
+}
+
+settings_commit() {
   say "== Settings =="
   seed_machine_settings
+  # Judged by the preflight already; repeated so its warnings are shown.
   warn_rejected_machine_keys
 
-  local out="$CLAUDE_DIR/settings.json"
-  local rendered
-  rendered="$(render_settings)"
+  local out="$CLAUDE_DIR/settings.json" tmp
+  if [ -z "$SETTINGS_RENDERED" ]; then
+    bad "the settings of this release were not rendered before it was put into effect — nothing was written to $out"
+    say ""
+    return 0
+  fi
 
   # Post virtual migration the runtime dir is empty by definition — don't
   # inspect $out, it would resolve through the stale symlink into the repo.
@@ -1093,14 +2657,11 @@ generate_settings() {
     return 0
   fi
 
-  if [ -L "$out" ]; then
-    act "remove symlinked $out (generated settings must be a real file)"
-    do_apply && rm "$out"
-  fi
-
-  if [ -f "$out" ]; then
-    if [ "$(cat "$out")" = "$rendered" ]; then
+  if [ -f "$out" ] && [ ! -L "$out" ]; then
+    if [ "$(cat "$out")" = "$SETTINGS_RENDERED" ]; then
       ok "$out is up to date"
+      [ -z "$SETTINGS_STAGED" ] || rm -f "$SETTINGS_STAGED"
+      SETTINGS_STAGED=''
       say ""
       return 0
     fi
@@ -1117,10 +2678,55 @@ generate_settings() {
       fi
     fi
   fi
+  [ ! -L "$out" ] || act "replace the symlinked $out (generated settings must be a real file)"
 
   act "write $out (merge of home/settings.base.json + settings.machine.json)"
-  do_apply && printf '%s\n' "$rendered" >"$out"
+  if ! do_apply; then
+    say ""
+    return 0
+  fi
+  SETTINGS_OLD='' SETTINGS_WAS_ABSENT=0
+  # DEFERRED: AB#1056 (CR-19)
+  if [ -e "$out" ] || [ -L "$out" ]; then
+    SETTINGS_OLD="$CLAUDE_DIR/.settings.json.old.$$"
+    rm -f "$SETTINGS_OLD"
+    cp -P "$out" "$SETTINGS_OLD" || { SETTINGS_OLD=''; bad "could not keep a copy of $out to restore"; say ""; return 0; }
+  else
+    SETTINGS_WAS_ABSENT=1
+  fi
+  tmp="$SETTINGS_STAGED"
+  if [ -z "$tmp" ] || [ ! -f "$tmp" ]; then
+    tmp="$CLAUDE_DIR/.settings.json.new.$$"
+    printf '%s\n' "$SETTINGS_RENDERED" >"$tmp" || { rm -f "$tmp"; bad "could not write $tmp"; say ""; return 0; }
+  fi
+  if ! atomic_rename "$tmp" "$out"; then
+    rm -f "$tmp"
+    bad "could not put the rendered settings into place at $out"
+    say ""
+    return 0
+  fi
+  SETTINGS_STAGED=''
+  SETTINGS_TOUCHED=1
   say ""
+}
+
+# settings_restore — undo settings_commit (switch_undo).
+settings_restore() {
+  [ "$SETTINGS_TOUCHED" -eq 1 ] || return 0
+  SETTINGS_TOUCHED=0
+  if [ -n "$SETTINGS_OLD" ]; then
+    atomic_rename "$SETTINGS_OLD" "$CLAUDE_DIR/settings.json" || return 1
+    SETTINGS_OLD=''
+  elif [ "$SETTINGS_WAS_ABSENT" -eq 1 ]; then
+    rm -f "$CLAUDE_DIR/settings.json"
+  fi
+  return 0
+}
+
+# settings_settle — the new settings stay; drop the copy kept for an undo.
+settings_settle() {
+  [ -z "$SETTINGS_OLD" ] || rm -f "$SETTINGS_OLD"
+  SETTINGS_OLD='' SETTINGS_TOUCHED=0
 }
 
 # ── Step D: secrets + MCP registration ────────────────────────────────────────
@@ -1138,7 +2744,7 @@ seed_secrets() {
   else
     act "seed $secrets from secrets.env.example (chmod 600)"
     if do_apply; then
-      cp "$REPO_DIR/secrets.env.example" "$secrets"
+      cp "$SRC_DIR/secrets.env.example" "$secrets"
       chmod 600 "$secrets"
     fi
   fi
@@ -1275,49 +2881,97 @@ register_mcp() {
 }
 
 # ── Step E: --check ───────────────────────────────────────────────────────────
+# The MACHINE check: judged against the release in effect in the store, never
+# against the clone it runs from, so it gives the same answer from every clone
+# (one without the tag, on another branch, with uncommitted edits) and names
+# the release. What describes the clone rather than the machine — runtime
+# entries left in its tree, its core.hooksPath — is --check-workspace's.
+CHECK_TAG=''
 check_projection() {
+  local rc=0 why have_release=0
+  say "== Release in effect =="
+  if [ -z "$STORE" ]; then
+    : # store_resolve has already said why there is no store
+  else
+    if [ -e "$STORE/$SWITCH_JOURNAL" ] || [ -L "$STORE/$SWITCH_JOURNAL" ]; then
+      bad "$STORE/$SWITCH_JOURNAL records a switch a run did not finish — run 'bash scripts/install.sh' (it finishes or drops the switch), then check again"
+    fi
+    release_pointer current || rc=$?
+    case "$rc" in
+      0)
+        CHECK_TAG="$REL_TAG"
+        if why="$(release_manifest_problem "$REL_DIR" "$REL_TAG")"; then
+          have_release=1
+          SRC_DIR="$REL_DIR"
+          ok "release in effect: $REL_TAG (commit $(jq -r '.commit' "$REL_DIR/$RELEASE_MANIFEST"), $STORE/current)"
+          # Still published at the origin it was verified against (SR-15);
+          # then its content, file by file and link by link, anchored to the
+          # commit as origin holds it (SR-5, SR-11, SR-16).
+          if ! release_published "$REL_DIR" "$REL_TAG"; then
+            bad "the release in effect, $REL_TAG, $REL_PUB_WHY — only a published release may be in effect: roll out a published one"
+          elif why="$(release_verify_copy "$REL_DIR" "$REL_TAG")"; then
+            ok "$REL_TAG is published: origin ($(origin_show "$REL_PUB_ORIGIN"), recorded at rollout) names commit $(jq -r '.commit' "$REL_DIR/$RELEASE_MANIFEST") as $REL_TAG"
+            ok "$why"
+          else
+            bad "the release in effect, $REL_TAG, $why — its copy in the store is not what was rolled out: roll out another release, then $REL_TAG again"
+          fi
+        else
+          bad "the release in effect, $REL_TAG, $why — roll it out again"
+        fi
+        ;;
+      1) bad "no release is in effect on this machine ($STORE/current is missing) — roll one out: bash scripts/install.sh --release <tag>" ;;
+      *) bad "$REL_WHY — the store is not in a state any release is in effect from; resolve by hand, then roll a release out" ;;
+    esac
+  fi
+  say ""
   say "== Check =="
 
-  # The projected hooks parse their stdin with jq. Without it they cannot read a
-  # tool call at all, so they allow everything — and their evidence log, also
-  # built with jq, cannot record that they did. A harness whose gates are inert
-  # is not an installed harness, so this is a failure, not a warning.
-  # "Available" is the neutral jq RUNNING (AB#1054): a jq that is only found, such
-  # as a version-manager shim that needs $HOME, fails every call under the
-  # hooks' HOME=/dev/null, and the gates read each failure as "no match".
-  local jq_bin
-  if ! jq_bin="$(type -P jq 2>/dev/null)" || [ -z "$jq_bin" ]; then
-    bad "jq is not on PATH — the projected hooks would be INERT (every gate allows, nothing is logged)"
-  elif ! jq -n true >/dev/null 2>&1; then
-    bad "jq at $jq_bin does not run with HOME=/dev/null — the projected hooks run every jq that way, so they would be INERT (a version-manager shim that finds its jq through \$HOME does this)"
-  else
-    ok "jq is available — the governance hooks can run"
-  fi
+  check_tools
 
   if [ -L "$CLAUDE_DIR" ]; then
-    bad "$CLAUDE_DIR is a symlink — run 'bash scripts/install.sh' to migrate it to a real directory"
+    bad "$CLAUDE_DIR is a symlink — roll out a release ('bash scripts/install.sh --release <tag>') to migrate it to a real directory"
   elif [ -d "$CLAUDE_DIR" ]; then
     ok "$CLAUDE_DIR is a real directory"
   else
-    bad "$CLAUDE_DIR does not exist — run 'bash scripts/install.sh'"
+    bad "$CLAUDE_DIR does not exist — roll out a release: bash scripts/install.sh --release <tag>"
+  fi
+
+  check_source_settings
+
+  # Without a release in effect there is nothing to judge the projection
+  # against; the failure above already says so.
+  if [ "$have_release" -eq 0 ]; then
+    # Still name every installed artifact that resolves into a workspace: that
+    # is a finding with or without a release, and it is what a rollout migrates.
+    local l t p w
+    while IFS='|' read -r l t; do
+      [ -n "$l" ] && [ -e "$CLAUDE_DIR/$l" ] || continue
+      p="$(phys_of "$CLAUDE_DIR/$l")" && [ -n "$p" ] || continue
+      w="$(in_workspace "$p")" || continue
+      bad "$CLAUDE_DIR/$l resolves into a workspace ($w) — the harness in effect must come from the release store, never a git checkout; roll a release out to migrate it"
+    done < <(projections)
+    say "  (projection not judged: no release in effect)"
+    check_report
+    return
   fi
 
   local link target
   while IFS='|' read -r link target; do
     [ -n "$link" ] || continue
-    check_link "$CLAUDE_DIR/$link" "$REPO_DIR/$target"
+    check_link "$CLAUDE_DIR/$link" "$LINK_ROOT/$target"
   done < <(projections)
 
   check_skills_projection
 
-  # A skill removed from home/skills/ leaves a dangling link behind, since
-  # nothing prunes ~/.claude/skills. Advisory: a dangling link into home/skills
-  # loads nothing; any OTHER entry, dangling or not, has already been judged
-  # against the allowlist by check_skills_projection.
+  # A dangling link left in ~/.claude/skills. One install.sh made for an
+  # earlier release has already FAILED above (stale_link); any other loads
+  # nothing, and has already been judged against the allowlist by
+  # check_skills_projection, so it is advisory.
   local dangling
   for dangling in "$CLAUDE_DIR/$SKILLS_LINK_REL"/*; do
     [ -L "$dangling" ] || continue
     [ -e "$dangling" ] && continue
+    [ "$(readlink "$dangling")" != "$LINK_ROOT/$SKILLS_SRC_REL/${dangling##*/}" ] || continue
     warn "$CLAUDE_DIR/$SKILLS_LINK_REL/$(skills_show "${dangling##*/}") is a dangling symlink → $(skills_show "$(readlink "$dangling")") (its skill is gone from home/skills/; remove the link)"
   done
 
@@ -1338,13 +2992,55 @@ check_projection() {
     bad "$out lacks the _generated marker — it was not produced by install.sh"
   else
     ok "$out is generated and parses"
-    if [ "$(cat "$out")" = "$(render_settings)" ]; then
-      ok "$out matches home/settings.base.json + settings.machine.json"
+    local rendered keys
+    rendered="$(render_settings 2>/dev/null)" || rendered=''
+    if [ -n "$rendered" ] && [ "$(cat "$out")" = "$rendered" ]; then
+      ok "$out matches the settings of release $CHECK_TAG (home/settings.base.json + settings.machine.json)"
     else
-      bad "$out differs from what install.sh would generate (hand-edited, or its inputs changed) — re-run 'bash scripts/install.sh'"
+      # Name the top-level keys that differ, so a hand-added setting is
+      # visible by name rather than as "something changed".
+      keys="$(jq -rn --slurpfile a "$out" --argjson b "${rendered:-null}" \
+        '($a[0]) as $a | if ($b | type) == "object" then
+           [(($a | keys) + ($b | keys)) | unique[] | select($a[.] != $b[.])] | join(", ")
+         else "" end' 2>/dev/null)" || keys=''
+      bad "$out differs from what install.sh would generate for release $CHECK_TAG${keys:+ (keys: $keys)} (hand-edited, or its inputs changed) — repair with 'bash scripts/install.sh'"
     fi
     check_rendered_policy "$out"
   fi
+
+  # secrets.env must not be world/group readable.
+  local secrets="$CLAUDE_DIR/secrets.env"
+  if [ -f "$secrets" ]; then
+    local mode
+    mode="$(perms "$secrets")"
+    if [ "$mode" = "600" ]; then
+      ok "$secrets is mode 0600"
+    else
+      bad "$secrets is mode $mode, expected 600"
+    fi
+  fi
+
+  check_report
+}
+
+# The machine check's verdict, naming the release it was judged against.
+check_report() {
+  say ""
+  if [ "$fail" -ne 0 ]; then
+    say "check FAILED (${#failures[@]} problem(s))${CHECK_TAG:+ — release in effect: $CHECK_TAG}:"
+    printf '  - %s\n' "${failures[@]}"
+    return 1
+  fi
+  say "check passed — release in effect: $CHECK_TAG."
+  return 0
+}
+
+# ── --check-workspace ─────────────────────────────────────────────────────────
+# What describes THIS CLONE, not the machine: runtime entries left inside its
+# tree (REQ-475) and its core.hooksPath wiring (AB#523/AB#706). Kept out of
+# --check so the machine's verdict is the same from every clone.
+check_workspace() {
+  say "== Workspace: $REPO_DIR (this clone — not the harness in effect) =="
 
   # Source-tree purity: no git-ignored runtime entries left in the repo tree.
   # Only '!!' (ignored) entries count — a plain-untracked '??' file is the
@@ -1373,27 +3069,15 @@ check_projection() {
     fi
   fi
 
-  # secrets.env must not be world/group readable.
-  local secrets="$CLAUDE_DIR/secrets.env"
-  if [ -f "$secrets" ]; then
-    local mode
-    mode="$(perms "$secrets")"
-    if [ "$mode" = "600" ]; then
-      ok "$secrets is mode 0600"
-    else
-      bad "$secrets is mode $mode, expected 600"
-    fi
-  fi
-
   check_git_hooks
 
   say ""
   if [ "$fail" -ne 0 ]; then
-    say "check FAILED (${#failures[@]} problem(s)):"
+    say "workspace check FAILED (${#failures[@]} problem(s)):"
     printf '  - %s\n' "${failures[@]}"
     return 1
   fi
-  say "check passed."
+  say "workspace check passed."
   return 0
 }
 
@@ -1402,7 +3086,7 @@ check_projection() {
 # Asserted against home/settings.base.json rather than a hardcoded list so it
 # tracks the base automatically.
 check_rendered_policy() {
-  local out="$1" base="$REPO_DIR/$SETTINGS_BASE_REL"
+  local out="$1" base="$SRC_DIR/$SETTINGS_BASE_REL"
   local missing
 
   missing="$(jq -r --slurpfile b "$base" \
@@ -1436,6 +3120,20 @@ check_rendered_policy() {
   else
     bad "$out does not carry the shared hooks.PreToolUse block from home/settings.base.json"
   fi
+
+  # AB#1037 (SR-1): the rules that keep every edit tool out of the store.
+  if [ -n "$STORE" ]; then
+    local store_rules
+    store_rules="$(store_deny_rules 2>/dev/null)" || store_rules=''
+    missing="$(jq -r --argjson s "${store_rules:-null}" \
+      'if ($s | type) == "array" then $s - (.permissions.deny // []) | .[] else "(the rules could not be computed)" end' \
+      "$out" 2>/dev/null || echo "(the rules could not be compared)")"
+    if [ -n "$missing" ]; then
+      bad "$out is missing the release-store deny rules: $(tr '\n' ' ' <<<"$missing")"
+    else
+      ok "$out denies every edit into the release store and its ~/.claude aliases"
+    fi
+  fi
 }
 
 # AB#639 / REQ-635: the projected forge port must be present, current, and must
@@ -1461,10 +3159,10 @@ check_forge_projection() {
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     found=1
-    check_link "$dir/$name" "$REPO_DIR/$FORGE_SRC_REL/$name"
+    check_link "$dir/$name" "$LINK_ROOT/$FORGE_SRC_REL/$name"
   done < <(forge_port_files)
   if [ "$found" -eq 0 ]; then
-    bad "no forge port files found under $REPO_DIR/$FORGE_SRC_REL — an onboarded project would have no code-host port to publish through"
+    bad "no forge port files found under $SRC_DIR/$FORGE_SRC_REL — an onboarded project would have no code-host port to publish through"
     return 0
   fi
 
@@ -1477,6 +3175,7 @@ check_forge_projection() {
   # earlier in the run failed, so comparing it would print the clean line over
   # the top of this scan's own findings.
   before="${#failures[@]}"
+  forge_prune_stale "$dir"
   forge_report_strays "$dir"
   [ "${#failures[@]}" -eq "$before" ] && ok "$dir carries only the projected forge port (no $FORGE_NOT_PROJECTED, no stray adapter)"
   return 0
@@ -1496,12 +3195,12 @@ check_skills_projection() {
   # judged below: --check writes nothing.
   skills_dir_usable "$dir" || true
   skills_source_dir_usable || project=0
-  for entry in "$REPO_DIR/$SKILLS_SRC_REL"/*; do
+  for entry in "$SRC_DIR/$SKILLS_SRC_REL"/*; do
     [ -L "$entry" ] || [ -d "$entry" ] || continue
     name="${entry##*/}"
     skills_source_admitted "$name" || continue
     [ "$project" -eq 1 ] && [ -d "$entry" ] || continue
-    check_link "$dir/$name" "$REPO_DIR/$SKILLS_SRC_REL/$name"
+    check_link "$dir/$name" "$LINK_ROOT/$SKILLS_SRC_REL/$name"
   done
   skills_report_unlisted "$dir"
   if [ "${#failures[@]}" -eq "$before" ] && [ "$SKILLS_FINDINGS" -eq "$findings" ] && [ -d "$dir" ]; then
@@ -1519,8 +3218,16 @@ check_link() {
     bad "$link is not a symlink"
     return
   fi
-  local got
+  local got phys ws
   got="$(readlink "$link")"
+  # Judged on where the artifact RESOLVES, through every link: an installed
+  # artifact inside a git checkout is a workspace in effect, whatever the link
+  # text says (REQ-1045).
+  if [ -e "$link" ] && phys="$(phys_of "$link")" && [ -n "$phys" ] \
+     && ws="$(in_workspace "$phys")"; then
+    bad "$link resolves into a workspace ($ws) — the harness in effect must come from the release store, never a git checkout; repair with 'bash scripts/install.sh'"
+    return
+  fi
   if [ "$got" != "$want" ]; then
     bad "$link → $got (expected $want)"
     return
@@ -1889,9 +3596,406 @@ deprecation_notice() {
   say "== Deprecation =="
   warn "$rc still wires up the retired auto-sync wrapper."
   say "  Remove the 'source .../shell-sync.sh' line (and any claude() wrapper) by hand."
-  say "  Sync is now plain 'git pull' in $REPO_DIR, plus 'bash scripts/install.sh'"
-  say "  whenever the projection map changes."
+  say "  The harness in effect is now a release: roll one out with"
+  say "  'bash scripts/install.sh --release <tag>' from any clone."
   say ""
+}
+
+# ── Modes: rollout, rollback, repair ─────────────────────────────────────────
+# Project the release SRC_DIR names into ~/.claude (writes only when APPLY):
+# the one-time migration off a legacy symlink, the settings settings_stage
+# rendered, and the links (removing those install.sh made for a release no
+# longer in effect).
+# DEFERRED: AB#1056 (R30)
+apply_pass() {
+  migrate_from_symlink || return 0
+  do_apply && mkdir -p "$CLAUDE_DIR"
+  settings_commit
+  project_tree
+}
+
+# The machine's own steps, run once the release is in effect: they do not
+# depend on the release, so a failure here fails the run (exit 1, summary) but
+# does not undo the switch — the summary names the release in effect.
+machine_steps() {
+  seed_secrets
+  register_mcp
+}
+
+# Judge the release SRC_DIR names against this machine WITHOUT putting it into
+# effect: a link that cannot be made, a forge or skills source that is refused,
+# what already sits in ~/.claude (a stray adapter, an unlisted skill, a
+# harness-source key in the machine overlay — CR-6), settings that do not
+# render, and everything else --check judges of the machine (CR-12): the tools,
+# and a harness-source setting at any depth — in the settings the release
+# renders, the machine overlay, or the project settings of the directory the
+# run starts in. Every machine-state finding is made here, before the commit
+# point, so any failure keeps the release in effect unchanged. Its output is the apply
+# pass's, so it is not shown — except its failures: each is printed as the
+# `FAIL:` line the apply pass would have printed (the line --check prints for
+# the same finding), and listed by the run's summary. It runs with errexit
+# suspended, so an unexpected error is a recorded failure, never a silent end
+# of the run (CR-2). Returns 1 when it found anything.
+preflight() {
+  local saved="$APPLY" rc=0 log i before="${#failures[@]}"
+  # DEFERRED: AB#1056 (SR-28, R38)
+  if ! log="$(mktemp "${TMPDIR:-/tmp}/install-preflight.XXXXXX")"; then
+    bad "could not create a temp file for the preflight — nothing was changed"
+    return 1
+  fi
+  APPLY=0 PREFLIGHT=1 PREFLIGHT_WRITES="$saved"
+  { check_tools; migrate_from_symlink || true; project_tree; settings_stage
+    [ -z "$SETTINGS_RENDERED" ] || check_source_settings rendered; } >"$log" 2>&1 || rc=$?
+  APPLY="$saved" PREFLIGHT=0 PREFLIGHT_WRITES=0 VIRTUAL_MIGRATION=0
+  VIRTUAL_MIGRATED_PATHS=()
+  for ((i = before; i < ${#failures[@]}; i++)); do
+    echo "FAIL: ${failures[$i]}" >&2
+  done
+  if [ "$rc" -ne 0 ] && [ "${#failures[@]}" -eq "$before" ]; then
+    bad "the preflight stopped unexpectedly (exit $rc) — nothing was changed: $(tail -n 3 "$log" | tr '\n' ' ')"
+  fi
+  rm -f "$log"
+  [ "${#failures[@]}" -eq "$before" ]
+}
+
+# Name the pointer's release, or "none", for messages.
+current_or_none() {
+  local rc=0
+  release_pointer current >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then printf '%s' "$REL_TAG"; else printf 'none'; fi
+}
+
+# ── The switch ────────────────────────────────────────────────────────────────
+# A rollout or rollback puts a release into effect in this order:
+#   1. switch_begin: the journal, then `current` — THE COMMIT POINT (one rename)
+#   2. apply_pass:   the settings rendered in the preflight (one rename), links
+#   3. switch_end:   `previous` (one rename), then the journal is removed
+# If step 2 or 3 records a failure, or the run dies (errexit, a signal) while
+# the switch is armed, switch_undo puts `current`, `previous` and settings.json
+# back and re-projects the old release's links (best effort) — except on a
+# first rollout, which keeps the new release in effect (switch_undo_first). A run killed
+# outright (SIGKILL) leaves the journal, which the next run finishes or drops
+# (journal_recover). Secrets seeding and the MCP registration (machine_steps)
+# follow the switch and never undo it.
+SWITCH_ARMED=0
+SWITCH_FROM=''
+SWITCH_TO=''
+SWITCH_PREV=''
+SWITCH_BEFORE=0
+switch_begin() {  # <to> <from>
+  local rc=0
+  SWITCH_TO="$1" SWITCH_FROM="$2" SWITCH_PREV=''
+  release_pointer previous || rc=$?
+  case "$rc" in
+    0) SWITCH_PREV="$REL_TAG" ;;
+    1) ;;
+    *) bad "$REL_WHY — the switch cannot keep a rollback target; resolve by hand"; return 1 ;;
+  esac
+  journal_write "$SWITCH_FROM" "$SWITCH_TO" "$SWITCH_PREV" || return 1
+  SWITCH_BEFORE="${#failures[@]}"
+  SWITCH_ARMED=1
+  if ! store_point current "$SWITCH_TO"; then
+    switch_undo
+    return 1
+  fi
+  ok "release in effect: $SWITCH_TO${SWITCH_FROM:+ (previous: $SWITCH_FROM)}"
+  say ""
+  SRC_DIR="$(cd -P "$STORE/current" && pwd)"
+}
+
+switch_end() {
+  if [ "${#failures[@]}" -ne "$SWITCH_BEFORE" ]; then
+    switch_undo
+    return 1
+  fi
+  if [ -n "$SWITCH_FROM" ] && ! store_point previous "$SWITCH_FROM"; then
+    switch_undo
+    return 1
+  fi
+  SWITCH_ARMED=0
+  journal_clear
+  settings_settle
+  return 0
+}
+
+# A FIRST rollout (no release was in effect) has nothing to switch back to: the
+# runtime before it was not a release — a ~/.claude symlink into a clone that
+# the migration replaced, links straight into a clone, or nothing — and the
+# apply pass has already re-pointed part of it through <store>/current. Taking
+# `current` away would leave those links, and the hooks the new settings name,
+# dangling: every gate would fail open (R22, CR-10, SR-19). So once `current`
+# names the new release it STAYS in effect, with its settings; the run fails,
+# says the installation is incomplete, and a repair finishes it. Everything
+# that is left resolves: what the apply pass re-pointed, through `current`, and
+# what it did not reach, where it pointed before.
+switch_undo_first() {
+  local rc=0
+  release_pointer current >/dev/null 2>&1 || rc=$?
+  journal_clear
+  if [ "$rc" -eq 0 ] && [ "$REL_TAG" = "$SWITCH_TO" ]; then
+    settings_settle
+    say "  the first rollout of $SWITCH_TO stopped before it was whole — $SWITCH_TO stays in effect: there is no earlier release to put back, and taking it away would leave ~/.claude's links and settings pointing at nothing. Finish it with 'bash scripts/install.sh' (it repairs the release in effect)"
+  else
+    settings_restore || true
+    say "  the first rollout of $SWITCH_TO never took effect — nothing is in effect, as before"
+  fi
+}
+
+switch_undo() {
+  [ "$SWITCH_ARMED" -eq 1 ] || return 0
+  SWITCH_ARMED=0
+  if [ -z "$SWITCH_FROM" ]; then
+    switch_undo_first
+    return 0
+  fi
+  local whole=1
+  store_point current "$SWITCH_FROM" || whole=0
+  if [ -n "$SWITCH_PREV" ]; then
+    store_point previous "$SWITCH_PREV" || whole=0
+  else
+    rm -f "$STORE/previous" || whole=0
+  fi
+  settings_restore || whole=0
+  if [ "$whole" -eq 1 ]; then
+    journal_clear
+    SRC_DIR="$(cd -P "$STORE/current" && pwd)"
+    { project_tree; } || true
+    say "  the switch to $SWITCH_TO was undone — the release in effect is $SWITCH_FROM again, with its settings and links"
+  else
+    bad "the switch to $SWITCH_TO could not be undone completely — $STORE/$SWITCH_JOURNAL records it; run 'bash scripts/install.sh' to finish or resolve it"
+  fi
+}
+
+# The EXIT trap of a run that writes: a switch still armed is undone, temp
+# files and the staging directory go, the lock is released.
+on_exit() {
+  local rc=$?
+  if [ "$SWITCH_ARMED" -eq 1 ]; then
+    echo "install.sh: stopped while putting $SWITCH_TO into effect — undoing the switch" >&2
+    switch_undo >&2 || true
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  release_cleanup
+  store_unlock
+  exit "$rc"
+}
+
+# --release <tag>: verify it is published, export it into a staging directory
+# in the store, write its manifest, judge it (preflight, which also renders its
+# settings), move it into releases/, then switch (see The switch above).
+# Everything before the commit point leaves the release in effect whole.
+rollout() {
+  local tag="$RELEASE_TAG" rc=0 cur='' curdir='' retired='' built why other
+  say "== Release $tag =="
+  release_verify_tag "$tag" || return 0
+  if [ "$REL_UNASKED" -eq 1 ]; then
+    say "  note: no release store exists yet ($STORE), so this dry run did not ask origin ($(origin_show "$ORIGIN_RECORD")) whether $tag is published — install.sh fetches from origin only into a work directory inside the store, never into \$TMPDIR; the rollout creates the store and verifies $tag before anything is put into effect"
+  else
+    ok "$tag is published: on origin ($(origin_show "$ORIGIN_URL"), the URL this clone names) at $REL_COMMIT, reachable from its default branch"
+  fi
+  release_pointer current || rc=$?
+  case "$rc" in
+    0) cur="$REL_TAG" curdir="$REL_DIR" ;;
+    1) ;;
+    *) bad "$REL_WHY — a rollout cannot build on this store; resolve by hand"; return 0 ;;
+  esac
+  if other="$(release_case_collision "$tag")"; then
+    bad "'$tag' differs only in letter case from the release $other in the store — on a case-insensitive filesystem they are one directory, so rolling it out would replace $other; refused"
+    return 0
+  fi
+
+  if [ "$cur" = "$tag" ]; then
+    built="$(jq -r '.commit // empty' "$curdir/$RELEASE_MANIFEST" 2>/dev/null)" || built=''
+    if [ "$built" != "$REL_COMMIT" ]; then
+      bad "the store's $tag was exported from ${built:-an unknown commit}, but the tag now names $REL_COMMIT — a published release does not move; resolve by hand"
+      return 0
+    fi
+    if ! why="$(release_verify_copy "$curdir" "$tag")"; then
+      bad "the store's copy of $tag $why — roll out another release, then $tag again (it is then exported afresh)"
+      return 0
+    fi
+    ok "$why"
+    say "  $tag is already in effect — repairing its installation"
+    say ""
+    SRC_DIR="$curdir"
+    if ! preflight; then
+      say "  repair of $tag refused — nothing was changed"
+      return 0
+    fi
+    apply_pass
+    settings_settle
+    machine_steps
+    return 0
+  fi
+
+  # DEFERRED: AB#1056 (R26)
+  if [ "$DRY_RUN" -eq 1 ]; then
+    act "export $tag ($REL_COMMIT) into $STORE/releases/$tag"
+    act "point $STORE/current at releases/$tag${cur:+ (previous: $cur)}"
+    say ""
+    return 0
+  fi
+
+  if ! command -v perl >/dev/null 2>&1; then
+    bad "perl is not on PATH — it exports the release and replaces the current-release link with one rename(2); nothing was changed"
+    return 0
+  fi
+  STAGE="$(mktemp -d "$STORE/.staging.XXXXXX")" || { STAGE=''; bad "could not create a staging directory in $STORE"; return 0; }
+  chmod 755 "$STAGE"
+  release_export "$REL_COMMIT" "$STAGE" "$tag" || return 0
+  ok "exported $tag from origin's objects, fetched into a fresh repository (no clone object, filter or attribute used), read-only, and verified it against its tree ($REL_TREE)"
+
+  SRC_DIR="$STAGE" SRC_LABEL="release $tag"
+  if ! preflight; then
+    say "  rollout of $tag refused — the release in effect is unchanged (${cur:-none})"
+    return 0
+  fi
+  ok "preflight: $tag can be put into effect on this machine (its settings are rendered)"
+
+  # Into the store; nothing is in effect from it yet. A stale releases/<tag>
+  # (an earlier rollout of it that is not current — `previous`, say) is
+  # replaced by this export: moved aside first, and PUT BACK when the export
+  # cannot take its place (CR-14, R28), so `previous` never dangles; a run
+  # killed in between leaves it aside, and the next run's store_sweep puts it
+  # back. A sealed release is made writable only to be moved (SR-20).
+  if [ -e "$STORE/releases/$tag" ] || [ -L "$STORE/releases/$tag" ]; then
+    retired="$STORE/.retired.$tag.$$"
+    [ -L "$STORE/releases/$tag" ] || chmod u+w "$STORE/releases/$tag" 2>/dev/null || true
+    if ! mv "$STORE/releases/$tag" "$retired"; then
+      [ -L "$STORE/releases/$tag" ] || chmod a-w "$STORE/releases/$tag" 2>/dev/null || true
+      bad "could not move the stale $STORE/releases/$tag aside — it is unchanged"
+      return 0
+    fi
+  fi
+  if ! mv "$STAGE" "$STORE/releases/$tag"; then
+    bad "could not move the staged $tag into $STORE/releases — nothing was put into effect"
+    if [ -n "$retired" ]; then
+      if mv "$retired" "$STORE/releases/$tag"; then
+        [ -L "$STORE/releases/$tag" ] || chmod a-w "$STORE/releases/$tag" 2>/dev/null || true
+        say "  the earlier releases/$tag is back in place"
+      else
+        bad "could not put the earlier $STORE/releases/$tag back from $retired — the next run puts it back (or move it back by hand)"
+      fi
+    fi
+    return 0
+  fi
+  STAGE=''
+  chmod 555 "$STORE/releases/$tag" || { bad "could not seal $STORE/releases/$tag read-only"; return 0; }
+  [ -z "$retired" ] || remove_tree "$retired"
+
+  switch_begin "$tag" "$cur" || return 0
+  apply_pass
+  switch_end || return 0
+  machine_steps
+}
+
+# --rollback: put `previous` back — only while it is still published at the
+# origin its manifest records (SR-15), and re-verified against its manifest
+# and that commit as origin holds it (R5, SR-5, SR-16); then the same switch as
+# a rollout.
+rollback() {
+  local rc=0 cur prev prevdir why
+  release_pointer current || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    bad "no release is in effect to roll back from${REL_WHY:+ ($REL_WHY)}"
+    return 0
+  fi
+  cur="$REL_TAG"
+  rc=0
+  release_pointer previous || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    bad "there is no previous release to roll back to${REL_WHY:+ ($REL_WHY)}"
+    return 0
+  fi
+  prev="$REL_TAG" prevdir="$REL_DIR"
+  if [ "$prev" = "$cur" ]; then
+    bad "the previous release is the one in effect ($cur) — there is nothing to roll back to"
+    return 0
+  fi
+  if ! release_published "$prevdir" "$prev"; then
+    bad "the previous release $prev $REL_PUB_WHY — it cannot be put back"
+    return 0
+  fi
+  if ! why="$(release_verify_copy "$prevdir" "$prev")"; then
+    bad "the previous release $prev $why — it cannot be put back"
+    return 0
+  fi
+  say "== Rollback: $cur → $prev =="
+  ok "$why"
+  SRC_DIR="$prevdir"
+  if ! command -v perl >/dev/null 2>&1; then
+    bad "perl is not on PATH — it replaces the current-release link with one rename(2); nothing was changed"
+    return 0
+  fi
+  if ! preflight; then
+    say "  rollback to $prev refused — the release in effect is unchanged ($cur)"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    act "point $STORE/current at releases/$prev (previous: $cur)"
+    say ""
+    apply_pass
+    return 0
+  fi
+  switch_begin "$prev" "$cur" || return 0
+  apply_pass
+  switch_end || return 0
+  machine_steps
+}
+
+# A plain run: repair the installation of the release in effect — only while it
+# is still published at the origin its manifest records (SR-15), re-verified
+# against its manifest and that commit first (SR-5, SR-16). It never installs
+# the workspace it runs from — with no release in effect it refuses.
+repair() {
+  local rc=0 why
+  release_pointer current || rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      bad "no release is in effect on this machine ($STORE/current is missing) — roll one out first: bash scripts/install.sh --release <tag>. A plain run repairs the release in effect; it never installs the workspace it runs from ($REPO_DIR)."
+      return 0
+      ;;
+    *) bad "$REL_WHY — resolve by hand, then roll a release out"; return 0 ;;
+  esac
+  if [ -L "$CLAUDE_DIR" ]; then
+    bad "$CLAUDE_DIR is still a symlink (the layout before releases) — migrate it by rolling out a release: bash scripts/install.sh --release <tag>"
+    return 0
+  fi
+  if ! release_published "$REL_DIR" "$REL_TAG"; then
+    bad "the release in effect, $REL_TAG, $REL_PUB_WHY — it is not repaired: roll out a published release"
+    return 0
+  fi
+  if ! why="$(release_verify_copy "$REL_DIR" "$REL_TAG")"; then
+    bad "the release in effect, $REL_TAG, $why — its copy in the store is not trusted: roll out another release, then $REL_TAG again (it is then exported afresh)"
+    return 0
+  fi
+  say "== Repair: release in effect $REL_TAG (the workspace $REPO_DIR is not installed) =="
+  ok "$why"
+  say ""
+  SRC_DIR="$REL_DIR"
+  if ! preflight; then
+    say "  repair of $REL_TAG refused — nothing was changed"
+    return 0
+  fi
+  apply_pass
+  settings_settle
+  machine_steps
+}
+
+# The clone's own git-hooks wiring (AB#523/AB#706), after the machine's step
+# has succeeded. It describes the workspace, not the harness in effect, so it
+# never decides WHICH release is in effect — but a wiring install.sh refuses
+# (a real hook it will not shadow, an override it cannot write over, a write
+# git refuses) is a failure of this run, never a warning: the run exits
+# non-zero with the summary, and that summary names the release in effect and
+# says the rollout, rollback or repair itself reported no problem (main).
+WORKSPACE_FINDINGS=0
+workspace_step() {
+  local before="${#failures[@]}"
+  [ -e "$REPO_DIR/.git" ] || return 0
+  install_git_hooks
+  WORKSPACE_FINDINGS=$(( ${#failures[@]} - before ))
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -1901,34 +4005,80 @@ main() {
     return 0
   fi
 
-  say "dotfiles-claude install ($MODE)"
-  say "  repo:    $REPO_DIR"
-  say "  runtime: $CLAUDE_DIR"
+  local label="$MODE"
+  [ "$DRY_RUN" -eq 0 ] || label="$MODE, dry run"
+  say "dotfiles-claude install ($label)"
+  say "  workspace: $REPO_DIR"
+  say "  runtime:   $CLAUDE_DIR"
+
+  refuse_source_overrides
+
+  if [ "$MODE" = check-workspace ]; then
+    say ""
+    check_workspace
+    return $?
+  fi
+
+  store_resolve || true
+  say "  store:     ${STORE:-(none)}"
   say ""
+  LINK_ROOT="$STORE/current"
+  [ -z "$STORE" ] || store_secure || true
 
   if [ "$MODE" = check ]; then
+    # The check fetches the release in effect from its origin into a fresh
+    # repository in a work directory inside the store (run_work, never
+    # $TMPDIR: SR-23); it goes when the check ends, however it ends.
+    trap release_cleanup EXIT
     check_projection
     return $?
   fi
 
-  migrate_from_symlink || return 1
-  project_tree
-  generate_settings
-  seed_secrets
-  register_mcp
-  install_git_hooks
-  deprecation_notice
+  # The mode drivers record a refusal with bad() and return 0, so errexit stays
+  # live inside them (an unexpected failure still aborts — and the EXIT trap
+  # undoes a switch it interrupted) and this verdict is still reached for an
+  # expected one. A run that writes holds the store's lock throughout (R6) and
+  # first finishes or drops a switch a killed run left behind.
+  if [ "$fail" -eq 0 ]; then
+    trap on_exit EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ "$DRY_RUN" -eq 0 ] && { [ "$MODE" = release ] || [ -d "$STORE" ]; }; then
+      store_prepare && store_lock && store_sweep && journal_recover || true
+    fi
+  fi
+  if [ "$fail" -eq 0 ]; then
+    case "$MODE" in
+      release)  rollout ;;
+      rollback) rollback ;;
+      *)        repair ;;
+    esac
+  fi
+
+  # The workspace step runs only after a machine step that succeeded, so its
+  # findings are the only failures when it reports any (the summary relies on
+  # that). After a failed machine step the clone is left alone and not judged.
+  if [ "$fail" -eq 0 ]; then
+    workspace_step
+    deprecation_notice
+  elif [ -e "$REPO_DIR/.git" ]; then
+    say "(this clone's git wiring was not judged: the $MODE step failed — see: bash scripts/install.sh --check-workspace)"
+  fi
 
   if [ "$fail" -ne 0 ]; then
-    say "install FAILED (${#failures[@]} problem(s)):"
+    say "install FAILED (${#failures[@]} problem(s)) — release in effect: $(current_or_none):"
     printf '  - %s\n' "${failures[@]}"
+    if [ "$WORKSPACE_FINDINGS" -gt 0 ]; then
+      say "  The $MODE step itself reported no problem; every problem above is this clone's git wiring ($REPO_DIR), and nothing there was clobbered — resolve it, then re-run (see: bash scripts/install.sh --check-workspace)."
+    fi
     return 1
   fi
 
-  if [ "$MODE" = dry-run ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
     say "dry run — nothing was changed."
   else
-    say "Done. Verify with: bash scripts/install.sh --check"
+    say "Done — release in effect: $(current_or_none). Verify with: bash scripts/install.sh --check"
   fi
 }
 

@@ -98,13 +98,13 @@
 # under it, so './' or '..' padding cannot push the file name past the log's
 # field cut). A project that declares nothing, by no
 # gate.json or by that empty list, is allowed, loudly, as is any edit outside a
-# gated project, so it stays usable on a machine without jq. The marker and
-# override-authorization refusals hold without jq as well. Both paths are COST
-# BOUNDED: a path longer than HOOK_PATH_MAX bytes is refused unresolved, and
-# the jq-free parser is linear in the document and refuses a call whose path
-# fields together run past HOOK_NOJQ_PATHS_MAX bytes or HOOK_NOJQ_MAX_MEMBERS
-# fields (hook_nojq_tool_paths), so resolving them all costs no more than the
-# longest single path.
+# gated project, so it stays usable on a machine without jq. The marker,
+# override-authorization and release-store refusals hold without jq as well.
+# Both paths are COST BOUNDED: a path longer than HOOK_PATH_MAX bytes is refused
+# unresolved, and the jq-free parser is linear in the document and refuses a
+# call whose path fields together run past HOOK_NOJQ_PATHS_MAX bytes or
+# HOOK_NOJQ_MAX_MEMBERS fields (hook_nojq_tool_paths), so resolving them all
+# costs no more than the longest single path.
 
 set -uo pipefail
 
@@ -123,7 +123,7 @@ set -uo pipefail
 #                    override
 #   deny    exit 2   protected-no-marker unjudged-name workspace-held
 #                    unresolvable-path path-too-long override-authorization
-#                    marker-write no-jq-gated no-jq-path-bound
+#                    marker-write release-store no-jq-gated no-jq-path-bound
 #                    no-jq-undecodable-path
 #   fault   exit 0   no-jq path-unresolved no-toplevel bad-gate-json
 VERDICT_MODE=0
@@ -384,6 +384,76 @@ _refuse_marker_of_project() {
   _deny_marker_write "$1" "$top" "is the work-item context marker of $top under another name (a link)"
 }
 
+# _refuse_release_store_write <file>
+#
+# The release store (AB#1037): the harness in effect is a release exported into
+# <store>/releases/<tag>, which every ~/.claude link resolves into, and no edit
+# tool writes there — through a ~/.claude alias, <store>/current, or the
+# physical path. It holds no .git, so the toplevel lookup would allow it; both
+# decision paths (with jq, and _nojq_decide) call this before that lookup.
+# Candidates: CLAUDE_HARNESS_STORE when absolute, the default ~/.claude-harness,
+# and the store this hook itself runs from (found by its physical path, so a
+# non-default store is covered even where the variable is not exported). Each is
+# compared BY INODE with every ancestor of the resolved path (hook_rel_under).
+# Fails closed; CLAUDE_GATE_OVERRIDE does not apply: only install.sh writes a
+# release. A candidate that does not exist YET (or is a dangling link) is
+# covered too (CR-13): it is where install.sh will create the store, so an edit
+# tool creating it — or a forged releases/<tag>, manifest, current link or lock
+# in it — is refused the same way. Its deepest existing ancestor is compared by
+# inode, the names below it one by one (hook_maybe_same_name).
+_refuse_release_store_write() {
+  local _self _s _sp _tail _base _below _x _y _in_store
+  local _stores=()
+  # DEFERRED: AB#1056 (R25)
+  case "${CLAUDE_HARNESS_STORE:-}" in
+    /*) _stores+=("$CLAUDE_HARNESS_STORE") ;;
+  esac
+  [ -z "${HOME:-}" ] || _stores+=("$HOME/.claude-harness")
+  _self="$(cd -P -- "$HOOK_DIR" 2>/dev/null && pwd)" || _self=""
+  case "$_self" in
+    */releases/*/home/hooks)
+      _s="${_self%/releases/*/home/hooks}"
+      [ -L "$_s/current" ] && _stores+=("$_s")
+      ;;
+  esac
+  # DEFERRED: AB#1056 (R24)
+  for _s in ${_stores[@]+"${_stores[@]}"}; do
+    _in_store=0
+    if [ -d "$_s" ]; then
+      hook_rel_under "$abs" "$_s" >/dev/null && _in_store=1
+    elif _sp="$(hook_abs_path "$_s")"; then
+      _tail="$(hook_missing_tail "$_sp")"
+      if [ -n "$_tail" ]; then
+        _base="${_sp%/"$_tail"}"
+        [ -n "$_base" ] || _base="/"
+        if _below="$(hook_rel_under "$abs" "$_base")"; then
+          _in_store=1
+          while [ -n "$_tail" ]; do
+            _x="${_tail%%/*}" _y="${_below%%/*}"
+            # Names of different lengths with no non-ASCII byte cannot fold onto
+            # each other: decided without a fork (every edit under the store's
+            # parent passes here).
+            if [ -z "$_below" ] \
+               || { [ "$_x" != "$_y" ] && [ "${#_x}" -ne "${#_y}" ] && ! hook_has_non_ascii "$_x$_y"; } \
+               || { [ "$_x" != "$_y" ] && ! hook_maybe_same_name "$_x" "$_y"; }; then
+              _in_store=0
+              break
+            fi
+            case "$_tail" in */*) _tail="${_tail#*/}" ;; *) _tail="" ;; esac
+            case "$_below" in */*) _below="${_below#*/}" ;; *) _below="" ;; esac
+          done
+        fi
+      fi
+    fi
+    [ "$_in_store" -eq 1 ] || continue
+    _log_deny "${PWD}" "$abs" \
+      "write into the release store — only install.sh writes a release (AB#1037)" "$tool"
+    echo "BLOCKED: '$1' lies in the release store ($_s), which holds the harness in effect. Only install.sh writes there: change the harness in a workspace, release it, and roll the release out (bash scripts/install.sh --release <tag>)." >&2
+    gate_exit 2 deny release-store
+  done
+  return 0
+}
+
 # _gate_provably_empty <gate.json> — without jq: 0 only when the file is, byte
 # for byte, one object whose ONLY member is "protected" holding an empty array
 # ({"protected":[]}, JSON whitespace between any tokens). That declares nothing,
@@ -441,6 +511,7 @@ _nojq_decide() {
     _resolve "$c" || continue
     _refuse_override_authorization "$c"
     _refuse_marker_by_name "$c"
+    _refuse_release_store_write "$c"
     top="$(hook_git_toplevel "$abs")" || continue
     [ -n "$top" ] || continue
     _refuse_marker_of_project "$c"
@@ -503,6 +574,7 @@ file="$(hook_json_str "$input" '.tool_input.file_path')"
 _resolve "$file" || gate_exit 0 fault path-unresolved
 _refuse_override_authorization "$file"
 _refuse_marker_by_name "$file"
+_refuse_release_store_write "$file"
 
 # DEFERRED: AB#747 — a failed lookup (inside .git/, or a planted .git with no work tree) allows; a valid planted .git re-roots the path into a nested project, allowed as no-gate below when it has no gate.json.
 top="$(hook_git_toplevel "$abs")" || gate_exit 0 fault no-toplevel
