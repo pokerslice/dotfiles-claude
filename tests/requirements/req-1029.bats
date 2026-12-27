@@ -2910,7 +2910,7 @@ SH
   utf8="$(utf8_locale)"; [ -n "$utf8" ]
   gnu_grep "$bin"
   mkdir -p "$PARENT/err"
-  printf "fatal: unable to access 'https://u:%s@h.invalid/x%s/': no\n \t\nsecond %s@h.invalid\nthird\nfourth\n" "$S" "$raw" "$S$raw" > "$PARENT/err/origin.err"
+  printf "fatal: unable to access 'https://u:%s@h.invalid/x%s/': no\n \t\nsecond %s@h.invalid\nth\0ird\nfourth\n" "$S" "$raw" "$S$raw" > "$PARENT/err/origin.err"
   # control: the stand-in hides the lines that hold the byte, and only those
   run env LC_ALL="$utf8" "$bin/grep" -v '^[[:space:]]*$' "$PARENT/err/origin.err"
   [ "$status" -eq 0 ]
@@ -2979,4 +2979,267 @@ raw_tree() {
     [ "$status" -ne 0 ]
     says "(from file:.git/more, overriding"
   done
+}
+
+# --- Hardening, AB#1056 review round 4 (supporting, proves no scenario) --------
+
+# hardening (supporting, proves no scenario): CR-29 — the store's own name is the Operator's, whatever link it passes
+@test "hardening (supporting, proves no scenario): CR-29 an undone switch puts install.sh's own links back when the store's path passes a symlink that lies in a checkout, and still none that ends in a workspace" {
+  # a home that is a checkout, and a store named through a link in it
+  g -C "$HOME" init -q
+  mkdir "$PARENT/ext"; ln -s "$PARENT/ext" "$HOME/data"
+  STORE="$HOME/data/harness"; export CLAUDE_HARNESS_STORE="$STORE"
+  mkdir -p "$WS/home/skills/dropped"
+  printf -- '---\nname: dropped\ndescription: fixture\n---\n' > "$WS/home/skills/dropped/SKILL.md"
+  release_ws v9.31.0
+  rm -rf "$WS/home/skills/dropped"
+  late_failure_release v9.31.1
+  rollout v9.31.0; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  links_to "$PARENT/before"
+  grep -qF "skills/dropped -> $STORE/current/home/skills/dropped" "$PARENT/before"
+  PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.31.1
+  [ "$status" -ne 0 ]
+  grep -qF "remove $CLAUDE_DIR/skills/dropped (" <<<"$output" || { echo "$output" >&2; return 1; }
+  links_to "$PARENT/after"
+  diff "$PARENT/before" "$PARENT/after" || { echo "the links are not as they were: $output" >&2; return 1; }
+  says "the switch to v9.31.1 was undone — the release in effect is v9.31.0 again, with its settings and links"
+  # the same start and another end, or a link of someone else's through the same symlink
+  local at="$CLAUDE_DIR/skills/newer-skill" to ws
+  mkdir -p "$PARENT/ext/mine"
+  for to in "$STORE/current/../../../../ws/home/skills/newer-skill" "$HOME/data/mine"; do
+    case "$to" in "$STORE"/*) ws="$WS" ;; *) ws="$HOME" ;; esac
+    ln -s "$to" "$at"
+    PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.31.1
+    [ "$status" -ne 0 ]
+    says "$at pointed into the workspace $ws before the switch"
+    lacks "with its settings and links" -
+    [ ! -L "$at" ] || { echo "$to: put back" >&2; return 1; }
+    [ -L "$CLAUDE_DIR/skills/dropped" ]
+  done
+}
+
+# hardening (supporting, proves no scenario): CR-31 R59 — a reader that stops at the first line does not lose the verdict
+@test "hardening (supporting, proves no scenario): CR-31 a clone with thousands of promisor remotes is refused as a partial clone, and so is one whose config git cannot search" {
+  cp "$WS/.git/config" "$PARENT/config"
+  # over a megabyte of matching keys: more than any pipe holds
+  awk 'BEGIN { p = sprintf("%200s", ""); gsub(/ /, "r", p); for (i = 0; i < 6000; i++) printf "[remote \"%s%d\"]\n\tpromisor = true\n", p, i }' >> "$WS/.git/config"
+  rollout "$REL_A"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  grep -qE "^FAIL: $WS is a partial clone \(remote\.r{200}0\.promisor\), whose" <<<"$output" || { echo "$output" | cut -c1-500 >&2; return 1; }
+  [ ! -e "$STORE/current" ]
+  cp "$PARENT/config" "$WS/.git/config"
+  # git ends before it can say whether there is such a key
+  mkdir "$PARENT/bin"
+  printf '#!/bin/sh\ncase "$*" in *--get-regexp*) exit 128 ;; esac\nexec "%s" "$@"\n' "$(type -P git)" > "$PARENT/bin/git"
+  chmod +x "$PARENT/bin/git"
+  PATH="$PARENT/bin:$PATH" rollout "$REL_A"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "$WS could not be asked whether it is a partial clone (git config exited 128) — refused"
+  [ ! -e "$STORE/current" ]
+}
+
+# hardening (supporting, proves no scenario): SR-49 R60 — nor git's words, however many there are
+@test "hardening (supporting, proves no scenario): SR-49 git's words about an origin are shown, three lines of them and masked, when it writes over a megabyte" {
+  local S utf8 loc bin="$PARENT/gnu" path
+  # made at run time: this file is part of every release's copy
+  S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  utf8="$(utf8_locale)"; [ -n "$utf8" ]
+  gnu_grep "$bin"
+  mkdir -p "$PARENT/err"
+  { printf "remote: closed\n\nfatal: unable to access 'https://u:%s@h.invalid/x/': no\n" "$S"
+    awk -v s="$S" 'BEGIN { for (i = 3; i < 20000; i++) printf "line %d of many, all of them about u:%s@h.invalid and the like\n", i, s }'
+  } > "$PARENT/err/origin.err"
+  for path in "$PATH" "$bin:$PATH"; do
+    for loc in C "$utf8"; do
+      run env LC_ALL="$loc" PATH="$path" bash -c 'f="$1" u="$2" w="$3"; set --; . "$f"; RUN_WORK="$w"; origin_err "$u"' _ \
+        "$WS/scripts/install.sh" "https://u:$S@h.invalid/x" "$PARENT/err"
+      [ "$status" -eq 0 ]
+      [ "$output" = "remote: closed fatal: unable to access 'https://***@h.invalid/x/': no line 3 of many, all of them about ***@h.invalid and the like " ] \
+        || { echo "$loc: ${output:0:500}" >&2; return 1; }
+    done
+  done
+}
+
+# hardening (supporting, proves no scenario): SR-50 — the artifact is named whichever of the two lists comes first
+@test "hardening (supporting, proves no scenario): SR-50 --check names the artifact whose content and manifest entry were changed together, whichever blob id sorts first" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local r="$STORE/releases/$REL_A" f m want i blob sha old
+  f="$r/home/hooks/release-marker" m="$r/.release.json"
+  cp "$m" "$PARENT/m.json"
+  old="$(git hash-object --no-filters "$f")"
+  chmod u+w "$f" "$m"
+  for want in before after; do
+    # content whose blob id sorts on that side of the release's
+    for ((i = 0; i < 200; i++)); do
+      echo "changed $i" > "$f"
+      blob="$(git hash-object --no-filters "$f")"
+      case "$want" in
+        before) [[ "$blob" > "$old" ]] || break ;;
+        after) [[ "$blob" < "$old" ]] || break ;;
+      esac
+    done
+    [ "$i" -lt 200 ]
+    if command -v sha256sum >/dev/null 2>&1; then sha="$(sha256sum "$f" | cut -c1-64)"; else sha="$(shasum -a 256 "$f" | cut -c1-64)"; fi
+    jq --arg s "$sha" --arg b "$blob" '(.files[] | select(.path == "home/hooks/release-marker")) |= (.sha256 = $s | .blob = $b)' "$PARENT/m.json" > "$m"
+    check
+    [ "$status" -ne 0 ]
+    says "has a manifest that does not match commit $(jq -r .commit "$m") file by file (home/hooks/release-marker)" || { echo "$want" >&2; return 1; }
+  done
+}
+
+# hardening (supporting, proves no scenario): SR-51 — what origin's tree holds is printed so that it cannot steer the terminal either
+@test "hardening (supporting, proves no scenario): SR-51 a name in origin's tree is printed without a control character when the export refuses it, when it is put into effect and when it was changed" {
+  local esc=$'\033[2J' tree commit f utf8 loc
+  utf8="$(utf8_locale)"; [ -n "$utf8" ]
+  # a submodule: the export refuses it by name
+  tree="$({ g -C "$WS" ls-tree -z "$REL_B^{tree}"; printf '160000 commit %s\tsub%s\0' "$(g -C "$WS" rev-parse "$REL_B^{commit}")" "$esc"; } | g -C "$WS" mktree -z)"
+  commit="$(g -C "$WS" commit-tree "$tree" -p "$REL_B" -m sub)"
+  g -C "$WS" tag v9.32.0 "$commit"
+  g -C "$WS" push -q origin "$commit:refs/heads/main" refs/tags/v9.32.0
+  for loc in C "$utf8"; do
+    LC_ALL="$loc" rollout v9.32.0
+    [ "$status" -ne 0 ]
+    clean_output "$loc, a submodule"
+    says "could not export v9.32.0 ($commit): the tree holds a commit at sub?[2J, which a release cannot store (a submodule?) — nothing was put into effect"
+  done
+  # a skill, which is projected
+  g -C "$WS" reset -q --hard "$commit"
+  GIT_LITERAL_PATHSPECS=1 g -C "$WS" rm -q --cached -- "sub$esc"
+  mkdir -p "$WS/home/skills/s$esc"
+  printf -- '---\nname: s\ndescription: fixture\n---\n' > "$WS/home/skills/s$esc/SKILL.md"
+  release_ws v9.32.1
+  rollout v9.32.1
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  clean_output "a rollout"
+  says "link $CLAUDE_DIR/skills/s?[2J → $STORE/current/home/skills/s?[2J"
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  clean_output "--check"
+  f="$STORE/releases/v9.32.1/home/skills/s$esc/SKILL.md"
+  chmod u+w "$f"; echo changed >> "$f"; chmod a-w "$f"
+  check
+  [ "$status" -ne 0 ]
+  clean_output "a changed file"
+  says "has home/skills/s?[2J/SKILL.md whose content is not what its manifest records"
+}
+
+# hardening (supporting, proves no scenario): CR-32 — nor can the name of the directory a run starts in, or of the clone
+@test "hardening (supporting, proves no scenario): CR-32 the project directory a check runs in, and the clone's own, are printed without a control character" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local bad=$'x\033[2J\nFORGED' dir
+  dir="$PARENT/project$bad"
+  mkdir -p "$dir/.claude"
+  echo '{"harnessSource": "/x"}' > "$dir/.claude/settings.json"
+  cd "$dir"
+  check
+  [ "$status" -ne 0 ]
+  clean_output "the project directory"
+  says "FAIL: $PARENT/projectx?[2J FORGED/.claude/settings.json sets harnessSource"
+  cd "$PARENT"
+  mv "$WS" "$PARENT/ws$bad"; WS="$PARENT/ws$bad"
+  g -C "$WS" config core.hooksPath scripts/git-hooks
+  ws_check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  clean_output "--check-workspace"
+  says "== Workspace: $PARENT/wsx?[2J FORGED (this clone"
+  run bash "$WS/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  clean_output "a repair"
+  g -C "$WS" config remote.origin.promisor true
+  rollout "$REL_B"
+  [ "$status" -ne 0 ]
+  clean_output "a refused clone"
+  says "FAIL: $PARENT/wsx?[2J FORGED is a partial clone (remote.origin.promisor)"
+}
+
+# own <store>/<current|releases/<tag>> [args...] — a release's own copy, from an
+# unrelated directory, in a session that does not name the store.
+own() {
+  mkdir -p "$PARENT/unrelated"
+  run env -u CLAUDE_HARNESS_STORE bash -c 'cd "$1" && shift && exec bash "$@"' _ "$PARENT/unrelated" "$1/scripts/install.sh" --no-mcp "${@:2}"
+}
+
+# hardening (supporting, proves no scenario): CR-28 — the store's own copy judges the store it lies in
+@test "hardening (supporting, proves no scenario): CR-28 the store's own copy, run where CLAUDE_HARNESS_STORE is not set, checks and repairs the store it lies in, and a set variable still names the store" {
+  # an earlier release in the default store, and the one in effect in another,
+  # named through a symlink
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  mkdir "$PARENT/disk"; ln -s "$PARENT/disk" "$PARENT/by-link"
+  local alt="$PARENT/by-link/harness" way hook
+  CLAUDE_HARNESS_STORE="$alt" rollout "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  find "$STORE" | LC_ALL=C sort > "$PARENT/default.before"
+  for way in current "releases/$REL_A"; do
+    own "$alt/$way" --check
+    [ "$status" -eq 0 ] || { echo "$way: $output" >&2; return 1; }
+    says "  store:     $alt"
+    grep -qxF "check passed — release in effect: $REL_A." <<<"$output"
+  done
+  # a repair is that store's too, and touches no other
+  rm "$CLAUDE_DIR/hooks"
+  own "$alt/current"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(readlink "$CLAUDE_DIR/hooks")" = "$alt/current/home/hooks" ]
+  # what the variable names, and what a clone judges without it, are unchanged
+  run env CLAUDE_HARNESS_STORE="$STORE" bash "$alt/current/scripts/install.sh" --check
+  says "  store:     $STORE"
+  [ "$status" -ne 0 ]
+  run env -u CLAUDE_HARNESS_STORE bash "$WS/scripts/install.sh" --check
+  says "  store:     $STORE"
+  [ "$status" -ne 0 ]
+  find "$STORE" | LC_ALL=C sort | diff "$PARENT/default.before" -
+  # a changed artifact is found in the store it lies in, with or without its manifest
+  hook="$alt/releases/$REL_A/home/hooks/release-marker"
+  chmod u+w "$hook"; echo changed > "$hook"; chmod a-w "$hook"
+  own "$alt/current" --check
+  [ "$status" -ne 0 ]
+  says "has home/hooks/release-marker whose content is not what its manifest records"
+  chmod u+w "$alt/releases/$REL_A"; mv "$alt/releases/$REL_A/.release.json" "$PARENT/manifest"; chmod a-w "$alt/releases/$REL_A"
+  own "$alt/current" --check
+  [ "$status" -ne 0 ]
+  says "the release in effect, $REL_A, has no manifest"
+  # the default store, called by its physical path from a home named through a symlink
+  ln -s "$HOME" "$PARENT/home-link"
+  HOME="$PARENT/home-link" CLAUDE_HARNESS_STORE="$PARENT/home-link/.claude-harness" rollout "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  HOME="$PARENT/home-link" own "$STORE/current" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  store:     $PARENT/home-link/.claude-harness"
+}
+
+# hardening (supporting, proves no scenario): CR-28 — and refuses it wherever a store is refused
+@test "hardening (supporting, proves no scenario): CR-28 the store's own copy, run where CLAUDE_HARNESS_STORE is not set, refuses its store for its place, its name and its mode as when the variable names it" {
+  local d="$PARENT/disk" alt="$PARENT/disk/harness"
+  mkdir "$d"
+  CLAUDE_HARNESS_STORE="$alt" rollout "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  chmod 775 "$alt"
+  own "$alt/current" --check
+  [ "$status" -ne 0 ]
+  says "$alt is writable by group or others (mode 775)"
+  chmod 755 "$alt"
+  ln -s "$alt" "$PARENT/named"
+  own "$PARENT/named/current" --check
+  [ "$status" -ne 0 ]
+  says "$PARENT/named is a symlink"
+  g -C "$d" init -q
+  own "$alt/current" --check
+  [ "$status" -ne 0 ]
+  says "the release store $alt is inside a git checkout ($d) that does not ignore it"
+  # one that ignores it, but is a clone of the harness
+  echo '/harness/' > "$d/.gitignore"
+  mkdir -p "$d/scripts" "$d/home"
+  : > "$d/scripts/install.sh"; : > "$d/home/settings.base.json"
+  own "$alt/current" --check
+  [ "$status" -ne 0 ]
+  says "the release store $alt is inside a git checkout ($d), a clone of the harness"
+  rm -rf "$d/.git"
+  mv "$alt" "$d/har*ness"
+  own "$d/har*ness/current" --check
+  [ "$status" -ne 0 ]
+  says "holds a character a permission rule reads as a pattern"
+  mv "$d/har*ness" "$CLAUDE_DIR/harness"
+  own "$CLAUDE_DIR/harness/current" --check
+  [ "$status" -ne 0 ]
+  says "the release store $CLAUDE_DIR/harness is inside $CLAUDE_DIR"
 }

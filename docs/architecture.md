@@ -29,14 +29,16 @@ tag and the default branch are fetched into a fresh, throwaway bare repository
 global git config supplies credentials) in a private work directory inside the
 store, and the reachability, the tree and every file are read from there, never
 from the clone's object store (a clone with a replace ref, a grafts file or a
-promisor remote is refused outright).
+promisor remote is refused outright, and so is one that cannot be asked).
 The tree is exported as stored (no filter or attribute applies), sealed
 read-only, and `~/.claude` is pointed at a release store outside `~/.claude`,
 outside the clone `install.sh` runs from and outside every other checkout that
 does not ignore it (`store_resolve`). The release's own copy of `install.sh` runs
 from no clone, whatever checkout lies around the store (`runs_from_release`): it
 judges the store as a clone's copy does, refuses one inside any clone of the
-harness, and refuses `--release` and `--check-workspace`, which need a clone.
+harness, and refuses `--release` and `--check-workspace`, which need a clone. Run
+without `CLAUDE_HARNESS_STORE` it works on the store it lies in, not on the
+default one, and under the same refusals (`own_store`).
 
 Every run that reads or writes the store, `--check` and every dry run included,
 makes all its temp files in that work directory, never in the `$TMPDIR` it was
@@ -93,7 +95,8 @@ old release projects itself stays on the store, and a link into a workspace is
 not made again, wherever its text starts, whether or not it resolves today, and
 also when it only passes through one, or cannot be followed (a workspace is told
 by its `.git` entry, so a link into one that has since been removed is not
-recognised).
+recognised). The path of the store itself does not count as one, though its
+spelling may pass a symlink that lies in a checkout (`link_leads_to`).
 A first rollout has no release to put back: the new one stays
 in effect (nothing dangles), the run fails, and a plain run finishes it. A run killed outright leaves `.switch`,
 which the next run finishes or drops, and a release copy it had moved aside to
@@ -111,8 +114,9 @@ require the same. `install.sh` executes nothing from a store copy that failed
 that verification or was not verified in the run: `--check` takes the top
 governance rung instead of asking the copy's own resolver, and undoing a switch
 asks it nothing. An origin URL, and git's words about it, are printed without
-user-info and as printable ASCII (`origin_show`, `origin_err`). What describes
-a clone (its `core.hooksPath`, runtime leftovers in its tree) is `install.sh --check-workspace`'s, which needs
+user-info and as printable ASCII (`origin_show`, `origin_err`); names from a
+release's tree are escaped in `install.sh`'s own messages (`show_text`,
+`skills_show`). What describes a clone (its `core.hooksPath`, runtime leftovers in its tree) is `install.sh --check-workspace`'s, which needs
 no store and creates no file, and runs no filter whatever the git config says: it
 asks git only for untracked and ignored files (`collect_runtime_entries`), never
 for a comparison of tracked ones. An agent session runs `--check` from the release
