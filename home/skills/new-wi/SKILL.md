@@ -45,23 +45,32 @@ If `git status --porcelain` is empty AND no merge/rebase is in progress:
   diverged from `origin/main`, ff-only fails loudly (that is itself an anomaly —
   surface it, do not force).
 - Report `git log -1 --oneline` and confirm: on latest `origin/main`, tree clean.
-- **Reconcile the runtime, not only the repo.** In a harness repo the agent
-  runtime is a *symlink into this working tree* — `~/.claude/agents`, `hooks`,
-  `boards`, and a link per skill under `~/.claude/skills/` — so the agents,
-  hooks, board scripts and skills that actually execute are whatever the tree is
-  checked out at, and a **newly landed skill has no link at all** until the
-  installer runs. Fast-forwarding the repo is half the job: run `bash
-  scripts/install.sh --check`, and on any drift `bash scripts/install.sh`, then
-  re-check. A non-zero `--check` is a **stop**, not a note.
+- **Check the runtime, not only the repo.** In the harness repo, the agents,
+  hooks, board scripts and skills that actually execute are the **release in
+  effect** from the release store (`~/.claude-harness`), not this tree:
+  fast-forwarding `main` changes nothing that is in effect, and a newly landed
+  skill reaches sessions only in a release the Operator rolls out. Run both:
+  - `bash scripts/install.sh --check` — the machine against the release in
+    effect. It works inside the store, which no agent session can write, so run
+    it **outside the sandbox**, as the one command allowed to run that way. Only
+    a read-only mode may run so; every mode that writes is the Operator's, in a
+    terminal.
+  - `bash scripts/install.sh --check-workspace` — this clone: its
+    `core.hooksPath` and no runtime entries in its tree. It runs inside the
+    sandbox.
+
+  A non-zero `--check` is a **stop**, not a note, and so is a non-zero
+  `--check-workspace`. The agent never runs a mode that writes: on any drift the
+  Operator runs `bash scripts/install.sh` (repair the release in effect) or
+  `bash scripts/install.sh --release <tag>` (roll another out) in a terminal,
+  then re-check.
 - Done — ready to pull the next WI.
 
 ### 3. Dirty / interrupted path (anomaly — STOP)
-**A dirty tree does not merely block the fast-forward — it pins the harness.**
-Because the runtime resolves through this tree, refusing to fast-forward leaves
-every hook, agent, skill and board script at the OLD commit for as long as the
-tree stays dirty. Say that out loud when presenting the alternatives below: the
-choice is not "land now or land later", it is "run the current harness or keep
-running the old one".
+**A dirty tree blocks the fast-forward, not the harness.** The runtime is the
+release in effect, whatever this tree holds, so waiting changes nothing sessions
+run; what stays old is this clone, and with it any work started from it. Say
+that when presenting the alternatives below.
 
 If the tree is dirty OR a merge/rebase is in progress: **do not checkout, reset,
 stash, or pull.** Instead:
@@ -80,7 +89,8 @@ stash, or pull.** Instead:
 - Only once the user has chosen and the tree is clean, run the clean path (step 2).
 
 ### 4. Report final state
-Branch = `main`, HEAD = `<sha>`, working tree clean, `install.sh --check` clean —
+Branch = `main`, HEAD = `<sha>`, working tree clean, `install.sh --check` clean
+(naming the release in effect) with `--check-workspace` clean beside it —
 "ready for the next work item." Report all four; three of them is not the state.
 
 > Observed 2026-09-24 (v2 saga retro, AB#620): an uncommitted `PROGRESS.md`
@@ -88,7 +98,8 @@ Branch = `main`, HEAD = `<sha>`, working tree clean, `install.sh --check` clean 
 > sat **24 commits behind `origin/main`**, so the retired 15-agent roster still
 > dispatched, five landed skills had no link, `guard-default-branch.sh` ran
 > without AB#541's fix, and two *already-landed* board-adapter fixes (AB#614,
-> AB#525) presented to the operator as open defects.
+> AB#525) presented to the operator as open defects. (The runtime was then linked
+> into the clone; since AB#1037 it is a release from the store.)
 
 ## Scope notes
 - **Not automatic clearing.** This skill can't invoke `/clear`. Recommended ritual

@@ -18,6 +18,7 @@
 #   bash scripts/install.sh --check-workspace  verify THIS clone (runtime
 #                                            leftovers, core.hooksPath)
 #   --dry-run  print every action, change nothing;  --no-mcp  skip MCP
+#   (--check and every --dry-run need the store the first rollout creates)
 #   bash scripts/install.sh --print-projection  print what is projected
 set -euo pipefail
 
@@ -49,7 +50,7 @@ SRC_LABEL=''
 # Set wherever SRC_DIR is pointed at such a copy.
 SRC_UNVERIFIED=''
 
-# DEFERRED: AB#1056 (CR-20, CR-21, CR-24..CR-27, R41..R49, R51, R52)
+# DEFERRED: AB#1056 (CR-21, CR-24..CR-27, R41..R49, R51, R52)
 MODE=repair
 DRY_RUN=0
 DO_MCP=1
@@ -80,7 +81,7 @@ while [ "$#" -gt 0 ]; do
       refuse_workspace_request "$1"
       ;;
     -h|--help)
-      sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -143,15 +144,16 @@ runtime_path_present() {
 
 # ── Projection map ────────────────────────────────────────────────────────────
 # "<link path relative to ~/.claude>|<target path relative to repo>"
-projections() {
-  cat <<'MAP'
-CLAUDE.md|home/CLAUDE.md
+# A string, not a here-document: bash may write one to a temp file, and the map
+# is read by --print-projection and by a --check that is refused a work
+# directory, which make none (run_work).
+PROJECTION_MAP='CLAUDE.md|home/CLAUDE.md
 agents|home/agents
 hooks|home/hooks
 boards|scripts/boards
 templates|templates
-MAP
-}
+'
+projections() { printf '%s' "$PROJECTION_MAP"; }
 
 # Skills are projected per skill (see project_skills), all from this directory,
 # each linked as ~/.claude/<SKILLS_LINK_REL>/<skill>.
@@ -477,10 +479,12 @@ skills_allowlist_content_problems() {
 # artifact is invalid — the fail-closed reading.
 SKILLS_ALLOW=' '
 SKILLS_ALLOW_LOADED=0
-# The file is read ONCE, into a private snapshot: the content is judged and the
+# The file is read ONCE, into a snapshot in the run's work directory (RUN_WORK,
+# in the store, which no agent session can write): the content is judged and the
 # names are extracted from that same copy, so a file replaced between the two
 # cannot load names that were never judged. A failure at any step is a FAIL and
-# the list stays empty.
+# the list stays empty; so is a run with no work directory — the snapshot is
+# made nowhere else.
 skills_allowlist_load() {
   [ "$SKILLS_ALLOW_LOADED" -eq 1 ] && return 0
   SKILLS_ALLOW_LOADED=1
@@ -488,8 +492,9 @@ skills_allowlist_load() {
   local f="$SRC_DIR/$SKILLS_ALLOWLIST_REL" why='' snap names name
   if ! why="$(skills_allowlist_path_problems "$f")"; then
     :
-  # DEFERRED: AB#1056 (SR-28)
-  elif ! snap="$(mktemp "${TMPDIR:-/tmp}/install-skills-allowlist.XXXXXX" 2>/dev/null)"; then
+  elif [ -z "$RUN_WORK" ]; then
+    why="could not be snapshotted (the run has no work directory in the release store)"
+  elif ! snap="$(mktemp "$RUN_WORK/skills-allowlist.XXXXXX" 2>/dev/null)"; then
     why="could not be snapshotted (the mktemp call failed)"
   else
     if ! cat -- "$f" >"$snap" 2>/dev/null || [ -L "$f" ]; then
@@ -837,36 +842,49 @@ print_projection() {
 # — a previous copy in --check used =no, and because the error was swallowed
 # the purity check silently passed no matter what was in the tree.
 #
-# stderr is folded into stdout and the exit status is propagated: callers must
-# treat a failed probe as a failure, never as "nothing found".
 # -z gives NUL-delimited, VERBATIM paths. Without it git quotes/escapes any path
 # containing a tab, newline, quote or non-ASCII byte (and core.quotePath makes
 # that worse), so the parsed path no longer names the file on disk and the entry
 # is silently skipped — runtime state gets left behind in the repo.
 #
-# NUL-delimited output cannot survive command substitution (bash strips NULs),
-# so this fills the RUNTIME_ENTRIES array instead of printing. Returns git's
-# exit status; RUNTIME_PROBE_ERR carries stderr on failure. Callers MUST treat a
-# non-zero return as a failure, never as "nothing found".
+# It creates NO file, temp or other: it runs under --check-workspace too, which
+# has no store and so no work directory. git's output is read through a process
+# substitution; its stderr is kept in a variable; its exit status follows its
+# output as one last record, 'exit <status>:<stderr>', which no status record
+# can be taken for (their third byte is a space). GIT_OPTIONAL_LOCKS=0 keeps git
+# from refreshing the clone's index.
+#
+# What the clone's own config could make `git status` run is off (R21):
+# fsmonitor and hooks by option, a submodule's config by not looking into
+# submodules, an on-demand fetch by GIT_NO_LAZY_FETCH. A clean or process filter
+# has no such switch, so a clone whose own config defines one is refused, naming
+# the key; the operator's global and system config is not the clone's.
+#
+# Fills the RUNTIME_ENTRIES array (command substitution would strip the NULs).
+# Returns non-zero, with RUNTIME_PROBE_ERR saying why and no entry, when git
+# failed, its last record is missing, or the clone was refused. Callers MUST
+# treat that as a failure, never as "nothing found".
 RUNTIME_ENTRIES=()
 RUNTIME_PROBE_ERR=''
 collect_runtime_entries() {
   RUNTIME_ENTRIES=()
   RUNTIME_PROBE_ERR=''
-  local out err rc=0
-  # DEFERRED: AB#1056 (SR-29)
-  out="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"; err="$(mktemp "${TMPDIR:-/tmp}/install.XXXXXX")"
-  # DEFERRED: AB#1056 (R21)
-  git -C "$REPO_DIR" status --porcelain=v1 -z --ignored=matching --untracked-files=normal \
-    >"$out" 2>"$err" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    RUNTIME_PROBE_ERR="$(cat "$err")"
-    rm -f "$out" "$err"
+  local keys rc=0 end='' re=$'\n(local|worktree)\t([^\n]*)'
+  keys="$(hooks_git -C "$REPO_DIR" config --show-scope --name-only \
+    --get-regexp '^filter\..*\.(clean|process)$' 2>&1)" || rc=$?
+  if [ "$rc" -gt 1 ]; then  # 1: no such key
+    RUNTIME_PROBE_ERR="git config failed (exit $rc): $keys"
     return "$rc"
+  fi
+  if [[ $'\n'"$keys" =~ $re ]]; then
+    RUNTIME_PROBE_ERR="this clone's git config (${BASH_REMATCH[1]}) defines $(skills_show "${BASH_REMATCH[2]}"), a command git status could run — refused, git status was not asked; remove the key from the clone's config, then re-run"
+    return 1
   fi
   local rec skip=0 path
   while IFS= read -r -d '' rec; do
+    end=''
     if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    case "$rec" in 'exit '*) end="$rec"; continue ;; esac
     # Rename/copy entries emit a second record (the original path); consume it
     # so it can never be mistaken for a status line of its own.
     case "${rec:0:2}" in
@@ -891,9 +909,24 @@ collect_runtime_entries() {
       .claude|.claude/*) continue ;;
     esac
     RUNTIME_ENTRIES+=("$rec")
-  done <"$out"
-  rm -f "$out" "$err"
-  return 0
+  done < <(
+    rc=0
+    { err="$({ GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 hooks_git -C "$REPO_DIR" \
+        -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+        status --porcelain=v1 -z --ignored=matching --untracked-files=normal \
+        --ignore-submodules=all >&3; } 2>&1)" || rc=$?; } 3>&1
+    printf 'exit %s:%s\0' "$rc" "$err"
+  )
+  case "$end" in
+    'exit 0:'*) return 0 ;;
+    '') rc=1 RUNTIME_PROBE_ERR="git status was cut off before it reported its exit status" ;;
+    *)
+      rc="${end#exit }" rc="${rc%%:*}"
+      RUNTIME_PROBE_ERR="git status failed (exit $rc): ${end#*:}"
+      ;;
+  esac
+  RUNTIME_ENTRIES=()
+  return "$rc"
 }
 
 # ── Release store (AB#1037 / REQ-1029, REQ-1045) ─────────────────────────────
@@ -957,20 +990,30 @@ remove_tree() {
 # run_work — create the run's private work directory once (mode 700) and print
 # nothing; 1 when it cannot be made, RUN_WORK_WHY saying why. It is always IN
 # the release store, outside every agent's write reach like the releases — for
-# --check and every dry run too, which hold no lock (SR-23): the fresh
-# repository origin is fetched into, whose config git reads, and the temp files
-# a verdict is computed from never sit in $TMPDIR or anywhere else an agent can
-# write. The store must exist and pass the store's own checks
-# (store_path_problem); there is no fallback. The directory goes when the run
-# ends (release_cleanup); one a killed run left is removed by the next locked
-# run's store_sweep.
+# --check and every dry run too, which hold no lock (SR-23). EVERY temp file of
+# a run that reads or writes the store lies in it: the fresh repository origin
+# is fetched into, whose config git reads; the files a verdict is computed from;
+# the preflight's log and the allowlist snapshot, each made by explicit path;
+# and, through TMPDIR, exported here as its tmp/, whatever a child process or
+# one of bash's own here-documents makes. In $TMPDIR as the run found it, or
+# anywhere else an agent can write, any of these could be swapped for a link the
+# next write follows (SR-28, SR-29, R38). So main calls it (work_begin) before
+# any mode driver runs, and where it fails the run is refused: there is no
+# fallback, not for a dry run before any store exists either. What a run writes
+# outside it is what it is for: the store, ~/.claude (settings.json is staged
+# beside itself, for the rename), the MCP registration, the clone's git config.
+#
+# The store must exist and pass the store's own checks (store_path_problem). The
+# directory goes when the run ends (release_cleanup); one a killed run left is
+# removed by the next locked run's store_sweep, which reads the pid in owner to
+# tell it from a live run's.
 RUN_WORK_WHY=''
 run_work() {
   [ -z "$RUN_WORK" ] || return 0
   local why
   RUN_WORK_WHY=''
   if [ -z "$STORE" ] || { [ ! -e "$STORE" ] && [ ! -L "$STORE" ]; }; then
-    RUN_WORK_WHY="the release store ${STORE:-(none)} does not exist, and install.sh works only inside it (never in \$TMPDIR, which agents can write)"
+    RUN_WORK_WHY="the release store ${STORE:-(none)} does not exist, so no release is in effect on this machine and this run has nowhere to work: install.sh makes its temp files only inside the store, never in \$TMPDIR, which agents can write. Only a rollout creates the store; --check, --rollback, a plain run and every --dry-run need it — roll a release out first: bash scripts/install.sh --release <tag>"
     return 1
   fi
   if ! why="$(store_path_problem "$STORE")"; then
@@ -978,10 +1021,28 @@ run_work() {
     return 1
   fi
   RUN_WORK="$(mktemp -d "$STORE/.install-work.XXXXXX")" || {
-    RUN_WORK='' RUN_WORK_WHY="mktemp could not create a work directory in the release store $STORE"
+    RUN_WORK='' RUN_WORK_WHY="mktemp could not create a work directory in the release store $STORE — install.sh works nowhere else, and an agent session's sandbox refuses every write into the store: run it outside one"
     return 1
   }
-  chmod 700 "$RUN_WORK"
+  if ! chmod 700 "$RUN_WORK" || ! printf '%s\n' "$$" >"$RUN_WORK/owner" \
+     || ! mkdir -m 700 "$RUN_WORK/tmp"; then
+    RUN_WORK_WHY="the work directory $RUN_WORK in the release store could not be set up"
+    remove_tree "$RUN_WORK"
+    RUN_WORK=''
+    return 1
+  fi
+  # The claude CLI (register_mcp) has a temp directory variable of its own. The
+  # words are quoted whole because shellcheck reads validate-config.sh together
+  # with this file, which it sources in a subshell, and would report every TMPDIR
+  # there as changed by it (SC2031).
+  export "TMPDIR=$RUN_WORK/tmp" "CLAUDE_CODE_TMPDIR=$RUN_WORK/tmp"
+}
+
+# work_begin — run_work, its failure recorded: the run is refused.
+work_begin() {
+  run_work && return 0
+  bad "$RUN_WORK_WHY"
+  return 1
 }
 
 # Every git call that judges or reads a release — the clone's refs, the fresh
@@ -1455,10 +1516,15 @@ store_prepare() {
 # with mkdir(2) — atomic — holding the owner's pid. A second run refuses while
 # the holder lives; a dead holder's lock is moved aside and taken.
 LOCK_HELD=0
-# DEFERRED: AB#1056 (CR-15, R27)
+# pid_alive <pid> — bash's own kill, so no tool that may be missing answers for
+# a live process (R27). Only "No such process" is dead: "Operation not
+# permitted" is a live process this user may not signal (or a sandbox's view),
+# and an answer it cannot read must not break a lock.
 pid_alive() {
-  # EPERM is a live process this user may not signal (or a sandbox's view).
-  perl -e 'exit((kill(0, $ARGV[0]) || $!{EPERM}) ? 0 : 1)' "$1" 2>/dev/null
+  local why
+  why="$(LC_ALL=C; kill -0 "$1" 2>&1)" && return 0
+  case "$why" in *'No such process'*) return 1 ;; esac
+  return 0
 }
 store_lock() {
   local lock="$STORE/.lock" pid aside age
@@ -1508,12 +1574,27 @@ store_unlock() {
   LOCK_HELD=0
 }
 
+# work_dir_live <dir> — may a run still be using this work directory? Its owner's
+# pid is alive, or it names no owner and is less than a minute old: made a
+# moment ago by a run that has not written its pid yet (as for the lock).
+work_dir_live() {
+  local pid
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  pid="$(head -n 1 "$1/owner" 2>/dev/null)" || pid=''
+  case "$pid" in
+    ''|*[!0-9]*) [ $(( $(date +%s) - $(mtime "$1") )) -lt 60 ] ;;
+    *) pid_alive "$pid" ;;
+  esac
+}
+
 # store_sweep — with the lock held, finish what a killed run left in the store
 # (SR-22, CR-14): a release copy moved aside to be replaced (.retired.<tag>.<pid>)
 # goes back when releases/<tag> is missing — a `previous` naming it would
 # otherwise dangle — and is removed when it was replaced; a staging directory,
-# a work directory, a half-made pointer and a broken lock's remains are removed.
-# What it puts back is still verified before it is ever put into effect.
+# a half-made pointer and a broken lock's remains are removed, and so is a work
+# directory no run owns (work_dir_live): --check and the dry runs hold one
+# without the lock, and a check whose directory is taken away fails for nothing
+# (SR-30). What it puts back is still verified before it is ever put into effect.
 store_sweep() {
   local p name tag
   [ "$LOCK_HELD" -eq 1 ] || return 0
@@ -1533,8 +1614,11 @@ store_sweep() {
     fi
     remove_tree "$p"
   done
-  # DEFERRED: AB#1056 (SR-30, R39)
-  for p in "$STORE"/.staging.* "$STORE"/.install-work.* "$STORE"/.lock.stale.* \
+  for p in "$STORE"/.install-work.*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    work_dir_live "$p" || remove_tree "$p"
+  done
+  for p in "$STORE"/.staging.* "$STORE"/.lock.stale.* \
            "$STORE/.current.new" "$STORE/.previous.new" "$STORE/$SWITCH_JOURNAL.new"; do
     [ -e "$p" ] || [ -L "$p" ] || continue
     remove_tree "$p"
@@ -1880,10 +1964,9 @@ release_verify_copy() (
 # repository (origin_ask), and everything after — the commit's tree, the
 # ancestry, the export — is read from there, never from the clone's objects or
 # commit-graph (SR-16, SR-17). Sets REL_COMMIT and REL_TREE.
-REL_UNASKED=0
 release_verify_tag() {
   local tag="$1" commit remote why rc=0
-  REL_COMMIT='' REL_TREE='' REL_UNASKED=0
+  REL_COMMIT='' REL_TREE=''
   case "$tag" in
     .|..|*/*|'~'*)
       bad "'$tag' names a path, not a release — a workspace is never put into effect; roll out a published release tag"
@@ -1904,14 +1987,6 @@ release_verify_tag() {
     return 1
   fi
   release_origin_url || return 1
-  # A dry run before any store exists has nowhere to fetch origin into: the
-  # fresh repository lives only in the store, never in $TMPDIR (SR-23). It does
-  # not ask; the rollout, which creates the store, verifies the tag in full.
-  if [ "$DRY_RUN" -eq 1 ] && [ "$LOCK_HELD" -eq 0 ] && [ -n "$STORE" ] \
-     && [ ! -e "$STORE" ] && [ ! -L "$STORE" ]; then
-    REL_COMMIT="$commit" REL_UNASKED=1
-    return 0
-  fi
   origin_ask "$ORIGIN_URL" "$tag" full || rc=$?
   case "$rc" in
     0) ;;
@@ -2376,7 +2451,7 @@ migrate_from_symlink() {
   local entries_rc=0
   collect_runtime_entries || entries_rc=$?
   if [ "$entries_rc" -ne 0 ]; then
-    bad "cannot enumerate runtime entries — git status failed (exit $entries_rc): $RUNTIME_PROBE_ERR. Refusing to migrate."
+    bad "cannot enumerate runtime entries — $RUNTIME_PROBE_ERR. Refusing to migrate."
     return 1
   fi
 
@@ -3059,7 +3134,9 @@ check_projection() {
     case "$rc" in
       0)
         CHECK_TAG="$REL_TAG"
-        if why="$(release_manifest_problem "$REL_DIR" "$REL_TAG")"; then
+        if [ -z "$RUN_WORK" ]; then
+          : # main has already said why there is no work directory to verify it in
+        elif why="$(release_manifest_problem "$REL_DIR" "$REL_TAG")"; then
           have_release=1
           # Judged below whatever the verification says, but not run until it
           # has passed (SR-33).
@@ -3112,7 +3189,11 @@ check_projection() {
       w="$(in_workspace "$p")" || continue
       bad "$CLAUDE_DIR/$l resolves into a workspace ($w) — the harness in effect must come from the release store, never a git checkout; roll a release out to migrate it"
     done < <(projections)
-    say "  (projection not judged: no release in effect)"
+    if [ -n "$CHECK_TAG" ] && [ -z "$RUN_WORK" ]; then
+      say "  (projection not judged: $CHECK_TAG could not be verified without a work directory in the store)"
+    else
+      say "  (projection not judged: no release in effect)"
+    fi
     check_report
     return
   fi
@@ -3211,7 +3292,7 @@ check_workspace() {
   local purity_rc=0
   collect_runtime_entries || purity_rc=$?
   if [ "$purity_rc" -ne 0 ]; then
-    bad "could not inspect the repo tree for runtime entries — git status failed (exit $purity_rc): $RUNTIME_PROBE_ERR"
+    bad "could not inspect the repo tree for runtime entries — $RUNTIME_PROBE_ERR"
   else
     local rec path entry_status
     for rec in ${RUNTIME_ENTRIES[@]+"${RUNTIME_ENTRIES[@]}"}; do
@@ -3802,9 +3883,8 @@ machine_steps() {
 # of the run (CR-2). Returns 1 when it found anything.
 preflight() {
   local saved="$APPLY" rc=0 log i before="${#failures[@]}"
-  # DEFERRED: AB#1056 (SR-28, R38)
-  if ! log="$(mktemp "${TMPDIR:-/tmp}/install-preflight.XXXXXX")"; then
-    bad "could not create a temp file for the preflight — nothing was changed"
+  if [ -z "$RUN_WORK" ] || ! log="$(mktemp "$RUN_WORK/preflight.XXXXXX")"; then
+    bad "could not create a log for the preflight in the run's work directory in the release store (${RUN_WORK:-there is none}) — nothing was changed"
     return 1
   fi
   APPLY=0 PREFLIGHT=1 PREFLIGHT_WRITES="$saved"
@@ -3848,8 +3928,8 @@ SWITCH_PREV=''
 SWITCH_BEFORE=0
 
 # The links in ~/.claude as they were before the switch, for its undo (R50):
-# LINKS_AT[i] pointed to LINKS_TO[i]; LINKS_WS[i] is the workspace a link that
-# was not install.sh's own resolved into, or empty. LINKS_GAP says why the
+# LINKS_AT[i] pointed to LINKS_TO[i]; LINKS_WS[i] is the workspace that link led
+# into, whatever its text says (link_leads_to), or empty. LINKS_GAP says why the
 # record is not whole. The undo puts back what is recorded; it judges nothing
 # and projects nothing. So neither what was loaded for the later release (its
 # allowlist, its severity) decides about the earlier one's links, nor is
@@ -3877,6 +3957,29 @@ switch_links() {
   return 0
 }
 
+# link_leads_to <absolute path> — the physical path it leads to: every link on
+# the way is followed, a '..' is taken from where the path then is, and what does
+# not exist is kept as spelled — so a dangling link is judged by where it leads
+# once its target appears (R54), and a text that starts inside the store by where
+# it ends (SR-39). Returns 1 for a loop, or a link that cannot be read.
+link_leads_to() {
+  local todo="$1/" out='' c t n=0
+  while [ -n "$todo" ]; do
+    c="${todo%%/*}" todo="${todo#*/}"
+    case "$c" in
+      ''|.) continue ;;
+      ..) out="${out%/*}"; continue ;;
+    esac
+    if [ ! -L "$out/$c" ]; then out="$out/$c"; continue; fi
+    n=$((n + 1))
+    [ "$n" -le 40 ] || return 1
+    t="$(readlink "$out/$c")" || return 1
+    case "$t" in /*) out='' ;; esac
+    todo="$t/$todo"
+  done
+  printf '%s' "${out:-/}"
+}
+
 links_record() {
   local at to was ws
   LINKS_AT=() LINKS_TO=() LINKS_WS=() LINKS_GAP=''
@@ -3890,10 +3993,7 @@ links_record() {
       continue
     fi
     ws=''
-    case "$to" in
-      "$LINK_ROOT"/*) ;;
-      *) if was="$(phys_of "$at")"; then ws="$(in_workspace "$was")" || ws=''; fi ;;
-    esac
+    if was="$(link_leads_to "$at")"; then ws="$(in_workspace "$was")" || ws=''; fi
     LINKS_AT+=("$at") LINKS_TO+=("$to") LINKS_WS+=("$ws")
   done < <(switch_links)
   return 0
@@ -3945,7 +4045,8 @@ links_put_back() {
       continue
     fi
     act "link $(skills_show "$at") → $(skills_show "$to") (as before the switch)"
-    ln -sfn "$to" "$at" || { bad "could not put back the link $(skills_show "$at") → $(skills_show "$to")"; rc=1; }
+    # `--`: the text is whatever the link held, a leading '-' included (SR-40).
+    ln -sfn -- "$to" "$at" || { bad "could not put back the link $(skills_show "$at") → $(skills_show "$to")"; rc=1; }
   done
   return "$rc"
 }
@@ -4061,11 +4162,7 @@ rollout() {
   local tag="$RELEASE_TAG" rc=0 cur='' curdir='' retired='' built why other
   say "== Release $tag =="
   release_verify_tag "$tag" || return 0
-  if [ "$REL_UNASKED" -eq 1 ]; then
-    say "  note: no release store exists yet ($STORE), so this dry run did not ask origin ($(origin_show "$ORIGIN_RECORD")) whether $tag is published, nor judge whether it holds every artifact to project — install.sh fetches from origin only into a work directory inside the store, never into \$TMPDIR; the rollout creates the store and verifies $tag before anything is put into effect"
-  else
-    ok "$tag is published: on origin ($(origin_show "$ORIGIN_URL"), the URL this clone names) at $REL_COMMIT, reachable from its default branch"
-  fi
+  ok "$tag is published: on origin ($(origin_show "$ORIGIN_URL"), the URL this clone names) at $REL_COMMIT, reachable from its default branch"
   release_pointer current || rc=$?
   case "$rc" in
     0) cur="$REL_TAG" curdir="$REL_DIR" ;;
@@ -4103,12 +4200,10 @@ rollout() {
 
   # DEFERRED: AB#1056 (R26)
   if [ "$DRY_RUN" -eq 1 ]; then
-    if [ "$REL_UNASKED" -eq 0 ]; then
-      SRC_LABEL="release $tag"
-      if ! release_tree_targets "$REL_COMMIT"; then
-        say "  a rollout of $tag would be refused — the release in effect is unchanged (${cur:-none})"
-        return 0
-      fi
+    SRC_LABEL="release $tag"
+    if ! release_tree_targets "$REL_COMMIT"; then
+      say "  a rollout of $tag would be refused — the release in effect is unchanged (${cur:-none})"
+      return 0
     fi
     act "export $tag ($REL_COMMIT) into $STORE/releases/$tag"
     act "point $STORE/current at releases/$tag${cur:+ (previous: $cur)}"
@@ -4308,8 +4403,11 @@ main() {
   if [ "$MODE" = check ]; then
     # The check fetches the release in effect from its origin into a fresh
     # repository in a work directory inside the store (run_work, never
-    # $TMPDIR: SR-23); it goes when the check ends, however it ends.
+    # $TMPDIR: SR-23); it goes when the check ends, however it ends. Without
+    # one the check fails and judges no release; it still names what needs no
+    # temp file to be seen (an artifact that resolves into a workspace).
     trap release_cleanup EXIT
+    [ -z "$STORE" ] || work_begin || true
     check_projection
     return $?
   fi
@@ -4318,14 +4416,17 @@ main() {
   # live inside them (an unexpected failure still aborts — and the EXIT trap
   # undoes a switch it interrupted) and this verdict is still reached for an
   # expected one. A run that writes holds the store's lock throughout (R6) and
-  # first finishes or drops a switch a killed run left behind.
+  # first finishes or drops a switch a killed run left behind. Every run has its
+  # work directory in the store, or is refused, before its driver starts.
   if [ "$fail" -eq 0 ]; then
     trap on_exit EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
     if [ "$DRY_RUN" -eq 0 ] && { [ "$MODE" = release ] || [ -d "$STORE" ]; }; then
-      store_prepare && store_lock && store_sweep && journal_recover || true
+      store_prepare && store_lock && work_begin && store_sweep && journal_recover || true
+    else
+      work_begin || true
     fi
   fi
   if [ "$fail" -eq 0 ]; then

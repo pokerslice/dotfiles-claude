@@ -99,15 +99,23 @@ gate.
 
 1. **Land on a clean default branch** — run the `/new-wi` procedure. Dirty tree
    or in-progress merge/rebase ⇒ STOP and ask; never stash or reset unasked.
-   **Landing the repo is not landing the harness.** Where the runtime is
-   projected from this repo (`~/.claude/agents|hooks|boards` and the per-skill
-   links), the hooks, agents, board scripts and skills this drain will run are
-   whatever the tree is checked out at — a stale tree silently drains with
-   retired agents, superseded hooks and already-fixed adapter bugs. Assert both
-   before claiming anything: `git fetch origin && git rev-list --count
-   HEAD..origin/main` is **0**, and `bash scripts/install.sh --check` exits
-   **0**. Either one non-zero is a **systemic** blocker (§3) — re-project and
-   re-check, never drain through it. (Observed 2026-09-24: 24 commits behind,
+   **Landing the repo is not landing the harness.** The hooks, agents, board
+   scripts and skills this drain will run are the **release in effect** from the
+   release store, not this tree: fast-forwarding `main` changes nothing that is
+   in effect, and a stale release silently drains with retired agents,
+   superseded hooks and already-fixed adapter bugs. Assert both before claiming
+   anything: `git fetch origin && git rev-list --count HEAD..origin/main` is
+   **0**, and `bash scripts/install.sh --check` exits **0**. `--check` works
+   inside the store, which no agent session can write, so run it **outside the
+   sandbox**, as the one command allowed to run that way; only a read-only mode
+   may run so, and every mode that writes is the Operator's, in a terminal.
+   Also run `bash scripts/install.sh --check-workspace`, inside the sandbox: it
+   judges this clone's `core.hooksPath` and purity, which `--check` does not, and
+   a non-zero exit blocks the same way. Either one non-zero is a **systemic**
+   blocker (§3) — stop, never drain through it: on drift the agent runs no mode
+   that writes; the Operator runs `bash scripts/install.sh` or `bash
+   scripts/install.sh --release <tag>` in a terminal, then re-check. (Observed
+   2026-09-24, when the runtime was still linked into the clone: 24 commits behind,
    the whole Phase-5/6 agent and skill consolidation absent from the runtime,
    and `permissions.ask` for the merge-to-main `queue.sh integrate` action —
    REQ-382 — missing from the installed settings for two days and ~38 merges,
@@ -124,11 +132,13 @@ gate.
      HEAD..origin/main` is **0**;
    - **runtime currency, in the checkout the runtime is projected FROM** —
      `$HARNESS` (§ Ports), which need not be the repo being drained: `bash
-     "$HARNESS/scripts/install.sh" --check` exits **0**, **and** `git -C
+     "$HARNESS/scripts/install.sh" --check`, outside the sandbox as in step 1,
+     exits **0**, `bash "$HARNESS/scripts/install.sh" --check-workspace`,
+     inside it, exits **0**, **and** `git -C
      "$HARNESS" status --porcelain` is empty with no `MERGE_HEAD` or
-     `rebase-*` in progress. `--check` alone is not enough: it counts only
-     ignored entries, so a modified tracked hook in that checkout runs live
-     unseen. **And** current against `origin/main`, through the same judgment
+     `rebase-*` in progress. `--check` alone is not enough: it judges the
+     release in effect, not that checkout, and `--check-workspace` counts only
+     ignored entries there. **And** current against `origin/main`, through the same judgment
      the merge-to-main gate applies (`hook_runtime_currency`, shared in
      `home/hooks/lib.sh` — never restated here):
      ```sh

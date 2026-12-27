@@ -365,10 +365,11 @@ the capability checks live in the port, not in the vendor command.
 `~/.claude/forge/`, and the drain resolves `scripts/forge/port.sh` in the repo
 first, then `~/.claude/forge/port.sh`. Confirm the runtime rung is actually there
 before relying on it — an unprojected runtime is the usual reason a drain reaches
-for a substitute:
+for a substitute. The first line is an **Operator step, in a terminal**: it works
+inside the release store, which an agent session's sandbox cannot write:
 
 ```bash
-bash scripts/install.sh --check   # in the dotfiles-claude checkout
+bash scripts/install.sh --check   # Operator step: in the dotfiles-claude checkout
 ls ~/.claude/forge/port.sh
 ```
 

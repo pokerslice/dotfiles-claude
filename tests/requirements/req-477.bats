@@ -73,9 +73,12 @@ snapshot() {
   before_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
   before_home="$(snapshot "$FAKE_HOME")"
 
+  # AB#1056: with no release store there is nowhere the run may work, so it is
+  # refused, and it creates neither the store nor anything else
   run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
-  [ "$status" -eq 0 ]
-  grep -qF "dry run — nothing was changed." <<<"$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"the release store $CLAUDE_HARNESS_STORE does not exist"* ]]
+  [ ! -e "$CLAUDE_HARNESS_STORE" ]
   [ ! -e "$FAKE_HOME/.claude" ]
 
   after_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"

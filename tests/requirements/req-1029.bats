@@ -1309,22 +1309,30 @@ sr23_run() {  # <install.sh args...>
   done
   assert_artifacts_from "$REL_B"
   # one a killed check left behind goes with the next locked run's store sweep
+  local dead
+  sh -c 'exit 0' & dead=$!; wait "$dead"
   mkdir -m 700 "$STORE/.install-work.killed"
+  echo "$dead" > "$STORE/.install-work.killed/owner"
   rollout "$REL_B"; [ "$status" -eq 0 ]
   [ ! -e "$STORE/.install-work.killed" ]
 }
 
-# hardening (supporting, proves no scenario): SR-23 — with no store, a dry run makes no repository anywhere
-@test "hardening (supporting, proves no scenario): SR-23 a dry run before any store exists asks origin nowhere, makes no repository under TMPDIR, and says so" {
+# hardening (supporting, proves no scenario): SR-23 — with no store there is nowhere to work, so nothing runs
+@test "hardening (supporting, proves no scenario): SR-23 a dry run, --check, a rollback or a repair before any store exists is refused, naming the missing store, with a non-zero exit" {
   sr23_git
-  sr23_run --dry-run --release "$REL_A"
-  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  grep -qF "no release store exists yet ($STORE), so this dry run did not ask origin ($ORIGIN) whether $REL_A is published" <<<"$output"
-  grep -qF "dry run — nothing was changed." <<<"$output"
-  lacks "$SR23_TMP" "$SR23_LOG"
-  lacks ".install-work." "$SR23_LOG"
-  [ ! -e "$SR23_MARK" ]
-  [ ! -e "$STORE" ]
+  local args
+  for args in "--dry-run --release $REL_A" "--dry-run --rollback" "--dry-run" "--check" "--rollback" ""; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    sr23_run $args
+    [ "$status" -ne 0 ] || { echo "install.sh $args: $output" >&2; return 1; }
+    grep -qF "FAIL: the release store $STORE does not exist" <<<"$output" || { echo "install.sh $args: $output" >&2; return 1; }
+    lacks "nothing was changed." -
+    lacks "ls-remote" "$SR23_LOG"
+    lacks "$SR23_TMP" "$SR23_LOG"
+    [ ! -e "$SR23_MARK" ]
+    [ ! -e "$STORE" ]
+    [ -z "$(ls -A "$SR23_TMP")" ]
+  done
 }
 
 # hardening (supporting, proves no scenario): SR-25 — an origin that cannot be recorded is a named refusal
@@ -1416,11 +1424,12 @@ newer_map() {
 }
 
 # hardening (supporting, proves no scenario): CR-22 — a first rollout has no release to fall back on
-@test "hardening (supporting, proves no scenario): CR-22 a first rollout of a release that lacks a projected artifact puts nothing into effect, and a dry run before any store exists says it did not judge that" {
+@test "hardening (supporting, proves no scenario): CR-22 a first rollout of a release that lacks a projected artifact puts nothing into effect, and a dry run before any store exists is refused" {
   newer_map
   run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
-  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  grep -qF "nor judge whether it holds every artifact to project" <<<"$output"
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: the release store $STORE does not exist" <<<"$output"
+  [ ! -e "$STORE" ]
   rollout "$REL_A"
   [ "$status" -ne 0 ]
   grep -qF "holds no home/rules" <<<"$output"
@@ -1461,8 +1470,8 @@ newer_map() {
 @test "hardening (supporting, proves no scenario): CR-22 --check fails on a projected skill whose link in the release resolves to nothing" {
   run bash -c '
     f="$1"; set --; . "$f"
-    MODE=check APPLY=0 SRC_DIR="$HOME/rel" LINK_ROOT="$HOME/rel" CLAUDE_DIR="$HOME/.claude"
-    mkdir -p "$SRC_DIR/scripts" "$SRC_DIR/home/skills" "$CLAUDE_DIR/skills"
+    MODE=check APPLY=0 SRC_DIR="$HOME/rel" LINK_ROOT="$HOME/rel" CLAUDE_DIR="$HOME/.claude" RUN_WORK="$HOME/work"
+    mkdir -p "$SRC_DIR/scripts" "$SRC_DIR/home/skills" "$CLAUDE_DIR/skills" "$RUN_WORK"
     printf "%s" "{\"schema\":\"skills-allowlist/v1\",\"allow\":[\"gone\"]}" >"$SRC_DIR/scripts/skills-allowlist.json"
     ln -s ../../vendor/gone "$SRC_DIR/home/skills/gone"
     ln -s "$SRC_DIR/home/skills/gone" "$CLAUDE_DIR/skills/gone"
@@ -2028,4 +2037,232 @@ operator_with_agent() {  # <swap|allow|junk> <install.sh args...>
   operator_with_agent junk --rollback
   [ "$status" -eq 0 ] || { echo "the rollback did not complete: $output" >&2; return 1; }
   assert_artifacts_from "$REL_A"
+}
+
+# --- Hardening, AB#1056: a run works only in the store (proves no scenario) ----
+
+# A TMPDIR nothing can be created in, standing in for the one agent sessions can
+# write (a file made there would be theirs to swap), and a jq and a git on PATH
+# that log the TMPDIR each call gets. LOCKED_TMP, TMP_LOG, TMP_PATH.
+locked_tmp() {
+  local bin="$BATS_TEST_TMPDIR/tmp-bin" c
+  mkdir -p "$bin" "$BATS_TEST_TMPDIR/locked-tmp"
+  LOCKED_TMP="$(cd -P "$BATS_TEST_TMPDIR/locked-tmp" && pwd)"
+  chmod 500 "$LOCKED_TMP"
+  TMP_LOG="$BATS_TEST_TMPDIR/child-tmpdir" TMP_PATH="$bin:$PATH"
+  for c in jq git; do
+    printf '#!/bin/bash\nprintf "%%s\\n" "$TMPDIR" >>"%s"\nexec "%s" "$@"\n' "$TMP_LOG" "$(type -P "$c")" > "$bin/$c"
+    chmod +x "$bin/$c"
+  done
+}
+locked_run() {  # <install.sh args...>
+  : >"$TMP_LOG"
+  run env TMPDIR="$LOCKED_TMP" PATH="$TMP_PATH" bash "$WS/scripts/install.sh" --no-mcp "$@"
+}
+# A PATH with what install.sh needs up to its lock, and no perl.
+no_perl_path() {
+  local farm="$BATS_TEST_TMPDIR/no-perl" c p
+  mkdir -p "$farm"
+  for c in bash env jq git sed awk sort cut tr wc find cat head tail grep mktemp rm mkdir ln \
+           readlink stat date id dirname basename xargs printenv uname mv cp chmod ls xcrun; do
+    p="$(type -P "$c")" && ln -s "$p" "$farm/$c"
+  done
+  [ ! -e "$farm/perl" ]
+  printf '%s' "$farm"
+}
+dead_pid() {
+  local p
+  sh -c 'exit 0' & p=$!
+  wait "$p"
+  printf '%s' "$p"
+}
+
+# hardening (supporting, proves no scenario): SR-28 SR-29 R38 — no temp file of a run that touches the store lies outside it
+@test "hardening (supporting, proves no scenario): SR-28 SR-29 R38 a rollout, rollback, repair, --check and every dry run succeed with a TMPDIR nothing can be made in, and hand every child one in the store" {
+  local args
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  locked_tmp
+  for args in "--release $REL_B" "--rollback" "" "--check" "--dry-run --release $REL_B" "--dry-run --rollback" "--dry-run"; do
+    find "$LOCKED_TMP" > "$PARENT/tmp.before"
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    locked_run $args
+    [ "$status" -eq 0 ] || { echo "install.sh $args: $output" >&2; return 1; }
+    find "$LOCKED_TMP" | diff "$PARENT/tmp.before" - || { echo "install.sh $args made a file in TMPDIR" >&2; return 1; }
+    [ -s "$TMP_LOG" ]
+    if grep -vE "^$STORE/\.install-work\.[A-Za-z0-9]+/tmp\$" "$TMP_LOG" >&2; then
+      echo "install.sh $args: a child got that TMPDIR" >&2; return 1
+    fi
+    if compgen -G "$STORE/.install-work.*" >/dev/null; then echo "install.sh $args left a work directory" >&2; return 1; fi
+  done
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): SR-29 — the clone's own check makes no file at all
+@test "hardening (supporting, proves no scenario): SR-29 --check-workspace succeeds with a TMPDIR nothing can be made in and no store, writes nothing in the clone, and still fails when git does" {
+  locked_tmp
+  g -C "$WS" config core.hooksPath scripts/git-hooks
+  # a file git would re-stat, and so an index it would refresh
+  touch -t 200101010000 "$WS/README.md"
+  (cd "$WS/.git" && find . -type f -exec cksum {} + | LC_ALL=C sort) > "$PARENT/git.before"
+  locked_run --check-workspace
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
+  [ -z "$(find "$LOCKED_TMP" -mindepth 1)" ]
+  (cd "$WS/.git" && find . -type f -exec cksum {} + | LC_ALL=C sort) | diff "$PARENT/git.before" -
+  [ ! -e "$STORE" ]
+  # a git status that fails, or dies, is never "nothing found"
+  local how
+  for how in 'echo "status: refused" >&2; exit 3' 'kill -KILL $$'; do
+    printf '#!/bin/bash\nfor a; do [ "$a" != status ] || { printf "?? x\\0"; %s; }; done\nexec "%s" "$@"\n' \
+      "$how" "$(command -v git)" > "${TMP_PATH%%:*}/git"
+    chmod +x "${TMP_PATH%%:*}/git"
+    locked_run --check-workspace
+    [ "$status" -ne 0 ]
+    grep -qF "could not inspect the repo tree for runtime entries — git status failed (exit " <<<"$output" || { echo "$output" >&2; return 1; }
+    lacks "no runtime (git-ignored) entries" -
+  done
+}
+
+# hardening (supporting, proves no scenario): SR-28 — bash writes a here-document to a temp file where it cannot use a pipe
+@test "hardening (supporting, proves no scenario): SR-28 what runs without a work directory, or before it is made, holds no here-document and makes no temp file" {
+  cat > "$PARENT/bodies.sh" <<'SH'
+f="$1"; shift
+fns=("$@"); set --; . "$f"
+for fn in "${fns[@]}"; do declare -f "$fn" || { echo "no function $fn"; exit 1; }; done
+SH
+  run bash "$PARENT/bodies.sh" "$WS/scripts/install.sh" \
+    print_projection projections refuse_source_overrides check_workspace collect_runtime_entries skills_show \
+    check_git_hooks hooks_git hooks_capture hooks_probe git_hooks_dir_is_ours show_hookspath hookspath_origin \
+    hookspath_unverifiable hookspath_has_real_hook store_resolve phys_path workspace_root_of store_secure \
+    store_path_problem owner_of perms mtime store_prepare store_lock pid_alive work_begin \
+    check_projection release_pointer release_name_ok check_tools check_source_settings source_setting_keys \
+    phys_of in_workspace check_report release_cleanup remove_tree store_unlock
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  lacks "mktemp" -
+  lacks "<<" -
+}
+
+# hardening (supporting, proves no scenario): SR-30 R39 — the sweep takes no live run's work directory
+@test "hardening (supporting, proves no scenario): SR-30 R39 a locked run's sweep spares a work directory whose owner lives and removes one whose owner is dead" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  mkdir "$STORE"/.install-work.{live,dead,fresh,old}
+  echo "$$" > "$STORE/.install-work.live/owner"
+  dead_pid > "$STORE/.install-work.dead/owner"
+  # no owner: a run that has not written it yet, unless it is old
+  touch -t 200101010000 "$STORE/.install-work.old"
+  run bash "$WS/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -d "$STORE/.install-work.live" ]
+  [ -d "$STORE/.install-work.fresh" ]
+  [ ! -e "$STORE/.install-work.dead" ]
+  [ ! -e "$STORE/.install-work.old" ]
+}
+
+# hardening (supporting, proves no scenario): CR-15 R27 — whether a lock's holder lives is not asked of a tool that may be missing
+@test "hardening (supporting, proves no scenario): CR-15 R27 a lock held by a live process is not broken when perl is not on PATH, and a dead one's still is" {
+  local farm; farm="$(no_perl_path)"
+  mkdir -p "$STORE/releases" "$STORE/.lock"
+  echo "$$" > "$STORE/.lock/pid"
+  run env PATH="$farm" bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -ne 0 ]
+  grep -qF "another install.sh (pid $$) is changing the release store" <<<"$output" || { echo "$output" >&2; return 1; }
+  [ "$(cat "$STORE/.lock/pid")" = "$$" ]
+  dead_pid > "$STORE/.lock/pid"
+  run env PATH="$farm" bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  grep -qF "broke the lock of an install.sh that is no longer running" <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): R21 — a clone's config runs nothing when its tree is judged
+@test "hardening (supporting, proves no scenario): R21 a filter or fsmonitor in the clone's config, an included file or a submodule's never runs under --check-workspace or a migration, and a filter of the clone's is refused by name" {
+  local ran="$PARENT/RAN" cmd key
+  cmd="touch '$ran'; cat"
+  g -C "$WS" config core.hooksPath scripts/git-hooks
+  echo '* filter=x' > "$WS/.git/info/attributes"
+  stale() { touch -t 200101010000 "$WS/README.md"; }
+  ws_check() { run bash "$WS/scripts/install.sh" --no-mcp --check-workspace; }
+  # control: a filter does run on a git status of this tree
+  g -C "$WS" config filter.x.clean "$cmd"
+  stale; g -C "$WS" status >/dev/null 2>&1
+  [ -e "$ran" ]; rm "$ran"
+  for key in clean process include; do
+    g -C "$WS" config --unset filter.x.clean || true
+    case "$key" in
+      clean) g -C "$WS" config filter.x.clean "$cmd" ;;
+      process) g -C "$WS" config filter.x.process "$cmd" ;;
+      include) g -C "$WS" config --unset filter.x.process
+               g config -f "$WS/.git/more" filter.x.clean "$cmd"; g -C "$WS" config include.path more ;;
+    esac
+    stale; ws_check
+    [ "$status" -ne 0 ]
+    grep -qF "defines filter.x.${key/include/clean}, a command git status could run" <<<"$output" || { echo "$key: $output" >&2; return 1; }
+    [ ! -e "$ran" ] || { echo "$key: the filter ran" >&2; return 1; }
+  done
+  # the migration off a whole-repo ~/.claude link asks the same question
+  rm -rf "$CLAUDE_DIR"; ln -s "$WS" "$CLAUDE_DIR"
+  stale; rollout "$REL_A"
+  [ "$status" -ne 0 ]
+  grep -qF "cannot enumerate runtime entries — this clone's git config (local) defines filter.x.clean" <<<"$output" || { echo "$output" >&2; return 1; }
+  [ ! -e "$ran" ] && [ -L "$CLAUDE_DIR" ]
+  g -C "$WS" config --unset include.path
+  # fsmonitor, and a submodule's own filter: off, so the clone is still judged
+  g -C "$WS" config core.fsmonitor "touch '$ran'; :"
+  git init -q "$WS/sub"
+  echo x > "$WS/sub/f"; g -C "$WS/sub" add f; g -C "$WS/sub" commit -q -m sub
+  g -C "$WS" -c core.fsmonitor=false -c advice.addEmbeddedRepo=false add sub
+  g -C "$WS/sub" config filter.x.clean "$cmd"
+  echo '* filter=x' > "$WS/sub/.git/info/attributes"
+  touch -t 200101010000 "$WS/sub/f"
+  rm -f "$ran"
+  stale; ws_check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ ! -e "$ran" ] || { echo "fsmonitor or the submodule's filter ran" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-39 — a link is judged by where it leads, not by how its text begins
+@test "hardening (supporting, proves no scenario): SR-39 an undone switch does not put back a link that starts in the store and ends in a workspace" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  late_failure_release v9.17.0
+  local out="$STORE/current/../../../../p/ws/home"
+  [ "$out/hooks" -ef "$WS/home/hooks" ]
+  ln -sfn "$out/hooks" "$CLAUDE_DIR/hooks"
+  ln -s "$out/skills/newer-skill" "$CLAUDE_DIR/skills/newer-skill"
+  PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.17.0
+  [ "$status" -ne 0 ]
+  grep -qF "the switch to v9.17.0 was undone — the release in effect is $REL_A again" <<<"$output" || { echo "$output" >&2; return 1; }
+  lacks "with its settings and links" -
+  local at
+  for at in hooks skills/newer-skill; do
+    grep -qF "$CLAUDE_DIR/$at pointed into the workspace $WS before the switch" <<<"$output" || { echo "$at: $output" >&2; return 1; }
+  done
+  [ "$(readlink "$CLAUDE_DIR/hooks")" = "$STORE/current/home/hooks" ]
+  [ ! -L "$CLAUDE_DIR/skills/newer-skill" ]
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): R54 — nor by whether it resolves today
+@test "hardening (supporting, proves no scenario): R54 an undone switch does not put back a dangling link that would lead into a workspace" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  late_failure_release v9.18.0
+  # through a link of the user's own, to a directory the workspace does not have
+  ln -s "$WS/not-yet/made" "$HOME/mine"
+  ln -s "$HOME/mine/newer-skill" "$CLAUDE_DIR/skills/newer-skill"
+  PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.18.0
+  [ "$status" -ne 0 ]
+  grep -qF "the switch to v9.18.0 was undone — the release in effect is $REL_A again" <<<"$output" || { echo "$output" >&2; return 1; }
+  grep -qF "$CLAUDE_DIR/skills/newer-skill pointed into the workspace $WS before the switch" <<<"$output" || { echo "$output" >&2; return 1; }
+  [ ! -L "$CLAUDE_DIR/skills/newer-skill" ]
+}
+
+# hardening (supporting, proves no scenario): SR-40 — a link's text is never an option of ln
+@test "hardening (supporting, proves no scenario): SR-40 an undone switch puts a link whose text starts with '-' back, and writes nothing in the directory it is run from" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  late_failure_release v9.19.0
+  ln -s -- -F "$CLAUDE_DIR/skills/newer-skill"
+  echo mine > "$PARENT/newer-skill"
+  cd "$PARENT"
+  PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.19.0
+  [ "$status" -ne 0 ]
+  [ ! -L "$PARENT/newer-skill" ] && [ "$(cat "$PARENT/newer-skill")" = mine ] || { echo "a file in the current directory was replaced: $output" >&2; return 1; }
+  [ "$(readlink "$CLAUDE_DIR/skills/newer-skill")" = -F ]
+  grep -qF "the switch to v9.19.0 was undone — the release in effect is $REL_A again, with its settings and links" <<<"$output" || { echo "$output" >&2; return 1; }
 }
