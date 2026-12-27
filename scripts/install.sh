@@ -951,7 +951,11 @@ collect_runtime_entries() {
     ++) return 0 ;;
     '/exit '*)
       rc="${end#/exit }" rc="${rc%%:*}"
-      RUNTIME_PROBE_ERR="git ls-files failed (exit $rc): $(show_text "${end#*:}")"
+      if [ "$rc" -eq 142 ]; then
+        RUNTIME_PROBE_ERR="git ls-files was stopped: $(clone_stuck_why)"
+      else
+        RUNTIME_PROBE_ERR="git ls-files failed (exit $rc): $(show_text "${end#*:}")"
+      fi
       ;;
     *) rc=1 RUNTIME_PROBE_ERR="git ls-files was cut off before it reported its exit status" ;;
   esac
@@ -1146,35 +1150,40 @@ REL_GIT_OPTS=(--no-replace-objects --no-pager -c core.hooksPath=/dev/null -c cor
 # release's name, and its origin URL, which is compared with the pinned one and
 # decides nothing. No release content is read from it.
 rel_git() {
-  "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$REPO_DIR" "$@"
+  clone_limited "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$REPO_DIR" "$@"
 }
 
-# clone_limited <command...> — a read of the clone's git config, ended by SIGALRM
-# (status 142) after CLONE_WAIT seconds: every agent session can write that
-# config, and an include of a FIFO in it blocks git for ever (SR-57). perl's
+# clone_limited <command...> — a git call on a clone, ended by SIGALRM (status
+# 142) after CLONE_WAIT seconds, with nothing on its stdin. Every agent session
+# can write the clone's config, and git opens what that names: an include or
+# core.excludesFile that is a FIFO blocks it for ever (SR-57, R72), and an
+# include of /dev/stdin would wait on the Operator's terminal (SR-62). So EVERY
+# git call that reads a clone goes through here, by rel_git, hooks_git or
+# store_resolve; one check before them would leave the time after it. perl's
 # alarm outlives the exec. 127 without perl: nothing is read without the limit.
 CLONE_WAIT=10
 clone_limited() {
-  command -v perl >/dev/null 2>&1 || return 127
+  command -v perl >/dev/null 2>&1 || { echo "perl, which limits how long git may take on a clone, is not on PATH" >&2; return 127; }
   perl -e '$SIG{ALRM} = "DEFAULT"; alarm shift; exec { $ARGV[0] } @ARGV or exit 126' "$CLONE_WAIT" "$@" </dev/null
 }
 
 # clone_git_answers — does git get through this clone's config at all? Asked
-# before the steps that ask git about the clone without a limit of their own.
-# Only "no answer in time" is 1, and it is remembered: any other failure, and a
-# missing perl, are for those steps to report.
+# before the steps that ask git about the clone, so that a config that never
+# answers is named once, not waited for in each of their calls. Those have the
+# limit too: the config can change after this. Only "no answer in time" is 1,
+# and it is remembered: any other failure, and a missing perl, are for those
+# steps to report.
 CLONE_STUCK=0
 clone_git_answers() {
   local rc=0
   [ "$CLONE_STUCK" -eq 0 ] || return 1
-  { clone_limited env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
-      git -C "$REPO_DIR" config --get core.hooksPath >/dev/null || rc=$?; } 2>/dev/null
+  { hooks_git -C "$REPO_DIR" config --get core.hooksPath >/dev/null || rc=$?; } 2>/dev/null
   [ "$rc" -ne 142 ] || CLONE_STUCK=1
   [ "$CLONE_STUCK" -eq 0 ]
 }
-clone_stuck_why() {
-  printf "git did not get through this clone's config (%s) in %s seconds — an include in it may name something that never answers; look at the include.path entries there" \
-    "$(show_text "$REPO_DIR/.git")" "$CLONE_WAIT"
+clone_stuck_why() {  # [checkout]
+  printf "git did not get through this clone's config (%s), or a file it names, in %s seconds — one of them may never answer; look at the include.path, core.excludesFile and core.attributesFile entries there, and for an ignore file that is no regular file" \
+    "$(show_text "${1:-$REPO_DIR}/.git")" "$CLONE_WAIT"
 }
 
 # git on the FRESH repository a release is fetched into (fresh_repo), with no
@@ -1287,8 +1296,9 @@ origin_show() {
 # shows it: with the user name of an ssh or scp-like one, which can decide which
 # repository is meant (user@host:path is relative to that user's home), so the
 # Operator would otherwise confirm what the prompt hides (SR-56). Such a URL is
-# printable ASCII and holds a user name at most, never a password. Everywhere
-# else origin_show prints it.
+# printable ASCII, names the host, user and path that git asks as they are
+# written, and holds a user name at most, never a password. Everywhere else
+# origin_show prints it.
 origin_show_whole() {
   case "$1" in https://*) origin_show "$1" ;; *) show_text "$1" ;; esac
 }
@@ -1337,13 +1347,28 @@ origin_mask() {
 #     local path in a git checkout or led through one (SR-24);
 #   - what could hold a credential, which would be stored: any '@' but the one
 #     after a plain user name (which https may not have either:
-#     origin_drop_userinfo comes first), a query or fragment in an https URL.
+#     origin_drop_userinfo comes first), a query or fragment in an https URL;
+#   - what git, ssh or curl read otherwise than the Operator, who confirms the URL
+#     as it is written (R71, SR-61). git decodes an ssh URL as a whole BEFORE it
+#     looks for the host, takes a bracketed part after any '@' for the host, and
+#     drops what stands before a '~' that is the second character of a path; curl
+#     decodes an https URL's host and skips an empty one. So what comes before the
+#     path has one form, ORIGIN_AUTH_RE, with no '%' in it, and in an ssh URL's
+#     path only ORIGIN_ESCAPES_RE's escapes are taken: of a printable character
+#     that git splits nothing at ('/', ':', '@', '[', ']' and '~' are such) and
+#     that is commonly escaped (a letter, a digit, '-', '.' and '_' are not: an
+#     escaped one only hides a name). An https path is sent as it is written, but
+#     for an escaped '.', which newer versions of curl resolve.
 ORIGIN_HELPER_RE='^[A-Za-z0-9+.-]*::'
 ORIGIN_USER_RE='^[^]@:/?#[]*@'
 ORIGIN_ANY_SCHEME_RE='^[^/:]*://'
-ORIGIN_SCP_RE='^([^]@:/?#[ ]+@)?([^]@:/[ ]+|\[[^]@/[ ]+\]):.'
+ORIGIN_NAME='[A-Za-z0-9_][A-Za-z0-9_.+-]*'
+ORIGIN_HOST='([A-Za-z0-9_][A-Za-z0-9_.-]*|\[[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*\])'
+ORIGIN_AUTH_RE="^($ORIGIN_NAME@)?$ORIGIN_HOST(:([1-9][0-9]{0,4}))?\$"
+ORIGIN_SCP_RE="^($ORIGIN_NAME@)?$ORIGIN_HOST:(.+)\$"
+ORIGIN_ESCAPES_RE='^[^%]*(%(2[0-9A-Ca-c]|3[B-Fb-f]|5[CEce]|60|7[B-Db-d])[^%]*)*$'
 origin_url_problem() (
-  local u="$1" rest="$1" kind=scp why='' p w
+  local u="$1" rest="$1" kind=scp why='' p='' w before
   LC_ALL=C
   if [ "${#u}" -gt "$ORIGIN_MAX" ]; then
     echo "a URL of more than $ORIGIN_MAX characters is not one install.sh asks"
@@ -1387,13 +1412,37 @@ origin_url_problem() (
       fi
     done
   else
+    # before: what comes before the path. A user name is cut off only to look for
+    # a second '@' behind it.
+    if [ "$kind" = scp ]; then before="${u%%:*}"; else before="${rest%%/*}" p="${rest#"${rest%%/*}"}"; fi
     case "$u" in
       https://*) case "$rest" in *[?#]*) why="a query or a fragment is refused: it could hold a token, which is never stored" ;; esac ;;
       *) [[ ! "$rest" =~ $ORIGIN_USER_RE ]] || rest="${rest#"${BASH_REMATCH[0]}"}" ;;
     esac
-    case "$rest" in *@*) why="an '@' after anything but a plain user name is refused: what comes before it could be a password, which is never stored (write an '@' in a URL's path as %40)" ;; esac
-    if [ -z "$why" ] && [ "$kind" = scp ] && [[ ! "$u" =~ $ORIGIN_SCP_RE ]]; then
-      why="it is neither a URL, nor user@host:path, nor an absolute path"
+    if [ -n "$why" ]; then :
+    elif [[ "$before" = *%* ]]; then
+      why="a '%' in the user name or the host is refused: it can stand for a character that makes it another host, or hide a password"
+    elif [[ "$rest" = *@* ]]; then
+      why="an '@' after anything but a plain user name is refused: what comes before it could be a password, which is never stored"
+      case "$u" in https://*) why="$why (write an '@' in the path as %40)" ;; esac
+    elif [ "$kind" = scp ]; then
+      if [[ ! "$u" =~ $ORIGIN_SCP_RE ]]; then
+        why="it is neither a URL, nor user@host:path, nor an absolute path (the host is a plain name, or an IPv6 address in brackets; a port needs an ssh:// URL)"
+      else
+        case "${BASH_REMATCH[3]}" in [!/]'~'*) why="a '~' as the second character of the path is refused: git leaves out the first one" ;; esac
+      fi
+    elif [[ ! "$before" =~ $ORIGIN_AUTH_RE ]] || [ "${BASH_REMATCH[4]:-1}" -gt 65535 ]; then
+      why="what comes before its path is not a plain [user@]host[:port]: a host is a name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+    else
+      case "$u" in
+        https://*) case "$p" in *%2[Ee]*) why="an escaped '.' (%2E) in the path is refused: write the '.' itself, so that the path is asked as it is shown" ;; esac ;;
+        *)
+          if [ -z "$p" ]; then why="it names no path on the host"
+          elif [[ ! "$p" =~ $ORIGIN_ESCAPES_RE ]]; then
+            why="an escape in its path is refused: git decodes an ssh URL before it asks it, so only a character that means nothing there may be escaped, a space (%20) for one, and never an '@', a '/', a ':', a letter, a digit or a byte that is not printable ASCII"
+          fi
+          ;;
+      esac
     fi
   fi
   [ -n "$why" ] || exit 0
@@ -1553,7 +1602,7 @@ release_origin_url() {
 clone_origin_other() {
   local u rc=0 mine theirs note=''
   ! runs_from_release || return 1
-  { u="$(clone_limited "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$REPO_DIR" config --get remote.origin.url)" || rc=$?; } 2>/dev/null
+  { u="$(rel_git config --get remote.origin.url)" || rc=$?; } 2>/dev/null
   case "$rc" in
     0) [ -n "$u" ] || return 1 ;;
     1) return 1 ;;
@@ -1604,7 +1653,7 @@ origin_pin_write() {
 # prompt and no boundary: a program can hold a terminal too. What keeps an agent
 # session out is that its sandbox cannot write the store. Nothing is created
 # before the answer; an unusable pin is replaced like any other.
-# DEFERRED: AB#1134 (CR-44, CR-48, CR-49, R66, R67, R70)
+# DEFERRED: AB#1134 (CR-44, CR-48, CR-49, R66, R67, R70, R73)
 set_origin() {
   local new="$SET_ORIGIN_URL" old='' was=none rc=0 why other ans='' shared
   # An http(s) URL's user-info goes before anything is judged, shown or stored.
@@ -1739,8 +1788,9 @@ origin_ask() {
 # tag names cannot be taken at its word.
 release_clone_problem() {
   local common r rc=0
-  if ! common="$(rel_git rev-parse --git-common-dir 2>/dev/null)" \
-     || ! common="$(cd "$REPO_DIR" && cd "$common" 2>/dev/null && pwd)"; then
+  common="$(rel_git rev-parse --git-common-dir 2>/dev/null)" || rc=$?
+  [ "$rc" -ne 142 ] || { echo "could not be judged: $(clone_stuck_why)"; return 1; }
+  if [ "$rc" -ne 0 ] || ! common="$(cd "$REPO_DIR" && cd "$common" 2>/dev/null && pwd)"; then
     echo "is not a git repository install.sh can read"
     return 1
   fi
@@ -1748,7 +1798,9 @@ release_clone_problem() {
     echo "has a grafts file ($(show_text "$common/info/grafts")), which rewrites commit ancestry"
     return 1
   fi
-  if ! r="$(rel_git for-each-ref --count=1 --format='%(refname)' refs/replace/ 2>/dev/null)"; then
+  r="$(rel_git for-each-ref --count=1 --format='%(refname)' refs/replace/ 2>/dev/null)" || rc=$?
+  [ "$rc" -ne 142 ] || { echo "could not be asked for its refs: $(clone_stuck_why)"; return 1; }
+  if [ "$rc" -ne 0 ]; then
     echo "could not list its refs"
     return 1
   fi
@@ -1774,6 +1826,7 @@ release_clone_problem() {
       return 1
       ;;
     1) return 0 ;;
+    142) echo "could not be asked whether it is a partial clone: $(clone_stuck_why)"; return 1 ;;
   esac
   echo "could not be asked whether it is a partial clone (git config exited $rc)"
   return 1
@@ -1898,7 +1951,7 @@ own_store() {
 # Which store: the one CLAUDE_HARNESS_STORE names; without it, the one the copy
 # this script runs from lies in (own_store), and for a clone's the default.
 store_resolve() {
-  local s claude_phys ws rel self_ws='' self_is='the workspace install.sh runs from'
+  local s claude_phys ws rel tracked why rc=0 self_ws='' self_is='the workspace install.sh runs from'
   s="${CLAUDE_HARNESS_STORE:-}"
   if [ -z "$s" ]; then
     if own_store; then s="$OWN_STORE"; else s="$HOME/.claude-harness"; fi
@@ -1959,8 +2012,23 @@ store_resolve() {
       STORE='' STORE_PHYS=''
       return 1
     fi
-    if [ "$ws" = / ] || ! "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$ws" check-ignore -q --no-index -- "$rel/" >/dev/null 2>&1 \
-       || [ -n "$("${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$ws" ls-files -- "$rel" 2>/dev/null | head -n 1)" ]; then
+    # That checkout's config is no more to be waited for than the clone's own.
+    tracked=''
+    if [ "$ws" != / ]; then
+      clone_limited "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$ws" check-ignore -q --no-index -- "$rel/" >/dev/null 2>&1 || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        tracked="$(clone_limited "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$ws" ls-files -- "$rel" 2>/dev/null)" || rc=$?
+        [ "$rc" -eq 142 ] || rc=0
+      fi
+    fi
+    if [ "$rc" -eq 142 ] || [ "$rc" -eq 127 ]; then
+      why="$(clone_stuck_why "$ws")"
+      [ "$rc" -eq 142 ] || why="perl, which limits how long that may take, or git is not on PATH"
+      bad "the release store $s is inside a git checkout ($ws), and whether that ignores it could not be asked: $why"
+      STORE='' STORE_PHYS=''
+      return 1
+    fi
+    if [ "$ws" = / ] || [ "$rc" -ne 0 ] || [ -n "$tracked" ]; then
       bad "the release store $s is inside a git checkout ($ws) that does not ignore it — a workspace can never hold the harness in effect; choose a store outside every checkout ($STORE_ENV), or have that checkout ignore it (e.g. '/$rel/' in $ws/.gitignore)"
       STORE='' STORE_PHYS=''
       return 1
@@ -2562,11 +2630,19 @@ release_verify_tag() {
       return 1
       ;;
   esac
+  if ! command -v perl >/dev/null 2>&1; then
+    bad "perl is not on PATH — it limits how long git may take on this clone, and exports a release; nothing was changed"
+    return 1
+  fi
   if ! clone_git_answers; then
     bad "the clone's tag $(skills_show "$tag") cannot be read: $(clone_stuck_why)"
     return 1
   fi
-  if ! release_name_ok "$tag" || ! rel_git check-ref-format "refs/tags/$tag" >/dev/null 2>&1; then
+  release_name_ok "$tag" && rel_git check-ref-format "refs/tags/$tag" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 142 ]; then
+    bad "the clone's tag $(skills_show "$tag") cannot be read: $(clone_stuck_why)"
+    return 1
+  elif [ "$rc" -ne 0 ]; then
     bad "'$tag' is not a release tag this installer can store (letters, digits, '.', '_', '+', '-'; at most 128)"
     return 1
   fi
@@ -2579,7 +2655,11 @@ release_verify_tag() {
     bad "$(show_text "$REPO_DIR") $why — refused: a release's content is read from this clone, and nothing in it may substitute what a commit holds. Remove it, or roll out from a clean clone"
     return 1
   fi
-  if ! commit="$(rel_git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; then
+  commit="$(rel_git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 142 ]; then
+    bad "the clone's tag $(skills_show "$tag") cannot be read: $(clone_stuck_why)"
+    return 1
+  elif [ "$rc" -ne 0 ]; then
     bad "'$tag' is not a published release: $(show_text "$REPO_DIR") has no tag of that name (a branch, a commit or a workspace is never rolled out)"
     return 1
   fi
@@ -4190,20 +4270,28 @@ GIT_HOOKS_DIR="scripts/git-hooks"
 # GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n/VALUE_n, GIT_CONFIG_GLOBAL/
 # SYSTEM) still reaches git — deliberately, since the environment may pass
 # needed settings such as safe.directory that way. hooks_probe instead refuses
-# a core.hooksPath that comes from there (HOOKS_RC 4).
+# a core.hooksPath that comes from there (HOOKS_RC 4). Each call has
+# clone_limited's limit (142), and none is made once one of them ran into it.
 hooks_git() {
+  [ "$CLONE_STUCK" -eq 0 ] || return 142
   (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
-    git "$@"
+    clone_limited git "$@"
   )
 }
 
 # Runs `hooks_git "$@"` and sets HOOKS_OUT to its stdout minus exactly ONE
 # trailing newline (git's record terminator); the `x` sentinel keeps any
 # newline that belongs to the value itself. Returns git's failure as 1 with
-# HOOKS_OUT empty.
+# HOOKS_OUT empty; "no answer in time" is remembered in CLONE_STUCK.
 hooks_capture() {
-  HOOKS_OUT="$(hooks_git "$@" 2>/dev/null && printf x)" || { HOOKS_OUT=""; return 1; }
+  local rc=0
+  HOOKS_OUT="$(hooks_git "$@" 2>/dev/null && printf x)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" -ne 142 ] || CLONE_STUCK=1
+    HOOKS_OUT=""
+    return 1
+  fi
   HOOKS_OUT="${HOOKS_OUT%x}"
   HOOKS_OUT="${HOOKS_OUT%$'\n'}"
 }
@@ -4324,7 +4412,11 @@ hooks_probe() {
 # rc 2 and 4: say why nothing was judged. (rc 3 is reported once, by the
 # "pre-commit is missing or not executable" line that follows.)
 hookspath_unverifiable() {
-  if [ "$HOOKS_RC" -eq 4 ]; then
+  if [ "$CLONE_STUCK" -ne 0 ]; then
+    bad "core.hooksPath was neither judged nor changed: $(clone_stuck_why)"
+  elif ! command -v perl >/dev/null 2>&1; then
+    bad "core.hooksPath was neither judged nor changed: perl, which limits how long git may take on a clone, is not on PATH"
+  elif [ "$HOOKS_RC" -eq 4 ]; then
     bad "core.hooksPath is $HOOKS_SHOWN, supplied by this run's environment (scope '$HOOKS_SCOPE': git -c, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n/VALUE_n, or GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM) — not what a plain commit here uses, so install.sh neither judges nor writes it; re-run without it"
   else
     bad "core.hooksPath: could not ask git which hooks directory it searches (no resolvable work tree/git dir for $(show_text "$REPO_DIR"), or a git older than 2.31 without 'rev-parse --path-format'; this is $(git --version 2>/dev/null || echo 'no git')) — treating the wiring as NOT ours"
@@ -4344,11 +4436,19 @@ set_hookspath_canonical() {
   # DEFERRED: AB#1073 (SR-52)
   local why rc=0
   why="$(hooks_git -C "$REPO_DIR" config --local core.hooksPath "$GIT_HOOKS_DIR" 2>&1)" || rc=$?
+  [ "$rc" -ne 142 ] || {
+    bad "core.hooksPath=$GIT_HOOKS_DIR was not written to .git/config: $(clone_stuck_why)"
+    return 0
+  }
   [ "$rc" -eq 0 ] || {
     bad "could not write core.hooksPath=$GIT_HOOKS_DIR to .git/config (git config exited $rc: $(show_text "$why"); e.g. .git/config holds several core.hooksPath values, which git will not replace with one) — resolve by hand, then re-run"
     return 0
   }
   hooks_probe
+  [ "$CLONE_STUCK" -eq 0 ] || {
+    bad "set core.hooksPath=$GIT_HOOKS_DIR in .git/config, but which hooks directory git searches now was not judged: $(clone_stuck_why)"
+    return 0
+  }
   [ "$HOOKS_RC" -eq 0 ] || bad "set core.hooksPath=$GIT_HOOKS_DIR in .git/config, but git still looks for $(show_hookspath "$HOOKS_DIR/pre-commit"), not $GIT_HOOKS_DIR/pre-commit (effective core.hooksPath from $(hookspath_origin)); resolve by hand, then re-run"
 }
 

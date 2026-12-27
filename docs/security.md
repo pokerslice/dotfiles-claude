@@ -971,12 +971,25 @@ before the first rollout. The pin is one URL in the release store
   git runs a program from `PATH`; a relative path, a leading `~`, a `file://`
   URL, a local path in a git checkout or led through one, and any byte outside
   printable ASCII. No password is stored: an https URL's user-info is dropped,
-  and a password in an ssh URL is refused.
-- An include in the clone's config of something that never answers (a FIFO) does
-  not hang a rollback, a repair or `--set-origin`: git is given ten seconds to
-  read that config, and then the origin the clone names goes uncompared and its
-  git wiring unjudged, by name. (A config changed just after that read can still
-  hold up the wiring step, which comes when the release step is done.)
+  and a password in an ssh URL, percent-encoded or not, is refused.
+- The host, the user and the path that `--set-origin` shows are the ones asked.
+  git decodes an ssh URL before it looks for the host, and curl an https URL's
+  host, so what comes before the path must be a plain `[user@]host[:port]` with
+  no `%` in it, brackets only around an IPv6 address. In an ssh URL's path only
+  the escape of a character that means nothing there (a space, `%20`) is taken,
+  never one of an `@`, a `/`, a `:`, a letter, a digit, a control character or a
+  byte outside ASCII. `host:x~y`, of which git asks `~y`, is refused. (What a
+  server answers with, a redirect of an https origin included, and what the
+  Operator's own ssh and git config make of a host are not covered.)
+- What the clone's config names cannot hang a run: an include, an exclude file or
+  an ignore file that never answers (a FIFO), or one that is the terminal
+  (`/dev/stdin`). Every git call on the clone, and on a checkout the store lies
+  in, has nothing on its stdin and is stopped after ten seconds. A rollback or a
+  repair then still does its release step, and says that the clone's origin was
+  not compared or its git wiring not judged or not written; a rollout is refused
+  at whichever of its reads of the clone's tag is stopped. A store in a checkout
+  that cannot be asked whether it ignores it is refused by every mode that uses
+  the store.
 
 Limits of what ships:
 

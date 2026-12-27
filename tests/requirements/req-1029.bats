@@ -2301,14 +2301,21 @@ SH
 }
 
 # filtered_clone — every file of the clone goes through the filter x, which
-# leaves $RAN when it runs; stale makes git compare a tracked file again.
+# leaves $RAN when it runs. stale [file] makes git compare a tracked file again:
+# each call gives it a date it has not had. With one date for all, git, which
+# compares whole seconds, sees no change when the last refresh of its index and
+# the next call fall in one second, and nothing is compared (CI-2).
 filtered_clone() {
   RAN="$PARENT/RAN" FILTER="touch '$PARENT/RAN'; cat"
   g -C "$WS" config core.hooksPath scripts/git-hooks
   echo '* filter=x' > "$WS/.git/info/attributes"
   cp "$WS/.git/config" "$PARENT/config.clean"
 }
-stale() { touch -t 200101010000 "$WS/README.md"; }
+STALE_CALLS=0
+stale() {
+  STALE_CALLS=$((STALE_CALLS + 1))
+  touch -t "$(printf '20010101%02d%02d' $((STALE_CALLS / 60)) $((STALE_CALLS % 60)))" "$WS/${1:-README.md}"
+}
 ran_once() { [ -e "$RAN" ] && mv "$RAN" "$PARENT/ran.before"; }
 ws_check() { run bash "$WS/scripts/install.sh" --no-mcp --check-workspace; }
 judged_unfiltered() {  # <label>
@@ -2353,7 +2360,7 @@ utf8_locale() { locale -a 2>/dev/null | grep -iE '^(en_US|C)\.utf-?8$' | head -n
   g -C "$WS" -c core.fsmonitor=false -c advice.addEmbeddedRepo=false add sub
   g -C "$WS/sub" config filter.x.clean "$FILTER"
   echo '* filter=x' > "$WS/sub/.git/info/attributes"
-  touch -t 200101010000 "$WS/sub/f"
+  stale sub/f
   mv "$RAN" "$PARENT/ran.before" 2>/dev/null || true
   stale; ws_check
   judged_unfiltered "fsmonitor or a submodule's filter"
@@ -4185,6 +4192,290 @@ random_secret() { printf 's%s' "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"; 
     says "FAIL: " && says "git did not get through this clone's config"
   done
   assert_artifacts_from "$REL_A"
+}
+
+# ssh_recorder — a GIT_SSH_COMMAND that connects to nothing and writes what git
+# gave it to $SSH_ASKED: "[user@]host|port|path".
+ssh_recorder() {
+  mkdir -p "$PARENT/stub"
+  export SSH_ASKED="$PARENT/asked" SSH_STUB="$PARENT/stub/ssh"
+  cat > "$SSH_STUB" <<'SH'
+#!/bin/bash
+port=
+while :; do case "$1" in -o) shift 2 ;; -p) port="$2"; shift 2 ;; *) break ;; esac; done
+[ "$#" -eq 2 ] || { echo "unexpected: $*" >> "$SSH_ASKED"; exit 1; }
+path="${2#git-upload-pack \'}"
+printf '%s|%s|%s\n' "$1" "$port" "${path%\'}" >> "$SSH_ASKED"
+exit 1
+SH
+  chmod +x "$SSH_STUB"
+}
+# as_read <url> — the same three as anyone reads them in an ssh or scp-like URL:
+# the host ends at the first '/' of a URL and at the ':' of user@host:path, an
+# escape is one character, and /~user is that user's home.
+as_read() {
+  local u="$1" who port='' path
+  case "$u" in
+    *://*)
+      u="${u#*://}" who="${u%%/*}" path="/${u#*/}"
+      if [[ "$who" =~ :([0-9]+)$ ]]; then port="${BASH_REMATCH[1]}" who="${who%:*}"; fi
+      path="$(printf '%b' "${path//%/\\x}")"
+      ;;
+    *]:*) who="${u%%]:*}]" path="${u#*]:}" ;;
+    *) who="${u%%:*}" path="${u#*:}" ;;
+  esac
+  case "$path" in '/~'*) path="${path#/}" ;; esac
+  printf '%s|%s|%s\n' "$(tr -d '[]' <<<"$who")" "$port" "$path"
+}
+
+# hardening (supporting, proves no scenario): R71 SR-61 — the Operator confirms what is asked
+@test "hardening (supporting, proves no scenario): R71 SR-61 the host, user, port and path that ssh is given for every ssh and scp-like form --set-origin accepts are the ones it shows" {
+  local u shown accepted=0
+  ssh_recorder
+  # the first 24 are taken; of the rest, which git reads otherwise than they are
+  # written, whatever is taken would have to be asked as shown
+  for u in ssh://git@h.invalid/org/repo.git ssh://h.invalid/org/repo.git ssh://git@h.invalid:22/x.git ssh://h.invalid:65535/x \
+           git+ssh://git@h.invalid/x.git ssh+git://git@h.invalid:7/x.git 'ssh://git@[fd00::10]/x.git' 'ssh://[fd00::10]:2222/x.git' \
+           'ssh://[::ffff:192.0.2.1]/x' ssh://h.invalid/~me/x.git 'ssh://git@h.invalid/v3/org/My%20Project/a%26b/x' 'ssh://git@h.invalid/a%2540b/c%23d?e#f' \
+           'ssh://git@h.invalid/a[b]:c' ssh://first.last+x@my_host-1.h.invalid./x \
+           git@h.invalid:org/repo.git h.invalid:x alias:/srv/x.git git@h.invalid:~me/x.git git@h.invalid:/~me/x.git 'git@h.invalid:v3/org/My%20Project/x' \
+           'git@h.invalid:My Project/x~1' git@h.invalid:22/x '[fd00::10]:x.git' 'git@[fd00::10]:/x.git' \
+           'git@h.invalid:a~evil/x' 'ssh://git%40evil.invalid%2Fx@github.invalid/org/repo.git' 'ssh://git@github.invalid/org%40[evil.invalid]/repo.git' \
+           'ssh://git@[evil.invalid]github.invalid/org/repo.git' 'ssh://git%3Apassw0rd@github.invalid/o/harness.git' 'ssh://git@[fd00:22]/x' 'git@[h.invalid:22]:x'; do
+    run bash "$WS/scripts/install.sh" --dry-run --set-origin "$u"
+    if [ "$status" -ne 0 ]; then
+      [ "$accepted" -ge 24 ] || { echo "$u: $output" >&2; return 1; }
+      continue
+    fi
+    accepted=$((accepted + 1))
+    shown="$(sed -n 's/^  to be pinned: //p' <<<"$output")"
+    [ "$shown" = "$u" ] || { echo "$u is shown as $shown" >&2; return 1; }
+    pin "$u"
+    : > "$SSH_ASKED"
+    GIT_SSH_COMMAND="$SSH_STUB" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+    [ "$status" -eq 1 ]
+    [ "$(as_read "$shown")" = "$(cat "$SSH_ASKED")" ] || { echo "shown as $shown, asked as $(cat "$SSH_ASKED")" >&2; return 1; }
+    # and what a rollout prints hides the user name, and what follows a '?', alone
+    case "$u" in
+      *://*@*) shown="${u%%://*}://***@${u#*@}" ;;
+      *@*) shown="***@${u#*@}" ;;
+    esac
+    says "could not ask origin (${shown%%\?*}"
+    rm -rf "$STORE"
+  done
+}
+
+# hardening (supporting, proves no scenario): R71 SR-61 — and what would be asked otherwise is refused
+@test "hardening (supporting, proves no scenario): R71 SR-61 a URL whose host, user or path git, ssh or curl reads otherwise than it is written is refused, by --set-origin and as a pin, and a password in it is not printed" {
+  local S u; S="$(random_secret)"
+  ssh_recorder
+  # controls: git asks another host than the one such a URL reads as, sends a
+  # password written with %3A, and drops the start of a path
+  for u in 'ssh://git%40evil.invalid%2Fx@github.invalid/org/repo.git=>git@evil.invalid||/x@github.invalid/org/repo.git' \
+           'ssh://git@github.invalid/org%40[evil.invalid]/repo.git=>git@github.invalid/org@evil.invalid||/repo.git' \
+           'ssh://git@[evil.invalid]github.invalid/org/repo.git=>git@evil.invalid||/org/repo.git' \
+           "ssh://git%3A$S@github.invalid/x=>git:$S@github.invalid||/x" 'git@h.invalid:a~evil/x=>git@h.invalid||~evil/x'; do
+    : > "$SSH_ASKED"
+    GIT_SSH_COMMAND="$SSH_STUB" git ls-remote "${u%%=>*}" >/dev/null 2>&1 || true
+    [ "$(cat "$SSH_ASKED")" = "${u##*=>}" ] || { echo "$u: git gave ssh $(cat "$SSH_ASKED")" >&2; return 1; }
+  done
+  : > "$SSH_ASKED"
+  local pc="a '%' in the user name or the host is refused" form="not a plain [user@]host[:port]" esc="an escape in its path is refused" scp="neither a URL, nor user@host:path"
+  for u in "ssh://git%40evil.invalid%2Fx@github.invalid/org/repo.git=>$pc" "ssh://git%40evil.invalid%2F@github.invalid/o/harness.git=>$pc" \
+           "ssh://git%40shared.invalid%2Fhome%2Fmallory%2F@github.invalid/x=>$pc" "ssh://git%3A$S@github.invalid/o/harness.git=>$pc" "ssh://u%3a$S@h.invalid/x=>$pc" \
+           "git+ssh://git%40evil.invalid%2F@h.invalid/x=>$pc" "ssh+git://git%40evil.invalid%2F@h.invalid/x=>$pc" "ssh://h.invalid%3A22/x=>$pc" "git%3A$S@h.invalid:x=>$pc" \
+           "ssh://git@github.invalid/org%40[evil.invalid]/repo.git=>$esc" "ssh://git@h.invalid/%7Emallory/x=>$esc" "ssh://git@h.invalid/a%2Fb=>$esc" "ssh://git@h.invalid/a%2fb=>$esc" \
+           "ssh://git@h.invalid/a%3Ab=>$esc" "ssh://git@h.invalid/a%5Bb%5D=>$esc" "ssh://git@h.invalid/a/%2e%2E/b=>$esc" "ssh://git@h.invalid/%65vil/x=>$esc" "ssh://git@h.invalid/a%0Ab=>$esc" \
+           "ssh://git@h.invalid/a%1b[2J=>$esc" "ssh://git@h.invalid/a%7F=>$esc" "ssh://git@h.invalid/a%00b=>$esc" "ssh://git@h.invalid/%C3%A9=>$esc" "ssh://git@h.invalid/a%zz=>$esc" "ssh://git@h.invalid/a%2=>$esc" \
+           "ssh://git@[evil.invalid]github.invalid/org/repo.git=>$form" "ssh://git@[fd00::10]github.invalid/x=>$form" "ssh://[evil.invalid]/x=>$form" "ssh://git@[fd00:22]/x=>$form" "ssh://git@h.invalid?x/y=>$form" \
+           "ssh://git@h.invalid:99999/x=>$form" "ssh://git@h.invalid:22:33/x=>$form" "ssh://git@h.invalid:/x=>$form" "ssh://@h.invalid/x=>$form" "ssh://git@-oX/x=>$form" "ssh:///h.invalid/x=>$form" \
+           "ssh://git@h.invalid=>it names no path" "ssh://git@h.invalid/a@[evil.invalid]/x=>an '@' after anything but a plain user name" "git@h.invalid:x@[evil.invalid]:y=>an '@' after anything but a plain user name" \
+           "git@h.invalid:a~evil/x=>a '~' as the second character of the path" "git@[h.invalid:22]:x=>$scp" "git@[evil.invalid]h.invalid:x=>$scp" "@h.invalid:x=>$scp" \
+           "https://%65vil.invalid/x=>$pc" "https:///evil.invalid/x=>$form" "https://github.invalid\\.evil.invalid/x=>$form" "https://h.invalid:99999/x=>$form" "https://h.invalid/good/%2e%2E/evil/x=>an escaped '.'"; do
+    run bash "$WS/scripts/install.sh" --set-origin "${u%%=>*}" </dev/null
+    [ "$status" -eq 1 ] || { echo "$u: $output" >&2; return 1; }
+    says "is not one install.sh asks: " && says "${u##*=>}" || { echo "$u" >&2; return 1; }
+    lacks "$S" - || { echo "$u: $output" >&2; return 1; }
+    [ ! -e "$STORE" ]
+  done
+  # %40 is advised where it is taken, and nowhere else
+  for u in ssh://git@h.invalid/me@corp/x git@h.invalid:me@corp/x https://h.invalid/me@corp/x; do
+    run bash "$WS/scripts/install.sh" --set-origin "$u" </dev/null
+    [ "$status" -eq 1 ]
+    case "$u" in https:*) says "as %40)" ;; *) lacks "%40" - ;; esac
+  done
+  run bash "$WS/scripts/install.sh" --dry-run --set-origin 'https://h.invalid/~me%40corp/a%20b/%C3%A9.git'
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # one that an earlier installer pinned is not asked either
+  pin 'ssh://git%40evil.invalid%2Fx@github.invalid/org/repo.git'
+  GIT_SSH_COMMAND="$SSH_STUB" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -eq 1 ]
+  says "bash scripts/install.sh --set-origin <url>"
+  [ ! -s "$SSH_ASKED" ] || { echo "ssh was run: $(cat "$SSH_ASKED")" >&2; return 1; }
+}
+
+# two_releases — release B over A, with a clone whose git wiring is not set yet
+# ($PARENT/config.clean), a FIFO nothing writes to, and a short limit on git.
+two_releases() {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$WS/.git/config" "$PARENT/config.set"
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  g -C "$WS" config --unset core.hooksPath
+  cp "$WS/.git/config" "$PARENT/config.clean"
+  mkfifo "$PARENT/fifo"
+  perl -pi -e 's/^CLONE_WAIT=10$/CLONE_WAIT=2/' "$WS/scripts/install.sh"
+}
+
+# hardening (supporting, proves no scenario): SR-62 — no git call reads the Operator's terminal
+@test "hardening (supporting, proves no scenario): SR-62 with an include of /dev/stdin in the clone's config and a stdin that stays open and silent, every mode that reads the clone comes to its normal end" {
+  local args
+  two_releases
+  mkfifo "$PARENT/silent"
+  exec 9<>"$PARENT/silent"
+  printf '[include]\n\tpath = /dev/stdin\n' >> "$PARENT/config.clean"
+  cp "$PARENT/config.clean" "$WS/.git/config"
+  # control: git waits on such a stdin
+  within 2 git -C "$WS" config --get core.hooksPath <&9
+  [ "$status" -eq 137 ]
+  # a rollback, a repair, a rollout: each writes the git wiring as well
+  for args in "--no-mcp --rollback" "--no-mcp" "--no-mcp --release $REL_B" "--check-workspace" "--dry-run --set-origin $ORIGIN"; do
+    [ "$args" = --check-workspace ] || cp "$PARENT/config.clean" "$WS/.git/config"
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    within 40 bash "$WS/scripts/install.sh" $args <&9
+    [ "$status" -eq 0 ] || { echo "install.sh $args: status $status: $output" >&2; return 1; }
+    case "$args" in
+      *--rollback|--no-mcp) assert_artifacts_from "$REL_A" ;;
+      *) assert_artifacts_from "$REL_B" ;;
+    esac
+    case "$args" in --no-mcp*) [ "$(g config -f "$WS/.git/config" core.hooksPath)" = scripts/git-hooks ] ;; esac
+  done
+  exec 9>&-
+}
+
+# hardening (supporting, proves no scenario): R72 — nor is there a wait for a file the config names, or an ignore file
+@test "hardening (supporting, proves no scenario): R72 a FIFO that core.excludesFile or core.attributesFile names, or that is an ignore file, hangs neither --check-workspace, a rollback, a repair, a migration nor the check of a store in a checkout" {
+  local how farm
+  two_releases
+  for how in excludesFile info/exclude .gitignore attributesFile; do
+    cp "$PARENT/config.set" "$WS/.git/config"
+    rm -rf "$WS/.git/info/exclude" "$WS/deep"
+    case "$how" in
+      excludesFile|attributesFile) g -C "$WS" config "core.$how" "$PARENT/fifo" ;;
+      info/exclude) mkfifo "$WS/.git/info/exclude" ;;
+      .gitignore) mkdir "$WS/deep"; : > "$WS/deep/f"; mkfifo "$WS/deep/.gitignore" ;;
+    esac
+    within 40 bash "$WS/scripts/install.sh" --check-workspace </dev/null
+    # what it could not ask is named; the wiring, which it could, is judged
+    says "ok:   core.hooksPath is scripts/git-hooks" || { echo "$how: status $status" >&2; return 1; }
+    lacks "Alarm clock" -
+    if [ "$how" = attributesFile ]; then [ "$status" -eq 0 ]; continue; fi
+    [ "$status" -eq 1 ]
+    says "FAIL: could not inspect the repo tree for runtime entries — git ls-files was stopped: git did not get through this clone's config" || { echo "$how" >&2; return 1; }
+  done
+  rm -rf "$WS/deep"
+  cp "$PARENT/config.set" "$WS/.git/config"
+  # without perl there is no limit, so nothing is asked, by name
+  farm="$(no_perl_path)"
+  within 40 env PATH="$farm" bash "$WS/scripts/install.sh" --check-workspace </dev/null
+  [ "$status" -eq 1 ]
+  says "core.hooksPath was neither judged nor changed: perl, which limits how long git may take on a clone, is not on PATH"
+  g -C "$WS" config core.excludesFile "$PARENT/fifo"
+  within 40 bash "$WS/scripts/install.sh" --no-mcp --rollback </dev/null
+  [ "$status" -eq 0 ] || { echo "a rollback: status $status: $output" >&2; return 1; }
+  within 40 bash "$WS/scripts/install.sh" --no-mcp </dev/null
+  [ "$status" -eq 0 ] || { echo "a repair: status $status: $output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  # the store in another checkout, whose config an agent can write too
+  git init -q "$HOME"
+  echo '/.claude-harness/' > "$HOME/.gitignore"
+  within 40 bash "$WS/scripts/install.sh" --check </dev/null
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  g -C "$HOME" config core.excludesFile "$PARENT/fifo"
+  within 40 bash "$WS/scripts/install.sh" --check </dev/null
+  [ "$status" -eq 1 ] || { echo "a store in a checkout: status $status: $output" >&2; return 1; }
+  says "and whether that ignores it could not be asked: git did not get through this clone's config ($HOME/.git)"
+  rm -rf "$HOME/.git"
+  # the migration off a whole-repo ~/.claude link moves nothing it could not list
+  mv "$CLAUDE_DIR" "$PARENT/was-claude"; ln -s "$WS" "$CLAUDE_DIR"
+  within 40 bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B" </dev/null
+  [ "$status" -eq 1 ] || { echo "a migration: status $status: $output" >&2; return 1; }
+  says "cannot enumerate runtime entries — git ls-files was stopped: git did not get through this clone's config"
+  [ -L "$CLAUDE_DIR" ]
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+}
+
+# turning_git <last words of a git call> — a git on $TURNED that answers the
+# first call ending in them, and then leaves an include of the FIFO in the
+# clone's config: the agent's best timing.
+turning_git() {
+  local real; real="$(type -P git)"
+  TURNED="$PARENT/turned"
+  rm -rf "$TURNED"; mkdir "$TURNED"
+  cp "$PARENT/config.clean" "$WS/.git/config"
+  cat > "$TURNED/git" <<SH
+#!/bin/bash
+case "\$*" in *"$1")
+  if [ ! -e "$TURNED/done" ]; then
+    "$real" "\$@"; rc=\$?
+    : > "$TURNED/done"
+    printf '[include]\n\tpath = %s\n' "$PARENT/fifo" >> "$WS/.git/config"
+    exit "\$rc"
+  fi ;;
+esac
+exec "$real" "\$@"
+SH
+  chmod +x "$TURNED/git"
+}
+
+# hardening (supporting, proves no scenario): SR-62 R72 — a config that changes after the first timed read
+@test "hardening (supporting, proves no scenario): SR-62 R72 a clone's config that stops answering between two git calls of a run hangs none of them: a rollback and a repair do their release step and name the one not done, a rollout changes nothing" {
+  local timed="config --get core.hooksPath"
+  two_releases
+  turning_git "$timed"
+  PATH="$TURNED:$PATH" within 40 bash "$WS/scripts/install.sh" --no-mcp --rollback </dev/null
+  [ "$status" -eq 1 ] || { echo "a rollback: status $status: $output" >&2; return 1; }
+  [ -e "$TURNED/done" ]
+  says "FAIL: core.hooksPath was neither judged nor changed: git did not get through this clone's config"
+  says "The rollback step itself reported no problem"
+  lacks "Alarm clock" -
+  assert_artifacts_from "$REL_A"
+  [ ! -e "$STORE/.lock" ]
+  # a repair: at the read before the wiring is written, and at the write itself
+  rm "$CLAUDE_DIR/hooks"
+  turning_git "rev-parse --absolute-git-dir"
+  PATH="$TURNED:$PATH" within 40 bash "$WS/scripts/install.sh" --no-mcp </dev/null
+  [ "$status" -eq 1 ] || { echo "a repair: status $status: $output" >&2; return 1; }
+  says "FAIL: core.hooksPath was neither judged nor changed: "
+  assert_artifacts_from "$REL_A"
+  turning_git "rev-parse --git-path hooks"
+  PATH="$TURNED:$PATH" within 40 bash "$WS/scripts/install.sh" --no-mcp </dev/null
+  [ "$status" -eq 1 ] || { echo "a repair: status $status: $output" >&2; return 1; }
+  says "FAIL: core.hooksPath=scripts/git-hooks was not written to .git/config: git did not get through this clone's config"
+  [ -z "$(g config -f "$WS/.git/config" core.hooksPath)" ]
+  [ ! -e "$WS/.git/config.lock" ]
+  # and at the look at what the write did
+  turning_git "config --local core.hooksPath scripts/git-hooks"
+  PATH="$TURNED:$PATH" within 40 bash "$WS/scripts/install.sh" --no-mcp </dev/null
+  [ "$status" -eq 1 ] || { echo "a repair: status $status: $output" >&2; return 1; }
+  says "FAIL: set core.hooksPath=scripts/git-hooks in .git/config, but which hooks directory git searches now was not judged: "
+  assert_artifacts_from "$REL_A"
+  # a rollout, at each of its reads of the tag
+  local at
+  for at in "$timed" "check-ref-format refs/tags/$REL_B" "rev-parse --git-common-dir" "refs/replace/" 'partialclonefilter)$'; do
+    turning_git "$at"
+    PATH="$TURNED:$PATH" within 40 bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B" </dev/null
+    [ "$status" -eq 1 ] || { echo "$at: status $status: $output" >&2; return 1; }
+    [ -e "$TURNED/done" ] || { echo "$at: not reached" >&2; return 1; }
+    says "git did not get through this clone's config" || { echo "$at" >&2; return 1; }
+    [ ! -e "$STORE/.lock" ]
+  done
+  assert_artifacts_from "$REL_A"
+  # and the workspace check
+  turning_git "$timed"
+  PATH="$TURNED:$PATH" within 40 bash "$WS/scripts/install.sh" --check-workspace </dev/null
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  says "FAIL: could not inspect the repo tree for runtime entries — git ls-files was stopped"
+  says "FAIL: core.hooksPath was neither judged nor changed: "
 }
 
 # hardening (supporting, proves no scenario): SR-58 — a local origin others can replace is confirmed with that in view

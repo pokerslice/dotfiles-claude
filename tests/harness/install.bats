@@ -806,16 +806,22 @@ assert_hookspath_value_is_ours() {
   # an older git (< 2.31) does not reject --path-format: rev-parse echoes the
   # unknown flag back and exits 0. That is "git could not answer" (2), not a
   # path to compare — and never a silent fallback to a string compare.
-  # shellcheck disable=SC2329,SC2317  # invoked indirectly, by name, via install.sh
-  git() {
-    case " $* " in
-      *" rev-parse --path-format=absolute "*) printf '%s\n' '--path-format=absolute' 'scripts/git-hooks'; return 0 ;;
-    esac
-    command git "$@"
-  }
+  # It is a git on PATH, not a shell function: install.sh runs git under a time
+  # limit, through perl, which sees no function (SR-62).
+  local old_git="$SCRATCH_PARENT/old-git" path="$PATH"
+  mkdir "$old_git"
+  cat > "$old_git/git" <<SH
+#!/bin/sh
+case " \$* " in
+  *" rev-parse --path-format=absolute "*) printf '%s\n' '--path-format=absolute' 'scripts/git-hooks'; exit 0 ;;
+esac
+exec "$(type -P git)" "\$@"
+SH
+  chmod +x "$old_git/git"
+  PATH="$old_git:$path"
   run git_hooks_dir_is_ours
   [ "$status" -eq 2 ]
-  unset -f git
+  PATH="$path"
 
   # rev-parse failing outright (not a repo) is also 2
   REPO_DIR="$FAKE_HOME"
