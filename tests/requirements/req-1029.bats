@@ -1904,10 +1904,12 @@ agent_watches() {
   AGENT_SEEN="$BATS_TEST_TMPDIR/agent-saw"
   AGENT_PATH="$bin:$PATH"
   AGENT_MKTEMP="$(command -v mktemp)" AGENT_JQ="$(command -v jq)"
+  AGENT_CALLS="$BATS_TEST_TMPDIR/agent-calls"
   : >"$AGENT_SEEN"
   cat >"$bin/mktemp" <<'SH'
 #!/bin/bash
 out="$("$AGENT_MKTEMP" "$@")" || exit
+printf '%s\n' "$out" >>"${AGENT_CALLS:-/dev/null}"
 case "$out" in
   "$AGENT_STORE"/*|"$AGENT_CLAUDE"/*) ;;
   *)
@@ -1941,10 +1943,17 @@ SH
 operator_with_agent() {  # <swap|allow|junk> <install.sh args...>
   local does="$1"
   shift
+  : >"$AGENT_CALLS"
   run env TMPDIR="$AGENT_TMP" PATH="$AGENT_PATH" AGENT_DOES="$does" AGENT_SEEN="$AGENT_SEEN" \
+    AGENT_CALLS="$AGENT_CALLS" \
     AGENT_STORE="$STORE" AGENT_CLAUDE="$CLAUDE_DIR" AGENT_VICTIM="${AGENT_VICTIM:-/dev/null}" \
     AGENT_MKTEMP="$AGENT_MKTEMP" AGENT_JQ="$AGENT_JQ" \
     bash "$WS/scripts/install.sh" --no-mcp "$@"
+  # control: the run's temporary files are made through the Agent's stand-in, so
+  # seeing none outside the store means none was made there, not that it was
+  # bypassed. (--check-workspace makes no temporary file at all.)
+  [ "$*" = --check-workspace ] || [ -s "$AGENT_CALLS" ] \
+    || { echo "install.sh $*: no mktemp call reached the Agent's stand-in: $output" >&2; return 1; }
 }
 
 # @verifies REQ-1030
@@ -2265,4 +2274,119 @@ SH
   [ ! -L "$PARENT/newer-skill" ] && [ "$(cat "$PARENT/newer-skill")" = mine ] || { echo "a file in the current directory was replaced: $output" >&2; return 1; }
   [ "$(readlink "$CLAUDE_DIR/skills/newer-skill")" = -F ]
   grep -qF "the switch to v9.19.0 was undone — the release in effect is $REL_A again, with its settings and links" <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# Source the workspace's install.sh and run <script> on its functions, for the
+# states no run can be made to reach on cue.
+in_installer() {  # <script> [args...]
+  local script="$1"
+  shift
+  run perl -e 'alarm 60; exec @ARGV' bash -c 'f="$1" s="$2"; shift 2; a=("$@"); set --; . "$f"; set -- ${a[@]+"${a[@]}"}; eval "$s"' \
+    _ "$WS/scripts/install.sh" "$script" "$@"
+}
+
+# hardening (supporting, proves no scenario): AB#1056 — a run whose work directory cannot be made or set up does nothing
+@test "hardening (supporting, proves no scenario): SR-28 a run whose work directory cannot be made or set up is refused, leaves no work directory or lock, and keeps the release in effect" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  shim "$PARENT/no-mktemp" mktemp last '*/.install-work.XXXXXX'
+  shim "$PARENT/no-mkdir" mkdir last '*/.install-work.*/tmp'
+  local how why
+  for how in no-mktemp no-mkdir; do
+    case "$how" in
+      no-mktemp) why="FAIL: mktemp could not create a work directory in the release store $STORE" ;;
+      no-mkdir) why="in the release store could not be set up" ;;
+    esac
+    PATH="$PARENT/$how:$PATH" rollout "$REL_B"
+    [ "$status" -ne 0 ] || { echo "$how: $output" >&2; return 1; }
+    grep -qF "$why" <<<"$output" || { echo "$how: $output" >&2; return 1; }
+    lacks "is published" -
+    PATH="$PARENT/$how:$PATH" check
+    [ "$status" -ne 0 ]
+    grep -qF "$why" <<<"$output" || { echo "$how: $output" >&2; return 1; }
+    grep -qF "(projection not judged: $REL_A could not be verified without a work directory in the store)" <<<"$output" || { echo "$how: $output" >&2; return 1; }
+    if compgen -G "$STORE/.install-work.*" >/dev/null; then echo "$how left a work directory" >&2; return 1; fi
+    [ ! -e "$STORE/.lock" ]
+  done
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): SR-30 — the owners the sweep cannot read, and a link where a directory belongs
+@test "hardening (supporting, proves no scenario): SR-30 the sweep judges a work directory with an unreadable owner by its age, and removes a symlink in a work directory's place without touching what it leads to" {
+  mkdir -p "$STORE"/.install-work.{junk-new,junk-old} "$PARENT/outside"
+  echo 12x > "$STORE/.install-work.junk-new/owner"
+  echo 12x > "$STORE/.install-work.junk-old/owner"
+  touch -t 200101010000 "$STORE/.install-work.junk-old"
+  echo "$$" > "$PARENT/outside/owner"
+  ln -s "$PARENT/outside" "$STORE/.install-work.link"
+  in_installer 'STORE="$1" LOCK_HELD=1; store_sweep' "$STORE"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -d "$STORE/.install-work.junk-new" ]
+  [ ! -e "$STORE/.install-work.junk-old" ]
+  [ ! -L "$STORE/.install-work.link" ]
+  [ "$(cat "$PARENT/outside/owner")" = "$$" ]
+}
+
+# hardening (supporting, proves no scenario): R27 — a process this user may not signal is alive
+@test "hardening (supporting, proves no scenario): R27 a process that may not be signalled counts as alive, so its lock and work directory are left" {
+  local dead; dead="$(dead_pid)"
+  # pid 1 is another user's: kill -0 answers "Operation not permitted"
+  in_installer 'pid_alive 1 || { echo "pid 1 read as dead"; exit 1; }; if pid_alive "$1"; then echo "a dead pid read as alive"; exit 1; fi' "$dead"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): R54 — how a link is followed, apart from any rollout
+@test "hardening (supporting, proves no scenario): R54 a chain of relative links to what does not exist yet is followed to its end, '..' is taken from where a link leads, and a loop is given up on" {
+  local r="$PARENT/l"
+  mkdir -p "$r/a/b/deep" "$r/ws"
+  ln -s ../ws/not-there "$r/a/first"
+  ln -s ../../first "$r/a/b/deep/second"
+  ln -s a/b/deep "$r/into"
+  ln -s two "$r/one"; ln -s one "$r/two"
+  in_installer 'link_leads_to "$1/a/b/deep/second/skill"; echo; link_leads_to "$1/into/../x"; echo
+                if link_leads_to "$1/one"; then echo " <- a loop led somewhere"; exit 1; fi' "$r"
+  [ "$status" -eq 0 ] || { echo "status $status: $output" >&2; return 1; }
+  [ "$output" = "$r/ws/not-there/skill
+$r/a/b/x" ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-29 — only git's own last record says how git ended
+@test "hardening (supporting, proves no scenario): SR-29 output cut off before git's exit status is a failed probe, even when the last record read is a renamed file whose old name reads like a zero status" {
+  echo x > "$WS/exit 0:x"
+  g -C "$WS" add -A; g -C "$WS" commit -q -m odd-name
+  g -C "$WS" mv "exit 0:x" renamed
+  local probe='rc=0; collect_runtime_entries || rc=$?
+    echo "rc=$rc n=${#RUNTIME_ENTRIES[@]} err=$RUNTIME_PROBE_ERR"
+    for e in ${RUNTIME_ENTRIES[@]+"${RUNTIME_ENTRIES[@]}"}; do echo "<$e>"; done'
+  # control: whole output, the rename is one entry and its old name none
+  in_installer "$probe"
+  [ "$output" = "rc=0 n=1 err=
+<R  renamed>" ] || { echo "$output" >&2; return 1; }
+  # the same output without its last record
+  in_installer 'printf() { case "$1" in "exit "*) return 0 ;; esac; builtin printf "$@"; }; '"$probe"
+  [ "$output" = "rc=1 n=0 err=git status was cut off before it reported its exit status" ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): R21 — whose config the filter refusal reads
+@test "hardening (supporting, proves no scenario): R21 a filter in the operator's global config is not the clone's, one in its worktree config is refused, and a config that cannot be read is a failed check" {
+  g -C "$WS" config core.hooksPath scripts/git-hooks
+  ws_check() { run bash "$WS/scripts/install.sh" --no-mcp --check-workspace; }
+  # as git-lfs writes it
+  printf '[filter "lfs"]\n\tclean = git-lfs clean -- %%f\n\tprocess = git-lfs filter-process\n' > "$PARENT/gitconfig"
+  GIT_CONFIG_GLOBAL="$PARENT/gitconfig" ws_check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
+  g -C "$WS" config extensions.worktreeConfig true
+  g -C "$WS" config --worktree filter.w.clean cat
+  ws_check
+  [ "$status" -ne 0 ]
+  grep -qF "this clone's git config (worktree) defines filter.w.clean" <<<"$output" || { echo "$output" >&2; return 1; }
+  g -C "$WS" config --worktree --unset filter.w.clean
+  mkdir -p "$PARENT/old-git"
+  printf '#!/bin/bash\nfor a; do [ "$a" != --show-scope ] || { echo "unknown option" >&2; exit 129; }; done\nexec "%s" "$@"\n' \
+    "$(command -v git)" > "$PARENT/old-git/git"
+  chmod +x "$PARENT/old-git/git"
+  PATH="$PARENT/old-git:$PATH" ws_check
+  [ "$status" -ne 0 ]
+  grep -qF "git config failed (exit 129): unknown option" <<<"$output" || { echo "$output" >&2; return 1; }
+  lacks "no runtime (git-ignored) entries" -
 }
