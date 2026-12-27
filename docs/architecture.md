@@ -31,8 +31,12 @@ store, and the reachability, the tree and every file are read from there, never
 from the clone's object store (a clone with a replace ref, a grafts file or a
 promisor remote is refused outright).
 The tree is exported as stored (no filter or attribute applies), sealed
-read-only, and `~/.claude` is pointed at a release store outside every
-checkout and outside `~/.claude`.
+read-only, and `~/.claude` is pointed at a release store outside `~/.claude`,
+outside the clone `install.sh` runs from and outside every other checkout that
+does not ignore it (`store_resolve`). The release's own copy of `install.sh` runs
+from no clone, whatever checkout lies around the store (`runs_from_release`): it
+judges the store as a clone's copy does, refuses one inside any clone of the
+harness, and refuses `--release` and `--check-workspace`, which need a clone.
 
 Every run that reads or writes the store, `--check` and every dry run included,
 makes all its temp files in that work directory, never in the `$TMPDIR` it was
@@ -106,9 +110,9 @@ from every clone; a rollback, a repair and a re-rollout of the same tag
 require the same. `install.sh` executes nothing from a store copy that failed
 that verification or was not verified in the run: `--check` takes the top
 governance rung instead of asking the copy's own resolver, and undoing a switch
-asks it nothing. No origin URL is printed with its
-user-info. What describes a clone (its `core.hooksPath`,
-runtime leftovers in its tree) is `install.sh --check-workspace`'s, which needs
+asks it nothing. An origin URL, and git's words about it, are printed without
+user-info and as printable ASCII (`origin_show`, `origin_err`). What describes
+a clone (its `core.hooksPath`, runtime leftovers in its tree) is `install.sh --check-workspace`'s, which needs
 no store and creates no file, and runs no filter whatever the git config says: it
 asks git only for untracked and ignored files (`collect_runtime_entries`), never
 for a comparison of tracked ones. An agent session runs `--check` from the release
@@ -116,7 +120,8 @@ in effect's own sealed copy, outside its sandbox, and `--check-workspace` from t
 harness clone, inside it: a clone's `install.sh` is a file agents write (a rule in
 the skills, not a check). No flag,
 environment variable or setting puts a workspace into effect, `--check` fails
-on any installed artifact that resolves into a git checkout, and the edit gate
+on any installed artifact that resolves outside the store into a git checkout,
+and the edit gate
 and the rendered settings refuse every edit into the store. A change is
 exercised by running its tests from its workspace, and reaches sessions only
 by being released and rolled out.
@@ -127,9 +132,8 @@ they fail closed — a governed merge is refused — until AB#1041 teaches them 
 release layout. `--check` callers no longer get the clone checks
 (`--check-workspace` has them), the origin a release is verified against is
 whatever URL the clone's config names at rollout (no pinned origin or signed
-tag yet), and
-the installer that runs is the invoking clone's, not the verified release's
-own (all AB#1056).
+tag yet: AB#1072), and the installer that runs is the invoking clone's, not the
+verified release's own (AB#1073).
 
 ## The loop
 

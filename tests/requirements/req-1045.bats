@@ -190,7 +190,7 @@ assert_release_in_effect() {
   local before; before="$(effect_fingerprint)"
   printf '\nunreleased_probe() { echo workspace-code; }\n' >> "$WS/home/hooks/lib.sh"
   g -C "$WS" add -A; g -C "$WS" commit -q -m "unreleased change"
-  # DEFERRED: AB#1056 (R31)
+  # DEFERRED: AB#1134 (R31)
   # the change's tests run from the workspace and see the workspace's code ...
   run bash -c "source '$WS/home/hooks/lib.sh' >/dev/null 2>&1; unreleased_probe"
   [ "$status" -eq 0 ]

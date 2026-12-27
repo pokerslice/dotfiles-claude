@@ -874,7 +874,7 @@ gate_write() {  # <hook> <path> [env args...]
 }
 
 # hardening (supporting, proves no scenario): SR-17 — reachability is walked in origin's commits, not the clone's
-# DEFERRED: AB#1056 (R37)
+# DEFERRED: AB#1134 (R37)
 @test "hardening (supporting, proves no scenario): SR-17 reachability is judged from the commits fetched from origin, not from the clone's object store" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   # origin's default branch moves on from a clone this workspace never fetched
@@ -2709,4 +2709,178 @@ clean_output() {
   clean_output "a rollout"
   grep -F "warn: ignoring '" <<<"$output" | grep -qF "[2J" || { echo "$output" >&2; return 1; }
   grep -qF "migrate $CLAUDE_DIR/agents off the workspace " <<<"$output" || { echo "$output" >&2; return 1; }
+}
+
+# --- Hardening, AB#1056 review round 2 (supporting, proves no scenario) --------
+
+# sealed <install.sh args...> — the release's own copy, run by its name in the
+# store ($CLAUDE_HARNESS_STORE, when a test names one), from an unrelated directory.
+sealed() {
+  mkdir -p "$PARENT/unrelated"
+  run bash -c 'cd "$1" && shift && exec bash "$@"' _ "$PARENT/unrelated" \
+    "${CLAUDE_HARNESS_STORE:-$STORE}/current/scripts/install.sh" "$@"
+}
+says() {  # <fixed string>
+  grep -qF -- "$1" <<<"$output" || { echo "not said: $1: $output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): R7 SR-46 — a checkout around the store is not the workspace the store's own copy runs from
+@test "hardening (supporting, proves no scenario): R7 SR-46 in a home that is a checkout ignoring the store, the --check command the skills name passes, and still fails on a changed release" {
+  g -C "$HOME" init -q
+  printf '/.claude-harness/\n' > "$HOME/.gitignore"
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  local cmd hook="$STORE/releases/$REL_A/home/hooks/release-marker"
+  cmd="$(skill_text drain | grep -oE 'bash [^ `]*/install\.sh"? --check([^-]|$)' | head -n 1 | tr -d '`')"
+  [ -n "$cmd" ]
+  mkdir "$PARENT/elsewhere"; cd "$PARENT/elsewhere"
+  run env -u CLAUDE_HARNESS_STORE bash -c "$cmd"
+  [ "$status" -eq 0 ] || { echo "$cmd: $output" >&2; return 1; }
+  grep -qxF "check passed — release in effect: $REL_A." <<<"$output"
+  says "note: the release store $STORE is inside the git checkout $HOME, which ignores it"
+  # by its name in releases/ too, and a repair from there
+  run bash "$STORE/releases/$REL_A/scripts/install.sh" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  sealed --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  chmod u+w "$hook"; echo changed > "$hook"; chmod a-w "$hook"
+  run env -u CLAUDE_HARNESS_STORE bash -c "$cmd"
+  [ "$status" -ne 0 ]
+  says "has home/hooks/release-marker whose content is not what its manifest records"
+}
+
+# hardening (supporting, proves no scenario): R7 SR-46 — what stays refused, whichever copy is asked
+@test "hardening (supporting, proves no scenario): R7 SR-46 a store in a checkout that does not ignore it, or in a clone of the harness, is refused by the clone's installer and by the store's own copy" {
+  # a home that stops ignoring the store
+  g -C "$HOME" init -q
+  printf '/.claude-harness/\n' > "$HOME/.gitignore"
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  : > "$HOME/.gitignore"
+  check
+  [ "$status" -ne 0 ]
+  says "the release store $STORE is inside a git checkout ($HOME) that does not ignore it"
+  sealed --check
+  [ "$status" -ne 0 ]
+  says "the release store $STORE is inside a git checkout ($HOME) that does not ignore it"
+  rm -rf "$HOME/.git"
+  # a store in the clone, which ignores it: another clone could put one there
+  local other="$PARENT/other"
+  git clone -q "$WS" "$other"; g -C "$other" remote set-url origin "$ORIGIN"
+  export CLAUDE_HARNESS_STORE="$WS/store"
+  echo /store/ >> "$WS/.git/info/exclude"
+  run bash "$other/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  check
+  [ "$status" -ne 0 ]
+  says "the release store $WS/store is inside a git checkout ($WS), the workspace install.sh runs from"
+  sealed --check
+  [ "$status" -ne 0 ]
+  says "the release store $WS/store is inside a git checkout ($WS), a clone of the harness"
+  # and one it does not ignore
+  : > "$WS/.git/info/exclude"
+  check
+  [ "$status" -ne 0 ]
+  says "the release store $WS/store is inside a git checkout ($WS)"
+  sealed --check
+  [ "$status" -ne 0 ]
+  says "the release store $WS/store is inside a git checkout ($WS)"
+}
+
+# hardening (supporting, proves no scenario): R7 SR-46 — nor does the store's copy take the checkout around it for the clone it was run from
+@test "hardening (supporting, proves no scenario): R7 SR-46 the store's own copy neither rolls out from the home checkout around it nor judges that as its clone" {
+  g -C "$HOME" init -q
+  printf '/.claude-harness/\n' > "$HOME/.gitignore"
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # a home checkout that names an origin and the release's tag
+  g -C "$HOME" remote add origin "$ORIGIN"
+  g -C "$HOME" fetch -q origin "refs/tags/$REL_B:refs/tags/$REL_B"
+  local args
+  for args in "--release $REL_B" "--dry-run --release $REL_B"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    sealed --no-mcp $args
+    [ "$status" -ne 0 ] || { echo "$args: $output" >&2; return 1; }
+    says "is a release's own copy, not a clone of the harness"
+    assert_artifacts_from "$REL_A"
+  done
+  sealed --check-workspace
+  [ "$status" -ne 0 ]
+  says "is a release's own copy, not a clone of the harness"
+  lacks "runtime entries still inside" -
+  lacks "core.hooksPath" -
+  # and it does not call itself a workspace
+  sealed --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  lacks "workspace: " -
+  says "installer: "
+}
+
+# plain_origin <label> — no byte of the planted controls reached the terminal,
+# nor the credential $S.
+plain_origin() {
+  local b
+  for b in $'\x9b' $'\xe2\x80\xae' $'\033'; do
+    if LC_ALL=C grep -qF -- "$b" <<<"$output"; then echo "$1: a raw control was printed: $(LC_ALL=C cat -v <<<"$output")" >&2; return 1; fi
+  done
+  lacks "$S" - || { echo "$1" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-47 — an origin URL, and git's words about it, are printed as printable ASCII, and still without user-info
+@test "hardening (supporting, proves no scenario): SR-47 an origin URL holding a C1 control or a bidi override is never printed raw, in the C locale or a UTF-8 one, and its credentials stay masked" {
+  local S utf8 loc u c1=$'\xc2\x9b' raw=$'\x9b' rlo=$'\xe2\x80\xae'
+  # made at run time: this file is part of every release's copy
+  S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  utf8="$(utf8_locale)"
+  [ -n "$utf8" ] || skip "no UTF-8 locale"
+  cat > "$PARENT/show.sh" <<'SH'
+f="$1" u="$2" err="$3"; set --; . "$f"
+echo "show=$(origin_show "$u")"
+echo "refused=$(origin_url_problem "$u")"
+RUN_WORK="$err"
+echo "err=$(origin_err "$u")"
+SH
+  mkdir -p "$PARENT/err"
+  for loc in C "$utf8"; do
+    for u in "https://h.invalid/x${c1}[2J" "https://h.invalid/x${raw}[2J" "https://h.invalid/x${rlo}y" "-h.invalid$rlo" \
+             "https://u:$S@h.invalid/x$rlo" "https://u:$S$c1@h.invalid/x" "https://u:$S$raw@h.invalid/x" "$S$rlo@h.invalid:x$c1" \
+             "https://u:$S a@h.invalid/x$rlo" "https://u:$S$rlo a@h.invalid/x" "https://u:$S'$raw a@h.invalid/x$c1" "ext::https://u:$S $rlo@h.invalid/x"; do
+      printf "fatal: '%s' does not appear to be a git repository\nfatal: unable to access '%s/': no\n" "$u" "$u" > "$PARENT/err/origin.err"
+      run env LC_ALL="$loc" bash "$PARENT/show.sh" "$WS/scripts/install.sh" "$u" "$PARENT/err"
+      [ "$status" -eq 0 ]
+      plain_origin "$loc, $(printf %q "$u")"
+      grep -qE '^show=.*h\.invalid' <<<"$output" || { echo "the host is hidden: $output" >&2; return 1; }
+      grep -qE '^err=.*h\.invalid.*h\.invalid' <<<"$output" || { echo "git's words are hidden: $output" >&2; return 1; }
+    done
+  done
+  # end to end: git is given, and the manifest records, the URL as it is
+  local odd="$PARENT/ori$rlo$c1.git"
+  mv "$ORIGIN" "$odd"
+  g -C "$WS" remote set-url origin "$odd"
+  for loc in C "$utf8"; do
+    # accepted or refused (a locale may call these control characters)
+    run env LC_ALL="$loc" bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
+    plain_origin "$loc, a dry run without a store"
+    says "$PARENT/ori?????.git"
+  done
+  run env LC_ALL=C bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  plain_origin "a rollout"
+  says "on origin ($PARENT/ori?????.git, the URL this clone names)"
+  [ "$(jq -r '.origin' "$STORE/releases/$REL_A/.release.json")" = "$odd" ]
+  run env LC_ALL=C bash "$WS/scripts/install.sh" --no-mcp --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  plain_origin "--check"
+  says "origin ($PARENT/ori?????.git, recorded at rollout)"
+  mv "$odd" "$ORIGIN"
+  for loc in C "$utf8"; do
+    run env LC_ALL="$loc" bash "$WS/scripts/install.sh" --no-mcp --check
+    [ "$status" -ne 0 ]
+    plain_origin "$loc, --check with the origin gone"
+    says "$PARENT/ori?????.git"
+  done
+  # a relative path that does not resolve
+  g -C "$WS" remote set-url origin "../none$rlo/origin.git"
+  run env LC_ALL=C bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -ne 0 ]
+  plain_origin "a relative path"
+  says "origin URL ../none???/origin.git is a relative path"
 }
