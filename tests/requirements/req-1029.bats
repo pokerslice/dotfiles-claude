@@ -1876,3 +1876,156 @@ two_paths() { printf '{"tool_name":"%s","tool_input":{"%s":"%s","%s":"%s"}}' "$@
     lacks "from a clone at that release" -
   done
 }
+
+# --- The Agent's reach while the Operator works (AB#1056, spec pass) -----------
+# An agent session cannot write into the release store, but it can write into the
+# shared temporary locations of the machine while the Operator rolls out, rolls
+# back or checks. These tests stand in for an agent polling there: every
+# temporary file the Operator's run makes OUTSIDE the release store and
+# ~/.claude is one the Agent sees and can act on. A run that makes none there
+# gives the Agent nothing to act on.
+#   AGENT_DOES=swap   replace the file, as it is made, by a link to AGENT_VICTIM
+#   AGENT_DOES=allow  add 'planted-skill' to any skills allowlist it finds there
+#   AGENT_DOES=junk   overwrite what the file holds
+# allow and junk act between install.sh's steps (whenever it next runs jq).
+agent_watches() {
+  local bin="$BATS_TEST_TMPDIR/agent-bin"
+  mkdir -p "$bin" "$BATS_TEST_TMPDIR/shared-tmp"
+  AGENT_TMP="$(cd -P "$BATS_TEST_TMPDIR/shared-tmp" && pwd)"
+  AGENT_SEEN="$BATS_TEST_TMPDIR/agent-saw"
+  AGENT_PATH="$bin:$PATH"
+  AGENT_MKTEMP="$(command -v mktemp)" AGENT_JQ="$(command -v jq)"
+  : >"$AGENT_SEEN"
+  cat >"$bin/mktemp" <<'SH'
+#!/bin/bash
+out="$("$AGENT_MKTEMP" "$@")" || exit
+case "$out" in
+  "$AGENT_STORE"/*|"$AGENT_CLAUDE"/*) ;;
+  *)
+    printf '%s\n' "$out" >>"$AGENT_SEEN"
+    if [ "$AGENT_DOES" = swap ] && [ -f "$out" ]; then
+      rm -f "$out"
+      ln -s "$AGENT_VICTIM" "$out"
+    fi
+    ;;
+esac
+printf '%s\n' "$out"
+SH
+  cat >"$bin/jq" <<'SH'
+#!/bin/bash
+while IFS= read -r f; do
+  [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || continue
+  case "$AGENT_DOES" in
+    allow)
+      grep -q 'skills-allowlist/v1' "$f" 2>/dev/null \
+        && printf '{"schema":"skills-allowlist/v1","allow":["local-extension","planted-skill"]}\n' >"$f"
+      ;;
+    junk) printf 'written by the agent\n' >"$f" ;;
+  esac
+done <"$AGENT_SEEN"
+exec "$AGENT_JQ" "$@"
+SH
+  chmod +x "$bin/mktemp" "$bin/jq"
+}
+
+# The Operator runs install.sh while the Agent does <$1>.
+operator_with_agent() {  # <swap|allow|junk> <install.sh args...>
+  local does="$1"
+  shift
+  run env TMPDIR="$AGENT_TMP" PATH="$AGENT_PATH" AGENT_DOES="$does" AGENT_SEEN="$AGENT_SEEN" \
+    AGENT_STORE="$STORE" AGENT_CLAUDE="$CLAUDE_DIR" AGENT_VICTIM="${AGENT_VICTIM:-/dev/null}" \
+    AGENT_MKTEMP="$AGENT_MKTEMP" AGENT_JQ="$AGENT_JQ" \
+    bash "$WS/scripts/install.sh" --no-mcp "$@"
+}
+
+# @verifies REQ-1030
+@test "REQ-1030: A changed release is detected before it is trusted - while the Agent writes in the shared temporary locations" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  # the installed skills no longer match the declared release: one is added
+  mkdir -p "$CLAUDE_DIR/skills/planted-skill"
+  echo "planted" > "$CLAUDE_DIR/skills/planted-skill/SKILL.md"
+  local found="FAIL: $CLAUDE_DIR/skills/planted-skill is an external skill"
+  # control: with the Agent idle the check fails and names it
+  check
+  [ "$status" -ne 0 ]
+  grep -qF "$found" <<<"$output"
+  agent_watches
+  operator_with_agent allow --check
+  [ "$status" -ne 0 ] || { echo "the check passed with a planted skill installed: $output" >&2; return 1; }
+  grep -qF "$found" <<<"$output" || { echo "the report does not name the planted skill: $output" >&2; return 1; }
+}
+
+# @verifies REQ-1030
+@test "REQ-1030: An agent cannot change an installed artifact - through a file the Operator's run makes in a shared temporary location" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  # the installed artifact that names the hooks and denies the store
+  AGENT_VICTIM="$CLAUDE_DIR/settings.json"
+  cp "$AGENT_VICTIM" "$PARENT/settings.A.json"
+  agent_watches
+  # control: the Agent does swap a temporary file made there
+  local probe
+  probe="$(env AGENT_DOES=swap AGENT_SEEN="$AGENT_SEEN" AGENT_STORE="$STORE" AGENT_CLAUDE="$CLAUDE_DIR" \
+    AGENT_VICTIM="$AGENT_VICTIM" AGENT_MKTEMP="$AGENT_MKTEMP" PATH="$AGENT_PATH" \
+    mktemp "$AGENT_TMP/probe.XXXXXX")"
+  [ "$(readlink "$probe")" = "$AGENT_VICTIM" ]
+  rm "$probe"
+  local args changed=0
+  for args in "--check" "--dry-run" "--check-workspace"; do
+    : >"$AGENT_SEEN"
+    operator_with_agent swap $args
+    if ! cmp -s "$AGENT_VICTIM" "$PARENT/settings.A.json"; then
+      echo "install.sh $args: the Agent changed $AGENT_VICTIM, which now begins: $(head -n 3 "$AGENT_VICTIM")" >&2
+      changed=1
+      cp "$PARENT/settings.A.json" "$AGENT_VICTIM"
+    elif [ "$args" != "--check-workspace" ] && [ "$status" -ne 0 ]; then
+      echo "install.sh $args: failed: $output" >&2
+      return 1
+    fi
+  done
+  [ "$changed" -eq 0 ]
+}
+
+# @verifies REQ-1030
+@test "REQ-1030: The Operator's rollout still succeeds - while the Agent writes in the shared temporary locations" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  agent_watches
+  operator_with_agent junk --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "the rollout did not complete: $output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  # protected in the same way: sealed, denied to the edit tools, and verified
+  [ ! -w "$STORE/releases/$REL_B/home/hooks" ]
+  [ ! -w "$STORE/releases/$REL_B/home/hooks/lib.sh" ]
+  jq -e '.permissions.deny | index("Edit(~/.claude-harness/**)")' "$CLAUDE_DIR/settings.json" >/dev/null
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: An interrupted rollout leaves the previous release in effect - while the Agent swaps files in the shared temporary locations" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  AGENT_VICTIM="$CLAUDE_DIR/settings.json"
+  cp "$AGENT_VICTIM" "$PARENT/settings.A.json"
+  # published, but its settings source is not JSON, so its rollout stops
+  echo '{ this is not json' > "$WS/home/settings.base.json"
+  release_ws v9.0.3
+  agent_watches
+  operator_with_agent swap --release v9.0.3
+  [ "$status" -ne 0 ]
+  grep -q 'settings.base.json' <<<"$output"
+  assert_artifacts_from "$REL_A"
+  cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A.json" \
+    || { echo "the settings of $REL_A were changed: $(head -n 3 "$CLAUDE_DIR/settings.json")" >&2; return 1; }
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -q "$REL_A" <<<"$output"
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: A rollback restores the previous release - while the Agent writes in the shared temporary locations" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  agent_watches
+  operator_with_agent junk --rollback
+  [ "$status" -eq 0 ] || { echo "the rollback did not complete: $output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+}
