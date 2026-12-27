@@ -2884,3 +2884,99 @@ SH
   plain_origin "a relative path"
   says "origin URL ../none???/origin.git is a relative path"
 }
+
+# gnu_grep <dir> — a `grep` that stands in for GNU grep's rule for binary input,
+# which BSD grep (macOS) does not have: outside the C locale, without -a, a
+# matching line that is not valid UTF-8 is not printed; stderr says "binary file
+# matches" and the exit status is 0. Every other call is the real grep's.
+gnu_grep() {
+  mkdir -p "$1"
+  cat > "$1/grep" <<SH
+#!/bin/bash
+case "\${LC_ALL:-\${LC_CTYPE:-\${LANG:-C}}}" in C|POSIX) exec "$(type -P grep)" "\$@" ;; esac
+case "\$1" in --*) ;; -*[aq]*) exec "$(type -P grep)" "\$@" ;; esac
+out="\$("$(type -P grep)" -a "\$@")" || exit
+printf '%s\n' "\$out" | perl -ne '\$c = \$_; if (utf8::decode(\$c)) { print } else { \$b = 1 }
+  END { print STDERR "grep: binary file matches\n" if \$b }'
+SH
+  chmod +x "$1/grep"
+}
+
+# hardening (supporting, proves no scenario): CI-1 — GNU grep's rule for binary input hides none of git's words
+@test "hardening (supporting, proves no scenario): CI-1 git's words about an origin are shown, masked and escaped, in every locale, by a grep that prints no line it cannot decode" {
+  local S utf8 loc raw=$'\x9b' bin="$PARENT/gnu"
+  # made at run time: this file is part of every release's copy
+  S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  utf8="$(utf8_locale)"; [ -n "$utf8" ]
+  gnu_grep "$bin"
+  mkdir -p "$PARENT/err"
+  printf "fatal: unable to access 'https://u:%s@h.invalid/x%s/': no\n \t\nsecond %s@h.invalid\nthird\nfourth\n" "$S" "$raw" "$S$raw" > "$PARENT/err/origin.err"
+  # control: the stand-in hides the lines that hold the byte, and only those
+  run env LC_ALL="$utf8" "$bin/grep" -v '^[[:space:]]*$' "$PARENT/err/origin.err"
+  [ "$status" -eq 0 ]
+  says "binary file matches"; says "third"; lacks "h.invalid" -
+  for loc in C "$utf8"; do
+    run env LC_ALL="$loc" PATH="$bin:$PATH" bash -c 'f="$1" u="$2" w="$3"; set --; . "$f"; RUN_WORK="$w"; origin_err "$u"' _ \
+      "$WS/scripts/install.sh" "https://u:$S@h.invalid/x$raw" "$PARENT/err"
+    [ "$status" -eq 0 ]
+    [ "$output" = "fatal: unable to access 'https://***@h.invalid/x?/': no second ***@h.invalid third " ] \
+      || { echo "$loc: $output" >&2; return 1; }
+  done
+}
+
+# raw_tree <repo> <tree> — print the id of <tree> with a file added whose name,
+# zz-<byte>-end, is not UTF-8. No file is made: macOS refuses such a name.
+raw_tree() {
+  local blob; blob="$(echo raw | g -C "$1" hash-object -w --stdin)"
+  { [ -z "$2" ] || g -C "$1" ls-tree -z "$2"; printf '100644 blob %s\tzz-\x9b-end\0' "$blob"; } | g -C "$1" mktree -z
+}
+
+# hardening (supporting, proves no scenario): CI-1 — nor the path an export differs in
+@test "hardening (supporting, proves no scenario): CI-1 the path an export lacks is named in every locale, whatever its bytes, by a grep that prints no line it cannot decode" {
+  local utf8 loc tree bin="$PARENT/gnu"
+  utf8="$(utf8_locale)"; [ -n "$utf8" ]
+  gnu_grep "$bin"
+  # an export that wrote nothing
+  tree="$(raw_tree "$ORIGIN" '')"
+  mkdir -p "$PARENT/work" "$PARENT/export"
+  for loc in "$utf8" C; do
+    run env LC_ALL="$loc" PATH="$bin:$PATH" bash -c 'f="$1" t="$2" o="$3" p="$4"; set --; . "$f"
+      RUN_WORK="$p/work" ORIGIN_GITDIR="$o" RELEASE_EXPORT_PL="exit 0"
+      release_export "$t" "$p/export" v0' _ "$WS/scripts/install.sh" "$tree" "$ORIGIN" "$PARENT"
+    says "the export of v0 does not match its tree (< "
+    says " zz-?-end)"
+  done
+}
+
+# hardening (supporting, proves no scenario): CI-1 — nor the path a stored copy differs in (BSD cut and tr stop at such a byte)
+@test "hardening (supporting, proves no scenario): CI-1 the path a stored copy's manifest lacks is named in every locale, whatever its bytes" {
+  local utf8 loc tree commit m="$STORE/releases/$REL_A/.release.json"
+  utf8="$(utf8_locale)"; [ -n "$utf8" ]
+  # its manifest names a commit that holds one file more
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  tree="$(raw_tree "$ORIGIN" "$REL_A^{tree}")"
+  commit="$(g -C "$ORIGIN" commit-tree "$tree" -p "$REL_A" -m raw)"
+  g -C "$ORIGIN" tag -f "$REL_A" "$commit" >/dev/null
+  chmod u+w "${m%/*}" "$m"
+  jq --arg c "$commit" --arg t "$tree" '.commit = $c | .tree = $t' "$m" > "$PARENT/m.json"
+  cat "$PARENT/m.json" > "$m"
+  chmod a-w "$m" "${m%/*}"
+  for loc in "$utf8" C; do
+    LC_ALL="$loc" check
+    [ "$status" -ne 0 ]
+    says "does not match commit $commit file by file (zz-?-end)"
+  done
+}
+
+# hardening (supporting, proves no scenario): CI-1 — nor where a core.hooksPath comes from (BSD cut stops at such a byte)
+@test "hardening (supporting, proves no scenario): CI-1 the config file a core.hooksPath comes from is named in every locale, whatever bytes the value holds" {
+  local utf8 loc; utf8="$(utf8_locale)"; [ -n "$utf8" ]
+  printf '[core]\n\thooksPath = "x\x9b"\n' > "$WS/.git/more"
+  g -C "$WS" config core.hooksPath scripts/git-hooks
+  g -C "$WS" config include.path more
+  for loc in "$utf8" C; do
+    LC_ALL="$loc" ws_check
+    [ "$status" -ne 0 ]
+    says "(from file:.git/more, overriding"
+  done
+}

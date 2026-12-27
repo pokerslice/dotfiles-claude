@@ -1154,10 +1154,12 @@ origin_net() {
 # user-info masked: the user-info of <url>, the origin asked, wherever it is
 # quoted (its spelling may hold a space or a quote), and then every word up to
 # its last '@' (a URL git or ssh rewrote, or shortened to user@host).
+# LC_ALL=C and -a: GNU grep prints no line that holds a byte the locale cannot
+# decode, only that a "binary file matches" (CI-1).
 origin_err() {  # <url>
   local e='' ui out=''
   if [ -f "$RUN_WORK/origin.err" ]; then
-    e="$(grep -v '^[[:space:]]*$' "$RUN_WORK/origin.err" | head -n 3 | LC_ALL=C tr '\n' ' ' | LC_ALL=C tr -d '[:cntrl:]')" || e=''
+    e="$(LC_ALL=C grep -av '^[[:space:]]*$' "$RUN_WORK/origin.err" | head -n 3 | LC_ALL=C tr '\n' ' ' | LC_ALL=C tr -d '[:cntrl:]')" || e=''
   fi
   if [ "$(origin_mask "$1")" != "$1" ]; then
     ui="${1%@*}@"
@@ -2007,7 +2009,7 @@ release_verify_copy() (
     done <"$t/links.tsv"
   } | LC_ALL=C sort >"$t/man.tsv"
   if ! cmp -s "$t/git.tsv" "$t/man.tsv"; then
-    echo "has a manifest that does not match commit $commit file by file ($(LC_ALL=C comm -3 "$t/git.tsv" "$t/man.tsv" | head -n 1 | cut -f1 | tr -d '\t'))"
+    echo "has a manifest that does not match commit $commit file by file ($(show_text "$(LC_ALL=C comm -3 "$t/git.tsv" "$t/man.tsv" | head -n 1 | LC_ALL=C cut -f1 | LC_ALL=C tr -d '\t')"))"
     exit 1
   fi
   LC_ALL=C sort -o "$t/exec.git" "$t/exec.git"
@@ -2285,7 +2287,7 @@ release_export() {
   LC_ALL=C sort -o "$x/got" "$x/got"
   n="$(wc -l <"$x/want" | tr -d ' ')"
   if [ "$n" -eq 0 ] || ! cmp -s "$x/want" "$x/got"; then
-    bad "the export of $tag does not match its tree ($(diff "$x/want" "$x/got" | grep '^[<>]' | head -n 1))"
+    bad "the export of $tag does not match its tree ($(show_text "$(LC_ALL=C diff -a "$x/want" "$x/got" | LC_ALL=C grep -a '^[<>]' | head -n 1)"))"
     return 1
   fi
   # Its modes: the execute bit of every file, as in the tree (SR-32).
@@ -3713,7 +3715,7 @@ show_hookspath() {
 # "file:.git/config.worktree"), for messages.
 hookspath_origin() {
   local o
-  o="$(hooks_git -C "$REPO_DIR" config --show-origin --get core.hooksPath 2>/dev/null | head -n 1 | cut -f1)" || true
+  o="$(hooks_git -C "$REPO_DIR" config --show-origin --get core.hooksPath 2>/dev/null | head -n 1 | LC_ALL=C cut -f1)" || true
   show_text "${o:-an unknown origin}"
 }
 
