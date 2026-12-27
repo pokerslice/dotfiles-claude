@@ -49,7 +49,7 @@ SRC_LABEL=''
 # Set wherever SRC_DIR is pointed at such a copy.
 SRC_UNVERIFIED=''
 
-# DEFERRED: AB#1056 (CR-20, CR-21, CR-23..CR-27, SR-31, SR-34, R41..R49)
+# DEFERRED: AB#1056 (CR-20, CR-21, CR-24..CR-27, R41..R49)
 MODE=repair
 DRY_RUN=0
 DO_MCP=1

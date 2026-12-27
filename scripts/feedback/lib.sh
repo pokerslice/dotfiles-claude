@@ -252,29 +252,65 @@ _fb_credential_named_key() {
     'TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|API_?KEY|PRIVATE_?KEY|AUTH|BEARER|COOKIE|SESSION|(^|_)PAT($|_)|(^|_)KEY($|_)'
 }
 
+# _fb_harness_has_git — 0 when the harness root has a .git entry of its own: a
+# directory in a clone, a file in a worktree. A release in the store has none
+# (scripts/install.sh exports it without one). Any entry counts, a broken one
+# too: git then gives no answer, and nothing else is asked instead.
+_fb_harness_has_git() {
+  [ -e "${FEEDBACK_HARNESS_ROOT}/.git" ] || [ -L "${FEEDBACK_HARNESS_ROOT}/.git" ]
+}
+
 # _fb_harness_git <args> — git against the harness checkout this port lives in,
 # and ONLY that checkout: the variables that would point git at another
 # repository, work tree, index or object store are removed first, so an
-# inherited GIT_DIR cannot make a report claim another repository's version.
+# inherited GIT_DIR cannot make a report claim another repository's version, and
+# --git-dir names the root's own .git, so git never searches the directories
+# above for one (SR-31): a home directory that is a checkout itself, say.
 _fb_harness_git() {
   env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
       -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE \
-      git -C "$FEEDBACK_HARNESS_ROOT" "$@"
+      git -C "$FEEDBACK_HARNESS_ROOT" --git-dir="${FEEDBACK_HARNESS_ROOT}/.git" "$@"
 }
 
-# _fb_harness_version / _fb_harness_sha — what the report says it came from.
+# _fb_release_field <tag|commit> — that field of the root's own release manifest.
+# scripts/install.sh writes it (RELEASE_MANIFEST and RELEASE_SCHEMA there hold
+# the same two literals; tests/harness/feedback-port.bats builds its manifests
+# from those). A manifest that is missing, unreadable, a link or malformed in
+# either field gives nothing. record.sh's harness_release reads it by the same
+# rule.
+_fb_release_field() {
+  local m="${FEEDBACK_HARNESS_ROOT}/.release.json"
+  [ ! -L "$m" ] && [ -f "$m" ] && [ -r "$m" ] || return 1
+  # shellcheck disable=SC2016  # $schema and $key are jq variables
+  _fb_jq -r --arg schema 'harness-release/v1' --arg key "$1" '
+    if .schema == $schema
+       and (.tag | type == "string" and test("\\A[A-Za-z0-9._+-]+\\z"))
+       and (.commit | type == "string" and test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))
+    then .[$key] else error("malformed manifest") end' "$m" 2>/dev/null
+}
+
+# _fb_harness_version / _fb_harness_sha — what the report says it came from: git
+# in a clone or worktree of the harness, the release manifest in a release.
 # A value that is not well-formed is reported as unknown rather than passed
-# through.
+# through, whichever of the two gave it.
 _fb_harness_version() {
   local v re='^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
-  v="$(_fb_harness_git describe --tags --always 2>/dev/null || true)"
+  if _fb_harness_has_git; then
+    v="$(_fb_harness_git describe --tags --always 2>/dev/null)" || v=""
+  else
+    v="$(_fb_release_field tag)" || v=""
+  fi
   [[ "$v" =~ $re ]] || v="unknown"
   printf '%s' "$v"
 }
 
 _fb_harness_sha() {
   local s re='^[0-9a-f]{40}$'
-  s="$(_fb_harness_git rev-parse HEAD 2>/dev/null || true)"
+  if _fb_harness_has_git; then
+    s="$(_fb_harness_git rev-parse HEAD 2>/dev/null)" || s=""
+  else
+    s="$(_fb_release_field commit)" || s=""
+  fi
   [[ "$s" =~ $re ]] || s=""
   printf '%s' "$s"
 }

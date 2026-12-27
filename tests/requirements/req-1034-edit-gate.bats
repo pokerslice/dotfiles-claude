@@ -211,6 +211,41 @@ load '../lib/req-1034'
   if grep -qiE 'marker' <<<"$output"; then echo "$output" >&2; return 1; fi
 }
 
+# (AB#1037, SR-34)
+@test "hardening (supporting, proves no scenario): the edit gate's refusal of a write into the release store is reported as that refusal, in the gate's words, not as an unusable verdict" {
+  TARGET="$HOME/.claude-harness/target"
+  mk_target
+  put_gate '{"protected":[]}'
+  mark
+  rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 1 ]
+  [ ! -e "$(rec_file)" ]
+  grep -qF 'refused by the edit gate: ' <<<"$output" || { echo "$output" >&2; return 1; }
+  grep -qF 'lies in the release store' <<<"$output" || { echo "$output" >&2; return 1; }
+  if grep -qE 'no usable verdict|marker' <<<"$output"; then echo "$output" >&2; return 1; fi
+}
+
+# (AB#1037, SR-34)
+# A comparison of the two sources, not 20 runs of a stub gate (over a minute);
+# the test above and the REQ-478 ones here run the reading itself.
+@test "hardening (supporting, proves no scenario): every verdict the edit gate can end with is in record.sh's closed vocabulary" {
+  local calls verdicts vocabulary kind reason n=0
+  # the calls: neither a comment nor the function's own definition
+  calls="$(grep -vE '^[[:space:]]*#|^gate_exit\(\)' "${REPO_ROOT}/home/hooks/gate-tracked-edit.sh")"
+  verdicts="$(grep -oE 'gate_exit [0-9]+ (allow|deny|fault) [a-z]+(-[a-z]+)*' <<<"$calls" | sort -u)"
+  # every call names its verdict literally, so none is missed here
+  [ "$(grep -oE 'gate_exit [^ ]+ [^ ]+ [^ ;]+' <<<"$calls" | sort -u)" = "$verdicts" ]
+  # the vocabulary: the patterns of the `case "$kind:$reason"`, one per line
+  vocabulary="$(sed -n '/^  case "\$kind:\$reason" in$/,/^  esac$/p' "$RECORD_SH" \
+    | sed -nE 's/^ +((allow|deny|fault):.*)\) ;;$/\1/p' | tr '|' '\n')"
+  while read -r _ _ kind reason; do
+    n=$((n + 1))
+    grep -qxF "$kind:$reason" <<<"$vocabulary" \
+      || { echo "the edit gate's '$kind $reason' is not in record.sh's vocabulary" >&2; return 1; }
+  done <<<"$verdicts"
+  [ "$n" -ge 20 ]
+}
+
 @test "REQ-478: protects answers 'protected' only on the gate's deny for the missing marker - a TMPDIR the gate cannot resolve is no answer" {
   local nl="${BATS_TEST_TMPDIR}/nl"$'\n'"dir"
   mkdir -p "$nl"
