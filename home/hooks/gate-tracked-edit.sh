@@ -115,7 +115,9 @@
 # call whose path fields together run past HOOK_NOJQ_PATHS_MAX bytes or
 # HOOK_NOJQ_MAX_MEMBERS fields (hook_nojq_tool_paths), so resolving them all
 # costs no more than the longest single path. With jq the same two bounds hold
-# for the distinct paths of one call (_refuse_other_path_fields).
+# for the distinct paths of one call (_refuse_other_path_fields). A jq that runs
+# but cannot stream (--stream fails, or is ignored) leaves no field unjudged:
+# the jq-free parser finds them instead, under its own bounds (SR-37).
 
 set -uo pipefail
 
@@ -493,18 +495,40 @@ _path_bytes() { local LC_ALL=C; _pb=${#1}; }
 # local, so the caller goes on with <file>'s own. More distinct paths, or more
 # bytes of them, than the jq-free parser takes are refused unresolved: a hook
 # the harness kills on its timeout lets the edit through.
+#
+# When --stream fails, although plain jq read the call, that parser itself finds
+# the fields (SR-37); so it does for a jq that ignores --stream, which hands the
+# filter the document where every event is an array. A call past its bounds is
+# refused, and so is one with a field it cannot decode, after the others.
 _refuse_other_path_fields() {
-  local c line seen dup out n=0 total _pb
+  local c line seen dup out n=0 total _pb prc=0 nl=$'\n'
   local abs spelling_verified _a_dir _a_leaf _same_dir _mk_how _lx_dir _lx_leaf top
   local others=()
   # A path holding a newline is marked (N) and handed on with one: _resolve
   # refuses it, as it does the caller's.
   out="$(printf '%s' "$input" | jq -r --stream '
-      select(length == 2 and (.[1] | type) == "string")
+      if type == "array" then . else error("not a --stream event") end
+      | select(length == 2 and (.[1] | type) == "string")
       | .[0][-1] as $k
       | select($k == "file_path" or $k == "notebook_path" or $k == "path")
       | .[1] | select(length > 0)
-      | if contains("\n") then "N" + (split("\n") | join(" ")) else "P" + . end' 2>/dev/null)" || return 0
+      | if contains("\n") then "N" + (split("\n") | join(" ")) else "P" + . end' 2>/dev/null)" || {
+    out=""
+    hook_nojq_tool_paths "$input" || prc=$?
+    if [ "$prc" -eq 2 ]; then
+      _log_deny "${PWD}" "$1" \
+        "jq --stream failed and the tool call is past what the jq-free parser judges (a path field over $HOOK_PATH_MAX bytes, over $HOOK_NOJQ_MAX_MEMBERS path fields, or path fields over $HOOK_NOJQ_PATHS_MAX bytes together) — failing closed (AB#1037)" "$tool"
+      echo "BLOCKED: the jq on PATH cannot read this tool call with --stream, and the call carries a path field over $HOOK_PATH_MAX bytes, over $HOOK_NOJQ_MAX_MEMBERS path fields, or path fields over $HOOK_NOJQ_PATHS_MAX bytes together, more than the tracked-edit gate judges without it. Install a jq that supports --stream." >&2
+      gate_exit 2 deny path-too-long
+    fi
+    for c in ${HOOK_NOJQ_PATHS[@]+"${HOOK_NOJQ_PATHS[@]}"}; do
+      case "$c" in
+        "") ;;
+        *"$nl"*) out+="N${c//$nl/ }$nl" ;;
+        *) out+="P$c$nl" ;;
+      esac
+    done
+  }
   _path_bytes "$1"
   total=$_pb
   [ -z "$1" ] || n=1
@@ -531,6 +555,12 @@ _refuse_other_path_fields() {
   for c in ${others[@]+"${others[@]}"}; do
     _refuse_path_field "$c" || true
   done
+  if [ "$prc" -ne 0 ]; then
+    _log_deny "${PWD}" "$1" \
+      "jq --stream failed and a path field holds a JSON escape that cannot be decoded without it — failing closed (AB#1037)" "$tool"
+    echo "BLOCKED: the jq on PATH cannot read this tool call with --stream, and one of its path fields holds an escaped character that cannot be decoded without it, so the tracked-edit gate cannot tell which file it names. Install a jq that supports --stream." >&2
+    gate_exit 2 deny unresolvable-path
+  fi
   return 0
 }
 

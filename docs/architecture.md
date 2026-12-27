@@ -57,14 +57,20 @@ Every finding about the release and the machine is made before the commit
 point (the preflight, which also renders the settings), a projected artifact
 the release does not hold included: a rollout, rollback or repair is refused on
 it, and so is its dry run (one before any store exists has fetched nothing, and
-says it did not judge that). The commit point is
+says it did not judge that). The way out is a release that holds the artifact,
+or a clone whose `install.sh` has the store modes and whose map fits the
+release — never an `install.sh` from before the release store, which links
+`~/.claude` into the clone it runs from. The commit point is
 one rename of `current`; then the rendered settings replace `settings.json`
 with one rename, the links are made (and links made for a release no longer
 in effect removed), and `previous` is written. If any of that fails, or the
-run dies, `current`, `previous` and `settings.json` are put back and the old
-release's links re-made — except on a first rollout, where there is no
-release to put back: the new one stays in effect (nothing dangles), the run
-fails, and a plain run finishes it. A run killed outright leaves `.switch`,
+run dies, `current`, `previous` and `settings.json` are put back, and the
+links in `~/.claude` as they were recorded before the commit point: nothing of
+the old release is judged or run for that, and a link that cannot be put back
+is named and fails the run. Two kinds stay as the switch left them: what the
+old release projects itself stays on the store, and a link into a workspace is
+not made again. A first rollout has no release to put back: the new one stays
+in effect (nothing dangles), the run fails, and a plain run finishes it. A run killed outright leaves `.switch`,
 which the next run finishes or drops, and a release copy it had moved aside to
 replace is put back. Secrets seeding and the MCP registration come
 after the switch and never undo it.
@@ -77,8 +83,9 @@ fetched from origin (its files' execute bits too), and names the release in
 effect, giving the same verdict
 from every clone; a rollback, a repair and a re-rollout of the same tag
 require the same. `install.sh` executes nothing from a store copy that failed
-that verification or was not verified in the run: it takes the top governance
-rung instead of asking the copy's own resolver. No origin URL is printed with its
+that verification or was not verified in the run: `--check` takes the top
+governance rung instead of asking the copy's own resolver, and undoing a switch
+asks it nothing. No origin URL is printed with its
 user-info. What describes a clone (its `core.hooksPath`,
 runtime leftovers in its tree) is `install.sh --check-workspace`'s. No flag,
 environment variable or setting puts a workspace into effect, `--check` fails

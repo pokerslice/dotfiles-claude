@@ -1516,6 +1516,31 @@ newer_map() {
   assert_artifacts_from "$REL_A"
 }
 
+# The workspace's governance rung becomes the lowest, where an unlisted external
+# skill is a warning and is projected.
+adopting_rung() {
+  jq '.governance = "adopting" | del(.dials)' "$WS/.claude/gate.json" > "$PARENT/gate.json"
+  cp "$PARENT/gate.json" "$WS/.claude/gate.json"
+}
+# late_failure_release <tag> — a release that adds the skill newer-skill and a
+# forge adapter, and an `ln` in $PARENT/late that refuses the adapter's link:
+# the last one a rollout makes, so its switch fails with every other link made.
+late_failure_release() {
+  mkdir -p "$WS/home/skills/newer-skill"
+  printf -- '---\nname: newer-skill\ndescription: fixture\n---\n' > "$WS/home/skills/newer-skill/SKILL.md"
+  printf '# fixture adapter\n' > "$WS/scripts/forge/zz-late.sh"
+  release_ws "$1"
+  shim "$PARENT/late" ln last '*/forge/zz-late.sh'
+}
+# Every link in ~/.claude with its text, in $1.
+links_to() {
+  local l
+  find "$CLAUDE_DIR" -type l | LC_ALL=C sort | while IFS= read -r l; do
+    printf '%s -> %s\n' "$l" "$(readlink "$l")"
+  done > "$1"
+  grep -q 'hooks -> ' "$1"
+}
+
 # plant_resolver <release dir> — a governance resolver, in a store copy, that
 # leaves $PARENT/RAN when it is run.
 plant_resolver() {
@@ -1556,24 +1581,25 @@ plant_resolver() {
 
 # hardening (supporting, proves no scenario): SR-33 — nor does undoing a switch, back to a copy this run did not verify
 @test "hardening (supporting, proves no scenario): SR-33 an undone switch runs nothing from the earlier release's copy, which the run did not verify" {
-  # the earlier release offers an allowlisted skill link the later one drops
-  printf '{"schema":"skills-allowlist/v1","allow":["linked"]}\n' > "$WS/scripts/skills-allowlist.json"
+  # the earlier release, below the top rung, projects an unlisted skill link the
+  # later one drops: judging that release again would need its rung, which only
+  # its own resolver answers
+  local dir="$STORE/releases/v9.12.0"
+  adopting_rung
   ln -s ../../templates "$WS/home/skills/linked"
   release_ws v9.12.0
   rm "$WS/home/skills/linked"
-  printf '{"schema":"skills-allowlist/v1","allow":[]}\n' > "$WS/scripts/skills-allowlist.json"
-  mkdir -p "$WS/home/skills/newer-skill"
-  printf -- '---\nname: newer-skill\ndescription: fixture\n---\n' > "$WS/home/skills/newer-skill/SKILL.md"
-  release_ws v9.12.1
+  late_failure_release v9.12.1
   rollout v9.12.0; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  plant_resolver "$STORE/releases/v9.12.0"
-  shim "$PARENT/shim" ln last '*/skills/newer-skill'
-  PATH="$PARENT/shim:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.12.1
+  grep -qF "home/skills/linked is a symlink" <<<"$output"
+  plant_resolver "$dir"
+  PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.12.1
   [ "$status" -ne 0 ]
-  grep -qF "the switch to v9.12.1 was undone" <<<"$output"
+  grep -qF "the switch to v9.12.1 was undone — the release in effect is v9.12.0 again" <<<"$output"
   [ ! -e "$PARENT/RAN" ] || { echo "the unverified earlier copy was run" >&2; return 1; }
-  grep -qF "the copy of v9.12.0 in the store was not verified in this run, so nothing in it is run" <<<"$output" \
-    || { echo "$output" >&2; return 1; }
+  # control: the planted resolver does leave its mark when it is run
+  bash "$dir/scripts/governance-profile.sh"
+  [ -e "$PARENT/RAN" ]
 }
 
 # hardening (supporting, proves no scenario): SR-35 — an origin URL is printed without its user-info, whatever its shape
@@ -1697,4 +1723,156 @@ two_paths() { printf '{"tool_name":"%s","tool_input":{"%s":"%s","%s":"%s"}}' "$@
   v "deny path-too-long" "{\"tool_input\":{\"file_path\":\"$ok\",\"notebook_path\":\"/a\",\"x\":{\"path\":\"/b\"},\"y\":{\"path\":\"/c\"},\"z\":{\"path\":\"/d\"}}}"
   long="$(printf 'a/%.0s' $(seq 1 1100))"
   v "deny path-too-long" "$(two_paths Write file_path "/$long" path "/b/$long")"
+}
+
+# --- Hardening, AB#1037 round 6's findings (supporting, proves no scenario) ----
+
+# hardening (supporting, proves no scenario): R50 — the links an undone switch leaves are the ones it found
+@test "hardening (supporting, proves no scenario): R50 an undone switch leaves every link as it was, at the top rung and below it, a skill the later release drops with its allowlist entry included" {
+  local rung a b
+  for rung in top adopting; do
+    case "$rung" in
+      # allowlisted at the top rung; below it, unlisted and projected with a warning
+      top) a=v9.13.0 b=v9.13.1
+           printf '{"schema":"skills-allowlist/v1","allow":["linked"]}\n' > "$WS/scripts/skills-allowlist.json" ;;
+      *)   a=v9.13.2 b=v9.13.3
+           rm -rf "$WS/home/skills/newer-skill" "$WS/scripts/forge/zz-late.sh"
+           adopting_rung ;;
+    esac
+    ln -s ../../templates "$WS/home/skills/linked"
+    release_ws "$a"
+    rm "$WS/home/skills/linked"
+    printf '{"schema":"skills-allowlist/v1","allow":[]}\n' > "$WS/scripts/skills-allowlist.json"
+    late_failure_release "$b"
+    rollout "$a"; [ "$status" -eq 0 ] || { echo "$rung: $output" >&2; return 1; }
+    if [ "$rung" = adopting ]; then
+      # the user's own link, by a name the later release projects
+      mkdir -p "$HOME/mine/newer-skill"
+      ln -s "$HOME/mine/newer-skill" "$CLAUDE_DIR/skills/newer-skill"
+    fi
+    links_to "$PARENT/before"
+    grep -qF "skills/linked -> $STORE/current/home/skills/linked" "$PARENT/before"
+    PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release "$b"
+    [ "$status" -ne 0 ]
+    # the switch had changed both links before it failed
+    grep -qF "link $CLAUDE_DIR/skills/newer-skill → $STORE/current/home/skills/newer-skill" <<<"$output"
+    grep -qF "remove $CLAUDE_DIR/skills/linked (" <<<"$output"
+    links_to "$PARENT/after"
+    diff "$PARENT/before" "$PARENT/after" || { echo "$rung: the links are not as they were: $output" >&2; return 1; }
+    grep -qF "the switch to $b was undone — the release in effect is $a again, with its settings and links" <<<"$output"
+    # the undo judged nothing: the run's one problem is the link that was refused
+    grep -qF "install FAILED (1 problem(s)) — release in effect: $a:" <<<"$output" || { echo "$rung: $output" >&2; return 1; }
+    check; [ "$status" -eq 0 ] || { echo "$rung: $output" >&2; return 1; }
+  done
+}
+
+# hardening (supporting, proves no scenario): R50 — a link that cannot be put back is named, not claimed
+@test "hardening (supporting, proves no scenario): R50 an undone switch that cannot put a link back says so and does not claim the links" {
+  printf '{"schema":"skills-allowlist/v1","allow":["linked"]}\n' > "$WS/scripts/skills-allowlist.json"
+  ln -s ../../templates "$WS/home/skills/linked"
+  release_ws v9.14.0
+  rm "$WS/home/skills/linked"
+  late_failure_release v9.14.1
+  rollout v9.14.0; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  shim "$PARENT/late" ln last '*/forge/zz-late.sh|*/skills/linked'
+  PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.14.1
+  [ "$status" -ne 0 ]
+  grep -qF "the switch to v9.14.1 was undone — the release in effect is v9.14.0 again" <<<"$output"
+  lacks "with its settings and links" -
+  grep -qF "FAIL: could not put back the link $CLAUDE_DIR/skills/linked" <<<"$output" || { echo "$output" >&2; return 1; }
+  # the advice it gives works
+  grep -qF "repair them with 'bash scripts/install.sh'" <<<"$output"
+  run bash "$WS/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -e "$CLAUDE_DIR/skills/linked" ]
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): R50 — a link into a workspace is not put back into effect
+@test "hardening (supporting, proves no scenario): R50 an undone switch puts no link into a workspace back, and says so" {
+  adopting_rung
+  release_ws v9.15.0
+  rollout v9.15.0; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  late_failure_release v9.15.1
+  ln -s "$WS/home/skills/newer-skill" "$CLAUDE_DIR/skills/newer-skill"
+  ln -sfn "$WS/home/agents" "$CLAUDE_DIR/agents"
+  PATH="$PARENT/late:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.15.1
+  [ "$status" -ne 0 ]
+  lacks "with its settings and links" -
+  grep -qF "$CLAUDE_DIR/skills/newer-skill pointed into the workspace $WS before the switch" <<<"$output" || { echo "$output" >&2; return 1; }
+  [ ! -L "$CLAUDE_DIR/skills/newer-skill" ]
+  [ ! -e "$CLAUDE_DIR/skills/newer-skill" ]
+  # what the earlier release projects itself stays on the store
+  [ "$(readlink "$CLAUDE_DIR/agents")" = "$STORE/current/home/agents" ]
+  [ "$(readlink "$STORE/current")" = releases/v9.15.0 ]
+}
+
+# hardening (supporting, proves no scenario): R50 — the settings are as they were too, whenever the run is stopped
+@test "hardening (supporting, proves no scenario): R50 a switch stopped right after the settings are replaced puts them back" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A.json"
+  jq '.permissions.deny += ["Bash(late-sentinel:*)"]' "$WS/home/settings.base.json" > "$PARENT/base.json"
+  cp "$PARENT/base.json" "$WS/home/settings.base.json"
+  release_ws v9.16.0
+  # a perl that stops the installer as soon as the new settings are in place
+  mkdir -p "$PARENT/stop"
+  printf '#!/bin/sh\n%s "$@" || exit\ncase "$3:$4" in *.settings.json.new.*:*/settings.json) : >"%s"; kill -TERM "$PPID" ;; esac\n' \
+    "$(command -v perl)" "$PARENT/STOPPED" > "$PARENT/stop/perl"
+  chmod +x "$PARENT/stop/perl"
+  PATH="$PARENT/stop:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release v9.16.0
+  [ -e "$PARENT/STOPPED" ]
+  [ "$status" -eq 143 ] || { echo "exit $status: $output" >&2; return 1; }
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A.json"
+  grep -qF "the switch to v9.16.0 was undone — the release in effect is $REL_A again, with its settings and links" <<<"$output"
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-37 — a jq that cannot stream does not switch the other fields off
+@test "hardening (supporting, proves no scenario): SR-37 with a jq whose --stream fails or is ignored, every path field is still judged" {
+  local hook="$REPO_ROOT/home/hooks/gate-tracked-edit.sh" ok="$PARENT/notes.txt" p="$PARENT/proj" real kind
+  real="$(command -v jq)"
+  mkdir -p "$p/.claude" "$p/home"; g init -q "$p"
+  printf '{"protected":["home/**"]}\n' > "$p/.claude/gate.json"
+  v() {  # <want> <json>
+    store_gate "$hook" "$2" -u CLAUDE_HARNESS_STORE PATH="$PARENT/$kind:$PATH"
+    [ "$vline" = "VERDICT: $1" ] || { echo "$kind, want $1: exit $rc: $vout ($2)" >&2; return 1; }
+  }
+  mkdir -p "$PARENT/fails" "$PARENT/ignores"
+  printf '#!/bin/sh\nfor a; do [ "$a" != --stream ] || { echo "Unknown option --stream" >&2; exit 2; }; done\nexec %s "$@"\n' "$real" > "$PARENT/fails/jq"
+  printf '#!/bin/bash\nn=(); for a; do [ "$a" = --stream ] || n+=("$a"); done\nexec %s "${n[@]}"\n' "$real" > "$PARENT/ignores/jq"
+  chmod +x "$PARENT/fails/jq" "$PARENT/ignores/jq"
+  for kind in fails ignores; do
+    v "deny release-store" "$(two_paths NotebookEdit file_path "$ok" notebook_path "$STORE/releases/v1/x")"
+    v "deny release-store" "$(two_paths Write file_path "$p/README.md" path "$STORE/current/x")"
+    v "deny marker-write" "$(two_paths Edit file_path "$ok" path "$PARENT/p2/.claude/wi-context.json")"
+    v "deny release-store" "{\"tool_name\":\"MultiEdit\",\"tool_input\":{\"edits\":[{\"path\":\"$STORE/current/x\"}]}}"
+    # what cannot be judged that way is refused, after what can be
+    v "deny unresolvable-path" "$(two_paths Write file_path "$ok" path "$PARENT/a\\u0062")"
+    v "deny release-store" "{\"tool_input\":{\"file_path\":\"$ok\",\"path\":\"/a\\u0062\",\"notebook_path\":\"$STORE/x\"}}"
+    v "deny path-too-long" "{\"tool_input\":{\"file_path\":\"$ok\",\"notebook_path\":\"/a\",\"x\":{\"path\":\"/b\"},\"y\":{\"path\":\"/c\"},\"z\":{\"path\":\"/d\"}}}"
+    # the edited file's own verdict is what it is with a jq that streams
+    v "deny marker-write" "$(two_paths Write file_path "$p/.claude/wi-context.json" path "$STORE/current/x")"
+    v "deny protected-no-marker" "$(two_paths Write file_path "$p/home/x" path "$ok")"
+    v "allow not-protected" "$(two_paths Write file_path "$p/README.md" path "$ok")"
+    v "fault no-toplevel" "$(write_json "$ok")"
+    v "allow no-path" '{"tool_name":"Write","tool_input":{"content":"x"}}'
+  done
+}
+
+# hardening (supporting, proves no scenario): SR-38 — the way out of a refusal never leads to an installer that links a clone
+@test "hardening (supporting, proves no scenario): SR-38 a refusal over a missing artifact names a clone whose installer has the store modes, and warns off an older one" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  newer_map
+  local args line
+  for args in "" "--rollback"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    run bash "$WS/scripts/install.sh" --no-mcp $args
+    [ "$status" -ne 0 ]
+    line="$(grep '^FAIL: .* holds no home/rules, ' <<<"$output")"
+    grep -qF "whose install.sh has --release and --rollback and whose map fits the release" <<<"$line" || { echo "$output" >&2; return 1; }
+    grep -qF "Never run an install.sh from before the release store (one without --release): it links ~/.claude into the clone it runs from" <<<"$line"
+    lacks "from a clone at that release" -
+  done
 }

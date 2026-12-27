@@ -49,7 +49,7 @@ SRC_LABEL=''
 # Set wherever SRC_DIR is pointed at such a copy.
 SRC_UNVERIFIED=''
 
-# DEFERRED: AB#1056 (CR-20, CR-21, CR-24..CR-27, R41..R49)
+# DEFERRED: AB#1056 (CR-20, CR-21, CR-24..CR-27, R41..R49, R51, R52)
 MODE=repair
 DRY_RUN=0
 DO_MCP=1
@@ -2435,9 +2435,11 @@ migrate_from_symlink() {
 # nothing at <repo path>, so <link> would dangle (CR-22). A rollout, rollback or
 # repair makes this finding in its preflight, before the commit point, and is
 # refused on it; a rollout's dry run makes it on the tree fetched from origin
-# (release_tree_targets).
+# (release_tree_targets). The way out it names must hold for a release from
+# before the release store too (SR-38): the installer of such a release links
+# ~/.claude into the clone it runs from, so it is never the one to run.
 target_missing() {
-  bad "${SRC_LABEL:-$SRC_DIR} holds no $(skills_show "$2"), so $(skills_show "$1") would point at nothing — a release that lacks an artifact this installer projects is not put into effect. What is projected is this clone's map ($REPO_DIR): run install.sh from a clone at that release, or roll out one that holds it"
+  bad "${SRC_LABEL:-$SRC_DIR} holds no $(skills_show "$2"), so $(skills_show "$1") would point at nothing — a release that lacks an artifact this installer projects is not put into effect. What is projected is this clone's map ($REPO_DIR): roll out a release that holds it, or use a clone whose install.sh has --release and --rollback and whose map fits the release. Never run an install.sh from before the release store (one without --release): it links ~/.claude into the clone it runs from"
 }
 
 # link_to <link> <repo path> — link ~/.claude's <link> to <repo path> of the
@@ -2853,14 +2855,17 @@ settings_commit() {
     tmp="$CLAUDE_DIR/.settings.json.new.$$"
     printf '%s\n' "$SETTINGS_RENDERED" >"$tmp" || { rm -f "$tmp"; bad "could not write $tmp"; say ""; return 0; }
   fi
+  # Before the rename, not after: a signal that arrives during it is handled as
+  # soon as it returns, and the undo must know then (R50).
+  SETTINGS_TOUCHED=1
   if ! atomic_rename "$tmp" "$out"; then
+    SETTINGS_TOUCHED=0
     rm -f "$tmp"
     bad "could not put the rendered settings into place at $out"
     say ""
     return 0
   fi
   SETTINGS_STAGED=''
-  SETTINGS_TOUCHED=1
   say ""
 }
 
@@ -2872,7 +2877,7 @@ settings_restore() {
     atomic_rename "$SETTINGS_OLD" "$CLAUDE_DIR/settings.json" || return 1
     SETTINGS_OLD=''
   elif [ "$SETTINGS_WAS_ABSENT" -eq 1 ]; then
-    rm -f "$CLAUDE_DIR/settings.json"
+    rm -f "$CLAUDE_DIR/settings.json" || return 1
   fi
   return 0
 }
@@ -3830,9 +3835,9 @@ current_or_none() {
 #   2. apply_pass:   the settings rendered in the preflight (one rename), links
 #   3. switch_end:   `previous` (one rename), then the journal is removed
 # If step 2 or 3 records a failure, or the run dies (errexit, a signal) while
-# the switch is armed, switch_undo puts `current`, `previous` and settings.json
-# back and re-projects the old release's links (best effort) — except on a
-# first rollout, which keeps the new release in effect (switch_undo_first). A run killed
+# the switch is armed, switch_undo puts `current`, `previous`, settings.json and
+# the links (links_put_back) back, and says so only when all of them are — except
+# on a first rollout, which keeps the new release in effect (switch_undo_first). A run killed
 # outright (SIGKILL) leaves the journal, which the next run finishes or drops
 # (journal_recover). Secrets seeding and the MCP registration (machine_steps)
 # follow the switch and never undo it.
@@ -3841,6 +3846,110 @@ SWITCH_FROM=''
 SWITCH_TO=''
 SWITCH_PREV=''
 SWITCH_BEFORE=0
+
+# The links in ~/.claude as they were before the switch, for its undo (R50):
+# LINKS_AT[i] pointed to LINKS_TO[i]; LINKS_WS[i] is the workspace a link that
+# was not install.sh's own resolved into, or empty. LINKS_GAP says why the
+# record is not whole. The undo puts back what is recorded; it judges nothing
+# and projects nothing. So neither what was loaded for the later release (its
+# allowlist, its severity) decides about the earlier one's links, nor is
+# anything of the earlier copy, which this run did not verify, run (SR-33).
+LINKS_AT=()
+LINKS_TO=()
+LINKS_WS=()
+LINKS_GAP=''
+
+# switch_links — every symlink where the apply pass can make, replace or remove
+# one, NUL-separated: the map's links, and whatever lies in the skills and forge
+# directories. An empty record: a directory could not be listed in full.
+switch_links() {
+  local link target dir entry
+  while IFS='|' read -r link target; do
+    [ -n "$link" ] && [ -L "$CLAUDE_DIR/$link" ] || continue
+    printf '%s\0' "$CLAUDE_DIR/$link"
+  done < <(projections)
+  for dir in "$CLAUDE_DIR/$SKILLS_LINK_REL" "$CLAUDE_DIR/$FORGE_LINK_REL"; do
+    [ -d "$dir" ] || continue
+    while IFS= read -r -d '' entry; do
+      if [ -n "$entry" ]; then printf '%s\0' "$dir/${entry##*/}"; else printf '\0'; fi
+    done < <(find "$dir/" -mindepth 1 -maxdepth 1 -type l -print0 2>/dev/null || printf '\0')
+  done
+  return 0
+}
+
+links_record() {
+  local at to was ws
+  LINKS_AT=() LINKS_TO=() LINKS_WS=() LINKS_GAP=''
+  if [ -L "$CLAUDE_DIR" ]; then
+    LINKS_GAP="$CLAUDE_DIR was itself a symlink, which is not put back"
+    return 0
+  fi
+  while IFS= read -r -d '' at; do
+    if [ -z "$at" ] || ! to="$(readlink "$at")"; then
+      LINKS_GAP="the links in $CLAUDE_DIR could not all be read before the switch"
+      continue
+    fi
+    ws=''
+    case "$to" in
+      "$LINK_ROOT"/*) ;;
+      *) if was="$(phys_of "$at")"; then ws="$(in_workspace "$was")" || ws=''; fi ;;
+    esac
+    LINKS_AT+=("$at") LINKS_TO+=("$to") LINKS_WS+=("$ws")
+  done < <(switch_links)
+  return 0
+}
+
+# links_put_back — with `current` back on the earlier release: remove the links
+# through the store that now resolve to nothing (the later release's), then make
+# every recorded link that is gone or changed again. Two are left as the switch
+# made them: a link the earlier release holds the source of is its own
+# projection, so it stays on the store even where it was missing, or was
+# something else, before; and a link into a workspace is not put back (REQ-1045).
+# Every link that is not put back is a failure of the run; returns 1 then.
+links_put_back() {
+  local at to i seen rc=0
+  if [ -n "$LINKS_GAP" ]; then
+    bad "$LINKS_GAP — a link of $SWITCH_FROM may be missing"
+    rc=1
+  fi
+  while IFS= read -r -d '' at; do
+    if [ -z "$at" ]; then
+      bad "the links in $CLAUDE_DIR could not all be read — one made for $SWITCH_TO may be left"
+      rc=1
+      continue
+    fi
+    to="$(readlink "$at")" || to=''
+    case "$to" in "$LINK_ROOT"/*) ;; *) continue ;; esac
+    [ ! -e "$at" ] || continue
+    seen=0
+    for ((i = 0; i < ${#LINKS_AT[@]}; i++)); do
+      [ "${LINKS_AT[$i]}" != "$at" ] || [ "${LINKS_TO[$i]}" != "$to" ] || { seen=1; break; }
+    done
+    [ "$seen" -eq 0 ] || continue
+    act "remove $(skills_show "$at") (made for $SWITCH_TO)"
+    rm -f "$at" || { bad "could not remove the link $(skills_show "$at"), made for $SWITCH_TO"; rc=1; }
+  done < <(switch_links)
+  for ((i = 0; i < ${#LINKS_AT[@]}; i++)); do
+    at="${LINKS_AT[$i]}" to="${LINKS_TO[$i]}"
+    if [ -L "$at" ]; then
+      [ "$(readlink "$at")" != "$to" ] || continue
+      case "$to" in "$LINK_ROOT"/*) ;; *) continue ;; esac
+    elif [ -e "$at" ]; then
+      bad "could not put back the link $(skills_show "$at") → $(skills_show "$to"): something else is there now"
+      rc=1
+      continue
+    fi
+    if [ -n "${LINKS_WS[$i]}" ]; then
+      bad "$(skills_show "$at") pointed into the workspace $(skills_show "${LINKS_WS[$i]}") before the switch — it is not put back: nothing of a workspace is put into effect"
+      rc=1
+      continue
+    fi
+    act "link $(skills_show "$at") → $(skills_show "$to") (as before the switch)"
+    ln -sfn "$to" "$at" || { bad "could not put back the link $(skills_show "$at") → $(skills_show "$to")"; rc=1; }
+  done
+  return "$rc"
+}
+
 switch_begin() {  # <to> <from>
   local rc=0
   SWITCH_TO="$1" SWITCH_FROM="$2" SWITCH_PREV=''
@@ -3850,6 +3959,7 @@ switch_begin() {  # <to> <from>
     1) ;;
     *) bad "$REL_WHY — the switch cannot keep a rollback target; resolve by hand"; return 1 ;;
   esac
+  links_record
   journal_write "$SWITCH_FROM" "$SWITCH_TO" "$SWITCH_PREV" || return 1
   SWITCH_BEFORE="${#failures[@]}"
   SWITCH_ARMED=1
@@ -3907,21 +4017,23 @@ switch_undo() {
     switch_undo_first
     return 0
   fi
-  local whole=1
-  store_point current "$SWITCH_FROM" || whole=0
+  local whole=1 back=1 links=1
+  store_point current "$SWITCH_FROM" || whole=0 back=0
   if [ -n "$SWITCH_PREV" ]; then
     store_point previous "$SWITCH_PREV" || whole=0
   else
     rm -f "$STORE/previous" || whole=0
   fi
   settings_restore || whole=0
+  # Through `current`, so only once it names the earlier release again.
+  [ "$back" -eq 0 ] || links_put_back || links=0
   if [ "$whole" -eq 1 ]; then
     journal_clear
-    # Its copy was not verified in this run: only the new release was (SR-33).
-    SRC_DIR="$(cd -P "$STORE/current" && pwd)" SRC_LABEL="release $SWITCH_FROM"
-    SRC_UNVERIFIED="the copy of $SWITCH_FROM in the store was not verified in this run"
-    { project_tree; } || true
-    say "  the switch to $SWITCH_TO was undone — the release in effect is $SWITCH_FROM again, with its settings and links"
+    if [ "$links" -eq 1 ]; then
+      say "  the switch to $SWITCH_TO was undone — the release in effect is $SWITCH_FROM again, with its settings and links"
+    else
+      say "  the switch to $SWITCH_TO was undone — the release in effect is $SWITCH_FROM again, but not every link in $CLAUDE_DIR is as it was (each is named above) — repair them with 'bash scripts/install.sh'"
+    fi
   else
     bad "the switch to $SWITCH_TO could not be undone completely — $STORE/$SWITCH_JOURNAL records it; run 'bash scripts/install.sh' to finish or resolve it"
   fi
