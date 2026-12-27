@@ -77,21 +77,27 @@ refuse_set_origin_mix() {
   echo "install.sh: --set-origin goes with no other mode — pin the origin first, then run the other" >&2
   exit 2
 }
-set_origin_arg() {
-  [ "$MODE" = repair ] || refuse_set_origin_mix
-  MODE=set-origin SET_ORIGIN_URL="$1"
+# One spelling, and first (only --dry-run may stand before it): the
+# permissions.ask rules for it (home/settings.base.json) match a literal prefix,
+# so any other order or spelling taken here would run without the prompt (SR-60).
+# What was given is not printed: it can hold a token.
+refuse_set_origin_spelling() {
+  echo "install.sh: --set-origin is given first and its URL as an argument of its own: bash scripts/install.sh --set-origin <url>" >&2
+  exit 2
 }
 
+ARG_BEFORE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --dry-run) DRY_RUN=1 ;;
+    --dry-run) DRY_RUN=1; shift; continue ;;
     --set-origin)
+      [ "$MODE" = repair ] || refuse_set_origin_mix
+      [ "$ARG_BEFORE" -eq 0 ] || refuse_set_origin_spelling
       [ "$#" -ge 2 ] || { echo "install.sh: --set-origin needs a URL (try --help)" >&2; exit 2; }
-      set_origin_arg "$2"
+      MODE=set-origin SET_ORIGIN_URL="$2" SET_ORIGIN_ASKED=1
       shift
-      SET_ORIGIN_ASKED=1
       ;;
-    --set-origin=*) set_origin_arg "${1#--set-origin=}"; SET_ORIGIN_ASKED=1 ;;
+    --set-origin=*) refuse_set_origin_spelling ;;
     --check)   MODE=check ;;
     --check-workspace) MODE=check-workspace ;;
     --no-mcp)  DO_MCP=0 ;;
@@ -115,6 +121,7 @@ while [ "$#" -gt 0 ]; do
       exit 2
       ;;
   esac
+  ARG_BEFORE=1
   shift
 done
 [ "$SET_ORIGIN_ASKED" -eq 0 ] || [ "$MODE" = set-origin ] || refuse_set_origin_mix
@@ -1005,6 +1012,8 @@ runtime_entry() {
 #   <store>/previous -> releases/<tag>     what --rollback puts back
 #   <store>/.lock/                         held by the one run changing the store
 #   <store>/.switch                        journal of a switch in progress
+#   <store>/.unsealed                      the one release a run has open for
+#                                          writing (release_open)
 #
 # Every link in ~/.claude points THROUGH <store>/current, so what is in effect
 # changes with one rename(2) of `current`, and nothing in a clone — its branch,
@@ -1018,6 +1027,7 @@ STORE_PHYS=''
 RELEASE_MANIFEST='.release.json'
 RELEASE_SCHEMA='harness-release/v1'
 SWITCH_JOURNAL='.switch'
+UNSEALED_MARK='.unsealed'
 ORIGIN_PIN='origin'
 # The longest origin URL that is pinned, and the most of a name read from a
 # clone's config that is worked on: bash cuts longer text in quadratic time.
@@ -1034,10 +1044,10 @@ SOURCE_SETTING_RE='^(claude_?)?harness_?source$'
 STAGE=''
 RUN_WORK=''
 ORIGIN_GITDIR=''
-# The release directory release_record_origin has open for its rename.
+# The release this run has open for writing (release_open).
 UNSEALED=''
 release_cleanup() {
-  [ -z "$UNSEALED" ] || chmod a-w "$UNSEALED" 2>/dev/null || true
+  [ -z "$UNSEALED" ] || release_close "$UNSEALED" 2>/dev/null || true
   [ -z "$STAGE" ] || remove_tree "$STAGE"
   [ -z "$RUN_WORK" ] || remove_tree "$RUN_WORK"
   [ -z "$SETTINGS_STAGED" ] || rm -f "$SETTINGS_STAGED"
@@ -1139,6 +1149,34 @@ rel_git() {
   "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$REPO_DIR" "$@"
 }
 
+# clone_limited <command...> — a read of the clone's git config, ended by SIGALRM
+# (status 142) after CLONE_WAIT seconds: every agent session can write that
+# config, and an include of a FIFO in it blocks git for ever (SR-57). perl's
+# alarm outlives the exec. 127 without perl: nothing is read without the limit.
+CLONE_WAIT=10
+clone_limited() {
+  command -v perl >/dev/null 2>&1 || return 127
+  perl -e '$SIG{ALRM} = "DEFAULT"; alarm shift; exec { $ARGV[0] } @ARGV or exit 126' "$CLONE_WAIT" "$@" </dev/null
+}
+
+# clone_git_answers — does git get through this clone's config at all? Asked
+# before the steps that ask git about the clone without a limit of their own.
+# Only "no answer in time" is 1, and it is remembered: any other failure, and a
+# missing perl, are for those steps to report.
+CLONE_STUCK=0
+clone_git_answers() {
+  local rc=0
+  [ "$CLONE_STUCK" -eq 0 ] || return 1
+  { clone_limited env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
+      git -C "$REPO_DIR" config --get core.hooksPath >/dev/null || rc=$?; } 2>/dev/null
+  [ "$rc" -ne 142 ] || CLONE_STUCK=1
+  [ "$CLONE_STUCK" -eq 0 ]
+}
+clone_stuck_why() {
+  printf "git did not get through this clone's config (%s) in %s seconds — an include in it may name something that never answers; look at the include.path entries there" \
+    "$(show_text "$REPO_DIR/.git")" "$CLONE_WAIT"
+}
+
 # git on the FRESH repository a release is fetched into (fresh_repo), with no
 # configuration at all: every object in it arrived through git's own transfer,
 # which computes each object's id from its content, so a tree or commit read
@@ -1153,12 +1191,18 @@ fresh_git() {
 # — no remote.*.uploadpack, core.sshCommand, url.*.insteadOf, credential helper,
 # proxy or promisor — but the operator's own system and global config are read,
 # as they are by every git command the operator runs: that is where a credential
-# helper, an insteadOf rewrite or a proxy for a private origin lives, and no
-# agent can write it. The environment still cannot select a repository or inject
-# configuration (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT), nor allow a transport
-# origin_net turns off: git reads GIT_ALLOW_PROTOCOL before protocol.*.allow. The
-# rest is the Operator's own and inherited on purpose, as that config is:
-# GIT_SSH*, GIT_PROXY_COMMAND, GIT_ASKPASS, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM.
+# helper, an insteadOf rewrite or a proxy for a private origin lives. WHICH files
+# those are is the environment's to say (HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL,
+# GIT_CONFIG_SYSTEM), and that environment is the caller's: the Operator's in a
+# run the Operator starts, an agent session's in a --check that session starts,
+# which can so redirect the pinned URL. PATH does the same for git itself, so
+# dropping single variables would settle nothing: a run's answer is worth no more
+# than the environment it was started in (SR-59, docs/security.md). What is
+# dropped here keeps out what is left behind unseen: the environment cannot select
+# a repository or inject configuration (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT),
+# nor allow a transport origin_net turns off: git reads GIT_ALLOW_PROTOCOL before
+# protocol.*.allow. GIT_SSH*, GIT_PROXY_COMMAND and GIT_ASKPASS are inherited on
+# purpose, as that config is.
 ORIGIN_NET_ENV=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR
   -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
   -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT
@@ -1221,15 +1265,32 @@ origin_err() {  # <url>
 # origin_show <url> — the URL as it may be printed, a refused one included:
 # origin_mask's, as printable ASCII (SR-47: a clone names it, and a C1 control or
 # a bidi override would steer or disguise the line the Operator judges the origin
-# by). No other function prints an origin URL; what is recorded or handed to git
-# is the URL itself.
+# by). No other function but origin_show_whole prints an origin URL; what is
+# recorded or handed to git is the URL itself.
 origin_show() {
-  local u; u="$(origin_mask "$1")"
-  # The query or fragment of an http(s) URL can hold a token.
-  case "$u" in
-    [Hh][Tt][Tt][Pp]://*[?#]*|[Hh][Tt][Tt][Pp][Ss]://*[?#]*) u="${u%%[?#]*}?***" ;;
-  esac
+  local u head; u="$(origin_mask "$1")"
+  # A query or fragment can hold a token, whatever comes before the URL it is in
+  # (a space, a helper, a scheme git does not know: SR-55). Only a plain path, no
+  # ':' in it before that, is shown with its '?' or '#'.
+  head="${u%%[?#]*}"
+  if [ "$head" != "$u" ]; then
+    case "$head" in
+      *:*) u="$head?***" ;;
+      /*|./*|../*) ;;
+      *) u="$head?***" ;;
+    esac
+  fi
   show_text "$u"
+}
+
+# origin_show_whole <url> — a URL origin_url_problem has passed, as --set-origin
+# shows it: with the user name of an ssh or scp-like one, which can decide which
+# repository is meant (user@host:path is relative to that user's home), so the
+# Operator would otherwise confirm what the prompt hides (SR-56). Such a URL is
+# printable ASCII and holds a user name at most, never a password. Everywhere
+# else origin_show prints it.
+origin_show_whole() {
+  case "$1" in https://*) origin_show "$1" ;; *) show_text "$1" ;; esac
 }
 
 # origin_mask <url> — the URL without its user-info, otherwise byte for byte: no
@@ -1256,66 +1317,84 @@ origin_mask() {
 
 # origin_url_problem <url> — why install.sh neither pins nor asks <url> (and
 # return 1); nothing and 0 for one it does. It is judged byte by byte (the C
-# locale). Refused, each with its reason:
-#   - a leading '-' (an option), a byte outside printable ASCII, a control
-#     character among them (SR-48), more than ORIGIN_MAX characters;
+# locale). Taken, and nothing else (SR-55):
+#   - https://, ssh://, git+ssh:// and ssh+git://, in lower case. git runs a
+#     program git-remote-<scheme> from PATH for every scheme it does not handle
+#     itself, and it compares its own names case by case;
+#   - the scp-like form, [user@]host:path, the host an IPv6 address in brackets
+#     too (CR-40);
+#   - an absolute path.
+# Refused, each with its reason:
+#   - http:// and git://, which do not authenticate the server;
 #   - a transport helper, recognised as git does it: letters, digits, '+', '.'
 #     and '-' up to a '::' (ext::, fd::, https::). A '::' elsewhere is part of an
 #     address: ssh://git@[fd00::10]/x.git, [fd00::10]:x.git (CR-40);
+#   - a leading '-' (an option), a leading or trailing space, a byte outside
+#     printable ASCII, a control character among them (SR-48), more than
+#     ORIGIN_MAX characters;
 #   - what git and install.sh could resolve differently, or an agent could
 #     replace: a leading '~', a relative path, a file:// URL (git decodes it), a
 #     local path in a git checkout or led through one (SR-24);
 #   - what could hold a credential, which would be stored: any '@' but the one
-#     after a plain user name (which http(s) may not have either:
-#     origin_drop_userinfo comes first), a query or fragment in http(s).
+#     after a plain user name (which https may not have either:
+#     origin_drop_userinfo comes first), a query or fragment in an https URL.
 ORIGIN_HELPER_RE='^[A-Za-z0-9+.-]*::'
 ORIGIN_USER_RE='^[^]@:/?#[]*@'
+ORIGIN_ANY_SCHEME_RE='^[^/:]*://'
+ORIGIN_SCP_RE='^([^]@:/?#[ ]+@)?([^]@:/[ ]+|\[[^]@/[ ]+\]):.'
 origin_url_problem() (
-  local u="$1" rest="$1" kind=url why='' p w
+  local u="$1" rest="$1" kind=scp why='' p w
   LC_ALL=C
   if [ "${#u}" -gt "$ORIGIN_MAX" ]; then
     echo "a URL of more than $ORIGIN_MAX characters is not one install.sh asks"
     exit 1
   fi
-  if [[ "$u" =~ $ORIGIN_SCHEME_RE ]]; then
-    rest="${u#"${BASH_REMATCH[0]}"}"
-  else
-    case "$u" in
-      /*) kind=path ;;
-      *)
-        # scp-like (host:path) when a ':' comes before the first '/'; else a path.
-        case "${u%%/*}" in *:*) ;; *) kind=relative ;; esac
-        ;;
-    esac
-  fi
+  case "$u" in
+    https://*|ssh://*|git+ssh://*|ssh+git://*) kind=url rest="${u#*://}" ;;
+    /*) kind=path ;;
+    *)
+      # scp-like (host:path) when a ':' comes before the first '/'; else a path.
+      case "${u%%/*}" in *:*) ;; *) kind=relative ;; esac
+      ;;
+  esac
   case "$u" in
     '') why="there is nothing to ask" ;;
     -*) why="a leading '-' is refused: git could read it as an option" ;;
     *[!\ -~]*) why="a control character or any other byte outside printable ASCII is refused" ;;
+    ' '*|*' ') why="a leading or trailing space is refused: it hides what kind of URL this is" ;;
     '~'*) why="a leading '~' is refused: write the absolute path" ;;
     [Ff][Ii][Ll][Ee]://*) why="a file:// URL is refused: name a local origin by its absolute path" ;;
+    [Hh][Tt][Tt][Pp]://*|[Gg][Ii][Tt]://*) why="http:// and git:// are refused: they do not authenticate the server, so whoever is on the way to it can answer in its place (use https:// or ssh)" ;;
   esac
   if [ -n "$why" ]; then :
   elif [[ "$u" =~ $ORIGIN_HELPER_RE ]]; then
     why="a transport helper ('<helper>::') is refused"
+  elif [ "$kind" != url ] && [[ "$u" =~ $ORIGIN_ANY_SCHEME_RE ]]; then
+    why="its scheme is refused: only https://, ssh://, git+ssh:// and ssh+git:// are asked, in lower case (git runs a program named after any scheme it does not handle itself)"
   elif [ "$kind" = relative ]; then
     why="a relative path is refused: name a local origin by its absolute path"
   elif [ "$kind" = path ]; then
     case "$u" in *:*@*) why="a ':' before an '@' is refused: it could be a password, which is never stored" ;; esac
-    # git takes <path>.git where <path> is no repository.
-    for p in "$u" "$u.git"; do
+    # The paths git opens for it: without the slashes it ends in, which git
+    # strips (R65), and <path>.git where <path> is no repository.
+    p="$(origin_path_plain "$u")"
+    for p in "$p" "$p.git"; do
       [ -z "$why" ] || break
-      ! w="$(origin_path_workspace "$p")" \
-        || why="it lies in, or is led through, a git checkout ($(show_text "$w")), where an agent can replace it: name an origin outside every checkout"
+      if w="$(origin_path_workspace "$p")"; then
+        why="it lies in, or is led through, a git checkout ($(show_text "$w")), where an agent can replace it: name an origin outside every checkout"
+      elif origin_path_gitfile "$p"; then
+        why="it is a file that sends git to another directory ('gitdir:'): name that repository itself"
+      fi
     done
   else
     case "$u" in
-      [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
-        case "$rest" in *[?#]*) why="a query or a fragment is refused: it could hold a token, which is never stored" ;; esac
-        ;;
+      https://*) case "$rest" in *[?#]*) why="a query or a fragment is refused: it could hold a token, which is never stored" ;; esac ;;
       *) [[ ! "$rest" =~ $ORIGIN_USER_RE ]] || rest="${rest#"${BASH_REMATCH[0]}"}" ;;
     esac
     case "$rest" in *@*) why="an '@' after anything but a plain user name is refused: what comes before it could be a password, which is never stored (write an '@' in a URL's path as %40)" ;; esac
+    if [ -z "$why" ] && [ "$kind" = scp ] && [[ ! "$u" =~ $ORIGIN_SCP_RE ]]; then
+      why="it is neither a URL, nor user@host:path, nor an absolute path"
+    fi
   fi
   [ -n "$why" ] || exit 0
   [ -z "$u" ] || u="$(origin_show "$u")"
@@ -1332,6 +1411,47 @@ origin_path_workspace() {
   while [ -n "$p" ]; do
     to="$(link_leads_to "$p")" || { printf '%s' "$p"; return 0; }
     ! in_workspace "$to" || return 0
+    p="${p%/*}"
+  done
+  return 1
+}
+
+# origin_path_plain <absolute path> — the path without the slashes it ends in.
+origin_path_plain() {
+  local p="$1"
+  while [ "$p" != / ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  printf '%s' "$p"
+}
+
+# origin_path_gitfile <absolute path> — is it a file that names another git
+# directory? git goes there, wherever it is, so what was judged is not what would
+# be asked.
+origin_path_gitfile() {
+  local head=''
+  [ -f "$1" ] || return 1
+  IFS= read -r -n 7 head 2>/dev/null <"$1" || true
+  [ "$head" = 'gitdir:' ]
+}
+
+# origin_path_shared <absolute path> — print a directory on the way to the local
+# origin <path>, or that path itself, which group or others can write, the nearest
+# first, and return 0; 1 when there is none. Every link on the way is followed.
+# Such an origin is pinned with a warning, not refused (SR-58): what an agent
+# session can write is more than the mode bits say (its project, its temp
+# directory), so this names the plain case and docs/security.md the rule.
+origin_path_shared() {
+  local p at d
+  p="$(origin_path_plain "$1")"
+  [ -e "$p" ] || p="$p.git"
+  while [ -n "$p" ]; do
+    at="$(link_leads_to "$p")" || at=''
+    while [ -n "$at" ]; do
+      d="$(perms "$at" 2>/dev/null)" || d=''
+      case "$d" in *[2367][0-7]|*[0-7][2367]) printf '%s' "$at"; return 0 ;; esac
+      [ "$at" != / ] || break
+      at="${at%/*}"
+      at="${at:-/}"
+    done
     p="${p%/*}"
   done
   return 1
@@ -1357,6 +1477,23 @@ origin_bare() {
     *:*) [[ ! "$u" =~ $ORIGIN_USER_RE ]] || u="${u#"${BASH_REMATCH[0]}"}" ;;
   esac
   printf '%s' "$u"
+}
+
+# origin_user <url> — print the user name of an ssh or scp-like URL, without a
+# password that follows it, and return 0; 1 for an http(s) URL, whose user-info
+# names no repository, and for a path. Not to be printed.
+origin_user() {
+  local u="$1" auth
+  case "$u" in
+    /*|[Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) return 1 ;;
+  esac
+  if [[ "$u" =~ $ORIGIN_SCHEME_RE ]]; then
+    u="${u#"${BASH_REMATCH[0]}"}" auth="${u%%/*}"
+  else
+    auth="${u%%/*}"
+    case "$auth" in *:*) ;; *) return 1 ;; esac
+  fi
+  case "$auth" in *@*) auth="${auth%@*}"; printf '%s' "${auth%%:*}" ;; esac
 }
 
 # origin_user_note <url> <url> — said after two URLs that are printed alike: they
@@ -1407,24 +1544,46 @@ release_origin_url() {
 }
 
 # clone_origin_other <url> — print the origin this clone names, as it may be
-# shown, and return 0 when it is another than <url>, user-info aside; 1 when it
-# is the same, or there is none to compare (a release's own copy has no clone).
+# shown, and return 0 when it is another than <url>; 1 when it is the same, or
+# there is none to compare (a release's own copy has no clone); 2, printing why,
+# when the clone's config could not be read, 3 when that is because git gave no
+# answer in time. User-info is left out of the comparison, but for the user name
+# of an ssh or scp-like URL: it can name another repository (SR-56), so that it
+# differs is said, without the name.
 clone_origin_other() {
-  local u
+  local u rc=0 mine theirs note=''
   ! runs_from_release || return 1
-  u="$(rel_git config --get remote.origin.url 2>/dev/null)" && [ -n "$u" ] || return 1
+  { u="$(clone_limited "${REL_GIT_ENV[@]}" git "${REL_GIT_OPTS[@]}" -C "$REPO_DIR" config --get remote.origin.url)" || rc=$?; } 2>/dev/null
+  case "$rc" in
+    0) [ -n "$u" ] || return 1 ;;
+    1) return 1 ;;
+    142) clone_stuck_why; return 3 ;;
+    127) printf 'perl, which limits how long that may take, or git is not on PATH'; return 2 ;;
+    *) printf "git config exited %s on this clone's config" "$rc"; return 2 ;;
+  esac
   # Not even a part of it is shown: a cut could take the '@' off a password.
   if [ "${#u}" -gt "$ORIGIN_MAX" ]; then printf 'a URL of more than %s characters' "$ORIGIN_MAX"; return 0; fi
-  [ "$(origin_bare "$u")" != "$(origin_bare "$1")" ] || return 1
+  if theirs="$(origin_user "$u")" && mine="$(origin_user "$1")" && [ "$theirs" != "$mine" ]; then
+    note=", with another user name, which is not printed"
+  fi
+  [ -n "$note" ] || [ "$(origin_bare "$u")" != "$(origin_bare "$1")" ] || return 1
   origin_show "$u"
+  printf '%s' "$note"
 }
 
 # clone_origin_warn — the one thing the clone's own origin is good for. Not said
 # by --check, whose answer is the same from every clone.
 clone_origin_warn() {
-  local other
-  ! other="$(clone_origin_other "$ORIGIN_URL")" \
-    || warn "this clone names another origin ($other) than the one pinned in the release store ($(origin_show "$ORIGIN_URL")) — the pinned one is asked. If the releases have moved, pin the new origin: bash scripts/install.sh --set-origin <url>"
+  local other rc=0
+  other="$(clone_origin_other "$ORIGIN_URL")" || rc=$?
+  case "$rc" in
+    0) warn "this clone names another origin ($other) than the one pinned in the release store ($(origin_show "$ORIGIN_URL")) — the pinned one is asked. If the releases have moved, pin the new origin: bash scripts/install.sh --set-origin <url>" ;;
+    1) ;;
+    *)
+      [ "$rc" -ne 3 ] || CLONE_STUCK=1
+      warn "the origin this clone names was not compared with the pinned one, which is asked: $other"
+      ;;
+  esac
 }
 
 # origin_pin_write <url> — replace the pin with one rename(2); the lock is held.
@@ -1445,8 +1604,9 @@ origin_pin_write() {
 # prompt and no boundary: a program can hold a terminal too. What keeps an agent
 # session out is that its sandbox cannot write the store. Nothing is created
 # before the answer; an unusable pin is replaced like any other.
+# DEFERRED: AB#1134 (CR-44, CR-48, CR-49, R66, R67, R70)
 set_origin() {
-  local new="$SET_ORIGIN_URL" old='' was=none rc=0 why other ans=''
+  local new="$SET_ORIGIN_URL" old='' was=none rc=0 why other ans='' shared
   # An http(s) URL's user-info goes before anything is judged, shown or stored.
   case "$new" in
     [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
@@ -1458,14 +1618,26 @@ set_origin() {
   fi
   origin_pin_read || rc=$?
   case "$rc" in
-    0) old="$ORIGIN_URL" was="$(origin_show "$old")" ;;
+    0) old="$ORIGIN_URL" was="$(origin_show_whole "$old")" ;;
     1) ;;
     *) was="unusable, it $ORIGIN_PIN_WHY" ;;
   esac
   say "== The origin of every release on this machine =="
   say "  pinned now: $was"
-  say "  to be pinned: $(origin_show "$new")$(origin_user_note "$old" "$new")"
-  ! other="$(clone_origin_other "$new")" || say "  this clone names another: $other"
+  say "  to be pinned: $(origin_show_whole "$new")"
+  rc=0
+  other="$(clone_origin_other "$new")" || rc=$?
+  case "$rc" in
+    0) say "  this clone names another: $other" ;;
+    1) ;;
+    *) warn "the origin this clone names was not compared with it: $other" ;;
+  esac
+  case "$new" in
+    /*)
+      ! shared="$(origin_path_shared "$new")" \
+        || warn "$(show_text "$shared"), on the way to that origin, is writable by group or others: whoever can write there, an agent session included, may put another repository in its place — keep a local origin outside everything a session can write"
+      ;;
+  esac
   if ! do_apply; then
     act "ask for \"yes\" on the terminal, then write $STORE/$ORIGIN_PIN"
     return 0
@@ -1481,13 +1653,15 @@ set_origin() {
     return 0
   fi
   store_prepare && store_lock || return 0
+  store_sweep
+  [ "$fail" -eq 0 ] || return 0
   origin_pin_read || true
   if [ "$ORIGIN_URL" != "$old" ]; then
     bad "another run changed $STORE/$ORIGIN_PIN while this one asked — it is left as that run wrote it; re-run"
     return 0
   fi
   origin_pin_write "$new" || return 0
-  ok "origin pinned: $(origin_show "$new") ($STORE/$ORIGIN_PIN)"
+  ok "origin pinned: $(origin_show_whole "$new") ($STORE/$ORIGIN_PIN)"
   if [ "$new" != "$old" ] && [ -L "$STORE/current" ]; then
     say "  a release recorded under another origin is refused by --check, a repair and a rollback until it is rolled out again: bash scripts/install.sh --release <tag>"
   fi
@@ -1911,6 +2085,53 @@ store_unlock() {
   LOCK_HELD=0
 }
 
+# release_open <tag> — make the directory of release <tag> in the store writable,
+# to rename something in it or to rename it, and to put a new copy in its place:
+# only between this and release_close is a release not sealed (SR-20). The marker
+# is written BEFORE the first chmod, so a run killed outright at any point in
+# between leaves the name of the one release the next run that holds the lock has
+# to seal again (store_sweep, CR-43); a run that ends otherwise closes it itself
+# (release_cleanup). The lock is held. 1, with the reason recorded, when it could
+# not be opened.
+release_open() {
+  local dir="$STORE/releases/$1" mark="$STORE/$UNSEALED_MARK"
+  UNSEALED="$1"
+  if ! rm -f "$mark" || ! printf '%s\n' "$1" >"$mark"; then
+    UNSEALED=''
+    bad "could not write $mark, which names the release this run is about to change — nothing was changed"
+    return 1
+  fi
+  if [ -d "$dir" ] && [ ! -L "$dir" ] && ! chmod u+w "$dir"; then
+    release_close "$1" || true
+    bad "could not make $dir writable to change it — it is unchanged"
+    return 1
+  fi
+}
+
+# release_close <tag> — seal the release's directory again and, once it is,
+# remove the marker. One that is not there (moved aside) needs no seal.
+release_close() {
+  local dir="$STORE/releases/$1"
+  if [ -d "$dir" ] && [ ! -L "$dir" ]; then chmod a-w "$dir" || return 1; fi
+  rm -f "$STORE/$UNSEALED_MARK" || return 1
+  UNSEALED=''
+}
+
+# release_left_open — print the release a killed run left open, by the marker; 1
+# when there is no marker, 2 when it is not one release_open wrote. It is judged
+# like any input: a regular file holding one line, a release name, so what it can
+# name is a directory in this store's releases/ and nothing else.
+release_left_open() {
+  local mark="$STORE/$UNSEALED_MARK" tag='' n
+  [ -e "$mark" ] || [ -L "$mark" ] || return 1
+  [ -f "$mark" ] && [ ! -L "$mark" ] || return 2
+  n="$(wc -c 2>/dev/null <"$mark" | tr -d ' ')" || n=''
+  [ -n "$n" ] && [ "$n" -le 129 ] || return 2
+  IFS= read -r tag 2>/dev/null <"$mark" || return 2
+  release_name_ok "$tag" && [ "$n" -eq "$((${#tag} + 1))" ] || return 2
+  printf '%s' "$tag"
+}
+
 # DEFERRED: AB#1134
 # work_dir_live <dir> — may a run still be using this work directory? Its owner's
 # pid is alive, or it names no owner and is less than a minute old: made a
@@ -1926,7 +2147,9 @@ work_dir_live() {
 }
 
 # store_sweep — with the lock held, finish what a killed run left in the store
-# (SR-22, CR-14): a release copy moved aside to be replaced (.retired.<tag>.<pid>)
+# (SR-22, CR-14, CR-43): the release it had open for writing is sealed again,
+# whatever it holds, since what is judged after is its content, not the marker
+# (release_left_open); a release copy moved aside to be replaced (.retired.<tag>.<pid>)
 # goes back when releases/<tag> is missing — a `previous` naming it would
 # otherwise dangle — and is removed when it was replaced; a staging directory,
 # a half-made pointer and a broken lock's remains are removed, and so is a work
@@ -1934,19 +2157,35 @@ work_dir_live() {
 # without the lock, and a check whose directory is taken away fails for nothing
 # (SR-30). What it puts back is still verified before it is ever put into effect.
 store_sweep() {
-  local p name tag
+  local p name tag rc=0
   [ "$LOCK_HELD" -eq 1 ] || return 0
+  tag="$(release_left_open)" || rc=$?
+  case "$rc" in
+    0)
+      if release_close "$tag"; then
+        say "note: an interrupted run had releases/$tag open for writing — it is sealed read-only again"
+      else
+        bad "could not seal $STORE/releases/$tag again, which an interrupted run had open for writing — make it read-only by hand (chmod a-w), then re-run"
+      fi
+      ;;
+    2)
+      warn "$STORE/$UNSEALED_MARK is not a marker install.sh wrote — removed; it sealed nothing"
+      remove_tree "$STORE/$UNSEALED_MARK"
+      ;;
+  esac
   for p in "$STORE"/.retired.*; do
     [ -e "$p" ] || [ -L "$p" ] || continue
     name="${p##*/}" tag="${name#.retired.}" tag="${tag%.*}"
     if release_name_ok "$tag" && [ ! -e "$STORE/releases/$tag" ] && [ ! -L "$STORE/releases/$tag" ] \
        && [ -d "$p" ] && [ ! -L "$p" ]; then
+      release_open "$tag" || continue
       chmod u+w "$p" 2>/dev/null || true
       if mv "$p" "$STORE/releases/$tag" 2>/dev/null; then
-        chmod a-w "$STORE/releases/$tag" 2>/dev/null || true
+        release_close "$tag" || bad "could not seal $STORE/releases/$tag read-only"
         say "note: put back releases/$tag, which an interrupted run had moved aside to replace"
         continue
       fi
+      release_close "$tag" || true
       bad "could not put $p back as $STORE/releases/$tag — move it back by hand, then re-run"
       continue
     fi
@@ -2323,6 +2562,10 @@ release_verify_tag() {
       return 1
       ;;
   esac
+  if ! clone_git_answers; then
+    bad "the clone's tag $(skills_show "$tag") cannot be read: $(clone_stuck_why)"
+    return 1
+  fi
   if ! release_name_ok "$tag" || ! rel_git check-ref-format "refs/tags/$tag" >/dev/null 2>&1; then
     bad "'$tag' is not a release tag this installer can store (letters, digits, '.', '_', '+', '-'; at most 128)"
     return 1
@@ -2614,8 +2857,8 @@ release_export() {
 # verified against its commit as the pinned origin publishes it, records another
 # origin: record the pinned one, with one rename(2). So the release in effect can
 # be rolled out again after its origin moved (CR-25), without a moment in which
-# `current` names nothing. The directory, sealed again after it, is resealed by
-# the EXIT trap too (release_cleanup). Under --dry-run it is only named.
+# `current` names nothing. The release is open for writing for that rename alone
+# (release_open). Under --dry-run it is only named.
 release_record_origin() {
   local m="$1/$RELEASE_MANIFEST" new rc=0
   [ "$(jq -r '.origin // empty' "$m" 2>/dev/null)" != "$ORIGIN_URL" ] || return 0
@@ -2626,10 +2869,9 @@ release_record_origin() {
     bad "could not write a manifest of $2 that records the pinned origin — the old one is unchanged"
     return 1
   fi
-  UNSEALED="$1"
-  chmod u+w "$1" && atomic_rename "$new" "$m" || rc=1
-  chmod a-w "$1" || rc=1
-  UNSEALED=''
+  release_open "$2" || return 1
+  atomic_rename "$new" "$m" || rc=1
+  release_close "$2" || rc=1
   [ "$rc" -eq 0 ] || bad "could not replace the manifest of $2 in $1, or seal that directory again"
   return "$rc"
 }
@@ -3508,7 +3750,7 @@ register_mcp() {
 # entries left in its tree, its core.hooksPath — is --check-workspace's.
 CHECK_TAG=''
 check_projection() {
-  local rc=0 why have_release=0
+  local rc=0 why have_release=0 open='' open_rc=0 again
   say "== Release in effect =="
   if [ -z "$STORE" ]; then
     : # store_resolve has already said why there is no store
@@ -3516,10 +3758,16 @@ check_projection() {
     if [ -e "$STORE/$SWITCH_JOURNAL" ] || [ -L "$STORE/$SWITCH_JOURNAL" ]; then
       bad "$STORE/$SWITCH_JOURNAL records a switch a run did not finish — run 'bash scripts/install.sh' (it finishes or drops the switch), then check again"
     fi
+    open="$(release_left_open)" || open_rc=$?
+    case "$open_rc" in
+      0) bad "$STORE/$UNSEALED_MARK records that a run was ended while it had release $open open for writing — run 'bash scripts/install.sh' (it seals that release again before it judges it), then check again" ;;
+      2) bad "$STORE/$UNSEALED_MARK is not a marker install.sh wrote — run 'bash scripts/install.sh' (it removes it), then check again" ;;
+    esac
     release_pointer current || rc=$?
     case "$rc" in
       0)
-        CHECK_TAG="$REL_TAG"
+        CHECK_TAG="$REL_TAG" again="roll out another release, then $REL_TAG again"
+        [ "$open" != "$REL_TAG" ] || again="run 'bash scripts/install.sh' first, which seals it again"
         if [ -z "$RUN_WORK" ]; then
           : # main has already said why it cannot be verified: no pin, or no work directory
         elif why="$(release_manifest_problem "$REL_DIR" "$REL_TAG")"; then
@@ -3538,7 +3786,7 @@ check_projection() {
             ok "$REL_TAG is published: origin ($(origin_show "$REL_PUB_ORIGIN"), recorded at rollout) names commit $(jq -r '.commit' "$REL_DIR/$RELEASE_MANIFEST") as $REL_TAG"
             ok "$why"
           else
-            bad "the release in effect, $REL_TAG, $why — its copy in the store is not what was rolled out: roll out another release, then $REL_TAG again"
+            bad "the release in effect, $REL_TAG, $why — its copy in the store is not what was rolled out: $again"
           fi
         else
           bad "the release in effect, $REL_TAG, $why — roll it out again"
@@ -3673,6 +3921,10 @@ check_report() {
 check_workspace() {
   if runs_from_release; then
     bad "$(show_text "$REPO_DIR") is a release's own copy, not a clone of the harness — run install.sh --check-workspace from the clone it is to judge"
+    return 1
+  fi
+  if ! clone_git_answers; then
+    bad "this clone cannot be judged: $(clone_stuck_why)"
     return 1
   fi
   say "== Workspace: $(show_text "$REPO_DIR") (this clone — not the harness in effect) =="
@@ -4685,12 +4937,13 @@ rollout() {
   # replaced by this export: moved aside first, and PUT BACK when the export
   # cannot take its place (CR-14, R28), so `previous` never dangles; a run
   # killed in between leaves it aside, and the next run's store_sweep puts it
-  # back. A sealed release is made writable only to be moved (SR-20).
+  # back. A sealed release is made writable only to be moved, and the new copy
+  # is sealed once it is in place (SR-20, release_open).
+  release_open "$tag" || return 0
   if [ -e "$STORE/releases/$tag" ] || [ -L "$STORE/releases/$tag" ]; then
     retired="$STORE/.retired.$tag.$$"
-    [ -L "$STORE/releases/$tag" ] || chmod u+w "$STORE/releases/$tag" 2>/dev/null || true
     if ! mv "$STORE/releases/$tag" "$retired"; then
-      [ -L "$STORE/releases/$tag" ] || chmod a-w "$STORE/releases/$tag" 2>/dev/null || true
+      release_close "$tag" || true
       bad "could not move the stale $STORE/releases/$tag aside — it is unchanged"
       return 0
     fi
@@ -4699,16 +4952,16 @@ rollout() {
     bad "could not move the staged $tag into $STORE/releases — nothing was put into effect"
     if [ -n "$retired" ]; then
       if mv "$retired" "$STORE/releases/$tag"; then
-        [ -L "$STORE/releases/$tag" ] || chmod a-w "$STORE/releases/$tag" 2>/dev/null || true
         say "  the earlier releases/$tag is back in place"
       else
         bad "could not put the earlier $STORE/releases/$tag back from $retired — the next run puts it back (or move it back by hand)"
       fi
     fi
+    release_close "$tag" || true
     return 0
   fi
   STAGE=''
-  chmod 555 "$STORE/releases/$tag" || { bad "could not seal $STORE/releases/$tag read-only"; return 0; }
+  release_close "$tag" || { bad "could not seal $STORE/releases/$tag read-only"; return 0; }
   [ -z "$retired" ] || remove_tree "$retired"
 
   switch_begin "$tag" "$cur" || return 0
@@ -4822,7 +5075,11 @@ WORKSPACE_FINDINGS=0
 workspace_step() {
   local before="${#failures[@]}"
   [ -e "$REPO_DIR/.git" ] || return 0
-  install_git_hooks
+  if clone_git_answers; then
+    install_git_hooks
+  else
+    bad "this clone's git wiring was neither judged nor changed: $(clone_stuck_why)"
+  fi
   WORKSPACE_FINDINGS=$(( ${#failures[@]} - before ))
 }
 
@@ -4833,7 +5090,7 @@ main() {
     return 0
   fi
 
-  local label="$MODE"
+  local label="$MODE" open
   [ "$DRY_RUN" -eq 0 ] || label="$MODE, dry run"
   say "dotfiles-claude install ($label)"
   if runs_from_release; then
@@ -4901,6 +5158,9 @@ main() {
       STORE_ABSENT=1
     else
       { [ ! -d "$STORE" ] || release_origin_url; } && work_begin || true
+      if open="$(release_left_open)"; then
+        warn "an interrupted run left release $open open for writing: a run that is no dry run seals it again first"
+      fi
     fi
   fi
   [ "$fail" -ne 0 ] || [ "$STORE_ABSENT" -eq 1 ] || clone_origin_warn

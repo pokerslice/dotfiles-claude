@@ -963,11 +963,20 @@ before the first rollout. The pin is one URL in the release store
 - A stored release whose manifest names another origin is refused by a rollback,
   a repair and `--check`, so a manifest does not choose what it is verified
   against. After the pin was changed, a new rollout records the release anew.
-- `--set-origin` shows the old and the new URL and pins nothing unless `yes` is
-  typed on a terminal. It refuses a transport helper, a relative path, a leading
-  `~`, a `file://` URL, a local path in a git checkout or led through one, and
-  any byte outside printable ASCII. No password is stored: an http(s) URL's
-  user-info is dropped, and a password in any other URL is refused.
+- `--set-origin` shows the old and the new URL, the user name of an ssh one
+  included, and pins nothing unless `yes` is typed on a terminal. It takes an
+  `https://`, `ssh://`, `git+ssh://` or `ssh+git://` URL, `user@host:path` or an
+  absolute path, and refuses the rest: `http://` and `git://`, which do not
+  authenticate the server; every other scheme and a transport helper, for which
+  git runs a program from `PATH`; a relative path, a leading `~`, a `file://`
+  URL, a local path in a git checkout or led through one, and any byte outside
+  printable ASCII. No password is stored: an https URL's user-info is dropped,
+  and a password in an ssh URL is refused.
+- An include in the clone's config of something that never answers (a FIFO) does
+  not hang a rollback, a repair or `--set-origin`: git is given ten seconds to
+  read that config, and then the origin the clone names goes uncompared and its
+  git wiring unjudged, by name. (A config changed just after that read can still
+  hold up the wiring step, which comes when the release step is done.)
 
 Limits of what ships:
 
@@ -976,10 +985,26 @@ Limits of what ships:
 - **The installer that enforces the pin is the clone's own (AB#1073)**, a file an
   agent session can write. A changed copy need not read the pin; the store's own
   sealed copy, which an agent session runs `--check` from, does.
+- **A local origin must lie outside everything a session can write.** Whoever can
+  write the repository, or a directory on the way to it, decides what it
+  publishes. `install.sh` refuses only a path in or through a git checkout. It
+  warns, before the question, about one that group or others can write (a shared
+  temp directory, say), and it cannot tell what else a session's sandbox lets it
+  write: its temp directory, a project that is no checkout.
+- **A run's answer is only as trustworthy as the environment it was started in.**
+  `PATH` decides which `git` runs, and `HOME`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME` which git config is read, where an
+  `insteadOf` redirects the pinned URL. An agent session that runs `--check`
+  controls all of them, so its verdict can hide that a release was withdrawn or
+  its tag moved. The Operator's own run, from the Operator's own shell, is the one
+  to rely on.
 - **The two prompts are prompts, not a boundary.** The `permissions.ask` rules
-  match a literal command prefix, so another spelling (an absolute path, an
-  environment prefix, the copy in a store that is not the default one) runs
-  without that prompt. The terminal confirmation is the other half, and a program
+  match a literal command prefix. The installer takes `--set-origin <url>` only
+  as its first argument (after `--dry-run` it pins nothing), so no order of its
+  own arguments avoids them. Another spelling of the command does, and runs without
+  that prompt: an absolute path or one from another directory, an environment
+  prefix, another shell or an option to it (`sh`, `bash -e`), the copy under a
+  release's own directory or in a store that is not the default one. The terminal confirmation is the other half, and a program
   that opens a terminal of its own can answer it. What stops a sandboxed session
   is that the release store is not on the sandbox's write list, and that the edit
   tools are denied it. A command run outside the sandbox can write the pin like

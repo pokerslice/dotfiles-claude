@@ -78,7 +78,8 @@ The store:
 ├── .install-work.*/               # a run's work directory (mode 700), removed
 │                                  # when it ends; a killed run's is swept by
 │                                  # the next locked run, a live run's is not
-└── .switch                        # journal of a switch in progress
+├── .switch                        # journal of a switch in progress
+└── .unsealed                      # the one release a run has open for writing
 ~/.claude/{CLAUDE.md,agents,hooks,boards,templates,skills/*,forge/*}
                                    # links through ~/.claude-harness/current/…
 ```
@@ -108,7 +109,10 @@ spelling may pass a symlink that lies in a checkout (`link_leads_to`).
 A first rollout has no release to put back: the new one stays
 in effect (nothing dangles), the run fails, and a plain run finishes it. A run killed outright leaves `.switch`,
 which the next run finishes or drops, and a release copy it had moved aside to
-replace is put back. Secrets seeding and the MCP registration come
+replace is put back. While a run has a stored release open for writing (to record a
+new origin in it, or to replace it) `.unsealed` names it (`release_open`): the next run
+that takes the lock seals that release again and judges its content as ever
+(`store_sweep`), and `--check`, which changes nothing, says so. Secrets seeding and the MCP registration come
 after the switch and never undo it.
 
 `install.sh --check` asks the pinned origin, which must be the one recorded in
