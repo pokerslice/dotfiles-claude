@@ -76,7 +76,8 @@ the two differ the section and its manifest row win.
   listed spellings and within the documented limits
   ([Approval gates](#approval-gates-for-high-risk-actions-partial-r6-req-382), partial).
 - **R7 (REQ-383)** — supply-chain integrity: pinned deps (partial — see the
-  unpinned residuals), Scorecard (deferred, AB#790), AI-BOM (aspirational)
+  unpinned residuals), the harness's own release origin pinned per machine
+  (partial), Scorecard (deferred, AB#790), AI-BOM (aspirational)
   ([Supply-chain integrity](#supply-chain-integrity-r7-req-383)).
 - **R8 (REQ-384)** — configuration and memory integrity
   ([Config and memory integrity](#config-and-memory-integrity-r8-req-384)).
@@ -610,7 +611,11 @@ non-overridable org-wide enforcement).
 `Bash(git push --force:*)` and `Bash(git push --force-with-lease:*)`
 (force-push, history rewrite), plus the forge port's `land_proposal` (spelled
 repo-relative, `~/.claude/forge/port.sh` and `$HOME/.claude/forge/port.sh`,
-with and without a leading `bash`) and the repo-relative spellings of
+with and without a leading `bash`), `install.sh --set-origin` (repo-relative, and
+as the release store's own copy, `~/.claude-harness/current/scripts/install.sh`
+and `$HOME/.claude-harness/current/scripts/install.sh`, with and without a leading
+`bash`; see [Release origin](#release-origin-partially-implemented-ab1072)) and the
+repo-relative spellings of
 `queue.sh integrate`.
 
 Limits of what ships:
@@ -938,6 +943,50 @@ install that finds the file changed, and the machine overlay
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.
+
+### Release origin (partially implemented, AB#1072)
+<!-- claim: release-origin -->
+
+The harness in effect is a published release, and where a release is published is
+itself a dependency to pin: an agent session can write the config of the clone
+the Operator runs `install.sh` from, its origin URL included. So the origin is
+**pinned per machine by the Operator**, with `install.sh --set-origin <url>`,
+before the first rollout. The pin is one URL in the release store
+(`~/.claude-harness/origin`). What `scripts/install.sh` does with it:
+
+- A rollout, a rollback, a repair, `--check` and their dry runs ask the pinned
+  origin and no other. Without a pin, or with one that is not a regular file of
+  the user's holding exactly one acceptable URL, they are refused, and the
+  clone's URL is never taken instead. (A rollout's dry run before any store
+  exists asks no origin at all.) A rollout, a rollback and a repair compare the
+  clone's URL with the pin, and a difference is a warning.
+- A stored release whose manifest names another origin is refused by a rollback,
+  a repair and `--check`, so a manifest does not choose what it is verified
+  against. After the pin was changed, a new rollout records the release anew.
+- `--set-origin` shows the old and the new URL and pins nothing unless `yes` is
+  typed on a terminal. It refuses a transport helper, a relative path, a leading
+  `~`, a `file://` URL, a local path in a git checkout or led through one, and
+  any byte outside printable ASCII. No password is stored: an http(s) URL's
+  user-info is dropped, and a password in any other URL is refused.
+
+Limits of what ships:
+
+- **Tag signatures are not verified yet (AB#1078).** Whoever can publish a tag on
+  the default branch of the pinned origin can publish a release.
+- **The installer that enforces the pin is the clone's own (AB#1073)**, a file an
+  agent session can write. A changed copy need not read the pin; the store's own
+  sealed copy, which an agent session runs `--check` from, does.
+- **The two prompts are prompts, not a boundary.** The `permissions.ask` rules
+  match a literal command prefix, so another spelling (an absolute path, an
+  environment prefix, the copy in a store that is not the default one) runs
+  without that prompt. The terminal confirmation is the other half, and a program
+  that opens a terminal of its own can answer it. What stops a sandboxed session
+  is that the release store is not on the sandbox's write list, and that the edit
+  tools are denied it. A command run outside the sandbox can write the pin like
+  any other file of the user's.
+- The Operator's own global git config and `GIT_SSH*`, `GIT_PROXY_COMMAND` and
+  `GIT_ASKPASS` apply when the origin is asked, on purpose: an `insteadOf` there
+  rewrites the pinned URL too. `GIT_ALLOW_PROTOCOL` does not apply.
 
 ### OpenSSF Scorecard (deferred, AB#790)
 <!-- claim: openssf-scorecard -->

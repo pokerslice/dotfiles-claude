@@ -48,10 +48,10 @@ publish() {
 }
 
 setup_file() {
-  # The two files under test, from the working tree: the template is otherwise
+  # The files under test, from the working tree: the template is otherwise
   # the committed HEAD, so an uncommitted (or a falsified) one would not be seen.
   fixture_repo_build_template "$REPO_ROOT" "$BATS_FILE_TMPDIR/template" "scripts/install.sh" \
-    "home/hooks/gate-tracked-edit.sh"
+    "home/hooks/gate-tracked-edit.sh" "home/settings.base.json"
   g -C "$BATS_FILE_TMPDIR/template" checkout -q -B main
   # The machine-local skill of "Machine-local additions survive a rollout" must
   # be one the AB#664 allowlist admits (it fails any other at the top rung), so
@@ -92,7 +92,14 @@ setup() {
 # test's temp directory itself, so it is made writable again first.
 teardown() { chmod -R u+w "$BATS_TEST_TMPDIR" 2>/dev/null || true; }
 
-rollout()  { run bash "$WS/scripts/install.sh" --no-mcp --release "$1"; }
+# pin [url] — the fixture's origin (or url) is the one the Operator pinned in the
+# store at hand. A rollout is refused without a pin, so rollout() makes sure of
+# one; a test that runs install.sh itself calls pin first.
+pin()      { fixture_pin_origin "$CLAUDE_HARNESS_STORE" "${1:-$ORIGIN}"; }
+rollout()  {
+  [ -e "$CLAUDE_HARNESS_STORE/origin" ] || pin
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$1"
+}
 realp()    { python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 
 # Every projected artifact comes from release $1: same content as the tag, linked
@@ -354,6 +361,7 @@ assert_artifacts_from() {
 # hardening (supporting, proves no scenario): the store override is honoured outside every checkout
 @test "hardening (supporting, proves no scenario): CLAUDE_HARNESS_STORE names the store the release is rolled into" {
   local alt="$BATS_TEST_TMPDIR/alt-store"
+  fixture_pin_origin "$alt" "$ORIGIN"
   CLAUDE_HARNESS_STORE="$alt" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -eq 0 ]
   [ -d "$alt/releases/$REL_A" ]
@@ -465,6 +473,7 @@ edit_attempt() {  # <tool> <path> [env assignments...]
 # hardening (supporting, proves no scenario): SR-1 — a store named by CLAUDE_HARNESS_STORE
 @test "hardening (supporting, proves no scenario): the edit gate refuses writes into a non-default store, with or without the variable" {
   local alt="$BATS_TEST_TMPDIR/alt-store"
+  fixture_pin_origin "$alt" "$ORIGIN"
   CLAUDE_HARNESS_STORE="$alt" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -eq 0 ]
   run edit_attempt Write "$alt/releases/$REL_A/home/CLAUDE.md" CLAUDE_HARNESS_STORE="$alt"
@@ -539,18 +548,26 @@ edit_attempt() {  # <tool> <path> [env assignments...]
 # hardening (supporting, proves no scenario): SR-4 — a transport helper is never asked
 @test "hardening (supporting, proves no scenario): an ext:: origin URL is refused and runs nothing" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
-  g -C "$WS" remote set-url origin "ext::sh -c touch% $PARENT/EXT"
+  pin "ext::sh -c touch% $PARENT/EXT"
   rollout "$REL_B"
   [ "$status" -ne 0 ]
   grep -qF "a transport helper ('<helper>::')" <<<"$output"
   [ ! -e "$PARENT/EXT" ]
   assert_artifacts_from "$REL_A"
+  # named by the clone it is a warning, and is no more run (AB#1072)
+  pin
+  g -C "$WS" remote set-url origin "ext::sh -c touch% $PARENT/EXT"
+  rollout "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -qF "warn: this clone names another origin (ext::sh -c touch% $PARENT/EXT) than the one pinned in the release store ($ORIGIN)" <<<"$output"
+  [ ! -e "$PARENT/EXT" ]
+  assert_artifacts_from "$REL_B"
 }
 
 # hardening (supporting, proves no scenario): R13 — the trust root is shown
 @test "hardening (supporting, proves no scenario): a rollout names the origin it verified the release against" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
-  grep -qF "ok:   $REL_A is published: on origin ($ORIGIN, the URL this clone names) at " <<<"$output"
+  grep -qF "ok:   $REL_A is published: on origin ($ORIGIN, the pinned one) at " <<<"$output"
 }
 
 # hardening (supporting, proves no scenario): SR-5 — --check re-hashes the release in effect
@@ -756,7 +773,8 @@ edit_attempt() {  # <tool> <path> [env assignments...]
 # hardening (supporting, proves no scenario): CR-4 — and is told how when it does not
 @test "hardening (supporting, proves no scenario): a home checkout that does not ignore the store is refused, naming the fix" {
   g -C "$HOME" init -q
-  rollout "$REL_A"
+  # (not through rollout, which would make the store to pin its origin)
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -ne 0 ]
   grep -qF "the release store $STORE is inside a git checkout ($HOME) that does not ignore it" <<<"$output"
   grep -qF "'/.claude-harness/' in $HOME/.gitignore" <<<"$output"
@@ -839,13 +857,14 @@ gate_write() {  # <hook> <path> [env args...]
   # a private origin reached through an insteadOf in the operator's global config
   printf '[url "%s"]\n\tinsteadOf = https://harness.example.invalid/harness.git\n' "$ORIGIN" > "$HOME/.gitconfig"
   g -C "$WS" remote set-url origin https://harness.example.invalid/harness.git
+  pin https://harness.example.invalid/harness.git
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   assert_artifacts_from "$REL_A"
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --check
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   # an origin that cannot be asked: refused, with git's own words
-  g -C "$WS" remote set-url origin "$PARENT/nowhere.git"
+  pin "$PARENT/nowhere.git"
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B"
   [ "$status" -ne 0 ]
   grep -qF "could not ask origin ($PARENT/nowhere.git) whether release $REL_B is published — git ls-remote failed: " <<<"$output"
@@ -963,6 +982,7 @@ gate_write() {  # <hook> <path> [env args...]
   done
   # a link the apply pass makes late (after hooks and agents moved onto the store) cannot be made
   shim "$PARENT/shim" ln last '*/skills/drain'
+  [ -e "$STORE/origin" ] || pin
   PATH="$PARENT/shim:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -ne 0 ]
   grep -qF "the first rollout of $REL_A stopped before it was whole — $REL_A stays in effect" <<<"$output"
@@ -990,6 +1010,7 @@ gate_write() {  # <hook> <path> [env args...]
   rollout "$REL_A"; [ "$status" -eq 0 ]
   rollout "$REL_B"; [ "$status" -eq 0 ]
   shim "$PARENT/shim" mv first '*/.staging.*'
+  [ -e "$STORE/origin" ] || pin
   PATH="$PARENT/shim:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -ne 0 ]
   grep -qF "the earlier releases/$REL_A is back in place" <<<"$output"
@@ -1351,7 +1372,10 @@ sr23_run() {  # <install.sh args...>
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   find "$HOME" "$WS" "$SR23_TMP" | LC_ALL=C sort | diff "$BATS_TEST_TMPDIR/files.before" -
   [ ! -s "$PARENT/made" ] || { cat "$PARENT/made" >&2; return 1; }
-  grep -qF "no release store exists yet ($STORE), so this dry run did not ask origin ($ORIGIN) whether $REL_A is published" <<<"$output"
+  grep -qF "no release store exists yet ($STORE), so this dry run did not ask origin whether $REL_A is published" <<<"$output"
+  # nor does it pass the clone's origin off as the one that will be asked (AB#1072)
+  grep -qF "a real run needs the origin pinned first, which creates the store: bash scripts/install.sh --set-origin <url>" <<<"$output"
+  lacks "$ORIGIN" -
   for line in "create the release store $STORE" \
               "export $REL_A ($(g -C "$WS" rev-parse "$REL_A^{commit}")) into $STORE/releases/$REL_A" \
               "point $STORE/current at releases/$REL_A" \
@@ -1370,6 +1394,7 @@ sr23_run() {  # <install.sh args...>
   [ ! -s "$PARENT/made" ] && [ ! -e "$STORE" ]
   # control: the stand-ins see what a rollout makes
   chmod 700 "$SR23_TMP"
+  pin
   sr23_run --release "$REL_A"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   grep -q '^mktemp ' "$PARENT/made" && grep -q '^mkdir ' "$PARENT/made"
@@ -1378,10 +1403,10 @@ sr23_run() {  # <install.sh args...>
 # hardening (supporting, proves no scenario): SR-25 — an origin that cannot be recorded is a named refusal
 @test "hardening (supporting, proves no scenario): SR-25 an origin path that does not resolve refuses the rollout with its reason and a non-zero exit" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
-  g -C "$WS" remote set-url origin ../no-such-dir/origin.git
+  pin ../no-such-dir/origin.git
   rollout "$REL_B"
   [ "$status" -ne 0 ]
-  grep -qF "this clone's origin URL ../no-such-dir/origin.git is a relative path whose directory does not resolve from $WS — refused" <<<"$output"
+  grep -qF "../no-such-dir/origin.git is not one install.sh asks: a relative path is refused" <<<"$output"
   grep -qF "install FAILED" <<<"$output"
   lacks "Done — release in effect" -
   assert_artifacts_from "$REL_A"
@@ -1399,12 +1424,15 @@ sr23_run() {  # <install.sh args...>
   [ "${#tok}" -eq 20 ] && [ "${#user}" -eq 19 ] && [ "${#pass}" -eq 18 ]
   printf '[url "%s"]\n\tinsteadOf = https://%s@harness.example.invalid/harness.git\n\tinsteadOf = https://%s:%s@harness.example.invalid/harness.git\n\tinsteadOf = %s\n' \
     "$ORIGIN" "$tok" "$user" "$pass" "$plain" > "$HOME/.gitconfig"
+  # the pin holds no user-info; the clone's origin, which does, is the same one
+  pin "$plain"
   g -C "$WS" remote set-url origin "https://$tok@harness.example.invalid/harness.git"
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   [ "$(jq -r '.origin' "$STORE/releases/$REL_A/.release.json")" = "$plain" ]
   lacks "$tok" "$STORE"
   lacks "$tok" -
+  lacks "this clone names another origin" -
   # user and password: both dropped
   g -C "$WS" remote set-url origin "https://$user:$pass@harness.example.invalid/harness.git"
   run env -u GIT_CONFIG_GLOBAL bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B"
@@ -1693,11 +1721,19 @@ SH
     grep -qxF "show=$u" <<<"$output" || { echo "$u: $output" >&2; return 1; }
   done
   # end to end: a refused transport helper, and a partial clone's remote named by its URL
-  g -C "$WS" remote set-url origin "ext::https://u:$S@h.invalid/x"
+  pin "ext::https://u:$S@h.invalid/x"
   rollout "$REL_A"
   [ "$status" -ne 0 ]
   grep -qF "a transport helper ('<helper>::')" <<<"$output"
   lacks "$S" -
+  # and the clone's origin, in the warning that it is not the pinned one (AB#1072)
+  pin
+  for u in "ext::https://u:$S@h.invalid/x" "https://h.invalid/x?token=$S" "https://h.invalid/x#$S"; do
+    g -C "$WS" remote set-url origin "$u"
+    run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
+    grep -qE "^warn: this clone names another origin \(.*h\.invalid" <<<"$output" || { echo "$output" >&2; return 1; }
+    lacks "$S" -
+  done
   g -C "$WS" remote set-url origin "$ORIGIN"
   g -C "$WS" config "remote.https://u:a $S@h.invalid/x.promisor" true
   rollout "$REL_A"
@@ -2188,7 +2224,9 @@ SH
     hookspath_unverifiable hookspath_has_real_hook store_resolve phys_path workspace_root_of store_secure \
     store_path_problem owner_of perms mtime store_prepare store_lock pid_alive work_begin \
     check_projection release_pointer release_name_ok check_tools check_source_settings source_setting_keys \
-    phys_of in_workspace check_report release_cleanup remove_tree store_unlock
+    phys_of in_workspace check_report release_cleanup remove_tree store_unlock \
+    origin_pin_read origin_bare origin_path_workspace link_leads_to clone_origin_other clone_origin_warn \
+    set_origin origin_pin_write
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   lacks "mktemp" -
 }
@@ -2250,6 +2288,7 @@ SH
 # hardening (supporting, proves no scenario): CR-15 R27 — whether a lock's holder lives is not asked of a tool that may be missing
 @test "hardening (supporting, proves no scenario): CR-15 R27 a lock held by a live process is not broken when perl is not on PATH, and a dead one's still is" {
   local farm; farm="$(no_perl_path)"
+  pin
   mkdir -p "$STORE/releases" "$STORE/.lock"
   echo "$$" > "$STORE/.lock/pid"
   run env PATH="$farm" bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
@@ -2768,6 +2807,7 @@ says() {  # <fixed string>
   git clone -q "$WS" "$other"; g -C "$other" remote set-url origin "$ORIGIN"
   export CLAUDE_HARNESS_STORE="$WS/store"
   echo /store/ >> "$WS/.git/info/exclude"
+  pin
   run bash "$other/scripts/install.sh" --no-mcp --release "$REL_A"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   check
@@ -2814,6 +2854,16 @@ says() {  # <fixed string>
   says "installer: "
 }
 
+# record_origin <tag> <url> — the stored release's manifest names <url> as its
+# origin, and is sealed again, so that is all there is to find.
+record_origin() {
+  local r="$STORE/releases/$1"
+  jq --arg o "$2" '.origin = $o' "$r/.release.json" > "$PARENT/m.json"
+  chmod u+w "$r" "$r/.release.json"
+  cp "$PARENT/m.json" "$r/.release.json"
+  chmod 444 "$r/.release.json"; chmod 555 "$r"
+}
+
 # plain_origin <label> — no byte of the planted controls reached the terminal,
 # nor the credential $S.
 plain_origin() {
@@ -2851,38 +2901,39 @@ SH
       grep -qE '^err=.*h\.invalid.*h\.invalid' <<<"$output" || { echo "git's words are hidden: $output" >&2; return 1; }
     done
   done
-  # end to end: git is given, and the manifest records, the URL as it is
-  local odd="$PARENT/ori$rlo$c1.git"
-  mv "$ORIGIN" "$odd"
+  # end to end, named by the clone: in the warning that it is not the pinned one
+  local odd="$PARENT/ori$rlo$c1.git" args
+  pin
   g -C "$WS" remote set-url origin "$odd"
   for loc in C "$utf8"; do
-    # accepted or refused (a locale may call these control characters)
-    run env LC_ALL="$loc" bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
-    plain_origin "$loc, a dry run without a store"
-    says "$PARENT/ori?????.git"
+    run env LC_ALL="$loc" bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    plain_origin "$loc, a rollout"
+    says "warn: this clone names another origin ($PARENT/ori?????.git) than"
   done
-  run env LC_ALL=C bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
-  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  plain_origin "a rollout"
-  says "on origin ($PARENT/ori?????.git, the URL this clone names)"
-  [ "$(jq -r '.origin' "$STORE/releases/$REL_A/.release.json")" = "$odd" ]
-  run env LC_ALL=C bash "$WS/scripts/install.sh" --no-mcp --check
-  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  plain_origin "--check"
-  says "origin ($PARENT/ori?????.git, recorded at rollout)"
+  # pinned: refused in every mode and every locale, though the repository is
+  # there, so none is asked for or recorded under another spelling (SR-48)
+  mv "$ORIGIN" "$odd"
+  pin "$odd"
+  for loc in C "$utf8"; do
+    for args in "--release $REL_A" "--dry-run --release $REL_A" "--check" "--rollback" ""; do
+      # shellcheck disable=SC2086  # the words of one installer invocation
+      run env LC_ALL="$loc" bash "$WS/scripts/install.sh" --no-mcp $args
+      [ "$status" -ne 0 ] || { echo "$loc, $args: $output" >&2; return 1; }
+      plain_origin "$loc, $args with it pinned"
+      says "$PARENT/ori?????.git is not one install.sh asks: a control character or any other byte outside printable ASCII is refused"
+    done
+  done
+  # recorded, by a manifest changed by hand
   mv "$odd" "$ORIGIN"
+  pin
+  record_origin "$REL_A" "$odd"
   for loc in C "$utf8"; do
     run env LC_ALL="$loc" bash "$WS/scripts/install.sh" --no-mcp --check
     [ "$status" -ne 0 ]
-    plain_origin "$loc, --check with the origin gone"
-    says "$PARENT/ori?????.git"
+    plain_origin "$loc, --check of a record"
+    says "was recorded under another origin ($PARENT/ori?????.git) than the one pinned"
   done
-  # a relative path that does not resolve
-  g -C "$WS" remote set-url origin "../none$rlo/origin.git"
-  run env LC_ALL=C bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
-  [ "$status" -ne 0 ]
-  plain_origin "a relative path"
-  says "origin URL ../none???/origin.git is a relative path"
 }
 
 # gnu_grep <dir> — a `grep` that stands in for GNU grep's rule for binary input,
@@ -3334,4 +3385,482 @@ agent_commits_a_hook() {
   [ "$status" -ne 0 ] \
     || { echo "a rollback put back a release the trusted origin no longer publishes: $output" >&2; return 1; }
   assert_artifacts_from "$REL_A"
+}
+
+# --- Hardening, AB#1072: the pinned origin (supporting, proves no scenario) ----
+
+# on_terminal <answer> <command...> — run it with a terminal on its stdin, as the
+# Operator would, and type <answer> there once it asks for "yes". script(1) makes
+# the terminal; util-linux takes the command as one string and BSD (macOS) as
+# words. Its own stdin stays open until the command has ended: at the end of it
+# script types a ^D, which can overtake the answer.
+on_terminal() {
+  local answer="$1" words version
+  local -a cmd
+  shift
+  version="$(script --version 2>/dev/null || true)"
+  case "$version" in
+    *util-linux*) printf -v words '%q ' "$@"; cmd=(script -qec "$words" /dev/null) ;;
+    *) cmd=(script -q /dev/null "$@") ;;
+  esac
+  cat > "$PARENT/on-terminal.sh" <<'SH'
+answer="$1" out="$2"; shift 2
+rm -f "$out.done"; : >"$out"
+wait_for() { local n=0; until "$@" || [ -e "$out.done" ] || [ "$n" -ge 600 ]; do sleep 0.1; n=$((n + 1)); done; }
+{ wait_for grep -qF 'Type "yes"' "$out"; printf '%s\n' "$answer"; wait_for false; } 2>/dev/null \
+  | { rc=0; "$@" >"$out" 2>&1 || rc=$?; : >"$out.done"; exit "$rc"; }
+rc="${PIPESTATUS[1]}"
+tr -d '\r' <"$out"
+exit "$rc"
+SH
+  run bash "$PARENT/on-terminal.sh" "$answer" "$PARENT/terminal" "${cmd[@]}"
+}
+set_origin() { on_terminal yes bash "$WS/scripts/install.sh" --set-origin "$1"; }
+pinned() { cat "$CLAUDE_HARNESS_STORE/origin"; }
+# Every mode that asks an origin.
+ORIGIN_MODES=("--release $REL_B" "--dry-run --release $REL_B" "--rollback" "--dry-run --rollback" "" "--dry-run" "--check")
+# refuses <words> — every one of them is refused, saying <words>, and creates
+# nothing in the store and puts nothing into effect.
+refuses() {
+  local args
+  find "$STORE" | LC_ALL=C sort > "$PARENT/store.before"
+  for args in "${ORIGIN_MODES[@]}"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    run bash "$WS/scripts/install.sh" --no-mcp $args
+    [ "$status" -ne 0 ] || { echo "install.sh $args was not refused: $output" >&2; return 1; }
+    says "$1" || { echo "install.sh $args" >&2; return 1; }
+    lacks "Done — release in effect" - || return 1
+    find "$STORE" | LC_ALL=C sort | diff "$PARENT/store.before" - || { echo "install.sh $args changed the store" >&2; return 1; }
+  done
+}
+
+# hardening (supporting, proves no scenario): SR-3 — without a pin nothing is asked, and nothing stands in for it
+@test "hardening (supporting, proves no scenario): SR-3 without a pinned origin every rollout, rollback, repair, check and dry run is refused, naming --set-origin, and nothing is created in the store" {
+  # no store yet: the rollout does not make one
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -ne 0 ]
+  says "FAIL: no origin is pinned in the release store $STORE"
+  says "bash scripts/install.sh --set-origin <url>"
+  [ ! -e "$STORE" ]
+  local args
+  for args in "--check" "--rollback" ""; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    run bash "$WS/scripts/install.sh" --no-mcp $args
+    [ "$status" -ne 0 ]
+    says "bash scripts/install.sh --set-origin <url>"
+    [ ! -e "$STORE" ]
+  done
+  # an empty store
+  mkdir -m 755 "$STORE"
+  refuses "bash scripts/install.sh --set-origin <url>"
+  [ -z "$(ls -A "$STORE")" ]
+  # one with releases, whose pin is gone: from the clone and from the store's copy
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rm -f "$STORE/origin"
+  refuses "FAIL: no origin is pinned in the release store $STORE"
+  for args in "--check" "--dry-run"; do
+    own "$STORE/current" "$args"
+    [ "$status" -ne 0 ]
+    says "FAIL: no origin is pinned in the release store $STORE"
+  done
+  assert_artifacts_from "$REL_A"
+  [ ! -e "$STORE/origin" ]
+}
+
+# hardening (supporting, proves no scenario): SR-3 — whatever the clone names, one origin is asked
+@test "hardening (supporting, proves no scenario): SR-3 with the clone's origin re-pointed to another repository, a rollout, rollback, repair, check and dry run ask the pinned one alone, and say that the two differ" {
+  agent_redirects_clone
+  # the other repository holds another commit under the release's name
+  local side="$PARENT/side" args
+  git clone -q "$AGENT_ORIGIN" "$side"
+  echo planted > "$side/home/hooks/planted-by-agent"
+  g -C "$side" add -A; g -C "$side" commit -q -m planted; g -C "$side" tag -f "$REL_B" >/dev/null
+  g -C "$side" push -q -f origin HEAD:refs/heads/main "refs/tags/$REL_B"
+  pin
+  sr23_git
+  for args in "--release $REL_A" "--dry-run --release $REL_B" "--release $REL_B" "--rollback" "" "--dry-run" "--check"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    sr23_run $args
+    [ "$status" -eq 0 ] || { echo "install.sh $args: $output" >&2; return 1; }
+    grep -F "ls-remote" "$SR23_LOG" | grep -qF -- "$ORIGIN" || { echo "install.sh $args: the pinned origin was not asked" >&2; cat "$SR23_LOG" >&2; return 1; }
+    lacks "$AGENT_ORIGIN" "$SR23_LOG" || { echo "install.sh $args" >&2; return 1; }
+    # the check answers the same from every clone, so it does not speak of this one
+    if [ "$args" = --check ]; then lacks "this clone names another origin" -
+    else says "warn: this clone names another origin ($AGENT_ORIGIN) than the one pinned in the release store ($ORIGIN)"; fi
+    [ ! -e "$CLAUDE_DIR/hooks/planted-by-agent" ]
+  done
+  assert_artifacts_from "$REL_A"
+  diff -r "$STORE/releases/$REL_B/home" "$EXP/$REL_B/home"
+  [ "$(jq -r .origin "$STORE/releases/$REL_B/.release.json")" = "$ORIGIN" ]
+  # a clone that names no origin has nothing to compare, and needs none
+  g -C "$WS" remote remove origin
+  rollout "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  lacks "this clone names another origin" -
+}
+
+# hardening (supporting, proves no scenario): the pin file is input like any other
+@test "hardening (supporting, proves no scenario): SR-3 a pin that is not one line holding a usable URL in a regular file only the Operator can write is refused in every mode with its reason, and the clone's origin does not stand in" {
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local f="$STORE/origin" long
+  # raw <printf format> [args...] — the pin holds exactly these bytes
+  # shellcheck disable=SC2059  # the format is the test's own
+  raw() { rm -rf "$f"; printf "$@" > "$f"; chmod 444 "$f"; }
+  raw ''; refuses "an empty URL is not one install.sh asks"
+  raw '%s' "$ORIGIN"; refuses "$f does not hold exactly one line"
+  raw '%s\n%s\n' "$ORIGIN" "$PARENT/second.git"; refuses "$f does not hold exactly one line"
+  raw '%s\n\n' "$ORIGIN"; refuses "$f does not hold exactly one line"
+  raw '%s\0\n' "$ORIGIN"; refuses "$f does not hold exactly one line"
+  raw '%s\r\n' "$ORIGIN"; refuses "a control character or any other byte outside printable ASCII is refused"
+  raw 'https://h.invalid/\303\251\n'; refuses "a control character or any other byte outside printable ASCII is refused"
+  raw 'https://u@h.invalid/x\n'; refuses "an '@' after anything but a plain user name is refused"
+  long="$(printf '%5000s' '' | tr ' ' a)"
+  raw 'https://h.invalid/%s\n' "$long"; refuses "$f holds more than one URL"
+  raw '%s\n' "$ORIGIN"; chmod 666 "$f"; refuses "$f is writable by group or others"
+  rm -f "$f"; printf '%s\n' "$ORIGIN" > "$PARENT/elsewhere"; ln -s "$PARENT/elsewhere" "$f"; refuses "$f is not a regular file"
+  rm -f "$f"; ln -s "$PARENT/nowhere" "$f"; refuses "$f is not a regular file"
+  rm -f "$f"; mkdir "$f"; refuses "$f is not a regular file"
+  assert_artifacts_from "$REL_A"
+  # control: the same URL in the shape --set-origin writes
+  rmdir "$f"; pin
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): only a "yes" on a terminal sets the pin
+@test "hardening (supporting, proves no scenario): SR-3 --set-origin without a terminal, with another answer, under --dry-run or beside another mode pins nothing and creates nothing" {
+  local new=https://h.invalid/x.git answer
+  no_terminal() { run bash -c 'printf "yes\n" | bash "$1" --set-origin "$2"' _ "$WS/scripts/install.sh" "$new"; }
+  no_terminal
+  [ "$status" -ne 0 ]
+  says "stdin is none — the pin is unchanged"
+  [ ! -e "$STORE" ]
+  on_terminal no bash "$WS/scripts/install.sh" --set-origin "$new"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "pinned now: none"
+  says "not confirmed"
+  [ ! -e "$STORE" ]
+  # with a pin: it stays
+  pin
+  no_terminal
+  [ "$status" -ne 0 ]
+  [ "$(pinned)" = "$ORIGIN" ]
+  for answer in no y YES 'yes please' ''; do
+    on_terminal "$answer" bash "$WS/scripts/install.sh" --set-origin "$new"
+    [ "$status" -ne 0 ] || { echo "'$answer': $output" >&2; return 1; }
+    says "not confirmed: the answer was not \"yes\" — the pin is unchanged"
+    [ "$(pinned)" = "$ORIGIN" ]
+  done
+  run bash "$WS/scripts/install.sh" --dry-run --set-origin "$new"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  pinned now: $ORIGIN"
+  says "  to be pinned: $new"
+  says "dry run — nothing was changed."
+  [ "$(ls -A "$STORE")" = origin ]
+  for answer in "--set-origin $new --release $REL_A" "--release $REL_A --set-origin $new" "--check --set-origin=$new" "--set-origin $new --rollback"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    run bash "$WS/scripts/install.sh" $answer
+    [ "$status" -eq 2 ] || { echo "$answer: $output" >&2; return 1; }
+    says "--set-origin goes with no other mode"
+  done
+  run bash "$WS/scripts/install.sh" --set-origin
+  [ "$status" -eq 2 ]
+  # a rollout takes no origin of its own
+  run bash "$WS/scripts/install.sh" --release "$REL_A" --origin "$new"
+  [ "$status" -eq 2 ]
+  [ "$(pinned)" = "$ORIGIN" ]
+}
+
+# hardening (supporting, proves no scenario): the confirmed pin
+@test "hardening (supporting, proves no scenario): SR-3 --set-origin confirmed on a terminal makes the store, writes the pin a rollout then uses, and replaces it naming the old and the new URL" {
+  set_origin "$ORIGIN"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  pinned now: none"
+  says "  to be pinned: $ORIGIN"
+  says "ok:   origin pinned: $ORIGIN ($STORE/origin)"
+  lacks "this clone names another" -
+  [ "$(pinned)" = "$ORIGIN" ]
+  [ "$(wc -c < "$STORE/origin")" -eq "$((${#ORIGIN} + 1))" ]
+  [ -n "$(find "$STORE/origin" -perm 0444)" ]
+  [ ! -e "$STORE/.lock" ] && [ ! -e "$STORE/.origin.new" ]
+  rollout "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  # another one; the token given with it is neither stored nor shown
+  local S; S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  set_origin "https://u:$S@h.invalid/x.git"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  pinned now: $ORIGIN"
+  says "  to be pinned: https://h.invalid/x.git"
+  says "  this clone names another: $ORIGIN"
+  says "a release recorded under another origin is refused"
+  lacks "$S" "$STORE"
+  lacks "$S" -
+  [ "$(pinned)" = "https://h.invalid/x.git" ]
+  # a clone that differs in the user name alone names the same origin
+  g -C "$WS" remote set-url origin "https://someone@h.invalid/x.git"
+  set_origin "https://h.invalid/x.git"
+  [ "$status" -eq 0 ]
+  lacks "this clone names another" -
+  g -C "$WS" remote set-url origin "h.invalid:x.git"
+  set_origin "git@h.invalid:x.git"
+  [ "$status" -eq 0 ]
+  lacks "this clone names another" -
+  [ "$(pinned)" = "git@h.invalid:x.git" ]
+  # two that are printed alike are told apart
+  set_origin "other@h.invalid:x.git"
+  [ "$status" -eq 0 ]
+  says "(they differ in the user name, which is not printed)"
+  # an IPv6 address is one (CR-40)
+  set_origin "ssh://git@[fd00::10]/harness.git"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(pinned)" = "ssh://git@[fd00::10]/harness.git" ]
+  # an unusable pin is replaced; what it leads to is left alone
+  printf 'mine\n' > "$PARENT/mine"
+  rm -f "$STORE/origin"; ln -s "$PARENT/mine" "$STORE/origin"
+  set_origin "$ORIGIN"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  pinned now: unusable, it is not a regular file"
+  [ ! -L "$STORE/origin" ] && [ "$(pinned)" = "$ORIGIN" ]
+  [ "$(cat "$PARENT/mine")" = mine ]
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # one run at a time: a live holder of the store's lock keeps the pin
+  mkdir "$STORE/.lock"; echo "$$" > "$STORE/.lock/pid"
+  set_origin "https://h.invalid/x.git"
+  [ "$status" -ne 0 ]
+  says "is changing the release store $STORE"
+  [ "$(pinned)" = "$ORIGIN" ]
+  [ -d "$STORE/.lock" ]
+}
+
+# hardening (supporting, proves no scenario): SR-24 — an origin an agent could replace, or git would read another way
+@test "hardening (supporting, proves no scenario): SR-24 --set-origin refuses a '~', a relative path, a file:// URL, an origin in a git checkout or led through one, and a password, and pins nothing" {
+  local S u; S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  mkdir -p "$PARENT/plain"
+  git clone -q --bare "$ORIGIN" "$WS/inside.git"
+  ln -s "$WS/inside.git" "$PARENT/plain/by-link"
+  ln -s "$WS/inside.git" "$PARENT/plain/suffixed.git"
+  ln -s "$ORIGIN" "$WS/way-out"
+  ln -s "$WS/way-out" "$PARENT/plain/through"
+  for u in "~/x.git=>a leading '~' is refused" "~me/x.git=>a leading '~' is refused" \
+           "../origin.git=>a relative path is refused" "origin.git=>a relative path is refused" \
+           "file://$ORIGIN=>a file:// URL is refused" \
+           "$WS=>a git checkout ($WS)" "$WS/.git=>a git checkout ($WS)" "$WS/inside.git=>a git checkout ($WS)" \
+           "$WS/not-there.git=>a git checkout ($WS)" "$PARENT/plain/../ws/inside.git=>a git checkout ($WS)" \
+           "$PARENT/plain/by-link=>a git checkout ($WS)" "$PARENT/plain/suffixed=>a git checkout ($WS)" \
+           "$PARENT/plain/through=>a git checkout ($WS)" "$WS/way-out=>a git checkout ($WS)" \
+           "ssh://u:$S@h.invalid/x=>could be a password" "u:$S@h.invalid:x=>could be a password" \
+           "https://u:$S/more@h.invalid/x=>could be a password" "https://h.invalid/x?token=$S=>could hold a token" \
+           "/u:$S@h.invalid/x=>could be a password" "-x=>a leading '-' is refused" "=>nothing to ask"; do
+    set_origin "${u%=>*}"
+    [ "$status" -ne 0 ] || { echo "$u: $output" >&2; return 1; }
+    says "is not one install.sh asks: " && says "${u##*=>}" || { echo "$u" >&2; return 1; }
+    lacks "Type \"yes\"" -
+    lacks "$S" - || { echo "$u" >&2; return 1; }
+    [ ! -e "$STORE" ]
+  done
+  # control: beside the checkout, by a link that leads through none, it is taken
+  ln -s "$ORIGIN" "$PARENT/plain/good"
+  set_origin "$PARENT/plain/good"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # and refused once a checkout appears around it
+  git init -q "$PARENT/plain"
+  rollout "$REL_A"
+  [ "$status" -ne 0 ]
+  says "a git checkout ($PARENT/plain)"
+}
+
+# hardening (supporting, proves no scenario): CR-40 — a '::' in an address is not a transport helper
+@test "hardening (supporting, proves no scenario): CR-40 SR-48 an IPv6 address is accepted in an origin URL, and every transport helper and every byte outside printable ASCII refused, in every locale" {
+  local utf8 loc u; utf8="$(utf8_locale)"; [ -n "$utf8" ]
+  for loc in C "$utf8"; do
+    for u in 'ssh://git@[fd00::10]/x.git' 'ssh://[fd00::10]:2222/x.git' 'https://[fd00::10]/x.git' '[fd00::10]:x.git' 'git@[fd00::10]:x.git' \
+             'ssh://git@h.invalid/x.git' 'git@h.invalid:x.git' 'https://h.invalid/x.git' '/srv/me@corp/a b::c.git'; do
+      LC_ALL="$loc" in_installer 'origin_url_problem "$1"' "$u"
+      [ "$status" -eq 0 ] && [ -z "$output" ] || { echo "$loc: $u: $output" >&2; return 1; }
+    done
+    for u in 'ext::sh -c id' 'fd::17' 'https::https://h.invalid/x' 'ssh::[fd00::10]' 'a.b+c-1::x' '::x' 'fd00::10:x.git'; do
+      LC_ALL="$loc" in_installer 'origin_url_problem "$1"' "$u"
+      [ "$status" -eq 1 ] || { echo "$loc: $u: $output" >&2; return 1; }
+      says "a transport helper ('<helper>::') is refused"
+    done
+    for u in $'ssh://h.invalid/\xff' $'ssh://h.invalid/\xc3\xa9' $'ssh://h.invalid/\x7f' $'ssh://h.invalid/a\tb' $'ssh://u:p\xff@h.invalid/x'; do
+      LC_ALL="$loc" in_installer 'origin_url_problem "$1"' "$u"
+      [ "$status" -eq 1 ]
+      says "any other byte outside printable ASCII is refused"
+    done
+  done
+}
+
+# hardening (supporting, proves no scenario): a manifest does not choose the origin it is verified against
+@test "hardening (supporting, proves no scenario): SR-3 a stored release whose manifest names another origin than the pinned one is refused by rollback, repair and --check, though that origin publishes it" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  local mirror="$PARENT/mirror.git" args why
+  git clone -q --bare "$ORIGIN" "$mirror"
+  record_origin "$REL_A" "$mirror"
+  why="was recorded under another origin ($mirror) than the one pinned in the store ($ORIGIN)"
+  for args in "--rollback" "--dry-run --rollback"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    run bash "$WS/scripts/install.sh" --no-mcp $args
+    [ "$status" -ne 0 ]
+    says "the previous release $REL_A $why"
+    assert_artifacts_from "$REL_B"
+  done
+  record_origin "$REL_B" "$mirror"
+  for args in "--check" "--no-mcp" "--dry-run"; do
+    run bash "$WS/scripts/install.sh" --no-mcp "$args"
+    [ "$status" -ne 0 ]
+    says "the release in effect, $REL_B, $why"
+    says "roll it out again: bash scripts/install.sh --release $REL_B"
+    own "$STORE/current" "$args"
+    [ "$status" -ne 0 ]
+    says "the release in effect, $REL_B, $why"
+  done
+  # one that names none is refused as before
+  record_origin "$REL_B" ''
+  check
+  [ "$status" -ne 0 ]
+  says "records no origin"
+}
+
+# hardening (supporting, proves no scenario): CR-25 CR-26 — the way on after the releases have moved
+@test "hardening (supporting, proves no scenario): CR-25 CR-26 after the origin moved and was pinned anew, a rollout of the release in effect and of the previous one record it, and --check, repair and rollback pass again" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  local moved="$PARENT/moved.git" m="$STORE/releases/$REL_B/.release.json" hook
+  mv "$ORIGIN" "$moved"
+  check
+  [ "$status" -ne 0 ]
+  set_origin "$moved"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  check
+  [ "$status" -ne 0 ]
+  says "roll it out again: bash scripts/install.sh --release $REL_B"
+  rollback
+  [ "$status" -ne 0 ]
+  says "roll it out again: bash scripts/install.sh --release $REL_A"
+  assert_artifacts_from "$REL_B"
+  # the dry run names it and changes nothing
+  cp "$m" "$PARENT/before.json"
+  run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  →   record the pinned origin ($moved) in the manifest of $REL_B"
+  cmp "$m" "$PARENT/before.json"
+  # a copy that was changed is not taken over by it
+  hook="$STORE/releases/$REL_B/home/hooks/release-marker"
+  cp "$hook" "$PARENT/marker"
+  chmod u+w "$hook"; echo changed > "$hook"; chmod a-w "$hook"
+  rollout "$REL_B"
+  [ "$status" -ne 0 ]
+  cmp "$m" "$PARENT/before.json"
+  chmod u+w "$hook"; cat "$PARENT/marker" > "$hook"; chmod a-w "$hook"
+  # the release in effect
+  rollout "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(jq -r .origin "$m")" = "$moved" ]
+  diff <(jq -S 'del(.origin)' "$m") <(jq -S 'del(.origin)' "$PARENT/before.json")
+  [ ! -w "$m" ] && [ ! -w "$STORE/releases/$REL_B" ]
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  run bash "$WS/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # the previous one, and back
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rollback
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): CR-25 — a manifest that cannot be replaced leaves the release sealed and the old one in place
+@test "hardening (supporting, proves no scenario): CR-25 a rollout that cannot record the new origin of the release in effect fails and leaves its copy sealed and unchanged" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local moved="$PARENT/moved.git" r="$STORE/releases/$REL_A"
+  mv "$ORIGIN" "$moved"
+  cp "$r/.release.json" "$PARENT/before.json"
+  pin "$moved"
+  shim "$PARENT/no-rename" perl last '*/.release.json'
+  PATH="$PARENT/no-rename:$PATH" rollout "$REL_A"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "could not replace the manifest of $REL_A"
+  cmp "$r/.release.json" "$PARENT/before.json"
+  [ ! -w "$r" ]
+  rollout "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-27 — the environment does not turn a transport back on
+@test "hardening (supporting, proves no scenario): SR-27 GIT_ALLOW_PROTOCOL in the environment does not let a rewrite of the origin into ext:: run" {
+  local url=https://harness.example.invalid/harness.git
+  printf '[url "ext::sh -c touch%% %s/EXT"]\n\tinsteadOf = %s\n' "$PARENT" "$url" > "$HOME/.gitconfig"
+  g -C "$WS" remote set-url origin "$url"
+  pin "$url"
+  # control: with that environment, git itself runs it
+  env -u GIT_CONFIG_GLOBAL GIT_ALLOW_PROTOCOL=ext git -c protocol.ext.allow=never ls-remote "$url" >/dev/null 2>&1 || true
+  [ -e "$PARENT/EXT" ]; mv "$PARENT/EXT" "$PARENT/EXT.control"
+  run env -u GIT_CONFIG_GLOBAL GIT_ALLOW_PROTOCOL=ext bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  [ "$status" -ne 0 ]
+  says "could not ask origin ($url)"
+  [ ! -e "$PARENT/EXT" ] || { echo "the ext:: transport ran" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): SR-53 — a name in the clone's config costs no more than its length
+@test "hardening (supporting, proves no scenario): SR-53 a remote's name or an origin URL of half a million characters in the clone's config is answered in seconds, and not shown" {
+  local S long; S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  long="$(awk 'BEGIN { p = sprintf("%500s", ""); gsub(/ /, "r", p); for (i = 0; i < 1000; i++) printf "%s", p }')"
+  [ "${#long}" -eq 500000 ]
+  # a run that is still going after a minute is ended by SIGALRM
+  timed() { run perl -e 'alarm 60; exec @ARGV or die' bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"; }
+  pin
+  cp "$WS/.git/config" "$PARENT/config"
+  printf '[remote "https://u:%s%s@h.invalid/x"]\n\tpromisor = true\n' "$S" "$long" >> "$WS/.git/config"
+  timed
+  [ "$status" -eq 1 ] || { echo "status $status: ${output:0:500}" >&2; return 1; }
+  says "$WS is a partial clone (a key of more than 4096 characters), whose"
+  lacks "$S" -
+  cp "$PARENT/config" "$WS/.git/config"
+  printf '[remote "origin"]\n\turl = https://u:%s%s@h.invalid/x\n' "$S" "$long" >> "$WS/.git/config"
+  timed
+  [ "$status" -eq 0 ] || { echo "status $status: ${output:0:500}" >&2; return 1; }
+  says "warn: this clone names another origin (a URL of more than 4096 characters)"
+  lacks "$S" -
+}
+
+# hardening (supporting, proves no scenario): SR-54 — a store's copy judges its own store, whatever ends its name
+@test "hardening (supporting, proves no scenario): SR-54 the copy in a store whose name ends in a newline does not judge the store beside it" {
+  local alt="$PARENT/disk/harness" nl=$'\n'
+  mkdir "$PARENT/disk"
+  CLAUDE_HARNESS_STORE="$alt" rollout "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  cp -R "$alt" "$alt$nl"
+  own "$alt/current" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  own "$alt$nl/current" --check
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "or a control character"
+  lacks "  store:     $alt" -
+}
+
+# hardening (supporting, proves no scenario): the prompt before the prompt
+@test "hardening (supporting, proves no scenario): SR-3 the rendered settings ask before every listed spelling of install.sh --set-origin, and --check fails without one" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local cmd rule
+  # shellcheck disable=SC2016,SC2088  # $HOME and ~ are literal in a rule
+  for cmd in 'scripts/install.sh' './scripts/install.sh' '~/.claude-harness/current/scripts/install.sh' '$HOME/.claude-harness/current/scripts/install.sh'; do
+    for rule in "Bash($cmd --set-origin:*)" "Bash(bash $cmd --set-origin:*)"; do
+      jq -e --arg r "$rule" '.permissions.ask | index($r)' "$CLAUDE_DIR/settings.json" >/dev/null || { echo "no rule $rule" >&2; return 1; }
+    done
+  done
+  jq --arg r "$rule" '.permissions.ask -= [$r]' "$CLAUDE_DIR/settings.json" > "$PARENT/s.json"
+  cp "$PARENT/s.json" "$CLAUDE_DIR/settings.json"
+  check
+  [ "$status" -ne 0 ]
+  says "is missing permissions.ask entries from the shared base: $rule"
 }

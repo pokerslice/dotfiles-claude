@@ -549,6 +549,7 @@ CMDS
   _harness_fixture
   git -C "$SRC" tag v1.0.0
   git -C "$SRC" push -q origin v1.0.0
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$UP"
   run bash "$SRC/scripts/install.sh" --no-mcp --release v1.0.0
   echo "install: status=$status output=$output"
   [ "$status" -eq 0 ]

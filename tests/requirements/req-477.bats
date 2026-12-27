@@ -31,6 +31,7 @@ setup() {
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
   fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
   fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
 }
 
 teardown() {
@@ -70,6 +71,8 @@ snapshot() {
 }
 
 @test "REQ-477: --dry-run against a never-installed HOME changes nothing (repo and fake HOME both untouched)" {
+  # never installed: no store, and so no pinned origin either (AB#1072)
+  rm -rf "$CLAUDE_HARNESS_STORE"
   before_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"
   before_home="$(snapshot "$FAKE_HOME")"
 

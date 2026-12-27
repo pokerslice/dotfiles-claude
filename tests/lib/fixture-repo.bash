@@ -127,6 +127,20 @@ fixture_installer_env() {
   export CLAUDE_HARNESS_STORE="$HOME/.claude-harness"
 }
 
+# fixture_pin_origin STORE URL — pin URL as the origin of every release in the
+# store STORE (AB#1072), making the store when it is not there. It stands in for
+# the Operator's confirmed `install.sh --set-origin URL`, which needs a terminal:
+# a rollout is refused without the pin. The file is what --set-origin writes: one
+# line, mode 0444. A test of a machine with no store removes it again.
+fixture_pin_origin() {
+  local store="$1" url="$2"
+  if [ ! -d "$store" ]; then
+    mkdir -p "${store%/*}" && mkdir -m 755 "$store" || return 1
+  fi
+  rm -f "$store/origin"
+  printf '%s\n' "$url" >"$store/origin" && chmod 444 "$store/origin"
+}
+
 # fixture_rm_rf PATH... — remove fixture trees that may hold a release store.
 # install.sh seals every directory of a release read-only (AB#1037, SR-20), so
 # a plain `rm -rf` of a fake HOME that a rollout wrote into fails; each tree is
