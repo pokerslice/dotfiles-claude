@@ -3391,23 +3391,25 @@ agent_commits_a_hook() {
 
 # on_terminal <answer> <command...> — run it with a terminal on its stdin, as the
 # Operator would, and type <answer> there once it asks for "yes". script(1) makes
-# the terminal; util-linux takes the command as one string and BSD (macOS) as
-# words. Its own stdin stays open until the command has ended: at the end of it
-# script types a ^D, which can overtake the answer.
+# the terminal; util-linux takes the command as one string, which $SHELL reads
+# (named here: printf %q writes bash's quoting), and BSD (macOS) as words. Its
+# own stdin stays open until the command has ended: at the end of it script
+# types a ^D, which can overtake the answer. ON_PROMPT, when set, is run while
+# the question is open, before the answer is typed.
 on_terminal() {
   local answer="$1" words version
   local -a cmd
   shift
   version="$(script --version 2>/dev/null || true)"
   case "$version" in
-    *util-linux*) printf -v words '%q ' "$@"; cmd=(script -qec "$words" /dev/null) ;;
+    *util-linux*) printf -v words '%q ' "$@"; cmd=(env SHELL="$(command -v bash)" script -qec "$words" /dev/null) ;;
     *) cmd=(script -q /dev/null "$@") ;;
   esac
   cat > "$PARENT/on-terminal.sh" <<'SH'
 answer="$1" out="$2"; shift 2
 rm -f "$out.done"; : >"$out"
 wait_for() { local n=0; until "$@" || [ -e "$out.done" ] || [ "$n" -ge 600 ]; do sleep 0.1; n=$((n + 1)); done; }
-{ wait_for grep -qF 'Type "yes"' "$out"; printf '%s\n' "$answer"; wait_for false; } 2>/dev/null \
+{ wait_for grep -qF 'Type "yes"' "$out"; eval "${ON_PROMPT:-}"; printf '%s\n' "$answer"; wait_for false; } 2>/dev/null \
   | { rc=0; "$@" >"$out" 2>&1 || rc=$?; : >"$out.done"; exit "$rc"; }
 rc="${PIPESTATUS[1]}"
 tr -d '\r' <"$out"
@@ -3863,4 +3865,174 @@ refuses() {
   check
   [ "$status" -ne 0 ]
   says "is missing permissions.ask entries from the shared base: $rule"
+}
+
+# hardening (supporting, proves no scenario): an answer is a whole line, "yes"
+@test "hardening (supporting, proves no scenario): SR-3 --set-origin given end of input instead of an answer, or a yes that no Enter ended, pins nothing" {
+  local new=https://h.invalid/x.git answer
+  for answer in $'\004' $'yes\004\004'; do
+    on_terminal "$answer" bash "$WS/scripts/install.sh" --set-origin "$new"
+    [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+    says "not confirmed"
+    [ ! -e "$STORE" ]
+  done
+  pin
+  on_terminal $'yes\004\004' bash "$WS/scripts/install.sh" --set-origin "$new"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(pinned)" = "$ORIGIN" ]
+  # a rehearsal where there is no store makes none
+  rm -rf "$STORE"
+  run bash "$WS/scripts/install.sh" --dry-run --set-origin "$new"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  to be pinned: $new"
+  [ ! -e "$STORE" ]
+}
+
+# hardening (supporting, proves no scenario): the answer is for the pin that was shown
+@test "hardening (supporting, proves no scenario): SR-3 a pin another run wrote while --set-origin was asking is left as that run wrote it" {
+  pin
+  local other="$PARENT/other.git"
+  ON_PROMPT="rm -f '$STORE/origin'; printf '%s\n' '$other' >'$STORE/origin'; chmod 444 '$STORE/origin'" \
+    set_origin https://h.invalid/x.git
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "  pinned now: $ORIGIN"
+  says "another run changed $STORE/origin while this one asked"
+  [ "$(pinned)" = "$other" ]
+  [ ! -e "$STORE/.lock" ]
+}
+
+# hardening (supporting, proves no scenario): pinning what is pinned, from a clone with nothing to compare
+@test "hardening (supporting, proves no scenario): SR-3 --set-origin of the URL already pinned, from a clone that names no origin, keeps it and speaks of no other origin" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  g -C "$WS" remote remove origin
+  set_origin "$ORIGIN"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  pinned now: $ORIGIN"
+  says "ok:   origin pinned: $ORIGIN"
+  lacks "this clone names another" -
+  lacks "a release recorded under another origin" -
+  [ "$(pinned)" = "$ORIGIN" ]
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): a FIFO would hang a read; each write bit counts alone
+@test "hardening (supporting, proves no scenario): SR-3 a pin that is a FIFO, or writable by the group alone or by others alone, is refused at once, and --set-origin replaces it" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local f="$STORE/origin" args mode
+  # ended: each run has a process group of its own, killed whole after a minute:
+  # a subshell still blocked on the FIFO would otherwise hold run's pipe open,
+  # and the test would hang instead of fail
+  ended() {  # <words>
+    for args in "--release $REL_B" "--dry-run --release $REL_B" "--rollback" "" "--check"; do
+      # shellcheck disable=SC2086  # the words of one installer invocation
+      run perl -e 'my $p = fork // die; if (!$p) { setpgrp; exec @ARGV or die } $SIG{ALRM} = sub { kill "KILL", -$p }; alarm 60; waitpid $p, 0; exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' \
+        bash "$WS/scripts/install.sh" --no-mcp $args
+      [ "$status" -eq 1 ] || { echo "install.sh $args: status $status: $output" >&2; return 1; }
+      says "$1" || return 1
+    done
+  }
+  rm -f "$f"; mkfifo "$f"
+  ended "$f is not a regular file"
+  [ -p "$f" ]
+  set_origin "$ORIGIN"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "  pinned now: unusable, it is not a regular file"
+  [ -f "$f" ] && [ "$(pinned)" = "$ORIGIN" ]
+  for mode in 464 446; do
+    chmod "$mode" "$f"
+    ended "$f is writable by group or others"
+  done
+  assert_artifacts_from "$REL_A"
+  set_origin "$ORIGIN"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -n "$(find "$f" -perm 0444)" ]
+}
+
+# hardening (supporting, proves no scenario): a credential in the clone's config or in a pin reaches no output and no store file
+@test "hardening (supporting, proves no scenario): SR-3 a password or token in the clone's origin, or in a pin written by hand, is in no output and in no file of the store, for http, ssh, git and scp forms" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local S u args; S="s$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  local -a urls=("https://u:$S@h.invalid/x.git" "https://$S@h.invalid/x.git" "https://u:pa/$S@h.invalid/x.git"
+    "https://h.invalid/x.git?token=$S" "ssh://u:$S@h.invalid/x.git" "git://u:$S@h.invalid/x.git" "u:$S@h.invalid:x.git")
+  for u in "${urls[@]}"; do
+    g -C "$WS" remote set-url origin "$u"
+    for args in "--release $REL_A" "--dry-run" "--dry-run --set-origin $ORIGIN"; do
+      # shellcheck disable=SC2086  # the words of one installer invocation
+      run bash "$WS/scripts/install.sh" --no-mcp $args
+      [ "$status" -eq 0 ] || { echo "$u: $args: $output" >&2; return 1; }
+      says "this clone names another"
+      lacks "$S" - || { echo "$u: $args" >&2; return 1; }
+    done
+    lacks "$S" "$STORE" || return 1
+  done
+  g -C "$WS" remote set-url origin "$ORIGIN"
+  for u in "${urls[@]}"; do
+    rm -f "$STORE/origin"; printf '%s\n' "$u" > "$STORE/origin"; chmod 444 "$STORE/origin"
+    for args in "--check" "--release $REL_A" "--dry-run --set-origin $ORIGIN"; do
+      # shellcheck disable=SC2086  # the words of one installer invocation
+      run bash "$WS/scripts/install.sh" --no-mcp $args
+      says "holds no usable URL" || [[ "$args" = *--set-origin* ]] || { echo "$u: $args" >&2; return 1; }
+      [[ "$args" != *--set-origin* ]] || says "pinned now: unusable"
+      lacks "$S" - || { echo "$u: $args" >&2; return 1; }
+    done
+  done
+}
+
+# hardening (supporting, proves no scenario): CR-25 — a new origin is recorded only where it publishes the very same release
+@test "hardening (supporting, proves no scenario): CR-25 a new pinned origin that does not have the release in effect, or names another commit by it, is not recorded in its manifest" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local moved="$PARENT/moved.git" side="$PARENT/side" r="$STORE/releases/$REL_A"
+  git clone -q --bare "$ORIGIN" "$moved"
+  cp "$r/.release.json" "$PARENT/before.json"
+  g -C "$moved" tag -d "$REL_A" >/dev/null
+  pin "$moved"
+  rollout "$REL_A"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "origin has no tag $REL_A"
+  cmp "$r/.release.json" "$PARENT/before.json"
+  [ ! -w "$r" ]
+  # the new origin and the clone agree on another commit under the name
+  git clone -q "$moved" "$side"
+  echo other > "$side/home/hooks/other"; g -C "$side" add -A; g -C "$side" commit -q -m other
+  g -C "$side" tag -f "$REL_A" >/dev/null
+  g -C "$side" push -q -f origin HEAD:refs/heads/main "refs/tags/$REL_A"
+  g -C "$WS" fetch -q -f "$moved" "refs/heads/main" "refs/tags/$REL_A:refs/tags/$REL_A"
+  rollout "$REL_A"
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "a published release does not move"
+  cmp "$r/.release.json" "$PARENT/before.json"
+  [ ! -w "$r" ]
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): CR-25 — a run ended at the rename leaves one manifest or the other, sealed
+@test "hardening (supporting, proves no scenario): CR-25 a rollout ended by SIGTERM just before or just after the new origin is recorded leaves the old manifest or the new one, in a sealed release" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local moved="$PARENT/moved.git" r="$STORE/releases/$REL_A" real when
+  mv "$ORIGIN" "$moved"
+  cp "$r/.release.json" "$PARENT/before.json"
+  pin "$moved"
+  real="$(command -v perl)"
+  for when in before after; do
+    mkdir "$PARENT/$when"
+    { printf '#!/bin/sh\nfor a; do last="$a"; done\ncase "$last" in */.release.json)\n'
+      [ "$when" = before ] || printf '  %s "$@" || exit 1\n' "$real"
+      printf '  kill -TERM "$PPID"; exit 0 ;;\nesac\nexec %s "$@"\n' "$real"
+    } > "$PARENT/$when/perl"
+    chmod +x "$PARENT/$when/perl"
+    PATH="$PARENT/$when:$PATH" rollout "$REL_A"
+    [ "$status" -eq 143 ] || { echo "$when: status $status: $output" >&2; return 1; }
+    [ ! -w "$r" ] || { echo "$when: the release was left writable" >&2; return 1; }
+    [ ! -w "$r/.release.json" ]
+    [ ! -e "$STORE/.lock" ]
+    if [ "$when" = before ]; then
+      cmp "$r/.release.json" "$PARENT/before.json"
+    else
+      [ "$(jq -r .origin "$r/.release.json")" = "$moved" ]
+      diff <(jq -S 'del(.origin)' "$r/.release.json") <(jq -S 'del(.origin)' "$PARENT/before.json")
+    fi
+  done
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
 }
