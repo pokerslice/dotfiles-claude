@@ -3243,3 +3243,95 @@ own() {
   [ "$status" -ne 0 ]
   says "the release store $CLAUDE_DIR/harness is inside $CLAUDE_DIR"
 }
+
+# --- AB#1072: the place a release is published is not the clone's to name ------
+# An agent session can write the clone the Operator runs install.sh from, its git
+# config included. What is put into effect, and what --check says of it, rest on
+# the origin the Operator's first rollout used. For REQ-383 that release source
+# is the harness's toolchain dependency.
+
+# agent_redirects_clone — the Agent makes an origin of its own, a full copy of
+# the trusted one, and names it in the clone's config. `publish "$WS" <tag>`
+# then publishes to it, never to $ORIGIN.
+agent_redirects_clone() {
+  AGENT_ORIGIN="$PARENT/agent-origin.git"
+  git clone -q --bare "$ORIGIN" "$AGENT_ORIGIN"
+  g -C "$WS" remote set-url origin "$AGENT_ORIGIN"
+}
+
+agent_commits_a_hook() {
+  echo planted > "$WS/home/hooks/planted-by-agent"
+  g -C "$WS" add -A; g -C "$WS" commit -q -m planted
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: Something that is not a published release is refused - a tag published only on an origin the clone was redirected to" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  agent_redirects_clone
+  agent_commits_a_hook
+  g -C "$WS" tag v9.0.9
+  publish "$WS" v9.0.9
+  rollout v9.0.9
+  [ "$status" -ne 0 ] || { echo "a release the trusted origin never published was rolled out: $output" >&2; return 1; }
+  [ ! -e "$CLAUDE_DIR/hooks/planted-by-agent" ]
+  assert_artifacts_from "$REL_A"
+  # the refusal costs the Operator nothing: with the clone naming the trusted
+  # origin again, its published release rolls out
+  g -C "$WS" remote set-url origin "$ORIGIN"
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+}
+
+# @verifies REQ-383
+@test "REQ-383: Dependencies are pinned and verified - a release name the clone's redirected origin serves with other content" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  agent_redirects_clone
+  agent_commits_a_hook
+  g -C "$WS" tag -f "$REL_B" >/dev/null
+  g -C "$WS" push -q -f origin HEAD:refs/heads/main "refs/tags/$REL_B"
+  rollout "$REL_B"
+  [ ! -e "$CLAUDE_DIR/hooks/planted-by-agent" ] \
+    || { echo "content the trusted origin never published is in effect: $output" >&2; return 1; }
+  # refused, or the trusted origin's release of that name: nothing else
+  if [ "$status" -eq 0 ]; then
+    assert_artifacts_from "$REL_B"
+  else
+    assert_artifacts_from "$REL_A"
+  fi
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: Something that is not a published release is refused - the check and repair of a release its trusted origin withdrew, rolled out while the clone named a mirror" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  # the mirror holds the very same commits and tags, so nothing differs yet
+  agent_redirects_clone
+  rollout "$REL_B"
+  local rolled="$status"
+  g -C "$ORIGIN" tag -d "$REL_B" >/dev/null
+  run bash "$WS/scripts/install.sh" --no-mcp --check
+  if [ "$rolled" -eq 0 ]; then
+    [ "$status" -ne 0 ] \
+      || { echo "--check passed a release the trusted origin no longer publishes: $output" >&2; return 1; }
+    run bash "$WS/scripts/install.sh" --no-mcp
+    [ "$status" -ne 0 ] \
+      || { echo "a release the trusted origin no longer publishes was repaired: $output" >&2; return 1; }
+  else
+    # the rollout through the mirror was refused: A is still in effect and good
+    [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+    assert_artifacts_from "$REL_A"
+  fi
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: Something that is not a published release is refused - a rollback to a release its trusted origin withdrew, rolled out while the clone named a mirror" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  agent_redirects_clone
+  rollout "$REL_B"
+  g -C "$WS" remote set-url origin "$ORIGIN"
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  g -C "$ORIGIN" tag -d "$REL_B" >/dev/null
+  run bash "$WS/scripts/install.sh" --no-mcp --rollback
+  [ "$status" -ne 0 ] \
+    || { echo "a rollback put back a release the trusted origin no longer publishes: $output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+}
