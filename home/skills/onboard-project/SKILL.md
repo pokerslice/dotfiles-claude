@@ -366,10 +366,12 @@ the capability checks live in the port, not in the vendor command.
 first, then `~/.claude/forge/port.sh`. Confirm the runtime rung is actually there
 before relying on it — an unprojected runtime is the usual reason a drain reaches
 for a substitute. The first line is an **Operator step, in a terminal**: it works
-inside the release store, which an agent session's sandbox cannot write:
+inside the release store, which an agent session's sandbox cannot write. It is the
+store's own copy, the same from every repository (none there: nothing has been
+rolled out yet):
 
 ```bash
-bash scripts/install.sh --check   # Operator step: in the dotfiles-claude checkout
+bash ~/.claude-harness/current/scripts/install.sh --check   # Operator step
 ls ~/.claude/forge/port.sh
 ```
 

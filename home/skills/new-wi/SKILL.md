@@ -45,25 +45,35 @@ If `git status --porcelain` is empty AND no merge/rebase is in progress:
   diverged from `origin/main`, ff-only fails loudly (that is itself an anomaly —
   surface it, do not force).
 - Report `git log -1 --oneline` and confirm: on latest `origin/main`, tree clean.
-- **Check the runtime, not only the repo.** In the harness repo, the agents,
-  hooks, board scripts and skills that actually execute are the **release in
-  effect** from the release store (`~/.claude-harness`), not this tree:
-  fast-forwarding `main` changes nothing that is in effect, and a newly landed
-  skill reaches sessions only in a release the Operator rolls out. Run both:
-  - `bash scripts/install.sh --check` — the machine against the release in
-    effect. It works inside the store, which no agent session can write, so run
-    it **outside the sandbox**, as the one command allowed to run that way. Only
-    a read-only mode may run so; every mode that writes is the Operator's, in a
-    terminal.
-  - `bash scripts/install.sh --check-workspace` — this clone: its
-    `core.hooksPath` and no runtime entries in its tree. It runs inside the
-    sandbox.
+- **Check the runtime, not only the repo.** The agents, hooks, board scripts and
+  skills that actually execute are the **release in effect** from the release
+  store (`~/.claude-harness`), not any working tree: fast-forwarding `main`
+  changes nothing that is in effect, and a newly landed skill reaches sessions
+  only in a release the Operator rolls out.
+  - In every repository: `bash ~/.claude-harness/current/scripts/install.sh --check`
+    — the machine against the release in effect. It is the store's own sealed
+    copy, which a sandboxed agent session cannot write. Never run a repository's
+    `scripts/install.sh` in its place: an agent, or the repository, can write
+    that one. It works inside the store, so run it **outside the sandbox**. It is
+    the only `install.sh` mode an agent runs outside the sandbox; every mode that
+    writes is the Operator's, in a terminal. (Where the Operator keeps the store
+    elsewhere, with `CLAUDE_HARNESS_STORE`, it is that store's
+    `current/scripts/install.sh`; never take the path from the repository.)
+  - `bash scripts/install.sh --check-workspace`, from the clone and inside the sandbox,
+    only when the repository being worked in is the harness repository itself —
+    this clone: its `core.hooksPath` and no runtime entries in its tree.
 
   A non-zero `--check` is a **stop**, not a note, and so is a non-zero
-  `--check-workspace`. The agent never runs a mode that writes: on any drift the
-  Operator runs `bash scripts/install.sh` (repair the release in effect) or
-  `bash scripts/install.sh --release <tag>` (roll another out) in a terminal,
-  then re-check.
+  `--check-workspace`. If the store's copy is missing (nothing has been rolled out
+  yet), or running it outside the sandbox is refused, that is a stop too, but not
+  drift: ask the Operator to run the check in a terminal, and do not run another
+  copy. The agent never runs a mode that writes: on any drift the
+  Operator runs `bash scripts/install.sh` (repair the release in effect, and wire
+  this clone's `core.hooksPath`) or `bash scripts/install.sh --release <tag>`
+  (roll another out) in a terminal, then re-check. Runtime entries that
+  `--check-workspace` names are moved out of the tree or deleted by hand; no
+  install removes them. Neither command says whether a newer release exists: an
+  old release that is intact passes.
 - Done — ready to pull the next WI.
 
 ### 3. Dirty / interrupted path (anomaly — STOP)
@@ -90,7 +100,7 @@ stash, or pull.** Instead:
 
 ### 4. Report final state
 Branch = `main`, HEAD = `<sha>`, working tree clean, `install.sh --check` clean
-(naming the release in effect) with `--check-workspace` clean beside it —
+(naming the release in effect; in the harness repository `--check-workspace` too) —
 "ready for the next work item." Report all four; three of them is not the state.
 
 > Observed 2026-09-24 (v2 saga retro, AB#620): an uncommitted `PROGRESS.md`

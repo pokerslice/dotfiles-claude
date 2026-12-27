@@ -39,8 +39,15 @@ makes all its temp files in that work directory, never in the `$TMPDIR` it was
 started with or anywhere else an agent can write: `run_work` in `install.sh`
 makes the directory before the mode starts and points `TMPDIR` into it for every
 child process. (The rendered settings are staged in `~/.claude`, beside the file
-they replace, for the rename.) A run that cannot have one is refused, a dry run
-before any store exists too; only a rollout creates the store.
+they replace, for the rename.) `TMPDIR` does not bind bash 3.2's own
+here-strings and here-documents, which go to `/var/tmp` or `/tmp`: `install.sh`
+holds none (a test in `tests/requirements/req-1029.bats`), and under a `bash`
+older than 5 it does not run the release's governance resolver, which holds some,
+and judges the installed skills at the top rung (`skills_resolve_severity`). A run
+that cannot have a work directory is refused; only a rollout creates the store.
+One run goes without: `--dry-run --release` before any store exists. It names what
+the first rollout would do, says that it did not ask origin or judge the release,
+and makes no file at all (`rehearse_first_rollout`).
 
 The store:
 
@@ -65,7 +72,9 @@ The store:
 Every finding about the release and the machine is made before the commit
 point (the preflight, which also renders the settings), a projected artifact
 the release does not hold included: a rollout, rollback or repair is refused on
-it, and so is its dry run. The way out is a release that holds the artifact,
+it, and so is its dry run (but for the one before any store exists, which has
+fetched nothing and says it did not judge that). The way out is a release that
+holds the artifact,
 or a clone whose `install.sh` has the store modes and whose map fits the
 release — never an `install.sh` from before the release store, which links
 `~/.claude` into the clone it runs from. The commit point is
@@ -77,7 +86,10 @@ links in `~/.claude` as they were recorded before the commit point: nothing of
 the old release is judged or run for that, and a link that cannot be put back
 is named and fails the run. Two kinds stay as the switch left them: what the
 old release projects itself stays on the store, and a link into a workspace is
-not made again, wherever its text starts and whether or not it resolves today.
+not made again, wherever its text starts, whether or not it resolves today, and
+also when it only passes through one, or cannot be followed (a workspace is told
+by its `.git` entry, so a link into one that has since been removed is not
+recognised).
 A first rollout has no release to put back: the new one stays
 in effect (nothing dangles), the run fails, and a plain run finishes it. A run killed outright leaves `.switch`,
 which the next run finishes or drops, and a release copy it had moved aside to
@@ -97,8 +109,12 @@ governance rung instead of asking the copy's own resolver, and undoing a switch
 asks it nothing. No origin URL is printed with its
 user-info. What describes a clone (its `core.hooksPath`,
 runtime leftovers in its tree) is `install.sh --check-workspace`'s, which needs
-no store and creates no file, and refuses a clone whose own git config defines a
-filter `git status` would run. No flag,
+no store and creates no file, and runs no filter whatever the git config says: it
+asks git only for untracked and ignored files (`collect_runtime_entries`), never
+for a comparison of tracked ones. An agent session runs `--check` from the release
+in effect's own sealed copy, outside its sandbox, and `--check-workspace` from the
+harness clone, inside it: a clone's `install.sh` is a file agents write (a rule in
+the skills, not a check). No flag,
 environment variable or setting puts a workspace into effect, `--check` fails
 on any installed artifact that resolves into a git checkout, and the edit gate
 and the rendered settings refuse every edit into the store. A change is

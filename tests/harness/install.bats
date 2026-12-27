@@ -113,11 +113,13 @@ setup_file() {
 setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
 
 @test "install.sh --dry-run changes nothing" {
-  # with no store yet it is refused: it works only inside one (AB#1056)
+  # with no store yet it reports what the rollout would do, and says what it
+  # did not judge (AB#1056)
   run bash "$WS/scripts/install.sh" --dry-run --no-mcp --release "$REL"
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 0 ]
   # (the store is named with repeated slashes collapsed: match its last part)
-  [[ "$output" == *"FAIL: the release store "*"/.claude-harness does not exist"* ]]
+  [[ "$output" == *"note: no release store exists yet ("*"/.claude-harness), so this dry run did not ask origin"* ]]
+  [[ "$output" == *"  →   create the release store "*"/.claude-harness"* ]]
   [ ! -e "$CLAUDE_HARNESS_STORE" ]
   [ ! -e "$FAKE_HOME/.claude" ]
   # with one (an empty one: no release in effect) it runs, and makes nothing
@@ -249,7 +251,11 @@ setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
   # Dry-run must not read secrets or touch the MCP registry. Previously it
   # sourced secrets.env before checking the mode, so a config file became an
   # execution sink on a supposedly read-only run.
-  mkdir -m 755 "$CLAUDE_HARNESS_STORE"   # a dry run needs a store (AB#1056)
+  # With no store, and with one (AB#1056).
+  run bash "$WS/scripts/install.sh" --dry-run --release "$REL"
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_HOME/.claude" ]
+  mkdir -m 755 "$CLAUDE_HARNESS_STORE"
   run bash "$WS/scripts/install.sh" --dry-run --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]

@@ -168,9 +168,10 @@ install_scratch() {
 }
 
 @test "REQ-635: install.sh --dry-run does not create the forge projection" {
-  # with no store it is refused, and creates none (AB#1056)
+  # with no store it names the projection among the changes, and creates none (AB#1056)
   run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"forge-port file of $REL in "*"/.claude/forge"* ]]
   [ ! -e "$CLAUDE_HARNESS_STORE" ]
   [ ! -e "$FAKE_HOME/.claude" ]
   # with one it runs
