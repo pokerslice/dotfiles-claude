@@ -63,9 +63,10 @@
 #     resume preflight; its comparison of the release with its manifest is the one
 #     install.sh verifies a release with. It EXECUTES NOTHING from the release or
 #     the repository — no install.sh, no git hook, filter, fsmonitor, transport or
-#     other config-named command (_hook_git, lib.sh): the hook runs outside the
-#     sandbox, and the repository is the very tree the agent edits. It is offline,
-#     and writes nothing. Whether origin still publishes the release,
+#     other config-named command (_hook_git, lib.sh, which also says what that
+#     rests on for an old git): the hook runs outside the sandbox, and the
+#     repository is the very tree the agent edits. It is offline, and writes
+#     nothing. Whether origin still publishes the release,
 #     rendered-settings drift and the other `install.sh --check` invariants are
 #     outside it; the drain preflight still runs --check;
 #   * a release tag newer than the one in effect, among the repository's LOCAL
@@ -88,9 +89,12 @@
 #     bypass requires its record — see below). So an authorization created while
 #     the runtime matched cannot linger and cover a later merge that is refused.
 #     It is consumed BEFORE the runtime is judged, so a judgment cut off by the
-#     deadline has spent it too, and that refusal says so. An integrate leaves it
-#     only when it is refused before it was read that far: no jq that runs, a
-#     command over 16 KB, a deadline or a hang while the command itself was read;
+#     deadline has spent it too, and that refusal says so. Such an invocation
+#     leaves it only when it is refused before that point: no jq that runs or reads
+#     the call, a tr that failed, a command that names this file or is over 16 KB, a
+#     deadline or a hang while the command was read or git was asked which
+#     repository it is and whether it is a harness checkout; or when the rename
+#     itself fails or hangs. No message or record then calls it consumed;
 #   * honoured only when, read from the claimed file: it is a regular file of at
 #     most 4 KB, the gate matches, "repo" is the repository being merged, the
 #     reason is non-empty, the expiry is in the future and at most 30 minutes
@@ -222,7 +226,8 @@ _raw_may_integrate() {
 # seconds: what hung may be a tool or a log this needs too.
 _log_unjudged() {
   local _
-  IFS= read -r -t 3 _ < <(exec 2>/dev/null; hook_log_raw_event deny "$HOOK_NAME" "$1" "$PWD" "" </dev/null)
+  IFS= read -r -t 3 _ < <(exec 2>/dev/null; hook_log_raw_event deny "$HOOK_NAME" "$1" "$PWD" "" </dev/null; echo) \
+    || _end "$!"
 }
 
 # _refuse_unread <why> — the refusal of a call that may be the merge and cannot
@@ -249,23 +254,27 @@ EOF
 # _refuse_unfinished <why> — the refusal of a judgment that began and could not
 # be completed. Needs no jq.
 _refuse_unfinished() {
+  local left="No Operator's authorization is left: one that was present has been consumed."
+  if [ -e "$OVERRIDE_FILE" ] || [ -L "$OVERRIDE_FILE" ]; then
+    left="An Operator's authorization is present and was not consumed."
+  fi
   _log_unjudged "the judgment of a call that may hold the merge onto the default branch could not be completed — failing closed (AB#1041)"
   _tell <<EOF
 BLOCKED: refusing what may be a merge onto the default branch — $1.
 
 Check that jq, git, tr and the sha256 tool on the session's PATH run, then retry.
-An Operator's authorization, if one was present, may have been consumed.
+$left
 EOF
   exit 2
 }
 
 # _end <pid> — end a child that is given up on, and all it started, as far as
 # pgrep tells. It is stopped first, so that it neither starts more nor goes on
-# with the failure of what is killed under it.
+# with the failure of what is killed under it. A pgrep that hangs is ended itself.
 _end() {
   local p kids=""
   kill -STOP "$1" 2>/dev/null || return 0
-  IFS= read -r -d '' -t 2 kids < <(exec 2>/dev/null; pgrep -P "$1" </dev/null; printf '\0')
+  IFS= read -r -d '' -t 2 kids < <(exec 2>/dev/null; exec pgrep -P "$1" </dev/null) || kill -9 "$!" 2>/dev/null
   kill -9 "$1" 2>/dev/null
   for p in $kids; do _end "$p"; done
 }
@@ -349,9 +358,14 @@ fi
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 
 ov_status=none         # what _consume_override found: none, ok or refused
+ov_claimed=0           # 1 once it took the file away
 _deadline_refuse() {
   local spent=""
-  [ "$ov_status" = none ] || spent=" An Operator's authorization was present and has been consumed."
+  if [ "$ov_claimed" -eq 1 ]; then
+    spent=" An Operator's authorization was present and has been consumed."
+  elif [ "$ov_status" != none ]; then
+    spent=" An Operator's authorization was present and could not be consumed."
+  fi
   hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it.$spent" "$cmd"
   echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command.$spent" >&2
   exit 2
@@ -716,6 +730,7 @@ _consume_override() {
     ov_why="override file could not be consumed"
     return 0
   fi
+  ov_claimed=1
   if [ -L "$claimed" ] || [ ! -f "$claimed" ]; then
     # A symlink is unlinked, not followed; a FIFO or socket is never opened (it
     # could hang the hook); a directory cannot be unlinked and is left behind
@@ -872,10 +887,12 @@ _ask_json() {
 
 if [ "$verdict" -eq 0 ]; then
   # Nothing to bypass. A present authorization was still consumed, so it cannot
-  # linger into a later merge that is refused — say so.
+  # linger into a later merge that is refused — say so, or that it could not be.
   if [ "$ov_status" != none ]; then
+    _spent="authorization consumed unused"
+    [ "$ov_claimed" -eq 1 ] || _spent="authorization unused and NOT consumed"
     hook_log_event override-unused "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
-      "repo $_log_path: authorization consumed unused (runtime current${ov_why:+; $ov_why})" "$cmd"
+      "repo $_log_path: $_spent (runtime current${ov_why:+; $ov_why})" "$cmd"
   fi
   # EVERY allowed integrate asks the human here, so the confirmation no longer
   # depends on the settings' permissions.ask entries matching the literal

@@ -571,7 +571,7 @@ ROWS
   # the subcommands, the leading options dropped: none that fetches or reads the tree
   run sed -E 's/^(--no-pager |-[cC] [^ ]+ )*//; s/ .*//' "$PARENT/gitlog"
   run sort -u <<<"$output"
-  [ "$output" = $'check-ref-format\nfor-each-ref\nls-tree\nrev-parse\nsymbolic-ref' ] || { echo "$output"; return 1; }
+  [ "$output" = $'check-ref-format\nfor-each-ref\nls-tree\nrev-parse\nshow-ref\nsymbolic-ref' ] || { echo "$output"; return 1; }
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -1294,6 +1294,30 @@ runtime_restored() { chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"; }
 }
 
 # @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): what writes the record of a refusal is ended too when it hangs, and so is the tool that looks for what to end" {
+  rolled_out_and_merging
+  local input b how bad=""; input="$(payload "$INTEGRATE")"
+  mkdir -p "$PARENT/with" "$PARENT/nojq" "$PARENT/nopgrep"
+  printf '#!/bin/sh\nexit 127\n' >"$PARENT/nojq/jq"; chmod +x "$PARENT/nojq/jq"
+  hanging_tool "$PARENT/nolog" date
+  printf '#!/bin/sh\nexec sleep 12\n' >"$PARENT/nopgrep/date"
+  printf '#!/bin/sh\necho $$ >>"%s"\nexec sleep 25\n' "$PARENT/pids" >"$PARENT/nopgrep/pgrep"
+  chmod +x "$PARENT/nopgrep/date" "$PARENT/nopgrep/pgrep"
+  while IFS= read -r b; do
+    ln -sf "$b" "$PARENT/with/bash"
+    for how in nolog nopgrep; do
+      : >"$PARENT/pids"
+      gate_piped "$input" "$PARENT/with:$PARENT/$how:$PARENT/nojq:$PATH"
+      assert_refused || { echo "$b $how"; return 1; }
+      [ "$GATE_SECS" -lt 15 ] || { echo "$b $how: took $GATE_SECS s"; return 1; }
+      grep -qF "the jq at $PARENT/nojq/jq does not run" <<<"$GATE_ERR" || { show_gate; return 1; }
+      all_ended || bad+="$b $how; "
+    done
+  done < <(both_bashes)
+  [ -z "$bad" ] || { echo "left running: $bad"; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
 @test "hardening (supporting, proves no scenario): the environment can shorten the deadline and not lengthen it, by its seconds or by the clock" {
   rolled_out_and_merging
   local input v tool; input="$(payload "$INTEGRATE")"
@@ -1479,6 +1503,155 @@ drop_object() {  # drop_object <repo> <rev>
   done
 }
 
+# A git that does not know GIT_NO_LAZY_FETCH fetches; what else _hook_git sets has
+# to keep it from every command the repository can name. The stand-in is the
+# installed git, made to ignore that variable. Nothing here reaches a host: the
+# aliases and the credential helper leave a mark and fail.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a git that fetches what a partial clone lacks starts no alias, no program and no credential helper for it" {
+  rolled_out_and_merging
+  runtime_differs
+  local real admitted near by correct how bad="" marker=HEAD:home/hooks/gate-runtime-currency.sh
+  real="$(command -v git)"
+  export GIT_TERMINAL_PROMPT=0
+  unset GIT_ASKPASS SSH_ASKPASS
+  mkdir -p "$PARENT/oldgit"
+  printf '#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec "%s" "$@"\n' "$real" >"$PARENT/oldgit/git"
+  printf '#!/bin/sh\necho ran >>"%s"\nexit 1\n' "$PARENT/STARTED" >"$PARENT/transport"
+  chmod +x "$PARENT/oldgit/git" "$PARENT/transport"
+  # the gate's own wrapper, as installed, with that git
+  hook_git() { ( PATH="$PARENT/oldgit:$PATH"; . "$HOME/.claude/hooks/lib.sh"; _hook_git "$@" ); }
+  partial() {
+    harness_looking_repo "$1"
+    drop_object "$H" HEAD:home/hooks
+    g -C "$H" config core.repositoryformatversion 1
+    g -C "$H" config extensions.partialClone origin
+    g -C "$H" config remote.origin.promisor true
+    g -C "$H" config remote.origin.url "$PARENT/nowhere"
+  }
+  not_started() {  # not_started <case>
+    rm -f "$PARENT/STARTED"
+    hook_git -C "$H" ls-tree --full-tree HEAD -- "${marker#HEAD:}" >/dev/null 2>&1 && { echo "$1: the tree is there"; return 1; }
+    [ ! -e "$PARENT/STARTED" ] || bad+="$1 (_hook_git); "
+    rm -f "$PARENT/STARTED"
+    PATH="$PARENT/oldgit:$PATH" integrate "$H"
+    assert_refused || { echo "$1"; return 1; }
+    [ ! -e "$PARENT/STARTED" ] || bad+="$1 (the gate); "
+  }
+  # the transport it admits, whatever that is; the alias of that name, or the
+  # nearest one; and a program of that name on PATH, where a file can have it
+  admitted="$(hook_git -C "$WS" -c 'alias.admitted=!printf "%s." "$GIT_ALLOW_PROTOCOL"' admitted)"
+  admitted="${admitted%.}"
+  [ -n "$admitted" ]
+  near="$(printf '%s' "$admitted" | LC_ALL=C tr -c 'A-Za-z0-9-' '-')"
+  for by in url vcs; do
+    for correct in off immediate 1; do
+      partial "$by-$correct"
+      g -C "$H" config "alias.remote-$near" "!'$PARENT/transport'"
+      # the control: named as it is, a git left to itself starts it
+      rm -f "$PARENT/STARTED"
+      env -u GIT_NO_LAZY_FETCH git -C "$H" -c protocol.allow=always -c "remote.origin.vcs=$near" cat-file -e "$marker" 2>/dev/null || true
+      [ -s "$PARENT/STARTED" ] || { echo "$by $correct: the fixture fetches nothing"; return 1; }
+      case "$by" in
+        url) g -C "$H" config remote.origin.url "$admitted::x" ;;
+        vcs) g -C "$H" config remote.origin.vcs "$admitted" ;;
+      esac
+      [ "$correct" = off ] || g -C "$H" config help.autocorrect "$correct"
+      not_started "the alias by $by, autocorrect $correct"
+    done
+  done
+  partial program
+  g -C "$H" config remote.origin.vcs "$admitted"
+  { cp "$PARENT/transport" "$PARENT/oldgit/git-remote-$admitted"; } 2>/dev/null || true
+  not_started 'a program on PATH'
+  # a bundle is downloaded before any transport is chosen, and the proxy's
+  # password asked for before anything is connected to
+  partial bundle
+  g -C "$H" config fetch.bundleURI https://127.0.0.1:9/x
+  g -C "$H" config http.proxy http://u@127.0.0.1:9
+  g -C "$H" config credential.helper "!'$PARENT/transport'"
+  rm -f "$PARENT/STARTED"
+  env -u GIT_NO_LAZY_FETCH GIT_ALLOW_PROTOCOL="$admitted" git -C "$H" cat-file -e "$marker" 2>/dev/null || true
+  [ -s "$PARENT/STARTED" ] || { echo "the fixture downloads no bundle"; return 1; }
+  not_started 'a bundle address'
+  [ -z "$bad" ] || { echo "started: $bad"; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): no branch, tag or setting that makes a name ambiguous takes a harness checkout out of the gate's scope" {
+  rolled_out_and_merging
+  runtime_differs
+  local with without bad=""
+  judged() {  # judged <case>
+    integrate "$H"
+    if [ "$GATE_STATUS" -ne 2 ]; then bad+="$1; "; return 0; fi
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$1"; show_gate; return 1; }
+  }
+  # only the default branch holds the marker
+  harness_looking_repo shadowed
+  with="$(g -C "$H" rev-parse HEAD)"
+  g -C "$H" rm -q home/hooks/gate-runtime-currency.sh; g -C "$H" commit -q -m none
+  without="$(g -C "$H" rev-parse HEAD)"
+  g -C "$H" update-ref refs/remotes/origin/main "$with"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  judged 'the control'
+  [ -z "$bad" ] || { echo "$bad"; return 1; }
+  g -C "$H" update-ref refs/heads/origin/main "$without"
+  judged 'a branch origin/main'
+  g -C "$H" update-ref -d refs/heads/origin/main
+  g -C "$H" update-ref refs/tags/origin/main "$without"
+  judged 'a tag origin/main'
+  g -C "$H" update-ref -d refs/tags/origin/main
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/upstream/main
+  judged 'an origin/HEAD that leads out of origin'
+  # which branch is the default one is not said: a guess of the machine's own
+  g -C "$H" symbolic-ref -d refs/remotes/origin/HEAD
+  g -C "$H" config init.defaultBranch trunk
+  judged 'an init.defaultBranch origin does not have'
+  g -C "$H" config --unset init.defaultBranch
+  # a ref that cannot be read, and another one git would read for its name
+  echo garbage >"$H/.git/refs/remotes/origin/main"
+  g -C "$H" update-ref refs/tags/refs/remotes/origin/main "$without"
+  judged 'a tag refs/remotes/origin/main over a broken ref'
+  harness_looking_repo shadowed-head
+  echo garbage >"$H/.git/refs/heads/main"
+  g -C "$H" update-ref refs/tags/HEAD "$(g -C "$H" commit-tree -m none "$(g -C "$H" mktree </dev/null)")"
+  judged 'a tag HEAD over a broken branch'
+  [ -z "$bad" ] || { echo "not judged: $bad"; return 1; }
+  # and the same names in a repository that is none make it none
+  harness_looking_repo none
+  g -C "$H" rm -q home/hooks/gate-runtime-currency.sh; g -C "$H" commit -q -m none
+  g -C "$H" update-ref refs/remotes/origin/main HEAD
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  g -C "$H" branch origin/main; g -C "$H" tag origin/main; g -C "$H" config init.defaultBranch trunk
+  integrate "$H"
+  assert_proceeds
+  ! grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
+}
+
+# On a disk that ignores letter case git reads a branch by any spelling, and lists
+# it by its own alone.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a branch named in another letter case than its own still says that the repository is a harness checkout" {
+  local bad="" repo
+  harness_looking_repo miscased
+  [ -e "$H/.git/refs/heads/MAIN" ] || skip "this disk tells main from MAIN, so git finds no branch by the other spelling"
+  g -C "$H" checkout -q MAIN
+  [ "$(g -C "$H" symbolic-ref HEAD)" = refs/heads/MAIN ]
+  harness_looking_repo miscased-default
+  g -C "$H" update-ref refs/remotes/origin/main HEAD
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/MAIN
+  g -C "$H" rm -q home/hooks/gate-runtime-currency.sh; g -C "$H" commit -q -m none
+  rolled_out_and_merging
+  runtime_differs
+  for repo in miscased miscased-default; do
+    integrate "$PARENT/$repo"
+    if [ "$GATE_STATUS" -ne 2 ]; then bad+="$repo; "; continue; fi
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { show_gate; return 1; }
+  done
+  [ -z "$bad" ] || { echo "not judged: $bad"; return 1; }
+}
+
 # @falsifies hook:gate-runtime-currency
 @test "hardening (supporting, proves no scenario): a link of the release whose target gained a trailing newline differs" {
   ln -s debugger.md "$WS/home/agents/alias.md"
@@ -1562,6 +1735,61 @@ drop_object() {  # drop_object <repo> <rev>
   runtime_differs
   integrate "$WS"
   assert_refused
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): what a refusal or a record says about the Operator's authorization is what became of it" {
+  rolled_out_and_merging
+  REAL_JQ="$(command -v jq)"
+  local input tool bad="" file="$HOME/.claude/gate-override.json" log="$HOME/.claude/gate-log.jsonl"
+  input="$(payload "$INTEGRATE")"
+  # says <case> <left|spent> <what the text has>
+  says() {
+    local is=spent
+    [ ! -e "$file" ] || is=left
+    [ "$is" = "$2" ] || { echo "$1: the authorization is $is"; return 1; }
+    grep -qF "$3" <<<"$GATE_ERR" || bad+="$1; "
+    if [ "$2" = left ] && grep -qF 'has been consumed' <<<"$GATE_ERR"; then bad+="$1 calls it consumed; "; fi
+  }
+  # cut off by the deadline after a rename that failed
+  for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
+  printf '#!/bin/sh\nexit 1\n' >"$PARENT/slow/mv"; chmod +x "$PARENT/slow/mv"
+  authorize 'cannot be taken'
+  gate_raw "$input" "$PARENT/slow:$PATH"
+  assert_refused
+  grep -qF 'could not be judged within 3s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
+  says 'the deadline, not taken' left 'was present and could not be consumed'
+  tail -n 1 "$log" | jq -e '.event == "deny" and (.reason | test("has been consumed") | not)' >/dev/null \
+    || bad+='the record of that; '
+  # nothing to bypass, and it could not be taken away either
+  mkdir -p "$PARENT/nomv"; cp "$PARENT/slow/mv" "$PARENT/nomv/mv"
+  gate_raw "$input" "$PARENT/nomv:$PATH"
+  assert_proceeds
+  [ -e "$file" ]
+  tail -n 1 "$log" | jq -e '.event == "override-unused" and (.reason | test("NOT consumed"))' >/dev/null \
+    || bad+='the record of an unused one; '
+  # a tool that hangs or fails before it is taken, and one that hangs after
+  mkdir -p "$PARENT/hunggit" "$PARENT/notr"
+  printf '#!/bin/sh\nexec sleep 14\n' >"$PARENT/hunggit/git"
+  printf '#!/bin/sh\nexit 1\n' >"$PARENT/notr/tr"
+  chmod +x "$PARENT/hunggit/git" "$PARENT/notr/tr"
+  for tool in hunggit notr; do
+    gate_raw "$input" "$PARENT/$tool:$PATH"
+    assert_refused
+    says "$tool" left 'is present and was not consumed'
+  done
+  rm "$file"
+  jq_until 999 'exec sleep 14'
+  gate_raw "$input" "$PARENT/later:$PATH"
+  assert_proceeds
+  tool="$(cat "$PARENT/calls")"
+  authorize 'spent, then a hang'
+  # four calls more read it, and all of them come before the last of the others
+  jq_until "$((tool + 4))" 'exec sleep 14'
+  gate_raw "$input" "$PARENT/later:$PATH"
+  assert_refused
+  says 'a hang after it' spent 'one that was present has been consumed'
+  [ -z "$bad" ] || { echo "not so: $bad"; return 1; }
 }
 
 # The command that makes the Operator's authorization, as the refusal prints it.

@@ -325,7 +325,7 @@ one merge past the runtime-currency gate (`home/hooks/gate-runtime-currency.sh`)
 It is honoured only for that gate and the repository named in it, with a
 non-empty reason, an expiry at most 30 minutes ahead, and for exactly one simple
 `queue.sh integrate` command; it is consumed by the first integrate of any kind,
-honoured or not; an honoured bypass is written to the gate log and verified
+honoured or not (what leaves it is listed below); an honoured bypass is written to the gate log and verified
 there (refused if it cannot be), and it still asks the human to confirm the
 merge. Records of *refusals* are best-effort: the refusal stands either way.
 
@@ -420,12 +420,15 @@ all, so it is not gated. `DEFERRED: AB#649`.
 
 **What the runtime is judged against.** This holds for a merge of a **harness
 repository**: one that holds the gate's own file on its default branch, or in the
-commit checked out, and one of which git cannot tell (`hook_is_harness`; an object a
+commit checked out, and one of which git cannot tell (`hook_is_harness`). An object a
 partial clone lacks is not fetched, since the repository's configuration names the
-command that would). In any other repository the runtime is not compared: a bare
-integrate is confirmed by the Operator, like every one the gate allows, and the
-confirmation names no release. (Without a `jq` that runs, or with one that hangs, the
-call is refused whatever the repository.)
+command that would: `GIT_NO_LAZY_FETCH` prevents it, and a git that does not know that
+variable is left no transport, alias or bundle address it could use (`_hook_git`;
+tested with the installed git made to ignore the variable, not with an old one). In any
+other repository the runtime is not compared: a bare integrate is confirmed by the
+Operator, like every one the gate allows, and the confirmation names no release.
+(Without a `jq` that runs, or with one that hangs, the call is refused whatever the
+repository.)
 
 The runtime is judged against the release the Operator put into effect, the one
 `<store>/current` names. The gate finds the release it belongs to from its
@@ -446,8 +449,16 @@ what that clone has fetched.
 
 An Operator's authorization is consumed before the runtime is judged. A judgment cut
 off by the deadline therefore spends it as well, and that refusal says so. An integrate
-leaves it only when it is refused before it was read that far: without a `jq` that runs,
-over 16 KB, or when the deadline or a hang came while the command itself was read.
+leaves it only when it is refused before that point:
+- no `jq` runs, or it could not read the call;
+- `tr`, which the command is read with, failed;
+- the command names the authorization's file, or is over 16 KB;
+- the deadline or a hang came while the command was read, or while git was asked which
+  repository it is and whether it is a harness repository;
+
+or when the rename that consumes it fails or hangs. No message or record then calls it
+consumed. (What is no plain invocation leaves it too: a mere mention, a `bash -c` string,
+a verb from a variable, an integrate the gate does not detect.)
 
 A refusal names the installer to run. It names the store's own copy only while that
 copy, and the files it runs before it verifies anything (`home/hooks/lib.sh`,
