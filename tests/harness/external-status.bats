@@ -2645,3 +2645,128 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   grep -qE '^\.share \.lbl \{ min-width:0; display:flex; align-items:baseline; gap:\.35em; white-space:nowrap; \}$' "$PAGE"
   grep -qE '^\.share \.lbl > \* \{ flex:none; \}$' "$PAGE"
 }
+
+# --- every Story outside the Epics lands in exactly one count (AB#860) -----------
+#
+# Which Story states a reader takes as what, from the boards themselves:
+#   open         the profile's Ready state, and the inherited New state;
+#   in progress  the profile's InProgress state, the inherited Active state and
+#                an Agile board's Resolved (built, not yet verified: neither
+#                delivered nor closed, scripts/board_audit_report.py);
+#   delivered    the profile's Deployed and Released states.
+# Any other state is shown in some count of the row, once.
+
+# row_parts — the counts of the outside row on $PAGE, one "<n> <label>" per
+# line (everything after the row's "<done> of <total> stories done").
+row_parts() {
+  outside_row | sed -n 's/.*>[0-9]* of [0-9]* stories done &middot; \([^<]*\)<\/text>.*/\1/p' \
+    | awk -F' &middot; ' '{ for (i = 1; i <= NF; i++) print $i }'
+}
+
+# row_count <label> — the number the row shows for exactly that label.
+row_count() { row_parts | sed -n "s/^\([0-9][0-9]*\) $1\$/\1/p"; }
+
+# row_sum — every count the row shows, added up.
+row_sum() { row_parts | awk '{ s += $1 } END { print s + 0 }'; }
+
+# add_board_states <state...> — states the board has beyond the profile's, as a
+# process inheriting from User Story keeps them. The board must exist already.
+add_board_states() {
+  local s
+  for s in "$@"; do
+    jq --arg s "$s" '.board.states += [$s]' "$MOCK_BOARD_STATE" >"${T}/board.tmp" && mv "${T}/board.tmp" "$MOCK_BOARD_STATE"
+  done
+}
+
+# parentless <state...> — one Story with no parent per state.
+parentless() {
+  local s
+  for s in "$@"; do
+    port create_item "$WIT_STORY" "fix: a Story in ${s:-no state}" --field "State=$s" >/dev/null || return 1
+  done
+}
+
+# outside_page <stories> — collect and render; the snapshot holds that many
+# parentless Stories, and the page has an outside row.
+outside_page() {
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ] || return 1
+  jq -e --argjson n "$1" '([.unparented_stories[]] | add) == $n and (.outside_stories | length) == $n' "$SNAP" || return 1
+  plain_narrative
+  render --strict "$SNAP" "${T}/narrative.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ] || return 1
+  echo "row: $(outside_row)"
+}
+
+# @verifies REQ-856
+@test "REQ-856: Work outside the Epics appears beside the roadmap - an Active Story on an Azure DevOps process is in progress" {
+  port create_item "$WIT_EPIC" "Make widgets" --field "State=New" >/dev/null
+  add_board_states Active Closed Removed
+  parentless "$READY" "$(jq -r '.states.storyInProgress' "$PROFILE")" Active \
+    "$DEPLOYED" "$(jq -r '.states.storyReleased' "$PROFILE")" Closed Removed
+  outside_page 7
+  # Removed and Closed are neither open, in progress nor delivered.
+  [ "$(row_count 'open')" = "1" ]
+  [ "$(row_count 'in progress')" = "2" ]
+  [ "$(row_count 'delivered')" = "2" ]
+  [ "$(row_sum)" -eq 7 ]
+}
+
+# @verifies REQ-856
+@test "REQ-856: Work outside the Epics appears beside the roadmap - an Active Story on a GitHub board is in progress" {
+  # Active is an option of the GitHub board's one Delivery State field.
+  gh_board_stub
+  jq -n '{items: ([["New"], ["InDevelopment"], ["Active"], ["Deployed"], ["Released"]] | to_entries
+    | map({key: (.key + 20 | tostring), value: {type: "Story", title: "fix: outside", state: .value[0]}}) | from_entries)}' \
+    >"$GH_STUB_BOARD"
+  PATH="${T}/ghbin:$PATH" outside_page 5
+  jq -e '.board.platform == "github"' "$SNAP"
+  [ "$(row_count 'open')" = "1" ]
+  [ "$(row_count 'in progress')" = "2" ]
+  [ "$(row_count 'delivered')" = "2" ]
+  [ "$(row_sum)" -eq 5 ]
+  [[ "$(outside_row)" == *">2 of 5 stories done &middot; "* ]] || return 1
+}
+
+# @verifies REQ-856
+@test "REQ-856: Work outside the Epics appears beside the roadmap - a customised profile keeps New open and Active in progress beside its own states" {
+  # Its own names for Ready and InProgress; New and Active stay on the board.
+  jq '.states.storyReady = "Ready" | .states.storyInProgress = "In Development"' "$PROFILE" >"${T}/profile.json"
+  export BOARD_PROFILE="${T}/profile.json"
+  port create_item "$WIT_EPIC" "Make widgets" --field "State=Ready" >/dev/null
+  add_board_states New Active
+  parentless New Ready "In Development" Active "$(jq -r '.states.storyReleased' "$PROFILE")"
+  outside_page 5
+  [ "$(row_count 'open')" = "2" ]
+  [ "$(row_count 'in progress')" = "2" ]
+  [ "$(row_count 'delivered')" = "1" ]
+  [ "$(row_sum)" -eq 5 ]
+}
+
+# @verifies REQ-856
+@test "REQ-856: Work outside the Epics appears beside the roadmap - a Resolved Story is in progress, not closed without delivery" {
+  port create_item "$WIT_EPIC" "Make widgets" --field "State=New" >/dev/null
+  add_board_states Resolved
+  parentless "$READY" Resolved "$DEPLOYED"
+  outside_page 3
+  [ "$(row_count 'open')" = "1" ]
+  [ "$(row_count 'in progress')" = "1" ]
+  [ "$(row_count 'delivered')" = "1" ]
+  [ -z "$(row_count 'closed without delivery')" ]
+  [ "$(row_sum)" -eq 3 ]
+}
+
+# @verifies REQ-856
+@test "REQ-856: Work outside the Epics appears beside the roadmap - every Story is in exactly one count, whatever its state" {
+  # A requirement state on a Story, a state the board added, and no state.
+  port create_item "$WIT_EPIC" "Make widgets" --field "State=New" >/dev/null
+  add_board_states Active Resolved Closed Removed Parked
+  parentless "$READY" "$(jq -r '.states.storyInProgress' "$PROFILE")" Active Resolved \
+    "$DEPLOYED" "$(jq -r '.states.storyReleased' "$PROFILE")" Closed Removed Parked \
+    "$(jq -r '.states.requirementReview' "$PROFILE")" ""
+  outside_page 11
+  [ "$(row_sum)" -eq 11 ]
+  [ "$(row_count 'delivered')" = "2" ]
+}
