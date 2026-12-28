@@ -37,10 +37,11 @@ set -euo pipefail
 # release, before anything of it is run (release_protocol_problem): one line, at
 # the start of a line, once. Raise it with any change to HANDOFF_VARS, to what one
 # of them means, or to what the invoking half leaves for the other to do.
-# Whoever raises it from N-1 to N keeps two ways working, which
-# protocol_way_out names: up, scripts/install.sh of a clone at N rolls N out on a
-# store that N-1 wrote; and back, <store>/previous/scripts/install.sh --rollback,
-# the copy of N-1, runs on a store that N wrote (its layout, manifests and pin).
+# Whoever raises it from N-1 to N keeps the ways working that protocol_way_out
+# names: up, the installer of N (a fresh clone's, or <store>/previous's for a
+# rollback) runs on a store that N-1 wrote; and down, the installer of N-1 (the
+# same two) runs on a store that N wrote: its layout, manifests and pin. The
+# release in effect is repaired and checked by its own copy.
 INSTALL_PROTOCOL=1
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -139,8 +140,22 @@ refuse_set_origin_mix() {
 # permissions.ask rules for it (home/settings.base.json) match a literal prefix,
 # so any other order or spelling taken here would run without the prompt (SR-60).
 # What was given is not printed: it can hold a token.
+# A release's copy names its store's `current`, the path those rules list, wherever
+# in that store it was started; without a `current`, the path that was started
+# (SR-72). The store is not resolved yet: it is told by where this copy lies.
 refuse_set_origin_spelling() {
-  [ -e "$REPO_DIR/.git" ] || SELF_CMD="bash $(shell_path "$REPO_DIR/$INSTALL_SELF_REL")"
+  local at="$REPO_DIR" phys s
+  if [ ! -e "$REPO_DIR/.git" ]; then
+    phys="$(cd -P "$REPO_DIR" 2>/dev/null && pwd)" || phys=''
+    case "$phys" in ?*/releases/*) phys="${phys%/releases/*}" ;; *) phys='' ;; esac
+    for s in "$HOME/.claude-harness" "$phys"; do
+      [ -n "$phys" ] && [ ! -L "$s" ] && [ "$s" -ef "$phys" ] || continue
+      [ -L "$s/current" ] && [ -f "$s/current/$INSTALL_SELF_REL" ] || continue
+      at="$s/current"
+      break
+    done
+    SELF_CMD="bash $(shell_path "$at/$INSTALL_SELF_REL")"
+  fi
   echo "install.sh: --set-origin is given first and its URL as an argument of its own: $SELF_CMD --set-origin <url>" >&2
   exit 2
 }
@@ -4626,11 +4641,12 @@ hookspath_unverifiable() {
 # dangling or not: linked to ~/.gitconfig, the clone's hooks path would become every
 # repository's. It takes the config of the repository a `commondir` file names, and
 # of the checkout around the clone when .git is no repository. So git is asked for
-# the directory, and a .git directory must be its own. What gets past this look: a
-# link or `commondir` put there between it and the write, and a .git FILE that
-# names another repository, which git cannot tell from a linked worktree's or a
-# separate git directory's. From the environment, hooks_git drops what selects a
-# repository, and git refuses --local beside GIT_CONFIG.
+# the directory, and a .git that is no regular file (git skips a FIFO) must be it.
+# What gets past this look: a link or `commondir` put there between it and the
+# write, and a .git FILE that names another repository, which git cannot tell from
+# a linked worktree's or a separate git directory's. From the environment,
+# hooks_git drops what selects a repository, and git refuses --local beside
+# GIT_CONFIG.
 CONFIG_WHY=''
 clone_config_elsewhere() {
   local own="$REPO_DIR/.git" common p
@@ -4642,7 +4658,7 @@ clone_config_elsewhere() {
     fi
     hooks_capture -C "$REPO_DIR" rev-parse --git-common-dir || return 2
     case "$HOOKS_OUT" in /*) common="$HOOKS_OUT" ;; *) common="$REPO_DIR/$HOOKS_OUT" ;; esac
-    if [ -d "$own" ] && [ ! "$common" -ef "$own" ]; then
+    if [ ! -f "$own" ] && [ ! "$common" -ef "$own" ]; then
       CONFIG_WHY="git finds no repository in $(show_text "$own") and would write to the config of the one around it, $(show_text "$common") — repair or remove this clone by hand"
       return 0
     fi
@@ -5250,7 +5266,8 @@ release_protocol_problem() {
 # protocol_way_out <tag> <status of release_protocol_problem> — what puts release
 # <tag> into effect, or checks it, all the same: an installer that names the same
 # number. For a rollback and for the release in effect that is its own copy in the
-# store; for any other rollout, the one in a clone at that release.
+# store; for any other rollout, the one in a fresh clone at that release: one that
+# exists may have been changed, and its own config decides what git says of it.
 protocol_way_out() {
   local at=current args='' dry=''
   [ "$DRY_RUN" -eq 0 ] || dry=' --dry-run'
@@ -5264,7 +5281,7 @@ protocol_way_out() {
     release)
       args=" --release $1"
       if ! release_pointer current || [ "$REL_TAG" != "$1" ]; then
-        printf 'check the tag %s out in a clone, with no change of its own, and start the installer there: bash %s%s' "$1" "$RELEASE_INSTALLER" "$args$dry"
+        printf 'check the tag %s out in a fresh clone of the pinned origin, made for this, and start the installer there: bash %s%s' "$1" "$RELEASE_INSTALLER" "$args$dry"
         return 0
       fi
       ;;
@@ -5469,6 +5486,20 @@ stored_commit() {
   case "${#c}:$c" in *:*[!0-9a-f]*) return 1 ;; 40:*|64:*) printf '%s' "$c" ;; *) return 1 ;; esac
 }
 
+# moved_aside <tag> — is the store's copy of release <tag> missing, and one of
+# exactly that tag aside, as a run leaves it that was killed while it replaced it?
+# store_sweep, which puts it back, tells the tag the same way.
+moved_aside() {
+  local p name
+  [ ! -e "$STORE/releases/$1" ] && [ ! -L "$STORE/releases/$1" ] || return 1
+  for p in "$STORE"/.retired.*; do
+    [ -d "$p" ] && [ ! -L "$p" ] || continue
+    name="${p##*/}" name="${name#.retired.}"
+    [ "${name%.*}" != "$1" ] || return 0
+  done
+  return 1
+}
+
 # --release <tag>, the starting half: verify it is published, export it into a
 # staging directory in the store with its manifest, and seal it. (The release in
 # effect is not exported again: its stored copy is verified and repaired.)
@@ -5495,7 +5526,12 @@ rollout() {
   fi
 
   # The store's copy is the second witness of what the tag named: the only one a
-  # release's own copy has (SR-69).
+  # release's own copy has (SR-69). A dry run puts none back that is moved aside
+  # (SR-73); a rollback and a repair are refused then, their pointer leads nowhere.
+  if [ "$DRY_RUN" -eq 1 ] && moved_aside "$tag"; then
+    bad "the store's copy of $tag, which origin's tag is compared with, was moved aside by a run that was to replace it and did not finish — a dry run changes nothing, so $tag was not judged; a run that is no dry run puts the copy back first"
+    return 0
+  fi
   if [ -e "$STORE/releases/$tag" ] || [ -L "$STORE/releases/$tag" ]; then
     if ! built="$(stored_commit "$tag")"; then
       if [ "$cur" = "$tag" ]; then

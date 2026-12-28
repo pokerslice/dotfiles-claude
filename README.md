@@ -113,7 +113,7 @@ combination reduces to one row from each table.
 | M1 | No `~/.claude` at all | Clone + `bash scripts/install.sh --set-origin <url>` + `bash scripts/install.sh --release <tag>` — see [Setup (new machine)](#setup-new-machine) |
 | M2 | A plain `~/.claude` from a vanilla Claude Code install | Run `install.sh --set-origin <url>`, then `install.sh --release <tag>`. It **never overwrites**: a real file/dir where a projection link belongs (own `CLAUDE.md`, `agents/`, `skills/`, …) stops the run with "exists and is not a symlink — move it aside and re-run". Move those aside (fold anything you want to keep into this repo's `home/`), re-run. Runtime state (sessions, history, caches) is untouched; a hand-made `~/.claude/settings.json` is backed up to `settings.json.pre-install.<timestamp>`, machine-local preferences move to `~/.claude/settings.machine.json` |
 | M3 | The legacy whole-repo symlink (`~/.claude` → this repo), or links that still point into a clone | Run `install.sh --set-origin <url>`, then `install.sh --release <tag>`, from that clone — the migration is automatic: runtime state moves into a real `~/.claude` first, and every link is moved onto the release store |
-| M4 | An installed machine, a newer release is published | `bash ~/.claude-harness/current/scripts/install.sh --release <new tag>`; no clone is needed, unless it refuses because the new release's `INSTALL_PROTOCOL` is another: then do what the refusal says. If the release in effect is from before AB#1073, its own copy refuses `--release`: that one time, `git pull` a clone and run its `bash scripts/install.sh --release <new tag>`. A machine whose store has no pinned origin yet (installed before `--set-origin` existed) first needs `install.sh --set-origin <url>`, once; if its release in effect was recorded under another URL, `install.sh --release <the tag in effect>` records it anew — see [Sync across machines](#sync-across-machines) |
+| M4 | An installed machine, a newer release is published | `bash ~/.claude-harness/current/scripts/install.sh --release <new tag>`; no clone is needed, unless it refuses because the new release's `INSTALL_PROTOCOL` is another: then do what the refusal says. If the release in effect is from before AB#1073, its own copy refuses `--release`: that one time, run `bash scripts/install.sh --release <new tag>` in a fresh clone. A machine whose store has no pinned origin yet (installed before `--set-origin` existed) first needs `install.sh --set-origin <url>`, once; if its release in effect was recorded under another URL, `install.sh --release <the tag in effect>` records it anew — see [Sync across machines](#sync-across-machines) |
 
 Machine prerequisites, in order of how loudly things break without them: **`jq`**
 (hard requirement — without it every governance hook is inert and `install.sh`
@@ -174,7 +174,7 @@ repair before anything is put into effect, and fails `--check`:
 
 | The release | Do (the refusal prints the command) |
 |---|---|
-| names another number, higher or lower, and you roll it out (`--release`) while it is not in effect | Start `scripts/install.sh` of a clone at that release: `git fetch --tags`, `git checkout <tag>`, `bash scripts/install.sh --release <tag>`. An agent session can write a clone: it should be at the published tag and clean (`git status`), which nothing checks for you |
+| names another number, higher or lower, and you roll it out (`--release`) while it is not in effect | Make a fresh clone of the pinned origin for this (`cat ~/.claude-harness/origin` prints it), and there `git checkout <tag>` and `bash scripts/install.sh --release <tag>`. Not a clone you already have: an agent session can have changed it, and its own config decides what git reports of it. Nothing checks this for you |
 | names another number, and is the one in effect or the one `--rollback` puts back | Start its own copy: `bash ~/.claude-harness/previous/scripts/install.sh --rollback`, or `bash ~/.claude-harness/current/scripts/install.sh` to repair or `--check` |
 | has no such line (every release from before AB#1073), or not one line with one number | Roll out another release |
 
@@ -213,7 +213,7 @@ store path holding a character a permission rule reads as a pattern (`* ? [ ] { 
 changes the store at a time (`<store>/.lock`, broken when its holder is gone); a run killed
 mid-switch leaves `<store>/.switch`, which the next run finishes or drops and `--check`
 reports, and a release copy a killed run had moved aside to replace is put back by the next
-run. A run killed while it had a stored release open for writing leaves `<store>/.unsealed`,
+run that is no dry run (until then a dry run of a rollout of that release is refused). A run killed while it had a stored release open for writing leaves `<store>/.unsealed`,
 which `--check` reports and the next run (no dry run) settles by sealing that release again. Neither the edit tools (even before the store exists) nor the rendered settings can
 write into the store. There is **no** way to put
 a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, no
@@ -313,7 +313,7 @@ both `install.sh` runs until the Operator has pinned it, once, on a terminal:
 bash ~/.claude-harness/current/scripts/install.sh --set-origin <url>
 ```
 
-(or a clone's `bash scripts/install.sh --set-origin <url>`, where the release in effect is from
+(or a fresh clone's `bash scripts/install.sh --set-origin <url>`, where the release in effect is from
 before `--set-origin`).
 
 `jq -r .origin ~/.claude-harness/current/.release.json` prints the URL the release in effect

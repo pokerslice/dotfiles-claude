@@ -1013,7 +1013,9 @@ Limits of what ships:
   or than the store's copy of that release was exported from (`stored_commit`). The
   store's own installer has no clone. So for a tag this store has never held, or whose
   stored copy records no readable commit (then with a warning), it takes what origin's
-  tag names now, and a tag that was moved before is not detected.
+  tag names now, and a tag that was moved before is not detected. A stored copy that a
+  killed run left moved aside is put back by the next run that is no dry run; until
+  then a dry run of a rollout of that release is refused (`moved_aside`).
 - **A dry run runs the release's code.** The dry run of a rollout, a rollback or a
   repair verifies the release and hands over to its own `install.sh`, like the real
   run, with the Operator's rights. That it changes nothing is a promise of that
@@ -1028,7 +1030,9 @@ Limits of what ships:
   store's own copy, `~/.claude-harness/current/scripts/install.sh`, which is sealed
   read-only and outside what a session's sandbox can write; a clone's is for the first
   rollout, where there is no other, and for a release whose `INSTALL_PROTOCOL` is
-  another than the store copy's. Such a clone should be at the published tag and clean.
+  another than the store copy's. For that one, make a fresh clone of the pinned origin
+  and check the release's tag out in it: a clone that already exists may have been
+  changed, and its own config decides what git reports of it.
   Both are rules, not checks. The copy that is started runs before anything verifies
   it; no script of any other copy of a release is run unless the run has verified it
   and handed over to it.
@@ -1061,8 +1065,10 @@ Limits of what ships:
   that prompt: an absolute path or one from another directory, an environment
   prefix, another shell or an option to it (`sh`, `bash -e`), the copy under a
   release's own directory or in a store that is not the default one (for that store the
-  installer itself prints such a command; for the default one it prints the listed
-  `bash ~/.claude-harness/current/scripts/install.sh`). The terminal confirmation is
+  installer itself prints such a command; for the default one a release's copy prints the
+  listed `bash ~/.claude-harness/current/scripts/install.sh` wherever in the store it was
+  started, but where no `current` exists it names the copy that was started, which no
+  rule matches). The terminal confirmation is
   the other half, and a program that opens a terminal of its own can answer it. What
   stops a sandboxed session is that the release store is not on the sandbox's write
   list, and that the edit tools are denied it. A command run outside the sandbox can write the pin like

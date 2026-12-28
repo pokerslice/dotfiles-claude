@@ -5441,7 +5441,7 @@ ender() {
 }
 
 # hardening (supporting, proves no scenario): SR-52, SR-68 — git writes through a symlinked config, and into the config a commondir file or a broken .git leads it to
-@test "hardening (supporting, proves no scenario): SR-52 SR-68 core.hooksPath is written into no file but the clone's own .git/config: through no symlink, a linked worktree's included, no commondir file and no .git that is no repository; the repair is done and the run names what it found" {
+@test "hardening (supporting, proves no scenario): SR-52 SR-68 core.hooksPath is written into no file but the clone's own .git/config: through no symlink, a linked worktree's included, no commondir file and no .git that is no repository, a FIFO included; into the shared one from a linked worktree and from a separate git directory; the repair is done and the run names what it found" {
   local how victim cfg tree named
   mkdir "$PARENT/around"; mv "$WS" "$PARENT/around/ws"; WS="$PARENT/around/ws"; cfg="$WS/.git/config"
   rollout "$REL_A"; [ "$status" -eq 0 ]
@@ -5453,7 +5453,17 @@ ender() {
   g init -q "$PARENT/other"; cp "$PARENT/config.own" "$PARENT/other/.git/config"
   cp -R "$PARENT/other/.git" "$PARENT/planted"; rm "$PARENT/planted/config"; ln -s "$HOME/.gitconfig" "$PARENT/planted/config"
   g init -q "$PARENT/around"; cp "$PARENT/config.own" "$PARENT/around/.git/config"
-  for how in commondir-to-link commondir-link commondir-to-repo no-repository linked worktree dangling git-dir; do
+  # not refused: a .git file that leads to the clone's own git directory
+  g clone -q --separate-git-dir="$PARENT/separate.git" "$ORIGIN" "$PARENT/separate"
+  for tree in "$PARENT/tree" "$PARENT/separate"; do
+    victim="$cfg"; [ "$tree" = "$PARENT/tree" ] || victim="$PARENT/separate.git/config"
+    [ -f "$tree/.git" ] && [ -z "$(g config -f "$victim" core.hooksPath)" ]
+    run bash "$tree/scripts/install.sh" --no-mcp
+    [ "$status" -eq 0 ] || { echo "$tree: status $status: $output" >&2; return 1; }
+    [ "$(g config -f "$victim" core.hooksPath)" = scripts/git-hooks ] || { echo "$tree: not written: $output" >&2; return 1; }
+  done
+  cp "$PARENT/config.own" "$cfg"
+  for how in commondir-to-link commondir-link commondir-to-repo no-repository fifo linked worktree dangling git-dir; do
     victim="$HOME/.gitconfig" tree="$WS" named="$WS/.git"
     cp "$PARENT/config.own" "$victim"
     case "$how" in
@@ -5461,17 +5471,24 @@ ender() {
       commondir-link) mv "$WS/.git/commondir" "$PARENT/commondir"; ln -s "$PARENT/commondir" "$WS/.git/commondir"; named="$WS/.git/commondir" ;;
       commondir-to-repo) rm "$WS/.git/commondir"; printf '%s\n' "$PARENT/other/.git" > "$WS/.git/commondir"; victim="$PARENT/other/.git/config" named="$WS/.git/commondir" ;;
       no-repository) rm "$WS/.git/commondir"; mv "$WS/.git/HEAD" "$PARENT/HEAD"; victim="$PARENT/around/.git/config" named="git finds no repository in $WS/.git" ;;
-      linked) mv "$PARENT/HEAD" "$WS/.git/HEAD"; rm "$cfg"; ln -s "$victim" "$cfg" ;;
+      fifo)
+        mv "$PARENT/HEAD" "$WS/.git/HEAD"; mv "$WS/.git" "$PARENT/own.git"; mkfifo "$WS/.git"
+        victim="$PARENT/around/.git/config" named="git finds no repository in $WS/.git"
+        # a git that refuses it itself has nothing to write through
+        within 20 git -C "$WS" rev-parse --git-dir; [ "$status" -eq 0 ] || continue
+        ;;
+      linked) rm "$WS/.git"; mv "$PARENT/own.git" "$WS/.git"; rm "$cfg"; ln -s "$victim" "$cfg" ;;
       worktree) tree="$PARENT/tree" ;;
       dangling) rm "$cfg" "$victim"; ln -s "$victim" "$cfg" ;;
       git-dir) rm "$cfg"; mv "$WS/.git" "$PARENT/git-dir"; cp "$PARENT/config.own" "$PARENT/git-dir/config"; ln -s "$PARENT/git-dir" "$WS/.git"; victim="$PARENT/git-dir/config" ;;
     esac
     # control: git's own write from there lands in the other file
-    git -C "$tree" config --local written.through yes
+    within 20 git -C "$tree" config --local written.through yes
+    [ "$status" -eq 0 ] || { echo "$how: the control failed: $output" >&2; return 1; }
     grep -q through "$victim" || { echo "$how: the control wrote elsewhere" >&2; return 1; }
     if [ "$how" = dangling ]; then rm "$victim"; else cp "$PARENT/config.own" "$victim"; fi
     rm -f "$CLAUDE_DIR/hooks"
-    run bash "$tree/scripts/install.sh" --no-mcp
+    within 120 bash "$tree/scripts/install.sh" --no-mcp
     [ "$status" -eq 1 ] || { echo "$how: status $status: $output" >&2; return 1; }
     if [ "$how" = dangling ]; then [ ! -e "$victim" ]; else cmp "$victim" "$PARENT/config.own"; fi || { echo "$how: written through: $output" >&2; return 1; }
     says "FAIL: core.hooksPath=scripts/git-hooks was not written: $named" || { echo "$how" >&2; return 1; }
@@ -5816,6 +5833,57 @@ pasted() {
   [ "$(jq -r .origin "$STORE/releases/$REL_B/.release.json")" = "$PARENT/mirror.git" ]
 }
 
+# hardening (supporting, proves no scenario): SR-73 — the second witness, while a killed run has it moved aside
+@test "hardening (supporting, proves no scenario): SR-73 a dry run of a rollout whose stored copy a killed run moved aside is refused and runs nothing of the release, a moved tag or not; a release whose name only starts the same is not refused; a real run puts the copy back" {
+  local cur="$STORE/current" tag=v9.63.1.2 short=v9.63.1 aside how was now
+  marked_release "$tag"; echo other > "$WS/home/hooks/other"; marked_release "$short"
+  was="$(g -C "$WS" rev-parse "$tag^{commit}")" now="$(g -C "$WS" rev-parse "$short^{commit}")"
+  rollout "$tag"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # killed between moving the stored copy aside and moving the new one in
+  aside="$STORE/.retired.$tag.99999"
+  chmod u+w "$STORE/releases/$tag"; mv "$STORE/releases/$tag" "$aside"
+  printf '%s\n' "$tag" > "$STORE/.unsealed"
+  in_effect "$PARENT/before"; rm -f "$PARENT/INSTALLER_RAN"
+  for how in own clone moved-own moved-clone; do
+    case "$how" in moved-*)
+      g -C "$ORIGIN" update-ref "refs/tags/$tag" "$now"
+      g -C "$WS" fetch -q -f origin "refs/tags/$tag:refs/tags/$tag"
+    esac
+    case "$how" in
+      *own) own "$cur" --dry-run --release "$tag" ;;
+      *) operator --no-mcp --dry-run --release "$tag" ;;
+    esac
+    [ "$status" -eq 1 ] || { echo "$how: status $status: $output" >&2; return 1; }
+    says "FAIL: the store's copy of $tag, which origin's tag is compared with, was moved aside" || { echo "$how" >&2; return 1; }
+    says "a run that is no dry run puts the copy back first"
+    [ ! -e "$PARENT/INSTALLER_RAN" ] || { echo "$how: the release was run" >&2; return 1; }
+  done
+  # the same copy is the previous release's, or that of the one in effect
+  own "$cur" --dry-run --rollback
+  [ "$status" -eq 1 ]; says "FAIL: there is no previous release to roll back to"
+  point current "$tag"
+  own "$STORE/releases/$REL_B" --dry-run
+  [ "$status" -eq 1 ]; says "current points to releases/$tag, which is not a directory in the store"
+  point current "$REL_B"
+  [ ! -e "$PARENT/INSTALLER_RAN" ]
+  # the neighbour
+  own "$cur" --dry-run --release "$short"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -e "$PARENT/INSTALLER_RAN" ]; rm "$PARENT/INSTALLER_RAN"
+  in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+  # the real run: put back first, and so the moved tag is seen
+  own "$cur" --release "$tag"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  says "note: put back releases/$tag"
+  says "FAIL: the store's copy of $tag was exported from $was, but origin's tag $tag now names $now"
+  [ ! -e "$PARENT/INSTALLER_RAN" ]
+  # put back where it was, the dry run judges it
+  g -C "$ORIGIN" update-ref "refs/tags/$tag" "$was"
+  own "$cur" --dry-run --release "$tag"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
 # marked_release <tag> [edit] — publish a release whose installer and resolver note
 # that they were run; [edit] is a perl edit of its installer.
 marked_release() {
@@ -5875,16 +5943,19 @@ marked_release() {
 }
 
 # hardening (supporting, proves no scenario): SR-71 — the prompt matches the command as text
-@test "hardening (supporting, proves no scenario): SR-71 every --set-origin command the store's own copy prints is one a permissions.ask rule matches, and works when pasted" {
-  local cur="$STORE/current" how cmd rule hit
+@test "hardening (supporting, proves no scenario): SR-71 every --set-origin command the store's own copy prints is one a permissions.ask rule matches, and works when pasted, wherever in the store it was started; with no current it names the copy that was started" {
+  local copy at how cmd rule hit
   rollout "$REL_A"; [ "$status" -eq 0 ]
-  for how in "no pin" "a bad pin" "a spelling that is refused"; do
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  for at in current previous "releases/$REL_A" "releases/$REL_B"; do for how in "no pin" "a bad pin" "a spelling that is refused"; do
+    copy="$STORE/$at"
     rm -f "$STORE/origin"
     case "$how" in
-      "no pin") own "$cur" --check ;;
-      "a bad pin") echo nonsense > "$STORE/origin"; own "$cur" ;;
-      *) own "$cur" --set-origin=https://h.invalid/x.git ;;
+      "no pin") own "$copy" --check ;;
+      "a bad pin") echo nonsense > "$STORE/origin"; own "$copy" ;;
+      *) own "$copy" --set-origin=https://h.invalid/x.git ;;
     esac
+    how="$how, from $at"
     [ "$status" -ne 0 ]
     cmd="$(sed -n 's/.*: \(bash [^:]* --set-origin\) <url>.*/\1/p' <<<"$output" | head -n 1)"
     [ "$cmd" = 'bash ~/.claude-harness/current/scripts/install.sh --set-origin' ] || { echo "$how: '$cmd': $output" >&2; return 1; }
@@ -5897,6 +5968,14 @@ marked_release() {
     rm -f "$STORE/origin"
     pasted "$cmd" https://h.invalid/x.git
     says "stdin is none" || { echo "$how" >&2; return 1; }
+  done; done
+  # nothing in effect, or a link that leads nowhere: the one path that is there
+  for how in missing dangling; do
+    rm "$STORE/current"; [ "$how" = missing ] || ln -s releases/gone "$STORE/current"
+    own "$STORE/previous" --set-origin=https://h.invalid/x.git
+    [ "$status" -eq 2 ]
+    says ": bash ~/.claude-harness/previous/scripts/install.sh --set-origin <url>" || { echo "$how" >&2; return 1; }
+    ln -sfn "releases/$REL_B" "$STORE/current"
   done
 }
 
@@ -5965,7 +6044,7 @@ names_files() {
 
 # way_out — the command the last run's refusal ends with.
 way_out() { sed -n 's/^FAIL: .*: \(bash [^ ]*scripts\/install\.sh.*\)$/\1/p' <<<"$output" | head -n 1; }
-# a_clone_at <tag> — a clone as the refusal asks for: at that release, unchanged.
+# a_clone_at <tag> — a clone as the refusal asks for: a fresh one, at that release.
 a_clone_at() {
   rm -rf "$PARENT/at"
   git clone -q "$ORIGIN" "$PARENT/at"
@@ -5999,7 +6078,7 @@ a_clone_at() {
   # up, from the store's copy
   in_effect "$PARENT/before"
   own "$cur" --release v9.50.2
-  refused "release v9.50.2 $later"; says "check the tag v9.50.2 out in a clone"
+  refused "release v9.50.2 $later"; says "check the tag v9.50.2 out in a fresh clone of the pinned origin, made for this, and start the installer there: "
   a_clone_at v9.50.2
   IN="$PARENT/at" pasted "$cmd" --no-mcp; in_effect_is v9.50.2
   # and back
@@ -6026,8 +6105,12 @@ a_clone_at() {
   done
   # down, to one that is not in the store
   own "$cur" --release "$REL_B"
-  refused "release $REL_B $earlier"
+  refused "release $REL_B $earlier"; says "in a fresh clone of the pinned origin, made for this"
   a_clone_at "$REL_B"
   IN="$PARENT/at" pasted "$cmd" --no-mcp; in_effect_is "$REL_B"
   assert_artifacts_from "$REL_B"
+  # the README sends to no other clone, and offers no git command as a check of one
+  args="$(grep '^| names another number, higher or lower' "$REPO_ROOT/README.md")"
+  grep -qF "Make a fresh clone of the pinned origin for this" <<<"$args"
+  ! grep -qF "git status" <<<"$args" || return 1
 }

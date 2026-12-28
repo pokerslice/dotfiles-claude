@@ -59,7 +59,7 @@ halves, joined by `exec` (`handoff`, `put_into_effect` in `install.sh`):
 | resolves the store, takes the lock, makes the work directory | takes both over: they must name its own pid |
 | finishes what a killed run left (`store_sweep`, `journal_recover`) | verifies its own directory again, against what was fetched and the pin (`release_verify_copy`) |
 | asks the pinned origin; verifies the stored release, or exports it into a sealed staging directory | judges the machine and renders the settings (`preflight`) |
-| reads `INSTALL_PROTOCOL` from the release as text, and refuses one that is not its own number, naming the installer that has it: the release's own copy in the store, or a clone at that release (`release_protocol_problem`, `protocol_way_out`) | moves itself into `releases/`, switches and projects, or undoes that |
+| reads `INSTALL_PROTOCOL` from the release as text, and refuses one that is not its own number, naming the installer that has it: the release's own copy in the store, or a fresh clone of the pinned origin at that release (`release_protocol_problem`, `protocol_way_out`) | moves itself into `releases/`, switches and projects, or undoes that |
 | wires its own clone's `core.hooksPath` (`workspace_step`) | seeds secrets, registers the MCP server, gives `--check`'s verdict (`check_projection`) |
 
 What passes between them is a fixed set of variables (`HANDOFF_VARS`), each checked
