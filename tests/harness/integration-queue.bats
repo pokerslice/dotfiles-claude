@@ -2245,6 +2245,192 @@ EOF
   [ "$status" -eq 0 ]
 }
 
+# ---------------------------------------------------------------------------
+# AB#957 -- the host bar lock is a HOST condition. A bar anywhere on the machine
+# may hold it for a long time, so what waits for it must not make this
+# repository's queue refuse other runners, and what runs after the wait must
+# still be gated once, against what will merge.
+# ---------------------------------------------------------------------------
+
+# _waiting_integrate -- another drain's bar holds the host lock, and a tracked
+# integrate (queue $q, output $TMP/q.out, pid QPID) is observably waiting on it.
+_waiting_integrate() {
+  _hold "pid={pid} host=h since=2026-01-01T00:00:00Z path=/other/drain"
+  _bg "$TMP/q.out" env -u FORGE_QUEUE_GATE bash "$q" integrate
+  QPID="$BG_LAST"
+  _wait_for "$TMP/q.out" "held by: pid=$HOLDER "
+}
+
+# _offer <id> <work-item> -- another runner enqueues on this repository with a
+# writer-lock budget of 25 attempts (~5s), far shorter than a host-lock wait.
+_offer() {
+  FORGE_QUEUE_LOCK_TRIES=25 run bash "$q" enqueue "$1" --work-item "$2"
+  echo "enqueue $1: status=$status"; echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+# @verifies REQ-512
+@test "REQ-512: Queue state is observable while it is happening - a change offered while integrate waits for the host bar lock is accepted and listed in order" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  first="${ids%% *}"
+  second="${ids##* }"
+  enqueue_all "$first"
+  q="$(_tracked_queue "$TMP/gate.sh")"
+  _waiting_integrate
+
+  _offer "$second" "AB#902"
+
+  run bash "$q" status
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(queue_json | jq -r '[.entries[].id] | join(" ")')" = "$ids" ]
+  [ "$(queue_json | jq -r '[.entries[].position] | join(" ")')" = "1 2" ]
+  [ "$(queue_json | jq -r '.mode')" = "native-batched" ]
+  [ -n "$(queue_json | jq -r '.mode_reason // ""')" ]
+  # Observed during the wait: the other bar still holds the lock, nothing ran.
+  [ "$(_lock_state)" = "held" ]
+  [ "$(gate_executions)" -eq 0 ]
+}
+
+# @verifies REQ-512
+@test "REQ-512: Batching costs one gate execution per merged unit - changes offered and integrations started during a host bar lock wait gate each change once" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 2)"
+  first="${ids%% *}"
+  second="${ids##* }"
+  enqueue_all "$first"
+  q="$(_tracked_queue "$TMP/gate.sh")"
+  _waiting_integrate
+  _offer "$second" "AB#902"
+
+  # A second integrate on the same repository, started during the same wait. Its
+  # `sleep` leaves a mark, so that "it is waiting" can be observed whether it
+  # waits on the host lock, waits on something of this repository, or is done.
+  mkdir -p "$TMP/shim"
+  cat >"$TMP/shim/sleep" <<EOF
+#!/usr/bin/env bash
+: >"$TMP/second.slept"
+exec /bin/sleep "\$@"
+EOF
+  chmod +x "$TMP/shim/sleep"
+  _bg "$TMP/q2.out" env -u FORGE_QUEUE_GATE PATH="$TMP/shim:$PATH" bash "$q" integrate
+  q2pid="$BG_LAST"
+  n=0
+  until [ -e "$TMP/second.slept" ] || grep -qF "held by: pid=$HOLDER " "$TMP/q2.out" \
+    || ! kill -0 "$q2pid" 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -lt 600 ] || { echo "the second integrate never settled"; cat "$TMP/q2.out"; return 1; }
+    sleep 0.1
+  done
+
+  kill -KILL "$HOLDER"
+  _wait_exit "$QPID"
+  rc1="$WAIT_RC"
+  _wait_exit "$q2pid"
+  rc2="$WAIT_RC"
+  echo "rc1=$rc1 rc2=$rc2"; cat "$TMP/q.out"; echo "--- second:"; cat "$TMP/q2.out"
+  echo "gate log:"; cat "$GATE_LOG"
+  # Neither run ejected anything, and at least one of them finished cleanly.
+  [ "$rc1" -ne 4 ]
+  [ "$rc2" -ne 4 ]
+  [ "$rc1" -eq 0 ] || [ "$rc2" -eq 0 ]
+  # Each change was in exactly one gate execution, however they were grouped,
+  # and has exactly one outcome.
+  [ "$(cut -d'|' -f1 "$GATE_LOG" | tr ' ' '\n' | sort | tr '\n' ' ')" = \
+    "$(printf '%s\n' "$first" "$second" | sort | tr '\n' ' ')" ]
+  [ "$(outcome_for "$first")" = "merged" ]
+  [ "$(outcome_for "$second")" = "merged" ]
+  [ "$(queue_json | jq -r '.depth')" -eq 0 ]
+}
+
+# @verifies REQ-512
+@test "REQ-512: Gates run against the content that will actually merge - a base that advances during the host bar lock wait is what gets gated" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  q="$(_tracked_queue "$TMP/gate.sh")"
+  _waiting_integrate
+
+  mock_patch '.branch_tips.main = "tip-advanced-during-wait"'
+  kill -KILL "$HOLDER"
+  _wait_exit "$QPID"
+  echo "rc=$WAIT_RC"; cat "$TMP/q.out"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$WAIT_RC" -eq 0 ]
+  # One execution, on the advanced base: no result for the old one to discard.
+  [ "$(gate_executions)" -eq 1 ]
+  [ "$(cut -d'|' -f3 "$GATE_LOG")" = "tip-advanced-during-wait" ]
+  [ "$(outcome_for "$ids")" = "merged" ]
+}
+
+# @verifies REQ-512
+@test "REQ-512: A failing batch ejects the offender, not the innocent - a change offered while a narrowing re-gate waits for the host bar lock is accepted and integrated" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 3)"
+  # shellcheck disable=SC2086
+  set -- $ids
+  good="$1" bad="$2" late="$3"
+  enqueue_all "$good" "$bad"
+
+  # Fails any unit holding $bad. The FIRST execution (the whole batch) pauses
+  # until the next holder of the host lock is queued behind the queue's own.
+  cat >"$TMP/pausing-gate.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$FORGE_QUEUE_UNIT" >>"$GATE_LOG"
+if [ ! -e "$TMP/first-gate" ]; then
+  : >"$TMP/first-gate"
+  n=0
+  until [ -e "$TMP/first-gate.go" ] || [ "\$n" -ge 600 ]; do n=\$((n + 1)); sleep 0.1; done
+fi
+for id in \$FORGE_QUEUE_UNIT; do [ "\$id" != "$bad" ] || exit 1; done
+exit 0
+EOF
+  chmod +x "$TMP/pausing-gate.sh"
+  q="$(_tracked_queue "$TMP/pausing-gate.sh")"
+
+  _bg "$TMP/q.out" env -u FORGE_QUEUE_GATE bash "$q" integrate
+  qpid="$BG_LAST"
+  n=0
+  until [ -e "$TMP/first-gate" ]; do
+    n=$((n + 1))
+    [ "$n" -lt 600 ] || { echo "the batch was never gated"; cat "$TMP/q.out"; return 1; }
+    sleep 0.1
+  done
+
+  # Another drain's bar, blocked on the lock: the kernel hands it over when the
+  # batch's gate lets go, ahead of the re-gate that has yet to ask.
+  _bg "$TMP/holder.out" python3 -I -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+print("blocking", flush=True)
+fcntl.flock(fd, fcntl.LOCK_EX)
+with open(sys.argv[1] + ".info", "w") as f:
+    f.write("pid=%d host=h since=2026-01-01T00:00:00Z path=/other/drain\n" % os.getpid())
+print("ready", flush=True)
+time.sleep(300)' "$VBAR_LOCK_FILE"
+  HOLDER="$BG_LAST"
+  _wait_for "$TMP/holder.out" blocking
+  : >"$TMP/first-gate.go"
+  _wait_for "$TMP/holder.out" ready
+  _wait_for "$TMP/q.out" "held by: pid=$HOLDER "
+  [ "$(gate_executions)" -eq 1 ]
+
+  _offer "$late" "AB#903"
+
+  kill -KILL "$HOLDER"
+  _wait_exit "$qpid"
+  echo "rc=$WAIT_RC"; cat "$TMP/q.out"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$WAIT_RC" -eq 4 ]
+  [ "$(outcome_for "$good")" = "merged" ]
+  [ "$(outcome_for "$bad")" = "rejected" ]
+  [ "$(outcome_for "$late")" = "merged" ]
+  [ "$(queue_json | jq -r '.depth')" -eq 0 ]
+}
+
 @test "REQ-512: a symlinked state file is refused rather than written through" {
   mock_seed
   ids="$(propose_changes 1)"
