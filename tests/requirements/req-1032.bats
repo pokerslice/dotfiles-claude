@@ -717,3 +717,265 @@ ROWS
   [ ! -e "$STORE/current" ]
   [ ! -L "$STORE/current" ]
 }
+
+# --- hardening: edge cases (the binding pass's, AB#1041) -----------------------
+
+# The reason says which of the two it is; a loose word match would take either.
+assert_undeclared() {
+  assert_refused || return 1
+  grep -qF 'no release is declared for this machine' <<<"$GATE_ERR" || { show_gate; return 1; }
+  ! grep -qF 'could not be determined' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+assert_undeterminable() {
+  assert_refused || return 1
+  grep -qF 'could not be determined' <<<"$GATE_ERR" || { show_gate; return 1; }
+  ! grep -qF 'no release is declared' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# The installed gate with the directory $1 ahead of its PATH, and only its.
+integrate_with() {
+  printf '#!/bin/sh\nPATH="%s:$PATH" exec "%s"\n' "$1" "$HOME/.claude/hooks/gate-runtime-currency.sh" >"$PARENT/gate-with"
+  chmod +x "$PARENT/gate-with"
+  integrate "$WS" "$PARENT/gate-with"
+}
+
+# The hooks link leads straight into release A, so the gate starts whatever
+# the store's `current` says.
+hooks_past_current() {
+  rm -f "$CLAUDE_DIR/hooks"
+  ln -s "$STORE/releases/$REL_A/home/hooks" "$CLAUDE_DIR/hooks"
+}
+
+@test "hardening (supporting, proves no scenario): the reason says whether no release is declared or the match could not be told" {
+  rolled_out_and_merging
+  chmod u+w "$REL_DIR/.release.json"; printf '{' >"$REL_DIR/.release.json"; chmod 444 "$REL_DIR/.release.json"
+  integrate "$WS"; assert_undeterminable
+  chmod 000 "$REL_DIR/.release.json"
+  integrate "$WS"; assert_undeterminable
+  chmod u+w "$REL_DIR"; rm -f "$REL_DIR/.release.json"; chmod u-w "$REL_DIR"
+  integrate "$WS"; assert_undeterminable
+  hooks_past_current
+  rm -f "$STORE/current"; ln -s releases/v9.9.9 "$STORE/current"
+  integrate "$WS"; assert_undeterminable
+  grep -qF 'declares release v9.9.9, which it does not hold' <<<"$GATE_ERR"
+  rm -f "$STORE/current"
+  integrate "$WS"; assert_undeclared
+  rm -f "$CLAUDE_DIR/hooks"; ln -s "$WS/home/hooks" "$CLAUDE_DIR/hooks"
+  integrate "$WS"; assert_undeclared
+}
+
+# The Operator's single-use authorization (REQ-711), as the refusal spells it.
+authorize() {
+  jq -n --arg repo "$WS" --arg r "$1" \
+    '{gate:"runtime-currency", repo:$repo, reason:$r, expires:((now+900)|strftime("%Y-%m-%dT%H:%M:%SZ"))}' \
+    >"$HOME/.claude/gate-override.json"
+}
+
+assert_bypassed_once() {  # assert_bypassed_once <the Operator's reason>
+  authorize "$1"
+  integrate "$WS"
+  assert_proceeds || return 1
+  [ "$(decision)" = ask ] || { show_gate; return 1; }
+  [[ "$GATE_OUT" == *"bypassed by the Operator"*"$1"* ]] || { show_gate; return 1; }
+  grep -F '"override"' "$HOME/.claude/gate-log.jsonl" | grep -qF "$1" \
+    || { cat "$HOME/.claude/gate-log.jsonl"; return 1; }
+  [ ! -e "$HOME/.claude/gate-override.json" ] || return 1
+  integrate "$WS"
+  assert_refused
+}
+
+@test "hardening (supporting, proves no scenario): an Operator's authorization admits one recorded merge with no release declared, and one with the match untold" {
+  rolled_out_and_merging
+  hooks_past_current
+  rm -f "$STORE/current"
+  integrate "$WS"; assert_undeclared
+  assert_bypassed_once 'nothing is declared, merge anyway'
+  ln -s "releases/$REL_A" "$STORE/current"
+  chmod u+w "$REL_DIR/.release.json"; : >"$REL_DIR/.release.json"; chmod 444 "$REL_DIR/.release.json"
+  integrate "$WS"; assert_undeterminable
+  assert_bypassed_once 'the record is lost, merge anyway'
+}
+
+# An installer from before AB#1041, still in the store when the first release
+# with this gate is rolled out: it exports without modes and hands over.
+@test "hardening (supporting, proves no scenario): a release exported by an installer that records no modes, and rolled out by the documented command, merges" {
+  rolled_out_and_merging
+  local f="$REL_DIR/scripts/install.sh"
+  sed 's/, mode: (if \$x\[\.\[0\]\] then "100755" else "100644" end)}\],/}],/' "$f" >"$PARENT/old-install.sh"
+  ! cmp -s "$f" "$PARENT/old-install.sh" || { echo "the export's mode field was not found to remove"; return 1; }
+  chmod u+w "$f"; cat "$PARENT/old-install.sh" >"$f"; chmod 555 "$f"
+  mkrelease "$WS" "$REL_B"; publish "$WS" "$REL_B"
+  run bash "$STORE/current/scripts/install.sh" --no-mcp --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(readlink "$STORE/current")" = "releases/$REL_B" ]
+  integrate "$WS"
+  assert_proceeds
+  jq -e '.files | all(has("mode"))' "$STORE/releases/$REL_B/.release.json" >/dev/null
+}
+
+@test "hardening (supporting, proves no scenario): a manifest with a duplicated path, a path holding a tab, newline or '..', or an odd mode never passes" {
+  rolled_out_and_merging
+  cp "$REL_DIR/.release.json" "$PARENT/whole"
+  local prog
+  for prog in '.files += [.files[0]]' \
+              '.files[0].path += "\tx"' \
+              '.files[0].path += "\nx"' \
+              '.files[0].path = "home/../" + .files[0].path' \
+              '(first(.files[] | select(.mode == "100644")) | .mode) = "100600"' \
+              '.files[0].mode = null'; do
+    rewrite_manifest "$prog"
+    ! cmp -s "$PARENT/whole" "$REL_DIR/.release.json" || { echo "$prog changed nothing"; return 1; }
+    integrate "$WS"
+    assert_refused || { echo "$prog"; return 1; }
+    chmod u+w "$REL_DIR/.release.json"; cat "$PARENT/whole" >"$REL_DIR/.release.json"
+    chmod 444 "$REL_DIR/.release.json"
+  done
+  integrate "$WS"
+  assert_proceeds
+}
+
+@test "hardening (supporting, proves no scenario): an installed file that cannot be read, or a directory that cannot be searched, is no match" {
+  rolled_out_and_merging
+  chmod 000 "$REL_DIR/home/agents/debugger.md"
+  integrate "$WS"
+  chmod 444 "$REL_DIR/home/agents/debugger.md"
+  assert_undeterminable
+  grep -qF 'you cannot read home/agents/debugger.md' <<<"$GATE_ERR"
+  chmod 000 "$REL_DIR/home/agents"
+  integrate "$WS"
+  chmod 555 "$REL_DIR/home/agents"
+  assert_refused
+  grep -qF 'home/agents/' <<<"$GATE_ERR"
+  integrate "$WS"
+  assert_proceeds
+}
+
+@test "hardening (supporting, proves no scenario): a hash tool that fails, or a find that cannot look everywhere, leaves the match untold" {
+  rolled_out_and_merging
+  local bad="$PARENT/bad" tool real
+  mkdir -p "$bad"
+  for tool in sha256sum shasum; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    printf '#!/bin/sh\nexit 1\n' >"$bad/$tool"; chmod +x "$bad/$tool"
+  done
+  integrate_with "$bad"
+  assert_undeterminable
+  rm -f "$bad"/*
+  # all it finds, and then the failure of a directory it could not enter
+  real="$(command -v find)"
+  printf '#!/bin/sh\n"%s" "$@"\nexit 1\n' "$real" >"$bad/find"; chmod +x "$bad/find"
+  integrate_with "$bad"
+  assert_undeterminable
+  rm -f "$bad"/*
+  integrate_with "$bad"
+  assert_proceeds
+  # and no failing tool hides a difference: a hook that lost its execute bit
+  chmod 444 "$REL_DIR/home/hooks/gate-forge-landing.sh"
+  for tool in find sort xargs comm paste cut sed; do
+    printf '#!/bin/sh\nexit 1\n' >"$bad/$tool"; chmod +x "$bad/$tool"
+    integrate_with "$bad"
+    assert_refused || { echo "$tool fails"; return 1; }
+    rm -f "$bad/$tool"
+  done
+}
+
+@test "hardening (supporting, proves no scenario): a release switched while it is compared is no match" {
+  rolled_out_and_merging
+  local bad="$PARENT/switching" tool real
+  mkdir -p "$bad"
+  for tool in sha256sum shasum; do
+    real="$(command -v "$tool")" || continue
+    printf '#!/bin/sh\n"%s" "$@"\ns=$?\nrm -f "%s"\nln -s releases/v9.9.9 "%s"\nexit $s\n' \
+      "$real" "$STORE/current" "$STORE/current" >"$bad/$tool"
+    chmod +x "$bad/$tool"
+  done
+  # hooks stay reachable once `current` has moved
+  hooks_past_current
+  integrate_with "$bad"
+  assert_undeterminable
+  grep -qF 'changed while it was compared' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a HOME with a space, reached through a symlink, merges, and the printed commands run as printed" {
+  mkdir "$PARENT/real home"
+  ln -s "$PARENT/real home" "$PARENT/my home"
+  export HOME="$PARENT/my home"
+  export CLAUDE_HARNESS_STORE="$HOME/.claude-harness"
+  CLAUDE_DIR="$HOME/.claude" STORE="$CLAUDE_HARNESS_STORE"
+  mkdir -p "$CLAUDE_DIR"
+  rolled_out_and_merging
+  rm -f "$CLAUDE_DIR/boards"
+  integrate "$WS"
+  assert_refused
+  advised | grep -qxF 'bash ~/.claude-harness/current/scripts/install.sh --check'
+  run bash -c "$(advised | grep -- '--check$') --no-mcp"
+  [ "$status" -ne 0 ]
+  grep -qF '.claude/boards' <<<"$output" || { echo "$output"; return 1; }
+  run bash -c "$(advised | grep -v -- ' --') --no-mcp"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  integrate "$WS"
+  assert_proceeds
+}
+
+@test "hardening (supporting, proves no scenario): an install.sh whose lib.sh is empty or does not parse refuses every mode that judges a release, and changes nothing" {
+  rolled_out_and_merging
+  mkrelease "$WS" "$REL_B"; publish "$WS" "$REL_B"
+  cp "$WS/home/hooks/lib.sh" "$PARENT/lib.sh"
+  touch "$PARENT/mark"; sleep 1
+  local how b mode want
+  for how in empty unparsable; do
+    case "$how" in
+      empty) : >"$WS/home/hooks/lib.sh" ;;
+      unparsable) { printf 'fi\n'; cat "$PARENT/lib.sh"; } >"$WS/home/hooks/lib.sh" ;;
+    esac
+    for b in /bin/bash "$(command -v bash)"; do
+      # --set-origin is given first, so it has no --no-mcp
+      for mode in "--no-mcp --release $REL_B" "--no-mcp --check" "--no-mcp --rollback" --no-mcp "--set-origin $ORIGIN"; do
+        # shellcheck disable=SC2086  # flags, a mode and its argument are words
+        run "$b" "$WS/scripts/install.sh" $mode
+        [ "$status" -ne 0 ] || { echo "$how $b $mode passed: $output"; return 1; }
+        # bash 3.2 ends the run at a file it cannot parse, with its own message
+        # naming the file and line; any other run gives install.sh's reason.
+        want='no home/hooks/lib.sh beside it'
+        [ "$how" = empty ] || want='home/hooks/lib.sh'
+        grep -qF "$want" <<<"$output" || { echo "$how $b $mode: $output"; return 1; }
+      done
+    done
+  done
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  run find "$STORE" "$CLAUDE_DIR" -newer "$PARENT/mark"
+  [ -z "$output" ] || { echo "written: $output"; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): the drain skill's stamp of a release copy follows every change to the skill, and nothing about where it is taken" {
+  rollout "$REL_A"
+  local fn copy="$PARENT/releases/copy" want got how
+  fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' "$REPO_ROOT/home/skills/drain/references/change-flow.md")"
+  [ -n "$fn" ]
+  stamp() { env HARNESS="$copy" bash -c "$fn"$'\n''drain_skill_tree'; }
+  fresh_copy() {
+    chmod -R u+w "$PARENT/releases" 2>/dev/null || true
+    rm -rf "$copy"; mkdir -p "$PARENT/releases"; cp -R "$REL_DIR" "$copy"; chmod -R u+w "$copy"
+  }
+  fresh_copy
+  want="$(g -C "$WS" rev-parse "$REL_A:home/skills/drain")"
+  [ "$(stamp)" = "$want" ]
+  for how in 'printf x >>SKILL.md' 'printf x >references/added.md' 'rm references/change-flow.md' \
+             'chmod +x references/change-flow.md'; do
+    fresh_copy
+    ( cd "$copy/home/skills/drain" && eval "$how" )
+    got="$(stamp)"
+    [ -n "$got" ] && [ "$got" != "$want" ] || { echo "$how: '$got'"; return 1; }
+  done
+  fresh_copy
+  # from inside another repository, and with that repository named in the environment
+  g init -q "$PARENT/other"
+  cd "$PARENT/other"
+  [ "$(stamp)" = "$want" ]
+  export GIT_DIR="$PARENT/other/.git"
+  got="$(stamp)"
+  unset GIT_DIR
+  [ "$got" = "$want" ] || { echo "with GIT_DIR: '$got'"; return 1; }
+  [ -z "$(find "$PARENT/other/.git/objects" -type f)" ]
+}
