@@ -5504,3 +5504,234 @@ ender() {
     [ ! -e "$PARENT/RAN" ] || { echo "$how: it was run" >&2; return 1; }
   done
 }
+
+# hardening (supporting, proves no scenario): a handed-over run whose release step succeeds and whose clone wiring does not
+@test "hardening (supporting, proves no scenario): a rollout, rollback or dry run that only the clone's wiring fails exits non-zero, says whose the problem is, and the release step stands" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  g -C "$WS" config --unset core.hooksPath
+  mkdir -p "$WS/.git/hooks"
+  printf '#!/bin/sh\n' > "$WS/.git/hooks/pre-commit"; chmod +x "$WS/.git/hooks/pre-commit"
+  in_effect "$PARENT/before"
+  operator --no-mcp --dry-run --release "$REL_B"
+  [ "$status" -eq 1 ] || { echo "status $status: $output" >&2; return 1; }
+  says "install FAILED (1 problem(s)) — release in effect: $REL_A:"
+  says "The release step itself reported no problem"
+  lacks "dry run — nothing was changed." -
+  in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+  no_leftovers
+  rollout "$REL_B"
+  [ "$status" -eq 1 ] || { echo "status $status: $output" >&2; return 1; }
+  says "install FAILED (1 problem(s)) — release in effect: $REL_B:"
+  says "The release step itself reported no problem"
+  lacks "Done — " -
+  assert_artifacts_from "$REL_B"
+  rollback
+  [ "$status" -eq 1 ] || { echo "status $status: $output" >&2; return 1; }
+  says "install FAILED (1 problem(s)) — release in effect: $REL_A:"
+  says "The rollback step itself reported no problem"
+  lacks "Done — " -
+  assert_artifacts_from "$REL_A"
+}
+
+# hardening (supporting, proves no scenario): the release's own installer is broken, or ends early
+@test "hardening (supporting, proves no scenario): a release whose own installer does not parse, exits, is killed or ends during the switch leaves the earlier release in effect, and the next run removes what it left" {
+  local f="$WS/scripts/install.sh" n=0 how edit want
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A"
+  cp "$f" "$PARENT/install.sh"
+  for how in '2|s/^(INSTALL_PROTOCOL=1)$/$1\n)/' \
+             '9|s/^(INSTALL_PROTOCOL=1)$/$1\nexit 9/' \
+             '137|s/^(INSTALL_PROTOCOL=1)$/$1\nkill -KILL \$\$/' \
+             '9|s/^(if \[ "\$\{BASH_SOURCE\[0\]\}" = "\$\{0\}" \])/apply_pass() { exit 9; }\n$1/'; do
+    want="${how%%|*}" edit="${how#*|}" n=$((n + 1))
+    cp "$PARENT/install.sh" "$f"
+    perl -pi -e "$edit" "$f"
+    if cmp -s "$PARENT/install.sh" "$f"; then echo "no edit: $edit" >&2; return 1; fi
+    release_ws "v9.30.$n"
+    cp "$PARENT/install.sh" "$f"
+    rollout "v9.30.$n"
+    [ "$status" -eq "$want" ] || { echo "$edit: status $status: $output" >&2; return 1; }
+    lacks "Done — " -
+    assert_artifacts_from "$REL_A" || { echo "$edit" >&2; return 1; }
+    cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A"
+    # ended with the switch begun: the release's half had its trap set, and undid it
+    if [ "$n" -eq 4 ]; then
+      says "the switch to v9.30.4 was undone — the release in effect is $REL_A again"
+      no_leftovers
+    fi
+    operator --no-mcp
+    [ "$status" -eq 0 ] || { echo "$edit, then a repair: $output" >&2; return 1; }
+    no_leftovers || { echo "$edit" >&2; return 1; }
+  done
+  check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): what counts as the protocol line, and whose verdict an unjudged check still carries
+@test "hardening (supporting, proves no scenario): INSTALL_PROTOCOL is read from a regular scripts/install.sh, one whole line with no CR, a comment beside it aside; a source override fails --check once, whichever installer judges" {
+  local f="$WS/scripts/install.sh" tag
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$f" "$PARENT/install.sh"
+  perl -pi -e 's/^(INSTALL_PROTOCOL=1)$/$1\r/' "$f"
+  release_ws v9.40.1
+  cp "$PARENT/install.sh" "$PARENT/tree-real.sh"
+  mv "$PARENT/tree-real.sh" "$WS/scripts/install.real.sh"
+  rm "$f"; ln -s install.real.sh "$f"
+  release_ws v9.40.2
+  rm "$f"
+  release_ws v9.40.3
+  rm "$WS/scripts/install.real.sh"
+  cp "$PARENT/install.sh" "$f"
+  perl -pi -e 's/^(INSTALL_PROTOCOL=1)$/# INSTALL_PROTOCOL=2\n  # INSTALL_PROTOCOL=3\n$1/' "$f"
+  release_ws v9.40.4
+  cp "$PARENT/install.sh" "$f"
+  in_effect "$PARENT/before"
+  for tag in v9.40.1 v9.40.2 v9.40.3; do
+    rollout "$tag"
+    [ "$status" -eq 1 ] || { echo "$tag: status $status: $output" >&2; return 1; }
+    case "$tag" in
+      v9.40.1) says "FAIL: release $tag takes another handoff than this installer gives" ;;
+      *) says "FAIL: release $tag predates the release store" ;;
+    esac
+    in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after" || { echo "$tag changed something" >&2; return 1; }
+  done
+  rollout v9.40.4
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # judged by the release's own installer
+  HARNESS_SOURCE="$WS" operator --no-mcp --check
+  [ "$status" -eq 1 ] || { echo "status $status: $output" >&2; return 1; }
+  [ "$(grep -c '^FAIL: HARNESS_SOURCE is set' <<<"$output")" -eq 1 ] || { echo "$output" >&2; return 1; }
+  lacks "did not judge this machine" -
+  # judged by the starting installer alone: nothing is pinned to verify against
+  rm -f "$STORE/origin"
+  HARNESS_SOURCE="$WS" operator --no-mcp --check
+  [ "$status" -eq 1 ]
+  [ "$(grep -c '^FAIL: HARNESS_SOURCE is set' <<<"$output")" -eq 1 ] || { echo "$output" >&2; return 1; }
+  says "the installer of v9.40.4 itself did not judge this machine"
+}
+
+# hardening (supporting, proves no scenario): the parts of the handoff that the test above leaves whole
+@test "hardening (supporting, proves no scenario): --put-into-effect refuses a symlinked work directory, another store, a release that is not the one in effect, a staging that is none, and an origin other than the recorded one" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  rollback; [ "$status" -eq 0 ]
+  ln -s .install-work.byhand "$STORE/.install-work.link"
+  in_effect "$PARENT/before"
+  local case_ want b="$STORE/releases/$REL_B/scripts/install.sh"
+  unchanged() {
+    [ "$status" -eq 1 ] || { echo "$1: status $status: $output" >&2; return 1; }
+    lacks "Done — " - || return 1
+    in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after" || { echo "$1 changed something" >&2; return 1; }
+  }
+  by_hand "WORK=$STORE/.install-work.link"
+  says "its work directory is not this run's"; unchanged "a symlinked work directory"
+  by_hand FROM=release "CLONE=$WS"
+  says "it does not say where the run was started"; unchanged "a clone for a release's copy"
+  for case_ in repair check; do
+    COPY="$b" by_hand "MODE=$case_" "TAG=$REL_B"
+    says "$REL_B is not the release in effect"; unchanged "$case_ of the previous release"
+  done
+  # another store, with a whole run's state, and a copy that is this store's
+  local other="$PARENT/other-store"
+  fixture_pin_origin "$other" "$ORIGIN"
+  run bash "$PARENT/by-hand.sh" "$other" "$ORIGIN" "$STORE/releases/$REL_A/scripts/install.sh"
+  says "this copy is not that release's in the store"
+  [ ! -e "$other/current" ] && [ ! -L "$other/current" ]
+  unchanged "another store"
+  # a rollout's copy: beside releases/ under no staging name, then under one, for
+  # the release that is in effect by now
+  cp -R "$STORE/releases/$REL_A" "$STORE/unstaged"
+  in_effect "$PARENT/before"
+  COPY="$STORE/unstaged/scripts/install.sh" by_hand MODE=release
+  says "this copy is not a staged release"; unchanged "no staging name"
+  chmod -R u+w "$STORE/unstaged"; rm -rf "$STORE/unstaged"
+  in_effect "$PARENT/before"
+  cp -R "$STORE/releases/$REL_A" "$STORE/.staging.byhand"
+  COPY="$STORE/.staging.byhand/scripts/install.sh" by_hand MODE=release
+  says "the release in effect changed meanwhile"
+  [ ! -e "$STORE/.staging.byhand" ] || fixture_rm_rf "$STORE/.staging.byhand"
+  unchanged "a staged copy of the release in effect"
+  # the pinned origin is not the recorded one, or there is none
+  git clone -q --bare "$ORIGIN" "$PARENT/mirror.git"
+  fixture_pin_origin "$STORE" "$PARENT/mirror.git"
+  in_effect "$PARENT/before"
+  by_hand
+  says "this copy was recorded under another origin than the pinned one"; unchanged "another origin"
+  rm -f "$STORE/origin"
+  in_effect "$PARENT/before"
+  by_hand
+  says "no usable origin is pinned"; unchanged "no pin"
+}
+
+# pasted <command> [argument...] — run a command as a message prints it, as the
+# Operator would by pasting it.
+pasted() {
+  local cmd="$1"; shift
+  grep -q '^bash .*scripts/install\.sh' <<<"$cmd" || { echo "no command: $cmd: $output" >&2; return 1; }
+  run env -u CLAUDE_HARNESS_STORE bash -c "cd \"\$1\" && $cmd $*" _ "$PARENT"
+}
+
+# hardening (supporting, proves no scenario): paths a shell would split or expand, through both halves
+@test "hardening (supporting, proves no scenario): a HOME, store and clone whose paths hold spaces, quotes and shell characters go through the handoff, and the commands then named work when pasted, a re-rollout after a new pin included" {
+  local odd="o'd \$dir; & #1" cur cmd
+  export HOME="$BATS_TEST_TMPDIR/home $odd"; mkdir -p "$HOME"; HOME="$(cd -P "$HOME" && pwd)"
+  CLAUDE_DIR="$HOME/.claude" STORE="$HOME/.claude-harness"
+  export CLAUDE_HARNESS_STORE="$STORE"
+  mv "$WS" "$PARENT/ws $odd"; WS="$PARENT/ws $odd"
+  cur="$STORE/current"
+  # the clone ~/.claude is a link to: its path is data handed to the release
+  ln -s "$WS" "$CLAUDE_DIR"
+  mkdir "$WS/projects"; echo kept > "$WS/projects/session"
+  rollout "$REL_A"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ ! -L "$CLAUDE_DIR" ] && [ "$(cat "$CLAUDE_DIR/projects/session")" = kept ]
+  rollout "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  # from here the store's own copy, and no clone
+  rm -rf "$WS"
+  own "$cur" --rollback
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  cmd="$(sed -n 's/^Done — release in effect: .*\. Verify with: //p' <<<"$output")"
+  pasted "$cmd"
+  [ "$status" -eq 0 ] || { echo "$cmd: $output" >&2; return 1; }
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A"
+  jq '.permissions.allow += ["Bash(planted:*)"]' "$PARENT/settings.A" > "$CLAUDE_DIR/settings.json"
+  own "$cur" --check
+  [ "$status" -eq 1 ]
+  cmd="$(sed -n "s/^FAIL: .*differs from what install\.sh would generate.* repair with '\(.*\)'\$/\1/p" <<<"$output")"
+  pasted "$cmd" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$cmd: $output" >&2; return 1; }
+  cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A"
+  # the origin moved and was pinned anew: the release in effect is refused by
+  # --check, and rolling it out again, from its own copy, records the new one
+  git clone -q --bare "$ORIGIN" "$PARENT/mirror.git"
+  fixture_pin_origin "$STORE" "$PARENT/mirror.git"
+  own "$cur" --check
+  [ "$status" -eq 1 ]
+  says "was recorded under another origin ($ORIGIN)"
+  cmd="$(sed -n 's/^FAIL: .*if the pinned one publishes it, roll it out again: \(bash .*\) — only a published.*$/\1/p' <<<"$output")"
+  pasted "$cmd" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$cmd: $output" >&2; return 1; }
+  says "Done — release in effect: $REL_A."
+  [ "$(jq -r .origin "$cur/.release.json")" = "$PARENT/mirror.git" ]
+  own "$cur" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): one store, spelled otherwise, is taken by both halves
+@test "hardening (supporting, proves no scenario): a store named through a symlinked directory, with doubled and trailing slashes, goes through the handoff" {
+  local args
+  ln -s "$HOME" "$PARENT/via"
+  export CLAUDE_HARNESS_STORE="$PARENT//via/.claude-harness/"
+  fixture_pin_origin "$STORE" "$ORIGIN"
+  for args in "--release $REL_A" "--release $REL_B" "--dry-run --rollback" "--rollback" "" "--check"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    operator --no-mcp $args
+    [ "$status" -eq 0 ] || { echo "$args: status $status: $output" >&2; return 1; }
+    lacks "refused" - || return 1
+  done
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  [ "$(readlink "$CLAUDE_DIR/hooks")" = "$PARENT/via/.claude-harness/current/home/hooks" ]
+}
