@@ -174,14 +174,16 @@ exercised by running its tests from its workspace, and reaches sessions only
 by being released and rolled out.
 
 **The merge gate judges the declared release.** `gate-runtime-currency.sh`, itself a
-file of the installed release, refuses a governed merge unless `~/.claude` leads into
+file of the installed release, refuses a governed merge of a harness repository
+(`hook_is_harness`; a merge of any other is only confirmed, with nothing compared)
+unless `~/.claude` leads into
 the release `<store>/current` names and that release is what its manifest records
 (`hook_runtime_currency` in `home/hooks/lib.sh`). The drain's preflight calls the same
 function, and `install.sh` verifies a release with the same comparison
 (`hook_release_copy_problem`) before it holds the manifest against the commit. The
 default branch plays no part. The manifest records each file's git mode for this; one
 written by an earlier installer gets them from the next rollout, repair or rollback, and
-until then the gate refuses. Limits: `security.md` § Permissions.
+until then the gate refuses and `--check` fails, naming the repair. Limits: `security.md` § Permissions.
 
 **Known limitations (transitional).** `--check` callers no longer get the clone checks
 (`--check-workspace` has them), a tag's signature is not verified, so whoever can

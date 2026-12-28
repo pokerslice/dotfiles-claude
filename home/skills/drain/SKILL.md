@@ -154,6 +154,8 @@ gate.
      the merge-to-main gate applies (`hook_runtime_currency`, shared in
      `home/hooks/lib.sh` — never restated here):
      ```sh
+     [ -L ~/.claude/skills/drain ] || { echo "drain skill is not an installed link — STOP" >&2; exit 65; }
+     HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
      bash -c '. "$1/home/hooks/lib.sh"; hook_runtime_currency "$1"; rc=$?
               printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc' _ "$HARNESS"
      ```

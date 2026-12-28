@@ -52,12 +52,13 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # What a release is, and the comparison of a release's copy with its manifest, are
 # shared with the merge gate (AB#1041): home/hooks/lib.sh of the same copy this
 # script lies in, a clone's or a release's, never another's. It only defines
-# functions. A line in it that fails, in a clone somebody is working in, ends no
+# functions. A command in it that fails, in a clone somebody is working in, ends no
 # run and decides nothing (REQ-1029: --check answers the same from every
 # workspace); a function it does not define is missed where it is needed, and
 # then nothing is verified and nothing put into effect (main, release_verify_copy).
 # One that does not parse is not sourced at all: bash 3.2 ends the run at such a
-# file, whatever follows the source.
+# file, whatever follows the source. An unset variable or an exit at its top level
+# still ends the run, with nothing changed.
 # shellcheck source=/dev/null
 [ ! -f "$REPO_DIR/home/hooks/lib.sh" ] || ! "$BASH" -n "$REPO_DIR/home/hooks/lib.sh" 2>/dev/null \
   || . "$REPO_DIR/home/hooks/lib.sh" || true
@@ -3138,18 +3139,20 @@ check_source_settings() {
 # check_tools — the tools the installed harness and this installer depend on.
 # Run by --check and by every preflight (CR-12).
 check_tools() {
-  # The projected hooks parse their stdin with jq. Without it they cannot read a
-  # tool call at all, so they allow everything — and their evidence log, also
-  # built with jq, cannot record that they did. A harness whose gates are inert
-  # is not an installed harness, so this is a failure, not a warning.
+  # The projected hooks parse their stdin with jq. Without it the default-branch
+  # guard and the forge-landing gate allow every call; the merge gate refuses one
+  # whose raw text may hold the governed merge, and the tracked-edit gate an edit
+  # in a project that declares protected paths, and both allow the rest. All that
+  # is left in the evidence log is a jq-free record of each. That is not an
+  # installed harness, so this is a failure, not a warning.
   # "Available" is the neutral jq RUNNING (AB#1054): a jq that is only found, such
   # as a version-manager shim that needs $HOME, fails every call under the
   # hooks' HOME=/dev/null, and the gates read each failure as "no match".
-  local jq_bin
+  local jq_bin without='the default-branch guard and the forge-landing gate allow every call, the merge gate refuses whatever may hold the governed merge, and the tracked-edit gate every edit in a project that declares protected paths'
   if ! jq_bin="$(type -P jq 2>/dev/null)" || [ -z "$jq_bin" ]; then
-    bad "jq is not on PATH — the projected hooks would be INERT (every gate allows, nothing is logged)"
+    bad "jq is not on PATH — without it $without"
   elif ! jq -n true >/dev/null 2>&1; then
-    bad "jq at $jq_bin does not run with HOME=/dev/null — the projected hooks run every jq that way, so they would be INERT (a version-manager shim that finds its jq through \$HOME does this)"
+    bad "jq at $jq_bin does not run with HOME=/dev/null — the projected hooks run every jq that way (a version-manager shim that finds its jq through \$HOME fails so), and without it $without"
   else
     ok "jq is available — the governance hooks can run"
   fi
@@ -3308,7 +3311,8 @@ link_to() {
     act "link $at → $to"
     return 0
   fi
-  if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+  # To its last byte: a target that ends in a newline is another target.
+  if [ -L "$link" ] && [ "$(readlink -n "$link" && printf .)" = "$target." ]; then
     ok "$at → $to"
     return 0
   fi
@@ -4238,6 +4242,9 @@ check_projection() {
       [ "$HANDED" -eq 0 ] || SRC_UNVERIFIED=''
       ok "$CHECK_TAG is published: origin ($(origin_show "$REL_PUB_ORIGIN"), recorded at rollout) names commit $commit as $CHECK_TAG"
       ok "$CHECK_WHY"
+      # What the merge gate has to judge a mode by (release_record).
+      jq -e '.files | all(has("mode"))' "$CHECK_DIR/$RELEASE_MANIFEST" >/dev/null 2>&1 \
+        || bad "the manifest of the release in effect, $CHECK_TAG, records no file modes (an earlier installer wrote it), so the merge gate cannot judge the release and refuses every merge of a harness repository — run '$SELF_CMD' (it records them)"
       ;;
   esac
   if [ "$HANDED" -eq 0 ]; then

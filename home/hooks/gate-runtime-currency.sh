@@ -56,16 +56,18 @@
 #     against that cwd, without CDPATH or expansion, and must lie in the same
 #     repository; otherwise the command is refused. If that repository is a
 #     harness checkout (hook_is_harness: this gate's file on its default branch),
-#     the runtime must match its declared release, wherever that branch is;
+#     or git cannot tell that it is none, the runtime must match its declared
+#     release, wherever that branch is. For any other repository nothing is
+#     compared: a bare integrate there is only confirmed;
 #   * the judgment is hook_runtime_currency (lib.sh), shared with the drain's
 #     resume preflight; its comparison of the release with its manifest is the one
 #     install.sh verifies a release with. It EXECUTES NOTHING from the release or
-#     the repository — no install.sh, no git hook, filter, fsmonitor or other
-#     config-named command: the hook runs outside the sandbox, and the repository
-#     is the very tree the agent edits. It is offline, and writes nothing. Whether
-#     origin still publishes the release, rendered-settings drift and the other
-#     `install.sh --check` invariants are outside it; the drain preflight still
-#     runs --check;
+#     the repository — no install.sh, no git hook, filter, fsmonitor, transport or
+#     other config-named command (_hook_git, lib.sh): the hook runs outside the
+#     sandbox, and the repository is the very tree the agent edits. It is offline,
+#     and writes nothing. Whether origin still publishes the release,
+#     rendered-settings drift and the other `install.sh --check` invariants are
+#     outside it; the drain preflight still runs --check;
 #   * a release tag newer than the one in effect, among the repository's LOCAL
 #     tags, is announced in the confirmation. It never changes the verdict.
 #
@@ -85,6 +87,10 @@
 #     symlink) and deleted, and that is logged (best-effort: only an HONOURED
 #     bypass requires its record — see below). So an authorization created while
 #     the runtime matched cannot linger and cover a later merge that is refused.
+#     It is consumed BEFORE the runtime is judged, so a judgment cut off by the
+#     deadline has spent it too, and that refusal says so. An integrate leaves it
+#     only when it is refused before it was read that far: no jq that runs, a
+#     command over 16 KB, a deadline or a hang while the command itself was read;
 #   * honoured only when, read from the claimed file: it is a regular file of at
 #     most 4 KB, the gate matches, "repo" is the repository being merged, the
 #     reason is non-empty, the expiry is in the future and at most 30 minutes
@@ -111,9 +117,9 @@
 # classifier — meets only that scan, since permissions.allow includes Bash(*).
 # DEFERRED: AB#720 scopes that; this gate cannot.
 # COST BOUND: a hook the harness kills on its timeout lets the command through,
-# so the work is bounded BEFORE tokenizing: one external pass drops any command
-# whose text (quotes, backslashes and newlines removed) never spells `queue`,
-# and a command that does and is over 16 KB is refused ("split it"). Below that
+# so the work is bounded BEFORE tokenizing: any command whose text (quotes,
+# backslashes and newlines removed, by one external pass) never spells `queue`
+# is dropped, and one that does and is over 16 KB is refused ("split it"). Below that
 # cap every loop is linear on /bin/bash 3.2 and bash 5 alike, with a deadline
 # that denies; the comparison with the release runs under what is left of it, and
 # one that is not done by then is refused. A path that never spells the letters —
@@ -141,17 +147,22 @@
 # SUPERVISED: a call whose raw text may hold the merge is judged in a child of
 # this hook, and the hook waits for it no longer than the deadline and a few
 # seconds. A tool that hangs part-way (jq, git) therefore ends in a refusal,
-# whichever call it was; so does a child that ends without a verdict.
+# whichever call it was; so does a child that ends without a verdict. What hung is
+# killed, and what it had started too where pgrep finds it.
+# A TOOL THAT FAILS IS NOT AN ANSWER: on such a call, one that fails or is missing
+# on the way to "this is not the merge" or "this is no harness repository" is a
+# refusal, or the runtime is judged. Any other call is allowed then, as before.
+# The hook reads its input and finds lib.sh with bash alone.
 #
 # Contract (Claude Code PreToolUse):
 #   stdin  — {"tool_name":"Bash","tool_input":{"command":"…"},"cwd":"…"}
-#   exit 0 — allow: stdout EMPTY (normal permission flow) or, for an honoured
-#            bypass, a permissionDecision "ask";
+#   exit 0 — allow: stdout EMPTY (normal permission flow) or, for an integrate,
+#            a permissionDecision "ask";
 #   exit 2 — deny, with the reason on stderr.
 
 set -uo pipefail
 
-HOOK_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+case "${BASH_SOURCE[0]}" in */*) HOOK_DIR="${BASH_SOURCE[0]%/*}" ;; *) HOOK_DIR=. ;; esac
 # shellcheck disable=SC1091  # sibling helper, resolved at runtime
 . "$HOOK_DIR/lib.sh"
 
@@ -163,8 +174,18 @@ OVERRIDE_FILE="${HOME:-}/.claude/gate-override.json"
 
 # A deadline that fails CLOSED: past it, deny rather than risk being killed by the
 # harness's hook timeout (a killed hook lets the command through). Checked after
-# detection, before and inside every long loop.
-HOOK_DEADLINE_SECS="${HOOK_DEADLINE_SECS:-30}"
+# detection, before and inside every long loop. The environment can only make it
+# shorter, and the clock (bash takes a SECONDS from there too) starts here: with
+# the seconds _supervise adds it must stay under the 60 the platform gives a hook.
+case "${HOOK_DEADLINE_SECS:-}" in [1-9]|[12][0-9]|30) ;; *) HOOK_DEADLINE_SECS=30 ;; esac
+SECONDS=0
+
+# _tell — print stdin on stderr, without cat: a refusal says why on any PATH.
+_tell() {
+  local t
+  IFS= read -r -d '' t
+  printf '%s' "$t" >&2
+}
 
 # --- 0. might the call hold the merge at all? Then judge it supervised ----------
 # _raw_may_integrate <the hook's input> — could this JSON text hold the merge? In
@@ -197,13 +218,19 @@ _raw_may_integrate() {
   [[ "$in" =~ $dyn ]]
 }
 
+# _log_unjudged <reason> — the record of a refusal below, given up on after a few
+# seconds: what hung may be a tool or a log this needs too.
+_log_unjudged() {
+  local _
+  IFS= read -r -t 3 _ < <(exec 2>/dev/null; hook_log_raw_event deny "$HOOK_NAME" "$1" "$PWD" "" </dev/null)
+}
+
 # _refuse_unread <why> — the refusal of a call that may be the merge and cannot
 # be read, because jq does not run. It needs no jq itself, and leaves the
 # Operator's authorization alone.
 _refuse_unread() {
-  hook_log_raw_event deny "$HOOK_NAME" \
-    "jq does not run, and the call may hold the merge onto the default branch — failing closed (AB#1041)" "$PWD" ""
-  cat >&2 <<EOF
+  _log_unjudged "jq does not run, and the call may hold the merge onto the default branch — failing closed (AB#1041)"
+  _tell <<EOF
 BLOCKED: refusing what may be a merge onto the default branch — $1.
 
 Without jq this gate cannot read the command, nor tell whether the installed
@@ -222,36 +249,52 @@ EOF
 # _refuse_unfinished <why> — the refusal of a judgment that began and could not
 # be completed. Needs no jq.
 _refuse_unfinished() {
-  hook_log_raw_event deny "$HOOK_NAME" \
-    "the judgment of a call that may hold the merge onto the default branch could not be completed — failing closed (AB#1041)" "$PWD" ""
-  cat >&2 <<EOF
+  _log_unjudged "the judgment of a call that may hold the merge onto the default branch could not be completed — failing closed (AB#1041)"
+  _tell <<EOF
 BLOCKED: refusing what may be a merge onto the default branch — $1.
 
-Check that jq, git and the sha256 tool on the session's PATH run, then retry.
+Check that jq, git, tr and the sha256 tool on the session's PATH run, then retry.
 An Operator's authorization, if one was present, may have been consumed.
 EOF
   exit 2
 }
 
+# _end <pid> — end a child that is given up on, and all it started, as far as
+# pgrep tells. It is stopped first, so that it neither starts more nor goes on
+# with the failure of what is killed under it.
+_end() {
+  local p kids=""
+  kill -STOP "$1" 2>/dev/null || return 0
+  IFS= read -r -d '' -t 2 kids < <(exec 2>/dev/null; pgrep -P "$1" </dev/null; printf '\0')
+  kill -9 "$1" 2>/dev/null
+  for p in $kids; do _end "$p"; done
+}
+
 # _supervise — judge the call in a child of this hook (--judge), pass on what it
 # says, and exit: 0 only when it said 0. Its stdout, stderr and status come back
-# NUL-terminated over one pipe, so what it leaves hanging holds no output of this
-# hook open. The child has the same deadline, with its own message; the seconds on
-# top are for a child that a tool keeps from reaching it. That child is killed: it
-# would go on when the tool returns, and spend an authorization or write a record
-# after the refusal. Its process id is the first thing it sends.
+# NUL-terminated over one pipe. The platform may wait for this hook's output to
+# close, so nothing started here holds it open: a child whose answer is read runs
+# with stderr dropped for the whole of it (exec), not for the last command alone.
+# The child has the same deadline, with its own message; the seconds on top are
+# for a child that a tool keeps from reaching it. That child is killed: it would
+# go on when the tool returns, and spend an authorization or write a record after
+# the refusal. Its process id is the first thing it sends.
 SUPERVISE_GRACE_SECS=5
 JQ_PROBE_SECS=10
 _supervise() {
   local pid="" out="" err="" rc="" left=$JQ_PROBE_SECS ok="" why
   [ "$left" -le "$HOOK_DEADLINE_SECS" ] || left=$HOOK_DEADLINE_SECS
-  IFS= read -r -t "$left" ok < <(hook_jq_runs </dev/null 2>/dev/null && echo runs)
+  IFS= read -r -t "$left" ok < <(exec 2>/dev/null; hook_jq_runs </dev/null && echo runs)
+  pid=$!
   if [ "$ok" != runs ]; then
     why="$(hook_jq_cause)"
-    [ "$SECONDS" -lt "$left" ] || why="the jq at $(type -P jq) did not answer within ${left}s"
+    if [ "$SECONDS" -ge "$left" ]; then
+      _end "$pid"
+      why="the jq at $(type -P jq) did not answer within ${left}s"
+    fi
     _refuse_unread "$why"
   fi
-  left=$((HOOK_DEADLINE_SECS + SUPERVISE_GRACE_SECS - SECONDS))
+  pid="" left=$((HOOK_DEADLINE_SECS + SUPERVISE_GRACE_SECS - SECONDS))
   if ! {
     IFS= read -r -d '' -t "$left" pid && IFS= read -r -d '' -t "$left" out \
       && IFS= read -r -d '' -t "$left" err && IFS= read -r -d '' -t "$left" rc
@@ -263,7 +306,7 @@ _supervise() {
     } 3>&1
     printf '\0%s\0%s\0' "$err" "$rc"
   ); then
-    case "$pid" in ''|*[!0-9]*) ;; *) kill -9 "$pid" 2>/dev/null ;; esac
+    case "$pid" in ''|*[!0-9]*) ;; *) _end "$pid" ;; esac
     _refuse_unfinished "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s: a tool the gate runs, such as jq or git, did not answer"
   fi
   case "$rc" in
@@ -275,7 +318,10 @@ _supervise() {
   exit "$rc"
 }
 
-input="$(cat)"
+# The whole of stdin, less any NUL, as $(cat) would read it.
+input="" _part=""
+while IFS= read -r -d '' _part; do input+="$_part"; done
+input+="$_part"
 
 supervised=0
 if [ "${1:-}" = --judge ]; then
@@ -302,9 +348,12 @@ if ! cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)" && [ "$su
 fi
 [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
 
+ov_status=none         # what _consume_override found: none, ok or refused
 _deadline_refuse() {
-  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
-  echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
+  local spent=""
+  [ "$ov_status" = none ] || spent=" An Operator's authorization was present and has been consumed."
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it.$spent" "$cmd"
+  echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command.$spent" >&2
   exit 2
 }
 _deadline_check() {
@@ -314,18 +363,34 @@ _deadline_check() {
 # _bounded <function> [args…] — the first line the function prints, in _line, or a
 # refusal when it has printed none by the deadline: a child that hangs cannot hold
 # the hook until the harness kills it. The function runs in a child of its own,
-# with nothing on its stdin and its stderr dropped, so what a late one leaves
-# behind holds no output of this hook open. Returns 1, _line empty, when the
-# function ended without a whole line.
+# with nothing on its stdin and its stderr dropped (_supervise says why), and a
+# late one is ended. Returns 1, _line empty, when the function ended without a
+# whole line.
 _line=""
 _bounded() {
   _deadline_check
   _line=""
-  IFS= read -r -t $((HOOK_DEADLINE_SECS - SECONDS)) _line < <("$@" </dev/null 2>/dev/null) && return 0
+  IFS= read -r -t $((HOOK_DEADLINE_SECS - SECONDS)) _line < <(exec 2>/dev/null; "$@" </dev/null) && return 0
   _line=""
+  [ "$SECONDS" -lt "$HOOK_DEADLINE_SECS" ] || _end "$!"
   _deadline_check
   return 1
 }
+
+# _has <text> <ERE> — bytes, whatever the locale: a text that is not valid UTF-8
+# would match nothing.
+_has() { local LC_ALL=C; [[ "$1" =~ $2 ]]; }
+
+# The command's text with every quote, backslash and newline removed: ONE external
+# O(n) pass (bash's own replacement is quadratic on 3.2). The dot added at its end
+# shows that the pass went through; without it nothing is known about the text.
+_stripped="$(printf '%s.' "$cmd" | tr -d '\047\042\134\n' 2>/dev/null)" || _stripped=""
+case "$_stripped" in
+  *.) _stripped="${_stripped%.}" ;;
+  *)
+    [ "$supervised" -eq 0 ] || _refuse_unfinished "tr, which the gate reads the command with, did not run"
+    exit 0 ;;
+esac
 
 # --- 1. the agent may not touch the override file -----------------------------
 # Refuse any command whose text, with every quote, backslash and newline removed
@@ -334,12 +399,11 @@ _bounded() {
 # filesystem is case-insensitive: Gate-Override.json IS the file). Deliberately
 # broad: reads, searches and prose mentions are refused too, because every
 # narrower rule was evaded (an unspaced `open('…')`, a token that merely starts
-# with the name). One external O(n) pass, no tokenizing. What it cannot see is in
-# the header.
-if printf '%s' "$cmd" | tr -d '\047\042\134\n' | LC_ALL=C grep -qi 'gate-override'; then
+# with the name). No tokenizing. What it cannot see is in the header.
+if _has "$_stripped" '[Gg][Aa][Tt][Ee]-[Oo][Vv][Ee][Rr][Rr][Ii][Dd][Ee]'; then
   reason="a Bash command naming the runtime-currency override file — only the Operator creates that authorization, in their own terminal, never the agent (AB#698)"
   hook_log_event deny "$HOOK_NAME" "$cwd" "$OVERRIDE_FILE" "$reason" "$cmd"
-  cat >&2 <<EOF
+  _tell <<EOF
 BLOCKED: $reason
 
 The bypass of the runtime-currency gate is an Operator decision. It does not
@@ -355,9 +419,8 @@ fi
 
 # --- PRE-FILTER: bound the work before any tokenizing ---------------------------
 # A hook the harness kills on its timeout lets the command through, and the
-# tokenizer's cost grows with the command. So, in ONE external O(n) pass: delete
-# every quote, backslash and newline from the raw command and look for the
-# letters `queue`, in any case.
+# tokenizer's cost grows with the command. So look for the letters `queue`, in any
+# case, in the text without its quotes, backslashes and newlines first.
 #   * absent  -> not an integrate: exit 0 without tokenizing. An integrate whose
 #     path never spells those letters literally — an ANSI-C `$'\x71…'` path, a
 #     glob such as `q*.sh` — is the documented path-word residual
@@ -365,16 +428,13 @@ fi
 #   * present and the command is over 16 KB -> REFUSED: a command mentioning
 #     queue.sh is never large enough to need judging slowly; split it.
 HOOK_MAX_QUEUE_CMD_BYTES=16384
-if ! printf '%s' "$cmd" | tr -d '\047\042\134\n' | LC_ALL=C grep -qi 'queue'; then
-  exit 0
-fi
-_bytes="$(printf '%s' "$cmd" | wc -c | tr -d ' ')"
-if [ "${_bytes:-0}" -gt "$HOOK_MAX_QUEUE_CMD_BYTES" ]; then
+_has "$_stripped" '[Qq][Uu][Ee][Uu][Ee]' || exit 0
+_bytes="$(LC_ALL=C; printf '%s' "${#cmd}")"
+if [ "$_bytes" -gt "$HOOK_MAX_QUEUE_CMD_BYTES" ]; then
   hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "a command mentioning queue.sh over 16 KB ($_bytes bytes) is refused; split it" ""
   echo "BLOCKED: a command mentioning queue.sh over 16 KB ($_bytes bytes) is refused; split it. Run any integrate as its own short command." >&2
   exit 2
 fi
-_stripped="$(printf '%s' "$cmd" | tr -d '\047\042\134\n')"
 
 # PARSING: the whole command goes through hook_tokenize (lib.sh) exactly once —
 # quote-aware, so `bash "scripts/forge/queue.sh" integrate` and
@@ -410,10 +470,10 @@ tokens=( ${HOOK_TOKENS[@]+"${HOOK_TOKENS[@]}"} )
 #
 # COST: below the 16 KB cap, linear on every bash, /bin/bash 3.2 included — one
 # `for` pass over the tokens with lookbehind state (never `${tokens[$i]}`, which
-# walks the array from its head on bash 3.2), one `awk index()` pass over the
-# text, no pattern with two `*` against the whole command, and the fail-closed
-# deadline inside the loop.
-_QP='[Qq][Uu][Ee][Uu][Ee].[Ss][Hh]'
+# walks the array from its head on bash 3.2), one regex match over each text, no
+# glob with two `*` against the whole command, and the fail-closed deadline inside
+# the loop. No external tool: one that fails would read as "not detected".
+_QP='[Qq][Uu][Ee][Uu][Ee][.][Ss][Hh]'
 _IP='[Ii][Nn][Tt][Ee][Gg][Rr][Aa][Tt][Ee]'
 printf -v _joined '%s ' ${tokens[@]+"${tokens[@]}"}
 # shellcheck disable=SC2254  # the pattern is the case-insensitive spelling, by design
@@ -422,12 +482,9 @@ case "$cmd $_joined $_stripped" in
   *) exit 0 ;;                        # `queue` but never `queue.sh`: not the queue
 esac
 _detected=0
-if printf '%s\001%s\001%s' "$cmd" "$_joined" "$_stripped" | LC_ALL=C awk 'BEGIN { RS = "\001"; f = 0 }
-     { l = tolower($0); i = index(l, "queue.sh")
-       if (i > 0 && index(substr(l, i + 8), "integrate") > 0) f = 1 }
-     END { exit f ? 0 : 1 }'; then
-  _detected=1
-fi
+for _t in "$cmd" "$_joined" "$_stripped"; do
+  if _has "$_t" "$_QP.*$_IP"; then _detected=1; fi
+done
 # ONE forward pass over the tokens. _real: a word ending in queue.sh, IN COMMAND
 # POSITION, whose VERY NEXT word is `integrate` — exactly how queue.sh dispatches
 # it. Only a real invocation may consume the Operator's authorization; a grep
@@ -605,11 +662,11 @@ else
     tok_top="$(_hook_git -C "$_qdir" rev-parse --show-toplevel 2>/dev/null)" || tok_top=""
   fi
   if [ -z "$merge_top" ]; then
-    shape_why="the cwd ($cwd) is not inside a repository — $STRUCT_FIX"
+    shape_why="the cwd ($(hook_show_text "$cwd")) is not inside a repository — $STRUCT_FIX"
   elif [ -z "$tok_top" ]; then
-    shape_why="the queue.sh path '$_qtok' does not resolve to a repository — $STRUCT_FIX"
+    shape_why="the queue.sh path '$(hook_show_text "$_qtok")' does not resolve to a repository — $STRUCT_FIX"
   elif [ "$tok_top" != "$merge_top" ]; then
-    shape_why="the queue.sh path '$_qtok' belongs to $tok_top, not to the cwd's repository $merge_top — $STRUCT_FIX"
+    shape_why="the queue.sh path '$(hook_show_text "$_qtok")' belongs to $(hook_show_text "$tok_top"), not to the cwd's repository $(hook_show_text "$merge_top") — $STRUCT_FIX"
   fi
 fi
 
@@ -618,48 +675,7 @@ if [ -z "$shape_why" ] && hook_is_harness "$merge_top"; then
   judged=1
 fi
 
-# --- 4 + 5. the installed release, and the judgment -----------------------------
-# _judge — hook_runtime_currency's verdict as one line: "<status> <kind> <reason>".
-# shellcheck disable=SC2329  # called through _bounded
-_judge() {
-  local v=0
-  hook_runtime_currency "$src" || v=$?
-  printf '%s %s %s\n' "$v" "$HOOK_CURRENCY_KIND" "${HOOK_CURRENCY_REASON//$'\n'/ }"
-}
-# _newer <tag> — the announcement's question, always answered with a line.
-# shellcheck disable=SC2329  # called through _bounded
-_newer() { printf '%s\n' "$(hook_newer_release "$merge_top" "$1")"; }
-
-verdict=0
-judgment=""
-kind=""
-src=""
-if [ -n "$shape_why" ]; then
-  verdict=2
-  judgment="$shape_why"
-elif [ "$judged" -eq 1 ]; then
-  _self="$(hook_abs_path "${BASH_SOURCE[0]}")" || _self=""
-  case "$_self" in
-    */"$HOOK_HARNESS_MARKER") src="${_self%/"$HOOK_HARNESS_MARKER"}" ;;
-  esac
-  # In this shell too, for the names the messages use: the store and the release.
-  [ -z "$src" ] || hook_declared_release "$src" || true
-  verdict=2 kind=undetermined
-  if [ -z "$src" ]; then
-    judgment="whether the installed runtime matches its declared release could not be determined: this hook (${_self:-unresolved}) is not <release>/$HOOK_HARNESS_MARKER, so the release it belongs to is unknown"
-  elif ! _bounded _judge; then
-    judgment="whether the installed runtime matches its declared release could not be determined: the comparison ended without a verdict"
-  else
-    case "$_line" in
-      '0 matches '*) verdict=0 kind=matches ;;
-      '1 differs '*) verdict=1 kind=differs ;;
-      '2 undeclared '*) kind=undeclared ;;
-    esac
-    judgment="${_line#* }" judgment="${judgment#* }"
-  fi
-fi
-
-# --- 6. the Operator's single-use authorization -------------------------------
+# --- 4. the Operator's single-use authorization -------------------------------
 # _utc_epoch <YYYY-MM-DDTHH:MM:SSZ> — seconds since the epoch, in pure bash
 # arithmetic (days-from-civil). Not `date -d`/`date -j -f` (GNU/BSD split) and not
 # jq's fromdateiso8601, which is off by an hour under DST with jq 1.6 on macOS.
@@ -687,7 +703,6 @@ _utc_epoch() {
 # delete it. Sets ov_status none|ok|refused, ov_why, ov_reason, and
 # ov_shape_spent=1 when an otherwise VALID authorization was refused only
 # because the command was not the bare shape (so the Operator can be told).
-ov_status=none
 ov_why=""
 ov_reason=""
 ov_shape_spent=0
@@ -767,6 +782,47 @@ _consume_override() {
 # A mention (a grep, a commit message) is refused below but never consumes it.
 [ "$_real" -eq 1 ] && _consume_override
 
+# --- 5. the installed release, and the judgment ---------------------------------
+# _judge — hook_runtime_currency's verdict as one line: "<status> <kind> <reason>".
+# shellcheck disable=SC2329  # called through _bounded
+_judge() {
+  local v=0
+  hook_runtime_currency "$src" || v=$?
+  printf '%s %s %s\n' "$v" "$HOOK_CURRENCY_KIND" "${HOOK_CURRENCY_REASON//$'\n'/ }"
+}
+# _newer <tag> — the announcement's question, always answered with a line.
+# shellcheck disable=SC2329  # called through _bounded
+_newer() { printf '%s\n' "$(hook_newer_release "$merge_top" "$1")"; }
+
+verdict=0
+judgment=""
+kind=""
+src=""
+if [ -n "$shape_why" ]; then
+  verdict=2
+  judgment="$shape_why"
+elif [ "$judged" -eq 1 ]; then
+  _self="$(hook_abs_path "${BASH_SOURCE[0]}")" || _self=""
+  case "$_self" in
+    */"$HOOK_HARNESS_MARKER") src="${_self%/"$HOOK_HARNESS_MARKER"}" ;;
+  esac
+  # In this shell too, for the names the messages use: the store and the release.
+  [ -z "$src" ] || hook_declared_release "$src" || true
+  verdict=2 kind=undetermined
+  if [ -z "$src" ]; then
+    judgment="whether the installed runtime matches its declared release could not be determined: this hook (${_self:-unresolved}) is not <release>/$HOOK_HARNESS_MARKER, so the release it belongs to is unknown"
+  elif ! _bounded _judge; then
+    judgment="whether the installed runtime matches its declared release could not be determined: the comparison ended without a verdict"
+  else
+    case "$_line" in
+      '0 matches '*) verdict=0 kind=matches ;;
+      '1 differs '*) verdict=1 kind=differs ;;
+      '2 undeclared '*) kind=undeclared ;;
+    esac
+    judgment="${_line#* }" judgment="${judgment#* }"
+  fi
+fi
+
 _log_path="${merge_top:-${src:-$cwd}}"
 
 if [ -n "$shape_why" ]; then
@@ -775,13 +831,16 @@ if [ -n "$shape_why" ]; then
   reason="$shape_why"
   [ "$ov_status" = refused ] && reason="[override refused: $ov_why] $shape_why"
   hook_log_event deny "$HOOK_NAME" "$cwd" "$_log_path" "$reason" "$cmd"
-  cat >&2 <<EOF
+  _tell <<EOF
 BLOCKED: refusing the merge onto the default branch — $reason
 
 Run the integrate as its own Bash call, from the repository directory:
 
-  cd <the repository or worktree being merged>     # one Bash call
-  bash scripts/forge/queue.sh integrate             # the next, on its own
+  cd <the repository or worktree being merged>
+
+and then, as the next Bash call:
+
+  bash scripts/forge/queue.sh integrate
 
 Nothing else in that second call: no &&, ;, |, &, ( ) or { } groups, \$( ) or
 backticks, comments or line continuations. A bash/sh launcher is fine, and so
@@ -793,7 +852,7 @@ If you are only MENTIONING it (a search, a message), not running it: use
 git commit -F <file>, or a pattern like queue[.]sh.
 EOF
   if [ "$ov_shape_spent" -eq 1 ]; then
-    cat >&2 <<EOF
+    _tell <<EOF
 
 NOTE for the Operator: a VALID runtime-currency authorization was present and
 has been CONSUMED by this refused command (it covers one bare integrate only).
@@ -823,7 +882,7 @@ if [ "$verdict" -eq 0 ]; then
   # command (they match on its prefix, and launchers, paths and inert prefixes
   # all change it).
   _deadline_check
-  _ask="Merge onto the default branch: queue.sh integrate for $_log_path"
+  _ask="Merge onto the default branch: queue.sh integrate for $(hook_show_text "$_log_path")"
   _news=""
   if [ "$judged" -eq 1 ]; then
     # Named only where it was judged: elsewhere nothing was compared.
@@ -846,7 +905,7 @@ if [ "$verdict" -eq 0 ]; then
   exit 0
 fi
 
-if [ "$ov_status" = ok ] && ! _answer="$(_ask_json "Runtime-currency refusal bypassed by the Operator's single-use authorization for $_log_path: $ov_reason — confirm this merge.")"; then
+if [ "$ov_status" = ok ] && ! _answer="$(_ask_json "Runtime-currency refusal bypassed by the Operator's single-use authorization for $(hook_show_text "$_log_path"): $ov_reason — confirm this merge.")"; then
   ov_status=refused
   ov_why="jq could not write the confirmation the bypass needs"
 fi
@@ -868,45 +927,83 @@ reason="$judgment"
 [ "$ov_status" = refused ] && reason="[override refused: $ov_why] $judgment"
 hook_log_event deny "$HOOK_NAME" "${src:-$cwd}" "$_log_path" "$reason" "$cmd"
 
-_repo_shown="${merge_top:-<the repository being merged>}"
-
 # _shell_word <path> — <path> as a word to paste into a shell. One under $HOME is
 # spelled ~/…, the spelling the settings' permission rules list (install.sh's
 # shell_path).
 _shell_word() {
   local home="${HOME%/}"
   case "$1" in
-    "$home"/?*) printf '%s/%q' '~' "${1#"$home"/}" ;;
+    "${home:-/dev/null}"/?*) printf '%s/%q' '~' "${1#"$home"/}" ;;
     *) printf '%q' "$1" ;;
   esac
+}
+# _installer_whole <release dir> — a line when the files that installer runs of its
+# own copy before it has verified anything (itself and what it sources) are what
+# the release's manifest records; none when one is not, or that cannot be told.
+# shellcheck disable=SC2329  # called through _bounded
+_installer_whole() {
+  local f d want got
+  hook_release_hasher || return 1
+  for f in scripts/install.sh home/hooks/lib.sh home/hooks/jq-neutral.sh; do
+    d="$1/$f"
+    while [ "$d" != "$1" ]; do
+      [ ! -L "$d" ] || return 1
+      d="${d%/*}"
+    done
+    want="$(jq -r --arg p "$f" '[.files[] | select(.path == $p) | .sha256] | join(" ")' "$1/$HOOK_RELEASE_MANIFEST")" || return 1
+    [ -n "$want" ] || [ -e "$1/$f" ] || continue      # neither released nor there
+    got="$("${HOOK_RELEASE_HASHER[@]}" <"$1/$f")" || return 1
+    [ "${got%% *}" = "$want" ] || return 1
+  done
+  echo whole
 }
 # The installer to name: the store's own copy, through `current` as documented;
 # where that leads nowhere, the one beside this hook: the installed release's, or,
 # before the first rollout, that of the clone the runtime is projected from.
 # The default store is named as documented, however $HOME is spelled.
+# A store's copy that is not known to be the released one is not named: whoever
+# follows this message would run it outside the sandbox. A fresh clone's is then.
 _store="$HOOK_RELEASE_STORE"
 [ -z "$_store" ] || [ ! "${HOME:-}/.claude-harness" -ef "$_store" ] || _store="$HOME/.claude-harness"
-_installer="bash scripts/install.sh"
+_installer=""
 for _f in "${_store:+$_store/current}" "$src"; do
   [ -n "$_f" ] && [ -f "$_f/scripts/install.sh" ] || continue
-  _installer="bash $(_shell_word "$_f/scripts/install.sh")"
+  if [ -z "$_store" ] || _bounded _installer_whole "$_f"; then
+    _installer="bash $(_shell_word "$_f/scripts/install.sh")"
+  fi
   break
 done
+_fresh="bash path/to/fresh-clone/scripts/install.sh"
 
 {
   printf 'BLOCKED: refusing to merge onto the default branch — %s\n\n' "$reason"
-  case "$kind" in
-    undeclared)
+  if [ -z "$_installer" ]; then
+    printf 'Do not run the installer in the release store: it, or a file it runs, is changed or\n'
+    printf 'missing, or that cannot be told, and it would run outside the sandbox. Clone the\n'
+    printf "harness afresh from its origin and use that clone's installer (the OPERATOR's step,\n"
+    printf "in a terminal, never the agent's).\n\n"
+  fi
+  case "$kind${_installer:+ named}" in
+    undeclared*)
       # The newest release tagged here, for the Operator to choose or not.
       _tag="<tag>"
       if _bounded _newer v0.0.0 && [ -n "$_line" ]; then _tag="$_line"; fi
       printf 'No release of the harness is in effect on this machine. Roll one out (the\n'
       printf "OPERATOR's step, in a terminal, never the agent's), then retry:\n\n"
-      [ -n "$HOOK_RELEASE_STORE" ] \
-        || printf '  %s --set-origin <url>   # once per machine: where releases come from\n' "$_installer"
-      printf '  %s --release %s\n' "$_installer" "$_tag"
+      if [ -z "$HOOK_RELEASE_STORE" ]; then
+        printf '  %s --set-origin <url>\n' "${_installer:-$_fresh}"
+        printf '  %s --release %s\n\n' "${_installer:-$_fresh}" "$_tag"
+        printf 'The first is needed once per machine: it pins where releases come from.\n'
+      else
+        printf '  %s --release %s\n' "${_installer:-$_fresh}" "$_tag"
+      fi
       ;;
-    differs)
+    differs|undetermined)
+      printf 'Roll out another release with it, then this one again, which exports it afresh, and\n'
+      printf 'retry:\n\n'
+      printf '  %s --release <another tag>\n  %s --release %s\n' "$_fresh" "$_fresh" "${HOOK_RELEASE:-<tag>}"
+      ;;
+    differs*)
       printf 'What is installed is not what was rolled out. See everything that differs (it\n'
       printf 'changes nothing that is installed; an agent runs it outside the sandbox):\n\n'
       printf '  %s --check\n\n' "$_installer"
@@ -927,7 +1024,7 @@ done
       ;;
   esac
 } >&2
-cat >&2 <<EOF
+_tell <<EOF
 
 (This compares the installed files with the release's own manifest, offline. A
 runtime older than the default branch is no reason for it to refuse.)
@@ -937,7 +1034,7 @@ terminal they create a single-use authorization for this repository, valid for
 at most 30 minutes. It is consumed by the next integrate of any kind, admits one
 simple integrate command, and is recorded with its reason:
 
-  jq -n --arg repo "$_repo_shown" --arg r "<why this merge may proceed>" \\
+  jq -n --arg repo $(_shell_word "$merge_top") --arg r "<why this merge may proceed>" \\
     '{gate:"runtime-currency", repo:\$repo, reason:\$r, expires:((now+900)|strftime("%Y-%m-%dT%H:%M:%SZ"))}' \\
     > ~/.claude/gate-override.json
 

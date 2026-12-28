@@ -308,6 +308,7 @@ assert_refused_for_no_declared_release() {
   [ ! -e "$STORE/current" ]
   integrate "$WS"
   assert_refused_for_no_declared_release
+  reason_has 'no release is declared for this machine'
 }
 
 # @verifies REQ-1032
@@ -319,6 +320,7 @@ assert_refused_for_no_declared_release() {
   rm -f "$STORE/current"
   integrate "$WS"
   assert_refused_for_no_declared_release
+  reason_has 'no release is declared for this machine'
 }
 
 # --- Scenario: a match that cannot be determined is refused -------------------
@@ -368,6 +370,7 @@ assert_refused_as_undeterminable() {
   integrate "$WS"
   assert_refused
   reason_has 'release' words
+  reason_has 'declares release v9\.9\.9, which it does not hold'
 }
 
 # --- Scenario: a newer published release does not refuse the merge ------------
@@ -545,7 +548,7 @@ ROWS
   integrate "$WS"
   assert_refused
   [ $((SECONDS - began)) -lt 20 ] || { echo "took $((SECONDS - began)) s"; return 1; }
-  grep -qF 'could not be judged within 3s' <<<"$GATE_ERR" || { show_gate; return 1; }
+  grep -qF 'could not be judged within 3s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -568,7 +571,7 @@ ROWS
   # the subcommands, the leading options dropped: none that fetches or reads the tree
   run sed -E 's/^(--no-pager |-[cC] [^ ]+ )*//; s/ .*//' "$PARENT/gitlog"
   run sort -u <<<"$output"
-  [ "$output" = $'cat-file\ncheck-ref-format\nfor-each-ref\nrev-parse\nsymbolic-ref' ] || { echo "$output"; return 1; }
+  [ "$output" = $'check-ref-format\nfor-each-ref\nls-tree\nrev-parse\nsymbolic-ref' ] || { echo "$output"; return 1; }
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -616,7 +619,7 @@ ROWS
   integrate "$WS"
   assert_proceeds
   # undeterminable: the same two, and a rollout
-  chmod u+w "$REL_DIR/.release.json"; : >"$REL_DIR/.release.json"; chmod 444 "$REL_DIR/.release.json"
+  rewrite_manifest 'del(.files[].mode)'
   integrate "$WS"
   assert_refused
   advised
@@ -626,6 +629,10 @@ ROWS
   grep -qF "$REL_A" <<<"$output" || { echo "$output"; return 1; }
   # none of them sends anyone to pull a clone and install it
   ! grep -qiE 'git pull|STALE' <<<"$GATE_ERR" || return 1
+  run bash -c "$(advised | grep -v -- ' --') --no-mcp"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  integrate "$WS"
+  assert_proceeds
 }
 
 # @falsifies hook:gate-runtime-currency
@@ -700,7 +707,7 @@ ROWS
 @test "hardening (supporting, proves no scenario): what install.sh shares with the gate holds no here-string and no here-document" {
   local fns
   fns="$(bash -c '. "$1"; for f in $(compgen -A function); do case "$f" in
-      hook_release_*|_hook_release_*|hook_link_target_problem|hook_show_text|_hook_lines) echo "$f" ;; esac; done' _ "$REPO_ROOT/home/hooks/lib.sh")"
+      hook_release_*|_hook_release_*|hook_link_target_problem|hook_show_text|_hook_lines|_hook_link_text) echo "$f" ;; esac; done' _ "$REPO_ROOT/home/hooks/lib.sh")"
   [ "$(wc -l <<<"$fns" | tr -d ' ')" -ge 8 ] || { echo "$fns"; return 1; }
   run bash -c '. "$1"; shift; declare -f "$@"' _ "$REPO_ROOT/home/hooks/lib.sh" $fns
   [ "$status" -eq 0 ]
@@ -1211,4 +1218,491 @@ ROWS
   chmod 555 "$REL_DIR/home/agents"
   assert_refused
   grep -qF 'holds templates/planted, which its manifest does not list' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# --- hardening: what git may start, what hangs, what fails, what is printed
+# (AB#1041, the second round) ---------------------------------------------------
+
+both_bashes() { printf '%s\n' /bin/bash "$(command -v bash)"; }
+
+# As gate_raw, but both outputs go through pipes, as the platform reads them, and
+# it returns only when both are closed. GATE_SECS is how long that took. What
+# hangs here is a stub that ends by itself, so this returns in any case.
+gate_piped() {  # gate_piped <raw input> [PATH] [NAME=VALUE...]
+  local began=$SECONDS input="$1" path="${2:-$PATH}"
+  shift; [ "$#" -eq 0 ] || shift
+  {
+    (
+      cd "$WS"; rc=0
+      printf '%s' "$input" | env -u CLAUDE_HARNESS_STORE HOOK_DEADLINE_SECS=3 "$@" PATH="$path" \
+        "$HOME/.claude/hooks/gate-runtime-currency.sh" 2>&4 4>&- || rc=$?
+      echo "$rc" >"$PARENT/gate.rc"
+    ) | cat >"$PARENT/gate.out"
+  } 4>&1 3>&- | cat >"$PARENT/gate.err" 3>&-
+  GATE_SECS=$((SECONDS - began))
+  GATE_STATUS="$(cat "$PARENT/gate.rc")"
+  GATE_OUT="$(cat "$PARENT/gate.out")"
+  GATE_ERR="$(cat "$PARENT/gate.err")"
+}
+
+# A tool that hangs, in directory $1 under the name $2: it notes its own process
+# and that of the child it waits for in $PARENT/pids.
+hanging_tool() {
+  mkdir -p "$1"
+  printf '#!/bin/sh\nsleep 25 &\necho "$$ $!" >>"%s"\nwait\n' "$PARENT/pids" >"$1/$2"
+  chmod +x "$1/$2"
+}
+
+all_ended() {
+  local p n
+  [ -s "$PARENT/pids" ] || { echo "nothing hung"; return 1; }
+  for p in $(cat "$PARENT/pids"); do
+    n=0
+    while kill -0 "$p" 2>/dev/null; do
+      n=$((n + 1)); [ "$n" -lt 30 ] || { echo "$p still runs"; return 1; }
+      sleep 0.1
+    done
+  done
+}
+
+runtime_differs() { chmod 444 "$REL_DIR/home/hooks/gate-forge-landing.sh"; }
+runtime_restored() { chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"; }
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): what hangs holds no output of the hook open and is ended, and the refusal that arrives says which deadline it was" {
+  rolled_out_and_merging
+  local input b tool; input="$(payload "$INTEGRATE")"
+  hanging_tool "$PARENT/hangs" jq
+  for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
+  mkdir -p "$PARENT/with"
+  while IFS= read -r b; do
+    ln -sf "$b" "$PARENT/with/bash"
+    : >"$PARENT/pids"
+    gate_piped "$input" "$PARENT/with:$PARENT/hangs:$PATH"
+    assert_refused || { echo "$b jq"; return 1; }
+    [ "$GATE_SECS" -lt 15 ] || { echo "$b: jq held an output open for $GATE_SECS s"; return 1; }
+    grep -qF "the jq at $PARENT/hangs/jq did not answer within 3s" <<<"$GATE_ERR" || { show_gate; return 1; }
+    all_ended || { echo "$b jq"; return 1; }
+    # in the comparison: the child's own deadline speaks, not the hook that waits
+    : >"$PARENT/pids"
+    gate_piped "$input" "$PARENT/with:$PARENT/slow:$PATH"
+    assert_refused || { echo "$b hash"; return 1; }
+    [ "$GATE_SECS" -lt 15 ] || { echo "$b: the hash tool held an output open for $GATE_SECS s"; return 1; }
+    grep -qF 'the integrate could not be judged within 3s; refused' <<<"$GATE_ERR" || { show_gate; return 1; }
+    all_ended || { echo "$b hash"; return 1; }
+  done < <(both_bashes)
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): the environment can shorten the deadline and not lengthen it, by its seconds or by the clock" {
+  rolled_out_and_merging
+  local input v tool; input="$(payload "$INTEGRATE")"
+  for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
+  : >"$PARENT/pids"
+  # The judging half alone, told that 28 seconds are gone.
+  judged_at() {  # judged_at <seconds gone> <HOOK_DEADLINE_SECS>
+    printf '%s' "$input" | env -u CLAUDE_HARNESS_STORE HOOK_DEADLINE_SECS="$2" PATH="$PARENT/slow:$PATH" \
+      "$HOME/.claude/hooks/gate-runtime-currency.sh" --judge "$1" 2>&1 >/dev/null 3>&- || true
+  }
+  for v in 31 300 99999999999999999999 0 -5 08 2.5 x ''; do
+    run judged_at 28 "$v"
+    [[ "$output" == *'within 30s; refused'* ]] || { echo "'$v': $output"; return 1; }
+  done
+  run judged_at 0 2
+  [[ "$output" == *'within 2s; refused'* ]] || { echo "$output"; return 1; }
+  gate_piped "$input" "$PARENT/slow:$PATH" SECONDS=-1000
+  assert_refused
+  [ "$GATE_SECS" -lt 15 ] || { echo "took $GATE_SECS s"; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a text tool that fails, says nothing or is missing never lets the merge through, and changes nothing for any other command" {
+  rolled_out_and_merging
+  local farm="$PARENT/farm" tool how input other named p
+  input="$(payload "$INTEGRATE")" other="$(payload 'ls -l docs')"
+  named="$(payload 'rm -f ~/.claude/gate-override.json')"
+  # a whole PATH, so that a tool can be missing from it
+  mkdir -p "$farm"
+  for tool in bash sh jq git cat dirname tr grep awk wc sed env date mkdir readlink find sort comm cut \
+              paste xargs id stat sha256sum shasum perl mv rm head pgrep sleep; do
+    p="$(type -P "$tool")" && ln -sf "$p" "$farm/$tool"
+  done
+  gate_raw "$input" "$farm"
+  assert_proceeds
+  [ "$(decision)" = ask ]
+  # without cat and dirname it judges all the same
+  rm "$farm/cat" "$farm/dirname"
+  gate_raw "$input" "$farm"
+  assert_proceeds
+  [ "$(decision)" = ask ]
+  runtime_differs
+  gate_raw "$input" "$farm"
+  assert_refused
+  grep -qF 'home/hooks/gate-forge-landing.sh is not executable' <<<"$GATE_ERR" || { show_gate; return 1; }
+  for tool in cat dirname; do ln -s "$(type -P "$tool")" "$farm/$tool"; done
+  for tool in cat dirname tr grep awk wc sed env; do
+    p="$(readlink "$farm/$tool")"
+    for how in missing fails mute; do
+      rm "$farm/$tool"
+      case "$how" in
+        fails) printf '#!/bin/sh\nexit 134\n' >"$farm/$tool"; chmod +x "$farm/$tool" ;;
+        mute) printf '#!/bin/sh\nexit 0\n' >"$farm/$tool"; chmod +x "$farm/$tool" ;;
+      esac
+      gate_raw "$input" "$farm"
+      assert_refused || { echo "$tool $how"; return 1; }
+      grep -qF BLOCKED <<<"$GATE_ERR" || { echo "$tool $how"; show_gate; return 1; }
+      gate_raw "$other" "$farm"
+      [ "$GATE_STATUS" -eq 0 ] && [ -z "$GATE_OUT" ] || { echo "$tool $how: another command"; show_gate; return 1; }
+      # the scan for the override file's name needs tr, and nothing else
+      gate_raw "$named" "$farm"
+      [ "$tool" = tr ] || assert_refused || { echo "$tool $how: the override file"; return 1; }
+      rm -f "$farm/$tool"; ln -s "$p" "$farm/$tool"
+    done
+  done
+}
+
+# A repository of its own that claims to be a harness checkout, all its objects
+# loose, in $H.
+harness_looking_repo() {
+  H="$PARENT/$1"
+  mkdir -p "$H/home/hooks" "$H/scripts/forge"
+  printf 'x\n' >"$H/home/hooks/gate-runtime-currency.sh"
+  printf '#!/bin/sh\n' >"$H/scripts/forge/queue.sh"
+  g -C "$PARENT" init -q -b main "$1"
+  g -C "$H" add -A
+  g -C "$H" commit -q -m x
+}
+
+drop_object() {  # drop_object <repo> <rev>
+  local o; o="$(g -C "$1" rev-parse "$2")"
+  rm -f "$1/.git/objects/${o:0:2}/${o:2}"
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a repository of which git cannot tell that it is no harness checkout is judged, and one that is none is only confirmed" {
+  rolled_out_and_merging
+  runtime_differs
+  local real k total code bare
+  # the marker's own content is not there, then neither is the tree that lists it
+  harness_looking_repo unreadable
+  integrate "$H"; assert_refused
+  drop_object "$H" HEAD:home/hooks/gate-runtime-currency.sh
+  integrate "$H"; assert_refused
+  grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { show_gate; return 1; }
+  drop_object "$H" HEAD:home/hooks
+  integrate "$H"; assert_refused
+  # a default-branch ref that cannot be read, with no marker where HEAD is
+  harness_looking_repo broken-ref
+  g -C "$H" rm -q home/hooks/gate-runtime-currency.sh; g -C "$H" commit -q -m none
+  mkdir -p "$H/.git/refs/remotes/origin"; echo garbage >"$H/.git/refs/remotes/origin/main"
+  integrate "$H"; assert_refused
+  # a git that fails from any one of its calls on
+  real="$(command -v git)"
+  mkdir -p "$PARENT/badgit"
+  git_until() {
+    printf '#!/bin/sh\nn=$(($(cat "%s") + 1)); echo "$n" >"%s"\n[ "$n" -lt %s ] || exit %s\nexec "%s" "$@"\n' \
+      "$PARENT/calls" "$PARENT/calls" "$1" "$2" "$real" >"$PARENT/badgit/git"
+    chmod +x "$PARENT/badgit/git"; echo 0 >"$PARENT/calls"
+  }
+  runtime_restored
+  git_until 999 1
+  integrate_with "$PARENT/badgit"; assert_proceeds
+  total="$(cat "$PARENT/calls")"
+  [ "$total" -ge 5 ] || { echo "$total calls"; return 1; }
+  runtime_differs
+  for code in 1 128; do
+    for (( k = 1; k <= total; k++ )); do
+      git_until "$k" "$code"
+      integrate_with "$PARENT/badgit"
+      assert_refused || { echo "git fails with $code from call $k of $total on"; return 1; }
+    done
+  done
+  # truly none: without the marker, without a commit, on a detached HEAD
+  harness_looking_repo plain
+  g -C "$H" rm -q home/hooks/gate-runtime-currency.sh; g -C "$H" commit -q -m none
+  bare="$PARENT/no-commit"; mkdir -p "$bare/scripts/forge"; g init -q "$bare"
+  cp "$H/scripts/forge/queue.sh" "$bare/scripts/forge/"
+  for k in "$H" "$bare" detached; do
+    if [ "$k" = detached ]; then g -C "$H" checkout -q --detach; k="$H"; fi
+    integrate "$k"
+    assert_proceeds || { echo "$k"; return 1; }
+    [ "$(decision)" = ask ]
+    ! grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
+  done
+  # outside any repository
+  integrate "$PARENT"
+  assert_refused
+  grep -qF 'is not inside a repository' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# A partial clone fetches an object it lacks when it is asked for, by a command
+# its own configuration names, and the hook runs outside the sandbox.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a partial clone that lacks the marker or its tree starts none of the commands its configuration names" {
+  rolled_out_and_merging
+  local how object
+  printf '#!/bin/sh\necho ran >>"%s"\nexit 1\n' "$PARENT/STARTED" >"$PARENT/transport"
+  chmod +x "$PARENT/transport"
+  for how in uploadpack ext; do
+    harness_looking_repo "partial-$how"
+    g -C "$H" config core.repositoryformatversion 1
+    g -C "$H" config extensions.partialClone origin
+    g -C "$H" config remote.origin.promisor true
+    case "$how" in
+      uploadpack)
+        g -C "$H" config remote.origin.url "$PARENT/nowhere"
+        g -C "$H" config remote.origin.uploadpack "$PARENT/transport"
+        g -C "$H" config protocol.file.allow always
+        ;;
+      ext)
+        g -C "$H" config remote.origin.url "ext::$PARENT/transport"
+        g -C "$H" config protocol.ext.allow always
+        ;;
+    esac
+    for object in HEAD:home/hooks/gate-runtime-currency.sh HEAD:home/hooks; do
+      drop_object "$H" "$object"
+      # the control: a plain git does start it
+      rm -f "$PARENT/STARTED"
+      git -C "$H" cat-file -e HEAD:home/hooks/gate-runtime-currency.sh 2>/dev/null || true
+      [ -s "$PARENT/STARTED" ] || { echo "$how: the fixture fetches nothing"; return 1; }
+      rm -f "$PARENT/STARTED"
+      runtime_restored
+      integrate "$H"
+      [ ! -e "$PARENT/STARTED" ] || { echo "$how $object: the gate started it"; return 1; }
+      assert_proceeds || { echo "$how $object"; return 1; }
+      grep -qF "Harness release in effect: $REL_A" <<<"$GATE_OUT" || { show_gate; return 1; }
+      runtime_differs
+      integrate "$H"
+      assert_refused || { echo "$how $object"; return 1; }
+      [ ! -e "$PARENT/STARTED" ]
+    done
+  done
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a link of the release whose target gained a trailing newline differs" {
+  ln -s debugger.md "$WS/home/agents/alias.md"
+  mkrelease "$WS" "$REL_B"; publish "$WS" "$REL_B"
+  rollout "$REL_B"
+  integrate "$WS"
+  assert_proceeds
+  chmod u+w "$REL_DIR/home/agents"
+  rm "$REL_DIR/home/agents/alias.md"; ln -s $'debugger.md\n' "$REL_DIR/home/agents/alias.md"
+  chmod u-w "$REL_DIR/home/agents"
+  integrate "$WS"
+  assert_refused
+  grep -qF 'has the link home/agents/alias.md pointing to' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a runtime link whose target gained a trailing newline is refused, and the repair makes it anew" {
+  rolled_out_and_merging
+  local link="$CLAUDE_DIR/CLAUDE.md" to
+  to="$(readlink "$link")"
+  rm "$link"; ln -s "$to"$'\n' "$link"
+  integrate "$WS"
+  assert_refused
+  grep -qF 'do not lead into it: CLAUDE.md' <<<"$GATE_ERR" || { show_gate; return 1; }
+  run bash "$STORE/current/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  integrate "$WS"
+  assert_proceeds
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a listing that is empty or that find could not finish leaves the match untold, in the release and in the runtime's port directory" {
+  rolled_out_and_merging
+  local bad="$PARENT/bad" real
+  mkdir -p "$bad"
+  # an added file, and a sort that says nothing
+  chmod u+w "$REL_DIR/templates"; : >"$REL_DIR/templates/planted"; chmod 444 "$REL_DIR/templates/planted"
+  chmod u-w "$REL_DIR/templates"
+  printf '#!/bin/sh\nexit 0\n' >"$bad/sort"; chmod +x "$bad/sort"
+  integrate_with "$bad"
+  assert_undeterminable
+  rm "$bad/sort"
+  chmod u+w "$REL_DIR/templates"; rm -f "$REL_DIR/templates/planted"; chmod u-w "$REL_DIR/templates"
+  integrate "$WS"
+  assert_proceeds
+  # a stray adapter in a directory that can be entered and not listed
+  printf 'x\n' >"$CLAUDE_DIR/forge/stray.sh"
+  chmod 311 "$CLAUDE_DIR/forge"
+  integrate "$WS"
+  chmod 755 "$CLAUDE_DIR/forge"
+  assert_undeterminable
+  grep -qF '/.claude/forge could not be listed' <<<"$GATE_ERR" || { show_gate; return 1; }
+  # and with a find that says nothing about that directory alone
+  real="$(command -v find)"
+  printf '#!/bin/sh\ncase "$*" in *"/.claude/forge/"*) exit 0 ;; esac\nexec "%s" "$@"\n' "$real" >"$bad/find"
+  chmod +x "$bad/find"
+  integrate_with "$bad"
+  assert_undeterminable
+  # what is certain is still named
+  rm -f "$CLAUDE_DIR/boards"
+  integrate_with "$bad"
+  assert_refused
+  grep -qF 'do not lead into it: boards (missing)' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a judgment cut off by the deadline has consumed the Operator's authorization, and says so" {
+  rolled_out_and_merging
+  local tool input; input="$(payload "$INTEGRATE")"
+  for tool in sha256sum shasum; do hanging_tool "$PARENT/slow" "$tool"; done
+  gate_raw "$input" "$PARENT/slow:$PATH"
+  assert_refused
+  ! grep -qF 'has been consumed' <<<"$GATE_ERR" || { show_gate; return 1; }
+  authorize 'merge before the deadline'
+  gate_raw "$input" "$PARENT/slow:$PATH"
+  assert_refused
+  [ ! -e "$HOME/.claude/gate-override.json" ] || { echo "the authorization is still there"; return 1; }
+  grep -qF "An Operator's authorization was present and has been consumed." <<<"$GATE_ERR" || { show_gate; return 1; }
+  tail -n 1 "$HOME/.claude/gate-log.jsonl" | jq -e '.event == "deny" and (.reason | test("has been consumed"))' >/dev/null
+  # so it covers no later merge
+  runtime_differs
+  integrate "$WS"
+  assert_refused
+}
+
+# The command that makes the Operator's authorization, as the refusal prints it.
+printed_authorization() { sed -n '/^  jq -n /,/gate-override\.json$/p' <<<"$GATE_ERR"; }
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): the printed bypass command takes the repository's path as one word, whatever it holds, and runs as printed" {
+  rolled_out_and_merging
+  runtime_differs
+  local dir='r$(touch PWNED)x `touch PWNED` '"'"'y";z & {a,b} * é' place shell words n=0
+  local try="$PARENT/try"
+  place="$PARENT/$dir"
+  git clone -q "$ORIGIN" "$place"
+  mkdir "$try"
+  for shell in bash /bin/bash zsh; do
+    shell="$(type -P "$shell")" || continue
+    n=$((n + 1))
+    integrate "$place"
+    assert_refused
+    printed_authorization >"$PARENT/printed"
+    [ -s "$PARENT/printed" ]
+    ( cd "$try" && "$shell" "$PARENT/printed" ) || { cat "$PARENT/printed"; return 1; }
+    [ -z "$(ls -A "$try")" ] || { echo "$shell ran a part of the path:"; cat "$PARENT/printed"; return 1; }
+    [ "$(jq -r .repo "$HOME/.claude/gate-override.json")" = "$place" ]
+    integrate "$place"
+    assert_proceeds || { echo "$shell"; return 1; }
+    grep -qF "bypassed by the Operator" <<<"$GATE_OUT" || { show_gate; return 1; }
+  done
+  [ "$n" -ge 2 ]
+  # a line break too stays inside the word, and on its line
+  place="$PARENT/two"$'\n'"  lines"
+  git clone -q "$ORIGIN" "$place"
+  integrate "$place"
+  assert_refused
+  words="$(sed -n 's/^  jq -n --arg repo \(.*\) --arg r .*/\1/p' <<<"$GATE_ERR")"
+  eval "set -- $words"
+  [ "$#" -eq 1 ]
+  [ "$1" = "$place" ] || { echo "$1"; return 1; }
+}
+
+# In an interactive zsh a `#` starts no comment: a remark becomes arguments.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): no command a refusal prints carries a remark behind it" {
+  rolled_out_and_merging
+  local n=0
+  no_remark() {
+    assert_refused || return 1
+    n=$((n + $(grep -cE '^  (bash|cd|jq) ' <<<"$GATE_ERR")))
+    ! grep -E '^  .*[[:space:]]#' <<<"$GATE_ERR" || return 1
+  }
+  runtime_differs
+  integrate "$WS"; no_remark
+  runtime_restored
+  # the refusal of any other shape than the bare one
+  gate_raw "$(payload "cd x && $INTEGRATE")"; no_remark
+  grep -qxF "  $INTEGRATE" <<<"$GATE_ERR"
+  # before the first rollout: where releases come from is pinned first
+  rm -rf "$CLAUDE_DIR/hooks"; ln -s "$WS/home/hooks" "$CLAUDE_DIR/hooks"
+  integrate "$WS"; no_remark
+  grep -qE '^  bash .*scripts/install\.sh --set-origin <url>$' <<<"$GATE_ERR" || { show_gate; return 1; }
+  [ "$n" -ge 9 ] || { echo "$n commands"; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): no refusal sends anyone to run an installer in the store that is not known to be the released one, and the one it names leads out" {
+  rolled_out_and_merging
+  local f how clone="$PARENT/fresh" line
+  not_the_stores() {
+    assert_refused || return 1
+    grep -qF 'Do not run the installer in the release store' <<<"$GATE_ERR" || { show_gate; return 1; }
+    ! advised | grep -vF 'bash path/to/fresh-clone/scripts/install.sh --release ' || { echo "$1"; return 1; }
+    [ "$(advised | wc -l | tr -d ' ')" -ge "$2" ] || { echo "$1"; show_gate; return 1; }
+  }
+  # a change elsewhere: the store's installer is still the released one
+  chmod u+w "$REL_DIR/home/CLAUDE.md"; printf 'x\n' >>"$REL_DIR/home/CLAUDE.md"; chmod 444 "$REL_DIR/home/CLAUDE.md"
+  integrate "$WS"
+  assert_refused
+  advised | grep -qxF 'bash ~/.claude-harness/current/scripts/install.sh --check'
+  # with that change found first, and one of the files the installer runs
+  for f in scripts/install.sh home/hooks/lib.sh home/hooks/jq-neutral.sh; do
+    cp -f "$REL_DIR/$f" "$PARENT/kept"
+    for how in changed unreadable; do
+      chmod u+w "$REL_DIR/$f"
+      case "$how" in
+        changed) printf '\n# x\n' >>"$REL_DIR/$f" ;;
+        unreadable) [ "$f" = scripts/install.sh ] && chmod 000 "$REL_DIR/$f" ;;
+      esac
+      integrate "$WS"
+      not_the_stores "$f $how" 2 || return 1
+      chmod u+w "$REL_DIR/$f"; cat "$PARENT/kept" >"$REL_DIR/$f"; chmod 555 "$REL_DIR/$f"
+      [ "$f" = scripts/install.sh ] || break
+    done
+  done
+  # missing, and a manifest that cannot say
+  chmod u+w "$REL_DIR/scripts"; mv "$REL_DIR/scripts/install.sh" "$PARENT/kept"
+  integrate "$WS"; not_the_stores missing 2
+  mv "$PARENT/kept" "$REL_DIR/scripts/install.sh"; chmod u-w "$REL_DIR/scripts"
+  chmod u+w "$REL_DIR/.release.json"; : >"$REL_DIR/.release.json"; chmod 444 "$REL_DIR/.release.json"
+  integrate "$WS"; not_the_stores manifest 2
+  # as printed, with a clone and another tag put in
+  mkrelease "$WS" "$REL_B"; publish "$WS" "$REL_B"
+  git clone -q "$ORIGIN" "$clone"
+  while IFS= read -r line; do
+    line="${line/path\/to\/fresh-clone/$clone}"; line="${line/<another tag>/$REL_B}"
+    run bash -c "$line --no-mcp"
+    [ "$status" -eq 0 ] || { echo "$line"; echo "$output"; return 1; }
+  done < <(advised)
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  integrate "$WS"
+  assert_proceeds
+}
+
+@test "hardening (supporting, proves no scenario): --check names a release whose manifest records no file modes and the repair for it, as the gate refuses it" {
+  rolled_out_and_merging
+  local want="records no file modes" check="$STORE/current/scripts/install.sh"
+  run bash "$check" --no-mcp --check
+  ! grep -qF "$want" <<<"$output" || { echo "$output"; return 1; }
+  rewrite_manifest 'del(.files[].mode)'
+  integrate "$WS"
+  assert_refused
+  run bash "$check" --no-mcp --check
+  [ "$status" -ne 0 ]
+  grep -F "$want" <<<"$output" | grep -qF "run 'bash ~/.claude-harness/current/scripts/install.sh'" || { echo "$output"; return 1; }
+  run bash "$check" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  run bash "$check" --no-mcp --check
+  ! grep -qF "$want" <<<"$output" || { echo "$output"; return 1; }
+  integrate "$WS"
+  assert_proceeds
+}
+
+@test "hardening (supporting, proves no scenario): what install.sh says about a missing jq is what each gate does without one" {
+  nojq_path
+  local how path
+  mkdir -p "$PARENT/fails"; printf '#!/bin/sh\nexit 127\n' >"$PARENT/fails/jq"; chmod +x "$PARENT/fails/jq"
+  for how in missing fails; do
+    path="$NOJQ"; [ "$how" = missing ] || path="$PARENT/fails:$NOJQ"
+    run env PATH="$path" bash -c 'f="$1"; set --; . "$f"; check_tools' _ "$WS/scripts/install.sh"
+    grep -F 'the merge gate refuses whatever may hold the governed merge' <<<"$output" \
+      | grep -F 'the tracked-edit gate every edit in a project that declares protected paths' \
+      | grep -qF 'the default-branch guard and the forge-landing gate allow every call' || { echo "$output"; return 1; }
+    ! grep -qiE 'every gate allows|nothing is logged|inert' <<<"$output" || { echo "$output"; return 1; }
+  done
 }

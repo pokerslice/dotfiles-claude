@@ -222,10 +222,12 @@ a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, n
 `harnessSource` setting (each is refused by name). A change is exercised by running its
 tests from the workspace, and reaches sessions only by being released and rolled out.
 
-**A governed merge needs the release in effect intact.** The merge gate refuses while the
-installed runtime differs from the release declared for the machine (`<store>/current`), while
-that cannot be told, and while no release is declared; a runtime older than the default branch
-merges. It compares offline and sees less than `--check` does (see
+**A governed merge of a harness repository needs the release in effect intact.** (One whose
+default branch or checked-out commit holds the gate's own file, or of which git cannot tell.) The
+merge gate refuses it while the installed runtime differs from the release declared for the machine
+(`<store>/current`), while that cannot be told, and while no release is declared; a runtime older
+than the default branch merges. In any other repository the runtime is not compared, and a merge is
+only confirmed. The gate compares offline and sees less than `--check` does (see
 [`docs/security.md`](docs/security.md#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378)).
 
 **Known limitations (transitional).** `--check` no longer runs the clone checks — run

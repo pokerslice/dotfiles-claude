@@ -20,8 +20,11 @@ together are the coverage; neither alone is.
   (the forge port has its own config file — it is *not* set in `board.env`),
   state in `.claude/mock-forge.json` (override: `FORGE_MOCK_STATE`). The mock
   needs no coordinates. Reference: `templates/forge.env.example`.
-- `jq` on PATH. Without it the governance hooks are inert and step 7's override assertion
-  is vacuous — it would pass because nothing was ever enforced.
+- `jq` on PATH, and one that runs with `HOME=/dev/null`. Without it the default-branch
+  guard and the forge-landing gate allow every call, the merge gate refuses whatever may
+  hold the governed merge, and the tracked-edit gate refuses every edit in this fixture,
+  which declares protected paths: the run cannot get through, and step 7's override
+  assertion says nothing.
 
 ## 1. Build the scratch repo
 

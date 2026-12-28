@@ -211,6 +211,10 @@ load gate-hooks-helpers
 @test "hardening (supporting, proves no scenario): a default-branch name that could steer the ref does not take a clone out of the gate's scope" {
   _harness_fixture
   _runtime_differs
+  # The change drops the gate from HEAD, so only the default branch still says
+  # that this is a harness checkout, and its name is the one that cannot be used.
+  git -C "$SRC" rm -q home/hooks/gate-runtime-currency.sh
+  git -C "$SRC" commit -qm "no marker here"
   git -C "$SRC" symbolic-ref -d refs/remotes/origin/HEAD
   local bad
   for bad in 'main~1' 'main^' 'HEAD:x' 'main@{1}' 'a..b'; do
@@ -527,7 +531,11 @@ CMDS
                 f && /^ *```sh$/{c=1; next} c && /^ *```$/{exit} c' "$REPO_ROOT/home/skills/drain/SKILL.md")"
   [[ "$judge" == *hook_runtime_currency* ]]
   [[ "$judge" != *"git "* ]]
-  run env HARNESS="$REL" bash -c "$judge"
+  # It finds the harness by itself, through the link of the drain skill.
+  run env -u HARNESS bash -c "$judge"
+  [ "$status" -eq 65 ]
+  ln -s "$HOME/.claude-harness/current/home/skills/s1" "$HOME/.claude/skills/drain"
+  run env HARNESS="$WORK/elsewhere" bash -c "$judge"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
   [ "$output" = "the installed runtime matches its declared release v1.0.0" ]
@@ -535,13 +543,14 @@ CMDS
   chmod u+w "$REL/scripts" "$REL/scripts/install.sh"
   _pwn_script "$REL/scripts/install.sh"
   chmod 555 "$REL/scripts/install.sh" "$REL/scripts"
-  run env HARNESS="$REL" bash -c "$judge"
+  run bash -c "$judge"
   echo "status=$status output=$output"
   [ "$status" -eq 1 ]
   [[ "$output" == *"scripts/install.sh"* ]]
   [ ! -e "$WORK/PWNED" ]
   # A checkout is no release: not a match either.
-  run env HARNESS="$SRC" bash -c "$judge"
+  rm "$HOME/.claude/skills/drain"; ln -s "$SRC/home/skills/s1" "$HOME/.claude/skills/drain"
+  run bash -c "$judge"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
   [[ "$output" == *"no release is declared"* ]]

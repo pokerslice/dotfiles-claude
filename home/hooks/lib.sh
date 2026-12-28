@@ -757,6 +757,15 @@ hook_release_hasher() {
   fi
 }
 
+# _hook_link_text <link> — its target, whole, into HOOK_LINK_TEXT: a newline it
+# ends in is part of it, and a command substitution alone would drop that. 1 when
+# it could not be read.
+HOOK_LINK_TEXT=""
+_hook_link_text() {
+  HOOK_LINK_TEXT="$(readlink -n "$1" 2>/dev/null && printf .)" || return 1
+  HOOK_LINK_TEXT="${HOOK_LINK_TEXT%.}"
+}
+
 # _hook_lines <text> — its lines, and nothing at all for an empty text.
 _hook_lines() { [ -z "$1" ] || printf '%s\n' "$1"; }
 
@@ -786,6 +795,7 @@ hook_release_exec_problem() (
   set +e
   set -o pipefail
   want="$(_hook_lines "$2" | sort)" || { printf 'its execute bits could not be read'; exit 2; }
+  [ -n "$want" ] || [ -z "$2" ] || { printf 'its execute bits could not be read'; exit 2; }
   # shellcheck disable=SC2015  # either assignment failing is the same refusal
   all="$(_hook_release_find "$1" -type f -perm -111)" \
     && any="$(_hook_release_find "$1" -type f \( -perm -100 -o -perm -010 -o -perm -001 \))" \
@@ -857,6 +867,8 @@ hook_release_copy_problem() (
   got_f="$(_hook_release_find "$dir" -type f)" || part=1
   got_l="$(_hook_release_find "$dir" -type l)" || part=1
   got_o="$(_hook_release_find "$dir" ! -type f ! -type l ! -type d)" || part=1
+  # Neither is ever empty: the manifest is itself a file of the release.
+  [ -n "$want_f" ] && [ -n "$got_f" ] || { echo "could not be read in full: its files could not be listed"; exit 2; }
   if [ "$want_f" != "$got_f" ] || [ "$want_l" != "$got_l" ] || [ -n "$got_o" ]; then
     # Where find could not look everywhere, what it did not find may well be there:
     # only what it found and the manifest does not list (after comm's tab) differs.
@@ -910,8 +922,8 @@ hook_release_copy_problem() (
   # Links: the recorded target, of a shape that stays inside the release.
   while IFS=$'\t' read -r p want; do
     [ -n "$p" ] || continue
-    got="$(readlink "$dir/$p" && printf .)" || { echo "has the link $(hook_show_text "$p"), which could not be read"; exit 2; }
-    got="${got%$'\n'.}"
+    _hook_link_text "$dir/$p" || { echo "has the link $(hook_show_text "$p"), which could not be read"; exit 2; }
+    got="$HOOK_LINK_TEXT"
     if [ "$got" != "$want" ]; then
       echo "has the link $(hook_show_text "$p") pointing to $(hook_show_text "$got"), not to $(hook_show_text "$want") as its manifest records"
       exit 1
@@ -951,7 +963,7 @@ hook_declared_release() {
   fi
   HOOK_CURRENCY_KIND=undetermined
   t=""
-  [ ! -L "$store/current" ] || t="$(readlink "$store/current" 2>/dev/null)" || t=""
+  [ ! -L "$store/current" ] || ! _hook_link_text "$store/current" || t="$HOOK_LINK_TEXT"
   case "$t" in releases/*) name="${t#releases/}" ;; *) name="" ;; esac
   if ! hook_release_name_ok "$name"; then
     HOOK_CURRENCY_REASON="which release is declared could not be determined: \`current\` in the release store $store is not a link to a release in it"
@@ -970,7 +982,8 @@ hook_declared_release() {
 _hook_link_through() {
   local t
   [ -L "$1" ] || return 1
-  t="$(readlink "$1" 2>/dev/null)" || return 1
+  _hook_link_text "$1" || return 1
+  t="$HOOK_LINK_TEXT"
   case "$t" in /*"/current/$2") ;; *) return 1 ;; esac
   [ "${t%"/current/$2"}" -ef "$3" ] && [ "$1" -ef "$4/$2" ]
 }
@@ -978,10 +991,10 @@ _hook_link_through() {
 # _hook_links_problem <store> <release dir> — print the links in ~/.claude that
 # the release's own projection list names and that do not lead into it, and return
 # 1; nothing and 0 when all do; 2, with the reason printed, when the list cannot
-# be used.
+# be used, or when none was found and a directory of theirs could not be listed.
 _hook_links_problem() {
   local store="$1" rel="$2" claude="$HOME/.claude" list="$2/$HOOK_PROJECTION_REL"
-  local kind p link glob excl f name expected bad="" n=0 count=0 has_hooks=0 how
+  local kind p link glob excl f name expected bad="" n=0 count=0 has_hooks=0 how whole judged unlisted=""
   _hook_link_bad() {
     n=$((n + 1))
     [ "$n" -gt 5 ] || bad="$bad${bad:+, }$(hook_show_text "$1")"
@@ -1010,7 +1023,7 @@ _hook_links_problem() {
         ;;
       each)
         [ ! -L "$claude/$link" ] || _hook_link_bad "$link (a symlink itself)"
-        expected=" "
+        expected=" " judged=0
         for f in "$rel/$p"/*; do
           [ ! -L "$f" ] || continue                          # a symlink is never projected
           name="${f##*/}"
@@ -1023,17 +1036,22 @@ _hook_links_problem() {
               case "$name" in $glob) ;; *) continue ;; esac
               ;;
           esac
-          expected="$expected$name "
+          expected="$expected$name " judged=$((judged + 1))
           _hook_link_judge "$link/$name" "$p/$name"
         done
         # A file-glob projection must hold nothing else: a stray file there is
         # an adapter the forge dispatcher would source.
         [ "$glob" != '*/' ] || continue
+        # The empty record at the end says that find looked everywhere. A listing
+        # without the links judged just above is none either.
+        whole=0
         while IFS= read -r -d '' f; do
+          [ -n "$f" ] || { whole=1; continue; }
           name="${f##*/}"
-          case "$expected" in *" $name "*) continue ;; esac
+          case "$expected" in *" $name "*) judged=$((judged - 1)); continue ;; esac
           _hook_link_bad "$link/$name (stray)"
-        done < <(find "$claude/$link/" -maxdepth 1 -name "$glob" -print0 2>/dev/null)
+        done < <(find "$claude/$link/" -maxdepth 1 -name "$glob" -print0 2>/dev/null && printf '\0')
+        [ "$whole" -eq 1 ] && [ "$judged" -eq 0 ] || unlisted="$link"
         ;;
       *) printf '%s has an unknown entry kind' "$HOOK_PROJECTION_REL"; return 2 ;;
     esac
@@ -1043,7 +1061,11 @@ _hook_links_problem() {
       "$HOOK_PROJECTION_REL" "$count" "$HOOK_PROJECTION_MIN" "$HOOK_PROJECTION_HOOKS_DIR"
     return 2
   fi
-  [ "$n" -gt 0 ] || return 0
+  if [ "$n" -eq 0 ]; then
+    [ -n "$unlisted" ] || return 0
+    printf '%s/.claude/%s could not be listed' '~' "$unlisted"
+    return 2
+  fi
   [ "$n" -le 5 ] || bad="$bad (+$((n - 5)) more)"
   printf '%s' "$bad"
   return 1
@@ -1085,7 +1107,7 @@ hook_runtime_currency() {
   [ "$lrc" -ne 1 ] || problem="$problem${problem:+; }links in ~/.claude that do not lead into it: $links"
 
   # A rollout may have switched meanwhile: then this says nothing about either.
-  if [ "$(readlink "$store/current" 2>/dev/null)" != "releases/$tag" ]; then
+  if ! _hook_link_text "$store/current" || [ "$HOOK_LINK_TEXT" != "releases/$tag" ]; then
     rc=2 problem="the declared release changed while it was compared"
   fi
   case "$rc:$lrc" in
@@ -1134,9 +1156,17 @@ hook_newer_release() {
 # merge gate could consult switched off, and the repo-redirecting environment
 # dropped. Used for EVERY git call on a repository the hook does not own.
 # Inventory (AB#698 review M4) of what the gate runs: rev-parse, symbolic-ref,
-# config --get, check-ref-format, cat-file -e, for-each-ref. None of these
+# config --get, check-ref-format, for-each-ref, ls-tree. None of these
 # refreshes the index or diffs, so diff.external / textconv / filter drivers /
-# hooks are not reachable. fsmonitor and the untracked cache are disabled too,
+# hooks are not reachable.
+# Any of them that needs an object a PARTIAL CLONE lacks would fetch it, and the
+# repository's config names the command that does (remote.<name>.uploadpack,
+# core.sshCommand, a remote helper; a credential helper after them). So nothing
+# is fetched: GIT_NO_LAZY_FETCH stops it before a transport is chosen, and for a
+# git that does not know that variable GIT_ALLOW_PROTOCOL admits no transport
+# (protocol.allow=never would not do: a repository's protocol.<name>.allow
+# overrides it). The object is then missing, and the call fails.
+# fsmonitor and the untracked cache are disabled too,
 # the pager is off and hooksPath points nowhere — but those flags do NOT make an
 # index-touching command safe: clean/smudge FILTERS are named per attribute and
 # cannot be switched off this way (measured: a `git status` through this wrapper
@@ -1148,6 +1178,7 @@ _hook_git() {
   env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
     -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_EXTERNAL_DIFF \
+    GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none \
     git --no-pager -c core.fsmonitor=false -c core.untrackedCache=false \
     -c core.hooksPath=/dev/null -c diff.external= -c core.pager=cat "$@"
 }
@@ -1155,11 +1186,15 @@ _hook_git() {
 # hook_currency_branch <repo> — the repo's default-branch NAME, validated before
 # it is ever spliced into refs/remotes/origin/<name>: a name carrying ~ ^ : @{
 # or failing check-ref-format would let the ref text steer the comparison.
+# 1 when the name is no such name, or git could not tell it (it says 1 for a ref
+# or a key that is not set, anything else for a failure).
 hook_currency_branch() {
-  local d="$1" b
-  b="$(_hook_git -C "$d" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || b=""
+  local d="$1" b rc=0
+  b="$(_hook_git -C "$d" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || rc=$?
+  [ "$rc" -le 1 ] || return 1
   b="${b#origin/}"
-  [ -n "$b" ] || b="$(_hook_git -C "$d" config --get init.defaultBranch 2>/dev/null)" || b=""
+  [ -n "$b" ] || b="$(_hook_git -C "$d" config --get init.defaultBranch 2>/dev/null)" || rc=$?
+  [ "$rc" -le 1 ] || return 1
   [ -n "$b" ] || b=main
   case "$b" in
     *'~'*|*'^'*|*':'*|*'@{'*|*' '*|*\\*|-*|*..*) return 1 ;;
@@ -1168,18 +1203,38 @@ hook_currency_branch() {
   printf '%s' "$b"
 }
 
+# _hook_ref_absent <repo> <full ref> — git says that the repository has no such
+# ref. A broken one it only warns about, by name; that is not absent.
+_hook_ref_absent() {
+  local out
+  out="$(_hook_git -C "$1" for-each-ref --format='%(refname)' "$2" 2>&1)" || return 1
+  [[ "$out" != *"$2"* ]]
+}
+
+# _hook_marker_absent <repo> <rev> — git says that the tree of <rev> holds no
+# harness marker. It reads trees only: whether the file's own blob is there does
+# not matter.
+_hook_marker_absent() {
+  local out
+  out="$(_hook_git -C "$1" ls-tree --full-tree "$2" -- "$HOOK_HARNESS_MARKER" 2>/dev/null)" && [ -z "$out" ]
+}
+
 # hook_is_harness <repo> — is <repo> a harness checkout? Keyed on the harness
 # MARKER (this gate's own file) on the DEFAULT BRANCH — never the working tree,
 # which the change being judged controls. HEAD is consulted only to WIDEN scope:
-# a harness clone whose default-branch ref is missing or unusable is still in
-# scope, never silently skipped.
+# a harness clone whose default-branch ref is missing is still in scope. 1 only
+# when git has said that neither holds the marker (a ref that does not exist
+# holds none): where it could not tell, the repository counts as a harness, so
+# that its merge is judged.
 hook_is_harness() {
-  local d="$1" b
-  if b="$(hook_currency_branch "$d")" &&
-     _hook_git -C "$d" cat-file -e "refs/remotes/origin/$b:$HOOK_HARNESS_MARKER" 2>/dev/null; then
-    return 0
-  fi
-  _hook_git -C "$d" cat-file -e "HEAD:$HOOK_HARNESS_MARKER" 2>/dev/null
+  local d="$1" b head
+  b="$(hook_currency_branch "$d")" || return 0
+  b="refs/remotes/origin/$b"
+  _hook_ref_absent "$d" "$b" || _hook_marker_absent "$d" "$b" || return 0
+  # The branch HEAD is on may have no commit yet. Detached: HEAD itself.
+  head="$(_hook_git -C "$d" symbolic-ref --quiet HEAD 2>/dev/null)" || head=""
+  { [ -n "$head" ] && _hook_ref_absent "$d" "$head"; } || _hook_marker_absent "$d" HEAD || return 0
+  return 1
 }
 
 # Longest field values written to the evidence log. A record has to be ONE

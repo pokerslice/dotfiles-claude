@@ -390,15 +390,21 @@ command, from the repository directory", and no Operator authorization applies
 to that refusal. A mere *mention* (a search, a commit message) is refused the
 same way but never consumes a present authorization. A hook the harness kills
 on its timeout lets the command through, so the work is bounded before any
-tokenizing: one external pass lets through, untouched, any command whose text
-(quotes, backslashes and newlines removed) never spells `queue`; a command that
+tokenizing: any command whose text (quotes, backslashes and newlines removed, by
+one external pass) never spells `queue` is let through, untouched; a command that
 does and is over **16 KB** is refused ("split it"); below that cap every loop is
 linear on `/bin/bash` 3.2 and bash 5 alike, with a deadline that denies.
 Before any of that, a call whose raw JSON text may hold the merge — `queue.sh`
 followed by `integrate`, or by an expansion or glob in the next word, or with an
 `xargs`, each letter plain or as a JSON escape — is judged in a child of the hook,
 which the hook waits for no longer than the deadline and a few seconds; a `jq` or
-`git` that hangs, or a child that ends without a verdict, is a refusal. When no
+`git` that hangs, or a child that ends without a verdict, is a refusal. The
+deadline is 30 seconds, and the environment can only shorten it. What hung holds
+no output of the hook open and is killed, with what it had started where `pgrep`
+finds it. On such a call a text tool that fails or is missing is a refusal too,
+never "not the merge"; on any other call it lets the call through, the scan for
+the override file's name included. The hook reads its input and finds `lib.sh`
+with bash alone, so a `PATH` without `cat` or `dirname` changes nothing. When no
 `jq` runs, that raw text is all there is: every such call is refused, naming `jq`
 as the cause, and an Operator's authorization is neither honoured nor consumed
 (`_raw_may_integrate` and `_supervise` in the hook;
@@ -412,8 +418,17 @@ assembled at run time, `eval`), a shell function, an alias, a symlink not named
 pre-filter cannot see), `find -exec`/`-execdir`, `parallel` — is not detected at
 all, so it is not gated. `DEFERRED: AB#649`.
 
-**What the runtime is judged against.** The release the Operator put into effect:
-the one `<store>/current` names. The gate finds the release it belongs to from its
+**What the runtime is judged against.** This holds for a merge of a **harness
+repository**: one that holds the gate's own file on its default branch, or in the
+commit checked out, and one of which git cannot tell (`hook_is_harness`; an object a
+partial clone lacks is not fetched, since the repository's configuration names the
+command that would). In any other repository the runtime is not compared: a bare
+integrate is confirmed by the Operator, like every one the gate allows, and the
+confirmation names no release. (Without a `jq` that runs, or with one that hangs, the
+call is refused whatever the repository.)
+
+The runtime is judged against the release the Operator put into effect, the one
+`<store>/current` names. The gate finds the release it belongs to from its
 own resolved path, `<store>/releases/<tag>/home/hooks/`, and refuses unless that is
 the declared release, every file and link in it is what its manifest records (bytes,
 execute bits, link targets, nothing missing or added, all of it still read-only) and
@@ -422,11 +437,22 @@ every link `install.sh` makes in `~/.claude` leads through `current` into it
 function, as a process step). What cannot be told is refused as well: a manifest that
 is missing, damaged, empty, unreadable or from an installer that recorded no file
 modes, a file or a directory of the release that cannot be read or searched, a
-`current` that names a release the store does not hold, a comparison that is
-not done by the hook's deadline. So is a machine that declares no release. The default
-branch plays no part: a runtime older than it is the Operator's choice and merges. A
-newer release tag in the merged clone is named in the confirmation and changes
-nothing; the tags are local, so it says what that clone has fetched.
+directory of adapters in `~/.claude` that cannot be listed, a `current` that names a
+release the store does not hold, a comparison that is not done by the hook's deadline.
+So is a machine that declares no release. The default branch plays no part: a runtime
+older than it is the Operator's choice and merges. A newer release tag in the merged
+clone is named in the confirmation and changes nothing; the tags are local, so it says
+what that clone has fetched.
+
+An Operator's authorization is consumed before the runtime is judged. A judgment cut
+off by the deadline therefore spends it as well, and that refusal says so. An integrate
+leaves it only when it is refused before it was read that far: without a `jq` that runs,
+over 16 KB, or when the deadline or a hang came while the command itself was read.
+
+A refusal names the installer to run. It names the store's own copy only while that
+copy, and the files it runs before it verifies anything (`home/hooks/lib.sh`,
+`home/hooks/jq-neutral.sh`), are what the manifest records; otherwise it says to use the
+installer of a fresh clone, because the changed one would run outside the sandbox.
 
 The comparison is offline, and it is not `install.sh --check`. What only `--check`
 sees:
