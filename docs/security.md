@@ -1008,6 +1008,16 @@ Limits of what ships:
 
 - **Tag signatures are not verified yet (AB#1078).** Whoever can publish a tag on
   the default branch of the pinned origin can publish a release.
+- **A moved tag is noticed only where there is a second witness (AB#1078).** A
+  rollout is refused when origin's tag names another commit than the clone's own tag,
+  or than the store's copy of that release was exported from (`stored_commit`). The
+  store's own installer has no clone. So for a tag this store has never held, or whose
+  stored copy records no readable commit (then with a warning), it takes what origin's
+  tag names now, and a tag that was moved before is not detected.
+- **A dry run runs the release's code.** The dry run of a rollout, a rollback or a
+  repair verifies the release and hands over to its own `install.sh`, like the real
+  run, with the Operator's rights. That it changes nothing is a promise of that
+  release's code, not of the copy that was started.
 - **The installer the Operator starts is the one that verifies.** It asks the pin,
   verifies the release and hands over to that release's own copy, which makes
   everything that ends up in effect and gives `--check`'s verdict (`handoff`,
@@ -1017,11 +1027,19 @@ Limits of what ships:
   verify or hand over: nothing detects that. The documented command is therefore the
   store's own copy, `~/.claude-harness/current/scripts/install.sh`, which is sealed
   read-only and outside what a session's sandbox can write; a clone's is for the first
-  rollout, where there is no other. That the Operator uses it is a rule, not a check.
-- **A clone's `core.hooksPath` is not written through a symlink** at `.git` or
-  `.git/config` (`clone_config_link`): it could lead to the user's global git config.
-  That is a look before git writes, not a lock, so a link put there in between is
-  still followed.
+  rollout, where there is no other, and for a release whose `INSTALL_PROTOCOL` is
+  another than the store copy's. Such a clone should be at the published tag and clean.
+  Both are rules, not checks. The copy that is started runs before anything verifies
+  it; no script of any other copy of a release is run unless the run has verified it
+  and handed over to it.
+- **A clone's `core.hooksPath` is not written where git would take the write to
+  another file** than its own `.git/config` (`clone_config_elsewhere`). git follows a symlink at `.git` or `.git/config`,
+  which could lead to the user's global git config; it writes to another repository's
+  config where a `commondir` file in `.git` names one, and to that of the checkout
+  around the clone where `.git` is no repository. Not covered: this is a look before git writes, not a lock, so what is put
+  there in between is still followed; and a `.git` that is a file naming another
+  repository is taken for a linked worktree's or a separate git directory's, so that
+  repository's config gets the hooks path (unless it is a symlink).
 - **A local origin must lie outside everything a session can write.** Whoever can
   write the repository, or a directory on the way to it, decides what it
   publishes. `install.sh` refuses only a path in or through a git checkout. It
@@ -1042,10 +1060,12 @@ Limits of what ships:
   own arguments avoids them. Another spelling of the command does, and runs without
   that prompt: an absolute path or one from another directory, an environment
   prefix, another shell or an option to it (`sh`, `bash -e`), the copy under a
-  release's own directory or in a store that is not the default one. The terminal confirmation is the other half, and a program
-  that opens a terminal of its own can answer it. What stops a sandboxed session
-  is that the release store is not on the sandbox's write list, and that the edit
-  tools are denied it. A command run outside the sandbox can write the pin like
+  release's own directory or in a store that is not the default one (for that store the
+  installer itself prints such a command; for the default one it prints the listed
+  `bash ~/.claude-harness/current/scripts/install.sh`). The terminal confirmation is
+  the other half, and a program that opens a terminal of its own can answer it. What
+  stops a sandboxed session is that the release store is not on the sandbox's write
+  list, and that the edit tools are denied it. A command run outside the sandbox can write the pin like
   any other file of the user's.
 - The Operator's own global git config and `GIT_SSH*`, `GIT_PROXY_COMMAND` and
   `GIT_ASKPASS` apply when the origin is asked, on purpose: an `insteadOf` there

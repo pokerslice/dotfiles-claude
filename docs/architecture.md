@@ -23,7 +23,9 @@ docs/                    # this map + the references that survive as contracts
 The harness sessions run is a **published release** (REQ AB#1029, AB#1045),
 never a clone of this repo. `scripts/install.sh --release <tag>` verifies the
 tag is published (it is on the pinned origin, reachable from that origin's
-default branch, and a clone's tag of that name is the same commit). The origin is the one the Operator pinned on
+default branch, a clone's tag of that name is the same commit, and so is the one
+the store's own copy of that release, if it has one, was exported from:
+`stored_commit`). The origin is the one the Operator pinned on
 this machine with `install.sh --set-origin <url>`, before the first rollout: one
 URL in `<store>/origin`, which the sandbox of an agent session cannot write. Every
 rollout, rollback, repair and `--check` asks that origin and no other, and is
@@ -57,7 +59,7 @@ halves, joined by `exec` (`handoff`, `put_into_effect` in `install.sh`):
 | resolves the store, takes the lock, makes the work directory | takes both over: they must name its own pid |
 | finishes what a killed run left (`store_sweep`, `journal_recover`) | verifies its own directory again, against what was fetched and the pin (`release_verify_copy`) |
 | asks the pinned origin; verifies the stored release, or exports it into a sealed staging directory | judges the machine and renders the settings (`preflight`) |
-| reads `INSTALL_PROTOCOL` from the release as text, and refuses one that is not its own number (`release_protocol_problem`) | moves itself into `releases/`, switches and projects, or undoes that |
+| reads `INSTALL_PROTOCOL` from the release as text, and refuses one that is not its own number, naming the installer that has it: the release's own copy in the store, or a clone at that release (`release_protocol_problem`, `protocol_way_out`) | moves itself into `releases/`, switches and projects, or undoes that |
 | wires its own clone's `core.hooksPath` (`workspace_step`) | seeds secrets, registers the MCP server, gives `--check`'s verdict (`check_projection`) |
 
 What passes between them is a fixed set of variables (`HANDOFF_VARS`), each checked
@@ -65,9 +67,11 @@ before it is used, dropped from the environment in every mode, and refused unles
 the lock and the work directory are this very run's; `--put-into-effect` run by hand
 has neither. The second copy starts under `bash -p`, without `BASH_ENV` or exported
 functions. A kill between the halves leaves the earlier release in effect, and a dead
-run's lock, staging and work directory for the next locked run to remove. A release
-that was not verified in the run is never executed: `--check` of one is judged by the
-started copy, which says so, and fails. The limit of all this is the first column: a
+run's lock, staging and work directory for the next locked run to remove. No script of
+a release is run that the run did not verify and hand over to: `--check` of such a one is
+judged by the started copy, which says so, and fails. The one exception is the copy that
+is started, which runs before anything verifies it. A dry run is no exception: it runs the
+verified release's own copy too. The limit of all this is the first column: a
 started copy that was changed can leave out any of it, and nothing in the second
 detects that. An agent session can change a clone's; the store's own is sealed and
 outside its sandbox's write list.
