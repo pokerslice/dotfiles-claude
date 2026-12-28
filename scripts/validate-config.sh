@@ -1925,10 +1925,22 @@ fi
 # What it cannot see is a machine: a path that is harmless as written here can lead
 # into the store through a symlink there. install.sh judges that on the machine.
 echo "== Shared settings keep the installed release out of a session's reach (AB#1039) =="
+# spelled_homes <file> — every home a string of <file> holds, wherever in it: a
+# release keeps its files below a directory named home/, so one path can hold two.
+# A name ends at the next slash, and is also taken up to the first character that is
+# rare in one. /root counts only where a path starts.
+spelled_homes() {
+  local all
+  all="$(jq -r '.. | strings' "$1" 2>/dev/null | LC_ALL=C tr -s /)"
+  LC_ALL=C grep -oE '(/Users|/home)/[^/]+' <<<"$all"
+  LC_ALL=C grep -oE '(/Users|/home)/[A-Za-z0-9._-]+' <<<"$all"
+  ! LC_ALL=C grep -qE '(^|[^A-Za-z0-9._/-])/root([/)]|$)' <<<"$all" || echo /root
+}
+
 # release_exposed_by <file> — the lines store_settings_problems prints for <file>,
 # for a user whose home and store are in the usual places: a home of each platform,
-# and each home the file itself spells out. Exits 70 when the function cannot be
-# reached. No positional arguments: see skills_allowlist_verdict.
+# and each home the file itself spells out (spelled_homes). Exits 70 when the
+# function cannot be reached. No positional arguments: see skills_allowlist_verdict.
 release_exposed_by() {
   local f="$1" home
   while IFS= read -r home; do
@@ -1942,8 +1954,7 @@ release_exposed_by() {
       STORE="$HOME/.claude-harness" STORE_PHYS="$HOME/.claude-harness"
       store_settings_problems <"$f"
     ) || return 70
-  done < <(printf '%s\n' /Users/nobody-here /home/nobody-here /root
-           jq -r '.. | strings' "$f" 2>/dev/null | sed -nE 's#.*(/Users/|/home/)([A-Za-z0-9._-]+).*#\1\2#p' | sort -u)
+  done < <(printf '%s\n' /Users/nobody-here /home/nobody-here; spelled_homes "$f" | sort -u)
 }
 
 reb_fail=0
@@ -1959,6 +1970,7 @@ else
     'no sandbox block|{"permissions":{}}|sandbox'
     'an excluded command|{"sandbox":{"enabled":true,"excludedCommands":["bash"]}}|sandbox.excludedCommands'
     'a write grant on the home directory|{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["~/**"]}}}|sandbox.filesystem.allowWrite'
+    'a write grant on a release'"'"'s content in a home it spells out|{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["/Users/some.one/.claude-harness/current/home/hooks"]}}}|sandbox.filesystem.allowWrite'
     'a sandbox key it does not know|{"sandbox":{"enabled":true,"newKey":true}}|sandbox.newKey'
   )
   for reb_row in "${reb_controls[@]}"; do

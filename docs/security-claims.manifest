@@ -207,11 +207,13 @@ external-skills-allowlist|partial|scripts/install.sh scripts/skills-allowlist.js
 # --- Config and memory integrity (R8, REQ-384)
 config-memory-integrity|partial|home/hooks/guard-default-branch.sh .github/workflows/ci.yml
 config-integrity|partial|home/hooks/guard-default-branch.sh tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-871.bats .github/workflows/ci.yml scripts/git-hooks/pre-commit tests/harness/gitleaks-precommit.bats section:git pre-commit hook is executable
-# AB#1039: partial. install.sh renders the denies, seals the store and refuses a
-# release whose settings take the sandbox away, and req-1030.bats tests that on real
-# rollouts. That Claude Code honours the rules is not tested (no session is started);
-# a command run outside the sandbox is detected by --check and not prevented, and a
-# project's own settings can switch the sandbox off.
+# AB#1039: partial, as REQ-1030 is partly met. install.sh renders the denies, seals
+# what is inside a stored release and refuses a release whose settings take the sandbox
+# away, and req-1030.bats tests that on real rollouts. That Claude Code honours the
+# rules is not tested (no session is started), nor whether a denyWrite entry on a link
+# protects the link itself; a command run outside the sandbox is detected by --check and
+# not prevented; and a project's own settings can switch the sandbox off or add a hook
+# (AB#1089). A machine has any of it only once it has rolled out a release that holds it.
 installed-release|partial|scripts/install.sh home/settings.base.json home/hooks/gate-tracked-edit.sh tests/requirements/req-1030.bats tests/requirements/req-1029.bats section:Shared settings keep the installed release out of a session's reach (AB#1039)
 memory-integrity|aspirational|
 

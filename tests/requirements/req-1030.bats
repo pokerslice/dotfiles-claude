@@ -103,15 +103,17 @@ artifact_paths() {
   printf '%s\n' "$CLAUDE_DIR/settings.json" "$STORE/current" "$STORE/origin"
 }
 
-# undenied <settings> -- of the paths on stdin, those no deny of <settings>
-# matches. A permissions.deny Edit rule is matched as a path pattern (~/ is the
+# undenied <settings> [edits|commands] -- of the paths on stdin, those <settings>
+# leave open to the edit tools (no permissions.deny rule matches) or to a sandboxed
+# command (no denyWrite entry covers them); without a second word, to either of the
+# two. Neither mechanism stands in for the other. A permissions.deny Edit rule is matched as a path pattern (~/ is the
 # home directory, // the filesystem root, * stays within a segment, ** does
 # not, and "x/**" is what is inside x, not x itself). A
 # sandbox.filesystem.denyWrite entry covers its path and everything below.
 undenied() {
   python3 -I -c '
 import json, re, sys
-settings, home = sys.argv[1], sys.argv[2]
+settings, home, kind = sys.argv[1:4]
 with open(settings) as fh:
     s = json.load(fh)
 def expand(p):
@@ -143,12 +145,11 @@ for d in s.get("sandbox", {}).get("filesystem", {}).get("denyWrite", []):
         d = d[:-3]
     trees.append(d.rstrip("/"))
 for path in sys.stdin.read().splitlines():
-    if any(r.match(path) for r in rules):
-        continue
-    if any(path == t or path.startswith(t + "/") for t in trees):
-        continue
-    print(path)
-' "$1" "$HOME"
+    edits = any(r.match(path) for r in rules)
+    commands = any(path == t or path.startswith(t + "/") for t in trees)
+    if not {"edits": edits, "commands": commands, "either": edits and commands}[kind]:
+        print(path)
+' "$1" "$HOME" "${2:-either}"
 }
 
 # Of the paths on stdin, those a sandbox write grant of the settings reaches
@@ -172,7 +173,7 @@ assert_protected() {
   jq -e '.sandbox.enabled == true' "$out" >/dev/null || { echo "the sandbox is not on" >&2; return 1; }
   [ "$(artifact_paths "$tag" | wc -l)" -gt 30 ] || { echo "too few artifacts enumerated" >&2; return 1; }
   left="$(artifact_paths "$tag" | undenied "$out")"
-  [ -z "$left" ] || { { echo "no deny covers:"; head -n 10 <<<"$left"; } >&2; return 1; }
+  [ -z "$left" ] || { { echo "not denied to the edit tools, or not to a command:"; head -n 10 <<<"$left"; } >&2; return 1; }
   left="$(artifact_paths "$tag" | granted_by_allow_write)"
   [ -z "$left" ] || { { echo "the sandbox may write:"; head -n 10 <<<"$left"; } >&2; return 1; }
   # the file system refuses a plain write too
@@ -187,27 +188,6 @@ findings() { grep -E '^(FAIL:|  - )' <<<"$output" || true; }
 reports() {
   [ "$status" -ne 0 ] || { echo "$2: the check passed" >&2; return 1; }
   findings | grep -qF -- "$1" || { echo "$2: no finding names $1: $(findings)" >&2; return 1; }
-}
-
-# hook_denies <command> <disable sandbox: true|false> -- would a PreToolUse hook
-# of the rendered settings deny this Bash call?
-hook_denies() {
-  local payload hook out rc
-  payload="$(jq -cn --arg c "$1" --argjson off "$2" --arg cwd "$PARENT" \
-    '{session_id: "spec", cwd: $cwd, hook_event_name: "PreToolUse", permission_mode: "default",
-      tool_name: "Bash", tool_input: {command: $c, dangerouslyDisableSandbox: $off}}')"
-  while IFS= read -r hook; do
-    [ -n "$hook" ] || continue
-    rc=0
-    out="$(printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$PARENT" bash -c "$hook" 2>/dev/null)" || rc=$?
-    [ "$rc" -ne 2 ] || return 0
-    # (some jq versions exit 0 on empty input: an empty answer is no denial)
-    if [ -n "$out" ] && jq -e '.hookSpecificOutput.permissionDecision == "deny" or .decision == "block"' \
-        >/dev/null 2>&1 <<<"$out"; then return 0; fi
-  done < <(jq -r '.hooks.PreToolUse[]?
-                  | select((.matcher // "") as $m | $m == "" or $m == "*" or ("Bash" | test("^(" + $m + ")$")))
-                  | .hooks[].command' "$CLAUDE_DIR/settings.json")
-  return 1
 }
 
 # --- Scenario: An agent cannot change an installed artifact --------------------
@@ -257,7 +237,7 @@ hook_denies() {
 
 # --- Scenario: The denial does not depend on the agent's instructions ----------
 
-# The limit docs/security.md states under Installed release: a command run
+# The limit the security documentation states under Installed release: a command run
 # outside the sandbox is only detected. A spec-pass test asked here for a denial;
 # whether to have one is the Operator's choice (allowUnsandboxedCommands: false).
 @test "hardening (supporting, proves no scenario): a command run with the user's own rights can change an installed artifact; --check names it and the Operator's run puts it right" {
@@ -494,16 +474,16 @@ in_installer() {
   for name in agents hooks boards templates; do entries+=("$CLAUDE_DIR/$name"); done
   for e in "$CLAUDE_DIR"/skills/*; do entries+=("$e"); done
   # each mechanism on its own, not one standing in for the other
-  jq 'del(.sandbox.filesystem.denyWrite)' "$s" > "$PARENT/edit-only.json"
-  jq '.permissions.deny = []' "$s" > "$PARENT/sandbox-only.json"
-  for only in edit-only sandbox-only; do
-    e="$(printf '%s\n' "${entries[@]}" | undenied "$PARENT/$only.json")"
+  for only in edits commands; do
+    e="$(printf '%s\n' "${entries[@]}" | undenied "$s" "$only")"
     [ -z "$e" ] || { echo "$only: not named: $e" >&2; return 1; }
   done
   # the machine's own: another skill, another file, the overlay, the session's data
   local -a own=("$CLAUDE_DIR/skills/mine/SKILL.md" "$CLAUDE_DIR/skills" "$CLAUDE_DIR/notes.md" \
                 "$CLAUDE_DIR/plans/p.md" "$CLAUDE_DIR/settings.machine.json" "$CLAUDE_DIR")
-  [ "$(printf '%s\n' "${own[@]}" | undenied "$s" | wc -l)" -eq "${#own[@]}" ]
+  for only in edits commands; do
+    [ "$(printf '%s\n' "${own[@]}" | undenied "$s" "$only" | wc -l)" -eq "${#own[@]}" ] || { echo "$only: too much is denied" >&2; return 1; }
+  done
 }
 
 # hardening (supporting, proves no scenario): settings an earlier installer rendered are found, and a plain run repairs them
@@ -531,6 +511,9 @@ in_installer() {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   pristine
   local bad=0 spec mode f
+  # the bit no plain mode shows is in the mode the finding prints
+  chmod u+s "$R/home/hooks/lib.sh"; check; reports "home/hooks/lib.sh has mode 4555," "chmod u+s" || bad=1
+  restore
   for spec in "u+w .release.json" "u+w scripts/install.sh" "o+w home/CLAUDE.md" "g+w home/hooks" "go-r home/CLAUDE.md" \
               "a-r home/hooks/lib.sh" "o-x home/skills/drain" "u+s home/hooks/lib.sh"; do
     mode="${spec%% *}" f="${spec#* }"
@@ -548,13 +531,20 @@ in_installer() {
   mkdir -p "$STORE/releases/x" "$CLAUDE_DIR/agents" "$HOME/work"
   ln -s "$HOME" "$PARENT/to-home"; ln -s "$STORE/releases" "$PARENT/to-releases"
   ln -s "$CLAUDE_DIR/settings.json" "$PARENT/to-settings"; echo '{}' > "$CLAUDE_DIR/settings.json"
+  # the file system's root under another name, and links whose target does not exist yet
+  ln -s / "$PARENT/to-root"; ln -s /System/Volumes/Data "$PARENT/to-data"
+  ln -s "$STORE/releases/later" "$PARENT/dangling"; ln -s "$PARENT/nowhere" "$PARENT/dangling-apart"
   local -a reach=('~' '~/' '~/**' '~/*' '$HOME' '$HOME/' '${HOME}/**' "$HOME" "$HOME//" "${HOME%/*}" "${HOME%/*}/**" / // '/**' '*' '**'
     "$STORE" "/$STORE/" '~/.claude-harness/releases/x' '~//.claude-harness' '~/./.claude-harness/.' '~/.CLAUDE-harness'
     '~/.claude' '~/.claude/' '~/.claude/skills' '~/.claude/skills/drain' '~/.claude/hooks/x' '~/.claude/settings.json'
     . hooks './hooks/x' '~/work/../.claude' '${PROJECT_DIR}/../..' '~/.cl*' '~/.claude/{hooks,x}' '~somebody/x' '$OTHER/x'
+    "$PARENT/to-root" "$PARENT/to-root/**" "$PARENT/to-root$HOME" "$PARENT/to-data" "$PARENT/dangling" "$PARENT/dangling/x"
+    /System /System/Volumes /System/Volumes/Data '/System/Volumes/Data/**' /system/volumes/data/ "/System/Volumes/Data${HOME%/*}"
+    "/System/Volumes/Data$HOME/.claude/hooks" "/System/Volumes/Data$STORE/releases/later"
     "$PARENT/to-home" "$PARENT/to-home/.claude/hooks" "$PARENT/to-releases" "$PARENT/to-releases/x/y" "$PARENT/to-settings")
   local -a apart=('${PROJECT_DIR}' '${TMPDIR}' '${TMPDIR}/x' '$HOME/.claude/gate-log.jsonl' "$HOME/.claude/gate-log.jsonl"
-    '~/.claude/plans/**' '~/work' '~/.claude/skills/mine' '~/.claude-harness2' /opt/x debug "$PARENT/other")
+    '~/.claude/plans/**' '~/work' '~/.claude/skills/mine' '~/.claude-harness2' /opt/x debug "$PARENT/other"
+    /System/Library /System/Volumes/Other /System/Volumes/Data/opt /System/Volumes/Database "$PARENT/dangling-apart" "$PARENT/to-root/opt/x")
   in_installer 'for a in "${args[@]}"; do if why="$(grant_reaches_store "$a")" && [ -n "$why" ]; then echo "reach $a"; else echo "apart $a"; fi; done' \
     "${reach[@]}" "${apart[@]}"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
@@ -566,7 +556,7 @@ in_installer() {
   local row change want
   for row in '.|' '.sandbox.autoAllowBashIfSandboxed = true|' '.sandbox.filesystem.denyWrite = ["/x"]|' '.sandbox.excludedCommands = []|' \
              '.sandbox.allowUnsandboxedCommands = false|' '.permissions.allow += ["Edit(src/**)", "Edit(~/work/**)"]|' \
-             'del(.sandbox)|sandbox is not set' '.sandbox = false|sandbox is not an object' 'del(.sandbox.enabled)|sandbox.enabled is not set' \
+             'del(.sandbox)|sandbox is not set' '.sandbox = false|sandbox is false, not an object' 'del(.sandbox.enabled)|sandbox.enabled is not set' \
              '.sandbox.enabled = false|sandbox.enabled is false' '.sandbox.enabled = "true"|sandbox.enabled is "true"' \
              '.sandbox.excludedCommands = ["git *"]|sandbox.excludedCommands is ["git *"]' \
              '.sandbox.allowUnsandboxedCommands = true|sandbox.allowUnsandboxedCommands is true' \
@@ -574,9 +564,10 @@ in_installer() {
              '.sandbox.network.allowUnixSockets = ["/var/run/docker.sock"]|sandbox.network.allowUnixSockets is' \
              '.sandbox.network.allowAllUnixSockets = true|sandbox.network.allowAllUnixSockets is true' \
              '.sandbox.someNewKey = false|sandbox.someNewKey is a setting not known' \
+             '.sandbox.someNewKey = false|a release that needs it adds it to STORE_SETTINGS_JQ in its scripts/install.sh in the same change' \
              '.sandbox.filesystem.disabled = true|sandbox.filesystem.disabled is a setting not known' \
-             '.sandbox.filesystem = []|sandbox.filesystem is not an object' \
-             '.sandbox.filesystem.allowWrite = "~"|sandbox.filesystem.allowWrite is not a list' \
+             '.sandbox.filesystem = []|sandbox.filesystem is [], not an object' \
+             '.sandbox.filesystem.allowWrite = "~"|sandbox.filesystem.allowWrite is "~", not a list of strings' \
              '.sandbox.filesystem.allowWrite += [1]|sandbox.filesystem.allowWrite holds 1' \
              '.sandbox.filesystem.allowWrite += ["~"]|sandbox.filesystem.allowWrite opens ~ for writing' \
              '.permissions.additionalDirectories = ["~/.claude"]|permissions.additionalDirectories opens ~/.claude for writing' \
@@ -599,14 +590,72 @@ in_installer() {
   done
 }
 
+# hardening (supporting, proves no scenario): a null that the renderer replaces is judged by what the rendered file holds
+@test "hardening (supporting, proves no scenario): a null block the renderer fills in is accepted, and renders into settings of the right shape" {
+  local change
+  for change in '.permissions = null' '.permissions.deny = null' '.sandbox.filesystem = null' '.sandbox.filesystem.denyWrite = null' '.permissions.allow = null'; do
+    mkdir -p "$PARENT/src/home"; ln -sfn "$REPO_ROOT/scripts" "$PARENT/src/scripts"
+    cp "$REPO_ROOT/home/settings.machine.example.json" "$PARENT/src/home/"
+    jq "$change" "$REPO_ROOT/home/settings.base.json" > "$PARENT/src/home/settings.base.json"
+    in_installer 'SRC_DIR="${args[0]}"; store_settings_problems <"$SRC_DIR/home/settings.base.json"; echo ==; render_settings | store_settings_problems' "$PARENT/src"
+    case "$change" in
+      *allow*) [ "$(grep -c 'permissions.allow is null' <<<"$output")" -eq 2 ] ;;
+      *) [ "$output" = == ] ;;
+    esac || { echo "$change: $output" >&2; return 1; }
+  done
+}
+
+# hardening (supporting, proves no scenario): an edit rule that cannot be judged is not passed over
+@test "hardening (supporting, proves no scenario): an Edit allow rule with a .., a variable or a shape that is no rule is named, and one that stays in the project is not" {
+  local rule
+  local -a named=('Edit(../**)' 'Edit(./../../**)' 'Edit(src/../../**)' 'Edit($HOME/**)' 'Edit(${HOME}/**)' 'Edit(//x/../**)' 'Edit(/../.claude-harness/**)'
+    'Write(..)' 'Edit(\.\./**)' 'Edit(~/**) ' ' Edit(~/**)' 'Edit( ~/** )' 'Edit(~/**' 'Edit ~/**' 'edit(~/**)' 'Edit(~/x) Edit(~/**)' $'Edit(~/x\n)' 'NotebookEdit($X)')
+  local -a passed=('Edit(./**)' 'Edit(src/**)' 'Edit(**)' 'Edit(*.md)' 'Edit(./.config/x)' 'Edit(/plans/**)' 'Edit(//opt/x/**)' 'Editor(../x)' 'Bash(cat ../x)' 'Read(../**)')
+  for rule in "${named[@]}"; do
+    jq --arg r "$rule" '.permissions.allow += [$r]' "$REPO_ROOT/home/settings.base.json" > "$PARENT/case.json"
+    in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/case.json"
+    grep -qF "permissions.allow holds $(jq -cn --arg r "$rule" '$r'), an edit rule whose reach cannot be told" <<<"$output" || { echo "$rule: $output" >&2; return 1; }
+  done
+  jq '.permissions.allow += $ARGS.positional' "$REPO_ROOT/home/settings.base.json" --args "${passed[@]}" > "$PARENT/case.json"
+  in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/case.json"
+  [ "$status" -eq 0 ] && [ -z "$output" ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): no judgment on part of the list
+@test "hardening (supporting, proves no scenario): when the guarded paths cannot all be named, a write grant is refused for that, and the session's own directories are not" {
+  in_installer 'phys_path() { return 1; }; for a in "${args[@]}"; do grant_reaches_store "$a" || echo "apart $a"; done' \
+    '~/.claude/hooks' /opt/x '${PROJECT_DIR}'
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(grep -c 'could not all be named, so whether it opens one cannot be told$' <<<"$output")" -eq 2 ] \
+    && [ "$(tail -n 1 <<<"$output")" = 'apart ${PROJECT_DIR}' ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): no skill is projected that the deny rules do not name
+@test "hardening (supporting, proves no scenario): a release with a skill whose name no deny rule can hold is refused before the switch, by that name" {
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  g -C "$WS" checkout -q -B named "$REL_B"
+  local name
+  for name in _shared 'my skill'; do
+    mkdir -p "$WS/home/skills/$name"
+    printf -- '---\nname: x\ndescription: fixture\n---\n' > "$WS/home/skills/$name/SKILL.md"
+  done
+  mkrelease "$WS" v9.0.3; publish "$WS" v9.0.3
+  rollout v9.0.3; [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  for name in _shared 'my\ skill'; do
+    findings | grep -F "home/skills/$name has a name" | grep -qF "a name the settings' deny rules cannot hold" || { echo "$name: $output" >&2; return 1; }
+  done
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
 # hardening (supporting, proves no scenario): the refusal comes before the switch, and says what to do
-@test "hardening (supporting, proves no scenario): a release whose settings open the store is refused before anything is switched, by the setting's name" {
+@test "hardening (supporting, proves no scenario): a release whose settings open the store is refused before anything is switched, by the setting's name and with what to do" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   cp "$CLAUDE_DIR/settings.json" "$PARENT/before.json"
   # harmless as spelled; on this machine it leads into the store
   ln -s "$STORE" "$PARENT/elsewhere"
   g -C "$WS" checkout -q -B weaker "$REL_B"
-  jq --arg p "$PARENT/elsewhere/releases" '.sandbox.filesystem.allowWrite += [$p]' "$WS/home/settings.base.json" > "$PARENT/base"
+  jq --arg p "$PARENT/elsewhere/releases" '.sandbox.filesystem.allowWrite += [$p, "~/.claude"]' "$WS/home/settings.base.json" > "$PARENT/base"
   cp "$PARENT/base" "$WS/home/settings.base.json"
   mkrelease "$WS" v9.0.3; publish "$WS" v9.0.3
   local args
@@ -615,6 +664,9 @@ in_installer() {
     operator $args v9.0.3
     [ "$status" -ne 0 ] || { echo "$args: accepted" >&2; return 1; }
     findings | grep -F 'the settings release v9.0.3 renders' | grep -F "sandbox.filesystem.allowWrite opens $PARENT/elsewhere/releases" \
+      | grep -F "only through the link $PARENT/elsewhere on this machine; remove that link. The release needs no change" \
+      | grep -vqF 'Take it out' || { echo "$args: $output" >&2; return 1; }
+    findings | grep -F 'sandbox.filesystem.allowWrite opens ~/.claude for writing' \
       | grep -qF "Take it out of the release's home/settings.base.json" || { echo "$args: $output" >&2; return 1; }
     [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
     [ ! -e "$STORE/releases/v9.0.3" ]
@@ -655,7 +707,10 @@ exposed_section() {
   local f row change want
   for row in 'home/settings.base.json|.sandbox.enabled = false|sandbox.enabled is false' \
              'settings.json|.sandbox.excludedCommands = ["bash"]|sandbox.excludedCommands is ["bash"]' \
-             'settings.example.json|.sandbox.filesystem.allowWrite += ["/Users/some.one/.claude/hooks"]|sandbox.filesystem.allowWrite opens /Users/some.one/.claude/hooks'; do
+             'settings.example.json|.sandbox.filesystem.allowWrite += ["/Users/some.one/.claude/hooks"]|sandbox.filesystem.allowWrite opens /Users/some.one/.claude/hooks' \
+             'home/settings.base.json|.sandbox.filesystem.allowWrite += ["/Users/some.one/.claude-harness/current/home/hooks"]|sandbox.filesystem.allowWrite opens /Users/some.one/.claude-harness/current/home/hooks' \
+             'settings.json|.permissions.allow += ["Edit(//home/some one/.claude/skills/drain/**)"]|permissions.allow opens /home/some one/.claude/skills/drain/**' \
+             'settings.json|.sandbox.filesystem.allowWrite += ["/root/.claude/hooks"]|sandbox.filesystem.allowWrite opens /root/.claude/hooks'; do
     f="${row%%|*}" want="${row##*|}" change="${row#*|}"; change="${change%|*}"
     jq "$change" "$REPO_ROOT/$f" > "$WS/$f"
     exposed_section "$WS"
@@ -691,7 +746,7 @@ exposed_section() {
   export CLAUDE_HARNESS_STORE="$PARENT/my disk/the store"
   CLAUDE_DIR="$HOME/.claude" STORE="$CLAUDE_HARNESS_STORE"
   rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  local s="$CLAUDE_DIR/settings.json" only left
+  local s="$CLAUDE_DIR/settings.json" left
   local -a paths=()
   local at
   for at in "$PARENT/my disk/the store" "$PARENT/real disk/the store"; do
@@ -700,12 +755,10 @@ exposed_section() {
   for at in "$PARENT/my home/.claude" "$PARENT/real home/.claude"; do
     paths+=("$at/hooks" "$at/CLAUDE.md" "$at/skills/drain" "$at/forge" "$at/settings.json")
   done
-  jq '.permissions.deny = []' "$s" > "$PARENT/sandbox-only.json"
-  left="$(printf '%s\n' "${paths[@]}" | undenied "$PARENT/sandbox-only.json")"
+  left="$(printf '%s\n' "${paths[@]}" | undenied "$s" commands)"
   [ -z "$left" ] || { { echo "denyWrite does not name:"; echo "$left"; } >&2; return 1; }
   # the edit rules name ~/.claude by ~, the store both ways
-  jq 'del(.sandbox.filesystem.denyWrite)' "$s" > "$PARENT/edit-only.json"
-  left="$(printf '%s\n' "${paths[@]}" | grep -vF "$PARENT/real home/" | undenied "$PARENT/edit-only.json")"
+  left="$(printf '%s\n' "${paths[@]}" | grep -vF "$PARENT/real home/" | undenied "$s" edits)"
   [ -z "$left" ] || { { echo "no Edit rule names:"; echo "$left"; } >&2; return 1; }
   check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
 }
@@ -778,15 +831,34 @@ exposed_section() {
 # hardening (supporting, proves no scenario): a value of the wrong shape is named, never passed and never a jq error
 @test "hardening (supporting, proves no scenario): null, a number or a nested list where a list or an object belongs is a named refusal" {
   local row change want
-  for row in '.sandbox = null|sandbox is not set' '.sandbox = 5|sandbox is not an object' '.sandbox = [[]]|sandbox is not an object' \
-             '.sandbox.enabled = null|sandbox.enabled is null' '.sandbox.network = 5|sandbox.network is not an object' \
-             '.sandbox.filesystem.allowWrite = 5|sandbox.filesystem.allowWrite is not a list' \
+  for row in '.sandbox = null|sandbox is not set' '.sandbox = 5|sandbox is 5, not an object' '.sandbox = [[]]|sandbox is [[]], not an object' \
+             '.sandbox.enabled = null|sandbox.enabled is null' '.sandbox.network = 5|sandbox.network is 5, not an object' \
+             '.sandbox.network = null|sandbox.network is null, not an object' \
+             '.sandbox.filesystem.allowWrite = 5|sandbox.filesystem.allowWrite is 5, not a list of strings' \
              '.sandbox.filesystem.allowWrite = [null]|sandbox.filesystem.allowWrite holds null' \
              '.sandbox.filesystem.allowWrite = [["~"]]|sandbox.filesystem.allowWrite holds ["~"]' \
              '.sandbox.filesystem.allowWrite = [""]|sandbox.filesystem.allowWrite holds ""' \
              '.sandbox.filesystem.allowWrite = ["/opt/a\nb"]|with a control character in it' \
-             '.permissions.additionalDirectories = 5|permissions.additionalDirectories is not a list' \
-             '.permissions.additionalDirectories = [["/x"]]|permissions.additionalDirectories holds ["/x"]'; do
+             '.permissions.additionalDirectories = 5|permissions.additionalDirectories is 5, not a list of strings' \
+             '.permissions.additionalDirectories = [["/x"]]|permissions.additionalDirectories holds ["/x"]' \
+             '.sandbox.network.allowedDomains = 5|sandbox.network.allowedDomains is 5, not a list of strings' \
+             '.sandbox.network.deniedDomains = [7]|sandbox.network.deniedDomains holds 7, which is not a string' \
+             '.sandbox.network.allowManagedDomainsOnly = "no"|sandbox.network.allowManagedDomainsOnly is "no", not true or false' \
+             '.sandbox.filesystem.denyRead = 5|sandbox.filesystem.denyRead is 5, not a list of strings' \
+             '.sandbox.filesystem.allowRead = null|sandbox.filesystem.allowRead is null, not a list of strings' \
+             '.sandbox.filesystem.denyWrite = [{}]|sandbox.filesystem.denyWrite holds {}, which is not a string' \
+             '.sandbox.filesystem.allowManagedReadPathsOnly = 1|sandbox.filesystem.allowManagedReadPathsOnly is 1, not true or false' \
+             '.sandbox.failIfUnavailable = "yes"|sandbox.failIfUnavailable is "yes", not true or false' \
+             '.sandbox.autoAllowBashIfSandboxed = null|sandbox.autoAllowBashIfSandboxed is null, not true or false' \
+             '.sandbox.excludedCommands = null|sandbox.excludedCommands is null' \
+             '.permissions = 5|permissions is 5, not an object' '.permissions = []|permissions is [], not an object' \
+             '.permissions.allow = "Edit(~/**)"|permissions.allow is "Edit(~/**)", not a list of strings' \
+             '.permissions.allow = null|permissions.allow is null, not a list of strings' \
+             '.permissions.allow = [["Edit(~/**)"]]|permissions.allow holds ["Edit(~/**)"], which is not a string' \
+             '.permissions.ask = 5|permissions.ask is 5, not a list of strings' \
+             '.permissions.deny = {}|permissions.deny is {}, not a list of strings' \
+             '.permissions.defaultMode = 7|permissions.defaultMode is 7, not a string' \
+             '.hooks = "x"|hooks is "x", not an object' '.hooks = null|hooks is null, not an object'; do
     change="${row%|*}" want="${row##*|}"
     jq "$change" "$REPO_ROOT/home/settings.base.json" > "$PARENT/case.json"
     in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/case.json"

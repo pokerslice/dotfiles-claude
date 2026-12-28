@@ -769,7 +769,16 @@ skills_source_offered() {
   return 0
 }
 
-# skills_source_admitted <name> — may home/skills/<name> be projected? A real
+# skill_name_deniable <name> — is it a name the settings' deny rules can hold as it
+# is? The one rule for which skills are projected (skills_source_admitted) and which
+# are named in the deny rules (installed_entries), so none is only the first (SR-86).
+skill_name_deniable() {
+  local LC_ALL=C
+  [[ "$1" =~ $SKILLS_NAME_ERE ]]
+}
+
+# skills_source_admitted <name> — may home/skills/<name> be projected? Not under a
+# name no deny rule can hold (skill_name_deniable), at any rung. A real
 # directory with no symlink in it is first-party: yes. An entry offered for
 # projection (skills_source_offered): yes when allowlisted — with a note
 # naming what it is and, for a symlink, where it resolves now, because the
@@ -777,6 +786,10 @@ skills_source_offered() {
 # refused at fail severity.
 skills_source_admitted() {
   local name="$1" why src="$SRC_DIR/$SKILLS_SRC_REL/$1" to
+  if ! skill_name_deniable "$name"; then
+    bad "$SRC_DIR/$SKILLS_SRC_REL/$(skills_show "$name") has a name the settings' deny rules cannot hold (letters, digits, '.', '_' and '-', the first a letter or digit, at most 128) — it is not projected, since a session could replace its link; rename the skill"
+    return 1
+  fi
   why="$(skills_source_offered "$name")" || return 0
   if skills_is_allowed "$name"; then
     if [ -L "$src" ]; then
@@ -3688,7 +3701,7 @@ installed_entries() {
   for entry in "$SRC_DIR/$SKILLS_SRC_REL"/*; do
     [ -L "$entry" ] || [ -d "$entry" ] || continue
     name="${entry##*/}"
-    printf '%s' "$name" | grep -Eq "$SKILLS_NAME_ERE" || continue
+    skill_name_deniable "$name" || continue
     printf 'd|%s/%s\n' "$SKILLS_LINK_REL" "$name"
   done
   printf 'f|settings.json\n'
@@ -3706,17 +3719,18 @@ installed_entries() {
 # leads to): https://code.claude.com/docs/en/permissions
 store_deny_rules() {
   local -a r=()
-  local kind rel
+  local kind rel entries
   if [ -z "$STORE" ]; then
     printf '[]'
     return 0
   fi
+  entries="$(installed_entries)" || return 1
   r+=('Edit(~/.claude-harness)' 'Edit(~/.claude-harness/**)' "Edit(/$STORE)" "Edit(/$STORE/**)")
   [ -z "$STORE_PHYS" ] || [ "$STORE_PHYS" = "$STORE" ] || r+=("Edit(/$STORE_PHYS)" "Edit(/$STORE_PHYS/**)")
   while IFS='|' read -r kind rel; do
     r+=("Edit(~/.claude/$rel)")
     [ "$kind" = f ] || r+=("Edit(~/.claude/$rel/**)")
-  done < <(installed_entries)
+  done < <(printf '%s\n' "$entries")
   jq -cn '$ARGS.positional' --args "${r[@]}"
 }
 
@@ -3724,17 +3738,17 @@ store_deny_rules() {
 # path per line, as named and, where that differs, physically. ~/.claude's own
 # place is taken from the home directory, never through ~/.claude: that may still
 # be a symlink when a first rollout renders, and is none when --check does.
-# Nothing when no store is resolved.
+# Nothing when no store is resolved; 1 when the list cannot be made whole.
 guarded_paths() {
-  local kind rel phys
+  local kind rel phys entries
   [ -n "$STORE" ] || return 0
+  phys="$(phys_path "$HOME")/.claude" && entries="$(installed_entries)" || return 1
   printf '%s\n' "$STORE"
   [ -z "$STORE_PHYS" ] || [ "$STORE_PHYS" = "$STORE" ] || printf '%s\n' "$STORE_PHYS"
-  phys="$(phys_path "$HOME")/.claude" || return 1
   while IFS='|' read -r kind rel; do
     printf '%s\n' "$CLAUDE_DIR/$rel"
     [ "$phys" = "$CLAUDE_DIR" ] || printf '%s\n' "$phys/$rel"
-  done < <(installed_entries)
+  done < <(printf '%s\n' "$entries")
 }
 
 # store_deny_writes — guarded_paths as sandbox.filesystem.denyWrite entries, a
@@ -3754,67 +3768,86 @@ store_deny_writes() { guarded_paths | jq -Rcn '[inputs]'; }
 # STORE_SETTINGS_JQ reads one settings document and prints "S<tab>setting<tab>what
 # is wrong" for each setting that is wrong by its value, and "W<tab>setting<tab>
 # path" for each path the settings open for writing, which grant_reaches_store
-# judges. The table is closed: of `sandbox` it names what is known to leave the
-# store protected, any value or the listed ones. Everything else is refused, so a
-# key that Claude Code gains later is judged by a person before it ships.
+# judges. The table gives each key the values it may have, or its type: Claude Code
+# may skip a settings file with a value of another type, the deny rules in it
+# included. null has the wrong type too, but where render_settings puts a list or an
+# object in its place. Of `sandbox` the table is closed: it names what is known to
+# leave the store protected, and everything else is refused, so a key that Claude Code
+# gains later is judged by a person before it ships.
 # allowUnsandboxedCommands: true is the platform's default and so the documented
 # limit; a release that writes it down can only mean to keep it, and is refused.
-# An Edit allow rule is taken as a write grant too: Claude Code may add its path
-# to the sandbox's list (docs/security.md, Sandboxing).
+# An Edit allow rule is taken as a write grant too: Claude Code adds its path to the
+# sandbox's list (docs/security.md, Sandboxing). One that is relative without a ".."
+# is accepted, as the shipped Edit(./**) is: the edit tools read it from the directory
+# the session was started in.
 # shellcheck disable=SC2016  # jq source, not shell
 STORE_SETTINGS_JQ='
 def wrong($k; $w): "S\t\($k)\t\($w)";
 def shown: tojson | if length > 200 then .[0:200] + "..." else . end;
-def grants($k; $l):
-  if $l == null then empty
-  elif ($l | type) != "array" then wrong($k; "is not a list")
-  else $l[]
-    | if type != "string" or . == "" then wrong($k; "holds \(shown), which is not a path")
-      elif test("[[:cntrl:]]") then wrong($k; "holds \(shown): with a control character in it, where it leads cannot be told")
-      else "W\t\($k)\t\(.)" end
-  end;
+def typed($k; $t):
+  if $t == "strings" and type == "array" then
+    .[] | if type == "string" then empty else wrong($k; "holds \(shown), which is not a string") end
+  elif type == $t then empty
+  elif . == null and any("permissions", "permissions.deny", "sandbox.filesystem", "sandbox.filesystem.denyWrite"; . == $k)
+  then empty
+  else wrong($k; "is \(shown), not " + {"strings": "a list of strings", "object": "an object",
+                                       "string": "a string", "boolean": "true or false"}[$t]) end;
+def grants($k):
+  arrays | .[] | strings
+  | if . == "" then wrong($k; "holds \(shown), which is not a path")
+    elif test("[[:cntrl:]]") then wrong($k; "holds \(shown): with a control character in it, where it leads cannot be told")
+    else "W\t\($k)\t\(.)" end;
 { "sandbox": {
-    "enabled": [true], "excludedCommands": [null, []], "allowUnsandboxedCommands": [null, false],
-    "enableWeakerNestedSandbox": [null, false], "autoAllowBashIfSandboxed": "any",
-    "failIfUnavailable": "any", "filesystem": "any", "network": "any" },
+    "enabled": [true], "excludedCommands": [[]], "allowUnsandboxedCommands": [false],
+    "enableWeakerNestedSandbox": [false], "autoAllowBashIfSandboxed": "boolean",
+    "failIfUnavailable": "boolean", "filesystem": "object", "network": "object" },
   "sandbox.filesystem": {
-    "allowWrite": "any", "denyWrite": "any", "allowRead": "any", "denyRead": "any",
-    "allowManagedReadPathsOnly": "any" },
+    "allowWrite": "strings", "denyWrite": "strings", "allowRead": "strings", "denyRead": "strings",
+    "allowManagedReadPathsOnly": "boolean" },
   "sandbox.network": {
-    "allowedDomains": "any", "deniedDomains": "any", "allowManagedDomainsOnly": "any",
-    "allowUnixSockets": [null, []], "allowAllUnixSockets": [null, false],
-    "allowLocalBinding": [null, false] } } as $known
+    "allowedDomains": "strings", "deniedDomains": "strings", "allowManagedDomainsOnly": "boolean",
+    "allowUnixSockets": [[]], "allowAllUnixSockets": [false], "allowLocalBinding": [false] },
+  "permissions": {
+    "allow": "strings", "deny": "strings", "ask": "strings", "additionalDirectories": "strings",
+    "defaultMode": "string" } } as $known
 | { "sandbox.enabled": "so commands do not run in the sandbox",
     "sandbox.excludedCommands": "and what it names runs outside the sandbox",
     "sandbox.allowUnsandboxedCommands": "which lets a command leave the sandbox"
   } as $why
+| "not known to leave the release store out of a session'"'"'s reach" as $unknown
 | [inputs]
 | if length == 1 and (.[0] | type) == "object" then .[0] else error("not one JSON object") end
-| (("sandbox", "sandbox.filesystem", "sandbox.network") as $at
-   | (try getpath($at / ".") catch null) as $o
-   | if $o == null then
-       if $at == "sandbox" then wrong($at; "is not set, so commands do not run in the sandbox") else empty end
-     elif ($o | type) != "object" then wrong($at; "is not an object")
-     else
-       (if $at == "sandbox" and ($o | has("enabled") | not)
-        then wrong("sandbox.enabled"; "is not set, so commands do not run in the sandbox") else empty end),
-       ($o | to_entries[] | . as $e | $known[$at][$e.key] as $ok | "\($at).\($e.key)" as $k
-        | if $ok == null then
-            wrong(if $e.key | test("^[A-Za-z0-9_]+$") then $k else "\($at).\($e.key | shown)" end;
-                  "is a setting not known to leave the release store out of a session'"'"'s reach")
-          elif $ok == "any" or any($ok[]; . == $e.value) then empty
-          else wrong($k; "is \($e.value | shown), \($why[$k] // "which is not known to leave the release store out of a session'"'"'s reach")") end)
-     end),
-  grants("sandbox.filesystem.allowWrite"; try .sandbox.filesystem.allowWrite catch null),
-  grants("permissions.additionalDirectories"; try .permissions.additionalDirectories catch null),
-  grants("permissions.allow";
-    [ (try .permissions.allow[] catch empty) | strings
-      | capture("^(Edit|Write|MultiEdit|NotebookEdit)(\\((?<p>.*)\\))?$") | .p
-      | if . == null or . == "" or . == "*" then "/"
-        elif startswith("//") then .[1:]
-        elif startswith("/") then "~/.claude" + .
-        elif startswith("~") then .
-        else empty end ])
+| (if .sandbox == null then wrong("sandbox"; "is not set, so commands do not run in the sandbox")
+   else .sandbox | typed("sandbox"; "object") end),
+  (.sandbox | objects | select(has("enabled") | not)
+   | wrong("sandbox.enabled"; "is not set, so commands do not run in the sandbox")),
+  (("permissions", "hooks") as $k | select(has($k)) | .[$k] | typed($k; "object")),
+  (($known | keys[]) as $at
+   | (try getpath($at / ".") catch null) | objects | to_entries[]
+   | . as $e | $known[$at][$e.key] as $ok | "\($at).\($e.key)" as $k
+   | if $ok == null then
+       if $at == "permissions" then empty
+       else wrong(if $e.key | test("^[A-Za-z0-9_]+$") then $k else "\($at).\($e.key | shown)" end;
+                  "is a setting \($unknown); a release that needs it adds it to STORE_SETTINGS_JQ in its scripts/install.sh in the same change") end
+     elif ($ok | type) == "string" then $e.value | typed($k; $ok)
+     elif any($ok[]; . == $e.value) then empty
+     else wrong($k; "is \($e.value | shown), \($why[$k] // "which is \($unknown)")") end),
+  (try .sandbox.filesystem.allowWrite catch null | grants("sandbox.filesystem.allowWrite")),
+  (try .permissions.additionalDirectories catch null | grants("permissions.additionalDirectories")),
+  ([ (try .permissions.allow catch null) | arrays | .[] | strings
+     | select(test("^\\s*(Edit|Write|MultiEdit|NotebookEdit)\\b"; "i"))
+     | . as $rule
+     | [capture("\\A(Edit|Write|MultiEdit|NotebookEdit)(\\((?<p>[^()]*)\\))?\\z") | .p // ""]
+     | if length == 0 or (.[0] | test("[.][.]|[$\\\\]|[[:cntrl:]]|^\\s|\\s$")) then {$rule}
+       else .[0]
+         | if . == "" or . == "*" then "/"
+           elif startswith("//") then .[1:]
+           elif startswith("/") then "~/.claude" + .
+           elif startswith("~") then .
+           else empty end end ]
+   | (map(strings) | grants("permissions.allow")),
+     (.[] | objects | .rule
+      | wrong("permissions.allow"; "holds \(shown), an edit rule whose reach cannot be told; name its path plainly, without \"..\", a variable, a backslash or an outer blank")))
 '
 
 # store_settings_problems — one line per setting of the settings document on stdin
@@ -3834,20 +3867,45 @@ store_settings_problems() {
   done < <(printf '%s\n' "$rows")
 }
 
+# fold_path — the paths on stdin as path_reaches compares them: without letter case
+# and repeated slashes, and without a leading /System/Volumes/Data, the volume whose
+# content macOS shows at / as well.
+fold_path() {
+  LC_ALL=C tr -s / | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's#^/system/volumes/data(/|$)#/#'
+}
+
+# path_reaches <absolute path> — for grant_reaches_store, whose guarded and folded
+# lists it reads: print how the path, taken as text, meets a guarded one, or return 1.
+path_reaches() {
+  local a i
+  a="$(printf '%s\n' "$1" | fold_path)"
+  case "${a%/}" in
+    ''|/system|/system/volumes) echo 'that is the whole file system, the release store in it'; return 0 ;;
+  esac
+  for i in "${!folded[@]}"; do
+    case "${folded[$i]}/" in "$a"/*) echo "${guarded[$i]} lies in it"; return 0 ;; esac
+    case "$a/" in "${folded[$i]}"/*) echo "it lies in ${guarded[$i]}"; return 0 ;; esac
+  done
+  return 1
+}
+
 # grant_reaches_store <path of a write grant> — print why the grant would open the
 # release store, or an installed entry of ~/.claude, and return 0; 1 when it does
-# not. It does when it is one of guarded_paths, lies below one or holds one. The
-# spelling does not decide: ~, $HOME, a trailing slash or /**, a repeated slash and
-# a "." are read as what they mean, a path that starts with none of them from
-# ~/.claude, as Claude Code reads one in the user's settings. Then the path is
-# compared as named and physically, letter case ignored, and by asking the file
-# system whether two paths are the same directory (a symlink on the way, another
-# mount of the volume). What is left that a person must resolve (a "..", another
-# pattern or variable) is refused, not guessed. The two variables of the shipped
-# settings are the session's own directories.
+# not. It does when it is one of guarded_paths, lies below one or holds one. ~, $HOME,
+# a trailing slash or /**, a repeated slash and a "." are read as what they mean, a
+# path that starts with none of them from ~/.claude, as Claude Code reads one in the
+# user's settings. The path is compared as named (path_reaches), then with each link
+# on the way to it followed, also one whose target does not exist yet, and last by
+# asking the file system whether two paths are the same directory (another mount of
+# the volume). A reason that rests on a link of this machine ends in "remove that
+# link" (settings_stage reads that). What a person must resolve (a "..", another
+# pattern or variable) is refused, not guessed, and so is every grant when
+# guarded_paths cannot name them all. The two variables of the shipped settings are
+# the session's own directories. Not seen: a link to nothing that leads there by way
+# of a git checkout (link_leads_to stops in one), until its target exists.
 # shellcheck disable=SC2016,SC2088  # variables and ~ as they are spelled in the settings
 grant_reaches_store() {
-  local g="$1" sl=/ at a p q i
+  local g="$1" sl=/ p q list why rest to
   local -a guarded=() folded=()
   case "/$g/" in */../*) echo 'where a path with ".." leads cannot be told; name it plainly'; return 0 ;; esac
   case "$g" in '${PROJECT_DIR}'|'${PROJECT_DIR}'/*|'${TMPDIR}'|'${TMPDIR}'/*) return 1 ;; esac
@@ -3877,29 +3935,34 @@ grant_reaches_store() {
       *) break ;;
     esac
   done
-  [ -n "$g" ] && [ "$g" != / ] || { echo 'that is the whole file system, the release store in it'; return 0; }
+  list="$(guarded_paths)" \
+    || { echo 'the paths of the installed release could not all be named, so whether it opens one cannot be told'; return 0; }
+  while IFS= read -r q; do [ -z "$q" ] || guarded+=("$q"); done < <(printf '%s\n' "$list" "$HOME/.claude-harness")
+  while IFS= read -r q; do folded+=("$q"); done < <(printf '%s\n' "${guarded[@]}" | fold_path)
 
-  while IFS= read -r q; do guarded+=("$q"); done < <(guarded_paths; printf '%s\n' "$HOME/.claude-harness")
-  while IFS= read -r q; do folded+=("$q"); done \
-    < <(printf '%s\n' "${guarded[@]}" | LC_ALL=C tr -s / | LC_ALL=C tr '[:upper:]' '[:lower:]')
-  for at in "$g" "$(phys_path "$g")" "$([ ! -e "$g" ] || phys_of "$g")"; do
-    [ -n "$at" ] || continue
-    a="$(printf '%s' "$at" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-    for i in "${!folded[@]}"; do
-      q="${folded[$i]}"
-      case "$q/" in "$a"/*) echo "${guarded[$i]} lies in it"; return 0 ;; esac
-      case "$a/" in "$q"/*) echo "it lies in ${guarded[$i]}"; return 0 ;; esac
-    done
+  if path_reaches "$g"; then return 0; fi
+  p='' rest="$g"
+  while [ -n "$rest" ]; do
+    rest="${rest#/}" q="${rest%%/*}"
+    p="$p/$q" rest="${rest#"$q"}"
+    [ -L "$p" ] || continue
+    to="$([ ! -e "$p" ] || phys_of "$p")" || to=''
+    [ -n "$to" ] || to="$(link_leads_to "$p")" || continue
+    if why="$(path_reaches "${to%/}$rest")"; then
+      echo "$why, but only through the link $p on this machine; remove that link"
+      return 0
+    fi
   done
+  [ ! "$g" -ef / ] || { echo 'that is the whole file system under another name, the release store in it'; return 0; }
   for q in "${guarded[@]}"; do
     p="$g"
     while [ -n "$p" ]; do
-      [ ! "$p" -ef "$q" ] || { echo "it lies in $q"; return 0; }
+      [ ! "$p" -ef "$q" ] || { echo "it lies in $q, under another name"; return 0; }
       p="${p%/*}"
     done
     p="$q"
     while [ -n "$p" ]; do
-      [ ! "$p" -ef "$g" ] || { echo "$q lies in it"; return 0; }
+      [ ! "$p" -ef "$g" ] || { echo "$q lies in it, under another name"; return 0; }
       p="${p%/*}"
     done
   done
@@ -3951,7 +4014,7 @@ PREFLIGHT_WRITES=0
 settings_stage() {
   say "== Settings =="
   warn_rejected_machine_keys
-  local rendered line
+  local rendered line fix
   SETTINGS_RENDERED=''
   [ -z "$SETTINGS_STAGED" ] || rm -f "$SETTINGS_STAGED"
   SETTINGS_STAGED=''
@@ -3965,7 +4028,10 @@ settings_stage() {
   SETTINGS_RENDERED="$rendered"
   # A release is not put into effect with its own protection taken away (AB#1039).
   while IFS= read -r line; do
-    [ -z "$line" ] || bad "the settings ${SRC_LABEL:-this release} renders would open the release store to a session's commands: $(show_text "$line"). Take it out of the release's $SETTINGS_BASE_REL and publish that as a new release; nothing was put into effect"
+    [ -n "$line" ] || continue
+    fix="Take it out of the release's $SETTINGS_BASE_REL and publish that as a new release"
+    case "$line" in *'on this machine; remove that link') fix='The release needs no change' ;; esac
+    bad "the settings ${SRC_LABEL:-this release} renders would take away what keeps a session out of the release store: $(show_text "$line"). $fix; nothing was put into effect"
   done < <(printf '%s\n' "$rendered" | store_settings_problems)
   if [ "$PREFLIGHT_WRITES" -eq 1 ] && [ -d "$CLAUDE_DIR" ] && [ ! -L "$CLAUDE_DIR" ]; then
     SETTINGS_STAGED="$CLAUDE_DIR/.settings.json.new.$$"
@@ -4551,7 +4617,7 @@ check_rendered_policy() {
       ok "$out keeps the sandbox from writing the release store and its ~/.claude aliases"
     fi
     while IFS= read -r line; do
-      [ -z "$line" ] || bad "$out opens the release store to a session's commands: $(show_text "$line")"
+      [ -z "$line" ] || bad "$out takes away what keeps a session out of the release store: $(show_text "$line")"
     done < <(store_settings_problems <"$out")
   fi
 }
@@ -4680,7 +4746,8 @@ mtime() {
 perms() {
   local out
   out="$(stat -c '%a' "$1" 2>/dev/null)" && { printf '%s\n' "$out"; return; }
-  stat -f '%Lp' "$1"
+  # %Lp alone leaves out the set-id and sticky bits, which GNU's %a prints
+  out="$(stat -f '%Mp%Lp' "$1")" && printf '%o\n' "$((8#$out))"
 }
 
 # ── Step F: git hooks (secret-scan pre-commit, AB#523) ───────────────────────
