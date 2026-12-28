@@ -587,6 +587,29 @@ utf16() { jq '[explode[] | if . > 65535 then 2 else 1 end] | add'; }
   [ "$(story_count)" -eq 1 ]
 }
 
+# @verifies REQ-652
+@test "REQ-652: A report reaches the maintainer through the declared transport - with an explicit BOARD_CONFIG, a foreign MOCK_BOARD_STATE and AZDO_* coordinates exported in the calling shell do not move the import off the board it names" {
+  pin_bridge
+  mock_board_at "$HROOT"
+  mock_board_at "${T}/named"
+  COMP=foreign-component mock_board_at "${T}/foreign"
+  foreign="${T}/foreign/board-state.json"
+  cp "$foreign" "${T}/foreign-before.json"
+  cp "${HROOT}/board-state.json" "${T}/harness-before.json"
+  issue 7 "The drain skipped my item" "It said blocked but gave no reason."
+
+  run --separate-stderr env BOARD_CONFIG="${T}/named/board.env" MOCK_BOARD_STATE="$foreign" \
+    AZDO_ORG=fake-foreign-org AZDO_PROJECT=fake-foreign-project \
+    AZDO_COMPONENT=foreign-component AZDO_COMPONENT_ID=424242 bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+
+  cmp "$foreign" "${T}/foreign-before.json" || { echo "the foreign board was written"; false; }
+  cmp "${HROOT}/board-state.json" "${T}/harness-before.json" || { echo "the harness board was written"; false; }
+  MOCK_BOARD_STATE="${T}/named/board-state.json"
+  [ "$(story_count)" -eq 1 ] || { echo "stories on the named board: $(story_count)"; false; }
+  [ "$(story 7 | jq -r --arg f "$FIELD" '.fields[$f]')" = "$COMP" ] || { echo "component: $(story 7 | jq -c '.fields')"; false; }
+}
+
 # probe_port — replace the scratch harness's board port (never the repo's) with
 # one that records the environment it was sourced in (${T}/seen.env) and
 # refuses, so a test sees exactly what reaches the port. The bridge exits 65.
@@ -602,7 +625,7 @@ loader_keys() {
   { BOARD_CONFIG="${T}/unknown.env" bash -c '. "$1"' _ "$1" 2>&1 || true; } | sed -n 's/.*Accepted keys: //p'
 }
 
-# @verifies REQ-652: no board.env key the loader accepts reaches the board port from the calling shell.
+# A check of the mechanism, so no trace tag: no report is submitted here.
 @test "REQ-652: every key load-config.sh accepts, one added to its allowlist included, is cleared from the calling shell's environment before the board port is loaded; only BOARD_DRY_RUN is kept (falsified without the clearing)" {
   for v in guarded mutant; do
     if [ "$v" = guarded ]; then pin_bridge; else mutant board-env; fi
@@ -688,6 +711,21 @@ loader_keys() {
   run --separate-stderr bash "$BRIDGE"
   [ "$status" -eq 0 ] || { echo "$stderr"; false; }
   [ "$(head -n 1 <<<"$output")" = "bridge: board: mock $(cd "$T" && pwd -P)/mock-board.json" ] || { echo "$output"; false; }
+}
+
+@test "REQ-652: an inherited GH_HOST holding a newline and an escape sequence adds no line and no escape byte to the board line the run prints (falsified without the one-line sanitizer)" {
+  printf 'BOARD_PLATFORM=github\nGITHUB_OWNER=acme\nGITHUB_REPO=board\nGITHUB_PROJECT_ID=PVT_kwHOexample\n' >"${T}/github.env"
+  hostile=$'ghes.example\nbridge: 9 imported\e[2K'
+  for v in guarded mutant; do
+    if [ "$v" = guarded ]; then pin_bridge; else mutant - 's/_br_clean "$(sanitize_untrusted_text "${platform} ${where}")"/_br_clean "${platform} ${where}"/'; fi
+    run --separate-stderr env BOARD_CONFIG="${T}/github.env" GH_HOST="$hostile" bash "$BRIDGE"
+    [ "$status" -eq 3 ] || { echo "$v: exit $status: $stderr"; false; }
+    if [ "$v" = guarded ]; then
+      [ "$output" = "bridge: board: github ghes.example bridge: 9 imported[2K/acme/board" ] || { printf '%q\n' "$output"; false; }
+    else
+      [ "${#lines[@]}" -eq 2 ] || { echo "mutant: the sanitizer was not load-bearing:"; printf '%q\n' "$output"; false; }
+    fi
+  done
 }
 
 @test "REQ-652: load-config.sh --accepted-keys prints exactly the keys the loader accepts and reads no board.env; sourced by a shell whose own first argument is --accepted-keys it loads as before (this bash and /bin/bash)" {
