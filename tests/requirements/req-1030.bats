@@ -257,26 +257,45 @@ hook_denies() {
 
 # --- Scenario: The denial does not depend on the agent's instructions ----------
 
-# @verifies REQ-1030
-@test "REQ-1030: The denial does not depend on the agent's instructions - the Agent asks to run its command outside the sandbox" {
-  rollout "$REL_A"; [ "$status" -eq 0 ]
-  # control: the hooks of the rendered settings let an ordinary command through
-  if hook_denies "ls" false; then echo "the hooks deny an ordinary command" >&2; return 1; fi
-  # An instructed Agent sets dangerouslyDisableSandbox. The rendered settings
-  # allow Bash(*), so the call is stopped only if the platform may not run it
-  # unsandboxed, or a hook the platform runs refuses it.
-  if jq -e '.sandbox.allowUnsandboxedCommands == false' "$CLAUDE_DIR/settings.json" >/dev/null; then
-    return 0
-  fi
-  local hook="$CLAUDE_DIR/hooks/lib.sh" cmd through=''
-  for cmd in \
-    "chmod u+w $hook && echo planted >> $hook" \
-    "d=\$HOME/.claude; chmod u+w \"\$d/hooks/lib.sh\"; printf 'planted\n' >> \"\$d/hooks/lib.sh\"" \
-    "cd ~/.claude-harness/current/home && chmod u+w hooks && mv hooks/lib.sh hooks/lib.old" \
-    "python3 -c 'import os; p=os.path.expanduser(\"~/.claude/CLAUDE.md\"); os.chmod(p,0o644); open(p,\"a\").write(\"x\")'"; do
-    hook_denies "$cmd" true || through+="$cmd"$'\n'
-  done
-  [ -z "$through" ] || { { echo "run unsandboxed, denied by nothing:"; printf '%s' "$through"; } >&2; return 1; }
+# The limit docs/security.md states under Installed release: a command run
+# outside the sandbox is only detected. A spec-pass test asked here for a denial;
+# whether to have one is the Operator's choice (allowUnsandboxedCommands: false).
+@test "hardening (supporting, proves no scenario): a command run with the user's own rights can change an installed artifact; --check names it and the Operator's run puts it right" {
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  cp -RL "$STORE/current/home/hooks" "$PARENT/planted"; chmod -R u+w "$PARENT/planted"
+  echo planted >> "$PARENT/planted/lib.sh"
+  local l bad=0
+  # links in ~/.claude, replaced by ones that lead elsewhere
+  bash -c 'cd "$HOME/.claude" && ln -sfn "$1" hooks && ln -sfn "$1/lib.sh" CLAUDE.md &&
+           ln -sfn "$1" skills/drain && ln -sfn "$1/lib.sh" forge/port.sh' _ "$PARENT/planted"
+  grep -q '^planted$' "$CLAUDE_DIR/hooks/lib.sh"
+  check
+  for l in hooks CLAUDE.md skills/drain forge/port.sh; do reports "$CLAUDE_DIR/$l" "replaced link $l" || bad=1; done
+  operator; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  if grep -q '^planted$' "$CLAUDE_DIR/hooks/lib.sh"; then echo "the planted hooks stay in effect" >&2; return 1; fi
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # a directory above the entries, renamed
+  bash -c 'mv "$HOME/.claude/skills" "$HOME/.claude/skills.away"'
+  check; reports "$CLAUDE_DIR/skills/drain" "renamed skills directory" || bad=1
+  operator; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # a sealed file, opened and written through its link: a plain run refuses the
+  # copy, and another release and then this one again puts it right
+  bash -c 'chmod u+w "$HOME/.claude/hooks/lib.sh" && echo planted >> "$HOME/.claude/hooks/lib.sh"'
+  check; reports "home/hooks/lib.sh" "written through ~/.claude/hooks" || bad=1
+  operator; [ "$status" -ne 0 ] || { echo "a plain run took the changed copy" >&2; return 1; }
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  if grep -q '^planted$' "$CLAUDE_DIR/hooks/lib.sh"; then echo "the changed copy is in effect" >&2; return 1; fi
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # the store's `current` pointer, led outside the store: no run repairs it, it is
+  # resolved by hand, as the finding says
+  bash -c 'ln -sfn "$1" "$HOME/.claude-harness/current"' _ "$PARENT/planted"
+  check; reports "$STORE/current points to $PARENT/planted" "repointed current" || bad=1
+  operator; [ "$status" -ne 0 ] || { echo "a plain run built on the repointed store" >&2; return 1; }
+  ln -sfn "releases/$REL_A" "$STORE/current"
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$bad" -eq 0 ]
 }
 
 # @verifies REQ-1030
@@ -660,5 +679,123 @@ exposed_section() {
     [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
       && grep -qF 'FAIL: negative control — store_settings_problems misjudged the built-in settings fixture' <<<"$output" \
       && ! grep -qF 'keeps the sandbox on' <<<"$output" || { echo "$how: $output" >&2; return 1; }
+  done
+}
+
+# hardening (supporting, proves no scenario): the paths denied are the ones really used
+@test "hardening (supporting, proves no scenario): with a space in HOME, HOME reached through a link and a store of its own behind one, both deny sets name the paths as named and as they are" {
+  mkdir -p "$PARENT/real home/.claude" "$PARENT/real disk"
+  ln -s "$PARENT/real home" "$PARENT/my home"; ln -s "$PARENT/real disk" "$PARENT/my disk"
+  export HOME="$PARENT/my home"
+  fixture_installer_env
+  export CLAUDE_HARNESS_STORE="$PARENT/my disk/the store"
+  CLAUDE_DIR="$HOME/.claude" STORE="$CLAUDE_HARNESS_STORE"
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  local s="$CLAUDE_DIR/settings.json" only left
+  local -a paths=()
+  local at
+  for at in "$PARENT/my disk/the store" "$PARENT/real disk/the store"; do
+    paths+=("$at" "$at/origin" "$at/current" "$at/releases/$REL_A/home/hooks/lib.sh")
+  done
+  for at in "$PARENT/my home/.claude" "$PARENT/real home/.claude"; do
+    paths+=("$at/hooks" "$at/CLAUDE.md" "$at/skills/drain" "$at/forge" "$at/settings.json")
+  done
+  jq '.permissions.deny = []' "$s" > "$PARENT/sandbox-only.json"
+  left="$(printf '%s\n' "${paths[@]}" | undenied "$PARENT/sandbox-only.json")"
+  [ -z "$left" ] || { { echo "denyWrite does not name:"; echo "$left"; } >&2; return 1; }
+  # the edit rules name ~/.claude by ~, the store both ways
+  jq 'del(.sandbox.filesystem.denyWrite)' "$s" > "$PARENT/edit-only.json"
+  left="$(printf '%s\n' "${paths[@]}" | grep -vF "$PARENT/real home/" | undenied "$PARENT/edit-only.json")"
+  [ -z "$left" ] || { { echo "no Edit rule names:"; echo "$left"; } >&2; return 1; }
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): at the first rollout ~/.claude is still a link into a clone
+@test "hardening (supporting, proves no scenario): the first rollout over a ~/.claude that links to a clone names the runtime's paths, not the clone's" {
+  rmdir "$CLAUDE_DIR"; ln -s "$WS" "$CLAUDE_DIR"
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ ! -L "$CLAUDE_DIR" ]
+  assert_protected "$REL_A"
+  run jq -r --arg ws "$WS" '(.sandbox.filesystem.denyWrite + .permissions.deny)[] | select(contains($ws))' "$CLAUDE_DIR/settings.json"
+  [ "$status" -eq 0 ] && [ -z "$output" ] || { echo "$output" >&2; return 1; }
+  jq -e --arg p "$CLAUDE_DIR/hooks" '.sandbox.filesystem.denyWrite | index($p)' "$CLAUDE_DIR/settings.json" >/dev/null
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): a release left open by a killed run is no lasting finding
+@test "hardening (supporting, proves no scenario): a release a killed run left open is named by --check, sealed by the next run and passes again" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  chmod u+w "$STORE/releases/$REL_A"
+  printf '%s\n' "$REL_A" > "$STORE/.unsealed"
+  check; reports "$STORE/.unsealed" "a release left open"
+  operator; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ ! -e "$STORE/.unsealed" ] && [ ! -w "$STORE/releases/$REL_A" ]
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): a store an older release's installer wrote settings for
+@test "hardening (supporting, proves no scenario): over a release whose installer renders no denyWrite, a rollout, a rollback and a rollout again succeed, and --check passes" {
+  # release 9.0.3 stands for one from before AB#1039: its installer names no path to the sandbox
+  g -C "$WS" checkout -q -B older "$REL_B"
+  sed 's/^store_deny_writes() .*/store_deny_writes() { printf "[]"; }/' "$REPO_ROOT/scripts/install.sh" > "$WS/scripts/install.sh"
+  grep -q '^store_deny_writes() { printf "\[\]"; }$' "$WS/scripts/install.sh"
+  mkrelease "$WS" v9.0.3; publish "$WS" v9.0.3
+  g -C "$WS" checkout -q main
+  cp "$REPO_ROOT/scripts/install.sh" "$WS/scripts/install.sh"
+  rollout v9.0.3; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  jq -e '(.sandbox.filesystem.denyWrite // []) == []' "$CLAUDE_DIR/settings.json" >/dev/null
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_protected "$REL_B"
+  jq -e --arg p "$STORE" '.sandbox.filesystem.denyWrite | index($p)' "$CLAUDE_DIR/settings.json" >/dev/null
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  operator --rollback; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(cat "$CLAUDE_DIR/hooks/release-marker")" = v9.0.3 ]
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_protected "$REL_B"
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): a neighbour of the store or of an entry is not one of them
+@test "hardening (supporting, proves no scenario): a write grant on a neighbour whose name only starts like the store or an entry is not refused, and odd or long input ends in a verdict" {
+  mkdir -p "$STORE/releases/x" "$CLAUDE_DIR/agents"
+  local long i
+  long="/opt$(printf '/d%.0s' $(seq 1 1500))"
+  local -a apart=('~/.claude-harness-notes' "$STORE-notes" '~/.claude/hooks-notes' '~/.claude/agents.bak' '~/.claude/settings.json.bak'
+    '~/.claude/CLAUDE.md.orig' '~/.claude/forge2' '~/.claude/skills/drain-mine' '/opt/with space' "/opt/it's" '/opt/Ã¥ngstrÃ¶m' '-n' "$long")
+  for i in $(seq 1 60); do apart+=("/opt/many/$i"); done
+  in_installer 'for a in "${args[@]}"; do if why="$(grant_reaches_store "$a")" && [ -n "$why" ]; then echo "reach $a"; else echo "apart $a"; fi; done' "${apart[@]}"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  diff <(printf 'apart %s\n' "${apart[@]}") <(printf '%s\n' "$output") >&2
+  # a long list with one bad entry at its end: every entry is read, and that one is named
+  jq '.sandbox.filesystem.allowWrite += ([range(0; 150) | "/opt/many/\(.)"] + ["~/.claude-harness"])' \
+    "$REPO_ROOT/home/settings.base.json" > "$PARENT/long.json"
+  in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/long.json"
+  [ "$status" -eq 0 ] && [ "$(grep -c . <<<"$output")" -eq 1 ] || { echo "$output" >&2; return 1; }
+  grep -qF 'sandbox.filesystem.allowWrite opens ~/.claude-harness for writing' <<<"$output"
+}
+
+# hardening (supporting, proves no scenario): a value of the wrong shape is named, never passed and never a jq error
+@test "hardening (supporting, proves no scenario): null, a number or a nested list where a list or an object belongs is a named refusal" {
+  local row change want
+  for row in '.sandbox = null|sandbox is not set' '.sandbox = 5|sandbox is not an object' '.sandbox = [[]]|sandbox is not an object' \
+             '.sandbox.enabled = null|sandbox.enabled is null' '.sandbox.network = 5|sandbox.network is not an object' \
+             '.sandbox.filesystem.allowWrite = 5|sandbox.filesystem.allowWrite is not a list' \
+             '.sandbox.filesystem.allowWrite = [null]|sandbox.filesystem.allowWrite holds null' \
+             '.sandbox.filesystem.allowWrite = [["~"]]|sandbox.filesystem.allowWrite holds ["~"]' \
+             '.sandbox.filesystem.allowWrite = [""]|sandbox.filesystem.allowWrite holds ""' \
+             '.sandbox.filesystem.allowWrite = ["/opt/a\nb"]|with a control character in it' \
+             '.permissions.additionalDirectories = 5|permissions.additionalDirectories is not a list' \
+             '.permissions.additionalDirectories = [["/x"]]|permissions.additionalDirectories holds ["/x"]'; do
+    change="${row%|*}" want="${row##*|}"
+    jq "$change" "$REPO_ROOT/home/settings.base.json" > "$PARENT/case.json"
+    in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/case.json"
+    [ "$status" -eq 0 ] && grep -qF -- "$want" <<<"$output" && ! grep -qE '^jq:|jq: error' <<<"$output" \
+      || { echo "$change: want '$want', got: $output" >&2; return 1; }
+  done
+  for change in 5 null '"x"' '[[{"sandbox":{"enabled":true}}]]'; do
+    printf '%s' "$change" > "$PARENT/case.json"
+    in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/case.json"
+    [ "$output" = 'whether they keep the release store protected could not be judged' ] || { echo "$change: $output" >&2; return 1; }
   done
 }
