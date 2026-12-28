@@ -1008,9 +1008,20 @@ Limits of what ships:
 
 - **Tag signatures are not verified yet (AB#1078).** Whoever can publish a tag on
   the default branch of the pinned origin can publish a release.
-- **The installer that enforces the pin is the clone's own (AB#1073)**, a file an
-  agent session can write. A changed copy need not read the pin; the store's own
-  sealed copy, which an agent session runs `--check` from, does.
+- **The installer the Operator starts is the one that verifies.** It asks the pin,
+  verifies the release and hands over to that release's own copy, which makes
+  everything that ends up in effect and gives `--check`'s verdict (`handoff`,
+  `put_into_effect`). So a clone with a changed projection map, settings rendering,
+  MCP server or check changes none of these. But a clone's `install.sh` is a file an
+  agent session can write, and one that was changed on purpose need not read the pin,
+  verify or hand over: nothing detects that. The documented command is therefore the
+  store's own copy, `~/.claude-harness/current/scripts/install.sh`, which is sealed
+  read-only and outside what a session's sandbox can write; a clone's is for the first
+  rollout, where there is no other. That the Operator uses it is a rule, not a check.
+- **A clone's `core.hooksPath` is not written through a symlink** at `.git` or
+  `.git/config` (`clone_config_link`): it could lead to the user's global git config.
+  That is a look before git writes, not a lock, so a link put there in between is
+  still followed.
 - **A local origin must lie outside everything a session can write.** Whoever can
   write the repository, or a directory on the way to it, decides what it
   publishes. `install.sh` refuses only a path in or through a git checkout. It

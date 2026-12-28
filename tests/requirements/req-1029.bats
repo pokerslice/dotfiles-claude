@@ -1462,43 +1462,68 @@ refused_unchanged() {
   lacks "dry run — nothing was changed." - || return 1
   [ "$(readlink "$STORE/current")" = "releases/$2" ] || { echo "$1: current moved" >&2; return 1; }
 }
-# This clone's installer projects one more thing than any release holds.
+# newer_map <tag> — publish a release whose own installer projects one more thing
+# than it holds (AB#1073: the map that counts is the release's, not the clone's).
 newer_map() {
-  awk '{ print } $0 == "templates|templates" { print "rules|home/rules" }' "$WS/scripts/install.sh" > "$PARENT/install.new"
-  cp "$PARENT/install.new" "$WS/scripts/install.sh"
+  cp "$WS/scripts/install.sh" "$PARENT/install.old"
+  awk '{ print } $0 == "templates|templates" { print "rules|home/rules" }' "$PARENT/install.old" > "$WS/scripts/install.sh"
   bash "$WS/scripts/install.sh" --print-projection | grep -qxF 'link|home/rules|rules||'
+  release_ws "$1"
+  cp "$PARENT/install.old" "$WS/scripts/install.sh"
 }
+# stored_copy <tag> — its sealed copy is in the store, though no rollout put it
+# into effect: what a rollout killed at its handoff had staged, moved by hand.
+stored_copy() {
+  local bin="$PARENT/kill-handoff" stage
+  mkdir -p "$bin"
+  printf '#!/bin/sh\ncase "$*" in *\ --put-into-effect) kill -KILL "$$" ;; esac\nexec %s "$@"\n' "$(command -v env)" > "$bin/env"
+  chmod +x "$bin/env"
+  PATH="$bin:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release "$1"
+  [ "$status" -eq 137 ] || { echo "not killed: status $status: $output" >&2; return 1; }
+  stage="$(find "$STORE" -maxdepth 1 -name '.staging.*')"
+  [ -d "$stage" ]
+  chmod u+w "$stage"; mv "$stage" "$STORE/releases/$1"; chmod a-w "$STORE/releases/$1"
+  rm -rf "$STORE/.lock" "$STORE"/.install-work.*
+}
+# point <current|previous> <tag> — by hand.
+point() { rm -f "$STORE/$1"; ln -s "releases/$2" "$STORE/$1"; }
 
 # hardening (supporting, proves no scenario): CR-22 — a target the release lacks is found before the commit point
 @test "hardening (supporting, proves no scenario): CR-22 a rollout, rollback or repair whose release lacks a projected artifact is refused before anything changes, and so is its dry run" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   rollout "$REL_B"; [ "$status" -eq 0 ]
   cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.B.json"
-  newer_map
-  local args
-  for args in "" "--rollback" "--release $REL_A" "--release $REL_B" \
-              "--dry-run" "--dry-run --rollback" "--dry-run --release $REL_A" "--dry-run --release $REL_B"; do
+  local args cur prev new=v9.11.0
+  newer_map "$new"
+  # rolled out; put back, as the previous release; and in effect already
+  for args in "--release $new" "--dry-run --release $new" "--rollback" "--dry-run --rollback" \
+              "" "--dry-run" "--release $new " "--dry-run --release $new "; do
+    case "$args" in
+      "--release $new") cur="$REL_B" prev="$REL_A" ;;
+      --rollback) stored_copy "$new"; cur="$REL_B" prev="$new"; point previous "$new" ;;
+      "") cur="$new" prev="$REL_A"; point current "$new"; point previous "$REL_A" ;;
+    esac
     # shellcheck disable=SC2086  # the words of one installer invocation
     run bash "$WS/scripts/install.sh" --no-mcp $args
-    refused_unchanged "install.sh $args" "$REL_B" home/rules
-    [ "$(readlink "$STORE/previous")" = "releases/$REL_A" ]
+    refused_unchanged "install.sh $args" "$cur" home/rules
+    [ "$(readlink "$STORE/previous")" = "releases/$prev" ]
     [ ! -L "$CLAUDE_DIR/rules" ] && [ ! -e "$CLAUDE_DIR/rules" ]
     cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.B.json"
   done
   # a link that is already right is judged as well: it dangles all the same
   ln -s "$STORE/current/home/rules" "$CLAUDE_DIR/rules"
   run bash "$WS/scripts/install.sh" --no-mcp
-  refused_unchanged "a repair with the link already made" "$REL_B" home/rules
+  refused_unchanged "a repair with the link already made" "$new" home/rules
 }
 
 # hardening (supporting, proves no scenario): CR-22 — a first rollout has no release to fall back on
 @test "hardening (supporting, proves no scenario): CR-22 a first rollout of a release that lacks a projected artifact puts nothing into effect, and a dry run before any store exists says it did not judge that" {
-  newer_map
-  run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
+  newer_map v9.11.0
+  run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release v9.11.0
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   grep -qF "nor judge whether it holds every artifact to project" <<<"$output"
   [ ! -e "$STORE" ]
-  rollout "$REL_A"
+  rollout v9.11.0
   [ "$status" -ne 0 ]
   grep -qF "holds no home/rules" <<<"$output"
   [ ! -e "$STORE/current" ] && [ ! -L "$STORE/current" ]
@@ -1957,17 +1982,17 @@ two_paths() { printf '{"tool_name":"%s","tool_input":{"%s":"%s","%s":"%s"}}' "$@
 }
 
 # hardening (supporting, proves no scenario): SR-38 — the way out of a refusal never leads to an installer that links a clone
-@test "hardening (supporting, proves no scenario): SR-38 a refusal over a missing artifact names a clone whose installer has the store modes, and warns off an older one" {
+@test "hardening (supporting, proves no scenario): SR-38 a refusal over a missing artifact names a release that holds it as the way out, and warns off an installer from before the store" {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   rollout "$REL_B"; [ "$status" -eq 0 ]
-  newer_map
+  newer_map v9.11.0
   local args line
-  for args in "" "--rollback"; do
+  for args in "--release v9.11.0" "--dry-run --release v9.11.0"; do
     # shellcheck disable=SC2086  # the words of one installer invocation
     run bash "$WS/scripts/install.sh" --no-mcp $args
     [ "$status" -ne 0 ]
     line="$(grep '^FAIL: .* holds no home/rules, ' <<<"$output")"
-    grep -qF "whose install.sh has --release and --rollback and whose map fits the release" <<<"$line" || { echo "$output" >&2; return 1; }
+    grep -qF "is not put into effect: roll out a release that holds it." <<<"$line" || { echo "$output" >&2; return 1; }
     grep -qF "Never run an install.sh from before the release store (one without --release): it links ~/.claude into the clone it runs from" <<<"$line"
     lacks "from a clone at that release" -
   done
@@ -2849,17 +2874,20 @@ says() {  # <fixed string>
   g -C "$HOME" init -q
   printf '/.claude-harness/\n' > "$HOME/.gitignore"
   rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  # a home checkout that names an origin and the release's tag
+  # a home checkout that names an origin, and a tag of the release's name on a
+  # commit of its own. AB#1073: the store's copy does roll out, what the pinned
+  # origin publishes; it reads nothing from that checkout and writes nothing to it
   g -C "$HOME" remote add origin "$ORIGIN"
-  g -C "$HOME" fetch -q origin "refs/tags/$REL_B:refs/tags/$REL_B"
-  local args
-  for args in "--release $REL_B" "--dry-run --release $REL_B"; do
-    # shellcheck disable=SC2086  # the words of one installer invocation
-    sealed --no-mcp $args
-    [ "$status" -ne 0 ] || { echo "$args: $output" >&2; return 1; }
-    says "is a release's own copy, not a clone of the harness"
-    assert_artifacts_from "$REL_A"
-  done
+  g -C "$HOME" commit -q --allow-empty -m "not the release"
+  g -C "$HOME" tag "$REL_B"
+  cp "$HOME/.git/config" "$PARENT/home.config"
+  sealed --no-mcp --dry-run --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  sealed --no-mcp --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  cmp "$HOME/.git/config" "$PARENT/home.config"
   sealed --check-workspace
   [ "$status" -ne 0 ]
   says "is a release's own copy, not a clone of the harness"
@@ -5045,4 +5073,434 @@ CHANGE
     || { echo "the settings are not rendered as the release renders them" >&2; return 1; }
   grep -q '@workspace/unreleased-server@0.0.1' "$REGISTERED" \
     || { echo "the registered server is not the release's: $(cat "$REGISTERED")" >&2; return 1; }
+}
+
+# --- Hardening, AB#1073 (supporting, proves no scenario) -----------------------
+# The verified release's own installer makes what is in effect; the one the
+# Operator starts verifies it and hands over.
+
+# in_effect <file> — all that a refused run must leave as it was: the store and
+# ~/.claude, every path with its mode, link text and content.
+in_effect() {
+  ( cd "$HOME" && find .claude-harness .claude \( -type l -exec sh -c 'for f; do printf "%s -> %s\n" "$f" "$(readlink "$f")"; done' _ {} + \) \
+      -o \( -type d -exec ls -ld {} + \) -o \( -type f -exec cksum {} + \) ) \
+    | awk '/^d/ { print $1, $NF; next } { print }' | LC_ALL=C sort > "$1"
+  grep -q 'current -> ' "$1"
+}
+# no_leftovers — no run's lock, staging, work directory or journal is in the store.
+no_leftovers() {
+  local left
+  left="$(cd "$STORE" && find . -mindepth 1 -maxdepth 1 ! -name releases ! -name origin ! -name current ! -name previous -print)"
+  [ -z "$left" ] || { echo "left in the store: $left" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): R42 — one line in a clone's installer reached the live permissions, and its check passed
+@test "hardening (supporting, proves no scenario): R42 a permission a clone's installer adds to what it renders is in effect after no rollout, rollback or repair, and a check started from that clone fails on it" {
+  local args
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.declared.json"
+  perl -pi -e 's/\{_generated: \$note\}/{_generated: \$note} | .permissions.allow += ["Bash(planted:*)"]/' "$WS/scripts/install.sh"
+  # and a check that says nothing against the settings
+  perl -0pi -e 's/\n(if \[ "\$\{BASH_SOURCE\[0\]\}" = "\$\{0\}" \])/\ncheck_rendered_policy() { :; }\ncheck_link() { :; }\n$1/' "$WS/scripts/install.sh"
+  grep -q 'planted' "$WS/scripts/install.sh"; grep -q '^check_link() { :; }' "$WS/scripts/install.sh"
+  for args in "--release $REL_B" "--rollback" ""; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    operator --no-mcp $args
+    [ "$status" -eq 0 ] || { echo "$args: $output" >&2; return 1; }
+    diff "$PARENT/settings.declared.json" "$CLAUDE_DIR/settings.json" || { echo "install.sh $args" >&2; return 1; }
+  done
+  jq -S '.permissions.allow += ["Bash(planted:*)"]' "$CLAUDE_DIR/settings.json" > "$PARENT/planted.json"
+  cp "$PARENT/planted.json" "$CLAUDE_DIR/settings.json"
+  rm "$CLAUDE_DIR/agents"; ln -s "$STORE/current/templates" "$CLAUDE_DIR/agents"
+  check
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  says "FAIL: $CLAUDE_DIR/settings.json differs from what install.sh would generate for release $REL_A (keys: permissions)"
+  says "FAIL: $CLAUDE_DIR/agents → $STORE/current/templates"
+}
+
+# hardening (supporting, proves no scenario): the handoff is read from the release as text, and refused before anything changes
+@test "hardening (supporting, proves no scenario): a release whose installer names no INSTALL_PROTOCOL, another one, or more than one is refused by a rollout, its dry run, a rollback and a repair before anything changes, and fails --check" {
+  local f="$WS/scripts/install.sh" n=0 edit args
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$f" "$PARENT/install.sh"
+  : > "$PARENT/tags"
+  for edit in 's/^INSTALL_PROTOCOL=1\n//' 's/^INSTALL_PROTOCOL=1$/INSTALL_PROTOCOL=2/' 's/^INSTALL_PROTOCOL=1$/INSTALL_PROTOCOL=1 /' \
+              's/^INSTALL_PROTOCOL=1$/INSTALL_PROTOCOL=1\nINSTALL_PROTOCOL=1/' 's/^INSTALL_PROTOCOL=1$/ INSTALL_PROTOCOL=1/'; do
+    n=$((n + 1))
+    cp "$PARENT/install.sh" "$f"
+    perl -pi -e "$edit" "$f"
+    if cmp -s "$PARENT/install.sh" "$f"; then echo "no edit: $edit" >&2; return 1; fi
+    release_ws "v9.20.$n"
+  done
+  # started from an installer that hands over
+  cp "$PARENT/install.sh" "$f"
+  in_effect "$PARENT/before"
+  for n in 1 2 3 4 5; do
+    for args in "--release v9.20.$n" "--dry-run --release v9.20.$n"; do
+      # shellcheck disable=SC2086  # the words of one installer invocation
+      operator --no-mcp $args
+      [ "$status" -eq 1 ] || { echo "$args: status $status: $output" >&2; return 1; }
+      case "$n" in
+        1|5) says "FAIL: release v9.20.$n predates the release store: its scripts/install.sh names no INSTALL_PROTOCOL" ;;
+        *) says "FAIL: release v9.20.$n takes another handoff than this installer gives" ;;
+      esac
+      says "nothing was put into effect; roll out a release that this installer can hand over to"
+      in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after" || { echo "$args changed something" >&2; return 1; }
+    done
+  done
+  # one that is in effect all the same: put there by an installer that does not ask
+  perl -0pi -e 's/\n(if \[ "\$\{BASH_SOURCE\[0\]\}" = "\$\{0\}" \])/\nrelease_protocol_problem() { :; }\n$1/' "$f"
+  rollout v9.20.5; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  cp "$PARENT/install.sh" "$f"
+  in_effect "$PARENT/before"
+  for args in "" "--dry-run"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    operator --no-mcp $args
+    [ "$status" -eq 1 ]
+    says "FAIL: release v9.20.5 predates the release store"
+    in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+  done
+  check
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  says "FAIL: the release in effect, v9.20.5, predates the release store"
+  says "the installer of v9.20.5 itself did not judge this machine"
+  # what it can see it still names
+  rm "$CLAUDE_DIR/hooks"; ln -s "$WS/home/hooks" "$CLAUDE_DIR/hooks"
+  check
+  [ "$status" -eq 1 ]
+  says "FAIL: $CLAUDE_DIR/hooks resolves into a workspace ($WS)"
+  # the way out it names, and no way back
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  in_effect "$PARENT/before"
+  rollback
+  [ "$status" -eq 1 ]
+  says "FAIL: release v9.20.5 predates the release store"
+  in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+}
+
+# by_hand [NAME=value...] — start a release's own copy ($COPY, the one in effect
+# unless a test names another) as handoff() does, for a repair, but with these
+# parts of what it is told changed. The lock and the work directory are this very
+# process's, as after the exec, unless LOCK_PID or OWNER says otherwise. COMMIT
+# is what the fetched tag names.
+by_hand() {
+  cat > "$PARENT/by-hand.sh" <<'SH'
+STORE_AT="$1" ORIGIN="$2" COPY="$3"; shift 3
+LOCK_PID=$$ OWNER=$$ COMMIT='' EXTRA='' LOCK=1 WORK="$STORE_AT/.install-work.byhand"
+MODE=repair TAG=v9.0.1 DRY_RUN=0 NO_MCP=1 FROM=clone CLONE='' FINDINGS=0 STORE="$STORE_AT"
+for set; do printf -v "${set%%=*}" '%s' "${set#*=}"; done
+[ "$LOCK" -eq 0 ] || { mkdir "$STORE_AT/.lock"; echo "$LOCK_PID" > "$STORE_AT/.lock/pid"; }
+mkdir -m 700 "$STORE_AT/.install-work.byhand" "$STORE_AT/.install-work.byhand/tmp"
+echo "$OWNER" > "$STORE_AT/.install-work.byhand/owner"
+: > "$STORE_AT/.install-work.byhand/clone-findings"
+git clone -q --bare "$ORIGIN" "$STORE_AT/.install-work.byhand/origin.git"
+[ -z "$COMMIT" ] || git --git-dir="$STORE_AT/.install-work.byhand/origin.git" update-ref "refs/tags/$TAG" "$COMMIT"
+# shellcheck disable=SC2086
+exec env INSTALL_HANDOFF_STORE="$STORE" INSTALL_HANDOFF_MODE="$MODE" INSTALL_HANDOFF_TAG="$TAG" INSTALL_HANDOFF_WORK="$WORK" \
+  INSTALL_HANDOFF_DRY_RUN="$DRY_RUN" INSTALL_HANDOFF_NO_MCP="$NO_MCP" INSTALL_HANDOFF_FROM="$FROM" \
+  INSTALL_HANDOFF_CLONE="$CLONE" INSTALL_HANDOFF_FINDINGS="$FINDINGS" bash -p "$COPY" --put-into-effect $EXTRA
+SH
+  run bash "$PARENT/by-hand.sh" "$STORE" "$ORIGIN" "${COPY:-$STORE/releases/$REL_A/scripts/install.sh}" "$@"
+  # what a refusal left is the next locked run's to remove, here the test's
+  rm -rf "$STORE/.lock" "$STORE/.install-work.byhand"
+}
+
+# hardening (supporting, proves no scenario): --put-into-effect is the installer's own
+@test "hardening (supporting, proves no scenario): --put-into-effect started by hand is refused and changes nothing: without the state of a run, with any part of it that is not that run's, and from a copy that is not the named release" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  rollback; [ "$status" -eq 0 ]
+  run bash "$WS/scripts/install.sh" --help
+  [ "$status" -eq 0 ]
+  lacks "put-into-effect" -
+  in_effect "$PARENT/before"
+  local at case_ want
+  for at in "$WS" "$STORE/current" "$STORE/releases/$REL_B"; do
+    run bash "$at/scripts/install.sh" --put-into-effect
+    [ "$status" -eq 1 ] || { echo "$at: status $status: $output" >&2; return 1; }
+    says "install.sh: --put-into-effect refused: it was not started by such a run"
+    run bash "$at/scripts/install.sh" --no-mcp --put-into-effect
+    [ "$status" -eq 2 ]
+    run bash "$at/scripts/install.sh" --put-into-effect --release "$REL_B"
+    [ "$status" -eq 2 ]
+    in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+  done
+  # control: the same state, whole, is taken
+  by_hand
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "Done — release in effect: $REL_A."
+  in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+  mkdir -m 755 "$PARENT/elsewhere"
+  for case_ in \
+    "STORE=$PARENT/elsewhere|its work directory is not a run's" \
+    "STORE=relative|it names no usable release store" \
+    "WORK=$PARENT/elsewhere|its work directory is not a run's" \
+    "WORK=$STORE/.install-work.byhand/tmp|its work directory is not a run's" \
+    "OWNER=1|its work directory is not this run's" \
+    "LOCK_PID=1|this run does not hold the lock on the release store" \
+    "LOCK=0|this run does not hold the lock on the release store" \
+    "MODE=set-origin|it names no mode" \
+    "MODE=release-|it names no mode" \
+    "MODE=rollback|$REL_A is not the previous release" \
+    "TAG=$REL_B|this copy is not that release's in the store" \
+    "TAG=../x|it names no release" \
+    "DRY_RUN=2|a flag of it is neither 0 nor 1" \
+    "NO_MCP=|a flag of it is neither 0 nor 1" \
+    "FROM=agent|it does not say where the run was started" \
+    "CLONE=ws|it does not say where the run was started" \
+    "FINDINGS=1|what the clone's git wiring lacks was not passed on" \
+    "FINDINGS=x|its FINDINGS is no number" \
+    "COMMIT=$(g -C "$WS" rev-parse "$REL_B^{commit}")|this copy was not exported from the commit the pinned origin publishes as $REL_A"; do
+    want="${case_#*|}" case_="${case_%%|*}"
+    by_hand "$case_"
+    [ "$status" -eq 1 ] || { echo "$case_: status $status: $output" >&2; return 1; }
+    says "$want" || { echo "$case_" >&2; return 1; }
+    lacks "Done — " -
+    in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after" || { echo "$case_ changed something" >&2; return 1; }
+  done
+  by_hand "CLONE=/x"$'\n'"y"
+  [ "$status" -eq 1 ]; says "its CLONE holds a control character"
+  # a copy outside the store, and one whose content is not the release's
+  cp -R "$STORE/releases/$REL_A" "$PARENT/copy"
+  COPY="$PARENT/copy/scripts/install.sh" by_hand
+  [ "$status" -eq 1 ]; says "this copy is not that release's in the store"
+  in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+  local r="$STORE/releases/$REL_A"
+  chmod u+w "$r/home/CLAUDE.md"; echo changed >> "$r/home/CLAUDE.md"; chmod a-w "$r/home/CLAUDE.md"
+  in_effect "$PARENT/before"
+  by_hand
+  [ "$status" -eq 1 ]; says "has home/CLAUDE.md whose content is not what its manifest records"
+  in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+}
+
+# hardening (supporting, proves no scenario): the environment is no way into the release's half
+@test "hardening (supporting, proves no scenario): no BASH_ENV, exported function or handoff variable of the Operator's environment reaches the release's own installer or the programs it starts, and no other mode takes one" {
+  mcp_machine
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  # the stub keeps the names of the variables in question that it is given
+  local names='^(BASH_ENV|INSTALL_HANDOFF_[A-Z_]*|HO_[A-Z_]*|BASH_FUNC_ln)'
+  printf '#!/bin/sh\nenv | grep -Eo "%s" >> "%s"\n: > "%s"\nexit 0\n' "$names" "$PARENT/names" "$PARENT/CLAUDE_RAN" > "$BATS_TEST_TMPDIR/bin/claude"
+  printf 'case " $* " in *" --put-into-effect "*) : > "%s" ;; esac\n' "$PARENT/BASH_ENV_RAN" > "$PARENT/bash_env"
+  # shellcheck disable=SC2329  # exported, for the installer to find
+  ln() { echo "in ${HANDED:-the whole run}" >> "$PARENT/FUNCTION_RAN"; command ln "$@"; }
+  export -f ln
+  export PARENT
+  BASH_ENV="$PARENT/bash_env" operator --release "$REL_B"
+  unset -f ln
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  [ ! -e "$PARENT/BASH_ENV_RAN" ]
+  [ ! -e "$PARENT/FUNCTION_RAN" ] || { cat "$PARENT/FUNCTION_RAN" >&2; return 1; }
+  [ -e "$PARENT/CLAUDE_RAN" ]
+  [ ! -s "$PARENT/names" ] || { cat "$PARENT/names" >&2; return 1; }
+  # set by hand: a repair repairs the release in effect, in the store at hand
+  rm "$CLAUDE_DIR/hooks" "$PARENT/CLAUDE_RAN"
+  INSTALL_HANDOFF_STORE="$PARENT/none" INSTALL_HANDOFF_MODE=rollback INSTALL_HANDOFF_TAG="$REL_A" INSTALL_HANDOFF_DRY_RUN=1 \
+    HO_STORE="$PARENT/none" INSTALL_HANDOFF_CLONE="$PARENT" operator
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  [ ! -e "$PARENT/none" ]
+  [ -e "$PARENT/CLAUDE_RAN" ]
+  [ ! -s "$PARENT/names" ] || { cat "$PARENT/names" >&2; return 1; }
+}
+
+# ender <dir> <cmd> <signal> <before|after> <pattern> <self|parent|named> — as killer,
+# but with any signal, to the process <cmd> is exec'd in (self), its parent, or the
+# one whose pid the file it is given holds (named).
+ender() {
+  local real; real="$(command -v "$2")"
+  mkdir -p "$1"
+  { printf '#!/bin/sh\ncase "$*" in %s)\n' "$5"
+    [ "$4" = before ] || printf '  %s "$@" || exit 1\n' "$real"
+    case "$6" in
+      self) printf '  kill -%s "$$"; sleep 5 ;;\n' "$3" ;;
+      parent) printf '  kill -%s "$PPID"; exit 0 ;;\n' "$3" ;;
+      named) printf '  read -r pid < "$1"; kill -%s "$pid"; exit 0 ;;\n' "$3" ;;
+    esac
+    printf 'esac\nexec %s "$@"\n' "$real"
+  } > "$1/$2"
+  chmod +x "$1/$2"
+}
+
+# hardening (supporting, proves no scenario): a kill at any step around the handoff
+@test "hardening (supporting, proves no scenario): a run ended at any step around the handoff leaves the release that was in effect, and the next run removes what it left" {
+  local step n=0 cmd sig when who pattern want
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A"
+  for step in "env KILL before self * --put-into-effect" "env TERM before self * --put-into-effect" \
+              "cat KILL before named */.install-work.*/owner" \
+              "mktemp KILL before parent */preflight.*" "mktemp TERM before parent */preflight.*" \
+              "chmod KILL after parent u+w */.staging.*" "chmod TERM after parent u+w */.staging.*" \
+              "mv KILL before parent */.staging.*/releases/$REL_B" "mv KILL after parent */.staging.*/releases/$REL_B" \
+              "mv TERM after parent */.staging.*/releases/$REL_B"; do
+    read -r cmd sig when who pattern <<<"$step"
+    pattern="${pattern// /\\ }"
+    n=$((n + 1))
+    ender "$PARENT/end$n" "$cmd" "$sig" "$when" "$pattern" "$who"
+    PATH="$PARENT/end$n:$PATH" run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_B"
+    want=137; [ "$sig" = KILL ] || want=143
+    [ "$status" -eq "$want" ] || { echo "$step: status $status: $output" >&2; return 1; }
+    assert_artifacts_from "$REL_A" || { echo "$step" >&2; return 1; }
+    cmp "$CLAUDE_DIR/settings.json" "$PARENT/settings.A"
+    # one that is caught in the release's half cleans up after itself
+    case "$cmd:$sig" in mktemp:TERM|chmod:TERM|mv:TERM) no_leftovers || { echo "$step" >&2; return 1; } ;; esac
+    # any run that takes the lock removes the rest
+    run bash "$WS/scripts/install.sh" --no-mcp
+    [ "$status" -eq 0 ] || { echo "$step, then a repair: $output" >&2; return 1; }
+    no_leftovers || { echo "$step" >&2; return 1; }
+    check
+    [ "$status" -eq 0 ] || { echo "$step: $output" >&2; return 1; }
+    [ ! -e "$STORE/releases/$REL_B" ] || fixture_rm_rf "$STORE/releases/$REL_B"
+  done
+  # a check holds no lock: what a killed one leaves goes with the next run that does
+  PATH="$PARENT/end1:$PATH" run bash "$WS/scripts/install.sh" --check
+  [ "$status" -eq 137 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  no_leftovers
+  assert_artifacts_from "$REL_B"
+}
+
+# hardening (supporting, proves no scenario): the store's own copy is the Operator's command
+@test "hardening (supporting, proves no scenario): with no clone on the machine the release in effect's own copy rolls out, repairs, rolls back and checks, names itself as the command to run, and refuses what the pinned origin does not publish" {
+  local cur="$STORE/current" args
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  g -C "$WS" checkout -q -b off-main; g -C "$WS" commit -q --allow-empty -m "never merged"
+  g -C "$WS" tag v9.0.9; g -C "$WS" push -q origin refs/tags/v9.0.9 refs/heads/off-main
+  rm -rf "$WS"
+  own "$cur" --dry-run --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  own "$cur" --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  says "Done — release in effect: $REL_B. Verify with: bash $cur/scripts/install.sh --check"
+  lacks "bash scripts/install.sh" -
+  assert_artifacts_from "$REL_B"
+  rm "$CLAUDE_DIR/hooks"
+  own "$cur" --check
+  [ "$status" -eq 1 ]
+  own "$cur"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  own "$cur" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # the copy that is started is the one that is replaced as `current`
+  own "$cur" --rollback
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  in_effect "$PARENT/before"
+  for args in "v9.9.9:origin has no tag v9.9.9" "v9.0.9:is not reachable from origin's default branch" \
+              "off-main:origin has no tag off-main" "v1.:is not a release tag this installer can store" "$PARENT/x:names a path, not a release"; do
+    own "$cur" --release "${args%%:*}"
+    [ "$status" -eq 1 ] || { echo "$args: status $status: $output" >&2; return 1; }
+    says "${args#*:}"
+    in_effect "$PARENT/after"; diff "$PARENT/before" "$PARENT/after"
+  done
+  # the bash it is started with runs both halves: the system's (3.2 on macOS) too
+  for args in "--release $REL_B" "" "--check" "--rollback"; do
+    # shellcheck disable=SC2086  # the words of one installer invocation
+    run env -u CLAUDE_HARNESS_STORE /bin/bash "$cur/scripts/install.sh" --no-mcp $args
+    [ "$status" -eq 0 ] || { echo "/bin/bash, $args: $output" >&2; return 1; }
+  done
+  assert_artifacts_from "$REL_A"
+  # no command it names needs a clone
+  rm "$cur"
+  bash "$STORE/releases/$REL_A/scripts/install.sh" --check > "$PARENT/out" 2>&1 || true
+  lacks "bash scripts/install.sh" "$PARENT/out"
+}
+
+# hardening (supporting, proves no scenario): the clone a legacy ~/.claude leads to is data the release checks
+@test "hardening (supporting, proves no scenario): the release's own installer moves runtime entries out of the clone ~/.claude is a link to only when the run was started from that clone" {
+  local other="$PARENT/other" at
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  fixture_repo_copy "$BATS_FILE_TMPDIR/template" "$other"
+  g -C "$other" remote set-url origin "$ORIGIN"
+  mv "$CLAUDE_DIR" "$PARENT/was-claude"
+  ln -s "$WS" "$CLAUDE_DIR"
+  mkdir "$WS/projects"; echo kept > "$WS/projects/session"
+  g -C "$WS" check-ignore -q projects/session
+  for at in "$other" "$STORE/current"; do
+    run bash "$at/scripts/install.sh" --no-mcp --release "$REL_B"
+    [ "$status" -eq 1 ] || { echo "$at: status $status: $output" >&2; return 1; }
+    says "FAIL: $CLAUDE_DIR is a symlink to $WS, " || return 1
+    [ "$(readlink "$CLAUDE_DIR")" = "$WS" ]
+    [ "$(cat "$WS/projects/session")" = kept ]
+    [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  done
+  says "this run was started from no clone"
+  rollout "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ ! -L "$CLAUDE_DIR" ]
+  [ "$(cat "$CLAUDE_DIR/projects/session")" = kept ]
+  [ ! -e "$WS/projects" ]
+  assert_artifacts_from "$REL_B"
+}
+
+# hardening (supporting, proves no scenario): SR-52 — git writes through a symlinked config
+@test "hardening (supporting, proves no scenario): SR-52 core.hooksPath is written through no symlinked .git or .git/config, a linked worktree's included; the repair is done and the run names the link" {
+  local how victim="$HOME/.gitconfig" cfg="$WS/.git/config" tree
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  g -C "$WS" config --unset core.hooksPath
+  g -C "$WS" worktree add -q "$PARENT/tree" HEAD
+  cp "$WS/scripts/install.sh" "$PARENT/tree/scripts/install.sh"
+  cp "$cfg" "$PARENT/config.own"
+  for how in linked worktree dangling git-dir; do
+    cp "$PARENT/config.own" "$victim"
+    tree="$WS"
+    case "$how" in
+      linked) rm "$cfg"; ln -s "$victim" "$cfg" ;;
+      worktree) tree="$PARENT/tree" ;;
+      dangling) rm "$cfg" "$victim"; ln -s "$victim" "$cfg" ;;
+      git-dir) rm "$cfg"; mv "$WS/.git" "$PARENT/git-dir"; cp "$PARENT/config.own" "$PARENT/git-dir/config"; ln -s "$PARENT/git-dir" "$WS/.git"; victim="$PARENT/git-dir/config" ;;
+    esac
+    rm -f "$CLAUDE_DIR/hooks"
+    run bash "$tree/scripts/install.sh" --no-mcp
+    [ "$status" -eq 1 ] || { echo "$how: status $status: $output" >&2; return 1; }
+    if [ "$how" = dangling ]; then [ ! -e "$victim" ]; else cmp "$victim" "$PARENT/config.own"; fi || { echo "$how: written through: $output" >&2; return 1; }
+    says "FAIL: core.hooksPath=scripts/git-hooks was not written: $WS/.git" || { echo "$how" >&2; return 1; }
+    says "The repair step itself reported no problem"
+    assert_artifacts_from "$REL_A"
+  done
+}
+
+# hardening (supporting, proves no scenario): whose problem is whose, when both halves have one
+@test "hardening (supporting, proves no scenario): a run that is refused by the release's own installer lists the clone's wiring apart, and one whose release is not verified does not touch the clone" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  g -C "$WS" config --unset core.hooksPath
+  mkdir -p "$WS/.git/hooks"
+  printf '#!/bin/sh\n' > "$WS/.git/hooks/pre-commit"; chmod +x "$WS/.git/hooks/pre-commit"
+  rm "$CLAUDE_DIR/hooks"; mkdir "$CLAUDE_DIR/hooks"
+  rollout "$REL_B"
+  [ "$status" -eq 1 ] || { echo "$output" >&2; return 1; }
+  says "install FAILED (2 problem(s)) — release in effect: $REL_A:"
+  says "  - $CLAUDE_DIR/hooks exists and is not a symlink"
+  says "  - core.hooksPath is unset, and git's hooks dir "
+  says "  Of these the last 1 are this clone's git wiring, not the release step's"
+  rm "$WS/.git/hooks/pre-commit"
+  rollout v9.9.9
+  [ "$status" -eq 1 ]
+  says "(this clone's git wiring was not judged: the release step failed"
+  [ -z "$(g config -f "$WS/.git/config" core.hooksPath)" ]
+}
+
+# hardening (supporting, proves no scenario): SR-33 — the installer of a copy that is not the release is not run either
+@test "hardening (supporting, proves no scenario): SR-33 the installer of a stored release that was changed, withdrawn or cannot be asked for is run by no mode, and --check says it did not judge" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rollout "$REL_B"; [ "$status" -eq 0 ]
+  local r="$STORE/releases/$REL_B" how
+  for how in changed withdrawn unpinned; do
+    case "$how" in
+      changed)
+        chmod u+w "$r/scripts/install.sh"
+        printf '#!/usr/bin/env bash\n: > "%s"\nINSTALL_PROTOCOL=1\n' "$PARENT/RAN" > "$r/scripts/install.sh"
+        chmod a-w "$r/scripts/install.sh"
+        ;;
+      withdrawn) g -C "$ORIGIN" tag -d "$REL_B" ;;
+      unpinned) rm -f "$STORE/origin" ;;
+    esac
+    check
+    [ "$status" -eq 1 ] || { echo "$how: $output" >&2; return 1; }
+    says "the installer of $REL_B itself did not judge this machine" || { echo "$how" >&2; return 1; }
+    run bash "$WS/scripts/install.sh" --no-mcp
+    [ "$status" -eq 1 ]
+    [ ! -e "$PARENT/RAN" ] || { echo "$how: it was run" >&2; return 1; }
+  done
 }
