@@ -984,8 +984,12 @@ _adapter_update_item() {
 
 # _adapter_link_items — create a relationship between two work items
 # Usage: _adapter_link_items <from_id> <to_id> <link_type>
-# Link types: parent, related
-# Exit: 0 success, 1 skip (404), 2 error
+# Link types (matched ignoring case): Parent, Child, Related. Satisfies is
+# UNSUPPORTED: Azure DevOps has no such relation type (docs/board-port.md
+# § link_items).
+# Exit: 0 success, 1 skip (404), 2 error or UNSUPPORTED — the same code under
+# this adapter's registered legacy-exit2 deviation; only the "UNSUPPORTED:" line
+# on stderr tells them apart.
 _adapter_link_items() {
   # Both ids are spliced into request URLs (the PATCH target and the relation
   # url), so both are plain integers or the call is refused before any request.
@@ -997,15 +1001,28 @@ _adapter_link_items() {
   local to_id="$2"
   local link_type="$3"
 
-  # Map port link types to AzDO relationship types
+  # Map port link types to AzDO relation types. The relation is written on
+  # from_id and its rel says what to_id is to from_id, so Parent (from is the
+  # parent of to) is -Forward ("Child" in the AzDO UI) and Child is -Reverse
+  # ("Parent" there). Azure DevOps keeps the other end itself, so Child(a,b) is
+  # the same link as Parent(b,a), and the pre-read below finds it either way.
   local rel_type
   # Lowercase via tr, not ${var,,}: bash 3.2 has no case expansion (AB#989).
   case "$(printf '%s' "$link_type" | tr '[:upper:]' '[:lower:]')" in
     parent)
       rel_type="System.LinkTypes.Hierarchy-Forward"
       ;;
+    child)
+      rel_type="System.LinkTypes.Hierarchy-Reverse"
+      ;;
     related)
       rel_type="System.LinkTypes.Related"
+      ;;
+    satisfies)
+      # Said, not substituted: writing a Related link here would report a
+      # relationship the board does not hold.
+      echo "  UNSUPPORTED: link_items Satisfies is not supported on the azuredevops adapter — Azure DevOps has no Satisfies relation type; link the Story to its Requirement as Related instead (docs/board-port.md § link_items)" >&2
+      return 2
       ;;
     *)
       echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$link_type")")" >&2
