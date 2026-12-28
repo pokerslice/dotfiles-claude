@@ -2619,7 +2619,9 @@ release_published() {
 # (git mode 100755), one per line, sorted (LC_ALL=C). As release_export writes
 # them, an executable has all three execute bits (0555) and any other file, the
 # manifest included, has none (0444): a hook without its bit exits 126, which
-# Claude Code does not read as a refusal.
+# Claude Code does not read as a refusal. Then the first entry with any other
+# permission changed (AB#1039): a file that is not exactly 0444 or 0555, above all
+# one you can write, or a directory not everyone can read and search.
 release_exec_problem() {
   local p
   p="$( (cd "$1" && find . -type f -perm -111 -print) | sed 's|^\./||' | LC_ALL=C sort \
@@ -2634,6 +2636,13 @@ release_exec_problem() {
     printf '%s is executable, but the release does not have it executable' "$(show_text "${p%%$'\n'*}")"
     return 1
   fi
+  p="$(cd "$1" && find . \( -type f ! -perm 444 ! -perm 555 \) -o \( -type d ! -perm -555 \) | LC_ALL=C sort)" \
+    || { printf 'its permissions could not be read'; return 1; }
+  if [ -n "$p" ]; then
+    p="${p%%$'\n'*}" p="${p#./}"
+    printf '%s has mode %s, not the one a release is sealed with' "$(show_text "$p")" "$(perms "$1/$p")"
+    return 1
+  fi
   return 0
 }
 
@@ -2642,12 +2651,12 @@ release_exec_problem() {
 # and git blob id) and every link re-read; anything the manifest does not list
 # — a file, a link, a directory, a fifo — is refused, as is a link target that
 # could leave the release (SR-11), anything not owned by you or writable by
-# group/others, and a directory you can write (a release is sealed read-only,
-# SR-20). The manifest itself is then anchored to the commit it names, read
+# group/others, and a directory or a file you can write (a release is sealed
+# read-only, SR-20, AB#1039). The manifest itself is then anchored to the commit it names, read
 # from the fresh repository that commit was fetched into from origin
 # (release_published, or release_verify_tag for a re-rolled tag — never the
 # clone's objects, SR-16): that commit's tree must be the manifest's, file by
-# file, and every file's execute bit the tree's (release_exec_problem). Prints
+# file, and every file's mode the one it was sealed with (release_exec_problem). Prints
 # the problem and returns 1, or prints a one-line summary and returns 0.
 release_verify_copy() (
   # t is not local (the function is a subshell): bash 3.2 runs the EXIT trap when
@@ -2660,9 +2669,9 @@ release_verify_copy() (
   [ -n "$RUN_WORK" ] && [ -d "$RUN_WORK" ] || { echo "cannot be verified: the run has no work directory in the release store${RUN_WORK_WHY:+ ($RUN_WORK_WHY)}"; exit 1; }
   t="$(mktemp -d "$RUN_WORK/install-verify.XXXXXX")" || { echo "cannot be verified: no temp directory in the run's work directory"; exit 1; }
   trap 'rm -rf "$t"' EXIT
-  if [ -n "$(find "$dir" ! -user "$(id -u)" -print 2>/dev/null | head -n 1)" ] \
-     || [ -n "$(find "$dir" \( -perm -020 -o -perm -002 \) ! -type l -print 2>/dev/null | head -n 1)" ]; then
-    echo "holds an entry that is not yours, or that group or others can write"
+  p="$(cd "$dir" && find . \( ! -user "$(id -u)" -o \( \( -perm -020 -o -perm -002 \) ! -type l \) \) -print 2>/dev/null | head -n 1)"
+  if [ -n "$p" ]; then
+    echo "holds $(show_text "${p#./}"), which is not yours, or which group or others can write"
     exit 1
   fi
   if ! jq -r '.files[] | [.path, .sha256, .blob] | @tsv' "$dir/$RELEASE_MANIFEST" >"$t/files.tsv" \
@@ -2711,7 +2720,11 @@ release_verify_copy() (
   # Content: sha256 and git blob id of every file.
   # DEFERRED: AB#1134 (R23)
   (cd "$dir" && tr '\n' '\0' <"$t/fpaths" | xargs -0 "${RELEASE_HASHER[@]}") 2>/dev/null \
-    | cut -c1-64 >"$t/sha" || { echo "could not be re-hashed"; exit 1; }
+    | cut -c1-64 >"$t/sha" || {
+      p="$(cd "$dir" && find . -type f ! -perm -400 -print 2>/dev/null | head -n 1)"
+      echo "could not be re-hashed${p:+: you cannot read $(show_text "${p#./}")}"
+      exit 1
+    }
   # Hashed inside the release dir with discovery stopped above it: no clone is
   # needed (an installer run from anywhere can verify), and none is read.
   (cd "$dir" && "${REL_GIT_ENV[@]}" GIT_CEILING_DIRECTORIES="${dir%/*}" \
@@ -3626,15 +3639,17 @@ render_settings() {
   # become a real absolute path in the rendered settings.json or the write
   # allowlist silently fails to match and the hook's write is blocked.
   #
-  # AB#1037 (SR-1): the store deny rules (store_deny_rules) are appended to
-  # permissions.deny here, after the merge, so no input can drop them.
-  local machine_src store_rules
+  # AB#1037 (SR-1), AB#1039: the store deny rules (store_deny_rules) are appended
+  # to permissions.deny, and the same paths (store_deny_writes) to
+  # sandbox.filesystem.denyWrite, here, after the merge, so no input can drop them.
+  local machine_src store_rules store_writes
   machine_src="$(machine_source)"
-  store_rules="$(store_deny_rules)" || return 1
+  store_rules="$(store_deny_rules)" && store_writes="$(store_deny_writes)" || return 1
   jq -S -n --arg note "$GENERATED_NOTE" \
     --arg home "$HOME" \
     --argjson allow "$MACHINE_KEY_ALLOWLIST" \
     --argjson store "$store_rules" \
+    --argjson writes "$store_writes" \
     --slurpfile base "$SRC_DIR/$SETTINGS_BASE_REL" \
     --slurpfile machine "$machine_src" \
     '
@@ -3649,38 +3664,246 @@ render_settings() {
      | if ($store | length) > 0 then
          .permissions.deny = ((.permissions.deny // []) as $d | $d + [$store[] | select(. as $r | $d | index($r) | not)])
        else . end
+     | if ($writes | length) > 0 then
+         .sandbox.filesystem.denyWrite = ((.sandbox.filesystem.denyWrite // [] | map(abshome)) as $d
+           | $d + [$writes[] | select(. as $r | $d | index($r) | not)])
+       else . end
     '
 }
 
-# store_deny_rules — the permissions.deny rules that keep every edit tool out
-# of the release store (SR-1), as a JSON array: the store itself (default
-# spelling, as named, and physically), and every ~/.claude alias into it — each
-# projected link, the forge directory, and each projected skill by name (not
-# ~/.claude/skills as a whole: an allowlisted external skill there is the
-# machine's own). Empty when no store is resolved (a sourced test). The edit
-# gate (home/hooks/gate-tracked-edit.sh) refuses the same writes by where they
-# resolve; these rules are the settings' half.
-store_deny_rules() {
-  local -a r=()
+# installed_entries — every entry of ~/.claude that is the release's, one
+# "<d or f>|<path below ~/.claude>" per line: d for what holds more of the
+# release below it. Each projected link, the forge directory, each projected
+# skill by name (not ~/.claude/skills as a whole: an allowlisted external skill
+# there is the machine's own) and the rendered settings. What a session is kept
+# from is made from this list alone, so no kind of entry can be in one rule set
+# and not in the other.
+installed_entries() {
   local link target entry name
-  if [ -z "$STORE" ]; then
-    printf '[]'
-    return 0
-  fi
-  r+=('Edit(~/.claude-harness/**)' "Edit(/$STORE/**)")
-  [ -z "$STORE_PHYS" ] || [ "$STORE_PHYS" = "$STORE" ] || r+=("Edit(/$STORE_PHYS/**)")
   while IFS='|' read -r link target; do
     [ -n "$link" ] || continue
-    if [ -d "$SRC_DIR/$target" ]; then r+=("Edit(~/.claude/$link/**)"); else r+=("Edit(~/.claude/$link)"); fi
+    if [ -d "$SRC_DIR/$target" ]; then printf 'd|%s\n' "$link"; else printf 'f|%s\n' "$link"; fi
   done < <(projections)
-  r+=("Edit(~/.claude/$FORGE_LINK_REL/**)")
+  printf 'd|%s\n' "$FORGE_LINK_REL"
   for entry in "$SRC_DIR/$SKILLS_SRC_REL"/*; do
     [ -L "$entry" ] || [ -d "$entry" ] || continue
     name="${entry##*/}"
     printf '%s' "$name" | grep -Eq "$SKILLS_NAME_ERE" || continue
-    r+=("Edit(~/.claude/$SKILLS_LINK_REL/$name/**)")
+    printf 'd|%s/%s\n' "$SKILLS_LINK_REL" "$name"
   done
+  printf 'f|settings.json\n'
+}
+
+# store_deny_rules — the permissions.deny rules that keep every edit tool out
+# of the release store (SR-1), as a JSON array: the store itself (default
+# spelling, as named, and physically), and every ~/.claude alias into it
+# (installed_entries). Each is named itself and, where it is a directory, with
+# all that is below it (AB#1039): Claude Code's documentation does not say that
+# `dir/**` matches dir. Empty when no store is resolved (a sourced test). The
+# edit gate (home/hooks/gate-tracked-edit.sh) refuses the same writes by where
+# they resolve; these rules are the settings' half. Rule syntax (`//` for the
+# file system's root, `~/`, a deny rule matching the path asked for or the file it
+# leads to): https://code.claude.com/docs/en/permissions
+store_deny_rules() {
+  local -a r=()
+  local kind rel
+  if [ -z "$STORE" ]; then
+    printf '[]'
+    return 0
+  fi
+  r+=('Edit(~/.claude-harness)' 'Edit(~/.claude-harness/**)' "Edit(/$STORE)" "Edit(/$STORE/**)")
+  [ -z "$STORE_PHYS" ] || [ "$STORE_PHYS" = "$STORE" ] || r+=("Edit(/$STORE_PHYS)" "Edit(/$STORE_PHYS/**)")
+  while IFS='|' read -r kind rel; do
+    r+=("Edit(~/.claude/$rel)")
+    [ "$kind" = f ] || r+=("Edit(~/.claude/$rel/**)")
+  done < <(installed_entries)
   jq -cn '$ARGS.positional' --args "${r[@]}"
+}
+
+# guarded_paths — the store and every installed entry of ~/.claude, one absolute
+# path per line, as named and, where that differs, physically. ~/.claude's own
+# place is taken from the home directory, never through ~/.claude: that may still
+# be a symlink when a first rollout renders, and is none when --check does.
+# Nothing when no store is resolved.
+guarded_paths() {
+  local kind rel phys
+  [ -n "$STORE" ] || return 0
+  printf '%s\n' "$STORE"
+  [ -z "$STORE_PHYS" ] || [ "$STORE_PHYS" = "$STORE" ] || printf '%s\n' "$STORE_PHYS"
+  phys="$(phys_path "$HOME")/.claude" || return 1
+  while IFS='|' read -r kind rel; do
+    printf '%s\n' "$CLAUDE_DIR/$rel"
+    [ "$phys" = "$CLAUDE_DIR" ] || printf '%s\n' "$phys/$rel"
+  done < <(installed_entries)
+}
+
+# store_deny_writes — guarded_paths as sandbox.filesystem.denyWrite entries, a
+# JSON array (AB#1039). A session that may write the directory around them (one
+# started in the home directory, a project whose settings add it) could otherwise
+# rename or remove the store or a link into it with one sandboxed command. That
+# the platform puts denyWrite before allowWrite, and that it applies one to a
+# rename, is Claude Code's behaviour and not tested here (docs/security.md).
+store_deny_writes() { guarded_paths | jq -Rcn '[inputs]'; }
+
+# ── What takes the store's protection away (AB#1039) ─────────────────────────
+# The one definition of which shared settings do: a rollout's, a rollback's and a
+# repair's preflight judges the settings it would write with it (settings_stage),
+# --check the settings in effect (check_rendered_policy), and validate-config.sh,
+# which sources this file, the ones this repo would ship.
+#
+# STORE_SETTINGS_JQ reads one settings document and prints "S<tab>setting<tab>what
+# is wrong" for each setting that is wrong by its value, and "W<tab>setting<tab>
+# path" for each path the settings open for writing, which grant_reaches_store
+# judges. The table is closed: of `sandbox` it names what is known to leave the
+# store protected, any value or the listed ones. Everything else is refused, so a
+# key that Claude Code gains later is judged by a person before it ships.
+# allowUnsandboxedCommands: true is the platform's default and so the documented
+# limit; a release that writes it down can only mean to keep it, and is refused.
+# An Edit allow rule is taken as a write grant too: Claude Code may add its path
+# to the sandbox's list (docs/security.md, Sandboxing).
+# shellcheck disable=SC2016  # jq source, not shell
+STORE_SETTINGS_JQ='
+def wrong($k; $w): "S\t\($k)\t\($w)";
+def shown: tojson | if length > 200 then .[0:200] + "..." else . end;
+def grants($k; $l):
+  if $l == null then empty
+  elif ($l | type) != "array" then wrong($k; "is not a list")
+  else $l[]
+    | if type != "string" or . == "" then wrong($k; "holds \(shown), which is not a path")
+      elif test("[[:cntrl:]]") then wrong($k; "holds \(shown): with a control character in it, where it leads cannot be told")
+      else "W\t\($k)\t\(.)" end
+  end;
+{ "sandbox": {
+    "enabled": [true], "excludedCommands": [null, []], "allowUnsandboxedCommands": [null, false],
+    "enableWeakerNestedSandbox": [null, false], "autoAllowBashIfSandboxed": "any",
+    "failIfUnavailable": "any", "filesystem": "any", "network": "any" },
+  "sandbox.filesystem": {
+    "allowWrite": "any", "denyWrite": "any", "allowRead": "any", "denyRead": "any",
+    "allowManagedReadPathsOnly": "any" },
+  "sandbox.network": {
+    "allowedDomains": "any", "deniedDomains": "any", "allowManagedDomainsOnly": "any",
+    "allowUnixSockets": [null, []], "allowAllUnixSockets": [null, false],
+    "allowLocalBinding": [null, false] } } as $known
+| { "sandbox.enabled": "so commands do not run in the sandbox",
+    "sandbox.excludedCommands": "and what it names runs outside the sandbox",
+    "sandbox.allowUnsandboxedCommands": "which lets a command leave the sandbox"
+  } as $why
+| [inputs]
+| if length == 1 and (.[0] | type) == "object" then .[0] else error("not one JSON object") end
+| (("sandbox", "sandbox.filesystem", "sandbox.network") as $at
+   | (try getpath($at / ".") catch null) as $o
+   | if $o == null then
+       if $at == "sandbox" then wrong($at; "is not set, so commands do not run in the sandbox") else empty end
+     elif ($o | type) != "object" then wrong($at; "is not an object")
+     else
+       (if $at == "sandbox" and ($o | has("enabled") | not)
+        then wrong("sandbox.enabled"; "is not set, so commands do not run in the sandbox") else empty end),
+       ($o | to_entries[] | . as $e | $known[$at][$e.key] as $ok | "\($at).\($e.key)" as $k
+        | if $ok == null then
+            wrong(if $e.key | test("^[A-Za-z0-9_]+$") then $k else "\($at).\($e.key | shown)" end;
+                  "is a setting not known to leave the release store out of a session'"'"'s reach")
+          elif $ok == "any" or any($ok[]; . == $e.value) then empty
+          else wrong($k; "is \($e.value | shown), \($why[$k] // "which is not known to leave the release store out of a session'"'"'s reach")") end)
+     end),
+  grants("sandbox.filesystem.allowWrite"; try .sandbox.filesystem.allowWrite catch null),
+  grants("permissions.additionalDirectories"; try .permissions.additionalDirectories catch null),
+  grants("permissions.allow";
+    [ (try .permissions.allow[] catch empty) | strings
+      | capture("^(Edit|Write|MultiEdit|NotebookEdit)(\\((?<p>.*)\\))?$") | .p
+      | if . == null or . == "" or . == "*" then "/"
+        elif startswith("//") then .[1:]
+        elif startswith("/") then "~/.claude" + .
+        elif startswith("~") then .
+        else empty end ])
+'
+
+# store_settings_problems — one line per setting of the settings document on stdin
+# that takes away what keeps a session out of the release store, or from which that
+# cannot be told; nothing when there is none.
+store_settings_problems() {
+  local rows kind key val why
+  if ! rows="$(jq -nr "$STORE_SETTINGS_JQ" 2>/dev/null)"; then
+    echo "whether they keep the release store protected could not be judged"
+    return 0
+  fi
+  while IFS=$'\t' read -r kind key val; do
+    case "$kind" in
+      S) printf '%s %s\n' "$key" "$val" ;;
+      W) ! why="$(grant_reaches_store "$val")" || printf '%s opens %s for writing: %s\n' "$key" "$val" "$why" ;;
+    esac
+  done < <(printf '%s\n' "$rows")
+}
+
+# grant_reaches_store <path of a write grant> — print why the grant would open the
+# release store, or an installed entry of ~/.claude, and return 0; 1 when it does
+# not. It does when it is one of guarded_paths, lies below one or holds one. The
+# spelling does not decide: ~, $HOME, a trailing slash or /**, a repeated slash and
+# a "." are read as what they mean, a path that starts with none of them from
+# ~/.claude, as Claude Code reads one in the user's settings. Then the path is
+# compared as named and physically, letter case ignored, and by asking the file
+# system whether two paths are the same directory (a symlink on the way, another
+# mount of the volume). What is left that a person must resolve (a "..", another
+# pattern or variable) is refused, not guessed. The two variables of the shipped
+# settings are the session's own directories.
+# shellcheck disable=SC2016,SC2088  # variables and ~ as they are spelled in the settings
+grant_reaches_store() {
+  local g="$1" sl=/ at a p q i
+  local -a guarded=() folded=()
+  case "/$g/" in */../*) echo 'where a path with ".." leads cannot be told; name it plainly'; return 0 ;; esac
+  case "$g" in '${PROJECT_DIR}'|'${PROJECT_DIR}'/*|'${TMPDIR}'|'${TMPDIR}'/*) return 1 ;; esac
+  # The home directory, first of all: its own name may hold any character.
+  case "$g" in
+    "$HOME"|"$HOME"/*) g="~${g#"$HOME"}" ;;
+    '$HOME'|'$HOME'/*) g="~${g#'$HOME'}" ;;
+    '${HOME}'|'${HOME}'/*) g="~${g#'${HOME}'}" ;;
+  esac
+  while :; do
+    case "$g" in
+      '*'|'**') g=/ ;;
+      */'*'|*/'**'|?*/) g="${g%/*}"; [ -n "$g" ] || g=/ ;;
+      *) break ;;
+    esac
+  done
+  case "$g" in
+    *[][*?{}\\\$]*|'~'[!/]*) echo 'where a path with a pattern, a variable or another home in it leads cannot be told; name it plainly'; return 0 ;;
+    '~'|'~/'*) g="$HOME${g#'~'}" ;;
+    /*) ;;
+    *) g="$CLAUDE_DIR/$g" ;;
+  esac
+  while :; do
+    case "$g/" in
+      *//?*) g="${g//$sl$sl/$sl}" ;;
+      */./*) g="$g/" g="${g//$sl.$sl/$sl}" g="${g%/}" ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$g" ] && [ "$g" != / ] || { echo 'that is the whole file system, the release store in it'; return 0; }
+
+  while IFS= read -r q; do guarded+=("$q"); done < <(guarded_paths; printf '%s\n' "$HOME/.claude-harness")
+  while IFS= read -r q; do folded+=("$q"); done \
+    < <(printf '%s\n' "${guarded[@]}" | LC_ALL=C tr -s / | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  for at in "$g" "$(phys_path "$g")" "$([ ! -e "$g" ] || phys_of "$g")"; do
+    [ -n "$at" ] || continue
+    a="$(printf '%s' "$at" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    for i in "${!folded[@]}"; do
+      q="${folded[$i]}"
+      case "$q/" in "$a"/*) echo "${guarded[$i]} lies in it"; return 0 ;; esac
+      case "$a/" in "$q"/*) echo "it lies in ${guarded[$i]}"; return 0 ;; esac
+    done
+  done
+  for q in "${guarded[@]}"; do
+    p="$g"
+    while [ -n "$p" ]; do
+      [ ! "$p" -ef "$q" ] || { echo "it lies in $q"; return 0; }
+      p="${p%/*}"
+    done
+    p="$q"
+    while [ -n "$p" ]; do
+      [ ! "$p" -ef "$g" ] || { echo "$q lies in it"; return 0; }
+      p="${p%/*}"
+    done
+  done
+  return 1
 }
 
 # Warn loudly about anything the overlay tried to set that we dropped.
@@ -3728,7 +3951,7 @@ PREFLIGHT_WRITES=0
 settings_stage() {
   say "== Settings =="
   warn_rejected_machine_keys
-  local rendered
+  local rendered line
   SETTINGS_RENDERED=''
   [ -z "$SETTINGS_STAGED" ] || rm -f "$SETTINGS_STAGED"
   SETTINGS_STAGED=''
@@ -3740,6 +3963,10 @@ settings_stage() {
     return 0
   fi
   SETTINGS_RENDERED="$rendered"
+  # A release is not put into effect with its own protection taken away (AB#1039).
+  while IFS= read -r line; do
+    [ -z "$line" ] || bad "the settings ${SRC_LABEL:-this release} renders would open the release store to a session's commands: $(show_text "$line"). Take it out of the release's $SETTINGS_BASE_REL and publish that as a new release; nothing was put into effect"
+  done < <(printf '%s\n' "$rendered" | store_settings_problems)
   if [ "$PREFLIGHT_WRITES" -eq 1 ] && [ -d "$CLAUDE_DIR" ] && [ ! -L "$CLAUDE_DIR" ]; then
     SETTINGS_STAGED="$CLAUDE_DIR/.settings.json.new.$$"
     if ! printf '%s\n' "$rendered" >"$SETTINGS_STAGED"; then
@@ -4267,7 +4494,7 @@ check_workspace() {
 # tracks the base automatically.
 check_rendered_policy() {
   local out="$1" base="$SRC_DIR/$SETTINGS_BASE_REL"
-  local missing
+  local missing line
 
   missing="$(jq -r --slurpfile b "$base" \
     '($b[0].permissions.ask // []) - (.permissions.ask // []) | .[]' "$out" 2>/dev/null || true)"
@@ -4309,10 +4536,23 @@ check_rendered_policy() {
       'if ($s | type) == "array" then $s - (.permissions.deny // []) | .[] else "(the rules could not be computed)" end' \
       "$out" 2>/dev/null || echo "(the rules could not be compared)")"
     if [ -n "$missing" ]; then
-      bad "$out is missing the release-store deny rules: $(show_text "$missing")"
+      bad "$out is missing the release-store deny rules: $(show_text "$missing") — repair with '$SELF_CMD'"
     else
       ok "$out denies every edit into the release store and its ~/.claude aliases"
     fi
+    # AB#1039: the same paths for the sandbox, and nothing that takes them back.
+    store_rules="$(store_deny_writes 2>/dev/null)" || store_rules=''
+    missing="$(jq -r --argjson s "${store_rules:-null}" \
+      'if ($s | type) == "array" then $s - (.sandbox.filesystem.denyWrite // []) | .[] else "(the paths could not be computed)" end' \
+      "$out" 2>/dev/null || echo "(the paths could not be compared)")"
+    if [ -n "$missing" ]; then
+      bad "$out does not keep the sandbox from writing (sandbox.filesystem.denyWrite): $(show_text "$missing") — repair with '$SELF_CMD'"
+    else
+      ok "$out keeps the sandbox from writing the release store and its ~/.claude aliases"
+    fi
+    while IFS= read -r line; do
+      [ -z "$line" ] || bad "$out opens the release store to a session's commands: $(show_text "$line")"
+    done < <(store_settings_problems <"$out")
   fi
 }
 

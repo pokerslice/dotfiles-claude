@@ -933,7 +933,9 @@ The allowlist covers new top-level keys only: below the top level, only
 Hooks of every type (`command`, `prompt`, `agent`, `mcp_tool` and `http`) and
 `sandbox` sub-keys that name something Claude Code runs, such as
 `sandbox.ripgrep`, are reviewed code that the gate does not judge; this is an
-accepted risk (operator, AB#663 round 3). An
+accepted risk (operator, AB#663 round 3). A later gate in the same script narrows it
+for `sandbox`: a key it does not know, `ripgrep` included, fails there (AB#1039, see
+[Installed release](#installed-release-partially-implemented-ab1039)). An
 operator's `~/.claude/settings.json` is not a durable place:
 `scripts/install.sh` regenerates it from `home/settings.base.json` and the
 machine overlay, so a plugin entry added there is overwritten by the next
@@ -1071,8 +1073,8 @@ Limits of what ships:
   rule matches). The terminal confirmation is
   the other half, and a program that opens a terminal of its own can answer it. What
   stops a sandboxed session is that the release store is not on the sandbox's write
-  list, and that the edit tools are denied it. A command run outside the sandbox can write the pin like
-  any other file of the user's.
+  list, and is on its `denyWrite` list, and that the edit tools are denied it. A command
+  run outside the sandbox can write the pin like any other file of the user's.
 - The Operator's own global git config and `GIT_SSH*`, `GIT_PROXY_COMMAND` and
   `GIT_ASKPASS` apply when the origin is asked, on purpose: an `insteadOf` there
   rewrites the pinned URL too. `GIT_ALLOW_PROTOCOL` does not apply.
@@ -1262,10 +1264,100 @@ names through a variable is taken to be the sourcing file's own.
   drain's unenforced review step.
   **Status:** Guidance-grade — there is no runtime enforcement preventing a user
   from editing their local `~/.claude/` files outside git, and a pull does not
-  detect such edits. Edits made through the files `install.sh` projects from
-  `home/` show up in `git status` of the dotfiles checkout; drift of the
-  generated runtime files (e.g. the rendered `settings.json`) is reported only
-  when `scripts/install.sh --check` is run. Neither is prevented.
+  detect such edits. A change to the installed release, or to the rendered
+  `settings.json`, is reported only when `install.sh --check` is run. What keeps an
+  agent session from making one is under
+  [Installed release](#installed-release-partially-implemented-ab1039).
+
+### Installed release (partially implemented, AB#1039)
+<!-- claim: installed-release -->
+
+The hooks, agents, skills and settings in effect are the rules every session runs
+under. They are the release `scripts/install.sh` exported into the release store
+(`~/.claude-harness`), reached through links in `~/.claude`, and only the
+Operator's rollout is meant to change them. Three layers keep a session from it.
+None depends on the agent's cooperation, and each has a limit.
+
+**What denies a change, and by which mechanism:**
+
+- **The edit tools: `permissions.deny`.** `install.sh` renders `Edit(…)` rules for
+  the store, for each projected link in `~/.claude`, for `~/.claude/forge`, for
+  each first-party skill and for `settings.json`, both for the entry itself and for
+  all below it (`store_deny_rules`). They are added after the machine overlay is
+  merged, so no input can drop them. Claude Code documents that a deny rule applies
+  when either the path asked for or the file it resolves to matches, that `Edit`
+  rules apply to all built-in tools that edit files (to the Write tool from
+  v2.1.228), and that the settings scopes' lists are combined, so a project cannot
+  take a rule away
+  ([permissions](https://code.claude.com/docs/en/permissions)). It does not say
+  whether `dir/**` matches `dir` itself, which is why both are rendered. The
+  `gate-tracked-edit.sh` hook refuses edit-tool writes into the store a second time,
+  by where the path resolves.
+- **Sandboxed Bash: the sandbox's write lists.** Nothing in the shipped
+  `allowWrite` covers the store or a link into it, and the same paths are rendered as
+  `sandbox.filesystem.denyWrite` (`store_deny_writes`). They are for the session that
+  may write the directory around them, one started in the home directory for example:
+  it could otherwise rename or remove a link. That a `denyWrite` entry wins over
+  a write grant, and that it stops a rename, is expected of Claude Code. It is not
+  stated on the page cited above and not tested here.
+- **Any process: file modes.** A stored release is sealed: files `0444` or `0555`,
+  directories `0555`. A plain write fails, sandboxed or not. This is no boundary
+  against the same user, who can run `chmod`, and it covers the store only: the links
+  in `~/.claude` and `settings.json` are not sealed.
+
+A release that would take the sandbox's half away is not put into effect. The
+preflight of a rollout, a rollback and a repair refuses, before anything is
+switched and by the setting's name, settings that leave the sandbox off, exclude a
+command from it, set `allowUnsandboxedCommands: true`, open unix sockets, hold a
+`sandbox` key the installer does not know, or open a path for writing that holds, is
+or lies in the store or a link into it, however it is spelled
+(`store_settings_problems`, `grant_reaches_store`). `scripts/validate-config.sh`
+judges this repo's settings files with the same function, so such a release is not
+made here. The judgment is the release's own installer's: a release from before
+AB#1039 is put into effect without it.
+
+**What is only detected.** `install.sh --check` fails and names what differs when a
+file of the release in effect is changed, missing, added or has another mode, when a
+link is not the one `install.sh` made, and when the rendered settings are not what
+the release renders. A rollback, a repair and a rollout of the same release verify the
+stored copy in the same way and refuse it. Nothing runs `--check` on its own, on a
+schedule or at a session's start: between two runs a change is in effect and not
+noticed. What it only detects:
+
+- **A command run outside the sandbox.** The agent chooses that per call
+  (`dangerouslyDisableSandbox`), and the shipped `Bash(*)` rule admits it (see
+  [Assurance levels](#assurance-levels)). Such a command can `chmod` the store and
+  change it, or replace a link. No hook and no shipped setting refuses it.
+  `sandbox.allowUnsandboxedCommands: false` does, by making Claude Code ignore the
+  parameter. It is an **operator choice and not shipped**, because a command that the
+  sandbox breaks then fails instead of being retried outside it. The place for it is
+  managed settings: the machine overlay cannot carry it, a hand edit of
+  `~/.claude/settings.json` is reported by `--check` and undone by the next run, and a
+  project's settings can be edited by a session.
+- **The same command can change what detects it.** The store's own `install.sh`
+  gives `--check`'s verdict, and the pinned origin lies beside it. After a suspected
+  change, run `--check` from a fresh clone of the origin, made for this, and compare
+  the pin it prints (see
+  [Release origin](#release-origin-partially-implemented-ab1072)).
+- **A project's own settings.** A scalar comes from the highest scope that sets it, and
+  a project's settings rank above the rendered user settings. So a project can set
+  `sandbox.enabled: false` or `allowUnsandboxedCommands: true`, and it can add to a list
+  such as `excludedCommands`. Its Bash commands then run without the sandbox, and nothing
+  in this repo prevents or reports that setting: `--check` does not judge it. What still
+  protects the release then: the edit tools' deny rules, which a project can only add to;
+  the file modes, against a plain write into the store; and `--check`, for what was
+  changed all the same. Nothing then stops a Bash command that replaces a link or
+  `settings.json`. Managed settings, which rank above a project's, would; none ship.
+- **A directory above the entries.** `~/.claude`, `~/.claude/skills` and the home
+  directory hold files of the machine's own and are not denied as such. A session that
+  may write the directory around one of them could rename it, with the links in it.
+  `--check` then fails.
+
+**Not covered.** A machine where the sandbox cannot start: `failIfUnavailable` is not
+set, and what Claude Code does then is not verified here. Live evidence: the tests read
+the rendered settings and the file system, and none starts a session, so that Claude
+Code honours the rules is taken from its documentation, or expected where the text
+above says so.
 
 ### Memory integrity (guidance-grade, aspirational)
 <!-- claim: memory-integrity -->

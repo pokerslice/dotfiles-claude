@@ -454,3 +454,211 @@ KINDS=(home/CLAUDE.md home/hooks/lib.sh home/agents/test-writer.md scripts/board
     g -C "$ORIGIN" update-ref refs/heads/main "$REL_B"
   done
 }
+
+# --- Hardening (AB#1039): supporting tests, no scenario is proved by them -------
+
+# in_installer <commands> [args...] -- the commands, with install.sh sourced (it
+# then only defines its functions) and the store named, under this test's HOME.
+in_installer() {
+  local do="$1"; shift
+  run bash -c 'root="$1" store="$2" do="$3"; shift 3; args=("$@"); set --
+    cd "$root" && . scripts/install.sh || exit 70
+    set +e; STORE="$store" STORE_PHYS="$store"; eval "$do"' _ "$REPO_ROOT" "$STORE" "$do" "$@"
+}
+
+# hardening (supporting, proves no scenario): what is denied is the installed entries, each itself and to both mechanisms
+@test "hardening (supporting, proves no scenario): the rendered settings name every installed entry to the edit tools and to the sandbox, and nothing the machine owns" {
+  mkdir -p "$CLAUDE_DIR/plans"; echo mine > "$CLAUDE_DIR/notes.md"
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  local s="$CLAUDE_DIR/settings.json" e name only
+  local -a entries=("$STORE" "$CLAUDE_DIR/CLAUDE.md" "$CLAUDE_DIR/forge" "$CLAUDE_DIR/settings.json")
+  for name in agents hooks boards templates; do entries+=("$CLAUDE_DIR/$name"); done
+  for e in "$CLAUDE_DIR"/skills/*; do entries+=("$e"); done
+  # each mechanism on its own, not one standing in for the other
+  jq 'del(.sandbox.filesystem.denyWrite)' "$s" > "$PARENT/edit-only.json"
+  jq '.permissions.deny = []' "$s" > "$PARENT/sandbox-only.json"
+  for only in edit-only sandbox-only; do
+    e="$(printf '%s\n' "${entries[@]}" | undenied "$PARENT/$only.json")"
+    [ -z "$e" ] || { echo "$only: not named: $e" >&2; return 1; }
+  done
+  # the machine's own: another skill, another file, the overlay, the session's data
+  local -a own=("$CLAUDE_DIR/skills/mine/SKILL.md" "$CLAUDE_DIR/skills" "$CLAUDE_DIR/notes.md" \
+                "$CLAUDE_DIR/plans/p.md" "$CLAUDE_DIR/settings.machine.json" "$CLAUDE_DIR")
+  [ "$(printf '%s\n' "${own[@]}" | undenied "$s" | wc -l)" -eq "${#own[@]}" ]
+}
+
+# hardening (supporting, proves no scenario): settings an earlier installer rendered are found, and a plain run repairs them
+@test "hardening (supporting, proves no scenario): --check names an installed entry missing from the settings of an earlier installer, and a plain run repairs them" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local s="$CLAUDE_DIR/settings.json"
+  # as rendered before AB#1039: only what is inside, and nothing for the sandbox
+  jq -S 'del(.sandbox.filesystem.denyWrite)
+         | .permissions.deny |= map(select(. as $r | (startswith("Edit(~/.claude/") and (endswith("/**)") | not) and . != "Edit(~/.claude/CLAUDE.md)") | not))' \
+    "$s" > "$PARENT/old.json"
+  if cmp -s "$s" "$PARENT/old.json"; then echo "nothing was taken out" >&2; return 1; fi
+  cp "$PARENT/old.json" "$s"
+  check; [ "$status" -ne 0 ]
+  findings | grep -F 'is missing the release-store deny rules: ' | grep -qF 'Edit(~/.claude/hooks)' || { findings >&2; return 1; }
+  findings | grep -F 'sandbox.filesystem.denyWrite' | grep -F "$CLAUDE_DIR/skills/drain" | grep -qF "repair with '" || { findings >&2; return 1; }
+  operator; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  # one path alone taken out is named, too
+  jq -S --arg p "$CLAUDE_DIR/forge" '.sandbox.filesystem.denyWrite -= [$p]' "$s" > "$PARENT/one.json"; cp "$PARENT/one.json" "$s"
+  check; reports "$CLAUDE_DIR/forge — repair" "one denyWrite entry removed"
+}
+
+# hardening (supporting, proves no scenario): every permission bit of a sealed release counts
+@test "hardening (supporting, proves no scenario): any permission changed in a sealed release fails --check by name, and is not repaired over" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  pristine
+  local bad=0 spec mode f
+  for spec in "u+w .release.json" "u+w scripts/install.sh" "o+w home/CLAUDE.md" "g+w home/hooks" "go-r home/CLAUDE.md" \
+              "a-r home/hooks/lib.sh" "o-x home/skills/drain" "u+s home/hooks/lib.sh"; do
+    mode="${spec%% *}" f="${spec#* }"
+    chmod "$mode" "$R/$f"
+    check; reports "$f" "chmod $mode $f" || bad=1
+    operator; [ "$status" -ne 0 ] || { echo "chmod $mode $f: a repair took it" >&2; bad=1; }
+    restore
+  done
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$bad" -eq 0 ]
+}
+
+# hardening (supporting, proves no scenario): a write grant is judged by where it leads, not by how it is spelled
+@test "hardening (supporting, proves no scenario): a write grant that reaches the store or an installed entry is refused in every spelling, and another one is not" {
+  mkdir -p "$STORE/releases/x" "$CLAUDE_DIR/agents" "$HOME/work"
+  ln -s "$HOME" "$PARENT/to-home"; ln -s "$STORE/releases" "$PARENT/to-releases"
+  ln -s "$CLAUDE_DIR/settings.json" "$PARENT/to-settings"; echo '{}' > "$CLAUDE_DIR/settings.json"
+  local -a reach=('~' '~/' '~/**' '~/*' '$HOME' '$HOME/' '${HOME}/**' "$HOME" "$HOME//" "${HOME%/*}" "${HOME%/*}/**" / // '/**' '*' '**'
+    "$STORE" "/$STORE/" '~/.claude-harness/releases/x' '~//.claude-harness' '~/./.claude-harness/.' '~/.CLAUDE-harness'
+    '~/.claude' '~/.claude/' '~/.claude/skills' '~/.claude/skills/drain' '~/.claude/hooks/x' '~/.claude/settings.json'
+    . hooks './hooks/x' '~/work/../.claude' '${PROJECT_DIR}/../..' '~/.cl*' '~/.claude/{hooks,x}' '~somebody/x' '$OTHER/x'
+    "$PARENT/to-home" "$PARENT/to-home/.claude/hooks" "$PARENT/to-releases" "$PARENT/to-releases/x/y" "$PARENT/to-settings")
+  local -a apart=('${PROJECT_DIR}' '${TMPDIR}' '${TMPDIR}/x' '$HOME/.claude/gate-log.jsonl' "$HOME/.claude/gate-log.jsonl"
+    '~/.claude/plans/**' '~/work' '~/.claude/skills/mine' '~/.claude-harness2' /opt/x debug "$PARENT/other")
+  in_installer 'for a in "${args[@]}"; do if why="$(grant_reaches_store "$a")" && [ -n "$why" ]; then echo "reach $a"; else echo "apart $a"; fi; done' \
+    "${reach[@]}" "${apart[@]}"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  diff <(printf 'reach %s\n' "${reach[@]}"; printf 'apart %s\n' "${apart[@]}") <(printf '%s\n' "$output") >&2
+}
+
+# hardening (supporting, proves no scenario): the closed table of settings that leave the store protected
+@test "hardening (supporting, proves no scenario): every shared setting that takes the store's protection away is named, an unknown sandbox key included" {
+  local row change want
+  for row in '.|' '.sandbox.autoAllowBashIfSandboxed = true|' '.sandbox.filesystem.denyWrite = ["/x"]|' '.sandbox.excludedCommands = []|' \
+             '.sandbox.allowUnsandboxedCommands = false|' '.permissions.allow += ["Edit(src/**)", "Edit(~/work/**)"]|' \
+             'del(.sandbox)|sandbox is not set' '.sandbox = false|sandbox is not an object' 'del(.sandbox.enabled)|sandbox.enabled is not set' \
+             '.sandbox.enabled = false|sandbox.enabled is false' '.sandbox.enabled = "true"|sandbox.enabled is "true"' \
+             '.sandbox.excludedCommands = ["git *"]|sandbox.excludedCommands is ["git *"]' \
+             '.sandbox.allowUnsandboxedCommands = true|sandbox.allowUnsandboxedCommands is true' \
+             '.sandbox.enableWeakerNestedSandbox = true|sandbox.enableWeakerNestedSandbox is true' \
+             '.sandbox.network.allowUnixSockets = ["/var/run/docker.sock"]|sandbox.network.allowUnixSockets is' \
+             '.sandbox.network.allowAllUnixSockets = true|sandbox.network.allowAllUnixSockets is true' \
+             '.sandbox.someNewKey = false|sandbox.someNewKey is a setting not known' \
+             '.sandbox.filesystem.disabled = true|sandbox.filesystem.disabled is a setting not known' \
+             '.sandbox.filesystem = []|sandbox.filesystem is not an object' \
+             '.sandbox.filesystem.allowWrite = "~"|sandbox.filesystem.allowWrite is not a list' \
+             '.sandbox.filesystem.allowWrite += [1]|sandbox.filesystem.allowWrite holds 1' \
+             '.sandbox.filesystem.allowWrite += ["~"]|sandbox.filesystem.allowWrite opens ~ for writing' \
+             '.permissions.additionalDirectories = ["~/.claude"]|permissions.additionalDirectories opens ~/.claude for writing' \
+             '.permissions.allow += ["Edit(~/**)"]|permissions.allow opens ~/** for writing' \
+             '.permissions.allow += ["Edit(//**)"]|permissions.allow opens /** for writing' \
+             '.permissions.allow += ["Edit(/hooks/**)"]|permissions.allow opens ~/.claude/hooks/** for writing' \
+             '.permissions.allow += ["Write"]|permissions.allow opens / for writing'; do
+    change="${row%|*}" want="${row##*|}"
+    jq "$change" "$REPO_ROOT/home/settings.base.json" > "$PARENT/case.json"
+    in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/case.json"
+    [ "$status" -eq 0 ] || { echo "$change: $output" >&2; return 1; }
+    if [ -z "$want" ]; then [ -z "$output" ] || { echo "$change was refused: $output" >&2; return 1; }
+    else grep -qF -- "$want" <<<"$output" || { echo "$change: want '$want', got: $output" >&2; return 1; }; fi
+  done
+  # what is not one settings document is not taken as harmless
+  for change in '' '{' '[]' '{} {}'; do
+    printf '%s' "$change" > "$PARENT/case.json"
+    in_installer 'store_settings_problems <"${args[0]}"' "$PARENT/case.json"
+    [ -n "$output" ] || { echo "'$change' passed" >&2; return 1; }
+  done
+}
+
+# hardening (supporting, proves no scenario): the refusal comes before the switch, and says what to do
+@test "hardening (supporting, proves no scenario): a release whose settings open the store is refused before anything is switched, by the setting's name" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/before.json"
+  # harmless as spelled; on this machine it leads into the store
+  ln -s "$STORE" "$PARENT/elsewhere"
+  g -C "$WS" checkout -q -B weaker "$REL_B"
+  jq --arg p "$PARENT/elsewhere/releases" '.sandbox.filesystem.allowWrite += [$p]' "$WS/home/settings.base.json" > "$PARENT/base"
+  cp "$PARENT/base" "$WS/home/settings.base.json"
+  mkrelease "$WS" v9.0.3; publish "$WS" v9.0.3
+  local args
+  for args in "--dry-run --release" "--release"; do
+    # shellcheck disable=SC2086  # two words on purpose
+    operator $args v9.0.3
+    [ "$status" -ne 0 ] || { echo "$args: accepted" >&2; return 1; }
+    findings | grep -F 'the settings release v9.0.3 renders' | grep -F "sandbox.filesystem.allowWrite opens $PARENT/elsewhere/releases" \
+      | grep -qF "Take it out of the release's home/settings.base.json" || { echo "$args: $output" >&2; return 1; }
+    [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+    [ ! -e "$STORE/releases/v9.0.3" ]
+    cmp "$CLAUDE_DIR/settings.json" "$PARENT/before.json"
+    [ -z "$(find "$CLAUDE_DIR" -maxdepth 1 -name '.settings.json.*')" ]
+  done
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+}
+
+# hardening (supporting, proves no scenario): a grant that comes to lead into the store after the rollout
+@test "hardening (supporting, proves no scenario): --check names a write grant that leads into the store since the rollout" {
+  g -C "$WS" checkout -q -B later "$REL_B"
+  jq '.sandbox.filesystem.allowWrite += ["~/work"]' "$WS/home/settings.base.json" > "$PARENT/base"
+  cp "$PARENT/base" "$WS/home/settings.base.json"
+  mkrelease "$WS" v9.0.3; publish "$WS" v9.0.3
+  rollout v9.0.3; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  ln -s "$STORE" "$HOME/work"
+  check; reports "sandbox.filesystem.allowWrite opens ~/work for writing" "a link into the store"
+}
+
+# exposed_section <root> -- the section of <root>'s validate-config.sh that judges
+# the shared settings, run alone there; its last line is "verdict: fail=<0|1>".
+exposed_section() {
+  { echo 'fail=0; . home/hooks/jq-neutral.sh'
+    sed -n '/^echo "== Shared settings keep the installed release out of a session.s reach (AB#1039) =="$/,/^echo "== Test-name @verifies contract/p' \
+      "$REPO_ROOT/scripts/validate-config.sh" | sed '$d'
+    echo 'echo "verdict: fail=$fail"'; } > "$PARENT/section.sh"
+  grep -q 'release_exposed_by()' "$PARENT/section.sh" || { echo "the section was not found" >&2; return 1; }
+  run bash -c 'cd "$1" && bash "$2"' _ "$1" "$PARENT/section.sh"
+}
+
+# hardening (supporting, proves no scenario): such a release is not made
+# @falsifies section:Shared settings keep the installed release out of a session's reach (AB#1039)
+@test "hardening (supporting, proves no scenario): validate-config refuses shared settings that take the store's protection away, in each settings file" {
+  exposed_section "$WS"
+  [ "$(tail -n 1 <<<"$output")" = "verdict: fail=0" ] || { echo "$output" >&2; return 1; }
+  local f row change want
+  for row in 'home/settings.base.json|.sandbox.enabled = false|sandbox.enabled is false' \
+             'settings.json|.sandbox.excludedCommands = ["bash"]|sandbox.excludedCommands is ["bash"]' \
+             'settings.example.json|.sandbox.filesystem.allowWrite += ["/Users/some.one/.claude/hooks"]|sandbox.filesystem.allowWrite opens /Users/some.one/.claude/hooks'; do
+    f="${row%%|*}" want="${row##*|}" change="${row#*|}"; change="${change%|*}"
+    jq "$change" "$REPO_ROOT/$f" > "$WS/$f"
+    exposed_section "$WS"
+    [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] && grep -qF "FAIL: $f: $want" <<<"$output" \
+      || { echo "$row: $output" >&2; return 1; }
+    cp "$REPO_ROOT/$f" "$WS/$f"
+  done
+  rm "$WS/settings.example.json"
+  exposed_section "$WS"
+  grep -qF 'FAIL: settings.example.json not found' <<<"$output"
+}
+
+# hardening (supporting, proves no scenario): the gate's own fixtures
+# @falsifies section:Shared settings keep the installed release out of a session's reach (AB#1039)
+@test "hardening (supporting, proves no scenario): validate-config judges no settings file when install.sh's definition is missing or accepts everything" {
+  local how
+  for how in 'unset -f store_settings_problems' 'store_settings_problems() { :; }' 'store_settings_problems() { echo "sandbox.enabled x"; }'; do
+    cp "$REPO_ROOT/scripts/install.sh" "$WS/scripts/install.sh"
+    printf '%s\n' "$how" >> "$WS/scripts/install.sh"
+    exposed_section "$WS"
+    [ "$(tail -n 1 <<<"$output")" = "verdict: fail=1" ] \
+      && grep -qF 'FAIL: negative control — store_settings_problems misjudged the built-in settings fixture' <<<"$output" \
+      && ! grep -qF 'keeps the sandbox on' <<<"$output" || { echo "$how: $output" >&2; return 1; }
+  done
+}
