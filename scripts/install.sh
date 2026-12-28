@@ -1182,7 +1182,7 @@ clone_git_answers() {
   [ "$CLONE_STUCK" -eq 0 ]
 }
 clone_stuck_why() {  # [checkout]
-  printf "git did not get through this clone's config (%s), or a file it names, in %s seconds — one of them may never answer; look at the include.path, core.excludesFile and core.attributesFile entries there, and for an ignore file that is no regular file" \
+  printf "git did not get through this clone's config (%s), or a file it names, in %s seconds — one of them may never answer; look at the include.path, core.excludesFile and core.attributesFile entries there, and for an ignore file that is no regular file — or the clone is too large or too slow to answer in that time" \
     "$(show_text "${1:-$REPO_DIR}/.git")" "$CLONE_WAIT"
 }
 
@@ -1246,18 +1246,20 @@ origin_net() {
 # printable ASCII (show_text, last: what is masked is matched byte for byte), all
 # user-info masked: the user-info of <url>, the origin asked, wherever it is
 # quoted (its spelling may hold a space or a quote), and then every word up to
-# its last '@' (a URL git or ssh rewrote, or shortened to user@host).
+# its last '@' (a URL git or ssh rewrote, or shortened to user@host), or up to a
+# %40 that comes before any path (SR-64).
 # LC_ALL=C and -a: GNU grep prints no line that holds a byte the locale cannot
 # decode, only that a "binary file matches" (CI-1). `|| true`: head stops after
 # three lines, which ends grep by SIGPIPE when git wrote much more, and what was
 # read by then is what is shown (SR-49).
 origin_err() {  # <url>
-  local e='' ui out=''
+  local e='' ui masked out=''
   if [ -f "$RUN_WORK/origin.err" ]; then
     e="$(LC_ALL=C grep -av '^[[:space:]]*$' "$RUN_WORK/origin.err" 2>/dev/null | head -n 3 | LC_ALL=C tr '\n' ' ' | LC_ALL=C tr -d '[:cntrl:]')" || true
   fi
-  if [ "$(origin_mask "$1")" != "$1" ]; then
-    ui="${1%@*}@"
+  masked="$(origin_mask "$1")"
+  if [ "$masked" != "$1" ]; then
+    ui="${1%"${masked##*\*\*\*@}"}"
     [[ ! "$ui" =~ $ORIGIN_SCHEME_RE ]] || ui="${ui#"${BASH_REMATCH[0]}"}"
     while [ "$ui" != @ ]; do
       case "$e" in
@@ -1267,7 +1269,7 @@ origin_err() {  # <url>
     done
     e="$out$e"
   fi
-  e="$(printf '%s' "$e" | LC_ALL=C sed -E "s|([A-Za-z][A-Za-z0-9+.-]*://)?[^[:space:]'\"]*@|\\1***@|g")"
+  e="$(printf '%s' "$e" | LC_ALL=C sed -E "s|([A-Za-z][A-Za-z0-9+.-]*://)?[^[:space:]'\"]*@|\\1***@|g; s#(^|://|[[:space:]'\"])[^[:space:]'\"/]*%40#\\1***@#g")"
   show_text "${e:-git printed nothing}"
 }
 
@@ -1306,23 +1308,30 @@ origin_show_whole() {
 # origin_mask <url> — the URL without its user-info, otherwise byte for byte: no
 # user-info, whatever the URL's shape (SR-35) — with a scheme, behind a transport
 # helper (ext::https://…), scp-like (user@host:path), without a scheme, holding a
-# '/', a space or a newline in the password. Everything before the LAST '@' is
-# masked but a leading '<scheme>://', so an '@' in a URL's path hides the host
-# too. Only an absolute or ./ ../ path is shown as it is, and only when no ':'
-# comes before the '@'. Not to be printed: origin_show is.
+# '/', a space or a newline in the password. An '@' may be written %40, and the
+# ':' before a password %3A: git decodes an ssh URL before it looks for them
+# (SR-64). Everything before the LAST '@' is masked but a leading '<scheme>://',
+# so an '@' in a URL's path hides the host too: rather too much than a password.
+# Two things are shown as they are: an absolute or ./ ../ path with no ':' before
+# its '@', and an http(s) URL with a %40 only in its path, behind a plain
+# host[:port], where nothing decodes it. Not to be printed: origin_show is.
 ORIGIN_SCHEME_RE='^[A-Za-z][A-Za-z0-9+.-]*://'
 origin_mask() {
-  local u="$1" pre=''
+  local u="$1" pre='' tail auth
+  tail="${u##*@}"
+  tail="${tail##*%40}"
+  if [ "$tail" = "$u" ]; then printf '%s' "$u"; return 0; fi
   case "$u" in
+    //*) ;;
+    /*|./*|../*)
+      case "${u%"$tail"}" in *:*|*%3[Aa]*) ;; *) printf '%s' "$u"; return 0 ;; esac ;;
     *@*) ;;
-    *) printf '%s' "$u"; return 0 ;;
-  esac
-  case "$u" in
-    //*|*:*@*) ;;
-    /*|./*|../*) printf '%s' "$u"; return 0 ;;
+    [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
+      auth="${u#*://}"
+      if [[ "${auth%%[/?#]*}" =~ $ORIGIN_AUTH_RE ]]; then printf '%s' "$u"; return 0; fi ;;
   esac
   [[ ! "$u" =~ $ORIGIN_SCHEME_RE ]] || pre="${BASH_REMATCH[0]}"
-  printf '%s***@%s' "$pre" "${u##*@}"
+  printf '%s***@%s' "$pre" "$tail"
 }
 
 # origin_url_problem <url> — why install.sh neither pins nor asks <url> (and
@@ -1348,17 +1357,38 @@ origin_mask() {
 #   - what could hold a credential, which would be stored: any '@' but the one
 #     after a plain user name (which https may not have either:
 #     origin_drop_userinfo comes first), a query or fragment in an https URL;
-#   - what git, ssh or curl read otherwise than the Operator, who confirms the URL
-#     as it is written (R71, SR-61). git decodes an ssh URL as a whole BEFORE it
-#     looks for the host, takes a bracketed part after any '@' for the host, and
-#     drops what stands before a '~' that is the second character of a path; curl
-#     decodes an https URL's host and skips an empty one. So what comes before the
-#     path has one form, ORIGIN_AUTH_RE, with no '%' in it, and in an ssh URL's
-#     path only ORIGIN_ESCAPES_RE's escapes are taken: of a printable character
-#     that git splits nothing at ('/', ':', '@', '[', ']' and '~' are such) and
-#     that is commonly escaped (a letter, a digit, '-', '.' and '_' are not: an
-#     escaped one only hides a name). An https path is sent as it is written, but
-#     for an escaped '.', which newer versions of curl resolve.
+#   - what is not asked as it is written, since the Operator confirms the URL as
+#     it is written (R71, SR-61, R74, SR-63, R75). What becomes of each kind
+#     between the pin and the request, and so what is taken:
+#       before the path, in a URL: one form, ORIGIN_AUTH_RE, with no '%' in it.
+#     git decodes an ssh URL as a whole BEFORE it looks for the host, and takes a
+#     bracketed part after any '@' for the host; curl decodes an https URL's host
+#     and skips an empty one.
+#       a host, scp-like ones too: curl and the resolver ssh asks read a host of
+#     numbers (010.0.0.1, 0x7f.1, 127.1, 2130706433) as an IPv4 address that is
+#     written otherwise, so only four decimal numbers from 0 to 255 without
+#     leading zeros are taken, at the end of an IPv6 address too. What is taken
+#     names the same server however it is rewritten: upper and lower case are one
+#     host, curl shortens an IPv6 address, a dot at the end of a name only keeps a
+#     search domain from being added, and :443 is https without a port.
+#       an https path: curl resolves '.' and '..' segments (some versions an
+#     escaped '.' too) and refuses a raw space. ORIGIN_HTTPS_PATH_RE takes the
+#     characters RFC 3986 has in a path, and escapes of others alone: not of a
+#     letter, a digit, '-', '.', '_' or '~', which mean the same unescaped, nor of
+#     '/', '\' or a control character, which a server can take for another path.
+#     These are sent as written, empty segments and slashes at the end included;
+#     git adds /info/refs, without a second '/' after one. No path is '/'.
+#       an ssh path: git decodes it, so only ORIGIN_ESCAPES_RE's escapes are
+#     taken: of a printable character that git splits nothing at ('/', ':', '@',
+#     '[', ']' and '~' are such) and that is commonly escaped (a letter, a digit,
+#     '-', '.' and '_' are not: an escaped one only hides a name). An scp-like
+#     path is not decoded, but git drops what stands before a '~' that is its
+#     second character, and a %40 in it could be the '@' after a password. ssh
+#     hands either path on as it is; '.' and '..' segments, which the server
+#     resolves, are refused there too: such a URL reads as another repository.
+#       a local path: git opens it as it is, without the slashes it ends in, or
+#     with .git after it. '.', '..' and links are then the file system's, so
+#     origin_path_workspace and origin_path_shared follow them as it does.
 ORIGIN_HELPER_RE='^[A-Za-z0-9+.-]*::'
 ORIGIN_USER_RE='^[^]@:/?#[]*@'
 ORIGIN_ANY_SCHEME_RE='^[^/:]*://'
@@ -1366,9 +1396,15 @@ ORIGIN_NAME='[A-Za-z0-9_][A-Za-z0-9_.+-]*'
 ORIGIN_HOST='([A-Za-z0-9_][A-Za-z0-9_.-]*|\[[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*\])'
 ORIGIN_AUTH_RE="^($ORIGIN_NAME@)?$ORIGIN_HOST(:([1-9][0-9]{0,4}))?\$"
 ORIGIN_SCP_RE="^($ORIGIN_NAME@)?$ORIGIN_HOST:(.+)\$"
+ORIGIN_SCP_PORT_RE='^\[[^]:]*:[0-9]+\]:'
+ORIGIN_BYTE='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+ORIGIN_IPV4_RE="^$ORIGIN_BYTE\\.$ORIGIN_BYTE\\.$ORIGIN_BYTE\\.$ORIGIN_BYTE\$"
+ORIGIN_NUMBERS_RE='^(0[Xx][0-9A-Fa-f]*|[0-9]+)(\.+(0[Xx][0-9A-Fa-f]*|[0-9]+))*\.*$'
+ORIGIN_HTTPS_CHARS_RE="^[A-Za-z0-9._~!\$&'()*+,;=:/%-]*\$"
+ORIGIN_HTTPS_PATH_RE="^([A-Za-z0-9._~!\$&'()*+,;=:/-]|%(2[0-9A-Ca-c]|3[A-Fa-f]|40|5[BDEbde]|60|7[B-Db-d]|[89A-Fa-f][0-9A-Fa-f]))*\$"
 ORIGIN_ESCAPES_RE='^[^%]*(%(2[0-9A-Ca-c]|3[B-Fb-f]|5[CEce]|60|7[B-Db-d])[^%]*)*$'
 origin_url_problem() (
-  local u="$1" rest="$1" kind=scp why='' p='' w before
+  local u="$1" rest="$1" kind=scp why='' p='' w before host=''
   LC_ALL=C
   if [ "${#u}" -gt "$ORIGIN_MAX" ]; then
     echo "a URL of more than $ORIGIN_MAX characters is not one install.sh asks"
@@ -1399,7 +1435,9 @@ origin_url_problem() (
   elif [ "$kind" = relative ]; then
     why="a relative path is refused: name a local origin by its absolute path"
   elif [ "$kind" = path ]; then
-    case "$u" in *:*@*) why="a ':' before an '@' is refused: it could be a password, which is never stored" ;; esac
+    case "$u" in
+      *:*@*|*:*%40*|*%3[Aa]*@*|*%3[Aa]*%40*) why="a ':' before an '@' is refused, also where either is written as an escape: it could be a password, which is never stored" ;;
+    esac
     # The paths git opens for it: without the slashes it ends in, which git
     # strips (R65), and <path>.git where <path> is no repository.
     p="$(origin_path_plain "$u")"
@@ -1422,20 +1460,35 @@ origin_url_problem() (
     if [ -n "$why" ]; then :
     elif [[ "$before" = *%* ]]; then
       why="a '%' in the user name or the host is refused: it can stand for a character that makes it another host, or hide a password"
+    elif [ "$kind" = scp ] && [[ "$u" =~ $ORIGIN_SCP_PORT_RE ]]; then
+      why="a port in brackets is refused: write ssh://[user@]host:port/path"
     elif [[ "$rest" = *@* ]]; then
       why="an '@' after anything but a plain user name is refused: what comes before it could be a password, which is never stored"
       case "$u" in https://*) why="$why (write an '@' in the path as %40)" ;; esac
     elif [ "$kind" = scp ]; then
       if [[ ! "$u" =~ $ORIGIN_SCP_RE ]]; then
-        why="it is neither a URL, nor user@host:path, nor an absolute path (the host is a plain name, or an IPv6 address in brackets; a port needs an ssh:// URL)"
+        why="it is neither a URL, nor user@host:path, nor an absolute path (a user name is letters, digits, '.', '_', '+' and '-', the host a plain name, or an IPv6 address in brackets; a port needs an ssh:// URL)"
       else
-        case "${BASH_REMATCH[3]}" in [!/]'~'*) why="a '~' as the second character of the path is refused: git leaves out the first one" ;; esac
+        host="${BASH_REMATCH[2]}" p="${BASH_REMATCH[3]}"
+        case "$p" in
+          [!/]'~'*) why="a '~' as the second character of the path is refused: git leaves out the first one" ;;
+          *%40*) why="a %40 in the path is refused: it could stand for the '@' after a password, which is never stored" ;;
+        esac
       fi
     elif [[ ! "$before" =~ $ORIGIN_AUTH_RE ]] || [ "${BASH_REMATCH[4]:-1}" -gt 65535 ]; then
-      why="what comes before its path is not a plain [user@]host[:port]: a host is a name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+      why="what comes before its path is not a plain [user@]host[:port]: a user name is letters, digits, '.', '_', '+' and '-', a host is a name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
     else
+      host="${BASH_REMATCH[2]}"
       case "$u" in
-        https://*) case "$p" in *%2[Ee]*) why="an escaped '.' (%2E) in the path is refused: write the '.' itself, so that the path is asked as it is shown" ;; esac ;;
+        https://*)
+          if [[ "$p" = *%2[Ee]* ]]; then
+            why="an escaped '.' (%2E) in the path is refused: curl may resolve it like a '.' of its own; write a '.' in a name as it is"
+          elif [[ ! "$p" =~ $ORIGIN_HTTPS_CHARS_RE ]]; then
+            why="a character in its path is refused that no https path holds as it is: write it as its escape, a space as %20"
+          elif [[ ! "$p" =~ $ORIGIN_HTTPS_PATH_RE ]]; then
+            why="an escape in its path is refused: a '%' stands before two hex digits, and never for a letter, a digit, '-', '_' or '~', which are written as they are, nor for a '/', a '\\' or a control character, which can be read as another path"
+          fi
+          ;;
         *)
           if [ -z "$p" ]; then why="it names no path on the host"
           elif [[ ! "$p" =~ $ORIGIN_ESCAPES_RE ]]; then
@@ -1444,12 +1497,32 @@ origin_url_problem() (
           ;;
       esac
     fi
+    if [ -n "$why" ]; then :
+    elif origin_host_rewritten "$host"; then
+      why="a host of numbers is refused unless it is four decimal ones from 0 to 255, without leading zeros or a dot at the end: any other is read as an address that is not the one written"
+    else
+      case "/$p/" in
+        */./*|*/../*) why="a '.' or '..' segment in the path is refused: it is resolved on the way, so another repository is asked than the URL reads as; write the path it leads to" ;;
+      esac
+    fi
   fi
   [ -n "$why" ] || exit 0
   [ -z "$u" ] || u="$(origin_show "$u")"
   echo "${u:-an empty URL} is not one install.sh asks: $why"
   exit 1
 )
+
+# origin_host_rewritten <host> — is it a host of numbers, or an IPv6 address that
+# ends in some, other than an IPv4 address as everything writes it?
+origin_host_rewritten() {
+  local h="$1"
+  case "$h" in
+    \[*.*) h="${h##*:}"; h="${h%]}" ;;
+    \[*) return 1 ;;
+    *) [[ "$h" =~ $ORIGIN_NUMBERS_RE ]] || return 1 ;;
+  esac
+  [[ ! "$h" =~ $ORIGIN_IPV4_RE ]]
+}
 
 # origin_path_workspace <absolute path> — print the git checkout that <path>, a
 # directory above it, or a symlink on the way to it lies in or leads through, and
@@ -1483,27 +1556,42 @@ origin_path_gitfile() {
 }
 
 # origin_path_shared <absolute path> — print a directory on the way to the local
-# origin <path>, or that path itself, which group or others can write, the nearest
-# first, and return 0; 1 when there is none. Every link on the way is followed.
-# Such an origin is pinned with a warning, not refused (SR-58): what an agent
-# session can write is more than the mode bits say (its project, its temp
-# directory), so this names the plain case and docs/security.md the rule.
+# origin <path>, or that path itself, which group or others can write, the one
+# the way comes to last, and return 0; 1 when there is none. The way is walked as
+# the file system does it, and every directory it passes counts, one that a link
+# leads into and another link or a '..' out of again included: who can write there
+# can send it elsewhere. <path>.git is walked too, which git opens where <path> is
+# no repository. Such an origin is pinned with a warning, not refused (SR-58):
+# what an agent session can write is more than the mode bits say (its project, its
+# temp directory), so this names the plain case and docs/security.md the rule.
 origin_path_shared() {
-  local p at d
+  local p todo out c t n seen='//' found=''
   p="$(origin_path_plain "$1")"
-  [ -e "$p" ] || p="$p.git"
-  while [ -n "$p" ]; do
-    at="$(link_leads_to "$p")" || at=''
-    while [ -n "$at" ]; do
-      d="$(perms "$at" 2>/dev/null)" || d=''
-      case "$d" in *[2367][0-7]|*[0-7][2367]) printf '%s' "$at"; return 0 ;; esac
-      [ "$at" != / ] || break
-      at="${at%/*}"
-      at="${at:-/}"
+  for todo in "$p/" "$p.git/"; do
+    out='' n=0
+    while [ -n "$todo" ]; do
+      c="${todo%%/*}" todo="${todo#*/}"
+      if [ "$c" = .. ]; then
+        out="${out%/*}"
+      elif [ -n "$c" ] && [ "$c" != . ]; then
+        if [ -L "$out/$c" ]; then
+          n=$((n + 1))
+          [ "$n" -le 40 ] || break
+          t="$(readlink "$out/$c")" || break
+          case "$t" in /*) out='' ;; esac
+          todo="$t/$todo"
+        else
+          out="$out/$c"
+        fi
+      fi
+      # once each: a link starts again at /, which would then be the last
+      case "$seen" in *"//$out//"*) continue ;; esac
+      seen="$seen$out//"
+      case "$(perms "${out:-/}" 2>/dev/null)" in *[2367][0-7]|*[0-7][2367]) found="${out:-/}" ;; esac
     done
-    p="${p%/*}"
   done
-  return 1
+  [ -n "$found" ] || return 1
+  printf '%s' "$found"
 }
 
 # origin_drop_userinfo <http(s) URL> — the URL with ALL its user-info (a user

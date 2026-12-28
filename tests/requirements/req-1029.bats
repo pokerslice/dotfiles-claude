@@ -1691,6 +1691,11 @@ plant_resolver() {
     "$S::pw@h.invalid:x" "u:$S@h.invalid:x" "$S@h.invalid:x" "u:$S@h.invalid/x" "$S@h.invalid/x"
     "//u:$S@h.invalid/x" "/u:$S@h.invalid/x" "./u:$S@h.invalid/x" "-u:$S@h.invalid/x" "https:/u:$S@h.invalid/x" "1x://u:$S@h.invalid/x"
     "https://u:$S${nl}more@h.invalid/x"
+    # the '@', and the ':', written as escapes (SR-64)
+    "ssh://git%3A$S%40h.invalid/x" "ssh://git%3a$S@h.invalid/x" "ssh://git:$S%40h.invalid/x" "ssh://$S%40h.invalid/x" "ssh://u%3A$S%2Fmore%40h.invalid/x"
+    "ssh://u%3A$S/more%40h.invalid/x" "git+ssh://u%3A$S%40h.invalid/x" "SSH://u%3A$S%40h.invalid/x" "https://u%3A$S%40h.invalid/x" "https://u:$S%40h.invalid/x"
+    "https://$S%40h.invalid:443/x" "http://u:$S/more%40h.invalid/x" "ext::https://u%3A$S%40h.invalid/x" "u%3A$S%40h.invalid:x" "u:$S%40h.invalid:x" "$S%40h.invalid/x"
+    "/u:$S%40h.invalid/x" "/u%3A$S%40h.invalid/x" "/u%3a$S@h.invalid/x" "//u%3A$S%40h.invalid/x"
   )
   cat > "$PARENT/show.sh" <<'SH'
 f="$1" u="$2" err="$3"; set --; . "$f"
@@ -1714,9 +1719,14 @@ SH
   run bash "$PARENT/show.sh" "$WS/scripts/install.sh" "https://h.invalid/x" "$PARENT/err"
   lacks "$S" -
   grep -qF 'https://***@other.invalid/x' <<<"$output"
+  printf "fatal: unable to access 'https://u%%3A%s%%40other.invalid/x': no\n%s%%40h.invalid: no\n" "$S" "$S" > "$PARENT/err/origin.err"
+  run bash "$PARENT/show.sh" "$WS/scripts/install.sh" "https://h.invalid/x" "$PARENT/err"
+  lacks "$S" -
+  grep -qF "'https://***@other.invalid/x'" <<<"$output"
   # controls: what has no user-info is shown as it is
   : > "$PARENT/err/origin.err"
-  for u in "https://h.invalid/x.git" "/srv/me@corp/x.git" "../a@b/x.git" "h.invalid:x.git"; do
+  for u in "https://h.invalid/x.git" "/srv/me@corp/x.git" "../a@b/x.git" "h.invalid:x.git" \
+           "https://h.invalid/~me%40corp/x%3Ay.git" "https://[fd00::10]:443/me%40corp" "/srv/me%40corp/x.git"; do
     run bash "$PARENT/show.sh" "$WS/scripts/install.sh" "$u" "$PARENT/err"
     grep -qxF "show=$u" <<<"$output" || { echo "$u: $output" >&2; return 1; }
   done
@@ -1728,7 +1738,8 @@ SH
   lacks "$S" -
   # and the clone's origin, in the warning that it is not the pinned one (AB#1072)
   pin
-  for u in "ext::https://u:$S@h.invalid/x" "https://h.invalid/x?token=$S" "https://h.invalid/x#$S"; do
+  for u in "ext::https://u:$S@h.invalid/x" "https://h.invalid/x?token=$S" "https://h.invalid/x#$S" \
+           "ssh://git%3A$S%40h.invalid/x" "https://u%3A$S%40h.invalid/x"; do
     g -C "$WS" remote set-url origin "$u"
     run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
     grep -qE "^warn: this clone names another origin \(.*h\.invalid" <<<"$output" || { echo "$output" >&2; return 1; }
@@ -4285,11 +4296,12 @@ as_read() {
            "ssh://git%40shared.invalid%2Fhome%2Fmallory%2F@github.invalid/x=>$pc" "ssh://git%3A$S@github.invalid/o/harness.git=>$pc" "ssh://u%3a$S@h.invalid/x=>$pc" \
            "git+ssh://git%40evil.invalid%2F@h.invalid/x=>$pc" "ssh+git://git%40evil.invalid%2F@h.invalid/x=>$pc" "ssh://h.invalid%3A22/x=>$pc" "git%3A$S@h.invalid:x=>$pc" \
            "ssh://git@github.invalid/org%40[evil.invalid]/repo.git=>$esc" "ssh://git@h.invalid/%7Emallory/x=>$esc" "ssh://git@h.invalid/a%2Fb=>$esc" "ssh://git@h.invalid/a%2fb=>$esc" \
-           "ssh://git@h.invalid/a%3Ab=>$esc" "ssh://git@h.invalid/a%5Bb%5D=>$esc" "ssh://git@h.invalid/a/%2e%2E/b=>$esc" "ssh://git@h.invalid/%65vil/x=>$esc" "ssh://git@h.invalid/a%0Ab=>$esc" \
+           "ssh://git@h.invalid/a%3Ab=>$esc" "ssh://git@h.invalid/a%5Bb%5D=>$esc" "ssh://dom\\me@h.invalid/x=>a user name is letters, digits" "ssh://git@h.invalid/a/%2e%2E/b=>$esc" "ssh://git@h.invalid/%65vil/x=>$esc" "ssh://git@h.invalid/a%0Ab=>$esc" \
            "ssh://git@h.invalid/a%1b[2J=>$esc" "ssh://git@h.invalid/a%7F=>$esc" "ssh://git@h.invalid/a%00b=>$esc" "ssh://git@h.invalid/%C3%A9=>$esc" "ssh://git@h.invalid/a%zz=>$esc" "ssh://git@h.invalid/a%2=>$esc" \
            "ssh://git@[evil.invalid]github.invalid/org/repo.git=>$form" "ssh://git@[fd00::10]github.invalid/x=>$form" "ssh://[evil.invalid]/x=>$form" "ssh://git@[fd00:22]/x=>$form" "ssh://git@h.invalid?x/y=>$form" \
            "ssh://git@h.invalid:99999/x=>$form" "ssh://git@h.invalid:22:33/x=>$form" "ssh://git@h.invalid:/x=>$form" "ssh://@h.invalid/x=>$form" "ssh://git@-oX/x=>$form" "ssh:///h.invalid/x=>$form" \
            "ssh://git@h.invalid=>it names no path" "ssh://git@h.invalid/a@[evil.invalid]/x=>an '@' after anything but a plain user name" "git@h.invalid:x@[evil.invalid]:y=>an '@' after anything but a plain user name" \
+           "[git@h.invalid:22]:x=>write ssh://[user@]host:port/path" "[h.invalid:22]:x=>write ssh://[user@]host:port/path" \
            "git@h.invalid:a~evil/x=>a '~' as the second character of the path" "git@[h.invalid:22]:x=>$scp" "git@[evil.invalid]h.invalid:x=>$scp" "@h.invalid:x=>$scp" \
            "https://%65vil.invalid/x=>$pc" "https:///evil.invalid/x=>$form" "https://github.invalid\\.evil.invalid/x=>$form" "https://h.invalid:99999/x=>$form" "https://h.invalid/good/%2e%2E/evil/x=>an escaped '.'"; do
     run bash "$WS/scripts/install.sh" --set-origin "${u%%=>*}" </dev/null
@@ -4312,6 +4324,151 @@ as_read() {
   [ "$status" -eq 1 ]
   says "bash scripts/install.sh --set-origin <url>"
   [ ! -s "$SSH_ASKED" ] || { echo "ssh was run: $(cat "$SSH_ASKED")" >&2; return 1; }
+}
+
+# https_asked <url> — the URL curl asks for when git is given <url>: git adds
+# info/refs, and curl normalizes the whole before it connects, which it does not
+# get to: its proxy is a closed port of this machine.
+https_asked() {
+  local u="$1"
+  case "$u" in */) ;; *) u="$u/" ;; esac
+  curl -q -g -s -o /dev/null --noproxy '' --proxy http://127.0.0.1:1 -w '%{url_effective}' "${u}info/refs?service=git-upload-pack" || true
+}
+# git_was_given <words> — the last argument of the first git command <words> in
+# the trace $PARENT/trace, in which git quotes each for a shell.
+git_was_given() {
+  local args
+  args="$(sed -n "s/^.*trace: $1 //p" "$PARENT/trace" | head -n 1)"
+  eval "set -- $args"
+  [ "$#" -eq 0 ] || printf '%s' "${!#}"
+}
+
+# hardening (supporting, proves no scenario): R74 SR-63 R75 — the same for the kinds ssh is not asked for
+@test "hardening (supporting, proves no scenario): R74 SR-63 R75 the URL curl asks for every https form --set-origin accepts, and the path git opens for every local one, are the ones it shows" {
+  local u shown given asked n=0 taken=24 p="$PARENT/local"
+  local -a closed=(env https_proxy=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 no_proxy= NO_PROXY= GIT_TRACE="$PARENT/trace")
+  # controls: curl's answer shows what it rewrites
+  [ "$(https_asked https://github.invalid/trusted/harness.git/../../mallory/harness.git)" = "https://github.invalid/mallory/harness.git/info/refs?service=git-upload-pack" ]
+  [ "$(https_asked https://010.0.0.1/x)" = "https://8.0.0.1/x/info/refs?service=git-upload-pack" ]
+  # the first $taken are taken; of the rest, which curl or a resolver reads
+  # otherwise, whatever is taken would have to be asked as shown
+  for u in https://github.invalid/org/repo.git https://gitlab.invalid/group/sub/subsub/repo.git https://dev.azure.invalid/org/My%20Project/_git/My%20Repo \
+           https://h.invalid:8443/x.git https://h.invalid:443/x https://h.invalid:65535/x 'https://[fd00::10]/x.git' 'https://[fd00::10]:8443/x' 'https://[::ffff:192.0.2.1]/x' \
+           https://192.0.2.1/x https://0.0.0.255:1/x https://10.h.invalid/x https://H.Invalid/Org/x https://my_host-1.h.invalid./x \
+           https://h.invalid https://h.invalid/ https://h.invalid/x.git/ https://h.invalid//a//x.git// \
+           https://h.invalid/.github/..x/y../.../z. 'https://h.invalid/~me/x' "https://h.invalid/a!\$&'()*+,;=:b" 'https://h.invalid/me%40corp/%C3%A9/%3a%22%5b' https://h.invalid/a%2520b https://h.invalid/a%23b%3Fc \
+           https://github.invalid/trusted/harness.git/../../mallory/harness.git https://h.invalid/a/./b https://h.invalid/a/.. https://h.invalid/a/. https://h.invalid/../a \
+           https://010.0.0.1/x https://0x7f.1/x https://0X7F.0.0.1/x https://127.1/x https://2130706433/x 'https://[::ffff:010.0.0.1]/x' https://h.invalid:0443/x 'https://h.invalid/a b'; do
+    n=$((n + 1))
+    run bash "$WS/scripts/install.sh" --dry-run --set-origin "$u"
+    if [ "$status" -ne 0 ]; then
+      [ "$n" -gt "$taken" ] || { echo "$u: $output" >&2; return 1; }
+      continue
+    fi
+    shown="$(sed -n 's/^  to be pinned: //p' <<<"$output")"
+    [ "$shown" = "$u" ] || { echo "$u is shown as $shown" >&2; return 1; }
+    pin "$u"
+    : > "$PARENT/trace"
+    run "${closed[@]}" bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+    [ "$status" -eq 1 ]
+    says "could not ask origin ($u)"
+    given="$(git_was_given 'run_command: git remote-https')"
+    [ "$given" = "$shown" ] || { echo "shown as $shown, given to git-remote-https as $given" >&2; return 1; }
+    asked="$(https_asked "$given")"
+    [ "$asked" = "${shown%/}/info/refs?service=git-upload-pack" ] || { echo "shown as $shown, asked as $asked" >&2; return 1; }
+    rm -rf "$STORE"
+  done
+  # a local path: '..' after a link is taken from where the link leads, where a
+  # reading of the text alone finds nothing
+  mkdir -p "$p/else/dir" "$p/a b:c/%2e%2e" "$p/it's"
+  for u in "$p/else/x.git" "$p/a b:c/x.git" "$p/a b:c/%2e%2e/x.git" "$p/it's/x.git"; do git clone -q --bare "$ORIGIN" "$u"; done
+  ln -s "$p/else/dir" "$p/link"
+  ln -s else/x.git "$p/by-link"
+  for u in "$ORIGIN" "$ORIGIN/" "$ORIGIN//" "${ORIGIN%.git}" "$p/a b:c/x.git" "$p/a b:c/%2e%2e/x" "$p/it's/x.git" "$p//else/./x.git" "$p/it's/../else/x.git" "$p/link/../x.git" "$p/by-link"; do
+    run bash "$WS/scripts/install.sh" --dry-run --set-origin "$u"
+    [ "$status" -eq 0 ] || { echo "$u: $output" >&2; return 1; }
+    shown="$(sed -n 's/^  to be pinned: //p' <<<"$output")"
+    pin "$u"
+    : > "$PARENT/trace"
+    GIT_TRACE="$PARENT/trace" run bash "$WS/scripts/install.sh" --no-mcp --dry-run --release "$REL_A"
+    [ "$status" -eq 0 ] || { echo "$u: $output" >&2; return 1; }
+    given="$(git_was_given 'built-in: git upload-pack')"
+    [ "$given" = "$u" ] && [ "$shown" = "$u" ] || { echo "$u is shown as $shown and opened as $given" >&2; return 1; }
+    rm -rf "$STORE"
+  done
+}
+
+# hardening (supporting, proves no scenario): R74 SR-63 R75 SR-64 — and every other form is refused
+@test "hardening (supporting, proves no scenario): R74 SR-63 R75 SR-64 a '.' or '..' segment, a host of numbers curl or a resolver reads as another, and a character or escape an https path does not keep are refused, by --set-origin and as a pin, and no escaped password is printed" {
+  local S u; S="$(random_secret)"
+  local seg="a '.' or '..' segment in the path is refused" num="a host of numbers is refused" raw="a character in its path is refused" esc="an escape in its path is refused" pc="a '%' in the user name or the host is refused"
+  for u in "https://github.invalid/trusted/harness.git/../../mallory/harness.git=>$seg" "https://h.invalid/a/../b=>$seg" "https://h.invalid/a/./b=>$seg" "https://h.invalid/a/..=>$seg" "https://h.invalid/a/.=>$seg" \
+           "https://h.invalid/../a=>$seg" "https://h.invalid/./a=>$seg" "https://h.invalid/a/../=>$seg" "https://h.invalid/a//..//b=>$seg" \
+           "ssh://git@h.invalid/srv/trusted.git/../mallory.git=>$seg" "ssh://git@h.invalid/./x=>$seg" "git+ssh://git@h.invalid/a/..=>$seg" \
+           "git@h.invalid:trusted.git/../mallory.git=>$seg" "git@h.invalid:../x.git=>$seg" "git@h.invalid:..=>$seg" "git@h.invalid:/a/./x=>$seg" \
+           "https://h.invalid/a/%2e%2E/b=>an escaped '.' (%2E)" "https://h.invalid/a/.%2e/b=>an escaped '.' (%2E)" "https://h.invalid/x%2Egit=>an escaped '.' (%2E)" \
+           "https://010.0.0.1/x=>$num" "https://0x7f.1/x=>$num" "https://0X7F.0.0.1/x=>$num" "https://127.1/x=>$num" "https://2130706433/x=>$num" "https://0/x=>$num" "https://0x/x=>$num" "https://192.0.2.1./x=>$num" \
+           "https://192.0.2.256/x=>$num" "https://192.0.2.1.5/x=>$num" "https://192.0.2.01:443/x=>$num" "https://1..2/x=>$num" "https://[::ffff:010.0.0.1]/x=>$num" "https://[::127.1]/x=>$num" \
+           "ssh://git@010.0.0.1/x=>$num" "ssh://0x7f.1:22/x=>$num" "ssh://git@[::ffff:010.0.0.1]/x=>$num" "git@2130706433:x=>$num" "127.1:x=>$num" \
+           "https://h.invalid/a b=>a space as %20" "https://h.invalid/trusted\\..\\mallory=>$raw" "https://h.invalid/a[b]=>$raw" "https://h.invalid/a\"b=>$raw" "https://h.invalid/{a,b}=>$raw" "https://h.invalid/a|b^c=>$raw" "https://h.invalid/<a>\`b=>$raw" \
+           "https://h.invalid/a%2F..%2Fb=>$esc" "https://h.invalid/a%2fb=>$esc" "https://h.invalid/a%5C..%5Cb=>$esc" "https://h.invalid/%6Dallory=>$esc" "https://h.invalid/%7Eme=>$esc" "https://h.invalid/a%2Db=>$esc" "https://h.invalid/a%5fb=>$esc" "https://h.invalid/a%31=>$esc" \
+           "https://h.invalid/a%00b=>$esc" "https://h.invalid/a%0d%0Ab=>$esc" "https://h.invalid/a%7F=>$esc" "https://h.invalid/a%zz=>$esc" "https://h.invalid/a%2=>$esc" "https://h.invalid/a%=>$esc" \
+           "ssh://git%3A$S%40h.invalid/x.git=>$pc" "https://u%3A$S%40h.invalid/x=>$pc" "u%3A$S%40h.invalid:x=>$pc" "u:$S%40h.invalid:x=>a %40 in the path is refused" "ssh://u:$S/more%40h.invalid/x=>not a plain [user@]host[:port]" \
+           "/u:$S%40h.invalid/x=>could be a password" "/u%3A$S%40h.invalid/x=>could be a password" "/u%3a$S@h.invalid/x=>could be a password"; do
+    run bash "$WS/scripts/install.sh" --set-origin "${u%%=>*}" </dev/null
+    [ "$status" -eq 1 ] || { echo "$u: $output" >&2; return 1; }
+    says "is not one install.sh asks: " && says "${u##*=>}" || { echo "$u" >&2; return 1; }
+    lacks "$S" - || { echo "$u: $output" >&2; return 1; }
+    [ ! -e "$STORE" ]
+  done
+  # controls: the same shapes in ssh forms that hold a name or an address
+  for u in ssh://git@192.0.2.1/x git@192.0.2.1:x '[::ffff:192.0.2.1]:x' ssh://10.h.invalid/x 1.a:x ssh://git@h.invalid/.a/..b/c. git@h.invalid:.config.git git@h.invalid:~/x; do
+    run bash "$WS/scripts/install.sh" --dry-run --set-origin "$u"
+    [ "$status" -eq 0 ] || { echo "$u: $output" >&2; return 1; }
+  done
+  # one that an earlier installer pinned is not asked either
+  for u in https://github.invalid/trusted/harness.git/../../mallory/harness.git https://010.0.0.1/x; do
+    pin "$u"
+    : > "$PARENT/trace"
+    GIT_TRACE="$PARENT/trace" https_proxy=http://127.0.0.1:1 no_proxy='' NO_PROXY='' run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+    [ "$status" -eq 1 ]
+    says "bash scripts/install.sh --set-origin <url>"
+    lacks remote-https "$PARENT/trace"
+  done
+}
+
+# hardening (supporting, proves no scenario): R74 — '..', '.' and links in a local origin are judged as the file system follows them
+@test "hardening (supporting, proves no scenario): R74 the checkout guard and the shared-directory warning of --set-origin follow every '..', '.' and link in a local origin, one that leaves again included" {
+  local u at="$PARENT/shared" p="$PARENT/plain"
+  mkdir -p "$p/deep" "$p/x" "$at/d" "$PARENT/own/deep"
+  git clone -q --bare "$ORIGIN" "$WS/inside.git"
+  git clone -q --bare "$ORIGIN" "$PARENT/own/o.git"
+  ln -s "$WS/home" "$p/into"
+  ln -s "$WS/home/../../own/o.git" "$p/across"
+  for u in "$p/into/../inside.git" "$p/./deep/../../ws/./inside.git" "$WS/home/../../own/o.git" "$p/across" "$p/into/../../own/o.git"; do
+    # control: git takes it
+    git ls-remote "$u" "refs/tags/$REL_A" | grep -q "$REL_A" || { echo "git does not take $u" >&2; return 1; }
+    run bash "$WS/scripts/install.sh" --set-origin "$u" </dev/null
+    [ "$status" -eq 1 ]
+    says "a git checkout ($WS)" || { echo "$u" >&2; return 1; }
+  done
+  # through a directory others can write, and out of it again
+  ln -s "$PARENT/own/o.git" "$at/onward"
+  ln -s "$at/onward" "$PARENT/own/chain"
+  ln -s "$at/d/../../own/o.git" "$PARENT/own/dots"
+  mkdir "$PARENT/own/empty"
+  ln -s "$at/onward" "$PARENT/own/empty.git"
+  chmod 1777 "$at"
+  for u in "$at/onward" "$PARENT/own/chain" "$PARENT/own/dots" "$at/d/../../own/o.git" "$PARENT/own/deep/../chain" "$PARENT/own/empty"; do
+    git ls-remote "$u" "refs/tags/$REL_A" | grep -q "$REL_A" || { echo "git does not take $u" >&2; return 1; }
+    run bash "$WS/scripts/install.sh" --dry-run --set-origin "$u"
+    [ "$status" -eq 0 ] || { echo "$u: $output" >&2; return 1; }
+    says "warn: $at, on the way to that origin, is writable by group or others" || { echo "$u" >&2; return 1; }
+  done
+  # control: beside it
+  run bash "$WS/scripts/install.sh" --dry-run --set-origin "$PARENT/own/deep/../o.git"
+  [ "$status" -eq 0 ]
+  lacks "warn: $at, " -
 }
 
 # two_releases — release B over A, with a clone whose git wiring is not set yet
@@ -4356,6 +4513,7 @@ two_releases() {
 @test "hardening (supporting, proves no scenario): R72 a FIFO that core.excludesFile or core.attributesFile names, or that is an ignore file, hangs neither --check-workspace, a rollback, a repair, a migration nor the check of a store in a checkout" {
   local how farm
   two_releases
+  # attributesFile is a control: none of these git calls opens it (R78)
   for how in excludesFile info/exclude .gitignore attributesFile; do
     cp "$PARENT/config.set" "$WS/.git/config"
     rm -rf "$WS/.git/info/exclude" "$WS/deep"

@@ -972,15 +972,28 @@ before the first rollout. The pin is one URL in the release store
   URL, a local path in a git checkout or led through one, and any byte outside
   printable ASCII. No password is stored: an https URL's user-info is dropped,
   and a password in an ssh URL, percent-encoded or not, is refused.
-- The host, the user and the path that `--set-origin` shows are the ones asked.
-  git decodes an ssh URL before it looks for the host, and curl an https URL's
-  host, so what comes before the path must be a plain `[user@]host[:port]` with
-  no `%` in it, brackets only around an IPv6 address. In an ssh URL's path only
-  the escape of a character that means nothing there (a space, `%20`) is taken,
-  never one of an `@`, a `/`, a `:`, a letter, a digit, a control character or a
-  byte outside ASCII. `host:x~y`, of which git asks `~y`, is refused. (What a
-  server answers with, a redirect of an https origin included, and what the
+- `--set-origin` takes only a URL that git, curl and ssh ask as it is shown, up to
+  spellings of the same server (upper case, a shortened IPv6 address, the default
+  port). What comes before the path must be a plain `[user@]host[:port]` with no
+  `%` in it, brackets only around an IPv6 address. A host of numbers must be four
+  decimal ones from 0 to 255 without leading zeros: `010.0.0.1` is asked as
+  `8.0.0.1`. A URL's path has no `.` or `..` segment, which curl resolves before it
+  asks, and an ssh server after. An https path holds only the characters a URL's
+  path may, and no escape of a letter, a digit, `-`, `.`, `_`, `~`, `/`, `\` or a
+  control character; it is sent as it is written. git decodes an ssh URL before it
+  looks for the host, so in its path only the escape of a character that means
+  nothing there (a space, `%20`) is taken, never one of an `@`, a `/`, a `:`, a
+  letter, a digit, a control character or a byte outside ASCII. `host:x~y`, of
+  which git asks `~y`, is refused, and so is a `%40` in that form, which could be
+  the `@` after a password. A local path is opened as it is written, or with
+  `.git` after it; its `..`, `.` and links are followed as the file system does.
+  (What a server answers with, a redirect of an https origin included, and what the
   Operator's own ssh and git config make of a host are not covered.)
+- No URL is printed with a password, a refused one and the clone's own included:
+  what stands before the last `@` is masked, also where the `@` or the `:` is
+  written as an escape (`%40`, `%3A`), which git decodes in an ssh URL. A `%40` in
+  the path of an https URL behind a plain host, and one in a local path with no
+  `:` before it, are shown.
 - What the clone's config names cannot hang a run: an include, an exclude file or
   an ignore file that never answers (a FIFO), or one that is the terminal
   (`/dev/stdin`). Every git call on the clone, and on a checkout the store lies
@@ -1002,7 +1015,8 @@ Limits of what ships:
   write the repository, or a directory on the way to it, decides what it
   publishes. `install.sh` refuses only a path in or through a git checkout. It
   warns, before the question, about one that group or others can write (a shared
-  temp directory, say), and it cannot tell what else a session's sandbox lets it
+  temp directory, say), or whose way passes a directory they can, by a link or a
+  `..` too, and it cannot tell what else a session's sandbox lets it
   write: its temp directory, a project that is no checkout.
 - **A run's answer is only as trustworthy as the environment it was started in.**
   `PATH` decides which `git` runs, and `HOME`, `GIT_CONFIG_GLOBAL`,
