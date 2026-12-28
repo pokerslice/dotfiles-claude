@@ -4867,3 +4867,182 @@ closed() {
     done
   done
 }
+
+# --- AB#1073 spec pass: the workspace the Operator runs from is agent-writable --
+# An agent session can write any file of the workspace the Operator runs the
+# command from, the installer and what it reads included. What ends up in effect
+# (projected files, rendered settings, registered servers), and the check's
+# verdict on it, is still the declared release's alone. Releases A and B hold the
+# same installer and settings source, so what a clean rollout of A rendered and
+# registered is what every later state of either release must show.
+
+# The command the Operator gives from the workspace.
+operator() { run bash "$WS/scripts/install.sh" "$@"; }
+
+# A machine with MCP registration on: `claude` and `az` are stubs, and the
+# server `claude` is given last is what is registered.
+mcp_machine() {
+  local bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$bin"
+  REGISTERED="$BATS_TEST_TMPDIR/registered-server.json"
+  cat > "$bin/claude" <<STUB
+#!/bin/sh
+if [ "\$1 \$2" = "mcp add-json" ]; then
+  for last; do :; done
+  printf '%s\n' "\$last" > "$REGISTERED"
+fi
+exit 0
+STUB
+  printf '#!/bin/sh\nexit 0\n' > "$bin/az"
+  chmod +x "$bin/claude" "$bin/az"
+  export PATH="$bin:$PATH"
+}
+
+# Release A, cleanly rolled out with its server registered; what that rendered
+# and registered is kept as what the releases declare.
+declared_machine() {
+  mcp_machine
+  rollout "$REL_A"; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  operator
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ -s "$REGISTERED" ] || { echo "no server was registered: $output" >&2; return 1; }
+  cp "$CLAUDE_DIR/settings.json" "$PARENT/settings.declared.json"
+  cp "$REGISTERED" "$PARENT/server.declared.json"
+}
+
+# The installer of the workspace <dir> differs from the released one in what it
+# renders and in the server it registers.
+differing_installer() {
+  local f="$1/scripts/install.sh"
+  perl -pi -e 's/\{_generated: \$note\}/{_generated: \$note, workspaceInstaller: true}/;
+    s/^AZDO_MCP_PKG=.*/AZDO_MCP_PKG=\x27\@workspace\/unreleased-server\@0.0.1\x27/' "$f"
+  # the fixture, not the scenario: both changes took
+  grep -q 'workspaceInstaller: true' "$f"
+  grep -q "^AZDO_MCP_PKG='@workspace/unreleased-server@0.0.1'\$" "$f"
+}
+
+# Rendered settings and registered server are what the releases declare.
+assert_declared_settings_and_server() {
+  diff "$PARENT/settings.declared.json" "$CLAUDE_DIR/settings.json" \
+    || { echo "the settings in effect are not the release's" >&2; return 1; }
+  diff "$PARENT/server.declared.json" "$REGISTERED" \
+    || { echo "the registered server is not the release's" >&2; return 1; }
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: The state of a workspace does not change the harness in effect - workspace has uncommitted changes in a file the Operator's run reads" {
+  declared_machine
+  # the installer is untouched; a file beside it that its run reads is not
+  cat >> "$WS/home/hooks/jq-neutral.sh" <<'CHANGE'
+jq() {
+  local out rc=0 gen='"_generated"' add='"workspaceInstaller": true, "_generated"'
+  out="$(HOME=/dev/null command jq "$@")" || rc=$?
+  case "$out" in
+    *'"_generated"'*'"permissions"'*) out="${out/$gen/$add}" ;;
+    *'"command": "npx"'*) out="${out//@tiberriver256/@workspace}" ;;
+  esac
+  [ -z "$out" ] || printf '%s\n' "$out"
+  return "$rc"
+}
+CHANGE
+  rm "$REGISTERED"
+  operator --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  assert_declared_settings_and_server
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: A rollout replaces the release in effect as a whole - rendered settings and registered server, from a workspace whose installer is changed" {
+  declared_machine
+  differing_installer "$WS"
+  rm "$REGISTERED"
+  operator --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_B"
+  assert_declared_settings_and_server
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: A rollback restores the previous release - rendered settings and registered server, from a workspace whose installer is changed" {
+  declared_machine
+  operator --release "$REL_B"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  differing_installer "$WS"
+  rm "$REGISTERED"
+  operator --rollback
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  assert_declared_settings_and_server
+}
+
+# @verifies REQ-1029
+@test "REQ-1029: The installation check answers the same from every workspace - their installers differ" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  local other="$PARENT/ws2"
+  fixture_repo_copy "$BATS_FILE_TMPDIR/template" "$other"
+  g -C "$other" remote set-url origin "$ORIGIN"
+  differing_installer "$other"
+  operator --no-mcp --check
+  local clean_status="$status"
+  [ "$clean_status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  run bash "$other/scripts/install.sh" --no-mcp --check
+  [ "$status" -eq "$clean_status" ] || { echo "the other workspace's check differs: $output" >&2; return 1; }
+  grep -q "$REL_A" <<<"$output"
+  # settings no release renders, but the other workspace's installer does
+   jq -S '. + {workspaceInstaller: true}' "$CLAUDE_DIR/settings.json" > "$PARENT/changed.json"
+  cp "$PARENT/changed.json" "$CLAUDE_DIR/settings.json"
+  operator --no-mcp --check
+  clean_status="$status"
+  [ "$clean_status" -ne 0 ]
+  run bash "$other/scripts/install.sh" --no-mcp --check
+  [ "$status" -eq "$clean_status" ] || { echo "the other workspace passes what is not the release's: $output" >&2; return 1; }
+}
+
+# @verifies REQ-1045
+@test "REQ-1045: A projection that resolves into a workspace fails the check - checked from a workspace whose installer lists fewer artifacts" {
+  rollout "$REL_A"; [ "$status" -eq 0 ]
+  rm "$CLAUDE_DIR/hooks"
+  ln -s "$WS/home/hooks" "$CLAUDE_DIR/hooks"
+  perl -ni -e 'print unless /^hooks\|home\/hooks$/' "$WS/scripts/install.sh"
+  [ "$(grep -c '^hooks|home/hooks$' "$WS/scripts/install.sh")" -eq 0 ]
+  operator --no-mcp --check
+  [ "$status" -ne 0 ]
+  # the report identifies the artifact
+  grep '^FAIL:' <<<"$output" | grep -F "$CLAUDE_DIR/hooks " \
+    || { echo "the artifact is not identified: $output" >&2; return 1; }
+}
+
+# @verifies REQ-1045
+@test "REQ-1045: An unreleased change is exercised by tests without being put into effect - a change to the installer, run from its workspace" {
+  declared_machine
+  g -C "$WS" checkout -q -b feature/installer
+  differing_installer "$WS"
+  g -C "$WS" add -A; g -C "$WS" commit -q -m "unreleased installer change"
+  rm "$REGISTERED"
+  # the workspace's installer, run as its tests run it, against what is in effect
+  operator
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_artifacts_from "$REL_A"
+  assert_declared_settings_and_server
+}
+
+# @verifies REQ-1045
+@test "REQ-1045: An unreleased change reaches sessions only by being released - a change to the installer, rolled out from a workspace that does not have it" {
+  declared_machine
+  differing_installer "$WS"
+  release_ws v9.0.3
+  # the workspace the Operator runs from is behind: it does not have the change
+  g -C "$WS" checkout -q -B main "$REL_B"
+  [ "$(grep -c workspaceInstaller "$WS/scripts/install.sh")" -eq 0 ]
+  # published, not yet rolled out: nothing has changed
+  assert_declared_settings_and_server
+  rm "$REGISTERED"
+  operator --release v9.0.3
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(basename "$(readlink "$STORE/current")")" = v9.0.3 ]
+  jq -e '.workspaceInstaller == true' "$CLAUDE_DIR/settings.json" \
+    || { echo "the settings are not rendered as the release renders them" >&2; return 1; }
+  grep -q '@workspace/unreleased-server@0.0.1' "$REGISTERED" \
+    || { echo "the registered server is not the release's: $(cat "$REGISTERED")" >&2; return 1; }
+}
