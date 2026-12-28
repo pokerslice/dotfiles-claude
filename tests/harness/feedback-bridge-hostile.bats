@@ -533,3 +533,56 @@ utf16() { jq '[explode[] | if . > 65535 then 2 else 1 end] | add'; }
   [ "$(printf '%s' "$desc" | wc -c | tr -d ' ')" -lt 16000 ]
   [[ "$(story 45 | jq -r '.description')" == *"intake-parse: unparsed (the body is larger than any harness report)"* ]] || false
 }
+
+# --- the maintainer intake, whatever the calling shell carries (AB#832) -------------
+
+# The harness board is chosen by the harness checkout's own board.env
+# (mock_board_at "$HROOT", BOARD_CONFIG unset); what the calling shell exports
+# names another board, or a no-write mode.
+
+# @verifies REQ-652
+@test "REQ-652: A report reaches the maintainer through the declared transport - a foreign MOCK_BOARD_STATE and AZDO_* coordinates exported in the calling shell do not move the import off the harness board" {
+  pin_bridge
+  mock_board_at "$HROOT"
+  COMP=foreign-component mock_board_at "${T}/foreign"
+  foreign="${T}/foreign/board-state.json"
+  cp "$foreign" "${T}/foreign-before.json"
+  issue 7 "The drain skipped my item" "It said blocked but gave no reason."
+
+  export MOCK_BOARD_STATE="$foreign" AZDO_ORG=fake-foreign-org AZDO_PROJECT=fake-foreign-project \
+         AZDO_COMPONENT=foreign-component AZDO_COMPONENT_ID=424242
+  run --separate-stderr bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+
+  MOCK_BOARD_STATE="${HROOT}/board-state.json"
+  here="$(story_count)"
+  there="$(jq --arg w "$WIT_STORY" '[.items[] | select(.type == $w)] | length' "$foreign")"
+  [ "${here}:${there}" = "1:0" ] || { echo "stories: harness board ${here}, foreign board ${there}"; false; }
+  cmp "$foreign" "${T}/foreign-before.json" || { echo "the foreign board was written"; false; }
+  s="$(story 7)"
+  [ "$(jq -r '.title' <<<"$s")" = "[intake acme/harness#7] The drain skipped my item" ]
+  [ "$(jq -r '.state' <<<"$s")" = "New" ]
+  [ "$(jq -c '.tags' <<<"$s")" = '["intake"]' ]
+  [ "$(jq -r --arg f "$FIELD" '.fields[$f]' <<<"$s")" = "$COMP" ] || { echo "component: $(jq -c '.fields' <<<"$s")"; false; }
+}
+
+# @verifies REQ-652
+@test "REQ-652: A report reaches the maintainer through the declared transport - an inherited BOARD_DRY_RUN=1 exported in the calling shell means no board write" {
+  pin_bridge
+  mock_board_at "$HROOT"
+  cp "${HROOT}/board-state.json" "${T}/harness-before.json"
+  issue 7 "The drain skipped my item" "It said blocked but gave no reason."
+
+  export BOARD_DRY_RUN=1
+  run --separate-stderr bash "$BRIDGE"
+  [ "$status" -eq 1 ] || { echo "exit $status: $stderr"; false; }
+  [[ "$output" == *"would import acme/harness#7"* ]] || false
+  cmp "${HROOT}/board-state.json" "${T}/harness-before.json" || { echo "the harness board was written"; false; }
+
+  # positive control: without the inherited variable the same run does write
+  unset BOARD_DRY_RUN
+  run --separate-stderr bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+  MOCK_BOARD_STATE="${HROOT}/board-state.json"
+  [ "$(story_count)" -eq 1 ]
+}
