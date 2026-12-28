@@ -139,6 +139,10 @@ hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (s
 hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (supporting, proves no scenario): the commands a refusal gives run as printed and lead out of it, for a store elsewhere too
 hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (supporting, proves no scenario): with no release declared the refusal says how to roll one out, and in the default store the command is spelled as documented
 hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (supporting, proves no scenario): the judgment is the same under /bin/bash and the bash on PATH
+hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (supporting, proves no scenario): without a jq that runs the merge is refused, naming jq, and an Operator's authorization is neither honoured nor spent
+hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (supporting, proves no scenario): without jq every raw spelling that may hold the merge is refused under every bash, and any other command is allowed with the warning and the fault record
+hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (supporting, proves no scenario): a jq that fails from any one of its calls on ends in a refusal, for a runtime that matches and for one an authorization covers
+hook:gate-runtime-currency|covered|tests/requirements/req-1032.bats|hardening (supporting, proves no scenario): a jq or a git that hangs part-way ends in a refusal, promptly
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an Operator-authorized bypass lets ONE merge through, asks the human, and is recorded
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an expired authorization is not honoured
 hook:gate-runtime-currency|covered|tests/harness/gate-hooks-req-711.bats|REQ-711: an authorization that is too long-lived, malformed, misdirected or not a file is refused and consumed

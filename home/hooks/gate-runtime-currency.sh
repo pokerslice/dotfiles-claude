@@ -125,10 +125,23 @@
 # `find -exec/-execdir` or `parallel`, is not detected at all, so it is not
 # gated — DEFERRED: AB#649.
 # ALSO OUT OF SCOPE HERE — DEFERRED: AB#721: rendered-settings drift at merge
-# time; a stall watchdog for this hook; surfacing `override-unused` in /retro; a
+# time; surfacing `override-unused` in /retro; a
 # count guard and a cmp on the sandbox allowWrite list; tamper-evidence wording
 # for the log. (Environment prefixes on the integrate are NOT deferred: only the
 # three inert queue settings are accepted — see _simple_integrate.)
+#
+# WITHOUT A jq THAT RUNS this gate fails CLOSED for the merge, and only for it
+# (AB#1041; gate-tracked-edit.sh does since AB#986). The call cannot be parsed
+# then, so its raw text decides, in plain bash (_raw_may_integrate): a call whose
+# text may hold the merge, a mere mention included, is refused, naming jq. Every
+# other command is allowed with hook_require_jq's warning and `fault` record, so
+# the scan for the override file's name (layer 3 above) does not run either. The
+# Operator's authorization cannot be read without jq: it admits nothing, and is
+# not consumed.
+# SUPERVISED: a call whose raw text may hold the merge is judged in a child of
+# this hook, and the hook waits for it no longer than the deadline and a few
+# seconds. A tool that hangs part-way (jq, git) therefore ends in a refusal,
+# whichever call it was; so does a child that ends without a verdict.
 #
 # Contract (Claude Code PreToolUse):
 #   stdin  — {"tool_name":"Bash","tool_input":{"command":"…"},"cwd":"…"}
@@ -148,22 +161,147 @@ OVERRIDE_MAX_SECS=1800
 OVERRIDE_MAX_BYTES=4096
 OVERRIDE_FILE="${HOME:-}/.claude/gate-override.json"
 
-input="$(cat)"
-
-hook_require_jq "$HOOK_NAME" || exit 0
-
-cmd="$(hook_json_str "$input" '.tool_input.command')"
-[ -n "$cmd" ] || exit 0
-
-# The command runs in the Bash tool's live cwd (which a prior `cd` may have moved),
-# carried as .cwd — not the hook process's own $PWD.
-cwd="$(hook_json_str "$input" '.cwd')"
-[ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
-
 # A deadline that fails CLOSED: past it, deny rather than risk being killed by the
 # harness's hook timeout (a killed hook lets the command through). Checked after
 # detection, before and inside every long loop.
 HOOK_DEADLINE_SECS="${HOOK_DEADLINE_SECS:-30}"
+
+# --- 0. might the call hold the merge at all? Then judge it supervised ----------
+# _raw_may_integrate <the hook's input> — could this JSON text hold the merge? In
+# plain bash, since it must answer without jq. It reads the WHOLE input, so a
+# mention in any field counts, and it is wider than the detection in 2 below:
+#   * `queue.sh` followed anywhere later by `integrate`, or with an `xargs`
+#     anywhere, or with an expansion or a glob in the word after it; in any letter
+#     case, with any quotes, backslashes and newlines between the letters;
+#   * each character plain or as its JSON \u00XX escape.
+# Blind where 2 is (DEFERRED: AB#649).
+_raw_may_integrate() {
+  local LC_ALL=C in="$1" z ws word dyn queue integrate xargs
+  local q='([qQ]|\\u00[57]1)' u='([uU]|\\u00[57]5)' e='([eE]|\\u00[46]5)'
+  local s='([sS]|\\u00[57]3)' h='([hH]|\\u00[46]8)' i='([iI]|\\u00[46]9)'
+  local n='([nN]|\\u00[46][eE])' t='([tT]|\\u00[57]4)' g='([gG]|\\u00[46]7)'
+  local r='([rR]|\\u00[57]2)' a='([aA]|\\u00[46]1)' x='([xX]|\\u00[57]8)'
+  local dot='(\.|\\u002[eE])'
+  # What the shell drops inside a word, as JSON spells it: ' " \ and a newline.
+  z="('|"'\\["\\n]|\\u00(2[27]|5[cC]|0[aA]))*'
+  ws='( |\\[tnr]|\\u00(20|0[9aAdD]))'
+  word='([^ "\;|&]|\\[^tnr])*'
+  dyn='([$`*?[{]|\\u00(24|60|2[aA]|3[fF]|[57][bB]))'
+  queue="$q$z$u$z$e$z$u$z$e$z$dot$z$s$z$h"
+  [[ "$in" =~ $queue ]] || return 1
+  integrate="$queue.*$i$z$n$z$t$z$e$z$g$z$r$z$a$z$t$z$e"
+  [[ "$in" =~ $integrate ]] && return 0
+  xargs="$x$z$a$z$r$z$g$z$s"
+  [[ "$in" =~ $xargs ]] && return 0
+  dyn="$queue($z$ws)+$word$dyn"
+  [[ "$in" =~ $dyn ]]
+}
+
+# _refuse_unread <why> — the refusal of a call that may be the merge and cannot
+# be read, because jq does not run. It needs no jq itself, and leaves the
+# Operator's authorization alone.
+_refuse_unread() {
+  hook_log_raw_event deny "$HOOK_NAME" \
+    "jq does not run, and the call may hold the merge onto the default branch — failing closed (AB#1041)" "$PWD" ""
+  cat >&2 <<EOF
+BLOCKED: refusing what may be a merge onto the default branch — $1.
+
+Without jq this gate cannot read the command, nor tell whether the installed
+runtime matches its declared release. Install jq, or start the session from a
+shell whose PATH includes one that runs, then retry.
+
+It goes by the raw text of the call here, so a mere MENTION of the merge command
+is refused too: use git commit -F <file>, or a pattern like queue[.]sh.
+
+An Operator's authorization cannot be read without jq either: it admits nothing
+here, and one that is present was not consumed.
+EOF
+  exit 2
+}
+
+# _refuse_unfinished <why> — the refusal of a judgment that began and could not
+# be completed. Needs no jq.
+_refuse_unfinished() {
+  hook_log_raw_event deny "$HOOK_NAME" \
+    "the judgment of a call that may hold the merge onto the default branch could not be completed — failing closed (AB#1041)" "$PWD" ""
+  cat >&2 <<EOF
+BLOCKED: refusing what may be a merge onto the default branch — $1.
+
+Check that jq, git and the sha256 tool on the session's PATH run, then retry.
+An Operator's authorization, if one was present, may have been consumed.
+EOF
+  exit 2
+}
+
+# _supervise — judge the call in a child of this hook (--judge), pass on what it
+# says, and exit: 0 only when it said 0. Its stdout, stderr and status come back
+# NUL-terminated over one pipe, so what it leaves hanging holds no output of this
+# hook open. The child has the same deadline, with its own message; the seconds on
+# top are for a child that a tool keeps from reaching it. That child is killed: it
+# would go on when the tool returns, and spend an authorization or write a record
+# after the refusal. Its process id is the first thing it sends.
+SUPERVISE_GRACE_SECS=5
+JQ_PROBE_SECS=10
+_supervise() {
+  local pid="" out="" err="" rc="" left=$JQ_PROBE_SECS ok="" why
+  [ "$left" -le "$HOOK_DEADLINE_SECS" ] || left=$HOOK_DEADLINE_SECS
+  IFS= read -r -t "$left" ok < <(hook_jq_runs </dev/null 2>/dev/null && echo runs)
+  if [ "$ok" != runs ]; then
+    why="$(hook_jq_cause)"
+    [ "$SECONDS" -lt "$left" ] || why="the jq at $(type -P jq) did not answer within ${left}s"
+    _refuse_unread "$why"
+  fi
+  left=$((HOOK_DEADLINE_SECS + SUPERVISE_GRACE_SECS - SECONDS))
+  if ! {
+    IFS= read -r -d '' -t "$left" pid && IFS= read -r -d '' -t "$left" out \
+      && IFS= read -r -d '' -t "$left" err && IFS= read -r -d '' -t "$left" rc
+  } < <(
+    exec 2>/dev/null
+    {
+      err="$(printf '%s' "$input" | "$BASH" "${BASH_SOURCE[0]}" --judge "$SECONDS" 2>&1 >&3 3>&-)"
+      rc=$?
+    } 3>&1
+    printf '\0%s\0%s\0' "$err" "$rc"
+  ); then
+    case "$pid" in ''|*[!0-9]*) ;; *) kill -9 "$pid" 2>/dev/null ;; esac
+    _refuse_unfinished "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s: a tool the gate runs, such as jq or git, did not answer"
+  fi
+  case "$rc" in
+    0|2) ;;
+    *) _refuse_unfinished "the gate ended without a verdict (status $rc)" ;;
+  esac
+  [ -z "$err" ] || printf '%s\n' "$err" >&2
+  printf '%s' "$out"
+  exit "$rc"
+}
+
+input="$(cat)"
+
+supervised=0
+if [ "${1:-}" = --judge ]; then
+  supervised=1
+  SECONDS="${2:-0}"
+  printf '%s\0' "$$"
+elif _raw_may_integrate "$input"; then
+  _supervise
+else
+  hook_require_jq "$HOOK_NAME" || exit 0
+fi
+
+cmd="$(hook_json_str "$input" '.tool_input.command')"
+if [ -z "$cmd" ]; then
+  # The text may hold the merge, and no command was read from it.
+  [ "$supervised" -eq 0 ] || _refuse_unread "jq read no command from the tool call"
+  exit 0
+fi
+
+# The command runs in the Bash tool's live cwd (which a prior `cd` may have moved),
+# carried as .cwd — not the hook process's own $PWD.
+if ! cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)" && [ "$supervised" -eq 1 ]; then
+  _refuse_unread "jq could not read the directory the command runs in"
+fi
+[ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
+
 _deadline_refuse() {
   hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
   echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
@@ -665,6 +803,14 @@ EOF
   exit 2
 fi
 
+# _ask_json <reason> — the answer that asks the human; 1 when jq wrote none.
+_ask_json() {
+  local a
+  a="$(jq -nc --arg r "$1" \
+    '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}' 2>/dev/null)" \
+    && [ -n "$a" ] && printf '%s' "$a"
+}
+
 if [ "$verdict" -eq 0 ]; then
   # Nothing to bypass. A present authorization was still consumed, so it cannot
   # linger into a later merge that is refused — say so.
@@ -693,17 +839,22 @@ if [ "$verdict" -eq 0 ]; then
         _ask="$_ask (weakens gate isolation)" ;;
     esac
   fi
-  jq -nc --arg r "$_ask — confirm this merge.$_news" \
-    '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
+  # Empty output would be an allowance nobody was asked about.
+  _answer="$(_ask_json "$_ask — confirm this merge.$_news")" \
+    || _refuse_unfinished "jq could not write the confirmation it needs"
+  printf '%s\n' "$_answer"
   exit 0
 fi
 
+if [ "$ov_status" = ok ] && ! _answer="$(_ask_json "Runtime-currency refusal bypassed by the Operator's single-use authorization for $_log_path: $ov_reason — confirm this merge.")"; then
+  ov_status=refused
+  ov_why="jq could not write the confirmation the bypass needs"
+fi
 if [ "$ov_status" = ok ]; then
   if hook_log_event_checked override "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
        "repo $_log_path: operator override: $ov_reason | bypassed: $judgment" "$cmd"; then
     echo "NOTE: runtime-currency refusal bypassed ONCE by the Operator's authorization ($ov_reason); it is consumed." >&2
-    jq -nc --arg r "Runtime-currency refusal bypassed by the Operator's single-use authorization for $_log_path: $ov_reason — confirm this merge." \
-      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
+    printf '%s\n' "$_answer"
     exit 0
   fi
   ov_status=refused

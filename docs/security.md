@@ -154,10 +154,13 @@ in `home/hooks/`). Limits of what ships:
   their own parse faults (e.g. an unparseable `gate.json`), or if a hook is
   killed on timeout, the tool call proceeds (README § "What this gate does and
   does not stop"; header of `home/hooks/gate-tracked-edit.sh`). With `jq`
-  missing from `PATH`, `guard-default-branch.sh`, `gate-runtime-currency.sh`
+  missing from `PATH`, or one there that does not run, `guard-default-branch.sh`
   and `gate-forge-landing.sh` allow every call, with a warning and a `fault`
-  record (`hook_require_jq` in `home/hooks/lib.sh`). `gate-tracked-edit.sh` is
-  the exception since AB#986: without `jq` it **fails closed** for an edit in a
+  record (`hook_require_jq` in `home/hooks/lib.sh`). `gate-runtime-currency.sh`
+  does so too, except for a call that may hold the governed merge: that one it
+  **refuses**, by the raw text of the call and a mere mention included
+  ("Which merges the gate judges", below). `gate-tracked-edit.sh` is
+  the other exception, since AB#986: without `jq` it **fails closed** for an edit in a
   project whose `gate.json` declares protected paths, or cannot be shown without
   `jq` to declare none, and it still refuses an edit-tool write of the
   work-item marker or the override authorization; any other edit is allowed
@@ -343,7 +346,9 @@ What keeps the agent from minting it, and exactly how far each layer reaches:
 - **Sandboxed Bash** — the sandbox write allowlist below grants nothing under
   `~/.claude` except the gate log, so the OS refuses the write.
 - **Bash, by text** — the hook refuses any command containing `gate-override`
-  in any letter case, quotes removed (reads and searches included).
+  in any letter case, quotes removed (reads and searches included). Not without
+  a `jq` that runs: this scan is then skipped, and an authorization admits
+  nothing for as long as that lasts.
 
 **Residual.** The text scan does not see a name the shell or an interpreter
 *builds* at run time — brace expansion (`gate-o{verride,}`), a variable
@@ -389,6 +394,15 @@ tokenizing: one external pass lets through, untouched, any command whose text
 (quotes, backslashes and newlines removed) never spells `queue`; a command that
 does and is over **16 KB** is refused ("split it"); below that cap every loop is
 linear on `/bin/bash` 3.2 and bash 5 alike, with a deadline that denies.
+Before any of that, a call whose raw JSON text may hold the merge — `queue.sh`
+followed by `integrate`, or by an expansion or glob in the next word, or with an
+`xargs`, each letter plain or as a JSON escape — is judged in a child of the hook,
+which the hook waits for no longer than the deadline and a few seconds; a `jq` or
+`git` that hangs, or a child that ends without a verdict, is a refusal. When no
+`jq` runs, that raw text is all there is: every such call is refused, naming `jq`
+as the cause, and an Operator's authorization is neither honoured nor consumed
+(`_raw_may_integrate` and `_supervise` in the hook;
+`tests/requirements/req-1032.bats`).
 **Residual:** an integrate reached
 through a name the scan cannot see — a nested interpreter (`bash -c` text
 assembled at run time, `eval`), a shell function, an alias, a symlink not named
@@ -407,7 +421,8 @@ every link `install.sh` makes in `~/.claude` leads through `current` into it
 (`hook_runtime_currency` in `home/hooks/lib.sh`; the drain's preflight calls the same
 function, as a process step). What cannot be told is refused as well: a manifest that
 is missing, damaged, empty, unreadable or from an installer that recorded no file
-modes, a `current` that names a release the store does not hold, a comparison that is
+modes, a file or a directory of the release that cannot be read or searched, a
+`current` that names a release the store does not hold, a comparison that is
 not done by the hook's deadline. So is a machine that declares no release. The default
 branch plays no part: a runtime older than it is the Operator's choice and merges. A
 newer release tag in the merged clone is named in the confirmation and changes

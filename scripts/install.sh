@@ -56,8 +56,10 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # run and decides nothing (REQ-1029: --check answers the same from every
 # workspace); a function it does not define is missed where it is needed, and
 # then nothing is verified and nothing put into effect (main, release_verify_copy).
+# One that does not parse is not sourced at all: bash 3.2 ends the run at such a
+# file, whatever follows the source.
 # shellcheck source=/dev/null
-[ ! -f "$REPO_DIR/home/hooks/lib.sh" ] \
+[ ! -f "$REPO_DIR/home/hooks/lib.sh" ] || ! "$BASH" -n "$REPO_DIR/home/hooks/lib.sh" 2>/dev/null \
   || . "$REPO_DIR/home/hooks/lib.sh" || true
 CLAUDE_DIR="$HOME/.claude"
 # This script's own repo-relative path. Derived, not spelled, because
@@ -2583,7 +2585,7 @@ release_verify_copy() (
   # the locals are gone, and its complaint would name this script's path raw.
   local dir="$1" tag="$2" why commit tree n_files n_links p lt lm modes differs
   declare -F hook_release_copy_problem >/dev/null \
-    || { echo "cannot be verified: this copy of install.sh has no home/hooks/lib.sh of its own beside it, which holds the comparison"; exit 1; }
+    || { echo "cannot be verified: this copy of install.sh has no home/hooks/lib.sh of its own beside it that defines the comparison"; exit 1; }
   why="$(release_manifest_problem "$dir" "$tag")" || { echo "$why"; exit 1; }
   # Its temp files live in the run's work directory in the store (SR-23): with
   # none, there is nothing to verify against, and nowhere else is used.
@@ -6004,7 +6006,7 @@ main() {
   # Every mode from here on judges a release, by what home/hooks/lib.sh defines.
   if ! declare -F hook_release_copy_problem >/dev/null; then
     say ""
-    bad "this copy of install.sh has no home/hooks/lib.sh beside it, which holds the comparison of a release with its manifest — nothing was judged or changed; run a whole clone's copy, or a release's own"
+    bad "this copy of install.sh has no home/hooks/lib.sh beside it that defines the comparison of a release with its manifest — nothing was judged or changed; run a whole clone's copy, or a release's own"
     return 1
   fi
 

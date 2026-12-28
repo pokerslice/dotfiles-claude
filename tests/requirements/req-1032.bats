@@ -845,7 +845,7 @@ assert_bypassed_once() {  # assert_bypassed_once <the Operator's reason>
   chmod 000 "$REL_DIR/home/agents"
   integrate "$WS"
   chmod 555 "$REL_DIR/home/agents"
-  assert_refused
+  assert_undeterminable
   grep -qF 'home/agents/' <<<"$GATE_ERR"
   integrate "$WS"
   assert_proceeds
@@ -923,7 +923,7 @@ assert_bypassed_once() {  # assert_bypassed_once <the Operator's reason>
   mkrelease "$WS" "$REL_B"; publish "$WS" "$REL_B"
   cp "$WS/home/hooks/lib.sh" "$PARENT/lib.sh"
   touch "$PARENT/mark"; sleep 1
-  local how b mode want
+  local how b mode
   for how in empty unparsable; do
     case "$how" in
       empty) : >"$WS/home/hooks/lib.sh" ;;
@@ -935,11 +935,7 @@ assert_bypassed_once() {  # assert_bypassed_once <the Operator's reason>
         # shellcheck disable=SC2086  # flags, a mode and its argument are words
         run "$b" "$WS/scripts/install.sh" $mode
         [ "$status" -ne 0 ] || { echo "$how $b $mode passed: $output"; return 1; }
-        # bash 3.2 ends the run at a file it cannot parse, with its own message
-        # naming the file and line; any other run gives install.sh's reason.
-        want='no home/hooks/lib.sh beside it'
-        [ "$how" = empty ] || want='home/hooks/lib.sh'
-        grep -qF "$want" <<<"$output" || { echo "$how $b $mode: $output"; return 1; }
+        grep -qF 'no home/hooks/lib.sh beside it' <<<"$output" || { echo "$how $b $mode: $output"; return 1; }
       done
     done
   done
@@ -978,4 +974,241 @@ assert_bypassed_once() {  # assert_bypassed_once <the Operator's reason>
   unset GIT_DIR
   [ "$got" = "$want" ] || { echo "with GIT_DIR: '$got'"; return 1; }
   [ -z "$(find "$PARENT/other/.git/objects" -type f)" ]
+}
+
+# --- hardening: a jq that does not run, a file that does not parse, a listing
+# that is not whole (AB#1041) ---------------------------------------------------
+
+# The installed gate on the raw input $1, with the PATH $2 (default: this one),
+# under a deadline of 3 s. Sets what integrate sets. fd 3 is bats' own: a hung
+# tool must not hold it.
+gate_raw() {
+  GATE_STATUS=0
+  ( cd "$WS" && printf '%s' "$1" | env -u CLAUDE_HARNESS_STORE HOOK_DEADLINE_SECS=3 PATH="${2:-$PATH}" \
+      "$HOME/.claude/hooks/gate-runtime-currency.sh" 3>&- ) \
+    >"$PARENT/gate.out" 2>"$PARENT/gate.err" 3>&- || GATE_STATUS=$?
+  GATE_OUT="$(cat "$PARENT/gate.out")"
+  GATE_ERR="$(cat "$PARENT/gate.err")"
+}
+
+payload() { jq -cn --arg c "$1" --arg d "$WS" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}'; }
+
+# Every tool the hooks use and no jq, in $NOJQ, which is a whole PATH.
+nojq_path() {
+  local t p
+  NOJQ="$PARENT/nojq"
+  mkdir -p "$NOJQ"
+  for t in bash sh date mkdir git cat readlink dirname basename ls chmod grep sed wc tr head env awk \
+           sort comm cut find paste xargs id stat sha256sum shasum perl mv rm; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$NOJQ/$t"
+  done
+  [ ! -e "$NOJQ/jq" ]
+}
+
+# A jq that works until its call number $1 and then does $2 (a shell command), in
+# $PARENT/later. Its calls are counted in $PARENT/calls.
+jq_until() {
+  mkdir -p "$PARENT/later"
+  printf '#!/bin/sh\nn=$(($(cat "%s") + 1)); echo "$n" >"%s"\n[ "$n" -lt %s ] || { %s; }\nexec "%s" "$@"\n' \
+    "$PARENT/calls" "$PARENT/calls" "$1" "$2" "$REAL_JQ" >"$PARENT/later/jq"
+  chmod +x "$PARENT/later/jq"
+  echo 0 >"$PARENT/calls"
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): without a jq that runs the merge is refused, naming jq, and an Operator's authorization is neither honoured nor spent" {
+  rolled_out_and_merging
+  nojq_path
+  authorize 'merge without jq'
+  cp "$HOME/.claude/gate-override.json" "$PARENT/authorization"
+  local input how path want log="$HOME/.claude/gate-log.jsonl"
+  input="$(payload "$INTEGRATE")"
+  mkdir -p "$PARENT/fails" "$PARENT/hangs" "$PARENT/mute"
+  printf '#!/bin/sh\nexit 127\n' >"$PARENT/fails/jq"
+  printf '#!/bin/sh\nexec sleep 40\n' >"$PARENT/hangs/jq"
+  printf '#!/bin/sh\nexit 0\n' >"$PARENT/mute/jq"
+  chmod +x "$PARENT"/fails/jq "$PARENT"/hangs/jq "$PARENT"/mute/jq
+  for how in missing fails hangs mute; do
+    path="$PARENT/$how:$PATH"
+    case "$how" in
+      missing) path="$NOJQ" want='jq is not on PATH' ;;
+      fails) want="the jq at $PARENT/fails/jq does not run" ;;
+      hangs) want="the jq at $PARENT/hangs/jq did not answer within 3s" ;;
+      mute) want='jq read no command from the tool call' ;;
+    esac
+    rm -f "$log"
+    gate_raw "$input" "$path"
+    assert_refused || { echo "$how"; return 1; }
+    [ -z "$GATE_OUT" ]
+    grep -qF "$want" <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+    grep -qF 'Install jq' <<<"$GATE_ERR"
+    grep -qF 'one that is present was not consumed' <<<"$GATE_ERR"
+    cmp "$PARENT/authorization" "$HOME/.claude/gate-override.json"
+    jq -e -s 'length == 1 and .[0].event == "deny" and .[0].hook == "gate-runtime-currency" and (.[0].reason | test("jq"))' "$log" \
+      || { echo "$how"; cat "$log"; return 1; }
+  done
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): without jq every raw spelling that may hold the merge is refused under every bash, and any other command is allowed with the warning and the fault record" {
+  rolled_out_and_merging
+  nojq_path
+  local want row b log="$HOME/.claude/gate-log.jsonl" n=0
+  for b in /bin/bash "$(command -v bash)"; do
+    ln -sf "$b" "$NOJQ/bash"
+    while IFS=' ' read -r want row; do
+      n=$((n + 1))
+      rm -f "$log"
+      gate_raw '{"tool_name":"Bash","tool_input":{"command":"'"$row"'","description":"list * and $x"},"cwd":"/"}' "$NOJQ"
+      [ -z "$GATE_OUT" ] || { echo "$b $row"; show_gate; return 1; }
+      if [ "$want" = refused ]; then
+        assert_refused || { echo "$b $row"; return 1; }
+        grep -qF '"event":"deny"' "$log"
+      else
+        [ "$GATE_STATUS" -eq 0 ] || { echo "$b $row"; show_gate; return 1; }
+        grep -qF 'jq is not on PATH' <<<"$GATE_ERR" || { echo "$b $row"; show_gate; return 1; }
+        grep -qF 'INERT' <<<"$GATE_ERR"
+        grep -qF '"event":"fault"' "$log"
+      fi
+    done <<'ROWS'
+refused bash scripts/forge/queue.sh integrate
+refused FORGE_QUEUE_MAX_BATCH=2 \"scripts/forge/queue.sh\" \"integrate\"
+refused bash scripts/forge/QUEUE.SH Integrate
+refused bash scripts/forge/que\"u\"e.s\\\nh inte\\\ngr''ate
+refused bash scripts/forge/queue.sh \\\n  integrate
+refused bash scripts/forge/queue.sh\tintegrate
+refused bash scripts\/forge\/\u0071ueue\u002esh\u0020integr\u0061te
+refused bash scripts/forge/que\u0022\u0022ue.sh integrate
+refused V=x\nbash scripts/forge/queue.sh $V
+refused bash scripts/forge/queue.sh \"inte$V\"
+refused bash scripts/forge/queue.sh \\\n \u0024V
+refused bash scripts/forge/queue.sh `echo x`
+refused echo x | xargs bash scripts/forge/queue.sh
+refused git commit -m \"on queue.sh and how to integrate\"
+allowed bash scripts/forge/queue.sh status
+allowed ls scripts/forge/queue.sh && echo $HOME
+allowed grep -rn queue[.]sh integrate
+allowed git commit -m \"integrate the thing\"
+allowed echo queue; ls *
+allowed git push origin main
+ROWS
+  done
+  [ "$n" -eq 40 ]
+}
+
+# Whichever of the gate's calls it is that jq fails: no allowance nobody is asked
+# about, and no bypass without its record.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a jq that fails from any one of its calls on ends in a refusal, for a runtime that matches and for one an authorization covers" {
+  rolled_out_and_merging
+  REAL_JQ="$(command -v jq)"
+  local input state k total later
+  input="$(payload "$INTEGRATE")"
+  later="$PARENT/later:$PATH"
+  for state in matches authorized; do
+    if [ "$state" = authorized ]; then
+      chmod 444 "$REL_DIR/home/hooks/gate-forge-landing.sh"
+      authorize 'merge anyway'
+    fi
+    jq_until 999 'exit 5'
+    gate_raw "$input" "$later"
+    assert_proceeds
+    [ "$(decision)" = ask ]
+    total="$(cat "$PARENT/calls")"
+    [ "$total" -ge 5 ] || { echo "$state: $total calls"; return 1; }
+    for (( k = 1; k <= total; k++ )); do
+      [ "$state" = matches ] || authorize 'merge anyway'
+      jq_until "$k" 'exit 5'
+      gate_raw "$input" "$later"
+      assert_refused || { echo "$state: jq fails from call $k of $total on"; return 1; }
+      [ -z "$GATE_OUT" ]
+    done
+  done
+}
+
+# A hook the platform kills at its timeout lets the command through.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a jq or a git that hangs part-way ends in a refusal, promptly" {
+  rolled_out_and_merging
+  REAL_JQ="$(command -v jq)"
+  local input total k b later="$PARENT/later:$PATH" began
+  input="$(payload "$INTEGRATE")"
+  jq_until 999 'exec sleep 40'
+  gate_raw "$input" "$later"
+  assert_proceeds
+  total="$(cat "$PARENT/calls")"
+  # reading the command, and writing the confirmation
+  mkdir -p "$PARENT/with"
+  for b in /bin/bash "$(command -v bash)"; do
+    ln -sf "$b" "$PARENT/with/bash"
+    for k in 2 "$total"; do
+      jq_until "$k" 'exec sleep 40'
+      began=$SECONDS
+      gate_raw "$input" "$PARENT/with:$later"
+      assert_refused || { echo "$b: jq hangs at call $k of $total"; return 1; }
+      [ $((SECONDS - began)) -lt 20 ] || { echo "took $((SECONDS - began)) s"; return 1; }
+      grep -qF 'could not be judged within 3s' <<<"$GATE_ERR" || { show_gate; return 1; }
+    done
+  done
+  # the record of a refusal
+  chmod 444 "$REL_DIR/home/hooks/gate-forge-landing.sh"
+  jq_until 999 'exec sleep 40'
+  gate_raw "$input" "$later"
+  assert_refused
+  jq_until "$(cat "$PARENT/calls")" 'exec sleep 40'
+  gate_raw "$input" "$later"
+  assert_refused
+  chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"
+  # and what hung does not go on once it is refused: the authorization the
+  # Operator gives next is not spent when the tool returns
+  mkdir -p "$PARENT/slow"
+  printf '#!/bin/sh\nexec sleep 14\n' >"$PARENT/slow/git"; chmod +x "$PARENT/slow/git"
+  gate_raw "$input" "$PARENT/slow:$PATH"
+  assert_refused
+  authorize 'after the hang'
+  cp "$HOME/.claude/gate-log.jsonl" "$PARENT/log"
+  sleep 10
+  [ -e "$HOME/.claude/gate-override.json" ]
+  cmp "$PARENT/log" "$HOME/.claude/gate-log.jsonl"
+  rm "$HOME/.claude/gate-override.json"
+  gate_raw "$input"
+  assert_proceeds
+}
+
+@test "hardening (supporting, proves no scenario): a lib.sh that does not parse changes nothing about the modes that judge no release, under every bash" {
+  local b mode lib="$WS/home/hooks/lib.sh"
+  cp "$lib" "$PARENT/lib.sh"
+  for b in /bin/bash "$(command -v bash)"; do
+    for mode in --print-projection --check-workspace; do
+      # either way the workspace has the one changed file
+      { printf '# x\n'; cat "$PARENT/lib.sh"; } >"$lib"
+      "$b" "$WS/scripts/install.sh" "$mode" >"$PARENT/whole.out" 2>&1 && echo 0 >>"$PARENT/whole.out" || echo "$?" >>"$PARENT/whole.out"
+      { printf 'fi\n'; cat "$PARENT/lib.sh"; } >"$lib"
+      "$b" "$WS/scripts/install.sh" "$mode" >"$PARENT/broken.out" 2>&1 && echo 0 >>"$PARENT/broken.out" || echo "$?" >>"$PARENT/broken.out"
+      [ "$(wc -l <"$PARENT/whole.out")" -gt 5 ] || { cat "$PARENT/whole.out"; return 1; }
+      cmp "$PARENT/whole.out" "$PARENT/broken.out" || { echo "$b $mode"; cat "$PARENT/broken.out"; return 1; }
+    done
+  done
+}
+
+@test "hardening (supporting, proves no scenario): a directory that cannot be searched leaves the match untold, and hides nothing that was added elsewhere" {
+  rolled_out_and_merging
+  chmod 000 "$REL_DIR/home/agents"
+  integrate "$WS"
+  run bash "$STORE/current/scripts/install.sh" --no-mcp --check
+  chmod 555 "$REL_DIR/home/agents"
+  assert_undeterminable
+  grep -qF 'could not be read in full' <<<"$GATE_ERR" || { show_gate; return 1; }
+  grep -qF 'home/agents/' <<<"$GATE_ERR"
+  ! grep -qF 'is missing' <<<"$GATE_ERR" || { show_gate; return 1; }
+  [ "$status" -ne 0 ]
+  grep -F "$REL_A" <<<"$output" | grep -qF 'could not be read in full' || { echo "$output"; return 1; }
+  # what was found and is not listed differs, whatever else could not be seen
+  chmod u+w "$REL_DIR/templates"; : >"$REL_DIR/templates/planted"; chmod 444 "$REL_DIR/templates/planted"
+  chmod u-w "$REL_DIR/templates"
+  chmod 000 "$REL_DIR/home/agents"
+  integrate "$WS"
+  chmod 555 "$REL_DIR/home/agents"
+  assert_refused
+  grep -qF 'holds templates/planted, which its manifest does not list' <<<"$GATE_ERR" || { show_gate; return 1; }
 }

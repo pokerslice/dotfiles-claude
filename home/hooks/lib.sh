@@ -47,8 +47,10 @@ unset _hook_lib_dir
 # is also built with jq, cannot even record that it happened. That is a silent,
 # total loss of governance, so it gets a loud warning and a jq-free log line.
 #
-# The one exception is the tracked-edit gate in a GATED project (AB#986): there
-# a missing jq denies, because a gate that a missing host tool switches off is a
+# Two gates do not. The merge gate refuses a call whose raw text may hold the
+# merge onto the default branch (gate-runtime-currency.sh, AB#1041). The
+# tracked-edit gate refuses an edit in a GATED project (AB#986): there a missing
+# jq denies, because a gate that a missing host tool switches off is a
 # gate that can be switched off. It finds the edited path without jq
 # (hook_nojq_tool_paths) and asks only whether its toplevel holds a
 # .claude/gate.json other than the literal empty declaration {"protected":[]},
@@ -136,7 +138,8 @@ hook_jq_cause() {
 }
 
 # hook_require_jq <hook> — returns non-zero when jq is missing, after warning on
-# stderr and recording the fault. Callers then exit 0 (fail open, but loudly).
+# stderr and recording the fault. Callers then exit 0 (fail open, but loudly);
+# what a gate refuses without jq it refuses before it asks this.
 # hook_jq_runs, not `command -v`: the latter finds the neutral jq FUNCTION and so
 # answers "present" when no jq binary is installed (AB#1054).
 hook_require_jq() {
@@ -146,8 +149,8 @@ hook_require_jq() {
   echo "         The default-branch guard is INERT for this session, and so is the" >&2
   echo "         tracked-edit gate outside projects that declare protected paths in" >&2
   echo "         .claude/gate.json (inside one it refuses every edit) — the default branch is NOT being" >&2
-  echo "         enforced. Install jq, or start the session from a shell whose PATH" >&2
-  echo "         includes it." >&2
+  echo "         enforced. The merge gate still refuses a command that may hold the governed" >&2
+  echo "         merge. Install jq, or start the session from a shell whose PATH includes it." >&2
   hook_log_raw_fault "$hook"
   return 1
 }
@@ -855,10 +858,19 @@ hook_release_copy_problem() (
   got_l="$(_hook_release_find "$dir" -type l)" || part=1
   got_o="$(_hook_release_find "$dir" ! -type f ! -type l ! -type d)" || part=1
   if [ "$want_f" != "$got_f" ] || [ "$want_l" != "$got_l" ] || [ -n "$got_o" ]; then
+    # Where find could not look everywhere, what it did not find may well be there:
+    # only what it found and the manifest does not list (after comm's tab) differs.
+    seen='p'
+    [ "$part" -eq 0 ] || seen=$'/^\t/p'
     # DEFERRED: AB#1134 (CR-16)
-    p="$(comm -3 <(_hook_lines "$want_f") <(_hook_lines "$got_f"))" p="${p%%$'\n'*}"
-    [ -n "$p" ] || { p="$(comm -3 <(_hook_lines "$want_l") <(_hook_lines "$got_l"))" p="${p%%$'\n'*}"; }
+    p="$(comm -3 <(_hook_lines "$want_f") <(_hook_lines "$got_f") | sed -n "$seen")" p="${p%%$'\n'*}"
+    [ -n "$p" ] || { p="$(comm -3 <(_hook_lines "$want_l") <(_hook_lines "$got_l") | sed -n "$seen")" p="${p%%$'\n'*}"; }
     [ -n "$p" ] || p="${got_o%%$'\n'*}"
+    if [ -z "$p" ]; then
+      p="$(comm -23 <(printf '%s\n' "$want_f" "$want_l" | sort) <(printf '%s\n' "$got_f" "$got_l" | sort))" p="${p#$'\n'}"
+      echo "could not be read in full: not every directory could be searched, and $(hook_show_text "${p%%$'\n'*}") was not found"
+      exit 2
+    fi
     case "$p" in
       $'\t'*) echo "holds $(hook_show_text "${p#$'\t'}"), which its manifest does not list (or not as that type)" ;;
       *) echo "is missing $(hook_show_text "$p"), which its manifest lists (or holds it as another type)" ;;
@@ -869,6 +881,7 @@ hook_release_copy_problem() (
   got_d="$(_hook_release_find "$dir" -type d)" || part=1
   if [ "$want_d" != "$got_d" ]; then
     p="$(comm -13 <(_hook_lines "$want_d") <(_hook_lines "$got_d"))"
+    [ -n "$p" ] || { echo "could not be read in full: its directories could not be listed"; exit 2; }
     echo "holds the directory $(hook_show_text "${p%%$'\n'*}"), which its manifest does not account for"
     exit 1
   fi
