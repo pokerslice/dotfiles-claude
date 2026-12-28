@@ -173,10 +173,17 @@ release). A change is
 exercised by running its tests from its workspace, and reaches sessions only
 by being released and rolled out.
 
-**Known limitations (transitional).** The merge gate (`gate-runtime-currency.sh`)
-and the drain's runtime preflight cannot yet judge a release-installed runtime:
-they fail closed — a governed merge is refused — until AB#1041 teaches them the
-release layout. `--check` callers no longer get the clone checks
+**The merge gate judges the declared release.** `gate-runtime-currency.sh`, itself a
+file of the installed release, refuses a governed merge unless `~/.claude` leads into
+the release `<store>/current` names and that release is what its manifest records
+(`hook_runtime_currency` in `home/hooks/lib.sh`). The drain's preflight calls the same
+function, and `install.sh` verifies a release with the same comparison
+(`hook_release_copy_problem`) before it holds the manifest against the commit. The
+default branch plays no part. The manifest records each file's git mode for this; one
+written by an earlier installer gets them from the next rollout, repair or rollback, and
+until then the gate refuses. Limits: `security.md` § Permissions.
+
+**Known limitations (transitional).** `--check` callers no longer get the clone checks
 (`--check-workspace` has them), a tag's signature is not verified, so whoever can
 publish on the pinned origin can publish a release (AB#1078). Releases from before
 AB#1073 name no `INSTALL_PROTOCOL`: they are neither rolled back to nor repaired, and

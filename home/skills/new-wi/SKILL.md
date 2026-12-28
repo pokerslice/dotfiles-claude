@@ -68,9 +68,13 @@ If `git status --porcelain` is empty AND no merge/rebase is in progress:
   yet), or running it outside the sandbox is refused, that is a stop too, but not
   drift: ask the Operator to run the check in a terminal, and do not run another
   copy. The agent never runs a mode that writes: on any drift the
-  Operator runs `bash scripts/install.sh` (repair the release in effect, and wire
-  this clone's `core.hooksPath`) or `bash scripts/install.sh --release <tag>`
-  (roll another out) in a terminal, then re-check. Runtime entries that
+  Operator runs the `scripts/install.sh` of the release in effect in a terminal,
+  `bash ~/.claude-harness/current/scripts/install.sh` (repair it) or the same with
+  `--release <tag>` (roll another out), then re-check. A clone's
+  `bash scripts/install.sh` is for two things only: the first rollout on a machine,
+  after pinning where releases come from once with `--set-origin <url>`, and wiring
+  this clone's `core.hooksPath`, which `--check-workspace` judges. Nothing that is
+  in effect changes until a release is rolled out. Runtime entries that
   `--check-workspace` names are moved out of the tree or deleted by hand; no
   install removes them. Neither command says whether a newer release exists: an
   old release that is intact passes.

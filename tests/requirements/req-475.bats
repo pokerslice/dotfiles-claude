@@ -30,7 +30,8 @@ fx_git() {
       -c user.name=fixture -c user.email=fixture@example.invalid "$@"
 }
 setup_file() {
-  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" "scripts/install.sh"
+  fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
+    "scripts/install.sh" "home/hooks/lib.sh"
   fx_git -C "${BATS_FILE_TMPDIR}/template" checkout -q -B main
   fx_git -C "${BATS_FILE_TMPDIR}/template" add -A
   fx_git -C "${BATS_FILE_TMPDIR}/template" commit -q --allow-empty -m "fixture release"

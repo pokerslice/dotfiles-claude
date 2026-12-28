@@ -1,26 +1,31 @@
 #!/usr/bin/env bash
 # PreToolUse guard (Bash): refuse the merge-to-main action — `queue.sh integrate` —
-# while the INSTALLED runtime is stale, judged at the checkout it is projected FROM
-# against the merged repository's default branch (AB#629, AB#698).
+# while the INSTALLED runtime does not match the release declared for the machine
+# (AB#1041 / REQ-1032; before that it was judged against the merged repository's
+# default branch, AB#629, AB#698).
 #
 # Why this exists: AB#620 established that the harness in effect is whatever the
-# runtime projection (~/.claude symlinks) points at, and that a stale projection
-# silently drains with retired agents, superseded hooks and already-fixed bugs.
-# This gate makes currency ENFORCEABLE at the one irreversible governed action.
+# runtime projection (~/.claude symlinks) points at. The Operator chooses which
+# release that is, and when, so a runtime OLDER than the default branch is
+# deliberate and is no refusal. What must not merge is a runtime that is not the
+# release it claims to be. This gate makes that ENFORCEABLE at the one
+# irreversible governed action.
 #
-# WHAT IT IS AND IS NOT. A guard against ACCIDENTAL staleness, not an adversarial
-# boundary. It compares against the LOCAL refs/remotes/origin/<default> and never
-# fetches; that ref can be moved by anyone who can write the repository
-# (`git update-ref`, a local `git fetch . X:refs/remotes/origin/main`,
-# symbolic-ref on origin/HEAD, init.defaultBranch). queue.sh fetches before it
-# lands, so the real merge target is still right — a moved ref fools this gate,
-# not the merge.
+# WHAT IT IS AND IS NOT. A guard against a runtime that was changed, half
+# installed or never rolled out, not an adversarial boundary. The gate that runs
+# is the installed one, so it belongs to the release it judges: whoever can change
+# the installed hook decides its verdict. Keeping sessions from changing it, and
+# telling when it was changed, is AB#1039's (the store's deny rules, the sandbox,
+# `install.sh --check`). And a hook that cannot start refuses nothing: when the
+# store's `current` is gone while ~/.claude/hooks still leads through it, the
+# platform runs no gate at all (docs/security.md).
 #
-# WHAT IS JUDGED (AB#698 / REQ-710):
-#   * the PROJECTION SOURCE is derived from this hook's own resolved path by
-#     STRUCTURE: it must end in /home/hooks/gate-runtime-currency.sh, the prefix is
-#     the source, and git must agree that prefix is a checkout's top. A git
-#     directory planted further down (<src>/home/.git) cannot move it;
+# WHAT IS JUDGED:
+#   * the RELEASE is found from this hook's own resolved path by STRUCTURE: it must
+#     end in /home/hooks/gate-runtime-currency.sh, and the prefix must be
+#     <store>/releases/<tag>, the release the store's `current` names. The runtime
+#     matches when every link install.sh projects leads into it and its content is
+#     what its manifest records;
 #   * BARE SHAPE ONLY. A detected integrate is allowed only when the WHOLE
 #     command is `[PREFIX=VALUE …] [bash|sh] <path>/queue.sh integrate
 #     [args]` — no separators, pipes, background, groups, substitutions,
@@ -51,13 +56,18 @@
 #     against that cwd, without CDPATH or expansion, and must lie in the same
 #     repository; otherwise the command is refused. If that repository is a
 #     harness checkout (hook_is_harness: this gate's file on its default branch),
-#     the runtime must be current against it;
+#     the runtime must match its declared release, wherever that branch is;
 #   * the judgment is hook_runtime_currency (lib.sh), shared with the drain's
-#     resume preflight. It EXECUTES NOTHING from either repository — no install.sh,
-#     no git hook, filter, fsmonitor or other config-named command: the hook runs
-#     outside the sandbox and the source can be the very tree the agent edits.
-#     Rendered-settings drift and the other `install.sh --check` invariants are
-#     outside it; the drain preflight still runs --check.
+#     resume preflight; its comparison of the release with its manifest is the one
+#     install.sh verifies a release with. It EXECUTES NOTHING from the release or
+#     the repository — no install.sh, no git hook, filter, fsmonitor or other
+#     config-named command: the hook runs outside the sandbox, and the repository
+#     is the very tree the agent edits. It is offline, and writes nothing. Whether
+#     origin still publishes the release, rendered-settings drift and the other
+#     `install.sh --check` invariants are outside it; the drain preflight still
+#     runs --check;
+#   * a release tag newer than the one in effect, among the repository's LOCAL
+#     tags, is announced in the confirmation. It never changes the verdict.
 #
 # Scope: the integrate (merge-to-main) call only — the irreversible step, and a rare
 # one. It is NOT wired to claim_item: a claim is reversible.
@@ -70,11 +80,11 @@
 #   * CONSUMED ON FIRST SIGHT: on any real integrate INVOCATION (a word ending
 #     in queue.sh, in command position, IMMEDIATELY followed by the word
 #     `integrate`; a mere mention — a grep,
-#     a commit message — never consumes it) — stale or current, honoured or
+#     a commit message — never consumes it) — matching or not, honoured or
 #     not, symlink or regular file — it is renamed away (rename never follows a
 #     symlink) and deleted, and that is logged (best-effort: only an HONOURED
 #     bypass requires its record — see below). So an authorization created while
-#     the runtime was current cannot linger and cover a later stale merge.
+#     the runtime matched cannot linger and cover a later merge that is refused.
 #   * honoured only when, read from the claimed file: it is a regular file of at
 #     most 4 KB, the gate matches, "repo" is the repository being merged, the
 #     reason is non-empty, the expiry is in the future and at most 30 minutes
@@ -105,8 +115,10 @@
 # whose text (quotes, backslashes and newlines removed) never spells `queue`,
 # and a command that does and is over 16 KB is refused ("split it"). Below that
 # cap every loop is linear on /bin/bash 3.2 and bash 5 alike, with a deadline
-# that denies. A path that never spells the letters — an ANSI-C `$'\x71…'`
-# path, a glob such as `q*.sh` — passes the pre-filter unseen (DEFERRED: AB#649).
+# that denies; the comparison with the release runs under what is left of it, and
+# one that is not done by then is refused. A path that never spells the letters —
+# an ANSI-C `$'\x71…'` path, a glob such as `q*.sh` — passes the pre-filter
+# unseen (DEFERRED: AB#649).
 # BLIND SPOT: an integrate hidden in `bash -c '…'`, `eval`, a shell function or
 # an alias, reached through shell expansion or globbing INSIDE the queue.sh path
 # word (`que?e.sh`, `queue.s[h]`, `queue.$X`, `$'…\x2esh'`), or run through
@@ -152,12 +164,29 @@ cwd="$(hook_json_str "$input" '.cwd')"
 # harness's hook timeout (a killed hook lets the command through). Checked after
 # detection, before and inside every long loop.
 HOOK_DEADLINE_SECS="${HOOK_DEADLINE_SECS:-30}"
+_deadline_refuse() {
+  hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
+  echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
+  exit 2
+}
 _deadline_check() {
-  if [ "$SECONDS" -ge "$HOOK_DEADLINE_SECS" ]; then
-    hook_log_event deny "$HOOK_NAME" "$cwd" "$cwd" "the integrate could not be judged within ${HOOK_DEADLINE_SECS}s — refused rather than let a timeout pass it" "$cmd"
-    echo "BLOCKED: the integrate could not be judged within ${HOOK_DEADLINE_SECS}s; refused (a hook that times out would let it through). Run it as its own short command." >&2
-    exit 2
-  fi
+  if [ "$SECONDS" -ge "$HOOK_DEADLINE_SECS" ]; then _deadline_refuse; fi
+}
+
+# _bounded <function> [args…] — the first line the function prints, in _line, or a
+# refusal when it has printed none by the deadline: a child that hangs cannot hold
+# the hook until the harness kills it. The function runs in a child of its own,
+# with nothing on its stdin and its stderr dropped, so what a late one leaves
+# behind holds no output of this hook open. Returns 1, _line empty, when the
+# function ended without a whole line.
+_line=""
+_bounded() {
+  _deadline_check
+  _line=""
+  IFS= read -r -t $((HOOK_DEADLINE_SECS - SECONDS)) _line < <("$@" </dev/null 2>/dev/null) && return 0
+  _line=""
+  _deadline_check
+  return 1
 }
 
 # --- 1. the agent may not touch the override file -----------------------------
@@ -446,39 +475,49 @@ else
   fi
 fi
 
-judged=()
+judged=0
 if [ -z "$shape_why" ] && hook_is_harness "$merge_top"; then
-  judged=("$merge_top")
+  judged=1
 fi
 
-# --- 4 + 5. the projection source, and the judgment -----------------------------
+# --- 4 + 5. the installed release, and the judgment -----------------------------
+# _judge — hook_runtime_currency's verdict as one line: "<status> <kind> <reason>".
+# shellcheck disable=SC2329  # called through _bounded
+_judge() {
+  local v=0
+  hook_runtime_currency "$src" || v=$?
+  printf '%s %s %s\n' "$v" "$HOOK_CURRENCY_KIND" "${HOOK_CURRENCY_REASON//$'\n'/ }"
+}
+# _newer <tag> — the announcement's question, always answered with a line.
+# shellcheck disable=SC2329  # called through _bounded
+_newer() { printf '%s\n' "$(hook_newer_release "$merge_top" "$1")"; }
+
 verdict=0
 judgment=""
+kind=""
 src=""
 if [ -n "$shape_why" ]; then
   verdict=2
   judgment="$shape_why"
-elif [ "${#judged[@]}" -gt 0 ]; then
+elif [ "$judged" -eq 1 ]; then
   _self="$(hook_abs_path "${BASH_SOURCE[0]}")" || _self=""
   case "$_self" in
     */"$HOOK_HARNESS_MARKER") src="${_self%/"$HOOK_HARNESS_MARKER"}" ;;
   esac
-  if [ -n "$src" ]; then
-    _t="$(_hook_git -C "$src" rev-parse --show-toplevel 2>/dev/null)" || _t=""
-    [ "$_t" = "$src" ] || src=""
-  fi
+  # In this shell too, for the names the messages use: the store and the release.
+  [ -z "$src" ] || hook_declared_release "$src" || true
+  verdict=2 kind=undetermined
   if [ -z "$src" ]; then
-    verdict=2
-    judgment="runtime currency could not be determined: this hook (${_self:-unresolved}) is not <checkout>/$HOOK_HARNESS_MARKER of a git checkout, so its projection source is unknown"
+    judgment="whether the installed runtime matches its declared release could not be determined: this hook (${_self:-unresolved}) is not <release>/$HOOK_HARNESS_MARKER, so the release it belongs to is unknown"
+  elif ! _bounded _judge; then
+    judgment="whether the installed runtime matches its declared release could not be determined: the comparison ended without a verdict"
   else
-    for _r in ${judged[@]+"${judged[@]}"}; do
-      hook_runtime_currency "$src" "$_r"
-      _v=$?
-      if [ "$_v" -ne 0 ]; then
-        judgment="$judgment${judgment:+ ; }$HOOK_CURRENCY_REASON"
-        [ "$_v" -gt "$verdict" ] && verdict=$_v
-      fi
-    done
+    case "$_line" in
+      '0 matches '*) verdict=0 kind=matches ;;
+      '1 differs '*) verdict=1 kind=differs ;;
+      '2 undeclared '*) kind=undeclared ;;
+    esac
+    judgment="${_line#* }" judgment="${judgment#* }"
   fi
 fi
 
@@ -627,8 +666,8 @@ EOF
 fi
 
 if [ "$verdict" -eq 0 ]; then
-  # Current: nothing to bypass. A present authorization was still consumed, so
-  # it cannot linger into a later stale merge — say so.
+  # Nothing to bypass. A present authorization was still consumed, so it cannot
+  # linger into a later merge that is refused — say so.
   if [ "$ov_status" != none ]; then
     hook_log_event override-unused "$HOOK_NAME" "${src:-$cwd}" "$_log_path" \
       "repo $_log_path: authorization consumed unused (runtime current${ov_why:+; $ov_why})" "$cmd"
@@ -639,6 +678,14 @@ if [ "$verdict" -eq 0 ]; then
   # all change it).
   _deadline_check
   _ask="Merge onto the default branch: queue.sh integrate for $_log_path"
+  _news=""
+  if [ "$judged" -eq 1 ]; then
+    # Named only where it was judged: elsewhere nothing was compared.
+    _news=" Harness release in effect: $HOOK_RELEASE."
+    if _bounded _newer "$HOOK_RELEASE" && [ -n "$_line" ]; then
+      _news="$_news A newer release, $_line, is tagged in this repository; it is not in effect until you roll it out."
+    fi
+  fi
   if [ -n "$_prefixes" ]; then
     _ask="$_ask, with $_prefixes"
     case " $_prefixes " in
@@ -646,7 +693,7 @@ if [ "$verdict" -eq 0 ]; then
         _ask="$_ask (weakens gate isolation)" ;;
     esac
   fi
-  jq -nc --arg r "$_ask — confirm this merge." \
+  jq -nc --arg r "$_ask — confirm this merge.$_news" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"ask", permissionDecisionReason:$r}}'
   exit 0
 fi
@@ -670,21 +717,69 @@ reason="$judgment"
 [ "$ov_status" = refused ] && reason="[override refused: $ov_why] $judgment"
 hook_log_event deny "$HOOK_NAME" "${src:-$cwd}" "$_log_path" "$reason" "$cmd"
 
-_src_shown="${src:-<unresolved>}"
 _repo_shown="${merge_top:-<the repository being merged>}"
+
+# _shell_word <path> — <path> as a word to paste into a shell. One under $HOME is
+# spelled ~/…, the spelling the settings' permission rules list (install.sh's
+# shell_path).
+_shell_word() {
+  local home="${HOME%/}"
+  case "$1" in
+    "$home"/?*) printf '%s/%q' '~' "${1#"$home"/}" ;;
+    *) printf '%q' "$1" ;;
+  esac
+}
+# The installer to name: the store's own copy, through `current` as documented;
+# where that leads nowhere, the one beside this hook: the installed release's, or,
+# before the first rollout, that of the clone the runtime is projected from.
+# The default store is named as documented, however $HOME is spelled.
+_store="$HOOK_RELEASE_STORE"
+[ -z "$_store" ] || [ ! "${HOME:-}/.claude-harness" -ef "$_store" ] || _store="$HOME/.claude-harness"
+_installer="bash scripts/install.sh"
+for _f in "${_store:+$_store/current}" "$src"; do
+  [ -n "$_f" ] && [ -f "$_f/scripts/install.sh" ] || continue
+  _installer="bash $(_shell_word "$_f/scripts/install.sh")"
+  break
+done
+
+{
+  printf 'BLOCKED: refusing to merge onto the default branch — %s\n\n' "$reason"
+  case "$kind" in
+    undeclared)
+      # The newest release tagged here, for the Operator to choose or not.
+      _tag="<tag>"
+      if _bounded _newer v0.0.0 && [ -n "$_line" ]; then _tag="$_line"; fi
+      printf 'No release of the harness is in effect on this machine. Roll one out (the\n'
+      printf "OPERATOR's step, in a terminal, never the agent's), then retry:\n\n"
+      [ -n "$HOOK_RELEASE_STORE" ] \
+        || printf '  %s --set-origin <url>   # once per machine: where releases come from\n' "$_installer"
+      printf '  %s --release %s\n' "$_installer" "$_tag"
+      ;;
+    differs)
+      printf 'What is installed is not what was rolled out. See everything that differs (it\n'
+      printf 'changes nothing that is installed; an agent runs it outside the sandbox):\n\n'
+      printf '  %s --check\n\n' "$_installer"
+      printf "Then repair it (the OPERATOR's step, in a terminal, never the agent's) and retry:\n\n"
+      printf '  %s\n\n' "$_installer"
+      printf 'A repair puts the links and the settings back. It refuses a release whose own\n'
+      printf 'copy in the store was changed: roll out another release, then this one again,\n'
+      printf 'which exports it afresh:\n\n'
+      printf '  %s --release <tag>\n' "$_installer"
+      ;;
+    *)
+      printf 'Whether the runtime is the release it claims to be cannot be told. See why (it\n'
+      printf 'changes nothing that is installed; an agent runs it outside the sandbox):\n\n'
+      printf '  %s --check\n\n' "$_installer"
+      printf "Then repair it, or roll out a release (the OPERATOR's steps, in a terminal, never\n"
+      printf "the agent's), and retry:\n\n"
+      printf '  %s\n  %s --release <tag>\n' "$_installer" "$_installer"
+      ;;
+  esac
+} >&2
 cat >&2 <<EOF
-BLOCKED: refusing to merge onto the default branch — $reason
 
-The runtime in effect is projected from: $_src_shown
-Bring that checkout level with its default branch (commit or discard what is
-uncommitted there, fast-forward it), re-project, and retry:
-
-  git -C "$_src_shown" status
-  bash "$_src_shown/scripts/install.sh"           # re-projects hooks/agents/skills/settings
-  bash "$_src_shown/scripts/install.sh" --check   # expect exit 0
-
-(This judges the LOCAL origin/<default> ref, offline: it catches a runtime left
-behind by accident, not a deliberately moved ref; queue.sh fetches before it lands.)
+(This compares the installed files with the release's own manifest, offline. A
+runtime older than the default branch is no reason for it to refuse.)
 
 A bypass is the OPERATOR's decision, made outside the agent: in their own
 terminal they create a single-use authorization for this repository, valid for

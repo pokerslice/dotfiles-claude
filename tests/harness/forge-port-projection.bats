@@ -38,7 +38,7 @@ setup_file() {
   # or the forge port and forgotten here would otherwise test the COMMITTED
   # version and pass forever.
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
-    "scripts/install.sh" "scripts/forge" "scripts/git-hooks/pre-commit" \
+    "scripts/install.sh" "home/hooks/lib.sh" "scripts/forge" "scripts/git-hooks/pre-commit" \
     ".gitleaks.toml" "templates" "$SKILL_REL"
   chmod +x "${BATS_FILE_TMPDIR}/template/scripts/git-hooks/pre-commit"
   # AB#1037: the harness in effect is a published RELEASE (REQ-1029), so every

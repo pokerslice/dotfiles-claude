@@ -398,23 +398,58 @@ assembled at run time, `eval`), a shell function, an alias, a symlink not named
 pre-filter cannot see), `find -exec`/`-execdir`, `parallel` — is not detected at
 all, so it is not gated. `DEFERRED: AB#649`.
 
-The gate itself guards against **accidental** staleness, not an adversary: it
-judges the local `refs/remotes/origin/<default>` ref offline, and that ref (or
-`origin/HEAD`, or `init.defaultBranch`) can be moved by anyone who can write
-the repository. `queue.sh` fetches before it lands, so a moved ref fools the
-gate, not the merge.
+**What the runtime is judged against.** The release the Operator put into effect:
+the one `<store>/current` names. The gate finds the release it belongs to from its
+own resolved path, `<store>/releases/<tag>/home/hooks/`, and refuses unless that is
+the declared release, every file and link in it is what its manifest records (bytes,
+execute bits, link targets, nothing missing or added, all of it still read-only) and
+every link `install.sh` makes in `~/.claude` leads through `current` into it
+(`hook_runtime_currency` in `home/hooks/lib.sh`; the drain's preflight calls the same
+function, as a process step). What cannot be told is refused as well: a manifest that
+is missing, damaged, empty, unreadable or from an installer that recorded no file
+modes, a `current` that names a release the store does not hold, a comparison that is
+not done by the hook's deadline. So is a machine that declares no release. The default
+branch plays no part: a runtime older than it is the Operator's choice and merges. A
+newer release tag in the merged clone is named in the confirmation and changes
+nothing; the tags are local, so it says what that clone has fetched.
 
-**Every guarantee above presupposes that the projection source is not writable
-by the sandboxed agent** — its `home/hooks/` and the other projected link
-targets (`home/agents`, `home/skills`, `scripts/boards`, `scripts/forge`,
-`templates`, `home/CLAUDE.md`). That means the runtime is projected from a
-*separate* clone that the sandbox write-denies. In the same-clone topology —
-the runtime projected from the very checkout the session works in — sandboxed
-Bash can edit the hook code itself, and that code then runs **unsandboxed** as
-a hook; no check inside the hook can defend against its own replacement. The
+The comparison is offline, and it is not `install.sh --check`. What only `--check`
+sees:
+- whether the pinned origin still publishes the release, and still names the same
+  commit by its tag. A manifest rewritten together with the files it lists matches
+  itself, so the gate passes it;
+- the rendered `settings.json`, in which the gate itself is wired;
+- the external-skills allowlist, who can write the store's own directory, and a switch
+  that a killed run left half done.
+
+**The gate belongs to the release it judges.** The hook that runs is the installed
+copy, and it finds the function, the manifest and the list of links beside itself. So
+whoever can change the installed hook, or `~/.claude/settings.json`, decides the
+verdict: it catches a runtime that was changed by accident, half installed or never
+rolled out, not one changed by somebody who also changed the gate. What keeps a session
+from changing it, and what only detects that it was changed, is
+[Installed release](#installed-release-partially-implemented-ab1039): the edit tools
+and sandboxed Bash are denied, a command run outside the sandbox is not, and
+`install.sh --check` finds the change when somebody runs it.
+
+**A gate that cannot start refuses nothing.** `~/.claude/hooks` leads through the
+store's `current`. When `current` is gone or leads nowhere, or the hook has lost its
+execute bit, Claude Code cannot run the hook, and it does not read that as a refusal:
+the merge goes on to whatever `permissions.ask` says. No check inside the hook can
+close this. `install.sh --check` fails on such a machine, and the drain's preflight
+runs it before it claims anything (a skill step, not a gate). The gate's own refusal
+for a store without `current` works only for a hook that is reached by another way.
+
+**Every guarantee above presupposes that the installed release is not writable
+by the sandboxed agent**: the store's copy, and the links in `~/.claude` that lead
+into it. The rendered settings deny both, within the limits that section states. On a
+machine whose runtime still leads into a clone (nothing was ever rolled out), sandboxed
+Bash in that clone can edit the hook code itself, and that code then runs
+**unsandboxed** as a hook; no check inside the hook can defend against its own
+replacement. The gate refuses such a runtime only as long as it is not replaced. The
 effective sandbox write allowlist has also been observed to contain `"*"`
 (AB#719), which, where present, voids the sandbox layer this page relies on.
-`DEFERRED: AB#718` (render a source-write-deny for the projection source).
+`DEFERRED: AB#718` (a write deny for a clone the runtime is projected from).
 `DEFERRED: AB#719` (the `"*"` write grant).
 
 ---
@@ -649,8 +684,8 @@ machine-written records are in `~/.claude/gate-log.jsonl`:
 `gate-forge-landing.sh` writes an `ask` event (the prompt was raised — not the
 operator's answer) or, under `CLAUDE_GATE_OVERRIDE=1`, an `override` event (no
 prompt at all) for `land_proposal`; `gate-runtime-currency.sh` writes a `deny`
-or `override` event when `queue.sh integrate` is attempted against a stale
-runtime. None carries a runner-id field. A `permissions.ask` prompt such as
+or `override` event when `queue.sh integrate` is attempted while the
+runtime is not its declared release. None carries a runner-id field. A `permissions.ask` prompt such as
 `gh pr merge` is not logged by the harness.
 
 ---

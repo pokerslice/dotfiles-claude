@@ -143,11 +143,15 @@
 # integrate-gate work bound (16 KB cap, linear loops) is evidenced by
 # gate-hooks-req-710-timing.bats, which shows only that the hook's work (its
 # CPU time) stays within a bound; the deadline itself is evidenced only by the
-# mechanism file (home/hooks/gate-runtime-currency.sh).
-# DEFERRED: AB#963 — no test drives the deadline-deny path.
+# mechanism file (home/hooks/gate-runtime-currency.sh), except where it cuts off
+# the comparison with the release, which req-1032.bats drives.
+# DEFERRED: AB#963 — no test drives the deadline-deny path while a command is read.
+# What the merge gate judges the runtime against (AB#1041) is evidenced by
+# req-1032.bats and gate-hooks-req-710.bats on real rollouts, starting the installed
+# hook as the platform does; no live session is started.
 # The section's guard-default-branch limits (token parse, the NAME lookup) are
 # evidenced by gate-hooks-req-480.bats and -req-871.bats.
-permissions-denylist|partial|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-710.bats tests/harness/gate-hooks-req-710-timing.bats tests/harness/gate-hooks-req-711.bats tests/harness/gate-hooks-req-871.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh section:Shipped settings (home/settings.base.json)
+permissions-denylist|partial|home/settings.base.json tests/requirements/req-378.bats tests/harness/gate-hooks.bats tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-710.bats tests/harness/gate-hooks-req-710-timing.bats tests/harness/gate-hooks-req-711.bats tests/harness/gate-hooks-req-871.bats tests/requirements/req-1032.bats home/hooks/gate-tracked-edit.sh home/hooks/gate-runtime-currency.sh home/hooks/lib.sh section:Shipped settings (home/settings.base.json)
 
 # --- Sandboxing (REQ-380): the block ships, and gate-hooks-req-711.bats asserts
 # its write grants (REQ-711); containment itself is not exercised at runtime and

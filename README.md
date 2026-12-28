@@ -222,10 +222,14 @@ a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, n
 `harnessSource` setting (each is refused by name). A change is exercised by running its
 tests from the workspace, and reaches sessions only by being released and rolled out.
 
-**Known limitations (transitional).** The merge gate and the drain's runtime preflight
-cannot yet judge a release-installed runtime: they fail closed (a governed merge is refused)
-until AB#1041. `--check` no longer runs the clone checks — run `--check-workspace` for those —
-and the origin a release is verified against is pinned per machine by the Operator, but the
+**A governed merge needs the release in effect intact.** The merge gate refuses while the
+installed runtime differs from the release declared for the machine (`<store>/current`), while
+that cannot be told, and while no release is declared; a runtime older than the default branch
+merges. It compares offline and sees less than `--check` does (see
+[`docs/security.md`](docs/security.md#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378)).
+
+**Known limitations (transitional).** `--check` no longer runs the clone checks — run
+`--check-workspace` for those — and the origin a release is verified against is pinned per machine by the Operator, but the
 tag's signature is not verified yet (AB#1078), so whoever can publish on that origin can publish
 a release. The copy of `install.sh` you start does the verifying: a clone's is one an agent
 session can have changed.

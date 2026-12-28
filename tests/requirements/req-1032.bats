@@ -384,3 +384,336 @@ assert_refused_as_undeterminable() {
   # On exit 0 the Operator is shown what is on stdout, not stderr.
   grep -qF "$REL_B" <<<"$GATE_OUT" || { echo "$REL_B is not announced"; show_gate; return 1; }
 }
+
+# --- hardening: beyond the scenarios (the implementer's, AB#1041) --------------
+
+# The installed gate under bash $1, from directory $2 (sets what integrate sets).
+integrate_under() {
+  printf '#!/bin/sh\nexec "%s" "%s"\n' "$1" "$HOME/.claude/hooks/gate-runtime-currency.sh" >"$PARENT/gate-under"
+  chmod +x "$PARENT/gate-under"
+  integrate "$2" "$PARENT/gate-under"
+}
+
+# The gate's commands: the lines it indents by two, as they are to be pasted.
+advised() { sed -n 's/^  \(bash .*scripts\/install\.sh.*\)$/\1/p' <<<"$GATE_ERR"; }
+
+rewrite_manifest() {  # rewrite_manifest <jq program>
+  chmod u+w "$REL_DIR" "$REL_DIR/.release.json"
+  jq "$1" "$REL_DIR/.release.json" >"$PARENT/manifest"
+  cat "$PARENT/manifest" >"$REL_DIR/.release.json"
+  chmod 444 "$REL_DIR/.release.json"; chmod 555 "$REL_DIR"
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): an empty manifest, one with two documents and one that lists nothing are refused as undeterminable" {
+  rolled_out_and_merging
+  cp "$REL_DIR/.release.json" "$PARENT/whole"
+  chmod u+w "$REL_DIR/.release.json"
+  local how
+  for how in empty twice nothing; do
+    case "$how" in
+      empty) : >"$REL_DIR/.release.json" ;;
+      twice) cat "$PARENT/whole" "$PARENT/whole" >"$REL_DIR/.release.json" ;;
+      nothing) jq '.files = []' "$PARENT/whole" >"$REL_DIR/.release.json" ;;
+    esac
+    integrate "$WS"
+    assert_refused || { echo "$how"; return 1; }
+    grep -qF 'could not be determined' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+  done
+  cat "$PARENT/whole" >"$REL_DIR/.release.json"; chmod 444 "$REL_DIR/.release.json"
+  integrate "$WS"
+  assert_proceeds
+}
+
+# A manifest from an installer before AB#1041 holds no file modes.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a manifest without file modes is refused as undeterminable until a repair, a rollout or a rollback records them" {
+  rolled_out_and_merging
+  rewrite_manifest 'del(.files[].mode)'
+  integrate "$WS"
+  assert_refused
+  grep -qF 'records no file modes' <<<"$GATE_ERR"
+  # for some files and not for others is no manifest at all
+  rewrite_manifest '.files[0].mode = "100644"'
+  integrate "$WS"
+  assert_refused
+  grep -qF 'could not be determined' <<<"$GATE_ERR"
+  rewrite_manifest 'del(.files[].mode)'
+  run bash "$STORE/current/scripts/install.sh" --no-mcp
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  jq -e '.files | all(.mode == "100755" or .mode == "100644") and any(.mode == "100755")' "$REL_DIR/.release.json" >/dev/null
+  [ ! -w "$REL_DIR/.release.json" ]
+  integrate "$WS"
+  assert_proceeds
+  # a rollout of the release in effect
+  rewrite_manifest 'del(.files[].mode)'
+  rollout "$REL_A"
+  integrate "$WS"
+  assert_proceeds
+  # and a rollback to a release that was exported without them
+  rewrite_manifest 'del(.files[].mode)'
+  mkrelease "$WS" "$REL_B"; publish "$WS" "$REL_B"
+  rollout "$REL_B"
+  run bash "$STORE/current/scripts/install.sh" --no-mcp --rollback
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
+  integrate "$WS"
+  assert_proceeds
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): whatever is planted in the release or made writable there is refused by name" {
+  rolled_out_and_merging
+  local d="$REL_DIR/home/agents" row undo want
+  chmod u+w "$d"
+  integrate "$WS"
+  assert_refused
+  grep -qF 'holds the directory home/agents writable' <<<"$GATE_ERR"
+  chmod u-w "$d"
+  while IFS='~' read -r row undo want; do
+    chmod u+w "$d"
+    ( cd "$d" && eval "$row" )
+    chmod u-w "$d"
+    integrate "$WS"
+    assert_refused || { echo "$row"; return 1; }
+    grep -qF -- "$want" <<<"$GATE_ERR" || { echo "$row"; show_gate; return 1; }
+    chmod u+w "$d"
+    ( cd "$d" && eval "$undo" )
+    chmod u-w "$d"
+  done <<'ROWS'
+n=$'two\nlines.md'; : >"$n"; chmod 444 "$n"~rm -f two*~home/agents/two?lines.md
+mkfifo pipe~rm -f pipe~home/agents/pipe
+ln -s debugger.md link.md~rm -f link.md~home/agents/link.md
+mkdir empty; chmod 555 empty~rmdir empty~home/agents/empty
+chmod g+w debugger.md~chmod 444 debugger.md~home/agents/debugger.md
+chmod u+w debugger.md~chmod 444 debugger.md~home/agents/debugger.md
+chmod +x debugger.md~chmod 444 debugger.md~home/agents/debugger.md
+chmod 000 debugger.md~chmod 444 debugger.md~home/agents/debugger.md
+rm -f debugger.md; mkdir debugger.md; chmod 555 debugger.md~rmdir debugger.md; cp "$REPO_ROOT/home/agents/debugger.md" .; chmod 444 debugger.md~home/agents/debugger.md
+ROWS
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a runtime link past the store's current, a linked port directory and a current that is no release link are refused" {
+  rolled_out_and_merging
+  # into the very release, but it would stay there at the next rollout
+  rm -f "$CLAUDE_DIR/agents"; ln -s "$REL_DIR/home/agents" "$CLAUDE_DIR/agents"
+  integrate "$WS"
+  assert_refused
+  grep -qF 'do not lead into it: agents' <<<"$GATE_ERR"
+  rm -f "$CLAUDE_DIR/agents"; ln -s "$STORE/current/home/agents" "$CLAUDE_DIR/agents"
+  mv "$CLAUDE_DIR/forge" "$PARENT/forge"; ln -s "$PARENT/forge" "$CLAUDE_DIR/forge"
+  integrate "$WS"
+  assert_refused
+  grep -qF 'forge (a symlink itself)' <<<"$GATE_ERR"
+  rm -f "$CLAUDE_DIR/forge"; mv "$PARENT/forge" "$CLAUDE_DIR/forge"
+  integrate "$WS"
+  assert_proceeds
+  # `current` spelled so that it still leads here, but not as a release's name
+  rm -f "$STORE/current"; ln -s "$REL_DIR" "$STORE/current"
+  integrate "$WS"
+  assert_refused
+  grep -qF 'could not be determined' <<<"$GATE_ERR"
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a gate from another release than the declared one refuses" {
+  rolled_out_and_merging
+  mkrelease "$WS" "$REL_B"; publish "$WS" "$REL_B"
+  rollout "$REL_B"
+  integrate "$WS"
+  assert_proceeds
+  # hooks still taken from the release before
+  rm -f "$CLAUDE_DIR/hooks"; ln -s "$STORE/releases/$REL_A/home/hooks" "$CLAUDE_DIR/hooks"
+  integrate "$WS"
+  assert_refused
+  grep -qF "declared release $REL_B" <<<"$GATE_ERR"
+  grep -qF "belongs to release $REL_A" <<<"$GATE_ERR"
+}
+
+# A hook the platform kills at its timeout lets the command through.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a comparison that is not done by the deadline is refused, promptly" {
+  rolled_out_and_merging
+  local tool began
+  for tool in shasum sha256sum; do
+    printf '#!/bin/sh\nexec sleep 40\n' >"$PARENT/stubs/$tool"
+    chmod +x "$PARENT/stubs/$tool"
+  done
+  export HOOK_DEADLINE_SECS=3
+  began=$SECONDS
+  integrate "$WS"
+  assert_refused
+  [ $((SECONDS - began)) -lt 20 ] || { echo "took $((SECONDS - began)) s"; return 1; }
+  grep -qF 'could not be judged within 3s' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): the judgment writes nothing in the store or the runtime but its log, and runs git on the merged repository alone" {
+  rolled_out_and_merging
+  local real; real="$(command -v git)"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "$PARENT/gitlog" "$real" >"$PARENT/stubs/git"
+  chmod +x "$PARENT/stubs/git"
+  touch "$PARENT/mark"; sleep 1
+  integrate "$WS"
+  assert_proceeds
+  printf '# x\n' | tee "$CLAUDE_DIR/forge/stray.sh" >/dev/null
+  touch -r "$PARENT/mark" "$CLAUDE_DIR/forge/stray.sh" "$CLAUDE_DIR/forge"
+  integrate "$WS"
+  assert_refused
+  run find "$STORE" "$CLAUDE_DIR" -newer "$PARENT/mark" ! -name gate-log.jsonl ! -path "$CLAUDE_DIR"
+  [ -z "$output" ] || { echo "written: $output"; return 1; }
+  [ -s "$PARENT/gitlog" ]
+  ! grep -F "$STORE" "$PARENT/gitlog" || return 1
+  # the subcommands, the leading options dropped: none that fetches or reads the tree
+  run sed -E 's/^(--no-pager |-[cC] [^ ]+ )*//; s/ .*//' "$PARENT/gitlog"
+  run sort -u <<<"$output"
+  [ "$output" = $'cat-file\ncheck-ref-format\nfor-each-ref\nrev-parse\nsymbolic-ref' ] || { echo "$output"; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): the confirmation names the release in effect, and only a well-formed newer release tag, compared by number" {
+  rollout "$REL_A"
+  local t text
+  text() { jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$GATE_OUT"; }
+  # none newer: older ones, and names that are no release's
+  for t in v9.0.0 v8.99.99 v99.0.0-evil v99.0 v099.0.0 'v99.0.0;x' release-99.0.0 'v99.0.0"y'; do
+    g -C "$WS" tag "$t"
+  done
+  integrate "$WS"
+  assert_proceeds
+  text="$(text)"; echo "$text"
+  [[ "$text" == *"Harness release in effect: $REL_A."* ]]
+  [[ "$text" != *"newer release"* ]]
+  [[ "$text" != *99* ]]
+  # by number, not by name: 10 is after 9
+  g -C "$WS" tag v9.0.9; g -C "$WS" tag v9.0.10
+  integrate "$WS"
+  assert_proceeds
+  text="$(text)"; echo "$text"
+  [[ "$text" == *"A newer release, v9.0.10, is tagged in this repository"* ]]
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): the commands a refusal gives run as printed and lead out of it, for a store elsewhere too" {
+  export CLAUDE_HARNESS_STORE="$PARENT/a store"
+  STORE="$CLAUDE_HARNESS_STORE"
+  rollout "$REL_A"
+  integrate "$WS"
+  assert_proceeds
+  unset CLAUDE_HARNESS_STORE          # the Operator's shell need not have it
+  # differs: --check names the difference, the repair undoes it
+  rm -f "$CLAUDE_DIR/boards"
+  integrate "$WS"
+  assert_refused
+  advised
+  [ "$(advised | wc -l | tr -d ' ')" -eq 3 ]
+  run bash -c "$(advised | grep -- '--check$') --no-mcp"
+  [ "$status" -ne 0 ]
+  grep -qF "$CLAUDE_DIR/boards" <<<"$output" || { echo "$output"; return 1; }
+  run bash -c "$(advised | grep -v -- ' --') --no-mcp"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  integrate "$WS"
+  assert_proceeds
+  # undeterminable: the same two, and a rollout
+  chmod u+w "$REL_DIR/.release.json"; : >"$REL_DIR/.release.json"; chmod 444 "$REL_DIR/.release.json"
+  integrate "$WS"
+  assert_refused
+  advised
+  [ "$(advised | wc -l | tr -d ' ')" -eq 3 ]
+  run bash -c "$(advised | grep -- '--check$') --no-mcp"
+  [ "$status" -ne 0 ]
+  grep -qF "$REL_A" <<<"$output" || { echo "$output"; return 1; }
+  # none of them sends anyone to pull a clone and install it
+  ! grep -qiE 'git pull|STALE' <<<"$GATE_ERR" || return 1
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): with no release declared the refusal says how to roll one out, and in the default store the command is spelled as documented" {
+  rolled_out_and_merging
+  rm -f "$CLAUDE_DIR/boards"
+  integrate "$WS"
+  assert_refused
+  advised
+  advised | grep -qxF 'bash ~/.claude-harness/current/scripts/install.sh --check'
+  # the runtime still leads into the clone
+  rm -rf "$CLAUDE_DIR/hooks"; ln -s "$WS/home/hooks" "$CLAUDE_DIR/hooks"
+  g -C "$WS" tag v9.0.10
+  integrate "$WS"
+  assert_refused_for_no_declared_release
+  advised
+  advised | grep -qxF "bash $(printf '%q' "$WS/scripts/install.sh") --release v9.0.10"
+  grep -qF -- "bash $(printf '%q' "$WS/scripts/install.sh") --set-origin <url>" <<<"$GATE_ERR"
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): the judgment is the same under /bin/bash and the bash on PATH" {
+  rollout "$REL_A"
+  local b n=0
+  for b in /bin/bash "$(command -v bash)"; do
+    [ -x "$b" ] || continue
+    n=$((n + 1))
+    integrate_under "$b" "$WS"
+    assert_proceeds || { echo "$b"; return 1; }
+    chmod 444 "$REL_DIR/home/hooks/gate-forge-landing.sh"
+    integrate_under "$b" "$WS"
+    assert_refused || { echo "$b"; return 1; }
+    grep -qF 'home/hooks/gate-forge-landing.sh is not executable' <<<"$GATE_ERR" || { show_gate; return 1; }
+    chmod 555 "$REL_DIR/home/hooks/gate-forge-landing.sh"
+  done
+  [ "$n" -ge 1 ]
+}
+
+@test "hardening (supporting, proves no scenario): the drain skill's stamp is the same for a release copy and for a checkout of its commit, and writes nothing into either" {
+  rollout "$REL_A"
+  local fn want bad
+  fn="$(sed -n '/^drain_skill_tree() {$/,/^}$/p' "$REPO_ROOT/home/skills/drain/references/change-flow.md")"
+  [ -n "$fn" ]
+  want="$(g -C "$WS" rev-parse "$REL_A:home/skills/drain")"
+  find "$REL_DIR" "$WS" | sort >"$PARENT/before"
+  touch "$PARENT/mark"; sleep 1
+  run env HARNESS="$REL_DIR" bash -c "$fn"$'\n''drain_skill_tree'
+  echo "release: $output"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$want" ]
+  run env HARNESS="$WS" bash -c "$fn"$'\n''drain_skill_tree'
+  echo "checkout: $output"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$want" ]
+  # nothing made in either, and nothing changed (git refreshes the mtime of
+  # objects it finds in the checkout's own store)
+  find "$REL_DIR" "$WS" | sort | cmp - "$PARENT/before"
+  run find "$REL_DIR" "$WS" -newer "$PARENT/mark" ! -path "$WS/.git/objects/*"
+  [ -z "$output" ] || { echo "written: $output"; return 1; }
+  # Neither a checkout's top level nor a release copy: no stamp at all.
+  mkdir -p "$PARENT/releases/copy/home/skills"
+  cp -R "$REL_DIR/home/skills/drain" "$PARENT/releases/copy/home/skills/"
+  for bad in "$STORE/current" "$STORE" "$PARENT/releases/copy"; do
+    run env HARNESS="$bad" bash -c "$fn"$'\n''drain_skill_tree 2>/dev/null'
+    [ "$status" -ne 0 ] || { echo "$bad"; return 1; }
+    [ -z "$output" ] || { echo "$bad: $output"; return 1; }
+  done
+}
+
+# bash 3.2 writes a here-string or a here-document to /tmp, whatever TMPDIR says;
+# install.sh allows itself none (REQ-1029's suite), and runs these.
+@test "hardening (supporting, proves no scenario): what install.sh shares with the gate holds no here-string and no here-document" {
+  local fns
+  fns="$(bash -c '. "$1"; for f in $(compgen -A function); do case "$f" in
+      hook_release_*|_hook_release_*|hook_link_target_problem|hook_show_text|_hook_lines) echo "$f" ;; esac; done' _ "$REPO_ROOT/home/hooks/lib.sh")"
+  [ "$(wc -l <<<"$fns" | tr -d ' ')" -ge 8 ] || { echo "$fns"; return 1; }
+  run bash -c '. "$1"; shift; declare -f "$@"' _ "$REPO_ROOT/home/hooks/lib.sh" $fns
+  [ "$status" -eq 0 ]
+  ! grep -F '<<' <<<"$output" || return 1
+}
+
+@test "hardening (supporting, proves no scenario): an install.sh without the shared comparison beside it verifies no release and puts none into effect" {
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$ORIGIN"
+  rm "$WS/home/hooks/lib.sh"
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL_A"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  grep -qF 'home/hooks/lib.sh' <<<"$output"
+  [ ! -e "$STORE/current" ]
+  [ ! -L "$STORE/current" ]
+}

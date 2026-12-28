@@ -50,8 +50,12 @@ directory was read, a reviewed worktree included. The blocks also avoid those
 names, as a second line of defence, so a mistaken zsh run does not hand
 `$PATH` to a worktree.
 
-**`$HARNESS` / `$ADOPT`** — the adoption checker **in the harness checkout**,
-derived from the installed drain skill's own link, never guessed:
+**`$HARNESS` / `$ADOPT`** — the harness that is installed, and its adoption
+checker, derived from the installed drain skill's own link, never guessed. It is
+the release in effect, `<store>/releases/<tag>`: a sealed copy with no `.git`.
+Where these pages say **the harness checkout**, they mean this directory. Derive
+it again in every block that uses it: a rollout moves the link, and a kept value
+names the old release.
 ```sh
 [ -L ~/.claude/skills/drain ] || { echo "drain skill is not an installed link — STOP" >&2; exit 65; }
 HARNESS="$(cd -P ~/.claude/skills/drain/../../.. && pwd)"
@@ -59,7 +63,7 @@ ADOPT="$HARNESS/scripts/verify-requirement-adoption.sh"
 ```
 (`cd -P` resolves the skill link to `<harness>/home/skills/drain` first, then
 walks up three levels.) **The skill must BE a link** — `install.sh` projects
-each skill as a symlink into the harness checkout. A real directory there (a
+each skill as a symlink into the release in effect. A real directory there (a
 copied skill, or a machine-local one) walks up into `~`, not into a harness, so
 anything but a link is a **STOP**, never a derivation. It is the mirror image of the queue: the queue
 deliberately runs the **target's** copy (it runs that repo's own gate), and this
@@ -67,7 +71,7 @@ one must deliberately **never** — a target that supplies the checker grades
 itself, and a target that supplies the `governance-profile.sh` next to it picks
 its own severity. There is no fallback: a cwd-relative spelling resolves to the
 target's `scripts/`, and `~/.claude/scripts/` does not exist (`install.sh`
-projects `home/**`, `templates/` and `scripts/boards/` only). **If `$ADOPT` is
+projects `home/**`, `templates/`, `scripts/boards/` and `scripts/forge/` only). **If `$ADOPT` is
 not a file, STOP — and 127 or any missing-file error is a STOP, never a skip.**
 
 References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) ·
@@ -79,8 +83,8 @@ References: `handoff.md` (blocks, field validation) · `dispatch.md` (routing) �
 **First — before step 1 — the batch baseline**: the stamp every `change-flow.md`
 § Skill currency check compares against, the drain skill as this session read
 it. So it is the **first command** of § 0, run while the skill this session just
-read is still what `$HARNESS` holds: taken any later, a re-projection during
-preflight (step 1's pull and `install.sh`) would make it a skill the session
+read is still what `$HARNESS` holds: taken any later, a rollout during
+preflight (a step 1 repair by the Operator) would make it a skill the session
 never read. A **resume** restores it instead, like `BATCH_ID` (step 8: the resume
 note, else the batch plan; fresh drain or resume is decided there, by local state
 alone), and never takes it again — a fresh stamp matches whatever the skill now
@@ -94,7 +98,7 @@ echo "[drain] baseline=$baseline"
 ```
 Step 8 records it beside `BATCH_ID`. Every check this batch runs — the inherited
 own-runner claims a fresh drain adopts (step 8) included — compares against it,
-and a re-projection during § 0 is caught by the check immediately before the § 1
+and a rollout during § 0 is caught by the check immediately before the § 1
 gate.
 
 1. **Land on a clean default branch** — run the `/new-wi` procedure. Dirty tree
@@ -120,8 +124,11 @@ gate.
    judges this clone's `core.hooksPath` and purity, which `--check` does not, and
    a non-zero exit blocks the same way. Either one non-zero is a **systemic**
    blocker (§3) — stop, never drain through it: on drift the agent runs no mode
-   that writes; the Operator runs `bash scripts/install.sh` or `bash
-   scripts/install.sh --release <tag>` in a terminal, then re-check. Runtime
+   that writes; the Operator runs the store's own copy, `bash
+   ~/.claude-harness/current/scripts/install.sh` (repair) or the same with
+   `--release <tag>` (roll another out), in a terminal, then re-check. Only a first
+   rollout runs a clone's copy, after pinning the origin once with `--set-origin
+   <url>`; so does wiring that clone's `core.hooksPath`. Runtime
    entries `--check-workspace` names are moved or deleted by hand; no install
    removes them. A pass does not say the release is recent: neither command
    compares it with a newer one. (Observed
@@ -140,28 +147,25 @@ gate.
    - **base currency, in the drain's primary checkout on the default branch**,
      exactly as above: `git fetch origin && git rev-list --count
      HEAD..origin/main` is **0**;
-   - **runtime currency, in the checkout the runtime is projected FROM** —
-     `$HARNESS` (§ Ports), which need not be the repo being drained: step 1's
+   - **the runtime is the release declared for this machine** — `$HARNESS`
+     (§ Ports), never the repo being drained: step 1's
      `--check`, the store's copy again and outside the sandbox, exits **0**,
-     **and** `git -C
-     "$HARNESS" status --porcelain` is empty with no `MERGE_HEAD` or
-     `rebase-*` in progress. `--check` alone is not enough: it judges the
-     release in effect, not that checkout. Do not run `--check-workspace` there:
-     `$HARNESS` can be a release copy, which is no git checkout. **And** current against `origin/main`, through the same judgment
+     **and** so does the same judgment
      the merge-to-main gate applies (`hook_runtime_currency`, shared in
      `home/hooks/lib.sh` — never restated here):
      ```sh
-     git -C "$HARNESS" fetch origin
-     bash -c '. "$1/home/hooks/lib.sh"; hook_runtime_currency "$1" "$1"; rc=$?
+     bash -c '. "$1/home/hooks/lib.sh"; hook_runtime_currency "$1"; rc=$?
               printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc' _ "$HARNESS"
      ```
-     exits **0**; `1` is stale and `2` undeterminable — both blockers. (It
-     executes nothing from either checkout; `--check` above stays the one
-     place rendered-settings drift is caught.) **Every landing that touches
-     projected paths makes the projection source stale by design:** the
-     Operator pulls it and re-runs `install.sh` before the next integrate, or
-     that integrate is refused — and the skill currency check below runs again
-     immediately before every integrate (§ 2f).
+     exits **0**; `1` is a runtime that differs from its declared release, and `2`
+     one that cannot be judged, or a machine that declares none — both blockers.
+     (It runs no git and no fetch in `$HARNESS`, which is no checkout, and
+     executes nothing from it but that `lib.sh`; `--check` above stays the one
+     place rendered-settings drift is caught.) **A landing changes nothing that is
+     installed:** a runtime older than `origin/main` is no blocker and refuses no
+     integrate. What landed takes effect when the Operator rolls out a release that
+     holds it, and as that can happen at any time the skill currency check below
+     runs again immediately before every integrate (§ 2f).
    - **skill currency, against the batch baseline and each inherited marker** —
      a **process step**,
      not a gate: no hook reads the stamp — the AB#684 residual every § 0 check
@@ -183,7 +187,7 @@ gate.
        steps changed (the block's `--stat` names the pages) to the operator as a
        delta to the § 1 approval. Absent (no baseline, or a marker without a
        stamp), or the old stamp in no object store (a dirty-tree stamp's objects
-       are never kept — the stamp creates nothing in `$HARNESS/.git`): nothing
+       are never kept, and a release copy holds none): nothing
        to diff — re-read the whole skill and its references and re-plan, saying
        the delta is unknown. **It halts for the operator, stamps no
        `[drain-batch] … blocked` marker (§ 3), and the batch resumes on the
@@ -224,7 +228,7 @@ gate.
 
    Any of these failing is the same systemic blocker — but a skill-currency
    change (exit 3, or 5's change) is the pause above: it stamps no `blocked`
-   marker. (Observed AB#640: the
+   marker. (Observed AB#640, before releases: the
    runtime was projected from a second clone, `~/git/dotfiles-mui`, while the
    drain ran in a `dotfiles-claude` worktree; the resume skipped these checks,
    so the mismatch surfaced only at integrate, after six review rounds.)
@@ -376,8 +380,8 @@ previous drain; AB#745 tracks it.
 
 **Check skill currency first** — immediately before presenting the gate, run
 `change-flow.md` § Skill currency check with the batch baseline and every
-inherited marker, **unconditionally**: a re-projection during § 0 (step 1's pull
-and `install.sh`) changes the skill after this session read it, and only a check
+inherited marker, **unconditionally**: a re-projection during § 0 (a rollout or
+repair by the Operator) changes the skill after this session read it, and only a check
 here catches it before the plan is approved. Its exits are handled as in § 0
 step 1; a delta found here is re-read and stated in the plan, whose approval is
 the acknowledgement the update waits for.
@@ -1351,8 +1355,8 @@ Concurrency may **delay** a bar, never narrow one: `change-flow.md`
 ### 2f. Check the scope, publish, propose, then ENQUEUE — never land directly
 First, check skill currency: run `change-flow.md` § Skill currency check with
 the batch baseline and **every live marker** (each item worktree in any track
-that still has one), before the scope check and before the push. A landing
-earlier in the batch can change the drain skill in `$HARNESS` while this item is
+that still has one), before the scope check and before the push. A rollout
+earlier in the batch can change the installed drain skill while this item is
 in review. Its exits are handled as in § 0 step 1. Exit **3** or **5** ⇒ **STOP
 before the next step** — the push, at this check; the integrate, at the check
 before it below — systemic for every track, with the changed pages (the block's
@@ -1429,9 +1433,9 @@ red, then ejected it at land.) Then **enqueue** the proposal and run `bash
 scripts/forge/queue.sh integrate`: it negotiates its mode from the platform's
 declared capabilities and gates the **prospective merged result**, not the
 proposal head. **Immediately before every integrate** — unconditionally, not
-only after a re-projection the drain saw (an integrate refused as stale, then
-the operator's pull and `install.sh`, § 0 step 1): the operator or another
-session can re-project `$HARNESS` in their own terminal — run the skill currency
+only after a rollout the drain saw (an integrate refused, then the operator's
+repair or rollout, § 0 step 1): the operator can roll out another release in
+their own terminal at any time — run the skill currency
 check again, as its own Bash call before the integrate's, handled exactly as
 above: otherwise the item is integrated and written back under a skill it never
 checked. The queue lock is
