@@ -586,3 +586,122 @@ utf16() { jq '[explode[] | if . > 65535 then 2 else 1 end] | add'; }
   MOCK_BOARD_STATE="${HROOT}/board-state.json"
   [ "$(story_count)" -eq 1 ]
 }
+
+# probe_port — replace the scratch harness's board port (never the repo's) with
+# one that records the environment it was sourced in (${T}/seen.env) and
+# refuses, so a test sees exactly what reaches the port. The bridge exits 65.
+probe_port() {
+  rm -f "${T}/seen.env"
+  printf '#!/usr/bin/env bash\nenv >"%s/seen.env"\nexit 65\n' "$T" >"${HROOT}/scripts/boards/port.sh"
+}
+
+# loader_keys <load-config.sh> — the keys the loader accepts, read from its
+# refusal of an unknown key: what it does, not what --accepted-keys says.
+loader_keys() {
+  printf 'NOT_A_BOARD_KEY=1\n' >"${T}/unknown.env"
+  { BOARD_CONFIG="${T}/unknown.env" bash -c '. "$1"' _ "$1" 2>&1 || true; } | sed -n 's/.*Accepted keys: //p'
+}
+
+# @verifies REQ-652: no board.env key the loader accepts reaches the board port from the calling shell.
+@test "REQ-652: every key load-config.sh accepts, one added to its allowlist included, is cleared from the calling shell's environment before the board port is loaded; only BOARD_DRY_RUN is kept (falsified without the clearing)" {
+  for v in guarded mutant; do
+    if [ "$v" = guarded ]; then pin_bridge; else mutant board-env; fi
+    loader="${HROOT}/scripts/boards/load-config.sh"
+    # the change a future key makes, and nothing else: one more name on the allowlist
+    sed 's/ BOARD_DRY_RUN OPERATOR_ID"$/ BOARD_DRY_RUN OPERATOR_ID NEWLY_ACCEPTED_KEY"/' "$loader" >"${loader}.new"
+    mv "${loader}.new" "$loader"
+    probe_port
+    keys="$(loader_keys "$loader")"
+    [[ " $keys " == *" NEWLY_ACCEPTED_KEY "* ]] || { echo "fixture: the key was not added: '$keys'"; false; }
+    [[ " $keys " == *" AZDO_ORG "*" MOCK_BOARD_STATE "* ]] || { echo "fixture: '$keys'"; false; }
+    exported=()
+    for k in $keys; do exported+=("${k}=inherited"); done
+    run --separate-stderr env "${exported[@]}" bash "$BRIDGE"
+    [ "$status" -eq 65 ] || { echo "$v: exit $status: $stderr"; false; }
+    [ -s "${T}/seen.env" ] || { echo "$v: the port was not loaded"; false; }
+    reached="$(sed -n 's/^\([A-Z0-9_]*\)=inherited$/\1/p' "${T}/seen.env" | LC_ALL=C sort | tr '\n' ' ')"
+    if [ "$v" = guarded ]; then
+      [ "$reached" = "BOARD_DRY_RUN " ] || { echo "reached the board port: $reached"; false; }
+    else
+      all="$(printf '%s\n' $keys | LC_ALL=C sort | tr '\n' ' ')"
+      [ "$reached" = "$all" ] || { echo "mutant: the clearing was not load-bearing: $reached"; false; }
+    fi
+  done
+}
+
+@test "REQ-652: when load-config.sh cannot list its keys (it fails, prints nothing, or prints something else) the bridge loads no board port and stops with exit 3" {
+  pin_bridge
+  probe_port
+  for answer in 'echo AZDO_ORG; exit 1' 'exit 0' 'echo "AZDO_ORG=x"; exit 0' 'echo AZDO_ORG; echo AZDO_PROJECT; exit 0'; do
+    printf '#!/usr/bin/env bash\n%s\n' "$answer" >"${HROOT}/scripts/boards/load-config.sh"
+    run --separate-stderr env AZDO_ORG=fake-foreign-org bash "$BRIDGE"
+    [ "$status" -eq 3 ] || { echo "'$answer': exit $status: $stderr"; false; }
+    [[ "$stderr" == *"the inherited ones cannot be cleared"* ]] || { echo "'$answer': $stderr"; false; }
+    [ ! -e "${T}/seen.env" ] || { echo "'$answer': the board port was loaded"; false; }
+  done
+}
+
+@test "REQ-652: an inherited BOARD_PROFILE does not reach the harness's own board; with an explicit BOARD_CONFIG it does (falsified without the guard)" {
+  for v in guarded explicit mutant; do
+    if [ "$v" = mutant ]; then mutant board-profile; else pin_bridge; fi
+    probe_port
+    given=(BOARD_PROFILE=/foreign/profile.json)
+    [ "$v" != explicit ] || given+=(BOARD_CONFIG="${T}/some-board.env")
+    run --separate-stderr env "${given[@]}" bash "$BRIDGE"
+    [ "$status" -eq 65 ] || { echo "$v: exit $status: $stderr"; false; }
+    n="$(grep -c '^BOARD_PROFILE=/foreign/profile.json$' "${T}/seen.env" || true)"
+    if [ "$v" = guarded ]; then want=0; else want=1; fi
+    [ "$n" -eq "$want" ] || { echo "$v: BOARD_PROFILE reached the port ${n} time(s), expected ${want}"; false; }
+  done
+}
+
+@test "REQ-652: the run names the board it resolved (platform and org/project, [host/]owner/repo or state file) before reading it, sanitized and with a credential shape redacted" {
+  pin_bridge
+  mkdir -p "${T}/net"
+  for c in curl az; do printf '#!/usr/bin/env bash\necho %s >>"%s/net.log"\nexit 1\n' "$c" "$T" >"${T}/net/${c}"; chmod +x "${T}/net/${c}"; done
+  export PATH="${T}/net:${PATH}"
+
+  # named although the read of that board then fails (no credential), and from the file, not the shell
+  printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=example-org\nAZDO_PROJECT="Example Project"\nAZDO_COMPONENT=c\nAZDO_COMPONENT_ID=1\n' >"${T}/azdo.env"
+  run --separate-stderr env BOARD_CONFIG="${T}/azdo.env" AZDO_ORG=fake-foreign-org AZDO_PROJECT=fake-foreign-project bash "$BRIDGE"
+  [ "$status" -eq 3 ]
+  [ "$output" = "bridge: board: azuredevops example-org/Example Project" ] || { echo "$output"; false; }
+
+  # a token pasted where the organisation belongs is not printed
+  tok="$(ghp_shaped)"
+  printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=%s\nAZDO_PROJECT=p\nAZDO_COMPONENT=c\nAZDO_COMPONENT_ID=1\n' "$tok" >"${T}/azdo.env"
+  run --separate-stderr env BOARD_CONFIG="${T}/azdo.env" bash "$BRIDGE"
+  [ "$status" -eq 3 ]
+  [ "$output" = "bridge: board: azuredevops [redacted:github-token]/p" ] || { echo "$output"; false; }
+  [[ "$stderr" != *"$tok"* ]] || false
+  [ ! -e "${T}/net.log" ]
+
+  printf 'BOARD_PLATFORM=github\nGITHUB_OWNER=acme\nGITHUB_REPO=board\nGITHUB_PROJECT_ID=PVT_kwHOexample\n' >"${T}/github.env"
+  run --separate-stderr env BOARD_CONFIG="${T}/github.env" GITHUB_REPO=fake-foreign-repo bash "$BRIDGE"
+  [ "$status" -eq 3 ]
+  [ "$output" = "bridge: board: github acme/board" ] || { echo "$output"; false; }
+  run --separate-stderr env BOARD_CONFIG="${T}/github.env" GH_HOST=ghes.example bash "$BRIDGE"
+  [ "$status" -eq 3 ]
+  [ "$output" = "bridge: board: github ghes.example/acme/board" ] || { echo "$output"; false; }
+
+  mock_board
+  run --separate-stderr bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+  [ "$(head -n 1 <<<"$output")" = "bridge: board: mock $(cd "$T" && pwd -P)/mock-board.json" ] || { echo "$output"; false; }
+}
+
+@test "REQ-652: load-config.sh --accepted-keys prints exactly the keys the loader accepts and reads no board.env; sourced by a shell whose own first argument is --accepted-keys it loads as before (this bash and /bin/bash)" {
+  loader="${REPO_ROOT}/scripts/boards/load-config.sh"
+  keys="$(loader_keys "$loader")"
+  [ -n "$keys" ]
+  printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=o\nAZDO_PROJECT=p\nAZDO_COMPONENT=c\nAZDO_COMPONENT_ID=1\n' >"${T}/ok.env"
+  for b in bash /bin/bash; do
+    run --separate-stderr env BOARD_CONFIG=/nonexistent/board.env "$b" "$loader" --accepted-keys
+    [ "$status" -eq 0 ] || { echo "$b: exit $status: $stderr"; false; }
+    [ "$output" = "$keys" ] || { echo "$b: '$output'"; false; }
+    [ -z "$stderr" ]
+    run --separate-stderr env BOARD_CONFIG="${T}/ok.env" "$b" -c '. "$2"; echo "loaded $AZDO_ORG $1"' caller --accepted-keys "$loader"
+    [ "$status" -eq 0 ] || { echo "$b: sourced: exit $status: $stderr"; false; }
+    [ "$output" = "loaded o --accepted-keys" ] || { echo "$b: sourced: '$output'"; false; }
+  done
+}

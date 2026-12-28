@@ -42,8 +42,13 @@
 #     and process profile apply. An explicit BOARD_CONFIG overrides that as it
 #     does for every caller; it must be an absolute path (a relative one would
 #     resolve against the harness checkout, not the caller's directory, so it is
-#     refused, exit 3). A github board that IS the intake repository is
-#     refused: the bridge would file its own items on the public intake.
+#     refused, exit 3). BOARD_CONFIG is the ONE variable that chooses the board:
+#     every other board coordinate the calling shell exports for a board of its
+#     own is cleared first (_br_clear_inherited, which also says what an
+#     inherited variable can still change), and the board that was resolved is
+#     named on stdout before it is read. A github board that IS the intake
+#     repository is refused: the bridge would file its own items on the public
+#     intake.
 #   - NEVER READY. Each item is the profile's story type, State New, with the
 #     one tag `intake` (the github board adapter has no Tags field and drops
 #     it: AB#816), never the readiness marker, so query_ready (and so /drain) cannot see
@@ -190,6 +195,47 @@ _br_usage() {
 
 _br_lower() { printf '%s' "${1-}" | LC_ALL=C tr "$_BR_UPPER" "$_BR_LOWER"; }
 
+# _br_clear_inherited — remove from the environment what would make the board
+# port act on another board than the one its board.env names. load-config.sh
+# lets a variable that is already set win over the file for every key it
+# accepts, so a shell that coordinates its own board (an exported AZDO_ORG or
+# MOCK_BOARD_STATE) would otherwise move the import there (AB#832). Called only
+# in _br_board's subshell, before BOARD_CONFIG gets its default and before the
+# port is sourced. The keys come from load-config.sh itself, so a key it starts
+# to accept is cleared here without an edit. 1, and the port must not be
+# loaded, when that list cannot be read.
+#
+#   Kept: BOARD_DRY_RUN (operator decision, 2026-10-28). Set in the shell it
+#     keeps the bridge from writing; clearing it would make the bridge write
+#     when the operator asked it not to. As for every port caller it wins over
+#     board.env, so an inherited 0 also overrides a dry run the file asks for.
+#   Cleared with the rest: AZDO_DISABLE_AAD. To force the PAT fallback for the
+#     bridge, set it in the board.env.
+#   BOARD_PROFILE is no board.env key. It is cleared when BOARD_CONFIG is not
+#     set: the harness's board takes the harness's process profile. A caller
+#     that names a board with BOARD_CONFIG may name its profile too.
+#
+# Still inherited, none of it checked here: GH_HOST, which on a github board
+# selects the host gh talks to (board.env has no key for it; the board line on
+# stdout shows it), and what selects an identity or a route rather than a
+# board (AZURE_DEVOPS_EXT_PAT, GH_TOKEN, proxies, the configuration of az, gh
+# and curl).
+_br_clear_inherited() {
+  local keys k
+  [ -n "${BOARD_CONFIG:-}" ] || unset BOARD_PROFILE  # falsify:board-profile
+  keys="$("$BASH" "${FEEDBACK_HARNESS_ROOT}/scripts/boards/load-config.sh" --accepted-keys)" || keys=""
+  case "$keys" in
+    ''|*[!${_BR_UPPER}0123456789_\ ]*)
+      echo "ERROR: load-config.sh did not list the board.env keys it accepts, so the inherited ones cannot be cleared." >&2
+      return 1 ;;
+  esac
+  for k in $keys; do
+    [ "$k" = "BOARD_DRY_RUN" ] && continue
+    unset -v "$k" || return 1  # falsify:board-env
+  done
+  return 0
+}
+
 # _br_board <op> [args...] — one board-port operation in a subshell that sources
 # the port from the harness checkout. The port and its adapter never share
 # this shell's state, and a port that exits (a refused board.env, 65) ends only
@@ -198,11 +244,15 @@ _br_lower() { printf '%s' "${1-}" | LC_ALL=C tr "$_BR_UPPER" "$_BR_LOWER"; }
 # removed first — the list of lib.sh _fb_harness_git, plus
 # GIT_CEILING_DIRECTORIES and GIT_DISCOVERY_ACROSS_FILESYSTEM — and BOARD_CONFIG
 # defaults to the harness's own board.env, so discovery is not needed at all.
+# The board coordinates the calling shell exports are removed too
+# (_br_clear_inherited).
 #
 #   profile           a JSON object of what the bridge needs from the
 #                     configuration: the story type, the effective and the
-#                     profile readiness markers, BOARD_DRY_RUN as resolved, and
-#                     the board's platform and GitHub coordinates.
+#                     profile readiness markers, BOARD_DRY_RUN as resolved,
+#                     the board's platform and GitHub coordinates, and `where`,
+#                     the coordinates that say which board it is: org/project,
+#                     [GH_HOST/]owner/repo, or the mock's state file.
 #   list_items <wit>  as the port.
 #   create_confirmed <key> <wit> <create_item args after the wit...>
 #                     create_item, then get_item on the id it printed. stdout:
@@ -212,6 +262,7 @@ _br_lower() { printf '%s' "${1-}" | LC_ALL=C tr "$_BR_UPPER" "$_BR_LOWER"; }
 _br_board() {
   (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM  # falsify:git-env
+    _br_clear_inherited || exit 3
     # (`:=`, not `KEY=value`: no port line reads as a board.env assignment, feedback-port.bats.)
     # shellcheck disable=SC2030  # local to this subshell, on purpose
     : "${BOARD_CONFIG:=${FEEDBACK_HARNESS_ROOT}/board.env}"  # falsify:git-env
@@ -221,11 +272,18 @@ _br_board() {
     source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/port.sh"
     case "${1:-}" in
       profile)
+        local where=""
+        case "${BOARD_PLATFORM:-}" in
+          azuredevops) where="${AZDO_ORG:-}/${AZDO_PROJECT:-}" ;;
+          github)      where="${GH_HOST:+${GH_HOST}/}${GITHUB_OWNER:-}/${GITHUB_REPO:-}" ;;
+          mock)        where="${MOCK_BOARD_STATE:-}" ;;
+        esac
         _fb_jq -nc --arg wit "${WIT_STORY:-}" --arg ready "${AZDO_READY_TAG:-${READY_TAG:-}}" \
           --arg profile_ready "${READY_TAG:-}" --arg dry "${BOARD_DRY_RUN:-}" \
           --arg platform "${BOARD_PLATFORM:-}" --arg owner "${GITHUB_OWNER:-}" --arg repo "${GITHUB_REPO:-}" \
+          --arg where "$where" \
           '{wit: $wit, ready: $ready, profile_ready: $profile_ready, dry: $dry,
-            platform: $platform, owner: $owner, repo: $repo}' ;;
+            platform: $platform, owner: $owner, repo: $repo, where: $where}' ;;
       list_items)
         "$@" ;;
       create_confirmed)
@@ -572,7 +630,7 @@ main() {
 
   # 2. The board: its configuration, and the guards that keep an intake item out
   # of the ready set and off the intake itself.
-  local prof wit ready profile_ready dry platform gh_owner gh_repo
+  local prof wit ready profile_ready dry platform gh_owner gh_repo where
   # The port runs from the harness checkout, so a relative BOARD_CONFIG would
   # name a file there, not in the caller's directory. (This reads the caller's
   # value: _br_board's default is set in its own subshell, on purpose.)
@@ -595,10 +653,16 @@ main() {
   platform="$(printf '%s\n' "$prof" | _fb_jq -j '.platform')" || ok=0
   gh_owner="$(printf '%s\n' "$prof" | _fb_jq -j '.owner')" || ok=0
   gh_repo="$(printf '%s\n' "$prof" | _fb_jq -j '.repo')" || ok=0
+  where="$(printf '%s\n' "$prof" | _fb_jq -j '.where')" || ok=0
   if [ "$ok" -ne 1 ]; then
     echo "ERROR: the board configuration could not be read; nothing was imported." >&2
     return 3
   fi
+  # Which board this run resolved, before the guards below and before that board
+  # is read: one sanitized line, anything credential-shaped redacted (_br_clean).
+  _BR_REDACTED="[]" _BR_TRUNC=false
+  _br_clean "$(sanitize_untrusted_text "${platform} ${where}")" 300 || _BR_CLEAN="(its coordinates could not be shown)"
+  echo "bridge: board: ${_BR_CLEAN}"
   case "$wit" in
     ''|*[[:cntrl:]]*)
       echo "ERROR: the process profile names no usable story type; nothing was imported." >&2
