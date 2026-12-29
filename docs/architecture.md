@@ -22,8 +22,10 @@ docs/                    # this map + the references that survive as contracts
 
 The harness sessions run is a **published release** (REQ AB#1029, AB#1045),
 never a clone of this repo. `scripts/install.sh --release <tag>` verifies the
-tag is published (it names the same commit on the pinned origin, and is reachable
-from that origin's default branch). The origin is the one the Operator pinned on
+tag is published (it is on the pinned origin, reachable from that origin's
+default branch, a clone's tag of that name is the same commit, and so is the one
+the store's own copy of that release, if it has one, was exported from:
+`stored_commit`). The origin is the one the Operator pinned on
 this machine with `install.sh --set-origin <url>`, before the first rollout: one
 URL in `<store>/origin`, which the sandbox of an agent session cannot write. Every
 rollout, rollback, repair and `--check` asks that origin and no other, and is
@@ -43,9 +45,36 @@ outside the clone `install.sh` runs from and outside every other checkout that
 does not ignore it (`store_resolve`). The release's own copy of `install.sh` runs
 from no clone, whatever checkout lies around the store (`runs_from_release`): it
 judges the store as a clone's copy does, refuses one inside any clone of the
-harness, and refuses `--release` and `--check-workspace`, which need a clone. Run
+harness, asks the pinned origin alone what a release's tag names
+(`release_verify_origin_tag`), and refuses `--check-workspace`, which needs a
+clone. It is the documented entry point; a clone's copy is for the first rollout. Run
 without `CLAUDE_HARNESS_STORE` it works on the store it lies in, not on the
 default one, and under the same refusals (`own_store`).
+
+**Who does what.** A rollout, a rollback, a repair and `--check` run in two
+halves, joined by `exec` (`handoff`, `put_into_effect` in `install.sh`):
+
+| The copy that is started (a clone's, or a release's own) | The verified release's own copy, by `--put-into-effect` |
+|---|---|
+| resolves the store, takes the lock, makes the work directory | takes both over: they must name its own pid |
+| finishes what a killed run left (`store_sweep`, `journal_recover`) | verifies its own directory again, against what was fetched and the pin (`release_verify_copy`) |
+| asks the pinned origin; verifies the stored release, or exports it into a sealed staging directory | judges the machine and renders the settings (`preflight`) |
+| reads `INSTALL_PROTOCOL` from the release as text, and refuses one that is not its own number, naming the installer that has it: the release's own copy in the store, or a fresh clone of the pinned origin at that release (`release_protocol_problem`, `protocol_way_out`) | moves itself into `releases/`, switches and projects, or undoes that |
+| wires its own clone's `core.hooksPath` (`workspace_step`) | seeds secrets, registers the MCP server, gives `--check`'s verdict (`check_projection`) |
+
+What passes between them is a fixed set of variables (`HANDOFF_VARS`), each checked
+before it is used, dropped from the environment in every mode, and refused unless
+the lock and the work directory are this very run's; `--put-into-effect` run by hand
+has neither. The second copy starts under `bash -p`, without `BASH_ENV` or exported
+functions. A kill between the halves leaves the earlier release in effect, and a dead
+run's lock, staging and work directory for the next locked run to remove. No script of
+a release is run that the run did not verify and hand over to: `--check` of such a one is
+judged by the started copy, which says so, and fails. The one exception is the copy that
+is started, which runs before anything verifies it. A dry run is no exception: it runs the
+verified release's own copy too. The limit of all this is the first column: a
+started copy that was changed can leave out any of it, and nothing in the second
+detects that. An agent session can change a clone's; the store's own is sealed and
+outside its sandbox's write list.
 
 Every run that reads or writes the store, `--check` and every dry run included,
 makes all its temp files in that work directory, never in the `$TMPDIR` it was
@@ -88,10 +117,9 @@ Every finding about the release and the machine is made before the commit
 point (the preflight, which also renders the settings), a projected artifact
 the release does not hold included: a rollout, rollback or repair is refused on
 it, and so is its dry run (but for the one before any store exists, which has
-fetched nothing and says it did not judge that). The way out is a release that
-holds the artifact,
-or a clone whose `install.sh` has the store modes and whose map fits the
-release — never an `install.sh` from before the release store, which links
+fetched nothing and says it did not judge that). What is projected is the
+release's own map, so the way out is a release that
+holds the artifact — never an `install.sh` from before the release store, which links
 `~/.claude` into the clone it runs from. The commit point is
 one rename of `current`; then the rendered settings replace `settings.json`
 with one rename, the links are made (and links made for a release no longer
@@ -121,7 +149,7 @@ re-hashes the release against its manifest (every file, every link, nothing
 extra, every directory read-only), anchors the manifest to that commit as
 fetched from origin (its files' execute bits too), and names the release in
 effect, giving the same verdict
-from every clone; a rollback, a repair and a re-rollout of the same tag
+from every clone whose `install.sh` hands over; a rollback, a repair and a re-rollout of the same tag
 require the same. `install.sh` executes nothing from a store copy that failed
 that verification or was not verified in the run: `--check` takes the top
 governance rung instead of asking the copy's own resolver, and undoing a switch
@@ -147,8 +175,9 @@ and the drain's runtime preflight cannot yet judge a release-installed runtime:
 they fail closed — a governed merge is refused — until AB#1041 teaches them the
 release layout. `--check` callers no longer get the clone checks
 (`--check-workspace` has them), a tag's signature is not verified, so whoever can
-publish on the pinned origin can publish a release (AB#1078), and the installer
-that runs is the invoking clone's, not the verified release's own (AB#1073).
+publish on the pinned origin can publish a release (AB#1078). Releases from before
+AB#1073 name no `INSTALL_PROTOCOL`: they are neither rolled back to nor repaired, and
+`--check` fails on one, until a newer one is rolled out.
 
 ## The loop
 
