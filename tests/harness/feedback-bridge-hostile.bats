@@ -707,10 +707,21 @@ loader_keys() {
   [ "$status" -eq 3 ]
   [ "$output" = "bridge: board: github ghes.example/acme/board" ] || { echo "$output"; false; }
 
-  mock_board
-  run --separate-stderr bash "$BRIDGE"
+  # a mock board is named by its state file. A long temp path is a generic-secret
+  # shape and is redacted: the '.' ends that run, so the file's own part of the
+  # path always shows, and what stands before it is the directory, whole or with
+  # such runs redacted.
+  mock_board_at "${T}/.board"
+  run --separate-stderr env BOARD_CONFIG="${T}/.board/board.env" bash "$BRIDGE"
   [ "$status" -eq 0 ] || { echo "$stderr"; false; }
-  [ "$(head -n 1 <<<"$output")" = "bridge: board: mock $(cd "$T" && pwd -P)/mock-board.json" ] || { echo "$output"; false; }
+  first="$(head -n 1 <<<"$output")"
+  [[ "$first" == "bridge: board: mock "*".board/board-state.json" ]] || { echo "$output"; false; }
+  shown="${first#"bridge: board: mock "}"
+  shown="${shown%".board/board-state.json"}"
+  dir="$(cd "$T" && pwd -P)/"
+  # as a pattern: every character literal, each redaction a run the rule can match
+  pat="$(sed -e 's/[][\.*^$()+?{}|]/\\&/g' -e 's|\\\[redacted:generic-secret\\\]|[A-Za-z0-9+/]{40,}|g' <<<"$shown")"
+  [[ "$dir" =~ ^${pat}$ ]] || { echo "not the state file's directory: $output"; false; }
 }
 
 @test "REQ-652: an inherited GH_HOST holding a newline and an escape sequence adds no line and no escape byte to the board line the run prints (falsified without the one-line sanitizer)" {
