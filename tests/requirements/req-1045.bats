@@ -72,7 +72,11 @@ setup() {
 # test's temp directory itself, so it is made writable again first.
 teardown() { chmod -R u+w "$BATS_TEST_TMPDIR" 2>/dev/null || true; }
 
-rollout()  { run bash "$WS/scripts/install.sh" --no-mcp --release "$1"; }
+# The first rollout into a store has its origin pinned, as --set-origin would.
+rollout()  {
+  [ -e "$CLAUDE_HARNESS_STORE/origin" ] || fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$ORIGIN"
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$1"
+}
 realp()    { python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 
 # Snapshot of what is in effect: resolved target + content of each artifact.

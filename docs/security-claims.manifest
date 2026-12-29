@@ -132,7 +132,7 @@
 @baseline enforced=
 @baseline partial=acceptable-prohibited-actions,config-integrity,config-memory-integrity,dependency-pinning
 @baseline partial=enforced-approval,external-skills-allowlist,input-isolation,mcp-server-verification,observability,observability-ships-today
-@baseline partial=permissions-denylist,sandbox-assurance-levels,sandboxing,supply-chain
+@baseline partial=permissions-denylist,release-origin,sandbox-assurance-levels,sandboxing,supply-chain
 @baseline aspirational=ai-bom,governance-managed-settings,memory-integrity,observability-otel-opt-in
 @baseline aspirational=observability-target-captures,observability-target-state,shadow-ai-policy
 @baseline deferred=observability-deferred,openssf-scorecard
@@ -190,6 +190,11 @@ observability-deferred|deferred|
 # unproven (AB#863).
 supply-chain|partial|scripts/lint-shell.sh tests/harness/lint-shell.bats tests/requirements/ab-663-no-unpinned-plugin-source.bats section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
 dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .github/workflows/release.yml tests/harness/lint-shell.bats tests/harness/verification-bar.bats
+# AB#1072: install.sh asks the origin pinned in the release store and no other;
+# partial because tag signatures are not verified (AB#1078), the installer that
+# runs is the clone's own (AB#1073), and the ask rules and the terminal
+# confirmation are prompts.
+release-origin|partial|scripts/install.sh home/settings.base.json tests/requirements/req-1029.bats
 openssf-scorecard|deferred|
 ai-bom|aspirational|
 mcp-server-verification|partial|scripts/install.sh tests/harness/install.bats

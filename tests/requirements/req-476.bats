@@ -39,6 +39,7 @@ setup() {
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$WS"
   fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
   fx_git -C "$WS" remote set-url origin "$SCRATCH_PARENT/origin.git"
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
 }
 
 teardown() {

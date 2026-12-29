@@ -22,8 +22,15 @@ docs/                    # this map + the references that survive as contracts
 
 The harness sessions run is a **published release** (REQ AB#1029, AB#1045),
 never a clone of this repo. `scripts/install.sh --release <tag>` verifies the
-tag is published (it names the same commit on `origin` — the URL the clone's
-config names, printed — and is reachable from `origin`'s default branch). The
+tag is published (it names the same commit on the pinned origin, and is reachable
+from that origin's default branch). The origin is the one the Operator pinned on
+this machine with `install.sh --set-origin <url>`, before the first rollout: one
+URL in `<store>/origin`, which the sandbox of an agent session cannot write. Every
+rollout, rollback, repair and `--check` asks that origin and no other, and is
+refused without a usable pin (`release_origin_url`); the URL a clone's config
+names is compared with it, and a difference is a warning. A stored release
+recorded under another origin is refused (`release_published`): after the pin was
+changed, `--release <tag>` records it anew, for the release in effect too. The
 tag and the default branch are fetched into a fresh, throwaway bare repository
 (no clone config, hooks, commit-graph or on-demand fetching; the operator's own
 global git config supplies credentials) in a private work directory inside the
@@ -50,27 +57,29 @@ here-strings and here-documents, which go to `/var/tmp` or `/tmp`: `install.sh`
 holds none (a test in `tests/requirements/req-1029.bats`), and under a `bash`
 older than 5 it does not run the release's governance resolver, which holds some,
 and judges the installed skills at the top rung (`skills_resolve_severity`). A run
-that cannot have a work directory is refused; only a rollout creates the store.
+that cannot have a work directory is refused; only `--set-origin` creates the store.
 One run goes without: `--dry-run --release` before any store exists. It names what
-the first rollout would do, says that it did not ask origin or judge the release,
-and makes no file at all (`rehearse_first_rollout`).
+the first rollout would do, says that it did not ask origin or judge the release
+and that the real run needs `--set-origin` first, and makes no file at all (`rehearse_first_rollout`).
 
 The store:
 
 ```
 ~/.claude-harness/                 # the store ($CLAUDE_HARNESS_STORE overrides)
 ├── releases/<tag>/                # the tag's tree, no .git, read-only
-│   └── .release.json              # tag, commit, tree, origin (no credential:
-│                                  # an http(s) URL's user-info is dropped);
+│   └── .release.json              # tag, commit, tree, the pinned origin;
 │                                  # path, blob id, sha256 of every file;
 │                                  # target of every link
+├── origin                         # the pinned origin, one URL, mode 0444 (no
+│                                  # password: one is dropped or refused)
 ├── current  -> releases/<tag>     # the release in effect
 ├── previous -> releases/<tag>     # what --rollback puts back
 ├── .lock/                         # held by the one run changing the store
 ├── .install-work.*/               # a run's work directory (mode 700), removed
 │                                  # when it ends; a killed run's is swept by
 │                                  # the next locked run, a live run's is not
-└── .switch                        # journal of a switch in progress
+├── .switch                        # journal of a switch in progress
+└── .unsealed                      # the one release a run has open for writing
 ~/.claude/{CLAUDE.md,agents,hooks,boards,templates,skills/*,forge/*}
                                    # links through ~/.claude-harness/current/…
 ```
@@ -100,11 +109,14 @@ spelling may pass a symlink that lies in a checkout (`link_leads_to`).
 A first rollout has no release to put back: the new one stays
 in effect (nothing dangles), the run fails, and a plain run finishes it. A run killed outright leaves `.switch`,
 which the next run finishes or drops, and a release copy it had moved aside to
-replace is put back. Secrets seeding and the MCP registration come
+replace is put back. While a run has a stored release open for writing (to record a
+new origin in it, or to replace it) `.unsealed` names it (`release_open`): the next run
+that takes the lock seals that release again and judges its content as ever
+(`store_sweep`), and `--check`, which changes nothing, says so. Secrets seeding and the MCP registration come
 after the switch and never undo it.
 
-`install.sh --check` asks the origin recorded in the manifest whether the
-release in effect is still published (its tag names the manifest's commit),
+`install.sh --check` asks the pinned origin, which must be the one recorded in
+the manifest, whether the release in effect is still published (its tag names the manifest's commit),
 re-hashes the release against its manifest (every file, every link, nothing
 extra, every directory read-only), anchors the manifest to that commit as
 fetched from origin (its files' execute bits too), and names the release in
@@ -134,10 +146,9 @@ by being released and rolled out.
 and the drain's runtime preflight cannot yet judge a release-installed runtime:
 they fail closed — a governed merge is refused — until AB#1041 teaches them the
 release layout. `--check` callers no longer get the clone checks
-(`--check-workspace` has them), the origin a release is verified against is
-whatever URL the clone's config names at rollout (no pinned origin or signed
-tag yet: AB#1072), and the installer that runs is the invoking clone's, not the
-verified release's own (AB#1073).
+(`--check-workspace` has them), a tag's signature is not verified, so whoever can
+publish on the pinned origin can publish a release (AB#1078), and the installer
+that runs is the invoking clone's, not the verified release's own (AB#1073).
 
 ## The loop
 

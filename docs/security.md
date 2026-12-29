@@ -76,7 +76,8 @@ the two differ the section and its manifest row win.
   listed spellings and within the documented limits
   ([Approval gates](#approval-gates-for-high-risk-actions-partial-r6-req-382), partial).
 - **R7 (REQ-383)** — supply-chain integrity: pinned deps (partial — see the
-  unpinned residuals), Scorecard (deferred, AB#790), AI-BOM (aspirational)
+  unpinned residuals), the harness's own release origin pinned per machine
+  (partial), Scorecard (deferred, AB#790), AI-BOM (aspirational)
   ([Supply-chain integrity](#supply-chain-integrity-r7-req-383)).
 - **R8 (REQ-384)** — configuration and memory integrity
   ([Config and memory integrity](#config-and-memory-integrity-r8-req-384)).
@@ -610,7 +611,11 @@ non-overridable org-wide enforcement).
 `Bash(git push --force:*)` and `Bash(git push --force-with-lease:*)`
 (force-push, history rewrite), plus the forge port's `land_proposal` (spelled
 repo-relative, `~/.claude/forge/port.sh` and `$HOME/.claude/forge/port.sh`,
-with and without a leading `bash`) and the repo-relative spellings of
+with and without a leading `bash`), `install.sh --set-origin` (repo-relative, and
+as the release store's own copy, `~/.claude-harness/current/scripts/install.sh`
+and `$HOME/.claude-harness/current/scripts/install.sh`, with and without a leading
+`bash`; see [Release origin](#release-origin-partially-implemented-ab1072)) and the
+repo-relative spellings of
 `queue.sh integrate`.
 
 Limits of what ships:
@@ -938,6 +943,102 @@ install that finds the file changed, and the machine overlay
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.
+
+### Release origin (partially implemented, AB#1072)
+<!-- claim: release-origin -->
+
+The harness in effect is a published release, and where a release is published is
+itself a dependency to pin: an agent session can write the config of the clone
+the Operator runs `install.sh` from, its origin URL included. So the origin is
+**pinned per machine by the Operator**, with `install.sh --set-origin <url>`,
+before the first rollout. The pin is one URL in the release store
+(`~/.claude-harness/origin`). What `scripts/install.sh` does with it:
+
+- A rollout, a rollback, a repair, `--check` and their dry runs ask the pinned
+  origin and no other. Without a pin, or with one that is not a regular file of
+  the user's holding exactly one acceptable URL, they are refused, and the
+  clone's URL is never taken instead. (A rollout's dry run before any store
+  exists asks no origin at all.) A rollout, a rollback and a repair compare the
+  clone's URL with the pin, and a difference is a warning.
+- A stored release whose manifest names another origin is refused by a rollback,
+  a repair and `--check`, so a manifest does not choose what it is verified
+  against. After the pin was changed, a new rollout records the release anew.
+- `--set-origin` shows the old and the new URL, the user name of an ssh one
+  included, and pins nothing unless `yes` is typed on a terminal. It takes an
+  `https://`, `ssh://`, `git+ssh://` or `ssh+git://` URL, `user@host:path` or an
+  absolute path, and refuses the rest: `http://` and `git://`, which do not
+  authenticate the server; every other scheme and a transport helper, for which
+  git runs a program from `PATH`; a relative path, a leading `~`, a `file://`
+  URL, a local path in a git checkout or led through one, and any byte outside
+  printable ASCII. No password is stored: an https URL's user-info is dropped,
+  and a password in an ssh URL, percent-encoded or not, is refused.
+- `--set-origin` takes only a URL that git, curl and ssh ask as it is shown, up to
+  spellings of the same server (upper case, a shortened IPv6 address, the default
+  port). What comes before the path must be a plain `[user@]host[:port]` with no
+  `%` in it, brackets only around an IPv6 address. A host of numbers must be four
+  decimal ones from 0 to 255 without leading zeros: `010.0.0.1` is asked as
+  `8.0.0.1`. A URL's path has no `.` or `..` segment, which curl resolves before it
+  asks, and an ssh server after. An https path holds only the characters a URL's
+  path may, and no escape of a letter, a digit, `-`, `.`, `_`, `~`, `/`, `\` or a
+  control character; it is sent as it is written. git decodes an ssh URL before it
+  looks for the host, so in its path only the escape of a character that means
+  nothing there (a space, `%20`) is taken, never one of an `@`, a `/`, a `:`, a
+  letter, a digit, a control character or a byte outside ASCII. `host:x~y`, of
+  which git asks `~y`, is refused, and so is a `%40` in that form, which could be
+  the `@` after a password. A local path is opened as it is written, or with
+  `.git` after it; its `..`, `.` and links are followed as the file system does.
+  (What a server answers with, a redirect of an https origin included, and what the
+  Operator's own ssh and git config make of a host are not covered.)
+- No URL is printed with a password, a refused one and the clone's own included:
+  what stands before the last `@` is masked, also where the `@` or the `:` is
+  written as an escape (`%40`, `%3A`), which git decodes in an ssh URL. A `%40` in
+  the path of an https URL behind a plain host, and one in a local path with no
+  `:` before it, are shown.
+- What the clone's config names cannot hang a run: an include, an exclude file or
+  an ignore file that never answers (a FIFO), or one that is the terminal
+  (`/dev/stdin`). Every git call on the clone, and on a checkout the store lies
+  in, has nothing on its stdin and is stopped after ten seconds. A rollback or a
+  repair then still does its release step, and says that the clone's origin was
+  not compared or its git wiring not judged or not written; a rollout is refused
+  at whichever of its reads of the clone's tag is stopped. A store in a checkout
+  that cannot be asked whether it ignores it is refused by every mode that uses
+  the store.
+
+Limits of what ships:
+
+- **Tag signatures are not verified yet (AB#1078).** Whoever can publish a tag on
+  the default branch of the pinned origin can publish a release.
+- **The installer that enforces the pin is the clone's own (AB#1073)**, a file an
+  agent session can write. A changed copy need not read the pin; the store's own
+  sealed copy, which an agent session runs `--check` from, does.
+- **A local origin must lie outside everything a session can write.** Whoever can
+  write the repository, or a directory on the way to it, decides what it
+  publishes. `install.sh` refuses only a path in or through a git checkout. It
+  warns, before the question, about one that group or others can write (a shared
+  temp directory, say), or whose way passes a directory they can, by a link or a
+  `..` too, and it cannot tell what else a session's sandbox lets it
+  write: its temp directory, a project that is no checkout.
+- **A run's answer is only as trustworthy as the environment it was started in.**
+  `PATH` decides which `git` runs, and `HOME`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME` which git config is read, where an
+  `insteadOf` redirects the pinned URL. An agent session that runs `--check`
+  controls all of them, so its verdict can hide that a release was withdrawn or
+  its tag moved. The Operator's own run, from the Operator's own shell, is the one
+  to rely on.
+- **The two prompts are prompts, not a boundary.** The `permissions.ask` rules
+  match a literal command prefix. The installer takes `--set-origin <url>` only
+  as its first argument (after `--dry-run` it pins nothing), so no order of its
+  own arguments avoids them. Another spelling of the command does, and runs without
+  that prompt: an absolute path or one from another directory, an environment
+  prefix, another shell or an option to it (`sh`, `bash -e`), the copy under a
+  release's own directory or in a store that is not the default one. The terminal confirmation is the other half, and a program
+  that opens a terminal of its own can answer it. What stops a sandboxed session
+  is that the release store is not on the sandbox's write list, and that the edit
+  tools are denied it. A command run outside the sandbox can write the pin like
+  any other file of the user's.
+- The Operator's own global git config and `GIT_SSH*`, `GIT_PROXY_COMMAND` and
+  `GIT_ASKPASS` apply when the origin is asked, on purpose: an `insteadOf` there
+  rewrites the pinned URL too. `GIT_ALLOW_PROTOCOL` does not apply.
 
 ### OpenSSF Scorecard (deferred, AB#790)
 <!-- claim: openssf-scorecard -->

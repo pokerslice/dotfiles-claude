@@ -345,6 +345,7 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   "${fxg[@]}" -C "$repo" tag v9.9.9
   "${fxg[@]}" clone -q --bare "$repo" "$BATS_TEST_TMPDIR/origin.git"
   "${fxg[@]}" -C "$repo" remote set-url origin "$BATS_TEST_TMPDIR/origin.git"
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$BATS_TEST_TMPDIR/origin.git"
   run bash "$repo/scripts/install.sh" --no-mcp --release v9.9.9
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   run bash "$repo/scripts/install.sh" --check

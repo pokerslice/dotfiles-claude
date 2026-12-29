@@ -49,6 +49,7 @@ make_scratch_repo() {
   # holding the fixture's tag.
   fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
   fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
 }
 
 # AB#1037: the harness in effect is a published RELEASE (REQ-1029), so every
@@ -115,6 +116,7 @@ setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
 @test "install.sh --dry-run changes nothing" {
   # with no store yet it reports what the rollout would do, and says what it
   # did not judge (AB#1056)
+  rm -rf "$CLAUDE_HARNESS_STORE"
   run bash "$WS/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   # (the store is named with repeated slashes collapsed: match its last part)
@@ -122,12 +124,12 @@ setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
   [[ "$output" == *"  →   create the release store "*"/.claude-harness"* ]]
   [ ! -e "$CLAUDE_HARNESS_STORE" ]
   [ ! -e "$FAKE_HOME/.claude" ]
-  # with one (an empty one: no release in effect) it runs, and makes nothing
-  mkdir -m 755 "$CLAUDE_HARNESS_STORE"
+  # with one (its origin pinned, no release in effect) it runs, and makes nothing
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
   run bash "$WS/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
-  [ -z "$(ls -A "$CLAUDE_HARNESS_STORE")" ]
+  [ "$(ls -A "$CLAUDE_HARNESS_STORE")" = origin ]
 }
 
 @test "install.sh projects home/ into a real ~/.claude directory" {
@@ -252,10 +254,11 @@ setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
   # sourced secrets.env before checking the mode, so a config file became an
   # execution sink on a supposedly read-only run.
   # With no store, and with one (AB#1056).
+  rm -rf "$CLAUDE_HARNESS_STORE"
   run bash "$WS/scripts/install.sh" --dry-run --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
-  mkdir -m 755 "$CLAUDE_HARNESS_STORE"
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
   run bash "$WS/scripts/install.sh" --dry-run --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
@@ -803,16 +806,22 @@ assert_hookspath_value_is_ours() {
   # an older git (< 2.31) does not reject --path-format: rev-parse echoes the
   # unknown flag back and exits 0. That is "git could not answer" (2), not a
   # path to compare — and never a silent fallback to a string compare.
-  # shellcheck disable=SC2329,SC2317  # invoked indirectly, by name, via install.sh
-  git() {
-    case " $* " in
-      *" rev-parse --path-format=absolute "*) printf '%s\n' '--path-format=absolute' 'scripts/git-hooks'; return 0 ;;
-    esac
-    command git "$@"
-  }
+  # It is a git on PATH, not a shell function: install.sh runs git under a time
+  # limit, through perl, which sees no function (SR-62).
+  local old_git="$SCRATCH_PARENT/old-git" path="$PATH"
+  mkdir "$old_git"
+  cat > "$old_git/git" <<SH
+#!/bin/sh
+case " \$* " in
+  *" rev-parse --path-format=absolute "*) printf '%s\n' '--path-format=absolute' 'scripts/git-hooks'; exit 0 ;;
+esac
+exec "$(type -P git)" "\$@"
+SH
+  chmod +x "$old_git/git"
+  PATH="$old_git:$path"
   run git_hooks_dir_is_ours
   [ "$status" -eq 2 ]
-  unset -f git
+  PATH="$path"
 
   # rev-parse failing outright (not a repo) is also 2
   REPO_DIR="$FAKE_HOME"
