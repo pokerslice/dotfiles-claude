@@ -2453,15 +2453,16 @@ _untouched() {
   [ "$(jq '.gate_runs | length' "$FORGE_QUEUE_STATE")" -eq 0 ]
 }
 
-# _narrowing_waits <gate-body> -- a tracked integrate (queue $q, output
+# _narrowing_waits <gate-body> [<n>] -- a tracked integrate (queue $q, output
 # $TMP/q.out, pid QPID) whose first gate run failed, and whose narrowing re-gate
 # is observably waiting for another drain's bar (HOLDER), W released. <gate-body>
-# decides each verdict; the first execution pauses until HOLDER is next in line.
+# decides each verdict; execution <n> (default 1) pauses until HOLDER is next in
+# line, so it is the re-gate AFTER execution <n> that waits.
 _narrowing_waits() {
   cat >"$TMP/narrow-gate.sh" <<EOF
 #!/usr/bin/env bash
 printf '%s|%s|%s\n' "\$FORGE_QUEUE_UNIT" "\$FORGE_QUEUE_BASE" "\$FORGE_QUEUE_GATED_TIP" >>"$GATE_LOG"
-if [ ! -e "$TMP/first-gate" ]; then
+if [ "\$(awk 'END {print NR}' "$GATE_LOG")" -eq ${2:-1} ]; then
   : >"$TMP/first-gate"
   n=0
   until [ -e "$TMP/first-gate.go" ] || [ "\$n" -ge 600 ]; do n=\$((n + 1)); sleep 0.1; done
@@ -2517,6 +2518,9 @@ time.sleep(300)' "$VBAR_LOCK_FILE"
   grep -qF "held by another runner" "$TMP/q.out"
   grep -qF "was NOT tested and NOTHING was ejected" "$TMP/q.out"
   grep -qF '"ejected": 0' "$TMP/q.out"
+  grep -qF '"interrupted": true' "$TMP/q.out"
+  grep -qF '"landed": 0' "$TMP/q.out"
+  grep -qF '"queued": 1' "$TMP/q.out"
   # That runner's lock is left as it is, and the host lock is not kept.
   [ "$(cat "${FORGE_QUEUE_STATE}.lock/owner")" = "pid=1 host=another-runner since=now" ]
   [ "$(_lock_state)" = "free" ]
@@ -2644,13 +2648,30 @@ time.sleep(300)' "$VBAR_LOCK_FILE"
   ids="$(propose_changes 1)"
   enqueue_all $ids
   q="$(_tracked_queue "$TMP/gate.sh")"
-  _waiting_integrate
+  # The run's own `sleep` leaves a mark: its only 0.2s sleep is the one between
+  # two attempts at the writer lock.
+  mkdir -p "$TMP/shim"
+  cat >"$TMP/shim/sleep" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$1" >>"$TMP/slept"
+exec /bin/sleep "\$@"
+EOF
+  chmod +x "$TMP/shim/sleep"
+  _hold "pid={pid} host=h since=2026-01-01T00:00:00Z path=/other/drain"
+  # A budget of 450 attempts (90s or more): long enough that only the signal can
+  # end the run here, short enough that a run deaf to it does not outlive this
+  # test by much.
+  _bg "$TMP/q.out" env -u FORGE_QUEUE_GATE PATH="$TMP/shim:$PATH" \
+    FORGE_QUEUE_LOCK_TRIES=450 bash "$q" integrate
+  QPID="$BG_LAST"
+  _wait_for "$TMP/q.out" "held by: pid=$HOLDER "
   # The host lock comes free while another runner has the writer lock, so the run
   # is between the two when it is told to stop.
   mkdir "${FORGE_QUEUE_STATE}.lock"
   printf 'pid=1 host=another-runner since=now\n' >"${FORGE_QUEUE_STATE}.lock/owner"
   kill -KILL "$HOLDER"
   _wait_for "$TMP/q.out" "host bar lock acquired after waiting"
+  _wait_for "$TMP/slept" "0.2"
   kill -TERM "$QPID"
   _wait_exit "$QPID"
   echo "rc=$WAIT_RC"; cat "$TMP/q.out"
@@ -2720,6 +2741,103 @@ EOF
   for s in EXIT TERM HUP; do grep -qF "CALLER-$s" "$TMP/traps.3"; done
   grep -qx "CALLER-EXIT" <<<"$output"
   [ ! -e "${FORGE_QUEUE_STATE}.lock" ]
+}
+
+@test "AB#957: the narrowing's SECOND re-gate releases the writer lock too, and counts only this run's ejection among changes offered meanwhile" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 4)"
+  # shellcheck disable=SC2086
+  set -- $ids
+  enqueue_all "$1" "$2"
+  # The first half passes (execution 2); the second, holding the bad one, waits.
+  _narrowing_waits "for id in \$FORGE_QUEUE_UNIT; do [ \"\$id\" != \"$2\" ] || exit 1; done; exit 0" 2
+  [ "$(gate_executions)" -eq 2 ]
+
+  # Two changes offered: more than this run is about to eject.
+  _offer "$3" "AB#903"
+  _offer "$4" "AB#904"
+
+  kill -KILL "$HOLDER"
+  _wait_exit "$QPID"
+  echo "rc=$WAIT_RC"; cat "$TMP/q.out"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$WAIT_RC" -eq 4 ]
+  grep -qF '"ejected": 1' "$TMP/q.out"
+  grep -qF '"landed": 3' "$TMP/q.out"
+  grep -qF '"queued": 0' "$TMP/q.out"
+  [ "$(outcome_for "$1")" = "merged" ]
+  [ "$(outcome_for "$2")" = "rejected" ]
+  [ "$(outcome_for "$3")" = "merged" ]
+  [ "$(outcome_for "$4")" = "merged" ]
+}
+
+@test "AB#957: changes another integrate merged during the SECOND re-gate's wait are not judged again" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 2)"
+  # shellcheck disable=SC2086
+  set -- $ids
+  enqueue_all "$1" "$2"
+  _narrowing_waits "for id in \$FORGE_QUEUE_UNIT; do [ \"\$id\" != \"$2\" ] || exit 1; done; exit 0" 2
+  [ "$(gate_executions)" -eq 2 ]
+
+  # Another runner, whose own gate passes both, merges them.
+  FORGE_QUEUE_LOCK_TRIES=25 run bash "$q" integrate
+  echo "other: status=$status"; echo "$output"
+  [ "$status" -eq 0 ]
+  : >"$GATE_LOG"
+
+  kill -KILL "$HOLDER"
+  _wait_exit "$QPID"
+  echo "rc=$WAIT_RC"; cat "$TMP/q.out"; echo "gate log:"; cat "$GATE_LOG"
+  [ "$WAIT_RC" -eq 0 ]
+  [ "$(gate_executions)" -eq 0 ]
+  [ "$(outcome_for "$1")" = "merged" ]
+  [ "$(outcome_for "$2")" = "merged" ]
+  grep -qF "the narrowing stops" "$TMP/q.out"
+  grep -qF '"ejected": 0' "$TMP/q.out"
+}
+
+@test "AB#957: a run killed outright while it waits for the host lock leaves no helper waiting and no writer lock" {
+  mock_seed
+  fixture_native_batching
+  ids="$(propose_changes 2)"
+  first="${ids%% *}"
+  second="${ids##* }"
+  enqueue_all "$first"
+  q="$(_tracked_queue "$TMP/gate.sh")"
+  _waiting_integrate
+
+  # No handler runs. The helper has to notice by itself that its shell is gone,
+  # while the other bar still holds the lock it was waiting for.
+  kill -KILL "$QPID"
+  _wait_exit "$QPID"
+  _group_gone "$QPID"
+  [ "$(_lock_state)" = "held" ]
+  [ ! -e "${FORGE_QUEUE_STATE}.lock" ]
+  _untouched "$first"
+  _offer "$second" "AB#902"
+}
+
+@test "AB#957: a tracked gate started without settling the host lock is refused as not tested" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  q="$(_tracked_queue "$TMP/gate.sh")"
+
+  run env -u FORGE_QUEUE_GATE bash -c "source '$q' >/dev/null 2>&1; _queue_gate_set unit main '$ids'"
+  echo "status=$status"; echo "$output"
+  [ "$status" -eq 130 ]
+  grep -qF "without settling the host-wide bar lock" <<<"$output"
+  [ "$(gate_executions)" -eq 0 ]
+  [ "$(jq '.gate_runs | length' "$FORGE_QUEUE_STATE")" -eq 0 ]
+
+  # The same call once the lock is settled: the refusal was the only obstacle.
+  run env -u FORGE_QUEUE_GATE bash -c "source '$q' >/dev/null 2>&1
+    _queue_resolve_gate && _queue_host_lock '$ids' && _queue_gate_set unit main '$ids'"
+  echo "status=$status"; echo "$output"
+  [ "$status" -eq 0 ]
+  [ "$(gate_executions)" -eq 1 ]
 }
 
 @test "REQ-512: a symlinked state file is refused rather than written through" {
