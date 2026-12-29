@@ -148,7 +148,7 @@
 #   VBAR_LOCK_FILE            the host-wide verification-bar lock (a flock(2)
 #                             file) the queue holds around each execution of the
 #                             TRACKED gate (default /tmp/claude/verification-bar.lock;
-#                             AB#883, see _queue_gate_set). Load-shedding, not a
+#                             AB#883, see _queue_host_lock). Load-shedding, not a
 #                             control.
 #   FORGE_QUEUE_STATE         queue state file. Default: `.claude/` beside the
 #                             COMMON git directory — i.e. the main checkout's
@@ -163,6 +163,9 @@
 #                             gate: the lock is held for the whole of one, and
 #                             a second runner that gave up after ten seconds
 #                             would fail every time the first one was working.
+#                             It is NOT held while integrate waits for the
+#                             host-wide bar lock (AB#957, see _queue_host_lock);
+#                             re-taking it afterwards has the same budget.
 #   FORGE_QUEUE_BATCHING      auto (default) | off
 #   FORGE_QUEUE_MAX_BATCH     max entries per harness batch (default 8)
 #   FORGE_QUEUE_STRATEGY      squash (default) | rebase
@@ -211,6 +214,9 @@
 #       verdict on any change: nothing is ejected, the unit stays queued, and a
 #       JSON summary flagged config_error:true is printed. An uncorroborated
 #       gate 65 is an ordinary gate failure.
+#   128 or above: NOT TESTED — integrate was interrupted (128+n), or no longer
+#       holds, or could not re-take, the writer lock (130). This run recorded no
+#       outcome for the unit it was on; re-run integrate.
 #   other non-zero: failure
 
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -232,12 +238,12 @@ _QUEUE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${_QUEUE_DIR}/port.sh"
 
 # The verification bar is SOURCED (its CLI dispatch is inert when sourced) for
-# ONE thing: the host-wide bar lock (_vbar_lock_acquire / _vbar_lock_release,
-# AB#883), so the queue and the bar share a single implementation of it. It is
-# the copy beside this file -- the same trusted tree -- never the merged tree's.
-# Only when it is THERE: a queue.sh shipped or copied without the bar still
-# loads and runs custom gates; a tracked gate then runs unserialized, with a
-# warning (_queue_gate_set).
+# ONE thing: the host-wide bar lock (_vbar_lock_acquire / _vbar_lock_release and
+# the flock helper they run, AB#883), so the queue and the bar share a single
+# implementation of it. It is the copy beside this file -- the same trusted tree
+# -- never the merged tree's. Only when it is THERE: a queue.sh shipped or copied
+# without the bar still loads and runs custom gates; a tracked gate then runs
+# unserialized, with a warning (_queue_host_lock).
 if [ -f "${_QUEUE_DIR}/../drain/verification-bar.sh" ]; then
   # shellcheck source=/dev/null
   source "${_QUEUE_DIR}/../drain/verification-bar.sh"
@@ -437,6 +443,12 @@ _queue_update() {
 # hard failure.
 
 _QUEUE_LOCK_DIR=""
+# The exit code (128+n) of a signal the queue's own handler caught, 0 when none.
+# The handler returns to whatever it interrupted, so the code that re-takes a
+# lock must be able to SEE that this run is over (AB#957).
+_QUEUE_SIGNALED=0
+# The background helper waiting for the host-wide bar lock, while there is one.
+_QUEUE_WAITER=""
 
 # _queue_trap_cmd <signal> — the handler currently installed for <signal>, or
 # empty. `trap -p` prints a re-inputtable `trap -- '<cmd>' SIG`, so it is
@@ -449,14 +461,17 @@ _queue_trap_cmd() {
   ( eval "set -- $out" >/dev/null 2>&1 || exit 0; printf '%s' "${3:-}" )
 }
 
-# _queue_trap_add <command> — install <command> for EXIT/INT/TERM WITHOUT
-# discarding a handler the caller already had. queue.sh can be sourced (the
-# tests do it, and so would any harness reusing these functions), and a
+# _queue_trap_add <command> <signal>... — install <command> for each <signal>
+# WITHOUT discarding a handler the caller already had. queue.sh can be sourced
+# (the tests do it, and so would any harness reusing these functions), and a
 # sourced library that overwrites its caller's EXIT trap silently disables
-# whatever cleanup that caller was relying on.
+# whatever cleanup that caller was relying on. Adding a command the handler
+# already holds changes nothing, so a run can take the writer lock any number of
+# times (AB#957) without its handlers growing.
 _queue_trap_add() {
   local cmd="$1" sig existing
-  for sig in EXIT INT TERM; do
+  shift
+  for sig in "$@"; do
     existing="$(_queue_trap_cmd "$sig")"
     # shellcheck disable=SC2064
     # (the handler is COMPOSED here, from the caller's existing one and ours —
@@ -472,6 +487,16 @@ _queue_trap_add() {
   done
 }
 
+# _queue_on_signal <code> — the INT/TERM handler (and HUP, only while waiting for
+# the host-wide bar lock): note the signal, stop the waiting helper, drop the
+# locks. The helper is killed HERE, not after the `wait` the signal interrupts,
+# because a signal can also land just before that `wait` starts.
+_queue_on_signal() {
+  _QUEUE_SIGNALED="$1"
+  [ -z "$_QUEUE_WAITER" ] || kill -TERM "$_QUEUE_WAITER" 2>/dev/null || true
+  _queue_unlock
+}
+
 _queue_lock() {
   local f lock tries i owner
   f="$(_queue_state_path)"
@@ -483,7 +508,11 @@ _queue_lock() {
   mkdir -p "$(dirname "$f")"
   i=0
   # DEFERRED: AB#777 — bare mkdir is not exclusive under uutils coreutils (AB#774); see _mock_acquire_dir in scripts/boards/mock.sh
-  while ! mkdir "$lock" 2>/dev/null; do
+  # _QUEUE_LOCK_DIR is set as soon as the directory is ours, so that the EXIT
+  # handler of a run re-taking the lock removes it from then on.
+  until mkdir "$lock" 2>/dev/null && _QUEUE_LOCK_DIR="$lock"; do
+    # Interrupted while re-taking it: the run is over, stop asking (AB#957).
+    [ "$_QUEUE_SIGNALED" -eq 0 ] || return 1
     i=$((i + 1))
     if [ "$i" -ge "$tries" ]; then
       owner="$(cat "${lock}/owner" 2>/dev/null || true)"
@@ -496,16 +525,23 @@ _queue_lock() {
     fi
     sleep 0.2
   done
+  # Interrupted just as it was taken: the handler may have let go of it already, and
+  # then the owner record written below could land in the next runner's lock.
+  if [ "$_QUEUE_SIGNALED" -ne 0 ]; then _queue_unlock; return 1; fi
   printf 'pid=%s host=%s since=%s\n' "$$" "$(hostname 2>/dev/null || echo '?')" "$(_queue_now)" \
     >"${lock}/owner" 2>/dev/null || true
   # A fetch-failure flag belongs to THIS run, not to whatever the last one did.
   rm -f "$(_queue_stale_marker)" 2>/dev/null || true
-  _QUEUE_LOCK_DIR="$lock"
-  _queue_trap_add '_queue_unlock'
+  _queue_trap_add '_queue_unlock' EXIT
+  _queue_trap_add '_queue_on_signal 130' INT
+  _queue_trap_add '_queue_on_signal 143' TERM
   return 0
 }
 
+# _queue_unlock — the end of a locked section, on every path out of it: the
+# host-wide bar lock if this run holds it, then the writer lock.
 _queue_unlock() {
+  _queue_host_unlock
   if [ -n "$_QUEUE_LOCK_DIR" ]; then
     rm -f "$(_queue_stale_marker)" 2>/dev/null || true
     rm -f "${_QUEUE_LOCK_DIR}/owner" 2>/dev/null || true
@@ -695,8 +731,10 @@ _queue_repo_root() {
 #
 # The flag is a FILE, not a shell variable: _queue_fetch runs inside
 # `tip="$(_queue_base_tip …)"`, i.e. in a command-substitution subshell, so a
-# variable set there dies with it. Its lifetime is one locked run — cleared
-# when the writer lock is taken, removed when it is released.
+# variable set there dies with it. Its lifetime is one hold of the writer lock —
+# cleared when that lock is taken, removed when it is released. A run that let go
+# of it to wait (_queue_host_lock) fetches again before its next gate, and that
+# fetch is the one the next record is about.
 _queue_stale_marker() {
   printf '%s.fetch-stale\n' "$(_queue_state_path)"
 }
@@ -1265,6 +1303,226 @@ _queue_sandbox_profile() {
   printf ')\n'
 }
 
+# -----------------------------------------------------------------------------
+# The host-wide bar lock, and the order the two locks are taken in
+# -----------------------------------------------------------------------------
+#
+# WHY (AB#883). One verification bar per host, so concurrent drains cannot
+# overload the machine and fail the bar's timing-bound tests on a host condition.
+# The gate runs contained and cannot be trusted to take the lock for itself, so
+# the QUEUE takes it here, outside the gate, and tells the gate VBAR_LOCK_HELD=1
+# (gate_env in _queue_gate_run) so the bar inside does not wait on its own queue.
+# The gate's sandbox profile denies it WRITE access to the lock file
+# (_queue_sandbox_profile), so it can neither delete nor swap it.
+#
+# ONLY for the governed bar, i.e. the gate resolved from the tracked artifact
+# (scripts/queue-gate.json). A custom FORGE_QUEUE_GATE / FORGE_QUEUE_GATE_FILE
+# command is not known to be the bar, and holding a host-wide lock around it would
+# couple an unrelated gate to every bar on the machine; a custom gate that does run
+# the bar takes the lock itself, inside the gate.
+#
+# LOCK ORDER (AB#957). Two locks: W, this repository's writer lock (_queue_lock),
+# and H, the host-wide bar lock. For a tracked gate, integrate NEVER WAITS FOR ONE
+# WHILE IT HOLDS THE OTHER:
+#
+#   1. holding W, it TRIES H once, without waiting. Free: it now holds both, and W
+#      was never let go, so everything it read under W still stands.
+#   2. Busy: it releases W, waits until H is free while holding NOTHING, re-takes W
+#      (still not holding H), and goes back to 1.
+#
+# So a bar elsewhere on the host, which can hold H for a long time, does not make
+# this repository's `enqueue` fail as "held by another runner".
+#
+# Why not simply H first, then W: a custom gate's own bar waits for H INSIDE a
+# gate, i.e. while its integrate holds W. A tracked integrate that held H and
+# waited for W would close that cycle.
+#
+# NO CYCLE. A deadlock needs a holder of H that waits for W:
+#   - integrate holds H only together with W, and then waits for neither;
+#   - a bar takes H alone, and what runs inside it inherits VBAR_LOCK_HELD=1, so
+#     it never waits for H;
+#   - a gate run while H is held for it is told VBAR_LOCK_HELD=1, so its bar does
+#     not wait for H either;
+#   - a custom gate's bar waits for H under W, and whoever has H gets done without
+#     needing W.
+# A queue started with VBAR_LOCK_HELD=1 (inside a bar) does wait for W under its
+# ancestor's H. That is the W of its own state file; and since every wait for W is
+# bounded (FORGE_QUEUE_LOCK_TRIES), even one pointed at a shared state file gives
+# up rather than hangs.
+#
+# Residual: under a CUSTOM gate that runs the bar, W IS held while that bar waits
+# for H. The queue cannot see into a gate, so it cannot let go of W for it.
+#
+# WHAT RELEASING W MAKES STALE: everything read under it. Other runners may have
+# offered, merged, ejected or degraded meanwhile, and the base may have moved.
+#   - _QUEUE_RELOCKED=1 tells the caller, which re-reads: integrate selects its unit
+#     again from the queue as it is now, and _queue_regate stops a narrowing whose
+#     entries changed.
+#   - The mode is negotiated again here: `.mode` may by now be another runner's
+#     answer, given under ITS containment and settings.
+#   - The base tip and the source commits are resolved later still, in
+#     _queue_gate_run, with both locks held. Review and retargeting are re-checked
+#     when a change lands.
+# From that re-read until the outcome is recorded, W is held without a break.
+#
+# INTERRUPTS. The wait is unbounded (VBAR_LOCK_MAX_POLLS is not honoured here) and
+# prints the holder about every minute. INT, TERM and HUP end it at once. Neither
+# lock is held then, the unit is still queued, and the result is "not tested",
+# never a failed gate (AB#883 R12). If this process is killed outright the kernel
+# drops H with it, and the waiting helper, which sees its parent gone, stops within
+# a poll.
+#
+# Not a fair queue: like the bar's own wait this polls, so a run can lose H to
+# another bar between 2 and 1, and waits again.
+_QUEUE_HOST_HELD=0   # 1 once the host lock is settled for the next gate
+_QUEUE_RELOCKED=0    # 1 when the last _queue_host_lock had to release W
+_QUEUE_RELEASES=0    # how many times W was released to wait
+
+# _queue_host_lock <id>... — settle the host-wide bar lock for one gate of these
+# ids (they only label the lock's holder info). Call it in the run's own process,
+# never in $(...): it releases and re-takes that process's locks.
+#
+# 0: settled, with W held -- H is held, or not needed (a custom gate), or not to be
+# had (fail open: the lock is load-shedding). Check _QUEUE_RELOCKED. 128 or above:
+# NOT TESTED -- interrupted (128+n), or this run lost W or could not re-take it
+# (130). H is not held then.
+_queue_host_lock() {
+  local where rc
+  _QUEUE_RELOCKED=0
+  [ "${_QUEUE_GATE_SOURCE:-}" = "tracked" ] || return 0
+  [ "$_QUEUE_HOST_HELD" -eq 0 ] || return 0
+  if ! declare -F _vbar_lock_acquire >/dev/null 2>&1; then
+    _queue_announce "WARNING: no scripts/drain/verification-bar.sh beside this queue, so the host-wide bar lock is unavailable: the tracked gate runs UNSERIALIZED (the lock is load-shedding, AB#883)"
+    _QUEUE_HOST_HELD=1
+    return 0
+  fi
+  where="$(_queue_repo_root 2>/dev/null || true)"
+  where="${where:-?} (integration queue gate for [$*])"
+  while :; do
+    # The signal first: its handler emptied _QUEUE_LOCK_DIR, which the check after
+    # this one reads as "no writer lock was ever taken".
+    [ "$_QUEUE_SIGNALED" -eq 0 ] || return "$_QUEUE_SIGNALED"
+    # A run whose writer lock was taken over may not gate or record -- nor release
+    # that lock, which is somebody else's now (AB#883 C15).
+    if ! _queue_writer_lock_ours; then
+      _queue_announce "this run no longer holds the queue's writer lock — [$*] was NOT tested"
+      return 130
+    fi
+    rc=0
+    _queue_host_try "$where" || rc=$?
+    if [ "$_QUEUE_SIGNALED" -ne 0 ]; then
+      _vbar_lock_release
+      return "$_QUEUE_SIGNALED"
+    fi
+    case "$rc" in
+      0) _QUEUE_HOST_HELD=1; return 0 ;;
+      75) ;;
+      *)
+        _vbar_lock_release
+        [ "$rc" -ge 128 ] || rc=130
+        _queue_announce "taking the host-wide bar lock was interrupted (exit ${rc}) — [$*] was NOT tested"
+        return "$rc" ;;
+    esac
+    _QUEUE_RELOCKED=1
+    _QUEUE_RELEASES=$((_QUEUE_RELEASES + 1))
+    _queue_announce "another bar holds the host-wide bar lock — this repository's queue is released while waiting for it"
+    rc=0
+    _queue_host_wait || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      _queue_announce "gave up on the host-wide bar lock (exit ${rc}) — [$*] was NOT tested"
+      return "$rc"
+    fi
+  done
+}
+
+# _queue_host_unlock — let go of the host-wide bar lock, if this run settled it.
+_queue_host_unlock() {
+  [ "$_QUEUE_HOST_HELD" -eq 1 ] || return 0
+  _QUEUE_HOST_HELD=0
+  if declare -F _vbar_lock_release >/dev/null 2>&1; then _vbar_lock_release; fi
+  return 0
+}
+
+# _queue_host_try <what-is-being-gated> — take the host lock if it is free NOW:
+# 0 settled, 75 busy, 128 or above interrupted. The bar's messages are held back
+# and dropped when it is busy: "gave up waiting, nothing was tested" would be wrong
+# here, and the wait that follows names the holder.
+_queue_host_try() {
+  local err rc=0
+  if ! err="$(mktemp "${TMPDIR:-/tmp}/forge-queue-lock.XXXXXX")"; then
+    _vbar_lock_acquire "$1" 1
+    return
+  fi
+  _vbar_lock_acquire "$1" 1 2>"$err" || rc=$?
+  [ "$rc" -eq 75 ] || cat "$err" >&2
+  rm -f "$err"
+  return "$rc"
+}
+
+# _queue_host_wait — release W, wait until the host lock is free, re-take W. 0 with
+# W held again; 128 or above when this run may not go on. HUP gets a handler only
+# in here. Elsewhere it ends the shell, whose EXIT handler releases W; in here that
+# could fall between creating W and noting that it is ours.
+_queue_host_wait() {
+  local hup rc=0
+  hup="$(trap -p HUP 2>/dev/null)" || hup=""
+  case "$hup" in
+    "trap -- '' "*) ;;   # ignored: leave it so
+    *) _queue_trap_add '_queue_on_signal 129' HUP ;;
+  esac
+  _queue_host_wait_unlocked || rc=$?
+  if [ -n "$hup" ]; then eval "$hup"; else trap - HUP; fi
+  return "$rc"
+}
+
+_queue_host_wait_unlocked() {
+  local lock py rc=0
+  lock="$(_vbar_lock_path)"
+  py="$(_vbar_python)" || return 130
+  _queue_unlock
+  # The bar's own flock helper, on a descriptor only IT has: it exits once it got
+  # the lock, which drops it again. In the background, under `wait`, because bash
+  # runs a trap during `wait` but not during a foreground child: a signal sent to
+  # this process alone would go unheard for as long as the other bar runs.
+  # shellcheck disable=SC2094
+  # (the lock file is opened for the helper to flock, not read or written.)
+  "$py" -I -c "$_VBAR_LOCK_PY" 9 "$lock" "${lock}.info" 0 "$_VBAR_LOCK_POLL" \
+    9<"$lock" >/dev/null &
+  _QUEUE_WAITER=$!
+  # A signal between those two lines found no helper to stop.
+  [ "$_QUEUE_SIGNALED" -eq 0 ] || kill -TERM "$_QUEUE_WAITER" 2>/dev/null || true
+  # Any trapped signal ends a `wait`, one of a sourcing caller's own too: only a
+  # signal of ours, or the helper being gone, ends the waiting.
+  # 2>/dev/null: the shell's own "Terminated" notice, not the helper's messages.
+  while :; do
+    rc=0
+    wait "$_QUEUE_WAITER" 2>/dev/null || rc=$?
+    if [ "$rc" -lt 128 ] || [ "$_QUEUE_SIGNALED" -ne 0 ] \
+       || ! kill -0 "$_QUEUE_WAITER" 2>/dev/null; then break; fi
+  done
+  if [ "$_QUEUE_SIGNALED" -ne 0 ]; then
+    wait "$_QUEUE_WAITER" 2>/dev/null || true
+    _QUEUE_WAITER=""
+    return "$_QUEUE_SIGNALED"
+  fi
+  _QUEUE_WAITER=""
+  [ "$rc" -lt 128 ] || return "$rc"
+  # It could not wait (it said why): the next try decides what that means. Not at
+  # once, so that a helper that keeps failing does not spin.
+  [ "$rc" -eq 0 ] || sleep 1
+
+  if ! _queue_lock; then
+    [ "$_QUEUE_SIGNALED" -eq 0 ] || return "$_QUEUE_SIGNALED"
+    _queue_announce "this repository's queue could not be re-taken after the wait for the host-wide bar lock"
+    return 130
+  fi
+  if ! _queue_set_mode >/dev/null; then
+    _queue_announce "the queue mode could not be negotiated again after the wait for the host-wide bar lock"
+    return 130
+  fi
+  return 0
+}
+
 # _queue_gate_set <purpose> <base> <id>... — build the prospective merged result
 # for exactly this set and execute the mandatory gates against it, ONCE.
 #
@@ -1306,70 +1564,24 @@ _queue_gate_set() {
     _queue_resolve_gate || return $?
   fi
 
-  # Say WHAT will run before anything waits or runs. integrate already announced
-  # it in its own process (the unit gate runs inside $(...), where the flag would
-  # be lost); this covers the direct and attribution callers, once each run.
+  # Say WHAT will run before it runs. integrate already announced it in its own
+  # process (the unit gate runs inside $(...), where the flag would be lost); this
+  # covers the direct callers, once each run.
   _queue_announce_gate
 
-  # HOST-WIDE BAR LOCK (AB#883). One verification bar per host, so concurrent
-  # drains cannot overload the machine and fail the bar's timing-bound tests on a
-  # host condition. The gate runs contained and cannot be trusted to take the
-  # lock for itself, so the QUEUE takes it here, outside the gate, and tells the
-  # gate VBAR_LOCK_HELD=1 (gate_env in _queue_gate_run) so the bar inside does not
-  # wait on its own queue. The gate's sandbox profile denies it WRITE access to
-  # the lock file (_queue_sandbox_profile), so it can neither delete nor swap it.
-  #
-  # ONLY for the governed bar, i.e. the gate resolved from the tracked artifact
-  # (scripts/queue-gate.json). A custom FORGE_QUEUE_GATE / FORGE_QUEUE_GATE_FILE
-  # command is not known to be the bar, and holding a host-wide lock around it
-  # would couple an unrelated gate to every bar on the machine; a custom gate that
-  # does run the bar takes the lock itself, inside the gate.
-  #
-  # Taken BEFORE the prospective tree is built, so a long wait cannot leave the
-  # tree built on a base that has since moved (a stale result and a re-gate).
-  #
-  # LOCK ORDER: integrate's repo writer lock (_queue_lock), THEN this host lock --
-  # always that order. Nothing takes them the other way round: a bar takes only
-  # the host lock, anything run inside a bar inherits VBAR_LOCK_HELD=1 and never
-  # takes it, and a gate is told VBAR_LOCK_HELD=1 whenever the lock is held for
-  # it (a custom gate's own bar takes it while the queue holds the writer lock:
-  # the same order), so there is no cycle to deadlock on. The writer lock IS held
-  # while this waits.
-  # DEFERRED: AB#957 — waiting on the host lock under the writer lock lets another runner's enqueue on this repo exhaust FORGE_QUEUE_LOCK_TRIES behind an unrelated bar elsewhere on the host.
-  #
-  # The wait is unbounded (VBAR_LOCK_MAX_POLLS is not honoured here) and prints the
-  # holder about every minute. An INTERRUPTED wait (a signal: 128+n) is "not
-  # tested", never a failed gate: integrate re-queues and stops (AB#883 R12).
-  #
-  # WHO HOLDS IT. This shell holds fd 9; the build, the gate and the record run in
-  # a child subshell that closes fd 9 first, so nothing they start -- the gate,
-  # anything it leaves running -- inherits the lock and keeps it held after this
-  # function closes it. The kernel releases it if this shell dies, however it
-  # dies (bash 3.2 runs no subshell EXIT trap on SIGINT; no trap is needed).
+  # The tracked gate is the host's bar: it runs only under the host-wide bar lock,
+  # which the CALLER settles first (_queue_host_lock), because waiting for it can
+  # release the writer lock and make this call's own arguments stale. A call path
+  # that forgot is refused as "not tested", not run unserialized.
   if [ "${_QUEUE_GATE_SOURCE:-}" = "tracked" ]; then
-    if ! declare -F _vbar_lock_acquire >/dev/null 2>&1; then
-      _queue_announce "WARNING: no scripts/drain/verification-bar.sh beside this queue, so the host-wide bar lock is unavailable: the tracked gate runs UNSERIALIZED (the lock is load-shedding, AB#883)"
-      _queue_gate_run "$purpose" "$base" "$@"
-      return
-    fi
-    local gate_repo="" arc=0
-    gate_repo="$(_queue_repo_root 2>/dev/null || true)"
-    _vbar_lock_acquire "${gate_repo:-?} (integration queue gate for [$*])" 0 || arc=$?
-    if [ "$arc" -ne 0 ]; then
-      _vbar_lock_release
-      [ "$arc" -ge 128 ] || arc=130
-      _queue_announce "the wait for the host-wide bar lock was interrupted (exit ${arc}) — [$*] was NOT tested"
-      return "$arc"
-    fi
-    # A long wait can outlive the run that started it (killed, or its writer lock
-    # gone): then nothing here may build, gate or record (AB#883 C15).
-    if ! _queue_writer_lock_ours; then
-      _vbar_lock_release
-      _queue_announce "this run no longer holds the queue's writer lock — [$*] was NOT tested"
+    if [ "$_QUEUE_HOST_HELD" -ne 1 ]; then
+      echo "ERROR: the tracked gate was started without settling the host-wide bar lock first (_queue_host_lock)" >&2
       return 130
     fi
+    # The build, the gate and the record run with fd 9 closed, so nothing they
+    # start -- the gate, anything it leaves running -- inherits the host lock and
+    # keeps it held after this run lets go of it.
     ( exec 9<&-; _queue_gate_run "$purpose" "$base" "$@" ) || rc=$?
-    _vbar_lock_release
     return "$rc"
   fi
   _queue_gate_run "$purpose" "$base" "$@"
@@ -1494,7 +1706,7 @@ _queue_gate_run() {
     "FORGE_QUEUE_REPO=$gate_repo"
     "FORGE_QUEUE_IN_GATE=1"
   )
-  # The host bar lock is held for this gate -- by _queue_gate_set (tracked gate:
+  # The host bar lock is held for this gate -- by _queue_host_lock (tracked gate:
   # acquiring exports VBAR_LOCK_HELD=1), or by an ancestor bar this queue runs
   # inside -- so a bar inside the gate must not wait on it: it would be waiting
   # on itself. Appended LAST, so FORGE_QUEUE_GATE_ENV cannot override it. Not
@@ -1613,11 +1825,13 @@ _queue_stop_config_error() {
 # _queue_stop_interrupted <code> <mode> <landed> <dry_run> <ejected> <id>... — end
 # an integrate run whose gate set came back NOT TESTED (128 or above, AB#883): an
 # interrupt (often during the unbounded wait for the host bar lock), or the run
-# no longer owning its writer lock. Like the 65 path, nothing is ejected: the
-# unit goes back to queued -- written only while this run still owns the writer
-# lock, since an INT/TERM trap may already have released it -- and no outcome or
-# verdict is recorded against it. The summary is flagged `interrupted: true`;
-# the caller returns <code>.
+# no longer owning its writer lock, or unable to re-take it after that wait
+# (AB#957). Like the 65 path, nothing is ejected: the unit goes back to queued --
+# written only while this run still owns the writer lock, since an INT/TERM trap
+# may already have released it -- and no outcome or verdict is recorded against
+# it. (A unit is marked integrating only AFTER the wait for the host lock, so one
+# interrupted there is still queued with nothing written.) The summary is flagged
+# `interrupted: true`; the caller returns <code>.
 # DEFERRED: AB#958 — decide "not tested" from the queue's own observation, not a gate-reachable exit status (a red gate can re-queue itself).
 _queue_stop_interrupted() {
   local code="$1" mode="$2" landed="$3" dry="$4" ej="$5"; shift 5
@@ -1627,7 +1841,7 @@ _queue_stop_interrupted() {
     # Not ours (any more): never remove another runner's lock on the way out.
     _QUEUE_LOCK_DIR=""
   fi
-  _queue_announce "interrupted (exit ${code}) before a verdict — [$*] was NOT tested and NOTHING was ejected; it stays queued with no outcome recorded. Re-run integrate."
+  _queue_announce "interrupted (exit ${code}) before a verdict — [$*] was NOT tested and NOTHING was ejected; this run left it queued with no outcome recorded. Re-run integrate."
   _queue_unlock
   local remaining
   remaining="$(_queue_jq -r '.entries | length')"
@@ -1693,6 +1907,11 @@ _queue_record_gate_if_ours() {
 # drain reads this ledger and writes it back (change-flow.md § Publishing) —
 # because a forge-side component reaching into the board port would be exactly
 # the boundary violation both contracts exist to forbid.
+#
+# _QUEUE_EJECTED counts what THIS run ejected, where it happens. The queue's depth
+# before and after cannot say it: other runners offer and integrate changes while
+# this one waits for the host-wide bar lock (AB#957).
+_QUEUE_EJECTED=0
 _queue_eject() {
   local id="$1" reason="$2" wi
   wi="$(_queue_field "$id" work_item)"
@@ -1700,6 +1919,7 @@ _queue_eject() {
       .entries  = [.entries[] | select(.id != $id)]
     | .outcomes += [{id:$id, work_item:$wi, outcome:"rejected", reason:$r, at:$at}]' \
     --arg id "$id" --arg wi "$wi" --arg r "$reason" --arg at "$(_queue_now)" || return 1
+  _QUEUE_EJECTED=$((_QUEUE_EJECTED + 1))
   _queue_announce "EJECTED ${id}${wi:+ (${wi})} — ${reason}"
   _queue_announce "${wi:-that change} is NOT delivered: integration rejected it. Record the rejection and the reason against the work item."
   jq -n --arg id "$id" --arg wi "$wi" --arg r "$reason" \
@@ -1723,6 +1943,47 @@ _queue_finish() {
 # Attribution
 # -----------------------------------------------------------------------------
 
+# _queue_snapshot <id>... — these entries as they are queued, in queue order, as
+# JSON. Without `state`, which only says whether somebody is working on them.
+_queue_snapshot() {
+  _queue_jq -c --argjson ids "$(_queue_ids_json "$@")" \
+    '[.entries[] | .id as $i | select($ids | index($i)) | del(.state)]'
+}
+
+# _queue_unchanged <snapshot> — true while those entries are all still queued, as
+# they were and in the same order. Entries offered since do not matter.
+_queue_unchanged() {
+  _queue_jq -e --argjson was "$1" \
+    '($was | map(.id)) as $ids
+     | [.entries[] | .id as $i | select($ids | index($i)) | del(.state)] == $was' >/dev/null
+}
+
+# _queue_last_gated_tip — the base tip of the newest ledger record. Read while the
+# writer lock is still held from that gate, so the record is this run's own.
+_queue_last_gated_tip() {
+  _queue_jq -r '.gate_runs[-1].base_tip // ""'
+}
+
+# _queue_regate <snapshot> <base> <id>... — one narrowing re-gate, under the
+# host-wide bar lock. The exit contract of _queue_gate_set, plus 75: the entries
+# under suspicion (<snapshot>) changed while this waited, and nothing was gated.
+_queue_regate() {
+  local snap="$1" base="$2" rc=0
+  shift 2
+  _queue_host_lock "$@" || return $?
+  if [ "$_QUEUE_RELOCKED" -eq 1 ] && ! _queue_unchanged "$snap"; then
+    _queue_host_unlock
+    _queue_announce "the failing batch changed in the queue while this run waited for the host-wide bar lock — the narrowing stops, and the next unit is selected from the queue as it is now"
+    return 75
+  fi
+  # >/dev/null: a passing gate prints the tip it gated on, and attribution is
+  # called from integrate's own stdout path — that JSON result is the caller's
+  # machine-readable answer and nothing else may land in it.
+  _queue_gate_set attribution "$base" "$@" >/dev/null || rc=$?
+  _queue_host_unlock
+  return "$rc"
+}
+
 # _queue_attribute <base> <failure-code> <id>... — a unit failed; find the
 # offender.
 #
@@ -1745,6 +2006,20 @@ _queue_finish() {
 # A re-gate that comes back NOT TESTED (128 or above: interrupted, or the run
 # lost its writer lock -- AB#883) stops it the same way, through
 # _QUEUE_GATE_INTERRUPTED: no verdict says nothing about either half.
+#
+# Each re-gate may have to wait for the host-wide bar lock, and the writer lock is
+# released while it does (AB#957), so another integrate can work on the very
+# entries being narrowed. What is concluded stays sound because:
+#   - an EJECTION follows the gate of exactly that one change, with the writer lock
+#     held from before that gate until the ejection is recorded;
+#   - the entries under suspicion are compared after every such wait. If any was
+#     merged, ejected or offered anew, the narrowing stops there and integrate
+#     selects again (_queue_regate, 75);
+#   - "every subset passed, so it is an interaction" is only concluded when they
+#     passed on the base the batch failed on.
+# Two integrates may still narrow the same failed batch side by side. That costs
+# gate runs, never a wrong or a second outcome: the first to eject or merge changes
+# the entries, and the other stops.
 _QUEUE_GATE_CONFIG_ERROR=0
 _QUEUE_GATE_INTERRUPTED=0
 _queue_attribute() {
@@ -1761,6 +2036,10 @@ _queue_attribute() {
     return 0
   fi
 
+  local snap failed_tip left_tip releases="$_QUEUE_RELEASES"
+  snap="$(_queue_snapshot "$@")"
+  failed_tip="$(_queue_last_gated_tip)"
+
   local half=$(( n / 2 ))
   local -a left=() right=()
   local i=1
@@ -1771,24 +2050,34 @@ _queue_attribute() {
 
   _queue_announce "batch of ${n} failed — narrowing to attribute it (${#left[@]} then ${#right[@]})"
 
-  # >/dev/null: a passing gate prints the tip it gated on, and attribution is
-  # called from integrate's own stdout path — that JSON result is the caller's
-  # machine-readable answer and nothing else may land in it.
   rc=0
-  _queue_gate_set attribution "$base" "${left[@]}" >/dev/null || rc=$?
+  _queue_regate "$snap" "$base" "${left[@]}" || rc=$?
+  if [ "$rc" -eq 75 ]; then return 0; fi
   if [ "$rc" -eq 65 ]; then _QUEUE_GATE_CONFIG_ERROR=1; return 0; fi
   if [ "$rc" -ge 128 ]; then _QUEUE_GATE_INTERRUPTED="$rc"; return 0; fi
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${left[@]}"
     return 0
   fi
+  left_tip="$(_queue_last_gated_tip)"
   rc=0
-  _queue_gate_set attribution "$base" "${right[@]}" >/dev/null || rc=$?
+  _queue_regate "$snap" "$base" "${right[@]}" || rc=$?
+  if [ "$rc" -eq 75 ]; then return 0; fi
   if [ "$rc" -eq 65 ]; then _QUEUE_GATE_CONFIG_ERROR=1; return 0; fi
   if [ "$rc" -ge 128 ]; then _QUEUE_GATE_INTERRUPTED="$rc"; return 0; fi
   if [ "$rc" -ne 0 ]; then
     _queue_attribute "$base" "$rc" "${right[@]}"
     return 0
+  fi
+
+  # Another runner may have moved the base while this one waited. Then the subsets
+  # passed on something other than what the batch failed on, which shows no
+  # interaction — and a degradation stays until someone resets it by hand.
+  if [ "$_QUEUE_RELEASES" -ne "$releases" ]; then
+    if [ "$left_tip" != "$failed_tip" ] || [ "$(_queue_last_gated_tip)" != "$failed_tip" ]; then
+      _queue_announce "'${base}' advanced while this run waited for the host-wide bar lock — the narrowed subsets passed on another base than the batch failed on, so nothing is concluded from them and the unit is gated again"
+      return 0
+    fi
   fi
 
   _queue_degrade "the failing batch could not be attributed to one change — every narrowed subset passed on its own, so the failure is an interaction between changes"
@@ -1929,6 +2218,7 @@ enqueue() {
     return 64
   fi
 
+  _QUEUE_SIGNALED=0   # not an earlier run's, in the same (sourced) shell
   # The lock comes FIRST: _queue_init may create the state file, and a seed
   # write racing an enqueue would discard it.
   _queue_lock || return 1
@@ -2071,6 +2361,8 @@ integrate() {
   [ "$max_batch" -ge 1 ] || { echo "ERROR: --max must be at least 1" >&2; return 64; }
 
   _queue_resolve_gate || return $?
+  # Per-run state, before the first lock: its handlers are what sets this one.
+  _QUEUE_SIGNALED=0
   _queue_lock || return 1
   _queue_init || { _queue_unlock; return 1; }
 
@@ -2080,8 +2372,9 @@ integrate() {
   _QUEUE_GATE_CONFIG_ERROR=0
   _QUEUE_GATE_INTERRUPTED=0
   _QUEUE_GATE_ANNOUNCED=0
+  _QUEUE_EJECTED=0
 
-  local mode rc=0 ejected=0 landed=0 dry_run=0 rounds=0 max_rounds="${FORGE_QUEUE_MAX_ROUNDS:-200}"
+  local mode rc=0 landed=0 dry_run=0 rounds=0 max_rounds="${FORGE_QUEUE_MAX_ROUNDS:-200}"
 
   # No-write is resolved and ANNOUNCED before anything runs, for the same
   # reason the port resolves it first: a run that gates honestly and lands
@@ -2128,6 +2421,28 @@ integrate() {
       return 1
     fi
 
+    # Announced HERE, in this process: the unit's gate set runs inside $(...),
+    # where the "already announced" flag would be lost and every unit would
+    # repeat it (AB#883 R15/C14). Before the wait below, so that a reader knows
+    # what is waiting.
+    _queue_announce_gate
+
+    # The host-wide bar lock, BEFORE the unit is claimed or its tree is built. If
+    # it was busy, the writer lock was released during the wait and this selection
+    # is stale: other runners may have offered, merged or ejected changes. Select
+    # again, now with both locks held (the call here then returns at once). That
+    # is not another round: nothing was gated in this one.
+    rc=0
+    _queue_host_lock "${unit[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      _queue_stop_interrupted "$rc" "$mode" "$landed" "$dry_run" "$_QUEUE_EJECTED" "${unit[@]}"
+      return "$rc"
+    fi
+    if [ "$_QUEUE_RELOCKED" -eq 1 ]; then
+      rounds=$((rounds - 1))
+      continue
+    fi
+
     _queue_mark integrating "${unit[@]}"
 
     # The gated tip comes OUT of the gate run. Taking a separate reading before
@@ -2137,17 +2452,16 @@ integrate() {
     # for a unit that was gated on the current one, and re-gating for nothing.
     rc=0
     local gated_tip=""
-    # Announced HERE, in this process: the unit's gate set runs inside $(...),
-    # where the "already announced" flag would be lost and every unit would
-    # repeat it (AB#883 R15/C14).
-    _queue_announce_gate
     gated_tip="$(_queue_gate_set unit "$base" "${unit[@]}")" || rc=$?
+    # At once: a detached child of what follows (git's background maintenance after
+    # a fetch) must not inherit the host lock, and no other bar should wait for the
+    # landing. The writer lock stays held, so the verdict can still be acted on.
+    _queue_host_unlock
 
-    # 128 or above = NOT TESTED (AB#883): interrupted -- typically during the
-    # unbounded wait for the host bar lock -- or this run lost its writer lock.
-    # No verdict exists, so nothing is ejected: re-queue and stop, like 65.
+    # 128 or above = NOT TESTED (AB#883): interrupted, or this run lost its writer
+    # lock. No verdict exists, so nothing is ejected: re-queue and stop, like 65.
     if [ "$rc" -ge 128 ]; then
-      _queue_stop_interrupted "$rc" "$mode" "$landed" "$dry_run" "$ejected" "${unit[@]}"
+      _queue_stop_interrupted "$rc" "$mode" "$landed" "$dry_run" "$_QUEUE_EJECTED" "${unit[@]}"
       return "$rc"
     fi
 
@@ -2157,24 +2471,20 @@ integrate() {
     # and the run stops — re-gating on the same host would only fail the same way.
     if [ "$rc" -eq 65 ]; then
       _queue_mark queued "${unit[@]}"
-      _queue_stop_config_error "$mode" "$landed" "$dry_run" "$ejected" "${unit[@]}"
+      _queue_stop_config_error "$mode" "$landed" "$dry_run" "$_QUEUE_EJECTED" "${unit[@]}"
       return 65
     fi
 
     if [ "$rc" -ne 0 ]; then
       _queue_mark queued "${unit[@]}"
-      local before_depth after_depth
-      before_depth="$(_queue_jq -r '.entries | length')"
       _queue_attribute "$base" "$rc" "${unit[@]}"
-      after_depth="$(_queue_jq -r '.entries | length')"
-      ejected=$((ejected + before_depth - after_depth))
       if [ "$_QUEUE_GATE_CONFIG_ERROR" -eq 1 ]; then
-        _queue_stop_config_error "$mode" "$landed" "$dry_run" "$ejected" "${unit[@]}"
+        _queue_stop_config_error "$mode" "$landed" "$dry_run" "$_QUEUE_EJECTED" "${unit[@]}"
         return 65
       fi
       if [ "$_QUEUE_GATE_INTERRUPTED" -ne 0 ]; then
         rc="$_QUEUE_GATE_INTERRUPTED"
-        _queue_stop_interrupted "$rc" "$mode" "$landed" "$dry_run" "$ejected" "${unit[@]}"
+        _queue_stop_interrupted "$rc" "$mode" "$landed" "$dry_run" "$_QUEUE_EJECTED" "${unit[@]}"
         return "$rc"
       fi
       continue
@@ -2203,7 +2513,7 @@ integrate() {
         case "$out" in
           refused:*)
             _queue_eject "$id" "${out#refused:}" >/dev/null
-            ejected=$((ejected + 1)); failed=1; break ;;
+            failed=1; break ;;
         esac
         # Otherwise the port declined OR the land was INTERRUPTED after the platform
         # already merged: a killed integrate (signal/timeout) can complete the merge
@@ -2227,7 +2537,6 @@ integrate() {
           landed=$((landed + 1)); continue
         fi
         _queue_eject "$id" "the forge port refused to land it (exit ${rc}) after it passed the mandatory gates" >/dev/null
-        ejected=$((ejected + 1))
         failed=1
         break
       fi
@@ -2259,13 +2568,13 @@ integrate() {
   _queue_unlock
   local remaining
   remaining="$(_queue_jq -r '.entries | length')"
-  _queue_announce "integration finished in mode '${mode}': ${landed} landed, ${dry_run} announced-only (no-write), ${ejected} ejected, ${remaining} still queued"
+  _queue_announce "integration finished in mode '${mode}': ${landed} landed, ${dry_run} announced-only (no-write), ${_QUEUE_EJECTED} ejected, ${remaining} still queued"
   jq -n --arg m "$mode" --argjson l "$landed" --argjson d "$dry_run" \
-        --argjson e "$ejected" --argjson r "$remaining" \
+        --argjson e "$_QUEUE_EJECTED" --argjson r "$remaining" \
     '{mode:$m, landed:$l, dry_run:$d, ejected:$e, queued:$r}'
   # An ejection is not a crash, but it is NOT success either: the caller has a
   # work item to write back as rejected, and a 0 here would let it skip that.
-  if [ "$ejected" -gt 0 ]; then
+  if [ "$_QUEUE_EJECTED" -gt 0 ]; then
     return 4
   fi
   return 0
