@@ -1210,7 +1210,9 @@ command -v shellcheck >/dev/null 2>&1 || echo "note: shellcheck not installed; h
 # git at all. This is also, plainly: tracked tree code that runs automatically
 # on every commit git makes in this repo once install.sh has wired it up —
 # see docs/security.md § Config integrity for that property stated for a reviewer, not
-# just asserted here for CI.
+# just asserted here for CI. The same goes for the two hooks that keep main to
+# what the server has (pre-push, reference-transaction). The section keeps its
+# name: docs/security-claims.manifest and the falsification manifest cite it.
 echo "== git pre-commit hook is executable =="
 # is_executable_file <path> — the SINGLE source of truth for the executable
 # check this gate runs, used by both the real check below AND its own
@@ -1218,12 +1220,14 @@ echo "== git pre-commit hook is executable =="
 # '[ -x ... ]' can stay green after this one regresses).
 is_executable_file() { [ -x "$1" ]; }
 
-if is_executable_file scripts/git-hooks/pre-commit; then
-  echo "ok:   scripts/git-hooks/pre-commit is executable"
-else
-  echo "FAIL: scripts/git-hooks/pre-commit is missing or not executable — git silently runs nothing in its place"
-  fail=1
-fi
+for _git_hook in pre-commit pre-push reference-transaction; do
+  if is_executable_file "scripts/git-hooks/$_git_hook"; then
+    echo "ok:   scripts/git-hooks/$_git_hook is executable"
+  else
+    echo "FAIL: scripts/git-hooks/$_git_hook is missing or not executable — git silently runs nothing in its place"
+    fail=1
+  fi
+done
 
 # Negative control: prove is_executable_file — the SAME function the check
 # above calls — actually fires, using an isolated mktemp file — never
@@ -5053,7 +5057,7 @@ gate_falsification_check() {
 
 # Discover today's real gates: every home/hooks/*.sh except the two libraries
 # (lib.sh, and jq-neutral.sh of AB#1054), the real
-# git pre-commit hook (scripts/git-hooks/pre-commit — a different mechanism
+# git hooks (scripts/git-hooks/* — a different mechanism
 # than the home/hooks/ Claude Code hooks, but the same class of trust-boundary
 # enforcement: AB#523's gitleaks backstop), and every named `== ... ==`
 # section in THIS script (VC_SECTIONS, read once at the top) — grepped from its own source with a
@@ -5066,9 +5070,9 @@ gate_falsification_check() {
 real_gates="$(mktemp "${TMPDIR:-/tmp}/validate-config-real-gates.XXXXXX")"
 find home/hooks -name '*.sh' ! -name 'lib.sh' ! -name 'jq-neutral.sh' -exec basename {} .sh \; \
   | sed 's/^/hook:/' >>"$real_gates"
-if [ -f scripts/git-hooks/pre-commit ]; then
-  echo "hook:git-pre-commit" >>"$real_gates"
-fi
+for _git_hook in scripts/git-hooks/*; do
+  [ -f "$_git_hook" ] && echo "hook:git-${_git_hook##*/}" >>"$real_gates"
+done
 sed -n 's/^\(..*\)$/section:\1/p' <<<"$VC_SECTIONS" >>"$real_gates"
 # AB#984: a drain check script (scripts/drain/check-*.sh) that carries a
 # `# @enforcement-gate` line is a gate too, as script:<name>. Opt-in, not every

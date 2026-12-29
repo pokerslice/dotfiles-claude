@@ -1,0 +1,16 @@
+#!/bin/sh
+# scripts/git-hooks/pre-push — nobody pushes straight to main.
+#
+# A REAL git hook, wired like pre-commit (core.hooksPath, scripts/install.sh).
+# Git hands it the refs it is about to update, after every alias, variable and
+# refspec is resolved, so it catches the spellings that guard-default-branch.sh
+# cannot read. It also refuses to delete main on the server.
+#
+# This only gives the answer sooner. The protect-main ruleset on the forge is
+# what refuses the push; `git push --no-verify` skips this file.
+while read -r _ _ ref _; do
+  [ "$ref" = refs/heads/main ] || continue
+  echo "BLOCKED: main takes changes through a pull request, not a push. Push your branch and open one." >&2
+  exit 1
+done
+exit 0

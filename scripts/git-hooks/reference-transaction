@@ -1,0 +1,54 @@
+#!/bin/sh
+# scripts/git-hooks/reference-transaction — the local default branch only moves
+# to a commit that is already on the server.
+#
+# A REAL git hook, wired like pre-commit (core.hooksPath, scripts/install.sh),
+# NOT a Claude Code PreToolUse hook. guard-default-branch.sh reads the TEXT of a
+# command and fails open on every spelling it does not recognise (docs/security.md
+# § Permissions, "default-branch guard bypass classes"). Git runs this hook when
+# a ref is about to move, whatever command moved it, so spelling does not matter:
+# commit, merge, reset, rebase, cherry-pick, am, update-ref, branch -f, from a
+# nested shell, a variable, a script or another program.
+#
+# It refuses a move of refs/heads/main unless the new commit is main's
+# last-fetched server commit or an ancestor of it. Moving main forward after a
+# fetch, going back, deleting it and `git gc` all pass. With no
+# refs/remotes/origin/main there is nothing to compare with, and it allows.
+#
+# "main" is written here, not looked up. This hook serves this repository only,
+# and the lookup (origin/HEAD, init.defaultBranch) is local state that any
+# command can rewrite.
+#
+# NOT stopped (docs/security.md has the full list):
+#   - a checkout whose files do not hold this hook (an older commit, or a command
+#     that removes it): core.hooksPath points into the work tree, and git runs
+#     nothing, silently, when the file is not there;
+#   - switching the hook off (`git -c core.hooksPath=…`), rewriting
+#     refs/remotes/origin/main first, or writing the ref file directly;
+#   - renaming or copying a branch onto main (`git branch -M`, `-C`): git does
+#     not show those to this hook. Git itself refuses them while main is checked
+#     out in any worktree.
+# There is no override variable on purpose: a command's own environment reaches
+# this hook, so an agent could set it. The protect-main ruleset is the boundary.
+[ "${1:-}" = prepared ] || exit 0
+
+tip=""
+while read -r old new ref; do
+  [ "$ref" = refs/heads/main ] || continue
+  [ "$old" != "$new" ] || continue
+  case "$new" in
+    *[!0]*) ;;
+    *) continue ;; # deleted, or its loose file pruned by pack-refs
+  esac
+  [ -n "$tip" ] ||
+    tip="$(git rev-parse --quiet --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null)" ||
+    continue
+  git merge-base --is-ancestor "$new" "$tip" 2>/dev/null && continue
+  cat >&2 <<'MSG'
+BLOCKED: local 'main' only moves to a commit that is already on the server.
+  New work:       git switch -c type/short-description, commit there, open a pull request.
+  Updating main:  git fetch origin, then git merge --ff-only origin/main.
+MSG
+  exit 1
+done
+exit 0

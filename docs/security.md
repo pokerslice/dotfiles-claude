@@ -223,6 +223,23 @@ in `home/hooks/`). Limits of what ships:
   `home/hooks/guard-default-branch.sh`; `tests/harness/gate-hooks-req-871.bats`).
   `CLAUDE_GATE_OVERRIDE=1` turns the deny/ask hooks into logged `override`
   events with no prompt.
+- **This repository only — a second layer inside git.** Two git hooks,
+  `scripts/git-hooks/reference-transaction` and `scripts/git-hooks/pre-push`,
+  wired like the `pre-commit` hook (`core.hooksPath`, set by `install.sh`),
+  refuse to move local `main` to a commit that is not on the server's last
+  fetched `main`, and refuse a push to `main`. Git runs them on the ref update,
+  not on the command text, so the evaluation, variable, quoting, continuation
+  and other-subcommand shapes in the item above do not get past them
+  (`tests/harness/git-hooks-main.bats`). `main` is written in the hooks, so
+  rewriting `origin/HEAD` does not redirect them. They are not shipped to other
+  projects. **Residual:** they fail open when git does not run them or cannot
+  show them the move: `git -c core.hooksPath=…` or a changed `core.hooksPath`,
+  `git push --no-verify`, a checkout whose files predate the hooks or have lost
+  them (git runs nothing, silently), a rewritten `refs/remotes/origin/main`, a
+  ref file written directly, and `git branch -M` or `-C` onto a `main` that no
+  worktree has checked out. A merge through the forge's API does not touch local
+  git at all. `CLAUDE_GATE_OVERRIDE` does not apply to them, because a command's
+  own environment reaches a git hook. The `protect-main` ruleset is the boundary.
 - **Residual — the default branch is read from mutable local state.**
   `guard-default-branch.sh` takes the default branch from the `origin/HEAD`
   symbolic ref, then from `init.defaultBranch` (`hook_default_branch` in
