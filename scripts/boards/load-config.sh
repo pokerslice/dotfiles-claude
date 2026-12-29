@@ -39,9 +39,9 @@
 # EXECUTED (not sourced) as `load-config.sh --accepted-keys` it reads no
 # configuration: it prints the accepted keys, space-separated on one line, and
 # exits 0. That is how a caller that must know the list (the intake bridge
-# clears every one of these from its environment, AB#832) takes it from here
-# instead of keeping a second copy. A sourcing shell never takes that path,
-# whatever its own arguments are.
+# clears these from its environment, but for two values it keeps, AB#832) takes
+# it from here instead of keeping a second copy. A sourcing shell never takes
+# that path, whatever its own arguments are.
 set -euo pipefail
 
 # Accepted keys — each is read from board.env by a real consumer:

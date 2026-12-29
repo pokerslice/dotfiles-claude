@@ -626,7 +626,7 @@ loader_keys() {
 }
 
 # A check of the mechanism, so no trace tag: no report is submitted here.
-@test "REQ-652: every key load-config.sh accepts, one added to its allowlist included, is cleared from the calling shell's environment before the board port is loaded; only BOARD_DRY_RUN is kept (falsified without the clearing)" {
+@test "REQ-652: every key load-config.sh accepts, one added to its allowlist included, is cleared from the calling shell's environment before the board port is loaded; only a BOARD_DRY_RUN other than 0 and an AZDO_DISABLE_AAD of exactly 1 are kept (falsified without the clearing)" {
   for v in guarded mutant; do
     if [ "$v" = guarded ]; then pin_bridge; else mutant board-env; fi
     loader="${HROOT}/scripts/boards/load-config.sh"
@@ -637,18 +637,23 @@ loader_keys() {
     keys="$(loader_keys "$loader")"
     [[ " $keys " == *" NEWLY_ACCEPTED_KEY "* ]] || { echo "fixture: the key was not added: '$keys'"; false; }
     [[ " $keys " == *" AZDO_ORG "*" MOCK_BOARD_STATE "* ]] || { echo "fixture: '$keys'"; false; }
-    exported=()
-    for k in $keys; do exported+=("${k}=inherited"); done
-    run --separate-stderr env "${exported[@]}" bash "$BRIDGE"
-    [ "$status" -eq 65 ] || { echo "$v: exit $status: $stderr"; false; }
-    [ -s "${T}/seen.env" ] || { echo "$v: the port was not loaded"; false; }
-    reached="$(sed -n 's/^\([A-Z0-9_]*\)=inherited$/\1/p' "${T}/seen.env" | LC_ALL=C sort | tr '\n' ' ')"
-    if [ "$v" = guarded ]; then
-      [ "$reached" = "BOARD_DRY_RUN " ] || { echo "reached the board port: $reached"; false; }
-    else
-      all="$(printf '%s\n' $keys | LC_ALL=C sort | tr '\n' ' ')"
-      [ "$reached" = "$all" ] || { echo "mutant: the clearing was not load-bearing: $reached"; false; }
-    fi
+    all="$(printf '%s\n' $keys | LC_ALL=C sort | tr '\n' ' ')"
+    # every key set to <value>, and the ones the port may still see
+    for c in "inherited|BOARD_DRY_RUN " "1|AZDO_DISABLE_AAD BOARD_DRY_RUN " "0|"; do
+      value="${c%%|*}" want="${c#*|}"
+      [ "$v" = guarded ] || want="$all"
+      exported=()
+      for k in $keys; do exported+=("${k}=${value}"); done
+      : >"${T}/seen.env"
+      run --separate-stderr env "${exported[@]}" bash "$BRIDGE"
+      [ "$status" -eq 65 ] || { echo "$v, '$value': exit $status: $stderr"; false; }
+      [ -s "${T}/seen.env" ] || { echo "$v, '$value': the port was not loaded"; false; }
+      reached=""
+      for k in $all; do
+        if grep -qx "${k}=${value}" "${T}/seen.env"; then reached="${reached}${k} "; fi
+      done
+      [ "$reached" = "$want" ] || { echo "$v, '$value': reached the board port: '$reached', expected '$want'"; false; }
+    done
   done
 }
 
@@ -753,4 +758,181 @@ loader_keys() {
     [ "$status" -eq 0 ] || { echo "$b: sourced: exit $status: $stderr"; false; }
     [ "$output" = "loaded o --accepted-keys" ] || { echo "$b: sourced: '$output'"; false; }
   done
+}
+
+# --- an inherited value that asks for less is not undone by the clearing (AB#832) ---
+
+# caller_refused <label> — the run just made refused on the readiness marker,
+# before any issue was read, and created nothing on the harness's board.
+caller_refused() {
+  [ "$status" -eq 3 ] || { echo "$1: exit $status: $output $stderr"; return 1; }
+  [[ "$stderr" == *"the intake tag would make an item ready, or the readiness marker cannot be checked"* ]] || { echo "$1: $stderr"; return 1; }
+  [ "$(story_count)" -eq 0 ] || { echo "$1: an item was created"; return 1; }
+  [ "$(views)" -eq 0 ] || { echo "$1: an issue was read"; return 1; }
+}
+
+# @verifies REQ-652
+@test "REQ-652: A report reaches the maintainer through the declared transport - an AZDO_READY_TAG exported in the calling shell under which a drain would take an intake item as ready is refused (exit 3) before any issue is read; an unrelated or empty one imports the item untriaged (falsified without the check)" {
+  pin_bridge
+  mock_board_at "$HROOT"
+  MOCK_BOARD_STATE="${HROOT}/board-state.json"
+  issue 1 "The drain skipped my item" "It said blocked but gave no reason."
+  for tag in intake intak INTAKE intake-x "in take" "intake " " " "agent-ready' OR 'x'='x"; do
+    run --separate-stderr env AZDO_READY_TAG="$tag" bash "$BRIDGE"
+    caller_refused "'$tag'"
+    [[ "$stderr" == *"calling shell '${tag}'"* ]] || { echo "'$tag': not named: $stderr"; false; }
+  done
+  run --separate-stderr env BOARD_CONFIG="${HROOT}/board.env" AZDO_READY_TAG=intake bash "$BRIDGE"
+  caller_refused "with an explicit BOARD_CONFIG"
+
+  # a hostile value is named on one line, without its escape bytes
+  run --separate-stderr env AZDO_READY_TAG=$'intake\nbridge: 9 imported\e[2K' bash "$BRIDGE"
+  caller_refused "newline and escape"
+  [ "$(wc -l <<<"$stderr" | tr -d ' ')" -eq 1 ] || { printf '%q\n' "$stderr"; false; }
+  [[ "$stderr" != *$'\e'* ]] || false
+
+  # query_ready reads an empty value as not set, and so does the check
+  n=0
+  for tag in "" "agent-ready.v2"; do
+    n=$((n + 1))
+    issue "$n" "a plain question" "how do I x?"
+    run --separate-stderr env AZDO_READY_TAG="$tag" bash "$BRIDGE"
+    [ "$status" -eq 0 ] || { echo "'$tag': $stderr"; false; }
+    [ "$(story_count)" -eq "$n" ]
+    [ "$(story "$n" | jq -c '[.state, .tags]')" = '["New",["intake"]]' ]
+  done
+
+  mutant ready-caller-tag
+  mock_board_at "$HROOT"
+  run --separate-stderr env AZDO_READY_TAG=intake bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "mutant: the check was not load-bearing: $stderr"; false; }
+}
+
+@test "REQ-652: the readiness marker of an exported BOARD_PROFILE that the harness's board does not use is still checked, a relative path against the caller's directory and the harness checkout; a profile no drain could load adds none (falsified without the check)" {
+  pin_bridge
+  mock_board_at "$HROOT"
+  MOCK_BOARD_STATE="${HROOT}/board-state.json"
+  issue 1 "The drain skipped my item" "It said blocked but gave no reason."
+  p="${T}/profile.json"
+  for tag in intake Intak "in take" ""; do
+    jq --arg v "$tag" '.readyTag = $v' "$PROFILE" >"$p"
+    run --separate-stderr env BOARD_PROFILE="$p" bash "$BRIDGE"
+    caller_refused "profile marker '$tag'"
+  done
+  jq '.readyTag = "intake"' "$PROFILE" >"$p"
+  cp "$p" "${T}/work/caller-dir.json"
+  cp "$p" "${HROOT}/harness-dir.json"
+  for rel in caller-dir.json ../profile.json harness-dir.json; do
+    run --separate-stderr env BOARD_PROFILE="$rel" bash "$BRIDGE"
+    caller_refused "relative profile '$rel'"
+  done
+
+  # an unrelated marker, and files load-process.sh refuses (a drain stops there)
+  jq '.readyTag = "agent-ops"' "$PROFILE" >"${T}/fine.json"
+  jq 'del(.readyTag)' "$PROFILE" >"${T}/no-tag.json"
+  printf '{"readyTag": "intake"' >"${T}/broken.json"
+  mkfifo "${T}/fifo.json"
+  n=0
+  for f in fine.json no-tag.json broken.json fifo.json absent.json bin; do
+    n=$((n + 1))
+    if [ "$f" != fine.json ]; then
+      run --separate-stderr env BOARD_CONFIG="${HROOT}/board.env" BOARD_PROFILE="${T}/${f}" bash "$BOARD_PORT" query_ready
+      [ "$status" -ne 0 ] || { echo "fixture: a drain can load ${f}"; false; }
+    fi
+    issue "$n" "a plain question" "how do I x?"
+    run --separate-stderr env BOARD_PROFILE="${T}/${f}" bash "$BRIDGE"
+    [ "$status" -eq 0 ] || { echo "${f}: exit $status: $stderr"; false; }
+    [ "$(story_count)" -eq "$n" ] || { echo "${f}: not imported"; false; }
+  done
+
+  mutant ready-caller-profile
+  mock_board_at "$HROOT"
+  run --separate-stderr env BOARD_PROFILE="$p" bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "mutant: the check was not load-bearing: $stderr"; false; }
+}
+
+# auth_stubs — the shipped azuredevops adapter (not the no_aad copy) in the
+# scratch harness, over an `az` that is logged in and a `curl` that records
+# which credential each request carries (${T}/auth.log) and then fails, so
+# nothing leaves the machine and the run ends at the first board read.
+auth_stubs() {
+  cp "${REPO_ROOT}/scripts/boards/azuredevops.sh" "${HROOT}/scripts/boards/azuredevops.sh"
+  printf 'BOARD_PLATFORM=azuredevops\nAZDO_ORG=example-org\nAZDO_PROJECT=p\nAZDO_COMPONENT=c\nAZDO_COMPONENT_ID=1\n' >"${T}/azdo.env"
+  mkdir -p "${T}/authbin"
+  printf '#!/usr/bin/env bash\necho az >>"%s/auth.log"\necho aad-login-token\n' "$T" >"${T}/authbin/az"
+  cat >"${T}/authbin/curl" <<STUB
+#!/usr/bin/env bash
+sent="\$*"
+case " \$* " in *" -K - "*) sent="\$sent \$(cat)" ;; esac
+case "\$sent" in *"Bearer aad-login-token"*) echo "request: az login" ;; *fixture-pat*) echo "request: PAT" ;; *) echo "request: other" ;; esac >>"${T}/auth.log"
+exit 7
+STUB
+  chmod +x "${T}/authbin/az" "${T}/authbin/curl"
+  export PATH="${T}/authbin:${PATH}"
+}
+
+# auth_run <file-value|-> <pat|-> [<env assignment>...] — one bridge run against
+# that board; sets SENT to what the stubs saw, each line once.
+auth_run() {
+  local file="$1" pat="$2" env=()
+  shift 2
+  cp "${T}/azdo.env" "${T}/run.env"
+  [ "$file" = "-" ] || printf 'AZDO_DISABLE_AAD=%s\n' "$file" >>"${T}/run.env"
+  [ "$pat" = "-" ] || env+=("AZURE_DEVOPS_EXT_PAT=$pat")
+  : >"${T}/auth.log"
+  run --separate-stderr env -u AZDO_DISABLE_AAD BOARD_CONFIG="${T}/run.env" ${env[@]+"${env[@]}"} "$@" bash "$BRIDGE"
+  [ "$status" -eq 3 ] || { echo "exit $status: $output $stderr"; return 1; }
+  SENT="$(sort -u "${T}/auth.log" | tr '\n' ',')"
+}
+
+@test "REQ-652: an inherited AZDO_DISABLE_AAD of exactly 1 keeps the board requests off the caller's az login, with a PAT and without one; any other inherited value leaves it to board.env (falsified without the guard)" {
+  pin_bridge
+  auth_stubs
+  # file value | PAT | inherited value (- : not set) | what may be used
+  for c in "-|fixture-pat|1|request: PAT," "-|-|1|" "0|fixture-pat|1|request: PAT," \
+           "1|fixture-pat|0|request: PAT," "1|fixture-pat|true|request: PAT," "1|-|0|" "1|fixture-pat||request: PAT," \
+           "-|fixture-pat|0|az,request: az login," "-|fixture-pat|true|az,request: az login," "-|fixture-pat|-|az,request: az login,"; do
+    IFS='|' read -r file pat shell want <<<"$c"
+    given=()
+    [ "$shell" = "-" ] || given=("AZDO_DISABLE_AAD=$shell")
+    auth_run "$file" "$pat" ${given[@]+"${given[@]}"}
+    [ "$SENT" = "$want" ] || { echo "'$c': used '$SENT'"; false; }
+  done
+
+  mutant keep-no-aad
+  auth_stubs
+  auth_run - fixture-pat AZDO_DISABLE_AAD=1
+  [ "$SENT" = "az,request: az login," ] || { echo "mutant: the guard was not load-bearing: '$SENT'"; false; }
+}
+
+@test "REQ-652: an inherited BOARD_DRY_RUN of 0 does not lift the dry run board.env asks for, and an empty one neither; any other inherited value is a dry run (falsified without the guard)" {
+  pin_bridge
+  mock_board_at "$HROOT"
+  MOCK_BOARD_STATE="${HROOT}/board-state.json"
+  issue 7 "The drain skipped my item" "It said blocked but gave no reason."
+  cp "${HROOT}/board.env" "${T}/live.env"
+  # file value (- : the key is absent) | inherited value
+  for c in "1|0" "1|" "1|1" "-|1" "0|1" "-|yes" "-|false" "-|00"; do
+    file="${c%%|*}" shell="${c#*|}"
+    cp "${T}/live.env" "${HROOT}/board.env"
+    [ "$file" = "-" ] || printf 'BOARD_DRY_RUN=%s\n' "$file" >>"${HROOT}/board.env"
+    run --separate-stderr env BOARD_DRY_RUN="$shell" bash "$BRIDGE"
+    [ "$status" -eq 1 ] || { echo "'$c': exit $status: $stderr"; false; }
+    [[ "$output" == *"would import acme/harness#7"* ]] || { echo "'$c': $output"; false; }
+    [ "$(story_count)" -eq 0 ] || { echo "'$c': the board was written"; false; }
+  done
+
+  # positive control: with no dry run in the file, an inherited 0 is no dry run
+  cp "${T}/live.env" "${HROOT}/board.env"
+  run --separate-stderr env BOARD_DRY_RUN=0 bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "$stderr"; false; }
+  [ "$(story_count)" -eq 1 ]
+
+  mutant dry-run-zero
+  mock_board_at "$HROOT"
+  printf 'BOARD_DRY_RUN=1\n' >>"${HROOT}/board.env"
+  MOCK_BOARD_STATE="${HROOT}/board-state.json"
+  run --separate-stderr env BOARD_DRY_RUN=0 bash "$BRIDGE"
+  [ "$status" -eq 0 ] || { echo "mutant: the guard was not load-bearing: exit $status"; false; }
+  [ "$(story_count)" -eq 1 ]
 }

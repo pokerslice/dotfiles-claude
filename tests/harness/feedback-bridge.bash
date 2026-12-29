@@ -115,9 +115,10 @@ STUB
 
 # no_aad <azuredevops.sh> — make AZDO_DISABLE_AAD default to 1 in a scratch copy
 # of the adapter. bridge_setup exports it so no test can use the developer's
-# own `az` login, but the bridge clears it with every other board.env key
-# (AB#832); this keeps a scratch bridge off `az` without the environment. A
-# board.env that sets the key still wins.
+# own `az` login, and the bridge keeps an inherited 1 (AB#832). This is the
+# second lock: a bridge that wrongly dropped it still stays off `az`. A
+# board.env that sets the key still wins. The tests of that very switch put the
+# shipped adapter back and stub `az` and `curl` (auth_stubs, feedback-bridge-hostile.bats).
 no_aad() {
   sed 's/\${AZDO_DISABLE_AAD:-}/${AZDO_DISABLE_AAD:-1}/' "$1" >"$1.new" && mv "$1.new" "$1" || return 1
   grep -qF '${AZDO_DISABLE_AAD:-1}' "$1" || { echo "no_aad: the adapter's AAD switch was not found in $1" >&2; return 1; }
