@@ -306,6 +306,7 @@ http_get() {
     fi
   else
     # AAD bearer token
+    # DEFERRED: AB#1138 — credential-in-argv, here and in every AAD branch below
     http_status="$(curl -s -w '%{http_code}' -o "$output_file" -H "$_AZDO_AUTH_HEADER" "$url")" || curl_rc=$?
   fi
 
@@ -982,6 +983,25 @@ _adapter_update_item() {
   http_patch "$update_url" "$patch_doc" "update work item $work_item_id"
 }
 
+# _azdo_link_type <text> — the link type <text> names, ignoring ASCII case, as
+# one of parent, child, related or satisfies. Returns 1, printing nothing,
+# unless the WHOLE value is one of them. Callers show and send only the name
+# printed here, or their own spelling of it, never <text> itself.
+_azdo_link_type() {
+  # Lowercase via tr, not ${var,,}: bash 3.2 (stock macOS) has no case
+  # expansion, and a "bad substitution" there exits 1, which reads as DECLINED.
+  # Under LC_ALL=C, because in a UTF-8 locale macOS tr stops at a malformed byte
+  # after printing what came before it, so "child<0xFF>..." would read as child.
+  # The '.' keeps a trailing newline, which $(...) would otherwise drop.
+  case "$(printf '%s.' "${1-}" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+    parent.)    echo parent ;;
+    child.)     echo child ;;
+    related.)   echo related ;;
+    satisfies.) echo satisfies ;;
+    *) return 1 ;;
+  esac
+}
+
 # _adapter_link_items — create a relationship between two work items
 # Usage: _adapter_link_items <from_id> <to_id> <link_type>
 # Link types (matched ignoring case): Parent, Child, Related. Satisfies is
@@ -995,11 +1015,17 @@ _adapter_link_items() {
   # url), so both are plain integers or the call is refused before any request.
   _require_numeric_id "${1-}" "link_items (from_id)" || return 2
   _require_numeric_id "${2-}" "link_items (to_id)" || return 2
-  _check_config || return 2
+  # A missing type is FAILED: "$3" unset would end the shell with exit 1, which
+  # reads as DECLINED.
+  if [ $# -lt 3 ]; then
+    echo "  ERROR: link_items requires <from_id> <to_id> <link_type>" >&2
+    return 2
+  fi
 
   local from_id="$1"
   local to_id="$2"
-  local link_type="$3"
+  local link_type
+  link_type="$(_azdo_link_type "$3")" || link_type=""
 
   # Map port link types to AzDO relation types. The relation is written on
   # from_id and its rel says what to_id is to from_id, so Parent (from is the
@@ -1007,8 +1033,7 @@ _adapter_link_items() {
   # ("Parent" there). Azure DevOps keeps the other end itself, so Child(a,b) is
   # the same link as Parent(b,a), and the pre-read below finds it either way.
   local rel_type
-  # Lowercase via tr, not ${var,,}: bash 3.2 has no case expansion (AB#989).
-  case "$(printf '%s' "$link_type" | tr '[:upper:]' '[:lower:]')" in
+  case "$link_type" in
     parent)
       rel_type="System.LinkTypes.Hierarchy-Forward"
       ;;
@@ -1025,10 +1050,11 @@ _adapter_link_items() {
       return 2
       ;;
     *)
-      echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$link_type")")" >&2
+      echo "Error: Unsupported link type: $(_azdo_quoted "$(_azdo_shown "$3")")" >&2
       return 2
       ;;
   esac
+  _check_config || return 2
 
   # DRY-RUN: if no credentials available, log intended link and return
   _resolve_auth
@@ -1931,9 +1957,8 @@ _adapter_unlink_items() (
   local from_id to_id link_type rel_type
   from_id="$(_azdo_canon_id "$1")"
   to_id="$(_azdo_canon_id "$2")"
-  # Lowercase via tr, not ${var,,}: bash 3.2 (stock macOS) has no case
-  # expansion, and a "bad substitution" there exits 1, which reads as DECLINED.
-  case "$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')" in
+  link_type="$(_azdo_link_type "$3")" || link_type=""
+  case "$link_type" in
     parent)  link_type=Parent;  rel_type="System.LinkTypes.Hierarchy-Forward" ;;
     related) link_type=Related; rel_type="System.LinkTypes.Related" ;;
     *)
