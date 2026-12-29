@@ -2887,3 +2887,153 @@ roadmap_of() {
   [[ "$stderr" == *"names no Story state lists"* ]] || return 1
   no_snapshot
 }
+
+# @verifies REQ-856: work outside the Epics appears beside the roadmap (the open and in-progress counts follow the profile's state names).
+@test "REQ-856: Story state names holding spaces, and lists that repeat the single state or are empty, reach the page's counts" {
+  local epic s
+  jq '.states.storyReady = "Ready"
+      | .states.storyOpen = ["Ready", "Not started yet"]
+      | .states.storyActive = ["In Review", "InDevelopment", "In Review"]
+      | .states.storyRemoved = ["Will not do"]' "$PROFILE" >"${T}/profile.json"
+  export BOARD_PROFILE="${T}/profile.json"
+  epic="$(port create_item "$WIT_EPIC" "Make widgets" --field "State=Ready")"
+  add_board_states "Not started yet" "In Review" "Will not do"
+  parentless Ready "Not started yet" InDevelopment "In Review" "$DEPLOYED" "Will not do"
+  for s in "In Review" "$DEPLOYED" "Will not do"; do
+    port create_item "$WIT_STORY" "under the epic: $s" --field "State=$s" --parent "$epic" >/dev/null
+  done
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Each name once and whole, never split at its spaces.
+  jq -e '.open_states == ["Not started yet", "Ready"] and .in_progress_states == ["In Review", "InDevelopment"]
+         and .closed_states == ["Closed", "Done", "Will not do"]' "$SNAP"
+  roadmap_of "$epic"
+  render --strict "$SNAP" "${T}/roadmap.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [[ "$(outside_row)" == *">1 of 5 stories done &middot; 2 open &middot; 2 in progress &middot; 1 delivered &middot; 1 closed without delivery</text>"* ]] || return 1
+  grep -qF ">1 of 2 stories done &middot; #${epic}<" "$PAGE"
+  grep -qF 'id="closed-note">1 Story under the Epics and Features was closed without delivery' "$PAGE"
+  # The same board with all three lists empty: only the single states are left.
+  jq '.states.storyOpen = [] | .states.storyActive = [] | .states.storyRemoved = []' "${T}/profile.json" >"${T}/empty.json"
+  export BOARD_PROFILE="${T}/empty.json"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '.open_states == ["Ready"] and .in_progress_states == ["InDevelopment"] and .closed_states == ["Closed", "Done"]' "$SNAP"
+  render --strict "$SNAP" "${T}/roadmap.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  [[ "$(outside_row)" == *">1 of 3 stories done &middot; 1 open &middot; 1 in progress &middot; 1 delivered &middot; 3 in a state the process profile does not name (not counted)</text>"* ]] || return 1
+  # In the Epic's bar an unnamed state is outstanding, never done or left out.
+  grep -qF ">1 of 3 stories done &middot; #${epic}<" "$PAGE"
+}
+
+@test "AB860: a snapshot without closed_states, or from before the state lists, still counts the bars sensibly" {
+  local facts='.epics = [.epics[0] | .features = [] | .stories = {"Deployed": 1, "Closed": 1, "Resolved": 1, "New": 1}]
+               | .features_without_epic = []'
+  plain_narrative
+  jq '.roadmap.now = [{epic: 10, label: "The epic", text: "Underway."}]' "${T}/narrative.json" >"${T}/roadmap.json"
+  # Collected before closed_states: a done state that no list holds is closed
+  # without delivery for a Story, out of the bar and noted, never delivered.
+  snap_with "${facts}"' | del(.closed_states) | .in_progress_states = ["InDevelopment"]
+    | .parented_stories = [["Deployed", "Closed", "Resolved", "New"][] | {id: 90, state: ., changed: $w, epic: 10, feature: null}]
+    | .outside_stories = [["Deployed", "Closed", "Resolved", "New"][] | {id: 91, state: ., changed: $w, kind: "fix"}]'
+  render --strict "${T}/edge.json" "${T}/roadmap.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF '>1 of 2 stories done &middot; AB#10<' "$PAGE"
+  grep -qF 'id="closed-note">2 Stories under the Epics and Features were closed without delivery' "$PAGE"
+  [[ "$(outside_row)" == *">1 of 2 stories done &middot; 1 open &middot; 0 in progress &middot; 1 delivered &middot; 2 closed without delivery</text>"* ]] || return 1
+  # From before any Story state list: the bar is filled by done_states, as then.
+  snap_with "${facts}"' | del(.closed_states, .delivered_states, .in_progress_states, .open_states, .outside_stories, .parented_stories)'
+  render --strict "${T}/edge.json" "${T}/roadmap.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF '>3 of 4 stories done &middot; AB#10<' "$PAGE"
+  run grep -c 'closed-note' "$PAGE"
+  [ "$output" = "0" ]
+}
+
+# component_board — a board that stamps the component "widget" on what it creates.
+component_board() {
+  local comp_id
+  comp_id="$(port create_item "$WIT_COMPONENT" "widget")" || return 1
+  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=widget\nAZDO_COMPONENT_ID=%s\n' "$comp_id" >"${R}/board.env"
+}
+
+# story <parent-id-or-empty> <state> [field=value] — one Story.
+story() {
+  port create_item "$WIT_STORY" "fix: ${2:-no state}" --field "State=$2" \
+    ${3:+--field "$3"} ${1:+--parent "$1"} >/dev/null
+}
+
+@test "AB860: on one mixed board the Epic's bar, its delivery share and the closed note agree" {
+  local epic feat released s
+  released="$(jq -r '.states.storyReleased' "$PROFILE")"
+  component_board
+  add_board_states Resolved Closed Removed Parked
+  epic="$(port create_item "$WIT_EPIC" "Make widgets" --field "State=New")"
+  feat="$(port create_item "$WIT_FEATURE" "Widget core" --field "State=New" --parent "$epic")"
+  for s in "$DEPLOYED" Removed Resolved; do story "$epic" "$s"; done
+  for s in "$released" "$READY" "$(jq -r '.states.storyInProgress' "$PROFILE")" Closed Parked ""; do story "$feat" "$s"; done
+  for s in "$DEPLOYED" Removed; do story "$epic" "$s" "${FIELD}=other"; done
+  story "$feat" "$READY" "${FIELD}=other"
+  story "" "$DEPLOYED"
+  story "" Removed
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '(.parented_stories | length) == 9 and (.outside_stories | length) == 2' "$SNAP"
+  roadmap_of "$epic" "$feat"
+  render --strict "$SNAP" "${T}/roadmap.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  # Nine of our Stories sit under the Epic: seven in the bar, two closed.
+  grep -qF ">2 of 7 stories done &middot; #${epic}<" "$PAGE"
+  grep -qF ">1 of 5 stories done &middot; #${feat}<" "$PAGE"
+  # The note counts those two once, the Feature's own bar notwithstanding, and
+  # not the closed Story outside the Epics, which the outside row counts.
+  grep -qF 'id="closed-note">2 Stories under the Epics and Features were closed without delivery' "$PAGE"
+  [[ "$(outside_row)" == *">1 of 1 stories done &middot; 0 open &middot; 0 in progress &middot; 1 delivered &middot; 1 closed without delivery</text>"* ]] || return 1
+  # The share is the bar's delivered count, and the shares add up to all three.
+  run share_values
+  echo "shares: $output"
+  [ "$output" = "$(printf 'epic 2 67\noutside 1 33')" ]
+}
+
+@test "AB860: an Epic whose Stories are all closed, all in an unnamed state or all another component's never reads as delivered" {
+  local closed parked theirs feat
+  component_board
+  add_board_states Closed Removed Parked
+  closed="$(port create_item "$WIT_EPIC" "All cut" --field "State=New")"
+  feat="$(port create_item "$WIT_FEATURE" "Cut too" --field "State=New" --parent "$closed")"
+  parked="$(port create_item "$WIT_EPIC" "All parked" --field "State=New")"
+  theirs="$(port create_item "$WIT_EPIC" "All theirs" --field "State=New")"
+  story "$closed" Closed
+  story "$feat" Removed
+  story "$parked" Parked
+  story "$parked" Parked
+  story "$theirs" "$DEPLOYED" "${FIELD}=other"
+  story "$theirs" Removed "${FIELD}=other"
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  plain_narrative
+  # In the Shipped lane, where an item with no Story to count reads "complete".
+  jq --argjson a "$closed" --argjson b "$parked" --argjson c "$theirs" \
+    '.roadmap.shipped = [{epic: $a, label: "Cut", text: "."}, {epic: $b, label: "Parked", text: "."},
+                         {epic: $c, label: "Theirs", text: "."}]' "${T}/narrative.json" >"${T}/roadmap.json"
+  render --strict "$SNAP" "${T}/roadmap.json" "$PAGE"
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  grep -qF ">every story closed undelivered &middot; #${closed}<" "$PAGE"
+  grep -qF ">0 of 2 stories done &middot; #${parked}<" "$PAGE"
+  # Another component's Stories give this Epic no figure and no closed Story.
+  run grep -cE "(stories done|undelivered) &middot; #${theirs}<" "$PAGE"
+  [ "$output" = "0" ]
+  grep -qF 'id="closed-note">2 Stories under the Epics and Features were closed without delivery' "$PAGE"
+  run grep -c 'data-share=' "$PAGE"
+  [ "$output" = "0" ]
+}

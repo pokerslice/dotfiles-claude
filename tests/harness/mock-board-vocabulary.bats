@@ -529,6 +529,6 @@ SH
   done
   jq -e '.items["7"] and .items["12"] and .items["30"]' "$MOCK_BOARD_STATE"
   jq -e --slurpfile p "$PROFILE" '
-    ([$p[0].workItemTypes[]] - .board.itemTypes) == [] and ([$p[0].states[]] - .board.states) == []' "$MOCK_BOARD_STATE"
+    ([$p[0].workItemTypes[]] - .board.itemTypes) == [] and ([$p[0].states[] | strings] - .board.states) == []' "$MOCK_BOARD_STATE"
   [ ! -e "${MOCK_BOARD_STATE}.lock" ]
 }

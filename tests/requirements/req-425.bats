@@ -476,3 +476,45 @@ load_lists() {
   [ "$status" -ne 0 ]
   [[ "$output" == *'"Resolved" is named as more than one kind: states.storyActive (in progress), states.storyReleased (delivered)'* ]] || return 1
 }
+
+@test "REQ-425: the Story state lists change no claim: ready, claim and stale-claim use the single states only" {
+  cd "$REPO_ROOT" || exit 1
+  local t="$BATS_TEST_TMPDIR" ready other prog active tag
+  jq '.states.storyReady = "Ready" | .states.storyOpen = ["Triaged"] | .states.storyActive = ["In Review"]' \
+    scripts/boards/default-process.json >"${t}/profile.json"
+  printf 'BOARD_PLATFORM=mock\n' >"${t}/board.env"
+  export BOARD_PLATFORM=mock BOARD_CONFIG="${t}/board.env" BOARD_PROFILE="${t}/profile.json" \
+         MOCK_BOARD_STATE="${t}/mock.json" RUNNER_ID=runner-1
+  local port=scripts/boards/port.sh story
+  story="$(jq -r '.workItemTypes.story' "$BOARD_PROFILE")"
+  tag="$(jq -r '.readyTag' "$BOARD_PROFILE")"
+  # The lists are loaded, so the answers below are not for want of them.
+  load_lists "$BASH" "$BOARD_PROFILE"
+  [ "${lines[1]}" = '["Ready","Triaged"]' ]
+  [ "${lines[2]}" = '["In Review","InDevelopment"]' ]
+  ready="$(bash "$port" create_item "$story" "ready" --field "State=Ready")"
+  jq '.board.states += ["Triaged", "In Review"]' "$MOCK_BOARD_STATE" >"${t}/b" && mv "${t}/b" "$MOCK_BOARD_STATE"
+  other="$(bash "$port" create_item "$story" "listed open" --field "State=Triaged")"
+  prog="$(bash "$port" create_item "$story" "claimed" --field "State=InDevelopment")"
+  active="$(bash "$port" create_item "$story" "listed active" --field "State=In Review")"
+  # Every Story carries the readiness marker and was last changed long ago.
+  jq --arg tag "$tag" '.items[] |= (.tags = [$tag] | .changed = "2020-01-01T00:00:00Z")' \
+    "$MOCK_BOARD_STATE" >"${t}/b" && mv "${t}/b" "$MOCK_BOARD_STATE"
+  output="$(bash "$port" query_ready 2>/dev/null)"
+  echo "ready: $output"
+  [ "$output" = "$ready" ]
+  output="$(bash "$port" query_stale_claims 60 2>/dev/null)"
+  echo "stale: $output"
+  [ "$output" = "$prog" ]
+  [ "$output" != "$active" ]
+  run bash "$port" claim_item "$other" runner-1
+  [ "$status" -eq 1 ]
+  run bash "$port" claim_item "$ready" runner-1
+  echo "claim: $output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r --arg id "$ready" '.items[$id].state' "$MOCK_BOARD_STATE")" = "InDevelopment" ]
+  # No adapter reads the lists at all (mock.sh is the one exercised above).
+  run grep -lE 'STATES_STORY_(OPEN|ACTIVE|REMOVED)' scripts/boards/azuredevops.sh scripts/boards/github.sh \
+    scripts/boards/mock.sh
+  [ -z "$output" ]
+}
