@@ -230,7 +230,7 @@ in `home/hooks/`). Limits of what ships:
   fetched `main`, and refuse a push to `main`. Git runs them on the ref update,
   not on the command text, so the evaluation, variable, quoting, continuation
   and other-subcommand shapes in the item above do not get past them
-  (`tests/harness/git-hooks-main.bats`). `main` is written in the hooks, so
+  (`tests/requirements/req-480-git-hooks.bats`). `main` is written in the hooks, so
   rewriting `origin/HEAD` does not redirect them. They are not shipped to other
   projects. **Residual:** they fail open when git does not run them or cannot
   show them the move: `git -c core.hooksPath=…` or a changed `core.hooksPath`,

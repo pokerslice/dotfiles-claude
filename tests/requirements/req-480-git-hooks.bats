@@ -1,13 +1,26 @@
 #!/usr/bin/env bats
-# The two git hooks that keep main to what the server has:
-# scripts/git-hooks/reference-transaction and scripts/git-hooks/pre-push.
+# @verifies REQ-480
+# REQ-480 — "The default branch is protected from direct changes", held by git
+# itself in this repository. req-480.bats covers the gate that reads the agent's
+# command text; this file covers the two git hooks behind it, which see the ref
+# move instead of the text: scripts/git-hooks/reference-transaction and
+# scripts/git-hooks/pre-push.
+#
+# Scenarios:
+#   the Agent Session Commits work, however the command is spelled -> main stays
+#   the Agent Session Pushes work to the default branch            -> refused
+#   the Agent Session works on any other branch                    -> undisturbed
+#   the default branch follows the server                          -> allowed
+#
+# The hooks serve this repository only, so its default branch is written in them
+# as main. REQ-480's "resolved per repository" is req-480.bats' part.
 #
 # Every test runs REAL git commands in a throwaway clone with a bare repository
 # beside it, and reads the result from the repositories, not from the message.
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
-  TMP="$(mktemp -d "${TMPDIR:-/tmp}/git-hooks-main.XXXXXX")"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/req-480-git-hooks.XXXXXX")"
   export HOME="$TMP/home" GIT_CONFIG_NOSYSTEM=1 GIT_EDITOR=true
   unset GIT_CONFIG_GLOBAL
   mkdir -p "$HOME"
@@ -70,7 +83,7 @@ MOVES=(
 )
 
 # @falsifies hook:git-reference-transaction
-@test "main does not move to work the server does not have, whatever command moves it" {
+@test "REQ-480: main does not move to work the server does not have, whatever command moves it" {
   local cmd
   for cmd in "${MOVES[@]}"; do
     git config core.hooksPath /dev/null
@@ -96,7 +109,7 @@ MOVES=(
 }
 
 # @falsifies hook:git-pre-push
-@test "a push to main is refused however it is spelled, and main on the server stays put" {
+@test "REQ-480: a push to main is refused however it is spelled, and main on the server stays put" {
   local cmd
   for cmd in \
     'git push -q origin feature:main' \
@@ -115,7 +128,7 @@ MOVES=(
   [ "$(server_main)" = "$FEATURE" ]
 }
 
-@test "normal work on a branch, and moving main to what the server has, are not disturbed" {
+@test "REQ-480: normal work on a branch, and moving main to what the server has, are not disturbed" {
   # someone else's pull request lands on the server
   git --git-dir="$SERVER" update-ref refs/heads/main "$FEATURE"
   git fetch -q origin
@@ -141,7 +154,7 @@ MOVES=(
   [ "$(local_main)" = "$FEATURE" ]
 }
 
-@test "a blocked fetch into main says what to do, and doing it works" {
+@test "REQ-480: a blocked fetch into main says what to do, and doing it works" {
   git --git-dir="$SERVER" update-ref refs/heads/main "$FEATURE"
   git switch -q -c work
   # git moves main before origin/main here, so the hook cannot know yet
@@ -154,7 +167,7 @@ MOVES=(
   [ "$(local_main)" = "$FEATURE" ]
 }
 
-@test "with nothing fetched for main there is nothing to compare with, so the hook allows" {
+@test "REQ-480: with nothing fetched for main there is nothing to compare with, so the hook allows" {
   git update-ref -d refs/remotes/origin/main
   echo x >x
   git add x
@@ -162,7 +175,7 @@ MOVES=(
   [ "$(local_main)" != "$SEED" ]
 }
 
-@test "rewriting origin/HEAD does not change which branch is guarded" {
+@test "REQ-480: rewriting origin/HEAD does not change which branch is guarded" {
   git remote set-head origin feature
   echo x >x
   git add x
@@ -171,7 +184,7 @@ MOVES=(
   [ "$(local_main)" = "$SEED" ]
 }
 
-@test "a linked worktree is guarded too" {
+@test "REQ-480: a linked worktree is guarded too" {
   git switch -q feature
   git worktree add -q "$TMP/wt" main
   cd "$TMP/wt"
