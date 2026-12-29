@@ -273,7 +273,9 @@ _br_clear_inherited() {
 #
 #   profile           a JSON object of what the bridge needs from the
 #                     configuration: the story type, the effective and the
-#                     profile readiness markers, BOARD_DRY_RUN as resolved,
+#                     profile readiness markers, `dry` (0 when the resolved
+#                     BOARD_DRY_RUN is empty or exactly 0, else 1; judged here,
+#                     because the caller's $(...) strips trailing newlines),
 #                     the board's platform and GitHub coordinates, and `where`,
 #                     the coordinates that say which board it is: org/project,
 #                     [GH_HOST/]owner/repo, or the mock's state file.
@@ -296,14 +298,15 @@ _br_board() {
     source "${FEEDBACK_HARNESS_ROOT}/scripts/boards/port.sh"
     case "${1:-}" in
       profile)
-        local where=""
+        local where="" dry=1
+        case "${BOARD_DRY_RUN:-}" in ''|0) dry=0 ;; esac
         case "${BOARD_PLATFORM:-}" in
           azuredevops) where="${AZDO_ORG:-}/${AZDO_PROJECT:-}" ;;
           github)      where="${GH_HOST:+${GH_HOST}/}${GITHUB_OWNER:-}/${GITHUB_REPO:-}" ;;
           mock)        where="${MOCK_BOARD_STATE:-}" ;;
         esac
         _fb_jq -nc --arg wit "${WIT_STORY:-}" --arg ready "${AZDO_READY_TAG:-${READY_TAG:-}}" \
-          --arg profile_ready "${READY_TAG:-}" --arg dry "${BOARD_DRY_RUN:-}" \
+          --arg profile_ready "${READY_TAG:-}" --arg dry "$dry" \
           --arg platform "${BOARD_PLATFORM:-}" --arg owner "${GITHUB_OWNER:-}" --arg repo "${GITHUB_REPO:-}" \
           --arg where "$where" \
           '{wit: $wit, ready: $ready, profile_ready: $profile_ready, dry: $dry,
@@ -729,8 +732,8 @@ main() {
   for m in "${_BR_MARKERS[@]:2}"; do shell_markers="${shell_markers}, calling shell '$(_fb_flatten "$m")'"; done
   if _br_tags_ready "${_BR_MARKERS[@]}"; then echo "ERROR: refused: the intake tag would make an item ready, or the readiness marker cannot be checked (effective '$(_fb_flatten "$ready")', profile '$(_fb_flatten "$profile_ready")'${shell_markers}): a marker must be a non-empty [A-Za-z0-9_.-] name that neither contains nor is contained in '${_BR_TAGS}', compared case-insensitively; nothing was imported." >&2; return 3; fi  # falsify:ready-tag
   if [ "$platform" = "github" ] && [ "$(_br_lower "${gh_owner}/${gh_repo}")" = "$(_br_lower "$repo")" ]; then echo "ERROR: refused: the board is the GitHub repository github.com/${repo}, which is the public intake itself; the bridge would file its items on the intake. Nothing was imported." >&2; return 3; fi  # falsify:intake-board
-  local dry_run=0
-  case "$dry" in ''|0) ;; *) dry_run=1 ;; esac
+  local dry_run=1
+  [ "$dry" != "0" ] || dry_run=0
 
   # 3. What is already on the board. A read that failed, or that the adapter
   # answered in its no-write mode, is not an answer: fail closed.

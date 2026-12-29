@@ -911,8 +911,10 @@ auth_run() {
   MOCK_BOARD_STATE="${HROOT}/board-state.json"
   issue 7 "The drain skipped my item" "It said blocked but gave no reason."
   cp "${HROOT}/board.env" "${T}/live.env"
-  # file value (- : the key is absent) | inherited value
-  for c in "1|0" "1|" "1|1" "-|1" "0|1" "-|yes" "-|false" "-|00"; do
+  # file value (- : the key is absent) | inherited value. A zero with a trailing
+  # newline and a lone newline are values other than 0, so dry runs too.
+  for c in "1|0" "1|" "1|1" "-|1" "0|1" "-|yes" "-|false" "-|00" \
+           $'1|0\n' $'1|\n' $'-|0\n' $'-|\n'; do
     file="${c%%|*}" shell="${c#*|}"
     cp "${T}/live.env" "${HROOT}/board.env"
     [ "$file" = "-" ] || printf 'BOARD_DRY_RUN=%s\n' "$file" >>"${HROOT}/board.env"
