@@ -76,6 +76,17 @@ snapshot() {
   run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   grep -qF "dry run — nothing was changed." <<<"$output"
+  # the report describes the changes an install would make
+  local change
+  for change in "create the release store $CLAUDE_HARNESS_STORE" \
+                "into $CLAUDE_HARNESS_STORE/releases/$REL" \
+                "point $CLAUDE_HARNESS_STORE/current at releases/$REL" \
+                "write $FAKE_HOME/.claude/settings.json" \
+                "link $FAKE_HOME/.claude/hooks → $CLAUDE_HARNESS_STORE/current/home/hooks" \
+                "link $FAKE_HOME/.claude/CLAUDE.md → $CLAUDE_HARNESS_STORE/current/home/CLAUDE.md"; do
+    grep -F "  →   " <<<"$output" | grep -qF "$change" || { echo "not reported: $change: $output" >&2; return 1; }
+  done
+  [ ! -e "$CLAUDE_HARNESS_STORE" ]
   [ ! -e "$FAKE_HOME/.claude" ]
 
   after_repo="$(cd "$SCRATCH_REPO" && git status --porcelain=v1 --ignored=matching --untracked-files=normal | sort)"

@@ -27,14 +27,35 @@ config names, printed — and is reachable from `origin`'s default branch). The
 tag and the default branch are fetched into a fresh, throwaway bare repository
 (no clone config, hooks, commit-graph or on-demand fetching; the operator's own
 global git config supplies credentials) in a private work directory inside the
-store — for `--check` and every dry run too, never `$TMPDIR` or anywhere else
-an agent can write (a dry run before any store exists does not ask origin, and
-says so) — and the reachability, the tree and
-every file are read from there, never from the clone's object store (a clone
-with a replace ref, a grafts file or a promisor remote is refused outright).
+store, and the reachability, the tree and every file are read from there, never
+from the clone's object store (a clone with a replace ref, a grafts file or a
+promisor remote is refused outright, and so is one that cannot be asked).
 The tree is exported as stored (no filter or attribute applies), sealed
-read-only, and `~/.claude` is pointed at a release store outside every
-checkout and outside `~/.claude`:
+read-only, and `~/.claude` is pointed at a release store outside `~/.claude`,
+outside the clone `install.sh` runs from and outside every other checkout that
+does not ignore it (`store_resolve`). The release's own copy of `install.sh` runs
+from no clone, whatever checkout lies around the store (`runs_from_release`): it
+judges the store as a clone's copy does, refuses one inside any clone of the
+harness, and refuses `--release` and `--check-workspace`, which need a clone. Run
+without `CLAUDE_HARNESS_STORE` it works on the store it lies in, not on the
+default one, and under the same refusals (`own_store`).
+
+Every run that reads or writes the store, `--check` and every dry run included,
+makes all its temp files in that work directory, never in the `$TMPDIR` it was
+started with or anywhere else an agent can write: `run_work` in `install.sh`
+makes the directory before the mode starts and points `TMPDIR` into it for every
+child process. (The rendered settings are staged in `~/.claude`, beside the file
+they replace, for the rename.) `TMPDIR` does not bind bash 3.2's own
+here-strings and here-documents, which go to `/var/tmp` or `/tmp`: `install.sh`
+holds none (a test in `tests/requirements/req-1029.bats`), and under a `bash`
+older than 5 it does not run the release's governance resolver, which holds some,
+and judges the installed skills at the top rung (`skills_resolve_severity`). A run
+that cannot have a work directory is refused; only a rollout creates the store.
+One run goes without: `--dry-run --release` before any store exists. It names what
+the first rollout would do, says that it did not ask origin or judge the release,
+and makes no file at all (`rehearse_first_rollout`).
+
+The store:
 
 ```
 ~/.claude-harness/                 # the store ($CLAUDE_HARNESS_STORE overrides)
@@ -47,7 +68,8 @@ checkout and outside `~/.claude`:
 ├── previous -> releases/<tag>     # what --rollback puts back
 ├── .lock/                         # held by the one run changing the store
 ├── .install-work.*/               # a run's work directory (mode 700), removed
-│                                  # when it ends, swept by the next locked run
+│                                  # when it ends; a killed run's is swept by
+│                                  # the next locked run, a live run's is not
 └── .switch                        # journal of a switch in progress
 ~/.claude/{CLAUDE.md,agents,hooks,boards,templates,skills/*,forge/*}
                                    # links through ~/.claude-harness/current/…
@@ -56,8 +78,9 @@ checkout and outside `~/.claude`:
 Every finding about the release and the machine is made before the commit
 point (the preflight, which also renders the settings), a projected artifact
 the release does not hold included: a rollout, rollback or repair is refused on
-it, and so is its dry run (one before any store exists has fetched nothing, and
-says it did not judge that). The way out is a release that holds the artifact,
+it, and so is its dry run (but for the one before any store exists, which has
+fetched nothing and says it did not judge that). The way out is a release that
+holds the artifact,
 or a clone whose `install.sh` has the store modes and whose map fits the
 release — never an `install.sh` from before the release store, which links
 `~/.claude` into the clone it runs from. The commit point is
@@ -69,7 +92,12 @@ links in `~/.claude` as they were recorded before the commit point: nothing of
 the old release is judged or run for that, and a link that cannot be put back
 is named and fails the run. Two kinds stay as the switch left them: what the
 old release projects itself stays on the store, and a link into a workspace is
-not made again. A first rollout has no release to put back: the new one stays
+not made again, wherever its text starts, whether or not it resolves today, and
+also when it only passes through one, or cannot be followed (a workspace is told
+by its `.git` entry, so a link into one that has since been removed is not
+recognised). The path of the store itself does not count as one, though its
+spelling may pass a symlink that lies in a checkout (`link_leads_to`).
+A first rollout has no release to put back: the new one stays
 in effect (nothing dangles), the run fails, and a plain run finishes it. A run killed outright leaves `.switch`,
 which the next run finishes or drops, and a release copy it had moved aside to
 replace is put back. Secrets seeding and the MCP registration come
@@ -85,11 +113,19 @@ from every clone; a rollback, a repair and a re-rollout of the same tag
 require the same. `install.sh` executes nothing from a store copy that failed
 that verification or was not verified in the run: `--check` takes the top
 governance rung instead of asking the copy's own resolver, and undoing a switch
-asks it nothing. No origin URL is printed with its
-user-info. What describes a clone (its `core.hooksPath`,
-runtime leftovers in its tree) is `install.sh --check-workspace`'s. No flag,
+asks it nothing. An origin URL, and git's words about it, are printed without
+user-info and as printable ASCII (`origin_show`, `origin_err`); names from a
+release's tree are escaped in `install.sh`'s own messages (`show_text`,
+`skills_show`). What describes a clone (its `core.hooksPath`, runtime leftovers in its tree) is `install.sh --check-workspace`'s, which needs
+no store and creates no file, and runs no filter whatever the git config says: it
+asks git only for untracked and ignored files (`collect_runtime_entries`), never
+for a comparison of tracked ones. An agent session runs `--check` from the release
+in effect's own sealed copy, outside its sandbox, and `--check-workspace` from the
+harness clone, inside it: a clone's `install.sh` is a file agents write (a rule in
+the skills, not a check). No flag,
 environment variable or setting puts a workspace into effect, `--check` fails
-on any installed artifact that resolves into a git checkout, and the edit gate
+on any installed artifact that resolves outside the store into a git checkout,
+and the edit gate
 and the rendered settings refuse every edit into the store. A change is
 exercised by running its tests from its workspace, and reaches sessions only
 by being released and rolled out.
@@ -100,9 +136,8 @@ they fail closed — a governed merge is refused — until AB#1041 teaches them 
 release layout. `--check` callers no longer get the clone checks
 (`--check-workspace` has them), the origin a release is verified against is
 whatever URL the clone's config names at rollout (no pinned origin or signed
-tag yet), and
-the installer that runs is the invoking clone's, not the verified release's
-own (all AB#1056).
+tag yet: AB#1072), and the installer that runs is the invoking clone's, not the
+verified release's own (AB#1073).
 
 ## The loop
 

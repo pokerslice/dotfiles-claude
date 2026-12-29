@@ -78,7 +78,9 @@ setup_file() {
   cut_section "$SAL_HEADER" "$SAL_END" "${BATS_FILE_TMPDIR}/sal-seam.sh"
   # drive.sh INSTALL MODE FUNCTION... -- source INSTALL the way `install.sh`
   # (MODE apply) or `install.sh --check` (MODE check) runs, call each FUNCTION,
-  # then print the run's verdict: fail=1 is what makes install.sh exit 1.
+  # then print the run's verdict: fail=1 is what makes install.sh exit 1. RUN_WORK
+  # stands in for the work directory main makes in the release store before any
+  # of them runs (AB#1056): the allowlist snapshot is made there and nowhere else.
   cat >"${BATS_FILE_TMPDIR}/drive.sh" <<'EOF'
 inst="$1" mode="$2"
 shift 2
@@ -86,6 +88,8 @@ fns=("$@")
 if [ "$mode" = check ]; then set -- --check; else set --; fi
 # shellcheck source=/dev/null
 . "$inst"
+RUN_WORK="${DRIVE_WORK-$BATS_TEST_TMPDIR/run-work}"
+[ -z "$RUN_WORK" ] || mkdir -p "$RUN_WORK"
 for fn in "${fns[@]}"; do "$fn"; done
 echo "verdict: fail=$fail"
 EOF
@@ -649,7 +653,21 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   mkdir -p "$BATS_TEST_TMPDIR/tmp"
   TMPDIR="$BATS_TEST_TMPDIR/tmp" check_skills
   verdict 0 || { echo "$output" >&2; return 1; }
-  [ -z "$(find "$BATS_TEST_TMPDIR/tmp" -mindepth 1 -print)" ] || { ls -la "$BATS_TEST_TMPDIR/tmp" >&2; return 1; }
+  [ -z "$(find "$BATS_TEST_TMPDIR/tmp" "$BATS_TEST_TMPDIR/run-work" -mindepth 1 -print)" ] \
+    || { ls -la "$BATS_TEST_TMPDIR/tmp" "$BATS_TEST_TMPDIR/run-work" >&2; return 1; }
+}
+
+@test "AB664 a run with no work directory in the store reads the allowlist as empty and says why, with no snapshot in TMPDIR" {
+  clean
+  set_allow '["team-skill"]'
+  skill_dir "$SKILLS/team-skill"
+  # control: with a work directory the list admits it
+  check_skills
+  verdict 0 || { echo "$output" >&2; return 1; }
+  DRIVE_WORK='' check_skills
+  verdict 1 && has_fail "$FX_REPO/$ALLOW_REL could not be snapshotted (the run has no work directory in the release store)" \
+    && has_fail "$(unlisted_line team-skill)" \
+    || { echo "$output" >&2; return 1; }
 }
 
 @test "AB664 a long planted name is cut before it is quoted, so what is shown is one complete quoted word" {

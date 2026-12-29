@@ -113,9 +113,21 @@ setup_file() {
 setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
 
 @test "install.sh --dry-run changes nothing" {
+  # with no store yet it reports what the rollout would do, and says what it
+  # did not judge (AB#1056)
+  run bash "$WS/scripts/install.sh" --dry-run --no-mcp --release "$REL"
+  [ "$status" -eq 0 ]
+  # (the store is named with repeated slashes collapsed: match its last part)
+  [[ "$output" == *"note: no release store exists yet ("*"/.claude-harness), so this dry run did not ask origin"* ]]
+  [[ "$output" == *"  →   create the release store "*"/.claude-harness"* ]]
+  [ ! -e "$CLAUDE_HARNESS_STORE" ]
+  [ ! -e "$FAKE_HOME/.claude" ]
+  # with one (an empty one: no release in effect) it runs, and makes nothing
+  mkdir -m 755 "$CLAUDE_HARNESS_STORE"
   run bash "$WS/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
+  [ -z "$(ls -A "$CLAUDE_HARNESS_STORE")" ]
 }
 
 @test "install.sh projects home/ into a real ~/.claude directory" {
@@ -239,6 +251,11 @@ setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
   # Dry-run must not read secrets or touch the MCP registry. Previously it
   # sourced secrets.env before checking the mode, so a config file became an
   # execution sink on a supposedly read-only run.
+  # With no store, and with one (AB#1056).
+  run bash "$WS/scripts/install.sh" --dry-run --release "$REL"
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_HOME/.claude" ]
+  mkdir -m 755 "$CLAUDE_HARNESS_STORE"
   run bash "$WS/scripts/install.sh" --dry-run --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
@@ -1448,6 +1465,12 @@ assert_hooks_dir_refused() {
   local real
   real="$(perl -e 'print((getpwuid($<))[7])')"
   run env HOME="$real" bash -c "source '${BATS_TEST_DIRNAME}/../lib/fixture-repo.bash'; fixture_installer_env"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"HOME is not a fake home"* ]]
+  # nor when perl, which it once asked, is not on PATH (AB#1056, R27)
+  mkdir -p "$FAKE_HOME/only-id"
+  ln -s "$(command -v id)" "$FAKE_HOME/only-id/id"
+  run env HOME="$real" PATH="$FAKE_HOME/only-id" "$BASH" -c "source '${BATS_TEST_DIRNAME}/../lib/fixture-repo.bash'; fixture_installer_env"
   [ "$status" -ne 0 ]
   [[ "$output" == *"HOME is not a fake home"* ]]
 }
