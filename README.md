@@ -3,9 +3,11 @@
 Personal Claude Code configuration — agents, the `/drain` loop, and global standards.
 
 This repo is the **source** tree; `~/.claude` is the **runtime** tree. `scripts/install.sh`
-projects the authored config under `home/` into a real `~/.claude` directory via symlinks.
-Runtime state (sessions, history, telemetry, caches) lives only in `~/.claude` and never
-enters git.
+rolls a published **release** (a tag on `origin`'s default branch) out into a release store
+outside every clone (`~/.claude-harness`) and projects it into a real `~/.claude` directory
+via symlinks through `~/.claude-harness/current`. A clone is never the harness in effect:
+its branch, uncommitted edits or removal change nothing sessions run. Runtime state
+(sessions, history, telemetry, caches) lives only in `~/.claude` and never enters git.
 
 See **[Architecture](docs/architecture.md)** for the harness map and the **[Security model](docs/security.md)** for each control, classified at the strength the shipped default enforces and with its residuals (permissions: allow-by-default + denylist, sandboxing, observability/audit logging, approval prompts, supply-chain, incident response). The PreToolUse hooks in `home/hooks/` are **guardrails** against drift, not a security boundary: each refuses the shapes it recognises and fails open on others ([what the tracked-edit gate does and does not stop](#what-this-gate-does-and-does-not-stop)). Landing on the default branch is gated by **server-side branch protection** on the code host — for this repo, the `protect-main` ruleset ([`change-flow.md` § Verification tiers](home/skills/drain/references/change-flow.md#verification-tiers-ab540)): a pull request is required, the `quality` check must be green, there are no bypass actors, merges are squash-only, and **zero approving reviews** are required. It keeps off a change that skips the pull request or the required check, not an unreviewed one: independent review is the drain's § 2e battery, a process step that nothing enforces. The ruleset lives on the forge and is not declared in this tree; the forge port only probes whether required checks are enforced (`required_checks_enforcement`, [`forge-port.md`](docs/forge-port.md)).
 
@@ -24,7 +26,8 @@ dotfiles-claude/
 │   └── skills/                      # One directory per skill, linked individually
 │
 ├── scripts/
-│   ├── install.sh                   # Projects home/ into ~/.claude (--dry-run, --check)
+│   ├── install.sh                   # Rolls a release out into ~/.claude (--release,
+│                                    #   --rollback, --check, --check-workspace)
 │   ├── validate-config.sh           # Config + agent linter (CI gate)
 │   ├── boards/                      # Board port, adapters, contract parser and
 │                                    #   board-structure schema → ~/.claude/boards
@@ -47,7 +50,7 @@ dotfiles-claude/
 The transitional root `agents`, `hooks`, `skills` and `CLAUDE.md` symlinks are gone as of
 Phase 2. A machine still on the old whole-repo symlink (`~/.claude` → this repo) now has a
 **degraded harness**: hooks and agent discovery no longer resolve, because those paths only
-exist under `home/` now. That machine **must run `bash scripts/install.sh`** before further
+exist under `home/` now. That machine **must run `bash scripts/install.sh --release <tag>`** before further
 use. The repo-root `settings.json` is kept a little longer, purely so a `git pull` on such a
 machine doesn't leave Claude Code without settings entirely — it is a transitional real-file
 copy of `home/settings.base.json` (see below) and it, too, is removed once every machine is
@@ -103,15 +106,17 @@ combination reduces to one row from each table.
 
 | # | You have | Do |
 |---|---|---|
-| M1 | No `~/.claude` at all | Clone + `bash scripts/install.sh` — see [Setup (new machine)](#setup-new-machine) |
-| M2 | A plain `~/.claude` from a vanilla Claude Code install | Run `install.sh`. It **never overwrites**: a real file/dir where a projection link belongs (own `CLAUDE.md`, `agents/`, `skills/`, …) stops the run with "exists and is not a symlink — move it aside and re-run". Move those aside (fold anything you want to keep into this repo's `home/`), re-run. Runtime state (sessions, history, caches) is untouched; a hand-made `~/.claude/settings.json` is backed up to `settings.json.pre-install.<timestamp>`, machine-local preferences move to `~/.claude/settings.machine.json` |
-| M3 | The legacy whole-repo symlink (`~/.claude` → this repo) | Run `install.sh` — the de-symlink migration is automatic and moves runtime state into a real `~/.claude` first |
-| M4 | An installed machine, repo has new commits | `git pull`, re-run `install.sh` — see [Sync across machines](#sync-across-machines) |
+| M1 | No `~/.claude` at all | Clone + `bash scripts/install.sh --release <tag>` — see [Setup (new machine)](#setup-new-machine) |
+| M2 | A plain `~/.claude` from a vanilla Claude Code install | Run `install.sh --release <tag>`. It **never overwrites**: a real file/dir where a projection link belongs (own `CLAUDE.md`, `agents/`, `skills/`, …) stops the run with "exists and is not a symlink — move it aside and re-run". Move those aside (fold anything you want to keep into this repo's `home/`), re-run. Runtime state (sessions, history, caches) is untouched; a hand-made `~/.claude/settings.json` is backed up to `settings.json.pre-install.<timestamp>`, machine-local preferences move to `~/.claude/settings.machine.json` |
+| M3 | The legacy whole-repo symlink (`~/.claude` → this repo), or links that still point into a clone | Run `install.sh --release <tag>` from that clone — the migration is automatic: runtime state moves into a real `~/.claude` first, and every link is moved onto the release store |
+| M4 | An installed machine, a newer release is published | `git fetch --tags`, then `install.sh --release <new tag>` — see [Sync across machines](#sync-across-machines) |
 
 Machine prerequisites, in order of how loudly things break without them: **`jq`**
 (hard requirement — without it every governance hook is inert and `install.sh`
 fails), **git ≥ 2.31** (older git cannot report which hooks directory it
-searches, so the hooks step fails closed), the **Claude Code CLI** (needed for
+searches, so the hooks step fails closed), **`perl`** (hard requirement — it
+exports a release, resolves where an installed artifact really lies and makes
+every switch one rename; `install.sh --check` fails without it), the **Claude Code CLI** (needed for
 MCP registration; `install.sh` skips that step with a warning otherwise), **`gh`**
 authenticated for GitHub-hosted work, and **`az` + `az login`** for anything Azure
 DevOps (board port, MCP — see [MCP credentials](#mcp-credentials)).
@@ -138,17 +143,52 @@ checkpoint, not an inherited permission.
 ```bash
 git clone git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
 cd ~/git/dotfiles-claude
-bash scripts/install.sh
+bash scripts/install.sh --release vX.Y.Z
 ```
 
 `install.sh` is idempotent and self-verifying:
 
+<!-- DEFERRED: AB#1056 (R32) -->
+<!-- DEFERRED: AB#1056 (R40) -->
+
 | Command | Effect |
 |---------|--------|
-| `bash scripts/install.sh` | Applies the projection (migrating a legacy `~/.claude` symlink on first run) |
-| `bash scripts/install.sh --dry-run` | Prints every action, changes nothing |
-| `bash scripts/install.sh --check` | Verifies links, generated settings and source-tree purity; non-zero exit on drift |
-| `bash scripts/install.sh --no-mcp` | Skips MCP server registration |
+| `bash scripts/install.sh --release <tag>` | Rolls out a **published release**: the tag must exist in this clone, name the same commit on `origin` (the URL this clone's config names, printed), and be reachable from `origin`'s default branch — a branch, a commit, a local-only tag or a path is refused with the reason, as is a clone carrying a replace ref or a grafts file, or a partial clone. The tag and `origin`'s default branch are **fetched into a fresh, throwaway bare repository** (no clone config, hooks, commit-graph or on-demand fetching; your own global git config is used, so a credential helper or `insteadOf` for a private origin works; git's own error is shown when origin cannot be reached), and the tag's reachability, its tree and every file are read from there — never from the clone's objects. The tree is written as stored (no filter or attribute applies; a symlink that could leave the release is refused) into `~/.claude-harness/releases/<tag>/`, verified blob by blob and execute bit by execute bit against the tag, given a manifest (`.release.json`: tag, commit, tree, the origin it was verified against; path, git blob id and sha256 of every file; target of every link), sealed read-only (files and directories), and judged against this machine — every finding `--check` would make, a projected artifact the release does not hold among them, its settings rendered — before anything changes. Then `~/.claude-harness/current` is replaced with one rename (the commit point), the rendered settings replace `settings.json` with one rename, the links are made, and `previous` is written; a failure there, or an interrupted run, puts `current`, `previous`, the settings and the links in `~/.claude` back (a link it cannot put back is named, and the run does not claim it). On a **first** rollout there is nothing to put back: a failure after the commit point keeps the new release in effect (nothing is left dangling), fails the run, and a plain run finishes it. Migrates a legacy `~/.claude` symlink, or links into a clone, on first run |
+| `bash scripts/install.sh --rollback` | Puts the previous release back (`current` ⇄ `previous`), only while the origin its manifest records still publishes its tag at the commit it was exported from, and after re-verifying it against its manifest and that commit as fetched from origin |
+| `bash scripts/install.sh` | Repairs the installation of the release in effect, re-verified the same way as a rollback; with none in effect it refuses. Like a rollout and a rollback, it is refused before anything changes when the release holds no such file or directory as this clone's `install.sh` projects (a map newer than the release): roll out a release that holds it, or use a clone whose `install.sh` has `--release` and `--rollback` and whose map fits. **Never run an `install.sh` from before the release store** (one without `--release`): it links `~/.claude` into the clone it runs from. Run from a workspace, it repairs the release in effect and **installs nothing from that workspace** — it never installs the clone it runs from |
+| `bash scripts/install.sh --check` | Verifies the **machine** against the release in effect — still published (the origin its manifest records names the release's commit as its tag), every file of the release re-hashed against its manifest (nothing missing, changed or extra; the manifest checked against that commit as fetched from origin; every file's execute bit the commit's; every directory read-only), links resolve through `current` and into no git checkout, the rendered settings match and deny every edit into the store — and names that release. Same verdict from every clone, including one without the tag; it needs origin to be reachable. It runs nothing from a release copy that fails that verification or cannot be verified: the installed skills are then judged at the top rung |
+| `bash scripts/install.sh --check-workspace` | Verifies **this clone**: no runtime (git-ignored) entries in its tree, its `core.hooksPath` wiring |
+| `--dry-run` / `--no-mcp` | Print every action and change nothing — refused, like the real run, when the release lacks a projected artifact (`--dry-run --release` before any store exists has not fetched the release and says it did not judge that) / skip MCP server registration |
+
+After a rollout, rollback or repair succeeds, `install.sh` also wires the clone it runs from
+(`core.hooksPath` → `scripts/git-hooks`). It never clobbers a hook it would shadow or a value
+set where it cannot write: such a refusal makes the run exit non-zero with the summary, which
+still names the release in effect and says the rollout, rollback or repair itself reported no
+problem. After a failed rollout, rollback or repair the clone is left alone (`--check-workspace`
+judges it).
+
+The store is `~/.claude-harness` unless `CLAUDE_HARNESS_STORE` names another absolute path;
+a store inside `~/.claude`, inside the clone `install.sh` runs from, or inside any other git
+checkout that does not ignore it is refused (a home directory that is itself a checkout
+keeps the default store by ignoring `/.claude-harness/`), as is a store or `releases/` that
+is a symlink, not yours, or writable by group or others, and a store path holding a
+character a permission rule reads as a pattern (`* ? [ ] { } ( )` or a backslash). One run
+changes the store at a time (`<store>/.lock`, broken when its holder is gone); a run killed
+mid-switch leaves `<store>/.switch`, which the next run finishes or drops and `--check`
+reports, and a release copy a killed run had moved aside to replace is put back by the next
+run. Neither the edit tools (even before the store exists) nor the rendered settings can
+write into the store. There is **no** way to put
+a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, no
+`harnessSource` setting (each is refused by name). A change is exercised by running its
+tests from the workspace, and reaches sessions only by being released and rolled out.
+
+**Known limitations (transitional).** The merge gate and the drain's runtime preflight
+cannot yet judge a release-installed runtime: they fail closed (a governed merge is refused)
+until AB#1041. `--check` no longer runs the clone checks — run `--check-workspace` for those —
+and a release is verified against whatever origin URL the clone names at rollout (recorded in
+its manifest and asked again by rollback, repair and `--check`), by the clone's own installer:
+a pinned origin or signed tags, and handing off to the verified release's own installer, are
+pending (AB#1056).
 
 Then edit `~/.claude/secrets.env` with your AzDO credentials and re-run to register MCP servers.
 
@@ -162,9 +202,11 @@ home/settings.base.json  +  ~/.claude/settings.machine.json  →  ~/.claude/sett
 ```
 
 The overlay is untracked and unreviewed, so it is confined to an **allowlist**: only
-`model`, `effortLevel` and `tui` are honoured, seeded from
+`model`, `effortLevel` and `tui` are honoured, and only as plain names (a value that is a
+path, starting with `/` or `~`, is dropped), seeded from
 `home/settings.machine.example.json` on first install. Any other key is dropped with a
-warning naming it — the overlay can never weaken `permissions.deny`/`ask` or replace the
+warning naming it (a `harnessSource` key fails the run: no setting can name a workspace as
+the source of the harness) — the overlay can never weaken `permissions.deny`/`ask` or replace the
 hooks block. Shared policy (permissions, hooks) lives in `settings.base.json` where
 it is reviewed, and `validate-config.sh` gates its security content in CI, including an
 allowlist of its top-level keys that keeps plugins and marketplaces out (AB#663). The overlay is
@@ -177,8 +219,9 @@ path. Set those in the tracked, reviewed `settings.base.json` instead; a top-lev
 does not carry yet, such as `statusLine`, must first be added to that allowlist in
 `validate-config.sh`, itself a reviewed change.
 
-`install.sh --check` re-renders the merge and compares it against the installed file, so a
-hand-edit of `~/.claude/settings.json` is caught even if it keeps the `_generated` marker.
+`install.sh --check` re-renders the merge from the release in effect and compares it against
+the installed file, so a hand-edit of `~/.claude/settings.json` is caught even if it keeps
+the `_generated` marker; the failure names the top-level keys that differ.
 
 The repo-root `settings.json` is a transitional **real-file copy** of `settings.base.json`,
 not a symlink: until `install.sh` has run, `~/.claude` is still the whole-repo symlink, and a
@@ -217,11 +260,12 @@ reserved supply-chain slot rather than a safe one.
 
 ## Sync across machines
 
-Plain git — there is no auto-commit wrapper:
+Plain git to learn of a release, then a rollout — pulling a clone changes nothing in effect:
 
 ```bash
-cd ~/git/dotfiles-claude && git pull
-bash scripts/install.sh      # only needed when the projection map changed
+cd ~/git/dotfiles-claude && git fetch origin --tags
+bash scripts/install.sh --release vX.Y.Z    # put the new release into effect
+bash scripts/install.sh --check             # names the release in effect
 ```
 
 ## Onboarding a project (`/onboard-project`)
@@ -360,7 +404,14 @@ project, gated or not, also when the path reaches it through a link, and
 `CLAUDE_GATE_OVERRIDE` does not apply to that refusal. A marker reached through a
 link (a symlinked `.claude` or marker, or a marker with another hard link) is not
 a work-item context. The marker is written through the shell instead, which this
-hook does not see (see the table below).
+hook does not see (see the table below). An edit that would write into the release
+store (`~/.claude-harness`, the store `CLAUDE_HARNESS_STORE` names, or the one the hook
+itself runs from) is refused the same way in every project: through any `~/.claude` link
+into it, before the store exists, with or without `jq`, and `CLAUDE_GATE_OVERRIDE` does
+not apply. Both refusals are judged for **every** path field a call carries (`file_path`,
+`notebook_path`, `path`), not only the first, also when the `jq` on `PATH` cannot stream
+(`--stream`; a call that cannot be judged without it is refused); `gate.json` is judged for the first one with
+`jq`, and for every one without.
 
 A project with no `gate.json` is not gated at all. A `gate.json` the hook cannot
 parse fails **open** (a gate that bricks a session on a typo is a gate that gets
@@ -376,7 +427,7 @@ The edited path is resolved the way the kernel would — symlinks followed to th
 last component, `..` collapsed — so an alias of a protected file (`~/.claude/CLAUDE.md`,
 or `repo/zz/../home/x`) is judged as the file it actually writes.
 
-Denials (an edit-tool write of the marker among them), overrides and faults —
+Denials (an edit-tool write of the marker or into the release store among them), overrides and faults —
 never routine allowances, never a marker written through Bash, and, with `jq`,
 never an edit to the `.git` paths in the table below — are appended as one
 JSON object per line to `~/.claude/gate-log.jsonl` (mode 0600, outside any
@@ -393,13 +444,13 @@ as a known, deliberate limit rather than a bug to report:
 |---|---|
 | Writes made through the **Bash tool** (`printf > lib/x`, `sed -i`, `tee`) | Only the edit tools are gated. Gating writes inside arbitrary shell is a false-positive machine, and a gate people disable protects nothing. |
 | A **work-item marker written through Bash** | The edit tools are refused on the marker (above); a shell write of `.claude/wi-context.json` is not seen by any hook, so a session can still grant itself a work-item context that way. The drain writes its marker through the shell by design: only the claim step of the skill that owns the work item (the drain's claim, an onboarding step) writes one, and a marker written to get past a refusal is the violation the gate exists to prevent, not a work-item context. Unenforced — a residual, not a claim. |
-| An edit-tool write **inside a repository's `.git/`** (its `config`, its hooks), or **under a planted `.git`** | The gate finds a path's project from its work-tree toplevel (`hook_git_toplevel` in `home/hooks/lib.sh`). Inside `.git/` that lookup fails, and so it does under a planted `.git` from which git gets no work tree (an invalid gitfile, for one). A planted `.git` that git accepts as a repository with a work tree makes the lookup succeed instead: it re-roots the path into a nested project, the directory that holds the `.git`, and where that directory has no `.claude/gate.json` of its own the edit is allowed like any edit in an ungated project (with `jq`, as `no-gate`, unlogged). With `jq`, a failed lookup allows the edit silently: nothing is logged or printed, and `no-toplevel` is only the verdict that a `--verdict` caller (`scripts/onboard/record.sh`) reads. Without `jq` a path on either route is skipped as belonging to no gated project, and unless another path in the call is gated the hook writes its generic no-`jq` warning and `fault` record. The marker refusal by name runs before the lookup and still applies. Unenforced: the code fix, the valid-`.git` route included, is open in AB#747. |
+| An edit-tool write **inside a repository's `.git/`** (its `config`, its hooks), or **under a planted `.git`** | The gate finds a path's project from its work-tree toplevel (`hook_git_toplevel` in `home/hooks/lib.sh`). Inside `.git/` that lookup fails, and so it does under a planted `.git` from which git gets no work tree (an invalid gitfile, for one). A planted `.git` that git accepts as a repository with a work tree makes the lookup succeed instead: it re-roots the path into a nested project, the directory that holds the `.git`, and where that directory has no `.claude/gate.json` of its own the edit is allowed like any edit in an ungated project (with `jq`, as `no-gate`, unlogged). With `jq`, a failed lookup allows the edit silently: nothing is logged or printed, and `no-toplevel` is only the verdict that a `--verdict` caller (`scripts/onboard/record.sh`) reads. Without `jq` a path on either route is skipped as belonging to no gated project, and unless another path in the call is gated the hook writes its generic no-`jq` warning and `fault` record. The marker refusal by name and the release-store refusal run before the lookup and still apply. Unenforced: the code fix, the valid-`.git` route included, is open in AB#747. |
 | **Token-parse evasion** in the branch guard — `eval`, `xargs`, nested shells, command substitution, any git subcommand other than `commit` and `push` that writes history or moves a ref on the default branch (porcelain or plumbing — only those two are judged), a refspec form outside the fixed set, a quote read differently inside `$(…)` or `$'…'`, a backslash-newline continuation inside a word | The guard tokenizes; it does not implement a shell grammar. Every unrecognised shape fails **open**, by design. A quote the tokenizer and the shell disagree on inside `$(…)` or `$'…'` can swallow the rest of the line into one word and hide a later command from the guard. The tokenizer keeps a backslash-newline continuation inside the word, where the shell removes it, so a git subcommand split that way is not recognised. Both are accepted as risk, with the tokenizer frozen, at the 2026-11-11 triage (AB#876). Variables are never expanded: a `git -C "$NAME"` (or `${NAME}`) resolves to a literal path only in one allowlisted shape — a plain `NAME=/absolute/path` segment followed exclusively by plain `git` segments joined by `;`, `&&` or a newline, every word's raw spelling checked (the rules are in the header of `home/hooks/guard-default-branch.sh`) — and anything else is judged against the working directory, as before. That lookup trusts the shell's state at the start of the command: a function or alias named `git`, a DEBUG trap, an attribute set on `NAME` (readonly, integer, case-folding) or a non-default `IFS` left by the profile or an earlier Bash call can make what reaches `git -C` differ from the literal path. |
 | The branch guard's idea of the **default branch**, rewritten from Bash | The guard reads the default branch from local state — the `origin/HEAD` symbolic ref, then `init.defaultBranch` — that any Bash call can change (`git remote set-head`, `git symbolic-ref`, `git config`), and none of those commands is judged. When neither resolves, the guard allows; on a detached HEAD it allows too (`hook_default_branch` in `home/hooks/lib.sh`). Unenforced. |
 | A **very large command** costs real time to judge | Cost is linear in size, but bash string handling makes the constant visible: a command containing no `git`, quote or backslash is decided without scanning (≈0.04s at any size), while one that must be scanned runs ≈12–22 µs/KB — about **0.7–1.3s for a dense 60 KB heredoc**. It stays correct; it is not instant. Above 16 KB or 2048 tokens the guard skips the `-C "$NAME"` lookup entirely, so a crafted line cannot make that lookup the slow part; such a `-C` is judged against the working directory, as before. If a hook were ever killed on timeout, the tool call proceeds **unguarded**, so this is a bound worth keeping an eye on rather than a solved problem. |
 | **Truncating or deleting the evidence log** with Bash (`rm`, `>`) | Append-only is a convention here, not an enforced property. `Write`/`Edit` of the log, the installed hooks and the generated `settings.json` are denied in `settings.base.json`, which closes the edit-tool half for those files only. A project's `.claude/settings.local.json` is not on that list, so an edit tool can write it — a key such as `disableAllHooks` included — without a prompt; whether a later session honours that key is Claude Code behaviour, not verified here. Open, tracked in AB#1089. |
 | Redirecting the log by changing **`HOME`** | There is deliberately no dedicated env override of the log path, but `HOME` still moves it — loudly, since it moves the whole runtime tree. |
-| Almost everything when **jq is missing** from `PATH` | The default-branch guard, the runtime-currency gate and the forge-landing gate cannot parse their input, so they allow. The tracked-edit gate is the exception: it fails **closed** for an edit in a project whose `gate.json` declares protected paths (except the `.git` paths above), and still refuses an edit-tool write of the marker or of the override authorization; any other edit is allowed. Every hook says so on stderr and writes a jq-free record (`fault`, or `deny` where the tracked-edit gate refuses); `install.sh --check` and `validate-config.sh` both fail when jq is absent. |
+| Almost everything when **jq is missing** from `PATH` | The default-branch guard, the runtime-currency gate and the forge-landing gate cannot parse their input, so they allow. The tracked-edit gate is the exception: it fails **closed** for an edit in a project whose `gate.json` declares protected paths (except the `.git` paths above), and still refuses an edit-tool write of the marker, of the override authorization or into the release store; any other edit is allowed. Every hook says so on stderr and writes a jq-free record (`fault`, or `deny` where the tracked-edit gate refuses); `install.sh --check` and `validate-config.sh` both fail when jq is absent. |
 | A project that declares **no `gate.json`** | Not gated at all — opting in is per project, on purpose. |
 
 ## Work item sources
@@ -508,7 +559,10 @@ not fail the release).
 ### Installing a released version
 
 ```bash
-git clone --branch vX.Y.Z --depth 1 \
-  git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
-cd ~/git/dotfiles-claude && bash scripts/install.sh
+git clone git@github.com:YOUR-USERNAME/dotfiles-claude.git ~/git/dotfiles-claude
+cd ~/git/dotfiles-claude && bash scripts/install.sh --release vX.Y.Z
 ```
+
+(The clone only names the tag and `origin`: the rollout fetches the tag and `origin`'s default
+branch, with its history, into a fresh repository of its own to check the tag is reachable
+from it.)

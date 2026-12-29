@@ -495,6 +495,132 @@ sources_allowed() {
   [ "$(jq -r .harness.sha "${T}/r.json")" = "$(git -C "$REPO_ROOT" rev-parse HEAD)" ]
 }
 
+# --- the version of a release that has no .git (AB#1037, SR-31) -----------------
+
+# a_commit <repo> <tag> — a repository at <repo> with one empty commit, tagged.
+a_commit() {
+  mkdir -p "$1"
+  git -C "$1" init -q
+  git -C "$1" -c user.email=t@example.invalid -c user.name=t -c commit.gpgsign=false \
+    commit -q --allow-empty -m "$2"
+  git -C "$1" -c tag.gpgsign=false tag "$2"
+}
+
+# port_copy <root> — a harness root at <root> as far as the port needs one, and
+# PORT pointed at it.
+port_copy() {
+  mkdir -p "$1/scripts"
+  cp -R "$FB" "$1/scripts/feedback"
+  PORT="$1/scripts/feedback/port.sh"
+}
+
+# enclosed_release — a release-shaped harness root (no .git) in the store of a
+# home directory that is itself a tagged git checkout. Sets REL, OUTER_SHA.
+enclosed_release() {
+  a_commit "${T}/outer" enclosing-tag
+  OUTER_SHA="$(git -C "${T}/outer" rev-parse HEAD)"
+  REL="${T}/outer/.claude-harness/releases/v9.8.7"
+  port_copy "$REL"
+}
+
+# The manifest's file name and schema are the installer's own, so a change there
+# that lib.sh does not follow turns these tests red.
+installer_const() { sed -n "s/^$1='\(.*\)'\$/\1/p" "${REPO_ROOT}/scripts/install.sh"; }
+
+# manifest <schema> <tag> <commit> — a release manifest of that content.
+manifest() {
+  jq -n --arg s "$1" --arg t "$2" --arg c "$3" \
+    '{schema: $s, tag: $t, commit: $c, tree: "t", files: [{path: "a", sha256: "b", blob: "c"}], links: []}'
+}
+
+# harness_is <version> <sha|null> — what a report previewed now claims.
+harness_is() {
+  rm -f "${T}/r.json"
+  preview_ok "Which harness is this?" || { echo "$output $stderr" >&2; return 1; }
+  [ "$(jq -r '.harness | "\(.version) \(.sha)"' "${T}/r.json")" = "$1 $2" ] \
+    || { echo "want '$1 $2', got: $(jq -c .harness "${T}/r.json")" >&2; return 1; }
+}
+
+@test "feedback port: a release inside an enclosing tagged repository reports its own manifest's tag and commit" {
+  local name schema sha=0123456789abcdef0123456789abcdef01234567
+  name="$(installer_const RELEASE_MANIFEST)"; schema="$(installer_const RELEASE_SCHEMA)"
+  [ -n "$name" ]; [ -n "$schema" ]
+  enclosed_release
+  manifest "$schema" v9.8.7 "$sha" >"$REL/$name"
+  chmod 444 "$REL/$name"
+  harness_is v9.8.7 "$sha"
+  # The same through the store's link, as an installed harness is reached; with
+  # an inherited GIT_DIR; and with a ~/.jq that replaces what the read relies on.
+  ln -s releases/v9.8.7 "${T}/outer/.claude-harness/current"
+  PORT="${T}/outer/.claude-harness/current/scripts/feedback/port.sh"
+  mkdir -p "${T}/jqhome"
+  printf 'def test($re): true;\ndef error($m): "hijacked";\n' >"${T}/jqhome/.jq"
+  HOME="${T}/jqhome" GIT_DIR="${T}/outer/.git" harness_is v9.8.7 "$sha"
+}
+
+@test "feedback port: a release whose manifest is missing, linked, unreadable or malformed reports unknown and no commit, never the enclosing repository's" {
+  local name schema sha=0123456789abcdef0123456789abcdef01234567 m bad
+  name="$(installer_const RELEASE_MANIFEST)"; schema="$(installer_const RELEASE_SCHEMA)"
+  [ -n "$name" ]; [ -n "$schema" ]
+  enclosed_release
+  m="$REL/$name"
+  [ "$(git -C "$REL" describe --tags --always)" = enclosing-tag ]   # what git would say
+  harness_is unknown null
+  manifest "$schema" v9.8.7 "$sha" >"${T}/good.json"
+  ln -s "${T}/good.json" "$m"
+  harness_is unknown null
+  rm -f "$m"; mkdir "$m"
+  harness_is unknown null
+  rmdir "$m"
+  if [ "$(id -u)" -ne 0 ]; then   # root reads a file of any mode
+    cp "${T}/good.json" "$m"; chmod 000 "$m"
+    harness_is unknown null
+    rm -f "$m"
+  fi
+  for bad in '' '{not json' '[]' '"v9.8.7"' '{}' \
+             "$(manifest other/v1 v9.8.7 "$sha")" \
+             "$(manifest "$schema" 'v9 8 7' "$sha")" \
+             "$(manifest "$schema" $'v9.8.7\n' "$sha")" \
+             "$(manifest "$schema" v9.8.7 abc)" \
+             "$(manifest "$schema" v9.8.7 "$sha" | jq 'del(.tag)')" \
+             "$(manifest "$schema" v9.8.7 "$sha" | jq 'del(.commit)')" \
+             "$(manifest "$schema" v9.8.7 "$sha" | jq '.tag = 9')" \
+             "$(cat "${T}/good.json" "${T}/good.json")" \
+             "$(cat "${T}/good.json") trailing"; do
+    printf '%s' "$bad" >"$m"
+    harness_is unknown null || { echo "with the manifest: $bad" >&2; return 1; }
+  done
+  # The format check still holds for a value the manifest supplies.
+  manifest "$schema" "-v9.8.7" "$sha" >"$m"
+  harness_is unknown "$sha"
+  # The control: the good manifest is read.
+  cp "${T}/good.json" "$m"
+  harness_is v9.8.7 "$sha"
+}
+
+@test "feedback port: a clone and a worktree of the harness still answer from git, whatever a manifest beside it says; a broken .git answers unknown, never the enclosing repository" {
+  local name schema clone sha
+  name="$(installer_const RELEASE_MANIFEST)"; schema="$(installer_const RELEASE_SCHEMA)"
+  [ -n "$name" ]; [ -n "$schema" ]
+  a_commit "${T}/outer" enclosing-tag
+  clone="${T}/outer/clone"
+  a_commit "$clone" v1.2.3
+  sha="$(git -C "$clone" rev-parse HEAD)"
+  git -C "$clone" worktree add -q --detach "${T}/outer/wt"
+  [ -f "${T}/outer/wt/.git" ]
+  local root
+  for root in "$clone" "${T}/outer/wt"; do
+    port_copy "$root"
+    manifest "$schema" v9.8.7 0123456789abcdef0123456789abcdef01234567 >"$root/$name"
+    harness_is v1.2.3 "$sha"
+  done
+  # git skips a .git directory that is no repository and searches on upwards.
+  port_copy "${T}/outer/broken"
+  mkdir "${T}/outer/broken/.git"
+  [ "$(git -C "${T}/outer/broken" describe --tags --always)" = enclosing-tag ]
+  harness_is unknown null
+}
+
 @test "feedback port: the approval token is sha256(destination LF the exact payload bytes preview wrote)" {
   preview_ok "Token binding."
   [ "$(jq -r .destination <<<"$output")" = "bundle local" ]

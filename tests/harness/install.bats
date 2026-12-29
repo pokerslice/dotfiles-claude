@@ -8,10 +8,13 @@ load '../lib/fixture-repo'
 setup() {
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/install-bats-fake-home.XXXXXX")"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
+  setup_ws
 }
+# (the per-test WS clone is made after make_scratch_repo is defined, below)
 
 teardown() {
-  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${FAKE_HOME:-}" ] && fixture_rm_rf "$FAKE_HOME"
   # AB#523's git-hooks tests use this — cleaned up here (not just at the end
   # of each test body) so a failed assertion mid-test can never abort before
   # cleanup runs and leave scratch state behind. Unset/empty in every other
@@ -37,34 +40,37 @@ teardown() {
 # `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing the
 # directory and fixture_repo_copy recreating it.
 make_scratch_repo() {
+  # AB#1037: setup() already made it (WS); a test's own call reuses it.
+  [ -z "${SCRATCH_REPO:-}" ] || return 0
   SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/install-bats-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
+  # AB#1037: a release is verified against origin, so the clone gets a bare one
+  # holding the fixture's tag.
+  fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
+  fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
 }
 
-# ── AB#523 round 3: the file-level core.hooksPath safety net ────────────────
-# PR review round 2 reproduced the residual side effect: make_scratch_repo
-# (above) covers the tests written FOR AB#523, but roughly a dozen
-# PRE-EXISTING tests below (predating AB#523 entirely) run install.sh's
-# main() straight against $REPO_ROOT — the real, reviewed checkout — with only
-# $HOME faked. Since AB#523 made install_git_hooks unconditional in main(),
-# every one of those runs sets core.hooksPath=scripts/git-hooks on the real
-# checkout's own .git/config as a side effect of running this test FILE, full
-# stop, independent of anything AB#523-specific added below. Rewriting every
-# pre-existing test to use a scratch clone was rejected as the wrong scope for
-# a security round-3 patch (more churn/risk than the finding warrants); the
-# cheapest robust fix is a file-level snapshot/restore around the whole run.
-#
-# setup_file/teardown_file run ONCE per file (not per test) in bats — exactly
-# the right scope for "this file's tests, collectively, must not leave the
-# reviewed checkout's git config different from how they found it". The
-# actual capture/restore logic is factored into two functions, both taking
-# the repo root AND the snapshot file as explicit arguments (not read from a
-# shared global), so this file's own proof test (below) can exercise them
-# standalone against a scratch repo without racing setup_file/teardown_file's
-# own snapshot file.
-HOOKSPATH_SNAPSHOT_FILE="${BATS_RUN_TMPDIR:-${TMPDIR:-/tmp}}/ab523-install-bats-hookspath.snapshot"
+# AB#1037: the harness in effect is a published RELEASE (REQ-1029), so every
+# install here is `install.sh --release $REL`, run from a throwaway clone (WS,
+# or a test's own scratch clone), never from the live checkout: a plain run
+# only repairs the release in effect, and the clone-specific checks (runtime
+# leftovers, core.hooksPath) are `--check-workspace`.
+REL=v9.9.9
+fx_git() {
+  git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false \
+      -c user.name=fixture -c user.email=fixture@example.invalid "$@"
+}
 
+# ── AB#523 round 3: the core.hooksPath snapshot/restore pair ────────────────
+# Two helpers, both taking the repo AND the snapshot file as explicit
+# arguments, that capture a clone's local core.hooksPath and put it back. They
+# once wrapped this whole FILE (setup_file/teardown_file) around the real
+# checkout, because pre-existing tests ran install.sh's main() against it.
+# No test does any more — every install here runs from a throwaway clone with
+# its own origin (AB#1037) — so that file-level write to the real checkout's
+# .git/config is gone (SR-12); the round-trip tests below still prove the pair
+# against scratch clones.
 hookspath_snapshot_capture() {
   local root="$1" file="$2" val
   if val="$(git -C "$root" config --local --get core.hooksPath 2>/dev/null)"; then
@@ -88,34 +94,32 @@ hookspath_snapshot_restore() {
 }
 
 setup_file() {
-  # AB#540/M3: roughly a dozen tests below run install.sh's main() straight
-  # against the real checkout's .git/config (that is the whole reason the
-  # snapshot/restore above exists), which is only safe run SERIALLY relative
-  # to each other. `bats --jobs` fans tests out within a file by default —
-  # the CLI's --no-parallelize-within-files is the primary guard (see
-  # ci.yml), but this file also sets the singular bats variable itself
-  # (belt-and-braces): a future invocation that forgets the flag, or a
-  # per-invocation override, still can't race this file's own real-checkout
-  # writes against each other.
+  # AB#540/M3: kept serial within the file (belt-and-braces with the CLI's
+  # --no-parallelize-within-files, see ci.yml). Nothing here writes the real
+  # checkout any more; the guard stays because some tests share the per-file
+  # template and redefine functions in-process.
   export BATS_NO_PARALLELIZE_WITHIN_FILE=1
-  hookspath_snapshot_capture "${REPO_ROOT}" "$HOOKSPATH_SNAPSHOT_FILE"
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
     "scripts/install.sh" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
   chmod +x "${BATS_FILE_TMPDIR}/template/scripts/git-hooks/pre-commit"
+  fx_git -C "${BATS_FILE_TMPDIR}/template" checkout -q -B main
+  fx_git -C "${BATS_FILE_TMPDIR}/template" add -A
+  fx_git -C "${BATS_FILE_TMPDIR}/template" commit -q --allow-empty -m "fixture release"
+  fx_git -C "${BATS_FILE_TMPDIR}/template" tag "$REL"
 }
 
-teardown_file() {
-  hookspath_snapshot_restore "${REPO_ROOT}" "$HOOKSPATH_SNAPSHOT_FILE"
-}
+# Every test gets the clone WS up front (an installer to run); a test that
+# builds its own scratch repo reuses the same one.
+setup_ws() { make_scratch_repo; WS="$SCRATCH_REPO"; }
 
 @test "install.sh --dry-run changes nothing" {
-  run bash "${REPO_ROOT}/scripts/install.sh" --dry-run --no-mcp
+  run bash "$WS/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
 }
 
 @test "install.sh projects home/ into a real ~/.claude directory" {
-  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [ -d "$FAKE_HOME/.claude" ]
   [ ! -L "$FAKE_HOME/.claude" ]
@@ -135,7 +139,7 @@ teardown_file() {
 }
 
 @test "install.sh generates settings.json from base plus machine overlay" {
-  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   settings="$FAKE_HOME/.claude/settings.json"
   [ -f "$settings" ]
@@ -185,7 +189,7 @@ teardown_file() {
   # This test simulates the real hook env (HOME set, CLAUDE_CONFIG_DIR
   # deliberately unset) and asserts every wired command actually resolves to an
   # executable file, exactly as Claude Code itself would try to run it.
-  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   settings="$FAKE_HOME/.claude/settings.json"
   [ -f "$settings" ]
@@ -235,7 +239,7 @@ teardown_file() {
   # Dry-run must not read secrets or touch the MCP registry. Previously it
   # sourced secrets.env before checking the mode, so a config file became an
   # execution sink on a supposedly read-only run.
-  run bash "${REPO_ROOT}/scripts/install.sh" --dry-run
+  run bash "$WS/scripts/install.sh" --dry-run --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]
 }
@@ -243,7 +247,7 @@ teardown_file() {
 @test "install.sh never executes the contents of secrets.env" {
   # `. secrets.env` runs the file. Parse it instead: a command substitution in
   # a value must be inert text, never executed.
-  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  bash "$WS/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   canary="$FAKE_HOME/pwned"
   cat >"$FAKE_HOME/.claude/secrets.env" <<EOF
 # a comment
@@ -252,7 +256,7 @@ AZURE_DEVOPS_PAT=\$(touch "$canary")
 EOF
   chmod 600 "$FAKE_HOME/.claude/secrets.env"
 
-  run bash "${REPO_ROOT}/scripts/install.sh"
+  run bash "$WS/scripts/install.sh"
   [ "$status" -eq 0 ]
   [ ! -e "$canary" ]
 }
@@ -260,7 +264,7 @@ EOF
 @test "install.sh reads secrets.env values without expansion or quote artifacts" {
   # Exercise the parser directly: quoting, comments, blank lines, 'export',
   # and last-assignment-wins must all behave, with no shell expansion.
-  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  bash "$WS/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   cat >"$FAKE_HOME/.claude/secrets.env" <<'EOF'
 
 # leading comment
@@ -285,19 +289,19 @@ EOF
 }
 
 @test "install.sh is idempotent and --check passes afterwards" {
-  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  bash "$WS/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   before="$(cd "$FAKE_HOME/.claude" && find . | sort && cat settings.json)"
-  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   after="$(cd "$FAKE_HOME/.claude" && find . | sort && cat settings.json)"
   [ "$before" = "$after" ]
 
-  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  run bash "$WS/scripts/install.sh" --check
   [ "$status" -eq 0 ]
 }
 
 @test "install.sh --check fails on an uninstalled HOME" {
-  run bash "${REPO_ROOT}/scripts/install.sh" --check
+  run bash "$WS/scripts/install.sh" --check
   [ "$status" -ne 0 ]
 }
 
@@ -307,7 +311,7 @@ EOF
   # by-reference PAT — there is no secret to keep out of the config anymore,
   # but the assertion that none appears still holds.
   command -v claude >/dev/null 2>&1 || skip "claude CLI not on PATH"
-  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  bash "$WS/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
 
   secret='SUPERSECRET-PAT-VALUE-do-not-store'
   cat >"$FAKE_HOME/.claude/secrets.env" <<EOF2
@@ -317,7 +321,7 @@ AZURE_DEVOPS_PAT=$secret
 EOF2
   chmod 600 "$FAKE_HOME/.claude/secrets.env"
 
-  run bash "${REPO_ROOT}/scripts/install.sh"
+  run bash "$WS/scripts/install.sh"
   [ "$status" -eq 0 ]
 
   # registered at all…
@@ -371,7 +375,7 @@ EOF2
   # an unquoted trailing comment leaked into the value, a leading tab/space
   # stopped the key from matching, and a CRLF file glued \r onto every value —
   # which would have been sent as part of the PAT.
-  bash "${REPO_ROOT}/scripts/install.sh" --no-mcp >/dev/null
+  bash "$WS/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   f="$FAKE_HOME/env-fidelity"
   printf 'PLAIN=abc # trailing note\r\n'          >"$f"
   printf '\tINDENTED=tabbed\r\n'                 >>"$f"
@@ -461,29 +465,34 @@ EOF2
   grep -qF 'secret-env.sh' "${REPO_ROOT}/README.md"
 }
 
-@test "AB#523 (round 3): the hooksPath snapshot/restore functions round-trip a SET value (real checkout, non-destructively)" {
-  # Exercises the exact functions setup_file/teardown_file use, against the
-  # REAL checkout — safe to do because the restore step below puts it back to
-  # the value this same test captured first, so an aborted assertion leaves
-  # the checkout at either its original value or a value install.sh itself
-  # would have produced anyway (never a corrupted or arbitrary one).
+@test "AB#523 (round 3): the hooksPath snapshot/restore functions round-trip a SET value (scratch clone, non-destructively)" {
+  # Exercises the snapshot/restore pair on a SET value.
+  # AB#1037: install.sh writes core.hooksPath only in the clone it runs from,
+  # and every install in this file runs from the throwaway clone WS (a rollout
+  # of the fixture's release cannot run from the real checkout, whose origin
+  # does not carry it). So the round trip is proved where the mutation happens:
+  # WS, with a SET value planted that install.sh is known to rewrite — the
+  # absolute spelling of its own scripts/git-hooks, as Claude Code's worktree
+  # creation writes it. Unlike a value read off the real checkout, it is never
+  # unset (no skip) and never already canonical, so the restore below always
+  # has a real mutation to undo.
   local before after snap
-  before="$(git -C "${REPO_ROOT}" config --local --get core.hooksPath 2>/dev/null || true)"
-  [ -n "$before" ] || skip "core.hooksPath is currently unset on this checkout — see the UNSET-path test (scratch repo) for that case"
+  before="$WS/scripts/git-hooks"
+  git -C "$WS" config --local core.hooksPath "$before"
 
   snap="$(mktemp "${TMPDIR:-/tmp}/install-bats-snap.XXXXXX")"
-  hookspath_snapshot_capture "${REPO_ROOT}" "$snap"
+  hookspath_snapshot_capture "$WS" "$snap"
 
-  run bash "${REPO_ROOT}/scripts/install.sh" --no-mcp
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   # sanity: the mutation this test guards against actually happens
-  run git -C "${REPO_ROOT}" config --local --get core.hooksPath
+  run git -C "$WS" config --local --get core.hooksPath
   [ "$status" -eq 0 ]
   [ "$output" = "scripts/git-hooks" ]
 
-  hookspath_snapshot_restore "${REPO_ROOT}" "$snap"
+  hookspath_snapshot_restore "$WS" "$snap"
 
-  after="$(git -C "${REPO_ROOT}" config --local --get core.hooksPath 2>/dev/null || true)"
+  after="$(git -C "$WS" config --local --get core.hooksPath 2>/dev/null || true)"
   [ "$after" = "$before" ]
 }
 
@@ -500,7 +509,7 @@ EOF2
   snap="$(mktemp "${TMPDIR:-/tmp}/install-bats-snap.XXXXXX")"
   hookspath_snapshot_capture "$SCRATCH_REPO" "$snap"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
   [ "$status" -eq 0 ]
@@ -520,7 +529,7 @@ EOF2
   # install.sh a real git repo to configure without that blast radius.
   make_scratch_repo
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
@@ -532,9 +541,9 @@ EOF2
 
 @test "AB#523: install.sh --check reports the git-hooks wiring" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "$output"
   [[ "$output" == *"core.hooksPath is scripts/git-hooks"* ]]
   [[ "$output" == *"scripts/git-hooks/pre-commit is executable"* ]]
@@ -550,7 +559,7 @@ EOF2
   printf '#!/bin/sh\nexit 0\n' >"$SCRATCH_REPO/.git/hooks/pre-commit"
   chmod +x "$SCRATCH_REPO/.git/hooks/pre-commit"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -ne 0 ]
   [[ "$output" == *"already holds a real hook"* ]]
   [[ "$output" == *"pre-commit"* ]]
@@ -613,7 +622,7 @@ EOF2
     # `run` executes this in a subshell, so the `cd` cannot leak
     apply_from_wrong_cwd() {
       cd "$SCRATCH_PARENT" || return 2
-      bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+      bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
     }
     run apply_from_wrong_cwd
     echo "apply with core.hooksPath='$value':"; echo "$output"
@@ -645,17 +654,17 @@ assert_hookspath_value_is_ours() {
   # made via the physical path reads as stale when checked via a symlinked
   # toplevel. That would fail --check's status for a reason unrelated to the
   # hooks; priming keeps the status assertion about core.hooksPath alone.
-  bash "$installer" --no-mcp >/dev/null
+  bash "$installer" --no-mcp --release "$REL" >/dev/null
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$value"
 
-  run bash "$installer" --check
+  run bash "$installer" --check-workspace
   echo "--check with core.hooksPath='$value':"; echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"warn: core.hooksPath is '$value' — the same directory as scripts/git-hooks"* ]]
   [[ "$output" != *"ok:   core.hooksPath"* ]]
   [[ "$output" != *"FAIL: core.hooksPath"* ]]
 
-  run bash "$installer" --no-mcp
+  run bash "$installer" --no-mcp --release "$REL"
   echo "apply with core.hooksPath='$value':"; echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" != *"resolve by hand"* ]]
@@ -688,7 +697,7 @@ assert_hookspath_value_is_ours() {
 
 @test "AB#706: a DIFFERENT directory holding a real hook still fails resolve-by-hand, even a lookalike copy" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
 
   # a lookalike: same trailing path, same hook content, different directory
   local other="$SCRATCH_PARENT/other/scripts/git-hooks"
@@ -697,12 +706,12 @@ assert_hookspath_value_is_ours() {
   chmod +x "$other/pre-commit"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$other"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: core.hooksPath is '$other' (expected scripts/git-hooks)"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"holds a real hook"*"resolve by hand"* ]]
@@ -712,7 +721,7 @@ assert_hookspath_value_is_ours() {
 
 @test "AB#706: a nonexistent core.hooksPath directory reads as not ours, and the rest of the hooks check still runs" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local gone="$SCRATCH_PARENT/does-not-exist/scripts/git-hooks"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$gone"
 
@@ -721,14 +730,14 @@ assert_hookspath_value_is_ours() {
   # not prove anything about set -e inside the compare (a compare that aborted
   # the hooks section early and one that never could look the same here as
   # long as the later lines print).
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: core.hooksPath is '$gone' (expected scripts/git-hooks)"* ]]
   [[ "$output" == *"scripts/git-hooks/pre-commit is executable"* ]]
 
   # apply: unchanged behaviour — it holds no real hook, so it is safe to repoint
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"holds no real hook — safe to repoint"* ]]
@@ -819,11 +828,11 @@ assert_hookspath_value_is_ours() {
 
 @test "AB#706: --dry-run with a differently spelled same-directory core.hooksPath changes nothing" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local abs="$SCRATCH_REPO/scripts/git-hooks"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$abs"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run
+  run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --release "$REL"
   echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" != *"resolve by hand"* ]]
@@ -837,7 +846,7 @@ assert_hookspath_value_is_ours() {
 
 @test "AB#706: a symlink to a DIFFERENT directory holding a real hook still fails resolve-by-hand" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local other="$SCRATCH_PARENT/elsewhere"
   mkdir -p "$other"
   printf '#!/bin/sh\nexit 0\n' > "$other/pre-commit"; chmod +x "$other/pre-commit"
@@ -845,12 +854,12 @@ assert_hookspath_value_is_ours() {
   ln -s "$other" "$link"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$link"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: core.hooksPath is '$link'"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"holds a real hook"*"resolve by hand"* ]]
@@ -865,7 +874,7 @@ assert_hookspath_value_is_ours() {
 
 # --check must FAIL the hooksPath line and must not call it ours in any form.
 assert_check_hookspath_not_ours() {
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "--check:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: core.hooksPath is "* ]]
@@ -885,7 +894,7 @@ raw_local_hookspath() {
 
 @test "AB#706: a ~user/ core.hooksPath is where GIT expands it, not a planted in-repo '~user' path" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local user value
   user="$(id -un)"
   value="~$user/.ab706-planted/scripts/git-hooks"
@@ -901,7 +910,7 @@ raw_local_hookspath() {
 
   assert_check_hookspath_not_ours
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" != *"the same directory as scripts/git-hooks"* ]]
@@ -911,7 +920,7 @@ raw_local_hookspath() {
 
 @test "AB#706: a %(prefix)/ core.hooksPath is where GIT expands it, not a planted in-repo '%(prefix)' path" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local value="%(prefix)/git-hooks"
   mkdir -p "$SCRATCH_REPO/%(prefix)"
   ln -s "$SCRATCH_REPO/scripts/git-hooks" "$SCRATCH_REPO/%(prefix)/git-hooks"
@@ -925,7 +934,7 @@ raw_local_hookspath() {
 
 @test "AB#706: a core.hooksPath with a trailing newline is not ours, canonical or absolute, and apply rewrites it exactly" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local value
   for value in $'scripts/git-hooks\n' "$SCRATCH_REPO/scripts/git-hooks"$'\n'; do
     git -C "$SCRATCH_REPO" config --local core.hooksPath "$value"
@@ -938,13 +947,13 @@ raw_local_hookspath() {
     # so the FAIL stays one line
     [[ "$output" == *"FAIL: core.hooksPath is \$'"*"git-hooks\\n' (expected scripts/git-hooks) — git looks for \$'"*"git-hooks\\n/pre-commit', not"* ]]
 
-    run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+    run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
     echo "apply:"; echo "$output"
     [ "$status" -eq 0 ]
     [[ "$output" != *"already set"* ]]
     raw_local_hookspath; [ "$RAW" = $'scripts/git-hooks\n' ]
 
-    run bash "$SCRATCH_REPO/scripts/install.sh" --check
+    run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
     [ "$status" -eq 0 ]
     [[ "$output" == *"ok:   core.hooksPath is scripts/git-hooks"* ]]
   done
@@ -952,7 +961,7 @@ raw_local_hookspath() {
 
 @test "AB#706: an include.path override of core.hooksPath is seen; apply refuses instead of a no-op write" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local empty="$SCRATCH_PARENT/empty-hooks" cfg="$SCRATCH_PARENT/override.cfg"
   mkdir -p "$empty"
   printf '[core]\n\thooksPath = %s\n' "$empty" >"$cfg"
@@ -964,7 +973,7 @@ raw_local_hookspath() {
   [[ "$output" == *"FAIL: core.hooksPath is '$empty' (from file:$cfg, overriding .git/config's 'scripts/git-hooks')"* ]]
   [[ "$output" == *"resolve by hand"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" != *"already set"* ]]
@@ -975,7 +984,7 @@ raw_local_hookspath() {
 
 @test "AB#706: a config.worktree override of core.hooksPath (extensions.worktreeConfig) is seen" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local empty="$SCRATCH_PARENT/empty-hooks"
   mkdir -p "$empty"
   git -C "$SCRATCH_REPO" config --local extensions.worktreeConfig true
@@ -985,7 +994,7 @@ raw_local_hookspath() {
   assert_check_hookspath_not_ours
   [[ "$output" == *"FAIL: core.hooksPath is '$empty' (from file:.git/config.worktree, overriding .git/config's 'scripts/git-hooks')"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"resolve by hand"* ]]
@@ -998,14 +1007,14 @@ raw_local_hookspath() {
   # tells apply up front that its write will lose, so only asking git again
   # after the write can catch it.
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local empty="$SCRATCH_PARENT/empty-hooks"
   mkdir -p "$empty"
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
   git -C "$SCRATCH_REPO" config --local extensions.worktreeConfig true
   git -C "$SCRATCH_REPO" config --worktree core.hooksPath "$empty"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: set core.hooksPath=scripts/git-hooks in .git/config, but git still looks for '$empty/pre-commit'"*"(effective core.hooksPath from file:.git/config.worktree); resolve by hand"* ]]
@@ -1017,7 +1026,7 @@ raw_local_hookspath() {
   # names a different directory, so a string fast path that skipped the
   # oracle would call it ok.
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local elsewhere="$SCRATCH_PARENT/elsewhere"
   mkdir -p "$elsewhere/scripts/git-hooks"
   printf '#!/bin/sh\nexit 0\n' >"$elsewhere/scripts/git-hooks/pre-commit"
@@ -1025,13 +1034,13 @@ raw_local_hookspath() {
   git -C "$SCRATCH_REPO" config --local core.worktree "$elsewhere"
   raw_local_hookspath; [ "$RAW" = $'scripts/git-hooks\n' ]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "--check:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: core.hooksPath is 'scripts/git-hooks' (expected scripts/git-hooks) — git looks for '$elsewhere/scripts/git-hooks/pre-commit'"* ]]
   [[ "$output" != *"ok:   core.hooksPath"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" != *"already set"* ]]
@@ -1040,17 +1049,17 @@ raw_local_hookspath() {
 
 @test "AB#706: a config.worktree override that IS our dir warns on both paths and is not rewritten" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local abs="$SCRATCH_REPO/scripts/git-hooks"
   git -C "$SCRATCH_REPO" config --local extensions.worktreeConfig true
   git -C "$SCRATCH_REPO" config --worktree core.hooksPath "$abs"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "--check:"; echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"warn: core.hooksPath is '$abs' (from file:.git/config.worktree"*"resolve by hand at that origin"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"warn: core.hooksPath is '$abs' (from file:.git/config.worktree"* ]]
@@ -1060,11 +1069,11 @@ raw_local_hookspath() {
 
 @test "AB#706: Claude Code's absolute core.hooksPath keeps --check at exit 0, as a warn line rather than a plain ok" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local abs="$SCRATCH_REPO/scripts/git-hooks"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$abs"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"check passed."* ]]
@@ -1074,12 +1083,12 @@ raw_local_hookspath() {
 
 @test "AB#706: a core.hooksPath through an out-of-repo symlink warns, and FAILs once the symlink is repointed" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local link="$SCRATCH_PARENT/hooks-alias" empty="$SCRATCH_PARENT/empty-hooks"
   ln -s "$SCRATCH_REPO/scripts/git-hooks" "$link"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$link"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "--check:"; echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"warn: core.hooksPath is '$link' — the same directory as scripts/git-hooks"* ]]
@@ -1117,13 +1126,13 @@ plant_hook() {
 # "resolve by hand", names $3, writes nothing.
 assert_hooks_dir_refused() {
   local dir="$1" expect="$2" hook="$3"
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "--check:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: core.hooksPath is "* ]]
   [[ "$output" != *"the same directory as scripts/git-hooks"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"already holds a real hook"*"resolve by hand"* ]]
@@ -1142,7 +1151,7 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: unset hooksPath, .git/hooks/pre-commit symlinked to a script not named pre-commit, is refused" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
   plant_hook "$SCRATCH_PARENT/tools/secret-scan.sh"
   ln -s "$SCRATCH_PARENT/tools/secret-scan.sh" "$SCRATCH_REPO/.git/hooks/pre-commit"
@@ -1152,7 +1161,7 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: a foreign hooksPath dir whose pre-commit is a symlink to a differently named script is refused" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local d="$SCRATCH_PARENT/team-hooks"
   plant_hook "$SCRATCH_PARENT/tools/secret-scan.sh"
   mkdir -p "$d"
@@ -1164,7 +1173,7 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: OUR pre-commit symlinked into a foreign hooksPath dir does not make that dir ours" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local d="$SCRATCH_PARENT/team-hooks"
   mkdir -p "$d"
   ln -s "$SCRATCH_REPO/scripts/git-hooks/pre-commit" "$d/pre-commit"
@@ -1175,19 +1184,19 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: OUR pre-commit symlinked into .git/hooks (hooksPath unset) is not ours — no 'same directory' for an unset value" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
   ln -s "$SCRATCH_REPO/scripts/git-hooks/pre-commit" "$SCRATCH_REPO/.git/hooks/pre-commit"
   plant_hook "$SCRATCH_REPO/.git/hooks/pre-push"
   assert_hooks_dir_refused "$SCRATCH_REPO/.git/hooks" "" pre-push
   # the unset value is reported as unset, never as a spelling of our dir
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   [[ "$output" == *"FAIL: core.hooksPath is unset (expected scripts/git-hooks)"* ]]
 }
 
 @test "AB#706: OUR pre-commit HARDLINKED into .git/hooks or a foreign dir is not ours" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
   ln "$SCRATCH_REPO/scripts/git-hooks/pre-commit" "$SCRATCH_REPO/.git/hooks/pre-commit"
   plant_hook "$SCRATCH_REPO/.git/hooks/pre-push"
@@ -1205,7 +1214,7 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: Claude Code's absolute main-checkout value — warn and normalise from main, a correct FAIL from a linked worktree" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local wt="$SCRATCH_PARENT/wt" abs="$SCRATCH_REPO/scripts/git-hooks"
   git -C "$SCRATCH_REPO" worktree add -q --detach "$wt"
   # the worktree checks out the committed tree; overlay the installer and hook
@@ -1217,18 +1226,18 @@ assert_hooks_dir_refused() {
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$abs"
 
   # from main: the same directory, spelled absolutely — warn, exit 0
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "main --check:"; echo "$output"
   [ "$status" -eq 0 ]
   [[ "$output" == *"warn: core.hooksPath is '$abs' — the same directory as scripts/git-hooks"* ]]
 
   # from the worktree: git searches MAIN's hooks dir, not this checkout's — so
   # the worktree's own (possibly different) pre-commit does not run: FAIL
-  run bash "$wt/scripts/install.sh" --check
+  run bash "$wt/scripts/install.sh" --check-workspace
   echo "worktree --check:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: core.hooksPath is '$abs' (expected scripts/git-hooks) — git looks for '$abs/pre-commit'"* ]]
-  run bash "$wt/scripts/install.sh" --no-mcp
+  run bash "$wt/scripts/install.sh" --no-mcp --release "$REL"
   echo "worktree apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"resolve by hand"* ]]
@@ -1237,12 +1246,12 @@ assert_hooks_dir_refused() {
 
   # apply from main normalises the shared value; the relative spelling then
   # resolves per checkout, so the worktree is ours too
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "main apply:"; echo "$output"
   [ "$status" -eq 0 ]
   run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
   [ "$output" = "scripts/git-hooks" ]
-  run bash "$wt/scripts/install.sh" --check
+  run bash "$wt/scripts/install.sh" --check-workspace
   echo "worktree --check after:"; echo "$output"
   [[ "$output" == *"ok:   core.hooksPath is scripts/git-hooks"* ]]
 }
@@ -1269,19 +1278,19 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: our pre-commit missing is reported once, and apply leaves core.hooksPath alone" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local abs="$SCRATCH_REPO/scripts/git-hooks"
   git -C "$SCRATCH_REPO" config --local core.hooksPath "$abs"
   rm "$SCRATCH_REPO/scripts/git-hooks/pre-commit"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "--check:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"core.hooksPath not judged: scripts/git-hooks/pre-commit is missing"* ]]
   [[ "$output" == *"FAIL: scripts/git-hooks/pre-commit is missing or not executable"* ]]
   [[ "$output" == *"check FAILED (1 problem(s))"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"install FAILED (1 problem(s))"* ]]
@@ -1294,7 +1303,7 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: a hooksPath with '..' after a FILE or a missing component is not ours, though git's absolute form collapses it" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   [ -f "$SCRATCH_REPO/README.md" ]
   local value
   for value in "README.md/../scripts/git-hooks" "nonexistent/../scripts/git-hooks"; do
@@ -1311,7 +1320,7 @@ assert_hooks_dir_refused() {
     [[ "$output" == *"git looks for '$SCRATCH_REPO/$value/pre-commit'"* ]]
 
     # nothing real lives at the kernel path, so apply may repoint
-    run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+    run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
     echo "apply:"; echo "$output"
     [ "$status" -eq 0 ]
     [[ "$output" == *"holds no real hook — safe to repoint"* ]]
@@ -1322,7 +1331,7 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: the same '..' spelling from an include.path is refused on both paths, not a warn-only exit 0" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local cfg="$SCRATCH_PARENT/dotdot.cfg"
   printf '[core]\n\thooksPath = README.md/../scripts/git-hooks\n' >"$cfg"
   git -C "$SCRATCH_REPO" config --local include.path "$cfg"
@@ -1330,7 +1339,7 @@ assert_hooks_dir_refused() {
   assert_check_hookspath_not_ours
   [[ "$output" == *"resolve by hand at that origin"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"install.sh only writes .git/config, so resolve by hand"* ]]
@@ -1341,15 +1350,16 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: a core.hooksPath supplied by the environment (GIT_CONFIG_COUNT, GIT_CONFIG_GLOBAL) is refused and never written over" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
   plant_hook "$SCRATCH_REPO/.git/hooks/pre-push"
   # append to whatever the environment already injects (e.g. safe.directory)
   local n="${GIT_CONFIG_COUNT:-0}" mode
-  for mode in --check --no-mcp; do
+  # AB#1037: apply is a rollout; the clone's hooks wiring is --check-workspace
+  for mode in "--check-workspace" "--no-mcp --release $REL"; do
     run env "GIT_CONFIG_COUNT=$((n + 1))" "GIT_CONFIG_KEY_$n=core.hooksPath" \
       "GIT_CONFIG_VALUE_$n=$SCRATCH_REPO/scripts/git-hooks" \
-      bash "$SCRATCH_REPO/scripts/install.sh" "$mode"
+      bash "$SCRATCH_REPO/scripts/install.sh" $mode
     echo "$mode (GIT_CONFIG_COUNT):"; echo "$output"
     [ "$status" -ne 0 ]
     [[ "$output" == *"supplied by this run's environment (scope 'command'"* ]]
@@ -1363,7 +1373,7 @@ assert_hooks_dir_refused() {
   # a redirected global config is the environment too
   local alt="$SCRATCH_PARENT/alt.gitconfig"
   printf '[core]\n\thooksPath = %s\n' "$SCRATCH_REPO/scripts/git-hooks" >"$alt"
-  run env "GIT_CONFIG_GLOBAL=$alt" bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run env "GIT_CONFIG_GLOBAL=$alt" bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply (GIT_CONFIG_GLOBAL):"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"supplied by this run's environment (scope 'global'"* ]]
@@ -1373,14 +1383,14 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: a write git refuses (multi-valued core.hooksPath) is a FAIL with the summary, not a set -e abort" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   local empty="$SCRATCH_PARENT/empty-hooks"
   mkdir -p "$empty"
   git -C "$SCRATCH_REPO" config --local --add core.hooksPath "$empty"
   run git -C "$SCRATCH_REPO" config --local --get-all core.hooksPath
   [ "${#lines[@]}" -eq 2 ]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL: could not write core.hooksPath=scripts/git-hooks to .git/config (git config exited 5"*"resolve by hand"* ]]
@@ -1391,7 +1401,7 @@ assert_hooks_dir_refused() {
 
 @test "AB#706: no hooksPath in .git/config, an include.path supplying a foreign dir with real hooks — refused, nothing written" {
   make_scratch_repo
-  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp >/dev/null
+  bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL" >/dev/null
   git -C "$SCRATCH_REPO" config --local --unset core.hooksPath
   local d="$SCRATCH_PARENT/team-hooks" cfg="$SCRATCH_PARENT/team.cfg"
   plant_hook "$d/pre-commit"
@@ -1399,18 +1409,77 @@ assert_hooks_dir_refused() {
   printf '[core]\n\thooksPath = %s\n' "$d" >"$cfg"
   git -C "$SCRATCH_REPO" config --local include.path "$cfg"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   echo "--check:"; echo "$output"
   [ "$status" -ne 0 ]
   # the advice matches what apply does: resolve by hand, not "run install.sh"
   [[ "$output" == *"FAIL: core.hooksPath is '$d' (from file:$cfg) (expected scripts/git-hooks)"*"so resolve by hand"* ]]
   [[ "$output" != *"FAIL: core.hooksPath"*"run 'bash scripts/install.sh'"* ]]
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   echo "apply:"; echo "$output"
   [ "$status" -ne 0 ]
   [[ "$output" == *"already holds a real hook"*"resolve by hand"* ]]
   run git -C "$SCRATCH_REPO" config --local --get core.hooksPath
   [ "$status" -ne 0 ]
   [ -x "$d/pre-push" ]
+}
+
+# ── AB#1037 R2/SR-7: the installer suites are hermetic ──────────────────────
+# Every installer suite's setup() calls fixture_installer_env, so a store or a
+# source variable exported by whoever runs the tests never reaches a fixture
+# rollout. Without it, an exported CLAUDE_HARNESS_STORE had the fixtures roll
+# their releases into THAT store and flip its `current`.
+@test "AB#1037 (R2/SR-7): an exported release store is never touched by a fixture rollout" {
+  local outer="$FAKE_HOME/outer-store"
+  mkdir -p "$outer"
+  export CLAUDE_HARNESS_STORE="$outer" HARNESS_SOURCE="$WS" CLAUDE_HARNESS_SOURCE="$WS"
+  fixture_installer_env
+  [ -z "${HARNESS_SOURCE+set}" ]
+  [ -z "${CLAUDE_HARNESS_SOURCE+set}" ]
+  [ "$CLAUDE_HARNESS_STORE" = "$HOME/.claude-harness" ]
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$outer")" ]
+  [ "$(readlink "$HOME/.claude-harness/current")" = "releases/$REL" ]
+}
+
+@test "AB#1037 (R2/SR-7): fixture_installer_env refuses to pin a store under the real home" {
+  local real
+  real="$(perl -e 'print((getpwuid($<))[7])')"
+  run env HOME="$real" bash -c "source '${BATS_TEST_DIRNAME}/../lib/fixture-repo.bash'; fixture_installer_env"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"HOME is not a fake home"* ]]
+}
+
+# ── AB#1037: the first rollout migrates first-party skill links off a clone ──
+# The layout before releases linked ~/.claude/skills/<name> straight into a
+# clone. The rollout's preflight writes nothing, so it must judge such a link
+# as the projected link the apply pass replaces it with — not as an external
+# skill, which at the top rung refused every first rollout on a machine that
+# had installed from a clone (the gate-hooks R11 fixture's failure). A link
+# under a name the release does not have is still an unlisted external skill,
+# refused with its FAIL line before anything changes.
+@test "AB#1037: a first-party skill linked into a clone is migrated by the rollout at the top rung; any other link is still refused" {
+  [ "$(jq -r '.governance' "$WS/.claude/gate.json")" = regulated ]   # the top rung
+  mkdir -p "$FAKE_HOME/.claude/skills"
+  ln -s "$WS/home/skills/drain" "$FAKE_HOME/.claude/skills/drain"
+  ln -s "$WS/home/skills/drain" "$FAKE_HOME/.claude/skills/not-a-release-skill"
+
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
+  [ "$status" -ne 0 ]
+  grep -qF "FAIL: $FAKE_HOME/.claude/skills/not-a-release-skill is an external skill that scripts/skills-allowlist.json does not name" <<<"$output"
+  [[ "$output" != *"skills/drain is an external skill"* ]]
+  grep -qF "rollout of $REL refused — the release in effect is unchanged (none)" <<<"$output"
+  [ ! -e "$FAKE_HOME/.claude-harness/current" ]
+  [ ! -L "$FAKE_HOME/.claude-harness/current" ]
+  [ "$(readlink "$FAKE_HOME/.claude/skills/drain")" = "$WS/home/skills/drain" ]
+
+  rm "$FAKE_HOME/.claude/skills/not-a-release-skill"
+  run bash "$WS/scripts/install.sh" --no-mcp --release "$REL"
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(cd -P "$FAKE_HOME/.claude/skills/drain" && pwd)" = "$(cd -P "$FAKE_HOME/.claude-harness/releases/$REL/home/skills/drain" && pwd)" ]
+  [[ "$(readlink "$FAKE_HOME/.claude/skills/drain")" == */.claude-harness/current/home/skills/drain ]]
+  run bash "$WS/scripts/install.sh" --check
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
 }

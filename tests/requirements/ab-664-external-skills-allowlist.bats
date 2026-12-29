@@ -99,6 +99,7 @@ setup() {
   OUTSIDE="$t/outside"
   mkdir -p "$FAKE_HOME" "$OUTSIDE" "$FX_REPO/scripts" "$FX_REPO/.claude" "$FX_REPO/home/skills"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   SKILLS="$FAKE_HOME/.claude/skills"
   cp "$REPO_ROOT/scripts/install.sh" "$REPO_ROOT/scripts/governance-profile.sh" "$FX_REPO/scripts/"
   cp "$REPO_ROOT/$ALLOW_REL" "$FX_REPO/$ALLOW_REL"
@@ -329,7 +330,18 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
     "scripts/install.sh" "$ALLOW_REL" "scripts/governance-profile.sh" ".claude/gate.json" \
     "home/settings.base.json" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
   chmod +x "$repo/scripts/git-hooks/pre-commit"
-  run bash "$repo/scripts/install.sh" --no-mcp
+  # AB#1037: the harness in effect is a published RELEASE (REQ-1029), and the
+  # allowlist is read from it, so the clone gets a bare origin carrying release
+  # v9.9.9, and naming the skill is a NEW release (v9.9.10) rolled out over it.
+  local fxg=(git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false
+             -c user.name=fixture -c user.email=fixture@example.invalid)
+  "${fxg[@]}" -C "$repo" checkout -q -B main
+  "${fxg[@]}" -C "$repo" add -A
+  "${fxg[@]}" -C "$repo" commit -q --allow-empty -m "fixture release"
+  "${fxg[@]}" -C "$repo" tag v9.9.9
+  "${fxg[@]}" clone -q --bare "$repo" "$BATS_TEST_TMPDIR/origin.git"
+  "${fxg[@]}" -C "$repo" remote set-url origin "$BATS_TEST_TMPDIR/origin.git"
+  run bash "$repo/scripts/install.sh" --no-mcp --release v9.9.9
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   run bash "$repo/scripts/install.sh" --check
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
@@ -341,7 +353,16 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   [ "$status" -eq 1 ] && has_fail "$(unlisted_line hand-dropped)" || { echo "$output" >&2; return 1; }
   [ -f "$SKILLS/hand-dropped/SKILL.md" ]
 
+  # a clone's edit of the allowlist admits nothing until it is a release in effect
   printf '{"schema":"skills-allowlist/v1","allow":["hand-dropped"]}' >"$repo/$ALLOW_REL"
+  run bash "$repo/scripts/install.sh" --check
+  [ "$status" -eq 1 ] && has_fail "$(unlisted_line hand-dropped)" || { echo "$output" >&2; return 1; }
+  "${fxg[@]}" -C "$repo" add -- "$ALLOW_REL"
+  "${fxg[@]}" -C "$repo" commit -q -m "allow hand-dropped"
+  "${fxg[@]}" -C "$repo" tag v9.9.10
+  "${fxg[@]}" -C "$repo" push -q origin HEAD:refs/heads/main refs/tags/v9.9.10
+  run bash "$repo/scripts/install.sh" --no-mcp --release v9.9.10
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   run bash "$repo/scripts/install.sh" --check
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
 }
@@ -351,10 +372,17 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
 @test "AB664 apply and --check reach the skills functions the tests drive" {
   # $0 is not the file sourced, so install.sh's run-when-executed guard stays
   # closed and nothing is installed.
-  run bash -c 'f="$1"; set --; . "$f"; declare -f main project_tree check_projection' _ "$FX_REPO/scripts/install.sh"
+  run bash -c 'f="$1"; set --; . "$f"; declare -f main apply_pass rollout rollback repair project_tree check_projection' _ "$FX_REPO/scripts/install.sh"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  # main runs project_tree on apply and check_projection on --check; those run
-  # the two skills functions.
+  # AB#1037: every apply is a rollout, a rollback or a repair of the release in
+  # effect; main dispatches to those three, each runs apply_pass, and apply_pass
+  # runs project_tree. --check is still check_projection, called by main. Those
+  # run the two skills functions, so the allowlist still gates both.
+  local fn
+  for fn in rollout rollback repair; do
+    grep -qE "^[[:space:]]+${fn};?\$" <<<"$output" || { echo "main does not dispatch to $fn" >&2; return 1; }
+  done
+  [ "$(grep -cE '^[[:space:]]+apply_pass;?$' <<<"$output")" -ge 3 ]
   grep -qE '^[[:space:]]+project_tree;?$' <<<"$output"
   grep -qE '^[[:space:]]+check_projection;?$' <<<"$output"
   grep -qE '^[[:space:]]+project_skills;?$' <<<"$output"
@@ -659,7 +687,16 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   name="$(printf 'd\nFAIL: forged-name')"
   target="$(printf 'gone\nFAIL: forged-target')"
   ln -s "$target" "$SKILLS/$name"
-  run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" check check_projection
+  # AB#1037: --check judges the machine against the release in effect, so the
+  # fixture holds one in a store (a copy of the fixture repo with a manifest),
+  # and store_resolve points the check at it, as main does.
+  local store="$FAKE_HOME/.claude-harness"
+  mkdir -p "$store/releases/v1"
+  cp -R "$FX_REPO/." "$store/releases/v1/"
+  jq -n '{schema: "harness-release/v1", tag: "v1", commit: "0000000", tree: "0000000",
+          files: [{path: "scripts/install.sh", sha256: "0", blob: "0"}], links: []}' >"$store/releases/v1/.release.json"
+  ln -s releases/v1 "$store/current"
+  run bash "$BATS_FILE_TMPDIR/drive.sh" "$FX_REPO/scripts/install.sh" check store_resolve check_projection
   grep -F 'warn: ' <<<"$output" | grep -qF "$SKILLS/\$'d\\nFAIL: forged-name' is a dangling symlink → \$'gone\\nFAIL: forged-target'" \
     && ! grep -q '^FAIL: forged' <<<"$output" \
     || { echo "$output" >&2; return 1; }

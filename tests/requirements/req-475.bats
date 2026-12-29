@@ -20,8 +20,21 @@ load '../lib/fixture-repo'
 # installer rather than the one being edited — a fix in the working tree
 # would read as red (and a regression as green) until it was committed.
 # Test what's on disk now.
+# AB#1037: the harness in effect is a published RELEASE (REQ-1029), so every
+# rollout here is `install.sh --release $REL` from the throwaway clone, whose
+# bare origin carries the tag. The release is cut in the template, BEFORE any
+# test fabricates runtime fixtures in a scratch copy, so those stay untracked.
+REL=v9.9.9
+fx_git() {
+  git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false \
+      -c user.name=fixture -c user.email=fixture@example.invalid "$@"
+}
 setup_file() {
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" "scripts/install.sh"
+  fx_git -C "${BATS_FILE_TMPDIR}/template" checkout -q -B main
+  fx_git -C "${BATS_FILE_TMPDIR}/template" add -A
+  fx_git -C "${BATS_FILE_TMPDIR}/template" commit -q --allow-empty -m "fixture release"
+  fx_git -C "${BATS_FILE_TMPDIR}/template" tag "$REL"
 }
 
 setup() {
@@ -34,16 +47,19 @@ setup() {
   # note in the completion report.
   FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/req-475-fake-home.XXXXXX")"; FAKE_HOME="$(cd -P "$FAKE_HOME" && pwd)"
   export HOME="$FAKE_HOME"
+  fixture_installer_env
   # AB#540/L1: fresh child name under a just-created mktemp dir, not
   # `mktemp -d` + `rmdir` — the latter has a TOCTOU window between removing
   # the directory and fixture_repo_copy recreating it.
   SCRATCH_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/req-475-scratch-parent.XXXXXX")"; SCRATCH_PARENT="$(cd -P "$SCRATCH_PARENT" && pwd)"
   SCRATCH_REPO="$SCRATCH_PARENT/repo"
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
+  fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
+  fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
 }
 
 teardown() {
-  [ -n "${FAKE_HOME:-}" ] && rm -rf "$FAKE_HOME"
+  [ -n "${FAKE_HOME:-}" ] && fixture_rm_rf "$FAKE_HOME"
   [ -n "${SCRATCH_PARENT:-}" ] && rm -rf "$SCRATCH_PARENT"
 }
 
@@ -64,7 +80,7 @@ seed_pre_phase1_fixtures() {
 
 @test "REQ-475: de-symlink migration moves every git-ignored runtime entry byte-identical into the real ~/.claude" {
   seed_pre_phase1_fixtures
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   [ -d "$FAKE_HOME/.claude" ]
@@ -78,7 +94,7 @@ seed_pre_phase1_fixtures() {
 
 @test "REQ-475: de-symlink migration leaves zero git-ignored entries inside the repo tree afterward" {
   seed_pre_phase1_fixtures
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   [ ! -e "$SCRATCH_REPO/telemetry" ]
@@ -95,7 +111,7 @@ seed_pre_phase1_fixtures() {
 
 @test "REQ-475: de-symlink migration warns on a plain-untracked entry and does not move it" {
   seed_pre_phase1_fixtures
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   grep -qF "untracked 'adhoc-untracked.txt'" <<<"$output"
@@ -106,7 +122,7 @@ seed_pre_phase1_fixtures() {
 
 @test "REQ-475: de-symlink migration never moves a tracked file" {
   seed_pre_phase1_fixtures
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   # README.md is tracked and must stay exactly where git put it.
@@ -125,19 +141,19 @@ seed_pre_phase1_fixtures() {
 
   # A normal (non-symlink-migration) install, then a runtime entry reappears
   # inside the source tree — e.g. Claude Code ran with cwd set to the repo.
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   # Clean tree first: --check must pass before the leak is introduced, so a
   # failure below is attributable to the leak and not to ambient state.
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   [ "$status" -eq 0 ]
   grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
 
   mkdir -p "$SCRATCH_REPO/telemetry"
   printf 'oops\n' >"$SCRATCH_REPO/telemetry/leak.txt"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   [ "$status" -ne 0 ]
   grep -qF "FAIL: runtime entries still inside the repo tree" <<<"$output"
   grep -qF "telemetry" <<<"$output"
@@ -147,12 +163,12 @@ seed_pre_phase1_fixtures() {
   # The probe must filter to '!!' entries. --untracked-files=normal also emits
   # '??' lines; counting those would make --check fail on any ordinary
   # work-in-progress file, which is the user's business, not runtime leakage.
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   printf 'not gitignored, not committed either\n' >"$SCRATCH_REPO/adhoc-untracked.txt"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   [ "$status" -eq 0 ]
   grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
 }
@@ -169,7 +185,7 @@ seed_pre_phase1_fixtures() {
   printf 'accented\n' >"$SCRATCH_REPO/telemetry/café.log"
   ln -s "$SCRATCH_REPO" "$FAKE_HOME/.claude"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   # every awkward name arrived intact…
@@ -194,7 +210,7 @@ seed_pre_phase1_fixtures() {
   printf 'accented\n' >"$SCRATCH_REPO/telemetry/café.log"
   ln -s "$SCRATCH_REPO" "$FAKE_HOME/.claude"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [ "$(cat "$FAKE_HOME/.claude/telemetry/café.log")" = "accented" ]
   [ ! -e "$SCRATCH_REPO/telemetry" ]
@@ -214,7 +230,7 @@ seed_pre_phase1_fixtures() {
   printf 'telemetry-payload\n' >"$SCRATCH_REPO/telemetry/foo.txt"
   ln -s "$SCRATCH_REPO" "$FAKE_HOME/.claude"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   # project-local .claude/ stays in the repo, untouched — not swept into runtime
@@ -227,26 +243,26 @@ seed_pre_phase1_fixtures() {
 }
 
 @test "REQ-475: --check passes with a project-local .claude/ directory present" {
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   mkdir -p "$SCRATCH_REPO/.claude"
   printf '{"foo":"bar"}\n' >"$SCRATCH_REPO/.claude/settings.local.json"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   [ "$status" -eq 0 ]
   grep -qF "ok:   no runtime (git-ignored) entries inside the repo tree" <<<"$output"
 }
 
 @test "REQ-475: --check still fails on a genuine runtime leak even with .claude/ present" {
-  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp
+  run bash "$SCRATCH_REPO/scripts/install.sh" --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
 
   mkdir -p "$SCRATCH_REPO/.claude" "$SCRATCH_REPO/telemetry"
   printf '{"foo":"bar"}\n' >"$SCRATCH_REPO/.claude/settings.local.json"
   printf 'oops\n' >"$SCRATCH_REPO/telemetry/leak.txt"
 
-  run bash "$SCRATCH_REPO/scripts/install.sh" --check
+  run bash "$SCRATCH_REPO/scripts/install.sh" --check-workspace
   [ "$status" -ne 0 ]
   # Exact match on the FAIL line's straggler list: telemetry must be named and
   # .claude must not, distinguishing this from the .claude substring that
