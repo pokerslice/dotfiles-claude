@@ -539,3 +539,26 @@ CMDS
   [[ "$output" == *"could not be determined"* ]]
   [ ! -e "$WORK/PWNED" ]
 }
+
+# AB#1037 (R11) — pins the HOLD state: on a runtime installed from the release
+# store every hook resolves into <store>/releases/<tag>, which holds no .git, so
+# the gate cannot find a projection source to judge (teaching it is AB#1041).
+# Until then it must refuse a governed merge, never allow one.
+# @falsifies hook:gate-runtime-currency
+@test "REQ-710: a runtime installed from the release store cannot be judged yet, so a governed merge is refused" {
+  _harness_fixture
+  git -C "$SRC" tag v1.0.0
+  git -C "$SRC" push -q origin v1.0.0
+  run bash "$SRC/scripts/install.sh" --no-mcp --release v1.0.0
+  echo "install: status=$status output=$output"
+  [ "$status" -eq 0 ]
+  case "$(cd -P "$HOME/.claude/hooks" && pwd)" in
+    "$HOME/.claude-harness/releases/v1.0.0/home/hooks") ;;
+    *) echo "the hooks are not installed from the release store" >&2; return 1 ;;
+  esac
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"runtime currency could not be determined"* ]]
+  run grep -c '"event":"deny"' "$LOG"; [ "$output" = "1" ]
+}

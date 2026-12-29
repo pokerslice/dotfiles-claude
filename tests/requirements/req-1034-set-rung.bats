@@ -299,6 +299,112 @@ load '../lib/req-1034'
   [ "$(jq -S -c '.governance | keys' "$(rec_file)")" = '["chosen_at","chosen_by","rung"]' ]
 }
 
+# (AB#1037, SR-31) A release in the store has no .git of its own. fx_outer: the
+# harness copy at $FX is moved into a tagged repository that encloses it. Its
+# edit gate and evidence log are stubs that say yes: these tests judge only the
+# release a record names (the gate and the log have their own tests in
+# req-1034-edit-gate.bats), so they also run where a sandbox forbids the log.
+fx_outer() {
+  OUTER="${BATS_TEST_TMPDIR}/outer"
+  fx_commit "$OUTER" enclosing-tag
+  obr_fixture
+  printf 'echo "VERDICT: allow not-protected" >&2\n' >"$FX/home/hooks/gate-tracked-edit.sh"
+  printf 'hook_log_event_checked() { return 0; }\n' >"$FX/home/hooks/lib.sh"
+  mv "$FX" "$OUTER/release"
+  FX="$OUTER/release"
+}
+
+# fx_commit REPO TAG — a repository at REPO with one empty commit, tagged TAG.
+fx_commit() {
+  mkdir -p "$1"
+  git -C "$1" init -q
+  git -C "$1" -c user.email=t@example.invalid -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m "$2"
+  git -C "$1" -c tag.gpgsign=false tag "$2"
+}
+
+# installer_const NAME — a constant of scripts/install.sh, the manifest's writer.
+installer_const() { sed -n "s/^$1='\(.*\)'\$/\1/p" "${REPO_ROOT}/scripts/install.sh"; }
+
+# fx_manifest SCHEMA TAG COMMIT — a release manifest of that content.
+fx_manifest() { jq -n --arg s "$1" --arg t "$2" --arg c "$3" '{schema: $s, tag: $t, commit: $c, tree: "t", files: [], links: []}'; }
+
+# fx_release_is VALUE — a record made now by the harness copy names that release.
+fx_release_is() {
+  rm -f "$(rec_file)"
+  fx_rec set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(jq -r '.harness_release' "$(rec_file)")" = "$1" ] \
+    || { echo "want '$1', got: $(jq -c '.harness_release' "$(rec_file)")" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): a harness release inside an enclosing tagged repository records its own manifest's tag" {
+  local name schema sha=0123456789abcdef0123456789abcdef01234567
+  name="$(installer_const RELEASE_MANIFEST)"; schema="$(installer_const RELEASE_SCHEMA)"
+  [ -n "$name" ]; [ -n "$schema" ]
+  mk_target
+  fx_outer
+  fx_manifest "$schema" v9.8.7 "$sha" >"$FX/$name"
+  # with a ~/.jq that replaces what the read relies on
+  printf 'def test($re): true;\ndef error($m): "hijacked";\n' >"$HOME/.jq"
+  fx_release_is v9.8.7
+}
+
+@test "hardening (supporting, proves no scenario): a harness release whose manifest is missing, linked, unreadable or malformed records unknown, never the enclosing repository's tag" {
+  local name schema sha=0123456789abcdef0123456789abcdef01234567 m bad good="${BATS_TEST_TMPDIR}/good.json"
+  name="$(installer_const RELEASE_MANIFEST)"; schema="$(installer_const RELEASE_SCHEMA)"
+  [ -n "$name" ]; [ -n "$schema" ]
+  mk_target
+  fx_outer
+  m="$FX/$name"
+  [ "$(git -C "$FX" describe --tags --always)" = enclosing-tag ]   # what git would say
+  fx_release_is unknown
+  fx_manifest "$schema" v9.8.7 "$sha" >"$good"
+  ln -s "$good" "$m"
+  fx_release_is unknown
+  rm -f "$m"
+  if [ "$(id -u)" -ne 0 ]; then   # root reads a file of any mode
+    cp "$good" "$m"; chmod 000 "$m"
+    fx_release_is unknown
+    rm -f "$m"
+  fi
+  for bad in '' '{not json' '[]' \
+             "$(fx_manifest other/v1 v9.8.7 "$sha")" \
+             "$(fx_manifest "$schema" $'v9.8.7\n' "$sha")" \
+             "$(fx_manifest "$schema" -v9.8.7 "$sha")" \
+             "$(fx_manifest "$schema" v9.8.7 abc)" \
+             "$(cat "$good" "$good")"; do
+    printf '%s' "$bad" >"$m"
+    fx_release_is unknown || { echo "with the manifest: $bad" >&2; return 1; }
+  done
+  # The control: the good manifest is read.
+  cp "$good" "$m"
+  fx_release_is v9.8.7
+}
+
+@test "hardening (supporting, proves no scenario): a clone and a worktree of the harness still record git's answer, whatever a manifest beside it says; a broken .git records unknown, never the enclosing repository's tag" {
+  local name schema wt
+  name="$(installer_const RELEASE_MANIFEST)"; schema="$(installer_const RELEASE_SCHEMA)"
+  [ -n "$name" ]; [ -n "$schema" ]
+  mk_target
+  fx_outer
+  fx_manifest "$schema" v9.8.7 0123456789abcdef0123456789abcdef01234567 >"$FX/$name"
+  fx_commit "$FX" v1.2.3
+  fx_release_is v1.2.3
+  # the same copy, its .git a worktree's file
+  wt="$OUTER/wt"
+  git -C "$FX" worktree add -q --detach "$wt"
+  cp -R "$FX/scripts" "$FX/home" "$FX/templates" "$FX/$name" "$wt/"
+  [ -f "$wt/.git" ]
+  mv "$FX" "$OUTER/clone"
+  git -C "$OUTER/clone" worktree repair "$wt" >/dev/null 2>&1
+  FX="$wt"
+  fx_release_is v1.2.3
+  # git skips a .git directory that is no repository and searches on upwards.
+  rm -f "$wt/.git"; mkdir "$wt/.git"
+  [ "$(git -C "$wt" describe --tags --always)" = enclosing-tag ]
+  fx_release_is unknown
+}
+
 @test "hardening (supporting, proves no scenario): a changed rung keeps the legacy list it found" {
   mk_target
   mkdir -p "$TARGET/.claude"

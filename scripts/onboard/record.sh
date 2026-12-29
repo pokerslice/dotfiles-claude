@@ -12,7 +12,8 @@
 # THE RECORD. `.claude/onboarding.json` in the TARGET repository:
 #   {
 #     "schema":          "onboarding/v1",
-#     "harness_release": "<git describe --tags --always of this harness>",
+#     "harness_release": "<the release tag of this harness, or, in a clone of it,
+#                          git describe --tags --always>",
 #     "governance":      { "rung": "<ungated|profile>",
 #                          "chosen_by": "<the target repo's git user.name>",
 #                          "chosen_at": "<UTC, YYYY-MM-DDThh:mm:ssZ>" },
@@ -667,11 +668,27 @@ _git_clean() {
 }
 
 # harness_release — the release of the harness this script ships in; `unknown`
-# when it cannot be read or is not well-formed (the same rule the feedback
-# port applies to the version it reports).
+# when it cannot be read or is not well-formed (the same rules the feedback
+# port applies to the version it reports: scripts/feedback/lib.sh). A root with
+# a .git entry of its own (a clone's directory, a worktree's file) is asked with
+# git, and --git-dir names that entry, so git never searches the directories
+# above. A root without one is a release exported by scripts/install.sh: git,
+# which could only answer for an enclosing repository, is not asked (SR-31), and
+# the tag is read from the release's own manifest (RELEASE_MANIFEST and
+# RELEASE_SCHEMA in install.sh hold the same two literals). A manifest that is
+# missing, unreadable, a link or malformed gives `unknown`.
 harness_release() {
-  local v re='^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
-  v="$(_git_clean -C "$HARNESS_ROOT" describe --tags --always 2>/dev/null || true)"
+  local v="" m="$HARNESS_ROOT/.release.json" re='^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+  if [ -e "$HARNESS_ROOT/.git" ] || [ -L "$HARNESS_ROOT/.git" ]; then
+    v="$(_git_clean -C "$HARNESS_ROOT" --git-dir="$HARNESS_ROOT/.git" describe --tags --always 2>/dev/null)" || v=""
+  elif [ ! -L "$m" ] && [ -f "$m" ] && [ -r "$m" ]; then
+    # shellcheck disable=SC2016  # $schema is a jq variable, not a shell expansion
+    v="$(jq -r --arg schema 'harness-release/v1' '
+      if .schema == $schema
+         and (.tag | type == "string" and test("\\A[A-Za-z0-9._+-]+\\z"))
+         and (.commit | type == "string" and test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))
+      then .tag else error("malformed manifest") end' "$m" 2>/dev/null)" || v=""
+  fi
   [[ "$v" =~ $re ]] || v="unknown"
   printf '%s' "$v"
 }
@@ -981,8 +998,9 @@ gate_preconditions() {
 #   1 refused for want of the marker — `deny protected-no-marker`, the gate's
 #     own `BLOCKED:` line in gate_why;
 #   3 refused for another reason — any other `deny` (another runner holds the
-#     workspace, a name that cannot be judged, ...): the gate's own `BLOCKED:`
-#     line in gate_why, and no advice about a marker, which would misname it;
+#     workspace, a name that cannot be judged, a path in the release store,
+#     ...): the gate's own `BLOCKED:` line in gate_why, and no advice about a
+#     marker, which would misname it;
 #   2 it could not be asked — everything else: a `fault`, an `allow` that is not
 #     a judgement of this path, no verdict line or more than one, a line outside
 #     the vocabulary, an exit code that disagrees with the line, the gate or its
@@ -1008,7 +1026,7 @@ edit_gate_verdict() {
   fi
   case "$kind:$reason" in
     allow:no-path|allow:no-gate|allow:not-protected|allow:marker-ok|allow:outside-project|allow:override) ;;
-    deny:protected-no-marker|deny:unjudged-name|deny:workspace-held|deny:unresolvable-path|deny:path-too-long|deny:override-authorization|deny:marker-write|deny:no-jq-gated|deny:no-jq-path-bound|deny:no-jq-undecodable-path) ;;
+    deny:protected-no-marker|deny:unjudged-name|deny:workspace-held|deny:unresolvable-path|deny:path-too-long|deny:override-authorization|deny:marker-write|deny:release-store|deny:no-jq-gated|deny:no-jq-path-bound|deny:no-jq-undecodable-path) ;;
     fault:no-jq|fault:path-unresolved|fault:no-toplevel|fault:bad-gate-json) ;;
     *) gate_why="the edit gate gave no usable verdict (exit $rc; it must end with exactly one 'VERDICT:' line of its closed vocabulary, and it ended with '$(san "$line")')"
        # An exit 2 is what a deny looks like, and what bash exits with on a
