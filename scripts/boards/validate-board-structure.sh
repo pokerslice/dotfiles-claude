@@ -130,6 +130,29 @@ for profile in "${profiles[@]}"; do
     fi
   done <<<"$sections"
 
+  # 3b. The roles the declaration types as a list of names, and the states its
+  #     x-storyKind annotations make exclude each other (AB#860): a state a list
+  #     names may not carry another kind through another role. The JSON Schema
+  #     engine of check 6 cannot express the second rule.
+  while IFS= read -r fault; do
+    [ -n "$fault" ] || continue
+    echo "FAIL: $profile $fault"
+    perr=1
+  done < <(jq -r --slurpfile schema "$SCHEMA" '
+    (.states | objects) as $s
+    | ($schema[0].properties.states.properties // {} | to_entries) as $roles
+    | [$roles[] | select(.value["$ref"] == "#/$defs/platformNameList") | .key | select(. as $k | $s | has($k))] as $lists
+    | [$lists[] | select($s[.] | type != "array" or any(.[]; type != "string" or (test("\\S") | not)))] as $bad
+    | if $bad != [] then $bad[] | "maps states.\(.) to something other than a list of non-blank platform names"
+      else
+        [ $roles[] | select(.value["x-storyKind"]) | . as $r | $s[$r.key] | (arrays | .[]), strings
+          | {name: ., role: $r.key, kind: $r.value["x-storyKind"]} ]
+        | group_by(.name)[]
+        | select((map(.kind) | unique | length) > 1 and any(.[]; .role | IN($lists[])))
+        | "names the Story state \(.[0].name | tojson) as more than one kind: "
+          + (map("states.\(.role) (\(.kind))") | unique | join(", "))
+      end' "$profile" || echo "has Story state lists that could not be read")
+
   # 4. readyTag — the readiness marker is a scalar, not a section.
   if jq -e 'has("readyTag")' "$profile" >/dev/null 2>&1 &&
      ! jq -e '.readyTag | type == "string" and length > 0' "$profile" >/dev/null 2>&1; then

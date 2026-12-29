@@ -32,10 +32,10 @@ plain text. Whether pull requests were read at all is the snapshot's answer
 Work outside the Epics. A Story with no parent Epic or Feature on the page is
 a normal part of delivery, so it is a peer of the Epics: a roadmap row with
 the same progress bar (open, in progress, delivered, from the profile's
-states; a Story in a state the profile names as none of those is counted
-apart, never as open), a share of the Stories delivered in the recent window
-beside each Epic's ("Where delivery went": the shares add up to every Story
-delivered there), and a count per kind. The kind is the collector's, from the
+states; a Story closed without delivery, or in a state the profile does not
+name, is counted apart and is not in the bar), a share of the Stories delivered
+in the recent window beside each Epic's ("Where delivery went": the shares add
+up to every Story delivered there), and a count per kind. The kind is the collector's, from the
 title's leading conventional prefix; this file only counts it. A delivered
 Story is placed in the window by the date it entered its current state where
 the board records one (its latest state change, not its first delivery: a move
@@ -328,12 +328,36 @@ def main(snap_p, narr_p, out_p, strict):
     recent = [p for p in S["merged_prs"] if parse_ts(p["mergedAt"]) >= now - timedelta(days=30)]
 
     # --- epics and progress -------------------------------------------------
-    # DEFERRED: AB#860 — terminal-state-counted-open: an Epic or Feature bar's total is every state, so a Removed Story under it stays outstanding (the outside bar leaves unnamed states out).
-    # DEFERRED: AB#861 — scope-asymmetry: these progress counts are not scoped by a Story's component, while the Epic's share row (parented_stories) is.
+    # How a STORY counts, in every bar and row of the page: the profile's states,
+    # as the collector read them. DONE is for Epics and Features only (a Resolved
+    # Epic is finished, a Resolved Story is not). A snapshot from before these
+    # lists has the one list for both.
+    DELIVERED = state_names(S.get("delivered_states"))
+    IN_PROGRESS = state_names(S.get("in_progress_states"))
+    OPEN = state_names(S.get("open_states"))
+    STORY_DONE = DONE if S.get("delivered_states") is None else DELIVERED
+    CLOSED = state_names(S["closed_states"]) if S.get("closed_states") is not None else DONE - STORY_DONE - IN_PROGRESS - OPEN
+    def bucket(state):
+        if state in STORY_DONE:
+            return "delivered"
+        if state in CLOSED:
+            return "closed"
+        if state in IN_PROGRESS:
+            return "in progress"
+        if state in OPEN:
+            return "open"
+        # A state the profile does not name: not known to be open work.
+        return "other"
+    # An Epic's or Feature's (done, total, closed without delivery). A closed
+    # Story is neither outstanding nor delivered, so it is not in the total. One
+    # in a state the profile does not name is in it, as not done: with no count
+    # of its own here, leaving it out would overstate the progress.
     def feat_counts(f):
-        st = f.get("stories", {}) or {}
-        total = sum(st.values()); done = sum(v for k, v in st.items() if k in DONE)
-        return done, total
+        n = {}
+        for state, k in (f.get("stories") or {}).items():
+            n[bucket(state)] = n.get(bucket(state), 0) + k
+        closed = n.get("closed", 0)
+        return n.get("delivered", 0), sum(n.values()) - closed, closed
     epics = {e["id"]: e for e in S["epics"]}
     feats = {f["id"]: f for e in S["epics"] for f in e["features"]}
     feats.update({f["id"]: f for f in S.get("features_without_epic", [])})
@@ -341,14 +365,13 @@ def main(snap_p, narr_p, out_p, strict):
         if ref.get("epic") is not None:
             if ref["epic"] not in epics:
                 return None, None, None, False
-            d, t = feat_counts(epics[ref["epic"]])  # Stories parented to the Epic itself
-            for f in epics[ref["epic"]]["features"]:
-                a, b = feat_counts(f); d += a; t += b
-            return d, t, epics[ref["epic"]], True
+            e = epics[ref["epic"]]
+            parts = [feat_counts(x) for x in [e] + e["features"]]  # the Epic's own Stories, then its Features'
+            return (*(sum(p) for p in zip(*parts)), True)
         if ref.get("feature") is not None:
             if ref["feature"] not in feats:
                 return None, None, None, False
-            a, b = feat_counts(feats[ref["feature"]]); return a, b, feats[ref["feature"]], True
+            return (*feat_counts(feats[ref["feature"]]), True)
         return None, None, None, True
 
     # Every kept Epic and Feature the board names no component for
@@ -361,12 +384,8 @@ def main(snap_p, narr_p, out_p, strict):
     active_epics = [e for e in S["epics"] if e["state"] not in DONE]
 
     # --- work outside the Epics, and where delivery went ---------------------
-    # Every figure here is computed from the snapshot's Story facts. Delivered
-    # and in progress are the process profile's states, as the collector read
-    # them. An older snapshot without these facts gets neither view.
-    DELIVERED = state_names(S.get("delivered_states"))
-    IN_PROGRESS = state_names(S.get("in_progress_states"))
-    OPEN = state_names(S.get("open_states"))
+    # Every figure here is computed from the snapshot's Story facts. An older
+    # snapshot without these facts gets neither view.
     # DEFERRED: AB#861 — malformed-container-treated-as-absent: a non-list, non-null outside_stories reads as an older snapshot instead of being refused.
     # DEFERRED: AB#861 — partial-snapshot-silent-misread: outside_stories alone marks the newer facts; one without open_states shows open Stories as not counted.
     has_outside = isinstance(S.get("outside_stories"), list)
@@ -384,27 +403,18 @@ def main(snap_p, narr_p, out_p, strict):
     left_other = 0 if left_other is None else left_other
     if not (_int(left_other) and left_other >= 0):
         raise ValueError(f"left_to_other_component {str(left_other)[:20]!r} is not a count")
-    # DEFERRED: AB#860 — terminal-state-counted-open: open is only the profile's Ready state and in progress only its InProgress state, so another active or pre-Ready state of a customised process is not counted.
-    def bucket(state):
-        if state in DELIVERED:
-            return "delivered"
-        if state in DONE:
-            return "closed"
-        if state in IN_PROGRESS:
-            return "in progress"
-        if state in OPEN:
-            return "open"
-        # Removed, cut, or any state the profile does not name: not open work.
-        return "other"
     out_n = {"open": 0, "in progress": 0, "delivered": 0, "closed": 0, "other": 0}
     # DEFERRED: AB#861 — unhashable-snapshot-value: a list or object state or kind is hashed here and below, so the page is refused instead of the value counting as other.
     for x in outside:
         out_n[bucket(x.get("state"))] += 1
     out_all = sum(out_n.values())
-    # The bar fills like an Epic's (every done state), over the Stories whose
-    # state the profile names; one in any other state is neither outstanding nor done.
-    out_total = out_all - out_n["other"]
-    out_done = out_n["delivered"] + out_n["closed"]
+    # The bar fills like an Epic's: the delivered Stories, over those open, in
+    # progress and delivered. One closed without delivery, or in a state the
+    # profile does not name, is in neither number, and the row counts it apart.
+    out_total = out_all - out_n["closed"] - out_n["other"]
+    out_done = out_n["delivered"]
+    # Stories under the page's Epics and Features that no bar counts, said once.
+    road_closed = sum(1 for x in parented if bucket(x.get("state")) == "closed")
     kind_keys = [k for k, _ in KINDS]
     kind_n = {k: [0, 0] for k in kind_keys}  # [Stories, delivered]
     for x in outside:
@@ -791,7 +801,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         r.append(f'<text class="lane" x="{x}" y="{top-24}">{lab}</text>')
         for ri, ref in enumerate(N["roadmap"][k]):
             y = top + ri * rowh
-            d, t, obj, found = progress(ref)
+            d, t, cut_n, found = progress(ref)
             done_lane = k == "shipped"
             stroke = "var(--ok)" if done_lane else ("var(--accent)" if k == "now" else "var(--line)")
             r.append(f'<rect x="{x}" y="{y}" width="{colw-20}" height="{rowh-14}" rx="6" fill="var(--panel)" stroke="{stroke}" stroke-width="{2 if k=="now" else 1.2}"></rect>')
@@ -807,6 +817,8 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
                 r.append(f'<text class="sub" x="{x+12}" y="{y+74}">{esc(d)} of {esc(t)} stories done &middot; {esc(idtxt)}</text>')
             elif not found:
                 r.append(f'<text class="sub" x="{x+12}" y="{y+62}">not on the board &middot; {esc(idtxt)}</text>')
+            elif cut_n:
+                r.append(f'<text class="sub" x="{x+12}" y="{y+62}">every story closed undelivered &middot; {esc(idtxt)}</text>')
             elif done_lane:
                 r.append(f'<text class="sub" x="{x+12}" y="{y+62}">&#10003; complete {("&middot; " + esc(idtxt)) if idtxt else ""}</text>')
             else:
@@ -831,7 +843,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         r.append(f'<text class="sub" x="22" y="{y+74}">{esc(out_done)} of {esc(out_total)} stories done &middot; {" &middot; ".join(parts)}</text></g>')
     r.append("</svg>")
     w('<section aria-labelledby="roadmap"><h2 id="roadmap">Roadmap</h2>'
-      '<p class="muted">Progress counts Stories under each Epic or Feature on the board. Items with no Stories yet are planned but not broken down.'
+      '<p class="muted">Progress counts this project\'s Stories under each Epic or Feature on the board. Items with no Stories yet are planned but not broken down.'
       + (' Work outside the Epics (Stories with no parent: fixes, upkeep, retrospective follow-ups) is delivered beside them, in its own row.' if has_outside else '')
       + '</p>'
       + (f'<p class="small muted" id="unstamped-note">{esc(len(unstamped))} board '
@@ -844,6 +856,10 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
          + " only under another component's Epics or Features; " + ("it is" if left_other == 1 else "they are")
          + " left to that component, not counted in the work outside the Epics, its kinds or where delivery went.</p>"
          if has_outside and left_other else "")
+      + (f'<p class="small muted" id="closed-note">{esc(plural(road_closed, "Story", "Stories"))} under the Epics and Features '
+         + ("was" if road_closed == 1 else "were") + " closed without delivery, and "
+         + ("is" if road_closed == 1 else "are") + " not counted in their progress.</p>"
+         if road_closed else "")
       + f'<div class="roadbox">{"".join(r)}</div>'
       '<ul class="small muted" style="margin:0;padding-left:18px;display:grid;gap:4px">'
       + "".join(f'<li><b style="color:var(--fg)">{esc(x["label"])}</b>: {esc(x.get("text",""))}</li>' for k in ("now", "next", "later") for x in N["roadmap"][k])

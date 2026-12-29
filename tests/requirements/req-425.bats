@@ -402,3 +402,77 @@ JSON
   # Should report success for default-process.json
   grep -qE 'ok:.*default-process\.json' <<<"$output"
 }
+
+# -----------------------------------------------------------------------------
+# Optional Story state lists (AB#860)
+# -----------------------------------------------------------------------------
+
+# load_lists <bash> <profile> — what a CHILD of a shell that sourced
+# load-process.sh sees: the single in-progress state, then the three lists.
+load_lists() {
+  # shellcheck disable=SC2016  # the inner scripts expand their own variables
+  BOARD_PROFILE="$2" run "$1" -c 'source scripts/boards/load-process.sh && "$BASH" -c '\''printf "%s\n" \
+    "$STATE_STORY_IN_PROGRESS" "$STATES_STORY_OPEN_JSON" "$STATES_STORY_ACTIVE_JSON" "$STATES_STORY_REMOVED_JSON"'\'''
+}
+
+@test "REQ-425: a profile without the Story state lists loads as before; each list is its single state, or empty" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" sh
+  jq 'del(.states.storyOpen, .states.storyActive, .states.storyRemoved) | .states.storyInProgress = "In Development"' \
+    scripts/boards/default-process.json >"$p"
+  for sh in /bin/bash "$BASH"; do
+    load_lists "$sh" "$p"
+    echo "$sh: $output"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'In Development\n["New"]\n["In Development"]\n[]' ]
+  done
+  # Two single states sharing a name loaded before the lists existed, and still do.
+  jq '.states.storyDeployed = .states.storyInProgress' "$p" >"${p}.same"
+  load_lists "$BASH" "${p}.same"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-425: the Story state lists reach a child process whole, spaces and all; the claim state stays the single one" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" sh
+  jq '.states.storyOpen = ["Not started yet"] | .states.storyActive = ["In Review", "On  hold; $(x) *"]
+      | .states.storyRemoved = ["Will not do", "Cut"]' scripts/boards/default-process.json >"$p"
+  for sh in /bin/bash "$BASH"; do
+    load_lists "$sh" "$p"
+    echo "$sh: $output"
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "InDevelopment" ]
+    [ "${lines[1]}" = '["New","Not started yet"]' ]
+    [ "${lines[2]}" = '["In Review","InDevelopment","On  hold; $(x) *"]' ]
+    [ "${lines[3]}" = '["Cut","Will not do"]' ]
+  done
+}
+
+@test "REQ-425: load-process.sh refuses a Story state list that is not a list of non-blank names, naming the key" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" key bad
+  for key in storyOpen storyActive storyRemoved; do
+    for bad in '"Active"' 'null' '{"a": "Active"}' '[""]' '["Active", "  "]' '[7]' '[["Active"]]'; do
+      jq --arg k "$key" --argjson v "$bad" '.states[$k] = $v' scripts/boards/default-process.json >"$p"
+      load_lists "$BASH" "$p"
+      echo "$key = $bad -> $status: $output"
+      [ "$status" -ne 0 ]
+      [[ "$output" == *"ERROR: Board process profile is malformed: $p"*"states.${key} is not a list of non-blank state names"* ]] || return 1
+    done
+  done
+}
+
+@test "REQ-425: load-process.sh refuses a state that two Story roles give different meanings, naming both" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json"
+  jq '.states.storyRemoved = ["Removed", "On Hold"] | .states.storyActive = ["On Hold"]' scripts/boards/default-process.json >"$p"
+  load_lists /bin/bash "$p"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'the Story state "On Hold" is named as more than one kind: states.storyActive (in progress), states.storyRemoved (closed without delivery)'* ]] || return 1
+  # A list against a single state too.
+  jq '.states.storyReleased = "Resolved"' scripts/boards/default-process.json >"$p"
+  load_lists "$BASH" "$p"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'"Resolved" is named as more than one kind: states.storyActive (in progress), states.storyReleased (delivered)'* ]] || return 1
+}

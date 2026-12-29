@@ -39,8 +39,9 @@
 #     change date and the component are projected per platform below. An
 #     unknown platform has no projection and stops the run (65).
 #   * Feature and Epic progress count their Stories through hierarchy links,
-#     NOT through the component field: Stories filed before create_item stamped
-#     the component (AB#665) carry none and would otherwise vanish.
+#     never by asking the board for this component's Stories: those filed before
+#     create_item stamped the component (AB#665) carry none and would otherwise
+#     vanish.
 #   * SCOPE. On a board that stamps a component (azuredevops, or mock with
 #     AZDO_COMPONENT set) list_items is project-wide, so it answers other
 #     components' items too. Each item is judged by its OWN component field:
@@ -53,11 +54,13 @@
 #         so the page counts them in one note;
 #       - this component: kept.
 #     Dropped means: no Epic or Feature on the page, no batch-marker scan, not
-#     counted as an unparented Story. Progress counts are not scoped (above):
-#     every Story under a kept Epic or Feature counts, whatever its field. An
-#     unstamped Epic or Feature inherits nothing from its ancestors: one under
-#     another component's Epic is still kept (an unstamped Feature there is
-#     listed as without an Epic). One step of inheritance applies to Stories
+#     counted as an unparented Story, and not in the progress of a kept Epic or
+#     Feature above it. One rule scopes both views of a kept item: its progress
+#     counts and the delivery facts (parented_stories) hold the same Stories,
+#     those that do not name another component. An unstamped Epic or Feature
+#     inherits nothing from its ancestors: one under another component's Epic is
+#     still kept (an unstamped Feature there is listed as without an Epic). One
+#     step of inheritance applies to Stories
 #     only: an unstamped Story whose Epic and Feature parents are ALL another
 #     component's is left to that component, out of the work outside the
 #     Epics and the delivery facts, and only counted
@@ -211,15 +214,21 @@ while IFS= read -r -d '' fv; do fields+=("$fv"); done < <(
     printf "%s\0" "${BOARD_PLATFORM:-azuredevops}" "${WIT_EPIC:-}" "${WIT_FEATURE:-}" "${WIT_STORY:-}" \
       "${FIELD_TARGET_COMPONENT_ID:-}" "${STATE_STORY_DEPLOYED:-}" "${STATE_STORY_RELEASED:-}" \
       "${AZDO_ORG:-}" "${AZDO_PROJECT:-}" "${AZDO_COMPONENT:-}" "${GITHUB_OWNER:-}" "${GITHUB_REPO:-}" \
-      "${STATE_STORY_IN_PROGRESS:-}" "${STATE_STORY_READY:-}" OK' \
+      "${STATES_STORY_OPEN_JSON:-}" "${STATES_STORY_ACTIVE_JSON:-}" "${STATES_STORY_REMOVED_JSON:-}" OK' \
     _ "$boards_dir" </dev/null 2>/dev/null)
-if [ "${#fields[@]}" -ne 15 ] || [ "${fields[14]}" != OK ]; then
+if [ "${#fields[@]}" -ne 16 ] || [ "${fields[15]}" != OK ]; then
   die 65 "the board's configuration (board.env) or process profile could not be loaded through the port's loaders"
 fi
 platform="${fields[0]}" wit_epic="${fields[1]}" wit_feature="${fields[2]}" wit_story="${fields[3]}"
 comp_field="${fields[4]}" st_deployed="${fields[5]}" st_released="${fields[6]}"
 azdo_org="${fields[7]}" azdo_project="${fields[8]}" component="${fields[9]}"
-gh_owner="${fields[10]}" gh_repo="${fields[11]}" st_progress="${fields[12]}" st_ready="${fields[13]}"
+gh_owner="${fields[10]}" gh_repo="${fields[11]}"
+# The Story state lists are the loader's one-line JSON arrays.
+st_open="${fields[12]}" st_active="${fields[13]}" st_removed="${fields[14]}"
+for v in "$st_open" "$st_active" "$st_removed"; do
+  jq -en --argjson v "$v" '$v | type == "array"' >/dev/null 2>&1 \
+    || die 65 "the board port's load-process.sh names no Story state lists (an older board port?)"
+done
 [[ "$platform" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 65 "board.env names a BOARD_PLATFORM that is not an adapter name"
 for v in "$wit_epic" "$wit_feature" "$wit_story"; do
   [ -n "$v" ] || die 65 "the process profile names no Epic, Feature or Story type"
@@ -690,7 +699,8 @@ jq -n \
   --argjson merged_trunc "$merged_trunc" --argjson open_trunc "$open_trunc" --argjson window "$window_days" \
   --arg branch "$branch" --arg sha "$sha" --argjson nbatches "$batches" \
   --arg epic "$wit_epic" --arg feature "$wit_feature" --arg story "$wit_story" \
-  --arg dep "$st_deployed" --arg rel "$st_released" --arg prog "$st_progress" --arg ready "$st_ready" \
+  --arg dep "$st_deployed" --arg rel "$st_released" \
+  --argjson active "$st_active" --argjson open_st "$st_open" --argjson removed "$st_removed" \
   --argjson dated "$([ -n "$item_jq" ] && echo true || echo false)" \
   --argjson agents "$(count home/agents 1 -name '*.md')" \
   --argjson hooks "$(count home/hooks 1 -name '*.sh')" \
@@ -727,7 +737,8 @@ jq -n \
   | def kids($p): ($KIDS[$p | tostring] // []);
     def state_of: if . == "" then "(no state)" else . end;
     def counts: map(.state | state_of) | group_by(.) | map({key: .[0], value: length}) | from_entries;
-    def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story)] | counts;
+    # Scoped as parented_stories is: a Story naming another component is in neither.
+    def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story) | select(foreign(.id) | not)] | counts;
     # component_own: the item s field names THIS component (null on a board
     # that stamps none). Only then is its board title this component s to show.
     def own_flag($id): if $scoped == 0 then null else comp_of($id) == $component end;
@@ -821,14 +832,21 @@ jq -n \
             delivery_dates: $dated},
     forge: {platform: ($forge_platform | nn), repo_url: ($repo_url | nn), note: ($forge_note | nn),
             merged_window_days: $window, truncated: {merged: $merged_trunc, open: $open_trunc}},
+    # An EPIC s or FEATURE s finished states. A Story is never judged by these:
+    # a Resolved Epic is finished, a Resolved Story is built but not verified.
     done_states: ([$dep, $rel, "Closed", "Resolved", "Done"] | state_names),
-    # Delivered: the profile s Deployed and Released states; in progress: its
-    # InProgress state; open: its Ready state. Never typed here, so another
-    # profile s names hold. A state none of these name is not counted as open.
+    # A STORY s states, one list per count on the page. Delivered: the profile s
+    # Deployed and Released states; in progress: storyInProgress and every
+    # storyActive state; open: storyReady and every storyOpen state (the last two
+    # as load-process.sh joins them). A state none of the lists holds is counted
+    # apart, as one the profile does not name.
     delivered_states: ([$dep, $rel] | state_names),
-    # DEFERRED: AB#860 — single-in-progress-state: only the profile s storyInProgress state counts as in progress; another active state of a customised process does not.
-    in_progress_states: ([$prog] | state_names),
-    open_states: ([$ready] | state_names),
+    in_progress_states: ($active | state_names),
+    open_states: ($open_st | state_names),
+    # Closed without delivery: every storyRemoved state, and Closed and Done,
+    # which finish an item on common processes, unless the profile gives them
+    # another meaning above.
+    closed_states: ($removed + (["Closed", "Done"] - ([$dep, $rel] + $active + $open_st)) | state_names),
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
@@ -848,7 +866,7 @@ jq -n \
     # Every Story under a kept Epic or Feature that is not ANOTHER component s
     # (scoped like outside_stories: its own field decides), with where it
     # delivers into and its dates: the facts the delivery-share view is built
-    # from. (The progress counts are not scoped, see SCOPE above.)
+    # from. The progress counts (stories_of) hold the same Stories.
     parented_stories: [$items[] | select(.type == $story) | select(foreign(.id) | not)
       | $TARGET[.id | tostring] as $t | select($t != null)
       | {id, state: (.state | state_of)} + dates(.id) + $t] | sort_by(.id),
