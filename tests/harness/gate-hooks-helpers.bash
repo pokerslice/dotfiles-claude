@@ -273,7 +273,9 @@ _harness_fixture() {
   SRC="$WORK/src"
   _clone "$UP" "$SRC"
   # The legacy checkout layout (WHICH LAYOUT, above), never a plain install.
-  ( cd / && bash -c 'f="$1"; set --; . "$f"; project_tree' _ "$SRC/scripts/install.sh" ) \
+  # RUN_WORK stands in for the work directory main makes in the store (AB#1056).
+  mkdir -p "$WORK/run-work"
+  ( cd / && bash -c 'f="$1" w="$2"; set --; . "$f"; RUN_WORK="$w"; project_tree' _ "$SRC/scripts/install.sh" "$WORK/run-work" ) \
     >"$WORK/install.out" 2>&1 || { cat "$WORK/install.out"; return 1; }
   # The control `install.sh --check` used to be: the runtime just laid down is
   # judged current from $SRC by this tree's own (read-only) judgment, so a

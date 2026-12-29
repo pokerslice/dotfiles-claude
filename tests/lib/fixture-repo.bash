@@ -105,13 +105,22 @@ fixture_repo_build_validate_template() {
 # user running the tests: that is a setup() that forgot to fake it, and the
 # store pinned under it would be the real one.
 fixture_installer_env() {
-  local real_home
+  local real_home='' user
   unset CLAUDE_HARNESS_STORE HARNESS_SOURCE CLAUDE_HARNESS_SOURCE
-  # The account's home from the password database, not from $HOME.
-  # DEFERRED: AB#1056 (R27)
-  real_home="$(perl -e 'print((getpwuid($<))[7])' 2>/dev/null)" || real_home=''
-  [ -z "$real_home" ] || real_home="$(cd "$real_home" 2>/dev/null && pwd -P)" || real_home=''
-  if [ -z "${HOME:-}" ] || { [ -n "$real_home" ] && [ "$(cd "$HOME" 2>/dev/null && pwd -P)" = "$real_home" ]; }; then
+  # The account's home from the password database, not from $HOME: bash's own
+  # ~<name>, so no tool that may be missing decides it (R27). The name is
+  # checked before eval reads it, and one that yields no home is a refusal.
+  user="$(id -un 2>/dev/null)" || user=''
+  case "$user" in
+    ''|*[!A-Za-z0-9._-]*) ;;
+    *) eval "real_home=~$user" ;;
+  esac
+  real_home="$(cd "$real_home" 2>/dev/null && [ -n "$real_home" ] && pwd -P)" || real_home=''
+  if [ -z "$real_home" ]; then
+    echo "fixture_installer_env: cannot tell which home is the real one (user '${user:-unknown}') — not running installer tests that could reach it" >&2
+    return 1
+  fi
+  if [ -z "${HOME:-}" ] || [ "$(cd "$HOME" 2>/dev/null && pwd -P)" = "$real_home" ]; then
     echo "fixture_installer_env: HOME is not a fake home (${HOME:-unset}) — export a throwaway HOME first" >&2
     return 1
   fi
