@@ -68,5 +68,5 @@ fi
 # gated are never word-split into argv -- -exec passes each as a single
 # argument, so a crafted name like `x --count y.sh` cannot smuggle a flag onto
 # the linter's command line.
-shellcheck scripts/git-hooks/pre-commit scripts/git-hooks/pre-push scripts/git-hooks/reference-transaction
+shellcheck scripts/git-hooks/*
 find scripts home/hooks -name '*.sh' -exec shellcheck {} +

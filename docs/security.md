@@ -227,22 +227,35 @@ in `home/hooks/`). Limits of what ships:
 - **This repository only — a second layer inside git.** Two git hooks,
   `scripts/git-hooks/reference-transaction` and `scripts/git-hooks/pre-push`,
   wired like the `pre-commit` hook (`core.hooksPath`, set by `install.sh`),
-  refuse to move local `main` to a commit that is not on the server's last
-  fetched `main`, and refuse a push to `main`. Git runs them on the ref update,
-  not on the command text, so the evaluation, variable, quoting, continuation
-  and other-subcommand shapes in the item above do not get past them
-  (`tests/requirements/req-480-git-hooks.bats`). `main` is written in the hooks, so
-  rewriting `origin/HEAD` does not redirect them, and the move is judged in any
-  ASCII letter case, because on a case-insensitive filesystem `Main` and `main`
-  are one ref file (AB#1142). They are not shipped to other
-  projects. **Residual:** they fail open when git does not run them or cannot
-  show them the move: `git -c core.hooksPath=…` or a changed `core.hooksPath`,
-  `git push --no-verify`, a checkout whose files predate the hooks or have lost
-  them (git runs nothing, silently), a rewritten `refs/remotes/origin/main`, a
-  ref file written directly, and `git branch -M` or `-C` onto a `main` that no
-  worktree has checked out. A merge through the forge's API does not touch local
-  git at all. `CLAUDE_GATE_OVERRIDE` does not apply to them, because a command's
-  own environment reaches a git hook. The `protect-main` ruleset is the boundary.
+  refuse to move local `main` to a commit that is neither on the server's last
+  fetched `main` nor in local `main` already, and refuse a `git push` to `main`. They judge the ref, not
+  the command text, so where git runs them the evaluation, variable, quoting
+  and continuation shapes in the item above, and most other subcommands, make
+  no difference (`tests/requirements/req-480-git-hooks.bats`). `main` is written
+  in the hooks, so rewriting `origin/HEAD` does not redirect them, and the move
+  is judged in any ASCII letter case, because on a case-insensitive filesystem
+  `Main` and `main` are one ref file (AB#1142). They are not shipped to other
+  projects. The `protect-main` ruleset is the boundary; these are guardrails.
+- **Residual — ways past the two git hooks.** All unenforced here:
+  - git does not find the hooks, and says nothing. `core.hooksPath` is
+    relative, so git looks from the directory it runs the hook in. That is not
+    the top of a checkout for git started inside `.git`, with `--git-dir`,
+    `GIT_DIR` or `GIT_WORK_TREE` from elsewhere, for `git filter-branch`, or for
+    a push INTO this clone from another one. The same holds in a checkout whose
+    files predate the hooks or have lost them;
+  - git does not run them: `git push --no-verify`, `git send-pack` (no
+    `pre-push`), and git's own settings, `core.hooksPath` by config, `-c` or
+    `GIT_CONFIG_*`, and `GIT_EXEC_PATH`. `CLAUDE_GATE_OVERRIDE` does not apply;
+  - git does not show them the move: renaming or copying a branch onto `main`
+    (`git branch -m`, `-M`, `-c`, `-C`), and on older git (seen on 2.43)
+    `git symbolic-ref refs/heads/main …`.
+    Git refuses to overwrite a `main` that is checked out, but renaming or
+    deleting `main` first, or moving `HEAD`, sidesteps that;
+  - the comparison is local state: a rewritten `refs/remotes/origin/main` is
+    believed, and without one the hook allows. A ref file written directly runs
+    nothing. A name that only folds to `main` through a non-ASCII letter is not
+    recognised;
+  - a merge through the forge's API does not touch local git at all.
 - **Residual — the default branch is read from mutable local state.**
   `guard-default-branch.sh` takes the default branch from the `origin/HEAD`
   symbolic ref, then from `init.defaultBranch` (`hook_default_branch` in
@@ -1242,6 +1255,14 @@ only because the drain's § 2e battery says so, which nothing enforces. A green
 BATS run proves less than its count suggests until AB#727 lands: up to ~146
 mid-test `!` assertions in `tests/**` may be vacuous, because bats does not fail
 a test on them.
+
+The files in `scripts/git-hooks/` are tracked tree code that git runs by itself,
+outside any sandbox and with the rights of whoever runs git: `pre-commit` on
+every commit, `pre-push` on every push, `reference-transaction` on nearly every
+ref update, a fetch included (AB#1142). An uncommitted edit to one runs at once,
+and a checkout of another branch runs that branch's version. Look at that
+directory before running git in a checkout an agent has written to.
+`gate-tracked-edit.sh` covers `scripts/**` for the edit tools only.
 
 jq loads `~/.jq` into every program it runs, where a definition can replace a
 builtin, so a planted or broken `~/.jq` could change a gate's verdict. Every jq

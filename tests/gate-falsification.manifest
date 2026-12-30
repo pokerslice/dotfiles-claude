@@ -5,8 +5,8 @@
 # run alone is never accepted as evidence that the gate has teeth.
 #
 # SCOPE ("enforcement mechanism" here): each hook in home/hooks/*.sh
-# (excluding lib.sh, a library, not a gate), the real git pre-commit hook
-# (scripts/git-hooks/pre-commit — AB#523's gitleaks backstop), and each named
+# (excluding lib.sh, a library, not a gate), the real git hooks
+# (scripts/git-hooks/*: AB#523's gitleaks backstop, AB#1142's two), and each named
 # gate SECTION in scripts/validate-config.sh (an `echo "== ... =="` line, at
 # any indent — see the meta-check's own comment for why "at any indent"
 # matters), and each drain check script scripts/drain/check-*.sh that carries
@@ -21,7 +21,7 @@
 # DOMAIN BOUNDARY (B4, honestly stated rather than overclaimed): this manifest
 # — and the "hook, gate, conformance assertion" language in the drain handoff
 # (home/skills/drain/references/handoff.md) — covers home/hooks/*.sh,
-# scripts/git-hooks/pre-commit, and scripts/validate-config.sh's own gate
+# scripts/git-hooks/*, and scripts/validate-config.sh's own gate
 # sections. It does NOT yet enumerate .github/workflows/*.yml step-level
 # gates (e.g. the bats/shellcheck/validate-config CI steps themselves, or a
 # future required-check). Those are real trust-boundary enforcement this
@@ -161,8 +161,8 @@ hook:gate-tracked-edit|covered|tests/harness/gate-hooks.bats|REQ-478: a fold-awa
 hook:gate-forge-landing|covered|tests/harness/gate-forge-landing.bats|REQ-635: the runtime-path spelling of the landing call is asked, not silently allowed
 hook:session-context|covered|tests/harness/gate-hooks-session-context.bats|session-context nudges when a gated project has no work-item marker, and when the marker is stale
 hook:git-pre-commit|covered|tests/harness/gitleaks-precommit.bats|pre-commit hook blocks the commit when gitleaks (stubbed) reports a leak
-hook:git-pre-push|covered|tests/requirements/req-480-git-hooks.bats|REQ-480: a push to main is refused however it is spelled, and main on the server stays put
-hook:git-reference-transaction|covered|tests/requirements/req-480-git-hooks.bats|REQ-480: main does not move to work the server does not have, whatever command moves it
+hook:git-pre-push|covered|tests/requirements/req-480-git-hooks.bats|REQ-480: a push to main is refused in each tested spelling, and main on the server stays put
+hook:git-reference-transaction|covered|tests/requirements/req-480-git-hooks.bats|REQ-480: main does not move to work the server does not have, for each tested command
 
 # --- drain check scripts tagged `# @enforcement-gate` (scripts/drain/check-*.sh)
 

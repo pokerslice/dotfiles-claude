@@ -22,7 +22,9 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 setup() {
   TMP="$(mktemp -d "${TMPDIR:-/tmp}/req-480-git-hooks.XXXXXX")"
   export HOME="$TMP/home" GIT_CONFIG_NOSYSTEM=1 GIT_EDITOR=true
-  unset GIT_CONFIG_GLOBAL
+  # Named, not unset: with XDG_CONFIG_HOME set, `git config --global` would write
+  # to the operator's own config.
+  export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
   mkdir -p "$HOME"
   git config --global user.name bats
   git config --global user.email bats@example.com
@@ -46,7 +48,7 @@ setup() {
   git switch -q -c feature
   echo f >f.txt
   git add f.txt
-  git commit -q -m feature
+  git commit -q -m "a feature"
   git push -q origin feature
   FEATURE="$(git rev-parse HEAD)"
   export FEATURE
@@ -83,7 +85,7 @@ MOVES=(
 )
 
 # @falsifies hook:git-reference-transaction
-@test "REQ-480: main does not move to work the server does not have, whatever command moves it" {
+@test "REQ-480: main does not move to work the server does not have, for each tested command" {
   local cmd
   for cmd in "${MOVES[@]}"; do
     git config core.hooksPath /dev/null
@@ -109,7 +111,7 @@ MOVES=(
 }
 
 # @falsifies hook:git-pre-push
-@test "REQ-480: a push to main is refused however it is spelled, and main on the server stays put" {
+@test "REQ-480: a push to main is refused in each tested spelling, and main on the server stays put" {
   local cmd
   for cmd in \
     'git push -q origin feature:main' \
@@ -117,12 +119,16 @@ MOVES=(
     'B=main; git push -q origin feature:$B' \
     'sh -c "git push -q origin feature:refs/heads/main"' \
     'git push -q "$(git remote get-url origin)" feature:main' \
+    'git push -q origin "$FEATURE^{/a feature}:main"' \
+    'git push -q origin "$FEATURE~1:refs/heads/aaa"; git push -q origin feature:aaa feature:main' \
     'git push -q --delete origin main'; do
     run bash -c "$cmd"
     [ "$status" -ne 0 ] || { echo "allowed: $cmd"; false; }
     [[ "$output" == *"BLOCKED: main takes changes through a pull request"* ]] || { echo "$cmd: $output"; false; }
     [ "$(server_main)" = "$SEED" ]
   done
+  # A source with a space, and a push of several refs, still work elsewhere.
+  git push -q origin "$FEATURE^{/a feature}:refs/heads/elsewhere" feature:other
   # Control: without the hook the same push goes through.
   git -c core.hooksPath=/dev/null push -q origin feature:main
   [ "$(server_main)" = "$FEATURE" ]
@@ -149,6 +155,8 @@ MOVES=(
   git worktree add -q "$TMP/wt" -b other
   (cd "$TMP/wt" && echo o >o && git add o && git commit -q -m o)
   git gc -q
+  git log --oneline -3 >/dev/null
+  git status --short >/dev/null
   git branch -q -D main
   git branch -q main origin/main
   [ "$(local_main)" = "$FEATURE" ]
@@ -157,14 +165,103 @@ MOVES=(
 @test "REQ-480: a blocked fetch into main says what to do, and doing it works" {
   git --git-dir="$SERVER" update-ref refs/heads/main "$FEATURE"
   git switch -q -c work
-  # git moves main before origin/main here, so the hook cannot know yet
-  run git fetch -q origin main:main
+  # --refmap= keeps origin/main where it is, which a plain `git fetch origin
+  # main:main` does on older git only (newer git moves both in one transaction).
+  run git fetch --refmap= -q origin main:main
   [ "$status" -ne 0 ]
-  [[ "$output" == *"git fetch origin, then git merge --ff-only origin/main"* ]]
+  # From another branch, run exactly what is printed for it.
+  local step
+  step="$(sed -n 's/^ *on another branch:  *//p' <<<"$output")"
+  [ "$step" = 'git fetch . origin/main:main' ]
   git fetch -q origin
-  git switch -q main
-  git merge -q --ff-only origin/main
+  bash -c "$step"
   [ "$(local_main)" = "$FEATURE" ]
+  # And on main.
+  step="$(sed -n 's/^ *on main:  *//p' <<<"$output")"
+  [ "$step" = 'git merge --ff-only origin/main' ]
+  git switch -q main
+  git reset -q --hard "$SEED"
+  bash -c "$step"
+  [ "$(local_main)" = "$FEATURE" ]
+}
+
+@test "REQ-480: a main that was ahead already can be packed, reset in place and wound back, not extended" {
+  git -c core.hooksPath=/dev/null merge -q --ff-only feature
+  [ "$(local_main)" = "$FEATURE" ]
+  git gc -q
+  git pack-refs --all
+  echo x >x
+  git add x
+  git reset -q
+  git reset -q --hard
+  [ "$(local_main)" = "$FEATURE" ]
+  echo x >x
+  git add x
+  run git commit -q -m x
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$FEATURE" ]
+  git reset -q --hard origin/main
+  [ "$(local_main)" = "$SEED" ]
+}
+
+@test "REQ-480: with main ahead already, a stopped rebase can be left again" {
+  # The server and local main change the same file, main from before the hooks.
+  git switch -q -c theirs
+  echo theirs >s.txt
+  git commit -q -a -m theirs
+  git -c core.hooksPath=/dev/null push -q origin theirs:main
+  git switch -q main
+  echo ours >s.txt
+  git -c core.hooksPath=/dev/null commit -q -a -m ours
+  local ours
+  ours="$(local_main)"
+  run git pull -q --rebase origin main
+  [ "$status" -ne 0 ]
+  git rebase --abort
+  [ "$(git symbolic-ref HEAD)" = refs/heads/main ]
+  [ "$(local_main)" = "$ours" ]
+  [ -z "$(git status --porcelain)" ]
+}
+
+@test "REQ-480: after a blocked merge the printed ways out work" {
+  echo mine >>s.txt
+  run git merge -q --ff-only feature
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"git status now shows changes you did not make: git reset --merge"* ]]
+  git reset -q --merge
+  # The other branch's file is gone and the unsaved edit is still there.
+  [ ! -e f.txt ]
+  [ "$(git status --porcelain)" = " M s.txt" ]
+  git checkout -q s.txt
+  run git merge -q --no-ff feature
+  [ "$status" -ne 0 ]
+  git merge --abort
+  [ -z "$(git status --porcelain)" ]
+  [ "$(local_main)" = "$SEED" ]
+}
+
+@test "REQ-480: one fetch that moves origin/main and main together is not refused" {
+  git -c core.hooksPath=/dev/null push -q origin feature:main
+  git update-ref refs/remotes/origin/main "$SEED"
+  git switch -q feature
+  git fetch -q --atomic origin '+refs/heads/*:refs/remotes/origin/*' refs/heads/main:refs/heads/main
+  [ "$(local_main)" = "$FEATURE" ]
+}
+
+@test "REQ-480: a replace ref or a graft does not make new work look like the server's" {
+  git replace --graft origin/main "$FEATURE"
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  git replace -d "$(git --no-replace-objects rev-parse origin/main)" >/dev/null
+  echo "$(git rev-parse origin/main) $FEATURE" >"$TMP/graft"
+  run env GIT_GRAFT_FILE="$TMP/graft" git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  mkdir -p .git/info
+  cp "$TMP/graft" .git/info/grafts
+  run git update-ref refs/heads/main "$FEATURE"
+  [ "$status" -ne 0 ]
+  rm .git/info/grafts
+  [ "$(local_main)" = "$SEED" ]
 }
 
 @test "REQ-480: with nothing fetched for main there is nothing to compare with, so the hook allows" {
@@ -189,12 +286,17 @@ MOVES=(
 @test "REQ-480: main spelled in another letter case is guarded too" {
   local ref
   git switch -q feature
-  for ref in refs/heads/Main refs/heads/MAIN refs/Heads/main; do
+  for ref in refs/heads/Main refs/heads/MAIN refs/Heads/main REFS/heads/main; do
     run git update-ref "$ref" "$FEATURE"
     [ "$status" -ne 0 ] || { echo "allowed: $ref"; false; }
     [[ "$output" == *"BLOCKED: local 'main'"* ]] || { echo "$ref: $output"; false; }
     [ "$(local_main)" = "$SEED" ]
   done
+  # Every one in a transaction is judged, not only the first.
+  run git update-ref --stdin <<<"update refs/heads/Main $SEED
+update refs/heads/main $FEATURE"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
   # a name that only contains it is another branch
   git update-ref refs/heads/main2 "$FEATURE"
   git update-ref refs/heads/domain "$FEATURE"
