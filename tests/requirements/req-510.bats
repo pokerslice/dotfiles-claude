@@ -225,3 +225,29 @@ AER_REAL_STATES=(Review Approved Deprecated Retired)
 CASES
   [ "$n" -eq 11 ]
 }
+
+@test "REQ-510: a verdict names a hostile element without printing its control, line-separator or bidirectional characters raw" {
+  local p="${BATS_TEST_TMPDIR}/hostile.json" want filter n=0
+  # <text the verdict holds>|<change to the shipped profile>; $x is A, the hostile characters, Z.
+  # `~` stands for jq's pipe, since `|` separates the two columns.
+  while IFS='|' read -r want filter; do
+    n=$((n + 1))
+    jq '([27, 127, 155, 1564, 8207, 8232, 8238, 8295] | implode | "A" + . + "Z") as $x | '"${filter//\~/|}" \
+      scripts/boards/default-process.json >"$p"
+    run bash scripts/boards/validate-board-structure.sh "$p"
+    echo "$filter -> $status: $output" | cat -v
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"${want//@/A\\u001b\\u007f\\u009b\\u061c\\u200f\\u2028\\u202e\\u2067Z}"* ]] || return 1
+    [ "$(jq -Rrs '[explode[] | select(. != 10 and (. < 32 or . > 126))] | length' <<<"$output")" -eq 0 ]
+  done <<'CASES'
+names the Story state "@" as more than one kind|.states.storyActive = [$x] ~ .states.storyRemoved = [$x]
+names '@', which|.[$x] = 1
+names the unknown states role '@'|.states[$x] = "New"
+several field roles onto '@' without|.fields.pipelineUrl = $x ~ .fields.pipelineId = $x ~ del(.fieldCollapse)
+fieldCollapse['@'] as|.fields.pipelineUrl = $x ~ .fields.pipelineId = $x ~ .fieldCollapse = {($x): ["pipelineId", "rank"]}
+        ["@","pipelineId"]|.fields.pipelineUrl = "P" ~ .fields.pipelineId = "P" ~ .fieldCollapse = {P: ["pipelineId", $x]}
+onto '@' that its|.fieldCollapse[$x] = ["rank", "size"]
+fieldCollapse/A|.fieldCollapse[$x] = [7, 8]
+CASES
+  [ "$n" -eq 8 ]
+}

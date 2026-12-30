@@ -96,6 +96,9 @@ What the snapshot holds:
   component counts. That is the rule of `parented_stories` below too, so an Epic's
   progress and its delivery share are about the same Stories. (A Story under
   several Epics or Features is in the progress of each, and in one share.)
+  `other_component_stories` on each Epic (its Features included) and each Feature
+  is how many Stories were left out of its progress as another component's: a
+  count only, no id and no title.
 - On a board that stamps a component (Azure DevOps, or the mock board with a
   component set), each item is judged by its own component field:
   - **set to another component**: dropped. An Epic or Feature is not on the page,
@@ -167,8 +170,11 @@ What the snapshot holds:
   - `in_progress_states`: `storyInProgress` and every `storyActive` state.
   - `open_states`: `storyReady` and every `storyOpen` state (such as a `New` the
     board keeps beside a renamed ready state).
-  - `closed_states`, closed without delivery: every `storyRemoved` state, and
-    `Closed` and `Done` unless the profile gives them another meaning.
+  - `closed_states`: every `storyRemoved` state, and `Closed` and `Done` unless
+    the profile gives them another meaning.
+  - `undelivered_states`: the `storyRemoved` states only. These the page calls
+    closed without delivery; a Story in any other closed state it calls closed,
+    since the profile does not say whether that means delivered.
 
   A state in none of them is one the profile does not name. `done_states` is for
   Epics and Features only: a Resolved Epic is finished, a Resolved Story is not.
@@ -218,7 +224,10 @@ architecture docs. It holds:
 - `earlier`: delivery before batch markers existed, or outside them.
 - `roadmap`: `shipped`, `now`, `next`, `later`. Each entry points at an `epic` or a
   `feature` id, and the renderer computes its progress. An id that is not on the
-  board shows as "not on the board".
+  board shows as "not on the board", an entry with no id as "no board item named".
+  An item with no Stories reads "complete" only in `shipped`, only when its own
+  board state is in `done_states`, and only when `other_component_stories` is
+  zero: check both before you write that an item is finished.
 - `attention`: risks and red signals. Each has a `level` (`warn` or `info`), a
   `title`, and a `text` that states the fact and names the work item that tracks it.
   Never invent an item. To show a count, set `figure` to one the renderer computes:
@@ -254,13 +263,16 @@ from the snapshot as a peer of the Epics:
 - an **Outside the Epics** row under the roadmap, with the same progress bar as an
   Epic and its open, in-progress and delivered counts, in a neutral frame. Every
   Story is in exactly one count. The bar is the delivered Stories over those
-  three counts. A Story closed without delivery, or in a state the profile does
-  not name, is counted apart and is not in the bar. An Epic's or Feature's bar
+  three counts. A closed Story, or one in a state the profile does not name, is
+  counted apart and is not in the bar; the closed ones in two counts, "closed" and
+  "closed without delivery" (above). An Epic's or Feature's bar
   leaves out the closed ones too, and a note beside the roadmap says how many;
   one in a state the profile does not name stays in it as not done, so the bar
-  never overstates progress. When unstamped Stories sit only under
-  another component's Epics or Features, a neutral note beside the roadmap
-  says how many were left to that component (a count, no ids or titles);
+  never overstates progress. Another component's Stories are not in that bar, and
+  the item and a note say so with a count ("+N other"; a snapshot that does not
+  carry the count gets a note that it is not known). When unstamped Stories sit
+  only under another component's Epics or Features, a neutral note beside the
+  roadmap says how many were left to that component (a count, no ids or titles);
 - **Where delivery went**: the Stories delivered (the profile's delivered states)
   in the merged-PR window, as one share per Epic, per Feature with no Epic, and
   for the work outside the Epics (whenever any Story is placed in the window,

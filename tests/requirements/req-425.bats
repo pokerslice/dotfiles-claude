@@ -518,3 +518,20 @@ load_lists() {
     scripts/boards/mock.sh
   [ -z "$output" ]
 }
+
+@test "REQ-425: the refusal of a clashing state name prints no control, line-separator or bidirectional character raw" {
+  cd "$REPO_ROOT" || exit 1
+  local p="${BATS_TEST_TMPDIR}/profile.json" sh
+  # Every such character once, between ordinary text that is shown as it is.
+  jq '([10, 27, 127, 133, 155, 1564, 8206, 8207, 8232, 8233] + [range(8234; 8239)] + [range(8294; 8298)] | implode) as $bad
+      | .states.storyActive = ["Né" + $bad + "w \"x\""] | .states.storyRemoved = .states.storyActive' \
+    scripts/boards/default-process.json >"$p"
+  for sh in /bin/bash "$BASH"; do
+    load_lists "$sh" "$p"
+    echo "$sh: $status: $output" | cat -v
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'the Story state "Né\n\u001b\u007f\u0085\u009b\u061c\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069w \"x\"" is named as more than one kind: states.storyActive'* ]] || return 1
+    # What is printed is that text and the plain lines around it, nothing raw.
+    [ "$(jq -Rrs '[explode[] | select(. != 10 and (. < 32 or (. > 126 and . != 233)))] | length' <<<"$output")" -eq 0 ]
+  done
+}

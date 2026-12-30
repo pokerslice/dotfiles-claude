@@ -57,15 +57,16 @@
 #     counted as an unparented Story, and not in the progress of a kept Epic or
 #     Feature above it. One rule scopes both views of a kept item: its progress
 #     counts and the delivery facts (parented_stories) hold the same Stories,
-#     those that do not name another component. An unstamped Epic or Feature
-#     inherits nothing from its ancestors: one under another component's Epic is
-#     still kept (an unstamped Feature there is listed as without an Epic). One
-#     step of inheritance applies to Stories
-#     only: an unstamped Story whose Epic and Feature parents are ALL another
-#     component's is left to that component, out of the work outside the
-#     Epics and the delivery facts, and only counted
-#     (left_to_other_component). DEFERRED: AB#805 (see the rules in the
-#     assembly below).
+#     those that do not name another component. How many were left out of a kept
+#     item's progress is recorded on it (other_component_stories, a count only),
+#     so the page never takes them for no Stories at all. An unstamped Epic or
+#     Feature inherits nothing from its ancestors: one under another component's
+#     Epic is still kept (an unstamped Feature there is listed as without an
+#     Epic). One step of inheritance applies to Stories only: an unstamped Story
+#     whose Epic and Feature parents are ALL another component's is left to that
+#     component, out of the work outside the Epics and the delivery facts, and
+#     only counted (left_to_other_component). DEFERRED: AB#805 (see the rules in
+#     the assembly below).
 #     On github the repository is the component, nothing is dropped, and
 #     `component_stamped` is null: the adapter itself answers only the
 #     configured repository's issues from a Project that holds several.
@@ -205,10 +206,17 @@ trap cleanup EXIT
 
 # --- board context: the port's own loaders, in a subshell, in the repo --------
 # NUL-separated: a board.env value may hold any byte but NUL.
+# What load-process.sh sets is always the profile's, so each such name is unset
+# first: one exported by the calling shell (another project's, say) must not pass
+# for the answer of a loader that does not set it. The board.env names stay: for
+# those the environment wins by contract (load-config.sh § Precedence), and the
+# port read below follows the same rule.
 fields=()
 # shellcheck disable=SC2016  # the inner script expands its OWN variables
 while IFS= read -r -d '' fv; do fields+=("$fv"); done < <(
   cd "$top" && bash -c '
+    unset WIT_EPIC WIT_FEATURE WIT_STORY FIELD_TARGET_COMPONENT_ID STATE_STORY_DEPLOYED STATE_STORY_RELEASED \
+      STATES_STORY_OPEN_JSON STATES_STORY_ACTIVE_JSON STATES_STORY_REMOVED_JSON
     . "$1/load-config.sh" >/dev/null 2>&1 || exit 0
     . "$1/load-process.sh" >/dev/null 2>&1 || exit 0
     printf "%s\0" "${BOARD_PLATFORM:-azuredevops}" "${WIT_EPIC:-}" "${WIT_FEATURE:-}" "${WIT_STORY:-}" \
@@ -739,10 +747,18 @@ jq -n \
     def counts: map(.state | state_of) | group_by(.) | map({key: .[0], value: length}) | from_entries;
     # Scoped as parented_stories is: a Story naming another component is in neither.
     def stories_of($p): [kids($p)[] | ($I[tostring] // empty) | select(.type == $story) | select(foreign(.id) | not)] | counts;
+    # How many Stories under the items $all are left out of the progress of the
+    # items $shown among them: each once, a number only (no id, no title). $all
+    # also holds an Epic s Features that are another component s and so not on
+    # the page, or an Epic with only those would look like one with no Stories.
+    def left_out($all; $shown):
+      def under: [.[] | kids(.)[] | ($I[tostring] // empty) | select(.type == $story) | .id] | unique;
+      ($all | under) - ($shown | under | map(select(foreign(.) | not))) | length;
     # component_own: the item s field names THIS component (null on a board
     # that stamps none). Only then is its board title this component s to show.
     def own_flag($id): if $scoped == 0 then null else comp_of($id) == $component end;
-    def feat($f): $f + {component_stamped: stamp_flag($f.id), component_own: own_flag($f.id), stories: stories_of($f.id)};
+    def feat($f): $f + {component_stamped: stamp_flag($f.id), component_own: own_flag($f.id), stories: stories_of($f.id),
+                       other_component_stories: left_out([$f.id]; [$f.id])};
     # A Story s date field $k, to the second, or null when the board has none,
     # one of another shape, or one more than a day after this snapshot (the
     # batch-marker rule): only a dated Story can be placed in a window.
@@ -843,15 +859,22 @@ jq -n \
     delivered_states: ([$dep, $rel] | state_names),
     in_progress_states: ($active | state_names),
     open_states: ($open_st | state_names),
-    # Closed without delivery: every storyRemoved state, and Closed and Done,
-    # which finish an item on common processes, unless the profile gives them
-    # another meaning above.
+    # Closed, so neither outstanding nor delivered: every storyRemoved state, and
+    # Closed and Done, which finish an item on common processes, unless the
+    # profile gives them another meaning above. Only the storyRemoved ones are
+    # known to be closed WITHOUT DELIVERY (undelivered_states): what Closed and
+    # Done mean on a board whose profile does not say is not known.
     closed_states: ($removed + (["Closed", "Done"] - ([$dep, $rel] + $active + $open_st)) | state_names),
+    undelivered_states: ($removed | state_names),
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
+    # stories: the Epic s own, by state; other_component_stories: left out of the
+    # whole Epic, its Features included (left_out).
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
+      | [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature)] as $fs
       | $e + {component_stamped: stamp_flag($e.id), component_own: own_flag($e.id), stories: stories_of($e.id),
-              features: [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature) | select(kept) | feat(.)]}],
+              other_component_stories: left_out([$e.id, $fs[].id]; [$e.id, ($fs[] | select(kept) | .id)]),
+              features: [$fs[] | select(kept) | feat(.)]}],
     features_without_epic: [$items[] | select(.type == $feature) | select(kept)
       | select($UNDER_EPIC[.id | tostring] != true) | feat(.)],
     unparented_stories: ($outside | counts),

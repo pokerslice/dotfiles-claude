@@ -32,8 +32,8 @@ plain text. Whether pull requests were read at all is the snapshot's answer
 Work outside the Epics. A Story with no parent Epic or Feature on the page is
 a normal part of delivery, so it is a peer of the Epics: a roadmap row with
 the same progress bar (open, in progress, delivered, from the profile's
-states; a Story closed without delivery, or in a state the profile does not
-name, is counted apart and is not in the bar), a share of the Stories delivered
+states; a closed Story, or one in a state the profile does not name, is counted
+apart and is not in the bar), a share of the Stories delivered
 in the recent window beside each Epic's ("Where delivery went": the shares add
 up to every Story delivered there), and a count per kind. The kind is the collector's, from the
 title's leading conventional prefix; this file only counts it. A delivered
@@ -56,6 +56,15 @@ the id beside it, and only that text is cut with an ellipsis: the id and the
 left to another component (every Epic and Feature parent is that component's)
 are in none of these views; the page gives their count beside the roadmap,
 never an id or a title.
+
+Progress of an Epic or Feature. The bar is the delivered Stories over those not
+closed. A closed Story is called closed WITHOUT DELIVERY only when the profile
+lists its state as that (undelivered_states); otherwise only "closed". Another
+component's Stories are in no figure, and the item says how many there are
+(other_component_stories): an item with none of this project's Stories counted
+reads "complete", "not broken into stories yet" or "every story closed" only when
+that number is known to be zero, and "complete" only when the board's own state
+for the item is a finished one as well.
 
 Batches. Only the newest batch can be the current one, and only while one of
 its items is still only claimed AND (its newest marker is younger than
@@ -248,8 +257,8 @@ def shares(counts):
     return out
 
 
-def board_text(s, n):
-    """Board text for one inline run beside a computed value: bidirectional
+def board_text(s, n=255):
+    """Board or profile text for one inline run: bidirectional
     controls stripped, cut to n characters, escaped, and isolated."""
     return f"<bdi>{esc(BIDI.sub('', str(s))[:n])}</bdi>"
 
@@ -337,9 +346,15 @@ def main(snap_p, narr_p, out_p, strict):
     OPEN = state_names(S.get("open_states"))
     STORY_DONE = DONE if S.get("delivered_states") is None else DELIVERED
     CLOSED = state_names(S["closed_states"]) if S.get("closed_states") is not None else DONE - STORY_DONE - IN_PROGRESS - OPEN
+    # The closed states the profile says end a Story WITHOUT delivery. Of any
+    # other closed Story (and in a snapshot from before this list) the page
+    # says only that it is closed.
+    UNDELIVERED = state_names(S.get("undelivered_states"))
     def bucket(state):
         if state in STORY_DONE:
             return "delivered"
+        if state in UNDELIVERED:
+            return "undelivered"
         if state in CLOSED:
             return "closed"
         if state in IN_PROGRESS:
@@ -348,31 +363,51 @@ def main(snap_p, narr_p, out_p, strict):
             return "open"
         # A state the profile does not name: not known to be open work.
         return "other"
-    # An Epic's or Feature's (done, total, closed without delivery). A closed
-    # Story is neither outstanding nor delivered, so it is not in the total. One
+    # An Epic's or Feature's (done, total, closed, of those without delivery). A
+    # closed Story is neither outstanding nor delivered, so it is not in the total. One
     # in a state the profile does not name is in it, as not done: with no count
     # of its own here, leaving it out would overstate the progress.
     def feat_counts(f):
         n = {}
         for state, k in (f.get("stories") or {}).items():
             n[bucket(state)] = n.get(bucket(state), 0) + k
-        closed = n.get("closed", 0)
-        return n.get("delivered", 0), sum(n.values()) - closed, closed
+        cut = n.get("undelivered", 0)
+        closed = n.get("closed", 0) + cut
+        return n.get("delivered", 0), sum(n.values()) - closed, closed, cut
+    # How many Stories under an Epic (its Features included) or a Feature are
+    # another component's, so in none of its figures: a count, or None when the
+    # snapshot does not say (one from before this field). Anything else is refused.
+    def others_of(item):
+        n = item.get("other_component_stories")
+        if n is not None and not (_int(n) and n >= 0):
+            raise ValueError(f"other_component_stories {str(n)[:20]!r} is not a count")
+        return n
     epics = {e["id"]: e for e in S["epics"]}
     feats = {f["id"]: f for e in S["epics"] for f in e["features"]}
     feats.update({f["id"]: f for f in S.get("features_without_epic", [])})
     def progress(ref):
-        if ref.get("epic") is not None:
-            if ref["epic"] not in epics:
-                return None, None, None, False
-            e = epics[ref["epic"]]
-            parts = [feat_counts(x) for x in [e] + e["features"]]  # the Epic's own Stories, then its Features'
-            return (*(sum(p) for p in zip(*parts)), True)
-        if ref.get("feature") is not None:
-            if ref["feature"] not in feats:
-                return None, None, None, False
-            return (*feat_counts(feats[ref["feature"]]), True)
-        return None, None, None, True
+        """(item, done, total, closed, of those without delivery, another
+        component's) of a roadmap entry; item is None when it is not on the board."""
+        kind = "epic" if ref.get("epic") is not None else "feature"
+        item = (epics if kind == "epic" else feats).get(ref.get(kind))
+        if item is None:
+            return None, 0, 0, 0, 0, None
+        parts = [feat_counts(x) for x in [item] + (item["features"] if kind == "epic" else [])]  # an Epic's own Stories, then its Features'
+        return (item, *(sum(p) for p in zip(*parts)), others_of(item))
+    def no_bar_text(item, lane, closed, cut, others):
+        """What an item with no open, in-progress or delivered Story says (HTML)."""
+        without = " undelivered" if closed and cut == closed else ""
+        if others:
+            if closed:
+                return f"{closed} closed{without}, +{others} other"
+            return "1 story, not this project's" if others == 1 else f"{others} stories, none this project's"
+        if others is None:
+            return f"{closed} closed{without}" if closed else "no stories counted"
+        if closed:
+            return f"every story closed{without}"
+        if lane == "shipped" and item.get("state") in DONE:
+            return "&#10003; complete"
+        return "not broken into stories yet"
 
     # Every kept Epic and Feature the board names no component for
     # (component_stamped is false), whether or not the roadmap names it: the
@@ -403,18 +438,19 @@ def main(snap_p, narr_p, out_p, strict):
     left_other = 0 if left_other is None else left_other
     if not (_int(left_other) and left_other >= 0):
         raise ValueError(f"left_to_other_component {str(left_other)[:20]!r} is not a count")
-    out_n = {"open": 0, "in progress": 0, "delivered": 0, "closed": 0, "other": 0}
+    out_n = {"open": 0, "in progress": 0, "delivered": 0, "closed": 0, "undelivered": 0, "other": 0}
     # DEFERRED: AB#861 — unhashable-snapshot-value: a list or object state or kind is hashed here and below, so the page is refused instead of the value counting as other.
     for x in outside:
         out_n[bucket(x.get("state"))] += 1
     out_all = sum(out_n.values())
     # The bar fills like an Epic's: the delivered Stories, over those open, in
-    # progress and delivered. One closed without delivery, or in a state the
-    # profile does not name, is in neither number, and the row counts it apart.
-    out_total = out_all - out_n["closed"] - out_n["other"]
+    # progress and delivered. A closed one, or one in a state the profile
+    # does not name, is in neither number, and the row counts it apart.
+    out_total = out_all - out_n["closed"] - out_n["undelivered"] - out_n["other"]
     out_done = out_n["delivered"]
     # Stories under the page's Epics and Features that no bar counts, said once.
-    road_closed = sum(1 for x in parented if bucket(x.get("state")) == "closed")
+    road_cut = sum(1 for x in parented if bucket(x.get("state")) == "undelivered")
+    road_closed = road_cut + sum(1 for x in parented if bucket(x.get("state")) == "closed")
     kind_keys = [k for k, _ in KINDS]
     kind_n = {k: [0, 0] for k in kind_keys}  # [Stories, delivered]
     for x in outside:
@@ -517,7 +553,7 @@ def main(snap_p, narr_p, out_p, strict):
     # --- links: built from the snapshot's bases, never taken from data --------
     def pr_ref(n, title=None):
         label = f"#{esc(n)}"
-        tip = f' title="{esc(title)}"' if title else ""
+        tip = f' title="{esc(BIDI.sub("", str(title)))}"' if title else ""
         if repo_url:
             return f'<a href="{esc(repo_url)}/pull/{esc(n)}"{tip}>{label}</a>'
         return f'<span{tip}>{label}</span>'
@@ -685,7 +721,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         sha_ref = f'<a href="{esc(repo_url)}/commit/{esc(sha)}">{esc(sha)}</a>'
     else:
         sha_ref = esc(sha or "unknown")
-    comp_meta = f"<span>board component: {esc(board['component'])}</span>" if board.get("component") else ""
+    comp_meta = f"<span>board component: {board_text(board['component'])}</span>" if board.get("component") else ""
     w(f"""<header class="head">
   <span class="eyebrow">Delivery status &middot; {esc(fmt_day(now))}</span>
   <h1>{esc(P['name'])}</h1>
@@ -747,7 +783,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
                 links = (" &middot; PR " + " ".join(pr_ref(n) for n in it["prs"])) if it["prs"] else ""
                 body = (f'<p><span class="pill p-{esc(it["outcome"])}">{esc(it["outcome"])}</span></p>'
                         f'<p class="small muted">{wi(it["id"])}{links}</p>')
-            w(f'<div class="card current"><h3>{esc(it["title"] or "")}</h3>{body}</div>')
+            w(f'<div class="card current"><h3>{board_text(it["title"] or "")}</h3>{body}</div>')
     else:
         w('<p class="muted">No batch is in flight.</p>')
     w("</section>")
@@ -762,7 +798,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
             links = " ".join(pr_ref(n) for n in it["prs"]) or "&mdash;"
             outcome = "unfinished" if it["outcome"] == "claimed" else it["outcome"]
             w(f'<tr><td class="when">{esc(batch_date(b).strftime("%d %b"))}</td>'
-              f'<td>{esc(note.get("summary", it["title"] or ""))}<div class="small muted">{wi(it["id"])} &middot; {esc(note.get("why", ""))}</div></td>'
+              f'<td>{esc(note["summary"]) if "summary" in note else board_text(it["title"] or "")}<div class="small muted">{wi(it["id"])} &middot; {esc(note.get("why", ""))}</div></td>'
               f'<td>{theme_chip(note.get("theme"))}</td><td><span class="pill p-{esc(outcome)}">{esc(outcome)}</span></td><td class="mono">{links}</td></tr>')
     E = N.get("earlier")
     if E:
@@ -795,13 +831,17 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     H = top + rows * rowh + 10 + (rowh if has_outside else 0)
     r = [f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="Roadmap from shipped to later">']
     r.append(f'<line x1="10" y1="{top-14}" x2="{W-10}" y2="{top-14}" stroke="var(--line)" stroke-width="2"></line>')
+    # What the cards leave out, or cannot tell, said once beside the roadmap.
+    others_shown = others_unknown = False
     r.append(f'<polygon points="{W-10},{top-19} {W},{top-14} {W-10},{top-9}" fill="var(--line)"></polygon>')
     for ci, (k, lab) in enumerate(lanes):
         x = 10 + ci * colw
         r.append(f'<text class="lane" x="{x}" y="{top-24}">{lab}</text>')
         for ri, ref in enumerate(N["roadmap"][k]):
             y = top + ri * rowh
-            d, t, cut_n, found = progress(ref)
+            item, d, t, closed_n, cut_n, others = progress(ref)
+            others_shown |= bool(others)
+            others_unknown |= item is not None and others is None
             done_lane = k == "shipped"
             stroke = "var(--ok)" if done_lane else ("var(--accent)" if k == "now" else "var(--line)")
             r.append(f'<rect x="{x}" y="{y}" width="{colw-20}" height="{rowh-14}" rx="6" fill="var(--panel)" stroke="{stroke}" stroke-width="{2 if k=="now" else 1.2}"></rect>')
@@ -814,15 +854,12 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
                 bwid = colw - 44; fill = round(bwid * d / t)
                 r.append(f'<rect x="{x+12}" y="{y+52}" width="{bwid}" height="7" rx="3.5" fill="var(--todo)" opacity=".45"></rect>')
                 r.append(f'<rect x="{x+12}" y="{y+52}" width="{max(fill,0)}" height="7" rx="3.5" fill="var(--ok)"></rect>')
-                r.append(f'<text class="sub" x="{x+12}" y="{y+74}">{esc(d)} of {esc(t)} stories done &middot; {esc(idtxt)}</text>')
-            elif not found:
-                r.append(f'<text class="sub" x="{x+12}" y="{y+62}">not on the board &middot; {esc(idtxt)}</text>')
-            elif cut_n:
-                r.append(f'<text class="sub" x="{x+12}" y="{y+62}">every story closed undelivered &middot; {esc(idtxt)}</text>')
-            elif done_lane:
-                r.append(f'<text class="sub" x="{x+12}" y="{y+62}">&#10003; complete {("&middot; " + esc(idtxt)) if idtxt else ""}</text>')
+                r.append(f'<text class="sub" x="{x+12}" y="{y+74}">{esc(d)} of {esc(t)} stories done{f", +{esc(others)} other" if others else ""} &middot; {esc(idtxt)}</text>')
+            elif rid is None:
+                r.append(f'<text class="sub" x="{x+12}" y="{y+62}">no board item named</text>')
             else:
-                r.append(f'<text class="sub" x="{x+12}" y="{y+62}">not broken into stories yet &middot; {esc(idtxt)}</text>')
+                said = no_bar_text(item, k, closed_n, cut_n, others) if item is not None else "not on the board"
+                r.append(f'<text class="sub" x="{x+12}" y="{y+62}">{said} &middot; {esc(idtxt)}</text>')
     if has_outside:
         # Work outside the Epics: a peer row of the roadmap, the same progress
         # bar as an Epic, and a neutral frame (Stories with no parent are a
@@ -837,13 +874,15 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         r.append(f'<rect x="22" y="{y+52}" width="{fill}" height="7" rx="3.5" fill="var(--ok)"></rect>')
         parts = [f'{esc(out_n["open"])} open', f'{esc(out_n["in progress"])} in progress', f'{esc(out_n["delivered"])} delivered']
         if out_n["closed"]:
-            parts.append(f'{esc(out_n["closed"])} closed without delivery')
+            parts.append(f'{esc(out_n["closed"])} closed')
+        if out_n["undelivered"]:
+            parts.append(f'{esc(out_n["undelivered"])} closed without delivery')
         if out_n["other"]:
             parts.append(f'{esc(out_n["other"])} in a state the process profile does not name (not counted)')
         r.append(f'<text class="sub" x="22" y="{y+74}">{esc(out_done)} of {esc(out_total)} stories done &middot; {" &middot; ".join(parts)}</text></g>')
     r.append("</svg>")
     w('<section aria-labelledby="roadmap"><h2 id="roadmap">Roadmap</h2>'
-      '<p class="muted">Progress counts this project\'s Stories under each Epic or Feature on the board. Items with no Stories yet are planned but not broken down.'
+      '<p class="muted">Progress counts this project\'s Stories under each Epic or Feature on the board. An item not broken into stories yet has none there.'
       + (' Work outside the Epics (Stories with no parent: fixes, upkeep, retrospective follow-ups) is delivered beside them, in its own row.' if has_outside else '')
       + '</p>'
       + (f'<p class="small muted" id="unstamped-note">{esc(len(unstamped))} board '
@@ -856,8 +895,15 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
          + " only under another component's Epics or Features; " + ("it is" if left_other == 1 else "they are")
          + " left to that component, not counted in the work outside the Epics, its kinds or where delivery went.</p>"
          if has_outside and left_other else "")
-      + (f'<p class="small muted" id="closed-note">{esc(plural(road_closed, "Story", "Stories"))} under the Epics and Features '
-         + ("was" if road_closed == 1 else "were") + " closed without delivery, and "
+      + ('<p class="small muted" id="others-note">Stories of another component also sit under some of these items. They are not in any '
+         'figure here: a count marked "other", or "not this project\'s", is how many. A full bar there does not mean the whole item is done.</p>'
+         if others_shown else "")
+      + ('<p class="small muted" id="others-unknown-note">The data for this page does not say whether Stories of another component '
+         'also sit under these items, so a figure here may not cover the whole item.</p>'
+         if others_unknown else "")
+      + (f'<p class="small muted" id="closed-note">{esc(road_closed)} of this project\'s Stories under the Epics and Features '
+         + ("was" if road_closed == 1 else "were") + " closed"
+         + ("" if not road_cut else " without delivery" if road_cut == road_closed else f" ({esc(road_cut)} of them without delivery)") + ", and "
          + ("is" if road_closed == 1 else "are") + " not counted in their progress.</p>"
          if road_closed else "")
       + f'<div class="roadbox">{"".join(r)}</div>'
@@ -867,11 +913,11 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
 
     # where delivery went, and the outside work by kind
     if has_outside:
-        dnames = " or ".join(esc(s) for s in sorted(DELIVERED)) or "a delivered state"
+        dnames = " or ".join(board_text(s) for s in sorted(DELIVERED)) or "a delivered state"
         span = ("week" if win_days == 7 else plural(win_days // 7, "week", "weeks")) if win_days % 7 == 0 \
             else ("day" if win_days == 1 else plural(win_days, "day", "days"))
         w('<section aria-labelledby="delivery"><h2 id="delivery">Where delivery went</h2>'
-          f'<p class="muted">Stories delivered ({dnames}) in the last {esc(span)}, by the Epic they deliver into, '
+          f'<p class="muted">This project\'s Stories delivered ({dnames}) in the last {esc(span)}, by the Epic they deliver into, '
           'with the work outside the Epics as a peer. A Story is placed in the window by the date it entered its '
           'current state on the board.'
           + (' That is its latest state change, not its first delivery: a Story that moved from one delivered '
@@ -906,12 +952,12 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
               f'<p class="small muted" id="delivery-total">{esc(plural(share_total, "Story", "Stories"))} delivered in the window in all.</p>')
             if unlisted:
                 w(f'<p class="small muted" id="delivery-unlisted">{esc(plural(unlisted, "Epic or Feature", "Epics and Features"))} '
-                  + ("with no Story delivered in the window is" if unlisted == 1 else "with no Story delivered in the window are")
+                  + ("with none of these Stories delivered in the window is" if unlisted == 1 else "with none of these Stories delivered in the window are")
                   + ' not listed.</p>')
         elif undated:
-            w('<p class="muted" id="delivery-total">No Story with a known date was delivered in the window.</p>')
+            w('<p class="muted" id="delivery-total">No Story of this project with a known date was delivered in the window.</p>')
         else:
-            w('<p class="muted" id="delivery-total">No Story was delivered in the window.</p>')
+            w('<p class="muted" id="delivery-total">No Story of this project was delivered in the window.</p>')
         if window_known and by_last_change:
             w(f'<p class="small muted" id="delivery-basis">{esc(plural(by_last_change, "Story", "Stories"))} in the window '
               + ("is" if by_last_change == 1 else "are")
@@ -947,7 +993,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
         w(f'<div class="{esc(a["level"])}"><div><b>{esc(a["title"])}{figtxt}</b><p>{esc(a["text"])}</p></div></div>')
     w("</div></section>")
 
-    src_comp = f", component {esc(board['component'])}" if board.get("component") else ""
+    src_comp = f", component {board_text(board['component'])}" if board.get("component") else ""
     src_prs = f"merged and open pull requests from the forge ({esc(forge_platform)})" if prs_read else "no pull-request data"
     w(f"""<footer><span>Built by the <span class="mono">/external-status</span> skill from the board ({esc(platform)}{src_comp}), {src_prs}, and the repository at {branch} @ {esc(sha or "unknown")}.</span>
 <span>Numbers are computed from that data at generation time; summaries and theme groupings are written by the agent that ran the skill.</span></footer>

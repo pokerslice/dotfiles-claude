@@ -190,8 +190,17 @@ fi
 # of the lists has nothing to refuse here. The kinds are the x-storyKind
 # annotations of board-structure.schema.json, restated so that loading a profile
 # needs no second file; tests/requirements/req-510.bats holds the two to the
-# same verdicts.
+# same verdicts. A state name is shown as JSON with DEL, the C1 controls, the
+# line separators and the bidirectional controls escaped too (tojson escapes only
+# the C0 ones), so the message carries none of them to the terminal.
+# DEFERRED: AB#1143 — report-list-fault-stops-port: a fault in these lists, which only a report reads, refuses the whole profile, claims included.
 _profile_faults="$(jq -r '
+  def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+            | map("0123456789abcdef"[.:(. + 1)]) | add;
+  def shown: tojson | explode
+    | map(if (. >= 127 and . <= 159) or . == 1564 or . == 8206 or . == 8207
+             or (. >= 8232 and . <= 8238) or (. >= 8294 and . <= 8297)
+          then "\\u" + hex4 else [.] | implode end) | add;
   .states as $s
   | [("storyOpen", "storyActive", "storyRemoved") | select(. as $k | $s | has($k))] as $lists
   | [$lists[] | select($s[.] | type != "array" or any(.[]; type != "string" or (test("\\S") | not)))] as $bad
@@ -203,7 +212,7 @@ _profile_faults="$(jq -r '
         | {name: ., role: $r.key, kind: $r.value} ]
       | group_by(.name)[]
       | select((map(.kind) | unique | length) > 1 and any(.[]; .role | IN($lists[])))
-      | "the Story state \(.[0].name | tojson) is named as more than one kind: "
+      | "the Story state \(.[0].name | shown) is named as more than one kind: "
         + (map("states.\(.role) (\(.kind))") | unique | join(", "))
     end' "$_process_profile_file")" || _profile_faults="the Story state lists could not be read"
 if [ -n "$_profile_faults" ]; then

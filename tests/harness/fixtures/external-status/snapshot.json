@@ -14,25 +14,26 @@
   "in_progress_states": ["Active", "InDevelopment", "Resolved"],
   "open_states": ["New"],
   "closed_states": ["Closed", "Done", "Removed"],
+  "undelivered_states": ["Removed"],
   "default_branch": "main",
   "main_sha": "abc1234",
   "inventory": {"agents": 2, "hooks": 1, "skills": 3, "test_suites": 4},
   "epics": [
     {"id": 10, "type": "Agent Enabled Epic", "title": "Active epic", "state": "Active",
-     "stories": {"Deployed": 1},
+     "stories": {"Deployed": 1}, "other_component_stories": 0,
      "features": [
        {"id": 11, "type": "Agent Enabled Feature", "title": "Active feature", "state": "Active",
-        "stories": {"Deployed": 2, "New": 1}}
+        "stories": {"Deployed": 2, "New": 1}, "other_component_stories": 0}
      ]},
     {"id": 20, "type": "Agent Enabled Epic", "title": "Closed epic", "state": "Closed",
-     "stories": {},
+     "stories": {}, "other_component_stories": 0,
      "features": [
        {"id": 21, "type": "Agent Enabled Feature", "title": "Closed feature", "state": "Closed",
-        "stories": {"Deployed": 1, "Released": 1}}
+        "stories": {"Deployed": 1, "Released": 1}, "other_component_stories": 0}
      ]}
   ],
   "features_without_epic": [
-    {"id": 30, "type": "Agent Enabled Feature", "title": "Loose feature", "state": "New", "stories": {}}
+    {"id": 30, "type": "Agent Enabled Feature", "title": "Loose feature", "state": "New", "stories": {}, "other_component_stories": 0}
   ],
   "unparented_stories": {"New": 2, "InDevelopment": 1, "Deployed": 1, "Released": 1, "Closed": 1},
   "left_to_other_component": 0,
