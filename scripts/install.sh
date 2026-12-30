@@ -3767,8 +3767,9 @@ path_reaches() {
 # user's settings. The path is compared as named (path_reaches), then with each link
 # on the way to it followed, also one whose target does not exist yet, and last by
 # asking the file system whether two paths are the same directory (another mount of
-# the volume). A reason that rests on a link of this machine ends in "remove that
-# link" (settings_stage reads that). What a person must resolve (a "..", another
+# the volume). A reason that rests on a link of this machine names both ways out,
+# since the link may be one the system owns, where the grant itself is too wide
+# (settings_stage reads how it ends). What a person must resolve (a "..", another
 # pattern or variable) is refused, not guessed, and so is every grant when
 # guarded_paths cannot name them all. The two variables of the shipped settings are
 # the session's own directories. Not seen: a link to nothing that leads there by way
@@ -3819,7 +3820,7 @@ grant_reaches_store() {
     to="$([ ! -e "$p" ] || phys_of "$p")" || to=''
     [ -n "$to" ] || to="$(link_leads_to "$p")" || continue
     if why="$(path_reaches "${to%/}$rest")"; then
-      echo "$why, but only through the link $p on this machine; remove that link"
+      echo "$why, but only through the link $p on this machine; remove that link if it is yours, or take the grant out of the release"
       return 0
     fi
   done
@@ -3900,7 +3901,7 @@ settings_stage() {
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     fix="Take it out of the release's $SETTINGS_BASE_REL and publish that as a new release"
-    case "$line" in *'on this machine; remove that link') fix='The release needs no change' ;; esac
+    case "$line" in *', or take the grant out of the release') fix="To take it out, change the release's $SETTINGS_BASE_REL and publish that as a new release" ;; esac
     bad "the settings ${SRC_LABEL:-this release} renders would take away what keeps a session out of the release store: $(show_text "$line"). $fix; nothing was put into effect"
   done < <(printf '%s\n' "$rendered" | store_settings_problems)
   if [ "$PREFLIGHT_WRITES" -eq 1 ] && [ -d "$CLAUDE_DIR" ] && [ ! -L "$CLAUDE_DIR" ]; then

@@ -1764,6 +1764,143 @@ drop_object() {  # drop_object <repo> <rev>
   [ -z "$bad" ] || { echo "not judged: $bad"; return 1; }
 }
 
+# A repository whose origin/HEAD names origin/trunk and whose commit checked out
+# lacks the gate's file. MARKED is the commit that holds it, UNMARKED the one that
+# does not (AB#1160).
+trunk_repo() {  # trunk_repo <name> -- sets H, MARKED, UNMARKED
+  harness_looking_repo "$1"
+  MARKED="$(g -C "$H" rev-parse HEAD)"
+  g -C "$H" rm -q home/hooks/gate-runtime-currency.sh; g -C "$H" commit -q -m none
+  UNMARKED="$(g -C "$H" rev-parse HEAD)"
+  g -C "$H" update-ref refs/remotes/origin/trunk "$UNMARKED"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+}
+
+# A packed ref is found by its own spelling alone, on any disk.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): an origin/HEAD that names main in other letters, over a packed main, does not take a harness checkout out of the gate's scope" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo other-letters
+  g -C "$H" update-ref -d refs/remotes/origin/trunk
+  g -C "$H" update-ref refs/remotes/origin/main "$MARKED"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/MAIN
+  g -C "$H" pack-refs --all
+  [ ! -e "$H/.git/refs/remotes/origin/main" ]
+  integrate "$H"
+  assert_refused
+  grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a repository with a main that lacks the gate's file, or only branches below the name main, is no harness checkout" {
+  rolled_out_and_merging
+  runtime_differs
+  local how
+  for how in main below below-no-origin-head; do
+    trunk_repo "none-$how"
+    case "$how" in
+      main) g -C "$H" update-ref refs/remotes/origin/main "$UNMARKED" ;;
+      *)    g -C "$H" update-ref refs/remotes/origin/main/topic "$UNMARKED" ;;
+    esac
+    if [ "$how" = below-no-origin-head ]; then
+      g -C "$H" symbolic-ref -d refs/remotes/origin/HEAD
+      g -C "$H" config init.defaultBranch trunk
+    fi
+    integrate "$H"
+    assert_proceeds || { echo "$how"; return 1; }
+    [ "$(decision)" = ask ]
+    ! grep -qF 'release in effect' <<<"$GATE_OUT" || { echo "$how"; show_gate; return 1; }
+  done
+}
+
+# origin/HEAD names a branch that is gone, so every branch of origin is read. A
+# repository that renamed its default branch is no harness checkout for that
+# alone; one with a branch git cannot read counts as one.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): where origin/HEAD names a branch that is gone, a repository without the gate's file is confirmed and one with an unreadable branch is judged" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo gone
+  g -C "$H" update-ref refs/remotes/origin/release "$UNMARKED"
+  g -C "$H" update-ref refs/remotes/origin/blob "$(echo x | g -C "$H" hash-object -w --stdin)"
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  integrate "$H"
+  assert_proceeds
+  [ "$(decision)" = ask ]
+  ! grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
+  local how
+  for how in broken-ref missing-commit missing-tree; do
+    trunk_repo "gone-$how"
+    g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+    case "$how" in
+      broken-ref)     echo garbage >"$H/.git/refs/remotes/origin/other" ;;
+      missing-commit) printf '%040d\n' 1 >"$H/.git/refs/remotes/origin/other" ;;
+      missing-tree)
+        g -C "$H" update-ref refs/remotes/origin/other "$MARKED"
+        drop_object "$H" "$MARKED^{tree}" ;;
+    esac
+    integrate "$H"
+    assert_refused || { echo "$how"; return 1; }
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+  done
+}
+
+# The branches are read with diff-tree, on a repository the hook does not own.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): reading origin's branches starts none of the commands the repository's configuration names" {
+  rolled_out_and_merging
+  runtime_differs
+  printf '#!/bin/sh\necho ran >>"%s"\nexit 1\n' "$PARENT/STARTED" >"$PARENT/named"
+  chmod +x "$PARENT/named"
+  local how key
+  for how in whole partial; do
+    trunk_repo "read-$how"
+    g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+    g -C "$H" update-ref refs/remotes/origin/renamed "$MARKED"
+    for key in core.fsmonitor core.pager pager.diff-tree diff.external diff.x.command diff.x.textconv filter.x.clean; do
+      g -C "$H" config "$key" "$PARENT/named"
+    done
+    printf '* diff=x filter=x\n' >"$H/.git/info/attributes"
+    if [ "$how" = partial ]; then
+      g -C "$H" config core.repositoryformatversion 1
+      g -C "$H" config extensions.partialClone origin
+      g -C "$H" config remote.origin.promisor true
+      g -C "$H" config remote.origin.url "ext::$PARENT/named"
+      g -C "$H" config protocol.ext.allow always
+      drop_object "$H" "$MARKED^{tree}"
+      # the control: a plain git does start it
+      git -C "$H" ls-tree "$MARKED" >/dev/null 2>&1 || true
+      [ -s "$PARENT/STARTED" ] || { echo "the fixture fetches nothing"; return 1; }
+      rm -f "$PARENT/STARTED"
+    fi
+    integrate "$H"
+    assert_refused || { echo "$how"; return 1; }
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+    [ ! -e "$PARENT/STARTED" ] || { echo "$how: the gate started it"; return 1; }
+  done
+}
+
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): an origin/main that git cannot read is judged also where origin/HEAD names another branch" {
+  rolled_out_and_merging
+  runtime_differs
+  local how
+  for how in broken-ref missing-tree; do
+    trunk_repo "unreadable-$how"
+    case "$how" in
+      broken-ref)
+        mkdir -p "$H/.git/refs/remotes/origin"; echo garbage >"$H/.git/refs/remotes/origin/main" ;;
+      missing-tree)
+        g -C "$H" update-ref refs/remotes/origin/main "$MARKED"
+        drop_object "$H" "$MARKED^{tree}" ;;
+    esac
+    integrate "$H"
+    assert_refused || { echo "$how"; return 1; }
+    grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+  done
+}
+
 # @falsifies hook:gate-runtime-currency
 @test "hardening (supporting, proves no scenario): a link of the release whose target gained a trailing newline differs" {
   ln -s debugger.md "$WS/home/agents/alias.md"

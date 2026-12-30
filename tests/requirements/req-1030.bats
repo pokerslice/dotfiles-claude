@@ -665,8 +665,8 @@ in_installer() {
     operator $args v9.0.3
     [ "$status" -ne 0 ] || { echo "$args: accepted" >&2; return 1; }
     findings | grep -F 'the settings release v9.0.3 renders' | grep -F "sandbox.filesystem.allowWrite opens $PARENT/elsewhere/releases" \
-      | grep -F "only through the link $PARENT/elsewhere on this machine; remove that link. The release needs no change" \
-      | grep -vqF 'Take it out' || { echo "$args: $output" >&2; return 1; }
+      | grep -F "only through the link $PARENT/elsewhere on this machine; remove that link if it is yours, or take the grant out of the release. To take it out, change the release's home/settings.base.json and publish that as a new release" \
+      | grep -vqF 'needs no change' || { echo "$args: $output" >&2; return 1; }
     findings | grep -F 'sandbox.filesystem.allowWrite opens ~/.claude for writing' \
       | grep -qF "Take it out of the release's home/settings.base.json" || { echo "$args: $output" >&2; return 1; }
     [ "$(readlink "$STORE/current")" = "releases/$REL_A" ]
@@ -687,6 +687,10 @@ in_installer() {
   check; [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   ln -s "$STORE" "$HOME/work"
   check; reports "sandbox.filesystem.allowWrite opens ~/work for writing" "a link into the store"
+  # the link may be the system's own, so both ways out are named here too
+  findings | grep -F 'sandbox.filesystem.allowWrite opens ~/work for writing' \
+    | grep -qF "only through the link $HOME/work on this machine; remove that link if it is yours, or take the grant out of the release" \
+    || { echo "$output" >&2; return 1; }
 }
 
 # exposed_section <root> -- the section of <root>'s validate-config.sh that judges

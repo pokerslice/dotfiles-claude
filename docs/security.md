@@ -419,9 +419,15 @@ pre-filter cannot see), `find -exec`/`-execdir`, `parallel` — is not detected 
 all, so it is not gated. `DEFERRED: AB#649`.
 
 **What the runtime is judged against.** This holds for a merge of a **harness
-repository**: one that holds the gate's own file on its default branch, or in the
-commit checked out, and one of which git cannot tell (`hook_is_harness`). An object a
-partial clone lacks is not fetched, since the repository's configuration names the
+repository**: one that holds the gate's own file on the branch of origin that
+`origin/HEAD` names (`init.defaultBranch` where it names none), on origin's `main`, or
+in the commit checked out, and one of which git cannot tell (`hook_is_harness`). Where
+the branch so named is not there, as after a rename of origin's default branch and a
+pruning fetch, every branch of origin is read. Those are origin's branches as the clone
+last fetched them. Unenforced: while the named branch is there, a default branch that
+goes by neither name is not looked at, so a merge from such a clone, with a commit
+checked out that lacks the file, is not judged. An object a partial clone lacks is not
+fetched, since the repository's configuration names the
 command that would: `GIT_NO_LAZY_FETCH` prevents it, and a git that does not know that
 variable is left no transport, alias or bundle address it could use (`_hook_git`;
 tested with the installed git made to ignore the variable, not with an old one). In any
@@ -1370,9 +1376,12 @@ outside the sandbox, and today it may: such a change is detected when somebody r
 
 **When a machine has this.** Only after it has rolled out a release that holds
 AB#1039. Until then, and again after a rollback to an older release, the settings in
-effect name neither the entries themselves nor any `denyWrite` path. `--check` and a
-plain run pass in both states, because the installer of the release in effect gives
-the verdict and an older one does not know these rules.
+effect name neither the entries themselves nor any `denyWrite` path. Where the release
+in effect takes the AB#1073 handoff, `--check` and a plain run pass in both states,
+because that release's installer gives the verdict and an older one does not know
+these rules. A release from before AB#1073 takes no handoff: this installer
+refuses to roll back to it or repair it, and `--check` fails on it (the note on older
+releases is under "Known limitations" in [`architecture.md`](architecture.md)).
 
 **What denies a change, and by which mechanism:**
 
@@ -1420,7 +1429,9 @@ the `defaultMode` of `permissions`, or in place of the `permissions` or `hooks` 
 the types of other settings, and what is inside `hooks`, are not judged there.
 `scripts/validate-config.sh` judges this repo's settings files with the same function,
 so such a release is not made here. The judgment is the release's own installer's: a
-release from before AB#1039 is put into effect without it.
+release from before AB#1039 that takes the AB#1073 handoff is put into effect without
+it. One from before AB#1073 is not put into effect at all (`release_protocol_problem`
+in `scripts/install.sh`; the same note in [`architecture.md`](architecture.md)).
 
 How a write grant (`allowWrite`, `additionalDirectories`, an `Edit` allow rule) is
 judged: letter case, `~`, `$HOME`, a trailing `/**`, the symlinks on the way and
