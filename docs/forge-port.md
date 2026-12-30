@@ -333,11 +333,12 @@ prints no verdict.
 
 #### `get_checks` on GitHub
 
-The `github` adapter reads over REST, in several requests: the proposal's head
-commit (`pulls/{id}`), that commit's check runs (`commits/{sha}/check-runs`,
-`filter=latest`) and commit statuses (`commits/{sha}/status`), both listings
-followed to their last page, then the head again. The id must be a pull request
-number: a branch name or a URL is refused before any request.
+The `github` adapter reads over REST: the proposal's head commit (`pulls/{id}`),
+that commit's check runs (`commits/{sha}/check-runs`, `filter=latest`), commit
+statuses (`commits/{sha}/status`) and number of check suites
+(`commits/{sha}/check-suites`), then the head again. That is five requests when
+each listing is one page, which counts for a caller that polls. The id must be a
+pull request number: a branch name or a URL is refused before any request.
 
 | GitHub says | per-check verdict |
 |---|---|
@@ -346,19 +347,33 @@ number: a branch name or a URL is refused before any request.
 | check run `queued`, `in_progress`, `waiting`, `requested` or `pending`; status `pending` | `pending` |
 | anything else: `stale`, `startup_failure`, no conclusion, a state not listed here | `failing` |
 
-- **Nothing is folded by name.** Two apps or two workflows may give a run the
-  same name, and a status may share it: each is its own entry in `checks`, so
-  none hides a failing one. `gh pr checks` shows only the newest of the runs
-  that share a name, workflow and event; this read keeps every run GitHub lists,
-  so an older failed or cancelled one that `filter=latest` still returns counts.
+- **Replaced runs.** `filter=latest` leaves out the earlier attempts within a
+  check suite, not an earlier suite. So when one app lists a check name in more
+  than one suite, the adapter also reads the commit's workflow runs
+  (`actions/runs?head_sha={sha}`). It leaves out a check run when another of the
+  same app and name is from a newer run of the same workflow and event, and that
+  job started no earlier. The newer run is the one whose latest attempt started
+  later (then the one with the higher run number), so an older run that is run
+  again becomes the newer one. As a result:
+  - while the newer run's job is queued or running, the check is `pending`;
+  - a job the newer run does not list keeps the older run's result, as in
+    `gh pr checks`;
+  - a check run of another app, workflow or event, or whose suite matches no
+    workflow run, counts, and so does a status that shares its name.
+- **Without Actions: read**, which is optional, GitHub refuses the workflow runs
+  (401, 403 or 404): every check run counts, replaced ones too, and the adapter
+  says so. Any other failure to read them fails the read.
 - **One commit.** If the head moved while its checks were read, the new head is
   read. After three reads that each saw it move, the read fails.
 - **The whole list.** A failed request or page, an answer of another shape, and
-  a listing with fewer items than GitHub says it has are each a failure.
+  a listing with fewer items than GitHub says it has are each a failure. One
+  page is one answer to one request. A listing of more than one page (over 100
+  items) counts only when two reads in a row hold the same items with the same
+  results, none twice. After four reads the read fails, so a commit with that
+  many checks can fail to read while they are changing.
 - **Very long lists.** GitHub lists the check runs of only the 1000 most recent
-  check suites of a commit. When 1000 or more runs come back the adapter reads
-  the number of suites, and more than 1000 is a failure. A commit with more than
-  1000 suites that still lists fewer than 1000 runs is not detected (unenforced).
+  check suites of a commit. A commit with more suites than that is a failure,
+  however few runs are listed.
 - **Names** of checks are text others choose. They appear only as JSON strings
   in the result, not in the read's messages.
 
@@ -380,14 +395,14 @@ is a transient platform failure and not a check verdict.
 
 A rate limit (HTTP 429, or a 403 that says so) is named as one: it is neither a
 verdict nor a refused identity, and it is not retried. HTTP 401, and any other
-403, is a [rejected identity](#a-rejected-identity-is-not-a-missing-one).
+403, is a [rejected identity](#a-rejected-identity-is-not-a-missing-one), except
+on the workflow runs (see Replaced runs).
 
-**Authority.** The requests need read access to the repository's pull requests,
+**Authority.** The read needs read access to the repository's pull requests,
 checks and commit statuses (a classic token: the `repo` scope on a private
 repository; a fine-grained token or a GitHub App: Pull requests, Checks and
-Commit statuses, read). Not verified against GitHub: that the settings page of a
-fine-grained personal access token offers a Checks permission. A token without
-it is answered 403, which this read reports as a rejected identity.
+Commit statuses, read). Optional: Actions, read (part of the classic `repo`
+scope), used only to leave out replaced runs.
 
 ### get_reviews
 
@@ -852,7 +867,7 @@ To add a platform adapter:
 
 | Version | Change |
 |---|---|
-| 1.3.1 | Clarification (AB#1065): no operation, argument, output shape or exit status changes. `get_checks` states that only a queued or running check is `pending`, and that a failed or partial read is a failure with no verdict. The `github` adapter now reads it over REST, retries transient platform failures, reports a refused identity and a rate limit as what they are, takes only a pull request number as the id, keeps checks that share a name apart, and answers `failing` (not `pending`) for a check that ended as `stale` or `startup_failure`. |
+| 1.3.1 | Clarification (AB#1065): no operation, argument or output shape changes. `get_checks` states that only a queued or running check is `pending`, and that a failed or partial read is a failure with no verdict. The `github` adapter now reads it over REST and retries transient platform failures. It reports a refused identity and a rate limit as what they are. It fails (exit `1`) on an id that is not a pull request number, such as a branch name or a URL, which it used to pass to `gh` and could answer with exit `0`; it also fails on a listing that does not hold still across its pages and on a commit with more than 1000 check suites. It lists checks that share a name apart, leaving out only a run that a newer run of the same workflow replaced (needs the optional Actions: read), and answers `failing` (not `pending`) for a check that ended as `stale` or `startup_failure`. |
 | 1.3.0 | Adds the read operation `list_proposals` (AB#800): open or merged proposals with the port-computed, advisory aggregate check verdict (`--no-checks` leaves it out), and a port-carried `truncated` flag; the port validates the adapter's document as exactly one. Implemented by `github` and `mock`; `azuredevops` declines it. Exit `2` becomes the port's answer only: it carries the `forge-port: not supported on this platform (exit 2)` line, adapters decline through `_adapter_declines_<op>`, and an adapter's own exit 2 is reported as a failure. Only a declared decline gets exit 2: an operation or required hook simply missing is a failure (exit `1`). Adapters run with errexit in force: the port calls each as a plain statement in a subshell that sets `-e` and starts with no exit handler. A refused `list_proposals` document is named — the proposal and the field that failed. The landing gate reads exactly one `get_proposal` / `get_checks` / `get_reviews` document with a verdict in the vocabulary, else refuses as unreadable. <!-- DEFERRED: AB#812 — unrecorded-exit-change --> |
 | 1.2.0 | Landing-gate review. Review verdicts are gated separately from check verdicts and are **never** waived by `required_checks_enforcement` (a human veto is not a machine-checks question); enforcement is resolved for the proposal's **target** branch via the new required adapter hook `_adapter_enforcement_for_branch`, not for the default branch; `checks: none` is a block waivable only by a platform that will hold the merge; the required adapter hooks are declared and conformance-enumerated. |
 | 1.1.0 | Security review. Adds the landing gate (exit `3`) and the `dry-run` land outcome; makes the three-state identity resolution (`LIVE` / `NO-WRITE` / `REJECTED`) normative; states that `forge.env` is parsed rather than sourced and restricted to declared keys; requires the port-invocation permission entries. |

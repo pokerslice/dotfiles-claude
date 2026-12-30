@@ -79,6 +79,7 @@ _fgh_resolve() {
     return 0
   fi
 
+  # DEFERRED: AB#1170
   local status_out=""
   if status_out="$(gh auth status 2>&1)"; then
     _FGH_MODE="LIVE"
@@ -387,27 +388,203 @@ _fgh_head_sha() {
   printf -v "$1" '%s' "$_hs_sha"
 }
 
-# _fgh_listed <field> <item-shape> <item-to-check> — stdin is every page of one
-# listing, one document per page; prints its checks. Fails unless every page is
-# an object holding the list and every item has the shape, and fails when the
-# pages hold fewer items than GitHub says there are.
+# How often a listing of more than one page is read before it is given up on.
+_FGH_LIST_READS=4
+
+# _fgh_listed <field> <item-shape> <item> <key> — stdin is every page of one
+# listing, one document per page. Prints two lines: the listing's mark, then its
+# items. Fails unless every page is an object holding the list and every item
+# has the shape, when the pages hold fewer items than GitHub says there are, and
+# when there are several pages and an item has no key.
+#
+# The mark says whether the read can stand on its own:
+#   "whole"     one page: one answer to one request
+#   "repeated"  several pages, and a key listed twice: not a whole listing
+#   [...]       several pages: every key with its item, sorted, to hold against
+#               the next read. A check run's start time is left out.
 _fgh_listed() {
   jq -s -c "
     if length >= 1
-       and all(.[]; type == \"object\" and (.total_count | type) == \"number\" and (.$1 | type) == \"array\"
+       and all(.[]; type == \"object\" and (.total_count | type) == \"number\" and .total_count >= 0 and (.$1 | type) == \"array\"
                     and all(.$1[]; type == \"object\" and ($2)))
        and (map(.total_count) | max) <= (map(.$1 | length) | add)
-    then [ .[].$1[] | $3 ]
+       and (length == 1 or all(.[].$1[]; ($4) != null))
+    then [ .[].$1[] | [($4), ($3)] ] as \$all
+      | (if length == 1 then \"whole\"
+         elif (\$all | map(.[0]) | unique | length) < (\$all | length) then \"repeated\"
+         else \$all | map(del(.[1].started)) | sort end),
+        (\$all | map(.[1]))
     else error(\"not a complete listing\") end" 2>/dev/null
 }
 
+# _fgh_not_granted <stderr> — GitHub refused the read for want of a right: 401,
+# 403 or 404, and not a rate limit.
+_fgh_not_granted() {
+  case "$(_fgh_http_status "$1")" in
+    401|403|404) [ "$(_fgh_failure "$1")" != ratelimit ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# _fgh_listing <out-var> <id> <what> <path> <field> <item-shape> <item> <key>
+# [may-refuse] — one listing, whole, as a JSON array. `--paginate` prints one
+# document per page, and exits non-zero when any page fails.
+#
+# One page is one answer to one request, and is taken as it is. Several pages
+# are several requests, and an item that moves between two of them is listed
+# twice, or not at all. So such a listing counts only when two reads in a row
+# hold the same items with the same results, none twice.
+#
+# Returns 1 when the read failed, and says why. With a ninth argument, returns 3
+# and says nothing when GitHub did not allow the read.
+_fgh_listing() {
+  local _ls_out="$1" _ls_id="$2" _ls_what="$3" _ls_path="$4"
+  local _ls_raw="" _ls_err="" _ls_both _ls_mark _ls_items _ls_before="" _ls_reads=0
+  while :; do
+    if ! _fgh_read_retry _ls_raw _ls_err gh api --paginate "$_ls_path"; then
+      if [ -n "${9:-}" ] && _fgh_not_granted "$_ls_err"; then return 3; fi
+      _fgh_checks_unread "$_ls_id" "$_ls_what" "$_ls_err"
+      return 1
+    fi
+    _ls_mark="" _ls_items=""
+    _ls_both="$(_fgh_listed "$5" "$6" "$7" "$8" <<<"$_ls_raw")" \
+      && { IFS= read -r _ls_mark && IFS= read -r _ls_items; } <<<"$_ls_both"
+    if [ -z "$_ls_items" ]; then
+      _fgh_checks_misshapen "$_ls_id" "$_ls_what"
+      return 1
+    fi
+    _ls_reads=$((_ls_reads + 1))
+    [ "$_ls_mark" != '"whole"' ] || break
+    if [ "$_ls_mark" = '"repeated"' ]; then
+      _ls_mark=""
+    elif [ "$_ls_mark" = "$_ls_before" ]; then
+      break
+    fi
+    if [ "$_ls_reads" -ge "$_FGH_LIST_READS" ]; then
+      echo "ERROR: could not read checks for proposal $_ls_id: $_ls_what did not hold still. A listing of" >&2
+      echo "       several pages has to come back the same twice in a row, and $_ls_reads reads did not." >&2
+      echo "       This is not a check verdict. Read again later." >&2
+      return 1
+    fi
+    if [ -z "$_ls_mark" ] || [ -n "$_ls_before" ]; then
+      _forge_announce "$_ls_what of proposal $_ls_id changed while being read; reading again"
+    fi
+    _ls_before="$_ls_mark"
+  done
+  printf -v "$_ls_out" '%s' "$_ls_items"
+}
+
+# _fgh_check_runs <out-var> <id> <sha> — the commit's check runs, each with its
+# verdict and what tells whether a newer workflow run replaced it.
+#
 # The per-check verdict is the one list_proposals documents below: only a check
 # still queued or running is pending, and whatever ended any other way, or is
 # not recognised, is failing. `gh pr checks` filed STALE and STARTUP_FAILURE
 # under pending, which is why its buckets are not used.
+_fgh_check_runs() {
+  _fgh_listing "$1" "$2" "the check runs" \
+    "repos/$(_fgh_slug)/commits/$3/check-runs?per_page=100&filter=latest" check_runs \
+    '(.name | type) == "string" and (.status | type) == "string"
+      and (.conclusion | type | . == "string" or . == "null")
+      and (.started_at | type | . == "string" or . == "null")' \
+    '{name, app: .app.slug, suite: .check_suite.id, started: .started_at,
+      verdict: (if   .status == "completed" then
+                  (if   .conclusion == "success" then "passing"
+                   elif .conclusion == "skipped" or .conclusion == "neutral" then "skipped"
+                   else "failing" end)
+                elif (.status | IN("queued", "in_progress", "waiting", "requested", "pending")) then "pending"
+                else "failing" end)}' \
+    'if (.id | type) == "number" then .id else null end'
+}
+
+# _fgh_statuses <out-var> <id> <sha> — the latest status of each context.
+_fgh_statuses() {
+  _fgh_listing "$1" "$2" "the commit statuses" \
+    "repos/$(_fgh_slug)/commits/$3/status?per_page=100" statuses \
+    '(.context | type) == "string" and (.state | type) == "string"' \
+    '{name: .context, verdict: (if   .state == "success" then "passing"
+                                elif .state == "pending" then "pending"
+                                else "failing" end)}' \
+    '.context'
+}
+
+# _fgh_suites_in_reach <id> <sha> — GitHub lists the check runs of only the 1000
+# most recent check suites of a commit, and says nothing when it leaves some
+# out, however short the list is. So the suites are counted on every read.
+_fgh_suites_in_reach() {
+  local _su_raw="" _su_count=""
+  _fgh_checks_get _su_raw "$1" "the number of check suites" \
+    "repos/$(_fgh_slug)/commits/$2/check-suites?per_page=1" || return 1
+  _su_count="$(jq -s -r 'if length == 1 and (.[0].total_count | type) == "number" and .[0].total_count >= 0
+                         then (if .[0].total_count <= 1000 then "within" else .[0].total_count end)
+                         else "" end' <<<"$_su_raw" 2>/dev/null)" || _su_count=""
+  case "$_su_count" in
+    within) return 0 ;;
+    "") _fgh_checks_misshapen "$1" "the number of check suites" ;;
+    *)
+      echo "ERROR: could not read checks for proposal $1: the head commit has $_su_count check suites, and GitHub" >&2
+      echo "       lists the check runs of only 1000 of them. Part of the checks is no check verdict." >&2 ;;
+  esac
+  return 1
+}
+
+# _fgh_drop_replaced <out-var> <id> <sha> <check-runs> — the check runs without
+# those a newer run of the same workflow replaced. `filter=latest` leaves out
+# the earlier attempts within a check suite, not an earlier suite.
 #
-# Every check run and every status is kept: two that share a name (two apps,
-# two workflows, a run and a status) must not hide one another.
+# The workflow runs are read only when one app lists a name in two suites. A
+# check run is left out when another of the same app and name meets both:
+#   - its workflow run is of the same workflow and event, and newer: its latest
+#     attempt started later, or in the same second under a higher run number;
+#   - its own job started no earlier (one with no start time has not started).
+# The second keeps a result when the two listings disagree: a re-run can show in
+# the workflow runs while the check runs still hold the attempt before it.
+_fgh_drop_replaced() {
+  local _dr_twice="" _dr_flows="" _dr_rc=0 _dr_left=""
+  _dr_twice="$(jq -r 'map(select(.app != null and .suite != null)) | group_by([.app, .name])
+                      | any(.[]; (map(.suite) | unique | length) > 1)' <<<"$4" 2>/dev/null)" || _dr_twice=""
+  if [ "$_dr_twice" = "false" ]; then
+    printf -v "$1" '%s' "$4"
+    return 0
+  fi
+  if [ "$_dr_twice" != "true" ]; then
+    _fgh_checks_misshapen "$2" "the check runs"
+    return 1
+  fi
+  _fgh_listing _dr_flows "$2" "the workflow runs" \
+    "repos/$(_fgh_slug)/actions/runs?head_sha=$3&per_page=100" workflow_runs \
+    '(.id | type) == "number" and (.workflow_id | type) == "number" and (.check_suite_id | type) == "number"
+      and (.event | type) == "string" and (.run_number | type) == "number" and (.run_started_at | type) == "string"' \
+    '{suite: .check_suite_id, workflow: .workflow_id, event, began: .run_started_at, number: .run_number}' \
+    '.id' may-refuse || _dr_rc=$?
+  case "$_dr_rc" in
+    0) ;;
+    3)
+      _forge_announce "GitHub did not allow the read of the workflow runs (it needs Actions: read): every check run counts, replaced ones too"
+      printf -v "$1" '%s' "$4"
+      return 0 ;;
+    *) return 1 ;;
+  esac
+  _dr_left="$(printf '%s\n%s\n' "$4" "$_dr_flows" | jq -s -c '
+      def replaces($x): .run != null and .run.workflow == $x.run.workflow and .run.event == $x.run.event
+        and [.run.began, .run.number] > [$x.run.began, $x.run.number]
+        and (.started == null or ($x.started != null and .started >= $x.started));
+      (.[1] | map({key: (.suite | tostring), value: .}) | from_entries) as $of
+      | .[0] | to_entries
+      | map(.value + {at: .key, run: (if .value.app != null and .value.suite != null
+                                      then $of[.value.suite | tostring] else null end)})
+      | group_by([.app, .name])
+      | map(. as $named | map(. as $x | select($x.run == null or (any($named[]; replaces($x)) | not))))
+      | (add // []) | sort_by(.at)')" || _dr_left=""
+  if [ -z "$_dr_left" ]; then
+    _fgh_checks_misshapen "$2" "the workflow runs"
+    return 1
+  fi
+  printf -v "$1" '%s' "$_dr_left"
+}
+
+# Two checks that share a name (two apps, two workflows, a run and a status)
+# must not hide one another: only a replaced check run is left out.
 _adapter_get_checks() {
   _fgh_guard || return $?
   local id="$1"
@@ -421,48 +598,14 @@ _adapter_get_checks() {
   _FGH_ATTEMPTS="$(_fgh_setting FORGE_GH_READ_ATTEMPTS 3 1 5)"
   _FGH_SLEEP="$(_fgh_setting FORGE_GH_RETRY_SLEEP 2 0 10)"
 
-  local sha="" head="" round=1 raw="" runs statuses suites
+  local sha="" head="" round=1 runs="" statuses=""
   _fgh_head_sha sha "$id" || return 1
   while :; do
-    # Both listings are pinned to one commit. `--paginate` prints one document
-    # per page, and exits non-zero when any page fails.
-    _fgh_checks_get raw "$id" "the check runs" --paginate \
-      "repos/$(_fgh_slug)/commits/$sha/check-runs?per_page=100&filter=latest" || return 1
-    runs="$(_fgh_listed check_runs \
-      '(.name | type) == "string" and (.status | type) == "string" and (.conclusion | type | . == "string" or . == "null")' \
-      '{name, verdict: (if   .status == "completed" then
-                          (if   .conclusion == "success" then "passing"
-                           elif .conclusion == "skipped" or .conclusion == "neutral" then "skipped"
-                           else "failing" end)
-                        elif (.status | IN("queued", "in_progress", "waiting", "requested", "pending")) then "pending"
-                        else "failing" end)}' <<<"$raw")" \
-      || { _fgh_checks_misshapen "$id" "the check runs"; return 1; }
-
-    # The combined status lists each context's latest status, a page at a time.
-    _fgh_checks_get raw "$id" "the commit statuses" --paginate \
-      "repos/$(_fgh_slug)/commits/$sha/status?per_page=100" || return 1
-    statuses="$(_fgh_listed statuses \
-      '(.context | type) == "string" and (.state | type) == "string"' \
-      '{name: .context, verdict: (if   .state == "success" then "passing"
-                                  elif .state == "pending" then "pending"
-                                  else "failing" end)}' <<<"$raw")" \
-      || { _fgh_checks_misshapen "$id" "the commit statuses"; return 1; }
-
-    # GitHub lists the runs of at most the 1000 most recent check suites of a
-    # commit, and says nothing when it leaves some out. So a list that long is
-    # checked against the number of suites.
-    if [ "$(jq 'length' <<<"$runs")" -ge 1000 ]; then
-      _fgh_checks_get raw "$id" "the number of check suites" \
-        "repos/$(_fgh_slug)/commits/$sha/check-suites?per_page=1" || return 1
-      suites="$(jq -s -r 'if length == 1 and (.[0].total_count | type) == "number" then .[0].total_count else "" end' \
-                  <<<"$raw" 2>/dev/null)" || suites=""
-      [ -n "$suites" ] || { _fgh_checks_misshapen "$id" "the number of check suites"; return 1; }
-      if ! jq -n -e --argjson n "$suites" '$n <= 1000' >/dev/null; then
-        echo "ERROR: could not read checks for proposal $id: the head commit has $suites check suites, and GitHub" >&2
-        echo "       lists the check runs of only 1000 of them. Part of the checks is no check verdict." >&2
-        return 1
-      fi
-    fi
+    # Every read here is pinned to one commit.
+    _fgh_check_runs runs "$id" "$sha" || return 1
+    _fgh_statuses statuses "$id" "$sha" || return 1
+    _fgh_suites_in_reach "$id" "$sha" || return 1
+    _fgh_drop_replaced runs "$id" "$sha" "$runs" || return 1
 
     # A head that moved while it was being read would leave a verdict about a
     # commit that is no longer proposed.
@@ -480,7 +623,7 @@ _adapter_get_checks() {
 
   # Through stdin, not arguments: a long list would exceed the argument limit.
   printf '%s\n%s\n' "$runs" "$statuses" | jq -s --arg id "$id" '
-    (.[0] + .[1]) as $c
+    [(.[0] + .[1])[] | {name, verdict}] as $c
     | {id: $id,
        verdict: (if   ($c | length) == 0                                     then "none"
                  elif ($c | map(select(.verdict == "failing")) | length) > 0 then "failing"

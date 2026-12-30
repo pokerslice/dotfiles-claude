@@ -1362,6 +1362,7 @@ case "\$1 \$2" in
   "pr list") cat "$TMP/one.json" ;;
   "pr view") case "\$*" in *reviews*) echo '{"reviews":[]}' ;; *) echo '{"number":1,"title":"t","headRefName":"b","baseRefName":"main","state":"OPEN","isDraft":false,"url":"u"}' ;; esac ;;
   "api repos/acme/widget/pulls/1") echo '{"head":{"sha":"0123456789abcdef0123456789abcdef01234567"}}' ;;
+  "api repos/acme/widget/commits/0123456789abcdef0123456789abcdef01234567/check-suites?per_page=1") echo '{"total_count":1,"check_suites":[]}' ;;
   "api --paginate") case "\$3" in
       */check-runs\\?*) echo '{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}' ;;
       */status\\?*) echo '{"total_count":0,"statuses":[]}' ;;
@@ -1603,7 +1604,7 @@ STUB
 # Assumptions:
 #   * the platform is reached through `gh`: `pr checks`, `pr view --json` (the
 #     rollup included), `repo view`, `api` REST (repository, pull, reviews,
-#     check-runs, status, statuses, branch protection and rules), `api graphql`
+#     check-runs, status, statuses, check-suites, branch protection and rules), `api graphql`
 #     (a query naming statusCheckRollup, under repository.pullRequest or
 #     .object, without aliases, or mergeQueue) and `pr merge`. Any other request
 #     is recorded in $TMP/unanswered and fails; every read checks that first;
@@ -1662,6 +1663,7 @@ case "$group:$sub" in
       repos/*/*/commits/*/check-runs) kind=checkruns ;;
       repos/*/*/commits/*/status) kind=status ;;
       repos/*/*/commits/*/statuses|repos/*/*/statuses/*) kind=statuses ;;
+      repos/*/*/commits/*/check-suites) kind=suites ;;
       repos/*/*/pulls/7) kind=restpull ;;
       repos/*/*/pulls/7/reviews) kind=restreviews ;;
       repos/*/*/branches/*/protection) kind=protection ;;
@@ -1751,6 +1753,7 @@ case "$kind" in
                           elif (.statuses | length) == 0 or any(.statuses[]; .state == "pending") then "pending"
                           else "success" end)}' | emit ;;
   statuses) facts '.statuses' | emit ;;
+  suites) facts '{total_count: (if (.runs | length) == 0 then 0 else 1 end), check_suites: []}' | emit ;;
   restpull) jq -n --arg sha "$sha" '{number: 7, state: "open", title: "t", draft: false, merged: false,
       html_url: "u", head: {ref: "feat/x", sha: $sha}, base: {ref: "main"}}' | emit ;;
   restreviews|rules) echo '[]' | emit ;;
@@ -1931,7 +1934,7 @@ SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 # rest_gh — a gh on PATH that answers each REST read from a file in $TMP/r:
-# pull, runs, statuses, suites. `<kind>.<n>` answers the n-th request of that
+# pull, runs, statuses, suites, workflows. `<kind>.<n>` answers the n-th request of that
 # kind, `<kind>` any other. A `<same name>.err` beside it is printed on stderr
 # and the request exits 1, its stdout printed all the same. `sleep` only logs.
 rest_gh() {
@@ -1949,6 +1952,7 @@ case "${path%%\?*}" in
   repos/acme/widget/commits/*/check-runs) kind=runs ;;
   repos/acme/widget/commits/*/status) kind=statuses ;;
   repos/acme/widget/commits/*/check-suites) kind=suites ;;
+  repos/acme/widget/actions/runs) kind=workflows ;;
   *) echo "rest_gh: unanswered: $*" >&2; exit 99 ;;
 esac
 printf '%s %s\n' "$kind" "$*" >>"$FAKE_DIR/asked"
@@ -1962,6 +1966,8 @@ FAKE
   rest_head pull "$SHA_A"
   echo '{"total_count":0,"check_runs":[]}' >"$TMP/r/runs"
   echo '{"total_count":0,"statuses":[]}' >"$TMP/r/statuses"
+  echo '{"total_count":0,"check_suites":[]}' >"$TMP/r/suites"
+  echo '{"total_count":0,"workflow_runs":[]}' >"$TMP/r/workflows"
 }
 rest_head() { printf '{"head":{"sha":"%s"}}\n' "$2" >"$TMP/r/$1"; }
 # rest_runs <file> <"name status conclusion">... — one page of check runs.
@@ -2013,6 +2019,9 @@ rest_failed() {
   # Both listings are asked for page by page, on the head commit.
   grep -qx "runs api --paginate repos/acme/widget/commits/$SHA_A/check-runs?per_page=100&filter=latest" "$TMP/asked"
   grep -qx "statuses api --paginate repos/acme/widget/commits/$SHA_A/status?per_page=100" "$TMP/asked"
+  # Several pages each, so each is read until two reads in a row agree.
+  [ "$(asked runs)" -eq 2 ]
+  [ "$(asked statuses)" -eq 2 ]
 }
 
 @test "AB1065: a commit with more check suites than github lists runs for is a failed read" {
@@ -2034,11 +2043,36 @@ rest_failed() {
   rest_checks
   [ "$rc" -eq 0 ]
   [ "$(jq -r '.verdict' "$TMP/out")" = "passing" ]
-  # A list too short to have been cut off does not ask.
-  jq -c '.total_count = 999 | .check_runs |= .[:999]' <<<"$many" >"$TMP/r/runs"
+  # A short list is no safer: runs of older suites may be left out of it too.
+  local n
+  for n in 999 0; do
+    jq -c --argjson n "$n" '.total_count = $n | .check_runs |= .[:$n]' <<<"$many" >"$TMP/r/runs"
+    echo '{"total_count":1001,"check_suites":[]}' >"$TMP/r/suites"
+    rest_checks
+    rest_failed || { echo "for $n runs"; return 1; }
+    grep -q "1001 check suites" "$TMP/err"
+  done
+  # A count that cannot be taken is a failure, never "few enough".
+  local body
+  for body in '' '[]' '{}' '{"total_count":null}' '{"total_count":"3"}' '{"total_count":-1}' '{"total_count":nan}' \
+              '{"total_count":3}{"total_count":3}'; do
+    printf '%s' "$body" >"$TMP/r/suites"
+    rest_checks
+    rest_failed || { echo "for suites answer '$body'"; return 1; }
+    grep -q "number of check suites is not a complete answer" "$TMP/err" || { echo "for '$body'"; return 1; }
+  done
+  echo 'gh: Not Found (HTTP 404)' >"$TMP/r/suites.err"
+  rest_checks
+  rest_failed
+  grep -q "reading the number of check suites failed" "$TMP/err"
+  # One request per read, of one item: the cost to a caller that polls.
+  rm "$TMP/r/suites.err"
+  echo '{"total_count":3,"check_suites":[{"id":1}]}' >"$TMP/r/suites"
   rest_checks
   [ "$rc" -eq 0 ]
-  [ "$(asked suites)" -eq 0 ]
+  [ "$(asked suites)" -eq 1 ]
+  [ "$(asked)" -eq 5 ]
+  grep -qx "suites api repos/acme/widget/commits/$SHA_A/check-suites?per_page=1" "$TMP/asked"
 }
 
 @test "AB1065: an answer of the wrong shape, or a short list, is a failed read and no verdict" {
@@ -2048,11 +2082,13 @@ rest_failed() {
     'pull@{"head":{"sha":"../../../other/repo/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' 'pull@' 'pull@<html>' \
     'runs@' 'runs@[]' 'runs@{"message":"Not Found"}' 'runs@{"total_count":0,"check_runs":null}' 'runs@{"check_runs":[]}' \
     'runs@{"total_count":1,"check_runs":["ci"]}' \
+    'runs@{"total_count":NaN,"check_runs":[]}' 'statuses@{"total_count":-Infinity,"statuses":[]}' \
     'runs@{"total_count":1,"check_runs":[{"name":null,"status":"completed","conclusion":"success"}]}' \
     'runs@{"total_count":1,"check_runs":[{"name":"ci","conclusion":"success"}]}' \
     'runs@{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":1}]}' \
     'runs@{"total_count":0,"check_runs":[]}{"message":"Server Error"}' \
     'runs@{"total_count":2,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}' \
+    'runs@{"total_count":2,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}{"total_count":2,"check_runs":[{"name":"cd","status":"completed","conclusion":"success"}]}' \
     'statuses@' 'statuses@[]' 'statuses@{"total_count":1,"statuses":[{"context":"s"}]}' \
     'statuses@{"total_count":1,"statuses":[{"state":"success"}]}' \
     'statuses@{"total_count":31,"statuses":[{"context":"s","state":"success"}]}'; do
@@ -2278,21 +2314,22 @@ rest_failed() {
 @test "AB1065: a transient error on a later page reads the whole listing again, and keeps nothing of the failed one" {
   rest_gh
   # The first attempt prints page 1, all passing, and fails on page 2.
-  echo '{"total_count":2,"check_runs":[{"name":"one","status":"completed","conclusion":"success"}]}' >"$TMP/r/runs.1"
+  echo '{"total_count":2,"check_runs":[{"id":1,"name":"one","status":"completed","conclusion":"success"}]}' >"$TMP/r/runs.1"
   echo 'gh: HTTP 502' >"$TMP/r/runs.1.err"
-  printf '%s\n' '{"total_count":2,"check_runs":[{"name":"one","status":"completed","conclusion":"success"}]}' \
-    '{"total_count":2,"check_runs":[{"name":"two","status":"completed","conclusion":"failure"}]}' >"$TMP/r/runs"
+  printf '%s\n' '{"total_count":2,"check_runs":[{"id":1,"name":"one","status":"completed","conclusion":"success"}]}' \
+    '{"total_count":2,"check_runs":[{"id":2,"name":"two","status":"completed","conclusion":"failure"}]}' >"$TMP/r/runs"
   rest_checks
   [ "$rc" -eq 0 ]
-  [ "$(asked runs)" -eq 2 ]
+  # The failed attempt, the attempt that answered, and the read that confirms it.
+  [ "$(asked runs)" -eq 3 ]
   [ "$(jq -c '[.checks[].name]' "$TMP/out")" = '["one","two"]' ]
   [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
 }
 
 @test "AB1065: pages that disagree on total_count are held to the largest, and more items than it are all kept" {
   local totals first second
-  local ok='{"name":"a","status":"completed","conclusion":"success"}'
-  local bad='{"name":"b","status":"completed","conclusion":"failure"}'
+  local ok='{"id":1,"name":"a","status":"completed","conclusion":"success"}'
+  local bad='{"id":2,"name":"b","status":"completed","conclusion":"failure"}'
   # Two items listed; either page saying there are three makes the list short.
   for totals in "1 3" "3 1"; do
     read -r first second <<<"$totals"
@@ -2357,4 +2394,330 @@ STUB
   echo "$output"
   [ "$status" -eq 1 ]
   [ "$(cat "$TMP/asked")" = "pr merge 7 --repo acme/widget --squash" ]
+}
+
+# cr <id> <name> <conclusion, or queued|in_progress> [<suite> <started_at> [<app>]]
+# — one check run, in the shape GitHub lists it.
+cr() {
+  jq -n -c --argjson id "$1" --arg n "$2" --arg c "$3" --arg s "${4:-}" --arg at "${5:-}" --arg app "${6:-github-actions}" '
+    {id: $id, name: $n}
+    + (if $c == "queued" or $c == "in_progress" then {status: $c, conclusion: null}
+       else {status: "completed", conclusion: $c} end)
+    + (if $s == "" then {} else {check_suite: {id: ($s | tonumber)}, app: {slug: $app}} end)
+    + (if $at == "" then {} else {started_at: $at} end)'
+}
+cs() { printf '{"context":"%s","state":"%s"}' "$1" "$2"; }
+# wf <id> <suite> <workflow> <event> <run_number> <run_started_at> — one workflow run.
+wf() { printf '{"id":%s,"check_suite_id":%s,"workflow_id":%s,"event":"%s","run_number":%s,"run_started_at":"%s"}' "$@"; }
+# page <field> <total_count> <item>... — one page of a listing.
+page() {
+  local f="$1" n="$2" IFS=,
+  shift 2
+  printf '{"total_count":%s,"%s":[%s]}\n' "$n" "$f" "$*"
+}
+AT6=2026-12-28T06:00:00Z AT10=2026-12-28T10:00:00Z AT12=2026-12-28T12:00:00Z
+listed() { jq -r '[.checks[] | "\(.name)=\(.verdict)"] | join(" ")' "$TMP/out"; }
+
+@test "AB1065: a check run that moves between two pages cannot hide a failing one, in either listing order" {
+  local a b c d
+  a="$(cr 1 a success)" b="$(cr 2 b success)"
+
+  # Newest first: c failed, is run again between the pages, and its successor
+  # goes to the page already read. b is read twice; c not at all.
+  rest_gh
+  { page check_runs 3 "$a" "$b"; page check_runs 3 "$b"; } >"$TMP/r/runs.1"
+  c="$(cr 4 c queued)"
+  { page check_runs 3 "$c" "$a"; page check_runs 3 "$b"; } >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "pending" ] || { echo "newest first: $(listed)"; return 1; }
+  [ "$(listed)" = "c=pending a=passing b=passing" ]
+  [ "$(asked runs)" -eq 3 ]
+
+  # Oldest first: a is run again between the pages and leaves page 1, so the
+  # failing c slips onto it unread. Nothing is read twice and the count matches.
+  rest_gh
+  d="$(cr 4 a success)" c="$(cr 3 c failure)"
+  { page check_runs 3 "$a" "$b"; page check_runs 3 "$d"; } >"$TMP/r/runs.1"
+  { page check_runs 3 "$b" "$c"; page check_runs 3 "$d"; } >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ] || { echo "oldest first: $(listed)"; return 1; }
+  [ "$(listed)" = "b=passing c=failing a=passing" ]
+  [ "$(asked runs)" -eq 3 ]
+
+  # One page is one answer to one request: it is read once.
+  rest_gh
+  page check_runs 2 "$a" "$b" >"$TMP/r/runs"
+  page statuses 1 "$(cs s success)" >"$TMP/r/statuses"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(asked runs)" -eq 1 ]
+  [ "$(asked statuses)" -eq 1 ]
+}
+
+@test "AB1065: a commit status that moves between two pages cannot hide a failing one, in either listing order" {
+  local s1 s2 s3 s4 row first later
+  s1="$(cs s1 success)" s2="$(cs s2 success)" s3="$(cs s3 failure)" s4="$(cs s4 success)"
+  # <page 1>|<page 2> of the first read @ of every later one
+  for row in "$s1,$s2|$s2@$s3,$s1|$s2" \
+             "$s1,$s2|$s1@$s2,$s3|$s1" \
+             "$s1,$s2|$s4@$s2,$s3|$s4" \
+             "$(cs s3 success),$s2|$s1@$s3,$s2|$s1"; do
+    first="${row%%@*}" later="${row#*@}"
+    rest_gh
+    { page statuses 3 "${first%%|*}"; page statuses 3 "${first#*|}"; } >"$TMP/r/statuses.1"
+    { page statuses 3 "${later%%|*}"; page statuses 3 "${later#*|}"; } >"$TMP/r/statuses"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ] || { echo "for $row: $(listed)"; return 1; }
+    [ "$(jq '.checks | length' "$TMP/out")" -eq 3 ]
+    [ "$(asked statuses)" -eq 3 ] || { echo "asked $(asked statuses) times for $row"; return 1; }
+  done
+}
+
+@test "AB1065: a listing of several pages that does not come back the same twice in a row is a failed read" {
+  local a b kind field one two
+  for kind in runs statuses; do
+    if [ "$kind" = runs ]; then
+      field=check_runs a="$(cr 1 a success)" b="$(cr 2 b success)" one="$(cr 3 c success)" two="$(cr 4 d success)"
+    else
+      field=statuses a="$(cs a success)" b="$(cs b success)" one="$(cs c success)" two="$(cs d success)"
+    fi
+    # Alternating: every read differs from the one before it.
+    rest_gh
+    { page "$field" 2 "$a"; page "$field" 2 "$one"; } >"$TMP/r/$kind"
+    cp "$TMP/r/$kind" "$TMP/r/$kind.3"
+    { page "$field" 2 "$a"; page "$field" 2 "$two"; } >"$TMP/r/$kind.2"
+    cp "$TMP/r/$kind.2" "$TMP/r/$kind.4"
+    rest_checks
+    rest_failed || { echo "for alternating $kind"; return 1; }
+    grep -q "did not hold still" "$TMP/err"
+    grep -q "not a check verdict" "$TMP/err"
+    [ "$(asked "$kind")" -eq 4 ]
+
+    # The same repeated item every time: equal reads, but never a whole one.
+    rest_gh
+    { page "$field" 2 "$a"; page "$field" 2 "$a"; } >"$TMP/r/$kind"
+    rest_checks
+    rest_failed || { echo "for duplicated $kind"; return 1; }
+    grep -q "did not hold still" "$TMP/err"
+    [ "$(asked "$kind")" -eq 4 ]
+
+    # Control: it comes to rest in time, on the third and fourth reads.
+    rest_gh
+    { page "$field" 2 "$a"; page "$field" 2 "$b"; } >"$TMP/r/$kind"
+    { page "$field" 2 "$a"; page "$field" 2 "$one"; } >"$TMP/r/$kind.1"
+    { page "$field" 2 "$a"; page "$field" 2 "$two"; } >"$TMP/r/$kind.2"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(asked "$kind")" -eq 4 ]
+    [ "$(listed)" = "a=passing b=passing" ]
+  done
+
+  # What counts is the item and its result: a queued run that has started, and
+  # so also has a new start time, is not a change of either.
+  rest_gh
+  a="$(cr 1 a success 5 "$AT6")"
+  { page check_runs 2 "$a"; page check_runs 2 "$(cr 2 b queued 5)"; } >"$TMP/r/runs.1"
+  { page check_runs 2 "$a"; page check_runs 2 "$(cr 2 b in_progress 5 "$AT10")"; } >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(asked runs)" -eq 2 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "pending" ]
+}
+
+@test "AB1065: a check run that a newer run of the same workflow replaced does not count" {
+  rest_gh
+  page check_runs 2 "$(cr 12 quality success 2 "$AT10")" "$(cr 11 quality failure 1 "$AT6")" >"$TMP/r/runs"
+  page workflow_runs 2 "$(wf 102 2 7 pull_request 256 "$AT10")" "$(wf 101 1 7 pull_request 250 "$AT6")" >"$TMP/r/workflows"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -c . "$TMP/out")" = '{"id":"7","verdict":"passing","checks":[{"name":"quality","verdict":"passing"}]}' ]
+  grep -qx "workflows api --paginate repos/acme/widget/actions/runs?head_sha=$SHA_A&per_page=100" "$TMP/asked"
+  [ "$(asked workflows)" -eq 1 ]
+
+  # No name listed twice by one app in different suites: the runs are not read.
+  local a b
+  a="$(cr 1 build success 2 "$AT10")"
+  for b in "$(cr 2 build failure 2 "$AT6")" "$(cr 2 build failure 1 "$AT6" other-ci)" \
+           "$(cr 2 lint failure 1 "$AT6")" "$(cr 2 build failure)"; do
+    rest_gh
+    page check_runs 2 "$a" "$b" >"$TMP/r/runs"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(asked workflows)" -eq 0 ] || { echo "read the workflow runs for $b"; return 1; }
+    [ "$(jq '.checks | length' "$TMP/out")" -eq 2 ]
+    [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+  done
+}
+
+@test "AB1065: only the same workflow and event replaces a check run, and only with a job that started no earlier" {
+  local new old row b w what
+  new="$(wf 102 2 7 pull_request 256 "$AT10")"
+  old="$(cr 11 build failure 1 "$AT6")"
+  # <the older run> @ <the older suite's workflow run> @ <why it is kept>
+  for row in "$old@$(wf 101 1 8 pull_request 250 "$AT6")@another workflow" \
+             "$old@$(wf 101 1 7 push 250 "$AT6")@another event" \
+             "$old@$(wf 101 9 7 pull_request 250 "$AT6")@its suite is matched to no run" \
+             "$(cr 11 build failure 1 "$AT12")@$(wf 101 1 7 pull_request 250 "$AT6")@its job started later" \
+             "$old@$(wf 101 1 7 pull_request 256 "$AT10")@neither run is newer"; do
+    IFS=@ read -r b w what <<<"$row"
+    rest_gh
+    page check_runs 2 "$(cr 12 build success 2 "$AT10")" "$b" >"$TMP/r/runs"
+    page workflow_runs 2 "$new" "$w" >"$TMP/r/workflows"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(asked workflows)" -eq 1 ]
+    [ "$(listed)" = "build=passing build=failing" ] || { echo "$what: $(listed)"; return 1; }
+  done
+  # The newer suite matched to no run replaces nothing either.
+  rest_gh
+  page check_runs 2 "$(cr 12 build success 2 "$AT10")" "$old" >"$TMP/r/runs"
+  page workflow_runs 1 "$(wf 101 1 7 pull_request 250 "$AT6")" >"$TMP/r/workflows"
+  rest_checks
+  [ "$(listed)" = "build=passing build=failing" ]
+}
+
+@test "AB1065: newer is by when the latest attempt started, so an older run re-run afterwards replaces the newer one" {
+  local row first second want
+  # Run 250 was run again at 12:00, after run 256 started at 10:00.
+  for row in failure@success@failing success@failure@passing; do
+    IFS=@ read -r first second want <<<"$row"
+    rest_gh
+    page check_runs 2 "$(cr 12 build "$second" 2 "$AT10")" "$(cr 13 build "$first" 1 "$AT12")" >"$TMP/r/runs"
+    page workflow_runs 2 "$(wf 102 2 7 pull_request 256 "$AT10")" "$(wf 101 1 7 pull_request 250 "$AT12")" >"$TMP/r/workflows"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(listed)" = "build=$want" ] || { echo "re-run $first over $second: $(listed)"; return 1; }
+  done
+  # The re-run is known from the workflow runs before its job is listed again:
+  # the listed job is the earlier attempt's, so nothing is dropped for it.
+  rest_gh
+  page check_runs 2 "$(cr 12 build failure 2 "$AT10")" "$(cr 11 build success 1 "$AT6")" >"$TMP/r/runs"
+  page workflow_runs 2 "$(wf 102 2 7 pull_request 256 "$AT10")" "$(wf 101 1 7 pull_request 250 "$AT12")" >"$TMP/r/workflows"
+  rest_checks
+  [ "$(listed)" = "build=failing build=passing" ]
+  # Two runs that started in the same second: the higher run number is newer.
+  rest_gh
+  page check_runs 2 "$(cr 12 build success 2 "$AT10")" "$(cr 11 build cancelled 1 "$AT10")" >"$TMP/r/runs"
+  page workflow_runs 2 "$(wf 102 2 7 pull_request 256 "$AT10")" "$(wf 101 1 7 pull_request 255 "$AT10")" >"$TMP/r/workflows"
+  rest_checks
+  [ "$(listed)" = "build=passing" ]
+}
+
+@test "AB1065: a newer run under way is pending, and a job it does not list keeps the older run's result" {
+  local flows at
+  flows="$(page workflow_runs 2 "$(wf 102 2 7 pull_request 256 "$AT10")" "$(wf 101 1 7 pull_request 250 "$AT6")")"
+  # Queued with no start time yet, and running.
+  for at in "queued@" "in_progress@$AT10"; do
+    rest_gh
+    echo "$flows" >"$TMP/r/workflows"
+    page check_runs 2 "$(cr 12 build "${at%@*}" 2 "${at#*@}")" "$(cr 11 build failure 1 "$AT6")" >"$TMP/r/runs"
+    rest_checks
+    [ "$rc" -eq 0 ]
+    [ "$(jq -r '.verdict' "$TMP/out")" = "pending" ] || { echo "$at: $(listed)"; return 1; }
+    [ "$(listed)" = "build=pending" ]
+  done
+  rest_gh
+  echo "$flows" >"$TMP/r/workflows"
+  page check_runs 3 "$(cr 12 build success 2 "$AT10")" "$(cr 11 build failure 1 "$AT6")" \
+    "$(cr 10 lint failure 1 "$AT6")" >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(listed)" = "build=passing lint=failing" ] || { echo "$(listed)"; return 1; }
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+}
+
+# replaced_rest_gh — rest_gh holding one failed run that a newer one replaced.
+replaced_rest_gh() {
+  rest_gh
+  page check_runs 2 "$(cr 12 build success 2 "$AT10")" "$(cr 11 build failure 1 "$AT6")" >"$TMP/r/runs"
+  page workflow_runs 2 "$(wf 102 2 7 pull_request 256 "$AT10")" "$(wf 101 1 7 pull_request 250 "$AT6")" >"$TMP/r/workflows"
+}
+
+@test "AB1065: without Actions: read every run counts, and says so; any other failure to read the workflow runs fails" {
+  local said
+  for said in 'gh: Bad credentials (HTTP 401)' 'gh: Resource not accessible by personal access token (HTTP 403)' \
+              'gh: Not Found (HTTP 404)'; do
+    replaced_rest_gh
+    echo "$said" >"$TMP/r/workflows.err"
+    rest_checks
+    [ "$rc" -eq 0 ] || { echo "for $said"; return 1; }
+    [ "$(listed)" = "build=passing build=failing" ] || { echo "for $said: $(listed)"; return 1; }
+    [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+    [ "$(asked workflows)" -eq 1 ]
+    grep -q "Actions: read.*every check run counts" "$TMP/err" || { echo "not announced for $said"; return 1; }
+    ! grep -q "identity rejected" "$TMP/err" || return 1
+  done
+
+  local row want
+  for row in '1@gh: HTTP 429' '1@gh: You have exceeded a secondary rate limit. (HTTP 403)' \
+             '1@gh: Validation Failed (HTTP 422)' '3@gh: HTTP 500' '3@error connecting to api.github.com'; do
+    want="${row%%@*}" said="${row#*@}"
+    replaced_rest_gh
+    echo "$said" >"$TMP/r/workflows.err"
+    rest_checks
+    rest_failed || { echo "for $said"; return 1; }
+    [ "$(asked workflows)" -eq "$want" ] || { echo "asked $(asked workflows) times for $said"; return 1; }
+    grep -q "reading the workflow runs failed" "$TMP/err"
+    ! grep -q "every check run counts" "$TMP/err" || return 1
+  done
+
+  replaced_rest_gh
+  cp "$TMP/r/workflows" "$TMP/r/workflows.2"
+  echo 'gh: HTTP 502' >"$TMP/r/workflows.1.err"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(listed)" = "build=passing" ]
+  [ "$(asked workflows)" -eq 2 ]
+
+  local body whole
+  whole="$(wf 102 2 7 pull_request 256 "$AT10")"
+  for body in '' '[]' '{}' "$(page workflow_runs 2 "$whole")" \
+              "$(page workflow_runs 1 "${whole/\"run_started_at\":\"$AT10\"/\"run_started_at\":null}")" \
+              "$(page workflow_runs 1 "${whole/\"check_suite_id\":2/\"check_suite_id\":null}")" \
+              "$(page workflow_runs 1 "${whole/\"workflow_id\":7,/}")" \
+              "$(page workflow_runs 1 "${whole/\"event\":\"pull_request\",/}")" \
+              "$(page workflow_runs 1 "${whole/\"run_number\":256,/}")"; do
+    replaced_rest_gh
+    printf '%s' "$body" >"$TMP/r/workflows"
+    rest_checks
+    rest_failed || { echo "for $body"; return 1; }
+    grep -q "the workflow runs is not a complete answer" "$TMP/err" || { echo "for $body"; return 1; }
+  done
+}
+
+@test "AB1065: workflow runs over several pages are read until two reads agree" {
+  local new old
+  new="$(wf 102 2 7 pull_request 256 "$AT10")" old="$(wf 101 1 7 pull_request 250 "$AT6")"
+  replaced_rest_gh
+  { page workflow_runs 2 "$new"; page workflow_runs 2 "$old"; } >"$TMP/r/workflows"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(listed)" = "build=passing" ]
+  [ "$(asked workflows)" -eq 2 ]
+
+  # Repeated in the first read: that read does not count.
+  replaced_rest_gh
+  { page workflow_runs 2 "$new"; page workflow_runs 2 "$new"; } >"$TMP/r/workflows.1"
+  { page workflow_runs 2 "$new"; page workflow_runs 2 "$old"; } >"$TMP/r/workflows"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(listed)" = "build=passing" ]
+  [ "$(asked workflows)" -eq 3 ]
+
+  replaced_rest_gh
+  { page workflow_runs 2 "$new"; page workflow_runs 2 "$new"; } >"$TMP/r/workflows"
+  rest_checks
+  rest_failed
+  grep -q "the workflow runs did not hold still" "$TMP/err"
+  [ "$(asked workflows)" -eq 4 ]
+
+  # Refused on a later page, the pages before it printed: every run counts.
+  replaced_rest_gh
+  echo 'gh: Resource not accessible by integration (HTTP 403)' >"$TMP/r/workflows.err"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(listed)" = "build=passing build=failing" ]
 }
