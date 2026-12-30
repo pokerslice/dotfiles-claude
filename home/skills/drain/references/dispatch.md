@@ -74,3 +74,21 @@ Classification picks who *builds*. It never picks who *reviews*: the `reviewer`
 agent runs on every item, and `security-reviewer` additionally whenever the diff
 intersects a `gate.json` protected path. Neither is optional, and neither is
 satisfied by the implementer's own read of its work. See SKILL.md § 2e.
+
+## 4. The dispatch description names the item
+
+Every agent the drain dispatches gets a `description` in one shape:
+
+```
+AB#<id> round-<n> <agent>[ (<note>)]
+```
+
+`AB#590 round-1 implementer`, `AB#590 round-0 test-writer (spec pass)`. `<n>` is
+the item's dispatch round (SKILL.md § 2c), 0 for the spec pass before it; a
+review carries the round it reviews, a binding pass the round it binds.
+
+`scripts/drain/token-ledger.sh` reads the item and the round from it: it prints
+what each agent of a batch cost, in tokens, from Claude Code's own records. Its
+header says how to give it the batch's window. Nothing refuses another
+description. The ledger lists that agent as `unattributed`, so its cost is in
+the batch but under no item.
