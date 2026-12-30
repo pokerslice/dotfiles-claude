@@ -388,6 +388,118 @@ assert_refused_as_undeterminable() {
   grep -qF "$REL_B" <<<"$GATE_OUT" || { echo "$REL_B is not announced"; show_gate; return 1; }
 }
 
+# --- the scenarios in a clone whose origin/HEAD is stale (AB#1160) ------------
+#
+# git sets a clone's origin/HEAD when it clones, and a later fetch leaves it
+# alone when origin's default branch changes. The merge is then still a governed
+# merge onto origin's default branch. The change being integrated here moves the
+# gate's own file, so the branch it is run from no longer holds it.
+
+# origin renames its default branch; the clone fetches and prunes. A git that
+# does not move origin/HEAD (before 2.48, or with followRemoteHEAD=never, which
+# makes a newer one behave so here) leaves it naming the branch that is gone.
+origin_renames_its_default_branch() {
+  g -C "$WS" config remote.origin.followRemoteHEAD never
+  g -C "$ORIGIN" branch -m main trunk
+  g -C "$WS" fetch -q --prune origin
+  [ "$(g -C "$WS" symbolic-ref refs/remotes/origin/HEAD)" = refs/remotes/origin/main ]
+  ! g -C "$WS" rev-parse -q --verify refs/remotes/origin/main >/dev/null || return 1
+  g -C "$WS" cat-file -e "refs/remotes/origin/trunk:home/hooks/gate-runtime-currency.sh"
+}
+
+# The clone was made while origin's default branch was `master`, from before the
+# harness had a gate; origin's default is `main` now and `master` is still there.
+origin_head_names_a_former_default_branch() {
+  local old="$PARENT/former"
+  git clone -q "$ORIGIN" "$old"
+  g -C "$old" checkout -q -b master
+  g -C "$old" rm -q home/hooks/gate-runtime-currency.sh
+  g -C "$old" commit -q -m "as it was before the gate"
+  g -C "$old" push -q origin master
+  g -C "$WS" fetch -q origin
+  g -C "$WS" remote set-head origin master >/dev/null
+  [ "$(g -C "$ORIGIN" symbolic-ref HEAD)" = refs/heads/main ]
+  ! g -C "$WS" cat-file -e "refs/remotes/origin/master:home/hooks/gate-runtime-currency.sh" 2>/dev/null || return 1
+  g -C "$WS" cat-file -e "refs/remotes/origin/main:home/hooks/gate-runtime-currency.sh"
+}
+
+check_out_a_change_that_moves_the_gate() {
+  g -C "$WS" checkout -q -b feat/rename-the-gate
+  g -C "$WS" mv home/hooks/gate-runtime-currency.sh home/hooks/gate-release.sh
+  g -C "$WS" commit -q -m "rename the gate"
+  ! g -C "$WS" cat-file -e "HEAD:home/hooks/gate-runtime-currency.sh" 2>/dev/null || return 1
+}
+
+change_an_installed_file() {
+  local f="$REL_DIR/home/hooks/guard-default-branch.sh"
+  chmod u+w "$f"; printf '\n# not what was released\n' >>"$f"; chmod u-w "$f"
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A runtime that matches its declared release merges, wherever the merge is run from - has moved past, a clone with a stale origin/HEAD" {
+  rollout "$REL_A"
+  origin_renames_its_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A runtime that differs from its declared release is refused - origin/HEAD is left naming a default branch that was renamed" {
+  rollout "$REL_A"
+  origin_renames_its_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  change_an_installed_file
+  integrate "$WS"
+  assert_refused
+  reason_has 'guard-default-branch\.sh'
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A runtime that differs from its declared release is refused - origin/HEAD is left naming a former default branch that holds no gate" {
+  rollout "$REL_A"
+  origin_head_names_a_former_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  change_an_installed_file
+  integrate "$WS"
+  assert_refused
+  reason_has 'guard-default-branch\.sh'
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A machine with no declared release is refused - merged from a clone with a stale origin/HEAD" {
+  rollout "$REL_A"
+  origin_renames_its_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  # The gate stays startable: its link leads straight to the release's copy.
+  rm -f "$CLAUDE_DIR/hooks"
+  ln -s "$REL_DIR/home/hooks" "$CLAUDE_DIR/hooks"
+  rm -f "$STORE/current"
+  integrate "$WS"
+  assert_refused_for_no_declared_release
+  reason_has 'no release is declared for this machine'
+}
+
+# @verifies REQ-1032
+@test "REQ-1032: A match that cannot be determined is refused - merged from a clone with a stale origin/HEAD" {
+  rollout "$REL_A"
+  origin_renames_its_default_branch
+  check_out_a_change_that_moves_the_gate
+  integrate "$WS"
+  assert_proceeds
+  chmod u+w "$REL_DIR/.release.json"
+  printf '{"schema": "harness-rel' >"$REL_DIR/.release.json"
+  chmod 444 "$REL_DIR/.release.json"
+  integrate "$WS"
+  assert_refused_as_undeterminable
+}
+
 # --- hardening: beyond the scenarios (the implementer's, AB#1041) --------------
 
 # The installed gate under bash $1, from directory $2 (sets what integrate sets).
