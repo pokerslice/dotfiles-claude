@@ -12,7 +12,8 @@
 #
 # It refuses a move of refs/heads/main unless the new commit is already in the
 # server's main as last fetched, or already in local main. Moving main forward
-# after a fetch, going back, deleting it and `git gc` all pass. With no
+# after a fetch, going back, deleting it and `git gc` all pass (going back can be
+# refused after a shallow fetch has cut the history). With no
 # refs/remotes/origin/main there is nothing to compare with, and it allows.
 #
 # Git starts it for almost every ref update, a few milliseconds each, so it
@@ -27,7 +28,7 @@
 #
 # It is a guardrail with known ways past it. The list is in docs/security.md
 # § Permissions, "a second layer inside git"; the main ones are git started
-# outside the top of a checkout (it then finds no hook, silently), renaming a
+# inside .git or with --git-dir (it then finds no hook, silently), renaming a
 # branch onto main, and git's own settings. There is no override variable of our
 # own, because a command's own environment reaches this hook. The protect-main
 # ruleset is the boundary.
@@ -52,13 +53,15 @@ done
 # within A B: A is B or an ancestor of it, in the real history (a replace ref or
 # a graft could make new work look old).
 within() {
+  case "$1" in *[!0-9a-f]*) return 1 ;; esac # "ref:<name>": main made a symref
   GIT_GRAFT_FILE=/dev/null git --no-replace-objects merge-base --is-ancestor "$1" "$2" 2>/dev/null
 }
-commit_of() {
-  git --no-replace-objects rev-parse --quiet --verify "$1^{commit}" 2>/dev/null
+# The ref with exactly this name; rev-parse would fall back to other names.
+value_of() {
+  git show-ref --verify --hash "$1" 2>/dev/null
 }
 
-[ -n "$tip" ] || tip="$(commit_of refs/remotes/origin/main)" || exit 0
+[ -n "$tip" ] || tip="$(value_of refs/remotes/origin/main)" || exit 0
 
 while [ "$#" -gt 0 ]; do
   new="$1" ref="$2"
@@ -66,12 +69,14 @@ while [ "$#" -gt 0 ]; do
   within "$new" "$tip" && continue
   # Already in main: no new work lands. Without this a main that is ahead of the
   # server could not be wound back, packed (git gc) or leave a stopped rebase.
-  cur="$(commit_of "$ref")" && within "$new" "$cur" && continue
+  cur="$(value_of "$ref")" && within "$new" "$cur" && continue
   cat >&2 <<'MSG'
 BLOCKED: local 'main' only moves to a commit that is already on the server.
-  If a merge, rebase, cherry-pick or am stopped halfway: run it with --abort first.
-  If git status now shows changes you did not make: git reset --merge
-  New work:       git switch -c type/short-description, commit there, open a pull request.
+  Your own work:  git checkout -b type/short-description, commit there, open a pull request.
+                  This also keeps the files of a merge you resolved, as an ordinary commit.
+  Files in git status from a refused merge, pull or cherry-pick: git stash
+                  This also puts your own uncommitted changes in the stash.
+  A rebase or am that stopped halfway: run it again with --abort.
   Updating main:  git fetch origin, then
                   on main:            git merge --ff-only origin/main
                   on another branch:  git fetch . origin/main:main

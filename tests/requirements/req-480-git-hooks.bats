@@ -20,6 +20,10 @@
 REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 
 setup() {
+  # An inherited GIT_DIR (git sets it for hooks and `rebase -x`) would point
+  # every command below at the operator's own repository.
+  local v
+  for v in $(git rev-parse --local-env-vars); do unset "$v"; done
   TMP="$(mktemp -d "${TMPDIR:-/tmp}/req-480-git-hooks.XXXXXX")"
   export HOME="$TMP/home" GIT_CONFIG_NOSYSTEM=1 GIT_EDITOR=true
   # Named, not unset: with XDG_CONFIG_HOME set, `git config --global` would write
@@ -217,6 +221,12 @@ MOVES=(
   ours="$(local_main)"
   run git pull -q --rebase origin main
   [ "$status" -ne 0 ]
+  # Resolved, it would still put new work on main: refused, and says how to leave.
+  echo both >s.txt
+  git add s.txt
+  run git rebase --continue
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"A rebase or am that stopped halfway: run it again with --abort."* ]]
   git rebase --abort
   [ "$(git symbolic-ref HEAD)" = refs/heads/main ]
   [ "$(local_main)" = "$ours" ]
@@ -225,19 +235,51 @@ MOVES=(
 
 @test "REQ-480: after a blocked merge the printed ways out work" {
   echo mine >>s.txt
+  echo "only copy" >new.txt
+  git add new.txt
+  echo more >>new.txt
   run git merge -q --ff-only feature
   [ "$status" -ne 0 ]
-  [[ "$output" == *"git status now shows changes you did not make: git reset --merge"* ]]
-  git reset -q --merge
-  # The other branch's file is gone and the unsaved edit is still there.
-  [ ! -e f.txt ]
-  [ "$(git status --porcelain)" = " M s.txt" ]
-  git checkout -q s.txt
-  run git merge -q --no-ff feature
-  [ "$status" -ne 0 ]
-  git merge --abort
+  [[ "$output" == *"from a refused merge, pull or cherry-pick: git stash"* ]]
+  git stash -q
   [ -z "$(git status --porcelain)" ]
-  [ "$(local_main)" = "$SEED" ]
+  # Nothing is lost: the staged file, the edit on top of it and the unstaged edit.
+  git checkout -q stash@{0} -- .
+  [ "$(cat new.txt)" = "$(printf 'only copy\nmore')" ]
+  [ "$(cat s.txt)" = "$(printf 's\nmine')" ]
+  git reset -q --hard
+  # The same way out of a real merge and a cherry-pick; neither is left running.
+  local c
+  for c in 'merge -q --no-ff' cherry-pick; do
+    run git $c feature
+    [ "$status" -ne 0 ]
+    git stash -q
+    [ -z "$(git status --porcelain)" ]
+    [ ! -e .git/MERGE_HEAD ] && [ ! -e .git/CHERRY_PICK_HEAD ]
+  done
+  # A merge with a conflict resolved by hand: its files go to a branch.
+  git switch -q -c other
+  echo other >s.txt
+  git commit -q -a -m other
+  git switch -q main
+  # main and other both change s.txt; main's change is on the server already.
+  git switch -q -c theirs
+  echo theirs >s.txt
+  git commit -q -a -m theirs
+  git update-ref refs/remotes/origin/main theirs
+  git switch -q main
+  git merge -q --ff-only theirs
+  run git merge -q other
+  [ "$status" -ne 0 ]
+  echo resolved >s.txt
+  git add s.txt
+  run git commit -q -m merged
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"git checkout -b type/short-description"* ]]
+  git checkout -q -b fix/keep-merge
+  git commit -q -m merged
+  [ "$(git show HEAD:s.txt)" = resolved ]
+  [ "$(local_main)" = "$(git rev-parse theirs)" ]
 }
 
 @test "REQ-480: one fetch that moves origin/main and main together is not refused" {
@@ -246,6 +288,21 @@ MOVES=(
   git switch -q feature
   git fetch -q --atomic origin '+refs/heads/*:refs/remotes/origin/*' refs/heads/main:refs/heads/main
   [ "$(local_main)" = "$FEATURE" ]
+}
+
+@test "REQ-480: only origin/main counts as the server's main, and only main as local main" {
+  run git update-ref --stdin <<<"update refs/remotes/origin/other $FEATURE
+update refs/heads/main $FEATURE"
+  [ "$status" -ne 0 ]
+  [ "$(local_main)" = "$SEED" ]
+  # Names that git falls back to when main itself is gone.
+  git switch -q feature
+  git branch -q -D main
+  git branch -q refs/heads/main feature
+  git tag refs/heads/main feature
+  run git branch main feature
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"BLOCKED: local 'main'"* ]]
 }
 
 @test "REQ-480: a replace ref or a graft does not make new work look like the server's" {

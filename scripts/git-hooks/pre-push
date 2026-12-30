@@ -8,7 +8,7 @@
 #
 # This only gives the answer sooner. The protect-main ruleset on the forge is
 # what refuses the push. `git push --no-verify` and `git send-pack` do not run
-# this file, and nor does git started outside the top of a checkout
+# this file, and nor does git started inside .git or with --git-dir
 # (docs/security.md § Permissions).
 while IFS= read -r line; do
   # "<source> <sha> <remote ref> <remote sha>", read from the END: the source is

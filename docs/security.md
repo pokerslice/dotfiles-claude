@@ -238,14 +238,17 @@ in `home/hooks/`). Limits of what ships:
   projects. The `protect-main` ruleset is the boundary; these are guardrails.
 - **Residual — ways past the two git hooks.** All unenforced here:
   - git does not find the hooks, and says nothing. `core.hooksPath` is
-    relative, so git looks from the directory it runs the hook in. That is not
-    the top of a checkout for git started inside `.git`, with `--git-dir`,
+    relative, so git looks from the directory it runs the hook in. That is
+    normally the top of the checkout, also for git started in a subdirectory,
+    but not for git started inside `.git`, with `--git-dir`,
     `GIT_DIR` or `GIT_WORK_TREE` from elsewhere, for `git filter-branch`, or for
     a push INTO this clone from another one. The same holds in a checkout whose
     files predate the hooks or have lost them;
   - git does not run them: `git push --no-verify`, `git send-pack` (no
     `pre-push`), and git's own settings, `core.hooksPath` by config, `-c` or
-    `GIT_CONFIG_*`, and `GIT_EXEC_PATH`. `CLAUDE_GATE_OVERRIDE` does not apply;
+    `GIT_CONFIG_*`, and `GIT_EXEC_PATH`. Where
+    `/bin/sh` is bash, an exported shell function named `git` replaces the
+    hook's own `git`. `CLAUDE_GATE_OVERRIDE` does not apply;
   - git does not show them the move: renaming or copying a branch onto `main`
     (`git branch -m`, `-M`, `-c`, `-C`), and on older git (seen on 2.43)
     `git symbolic-ref refs/heads/main …`.
