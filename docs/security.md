@@ -76,7 +76,8 @@ the two differ the section and its manifest row win.
   listed spellings and within the documented limits
   ([Approval gates](#approval-gates-for-high-risk-actions-partial-r6-req-382), partial).
 - **R7 (REQ-383)** — supply-chain integrity: pinned deps (partial — see the
-  unpinned residuals), Scorecard (deferred, AB#790), AI-BOM (aspirational)
+  unpinned residuals), the harness's own release origin pinned per machine
+  (partial), Scorecard (deferred, AB#790), AI-BOM (aspirational)
   ([Supply-chain integrity](#supply-chain-integrity-r7-req-383)).
 - **R8 (REQ-384)** — configuration and memory integrity
   ([Config and memory integrity](#config-and-memory-integrity-r8-req-384)).
@@ -627,7 +628,11 @@ non-overridable org-wide enforcement).
 `Bash(git push --force:*)` and `Bash(git push --force-with-lease:*)`
 (force-push, history rewrite), plus the forge port's `land_proposal` (spelled
 repo-relative, `~/.claude/forge/port.sh` and `$HOME/.claude/forge/port.sh`,
-with and without a leading `bash`) and the repo-relative spellings of
+with and without a leading `bash`), `install.sh --set-origin` (repo-relative, and
+as the release store's own copy, `~/.claude-harness/current/scripts/install.sh`
+and `$HOME/.claude-harness/current/scripts/install.sh`, with and without a leading
+`bash`; see [Release origin](#release-origin-partially-implemented-ab1072)) and the
+repo-relative spellings of
 `queue.sh integrate`.
 
 Limits of what ships:
@@ -945,7 +950,9 @@ The allowlist covers new top-level keys only: below the top level, only
 Hooks of every type (`command`, `prompt`, `agent`, `mcp_tool` and `http`) and
 `sandbox` sub-keys that name something Claude Code runs, such as
 `sandbox.ripgrep`, are reviewed code that the gate does not judge; this is an
-accepted risk (operator, AB#663 round 3). An
+accepted risk (operator, AB#663 round 3). A later gate in the same script narrows it
+for `sandbox`: a key it does not know, `ripgrep` included, fails there (AB#1039, see
+[Installed release](#installed-release-partially-implemented-ab1039)). An
 operator's `~/.claude/settings.json` is not a durable place:
 `scripts/install.sh` regenerates it from `home/settings.base.json` and the
 machine overlay, so a plugin entry added there is overwritten by the next
@@ -955,6 +962,139 @@ install that finds the file changed, and the machine overlay
 
 When updating a pinned dependency, review the changelog, bump the version
 reference, test in a feature branch, and document the change.
+
+### Release origin (partially implemented, AB#1072)
+<!-- claim: release-origin -->
+
+The harness in effect is a published release, and where a release is published is
+itself a dependency to pin: an agent session can write the config of the clone
+the Operator runs `install.sh` from, its origin URL included. So the origin is
+**pinned per machine by the Operator**, with `install.sh --set-origin <url>`,
+before the first rollout. The pin is one URL in the release store
+(`~/.claude-harness/origin`). What `scripts/install.sh` does with it:
+
+- A rollout, a rollback, a repair, `--check` and their dry runs ask the pinned
+  origin and no other. Without a pin, or with one that is not a regular file of
+  the user's holding exactly one acceptable URL, they are refused, and the
+  clone's URL is never taken instead. (A rollout's dry run before any store
+  exists asks no origin at all.) A rollout, a rollback and a repair compare the
+  clone's URL with the pin, and a difference is a warning.
+- A stored release whose manifest names another origin is refused by a rollback,
+  a repair and `--check`, so a manifest does not choose what it is verified
+  against. After the pin was changed, a new rollout records the release anew.
+- `--set-origin` shows the old and the new URL, the user name of an ssh one
+  included, and pins nothing unless `yes` is typed on a terminal. It takes an
+  `https://`, `ssh://`, `git+ssh://` or `ssh+git://` URL, `user@host:path` or an
+  absolute path, and refuses the rest: `http://` and `git://`, which do not
+  authenticate the server; every other scheme and a transport helper, for which
+  git runs a program from `PATH`; a relative path, a leading `~`, a `file://`
+  URL, a local path in a git checkout or led through one, and any byte outside
+  printable ASCII. No password is stored: an https URL's user-info is dropped,
+  and a password in an ssh URL, percent-encoded or not, is refused.
+- `--set-origin` takes only a URL that git, curl and ssh ask as it is shown, up to
+  spellings of the same server (upper case, a shortened IPv6 address, the default
+  port). What comes before the path must be a plain `[user@]host[:port]` with no
+  `%` in it, brackets only around an IPv6 address. A host of numbers must be four
+  decimal ones from 0 to 255 without leading zeros: `010.0.0.1` is asked as
+  `8.0.0.1`. A URL's path has no `.` or `..` segment, which curl resolves before it
+  asks, and an ssh server after. An https path holds only the characters a URL's
+  path may, and no escape of a letter, a digit, `-`, `.`, `_`, `~`, `/`, `\` or a
+  control character; it is sent as it is written. git decodes an ssh URL before it
+  looks for the host, so in its path only the escape of a character that means
+  nothing there (a space, `%20`) is taken, never one of an `@`, a `/`, a `:`, a
+  letter, a digit, a control character or a byte outside ASCII. `host:x~y`, of
+  which git asks `~y`, is refused, and so is a `%40` in that form, which could be
+  the `@` after a password. A local path is opened as it is written, or with
+  `.git` after it; its `..`, `.` and links are followed as the file system does.
+  (What a server answers with, a redirect of an https origin included, and what the
+  Operator's own ssh and git config make of a host are not covered.)
+- No URL is printed with a password, a refused one and the clone's own included:
+  what stands before the last `@` is masked, also where the `@` or the `:` is
+  written as an escape (`%40`, `%3A`), which git decodes in an ssh URL. A `%40` in
+  the path of an https URL behind a plain host, and one in a local path with no
+  `:` before it, are shown.
+- What the clone's config names cannot hang a run: an include, an exclude file or
+  an ignore file that never answers (a FIFO), or one that is the terminal
+  (`/dev/stdin`). Every git call on the clone, and on a checkout the store lies
+  in, has nothing on its stdin and is stopped after ten seconds. A rollback or a
+  repair then still does its release step, and says that the clone's origin was
+  not compared or its git wiring not judged or not written; a rollout is refused
+  at whichever of its reads of the clone's tag is stopped. A store in a checkout
+  that cannot be asked whether it ignores it is refused by every mode that uses
+  the store.
+
+Limits of what ships:
+
+- **Tag signatures are not verified yet (AB#1078).** Whoever can publish a tag on
+  the default branch of the pinned origin can publish a release.
+- **A moved tag is noticed only where there is a second witness (AB#1078).** A
+  rollout is refused when origin's tag names another commit than the clone's own tag,
+  or than the store's copy of that release was exported from (`stored_commit`). The
+  store's own installer has no clone. So for a tag this store has never held, or whose
+  stored copy records no readable commit (then with a warning), it takes what origin's
+  tag names now, and a tag that was moved before is not detected. A stored copy that a
+  killed run left moved aside is put back by the next run that is no dry run; until
+  then a dry run of a rollout of that release is refused (`moved_aside`).
+- **A dry run runs the release's code.** The dry run of a rollout, a rollback or a
+  repair verifies the release and hands over to its own `install.sh`, like the real
+  run, with the Operator's rights. That it changes nothing is a promise of that
+  release's code, not of the copy that was started.
+- **The installer the Operator starts is the one that verifies.** It asks the pin,
+  verifies the release and hands over to that release's own copy, which makes
+  everything that ends up in effect and gives `--check`'s verdict (`handoff`,
+  `put_into_effect`). So a clone with a changed projection map, settings rendering,
+  MCP server or check changes none of these. But a clone's `install.sh` is a file an
+  agent session can write, and one that was changed on purpose need not read the pin,
+  verify or hand over: nothing detects that. The documented command is therefore the
+  store's own copy, `~/.claude-harness/current/scripts/install.sh`, which is sealed
+  read-only and outside what a session's sandbox can write; a clone's is for the first
+  rollout, where there is no other, and for a release whose `INSTALL_PROTOCOL` is
+  another than the store copy's. For that one, make a fresh clone of the pinned origin
+  and check the release's tag out in it: a clone that already exists may have been
+  changed, and its own config decides what git reports of it.
+  Both are rules, not checks. The copy that is started runs before anything verifies
+  it; no script of any other copy of a release is run unless the run has verified it
+  and handed over to it.
+- **A clone's `core.hooksPath` is not written where git would take the write to
+  another file** than its own `.git/config` (`clone_config_elsewhere`). git follows a symlink at `.git` or `.git/config`,
+  which could lead to the user's global git config; it writes to another repository's
+  config where a `commondir` file in `.git` names one, and to that of the checkout
+  around the clone where `.git` is no repository. Not covered: this is a look before git writes, not a lock, so what is put
+  there in between is still followed; and a `.git` that is a file naming another
+  repository is taken for a linked worktree's or a separate git directory's, so that
+  repository's config gets the hooks path (unless it is a symlink).
+- **A local origin must lie outside everything a session can write.** Whoever can
+  write the repository, or a directory on the way to it, decides what it
+  publishes. `install.sh` refuses only a path in or through a git checkout. It
+  warns, before the question, about one that group or others can write (a shared
+  temp directory, say), or whose way passes a directory they can, by a link or a
+  `..` too, and it cannot tell what else a session's sandbox lets it
+  write: its temp directory, a project that is no checkout.
+- **A run's answer is only as trustworthy as the environment it was started in.**
+  `PATH` decides which `git` runs, and `HOME`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME` which git config is read, where an
+  `insteadOf` redirects the pinned URL. An agent session that runs `--check`
+  controls all of them, so its verdict can hide that a release was withdrawn or
+  its tag moved. The Operator's own run, from the Operator's own shell, is the one
+  to rely on.
+- **The two prompts are prompts, not a boundary.** The `permissions.ask` rules
+  match a literal command prefix. The installer takes `--set-origin <url>` only
+  as its first argument (after `--dry-run` it pins nothing), so no order of its
+  own arguments avoids them. Another spelling of the command does, and runs without
+  that prompt: an absolute path or one from another directory, an environment
+  prefix, another shell or an option to it (`sh`, `bash -e`), the copy under a
+  release's own directory or in a store that is not the default one (for that store the
+  installer itself prints such a command; for the default one a release's copy prints the
+  listed `bash ~/.claude-harness/current/scripts/install.sh` wherever in the store it was
+  started, but where no `current` exists it names the copy that was started, which no
+  rule matches). The terminal confirmation is
+  the other half, and a program that opens a terminal of its own can answer it. What
+  stops a sandboxed session is that the release store is not on the sandbox's write
+  list, and is on its `denyWrite` list, and that the edit tools are denied it. A command
+  run outside the sandbox can write the pin like any other file of the user's.
+- The Operator's own global git config and `GIT_SSH*`, `GIT_PROXY_COMMAND` and
+  `GIT_ASKPASS` apply when the origin is asked, on purpose: an `insteadOf` there
+  rewrites the pinned URL too. `GIT_ALLOW_PROTOCOL` does not apply.
 
 ### OpenSSF Scorecard (deferred, AB#790)
 <!-- claim: openssf-scorecard -->
@@ -1141,10 +1281,142 @@ names through a variable is taken to be the sourcing file's own.
   drain's unenforced review step.
   **Status:** Guidance-grade — there is no runtime enforcement preventing a user
   from editing their local `~/.claude/` files outside git, and a pull does not
-  detect such edits. Edits made through the files `install.sh` projects from
-  `home/` show up in `git status` of the dotfiles checkout; drift of the
-  generated runtime files (e.g. the rendered `settings.json`) is reported only
-  when `scripts/install.sh --check` is run. Neither is prevented.
+  detect such edits. A change to the installed release, or to the rendered
+  `settings.json`, is reported only when `install.sh --check` is run. What keeps an
+  agent session from making one is under
+  [Installed release](#installed-release-partially-implemented-ab1039).
+
+### Installed release (partially implemented, AB#1039)
+<!-- claim: installed-release -->
+
+The hooks, agents, skills and settings in effect are the rules every session runs
+under. They are the release `scripts/install.sh` exported into the release store
+(`~/.claude-harness`), reached through links in `~/.claude`, and only the
+Operator's rollout is meant to change them. Three layers keep a session from it,
+each with a limit. **REQ-1030 is partly met.** The denies for the edit tools do not
+depend on the agent. The sandbox's half does, as long as a command may ask to run
+outside the sandbox, and today it may: such a change is detected when somebody runs
+`install.sh --check`, and not denied.
+
+**When a machine has this.** Only after it has rolled out a release that holds
+AB#1039. Until then, and again after a rollback to an older release, the settings in
+effect name neither the entries themselves nor any `denyWrite` path. `--check` and a
+plain run pass in both states, because the installer of the release in effect gives
+the verdict and an older one does not know these rules.
+
+**What denies a change, and by which mechanism:**
+
+- **The edit tools: `permissions.deny`.** `install.sh` renders `Edit(…)` rules for
+  the store, for each projected link in `~/.claude`, for `~/.claude/forge`, for
+  each first-party skill and for `settings.json`, both for the entry itself and for
+  all below it (`store_deny_rules`). They are added after the machine overlay is
+  merged, so no input can drop them. A release with a skill whose name such a rule
+  cannot hold is refused (`skill_name_deniable`). Claude Code documents that a deny
+  rule applies when either the path asked for or the file it resolves to matches, that
+  `Edit` rules apply to all built-in tools that edit files (to the Write tool from
+  v2.1.228), and that the settings scopes' lists are combined, so a project cannot
+  take a rule away
+  ([permissions](https://code.claude.com/docs/en/permissions)). It does not say
+  whether `dir/**` matches `dir` itself, which is why both are rendered. The
+  `gate-tracked-edit.sh` hook refuses edit-tool writes into the store a second time,
+  by where the path resolves.
+- **Sandboxed Bash: the sandbox's write lists.** Nothing in the shipped
+  `allowWrite` covers the store or a link into it, and the same paths are rendered as
+  `sandbox.filesystem.denyWrite` (`store_deny_writes`). They are for the session that
+  may write the directory around them, one started in the home directory for example.
+  Claude Code documents that `denyWrite` blocks writes "inside a directory that is
+  otherwise writable", and that the paths of `Edit` deny rules are added to it
+  ([settings reference](https://code.claude.com/docs/en/settings-reference)). It does
+  not say whether an entry stops the path itself from being renamed or removed, nor
+  how an entry on a symlink is resolved. The entries in `~/.claude` are symlinks, so
+  a `denyWrite` entry on one may protect only what the link leads to. This has not
+  been tried in a live session. If it is so, a sandboxed command that may write
+  `~/.claude` can replace a link, and `--check` is what notices.
+- **Any process: file modes.** What is inside a stored release is sealed: files `0444`
+  or `0555`, directories `0555`. A plain write there fails, sandboxed or not. This is
+  no boundary against the same user, who can run `chmod`. Nothing else is sealed:
+  `current`, `previous` and `origin` sit in the store's own directory, which the user
+  can write, so `current` can be led elsewhere without a `chmod`. The links in
+  `~/.claude` and `settings.json` are not sealed either.
+
+A release that would take the sandbox's half away is not put into effect. The
+preflight of a rollout, a rollback and a repair refuses, before anything is
+switched and by the setting's name, settings that leave the sandbox off, exclude a
+command from it, set `allowUnsandboxedCommands: true`, open unix sockets, hold a
+`sandbox` key the installer does not know, or open a path for writing that is, holds
+or lies in the store or a link into it (`store_settings_problems`,
+`grant_reaches_store`). So is a value of the wrong type in `sandbox`, in the lists and
+the `defaultMode` of `permissions`, or in place of the `permissions` or `hooks` object;
+the types of other settings, and what is inside `hooks`, are not judged there.
+`scripts/validate-config.sh` judges this repo's settings files with the same function,
+so such a release is not made here. The judgment is the release's own installer's: a
+release from before AB#1039 is put into effect without it.
+
+How a write grant (`allowWrite`, `additionalDirectories`, an `Edit` allow rule) is
+judged: letter case, `~`, `$HOME`, a trailing `/**`, the symlinks on the way and
+macOS's `/System/Volumes/Data` do not hide where it leads. One that cannot be told is
+refused: a `..`, another variable or a pattern in it, or an `Edit` rule that holds a
+variable or does not parse. Two are accepted that can reach an installed entry all the same:
+
+- an `Edit` allow rule that stays below the directory the session is started in, as the
+  shipped `Edit(./**)` does. In a session started in the home directory that holds
+  `~/.claude`, and which directory such a rule means as a sandbox path is open (see
+  [Sandboxing](#sandboxing-blast-radius-containment-req-380)). The deny rules above are
+  what stands there;
+- a symlink made after the rollout, or one that leads there by way of a git checkout
+  while its target does not exist yet. `--check` judges the settings in effect again
+  and names it once it leads there.
+
+**What is only detected.** `install.sh --check` fails and names what differs when a
+file of the release in effect is changed, missing, added or has another mode, when a
+link is not the one `install.sh` made, and when the rendered settings are not what
+the release renders. A rollback, a repair and a rollout of the same release verify the
+stored copy in the same way and refuse it. Nothing runs `--check` on its own, on a
+schedule or at a session's start: between two runs a change is in effect and not
+noticed. What it only detects:
+
+- **A command run outside the sandbox.** The agent chooses that per call
+  (`dangerouslyDisableSandbox`), and the shipped `Bash(*)` rule admits it (see
+  [Assurance levels](#assurance-levels)). Such a command can `chmod` the store and
+  change it, or replace a link. No hook and no shipped setting refuses it.
+  `sandbox.allowUnsandboxedCommands: false` does, by making Claude Code ignore the
+  parameter. It is an **operator choice and not shipped**. Claude Code documents that
+  `false` in the user's settings overrides a project's `true`, so besides managed
+  settings `home/settings.base.json` is a possible place for it, in a release. Not the
+  machine overlay, which cannot carry it, and not a hand edit of
+  `~/.claude/settings.json`, which `--check` reports and the next run undoes. What it
+  would cost here: `gh`, pushes, the board and the installer's tests need commands
+  outside the sandbox, and so does `--check` from a session. What it would not close:
+  a project's `sandbox.enabled: false` or `excludedCommands`.
+- **The same command can change what detects it.** The store's own `install.sh`
+  gives `--check`'s verdict, and the pinned origin lies beside it. After a suspected
+  change, run `--check` from a fresh clone of the origin, made for this, and compare
+  the pin it prints (see
+  [Release origin](#release-origin-partially-implemented-ab1072)).
+- **A project's own settings.** A project's settings rank above the rendered user
+  settings, and its lists are added to theirs. So a project can set
+  `sandbox.enabled: false`, or add to `excludedCommands`. Its Bash commands then run
+  without the sandbox, and nothing in this repo prevents or reports that setting:
+  `--check` does not judge it. A project's own hooks run with the user's rights, outside
+  the Bash sandbox, and an edit tool can write them into its
+  `.claude/settings.local.json` (open, AB#1089): that needs no Bash command at all. What
+  still protects the release then: the edit tools' deny rules, which a project can only
+  add to; the file modes, against a plain write into a stored release; and `--check`,
+  for what was changed all the same. Nothing then stops a command that replaces a link
+  or `settings.json`. Claude Code documents that managed settings can make it ignore a
+  repository's sandbox opt-outs
+  ([sandbox administration](https://code.claude.com/docs/en/sandbox-admin-config));
+  none ship.
+- **A directory above the entries.** `~/.claude`, `~/.claude/skills`, the home
+  directory and, for a store elsewhere, the directories above it hold files of the
+  machine's own and are not denied as such. A session that may write the directory
+  around one of them could rename it, with the links in it. `--check` then fails.
+
+**Not covered.** A machine where the sandbox cannot start: `failIfUnavailable` is not
+set, and Claude Code documents that it then "runs commands unsandboxed". The sandbox's
+half is absent there, and nothing here reports it. Live evidence: the tests read the
+rendered settings and the file system, and none starts a session. That Claude Code
+honours the rules is taken from its documentation.
 
 ### Memory integrity (guidance-grade, aspirational)
 <!-- claim: memory-integrity -->

@@ -65,6 +65,7 @@ fixture_repo_build_template() {
 # belongs here, which is why adding ONE hook means adding five paths: the hook,
 # its manifest evidence file, the settings that wire it, the root settings
 # mirror, and the README whose generated component inventory enumerates it.
+# scripts/install.sh is here because the validator sources it for its predicates.
 fixture_repo_build_validate_template() {
   local repo_root="$1" template_dir="$2"
   shift 2
@@ -81,7 +82,7 @@ fixture_repo_build_validate_template() {
     "docs/governance-profile.md" "tests/harness/governance-profile.bats" \
     "home/settings.base.json" "settings.json" "settings.example.json" \
     "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
-    "README.md" \
+    "README.md" "scripts/install.sh" "tests/requirements/req-1030.bats" \
     "$@" || return 1
   # The hook must arrive EXECUTABLE: validate-config.sh fails a shipped hook
   # that is not, and a copy that silently dropped the bit would turn the
@@ -125,6 +126,20 @@ fixture_installer_env() {
     return 1
   fi
   export CLAUDE_HARNESS_STORE="$HOME/.claude-harness"
+}
+
+# fixture_pin_origin STORE URL — pin URL as the origin of every release in the
+# store STORE (AB#1072), making the store when it is not there. It stands in for
+# the Operator's confirmed `install.sh --set-origin URL`, which needs a terminal:
+# a rollout is refused without the pin. The file is what --set-origin writes: one
+# line, mode 0444. A test of a machine with no store removes it again.
+fixture_pin_origin() {
+  local store="$1" url="$2"
+  if [ ! -d "$store" ]; then
+    mkdir -p "${store%/*}" && mkdir -m 755 "$store" || return 1
+  fi
+  rm -f "$store/origin"
+  printf '%s\n' "$url" >"$store/origin" && chmod 444 "$store/origin"
 }
 
 # fixture_rm_rf PATH... — remove fixture trees that may hold a release store.

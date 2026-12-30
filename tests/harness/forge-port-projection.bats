@@ -81,6 +81,7 @@ setup() {
   fixture_repo_copy "${BATS_FILE_TMPDIR}/template" "$SCRATCH_REPO"
   fx_git clone -q --bare "${BATS_FILE_TMPDIR}/template" "$SCRATCH_PARENT/origin.git"
   fx_git -C "$SCRATCH_REPO" remote set-url origin "$SCRATCH_PARENT/origin.git"
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
   FORGE_DIR="$FAKE_HOME/.claude/forge"
   STORE="$FAKE_HOME/.claude-harness"
 }
@@ -169,13 +170,14 @@ install_scratch() {
 
 @test "REQ-635: install.sh --dry-run does not create the forge projection" {
   # with no store it names the projection among the changes, and creates none (AB#1056)
+  rm -rf "$CLAUDE_HARNESS_STORE"
   run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [[ "$output" == *"forge-port file of $REL in "*"/.claude/forge"* ]]
   [ ! -e "$CLAUDE_HARNESS_STORE" ]
   [ ! -e "$FAKE_HOME/.claude" ]
-  # with one it runs
-  mkdir -m 755 "$CLAUDE_HARNESS_STORE"
+  # with one, its origin pinned, it runs
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$SCRATCH_PARENT/origin.git"
   run bash "$SCRATCH_REPO/scripts/install.sh" --dry-run --no-mcp --release "$REL"
   [ "$status" -eq 0 ]
   [ ! -e "$FAKE_HOME/.claude" ]

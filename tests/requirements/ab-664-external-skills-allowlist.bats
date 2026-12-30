@@ -345,6 +345,7 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
   "${fxg[@]}" -C "$repo" tag v9.9.9
   "${fxg[@]}" clone -q --bare "$repo" "$BATS_TEST_TMPDIR/origin.git"
   "${fxg[@]}" -C "$repo" remote set-url origin "$BATS_TEST_TMPDIR/origin.git"
+  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$BATS_TEST_TMPDIR/origin.git"
   run bash "$repo/scripts/install.sh" --no-mcp --release v9.9.9
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   run bash "$repo/scripts/install.sh" --check
@@ -376,16 +377,20 @@ has_warn() { grep -F "warn: " <<<"$output" | grep -qF -- "$1"; }
 @test "AB664 apply and --check reach the skills functions the tests drive" {
   # $0 is not the file sourced, so install.sh's run-when-executed guard stays
   # closed and nothing is installed.
-  run bash -c 'f="$1"; set --; . "$f"; declare -f main apply_pass rollout rollback repair project_tree check_projection' _ "$FX_REPO/scripts/install.sh"
+  run bash -c 'f="$1"; set --; . "$f"; declare -f main rollout rollback repair hand_over handoff put_into_effect put_rollout put_rollback put_repair apply_pass project_tree check_projection' _ "$FX_REPO/scripts/install.sh"
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   # AB#1037: every apply is a rollout, a rollback or a repair of the release in
-  # effect; main dispatches to those three, each runs apply_pass, and apply_pass
-  # runs project_tree. --check is still check_projection, called by main. Those
-  # run the two skills functions, so the allowlist still gates both.
+  # effect; main dispatches to those three. AB#1073: each hands over to the
+  # release's own copy, whose put_into_effect dispatches to the other half of the
+  # three; each of those runs apply_pass, and apply_pass runs project_tree.
+  # --check is still check_projection, called by main and by put_into_effect.
+  # Those run the two skills functions, so the allowlist still gates both.
   local fn
-  for fn in rollout rollback repair; do
-    grep -qE "^[[:space:]]+${fn};?\$" <<<"$output" || { echo "main does not dispatch to $fn" >&2; return 1; }
+  for fn in rollout rollback repair put_rollback put_repair put_rollout; do
+    grep -qE "^[[:space:]]+${fn}( .*)?;?\$" <<<"$output" || { echo "nothing dispatches to $fn" >&2; return 1; }
   done
+  [ "$(grep -cE '^[[:space:]]+hand_over .*;?$' <<<"$output")" -ge 3 ]
+  grep -qF -- '--put-into-effect' <<<"$output"
   [ "$(grep -cE '^[[:space:]]+apply_pass;?$' <<<"$output")" -ge 3 ]
   grep -qE '^[[:space:]]+project_tree;?$' <<<"$output"
   grep -qE '^[[:space:]]+check_projection;?$' <<<"$output"
