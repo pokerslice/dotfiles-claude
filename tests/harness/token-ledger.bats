@@ -1046,3 +1046,157 @@ echo run >>"'"${BATS_TEST_TMPDIR}"'/runs"' --session "$SESSION"
   # shellcheck disable=SC2016
   [ -z "$(sed 's|"$HARNESS/scripts/drain/[a-z-]*\.sh"||g' "$doc" | grep 'scripts/drain/[a-z-]*\.sh')" ] || return 1
 }
+
+# --- fix round 3: each fails on 702f6f3 for the reason its name gives ---------
+
+# two_sessions — a second session beside $SESSION: sets SECOND and SUBS2
+two_sessions() {
+  SECOND="${SESSION%/*}/11111111-fake-session.jsonl"
+  SUBS2="${SECOND%.jsonl}/subagents"
+  mkdir -p "$SUBS2"
+  reply_at "$SESSION" msg_s1 "$T0:00:01.000Z" "$(usage 1 0 0 0)"
+  reply_at "$SECOND" msg_s2 "$T0:00:01.000Z" "$(usage 1 0 0 0)"
+}
+
+# either_order <jq filter> <expected> — on both sessions, whichever is given first
+either_order() {
+  raw_ledger --session "$SESSION" --session "$SECOND"
+  says "$1" "$2" || return 1
+  raw_ledger --session "$SECOND" --session "$SESSION"
+  says "$1" "$2" || { echo "(the second session given first)"; return 1; }
+}
+
+@test "token-ledger: a call that an agent's meta.json contradicts does not decide its launcher, item or window" {
+  # the session launched both, its own lines for that are lost, and the second
+  # agent is a fork: its record opens with a copy of both calls
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 1 0 0 0)"
+  printf 'junk\n' >>"$SESSION"
+  launch "${SUBS}/agent-afake002.jsonl" "$T0:10:00.000Z" 1 afake001 "AB#101 round-1 implementer"
+  launch "${SUBS}/agent-afake002.jsonl" "$T0:10:00.000Z" 2 afake002 "AB#102 round-1 implementer"
+  reply_at "${SUBS}/agent-afake001.jsonl" msg_a "$T0:10:01.000Z" "$(usage 5 0 0 0)"
+  reply_at "${SUBS}/agent-afake002.jsonl" msg_b "$T0:50:00.000Z" "$(usage 6 0 0 0)"
+  meta afake001 '{"description":"AB#101 round-1 implementer","spawnDepth":1,"toolUseId":"toolu_fake_1"}'
+  meta afake002 '{"description":"AB#102 round-1 implementer","spawnDepth":1,"toolUseId":"toolu_fake_2"}'
+  raw_ledger --session "$SESSION"
+  says '[.rows[1:][] | [.agent_id, .item, .started_by, .input_tokens]] | sort' \
+    '[["afake001","AB#101","orchestrator",5],["afake002","AB#102","orchestrator",6]]' || return 1
+
+  # a dispatched agent whose call names an agent the client itself launched, late
+  : >"$SESSION"
+  rm "${SUBS}"/*
+  call_at "$T0:10:00.000Z" 1 afake001 "AB#101 round-1 implementer"
+  launch "${SUBS}/agent-afake001.jsonl" "$T0:11:00.000Z" 3 afake003 "AB#101 round-1 implementer"
+  reply_at "${SUBS}/agent-afake003.jsonl" msg_c "$T0:50:00.000Z" "$(usage 7 0 0 0)"
+  meta afake001 '{"spawnDepth":1}'
+  meta afake003 '{"description":"AB#103 round-1 implementer","spawnDepth":1}'
+  raw_ledger --session "$SESSION"
+  says '.rows[2] | [.agent_id, .item, .started_by]' '["afake003","AB#103","skill"]' || return 1
+  raw_ledger --session "$SESSION" --to "$T0:30:00Z"
+  says '[[.rows[1:][].agent_id], .outside_window]' '[["afake001"],1]' || return 1
+
+  # another parent than the one stated, then only a depth that no call fits
+  call_at "$T0:20:00.000Z" 4 afake004 "AB#104 round-1 implementer"
+  meta afake004 '{"spawnDepth":1}'
+  meta afake003 '{"description":"fake nested","spawnDepth":2,"parentAgentId":"afake004"}'
+  raw_ledger --session "$SESSION"
+  says '.rows[] | select(.agent_id == "afake003") | [.item, .started_by]' '["AB#104","afake004"]' || return 1
+  meta afake003 '{"description":"AB#103 round-1 implementer","spawnDepth":3}'
+  raw_ledger --session "$SESSION"
+  says '.rows[] | select(.agent_id == "afake003") | [.item, .started_by]' '["unattributed",null]' || return 1
+
+  # nor in a second session that holds the agent's record without its meta.json
+  meta afake003 '{"description":"AB#103 round-1 implementer","spawnDepth":1}'
+  two_sessions
+  reply_at "${SUBS2}/agent-afake003.jsonl" msg_d "$T0:55:00.000Z" "$(usage 8 0 0 0)"
+  either_order '[.rows[] | select(.agent_id == "afake003") | [.item, .input_tokens]] | sort' \
+    '[["AB#103",7],["unattributed",8]]' || return 1
+  rm "${SUBS2}/agent-afake003.jsonl"
+  # nor does the call of another session that launched an agent of that id
+  launch "$SECOND" "$T0:30:00.000Z" 5 afake003 "AB#105 round-1 implementer"
+  either_order '[.rows[] | select(.agent_id == "afake003") | [.item, .input_tokens]] | sort' \
+    '[["AB#103",7],["AB#105",null]]' || return 1
+}
+
+@test "token-ledger: one agent id launched by different calls in two sessions is two dispatches, a copy is one" {
+  two_sessions
+  call_at "$T0:10:00.000Z" 1 afake001 "AB#101 round-1 implementer"
+  launch "$SECOND" "$T0:20:00.000Z" 2 afake001 "AB#102 round-1 implementer"
+  local rows='[.rows[2:][] | [.agent_id, .item, .input_tokens]]'
+  # a record in neither, in the second, in both, in the first
+  either_order "$rows" '[["afake001","AB#101",null],["afake001","AB#102",null]]' || return 1
+  reply_at "${SUBS2}/agent-afake001.jsonl" msg_b "$T0:20:01.000Z" "$(usage 6 0 0 0)"
+  either_order "$rows" '[["afake001","AB#101",null],["afake001","AB#102",6]]' || return 1
+  says .complete false || return 1
+  # an agent the second one started goes with it, not with its namesake
+  launch "${SUBS2}/agent-afake001.jsonl" "$T0:21:00.000Z" 3 afake003 "fake nested"
+  either_order "$rows" '[["afake001","AB#101",null],["afake001","AB#102",6],["afake003","AB#102",null]]' || return 1
+  reply_at "${SUBS}/agent-afake001.jsonl" msg_a "$T0:10:01.000Z" "$(usage 5 0 0 0)"
+  either_order "$rows" '[["afake001","AB#101",5],["afake001","AB#102",6],["afake003","AB#102",null]]' || return 1
+  rm "${SUBS2}/agent-afake001.jsonl"
+  either_order "$rows" '[["afake001","AB#101",5],["afake001","AB#102",null]]' || return 1
+
+  # the second session opens with a copy of the first one's call: one dispatch,
+  # that a later call named again
+  cp "$SECOND" "${SECOND}.own"
+  cat "$SESSION" "${SECOND}.own" >"$SECOND"
+  either_order "$rows" '[["afake001","AB#101",5]]' || return 1
+
+  # and a call only the meta.json still states is a dispatch as well
+  mv "${SECOND}.own" "$SECOND"
+  : >"$SESSION"
+  rm "${SUBS}/agent-afake001.jsonl"
+  meta afake001 '{"description":"AB#101 round-1 implementer","spawnDepth":1,"toolUseId":"toolu_fake_1"}'
+  reply_at "${SUBS2}/agent-afake001.jsonl" msg_b "$T0:20:01.000Z" "$(usage 6 0 0 0)"
+  either_order "$rows | sort" '[["afake001","AB#101",null],["afake001","AB#102",6]]' || return 1
+}
+
+@test "token-ledger: an agents' or session folder that is a dangling link or no folder is a skipped file" {
+  local dir="${SESSION%.jsonl}" gone="${BATS_TEST_TMPDIR}/gone"
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 1 0 0 0)"
+  local state='[.complete, .skipped_files]'
+  # none at all, and a session folder without an agents' folder: nothing is missing
+  rmdir "$SUBS"
+  raw_ledger --session "$SESSION"
+  says "$state" '[true,0]' || return 1
+  rmdir "$dir"
+  raw_ledger --session "$SESSION"
+  says "$state" '[true,0]' || return 1
+
+  ln -s "$gone" "$dir"
+  raw_ledger --session "$SESSION"
+  says "$state" '[false,1]' || { echo "session folder, dangling"; return 1; }
+  rm "$dir"
+  : >"$dir"
+  raw_ledger --session "$SESSION"
+  says "$state" '[false,1]' || { echo "session folder, a file"; return 1; }
+  rm "$dir"
+  mkdir "$dir"
+  ln -s "$gone" "$SUBS"
+  raw_ledger --session "$SESSION"
+  says "$state" '[false,1]' || { echo "agents' folder, dangling"; return 1; }
+  rm "$SUBS"
+  : >"$SUBS"
+  raw_ledger --session "$SESSION"
+  says "$state" '[false,1]' || { echo "agents' folder, a file"; return 1; }
+}
+
+@test "token-ledger: a compaction that only a merged copy records is in the row that is kept" {
+  two_sessions
+  local rows='[.rows[2:][] | [.input_tokens, .compactions, (.gaps | length)]]'
+  call_at "$T0:10:00.000Z" 1 afake001 "AB#101 round-1 implementer"
+  tail -n 2 "$SESSION" >>"$SECOND"
+  reply_at "${SUBS}/agent-afake001.jsonl" msg_a "$T0:10:01.000Z" "$(usage 5 0 0 0)"
+  cp "${SUBS}/agent-afake001.jsonl" "${SUBS2}/"
+  either_order "$rows" '[[5,0,0]]' || return 1
+  # the copy went on, and all it added is a compaction
+  compacted "${SUBS2}/agent-afake001.jsonl" "$T0:30:00.000Z"
+  either_order "$rows" '[[5,1,1]]' || return 1
+  says .complete false || return 1
+  # both record it, and only one has the meta.json that makes it the nearer copy
+  cp "${SUBS2}/agent-afake001.jsonl" "${SUBS}/"
+  SUBS="$SUBS2" meta afake001 '{"spawnDepth":1,"toolUseId":"toolu_fake_1"}'
+  either_order "$rows" '[[5,1,1]]' || return 1
+  # one without a time, too
+  compacted "${SUBS}/agent-afake001.jsonl" "no time"
+  either_order "$rows" '[[5,2,1]]' || return 1
+}
