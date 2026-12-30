@@ -51,7 +51,7 @@ setup_file() {
   # The files under test, from the working tree: the template is otherwise
   # the committed HEAD, so an uncommitted (or a falsified) one would not be seen.
   fixture_repo_build_template "$REPO_ROOT" "$BATS_FILE_TMPDIR/template" "scripts/install.sh" \
-    "home/hooks/gate-tracked-edit.sh" "home/settings.base.json"
+    "home/hooks/lib.sh" "home/hooks/gate-tracked-edit.sh" "home/settings.base.json"
   g -C "$BATS_FILE_TMPDIR/template" checkout -q -B main
   # The machine-local skill of "Machine-local additions survive a rollout" must
   # be one the AB#664 allowlist admits (it fails any other at the top rung), so

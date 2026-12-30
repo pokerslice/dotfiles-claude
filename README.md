@@ -116,8 +116,8 @@ combination reduces to one row from each table.
 | M4 | An installed machine, a newer release is published | `bash ~/.claude-harness/current/scripts/install.sh --release <new tag>`; no clone is needed, unless it refuses because the new release's `INSTALL_PROTOCOL` is another: then do what the refusal says. If the release in effect is from before AB#1073, its own copy refuses `--release`: that one time, run `bash scripts/install.sh --release <new tag>` in a fresh clone. A machine whose store has no pinned origin yet (installed before `--set-origin` existed) first needs `install.sh --set-origin <url>`, once; if its release in effect was recorded under another URL, `install.sh --release <the tag in effect>` records it anew — see [Sync across machines](#sync-across-machines) |
 
 Machine prerequisites, in order of how loudly things break without them: **`jq`**
-(hard requirement — without it every governance hook is inert and `install.sh`
-fails), **git ≥ 2.31** (older git cannot report which hooks directory it
+(hard requirement — without it most of what the governance hooks refuse is let
+through, and `install.sh` fails), **git ≥ 2.31** (older git cannot report which hooks directory it
 searches, so the hooks step fails closed), **`perl`** (hard requirement — it
 exports a release, resolves where an installed artifact really lies and makes
 every switch one rename; `install.sh --check` fails without it), the **Claude Code CLI** (needed for
@@ -222,10 +222,16 @@ a workspace into effect — no flag, no `HARNESS_SOURCE` environment variable, n
 `harnessSource` setting (each is refused by name). A change is exercised by running its
 tests from the workspace, and reaches sessions only by being released and rolled out.
 
-**Known limitations (transitional).** The merge gate and the drain's runtime preflight
-cannot yet judge a release-installed runtime: they fail closed (a governed merge is refused)
-until AB#1041. `--check` no longer runs the clone checks — run `--check-workspace` for those —
-and the origin a release is verified against is pinned per machine by the Operator, but the
+**A governed merge of a harness repository needs the release in effect intact.** (One whose
+default branch or checked-out commit holds the gate's own file, or of which git cannot tell.) The
+merge gate refuses it while the installed runtime differs from the release declared for the machine
+(`<store>/current`), while that cannot be told, and while no release is declared; a runtime older
+than the default branch merges. In any other repository the runtime is not compared, and a merge is
+only confirmed. The gate compares offline and sees less than `--check` does (see
+[`docs/security.md`](docs/security.md#permissions-allow-by-default-with-an-explicit-denylist-r4-req-378)).
+
+**Known limitations (transitional).** `--check` no longer runs the clone checks — run
+`--check-workspace` for those — and the origin a release is verified against is pinned per machine by the Operator, but the
 tag's signature is not verified yet (AB#1078), so whoever can publish on that origin can publish
 a release. The copy of `install.sh` you start does the verifying: a clone's is one an agent
 session can have changed.
@@ -507,7 +513,7 @@ as a known, deliberate limit rather than a bug to report:
 | A **very large command** costs real time to judge | Cost is linear in size, but bash string handling makes the constant visible: a command containing no `git`, quote or backslash is decided without scanning (≈0.04s at any size), while one that must be scanned runs ≈12–22 µs/KB — about **0.7–1.3s for a dense 60 KB heredoc**. It stays correct; it is not instant. Above 16 KB or 2048 tokens the guard skips the `-C "$NAME"` lookup entirely, so a crafted line cannot make that lookup the slow part; such a `-C` is judged against the working directory, as before. If a hook were ever killed on timeout, the tool call proceeds **unguarded**, so this is a bound worth keeping an eye on rather than a solved problem. |
 | **Truncating or deleting the evidence log** with Bash (`rm`, `>`) | Append-only is a convention here, not an enforced property. `Write`/`Edit` of the log, the installed hooks and the generated `settings.json` are denied in `settings.base.json`, which closes the edit-tool half for those files only. A project's `.claude/settings.local.json` is not on that list, so an edit tool can write it — a key such as `disableAllHooks` included — without a prompt; whether a later session honours that key is Claude Code behaviour, not verified here. Open, tracked in AB#1089. |
 | Redirecting the log by changing **`HOME`** | There is deliberately no dedicated env override of the log path, but `HOME` still moves it — loudly, since it moves the whole runtime tree. |
-| Almost everything when **jq is missing** from `PATH` | The default-branch guard, the runtime-currency gate and the forge-landing gate cannot parse their input, so they allow. The tracked-edit gate is the exception: it fails **closed** for an edit in a project whose `gate.json` declares protected paths (except the `.git` paths above), and still refuses an edit-tool write of the marker, of the override authorization or into the release store; any other edit is allowed. Every hook says so on stderr and writes a jq-free record (`fault`, or `deny` where the tracked-edit gate refuses); `install.sh --check` and `validate-config.sh` both fail when jq is absent. |
+| Almost everything when **jq is missing** from `PATH` | The default-branch guard and the forge-landing gate cannot parse their input, so they allow. So does the runtime-currency gate, except for a command whose raw text may hold the governed merge, which it refuses. The tracked-edit gate is the other exception: it fails **closed** for an edit in a project whose `gate.json` declares protected paths (except the `.git` paths above), and still refuses an edit-tool write of the marker, of the override authorization or into the release store; any other edit is allowed. Every hook says so on stderr and writes a jq-free record (`fault`, or `deny` where a gate refuses); `install.sh --check` and `validate-config.sh` both fail when jq is absent. |
 | A project that declares **no `gate.json`** | Not gated at all — opting in is per project, on purpose. |
 
 ## Work item sources

@@ -23,7 +23,7 @@ fx_git() {
 }
 setup_file() {
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
-    "scripts/install.sh" "home/settings.base.json"
+    "scripts/install.sh" "home/hooks/lib.sh" "home/settings.base.json"
   fx_git -C "${BATS_FILE_TMPDIR}/template" checkout -q -B main
   fx_git -C "${BATS_FILE_TMPDIR}/template" add -A
   fx_git -C "${BATS_FILE_TMPDIR}/template" commit -q --allow-empty -m "fixture release"

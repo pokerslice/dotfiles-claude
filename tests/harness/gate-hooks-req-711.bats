@@ -70,7 +70,7 @@ load gate-hooks-helpers
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: an Operator-authorized bypass lets ONE merge through, asks the human, and is recorded" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   _override_file runtime-currency "hotfix approved by the operator" 600
   local out
   out="$(currency_hook "$SRC" "$INTEGRATE" 2>/dev/null)"
@@ -90,7 +90,7 @@ load gate-hooks-helpers
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: an expired authorization is not honoured" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   _override_file runtime-currency "too late" -60
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
@@ -104,7 +104,7 @@ load gate-hooks-helpers
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: an authorization that is too long-lived, malformed, misdirected or not a file is refused and consumed" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   _check() {  # _check <expected text>
     run currency_hook "$SRC" "$INTEGRATE"
     echo "want=$1 status=$status output=$output"
@@ -133,7 +133,7 @@ load gate-hooks-helpers
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: one authorization admits exactly one simple integrate command" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   local c n=0
   while IFS= read -r c; do
     [ -n "$c" ] || continue
@@ -165,7 +165,7 @@ CMDS
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: a mere mention of the integrate is refused without consuming the authorization" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   _override_file runtime-currency "kept for the real merge" 600
   local c n=0
   while IFS= read -r c; do
@@ -202,7 +202,7 @@ CMDS
   [ "$status" -eq 0 ]
   [ ! -e "$(OVR)" ]                                    # consumed even though unused
   run grep -c '"event":"override-unused"' "$LOG"; [ "$output" = "1" ]
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   run currency_hook "$SRC" "$INTEGRATE"
   [ "$status" -eq 2 ]
 }
@@ -210,7 +210,7 @@ CMDS
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: a bypass that cannot be recorded is not honoured, and a mode-000 log is repaired" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   # (a) an unwritable-by-mode log is repaired to exactly 0600 and the bypass recorded
   mkdir -p "$HOME/.claude"; : >"$LOG"; chmod 000 "$LOG"
   _override_file runtime-currency "repairable" 600
@@ -231,7 +231,7 @@ CMDS
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: the agent cannot create its own bypass authorization" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   # (1) the Bash guard refuses any command naming the file, in any spelling it can see
   local c n=0
   while IFS= read -r c; do
@@ -350,7 +350,7 @@ CMDS
 # @falsifies hook:gate-runtime-currency
 @test "REQ-711: an inline override setting is not a bypass, and the merge approval still applies" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   run currency_hook "$SRC" "CLAUDE_GATE_OVERRIDE=1 $INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
@@ -362,7 +362,7 @@ CMDS
   unset CLAUDE_GATE_OVERRIDE
   # A CURRENT runtime is allowed — and the hook itself asks the human, whatever
   # spelling the settings' prefix-matched ask entries would or would not catch.
-  git -C "$SRC" checkout -q -- home/agents/a.md
+  _runtime_restored
   local out
   out="$(currency_hook "$SRC" "$INTEGRATE" 2>/dev/null)"
   [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")" = ask ]

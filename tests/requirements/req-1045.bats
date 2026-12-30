@@ -46,7 +46,7 @@ publish() {
 }
 
 setup_file() {
-  fixture_repo_build_template "$REPO_ROOT" "$BATS_FILE_TMPDIR/template" "scripts/install.sh"
+  fixture_repo_build_template "$REPO_ROOT" "$BATS_FILE_TMPDIR/template" "scripts/install.sh" "home/hooks/lib.sh"
   g -C "$BATS_FILE_TMPDIR/template" checkout -q -B main
   g -C "$BATS_FILE_TMPDIR/template" add -A
   g -C "$BATS_FILE_TMPDIR/template" commit -q --allow-empty -m "fixture base"

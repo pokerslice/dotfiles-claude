@@ -1,8 +1,11 @@
 #!/usr/bin/env bats
-# @verifies REQ-710
+# REQ-1032 — no governed merge while the installed runtime does not match its
+#            declared release. (It replaced AB#698's requirement, which judged the
+#            runtime against the default branch; the file keeps its name.)
 #
-# REQ-710 — no governed merge while the runtime, judged at its projection
-#           source, does not match the default branch
+# A test named REQ-1032 demonstrates a case of that requirement; one named
+# hardening holds something the gate also needs and no scenario states: which
+# commands and repositories it judges, that nothing it reads runs, no network.
 #
 # Fixture-level coverage of the Phase 3 governance hooks. Each case is a piece
 # of hook-contract JSON on stdin and an exit code out: 0 allows the tool call,
@@ -17,9 +20,9 @@
 
 load gate-hooks-helpers
 
-# (Regression guard, not falsification evidence: AB#629's judgment allowed this
-# case too.)
-@test "REQ-710: a current runtime merges from the projection source itself" {
+# @verifies REQ-1032
+# @falsifies hook:gate-runtime-currency
+@test "REQ-1032: a runtime that matches its declared release merges from the clone it was rolled out from" {
   _harness_fixture
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
@@ -27,8 +30,9 @@ load gate-hooks-helpers
   [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ]
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a current runtime merges from a worktree of the projection source" {
+@test "REQ-1032: a runtime that matches its declared release merges from a worktree of that clone" {
   _harness_fixture
   _change_worktree "$SRC" "$WORK/wt"
   run currency_hook "$WORK/wt" "$INTEGRATE"
@@ -36,22 +40,21 @@ load gate-hooks-helpers
   [ "$status" -eq 0 ]
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a current runtime merges from a worktree of a different clone" {
+@test "REQ-1032: a runtime that matches its declared release merges from a worktree of a different clone" {
   _harness_fixture
   _clone "$UP" "$WORK/other"
   _change_worktree "$WORK/other" "$WORK/wt"
   run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
-  # The integrating repo's own install.sh --check FAILS (nothing is projected
-  # from it) — the AB#629 judgment refused exactly this case.
-  run bash "$WORK/wt/scripts/install.sh" --check
-  [ "$status" -ne 0 ]
+  [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ]
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a stale runtime behind the default branch is refused, naming the source and subtree" {
+@test "REQ-1032: a runtime older than the default branch merges, and one that differs from its release is still refused" {
   _harness_fixture
   _clone "$UP" "$WORK/other"
   _advance_origin home/agents/a.md "agent v2"
@@ -59,62 +62,85 @@ load gate-hooks-helpers
   _change_worktree "$WORK/other" "$WORK/wt"
   run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$output")" = ask ]
+  # Bytes that ARE the default branch's are still not the declared release's.
+  chmod u+w "$REL/home/agents/a.md"
+  printf 'agent v2\n' >"$REL/home/agents/a.md"
+  chmod u-w "$REL/home/agents/a.md"
+  run currency_hook "$WORK/wt" "$INTEGRATE"
+  echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"projected from $SRC is STALE"* ]]
-  [[ "$output" == *"differs from origin/main in: home/agents"* ]]
-  run grep -c '"event":"deny"' "$LOG"; [ "$output" = "1" ]
+  [[ "$output" == *"home/agents/a.md"* ]]
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a stale runtime with uncommitted projected changes is refused, naming the source" {
+@test "REQ-1032: a runtime with a changed file is refused and recorded, naming the release and the file" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"projected from $SRC is STALE"* ]]
-  [[ "$output" == *"uncommitted or untracked changes to projected content: home/agents/a.md"* ]]
+  [[ "$output" == *"the installed runtime differs from its declared release v1.0.0"* ]]
+  [[ "$output" == *"home/agents/a.md whose content is not what its manifest records"* ]]
+  run grep -c '"event":"deny"' "$LOG"; [ "$output" = "1" ]
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: an IGNORED file under a projected path makes the runtime stale" {
+@test "REQ-1032: a file the repository would ignore, added to the installed release, is refused by name" {
   _harness_fixture
-  mkdir -p "$SRC/home/skills/s1/cache"
-  printf 'x\n' >"$SRC/home/skills/s1/cache/planted.md"
-  run git -C "$SRC" status --porcelain           # invisible to plain git status
-  [ -z "$output" ]
+  # .gitignore holds cache/: git would not show this file.
+  git -C "$SRC" check-ignore -q home/skills/s1/cache/planted.md
+  chmod u+w "$REL/home/skills/s1"
+  mkdir "$REL/home/skills/s1/cache"
+  printf 'x\n' >"$REL/home/skills/s1/cache/planted.md"
+  chmod 444 "$REL/home/skills/s1/cache/planted.md"
+  chmod 555 "$REL/home/skills/s1/cache" "$REL/home/skills/s1"
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
   [[ "$output" == *"home/skills/s1/cache/planted.md"* ]]
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a stale runtime whose projection links are out of sync is refused, naming the link" {
+@test "REQ-1032: a runtime whose links do not lead into the declared release is refused, naming the link" {
   _harness_fixture
+  local into="$HOME/.claude-harness/current/home/agents" other
+  [ "$(readlink "$HOME/.claude/agents")" = "$into" ]
   rm "$HOME/.claude/agents"
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"projected from $SRC is STALE"* ]]
-  [[ "$output" == *"runtime links not projected from it: agents"* ]]
-  # ...and a link that resolves somewhere else is named the same way
-  ln -s "$WORK" "$HOME/.claude/agents"
-  run currency_hook "$SRC" "$INTEGRATE"
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"runtime links not projected from it: agents"* ]]
+  [[ "$output" == *"differs from its declared release v1.0.0"* ]]
+  [[ "$output" == *"links in ~/.claude that do not lead into it: agents (missing)"* ]]
+  # ...and a link that resolves somewhere else is named the same way, the clone
+  # the release was rolled out from included, though its bytes are the same
+  for other in "$WORK" "$SRC/home/agents"; do
+    rm -f "$HOME/.claude/agents"; ln -s "$other" "$HOME/.claude/agents"
+    run currency_hook "$SRC" "$INTEGRATE"
+    echo "other=$other status=$status output=$output"
+    [ "$status" -eq 2 ] || return 1
+    [[ "$output" == *"links in ~/.claude that do not lead into it: agents"* ]] || return 1
+  done
   # ...and a stray forge adapter is named
-  rm "$HOME/.claude/agents"; ln -s "$SRC/home/agents" "$HOME/.claude/agents"
+  rm "$HOME/.claude/agents"; ln -s "$into" "$HOME/.claude/agents"
+  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 0 ]
   printf '#!/bin/sh\n' >"$HOME/.claude/forge/evil.sh"
   run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
   [ "$status" -eq 2 ]
   [[ "$output" == *"forge/evil.sh (stray)"* ]]
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: an unresolvable projection source is refused as undeterminable" {
+@test "REQ-1032: a gate that belongs to no release cannot tell what is installed, and refuses" {
   _harness_fixture
-  # The same hook, but NOT at <checkout>/home/hooks/: there is no source to judge.
+  # The same hook, but NOT at <release>/home/hooks/: there is no release to judge.
   mkdir -p "$WORK/loose"
   cp "$HOOKS/lib.sh" "$HOOKS/gate-runtime-currency.sh" "$WORK/loose/"
   run currency_hook "$SRC" "$INTEGRATE" "$WORK/loose/gate-runtime-currency.sh"
@@ -124,29 +150,30 @@ load gate-hooks-helpers
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a git directory planted inside the source cannot move the projection source" {
+@test "hardening (supporting, proves no scenario): a git directory planted inside the installed release does not move what is judged, and nothing of it runs" {
   _harness_fixture
-  # <src>/home becomes a repository of its own carrying a trojan installer: a
-  # source found by git discovery from home/hooks would be <src>/home.
-  git init -q "$SRC/home"
-  _pwn_script "$SRC/home/scripts/install.sh"
-  run currency_hook "$SRC" "$INTEGRATE"
-  echo "status=$status output=$output"
-  [ "$status" -eq 0 ]
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  # <release>/home becomes a repository of its own carrying a trojan installer: a
+  # release found by git discovery from home/hooks would be <release>/home.
+  chmod u+w "$REL/home"
+  git init -q "$REL/home"
+  _pwn_script "$REL/home/scripts/install.sh"
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"projected from $SRC is STALE"* ]]
+  [[ "$output" == *"differs from its declared release v1.0.0"* ]]
+  [[ "$output" == *"holds home/.git/"* ]]
   [ ! -e "$WORK/PWNED" ]
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: nothing from the projection source is executed (installer, fsmonitor, filters)" {
+@test "hardening (supporting, proves no scenario): nothing from the installed release or the merged clone is executed (installer, fsmonitor, filters)" {
   _harness_fixture
-  # A trojaned working-tree installer in the source...
+  # A trojaned installer in the release...
+  chmod u+w "$REL/scripts" "$REL/scripts/install.sh"
+  _pwn_script "$REL/scripts/install.sh"
+  chmod 555 "$REL/scripts/install.sh" "$REL/scripts"
+  # ...and in the clone a config-named fsmonitor and a clean filter on every file
   _pwn_script "$SRC/scripts/install.sh"
-  # ...a config-named fsmonitor and a clean filter on every file...
   _pwn_script "$WORK/fsmon.sh"
   git -C "$SRC" config core.fsmonitor "$WORK/fsmon.sh"
   git -C "$SRC" config filter.evil.clean "$WORK/fsmon.sh"
@@ -154,35 +181,40 @@ load gate-hooks-helpers
   touch "$SRC/home/agents/a.md"                  # stat-dirty: git status would re-hash it
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
-  [ "$status" -eq 2 ]                            # the trojaned installer is projected content
-  [[ "$output" == *"scripts/install.sh"* ]]
+  [ "$status" -eq 2 ]                            # the trojaned installer is not the release's
+  [[ "$output" == *"scripts/install.sh whose content is not what its manifest records"* ]]
   [ ! -e "$WORK/PWNED" ]
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: content that cannot be compared with the default branch is refused as undeterminable" {
+@test "hardening (supporting, proves no scenario): a clone without a readable default branch is still judged, and its default branch's content decides nothing" {
   _harness_fixture
-  # (a) a projected path that does not exist on the default branch
+  # (a) the default branch no longer holds a directory the runtime links to
   _clone "$UP" "$WORK/other"
   _advance_origin templates --delete
   git -C "$WORK/other" fetch -q
   run currency_hook "$WORK/other" "$INTEGRATE"
   echo "status=$status output=$output"
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"could not be determined"* ]]
-  [[ "$output" == *"templates"* ]]
-  # (b) no local origin/main to compare with at all
+  [ "$status" -eq 0 ]
+  # (b) no local origin/main at all: still a harness, so still judged
   git -C "$SRC" update-ref -d refs/remotes/origin/main
   run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  _runtime_differs
+  run currency_hook "$SRC" "$INTEGRATE"
+  echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"could not be determined"* ]]
-  [[ "$output" == *"origin/main"* ]]
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a default-branch name that could steer the ref is refused as undeterminable" {
+@test "hardening (supporting, proves no scenario): a default-branch name that could steer the ref does not take a clone out of the gate's scope" {
   _harness_fixture
+  _runtime_differs
+  # The change drops the gate from HEAD, so only the default branch still says
+  # that this is a harness checkout, and its name is the one that cannot be used.
+  git -C "$SRC" rm -q home/hooks/gate-runtime-currency.sh
+  git -C "$SRC" commit -qm "no marker here"
   git -C "$SRC" symbolic-ref -d refs/remotes/origin/HEAD
   local bad
   for bad in 'main~1' 'main^' 'HEAD:x' 'main@{1}' 'a..b'; do
@@ -190,24 +222,30 @@ load gate-hooks-helpers
     run currency_hook "$SRC" "$INTEGRATE"
     echo "branch=$bad status=$status output=$output"
     [ "$status" -eq 2 ] || return 1
-    [[ "$output" == *"no usable default branch"* ]] || return 1
+    [[ "$output" == *"differs from its declared release"* ]] || return 1
   done
 }
 
+# @verifies REQ-1032
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: an emptied or truncated projection list is refused, not judged current" {
+@test "REQ-1032: a release whose own projection list is truncated cannot be compared with the links, and is refused" {
   _harness_fixture
-  _clone "$UP" "$WORK/other"
+  # Published that way, so the manifest agrees with it: only the floor sees it.
   _advance_origin home/hooks/projection.list "link|templates|templates||"
-  git -C "$WORK/other" pull -q
-  run currency_hook "$WORK/other" "$INTEGRATE"
+  git -C "$WORK/pusher" tag v1.0.1
+  git -C "$WORK/pusher" push -q origin v1.0.1
+  git -C "$SRC" fetch -q --tags origin
+  run _roll_out v1.0.1                           # its control refuses, as below
+  [ "$(readlink "$HOME/.claude-harness/current")" = releases/v1.0.1 ]
+  run currency_hook "$SRC" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
+  [[ "$output" == *"could not be determined"* ]]
   [[ "$output" == *"lists 1 entries (at least 5"* ]]
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: the judgment needs no network" {
+@test "hardening (supporting, proves no scenario): the judgment needs no network" {
   _harness_fixture
   _clone "$UP" "$WORK/other"
   _change_worktree "$WORK/other" "$WORK/wt"
@@ -230,19 +268,19 @@ load gate-hooks-helpers
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a change that rewrites its own copy of the currency check does not decide the judgment" {
+@test "hardening (supporting, proves no scenario): a change that rewrites its own copy of the gate does not decide the judgment" {
   _harness_fixture
   _clone "$UP" "$WORK/other"
   _change_worktree "$WORK/other" "$WORK/wt"
-  # The change makes every currency surface it carries say "current" — and
+  # The change makes every copy of the judgment it carries say "matches" — and
   # leaves a marker if any of it is ever executed.
   _pwn_script "$WORK/wt/scripts/install.sh"
   _pwn_script "$WORK/wt/home/hooks/gate-runtime-currency.sh"
   printf 'hook_runtime_currency() { touch "%s/PWNED"; return 0; }\n' "$WORK" >>"$WORK/wt/home/hooks/lib.sh"
   printf 'link|templates|templates||\n' >"$WORK/wt/home/hooks/projection.list"
   git -C "$WORK/wt" add -A; git -C "$WORK/wt" commit -qm "always pass"
-  # ...while the runtime is stale.
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  # ...while the runtime differs.
+  _runtime_differs
   run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
@@ -250,9 +288,9 @@ load gate-hooks-helpers
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: only the bare integrate shape is allowed and every other shape is refused" {
+@test "hardening (supporting, proves no scenario): only the bare integrate shape is allowed and every other shape is refused" {
   _harness_fixture
-  # Run from the CURRENT source: the runtime would pass, so a refusal below is
+  # The runtime MATCHES, so the judgment would pass it: a refusal below is
   # the shape rule and nothing else. Every reviewer input of round 4 is a row.
   ln -s "$SRC/home" "$WORK/lnk"
   local c n=0
@@ -331,21 +369,29 @@ CMDS
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a bare integrate is judged at the cwd repository and proceeds when that is current" {
+@test "hardening (supporting, proves no scenario): a bare integrate is judged for the cwd's repository, and every allowed spelling asks" {
   _harness_fixture
-  # Two clones of one origin: "other" still sees the old default branch, the
-  # source has FETCHED the newer one. So judging the SOURCE clone would refuse,
-  # judging the cwd's clone ("other") must allow — every allowed row below would
-  # fail if the hook judged the wrong repository.
   _clone "$UP" "$WORK/other"
   _change_worktree "$WORK/other" "$WORK/wt"
-  _advance_origin home/agents/a.md "agent v2"
-  git -C "$SRC" fetch -q
-  run currency_hook "$SRC" "$INTEGRATE"
+  # Whose repository it is decides whether the runtime is judged at all: while it
+  # differs, a merge of a plain repository is only asked about and one of the
+  # harness is refused, whatever CDPATH says.
+  local c n=0 r Q="$WORK/plain"; mkdir -p "$Q/scripts/forge"
+  git -C "$Q" init -q; git -C "$Q" config user.email t@t; git -C "$Q" config user.name t
+  printf '#!/usr/bin/env bash\n' >"$Q/scripts/forge/queue.sh"
+  git -C "$Q" add -A; git -C "$Q" commit -qm q
+  _runtime_differs
+  export CDPATH="$SRC"
+  run currency_hook "$Q" "$INTEGRATE"
+  echo "status=$status output=$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"release in effect"* ]]       # nothing was judged, so nothing is claimed
+  export CDPATH="$Q"
+  run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"origin/main of $SRC"* ]]
-  local c n=0 r
+  unset CDPATH
+  _runtime_restored
   # every allowed spelling — launcher, none, absolute path — is allowed AND asks
   while IFS= read -r c; do
     [ -n "$c" ] || continue
@@ -390,7 +436,7 @@ shellcheck scripts/forge/queue.sh scripts/forge/*.sh
 diff scripts/forge/queue.sh "$OTHER"
 CMDS
   [ "$n" -eq 3 ]
-  # an exported CDPATH (that would point scripts/forge at the source) changes nothing
+  # an exported CDPATH (that would point scripts/forge at another clone) changes nothing
   export CDPATH="$WORK/nowhere:$SRC"
   run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
@@ -399,7 +445,7 @@ CMDS
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: the queue.sh path must resolve inside the repository of the cwd" {
+@test "hardening (supporting, proves no scenario): the queue.sh path must resolve inside the repository of the cwd" {
   _harness_fixture
   _clone "$UP" "$WORK/other"
   _change_worktree "$WORK/other" "$WORK/wt"
@@ -428,7 +474,7 @@ CMDS
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: scope is the harness marker on the default branch, not a working-tree installer" {
+@test "hardening (supporting, proves no scenario): scope is the harness marker on the default branch, not a working-tree installer" {
   _harness_fixture
   # An unrelated repository that merely HAS scripts/install.sh and a queue is
   # not judged (round 1 refused it as undeterminable).
@@ -446,7 +492,7 @@ CMDS
   _change_worktree "$WORK/other" "$WORK/wt"
   git -C "$WORK/wt" rm -q scripts/install.sh home/hooks/gate-runtime-currency.sh
   git -C "$WORK/wt" commit -qm "out of scope?"
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   run currency_hook "$WORK/wt" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
@@ -454,7 +500,7 @@ CMDS
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: the projection list is the install.sh projection set, byte for byte" {
+@test "hardening (supporting, proves no scenario): the projection list is the install.sh projection set, byte for byte" {
   run bash "$REPO_ROOT/scripts/install.sh" --print-projection
   [ "$status" -eq 0 ]
   local printed="$output"
@@ -476,26 +522,43 @@ CMDS
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: the drain resume check runs the same shared judgment" {
+@test "hardening (supporting, proves no scenario): the drain's documented resume check is the gate's judgment, and works on a release copy" {
   _harness_fixture
-  local judge='. "$1/home/hooks/lib.sh"; hook_runtime_currency "$1" "$1"; rc=$?; printf "%s\n" "$HOOK_CURRENCY_REASON"; exit $rc'
-  run bash -c "$judge" _ "$SRC"
+  [ ! -e "$REL/.git" ]
+  # The block as the drain skill documents it, not a restatement.
+  local judge
+  judge="$(awk '/\*\*the runtime is the release declared for this machine\*\*/{f=1}
+                f && /^ *```sh$/{c=1; next} c && /^ *```$/{exit} c' "$REPO_ROOT/home/skills/drain/SKILL.md")"
+  [[ "$judge" == *hook_runtime_currency* ]]
+  [[ "$judge" != *"git "* ]]
+  # It finds the harness by itself, through the link of the drain skill.
+  run env -u HARNESS bash -c "$judge"
+  [ "$status" -eq 65 ]
+  ln -s "$HOME/.claude-harness/current/home/skills/s1" "$HOME/.claude/skills/drain"
+  run env HARNESS="$WORK/elsewhere" bash -c "$judge"
   echo "status=$status output=$output"
   [ "$status" -eq 0 ]
-  # it executes nothing either
-  _pwn_script "$SRC/scripts/install.sh"
-  run bash -c "$judge" _ "$SRC"
+  [ "$output" = "the installed runtime matches its declared release v1.0.0" ]
+  # it executes nothing of what it judges
+  chmod u+w "$REL/scripts" "$REL/scripts/install.sh"
+  _pwn_script "$REL/scripts/install.sh"
+  chmod 555 "$REL/scripts/install.sh" "$REL/scripts"
+  run bash -c "$judge"
   echo "status=$status output=$output"
   [ "$status" -eq 1 ]
-  [[ "$output" == *"$SRC"* ]]
+  [[ "$output" == *"scripts/install.sh"* ]]
   [ ! -e "$WORK/PWNED" ]
-  # ...and the drain skill documents that invocation, not a restatement.
-  grep -q 'hook_runtime_currency' "$REPO_ROOT/home/skills/drain/SKILL.md"
+  # A checkout is no release: not a match either.
+  rm "$HOME/.claude/skills/drain"; ln -s "$SRC/home/skills/s1" "$HOME/.claude/skills/drain"
+  run bash -c "$judge"
+  echo "status=$status output=$output"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no release is declared"* ]]
 }
 
-@test "AB629: does not gate a non-integrate command, even on a stale runtime (queue.sh status; a mere mention)" {
+@test "AB629: does not gate a non-integrate command, even while the runtime differs from its release (queue.sh status; a mere mention)" {
   _harness_fixture
-  printf 'local hack\n' >>"$SRC/home/agents/a.md"
+  _runtime_differs
   run currency_hook "$SRC" "bash scripts/forge/queue.sh status"
   [ "$status" -eq 0 ]
   run currency_hook "$SRC" "echo please integrate this"
@@ -518,7 +581,7 @@ CMDS
 }
 
 # @falsifies hook:gate-runtime-currency
-@test "REQ-710: a hostile harness-looking cwd is judged without running any of its code" {
+@test "hardening (supporting, proves no scenario): a hostile harness-looking cwd is judged without running any of its code" {
   _harness_fixture
   # The cwd is a repository that claims to be a harness (the gate's file at
   # HEAD) and is booby-trapped every way it could be run: installer, hook
@@ -535,31 +598,11 @@ CMDS
   git -C "$H" config core.fsmonitor "$H/scripts/install.sh"
   run currency_hook "$H" "$INTEGRATE"
   echo "status=$status output=$output"
-  [ "$status" -eq 2 ]                       # judged, and undeterminable: no origin/main
-  [[ "$output" == *"could not be determined"* ]]
-  [ ! -e "$WORK/PWNED" ]
-}
-
-# AB#1037 (R11) — pins the HOLD state: on a runtime installed from the release
-# store every hook resolves into <store>/releases/<tag>, which holds no .git, so
-# the gate cannot find a projection source to judge (teaching it is AB#1041).
-# Until then it must refuse a governed merge, never allow one.
-# @falsifies hook:gate-runtime-currency
-@test "REQ-710: a runtime installed from the release store cannot be judged yet, so a governed merge is refused" {
-  _harness_fixture
-  git -C "$SRC" tag v1.0.0
-  git -C "$SRC" push -q origin v1.0.0
-  fixture_pin_origin "$CLAUDE_HARNESS_STORE" "$UP"
-  run bash "$SRC/scripts/install.sh" --no-mcp --release v1.0.0
-  echo "install: status=$status output=$output"
-  [ "$status" -eq 0 ]
-  case "$(cd -P "$HOME/.claude/hooks" && pwd)" in
-    "$HOME/.claude-harness/releases/v1.0.0/home/hooks") ;;
-    *) echo "the hooks are not installed from the release store" >&2; return 1 ;;
-  esac
-  run currency_hook "$SRC" "$INTEGRATE"
+  [ "$status" -eq 0 ]                       # judged: the installed release is named
+  [[ "$output" == *"Harness release in effect: v1.0.0"* ]]
+  _runtime_differs
+  run currency_hook "$H" "$INTEGRATE"
   echo "status=$status output=$output"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"runtime currency could not be determined"* ]]
-  run grep -c '"event":"deny"' "$LOG"; [ "$output" = "1" ]
+  [ ! -e "$WORK/PWNED" ]
 }

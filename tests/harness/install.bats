@@ -101,7 +101,7 @@ setup_file() {
   # template and redefine functions in-process.
   export BATS_NO_PARALLELIZE_WITHIN_FILE=1
   fixture_repo_build_template "$REPO_ROOT" "${BATS_FILE_TMPDIR}/template" \
-    "scripts/install.sh" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
+    "scripts/install.sh" "home/hooks/lib.sh" "scripts/git-hooks/pre-commit" ".gitleaks.toml"
   chmod +x "${BATS_FILE_TMPDIR}/template/scripts/git-hooks/pre-commit"
   fx_git -C "${BATS_FILE_TMPDIR}/template" checkout -q -B main
   fx_git -C "${BATS_FILE_TMPDIR}/template" add -A
