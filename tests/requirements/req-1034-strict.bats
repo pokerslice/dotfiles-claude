@@ -332,3 +332,194 @@ reached() {
   [ -z "$(find "$TARGET/.claude" -name '.onboarding.json*')" ] \
     || { ls -AR "$TARGET/.claude" >&2; return 1; }
 }
+
+# The same meeting of runs, path by path (CR-32, R38). The late run's put-back
+# is a rename(2) through perl, so it is stopped at `perl` as well as at the `mv`
+# shim_late stops at: a put-back made either way is met at the same point.
+
+# shim_back DIR [EXIT] — DIR/bin/perl stops the run before it gives a moved lock
+# back; then the real perl does it, or, with EXIT, perl does nothing and exits so.
+shim_back() {
+  {
+    printf '#!/bin/sh\n'
+    printf 'case "$*" in *.onboarding.json.lock.stale.*) %s ;; esac\n' "$(stop_at "$1" at_back)"
+    if [ -n "${2-}" ]; then printf 'exit %s\n' "$2"; else printf 'exec "%s" "$@"\n' "$(command -v perl)"; fi
+  } >"$1/bin/perl"
+  chmod +x "$1/bin/perl"
+}
+
+# dead_lock — a lock at $lk left by a process that is gone; its PID in DEAD.
+dead_lock() {
+  lk="$TARGET/.claude/.onboarding.json.lock"
+  mkdir -p "$lk"
+  sh -c 'exit 0' &
+  DEAD=$!
+  wait "$DEAD" || true
+  printf '%s\n' "$DEAD" >"$lk/pid"
+}
+
+# late_holds_aside [EXIT] — a late run has moved the live lock of a first run,
+# which is at work under it, aside, and is about to give it back (shim_back).
+late_holds_aside() {
+  late="${BATS_TEST_TMPDIR}/late" first="${BATS_TEST_TMPDIR}/first"
+  dead_lock
+  shim_late "$late"
+  shim_back "$late" "${1-}"
+  shim_holder "$first"
+  ONBOARD_RECORD_LOCK_TRIES=3 start_run "$late"; late_pid=$RUN_PID
+  reached "$late/at_break" "$late_pid"
+  start_run "$first"; first_pid=$RUN_PID
+  reached "$first/holds" "$first_pid"
+  : >"$late/at_break.go"
+  reached "$late/at_back" "$late_pid"
+  [ -e "$late/at_back" ] && [ ! -e "$lk" ]
+}
+
+# no_strays — .claude holds no lock, moved-aside lock or temporary record.
+no_strays() {
+  [ -z "$(find "$TARGET/.claude" -name '.onboarding.json*')" ] || { ls -AR "$TARGET/.claude" >&2; return 1; }
+}
+
+@test "hardening (supporting, proves no scenario): CR-32 a moved lock whose name a third run has taken is removed, never put inside the third run's lock" {
+  spec_log_needed
+  mk_target
+  local lk DEAD late first late_pid first_pid second_pid st=0
+  local second="${BATS_TEST_TMPDIR}/second"
+  late_holds_aside
+  shim_holder "$second"
+  start_run "$second"; second_pid=$RUN_PID
+  reached "$second/holds" "$second_pid"
+  : >"$late/at_back.go"
+  wait "$late_pid" || true
+  [ "$(ls -A "$lk")" = pid ] || { ls -AR "$lk" >&2; return 1; }
+  [ "$(cat "$lk/pid")" = "$second_pid" ]
+  [ -z "$(find "$TARGET/.claude" -name '*.stale.*')" ]
+  # The first run lost its lock: it says so and writes nothing.
+  : >"$first/holds.go"
+  wait "$first_pid" || st=$?
+  [ "$st" -eq 1 ]
+  grep -q 'was taken over' "$first/out"
+  [ ! -e "$(rec_file)" ]
+  : >"$second/holds.go"
+  wait "$second_pid"
+  [ "$(jq -r '.governance.rung' "$(rec_file)")" = ungated ]
+  no_strays
+}
+
+@test "hardening (supporting, proves no scenario): CR-32 a moved live lock replaces an empty lock directory whose maker has not written its PID, and its holder records" {
+  spec_log_needed
+  mk_target
+  local lk DEAD late first late_pid first_pid
+  late_holds_aside
+  mkdir "$lk"
+  : >"$late/at_back.go"
+  wait "$late_pid" || true
+  [ "$(ls -A "$lk")" = pid ] || { ls -AR "$lk" >&2; return 1; }
+  [ "$(cat "$lk/pid")" = "$first_pid" ]
+  : >"$first/holds.go"
+  wait "$first_pid" || { cat "$first/out" >&2; return 1; }
+  [ "$(jq -r '.governance.rung' "$(rec_file)")" = ungated ]
+  no_strays
+}
+
+@test "hardening (supporting, proves no scenario): a moved lock that perl cannot give back is removed — its holder refuses, one record is written and nothing is left" {
+  spec_log_needed
+  local lk DEAD late first late_pid first_pid st code
+  # 127: no perl on PATH. 0: a perl that says it did and did not.
+  for code in 127 0; do
+    rm -rf "$TARGET" "${BATS_TEST_TMPDIR}/late" "${BATS_TEST_TMPDIR}/first"
+    mk_target
+    late_holds_aside "$code"
+    : >"$late/at_back.go"
+    wait "$late_pid" || { cat "$late/out" >&2; return 1; }
+    grep -q "rung 'ungated' recorded" "$late/out"
+    : >"$first/holds.go"
+    st=0; wait "$first_pid" || st=$?
+    [ "$st" -eq 1 ] || { cat "$first/out" >&2; return 1; }
+    grep -q 'was taken over' "$first/out"
+    no_strays
+  done
+}
+
+# mv_then DIR TEXT — DIR/bin/mv does the move that takes a lock aside, then runs
+# TEXT (sh, with the run as $PPID and the lock name as $lock) before the run
+# sees the move's result.
+mv_then() {
+  mkdir -p "$1/bin"
+  {
+    printf '#!/bin/sh\n'
+    printf 'from=; to=; for a in "$@"; do from=$to; to=$a; done\n'
+    printf 'case "$to" in */.onboarding.json.lock.stale.*) "%s" "$@"; lock=$from; %s; exit 0 ;; esac\n' "$(command -v mv)" "$2"
+    printf 'exec "%s" "$@"\n' "$(command -v mv)"
+  } >"$1/bin/mv"
+  chmod +x "$1/bin/mv"
+}
+
+@test "hardening (supporting, proves no scenario): R38 what a run killed while breaking a lock left moved aside is removed by the next run — and nothing that is not its to remove" {
+  spec_log_needed
+  mk_target
+  local lk DEAD killed="${BATS_TEST_TMPDIR}/killed" out="${BATS_TEST_TMPDIR}/elsewhere" pre
+  dead_lock
+  pre="$lk.stale"
+  mv_then "$killed" 'kill -9 "$PPID"'
+  run env PATH="$killed/bin:$PATH" bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 137 ] || { echo "$status: $output" >&2; return 1; }
+  [ -n "$(find "$TARGET/.claude" -name '*.stale.*')" ]
+  # A gone run's empty one; a live run's; a link out of the repository; one
+  # that holds something else.
+  mkdir "$pre.$DEAD.7" "$pre.$$.5" "$out" "$pre.$DEAD.11"
+  printf '%s\n' "$DEAD" >"$pre.$$.5/pid"
+  : >"$out/pid"
+  ln -s "$out" "$pre.$DEAD.9"
+  : >"$pre.$DEAD.11/keep"
+  choose ungated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  [ "$(cd "$TARGET/.claude" && ls -d .onboarding.json.lock* | LC_ALL=C sort)" = \
+    "$(printf '.onboarding.json.lock.stale.%s\n' "$$.5" "$DEAD.11" "$DEAD.9" | LC_ALL=C sort)" ] \
+    || { ls -A "$TARGET/.claude" >&2; return 1; }
+  [ -e "$pre.$$.5/pid" ] && [ -e "$out/pid" ] && [ -e "$pre.$DEAD.11/keep" ]
+}
+
+@test "hardening (supporting, proves no scenario): R38 a run signalled while it has a lock moved aside gives it back, or removes it where the name is taken" {
+  mk_target
+  local lk DEAD sig="${BATS_TEST_TMPDIR}/signalled"
+  dead_lock
+  mv_then "$sig" 'kill -TERM "$PPID"'
+  run env PATH="$sig/bin:$PATH" bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 143 ] || { echo "$status: $output" >&2; return 1; }
+  [ -z "$(find "$TARGET/.claude" -name '*.stale.*')" ]
+  [ "$(cat "$lk/pid")" = "$DEAD" ]
+  mv_then "$sig" 'mkdir "$lock"; echo 1 >"$lock/pid"; kill -TERM "$PPID"'
+  run env PATH="$sig/bin:$PATH" bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated
+  [ "$status" -eq 143 ] || { echo "$status: $output" >&2; return 1; }
+  [ -z "$(find "$TARGET/.claude" -name '*.stale.*')" ]
+  [ "$(cat "$lk/pid")" = 1 ]
+  [ "$(ls -A "$lk")" = pid ]
+}
+
+@test "hardening (supporting, proves no scenario): CR-32 a lock with an empty PID file is a holder killed while writing it — waited for while fresh, broken once it is old" {
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock"
+  mkdir -p "$lk"
+  : >"$lk/pid"
+  # Dated ahead, so it is still fresh however long the run takes to reach it.
+  touch -t 209901010000 "$lk"
+  ONBOARD_RECORD_LOCK_TRIES=3 choose ungated
+  [ "$status" -eq 1 ]
+  grep -q 'another onboarding holds' <<<"$output"
+  [ -f "$lk/pid" ]
+  touch -t 200001010000 "$lk"
+  ONBOARD_RECORD_LOCK_TRIES=3 choose ungated
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  grep -q 'broke a stale lock' <<<"$output"
+  rung_is ungated
+  [ "$(ls -A "$TARGET/.claude")" = "onboarding.json" ]
+  # A `pid` that is not a file is not this script's: it is left where it is.
+  rm -f "$(rec_file)"
+  mkdir -p "$lk/pid"
+  touch -t 200001010000 "$lk"
+  ONBOARD_RECORD_LOCK_TRIES=3 choose ungated
+  [ "$status" -eq 1 ]
+  [ -d "$lk/pid" ]
+  [ -z "$(find "$TARGET/.claude" -name '*.stale.*')" ]
+}

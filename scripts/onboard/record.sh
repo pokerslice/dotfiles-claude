@@ -215,11 +215,13 @@
 #     never followed through a symlink;
 #   * the record is written to a temporary file in the same `.claude` directory
 #     and renamed over the old one (atomic), under a lock directory that holds
-#     the writer's PID: a lock whose process is gone, or an empty one more than
-#     a moment old, is broken by moving it aside (one rename, so one waiter
-#     wins) and checking what was moved; a lock that holds anything else is
-#     refused; the lock is released on HUP, INT, PIPE and TERM as well as on
-#     exit, and only by the process whose PID it holds;
+#     the writer's PID: a lock whose process is gone, or one with no PID that is
+#     more than a moment old, is broken by moving it aside (one rename, so one
+#     waiter wins) and checking what was moved; a lock moved by mistake is
+#     given back by rename(2) or removed, never moved into another lock, and
+#     what a killed run left moved aside the next run removes; a lock that
+#     holds anything else is refused; the lock is released on HUP, INT, PIPE
+#     and TERM as well as on exit, and only by the process whose PID it holds;
 #     DEFERRED: AB#1082 (CR-4 header-comment-stale)
 #   * every untrusted value echoed into a diagnostic is stripped of every
 #     control and format character (tag characters included), the line and
@@ -578,7 +580,7 @@ fi
 # the lock. Signals are turned into exits so the EXIT trap runs for them too —
 # a run killed by SIGPIPE (`record.sh ... | head -1`) must not leave its lock.
 # ---------------------------------------------------------------------------
-created_claude=0; locked=0; tmp=""; lock=""; scratch=""; claude=""
+created_claude=0; locked=0; tmp=""; lock=""; scratch=""; claude=""; aside=""
 cleanup() {
   [ -z "$tmp" ] || rm -f "$tmp"
   # Only a lock that still holds this process's PID is this process's to
@@ -593,7 +595,7 @@ cleanup() {
 # A signal trap cleans up itself rather than relying on `exit` to run the EXIT
 # trap: bash 5 does not run the EXIT trap for an `exit` made from a SIGPIPE
 # trap (bash 3.2 does), and that is exactly the `| head -1` case.
-on_signal() { trap - EXIT; cleanup; exit "$1"; }
+on_signal() { trap - EXIT; [ -z "$aside" ] || settle_aside; cleanup; exit "$1"; }
 trap cleanup EXIT
 trap 'on_signal 129' HUP
 trap 'on_signal 130' INT
@@ -1987,10 +1989,55 @@ lock_mtime() {
   printf '%s' "$m"
 }
 
-# An empty lock directory is a holder that is taking the lock this instant (its
-# PID follows the mkdir at once) or one killed between the two. Older than this
-# many seconds it is the second.
+# A lock with no PID — an empty directory, or one with an empty PID file — is a
+# holder that is taking the lock this instant (its PID follows the mkdir at
+# once) or one killed before it got that far. Older than this many seconds it is
+# the second.
 LOCK_EMPTY_STALE_SECONDS=2
+
+# return_lock <aside> — give a moved-aside lock its name back with one
+# rename(2), through perl as scripts/install.sh does (store_relink). Not `mv`:
+# `mv` moves INTO a directory that is already there, so a lock another run had
+# taken meanwhile got the moved one nested inside it, and every later run
+# refused it (CR-32). rename(2) fails where the name holds anything but an empty
+# directory. An empty one is replaced: a run that has not written its PID yet
+# then finds one that is not its own (claim_lock) and waits, and a holder that
+# is releasing fails its rmdir, which it ignores. Returns 0 only when <aside> is
+# gone: with no perl, or one that fails or does nothing, it is still there and
+# the caller removes it.
+return_lock() {
+  perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "$1" "$lock" </dev/null >/dev/null 2>&1 || true
+  [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+# settle_aside — for the signal traps: a signal that lands while this run has a
+# lock moved aside gives it back as it was, or removes it where the name has
+# been taken, so the run leaves no moved-aside lock behind (R38). No command
+# substitution, for the reason lock_still_held gives.
+settle_aside() {
+  [ -d "$aside" ] || return 0
+  return_lock "$aside" && return 0
+  rm -f "$aside/pid" 2>/dev/null || true
+  rmdir "$aside" 2>/dev/null || true
+}
+
+# sweep_asides — remove what runs that are gone left moved aside. A run killed
+# outright (SIGKILL) while it was breaking a lock runs no trap (R38). The
+# directory's name holds that run's PID; once there is no such process, nothing
+# else will look at it again. Only a real directory of that name is touched, and
+# of it only the PID file and then the directory, if that left it empty.
+sweep_asides() {
+  local d owner msg
+  for d in "$lock".stale.*; do
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || continue
+    owner="${d#"$lock".stale.}"
+    [[ "$owner" =~ ^([1-9][0-9]{0,9})\.[0-9]+$ ]] || continue
+    msg="$(LC_ALL=C kill -0 "${BASH_REMATCH[1]}" 2>&1 || true)"
+    [[ "$msg" == *"No such process"* ]] || continue
+    rm -f "$d/pid" 2>/dev/null || true
+    rmdir "$d" 2>/dev/null || true
+  done
+}
 
 # break_stale_lock <pid-seen> <why> — take a stale lock out of the way. It is
 # MOVED aside first, to a name only this process uses: one rename(2), so of
@@ -1998,24 +2045,22 @@ LOCK_EMPTY_STALE_SECONDS=2
 # others find nothing to move (CR-25; scripts/boards/mock.sh
 # _mock_break_stale_lock takes the same approach). What was moved is then
 # checked again: it is removed only if it still holds what was judged stale
-# (<pid-seen>, or nothing for an empty lock). If another waiter broke the stale
-# lock and took a new one between this one's look and its move, a newer lock
-# was moved: it is put back at once when its holder is alive and the lock name
-# still free, and otherwise removed. Its holder waits out such a moment
-# (claim_lock, lock_kept), checks before it renames the record that the lock
-# still holds its PID and refuses if not, and its cleanup never removes a lock
-# that is not its own. Returns 0 when it removed a stale lock, 1 otherwise.
-# (Left open, as in mock.sh: a lock name taken in the instant between the check
-# that it is free and the move back makes the moved lock a stray entry inside
-# the new one, which the next run refuses as a lock it did not make.)
+# (<pid-seen>, or nothing for a lock with no PID). If another waiter broke the
+# stale lock and took a new one between this one's look and its move, a newer
+# lock was moved: it is given back at once when its holder is alive and the lock
+# name holds nothing but, at most, an empty directory (return_lock), and
+# otherwise removed. Its holder waits out a moment with no lock name (claim_lock,
+# lock_kept), checks before it renames the record that the lock still holds its
+# PID and refuses if not, and its cleanup never removes a lock that is not its
+# own. That is a check, not a hold: a move that lands between the check and the
+# rename of the record is not seen (unenforced). Returns 0 when it removed a
+# stale lock, 1 otherwise. `aside` is global for the signal traps.
 # DEFERRED: AB#1084 (CR-37 duplicated-lock-helper)
 break_stale_lock() {
-  local seen="$1" why="$2" aside now
-  # DEFERRED: AB#1084 (R38 stray-lock-aside-dir)
+  local seen="$1" why="$2" now
   aside="$lock.stale.$$.${RANDOM}"
   mv "$lock" "$aside" 2>/dev/null || return 1
   now="$(cat "$aside/pid" 2>/dev/null || true)"
-  # DEFERRED: AB#1084 (CR-32 stale-lock-break-race)
   if [ "$now" = "$seen" ]; then
     rm -f "$aside/pid" 2>/dev/null || true
     rmdir "$aside" 2>/dev/null \
@@ -2023,18 +2068,19 @@ break_stale_lock() {
     say "broke a stale lock: $why"
     return 0
   fi
-  # A newer lock was moved. Put it back while its holder is alive (or has not
-  # written its PID yet) and the name is free. Otherwise it is nobody's any
-  # more: a holder that is gone left it, or the name has been taken by a third
-  # run; its holder, if alive, finds its PID gone from the lock and refuses
-  # before it renames anything. So it is removed rather than left lying about.
+  # A newer lock was moved. Give it back while its holder is alive (or has not
+  # written its PID yet). Otherwise it is nobody's any more: a holder that is
+  # gone left it, the name has been taken by a third run, or perl could not
+  # rename it; its holder, if alive, finds its PID gone from the lock and
+  # refuses before it renames anything. So it is removed rather than left lying
+  # about.
   local alive=1 msg
   if [ -n "$now" ]; then
     msg=""
     if [[ "$now" =~ ^[1-9][0-9]{0,9}$ ]]; then msg="$(LC_ALL=C kill -0 "$now" 2>&1 || true)"; else alive=0; fi
     if [[ "$msg" == *"No such process"* ]]; then alive=0; fi
   fi
-  if [ "$alive" -eq 1 ] && [ ! -e "$lock" ] && [ ! -L "$lock" ] && mv "$aside" "$lock" 2>/dev/null; then
+  if [ "$alive" -eq 1 ] && return_lock "$aside"; then
     return 1
   fi
   rm -f "$aside/pid" 2>/dev/null || true
@@ -2083,15 +2129,16 @@ lock_kept() {
 }
 
 # acquire_lock — the lock directory, holding this process's PID. A lock whose
-# PID names no running process (a run killed outright), or an empty one older
+# PID names no running process (a run killed outright), or one with no PID older
 # than LOCK_EMPTY_STALE_SECONDS (a run killed between mkdir and writing its
 # PID), is broken; a lock directory holding anything else is not this script's
-# and is refused.
+# and is refused. What a killed run left moved aside is removed first.
 acquire_lock() {
   local tries n=0 entries pid msg stale mt age
   lock="$claude/.onboarding.json.lock"
   tries="${ONBOARD_RECORD_LOCK_TRIES:-50}"
   [[ "$tries" =~ ^[1-9][0-9]{0,2}$ ]] || tries=50
+  sweep_asides
   while :; do
     if mkdir "$lock" 2>/dev/null && claim_lock; then
       locked=1
@@ -2120,12 +2167,12 @@ acquire_lock() {
       if [[ "$msg" == *"No such process"* ]]; then
         stale="left by process $pid, which is no longer running"
       fi
-    elif [ -z "$entries" ]; then
+    elif [ -z "$entries" ] || { [ -f "$lock/pid" ] && [ ! -L "$lock/pid" ] && [ ! -s "$lock/pid" ]; }; then
       mt="$(lock_mtime "$lock")"
       if [ -n "$mt" ]; then
         age=$(( $(date +%s) - mt ))
         if [ "$age" -gt "$LOCK_EMPTY_STALE_SECONDS" ]; then
-          stale="an empty lock directory ${age}s old, left by a run killed before it wrote its PID"
+          stale="a lock with no PID, ${age}s old, left by a run killed before it wrote its PID"
         fi
       fi
     fi
