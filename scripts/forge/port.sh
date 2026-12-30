@@ -28,7 +28,7 @@ source "${FORGE_PORT_DIR}/lib.sh"
 
 # The contract version this dispatcher implements. Must match the
 # Contract-Version line in docs/forge-port.md (validate-config.sh gates it).
-FORGE_CONTRACT_VERSION="1.3.0"
+FORGE_CONTRACT_VERSION="1.3.1"
 
 # The operations the contract declares. The normative list is the heading set in
 # docs/forge-port.md § Operation set; this registry is what the CLI dispatches,

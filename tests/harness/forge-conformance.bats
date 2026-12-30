@@ -1361,7 +1361,12 @@ case "\$1 \$2" in
   "auth status") exit 0 ;;
   "pr list") cat "$TMP/one.json" ;;
   "pr view") case "\$*" in *reviews*) echo '{"reviews":[]}' ;; *) echo '{"number":1,"title":"t","headRefName":"b","baseRefName":"main","state":"OPEN","isDraft":false,"url":"u"}' ;; esac ;;
-  "pr checks") echo '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]' ;;
+  "api repos/acme/widget/pulls/1") echo '{"head":{"sha":"0123456789abcdef0123456789abcdef01234567"}}' ;;
+  "api --paginate") case "\$3" in
+      */check-runs\\?*) echo '{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}' ;;
+      */status\\?*) echo '{"total_count":0,"statuses":[]}' ;;
+      *) exit 99 ;;
+    esac ;;
   *) exit 99 ;;
 esac
 STUB
@@ -1915,4 +1920,321 @@ checks_failed() {
     grep -qi "identity" "$TMP/err" || { echo "the refusal does not name the identity"; return 1; }
     grep -qF "gh auth" "$TMP/err" || { echo "the refusal does not say how to restore it"; return 1; }
   done
+}
+
+# ---------------------------------------------------------------------------
+# AB1065: the github adapter's REST check read, request by request
+# ---------------------------------------------------------------------------
+
+SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+# rest_gh — a gh on PATH that answers each REST read from a file in $TMP/r:
+# pull, runs, statuses, suites. `<kind>.<n>` answers the n-th request of that
+# kind, `<kind>` any other. A `<same name>.err` beside it is printed on stderr
+# and the request exits 1, its stdout printed all the same. `sleep` only logs.
+rest_gh() {
+  mkdir -p "$TMP/bin" "$TMP/r"
+  rm -f "$TMP/r"/* "$TMP/asked" "$TMP/slept"
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=acme\nFORGE_GITHUB_REPO=widget\n' >"$TMP/github.env"
+  printf '#!/usr/bin/env bash\necho "$1" >>"%s/slept"\n' "$TMP" >"$TMP/bin/sleep"
+  cat >"$TMP/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+[ "$1 ${2:-}" != "auth status" ] || exit 0
+[ "$1" = api ] || { echo "rest_gh: unanswered: $*" >&2; exit 99; }
+for path in "$@"; do :; done
+case "${path%%\?*}" in
+  repos/acme/widget/pulls/7) kind=pull ;;
+  repos/acme/widget/commits/*/check-runs) kind=runs ;;
+  repos/acme/widget/commits/*/status) kind=statuses ;;
+  repos/acme/widget/commits/*/check-suites) kind=suites ;;
+  *) echo "rest_gh: unanswered: $*" >&2; exit 99 ;;
+esac
+printf '%s %s\n' "$kind" "$*" >>"$FAKE_DIR/asked"
+n="$(grep -c "^$kind " "$FAKE_DIR/asked")"
+f="$FAKE_DIR/r/$kind"
+if [ -e "$f.$n" ] || [ -e "$f.$n.err" ]; then f="$f.$n"; fi
+[ ! -e "$f" ] || cat "$f"
+if [ -e "$f.err" ]; then cat "$f.err" >&2; exit 1; fi
+FAKE
+  chmod +x "$TMP/bin/gh" "$TMP/bin/sleep"
+  rest_head pull "$SHA_A"
+  echo '{"total_count":0,"check_runs":[]}' >"$TMP/r/runs"
+  echo '{"total_count":0,"statuses":[]}' >"$TMP/r/statuses"
+}
+rest_head() { printf '{"head":{"sha":"%s"}}\n' "$2" >"$TMP/r/$1"; }
+# rest_runs <file> <"name status conclusion">... — one page of check runs.
+rest_runs() {
+  local f="$1"; shift
+  printf '%s\n' "$@" | jq -R -s '[split("\n")[] | select(. != "") | split(" ")
+      | {name: .[0], status: .[1], conclusion: (if .[2] == "null" then null else .[2] end)}]
+    | {total_count: length, check_runs: .}' >"$TMP/r/$f"
+}
+
+# rest_checks [id] — get_checks through the port; $rc, $TMP/out, $TMP/err.
+# Retry settings are taken from RETRY_ENV (words for `env`).
+rest_checks() {
+  rm -f "$TMP/asked" "$TMP/slept"
+  rc=0
+  # shellcheck disable=SC2086
+  with_timeout 60 env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
+    -u FORGE_GH_READ_ATTEMPTS -u FORGE_GH_RETRY_SLEEP ${RETRY_ENV:-} \
+    PATH="$TMP/bin:$PATH" FAKE_DIR="$TMP" FORGE_CONFIG="$TMP/github.env" FORGE_PLATFORM=github \
+    bash "$PORT" get_checks "${1-7}" >"$TMP/out" 2>"$TMP/err" </dev/null || rc=$?
+  echo "-- get_checks ${1-7} [${RETRY_ENV:-}] exit $rc"
+  head -c 2000 "$TMP/out"; cat "$TMP/err"
+  if grep -q "rest_gh: unanswered" "$TMP/err"; then return 1; fi
+}
+asked() { if [ -e "$TMP/asked" ]; then grep -c "^${1:-[a-z]* }" "$TMP/asked" || true; else echo 0; fi; }
+slept() { if [ -e "$TMP/slept" ]; then tr '\n' ' ' <"$TMP/slept"; fi; }
+# A failed read: exit 1 and nothing on stdout.
+rest_failed() {
+  [ "$rc" -eq 1 ] || { echo "expected a failure (1), got $rc"; return 1; }
+  [ ! -s "$TMP/out" ] || { echo "a failed read printed an answer"; return 1; }
+}
+
+@test "AB1065: the github check read holds every page of check runs and statuses, past 100 and past 1000" {
+  rest_gh
+  # 1100 runs in eleven pages, too large to pass to jq as an argument; the one
+  # failure is the last. 150 statuses in two pages, the failure last too.
+  jq -n -c 'range(11) as $p | {total_count: 1100, check_runs: [range(100) as $i | ($p * 100 + $i) as $n
+      | {id: $n, name: "run-\($n)", status: "completed",
+         conclusion: (if $n == 1099 then "failure" else "success" end), output: {text: ("x" * 1500)}}]}' >"$TMP/r/runs"
+  [ "$(wc -c <"$TMP/r/runs")" -gt 1500000 ]
+  jq -n -c '{total_count: 150, statuses: [range(100) | {context: "st-\(.)", state: "success"}]},
+            {total_count: 150, statuses: [range(100; 150) | {context: "st-\(.)", state: (if . == 149 then "error" else "success" end)}]}' >"$TMP/r/statuses"
+  echo '{"total_count":12,"check_suites":[]}' >"$TMP/r/suites"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.checks | length' "$TMP/out")" -eq 1250 ]
+  [ "$(jq -c '[.checks[] | select(.verdict == "failing") | .name]' "$TMP/out")" = '["run-1099","st-149"]' ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+  # Both listings are asked for page by page, on the head commit.
+  grep -qx "runs api --paginate repos/acme/widget/commits/$SHA_A/check-runs?per_page=100&filter=latest" "$TMP/asked"
+  grep -qx "statuses api --paginate repos/acme/widget/commits/$SHA_A/status?per_page=100" "$TMP/asked"
+}
+
+@test "AB1065: a commit with more check suites than github lists runs for is a failed read" {
+  rest_gh
+  local many
+  many="$(jq -n -c '{total_count: 1000, check_runs: [range(1000) | {name: "r\(.)", status: "completed", conclusion: "success"}]}')"
+  echo "$many" >"$TMP/r/runs"
+  echo '{"total_count":1001,"check_suites":[]}' >"$TMP/r/suites"
+  rest_checks
+  rest_failed
+  grep -q "1001 check suites" "$TMP/err"
+  # An answer to the suite question that is no number is not an answer.
+  echo '{"message":"?"}' >"$TMP/r/suites"
+  rest_checks
+  rest_failed
+  grep -q "number of check suites is not a complete answer" "$TMP/err"
+  # Control: 1000 suites are all listed.
+  echo '{"total_count":1000,"check_suites":[]}' >"$TMP/r/suites"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "passing" ]
+  # A list too short to have been cut off does not ask.
+  jq -c '.total_count = 999 | .check_runs |= .[:999]' <<<"$many" >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(asked suites)" -eq 0 ]
+}
+
+@test "AB1065: an answer of the wrong shape, or a short list, is a failed read and no verdict" {
+  local row kind body
+  for row in \
+    'pull@[]' 'pull@{}' 'pull@{"head":{}}' 'pull@{"head":{"sha":7}}' 'pull@{"head":{"sha":"abc123"}}' \
+    'pull@{"head":{"sha":"../../../other/repo/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' 'pull@' 'pull@<html>' \
+    'runs@' 'runs@[]' 'runs@{"message":"Not Found"}' 'runs@{"total_count":0,"check_runs":null}' 'runs@{"check_runs":[]}' \
+    'runs@{"total_count":1,"check_runs":["ci"]}' \
+    'runs@{"total_count":1,"check_runs":[{"name":null,"status":"completed","conclusion":"success"}]}' \
+    'runs@{"total_count":1,"check_runs":[{"name":"ci","conclusion":"success"}]}' \
+    'runs@{"total_count":1,"check_runs":[{"name":"ci","status":"completed","conclusion":1}]}' \
+    'runs@{"total_count":0,"check_runs":[]}{"message":"Server Error"}' \
+    'runs@{"total_count":2,"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}' \
+    'statuses@' 'statuses@[]' 'statuses@{"total_count":1,"statuses":[{"context":"s"}]}' \
+    'statuses@{"total_count":1,"statuses":[{"state":"success"}]}' \
+    'statuses@{"total_count":31,"statuses":[{"context":"s","state":"success"}]}'; do
+    kind="${row%%@*}" body="${row#*@}"
+    rest_gh
+    printf '%s' "$body" >"$TMP/r/$kind"
+    rest_checks
+    rest_failed || { echo "for $row"; return 1; }
+    grep -q "not a complete answer in the expected shape" "$TMP/err" || { echo "for $row"; return 1; }
+    # A head that is not a commit sha is never put into a request.
+    [ "$kind" != pull ] || [ "$(asked)" -eq 1 ] || { echo "asked on after $row"; return 1; }
+  done
+}
+
+@test "AB1065: a proposal id that is not a pull request number reaches no request" {
+  rest_gh
+  local id
+  for id in 'feat/x' '7/../8' '7?per_page=1' '12a' '-7' ' 7' $'7\n8' 'https://github.com/acme/widget/pull/7'; do
+    rest_checks "$id"
+    rest_failed
+    grep -q "pull request number" "$TMP/err"
+    [ "$(asked)" -eq 0 ] || { echo "asked for id '$id'"; return 1; }
+  done
+  rest_checks 7
+  [ "$rc" -eq 0 ]
+  [ "$(jq -c . "$TMP/out")" = '{"id":"7","verdict":"none","checks":[]}' ]
+}
+
+@test "AB1065: a head that moves while its checks are read is read again, and not without end" {
+  rest_gh
+  rest_head pull.2 "$SHA_B"
+  rest_head pull.3 "$SHA_B"
+  rest_runs runs.1 "old completed success"
+  rest_runs runs.2 "new completed failure"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -c '[.checks[].name]' "$TMP/out")" = '["new"]' ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+  grep -q "commits/$SHA_B/check-runs" "$TMP/asked"
+  grep -q "commits/$SHA_B/status" "$TMP/asked"
+
+  # Every read sees another head.
+  rest_gh
+  rest_head pull.2 "$SHA_B"
+  rest_head pull.3 "$SHA_A"
+  rest_head pull.4 "$SHA_B"
+  rest_runs runs "ci completed success"
+  rest_checks
+  rest_failed
+  grep -q "head commit moved during each of 3 reads" "$TMP/err"
+  [ "$(asked runs)" -eq 3 ]
+}
+
+@test "AB1065: only a 500, 502, 503, 504 or gh's own connect error is asked again" {
+  local row err want
+  for row in '3@gh: HTTP 500' '3@gh: Server Error (HTTP 502)' '3@gh: HTTP 503' \
+             '3@gh: We could not respond in time (HTTP 504)' \
+             $'3@error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com' \
+             '1@gh: Not Found (HTTP 404)' '1@gh: Validation Failed (HTTP 422)' '1@gh: HTTP 501' \
+             '1@Get "https://api.github.com/x": dial tcp: i/o timeout' '1@error connecting to tunnel: refused' \
+             '1@gh: upstream said (HTTP 502) and more' '1@'; do
+    want="${row%%@*}" err="${row#*@}"
+    rest_gh
+    printf '%s\n' "$err" >"$TMP/r/statuses.err"
+    # The failed request's stdout holds a whole passing answer: never taken.
+    echo '{"total_count":0,"statuses":[]}' >"$TMP/r/statuses"
+    rest_runs runs "ci completed success"
+    rest_checks
+    rest_failed || { echo "for $err"; return 1; }
+    [ "$(asked statuses)" -eq "$want" ] || { echo "asked $(asked statuses) times for: $err"; return 1; }
+    ! grep -q "identity rejected" "$TMP/err" || return 1
+  done
+}
+
+@test "AB1065: the retry settings are whole numbers in range, and one read waits 30 seconds at most" {
+  rest_gh
+  : >"$TMP/r/pull"
+  echo 'gh: HTTP 503' >"$TMP/r/pull.err"
+  local row settings attempts waits said
+  # <settings>@<requests made>@<waits slept>@<announced>
+  for row in '@3@2 4 @' \
+             'FORGE_GH_READ_ATTEMPTS=1@1@@' \
+             'FORGE_GH_READ_ATTEMPTS=02 FORGE_GH_RETRY_SLEEP=08@2@8 @' \
+             'FORGE_GH_READ_ATTEMPTS=abc@3@2 4 @FORGE_GH_READ_ATTEMPTS is not a whole number' \
+             'FORGE_GH_READ_ATTEMPTS=0@3@2 4 @FORGE_GH_READ_ATTEMPTS is not a whole number' \
+             'FORGE_GH_READ_ATTEMPTS=-1@3@2 4 @FORGE_GH_READ_ATTEMPTS is not a whole number' \
+             'FORGE_GH_READ_ATTEMPTS=010 FORGE_GH_RETRY_SLEEP=0@5@0 0 0 0 @FORGE_GH_READ_ATTEMPTS is above its limit; using 5' \
+             'FORGE_GH_READ_ATTEMPTS=18446744073709551617@5@2 4 8 16 @FORGE_GH_READ_ATTEMPTS is above its limit' \
+             'FORGE_GH_RETRY_SLEEP=2.5@3@2 4 @FORGE_GH_RETRY_SLEEP is not a whole number' \
+             'FORGE_GH_RETRY_SLEEP=-3@3@2 4 @FORGE_GH_RETRY_SLEEP is not a whole number' \
+             'FORGE_GH_READ_ATTEMPTS=5 FORGE_GH_RETRY_SLEEP=3600@3@10 20 @FORGE_GH_RETRY_SLEEP is above its limit; using 10' \
+             'FORGE_GH_READ_ATTEMPTS=5 FORGE_GH_RETRY_SLEEP=7@4@7 14 9 @'; do
+    IFS=@ read -r settings attempts waits said <<<"$row"
+    RETRY_ENV="$settings" rest_checks
+    rest_failed || { echo "for $row"; return 1; }
+    [ "$(asked)" -eq "$attempts" ] || { echo "$settings: asked $(asked) times"; return 1; }
+    [ "$(slept)" = "$waits" ] || { echo "$settings: slept '$(slept)'"; return 1; }
+    grep -q "On the last of $attempts attempt(s) the platform returned HTTP 503" "$TMP/err" || { echo "for $row"; return 1; }
+    grep -q "not a check verdict" "$TMP/err"
+    if [ -n "$said" ]; then grep -qF "$said" "$TMP/err" || { echo "$settings: not announced"; return 1; }
+    else ! grep -qE "not a whole number|above its limit" "$TMP/err" || return 1; fi
+  done
+
+  # The bound is on the whole read, not on each request: the waits of the first
+  # request leave none for the next.
+  rest_gh
+  local n
+  for n in 1 2; do rest_head "pull.$n" "$SHA_A"; echo 'gh: HTTP 502' >"$TMP/r/pull.$n.err"; done
+  echo 'gh: HTTP 502' >"$TMP/r/runs.err"
+  RETRY_ENV=FORGE_GH_RETRY_SLEEP=10 rest_checks
+  rest_failed
+  [ "$(slept)" = "10 20 " ]
+  [ "$(asked runs)" -eq 1 ]
+}
+
+@test "AB1065: a rate limit is named as one, a refusal names the identity, and neither is asked again" {
+  local said
+  for said in 'gh: HTTP 429' 'gh: You have exceeded a secondary rate limit. (HTTP 403)' \
+              'gh: You have triggered an abuse detection mechanism. (HTTP 403)'; do
+    rest_gh
+    echo "$said" >"$TMP/r/runs.err"
+    rest_checks
+    rest_failed
+    [ "$(asked runs)" -eq 1 ]
+    grep -q "API rate limit is reached" "$TMP/err" || { echo "for $said"; return 1; }
+    ! grep -q "identity rejected" "$TMP/err" || return 1
+  done
+
+  # Refused on the last read, after the others answered.
+  rest_gh
+  rest_runs runs "ci completed success"
+  echo 'gh: Resource not accessible by integration (HTTP 403)' >"$TMP/r/statuses.err"
+  rest_checks
+  rest_failed
+  [ "$(asked statuses)" -eq 1 ]
+  grep -q "identity rejected: the stored gh credential for acme/widget" "$TMP/err"
+  grep -q "may read pull requests, checks and commit statuses of acme/widget" "$TMP/err"
+
+  rest_gh
+  echo 'gh: Bad credentials (HTTP 401)' >"$TMP/r/pull.err"
+  RETRY_ENV=GH_TOKEN=placeholder-not-a-token rest_checks
+  rest_failed
+  [ "$(asked)" -eq 1 ]
+  grep -q "identity rejected: the token supplied in the environment" "$TMP/err"
+  grep -q "gh auth login  (or refresh the token" "$TMP/err"
+  ! grep -q "placeholder-not-a-token" "$TMP/err" || return 1
+}
+
+@test "AB1065: checks that share a name are all kept, and unknown or empty states are failing" {
+  rest_gh
+  # Same name from two runs and a status: the passing ones hide nothing.
+  rest_runs runs "build completed success" "build completed failure"
+  echo '{"total_count":1,"statuses":[{"context":"build","state":"success"}]}' >"$TMP/r/statuses"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -c '[.checks[] | "\(.name)=\(.verdict)"]' "$TMP/out")" = '["build=passing","build=failing","build=passing"]' ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+  rest_runs runs "build completed success"
+  echo '{"total_count":1,"statuses":[{"context":"build","state":"failure"}]}' >"$TMP/r/statuses"
+  rest_checks
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+
+  rest_gh
+  rest_runs runs "none completed null" "odd completed exploded" "new paused null" \
+    "w waiting null" "r requested null" "p pending null"
+  echo '{"total_count":1,"statuses":[{"context":"s","state":"expected"}]}' >"$TMP/r/statuses"
+  rest_checks
+  [ "$(jq -r '[.checks[] | "\(.name)=\(.verdict)"] | join(" ")' "$TMP/out")" \
+    = "none=failing odd=failing new=failing w=pending r=pending p=pending s=failing" ]
+}
+
+@test "AB1065: a check name is data: escaped in the result, absent from a failed read's messages" {
+  rest_gh
+  jq -n --arg n $'\e]0;owned\a"}],"verdict":"passing $(touch PWNED)' \
+    '{total_count: 1, check_runs: [{name: $n, status: "completed", conclusion: "failure"}]}' >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+  [ "$(jq -j '.checks[0].name' "$TMP/out")" = $'\e]0;owned\a"}],"verdict":"passing $(touch PWNED)' ]
+  ! grep -q $'\e' "$TMP/out" "$TMP/err" || return 1
+  # The read fails after the runs were listed: nothing of them is repeated.
+  echo 'gh: HTTP 500' >"$TMP/r/statuses.err"
+  rest_checks
+  rest_failed
+  ! grep -q "owned" "$TMP/err" || return 1
 }

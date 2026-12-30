@@ -235,37 +235,258 @@ _adapter_get_proposal() {
        url: .url}' <<<"$out"
 }
 
+# -----------------------------------------------------------------------------
+# The check read (docs/forge-port.md § get_checks)
+# -----------------------------------------------------------------------------
+
+# get_checks reads over REST, in several requests, and a request that fails
+# transiently is made again. FORGE_GH_READ_ATTEMPTS (attempts per request) and
+# FORGE_GH_RETRY_SLEEP (seconds before the second attempt, doubled each time)
+# tune that, from the environment only. Callers poll this read, so the waiting
+# in one call is bounded by _FGH_WAIT_BUDGET whatever the two are set to. The
+# budget counts the waits, not how long gh takes over a request.
+_FGH_WAIT_BUDGET=30
+
+# _fgh_setting <name> <default> <min> <max> — a whole-number tuning setting.
+# Anything else is replaced by the default, and a number above the limit by the
+# limit, both announced: a mistyped setting must not lose a read.
+_fgh_setting() {
+  local name="$1" default="$2" min="$3" max="$4" raw v=""
+  raw="${!name:-}"
+  if [ -z "$raw" ]; then echo "$default"; return 0; fi
+  case "$raw" in
+    *[!0123456789]*) ;;
+    # Leading zeros are dropped: bash arithmetic would read 010 as octal.
+    *) v="${raw#"${raw%%[!0]*}"}"; v="${v:-0}" ;;
+  esac
+  # Too long a number would overflow the comparisons below.
+  [ "${#v}" -le 4 ] || v=$((max + 1))
+  if [ -z "$v" ] || [ "$v" -lt "$min" ]; then
+    _forge_announce "$name is not a whole number of at least $min; using the default, $default"
+    v="$default"
+  elif [ "$v" -gt "$max" ]; then
+    _forge_announce "$name is above its limit; using $max"
+    v="$max"
+  fi
+  echo "$v"
+}
+
+# _fgh_http_status <stderr> — the HTTP status `gh api` reports, or nothing.
+_fgh_http_status() {
+  local line bare='^gh: HTTP ([0-9]{3})$' said='^gh: .*\(HTTP ([0-9]{3})\)$'
+  while IFS= read -r line; do
+    if [[ $line =~ $bare ]] || [[ $line =~ $said ]]; then
+      echo "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done <<<"$1"
+}
+
+# _fgh_failure <stderr> — what gh says went wrong, by allowlist:
+#   transient  HTTP 500/502/503/504, or gh's `error connecting to <host>` line
+#   ratelimit  HTTP 429, or a 403 that says it is a rate limit
+#   refused    HTTP 401, or any other 403
+#   other      everything else
+# Only `transient` is ever tried again.
+_fgh_failure() {
+  local nl=$'\n' connect
+  connect="(^|${nl})error connecting to [A-Za-z0-9.:-]+(${nl}|\$)"
+  case "$(_fgh_http_status "$1")" in
+    500|502|503|504) echo transient ;;
+    401) echo refused ;;
+    403) if grep -qiE 'rate limit|abuse detection' <<<"$1"; then echo ratelimit; else echo refused; fi ;;
+    429) echo ratelimit ;;
+    "") if [[ $1 =~ $connect ]]; then echo transient; else echo other; fi ;;
+    *) echo other ;;
+  esac
+}
+
+# _fgh_read_retry <out-var> <err-var> <command...> — _fgh_capture for a READ,
+# made again while it fails transiently. Never for a write: a write whose answer
+# was lost may have happened. Uses the caller's _FGH_ATTEMPTS, _FGH_SLEEP and
+# _FGH_WAITED, and leaves the attempts made in _FGH_TRIES.
+_fgh_read_retry() {
+  local _rr_out="$1" _rr_err="$2" _rr_rc _rr_wait
+  shift 2
+  _FGH_TRIES=1
+  while :; do
+    _rr_rc=0
+    _fgh_capture "$_rr_out" "$_rr_err" "$@" || _rr_rc=$?
+    [ "$_rr_rc" -ne 0 ] || return 0
+    [ "$(_fgh_failure "${!_rr_err}")" = "transient" ] || return "$_rr_rc"
+    [ "$_FGH_TRIES" -lt "$_FGH_ATTEMPTS" ] || return "$_rr_rc"
+    _rr_wait=$((_FGH_SLEEP << (_FGH_TRIES - 1)))
+    if [ "$_rr_wait" -gt $((_FGH_WAIT_BUDGET - _FGH_WAITED)) ]; then
+      _rr_wait=$((_FGH_WAIT_BUDGET - _FGH_WAITED))
+      [ "$_rr_wait" -gt 0 ] || return "$_rr_rc"
+    fi
+    _forge_announce "transient platform failure ($(head -n 1 <<<"${!_rr_err}")); retrying in ${_rr_wait}s, attempt $((_FGH_TRIES + 1)) of $_FGH_ATTEMPTS"
+    sleep "$_rr_wait"
+    _FGH_WAITED=$((_FGH_WAITED + _rr_wait))
+    _FGH_TRIES=$((_FGH_TRIES + 1))
+  done
+}
+
+# _fgh_checks_unread <id> <what> <stderr> — say why the check read failed.
+_fgh_checks_unread() {
+  local id="$1" what="$2" err status said identity remedy
+  err="$(head -n 5 <<<"$3")"
+  said="$(tr '\n' ' ' <<<"$err")"
+  echo "ERROR: could not read checks for proposal $id: reading $what failed: $err" >&2
+  case "$(_fgh_failure "$3")" in
+    transient)
+      status="$(_fgh_http_status "$3")"
+      if [ -n "$status" ]; then status="the platform returned HTTP $status"; else status="gh could not connect"; fi
+      echo "       On the last of $_FGH_TRIES attempt(s) $status. This is a transient platform" >&2
+      echo "       failure and not a check verdict: nothing is known about the checks. Read again later." >&2 ;;
+    ratelimit)
+      echo "       GitHub's API rate limit is reached for the identity in force. This is not a check" >&2
+      echo "       verdict and not a refused identity: wait for the limit to reset, then read again." >&2 ;;
+    refused)
+      if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_ENTERPRISE_TOKEN:-}" ]; then
+        identity="the token supplied in the environment (GH_TOKEN/GITHUB_TOKEN/GH_ENTERPRISE_TOKEN)"
+      else
+        identity="the stored gh credential for $(_fgh_slug)"
+      fi
+      remedy="gh auth login  (or refresh the token supplied in the environment)"
+      if [ "$(_fgh_http_status "$3")" = "403" ]; then
+        remedy="gh auth login as an identity that may read pull requests, checks and commit statuses of $(_fgh_slug)  (or give the token in the environment that access)"
+      fi
+      _forge_reject_identity "$identity" "GitHub refused the read: $said" "$remedy" || true ;;
+  esac
+}
+
+# _fgh_checks_get <out-var> <id> <what> <gh api arguments...> — one read of the
+# check read. A failure is explained and returns 1; what the failed command
+# printed on stdout (an error body, or the pages before the one that failed) is
+# never an answer and is not looked at.
+_fgh_checks_get() {
+  local _cg_out="$1" _cg_id="$2" _cg_what="$3" _cg_err=""
+  shift 3
+  _fgh_read_retry "$_cg_out" _cg_err gh api "$@" && return 0
+  _fgh_checks_unread "$_cg_id" "$_cg_what" "$_cg_err"
+  return 1
+}
+
+# _fgh_checks_misshapen <id> <what> — an answer that is not what was asked for.
+_fgh_checks_misshapen() {
+  echo "ERROR: could not read checks for proposal $1: GitHub's answer for $2 is not a complete answer in the expected shape." >&2
+  echo "       This is not a check verdict: nothing is known about the checks." >&2
+}
+
+# _fgh_head_sha <out-var> <id> — the proposal's head commit, as of now.
+_fgh_head_sha() {
+  local _hs_raw="" _hs_sha sha_re='^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$'
+  _fgh_checks_get _hs_raw "$2" "the proposal's head commit" "repos/$(_fgh_slug)/pulls/$2" || return 1
+  _hs_sha="$(jq -s -r 'if length == 1 and (.[0].head.sha | type) == "string" then .[0].head.sha else "" end' \
+              <<<"$_hs_raw" 2>/dev/null)" || _hs_sha=""
+  if ! [[ $_hs_sha =~ $sha_re ]]; then
+    _fgh_checks_misshapen "$2" "the proposal's head commit"
+    return 1
+  fi
+  printf -v "$1" '%s' "$_hs_sha"
+}
+
+# _fgh_listed <field> <item-shape> <item-to-check> — stdin is every page of one
+# listing, one document per page; prints its checks. Fails unless every page is
+# an object holding the list and every item has the shape, and fails when the
+# pages hold fewer items than GitHub says there are.
+_fgh_listed() {
+  jq -s -c "
+    if length >= 1
+       and all(.[]; type == \"object\" and (.total_count | type) == \"number\" and (.$1 | type) == \"array\"
+                    and all(.$1[]; type == \"object\" and ($2)))
+       and (map(.total_count) | max) <= (map(.$1 | length) | add)
+    then [ .[].$1[] | $3 ]
+    else error(\"not a complete listing\") end" 2>/dev/null
+}
+
+# The per-check verdict is the one list_proposals documents below: only a check
+# still queued or running is pending, and whatever ended any other way, or is
+# not recognised, is failing. `gh pr checks` filed STALE and STARTUP_FAILURE
+# under pending, which is why its buckets are not used.
+#
+# Every check run and every status is kept: two that share a name (two apps,
+# two workflows, a run and a status) must not hide one another.
 _adapter_get_checks() {
   _fgh_guard || return $?
   local id="$1"
   _fgh_nowrite && { _forge_nowrite_read_refusal get_checks; return $?; }
-  local out err rc=0
-  # `gh pr checks` exits non-zero when checks are FAILING or PENDING. That is a
-  # successful READ of a failing verdict, not a failed operation — so the exit
-  # code is deliberately not treated as an error; the payload is. An empty
-  # payload is not one (jq accepts empty input), so it must be exactly one
-  # JSON array.
-  _fgh_capture out err gh pr checks "$id" --repo "$(_fgh_slug)" --json name,state,bucket || rc=$?
-  if ! jq -s -e 'length == 1 and (.[0] | type) == "array"' <<<"$out" >/dev/null 2>&1; then
-    if grep -qi 'no checks reported' <<<"$err$out"; then
-      jq -n --arg id "$id" '{id: $id, verdict: "none", checks: []}'
-      return 0
-    fi
-    echo "ERROR: could not read checks for proposal $id (exit $rc): $err $out" >&2
+  # The id becomes part of a request path.
+  if ! [[ $id =~ ^[0-9]+$ ]]; then
+    echo "ERROR: could not read checks: a GitHub proposal id is a pull request number (digits only)" >&2
     return 1
   fi
-  jq --arg id "$id" '
-    [ .[] | {name: .name,
-             verdict: (if   .bucket == "pass"     then "passing"
-                       elif .bucket == "pending"  then "pending"
-                       elif .bucket == "skipping" then "skipped"
-                       else "failing" end)} ] as $c
+  local _FGH_ATTEMPTS _FGH_SLEEP _FGH_WAITED=0 _FGH_TRIES=0
+  _FGH_ATTEMPTS="$(_fgh_setting FORGE_GH_READ_ATTEMPTS 3 1 5)"
+  _FGH_SLEEP="$(_fgh_setting FORGE_GH_RETRY_SLEEP 2 0 10)"
+
+  local sha="" head="" round=1 raw="" runs statuses suites
+  _fgh_head_sha sha "$id" || return 1
+  while :; do
+    # Both listings are pinned to one commit. `--paginate` prints one document
+    # per page, and exits non-zero when any page fails.
+    _fgh_checks_get raw "$id" "the check runs" --paginate \
+      "repos/$(_fgh_slug)/commits/$sha/check-runs?per_page=100&filter=latest" || return 1
+    runs="$(_fgh_listed check_runs \
+      '(.name | type) == "string" and (.status | type) == "string" and (.conclusion | type | . == "string" or . == "null")' \
+      '{name, verdict: (if   .status == "completed" then
+                          (if   .conclusion == "success" then "passing"
+                           elif .conclusion == "skipped" or .conclusion == "neutral" then "skipped"
+                           else "failing" end)
+                        elif (.status | IN("queued", "in_progress", "waiting", "requested", "pending")) then "pending"
+                        else "failing" end)}' <<<"$raw")" \
+      || { _fgh_checks_misshapen "$id" "the check runs"; return 1; }
+
+    # The combined status lists each context's latest status, a page at a time.
+    _fgh_checks_get raw "$id" "the commit statuses" --paginate \
+      "repos/$(_fgh_slug)/commits/$sha/status?per_page=100" || return 1
+    statuses="$(_fgh_listed statuses \
+      '(.context | type) == "string" and (.state | type) == "string"' \
+      '{name: .context, verdict: (if   .state == "success" then "passing"
+                                  elif .state == "pending" then "pending"
+                                  else "failing" end)}' <<<"$raw")" \
+      || { _fgh_checks_misshapen "$id" "the commit statuses"; return 1; }
+
+    # GitHub lists the runs of at most the 1000 most recent check suites of a
+    # commit, and says nothing when it leaves some out. So a list that long is
+    # checked against the number of suites.
+    if [ "$(jq 'length' <<<"$runs")" -ge 1000 ]; then
+      _fgh_checks_get raw "$id" "the number of check suites" \
+        "repos/$(_fgh_slug)/commits/$sha/check-suites?per_page=1" || return 1
+      suites="$(jq -s -r 'if length == 1 and (.[0].total_count | type) == "number" then .[0].total_count else "" end' \
+                  <<<"$raw" 2>/dev/null)" || suites=""
+      [ -n "$suites" ] || { _fgh_checks_misshapen "$id" "the number of check suites"; return 1; }
+      if ! jq -n -e --argjson n "$suites" '$n <= 1000' >/dev/null; then
+        echo "ERROR: could not read checks for proposal $id: the head commit has $suites check suites, and GitHub" >&2
+        echo "       lists the check runs of only 1000 of them. Part of the checks is no check verdict." >&2
+        return 1
+      fi
+    fi
+
+    # A head that moved while it was being read would leave a verdict about a
+    # commit that is no longer proposed.
+    _fgh_head_sha head "$id" || return 1
+    [ "$head" != "$sha" ] || break
+    if [ "$round" -ge 3 ]; then
+      echo "ERROR: could not read checks for proposal $id: its head commit moved during each of $round reads." >&2
+      echo "       This is not a check verdict. Read again once the branch is at rest." >&2
+      return 1
+    fi
+    _forge_announce "the head of proposal $id moved while its checks were read; reading the new head"
+    sha="$head"
+    round=$((round + 1))
+  done
+
+  # Through stdin, not arguments: a long list would exceed the argument limit.
+  printf '%s\n%s\n' "$runs" "$statuses" | jq -s --arg id "$id" '
+    (.[0] + .[1]) as $c
     | {id: $id,
        verdict: (if   ($c | length) == 0                                     then "none"
                  elif ($c | map(select(.verdict == "failing")) | length) > 0 then "failing"
                  elif ($c | map(select(.verdict == "pending")) | length) > 0 then "pending"
                  else "passing" end),
-       checks: $c}' <<<"$out"
+       checks: $c}'
 }
 
 _adapter_get_reviews() {
@@ -314,7 +535,7 @@ _adapter_get_reviews() {
 # Per-check states come from the statusCheckRollup gh reports for each pull
 # request (not read at all with-checks 0), in two vocabularies: a check run's
 # conclusion (its status while it has none) and a commit status's state. They
-# are translated as get_checks translates gh's buckets: success passing;
+# are translated by the same rule as in get_checks: success passing;
 # skipped/neutral skipped; a check still queued or running pending; ANYTHING
 # else failing — a named failure (STARTUP_FAILURE, ACTION_REQUIRED, STALE
 # included), a check that completed with no conclusion, and a state this
