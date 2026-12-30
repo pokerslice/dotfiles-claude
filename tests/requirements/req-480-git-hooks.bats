@@ -226,8 +226,11 @@ MOVES=(
   git add s.txt
   run git rebase --continue
   [ "$status" -ne 0 ]
-  [[ "$output" == *"A rebase or am that stopped halfway: run it again with --abort."* ]]
+  [[ "$output" == *"A rebase, am or cherry-pick that is still running: run it again with --abort."* ]]
+  [[ "$output" == *"This drops conflicts you resolved; git checkout -b first keeps them."* ]]
+  git checkout -q -b fix/keep-resolved
   git rebase --abort
+  [ "$(git show fix/keep-resolved:s.txt)" = both ]
   [ "$(git symbolic-ref HEAD)" = refs/heads/main ]
   [ "$(local_main)" = "$ours" ]
   [ -z "$(git status --porcelain)" ]
@@ -255,7 +258,8 @@ MOVES=(
     [ "$status" -ne 0 ]
     git stash -q
     [ -z "$(git status --porcelain)" ]
-    [ ! -e .git/MERGE_HEAD ] && [ ! -e .git/CHERRY_PICK_HEAD ]
+    [ ! -e .git/MERGE_HEAD ]
+    [ ! -e .git/CHERRY_PICK_HEAD ]
   done
   # A merge with a conflict resolved by hand: its files go to a branch.
   git switch -q -c other
@@ -302,6 +306,19 @@ update refs/heads/main $FEATURE"
   git tag refs/heads/main feature
   run git branch main feature
   [ "$status" -ne 0 ]
+  [[ "$output" == *"BLOCKED: local 'main'"* ]]
+}
+
+# Newer git reports `git symbolic-ref refs/heads/main X` as the value "ref:X",
+# which git would read as path X in a branch named "ref". Fed to the hook by
+# hand, so the test binds on older git too, which does not report it.
+@test "REQ-480: making main a symbolic ref is not taken for a commit on the server" {
+  git switch -q -c ref
+  git update-index --add --cacheinfo "160000,$SEED,refs/heads/feature"
+  git commit -q -m gitlink
+  [ "$(git rev-parse ref:refs/heads/feature)" = "$SEED" ]
+  run scripts/git-hooks/reference-transaction prepared <<<"$SEED ref:refs/heads/feature refs/heads/main"
+  [ "$status" -eq 1 ]
   [[ "$output" == *"BLOCKED: local 'main'"* ]]
 }
 

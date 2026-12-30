@@ -76,7 +76,8 @@ BLOCKED: local 'main' only moves to a commit that is already on the server.
                   This also keeps the files of a merge you resolved, as an ordinary commit.
   Files in git status from a refused merge, pull or cherry-pick: git stash
                   This also puts your own uncommitted changes in the stash.
-  A rebase or am that stopped halfway: run it again with --abort.
+  A rebase, am or cherry-pick that is still running: run it again with --abort.
+                  This drops conflicts you resolved; git checkout -b first keeps them.
   Updating main:  git fetch origin, then
                   on main:            git merge --ff-only origin/main
                   on another branch:  git fetch . origin/main:main
