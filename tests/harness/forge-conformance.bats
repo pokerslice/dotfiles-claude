@@ -1772,6 +1772,7 @@ checks_port() {
   rm -f "$TMP/asked"
   rc=0
   with_timeout 60 env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
+    -u FORGE_GH_READ_ATTEMPTS -u FORGE_GH_RETRY_SLEEP \
     PATH="$TMP/bin:$PATH" FAKE_DIR="$TMP" FORGE_CONFIG="$TMP/github.env" FORGE_PLATFORM=github \
     bash "$PORT" "$@" >"$TMP/out" 2>"$TMP/err" </dev/null || rc=$?
   echo "-- $* [FAULT=${FAULT:-none} after=${FAULT_AFTER:-0} times=${FAULT_TIMES:-all}] exit $rc"
@@ -2237,4 +2238,123 @@ rest_failed() {
   rest_checks
   rest_failed
   ! grep -q "owned" "$TMP/err" || return 1
+}
+
+@test "AB1065: every request of the check read is asked again, each on its own count, and announced" {
+  rest_gh
+  jq -n -c '{total_count: 1000, check_runs: [range(1000) | {name: "r\(.)", status: "completed", conclusion: "success"}]}' >"$TMP/r/runs"
+  echo '{"total_count":1,"check_suites":[]}' >"$TMP/r/suites"
+  # The first request of each of the five reads errors once; the head is read
+  # twice, so its failures are the first and the third request for it.
+  local f
+  for f in pull.1 runs.1 statuses.1 suites.1 pull.3; do echo 'gh: HTTP 502' >"$TMP/r/$f.err"; done
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "passing" ]
+  [ "$(asked pull)" -eq 4 ]
+  [ "$(asked runs)" -eq 2 ]
+  [ "$(asked statuses)" -eq 2 ]
+  [ "$(asked suites)" -eq 2 ]
+  [ "$(slept)" = "2 2 2 2 2 " ]
+  [ "$(grep -c 'retrying in 2s, attempt 2 of 3' "$TMP/err")" -eq 5 ]
+}
+
+# @verifies REQ-556
+@test "REQ-556: A failure is never collapsed into unsupported - a github check read whose head or suite count cannot be read prints no verdict, whatever was listed before" {
+  local f
+  for f in pull.1 pull.2 runs statuses suites; do
+    rest_gh
+    jq -n -c '{total_count: 1000, check_runs: [range(1000) | {name: "r\(.)", status: "completed", conclusion: "success"}]}' >"$TMP/r/runs"
+    echo '{"total_count":1,"check_suites":[]}' >"$TMP/r/suites"
+    # The failed request prints a whole, good answer on stdout all the same.
+    case "$f" in pull.*) rest_head "$f" "$SHA_A" ;; esac
+    echo 'gh: Not Found (HTTP 404)' >"$TMP/r/$f.err"
+    rest_checks
+    rest_failed || { echo "for $f"; return 1; }
+    grep -q "could not read checks for proposal 7: reading .* failed: gh: Not Found" "$TMP/err" || { echo "for $f"; return 1; }
+  done
+}
+
+@test "AB1065: a transient error on a later page reads the whole listing again, and keeps nothing of the failed one" {
+  rest_gh
+  # The first attempt prints page 1, all passing, and fails on page 2.
+  echo '{"total_count":2,"check_runs":[{"name":"one","status":"completed","conclusion":"success"}]}' >"$TMP/r/runs.1"
+  echo 'gh: HTTP 502' >"$TMP/r/runs.1.err"
+  printf '%s\n' '{"total_count":2,"check_runs":[{"name":"one","status":"completed","conclusion":"success"}]}' \
+    '{"total_count":2,"check_runs":[{"name":"two","status":"completed","conclusion":"failure"}]}' >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(asked runs)" -eq 2 ]
+  [ "$(jq -c '[.checks[].name]' "$TMP/out")" = '["one","two"]' ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+}
+
+@test "AB1065: pages that disagree on total_count are held to the largest, and more items than it are all kept" {
+  local totals first second
+  local ok='{"name":"a","status":"completed","conclusion":"success"}'
+  local bad='{"name":"b","status":"completed","conclusion":"failure"}'
+  # Two items listed; either page saying there are three makes the list short.
+  for totals in "1 3" "3 1"; do
+    read -r first second <<<"$totals"
+    rest_gh
+    printf '{"total_count":%s,"check_runs":[%s]}\n' "$first" "$ok" "$second" "$bad" >"$TMP/r/runs"
+    rest_checks
+    rest_failed || { echo "for totals $totals"; return 1; }
+    grep -q "the check runs is not a complete answer" "$TMP/err"
+  done
+  # A check added between two pages: more listed than a page counted.
+  rest_gh
+  printf '{"total_count":1,"check_runs":[%s]}\n' "$ok" "$bad" >"$TMP/r/runs"
+  rest_checks
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.checks | length' "$TMP/out")" -eq 2 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+}
+
+@test "AB1065: the status gh reports decides what a failure is called, not the words in the platform's message" {
+  local row err want kind
+  # <requests made>@<what it is>@<gh's stderr>
+  for row in '1@other@gh: no ref named HTTP 502, rate limit (HTTP 404)' \
+             '1@refused@gh: rate limit settings are not yours, upstream (HTTP 502) (HTTP 401)' \
+             '1@refused@gh: the proxy answered HTTP 502 (HTTP 403)' \
+             '3@transient@gh: rate limit backend unavailable, not a 403 (HTTP 502)' \
+             '3@connect@error connecting to api.github.com'; do
+    IFS=@ read -r want kind err <<<"$row"
+    rest_gh
+    echo "$err" >"$TMP/r/runs.err"
+    rest_checks
+    rest_failed || { echo "for $row"; return 1; }
+    [ "$(asked runs)" -eq "$want" ] || { echo "asked $(asked runs) times for: $err"; return 1; }
+    ! grep -q "API rate limit is reached" "$TMP/err" || { echo "called a rate limit: $err"; return 1; }
+    case "$kind" in
+      refused)   grep -q "identity rejected" "$TMP/err" ;;
+      *)         ! grep -q "identity rejected" "$TMP/err" ;;
+    esac || { echo "refusal wrong for: $err"; return 1; }
+    case "$kind" in
+      transient) grep -q "the platform returned HTTP 502\. This is a transient" "$TMP/err" ;;
+      connect)   grep -q "gh could not connect\. This is a transient" "$TMP/err" ;;
+      *)         ! grep -q "transient platform" "$TMP/err" ;;
+    esac || { echo "transience wrong for: $err"; return 1; }
+  done
+}
+
+@test "AB1065: a merge that fails transiently is asked once: no write is retried" {
+  mkdir -p "$TMP/bin"
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=acme\nFORGE_GITHUB_REPO=widget\n' >"$TMP/github.env"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
+  cat >"$TMP/bin/gh" <<STUB
+#!/usr/bin/env bash
+[ "\$1 \$2" != "auth status" ] || exit 0
+echo "\$*" >>"$TMP/asked"
+echo "HTTP 502: Server Error (https://api.github.com/graphql)" >&2
+echo "gh: Server Error (HTTP 502)" >&2
+exit 1
+STUB
+  chmod +x "$TMP/bin/gh" "$TMP/bin/sleep"
+  run env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN PATH="$TMP/bin:$PATH" \
+    FORGE_CONFIG="$TMP/github.env" FORGE_PLATFORM=github \
+    bash -c "source '$PORT' >/dev/null 2>&1; _adapter_land_proposal 7 squash 0"
+  echo "$output"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$TMP/asked")" = "pr merge 7 --repo acme/widget --squash" ]
 }
