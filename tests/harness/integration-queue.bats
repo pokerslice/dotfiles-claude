@@ -3489,6 +3489,344 @@ print("".join("%r " % b for b in bad), end="")' "$output")" ]
   grep -qF "unusable id" <<<"$output"
 }
 
+@test "AB#957: a run told to stop right after its wait does not write the state file -- the writer lock is no longer its own" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  q="$(_tracked_queue "$TMP/gate.sh")"
+  # `jq` as the run finds it: once armed, the reading of the gate -- the last thing it
+  # does between re-taking the writer lock and writing its mode -- sends the run a TERM.
+  # What the next runner will have written by then is put in place just before.
+  mkdir -p "$TMP/shim"
+  cat >"$TMP/shim/jq" <<EOF
+#!/usr/bin/env bash
+if [ -e "$TMP/armed" ] && [ "\$1 \$2" = "-r .gate" ]; then
+  rm -f "$TMP/armed"
+  read -r owner <"${FORGE_QUEUE_STATE}.lock/owner"
+  "$(command -v jq)" '.mode = "the next runner\u0027s"' "$FORGE_QUEUE_STATE" >"$TMP/theirs"
+  cp "$TMP/theirs" "$FORGE_QUEUE_STATE"
+  owner="\${owner%% *}"
+  kill -TERM "\${owner#pid=}" && : >"$TMP/sent"
+fi
+exec "$(command -v jq)" "\$@"
+EOF
+  chmod +x "$TMP/shim/jq"
+  _hold "pid={pid} host=h since=2026-01-01T00:00:00Z path=/other/drain"
+  _bg "$TMP/q.out" env -u FORGE_QUEUE_GATE PATH="$TMP/shim:$PATH" bash "$q" integrate
+  QPID="$BG_LAST"
+  _wait_for "$TMP/q.out" "held by: pid=$HOLDER "
+  : >"$TMP/armed"
+  kill -KILL "$HOLDER"
+  _wait_exit "$QPID"
+  echo "rc=$WAIT_RC"; cat "$TMP/q.out"
+  [ -e "$TMP/sent" ]
+  [ "$WAIT_RC" -eq 143 ]
+  cmp "$TMP/theirs" "$FORGE_QUEUE_STATE"
+  _untouched "$ids"
+  [ ! -e "${FORGE_QUEUE_STATE}.lock" ]
+  [ "$(_lock_state)" = "free" ]
+}
+
+@test "AB#957: a signal just before a run writes the state file, up to its gate or when a narrowing degrades the queue, does not let it write without the writer lock" {
+  # In one shell, as in the "any step of taking or releasing" test. A first pass, with no
+  # signal, notes at which step each replacement of the state file happens. Then TERM
+  # before each of the six commands leading up to each: that is where a missing check
+  # shows, since a signal further back has to pass the same commands. Every replacement
+  # is checked for whether the writer lock is this run's at that moment. The host lock
+  # is busy at the first try and won at once; what a gate, the forge or python would do
+  # is stubbed.
+  cat >"$TMP/steps.sh" <<'EOF'
+source "$Q" >/dev/null 2>&1
+L="${FORGE_QUEUE_STATE}.lock"
+mv() {
+  local line=""
+  if [ "${2:-}" = "$FORGE_QUEUE_STATE" ]; then
+    { read -r line <"$L/owner"; } 2>/dev/null || true
+    case "$line" in "pid=$$ "*) ;; *) echo x >>"$W/unlocked" ;; esac
+    [ "$AT" -ne 0 ] || echo "$STEP" >>"$W/steps"
+  fi
+  command mv "$@"
+}
+_queue_resolve_gate() {
+  _QUEUE_GATE_EFFECTIVE=true _QUEUE_GATE_SOURCE=tracked _QUEUE_CONTAINMENT=throwaway-home
+}
+_queue_announce_gate() { :; }
+_forge_require_adapter() { :; }
+_adapter_is_nowrite() { return 1; }
+get_capability() { echo false; }
+_vbar_python() { echo true; }
+_vbar_lock_info_write() { :; }
+hostname() { echo h; }
+_queue_host_try() {
+  if [ "$BUSY" -eq 0 ]; then return 0; fi
+  BUSY=0
+  return 75
+}
+_queue_gate_set() { return "$VERDICT"; }
+
+to_the_gate() { BUSY=1 VERDICT=130; integrate; }
+narrowing() {
+  BUSY=0 VERDICT=0 _QUEUE_GATE_SOURCE=tracked
+  _queue_lock || return 1
+  _queue_attribute main 1 a b
+  _queue_unlock
+}
+step() {
+  if [ "$BASH_SUBSHELL" -ne 0 ] || [ "$ARMED" -ne 1 ]; then return 0; fi
+  # These two have a test of their own.
+  case " ${FUNCNAME[*]} " in *" _queue_lock "*|*" _queue_unlock "*) return 0 ;; esac
+  STEP=$((STEP + 1))
+  if [ "$STEP" -eq "$AT" ]; then
+    WHERE="${FUNCNAME[1]:-}: ${BASH_COMMAND%%$'\n'*}"
+    kill -TERM "$$"
+  fi
+}
+ARMED=0 bad=0
+: >"$VBAR_LOCK_FILE"
+_queue_lock && _queue_unlock || exit 9      # the handlers are in place from here on
+_queue_trap_add() { :; }
+set -T
+trap step DEBUG
+run_with_term_at() {
+  AT="$1"
+  rm -rf "$L" "$W/unlocked"
+  cp "$W/seed.json" "$FORGE_QUEUE_STATE"
+  _QUEUE_SIGNALED=0 _QUEUE_LOCK_DIR="" _QUEUE_HOST_HELD=0 _QUEUE_GATE_INTERRUPTED=0 STEP=0 WHERE=""
+  ARMED=1
+  "$WHAT" >/dev/null 2>&1 || true
+  ARMED=0
+  if [ -e "$W/unlocked" ]; then echo "BAD $WHAT, step $AT: written without the lock [$WHERE]"; bad=1; fi
+  if [ -e "$L" ]; then echo "BAD $WHAT, step $AT: the lock was left behind [$WHERE]"; bad=1; fi
+}
+for WHAT in to_the_gate:4 narrowing:1; do
+  writes="${WHAT#*:}" WHAT="${WHAT%:*}"
+  : >"$W/steps"
+  run_with_term_at 0
+  echo "$WHAT writes at steps: $(tr '\n' ' ' <"$W/steps")"
+  [ "$(grep -c . "$W/steps")" -eq "$writes" ] || { echo "BAD $WHAT: not the $writes writes expected"; bad=1; }
+  for w in $(cat "$W/steps"); do
+    for back in 5 4 3 2 1 0; do
+      run_with_term_at "$((w - back))"
+      [ -n "$WHERE" ] || { echo "BAD $WHAT, step $AT: no signal was sent"; bad=1; }
+    done
+  done
+done
+trap - DEBUG
+# Told to stop during a narrowing's gate that comes back red: nobody is ejected.
+_queue_gate_set() { kill -TERM "$$"; return 1; }
+WHAT=narrowing
+run_with_term_at 1000
+if [ "$_QUEUE_GATE_INTERRUPTED" -ne 143 ] || [ "$(jq '.outcomes | length' "$FORGE_QUEUE_STATE")" -ne 0 ]; then
+  echo "BAD: a verdict was acted on after the signal"; bad=1
+fi
+exit "$bad"
+EOF
+  mock_seed
+  mkdir -p "$TMP/w"
+  bash "$QUEUE" status >/dev/null
+  jq '.entries = [("a", "b") | {id: ., work_item: "", source_branch: ("feat/" + .),
+        target_branch: "main", strategy: "squash", state: "queued"}]' "$FORGE_QUEUE_STATE" >"$TMP/w/seed.json"
+  Q="$QUEUE" W="$TMP/w" run bash "$TMP/steps.sh"
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+# _keep_locked <file>... -- a process that holds the kernel lock on each, as a waiting
+# run does on its own file.
+_keep_locked() {
+  _bg "$TMP/kept.out" python3 -I -c '
+import fcntl, os, sys, time
+for p in sys.argv[1:]:
+    fcntl.flock(os.open(p, os.O_RDONLY), fcntl.LOCK_EX)
+print("kept", flush=True)
+time.sleep(300)' "$@"
+  _wait_for "$TMP/kept.out" kept
+}
+
+@test "AB#957: a waiting file that cannot be read hides no other -- status says so on stderr, and it does not decide the mode" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  q="$(_tracked_queue "$TMP/gate.sh")"
+  _hold "pid={pid} host=h since=2026-01-01T00:00:00Z path=/other/drain"
+  _bg "$TMP/q.out" env -u FORGE_QUEUE_GATE bash "$q" integrate
+  QPID="$BG_LAST"
+  _wait_for "$TMP/q.out" "held by: pid=$HOLDER "
+
+  # What a record looks like, from the run's own. Then files that are locked like it,
+  # each with one thing wrong; every one sorts or parses first where that matters.
+  w="${FORGE_QUEUE_STATE}.waiting"
+  own="$(cat "$w".*)"
+  echo "$own"
+  _status
+  [ "$(jq -c '[.waiting[].pid]' <<<"$STATUS")" = "[$QPID]" ]
+  crafted="$(jq -c '.pid = 1 | .batches = false | .mode = "serialized" | .mode_reason = "crafted"' <<<"$own")"
+  n=0
+  bad() { n=$((n + 1)); printf '%s' "$1" >"$w.bad$n"; }
+  bad "$(printf '[%.0s' {1..900}; printf ']%.0s' {1..900})"
+  bad "$(printf '[%.0s' {1..30000})"
+  bad "$(jq -c '.since = "SURROGATE"' <<<"$crafted" | sed 's/SURROGATE/\\ud800/')"
+  bad ""
+  bad "not JSON"
+  bad '[]'
+  bad "$(jq -c '.since = ""' <<<"$crafted")"
+  bad "$(jq -c '.since = 0' <<<"$crafted")"
+  bad "$(jq -c 'del(.since)' <<<"$crafted")"
+  bad "$(jq -c '.pid = "1"' <<<"$crafted")"
+  bad "$(jq -c '.mode = "native-batched"' <<<"$crafted")"
+  bad "$(jq -c '.mode = "odd"' <<<"$crafted")"
+  bad "$(jq -c '.unit = [["x"]]' <<<"$crafted")"
+  bad "$(jq -c '.mode_reason = null' <<<"$crafted")"
+  _keep_locked "$w".bad*
+  : >"$w.unlocked"            # left behind by a killed run: no reason to warn
+  ln -s "$w.bad1" "$w.link"   # no run makes a link
+
+  _status 2>"$TMP/err"
+  cat "$TMP/err"
+  [ "$(jq -c '[.waiting[].pid]' <<<"$STATUS")" = "[$QPID]" ]
+  [ "$(jq -r '.mode' <<<"$STATUS")" = "harness-batched" ]
+  grep -qF "$n waiting file(s) could not be read" "$TMP/err"
+  _kept="$BG_LAST"
+  kill -KILL "$_kept"
+  _wait_exit "$_kept"
+
+  # A lone surrogate inside a text is replaced, and the record is read. Many long ones
+  # together are more than an argument can hold.
+  long="$(jq -c '.unit = [range(150) | "x" * 400]' <<<"$crafted")"
+  for i in {1..24}; do printf '%s' "$long" >"$w.long$i"; done
+  jq -c '.mode_reason = "SURROGATE"' <<<"$crafted" | sed 's/SURROGATE/\\ud800/' >"$w.long1"
+  _keep_locked "$w".long*
+  _status 2>"$TMP/err" >/dev/null
+  cat "$TMP/err"
+  [ "$(jq '.waiting | length' <<<"$STATUS")" -eq 25 ]
+  [ "$(jq --argjson p "$QPID" '[.waiting[] | select(.pid == $p)] | length' <<<"$STATUS")" -eq 1 ]
+  [ "$(jq '[.waiting[] | select(.mode_reason == "?")] | length' <<<"$STATUS")" -eq 1 ]
+  ! grep -qF "could not be read" "$TMP/err"
+}
+
+@test "AB#957: no character that is invisible or steers text gets through the filter -- in a value, in a field's name, after a byte that is not UTF-8" {
+  mock_seed
+  ids="$(propose_changes 1)"
+  # By code point: every control, format, private-use and separator character and
+  # everything that is ignorable by default, whole ranges by their ends and middle.
+  python3 -I -c '
+import json, sys
+one = [0x7f, 0x80, 0x85, 0x9b, 0x9f, 0xa0, 0xad, 0x34f, 0x600, 0x605, 0x61c, 0x6dd, 0x70f, 0x8e2,
+       0x115f, 0x1160, 0x1680, 0x17b4, 0x17b5, 0x2800, 0x3000, 0x3164, 0xfeff, 0xffa0, 0xe000,
+       0xf8ff, 0xf0000, 0x10fffd, 0x110bd, 0x110cd, 0x1bca0, 0x1d173, 0x1d17a]
+for lo, hi in ((0x180b, 0x180f), (0x2000, 0x200f), (0x2028, 0x202f), (0x205f, 0x206f),
+               (0xfe00, 0xfe0f), (0xfff0, 0xfffb), (0xe0000, 0xe0fff)):
+    one += range(lo, hi + 1)
+bad = [chr(c) for c in one]
+json.dump({"value": "".join(bad), "n": len(bad), "keys": {"k" + c: "v" + c for c in bad}}, open(sys.argv[1], "w"))
+' "$TMP/bad.json"
+  n="$(jq .n "$TMP/bad.json")"
+  # What is left: ASCII only, and as many "?" as there were characters.
+  _all_replaced() {
+    python3 -I -c '
+import json, sys
+def texts(v):
+    if isinstance(v, str): yield v
+    elif isinstance(v, list):
+        for i in v: yield from texts(i)
+    elif isinstance(v, dict):
+        for k, i in v.items(): yield k; yield from texts(i)
+t = "".join(texts(json.loads(sys.stdin.read())))
+left = sorted({"U+%04X" % ord(c) for c in t if ord(c) > 126})
+print("left:", " ".join(left[:20]))
+sys.exit(bool(left) or t.count("?") < int(sys.argv[1]))' "$1"
+  }
+
+  # Printed as text.
+  Q="$QUEUE" B="$TMP/bad.json" run bash -c 'source "$Q" 2>/dev/null; jq -j .value "$B" >"$B.txt"
+    v="$(cat "$B.txt")"; for i in 0 1 2 3 4 5 6 7 8 9 10 11; do _queue_shown "${v:$((i * 400)):400}"; done'
+  [ "$status" -eq 0 ]
+  jq -Rs . <<<"$output" | _all_replaced "$n"
+
+  # Printed as JSON, in a value and in the name of a field.
+  bash "$QUEUE" status >/dev/null
+  jq --slurpfile b "$TMP/bad.json" '.batching = {deep: [$b[0].keys]} | .batching_reason = $b[0].value
+      | .outcomes = [{id: "1", outcome: "rejected", reason: $b[0].value} + $b[0].keys]' \
+    "$FORGE_QUEUE_STATE" >"$TMP/s"
+  mv "$TMP/s" "$FORGE_QUEUE_STATE"
+  for op in status outcomes; do
+    bash "$QUEUE" "$op" >"$TMP/out"
+    _all_replaced "$n" <"$TMP/out"
+  done
+  # And what is legible stays: letters, signs and emoji, line breaks as JSON has them.
+  jq '.outcomes = [{"n\u00e4me \u2014": "\u00e5\u00e4\u00f6 \u2014 \ud83d\ude00\n\u4e2d", "f": false, "z": null}]' \
+    "$FORGE_QUEUE_STATE" >"$TMP/s"
+  mv "$TMP/s" "$FORGE_QUEUE_STATE"
+  [ "$(bash "$QUEUE" outcomes | jq -cS .)" = "$(jq -cS .outcomes "$FORGE_QUEUE_STATE")" ]
+
+  # The lock's owner record: a byte that is not UTF-8 costs only itself.
+  mkdir "${FORGE_QUEUE_STATE}.lock"
+  for rec in 'pid=4242 \xff host=h\n' '\xffpid=4242 host=h\n'; do
+    printf "$rec" >"${FORGE_QUEUE_STATE}.lock/owner"
+    LC_ALL=en_US.UTF-8 FORGE_QUEUE_LOCK_TRIES=1 run bash "$QUEUE" enqueue "$ids"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    grep "Holder: " <<<"$output" | grep -F "pid=4242 " | grep -qF "host=h"
+  done
+}
+
+# @verifies REQ-512
+@test "AB#957: status shows the mode a waiting run is in now -- degraded by another runner meanwhile, or no longer" {
+  mock_seed
+  fixture_no_native_queue
+  ids="$(propose_changes 1)"
+  enqueue_all $ids
+  q="$(_tracked_queue "$TMP/gate.sh")"
+  _hold "pid={pid} host=h since=2026-01-01T00:00:00Z path=/other/drain"
+  _bg "$TMP/q1.out" env -u FORGE_QUEUE_GATE bash "$q" integrate
+  one="$BG_LAST"
+  _wait_for "$TMP/q1.out" "held by: pid=$HOLDER "
+  _status FORGE_QUEUE_BATCHING=off
+  [ "$(jq -r '.mode' <<<"$STATUS")" = "harness-batched" ]
+  _mode_of() { jq -r --argjson p "$1" '.waiting[] | select(.pid == $p) | .mode + ": " + .mode_reason' <<<"$STATUS"; }
+
+  # Another runner degrades the queue. Shown to every reader, for the run and as a whole.
+  bash -c 'source "$1"; _queue_lock; _queue_degrade "an interaction"; _queue_unlock' _ "$q" 2>/dev/null
+  for v in off auto; do
+    _status FORGE_QUEUE_BATCHING="$v"
+    [ "$(jq -r '.mode' <<<"$STATUS")" = "serialized" ]
+    [ "$(jq -r '.mode_reason' <<<"$STATUS")" = "batching is unsafe here: an interaction" ]
+    [ "$(_mode_of "$one")" = "serialized: batching is unsafe here: an interaction" ]
+  done
+  [ "$(jq -r '.batching' <<<"$STATUS")" = "unsafe" ]
+
+  # Two runs that began to wait after that, one of them told not to batch in any case.
+  _bg "$TMP/q2.out" env -u FORGE_QUEUE_GATE bash "$q" integrate
+  two="$BG_LAST"
+  _wait_for "$TMP/q2.out" "held by: pid=$HOLDER "
+  _bg "$TMP/q3.out" env -u FORGE_QUEUE_GATE FORGE_QUEUE_BATCHING=off bash "$q" integrate
+  three="$BG_LAST"
+  _wait_for "$TMP/q3.out" "held by: pid=$HOLDER "
+  _status
+  [ "$(jq -r '[.waiting[].mode] | unique | join(" ")' <<<"$STATUS")" = "serialized" ]
+  grep -qF "FORGE_QUEUE_BATCHING=off" <<<"$(_mode_of "$three")"
+
+  # Somebody resets the queue by hand: the first two batch again, the third does not.
+  jq '.batching = "auto" | .batching_reason = ""' "$FORGE_QUEUE_STATE" >"$TMP/s"
+  mv "$TMP/s" "$FORGE_QUEUE_STATE"
+  _status FORGE_QUEUE_BATCHING=off
+  for p in "$one" "$two"; do
+    grep -q "^harness-batched: the platform declares no native merge queue" <<<"$(_mode_of "$p")"
+  done
+  grep -q "^serialized: .*FORGE_QUEUE_BATCHING=off" <<<"$(_mode_of "$three")"
+  [ "$(jq -r '.mode == .waiting[0].mode' <<<"$STATUS")" = "true" ]
+  # Where the platform cannot be asked, the recorded modes are shown, and said to be so.
+  mkdir "$TMP/no-state"
+  _status FORGE_MOCK_STATE="$TMP/no-state" 2>"$TMP/err"
+  cat "$TMP/err"
+  [ "$(_mode_of "$two")" = "serialized: batching is unsafe here: an interaction" ]
+  grep -qF "the one it recorded when it began to wait is shown" "$TMP/err"
+  # What `waiting` holds for each is the same as ever.
+  [ "$(jq -c '[.waiting[] | keys] | unique' <<<"$STATUS")" = '[["mode","mode_reason","pid","since","unit"]]' ]
+}
+
 # ---------------------------------------------------------------------------
 
 @test "REQ-512: queued changes, their order and the mode are observable while integration runs" {

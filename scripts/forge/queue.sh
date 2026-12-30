@@ -275,15 +275,27 @@ _queue_now() {
 
 # What another process wrote -- a lock's owner record, a value in the state file,
 # an answer of the code host -- may hold terminal escapes, or text posing as a
-# message of the queue's own. `shown` replaces every control character (a line
-# break included) and every invisible formatting or text-direction character with
-# "?". `quiet` does the same for the ones JSON output leaves as they are.
+# message of the queue's own. What is replaced with "?" goes by Unicode class, as the
+# jq at hand knows it, not by a list of characters:
+#   - control (Cc), format (Cf: text direction, zero width, tags), private use (Co);
+#   - every separator (Zs, Zl, Zp) except the plain space;
+#   - Default_Ignorable_Code_Point: what is drawn as nothing, such as the variation
+#     selectors and the Hangul fillers, and what Unicode reserves for more of the kind;
+#   - U+2800, the blank Braille cell, which none of these classes holds.
+# NOT replaced: combining marks, look-alike letters and unassigned characters.
+# `shown` is for text. `quiet` is for a string that is printed as JSON: it leaves
+# U+0000 to U+001F to jq, which escapes them. `quiet_all` applies `quiet` to every
+# string of a document, the names of object fields included.
 _QUEUE_JQ_SHOWN='
-  def quiet: explode | map(if (. >= 127 and . <= 159) or . == 173
-      or (. >= 8203 and . <= 8207) or (. >= 8232 and . <= 8238)
-      or (. >= 8288 and . <= 8303) or . == 65279
-      or (. >= 917504 and . <= 917631) then 63 else . end) | implode;
-  def shown: explode | map(if . < 32 then 63 else . end) | implode | quiet;'
+  def unseen: [.] | implode
+    | test("[\\p{Cc}\\p{Cf}\\p{Co}\\p{Zs}\\p{Zl}\\p{Zp}\\p{Default_Ignorable_Code_Point}\\x{2800}]");
+  def quiet: explode | map(if . >= 127 and unseen then 63 else . end) | implode;
+  def shown: explode | map(if . < 32 then 63 else . end) | implode | quiet;
+  def quiet_all: walk(
+    if type == "string" then quiet
+    elif type == "object" then
+      reduce to_entries[] as $e ({}; .[$e.key | quiet] = $e.value)
+    else . end);'
 
 # _queue_shown <value> — such a value as it may be printed: filtered, at most 400
 # characters (as the bar prints its holder). For messages only: what is compared,
@@ -523,6 +535,24 @@ _queue_on_signal() {
   _queue_unlock
 }
 
+# _queue_unless_signaled <cmd> [<arg>...] — run <cmd>, which writes beside or into the
+# state file, only if this run has not been told to stop: the handler has let go of the
+# writer lock by then, and the write would go over the next runner's. Returns 128+n,
+# with nothing written, if it has.
+# In a subshell, because bash runs a handler between two commands but not while it waits
+# for one: a signal is either noted before the fork, and seen here, or handled after the
+# write, and the lock is held throughout. So <cmd> cannot set a variable of the run's.
+# fd 9 is closed for it: whatever it starts must not keep the host lock.
+# Used at the writes AB#957 added, or put a wait or another step in front of.
+# DEFERRED: AB#1144 — the other writes of a run that was told to stop.
+_queue_unless_signaled() {
+  (
+    [ "$_QUEUE_SIGNALED" -eq 0 ] || exit "$_QUEUE_SIGNALED"
+    exec 9<&-
+    "$@"
+  )
+}
+
 # _queue_lock [once] — take the writer lock, waiting for it (FORGE_QUEUE_LOCK_TRIES).
 # With "once": try a single time, and return 75 without a word when it is taken.
 #
@@ -574,10 +604,11 @@ _queue_lock() {
 
 # _queue_lock_holder <lock> — the lock's owner record, to be printed. Another
 # process wrote it: only a regular file is read, only its first 1024 bytes, and
-# filtered (_queue_shown).
+# filtered (_queue_shown). `tr` goes by bytes: in a UTF-8 locale the BSD one stops at a
+# byte that is not UTF-8, and the rest of the record would be lost.
 _queue_lock_holder() {
   if [ -L "$1/owner" ] || [ ! -f "$1/owner" ]; then return 0; fi
-  _queue_shown "$(head -c 1024 "$1/owner" 2>/dev/null | tr -d '\000')"
+  _queue_shown "$(head -c 1024 "$1/owner" 2>/dev/null | LC_ALL=C tr -d '\000')"
 }
 
 # _queue_lock_taken_over <lock> — true when the lock's owner record names another
@@ -751,6 +782,13 @@ _queue_resolve_mode() {
     echo "harness-batched|the platform declares no native merge queue; the harness batches and gates the unit itself"
   fi
   return 0
+}
+
+# _queue_settings_batch — true when this run's own settings let it batch, whatever the
+# queue's state and the platform say. Those are the two answers above that come from
+# settings, so it holds for as long as the process lives.
+_queue_settings_batch() {
+  [ "${FORGE_QUEUE_BATCHING:-auto}" != "off" ] && [ "${_QUEUE_CONTAINMENT:-}" != "none" ]
 }
 
 _queue_set_mode() {
@@ -1633,8 +1671,10 @@ _queue_host_wait_unlocked() {
     _queue_announce "the mandatory gate could not be resolved again after the wait for the host-wide bar lock"
     return 130
   fi
-  # fd 9 closed: whatever the forge port starts must not keep the host lock.
-  if ! ( exec 9<&-; _queue_set_mode ) >/dev/null; then
+  rc=0
+  _queue_unless_signaled _queue_set_mode >/dev/null || rc=$?
+  [ "$_QUEUE_SIGNALED" -eq 0 ] || return "$_QUEUE_SIGNALED"
+  if [ "$rc" -ne 0 ]; then
     _queue_announce "the queue mode could not be negotiated again after the wait for the host-wide bar lock"
     return 130
   fi
@@ -1679,20 +1719,26 @@ _queue_gate_reread() {
 # A run that waits for the host lock holds no lock of this queue and has marked no
 # entry, so the state file cannot show it; and what a run wrote there before it was
 # killed would stay. So each waiting run has a file of its OWN beside the state file,
-# <state>.waiting.<random>, with its mode as recorded when the wait began, its unit and
-# its pid, and holds a kernel lock (flock) on it, on fd 8, for as long as it waits.
+# <state>.waiting.<random>, with its mode as recorded when the wait began, whether its
+# own settings let it batch, its unit and its pid, and holds a kernel lock (flock) on
+# it, on fd 8, for as long as it waits.
 # `status` believes only a file whose lock is held. The kernel drops that lock with the
 # process, however it ends, so a killed run is not shown as waiting (a poll later at
 # most: its helper goes then). Two waiting runs are two files.
+#
+# Each file is judged on its own: one that is locked but holds no such record is left
+# out, with a warning, and hides nobody else. Whether a well-formed record is TRUE
+# cannot be told: any process of this user can make such a file, and is then shown as a
+# waiting run.
 #
 # Display only: nothing decides anything from it, and a mark that cannot be made is a
 # warning. A queue.sh from before this neither makes nor reads such files.
 _QUEUE_WAIT_FILE=""   # this run's own, while it waits
 # argv: hold | live | sweep, then the files. hold: lock fd 8 (a reader may have it for
-# an instant). live: print, as a JSON list, the content of the files that are locked.
-# sweep: remove the others.
+# an instant). live: print the records in the files that are locked, and how many files
+# hold none, or cannot be opened. sweep: remove the files that are not locked.
 _QUEUE_WAIT_PY='
-import errno, fcntl, json, os, stat, sys, time
+import errno, fcntl, json, os, re, stat, sys, time
 
 BUSY = (errno.EWOULDBLOCK, errno.EAGAIN)
 
@@ -1707,14 +1753,38 @@ def hold():
         time.sleep(0.05)
     return 1
 
+def text(v):
+    if not isinstance(v, str):
+        raise ValueError
+    return v.encode("utf-8", "replace").decode("utf-8")  # no lone surrogates
+
+def record(data):
+    # Only the known fields, each of its own kind: whatever reads the list can then
+    # read all of it.
+    m = json.loads(data.decode("utf-8", "replace"))
+    pid, since, mode, batches = m["pid"], text(m["since"]), m["mode"], m["batches"]
+    if type(pid) is not int or not 0 < pid < 2 ** 31:
+        raise ValueError
+    if not re.match(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z\Z", since):
+        raise ValueError
+    if type(batches) is not bool or type(m["unit"]) is not list:
+        raise ValueError
+    if mode != "serialized" and not (batches and mode in ("native-batched", "harness-batched")):
+        raise ValueError
+    return {"pid": pid, "since": since, "mode": mode, "batches": batches,
+            "mode_reason": text(m["mode_reason"]), "unit": [text(i) for i in m["unit"]]}
+
 def main(op, paths):
     if op == "hold":
         return hold()
-    live = []
+    live, unreadable = [], 0
     for path in paths:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
+        except OSError as e:
+            # Gone by now, or a link, which no run makes: not a waiting run.
+            if e.errno not in (errno.ENOENT, errno.ELOOP):
+                unreadable += 1
             continue
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -1726,15 +1796,13 @@ def main(op, paths):
                 continue
             except OSError as e:
                 if e.errno not in BUSY:
-                    continue
-            mark = json.loads(os.read(fd, 65536).decode("utf-8", "replace"))
-            if isinstance(mark, dict):
-                live.append(mark)
-        except (OSError, ValueError, RecursionError):
-            pass
+                    raise
+            live.append(record(os.read(fd, 65536)))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            unreadable += 1
         finally:
             os.close(fd)
-    print(json.dumps(live))
+    print(json.dumps({"live": live, "unreadable": unreadable}))
     return 0
 
 sys.exit(main(sys.argv[1], sys.argv[2:]))
@@ -1754,11 +1822,13 @@ _queue_wait_files() {
 # _queue_wait_mark <id>... — make this run's file. Call it with W held: the mode in the
 # state file is this run's own then, and nobody else sweeps or makes one meanwhile.
 _queue_wait_mark() {
-  local py f
+  local py f batches=false
   py="$(_vbar_python)" || return 0
   if _queue_wait_files; then
-    "$py" -I -c "$_QUEUE_WAIT_PY" sweep "${_QUEUE_WAIT_FILES[@]}" >/dev/null 2>&1 || true
+    _queue_unless_signaled "$py" -I -c "$_QUEUE_WAIT_PY" sweep "${_QUEUE_WAIT_FILES[@]}" \
+      >/dev/null 2>&1 || true
   fi
+  if _queue_settings_batch; then batches=true; fi
   if { : >&8; } 2>/dev/null; then
     _queue_announce "WARNING: fd 8 is in use in this process — \`status\` will not show that this run is waiting"
     return 0
@@ -1766,8 +1836,9 @@ _queue_wait_mark() {
   if f="$(mktemp "$(_queue_state_path).waiting.XXXXXX")"; then
     _QUEUE_WAIT_FILE="$f"
     if _queue_jq -c --argjson pid "$$" --arg since "$(_queue_now)" --arg unit "$*" \
+         --argjson batches "$batches" \
          '{pid:$pid, since:$since, mode:.mode, mode_reason:.mode_reason,
-           unit:($unit | split(" "))}' >"$f" \
+           batches:$batches, unit:($unit | split(" "))}' >"$f" \
        && { exec 8<"$f"; } 2>/dev/null \
        && "$py" -I -c "$_QUEUE_WAIT_PY" hold; then
       return 0
@@ -1785,24 +1856,56 @@ _queue_wait_unmark() {
   exec 8<&-
 }
 
-# _queue_waiting — the runs waiting now, as a JSON list, the longest waiting first. The
-# files are another process's: whatever is not such a record is left out.
+# _queue_waiting — the runs waiting now, as a JSON list, the longest waiting first, each
+# as it recorded itself. Files that may be a waiting run's and cannot be read are
+# reported on stderr.
 _queue_waiting() {
-  local py
+  local py found unreadable
   if ! _queue_wait_files; then echo '[]'; return 0; fi
   if ! py="$(command -v python3)"; then
     _queue_announce "WARNING: there may be a run waiting for the host-wide bar lock, and without python3 that cannot be checked"
     echo '[]'
     return 0
   fi
-  "$py" -I -c "$_QUEUE_WAIT_PY" live "${_QUEUE_WAIT_FILES[@]}" 2>/dev/null \
-    | jq -c "${_QUEUE_JQ_SHOWN}"'
-        def text: if type == "string" then shown | .[0:400] else "" end;
-        [ .[] | select((.pid | type) == "number" and (.unit | type) == "array")
-          | { pid, since: (.since | text), mode: (.mode | text),
-              mode_reason: (.mode_reason | text), unit: [.unit[] | text] }
-          | select(.mode == ("native-batched", "harness-batched", "serialized")) ]
-        | sort_by(.since)' 2>/dev/null || echo '[]'
+  if ! found="$("$py" -I -c "$_QUEUE_WAIT_PY" live "${_QUEUE_WAIT_FILES[@]}" 2>/dev/null)" \
+     || ! unreadable="$(jq -r '.unreadable' <<<"$found" 2>/dev/null)" \
+     || ! found="$(jq -c "${_QUEUE_JQ_SHOWN}"'
+            def text: shown | .[0:400];
+            [.live[] | .mode_reason |= text | .unit |= map(text)]
+            | sort_by(.since)' <<<"$found" 2>/dev/null)"; then
+    _queue_announce "WARNING: there may be a run waiting for the host-wide bar lock, and checking for it failed"
+    echo '[]'
+    return 0
+  fi
+  if [ "$unreadable" != "0" ]; then
+    _queue_announce "WARNING: ${unreadable} waiting file(s) could not be read ($(_queue_state_path).waiting.*): locked but without a valid record, or not to be opened. A run may be waiting that is not shown"
+  fi
+  printf '%s\n' "$found"
+}
+
+# _queue_waiting_now <list> — that list, with each run's mode as it is in effect NOW.
+# The mode a run recorded is out of date once what it follows from has changed:
+#   - its own settings cannot change. Told not to batch, it stays serialized;
+#   - the queue's `batching` can: another runner degrades the queue, or somebody resets
+#     it by hand. A run that would batch is then in the mode negotiated afresh -- for
+#     settings that let it batch, not for the reader's own;
+#   - the platform's capabilities can too, and that is NOT looked for. A run asks the
+#     platform again at the end of its wait; until then its earlier answer is the one
+#     it goes by.
+_queue_waiting_now() {
+  local batching answer="" outdated='
+    def outdated: .batches and ($batching == "unsafe" or .mode == "serialized");'
+  batching="$(_queue_jq -r '.batching')"
+  if jq -e --arg batching "$batching" "${outdated} any(.[]; outdated)" <<<"$1" >/dev/null; then
+    local FORGE_QUEUE_BATCHING=auto _QUEUE_CONTAINMENT=throwaway-home
+    if ! answer="$(_queue_resolve_mode)"; then
+      answer=""
+      _queue_announce "WARNING: the mode a waiting run is in could not be negotiated afresh, so the one it recorded when it began to wait is shown"
+    fi
+  fi
+  jq -c --arg batching "$batching" --arg m "${answer%%|*}" --arg r "${answer#*|}" \
+    "${outdated}"' map((if $m != "" and outdated then .mode = $m | .mode_reason = $r else . end)
+                       | del(.batches))' <<<"$1"
 }
 
 # _queue_gate_set <purpose> <base> <id>... — build the prospective merged result
@@ -1875,7 +1978,7 @@ _queue_gate_set() {
 # when no writer lock was taken at all (a direct call). A gate subshell whose
 # integrate died, or whose lock was released or taken over, must not write the
 # ledger: that write would race the runner that holds the lock now (AB#883 C15).
-# DEFERRED: AB#958 — passes vacuously once an INT/TERM trap has emptied _QUEUE_LOCK_DIR, and depends on the best-effort owner write.
+# DEFERRED: AB#1144 — passes vacuously once an INT/TERM trap has emptied _QUEUE_LOCK_DIR, and depends on the best-effort owner write.
 _queue_writer_lock_ours() {
   local line=""
   [ -n "${_QUEUE_LOCK_DIR:-}" ] || return 0
@@ -2114,11 +2217,11 @@ _queue_stop_config_error() {
 # it. (A unit is marked integrating only AFTER the wait for the host lock, so one
 # interrupted there is still queued with nothing written.) The summary is flagged
 # `interrupted: true`; the caller returns <code>.
-# DEFERRED: AB#958 — decide "not tested" from the queue's own observation, not a gate-reachable exit status (a red gate can re-queue itself).
+# DEFERRED: AB#1144 — decide "not tested" from the queue's own observation, not a gate-reachable exit status (a red gate can re-queue itself).
 _queue_stop_interrupted() {
   local code="$1" mode="$2" landed="$3" dry="$4" ej="$5"; shift 5
   if [ -n "${_QUEUE_LOCK_DIR:-}" ] && _queue_writer_lock_ours; then
-    _queue_mark queued "$@" || true
+    _queue_unless_signaled _queue_mark queued "$@" || true
   else
     # Not ours (any more): never remove another runner's lock on the way out.
     _QUEUE_LOCK_DIR=""
@@ -2271,6 +2374,9 @@ _queue_regate() {
   # machine-readable answer and nothing else may land in it.
   _queue_gate_set attribution "$base" "$@" >/dev/null || rc=$?
   _queue_host_unlock
+  # Told to stop during that gate: the writer lock is gone, so nothing is concluded
+  # from the verdict, neither an ejection nor a degradation.
+  [ "$_QUEUE_SIGNALED" -eq 0 ] || return "$_QUEUE_SIGNALED"
   return "$rc"
 }
 
@@ -2370,8 +2476,10 @@ _queue_attribute() {
     fi
   fi
 
-  _queue_degrade "the failing batch could not be attributed to one change — every narrowed subset passed on its own, so the failure is an interaction between changes"
-  return 0
+  rc=0
+  _queue_unless_signaled _queue_degrade "the failing batch could not be attributed to one change — every narrowed subset passed on its own, so the failure is an interaction between changes" || rc=$?
+  if [ "$rc" -ge 128 ]; then _QUEUE_GATE_INTERRUPTED="$rc"; return 0; fi
+  return "$rc"
 }
 
 # -----------------------------------------------------------------------------
@@ -2598,9 +2706,13 @@ status() {
   # over, reporting the recorded value would answer a question about the past
   # with the confidence of the present, so the mode is resolved fresh.
   # A run WAITING for the host-wide bar lock is in flight too, in the mode it recorded
-  # when it began to wait (_queue_wait_mark). With several of them each has its own,
-  # in `waiting`, and `mode` is that of the one waiting longest.
+  # when it began to wait, unless that is out of date by now (_queue_waiting_now). With
+  # several of them each has its own, in `waiting`, and `mode` is that of the one
+  # waiting longest.
   waiting="$(_queue_waiting)"
+  if [ "$waiting" != "[]" ]; then
+    waiting="$(_queue_waiting_now "$waiting")" || return 1
+  fi
   in_flight="$(_queue_jq -r '[.entries[] | select(.state == "integrating")] | length')"
   if [ "$in_flight" != "0" ]; then
     mode="$(_queue_jq -r '.mode')"
@@ -2616,7 +2728,8 @@ status() {
     mode="${answer%%|*}"
     reason="${answer#*|}"
   fi
-  _queue_jq --arg m "$mode" --arg r "$reason" --argjson waiting "$waiting" \
+  # The list as a file: a crafted one can be longer than an argument may be.
+  _queue_jq --arg m "$mode" --arg r "$reason" --slurpfile waiting <(printf '%s' "$waiting") \
     "${_QUEUE_JQ_SHOWN}"'
      {mode: $m,
       mode_reason: $r,
@@ -2624,9 +2737,9 @@ status() {
       batching_reason: .batching_reason,
       depth: (.entries | length),
       entries: [.entries | to_entries[] | {position: (.key + 1)} + (.value | {id, work_item, target_branch, state})],
-      waiting: $waiting,
+      waiting: $waiting[0],
       gate_executions: (.gate_runs | length)}
-     | (.. | strings) |= quiet'
+     | quiet_all'
 }
 
 # mode — the negotiated mode, on stdout; the reason on stderr.
@@ -2643,7 +2756,7 @@ mode() {
 # queue, and what integration rejected (and why).
 outcomes() {
   _queue_init || return 1
-  _queue_jq "${_QUEUE_JQ_SHOWN}"' .outcomes | (.. | strings) |= quiet'
+  _queue_jq "${_QUEUE_JQ_SHOWN}"' .outcomes | quiet_all'
 }
 
 # integrate — drain the queue.
@@ -2688,7 +2801,13 @@ integrate() {
     _queue_announce "the forge adapter is in no-write mode — the mandatory gates will run, and NOTHING will be landed"
   fi
 
-  mode="$(_queue_set_mode)" || { _queue_unlock; return 1; }
+  mode="$(_queue_unless_signaled _queue_set_mode)" || {
+    rc=$?
+    _queue_unlock
+    if [ "$rc" -lt 128 ]; then return 1; fi
+    _queue_announce "interrupted (exit ${rc}) before a change was selected — nothing was tested. Re-run integrate."
+    return "$rc"
+  }
 
   while :; do
     rounds=$((rounds + 1))
@@ -2747,7 +2866,15 @@ integrate() {
       continue
     fi
 
-    _queue_mark integrating "${unit[@]}"
+    rc=0
+    _queue_unless_signaled _queue_mark integrating "${unit[@]}" || rc=$?
+    if [ "$rc" -ge 128 ]; then
+      _queue_stop_interrupted "$rc" "$mode" "$landed" "$dry_run" "$_QUEUE_EJECTED" "${unit[@]}"
+      return "$rc"
+    elif [ "$rc" -ne 0 ]; then
+      _queue_unlock
+      return "$rc"
+    fi
 
     # The gated tip comes OUT of the gate run. Taking a separate reading before
     # it and comparing against that compared the wrong operand: the base can
