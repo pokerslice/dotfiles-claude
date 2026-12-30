@@ -370,7 +370,6 @@ call_at() {
   [ "$RAW_STATUS" -eq 0 ]
   says '.rows[0] | [.turns, .peak_context, .compactions, .model]' '[2,105,1,"fake-model-a, fake-model-b"]'
   says '.rows[0] | [.first, .last]' '["2000-01-01T00:00:10.000Z","2000-01-01T00:00:25.500Z"]'
-  says '.rows[0].gaps' '[]'
 }
 
 @test "token-ledger: a row that cannot know its figures has null turns, peak, model and times too, with the reason" {
@@ -736,4 +735,314 @@ DESCRIPTIONS
   # one record spelled two ways is still one record
   raw_ledger --session "-fake dir/-s.jsonl" --session "$dir/-s.jsonl"
   [ "$RAW_STATUS" -eq 64 ]
+}
+
+# --- fix round 2: each fails on 2a3a895 for the reason its name gives ---------
+
+# compacted <file> <time>
+compacted() {
+  jq -nc --arg t "$2" '{type: "system", subtype: "compact_boundary", timestamp: $t}' >>"$1"
+}
+
+# meta <agent id> <json> — the agent's meta.json
+meta() { jq -c . <<<"$2" >"${SUBS}/agent-$1.meta.json"; }
+
+# launch <file> <time> <n> <agent id | ""> <description> — call_at, in any record
+launch() { SESSION="$1" call_at "$2" "$3" "$4" "$5"; }
+
+T0=2000-01-01T00
+
+@test "token-ledger: a compacted row keeps its figures and says in gaps that they are lower bounds" {
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 10 0 0 1)"
+  compacted "$SESSION" "$T0:00:02.000Z"
+  call_at "$T0:00:03.000Z" 1 afake001 "AB#101 round-1 implementer"
+  reply_at "${SUBS}/agent-afake001.jsonl" msg_a "$T0:00:04.000Z" "$(usage 5 0 0 1)"
+  compacted "${SUBS}/agent-afake001.jsonl" "$T0:00:05.000Z"
+  compacted "${SUBS}/agent-afake001.jsonl" "$T0:00:06.000Z"
+  raw_ledger --session "$SESSION"
+  says '[.rows[] | [.input_tokens, .compactions, (.gaps | length)]]' '[[10,1,1],[5,2,1]]' || return 1
+  says '[.rows[].gaps[0] | test("compacted [12] time.*summary call.*lower bounds")]' '[true,true]' || return 1
+  # and under a window only a compaction inside it counts against the orchestrator
+  raw_ledger --session "$SESSION" --to "$T0:00:01Z"
+  says '.rows[0] | [.compactions, .gaps]' '[0,[]]' || return 1
+}
+
+@test "token-ledger: the JSON itself says whether it is complete" {
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 10 0 0 1)"
+  raw_ledger --quiet --session "$SESSION"
+  says '.complete' true || return 1
+  cp "$SESSION" "${BATS_TEST_TMPDIR}/whole"
+
+  # a compacted row, a row of gaps, one figure lacking, and a file not read
+  compacted "$SESSION" "$T0:00:02.000Z"
+  raw_ledger --quiet --session "$SESSION"
+  says '.complete' false || return 1
+  cp "${BATS_TEST_TMPDIR}/whole" "$SESSION"
+  call_at "$T0:00:03.000Z" 1 afake001 "AB#101 round-1 implementer"
+  raw_ledger --quiet --session "$SESSION"
+  says '.complete' false || return 1
+  cp "${BATS_TEST_TMPDIR}/whole" "$SESSION"
+  reply_at "$SESSION" msg_2 "$T0:00:04.000Z" '{"input_tokens":1}'
+  raw_ledger --quiet --session "$SESSION"
+  says '.complete' false || return 1
+  cp "${BATS_TEST_TMPDIR}/whole" "$SESSION"
+  : >"${SUBS}/agent-not an id.jsonl"
+  raw_ledger --quiet --session "$SESSION"
+  says '[.complete, .skipped_files]' '[false,1]' || return 1
+}
+
+# with_jq_shim <body> <argument>... — raw_ledger with a jq in front of the real
+# one: <body> runs first, with the script's jq arguments in "$@"
+with_jq_shim() {
+  local real
+  real="$(type -P jq)"
+  mkdir -p "${BATS_TEST_TMPDIR}/bin"
+  printf '#!/bin/bash\n%s\nexec "%s" "$@"\n' "$1" "$real" >"${BATS_TEST_TMPDIR}/bin/jq"
+  chmod +x "${BATS_TEST_TMPDIR}/bin/jq"
+  shift
+  PATH="${BATS_TEST_TMPDIR}/bin:$PATH" raw_ledger "$@" >/dev/null
+  echo "exit $RAW_STATUS; $(wc -c <<<"$RAW") bytes; stderr: $RAW_ERR"
+}
+
+@test "token-ledger: no jq reads a temporary file, also not for a large ledger" {
+  # larger than a pipe holds: a here-string this long is a file in every bash
+  jq -nc '{type: "assistant", timestamp: "2000-01-01T00:00:01.000Z",
+    message: {id: "msg_1", model: "fake-model", usage: {}, content: [range(4) as $i
+      | {type: "tool_use", id: "toolu_\($i)", name: "Agent", input: {description: ("x" * 60000)}}]}}' >>"$SESSION"
+  # a temporary file that is already unlinked is a regular file with no link left
+  # shellcheck disable=SC2016 # the shim expands it
+  with_jq_shim 'perl -e "@s = stat(STDIN); exit !(-f _ && \$s[3] == 0)" && echo unlinked >>"'"${BATS_TEST_TMPDIR}"'/seen"
+echo run >>"'"${BATS_TEST_TMPDIR}"'/runs"' --session "$SESSION"
+  [ "$RAW_STATUS" -eq 0 ] || return 1
+  [ "${#RAW}" -gt 200000 ] || return 1
+  [ -s "${BATS_TEST_TMPDIR}/runs" ] || return 1
+  [ ! -e "${BATS_TEST_TMPDIR}/seen" ] || { echo "a jq read an unlinked file"; return 1; }
+}
+
+@test "token-ledger: a summary that fails leaves the ledger and exit 0" {
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 10 0 0 1)"
+  # the summary is the one jq that prints raw text
+  # shellcheck disable=SC2016 # the shim expands it
+  with_jq_shim '[ "$1" != -r ] || { echo "fake failure" >&2; exit 5; }' --session "$SESSION"
+  [[ "$RAW_ERR" == *"fake failure"* ]] || return 1
+  [ "$RAW_STATUS" -eq 0 ] || return 1
+  says '.rows[0].input_tokens' 10 || return 1
+}
+
+@test "token-ledger: a session folder that cannot be read or searched is no ledger" {
+  [ "$(id -u)" -ne 0 ] || skip "root enters any folder"
+  local mode
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 1 2 3 4)"
+  reply_at "${SUBS}/agent-afake001.jsonl" msg_a "$T0:00:02.000Z" "$(usage 5 0 0 0)"
+  for mode in 000 400 100; do
+    chmod "$mode" "${SESSION%.jsonl}"
+    raw_ledger --session "$SESSION"
+    chmod 700 "${SESSION%.jsonl}"
+    [ "$RAW_STATUS" -eq 65 ] || { echo "mode $mode"; return 1; }
+    [ -z "$RAW" ] || return 1
+  done
+}
+
+@test "token-ledger: of two calls that name one agent, the earliest is its launch" {
+  # the later call comes first in the record and has the id that sorts first
+  call_at "$T0:50:00.000Z" 1 afake001 "AB#102 round-2 implementer"
+  call_at "$T0:10:00.000Z" 2 afake001 "AB#101 round-1 implementer"
+  reply_at "${SUBS}/agent-afake001.jsonl" msg_a "$T0:10:01.000Z" "$(usage 5 0 0 0)"
+  raw_ledger --session "$SESSION" --to "$T0:30:00Z"
+  says '[.rows[1:][] | [.item, .round, .input_tokens]]' '[["AB#101",1,5]]' || return 1
+  # a call without a time does not go before one that has it
+  call_at null 0 afake001 "AB#103 round-3 implementer"
+  raw_ledger --session "$SESSION"
+  says '[.rows[1:][].item]' '["AB#101"]' || return 1
+}
+
+@test "token-ledger: an agent named by the session and by another agent belongs to the session's call" {
+  # the other agent's call is the earlier one
+  call_at "$T0:10:00.000Z" 1 afake001 "AB#101 round-1 implementer"
+  launch "${SUBS}/agent-afake001.jsonl" "$T0:11:00.000Z" 2 afake002 "AB#109 round-9 implementer"
+  call_at "$T0:20:00.000Z" 3 afake002 "AB#102 round-1 implementer"
+  reply_at "${SUBS}/agent-afake002.jsonl" msg_b "$T0:20:01.000Z" "$(usage 5 0 0 0)"
+  raw_ledger --session "$SESSION"
+  says '[.rows[1:][] | [.agent_id, .item, .started_by]]' \
+    '[["afake001","AB#101","orchestrator"],["afake002","AB#102","orchestrator"]]' || return 1
+}
+
+@test "token-ledger: a fork's copy of the call that started it is not its launch" {
+  # zfake forks afake, whose name sorts first and whose record opens with a copy
+  call_at "$T0:10:00.000Z" 1 zfake "AB#101 round-1 implementer"
+  launch "${SUBS}/agent-zfake.jsonl" "$T0:50:00.000Z" 2 afake "fake fork"
+  cp "${SUBS}/agent-zfake.jsonl" "${SUBS}/agent-afake.jsonl"
+  reply_at "${SUBS}/agent-afake.jsonl" msg_a "$T0:50:01.000Z" "$(usage 70 0 0 0)"
+  meta zfake '{"spawnDepth":1}'
+  meta afake '{"parentAgentId":"zfake","spawnDepth":2,"toolUseId":"toolu_fake_2"}'
+  raw_ledger --session "$SESSION" --to "$T0:30:00Z"
+  says '[.rows[1:][] | [.agent_id, .started_by, .input_tokens]]' \
+    '[["zfake","orchestrator",0],["afake","zfake",70]]' || return 1
+  says .outside_window 0 || return 1
+
+  # nor when the copy is the only call left: its meta.json says who started it
+  rm "${SUBS}/agent-zfake.jsonl"
+  raw_ledger --session "$SESSION"
+  says '[.rows[1:][] | [.agent_id, .started_by]]' '[["zfake","orchestrator"],["afake","zfake"]]' || return 1
+}
+
+@test "token-ledger: an agent started by a dispatched agent is booked on that agent's item, whatever it is called" {
+  call_at "$T0:10:00.000Z" 1 afake001 "AB#101 round-2 implementer"
+  launch "${SUBS}/agent-afake001.jsonl" "$T0:11:00.000Z" 2 afake002 "AB#999 round-1 implementer"
+  launch "${SUBS}/agent-afake002.jsonl" "$T0:12:00.000Z" 3 afake003 "fake helper"
+  # one that started no agent
+  launch "${SUBS}/agent-afake002.jsonl" "$T0:13:00.000Z" 4 "" "AB#998 round-1 implementer"
+  # under a launcher that names no item, and under one that is not known
+  call_at "$T0:20:00.000Z" 5 afake005 "fake task"
+  launch "${SUBS}/agent-afake005.jsonl" "$T0:21:00.000Z" 6 afake006 "AB#997 round-1 implementer"
+  reply_at "${SUBS}/agent-afake007.jsonl" msg_7 "$T0:30:00.000Z" "$(usage 7 0 0 0)"
+  meta afake007 '{"description":"AB#996 round-1 implementer","parentAgentId":"afake099","spawnDepth":2}'
+  raw_ledger --session "$SESSION"
+  says '[.rows[1:][] | [.agent_id, .item, .round]]' \
+    '[["afake001","AB#101",2],["afake002","AB#101",2],["afake003","AB#101",2],[null,"AB#101",2],["afake005","unattributed",null],["afake006","unattributed",null],["afake007","unattributed",null]]' || return 1
+  # what it was called is still there to read
+  says '.rows[2].description' '"AB#999 round-1 implementer"' || return 1
+}
+
+@test "token-ledger: a result whose agent id is no agent id names no agent" {
+  local id
+  for id in '""' '"a b"' '"a/b"' '"afake\n"' "\"$(printf 'a%.0s' {1..129})\"" 7; do
+    : >"$SESSION"
+    reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 1000 0 0 0)"
+    call_at "$T0:00:02.000Z" 1 PLACE "AB#101 round-1 implementer"
+    jq -c --argjson id "$id" 'if .toolUseResult then .toolUseResult.agentId = $id else . end' "$SESSION" >"${SESSION}.new"
+    mv "${SESSION}.new" "$SESSION"
+    raw_ledger --session "$SESSION"
+    says '[.rows[] | [.role, .agent_id, .input_tokens, .evidence == null]]' \
+      '[["orchestrator",null,1000,false],["dispatch",null,null,true]]' || { echo "id $id"; return 1; }
+    says '.rows[1].gaps[0] | test("names no agent")' true || return 1
+  done
+  # nor does a meta.json name a parent by it
+  reply_at "${SUBS}/agent-afake002.jsonl" msg_b "$T0:00:03.000Z" "$(usage 5 0 0 0)"
+  meta afake002 '{"parentAgentId":"","spawnDepth":2}'
+  raw_ledger --session "$SESSION"
+  says '[.rows[] | select(.agent_id == "afake002") | .started_by]' '[null]' || return 1
+}
+
+@test "token-ledger: unreadable lines make one fact per record, not one per line" {
+  jq -nr 'range(3000) | "junk"' >"$SESSION"
+  # the jq that joins the facts is the one called with -na: keep what it reads
+  # shellcheck disable=SC2016 # the shim expands it
+  with_jq_shim '[ "$1" != -na ] || { exec 3<&0; tee "'"${BATS_TEST_TMPDIR}"'/facts" <&3 | "'"$(type -P jq)"'" "$@"; exit; }' \
+    --session "$SESSION"
+  says '.rows[0] | [.input_tokens, .gaps]' '[null,["3000 line(s) of the record cannot be read"]]' || return 1
+  [ "$(wc -l <"${BATS_TEST_TMPDIR}/facts")" -eq 2 ] || return 1
+}
+
+@test "token-ledger: time grows with the number of responses, not with its square" {
+  local n small large
+  # processor time, so that a busy machine does not decide: five times the
+  # responses took 13 times as long when it was quadratic, now about five
+  for n in 8000 40000; do
+    jq -nc --argjson n "$n" '($n | range(.)) | {type: "assistant", timestamp: "2000-01-01T00:00:01.000Z",
+      message: {id: "msg_\(.)", model: "fake-model", content: [], usage: {input_tokens: 1,
+        cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0}}}' >"$SESSION"
+    TIMEFORMAT=%U
+    { time raw_ledger --session "$SESSION" >/dev/null 2>&1; } 2>"${BATS_TEST_TMPDIR}/time.$n"
+    says '.rows[0].input_tokens' "$n" || return 1
+  done
+  small="$(tr -d '.,\n' <"${BATS_TEST_TMPDIR}/time.8000")"
+  large="$(tr -d '.,\n' <"${BATS_TEST_TMPDIR}/time.40000")"
+  echo "user time: $small ms for 8000 responses, $large ms for 40000"
+  [ "$((10#$large))" -lt "$((10#$small * 9))" ] || return 1
+}
+
+@test "token-ledger: a dispatch copied into the record of a second session is listed once, where the agent's record is" {
+  local second="${SESSION%/*}/11111111-fake-session.jsonl" order
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 1 0 0 0)"
+  compacted "$SESSION" "$T0:00:02.000Z"
+  call_at "$T0:00:03.000Z" 1 afake001 "AB#101 round-1 implementer"
+  call_at "$T0:00:04.000Z" 2 afake002 "AB#102 round-1 implementer"
+  call_at "$T0:00:05.000Z" 3 "" "AB#103 round-1 implementer"
+  reply_at "${SUBS}/agent-afake001.jsonl" msg_a "$T0:00:06.000Z" "$(usage 5 0 0 0)"
+  launch "${SUBS}/agent-afake001.jsonl" "$T0:00:07.000Z" 4 afake004 "fake nested"
+  reply_at "${SUBS}/agent-afake004.jsonl" msg_d "$T0:00:08.000Z" "$(usage 6 0 0 0)"
+  cp "$SESSION" "$second"
+  reply_at "$second" msg_2 "$T0:10:00.000Z" "$(usage 20 0 0 0)"
+  # afake002 has no record in either session: one row of gaps
+  for order in "$SESSION $second" "$second $SESSION"; do
+    raw_ledger --session "${order% *}" --session "${order#* }"
+    says '[.rows[2:][] | [.agent_id, .item, .input_tokens]]' \
+      '[["afake001","AB#101",5],["afake004","AB#101",6],["afake002","AB#102",null],[null,"AB#103",null]]' || return 1
+    says '[.rows[2, 3].session] | unique' '["00000000-fake-session"]' || return 1
+    # the copied compaction is not a second one
+    says '[.rows[:2][].compactions] | add' 1 || return 1
+  done
+
+  # copied with its records: once, with the first session
+  cp -R "${SESSION%.jsonl}" "${second%.jsonl}"
+  raw_ledger --session "$SESSION" --session "$second"
+  says '[.rows[2:][] | [.agent_id, .input_tokens]]' '[["afake001",5],["afake004",6],["afake002",null],[null,null]]' || return 1
+  # continued there: what each record alone holds is in a row of its own
+  reply_at "${second%.jsonl}/subagents/agent-afake001.jsonl" msg_e "$T0:20:00.000Z" "$(usage 50 0 0 0)"
+  raw_ledger --session "$SESSION" --session "$second"
+  says '[.rows[] | select(.agent_id == "afake001") | [.item, .input_tokens]]' '[["AB#101",5],["AB#101",50]]' || return 1
+}
+
+@test "token-ledger: a nested call that names no agent is in the window when its launcher is" {
+  call_at "$T0:10:00.000Z" 1 afake001 "AB#101 round-1 implementer"
+  call_at "$T0:40:00.000Z" 2 afake002 "AB#102 round-1 implementer"
+  # refused after --to and after the launch of the other agent
+  launch "${SUBS}/agent-afake001.jsonl" "$T0:50:00.000Z" 3 "" "fake refused"
+  reply_at "${SUBS}/agent-afake002.jsonl" msg_b "$T0:41:00.000Z" "$(usage 5 0 0 0)"
+  raw_ledger --session "$SESSION" --to "$T0:30:00Z"
+  says '[.rows[1:][] | [.agent_id, .description, .started_by]]' \
+    '[["afake001","AB#101 round-1 implementer","orchestrator"],[null,"fake refused","afake001"]]' || return 1
+  says .outside_window 1 || return 1
+  # and out of it when its launcher is out
+  raw_ledger --session "$SESSION" --from "$T0:30:00Z"
+  says '[.rows[1:][].agent_id]' '["afake002"]' || return 1
+  says .outside_window 2 || return 1
+}
+
+@test "token-ledger: half an emoji costs no line, and an escaped backslash or a whole emoji stays as it is" {
+  local d want
+  # as text, for jq itself writes no half: high alone, before a letter, before a
+  # second high, at the end; an escaped backslash; a whole emoji; one after a
+  # backslash; a low alone
+  d='a\ud83d b\uD83Dc \ud83d\ud83d\ude00 \\ud83d \ud83d\ude00 \\\ud83d\ude00 \\\ud83d \ude00 \\\\ud83d \ud83d'
+  want='a\ufffd b\ufffdc \ufffd\ud83d\ude00 \\ud83d \ud83d\ude00 \\\ud83d\ude00 \\\ufffd \ufffd \\\\ud83d \ufffd'
+  reply_at "$SESSION" msg_1 "$T0:00:01.000Z" "$(usage 10 0 0 0)"
+  printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$d" >>"$SESSION"
+  call_at "$T0:00:02.000Z" 1 afake001 PLACE
+  sed "s/PLACE/$(sed 's/\\/\\\\/g' <<<"$d")/" "$SESSION" >"${SESSION}.new"
+  mv "${SESSION}.new" "$SESSION"
+  grep -qF "\"description\":\"$d\"" "$SESSION" || return 1
+  raw_ledger --session "$SESSION"
+  says '.rows[0] | [.input_tokens, .gaps]' '[10,[]]' || return 1
+  [ "$(jq -c '.rows[1].description' <<<"$RAW")" = "$(jq -c . <<<"\"$want\"")" ] || return 1
+
+  # so too in the meta.json of an agent no call names
+  printf '{"agentType":"fake-type","description":"AB#102 round-1 implementer \\ud83d","spawnDepth":1}' \
+    >"${SUBS}/agent-afake002.meta.json"
+  reply_at "${SUBS}/agent-afake002.jsonl" msg_b "$T0:00:03.000Z" "$(usage 5 0 0 0)"
+  raw_ledger --session "$SESSION"
+  says '[.rows[] | select(.agent_id == "afake002") | [.item, .agent_type, .gaps]]' '[["AB#102","fake-type",[]]]' || return 1
+
+  # a line that is broken in another way stays unreadable
+  printf '%s\n' '{"type":"user","message":{"content":"a\ud83d' '{"type":"user","message":{"content":"a\ud8zz"}}' >>"$SESSION"
+  raw_ledger --session "$SESSION"
+  says '.rows[0].gaps' '["2 line(s) of the record cannot be read"]' || return 1
+}
+
+@test "token-ledger: a missing session given by a relative path with a leading dash is a row of gaps" {
+  local dir="${BATS_TEST_TMPDIR}/-fake"
+  mkdir "$dir"
+  reply_at "$dir/1.jsonl" msg_1 "$T0:00:01.000Z" "$(usage 10 0 0 0)"
+  raw_ledger --session "-fake/1.jsonl" --session "-gone/2.jsonl"
+  [ "$RAW_STATUS" -eq 0 ] || return 1
+  says '[.rows[] | [.session, .input_tokens, .evidence == null]]' '[["1",10,false],["2",null,true]]' || return 1
+}
+
+@test "dispatch.md names every drain script it runs through the harness checkout" {
+  local doc="${REPO_ROOT}/home/skills/drain/references/dispatch.md"
+  # shellcheck disable=SC2016 # the text searched for
+  [ "$(grep -c '"$HARNESS/scripts/drain/token-ledger.sh"' "$doc")" -eq 1 ] || return 1
+  # shellcheck disable=SC2016
+  [ -z "$(sed 's|"$HARNESS/scripts/drain/[a-z-]*\.sh"||g' "$doc" | grep 'scripts/drain/[a-z-]*\.sh')" ] || return 1
 }

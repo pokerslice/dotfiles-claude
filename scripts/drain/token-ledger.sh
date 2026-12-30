@@ -34,9 +34,11 @@
 #
 # stdout: the ledger, as JSON:
 #   { "window": {"from", "to"},      null = that end is open
+#     "complete": true | false,      see READING IT
 #     "outside_window": n,           agents left out because of the window
-#     "skipped_files": n,            agent-*.jsonl / agent-*.meta.json files with
-#                                    a name that holds no agent id: not read
+#     "skipped_files": n,            not read: agent-*.jsonl / agent-*.meta.json
+#                                    files with a name that holds no agent id,
+#                                    and an agents' folder that is a symlink
 #     "rows": [ {                    orchestrator rows, then agents by launch time
 #       "role":           "orchestrator" | "dispatch" (every agent)
 #       "session", "agent_id", "agent_type", "description"
@@ -52,10 +54,11 @@
 #       "input_tokens", "cache_creation_input_tokens",
 #       "cache_read_input_tokens", "output_tokens"
 #       "peak_context":   the largest cache read + cache write of one response
-#       "compactions":    see WHAT IS NOT IN THE FIGURES
+#       "compactions":    summary calls not in the figures, see GAPS
 #       "first", "last":  times of the first and last response counted
 #       "evidence":       the record the figures came from; null = no record
-#       "gaps":           why a figure is null, in words
+#       "gaps":           what is not known of this row, in words: why a figure
+#                         is null, or too small, or the row uncertain
 #   } ] }
 # stderr: the operator-facing summary (--quiet drops it).
 #
@@ -63,7 +66,19 @@
 #   0   the ledger was read, gaps included
 #   64  usage error
 #   65  no ledger (fail closed), nothing on stdout: jq is missing, none of the
-#       session records can be read, or an agents' folder cannot be listed
+#       session records can be read, or a session's folder or its agents' folder
+#       exists but cannot be read or searched
+#
+# READING IT (the contract for a consumer, such as /retro). `complete` is true
+# when no row has a gap and no file was skipped: the figures may be added up. If
+# it is false, check the rows of a total before adding them:
+#   - a null figure makes the total unknown. Test for it: jq's `add` takes null
+#     for 0, and the sum would read as a smaller cost;
+#   - `compactions` > 0 makes the total a lower bound, "at least n", and so does
+#     `skipped_files` > 0.
+# An item's total is that of the rows with its `item`; an "unattributed" row may
+# hold more of it. `complete` says nothing of agents the window left out, or of
+# one that is still running.
 #
 # ---------------------------------------------------------------------------
 # GAPS
@@ -77,6 +92,9 @@
 #     every figure of that record is null.
 #   - a response that lacks one figure, or whose lines disagree on it: that
 #     figure is null for the row, the others stand.
+#   - a compacted conversation: the client itself makes the call that writes the
+#     summary, and the record holds no response for it. The figures of the row
+#     stand, as lower bounds.
 #
 # ---------------------------------------------------------------------------
 # WHAT COUNTS AS A RESPONSE
@@ -89,10 +107,11 @@
 # error, say), not a response: it is no turn and no model. Should one state a
 # token figure above 0, it is counted like any other, so no cost disappears.
 #
-# WHAT IS NOT IN THE FIGURES: the calls the client makes for itself. When a long
-# conversation is compacted, the call that writes the summary is no response in
-# the record. `compactions` counts them, so a row with n > 0 cost more than it
-# says.
+# A dispatch counts once too, however many records hold a copy of its call (a
+# forked agent, a forked or resumed session). Its row is in the session that
+# holds the agent's record, or in each whose record has responses of its own. Its
+# launch is the call nearest to the orchestrator, then the earliest, never one in
+# the record of the agent it started.
 #
 # ---------------------------------------------------------------------------
 # WHICH AGENTS BELONG TO THE BATCH
@@ -103,17 +122,20 @@
 #     those spent on something other than the batch;
 #   - an agent belongs when it was LAUNCHED in the window, and then with its
 #     whole record, also what it did after --to or when it was resumed. An agent
-#     another agent started goes with the one the session launched;
+#     another agent started, or tried to, goes with the one the session launched;
 #   - an agent launched outside is counted in `outside_window`. One whose launch
 #     time is unknown is listed, with that reason in `gaps`.
 # The window compares the board's clock with this machine's.
 #
-# ATTRIBUTION: an agent belongs to an item by its description, in the one shape
-# dispatch.md § 4 states: `AB#<id> round-<n> <agent>`. Read are the id, the round
-# and that a lower-case word follows; the agent's type comes from the record. Any
-# other description reads "item": "unattributed", a row like any other. An agent started by a
-# skill or by another agent has a description of its own and is judged by that;
-# `started_by` says whose it is. Its figures are in its own row only.
+# ATTRIBUTION: an agent the session launched belongs to an item by its
+# description, in the one shape dispatch.md § 4 states: `AB#<id> round-<n>
+# <agent>`. Read are the id, the round and that a lower-case word follows; the
+# agent's type comes from the record. Any other description reads "item":
+# "unattributed", a row like any other. An agent another agent started has the
+# item and round of the one the session launched, whatever its own description
+# says: that item caused the cost, and a dispatched agent cannot book it on
+# another. If that chain cannot be followed, it is "unattributed". Its figures
+# are in its own row only.
 #
 # ---------------------------------------------------------------------------
 # TRUST
@@ -122,7 +144,15 @@
 # made into a path: only files listed in the session's own folder are opened,
 # never through a symlink, and an id only selects among them. Record text goes
 # through jq as data, and the output is ASCII JSON, so a control or
-# text-direction character arrives as a \u escape. stderr holds counts only.
+# text-direction character arrives as a \u escape; decoding the JSON (`jq -r`)
+# undoes that. stderr holds counts only.
+# May leave the machine (to a board, a PR): the figures, `role`, `item`, `round`,
+# `complete` and `gaps` (this script's words and counts). Nothing else may:
+# `description`, `agent_type` and `model` are free text, `evidence` holds local
+# paths and the account's name, `session` and the agent ids are private too. This
+# is a rule for the consumer; nothing here enforces it.
+# A description is its author's claim, and so is the item read from it: accept
+# only the batch's own items.
 # The script trusts that Claude Code alone writes these files; it cannot tell
 # whether another process changed one.
 
@@ -200,8 +230,11 @@ while [ "$_led_i" -lt "${#_led_sessions[@]}" ]; do
   case "$_led_f" in */*) _led_d="${_led_f%/*}/" ;; *) _led_d="./" ;; esac
   if _led_d="$(cd -- "$_led_d" 2>/dev/null && pwd -P)"; then
     _led_f="${_led_d%/}/${_led_f##*/}"
-    _led_sessions[_led_i]="$_led_f"
+  else
+    # a folder that is gone: absolute all the same, or jq takes "-x" for an option
+    case "$_led_f" in /*) ;; *) _led_f="$PWD/$_led_f" ;; esac
   fi
+  _led_sessions[_led_i]="$_led_f"
   _led_j=0
   while [ "$_led_j" -lt "$_led_i" ]; do
     [ "${_led_sessions[$_led_j]}" != "$_led_f" ] \
@@ -209,28 +242,47 @@ while [ "$_led_i" -lt "${#_led_sessions[@]}" ]; do
     _led_j=$((_led_j + 1))
   done
   if [ -f "$_led_f" ] && [ -r "$_led_f" ]; then _led_readable=$((_led_readable + 1)); fi
-  _led_subs="${_led_f%.jsonl}/subagents"
-  if [ -d "$_led_subs" ]; then
-    { [ -r "$_led_subs" ] && [ -x "$_led_subs" ]; } || _led_stop "an agents' folder cannot be listed"
-  fi
+  for _led_d in "${_led_f%.jsonl}" "${_led_f%.jsonl}/subagents"; do
+    if [ -d "$_led_d" ]; then
+      { [ -r "$_led_d" ] && [ -x "$_led_d" ]; } || _led_stop "a session's or agents' folder cannot be listed"
+    fi
+  done
   _led_i=$((_led_i + 1))
 done
 [ "$_led_readable" -gt 0 ] || _led_stop "no --session names a readable record"
 
+# shellcheck disable=SC2016  # jq's variables, not the shell's
+_led_defs_jq='
+  def str: if type == "string" then . else null end;
+  # an agent id, by the rule for the names of agent files
+  def agentid: if type == "string" and test("\\A[A-Za-z0-9_-]{1,128}\\z") then . else null end;
+  # Half an emoji, as cutting a text leaves it: \ud83d with no low half after it.
+  # jq refuses the whole line for it, so it becomes U+FFFD. Splitting on \\ first
+  # keeps an escaped backslash before the letters "ud83d" what it is.
+  # (glue is join for a separator of two characters; jq 1.6 joins in quadratic time.)
+  def glue($sep): map($sep + .) | add // $sep | .[2:];
+  def mend: split("\\\\") | map(split("\\u") | . as $p
+    | [range(0; length) as $i | $p[$i]
+       | if $i > 0 and test("\\A[dD][89abAB][0-9a-fA-F]{2}")
+            and ((length == 4 and ($p[$i + 1] // "" | test("\\A[dD][c-fC-F]"))) | not)
+         then "fffd" + .[4:] else . end]
+    | glue("\\u")) | glue("\\\\");
+  # the value a JSON text holds, null when it cannot be read
+  def value: . as $text | try fromjson catch (try ($text | mend | fromjson) catch null);'
+
 # Stage 1, one record at a time, line by line (a record can be hundreds of
 # megabytes): keep only what stage 2 needs. $s is the session's number, $a the
 # agent's id ("" for the orchestrator). Kinds (.k): resp, call, result, compact,
-# bad (a line that is not a record). No text but names and descriptions passes.
+# bad (n lines that are no record). No text but names and descriptions passes.
 # shellcheck disable=SC2016  # jq's variables, not the shell's
-_led_scan_jq='
-  def str: if type == "string" then . else null end;
+_led_scan_jq="$_led_defs_jq"'
   def count: if type == "number" and . >= 0 and . == floor and . < 9007199254740992 then . else null end;
   def time: if type == "string"
       and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z\\z")
     then .[0:19] + "." + ((.[20:-1] + "000")[0:3]) + "Z" else null end;
   def blocks: if type == "array" then .[] | select(type == "object") else empty end;
-  select(test("[^ \t\r]"))
-  | (try {v: fromjson} catch {v: null}) | .v
+  def facts: select(test("[^ \t\r]"))
+  | value
   | if type != "object" then {k: "bad"}
     elif .type == "assistant" then
       (.timestamp | time) as $t
@@ -249,21 +301,23 @@ _led_scan_jq='
               type: ($in.subagent_type | str), desc: ($in.description | str)})
         end
     elif .type == "user" and (.message | type) == "object" then
-      (.toolUseResult | if type == "object" then .agentId | str else null end) as $agent
+      (.toolUseResult | if type == "object" then .agentId | agentid else null end) as $agent
       | .message.content | blocks
       | select(.type == "tool_result" and (.tool_use_id | type) == "string" and $agent != null)
       | {k: "result", id: .tool_use_id, agent: $agent}
     elif .type == "system" and .subtype == "compact_boundary" then
       {k: "compact", t: (.timestamp | time)}
-    else empty end
+    else empty end;
+  foreach ((inputs | facts), {k: "end"}) as $f (0;
+    if $f.k == "bad" then . + 1 else . end;
+    if $f.k == "end" then select(. > 0) | {k: "bad", n: .} elif $f.k == "bad" then empty else $f end)
   | . + {s: $s, a: $a}'
 
 # shellcheck disable=SC2016
-_led_meta_jq='
-  def str: if type == "string" then . else null end;
-  [inputs] | if length == 1 and (.[0] | type) == "object" then .[0] else error("meta") end
+_led_meta_jq="$_led_defs_jq"'
+  value | if type == "object" then . else error("meta") end
   | {k: "meta", s: $s, a: $a, type: (.agentType | str), desc: (.description | str),
-     call: (.toolUseId | str), parent: (.parentAgentId | str),
+     call: (.toolUseId | str), parent: (.parentAgentId | agentid),
      depth: (.spawnDepth | if type == "number" then . else null end),
      finished: (.finished | if type == "boolean" then . else null end)}'
 
@@ -274,7 +328,7 @@ _led_record() {
   if [ ! -L "$3" ] || [ -z "$2" ]; then
     if [ -f "$3" ] && [ -r "$3" ]; then
       _led_fact "$1" "$2" have
-      jq -Rc --argjson s "$1" --arg a "$2" "$_led_scan_jq" <"$3" 2>/dev/null \
+      jq -nRc --argjson s "$1" --arg a "$2" "$_led_scan_jq" <"$3" 2>/dev/null \
         || _led_fact "$1" "$2" bad
       return 0
     fi
@@ -299,7 +353,7 @@ _led_facts() {
         fi
         case "$name" in
           *.meta.json)
-            if [ -L "$file" ] || [ ! -f "$file" ] || ! jq -nc --argjson s "$i" --arg a "$id" \
+            if [ -L "$file" ] || [ ! -f "$file" ] || ! jq -Rsc --argjson s "$i" --arg a "$id" \
               "$_led_meta_jq" <"$file" 2>/dev/null; then
               _led_fact "$i" "$id" badmeta || return 1
             fi ;;
@@ -318,8 +372,16 @@ _led_facts() {
 # shellcheck disable=SC2016
 _led_rows_jq='
   def key: "\(.s)/\(.a)";
-  def index_by(f): reduce .[] as $x ({}; .[$x | f] += [$x]);
+  # {<f>: [every element with it, in order]}, in one pass
+  def index_by(f): group_by(f) | map({(.[0] | f): .}) | add // {};
+  # by agent id, those of one session apart and those of all together
+  def index_agents(f): index_by("\(.s)/\(f)") + index_by("/\(f)");
+  def of($s; $a): .["\($s)/\($a)"] // .["/\($a)"] // [] | .[0];
   def inside($t): ($from == "" or $t >= $from) and ($to == "" or $t <= $to);
+  # how near a record is to the orchestrator; of calls equally near, the earliest
+  def near($meta): [(if .a == "" then 0 else 1 end), ($meta[key].depth // 99)];
+  def rank($meta): near($meta) + [.t == null, .t, .s, .a];
+  def launched: .by == "orchestrator" or .by == "skill";
   # the one value the lines of a response agree on, else null
   def agreed: unique | if length == 1 then .[0] else null end;
 
@@ -345,7 +407,10 @@ _led_rows_jq='
            compactions: $compactions,
            first: (if $notime > 0 then null else [$resp[].t] | min end),
            last: (if $notime > 0 then null else [$resp[].last] | max end),
-           gaps: ([$names[] | select($lack[.] > 0) | "\($lack[.]) response(s) state no single \(.)"]
+           gaps: ((if $compactions > 0 then
+                     ["compacted \($compactions) time(s): the tokens of the summary call(s) are not in the figures, which are lower bounds"]
+                   else [] end)
+                  + [$names[] | select($lack[.] > 0) | "\($lack[.]) response(s) state no single \(.)"]
                   + (if $nomodel > 0 then ["\($nomodel) response(s) state no model"] else [] end)
                   + (if $notime > 0 then ["\($notime) response(s) state no readable time"] else [] end))}
       end;
@@ -353,15 +418,18 @@ _led_rows_jq='
   [inputs] as $all
   | ($all | index_by(.k)) as $k
   | ($k.meta // [] | index_by(key) | map_values(.[0])) as $meta
-  | (reduce ($k.have // [])[] as $x ({}; .[$x | key] = true)) as $have
-  | (reduce ($k.refused // [])[] as $x ({}; .[$x | key] = true)) as $refused
-  | (reduce ($k.badmeta // [])[] as $x ({}; .[$x | key] = true)) as $badmeta
-  | ($k.bad // [] | index_by(key) | map_values(length)) as $bad
-  | ($k.compact // [] | index_by(key)) as $compact
+  | ($k.have // [] | index_by(key)) as $have
+  | ($k.refused // [] | index_by(key)) as $refused
+  | ($k.badmeta // [] | index_by(key)) as $badmeta
+  | ($k.bad // [] | index_by(key) | map_values(map(.n // 1) | add)) as $bad
+  # a compaction copied into the record of a second session counts in the first
+  | ($k.compact // [] | group_by([.a, .t])
+     | map(if .[0].t == null then .[] else .[0].s as $s | .[] | select(.s == $s) end)
+     | index_by(key)) as $compact
 
   # each response once, in the record nearest to the orchestrator
   | ($k.resp // [] | group_by(.id)
-     | map(min_by([(if .a == "" then 0 else 1 end), ($meta[key].depth // 99), .s, .a]) as $own
+     | map(min_by(near($meta) + [.s, .a]) as $own
            | map(select(.s == $own.s and .a == $own.a))
            | {s: $own.s, a: $own.a, t: (if any(.t == null) then null else map(.t) | min end),
               last: (map(.t) | max), m: (map(.m) | agreed),
@@ -369,19 +437,27 @@ _led_rows_jq='
      | index_by(key)) as $resp
 
   # each Agent or Skill call once, with the agent its result names
-  | (reduce ($k.result // [])[] as $r ({}; .["\($r.s)/\($r.id)"] //= $r.agent)) as $answer
-  | (reduce ($k.meta // [])[] as $m ({}; if $m.call then .["\($m.s)/\($m.call)"] //= $m.a else . end)) as $claimed
-  | ($k.call // [] | group_by([.s, .id]) | map(.[0])
-     | map(. + {agent: ($answer["\(.s)/\(.id)"] // $claimed["\(.s)/\(.id)"])})
-     # a skill that ran in the conversation itself started no agent
-     | map(select(.tool == "Agent" or .agent != null))) as $calls
-  | (reduce ($calls[] | select(.agent != null)) as $c ({}; .["\($c.s)/\($c.agent)"] //= $c)) as $callof
+  | ($k.result // [] | index_by(.id) | map_values(.[0].agent)) as $answer
+  | ($k.meta // [] | map(select(.call != null)) | index_by(.call) | map_values(.[0].a)) as $claimed
+  | ($k.call // []
+     | map(.agent = ($answer[.id] // $claimed[.id]))
+     # a copy in the record of the agent it started, and a skill that ran in the
+     # conversation itself: that started no agent
+     | map(select(if .agent == null then .tool == "Agent" else .agent != .a end))
+     | sort_by(rank($meta))
+     | group_by(.id) | map(.[0]) | sort_by(rank($meta))) as $calls
+  | ($calls | map(select(.agent != null)) | index_agents(.agent)) as $callof
 
   # every agent known from a file or from a call, and the calls that name none
   | ([($k.have // [])[], ($k.refused // [])[], ($k.meta // [])[], ($k.badmeta // [])[] | select(.a != "") | {s, a}]
      + [$calls[] | select(.agent != null) | {s, a: .agent}] | unique
-     | map((key) as $id | $callof[$id] as $c | $meta[$id] as $m
-         | . + {c: $c, m: $m,
+     # known in several sessions: where its record has something of its own to
+     # say, else once, where it has a record
+     | group_by(.a)
+     | map(map(select($resp[key] or $bad[key] or $refused[key])) as $told
+           | if ($told | length) > 0 then $told[] else min_by([$have[key] == null, .s]) end)
+     | map((key) as $id | . as $x | ($callof | of($x.s; $x.a)) as $c | $meta[$id] as $m
+         | . + {c: $c, m: $m, desc: ($c.desc // $m.desc),
                 by: (if $c != null then
                        (if $c.a != "" then $c.a elif $c.tool == "Agent" then "orchestrator" else "skill" end)
                      elif $m.parent != null then $m.parent
@@ -389,17 +465,18 @@ _led_rows_jq='
                      else null end),
                 t: ($c.t // ([($resp[$id] // [])[] | .t] | if length == 0 or any(. == null) then null else min end))})
     ) as $agents
-  | (reduce $agents[] as $x ({}; .[$x | key] = $x)) as $byid
+  | ($agents | index_agents(.a)) as $byid
   | ($agents
-     | map(. as $x
-         # the launch that counts is that of the agent the session itself started
-         | (reduce range(0; 10) as $_ ($x; $byid["\(.s)/\(.by // "")"] // .)) as $root
-         | . + {launch: $root.t})
      + [$calls[] | select(.agent == null)
-        | {s, a: null, c: ., m: null, by: (if .a == "" then "orchestrator" else .a end), t, launch: .t}]
+        | {s, a: null, c: ., m: null, desc, by: (if .a == "" then "orchestrator" else .a end), t}]
+     # $root: the agent the session itself started. Its launch counts, and its item
+     | map((reduce range(0; 10) as $_ (.; if launched then . else . as $x | ($byid | of($x.s; $x.by // "")) // $x end)) as $root
+         | . + {launch: $root.t, booked: (if $root | launched then $root.desc else null end)})
     ) as $agents
 
   | ($from != "" or $to != "") as $windowed
+  # DEFERRED: AB#1145 — an agent left out here may have worked inside the window:
+  # outside_window counts it, but nothing says what it cost
   | ($agents | map(select(($windowed | not) or .launch == null or inside(.launch)))) as $mine
 
   | ([$ARGS.positional | to_entries[]
@@ -420,11 +497,10 @@ _led_rows_jq='
      + [$mine | sort_by([.launch == null, .launch, .t, .s, .a])[]
         | . as $x | "\(.s)/\(.a // "")" as $id
         | $ARGS.positional[.s] as $file
-        | (.a != null and $have[$id] == true) as $has
-        | (.c.desc // .m.desc) as $desc
-        | ($desc // "" | [match("\\A(AB#[1-9][0-9]*) round-(0|[1-9][0-9]{0,3}) [a-z]").captures[].string]) as $at
+        | (.a != null and $have[$id] != null) as $has
+        | (.booked // "" | [match("\\A(AB#[1-9][0-9]*) round-(0|[1-9][0-9]{0,3}) [a-z]").captures[].string]) as $at
         | {role: "dispatch", session: ($file | split("/") | last | .[0:-6]),
-           agent_id: .a, agent_type: (.c.type // .m.type), description: $desc,
+           agent_id: .a, agent_type: (.c.type // .m.type), description: .desc,
            item: ($at[0] // "unattributed"), round: (if $at[1] then $at[1] | tonumber else null end),
            started_by: .by, spawn_depth: .m.depth, finished: .m.finished}
           + figures((if $has then $resp[$id] // [] else [] end);
@@ -441,6 +517,7 @@ _led_rows_jq='
                       ["the launch time is unknown, so the agent may not belong to the window"] else [] end)]
     ) as $rows
   | {window: {from: (if $from == "" then null else $from end), to: (if $to == "" then null else $to end)},
+     complete: (($rows | all(.gaps == [])) and ($k.skipped // []) == []),
      outside_window: (($agents | length) - ($mine | length)),
      skipped_files: ($k.skipped // [] | length),
      rows: $rows}'
@@ -451,8 +528,10 @@ _led_out="$(_led_facts | jq -na --arg from "$_led_from" --arg to "$_led_to" \
 printf '%s\n' "$_led_out"
 
 if [ "$_led_quiet" -eq 0 ]; then
-  jq -r '[.rows[] | select(.role == "dispatch")] as $d
+  # a pipe: bash can back a here-string with a temporary file. The ledger is out,
+  # so a summary that fails changes nothing
+  printf '%s\n' "$_led_out" | jq -r '[.rows[] | select(.role == "dispatch")] as $d
     | "  drain[ledger]: \($d | length) agent(s), \([$d[] | select(.item == "unattributed")] | length) unattributed, "
       + "\([.rows[] | select(.gaps | length > 0)] | length) row(s) with gaps, \(.outside_window) outside the window"' \
-    <<<"$_led_out" >&2
+    >&2 || :
 fi
