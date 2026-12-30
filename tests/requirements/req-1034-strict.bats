@@ -226,9 +226,11 @@ broken_gate() {
 # AB#1083: onboarding runs that meet a dead run's lock at the same time.
 #
 # The order of the runs is staged, not raced: each run gets its own `mv` or
-# `date` first on PATH, which stops it at one step until the test lets it go.
-# A run that never reaches its step simply runs to its end, so the assertions
-# are only on what the Operator observes once every run is over.
+# `date` first on PATH (and `perl`, for a run that gives a moved lock back),
+# which stops it at one step until the test lets it go. A run that never reaches
+# its step simply runs to its end, so what is asserted is what the Operator
+# observes once every run is over, and that the late run was met where it was
+# about to give the lock back.
 # ---------------------------------------------------------------------------
 
 # stop_at DIR NAME — shim text: the first call to get here leaves DIR/NAME and
@@ -285,13 +287,14 @@ reached() {
   mk_target
   local lk="$TARGET/.claude/.onboarding.json.lock" dead
   local late="${BATS_TEST_TMPDIR}/late" first="${BATS_TEST_TMPDIR}/first" second="${BATS_TEST_TMPDIR}/second"
-  local late_pid first_pid second_pid r
+  local late_pid first_pid second_pid r met_at_back=no
   mkdir -p "$lk"
   sh -c 'exit 0' &
   dead=$!
   wait "$dead" || true
   printf '%s\n' "$dead" >"$lk/pid"
   shim_late "$late"
+  shim_back "$late"
   shim_holder "$first"
   shim_holder "$second"
 
@@ -304,6 +307,7 @@ reached() {
   # ... the late one goes on, and is about to give the lock back ...
   : >"$late/at_break.go"
   reached "$late/at_back" "$late_pid"
+  [ ! -e "$late/at_back" ] || met_at_back=yes
   # ... a third takes the lock meanwhile; then every run goes on to its end.
   start_run "$second"; second_pid=$RUN_PID
   reached "$second/holds" "$second_pid"
@@ -331,6 +335,8 @@ reached() {
   [ "$(posture_of .profile)" = '"adopting"' ]
   [ -z "$(find "$TARGET/.claude" -name '.onboarding.json*')" ] \
     || { ls -AR "$TARGET/.claude" >&2; return 1; }
+  # The order above was the order that ran.
+  [ "$met_at_back" = yes ] || { echo "the late run never stopped to give the lock back" >&2; return 1; }
 }
 
 # The same meeting of runs, path by path (CR-32, R38). The late run's put-back
@@ -472,10 +478,14 @@ mv_then() {
   : >"$out/pid"
   ln -s "$out" "$pre.$DEAD.9"
   : >"$pre.$DEAD.11/keep"
+  # Names no run gives a moved lock, and one of a process this run may not
+  # signal (PID 1), which is not a process that is gone.
+  mkdir "$pre.$DEAD" "$pre.$DEAD.x" "$pre.$DEAD.7.old" "$pre.manual" "$pre.1.3"
   choose ungated
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   [ "$(cd "$TARGET/.claude" && ls -d .onboarding.json.lock* | LC_ALL=C sort)" = \
-    "$(printf '.onboarding.json.lock.stale.%s\n' "$$.5" "$DEAD.11" "$DEAD.9" | LC_ALL=C sort)" ] \
+    "$(printf '.onboarding.json.lock.stale.%s\n' "$$.5" "$DEAD.11" "$DEAD.9" \
+      "$DEAD" "$DEAD.x" "$DEAD.7.old" manual 1.3 | LC_ALL=C sort)" ] \
     || { ls -A "$TARGET/.claude" >&2; return 1; }
   [ -e "$pre.$$.5/pid" ] && [ -e "$out/pid" ] && [ -e "$pre.$DEAD.11/keep" ]
 }
