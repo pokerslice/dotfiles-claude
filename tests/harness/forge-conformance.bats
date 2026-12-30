@@ -1582,3 +1582,337 @@ STUB
   [ "$status" -eq 0 ]
   ! echo "$output" | grep -qiE "password|passphrase|enter your|\[y/n\]"
 }
+
+# ---------------------------------------------------------------------------
+# AB1065: the github check read against a platform that errors
+# ---------------------------------------------------------------------------
+
+# checks_platform <check-runs-json> <statuses-json> — a gh on PATH that plays
+# the platform for proposal 7: one set of facts, answered however they are asked
+# for. These tests assert on what a caller of the port sees, never on which
+# request the adapter makes, so a later adapter change adapts THIS helper only.
+#
+# Facts, in GitHub's REST spelling: check runs {name, status, conclusion} and
+# commit statuses {context, state}.
+#
+# Assumptions:
+#   * the platform is reached through `gh`: `pr checks`, `pr view --json` (the
+#     rollup included), `repo view`, `api` REST (repository, pull, reviews,
+#     check-runs, status, statuses, branch protection and rules), `api graphql`
+#     (a query naming statusCheckRollup, under repository.pullRequest or
+#     .object, without aliases, or mergeQueue) and `pr merge`. Any other request
+#     is recorded in $TMP/unanswered and fails; every read checks that first;
+#   * `pr checks` buckets states as gh does: a state it does not list
+#     (STARTUP_FAILURE and STALE among them) lands in "pending";
+#   * an errored REST read prints its error body on stdout, as `gh api` does;
+#     the other forms print only on stderr;
+#   * `sleep` is a no-op on PATH, so a wait between requests costs no time.
+#
+# Faults, from the environment:
+#   FAULT        http502 | network | ratelimit | badcred | forbidden
+#   FAULT_AFTER  requests answered before the first error (default 0)
+#   FAULT_TIMES  requests errored from then on (default: all of them)
+#   FAULT_SCOPE  read: every request but `auth status` (default) | checks: only
+#                those that return check results
+# $TMP/asked holds one line per request in scope, of the last port call.
+checks_platform() {
+  mkdir -p "$TMP/bin"
+  jq -n --argjson runs "$1" --argjson statuses "$2" '{runs: $runs, statuses: $statuses}' >"$TMP/facts.json"
+  printf 'FORGE_PLATFORM=github\nFORGE_GITHUB_OWNER=acme\nFORGE_GITHUB_REPO=widget\n' >"$TMP/github.env"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
+  cat >"$TMP/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+[ "$1 ${2:-}" != "auth status" ] || exit 0
+all="$*"
+sha=0123456789abcdef0123456789abcdef01234567
+group="$1"; shift
+sub="" path="" query="" fields="" jqf="" slurp=0 bad=0
+if [ "$group" != api ]; then sub="${1:-}"; [ $# -eq 0 ] || shift; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -H|--header|-X|--method|--hostname|--cache|-R|--repo) shift ;;
+    -f|-F|--field|--raw-field) case "${2:-}" in query=*) query="${2#query=}" ;; esac; shift ;;
+    --json) fields="${2:-}"; shift ;;
+    --json=*) fields="${1#*=}" ;;
+    -q|--jq) jqf="${2:-}"; shift ;;
+    --jq=*) jqf="${1#*=}" ;;
+    --slurp) slurp=1 ;;
+    -i|--include|-t|--template) bad=1 ;;
+    -*) ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+path="${path#/}"; path="${path%%\?*}"
+
+kind=unknown
+case "$group:$sub" in
+  pr:checks) kind=prchecks ;;
+  pr:view) case ",$fields," in *,statusCheckRollup,*) kind=rollup ;; *,reviews,*) kind=reviews ;; *) kind=pull ;; esac ;;
+  pr:merge) kind=merge ;;
+  repo:view) kind=repoview ;;
+  api:)
+    case "$path" in
+      graphql) case "$query" in *statusCheckRollup*) kind=gql ;; *mergeQueue*) kind=mq ;; esac ;;
+      repos/*/*/commits/*/check-runs) kind=checkruns ;;
+      repos/*/*/commits/*/status) kind=status ;;
+      repos/*/*/commits/*/statuses|repos/*/*/statuses/*) kind=statuses ;;
+      repos/*/*/pulls/7) kind=restpull ;;
+      repos/*/*/pulls/7/reviews) kind=restreviews ;;
+      repos/*/*/branches/*/protection) kind=protection ;;
+      repos/*/*/rules/branches/*) kind=rules ;;
+      repos/*/*/*) ;;
+      repos/*/*) kind=repo ;;
+    esac ;;
+esac
+[ "$bad" -eq 0 ] || kind=unknown
+if [ "$kind" = unknown ]; then
+  printf '%s\n' "$all" >>"$FAKE_DIR/unanswered"
+  echo "faked platform: unanswered request: $all" >&2
+  exit 99
+fi
+
+in_scope=1
+if [ "${FAULT_SCOPE:-read}" = checks ]; then
+  case "$kind" in prchecks|rollup|gql|checkruns|status|statuses) ;; *) in_scope=0 ;; esac
+fi
+if [ "$in_scope" -eq 1 ]; then
+  echo "$kind" >>"$FAKE_DIR/asked"
+  n="$(grep -c . "$FAKE_DIR/asked")"
+  after="${FAULT_AFTER:-0}"
+  if [ -n "${FAULT:-}" ] && [ "$n" -gt "$after" ] && [ "$n" -le $((after + ${FAULT_TIMES:-1000000})) ]; then
+    case "$FAULT" in
+      http502)   code=502 msg="Server Error" ;;
+      ratelimit) code=403 msg="API rate limit exceeded for user ID 1." ;;
+      badcred)   code=401 msg="Bad credentials" ;;
+      forbidden) code=403 msg="Resource not accessible by personal access token" ;;
+      network)
+        printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2
+        exit 1 ;;
+      *) echo "faked platform: unknown fault $FAULT" >&2; exit 99 ;;
+    esac
+    if [ "$group" = api ]; then
+      [ "$path" = graphql ] || jq -n --arg m "$msg" --arg s "$code" '{message: $m, status: $s}'
+      echo "gh: $msg (HTTP $code)" >&2
+    else
+      echo "HTTP $code: $msg (https://api.github.com/graphql)" >&2
+    fi
+    exit 1
+  fi
+fi
+
+emit() {
+  local doc; doc="$(cat)"
+  [ "$slurp" -eq 0 ] || doc="[$doc]"
+  if [ -n "$jqf" ]; then jq -r "$jqf" <<<"$doc"; else printf '%s\n' "$doc"; fi
+}
+facts() { jq -c --arg sha "$sha" "$@" "$FAKE_DIR/facts.json"; }
+rollup='def up: (. // "") | ascii_upcase;
+  [ (.runs[] | {__typename: "CheckRun", name, status: (.status|up), conclusion: (.conclusion|up),
+                workflowName: "ci", detailsUrl: "u"}),
+    (.statuses[] | {__typename: "StatusContext", context, state: (.state|up), targetUrl: "u"}) ]'
+pull='{number: 7, title: "t", state: "OPEN", isDraft: false, url: "u", headRefName: "feat/x",
+       baseRefName: "main", headRefOid: $sha, reviews: []}'
+
+case "$kind" in
+  rollup|pull|reviews)
+    facts --arg f "$fields" "($rollup) as \$r | ($pull + {statusCheckRollup: \$r}) as \$p
+      | reduce (\$f | split(\",\"))[] as \$k ({}; .[\$k] = \$p[\$k])" | emit ;;
+  prchecks)
+    rows="$(facts "$rollup"' | map((if .__typename == "StatusContext" then {name: .context, state}
+            else {name, state: (if .status == "COMPLETED" then .conclusion else .status end)} end)
+          | .bucket = (.state as $s
+              | if $s == "SUCCESS" then "pass"
+                elif $s == "SKIPPED" or $s == "NEUTRAL" then "skipping"
+                elif ($s | IN("ERROR", "FAILURE", "TIMED_OUT", "ACTION_REQUIRED")) then "fail"
+                elif $s == "CANCELLED" then "cancel"
+                else "pending" end)
+          | . + {link: "u", workflow: "ci", description: ""})')"
+    if [ "$rows" = "[]" ]; then echo "no checks reported on the 'feat/x' branch" >&2; exit 1; fi
+    jq -c --arg f "$fields" 'map(. as $row | reduce ($f | split(","))[] as $k ({}; .[$k] = $row[$k]))' <<<"$rows" | emit
+    ! jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"$rows" >/dev/null || exit 1
+    ! jq -e 'any(.[]; .bucket == "pending")' <<<"$rows" >/dev/null || exit 8 ;;
+  gql)
+    facts "($rollup) as \$n
+      | (if (\$n | length) == 0 then null
+         else {state: \"PENDING\", contexts: {totalCount: (\$n | length),
+               pageInfo: {hasNextPage: false, endCursor: null}, nodes: \$n}} end) as \$r
+      | {oid: \$sha, statusCheckRollup: \$r} as \$c
+      | {data: {repository: {object: \$c, pullRequest: {number: 7, headRefOid: \$sha,
+           statusCheckRollup: \$r, commits: {nodes: [{commit: \$c}]}}}}}" | emit ;;
+  checkruns) facts '{total_count: (.runs | length), check_runs: [.runs[] | . + {head_sha: $sha}]}' | emit ;;
+  status) facts '{sha: $sha, total_count: (.statuses | length), statuses: .statuses,
+                  state: (if any(.statuses[]; .state == "failure" or .state == "error") then "failure"
+                          elif (.statuses | length) == 0 or any(.statuses[]; .state == "pending") then "pending"
+                          else "success" end)}' | emit ;;
+  statuses) facts '.statuses' | emit ;;
+  restpull) jq -n --arg sha "$sha" '{number: 7, state: "open", title: "t", draft: false, merged: false,
+      html_url: "u", head: {ref: "feat/x", sha: $sha}, base: {ref: "main"}}' | emit ;;
+  restreviews|rules) echo '[]' | emit ;;
+  protection) echo '{"message":"Branch not protected","status":"404"}'; echo "gh: Branch not protected (HTTP 404)" >&2; exit 1 ;;
+  repoview) echo '{"nameWithOwner":"acme/widget","name":"widget","owner":{"login":"acme"},"defaultBranchRef":{"name":"main"}}' | emit ;;
+  repo) echo '{"full_name":"acme/widget","default_branch":"main","allow_squash_merge":true,"allow_rebase_merge":true,"allow_auto_merge":false}' | emit ;;
+  mq) echo '{"data":{"repository":{"mergeQueue":null}}}' | emit ;;
+  merge) echo "$all" >>"$FAKE_DIR/merged" ;;
+esac
+FAKE
+  chmod +x "$TMP/bin/gh" "$TMP/bin/sleep"
+  rm -f "$TMP/unanswered" "$TMP/merged"
+}
+
+# checks_port <args...> — the port over the faked platform. Leaves the exit
+# status in $rc, stdout in $TMP/out and stderr in $TMP/err, and prints all three.
+# The timeout only ends a read that would never give up.
+checks_port() {
+  rm -f "$TMP/asked"
+  rc=0
+  with_timeout 60 env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
+    PATH="$TMP/bin:$PATH" FAKE_DIR="$TMP" FORGE_CONFIG="$TMP/github.env" FORGE_PLATFORM=github \
+    bash "$PORT" "$@" >"$TMP/out" 2>"$TMP/err" </dev/null || rc=$?
+  echo "-- $* [FAULT=${FAULT:-none} after=${FAULT_AFTER:-0} times=${FAULT_TIMES:-all}] exit $rc"
+  cat "$TMP/out" "$TMP/err"
+  if [ -s "$TMP/unanswered" ]; then
+    echo "FIXTURE GAP, not a verdict on the adapter: the faked platform does not answer:"
+    cat "$TMP/unanswered"
+    return 1
+  fi
+}
+
+# A failed read: a failure (never 0, never the reserved 2), and no verdict.
+checks_failed() {
+  [ "$rc" -ne 0 ] || { echo "the failed read was reported as success"; return 1; }
+  [ "$rc" -ne 2 ] || { echo "the failed read was reported as 'not supported'"; return 1; }
+  if grep -qF "forge-port: not supported on this platform" "$TMP/err"; then
+    echo "the failure carries the port's 'not supported' line"; return 1
+  fi
+  if grep -q '"verdict"' "$TMP/out"; then echo "a failed read printed a verdict"; return 1; fi
+}
+
+# @verifies REQ-511
+@test "REQ-511: The contract covers the whole delivery surface - the github check read answers in the contract's verdicts, whatever state GitHub reports" {
+  checks_platform '[
+    {"name":"success",   "status":"completed",   "conclusion":"success"},
+    {"name":"skipped",   "status":"completed",   "conclusion":"skipped"},
+    {"name":"neutral",   "status":"completed",   "conclusion":"neutral"},
+    {"name":"failure",   "status":"completed",   "conclusion":"failure"},
+    {"name":"cancelled", "status":"completed",   "conclusion":"cancelled"},
+    {"name":"timed_out", "status":"completed",   "conclusion":"timed_out"},
+    {"name":"action",    "status":"completed",   "conclusion":"action_required"},
+    {"name":"startup",   "status":"completed",   "conclusion":"startup_failure"},
+    {"name":"stale",     "status":"completed",   "conclusion":"stale"},
+    {"name":"queued",    "status":"queued",      "conclusion":null},
+    {"name":"running",   "status":"in_progress", "conclusion":null}]' \
+    '[{"context":"st-success","state":"success"},{"context":"st-pending","state":"pending"},
+      {"context":"st-error","state":"error"},{"context":"st-failure","state":"failure"}]'
+  checks_port get_checks 7
+  [ "$rc" -eq 0 ]
+  want='{"action":"failing","cancelled":"failing","failure":"failing","neutral":"skipped","queued":"pending","running":"pending","skipped":"skipped","st-error":"failing","st-failure":"failing","st-pending":"pending","st-success":"passing","stale":"failing","startup":"failing","success":"passing","timed_out":"failing"}'
+  got="$(jq -cS '.checks | map({(.name): .verdict}) | add' "$TMP/out")"
+  [ "$got" = "$want" ] || {
+    echo "a check that ended is not pending (docs/forge-port.md: only queued or running is):"
+    echo "want $want"; echo "got  $got"; return 1
+  }
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+
+  # The aggregate, where the one check that did not pass has ENDED.
+  checks_platform '[{"name":"unit","status":"completed","conclusion":"success"},
+                    {"name":"boot","status":"completed","conclusion":"startup_failure"}]' '[]'
+  checks_port get_checks 7
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ] || {
+    echo "a check that failed to start was not read as a failing proposal"; return 1
+  }
+}
+
+# @verifies REQ-511
+@test "REQ-511: Every adapter answers the whole contract - a platform error that passes does not stop the github adapter reading the checks" {
+  checks_platform '[{"name":"unit","status":"completed","conclusion":"success"},
+                    {"name":"build","status":"in_progress","conclusion":null}]' \
+    '[{"context":"scan","state":"failure"}]'
+  # One errored request: the first, or (where the read takes several) a later one.
+  local fault after
+  for fault in http502 network; do
+    for after in 0 1; do
+      FAULT="$fault" FAULT_AFTER="$after" FAULT_TIMES=1 checks_port get_checks 7
+      [ "$rc" -eq 0 ] || { echo "one passing $fault error lost the whole check read"; return 1; }
+      [ "$(jq -r '.verdict' "$TMP/out")" = "failing" ]
+      [ "$(jq -c '[.checks[].name] | sort' "$TMP/out")" = '["build","scan","unit"]' ]
+    done
+  done
+}
+
+# @verifies REQ-556
+@test "REQ-556: A failure is never collapsed into unsupported - a github check read that keeps erroring ends as a failure naming the error, never a verdict" {
+  local runs fault named
+  for runs in '[{"name":"unit","status":"completed","conclusion":"success"}]' '[]'; do
+    checks_platform "$runs" '[]'
+    for fault in "http502@502" "network@error connecting" "ratelimit@rate limit"; do
+      named="${fault#*@}"
+      FAULT="${fault%@*}" checks_port get_checks 7
+      checks_failed
+      grep -qi "$named" "$TMP/err" || { echo "the message does not name the error ($named)"; return 1; }
+      # A passing disturbance is not a refused identity: the remedy differs.
+      if grep -qi "identity rejected" "$TMP/err"; then echo "a disturbance was reported as a refused identity"; return 1; fi
+      # And it gives up: a lasting error is not asked about without end.
+      [ "$(grep -c . "$TMP/asked")" -le 30 ] || { echo "asked $(grep -c . "$TMP/asked") times"; return 1; }
+    done
+  done
+  # Control: the platform that has no checks, and answers, is a read of 'none'.
+  checks_port get_checks 7
+  [ "$rc" -eq 0 ]
+  [ "$(jq -r '.verdict' "$TMP/out")" = "none" ]
+}
+
+# @verifies REQ-556
+@test "REQ-556: A failure is never collapsed into unsupported - an error partway through a github check read never yields a verdict from part of the answer" {
+  local pass='{"name":"run","status":"completed","conclusion":"success"}'
+  local fail='{"name":"run","status":"completed","conclusion":"failure"}'
+  local running='{"name":"run","status":"in_progress","conclusion":null}'
+  local row runs statuses verdict total after
+  for row in "[$pass]@[{\"context\":\"st\",\"state\":\"failure\"}]@failing@2" \
+             "[$fail]@[{\"context\":\"st\",\"state\":\"success\"}]@failing@2" \
+             "[]@[{\"context\":\"st\",\"state\":\"failure\"}]@failing@1" \
+             "[$running]@[]@pending@1"; do
+    IFS=@ read -r runs statuses verdict total <<<"$row"
+    checks_platform "$runs" "$statuses"
+    for after in 1 2; do
+      # The first <after> requests are answered; every later one errors.
+      FAULT=http502 FAULT_AFTER="$after" checks_port get_checks 7
+      if [ "$rc" -eq 0 ]; then
+        [ "$(jq -r '.verdict' "$TMP/out")" = "$verdict" ] || { echo "verdict from a partial answer"; return 1; }
+        [ "$(jq '.checks | length' "$TMP/out")" -eq "$total" ] || { echo "checks missing from a successful read"; return 1; }
+      else
+        checks_failed
+      fi
+    done
+  done
+}
+
+# @verifies REQ-556
+@test "REQ-556: A failure is never collapsed into unsupported - a github landing whose check read keeps erroring is refused and nothing is merged" {
+  checks_platform '[{"name":"unit","status":"completed","conclusion":"success"}]' '[]'
+  FAULT=http502 FAULT_SCOPE=checks checks_port land_proposal 7 --strategy squash
+  [ "$rc" -eq 3 ]
+  grep -qi "checks could not be read" "$TMP/err"
+  [ ! -e "$TMP/merged" ] || { echo "merged over a check read that failed"; return 1; }
+  # Control: the same proposal lands when the platform answers.
+  checks_port land_proposal 7 --strategy squash
+  [ "$rc" -eq 0 ]
+  [ -s "$TMP/merged" ]
+}
+
+# @verifies REQ-511
+@test "REQ-511: The contract covers the whole delivery surface - a github check read the platform refuses names the identity and how to restore it" {
+  # docs/forge-port.md, A rejected identity is not a missing one: expired,
+  # revoked or insufficiently authorised is a hard failure naming both.
+  checks_platform '[{"name":"unit","status":"completed","conclusion":"success"}]' '[]'
+  local fault reason
+  for fault in "badcred@Bad credentials" "forbidden@Resource not accessible"; do
+    reason="${fault#*@}"
+    FAULT="${fault%@*}" checks_port get_checks 7
+    checks_failed
+    grep -qi "$reason" "$TMP/err" || { echo "the platform's reason is lost: $reason"; return 1; }
+    grep -qi "identity" "$TMP/err" || { echo "the refusal does not name the identity"; return 1; }
+    grep -qF "gh auth" "$TMP/err" || { echo "the refusal does not say how to restore it"; return 1; }
+  done
+}
