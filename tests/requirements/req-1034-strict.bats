@@ -221,3 +221,114 @@ broken_gate() {
   sentence 'The floor follows what is committed at HEAD, not what was reviewed'
   tr '\n' ' ' <"$DOCS" | tr -s ' ' | grep -q 'The floor follows what is committed'
 }
+
+# ---------------------------------------------------------------------------
+# AB#1083: onboarding runs that meet a dead run's lock at the same time.
+#
+# The order of the runs is staged, not raced: each run gets its own `mv` or
+# `date` first on PATH, which stops it at one step until the test lets it go.
+# A run that never reaches its step simply runs to its end, so the assertions
+# are only on what the Operator observes once every run is over.
+# ---------------------------------------------------------------------------
+
+# stop_at DIR NAME — shim text: the first call to get here leaves DIR/NAME and
+# waits (a minute at most) for DIR/NAME.go.
+stop_at() {
+  printf '[ -e "%s/%s" ] || { : >"%s/%s"; i=0; while [ ! -e "%s/%s.go" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done; }' \
+    "$1" "$2" "$1" "$2" "$1" "$2"
+}
+
+# shim_late DIR — DIR/bin/mv, for the run that is slow to break the lock: it
+# stops before it moves the lock aside, and before it moves it back.
+shim_late() {
+  mkdir -p "$1/bin"
+  {
+    printf '#!/bin/sh\n'
+    printf 'from=; to=; for a in "$@"; do from=$to; to=$a; done\n'
+    printf 'case "$from" in\n'
+    printf '*/.onboarding.json.lock) case "$to" in */.onboarding.json.lock.stale.*) %s ;; esac ;;\n' "$(stop_at "$1" at_break)"
+    printf '*/.onboarding.json.lock.stale.*) case "$to" in */.onboarding.json.lock) %s ;; esac ;;\n' "$(stop_at "$1" at_back)"
+    printf 'esac\n'
+    printf 'exec "%s" "$@"\n' "$(command -v mv)"
+  } >"$1/bin/mv"
+  chmod +x "$1/bin/mv"
+}
+
+# shim_holder DIR — DIR/bin/date, for a run that is still at work while it holds
+# the lock: it stops at its first UTC timestamp.
+shim_holder() {
+  mkdir -p "$1/bin"
+  {
+    printf '#!/bin/sh\n'
+    printf 'case "$1" in -u) %s ;; esac\n' "$(stop_at "$1" holds)"
+    printf 'exec "%s" "$@"\n' "$(command -v date)"
+  } >"$1/bin/date"
+  chmod +x "$1/bin/date"
+}
+
+# start_run DIR — `set-rung ungated` in the background with DIR/bin first on
+# PATH; its output in DIR/out; its PID in RUN_PID.
+start_run() {
+  PATH="$1/bin:$PATH" bash "$RECORD_SH" set-rung --repo "$TARGET" --rung ungated >"$1/out" 2>&1 </dev/null 3>&- &
+  RUN_PID=$!
+}
+
+# reached FILE PID — wait until the run has left FILE or has ended.
+reached() {
+  local i=0
+  while [ ! -e "$1" ] && kill -0 "$2" 2>/dev/null && [ "$i" -lt 200 ]; do sleep 0.1; i=$((i+1)); done
+}
+
+# @verifies REQ-1034
+@test "REQ-1034: The Operator's choice becomes the declared rung and is recorded - after several onboarding runs met a dead run's lock at once" {
+  spec_log_needed
+  mk_target
+  local lk="$TARGET/.claude/.onboarding.json.lock" dead
+  local late="${BATS_TEST_TMPDIR}/late" first="${BATS_TEST_TMPDIR}/first" second="${BATS_TEST_TMPDIR}/second"
+  local late_pid first_pid second_pid r
+  mkdir -p "$lk"
+  sh -c 'exit 0' &
+  dead=$!
+  wait "$dead" || true
+  printf '%s\n' "$dead" >"$lk/pid"
+  shim_late "$late"
+  shim_holder "$first"
+  shim_holder "$second"
+
+  # One run finds the dead lock and is about to break it ...
+  start_run "$late"; late_pid=$RUN_PID
+  reached "$late/at_break" "$late_pid"
+  # ... another breaks it first, takes the lock and is at work under it ...
+  start_run "$first"; first_pid=$RUN_PID
+  reached "$first/holds" "$first_pid"
+  # ... the late one goes on, and is about to give the lock back ...
+  : >"$late/at_break.go"
+  reached "$late/at_back" "$late_pid"
+  # ... a third takes the lock meanwhile; then every run goes on to its end.
+  start_run "$second"; second_pid=$RUN_PID
+  reached "$second/holds" "$second_pid"
+  : >"$late/at_back.go"
+  # No run writes "ended": these two waits are for the run itself to end.
+  reached "$late/ended" "$late_pid"
+  : >"$first/holds.go"
+  reached "$first/ended" "$first_pid"
+  : >"$second/holds.go"
+  wait "$late_pid" || true
+  wait "$first_pid" || true
+  wait "$second_pid" || true
+
+  # No onboarding is running now. The next one declares a rung and records it.
+  declare_posture adopting
+  mark
+  ONBOARD_RECORD_LOCK_TRIES=3 choose adopting
+  [ "$status" -eq 0 ] || {
+    echo "next onboarding: exit $status: $output" >&2
+    for r in "$late" "$first" "$second"; do echo "${r##*/}: $(cat "$r/out")" >&2; done
+    ls -AR "$TARGET/.claude" >&2
+    return 1
+  }
+  rung_is adopting
+  [ "$(posture_of .profile)" = '"adopting"' ]
+  [ -z "$(find "$TARGET/.claude" -name '.onboarding.json*')" ] \
+    || { ls -AR "$TARGET/.claude" >&2; return 1; }
+}
