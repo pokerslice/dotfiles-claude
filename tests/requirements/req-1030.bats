@@ -511,11 +511,12 @@ in_installer() {
   rollout "$REL_A"; [ "$status" -eq 0 ]
   pristine
   local bad=0 spec mode f
-  # the bit no plain mode shows is in the mode the finding prints
-  chmod u+s "$R/home/hooks/lib.sh"; check; reports "home/hooks/lib.sh has mode 4555," "chmod u+s" || bad=1
+  # the bit no plain mode shows is in the mode the finding prints. The sticky bit,
+  # not setuid: the merge queue's sandbox-exec refuses to set setuid and setgid.
+  chmod +t "$R/home/hooks/lib.sh"; check; reports "home/hooks/lib.sh has mode 1555," "chmod +t" || bad=1
   restore
   for spec in "u+w .release.json" "u+w scripts/install.sh" "o+w home/CLAUDE.md" "g+w home/hooks" "go-r home/CLAUDE.md" \
-              "a-r home/hooks/lib.sh" "o-x home/skills/drain" "u+s home/hooks/lib.sh"; do
+              "a-r home/hooks/lib.sh" "o-x home/skills/drain" "+t home/hooks/lib.sh"; do
     mode="${spec%% *}" f="${spec#* }"
     chmod "$mode" "$R/$f"
     check; reports "$f" "chmod $mode $f" || bad=1
