@@ -35,6 +35,13 @@
 # turns on `set -euo pipefail` in the caller (as it always has) and otherwise
 # leaves behind only the configuration variables it assigned: every helper and
 # temporary is function-local or unset before it returns, on every path.
+#
+# EXECUTED (not sourced) as `load-config.sh --accepted-keys` it reads no
+# configuration: it prints the accepted keys, space-separated on one line, and
+# exits 0. That is how a caller that must know the list (the intake bridge
+# clears these from its environment, but for two values it keeps, AB#832) takes
+# it from here instead of keeping a second copy. A sourcing shell never takes
+# that path, whatever its own arguments are.
 set -euo pipefail
 
 # Accepted keys — each is read from board.env by a real consumer:
@@ -67,6 +74,12 @@ _BOARD_CFG_ALLOWED_KEYS="BOARD_PLATFORM \
   GITHUB_OWNER GITHUB_REPO GITHUB_PROJECT_NUMBER GITHUB_PROJECT_ID \
   GH_FIELD_STATE_ID GH_FIELD_PRIORITY_ID GH_FIELD_SATISFIES_ID GH_FIELD_VERIFICATION_ID \
   MOCK_BOARD_STATE BOARD_DRY_RUN OPERATOR_ID"
+
+# --accepted-keys: only when this file is the program being run (see Usage).
+if [ "${BASH_SOURCE[0]:-}" = "$0" ] && [ "${1:-}" = "--accepted-keys" ]; then
+  printf '%s\n' "$_BOARD_CFG_ALLOWED_KEYS" | tr -s ' '
+  exit 0
+fi
 
 # Explicit character sets, never ranges: a range in a glob bracket follows the
 # collation of the active locale, and the platform name must mean the same

@@ -113,6 +113,17 @@ STUB
 
 # --- the bridge under test ------------------------------------------------------
 
+# no_aad <azuredevops.sh> — make AZDO_DISABLE_AAD default to 1 in a scratch copy
+# of the adapter. bridge_setup exports it so no test can use the developer's
+# own `az` login, and the bridge keeps an inherited 1 (AB#832). This is the
+# second lock: a bridge that wrongly dropped it still stays off `az`. A
+# board.env that sets the key still wins. The tests of that very switch put the
+# shipped adapter back and stub `az` and `curl` (auth_stubs, feedback-bridge-hostile.bats).
+no_aad() {
+  sed 's/\${AZDO_DISABLE_AAD:-}/${AZDO_DISABLE_AAD:-1}/' "$1" >"$1.new" && mv "$1.new" "$1" || return 1
+  grep -qF '${AZDO_DISABLE_AAD:-1}' "$1" || { echo "no_aad: the adapter's AAD switch was not found in $1" >&2; return 1; }
+}
+
 # pin_bridge [<dir-name>] — a scratch copy of scripts/feedback and scripts/boards
 # whose intake constant is the stub's acme/harness. Sets BRIDGE and HROOT.
 pin_bridge() {
@@ -122,6 +133,7 @@ pin_bridge() {
   cp -R "$FB" "${m}/scripts/feedback"
   cp -R "${REPO_ROOT}/scripts/boards" "${m}/scripts/boards"
   set_intake_constant pin_bridge "${m}/scripts/feedback/github-issues.sh" "acme/harness" || return 1
+  no_aad "${m}/scripts/boards/azuredevops.sh" || return 1
   HROOT="$m"
   BRIDGE="${m}/scripts/feedback/bridge.sh"
 }
@@ -160,13 +172,16 @@ mutant() {
 # --- the board ----------------------------------------------------------------------
 
 # mock_board — a fresh mock board holding the component item, and a board.env
-# that configures that component (the component stamp of create_item).
+# that configures that component (the component stamp of create_item). Both
+# files name the state file themselves (relative to ${T}): the bridge clears an
+# inherited MOCK_BOARD_STATE (AB#832). The variable is set, not exported, for
+# the tests and helpers that read the state.
 mock_board() {
-  export MOCK_BOARD_STATE="${T}/mock-board.json"
-  printf 'BOARD_PLATFORM=mock\n' >"${T}/bare.env"
+  MOCK_BOARD_STATE="${T}/mock-board.json"
+  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=mock-board.json\n' >"${T}/bare.env"
   COMP_ID="$(env BOARD_CONFIG="${T}/bare.env" bash "$BOARD_PORT" create_item "$WIT_COMPONENT" "$COMP")"
   [[ "$COMP_ID" =~ ^[0-9]+$ ]] || { echo "fixture: component create returned '$COMP_ID'" >&2; return 1; }
-  printf 'BOARD_PLATFORM=mock\nAZDO_COMPONENT=%s\nAZDO_COMPONENT_ID=%s\n' "$COMP" "$COMP_ID" >"${T}/board.env"
+  printf 'BOARD_PLATFORM=mock\nMOCK_BOARD_STATE=mock-board.json\nAZDO_COMPONENT=%s\nAZDO_COMPONENT_ID=%s\n' "$COMP" "$COMP_ID" >"${T}/board.env"
   export BOARD_CONFIG="${T}/board.env"
 }
 
