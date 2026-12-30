@@ -586,3 +586,154 @@ DESCRIPTIONS
     [ -z "$RAW" ]
   done
 }
+
+# --- added by the binding pass ----------------------------------------------
+
+# @verifies REQ-568
+@test "REQ-568: A missing measure reads as a gap, not as a perfect score - a figure that is no token count is a gap, not part of a sum" {
+  local bad
+  for bad in '"5"' -5 1.5 9007199254740993; do
+    : >"$SESSION"
+    reply_at "$SESSION" msg_1 2000-01-01T00:00:01.000Z "$(usage 10 20 30 40)"
+    # written as text: jq would round the number before the ledger saw it
+    printf '{"type":"assistant","message":{"id":"msg_2","model":"fake-model","usage":{"input_tokens":%s,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":0}}}\n' \
+      "$bad" >>"$SESSION"
+    raw_ledger --session "$SESSION"
+    says '.rows[0] | [.input_tokens, .cache_creation_input_tokens, .cache_read_input_tokens, .output_tokens]' \
+      '[null,22,33,40]'
+    says '.rows[0].gaps | map(select(test("input_tokens$"))) | length' 1
+  done
+}
+
+@test "token-ledger: a lacking cache figure, model or time also leaves what is derived from it a gap" {
+  reply_at "$SESSION" msg_1 2000-01-01T00:00:10.000Z "$(usage 1 100 5 1)"
+  reply_at "$SESSION" msg_2 2000-01-01T00:00:20.000Z "$(usage 1 2 3 1 | jq -c 'del(.cache_read_input_tokens)')"
+  raw_ledger --session "$SESSION"
+  says '.rows[0] | [.peak_context, .cache_creation_input_tokens]' '[null,102]'
+
+  : >"$SESSION"
+  reply_at "$SESSION" msg_1 2000-01-01T00:00:10.000Z "$(usage 1 2 3 4)"
+  jq -nc --argjson u "$(usage 1 2 3 4)" '{type: "assistant", message: {id: "msg_2", usage: $u}}' >>"$SESSION"
+  raw_ledger --session "$SESSION"
+  says '.rows[0] | [.model, .first, .last, .input_tokens]' '[null,null,null,2]'
+  says '.rows[0].gaps | length' 2
+
+  # one line of a response states a time, another none
+  : >"$SESSION"
+  reply_at "$SESSION" msg_1 2000-01-01T00:00:10.000Z "$(usage 1 2 3 4)"
+  reply_at "$SESSION" msg_1 null "$(usage 1 2 3 4)"
+  raw_ledger --session "$SESSION"
+  says '.rows[0] | [.turns, .first]' '[1,null]'
+}
+
+@test "token-ledger: blank lines and CRLF endings cost no figure, a last line cut short costs all, an empty record states none" {
+  local whole
+  reply_at "$SESSION" msg_1 2000-01-01T00:00:10.000Z "$(usage 1 2 3 4)"
+  whole="$(cat "$SESSION")"
+  printf '\r\n%s\r\n   \n\n' "$whole" >"$SESSION"
+  raw_ledger --session "$SESSION"
+  says '.rows[0] | [.turns, .input_tokens, .gaps]' '[1,1,[]]'
+
+  # as a record still being written ends: no newline
+  printf '%s' '{"type":"assistant","message":{"id":"msg_2"' >>"$SESSION"
+  raw_ledger --session "$SESSION"
+  says '.rows[0] | [.turns, .input_tokens, .output_tokens]' '[null,null,null]'
+  says '.rows[0].gaps' '["1 line(s) of the record cannot be read"]'
+
+  : >"$SESSION"
+  raw_ledger --session "$SESSION"
+  [ "$RAW_STATUS" -eq 0 ]
+  says '.rows[0] | [.input_tokens, .gaps]' '[null,["the record holds no response"]]'
+}
+
+@test "token-ledger: the reason for a gap names a missing session record and an agent record that is no regular file" {
+  reply_at "$SESSION" msg_1 2000-01-01T00:00:10.000Z "$(usage 1 2 3 4)"
+  mkdir "${SUBS}/agent-afake001.jsonl"
+  raw_ledger --session "$SESSION" --session "${SESSION%/*}/absent.jsonl"
+  [ "$RAW_STATUS" -eq 0 ]
+  says '[.rows[] | select(.input_tokens == null) | .gaps]' \
+    '[["the session record is missing or cannot be read"],["the agent record is not a readable regular file"]]'
+}
+
+@test "token-ledger: an agents' folder that cannot be listed is no ledger, not a ledger without agents" {
+  [ "$(id -u)" -ne 0 ] || skip "root lists any folder"
+  reply_at "$SESSION" msg_1 2000-01-01T00:00:10.000Z "$(usage 1 2 3 4)"
+  chmod 000 "$SUBS"
+  raw_ledger --session "$SESSION"
+  chmod 700 "$SUBS"
+  [ "$RAW_STATUS" -eq 65 ]
+  [ -z "$RAW" ]
+}
+
+@test "token-ledger: an agent goes with its launcher also when that is outside the window, and a broken chain ends" {
+  call_at 2000-01-01T00:30:00.000Z 1 afake001 "AB#101 round-1 implementer"
+  # afake002 was started by afake001 and worked inside the window
+  reply_at "${SUBS}/agent-afake002.jsonl" msg_b 2000-01-01T01:30:00.000Z "$(usage 5 0 0 0)"
+  jq -nc '{parentAgentId: "afake001", spawnDepth: 2}' >"${SUBS}/agent-afake002.meta.json"
+  # two that name each other, and one whose parent is not there
+  local a
+  for a in "afake003 afake004" "afake004 afake003" "afake005 afake999"; do
+    reply_at "${SUBS}/agent-${a% *}.jsonl" "msg_${a% *}" 2000-01-01T01:30:00.000Z "$(usage 7 0 0 0)"
+    jq -nc --arg p "${a#* }" '{parentAgentId: $p, spawnDepth: 2}' >"${SUBS}/agent-${a% *}.meta.json"
+  done
+  # compacted once outside the window and once inside
+  for a in 00:10:00 01:10:00; do
+    jq -nc --arg t "2000-01-01T${a}.000Z" '{type: "system", subtype: "compact_boundary", timestamp: $t}' >>"$SESSION"
+  done
+  reply_at "$SESSION" msg_1 2000-01-01T01:00:00.000Z "$(usage 1 0 0 0)"
+
+  raw_ledger --session "$SESSION" --from 2000-01-01T01:00:00Z
+  [ "$RAW_STATUS" -eq 0 ]
+  says '[.rows[1:][] | [.agent_id, .started_by]]' \
+    '[["afake003","afake004"],["afake004","afake003"],["afake005","afake999"]]'
+  says '.outside_window' 2
+  says '.rows[0].compactions' 1
+}
+
+@test "token-ledger: a description that only resembles the shape is unattributed" {
+  local n=0 d
+  while IFS= read -r d; do
+    n=$((n + 1))
+    call_at 2000-01-01T00:00:02.000Z "$n" "afake00$n" "$d"
+  done <<'DESCRIPTIONS'
+ab#101 round-1 implementer
+AB#0101 round-1 implementer
+AB#101 round-01 implementer
+AB#101  round-1 implementer
+AB#101 Round-1 implementer
+ AB#101 round-1 implementer
+DESCRIPTIONS
+  raw_ledger --session "$SESSION"
+  says '[.rows[1:][] | .item] | [length, unique]' '[6,["unattributed"]]'
+}
+
+@test "token-ledger: the examples of dispatch.md section 4 are attributed as that section says" {
+  local n=0 d doc="${REPO_ROOT}/home/skills/drain/references/dispatch.md"
+  while IFS= read -r d; do
+    n=$((n + 1))
+    call_at 2000-01-01T00:00:02.000Z "$n" "afake00$n" "$d"
+  # shellcheck disable=SC2016 # backticks are the text searched for
+  done < <(sed -n '/^## 4\. /,$p' "$doc" | grep -o '`AB#[0-9][^`]*`' | tr -d '`')
+  raw_ledger --session "$SESSION"
+  says '[.rows[1:][] | [.item, .round]]' '[["AB#590",1],["AB#590",0]]'
+}
+
+@test "token-ledger: a relative --session, in a folder with a space and a leading dash, gives absolute evidence" {
+  local dir="${BATS_TEST_TMPDIR}/-fake dir" first
+  mkdir -p "$dir/-s/subagents"
+  dir="$(cd -- "$dir" && pwd -P)"
+  reply_at "$dir/-s.jsonl" msg_1 2000-01-01T00:00:10.000Z "$(usage 1 2 3 4)"
+  reply_at "$dir/-s/subagents/agent-afake001.jsonl" msg_a 2000-01-01T00:00:11.000Z "$(usage 5 0 0 0)"
+  raw_ledger --session "-fake dir/-s.jsonl"
+  [ "$RAW_STATUS" -eq 0 ]
+  says '[.rows[].evidence]' "$(jq -nc --arg d "$dir" '[$d + "/-s.jsonl", $d + "/-s/subagents/agent-afake001.jsonl"]')"
+
+  # the same input gives the same ledger, byte for byte
+  first="$RAW"
+  raw_ledger --session "-fake dir/-s.jsonl"
+  [ "$RAW" = "$first" ]
+
+  # one record spelled two ways is still one record
+  raw_ledger --session "-fake dir/-s.jsonl" --session "$dir/-s.jsonl"
+  [ "$RAW_STATUS" -eq 64 ]
+}
