@@ -32,7 +32,10 @@
     "requirementApproved": "Approved",
     "rdUnreleased": "Unreleased",
     "rdReleased": "Released",
-    "rdFailing": "Failing"
+    "rdFailing": "Failing",
+    "storyOpen": ["New"],
+    "storyActive": ["InDevelopment", "Active", "Resolved"],
+    "storyRemoved": ["Removed"]
   },
   "readyTag": "agent-ready",
   "fieldCollapse": {

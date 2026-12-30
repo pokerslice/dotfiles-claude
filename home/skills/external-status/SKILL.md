@@ -91,16 +91,24 @@ page from memory.** A page that guesses is worse than no page.
 What the snapshot holds:
 - Epics with their Features and per-state Story counts, Stories parented directly to
   an Epic included. A Story with no state is counted as `(no state)`. Stories are
-  counted through hierarchy links, not through the component field: every Story
-  under a kept Epic or Feature counts, so a Story filed without a component counts,
-  and so does a Story stamped for another component that sits under one.
+  counted through hierarchy links: a Story under a kept Epic or Feature counts
+  unless its own component field names another component, so one filed without a
+  component counts. That is the rule of `parented_stories` below too, so an Epic's
+  progress and its delivery share are about the same Stories. (A Story under
+  several Epics or Features is in the progress of each, and in one share.)
+  `other_component_stories` on each Epic (its Features included) and each Feature
+  is how many Stories were left out of its progress as another component's: a
+  count only, no id and no title. It is `null`, not known, when the reads do not
+  show every child: always on GitHub, whose adapter leaves out sub-issues in other
+  repositories without saying so, and elsewhere when an item (or, for an Epic, one
+  of its Features) has a child the item lists did not answer, such as another
+  project's item or one that is not an Epic, Feature or Story.
 - On a board that stamps a component (Azure DevOps, or the mock board with a
   component set), each item is judged by its own component field:
   - **set to another component**: dropped. An Epic or Feature is not on the page,
     unless it is an ancestor of one of this component's Stories or Features: that
-    one is kept. A Story is not scanned for batch markers and not counted as an
-    unparented Story (it still counts in the progress of a kept Epic or Feature
-    above it, as said above).
+    one is kept. A Story is not scanned for batch markers, not counted as an
+    unparented Story, and not in the progress of a kept Epic or Feature above it.
   - **empty or absent**: kept as this component's, since most Epics, Features and
     older Stories were filed before the component was stamped (AB#665). An Epic
     or Feature inherits nothing from its ancestors, so one that sits under
@@ -138,8 +146,8 @@ What the snapshot holds:
   not), is `retro`; every other title is `other`. The title itself is
   not carried for this view.
 - Per Story under a kept Epic or Feature that is not another component's (scoped
-  by its own field, like the Stories outside the Epics; the progress counts are
-  not scoped, above), its state, its dates and where it delivers into: its Epic,
+  by its own field, like the Stories outside the Epics and the progress counts),
+  its state, its dates and where it delivers into: its Epic,
   or the Feature with no Epic on the page it sits under (`parented_stories`).
   Built from the same lists as `epics` and `features_without_epic`; a Story
   under more than one of them is counted once, in an Epic before a Feature, the
@@ -159,11 +167,22 @@ What the snapshot holds:
   snapshot from before GitHub was dated carries it), and the page then says
   the window cannot be computed — as it does when no delivered Story carries
   a date.
-- The process profile's delivered states (its Deployed and Released,
-  `delivered_states`), in-progress state (`in_progress_states`; only its
-  InProgress state, `DEFERRED: AB#860`) and open state (its Ready state,
-  `open_states`), beside the wider `done_states`. A profile value that is blank
-  or the text `null` names no state and is left out.
+- What each Story state counts as, from the process profile. `load-process.sh`
+  refuses a profile in which one of the lists `storyOpen`, `storyActive` and
+  `storyRemoved` names a state that another Story role gives a different meaning.
+  - `delivered_states`: `storyDeployed` and `storyReleased`.
+  - `in_progress_states`: `storyInProgress` and every `storyActive` state.
+  - `open_states`: `storyReady` and every `storyOpen` state (such as a `New` the
+    board keeps beside a renamed ready state).
+  - `closed_states`: every `storyRemoved` state, and `Closed` and `Done` unless
+    the profile gives them another meaning.
+  - `undelivered_states`: the `storyRemoved` states only. These the page calls
+    closed without delivery; a Story in any other closed state it calls closed,
+    since the profile does not say whether that means delivered.
+
+  A state in none of them is one the profile does not name. `done_states` is for
+  Epics and Features only: a Resolved Epic is finished, a Resolved Story is not.
+  A profile value that is blank or the text `null` names no state and is left out.
 - The last N batches, from `[drain-batch]` markers. A PR URL in a Story's comments
   belongs to the batch whose marker it follows on that Story, not to every batch the
   Story was in. A marker whose date is impossible, or more than a day ahead, is
@@ -208,8 +227,14 @@ architecture docs. It holds:
   mattered (`why`), and its `theme`.
 - `earlier`: delivery before batch markers existed, or outside them.
 - `roadmap`: `shipped`, `now`, `next`, `later`. Each entry points at an `epic` or a
-  `feature` id, and the renderer computes its progress. An id that is not on the
-  board shows as "not on the board".
+  `feature` id, and the renderer computes its progress. An id the snapshot does not
+  hold shows as "Epic not on this page" or "Feature not on this page" (it may well
+  be on the board, as another component's), an entry with no id as "no board item
+  named".
+  An item with no Stories reads "complete" only in `shipped`, only when its own
+  board state is in `done_states`, and only when `other_component_stories` is
+  zero (never on GitHub, where it is `null`): check both before you write that an
+  item is finished.
 - `attention`: risks and red signals. Each has a `level` (`warn` or `info`), a
   `title`, and a `text` that states the fact and names the work item that tracks it.
   Never invent an item. To show a count, set `figure` to one the renderer computes:
@@ -243,14 +268,20 @@ Never drop `--strict` to get past it. The output is self-contained and theme-awa
 Work outside the Epics needs nothing from the narrative. The renderer computes it
 from the snapshot as a peer of the Epics:
 - an **Outside the Epics** row under the roadmap, with the same progress bar as an
-  Epic and its open, in-progress and delivered counts (and any closed without
-  delivery), in a neutral frame. A Story in a state the profile names as none of
-  open, in progress, delivered or done (Removed, say) is counted apart, never as
-  open, and is left out of the bar. When unstamped Stories sit only under
-  another component's Epics or Features, a neutral note beside the roadmap
+  Epic and its open, in-progress and delivered counts, in a neutral frame. Every
+  Story is in exactly one count. The bar is the delivered Stories over those
+  three counts. A closed Story, or one in a state the profile does not name, is
+  counted apart and is not in the bar; the closed ones in two counts, "closed" and
+  "closed without delivery" (above). An Epic's or Feature's bar
+  leaves out the closed ones too, and a note beside the roadmap says how many;
+  one in a state the profile does not name stays in it as not done, so the bar
+  never overstates progress. Another component's Stories are not in that bar, and
+  the item and a note say so with a count ("+N other"; where the count is `null`
+  or missing, a note says that it is not known). When unstamped Stories sit only
+  under another component's Epics or Features, a neutral note beside the roadmap
   says how many were left to that component (a count, no ids or titles);
 - **Where delivery went**: the Stories delivered (the profile's delivered states)
-  in the merged-PR window, as one share per Epic, per Feature with no Epic, and
+  in the merged-PR window, as one share per Epic, per Feature with no Epic here, and
   for the work outside the Epics (whenever any Story is placed in the window,
   that row is shown, even at zero). The shares add up to every Story delivered
   in the window. A Story is placed by the date it entered its current state

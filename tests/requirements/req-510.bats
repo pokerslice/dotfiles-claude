@@ -21,8 +21,10 @@ REPO_ROOT="${BATS_TEST_DIRNAME}/../.."
 # which HTTP 400s on write) to "Review" (its real pre-approval state).
 # AB#988: DEFAULT_PROFILE_SHA moved again when the optional rank/size/value
 # field roles were added to the default profile.
-DEFAULT_PROFILE_SHA=b6accdc28cc7f69692442073b1fbd5d212432d55
-GITHUB_PROFILE_SHA=563d7172d71caaf7f99500cb551f34c50e178e93
+# AB#860: both moved when the optional storyOpen, storyActive and storyRemoved
+# lists were added to states; no existing role changed.
+DEFAULT_PROFILE_SHA=dda764deb3be140189a2224bd1b2407ea858d014
+GITHUB_PROFILE_SHA=bb36d6288be9aa25c0212865c6c7f0bf1539f0e3
 
 setup() {
   cd "$REPO_ROOT" || exit 1
@@ -174,4 +176,78 @@ AER_REAL_STATES=(Review Approved Deprecated Retired)
     grep -qx "$r" <<<"$roles" \
       || { echo "load-process.sh depends on '$r', which the board-structure declaration does not define"; return 1; }
   done
+}
+
+# --- the optional Story state lists (AB#860) ---------------------------------
+
+@test "REQ-510: the Story state lists are declared, optional, and in both shipped profiles" {
+  local schema=scripts/boards/board-structure.schema.json bare="${BATS_TEST_TMPDIR}/bare.json" p k
+  for k in storyOpen storyActive storyRemoved; do
+    jq -e --arg k "$k" '.properties.states | (.properties | has($k)) and (.required | index($k) | not)' "$schema" >/dev/null
+    for p in scripts/boards/default-process.json scripts/boards/github-process.json; do
+      jq -e --arg k "$k" '.states[$k] | type == "array" and length > 0' "$p" >/dev/null || { echo "$p has no $k"; return 1; }
+      # load-process.sh reads the same key.
+      grep -qF ".states.$k" scripts/boards/load-process.sh
+    done
+  done
+  jq 'del(.states.storyOpen, .states.storyActive, .states.storyRemoved)' scripts/boards/default-process.json >"$bare"
+  run bash scripts/boards/validate-board-structure.sh "$bare"
+  echo "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "REQ-510: the validator and load-process.sh give the same verdict on the Story state lists, naming the element" {
+  local p="${BATS_TEST_TMPDIR}/lists.json" want element filter n=0
+  # <exit>|<glob the refusal matches>|<change to the shipped profile>
+  while IFS='|' read -r want element filter; do
+    n=$((n + 1))
+    jq "$filter" scripts/boards/default-process.json >"$p"
+    run bash scripts/boards/validate-board-structure.sh "$p"
+    echo "validator: $filter -> $status: $output"
+    [ "$status" -eq "$want" ]
+    [ -z "$element" ] || [[ "$output" == *"FAIL: $p "*$element* ]] || return 1
+    BOARD_PROFILE="$p" run bash -c 'source scripts/boards/load-process.sh'
+    echo "loader: $status: $output"
+    [ "$status" -eq "$want" ]
+    [ -z "$element" ] || [[ "$output" == *$element* ]] || return 1
+  done <<'CASES'
+0||.
+0||.states.storyActive = []
+0||.states.storyOpen = [.states.storyReady, "Triaged"]
+0||del(.states.storyOpen, .states.storyActive, .states.storyRemoved) | .states.storyDeployed = .states.storyInProgress
+1|states.storyActive|.states.storyActive = "Active"
+1|states.storyRemoved|.states.storyRemoved = null
+1|states.storyOpen|.states.storyOpen = ["New", " "]
+1|states.storyActive|.states.storyActive = [1]
+1|"Active" *as more than one kind: states.storyActive (in progress), states.storyOpen (open)|.states.storyOpen = ["Active"]
+1|"Removed" *as more than one kind: states.storyDeployed (delivered), states.storyRemoved (closed without delivery)|.states.storyDeployed = "Removed"
+1|"New" *as more than one kind: states.storyReady (open), states.storyRemoved (closed without delivery)|del(.states.storyOpen) | .states.storyRemoved = ["New"]
+CASES
+  [ "$n" -eq 11 ]
+}
+
+@test "REQ-510: a verdict names a hostile element without printing its control, line-separator or bidirectional characters raw" {
+  local p="${BATS_TEST_TMPDIR}/hostile.json" want filter n=0
+  # <text the verdict holds>|<change to the shipped profile>; $x is A, the hostile characters, Z.
+  # `~` stands for jq's pipe, since `|` separates the two columns.
+  while IFS='|' read -r want filter; do
+    n=$((n + 1))
+    jq '([27, 127, 155, 1564, 8207, 8232, 8238, 8295] | implode | "A" + . + "Z") as $x | '"${filter//\~/|}" \
+      scripts/boards/default-process.json >"$p"
+    run bash scripts/boards/validate-board-structure.sh "$p"
+    echo "$filter -> $status: $output" | cat -v
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"${want//@/A\\u001b\\u007f\\u009b\\u061c\\u200f\\u2028\\u202e\\u2067Z}"* ]] || return 1
+    [ "$(jq -Rrs '[explode[] | select(. != 10 and (. < 32 or . > 126))] | length' <<<"$output")" -eq 0 ]
+  done <<'CASES'
+names the Story state "@" as more than one kind|.states.storyActive = [$x] ~ .states.storyRemoved = [$x]
+names '@', which|.[$x] = 1
+names the unknown states role '@'|.states[$x] = "New"
+several field roles onto '@' without|.fields.pipelineUrl = $x ~ .fields.pipelineId = $x ~ del(.fieldCollapse)
+fieldCollapse['@'] as|.fields.pipelineUrl = $x ~ .fields.pipelineId = $x ~ .fieldCollapse = {($x): ["pipelineId", "rank"]}
+        ["@","pipelineId"]|.fields.pipelineUrl = "P" ~ .fields.pipelineId = "P" ~ .fieldCollapse = {P: ["pipelineId", $x]}
+onto '@' that its|.fieldCollapse[$x] = ["rank", "size"]
+fieldCollapse/A|.fieldCollapse[$x] = [7, 8]
+CASES
+  [ "$n" -eq 8 ]
 }

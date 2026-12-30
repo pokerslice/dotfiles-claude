@@ -23,6 +23,13 @@
 #   STATE_REQ_DRAFT, STATE_REQ_REVIEW, STATE_REQ_APPROVED,
 #   STATE_RD_UNRELEASED, STATE_RD_RELEASED, STATE_RD_FAILING
 #   READY_TAG
+#   STATES_STORY_OPEN_JSON, STATES_STORY_ACTIVE_JSON, STATES_STORY_REMOVED_JSON
+#     — each a JSON array of Story state names on one line (AB#860), so a name
+#     holding spaces needs no word-splitting: read it with jq (--argjson).
+#     OPEN is storyReady plus the optional states.storyOpen; ACTIVE is
+#     storyInProgress plus the optional states.storyActive; REMOVED is the
+#     optional states.storyRemoved, else []. They say how a report counts a
+#     Story. Claims and the ready query use the single STATE_STORY_* above.
 # and sets (not exported) BOARD_PROCESS_PROFILE_FILE, the resolved profile path.
 #
 # Usage: source this file before calling board adapters.
@@ -177,6 +184,48 @@ if [ ${#_missing_keys[@]} -gt 0 ]; then
   return 1
 fi
 
+# The OPTIONAL Story state lists (AB#860). Each must be a list of non-blank
+# names, and a listed state may not also be named as another kind of Story
+# state: a reader would have to pick one of the two silently. A profile with none
+# of the lists has nothing to refuse here. The kinds are the x-storyKind
+# annotations of board-structure.schema.json, restated so that loading a profile
+# needs no second file; tests/requirements/req-510.bats holds the two to the
+# same verdicts. A state name is shown as JSON with DEL, the C1 controls, the
+# line separators and the bidirectional controls escaped too (tojson escapes only
+# the C0 ones), so the message carries none of them to the terminal.
+# DEFERRED: AB#1143 — report-list-fault-stops-port: a fault in these lists, which only a report reads, refuses the whole profile, claims included.
+_profile_faults="$(jq -r '
+  def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+            | map("0123456789abcdef"[.:(. + 1)]) | add;
+  def shown: tojson | explode
+    | map(if (. >= 127 and . <= 159) or . == 1564 or . == 8206 or . == 8207
+             or (. >= 8232 and . <= 8238) or (. >= 8294 and . <= 8297)
+          then "\\u" + hex4 else [.] | implode end) | add;
+  .states as $s
+  | [("storyOpen", "storyActive", "storyRemoved") | select(. as $k | $s | has($k))] as $lists
+  | [$lists[] | select($s[.] | type != "array" or any(.[]; type != "string" or (test("\\S") | not)))] as $bad
+  | if $bad != [] then $bad[] | "states.\(.) is not a list of non-blank state names"
+    else
+      [ {storyReady: "open", storyOpen: "open", storyInProgress: "in progress", storyActive: "in progress",
+         storyDeployed: "delivered", storyReleased: "delivered", storyRemoved: "closed without delivery"}
+        | to_entries[] | . as $r | $s[$r.key] | (arrays | .[]), strings
+        | {name: ., role: $r.key, kind: $r.value} ]
+      | group_by(.name)[]
+      | select((map(.kind) | unique | length) > 1 and any(.[]; .role | IN($lists[])))
+      | "the Story state \(.[0].name | shown) is named as more than one kind: "
+        + (map("states.\(.role) (\(.kind))") | unique | join(", "))
+    end' "$_process_profile_file")" || _profile_faults="the Story state lists could not be read"
+if [ -n "$_profile_faults" ]; then
+  echo "ERROR: Board process profile is malformed: $_process_profile_file" >&2
+  echo "" >&2
+  while IFS= read -r _fault; do
+    echo "  - $_fault" >&2
+  done <<<"$_profile_faults"
+  echo "" >&2
+  echo "See scripts/boards/board-structure.schema.json for the declaration." >&2
+  return 1
+fi
+
 # Export all variables from the profile
 export WIT_STORY
 WIT_STORY="$(jq -r '.workItemTypes.story' "$_process_profile_file")"
@@ -243,6 +292,14 @@ STATE_RD_RELEASED="$(jq -r '.states.rdReleased' "$_process_profile_file")"
 export STATE_RD_FAILING
 STATE_RD_FAILING="$(jq -r '.states.rdFailing' "$_process_profile_file")"
 
+# One line of JSON each, never a space-joined string: see the header.
+export STATES_STORY_OPEN_JSON
+STATES_STORY_OPEN_JSON="$(jq -c '[.states.storyReady] + (.states.storyOpen // []) | unique' "$_process_profile_file")"
+export STATES_STORY_ACTIVE_JSON
+STATES_STORY_ACTIVE_JSON="$(jq -c '[.states.storyInProgress] + (.states.storyActive // []) | unique' "$_process_profile_file")"
+export STATES_STORY_REMOVED_JSON
+STATES_STORY_REMOVED_JSON="$(jq -c '.states.storyRemoved // [] | unique' "$_process_profile_file")"
+
 export READY_TAG
 READY_TAG="$(jq -r '.readyTag' "$_process_profile_file")"
 
@@ -256,4 +313,4 @@ BOARD_PROCESS_PROFILE_FILE="$_process_profile_file"
 export -n BOARD_PROCESS_PROFILE_FILE
 
 # Profile loaded successfully
-unset _process_profile_file _git_root _script_dir _missing_keys
+unset _process_profile_file _git_root _script_dir _missing_keys _profile_faults _fault

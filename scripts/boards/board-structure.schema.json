@@ -52,7 +52,7 @@
     },
     "states": {
       "type": "object",
-      "description": "The workflow states the harness drives items through. A platform whose board cannot express one of these cannot host the workflow: the drain has nowhere to move the item to.",
+      "description": "The workflow states the harness drives items through. A platform whose board cannot express a REQUIRED one of these cannot host the workflow: the drain has nowhere to move the item to.\n\nThe optional lists (storyOpen, storyActive, storyRemoved) only say how a report reads a Story the harness did not move itself (AB#860); no item is ever moved to a state because a list names it, and a listed state the board does not have matches nothing. The x-storyKind annotation is what a Story in that state is counted as. The kinds exclude each other: validate-board-structure.sh and load-process.sh refuse a profile in which a list names a state that another role gives a different kind.",
       "required": [
         "storyReady",
         "storyInProgress",
@@ -69,18 +69,22 @@
       "properties": {
         "storyReady": {
           "$ref": "#/$defs/platformName",
+          "x-storyKind": "open",
           "description": "Available to be claimed. With the readiness marker, this is what query_ready selects."
         },
         "storyInProgress": {
           "$ref": "#/$defs/platformName",
+          "x-storyKind": "in progress",
           "description": "Claimed and being worked. What claim_item moves an item to, and what query_stale_claims looks at."
         },
         "storyDeployed": {
           "$ref": "#/$defs/platformName",
+          "x-storyKind": "delivered",
           "description": "Merged and deployed, not yet released."
         },
         "storyReleased": {
           "$ref": "#/$defs/platformName",
+          "x-storyKind": "delivered",
           "description": "Shipped in a release."
         },
         "requirementDraft": {
@@ -106,6 +110,21 @@
         "rdFailing": {
           "$ref": "#/$defs/platformName",
           "description": "Delivery record whose verification failed — the state that must not be silently skipped."
+        },
+        "storyOpen": {
+          "$ref": "#/$defs/platformNameList",
+          "x-storyKind": "open",
+          "description": "OPTIONAL. Story states that are open work besides storyReady, such as the New state a board keeps when its profile names another state as ready. Absent: storyReady alone. query_ready still selects storyReady only."
+        },
+        "storyActive": {
+          "$ref": "#/$defs/platformNameList",
+          "x-storyKind": "in progress",
+          "description": "OPTIONAL. Every Story state that is work in progress; storyInProgress counts whether or not it is listed. Absent: storyInProgress alone. claim_item and query_stale_claims still use storyInProgress only."
+        },
+        "storyRemoved": {
+          "$ref": "#/$defs/platformNameList",
+          "x-storyKind": "closed without delivery",
+          "description": "OPTIONAL. Story states that end a Story without delivering it, such as Removed. Absent: none."
         }
       }
     },
@@ -211,6 +230,11 @@
       "type": "string",
       "minLength": 1,
       "description": "This platform's name for the element — a work-item type name, a state name, a field reference name, or a label."
+    },
+    "platformNameList": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "\\S" },
+      "description": "Several of this platform's names for one role. No name may be blank."
     }
   }
 }
