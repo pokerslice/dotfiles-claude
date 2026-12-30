@@ -52,7 +52,7 @@ label. A Story share that points at an Epic or Feature the snapshot does not
 list is refused (65), never shown as an untitled row. Board text in a label is
 stripped of bidirectional controls and isolated (<bdi>), so it cannot reorder
 the id beside it, and only that text is cut with an ellipsis: the id and the
-"(Feature, no Epic)" tag are never clipped. Unstamped Stories the collector
+"(Feature, no Epic here)" tag are never clipped. Unstamped Stories the collector
 left to another component (every Epic and Feature parent is that component's)
 are in none of these views; the page gives their count beside the roadmap,
 never an id or a title.
@@ -63,8 +63,11 @@ lists its state as that (undelivered_states); otherwise only "closed". Another
 component's Stories are in no figure, and the item says how many there are
 (other_component_stories): an item with none of this project's Stories counted
 reads "complete", "not broken into stories yet" or "every story closed" only when
-that number is known to be zero, and "complete" only when the board's own state
-for the item is a finished one as well.
+that number is known to be zero (null: the collector could not tell), and
+"complete" only when the board's own state for the item is a finished one as
+well. A roadmap entry whose Epic or Feature the snapshot does not hold is said to
+be not on this page, never not on the board: the collector leaves out another
+component's.
 
 Batches. Only the newest batch can be the current one, and only while one of
 its items is still only claimed AND (its newest marker is younger than
@@ -375,8 +378,8 @@ def main(snap_p, narr_p, out_p, strict):
         closed = n.get("closed", 0) + cut
         return n.get("delivered", 0), sum(n.values()) - closed, closed, cut
     # How many Stories under an Epic (its Features included) or a Feature are
-    # another component's, so in none of its figures: a count, or None when the
-    # snapshot does not say (one from before this field). Anything else is refused.
+    # another component's, so in none of its figures: a count, or None when that
+    # is not known (null, or a snapshot from before this field). Anything else is refused.
     def others_of(item):
         n = item.get("other_component_stories")
         if n is not None and not (_int(n) and n >= 0):
@@ -387,7 +390,7 @@ def main(snap_p, narr_p, out_p, strict):
     feats.update({f["id"]: f for f in S.get("features_without_epic", [])})
     def progress(ref):
         """(item, done, total, closed, of those without delivery, another
-        component's) of a roadmap entry; item is None when it is not on the board."""
+        component's) of a roadmap entry; item is None when the snapshot does not hold it."""
         kind = "epic" if ref.get("epic") is not None else "feature"
         item = (epics if kind == "epic" else feats).get(ref.get(kind))
         if item is None:
@@ -832,7 +835,8 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     r = [f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="Roadmap from shipped to later">']
     r.append(f'<line x1="10" y1="{top-14}" x2="{W-10}" y2="{top-14}" stroke="var(--line)" stroke-width="2"></line>')
     # What the cards leave out, or cannot tell, said once beside the roadmap.
-    others_shown = others_unknown = False
+    others_shown = others_known = False
+    others_unknown = {}  # the ids, in card order
     r.append(f'<polygon points="{W-10},{top-19} {W},{top-14} {W-10},{top-9}" fill="var(--line)"></polygon>')
     for ci, (k, lab) in enumerate(lanes):
         x = 10 + ci * colw
@@ -841,7 +845,9 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
             y = top + ri * rowh
             item, d, t, closed_n, cut_n, others = progress(ref)
             others_shown |= bool(others)
-            others_unknown |= item is not None and others is None
+            others_known |= others is not None
+            if item is not None and others is None:
+                others_unknown[item["id"]] = True
             done_lane = k == "shipped"
             stroke = "var(--ok)" if done_lane else ("var(--accent)" if k == "now" else "var(--line)")
             r.append(f'<rect x="{x}" y="{y}" width="{colw-20}" height="{rowh-14}" rx="6" fill="var(--panel)" stroke="{stroke}" stroke-width="{2 if k=="now" else 1.2}"></rect>')
@@ -858,7 +864,8 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
             elif rid is None:
                 r.append(f'<text class="sub" x="{x+12}" y="{y+62}">no board item named</text>')
             else:
-                said = no_bar_text(item, k, closed_n, cut_n, others) if item is not None else "not on the board"
+                said = (no_bar_text(item, k, closed_n, cut_n, others) if item is not None
+                        else f'{"Epic" if ref.get("epic") is not None else "Feature"} not on this page')
                 r.append(f'<text class="sub" x="{x+12}" y="{y+62}">{said} &middot; {esc(idtxt)}</text>')
     if has_outside:
         # Work outside the Epics: a peer row of the roadmap, the same progress
@@ -883,7 +890,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
     r.append("</svg>")
     w('<section aria-labelledby="roadmap"><h2 id="roadmap">Roadmap</h2>'
       '<p class="muted">Progress counts this project\'s Stories under each Epic or Feature on the board. An item not broken into stories yet has none there.'
-      + (' Work outside the Epics (Stories with no parent: fixes, upkeep, retrospective follow-ups) is delivered beside them, in its own row.' if has_outside else '')
+      + (' Work outside the Epics (Stories with no parent on this page: fixes, upkeep, retrospective follow-ups) is delivered beside them, in its own row.' if has_outside else '')
       + '</p>'
       + (f'<p class="small muted" id="unstamped-note">{esc(len(unstamped))} board '
          + ("item (an Epic or Feature) carries" if len(unstamped) == 1 else "items (Epics and Features) carry")
@@ -898,8 +905,12 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
       + ('<p class="small muted" id="others-note">Stories of another component also sit under some of these items. They are not in any '
          'figure here: a count marked "other", or "not this project\'s", is how many. A full bar there does not mean the whole item is done.</p>'
          if others_shown else "")
-      + ('<p class="small muted" id="others-unknown-note">The data for this page does not say whether Stories of another component '
-         'also sit under these items, so a figure here may not cover the whole item.</p>'
+      + ('<p class="small muted" id="others-unknown-note">'
+         + (f'For some of these items ({", ".join(wi(i) for i in others_unknown)}) the data for this page does not say whether '
+            'Stories of another component also sit under them, so a figure there may not cover the whole item.</p>'
+            if others_known else
+            'The data for this page does not say whether Stories of another component '
+            'also sit under these items, so a figure here may not cover the whole item.</p>')
          if others_unknown else "")
       + (f'<p class="small muted" id="closed-note">{esc(road_closed)} of this project\'s Stories under the Epics and Features '
          + ("was" if road_closed == 1 else "were") + " closed"
@@ -934,7 +945,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
             rows_html = []
             for ((kind, rid), n), pct in zip(share_rows, share_pct):
                 # Only the name (the <bdi> label text) is cut with an ellipsis
-                # (the .share .lbl rules): the "(Feature, no Epic)" tag and the
+                # (the .share .lbl rules): the "(Feature, no Epic here)" tag and the
                 # id beside it are flex items that never shrink.
                 if kind == "outside":
                     lbl = "<b>Outside the Epics</b>"
@@ -943,7 +954,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
                     name = road_label.get((kind, rid)) or (label_text(item.get("title")) if own_title(item) else None)
                     lbl = board_text(name, 60) if name else f'<span class="muted">{"Epic" if kind == "epic" else "Feature"}</span>'
                     if kind == "feature":
-                        lbl += ' <span class="muted small">(Feature, no Epic)</span>'
+                        lbl += ' <span class="muted small">(Feature, no Epic here)</span>'
                     lbl += f" {wi(rid)}"
                 rows_html.append(f'<div class="row" role="listitem" data-share="{esc(kind)}"><span class="lbl">{lbl}</span>'
                                  f'<span class="bar" aria-hidden="true"><i style="width:{pct}%"></i></span>'
@@ -973,7 +984,7 @@ footer {{ font-size:13px; color:var(--muted); border-top:1px solid var(--line); 
                       f'<td class="mono">{esc(kind_n[k][0])}</td><td class="mono">{esc(kind_n[k][1])}</td></tr>'
                       for k, d in KINDS)
         w('<h3 id="kinds">Work outside the Epics, by kind</h3>'
-          '<p class="muted small">Every Story with no parent on the board, whatever its state, by the conventional '
+          '<p class="muted small">Every Story with no parent Epic or Feature on this page, whatever its state, by the conventional '
           'prefix of its title. These counts are all time, not only the window above.</p>'
           '<div class="tablebox"><table id="outside-kinds"><thead><tr><th>Kind</th><th>What it is</th>'
           '<th>Stories (all states)</th><th>Delivered (all time)</th></tr></thead>'

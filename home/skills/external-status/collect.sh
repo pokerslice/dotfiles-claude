@@ -59,14 +59,17 @@
 #     counts and the delivery facts (parented_stories) hold the same Stories,
 #     those that do not name another component. How many were left out of a kept
 #     item's progress is recorded on it (other_component_stories, a count only),
-#     so the page never takes them for no Stories at all. An unstamped Epic or
-#     Feature inherits nothing from its ancestors: one under another component's
-#     Epic is still kept (an unstamped Feature there is listed as without an
-#     Epic). One step of inheritance applies to Stories only: an unstamped Story
-#     whose Epic and Feature parents are ALL another component's is left to that
-#     component, out of the work outside the Epics and the delivery facts, and
-#     only counted (left_to_other_component). DEFERRED: AB#805 (see the rules in
-#     the assembly below).
+#     so the page never takes them for no Stories at all. It is null, not known,
+#     where the reads do not show every child: hier_all below is false, or a
+#     child is one list_items did not answer (another project's, or of a type
+#     not asked for). An unstamped Epic or Feature inherits nothing from its
+#     ancestors: one under another component's Epic is still kept (an unstamped
+#     Feature there is listed as without an Epic on the page). One step of
+#     inheritance applies to Stories only: an unstamped Story whose Epic and
+#     Feature parents are ALL another component's is left to that component, out
+#     of the work outside the Epics and the delivery facts, and only counted
+#     (left_to_other_component). DEFERRED: AB#805 (see the rules in the assembly
+#     below).
 #     On github the repository is the component, nothing is dropped, and
 #     `component_stamped` is null: the adapter itself answers only the
 #     configured repository's issues from a Project that holds several.
@@ -255,6 +258,10 @@ if [ "$platform" = mock ] || [ "$boards_dir/$platform.sh" -ef "$boards_dir/mock.
 #     mock         get_relations: {type:"Parent", id} on X means X is the
 #                  Parent of id.
 #     github       get_relations: {type:"Child", number} is a sub-issue.
+#   hier_all    whether that answer names EVERY child the board links there.
+#               false for github: the adapter leaves out sub-issues in other
+#               repositories and its answer does not show that it did, so this
+#               cannot be read from the data and is declared with the projection.
 #   item_jq     get_item -> {changed, state_changed, component}; $f is jq's,
 #               bound at the call. changed is the last change of any kind;
 #               state_changed the date the item entered its current state, where
@@ -267,6 +274,7 @@ case "$platform" in
     hier_op=get_item
     children_jq='(.relations // []) | if type == "array" then .[] else error("relations is not an array") end
       | select(.rel == "System.LinkTypes.Hierarchy-Forward") | (.url // "") | split("/") | last'
+    hier_all=true
     item_jq='{changed: (.fields["System.ChangedDate"] // null),
               state_changed: (.fields["Microsoft.VSTS.Common.StateChangeDate"] // null),
               component: (.fields[$f] // null)}'
@@ -276,12 +284,14 @@ case "$platform" in
   mock)
     hier_op=get_relations
     children_jq='.[]? | select(.type == "Parent") | .id'
+    hier_all=true
     item_jq='{changed: (.changed // null), state_changed: (.state_changed // null), component: (.fields[$f] // null)}'
     scoped=0; [ -z "$component" ] || scoped=1
     item_url_base="" ;;
   github)
     hier_op=get_relations
     children_jq='.[]? | select(.type == "Child") | .number'
+    hier_all=false
     # get_item answers state_changed (when the Delivery State value was last
     # set) and no change date, so every Story is scanned for markers; the
     # repository is the component, so none is read.
@@ -449,9 +459,11 @@ readonly -f die progress outcome fetch_all _es_list
   fetch_all "$work/pairs-1" "hierarchy and item reads"
 
   # Children, per parent, through the hierarchy (never the component field).
+  # whole: the answer names every child, each by an id that can be read.
   for p in $parents; do
     hf="$work/$hier_op/$p.json"; [ -s "$hf" ] || continue
-    jq -c --argjson p "$p" "{parent: \$p, children: [($children_jq) | tostring | select(test(\"^[0-9]{1,12}\$\")) | tonumber] | unique}" "$hf" \
+    jq -c --argjson p "$p" --argjson all "$hier_all" "[($children_jq) | tostring] as \$c | def an_id: test(\"^[0-9]{1,12}\$\");
+      {parent: \$p, children: [\$c[] | select(an_id) | tonumber] | unique, whole: (\$all and all(\$c[]; an_id))}" "$hf" \
       || die 65 "the relation set of $p could not be projected"
   done | jq -cs '.' >"$work/hierarchy.json" || die 65 "a relation set could not be projected"
 
@@ -742,6 +754,7 @@ jq -n \
     # Each parent s children, looked up once per parent rather than by a scan
     # of the whole hierarchy per call.
     (reduce $hier[] as $h ({}; .[$h.parent | tostring] += $h.children)) as $KIDS
+  | ($hier | map({key: (.parent | tostring), value: .whole}) | from_entries) as $WHOLE
   | def kids($p): ($KIDS[$p | tostring] // []);
     def state_of: if . == "" then "(no state)" else . end;
     def counts: map(.state | state_of) | group_by(.) | map({key: .[0], value: length}) | from_entries;
@@ -751,9 +764,14 @@ jq -n \
     # items $shown among them: each once, a number only (no id, no title). $all
     # also holds an Epic s Features that are another component s and so not on
     # the page, or an Epic with only those would look like one with no Stories.
+    # null, not known, unless every child of every item in $all is one that
+    # list_items answered: of any other child, type and component are not known.
+    def children_known($p): $WHOLE[$p | tostring] == true and all(kids($p)[]; $I[tostring] != null);
     def left_out($all; $shown):
       def under: [.[] | kids(.)[] | ($I[tostring] // empty) | select(.type == $story) | .id] | unique;
-      ($all | under) - ($shown | under | map(select(foreign(.) | not))) | length;
+      if all($all[]; children_known(.))
+      then ($all | under) - ($shown | under | map(select(foreign(.) | not))) | length
+      else null end;
     # component_own: the item s field names THIS component (null on a board
     # that stamps none). Only then is its board title this component s to show.
     def own_flag($id): if $scoped == 0 then null else comp_of($id) == $component end;
@@ -793,7 +811,7 @@ jq -n \
       | map({key: tostring, value: true}) | from_entries) as $UNDER_EPIC
   | # Where a parented Story delivers into, built from the SAME lists as the
     # page s Epics (epics[], with their kept Features) and Features with no Epic
-    # (features_without_epic), so a share row always names an item on the page.
+    # on the page (features_without_epic), so a share row always names an item on the page.
     # A Story under more than one of them (the board allows several parents) is
     # counted once: in an Epic before a Feature with no Epic, the lowest id first.
     # DEFERRED: AB#861 — linear-membership-scan: kids($e) is read twice per kept Epic, and non-Story children are grouped and kept in $TARGET.
@@ -869,7 +887,7 @@ jq -n \
     default_branch: ($branch | nn), main_sha: ($sha | nn),
     inventory: {agents: $agents, hooks: $hooks, skills: $skills, test_suites: $suites},
     # stories: the Epic s own, by state; other_component_stories: left out of the
-    # whole Epic, its Features included (left_out).
+    # whole Epic, its Features included (left_out), null when not known.
     epics: [$items[] | select(.type == $epic) | select(kept) | . as $e
       | [kids($e.id)[] | ($I[tostring] // empty) | select(.type == $feature)] as $fs
       | $e + {component_stamped: stamp_flag($e.id), component_own: own_flag($e.id), stories: stories_of($e.id),

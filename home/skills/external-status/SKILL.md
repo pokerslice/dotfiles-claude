@@ -98,7 +98,11 @@ What the snapshot holds:
   several Epics or Features is in the progress of each, and in one share.)
   `other_component_stories` on each Epic (its Features included) and each Feature
   is how many Stories were left out of its progress as another component's: a
-  count only, no id and no title.
+  count only, no id and no title. It is `null`, not known, when the reads do not
+  show every child: always on GitHub, whose adapter leaves out sub-issues in other
+  repositories without saying so, and elsewhere when an item (or, for an Epic, one
+  of its Features) has a child the item lists did not answer, such as another
+  project's item or one that is not an Epic, Feature or Story.
 - On a board that stamps a component (Azure DevOps, or the mock board with a
   component set), each item is judged by its own component field:
   - **set to another component**: dropped. An Epic or Feature is not on the page,
@@ -223,11 +227,14 @@ architecture docs. It holds:
   mattered (`why`), and its `theme`.
 - `earlier`: delivery before batch markers existed, or outside them.
 - `roadmap`: `shipped`, `now`, `next`, `later`. Each entry points at an `epic` or a
-  `feature` id, and the renderer computes its progress. An id that is not on the
-  board shows as "not on the board", an entry with no id as "no board item named".
+  `feature` id, and the renderer computes its progress. An id the snapshot does not
+  hold shows as "Epic not on this page" or "Feature not on this page" (it may well
+  be on the board, as another component's), an entry with no id as "no board item
+  named".
   An item with no Stories reads "complete" only in `shipped`, only when its own
   board state is in `done_states`, and only when `other_component_stories` is
-  zero: check both before you write that an item is finished.
+  zero (never on GitHub, where it is `null`): check both before you write that an
+  item is finished.
 - `attention`: risks and red signals. Each has a `level` (`warn` or `info`), a
   `title`, and a `text` that states the fact and names the work item that tracks it.
   Never invent an item. To show a count, set `figure` to one the renderer computes:
@@ -269,12 +276,12 @@ from the snapshot as a peer of the Epics:
   leaves out the closed ones too, and a note beside the roadmap says how many;
   one in a state the profile does not name stays in it as not done, so the bar
   never overstates progress. Another component's Stories are not in that bar, and
-  the item and a note say so with a count ("+N other"; a snapshot that does not
-  carry the count gets a note that it is not known). When unstamped Stories sit
-  only under another component's Epics or Features, a neutral note beside the
-  roadmap says how many were left to that component (a count, no ids or titles);
+  the item and a note say so with a count ("+N other"; where the count is `null`
+  or missing, a note says that it is not known). When unstamped Stories sit only
+  under another component's Epics or Features, a neutral note beside the roadmap
+  says how many were left to that component (a count, no ids or titles);
 - **Where delivery went**: the Stories delivered (the profile's delivered states)
-  in the merged-PR window, as one share per Epic, per Feature with no Epic, and
+  in the merged-PR window, as one share per Epic, per Feature with no Epic here, and
   for the work outside the Epics (whenever any Story is placed in the window,
   that row is shown, even at zero). The shares add up to every Story delivered
   in the window. A Story is placed by the date it entered its current state

@@ -1751,7 +1751,7 @@ plain_narrative() {
   run share_values
   echo "shares: $output"
   [ "$output" = "$(printf 'epic 2 50\nfeature 1 25\noutside 1 25')" ]
-  grep -qF "data-share=\"feature\"><span class=\"lbl\"><bdi>Loose feature</bdi> <span class=\"muted small\">(Feature, no Epic)</span> <span class=\"wi\">#${loose}</span>" "$PAGE"
+  grep -qF "data-share=\"feature\"><span class=\"lbl\"><bdi>Loose feature</bdi> <span class=\"muted small\">(Feature, no Epic here)</span> <span class=\"wi\">#${loose}</span>" "$PAGE"
   grep -qF '<p class="small muted" id="delivery-total">4 Stories delivered in the window in all.</p>' "$PAGE"
 }
 
@@ -2630,7 +2630,7 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   done
 }
 
-@test "AB857: a long share label is cut in its name only; the id and the (Feature, no Epic) tag are outside the ellipsis" {
+@test "AB857: a long share label is cut in its name only; the id and the (Feature, no Epic here) tag are outside the ellipsis" {
   snap_with '.epics[0].title = ("A" * 80) | .features_without_epic[0].title = ("B" * 80)
              | .parented_stories += [{id:90,state:"Deployed",changed:$w,epic:null,feature:30}]'
   plain_narrative
@@ -2641,7 +2641,7 @@ snap_with() { jq --arg w "2026-10-20T00:00:00Z" "$1" "$FIX/snapshot.json" >"${T}
   a60="$(printf 'A%.0s' $(seq 60))"; b60="$(printf 'B%.0s' $(seq 60))"
   # The id, and the tag, are direct children of the label, after the name's <bdi>.
   grep -qF "data-share=\"epic\"><span class=\"lbl\"><bdi>${a60}</bdi> <a class=\"wi\" href=\"https://boards.example.test/acme/_workitems/edit/10\">AB#10</a></span>" "$PAGE"
-  grep -qF "data-share=\"feature\"><span class=\"lbl\"><bdi>${b60}</bdi> <span class=\"muted small\">(Feature, no Epic)</span> <a class=\"wi\" href=\"https://boards.example.test/acme/_workitems/edit/30\">AB#30</a></span>" "$PAGE"
+  grep -qF "data-share=\"feature\"><span class=\"lbl\"><bdi>${b60}</bdi> <span class=\"muted small\">(Feature, no Epic here)</span> <a class=\"wi\" href=\"https://boards.example.test/acme/_workitems/edit/30\">AB#30</a></span>" "$PAGE"
   # Only the name is cut: the one ellipsis rule is on the label's <bdi>; the
   # label itself hides no overflow, and every other child never shrinks.
   run grep -c 'text-overflow:ellipsis' "$PAGE"
@@ -3121,7 +3121,7 @@ lane_page() {
   [ "$(card "$done_e")" = "&#10003; complete" ]
   [ "$(card "$done_f")" = "&#10003; complete" ]
   [ "$(card "$removed")" = "not broken into stories yet" ]
-  [ "$(card 999999)" = "not on the board" ]
+  [ "$(card 999999)" = "Epic not on this page" ]
   # An entry that names no board item has no board state to go by.
   grep -qF '>no board item named</text>' "$PAGE"
   [ "$(grep -o 'complete' "$PAGE" | wc -l | tr -d ' ')" = "2" ]
@@ -3266,4 +3266,99 @@ import re, sys
 found = re.findall("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", open(sys.argv[1], encoding="utf-8").read())
 sys.exit(f"bidirectional controls on the page: {found}" if found else 0)
 PY
+}
+
+# --- AB#860 review round 3: a count only where it is known, and only what this page holds ----
+
+@test "AB860: on a GitHub board, where sub-issues in other repositories are not shown, no Epic or Feature claims to know what was left out" {
+  local lane entries
+  gh_board_stub
+  jq -n '{items: {
+    "10": {type: "Epic", title: "Ours cut", state: "Active", children: [11, {repo: "acme/far", number: 11}]},
+    "11": {type: "Story", title: "fix: cut", state: "Removed"},
+    "20": {type: "Epic", title: "Ours done", state: "Active", children: [21, {repo: "acme/far", number: 1}, {repo: "acme/far", number: 2}]},
+    "21": {type: "Story", title: "fix: done", state: "Deployed"},
+    "30": {type: "Epic", title: "Only theirs", state: "Closed", children: [{repo: "acme/far", number: 3}, {repo: "acme/far", number: 4}]},
+    "40": {type: "Epic", title: "Empty", state: "Closed"},
+    "50": {type: "Feature", title: "Loose", state: "Closed", children: [{repo: "acme/far", number: 5}]}}}' >"$GH_STUB_BOARD"
+  PATH="${T}/ghbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e '[(.epics + .features_without_epic)[] | has("other_component_stories") and .other_component_stories == null] == [true, true, true, true, true]' "$SNAP"
+  entries='[{"epic": 10}, {"epic": 20}, {"epic": 30}, {"epic": 40}, {"feature": 50}]'
+  for lane in shipped now next later; do
+    lane_page "$SNAP" "$lane" "$entries"
+    [ "$(card 10)" = "1 closed undelivered" ]
+    [ "$(card 20)" = "1 of 1 stories done" ]
+    [ "$(card 30)" = "no stories counted" ]
+    [ "$(card 40)" = "no stories counted" ]
+    [ "$(card 50)" = "no stories counted" ]
+    grep -qF 'id="others-unknown-note">The data for this page does not say whether Stories of another component also sit under these items, so a figure here may not cover the whole item.</p>' "$PAGE"
+    run grep -cE 'complete|every story closed|not broken into stories yet &middot;|id="others-note"' "$PAGE"
+    [ "$output" = "0" ]
+  done
+}
+
+@test "AB860: a child the item lists did not answer makes the count of left-out Stories not known, for that item only" {
+  local r
+  r="$(jq -rn 'now - 86400 | todate')"
+  azdo_stub
+  # 901 to 903 are linked as children but in no list (another project's, say);
+  # "gone" is a link whose id cannot be read. 61 is another component's Feature,
+  # so not on the page. 10 and 20 have every child answered.
+  jq -n --arg e "$WIT_EPIC" --arg f "$WIT_FEATURE" --arg s "$WIT_STORY" --arg d "$DEPLOYED" --arg r "$r" '{items: ({
+    "10": {type: $e, state: "Closed", component: "widget"},
+    "20": {type: $e, state: "Active", component: "widget", children: [21, 22]},
+    "21": {type: $s, state: $d, component: "widget"},
+    "22": {type: $s, state: "New", component: "other"},
+    "30": {type: $e, state: "Closed", component: "widget", children: [31, 901]},
+    "31": {type: $s, state: $d, component: "widget"},
+    "40": {type: $e, state: "Closed", component: "widget", children: [41]},
+    "41": {type: $f, state: "Closed", component: "widget", children: [902]},
+    "50": {type: $e, state: "Closed", component: "widget", children: ["gone"]},
+    "60": {type: $e, state: "Closed", component: "widget", children: [61]},
+    "61": {type: $f, state: "Closed", component: "other", children: [903]}}
+    | map_values(. + {title: "Item", changed: $r}))}' >"$AZDO_STUB_BOARD"
+  PATH="${T}/azbin:$PATH" collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  run jq -c '[.epics[] | [.id, .other_component_stories, (.features[] | .id, .other_component_stories)]]' "$SNAP"
+  echo "counts: $output"
+  [ "$output" = '[[10,0],[20,1],[30,null],[40,null,41,null],[50,null],[60,null]]' ]
+  lane_page "$SNAP" shipped '[{"epic": 10}, {"epic": 20}, {"epic": 30}, {"epic": 40}, {"feature": 41}, {"epic": 50}, {"epic": 60}]'
+  [ "$(card 10)" = "&#10003; complete" ]
+  [ "$(card 20)" = "1 of 1 stories done, +1 other" ]
+  [ "$(card 30)" = "1 of 1 stories done" ]
+  for r in 40 41 50 60; do
+    [ "$(card "$r")" = "no stories counted" ]
+  done
+  # Which items the page cannot tell is said, beside those it can.
+  run bash -c 'grep -o "id=\"others-unknown-note\">.*</p>" "$1" | sed "s/<\/p>.*//; s/<[^>]*>//g"' _ "$PAGE"
+  echo "note: $output"
+  [ "$output" = 'id="others-unknown-note">For some of these items (AB#30, AB#40, AB#41, AB#50, AB#60) the data for this page does not say whether Stories of another component also sit under them, so a figure there may not cover the whole item.' ]
+}
+
+@test "AB860: an Epic, Feature or parent that is on the board but not on this page is never said to be missing from the board" {
+  local lane epic feat loose
+  component_board
+  port create_item "$WIT_EPIC" "Ours" --field "State=New" >/dev/null
+  epic="$(port create_item "$WIT_EPIC" "Theirs" --field "State=New" --field "${FIELD}=other")"
+  feat="$(port create_item "$WIT_FEATURE" "Their feature" --field "State=New" --field "${FIELD}=other" --parent "$epic")"
+  # No component of its own, so on the page, while the Epic it sits under is not.
+  loose="$(port create_item "$WIT_FEATURE" "Unstamped" --field "State=New" --field "${FIELD}=" --parent "$epic")"
+  story "$loose" "$DEPLOYED" "${FIELD}="
+  collect
+  echo "stderr: $stderr"
+  [ "$status" -eq 0 ]
+  jq -e --argjson l "$loose" '(.epics | length) == 1 and [.features_without_epic[].id] == [$l]' "$SNAP"
+  for lane in shipped now next later; do
+    lane_page "$SNAP" "$lane" "[{\"epic\": $epic}, {\"feature\": $feat}]"
+    [ "$(card "$epic")" = "Epic not on this page" ]
+    [ "$(card "$feat")" = "Feature not on this page" ]
+    grep -qF "<span class=\"muted small\">(Feature, no Epic here)</span> <span class=\"wi\">#${loose}</span>" "$PAGE"
+    grep -qF 'Work outside the Epics (Stories with no parent on this page: ' "$PAGE"
+    grep -qF 'Every Story with no parent Epic or Feature on this page, whatever its state, ' "$PAGE"
+    run grep -cE 'not on the board|no parent on the board|no Epic\)' "$PAGE"
+    [ "$output" = "0" ]
+  done
 }
