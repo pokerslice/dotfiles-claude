@@ -438,10 +438,14 @@ change_an_installed_file() {
 # @verifies REQ-1032
 @test "REQ-1032: A runtime that matches its declared release merges, wherever the merge is run from - has moved past, a clone with a stale origin/HEAD" {
   rollout "$REL_A"
+  move_default_branch_past_release "$WS"
   origin_renames_its_default_branch
+  [ "$(g -C "$WS" rev-parse refs/remotes/origin/trunk)" != "$(release_commit)" ]
   check_out_a_change_that_moves_the_gate
   integrate "$WS"
   assert_proceeds
+  # because it matched, not because the clone was taken for no harness checkout
+  grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
 }
 
 # @verifies REQ-1032
@@ -1898,6 +1902,66 @@ trunk_repo() {  # trunk_repo <name> -- sets H, MARKED, UNMARKED
     integrate "$H"
     assert_refused || { echo "$how"; return 1; }
     grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+  done
+}
+
+# The branches are read against the empty tree, which a SHA-256 repository names
+# by another id.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): where origin/HEAD names a branch that is gone, a SHA-256 repository is judged or confirmed by what its branches hold" {
+  rolled_out_and_merging
+  runtime_differs
+  export GIT_DEFAULT_HASH=sha256
+  trunk_repo sha256
+  unset GIT_DEFAULT_HASH
+  [ "$(g -C "$H" rev-parse --show-object-format)" = sha256 ]
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  integrate "$H"
+  assert_proceeds
+  [ "$(decision)" = ask ]
+  ! grep -qF 'release in effect' <<<"$GATE_OUT" || { show_gate; return 1; }
+  g -C "$H" update-ref refs/remotes/origin/renamed "$MARKED"
+  integrate "$H"
+  assert_refused
+  grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { show_gate; return 1; }
+}
+
+# diff-tree says nothing about a repository without the gate's file by naming the
+# pairs it was given. Any other answer of a git confirms nothing.
+# @falsifies hook:gate-runtime-currency
+@test "hardening (supporting, proves no scenario): a git whose diff-tree answers anything but the pairs it was given leaves the repository judged" {
+  rolled_out_and_merging
+  runtime_differs
+  trunk_repo odd-git
+  g -C "$H" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+  local real how answer
+  real="$(command -v git)"
+  mkdir -p "$PARENT/oddgit"
+  printf '#!/bin/sh\nPATH="%s:$PATH" exec "%s"\n' "$PARENT/oddgit" "$HOME/.claude/hooks/gate-runtime-currency.sh" \
+    >"$PARENT/gate-with"
+  chmod +x "$PARENT/gate-with"
+  # `cat` is the answer of a git that names each pair and finds nothing.
+  for how in pairs nothing failed more warned; do
+    case "$how" in
+      pairs)   answer='cat; exit 0' ;;
+      nothing) answer='cat >/dev/null; exit 0' ;;
+      failed)  answer='cat; exit 128' ;;
+      more)    answer='cat; echo more; exit 0' ;;
+      warned)  answer='cat; echo "warning: something" >&2; exit 0' ;;
+    esac
+    printf '#!/bin/sh\nfor a in "$@"; do\n  [ "$a" != diff-tree ] || { : >"%s"; %s; }\ndone\nexec "%s" "$@"\n' \
+      "$PARENT/asked" "$answer" "$real" >"$PARENT/oddgit/git"
+    chmod +x "$PARENT/oddgit/git"
+    rm -f "$PARENT/asked"
+    integrate "$H" "$PARENT/gate-with"
+    [ -e "$PARENT/asked" ] || { echo "$how: diff-tree was not asked"; return 1; }
+    if [ "$how" = pairs ]; then
+      assert_proceeds || { echo "$how"; return 1; }
+      ! grep -qF 'release in effect' <<<"$GATE_OUT" || { echo "$how"; show_gate; return 1; }
+    else
+      assert_refused || { echo "$how"; return 1; }
+      grep -qF 'differs from its declared release' <<<"$GATE_ERR" || { echo "$how"; show_gate; return 1; }
+    fi
   done
 }
 
