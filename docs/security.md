@@ -232,7 +232,9 @@ in `home/hooks/`). Limits of what ships:
   not on the command text, so the evaluation, variable, quoting, continuation
   and other-subcommand shapes in the item above do not get past them
   (`tests/requirements/req-480-git-hooks.bats`). `main` is written in the hooks, so
-  rewriting `origin/HEAD` does not redirect them. They are not shipped to other
+  rewriting `origin/HEAD` does not redirect them, and the move is judged in any
+  ASCII letter case, because on a case-insensitive filesystem `Main` and `main`
+  are one ref file (AB#1142). They are not shipped to other
   projects. **Residual:** they fail open when git does not run them or cannot
   show them the move: `git -c core.hooksPath=…` or a changed `core.hooksPath`,
   `git push --no-verify`, a checkout whose files predate the hooks or have lost

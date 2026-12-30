@@ -15,6 +15,9 @@
 # fetch, going back, deleting it and `git gc` all pass. With no
 # refs/remotes/origin/main there is nothing to compare with, and it allows.
 #
+# Any letter case counts as main: on a case-insensitive filesystem (macOS) the
+# ref refs/heads/Main is the same file as refs/heads/main.
+#
 # "main" is written here, not looked up. This hook serves this repository only,
 # and the lookup (origin/HEAD, init.defaultBranch) is local state that any
 # command can rewrite.
@@ -34,7 +37,10 @@
 
 tip=""
 while read -r old new ref; do
-  [ "$ref" = refs/heads/main ] || continue
+  case "$ref" in
+    refs/[Hh][Ee][Aa][Dd][Ss]/[Mm][Aa][Ii][Nn]) ;;
+    *) continue ;;
+  esac
   [ "$old" != "$new" ] || continue
   case "$new" in
     *[!0]*) ;;

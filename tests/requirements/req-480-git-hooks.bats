@@ -184,6 +184,22 @@ MOVES=(
   [ "$(local_main)" = "$SEED" ]
 }
 
+# On a case-insensitive filesystem (macOS) refs/heads/Main IS refs/heads/main.
+# Asked by name, so the test binds on a case-sensitive one too (AB#1142).
+@test "REQ-480: main spelled in another letter case is guarded too" {
+  local ref
+  git switch -q feature
+  for ref in refs/heads/Main refs/heads/MAIN refs/Heads/main; do
+    run git update-ref "$ref" "$FEATURE"
+    [ "$status" -ne 0 ] || { echo "allowed: $ref"; false; }
+    [[ "$output" == *"BLOCKED: local 'main'"* ]] || { echo "$ref: $output"; false; }
+    [ "$(local_main)" = "$SEED" ]
+  done
+  # a name that only contains it is another branch
+  git update-ref refs/heads/main2 "$FEATURE"
+  git update-ref refs/heads/domain "$FEATURE"
+}
+
 @test "REQ-480: a linked worktree is guarded too" {
   git switch -q feature
   git worktree add -q "$TMP/wt" main
