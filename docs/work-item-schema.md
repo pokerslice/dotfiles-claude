@@ -146,10 +146,17 @@ profile declares none of them; its ordering is in `docs/board-port.md`
 
 ### Story ↔ Requirement linking
 
-A Story links to its Requirement(s) via the **Satisfies** relationship
-(many-to-many): one Requirement may need many Stories; one Story may satisfy more
-than one Requirement. The link — not duplicated text — is how an agent retrieves
-the BDD behavior that defines "done" for the story.
+A Story **satisfies** its Requirement(s) (many-to-many): one Requirement may need
+many Stories; one Story may satisfy more than one Requirement. The link — not
+duplicated text — is how an agent retrieves the BDD behavior that defines "done"
+for the story.
+
+Azure DevOps has no Satisfies link type, so on that board the link is a
+`Related` link (`System.LinkTypes.Related`) from the Story to the Requirement,
+and the Story's **Satisfies** section names the Requirement by id. A Story also
+has a `Related` link to its Component, so the linked item's type is what tells
+the two apart. This is a convention; nothing on the board enforces it. What each
+platform does with a `Satisfies` link is in `docs/board-port.md` § link_items.
 
 ### Feature toggles for decoupling
 
