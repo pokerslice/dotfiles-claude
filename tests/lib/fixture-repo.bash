@@ -65,6 +65,7 @@ fixture_repo_build_template() {
 # belongs here, which is why adding ONE hook means adding five paths: the hook,
 # its manifest evidence file, the settings that wire it, the root settings
 # mirror, and the README whose generated component inventory enumerates it.
+# scripts/install.sh is here because the validator sources it for its predicates.
 fixture_repo_build_validate_template() {
   local repo_root="$1" template_dir="$2"
   shift 2
@@ -81,7 +82,7 @@ fixture_repo_build_validate_template() {
     "docs/governance-profile.md" "tests/harness/governance-profile.bats" \
     "home/settings.base.json" "settings.json" "settings.example.json" \
     "home/hooks/gate-forge-landing.sh" "tests/harness/gate-forge-landing.bats" \
-    "README.md" \
+    "README.md" "scripts/install.sh" "tests/requirements/req-1030.bats" \
     "$@" || return 1
   # The hook must arrive EXECUTABLE: validate-config.sh fails a shipped hook
   # that is not, and a copy that silently dropped the bit would turn the

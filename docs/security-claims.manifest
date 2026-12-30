@@ -131,7 +131,7 @@
 
 @baseline enforced=
 @baseline partial=acceptable-prohibited-actions,config-integrity,config-memory-integrity,dependency-pinning
-@baseline partial=enforced-approval,external-skills-allowlist,input-isolation,mcp-server-verification,observability,observability-ships-today
+@baseline partial=enforced-approval,external-skills-allowlist,input-isolation,installed-release,mcp-server-verification,observability,observability-ships-today
 @baseline partial=permissions-denylist,release-origin,sandbox-assurance-levels,sandboxing,supply-chain
 @baseline aspirational=ai-bom,governance-managed-settings,memory-integrity,observability-otel-opt-in
 @baseline aspirational=observability-target-captures,observability-target-state,shadow-ai-policy
@@ -191,9 +191,10 @@ observability-deferred|deferred|
 supply-chain|partial|scripts/lint-shell.sh tests/harness/lint-shell.bats tests/requirements/ab-663-no-unpinned-plugin-source.bats section:Shared settings carry only allowlisted top-level keys and no plugin or marketplace (AB#663)
 dependency-pinning|partial|scripts/lint-shell.sh .github/workflows/ci.yml .github/workflows/release.yml tests/harness/lint-shell.bats tests/harness/verification-bar.bats
 # AB#1072: install.sh asks the origin pinned in the release store and no other;
-# partial because tag signatures are not verified (AB#1078), the installer that
-# runs is the clone's own (AB#1073), and the ask rules and the terminal
-# confirmation are prompts.
+# partial because tag signatures are not verified (AB#1078), because the installer
+# the Operator starts is the one that verifies the release before it hands over to
+# that release's own copy, and a clone's installer can be changed by a session, and
+# because the ask rules and the terminal confirmation are prompts.
 release-origin|partial|scripts/install.sh home/settings.base.json tests/requirements/req-1029.bats
 openssf-scorecard|deferred|
 ai-bom|aspirational|
@@ -206,6 +207,14 @@ external-skills-allowlist|partial|scripts/install.sh scripts/skills-allowlist.js
 # --- Config and memory integrity (R8, REQ-384)
 config-memory-integrity|partial|home/hooks/guard-default-branch.sh .github/workflows/ci.yml
 config-integrity|partial|home/hooks/guard-default-branch.sh tests/harness/gate-hooks-req-480.bats tests/harness/gate-hooks-req-871.bats .github/workflows/ci.yml scripts/git-hooks/pre-commit tests/harness/gitleaks-precommit.bats section:git pre-commit hook is executable
+# AB#1039: partial, as REQ-1030 is partly met. install.sh renders the denies, seals
+# what is inside a stored release and refuses a release whose settings take the sandbox
+# away, and req-1030.bats tests that on real rollouts. That Claude Code honours the
+# rules is not tested (no session is started), nor whether a denyWrite entry on a link
+# protects the link itself; a command run outside the sandbox is detected by --check and
+# not prevented; and a project's own settings can switch the sandbox off or add a hook
+# (AB#1089). A machine has any of it only once it has rolled out a release that holds it.
+installed-release|partial|scripts/install.sh home/settings.base.json home/hooks/gate-tracked-edit.sh tests/requirements/req-1030.bats tests/requirements/req-1029.bats section:Shared settings keep the installed release out of a session's reach (AB#1039)
 memory-integrity|aspirational|
 
 # --- Governance (REQ-385): no managed settings ship; the action catalogue is

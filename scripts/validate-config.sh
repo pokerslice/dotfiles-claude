@@ -1910,6 +1910,108 @@ else
 fi
 [ "$sal_fail" -eq 0 ] || fail=1
 
+# AB#1039 (REQ-1030): the installed release is kept from an agent session by the
+# sandbox, which every machine switches on from home/settings.base.json. A shared
+# setting that turns it off, takes a command out of it or opens the release store
+# for writing would take that away. install.sh refuses to put such a release into
+# effect; this section refuses to make one. Both use one definition: the section
+# sources install.sh and calls store_settings_problems, as the external-skills
+# allowlist section does with its predicate, and keeps no list of its own.
+# THIS SECTION FAILS ON:
+#   - install.sh cannot be sourced or does not define store_settings_problems;
+#   - a built-in fixture misjudged (no file is judged then);
+#   - a shared settings file that is missing, or for which the function names a
+#     setting. An unreadable file is one it names.
+# What it cannot see is a machine: a path that is harmless as written here can lead
+# into the store through a symlink there. install.sh judges that on the machine.
+echo "== Shared settings keep the installed release out of a session's reach (AB#1039) =="
+# spelled_homes <file> — every home a string of <file> holds, wherever in it: a
+# release keeps its files below a directory named home/, so one path can hold two.
+# A name ends at the next slash, and is also taken up to the first character that is
+# rare in one. /root counts only where a path starts.
+spelled_homes() {
+  local all
+  all="$(jq -r '.. | strings' "$1" 2>/dev/null | LC_ALL=C tr -s /)"
+  LC_ALL=C grep -oE '(/Users|/home)/[^/]+' <<<"$all"
+  LC_ALL=C grep -oE '(/Users|/home)/[A-Za-z0-9._-]+' <<<"$all"
+  ! LC_ALL=C grep -qE '(^|[^A-Za-z0-9._/-])/root([/)]|$)' <<<"$all" || echo /root
+}
+
+# release_exposed_by <file> — the lines store_settings_problems prints for <file>,
+# for a user whose home and store are in the usual places: a home of each platform,
+# and each home the file itself spells out (spelled_homes). Exits 70 when the
+# function cannot be reached. No positional arguments: see skills_allowlist_verdict.
+release_exposed_by() {
+  local f="$1" home
+  while IFS= read -r home; do
+    (
+      set --
+      # shellcheck disable=SC2030  # for this subshell alone, on purpose
+      HOME="$home"
+      # shellcheck source=scripts/install.sh
+      . scripts/install.sh >/dev/null 2>&1 || exit 70
+      declare -F store_settings_problems >/dev/null 2>&1 || exit 70
+      STORE="$HOME/.claude-harness" STORE_PHYS="$HOME/.claude-harness"
+      store_settings_problems <"$f"
+    ) || return 70
+  done < <(printf '%s\n' /Users/nobody-here /home/nobody-here; spelled_homes "$f" | sort -u)
+}
+
+reb_fail=0
+if ! reb_tmp="$(mktemp -d "${TMPDIR:-/tmp}/vc-release-exposed.XXXXXX")"; then
+  echo "FAIL: mktemp failed — no shared settings file was judged for what it opens to a session"
+  reb_fail=1
+else
+  # <name>|<settings>|<the setting that must be named, or nothing>
+  # shellcheck disable=SC2016  # variables as they are spelled in the settings
+  reb_controls=(
+    'the sandbox on, the shipped write list|{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["${PROJECT_DIR}","${TMPDIR}","$HOME/.claude/gate-log.jsonl"]}}}|'
+    'the sandbox off|{"sandbox":{"enabled":false}}|sandbox.enabled'
+    'no sandbox block|{"permissions":{}}|sandbox'
+    'an excluded command|{"sandbox":{"enabled":true,"excludedCommands":["bash"]}}|sandbox.excludedCommands'
+    'a write grant on the home directory|{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["~/**"]}}}|sandbox.filesystem.allowWrite'
+    'a write grant on a release'"'"'s content in a home it spells out|{"sandbox":{"enabled":true,"filesystem":{"allowWrite":["/Users/some.one/.claude-harness/current/home/hooks"]}}}|sandbox.filesystem.allowWrite'
+    'a sandbox key it does not know|{"sandbox":{"enabled":true,"newKey":true}}|sandbox.newKey'
+  )
+  for reb_row in "${reb_controls[@]}"; do
+    reb_name="${reb_row%%|*}" reb_want="${reb_row##*|}" reb_body="${reb_row#*|}"
+    printf '%s' "${reb_body%|*}" >"$reb_tmp/settings.json"
+    reb_rc=0
+    reb_got="$(release_exposed_by "$reb_tmp/settings.json")" || reb_rc=$?
+    reb_first="${reb_got%%$'\n'*}"
+    if [ "$reb_rc" -ne 0 ] || [ "${reb_first%% *}" != "$reb_want" ]; then
+      echo "FAIL: negative control — store_settings_problems misjudged the built-in settings fixture for $reb_name (exit $reb_rc); no shared settings file was judged"
+      reb_fail=1
+      break
+    fi
+  done
+  rm -rf "$reb_tmp"
+  if [ "$reb_fail" -eq 0 ]; then
+    echo "ok:   negative control — store_settings_problems judged all ${#reb_controls[@]} built-in settings fixtures correctly (the shipped shape passes, each weakened one is named), confirming the check below has teeth"
+    for reb_file in home/settings.base.json settings.json settings.example.json; do
+      if [ ! -f "$reb_file" ]; then
+        echo "FAIL: $reb_file not found — cannot verify it keeps the installed release out of a session's reach"
+        reb_fail=1
+        continue
+      fi
+      reb_rc=0
+      reb_got="$(release_exposed_by "$reb_file")" || reb_rc=$?
+      if [ "$reb_rc" -ne 0 ]; then
+        echo "FAIL: $reb_file could not be judged — scripts/install.sh did not provide store_settings_problems (exit $reb_rc)"
+        reb_fail=1
+      elif [ -z "$reb_got" ]; then
+        echo "ok:   $reb_file keeps the sandbox on and opens neither the release store nor a link into it"
+      else
+        while IFS= read -r reb_line; do
+          echo "FAIL: $reb_file: $(LC_ALL=C tr -cd '[:print:]' <<<"$reb_line") — a release with it is refused by install.sh; take it out"
+        done < <(sort -u <<<"$reb_got")
+        reb_fail=1
+      fi
+    done
+  fi
+fi
+[ "$reb_fail" -eq 0 ] || fail=1
+
 # scripts/record-verification.sh's TAP parser only recognizes a requirement ID
 # when it is the test name's leading token immediately followed by a colon —
 # "^(ok|not ok) N REQ-NNN:". A name like "REQ-509(a): ..." references REQ-509

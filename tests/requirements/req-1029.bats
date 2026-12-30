@@ -3199,25 +3199,33 @@ raw_tree() {
     clean_output "$loc, a submodule"
     says "could not export v9.32.0 ($commit): the tree holds a commit at sub?[2J, which a release cannot store (a submodule?) — nothing was put into effect"
   done
-  # a skill, which is projected
+  # a skill: refused by name, since no deny rule can hold it (AB#1039)
   g -C "$WS" reset -q --hard "$commit"
   GIT_LITERAL_PATHSPECS=1 g -C "$WS" rm -q --cached -- "sub$esc"
   mkdir -p "$WS/home/skills/s$esc"
   printf -- '---\nname: s\ndescription: fixture\n---\n' > "$WS/home/skills/s$esc/SKILL.md"
   release_ws v9.32.1
   rollout v9.32.1
+  [ "$status" -ne 0 ] || { echo "$output" >&2; return 1; }
+  clean_output "a refused skill"
+  says "has a name the settings' deny rules cannot hold"
+  # an adapter, which is projected
+  rm -r "$WS/home/skills/s$esc"
+  printf '#!/usr/bin/env bash\n' > "$WS/scripts/forge/a$esc.sh"
+  release_ws v9.32.2
+  rollout v9.32.2
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   clean_output "a rollout"
-  says "link $CLAUDE_DIR/skills/s?[2J → $STORE/current/home/skills/s?[2J"
+  says "link $CLAUDE_DIR/forge/a?[2J.sh → $STORE/current/scripts/forge/a?[2J.sh"
   check
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
   clean_output "--check"
-  f="$STORE/releases/v9.32.1/home/skills/s$esc/SKILL.md"
+  f="$STORE/releases/v9.32.2/scripts/forge/a$esc.sh"
   chmod u+w "$f"; echo changed >> "$f"; chmod a-w "$f"
   check
   [ "$status" -ne 0 ]
   clean_output "a changed file"
-  says "has home/skills/s?[2J/SKILL.md whose content is not what its manifest records"
+  says "has scripts/forge/a?[2J.sh whose content is not what its manifest records"
 }
 
 # hardening (supporting, proves no scenario): CR-32 — nor can the name of the directory a run starts in, or of the clone

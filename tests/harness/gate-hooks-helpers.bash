@@ -253,7 +253,8 @@ _harness_fixture() {
   printf '# fixture\n' >"$seed/home/CLAUDE.md"
   printf 'agent v1\n' >"$seed/home/agents/a.md"
   printf -- '---\nname: s1\ndescription: fixture\n---\n' >"$seed/home/skills/s1/SKILL.md"
-  printf '{"permissions":{"deny":[]},"hooks":{"PreToolUse":[]}}\n' >"$seed/home/settings.base.json"
+  # The sandbox on: install.sh rolls out no release without it (AB#1039).
+  printf '{"permissions":{"deny":[]},"sandbox":{"enabled":true},"hooks":{"PreToolUse":[]}}\n' >"$seed/home/settings.base.json"
   printf '{}\n' >"$seed/home/settings.machine.example.json"
   printf '#!/usr/bin/env bash\n' >"$seed/scripts/boards/port.sh"
   printf '#!/usr/bin/env bash\n' >"$seed/scripts/forge/port.sh"

@@ -146,8 +146,8 @@ after the switch and never undo it.
 `install.sh --check` asks the pinned origin, which must be the one recorded in
 the manifest, whether the release in effect is still published (its tag names the manifest's commit),
 re-hashes the release against its manifest (every file, every link, nothing
-extra, every directory read-only), anchors the manifest to that commit as
-fetched from origin (its files' execute bits too), and names the release in
+extra, every file and directory with the mode it was sealed with), anchors the
+manifest to that commit as fetched from origin (its files' execute bits too), and names the release in
 effect, giving the same verdict
 from every clone whose `install.sh` hands over; a rollback, a repair and a re-rollout of the same tag
 require the same. `install.sh` executes nothing from a store copy that failed
@@ -166,7 +166,10 @@ the skills, not a check). No flag,
 environment variable or setting puts a workspace into effect, `--check` fails
 on any installed artifact that resolves outside the store into a git checkout,
 and the edit gate
-and the rendered settings refuse every edit into the store. A change is
+and the rendered settings refuse every edit into the store by the edit tools. The
+rendered settings deny it to sandboxed commands too; a command run outside the
+sandbox is not denied, only found by `--check` (`security.md` § Installed
+release). A change is
 exercised by running its tests from its workspace, and reaches sessions only
 by being released and rolled out.
 
